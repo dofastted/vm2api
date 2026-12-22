@@ -338,60 +338,11 @@ fn token_total(row: Option<&Value>) -> f64 {
     .sum()
 }
 
-fn billing_row_score(row: &Value) -> f64 {
-    num0(row.get("today_requests"))
-        + num0(row.pointer("/today/requests"))
-        + num0(row.get("today_cache_read_tokens"))
-        + num0(row.pointer("/today/cache_read_tokens"))
-        + num0(row.get("requests"))
-}
-
-fn is_leftover_billing_row(row: &Value) -> bool {
-    let s = |k: &str| {
-        row.get(k)
-            .filter(|v| truthy(v))
-            .map(to_js_string)
-            .unwrap_or_default()
-    };
-    let (id, vm) = (s("account_id"), s("vm_id"));
-    let vm_n = id.len() > 3
-        && id[..3].eq_ignore_ascii_case("vm-")
-        && id[3..].bytes().all(|b| b.is_ascii_digit());
-    !vm.is_empty() && (id == vm || vm_n) && billing_row_score(row) == 0.0
-}
-
-/// `indexBillingAccounts(billing)`.
+/// `indexBillingAccounts(billing)`: share slot-scoped matching with the VM list/detail.
 pub fn index_billing(billing: Option<&Value>) -> std::collections::HashMap<String, Value> {
-    let mut map: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
-    let mut set = |key: String, row: &Value| match map.get(&key) {
-        None => {
-            map.insert(key, row.clone());
-        }
-        Some(prev) => {
-            if is_leftover_billing_row(row) && !is_leftover_billing_row(prev) {
-                return;
-            }
-            if (is_leftover_billing_row(prev) && !is_leftover_billing_row(row))
-                || billing_row_score(row) >= billing_row_score(prev)
-            {
-                map.insert(key, row.clone());
-            }
-        }
-    };
-    for row in billing
-        .and_then(|b| b.get("accounts"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        if let Some(a) = row.get("account_id").filter(|v| truthy(v)) {
-            set(format!("id:{}", to_js_string(a)), row);
-        }
-        if let Some(v) = row.get("vm_id").filter(|v| truthy(v)) {
-            set(format!("vm:{}", to_js_string(v)), row);
-        }
-    }
-    map
+    billing
+        .map(crate::handlers::slots::billing::index_billing_accounts)
+        .unwrap_or_default()
 }
 
 /// `lookupBilling(index, accOrVm)`.
@@ -399,33 +350,7 @@ pub fn lookup_billing<'a>(
     index: &'a std::collections::HashMap<String, Value>,
     x: &Value,
 ) -> Option<&'a Value> {
-    let s = |k: &str| x.get(k).filter(|v| truthy(v)).map(to_js_string);
-    let codex_org = is_codex_vm(x)
-        .then(|| s("org_uuid").map(|v| format!("id:{v}")))
-        .flatten();
-    let keys: Vec<String> = [
-        s("account_id").map(|v| format!("id:{v}")),
-        s("account_uuid").map(|v| format!("id:{v}")),
-        codex_org,
-        s("vm_id").map(|v| format!("vm:{v}")),
-        s("id").map(|v| format!("vm:{v}")),
-        s("id").map(|v| format!("id:{v}")),
-        s("account_id").map(|v| format!("vm:{v}")),
-        s("account_uuid").map(|v| format!("vm:{v}")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    let mut leftover = None;
-    for k in keys {
-        let Some(row) = index.get(&k) else { continue };
-        if is_leftover_billing_row(row) {
-            leftover = leftover.or(Some(row));
-            continue;
-        }
-        return Some(row);
-    }
-    leftover
+    crate::handlers::slots::billing::lookup_billing(index, x)
 }
 
 /// `attachBillingMeta(billing, accounts)`.

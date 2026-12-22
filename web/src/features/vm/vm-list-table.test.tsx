@@ -138,6 +138,22 @@ function firstRowCells(html: string): string[] {
 }
 
 describe('fleet today cost wording', () => {
+  it('totals each Business slot cost once when organization IDs are shared', () => {
+    const slots = [397.4, 832.15, 422.19, 322.06].map((today_cost, i) => ({
+      id: `vm-${28 + i}`,
+      platform: 'openai',
+      main_pool: 'openai',
+      org_uuid: 'shared-business',
+      today_cost,
+    })) as Vm[]
+    const html = renderToStaticMarkup(
+      <FleetPulse vms={slots} filter='all' onFilter={() => undefined} />
+    )
+
+    expect(html).toContain('$1973.80')
+    expect(html).not.toContain('$3328.60')
+  })
+
   it('names the Shanghai-calendar spend as Beijing time', () => {
     const html = renderToStaticMarkup(
       <FleetPulse
