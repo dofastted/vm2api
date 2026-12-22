@@ -197,10 +197,11 @@ impl CredentialHealthTracker {
     /// Hydrate persisted long-lived slots at startup/bootstrap without emitting deltas or
     /// recording historical incidents into the live `FleetBreaker`.
     pub fn hydrate(&self, rows: &[PersistedCredentialHealthDto], now_ms: u64) -> usize {
-        if rows.is_empty() {
-            return 0;
-        }
         let mut grouped: BTreeMap<NodeKey, Vec<_>> = BTreeMap::new();
+        // The database snapshot is complete, including deletions since standby boot.
+        for binding in &self.gemini_generations {
+            grouped.entry(binding.key().clone()).or_default();
+        }
         for dto in rows {
             grouped.entry(dto.node_key.clone()).or_default().push(dto);
         }
@@ -221,13 +222,18 @@ impl CredentialHealthTracker {
                         || (slot.channel == Channel::GeminiHost) == host
                 })
                 .collect();
-            let Some(first) = slots.first() else { continue };
-            let state = hydrate_from_persisted(first.channel, &slots, now_ms);
+            let state = match slots.first() {
+                Some(first) => hydrate_from_persisted(first.channel, &slots, now_ms),
+                None if host => HealthState::new(Channel::GeminiHost),
+                None => continue,
+            };
             let exported = export_long_lived_slots(&state, now_ms);
             let keys: HashSet<PersistedSlotKey> = exported.iter().map(slot_key).collect();
             loaded += exported.len();
             self.states.insert(node_key.clone(), state);
-            if !keys.is_empty() {
+            if host && keys.is_empty() {
+                self.persisted_keys.remove(&node_key);
+            } else if !keys.is_empty() {
                 self.persisted_keys.insert(node_key, keys);
             }
         }

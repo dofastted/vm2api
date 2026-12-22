@@ -567,8 +567,8 @@ impl SchedulerPersistenceStore {
                         &[],
                     )
                     .await
-                    .map(|r| r.get::<_, bool>(0))
-                    .unwrap_or(false);
+                    .map_err(|e| StoreError::Database(e.to_string()))?
+                    .get::<_, bool>(0);
                 if !has_table {
                     return Ok(Vec::new());
                 }

@@ -13,6 +13,7 @@ use parking_lot::Mutex;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const PANEL_TEST_RUN_TTL_MS: i64 = 10 * 60 * 1000;
 pub const PANEL_TEST_RUN_TIMEOUT_MS: u64 = 180 * 1000;
@@ -466,6 +467,7 @@ pub struct ModelTest {
 /// `panelTestRuns` + the run executor.
 pub struct TestRuns {
     runs: Mutex<HashMap<String, RunHandle>>,
+    leader: AtomicBool,
     clock: Clock,
 }
 
@@ -473,12 +475,36 @@ impl TestRuns {
     pub fn new(clock: Clock) -> Self {
         Self {
             runs: Mutex::new(HashMap::new()),
+            leader: AtomicBool::new(true),
             clock,
         }
     }
 
     fn now(&self) -> i64 {
         (self.clock)()
+    }
+
+    pub(crate) fn is_leader(&self) -> bool {
+        self.leader.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_leader(&self, leader: bool) -> Vec<(String, String)> {
+        // Serialize with start. Each run lock also covers publishing the verdict,
+        // so the old leader cannot write a result after the handover barrier.
+        let mut runs = self.runs.lock();
+        self.leader.store(leader, Ordering::Release);
+        let mut pending = Vec::new();
+        if !leader {
+            for (id, (run, task, _)) in runs.drain() {
+                let mut run = run.lock();
+                if !run.published && !run.cancelled {
+                    run.cancelled = true;
+                    task.abort();
+                    pending.push((id, run.model.clone()));
+                }
+            }
+        }
+        pending
     }
 
     /// `pruneExpiredPanelTestRuns()`.
@@ -506,6 +532,12 @@ impl TestRuns {
     ) -> Result<String, crate::error::PanelError> {
         self.prune();
         let mut runs = self.runs.lock();
+        if !self.is_leader() {
+            return Err(crate::error::PanelError::host(
+                "gemini_host_unavailable",
+                503,
+            ));
+        }
         if let Some((prev, _, _)) = runs.get(env_id) {
             let prev = prev.lock();
             if !prev.published {
@@ -635,7 +667,7 @@ impl TestRuns {
                 }
             }
             let mut result = r.lock();
-            if !result.cancelled {
+            if !result.cancelled && me.is_leader() {
                 let mut facts = result.evidence.clone().or_else(|| result.sse_error.clone()).unwrap_or_else(|| {
                     if result.state == "completed" {
                         serde_json::json!({"http_status":200})

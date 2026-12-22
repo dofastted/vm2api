@@ -443,12 +443,17 @@ impl OwnerConfig {
         } else {
             ""
         };
+        let gemini = if platforms.gemini {
+            " Hosted Gemini accounts are unsupported with Node control and Rust Gemini inference. Node does not run model tests, so accounts waiting for a test cannot be scheduled."
+        } else {
+            ""
+        };
         warn!(
             "Node owns all control-plane groups and `other` because of {}.{overrides} \
              Panel endpoints for plugins, aggregated risk logs, live usage logs, computer specs, computer databases, \
              Gemini onboarding progress and retries, editing dynamic risk rules, manually blocking devices and sessions, \
              and API key scope previews return 404. Unblocking devices and sessions remains available. \
-             Without the Rust dataplane, Google AI Plan status reports supported=false and other Google AI Plan panel endpoints return 404.{quota} \
+             Without the Rust dataplane, Google AI Plan status reports supported=false and other Google AI Plan panel endpoints return 404.{quota}{gemini} \
              To restore full Rust, remove KIN_CONTROL_PLANE=node and all KIN_ROUTE_OWNER_*=node settings \
              and unset KIN_RUST_DATAPLANE_MODE and KIN_RUST_DATAPLANE_PLATFORMS. \
              On Docker, recreate the container because a restart does not reload .env. Otherwise, restart the gateway.",
@@ -1020,6 +1025,7 @@ mod tests {
         assert!(node.contains("because of KIN_CONTROL_PLANE=node."));
         assert!(!node.contains("Overriding"));
         assert!(node.contains("scheduled quota probes"));
+        assert!(node.contains("Node does not run model tests"));
         let mixed = warning(&[
             ("KIN_CONTROL_PLANE", "node"),
             ("KIN_ROUTE_OWNER_GEMINI_HOST", "rust"),

@@ -478,8 +478,7 @@ impl Background {
             let Some(id) = env["id"].as_str().filter(|id| valid_id(id)) else {
                 continue;
             };
-            if env["auth_state"] != "authorized"
-                || env["oauth_imported"] == true
+            if env["oauth_imported"] == true
                 || self.panel.onboarding.is_running(id)
                 || prefs.resolved(id)["schedulable"] == false
             {
@@ -489,6 +488,24 @@ impl Background {
                 .get(id)
                 .map_or(&Value::Null, |v| &v["liveNode"]["health_verdict"]["gemini"]);
             if health["status"] == "reauth_required" {
+                continue;
+            }
+            if env["auth_state"] != "authorized" {
+                // A markerless refresh-only profile still has an agy recovery path.
+                // Only a bound host has a Gemini verdict to reconcile.
+                if env["auth_state"] == "reauth_required"
+                    && health.is_object()
+                    && env["credential_state"]["state"] != "refreshable"
+                {
+                    self.scheduler().model_result(
+                        id,
+                        "",
+                        &serde_json::json!({
+                            "error_code":"host_reauth_required",
+                            "credential_generation":env["credential_generation"],
+                        }),
+                    );
+                }
                 continue;
             }
             let ob = &env["onboarding"];
@@ -506,32 +523,55 @@ impl Background {
             {
                 continue;
             }
-            let requested = self.scheduler().recheck_model(id);
             let due = health["next_probe_at_ms"]
                 .as_i64()
                 .is_some_and(|at| at <= now);
+            let initial_limit = health["initial_group_limit"] == true;
+            let groups = health["groups"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let missing = due && health["last_test"]["http_status"] == 404;
+            let requested = if missing || (initial_limit && !due) {
+                let after = health["last_test"]["model"].as_str().filter(|_| missing);
+                let Some(model) = self.panel.next_probe_model(env, after, groups, now) else {
+                    continue;
+                };
+                Some(model)
+            } else if initial_limit {
+                None
+            } else {
+                self.scheduler().recheck_model(id)
+            };
             if !due
                 && requested.is_none()
                 && !(health["status"] == "initializing" && health["next_probe_at_ms"].is_null())
             {
                 continue;
             }
-            let account_probe =
-                health["status"] == "restricted" || !health["runtime_fault"].is_null();
+            let account_probe = (health["status"] == "restricted" && !initial_limit)
+                || !health["runtime_fault"].is_null();
             if account_probe && !due {
                 continue;
             }
-            let mut group = None;
+            let mut group = requested
+                .as_deref()
+                .filter(|_| initial_limit)
+                .and_then(|model| self.scheduler().quota_group(model));
             if due && !account_probe && requested.is_none() {
-                group = health["groups"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
+                group = groups
+                    .iter()
                     .filter_map(|g| {
                         let at = g["recovery"]["next_probe_at_ms"].as_i64()?;
                         let scope = g["scope"]["id"].as_str()?;
-                        (at <= now && self.panel.test_model(env, None, Some(scope)).is_some())
-                            .then_some((at, scope))
+                        (at <= now
+                            && self
+                                .panel
+                                .test_model(env, None, None, |model| {
+                                    self.scheduler().quota_group(model).as_deref() == Some(scope)
+                                })
+                                .is_some())
+                        .then_some((at, scope))
                     })
                     .min_by_key(|(at, _)| *at)
                     .map(|(_, scope)| scope.to_owned());

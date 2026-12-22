@@ -32,6 +32,18 @@ impl SchedulerEngine {
         self.health_tracker.uses_gemini_model_test(node_key)
     }
 
+    /// Only transfer the intent to test. The receiver resolves its own current credential.
+    pub fn request_gemini_recheck(&self, key: &str, model: &str) {
+        if self.uses_gemini_model_test(key)
+            && let Some(rt) = self.nodes.get(key)
+        {
+            rt.inner
+                .lock()
+                .gemini_recheck
+                .get_or_insert_with(|| model.into());
+        }
+    }
+
     pub fn credential_health_mode_for(&self, node_key: &str) -> CredentialHealthMode {
         let snap = self.config.load();
         snap.get_node(node_key)
@@ -105,9 +117,20 @@ impl SchedulerEngine {
     ) -> usize {
         let now = self.now_ms();
         let hydrated = self.health_tracker.hydrate(states, now);
+        let snap = self.config.load();
+        let mut seen = HashSet::new();
+        for key in snap.raw.gemini_turn_bindings.keys() {
+            if self.uses_gemini_model_test(key) {
+                self.replay_enforced_health_verdict(
+                    key,
+                    NodeType::GeminiEnv,
+                    &snap.raw.credential_health,
+                    now,
+                );
+                seen.insert(key.as_str());
+            }
+        }
         if hydrated > 0 {
-            let snap = self.config.load();
-            let mut seen = HashSet::new();
             for dto in states {
                 if !seen.insert(dto.node_key.as_str()) {
                     continue;
