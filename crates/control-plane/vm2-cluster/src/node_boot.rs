@@ -714,12 +714,12 @@ pub async fn ensure_remote_egress(
 
 pub(crate) fn vm_slot_generation(vm: &JsValue) -> Option<String> {
     let g = js_s(vm, "slot_generation");
-    if !g.is_empty() {
-        return Some(g);
+    if !g.trim().is_empty() {
+        return Some(g.trim().to_owned());
     }
     let c = js_s(vm, "created_at");
-    if !c.is_empty() {
-        return Some(c);
+    if !c.trim().is_empty() {
+        return Some(c.trim().to_owned());
     }
     None
 }
