@@ -494,6 +494,11 @@ describe('简明巡检的额度、原因与主按钮', () => {
         ...over,
       },
     })
+  const reauth = {
+    account_health: { status: 'reauth_required', reason: 'invalid_grant' },
+    availability_state: 'unavailable',
+    schedulable: false,
+  } as const
   const readings = (slot: Vm) => {
     const quota = slotQuota(slot, now)
     return quota.kind === 'readings' ? quota.items : quota.reason
@@ -535,7 +540,7 @@ describe('简明巡检的额度、原因与主按钮', () => {
     expect(readings(vm({ has_token: false }))).toBe('vacant')
     expect(readings(vm({ credential_mode: 'apikey' }))).toBe('metered')
     expect(readings(gemini({ auth_method: 'api_key' }))).toBe('metered')
-    expect(readings(gemini({ auth_state: 'reauth_required' }))).toBe('dead')
+    expect(readings(gemini(reauth))).toBe('dead')
     const stale = gemini({
       quota_status: {
         state: 'available',
@@ -611,40 +616,30 @@ describe('简明巡检的额度、原因与主按钮', () => {
     expect(slotReason(off({ warmup }), now)).toBe('已手动暂停调度 · 预热暂停')
   })
 
-  it('Google 环境还能接单时，资格提示和最近推理失败也要写出来', () => {
-    const failed = {
-      state: 'failed',
-      model: 'gemini-3-pro',
-      started_at: '2026-12-01T00:00:00Z',
-      finished_at: '2026-12-01T00:01:00Z',
-      error_code: 'gemini_proxy_error',
-    } as NonNullable<Vm['gemini']>['last_inference']
-    const account = (eligibility: string | null, validation_url?: string) =>
-      ({
-        state: 'ok',
-        checked_at: '2026-12-01T00:00:00Z',
-        quotas: [],
-        eligibility,
-        validation_url,
-      }) as unknown as NonNullable<Vm['gemini']>['account']
-    const reason = (over: Partial<NonNullable<Vm['gemini']>>) => {
-      const vm = gemini(over)
-      expect(vmListState(vm)).toBe('normal')
-      return slotReason(vm, now)
-    }
-    expect(reason({ last_inference: failed })).toBe('代理连接错误')
-    expect(
-      reason({
-        last_inference: failed,
-        account: account('client_unsupported'),
-      })
-    ).toContain('UNSUPPORTED_CLIENT')
+  it('Google 运行故障和模型测试受限分别显示健康管理给出的原因', () => {
+    const proxy = gemini({
+      availability_state: 'unavailable',
+      account_health: {
+        status: 'available',
+        runtime_fault: 'gemini_proxy_error',
+      },
+    })
+    expect(vmListState(proxy)).toBe('unavailable')
+    expect(slotReason(proxy, now)).toBe('代理连接错误')
+    const blocked = gemini({
+      availability_state: 'unavailable',
+      account_health: { status: 'restricted', reason: 'UNSUPPORTED_CLIENT' },
+    })
+    expect(vmListState(blocked)).toBe('unavailable')
+    expect(slotReason(blocked, now)).toContain('UNSUPPORTED_CLIENT')
     // 只有核验链接的提示不代表账号有问题。
-    expect(
-      reason({
-        account: account(null, 'https://accounts.google.com/v3/signin/x'),
-      })
-    ).not.toContain('核验')
+    const healthy = gemini({
+      availability_state: 'available',
+      account_health: { status: 'available' },
+      validation_url: 'https://accounts.google.com/v3/signin/x',
+    })
+    expect(vmListState(healthy)).toBe('normal')
+    expect(slotReason(healthy, now)).not.toContain('核验')
   })
 
   it('状态只由模型降级造成时，不重复写原因', () => {
@@ -691,14 +686,10 @@ describe('简明巡检的额度、原因与主按钮', () => {
     expect(broken('license_invalid')).toBe('service')
     expect(broken('proxy_not_ready')).toBe('service')
     expect(broken('auth_dead')).toBe('reauth')
-    expect(slotAction(gemini({ auth_state: 'reauth_required' })).kind).toBe(
-      'reauth'
+    expect(slotAction(gemini(reauth)).kind).toBe('reauth')
+    expect(slotAction(gemini({ ...reauth, auth_method: 'api_key' })).kind).toBe(
+      'detail'
     )
-    expect(
-      slotAction(
-        gemini({ auth_state: 'reauth_required', auth_method: 'api_key' })
-      ).kind
-    ).toBe('detail')
     expect(slotAction(gemini({ auth_state: 'disabled' })).kind).toBe('enable')
   })
 

@@ -242,15 +242,20 @@ function stateReason(vm: Vm, now: number): string {
       if (vm.gemini.auth_state === 'disabled') return '已停用'
       if (vmManuallyOff(vm)) return '已手动暂停调度'
       const status = geminiAccountStatus(vm.gemini, vm.unschedulable_text)
-      const probe = vm.gemini.account_health?.next_probe_at_ms
-      if (probe && status.blocker) {
-        return `${status.blocker} · ${probe > now ? `${shortWait(probe, now)}后复测` : '待复测'}`
-      }
-      return (
-        geminiGoogleAccountBadge(vm.gemini)?.label ??
-        status.blocker ??
-        status.authorization.text
+      const health = vm.gemini.account_health
+      if (status.runtimeFault) return status.runtimeFault
+      if (
+        health?.status === 'initializing' &&
+        vm.gemini.models_discovered !== true
       )
+        return '尚未拉取模型，不能调度'
+      const reason =
+        geminiGoogleAccountBadge(vm.gemini)?.label ?? status.blocker
+      const probe = vm.gemini.account_health?.next_probe_at_ms
+      if (probe && reason) {
+        return `${reason} · ${probe > now ? `${shortWait(probe, now)}后复测` : '待复测'}`
+      }
+      return reason ?? status.authorization.text
     }
     if (!vm.has_token) return '无凭证，等待导入'
     if (vmManuallyOff(vm)) return '已手动暂停调度'

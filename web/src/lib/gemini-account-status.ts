@@ -242,8 +242,8 @@ export type GeminiAccountHealth = {
 }
 
 export type GoogleAccountBadge = {
-  kind: 'verification_required' | 'restricted'
-  label: '需验证' | '受限'
+  kind: 'verification_required' | 'banned' | 'restricted'
+  label: '需验证' | '已封禁' | '受限'
   url: string | null
   urlLabel: string | null
   title: string
@@ -1453,12 +1453,22 @@ export function geminiGoogleAccountBadge(
   if (health?.status !== 'restricted') return null
   const verify = safeGoogleValidationUrl(health.action_url)
   const appeal = safeGoogleAppealUrl(health.action_url)
-  if (!verify && !appeal) return null
+  const reason = health.reason?.toUpperCase()
+  const suspended =
+    reason === 'TOS_VIOLATION' ||
+    reason === 'ACCOUNT_SUSPENDED' ||
+    reason === 'GEMINI_ACCOUNT_SUSPENDED'
+  const verification = !!verify || reason === 'VALIDATION_REQUIRED'
+  if (!verification && !suspended && !appeal) return null
   return {
-    kind: verify ? 'verification_required' : 'restricted',
-    label: verify ? '需验证' : '受限',
+    kind: suspended
+      ? 'banned'
+      : verification
+        ? 'verification_required'
+        : 'restricted',
+    label: suspended ? '已封禁' : verification ? '需验证' : '受限',
     url: verify ?? appeal,
-    urlLabel: verify ? '去验证' : '去申诉',
+    urlLabel: verify ? '去验证' : appeal ? '去申诉' : null,
     title: health.reason || '受限',
   }
 }
@@ -1522,9 +1532,15 @@ export function geminiAccountStatus(
     environment.availability_state ?? 'unavailable'
   const restricted = environment.restricted === true
   const restrictReason = environment.restriction?.text ?? health?.reason ?? null
+  const fault = health?.runtime_fault
+  const runtimeFault =
+    fault && Object.prototype.hasOwnProperty.call(INFERENCE_ERROR_LABELS, fault)
+      ? INFERENCE_ERROR_LABELS[fault]
+      : (fault ?? null)
   const blocker =
+    runtimeFault ??
     environment.unschedulable_reason ??
-    health?.runtime_fault ??
+    health?.reason ??
     hostBlocker ??
     null
   const inference = inferenceTone(environment)
@@ -1533,11 +1549,11 @@ export function geminiAccountStatus(
     tone = { key: 'off', cls: 'off', text: '调度关' }
   } else if (health?.status === 'reauth_required') {
     tone = { key: 'reauth_required', cls: 'bad', text: '需重新登录' }
-  } else if (health?.runtime_fault) {
+  } else if (runtimeFault) {
     tone = {
       key: 'runtime_fault',
       cls: 'bad',
-      text: `运行故障 · ${health.runtime_fault}`,
+      text: `运行故障 · ${runtimeFault}`,
     }
   } else if (health?.status === 'restricted') {
     tone = { key: 'cool', cls: 'caution', text: '受限' }
@@ -1554,6 +1570,7 @@ export function geminiAccountStatus(
       ? `账号检查：${environment.account.state === 'ok' ? '正常' : environment.account.state === 'partial' ? '部分信息' : environment.account.state === 'reauth_required' ? '需重新授权' : '失败'} · ${environment.account.checked_at}`
       : '尚无账号检查记录',
     blocker,
+    runtimeFault,
     inference,
     lastInference: geminiLastTest(environment),
     availability,

@@ -696,6 +696,9 @@ function GeminiSection({ vm, now }: { vm: Vm; now: number }) {
           {status.inference.text}
           {tested ? <span className='ve-3'>{tested}</span> : null}
         </Item>
+        {status.runtimeFault ? (
+          <Item label='运行故障'>{status.runtimeFault}</Item>
+        ) : null}
         <Item
           label='最近业务成功'
           title={geminiEvidenceDetail(env) ?? undefined}
