@@ -475,7 +475,7 @@ function SchedCell({ vm, now }: { vm: Vm; now: number }) {
   const state = vmListState(vm)
   const base = slotReason(vm, now)
   const reason =
-    state === 'unavailable' && !vmManuallyOff(vm)
+    state === 'unavailable' && !vmManuallyOff(vm) && !vm.gemini?.account_health
       ? unavailableReasonDetail(vm, base)
       : base
   const deg = degradationKey(vm.openai_degradation ?? null)
