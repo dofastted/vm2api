@@ -491,6 +491,7 @@ impl OwnersStore for PgOwners {
 /// Embedded `SchedulerEngine` + topology resync view for the Gemini control plane.
 pub struct DispatchSchedulerView {
     pub engine: Arc<SchedulerEngine>,
+    pub host_count: Arc<dyn Fn() -> usize + Send + Sync>,
     pub on_resync: ResyncCallback,
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
 }
@@ -740,13 +741,8 @@ pub fn environment_restriction_of(node: Option<&LiveNodeSnapshot>, now: u64) -> 
 #[async_trait]
 impl SchedulerView for DispatchSchedulerView {
     fn known_environment_count(&self) -> usize {
-        self.engine
-            .config_snapshot()
-            .raw
-            .nodes
-            .iter()
-            .filter(|node| node.node_type == scheduler_proto::NodeType::GeminiEnv)
-            .count()
+        // The engine also contains standalone Google AI Plan nodes of type GeminiEnv.
+        (self.host_count)()
     }
 
     fn invalidate_catalog_cache(&self) {
@@ -1804,6 +1800,7 @@ pub struct GeminiInputs<'a> {
     pub slots: Arc<SlotPlane>,
     pub host: Arc<HostPlane>,
     pub engine: Arc<SchedulerEngine>,
+    pub host_count: Arc<dyn Fn() -> usize + Send + Sync>,
     pub on_resync: ResyncCallback,
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
     pub policy_store: Arc<PolicyStore>,
@@ -1906,6 +1903,7 @@ pub async fn build(i: GeminiInputs<'_>) -> GeminiPlane {
     }));
     deps.scheduler = Arc::new(DispatchSchedulerView {
         engine: Arc::clone(&i.engine),
+        host_count: i.host_count,
         on_resync: Arc::clone(&i.on_resync),
         routing: Arc::clone(&i.routing),
     });
@@ -3048,6 +3046,7 @@ mod tests {
         ));
         let view = DispatchSchedulerView {
             engine: engine.clone(),
+            host_count: Arc::new(|| 0),
             on_resync: Arc::new(|_| {}),
             routing: Arc::new(|| json!({})),
         };
@@ -3189,6 +3188,7 @@ mod tests {
         let counter = Arc::clone(&reads);
         let io_thread = std::thread::current().id();
         deps.scheduler = Arc::new(DispatchSchedulerView {
+            host_count: Arc::new(|| 0),
             engine: Arc::new(SchedulerEngine::new(
                 scheduler_core::EngineOptions::default(),
             )),
@@ -3440,10 +3440,11 @@ mod tests {
         let engine = Arc::new(SchedulerEngine::new(
             scheduler_core::EngineOptions::default(),
         ));
-        let nodes: Vec<Value> = (0..3)
+        let mut nodes: Vec<Value> = (0..3)
             .map(|i| {
                 json!({
                     "node_key": format!("gemini_env:gemini-batch-{i}"),
+                    "owner_id": vm2_schedcfg::PLATFORM_OWNER_SENTINEL,
                     "node_type": "gemini_env",
                     "node_id": format!("gemini-batch-{i}"),
                     "provider": "google",
@@ -3452,6 +3453,11 @@ mod tests {
                 })
             })
             .collect();
+        nodes.push(json!({
+            "node_key": "gemini_env:standalone", "node_type": "gemini_env",
+            "node_id": "standalone", "provider": "google", "protocol": "gemini",
+            "plan_tier": "google_ai_ultra", "capacity": { "max_concurrency": 4 }
+        }));
         engine.bootstrap(scheduler_proto::BootstrapRequest {
             controller_epoch: compact_str::CompactString::const_new("ep-gemini-batch"),
             role: scheduler_proto::Role::Leader,
@@ -3466,9 +3472,11 @@ mod tests {
         });
         let view = DispatchSchedulerView {
             engine,
+            host_count: Arc::new(|| 3),
             on_resync: Arc::new(|_| {}),
             routing: Arc::new(|| json!({})),
         };
+        assert_eq!(view.known_environment_count(), 3);
         let ids: Vec<String> = ["gemini-batch-0", "gemini-batch-2", "gemini-absent", ""]
             .iter()
             .map(|s| (*s).to_owned())

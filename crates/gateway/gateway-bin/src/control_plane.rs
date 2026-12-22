@@ -832,6 +832,7 @@ impl ControlPlaneRuntime {
                 host: Arc::clone(&host_plane),
                 engine: Arc::clone(&engine),
                 on_resync: wired.gemini_resync_callback(Arc::clone(&on_resync)),
+                host_count: wired.gemini_host_count_callback(),
                 routing: Arc::clone(&live_routing),
                 policy_store: Arc::clone(&policy_store),
                 loopback_router: loopback_router.clone(),

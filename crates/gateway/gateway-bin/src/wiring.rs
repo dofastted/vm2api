@@ -1798,6 +1798,17 @@ impl RustTopologyController {
         self.inner.pushed.lock().reset();
     }
 
+    fn known_host_environments(&self) -> usize {
+        self.inner
+            .gemini_host
+            .lock()
+            .inventory
+            .last
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < GEMINI_HOST_LIST_MAX_AGE)
+            .map_or(0, |(_, view)| view.environments.len())
+    }
+
     async fn gather(
         &self,
         config_version: u64,
@@ -4534,6 +4545,15 @@ impl WiredGatewayRuntime {
             return Err("standby Node topology unavailable before scheduler hydration");
         }
         Ok(())
+    }
+
+    pub(crate) fn gemini_host_count_callback(&self) -> Arc<dyn Fn() -> usize + Send + Sync> {
+        let controller = self.rust_topology_controller.clone();
+        Arc::new(move || {
+            controller
+                .as_ref()
+                .map_or(0, RustTopologyController::known_host_environments)
+        })
     }
 
     pub(crate) fn gemini_resync_callback(
