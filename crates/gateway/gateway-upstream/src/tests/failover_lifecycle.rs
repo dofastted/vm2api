@@ -964,12 +964,19 @@ pub(super) async fn failover_sticky_rejected_betas_atomic_strip_and_same_account
                             .to_owned();
                         beta_store.lock().unwrap().push(beta_hdr);
 
-                        if hit_no == 1 || hit_no == 4 {
-                            let message = if hit_no == 1 {
-                                "Unexpected value(s) 'advanced-tool-use-2025-11-20' for the 'anthropic-beta' header.\nMissing required anthropic-beta header: inline-tools-2026-09-15, structured-outputs-2025-12-15"
-                            } else {
-                                "messages.3.content.1.tool_addition.tool: a `tool_definition` requires anthropic-beta: inline-tools-2026-09-15"
-                            };
+                        let error = match hit_no {
+                            1 => Some(
+                                "Unexpected value(s) 'advanced-tool-use-2025-11-20' for the 'anthropic-beta' header.\nMissing required anthropic-beta header: inline-tools-2026-09-15, structured-outputs-2025-12-15",
+                            ),
+                            4 => Some(
+                                "messages.3.content.1.tool_addition.tool: a `tool_definition` requires anthropic-beta: inline-tools-2026-09-15",
+                            ),
+                            6 => Some(
+                                "tools.0.strict requires anthropic-beta: structured-outputs-2025-12-15, advanced-tool-use-2025-11-20 is invalid for the anthropic-beta header",
+                            ),
+                            _ => None,
+                        };
+                        if let Some(message) = error {
                             let err_body = Bytes::from(serde_json::json!({
                                 "type": "error", "error": {"type": "invalid_request_error", "message": message}
                             }).to_string());
@@ -1116,7 +1123,7 @@ pub(super) async fn failover_sticky_rejected_betas_atomic_strip_and_same_account
             ["advanced-tool-use-2025-11-20"]
         );
     }
-    let captured = seen_betas.lock().unwrap();
+    let captured = seen_betas.lock().unwrap().clone();
     assert_eq!(captured.len(), 5);
     assert!(
         captured[3..]
@@ -1127,6 +1134,25 @@ pub(super) async fn failover_sticky_rejected_betas_atomic_strip_and_same_account
     assert!(!captured[1].contains("advanced-tool-use-2025-11-20"));
     assert!(!captured[2].contains("advanced-tool-use-2025-11-20"));
     assert_eq!(engine.health().active_leases, 0);
+
+    // A rejection after a comma must survive removal of the preceding requirement.
+    runner.clear_sticky_rejected_betas("acc-beta-1");
+    let UnifiedExecutionOutcome::Immediate(resp) = runner
+        .execute_unified(make_beta_req("req-beta-5"))
+        .await
+        .unwrap()
+    else {
+        panic!("expected immediate response after same-account retry");
+    };
+    assert_eq!(resp.status, StatusCode::OK);
+    assert_eq!(
+        runner.sticky_rejected_betas_for("acc-beta-1"),
+        ["advanced-tool-use-2025-11-20"]
+    );
+    let captured = seen_betas.lock().unwrap();
+    assert_eq!(captured.len(), 7);
+    assert!(captured[5].contains("advanced-tool-use-2025-11-20"));
+    assert!(!captured[6].contains("advanced-tool-use-2025-11-20"));
 
     server_task.abort();
 }
