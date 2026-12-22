@@ -1025,6 +1025,25 @@ pub struct SlotAssembleInputs<'a> {
     pub leader: bool,
 }
 
+fn pg_mirror(store: &Store, root: String, clock: Arc<dyn SlotClock>) -> PgVmMirror {
+    let pool = store.db().pool(vm2_store::pool::PoolRole::Write).clone();
+    let store = store.clone();
+    PgVmMirror::new(
+        pool,
+        root,
+        clock,
+        None,
+        Arc::new(move |id| {
+            let store = store.clone();
+            Box::pin(async move {
+                let change = store.vms().remove(&id).await.map_err(|e| e.to_string())?;
+                change.publish(store.cache().as_ref());
+                Ok(())
+            })
+        }),
+    )
+}
+
 /// Build the slot control plane (see module docs). `leader` runs the startup reconcile.
 pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
     let env = i.env;
@@ -1040,12 +1059,7 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
             vm2_slot::identity::custom_spec::computer_specs_root(&root, &slot_env(env)),
         ),
     );
-    let mirror = Arc::new(PgVmMirror::new(
-        store.db().pool(vm2_store::pool::PoolRole::Write).clone(),
-        root.clone(),
-        clock.clone(),
-        None,
-    ));
+    let mirror = Arc::new(pg_mirror(store, root.clone(), clock.clone()));
     // H11: Node's `initVmDbSync` → `setVmWriteHook` (vm-db-sync.mjs:544-548): every slot-record
     // write is queued for the PG `vms` row, each flush ends with `notifyDbTablesMutated(['vms'])`
     // (the store's cache routing). Installed on the plane's store and as the process hook (stores
@@ -1340,6 +1354,112 @@ pub(crate) fn refresh_worker_bin<'a>(get: impl Fn(&str) -> Option<&'a str>) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pg_mirror_delete_and_retry_clear_slot_state_before_id_reuse() {
+        use vm2_slot::lifecycle::VmPgMirror;
+        let Ok(url) = std::env::var("TEST_PG_URL").or_else(|_| std::env::var("VM2API_TEST_PG_URL"))
+        else {
+            return;
+        };
+        let schema = format!("mirror_{}", uuid::Uuid::new_v4().simple());
+        let root = std::env::temp_dir().join(&schema);
+        let admin = gateway_store::build_pg_pool(&url, 1).unwrap();
+        let admin = admin.get().await.unwrap();
+        admin
+            .batch_execute(&format!("CREATE SCHEMA {schema}"))
+            .await
+            .unwrap();
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let url = format!("{url}{sep}options=-csearch_path%3D{schema}");
+        vm2_store::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(url.clone()),
+                ..Default::default()
+            },
+            &vm2_store::migrations::MigrateOptions {
+                source: vm2_store::migrations::MigrationSource::Embedded,
+                lock_scope: vm2_store::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let pool = gateway_store::build_pg_pool(&url, 2).unwrap();
+        let store = Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let mirror = pg_mirror(
+            &store,
+            root.to_string_lossy().into_owned(),
+            Arc::new(SlotSystemClock),
+        );
+        let db = pool.get().await.unwrap();
+        db.batch_execute("INSERT INTO vm_pools(id,name,created_at,updated_at) VALUES ('p','p','now','now');
+            INSERT INTO scheduler_pools(id,slug,name,config_version,created_at,updated_at) VALUES ('p','p','p',1,'now','now');").await.unwrap();
+        for version in 2..=3 {
+            db.batch_execute("INSERT INTO vms(id,vm_json) VALUES ('v','{}');
+                INSERT INTO vm_pool_members(pool_id,vm_id,created_at) VALUES ('p','v','now');
+                INSERT INTO account_runtime(account_id,vm_id,updated_at) VALUES ('a','v','now');
+                INSERT INTO sticky_sessions(key,vm_id) VALUES ('k','v');
+                INSERT INTO scheduler_pool_members(pool_id,node_type,node_id,created_at,updated_at) VALUES ('p','codex_vm','v','now','now');
+                INSERT INTO scheduler_node_penalties(node_type,node_id,reason,cooldown_until_ms,updated_at) VALUES ('codex_vm','v','quota',10,'now');
+                INSERT INTO scheduler_sticky_bindings(scope_kind,pool_id,model_family,identity_id,node_type,node_id,bound_at_ms,last_seen_ms,expires_at_ms) VALUES ('machine','p','m','i','codex_vm','v',1,1,10);
+                INSERT INTO codex_slot_runtime(vm_id,updated_at) VALUES ('v','now');").await.unwrap();
+            if version == 2 {
+                mirror.delete("v").await.unwrap();
+            } else {
+                db.batch_execute("ALTER TABLE sticky_sessions RENAME TO unavailable")
+                    .await
+                    .unwrap();
+                assert!(mirror.delete("v").await.is_err());
+                assert_eq!(mirror.pending_deletes(), ["v"]);
+                assert!(
+                    db.query_opt("SELECT 1 FROM codex_slot_runtime WHERE vm_id='v'", &[])
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+                db.batch_execute("ALTER TABLE unavailable RENAME TO sticky_sessions")
+                    .await
+                    .unwrap();
+                assert!(mirror.retry_pending().await.is_empty());
+            }
+            assert!(
+                store
+                    .vms()
+                    .list_d1_child_refs()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|(_, id, _)| id != "v")
+            );
+            assert!(db.query_opt("SELECT 1 FROM vms WHERE id='v' UNION SELECT 1 FROM codex_slot_runtime WHERE vm_id='v'", &[]).await.unwrap().is_none());
+            let row = db
+                .query_one(
+                    "SELECT config_version::int FROM scheduler_pools WHERE id='p'",
+                    &[],
+                )
+                .await
+                .unwrap();
+            assert_eq!(row.get::<_, i32>(0), version);
+        }
+        db.batch_execute("DROP TABLE codex_slot_runtime")
+            .await
+            .unwrap();
+        mirror.delete("v").await.unwrap();
+        admin
+            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     /// `GET /api/panel/cluster/nodes` field parity: Node's `_view` carries
     /// `memory_pressure: hostMemoryPressureOf(node.id)` = `{ level, ratio }` of a sampled node

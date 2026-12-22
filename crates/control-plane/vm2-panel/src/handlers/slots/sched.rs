@@ -639,16 +639,19 @@ pub async fn activate(
     // P1-6 (N2): Hold shared `active.json` pointer lock across atomic write AND runtime notification
     // so concurrent D3 stale-pointer cleanup can never race and remove a newly activated live slot.
     let write_ok = vm2_slot::vm_file::with_active_pointer_lock(&path, |_| {
-        if vm2_slot::vm_file::write_atomic_text(&path, &text, None).is_err() {
-            return false;
+        if !lc.deps.store.exists(&id) {
+            return Ok(false);
         }
+        vm2_slot::vm_file::write_atomic_text(&path, &text, None)?;
         if let Some(r) = svc.sched_runtime.as_ref() {
             r.active_changed(Some(&id));
         }
-        true
+        Ok::<_, std::io::Error>(true)
     });
-    if !matches!(write_ok, Ok(true)) {
-        return crate::response::internal_error();
+    match write_ok {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => return vm_not_found_make(),
+        Ok(Err(_)) | Err(_) => return crate::response::internal_error(),
     }
     json(
         StatusCode::OK,
