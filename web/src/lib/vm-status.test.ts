@@ -1309,7 +1309,7 @@ describe('credential-health unified verdict projection', () => {
     expect(poolStatus(vm).cls).toBe('bad')
   })
 
-  it('enforces Gemini verify_account over legacy geminiAccountStatus and validates action URLs', () => {
+  it('uses Gemini model-test health even with shared verdict enforcement enabled', () => {
     const now = Date.now()
     const vm = liveVm({
       id: 'gem-1',
@@ -1318,7 +1318,13 @@ describe('credential-health unified verdict projection', () => {
         id: 'gem-1',
         proxy_id: 'p1',
         name: 'Gemini 1',
-        status: 'ready',
+        status: 'restricted',
+        account_health: {
+          status: 'restricted',
+          reason: 'VALIDATION_REQUIRED',
+          action_url: 'https://accounts.google.com/signin/continue?sarp=1',
+        },
+        availability_state: 'unavailable',
         auth_state: 'authorized',
         auth_method: 'oauth',
         kernel_version: null,
@@ -1359,10 +1365,10 @@ describe('credential-health unified verdict projection', () => {
     })
     expect(availabilityStateOf(vm)).toBe('unavailable')
     expect(accountStatus(vm)).toMatchObject({
-      cls: 'bad',
-      text: '需验证账号',
+      cls: 'caution',
+      text: '受限',
     })
-    expect(poolStatus(vm).text).toBe('需验证账号')
+    expect(poolStatus(vm).text).toBe('受限')
     expect(
       isTrustedActionUrl('https://accounts.google.com/signin/continue?sarp=1')
     ).toBe(true)
