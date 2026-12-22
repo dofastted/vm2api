@@ -538,6 +538,10 @@ impl ClusterManager {
         self.leader.load(Ordering::SeqCst) && self.hooks.is_leader()
     }
 
+    fn is_leader_in(&self, epoch: u64) -> bool {
+        self.is_leader() && self.activation_epoch.load(Ordering::SeqCst) == epoch
+    }
+
     /// Update the local leadership flag (set `false` on standby boot or demotion before calling
     /// [`Self::demote_relays`]; set `true` or call [`Self::promote_to_leader`] on promotion).
     pub fn set_leader(&self, is_leader: bool) {
@@ -1177,10 +1181,11 @@ impl ClusterManager {
                 let Some(m) = me.upgrade() else { return };
                 tracing::info!(target: "cluster", "{}", json!({"event": "cluster-link", "node": nid, "state": st.as_str()}));
                 if st == LinkState::Ready {
+                    let epoch = m.activation_epoch.load(Ordering::SeqCst);
                     let _ = m.remote_host(&nid).await;
                     m.check_health(&nid).await;
                     // A reconnect keeps a healthy direct link's gate as it is (`onState`).
-                    if m.is_leader() && (!ssh_was_ready || !m.direct_healthy(&nid)) {
+                    if m.is_leader_in(epoch) && (!ssh_was_ready || !m.direct_healthy(&nid)) {
                         let _ = m.ensure_gate(&nid, false).await;
                     }
                     ssh_was_ready = true;
@@ -1202,9 +1207,10 @@ impl ClusterManager {
             let t = tokio::spawn(async move {
                 let Some(m) = me.upgrade() else { return };
                 if st == LinkState::Ready {
+                    let epoch = m.activation_epoch.load(Ordering::SeqCst);
                     let _ = m.remote_host(&nid).await;
                     m.check_health(&nid).await;
-                    if m.is_leader() {
+                    if m.is_leader_in(epoch) {
                         let _ = m.ensure_gate(&nid, false).await;
                     }
                 }
@@ -1362,7 +1368,7 @@ impl ClusterManager {
             return;
         }
         self.host_facts.lock().insert(id.to_string(), h.clone());
-        if self.node_platform(id).await != h.platform {
+        if self.node_platform(id).await != h.platform && self.is_leader() {
             let _ = self.repo.set_platform(id, &h.platform).await;
         }
     }
@@ -1737,9 +1743,10 @@ impl ClusterManager {
     /// ([`crate::gate::ensure_node_gate`]). During a blue/green overlap a changed gate is not
     /// recreated: the node is remembered and [`Self::run_deferred_gates`] retries it.
     pub async fn ensure_gate(&self, id: &str, strict: bool) -> ClusterResult<()> {
+        let epoch = self.activation_epoch.load(Ordering::SeqCst);
         self.ensure_gate_with(id, strict, |conn, cfg, overlap| async move {
             let host = self.remote_host(id).await?;
-            if !self.is_leader() {
+            if !self.is_leader_in(epoch) {
                 return Ok(None);
             }
             let docker = crate::docker_ssh::node_engine(&conn, &self.cfg.public_ip);
@@ -1773,8 +1780,9 @@ impl ClusterManager {
         // P1-1 / P2-1: Loop at most twice so if blue/green exclusivity arrives while an overlap
         // gate check is in flight (after `run_deferred_gates()` already drained), we immediately
         // re-run with `overlap = false` instead of orphaning `id` in an already-drained queue.
+        let epoch = self.activation_epoch.load(Ordering::SeqCst);
         for _pass in 0..2 {
-            if !self.is_leader() {
+            if !self.is_leader_in(epoch) {
                 return Ok(());
             }
             if self.node_platform(id).await == "darwin" {
@@ -1786,7 +1794,7 @@ impl ClusterManager {
             let Some(conn) = self.link(id).and_then(|l| l.conn()) else {
                 return Ok(());
             };
-            if !self.is_leader() {
+            if !self.is_leader_in(epoch) {
                 return Ok(());
             }
             let (overlap_before, epoch_before) = {
@@ -1796,14 +1804,17 @@ impl ClusterManager {
             match run_gate(conn.clone(), cfg.clone(), overlap_before).await {
                 Ok(None) => return Ok(()),
                 Ok(Some(result)) => {
-                    if !self.is_leader() {
+                    if !self.is_leader_in(epoch) {
                         return Ok(());
                     }
                     let same_conn = self
                         .link(id)
                         .and_then(|l| l.conn())
                         .is_some_and(|c| c.session.conn_id() == conn.session.conn_id());
-                    if !same_conn || !self.direct_config_matches(id, &cfg).await {
+                    if !same_conn
+                        || !self.direct_config_matches(id, &cfg).await
+                        || !self.is_leader_in(epoch)
+                    {
                         return Ok(());
                     }
                     if result.deferred {
@@ -1824,6 +1835,9 @@ impl ClusterManager {
                         self.deferred_gates.lock().ids.remove(id);
                     }
                     if cfg.cert_sha256.as_deref() != Some(result.cert_sha256.as_str()) {
+                        if !self.is_leader_in(epoch) {
+                            return Ok(());
+                        }
                         self.repo
                             .set_direct_link_cert(id, Some(&result.cert_sha256))
                             .await?;
@@ -4005,6 +4019,22 @@ mod standby_promotion_tests {
             dl.cert_sha256.as_deref(),
             Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
         );
+
+        // A gate result from before demotion must not pin its certificate even if leadership
+        // has already been regained by the time the SSH request finishes.
+        mgr.ensure_gate_with("node-g1", true, |_, _, _| async {
+            mgr.demote_relays(false);
+            mgr.set_leader(true);
+            Ok(Some(crate::gate::GateDeploy {
+                changed: true,
+                deferred: false,
+                image: "vm2api-slot:latest".into(),
+                cert_sha256: "stale".into(),
+            }))
+        })
+        .await
+        .unwrap();
+        assert_eq!(repo.direct_link("node-g1").await.unwrap().unwrap(), dl);
 
         mgr.stop(true).await;
         let _ = std::fs::remove_dir_all(&tmp);

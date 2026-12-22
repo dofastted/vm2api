@@ -2701,13 +2701,24 @@ impl CodexKernelSupervisor {
         let _ = self.stop_shared_codex_kernel_inner(false).await;
     }
 
-    pub async fn stop_all_codex_kernels(&self) {
-        self.shutting_down.store(true, Ordering::Release);
+    async fn stop_owned_per_slot_kernels(&self) {
         let vm_ids: Vec<String> = self.per_slot.lock().keys().cloned().collect();
         for id in vm_ids {
             // Shutdown guard: never stop detached per-slot processes we do not own.
             let _ = self.stop_per_slot_codex_kernel_inner(&id, false).await;
         }
+    }
+
+    /// After SIGUSR1 the successor can be serving long streams through our original daemon.
+    /// Let the supervisor drop its std::process::Child handle without signalling or unlinking it.
+    pub(crate) async fn shutdown_after_handover(&self) {
+        self.mark_shutting_down();
+        self.stop_owned_per_slot_kernels().await;
+    }
+
+    pub async fn stop_all_codex_kernels(&self) {
+        self.mark_shutting_down();
+        self.stop_owned_per_slot_kernels().await;
         self.stop_shared_codex_kernel().await;
     }
 
@@ -2825,6 +2836,20 @@ impl CodexKernelSupervisor {
     // Stale Binary Recycling (`recycleStaleCodexKernels`, SIGHUP / Handover)
     // ------------------------------------------------------------------------
 
+    fn owns_live_shared_listener(&self, socket: &Path) -> bool {
+        let Some(key) = socket_stat_key(socket) else {
+            return false;
+        };
+        self.shared.lock().child.as_mut().is_some_and(|managed| {
+            !managed.adopted
+                && managed.socket_key == Some(key)
+                && managed
+                    .child
+                    .as_mut()
+                    .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+        })
+    }
+
     /// Check running shared & per-slot `kin-codex-kernel` processes against the current effective
     /// binary digest (`codex_kernel_bin_path`), recycling any stale idle daemon when running as
     /// exclusive Leader. Re-reconciles `codex_vms` into the fresh shared daemon when provided.
@@ -2870,10 +2895,11 @@ impl CodexKernelSupervisor {
         // color still held `codex-shared-kernel.sock` with its old token -> health_timeout)
         // or when probing the socket timed out.
         let startup_incomplete = self.startup_reconcile_incomplete.load(Ordering::Acquire);
-        let shared_gone = is_exclusive_leader
+        let needs_shared = is_exclusive_leader
             && self.mode == CodexKernelMode::Shared
             && !codex_vms.is_empty()
-            && std::env::var("KIN_CRS_MOCK").ok().as_deref() != Some("1")
+            && std::env::var("KIN_CRS_MOCK").ok().as_deref() != Some("1");
+        let shared_gone = needs_shared
             && (startup_incomplete
                 || matches!(
                     tokio::time::timeout(
@@ -2920,8 +2946,10 @@ impl CodexKernelSupervisor {
                 if running_shared_digest.as_deref() == Some(target_digest.as_str()) {
                     self.shared_binary_recycle_pending
                         .store(false, Ordering::Release);
-                    recycled_shared = true;
-                    self.stats.recycle_performed.fetch_add(1, Ordering::Relaxed);
+                    if self.owns_live_shared_listener(&shared_paths.sock_path) {
+                        recycled_shared = true;
+                        self.stats.recycle_performed.fetch_add(1, Ordering::Relaxed);
+                    }
                 } else {
                     self.shared_binary_recycle_pending
                         .store(true, Ordering::Release);
@@ -2960,6 +2988,18 @@ impl CodexKernelSupervisor {
             }
         }
 
+        // An early HUP or heartbeat timeout can find a matching binary still owned by the
+        // old color. Keep the exclusive pass retryable until a local child owns the socket.
+        let verify_owner = |mut outcome: RecycleOutcome| {
+            if needs_shared
+                && outcome.is_verified_complete()
+                && !self.owns_live_shared_listener(&shared_paths.sock_path)
+            {
+                outcome.recycled_shared = false;
+                outcome.deferred.push("shared".to_owned());
+            }
+            outcome
+        };
         if !is_exclusive_leader || active_inflight > 0 {
             let mut deferred =
                 Vec::with_capacity(usize::from(shared_stale) + stale_per_slots.len());
@@ -2975,7 +3015,7 @@ impl CodexKernelSupervisor {
                 None
             };
             let checked = shared_gone || (is_exclusive_leader && skipped_reason.is_none());
-            return RecycleOutcome {
+            return verify_owner(RecycleOutcome {
                 checked,
                 recycled_shared,
                 recycled_per_slot: Vec::new(),
@@ -2983,7 +3023,7 @@ impl CodexKernelSupervisor {
                 failed,
                 skipped_reason,
                 current_digest,
-            };
+            });
         }
 
         if shared_stale {
@@ -3067,7 +3107,7 @@ impl CodexKernelSupervisor {
             }
         }
 
-        RecycleOutcome {
+        verify_owner(RecycleOutcome {
             checked: true,
             recycled_shared,
             recycled_per_slot,
@@ -3075,7 +3115,7 @@ impl CodexKernelSupervisor {
             failed,
             skipped_reason: None,
             current_digest,
-        }
+        })
     }
 
     // ------------------------------------------------------------------------

@@ -1988,6 +1988,62 @@ fn shared_and_per_slot_kernel_config_emit_ws_and_ingress_limits() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn draining_owner_preserves_adopted_kernel_and_early_hup_allows_later_recovery() {
+    let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+    let root = short_test_root("shared-bg");
+    let bin = root.0.join("bin").join(CODEX_KERNEL_BIN);
+    write_strict_mock_kernel(&bin, &root.0.join("argv.log"));
+    let supervisor = || {
+        let mut sup = CodexKernelSupervisor::new(root.0.clone());
+        sup.mode = CodexKernelMode::Shared;
+        sup.bin_override = Some(bin.clone());
+        sup
+    };
+    let old = supervisor();
+    let new = supervisor();
+    let original = old.ensure_shared_codex_kernel().await.unwrap();
+    let key = socket_stat_key(&original.socket_path).unwrap();
+    let slots = [json!({"id": "vm-bg", "enabled": true})];
+    let routing = json!({});
+    let adopted = new
+        .reconcile_shared_codex_accounts_verified(&slots, &routing, 1)
+        .await;
+    assert!(adopted.ok, "{adopted:?}");
+    assert_eq!(
+        new.ensure_shared_codex_kernel().await.unwrap().pid,
+        original.pid
+    );
+
+    for inflight in [0, 1] {
+        let early = new
+            .recycle_stale_codex_kernels(true, inflight, &slots, &routing)
+            .await;
+        assert_eq!(early.deferred, ["shared"]);
+        assert_eq!(early.to_handover_value()["verified"], false);
+    }
+    old.shutdown_after_handover().await;
+    assert_eq!(socket_stat_key(&original.socket_path), Some(key));
+    assert!(new.account_health("vm-bg").await.ok);
+    assert_eq!(
+        new.ensure_shared_codex_kernel().await.unwrap().pid,
+        original.pid
+    );
+
+    // Simulate the old container finally exiting after the early notification.
+    old.stop_shared_codex_kernel().await;
+    let recovered = new
+        .recycle_stale_codex_kernels(true, 0, &slots, &routing)
+        .await;
+    assert!(
+        recovered.is_verified_complete() && recovered.recycled_shared,
+        "{recovered:?}"
+    );
+    assert!(new.account_health("vm-bg").await.ok);
+    new.stop_all_codex_kernels().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn real_kin_codex_kernel_blue_green_handover_takeover() {
     let bin = std::env::var("KIN_CODEX_REAL_KERNEL_TEST_BIN")
         .ok()
