@@ -895,6 +895,10 @@ class SessionLayoutTests(unittest.TestCase):
         self.h.uid_base = self.h.egress_uid = self.fx.uid
         self.h.lock = threading.RLock()
         self.h.environments = {"slot": self.env}
+        self.env.update(proxy_id="fixture", account={"expires_at": 1})
+        self.h.last_inference = {}
+        self.h.state_file = root / "environments.json"
+        self.h.view = lambda env: dict(env)
         self.h.runs, self.h.active_infers, self.h.terminals = {}, {}, {}
         self.h.runtime_policy = {}
         self.h.ensure_payload = lambda **kw: None
@@ -1003,7 +1007,7 @@ class SessionLayoutTests(unittest.TestCase):
         rotated["token"]["expiry"] = "2100-01-01T00:00:00Z"
         child.write_text(json.dumps(rotated))
         self.assertTrue(sync())
-        self.assertEqual(self.source.read_bytes(), child.read_bytes())
+        self.assertEqual(json.loads(self.source.read_bytes()), {**unified_doc(), **rotated})
         rotated["token"]["expiry"] = "2101-01-01T00:00:00Z"
         self.fx.write(self.source.name, rotated)
         self.assertFalse(sync())
@@ -1024,6 +1028,44 @@ class SessionLayoutTests(unittest.TestCase):
         self.assertFalse(self.h._sync_profile_token(self.env, run, initial_bytes=original))
         self.assertFalse(any((self.fx.token_dir / n).exists() for n in host.TOKEN_NAMES))
 
+    def test_writeback_merges_current_hints_with_millisecond_precision(self):
+        for flat in (False, True):
+            with self.subTest(flat=flat):
+                original = unified_doc()
+                if flat:
+                    original.update(original.pop("token"))
+                self.fx.write(self.source.name, original)
+                auth = self.auth()
+                run = self.start(auth=auth)
+                current = dict(original, principal_email="synthetic@example.invalid",
+                               oauth_client_key="consumer", oauth_client_id=CONSUMER_ID)
+                current.get("token", current)["expiry"] = "2100-01-01T00:00:00.123Z"
+                self.fx.write(self.source.name, current)
+                rotated = legacy_doc("synthetic-rotated")["token"]
+                rotated["expiry"] = "2100-01-01T00:00:00.124567890Z"
+                child = run.directory / account.TOKEN_DIR / self.source.name
+                child.write_text(json.dumps({"token": rotated} if flat else rotated))
+                self.assertTrue(self.h._sync_profile_token(self.env, run, initial_bytes=auth[1]))
+                saved = json.loads(self.source.read_bytes())
+                for key in ("oauth_client_key", "oauth_client_id", "principal_email", "unified", "auth_method"):
+                    self.assertEqual(saved[key], current[key])
+                self.assertEqual(saved.get("token", saved)["access_token"], "synthetic-rotated")
+                self.assertEqual(account._token_expiry_ms(saved), 4102444800124)
+                self.assertEqual(self.h._profile_credential_health(self.env)["expires_at"], 4102444800124)
+
+    def test_writeback_rejects_changed_identity_and_marker(self):
+        auth = self.auth()
+        run = self.start(auth=auth)
+        child = run.directory / account.TOKEN_DIR / self.source.name
+        rotated = legacy_doc("synthetic-rotated")
+        rotated["token"]["expiry"] = "2100-01-01T00:00:00Z"
+        child.write_text(json.dumps(dict(rotated, principal_email="other@example.invalid")))
+        self.assertFalse(self.h._sync_profile_token(self.env, run, initial_bytes=auth[1]))
+        child.write_text(json.dumps(rotated))
+        self.marker.write_bytes(b"replaced")
+        self.assertFalse(self.h._sync_profile_token(self.env, run, initial_bytes=auth[1]))
+        self.assertEqual(self.source.read_bytes(), auth[1])
+
     def test_failed_models_run_preserves_valid_rotation_before_close(self):
         run = self.start()
         child = run.directory / account.TOKEN_DIR / self.source.name
@@ -1037,7 +1079,49 @@ class SessionLayoutTests(unittest.TestCase):
         ):
             self.h.pull_models(self.env, "http://proxy.invalid:8080")
         close.assert_called_once()
-        self.assertEqual(self.source.read_bytes(), child.read_bytes())
+        self.assertEqual(json.loads(self.source.read_bytes())["token"], json.loads(child.read_bytes())["token"])
+        self.assertEqual(json.loads(self.h.state_file.read_bytes())["slot"]["account"]["expires_at"],
+                         "2099-01-01T00:00:00.000Z")
+
+    def test_models_and_usage_persist_expiry_for_the_live_profile_only(self):
+        for usage in (False, True):
+            for replaced in (False, True):
+                with self.subTest(usage=usage, replaced=replaced):
+                    self.env.update(profile="profile", account={"expires_at": 1})
+                    self.fx.write(self.source.name, unified_doc())
+                    run = self.start()
+                    rotated = legacy_doc("synthetic-rotated")
+                    rotated["token"]["expiry"] = "2100-01-01T00:00:00.456Z"
+                    (run.directory / account.TOKEN_DIR / self.source.name).write_text(json.dumps(rotated))
+
+                    def poll():
+                        if replaced:
+                            self.env["profile"] = "replacement"
+                        return {"state": "completed", "models": ["gemini-3-flash"], "parsed": {"groups": []}}
+
+                    with (
+                        patch.object(host, "Headless", return_value=run),
+                        patch.object(host, "invocation_module"),
+                        patch.object(self.h, "_remember_runtime_proxy"),
+                        patch.object(self.h, "_start_usage_probe_run", return_value=run),
+                        patch.object(run, "poll", side_effect=poll),
+                        patch.object(run, "close"),
+                    ):
+                        def probe():
+                            proxy = "http://proxy.invalid:8080"
+                            if usage:
+                                return self.h.usage_probe_request({"id": "slot", "proxy_url": proxy})
+                            return self.h.pull_models(self.env, proxy)
+
+                        if replaced:
+                            with self.assertRaises(host.Failure) as err:
+                                probe()
+                            self.assertEqual(err.exception.status, 409)
+                            self.assertEqual(self.env["account"]["expires_at"], 1)
+                        else:
+                            probe()
+                            saved = json.loads(self.h.state_file.read_bytes())["slot"]
+                            self.assertEqual(saved["account"]["expires_at"], "2100-01-01T00:00:00.456Z")
 
     def test_shard_and_live_layout_switch_and_direct_mount(self):
         shard = host.CragDaemonShard.__new__(host.CragDaemonShard)
