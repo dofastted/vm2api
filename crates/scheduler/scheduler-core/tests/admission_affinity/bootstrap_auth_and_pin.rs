@@ -417,7 +417,7 @@ async fn resource_session_returns_to_later_account_but_not_channel() {
             ..Default::default()
         });
         snap.nodes
-            .push(node_cfg(key, ty, id, Provider::Anthropic, 4, 4, 4));
+            .push(node_cfg(key, ty, id, Provider::Anthropic, 4, 1, 4));
         req.api_key_scope.allowed_pool_ids.push(id.into());
         req.api_key_scope.allowed_node_keys.push(key.into());
         req.api_key_scope.resource_routes.push(ResourceRoute {
@@ -433,6 +433,54 @@ async fn resource_session_returns_to_later_account_but_not_channel() {
         config_snapshot: snap,
         ..Default::default()
     });
+    // Both pools keep a live binding after the switch back to A. Exercise actual
+    // capacity pressure so the losing pool remains eligible on the following turn.
+    req.no_queue = true;
+    for (turn, busy, expected, prior, generation) in [
+        (1, None, "a", None, 1),
+        (2, Some("a"), "b", Some("claude_vm:a"), 2),
+        (3, None, "b", Some("claude_vm:b"), 2),
+        (4, Some("b"), "a", Some("claude_vm:b"), 3),
+        (5, None, "a", Some("claude_vm:a"), 3),
+    ] {
+        let blocker = if let Some(pool) = busy {
+            let other = base_req(
+                &format!("busy-{pool}"),
+                pool,
+                "claude-sonnet-4",
+                ModelFamily::Claude,
+                "other",
+                None,
+            );
+            Some(eng.acquire(other).await.unwrap())
+        } else {
+            None
+        };
+        req.request_id = format!("turn-{turn}").into();
+        let resp = eng.acquire(req.clone()).await.unwrap();
+        assert_eq!(resp.resolved_pool_id, expected, "turn {turn}");
+        assert_eq!(resp.prior_node_key.as_deref(), prior, "turn {turn}");
+        assert_eq!(resp.sticky_generation, generation, "turn {turn}");
+        eng.commit(CommitRequest {
+            lease_id: resp.lease_id.clone(),
+        });
+        release_ok(&eng, &resp.lease_id);
+        if let Some(blocker) = blocker {
+            release_ok(&eng, &blocker.lease_id);
+        }
+    }
+    let reset = eng.delete_sticky(&StickyQuery {
+        session_id: Some(req.session_id.clone()),
+        ..Default::default()
+    });
+    assert_eq!(reset.deleted, 2);
+    req.request_id = "after-reset".into();
+    let after_reset = eng.acquire(req.clone()).await.unwrap();
+    assert!(after_reset.prior_node_key.is_none());
+    assert_eq!(after_reset.reset_generation, 3);
+    assert_eq!(after_reset.sticky_generation, 4);
+    release_ok(&eng, &after_reset.lease_id);
+
     for (id, session, skipped, expected) in [
         ("first", "account", 1, "b"),
         ("second", "account", 0, "b"),

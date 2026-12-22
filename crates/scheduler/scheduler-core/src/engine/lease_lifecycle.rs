@@ -48,8 +48,18 @@ impl SchedulerEngine {
         event_kind: SchedulerEventKind,
     ) -> AcquireResponse {
         let now = self.now_ms();
+        // A return to a previously used pool is still an account switch. Its local
+        // binding can predate the last turn and would reuse an old outbound epoch.
+        let cross_pool_account = !req.api_key_scope.resource_routes.is_empty()
+            && slot.node_type != NodeType::ApiEndpoint
+            && !explain.is_downgraded;
         let prior_info = self
-            .resolve_prior_session_stick(&slot.session_key, &req.origin_pool_id, now)
+            .resolve_prior_session_stick(
+                &slot.session_key,
+                &req.origin_pool_id,
+                now,
+                cross_pool_account,
+            )
             .or_else(|| {
                 let lid = req
                     .legacy_session_id
@@ -65,7 +75,12 @@ impl SchedulerEngine {
                 if legacy_key == slot.session_key {
                     return None;
                 }
-                self.resolve_prior_session_stick(&legacy_key, &req.origin_pool_id, now)
+                self.resolve_prior_session_stick(
+                    &legacy_key,
+                    &req.origin_pool_id,
+                    now,
+                    cross_pool_account,
+                )
             });
         let prior_node_key = prior_info.as_ref().map(|(nk, _)| nk.clone());
         let prior_generation = prior_info.as_ref().map(|(_, g)| *g).unwrap_or(0);
