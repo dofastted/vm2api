@@ -78,6 +78,7 @@ vi.mock('@/hooks/use-mobile', () => ({
 }))
 vi.mock('./vm-actions-context', () => ({
   useVmActions: () => ({
+    openDetail: vi.fn(),
     openSupplierTag: vi.fn(),
     openSubscriptionExpiry: vi.fn(),
   }),

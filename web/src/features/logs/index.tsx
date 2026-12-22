@@ -38,6 +38,7 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { PageHeader } from '@/components/page-header'
+import { usePanelCapabilities } from '@/features/auth/capabilities'
 import { meQueryOptions } from '@/features/auth/queries'
 import { routingQueryOptions } from '@/features/settings/queries'
 import { ActiveSessionsList } from './active-sessions-list'
@@ -161,6 +162,7 @@ export function LogsPage() {
   const me = useQuery(meQueryOptions())
   const role = me.data?.role
   const isAdmin = role === 'admin' || role === 'super'
+  const { canExport } = usePanelCapabilities()
   const user = me.data?.user ?? ''
 
   const filters = useMemo(() => searchToFilters(search), [search])
@@ -530,15 +532,17 @@ export function LogsPage() {
               </button>
             </CollapsibleTrigger>
             <div className='flex flex-wrap items-center gap-1'>
-              <Button
-                variant='outline'
-                size='sm'
-                className='h-8 gap-1.5 text-xs'
-                onClick={() => setExportOpen(true)}
-              >
-                <Download className='h-3.5 w-3.5' />
-                导出
-              </Button>
+              {canExport ? (
+                <Button
+                  variant='outline'
+                  size='sm'
+                  className='h-8 gap-1.5 text-xs'
+                  onClick={() => setExportOpen(true)}
+                >
+                  <Download className='h-3.5 w-3.5' />
+                  导出
+                </Button>
+              ) : null}
               <div className='hidden md:inline-flex'>
                 <ColumnVisibilityDropdown
                   hidden={hiddenColumns}

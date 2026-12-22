@@ -39,6 +39,7 @@ import {
 } from '@/lib/vm-usage'
 import { Button } from '@/components/ui/button'
 import { StatusMark } from '@/components/status-mark'
+import { usePanelCapabilities } from '@/features/auth/capabilities'
 import { AutoStopBadge } from './auto-stop-badge'
 import { CredentialLifecycleStrip } from './credential-lifecycle-panel'
 import { GeminiRowDetailQuota } from './gemini-account-quota'
@@ -536,7 +537,13 @@ function CostCard({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
   )
 }
 
-function RowDetailAccountStatus({ vm }: { vm: Vm }) {
+function RowDetailAccountStatus({
+  vm,
+  readOnly,
+}: {
+  vm: Vm
+  readOnly: boolean
+}) {
   const code = slotCodeOf(vm)
   const email = slotRawEmail(vm)
   const statusTone = poolStatus(vm)
@@ -594,7 +601,7 @@ function RowDetailAccountStatus({ vm }: { vm: Vm }) {
             title={googleBadge.title}
           >
             <span>{googleBadge.label}</span>
-            {googleBadge.url && googleBadge.urlLabel ? (
+            {!readOnly && googleBadge.url && googleBadge.urlLabel ? (
               <a
                 href={googleBadge.url}
                 target='_blank'
@@ -710,11 +717,12 @@ export function VmRowDetail({
   vm: Vm
   accounts?: UsageAccountRow[]
   now: number
-  onOpenDetail: () => void
+  onOpenDetail?: () => void
   id: string
   theme?: VmPageTheme
 }) {
   const isOps = theme === 'ops'
+  const { readOnly } = usePanelCapabilities()
   const perms = useVmPerms()
   return (
     <div
@@ -729,17 +737,19 @@ export function VmRowDetail({
       )}
     >
       <div className='mb-2 flex flex-wrap items-center justify-between gap-2'>
-        <RowDetailAccountStatus vm={vm} />
-        {vm.gemini && <GeminiReauthAction vm={vm} />}
-        <Button
-          type='button'
-          variant='link'
-          size='sm'
-          className='h-6 px-0 text-xs'
-          onClick={onOpenDetail}
-        >
-          打开完整详情 →
-        </Button>
+        <RowDetailAccountStatus vm={vm} readOnly={readOnly} />
+        {!readOnly && vm.gemini && <GeminiReauthAction vm={vm} />}
+        {!readOnly && onOpenDetail && (
+          <Button
+            type='button'
+            variant='link'
+            size='sm'
+            className='h-6 px-0 text-xs'
+            onClick={onOpenDetail}
+          >
+            打开完整详情 →
+          </Button>
+        )}
       </div>
       {vm.auto_stop?.state === 'pending' ||
       vm.auto_stop?.state === 'completed' ? (
@@ -748,12 +758,12 @@ export function VmRowDetail({
             vmId={vm.id}
             isGemini={Boolean(vm.gemini)}
             autoStop={vm.auto_stop}
-            canCancel={Boolean(perms.power || perms.admin)}
+            canCancel={!readOnly && (perms.power || perms.admin)}
           />
         </div>
       ) : null}
       <div className='grid min-w-0 gap-3 lg:grid-cols-[1.3fr_1fr_1.1fr]'>
-        <HealthCard vm={vm} />
+        {!readOnly && <HealthCard vm={vm} />}
         <WindowsCard vm={vm} now={now} theme={theme} />
         <CostCard vm={vm} accounts={accounts} />
       </div>

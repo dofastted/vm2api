@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { homePathFor, navGroupsFor } from './sidebar-data'
+import { homePathFor, navGroupsFor, visibleNavGroups } from './sidebar-data'
 
 describe('sidebar permissions', () => {
   it('does not treat an explicit empty view list as unrestricted', () => {
@@ -29,10 +29,11 @@ describe('sidebar permissions', () => {
       '/statistics',
       '/logs',
     ])
-    expect(groups[1].items.map((item) => item.url)).toEqual([
-      '/vm',
-      '/lifecycles',
-    ])
+    // 账号生命周期是独立视图：裸 `vm` 不再带出它，归一后的 `/me` 会补上。
+    expect(groups[1].items.map((item) => item.url)).toEqual(['/vm'])
+    expect(
+      navGroupsFor(['vm', 'lifecycles'])[0].items.map((item) => item.url)
+    ).toEqual(['/vm', '/lifecycles'])
   })
 
   it('lands each role on 总览, else 虚拟机, else its first page', () => {
@@ -42,5 +43,23 @@ describe('sidebar permissions', () => {
     expect(homePathFor(['keys', 'logs'])).toBe('/logs')
     expect(homePathFor(['billing'])).toBe('/welcome')
     expect(homePathFor([])).toBe('/welcome')
+  })
+
+  it('shows nothing until /me arrives and nothing for an unknown role', () => {
+    expect(visibleNavGroups(null)).toEqual([])
+    expect(visibleNavGroups(undefined)).toEqual([])
+    expect(visibleNavGroups({ role: 'guest', views: ['overview'] })).toEqual([])
+    expect(visibleNavGroups({ views: null })).toEqual([])
+  })
+
+  it('normalises /me before filtering the sidebar', () => {
+    const urls = visibleNavGroups({
+      role: 'user',
+      views: ['/vm', 'keys'],
+    }).flatMap((group) => group.items.map((item) => item.url))
+    expect(urls).toEqual(['/vm', '/lifecycles', '/keys'])
+    expect(visibleNavGroups({ role: 'admin', views: null })).toEqual(
+      navGroupsFor(null)
+    )
   })
 })

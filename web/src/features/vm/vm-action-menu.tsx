@@ -135,6 +135,8 @@ export function VmActionMenu({
     </Tooltip>
   )
 
+  // 只读视图不出现任何操作入口。
+  if (actions.readOnly === true) return null
   if (vm.gemini) {
     const env = vm.gemini
     const canUsage =

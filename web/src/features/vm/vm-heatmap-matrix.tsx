@@ -407,10 +407,11 @@ const HeatCard = memo(function HeatCard({
   showSlotCode: boolean
   onToggleSelect?: (id: string, shiftKey: boolean) => void
   onToggle: (id: string) => void
-  onOpenDetail: (vm: Vm) => void
+  onOpenDetail?: (vm: Vm) => void
   onCardKeyDown: (e: KeyboardEvent<HTMLButtonElement>, vm: Vm) => void
 }) {
   const vm = m.vm
+  const readOnly = useVmActions().readOnly === true
   const label = scheduleStateLabel(vm)
   const restricted = isRestrictedSchedule(vm)
   const restrictLabel = restrictionBadgeText(vm)
@@ -542,7 +543,7 @@ const HeatCard = memo(function HeatCard({
               }}
             />
           </span>
-        ) : (
+        ) : onOpenDetail ? (
           <HeatTip label='打开详情页（Shift+Enter）'>
             <button
               type='button'
@@ -553,7 +554,7 @@ const HeatCard = memo(function HeatCard({
               <ExternalLink className='size-3.5' />
             </button>
           </HeatTip>
-        )}
+        ) : null}
         <span
           className={cn(
             'flex min-w-0 flex-1 items-center gap-[5px] overflow-hidden',
@@ -720,6 +721,7 @@ const HeatCard = memo(function HeatCard({
       <div className='flex min-h-4 min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-[11px] sm:h-4 sm:flex-nowrap sm:whitespace-nowrap pointer-coarse:min-h-7'>
         <SchedulableSwitch
           {...vmSchedulableProps(vm)}
+          readOnly={readOnly}
           className='relative z-[1]'
         />
         <span
@@ -763,7 +765,7 @@ const HeatCard = memo(function HeatCard({
               title={googleBadge.title}
             >
               <span>{googleBadge.label}</span>
-              {googleBadge.url && googleBadge.urlLabel ? (
+              {!readOnly && googleBadge.url && googleBadge.urlLabel ? (
                 <a
                   href={googleBadge.url}
                   target='_blank'
@@ -857,7 +859,7 @@ function HeatmapSectionGrid({
   selectedIds?: ReadonlySet<string>
   onToggleSelect?: (id: string, shiftKey: boolean) => void
   onToggle: (id: string) => void
-  onOpenDetail: (vm: Vm) => void
+  onOpenDetail?: (vm: Vm) => void
   onCardKeyDown: (e: KeyboardEvent<HTMLButtonElement>, vm: Vm) => void
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null)
@@ -943,7 +945,7 @@ function HeatmapSectionGrid({
               accounts={accounts}
               now={now}
               theme='ops'
-              onOpenDetail={() => onOpenDetail(m.vm)}
+              onOpenDetail={onOpenDetail && (() => onOpenDetail(m.vm))}
             />
           </div>
         ) : null}
@@ -1131,13 +1133,13 @@ export function VmHeatmapMatrix({
   }, [cards, grouped])
 
   const onToggleSelect = selection?.onToggle
-  const openDetail = actions.openDetail
+  const openDetail = actions.readOnly === true ? undefined : actions.openDetail
   const onCardKeyDown = useCallback(
     (e: KeyboardEvent<HTMLButtonElement>, vm: Vm) => {
       if (e.target !== e.currentTarget) return
       if (e.key === 'Enter' && e.shiftKey) {
         e.preventDefault()
-        openDetail(vm)
+        openDetail?.(vm)
         return
       }
       if (onToggleSelect && e.key === ' ') {
@@ -1389,14 +1391,18 @@ export function VmHeatmapMatrix({
             Enter
           </kbd>{' '}
           展开 / 收起，
-          <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
-            Shift
-          </kbd>
-          +
-          <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
-            Enter
-          </kbd>{' '}
-          详情页，
+          {openDetail && (
+            <>
+              <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
+                Shift
+              </kbd>
+              +
+              <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
+                Enter
+              </kbd>{' '}
+              详情页，
+            </>
+          )}
           <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
             Esc
           </kbd>{' '}

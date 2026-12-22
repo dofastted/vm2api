@@ -155,7 +155,10 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
         ) : null}
         <div className='ms-auto flex items-center gap-1.5 text-xs text-muted-foreground'>
           调度
-          <SchedulableSwitch {...vmSchedulableProps(vm)} />
+          <SchedulableSwitch
+            {...vmSchedulableProps(vm)}
+            readOnly={actions.readOnly === true}
+          />
         </div>
       </div>
       <p className='text-xs text-muted-foreground'>{restrictionCopy(vm)}</p>

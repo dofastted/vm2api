@@ -1,7 +1,16 @@
+import {
+  environmentManager,
+  QueryClient,
+  QueryObserver,
+} from '@tanstack/react-query'
 import type { PoolProxySnapshot, PoolSeatSnapshot, Vm } from '@/types/panel-vm'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { seatTitle, vmSessionOccupancy } from '@/lib/vm-status'
-import type { GeminiEnvironment } from '@/features/import/gemini-environments'
+import type {
+  GeminiEnvironment,
+  GeminiInventory,
+} from '@/features/import/gemini-environments'
+import { geminiInventoryOptions } from '@/features/import/gemini-operations'
 import {
   mergeGeminiEnvironmentSeat,
   mergeQuotaVm,
@@ -10,6 +19,7 @@ import {
   mergeSeatVm,
   parseSseFrames,
   patchDashboardVms,
+  patchGeminiInventorySeats,
   patchVmList,
   isLiveSeatQueryKey,
 } from './use-pool-seat-stream'
@@ -396,6 +406,52 @@ it('merges Rust two-state live fields (availability_state / restricted / restric
     ts: 3,
   })
   expect(same).toBe(next)
+})
+
+it('recovers the Google inventory after a host timeout while seats arrive every second', async () => {
+  const server = environmentManager.isServer()
+  environmentManager.setIsServer(() => false)
+  vi.useFakeTimers()
+  const client = new QueryClient()
+  const options = geminiInventoryOptions()
+  const load = vi
+    .fn<() => Promise<GeminiInventory>>()
+    .mockResolvedValueOnce({
+      available: false,
+      host_error: 'gemini_host_timeout',
+      environments: [],
+    })
+    .mockResolvedValue({
+      available: true,
+      environments: [{ id: 'gemini-1' } as GeminiEnvironment],
+    })
+  const observer = new QueryObserver(client, { ...options, queryFn: load })
+  const unsubscribe = observer.subscribe(() => {})
+  try {
+    await vi.advanceTimersByTimeAsync(0)
+    expect(observer.getCurrentResult().data?.available).toBe(false)
+    for (let i = 1; i <= 5; i++) {
+      await vi.advanceTimersByTimeAsync(1000)
+      client.setQueryData<GeminiInventory>(options.queryKey, (prev) =>
+        patchGeminiInventorySeats(prev, {
+          seats: {},
+          gemini_seats: {},
+          global_queue_depth: 0,
+          queue_max: 50,
+          ts: i,
+        })
+      )
+    }
+    expect(load).toHaveBeenCalledTimes(2)
+    expect(observer.getCurrentResult().data?.environments[0]?.id).toBe(
+      'gemini-1'
+    )
+  } finally {
+    unsubscribe()
+    client.clear()
+    vi.useRealTimers()
+    environmentManager.setIsServer(() => server)
+  }
 })
 
 it('merges live gemini_seats SSE updates onto GeminiEnvironment and preserves identity when unchanged', () => {

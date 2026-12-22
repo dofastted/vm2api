@@ -621,6 +621,7 @@ function unavailableReasonDetail(
 function SchedCell({ vm, now }: { vm: Vm; now: number }) {
   const actions = useVmActions()
   const perms = useVmPerms(actions.perms)
+  const readOnly = actions.readOnly === true
   const level = Number(vm.schedule_level)
   const levelOk = Number.isInteger(level) && level >= 1 && level <= 10
   const manual = vm.schedule_level_mode === 'manual'
@@ -667,7 +668,7 @@ function SchedCell({ vm, now }: { vm: Vm; now: number }) {
       >
         <OpenAiDegradationBadge vm={vm} compact />
       </span>
-      <SchedulableSwitch {...vmSchedulableProps(vm)} />
+      <SchedulableSwitch {...vmSchedulableProps(vm)} readOnly={readOnly} />
       <span
         className={cn(
           'inline-flex w-[64px] shrink-0 items-center gap-1 font-semibold',
@@ -702,7 +703,7 @@ function SchedCell({ vm, now }: { vm: Vm; now: number }) {
           title={googleBadge.title}
         >
           <span>{googleBadge.label}</span>
-          {googleBadge.url && googleBadge.urlLabel ? (
+          {!readOnly && googleBadge.url && googleBadge.urlLabel ? (
             <a
               href={googleBadge.url}
               target='_blank'
@@ -769,8 +770,8 @@ function SchedCell({ vm, now }: { vm: Vm; now: number }) {
         vm={vm}
         now={now}
         compact
-        canRecover={Boolean(perms.power || perms.admin)}
-        canUnban={Boolean(perms.admin)}
+        canRecover={!readOnly && (perms.power || perms.admin)}
+        canUnban={!readOnly && perms.admin}
       />
       {vm.auto_stop?.state === 'pending' ||
       vm.auto_stop?.state === 'completed' ? (
@@ -778,7 +779,7 @@ function SchedCell({ vm, now }: { vm: Vm; now: number }) {
           vmId={vm.id}
           isGemini={Boolean(vm.gemini)}
           autoStop={vm.auto_stop}
-          canCancel={Boolean(perms.power || perms.admin)}
+          canCancel={!readOnly && (perms.power || perms.admin)}
           compact
         />
       ) : null}
@@ -1485,27 +1486,31 @@ function AccountBadges({
         compact
         className='shrink-0'
       />
-      <GeminiMockBadge vm={vm} compact />
-      <SupplierBadge
-        vm={vm}
-        compact
-        showUntagged={isAfoMode}
-        onClick={
-          actions.openSupplierTag
-            ? () => actions.openSupplierTag?.(vm)
-            : undefined
-        }
-      />
-      <SubscriptionExpiryBadge
-        vm={vm}
-        now={now}
-        compact
-        onClick={
-          actions.openSubscriptionExpiry
-            ? () => actions.openSubscriptionExpiry?.(vm)
-            : undefined
-        }
-      />
+      {!actions.readOnly === true && (
+        <>
+          <GeminiMockBadge vm={vm} compact />
+          <SupplierBadge
+            vm={vm}
+            compact
+            showUntagged={isAfoMode}
+            onClick={
+              actions.openSupplierTag
+                ? () => actions.openSupplierTag?.(vm)
+                : undefined
+            }
+          />
+          <SubscriptionExpiryBadge
+            vm={vm}
+            now={now}
+            compact
+            onClick={
+              actions.openSubscriptionExpiry
+                ? () => actions.openSubscriptionExpiry?.(vm)
+                : undefined
+            }
+          />
+        </>
+      )}
     </>
   )
 }
@@ -1595,7 +1600,9 @@ function AccountCell({
 }
 
 function ExitCell({ vm }: { vm: Vm }) {
-  if (!vm.gemini) return <ProxyChip vm={vm} compact />
+  const actions = useVmActions()
+  if (actions.readOnly === true) return null
+  if (!vm.gemini) return <ProxyChip vm={vm} compact perms={actions.perms} />
   const geo = vm.gemini.computer_profile?.egress?.geo ?? null
   const geoChip = formatGeminiGeoChip(geo)
   const geoSource =
@@ -1619,7 +1626,7 @@ function ExitCell({ vm }: { vm: Vm }) {
     : undefined
   return (
     <>
-      <ProxyChip vm={vm} compact />
+      <ProxyChip vm={vm} compact perms={actions.perms} />
       {geoChip ? (
         <span
           className={cn(
@@ -2038,7 +2045,7 @@ type VmTableRowProps = {
   onRowKeyDown: (e: KeyboardEvent<HTMLElement>, vm: Vm) => void
   onRunRowAction: (e: { shiftKey?: boolean }, vm: Vm) => void
   onToggleExpand: (id: string) => void
-  onOpenDetail: (vm: Vm) => void
+  onOpenDetail?: (vm: Vm) => void
   virtualIndex?: number
   measureElement?: (el: HTMLDivElement | null) => void
 }
@@ -2134,17 +2141,19 @@ const VmTableRow = memo(function VmTableRow({
             !selectable && edgeShadow
           )}
         >
-          <Button
-            type='button'
-            size='icon'
-            variant='ghost'
-            className='size-6 text-muted-foreground hover:text-foreground pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11'
-            title='打开详情页（Shift+Enter）'
-            aria-label={`打开 ${vm.id} 详情页`}
-            onClick={() => onOpenDetail(vm)}
-          >
-            <ExternalLink className='size-3.5' />
-          </Button>
+          {onOpenDetail && (
+            <Button
+              type='button'
+              size='icon'
+              variant='ghost'
+              className='size-6 text-muted-foreground hover:text-foreground pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11'
+              title='打开详情页（Shift+Enter）'
+              aria-label={`打开 ${vm.id} 详情页`}
+              onClick={() => onOpenDetail(vm)}
+            >
+              <ExternalLink className='size-3.5' />
+            </Button>
+          )}
         </div>
         <div
           role='cell'
@@ -2169,7 +2178,7 @@ const VmTableRow = memo(function VmTableRow({
             detailId={detailId}
             selectable={selectable}
             onPrimaryAction={(e) => onRunRowAction(e, vm)}
-            onPrimaryShiftEnter={() => onOpenDetail(vm)}
+            onPrimaryShiftEnter={onOpenDetail && (() => onOpenDetail(vm))}
           />
         </div>
         {visibleCols.map((c) => (
@@ -2238,7 +2247,7 @@ const VmTableRow = memo(function VmTableRow({
               accounts={accounts}
               now={now}
               theme={theme}
-              onOpenDetail={() => onOpenDetail(vm)}
+              onOpenDetail={onOpenDetail && (() => onOpenDetail(vm))}
             />
           </div>
         </div>
@@ -2515,7 +2524,7 @@ export function VmTable({
   const expandedRef = useRef(expanded)
   expandedRef.current = expanded
   const onToggleSelect = selection?.onToggle
-  const openDetail = actions.openDetail
+  const openDetail = actions.readOnly === true ? undefined : actions.openDetail
   const setOpen = useCallback(
     (id: string, open: boolean) =>
       setExpanded((prev) => {
@@ -2862,7 +2871,7 @@ export function VmTable({
               </div>
             ) : null}
             <div role='columnheader' className={cn(stickyLeft, detailLeft)}>
-              <span className='sr-only'>详情页</span>
+              {openDetail && <span className='sr-only'>详情页</span>}
             </div>
             <div
               ref={firstColHeaderRef}
@@ -3228,14 +3237,18 @@ export function VmTable({
             Enter
           </kbd>{' '}
           展开 / 收起，
-          <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
-            Shift
-          </kbd>
-          +
-          <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
-            Enter
-          </kbd>{' '}
-          详情页，
+          {openDetail && (
+            <>
+              <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
+                Shift
+              </kbd>
+              +
+              <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
+                Enter
+              </kbd>{' '}
+              详情页，
+            </>
+          )}
           <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
             Esc
           </kbd>{' '}
