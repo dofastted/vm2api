@@ -156,6 +156,31 @@ pub struct Capacity<'a> {
     pub subagents: Option<&'a Value>,
 }
 
+/// Older scheduler inputs used the OpenAI spelling for Claude session seats.
+/// An explicit return to inheritance on the canonical field supersedes that alias.
+pub fn claude_sessions(vm: &Value) -> Option<&Value> {
+    let canonical = pinned(
+        vm,
+        "session_slots",
+        "sessionSlots",
+        "sessionSlotsOverride",
+        "session_slots_override",
+    );
+    if canonical.is_some()
+        || vm["policy"]["sessionSlotsOverride"].is_boolean()
+        || vm["session_slots_override"].is_boolean()
+    {
+        return canonical;
+    }
+    pinned(
+        vm,
+        "max_sessions",
+        "maxSessions",
+        "sessionsOverride",
+        "max_sessions_override",
+    )
+}
+
 impl<'a> Capacity<'a> {
     pub fn resolve(
         routing: &'a Value,
@@ -187,13 +212,7 @@ impl<'a> Capacity<'a> {
         Self {
             defaults: &table(routing)[key],
             concurrency,
-            sessions: pinned(
-                vm,
-                "session_slots",
-                "sessionSlots",
-                "sessionSlotsOverride",
-                "session_slots_override",
-            ),
+            sessions: if codex { None } else { claude_sessions(vm) },
             subagents: pinned(
                 vm,
                 "max_subagents_per_session",

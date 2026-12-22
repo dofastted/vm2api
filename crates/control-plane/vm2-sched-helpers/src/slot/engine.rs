@@ -32,14 +32,6 @@ fn get<'a>(v: Option<&'a JsValue>, key: &str) -> Option<&'a JsValue> {
     v.and_then(|v| v.get(key))
 }
 
-/// `a ?? b` on optional properties (`null` counts as nullish).
-fn nullish<'a>(a: Option<&'a JsValue>, b: Option<&'a JsValue>) -> Option<&'a JsValue> {
-    match a {
-        None | Some(JsValue::Null) => b,
-        some => some,
-    }
-}
-
 fn is_inherit_word(raw: &str) -> bool {
     matches!(raw, "" | "inherit" | "global" | "default" | "auto")
 }
@@ -354,18 +346,9 @@ pub fn resolve_session_slots(vm: &JsValue, routing: &JsValue) -> f64 {
             .as_f64()
             .expect("standard sessions"),
     );
-    let pinned = nullish(
-        get(vm.get("policy"), "sessionSlotsOverride"),
-        vm.get("session_slots_override"),
-    );
-    let slots = nullish(
-        get(vm.get("policy"), "sessionSlots"),
-        vm.get("session_slots"),
-    );
-    normalize_session_slots(
-        slots.filter(|_| pinned != Some(&JsValue::Bool(false))),
-        defaults.or(Some(&standard)),
-    )
+    let slots =
+        vm2_core::routing::capacity::claude_sessions(&raw).map(super::json_bridge::from_serde);
+    normalize_session_slots(slots.as_ref(), defaults.or(Some(&standard)))
 }
 
 /// `isHeadlessBridgeSlot(vm, options)` (slot-capacity.mjs:128).
