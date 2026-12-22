@@ -316,7 +316,7 @@ function unavailableReasonDetail(
     vm.gemini?.disabled_reason,
     vm.gemini?.last_error,
     vm.gemini?.account?.error_message,
-    vm.gemini?.last_inference?.error_detail,
+    vm.gemini?.account_health?.reason,
     finding?.message,
     vm.refresh_error,
     vm.last_probe?.error,

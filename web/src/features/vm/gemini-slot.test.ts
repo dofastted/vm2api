@@ -18,6 +18,10 @@ const past = '2026-11-29T11:59:00Z'
 function environment(): GeminiEnvironment {
   return {
     id: 'gemini-quota',
+    availability_state: 'available',
+    account_health: { status: 'available' },
+    schedulable: true,
+    schedule_state: 'on',
     name: 'Gemini',
     proxy_id: 'proxy-01',
     auth_state: 'authorized',
@@ -467,9 +471,11 @@ describe('Gemini quota window freshness', () => {
     })
     expect(weightedExhausted.weight).toBe(25)
     expect(weightedExhausted.availability_state).toBe('available')
-    expect(weightedExhausted.restricted).toBe(true)
+    expect(weightedExhausted.restricted).toBe(false)
     expect(weightedExhausted.schedule_state).toBe('on')
-    expect(weightedExhausted.restrict_reasons).toContain('quota_gate_reached')
+    expect(weightedExhausted.restrict_reasons).not.toContain(
+      'quota_gate_reached'
+    )
   })
 
   it('preserves protobuf zero-epoch reset_at as open window and keeps G-04 Gemini weekly isolated from depleted 3p-weekly', () => {
@@ -670,13 +676,13 @@ describe('Gemini quota window freshness', () => {
       geminiSlot(env, undefined, undefined, baseNow).restriction_until
     ).toBe(baseNow + 60_000)
 
-    // After restriction.until passes: epoch changes and restriction clears
+    // A deadline triggers a retest, only its result can clear a restriction.
     const afterRestriction = baseNow + 60_001
     const e2 = geminiSlotExpiryEpoch(env, afterRestriction)
     expect(e2).not.toBe(e0)
     expect(
       geminiSlot(env, undefined, undefined, afterRestriction).restriction_until
-    ).toBeUndefined()
+    ).toBe(baseNow + 60_000)
 
     // After quota reset_at passes: epoch changes again and expired window is cleared
     const afterReset = Date.parse('2030-01-01T00:05:01Z')

@@ -45,7 +45,7 @@ export type GeminiPanelEvidence = {
   }
 }
 type InferenceEvidence = GeminiPanelEvidence & {
-  last_inference?: LastInference | null
+  account_health?: GeminiAccountHealth | null
 }
 
 const UNPROBEABLE_PLAN_ID_RE =
@@ -225,11 +225,25 @@ type AccountCheckMeta = {
 }
 
 export type GoogleAccountStatusKind =
-  'online' | 'verification_required' | 'banned' | 'unavailable'
+  'initializing' | 'available' | 'restricted' | 'reauth_required'
+export type GeminiAccountHealth = {
+  last_test?: {
+    model: string
+    observed_at_ms: number
+    http_status: number
+    reason?: string | null
+    action_url?: string | null
+  } | null
+  status: GoogleAccountStatusKind
+  reason?: string | null
+  next_probe_at_ms?: number | null
+  runtime_fault?: string | null
+  action_url?: string | null
+}
 
 export type GoogleAccountBadge = {
-  kind: 'verification_required' | 'banned'
-  label: '需验证' | '已封禁'
+  kind: 'verification_required' | 'restricted'
+  label: '需验证' | '受限'
   url: string | null
   urlLabel: string | null
   title: string
@@ -238,7 +252,9 @@ export type GoogleAccountBadge = {
 type Account = Authorization &
   InferenceEvidence & {
     status?: string | null
-    google_account_status?: GoogleAccountStatusKind | null
+    google_account_status?: string | null
+    account_health?: GeminiAccountHealth | null
+    operator_disabled?: boolean
     validation_url?: string | null
     appeal_url?: string | null
     disabled_reason?: string | null
@@ -310,13 +326,6 @@ export function geminiAuthorizationLabel(environment: Authorization): string {
     case 'authorized':
       if (apiKey) return '已配置 API Key'
       if (environment.oauth_imported) return '已导入 OAuth 凭证'
-      if (environment.onboarding?.status === 'failed')
-        return '已授权 · 接入验证未通过（不可调度）'
-      if (
-        environment.onboarding &&
-        environment.onboarding.status !== 'completed'
-      )
-        return '已授权 · 接入验证中（暂不可调度）'
       return '已完成官方 Google 授权'
     default:
       return apiKey ? '未配置 API Key' : '未授权'
@@ -331,8 +340,27 @@ const INFERENCE_TONES = {
   cancelled: { key: 'cancelled', cls: 'none', text: '最近连通测试已取消' },
 } satisfies Record<LastInference['state'] | 'unknown', StatusTone>
 
+export function geminiLastTest(
+  environment: InferenceEvidence
+): LastInference | null {
+  const test = environment.account_health?.last_test
+  if (!test) return null
+  const time = new Date(test.observed_at_ms).toISOString()
+  return {
+    state: test.http_status === 200 ? 'completed' : 'failed',
+    model: test.model,
+    started_at: time,
+    finished_at: time,
+    error_code: test.reason ?? null,
+    upstream_reason: test.reason,
+    error_detail: test.http_status === 200 ? null : `HTTP ${test.http_status}`,
+    validation_url: safeGoogleValidationUrl(test.action_url),
+    appeal_url: safeGoogleAppealUrl(test.action_url),
+  }
+}
+
 function inferenceTone(environment: InferenceEvidence): StatusTone {
-  return INFERENCE_TONES[environment.last_inference?.state ?? 'unknown']
+  return INFERENCE_TONES[geminiLastTest(environment)?.state ?? 'unknown']
 }
 
 export function geminiInferenceLabel(environment: InferenceEvidence): string {
@@ -1001,8 +1029,7 @@ const INFERENCE_ERROR_ACTIONS: Readonly<Record<string, string>> = {
     '处理方式：模型回复超出本次测试输出长度上限，请精简提示词或要求简短回答后重试。',
   gemini_inference_tool_blocked:
     '处理方式：连通性测试通道仅支持文本对话验证，请改用纯文本提示词重试。',
-  gemini_inference_failed:
-    '处理方式：上游返回瞬态错误（如 502/520），调度器会自动热切号重试；若持续失败请检查绑定代理连通性与宿主日志。',
+  gemini_inference_failed: '请查看测试模型返回的错误原因。',
   gemini_native_worker_unavailable:
     '处理方式：CRAGGemini 常驻内核正在预热或异常退出，请稍候重试，或前往「设置 → Gemini 维护」检查载荷与宿主服务。',
   gemini_native_config_invalid:
@@ -1041,6 +1068,8 @@ export function geminiInferenceErrorLabel(
   code?: string | null,
   upstreamReason?: string | null
 ): string {
+  if (upstreamReason === 'PERMISSION_DENIED' || code === 'PERMISSION_DENIED')
+    return 'Google 拒绝请求（PERMISSION_DENIED）'
   if (
     code === 'gemini_account_ineligible' &&
     upstreamReason?.trim().toUpperCase() === 'TOS_VIOLATION'
@@ -1059,6 +1088,8 @@ export function geminiInferenceErrorAction(
   code?: string | null,
   upstreamReason?: string | null
 ): string | null {
+  if (upstreamReason === 'PERMISSION_DENIED' || code === 'PERMISSION_DENIED')
+    return '请查看模型测试返回的权限错误。'
   if (
     code === 'gemini_account_ineligible' &&
     upstreamReason?.trim().toUpperCase() === 'TOS_VIOLATION'
@@ -1349,20 +1380,9 @@ export function safeGoogleAppealUrl(value?: string | null): string | null {
   }
 }
 
-/**
- * 上游资格提示。`lastInference` 是比账号检查更新的成功宿主推理时，
- * 说明验证已完成，旧的资格结论不再提示。
- */
 export function geminiEligibilityNotice(
-  account?: {
-    eligibility?: string | null
-    upstream_reason?: string | null
-    error_message?: string | null
-    validation_url?: string | null
-    appeal_url?: string | null
-    checked_at?: string | null
-  } | null,
-  lastInference?: Pick<LastInference, 'state' | 'finished_at'> | null
+  health?: GeminiAccountHealth | null,
+  advisoryUrl?: string | null
 ): {
   label: string
   action: string
@@ -1371,105 +1391,38 @@ export function geminiEligibilityNotice(
   detail?: string | null
   advisory: boolean
 } | null {
-  if (lastInference?.state === 'completed' && lastInference.finished_at) {
-    const checked = account?.checked_at ? Date.parse(account.checked_at) : NaN
-    const finished = Date.parse(lastInference.finished_at)
-    // 抑制提示需要证明这次推理比资格结论更新。缺失或无法解析的 checked_at
-    // 不是证明（面板的 checked_at 没有兜底，缺字段就下发 null），而误抑制会
-    // 连一键验证链接一起藏掉，此时后端仍按 eligibility 冷却该账号。
-    if (
-      Number.isFinite(checked) &&
-      Number.isFinite(finished) &&
-      finished >= checked
-    )
-      return null
+  if (health?.status !== 'restricted') {
+    const validationUrl = health?.last_test
+      ? null
+      : safeGoogleValidationUrl(advisoryUrl)
+    return validationUrl
+      ? {
+          label: 'Google 返回了账号核验链接（不代表当前账号不可用）',
+          action: '请使用对应 Google 账号打开链接完成核验。',
+          validationUrl,
+          advisory: true,
+        }
+      : null
   }
-  const detail = account?.error_message?.trim() || null
-  const reason = account?.upstream_reason?.trim().toUpperCase() || null
-  const appealUrl = safeGoogleAppealUrl(
-    account?.appeal_url ?? account?.validation_url
-  )
-  switch (account?.eligibility) {
-    case 'verification_required':
-      return {
-        label: 'Google 要求先完成账号身份验证（VALIDATION_REQUIRED）',
-        action:
-          '请在对应 Google 账号浏览器打开下方验证链接完成核验，随后返回刷新账号状态即可恢复对话。',
-        validationUrl: safeGoogleValidationUrl(account.validation_url),
-        appealUrl: null,
-        detail,
-        advisory: false,
-      }
-    case 'location_unsupported':
-      return {
-        label: 'Google 返回 403：地区不受支持或账号已停用',
-        action:
-          '资格查询或模型列表有时仍显示正常，请以实际对话测试为准。若为地区限制（UNSUPPORTED_REGION），请在「代理」页更换支持地区（如美国住宅）的代理后刷新或重测；若账号已停用，请提交申诉或更换账号。',
-        validationUrl: null,
-        appealUrl,
-        detail,
-        advisory: false,
-      }
-    case 'client_unsupported':
-      return {
-        label: 'Google 拒绝当前客户端版本或指纹标识（UNSUPPORTED_CLIENT）',
-        action:
-          '这通常与客户端版本或指纹标识有关，不代表账号订阅失效；请前往「设置 → Gemini 维护」更新最新 CRAGGemini 与官方 CLI 基准，再刷新账号或重新测试验证。',
-        validationUrl: null,
-        appealUrl: null,
-        detail,
-        advisory: false,
-      }
-    case 'ineligible':
-      if (reason === 'TOS_VIOLATION') {
-        return {
-          label: 'Google 因违反服务条款已停用该账号（TOS_VIOLATION）',
-          action:
-            '该账号的 Antigravity 服务已被 Google 停用；如确认误判可打开下方申诉表单提交申诉，或更换其他健康账号。',
-          validationUrl: null,
-          appealUrl,
-          detail,
-          advisory: false,
-        }
-      }
-      if (reason === 'ACCOUNT_SUSPENDED') {
-        return {
-          label: 'Google 已停用或封禁该账号（ACCOUNT_SUSPENDED）',
-          action:
-            '该账号的 Antigravity 服务已被 Google 停用，请在 Google 侧申诉或更换其他健康账号。',
-          validationUrl: null,
-          appealUrl,
-          detail,
-          advisory: false,
-        }
-      }
-      return {
-        label: 'Google 账号不符合资格或可能已被停用',
-        action:
-          '若以实际对话确认不可用，请核对订阅/年龄限制或更换账号；若上游原因为 TOS_VIOLATION，请在 Google 侧申诉。资格查询不一定反映停用状态，请以实际对话测试为准。',
-        validationUrl: null,
-        appealUrl,
-        detail,
-        advisory: false,
-      }
-    default: {
-      const validationUrl = safeGoogleValidationUrl(account?.validation_url)
-      return validationUrl
-        ? {
-            label: 'Google 返回了账号核验链接（不代表当前账号不可用）',
-            action:
-              '若对话提示需要身份核验，请在对应 Google 账号浏览器打开链接，完成核验后重试。',
-            validationUrl,
-            appealUrl: null,
-            detail: null,
-            advisory: true,
-          }
-        : null
-    }
+  const reason = health.reason || '测试模型失败'
+  const validationUrl = safeGoogleValidationUrl(health.action_url)
+  const appealUrl = safeGoogleAppealUrl(health.action_url)
+  const retry = health.next_probe_at_ms
+    ? `预计 ${new Date(health.next_probe_at_ms).toLocaleString()} 复测`
+    : ''
+  return {
+    label: `受限 · ${reason}`,
+    action: validationUrl
+      ? '请使用对应 Google 账号打开验证链接，完成后立即复测。'
+      : reason === 'UNSUPPORTED_CLIENT'
+        ? '请在设置 → Gemini 维护中更新内核并复测。'
+        : '可立即复测。',
+    detail: retry,
+    validationUrl,
+    appealUrl,
+    advisory: false,
   }
 }
-
-const PENDING_TONE: StatusTone = { key: 'pending', cls: 'none', text: '待验证' }
 
 const UNSCHEDULABLE_REASON_LABELS: Readonly<Record<string, string>> = {
   upstream_502: '上游 502 异常 · 已暂停调度',
@@ -1481,7 +1434,6 @@ const UNSCHEDULABLE_REASON_LABELS: Readonly<Record<string, string>> = {
   ineligible: '账号资格受限',
   account_suspended: '已封禁 · 账号已停用',
   account_tos_disabled: '已封禁 · 违反服务条款',
-  permanent_ban: '已永久封禁',
   quota_exhausted_paused: '配额耗尽 · 已暂停调度',
   tos_violation: '已封禁 · 违反服务条款',
   suspended: '已封禁 · 账号已停用',
@@ -1494,145 +1446,21 @@ const UNSCHEDULABLE_REASON_LABELS: Readonly<Record<string, string>> = {
   onboarding_failed: '接入验证未通过（不可调度）',
 }
 
-const BANNED_UNSCHEDULABLE_REASONS = new Set([
-  'account_tos_disabled',
-  'tos_violation',
-  'account_suspended',
-  'suspended',
-  'permanent_ban',
-])
-
-const TOS_BANNED_TEXT_RE =
-  /terms of service|service has been disabled in this account|违反服务条款|因违反服务条款已停用/i
-
-const TOS_BANNED_FULL_COPY =
-  'Google 因违反服务条款已停用该账号的 Antigravity 服务（403 TOS_VIOLATION），请通过申诉链接提交复核或更换其他健康账号 (gemini_account_ineligible)'
-
-function accountCheckSupersededByInference(
-  account?: AccountCheckMeta | null,
-  lastInference?: Pick<LastInference, 'state' | 'finished_at'> | null
-): boolean {
-  if (lastInference?.state !== 'completed' || !lastInference.finished_at) {
-    return false
-  }
-  const checked = account?.checked_at ? Date.parse(account.checked_at) : NaN
-  const finished = Date.parse(lastInference.finished_at)
-  return (
-    Number.isFinite(checked) && Number.isFinite(finished) && finished >= checked
-  )
-}
-
-/**
- * SSOT for Google account status badges (`需验证` / `已封禁`) displayed across
- * the VM table, heatmap matrix, rack blade, and expanded detail views.
- */
 export function geminiGoogleAccountBadge(
-  environment?: Pick<
-    Account,
-    | 'google_account_status'
-    | 'status'
-    | 'unschedulable'
-    | 'unschedulable_reason'
-    | 'validation_url'
-    | 'appeal_url'
-    | 'disabled_reason'
-    | 'account'
-    | 'last_inference'
-  > | null
+  environment?: Partial<Account> | null
 ): GoogleAccountBadge | null {
-  if (!environment) return null
-  const reason = String(
-    environment.unschedulable?.reason || environment.unschedulable_reason || ''
-  )
-    .trim()
-    .toLowerCase()
-  const statusKind = String(
-    environment.google_account_status || environment.status || ''
-  )
-    .trim()
-    .toLowerCase()
-  const superseded = accountCheckSupersededByInference(
-    environment.account,
-    environment.last_inference
-  )
-  const acctEligibility = superseded ? null : environment.account?.eligibility
-  const acctUpstreamReason = String(
-    environment.account?.upstream_reason ||
-      environment.unschedulable?.upstream_reason ||
-      ''
-  )
-    .trim()
-    .toUpperCase()
-  const acctErrMsg = String(
-    environment.account?.error_message ||
-      environment.unschedulable?.detail ||
-      environment.disabled_reason ||
-      ''
-  ).trim()
-
-  const isVerify =
-    statusKind === 'verification_required' ||
-    reason === 'verification_required' ||
-    reason === 'account_verification_required' ||
-    acctEligibility === 'verification_required'
-
-  if (isVerify) {
-    const url = safeGoogleValidationUrl(
-      environment.validation_url ??
-        environment.unschedulable?.validation_url ??
-        environment.account?.validation_url ??
-        environment.last_inference?.validation_url
-    )
-    return {
-      kind: 'verification_required',
-      label: '需验证',
-      url,
-      urlLabel: url ? '去验证' : null,
-      title:
-        'Google 要求完成账号身份验证（403 VALIDATION_REQUIRED），当前不可调用',
-    }
+  const health = environment?.account_health
+  if (health?.status !== 'restricted') return null
+  const verify = safeGoogleValidationUrl(health.action_url)
+  const appeal = safeGoogleAppealUrl(health.action_url)
+  if (!verify && !appeal) return null
+  return {
+    kind: verify ? 'verification_required' : 'restricted',
+    label: verify ? '需验证' : '受限',
+    url: verify ?? appeal,
+    urlLabel: verify ? '去验证' : '去申诉',
+    title: health.reason || '受限',
   }
-
-  const isTosOrSuspendedFromAccount =
-    acctEligibility === 'ineligible' &&
-    (acctUpstreamReason === 'TOS_VIOLATION' ||
-      acctUpstreamReason === 'ACCOUNT_SUSPENDED' ||
-      environment.account?.error_code === 'gemini_account_suspended' ||
-      TOS_BANNED_TEXT_RE.test(acctErrMsg))
-
-  const isBanned =
-    statusKind === 'banned' ||
-    BANNED_UNSCHEDULABLE_REASONS.has(reason) ||
-    environment.unschedulable?.permanent === true ||
-    isTosOrSuspendedFromAccount
-
-  if (isBanned) {
-    const url = safeGoogleAppealUrl(
-      environment.appeal_url ??
-        environment.unschedulable?.appeal_url ??
-        environment.account?.appeal_url ??
-        environment.last_inference?.appeal_url ??
-        environment.unschedulable?.validation_url ??
-        environment.account?.validation_url
-    )
-    const isTos =
-      reason === 'account_tos_disabled' ||
-      reason === 'tos_violation' ||
-      acctUpstreamReason === 'TOS_VIOLATION' ||
-      TOS_BANNED_TEXT_RE.test(acctErrMsg)
-    return {
-      kind: 'banned',
-      label: '已封禁',
-      url,
-      urlLabel: url ? '申诉' : null,
-      title: isTos
-        ? TOS_BANNED_FULL_COPY
-        : environment.disabled_reason ||
-          'Google 已停用或封禁该账号的 Antigravity 服务（403），当前不可调用',
-    }
-  }
-
-  return null
 }
 
 export function geminiUnschedulableLabel(
@@ -1672,67 +1500,6 @@ export function geminiAccountErrorText(
   return null
 }
 
-const RETRYABLE_INFRA_INFERENCE_ERRORS = new Set([
-  'gemini_proxy_error',
-  'gemini_proxy_unavailable',
-  'gemini_upstream_unavailable',
-  'gemini_inference_timeout',
-  'gemini_operation_busy',
-  'gemini_host_unavailable',
-  'gemini_host_timeout',
-  'gemini_native_worker_unavailable',
-  'gemini_native_bridge_timeout',
-  'gemini_inference_start_failed',
-])
-
-function candidateBlocker(
-  environment: Account,
-  hostBlocker?: string | null
-): string | null {
-  if (environment.auth_state !== 'authorized') return null
-  if (environment.unschedulable?.reason) {
-    return geminiUnschedulableLabel(
-      environment.unschedulable.reason,
-      environment.unschedulable.detail
-    )
-  }
-  if (environment.onboarding && environment.onboarding.status !== 'completed') {
-    return environment.onboarding.status === 'failed'
-      ? UNSCHEDULABLE_REASON_LABELS.onboarding_failed
-      : UNSCHEDULABLE_REASON_LABELS.onboarding_in_progress
-  }
-  const googleBadge = geminiGoogleAccountBadge(environment)
-  if (googleBadge) {
-    return googleBadge.label
-  }
-  if (environment.auth_method === 'oauth' && environment.oauth_imported) {
-    return '需完成官方 Google 授权'
-  }
-  if (environment.proxy_ready === false) return '绑定代理不可用'
-  if (hostBlocker) return hostBlocker
-  if (
-    environment.auth_method === 'oauth' &&
-    environment.crag_license &&
-    environment.crag_license.valid === false
-  ) {
-    const code = environment.crag_license.code
-    return code &&
-      Object.prototype.hasOwnProperty.call(INFERENCE_ERROR_LABELS, code)
-      ? INFERENCE_ERROR_LABELS[code]
-      : '未绑定 CRAGGemini 订阅授权名额'
-  }
-  if (environment.models_discovered !== true) return '尚未拉取模型，不能调度'
-  if (!environment.models.length) return '未发现可调用模型'
-  return null
-}
-
-type GeminiGroup = PoolAvailabilityState
-
-/**
- * Gemini 账号二态归类（可用 / 不可用）：
- * 额度耗尽、熔断、冷却均归属「可用」并标注 `restricted: true` 自动沉底；
- * 仅停用、手动关闭、需重新授权、阻断器、未配置归「不可用」。
- */
 export function geminiAccountStatus(
   environment: Account,
   hostBlocker?: string | null
@@ -1750,155 +1517,36 @@ export function geminiAccountStatus(
       : environment.models.length
         ? `已发现 ${environment.models.length} 个模型`
         : '未发现可调用模型'
-  const blocker = candidateBlocker(environment, hostBlocker)
-  const inference = geminiBusinessEvidenceValid(environment)
-    ? ({ key: 'completed', cls: 'ok', text: '最近业务请求完成' } as StatusTone)
-    : inferenceTone(environment)
-  let availability: PoolAvailabilityState
-  let restricted = false
-  let restrictReason: string | null = null
-  let tone = authorization
-  const activeRestriction =
-    environment.restriction &&
-    (!environment.restriction.until ||
-      environment.restriction.until > Date.now())
-      ? environment.restriction
-      : null
-  const activeCircuit =
-    environment.circuit && environment.circuit.state !== 'closed'
-      ? environment.circuit
-      : null
-  const quotaExhausted = environment.quota_status?.state === 'exhausted'
-
-  const googleBadge = geminiGoogleAccountBadge(environment)
-  const onboardingGated = Boolean(
-    environment.onboarding && environment.onboarding.status !== 'completed'
-  )
-
-  // A persisted ban / verification block / onboarding gate wins over 调度关: see geminiSlot.
-  if (
-    environment.schedulable === false &&
-    !(
-      auth === 'authorized' &&
-      (environment.unschedulable?.reason || googleBadge || onboardingGated)
-    )
-  ) {
-    availability = 'unavailable'
+  const health = environment.account_health
+  const availability: PoolAvailabilityState =
+    environment.availability_state ?? 'unavailable'
+  const restricted = environment.restricted === true
+  const restrictReason = environment.restriction?.text ?? health?.reason ?? null
+  const blocker =
+    environment.unschedulable_reason ??
+    health?.runtime_fault ??
+    hostBlocker ??
+    null
+  const inference = inferenceTone(environment)
+  let tone: StatusTone = authorization
+  if (environment.operator_disabled) {
     tone = { key: 'off', cls: 'off', text: '调度关' }
-  } else {
-    switch (auth) {
-      case 'disabled':
-        availability = 'unavailable'
-        break
-      case 'reauth_required':
-        availability = 'unavailable'
-        break
-      case 'authorizing':
-        availability = 'unavailable'
-        tone = PENDING_TONE
-        break
-      case 'authorized':
-        if (blocker) {
-          availability = 'unavailable'
-          tone = { key: 'unschedulable', cls: 'bad', text: blocker }
-        } else if (quotaExhausted) {
-          availability = 'available'
-          restricted = true
-          restrictReason = '额度耗尽，等待恢复'
-          tone = {
-            key: 'quota_exhausted',
-            cls: 'caution',
-            text: restrictReason,
-          }
-        } else if (activeCircuit) {
-          availability = 'available'
-          restricted = true
-          restrictReason =
-            activeCircuit.state === 'open' ? '熔断中' : '熔断探测'
-          tone =
-            activeCircuit.state === 'open'
-              ? { key: 'circuit', cls: 'bad', text: restrictReason }
-              : { key: 'circuit', cls: 'caution', text: restrictReason }
-        } else if (activeRestriction) {
-          availability = 'available'
-          restricted = true
-          restrictReason = activeRestriction.text || '冷却中'
-          tone = {
-            key: 'cool',
-            cls: 'caution',
-            text: restrictReason,
-          }
-        } else if (inference.key === 'completed') {
-          availability = 'available'
-          tone = { key: 'pool', cls: 'ok', text: '可用' }
-        } else if (
-          inference.key === 'failed' &&
-          !RETRYABLE_INFRA_INFERENCE_ERRORS.has(
-            environment.last_inference?.error_code ?? ''
-          )
-        ) {
-          availability = 'available'
-          tone = inference
-        } else if (inference.key === 'running') {
-          availability = 'available'
-          tone = inference
-        } else if (
-          (environment.quota_status?.state === 'available' ||
-            environment.quota_status?.state === 'partial' ||
-            environment.quota_status?.state === 'unprobeable') &&
-          environment.quota_status?.snapshot_state === 'fresh'
-        ) {
-          availability = 'available'
-          tone = { key: 'pool', cls: 'ok', text: '可用' }
-        } else {
-          availability = 'available'
-          tone = PENDING_TONE
-        }
-        break
-      default:
-        availability = 'unavailable'
+  } else if (health?.status === 'reauth_required') {
+    tone = { key: 'reauth_required', cls: 'bad', text: '需重新登录' }
+  } else if (health?.runtime_fault) {
+    tone = {
+      key: 'runtime_fault',
+      cls: 'bad',
+      text: `运行故障 · ${health.runtime_fault}`,
     }
+  } else if (health?.status === 'restricted') {
+    tone = { key: 'cool', cls: 'caution', text: '受限' }
+  } else if (health?.status === 'available') {
+    tone = { key: 'pool', cls: 'ok', text: '可用' }
+  } else if (auth === 'authorized') {
+    tone = { key: 'pending', cls: 'none', text: '初始化中' }
   }
-
-  // Honor authoritative Rust SSOT fields when backend projects them.
-  if (
-    environment.availability_state === 'available' ||
-    environment.availability_state === 'unavailable'
-  ) {
-    availability = environment.availability_state
-  }
-  if (availability === 'unavailable') {
-    restricted = false
-    restrictReason = null
-  } else if (
-    environment.restricted === true ||
-    (environment.restrict_reasons?.length ?? 0) > 0
-  ) {
-    restricted = true
-    if (!restrictReason) {
-      restrictReason =
-        activeRestriction?.text ||
-        (environment.restrict_reasons?.includes('quota_gate_reached')
-          ? '额度触线'
-          : environment.restrict_reasons?.includes('rate_limited_429')
-            ? '429 限流'
-            : environment.restrict_reasons?.includes('concurrency_full')
-              ? '同时请求数已满'
-              : environment.restrict_reasons?.includes('kernel_busy')
-                ? '内核会话槽已满'
-                : environment.restrict_reasons?.includes('rpm_full')
-                  ? '每分钟请求数已满'
-                  : environment.restrict_reasons?.includes('sessions_full')
-                    ? '对话窗口满'
-                    : environment.restrict_reasons?.includes('seats_full')
-                      ? '环境名额已满'
-                      : '受限')
-    }
-    if (tone.cls === 'ok' || tone.cls === 'none') {
-      tone = { key: 'cool', cls: 'caution', text: restrictReason }
-    }
-  }
-  const group: GeminiGroup = availability
+  const group = availability
   return {
     authorization,
     modelsLabel,
@@ -1907,7 +1555,7 @@ export function geminiAccountStatus(
       : '尚无账号检查记录',
     blocker,
     inference,
-    lastInference: environment.last_inference,
+    lastInference: geminiLastTest(environment),
     availability,
     restricted,
     restrictReason,

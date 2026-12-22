@@ -320,7 +320,7 @@ export function VmActionsProvider({
         await qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
       }
       await invalidate(vm)
-      toast.success(`已启用 ${vm.name || vm.id}`)
+      toast.success(`已启用并复测 ${vm.name || vm.id}`)
     },
     onError: onToastError,
   })
@@ -332,7 +332,7 @@ export function VmActionsProvider({
     meta: { vmWrite: true },
     mutationFn: (vm: Vm) => clearVmRestriction(vm),
     onSuccess: async (_data, vm) => {
-      toast.success('已清除冷却 / 熔断并刷新状态')
+      toast.success(vm.gemini ? '模型复测完成' : '已清除冷却 / 熔断并刷新状态')
       setRecoverTarget(null)
       await invalidate(vm)
     },
@@ -616,13 +616,15 @@ export function VmActionsProvider({
       <ConfirmDialog
         open={recoverTarget != null}
         onOpenChange={(open) => !open && setRecoverTarget(null)}
-        title='清除冷却 / 熔断'
+        title={recoverTarget?.gemini ? '立即复测模型' : '清除冷却 / 熔断'}
         desc={
-          recoverTarget
-            ? `清除 ${recoverTarget.id} 冷却或熔断限制并恢复调度。`
-            : ''
+          recoverTarget?.gemini
+            ? '使用当前账号测试模型，测试通过后恢复调度。'
+            : recoverTarget
+              ? `清除 ${recoverTarget.id} 冷却或熔断限制并恢复调度。`
+              : ''
         }
-        confirmText='确认清除'
+        confirmText={recoverTarget?.gemini ? '立即复测' : '确认清除'}
         destructive
         isLoading={recoverPending}
         returnFocusRef={recoverReturnRef}
