@@ -275,6 +275,33 @@ describe('API key payload', () => {
     ).toMatchObject({ access_mode: 'scoped', allowed_pool_ids: ['p1'] })
   })
 
+  it('opens a user key covering both platforms as all resources and keeps its scope', () => {
+    const own = (over: Partial<KeyScopeSummary> = {}): ApiKeyItem => ({
+      id: 'k',
+      name: 'mine',
+      scope_summary: summary({
+        platforms: ['openai', 'anthropic'],
+        pool_ids: [],
+        pools: [],
+        ...over,
+      }),
+    })
+    const initial = own()
+    const draft = keyDraftOf(initial, false)
+    expect(draft.scope).toMatchObject({ access_mode: 'all', platforms: [] })
+    expect(
+      keyPayload({ ...draft, name: 'renamed' }, { isAdmin: false, initial })
+    ).toEqual({ name: 'renamed' })
+    // For an admin, all resources also means Google.
+    expect(keyDraftOf(initial).scope?.access_mode).toBe('scoped')
+    for (const other of [
+      own({ platforms: ['openai'] }),
+      own({ platforms: ['anthropic', 'openai', 'google'] }),
+      own({ pool_ids: ['p1'] }),
+    ])
+      expect(keyScopeOf(other, false)?.access_mode).toBe('scoped')
+  })
+
   it('checks numbers and the model list', () => {
     const draft = { ...keyDraftOf(), name: 'ops' }
     expect(() => keyPayload({ ...draft, quota_requests: 1.5 }, admin)).toThrow(

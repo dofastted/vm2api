@@ -133,7 +133,7 @@ export function KeyLimitsDialog({
   const uid = useId()
   const image = initial ? initial.key_mode === 'image_only' : startImage
   const [start] = useState(() => {
-    const draft = keyDraftOf(initial)
+    const draft = keyDraftOf(initial, isAdmin)
     if (!initial) draft.name = startName
     const amounts = Object.fromEntries(
       AMOUNT_FIELDS.map((f) => [f, draft[f] ? String(draft[f]) : ''])
@@ -164,7 +164,7 @@ export function KeyLimitsDialog({
     return () => clearTimeout(timer)
   }, [scope])
 
-  const view = initial ? keyScopeView(initial) : null
+  const view = initial ? keyScopeView(initial, isAdmin) : null
   // 后端不允许普通用户改动带分组池或 Google 的范围。
   const locked =
     !isAdmin &&

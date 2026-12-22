@@ -48,11 +48,14 @@ export function parseModelList(text: string): string[] {
   return out
 }
 
-export function keyDraftOf(initial?: ApiKeyItem | null): KeyDraft {
+export function keyDraftOf(
+  initial?: ApiKeyItem | null,
+  isAdmin = true
+): KeyDraft {
   return {
     name: initial?.name ?? '',
     scope: initial
-      ? keyScopeOf(initial)
+      ? keyScopeOf(initial, isAdmin)
       : {
           access_mode: 'all',
           platforms: [],
@@ -96,7 +99,7 @@ export function keyPayload(
   options: { isAdmin: boolean; initial?: ApiKeyItem | null }
 ): Record<string, unknown> {
   const { isAdmin, initial } = options
-  const before = initial ? keyDraftOf(initial) : null
+  const before = initial ? keyDraftOf(initial, isAdmin) : null
   const body: Record<string, unknown> = {}
 
   const name = draft.name.trim()

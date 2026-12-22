@@ -103,8 +103,8 @@ const SCOPE_FILTERS: [ScopeFilter, string][] = [
   ['legacy', '旧配置'],
 ]
 
-function filterKind(k: ApiKeyItem): ScopeFilter | 'unknown' {
-  const view = keyScopeView(k)
+function filterKind(k: ApiKeyItem, isAdmin: boolean): ScopeFilter | 'unknown' {
+  const view = keyScopeView(k, isAdmin)
   if (view.kind === 'scope') return view.all ? 'all' : 'scoped'
   return view.kind
 }
@@ -179,7 +179,7 @@ export function KeysPage() {
   const shown = keys.filter(
     (k) =>
       (k.name || k.id).toLowerCase().includes(needle) &&
-      (filter === 'any' || filterKind(k) === filter)
+      (filter === 'any' || filterKind(k, isAdmin) === filter)
   )
   const rotating = keys.find((k) => k.id === rotateId) || null
   const resetting = keys.find((k) => k.id === resetId) || null
@@ -458,6 +458,7 @@ export function KeysPage() {
                       <KeyRow
                         key={k.id}
                         item={k}
+                        isAdmin={isAdmin}
                         busy={busyIds.has(k.id)}
                         copying={copyIds.has(k.id)}
                         rotating={rotate.isPending && rotate.variables === k.id}
@@ -672,6 +673,7 @@ function draftName(payload: unknown): string | undefined {
 
 function KeyRow({
   item,
+  isAdmin,
   busy,
   copying,
   rotating,
@@ -685,6 +687,7 @@ function KeyRow({
   onDelete,
 }: {
   item: ApiKeyItem
+  isAdmin: boolean
   busy: boolean
   copying: boolean
   rotating: boolean
@@ -725,7 +728,7 @@ function KeyRow({
           'whitespace-normal max-md:order-1 max-md:col-span-2'
         )}
       >
-        <ScopeTags item={item} />
+        <ScopeTags item={item} isAdmin={isAdmin} />
         <div
           className='mt-1 text-xs text-muted-foreground'
           title={models.title}
@@ -892,8 +895,8 @@ function KeyRow({
 const TAG =
   'inline-flex min-h-6 max-w-full items-center gap-1 rounded-md border px-2 text-xs font-medium'
 
-function ScopeTags({ item }: { item: ApiKeyItem }) {
-  const view = keyScopeView(item)
+function ScopeTags({ item, isAdmin }: { item: ApiKeyItem; isAdmin: boolean }) {
+  const view = keyScopeView(item, isAdmin)
   if (view.kind === 'unknown')
     return (
       <span className='text-xs text-muted-foreground'>范围暂时读不出来</span>

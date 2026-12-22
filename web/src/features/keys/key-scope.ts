@@ -5,6 +5,7 @@ import type {
   KeyScope,
   KeyScopeChange,
   KeyScopePreview,
+  KeyScopeSummary,
 } from '@/types/panel-keys'
 
 export const KEY_PLATFORMS: KeyPlatform[] = ['anthropic', 'openai', 'google']
@@ -59,8 +60,21 @@ export type KeyScopeView =
     }
   | { kind: 'legacy'; text: string; why: string }
 
+/**
+ * 普通用户的「全部可用」由后端存成 Anthropic 加 OpenAI 两个平台，给本人看时还原。
+ * 管理员的「全部可用」还包含 Google，两者不同，所以不还原。
+ */
+function isUserAll(s: KeyScopeSummary, isAdmin: boolean): boolean {
+  return (
+    !isAdmin &&
+    s.kind === 'new' &&
+    !s.pool_ids.length &&
+    [...(s.platforms ?? [])].sort().join() === 'anthropic,openai'
+  )
+}
+
 /** 一把密钥该怎么显示。与新规则完全一致的旧密钥按新样式显示。 */
-export function keyScopeView(k: ApiKeyItem): KeyScopeView {
+export function keyScopeView(k: ApiKeyItem, isAdmin = true): KeyScopeView {
   if (k.key_mode === 'image_only') return { kind: 'image' }
   const s = k.scope_summary
   if (!s) return { kind: 'unknown' }
@@ -73,11 +87,12 @@ export function keyScopeView(k: ApiKeyItem): KeyScopeView {
   }
   const from = s.kind === 'legacy' ? s.conversion! : s
   const ids = s.kind === 'legacy' ? s.conversion!.allowed_pool_ids : s.pool_ids
+  const userAll = isUserAll(s, isAdmin)
   const names = new Map((s.pools ?? []).map((p) => [p.id, p.name]))
   return {
     kind: 'scope',
-    all: from.access_mode === 'all',
-    platforms: from.platforms ?? [],
+    all: userAll || from.access_mode === 'all',
+    platforms: userAll ? [] : (from.platforms ?? []),
     pools: ids.map((id) => ({
       id,
       name: names.get(id) || (id === k.vm_pool_id && k.vm_pool_name) || id,
@@ -87,14 +102,15 @@ export function keyScopeView(k: ApiKeyItem): KeyScopeView {
 }
 
 /** 编辑窗口的初始范围。null = 旧配置，点「改用新规则」之前不动范围。 */
-export function keyScopeOf(k: ApiKeyItem): KeyScope | null {
+export function keyScopeOf(k: ApiKeyItem, isAdmin = true): KeyScope | null {
   const s = k.scope_summary
   if (!s || s.kind === 'image_only') return null
   if (s.kind === 'legacy')
     return s.conversion?.equivalent ? convertedScope(k) : null
+  const userAll = isUserAll(s, isAdmin)
   return {
-    access_mode: s.access_mode ?? 'scoped',
-    platforms: s.platforms ?? [],
+    access_mode: userAll ? 'all' : (s.access_mode ?? 'scoped'),
+    platforms: userAll ? [] : (s.platforms ?? []),
     allowed_pool_ids: s.pool_ids,
     default_pool_id: k.default_pool_id ?? null,
     owner_id: k.owner_id ?? null,

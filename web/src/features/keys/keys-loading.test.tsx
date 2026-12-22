@@ -239,6 +239,33 @@ describe('keys VM list enabled guard (§4.6 ⑤)', () => {
     keysLoadingState.platforms = ['anthropic']
     expect(html).toContain('没有可用资源，请求都会被拒绝')
   })
+
+  it('lists and filters a user key covering both platforms as all resources', () => {
+    keysLoadingState.platforms = ['openai', 'anthropic']
+    const render = () =>
+      renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          <KeysPage />
+        </QueryClientProvider>
+      )
+    for (const role of ['user', 'admin'] as const) {
+      keysLoadingState.role = role
+      expect(render().includes('OpenAI 全部')).toBe(role === 'admin')
+      const values: unknown[] = []
+      keysLoadingState.hooks = { values, cursor: 0 }
+      render()
+      const at = values.indexOf('any')
+      for (const filter of ['all', 'scoped']) {
+        values[at] = filter
+        keysLoadingState.hooks.cursor = 0
+        expect(render().includes('Tenant Key')).toBe(
+          (filter === 'all') === (role === 'user')
+        )
+      }
+      keysLoadingState.hooks = null
+    }
+    keysLoadingState.platforms = ['anthropic']
+  })
 })
 
 describe('keys route loader (§4.4)', () => {
