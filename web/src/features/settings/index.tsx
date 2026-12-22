@@ -6,6 +6,7 @@ import type { NotifyConfig } from '@/types/panel-routing'
 import type { QuotaTierPolicy } from '@/types/panel-vm'
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
+import { Button } from '@/components/ui/button'
 import { PageHeader } from '@/components/page-header'
 import { QueryGate } from '@/components/query-gate'
 import { dashboardQueryOptions } from '@/features/overview/queries'
@@ -34,6 +35,7 @@ import { SaveBar } from '@/features/settings/save-bar'
 import { SettingsNav } from '@/features/settings/settings-nav'
 import { SettingsSkeleton } from '@/features/settings/settings-skeleton'
 import { uploadIntervalOf } from '@/features/settings/telemetry-interval'
+import type { CapacityTable } from './capacity-dialog'
 
 const AboutPane = lazy(() =>
   import('@/features/settings/about-pane').then((m) => ({
@@ -122,6 +124,8 @@ const ThinkingSignaturesPane = lazy(() =>
   }))
 )
 
+const CapacityDialog = lazy(() => import('./capacity-dialog'))
+
 function StaticSettingsSkeleton() {
   return (
     <div
@@ -139,6 +143,7 @@ export function SettingsPage() {
   const { tab: raw } = useParams({ from: '/_authenticated/settings/$tab' })
   const tab = settingsTabId(raw)
   const routing = useQuery(routingQueryOptions())
+  const [capacity, setCapacity] = useState<CapacityTable>()
   const qc = useQueryClient()
   const [draft, setDraftState] = useState<Record<string, unknown>>({})
   const draftRef = useRef(draft)
@@ -327,6 +332,36 @@ export function SettingsPage() {
                 key={`${tab}:${discardKey}`}
                 className='animate-settings-pane-in space-y-3'
               >
+                {['pool', 'quota', 'openai', 'gemini-config'].includes(tab) &&
+                routing.data?.capacity_defaults ? (
+                  <div className='flex flex-wrap items-center justify-between gap-3 rounded-lg border p-4'>
+                    <div>
+                      <h3 className='text-sm font-medium'>套餐默认值</h3>
+                      <p className='text-xs text-muted-foreground'>
+                        按平台与套餐设置并发、会话位和子代理上限。单账号自定义值优先。
+                      </p>
+                    </div>
+                    <Button
+                      variant='outline'
+                      disabled={save.isPending}
+                      onClick={() =>
+                        setCapacity(
+                          routing.data?.capacity_defaults as CapacityTable
+                        )
+                      }
+                    >
+                      设置套餐默认值
+                    </Button>
+                  </div>
+                ) : null}
+                {capacity && (
+                  <Suspense fallback={null}>
+                    <CapacityDialog
+                      initial={capacity}
+                      close={() => setCapacity(undefined)}
+                    />
+                  </Suspense>
+                )}
                 {tab === 'sticky' ? (
                   <StickyPane
                     value={sticky}

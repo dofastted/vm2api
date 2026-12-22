@@ -405,7 +405,7 @@ impl GeminiPanel {
             ));
         }
         let max_conc = match body.get("max_concurrency") {
-            None => None,
+            None | Some(Value::Null) => None,
             Some(v) => match parse_concurrency(Some(v)) {
                 Some(n) => Some(n),
                 None => return Ok(crate::error::host_fail("gemini_invalid_concurrency")),
@@ -509,6 +509,19 @@ impl GeminiPanel {
         payload.insert("proxy_url".into(), Value::from(url));
         if let Some(e) = egress {
             payload.insert("egress_options".into(), e);
+        }
+        if let Some(sessions) = body.get("max_sessions").filter(|v| !v.is_null()) {
+            if !sessions
+                .as_f64()
+                .is_some_and(|v| v.fract() == 0. && (1.0..=256.0).contains(&v))
+            {
+                return Ok(fail(
+                    400,
+                    "gemini_invalid_sessions",
+                    "会话位须为 1–256 的整数",
+                ));
+            }
+            payload.insert("max_sessions".into(), sessions.clone());
         }
         if let Some(mc) = max_conc {
             payload.insert("max_concurrency".into(), Value::from(mc));
@@ -818,7 +831,12 @@ impl GeminiPanel {
             if let Some(e) = &egress {
                 payload.insert("egress_options".into(), e.clone());
             }
-            if parse_concurrency(existing.get("max_concurrency")).is_some() {
+            if existing["max_sessions_override"] == true {
+                payload.insert("max_sessions".into(), existing["max_sessions"].clone());
+            }
+            if existing["concurrency_override"] != false
+                && parse_concurrency(existing.get("max_concurrency")).is_some()
+            {
                 payload.insert(
                     "max_concurrency".into(),
                     existing["max_concurrency"].clone(),

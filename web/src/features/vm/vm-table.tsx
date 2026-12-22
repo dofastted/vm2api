@@ -14,14 +14,12 @@ import {
   availabilityStateOf,
   claudeTier,
   isRestrictedSchedule,
-  mainPoolCounts,
   vmCredDead,
   vmFailedAt,
 } from '@/lib/vm-status'
 import { vmCacheHitPct, vmTotalCost } from '@/lib/vm-usage'
-import { Button } from '@/components/ui/button'
-import { PlatformChip } from '@/components/platform-chip'
 import {
+  leftPct,
   vmWindows,
   matchesZone,
   type VmZoneFilter,
@@ -72,7 +70,7 @@ export function sortVms(
     const now = Date.now()
     for (const vm of vms) {
       const used = vmWindows(vm, now).find((w) => w.key === '5h')?.pct
-      if (used != null) remain.set(vm, 100 - used)
+      if (used != null) remain.set(vm, leftPct(used))
     }
   }
   const val = (vm: Vm): number | string => {
@@ -150,68 +148,6 @@ export function matchesKind(vm: Vm, kind: VmKindFilter): boolean {
   if (kind === 'all') return true
   if (vm.gemini) return kind === 'gemini'
   return isCodexVm(vm) ? kind === 'gpt' : kind === 'claude'
-}
-
-export function KindFilterChips({
-  vms,
-  kind,
-  onChange,
-  showGemini = false,
-}: {
-  vms: Vm[]
-  kind: VmKindFilter
-  onChange: (kind: VmKindFilter) => void
-  showGemini?: boolean
-}) {
-  const pools = mainPoolCounts(vms)
-  const formatPoolTip = (name: string, stat: (typeof pools)['anthropic']) =>
-    `${name} 池：可用 ${stat.available}${stat.restricted > 0 ? `（含受限 ${stat.restricted}）` : ''} / 总计 ${stat.total}（不可用 ${stat.unavailable}）`
-  const chips = [
-    [
-      'claude',
-      'claude',
-      'Anthropic',
-      pools.anthropic,
-      formatPoolTip('Anthropic', pools.anthropic),
-    ],
-    [
-      'gpt',
-      'codex',
-      'OpenAI',
-      pools.openai,
-      formatPoolTip('OpenAI', pools.openai),
-    ],
-    [
-      'gemini',
-      'gemini',
-      'Google',
-      pools.google,
-      formatPoolTip('Google', pools.google),
-    ],
-  ] as const
-  return (
-    <>
-      {chips
-        .filter(([key]) => key !== 'gemini' || showGemini)
-        .map(([key, chipKind, poolTitle, stat, tip]) => (
-          <Button
-            key={key}
-            size='sm'
-            variant={kind === key ? 'default' : 'outline'}
-            aria-pressed={kind === key}
-            aria-label={`筛选 ${poolTitle} 池`}
-            title={tip}
-            className='cursor-pointer gap-1.5 transition-colors duration-200'
-            onClick={() => onChange(kind === key ? 'all' : key)}
-          >
-            <PlatformChip kind={chipKind} />
-            <span className='tabular-nums'>
-              {stat.available}/{stat.total}
-            </span>
-          </Button>
-        ))}
-    </>
-  )
 }
 
 export function filterVms(

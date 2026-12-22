@@ -100,6 +100,7 @@ export function AutoStopBadge({
   const now = useNow(30_000, autoStop?.state === 'pending')
   const verb = isGemini ? '自动停用' : '自动关机'
   const mutation = useMutation({
+    meta: { vmWrite: true },
     mutationFn: () =>
       isGemini ? cancelGeminiAutoStop(vmId) : cancelVmAutoStop(vmId),
     onSuccess: async (data) => {

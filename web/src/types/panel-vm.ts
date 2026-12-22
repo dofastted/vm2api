@@ -1087,7 +1087,7 @@ export type Vm = {
   online_sessions?: number
   held_sessions?: number
   seats_used?: number | null
-  /** 会话占位上限（VM 覆盖 → 全局 `inference.session_slots`）。 */
+  /** 会话占位上限（VM 覆盖 → 套餐默认值）。 */
   seats_max?: number | null
   /** 这台 VM 上实际占着槽位的 session。缺省表示旧快照没有逐席明细。 */
   seat_sessions?: SeatOccupant[] | null
@@ -1458,7 +1458,7 @@ export type VmActiveHours = {
   days?: number[]
 }
 
-/** VM 并发 / RPM / 会话占位上限跟随时的取值：并发与 RPM 来自分档，会话占位来自 `inference.session_slots`。 */
+/** VM 并发 / RPM / 会话占位上限跟随时的取值：并发与 Claude 会话占位来自套餐默认值，RPM 来自配额分档。 */
 export type VmSchedulingInherited = {
   max_concurrency: number
   max_rpm: number

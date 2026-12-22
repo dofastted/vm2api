@@ -87,6 +87,7 @@ export function SchedulableSwitch({
   const [optimistic, setOptimistic] = useState<boolean | null>(null)
   const checked = optimistic ?? schedulable
   const mutation = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (next: boolean) =>
       api(
         isGemini

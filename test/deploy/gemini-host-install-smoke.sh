@@ -14,7 +14,8 @@ stop() {
     pid=''
 }
 trap 'stop; rm -rf -- "$fixture"' EXIT
-mkdir -m 755 -p "$fixture"/{scripts,legacy/scripts,legacy/node/src/lib/gemini,source,payload}
+mkdir -m 755 -p "$fixture"/{config,scripts,legacy/scripts,legacy/node/src/lib/gemini,source,payload}
+install -m 644 "$root/config/capacity-defaults.json" "$fixture/config/"
 install -m 644 "$root"/scripts/{gemini-host.py,gemini-host-egress.sh,gemini_agy_patch.py,gemini_host_account.py,gemini_host_apparmor.py,gemini_host_inference.py,gemini_host_native.py} "$fixture/scripts/"
 install -m 644 "$root/legacy/scripts/install-gemini-payload.mjs" "$fixture/legacy/scripts/"
 install -m 644 "$root/legacy/node/src/lib/gemini/payload.mjs" "$fixture/legacy/node/src/lib/gemini/"
