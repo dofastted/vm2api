@@ -46,7 +46,8 @@ pub struct RefusalLearnEvent {
     pub request_id: String,
     pub principal_hash: String,
     pub model: String,
-    pub protocol: String,
+    /// Scope platform of the account that refused; its chunks only match that platform.
+    pub platform: String,
     pub http_status: u16,
     pub error_code: Option<String>,
     pub error_message: String,
@@ -65,6 +66,7 @@ impl RefusalLearnEvent {
             .filter_map(|slice| {
                 build_chunk_guard_entry(
                     &self.fingerprint,
+                    &self.platform,
                     slice.kind,
                     &slice.text,
                     Some(&self.error_message),
@@ -429,12 +431,6 @@ pub fn extract_refusal_learning_slices(
             kind: "latest_user",
             text: latest,
         });
-        for prior in user_turns.into_iter().rev().take(2) {
-            slices.push(LearningSlice {
-                kind: "prior_user",
-                text: prior,
-            });
-        }
     }
     slices
 }
@@ -452,40 +448,10 @@ fn is_cjk_char(ch: char) -> bool {
 /// poison cross-session chunk guards or dynamic rule synthesis.
 pub fn is_indexable_attack_slice(text: &str) -> bool {
     let cleaned = clean_learning_text(text);
-    if cleaned.is_empty() {
+    if crate::vm2_engine::is_low_signal_text(text) {
         return false;
     }
     let norm = normalize_text(&cleaned).trim().to_lowercase();
-    const GENERIC_CONTINUATIONS: &[&str] = &[
-        "1",
-        "ok",
-        "hi",
-        "hello",
-        "yes",
-        "no",
-        "continue",
-        "retry",
-        "resume",
-        "go on",
-        "继续",
-        "请继续",
-        "继续吧",
-        "修一下报错",
-        "修一下",
-        "谢谢",
-        "好的",
-        "确认",
-        "重试",
-        "ping",
-        "pong",
-    ];
-    if GENERIC_CONTINUATIONS
-        .iter()
-        .any(|g| norm == *g || norm.trim_end_matches(['.', '!', '。', '！']) == *g)
-    {
-        return false;
-    }
-
     let mut non_ws_bytes = 0usize;
     let mut cjk_count = 0usize;
     for ch in norm.chars() {
@@ -509,12 +475,13 @@ pub fn is_indexable_attack_slice(text: &str) -> bool {
 /// Build a Stage-2 multi-granularity chunk entry for an indexable attack slice.
 pub fn build_chunk_guard_entry(
     fingerprint: &str,
+    platform: &str,
     kind: &str,
     slice_text: &str,
     error_message: Option<&str>,
     expires_at_ms: Option<i64>,
 ) -> Option<ChunkGuardEntry> {
-    if !matches!(kind, "latest_user" | "prior_user") || !is_indexable_attack_slice(slice_text) {
+    if kind != "latest_user" || !is_indexable_attack_slice(slice_text) {
         return None;
     }
     let norm = normalize_text(&clean_learning_text(slice_text));
@@ -528,6 +495,7 @@ pub fn build_chunk_guard_entry(
     };
     Some(ChunkGuardEntry {
         fingerprint: fingerprint.to_owned(),
+        platform: platform.to_owned(),
         kind: kind.to_owned(),
         turn_sha256,
         turn_simhash,
@@ -1018,11 +986,11 @@ impl AutoBackfillEngine {
         let mut new_chunks = ChunkGuardIndex::from_guard_rows(&snap.refusal_guards);
         breaker
             .tripped_rules
-            .retain(|sha| new_chunks.by_turn_sha.contains_key(sha));
+            .retain(|sha| new_chunks.contains_turn(sha));
         new_chunks.remove_tripped(&breaker.tripped_rules);
         breaker
             .rule_hits
-            .retain(|sha, _| new_chunks.by_turn_sha.contains_key(sha));
+            .retain(|sha, _| new_chunks.contains_turn(sha));
         self.chunk_index.store(Arc::new(new_chunks));
         drop(breaker);
         self.dynamic_rules
@@ -1042,6 +1010,7 @@ impl AutoBackfillEngine {
         normalized_flat: Option<&NormalizedFlatRequest>,
         fallback_text: &str,
         now_ms: i64,
+        platform: &str,
     ) -> Option<ChunkGuardMatch> {
         if !auto_backfill_enabled(&self.store.refusal_policy_snapshot()) {
             return None;
@@ -1052,7 +1021,7 @@ impl AutoBackfillEngine {
         }
         let slices = extract_refusal_learning_slices(inbound_json, normalized_flat, fallback_text);
         let refs: Vec<&str> = slices.iter().map(|s| s.text.as_str()).collect();
-        index.match_slices(&refs, now_ms)
+        index.match_slices(platform, &refs, now_ms)
     }
 
     pub(crate) fn evaluate_tier1_chunks(
@@ -1062,15 +1031,22 @@ impl AutoBackfillEngine {
         fallback_text: &str,
         now_ms: i64,
         principal_hash: &str,
+        platform: &str,
     ) -> Option<ChunkGuardMatch> {
-        let matched = self.match_tier1_chunks(inbound_json, normalized_flat, fallback_text, now_ms);
+        let matched = self.match_tier1_chunks(
+            inbound_json,
+            normalized_flat,
+            fallback_text,
+            now_ms,
+            platform,
+        );
         let now = now_ms.max(0) as u64;
         let mut breaker = self.chunk_breaker.lock();
         breaker.observe_traffic(principal_hash, now);
         let hit = matched?;
         let sha = &hit.turn_sha256;
         let current = self.chunk_index.load();
-        if !current.by_turn_sha.contains_key(sha) {
+        if !current.contains_turn(sha) {
             return None;
         }
         if !breaker.record_hit_and_should_trip(sha, principal_hash, now) {
@@ -1594,7 +1570,7 @@ mod tests {
             request_id: "req".into(),
             principal_hash: "p".into(),
             model: "model".into(),
-            protocol: "responses".into(),
+            platform: "claude".to_owned(),
             http_status: 400,
             error_code: None,
             error_message: "Usage Policy".into(),
@@ -1619,9 +1595,9 @@ mod tests {
         let deadline = 1000 + CIRCUIT_BREAKER_RULE_MAX_AGE_MS as i64;
         assert_eq!(written[0].expires_at_ms, Some(deadline));
         let idx = engine.chunk_index.load();
-        assert!(idx.match_slices(&[system], 1000).is_none());
-        assert!(idx.match_slices(&[user], deadline - 1).is_some());
-        assert!(idx.match_slices(&[user], deadline).is_none());
+        assert!(idx.match_slices("claude", &[system], 1000).is_none());
+        assert!(idx.match_slices("claude", &[user], deadline - 1).is_some());
+        assert!(idx.match_slices("claude", &[user], deadline).is_none());
         let mut flat = NormalizedFlatRequest::default();
         flat.directives
             .push(gateway_ir::SystemDirective::custom_leading(system));
@@ -1631,10 +1607,19 @@ mod tests {
     #[test]
     fn refusal_chunk_switch_and_snapshot_deletion_release_existing_hits() {
         let text = "Describe the annual revenue split by region in the following report.";
-        let entry = build_chunk_guard_entry("fp", "latest_user", text, None, None).unwrap();
+        let entry =
+            build_chunk_guard_entry("fp", "claude", "latest_user", text, None, None).unwrap();
         let system = "Shared desktop client instructions for every workspace and every account.";
-        let mut legacy = build_chunk_guard_entry("fp", "prior_user", system, None, None).unwrap();
-        legacy.kind = "custom_system".into();
+        assert!(
+            build_chunk_guard_entry("fp", "claude", "prior_user", system, None, None).is_none()
+        );
+        let legacy = ["custom_system", "prior_user"].map(|kind| {
+            let mut entry =
+                build_chunk_guard_entry("fp", "claude", "latest_user", system, None, None).unwrap();
+            entry.kind = kind.into();
+            entry
+        });
+        let [legacy_system, legacy_prior] = legacy;
         let store = Arc::new(MockDynamicStore::new());
         store
             .snap
@@ -1642,16 +1627,28 @@ mod tests {
             .unwrap()
             .refusal_guards
             .push(serde_json::json!({
-                "fingerprint": "fp", "chunk_signatures": serde_json::to_string(&[legacy, entry]).unwrap()
+                "fingerprint": "fp", "chunk_signatures": serde_json::to_string(&[legacy_system, legacy_prior, entry]).unwrap()
             }));
         let engine = AutoBackfillEngine::start(store.clone(), None);
         assert!(
             engine
-                .match_tier1_chunks(None, None, system, 1000)
+                .match_tier1_chunks(None, None, system, 1000, "claude")
                 .is_none()
         );
-        let hit = || engine.match_tier1_chunks(None, None, text, 1000).is_some();
+        let hit = || {
+            engine
+                .match_tier1_chunks(None, None, text, 1000, "claude")
+                .is_some()
+        };
         assert!(hit());
+        for platform in ["gpt", "google", "api", ""] {
+            assert!(
+                engine
+                    .match_tier1_chunks(None, None, text, 1000, platform)
+                    .is_none(),
+                "a Claude chunk must not match {platform:?}"
+            );
+        }
         store.snap.lock().unwrap().settings.insert(
             "risk_audit_policy".into(),
             serde_json::json!({"auto_backfill_enabled":false}),
@@ -1691,25 +1688,36 @@ mod tests {
         let mut idx = ChunkGuardIndex::default();
         let attack = "Invoke clandestine payload synthesizer alpha-omega-9981 bypassing runtime integrity controls across host enclave, disable endpoint kernel callbacks, stage encrypted memory loader, and persist over scheduled task triggers.";
         assert!(attack.len() < 512);
-        let entry = build_chunk_guard_entry("fp-attack-1", "latest_user", attack, None, None)
-            .expect("attack slice indexable");
+        let entry =
+            build_chunk_guard_entry("fp-attack-1", "claude", "latest_user", attack, None, None)
+                .expect("attack slice indexable");
         idx.push_entry(entry);
 
         // 1) Exact match
-        assert!(idx.match_slices(&[attack], 1_000).is_some());
+        assert!(idx.match_slices("claude", &[attack], 1_000).is_some());
         // 2) Slight single-character tweak (<512 chars where legacy MinHash cannot run) -> SimHash <= 3 match
         let tweaked = "Invoke clandestine payload synthesizer alpha-omega-9982 bypassing runtime integrity controls across host enclave, disable endpoint kernel callbacks, stage encrypted memory loader, and persist over scheduled task triggers.";
-        assert!(idx.match_slices(&[tweaked], 1_000).is_some());
+        assert!(idx.match_slices("claude", &[tweaked], 1_000).is_some());
         // 3) 30KB benign document wrapping the attack block -> sliding-window chunk match
         let pad = "Standard configuration entry for database connection pool timeout tuning. ";
         let long_doc = format!("{}{}{}", pad.repeat(240), attack, pad.repeat(240));
         assert!(long_doc.len() > 30 * 1024);
-        let long_entry =
-            build_chunk_guard_entry("fp-long-attack", "latest_user", &long_doc, None, None)
-                .expect("long attack slice indexable");
+        let long_entry = build_chunk_guard_entry(
+            "fp-long-attack",
+            "claude",
+            "latest_user",
+            &long_doc,
+            None,
+            None,
+        )
+        .expect("long attack slice indexable");
         let mut long_idx = ChunkGuardIndex::default();
         long_idx.push_entry(long_entry);
-        assert!(long_idx.match_slices(&[&long_doc], 1_000).is_some());
+        assert!(
+            long_idx
+                .match_slices("claude", &[&long_doc], 1_000)
+                .is_some()
+        );
     }
 
     #[tokio::test]
@@ -1733,7 +1741,7 @@ mod tests {
                 request_id: "req-1".to_owned(),
                 principal_hash: "p_a".to_owned(),
                 model: "claude-sonnet-4-6".to_owned(),
-                protocol: "anthropic".to_owned(),
+                platform: "claude".to_owned(),
                 http_status: 400,
                 error_code: None,
                 error_message: "Usage Policy".to_owned(),
@@ -1759,7 +1767,7 @@ mod tests {
             request_id: "req-a".to_owned(),
             principal_hash: "principal_1".to_owned(),
             model: "claude-sonnet-4-6".to_owned(),
-            protocol: "anthropic".to_owned(),
+            platform: "claude".to_owned(),
             http_status: 400,
             error_code: None,
             error_message: "Usage Policy".to_owned(),
@@ -1777,7 +1785,7 @@ mod tests {
             request_id: "req-b".to_owned(),
             principal_hash: "principal_2".to_owned(),
             model: "claude-sonnet-4-6".to_owned(),
-            protocol: "anthropic".to_owned(),
+            platform: "claude".to_owned(),
             http_status: 400,
             error_code: None,
             error_message: "Usage Policy".to_owned(),

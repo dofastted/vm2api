@@ -332,20 +332,6 @@
   animation: prompt-json-in 220ms var(--ease-out-expo) both;
 }
 
-@keyframes vm-row-detail-in {
-  from {
-    opacity: 0;
-    transform: translateY(-4px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-.animate-vm-row-detail-in {
-  animation: vm-row-detail-in 160ms var(--ease-out-expo) both;
-}
-
 /* ── 日志页实时流式入场与终态高亮动效 ───────────────────────────────
    入场淡入/微位移挂在内层元素（[data-logs-row-inner]），不触碰外层虚拟列表
    定位用的 translateY；高亮使用 ::after 覆盖层，不与行背景色冲突。 */
@@ -403,7 +389,6 @@
   .animate-prompt-pane-in,
   .animate-prompt-layer-in,
   .animate-prompt-json-in,
-  .animate-vm-row-detail-in,
   .animate-logs-live-enter {
     animation: none;
   }

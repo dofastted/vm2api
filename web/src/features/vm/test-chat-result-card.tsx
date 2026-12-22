@@ -1,19 +1,22 @@
-import { useRef, useState } from 'react'
+import { useState } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
+import { LifeBuoy } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { EmptyState } from '@/components/empty-state'
 import { StatusMark } from '@/components/status-mark'
-import { useVmDiagnosis } from '@/features/vm/use-vm-recovery'
+import { vmDiagnoseQueryOptions } from '@/features/vm/use-vm-recovery'
+import { VmRecoveryDialog } from '@/features/vm/vm-recovery-dialog'
+import { firstFailingCheck } from '@/features/vm/vm-recovery-types'
 import {
   type TestChatLogLine,
   type TestChatResult,
   groupTestChatStages,
   lineElapsedMs,
 } from './test-chat-types'
-import type { TestResultBindings } from './vm-test-dialog'
 
 const LEVEL_CLS: Record<string, string> = {
   error: 'text-[color:var(--status-bad)]',
@@ -23,7 +26,6 @@ const LEVEL_CLS: Record<string, string> = {
 }
 
 function fmtNum(n: unknown): string {
-  if (n == null || n === '') return '未提供'
   const v = Number(n)
   return Number.isFinite(v) ? v.toLocaleString() : '—'
 }
@@ -35,18 +37,15 @@ function fmtNum(n: unknown): string {
  * 端点不是流式的，拿到的是一次性的完整结果，所以这里展示的是「回放」而非实时进度。
  */
 export function TestChatResultCard({
-  bindings: { LifeBuoy, VmRecoveryDialog, firstFailingCheck },
   result,
   running,
   vm,
 }: {
-  bindings: TestResultBindings
   result: TestChatResult | null
   running: boolean
   vm?: Vm
 }) {
   const [recoveryOpen, setRecoveryOpen] = useState(false)
-  const recoveryTrigger = useRef<HTMLButtonElement>(null)
   const status = result?.status
   // 仅上游 5xx 才自动诊断；缺 status 的网络错不请求，避免误报槽位故障。
   const shouldDiagnose =
@@ -56,9 +55,8 @@ export function TestChatResultCard({
     !result.ok &&
     typeof status === 'number' &&
     status >= 500
-  const { diagnosis, checking, checkedAt, error } = useVmDiagnosis(
-    vm?.id ?? '',
-    shouldDiagnose
+  const diagnose = useQuery(
+    vmDiagnoseQueryOptions(vm?.id ?? '', shouldDiagnose)
   )
 
   if (running) {
@@ -105,7 +103,18 @@ export function TestChatResultCard({
     typeof result.error?.upstream_message === 'string'
       ? result.error.upstream_message
       : ''
-  const fail = diagnosis ? firstFailingCheck(diagnosis) : null
+  const fail = diagnose.data ? firstFailingCheck(diagnose.data) : null
+  const causeLine = !shouldDiagnose
+    ? null
+    : diagnose.isPending
+      ? '正在检查槽位服务…'
+      : diagnose.data?.ok
+        ? '槽位服务检查正常'
+        : fail
+          ? `可能原因：${fail.label} — ${fail.message}${
+              fail.code ? ` (${fail.code})` : ''
+            }`
+          : null
 
   return (
     <Card>
@@ -120,9 +129,7 @@ export function TestChatResultCard({
             }}
           />
           <span className='font-normal text-muted-foreground'>
-            {result.duration_ms == null
-              ? '耗时未提供'
-              : `${result.duration_ms}ms`}
+            {result.duration_ms ?? 0}ms
             {result.model ? ` · ${result.model}` : ''}
             {result.status ? ` · HTTP ${result.status}` : ''}
             {result.stop_reason ? ` · ${result.stop_reason}` : ''}
@@ -164,10 +171,10 @@ export function TestChatResultCard({
           </div>
         ) : null}
 
-        {!result.ok ? (
+        {!result.ok && result.error ? (
           <div className='space-y-2 rounded-md border border-[color:var(--status-bad)]/40 bg-destructive/10 p-3'>
             <div className='flex flex-wrap items-center gap-2'>
-              {result.error?.code ? (
+              {result.error.code ? (
                 <Badge variant='destructive' className='font-mono'>
                   {result.error.code}
                 </Badge>
@@ -178,43 +185,25 @@ export function TestChatResultCard({
                 </Badge>
               ) : null}
               <p className='text-sm text-[color:var(--status-bad)]'>
-                {result.error?.message || '测试失败，未提供错误详情。'}
+                {result.error.message || '未知错误'}
               </p>
             </div>
             <p className='flex flex-wrap gap-2 text-xs text-muted-foreground'>
-              {result.error?.request_id ? (
+              {result.error.request_id ? (
                 <span className='font-mono'>
                   request_id {result.error.request_id}
                 </span>
               ) : null}
-              {result.error?.retry_after != null ? (
+              {result.error.retry_after != null ? (
                 <span>{result.error.retry_after}s 后可重试</span>
               ) : null}
               {upstream ? <span className='break-all'>{upstream}</span> : null}
             </p>
-            {checking && (
-              <p role='status' className='text-xs'>
-                正在检查槽位服务…
-              </p>
-            )}
-            {error && (
-              <p role='alert' className='text-xs text-destructive'>
-                槽位服务检查失败：{error.message}
-              </p>
-            )}
-            {diagnosis && (
-              <p className='text-xs text-muted-foreground'>
-                最近检查 · {checkedAt} ·{' '}
-                {diagnosis.ok
-                  ? '正常'
-                  : fail
-                    ? `可能原因：${fail.label} — ${fail.message}${fail.code ? ` (${fail.code})` : ''}`
-                    : '异常'}
-              </p>
-            )}
+            {causeLine ? (
+              <p className='text-xs text-muted-foreground'>{causeLine}</p>
+            ) : null}
             {vm ? (
               <Button
-                ref={recoveryTrigger}
                 size='sm'
                 variant='outline'
                 onClick={() => setRecoveryOpen(true)}
@@ -262,7 +251,6 @@ export function TestChatResultCard({
       </CardContent>
       {vm ? (
         <VmRecoveryDialog
-          returnFocusRef={recoveryTrigger}
           vm={vm}
           open={recoveryOpen}
           onOpenChange={setRecoveryOpen}

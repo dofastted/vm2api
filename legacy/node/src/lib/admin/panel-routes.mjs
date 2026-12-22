@@ -126,7 +126,13 @@ import {
 } from '../transport/codex-kernel-supervisor.mjs'
 import { listOfficialModels, seedModelCatalog } from '../protocol/models.mjs'
 import { jevUsageDroppedEvents, jevUsageStorageErrors } from '../protocol/jev-usage.mjs'
-import { getModelPolicy, saveModelPolicy, resetModelPolicy, listPolicyModels } from '../protocol/model-policy.mjs'
+import {
+  getModelPolicy,
+  saveModelPolicy,
+  resetModelPolicy,
+  listPolicyModels,
+  normalizePolicy,
+} from '../protocol/model-policy.mjs'
 import {
   getGptModelPolicy,
   listGptPolicyModels,
@@ -11049,6 +11055,7 @@ export function createPanelHandler(ctx) {
           res,
           200,
           panel.ok({
+            ...(url.searchParams.get('presets') === '1' ? { presets: normalizePolicy({}).models } : {}),
             policy: pol,
             models: listPolicyModels(),
             effective: listOfficialModels(),

@@ -346,7 +346,7 @@ fn openai_quota_defaults(routing: &JsValue) -> (f64, f64, f64) {
         _ => def,
     };
     (
-        clamp_int("max_concurrency", 2.0, 1.0, 256.0),
+        vm2_core::routing::capacity::table(&crate::json_bridge::to_serde(routing))["openai_plus"]["max_concurrency"].as_f64().expect("validated concurrency"),
         clamp_int("max_rpm", 0.0, 0.0, 1e6),
         clamp_int("max_sessions", 0.0, 0.0, 256.0),
     )
@@ -988,6 +988,7 @@ impl BodyFactory<'_> {
         vm.set("stats", JsObject::new());
         vm.set("created_at", now_iso.as_str());
         vm.set("updated_at", now_iso.as_str());
+        vm.set("slot_generation", super::remove::fresh_slot_generation());
         vm.set("schedulable", false);
         vm.set("schedule_disabled_reason", "no_credential");
         let mut u = JsObject::new();
@@ -1118,13 +1119,12 @@ impl BodyFactory<'_> {
                 p.set("sessionsOverride", sess_override);
             }
         } else {
-            let conc_default = crate::engine::js_number(
-                self.routing
-                    .get("concurrency")
-                    .and_then(|c| c.get("default_max_per_account"))
-                    .filter(|v| !v.is_null())
-                    .or(Some(&JsValue::Number(2.0))),
-            );
+            let conc_default = vm2_core::routing::capacity::table(&crate::json_bridge::to_serde(
+                &self.routing,
+            ))["anthropic_pro"]["max_concurrency"]
+                .as_f64()
+                .expect("validated concurrency");
+            let has_conc = has_conc && !matches!(raw_conc, Some(JsValue::Null));
             let rpm_default = crate::engine::js_number(
                 self.routing
                     .get("concurrency")
@@ -1713,18 +1713,25 @@ impl SlotLifecycle {
                 .await;
             start_error = Some(msg);
         }
+        let mut active_pointer_error: Option<String> = None;
         if start_error.is_none() && spec.activate {
             // `setActiveVm` (vms/active.json, mirrored to settings.active_vm) + the panel's reload.
+            // P1-5 (N1) + P2-2 (N3): Serialize through the shared `active.json` pointer lock and
+            // record any activation failure SEPARATELY from `start_error` so the requested slot
+            // boot is NEVER skipped and saved `status` accurately reflects boot outcome!
             let mut a = JsObject::new();
             a.set("active_vm", id);
             a.set("updated_at", self.iso_now());
             let file =
                 crate::jscompat_local::path::join(&[&self.deps.store.vms_dir(), "active.json"]);
-            let _ = self
-                .deps
-                .store
-                .atomic_write_json(&file, &JsValue::Object(a), None);
-            self.deps.panel.activate(id);
+            if let Err(err) = crate::vm_file::write_active_pointer_locked(
+                &file,
+                &self.deps.store,
+                &JsValue::Object(a),
+                || self.deps.panel.activate(id),
+            ) {
+                active_pointer_error = Some(err);
+            }
         }
         let vm = self.read(id).unwrap_or(vm);
         if start_error.is_none() && spec.start_now && has_exit(&vm) {
@@ -1803,6 +1810,9 @@ impl SlotLifecycle {
         }
         if let Some(e) = start_error {
             extra.set("start_error", e);
+        }
+        if let Some(e) = active_pointer_error {
+            extra.set("active_pointer_error", e);
         }
         extra.set("id", id);
         Ok(Done {
@@ -3261,6 +3271,138 @@ pub(crate) mod codex_lifecycle_tests {
         store.clear_database(Some("u-a"), "all", now).unwrap();
         assert!(root.join("slots/vm-a-07/pc-corpus.json").exists());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn p1_5_create_activate_lock_failure_still_boots_and_records_accurate_status() {
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-slot-p15-create-activate-{}",
+            super::super::power::uuid_v4()
+        ));
+        let vms = tmp.join("vms");
+        std::fs::create_dir_all(&vms).unwrap();
+        // Force `.active.json.lock` open failure by placing a directory at the lockfile path.
+        std::fs::create_dir_all(vms.join(".active.json.lock")).unwrap();
+
+        let (lc, rt, _sched) = make_lifecycle(&tmp);
+        let env = TestCreateEnv::new();
+
+        // Case 1: `activate=true` fails on pointer lock, `start=true` on non-CRAG slot MUST still
+        // boot (`start_ready`), record `status="running"`, leave `start_error` absent, and expose
+        // `active_pointer_error` separately.
+        let mut body1 = JsObject::new();
+        body1.set("name", "p15-boot-ok");
+        body1.set("activate", true);
+        body1.set("start", true);
+        let f1 = BodyFactory {
+            body: body1,
+            routing: JsValue::Object(JsObject::new()),
+            caller: Caller {
+                role: "admin".into(),
+                ..Default::default()
+            },
+            env: &env,
+            now_ms: 1_700_000_000_000,
+            defaults: CreateDefaults::default(),
+        };
+        let done1 = lc
+            .create(
+                CreateSpec {
+                    requested_id: Some("vm-p15-ok".into()),
+                    ..CreateSpec::default()
+                },
+                &f1,
+            )
+            .await
+            .expect("create must succeed even when active pointer lock fails");
+        let ops1 = rt.ops.lock().unwrap().clone();
+        assert_eq!(
+            ops1.iter().filter(|op| *op == "start:vm-p15-ok").count(),
+            1,
+            "P1-5: start_ready must still execute once despite activate failure; ops={ops1:?}"
+        );
+        assert_eq!(
+            done1
+                .vm
+                .as_ref()
+                .and_then(|v| v.get("status"))
+                .and_then(JsValue::as_str),
+            Some("running"),
+            "P1-5: returned vm record must reflect actual running status"
+        );
+        let disk1: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vms.join("vm-p15-ok.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            disk1["status"],
+            serde_json::json!("running"),
+            "P1-5: persisted vm record must reflect actual running status"
+        );
+        assert!(
+            done1.extra.get("start_error").is_none(),
+            "P1-5: start_error must be absent when boot succeeded"
+        );
+        let ptr_err1 = done1
+            .extra
+            .get("active_pointer_error")
+            .and_then(JsValue::as_str)
+            .expect("P1-5: active_pointer_error must be reported");
+        assert!(
+            ptr_err1.starts_with("active_pointer_lock_open_failed"),
+            "unexpected active_pointer_error: {ptr_err1}"
+        );
+
+        // Case 2: Both `activate=true` AND `start_ready` fail -> saved `status="error"`, BOTH
+        // `start_error` and `active_pointer_error` are accurately reported.
+        rt.fail_start
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut body2 = JsObject::new();
+        body2.set("name", "p15-boot-fail");
+        body2.set("activate", true);
+        body2.set("start", true);
+        let f2 = BodyFactory {
+            body: body2,
+            routing: JsValue::Object(JsObject::new()),
+            caller: Caller {
+                role: "admin".into(),
+                ..Default::default()
+            },
+            env: &env,
+            now_ms: 1_700_000_000_000,
+            defaults: CreateDefaults::default(),
+        };
+        let done2 = lc
+            .create(
+                CreateSpec {
+                    requested_id: Some("vm-p15-fail".into()),
+                    ..CreateSpec::default()
+                },
+                &f2,
+            )
+            .await
+            .expect("create returns 200 with start_error when boot fails");
+        let ops2 = rt.ops.lock().unwrap().clone();
+        assert_eq!(
+            ops2.iter().filter(|op| *op == "start:vm-p15-fail").count(),
+            1,
+            "P1-5: start_ready must execute for failing boot too; ops={ops2:?}"
+        );
+        let disk2: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vms.join("vm-p15-fail.json")).unwrap())
+                .unwrap();
+        assert_eq!(disk2["status"], serde_json::json!("error"));
+        assert_eq!(
+            done2.extra.get("start_error").and_then(JsValue::as_str),
+            Some("boom")
+        );
+        let ptr_err2 = done2
+            .extra
+            .get("active_pointer_error")
+            .and_then(JsValue::as_str)
+            .expect("P1-5: active_pointer_error must also be reported");
+        assert!(ptr_err2.starts_with("active_pointer_lock_open_failed"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]

@@ -219,6 +219,21 @@ export function mergeGeminiEnvironmentSeat(
   }
 }
 
+export function patchGeminiInventorySeats(
+  prev: GeminiInventory | undefined,
+  queue: PoolSeatSnapshot
+) {
+  // setQueryData 返回原对象仍会重置轮询计时器。跳过无效写入，避免席位推送一直推迟宿主超时后的重读。
+  if (!prev?.available || !Array.isArray(prev.environments)) return undefined
+  let changed = false
+  const environments = prev.environments.map((env) => {
+    const next = mergeGeminiEnvironmentSeat(env, queue)
+    if (next !== env) changed = true
+    return next
+  })
+  return changed ? { ...prev, environments } : undefined
+}
+
 /**
  * 会话占位快照覆盖实时字段：
  * - Codex 行只从 `snap.codex_seats` 合并 `inflight`/`queue_depth`/`schedule_rank`/`session_active` 与二态字段，不触碰 Claude `seats_*`；
@@ -257,7 +272,9 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
         ? live.weight_tier
         : vm.schedule_level
     const nextSessions =
-      vm.sessions || nextSessionItems !== undefined || nextSessionMax !== undefined
+      vm.sessions ||
+      nextSessionItems !== undefined ||
+      nextSessionMax !== undefined
         ? {
             ...vm.sessions,
             max: nextSessionMax ?? (Number(vm.max_sessions) || 0),
@@ -539,9 +556,10 @@ export function patchDashboardVms(
  * 总览和详情缓存。EventSource 不能带 Bearer，所以用 fetch 读流；断线期间
  * 各页照常靠轮询刷新。
  */
-export function usePoolSeatStream() {
+export function usePoolSeatStream(enabled = true) {
   const qc = useQueryClient()
   useEffect(() => {
+    if (!enabled) return
     const listKey = vmsListQueryOptions().queryKey
     const ctrl = new AbortController()
     let retry: number | undefined
@@ -579,16 +597,9 @@ export function usePoolSeatStream() {
         }
       )
       if (queue?.gemini_seats) {
-        qc.setQueryData<GeminiInventory>(GEMINI_INVENTORY_KEY, (prev) => {
-          if (!prev?.available || !Array.isArray(prev.environments)) return prev
-          let changed = false
-          const environments = prev.environments.map((env) => {
-            const next = mergeGeminiEnvironmentSeat(env, queue)
-            if (next !== env) changed = true
-            return next
-          })
-          return changed ? { ...prev, environments } : prev
-        })
+        qc.setQueryData<GeminiInventory>(GEMINI_INVENTORY_KEY, (prev) =>
+          patchGeminiInventorySeats(prev, queue)
+        )
       }
     }
 
@@ -733,5 +744,5 @@ export function usePoolSeatStream() {
       ctrl.abort()
       clearTimeout(retry)
     }
-  }, [qc])
+  }, [qc, enabled])
 }

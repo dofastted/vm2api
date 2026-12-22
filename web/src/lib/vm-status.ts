@@ -3,6 +3,7 @@ import type { Vm } from '@/types/panel-vm'
 import type { StatusTone } from '@/types/status'
 import { pct } from '@/lib/format'
 import { geminiAccountStatus } from '@/lib/gemini-account-status'
+import { isPlanHidden } from '@/lib/gemini-plan'
 import {
   verdictPrimaryView,
   type VerdictPrimaryView,
@@ -1170,6 +1171,10 @@ export function teamSeat(seatTier: string | null | undefined): TeamSeat | null {
 }
 
 export function claudeTier(vm: Vm | undefined): StatusTone {
+  if (isPlanHidden(vm)) {
+    const text = isCodexVm(vm) ? 'GPT' : vm?.gemini ? 'Gemini' : 'Claude'
+    return { key: 'hidden', label: text, cls: 'none', text }
+  }
   if (isCodexVm(vm)) {
     if (!vm?.has_token)
       return { key: 'none', label: '—', cls: 'none', text: '—' }
@@ -1461,6 +1466,18 @@ export function localProxyText(
   const name =
     String(opts.nodeName || '').trim() || String(opts.nodeId || '').trim()
   return name ? `${name}local代理` : '当前VPS local代理'
+}
+
+/**
+ * 槽位所在节点的显示名。`revealNode` 为假（页面能力不允许看节点）时一律返回通用的
+ * `local`，不读后端可能残留的 `node_name` / `node_id`。
+ */
+export function slotNodeLabel(
+  vm: Pick<Vm, 'node_name' | 'node_id'> | null | undefined,
+  revealNode: boolean
+): string {
+  if (!revealNode) return 'local'
+  return vm?.node_name || vm?.node_id || 'local'
 }
 
 /** Prefer the API's `node_name` field (present only for admin). */

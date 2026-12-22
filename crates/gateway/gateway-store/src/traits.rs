@@ -233,6 +233,12 @@ pub trait FleetSnapshotStore: Send + Sync {
         Vec::new()
     }
     fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError>;
+    /// Identity and plan of the account behind a node, as the panel's risk scope shows it
+    /// (`id`, `account_id`, `email`, `name`, `platform`, plan). `None` before the first topology
+    /// sync and for nodes without a slot.
+    fn scope_account(&self, _node_key: &str) -> Option<Arc<serde_json::Value>> {
+        None
+    }
 }
 
 #[async_trait]

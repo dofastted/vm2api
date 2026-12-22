@@ -8,7 +8,6 @@ import type {
 } from '@/types/panel-vm'
 import type { StatusTone } from '@/types/status'
 import {
-  fableCap,
   fableCardInfo,
   type ConcurrencyInfo,
   type RpmInfo,
@@ -58,8 +57,8 @@ import { RuntimeChip } from '@/features/vm/runtime-chip'
 import { ClaudeQuotaObservations } from '@/features/vm/usage-windows'
 import { VmMemoryBlock } from '@/features/vm/vm-memory-block'
 import { useVmPerms } from '@/features/vm/vm-perms'
+import { codexWindowMode, vmWindows } from '@/features/vm/vm-rack-model'
 import { VmSchedulingBlock } from '@/features/vm/vm-scheduling'
-import { codexWindowMode, vmWindows } from '@/features/vm/vm-windows'
 import { telemetryEnabled } from './telemetry-policy'
 import { telemetryStatusLabel } from './telemetry-status'
 
@@ -206,7 +205,7 @@ export function VmStatusBoard(props: Props) {
   } = props
   const verdict = slotVerdict(vm, kernel, proxy)
   const proxyH = proxyHealthOf(vm, proxy)
-  const fable = fableCardInfo(vm, fableCap(undefined))
+  const fable = fableCardInfo(vm)
   const windows = vmWindows(vm, now)
   const weeklyOnly = codexWindowMode(vm) === 'weekly_only'
   const five = windows.find((w) => w.key === '5h')

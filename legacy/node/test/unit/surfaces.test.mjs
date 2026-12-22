@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { readContract } from '../../../../scripts/ci/check-contracts.mjs'
 import {
   checkFreeze,
   collectRegistryIssues,
@@ -22,6 +23,26 @@ function writeFile(root, rel, content = '') {
 function writeJson(root, rel, obj) {
   writeFile(root, rel, `${JSON.stringify(obj, null, 2)}\n`)
 }
+
+test('extension contracts check normalized paths, aliases and dispatched groups', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'extension-routes-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const route = (path, aliases = [], group = 'panel') => ({ method: 'GET', path, aliases, group })
+  writeJson(root, 'contracts/routes.json', { schema: 1, routes: [route('/api/panel/vms/:id', [], 'vm_cluster')] })
+  writeJson(root, 'contracts/extensions/a.json', { schema: 1, routes: [route('/x/:id', ['/alias/{id}'])] })
+  function readWith(row) {
+    writeJson(root, 'contracts/extensions/b.json', { schema: 1, routes: [row] })
+    return readContract(root, 'routes').routes
+  }
+  const vm = '/api/panel/vms/{model}'
+  for (const row of [route(vm), route('/new', ['/ok', vm]), route('/x/{key}'), route('/new', ['/alias/:name'])]) {
+    assert.throws(() => readWith(row), /duplicate extension route/)
+  }
+  assert.throws(() => readWith(route('/new', [], 'extra')), /unsupported extension group/)
+  assert.throws(() => readWith(route('/x/./info')), /invalid dot segment/)
+  assert.throws(() => readWith(route('/new', ['/x/../info'])), /invalid dot segment/)
+  assert.equal(readWith(route('/x/{model}:generateContent')).length, 3)
+})
 
 test('contracts/surfaces.json is self-consistent across crates, web features, route groups, and tables', () => {
   // Files that open PRs add before they have a registry entry are warnings (see the next test), so this

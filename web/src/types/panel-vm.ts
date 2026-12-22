@@ -722,6 +722,8 @@ export type CredentialLifecycleAggregate = {
 
 export type Vm = {
   id: string
+  /** 服务端隐藏了订阅类型（受限视图），档位一律不显示。 */
+  plan_hidden?: boolean
   slot_code?: string | null
   slot_seq?: number | null
   gemini?: GeminiEnvironment
@@ -1056,7 +1058,7 @@ export type Vm = {
   fable_cooldown_until?: number
   fable_cooldown_reason?: string
   fable_inflight?: number
-  /** 每账号 Fable 并发上限，取自 `routing.concurrency.fable_max_per_account`（VM 级回落值）。 */
+  /** 兼容旧面板的字段。Fable 与其他模型共用账号并发。 */
   fable_max?: number
   schedule_disabled_reason?: string
   container?: string
@@ -1085,7 +1087,7 @@ export type Vm = {
   online_sessions?: number
   held_sessions?: number
   seats_used?: number | null
-  /** 会话占位上限（VM 覆盖 → 全局 `inference.session_slots`）。 */
+  /** 会话占位上限（VM 覆盖 → 套餐默认值）。 */
   seats_max?: number | null
   /** 这台 VM 上实际占着槽位的 session。缺省表示旧快照没有逐席明细。 */
   seat_sessions?: SeatOccupant[] | null
@@ -1128,6 +1130,19 @@ export type VmsListResponse = {
   proxy_pool?: Record<string, unknown>
   pool_queue?: PoolQueueSummary
   main_pools?: Partial<Record<MainPoolKind, MainPoolLiveSummary>>
+  /** 受限视图：当前账号自己 Key 的消耗（今日按北京时间，7 天滚动）。 */
+  viewer_usage?: ViewerUsage | null
+}
+
+export type ViewerUsage = {
+  keys: number
+  today_cost: number
+  today_requests: number
+  today_tokens: number
+  week_cost: number
+  week_requests: number
+  week_success: number
+  week_errors: number
 }
 
 /** 单台 VM 的实时会话占位；缺席的 VM 表示空闲（全 0）。 */
@@ -1443,7 +1458,7 @@ export type VmActiveHours = {
   days?: number[]
 }
 
-/** VM 并发 / RPM / 会话占位上限跟随时的取值：并发与 RPM 来自分档，会话占位来自 `inference.session_slots`。 */
+/** VM 并发 / RPM / 会话占位上限跟随时的取值：并发与 Claude 会话占位来自套餐默认值，RPM 来自配额分档。 */
 export type VmSchedulingInherited = {
   max_concurrency: number
   max_rpm: number

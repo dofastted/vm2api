@@ -15,6 +15,7 @@
 use crate::js::{
     self, Obj, coalesce, get, is_str, is_true, join_truthy, number, path, string_or_empty, truthy,
 };
+use std::borrow::Cow;
 use vm2_jscompat::json::Value;
 use vm2_jscompat::regexp::Re;
 use vm2_jscompat::string::{JsString, eq_str, to_lower, trim, w};
@@ -386,8 +387,10 @@ pub const UPSTREAM_400_CATEGORIES: &[Upstream400Category] = &[
     cat("state_reference_invalid", "会话/响应引用 ID 已失效", false),
     cat("encrypted_content_invalid", "加密推理内容校验失败", false),
     cat("advisor_result_invalid", "Advisor 工具结果不可回放", false),
+    cat("required_beta_missing", "缺少必需的 Beta 请求头", false),
     cat("beta_or_header_invalid", "Beta 请求头或采样参数非法", true),
-    cat("unknown", "其他上游 400 请求错误", true),
+    cat("capability_unsupported", "模型能力或参数不支持", false),
+    cat("unknown", "其他上游 400 请求错误", false),
 ];
 
 /// `Object.hasOwn(UPSTREAM_400_CATEGORIES, key)`.
@@ -563,7 +566,7 @@ static TOOL_PAIR_RE: Re = Re::new(
 );
 const THINKING_CODES: &[&str] = &["thinking_incompatible"];
 static THINKING_RE: Re = Re::new(
-    r#"invalid signature in thinking|thinking(?: or redacted_thinking)? blocks?[^.\n]{0,120}cannot be modified|expected [`'"]?thinking|must contain thinking|each thinking block|thinking\.budget_tokens|adaptive thinking|does not support adaptive|thought[_\s-]?signature|between_tools|reasoning[^.\n]{0,80}encrypted_content|encrypted_content[^.\n]{0,80}reasoning"#,
+    r#"invalid signature in thinking|thinking(?: or redacted_thinking)? blocks?[^.\n]{0,120}cannot be modified|expected [`'"]?thinking|must contain thinking|each thinking block|thinking\.budget_tokens|adaptive thinking|does not support adaptive|between_tools|reasoning[^.\n]{0,80}encrypted_content|encrypted_content[^.\n]{0,80}reasoning"#,
     "i",
 );
 static SEARCH_OR_CACHE_RE: Re = Re::new(
@@ -615,6 +618,61 @@ static BETA_OR_HEADER_RE: Re = Re::new(
     r"anthropic-beta|unexpected value\(s\)[^.\n]{0,80}beta|invalid beta|beta header|(?:does not support|unsupported)[^.\n]{0,60}\b(?:temperature|top_p|top_k)\b|`?(?:temperature|top_p|top_k)`?\s+(?:is|are|may only be)\s+(?:deprecated|not supported|set to)",
     "i",
 );
+
+// Both raw JSON error bodies and decoded messages reach the classifiers. Match only the
+// header and its token list, so a neighbouring rejection survives in the same message.
+static BETA_SEPARATORS_RE: Re = Re::new(r#"\\[nrt]|\\?["'`]"#, "g");
+static BETA_CLAUSE_RE: Re = Re::new(
+    concat!(
+        r"(\b(?:requires?|missing(?:\s+required)?)\s+(?:(?:an|the)\s+)?)?",
+        r"\banthropic-beta\b(?!-)(?:\s+header)?",
+        r"(?:(?:\s*[:=])?\s*[a-z0-9][a-z0-9_-]*-\d{4}-?\d{2}-?\d{2}\b",
+        r"(?:\s*(?:,|and|or)\s*[a-z0-9][a-z0-9_-]*-\d{4}-?\d{2}-?\d{2}\b",
+        r"(?!\s+(?:(?:is|are)\s+)?(?:invalid|unsupported|unknown|unexpected|not\s+(?:supported|allowed))\b))*)?",
+        r"(\s+is\s+required\b)?",
+    ),
+    "gi",
+);
+
+static BETA_REJECTION_RE: Re = Re::new(
+    r"\banthropic-beta\b|\b(?:unexpected|invalid|unsupported|unknown)\s+beta\b|\bbeta\s+(?:is\s+)?(?:invalid|unsupported|unknown)\b",
+    "i",
+);
+
+/// `None` means the only beta error is a missing declaration. Mixed errors retain the
+/// rejected tokens for same-account recovery, without teaching the cache required tokens.
+pub fn beta_rejection_text(message: &str) -> Option<Cow<'_, str>> {
+    if !message.to_ascii_lowercase().contains("anthropic-beta") {
+        return Some(Cow::Borrowed(message));
+    }
+    let text = BETA_SEPARATORS_RE.replace(&w(message), &w(" "));
+    let mut removed = false;
+    let remaining = BETA_CLAUSE_RE.replace_with(&text, |m| {
+        if m.group(1).is_none() && m.group(2).is_none() {
+            return m.text(&text).to_vec();
+        }
+        removed = true;
+        w(" ")
+    });
+    if !removed {
+        return Some(Cow::Borrowed(message));
+    }
+    BETA_REJECTION_RE
+        .test(&remaining)
+        .then(|| Cow::Owned(vm2_jscompat::string::lossy(&remaining)))
+}
+
+/// The model or account lacks a feature the request asks for, or Gemini wants a `thought_signature`
+/// the client did not replay. Neither is abuse, so the caller only needs the upstream's own answer.
+static CAPABILITY_RE: Re = Re::new(
+    r"fast mode is not enabled|domains are not accessible|unsupported inline media mime type|audio input is not supported|tool batch requires (?:exactly )?one result|thought[_\s-]?signature",
+    "i",
+);
+
+/// Whether an upstream 400 only reports an unsupported capability or parameter.
+pub fn is_capability_400(message: &str) -> bool {
+    CAPABILITY_RE.test(&w(message))
+}
 
 fn any_code(codes: &[JsString], set: &[&str]) -> bool {
     codes.iter().any(|c| set.iter().any(|s| eq_str(c, s)))
@@ -700,6 +758,12 @@ pub fn classify_upstream_400(
     }
     if any_code(&codes, CONTEXT_TOO_LONG_CODES) || CONTEXT_TOO_LONG_RE.test(&text) {
         return verdict("context_too_long");
+    }
+    if CAPABILITY_RE.test(&text) {
+        return verdict("capability_unsupported");
+    }
+    if beta_rejection_text(&vm2_jscompat::string::lossy(&text)).is_none() {
+        return verdict("required_beta_missing");
     }
     if TOOL_PAIR_RE.test(&text) {
         return verdict("tool_pair_broken");
@@ -952,7 +1016,8 @@ mod tests {
         );
         let batch_verdict =
             classify_upstream_400(&unoverridden_batch, &[], None).expect("batch 400 verdict");
-        assert!(batch_verdict.block_session);
+        assert_eq!(batch_verdict.category, "capability_unsupported");
+        assert!(!batch_verdict.block_session);
         assert!(matches!(
             replay.remember(
                 Some("rk-batch"),
@@ -962,8 +1027,17 @@ mod tests {
                 Some("req-3"),
                 1_000,
             ),
-            crate::replay400::RememberOutcome::Remembered(_)
+            crate::replay400::RememberOutcome::Skipped(_)
         ));
+
+        let missing_signature = mk_400(
+            Some("INVALID_ARGUMENT"),
+            "Function call is missing a thought_signature in functionCall parts. This is required for tools to work correctly.",
+        );
+        let signature_verdict =
+            classify_upstream_400(&missing_signature, &[], None).expect("signature 400 verdict");
+        assert_eq!(signature_verdict.category, "capability_unsupported");
+        assert!(!signature_verdict.block_session);
 
         let unoverridden_no_match = mk_400(
             Some("unmatched_tool_result"),
@@ -971,7 +1045,8 @@ mod tests {
         );
         let no_match_verdict = classify_upstream_400(&unoverridden_no_match, &[], None)
             .expect("unoverridden no-match 400 verdict");
-        assert!(no_match_verdict.block_session);
+        assert_eq!(no_match_verdict.category, "unknown");
+        assert!(!no_match_verdict.block_session);
         assert!(matches!(
             replay.remember(
                 Some("rk-nomatch"),
@@ -981,7 +1056,7 @@ mod tests {
                 Some("req-4"),
                 1_000,
             ),
-            crate::replay400::RememberOutcome::Remembered(_)
+            crate::replay400::RememberOutcome::Skipped(_)
         ));
     }
 }

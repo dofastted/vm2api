@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useState, type ReactNode } from 'react'
 import {
   useMutation,
   useQuery,
@@ -91,8 +91,6 @@ import {
   vmCreateOptionsQueryOptions,
   vmsListQueryOptions,
 } from '@/features/vm/queries'
-import { PendingVmWrite } from './pending-vm-write'
-import { VmDialogActions } from './vm-dialog-actions'
 
 /** 「之后」的 5 档，对齐 index.html `createVmFromPage()` 的派生逻辑。 */
 export type CreateVmAfter = 'idle' | 'start' | 'proxy' | 'active' | 'full'
@@ -476,6 +474,7 @@ export function useCreateVmDraft({
     runtimeType !== 'kvm'
 
   const create = useMutation({
+    meta: { vmWrite: true },
     mutationFn: async () => {
       // 纯非 ASCII 名称（如「测试槽」）清洗后为空：不发 id，让后端自动编号。
       const id = typedName ? vmIdOf(typedName) || undefined : undefined
@@ -571,12 +570,7 @@ export function useCreateVmDraft({
       if (created.id) onCreated?.(created.id)
     },
     onError: (error: Error) => {
-      const message = importErrorMessage(error)
-      toast.error(
-        pinnedAfter
-          ? message
-          : `创建槽位 ${typedName || '（自动编号）'} 失败 · ${message}`
-      )
+      toast.error(importErrorMessage(error))
       // 预检在提交前后可能变了（节点掉线 / 镜像被删），刷新一次让检查项同步。
       if (isApiError(error) && error.code === 'placement_preflight_failed') {
         void placement.preflight.refetch()
@@ -887,24 +881,15 @@ export function CreateVmForm({
       : (d.cragDisabledReason ?? null))
 
   const formId = useId()
-  const submitting = useRef(false)
   const desktopCheckboxId = `${formId}-desktop`
 
   return (
     <form
-      id={formId}
       autoComplete='off'
       className='space-y-5'
       onSubmit={(e) => {
         e.preventDefault()
-        if (d.create.isPending || d.blocked || submitting.current) return
-        if (variant === 'flow') return d.create.mutate()
-        submitting.current = true
-        d.create.mutate(undefined, {
-          onSettled: () => {
-            submitting.current = false
-          },
-        })
+        if (!d.create.isPending && !d.blocked) d.create.mutate()
       }}
     >
       <Section title='平台' hint='决定槽里跑哪种账号，创建后不能改。'>
@@ -1002,7 +987,7 @@ export function CreateVmForm({
       {d.platform === 'anthropic' ? (
         <Section
           title='形态'
-          hint='容器轻、快；虚拟机给每个槽一台独立的机器。勾选浏览器桌面会为 Claude 槽创建伴生容器，共享本槽出口；创建后也可在详情页「更多操作 → 浏览器桌面」随时开启或关闭。'
+          hint='容器轻、快；虚拟机给每个槽一台独立的机器。勾选浏览器桌面会为 Claude 槽创建伴生容器，共享本槽出口；创建后也可在槽位「桌面」页签随时开启或关闭。'
           action={
             d.desktopAllowed ? (
               <label
@@ -1251,7 +1236,7 @@ export function CreateVmForm({
           ID。留空或只填中文时自动编号。
         </p>
         <p className='text-xs text-muted-foreground'>
-          并发跟随设置里的全局默认（创建后可在槽位详情钉住单槽值）。
+          并发跟随设置里的全局默认套餐参数，创建后可在槽位详情中自定义。
         </p>
       </Section>
 
@@ -1293,59 +1278,30 @@ export function CreateVmForm({
         />
       ) : null}
 
-      {d.create.error ? (
-        <p
-          role='alert'
-          className='text-xs wrap-anywhere text-[color:var(--status-bad)]'
-        >
-          {importErrorMessage(d.create.error)}
-        </p>
-      ) : null}
-      <VmDialogActions pending={d.create.isPending}>
-        <div
-          className={
-            variant === 'flow'
-              ? 'flex flex-wrap items-center justify-end gap-2 border-t pt-4'
-              : 'contents'
-          }
-        >
-          {!d.create.error && variant === 'flow' ? (
-            <p className='me-auto text-xs text-muted-foreground'>
-              创建后在下面绑出口、导入账号。
-            </p>
-          ) : null}
-          {onCancel ? (
-            <Button type='button' variant='outline' onClick={onCancel}>
-              取消
-            </Button>
-          ) : null}
-          <Button
-            type='submit'
-            form={formId}
-            disabled={d.create.isPending || d.blocked}
-            loading={d.create.isPending}
-          >
-            {variant === 'flow' ? '创建空槽' : '创建槽位'}
+      <div className='flex flex-wrap items-center justify-end gap-2 border-t pt-4'>
+        {d.create.error ? (
+          <p className='me-auto text-xs text-[color:var(--status-bad)]'>
+            {importErrorMessage(d.create.error)}
+          </p>
+        ) : variant === 'flow' ? (
+          <p className='me-auto text-xs text-muted-foreground'>
+            创建后在下面绑出口、导入账号。
+          </p>
+        ) : null}
+        {onCancel ? (
+          <Button type='button' variant='outline' onClick={onCancel}>
+            取消
           </Button>
-        </div>
-      </VmDialogActions>
+        ) : null}
+        <Button
+          type='submit'
+          disabled={d.create.isPending || d.blocked}
+          loading={d.create.isPending}
+        >
+          {variant === 'flow' ? '创建空槽' : '创建'}
+        </Button>
+      </div>
     </form>
-  )
-}
-
-export function CreateVmBody({
-  nodeId,
-  onDone,
-}: {
-  nodeId?: string
-  onDone: () => void
-}) {
-  const draft = useCreateVmDraft({ onCreated: onDone, nodeId })
-  return (
-    <>
-      {draft.create.isPending ? <PendingVmWrite action='创建槽位' /> : null}
-      <CreateVmForm draft={draft} variant='dialog' />
-    </>
   )
 }
 

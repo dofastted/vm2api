@@ -8,9 +8,9 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, test, vi } from 'vitest'
 import { api } from '@/lib/api'
-import { geminiBatchProxyIds } from './gemini-batch-proxy'
 import { GeminiEnvironments } from './gemini-environments'
 import {
+  geminiBatchProxyIds,
   geminiProxyHasSeat,
   geminiSeats,
   geminiSeatsOf,

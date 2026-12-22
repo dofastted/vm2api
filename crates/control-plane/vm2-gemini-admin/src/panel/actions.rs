@@ -6,7 +6,7 @@
 use super::GeminiPanel;
 use super::envs::ToEnvOpts;
 use crate::answer::{PanelAnswer, fail, fail_code, obj, ok};
-use crate::envview::{ProxyForOpts, parse_concurrency, proxy_for};
+use crate::envview::{ProxyForOpts, proxy_for};
 use crate::error::PanelError;
 use crate::inventory::normalize_owner_id;
 use crate::jsv::{self, to_js_string, truthy};
@@ -476,20 +476,14 @@ impl GeminiPanel {
         match (method, action) {
             ("PUT", Some("concurrency")) => {
                 let body = req.read_body(1024)?;
-                let Some(max) = parse_concurrency(body.get("max_concurrency")) else {
-                    return Ok(Some(crate::error::host_fail("gemini_invalid_concurrency")));
+                let payload = match super::patch::capacity_patch(id, &body) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => {
+                        return Ok(Some(crate::error::host_fail("gemini_invalid_concurrency")));
+                    }
+                    Err(err) => return Ok(Some(err)),
                 };
-                let result = self
-                    .deps
-                    .host
-                    .call(
-                        "concurrency-set",
-                        obj([
-                            ("id", Value::from(id)),
-                            ("max_concurrency", Value::from(max)),
-                        ]),
-                    )
-                    .await?;
+                let result = self.deps.host.call("concurrency-set", payload).await?;
                 sched.invalidate_catalog_cache();
                 sched.sync_config_now("gemini_concurrency").await;
                 let view = self.to_env_view(
@@ -582,6 +576,8 @@ impl GeminiPanel {
                     seat_release = Some(sub.release_environment(id, true, true).await?);
                 }
                 self.deps.host.call("delete", id_payload(id)).await?;
+                // Invalidate the old inventory before removing PG ownership can wake a rebuild.
+                sched.invalidate_catalog_cache();
                 self.deps.computers.remove_computer_dir(id);
                 if let Some(o) = self.deps.owners.as_ref() {
                     o.remove(id);
@@ -607,7 +603,6 @@ impl GeminiPanel {
                     ("provider", Value::from("gemini")),
                 ]));
                 sched.clear_restriction(id).await;
-                sched.invalidate_catalog_cache();
                 sched.sync_config_now("gemini_delete").await;
                 let mut m = Map::new();
                 m.insert("deleted".into(), Value::Bool(true));
@@ -995,28 +990,11 @@ impl GeminiPanel {
                 Err(msg) => return Ok(fail(400, "invalid_subscription_expires_at", msg)),
             }
         }
-        let mut max_conc = None;
-        if b.contains_key("max_concurrency") {
-            max_conc = parse_concurrency(b.get("max_concurrency"));
-            if max_conc.is_none() {
-                return Ok(crate::error::host_fail("gemini_invalid_concurrency"));
-            }
-        }
-        let mut host_env: Option<Value> = None;
-        if let Some(mc) = max_conc {
-            host_env = Some(
-                self.deps
-                    .host
-                    .call(
-                        "concurrency-set",
-                        obj([
-                            ("id", Value::from(id)),
-                            ("max_concurrency", Value::from(mc)),
-                        ]),
-                    )
-                    .await?,
-            );
-        }
+        let mut host_env = match super::patch::capacity_patch(id, &body) {
+            Ok(Some(payload)) => Some(self.deps.host.call("concurrency-set", payload).await?),
+            Ok(None) => None,
+            Err(err) => return Ok(err),
+        };
         if let Some(t) = telemetry {
             let eff = resolve_effective_telemetry(t, Some(&self.deps.prefs.get_config()));
             host_env = Some(

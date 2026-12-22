@@ -1,18 +1,27 @@
 import { Skeleton } from '@/components/ui/skeleton'
 
+/** 对应：平台分段 → 三段态势 → 工具栏 → 一组槽位。 */
 export function VmListSkeleton() {
   return (
-    <div
-      aria-busy='true'
-      role='status'
-      className='space-y-3 motion-reduce:[&>*]:animate-none'
-    >
-      <span className='sr-only'>正在加载槽位…</span>
-      <Skeleton className='h-40 rounded-xl' />
-      <Skeleton className='h-12 rounded-lg' />
-      {Array.from({ length: 5 }, (_, i) => (
-        <Skeleton key={i} className='h-44 rounded-xl lg:h-16' />
-      ))}
+    <div>
+      <div className='ve-tabs'>
+        {Array.from({ length: 4 }, (_, i) => (
+          <Skeleton key={i} className='h-16' />
+        ))}
+      </div>
+      <div className='ve-pos'>
+        {Array.from({ length: 3 }, (_, i) => (
+          <section key={i}>
+            <Skeleton className='h-36' />
+          </section>
+        ))}
+      </div>
+      <div className='ve-tool'>
+        <Skeleton className='h-8 w-64' />
+        <Skeleton className='h-8 w-44' />
+        <Skeleton className='ms-auto h-8 w-24' />
+      </div>
+      <Skeleton className='h-[420px] rounded-[14px]' />
     </div>
   )
 }

@@ -1446,15 +1446,9 @@ impl Accounts {
 
     fn default_max(&self) -> f64 {
         let r = (self.routing)();
-        let c = r.get("concurrency");
-        let n = c
-            .and_then(|c| c.get("default_max_per_account"))
-            .filter(|v| !v.is_null())
-            .or_else(|| c.and_then(|c| c.get("default_key_concurrency")))
-            .filter(|v| !v.is_null())
-            .map(|v| num(Some(v)))
-            .unwrap_or(2.0);
-        if n.is_finite() && n >= 0.0 { n } else { 2.0 }
+        vm2_core::routing::capacity::table(&r)["anthropic_pro"]["max_concurrency"]
+            .as_f64()
+            .expect("validated concurrency")
     }
 
     fn default_rpm(&self) -> f64 {
@@ -3075,17 +3069,14 @@ impl SlotSchedRuntime for P6Runtime {
                 .get_slot_state(vm2_monitors::openai_degraded::PLUGIN_ID, &vm_id)
                 .await
             {
-                if st_rec.restricted || st_rec.consecutive_degraded > 0 {
-                    st_rec.restricted = false;
-                    st_rec.restricted_at = None;
-                    st_rec.restricted_reason = None;
-                    st_rec.consecutive_degraded = 0;
-                    if st_rec.status == "degraded" {
-                        st_rec.status = "unknown".to_owned();
-                    }
-                    st_rec.detection_source = Some("manual_recover".to_owned());
-                    st_rec.last_action = Some("MANUAL_RECOVER".to_owned());
-                    st_rec.updated_at = self.store.now_iso();
+                if st_rec.restricted
+                    || st_rec.consecutive_degraded > 0
+                    || st_rec.status == "degraded"
+                {
+                    vm2_monitors::openai_degraded::apply_manual_recovery(
+                        &mut st_rec,
+                        self.store.now_iso(),
+                    );
                     if let Ok(c) = self.store.plugins().upsert_slot_state(&st_rec).await {
                         c.publish(self.store.cache().as_ref());
                         rc += 1;

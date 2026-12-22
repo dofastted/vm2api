@@ -1372,6 +1372,20 @@ impl VmTestScheduleRunner {
         out
     }
 
+    /// Include disabled schedules that have no active job.
+    pub fn saved_vm_ids(&self) -> Vec<String> {
+        let mut ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for (key, _) in self.settings.all() {
+            if let Some(vm_id) = key.strip_prefix(VM_TEST_SCHEDULE_PREFIX)
+                && !vm_id.is_empty()
+            {
+                ids.insert(vm_id.to_owned());
+            }
+        }
+        ids.extend(self.st.lock().jobs.keys().cloned());
+        ids.into_iter().collect()
+    }
+
     pub fn running(&self) -> Vec<String> {
         let mut v: Vec<String> = self.st.lock().running.iter().cloned().collect();
         v.sort();

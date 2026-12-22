@@ -9,6 +9,20 @@ vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children?: React.ReactNode }) => <a>{children}</a>,
 }))
 
+// Server rendering has no click events. Mount the configuration tab for the form assertions.
+vi.mock('@/components/ui/tabs', async (load) => {
+  const tabs = await load<typeof import('@/components/ui/tabs')>()
+  return {
+    ...tabs,
+    TabsContent: (props: React.ComponentProps<typeof tabs.TabsContent>) => (
+      <tabs.TabsContent
+        {...props}
+        forceMount={props.value === 'config' || undefined}
+      />
+    ),
+  }
+})
+
 function slot(over: Partial<PluginSlotState>): PluginSlotState {
   return {
     vm_id: 'vm',
@@ -114,10 +128,10 @@ const detail: PluginDetail = {
   runs: [],
 }
 
-function renderPage() {
+function renderPage(plugin: PluginDetail = detail) {
   const qc = new QueryClient()
-  qc.setQueryData(['panel', 'plugins'], { plugins: [detail] })
-  qc.setQueryData(['panel', 'plugins', 'openai-degraded', 50], detail)
+  qc.setQueryData(['panel', 'plugins'], { plugins: [plugin] })
+  qc.setQueryData(['panel', 'plugins', 'openai-degraded', 50], plugin)
   return renderToStaticMarkup(
     <QueryClientProvider client={qc}>
       <TooltipProvider>
@@ -149,6 +163,31 @@ function rowOf(section: string, vmId: string, attr: string): string {
 }
 
 describe('/plugins openai-degraded panel (UI review round 2)', () => {
+  it('defaults ordinary probes to audio and displays the saved replacement question', () => {
+    const legacy = renderPage()
+    const toggle = (html: string) =>
+      html.match(/<button[^>]*id="cfg-question-normal"[^>]*>/)?.[0]
+    expect(toggle(legacy)).toContain('aria-checked="false"')
+    expect(legacy).toContain('内置糖果题')
+    expect(legacy).not.toContain('id="cfg-question-prompt"')
+    const saved = renderPage({
+      ...detail,
+      config: {
+        ...cfg,
+        test_question_on_normal: true,
+        custom_question: {
+          name: '叮咚鸡',
+          prompt: '中国的首都是哪里？',
+          answer: '北京',
+        },
+      },
+    })
+    expect(toggle(saved)).toContain('aria-checked="true"')
+    expect(saved).toContain('value="叮咚鸡"')
+    expect(saved).toContain('中国的首都是哪里？</textarea>')
+    expect(saved).toContain('value="北京"')
+  })
+
   it('shows restricted above degraded/normal and never a green normal for restricted slots (item 1)', () => {
     const table = tableOf(renderPage())
     const resZero = rowOf(table, 'vm-res-zero', 'data-slot-row=')

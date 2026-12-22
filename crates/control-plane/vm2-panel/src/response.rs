@@ -155,7 +155,14 @@ impl IntoResponse for ApiError {
 
 /// Accept-Encoding negotiation (`negotiateEncoding(header, ['br','gzip'])`).
 pub fn negotiate_encoding(header: Option<&str>) -> Option<&'static str> {
-    let header = header.filter(|h| !h.is_empty())?;
+    negotiate_encoding_with_identity(header).0
+}
+
+/// The preferred encoding and whether a caller may fall back to an uncompressed response.
+pub fn negotiate_encoding_with_identity(header: Option<&str>) -> (Option<&'static str>, bool) {
+    let Some(header) = header.filter(|h| !h.is_empty()) else {
+        return (None, true);
+    };
     const AVAILABLE: [&str; 2] = ["br", "gzip"];
     let mut explicit: Vec<(String, f64)> = Vec::new();
     let mut wildcard: Option<f64> = None;
@@ -215,14 +222,11 @@ pub fn negotiate_encoding(header: Option<&str>) -> Option<&'static str> {
             best_q = q;
         }
     }
-    if best.is_some() {
-        if let Some(identity) = get("identity") {
-            if identity > best_q {
-                return None;
-            }
-        }
+    let identity = get("identity");
+    if identity.is_some_and(|q| q > best_q) {
+        best = None;
     }
-    best
+    (best, identity.or(wildcard) != Some(0.0))
 }
 
 /// `/^(?:0(?:\.\d+)?|1(?:\.0+)?)$/`.

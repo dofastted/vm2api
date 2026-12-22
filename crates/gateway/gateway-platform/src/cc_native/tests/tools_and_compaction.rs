@@ -293,6 +293,7 @@ pub(super) fn compaction_subagent_and_advisor_end_to_end_cc_native() {
 }
 
 pub(super) fn cc_native_adds_inline_tools_beta_for_inline_definitions() {
+    use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
     use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
 
     const INLINE_BETA: &str = "inline-tools-2026-09-15";
@@ -350,6 +351,97 @@ pub(super) fn cc_native_adds_inline_tools_beta_for_inline_definitions() {
         assert_eq!(
             betas.split(',').filter(|beta| *beta == INLINE_BETA).count(),
             expected
+        );
+    }
+
+    // Both feature declarations must come from the retained inline definition alone.
+    let raw = serde_json::to_vec(&json!({
+        "model": "claude-opus-5-5", "stream": true, "max_tokens": 1024, "tools": [],
+        "messages": [
+            {"role": "user", "content": "Previous conversation summary"},
+            {"role": "assistant", "content": "Acknowledged"},
+            {"role": "user", "content": "Check notes"},
+            {"role": "system", "content": [
+                {"type": "text", "text": "A tool was added."},
+                {"type": "tool_addition", "tool": {"type": "tool_definition", "definition": {
+                    "name": "Lookup", "input_schema": {"type": "object"}, "strict": true,
+                    "defer_loading": true, "input_examples": [{}]
+                }}}
+            ]},
+            {"role": "assistant", "content": "Ready"},
+            {"role": "user", "content": "Continue"}
+        ]
+    }))
+    .unwrap();
+    let request = AnthropicWireParser
+        .parse_normalized(&raw, &HeaderMap::new())
+        .unwrap();
+    let draft = AttemptDraft::from_shared(Arc::new(request));
+    let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-inline-tools");
+    let advanced = "advanced-tool-use-2025-11-20";
+    let structured = "structured-outputs-2025-12-15";
+    let out = CcNativeBuilder.fill(&draft, &ctx).unwrap();
+    let betas: Vec<_> = out.headers["anthropic-beta"]
+        .to_str()
+        .unwrap()
+        .split(',')
+        .collect();
+    assert_eq!(betas.iter().filter(|&&b| b == advanced).count(), 1);
+    assert!(
+        betas
+            .windows(2)
+            .any(|w| w == [advanced, "mid-conversation-system-clear-at-2026-08-21"])
+    );
+    assert!(betas.ends_with(&[structured, INLINE_BETA]));
+    let history = &out.payload.messages[3];
+    assert_eq!(history["role"], "system");
+    assert_eq!(history["content"][0]["type"], "text");
+    assert_eq!(history["content"][1]["tool"]["definition"]["strict"], true);
+
+    ctx.sticky_rejected_betas = vec![structured.to_owned(), advanced.to_owned()];
+    let out = CcNativeBuilder.fill(&draft, &ctx).unwrap();
+    let betas = out.headers["anthropic-beta"].to_str().unwrap();
+    assert!(!betas.contains(structured) && !betas.contains(advanced));
+    let def = &out.payload.messages[3]["content"][1]["tool"]["definition"];
+    assert!(def.is_object());
+    for field in ["strict", "defer_loading", "input_examples"] {
+        assert!(def.get(field).is_none());
+    }
+
+    let direct = SlotContext::new(
+        TargetChannel::ApiDirect(WireProtocol::Anthropic),
+        "ep-inline",
+    );
+    let out = crate::api_direct::AnthropicApiDirectBuilder::default()
+        .fill(&draft, &direct)
+        .unwrap();
+    let betas = out.headers["anthropic-beta"].to_str().unwrap();
+    assert_eq!(betas, [structured, advanced, INLINE_BETA].join(","));
+
+    // Responses clients explicitly send the default even when structured output is disabled.
+    let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-responses");
+    for strict in [false, true] {
+        let raw = serde_json::to_vec(&json!({
+            "model": "claude-opus-5-5", "input": "Look up notes",
+            "tools": [{"type": "function", "name": "lookup", "strict": strict,
+                "parameters": {"type": "object", "properties": {}}}]
+        }))
+        .unwrap();
+        let request = OpenAiResponsesWireParser
+            .parse_normalized(&raw, &HeaderMap::new())
+            .unwrap();
+        assert_eq!(request.tools[0].strict, Some(strict));
+        let out = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(request)), &ctx)
+            .unwrap();
+        let tool = &out.payload.tools.as_ref().unwrap()[0];
+        assert_eq!(tool.get("strict"), strict.then_some(&Value::Bool(true)));
+        assert_eq!(
+            out.headers["anthropic-beta"]
+                .to_str()
+                .unwrap()
+                .contains(structured),
+            strict
         );
     }
 }

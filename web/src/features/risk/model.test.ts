@@ -11,6 +11,7 @@ import {
   DYNAMIC_RULE_STATUS_META,
   PASS_REASONS,
   countActiveBans,
+  defaultScopeCopy,
   evidenceOf,
   filterAggregatedClusters,
   formatBanStatusBadge,
@@ -20,6 +21,7 @@ import {
   jevKeyStatusTone,
   matchesAggregatedSource,
   riskSearch,
+  scopeMatches,
   stageViaFilter,
 } from './model'
 import { endpointOptions, modelOptions, poolOptions } from './policy-options'
@@ -584,5 +586,63 @@ describe('aggregated risk clusters and ban state formatting', () => {
     expect(nextRadioIndex(3, 0, 'End')).toBe(2)
     expect(nextRadioIndex(3, 1, 'Enter')).toBeNull()
     expect(nextRadioIndex(0, 0, 'ArrowRight')).toBeNull()
+  })
+})
+
+describe('risk account scope', () => {
+  const account = (id: string, scope_key: string, extra = {}) => ({
+    id,
+    email: null,
+    name: null,
+    platform: scope_key.split(':')[0],
+    plan_type: null,
+    schedulable: true,
+    scope_key,
+    ...extra,
+  })
+  const accounts = [
+    account('vm-max', 'claude:max', {
+      account_id: 'acct-1',
+      email: 'Max@Example.com',
+    }),
+    account('vm-pro', 'claude:pro', { name: 'Team Pro' }),
+    account('cvm-1', 'gpt:plus'),
+    account('gem-1', 'google:ultra'),
+    account('ep-1', 'api:none'),
+  ]
+  const hits = (scope: Partial<Parameters<typeof scopeMatches>[0]>) =>
+    scopeMatches(
+      { account_platform_plans: [], account_ids: [], ...scope },
+      accounts
+    ).map((item) => item.id)
+
+  it('covers only Anthropic accounts, plus switched-on platforms, when empty', () => {
+    const empty = { account_platform_plans: [], account_ids: [] }
+    expect(defaultScopeCopy(empty)).toBe('默认仅对 Anthropic（Claude）账号生效')
+    expect(hits({})).toEqual(['vm-max', 'vm-pro'])
+    const google = { google_platform_enabled: true }
+    expect(defaultScopeCopy({ ...empty, ...google })).toContain('Google')
+    expect(hits(google)).toEqual(['vm-max', 'vm-pro', 'gem-1'])
+    expect(hits({ openai_platform_enabled: true })).toContain('cvm-1')
+  })
+
+  it('is strict once configured and ignores the platform switches', () => {
+    expect(hits({ account_platform_plans: ['claude:max'] })).toEqual(['vm-max'])
+    expect(
+      hits({
+        account_platform_plans: ['google:all'],
+        openai_platform_enabled: true,
+      })
+    ).toEqual(['gem-1'])
+  })
+
+  it.each([
+    ['VM-MAX', 'vm-max'],
+    ['ACCT-1', 'vm-max'],
+    ['max@example.com', 'vm-max'],
+    ['team pro', 'vm-pro'],
+    ['ep-1', 'ep-1'],
+  ])('selects one account by %s', (want, id) => {
+    expect(hits({ account_ids: [want] })).toEqual([id])
   })
 })

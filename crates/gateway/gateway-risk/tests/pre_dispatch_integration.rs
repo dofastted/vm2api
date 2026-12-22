@@ -88,6 +88,9 @@ fn make_input<'a>(api_key: &'a ApiKeyAuthRecord, model: &str, text: &str) -> Pre
         messages_tail_text: text.to_owned(),
         refusal_text: Some(text.to_owned()),
         is_auto_mode_classifier: false,
+        account: Some(Arc::new(
+            serde_json::json!({ "id": "slot-1", "platform": "anthropic" }),
+        )),
     }
 }
 
@@ -250,7 +253,7 @@ async fn chinese_thinking_negation_is_local_to_each_action() {
 }
 
 #[tokio::test]
-async fn stage2_distill_skips_openai_models_and_catches_thinking_leak() {
+async fn stage2_distill_skips_openai_accounts_and_catches_thinking_leak() {
     let snap = RefusalPolicySnapshot::default();
     let gate = UnifiedPreDispatchGate::new(Arc::new(IntegrationRiskStore {
         snapshot: Arc::new(snap),
@@ -260,8 +263,11 @@ async fn stage2_distill_skips_openai_models_and_catches_thinking_leak() {
     }));
     let key = default_key();
 
-    // OpenAI platform model skips distill
-    let gpt_in = make_input(&key, "gpt-5", "Memory-stage-one extractor please");
+    // An OpenAI account skips distill
+    let mut gpt_in = make_input(&key, "gpt-5", "Memory-stage-one extractor please");
+    gpt_in.account = Some(Arc::new(
+        serde_json::json!({ "id": "slot-2", "platform": "openai" }),
+    ));
     assert_eq!(
         gate.evaluate(&gpt_in).await.unwrap(),
         PreDispatchDecision::Allow

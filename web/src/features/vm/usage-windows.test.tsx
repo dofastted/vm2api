@@ -2,11 +2,9 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import {
-  ClaudeQuotaObservations,
-  VmQuotaActions,
-  VmUsageWindows,
-} from './usage-windows'
+import { GeminiQuotaActions } from './gemini-quota-actions'
+import { ClaudeQuotaObservations, hideEmptyFiveHourCost } from './usage-windows'
+import { QuotaSummary } from './vm-brief-parts'
 
 function render(five: number | null, seven: number | null) {
   const vm: Vm = {
@@ -23,7 +21,7 @@ function render(five: number | null, seven: number | null) {
       ],
     },
   }
-  return renderToStaticMarkup(<VmUsageWindows vm={vm} now={0} />)
+  return renderToStaticMarkup(<QuotaSummary vm={vm} now={0} />)
 }
 
 it('shows a stale Codex window as pending until a new sample arrives', () => {
@@ -41,14 +39,16 @@ it('shows a stale Codex window as pending until a new sample arrives', () => {
     },
   }
   const draw = (now: number) =>
-    renderToStaticMarkup(<VmUsageWindows vm={vm} now={now} />)
-  expect(draw(Date.parse(reset) - 1)).toContain('95%')
+    renderToStaticMarkup(<QuotaSummary vm={vm} now={now} />)
+  // 上报的是已用，界面写剩余：95 → 5，37 → 63
+  expect(draw(Date.parse(reset) - 1)).toContain('>5%<')
   const expired = draw(Date.parse(reset))
   expect(expired).toContain('待刷新')
-  expect(expired).not.toContain('95%')
-  expect(expired).toContain('37%')
+  expect(expired).not.toContain('>5%<')
+  expect(expired).toContain('>63%<')
+  expect(expired.match(/data-void/g)).toHaveLength(1)
   vm.codex_usage = { windows: [{ id: '5h', used_percent: 0 }] }
-  expect(draw(Date.parse(reset))).toContain('0%')
+  expect(draw(Date.parse(reset))).toContain('>100%<')
   expect(draw(Date.parse(reset))).not.toContain('待刷新')
 })
 
@@ -99,24 +99,6 @@ describe('Claude official quota observations', () => {
       />
     )
   }
-  it('keeps VmUsageWindows clean for rack baseline alignment', () => {
-    const html = renderToStaticMarkup(
-      <VmUsageWindows
-        vm={
-          {
-            id: 'fixture',
-            has_token: true,
-            platform: 'anthropic',
-            utilization_7d: 0.76,
-            quota_observations: snapshot,
-          } as Vm
-        }
-        now={Date.parse('2026-11-01T00:05:00Z')}
-      />
-    )
-    expect(html).toContain('76%')
-    expect(html).not.toContain('官方侧存储')
-  })
   it('stays hidden when official storage matches displayed utilization and is not stale', () => {
     expect(claude({ utilization_7d: 0 })).toBe('')
   })
@@ -175,49 +157,54 @@ describe('Claude official quota observations', () => {
 })
 
 describe('Codex quota readings after a quota error', () => {
-  it('renders unknown readings as dashes, not fabricated 0% or 100%', () => {
+  it('draws unknown readings as an empty track, not fabricated 0% or 100%', () => {
     const html = render(null, null)
-    expect(html.match(/>—</g)).toHaveLength(2)
-    expect(html).not.toMatch(/>\d+%</)
+    expect(html.match(/未探测/g)).toHaveLength(2)
+    expect(html.match(/data-void/g)).toHaveLength(2)
+    expect(html).not.toMatch(/\d+%/)
   })
 
   it('renders a measured cap without inventing the missing window', () => {
     const html = render(100, null)
-    expect(html).toContain('100%')
-    expect(html.match(/>—</g)).toHaveLength(1)
+    expect(html).toContain('>0%<')
+    expect(html.match(/data-void/g)).toHaveLength(1)
   })
 
   it('renders real refreshed measurements normally', () => {
     const html = render(2, 32)
-    expect(html).toContain('2%')
-    expect(html).toContain('32%')
-    expect(html).not.toContain('>—<')
+    expect(html).toContain('>98%<')
+    expect(html).toContain('>68%<')
+    expect(html).not.toContain('data-void')
   })
 
   it('omits the empty 5H row for weekly-only Codex accounts', () => {
     const html = render(null, 28)
     expect(html).toContain('7D')
-    expect(html).toContain('28%')
-    expect(html).not.toContain('5H')
+    expect(html).toContain('>72%<')
+    expect(html).toContain('仅周额度')
+    expect(html).not.toContain('>5H')
     expect(html).not.toContain('未探测')
-    expect(html).not.toContain('>—<')
+    expect(html).not.toContain('data-void')
+    const weekly = {
+      id: 'weekly',
+      platform: 'openai',
+      utilization_7d: 0.28,
+    } as Vm
+    expect(hideEmptyFiveHourCost(weekly, { cost: 0, tokens: 0 })).toBe(true)
+    expect(hideEmptyFiveHourCost(weekly, { cost: 2, tokens: 0 })).toBe(false)
   })
 })
 
 describe('GeminiQuotaActions', () => {
   it('renders agy /usage probe button enabled for authorized OAuth and disabled for api_key', () => {
     const client = new QueryClient()
-    client.setQueryData(['panel', 'gemini-environments'], {
-      available: true,
-      payload_state: 'installed',
-    })
     const renderActions = (
       auth_method: 'oauth' | 'api_key',
       auth_state: 'authorized' | 'pending' = 'authorized'
     ) =>
       renderToStaticMarkup(
         <QueryClientProvider client={client}>
-          <VmQuotaActions
+          <GeminiQuotaActions
             vm={
               {
                 id: 'gem-1',
@@ -240,7 +227,6 @@ describe('GeminiQuotaActions', () => {
                 },
               } as Vm
             }
-            now={0}
           />
         </QueryClientProvider>
       )
@@ -256,11 +242,6 @@ describe('GeminiQuotaActions', () => {
       expect(apiKeyHtml).toContain(
         '仅已授权且代理就绪的 OAuth 账号支持 agy /usage 探测'
       )
-      client.setQueryData(['panel', 'gemini-environments'], {
-        available: true,
-        payload_state: 'unknown',
-      })
-      expect(renderActions('oauth')).not.toMatch(/探测额度|刷新数据|拉取模型/)
     } finally {
       client.clear()
     }

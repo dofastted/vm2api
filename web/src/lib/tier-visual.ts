@@ -1,5 +1,5 @@
 import type { Vm } from '@/types/panel-vm'
-import { geminiPlanLabel } from '@/lib/gemini-plan'
+import { slotGeminiPlanLabel } from '@/lib/gemini-plan'
 import { isCodexVm } from '@/lib/vm-kind'
 import { claudeTier, teamSeat } from '@/lib/vm-status'
 
@@ -16,7 +16,8 @@ export type TierKey =
 
 /**
  * 账号等级的视觉皮肤。等级轴与健康状态轴正交：
- * 状态用形状和状态色（`StatusMark`），等级用实心徽标的色相区分。
+ * 状态用形状 + 状态色（`StatusMark`），等级用色相——实心徽标、表格行首 2px、
+ * 机架刀片左沿色标。等级是分类，状态才是运营信号，所以不再整卡染色。
  *
  * `none`（无凭证）不着色。Codex / GPT 槽用绿相，不走 Claude Pro/Max。
  */
@@ -79,7 +80,7 @@ export function tierVisual(vm: Vm | undefined): TierVisual {
   if (vm?.gemini) {
     return {
       ...SKIN.gemini,
-      label: geminiPlanLabel(vm.gemini.account) || SKIN.gemini.label,
+      label: slotGeminiPlanLabel(vm) || SKIN.gemini.label,
     }
   }
   if (isCodexVm(vm)) return SKIN.codex

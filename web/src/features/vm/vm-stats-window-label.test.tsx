@@ -51,7 +51,7 @@ describe('VM stats window wording', () => {
             now={0}
             cost={vmCost(weekly)}
             split={null}
-            conc={concInfo(weekly, undefined, 0)}
+            conc={concInfo(weekly)}
             rpm={null}
             today={{ requests: 0, input: 0, output: 0 }}
           />
@@ -62,7 +62,7 @@ describe('VM stats window wording', () => {
     expect(text).not.toMatch(/5h|5 小时/i)
     expect(text).toMatch(/上个窗口.*7D\s+暂无记录/)
     expect(text).toMatch(/当前窗口.*7D\s+42%/)
-    expect(text.match(/官方价 · 7 天、今日和全生命周期/g)).toHaveLength(2)
+    expect(text).toContain('官方价 · 7 天、今日和全生命周期')
     expect(text).toMatch(/7d 窗口\s+\$12\.34\s+789 tok/)
   })
 

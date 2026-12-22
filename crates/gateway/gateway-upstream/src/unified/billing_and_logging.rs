@@ -1302,7 +1302,7 @@ impl FailoverRunner {
         err_message: &str,
         rendered: &RenderedClientResponse,
         pre_dispatch_intercept: Option<&str>,
-        selected: Option<(&str, &str, i32, Option<&gateway_risk::AccountBlock>)>,
+        selected: Option<(&str, &str, i32, Option<&gateway_risk::BlockLabels>)>,
     ) {
         if log_cfg.is_off() {
             return;
@@ -1392,17 +1392,14 @@ impl FailoverRunner {
             user_agent,
             ..UsageLogRow::default()
         };
-        if let Some((vm_id, account_id, hops, block)) = selected {
+        if let Some((vm_id, account_id, hops, labels)) = selected {
             row.vm_id = Some(vm_id.to_owned());
             row.account_id = Some(account_id.to_owned());
             row.final_account_id = row.account_id.clone();
             row.attempt_count = Some(hops);
-            if let Some(block) = block {
-                row.via = block.via.clone().or(row.via);
-                row.final_state = block.final_state.clone().or(row.final_state);
-                if block.intercept.is_some() {
-                    row.intercept = block.intercept.clone();
-                }
+            if let Some((via, final_state)) = labels {
+                row.via = via.clone().or(row.via);
+                row.final_state = final_state.clone().or(row.final_state);
             }
         }
         let inbound_ref = if log_cfg.is_debug() || self.observability().is_some() {
@@ -1431,13 +1428,9 @@ impl FailoverRunner {
         error_code: Option<String>,
         err_text: String,
         stop_reason: Option<&'static str>,
-        is_auto_mode_classifier: bool,
         deadline: Instant,
         inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) -> BoundedRefusalRecordOutcome {
-        if is_auto_mode_classifier {
-            return BoundedRefusalRecordOutcome::NotBlocked;
-        }
         let pre_dispatch = Arc::clone(self.pre_dispatch());
         let req_id_log = request_id.clone();
         let mut risk_task = tokio::spawn(async move {
@@ -1512,13 +1505,10 @@ impl FailoverRunner {
         error_message: String,
         stop_reason: Option<&'static str>,
         device_trusted: bool,
-        is_auto_mode_classifier: bool,
+        platform: &'static str,
         deadline: Instant,
         inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) {
-        if is_auto_mode_classifier {
-            return;
-        }
         if !self.pre_dispatch().has_vm2_engine() {
             // Without `vm2_engine`, `remember_upstream_refusal_body` only performs synchronous
             // T+0 auto-backfill ingestion (`ArcSwap` + bounded `try_send(256)`), so execute
@@ -1534,7 +1524,8 @@ impl FailoverRunner {
                     error_message: error_message.as_str(),
                     stop_reason,
                     device_trusted,
-                    is_auto_mode_classifier,
+                    is_auto_mode_classifier: false,
+                    platform,
                 })
                 .await;
             return;
@@ -1552,7 +1543,8 @@ impl FailoverRunner {
                     error_message: error_message.as_str(),
                     stop_reason,
                     device_trusted,
-                    is_auto_mode_classifier,
+                    is_auto_mode_classifier: false,
+                    platform,
                 })
                 .await;
         });

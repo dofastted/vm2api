@@ -42,7 +42,6 @@ import { Route as AuthenticatedSettingsIndexRouteImport } from './routes/_authen
 import { Route as AuthenticatedSettingsTabRouteImport } from './routes/_authenticated/settings/$tab'
 import { Route as AuthenticatedVmIndexRouteImport } from './routes/_authenticated/vm/index'
 import { Route as AuthenticatedVmIdRouteImport } from './routes/_authenticated/vm/$id'
-import { Route as AuthenticatedVmGeminiIdRouteRouteImport } from './routes/_authenticated/vm/gemini/$id/route'
 
 const AuthenticatedRouteRoute = AuthenticatedRouteRouteImport.update({
   id: '/_authenticated',
@@ -212,12 +211,6 @@ const AuthenticatedVmIdRoute = AuthenticatedVmIdRouteImport.update({
   path: '/vm/$id',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
-const AuthenticatedVmGeminiIdRouteRoute =
-  AuthenticatedVmGeminiIdRouteRouteImport.update({
-    id: '/vm/gemini/$id',
-    path: '/vm/gemini/$id',
-    getParentRoute: () => AuthenticatedRouteRoute,
-  } as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof AuthenticatedIndexRoute
@@ -252,7 +245,6 @@ export interface FileRoutesByFullPath {
   '/pools/': typeof AuthenticatedPoolsIndexRoute
   '/settings/': typeof AuthenticatedSettingsIndexRoute
   '/vm/': typeof AuthenticatedVmIndexRoute
-  '/vm/gemini/$id': typeof AuthenticatedVmGeminiIdRouteRoute
 }
 export interface FileRoutesByTo {
   '/crag-preview': typeof CragPreviewRoute
@@ -287,7 +279,6 @@ export interface FileRoutesByTo {
   '/pools': typeof AuthenticatedPoolsIndexRoute
   '/settings': typeof AuthenticatedSettingsIndexRoute
   '/vm': typeof AuthenticatedVmIndexRoute
-  '/vm/gemini/$id': typeof AuthenticatedVmGeminiIdRouteRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -324,7 +315,6 @@ export interface FileRoutesById {
   '/_authenticated/pools/': typeof AuthenticatedPoolsIndexRoute
   '/_authenticated/settings/': typeof AuthenticatedSettingsIndexRoute
   '/_authenticated/vm/': typeof AuthenticatedVmIndexRoute
-  '/_authenticated/vm/gemini/$id': typeof AuthenticatedVmGeminiIdRouteRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -361,7 +351,6 @@ export interface FileRouteTypes {
     | '/pools/'
     | '/settings/'
     | '/vm/'
-    | '/vm/gemini/$id'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/crag-preview'
@@ -396,7 +385,6 @@ export interface FileRouteTypes {
     | '/pools'
     | '/settings'
     | '/vm'
-    | '/vm/gemini/$id'
   id:
     | '__root__'
     | '/_authenticated'
@@ -432,7 +420,6 @@ export interface FileRouteTypes {
     | '/_authenticated/pools/'
     | '/_authenticated/settings/'
     | '/_authenticated/vm/'
-    | '/_authenticated/vm/gemini/$id'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -676,13 +663,6 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedVmIdRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
-    '/_authenticated/vm/gemini/$id': {
-      id: '/_authenticated/vm/gemini/$id'
-      path: '/vm/gemini/$id'
-      fullPath: '/vm/gemini/$id'
-      preLoaderRoute: typeof AuthenticatedVmGeminiIdRouteRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
-    }
   }
 }
 
@@ -715,7 +695,6 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedPoolsIndexRoute: typeof AuthenticatedPoolsIndexRoute
   AuthenticatedSettingsIndexRoute: typeof AuthenticatedSettingsIndexRoute
   AuthenticatedVmIndexRoute: typeof AuthenticatedVmIndexRoute
-  AuthenticatedVmGeminiIdRouteRoute: typeof AuthenticatedVmGeminiIdRouteRoute
 }
 
 const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
@@ -747,7 +726,6 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedPoolsIndexRoute: AuthenticatedPoolsIndexRoute,
   AuthenticatedSettingsIndexRoute: AuthenticatedSettingsIndexRoute,
   AuthenticatedVmIndexRoute: AuthenticatedVmIndexRoute,
-  AuthenticatedVmGeminiIdRouteRoute: AuthenticatedVmGeminiIdRouteRoute,
 }
 
 const AuthenticatedRouteRouteWithChildren =

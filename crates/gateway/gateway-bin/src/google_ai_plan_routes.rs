@@ -125,6 +125,7 @@ pub fn parse_standalone_models_route(path: &str) -> Option<(bool, Option<String>
 }
 
 struct GoogleAiPlanKeyAccess {
+    resource_routes: Vec<scheduler_proto::ResourceRoute>,
     origin_pool_id: CompactString,
     pool_binding_mode: PoolBindingMode,
     default_pool_id: Option<CompactString>,
@@ -245,6 +246,32 @@ fn authorize_google_ai_plan_key(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    if api_key.has_resource_scope() {
+        let routes = api_key.resource_routes(
+            &snap.raw,
+            requested_pool_hdr,
+            Some(ModelFamily::Gemini),
+            true,
+        );
+        if routes.is_empty() {
+            return Err((
+                403,
+                "pool_forbidden",
+                "No authorized Gemini accounts".into(),
+            ));
+        }
+        let (origin_pool_id, scope) =
+            api_key.resource_scheduler_scope(routes, ApiKeyScope::default());
+        return Ok(GoogleAiPlanKeyAccess {
+            resource_routes: scope.resource_routes,
+            origin_pool_id,
+            pool_binding_mode: scope.pool_binding_mode,
+            default_pool_id: scope.default_pool_id,
+            allowed_pool_ids: scope.allowed_pool_ids,
+            allowed_node_keys: scope.allowed_node_keys,
+            bound_pool_id: None,
+        });
+    }
     let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
         api_key.resolve_scheduler_pool_scope(&default_virtual);
     let is_pool_bound = matches!(pool_binding_mode, PoolBindingMode::StrictPool)
@@ -291,6 +318,7 @@ fn authorize_google_ai_plan_key(
             ));
         }
         return Ok(GoogleAiPlanKeyAccess {
+            resource_routes: Vec::new(),
             origin_pool_id: pid.clone(),
             pool_binding_mode,
             default_pool_id,
@@ -329,6 +357,7 @@ fn authorize_google_ai_plan_key(
     };
 
     Ok(GoogleAiPlanKeyAccess {
+        resource_routes: Vec::new(),
         origin_pool_id: default_virtual,
         pool_binding_mode,
         default_pool_id,
@@ -456,9 +485,20 @@ pub async fn handle_standalone_models(
     let model_available_for_scope = |model_id: &str| -> bool {
         match &constrained_nodes {
             None => true,
-            Some(nodes) => nodes
-                .iter()
-                .any(|node| node_serves_google_ai_plan_model(node, model_id)),
+            Some(nodes) => nodes.iter().any(|node| {
+                node_serves_google_ai_plan_model(node, model_id)
+                    && (access.resource_routes.is_empty()
+                        || access.resource_routes.iter().any(|route| {
+                            route.node_keys.contains(&node.node_key)
+                                && snap.get_pool(&route.pool_id).is_some_and(|p| {
+                                    p.allowed_models.is_empty()
+                                        || scheduler_core::admission::model_matches_pool_allowlist(
+                                            &p.allowed_models,
+                                            model_id,
+                                        )
+                                })
+                        }))
+            }),
         }
     };
 
@@ -832,6 +872,7 @@ pub async fn handle_native_interactions(
             origin_pool_id: origin_pool_id.clone(),
             jev_downgrade_pool_id: None,
             api_key_scope: ApiKeyScope {
+                resource_routes: access.resource_routes.clone(),
                 image_model_ids: None,
                 api_key_id: api_key.id.clone(),
                 pool_binding_mode,

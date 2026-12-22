@@ -168,7 +168,9 @@ export function VmSchedulingBlock({
   const rpmMax = rpm?.max ?? Number(vm.max_rpm ?? 0)
   const rpmNow = rpm?.n ?? (Number(vm.rpm) || 0)
   const occ = vmSessionOccupancy(vm)
-  const seatsMax = codex ? (occ?.max ?? '不限') : (vm.seats_max ?? vm.session_slots ?? '—')
+  const seatsMax = codex
+    ? (occ?.max ?? '不限')
+    : (vm.seats_max ?? vm.session_slots ?? '—')
   const queued = Number(vm.queue_depth) || 0
   const custom = overrideCount(vm)
   const policy = codex
@@ -180,6 +182,7 @@ export function VmSchedulingBlock({
   const qc = useQueryClient()
 
   const warmupMutation = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (kind: 'start' | 'graduate') =>
       kind === 'start' ? startVmWarmup(vm.id) : graduateVmWarmup(vm.id),
     onSuccess: async (_data, kind) => {
@@ -233,7 +236,7 @@ export function VmSchedulingBlock({
               custom ? 'text-primary' : 'text-muted-foreground'
             )}
           >
-            {custom ? `当前实例覆盖 ${custom} 项` : '全部跟随全局'}
+            {custom ? `已自定义 ${custom} 项` : '全部跟随默认'}
           </div>
           {!codex && canEdit && !vm.warmup ? (
             <button
@@ -283,10 +286,8 @@ export function VmSchedulingBlock({
           own={vm.concurrency_override}
           title={
             vm.concurrency_override
-              ? `当前实例单独指定；${codex ? 'OpenAI 全局' : '分档'}值 ${inherited?.max_concurrency ?? '—'}`
-              : codex
-                ? '跟随 OpenAI 全局默认'
-                : '跟随分档'
+              ? `已自定义，套餐默认值 ${inherited?.max_concurrency ?? '—'}`
+              : '跟随套餐默认值'
           }
         />
         <Tile
@@ -514,7 +515,7 @@ function KnobRow({
           value={own ? 'own' : 'inherit'}
           options={[
             ['inherit', `跟随 · ${inheritedText}`],
-            ['own', '当前实例'],
+            ['own', own ? '已自定义' : '自定义'],
           ]}
           onChange={(v) => onOwnChange(v === 'own')}
           disabled={disabled}
@@ -534,6 +535,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
   const quotaBase = quotaBaseOf(vm)
 
   const save = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (body: VmPatch) => patchVm(vm.id, body),
     onSuccess: async () => {
       toast.success('调度配置已热更新')
@@ -617,8 +619,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
           <DialogHeader>
             <DialogTitle>调度配置 · {vm.name || vm.id}</DialogTitle>
             <DialogDescription>
-              只作用于当前实例，热更新不重启。选「跟随」的项随 设置 → 账号池 /
-              配额 变化；选「当前实例」后全局保存不会改它。
+              自定义值优先于套餐默认值。选择「跟随」可恢复跟随默认。
             </DialogDescription>
           </DialogHeader>
 

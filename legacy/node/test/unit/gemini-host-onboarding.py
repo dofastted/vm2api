@@ -383,18 +383,79 @@ def test_init_validation_required_keeps_credential_and_retry_resumes():
             host.close()
 
 
+def account_tracks(headers):
+    if isinstance(headers, str):
+        headers = [headers]
+    return [h for h in headers if h.lower().startswith("x-aicode-account-track:")]
+
+
+def test_windows_unified_consumer_eligibility_and_project_reads():
+    token = {
+        "auth_method": "consumer",
+        "unified": True,
+        "token": {"access_token": ACCESS, "expiry": "2099-01-01T00:00:00Z"},
+    }
+    expected = ["X-Aicode-Account-Track: consumer"]
+    project = "fixture-pro-project"
+
+    def google(proxy, url, header=None, body=None, **kwargs):
+        assert proxy == PROXY
+        if url == account_mod.GOOGLE_USERINFO:
+            assert not account_tracks(header)
+            return 200, {"email": "pro@example.test"}
+        calls.append(url.rsplit(":", 1)[-1])
+        assert any(h.startswith("User-Agent: antigravity/cli/") and "os_type=windows" in h for h in header)
+        if url.endswith(":loadCodeAssist"):
+            assert body == {"metadata": {"ideType": "ANTIGRAVITY"}}
+            if account_tracks(header) != expected:
+                return 200, {"ineligibleTiers": [{"reasonCode": "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"}]}
+            if retry and len(calls) == 1:
+                return 503, {}
+            return 200, {
+                "currentTier": {"id": "free-tier"},
+                "paidTier": {"id": "g1-pro-tier"},
+                "cloudaicompanionProject": project,
+            }
+        assert account_tracks(header) == expected
+        assert body == {"project": project}
+        if url.endswith(":fetchAvailableModels"):
+            return 200, {"models": {"gemini-3-pro": {}}}
+        assert url.endswith(":retrieveUserQuotaSummary")
+        return 200, {"groups": []}
+
+    with (
+        patch.object(account_mod, "read_token", return_value=token),
+        patch.object(account_mod, "get_json", side_effect=google),
+    ):
+        for stage, retry in (("init", False), (None, False), (None, True)):
+            calls = []
+            result = account_mod.probe_oauth(PROXY, "profile", stage=stage, platform="windows")
+            assert result["state"] == "ok", result.get("upstream_reason")
+            assert result["plan_id"] == "g1-pro-tier" and result["project_id"] == project
+            loads = 2 if retry else 1
+            assert calls[:loads] == ["loadCodeAssist"] * loads
+            assert sorted(calls[loads:]) == ["fetchAvailableModels", "retrieveUserQuotaSummary"]
+
+
 def run_unified_init(
-    load, *, onboard=None, polls=(), reload=None, profile_fields=None, token_name=None, agy=(None, None)
+    load, *, onboard=None, polls=(), reload=None, profile_fields=None, token_name=None, agy=(None, None),
+    expect_consumer_track=None,
 ):
     """Exercise the real account reader and host init with a fresh AGY 1.6 consumer profile."""
     calls = []
     loads = iter((load, reload))
     operations = iter(polls)
+    if expect_consumer_track is None:
+        expect_consumer_track = token_name in (None, account_mod.TOKEN_NAME_UNIFIED)
 
     def google(proxy, url, header=None, body=None, **kwargs):
         assert proxy == PROXY
         if url == account_mod.GOOGLE_USERINFO:
+            assert not account_tracks(header)
             return 200, {"email": "pro@example.test"}
+        tracked_read = url.endswith((":loadCodeAssist", ":fetchAvailableModels", ":retrieveUserQuotaSummary"))
+        expected = ["X-Aicode-Account-Track: consumer"] if expect_consumer_track and tracked_read else []
+        assert account_tracks(header) == expected, url
         ua = next(h for h in header if h.startswith("User-Agent: "))
         calls.append((url, body, ua))
         if url.endswith(":loadCodeAssist"):
@@ -688,10 +749,13 @@ def test_gcp_and_tokens_without_auth_method_keep_the_hub_identity():
     for fields in (
         {"auth_method": "gcp", "is_gcp_tos": True},
         {"auth_method": "consumer", "is_gcp_tos": True},
+        {"auth_method": "consumer", "unified": True, "is_gcp_tos": True},
+        {"auth_method": "enterprise", "unified": True},
         {"auth_method": None},
     ):
         init, calls = run_unified_init(
-            current, profile_fields=fields, token_name=account_mod.TOKEN_NAME, agy=("1.6.0", "1046865824")
+            current, profile_fields=fields, agy=("1.6.0", "1046865824"), expect_consumer_track=False,
+            token_name=account_mod.TOKEN_NAME_UNIFIED if fields.get("unified") else account_mod.TOKEN_NAME,
         )
         assert init["status"] == "completed" and init["project_id"] == "old-proj", (fields, init)
         load_body = calls[0][1]
@@ -1390,6 +1454,7 @@ if __name__ == "__main__":
     test_pick_onboarding_chat_model_is_deterministic_text_only()
     test_login_flow_gates_then_runs_three_steps_and_releases()
     test_init_validation_required_keeps_credential_and_retry_resumes()
+    test_windows_unified_consumer_eligibility_and_project_reads()
     test_unified_pro_polls_for_project_with_cli_metadata()
     test_client_terms_reason_fails_init_with_step_status_reason_and_identity()
     test_legacy_file_consumer_token_uses_installed_agy_identity_for_eligibility_only()

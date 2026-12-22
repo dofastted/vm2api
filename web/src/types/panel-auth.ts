@@ -1,6 +1,13 @@
 import type { AfoBackendMode, AfoModeConfig } from '@/features/afo/types'
 
-export type PanelRole = 'admin' | 'super' | 'user'
+/** 主干认识的角色。 */
+export type CorePanelRole = 'admin' | 'super' | 'user'
+
+/**
+ * 面板角色。扩展可以认领更多角色（`extensions[].roles`），所以 `/me` 和用户列表里
+ * 的角色可能是任意字符串；主干不认识的角色一律按 fail-closed 处理。
+ */
+export type PanelRole = CorePanelRole | (string & {})
 
 export type MeResponse = {
   user: string

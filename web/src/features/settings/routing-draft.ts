@@ -11,6 +11,7 @@ import {
   detectProxiedOfficialCcFromCompat,
 } from '@/lib/cache-breakpoints'
 import { SEAT_CAP_MAX } from '@/components/scheduler-viz'
+import capacityDefaults from '../../../../config/capacity-defaults.json'
 import { SETTINGS_TAB_LABELS, type SettingsTabId } from './navigation'
 import {
   cchEnabledFromCompat,
@@ -867,9 +868,24 @@ function tierField(
 }
 
 const CLAUDE_TIER_DEFAULTS = {
-  default: { max_concurrency: 2, max_rpm: 0, limit_5h: 0.85, limit_7d: 0.8 },
-  pro: { max_concurrency: 2, max_rpm: 0, limit_5h: 0.85, limit_7d: 0.8 },
-  max: { max_concurrency: 4, max_rpm: 0, limit_5h: 0.95, limit_7d: 0.95 },
+  default: {
+    max_concurrency: capacityDefaults.anthropic_pro.max_concurrency,
+    max_rpm: 0,
+    limit_5h: 0.85,
+    limit_7d: 0.8,
+  },
+  pro: {
+    max_concurrency: capacityDefaults.anthropic_pro.max_concurrency,
+    max_rpm: 0,
+    limit_5h: 0.85,
+    limit_7d: 0.8,
+  },
+  max: {
+    max_concurrency: capacityDefaults.anthropic_max.max_concurrency,
+    max_rpm: 0,
+    limit_5h: 0.95,
+    limit_7d: 0.95,
+  },
 } as const
 
 function quotaGatesSnapshot(source: Obj | undefined) {
@@ -1016,7 +1032,10 @@ export function computePendingCards(
           ) ?? POOL_DEFAULTS.unbound_idle_first_window_seconds),
       seats: !sameJson(
         [
-          numberOf(di.session_slots, 20),
+          numberOf(
+            di.session_slots,
+            capacityDefaults.anthropic_pro.session_slots
+          ),
           di.prewarm_enabled === true,
           normalizeModeBBuilderProfile(di.mode_b_builder_profile),
           normalizeModeBMaxBuilders(di.mode_b_max_builders),
@@ -1024,7 +1043,10 @@ export function computePendingCards(
           dp.max_subagents_per_session ?? null,
         ],
         [
-          numberOf(si.session_slots, 20),
+          numberOf(
+            si.session_slots,
+            capacityDefaults.anthropic_pro.session_slots
+          ),
           si.prewarm_enabled === true,
           normalizeModeBBuilderProfile(si.mode_b_builder_profile),
           normalizeModeBMaxBuilders(si.mode_b_max_builders),

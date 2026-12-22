@@ -7,7 +7,7 @@ import { ApiError, api } from '@/lib/api'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import type { CragCloudOrdersResponse } from '@/features/vm/queries'
 import { CragCloudOrdersPanel } from './crag-cloud-orders'
-import { GeminiRedeemDialog } from './gemini-redeem-dialog'
+import GeminiRedeemPanel from './gemini-redeem-panel'
 
 const HOST_ID = 'a1'.repeat(32)
 
@@ -92,6 +92,10 @@ vi.mock('react', async (importOriginal) => {
     },
   }
 })
+vi.mock('@tanstack/react-router', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@tanstack/react-router')>()),
+  useBlocker: vi.fn(),
+}))
 vi.mock('@/lib/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/api')>()),
   api: vi.fn(),
@@ -502,7 +506,6 @@ describe('Tabs forceMount and GeminiRedeemDialog safety', () => {
   it('blocks concurrent redeem during rebuild-identity and preserves dialog error on failure', async () => {
     mockResponse.harness = true
     mockResponse.values = [
-      true, // open
       'CRAGR1.testtoken123456789012345678901234567890123', // code
       undefined, // successMessage
       {
@@ -519,7 +522,14 @@ describe('Tabs forceMount and GeminiRedeemDialog safety', () => {
     const renderRedeem = () => {
       mockResponse.cursor = 0
       mockResponse.refCursor = 0
-      return renderToStaticMarkup(<GeminiRedeemDialog onRedeemed={() => {}} />)
+      return renderToStaticMarkup(
+        <GeminiRedeemPanel
+          open
+          setOpen={() => {}}
+          returnFocusRef={{ current: null }}
+          onRedeemed={() => {}}
+        />
+      )
     }
 
     renderRedeem()

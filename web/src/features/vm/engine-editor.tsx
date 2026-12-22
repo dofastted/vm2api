@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type { Vm, VmKernelSnapshot } from '@/types/panel-vm'
 import { Loader2 } from 'lucide-react'
@@ -15,6 +15,7 @@ import {
 import { isCodexVm, isRemoteVm, REMOTE_UNSUPPORTED_TEXT } from '@/lib/vm-kind'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import {
   CragLicenseEditor,
@@ -39,9 +40,6 @@ import {
   vmsListQueryOptions,
 } from '@/features/vm/queries'
 import { useVmPerms } from '@/features/vm/vm-perms'
-import { useVmWrite } from './use-vm-write'
-import { VmConfirmDialog } from './vm-confirm-dialog'
-import { VmDialogPending } from './vm-dialog-actions'
 
 export function VmEngineEditor({
   id,
@@ -76,7 +74,8 @@ export function VmEngineEditor({
     }),
     [active, configured, resolved]
   )
-  const inherit = useVmWrite(id, '恢复跟随全局内核', {
+  const inherit = useMutation({
+    meta: { vmWrite: true },
     mutationFn: () =>
       patchVm(id, { inference_engine: inferenceEnginePatchValue('auto') }),
     onSuccess: async () => {
@@ -92,7 +91,6 @@ export function VmEngineEditor({
 
   return (
     <CardSection title='推理内核'>
-      <VmDialogPending pending={inherit.isPending} />
       <div className='grid gap-2 text-sm sm:grid-cols-3'>
         <EngineValue label='已配置' value={status.configured} />
         <EngineValue label='解析后' value={status.resolved} />
@@ -175,24 +173,7 @@ function SlotKernelSwitch({
   remote: boolean
 }) {
   const qc = useQueryClient()
-  const version = JSON.stringify([
-    id,
-    vm.status,
-    vm.runtime_type,
-    vm.node_id,
-    vm.resolved_dataplane,
-    vm.resolved_crag_kernel_version,
-  ])
-  const [request, setRequest] = useState<{
-    target: SlotKernelTarget
-    version: string
-  } | null>(null)
-  const pending = request?.version === version ? request.target : null
-  const setPending = (target: SlotKernelTarget | null) =>
-    setRequest(target ? { target, version } : null)
-  useEffect(() => {
-    if (request && !pending) setRequest(null)
-  }, [request, pending])
+  const [pending, setPending] = useState<SlotKernelTarget | null>(null)
   const [licenseOpen, setLicenseOpen] = useState(false)
   const handledObservation = useRef('')
   const switchToastId = `vm-kernel-switch-${id}`
@@ -258,7 +239,7 @@ function SlotKernelSwitch({
     handledObservation.current = observation
     const next = job.dataplane === 'crag' ? 'v2' : 'wrap'
     if (job.status === 'running') {
-      setRequest(null)
+      setPending(null)
       toast.loading(`正在切换到 ${slotKernelLabel(next)}…`, {
         id: switchToastId,
         description:
@@ -317,7 +298,8 @@ function SlotKernelSwitch({
   function requestV2() {
     setPending('v2')
   }
-  const switchKernel = useVmWrite(id, '切换内核', {
+  const switchKernel = useMutation({
+    meta: { vmWrite: true },
     mutationFn: async (
       next: SlotKernelTarget
     ): Promise<
@@ -375,7 +357,7 @@ function SlotKernelSwitch({
     },
     onError: (error: Error) => {
       showSwitchError(error)
-      if (remote) setPending(null)
+      setPending(null)
     },
     // A failed restart can still persist the new policy. Refresh both outcomes.
     onSettled: (_data, error) => {
@@ -422,7 +404,6 @@ function SlotKernelSwitch({
     switching || checkingJob || needsCheck || (remote && jobQuery.isFetching)
   return (
     <div className='mt-3 space-y-2'>
-      <VmDialogPending pending={switchKernel.isPending} />
       <div className='flex flex-wrap gap-2'>
         <Button
           variant='outline'
@@ -532,7 +513,6 @@ function SlotKernelSwitch({
         <div id={`crag-license-${id}`} className='min-w-0 pt-2'>
           {licenseOpen ? (
             <CragLicenseEditor
-              slotDialog
               vmId={id}
               data={licenseQuery.data}
               loading={licenseQuery.isFetching}
@@ -556,9 +536,7 @@ function SlotKernelSwitch({
           )}
         </div>
       ) : null}
-      <VmConfirmDialog
-        vm={vm}
-        error={switchErrorMessage}
+      <ConfirmDialog
         open={pending != null || switchKernel.isPending}
         onOpenChange={(open) => {
           if (!open && !switchKernel.isPending) setPending(null)

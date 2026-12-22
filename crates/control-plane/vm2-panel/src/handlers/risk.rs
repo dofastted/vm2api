@@ -2604,7 +2604,9 @@ async fn jev_scope_inventory(d: &P5Deps, selected: &Value) -> Value {
         vm2_jscompat::json::Value::Array(a) => a,
         _ => Vec::new(),
     };
-    let inv = vm2_review::jev::scope::build_scope_inventory(&vms, &selected);
+    let envs: Vec<vm2_jscompat::json::Value> =
+        d.scope_vms.gemini_envs().await.iter().map(to_js).collect();
+    let inv = vm2_review::jev::scope::build_scope_inventory(&vms, &selected, &envs);
     let mut out = match from_js(&inv) {
         Value::Object(m) => m,
         _ => Map::new(),

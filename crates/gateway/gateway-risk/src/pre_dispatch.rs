@@ -10,8 +10,7 @@ use crate::minhash::{
 use crate::rules::{
     CompiledRegexCache, DistillRulesConfig, detect_blocked_client, detect_blocked_risk_tool,
     is_jailbreak_force_ban_hard_rule, is_openai_platform_model, key_allows_model,
-    match_distill_rules, match_hard_policy_scoped, normalized_model_family, same_platform_model,
-    system_rewrite,
+    match_distill_rules, match_hard_policy_scoped, same_platform_model, system_rewrite,
 };
 use crate::text_prepare::{
     JEV_MAX_READING_TOKENS, PrepareOptions, extract_jev_user_and_attachment_text,
@@ -30,6 +29,7 @@ use scheduler_proto::PoolId;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
+pub use vm2_risk::upstream::beta_rejection_text;
 
 mod gemini_fingerprint;
 
@@ -163,6 +163,22 @@ pub struct Upstream400Verdict {
     pub block_session: bool,
 }
 
+fn is_tool_reference_missing_msg(lower: &str) -> bool {
+    const PREFIX: &str = "tool reference '";
+    const SUFFIX: &str = "' not found in available tools";
+    let mut rest = lower;
+    while let Some(idx) = rest.find(PREFIX) {
+        let after_prefix = &rest[idx + PREFIX.len()..];
+        if let Some(quote_idx) = after_prefix.find('\'')
+            && after_prefix[quote_idx..].starts_with(SUFFIX)
+        {
+            return true;
+        }
+        rest = after_prefix;
+    }
+    false
+}
+
 pub fn classify_upstream_400_with_stop_details(
     http_status: u16,
     error_code: Option<&str>,
@@ -192,8 +208,8 @@ pub fn classify_upstream_400_with_stop_details(
 /// Classify an upstream HTTP 400/403/422 error or `stop_reason == "refusal"` into a Risk DB
 /// write-back action. Non-poisoning categories (`account_disabled`, `auth_credential`,
 /// `billing_credit`, `model_unavailable`, `upstream_overloaded`, `state_reference_invalid`,
-/// `gateway_local`, `context_too_long`) return `block_session: false` so caller sessions are
-/// never falsely poisoned.
+/// `gateway_local`, `context_too_long`, `tool_reference_missing`) return `block_session: false`
+/// so caller sessions are never falsely poisoned.
 pub fn classify_upstream_400_error(
     http_status: u16,
     error_code: Option<&str>,
@@ -510,6 +526,34 @@ pub fn classify_upstream_400_error(
         });
     }
 
+    // A stale tool reference can be repaired by resending the available tools.
+    if is_tool_reference_missing_msg(&combined) {
+        return Some(Upstream400Verdict {
+            category: "tool_reference_missing",
+            reason: format!("{UPSTREAM_400_SESSION_REASON}:tool_reference_missing"),
+            is_policy_refusal: false,
+            block_session: false,
+        });
+    }
+
+    if vm2_risk::upstream::is_capability_400(error_message) {
+        return Some(Upstream400Verdict {
+            category: "capability_unsupported",
+            reason: format!("{UPSTREAM_400_SESSION_REASON}:capability_unsupported"),
+            is_policy_refusal: false,
+            block_session: false,
+        });
+    }
+
+    if !is_third_party_client && beta_rejection_text(error_message).is_none() {
+        return Some(Upstream400Verdict {
+            category: "required_beta_missing",
+            reason: format!("{UPSTREAM_400_SESSION_REASON}:required_beta_missing"),
+            is_policy_refusal: false,
+            block_session: false,
+        });
+    }
+
     // --- Blockable 10m session-cooldown categories (`block_session: true`) ---
     let category = if is_third_party_client {
         "third_party_client"
@@ -521,7 +565,6 @@ pub fn classify_upstream_400_error(
     } else if code == "thinking_incompatible"
         || combined.contains("invalid signature in thinking")
         || combined.contains("thinking.budget_tokens")
-        || combined.contains("thought_signature")
         || combined.contains("must contain thinking")
     {
         "thinking_history_broken"
@@ -545,7 +588,13 @@ pub fn classify_upstream_400_error(
     } else if combined.contains("anthropic-beta") || combined.contains("unexpected value(s)") {
         "beta_or_header_invalid"
     } else {
-        "unknown"
+        // An unrecognized 400 says nothing about the session: pass the upstream answer on.
+        return Some(Upstream400Verdict {
+            category: "unknown",
+            reason: format!("{UPSTREAM_400_SESSION_REASON}:unknown"),
+            is_policy_refusal: false,
+            block_session: false,
+        });
     };
 
     Some(Upstream400Verdict {
@@ -586,6 +635,20 @@ pub struct PreDispatchInput<'a> {
     pub messages_tail_text: String,
     pub refusal_text: Option<String>,
     pub is_auto_mode_classifier: bool,
+    /// The account the scheduler picked, as `vm2_review::jev::scope` matches it (`id`,
+    /// `account_id`, `email`, `name`, `platform`, plan fields). `None` = not selected yet: no
+    /// account can be in scope, so only client admission applies.
+    pub account: Option<Arc<serde_json::Value>>,
+}
+
+/// Whether the risk tiers and their write-back apply to the selected account.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RiskApplicability {
+    /// Trusted pool, bypassed key or panel diagnostics.
+    Trusted,
+    /// The account is not in the configured account scope.
+    OutOfScope,
+    InScope,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -603,10 +666,14 @@ pub enum PreDispatchDecision {
     },
 }
 
+/// `(via, final_state)` for the request log.
+pub type BlockLabels = (Option<String>, Option<String>);
+
 pub struct PreDispatchSelectionOutcome {
     pub decision: PreDispatchDecision,
-    pub account_review: Option<crate::vm2_engine::AccountReview>,
     pub intercept: Option<String>,
+    /// Labels of a block the fused engine already labelled for the request log.
+    pub block_labels: Option<BlockLabels>,
 }
 
 fn pass_intercept_json(by: &str) -> String {
@@ -696,9 +763,24 @@ pub trait PreDispatchGate: Send + Sync {
     ) -> Result<PreDispatchSelectionOutcome, RiskError> {
         Ok(PreDispatchSelectionOutcome {
             decision: self.evaluate_with_context(input, Some(context)).await?,
-            account_review: None,
             intercept: None,
+            block_labels: None,
         })
+    }
+
+    /// Account-independent client admission (model allowlist, blocked third-party clients).
+    /// The only part of the gate that may run before an account is selected.
+    fn evaluate_admission(&self, _input: &PreDispatchInput<'_>) -> Option<PreDispatchDecision> {
+        None
+    }
+
+    /// Whether the risk tiers (and the upstream refusal write-back) apply to `input.account`.
+    fn applicability(
+        &self,
+        _input: &PreDispatchInput<'_>,
+        _panel_diagnostics: bool,
+    ) -> RiskApplicability {
+        RiskApplicability::InScope
     }
 
     async fn evaluate_for_selection_with_guard(
@@ -1112,92 +1194,6 @@ impl JevProfile {
     }
 }
 
-fn non_empty_policy_str(obj: Option<&serde_json::Value>, key: &str) -> bool {
-    obj.and_then(|v| v.get(key))
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| !s.trim().is_empty())
-}
-
-/// 1:1 port of `resolvePreDispatchOutside` (`src/lib/protocol/intercept-gate.mjs:1300-1326`):
-/// - `bypass_trusted` -> outside (`true`), skipping hard_regex, distill, and JEV classifier
-///   while keeping mandatory model/client/tool/system-rewrite and refusal ban/guard checks.
-/// - `enforce` -> in-scope (`false`), enforcing hard_regex, distill (non-OpenAI), and JEV even
-///   when `openai_platform_enabled` is false or global `account_platform_plans` excludes the platform.
-/// - `inherit_global` / `downgrade_only`: respects `account_platform_plans` / `account_ids` /
-///   `routeConfigured` and `openai_platform_enabled`.
-fn is_outside_pre_dispatch_scope(
-    jev_profile: JevProfile,
-    model: &str,
-    jev_config: &serde_json::Value,
-    risk_audit: Option<&serde_json::Value>,
-    api_key: &ApiKeyAuthRecord,
-) -> bool {
-    if jev_profile == JevProfile::BypassTrusted {
-        return true;
-    }
-    if jev_profile == JevProfile::Enforce {
-        return false;
-    }
-    let jev_enabled = jev_config
-        .get("enabled")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let openai_enabled = jev_config
-        .get("openai_platform_enabled")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let google_enabled = jev_config
-        .get("google_platform_enabled")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let scope_plans: Vec<&str> = jev_config
-        .get("account_platform_plans")
-        .and_then(|v| v.as_array())
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|v| v.as_str().map(str::trim))
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-    let has_account_ids = jev_config
-        .get("account_ids")
-        .and_then(|v| v.as_array())
-        .is_some_and(|items| {
-            items
-                .iter()
-                .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
-        });
-    let scope_configured = !scope_plans.is_empty() || has_account_ids;
-    if scope_configured {
-        let is_api_backend = api_key.effective_category() == "api";
-        let route_target_present = if is_api_backend {
-            non_empty_policy_str(risk_audit, "downgrade_endpoint")
-        } else {
-            non_empty_policy_str(risk_audit, "downgrade_pool")
-        };
-        let route_configured = jev_enabled
-            && (route_target_present || non_empty_policy_str(risk_audit, "downgrade_model"));
-        if route_configured || has_account_ids {
-            return false;
-        }
-        let scope_platform = if is_openai_platform_model(model) {
-            "gpt"
-        } else if is_gemini_scope_model(model) {
-            "google"
-        } else {
-            "claude"
-        };
-        let prefix = format!("{scope_platform}:");
-        return !scope_plans
-            .iter()
-            .any(|entry| entry.to_ascii_lowercase().starts_with(&prefix));
-    }
-    (is_openai_platform_model(model) && !openai_enabled)
-        || (is_gemini_scope_model(model) && !google_enabled)
-}
-
 /// Full pre-dispatch gate executing strictly in 3-tier priority order:
 /// Tier 1 (Highest): `refusal_guard` (session/device bans -> exact & MinHash refusal guards -> `replay400`)
 /// Tier 2: 6 preflight hard rules gated by `risk_audit_policy.hard_rules_enabled` (RPM, concurrency RAII,
@@ -1331,7 +1327,7 @@ impl UnifiedPreDispatchGate {
             request_id: input.request_id.to_owned(),
             principal_hash,
             model: model.to_owned(),
-            protocol: String::new(),
+            platform: input.platform.to_owned(),
             http_status: input.http_status,
             error_code: input.error_code.map(str::to_owned),
             error_message: err_msg,
@@ -1773,6 +1769,7 @@ pub fn upstream_400_category_label(category: &str) -> &'static str {
         "message_structure_invalid" => "消息角色或空内容结构损坏",
         "tool_schema_invalid" => "工具 Schema 或参数校验失败",
         "state_reference_invalid" => "会话/响应引用 ID 已失效",
+        "required_beta_missing" => "缺少必需的 Beta 请求头",
         "beta_or_header_invalid" => "Beta 请求头或采样参数非法",
         "unknown" => "其他上游 400 请求错误",
         _ => "",
@@ -2925,11 +2922,68 @@ fn resolve_jev_downgrade_only_decision(
 }
 
 impl UnifiedPreDispatchGate {
+    /// Model allowlist and blocked third-party clients.
+    fn admission_block(
+        &self,
+        input: &PreDispatchInput<'_>,
+        settings: &BTreeMap<String, serde_json::Value>,
+    ) -> Option<PreDispatchDecision> {
+        if !key_allows_model(input.api_key, &input.model) {
+            let model_name = input.model.trim();
+            let message = if model_name.is_empty() {
+                "此密钥只能调用指定模型，请求必须写明 model".to_owned()
+            } else {
+                format!("此密钥不允许使用模型 {model_name}")
+            };
+            return Some(PreDispatchDecision::Block {
+                http_status: 400,
+                code: CompactString::const_new("api_key_model_not_allowed"),
+                message,
+            });
+        }
+
+        if let Some(client) = detect_blocked_client(
+            &input.model,
+            &input.protocol,
+            &input.headers,
+            &input.messages_tail_text,
+            settings,
+        ) {
+            return Some(PreDispatchDecision::Block {
+                http_status: 403,
+                code: CompactString::const_new("client_blocked"),
+                message: format!("当前不支持 {} 客户端调用 Claude 模型。", client.label),
+            });
+        }
+        None
+    }
+
+    /// `x-vm2-review-force` (HMAC-SHA256 with the raw managed API key) may only strip
+    /// `bypass_trusted` / the bypassed key to tighten review, never grant trust.
+    fn trusted_profile(input: &PreDispatchInput<'_>) -> (JevProfile, bool) {
+        // Security invariant: `jev_profile` comes ONLY from trusted server-side pool/key state,
+        // NEVER from client `input.headers`.
+        let is_master_key =
+            input.api_key.role.eq_ignore_ascii_case("master") || input.api_key.id == "__master__";
+        let profile = JevProfile::from_trusted_input(input);
+        let review_forced = !is_master_key
+            && !input.api_key.id.is_empty()
+            && vm2_admission::review_force::review_forced_from_map(
+                &input.headers,
+                input.request_id.as_str(),
+            );
+        if review_forced && profile == JevProfile::BypassTrusted {
+            (JevProfile::Enforce, true)
+        } else {
+            (profile, review_forced)
+        }
+    }
+
     async fn evaluate_inner(
         &self,
         input: &PreDispatchInput<'_>,
         body_ctx: Option<&PreDispatchBodyContext<'_>>,
-        deferred: &mut Option<crate::vm2_engine::AccountReview>,
+        labels_out: &mut Option<BlockLabels>,
         intercept_out: &mut Option<String>,
         out_concurrency_guard: &mut Option<PreflightConcurrencyGuard>,
     ) -> Result<PreDispatchDecision, RiskError> {
@@ -2951,35 +3005,19 @@ impl UnifiedPreDispatchGate {
         let panel_diagnostics = body_ctx.is_some_and(|c| c.panel_diagnostics);
         let routing_raw = body_ctx.and_then(|c| c.routing_raw);
 
-        // =========================================================================
-        // Auth / Client Admission (model allowlist & blocked third-party clients)
-        // =========================================================================
-        if !key_allows_model(input.api_key, &input.model) {
-            let model_name = input.model.trim();
-            let message = if model_name.is_empty() {
-                "此密钥只能调用指定模型，请求必须写明 model".to_owned()
-            } else {
-                format!("此密钥不允许使用模型 {model_name}")
-            };
-            return Ok(PreDispatchDecision::Block {
-                http_status: 400,
-                code: CompactString::const_new("api_key_model_not_allowed"),
-                message,
-            });
+        if let Some(denied) = self.admission_block(input, &snapshot.settings) {
+            return Ok(denied);
         }
-
-        if let Some(client) = detect_blocked_client(
-            &input.model,
-            &input.protocol,
-            &input.headers,
-            &input.messages_tail_text,
-            &snapshot.settings,
-        ) {
-            return Ok(PreDispatchDecision::Block {
-                http_status: 403,
-                code: CompactString::const_new("client_blocked"),
-                message: format!("当前不支持 {} 客户端调用 Claude 模型。", client.label),
-            });
+        match self.applicability(input, panel_diagnostics) {
+            RiskApplicability::Trusted => {
+                *intercept_out = Some(pass_intercept_json("trusted_pool"));
+                return Ok(PreDispatchDecision::Allow);
+            }
+            RiskApplicability::OutOfScope => {
+                *intercept_out = Some(pass_intercept_json("scope"));
+                return Ok(PreDispatchDecision::Allow);
+            }
+            RiskApplicability::InScope => {}
         }
 
         // =========================================================================
@@ -3143,7 +3181,7 @@ impl UnifiedPreDispatchGate {
         tracing::debug!(target: "gateway_dispatch::risk_refusal", request_id = %input.request_id);
         // Tier 1.2: Vm2RiskEngine RiskIndex cooldowns & stored refusal guards (exact + MinHash)
         if let Some(ref vm2) = self.vm2_engine {
-            if !panel_diagnostics {
+            {
                 let device_trusted = input.api_key.trusts_inbound_device_id();
                 if let Some((http_status, code, message)) = vm2.check_tier1_refusal_guard(
                     input.request_id.as_str(),
@@ -3168,7 +3206,9 @@ impl UnifiedPreDispatchGate {
         // Tier 1.2b: Snapshot refusal guards exact + MinHash check offloaded to spawn_blocking
         if !input.is_auto_mode_classifier {
             if let Some(text) = input.refusal_text.as_ref().filter(|text| {
-                refusal_enabled && !snapshot.refusal_guards.is_empty() && !text.trim().is_empty()
+                refusal_enabled
+                    && !snapshot.refusal_guards.is_empty()
+                    && !crate::vm2_engine::is_low_signal_text(text)
             }) {
                 let similarity_enabled =
                     setting_flag(&snapshot.settings, "refusal_similarity_enabled", true);
@@ -3214,6 +3254,7 @@ impl UnifiedPreDispatchGate {
         tracing::debug!(target: "gateway_dispatch::risk_chunks", request_id = %input.request_id);
         // Check chunks once here for both runtimes. Only this layer has the authenticated
         // principal, and the fused engine repeats its own Tier 1 checks during run_gate.
+        let account_platform = crate::vm2_engine::account_platform(input.account.as_deref());
         let principal_hash = principal_hash_hex(&gateway_store::canonical_principal_id(&principal));
         if refusal_enabled && !input.is_auto_mode_classifier {
             if let Some(chunk_match) = self.auto_backfill.evaluate_tier1_chunks(
@@ -3222,11 +3263,12 @@ impl UnifiedPreDispatchGate {
                 &input.messages_tail_text,
                 now_ms,
                 &principal_hash,
+                account_platform,
             ) {
                 return Ok(PreDispatchDecision::Block {
                     http_status: 400,
                     code: CompactString::const_new("refusal_guard"),
-                    message: if self.vm2_engine.is_some() && !panel_diagnostics {
+                    message: if self.vm2_engine.is_some() {
                         "当前提示词包含曾被拒答的攻击片段，请修改后再试。".to_owned()
                     } else {
                         format!(
@@ -3265,37 +3307,11 @@ impl UnifiedPreDispatchGate {
         // =========================================================================
         // Tier 2: 6 Preflight Hard Rules gated by `risk_audit_policy.hard_rules_enabled`
         // =========================================================================
-        // Security invariant: `jev_profile` comes ONLY from trusted server-side pool/key state,
-        // NEVER from client `input.headers`. `x-vm2-review-force` (HMAC-SHA256 with the raw
-        // managed API key) may only strip `bypass_trusted` to tighten review, never grant trust.
-        let mut jev_profile = JevProfile::from_trusted_input(input);
-        let review_forced = !is_master_key
-            && !input.api_key.id.is_empty()
-            && vm2_admission::review_force::review_forced_from_map(
-                &input.headers,
-                input.request_id.as_str(),
-            );
-        if review_forced && jev_profile == JevProfile::BypassTrusted {
-            jev_profile = JevProfile::Enforce;
-        }
-        let outside = is_outside_pre_dispatch_scope(
-            jev_profile,
-            &input.model,
-            &snapshot.jev_config,
-            risk_audit,
-            input.api_key,
-        );
-
-        let bypass_api_key = !review_forced
-            && snapshot
-                .jev_config
-                .get("bypass_api_key_id")
-                .and_then(|v| v.as_str())
-                .is_some_and(|id| !id.is_empty() && id == input.api_key.id.as_str());
+        let (jev_profile, _) = Self::trusted_profile(input);
 
         let mut local_conc_guard: Option<PreflightConcurrencyGuard> = None;
 
-        if hard_policy.hard_rules_enabled && !panel_diagnostics && !input.is_auto_mode_classifier {
+        if hard_policy.hard_rules_enabled && !input.is_auto_mode_classifier {
             let tier2_text = extract_tier2_hard_rules_text(input, body_ctx);
 
             // ④ RPM 60s sliding window limit
@@ -3361,10 +3377,7 @@ impl UnifiedPreDispatchGate {
             }
 
             // ② NSFW & ③ Malicious content hard rules (jailbreak, malware, crack)
-            if !outside
-                && !bypass_api_key
-                && (hard_policy.is_nsfw_active() || hard_policy.is_malicious_active())
-            {
+            if hard_policy.is_nsfw_active() || hard_policy.is_malicious_active() {
                 if let Some(hit) = match_hard_policy_scoped(
                     &tier2_text,
                     &snapshot.jev_config,
@@ -3418,11 +3431,7 @@ impl UnifiedPreDispatchGate {
             // ① Distill rules (skipped for verified official/zero requests when `vm2_engine` handles `skip_official`)
             let skip_standalone_distill = self.vm2_engine.is_some()
                 && body_ctx.is_some_and(|c| c.official_client || c.zero_inject);
-            if !outside
-                && !bypass_api_key
-                && hard_policy.is_distill_active()
-                && !skip_standalone_distill
-            {
+            if hard_policy.is_distill_active() && !skip_standalone_distill {
                 let distill_cfg =
                     DistillRulesConfig::from_snapshot(&snapshot.distill_rules, &snapshot.settings);
                 if let Some(hit) = match_distill_rules(
@@ -3441,20 +3450,20 @@ impl UnifiedPreDispatchGate {
             }
 
             // ⑥ Duplicate request flood check (60s sliding window, max 5 repeats -> 6th blocks).
+            // Keyed by exact model and session, so parallel sessions of one key never add up.
             // Fingerprints the full canonical conversation state (`inbound_json`) so agentic
             // multi-step tool loops (`tool_use`/`tool_result`, `function_call`/`function_call_output`,
             // `previous_response_id`, Gemini `functionResponse`), multi-turn history growth, and
             // distinct multimodal attachments never collide on the initial user prompt.
-            if !is_master_key && !bypass_api_key {
+            if !is_master_key {
                 let dup_fallback = input
                     .refusal_text
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or(&input.messages_tail_text);
-                let model_family = normalized_model_family(&input.model, &input.protocol);
                 if let Err(rej) = self.traffic_guard.check_duplicate_request_at(
                     &principal,
-                    model_family,
+                    &input.model,
                     body_ctx.and_then(|c| c.inbound_json),
                     dup_fallback,
                     &hard_policy,
@@ -3469,18 +3478,16 @@ impl UnifiedPreDispatchGate {
             }
 
             // ⑦ Option A Stage 4 auto-synthesized Tier-2 dynamic rules (`O(N)` Aho-Corasick)
-            if !outside && !bypass_api_key {
-                if let Some(hit) = self.auto_backfill.evaluate_tier2_dynamic_rules(
-                    &tier2_text,
-                    &principal_hash,
-                    now_u64,
-                ) {
-                    return Ok(PreDispatchDecision::Block {
-                        http_status: hit.http_status,
-                        code: hit.code,
-                        message: hit.message,
-                    });
-                }
+            if let Some(hit) = self.auto_backfill.evaluate_tier2_dynamic_rules(
+                &tier2_text,
+                &principal_hash,
+                now_u64,
+            ) {
+                return Ok(PreDispatchDecision::Block {
+                    http_status: hit.http_status,
+                    code: hit.code,
+                    message: hit.message,
+                });
             }
         }
 
@@ -3489,17 +3496,8 @@ impl UnifiedPreDispatchGate {
         // Tier 3: JEV Routing (fused `vm2-gate` or standalone `JevClassifier`)
         // =========================================================================
         if let Some(ref vm2) = self.vm2_engine {
-            if vm2_gate::gemini_skips_review(&input.model) {
-                *out_concurrency_guard = local_conc_guard;
-                return Ok(PreDispatchDecision::Allow);
-            }
             let device_trusted = input.api_key.trusts_inbound_device_id();
-            let trusted_pool =
-                jev_profile == JevProfile::BypassTrusted || bypass_api_key || panel_diagnostics;
-            let scope_matched = review_forced
-                || (jev_profile == JevProfile::Enforce)
-                || (jev_profile == JevProfile::DowngradeOnly && !outside);
-            let (outcome, review) = vm2
+            let outcome = vm2
                 .run_gate(
                     input.request_id.as_str(),
                     input.protocol.as_str(),
@@ -3508,12 +3506,10 @@ impl UnifiedPreDispatchGate {
                     device_trusted,
                     &input.messages_tail_text,
                     input.is_auto_mode_classifier,
-                    trusted_pool,
-                    scope_matched,
+                    input.account.as_deref(),
                     body_ctx,
                 )
                 .await;
-            *deferred = review;
             if outcome.is_block() {
                 if jev_profile == JevProfile::DowngradeOnly && outcome.decision.is_jev_violation() {
                     let cat = outcome.decision.category.as_deref().unwrap_or("safety");
@@ -3528,6 +3524,10 @@ impl UnifiedPreDispatchGate {
                 let (dec, intercept) =
                     resolve_vm2_gate_decision(&outcome.decision, JevProfile::Enforce, risk_audit);
                 *intercept_out = intercept;
+                *labels_out = Some((
+                    outcome.decision.via.clone(),
+                    outcome.decision.final_state.clone(),
+                ));
                 return Ok(dec);
             }
             let jev_margin = outcome.decision.jev_margin;
@@ -3547,11 +3547,6 @@ impl UnifiedPreDispatchGate {
 
         if input.is_auto_mode_classifier {
             *intercept_out = Some(pass_intercept_json("classifier"));
-            *out_concurrency_guard = local_conc_guard;
-            return Ok(PreDispatchDecision::Allow);
-        }
-        if outside || bypass_api_key {
-            *intercept_out = Some(pass_intercept_json("scope"));
             *out_concurrency_guard = local_conc_guard;
             return Ok(PreDispatchDecision::Allow);
         }
@@ -3765,6 +3760,37 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         self.vm2_engine.is_some()
     }
 
+    fn evaluate_admission(&self, input: &PreDispatchInput<'_>) -> Option<PreDispatchDecision> {
+        self.admission_block(input, &self.store.refusal_policy_snapshot().settings)
+    }
+
+    fn applicability(
+        &self,
+        input: &PreDispatchInput<'_>,
+        panel_diagnostics: bool,
+    ) -> RiskApplicability {
+        let snapshot = self.store.refusal_policy_snapshot();
+        let (profile, review_forced) = Self::trusted_profile(input);
+        let bypass_api_key = !review_forced
+            && snapshot
+                .jev_config
+                .get("bypass_api_key_id")
+                .and_then(|v| v.as_str())
+                .is_some_and(|id| !id.is_empty() && id == input.api_key.id.as_str());
+        if panel_diagnostics || bypass_api_key || profile == JevProfile::BypassTrusted {
+            return RiskApplicability::Trusted;
+        }
+        if crate::vm2_engine::account_in_scope(
+            self.vm2_engine.as_deref(),
+            &snapshot.jev_config,
+            input.account.as_deref(),
+        ) {
+            RiskApplicability::InScope
+        } else {
+            RiskApplicability::OutOfScope
+        }
+    }
+
     async fn evaluate_with_context(
         &self,
         input: &PreDispatchInput<'_>,
@@ -3780,22 +3806,22 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         input: &PreDispatchInput<'_>,
         context: &PreDispatchBodyContext<'_>,
     ) -> Result<PreDispatchSelectionOutcome, RiskError> {
-        let mut deferred = None;
+        let mut labels = None;
         let mut intercept = None;
         let mut conc_guard = None;
         let decision = self
             .evaluate_inner(
                 input,
                 Some(context),
-                &mut deferred,
+                &mut labels,
                 &mut intercept,
                 &mut conc_guard,
             )
             .await?;
         Ok(PreDispatchSelectionOutcome {
             decision,
-            account_review: deferred,
             intercept,
+            block_labels: labels,
         })
     }
 
@@ -3810,14 +3836,14 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         ),
         RiskError,
     > {
-        let mut deferred = None;
+        let mut labels = None;
         let mut intercept = None;
         let mut conc_guard = None;
         let decision = self
             .evaluate_inner(
                 input,
                 Some(context),
-                &mut deferred,
+                &mut labels,
                 &mut intercept,
                 &mut conc_guard,
             )
@@ -3825,8 +3851,8 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         Ok((
             PreDispatchSelectionOutcome {
                 decision,
-                account_review: deferred,
                 intercept,
+                block_labels: labels,
             },
             conc_guard,
         ))

@@ -1,17 +1,13 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { OpenAIQuotaPolicy } from '@/types/panel-vm'
-import { Clock3, Gauge, Info, MessageSquare, ServerCog } from 'lucide-react'
+import { Clock3, Gauge, Info, MessageSquare } from 'lucide-react'
 import { isCodexVm } from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { vmsListQueryOptions } from '@/features/vm/queries'
-import {
-  CONC_STEPS,
-  RPM_STEPS,
-  withCurrent,
-} from '@/features/vm/scheduling-steps'
+import { RPM_STEPS, withCurrent } from '@/features/vm/scheduling-steps'
 import {
   PlatformAccountList,
   QuotaSummary,
@@ -27,7 +23,7 @@ import { ChipGroup, PaneSection, StepperSetting } from './scheduler-controls'
 import { SettingsDialog } from './settings-dialog'
 import { useSettingsDialog } from './use-settings-dialog'
 
-type DialogKind = 'gates' | 'concurrency' | 'rpm' | 'sessions' | 'details'
+type DialogKind = 'gates' | 'rpm' | 'sessions' | 'details'
 
 function OpenAIGates({
   policy,
@@ -98,38 +94,6 @@ function OpenAIGates({
       <p className='rounded-md border bg-muted/30 px-3 py-2 text-xs leading-5 text-muted-foreground'>
         本地闸线只提前停止普通准入，不能解除上游硬限制；缺少或过期的用量数据显示为未知。
       </p>
-    </div>
-  )
-}
-
-function OpenAICapacity({
-  policy,
-  onChange,
-}: {
-  policy: OpenAIQuotaPolicy
-  onChange: (patch: Partial<OpenAIQuotaPolicy>) => void
-}) {
-  return (
-    <div className='space-y-4'>
-      <StepperSetting
-        id='openai-concurrency'
-        label='同时请求数'
-        desc='每个账号的在飞请求数；OpenAI 的 0 不表示不限。'
-        value={policy.max_concurrency}
-        min={1}
-        max={256}
-        fallback={OPENAI_DEFAULTS.max_concurrency}
-        onChange={(max_concurrency) => onChange({ max_concurrency })}
-      />
-      <ChipGroup
-        label='OpenAI 并发常用值'
-        value={policy.max_concurrency}
-        options={withCurrent(
-          CONC_STEPS.filter(([value]) => value > 0),
-          policy.max_concurrency
-        )}
-        onChange={(max_concurrency) => onChange({ max_concurrency })}
-      />
     </div>
   )
 }
@@ -236,8 +200,6 @@ export function OpenaiQuotaSection({
           ? { daily_session_limit: draft.daily_session_limit }
           : {}),
       })
-    } else if (dialog === 'concurrency') {
-      onChange({ max_concurrency: draft.max_concurrency })
     } else if (dialog === 'rpm') {
       onChange({ max_rpm: draft.max_rpm })
     } else {
@@ -250,13 +212,11 @@ export function OpenaiQuotaSection({
   const title =
     dialog === 'gates'
       ? '配额闸线'
-      : dialog === 'concurrency'
-        ? '同时请求数'
-        : dialog === 'rpm'
-          ? '请求速率'
-          : dialog === 'sessions'
-            ? '活跃对话窗口上限'
-            : '生效账号与本槽覆盖'
+      : dialog === 'rpm'
+        ? '请求速率'
+        : dialog === 'sessions'
+          ? '活跃对话窗口上限'
+          : '生效账号与本槽覆盖'
 
   return (
     <>
@@ -289,15 +249,6 @@ export function OpenaiQuotaSection({
             pending={pendingCards ? !!pendingCards.gates : pending}
             disabled={saving}
             onClick={openDialog('gates')}
-          />
-          <QuotaSummary
-            icon={ServerCog}
-            title='同时请求数'
-            value={String(effective.max_concurrency)}
-            desc='每个账号的在飞请求数'
-            pending={pendingCards ? !!pendingCards.concurrency : pending}
-            disabled={saving}
-            onClick={openDialog('concurrency')}
           />
           <QuotaSummary
             icon={Gauge}
@@ -346,14 +297,6 @@ export function OpenaiQuotaSection({
       >
         {dialog === 'gates' ? (
           <OpenAIGates
-            policy={draft}
-            onChange={(patch) =>
-              setDraft((current) => ({ ...current, ...patch }))
-            }
-          />
-        ) : null}
-        {dialog === 'concurrency' ? (
-          <OpenAICapacity
             policy={draft}
             onChange={(patch) =>
               setDraft((current) => ({ ...current, ...patch }))

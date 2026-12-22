@@ -23,6 +23,17 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
 
+/// Generate a strictly unique durable generation token for slot creation and reset (`N2`).
+pub fn fresh_slot_generation() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("gen-{nanos}-{}-{seq}", std::process::id())
+}
+
 use crate::exit_control::BootKind;
 use crate::jscompat_local::json::{JsObject, JsValue, js_trim};
 use crate::jscompat_local::path as jspath;
@@ -601,6 +612,9 @@ pub fn build_recreated_vm_record(
         truthy(prev.get("created_at")).unwrap_or_else(|| JsValue::from(now.clone())),
     );
     next.set("updated_at", now.clone());
+    // N2: Always rotate `slot_generation` on reset/recreation so B4 deferred cleanup can
+    // unambiguously distinguish the rebuilt remote directory from any prior archived slot.
+    next.set("slot_generation", fresh_slot_generation());
     next.set("proxy_cli_enabled", has_bound_exit(prev.get("proxy")));
     next.set(
         "seed_policy",
@@ -865,11 +879,7 @@ impl SlotLifecycle {
         // Record + vms/<id>/ into the bin (24 h), all or nothing. A failure here (after a
         // confirmed teardown) leaves the slot a stopped slot with its exit, record and PG row;
         // deleting it again finishes the job.
-        let entry = self
-            .deps
-            .trash
-            .commit(prepared)
-            .map_err(|e| trash_failed(&e))?;
+        let entry = self.commit_after_teardown(prepared, &vm, !force).await?;
         self.forget_after_trash(id, &vm, entry, gone, node_state)
             .await
     }
@@ -887,7 +897,6 @@ impl SlotLifecycle {
         let vm = vm.clone();
         let actor = entry.actor.clone();
         let actor = actor.as_str();
-        let active = self.active_vm_id();
         // Only this slot leaves its exit row (`unbindVm(id)`); other slots on the same SOCKS5
         // keep theirs. Done only now that the record is gone: no path re-binds a slot without
         // a record, so this cannot be undone by a failure further down.
@@ -906,14 +915,17 @@ impl SlotLifecycle {
         self.deps.scheduler.mark_slot_inactive(id, provider);
         self.deps.panel.supplier_tag_remove(id);
         self.deps.panel.test_schedule_remove(id);
-        if active.as_deref() == Some(id) {
-            let _ = fs::remove_file(jspath::join(&[
-                &self.deps.project_root,
-                "vms",
-                "active.json",
-            ]));
-            self.deps.panel.active_cleared();
-        }
+        // P1-5 + P2-2 (N3): Serialize `active.json` clear through the shared pointer lock,
+        // emit `active_cleared()` ONLY after confirmed removal on disk, and record any lock/unlink
+        // error in the response metadata so disk and runtime never silently disagree!
+        let active_path = jspath::join(&[&self.deps.project_root, "vms", "active.json"]);
+        let active_pointer_error = crate::vm_file::clear_active_pointer_if_matches(
+            &active_path,
+            id,
+            || self.active_vm_id(),
+            || self.deps.panel.active_cleared(),
+        )
+        .err();
         // Second half of the double delete: the PG mirror row. A failure is
         // queued by the mirror (persistent) and reported, never ignored.
         let pg = self.deps.mirror.delete(id).await;
@@ -927,6 +939,9 @@ impl SlotLifecycle {
         extra.set("deleted", id);
         extra.set("trash_entry", entry.entry.clone());
         extra.set("trash_expires_at_ms", entry.expires_at_ms as f64);
+        if let Some(err) = active_pointer_error {
+            extra.set("active_pointer_error", err);
+        }
         if gone.reclaim_pending {
             extra.set("reclaim_pending", true);
         }
@@ -958,6 +973,26 @@ impl SlotLifecycle {
             .any(|f| f.trim_end_matches(".json") != id)
     }
 
+    async fn commit_after_teardown(
+        &self,
+        prepared: crate::trash::Prepared,
+        prev: &JsObject,
+        destroyed: bool,
+    ) -> Result<crate::trash::TrashEntry, StepError> {
+        match self.deps.trash.commit(prepared) {
+            Ok(entry) => Ok(entry),
+            Err(e) => {
+                let err = trash_failed(&e);
+                // A failed bin move leaves the live record in place after remote teardown.
+                // Reuse reset recovery so the new generation also reaches the PG mirror.
+                if destroyed && prev.get("node_id").is_some_and(JsValue::truthy) {
+                    return Err(self.roll_back_reset(prev, None, err).await);
+                }
+                Err(err)
+            }
+        }
+    }
+
     /// `recreateVmFiles(projectRoot, prev, { mode })` with the recycle bin. `prepared` is the
     /// bin entry [`Self::reset_route`] made before the teardown (`None`: no `vms/<id>/`).
     /// Returns the rebuilt record and the bin entry holding the old tree: the caller keeps it
@@ -971,7 +1006,7 @@ impl SlotLifecycle {
         let id = str_or_empty(prev.get("id"));
         let slot_dir = Path::new(&self.deps.project_root).join("vms").join(&id);
         let entry = match prepared {
-            Some(p) => Some(self.deps.trash.commit(p).map_err(|e| trash_failed(&e))?),
+            Some(p) => Some(self.commit_after_teardown(p, prev, true).await?),
             None => None,
         };
         match self
@@ -1008,8 +1043,13 @@ impl SlotLifecycle {
                 );
             }
         }
-        if self.read(&id).as_ref() != Some(prev) {
-            if let Err(w) = self.write(&id, prev).await {
+        let mut restored = prev.clone();
+        if prev.get("node_id").is_some_and(JsValue::truthy) {
+            // Remote teardown retired this directory generation even when rebuilding failed.
+            restored.set("slot_generation", fresh_slot_generation());
+        }
+        if self.read(&id).as_ref() != Some(&restored) {
+            if let Err(w) = self.write(&id, &restored).await {
                 let kept = entry.map_or(String::new(), |e| {
                     format!("，回收站条目 {} 已保留", e.entry)
                 });
@@ -1771,6 +1811,157 @@ mod tests {
             .unwrap_err();
         assert_eq!((err.status, err.code.as_str()), (500, "seed_failed"));
         assert_failed_reset_state("seed failed");
+
+        // Force the move to fail after prepare, as if remote teardown already retired G1.
+        let mut remote = running_slot_record(id);
+        remote.set("node_id", "node");
+        remote.set("slot_generation", "G1");
+        store.write(id, &remote).unwrap();
+        let prepared = lc
+            .deps
+            .trash
+            .prepare(id, crate::trash::TrashReason::Reset, "test")
+            .unwrap();
+        let entry = lc.deps.trash.entry_path(&prepared.entry().entry).unwrap();
+        std::fs::remove_dir_all(entry).unwrap();
+        assert!(
+            lc.recreate_files(&remote, false, Some(prepared))
+                .await
+                .is_err()
+        );
+        let restored = store.read(id).unwrap().unwrap();
+        let generation = restored
+            .get("slot_generation")
+            .and_then(JsValue::as_str)
+            .unwrap();
+        assert!(!generation.is_empty() && generation != "G1");
+        assert_eq!(
+            mirror
+                .upserts
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .get("slot_generation"),
+            restored.get("slot_generation")
+        );
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "old tree");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn p2_1_owning_lifecycle_restore_from_trash_races_real_maintain_atomically() {
+        use crate::util::Clock;
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-p21-lc-trash-race-{}-{}",
+            std::process::id(),
+            SystemClock.now_ms()
+        ));
+        let vms = tmp.join("vms");
+        std::fs::create_dir_all(&vms).unwrap();
+        let root = tmp.to_string_lossy().to_string();
+        let clock = Arc::new(SystemClock);
+        let store = Arc::new(VmStore::new(root.clone(), clock.clone()));
+        let trash = Arc::new(SlotTrash::new(root.clone(), clock.clone()));
+        let lc = SlotLifecycle::new(Deps {
+            project_root: root,
+            store: store.clone(),
+            trash: Arc::clone(&trash),
+            runtime: Arc::new(RecreateTestRuntime {
+                fail_seed: AtomicBool::new(false),
+            }),
+            exit: Arc::new(StubExit {
+                store: store.clone(),
+            }),
+            mirror: Arc::new(RecordingMirror {
+                upserts: Mutex::new(Vec::new()),
+            }),
+            events: Arc::new(NoopEvents),
+            scheduler: Arc::new(RecordingScheduler {
+                sticky_deleted: Mutex::new(Vec::new()),
+                inactive: Mutex::new(Vec::new()),
+            }),
+            watchdog: Arc::new(NoopWatchdog),
+            credentials: Arc::new(StubCreds),
+            panel: Arc::new(NoopPanel),
+            identity: Arc::new(ToggleIdentity {
+                fail_pack: AtomicBool::new(false),
+            }),
+            clock,
+            env: SlotEnv::empty(),
+            recover_settle_ms: 0,
+            cluster: None,
+        });
+
+        // Race owning `SlotLifecycle::restore_from_trash` against real `SlotTrash::maintain()`
+        // across 8 expired entries: per-entry coordination lock + shared `SlotExecutor` ensure
+        // either restore wins completely (dir + record both restored) or maintain wins completely
+        // (neither dir nor record restored, zero maintenance errors).
+        for i in 0..8 {
+            let sid = format!("vm-race-p21-{i}");
+            let ename = format!("{sid}.1000.aa{i:02x}");
+            let edir = std::path::PathBuf::from(trash.trash_dir()).join(&ename);
+            std::fs::create_dir_all(edir.join("slot")).unwrap();
+            std::fs::write(edir.join("slot").join("keep"), "ok").unwrap();
+            std::fs::write(
+                edir.join("record.json"),
+                format!(r#"{{"id":"{sid}","name":"r{i}"}}"#),
+            )
+            .unwrap();
+            let meta = crate::trash::TrashEntry {
+                entry: ename.clone(),
+                slot_id: sid.clone(),
+                reason: crate::trash::TrashReason::Delete.as_str().into(),
+                trashed_at_ms: 1_000,
+                expires_at_ms: 2_000,
+                bytes: 16,
+                had_record: true,
+                had_dir: true,
+                actor: "op".into(),
+            };
+            std::fs::write(
+                edir.join("meta.json"),
+                crate::jscompat_local::json::stringify_pretty(&JsValue::Object(meta.to_json())),
+            )
+            .unwrap();
+
+            let lc_c = Arc::clone(&lc);
+            let en_c = ename.clone();
+            let t_c = Arc::clone(&trash);
+            let (r_restore, r_maint) = tokio::join!(
+                async move { lc_c.restore_from_trash(&en_c).await },
+                tokio::task::spawn_blocking(move || t_c.maintain()),
+            );
+            let maint = r_maint.unwrap();
+            assert!(
+                maint.failed.is_empty(),
+                "P2-1: maintain must not fail on concurrent restore: {:?}",
+                maint.failed
+            );
+            let has_rec = vms.join(format!("{sid}.json")).is_file();
+            let has_dir = vms.join(&sid).join("keep").is_file();
+            match r_restore {
+                Ok(_) => {
+                    assert!(
+                        has_rec && has_dir,
+                        "P2-1: winning restore must leave BOTH dir and record intact for {sid}"
+                    );
+                }
+                Err(crate::trash::TrashError::NoSuchEntry(_)) => {
+                    assert!(
+                        !has_rec && !has_dir,
+                        "P2-1: winning maintain must leave NEITHER dir nor record for {sid}"
+                    );
+                }
+                Err(other) => panic!("unexpected restore error for {sid}: {other:?}"),
+            }
+        }
+
+        // Round 8 P1-6 (N2): Verify `fresh_slot_generation` rotates strictly on every call!
+        let g1 = super::fresh_slot_generation();
+        let g2 = super::fresh_slot_generation();
+        assert!(!g1.is_empty() && !g2.is_empty() && g1 != g2);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

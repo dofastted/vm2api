@@ -1,12 +1,10 @@
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
 import { credTypeLabel, credTypeOf } from '@/lib/cred-type'
-import { geminiModelAvailability } from '@/lib/gemini-account-status'
 import { subscriptionSortKey } from '@/lib/subscription-expiry'
-import { healthSummary } from '@/lib/vm-health'
 import {
   compareSlotOrder,
-  slotSeqOf,
+  isCodexVm,
   platformLabel,
   slotCodeOf,
   slotDisplayTitle,
@@ -16,128 +14,20 @@ import {
   availabilityStateOf,
   claudeTier,
   isRestrictedSchedule,
-  mainPoolOf,
   vmCredDead,
   vmFailedAt,
-  vmSessionOccupancy,
 } from '@/lib/vm-status'
-import { usageAccountForVm, vmCacheHitPct, vmTotalCost } from '@/lib/vm-usage'
-import { vmWindows } from './vm-windows'
-
-export const VM_STATES = {
-  normal: { label: '正常', tone: 'ok' },
-  restricted: { label: '受限', tone: 'warn' },
-  unavailable: { label: '不可用', tone: 'bad' },
-} as const
-export type VmListState = keyof typeof VM_STATES
-export type VmZoneFilter = VmListState | 'all' | 'available'
-export function vmListState(vm: Vm): VmListState {
-  if (availabilityStateOf(vm) === 'unavailable') return 'unavailable'
-  return isRestrictedSchedule(vm) ? 'restricted' : 'normal'
-}
+import { vmCacheHitPct, vmTotalCost } from '@/lib/vm-usage'
+import {
+  leftPct,
+  vmWindows,
+  matchesZone,
+  type VmZoneFilter,
+} from '@/features/vm/vm-rack-model'
+import type { VmPlatform } from './vm-platform'
 
 export type VmSortKey =
-  | 'slot'
-  | 'name'
-  | 'expiry'
-  | 'today'
-  | 'cache'
-  | 'remain'
-  | 'status'
-  | 'total'
-  | 'default'
-  | 'requests'
-  | 'rate'
-  | 'queue'
-  | 'inflight'
-  | 'seats'
-  | '7d'
-  | 'fable'
-  | 'models'
-  | 'tokens'
-  | 'perReq'
-
-export function listOccupancy(vm: Vm) {
-  // 兼容旧快照，区分实测零占用、明确不限与缺少读数。
-  const occupancy = vmSessionOccupancy(vm)
-  if (occupancy?.kind === 'codex') {
-    const active =
-      vm.online_sessions != null && vm.held_sessions != null
-        ? occupancy.used
-        : (vm.sessions?.active ?? vm.session_active)
-    const limit = vm.sessions?.max ?? vm.session_max ?? vm.max_sessions
-    return {
-      label: occupancy.label,
-      used: active,
-      max: limit,
-      unlimited: limit === 0,
-    }
-  }
-  return {
-    label: vm.gemini ? '并发' : '会话占位',
-    used: vm.gemini ? (vm.seats_used ?? vm.inflight) : vm.seats_used,
-    max: vm.seats_max,
-    unlimited: false,
-  }
-}
-
-type NumericSort = Exclude<
-  VmSortKey,
-  'name' | 'default' | 'slot' | 'status' | 'expiry'
->
-
-function numericValue(
-  vm: Vm,
-  key: NumericSort,
-  now: number,
-  accounts?: UsageAccountRow[]
-) {
-  switch (key) {
-    case 'today':
-      return vm.today_cost
-    case 'requests':
-      return vm.today_requests
-    case 'rate':
-      return healthSummary(vm.health_24h).pct
-    case 'queue':
-      return vm.queue_depth
-    case 'inflight':
-      return vm.inflight
-    case 'seats': {
-      const { used, max, unlimited } = listOccupancy(vm)
-      if (used == null) return null
-      // 沿用旧表对不限会话的排序权重，仅用于排序。
-      if (unlimited) return used / 1000
-      return max != null && max > 0 ? used / max : null
-    }
-    case 'models':
-      return vm.gemini?.models_discovered
-        ? geminiModelAvailability(vm.gemini, now).availableCount
-        : null
-    case 'tokens':
-      return vm.window_7d_tokens
-    case 'perReq':
-      return vm.window_7d_requests && vm.window_7d_cost != null
-        ? vm.window_7d_cost / vm.window_7d_requests
-        : null
-    case 'total':
-      return vm.total_cost == null &&
-        !vm.lifetime_usage &&
-        !vm.credential_lifecycle &&
-        usageAccountForVm(vm, accounts)?.total_cost == null
-        ? null
-        : vmTotalCost(vm, accounts)
-    case 'cache':
-      return vmCacheHitPct(vm, accounts)
-    case 'remain':
-    case '7d':
-    case 'fable': {
-      const window = key === 'remain' ? '5h' : key
-      const used = vmWindows(vm, now).find((w) => w.key === window)?.pct
-      return key === 'remain' && used != null ? 100 - used : used
-    }
-  }
-}
+  'slot' | 'name' | 'expiry' | 'today' | 'cache' | 'remain' | 'status' | 'total'
 
 /**
  * 二态状态排序：可用（未受限优先，受限自动沉底）→ 不可用（按失效与关闭归底）。
@@ -175,28 +65,30 @@ export function sortVms(
   accounts?: UsageAccountRow[]
 ): Vm[] {
   const sign = dir === 'asc' ? 1 : -1
-  if (key === 'status')
-    return vms
-      .slice()
-      .sort(
-        (a, b) =>
-          sign * (statusRank(a) - statusRank(b)) || compareSlotOrder(a, b)
-      )
-  if (
-    key !== 'default' &&
-    key !== 'name' &&
-    key !== 'slot' &&
-    key !== 'expiry'
-  ) {
+  const remain = new Map<Vm, number>()
+  if (key === 'remain') {
     const now = Date.now()
-    return vms
-      .map((vm) => ({ vm, value: numericValue(vm, key, now, accounts) }))
-      .sort((a, b) => {
-        if (a.value == null || b.value == null)
-          return Number(a.value == null) - Number(b.value == null)
-        return sign * (a.value - b.value) || compareSlotOrder(a.vm, b.vm)
-      })
-      .map((row) => row.vm)
+    for (const vm of vms) {
+      const used = vmWindows(vm, now).find((w) => w.key === '5h')?.pct
+      if (used != null) remain.set(vm, leftPct(used))
+    }
+  }
+  const val = (vm: Vm): number | string => {
+    switch (key) {
+      case 'today':
+        return Number(vm.today_cost || 0)
+      case 'total':
+        return vmTotalCost(vm, accounts)
+      // null (no prompt tokens) sorts below a real 0% hit rate
+      case 'cache':
+        return vmCacheHitPct(vm, accounts) ?? -1
+      case 'remain':
+        return remain.get(vm) ?? 0
+      case 'status':
+        return statusRank(vm)
+      default:
+        return slotDisplayTitle(vm).toLowerCase()
+    }
   }
   return vms.slice().sort((a, b) => {
     // 二态强顺序不变量：
@@ -223,31 +115,40 @@ export function sortVms(
       if (ea !== eb) return sign * ((ea ?? 0) - (eb ?? 0))
       return deadCmp(a, b)
     }
-    if (key === 'default') {
-      // 各厂牌独立编号，同序号并排，便于跨平台查看。
-      return (
-        (slotSeqOf(a) ?? Infinity) - (slotSeqOf(b) ?? Infinity) ||
-        compareSlotOrder(a, b)
-      )
-    }
     if (key === 'slot') {
       return sign * compareSlotOrder(a, b)
     }
-    const cmp = slotDisplayTitle(a).localeCompare(
-      slotDisplayTitle(b),
-      undefined,
-      { numeric: true, sensitivity: 'base' }
-    )
-    return sign * cmp || compareSlotOrder(a, b)
+    if (key === 'remain') {
+      const ua = !remain.has(a)
+      const ub = !remain.has(b)
+      if (ua !== ub) return ua ? 1 : -1
+      if (ua && ub) return deadCmp(a, b)
+    }
+    const av = val(a)
+    const bv = val(b)
+    if (typeof av === 'string' || typeof bv === 'string') {
+      const cmp = String(av).localeCompare(String(bv), undefined, {
+        numeric: true,
+      })
+      return cmp ? sign * cmp : compareSlotOrder(a, b)
+    }
+    const diff = av - bv
+    return diff ? sign * diff : compareSlotOrder(a, b)
   })
 }
 
-export const VM_KINDS = {
-  anthropic: 'claude',
-  openai: 'gpt',
-  google: 'gemini',
-} as const
-export type VmKindFilter = 'all' | (typeof VM_KINDS)[keyof typeof VM_KINDS]
+/**
+ * 按状态分区筛选 + 全文搜索。
+ * 等级与凭证类型仍参与全文搜索（可以直接搜 "Max" / "OAuth"）。
+ * `kind` 切 Claude / GPT 凭证面，默认全部。
+ */
+export type VmKindFilter = 'all' | VmPlatform
+
+export function matchesKind(vm: Vm, kind: VmKindFilter): boolean {
+  if (kind === 'all') return true
+  if (vm.gemini) return kind === 'gemini'
+  return isCodexVm(vm) ? kind === 'gpt' : kind === 'claude'
+}
 
 export function filterVms(
   vms: Vm[],
@@ -257,15 +158,8 @@ export function filterVms(
 ) {
   const needle = q.trim().toLowerCase()
   return vms.filter((vm) => {
-    if (kind !== 'all' && VM_KINDS[mainPoolOf(vm)] !== kind) return false
-    if (filter === 'available' && availabilityStateOf(vm) !== 'available')
-      return false
-    if (
-      filter !== 'all' &&
-      filter !== 'available' &&
-      vmListState(vm) !== filter
-    )
-      return false
+    if (!matchesKind(vm, kind)) return false
+    if (!matchesZone(vm, filter)) return false
     if (!needle) return true
     const hay = [
       slotCodeOf(vm),

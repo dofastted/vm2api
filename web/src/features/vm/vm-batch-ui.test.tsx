@@ -5,12 +5,16 @@ import { describe, expect, it, vi } from 'vitest'
 import { api } from '@/lib/api'
 import { clearVmRestriction, restrictionTitle } from './clear-restriction'
 import { VmBatchBar } from './vm-batch-bar'
-import { batchActionPermissions } from './vm-batch-model'
+import { batchActionPermissions } from './vm-batch-selection'
+import { VmBriefList } from './vm-brief-list'
+import { groupSlots, slotAction } from './vm-brief-model'
 import { VmTable } from './vm-list-table'
+import { DEFAULT_COL_ORDER } from './vm-table-columns'
 
 vi.mock('./vm-actions-context', () => ({ useVmActions: () => ({}) }))
 vi.mock('@/lib/api', () => ({ api: vi.fn() }))
 vi.mock('./vm-action-menu', () => ({ VmActionMenu: () => null }))
+vi.mock('./vm-owner-line', () => ({ VmRentedMark: () => null }))
 vi.mock('./vm-perms', () => ({
   useVmPerms: () => ({ admin: true, power: true, credential: true }),
 }))
@@ -99,7 +103,6 @@ describe('VM batch UI components', () => {
     const adminHtml = wrap(
       <VmBatchBar
         visibleVms={sampleVms}
-        pageIds={['vm-02']}
         selectedVms={[sampleVms[0]]}
         hiddenSelectedCount={1}
         perms={batchActionPermissions('admin')}
@@ -110,9 +113,6 @@ describe('VM batch UI components', () => {
       />
     )
     expect(adminHtml).toContain('已选 1 台')
-    expect(adminHtml).toContain('其他页已选 1 台')
-    expect(adminHtml).toContain('全选本页 (1)')
-    expect(adminHtml).toContain('全选筛选结果 (2)')
     expect(adminHtml).toContain('含 1 台不在当前筛选')
     expect(adminHtml).toContain('勾选受限 (1)')
     expect(adminHtml).toContain('勾选异常 (1)')
@@ -127,7 +127,6 @@ describe('VM batch UI components', () => {
     const userHtml = wrap(
       <VmBatchBar
         visibleVms={sampleVms}
-        pageIds={['vm-01', 'vm-02']}
         selectedVms={[sampleVms[0]]}
         hiddenSelectedCount={0}
         perms={batchActionPermissions('user')}
@@ -143,19 +142,90 @@ describe('VM batch UI components', () => {
     expect(userHtml).not.toContain('删除 (')
   })
 
-  it('renders checkboxes in VmTable only when selection mode is active', () => {
-    const defaultTable = wrap(<VmTable vms={sampleVms} />)
-    expect(defaultTable).not.toContain('role="checkbox"')
+  it('分页时区分本页与全部筛选结果，并提示其他页已选多少', () => {
+    const html = wrap(
+      <VmBatchBar
+        visibleVms={sampleVms}
+        pageIds={['vm-02']}
+        selectedVms={[sampleVms[0]]}
+        hiddenSelectedCount={0}
+        perms={batchActionPermissions('admin')}
+        onSelectIds={() => undefined}
+        onClear={() => undefined}
+        onTrigger={() => undefined}
+        onExit={() => undefined}
+      />
+    )
+    expect(html).toContain('本页 0 台，其他页 1 台')
+    expect(html).toContain('全选本页 (1)')
+    expect(html).toContain('全选全部筛选结果 (2)')
+  })
 
+  it('两种模式都只在批量勾选时出现勾选框', () => {
     const selection = {
       selectedIds: new Set(['vm-01']),
       onToggle: () => undefined,
       onToggleMany: () => undefined,
     }
-    const batchTable = wrap(<VmTable vms={sampleVms} selection={selection} />)
-    expect(batchTable).toContain('aria-label="全选本页槽位"')
+    const table = (picking: boolean) =>
+      wrap(
+        <VmTable
+          vms={sampleVms}
+          columns={{
+            order: [...DEFAULT_COL_ORDER],
+            hidden: [],
+            firstWidth: null,
+            widths: {},
+            setOrder: () => undefined,
+            setHidden: () => undefined,
+            setFirstWidth: () => undefined,
+            setWidth: () => undefined,
+            changed: false,
+            reset: () => undefined,
+          }}
+          sort={[]}
+          onSortChange={() => undefined}
+          onPageChange={() => undefined}
+          onOpen={() => undefined}
+          selection={picking ? selection : undefined}
+        />
+      )
+    expect(table(false)).not.toContain('role="checkbox"')
+    const batchTable = table(true)
+    expect(batchTable).toContain('aria-label="全选当前列表槽位"')
     expect(batchTable).toContain('aria-label="选择 Alpha"')
     expect(batchTable).toContain('aria-selected="true"')
+
+    const list = (picking: boolean) =>
+      wrap(
+        <VmBriefList
+          groups={groupSlots(sampleVms, false)}
+          showSlotCode
+          openId={null}
+          onOpen={() => undefined}
+          selection={picking ? selection : undefined}
+        />
+      )
+    expect(list(false)).not.toContain('role="checkbox"')
+    const batchList = list(true)
+    expect(batchList).toContain('aria-label="选择 Alpha"')
+    expect(batchList).toContain('aria-label="选择受限组"')
+    expect(batchList).toContain('aria-label="选择不可用组"')
+    expect(batchList.match(/data-selected=""/g)).toHaveLength(1)
+  })
+
+  it('treats account_missing and account_disabled unschedulable reasons as credential reauth', () => {
+    for (const reason of ['account_missing', 'account_disabled']) {
+      expect(
+        slotAction({
+          id: `vm-${reason}`,
+          has_token: true,
+          schedulable: false,
+          schedule_state: 'unschedulable',
+          unschedulable_reason: reason,
+        })
+      ).toEqual({ kind: 'reauth', label: '重新授权' })
+    }
   })
 
   it('maps kernel_faulted and restriction_text fallbacks in restrictionTitle', () => {

@@ -2,7 +2,7 @@
 //! including the independent Gemini-images failover chain and Codex-images SSE/JSON dispatch.
 
 use super::{
-    ActionAcquireSpec, ActionBillingLogSpec, CodexAccountOpSpec, ImageBridgeRendered,
+    ActionAcquireSpec, ActionBillingLogSpec, ActionRisk, CodexAccountOpSpec, ImageBridgeRendered,
     MAX_ACTION_RESPONSE_BYTES, acquire_action_conc_and_recheck_quota, action_failure_report,
     body_has_gif_data_url, build_action_acquire_request, canonicalize_gemini_image_model,
     classify_action_failed_node, codex_vm_is_free_plan, desensitize_action_terminal_outcome,
@@ -13,7 +13,7 @@ use super::{
     materialize_images_request_body, normalize_gemini_image_outbound_body,
     normalize_image_edit_body, parse_json_object_or_400, parse_retry_after_header,
     prepare_redacted_action_body, read_decompressed_request_parts, record_action_billing_and_log,
-    render_image_model_answer, run_action_pre_dispatch_with_deadline, schedule_error_to_response,
+    render_image_model_answer, schedule_error_to_response,
 };
 use crate::handover::InflightGuard;
 use crate::proxy::{
@@ -87,22 +87,6 @@ pub async fn prepare_image_acquire(
         .next()
         .ok_or_else(|| ImageRouteError::Unavailable.into_response())?;
     let default_pool = route.chosen_pool_id.as_str();
-    let (jev_downgrade_pool_id, _) = tokio::time::timeout_at(
-        deadline,
-        super::action_common::run_pre_dispatch_gate(
-            dp,
-            key,
-            headers,
-            &request_id,
-            "openai.images",
-            route.canonical_id,
-            default_pool,
-            body,
-            Some(&route),
-        ),
-    )
-    .await
-    .map_err(|_| ImageRouteError::PolicyUnavailable.into_response())??;
     build_action_acquire_request(
         dp,
         key,
@@ -116,7 +100,7 @@ pub async fn prepare_image_acquire(
             protocol: "openai.images",
             model: route.canonical_id,
             default_pool,
-            jev_downgrade_pool_id,
+            jev_downgrade_pool_id: None,
             exclude_nodes: Vec::new(),
             transient_tried_nodes: Vec::new(),
             force_no_queue: false,
@@ -502,6 +486,30 @@ async fn execute_images_authorized(
     let resolved_explicit_pool = api_key.resolve_requested_pool_id(requested_pool_hdr.as_deref());
     let has_pool_binding = resolved_explicit_pool.is_some() || api_key.has_pool_binding();
     let snap = dp.engine.config_snapshot();
+    let image_routes = |family| {
+        api_key.resource_routes(&snap.raw, requested_pool_hdr.as_deref(), Some(family), true)
+    };
+    let (resolved_explicit_pool, scoped_members) = if api_key.has_resource_scope() {
+        let mut routes = image_routes(if is_gemini_image_model {
+            ModelFamily::Gemini
+        } else {
+            ModelFamily::Openai
+        });
+        if routes.is_empty() && raw_model.is_empty() {
+            routes = image_routes(ModelFamily::Gemini);
+        }
+        let Some(first) = routes.first() else {
+            return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
+                error_proto,
+                403,
+                "pool_forbidden",
+                "No authorized image accounts",
+            ));
+        };
+        (Some(first.pool_id.clone()), Some(routes))
+    } else {
+        (resolved_explicit_pool, None)
+    };
     let bound_pool_gemini_only = resolved_explicit_pool.as_deref().is_some_and(|pid| {
         snap.get_pool(pid).is_some_and(|p| {
             let has_gem = p
@@ -628,7 +636,7 @@ async fn execute_images_authorized(
         }
 
         let effective_model = canonicalize_gemini_image_model(&raw_model);
-        let (jev_downgrade_pool_id, _) = match run_action_pre_dispatch_with_deadline(
+        let mut risk = match ActionRisk::admit(
             dp,
             &api_key,
             &parts.headers,
@@ -636,12 +644,10 @@ async fn execute_images_authorized(
             "openai.images",
             &effective_model,
             "__virtual_gemini__",
+            ModelFamily::Gemini,
             &body,
-            action_deadline,
-        )
-        .await
-        {
-            Ok(v) => v,
+        ) {
+            Ok(risk) => risk,
             Err(resp) => return ImagesAuthorizedOutcome::DirectResponse(resp),
         };
 
@@ -685,7 +691,9 @@ async fn execute_images_authorized(
         )> = None;
         let mut attempts_done: u32 = 0;
 
-        for attempt_idx in 1..=max_attempts {
+        let mut attempt_idx = 0;
+        while attempt_idx < max_attempts {
+            attempt_idx += 1;
             let attempt_rem =
                 action_deadline.saturating_duration_since(tokio::time::Instant::now());
             let attempt_rem_ms = attempt_rem.as_millis().min(u64::MAX as u128) as u64;
@@ -695,14 +703,14 @@ async fn execute_images_authorized(
                 &parts.headers,
                 ActionAcquireSpec {
                     image_route: None,
-                    request_id: req_id.clone(),
+                    request_id: risk.scheduler_request_id(),
                     codex_body: None,
                     attempt_no: attempt_idx as u32,
                     model_family: ModelFamily::Gemini,
                     protocol: "openai.images",
                     model: &effective_model,
                     default_pool: "__virtual_gemini__",
-                    jev_downgrade_pool_id: jev_downgrade_pool_id.clone(),
+                    jev_downgrade_pool_id: risk.downgrade_pool_id(),
                     exclude_nodes: hard_exclude_nodes.clone(),
                     transient_tried_nodes: transient_tried_nodes.clone(),
                     force_no_queue: queue_recovered,
@@ -800,6 +808,18 @@ async fn execute_images_authorized(
                 }
             };
 
+            match risk
+                .review(dp, &acquired, &mut active_lease, action_deadline)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    // The reviewed account was never used: the reselection is this attempt.
+                    attempt_idx -= 1;
+                    continue;
+                }
+                Err(resp) => return ImagesAuthorizedOutcome::DirectResponse(resp),
+            }
             attempts_done = attempt_idx as u32;
             let node = &acquired.selected_node;
             *node_attempt_counts
@@ -1252,7 +1272,9 @@ async fn execute_images_authorized(
         .unwrap_or_else(|| CompactString::const_new("__virtual_codex__"));
     let pool_cfg = snap.raw.pools.iter().find(|p| p.id == effective_pool_id);
     let has_fallback_pool = pool_cfg.is_some_and(|p| p.fallback_pool_id.is_some());
-    let managed_pool_members: Option<Vec<&NodeKey>> = if has_pool_binding {
+    let managed_pool_members: Option<Vec<&NodeKey>> = if let Some(routes) = &scoped_members {
+        Some(routes.iter().flat_map(|r| &r.node_keys).collect())
+    } else if has_pool_binding {
         pool_cfg.map(|p| {
             p.members
                 .iter()
@@ -1317,7 +1339,7 @@ async fn execute_images_authorized(
         ));
     }
 
-    let (jev_downgrade_pool_id, _) = match run_action_pre_dispatch_with_deadline(
+    let mut risk = match ActionRisk::admit(
         dp,
         &api_key,
         &parts.headers,
@@ -1325,12 +1347,10 @@ async fn execute_images_authorized(
         "openai.images",
         &raw_model,
         "__virtual_codex__",
+        ModelFamily::Openai,
         &body,
-        action_deadline,
-    )
-    .await
-    {
-        Ok(v) => v,
+    ) {
+        Ok(risk) => risk,
         Err(resp) => return ImagesAuthorizedOutcome::DirectResponse(resp),
     };
 
@@ -1358,10 +1378,10 @@ async fn execute_images_authorized(
                 protocol: "openai.images",
                 model: &raw_model,
                 outbound_body: &outbound,
-                jev_downgrade_pool_id,
                 exclude_nodes: free_excluded_nodes,
                 action_deadline,
             },
+            &mut risk,
         )
         .await
         {
@@ -1388,8 +1408,10 @@ async fn execute_images_authorized(
         let inbound_bg = body.clone();
         let outbound_bg = outbound.clone();
         let mut conc_bg = conc.take();
+        let risk_guard = risk.guard.take();
 
         tokio::spawn(async move {
+            let _risk_guard = risk_guard;
             let mut line_buf: Vec<u8> = Vec::new();
             let mut captured_usage: Option<Value> = None;
             let mut stream_had_error = false;
@@ -1540,10 +1562,10 @@ async fn execute_images_authorized(
                 protocol: "openai.images",
                 model: &raw_model,
                 outbound_body: &outbound,
-                jev_downgrade_pool_id,
                 exclude_nodes: free_excluded_nodes,
                 action_deadline,
             },
+            &mut risk,
         )
         .await
         {

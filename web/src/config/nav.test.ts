@@ -3,7 +3,10 @@ import { navGroupsFor } from '@/components/layout/data/sidebar-data'
 import {
   ROUTE_VIEWS,
   canOpenPath,
+  canonicalPath,
+  canonicalViewId,
   hasPanelView,
+  normalizeMeViews,
   viewForPath,
   type ViewId,
 } from './nav'
@@ -19,8 +22,8 @@ const PAGE_PATHS = Object.keys(
   .map((path) => path.replace(/\/index$/, '') || '/')
   .sort()
 
-// Mirror of ROLE_VIEWS in src/lib/admin/panel-acl.mjs.
-const PANEL_VIEWS: ViewId[] = [
+// Mirror of PANEL_VIEWS in crates/control-plane/vm2-panel/src/acl.rs.
+const BACKEND_VIEWS: ViewId[] = [
   'overview',
   'cluster',
   'vm',
@@ -44,6 +47,10 @@ const PANEL_VIEWS: ViewId[] = [
   'billing',
   'crag-subscription',
 ]
+// 前端独立出来、后端还没单独下发的视图：由 normalizeMeViews 跟随 `vm` 补上。
+const FRONTEND_VIEWS: ViewId[] = ['lifecycles']
+const PANEL_VIEWS: ViewId[] = [...BACKEND_VIEWS, ...FRONTEND_VIEWS]
+// `/me` 归一之后各角色的视图（后端视图 + 跟随 `vm` 的 lifecycles）。
 const ROLE_VIEWS: Record<'admin' | 'super' | 'user', ViewId[]> = {
   admin: PANEL_VIEWS,
   super: [
@@ -52,11 +59,13 @@ const ROLE_VIEWS: Record<'admin' | 'super' | 'user', ViewId[]> = {
     'logs',
     'statistics',
     'vm',
+    'lifecycles',
     'specs',
     'crag-subscription',
   ],
   user: [
     'vm',
+    'lifecycles',
     'specs',
     'proxies',
     'keys',
@@ -98,7 +107,7 @@ describe('route ↔ view table', () => {
     )
   })
 
-  it('only names views the backend defines', () => {
+  it('only names views the backend defines or the frontend derives', () => {
     const named = Object.values(ROUTE_VIEWS).filter((view) => view !== null)
     expect(named.filter((view) => !PANEL_VIEWS.includes(view))).toEqual([])
     expect([...new Set(named)].sort()).toEqual([...PANEL_VIEWS].sort())
@@ -198,5 +207,74 @@ describe('pages each role can open', () => {
     expect(openPages(null)).toEqual(PAGE_PATHS)
     expect(openPages([])).toEqual(['/', '/account'])
     expect(hasPanelView(['/keys'], 'keys')).toBe(true)
+  })
+})
+
+describe('canonical paths and view ids', () => {
+  it.each([
+    ['/VM/one', '/vm/one'],
+    ['//vm//one/', '/vm/one'],
+    ['/Logs?x=1#top', '/logs'],
+    ['vm', '/vm'],
+    ['/', '/'],
+    ['', '/'],
+  ])('%s → %s', (path, canonical) => {
+    expect(canonicalPath(path)).toBe(canonical)
+  })
+
+  it('does not let case or slashes bypass the guard', () => {
+    const user = ROLE_VIEWS.user
+    expect(canOpenPath(user, '/USERS')).toBe(false)
+    expect(canOpenPath(user, '//users/')).toBe(false)
+    expect(canOpenPath(user, '/Settings/about')).toBe(false)
+    expect(viewForPath('/VM/one')).toBe('vm')
+  })
+
+  it('strips leading slashes and ignores non-string view ids', () => {
+    expect(canonicalViewId('/keys')).toBe('keys')
+    expect(canonicalViewId('//keys')).toBe('keys')
+    expect(canonicalViewId(42)).toBe('')
+    expect(canonicalViewId(null)).toBe('')
+    expect(hasPanelView([42, null, '/users'], 'users')).toBe(true)
+    expect(hasPanelView([42, null], 'users')).toBe(false)
+  })
+})
+
+describe('normalizeMeViews', () => {
+  it('keeps a server without role tables unrestricted for core roles', () => {
+    for (const role of ['admin', 'super', 'user']) {
+      expect(normalizeMeViews(role, undefined)).toBeUndefined()
+      expect(normalizeMeViews(role, null)).toBeUndefined()
+    }
+  })
+
+  it('fails closed for missing or unknown roles whatever views arrive', () => {
+    for (const role of [undefined, null, '', 'guest', 'ADMIN', 7]) {
+      expect(normalizeMeViews(role, ['overview', 'users'])).toEqual([])
+      expect(normalizeMeViews(role, undefined)).toEqual([])
+    }
+  })
+
+  it('treats a malformed views field as an empty list, not as unrestricted', () => {
+    expect(normalizeMeViews('admin', 'users')).toEqual([])
+    expect(normalizeMeViews('admin', [1, '', null])).toEqual([])
+  })
+
+  it('canonicalises, dedupes, and lets lifecycles follow vm', () => {
+    expect(normalizeMeViews('user', ['/vm', 'vm', 'keys'])).toEqual([
+      'vm',
+      'keys',
+      'lifecycles',
+    ])
+    expect(normalizeMeViews('super', ['logs'])).toEqual(['logs'])
+    expect(normalizeMeViews('admin', ['vm', 'lifecycles'])).toEqual([
+      'vm',
+      'lifecycles',
+    ])
+  })
+
+  it('is idempotent', () => {
+    const once = normalizeMeViews('user', ['/vm', 'keys'])
+    expect(normalizeMeViews('user', once)).toEqual(once)
   })
 })

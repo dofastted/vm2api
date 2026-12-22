@@ -364,6 +364,9 @@ fn user_key_path_allowed(method: &str, path: &str) -> bool {
     if path == "/api/panel/api-keys" {
         return method == "GET" || method == "POST";
     }
+    if path == crate::mutation::KEY_SCOPE_PREVIEW {
+        return method == "POST";
+    }
     if RE_KEY_ONE.is_match(path) {
         return method == "GET" || method == "PATCH" || method == "DELETE";
     }

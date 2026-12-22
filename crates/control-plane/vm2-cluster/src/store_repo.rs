@@ -257,6 +257,32 @@ impl NodeRepo for StoreRepo {
             Ok(())
         })
     }
+    fn pin_gate_cert<'a>(
+        &'a self,
+        id: &'a str,
+        expected: &'a GateLink,
+        cert: &'a str,
+        current: &'a (dyn Fn() -> bool + Sync),
+    ) -> BoxFut<'a, ClusterResult<bool>> {
+        Box::pin(async move {
+            let update = self
+                .store
+                .cluster_nodes()
+                .pin_gate_cert(id, cert, |link| {
+                    current()
+                        && link.address == expected.address
+                        && link.port == i64::from(expected.port)
+                        && link.token.as_deref() == Some(expected.token.as_str())
+                        && link.cert_sha256.as_ref().and_then(Option::as_ref)
+                            == expected.cert_sha256.as_ref()
+                })
+                .await
+                .map_err(db)?;
+            let Some(c) = update else { return Ok(false) };
+            c.publish(self.store.cache().as_ref());
+            Ok(true)
+        })
+    }
     fn clear_direct_link<'a>(&'a self, id: &'a str) -> BoxFut<'a, ClusterResult<()>> {
         Box::pin(async move {
             let c = self

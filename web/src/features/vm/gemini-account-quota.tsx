@@ -20,6 +20,7 @@ const REMAIN_BAR_COLOR: Record<RemainingTone, string> = {
 }
 
 /**
+ * 灰阶分层：
  * 健康态（>50%）退回中性前景色，避免满屏绿字噪声；仅在偏低/耗尽时上色加粗。
  */
 function remainingTextClass(tone: RemainingTone): string {
@@ -94,6 +95,7 @@ function fmtResetBrief(resetAt: string | null, now: number): string {
   return resetCountdown(resetAt, now) || fmtResetClock(resetAt) || ''
 }
 
+/** 剩余额度进度条：没有读数时只画空槽，不冒充 0%。 */
 function RemainingBar({
   pct,
   tone,
@@ -102,11 +104,8 @@ function RemainingBar({
   tone: RemainingTone
 }) {
   const track =
-    'relative block h-1.5 w-full overflow-hidden rounded-full track-recessed'
-
-  if (pct == null) {
-    return <span aria-hidden='true' className={track} />
-  }
+    'track-recessed relative block h-[6px] w-full overflow-hidden rounded-full'
+  if (pct == null) return <span aria-hidden='true' className={track} />
 
   const solid = REMAIN_BAR_COLOR[tone]
   const width = pct > 0 ? Math.min(100, Math.max(2.5, pct)) : 0
@@ -120,7 +119,7 @@ function RemainingBar({
     >
       <i
         aria-hidden='true'
-        className='absolute inset-y-0 left-0 rounded-full'
+        className='absolute inset-y-0 left-0 rounded-full motion-safe:transition-[width] motion-safe:duration-300 motion-safe:ease-[cubic-bezier(0.16,1,0.3,1)]'
         style={{
           width: `${width}%`,
           backgroundImage: `linear-gradient(90deg, color-mix(in oklch, ${solid} 42%, transparent), ${solid})`,
@@ -135,7 +134,15 @@ function RemainingBar({
 }
 
 /** AI Credits 余额徽标（走主题 OKLCH 语义 token，绝不伪造 0）。 */
-function GeminiCreditsBadge({ vm }: { vm: Vm }) {
+export function GeminiCreditsBadge({
+  vm,
+  compact = false,
+  className,
+}: {
+  vm: Vm
+  compact?: boolean
+  className?: string
+}) {
   const summary = formatGeminiCredits(vm.gemini?.account?.credits)
   if (!summary) return null
   return (
@@ -143,25 +150,30 @@ function GeminiCreditsBadge({ vm }: { vm: Vm }) {
       data-gemini-credits={summary.display}
       title={summary.tooltip}
       className={cn(
-        'inline-flex shrink-0 items-center gap-0.5 font-mono leading-[1.45] font-semibold tabular-nums',
-        'rounded-[4px]',
-        'px-1 text-[10px]',
+        'inline-flex shrink-0 items-center gap-0.5 rounded-[4px] font-mono leading-[1.45] font-semibold tabular-nums',
+        compact ? 'px-1 text-[10px]' : 'px-1.5 py-0.5 text-[10.5px]',
         summary.empty
           ? 'bg-muted text-[color:var(--text-tertiary)]'
-          : 'bg-[color:var(--status-caution-bg)] text-[color:var(--status-caution)]'
+          : 'bg-[color:var(--status-caution-bg)] text-[color:var(--status-caution)]',
+        className
       )}
     >
-      <Coins className='size-2.5 shrink-0' aria-hidden />
+      <Coins
+        className={cn(compact ? 'size-2.5' : 'size-3', 'shrink-0')}
+        aria-hidden
+      />
       <span>{summary.display}</span>
     </span>
   )
 }
 
-/** Google Project ID 芯片。 */
-export function GeminiProjectChip({
+/** Google Project ID 芯片（与 SlotCodeBadge 视觉一致）。 */
+function GeminiProjectChip({
   projectId,
+  className,
 }: {
   projectId?: string | null
+  className?: string
 }) {
   const trimmed = String(projectId || '').trim()
   if (!trimmed) return null
@@ -170,15 +182,70 @@ export function GeminiProjectChip({
       data-gemini-project-id={trimmed}
       title={`Project ID: ${trimmed}`}
       className={cn(
-        'inline-flex max-w-full min-w-0 items-center gap-1 font-mono text-[10.5px] leading-[1.4] text-muted-foreground',
-        'rounded-[4px] border border-border/70 bg-muted/60 px-1.5 py-px'
+        'inline-flex max-w-full min-w-0 items-center gap-1 rounded-[4px] border border-border/70 bg-muted/60 px-1.5 py-px font-mono text-[10.5px] leading-[1.4] text-muted-foreground',
+        className
       )}
     >
       <FolderKanban className='size-3 shrink-0 opacity-70' aria-hidden />
-      项目 <span className='truncate'>{trimmed}</span>
+      <span className='truncate'>{trimmed}</span>
     </span>
   )
 }
+
+/**
+ * 列表单元格 / 小卡用的超紧凑模型系列余量条（Claude / Gemini / Banana）。
+ * 遵循灰阶分层：正常余量用平静文字 + 细指示点/条，仅偏低/耗尽高亮。
+ */
+export function GeminiFamilyMiniStrip({
+  vm,
+  now,
+  className,
+}: {
+  vm: Vm
+  now: number
+  className?: string
+}) {
+  const env = vm.gemini
+  if (!env || env.auth_method !== 'oauth') return null
+  const families = summarizeGeminiQuotaFamilies(env, now).filter(
+    (f) => f.remainingPct != null
+  )
+  if (!families.length) return null
+  return (
+    <span
+      data-gemini-family-strip
+      className={cn('inline-flex shrink-0 items-center gap-1', className)}
+    >
+      {families.map((f) => {
+        const tone = remainingQuotaTone(f.remainingPct)
+        const reset = fmtResetBrief(f.resetAt, now)
+        const tip = [
+          `${f.label} 剩余 ${fmtRemainingPct(f.remainingPct)}`,
+          f.totalModels > 0
+            ? `可用 ${f.availableModels}/${f.totalModels}`
+            : null,
+          reset ? `重置 ${reset}` : null,
+        ]
+          .filter(Boolean)
+          .join(' · ')
+        return (
+          <span
+            key={f.key}
+            title={tip}
+            className='inline-flex items-center gap-1 rounded-[4px] bg-muted/55 px-1 py-px font-mono text-[10.5px] leading-[1.35] tabular-nums'
+          >
+            <GeminiFamilyIcon family={f.key} className='size-3' />
+            <span className={remainingTextClass(tone)}>
+              {fmtRemainingPct(f.remainingPct)}
+            </span>
+          </span>
+        )
+      })}
+    </span>
+  )
+}
+
+/** 抽屉里的 Google 模型系列余量明细。 */
 export function GeminiRowDetailQuota({ vm, now }: { vm: Vm; now: number }) {
   const env = vm.gemini
   if (!env || env.auth_method !== 'oauth') return null
@@ -194,15 +261,17 @@ export function GeminiRowDetailQuota({ vm, now }: { vm: Vm; now: number }) {
   if (!families.length && !credits) return null
 
   return (
-    <div
-      data-gemini-row-quota
-      className={cn('mt-2.5 space-y-2 pt-2.5', 'hairline-t')}
-    >
+    <div data-gemini-row-quota className='hairline-t mt-2.5 space-y-2 pt-2.5'>
       <div className='flex flex-wrap items-center justify-between gap-2 text-[11px]'>
         <span className='font-medium text-muted-foreground'>
           模型系列余量（剩余比例）
         </span>
-        <GeminiCreditsBadge vm={vm} />
+        <div className='flex items-center gap-1.5'>
+          {env.account?.project_id ? (
+            <GeminiProjectChip projectId={env.account.project_id} />
+          ) : null}
+          <GeminiCreditsBadge vm={vm} compact />
+        </div>
       </div>
       {families.length > 0 ? (
         <div className='grid gap-1.5'>
@@ -212,10 +281,7 @@ export function GeminiRowDetailQuota({ vm, now }: { vm: Vm; now: number }) {
             return (
               <div
                 key={family.key}
-                className={cn(
-                  'px-2.5 py-1.5',
-                  'rounded-lg bg-muted/35 shadow-[inset_0_0_0_1px_var(--hairline)]'
-                )}
+                className='rounded-lg bg-muted/35 px-2.5 py-1.5 shadow-[inset_0_0_0_1px_var(--hairline)]'
               >
                 <div className='flex items-center justify-between gap-2 text-[11px]'>
                   <span className='inline-flex items-center gap-1.5 font-medium text-foreground'>
@@ -252,10 +318,7 @@ export function GeminiRowDetailQuota({ vm, now }: { vm: Vm; now: number }) {
                         <span
                           key={m.id}
                           title={`${m.id} · 剩余 ${fmtRemainingPct(m.remainingPct)}${m.resetAt ? ` · 重置 ${fmtResetClock(m.resetAt) || m.resetAt}` : ''}`}
-                          className={cn(
-                            'inline-flex items-center gap-1 bg-card px-1.5 py-0.5 font-mono text-[10px] tabular-nums',
-                            'rounded-[5px] shadow-[inset_0_0_0_1px_var(--hairline)]'
-                          )}
+                          className='inline-flex items-center gap-1 rounded-[5px] bg-card px-1.5 py-0.5 font-mono text-[10px] tabular-nums shadow-[inset_0_0_0_1px_var(--hairline)]'
                         >
                           <span className='max-w-[140px] truncate text-muted-foreground'>
                             {m.shortName}

@@ -1,6 +1,160 @@
 use super::*;
 
 #[test]
+fn panel_redaction_rules_words_and_allow_reach_gateway() {
+    use vm2_core::routing::normalize::normalize_redaction;
+
+    let mut config = json!({
+        "enabled": true, "secrets": false, "personal": false,
+        "words": ["Nightjar", "Public"], "wordsAnyCase": true, "allow": ["PUBLIC", "oc_abcd1234"],
+        "rules": [{"kind": "demo-key", "prefix": " oc_ "}, {"kind": "ref", "regex": "ID=([0-9]+)"}]
+    });
+    let routing = json!({"redaction": normalize_redaction(Some(&config)).unwrap()});
+    let mut body = json!([
+        "oc_aB-1_234.txt oc_1234567 OC_WXYZ1234",
+        "ID=1234 id=5678",
+        "NIGHTJAR Public oc_Abcd1234 oc_abcd12345"
+    ]);
+    let original = body.clone();
+    let (enabled, map) = prepare_redacted_action_body(&routing, &mut body).unwrap();
+    assert!(enabled);
+    assert_eq!(
+        body,
+        json!([
+            "[REDACTED_DEMO_KEY_1].txt oc_1234567 OC_WXYZ1234",
+            "ID=[REDACTED_REF_2] id=5678",
+            "[REDACTED_WORD_3] Public oc_Abcd1234 [REDACTED_DEMO_KEY_4]"
+        ])
+    );
+    gateway_sanitize::redactor::NativeRedactor::restore_json_value(&mut body, &map);
+    assert_eq!(body, original);
+
+    config["wordsAnyCase"] = json!(false);
+    let routing = json!({"redaction": normalize_redaction(Some(&config)).unwrap()});
+    let mut text = json!("NIGHTJAR Nightjar");
+    prepare_redacted_action_body(&routing, &mut text).unwrap();
+    assert_eq!(text, "NIGHTJAR [REDACTED_WORD_1]");
+
+    config["words"] = json!(["ref=oc_", "ref"]);
+    config["allow"] = json!(["ref=oc_"]);
+    let routing = json!({"redaction": normalize_redaction(Some(&config)).unwrap()});
+    let mut text = json!("ref=oc_abcdefgh ref=oc_");
+    prepare_redacted_action_body(&routing, &mut text).unwrap();
+    assert_eq!(text, "ref=[REDACTED_DEMO_KEY_1] ref=oc_");
+}
+
+#[test]
+fn panel_redaction_re2_ascii_classes_and_quoted_literals() {
+    let config = json!({
+        "enabled": true, "secrets": false, "personal": false,
+        "rules": [
+            {"regex": r"\bABCD\b"}, {"regex": r"tag=[\w-]+"}, {"regex": r"\Q.a+b\E"},
+            {"regex": r"\B[\W]\D\S\s\d"}
+        ]
+    });
+    let saved = vm2_panel::routing::validate::redaction_strict(Some(&config)).unwrap();
+    let mut text = json!("中文ABCD tag=a-b中文 .a+b 中１\u{3000} 3");
+    prepare_redacted_action_body(&json!({"redaction": saved}), &mut text).unwrap();
+    assert_eq!(
+        text,
+        "中文[REDACTED_CUSTOM_1] [REDACTED_CUSTOM_2]中文 [REDACTED_CUSTOM_3] [REDACTED_CUSTOM_4]"
+    );
+
+    for (pattern, literal) in [
+        (r"\<TOKEN\>", "<TOKEN>"),
+        ("[a&&b]+", "a&&b"),
+        ("[a~~b]+", "a~~b"),
+        ("a&b~c", "a&b~c"),
+        ("[^&]{4}", "abcd"),
+    ] {
+        let re = gateway_sanitize::redactor::compile_panel_rule("", pattern).unwrap();
+        assert_eq!(
+            re.find(literal).map(|m| m.as_str()),
+            Some(literal),
+            "{pattern}"
+        );
+    }
+}
+
+#[test]
+fn panel_redaction_preserves_action_references_and_image_data_only() {
+    let routing = json!({"redaction": {
+        "enabled": true, "secrets": false, "personal": false,
+        "rules": [{"prefix": "file_"}, {"regex": "[A-Za-z0-9+/]{32,}"}]
+    }});
+    let data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
+    let uri = format!("data:image/png;base64,{data}");
+    let mut body = json!({
+        "file_id": "file_abcdefgh", "file_ids": ["file_abcdefgh"],
+        "image": data, "image_url": "data: file_abcdefgh",
+        "images": [
+            {"image_url": "sediment://file_abcdefgh"}, {"image_url": data},
+            {"source": {"type": "base64", "media_type": "image/png", "data": data}}
+        ],
+        "reference_images": [uri], "mask": {"image_url": {"url": uri}},
+        "input": [{"content": [{"image_url": data}]}],
+        "prompt": {"variables": {"image_url": data}}, "instructions": data,
+        "text": "sediment://file_abcdefgh", "metadata": {"file_id": "file_abcdefgh", "image_url": data},
+        "tools": [{"arguments": {"file_id": "file_abcdefgh", "image_url": data}}]
+    });
+    let original = body.clone();
+    prepare_redacted_action_body(&routing, &mut body).unwrap();
+    for key in [
+        "file_id",
+        "file_ids",
+        "image",
+        "images",
+        "mask",
+        "reference_images",
+        "image_url",
+        "input",
+    ] {
+        assert_eq!(body[key], original[key]);
+    }
+    for value in [
+        &body["instructions"],
+        &body["text"],
+        &body["metadata"]["file_id"],
+    ] {
+        assert!(value.as_str().unwrap().contains("[REDACTED_"));
+    }
+    let arguments = &body["tools"][0]["arguments"];
+    assert_eq!(arguments["file_id"], body["metadata"]["file_id"]);
+    for field in [&body["prompt"]["variables"], &body["metadata"], arguments] {
+        assert_eq!(field["image_url"], body["instructions"]);
+    }
+}
+
+#[test]
+fn panel_redaction_bad_regex_rejected_on_save_and_fails_closed_on_load() {
+    for pattern in ["(?=demo)", "a*"] {
+        let config = json!({
+            "enabled": true, "secrets": false, "personal": false, "rules": [{"regex": pattern}]
+        });
+        let error = vm2_panel::routing::validate::redaction_strict(Some(&config)).unwrap_err();
+        assert_eq!(error.code, "invalid_redaction_config");
+        assert!(error.message.contains("redaction.rules[0].regex"));
+
+        let saved = vm2_core::routing::normalize::normalize_redaction(Some(&config)).unwrap();
+        let routing = json!({"redaction": saved});
+        let error = prepare_redacted_action_body(&routing, &mut json!("demo")).unwrap_err();
+        assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+}
+
+#[test]
+fn native_redaction_fields_keep_existing_matching_and_placeholders() {
+    let routing = json!({"redaction": {
+        "enabled": true, "secrets": false, "personal": false,
+        "words": ["Nightjar"], "words_any_case": true, "allowlist": ["Nightjar"],
+        "custom_rules": [{"mode": "prefix", "pattern": "oc_"}]
+    }});
+    let mut text = json!("oc_1.2 Nightjar NIGHTJAR");
+    prepare_redacted_action_body(&routing, &mut text).unwrap();
+    assert_eq!(text, "[[KIN_REDACT_0001]] Nightjar [[KIN_REDACT_0002]]");
+}
+
+#[test]
 fn gpt_seed_lists_gpt_63_astra_first_and_enabled() {
     let models = default_gpt_seed_models();
     assert_eq!(models[0]["id"], "gpt-6.3-astra");
@@ -443,6 +597,7 @@ async fn unbound_api_category_key_explains_via_virtual_api_pool() {
             origin_pool_id,
             jev_downgrade_pool_id: None,
             api_key_scope: ApiKeyScope {
+                resource_routes: Vec::new(),
                 image_model_ids: None,
                 api_key_id: api_key.id.clone(),
                 pool_binding_mode,
@@ -531,6 +686,7 @@ async fn unbound_api_category_key_explains_via_virtual_api_pool() {
             origin_pool_id: p_origin,
             jev_downgrade_pool_id: None,
             api_key_scope: ApiKeyScope {
+                resource_routes: Vec::new(),
                 image_model_ids: None,
                 api_key_id: pool_key.id.clone(),
                 pool_binding_mode: p_mode,
@@ -1281,6 +1437,20 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
         async fn read_setting_json(&self, key: &str) -> Result<Option<Value>, StoreError> {
             Ok((key == "model_policy").then(|| {
                 json!({"models": {
+                    "claude-opus-5-5": {
+                        "display_name": "Opus 5.5",
+                        "family": "opus",
+                        "capabilities": {
+                            "context_window": 1_000_000,
+                            "supports_1m": true,
+                            "thinking_mode": "adaptive_only",
+                            "supports_adaptive": true,
+                            "requires_adaptive": true,
+                            "supports_effort": true,
+                            "supports_context_management": true
+                        },
+                        "params": {"max_tokens_cap": 128_000}
+                    },
                     "claude-opus-5.6": {"display_name": "Manual"},
                     "claude-opus-5-6": {"params": {"max_tokens_cap": 7777}}
                 }})
@@ -1564,11 +1734,25 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
 
     let (st, v) = call("k_claude", ModelsEndpointRoute::ListOpenAi { v1: true }).await;
     assert_eq!(st, StatusCode::OK);
-    for id in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+    for id in ["claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6"] {
         let data = v["data"].as_array().unwrap();
         assert_eq!(data.iter().filter(|row| row["id"] == id).count(), 1, "{id}");
         let row = data.iter().find(|row| row["id"] == id).unwrap();
         assert_eq!(row["max_input_tokens"], 1_000_000);
+        assert_eq!(
+            row["capabilities"]["image_input"]["supported"], true,
+            "{id}"
+        );
+        assert_eq!(row["capabilities"]["pdf_input"]["supported"], true, "{id}");
+        assert_eq!(
+            row["capabilities"]["structured_outputs"]["supported"], true,
+            "{id}"
+        );
+        assert_eq!(
+            row["capabilities"]["context_management"]["supported"], true,
+            "{id}"
+        );
+        assert_eq!(row["capabilities"]["thinking"]["supported"], true, "{id}");
         if id == "claude-opus-5-6" {
             assert_eq!(row["display_name"], "Manual");
             assert_eq!(row["max_tokens"], 7777);
@@ -1576,6 +1760,33 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
             assert_eq!(row["max_tokens"], 128_000);
         }
         assert_eq!(gateway_proto::min_cacheable_tokens(id), 512);
+    }
+
+    // Single-model lookup (`GET /v1/models/claude-opus-5-6`) must expose the same vision capability.
+    {
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer k_claude"),
+        );
+        let uri: Uri = "/v1/models/claude-opus-5-6".parse().unwrap();
+        let resp = handle_models_route(
+            &state,
+            &dp,
+            ModelsEndpointRoute::Single { v1beta: false },
+            Some("claude-opus-5-6".to_owned()),
+            &hdrs,
+            &uri,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let single: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(single["id"], "claude-opus-5-6");
+        assert_eq!(single["capabilities"]["image_input"]["supported"], true);
+        assert_eq!(single["capabilities"]["pdf_input"]["supported"], true);
     }
 
     // 1. OpenAI key calling /v1beta/models MUST NOT leak Gemini models

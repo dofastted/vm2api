@@ -11,13 +11,16 @@ use serde_json::{Value, json};
 use std::sync::LazyLock;
 use vm2_store::cache::Invalidation;
 
+/// Computes a key's resource scope without saving it: no cache, scheduler or stream side effects.
+pub const KEY_SCOPE_PREVIEW: &str = "/api/panel/api-keys/scope-preview";
+
 fn is_read_method(method: &str) -> bool {
     matches!(method, "GET" | "HEAD" | "OPTIONS")
 }
 
 /// `shouldSyncSchedulerOnMutation(method, pathname)`.
 pub fn should_sync_scheduler(method: &str, pathname: &str) -> bool {
-    if is_read_method(method) {
+    if is_read_method(method) || pathname == KEY_SCOPE_PREVIEW {
         return false;
     }
     pathname == "/admin/routing"
@@ -65,6 +68,7 @@ pub fn is_read_only_panel_post(method: &str, pathname: &str) -> bool {
             | "/api/panel/jev-intercept/quota"
             | "/api/panel/notify/test"
             | "/api/panel/notify/check"
+            | KEY_SCOPE_PREVIEW
     ) {
         return true;
     }
