@@ -1273,6 +1273,90 @@ async fn upstream_400_refusal_and_session_ban_writeback() {
     assert!(not_opted_in.is_none());
     assert!(store.session_bans.read().unwrap().is_empty());
 
+    // With both guards enabled, correcting a required header must allow the same session/body.
+    let enabled_store = Arc::new(RecordingRiskStore {
+        snapshot: Arc::new(RefusalPolicySnapshot::default()),
+        violations: RwLock::new(Vec::new()),
+        session_bans: RwLock::new(HashMap::new()),
+    });
+    let enabled_gate = UnifiedPreDispatchGate::new(enabled_store.clone());
+    let replay = vm2_risk::replay400::Upstream400Replay::new(4);
+    let mixed = "Unexpected value(s) 'advanced-tool-use-2025-11-20' for the 'anthropic-beta' header. Missing required anthropic-beta header";
+    let verdict =
+        classify_upstream_400_error(400, Some("invalid_request_error"), mixed, None).unwrap();
+    assert_eq!(verdict.category, "beta_or_header_invalid");
+    assert!(verdict.block_session);
+    for (message, block) in [
+        (
+            "a `tool_definition` requires anthropic-beta: inline-tools-2026-09-15",
+            false,
+        ),
+        (
+            "tools.0.input_schema requires Anthropic-Beta: structured-outputs-2025-12-15",
+            false,
+        ),
+        (
+            r#"{"error":{"message":"Missing required \"anthropic-beta\" header"}}"#,
+            false,
+        ),
+        ("anthropic-beta: inline-tools-2026-09-15 is required", false),
+        ("anthropic-beta header is required", false),
+        (
+            r#"requires\nan anthropic-beta header: inline-tools-2026-09-15"#,
+            false,
+        ),
+        (
+            r#"requires the\r\nanthropic-beta: inline-tools-2026-09-15"#,
+            false,
+        ),
+        (mixed, true),
+        (
+            "Unexpected value(s) 'advanced-tool-use-2025-11-20' for the 'anthropic-beta' header.",
+            true,
+        ),
+        (
+            "Unsupported anthropic-beta: advanced-tool-use-2025-11-20",
+            true,
+        ),
+        ("Invalid anthropic-beta header", true),
+    ] {
+        let ban = enabled_gate
+            .record_upstream_400_refusal_or_session_ban(
+                &principal,
+                "req-beta",
+                400,
+                Some("invalid_request_error"),
+                message,
+                None,
+            )
+            .await
+            .unwrap();
+        let payload = serde_json::json!({"status": 400, "body": {"error": {"message": message}}});
+        let result = vm2_jscompat::json::parse(&payload.to_string()).unwrap();
+        replay.remember(
+            Some("same-body"),
+            &result,
+            None,
+            &[],
+            Some("req-beta"),
+            1000,
+        );
+        assert_eq!(
+            replay.find(Some("same-body"), 1001).map(|e| e.category),
+            block.then(|| "beta_or_header_invalid".to_owned()),
+            "{message}"
+        );
+        assert_eq!(ban.is_some(), block, "{message}");
+        assert_eq!(
+            matches!(
+                enabled_gate.evaluate(&inp).await.unwrap(),
+                PreDispatchDecision::Block { .. }
+            ),
+            block,
+            "{message}"
+        );
+    }
+
     // Real policy refusal writes both violation & session ban and clears ban_cache immediately.
     let written = gate
         .record_upstream_400_refusal_or_session_ban(

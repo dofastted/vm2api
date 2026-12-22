@@ -6,6 +6,80 @@ use super::support::{
     make_qa_endpoint, spawn_qa_mock_server, sse_tail_before_tool_use_events,
 };
 
+#[test]
+fn ingress_keepalive_reuses_the_same_parsed_request() {
+    for (body, stream) in [
+        (r#"{"model":"gpt-4o","messages":[],"stream":true}"#, true),
+        (r#"{"model":"gpt-4o","messages":[],"stream":false}"#, false),
+    ] {
+        let ctx = UnifiedRequestContext {
+            request_id: "parse-once".into(),
+            method: "POST".into(),
+            path: "/v1/chat/completions".into(),
+            endpoint_kind: InboundEndpointKind::OpenAiChatCompletions,
+            headers: HeaderMap::new(),
+            raw_body: Bytes::copy_from_slice(body.as_bytes()),
+            api_key: ApiKeyAuthRecord::default(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        };
+        let mut ingress = UnifiedIngress::from(ctx);
+        let routing = serde_json::json!({});
+        assert_eq!(ingress.keepalive(&routing, false).is_some(), stream);
+        let dom = ingress.raw_json().expect("valid JSON");
+        let (_, parsed) = ingress.into_parts();
+        let parsed = parsed.unwrap();
+        assert_eq!(parsed.facts.stream, stream);
+        assert!(Arc::ptr_eq(&dom, &parsed.raw_json_arc().unwrap()));
+    }
+}
+
+#[test]
+fn ingress_deadline_uses_full_body_and_keeps_wire_errors() {
+    let config = FailoverConfig::default();
+    let routing = json!({});
+    let make = |raw_body: Bytes| UnifiedRequestContext {
+        request_id: "adaptive-ingress".into(),
+        method: "POST".into(),
+        path: "/v1/messages".into(),
+        endpoint_kind: InboundEndpointKind::AnthropicMessages,
+        headers: HeaderMap::new(),
+        raw_body,
+        api_key: ApiKeyAuthRecord::default(),
+        client_ip: None,
+        device_id: None,
+        enabled_platforms: EnabledTargetPlatforms::all(),
+    };
+    let large = Bytes::from(
+        serde_json::to_vec(&json!({
+            "model":"claude-sonnet-4-6", "stream":true, "max_tokens":16,
+            "messages":[{"role":"user","content":"界".repeat(200_000)}]
+        }))
+        .unwrap(),
+    );
+    let expected = keepalive_pre_commit_deadline_ms(&config, &routing, true, &large);
+    let mut ingress = UnifiedIngress::from(make(large));
+    assert!(ingress.keepalive(&routing, false).is_some());
+    assert_eq!(ingress.keepalive_deadline_ms(&config, &routing), expected);
+    let body = ingress.raw_json().unwrap();
+    assert_eq!(
+        body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .count(),
+        200_000
+    );
+    assert!(Arc::ptr_eq(
+        &body,
+        &ingress.into_parts().1.unwrap().raw_json_arc().unwrap()
+    ));
+    let mut bad = UnifiedIngress::from(make(Bytes::from_static(b"{")));
+    assert!(bad.keepalive(&routing, false).is_none());
+    assert!(bad.into_parts().1.is_err());
+}
+
 pub(super) async fn responses_hosted_tools_commit_on_progress_before_any_flat_output() {
     // One frame, then EOF. Reading again would fail as a truncated stream.
     for frame in [

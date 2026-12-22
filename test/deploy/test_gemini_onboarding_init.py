@@ -22,6 +22,34 @@ account = fixture.account_mod
 
 
 class InitTests(unittest.TestCase):
+    def test_smoke_records_observed_status_and_source_only(self):
+        upstream = fixture.NativeFailure("gemini_inference_failed", "permission denied", "PERMISSION_DENIED")
+        upstream.upstream_status = 403
+        upstream.upstream_status_source = "upstream_status"
+        local = fixture.NativeFailure("gemini_inference_failed")
+        local.status = 502
+        for error in (upstream, local):
+            with (
+                self.subTest(source=getattr(error, "upstream_status_source", None)),
+                tempfile.TemporaryDirectory() as tmp,
+                patch.object(host, "check_root_owned"),
+                patch.object(host, "profile_secrets", side_effect=fixture.fake_profile_secrets),
+                patch.object(host, "native_module", return_value=fixture.FAKE_NATIVE),
+            ):
+                identifier = fixture.ENV_ID
+                record = fixture.env_record(identifier, 0, call_models=["gemini-3-flash"])
+                h = fixture.make_host(Path(tmp), {identifier: record})
+                self.addCleanup(h.close)
+                ob = h._onboarding_begin_locked(h.environments[identifier], token_exchange="completed")
+                for name in ("init", "probe_models"):
+                    ob["steps"][name]["status"] = "completed"
+                ob["current_step"] = "smoke_chat"
+                with patch.object(h, "_acquire_native_session", return_value=fixture.FakeSession([], fail=error)):
+                    result = h.request("onboarding-step", fixture.step_body("smoke_chat"))
+                smoke = result["onboarding"]["steps"]["smoke_chat"]
+                self.assertEqual(smoke.get("upstream_status"), getattr(error, "upstream_status", None))
+                self.assertEqual(smoke.get("upstream_status_source"), getattr(error, "upstream_status_source", None))
+
     def test_project_cache_ready(self):
         with tempfile.TemporaryDirectory() as tmp:
             terminal = SimpleNamespace(directory=Path(tmp), uid=os.geteuid())
