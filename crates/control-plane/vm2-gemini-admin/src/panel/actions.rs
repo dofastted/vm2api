@@ -834,7 +834,7 @@ impl GeminiPanel {
         &self,
         env: &Value,
         requested: Option<&str>,
-        group: Option<&str>,
+        allowed: impl Fn(&str) -> bool,
     ) -> Option<String> {
         let models = self.deps.catalog.project_models(env);
         let visible = models.call_visible.as_ref().unwrap_or(&models.visible);
@@ -853,9 +853,7 @@ impl GeminiPanel {
                     .iter()
                     .any(|tag| model.contains(tag))
             })
-            .filter(|model| {
-                group.is_none_or(|g| self.deps.scheduler.quota_group(model).as_deref() == Some(g))
-            })
+            .filter(|model| allowed(model))
             .min_by_key(|model| {
                 (
                     requested != Some(model.as_str()),
@@ -876,7 +874,9 @@ impl GeminiPanel {
     ) -> Result<crate::testchat::Run, PanelError> {
         let env = self.deps.host.call("get", id_payload(id)).await?;
         let model = self
-            .test_model(&env, requested, group)
+            .test_model(&env, requested, |model| {
+                group.is_none_or(|g| self.deps.scheduler.quota_group(model).as_deref() == Some(g))
+            })
             .ok_or_else(|| PanelError::host("gemini_model_unavailable", 409))?;
         let run_id = self
             .start_model_test(id, &model, "Reply OK", &Value::Null)

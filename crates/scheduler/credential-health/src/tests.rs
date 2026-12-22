@@ -811,6 +811,39 @@ fn gemini_scoped_limit_and_verification_retain_upstream_facts() {
         )
         .state
     };
+    let first_limit = test(
+        HealthState::new(channel),
+        1,
+        json!({
+            "model":"gemini-2.5-pro", "http_status":429, "upstream_reason":"QUOTA_EXHAUSTED",
+            "retry_at_ms":456, "quota_scope":{"kind":"quota_group","id":"pro"}
+        }),
+    );
+    let first = verdict(&first_limit, 2);
+    let health = first.gemini.unwrap();
+    assert_eq!(
+        (
+            first.schedulability,
+            health.status,
+            health.reason.as_deref(),
+            health.next_probe_at_ms,
+            health.initial_group_limit
+        ),
+        (
+            Schedulability::Blocked,
+            "restricted",
+            Some("QUOTA_EXHAUSTED"),
+            Some(456),
+            true
+        )
+    );
+    let state = test(
+        first_limit,
+        2,
+        json!({"http_status":200,"quota_scope":{"kind":"quota_group","id":"other"}}),
+    );
+    let recovered = verdict(&state, 2).gemini.unwrap();
+    assert!(recovered.available() && !recovered.initial_group_limit && recovered.groups.len() == 1);
     let state = test(HealthState::new(channel), 1, json!({"http_status":200}));
     let state = test(
         state,
