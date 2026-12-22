@@ -23,14 +23,16 @@ function latencyDigits(ms: number): string {
 
 export function ProxyChip({
   vm,
+  perms,
   className,
   compact = false,
 }: {
   vm: Vm
+  perms?: { admin: boolean; proxy: boolean }
   className?: string
   compact?: boolean
 }) {
-  const fallback = useLocalProxyLabelOpts(vm.node_id)
+  const fallback = useLocalProxyLabelOpts(vm.node_id, perms?.proxy)
   const opts = localProxyOptsFromProxy(vm.proxy, fallback)
   const host = proxyHostLabel(vm.proxy, opts)
   const tone = vmProxyTone(vm)
@@ -39,14 +41,18 @@ export function ProxyChip({
   const lat = blocked || nodeLocal ? null : vm.proxy?.latency_ms
   const bound = host !== '—'
   const named = proxyNamedLabel(vm.proxy, opts)
-  const me = useQuery(meQueryOptions())
+  const me = useQuery({
+    ...meQueryOptions(),
+    enabled: !perms,
+    subscribed: !perms,
+  })
   const refresh = useRefreshProxies()
   // 点击芯片 = 探测这个槽位自己的出口：SOCKS5 走代理，local 走它所在 VPS 那条本地代理
   // （集群槽经节点本机出网），返回真实的出口 IP 与地理。接口只对 admin 开放；
   // 未绑定或被策略封禁的槽位没有可测的出口。
   const canProbe =
     !vm.gemini &&
-    me.data?.role === 'admin' &&
+    (perms?.admin ?? me.data?.role === 'admin') &&
     bound &&
     !vm.proxy?.blocked_reason
   const probe = useMutation({

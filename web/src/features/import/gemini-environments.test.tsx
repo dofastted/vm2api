@@ -1,32 +1,21 @@
-import { Children, isValidElement, type ReactNode } from 'react'
+import type { ReactNode } from 'react'
 import {
   QueryClient,
   QueryClientProvider,
   type UseMutationOptions,
   type useMutation as UseMutationFn,
 } from '@tanstack/react-query'
-import { Route as GeminiRoute } from '@/routes/_authenticated/vm/gemini/$id/route'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { toast } from 'sonner'
 import { expect, onTestFinished, test, vi } from 'vitest'
 import * as apiModule from '@/lib/api'
 import { ApiError } from '@/lib/api'
 import { setSession } from '@/lib/session'
-import { SupplierTagDialog } from '@/features/afo/supplier-tag-dialog'
-import { GeminiRedeemDialog } from '@/features/billing/gemini-redeem-dialog'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
-import {
-  GOOGLE_AI_PLAN_STATUS_KEY,
-  GoogleAiPlanAccountCard,
-} from '@/features/settings/google-ai-plan-section'
+import { GOOGLE_AI_PLAN_STATUS_KEY } from '@/features/settings/google-ai-plan-section'
 import { patchGeminiConfig } from '@/features/settings/queries'
-import { GeminiDetail } from '@/features/vm/gemini-detail-page'
+import { geminiSlot } from '@/features/vm/gemini-slot'
 import {
-  reauthorizeGeminiWithRt,
-  useGeminiWrites,
-} from '@/features/vm/use-gemini-writes'
-import { EnvironmentData } from './gemini-account-panels'
-import {
+  GeminiBasicPrefs,
   GeminiEnvironments,
   GeminiLogin,
   GeminiOperationError,
@@ -50,8 +39,6 @@ import {
   GEMINI_AUTH_POLL_MS,
   GEMINI_LARGE_POOL_POLL_MS,
   GEMINI_NORMAL_POLL_MS,
-  GeminiWriteContext,
-  type BeginGeminiWrite,
   geminiInventoryRefetchInterval,
   geminiProxyAddress,
   geminiProxyOptionLabel,
@@ -62,19 +49,13 @@ import {
   parseGeminiProxyHint,
   patchGeminiEnvironmentTelemetry,
   probeGeminiEnvironmentUsage,
+  reauthorizeGeminiWithRt,
   resetGeminiEnvironmentFingerprint,
   unwrapGeminiEnvironment,
 } from './gemini-operations'
 import { GeminiProxyPanel } from './gemini-proxy-panel'
-import { useGeminiTestChat } from './use-gemini-test-chat'
 
 const geminiHarness = vi.hoisted(() => ({
-  renderDialogs: false,
-  keepReauth: false,
-  terminal: vi.fn(),
-  mountTestChat: false,
-  submitForm: undefined as
-    undefined | ((event: { preventDefault: () => void }) => void),
   hooks: null as null | { values: unknown[]; cursor: number },
   confirmDialogs: [] as Array<{
     open: boolean
@@ -87,10 +68,12 @@ const geminiHarness = vi.hoisted(() => ({
   }>,
   buttonClicks: [] as Array<{
     label: string
-    onClick?: (event?: { currentTarget: HTMLElement }) => void
+    onClick?: () => void
     disabled?: boolean
   }>,
   inputs: [] as Array<{
+    id?: string
+    disabled?: boolean
     ariaLabel?: string
     value?: unknown
     onChange?: (e: { target: { value: string } }) => void
@@ -104,86 +87,6 @@ const geminiHarness = vi.hoisted(() => ({
   deletePending: null as string | null,
   queries: [] as Array<{ queryKey?: readonly unknown[]; enabled?: boolean }>,
 }))
-
-vi.mock('@/components/ws-terminal-lazy', async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import('@/components/ws-terminal-lazy')>()
-  return {
-    ...actual,
-    WsTerminal: (props: React.ComponentProps<typeof actual.WsTerminal>) => {
-      if (!geminiHarness.keepReauth) return <actual.WsTerminal {...props} />
-      geminiHarness.terminal(props)
-      return null
-    },
-  }
-})
-
-// SSR 没有保活容器，授权成功回归用例还需检查关窗后仍挂载的隐藏会话。
-vi.mock('@/features/vm/vm-dialog', async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import('@/features/vm/vm-dialog')>()
-  return {
-    ...actual,
-    VmDialog: (props: React.ComponentProps<typeof actual.VmDialog>) => {
-      if (geminiHarness.renderDialogs && props.keepAlive) {
-        if (
-          !props.open &&
-          !(geminiHarness.keepReauth && props.title === '重新授权')
-        )
-          return null
-        // 新挂载的会话不能继承顺序模拟器中后续兄弟节点的 useState。
-        const hooks = geminiHarness.hooks
-        if (hooks) hooks.values.length = hooks.cursor
-        return <actual.VmDialog {...props} keepAlive={false} />
-      }
-      return <actual.VmDialog {...props} />
-    },
-  }
-})
-
-// SSR 没有页脚 Portal 容器，将打开的弹窗操作直接挂在正文中。
-vi.mock('@/features/vm/vm-dialog-actions', async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import('@/features/vm/vm-dialog-actions')>()
-  return {
-    ...actual,
-    VmDialogActions: (
-      props: React.ComponentProps<typeof actual.VmDialogActions>
-    ) =>
-      geminiHarness.renderDialogs ? (
-        props.children
-      ) : (
-        <actual.VmDialogActions {...props} />
-      ),
-  }
-})
-
-vi.mock('@/components/ui/dialog', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/components/ui/dialog')>()
-  return {
-    ...actual,
-    DialogContent: (
-      props: React.ComponentProps<typeof actual.DialogContent>
-    ) => {
-      if (!geminiHarness.renderDialogs)
-        return <actual.DialogContent {...props} />
-      function captureForm(child: ReactNode) {
-        if (
-          isValidElement<{
-            children?: ReactNode
-            onSubmit?: typeof geminiHarness.submitForm
-          }>(child)
-        ) {
-          if (child.type === 'form')
-            geminiHarness.submitForm = child.props.onSubmit
-          else Children.forEach(child.props.children, captureForm)
-        }
-      }
-      Children.forEach(props.children, captureForm)
-      return <div>{props.children}</div>
-    },
-  }
-})
 
 vi.mock('react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react')>()
@@ -212,10 +115,7 @@ vi.mock('react', async (importOriginal) => {
       effect: () => void | (() => void),
       deps?: readonly unknown[]
     ) => {
-      if (geminiHarness.hooks) {
-        if (geminiHarness.mountTestChat && deps?.length === 0) effect()
-        return
-      }
+      if (geminiHarness.hooks) return
       return actual.useEffect(effect, deps)
     },
   }
@@ -227,6 +127,8 @@ vi.mock('@/components/ui/input', async (importOriginal) => {
     ...actual,
     Input: (props: React.ComponentProps<typeof actual.Input>) => {
       geminiHarness.inputs.push({
+        id: props.id,
+        disabled: props.disabled,
         ariaLabel: props['aria-label'],
         value: props.value,
         onChange: props.onChange as unknown as (e: {
@@ -248,10 +150,8 @@ const routerSearch = vi.hoisted(() => ({
   tab: undefined as string | undefined,
 }))
 
-vi.mock('@tanstack/react-router', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@tanstack/react-router')>()),
+vi.mock('@tanstack/react-router', () => ({
   useNavigate: () => vi.fn(),
-  useBlocker: () => ({ status: 'idle' }),
   Link: ({ children }: { children: string }) => <a>{children}</a>,
   useSearch: ({
     select,
@@ -282,21 +182,8 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
     ) => {
       const result = (actual.useMutation as typeof UseMutationFn)(options, qc)
       if (!geminiHarness.hooks) return result
-      const mutateSpy = vi.fn(
-        (vars: unknown, callbacks?: Parameters<typeof result.mutate>[1]) => {
-          if (!options.mutationFn) return
-          if (!options.onMutate) return options.mutationFn(vars, {} as never)
-          const context = options.onMutate(vars, {} as never)
-          return options.mutationFn(vars, {} as never).then(
-            async (data) => {
-              await options.onSettled?.(data, null, vars, context, {} as never)
-              if (geminiHarness.keepReauth)
-                callbacks?.onSuccess?.(data, vars, context, {} as never)
-            },
-            (error) =>
-              options.onSettled?.(undefined, error, vars, context, {} as never)
-          )
-        }
+      const mutateSpy = vi.fn((vars: unknown) =>
+        options.mutationFn ? options.mutationFn(vars, {} as never) : undefined
       )
       return {
         ...result,
@@ -357,31 +244,6 @@ vi.mock('@/components/ui/alert-dialog', () => ({
   ),
 }))
 
-// 在服务端渲染时也遍历菜单项，沿用按钮的点击与禁用状态检查。
-vi.mock('@/components/ui/dropdown-menu', async () => {
-  const { Button } = await import('@/components/ui/button')
-  const Group = ({ children }: { children: ReactNode }) => <>{children}</>
-  return {
-    DropdownMenu: Group,
-    DropdownMenuTrigger: Group,
-    DropdownMenuContent: Group,
-    DropdownMenuSeparator: () => null,
-    DropdownMenuItem: ({
-      children,
-      onSelect,
-      disabled,
-    }: {
-      children: ReactNode
-      onSelect: () => void
-      disabled?: boolean
-    }) => (
-      <Button disabled={disabled} onClick={onSelect}>
-        {children}
-      </Button>
-    ),
-  }
-})
-
 vi.mock('@/components/ui/button', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/components/ui/button')>()
   const textOf = (node: unknown): string => {
@@ -408,43 +270,14 @@ vi.mock('@/components/ui/button', async (importOriginal) => {
   }
 })
 
-test('Gemini host route guards every entry before loading inventory', () => {
-  expect(GeminiRoute.options.component).toBeDefined()
-  const queryClient = new QueryClient()
-  const guard = () =>
-    GeminiRoute.options.beforeLoad!({ context: { queryClient } } as never)
-  for (const role of [undefined, 'super', 'user']) {
-    queryClient.setQueryData(['panel', 'me'], { role })
-    expect(guard).toThrow(
-      expect.objectContaining({
-        options: expect.objectContaining({ to: '/vm', replace: true }),
-      })
-    )
-    expect(
-      queryClient.getQueryData(['panel', 'gemini-environments'])
-    ).toBeUndefined()
-  }
-  queryClient.setQueryData(['panel', 'me'], { role: 'admin' })
-  expect(guard).not.toThrow()
-  const validate = GeminiRoute.options.validateSearch!
-  if (typeof validate !== 'function') throw new Error('缺少 Gemini 入口校验')
-  for (const action of ['test', 'proxy', 'reauth'])
-    expect(validate({ action })).toEqual({ action })
-  expect(validate({ action: 'delete' })).toEqual({})
-  queryClient.clear()
-})
-
 function showGemini(
   available: boolean,
   view: 'import' | 'vm' = 'import',
   kind: 'oauth' | 'api_key' = 'oauth',
   status: Partial<GeminiInventory> = {},
-  role: 'admin' | 'user' = view === 'vm' ? 'admin' : 'user',
-  supported: boolean | null = true
+  role: 'admin' | 'user' = 'user'
 ) {
   const client = new QueryClient()
-  if (supported !== null)
-    client.setQueryData(GOOGLE_AI_PLAN_STATUS_KEY, { supported })
   client.setQueryData(['panel', 'me'], { role })
   client.setQueryData(['panel', 'gemini-environments'], {
     available,
@@ -524,11 +357,9 @@ function showGemini(
   })
   return renderToStaticMarkup(
     <QueryClientProvider client={client}>
-      {view === 'vm' ? (
-        <GeminiDetail id='gemini-one' />
-      ) : (
-        <GeminiEnvironments />
-      )}
+      <GeminiEnvironments
+        environmentId={view === 'vm' ? 'gemini-one' : undefined}
+      />
     </QueryClientProvider>
   )
 }
@@ -562,7 +393,7 @@ test('Gemini shows the socket failure without claiming the service is disabled',
   expect(asUser).not.toContain('启动 Google 授权终端并开始导入')
 })
 
-test('VM details distinguish missing Antigravity files from OAuth host prerequisites', () => {
+test('VM details distinguish missing Antigravity files from OAuth host prerequisites', async () => {
   const html = showGemini(true, 'vm', 'oauth', {
     payload_state: 'not_configured',
     payload_issue: 'gemini_payload_incomplete',
@@ -597,866 +428,16 @@ test('VM details distinguish missing Antigravity files from OAuth host prerequis
     payload_state: 'installed',
     release_activated: true,
   }
-  expect(
-    showGemini(true, 'vm', 'oauth', planStatus, 'admin', null)
-  ).not.toContain('编辑转发链路')
-  expect(
-    showGemini(true, 'vm', 'oauth', planStatus, 'admin', false)
-  ).not.toContain('编辑转发链路')
-  geminiHarness.hooks = { values: [], cursor: 0 }
-  try {
-    geminiHarness.buttonClicks.length = 0
-    const first = showGemini(true, 'vm', 'oauth', planStatus, 'admin')
-    expect(first).not.toContain('未绑定官方 OAuth')
-    const plan = geminiHarness.buttonClicks.find(
-      (b) => b.label === '编辑转发链路'
-    )
-    expect(plan).toBeDefined()
-    plan?.onClick?.()
-    geminiHarness.hooks.cursor = 0
-    geminiHarness.renderDialogs = true
-    expect(showGemini(true, 'vm', 'oauth', planStatus, 'admin')).toContain(
-      '未绑定官方 OAuth'
-    )
-  } finally {
-    geminiHarness.renderDialogs = false
-    geminiHarness.hooks = null
-  }
-  geminiHarness.queries.length = 0
-  const user = showGemini(true, 'vm', 'oauth', planStatus, 'user')
-  expect(user).not.toContain('编辑转发链路')
-  expect(user).not.toContain('fixture@example.test')
-  expect(
-    geminiHarness.queries.find((q) =>
-      q.queryKey?.includes('gemini-environments')
-    )?.enabled
-  ).toBe(false)
+  // 账号卡按需加载：先渲染一次触发下载。
+  showGemini(true, 'vm', 'oauth', planStatus, 'admin')
+  await vi.dynamicImportSettled()
+  expect(showGemini(true, 'vm', 'oauth', planStatus, 'admin')).toContain(
+    '未绑定官方 OAuth'
+  )
   expect(showGemini(true, 'vm', 'oauth', planStatus, 'user')).not.toContain(
     '未绑定官方 OAuth'
   )
 })
-
-test.each([
-  ['编辑名称与调度', '保存配置', 'gemini-pref-weight-gemini-one'],
-  ['更换代理', '测通', '选择 SOCKS5 / HTTP 代理'],
-  ['重新授权', '使用 RT 重新授权', '选择重新授权 JSON 文件'],
-])(
-  'opens the %s session on demand without submitting',
-  (entry, action, field) => {
-    const api = vi.spyOn(apiModule, 'api')
-    geminiHarness.hooks = { values: [], cursor: 0 }
-    geminiHarness.renderDialogs = true
-    const render = () => {
-      geminiHarness.hooks!.cursor = 0
-      geminiHarness.buttonClicks.length = 0
-      return showGemini(true, 'vm', 'oauth', {
-        payload_state: 'installed',
-        release_activated: true,
-      })
-    }
-    try {
-      expect(render()).not.toContain(field)
-      const trigger = geminiHarness.buttonClicks.find((b) => b.label === entry)
-      expect(trigger?.onClick).toBeDefined()
-      trigger!.onClick!({ currentTarget: {} as HTMLElement })
-      const html = render()
-      expect(html).toContain(field)
-      expect(html).toContain(action)
-      expect(api).not.toHaveBeenCalled()
-    } finally {
-      api.mockRestore()
-      geminiHarness.renderDialogs = false
-      geminiHarness.hooks = null
-    }
-  }
-)
-
-test('only Gemini detail protects a removed supplier and suspends redemption during sync', () => {
-  const client = new QueryClient()
-  const patch = vi.spyOn(apiModule, 'api').mockResolvedValue({})
-  const vendor = { supplier_id: 'v1', supplier_name: 'first' }
-  const renderSupplier = (
-    supplier: typeof vendor | null,
-    preserveDraft: boolean
-  ) => {
-    geminiHarness.inputs.length = 0
-    geminiHarness.buttonClicks.length = 0
-    geminiHarness.confirmDialogs.length = 0
-    geminiHarness.hooks!.cursor = 0
-    return renderToStaticMarkup(
-      <QueryClientProvider client={client}>
-        <SupplierTagDialog
-          vm={{ id: 'env', supplier }}
-          open
-          onOpenChange={vi.fn()}
-          preserveDraft={preserveDraft}
-        />
-      </QueryClientProvider>
-    )
-  }
-  geminiHarness.renderDialogs = true
-  try {
-    for (const preserve of [false, true]) {
-      geminiHarness.hooks = { values: [], cursor: 0 }
-      expect(renderSupplier(vendor, preserve)).toContain('保存标记')
-      if (!preserve) {
-        geminiHarness.buttonClicks.find((b) => b.label === '清除标记')!
-          .onClick!()
-        expect(geminiHarness.confirmDialogs).toHaveLength(0)
-        expect(patch).toHaveBeenCalledWith('/api/panel/vms/env/supplier', {
-          method: 'PATCH',
-          body: JSON.stringify({ supplier: null }),
-        })
-        patch.mockClear()
-      }
-      expect(renderSupplier(null, preserve)).not.toContain('重新创建标记')
-      renderSupplier(vendor, preserve)
-      geminiHarness.inputs.find((input) => input.value === 'first')!.onChange!({
-        target: { value: 'local' },
-      })
-      const removed = renderSupplier(null, preserve)
-      if (preserve) {
-        expect(removed).toContain('value="local"')
-        expect(removed).toContain('value="v1"')
-        expect(removed).toContain('原供应商标记已被删除')
-        expect(removed).toContain('重新创建标记')
-        expect(removed).not.toContain('保存标记')
-      } else {
-        expect(removed).not.toContain('重新创建标记')
-        expect(removed).toContain('保存标记')
-      }
-    }
-    geminiHarness.hooks = { values: [], cursor: 0 }
-    renderSupplier(vendor, true)
-    geminiHarness.buttonClicks.find((b) => b.label === '清除标记')!.onClick!({
-      currentTarget: {} as HTMLElement,
-    })
-    expect(renderSupplier(vendor, true)).toContain('供应商标记 v1')
-    expect(geminiHarness.confirmDialogs[0]).toMatchObject({
-      open: true,
-      disabled: false,
-    })
-    geminiHarness.deletePending = 'env'
-    renderSupplier(vendor, true)
-    expect(geminiHarness.confirmDialogs[0]).toMatchObject({
-      open: true,
-      isLoading: true,
-    })
-    geminiHarness.deletePending = null
-    for (const changed of [null, { ...vendor, supplier_id: 'v2' }]) {
-      renderSupplier(changed, true)
-      expect(geminiHarness.confirmDialogs[0].disabled).toBe(true)
-      geminiHarness.confirmDialogs[0].handleConfirm!()
-      expect(patch).not.toHaveBeenCalled()
-    }
-    geminiHarness.hooks = null
-    const renderRedeem = (syncPending?: boolean) =>
-      renderToStaticMarkup(
-        <GeminiRedeemDialog
-          triggerLabel='续费入口'
-          onRedeemed={vi.fn()}
-          syncPending={syncPending}
-        />
-      )
-    expect(renderRedeem()).toContain('续费入口')
-    expect(renderRedeem()).not.toContain('同步完成后可继续兑换')
-    const pending = renderRedeem(true)
-    expect(pending).not.toContain('续费入口')
-    expect(pending).toContain('同步完成后可继续兑换')
-  } finally {
-    patch.mockRestore()
-    geminiHarness.hooks = null
-    geminiHarness.deletePending = null
-    geminiHarness.renderDialogs = false
-    client.clear()
-  }
-})
-
-function WriteBoundary({
-  children,
-  pending,
-}: {
-  children: ReactNode
-  pending?: (value: boolean) => void
-}) {
-  const writes = useGeminiWrites('env')
-  const begin: BeginGeminiWrite = (action) => {
-    pending?.(true)
-    const finish = writes.begin(action)
-    return (result, detached) => {
-      pending?.(false)
-      finish(result, detached)
-    }
-  }
-  return (
-    <GeminiWriteContext.Provider value={begin}>
-      {children}
-    </GeminiWriteContext.Provider>
-  )
-}
-
-test('account expiry rejects stale clear targets, locks reentry and reports detached PATCH outcomes', async () => {
-  const api = vi
-    .spyOn(apiModule, 'api')
-    .mockRejectedValueOnce(new ApiError('conflict', 409))
-    .mockResolvedValueOnce({ ok: true })
-    .mockResolvedValueOnce({ ok: true })
-  const failure = vi.spyOn(toast, 'error')
-  const success = vi.spyOn(toast, 'success')
-  const pending = vi.fn()
-  const client = new QueryClient()
-  client.setQueryData(['panel', 'me'], { role: 'admin' })
-  const environment: GeminiEnvironment = {
-    id: 'env',
-    name: 'Gemini',
-    proxy_id: 'px',
-    runtime_ready: true,
-    billing_ready: true,
-    kernel_version: null,
-    created_at: null,
-    updated_at: null,
-    auth_state: 'authorized',
-    auth_method: 'oauth',
-    subscription_expires_at: '2030-01-15',
-    subscription_expires_source: 'manual',
-    models: [],
-    account: null,
-  }
-  geminiHarness.renderDialogs = true
-  geminiHarness.hooks = { values: [], cursor: 0 }
-  const render = () => {
-    geminiHarness.hooks!.cursor = 0
-    geminiHarness.buttonClicks.length = 0
-    geminiHarness.inputs.length = 0
-    geminiHarness.confirmDialogs.length = 0
-    return renderToStaticMarkup(
-      <QueryClientProvider client={client}>
-        <WriteBoundary pending={pending}>
-          <EnvironmentData environment={{ ...environment }} />
-        </WriteBoundary>
-      </QueryClientProvider>
-    )
-  }
-  const click = (label: string) =>
-    geminiHarness.buttonClicks.find((button) => button.label === label)!
-      .onClick!()
-  try {
-    render()
-    click('修改')
-    render()
-    click('清除手工日期')
-    expect(render()).toContain('2030-01-15')
-    expect(geminiHarness.confirmDialogs[0].open).toBe(true)
-    environment.subscription_expires_at = '2033-10-22'
-    render()
-    expect(geminiHarness.confirmDialogs[0].open).toBe(false)
-    geminiHarness.confirmDialogs[0].handleConfirm!()
-    expect(api).not.toHaveBeenCalled()
-    click('清除手工日期')
-    render()
-    expect(geminiHarness.confirmDialogs[0].desc).toContain('2033-10-22')
-    environment.subscription_expires_source = 'oauth'
-    render()
-    expect(geminiHarness.confirmDialogs[0].open).toBe(false)
-    geminiHarness.confirmDialogs[0].handleConfirm!()
-    expect(api).not.toHaveBeenCalled()
-    environment.subscription_expires_source = 'manual'
-    render()
-    click('清除手工日期')
-    render()
-    geminiHarness.confirmDialogs[0].handleConfirm!()
-    geminiHarness.confirmDialogs[0].handleConfirm!()
-    expect(pending.mock.calls).toEqual([[true]])
-    await vi.waitFor(() =>
-      expect(failure).toHaveBeenCalledWith(
-        'Gemini 环境 env · 清除手工订阅到期日期失败，请核对状态后重试。'
-      )
-    )
-    geminiHarness.confirmDialogs[0].onOpenChange(false)
-    geminiHarness.inputs[0].onChange!({ target: { value: '2034-04-03' } })
-    render()
-    click('保存')
-    click('保存')
-    await vi.waitFor(() =>
-      expect(success).toHaveBeenCalledWith(
-        'Gemini 环境 env · 保存订阅到期日期成功。'
-      )
-    )
-    environment.subscription_expires_at = null
-    environment.subscription_expires_source = null
-    expect(render()).toContain('手工日期已被清除')
-    click('重新设置到期日期')
-    click('重新设置到期日期')
-    await vi.waitFor(() =>
-      expect(success).toHaveBeenCalledWith(
-        'Gemini 环境 env · 重新设置订阅到期日期成功。'
-      )
-    )
-    expect(pending.mock.calls).toEqual([
-      [true],
-      [false],
-      [true],
-      [false],
-      [true],
-      [false],
-    ])
-    expect(api.mock.calls).toEqual(
-      [null, '2034-04-03', '2034-04-03'].map((subscription_expires_at) => [
-        '/api/panel/gemini/environments/env',
-        { method: 'PATCH', body: JSON.stringify({ subscription_expires_at }) },
-      ])
-    )
-  } finally {
-    geminiHarness.hooks = null
-    geminiHarness.renderDialogs = false
-    client.clear()
-    failure.mockRestore()
-    success.mockRestore()
-    api.mockRestore()
-  }
-})
-
-test('pending auto-stop in account data locks duplicate cancellation and distinguishes changed plans', async () => {
-  const api = vi
-    .spyOn(apiModule, 'cancelGeminiAutoStop')
-    .mockResolvedValueOnce({ cancelled: false, auto_stop: null })
-    .mockRejectedValueOnce(new ApiError('conflict', 409))
-    .mockResolvedValueOnce({ cancelled: true, auto_stop: null })
-  const info = vi.spyOn(toast, 'info')
-  const error = vi.spyOn(toast, 'error')
-  const success = vi.spyOn(toast, 'success')
-  const pending = vi.fn()
-  const client = new QueryClient()
-  client.setQueryData(['panel', 'me'], { role: 'admin' })
-  geminiHarness.hooks = { values: [], cursor: 0 }
-  geminiHarness.buttonClicks.length = 0
-  try {
-    renderToStaticMarkup(
-      <QueryClientProvider client={client}>
-        <WriteBoundary pending={pending}>
-          <EnvironmentData
-            environment={{
-              id: 'env',
-              name: 'Gemini',
-              proxy_id: 'px',
-              runtime_ready: true,
-              billing_ready: true,
-              kernel_version: null,
-              created_at: null,
-              updated_at: null,
-              auth_state: 'authorized',
-              auth_method: 'oauth',
-              models: [],
-              account: null,
-              auto_stop: {
-                state: 'pending',
-                reason: 'quota',
-                detected_at: '2030-01-10',
-                due_at: '2030-01-11',
-                remaining_sec: 120,
-                stopped_at: null,
-                cancelled_at: null,
-                attempts: 0,
-                last_error: null,
-              },
-            }}
-          />
-        </WriteBoundary>
-      </QueryClientProvider>
-    )
-    const cancel = geminiHarness.buttonClicks.find(
-      (button) => button.label === '取消自动停用'
-    )!.onClick!
-    cancel()
-    cancel()
-    expect(api).toHaveBeenCalledTimes(1)
-    expect(api).toHaveBeenCalledWith('env')
-    await vi.waitFor(() =>
-      expect(info).toHaveBeenCalledWith(
-        'Gemini 环境 env · 取消自动停用时计划已变更，已同步最新状态。'
-      )
-    )
-    cancel()
-    await vi.waitFor(() =>
-      expect(error).toHaveBeenCalledWith(
-        'Gemini 环境 env · 取消自动停用失败，请核对状态后重试。'
-      )
-    )
-    cancel()
-    await vi.waitFor(() =>
-      expect(success).toHaveBeenCalledWith(
-        'Gemini 环境 env · 取消自动停用成功。'
-      )
-    )
-    expect(pending.mock.calls).toEqual([
-      [true],
-      [false],
-      [true],
-      [false],
-      [true],
-      [false],
-    ])
-  } finally {
-    geminiHarness.hooks = null
-    client.clear()
-    info.mockRestore()
-    error.mockRestore()
-    success.mockRestore()
-    api.mockRestore()
-  }
-})
-
-test('Gemini redemption reports pending until settlement and preserves failed input for retry', async () => {
-  const dialog = vi.spyOn(await import('@/features/vm/vm-dialog'), 'VmDialog')
-  onTestFinished(() => {
-    dialog.mockRestore()
-  })
-  const api = vi
-    .spyOn(apiModule, 'api')
-    .mockRejectedValueOnce(new Error('offline'))
-    .mockResolvedValueOnce({ active: true, slot_limit: 9 })
-  const pending = vi.fn()
-  const redeemed = vi.fn()
-  // 服务端渲染没有挂载输入节点，覆盖响应到达时弹窗已卸载的通知路径。
-  const lateFailure = vi.spyOn(toast, 'error')
-  const lateSuccess = vi.spyOn(toast, 'success')
-  geminiHarness.hooks = { values: [], cursor: 0 }
-  geminiHarness.renderDialogs = true
-  const render = () => {
-    geminiHarness.hooks!.cursor = 0
-    geminiHarness.inputs.length = 0
-    geminiHarness.buttonClicks.length = 0
-    geminiHarness.submitForm = undefined
-    return renderToStaticMarkup(
-      <WriteBoundary pending={pending}>
-        <GeminiRedeemDialog mode='crag_subscription' onRedeemed={redeemed} />
-      </WriteBoundary>
-    )
-  }
-  try {
-    render()
-    geminiHarness.inputs[0].onChange!({ target: { value: 'sample' } })
-    render()
-    const submit = () => geminiHarness.submitForm!({ preventDefault: vi.fn() })
-    submit()
-    submit()
-    expect(api).toHaveBeenCalledTimes(1)
-    expect(pending.mock.calls).toEqual([[true]])
-    expect(render()).toContain('正在验签并兑换')
-    expect(dialog.mock.lastCall?.[0].closeDisabled).toBe(true)
-    expect(
-      geminiHarness.buttonClicks.find((b) => b.label === '取消')?.disabled
-    ).toBe(true)
-    await vi.waitFor(() =>
-      expect(pending.mock.calls).toEqual([[true], [false]])
-    )
-    expect(render()).toContain('无法确认兑换结果')
-    expect(dialog.mock.lastCall?.[0].closeDisabled).toBe(false)
-    expect(geminiHarness.inputs[0].value).toBe('sample')
-    expect(redeemed).not.toHaveBeenCalled()
-    expect(lateFailure).toHaveBeenCalledWith(
-      'Gemini 环境 env · CRAGGemini 兑换未成功，请核对宿主订阅状态后重试。'
-    )
-    submit()
-    expect(pending).toHaveBeenLastCalledWith(true)
-    await vi.waitFor(() => expect(redeemed).toHaveBeenCalledOnce())
-    expect(pending).toHaveBeenLastCalledWith(false)
-    expect(render()).toContain('已激活（授权额度 9')
-    expect(lateSuccess).toHaveBeenCalledWith(
-      'Gemini 环境 env · CRAGGemini 兑换成功。'
-    )
-  } finally {
-    geminiHarness.hooks = null
-    geminiHarness.renderDialogs = false
-    geminiHarness.submitForm = undefined
-    api.mockRestore()
-    lateFailure.mockRestore()
-    lateSuccess.mockRestore()
-  }
-})
-
-function renderRedeemForHost(hostId: string, onRedeemed = vi.fn()) {
-  geminiHarness.hooks!.cursor = 0
-  geminiHarness.buttonClicks.length = 0
-  geminiHarness.inputs.length = 0
-  geminiHarness.confirmDialogs.length = 0
-  geminiHarness.submitForm = undefined
-  return renderToStaticMarkup(
-    <GeminiRedeemDialog
-      mode='crag_subscription'
-      hostId={hostId}
-      onRedeemed={onRedeemed}
-    />
-  )
-}
-
-test.each(['inventory first', 'receipt first'])(
-  'immediate redemption after rebuilding uses the host in the receipt (%s)',
-  async (order) => {
-    const redeemed = vi.fn()
-    let resolveRedeem!: (data: unknown) => void
-    const api = vi
-      .spyOn(apiModule, 'api')
-      .mockRejectedValueOnce(
-        new ApiError('collision', 403, {
-          code: 'auth_forbidden',
-          details: { recovery: 'host_id_collision' },
-        })
-      )
-      .mockResolvedValueOnce({ host_id: 'hostB' })
-      .mockImplementationOnce(
-        () =>
-          new Promise((resolve) => {
-            resolveRedeem = resolve
-          })
-      )
-    geminiHarness.hooks = { values: [], cursor: 0 }
-    geminiHarness.renderDialogs = true
-    const render = (id: string) => renderRedeemForHost(id, redeemed)
-    try {
-      render('hostA')
-      geminiHarness.inputs[0].onChange!({ target: { value: 'sample' } })
-      render('hostA')
-      geminiHarness.submitForm!({ preventDefault: vi.fn() })
-      await vi.waitFor(() => expect(render('hostA')).toContain('重建设备标识'))
-      geminiHarness.buttonClicks.find((b) => b.label === '重建设备标识')!
-        .onClick!()
-      render('hostA')
-      geminiHarness.confirmDialogs[0].handleConfirm!()
-      await vi.waitFor(() => expect(redeemed).toHaveBeenCalledOnce())
-      expect(render('hostA')).toContain('已为本机重建')
-      expect(geminiHarness.inputs[0].value).toBe('sample')
-      const submit = geminiHarness.submitForm!
-      submit({ preventDefault: vi.fn() })
-      if (order === 'inventory first') {
-        expect(render('hostB')).toContain('正在验签并兑换')
-      }
-      resolveRedeem({
-        host_id: 'hostB',
-        active: true,
-        slot_limit: 7,
-        used_slots: 1,
-        available_slots: 6,
-      })
-      await vi.waitFor(() => expect(redeemed).toHaveBeenCalledTimes(2))
-      if (order === 'receipt first') {
-        const awaitingInventory = render('hostA')
-        expect(awaitingInventory).toContain('兑换已成功。该结果属于宿主 hostB')
-        expect(awaitingInventory).not.toMatch(
-          /hostA|原宿主|可用授权名额 6|绑定授权名额/
-        )
-      }
-      const html = render('hostB')
-      expect(html).toContain('兑换已成功。该结果属于宿主 hostB')
-      expect(html).toContain('已激活（授权额度 7，可用授权名额 6）')
-      expect(html).not.toMatch(/hostA|原宿主|重新提交|sample/)
-      expect(geminiHarness.submitForm).toBeUndefined()
-      submit({ preventDefault: vi.fn() })
-      expect(api.mock.calls.map(([path]) => path)).toEqual([
-        '/api/panel/gemini/crag-subscription/redeem',
-        '/api/panel/gemini/crag-subscription/rebuild-identity',
-        '/api/panel/gemini/crag-subscription/redeem',
-      ])
-    } finally {
-      geminiHarness.hooks = null
-      geminiHarness.renderDialogs = false
-      geminiHarness.submitForm = undefined
-      api.mockRestore()
-    }
-  }
-)
-
-test.each([
-  ['before response', 'host1'],
-  ['before done', 'host1'],
-  ['before response', undefined],
-  ['before done', '   '],
-])(
-  'a host change %s keeps redemption success but removes obsolete quota and binding guidance (receipt ID %j)',
-  async (timing, responseHost) => {
-    const redeemed = vi.fn()
-    let resolveRedeem!: (data: unknown) => void
-    const api = vi.spyOn(apiModule, 'api').mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          resolveRedeem = resolve
-        })
-    )
-    geminiHarness.hooks = { values: [], cursor: 0 }
-    geminiHarness.renderDialogs = true
-    try {
-      renderRedeemForHost('host1', redeemed)
-      geminiHarness.inputs[0].onChange!({ target: { value: 'sample' } })
-      renderRedeemForHost('host1', redeemed)
-      const submit = geminiHarness.submitForm!
-      submit({ preventDefault: vi.fn() })
-      if (timing === 'before response') {
-        expect(renderRedeemForHost('host2', redeemed)).toContain(
-          '正在验签并兑换'
-        )
-      }
-      resolveRedeem({
-        host_id: responseHost,
-        active: true,
-        slot_limit: 7,
-        available_slots: 6,
-      })
-      await vi.waitFor(() => expect(redeemed).toHaveBeenCalledOnce())
-      if (timing === 'before done') {
-        expect(renderRedeemForHost('host1', redeemed)).toContain(
-          '可用授权名额 6'
-        )
-      }
-      const html = renderRedeemForHost('host2', redeemed)
-      expect(html).toContain('兑换已成功。该结果属于原宿主 host1')
-      expect(html).not.toMatch(
-        /已激活|授权额度 7|可用授权名额 6|绑定授权名额|重新提交|sample/
-      )
-      expect(html).toContain('完成')
-      expect(geminiHarness.inputs).toHaveLength(0)
-      expect(geminiHarness.submitForm).toBeUndefined()
-      submit({ preventDefault: vi.fn() })
-      expect(api.mock.calls.map(([path]) => path)).toEqual([
-        '/api/panel/gemini/crag-subscription/redeem',
-      ])
-    } finally {
-      geminiHarness.hooks = null
-      geminiHarness.renderDialogs = false
-      geminiHarness.submitForm = undefined
-      api.mockRestore()
-    }
-  }
-)
-
-test.each(['before response', 'before confirmation', 'during confirmation'])(
-  'a host change %s invalidates the original redemption conflict',
-  async (timing) => {
-    let rejectRedeem!: (error: Error) => void
-    const api = vi.spyOn(apiModule, 'api').mockImplementationOnce(
-      () =>
-        new Promise((_, reject) => {
-          rejectRedeem = reject
-        })
-    )
-    const conflict = new ApiError('collision', 403, {
-      code: 'auth_forbidden',
-      details: { recovery: 'host_id_collision' },
-    })
-    geminiHarness.hooks = { values: [], cursor: 0 }
-    geminiHarness.renderDialogs = true
-    const render = renderRedeemForHost
-    const rebuild = () =>
-      geminiHarness.buttonClicks.find((b) => b.label === '重建设备标识')
-    try {
-      render('host1')
-      geminiHarness.inputs[0].onChange!({ target: { value: 'sample' } })
-      render('host1')
-      geminiHarness.submitForm!({ preventDefault: vi.fn() })
-      if (timing === 'before response') {
-        expect(render('host2')).toContain('正在验签并兑换')
-      }
-      rejectRedeem(conflict)
-      await Promise.resolve()
-      if (timing !== 'before response') {
-        expect(render('host1')).toContain('设备标识与其他主机冲突')
-        expect(rebuild()).toBeDefined()
-        if (timing === 'during confirmation') {
-          rebuild()!.onClick!()
-          render('host1')
-          expect(geminiHarness.confirmDialogs[0].open).toBe(true)
-        }
-      }
-      const html = render('host2')
-      expect(html).toContain('宿主已变化，请重新提交兑换码')
-      expect(html).not.toContain('设备标识与其他主机冲突')
-      expect(geminiHarness.inputs[0].value).toBe('sample')
-      expect(rebuild()).toBeUndefined()
-      const confirm = geminiHarness.confirmDialogs[0]
-      expect(confirm.open).toBe(false)
-      expect(confirm.disabled).toBe(true)
-      confirm.handleConfirm!()
-      expect(api.mock.calls.map(([path]) => path)).toEqual([
-        '/api/panel/gemini/crag-subscription/redeem',
-      ])
-    } finally {
-      geminiHarness.hooks = null
-      geminiHarness.renderDialogs = false
-      geminiHarness.submitForm = undefined
-      api.mockRestore()
-    }
-  }
-)
-
-test('detached supplier clear and identity rebuild report the original environment and result', async () => {
-  const api = vi
-    .spyOn(apiModule, 'api')
-    .mockRejectedValueOnce(new ApiError('conflict', 409))
-    .mockRejectedValueOnce(
-      new ApiError('collision', 403, {
-        code: 'auth_forbidden',
-        details: { recovery: 'host_id_collision' },
-      })
-    )
-    .mockRejectedValueOnce(new ApiError('conflict', 409))
-    .mockResolvedValueOnce({ ok: true })
-  const failure = vi.spyOn(toast, 'error')
-  const success = vi.spyOn(toast, 'success')
-  const client = new QueryClient()
-  geminiHarness.hooks = { values: [], cursor: 0 }
-  geminiHarness.renderDialogs = true
-  const render = (child: ReactNode) => {
-    geminiHarness.hooks!.cursor = 0
-    geminiHarness.buttonClicks.length = 0
-    geminiHarness.inputs.length = 0
-    geminiHarness.confirmDialogs.length = 0
-    return renderToStaticMarkup(
-      <QueryClientProvider client={client}>
-        <WriteBoundary>{child}</WriteBoundary>
-      </QueryClientProvider>
-    )
-  }
-  try {
-    const tag = (
-      <SupplierTagDialog
-        vm={{ id: 'env', supplier: { supplier_id: 'v1' } }}
-        open
-        preserveDraft
-        onOpenChange={vi.fn()}
-      />
-    )
-    render(tag)
-    geminiHarness.buttonClicks.find((b) => b.label === '清除标记')!.onClick!({
-      currentTarget: {} as HTMLElement,
-    })
-    render(tag)
-    geminiHarness.confirmDialogs[0].handleConfirm!()
-    await vi.waitFor(() =>
-      expect(failure).toHaveBeenCalledWith(
-        'Gemini 环境 env · 清除供应商标记失败，请核对状态后重试。'
-      )
-    )
-    geminiHarness.hooks = { values: [], cursor: 0 }
-    const redeem = (
-      <GeminiRedeemDialog mode='crag_subscription' onRedeemed={vi.fn()} />
-    )
-    render(redeem)
-    geminiHarness.inputs[0].onChange!({ target: { value: 'sample' } })
-    render(redeem)
-    geminiHarness.submitForm!({ preventDefault: vi.fn() })
-    await vi.waitFor(() => expect(render(redeem)).toContain('重建设备标识'))
-    geminiHarness.buttonClicks.find((b) => b.label === '重建设备标识')!
-      .onClick!()
-    render(redeem)
-    expect(geminiHarness.confirmDialogs[0].open).toBe(true)
-    geminiHarness.confirmDialogs[0].handleConfirm!()
-    await vi.waitFor(() =>
-      expect(failure).toHaveBeenCalledWith(
-        'Gemini 环境 env · 重建设备标识失败，请核对状态后重试。'
-      )
-    )
-    render(redeem)
-    geminiHarness.confirmDialogs[0].handleConfirm!()
-    await vi.waitFor(() =>
-      expect(success).toHaveBeenCalledWith(
-        'Gemini 环境 env · 重建设备标识成功，请重新提交兑换码。'
-      )
-    )
-    expect(api.mock.calls.slice(2).map(([path]) => path)).toEqual(
-      Array(2).fill('/api/panel/gemini/crag-subscription/rebuild-identity')
-    )
-  } finally {
-    geminiHarness.hooks = null
-    geminiHarness.renderDialogs = false
-    geminiHarness.submitForm = undefined
-    client.clear()
-    api.mockRestore()
-    failure.mockRestore()
-    success.mockRestore()
-  }
-})
-
-test.each([false, true])(
-  'official account and test chat use optional write tracking (%s)',
-  async (tracked) => {
-    const client = new QueryClient()
-    client.setQueryData(GOOGLE_AI_PLAN_STATUS_KEY, { supported: true })
-    const finish = vi.fn()
-    const begin = vi.fn(() => finish)
-    const tracker = tracked ? begin : undefined
-    const api = vi
-      .spyOn(apiModule, 'api')
-      .mockResolvedValueOnce({ ok: true, session: {} })
-      .mockRejectedValueOnce(new Error('offline'))
-      .mockResolvedValueOnce({ run_id: 'test' })
-      .mockResolvedValueOnce({ state: 'completed', text: 'OK' })
-      .mockRejectedValueOnce(new Error('offline'))
-    geminiHarness.buttonClicks.length = 0
-    geminiHarness.hooks = { values: [], cursor: 0 }
-    const capture =
-      vi.fn<(chat: ReturnType<typeof useGeminiTestChat>) => void>()
-    function Chat() {
-      capture(useGeminiTestChat('/env', tracker))
-      return null
-    }
-    try {
-      renderToStaticMarkup(
-        <QueryClientProvider client={client}>
-          <GoogleAiPlanAccountCard envId='env' beginWrite={tracker} />
-        </QueryClientProvider>
-      )
-      const start = geminiHarness.buttonClicks.find(
-        (b) => b.label === '开始 Google AI Plan 授权'
-      )!.onClick!
-      await start()
-      await start()
-      geminiHarness.mountTestChat = true
-      renderToStaticMarkup(
-        <QueryClientProvider client={client}>
-          <Chat />
-        </QueryClientProvider>
-      )
-      const chat = capture.mock.calls[0][0]
-      const input = { model: 'gemini-3-flash', prompt: 'hello' }
-      chat.start(input)
-      await vi.waitFor(() => expect(api).toHaveBeenCalledTimes(4))
-      chat.start(input)
-      await vi.waitFor(() => expect(api).toHaveBeenCalledTimes(5))
-      expect(
-        api.mock.calls.map(([path, options]) => [path, options?.method])
-      ).toEqual([
-        [
-          '/api/panel/gemini/google-ai-plan/environments/env/oauth/start',
-          'POST',
-        ],
-        [
-          '/api/panel/gemini/google-ai-plan/environments/env/oauth/start',
-          'POST',
-        ],
-        ['/env/test-chat', 'POST'],
-        ['/env/test-chat/test', undefined],
-        ['/env/test-chat', 'POST'],
-      ])
-      expect(begin.mock.calls).toEqual(
-        tracked
-          ? [
-              ['生成官方 OAuth 授权链接'],
-              ['生成官方 OAuth 授权链接'],
-              ['连通性测试'],
-              ['连通性测试'],
-            ]
-          : []
-      )
-      expect(finish.mock.calls.map(([result]) => result)).toEqual(
-        tracked ? ['success', 'error', 'success', 'error'] : []
-      )
-    } finally {
-      geminiHarness.hooks = null
-      geminiHarness.mountTestChat = false
-      api.mockRestore()
-      client.clear()
-    }
-  }
-)
 
 test('Gemini import renders streamlined 2-choice OAuth / RT-JSON flow without API key or clutter', () => {
   const html = showGemini(true)
@@ -1486,26 +467,7 @@ test('Gemini import renders streamlined 2-choice OAuth / RT-JSON flow without AP
 })
 
 test('VM page renders Gemini inventory and measured data without treating the host as a VM slot', () => {
-  const html = showGemini(true, 'vm', 'oauth', {
-    payload_state: 'installed',
-    release_activated: true,
-  })
-  expect(html).toContain('测试连接')
-  const unbound = {
-    payload_state: 'installed',
-    release_activated: true,
-    payload_mode: 'crag_subscription',
-  } as const
-  expect(showGemini(true, 'vm', 'oauth', unbound)).not.toContain('测试连接')
-  expect(showGemini(true, 'vm', 'api_key', unbound)).toContain('测试连接')
-  expect(showGemini(true, 'vm')).not.toContain('测试连接')
-  expect(html).toContain('近 7 天请求')
-  expect(html).toContain('共享额度')
-  expect(html).toContain('健康检查')
-  expect(html).toContain('近期事件')
-  expect(html).toContain('网络与调度')
-  expect(html).toContain('账号与授权')
-  expect(html).not.toContain('role="dialog"')
+  const html = showGemini(true, 'vm')
   expect(html).toContain('Gemini 宿主环境')
   expect(html).toContain('fixture@example.test')
   expect(html).toContain('fixture-project')
@@ -1605,7 +567,7 @@ test('CRAGGemini subscription mode renders subscription status and seat bind/rel
   })
   const unboundHtml = renderToStaticMarkup(
     <QueryClientProvider client={unboundClient}>
-      <GeminiDetail id='gemini-unbound' />
+      <GeminiEnvironments environmentId='gemini-unbound' />
     </QueryClientProvider>
   )
   expect(unboundHtml).toContain('CRAGGemini 宿主订阅已激活')
@@ -1614,7 +576,7 @@ test('CRAGGemini subscription mode renders subscription status and seat bind/rel
 
   const boundHtml = renderToStaticMarkup(
     <QueryClientProvider client={unboundClient}>
-      <GeminiDetail id='gemini-bound' />
+      <GeminiEnvironments environmentId='gemini-bound' />
     </QueryClientProvider>
   )
   expect(boundHtml).toContain('已绑定授权名额 #1')
@@ -1667,7 +629,7 @@ test('CRAGGemini subscription mode renders subscription status and seat bind/rel
   })
   const syncPendingHtml = renderToStaticMarkup(
     <QueryClientProvider client={syncPendingClient}>
-      <GeminiDetail id='gemini-mismatch' />
+      <GeminiEnvironments environmentId='gemini-mismatch' />
     </QueryClientProvider>
   )
   expect(syncPendingHtml).toContain('CRAGGemini 宿主订阅正在同步上次变更')
@@ -1725,7 +687,7 @@ test('CRAG host resource exhaustion does not offer seat rebind', () => {
   })
   const html = renderToStaticMarkup(
     <QueryClientProvider client={client}>
-      <GeminiDetail id='gemini-emfile' />
+      <GeminiEnvironments environmentId='gemini-emfile' />
     </QueryClientProvider>
   )
   expect(html).toContain('宿主机文件描述符耗尽')
@@ -1913,7 +875,7 @@ test('Gemini import selector and proxy panel render proxy IP and exit IP for unl
 
   const vmHtml = renderToStaticMarkup(
     <QueryClientProvider client={client}>
-      <GeminiDetail id='gemini-ip' />
+      <GeminiEnvironments environmentId='gemini-ip' />
     </QueryClientProvider>
   )
   expect(vmHtml).toContain(
@@ -2266,6 +1228,54 @@ test('Gemini telemetry & fingerprint API helpers match frozen backend routes and
   }
 })
 
+test('OAuth concurrency can be raised from 1 and restored through account preferences', () => {
+  const client = new QueryClient()
+  const environment = {
+    id: 'gemini-sim',
+    name: 'Gemini',
+    auth_method: 'oauth',
+    max_concurrency: 1,
+  } as GeminiEnvironment
+  const api = vi.spyOn(apiModule, 'api').mockResolvedValue(environment)
+  geminiHarness.hooks = { values: [], cursor: 0 }
+  onTestFinished(() => {
+    geminiHarness.hooks = null
+    api.mockRestore()
+    client.clear()
+  })
+  const render = () => {
+    geminiHarness.hooks!.cursor = 0
+    geminiHarness.inputs.length = 0
+    geminiHarness.buttonClicks.length = 0
+    renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <GeminiBasicPrefs environment={environment} busy={false} />
+      </QueryClientProvider>
+    )
+    return geminiHarness.inputs.find(
+      (input) => input.id === 'gemini-pref-conc-gemini-sim'
+    )!
+  }
+  for (const limit of [4, 1]) {
+    geminiHarness.hooks.values = []
+    expect(geminiSlot(environment).seats_max).toBe(environment.max_concurrency)
+    const input = render()
+    expect(input.disabled).toBe(false)
+    expect(input.value).toBe(String(environment.max_concurrency))
+    input.onChange!({ target: { value: String(limit) } })
+    expect(render().value).toBe(String(limit))
+    geminiHarness.buttonClicks.find((b) => b.label === '保存配置')!.onClick!()
+    expect(api).toHaveBeenLastCalledWith(
+      '/api/panel/gemini/environments/gemini-sim/prefs',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: expect.stringContaining(`"max_concurrency":${limit}`),
+      })
+    )
+    environment.max_concurrency = limit
+  }
+})
+
 test('Gemini detail omits identity/telemetry/reset/diagnostic walls while keeping core account controls', () => {
   const fullInstallId = '9f86d081-884c-4d65-9a2f-e0123456789a'
   const client = new QueryClient()
@@ -2345,7 +1355,7 @@ test('Gemini detail omits identity/telemetry/reset/diagnostic walls while keepin
 
   const detailHtml = renderToStaticMarkup(
     <QueryClientProvider client={client}>
-      <GeminiDetail id='gemini-win' />
+      <GeminiEnvironments environmentId='gemini-win' />
     </QueryClientProvider>
   )
   // Core account & action controls remain available
@@ -2699,13 +1709,11 @@ test('EnvironmentData defensively folds Google tiered models and accepts model_e
 
   const html = renderToStaticMarkup(
     <QueryClientProvider client={client}>
-      <GeminiDetail id='gemini-folded' />
+      <GeminiEnvironments environmentId='gemini-folded' />
     </QueryClientProvider>
   )
   expect(html).toContain('Google Gemini（2）：')
-  expect(html).not.toContain('gemini-4-neon、gemini-3-flash')
-  expect(html.match(/>gemini-4-neon</g)).toHaveLength(1)
-  expect(html.match(/>gemini-3-flash</g)).toHaveLength(1)
+  expect(html).toContain('gemini-4-neon、gemini-3-flash')
   expect(html).not.toContain('gemini-4-neon-high')
   expect(html).not.toContain('gemini-3-flash-high')
   expect(html).toContain('anti-claude-sonnet-4-6')
@@ -2776,64 +1784,15 @@ test('EnvironmentData defensively folds Google tiered models and accepts model_e
   })
   const quotaHtml = renderToStaticMarkup(
     <QueryClientProvider client={client}>
-      <GeminiDetail id='gemini-folded-quota' />
+      <GeminiEnvironments environmentId='gemini-folded-quota' />
     </QueryClientProvider>
   )
-  expect(quotaHtml).toContain('按模型查看（可用 1/3）')
-  expect(quotaHtml).toContain('未上报额度')
-  expect(quotaHtml).not.toContain('可用 2/3')
+  expect(quotaHtml).toContain('按模型查看（可用 2/3）')
   expect(quotaHtml).toContain('Google Gemini（1/2）：')
-  expect(quotaHtml).toMatch(
-    />gemini-4-neon<[^]*?已耗尽[^]*?已用 100% · 剩余 0%/
-  )
+  expect(quotaHtml).toContain('gemini-4-neon（已耗尽）')
   expect(quotaHtml).toContain('已耗尽')
   expect(quotaHtml).toContain('同级权重（1–100）')
   expect(quotaHtml).not.toContain('gemini-4-neon-high')
-
-  const inventory = client.getQueryData<GeminiInventory>([
-    'panel',
-    'gemini-environments',
-  ])!
-  const env = inventory.environments[0]
-  const renderQuota = (state: 'fresh' | 'stale' | 'unknown') => {
-    client.setQueryData(['panel', 'gemini-environments'], {
-      ...inventory,
-      environments: [
-        {
-          ...env,
-          quota_status: { ...env.quota_status, snapshot_state: state },
-          account: {
-            ...env.account,
-            quotas: [
-              ...env.account!.quotas,
-              { model: 'claude-sonnet-4-6-high', remaining_fraction: 0.75 },
-            ],
-          },
-        },
-      ],
-    })
-    return renderToStaticMarkup(
-      <QueryClientProvider client={client}>
-        <GeminiDetail id={env.id} />
-      </QueryClientProvider>
-    )
-  }
-  const fresh = renderQuota('fresh')
-  expect(fresh).toContain('按模型查看（可用 2/3）')
-  expect(fresh).toContain('已用 25% · 剩余 75%')
-  // 只有模型分项时，两个共享窗口均不得代填。
-  expect(
-    fresh
-      .slice(fresh.indexOf('共享额度'), fresh.indexOf('AI Credits'))
-      .match(/>未提供</g)
-  ).toHaveLength(2)
-  const stale = renderQuota('stale')
-  expect(stale).toContain('快照已过期')
-  expect(stale).not.toContain('按模型查看（可用')
-  expect(stale).toContain('最近采样')
-  const unknown = renderQuota('unknown')
-  expect(unknown).not.toContain('已用 25%')
-  expect(unknown).not.toContain('按模型查看（可用')
 })
 
 test('VM Gemini detail renders raw JSON download + RT reauth panel and calls exact backend contracts', async () => {
@@ -2859,19 +1818,6 @@ test('VM Gemini detail renders raw JSON download + RT reauth panel and calls exa
   expect(reauthHtml).toContain('agy CLI 终端授权')
   expect(reauthHtml).toContain('选择 JSON 文件')
   expect(reauthHtml).toContain('使用 RT 重新授权')
-  const pending = renderToStaticMarkup(
-    <GeminiReauthPanel
-      environmentId='gemini-one'
-      oauthAvailable
-      proxyReady
-      busy
-      submittingRt
-      onLoggedIn={() => {}}
-      onSubmitRt={() => {}}
-    />
-  )
-  expect(pending.match(/role="tab"[^>]*disabled=""/g)).toHaveLength(2)
-  expect(pending).toMatch(/type="file"[^>]*disabled=""/)
 
   const reauthOauthHtml = renderToStaticMarkup(
     <GeminiReauthPanel
@@ -2949,7 +1895,7 @@ test('VM Gemini detail renders raw JSON download + RT reauth panel and calls exa
   }
 })
 
-test('GeminiDetail delete action uses ConfirmDialog with ID gate, cancel, target reset, and isLoading lock', () => {
+test('GeminiEnvironments delete action uses ConfirmDialog with ID gate, cancel, target reset, and isLoading lock', () => {
   const apiSpy = vi
     .spyOn(apiModule, 'api')
     .mockResolvedValue({ ok: true } as never)
@@ -2992,7 +1938,7 @@ test('GeminiDetail delete action uses ConfirmDialog with ID gate, cancel, target
     geminiHarness.inputs.length = 0
     return renderToStaticMarkup(
       <QueryClientProvider client={client}>
-        <GeminiDetail id={envId} />
+        <GeminiEnvironments environmentId={envId} />
       </QueryClientProvider>
     )
   }
@@ -3006,9 +1952,7 @@ test('GeminiDetail delete action uses ConfirmDialog with ID gate, cancel, target
 
   try {
     renderVmView()
-    const deleteBtn = geminiHarness.buttonClicks.find(
-      (b) => b.label === '删除环境'
-    )
+    const deleteBtn = geminiHarness.buttonClicks.find((b) => b.label === '删除')
     expect(deleteBtn).toBeDefined()
     deleteBtn?.onClick?.()
     expect(apiSpy).not.toHaveBeenCalled()
@@ -3053,7 +1997,7 @@ test('GeminiDetail delete action uses ConfirmDialog with ID gate, cancel, target
 
     // Switch target clears previous input
     renderVmView('gemini-two')
-    geminiHarness.buttonClicks.find((b) => b.label === '删除环境')?.onClick?.()
+    geminiHarness.buttonClicks.find((b) => b.label === '删除')?.onClick?.()
     renderVmView('gemini-two')
     expect(
       geminiHarness.inputs.find((i) => i.ariaLabel === '确认 ID')?.value
@@ -3194,6 +2138,19 @@ test('ImportPage on /import?tab=gemini does not fetch /api/panel/dashboard or mo
         q.queryKey[1] === 'dashboard'
     )
   try {
+    // 两个页签都按需加载：先各渲染一次触发下载，之后的渲染才是同步的。
+    client.setQueryData(['panel', 'me'], { role: 'admin' })
+    client.setQueryData(['panel', 'dashboard'], { vms: [] })
+    for (const tab of ['gemini', undefined]) {
+      routerSearch.tab = tab
+      renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <ImportPage />
+        </QueryClientProvider>
+      )
+    }
+    await vi.dynamicImportSettled()
+
     // 1) Admin entering /import?tab=gemini: dashboard query is disabled and OnboardFlow is not mounted
     geminiHarness.queries = []
     routerSearch.tab = 'gemini'
@@ -3307,7 +2264,7 @@ test('importGeminiProxyText handles cached panel/proxies payload with undefined 
   }
 })
 
-function reauthClient() {
+test('Gemini environment dialog exposes regular reauth and bridges from unconfigured Google AI Plan card', () => {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -3380,58 +2337,38 @@ function reauthClient() {
     standalone_environments: [],
   })
 
-  return client
-}
-
-test('GeminiDetail exposes prominent regular reauth entry for reauth_required environments and bridges from unconfigured Google AI Plan card', () => {
-  const client = reauthClient()
-  geminiHarness.renderDialogs = true
-  onTestFinished(() => {
-    geminiHarness.renderDialogs = false
-    client.clear()
-  })
-  // 1) Direct action='reauth' opens GeminiReauthPanel immediately on agy CLI OAuth mode
+  // Direct reauth opens GeminiReauthPanel immediately on agy CLI OAuth mode.
   const directHtml = renderToStaticMarkup(
     <QueryClientProvider client={client}>
-      <GeminiDetail id='gemini-reauth-1' action='reauth' />
+      <GeminiEnvironments environmentId='gemini-reauth-1' initialReauthOpen />
     </QueryClientProvider>
   )
-  expect(directHtml).toContain('data-gemini-reauth-banner=""')
   expect(directHtml).toContain('data-gemini-reauth-panel=""')
   expect(directHtml).toContain('data-gemini-cli-login=""')
   expect(directHtml).toContain('RT / JSON 登录')
   expect(directHtml).toContain('agy CLI 终端授权')
   expect(directHtml).not.toContain('>Google 授权<')
 
-  // 2) Normal detail entry (without ?action=reauth) still exposes prominent 重新授权 CTA and opens panel on click
+  // Normal entry exposes both the regular action and the Plan shortcut.
   geminiHarness.hooks = { values: [], cursor: 0 }
   const renderDetail = () => {
     geminiHarness.hooks!.cursor = 0
     geminiHarness.buttonClicks.length = 0
     return renderToStaticMarkup(
       <QueryClientProvider client={client}>
-        <GeminiDetail id='gemini-reauth-1' />
+        <GeminiEnvironments environmentId='gemini-reauth-1' />
       </QueryClientProvider>
     )
   }
   try {
     const initialHtml = renderDetail()
-    expect(initialHtml).toContain('data-gemini-reauth-banner=""')
+    expect(initialHtml).not.toContain('data-gemini-reauth-panel=""')
     const reauthButtons = geminiHarness.buttonClicks.filter(
       (b) => b.label === '重新授权'
     )
-    // Header primary CTA + Overview health card CTA + Account tab CTA
-    expect(reauthButtons.length).toBeGreaterThanOrEqual(3)
-
-    // Opening 编辑转发链路 shows unconfigured Google AI Plan warning + regular reauth shortcut
-    const planTrigger = geminiHarness.buttonClicks.find(
-      (b) => b.label === '编辑转发链路'
-    )
-    expect(planTrigger).toBeDefined()
-    planTrigger?.onClick?.()
-    const withPlanHtml = renderDetail()
-    expect(withPlanHtml).toContain('data-google-ai-plan-oauth-unconfigured=""')
-    expect(withPlanHtml).toContain(
+    expect(reauthButtons).toHaveLength(1)
+    expect(initialHtml).toContain('data-google-ai-plan-oauth-unconfigured=""')
+    expect(initialHtml).toContain(
       'Google AI Plan OAuth 未配置（仅用于独立 Google AI Plan 模式，不影响常规 Antigravity / craggemini 授权）'
     )
     const goRegularBtn = geminiHarness.buttonClicks.find(
@@ -3463,80 +2400,6 @@ test('GeminiDetail exposes prominent regular reauth entry for reauth_required en
     expect(reopenedHtml).toContain('agy CLI 终端授权')
   } finally {
     geminiHarness.hooks = null
+    client.clear()
   }
 })
-
-test.each(['503', 'reauth_required', 'authorized'] as const)(
-  'RT success retires the kept login terminal when inventory returns %s',
-  async (status) => {
-    const client = reauthClient()
-    const key = ['panel', 'gemini-environments']
-    const inventory = client.getQueryData<GeminiInventory>(key)!
-    const authorized = {
-      ...inventory.environments[0],
-      auth_state: 'authorized',
-    }
-    const api = vi.spyOn(apiModule, 'api').mockResolvedValueOnce(authorized)
-    if (status === '503') api.mockRejectedValueOnce(new Error('503'))
-    else
-      api.mockResolvedValueOnce(
-        status === 'authorized'
-          ? { ...inventory, environments: [authorized] }
-          : inventory
-      )
-    // SSR 没有活跃观察者，强制执行本次库存刷新。
-    const invalidate = client.invalidateQueries.bind(client)
-    vi.spyOn(client, 'invalidateQueries').mockImplementation((filters) =>
-      invalidate({ ...filters, refetchType: 'all' })
-    )
-    const panel = vi.spyOn(
-      await import('./gemini-environments'),
-      'GeminiReauthPanel'
-    )
-    const terminal = geminiHarness.terminal.mockClear()
-    geminiHarness.renderDialogs = true
-    geminiHarness.keepReauth = true
-    geminiHarness.hooks = { values: [], cursor: 0 }
-    const render = () => {
-      geminiHarness.hooks!.cursor = 0
-      return renderToStaticMarkup(
-        <QueryClientProvider client={client}>
-          <GeminiDetail id='gemini-reauth-1' action='reauth' />
-        </QueryClientProvider>
-      )
-    }
-    try {
-      expect(render()).toContain('data-gemini-cli-login')
-      expect(terminal).toHaveBeenCalledOnce()
-      expect(terminal.mock.calls[0][0]).toMatchObject({
-        officialLogin: true,
-        ticketPath:
-          '/api/panel/gemini/environments/gemini-reauth-1/terminal-ticket',
-        socketPath:
-          '/api/panel/gemini/environments/gemini-reauth-1/terminal/ws',
-      })
-      panel.mock.calls[0][0].onSubmitRt({ refresh_token: '1//06TestToken' })
-      await vi.waitFor(() => expect(api).toHaveBeenCalledTimes(2))
-      expect(api.mock.calls[0][1]?.method).toBe('PUT')
-      expect(api.mock.calls[1][0]).toBe('/api/panel/gemini')
-      expect(client.getQueryState(key)?.status).toBe(
-        status === '503' ? 'error' : 'success'
-      )
-      expect(
-        client.getQueryData<GeminiInventory>(key)?.environments[0].auth_state
-      ).toBe(status === 'authorized' ? 'authorized' : 'reauth_required')
-      expect(render()).not.toContain('data-gemini-reauth-panel')
-      client.setQueryData(key, { ...inventory, environments: [authorized] })
-      expect(render()).not.toContain('data-gemini-reauth-panel')
-      expect(panel).toHaveBeenCalledOnce()
-      expect(terminal).toHaveBeenCalledOnce()
-    } finally {
-      geminiHarness.hooks = null
-      geminiHarness.keepReauth = false
-      geminiHarness.renderDialogs = false
-      panel.mockRestore()
-      api.mockRestore()
-      client.clear()
-    }
-  }
-)

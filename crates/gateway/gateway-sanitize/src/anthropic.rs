@@ -3535,10 +3535,13 @@ impl AnthropicPreSanitizer {
             .unwrap_or(gateway_ir::CwdOsFamily::Linux);
 
         // CRAG keeps a same-OS caller `pwd` verbatim (#4327) and ignores the deprecated explicit
-        // `virtual_cwd`. A cross-OS `pwd` is still virtualized to the slot OS: CRAG would align it
-        // to its machine profile itself (`alignCallerCwdToMachineProfileJs`), and only a rewrite
-        // done here is recorded in `draft.id_map` and restored on the way back (#4560).
+        // `virtual_cwd`. A worker reporting `caller_paths_verbatim_v1` (vm2api#4806) also keeps a
+        // cross-OS `pwd` verbatim, so it is forwarded unmapped: the slot work root it would be
+        // re-rooted under can be the VM's actual directory. Old/unknown workers still align a
+        // cross-OS `pwd` to their machine profile themselves (`alignCallerCwdToMachineProfileJs`),
+        // so for them it is virtualized here, where `draft.id_map` restores it (#4560 / #4622).
         let is_crag = ctx.channel == TargetChannel::CcNativeCrag;
+        let crag_paths_verbatim = is_crag && ctx.crag_caller_paths_verbatim;
         let use_slot_paths = !is_crag;
         let client_memory_dir = if is_crag {
             detect_client_memory_dir(draft)
@@ -3563,7 +3566,7 @@ impl AnthropicPreSanitizer {
             } else {
                 outbound_cwd = None;
             }
-        } else if !ctx.is_exempt_api_direct() {
+        } else if !ctx.is_exempt_api_direct() && !crag_paths_verbatim {
             if let Some(ref caller_cwd) = detected_cwd {
                 if !is_protected_system_root(caller_cwd) {
                     if let Some(auto_vcwd) = gateway_ir::derive_cross_os_virtual_cwd(
@@ -3585,11 +3588,16 @@ impl AnthropicPreSanitizer {
                 }
             }
         }
-        // CRAG writes its own `# Memory` directory (`system[3]`) from the cwd it receives and the
-        // slot home (`crag#124`), or from the slot `effective_work_root` / KVM guest HOME / bare
-        // home (6.0.33 / 6.0.34, or `crag#124` when `caller_cwd` is absent). Record reverse-only
+        // A `caller_paths_verbatim_v1` worker writes `# Memory` (`system[3]`) as exactly the
+        // forwarded client directory, whatever OS the gateway resolved for the slot, so nothing
+        // needs restoring and no slot path is guessed (vm2api#4806).
+        // Older CRAG writes its own `# Memory` directory from the cwd it receives and the slot
+        // home (`crag#124`), or from the slot `effective_work_root` / KVM guest HOME / bare home
+        // (6.0.33 / 6.0.34, or `crag#124` when `caller_cwd` is absent). Record reverse-only
         // aliases back to the client's memory directory whenever CRAG's path can differ.
-        if let Some(client_mem) = client_memory_dir {
+        if crag_paths_verbatim {
+            draft.outbound_client_memory_dir = client_memory_dir;
+        } else if let Some(client_mem) = client_memory_dir {
             let work_root = ctx.effective_work_root.as_deref();
             let guest_home = ctx.slot_guest_home.as_deref();
             let mut slot_mems: Vec<String> = Vec::with_capacity(8);

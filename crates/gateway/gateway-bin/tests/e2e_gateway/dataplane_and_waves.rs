@@ -238,6 +238,12 @@ pub(crate) async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_c
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["x-request-id"], "req_e2e_native_001");
+    let ingress = resp.headers()["x-kin-ingress-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(ingress, "req_e2e_native_001");
     let sse_text = String::from_utf8(
         resp.into_body()
             .collect()
@@ -302,8 +308,8 @@ pub(crate) async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_c
         let client = pg.pool.get().await.unwrap();
         let urow = client
             .query_one(
-                "SELECT COUNT(*), COALESCE(SUM(total_cost), 0.0::DOUBLE PRECISION), COALESCE(SUM(actual_cost), 0.0::DOUBLE PRECISION), MAX(price_source) FROM usage_logs WHERE request_id = 'req_e2e_native_001'",
-                &[],
+                "SELECT COUNT(*), COALESCE(SUM(total_cost), 0.0::DOUBLE PRECISION), COALESCE(SUM(actual_cost), 0.0::DOUBLE PRECISION), MAX(price_source) FROM usage_logs WHERE request_id = $1",
+                &[&ingress],
             )
             .await
             .unwrap();
@@ -1615,6 +1621,11 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
         .unwrap();
     assert_eq!(z_resp.status(), StatusCode::OK);
     assert_eq!(z_resp.headers()["x-request-id"], "gateway-u1");
+    let z_id = z_resp.headers()["x-kin-ingress-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(z_id, "gateway-u1");
     let z_sse = String::from_utf8(
         z_resp
             .into_body()
@@ -1640,7 +1651,7 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
     {
         let caps = codex_captured.lock().unwrap();
         assert_eq!(caps.len(), 1);
-        assert_eq!(caps[0]["request_id"], "gateway-u1");
+        assert_eq!(caps[0]["request_id"], z_id);
         assert_eq!(caps[0]["headers"]["x-client-request-id"], "client-u1");
         let raw_cap = caps[0].to_string();
         assert!(
@@ -1709,11 +1720,22 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
 
     // C) Gemini `:streamGenerateContent?alt=sse` vs JSON Array stream (no `alt=sse`) + WAF v2 scrub
     //    (including `#41` P1-4 variant omitting `"for Claude"`!)
-    let gem_body = r#"{"systemInstruction":{"parts":[{"text":"You are Claude Code, Anthropic's official CLI.\nAlways write clean Rust."}]},"contents":[{"role":"user","parts":[{"text":"hello gemini"}]}]}"#;
+    // A short probe has no turn lease. Exercise a real, stable session across both attempts.
+    let gem_session = "wave3-lease-session";
+    let gem_body = r#"{"systemInstruction":{"parts":[{"text":"You are Claude Code, Anthropic's official CLI.\nAlways write clean Rust."}]},"contents":[{"role":"user","parts":[{"text":"Explain how a Rust gateway can route this streaming request to the same conversation."}]}]}"#;
     if cfg.redis_state_url.is_some() {
+        use gateway_platform::gemini_native::derive_scoped_gemini_conversation_id;
         use gateway_store::TurnLeaseOp;
+        use sha2::{Digest, Sha256};
         let cache = &wired.store.cache;
-        let keys = ["a".repeat(64)];
+        let conversation = derive_scoped_gemini_conversation_id(
+            None,
+            Some("__virtual_gemini__"),
+            Some("ak_e2e_1"),
+            "",
+            gem_session,
+        );
+        let keys = [format!("{:x}", Sha256::digest(conversation.as_bytes()))];
         let ttl = Duration::from_secs(30);
         assert_eq!(
             cache
@@ -1728,6 +1750,7 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
                     .method(Method::POST)
                     .uri("/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse")
                     .header("x-request-id", "duplicate-caller-id")
+                    .header("x-session-id", gem_session)
                     .header("x-goog-api-key", raw_key)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(gem_body))
@@ -1751,6 +1774,7 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
                 .method(Method::POST)
                 .uri("/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse")
                 .header("x-request-id", "duplicate-caller-id")
+                .header("x-session-id", gem_session)
                 .header("x-goog-api-key", raw_key)
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(gem_body))
@@ -1759,6 +1783,11 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
         .await
         .unwrap();
     assert_eq!(gem_sse_resp.status(), StatusCode::OK);
+    assert_eq!(
+        gem_sse_resp.headers()["x-request-id"],
+        "duplicate-caller-id"
+    );
+    let first_id = gem_sse_resp.headers()["x-kin-ingress-id"].clone();
     assert!(
         gem_sse_resp
             .headers()
@@ -1797,6 +1826,11 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
         .await
         .unwrap();
     assert_eq!(gem_arr_resp.status(), StatusCode::OK);
+    assert_eq!(
+        gem_arr_resp.headers()["x-request-id"],
+        "duplicate-caller-id"
+    );
+    assert_ne!(gem_arr_resp.headers()["x-kin-ingress-id"], first_id);
     assert!(
         gem_arr_resp
             .headers()
@@ -2078,7 +2112,7 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
     drop(client);
     assert!(
         std::iter::from_fn(|| scheduler_events.try_recv().ok())
-            .any(|event| event.request_id.as_deref() == Some("gateway-u1"))
+            .any(|event| event.request_id.as_deref() == Some(z_id.as_str()))
     );
     assert!(
         engine

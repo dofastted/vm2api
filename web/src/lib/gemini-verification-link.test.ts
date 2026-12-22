@@ -1,9 +1,11 @@
 import { createElement } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import type { Vm } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import { GeminiTestPanel } from '@/features/import/gemini-test-panel'
+import { GeminiSlotStatus } from '@/features/vm/vm-rack-blade'
 import { geminiEligibilityNotice } from './gemini-account-status'
 
 const validation_url =
@@ -17,7 +19,7 @@ describe('paid-tier verification link is an action, not an eligibility verdict',
     expect(notice?.label).toContain('不代表当前账号不可用')
   })
 
-  it('does not elevate advisory verification links into caution warnings on test views', () => {
+  it('does not elevate advisory verification links into caution warnings on rack or test views', () => {
     const environment: GeminiEnvironment = {
       id: 'fixture-env',
       name: 'Fixture',
@@ -45,6 +47,15 @@ describe('paid-tier verification link is an action, not an eligibility verdict',
         credits: [],
       },
     }
+    const rackHtml = renderToStaticMarkup(
+      createElement(GeminiSlotStatus, {
+        vm: { id: 'vm-gemini', gemini: environment } as Vm,
+        inline: true,
+      })
+    )
+    expect(rackHtml).not.toContain('var(--status-caution)')
+    expect(rackHtml).toContain('>已发现 1 个模型</span>')
+    expect(rackHtml).not.toContain('>Google 返回了账号核验链接')
     const panelHtml = renderToStaticMarkup(
       createElement(
         QueryClientProvider,

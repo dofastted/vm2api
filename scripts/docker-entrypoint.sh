@@ -69,7 +69,7 @@ fi
 
 # Tier-2 protocol-spec.json overrides Tier-3 embedded claude-code-spec.json.
 # Refresh it monotonically from image-config when absent or <= release claude_version
-# so upgrades (e.g. 2.1.337 -> 2.1.348) are never masked by a stale Tier-2 file,
+# so upgrades (e.g. 2.1.348 -> 2.1.354) are never masked by a stale Tier-2 file,
 # while any strictly newer cloud-pushed spec stays intact.
 sync_crag_protocol_spec() {
   [ "$STANDBY" = 0 ] || return 0

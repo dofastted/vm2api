@@ -45,6 +45,15 @@ export default defineConfig({
               test: /[\\/]node_modules[\\/](?:@radix-ui|radix-ui)[\\/]/,
               priority: 16,
             },
+            // 小控件和它的封装放在一起，分法固定：VM 页用到哪些控件，不影响
+            // 别的页面下载什么。
+            {
+              name: (id) =>
+                `ui-${/(?:checkbox|progress)/.test(id) ? 'check' : id.match(/(label|popover|select|switch|tabs)/)?.[1]}`,
+              test: /[\\/](?:node_modules[\\/]@radix-ui[\\/]react-(?:checkbox|progress|label|popover|select|switch|tabs)[\\/].*|src[\\/]components[\\/]ui[\\/](?:label|popover|switch)\.tsx)$/,
+              includeDependenciesRecursively: false,
+              priority: 17,
+            },
             {
               name: 'vendor-radix',
               test: /[\\/]node_modules[\\/](?:@radix-ui|radix-ui)[\\/]/,
@@ -78,7 +87,53 @@ export default defineConfig({
             },
             {
               name: 'shared-vm-ui',
-              test: /[\\/]src[\\/](?:components[\\/]ui[\\/]progress\.tsx|features[\\/]pools[\\/]pool-badges\.tsx|features[\\/]vm[\\/](?:(?:gemini-slot|vm-action-permissions)\.ts|(?:vm-dialog-actions|vm-confirm-dialog|pending-vm-write)\.tsx))$/,
+              test: /[\\/]src[\\/](?:components[\\/]ui[\\/]progress\.tsx|features[\\/]pools[\\/]pool-badges\.tsx|features[\\/]vm[\\/](?:gemini-slot|openai-degradation-state)\.ts)$/,
+              includeDependenciesRecursively: false,
+              priority: 5,
+            },
+            // VM 列表和日志页首屏都要的几个小文件，合成一次请求。
+            {
+              name: 'list-ui',
+              test: /[\\/](?:src[\\/]hooks[\\/]virtual-layout\.ts|lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:palette|columns-3)\.js)$/,
+              includeDependenciesRecursively: false,
+              priority: 12,
+            },
+            {
+              name: 'credential-lifecycle',
+              test: /[\\/]src[\\/]features[\\/](?:lifecycles[\\/]labels|vm[\\/]credential-lifecycle-panel)\.tsx?$/,
+              includeDependenciesRecursively: false,
+              priority: 5,
+            },
+            // 旧机架由几十个小文件组成。只合并 VM 页独有的模块：列表与单槽页
+            // 共用的一块、列表独用的一块，别的页面不会因此多下载。
+            {
+              name: 'vm-slot-ui',
+              test: /[\\/]src[\\/]features[\\/](?:afo[\\/](?:types|supplier-badge)|vm[\\/](?:clear-restriction|schedulable-switch|vm-recovery-types|usage-meter|vm-rack-model|active-usage-model|active-usage-action|claude-reset-cards|claude-reset-compact|usage-windows|openai-degradation-tooltip|openai-degradation-badge|openai-credits|openai-quota-actions))\.tsx?$/,
+              includeDependenciesRecursively: false,
+              priority: 5,
+            },
+            {
+              name: 'vm-account-meta',
+              test: /[\\/]src[\\/](?:lib[\\/]subscription-expiry|features[\\/]pools[\\/]node-pool-badges|features[\\/]vm[\\/](?:vm-owner|vm-perms))\.tsx?$/,
+              includeDependenciesRecursively: false,
+              priority: 5,
+            },
+            {
+              name: 'gemini-account-status',
+              test: /[\\/]src[\\/]lib[\\/]gemini-(?:account-status|recovery)\.ts$/,
+              includeDependenciesRecursively: false,
+              priority: 5,
+            },
+            {
+              // 单槽页和列表详情弹窗共用的小块。
+              name: 'vm-detail-ui',
+              test: /[\\/]src[\\/]features[\\/]vm[\\/](?:probe-status|detail-cost-by-model|dataplane-contract|openai-plan-badge|scheduling-steps|vm-scheduling|vm-scheduling-model|vm-memory-block|delete-active-hint|use-vm-test-chat|health-status-badges)\.tsx?$/,
+              includeDependenciesRecursively: false,
+              priority: 5,
+            },
+            {
+              name: 'vm-rack-ui',
+              test: /[\\/]src[\\/](?:hooks[\\/]use-bool-flag|lib[\\/]gemini-quota-groups|features[\\/]proxies[\\/]proxy-chip|features[\\/]vm[\\/](?:vm-actions-context|vm-seats|vm-rack-blade|vm-rack-unit|vm-rack|gemini-account-quota-lazy|subscription-expiry-badge|vm-owner-line|vm-account-identity|vm-action-menu))\.tsx?$/,
               includeDependenciesRecursively: false,
               priority: 5,
             },

@@ -453,6 +453,13 @@ impl FailoverRunner {
         self
     }
 
+    /// Share Codex file ownership through state Redis instead of process memory.
+    pub fn with_codex_file_cache(mut self, cache: Arc<gateway_store::GatewayCache>) -> Self {
+        self.codex_files =
+            Arc::new(crate::codex_uds::CodexFileOwnershipRegistry::default().with_cache(cache));
+        self
+    }
+
     pub fn with_gemini_client(mut self, gemini_client: Arc<CragGeminiClient>) -> Self {
         self.gemini_client = gemini_client;
         self

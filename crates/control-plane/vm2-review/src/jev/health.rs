@@ -1,11 +1,14 @@
 //! Per-judge-key health statistics (user-approved 12-10; DIFFERENCES.md D3). Data only: the panel
 //! endpoint comes later. In memory, bounded, reset on restart.
 //!
-//! Targets and retirement keep Node's semantics (jev-intercept.mjs:1280-1311, :1469, :1505-1507):
-//! a target is `url + "\0" + api_key` (`jevKeyId`); a 401/429/529 answer retires a key-bearing
-//! target on the authoritative lane until a config save that touches `api_keys`/`api_key`
-//! re-arms every target still configured (`rearmJevKeys`). There is no automatic recovery.
-//! Network/host errors never retire a key.
+//! Targets and pauses keep Node 2.0.205's semantics (jev-intercept.mjs `pauseJevKey`,
+//! `activePause`, `resumeJevKeys`, `rearmJevKeys`): a target is `url + "\0" + api_key`
+//! (`jevKeyId`); an authoritative-lane 401 pauses a key-bearing target until it is resumed (panel
+//! resume, a passing probe, or re-adding the target in a key edit); 429/529 put it in a
+//! cooldown of 30s / 60s / 120s / 300s by strike count, after which it is tried again. A review
+//! success clears a cooldown. A response that arrives late (it was in flight when the 401 came)
+//! never lifts or shortens a 401 pause. Pauses survive config changes. Network/host errors never
+//! pause a key.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,6 +23,8 @@ pub const WINDOW_SHORT: Duration = Duration::from_secs(15 * 60);
 pub const WINDOW_LONG: Duration = Duration::from_secs(60 * 60);
 /// Attempts kept per target (newest first out). Bounds memory and the percentile window.
 pub const RING_CAPACITY: usize = 4096;
+/// Cooldown after the n-th consecutive 429/529 strike (Node `PAUSE_BACKOFF_MS`).
+pub const PAUSE_BACKOFF_MS: [i64; 4] = [30_000, 60_000, 120_000, 300_000];
 /// "host_error_recent" lasts this long after a network/timeout/non-retiring HTTP error with no
 /// success since.
 pub const HOST_ERROR_RECENT: Duration = Duration::from_secs(5 * 60);
@@ -89,7 +94,7 @@ impl ErrorClass {
         }
     }
 
-    /// Node retires a key on these statuses.
+    /// Node pauses a key on these statuses.
     pub fn retires(&self) -> bool {
         matches!(self, ErrorClass::Http(401 | 429 | 529))
     }
@@ -137,10 +142,29 @@ impl Ring {
     }
 }
 
+/// One paused key (Node `pausedJevKeys` row). `until_ms: None` = until resumed (401).
+#[derive(Clone, Copy, Debug)]
+struct Pause {
+    status: u16,
+    at_ms: i64,
+    until_ms: Option<i64>,
+    strikes: u32,
+}
+
+impl Pause {
+    /// A 401 pause: only a resume, a valid probe or a key change lifts it.
+    fn until_resumed(&self) -> bool {
+        self.until_ms.is_none()
+    }
+
+    fn active(&self, now_ms: i64) -> bool {
+        self.until_ms.is_none_or(|until| now_ms < until)
+    }
+}
+
 #[derive(Default)]
 struct KeyState {
     ring: Ring,
-    retired: Option<(u16, i64)>,
     last_success_ms: Option<i64>,
     last_error: Option<(i64, ErrorClass)>,
 }
@@ -220,6 +244,8 @@ pub fn now_ms() -> i64 {
 pub struct JudgeHealth {
     entries: Mutex<HashMap<String, Arc<Entry>>>,
     order: Mutex<Vec<String>>,
+    /// Paused target ids. Kept across config changes, like Node's process-wide map.
+    pauses: Mutex<HashMap<String, Pause>>,
 }
 
 /// Decrements the in-flight count when an attempt ends (also on cancellation).
@@ -236,12 +262,19 @@ impl JudgeHealth {
         Self::default()
     }
 
-    /// Install the configured targets. Unknown targets get fresh stats; targets no longer
-    /// configured are dropped (bounded memory). `api_keys_changed` mirrors Node's
-    /// `applyJevPatch`: when the save touched `api_keys`/`api_key`, every target still
-    /// configured is re-armed (`rearmJevKeys`).
+    /// Install the configured targets. A key edit re-arms newly added URL/key pairs, including
+    /// previously removed pairs. Unchanged targets keep their pauses and backoff counts.
     pub fn configure(&self, targets: &[JudgeTarget], api_keys_changed: bool) {
         let mut entries = self.entries.lock();
+        if api_keys_changed {
+            let mut pauses = self.pauses.lock();
+            for t in targets {
+                let id = t.id();
+                if !entries.contains_key(&id) {
+                    pauses.remove(&id);
+                }
+            }
+        }
         let mut order = Vec::with_capacity(targets.len());
         let mut next = HashMap::with_capacity(targets.len());
         for t in targets {
@@ -253,9 +286,6 @@ impl JudgeHealth {
                     inflight: AtomicI64::new(0),
                 })
             });
-            if api_keys_changed {
-                entry.state.lock().retired = None;
-            }
             if !next.contains_key(&id) {
                 order.push(id.clone());
             }
@@ -269,40 +299,71 @@ impl JudgeHealth {
         self.entries.lock().get(&target.id()).cloned()
     }
 
-    /// Show `target` as retired (`status`, `at_ms`) after a reconfigure dropped its entry: the JEV
-    /// client keeps Node's retired-id set (which survives config changes) and mirrors it here.
+    /// `pauseJevKey(id, status, now)`: a 401 pauses a key-bearing `target` until resumed; a
+    /// 429/529 starts the next cooldown of [`PAUSE_BACKOFF_MS`], unless the key is already paused
+    /// by a 401. Other statuses are ignored.
     pub fn mark_retired(&self, target: &JudgeTarget, status: u16, at_ms: i64) {
-        if let Some(e) = self.entry(target) {
-            let mut st = e.state.lock();
-            if st.retired.is_none() {
-                st.retired = Some((status, at_ms));
-            }
+        if target.api_key.is_empty() || !ErrorClass::Http(status).retires() {
+            return;
         }
+        let mut pauses = self.pauses.lock();
+        if status != 401 && pauses.get(&target.id()).is_some_and(Pause::until_resumed) {
+            return;
+        }
+        let strikes = pauses.get(&target.id()).map_or(0, |p| p.strikes) + 1;
+        let until_ms = (status != 401).then(|| {
+            let i = (strikes as usize - 1).min(PAUSE_BACKOFF_MS.len() - 1);
+            at_ms + PAUSE_BACKOFF_MS[i]
+        });
+        pauses.insert(
+            target.id(),
+            Pause {
+                status,
+                at_ms,
+                until_ms,
+                strikes,
+            },
+        );
     }
 
-    /// Node's target filter (jev-intercept.mjs:1469): is this target retired?
+    /// `isPaused(id, now)`: the target filter.
+    pub fn is_retired_at(&self, target: &JudgeTarget, now_ms: i64) -> bool {
+        self.active_pause(&target.id(), now_ms).is_some()
+    }
+
     pub fn is_retired(&self, target: &JudgeTarget) -> bool {
-        self.entry(target)
-            .is_some_and(|e| e.state.lock().retired.is_some())
+        self.is_retired_at(target, now_ms())
     }
 
-    /// Clear retirement on a single target (e.g. after a successful probe).
+    /// The status of `target`'s active pause, if any.
+    pub fn retired_status_at(&self, target: &JudgeTarget, now_ms: i64) -> Option<u16> {
+        self.active_pause(&target.id(), now_ms).map(|p| p.status)
+    }
+
+    fn active_pause(&self, id: &str, now_ms: i64) -> Option<Pause> {
+        self.pauses
+            .lock()
+            .get(id)
+            .copied()
+            .filter(|p| p.active(now_ms))
+    }
+
+    /// Clear any pause on a single target, a 401 included (a probe that got valid scores).
     pub fn clear_retired(&self, target: &JudgeTarget) -> bool {
-        if let Some(e) = self.entry(target) {
-            let mut st = e.state.lock();
-            if st.retired.is_some() {
-                st.retired = None;
-                return true;
-            }
-        }
-        false
+        self.pauses.lock().remove(&target.id()).is_some()
     }
 
-    /// Clear retirement on all targets (when `fingerprint` is empty) or those matching
-    /// `fingerprint`, returning deduplicated resumed fingerprints in configuration order.
+    /// `resumeJevKeys`: clear the pause on all configured targets (when `fingerprint` is empty) or
+    /// those matching `fingerprint`, returning deduplicated fingerprints of the ones that were
+    /// paused, in configuration order.
     pub fn resume_by_fingerprint(&self, fingerprint: &str) -> Vec<String> {
+        self.resume_by_fingerprint_at(fingerprint, now_ms())
+    }
+
+    pub fn resume_by_fingerprint_at(&self, fingerprint: &str, now_ms: i64) -> Vec<String> {
         let entries = self.entries.lock();
         let order = self.order.lock();
+        let mut pauses = self.pauses.lock();
         let mut resumed = Vec::new();
         for id in order.iter() {
             let Some(e) = entries.get(id) else { continue };
@@ -310,8 +371,8 @@ impl JudgeHealth {
             if fp.is_empty() || (!fingerprint.is_empty() && fp != fingerprint) {
                 continue;
             }
-            let mut st = e.state.lock();
-            if st.retired.take().is_some() && !resumed.contains(&fp) {
+            let was_paused = pauses.remove(id).is_some_and(|p| p.active(now_ms));
+            if was_paused && !resumed.contains(&fp) {
                 resumed.push(fp);
             }
         }
@@ -329,7 +390,14 @@ impl JudgeHealth {
         self.record_success_at(target, latency, now_ms());
     }
 
+    /// A review success ends a 429/529 cooldown; a 401 pause stays until it is resumed.
     pub fn record_success_at(&self, target: &JudgeTarget, latency: Duration, at_ms: i64) {
+        {
+            let mut pauses = self.pauses.lock();
+            if pauses.get(&target.id()).is_some_and(|p| !p.until_resumed()) {
+                pauses.remove(&target.id());
+            }
+        }
         let Some(e) = self.entry(target) else { return };
         let mut st = e.state.lock();
         st.ring.push(Attempt {
@@ -341,7 +409,7 @@ impl JudgeHealth {
     }
 
     /// Record a failed attempt. `observation_only` follows Node: only authoritative-lane
-    /// 401/429/529 answers on a key-bearing target retire it.
+    /// 401/429/529 answers on a key-bearing target pause it ([`Self::mark_retired`]).
     pub fn record_failure(
         &self,
         target: &JudgeTarget,
@@ -360,6 +428,11 @@ impl JudgeHealth {
         observation_only: bool,
         at_ms: i64,
     ) {
+        if let ErrorClass::Http(status) = class {
+            if !observation_only {
+                self.mark_retired(target, status, at_ms);
+            }
+        }
         let Some(e) = self.entry(target) else { return };
         let mut st = e.state.lock();
         st.ring.push(Attempt {
@@ -368,15 +441,6 @@ impl JudgeHealth {
             ok: false,
         });
         st.last_error = Some((at_ms, class));
-        if let ErrorClass::Http(status) = class {
-            if class.retires()
-                && !target.api_key.is_empty()
-                && !observation_only
-                && st.retired.is_none()
-            {
-                st.retired = Some((status, at_ms));
-            }
-        }
     }
 
     pub fn snapshot(&self) -> Vec<TargetSnapshot> {
@@ -387,17 +451,22 @@ impl JudgeHealth {
     pub fn snapshot_at(&self, now_ms: i64) -> Vec<TargetSnapshot> {
         let entries = self.entries.lock();
         let order = self.order.lock();
+        let pauses = self.pauses.lock();
         order
             .iter()
-            .filter_map(|id| entries.get(id))
-            .map(|e| {
+            .filter_map(|id| {
+                entries
+                    .get(id)
+                    .map(|e| (e, pauses.get(id).filter(|p| p.active(now_ms))))
+            })
+            .map(|(e, pause)| {
                 let st = e.state.lock();
                 let recent_host_error = st.last_error.is_some_and(|(at, class)| {
                     !class.retires()
                         && now_ms - at <= HOST_ERROR_RECENT.as_millis() as i64
                         && st.last_success_ms.is_none_or(|s| s < at)
                 });
-                let state = if st.retired.is_some() {
+                let state = if pause.is_some() {
                     TargetState::Retired
                 } else if recent_host_error {
                     TargetState::HostErrorRecent
@@ -408,8 +477,8 @@ impl JudgeHealth {
                     label: e.target.label(),
                     fingerprint: e.target.fingerprint(),
                     state,
-                    retired_reason: st.retired.map(|(s, _)| s),
-                    retired_at_ms: st.retired.map(|(_, at)| at),
+                    retired_reason: pause.map(|p| p.status),
+                    retired_at_ms: pause.map(|p| p.at_ms),
                     last_success_at_ms: st.last_success_ms,
                     last_error_at_ms: st.last_error.map(|(at, _)| at),
                     last_error_class: st.last_error.map(|(_, c)| c.as_str()),

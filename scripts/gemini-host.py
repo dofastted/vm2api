@@ -12,6 +12,7 @@ from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler
 import ipaddress
 import json
+import mmap
 import os
 from pathlib import Path
 import pty
@@ -3413,6 +3414,71 @@ def env_computer_platform(env_or_profile):
     return None
 
 
+_AGY_BUILD_CACHE = {}
+_AGY_BUILD_CACHE_LOCK = threading.Lock()
+_AGY_BUILD_CL_RE = re.compile(rb"google_src/files/(\d{6,12})/depot")
+
+
+def agy_build(agy_path):
+    """(version, cl) of an installed agy ELF: `agy --version` and the source changelist the
+    binary embeds. Either is None when it cannot be read; cached per file identity."""
+    if agy_path is None:
+        return None, None
+    agy_path = Path(agy_path)
+    try:
+        info = os.stat(agy_path, follow_symlinks=False)
+    except OSError:
+        return None, None
+    stat_key = (
+        str(agy_path),
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_ctime_ns,
+        info.st_mtime_ns,
+    )
+    with _AGY_BUILD_CACHE_LOCK:
+        if stat_key in _AGY_BUILD_CACHE:
+            return _AGY_BUILD_CACHE[stat_key]
+    version = cl = None
+    if os.access(agy_path, os.X_OK):
+        try:
+            with agy_path.open("rb") as fh:
+                is_elf = fh.read(4) == b"\x7fELF"
+            if is_elf:
+                res = subprocess.run(
+                    [str(agy_path), "--version"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    env={"PATH": "/usr/bin:/bin", "AGY_CLI_DISABLE_AUTO_UPDATE": "true"},
+                )
+                if res.returncode == 0:
+                    raw = (res.stdout or "").strip().splitlines()
+                    cand = raw[0].strip() if raw else ""
+                    if re.fullmatch(r"\d+\.\d+\.\d+(?:-[a-zA-Z0-9._-]+)?", cand):
+                        version = cand
+        except (OSError, ValueError, subprocess.SubprocessError):
+            # ValueError covers undecodable --version output: no version, the pair falls back.
+            version = None
+        try:
+            with agy_path.open("rb") as fh:
+                is_elf = fh.read(4) == b"\x7fELF"
+                if is_elf:
+                    with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                        found = {m.group(1) for m in _AGY_BUILD_CL_RE.finditer(data)}
+                    # Only a single, unambiguous changelist identifies the build.
+                    if len(found) == 1:
+                        cl = found.pop().decode("ascii")
+        except (OSError, ValueError):
+            cl = None
+    with _AGY_BUILD_CACHE_LOCK:
+        if len(_AGY_BUILD_CACHE) >= 8:
+            _AGY_BUILD_CACHE.clear()
+        _AGY_BUILD_CACHE[stat_key] = (version, cl)
+    return version, cl
+
+
 def read_account(
     uid,
     proxy_url,
@@ -3428,8 +3494,17 @@ def read_account(
     platform=None,
     model=None,
     project_id=None,
+    stage=None,
 ):
     payload = {"proxy_url": proxy_url, "api_key": api_key, "oauth_token": oauth_token}
+    if method == "oauth":
+        # Profile logins check eligibility as the installed AGY does (its version and cl).
+        version, cl = agy_build(agy_path)
+        if version and cl:
+            payload["agy_cli"] = {"version": version, "cl": cl}
+        if stage == "init":
+            # Only the onboarding init step activates a new login the way AGY does.
+            payload["stage"] = stage
     if isinstance(platform, str) and platform.strip():
         payload["platform"] = platform.strip().lower()
     if isinstance(model, str) and model.strip():
@@ -8553,43 +8628,7 @@ class Host:
         payload = getattr(self, "payload", None)
         if payload is None:
             return None
-        agy_path = payload / "agy"
-        try:
-            info = os.stat(agy_path, follow_symlinks=False)
-        except OSError:
-            return None
-        stat_key = (
-            info.st_dev,
-            info.st_ino,
-            info.st_size,
-            info.st_ctime_ns,
-            info.st_mtime_ns,
-        )
-        cached = getattr(self, "_agy_version_cache", None)
-        if cached is not None and cached[0] == stat_key:
-            return cached[1]
-        version = None
-        if os.access(agy_path, os.X_OK):
-            try:
-                with agy_path.open("rb") as fh:
-                    is_elf = fh.read(4) == b"\x7fELF"
-                if is_elf:
-                    res = subprocess.run(
-                        [str(agy_path), "--version"],
-                        capture_output=True,
-                        text=True,
-                        timeout=5,
-                        env={"PATH": "/usr/bin:/bin", "AGY_CLI_DISABLE_AUTO_UPDATE": "true"},
-                    )
-                    if res.returncode == 0:
-                        raw = (res.stdout or "").strip().splitlines()
-                        cand = raw[0].strip() if raw else ""
-                        if re.fullmatch(r"\d+\.\d+\.\d+(?:-[a-zA-Z0-9._-]+)?", cand):
-                            version = cand
-            except (OSError, subprocess.SubprocessError):
-                version = None
-        self._agy_version_cache = (stat_key, version)
-        return version
+        return agy_build(payload / "agy")[0]
 
     def agy_patch_status(self):
         _, patch_info = self._inspect_installed_agy()
@@ -12018,6 +12057,7 @@ class Host:
             profile=profile_dir,
             timeout=OAUTH_ACCOUNT_READ_TIMEOUT,
             agy_path=self._agy_path(),
+            stage="init",
             **({"platform": platform} if platform else {}),
         )
         if not isinstance(account, dict):

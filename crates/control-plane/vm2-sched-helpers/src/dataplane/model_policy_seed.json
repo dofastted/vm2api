@@ -383,6 +383,44 @@
     "sonnet"
    ]
   },
+  "claude-sonnet-5-6": {
+   "enabled": true,
+   "display_name": "Sonnet 5.6",
+   "family": "sonnet",
+   "sort": 32,
+   "capabilities": {
+    "context_window": 1000000,
+    "supports_1m": true,
+    "thinking_mode": "adaptive_only",
+    "supports_adaptive": true,
+    "requires_adaptive": true,
+    "supports_interleaved": true,
+    "supports_effort": true,
+    "supports_context_management": true
+   },
+   "betas": {
+    "required": [
+     "oauth-2025-04-20",
+     "interleaved-thinking-2025-05-14"
+    ],
+    "drop": [
+     "context-1m-2025-08-07"
+    ],
+    "allow_client": true,
+    "pass_context_1m": true
+   },
+   "params": {
+    "max_tokens_default": 128000,
+    "max_tokens_cap": 128000,
+    "thinking_fallback_budget": 4096,
+    "on_adaptive": "passthrough",
+    "on_enabled": "convert_to_adaptive",
+    "default_effort": "medium"
+   },
+   "aliases": [
+    "claude-sonnet-5.6"
+   ]
+  },
   "claude-opus-5": {
    "enabled": true,
    "display_name": "Opus 5",
@@ -456,6 +494,44 @@
    },
    "aliases": [
     "claude-opus-5.5"
+   ]
+  },
+  "claude-opus-5-6": {
+   "enabled": true,
+   "display_name": "Opus 5.6",
+   "family": "opus",
+   "sort": 37,
+   "capabilities": {
+    "context_window": 1000000,
+    "supports_1m": true,
+    "thinking_mode": "adaptive_only",
+    "supports_adaptive": true,
+    "requires_adaptive": true,
+    "supports_interleaved": true,
+    "supports_effort": true,
+    "supports_context_management": true
+   },
+   "betas": {
+    "required": [
+     "oauth-2025-04-20",
+     "interleaved-thinking-2025-05-14"
+    ],
+    "drop": [
+     "context-1m-2025-08-07"
+    ],
+    "allow_client": true,
+    "pass_context_1m": true
+   },
+   "params": {
+    "max_tokens_default": 128000,
+    "max_tokens_cap": 128000,
+    "thinking_fallback_budget": 4096,
+    "on_adaptive": "passthrough",
+    "on_enabled": "convert_to_adaptive",
+    "default_effort": "medium"
+   },
+   "aliases": [
+    "claude-opus-5.6"
    ]
   },
   "claude-fable-5": {
@@ -655,7 +731,9 @@
   "claude-fable-5.2": "claude-fable-5-2",
   "claude-mythos-5.2": "claude-mythos-5-2",
   "claude-fable-5.1": "claude-fable-5-1",
-  "claude-opus-5.5": "claude-opus-5-5"
+  "claude-opus-5.5": "claude-opus-5-5",
+  "claude-opus-5.6": "claude-opus-5-6",
+  "claude-sonnet-5.6": "claude-sonnet-5-6"
  },
  "catalog_mode": "policy_only"
 }

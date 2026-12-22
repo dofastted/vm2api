@@ -96,6 +96,12 @@ function normalizePool(raw: Record<string, unknown>): SchedulerPool {
     machine_ttl_seconds: Number(
       raw.machine_ttl_seconds ?? POOL_LOCKED_DEFAULTS.machine_ttl_seconds
     ),
+    reject_foreign_session:
+      raw.reject_foreign_session === 'enforce' ||
+      raw.reject_foreign_session === 'observe' ||
+      raw.reject_foreign_session === 'off'
+        ? raw.reject_foreign_session
+        : null,
     session_sticky_enabled:
       raw.session_sticky_enabled !== false && raw.session_sticky_enabled !== 0,
     session_ttl_seconds: Number(

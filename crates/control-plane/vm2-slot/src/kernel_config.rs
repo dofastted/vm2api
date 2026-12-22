@@ -87,8 +87,8 @@ use crate::util::{Clock, random_hex};
 pub const DEFAULT_CACHE_TTL: &str = "1h";
 pub const DEFAULT_PERSONA_PRESET: &str = "official_full";
 pub const OFFICIAL_303_PRESET: &str = "official_303";
-/// `OFFICIAL_PROFILES['2.1.303'].cliVersion` (= bound official Claude Code `2.1.348`).
-pub const OFFICIAL_PROFILE_CLI_VERSION: &str = "2.1.348";
+/// `OFFICIAL_PROFILES['2.1.303'].cliVersion` (= bound official Claude Code `2.1.354`).
+pub const OFFICIAL_PROFILE_CLI_VERSION: &str = "2.1.354";
 /// `OFFICIAL_PROFILES['2.1.296'].cliVersion`.
 pub const LEGACY_PROFILE_CLI_VERSION: &str = "2.1.296";
 pub const DEFAULT_STREAM_IDLE_MS: f64 = 180_000.0;
@@ -875,7 +875,7 @@ pub struct KernelCtx<'a> {
     /// `fs.existsSync('/dev/kvm')` and `isVhostVsockUsable()`.
     pub dev_kvm: bool,
     pub vhost_vsock_usable: bool,
-    /// `CRAG_CLAUDE_VERSION` (`CLAUDE_CODE_SPEC_VERSION || '2.1.348'`).
+    /// `CRAG_CLAUDE_VERSION` (`CLAUDE_CODE_SPEC_VERSION || '2.1.354'`).
     pub crag_claude_version: &'a str,
     pub host: HostShape,
     pub privilege: Privilege,

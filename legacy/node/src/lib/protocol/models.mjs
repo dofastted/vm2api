@@ -216,9 +216,8 @@ export function resolveCatalogModel(raw, ids = cache.ids) {
   if (lower === 'auto') return { ok: true, model: 'auto' }
   if (FAMILY_ALIASES.has(lower)) {
     const fam = FAMILY_ALIASES.get(lower)
-    // Bare `opus` stays on the policy target. Rank would promote claude-opus-5-5;
-    // 2.1.280 uses that id only when the caller names it.
-    if (lower === 'opus') {
+    // A higher point release must not promote a pinned family alias.
+    if (lower === 'opus' || lower === 'sonnet') {
       const pinned = resolvePolicyAliasToCatalog(lower, ids)
       if (pinned) return { ok: true, model: pinned, alias: fam, want1m }
     }

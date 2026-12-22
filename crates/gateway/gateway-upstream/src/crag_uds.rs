@@ -147,6 +147,11 @@ pub struct CragEnvironmentSectionSpec {
     pub locale_value: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Client `# Memory` directory for `caller_paths_verbatim_v1` workers (vm2api#4806), which
+    /// write `# Memory` as exactly this path. Kept regardless of `enabled`: `# Memory` is not part
+    /// of the environment section. Older workers ignore the unknown key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_dir: Option<String>,
 }
 
 fn clean_short_spec_str(val: Option<&str>, max_len: usize) -> Option<String> {
@@ -159,9 +164,14 @@ fn clean_short_spec_str(val: Option<&str>, max_len: usize) -> Option<String> {
 
 impl CragEnvironmentSectionSpec {
     pub fn sanitized(&self) -> Self {
+        let memory_dir = self
+            .memory_dir
+            .as_deref()
+            .and_then(gateway_ir::validate_caller_cwd);
         if !self.enabled {
             return Self {
                 slot_defaults: self.slot_defaults.clone(),
+                memory_dir,
                 ..Self::default()
             };
         }
@@ -186,6 +196,7 @@ impl CragEnvironmentSectionSpec {
                 .cwd
                 .as_deref()
                 .and_then(gateway_ir::validate_caller_cwd),
+            memory_dir,
         }
     }
 }
@@ -1723,6 +1734,36 @@ mod tests {
         }
     }
 
+    /// vm2api#4806: the client `# Memory` dir survives `sanitized()` whether or not the
+    /// environment section is enabled (`# Memory` is not part of it), and an internal path is
+    /// dropped like an internal `cwd`.
+    #[test]
+    fn crag_4806_environment_spec_keeps_valid_memory_dir_regardless_of_enabled() {
+        let mem = concat!(
+            "/",
+            "Users",
+            "/localuser/.claude/projects/-Users-localuser-demo/memory"
+        );
+        for enabled in [true, false] {
+            let spec = CragEnvironmentSectionSpec {
+                enabled,
+                memory_dir: Some(mem.to_owned()),
+                ..Default::default()
+            };
+            assert_eq!(
+                spec.sanitized().memory_dir.as_deref(),
+                Some(mem),
+                "{enabled}"
+            );
+            let internal = CragEnvironmentSectionSpec {
+                enabled,
+                memory_dir: Some("/run/kin/work/.claude/projects/-x/memory".to_owned()),
+                ..Default::default()
+            };
+            assert_eq!(internal.sanitized().memory_dir, None, "{enabled}");
+        }
+    }
+
     #[test]
     fn crag_605_environment_master_switch_stays_independent_of_sub_switches() {
         // Master `enabled: true` with ALL sub-switches `false` MUST stay `enabled: true` (no collapsing).
@@ -1736,6 +1777,7 @@ mod tests {
             timezone_value: Some("Asia/Shanghai".to_owned()),
             locale_value: Some("zh_CN.UTF-8".to_owned()),
             cwd: None,
+            memory_dir: None,
         };
         let sanitized = env_base_only.sanitized();
         assert!(sanitized.enabled);
@@ -1757,6 +1799,7 @@ mod tests {
             timezone_value: Some("UTC".to_owned()),
             locale_value: Some("en_US.UTF-8".to_owned()),
             cwd: None,
+            memory_dir: None,
         };
         let sanitized_off = env_disabled.sanitized();
         assert!(!sanitized_off.enabled);
@@ -1797,6 +1840,7 @@ mod tests {
                     timezone_value: Some("America/New_York".to_owned()),
                     locale_value: Some("fr_FR.UTF-8".to_owned()),
                     cwd: None,
+                    memory_dir: None,
                 },
             },
         );
@@ -2169,6 +2213,7 @@ mod tests {
                     timezone_value: Some("America/New_York".to_owned()),
                     locale_value: None,
                     cwd: None,
+                    memory_dir: None,
                 },
             },
         )

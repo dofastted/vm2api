@@ -93,6 +93,7 @@ const MODEL_SENTENCE_CATALOG: &[(&str, &str, &str)] = &[
     ("claude-sonnet-4-6", "Sonnet 4.6", "August 2025"),
     ("claude-sonnet-5", "Sonnet 5", "January 2026"),
     ("claude-sonnet-5-5", "Sonnet 5.5", "June 2026"),
+    ("claude-sonnet-5-6", "Sonnet 5.6", "October 2026"),
     ("claude-opus-4-0", "Opus 4", "January 2025"),
     ("claude-opus-4-1", "Opus 4.1", "January 2025"),
     ("claude-opus-4-5", "Opus 4.5", "May 2025"),
@@ -101,6 +102,7 @@ const MODEL_SENTENCE_CATALOG: &[(&str, &str, &str)] = &[
     ("claude-opus-4-8", "Opus 4.8", "January 2026"),
     ("claude-opus-5", "Opus 5", "May 2026"),
     ("claude-opus-5-5", "Opus 5.5", "June 2026"),
+    ("claude-opus-5-6", "Opus 5.6", "October 2026"),
     ("claude-fable-5", "Fable 5", "January 2026"),
     ("claude-fable-5-1", "Fable 5.1", "June 2026"),
     ("claude-fable-5-2", "Fable 5.2", "June 2026"),
@@ -345,7 +347,7 @@ const FULL_PROMPT_OPUS: [&str; 5] = [
     "claude-opus-4-6",
     "claude-opus-4-7",
 ];
-const LEAN_5_5_MODELS: [&str; 2] = ["claude-sonnet-5-5", "claude-haiku-5-5"];
+const LEAN_5_5_MODELS: [&str; 3] = ["claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5"];
 
 /// `officialPromptShape(model)` (official-profiles.mjs:145): `full` or `lean`.
 pub fn official_prompt_shape(model: &str) -> &'static str {
@@ -370,8 +372,10 @@ static ENV_TOKEN: Lazy = Lazy::new(|| re(r"^[A-Za-z0-9._+/-]+$", ""));
 static DN_FABLE_52: Lazy = Lazy::new(|| re(r"fable-5[-.]2", "i"));
 static DN_FABLE_51: Lazy = Lazy::new(|| re(r"fable-5[-.]1", "i"));
 static DN_FABLE_5: Lazy = Lazy::new(|| re(r"fable-5", "i"));
+static DN_OPUS_56: Lazy = Lazy::new(|| re(r"opus-5(?:[-.]6)(?=-|$)", "i"));
 static DN_OPUS_55: Lazy = Lazy::new(|| re(r"opus-5(?:[-.]5)(?=-|$)", "i"));
 static DN_OPUS_5: Lazy = Lazy::new(|| re(r"opus-5", "i"));
+static DN_SONNET_56: Lazy = Lazy::new(|| re(r"sonnet-5(?:[-.]6)(?=-|$)", "i"));
 static DN_SONNET_55: Lazy = Lazy::new(|| re(r"sonnet-5-5(?:-|$)", "i"));
 static DN_SONNET_5: Lazy = Lazy::new(|| re(r"sonnet-5", "i"));
 static DN_HAIKU_55: Lazy = Lazy::new(|| re(r"haiku-5(?:-5|\.5)(?=-|$)", "i"));
@@ -379,6 +383,7 @@ static DN_HAIKU_45: Lazy = Lazy::new(|| re(r"haiku-4-5", "i"));
 static DN_OPUS: Lazy = Lazy::new(|| re(r"opus", "i"));
 static DN_SONNET: Lazy = Lazy::new(|| re(r"sonnet", "i"));
 static DN_HAIKU: Lazy = Lazy::new(|| re(r"haiku", "i"));
+static CUTOFF_56: Lazy = Lazy::new(|| re(r"(?:opus-5[-.]6|sonnet-5[-.]6)(?=-|$)", "i"));
 static CUTOFF_55: Lazy = Lazy::new(|| re(r"(?:sonnet-5-5|haiku-5-5)(?:-|$)", "i"));
 
 /// official-cc-system-2.1.241.mjs:97 `sanitizeEnvToken(raw, max)`.
@@ -397,8 +402,10 @@ fn display_name_for_model(model_id: &str) -> String {
         (&DN_FABLE_52, "Fable 5.2"),
         (&DN_FABLE_51, "Fable 5.1"),
         (&DN_FABLE_5, "Fable 5"),
+        (&DN_OPUS_56, "Opus 5.6"),
         (&DN_OPUS_55, "Opus 5.5"),
         (&DN_OPUS_5, "Opus 5"),
+        (&DN_SONNET_56, "Sonnet 5.6"),
         (&DN_SONNET_55, "Sonnet 5.5"),
         (&DN_SONNET_5, "Sonnet 5"),
         (&DN_HAIKU_55, "Haiku 5.5"),
@@ -433,7 +440,9 @@ fn build_overwrite_environment_preview(model_id: &str, timezone: &str) -> String
     } else {
         format!("\n - Timezone: {tz_value}")
     };
-    let cutoff = if test(&CUTOFF_55, &exact) {
+    let cutoff = if test(&CUTOFF_56, &exact) {
+        "October 2026"
+    } else if test(&CUTOFF_55, &exact) {
         "June 2026"
     } else {
         "January 2026"

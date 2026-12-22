@@ -279,11 +279,11 @@ pub(super) fn cc_2_1_337_interactive_cli_full_rebuild_contract_parity() {
     let out_tr_a = CcNativeBuilder.fill(&draft_tr, &ctx).unwrap();
     let out_tr_b = CcNativeBuilder.fill(&draft_tr, &ctx).unwrap();
 
-    // Always `2.1.348 (external, cli)`, stream=true, Plan A 128000 for claude-fable-5-2,
+    // Always `2.1.354 (external, cli)`, stream=true, Plan A 128000 for claude-fable-5-2,
     // `display: "updates"`, 16 interactive betas!
     assert_eq!(
         out_tr_a.headers.get("user-agent").unwrap(),
-        "claude-cli/2.1.348 (external, cli)"
+        "claude-cli/2.1.354 (external, cli)"
     );
     assert!(out_tr_a.payload.stream);
     assert_eq!(out_tr_a.payload.max_tokens, 128_000);
@@ -912,6 +912,33 @@ pub(super) fn cc_native_transport_envelope_propagates_real_caller_cwd_and_never_
             .get("slot_defaults")
             .is_none()
     );
+    // vm2api#4806: no client memory dir is forwarded unless the sanitizer set one (new workers
+    // only), and a set one travels verbatim, independent of `environment.enabled`.
+    assert!(
+        env_with_pwd["crag_prompt_spec"]["sections"]["environment"]
+            .get("memory_dir")
+            .is_none()
+    );
+    let client_mem = "/home/localuser/.claude/projects/-home-localuser-demo-project/memory";
+    let mut with_mem = draft_with_pwd.clone();
+    with_mem.outbound_client_memory_dir = Some(client_mem.to_owned());
+    for sections in [None, Some(CcPromptSectionsConfig::default())] {
+        let out = CcNativeBuilder
+            .fill_with_options(
+                &with_mem,
+                &ctx_kvm,
+                &CcNativeBuildOptions {
+                    prompt_sections: sections,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            out.transport_envelope.as_ref().unwrap()["crag_prompt_spec"]["sections"]["environment"]
+                ["memory_dir"],
+            client_mem
+        );
+    }
 
     // `PWD=` inside stripped `# Environment` is recovered into `caller_cwd` + `sections.environment.cwd`
     // while internal probe paths (`/run/kin/work`) are rejected.

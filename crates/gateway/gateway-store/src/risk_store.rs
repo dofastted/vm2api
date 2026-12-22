@@ -52,6 +52,9 @@ const DEFAULT_SNAPSHOT_REFRESH_INTERVAL_MS: u64 = 15_000;
 /// A single refusal is provisional for the same 30 minutes as a young dynamic rule.
 pub const CHUNK_GUARD_TTL_MS: u64 = 30 * 60_000;
 
+/// How long a refused prompt is remembered unless the error policy sets its own TTL.
+pub const REFUSAL_GUARD_TTL_MS: i64 = 24 * 60 * 60_000;
+
 pub fn chunk_guard_expires_at_ms(occurred_at_ms: u64) -> i64 {
     occurred_at_ms
         .saturating_add(CHUNK_GUARD_TTL_MS)
@@ -758,6 +761,7 @@ impl RiskDataStore for RiskSnapshotStore {
         principal: &RiskPrincipal,
     ) -> Result<Option<BanRecord>, StoreError> {
         if !self.bans_warm.load(Ordering::Acquire) {
+            tracing::debug!(target: "gateway_risk::ban_reload", "refreshing cold ban index");
             let _ = self.refresh_all().await;
         }
         let now_ms = current_time_ms();
@@ -1570,8 +1574,7 @@ impl RiskDataStore for RiskSnapshotStore {
                     error_message = COALESCE(EXCLUDED.error_message, refusal_guards.error_message),
                     preview = COALESCE(EXCLUDED.preview, refusal_guards.preview),
                     chunk_signatures = COALESCE(EXCLUDED.chunk_signatures, refusal_guards.chunk_signatures),
-                    expires_at = CASE WHEN refusal_guards.expires_at IS NOT NULL
-                        THEN GREATEST(refusal_guards.expires_at, EXCLUDED.expires_at) END",
+                    expires_at = GREATEST(refusal_guards.expires_at, EXCLUDED.expires_at)",
                 &[&fp, &model_owned, &now_iso, &req_id, &err, &prev, &chunks, &deadline],
             )
             .await

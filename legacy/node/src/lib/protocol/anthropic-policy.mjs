@@ -97,7 +97,7 @@ function signedThinkingModel(model = '') {
     .split('/')
     .filter(Boolean)
     .pop()
-  return /^claude-sonnet-5(?:-5|\.5)(?=-|$)/i.test(bare || '')
+  return /^claude-(?:sonnet-5[-.][56]|opus-5[-.]6)(?=-|$)/i.test(bare || '')
 }
 
 /** 5.5 accepts any non-dummy signature. Length is not a checksum. */
@@ -404,6 +404,7 @@ export const FAST_MODE_BETA = 'fast-mode-2026-02-01'
 export function modelSupportsFastMode(model = '') {
   const m = String(model || '').toLowerCase()
   if (!m.includes('opus')) return false
+  if (/opus-5[-.]6(?![0-9])/.test(m)) return false
   return /opus-5(?![0-9])/.test(m) || /opus-4[-.]8(?![0-9])/.test(m)
 }
 

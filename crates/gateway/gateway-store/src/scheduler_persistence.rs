@@ -1988,6 +1988,7 @@ impl SchedulerPersistenceStore {
                 session_ttl_seconds: raw_s_ttl.clamp(60, 604_800) as u64,
                 session_busy_wait_ms: raw_busy_wait.clamp(0, 30_000) as u64,
                 session_overflow_policy: parse_session_overflow_policy(&raw_overflow),
+                reject_foreign_session: r.get::<_, Option<String>>(31).map(CompactString::from),
                 unbound_idle_first_window_seconds,
                 system_prompt_mode: parse_system_prompt_mode(&raw_prompt_mode, provider_scope),
                 system_prompt_preset: CompactString::from(if raw_prompt_preset.is_empty() {
@@ -2044,6 +2045,7 @@ impl SchedulerPersistenceStore {
                 sort_order: 10_000,
                 intra_tier_strategy: settings.intra_tier_strategy,
                 session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
+                reject_foreign_session: None,
                 unbound_idle_first_window_seconds: settings.unbound_idle_first_window_seconds,
                 system_prompt_mode: settings.system_prompt_mode,
                 machine_sticky_enabled: settings.provider_scope != ProviderScope::Google,
@@ -2169,7 +2171,8 @@ async fn query_scheduler_pool_rows(
                         session_sticky_enabled, session_ttl_seconds, session_busy_wait_ms,
                         session_overflow_policy, system_prompt_mode, system_prompt_preset,
                         system_prompt_text, client_system_policy, jev_profile,
-                        {caps_col}, {models_col}, {mask_col}, {idle_col}
+                        {caps_col}, {models_col}, {mask_col}, {idle_col},
+                        to_jsonb(scheduler_pools)->>'reject_foreign_session'
                  FROM scheduler_pools
                  ORDER BY sort_order ASC, id ASC"
             );

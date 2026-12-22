@@ -240,8 +240,12 @@ fn guard_from_row(r: &Row) -> (GuardRecord, Option<Vec<u32>>) {
     (rec, sig)
 }
 
+/// End of a stored guard. Rows older gateways wrote without one get the default TTL.
 fn guard_expiry(rec: &GuardRecord) -> Option<i64> {
-    rec.expires_at.as_deref().and_then(parse_date_ms)
+    rec.expires_at
+        .as_deref()
+        .and_then(parse_date_ms)
+        .or_else(|| Some(parse_date_ms(&rec.first_seen_at)? + gateway_store::REFUSAL_GUARD_TTL_MS))
 }
 
 fn expired(exp: Option<i64>, now: i64) -> bool {
@@ -703,6 +707,16 @@ impl RiskIndex {
     }
 
     // ------------------------------------------------------------------ refusal fingerprints
+
+    // A read under the same lock as reload and incremental changes. Do not
+    // memoize an empty index across requests or scan expiration times here.
+    pub(crate) fn has_guard_records(&self) -> bool {
+        !self.guards.read().by_fp.is_empty()
+    }
+
+    pub(crate) fn has_guard_signatures(&self) -> bool {
+        !self.guards.read().signatures.is_empty()
+    }
 
     /// `RefusalGuardsRepo.get(fp)`.
     pub fn guard_get(&self, fingerprint: &str, now_ms: i64) -> GuardLookup {

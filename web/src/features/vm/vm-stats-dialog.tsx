@@ -36,41 +36,40 @@ import {
 import { fmtResetClock, resetCountdown } from '@/lib/fable-status'
 import { fmtMs, fmtNum, fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
-import { isCodexVm } from '@/lib/vm-kind'
+import { slotCodeOf, slotDisplayTitle, slotRawEmail } from '@/lib/vm-kind'
 import { accountStatus, vmRunning } from '@/lib/vm-status'
 import {
   fmtHitPct,
   fmtWindowSpan,
-  usageAccountForVm,
   vmTodayStats,
   vmWeekOutcome,
   vmWindowCosts,
 } from '@/lib/vm-usage'
 import { useNow } from '@/hooks/use-now'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
 import { Skeleton } from '@/components/ui/skeleton'
+import { SlotIdentity } from '@/components/platform-chip'
 import { StatusMark } from '@/components/status-mark'
 import { CredentialLifecyclePanel } from '@/features/vm/credential-lifecycle-panel'
 import { VmCostByModel } from '@/features/vm/detail-cost-by-model'
-import { OpenaiWindowStats, periodOf } from '@/features/vm/detail-overview-tab'
-import { VmLifetimeMetric } from '@/features/vm/detail-section-primitives'
-import { vmTodayCounts } from '@/features/vm/detail-today'
+import { vmStatsDetailQueryOptions } from '@/features/vm/queries'
 import { riskFg, UsageMeter } from '@/features/vm/usage-meter'
 import {
   ClaudeQuotaObservations,
   VmQuotaActions,
 } from '@/features/vm/usage-windows'
+import { codexWindowMode, vmWindows } from '@/features/vm/vm-rack-model'
 import {
-  geminiSharedWindows,
-  geminiSampleTime,
-  geminiSnapshotStale,
-  fmtClock,
-  vmStatsDetailQueryOptions,
   projectionView,
   summarizeUsageStats,
   type StatsDayPoint,
 } from '@/features/vm/vm-stats-model'
-import { codexWindowMode, vmWindows } from '@/features/vm/vm-windows'
-import { VmDialog } from './vm-dialog'
 
 /** tokens 量级大，K / M / B 缩写比千分位好读。 */
 export function fmtTokens(n: number): string {
@@ -251,13 +250,7 @@ function TrendTip({
 }
 
 /** 双轴趋势：面积是费用（左轴），折线是请求数（右轴）。 */
-export function TrendChart({
-  points,
-  requestsOnly = false,
-}: {
-  points: StatsDayPoint[]
-  requestsOnly?: boolean
-}) {
+export function TrendChart({ points }: { points: StatsDayPoint[] }) {
   return (
     <div className='h-60'>
       <ResponsiveContainer width='100%' height='100%'>
@@ -266,13 +259,7 @@ export function TrendChart({
           margin={{ top: 6, right: 4, bottom: 0, left: 0 }}
         >
           <defs>
-            <linearGradient
-              id={requestsOnly ? 'vm-stats-week' : 'vm-stats-cost'}
-              x1='0'
-              y1='0'
-              x2='0'
-              y2='1'
-            >
+            <linearGradient id='vm-stats-cost' x1='0' y1='0' x2='0' y2='1'>
               <stop offset='0%' stopColor='var(--chart-2)' stopOpacity={0.35} />
               <stop offset='100%' stopColor='var(--chart-2)' stopOpacity={0} />
             </linearGradient>
@@ -291,7 +278,6 @@ export function TrendChart({
             tick={{ fontSize: 10.5, fill: 'var(--muted-foreground)' }}
           />
           <YAxis
-            hide={requestsOnly}
             yAxisId='cost'
             tickLine={false}
             axisLine={false}
@@ -315,7 +301,6 @@ export function TrendChart({
             isAnimationActive={false}
           />
           <Area
-            hide={requestsOnly}
             yAxisId='cost'
             type='linear'
             dataKey='total_cost'
@@ -339,15 +324,13 @@ export function TrendChart({
         </ComposedChart>
       </ResponsiveContainer>
       <div className='-mt-1 flex justify-center gap-4 text-[11px] text-muted-foreground'>
-        {!requestsOnly && (
-          <span className='inline-flex items-center gap-1.5'>
-            <span
-              className='size-2 rounded-full'
-              style={{ background: 'var(--chart-2)' }}
-            />
-            费用 (USD)
-          </span>
-        )}
+        <span className='inline-flex items-center gap-1.5'>
+          <span
+            className='size-2 rounded-full'
+            style={{ background: 'var(--chart-2)' }}
+          />
+          费用 (USD)
+        </span>
         <span className='inline-flex items-center gap-1.5'>
           <span
             className='size-2 rounded-full'
@@ -497,7 +480,7 @@ type WindowCell = {
   pct: number | null
   /** 起止或重置时刻。 */
   when: string
-  cost: number | null
+  cost: number
   requests: number | null
   tokens: number | null
 }
@@ -512,7 +495,7 @@ const periodTokens = (p: VmBillingPeriod) =>
 function WindowLine({ cell }: { cell: WindowCell }) {
   const { pct } = cell
   const nums = [
-    cell.cost == null ? '—' : fmtUsd(cell.cost, 2),
+    fmtUsd(cell.cost, 2),
     cell.requests == null ? null : `${fmtNum(cell.requests)} req`,
     cell.tokens == null ? null : `${fmtTokens(cell.tokens)} tok`,
   ].filter(Boolean)
@@ -596,36 +579,23 @@ function closedCell(label: string, w: VmClosedWindow | null | undefined) {
 /** 上个窗口靠后端在窗口翻转时归档，翻转前没有记录。 */
 function QuotaWindows({
   vm,
-  stale,
   accounts,
   billing,
   loading,
 }: {
   vm: Vm
-  stale: boolean
   accounts?: UsageAccountRow[]
   billing: VmDetailPayload['billing']
   loading: boolean
 }) {
   const now = useNow()
   const hasToken = Boolean(vm.has_token)
-  const account = vm.gemini && usageAccountForVm(vm, accounts)
-  const fallback = vm.gemini
-    ? {
-        h5: account?.window_5h_cost ?? vm.window_5h_cost ?? null,
-        d7: account?.window_7d_cost ?? vm.window_7d_cost ?? null,
-      }
-    : vmWindowCosts(vm, accounts)
-  const windows = vm.gemini
-    ? geminiSharedWindows(vm.gemini, now, stale)
-    : vmWindows(vm, now)
-  const sampled =
-    vm.gemini && windows.length ? geminiSampleTime(vm.gemini) : null
+  const fallback = vmWindowCosts(vm, accounts)
   const live: Record<string, VmBillingPeriod | null | undefined> = {
     '5h': billing?.window_5h,
     '7d': billing?.window_7d,
   }
-  const current: WindowCell[] = windows.map((w) => {
+  const current: WindowCell[] = vmWindows(vm, now).map((w) => {
     const period = live[w.key]
     const clock = hasToken ? fmtResetClock(w.reset) : null
     const left = hasToken ? resetCountdown(w.reset, now) : null
@@ -699,11 +669,6 @@ function QuotaWindows({
         title='当前窗口'
         meta='官方价'
       >
-        {sampled != null ? (
-          <p className='text-xs text-muted-foreground'>
-            最近采样 {fmtClock(sampled)}
-          </p>
-        ) : null}
         {current.length ? (
           current.map((cell) => <WindowLine key={cell.key} cell={cell} />)
         ) : (
@@ -745,7 +710,7 @@ function QuotaWindows({
                 <div className='flex justify-between gap-3'>
                   <dt className='text-muted-foreground'>本窗口已花</dt>
                   <dd className='font-mono tabular-nums'>
-                    {spent5 == null ? '—' : fmtUsd(spent5, 2)}
+                    {fmtUsd(spent5, 2)}
                   </dd>
                 </div>
                 <div className='flex justify-between gap-3'>
@@ -766,14 +731,12 @@ function QuotaWindows({
   )
 }
 
-export function StatsBody({
+function StatsBody({
   vm: slot,
   accounts,
-  stale = Boolean(slot.gemini && geminiSnapshotStale(slot.gemini)),
 }: {
   vm: Vm
   accounts?: UsageAccountRow[]
-  stale?: boolean
 }) {
   const detail = useQuery(
     vmStatsDetailQueryOptions(slot.id, Boolean(slot.gemini))
@@ -782,84 +745,8 @@ export function StatsBody({
   const billing = detail.data?.billing
   const usage = billing?.usage_stats ?? null
   const view = summarizeUsageStats(usage)
-  const todayCounts = vmTodayCounts(vm, billing)
-  const todayPeriod = periodOf(billing, 'today')
-  const today = vmTodayStats(
-    vm.gemini
-      ? vm
-      : {
-          ...vm,
-          today_requests: todayCounts.requests,
-          today_input_tokens: todayCounts.input,
-          today_output_tokens: todayCounts.output,
-          today_cache_read_tokens:
-            vm.today_cache_read_tokens ?? todayPeriod?.read,
-          today_cache_creation_tokens:
-            vm.today_cache_creation_tokens ?? todayPeriod?.write,
-          today_cost: vm.today_cost ?? todayPeriod?.cost,
-        },
-    accounts
-  )
-  const lifecycle = detail.data?.credential_lifecycle ?? vm.credential_lifecycle
+  const today = vmTodayStats(vm, accounts)
   const week = vmWeekOutcome(vm, accounts)
-  const period = billing?.today as Partial<VmBillingPeriod> | undefined
-  const source = usageAccountForVm(vm, accounts) ?? vm
-  const cost = source.today_cost ?? period?.total_cost
-  const req = source.today_requests ?? period?.requests
-  const input = source.today_input_tokens ?? period?.input_tokens
-  const read = source.today_cache_read_tokens ?? period?.cache_read_tokens
-  const write =
-    source.today_cache_creation_tokens ?? period?.cache_creation_tokens
-  const total =
-    typeof source.today_tokens === 'number' ? source.today_tokens : null
-  const output =
-    source.today_output_tokens ??
-    period?.output_tokens ??
-    (total != null && input != null && read != null && write != null
-      ? Math.max(0, total - input - read - write)
-      : null)
-  const tokens =
-    total ??
-    (input != null && output != null && read != null && write != null
-      ? input + output + read + write
-      : null)
-  const count = (value: number | null | undefined) =>
-    value == null ? '未提供' : fmtNum(value)
-  const todayCard = (
-    <InfoCard
-      tone='bg-cyan-500/15 text-cyan-600 dark:text-cyan-400'
-      icon={<Clock />}
-      title='今日概览'
-      rows={[
-        {
-          label: '费用',
-          value: cost == null ? '未提供' : fmtUsd(today.today, 2),
-        },
-        { label: '请求', value: count(req) },
-        {
-          label: 'Tokens',
-          value: tokens == null ? '未提供' : fmtTokens(tokens),
-        },
-        ...(!vm.gemini
-          ? [
-              {
-                label: '入 / 出',
-                value: `${count(input)} / ${count(output)}`,
-              },
-              {
-                label: '缓存 读 / 写',
-                value: `${count(read)} / ${count(write)}`,
-              },
-            ]
-          : []),
-        {
-          label: '缓存命中',
-          value:
-            read == null || input == null ? '未提供' : fmtHitPct(today.hit),
-        },
-      ]}
-    />
-  )
 
   return (
     <div className='space-y-3 pb-1'>
@@ -870,9 +757,20 @@ export function StatsBody({
           </span>
           <div className='min-w-0'>
             <div className='flex min-w-0 items-center gap-1.5'>
-              <span className='text-xs text-muted-foreground'>
-                近 {usage?.days ?? 30} 天用量 · 官方价
-              </span>
+              {slotCodeOf(vm) ? (
+                <span className='shrink-0 rounded border border-border/70 bg-background/70 px-1.5 py-0.5 font-mono text-[11px] leading-none font-medium text-muted-foreground tabular-nums'>
+                  {slotCodeOf(vm)}
+                </span>
+              ) : null}
+              <div
+                className='truncate font-semibold'
+                title={slotRawEmail(vm) || undefined}
+              >
+                {slotDisplayTitle(vm)}
+              </div>
+            </div>
+            <div className='text-xs text-muted-foreground'>
+              近 {usage?.days ?? 30} 天用量 · 官方价
             </div>
           </div>
         </div>
@@ -890,164 +788,147 @@ export function StatsBody({
         </div>
       </div>
 
-      {(
-        vm.gemini
-          ? view
-          : todayPeriod ||
-            vm.today_requests != null ||
-            vm.today_input_tokens != null ||
-            vm.today_cost != null
-      ) ? (
-        todayCard
-      ) : (
-        <p className='text-muted-foreground'>今日用量未提供</p>
-      )}
-      {view && (
-        <ChartCard title='请求趋势' meta='最近 7 个上海自然日'>
-          <TrendChart points={view.points.slice(-7)} requestsOnly />
-        </ChartCard>
-      )}
-      {detail.isError && <p role='alert'>VM 统计加载失败</p>}
-      {!detail.isLoading && !detail.isError && !view && <p>暂无统计数据</p>}
-      <details className='space-y-3' open={vm.gemini ? true : undefined}>
-        <summary className='cursor-pointer py-2 font-medium'>
-          额度窗口、凭据历史与近 {usage?.days ?? 30} 天统计明细
-        </summary>
-        <QuotaWindows
-          vm={vm}
-          stale={stale}
-          accounts={accounts}
-          billing={billing}
-          loading={detail.isLoading}
-        />
+      <QuotaWindows
+        vm={vm}
+        accounts={accounts}
+        billing={billing}
+        loading={detail.isLoading}
+      />
 
-        <CredentialLifecyclePanel
-          lifecycle={lifecycle}
-          aggregate={
-            detail.data?.credential_aggregate ?? vm.credential_aggregate
-          }
-          history={detail.data?.credential_history ?? vm.credential_history}
-        />
+      <CredentialLifecyclePanel
+        lifecycle={detail.data?.credential_lifecycle ?? vm.credential_lifecycle}
+        aggregate={detail.data?.credential_aggregate ?? vm.credential_aggregate}
+        history={detail.data?.credential_history ?? vm.credential_history}
+      />
 
-        {vm.gemini ? null : isCodexVm(vm) ? (
-          <OpenaiWindowStats vm={vm} lifecycle={lifecycle} billing={billing} />
-        ) : (
-          <VmLifetimeMetric
-            vm={vm}
-            lifecycle={lifecycle}
-            accounts={accounts}
-            label='全生命周期'
-            className='rounded-xl border bg-card p-3'
-          />
-        )}
-
-        {detail.isLoading ? (
-          <div className='space-y-3'>
-            <div className='grid grid-cols-2 gap-3 lg:grid-cols-4'>
-              {[0, 1, 2, 3].map((i) => (
-                <Skeleton key={i} className='h-24 rounded-xl' />
-              ))}
-            </div>
-            <Skeleton className='h-64 rounded-xl' />
+      {detail.isLoading ? (
+        <div className='space-y-3'>
+          <div className='grid grid-cols-2 gap-3 lg:grid-cols-4'>
+            {[0, 1, 2, 3].map((i) => (
+              <Skeleton key={i} className='h-24 rounded-xl' />
+            ))}
           </div>
-        ) : !view ? null : (
-          <>
-            <div className='grid grid-cols-2 gap-3 lg:grid-cols-4'>
-              <MetricCard
-                accent='emerald'
-                icon={<Coins />}
-                label={`${view.summary.days} 天费用`}
-                value={fmtUsd(view.summary.cost, 2)}
-                hint={`${view.summary.activeDays} / ${view.summary.days} 天有请求`}
-              />
-              <MetricCard
-                accent='blue'
-                icon={<Zap />}
-                label={`${view.summary.days} 天请求`}
-                value={fmtNum(view.summary.requests)}
-                hint={
-                  view.summary.requests === 0
-                    ? '窗口内无请求'
-                    : view.summary.errors > 0
-                      ? `含 ${fmtNum(view.summary.errors)} 次失败`
-                      : '全部成功'
-                }
-              />
-              <MetricCard
-                accent='amber'
-                icon={<Calculator />}
-                label='日均费用'
-                value={fmtUsd(view.summary.avgDailyCost, 2)}
-                hint={`按 ${view.summary.activeDays} 个活跃天`}
-              />
-              <MetricCard
-                accent='purple'
-                icon={<TrendingUp />}
-                label='日均请求'
-                value={fmtNum(Math.round(view.summary.avgDailyRequests))}
-                hint='活跃天平均'
-              />
-            </div>
+          <Skeleton className='h-64 rounded-xl' />
+        </div>
+      ) : detail.isError && !view ? (
+        <div className='grid h-40 place-items-center rounded-xl border text-sm text-destructive'>
+          VM 统计加载失败
+        </div>
+      ) : !view ? (
+        <div className='grid h-40 place-items-center rounded-xl border text-sm text-muted-foreground'>
+          暂无统计数据
+        </div>
+      ) : (
+        <>
+          <div className='grid grid-cols-2 gap-3 lg:grid-cols-4'>
+            <MetricCard
+              accent='emerald'
+              icon={<Coins />}
+              label={`${view.summary.days} 天费用`}
+              value={fmtUsd(view.summary.cost, 2)}
+              hint={`${view.summary.activeDays} / ${view.summary.days} 天有请求`}
+            />
+            <MetricCard
+              accent='blue'
+              icon={<Zap />}
+              label={`${view.summary.days} 天请求`}
+              value={fmtNum(view.summary.requests)}
+              hint={
+                view.summary.requests === 0
+                  ? '窗口内无请求'
+                  : view.summary.errors > 0
+                    ? `含 ${fmtNum(view.summary.errors)} 次失败`
+                    : '全部成功'
+              }
+            />
+            <MetricCard
+              accent='amber'
+              icon={<Calculator />}
+              label='日均费用'
+              value={fmtUsd(view.summary.avgDailyCost, 2)}
+              hint={`按 ${view.summary.activeDays} 个活跃天`}
+            />
+            <MetricCard
+              accent='purple'
+              icon={<TrendingUp />}
+              label='日均请求'
+              value={fmtNum(Math.round(view.summary.avgDailyRequests))}
+              hint='活跃天平均'
+            />
+          </div>
 
-            <div className='grid gap-3 sm:grid-cols-2'>
-              <InfoCard
-                tone='bg-rose-500/15 text-rose-600 dark:text-rose-400'
-                icon={<Gauge />}
-                title='性能'
-                rows={[
-                  {
-                    label: '平均响应',
-                    value:
-                      view.summary.avgMs == null
-                        ? '—'
-                        : fmtMs(view.summary.avgMs),
-                  },
-                  {
-                    label: '活跃天数',
-                    value: `${view.summary.activeDays} / ${view.summary.days}`,
-                  },
-                ]}
-              />
-              <InfoCard
-                tone='bg-lime-500/15 text-lime-600 dark:text-lime-400'
-                icon={<ClipboardList />}
-                title='7 天额度窗口请求'
-                rows={[
-                  {
-                    label: '成功',
-                    value: week.known ? fmtNum(week.success) : '—',
-                    strong: 'text-[color:var(--status-ok)]',
-                  },
-                  {
-                    label: '失败',
-                    value: week.known ? fmtNum(week.fail) : '—',
-                    strong: 'text-[color:var(--status-bad)]',
-                  },
-                ]}
-              />
-            </div>
+          <div className='grid gap-3 lg:grid-cols-3'>
+            <InfoCard
+              tone='bg-cyan-500/15 text-cyan-600 dark:text-cyan-400'
+              icon={<Clock />}
+              title='今日概览'
+              rows={[
+                { label: '费用', value: fmtUsd(today.today, 2) },
+                { label: '请求', value: fmtNum(today.req) },
+                { label: 'Tokens', value: fmtTokens(today.tok) },
+                {
+                  label: '缓存命中',
+                  value: fmtHitPct(today.hit),
+                },
+              ]}
+            />
+            <InfoCard
+              tone='bg-rose-500/15 text-rose-600 dark:text-rose-400'
+              icon={<Gauge />}
+              title='性能'
+              rows={[
+                {
+                  label: '平均响应',
+                  value:
+                    view.summary.avgMs == null
+                      ? '—'
+                      : fmtMs(view.summary.avgMs),
+                },
+                {
+                  label: '活跃天数',
+                  value: `${view.summary.activeDays} / ${view.summary.days}`,
+                },
+              ]}
+            />
+            <InfoCard
+              tone='bg-lime-500/15 text-lime-600 dark:text-lime-400'
+              icon={<ClipboardList />}
+              title='7 天额度窗口请求'
+              rows={[
+                {
+                  label: '成功',
+                  value: week.known ? fmtNum(week.success) : '—',
+                  strong: 'text-[color:var(--status-ok)]',
+                },
+                {
+                  label: '失败',
+                  value: week.known ? fmtNum(week.fail) : '—',
+                  strong: 'text-[color:var(--status-bad)]',
+                },
+              ]}
+            />
+          </div>
 
-            <ChartCard
-              title='用量趋势'
-              meta={`近 ${view.summary.days} 天 · 按上海自然日`}
-            >
-              <TrendChart points={view.points} />
-            </ChartCard>
+          <ChartCard
+            title='用量趋势'
+            meta={`近 ${view.summary.days} 天 · 按上海自然日`}
+          >
+            <TrendChart points={view.points} />
+          </ChartCard>
 
-            <ChartCard title='模型分布' meta='按请求数 · 上游模型'>
-              <DistributionChart
-                rows={usage?.models ?? []}
-                empty='近期没有请求'
-              />
-            </ChartCard>
+          <ChartCard title='模型分布' meta='按请求数 · 上游模型'>
+            <DistributionChart
+              rows={usage?.models ?? []}
+              empty='近期没有请求'
+            />
+          </ChartCard>
 
-            <ChartCard title='入站端点分布' meta='按请求路径'>
-              <EndpointBars rows={usage?.endpoints ?? []} />
-            </ChartCard>
-          </>
-        )}
-        <VmCostByModel rows={billing?.by_model} compact />
-      </details>
+          <ChartCard title='入站端点分布' meta='按请求路径'>
+            <EndpointBars rows={usage?.endpoints ?? []} />
+          </ChartCard>
+        </>
+      )}
+      <VmCostByModel rows={billing?.by_model} compact />
     </div>
   )
 }
@@ -1062,16 +943,22 @@ export function VmStatsDialog({
   accounts?: UsageAccountRow[]
   onOpenChange: (open: boolean) => void
 }) {
-  if (!vm) return null
   return (
-    <VmDialog
-      vm={vm}
-      open
-      expanded
-      title='查看统计'
-      onOpenChange={onOpenChange}
-    >
-      <StatsBody key={vm.id} vm={vm} accounts={accounts} />
-    </VmDialog>
+    <Dialog open={vm != null} onOpenChange={onOpenChange}>
+      <DialogContent className='flex max-h-[90dvh] flex-col gap-3 p-4 sm:max-h-[92vh] sm:max-w-4xl sm:p-6'>
+        <DialogHeader>
+          <DialogTitle className='flex items-center gap-2 text-base'>
+            查看统计
+            {vm ? <SlotIdentity vm={vm} compact showSlotCode /> : null}
+          </DialogTitle>
+          <DialogDescription className='sr-only'>
+            近 30 天用量、费用与分布
+          </DialogDescription>
+        </DialogHeader>
+        <div className='-me-3 min-h-0 flex-1 overflow-y-auto pe-3'>
+          {vm ? <StatsBody key={vm.id} vm={vm} accounts={accounts} /> : null}
+        </div>
+      </DialogContent>
+    </Dialog>
   )
 }

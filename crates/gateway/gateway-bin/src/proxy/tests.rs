@@ -954,6 +954,7 @@ fn ws_replay_checks_workspace_and_reconnect_warmup_key_before_expansion() {
             kernel_account: None,
         }),
         input_audio: true,
+        ..Default::default()
     };
     let id = "resp_borrowed";
     local.remember(

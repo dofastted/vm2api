@@ -98,6 +98,7 @@ export function AllowedModelsCard({
       : []),
   ]
   const save = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (next: string[] | null) =>
       api(`/api/panel/vms/${encodeURIComponent(vm.id)}`, {
         method: 'PATCH',

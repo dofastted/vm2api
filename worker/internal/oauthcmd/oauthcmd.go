@@ -253,13 +253,13 @@ func userAgent(cfg config.Config) string {
 	if version := strings.TrimSpace(cfg.CLIVersion); version != "" {
 		return "claude-cli/" + version + " (external, cli)"
 	}
-	return "claude-cli/2.1.348 (external, cli)"
+	return "claude-cli/2.1.354 (external, cli)"
 }
 
 func claudeResetUserAgent(cfg config.Config) string {
 	version := strings.TrimSpace(cfg.CLIVersion)
 	if version == "" {
-		version = "2.1.348"
+		version = "2.1.354"
 	}
 	return "claude-cli/" + version + " (external, cli)"
 }

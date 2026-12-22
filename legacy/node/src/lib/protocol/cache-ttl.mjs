@@ -778,6 +778,7 @@ const MIN_CACHEABLE_TOKEN_RULES = Object.freeze([
   [/opus[-_]?5/, 512],
   [/fable[-_]?5/, 512],
   [/mythos[-_]?5/, 512],
+  [/sonnet[-_]?5[-_.]6(?!\d)/, 512],
   [/sonnet[-_]?5/, 1024],
   [/sonnet[-_]?4(?:[-_.][56])?(?![-_.]?\d)/, 1024],
   [/haiku[-_]?4[-_.]5/, 4096],

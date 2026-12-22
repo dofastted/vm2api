@@ -394,6 +394,7 @@ export type JevScopeOption = {
 /** 面板用来算「当前范围命中几个槽位」的槽位清单（`GET /api/panel/jev-intercept`）。 */
 export type JevScopeAccount = {
   id: string
+  account_id?: string | null
   email: string | null
   name: string | null
   platform: string | null
@@ -441,11 +442,11 @@ export interface JevPrescreenConfig {
 export type JevInterceptConfig = {
   enabled: boolean
   hard_regex_enabled: boolean
-  /** GPT / Codex 请求是否过拦截关卡，默认 false。 */
+  /** 没设账号范围时，OpenAI / Codex 账号是否过拦截关卡，默认 false。 */
   openai_platform_enabled: boolean
-  /** Google / Gemini 请求是否过拦截关卡，默认 false。 */
+  /** 没设账号范围时，Google / Gemini 账号是否过拦截关卡，默认 true。 */
   google_platform_enabled?: boolean
-  /** 账号范围。空 = 所有账号都进关卡。平台+套餐与指定账号取并集。 */
+  /** 账号范围。空 = 默认检查 Anthropic 和 Google 账号（以平台开关为准）。平台+套餐与指定账号取并集。 */
   account_platform_plans: string[]
   account_types: string[]
   account_plan_types: string[]

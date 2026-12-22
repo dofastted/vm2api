@@ -3,6 +3,7 @@ import RFB from '@novnc/novnc'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { apiBase } from '@/lib/session'
+import { Button } from '@/components/ui/button'
 
 type Phase = 'connecting' | 'open' | 'closed' | 'error'
 
@@ -37,6 +38,14 @@ const IS_MAC =
 
 // Cmd+=/-/0 等：焦点不在桌面时会被本地浏览器当缩放快捷键吃掉
 const LOCAL_ZOOM_CODES = new Set(['Equal', 'Minus', 'Digit0'])
+
+/**
+ * 首次连上之前断开时的自动重连。桌面容器刚创建或刚被重启时，里面的 VNC 套接字要一两秒
+ * 才出现，而票据在容器启动命令返回后就发出了：第一次连几乎必然被对端关掉。
+ * 合计约 18 秒，盖住 Xvfb 慢启动和 x11vnc 首次失败后的 2 秒重试。
+ */
+const FIRST_CONNECT_RETRY_MS = 1500
+const FIRST_CONNECT_MAX_RETRIES = 12
 
 const isEditable = (t: EventTarget | null): boolean => {
   const n = t as HTMLElement | null
@@ -126,6 +135,8 @@ export function NoVncViewer({
   const hostRef = useRef<HTMLDivElement>(null)
   const [phase, setPhase] = useState<Phase>('connecting')
   const [detail, setDetail] = useState('')
+  // 「重新连接」每点一次加一：连接副作用靠它从头再跑一遍（重新申请票据、新建连接）。
+  const [reconnects, setReconnects] = useState(0)
   const activeRef = useRef(active)
   activeRef.current = active
   const onPhaseRef = useRef(onPhase)
@@ -152,12 +163,17 @@ export function NoVncViewer({
     let disposed = false
     let rfb: RFB | null = null
     let connected = false
+    // 本次打开是否连上过。连上之前断开 = 桌面容器还没就绪；连上之后断开才是真断线。
+    let opened = false
+    let retryTimer: number | null = null
     const report = (p: Phase, d = '') => {
       if (disposed) return
       setPhase(p)
       setDetail(d)
       onPhaseRef.current?.(p, d)
     }
+    // 重连时上一轮的「连接中断」还挂在画面上，先撤掉，别让「重新连接」看起来没反应
+    report('connecting')
 
     // 注入 Ctrl+V 键序（同一条 WebSocket 上必然排在剪贴板写入之后）
     const injectCtrlV = () => {
@@ -276,70 +292,96 @@ export function NoVncViewer({
     document.addEventListener('copy', onDocCopy)
     document.addEventListener('keydown', onDocKeyDown, true)
 
-    api<{ ticket: string }>(ticketPath, { method: 'POST' })
-      .then(({ ticket }) => {
-        if (disposed) return
-        const url = new URL(apiBase() || window.location.origin)
-        url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
-        url.pathname = socketPath
-        url.search = new URLSearchParams({ ticket }).toString()
-        rfb = new RFB(host, url.toString(), {
-          shared: true,
-          wsProtocols: ['binary'],
+    // 票据一次性，每次重连都重新申请。
+    const connect = (attempt: number) => {
+      api<{ ticket: string }>(ticketPath, { method: 'POST' })
+        .then(({ ticket }) => {
+          if (disposed) return
+          const url = new URL(apiBase() || window.location.origin)
+          url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+          url.pathname = socketPath
+          url.search = new URLSearchParams({ ticket }).toString()
+          rfb = new RFB(host, url.toString(), {
+            shared: true,
+            wsProtocols: ['binary'],
+          })
+          rfb.scaleViewport = true
+          rfb.resizeSession = false
+          rfb.background = 'rgb(24, 24, 27)'
+          rfb.addEventListener('connect', () => {
+            connected = true
+            opened = true
+            report('open')
+            // 自动聚焦：仅在桌面页签当前可见时聚焦画面，避免隐藏页签抢走其他页签焦点
+            if (activeRef.current) rfb?.focus({ preventScroll: true })
+          })
+          rfb.addEventListener('disconnect', (e) => {
+            connected = false
+            const clean = (e as CustomEvent<{ clean?: boolean }>).detail?.clean
+            if (!opened) {
+              if (attempt < FIRST_CONNECT_MAX_RETRIES) {
+                report(
+                  'connecting',
+                  `桌面正在启动，正在重新连接（第 ${attempt + 2} 次）…`
+                )
+                retryTimer = window.setTimeout(() => {
+                  retryTimer = null
+                  if (!disposed) connect(attempt + 1)
+                }, FIRST_CONNECT_RETRY_MS)
+                return
+              }
+              report(
+                'error',
+                attempt
+                  ? `连接中断（已自动重试 ${attempt} 次，桌面容器仍未就绪）`
+                  : '连接中断'
+              )
+              return
+            }
+            report(clean ? 'closed' : 'error', clean ? '' : '连接中断')
+          })
+          rfb.addEventListener('clipboard', (e) => {
+            // 远端（x11vnc ServerCutText）剪贴板更新，先还原字节级误读
+            const text = decodeCutText(
+              (e as CustomEvent<{ text?: string }>).detail?.text ?? ''
+            )
+            // 先留旧值再覆盖：相同内容（X11 PRIMARY 拖选会反复推送）直接跳过，
+            // 不重复覆盖本机剪贴板、不重复弹提示
+            const prev = remoteClipRef.current
+            remoteClipRef.current = text
+            onClipboardRef.current?.(text)
+            // 无感同步到本机（仅桌面页签可见且内容变化时）：切到账号/终端等其他页签
+            // 时不静默覆盖本机剪贴板（例如刚复制的授权链接），仍保留「带回」手动取回。
+            if (
+              activeRef.current &&
+              text &&
+              text !== prev &&
+              window.isSecureContext &&
+              navigator.clipboard &&
+              document.hasFocus()
+            ) {
+              navigator.clipboard
+                .writeText(text)
+                .then(() => toast.success('桌面剪贴板已同步到本机'))
+                .catch(() => {
+                  /* 无权限/失焦：静默，用「带回」按钮或 Cmd+C 取回 */
+                })
+            }
+          })
+          if (handleRef)
+            handleRef.current = {
+              paste: (text) => sendPaste(text),
+              focus: () => rfb?.focus({ preventScroll: true }),
+            }
         })
-        rfb.scaleViewport = true
-        rfb.resizeSession = false
-        rfb.background = 'rgb(24, 24, 27)'
-        rfb.addEventListener('connect', () => {
-          connected = true
-          report('open')
-          // 自动聚焦：仅在桌面页签当前可见时聚焦画面，避免隐藏页签抢走其他页签焦点
-          if (activeRef.current) rfb?.focus({ preventScroll: true })
-        })
-        rfb.addEventListener('disconnect', (e) => {
-          connected = false
-          const clean = (e as CustomEvent<{ clean?: boolean }>).detail?.clean
-          report(clean ? 'closed' : 'error', clean ? '' : '连接中断')
-        })
-        rfb.addEventListener('clipboard', (e) => {
-          // 远端（x11vnc ServerCutText）剪贴板更新，先还原字节级误读
-          const text = decodeCutText(
-            (e as CustomEvent<{ text?: string }>).detail?.text ?? ''
-          )
-          // 先留旧值再覆盖：相同内容（X11 PRIMARY 拖选会反复推送）直接跳过，
-          // 不重复覆盖本机剪贴板、不重复弹提示
-          const prev = remoteClipRef.current
-          remoteClipRef.current = text
-          onClipboardRef.current?.(text)
-          // 无感同步到本机（仅桌面页签可见且内容变化时）：切到账号/终端等其他页签
-          // 时不静默覆盖本机剪贴板（例如刚复制的授权链接），仍保留「带回」手动取回。
-          if (
-            activeRef.current &&
-            text &&
-            text !== prev &&
-            window.isSecureContext &&
-            navigator.clipboard &&
-            document.hasFocus()
-          ) {
-            navigator.clipboard
-              .writeText(text)
-              .then(() => toast.success('桌面剪贴板已同步到本机'))
-              .catch(() => {
-                /* 无权限/失焦：静默，用「带回」按钮或 Cmd+C 取回 */
-              })
-          }
-        })
-        if (handleRef)
-          handleRef.current = {
-            paste: (text) => sendPaste(text),
-            focus: () => rfb?.focus({ preventScroll: true }),
-          }
-      })
-      .catch((err: unknown) =>
-        report('error', err instanceof Error ? err.message : String(err))
-      )
+        .catch((err: unknown) =>
+          report('error', err instanceof Error ? err.message : String(err))
+        )
+    }
+    connect(0)
     return () => {
       disposed = true
+      if (retryTimer != null) clearTimeout(retryTimer)
       if (pasteTimerRef.current != null) {
         clearTimeout(pasteTimerRef.current)
         pasteTimerRef.current = null
@@ -352,7 +394,7 @@ export function NoVncViewer({
       document.removeEventListener('keydown', onDocKeyDown, true)
       rfb?.disconnect()
     }
-  }, [ticketPath, socketPath, handleRef])
+  }, [ticketPath, socketPath, handleRef, reconnects])
 
   return (
     <div className='relative h-full w-full overflow-hidden rounded-md bg-zinc-900'>
@@ -360,10 +402,21 @@ export function NoVncViewer({
       {phase !== 'open' ? (
         <div className='absolute inset-0 flex items-center justify-center text-xs text-zinc-300'>
           {phase === 'connecting'
-            ? '正在连接桌面…（首次启用需拉取桌面镜像，可能较慢）'
+            ? detail || '正在连接桌面…（首次启用需拉取桌面镜像，可能较慢）'
             : null}
           {phase === 'closed' ? '桌面已断开' : null}
           {phase === 'error' ? `桌面不可用：${detail}` : null}
+          {phase === 'closed' || phase === 'error' ? (
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              className='ms-2 h-7'
+              onClick={() => setReconnects(reconnects + 1)}
+            >
+              重新连接
+            </Button>
+          ) : null}
         </div>
       ) : null}
     </div>

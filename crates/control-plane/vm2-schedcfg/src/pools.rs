@@ -249,6 +249,9 @@ pub fn map_db_pool(p: &Value, pool_routing: Js<'_>, vcfg: &VirtualCfg) -> Value 
         "session_overflow_policy".into(),
         str_or("session_overflow_policy", "spill_immediately"),
     );
+    if let Some(mode) = prop(pv, "reject_foreign_session").and_then(Value::as_str) {
+        m.insert("reject_foreign_session".into(), s(mode));
+    }
     m.insert(
         "unbound_idle_first_window_seconds".into(),
         if has_idle {

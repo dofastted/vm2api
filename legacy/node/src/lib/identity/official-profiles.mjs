@@ -2,7 +2,7 @@
  * Official Claude Code outbound profiles: the reference every outbound shape is
  * compared against. Data plus small lookups only; no request mutation here.
  *
- * Named official presets use 2.1.348 (aliased under legacy '2.1.337' / '2.1.321' / '2.1.303' keys for compatibility).
+ * Named official presets use 2.1.354 (aliased under legacy '2.1.348' / '2.1.337' / '2.1.321' / '2.1.303' keys for compatibility).
  * Empty and legacy presets retain 2.1.296.
  */
 import { createRequire } from 'node:module'
@@ -43,11 +43,11 @@ export const OFFICIAL_321_ALL_GUIDANCE_CHUNKS = Object.freeze([
   FIXTURE_321.full_agent_prompt,
 ])
 
-const PROFILE_2_1_348 = Object.freeze({
-  cliVersion: '2.1.348',
+const PROFILE_2_1_354 = Object.freeze({
+  cliVersion: '2.1.354',
   stainlessPackageVersion: FIXTURE_337.meta.stainless_package_version,
-  buildTime: '2026-12-15T04:08:40Z',
-  gitSha: 'e8a32e25ef370755723875a64d0e9df27b102102',
+  buildTime: '2026-12-21T03:19:29Z',
+  gitSha: '953b9dcc1f3e9f855ae1ace54305cac95e733823',
   topLevelOrder: Object.freeze([
     'model',
     'messages',
@@ -77,10 +77,11 @@ const PROFILE_2_1_348 = Object.freeze({
 })
 
 export const OFFICIAL_PROFILES = Object.freeze({
-  '2.1.348': PROFILE_2_1_348,
-  '2.1.337': PROFILE_2_1_348,
-  '2.1.321': PROFILE_2_1_348,
-  '2.1.303': PROFILE_2_1_348,
+  '2.1.354': PROFILE_2_1_354,
+  '2.1.348': PROFILE_2_1_354,
+  '2.1.337': PROFILE_2_1_354,
+  '2.1.321': PROFILE_2_1_354,
+  '2.1.303': PROFILE_2_1_354,
   '2.1.296': Object.freeze({
     cliVersion: '2.1.296',
     stainlessPackageVersion: '0.128.0',
@@ -135,7 +136,7 @@ const FULL_PROMPT_OPUS = new Set([
 ])
 
 /** 2.1.321 moved Sonnet 5.5 and Haiku 5.5 onto the lean prompt bundle alongside Opus 5.5. */
-const LEAN_5_5_MODELS = new Set(['claude-sonnet-5-5', 'claude-haiku-5-5'])
+const LEAN_5_5_MODELS = new Set(['claude-sonnet-5-6', 'claude-sonnet-5-5', 'claude-haiku-5-5'])
 
 /**
  * Official 2.1.321 prompt shape: Sonnet 5 / 4.x, Haiku 4.x, Claude 3 and Opus 4.0–4.7 keep the
@@ -166,6 +167,7 @@ const MODEL_SENTENCE_CATALOG = Object.freeze({
   'claude-sonnet-4-6': ['Sonnet 4.6', 'August 2025'],
   'claude-sonnet-5': ['Sonnet 5', 'January 2026'],
   'claude-sonnet-5-5': ['Sonnet 5.5', 'June 2026'],
+  'claude-sonnet-5-6': ['Sonnet 5.6', 'October 2026'],
   'claude-opus-4-0': ['Opus 4', 'January 2025'],
   'claude-opus-4-1': ['Opus 4.1', 'January 2025'],
   'claude-opus-4-5': ['Opus 4.5', 'May 2025'],
@@ -174,6 +176,7 @@ const MODEL_SENTENCE_CATALOG = Object.freeze({
   'claude-opus-4-8': ['Opus 4.8', 'January 2026'],
   'claude-opus-5': ['Opus 5', 'May 2026'],
   'claude-opus-5-5': ['Opus 5.5', 'June 2026'],
+  'claude-opus-5-6': ['Opus 5.6', 'October 2026'],
   'claude-fable-5': ['Fable 5', 'January 2026'],
   'claude-fable-5-1': ['Fable 5.1', 'June 2026'],
   'claude-fable-5-2': ['Fable 5.2', 'June 2026'],

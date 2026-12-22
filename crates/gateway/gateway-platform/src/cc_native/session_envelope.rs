@@ -367,6 +367,14 @@ pub(super) fn build_cc_transport_envelope(
                 env_sec.insert("cwd".to_owned(), Value::String(cwd.clone()));
             }
         }
+        // Set by the sanitizer only for `caller_paths_verbatim_v1` workers (vm2api#4806).
+        if let Some(mem) = draft
+            .outbound_client_memory_dir
+            .as_deref()
+            .and_then(gateway_ir::validate_caller_cwd)
+        {
+            env_sec.insert("memory_dir".to_owned(), Value::String(mem.to_owned()));
+        }
 
         if let Some(kind) = builtin_task_kind {
             env_obj.insert(

@@ -329,8 +329,8 @@ pub fn is_typesafe_base(base: &str) -> bool {
 }
 
 pub fn is_typesafe_key_line(line: &str) -> bool {
-    let target = line.split_whitespace().next().unwrap_or_default();
-    !target.starts_with("https://") && !target.starts_with("http://") || is_typesafe_base(target)
+    let (base, _) = split_key_line(&w(line));
+    base.is_empty() || is_typesafe_base(&lossy(&base))
 }
 
 fn official_targets(base: Option<&Value>, keys: &Value, endpoints: Option<&Value>) -> bool {
@@ -371,6 +371,7 @@ pub fn default_jev_config(b: &JevBuiltins) -> Value {
     o.set("enabled", Value::Bool(false));
     o.set("hard_regex_enabled", Value::Bool(true));
     o.set("openai_platform_enabled", Value::Bool(false));
+    o.set("google_platform_enabled", Value::Bool(true));
     o.set("account_types", arr(vec![]));
     o.set("account_plan_types", arr(vec![]));
     o.set("account_platform_plans", arr(vec![]));
@@ -470,6 +471,10 @@ pub fn normalize_jev_config(b: &JevBuiltins, raw: Option<&Value>) -> Value {
     o.set(
         "openai_platform_enabled",
         Value::Bool(is_true(get(raw, "openai_platform_enabled"))),
+    );
+    o.set(
+        "google_platform_enabled",
+        Value::Bool(not_false(get(raw, "google_platform_enabled"))),
     );
     o.set("account_types", str_arr(&account_types));
     o.set("account_plan_types", str_arr(&account_plan_types));
@@ -580,6 +585,7 @@ pub struct JevConfig {
     pub enabled: bool,
     pub hard_regex_enabled: bool,
     pub openai_platform_enabled: bool,
+    pub google_platform_enabled: bool,
     pub account_platform_plans: Vec<JsString>,
     pub account_ids: Vec<JsString>,
     pub provider: &'static str,
@@ -659,6 +665,7 @@ impl JevConfig {
             enabled: is_true(v.get("enabled")),
             hard_regex_enabled: not_false(v.get("hard_regex_enabled")),
             openai_platform_enabled: is_true(v.get("openai_platform_enabled")),
+            google_platform_enabled: not_false(v.get("google_platform_enabled")),
             account_platform_plans: strs_of(v.get("account_platform_plans")),
             account_ids: strs_of(v.get("account_ids")),
             provider: provider_of(v.get("provider")).0,
@@ -865,6 +872,7 @@ pub fn public_jev_config(b: &JevBuiltins, cfg: Option<&Value>) -> Value {
         "enabled",
         "hard_regex_enabled",
         "openai_platform_enabled",
+        "google_platform_enabled",
         "account_types",
         "account_plan_types",
         "account_platform_plans",
@@ -942,6 +950,7 @@ pub fn public_jev_config(b: &JevBuiltins, cfg: Option<&Value>) -> Value {
     defaults.set("expand_base64", Value::Bool(true));
     defaults.set("strip_reminders", Value::Bool(true));
     defaults.set("openai_platform_enabled", Value::Bool(false));
+    defaults.set("google_platform_enabled", Value::Bool(true));
     for key in [
         "account_types",
         "account_plan_types",
@@ -1122,6 +1131,7 @@ fn validate_patch(b: &JevBuiltins, body: &Value, current: Option<&Value>) -> Vec
         "expand_base64",
         "strip_reminders",
         "openai_platform_enabled",
+        "google_platform_enabled",
     ] {
         if has(o, key) && !is_bool(key) {
             problems.push(fmt(format!("{key} 必须是布尔")));
@@ -1206,7 +1216,169 @@ fn validate_patch(b: &JevBuiltins, body: &Value, current: Option<&Value>) -> Vec
             _ => problems.push(w("rules 必须是数组")),
         }
     }
+    if has(o, "endpoints") {
+        validate_endpoints(o.get("endpoints"), &mut problems);
+    }
     problems
+}
+
+/// The `endpoints` part of `validateJevPatch`. An empty list is accepted: the policy page sends
+/// `endpoints: []` with `api_keys: []` to clear the address.
+fn validate_endpoints(list: Option<&Value>, problems: &mut Vec<JsString>) {
+    let Some(Value::Array(list)) = list.filter(|l| l.as_array().is_some_and(|a| a.len() <= 20))
+    else {
+        problems.push(w("endpoints 需要 1–20 个地址"));
+        return;
+    };
+    let mut seen: Vec<JsString> = Vec::new();
+    let mut key_count = 0;
+    for item in list {
+        let Value::Object(row) = item else {
+            problems.push(w("endpoints 的每一项必须是对象"));
+            return;
+        };
+        let base = endpoint_base(row.get("base_url"));
+        if base.is_empty() || !url_ok(&base) {
+            problems.push(w("endpoints 的地址必须是 http(s)"));
+            return;
+        }
+        let decision = decision_url(&base);
+        if seen.contains(&decision) {
+            problems.push(w("地址不能重复"));
+            return;
+        }
+        seen.push(decision);
+        if !matches!(
+            row.get("from_base_url"),
+            None | Some(Value::Null | Value::String(_))
+        ) {
+            problems.push(w("from_base_url 必须是字符串"));
+            return;
+        }
+        if row.has("append") && !matches!(row.get("append"), Some(Value::Bool(_))) {
+            problems.push(w("append 必须是布尔"));
+            return;
+        }
+        if !row.has("api_keys") {
+            continue;
+        }
+        match row.get("api_keys") {
+            Some(Value::Array(keys)) if keys.iter().all(|k| matches!(k, Value::String(_))) => {
+                key_count += keys.len();
+            }
+            _ => {
+                problems.push(w("api_keys 必须是字符串数组"));
+                return;
+            }
+        }
+    }
+    if key_count > KEY_MAX {
+        problems.push(fmt(format!("api_keys 最多 {KEY_MAX} 把")));
+    }
+}
+
+/// `endpointBase(value)`.
+fn endpoint_base(v: Option<&Value>) -> JsString {
+    let text = string_or_empty(v);
+    slice_head(&TRAILING_SLASHES.replace(trim(&text), &[]), 300).to_vec()
+}
+
+static KEY_LINE: Re = Re::new(r"^(https?:\/\/\S+)\s+(\S+)$", "i");
+static LONE_URL: Re = Re::new(r"^https?:\/\/\S+$", "i");
+
+/// `splitKeyLine(line)`: `(bound base, key)`; a lone URL is keyless.
+pub fn split_key_line(line: &[u16]) -> (JsString, JsString) {
+    let text = trim(line);
+    if let Some(m) = KEY_LINE.find(text) {
+        let part = |i| m.get(text, i).unwrap_or(&[]).to_vec();
+        return (part(1), part(2));
+    }
+    if LONE_URL.test(text) {
+        return (text.to_vec(), Vec::new());
+    }
+    (Vec::new(), text.to_vec())
+}
+
+/// `flattenJevEndpoints(current, endpoints)`: the panel's per-address key lists back to
+/// `{ base_url, api_keys }`. A row takes the keys saved under its `from_base_url` (or its own
+/// address); typed `api_keys` replace them, or are added with `append: true`.
+fn flatten_endpoints(current: &Object, endpoints: &[Value]) -> (JsString, Vec<Value>) {
+    let current_base = endpoint_base(current.get("base_url"));
+    let mut existing: Vec<Option<(JsString, JsString)>> = current
+        .get("api_keys")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|line| {
+            let (bound, key) = split_key_line(line.as_str()?);
+            let base = if bound.is_empty() {
+                current_base.clone()
+            } else {
+                endpoint_base(Some(&Value::String(bound)))
+            };
+            let url = decision_url(&base);
+            (!url.is_empty() && !key.is_empty()).then_some((url, key))
+        })
+        .map(Some)
+        .collect();
+    let mut take = |base: &[u16]| -> Vec<JsString> {
+        let decision = decision_url(base);
+        existing
+            .iter_mut()
+            .filter(|t| t.as_ref().is_some_and(|(url, _)| *url == decision))
+            .filter_map(|t| t.take().map(|(_, key)| key))
+            .collect()
+    };
+    let mut lines: Vec<Value> = Vec::new();
+    let mut primary: JsString = Vec::new();
+    for (index, endpoint) in endpoints.iter().enumerate() {
+        let base = endpoint_base(endpoint.get("base_url"));
+        if primary.is_empty() {
+            primary = base.clone();
+        }
+        let from = endpoint_base(endpoint.get("from_base_url"));
+        let previous = take(if from.is_empty() { &base } else { &from });
+        let typed: Option<Vec<JsString>> = endpoint.get_array("api_keys").map(|keys| {
+            keys.iter()
+                .map(|k| slice_head(trim(&string_or_empty(Some(k))), 500).to_vec())
+                .filter(|k| !k.is_empty())
+                .collect()
+        });
+        let keys = match typed {
+            None => previous,
+            Some(typed) if matches!(endpoint.get("append"), Some(Value::Bool(true))) => {
+                previous.into_iter().chain(typed).collect()
+            }
+            Some(typed) => typed,
+        };
+        let decision = decision_url(&base);
+        if keys.is_empty() {
+            if index > 0 && !base.is_empty() {
+                lines.push(Value::String(base));
+            }
+            continue;
+        }
+        for key in keys {
+            let (bound, key) = split_key_line(&key);
+            if key.is_empty() {
+                continue;
+            }
+            let bound = if bound.is_empty() {
+                decision.clone()
+            } else {
+                decision_url(&bound)
+            };
+            if index == 0 && bound == decision {
+                lines.push(Value::String(key));
+            } else if !bound.is_empty() {
+                let mut line = bound;
+                line.push(b' ' as u16);
+                line.extend_from_slice(&key);
+                lines.push(Value::String(line));
+            }
+        }
+    }
+    (primary, lines)
 }
 
 /// Result of [`apply_jev_patch`].
@@ -1215,7 +1387,7 @@ pub enum PatchOutcome {
     /// `{ ok: false, problems }`.
     Invalid(Vec<JsString>),
     /// `{ ok: true, config: publicJevConfig(next) }`; `stored` is the value to write to the
-    /// setting; `api_keys_changed` mirrors Node's `rearmJevKeys` condition.
+    /// setting; `api_keys_changed` indicates an explicit key edit.
     Applied {
         stored: Value,
         public: Value,
@@ -1224,7 +1396,7 @@ pub enum PatchOutcome {
 }
 
 /// `applyJevPatch(settings, body)` without the side effects: the caller writes `stored` to the
-/// `jev_intercept` setting and, when `api_keys_changed`, re-arms retired keys
+/// `jev_intercept` setting and, when `api_keys_changed`, re-arms newly configured targets
 /// ([`super::client::JevClient::configure`]).
 pub fn apply_jev_patch(
     b: &JevBuiltins,
@@ -1247,7 +1419,18 @@ pub fn apply_jev_patch(
     for (k, v) in patch.iter() {
         merged.set_units(k.clone(), v.clone());
     }
-    let api_keys = if patch.has("api_keys") {
+    let endpoints = patch.get("endpoints").and_then(Value::as_array);
+    // The settings page always sends address rows. Omitted keys reuse the saved ones and
+    // must not re-arm paused targets on an unrelated edit (e.g. a timeout change).
+    let api_keys_changed = match endpoints {
+        Some(rows) => rows.iter().any(|row| row.get("api_keys").is_some()),
+        None => patch.has("api_keys") || patch.has("api_key"),
+    };
+    let api_keys = if let Some(rows) = endpoints {
+        let (base_url, lines) = flatten_endpoints(cur, rows);
+        merged.set("base_url", Value::String(base_url));
+        arr(lines)
+    } else if patch.has("api_keys") {
         patch.get("api_keys").cloned().unwrap_or(Value::Null)
     } else if patch.has("api_key") {
         let key = patch.get("api_key");
@@ -1288,7 +1471,7 @@ pub fn apply_jev_patch(
     let next = normalize_jev_config(b, Some(&Value::Object(merged)));
     PatchOutcome::Applied {
         public: public_jev_config(b, Some(&next)),
-        api_keys_changed: patch.has("api_keys") || patch.has("api_key"),
+        api_keys_changed,
         stored: next,
     }
 }

@@ -1,6 +1,8 @@
+import type { ComputerOsOption } from '@/types/panel-routing'
 import type { RuntimeType } from '@/types/panel-vm'
 import { cn } from '@/lib/utils'
 import { localProxyText } from '@/lib/vm-status'
+import { normalizeComputerOs } from '@/features/vm/machine-spec'
 
 export type PackageFacts = {
   ok: true
@@ -18,6 +20,12 @@ export type PackageFacts = {
   email: string
   fingerprint: string
   hasFingerprint: boolean
+  /** 包里 `vm.target_computer_os`，否则 `vm.computer_os`（未写为 null）。 */
+  computerOs: ComputerOsOption | null
+  /** `vm.computer_spec.os`：包带固定规格时系统由规格决定。 */
+  specOs: ComputerOsOption | null
+  /** 与后端 `imported_identity` 同口径：带指纹 / 机器档案 / 计算机文件时保留原身份，不新建计算机。 */
+  keepsIdentity: boolean
   proxy: string
   credential: string
 }
@@ -248,6 +256,7 @@ export function readPackageFacts(text: string): PackageRead | null {
         ?.timezone
   )
   const fpSummary = extractFingerprintSummary(environment)
+  const specOs = normalizeComputerOs(record(vm.computer_spec)?.os)
   return {
     ok: true,
     version,
@@ -268,6 +277,15 @@ export function readPackageFacts(text: string): PackageRead | null {
     email: extractEmail(root, credential),
     fingerprint: fpSummary.label,
     hasFingerprint: fpSummary.present,
+    computerOs:
+      normalizeComputerOs(vm.target_computer_os) ??
+      normalizeComputerOs(vm.computer_os),
+    specOs: specOs === 'auto' ? null : specOs,
+    keepsIdentity: !!(
+      record(environment?.fingerprint) ||
+      record(environment?.machine_profile) ||
+      record(environment?.computer_files)
+    ),
     proxy: proxyText,
     credential: credentialText,
   }

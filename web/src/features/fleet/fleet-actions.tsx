@@ -5,7 +5,6 @@ import {
   useQueryClient,
   type QueryClient,
 } from '@tanstack/react-query'
-import { Block } from '@tanstack/react-router'
 import { RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
@@ -20,8 +19,12 @@ import { meQueryOptions } from '@/features/auth/queries'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { vmsListQueryOptions } from '@/features/vm/queries'
+import type { FleetDialogKind } from './fleet-dialogs'
 
-const FleetDialogs = lazy(() => import('@/features/vm/fleet-dialogs'))
+// 维护弹窗点开才下载；提交期间弹窗不能关闭，所以按钮不用再显示加载态。
+const FleetDialogs = lazy(() =>
+  import('./fleet-dialogs').then((m) => ({ default: m.FleetDialogs }))
+)
 
 type ProbeItem = {
   vm_id?: string
@@ -71,16 +74,19 @@ export function FleetActions({
   const me = useQuery(meQueryOptions())
   // 额度探测、全槽更新、重装内核都是管理员接口，其它角色点了只会 403。
   const canManage = me.data?.role === 'admin'
-  const [dialog, setDialog] = useState<'fleet' | 'kernel' | null>(null)
+  const [dialog, setDialog] = useState<FleetDialogKind | null>(null)
+  const [opened, setOpened] = useState(false)
+  const openDialog = (kind: FleetDialogKind) => {
+    setOpened(true)
+    setDialog(kind)
+  }
   const moreBtnRef = useRef<HTMLButtonElement>(null)
-  const mutationKey = ['panel', 'fleet-maintenance']
-  const canSubmit = () => canManage && !qc.isMutating({ mutationKey })
+  const returnFocusRef = useRef<HTMLButtonElement | null>(null)
   const refresh = useMutation({
     mutationFn: () => Promise.all([invalidateFleet(qc), onRefresh?.(qc)]),
     onSuccess: () => toast.success('已刷新'),
   })
   const probe = useMutation({
-    mutationKey,
     mutationFn: () =>
       api<{ items?: ProbeItem[] }>('/api/panel/probe', {
         method: 'POST',
@@ -105,15 +111,13 @@ export function FleetActions({
       }
       await invalidateFleet(qc)
     },
-    onError: (error: Error) =>
-      toast.error(`全局额度探测失败 · ${error.message}`),
+    onError: (error: Error) => toast.error(error.message),
   })
-  const pending = probe.isPending
-  const probeAll = () => {
-    if (!canSubmit()) return
-    moreBtnRef.current?.focus({ preventScroll: true })
-    probe.mutate()
-  }
+  const extraActions: [string, boolean, () => void][] = [
+    ['额度探测', probe.isPending, () => probe.mutate()],
+    ['全槽更新', false, () => openDialog('fleet')],
+    ['重装当前内核', false, () => openDialog('kernel')],
+  ]
   return (
     <div className='flex items-center gap-2'>
       <Button
@@ -130,16 +134,21 @@ export function FleetActions({
       </Button>
       {canManage ? (
         <>
-          <Button
-            variant='outline'
-            size='sm'
-            className='hidden md:inline-flex'
-            loading={probe.isPending}
-            disabled={pending}
-            onClick={probeAll}
-          >
-            额度探测
-          </Button>
+          {extraActions.map(([label, pending, run]) => (
+            <Button
+              key={label}
+              variant='outline'
+              size='sm'
+              className='hidden md:inline-flex'
+              onClick={(e) => {
+                returnFocusRef.current = e?.currentTarget ?? null
+                run()
+              }}
+              loading={pending}
+            >
+              {label}
+            </Button>
+          ))}
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button
@@ -147,57 +156,37 @@ export function FleetActions({
                 variant='outline'
                 size='icon'
                 aria-label='更多全局操作'
-                onKeyDown={(event) => {
-                  if (event.key === 'Escape' && dialog) setDialog(null)
-                }}
                 title='更多全局操作'
-                className='size-8 text-base leading-none'
+                className='size-8 text-base leading-none md:hidden'
               >
                 ⋯
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align='end'>
-              <DropdownMenuItem
-                className='md:hidden'
-                disabled={pending}
-                onSelect={probeAll}
-              >
-                额度探测
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                disabled={pending}
-                onSelect={() => setDialog('fleet')}
-              >
-                全槽更新
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                disabled={pending}
-                onSelect={() => setDialog('kernel')}
-              >
-                重装当前内核
-              </DropdownMenuItem>
+              {extraActions.map(([label, pending, run]) => (
+                <DropdownMenuItem
+                  key={label}
+                  disabled={pending}
+                  onSelect={() => {
+                    returnFocusRef.current = moreBtnRef.current
+                    run()
+                  }}
+                >
+                  {label}
+                </DropdownMenuItem>
+              ))}
             </DropdownMenuContent>
           </DropdownMenu>
         </>
       ) : null}
 
-      {pending ? (
-        <Block
-          enableBeforeUnload
-          shouldBlockFn={() => {
-            toast.info('全局额度探测有操作正在进行，请等待结果后再离开。')
-            return true
-          }}
-        />
-      ) : null}
-      {canManage && dialog ? (
-        <Suspense fallback={<span role='status'>正在加载维护操作…</span>}>
+      {opened ? (
+        <Suspense fallback={null}>
           <FleetDialogs
-            kind={dialog}
+            open={dialog}
             onClose={() => setDialog(null)}
+            returnFocusRef={returnFocusRef}
             moreBtnRef={moreBtnRef}
-            mutationKey={mutationKey}
-            canSubmit={canSubmit}
             invalidate={() => invalidateFleet(qc)}
           />
         </Suspense>

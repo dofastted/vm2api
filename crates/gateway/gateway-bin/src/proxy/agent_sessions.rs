@@ -3,10 +3,10 @@ use super::agent_sessions_billing::{
     build_agent_session_body_stream,
 };
 use super::{
-    GatewayHttpState, acquire_key_and_user_conc_or_429, authenticate_and_check_quota,
-    body_read_error_response, current_time_ms, extract_client_ip, extract_device_id,
-    is_model_allowed_by_key, localized_error_response, rendered_to_axum_response,
-    resolve_origin_pool_id, resolve_request_id, stamp_dataplane_response,
+    GatewayHttpState, IngressIdentity, acquire_key_and_user_conc_or_429,
+    authenticate_and_check_quota, body_read_error_response, current_time_ms, extract_client_ip,
+    extract_device_id, is_model_allowed_by_key, localized_error_response,
+    rendered_to_axum_response, resolve_origin_pool_id,
 };
 use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
 use crate::handover::InflightGuard;
@@ -35,12 +35,12 @@ use tracing::warn;
 
 pub(super) async fn handle_agent_sessions_http(
     state: &GatewayHttpState,
-    req: Request,
+    mut req: Request,
     inflight: InflightGuard,
 ) -> Response {
-    let req_id = resolve_request_id(req.headers());
-    let resp = handle_agent_sessions_http_inner(state, req_id.clone(), req, inflight).await;
-    stamp_dataplane_response(resp, Some(WireProtocol::Anthropic), req_id.as_str()).await
+    let ingress = IngressIdentity::new(req.headers_mut());
+    let resp = handle_agent_sessions_http_inner(state, ingress.id.clone(), req, inflight).await;
+    ingress.finish(resp, WireProtocol::Anthropic).await
 }
 
 async fn handle_agent_sessions_http_inner(

@@ -189,6 +189,7 @@ fn row_to_pool(row: &Map<String, Value>, members: Vec<Value>) -> Value {
         "session_ttl_seconds": js_number(row, "session_ttl_seconds"),
         "session_busy_wait_ms": js_number(row, "session_busy_wait_ms"),
         "session_overflow_policy": raw(row, "session_overflow_policy"),
+        "reject_foreign_session": raw(row, "reject_foreign_session"),
         "unbound_idle_first_window_seconds": idle,
         "system_prompt_mode": raw(row, "system_prompt_mode"),
         "system_prompt_preset": raw(row, "system_prompt_preset"),
