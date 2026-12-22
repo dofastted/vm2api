@@ -310,6 +310,7 @@ export function VmActionsProvider({
     isPending: enablePending,
     variables: enableVars,
   } = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (vm: Vm) => enableGeminiEnvironment(vm.id),
     onSuccess: async (data, vm) => {
       const updated = unwrapGeminiEnvironment(data)
@@ -342,6 +343,7 @@ export function VmActionsProvider({
     isPending: activePending,
     variables: activeVars,
   } = useMutation({
+    meta: { vmWrite: true },
     mutationFn: ({ vm, active }: { vm: Vm; active: boolean }) =>
       api(
         `/api/panel/vms/${encodeURIComponent(vm.id)}/${active ? 'activate' : 'deactivate'}`,

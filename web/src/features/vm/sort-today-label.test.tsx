@@ -1893,6 +1893,19 @@ function findByText(
   return hit
 }
 
+type AnyElement = ReactElement<Record<string, unknown>>
+
+function findAll(
+  node: ReactNode,
+  match: (el: AnyElement) => boolean
+): AnyElement[] {
+  if (Array.isArray(node)) return node.flatMap((child) => findAll(child, match))
+  if (!node || typeof node !== 'object' || !('props' in node)) return []
+  const el = node as AnyElement
+  const rest = findAll(el.props.children as ReactNode, match)
+  return match(el) ? [el, ...rest] : rest
+}
+
 /** 渲染器没有 DOM：给列表页够用的 window / document，并收下它登记的键盘监听。 */
 function stubBrowser(options: { mobile?: boolean } = {}) {
   const keydown = new Set<(event: unknown) => void>()
@@ -2175,6 +2188,78 @@ describe('列表页的两种模式、平台和抽屉', () => {
     }
   })
 
+  it('写请求在途时抽屉不能换台，换台后各段都重新挂载', async () => {
+    vi.stubGlobal('CSS', { escape: (value: string) => value })
+    stubBrowser()
+    const h = await setupStatefulQueryHarness()
+    const { VmDrawer } = await import('./vm-drawer')
+    const { trackVmWrite } = await import('@/features/import/gemini-operations')
+    const onOpen = vi.fn()
+    const onClose = vi.fn()
+    const draw = (vm: Slot) => {
+      let tree: ReactNode = null
+      let guard = 0
+      do
+        tree = h.render(VmDrawer, {
+          vm,
+          order: ['g-1', 'g-2'],
+          onOpen,
+          onClose,
+        })
+      while (h.isRerenderRequested() && guard++ < 10)
+      return tree
+    }
+    /** 抽屉各段的 key 路径：路径变了，React 才会丢掉上一台的状态。 */
+    const sections = (tree: ReactNode) => {
+      const out: Record<string, string> = {}
+      const walk = (node: ReactNode, path: string) => {
+        if (!node || typeof node !== 'object') return
+        if (Array.isArray(node)) return node.forEach((n) => walk(n, path))
+        const { type, key, props } = node as ReactElement<Props>
+        const at = `${path}/${key ?? ''}`
+        const name = typeof type === 'function' ? type.name : ''
+        if (name.startsWith('VmDrawer')) out[name] = at
+        walk(props?.children as ReactNode, at)
+      }
+      walk(tree, '')
+      return out
+    }
+    const next = (tree: ReactNode) =>
+      findAll(tree, (el) => el.props?.['aria-label'] === '下一台')[0].props
+        .onClick as () => void
+    try {
+      const first = draw(items[1])
+      let finish!: () => void
+      const write = trackVmWrite(
+        h.client,
+        () => new Promise<void>((resolve) => (finish = resolve))
+      )
+      next(first)()
+      expect(onOpen).not.toHaveBeenCalled()
+      expect(h.toastMock.info).toHaveBeenCalledWith(
+        '有操作正在进行，请等待结果后再切换。'
+      )
+
+      finish()
+      await write
+      next(draw(items[1]))()
+      expect(onOpen).toHaveBeenCalledWith('g-2')
+
+      const before = sections(first)
+      const after = sections(draw(items[2]))
+      expect(Object.keys(before).sort()).toEqual([
+        'VmDrawerBody',
+        'VmDrawerFoot',
+        'VmDrawerHead',
+      ])
+      for (const name of Object.keys(before)) {
+        expect(after[name], name).not.toBe(before[name])
+      }
+    } finally {
+      h.unmount()
+    }
+  })
+
   it('按 / 聚焦搜索框，在框里按 Esc 清空并离开', async () => {
     const page = await mountList({})
     try {
@@ -2446,6 +2531,50 @@ describe('VM destructive action confirmations', () => {
       expect(onOpenChange).toHaveBeenCalledWith(false)
     } finally {
       h.unmount()
+    }
+  })
+
+  it('抽屉里不经弹窗的写操作也算在途写入', async () => {
+    const { VmWriteGuard } = await import('./vm-write-guard')
+    const { QueryClientProvider } = await vi.importActual<
+      typeof import('@tanstack/react-query')
+    >('@tanstack/react-query')
+    const h = await setupStatefulQueryHarness()
+    // 渲染器不支持 useContext；这里只关心写请求，页面能力取可写。
+    vi.doMock('@/features/auth/capabilities', () => ({
+      usePanelCapabilities: () => ({ readOnly: false }),
+    }))
+    const { SchedulableSwitch } = await import('./schedulable-switch')
+    let finish!: (value: unknown) => void
+    h.apiMock.mockImplementation(
+      () => new Promise((resolve) => (finish = resolve))
+    )
+    const blocked = () => {
+      detailHarness.blockers = []
+      renderToStaticMarkup(
+        <QueryClientProvider client={h.client}>
+          <VmWriteGuard />
+        </QueryClientProvider>
+      )
+      return detailHarness.blockers.length > 0
+    }
+    try {
+      const tree = h.render(SchedulableSwitch, {
+        vmId: 'vm-01',
+        schedulable: true,
+      })
+      expect(blocked()).toBe(false)
+      const toggle = findAll(tree, (el) => 'onCheckedChange' in el.props)[0]
+        .props.onCheckedChange as (next: boolean) => void
+      toggle(false)
+      await vi.waitFor(() => expect(h.apiMock).toHaveBeenCalledTimes(1))
+      expect(blocked()).toBe(true)
+      finish({ ok: true })
+      await vi.waitFor(() => expect(h.client.isMutating()).toBe(0))
+      expect(blocked()).toBe(false)
+    } finally {
+      h.unmount()
+      vi.doUnmock('@/features/auth/capabilities')
     }
   })
 

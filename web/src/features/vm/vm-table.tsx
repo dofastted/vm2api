@@ -19,6 +19,7 @@ import {
 } from '@/lib/vm-status'
 import { vmCacheHitPct, vmTotalCost } from '@/lib/vm-usage'
 import {
+  leftPct,
   vmWindows,
   matchesZone,
   type VmZoneFilter,
@@ -69,7 +70,7 @@ export function sortVms(
     const now = Date.now()
     for (const vm of vms) {
       const used = vmWindows(vm, now).find((w) => w.key === '5h')?.pct
-      if (used != null) remain.set(vm, 100 - used)
+      if (used != null) remain.set(vm, leftPct(used))
     }
   }
   const val = (vm: Vm): number | string => {

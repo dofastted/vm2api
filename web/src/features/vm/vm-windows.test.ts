@@ -9,6 +9,7 @@ import {
   slotAction,
   slotQuota,
   slotReason,
+  windowLeft,
 } from './vm-brief-model'
 import {
   codexWindowMode,
@@ -195,6 +196,21 @@ describe('vmWindows', () => {
     )
     expect(pro.map((w) => w.key)).toEqual(['5h', '7d', 'fable'])
     expect(pro[2].pct).toBe(20)
+  })
+
+  it('Fable 的重置时间过了就待刷新，不再给旧读数', () => {
+    const at = Date.parse('2026-12-20T12:00:00Z')
+    const slot = vm({
+      subscription_type: 'max',
+      utilization_7d_oi: 0.3,
+      reset_7d_oi: new Date(at).toISOString(),
+    })
+    const fable = (now: number) =>
+      vmWindows(slot, now).find((w) => w.key === 'fable')
+    expect(fable(at - 60_000)).toMatchObject({ pct: 30, note: null })
+    expect(fable(at)).toMatchObject({ pct: null, note: '待刷新', reset: null })
+    expect(windowLeft(slot, 'fable', at - 60_000)).toBe(70)
+    expect(windowLeft(slot, 'fable', at)).toBeNull()
   })
 
   it('shows an unknown Fable window as unprobed instead of zero', () => {
@@ -502,6 +518,14 @@ describe('简明巡检的额度、原因与主按钮', () => {
       { key: '5h', left: null, note: '待刷新' },
       { key: '7d', left: 60 },
       { key: 'fable', left: null },
+    ])
+    // 超额用量（1.04 即 104%）就是用完了，不出现负的剩余。
+    expect(
+      readings(vm({ utilization_5h: 1.04, utilization_7d_oi: 1.04 }))
+    ).toMatchObject([
+      { key: '5h', left: 0, note: null },
+      { key: '7d', left: 60 },
+      { key: 'fable', left: 0, note: null },
     ])
     expect([50, 20, 5].map(quotaLevel)).toEqual([undefined, 'low', 'out'])
   })

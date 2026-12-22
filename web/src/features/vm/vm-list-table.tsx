@@ -672,13 +672,21 @@ function GeminiModelsCell({ r, now }: { r: RowData; now: number }) {
   const geoSource = classifyGeoSource(geo?.source)
   const displayModelId = (m: (typeof availability.models)[number]): string =>
     m.provider === 'google' ? m.publicId : m.rawId
+  // 主文写了额度不可信（快照过期、未知等），悬停提示也不给旧余量和旧重置时间。
+  const untrusted =
+    quota.kind === 'text' || env.quota_status?.snapshot_state === 'unknown'
+  const models = untrusted
+    ? availability.models.map((m) => ({
+        ...m,
+        remainingFraction: null,
+        resetAt: null,
+      }))
+    : availability.models
   const modelDetailLines =
     discovered &&
     count > 0 &&
-    availability.models.some(
-      (m) => m.exhausted || m.remainingFraction != null || m.resetAt
-    )
-      ? availability.models.map((m) => {
+    models.some((m) => m.exhausted || m.remainingFraction != null || m.resetAt)
+      ? models.map((m) => {
           const status = m.exhausted
             ? '已耗尽'
             : m.remainingFraction != null

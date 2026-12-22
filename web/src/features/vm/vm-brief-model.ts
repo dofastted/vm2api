@@ -26,6 +26,7 @@ import { restrictionTitle } from './clear-restriction'
 import type { VmPerms } from './vm-perms'
 import {
   codexWindowMode,
+  leftPct,
   needsAttention,
   vmListState,
   vmWindows,
@@ -85,7 +86,7 @@ export type SlotQuota =
 
 /** 后端给的是已用，界面统一写剩余；换算只在这里做一次。 */
 export function quotaReading(w: WindowReadout): QuotaReading {
-  const left = w.note == null && w.pct != null ? 100 - w.pct : null
+  const left = w.note == null && w.pct != null ? leftPct(w.pct) : null
   return {
     key: w.key,
     label: w.label,

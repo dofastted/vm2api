@@ -2688,6 +2688,29 @@ describe('状态、额度与占位', () => {
     expect(detail).toContain('gemini-3.1-flash-image')
     for (const left of ['85%', '35%', '15%']) expect(detail).toContain(left)
 
+    // 快照过期时，悬停提示也不留旧余量和旧重置时间。
+    expect(table).toContain('gemini-2.5-pro：余 35%（重置 ')
+    const staleTable = html(
+      <Table
+        vms={[
+          geminiSlot({
+            ...env,
+            quota_status: {
+              state: 'partial',
+              snapshot_state: 'stale',
+              model_count: 4,
+              exhausted_models: ['gemini-3.1-flash-image'],
+              unknown_count: 0,
+              reset_at: null,
+              checked_at: null,
+            },
+          }),
+        ]}
+      />
+    )
+    expect(staleTable).toContain('gemini-3.1-flash-image：已耗尽')
+    expect(staleTable).not.toMatch(/余 \d+%|（重置 /)
+
     // 快照未知时写原因，不画任何比例。
     const unknownVm = geminiSlot(unknownEnv)
     for (const view of [
@@ -2714,6 +2737,40 @@ describe('状态、额度与占位', () => {
       expect(view).toContain('按量计费')
       expect(view).not.toContain('data-gemini-family-strip')
       expect(view).not.toContain('data-gemini-row-quota')
+    }
+  })
+
+  it('超额用量按用完显示，不出现负的剩余和负宽度', () => {
+    const over: Vm = {
+      id: 'vm-over',
+      email: 'over@example.com',
+      has_token: true,
+      subscription_type: 'max',
+      utilization_5h: 1.04,
+      utilization_7d: 1.04,
+      utilization_7d_oi: 1.04,
+    }
+    for (const view of [
+      html(<Table vms={[over]} />),
+      html(<Brief vms={[over]} />),
+      html(<Drawer vm={over} />),
+      html(
+        <VmPosture
+          vms={[over]}
+          kind='claude'
+          filter='all'
+          showGoogle
+          onFilter={noop}
+          onPlatform={noop}
+        />
+      ),
+      html(
+        <VmKpiBand vms={[over]} kind='claude' filter='all' onFilter={noop} />
+      ),
+    ]) {
+      expect(textOf(view)).toMatch(/(?<![\d.])0%/)
+      expect(textOf(view)).not.toMatch(/-\d+(?:\.\d+)?%/)
+      expect(view).not.toMatch(/width:\s*-/)
     }
   })
 

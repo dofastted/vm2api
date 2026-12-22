@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type { Vm } from '@/types/panel-vm'
@@ -122,7 +122,7 @@ import {
   type WindowReadout,
 } from './vm-rack-model'
 import { VmSchedulingBlock } from './vm-scheduling'
-import { useCloseGuard } from './vm-write-guard'
+import { useCloseGuard, useWriteBusy } from './vm-write-guard'
 import { windowTiming } from './window-timing'
 
 const DEGRADATION_PLUGIN = 'openai-degraded'
@@ -432,7 +432,7 @@ function GeminiGroups({ vm, now }: { vm: Vm; now: number }) {
                     (reset > 0 && reset <= now)
                   )
                     return `${label} 未探测`
-                  const left = `${label} ${Math.round(win.remaining_fraction * 100)}%`
+                  const left = `${label} ${Math.round(Math.max(0, Math.min(1, win.remaining_fraction)) * 100)}%`
                   return reset > now
                     ? `${left}（${shortWait(win.reset_at, now)}）`
                     : left
@@ -1341,10 +1341,11 @@ export function VmDrawer({
   const guard = useCloseGuard((open) => {
     if (!open) onClose()
   })
+  const busy = useWriteBusy()
   const at = shown ? order.indexOf(shown.id) : -1
   const step = (to: number) => {
     const id = order[to]
-    if (id == null) return
+    if (id == null || busy('切换')) return
     onOpen(id)
     document
       .querySelector(`[data-vm-row="${CSS.escape(id)}"]`)
@@ -1404,19 +1405,18 @@ export function VmDrawer({
               <SheetDescription className='sr-only'>
                 {shown.id} 的状态、额度、调度和全部操作
               </SheetDescription>
+              {/* 每台单独挂载，进行中的状态不带到下一台；翻页按钮留在外面，焦点不丢。 */}
               <VmDrawerHead
+                key={shown.id}
                 vm={shown}
                 now={now}
                 onOpen={(next, to) => onOpen(next.id, to)}
               />
             </header>
-            <VmDrawerBody
-              key={shown.id}
-              vm={shown}
-              now={now}
-              section={section}
-            />
-            <VmDrawerFoot vm={shown} />
+            <Fragment key={shown.id}>
+              <VmDrawerBody vm={shown} now={now} section={section} />
+              <VmDrawerFoot vm={shown} />
+            </Fragment>
           </>
         ) : null}
       </SheetContent>

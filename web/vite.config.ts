@@ -120,6 +120,13 @@ export default defineConfig({
               includeDependenciesRecursively: false,
               priority: 12,
             },
+            // 页面外框和页头几乎每页都要，固定放一起，免得各页多一次小请求。
+            {
+              name: 'page-header',
+              test: /[\\/]src[\\/]components[\\/](?:layout[\\/]main|page-header)\.tsx$/,
+              includeDependenciesRecursively: false,
+              priority: 5,
+            },
             {
               name: 'credential-lifecycle',
               test: /[\\/]src[\\/]features[\\/](?:lifecycles[\\/]labels|vm[\\/]credential-lifecycle-panel)\.tsx?$/,

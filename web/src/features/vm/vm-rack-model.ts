@@ -127,6 +127,11 @@ export function codexWindowMode(vm: Vm): CodexWindowMode {
   return evidence === 'unconfirmed' ? 'standard' : evidence
 }
 
+/** 已用换算成剩余。上游会给超过 100% 的已用，剩余最少是 0。 */
+export function leftPct(used: number): number {
+  return Math.max(0, Math.min(100, 100 - used))
+}
+
 /** 5H → 7D → Fable；Codex 若为自定义周期（如 24h）或仅探测到 7d 的单周号则只按实际窗口展示；Gemini API Key 无订阅窗口。 */
 export function vmWindows(vm: Vm, now = 0): WindowReadout[] {
   if (vm.gemini?.auth_method === 'api_key') return []
@@ -178,13 +183,15 @@ export function vmWindows(vm: Vm, now = 0): WindowReadout[] {
   if (vm.gemini || codex) return windows
   const fable = fableRow(vm)
   if (fable) {
-    windows.push({
-      key: 'fable',
-      label: 'Fable',
-      pct: fable.kind === 'bar' ? fable.pct : null,
-      note: fable.kind === 'note' ? fable.text : null,
-      reset: vm.reset_7d_oi,
-    })
+    windows.push(
+      read({
+        key: 'fable',
+        label: 'Fable',
+        pct: fable.kind === 'bar' ? fable.pct : null,
+        note: fable.kind === 'note' ? fable.text : null,
+        reset: vm.reset_7d_oi,
+      })
+    )
   }
   return windows
 }
