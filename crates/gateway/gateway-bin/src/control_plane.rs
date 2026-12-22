@@ -160,6 +160,7 @@ impl GatewayTopologyTrigger {
 
     fn invalidate(&self, inv: vm2_store::cache::Invalidation) {
         if let Some(ref wake) = self.resync_wake {
+            tracing::info!(source = "control_plane", "resync_wake");
             wake.notify_one();
         }
         self.cache.invalidate(inv);

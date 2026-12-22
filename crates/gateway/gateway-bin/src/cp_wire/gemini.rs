@@ -739,6 +739,16 @@ pub fn environment_restriction_of(node: Option<&LiveNodeSnapshot>, now: u64) -> 
 
 #[async_trait]
 impl SchedulerView for DispatchSchedulerView {
+    fn known_environment_count(&self) -> usize {
+        self.engine
+            .config_snapshot()
+            .raw
+            .nodes
+            .iter()
+            .filter(|node| node.node_type == scheduler_proto::NodeType::GeminiEnv)
+            .count()
+    }
+
     fn invalidate_catalog_cache(&self) {
         (self.on_resync)("gemini_catalog_invalidate");
     }
@@ -1742,6 +1752,44 @@ fn panel_deps(
     deps
 }
 
+/// Observe raw panel/background reads before filtering, enrichment and SWR caching.
+struct ObservedHost {
+    client: Arc<HostClient>,
+    on_resync: ResyncCallback,
+}
+
+#[async_trait]
+impl HostApi for ObservedHost {
+    async fn call(&self, op: &str, payload: Value) -> Result<Value, PanelError> {
+        self.call_with_timeout(op, payload, None).await
+    }
+
+    async fn call_with_timeout(
+        &self,
+        op: &str,
+        payload: Value,
+        timeout_ms: Option<f64>,
+    ) -> Result<Value, PanelError> {
+        let view = self
+            .client
+            .call_with_timeout(op, payload, timeout_ms)
+            .await?;
+        if op == "list"
+            && view["ok"] != false
+            && view["environments"].as_array().is_some_and(|envs| {
+                envs.iter().all(|env| {
+                    env["id"]
+                        .as_str()
+                        .is_some_and(vm2_gemini_admin::panel::valid_id)
+                })
+            })
+        {
+            (self.on_resync)("gemini_host_list_ok");
+        }
+        Ok(view)
+    }
+}
+
 /// Inputs of [`build`].
 pub struct GeminiInputs<'a> {
     pub env: &'a vm2_core::EnvMap,
@@ -1785,7 +1833,10 @@ pub async fn build(i: GeminiInputs<'_>) -> GeminiPlane {
         HostClient::new(host_sock)
             .with_platform_check(i.env.get("VM2D_TEST_GEMINI_ANY_PLATFORM") != Some("1")),
     );
-    let host: Arc<dyn HostApi> = Arc::clone(&host_client) as Arc<dyn HostApi>;
+    let host: Arc<dyn HostApi> = Arc::new(ObservedHost {
+        client: Arc::clone(&host_client),
+        on_resync: Arc::clone(&i.on_resync),
+    });
     let maintenance = Arc::new(MaintenanceClient::new(maint_sock));
 
     let (kv_pg, kv_dyn): (
@@ -3118,7 +3169,16 @@ mod tests {
                 .with_retry_delays(Vec::new()),
         );
         let (svc, _pers) = make_proxy_service(Vec::new());
-        let mut deps = GeminiPanelDeps::new(host_client.clone(), Arc::new(StubMaintenance));
+        let hints = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let recorded = hints.clone();
+        let observed = Arc::new(ObservedHost {
+            client: host_client.clone(),
+            on_resync: Arc::new(move |reason| {
+                assert_eq!(reason, "gemini_host_list_ok");
+                recorded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }),
+        });
+        let mut deps = GeminiPanelDeps::new(observed, Arc::new(StubMaintenance));
         deps.proxy_pool = Some(Arc::new(ServiceProxyView::new(svc)));
         deps.catalog = Arc::new(GeminiEnvCatalog {
             policy: Arc::new(vm2_catalog::Live::new(
@@ -3174,6 +3234,7 @@ mod tests {
         );
 
         eprintln!("150-env UDS inventory {:?}", started.elapsed());
+        assert_eq!(hints.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
         // 2. Real chunked >1.5 MiB `/list` -> `GET /api/panel/suppliers` aggregation includes all 150 Gemini suppliers!
         let listed = HostApi::call(host_client.as_ref(), "list", json!({}))

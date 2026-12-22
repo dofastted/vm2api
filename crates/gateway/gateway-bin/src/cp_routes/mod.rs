@@ -91,6 +91,7 @@ impl CpRoutesState {
             }
         }
         if let Some(ref wake) = self.resync_wake {
+            tracing::info!(source = "control_plane_route", "resync_wake");
             wake.notify_one();
         }
         self.vm2_store
