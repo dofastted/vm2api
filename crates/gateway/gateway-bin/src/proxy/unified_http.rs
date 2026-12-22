@@ -510,7 +510,7 @@ async fn handle_unified_http_inner(
 
     tracing::debug!(target: "gateway_dispatch::auth_start", request_id = %req_id);
     let consume_rpm = !endpoint_kind.is_count_tokens();
-    let (api_key, rpm_reservation) = match authenticate_and_gate_quota_inner(
+    let (api_key, rpm_reservation, ingress_permit) = match authenticate_and_gate_quota_inner(
         dp,
         state.rate_limiter.as_ref(),
         &parts.headers,
@@ -600,6 +600,8 @@ async fn handle_unified_http_inner(
                 "pre-commit deadline ({ingress_deadline_ms}ms) exceeded waiting for concurrency slot"
             ),
         );
+    } else if let Some(permit) = ingress_permit {
+        permit
     } else {
         match tokio::time::timeout_at(
             req_deadline,
@@ -702,15 +704,17 @@ async fn handle_unified_http_inner(
         Arc::clone(&inflight) as Arc<dyn std::any::Any + Send + Sync>;
     let failover = Arc::clone(&dp.failover);
     let pre_commit_keepalive = keepalive_plan.as_ref().map(|plan| plan.committed.clone());
+    let quota_hint_clear = conc_permit.quota_hint_clear();
     let exec = async move {
         failover
-            .execute_unified_with_replay(
+            .execute_unified_admitted(
                 ingress,
                 Some(ingress_started_at),
                 Some(req_deadline_std),
                 Some(inflight_token),
                 pre_commit_keepalive,
                 None,
+                quota_hint_clear,
             )
             .await
     };

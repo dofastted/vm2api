@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+mod admission;
 mod billing;
 mod concurrency_rpm;
 mod images;
@@ -542,7 +543,27 @@ impl AuthStore for GatewayAuthStore {
         key_id: &str,
         request_id: &str,
     ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
-        self.reserve_request_quota_impl(key_id, request_id).await
+        self.reserve_request_quota_impl(key_id, request_id, false)
+            .await
+    }
+
+    async fn reserve_after_admission(
+        &self,
+        key_id: &str,
+        request_id: &str,
+        hint_clear: bool,
+    ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+        self.reserve_request_quota_impl(key_id, request_id, hint_clear)
+            .await
+    }
+
+    async fn admit_ingress(
+        &self,
+        key: &ApiKeyAuthRecord,
+        now_ms: u64,
+        request_id: &str,
+    ) -> Result<(RpmCheckResult, Option<ConcurrencyPermit>), StoreError> {
+        self.admit_ingress_impl(key, now_ms, request_id).await
     }
 
     fn image_billing_pool(&self) -> Option<&crate::PgPool> {

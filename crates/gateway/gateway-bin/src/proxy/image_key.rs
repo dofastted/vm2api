@@ -245,7 +245,7 @@ pub(super) async fn dispatch(
             return p2_routes::handle_me_usage(state, dp, req.headers(), req.uri()).await;
         }
         KeyOperation::Models => {
-            let (key, _) = match super::auth_quota::authenticate_and_gate_quota_inner(
+            let (key, _, _) = match super::auth_quota::authenticate_and_gate_quota_inner(
                 dp,
                 None,
                 req.headers(),
@@ -343,7 +343,7 @@ pub(super) async fn dispatch(
     }
     let id = format!("img_{}", uuid::Uuid::new_v4().simple());
     let execute = async {
-        let (key, _) = super::auth_quota::authenticate_and_gate_quota_inner(
+        let (key, _, _) = super::auth_quota::authenticate_and_gate_quota_inner(
             dp,
             state.rate_limiter.as_ref(),
             &parts.headers,
