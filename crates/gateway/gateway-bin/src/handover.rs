@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{Notify, OnceCell};
+use tokio::sync::Notify;
 use tracing::{error, info, warn};
 
 /// Upper bound for waiting on must-finish leader runs during `SIGUSR1` (ported from `vm2d`).
@@ -339,7 +339,13 @@ pub struct HandoverCoordinator {
     load_writer: Mutex<Option<LoadWriter>>,
     load_reader: Mutex<Option<LoadReader>>,
     codex_takeover_started: Mutex<Option<tokio::time::Instant>>,
-    exclusive_pass: OnceCell<()>,
+    exclusive_pass: tokio::sync::Mutex<ExclusivePass>,
+}
+
+enum ExclusivePass {
+    Pending,
+    RetryCodex,
+    Complete,
 }
 
 fn resolve_entrypoint_bin() -> PathBuf {
@@ -401,7 +407,7 @@ impl HandoverCoordinator {
             load_writer: Mutex::new(None),
             load_reader: Mutex::new(None),
             codex_takeover_started: Mutex::new(None),
-            exclusive_pass: OnceCell::new(),
+            exclusive_pass: tokio::sync::Mutex::new(ExclusivePass::Pending),
         }
     }
 
@@ -838,7 +844,12 @@ impl HandoverCoordinator {
         .await
         .is_err()
         {
-            warn!("[handover] demote did not finish before the release deadline");
+            // bg-deploy restarts the incumbent on a failed release. Never give the peer
+            // permission to mutate gates while an old SSH or certificate write can finish.
+            warn!("[handover] demotion timed out; retaining bootstrap lock");
+            self.events
+                .stdout(&events::handover_released(false, self.in_flight_count()));
+            return false;
         }
 
         self.set_role(GatewayRole::Draining);
@@ -874,7 +885,7 @@ impl HandoverCoordinator {
         engine: Option<&Arc<SchedulerEngine>>,
         scheduler_store: Option<&Arc<SchedulerPersistenceStore>>,
     ) -> bool {
-        self.handle_sigusr2_bluegreen(node, engine, scheduler_store, &[], None, async {})
+        self.handle_sigusr2_bluegreen(node, engine, scheduler_store, &[], None, async { Ok(()) })
             .await
     }
 
@@ -892,7 +903,7 @@ impl HandoverCoordinator {
         promote_control_plane: PFut,
     ) -> bool
     where
-        PFut: Future<Output = ()>,
+        PFut: Future<Output = Result<(), String>>,
     {
         if self.role() != GatewayRole::Standby {
             return false;
@@ -990,11 +1001,24 @@ impl HandoverCoordinator {
         }
         self.set_role(GatewayRole::Leader);
         if self.bluegreen_enabled && node.is_none() {
-            self.start_load_reader(on_peer_gone);
             self.events
                 .stdout(&events::standby_activate("SIGUSR2", activation_tasks));
         }
-        promote_control_plane.await;
+        if let Err(err) = promote_control_plane.await {
+            warn!(error = %err, "control-plane promotion failed on SIGUSR2; aborting standby activation");
+            self.set_role(GatewayRole::Standby);
+            *self.codex_takeover_started.lock() = None;
+            if let Some(eng) = engine {
+                eng.set_role(Role::Standby);
+            }
+            #[cfg(unix)]
+            let _ = self.unlock_bootstrap_fd();
+            self.events.stderr(&events::standby_activate_failed(&err));
+            return false;
+        }
+        if self.bluegreen_enabled && node.is_none() {
+            self.start_load_reader(on_peer_gone);
+        }
         self.events.stdout(&events::standby_activated());
         true
     }
@@ -1036,8 +1060,13 @@ impl HandoverCoordinator {
         }
     }
 
-    /// `SIGHUP` or `handover-peer-gone`: `run_exclusive_pass()` — runs at most once per process
-    /// (`vm2d/src/app.rs:506-536`).
+    /// `SIGHUP` or `handover-peer-gone`: `run_exclusive_pass()`.
+    ///
+    /// One-shot host handover tasks (`stop_load_reader`, `entrypoint_sync`, `mark_exclusive`,
+    /// `wrap_sync`) execute at most once per process via `self.exclusive_pass`, while shared Codex
+    /// kernel recovery (`recycle_codex`) stays retryable across subsequent `SIGHUP` / peer-gone
+    /// notifications until it completes without failures (preventing an early `SIGHUP` or
+    /// transient socket race from permanently stranding shared Codex).
     pub async fn run_exclusive_pass<CFut, MFut>(
         &self,
         deferred_keys: Vec<String>,
@@ -1048,32 +1077,63 @@ impl HandoverCoordinator {
         CFut: Future<Output = Value>,
         MFut: Future<Output = Vec<String>>,
     {
-        if self.role() != GatewayRole::Leader && !self.exclusive_pass.initialized() {
+        // SIGHUP and peer-gone can arrive together. Serialize the retry as well as the
+        // initial pass so a late failed attempt cannot rearm a verified recovery.
+        let mut pass = self.exclusive_pass.lock().await;
+        if self.role() != GatewayRole::Leader || matches!(*pass, ExclusivePass::Complete) {
             return;
         }
-        self.exclusive_pass
-            .get_or_init(|| async move {
-                self.stop_load_reader();
-                let (synced, wrap_changed) = self.entrypoint_sync().await;
-                let codex_recycled = recycle_codex.await;
-                let done = mark_exclusive.await;
-                *self.codex_takeover_started.lock() = None;
-                if wrap_changed && self.auto_sync_wrap {
-                    if let Some((ok, err, failed)) = wrap_sync {
-                        let failed: Vec<Value> = failed.into_iter().take(20).collect();
-                        self.events
-                            .stdout(&events::handover_wrap_sync(ok, err.as_deref(), failed));
-                    }
-                }
-                self.events.stdout(&events::handover_exclusive(
-                    synced,
-                    wrap_changed,
-                    codex_recycled,
-                    &deferred_keys,
-                    &done,
-                ));
-            })
-            .await;
+        let initial = matches!(*pass, ExclusivePass::Pending);
+        let (synced, wrap_changed) = if initial {
+            self.stop_load_reader();
+            self.entrypoint_sync().await
+        } else {
+            (true, false)
+        };
+        let codex_recycled = recycle_codex.await;
+        let done = if initial {
+            let done = mark_exclusive.await;
+            *self.codex_takeover_started.lock() = None;
+            done
+        } else {
+            Vec::new()
+        };
+        let is_codex_verified = |v: &Value| -> bool {
+            if let Some(verified) = v.get("verified").and_then(Value::as_bool) {
+                return verified;
+            }
+            let failed_empty = v
+                .get("failed")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty);
+            let deferred_empty = v
+                .get("deferred")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty);
+            let no_skip = v
+                .get("skipped_reason")
+                .is_none_or(|s| s.is_null() || s.as_str().is_some_and(|x| x.is_empty()));
+            failed_empty && deferred_empty && no_skip
+        };
+        *pass = if is_codex_verified(&codex_recycled) {
+            ExclusivePass::Complete
+        } else {
+            ExclusivePass::RetryCodex
+        };
+        if wrap_changed && self.auto_sync_wrap {
+            if let Some((ok, err, failed)) = wrap_sync {
+                let failed: Vec<Value> = failed.into_iter().take(20).collect();
+                self.events
+                    .stdout(&events::handover_wrap_sync(ok, err.as_deref(), failed));
+            }
+        }
+        self.events.stdout(&events::handover_exclusive(
+            synced,
+            wrap_changed,
+            codex_recycled,
+            &deferred_keys,
+            &done,
+        ));
     }
 
     /// Blue-green Step 6 (`SIGHUP`): forward `SIGHUP` to Node (when hosted) or run the pure-Rust
@@ -1679,6 +1739,243 @@ mod tests {
             let _ = other.unlock_bootstrap_fd();
         }
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn p1_9_sighup_retries_failed_codex_recovery_without_rerunning_once_only_exclusive() {
+        use serde_json::json;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-handover-codex-retry-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let coord =
+            HandoverCoordinator::with_options(GatewayRole::Leader, None, tmp.clone(), false, 100);
+        let mark_calls = Arc::new(AtomicUsize::new(0));
+        let codex_calls = Arc::new(AtomicUsize::new(0));
+
+        // 1st SIGHUP: shared Codex recovery fails (e.g. old peer hadn't exited yet).
+        let mc1 = Arc::clone(&mark_calls);
+        let cc1 = Arc::clone(&codex_calls);
+        coord
+            .run_exclusive_pass(
+                vec!["deferred-a".into()],
+                async move {
+                    cc1.fetch_add(1, Ordering::AcqRel);
+                    json!({ "recycled_shared": false, "failed": ["shared"] })
+                },
+                async move {
+                    mc1.fetch_add(1, Ordering::AcqRel);
+                    vec!["deferred-a".into()]
+                },
+                None,
+            )
+            .await;
+        assert_eq!(mark_calls.load(Ordering::Acquire), 1);
+        assert_eq!(codex_calls.load(Ordering::Acquire), 1);
+
+        // 2nd SIGHUP after old peer exits: MUST retry recycle_codex, MUST NOT re-run mark_exclusive!
+        let mc2 = Arc::clone(&mark_calls);
+        let cc2 = Arc::clone(&codex_calls);
+        coord
+            .run_exclusive_pass(
+                vec!["deferred-a".into()],
+                async move {
+                    cc2.fetch_add(1, Ordering::AcqRel);
+                    json!({ "recycled_shared": true, "failed": [] })
+                },
+                async move {
+                    mc2.fetch_add(1, Ordering::AcqRel);
+                    vec!["deferred-a".into()]
+                },
+                None,
+            )
+            .await;
+        assert_eq!(
+            mark_calls.load(Ordering::Acquire),
+            1,
+            "once-per-process mark_exclusive must run only once"
+        );
+        assert_eq!(
+            codex_calls.load(Ordering::Acquire),
+            2,
+            "failed Codex recovery must retry on subsequent SIGHUP"
+        );
+
+        // 3rd SIGHUP once recovery succeeded: no redundant recycle needed.
+        let mc3 = Arc::clone(&mark_calls);
+        let cc3 = Arc::clone(&codex_calls);
+        coord
+            .run_exclusive_pass(
+                vec![],
+                async move {
+                    cc3.fetch_add(1, Ordering::AcqRel);
+                    json!({ "recycled_shared": false, "failed": [] })
+                },
+                async move {
+                    mc3.fetch_add(1, Ordering::AcqRel);
+                    vec![]
+                },
+                None,
+            )
+            .await;
+        assert_eq!(mark_calls.load(Ordering::Acquire), 1);
+        assert_eq!(codex_calls.load(Ordering::Acquire), 2);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn p1_h_sighup_keeps_retry_armed_on_missing_binary_and_deferred_until_verified() {
+        use serde_json::json;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-handover-p1h-{}-{}",
+            std::process::id(),
+            vm2_jscompat::time::now_millis()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let coord =
+            HandoverCoordinator::with_options(GatewayRole::Leader, None, tmp.clone(), false, 100);
+        let codex_calls = Arc::new(AtomicUsize::new(0));
+
+        // 1st SIGHUP: binary_missing -> failed=[] but verified=false -> MUST stay armed!
+        let c1 = Arc::clone(&codex_calls);
+        coord
+            .run_exclusive_pass(
+                vec![],
+                async move {
+                    c1.fetch_add(1, Ordering::AcqRel);
+                    json!({
+                        "recycled": [],
+                        "deferred": [],
+                        "failed": [],
+                        "checked": false,
+                        "skipped_reason": "binary_missing",
+                        "verified": false
+                    })
+                },
+                async { vec![] },
+                None,
+            )
+            .await;
+        assert_eq!(codex_calls.load(Ordering::Acquire), 1);
+
+        // 2nd SIGHUP: inflight_busy (deferred=["shared"]) -> MUST stay armed!
+        let c2 = Arc::clone(&codex_calls);
+        coord
+            .run_exclusive_pass(
+                vec![],
+                async move {
+                    c2.fetch_add(1, Ordering::AcqRel);
+                    json!({
+                        "recycled": [],
+                        "deferred": ["shared"],
+                        "failed": [],
+                        "checked": false,
+                        "skipped_reason": "inflight_busy",
+                        "verified": false
+                    })
+                },
+                async { vec![] },
+                None,
+            )
+            .await;
+        assert_eq!(codex_calls.load(Ordering::Acquire), 2);
+
+        // 3rd SIGHUP: verified=true -> latches completion!
+        let c3 = Arc::clone(&codex_calls);
+        coord
+            .run_exclusive_pass(
+                vec![],
+                async move {
+                    c3.fetch_add(1, Ordering::AcqRel);
+                    json!({
+                        "recycled": ["shared"],
+                        "deferred": [],
+                        "failed": [],
+                        "checked": true,
+                        "skipped_reason": null,
+                        "verified": true
+                    })
+                },
+                async { vec![] },
+                None,
+            )
+            .await;
+        assert_eq!(codex_calls.load(Ordering::Acquire), 3);
+
+        // 4th SIGHUP: already verified -> does not re-run.
+        let c4 = Arc::clone(&codex_calls);
+        coord
+            .run_exclusive_pass(
+                vec![],
+                async move {
+                    c4.fetch_add(1, Ordering::AcqRel);
+                    json!({ "verified": true })
+                },
+                async { vec![] },
+                None,
+            )
+            .await;
+        assert_eq!(codex_calls.load(Ordering::Acquire), 3);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn p1_2_sigusr2_control_plane_promotion_failure_aborts_and_unlocks() {
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-handover-p12-fail-{}-{}",
+            std::process::id(),
+            vm2_jscompat::time::now_millis()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let engine = Arc::new(SchedulerEngine::new(
+            scheduler_core::EngineOptions::default(),
+        ));
+        engine.set_role(Role::Standby);
+        let coord =
+            HandoverCoordinator::with_options(GatewayRole::Standby, None, tmp.clone(), true, 100);
+        let promoted = coord
+            .handle_sigusr2_bluegreen(
+                None,
+                Some(&engine),
+                None,
+                &["cluster".to_owned()],
+                None,
+                async { Err("cluster promotion failed: simulated pg error".to_owned()) },
+            )
+            .await;
+        assert!(
+            !promoted,
+            "SIGUSR2 must abort and never emit standby-activated when control-plane promotion fails"
+        );
+        assert_eq!(coord.role(), GatewayRole::Standby);
+        assert_eq!(engine.role(), Role::Standby);
+
+        // Lock fd must have been unlocked so another peer or retry can acquire it immediately.
+        #[cfg(unix)]
+        {
+            let other = HandoverCoordinator::with_options(
+                GatewayRole::Standby,
+                None,
+                tmp.clone(),
+                true,
+                100,
+            );
+            assert!(
+                other.try_acquire_leader_lock().unwrap(),
+                "failed control-plane promotion must release bootstrap flock"
+            );
+            let _ = other.unlock_bootstrap_fd();
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

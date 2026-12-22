@@ -19,7 +19,7 @@ use crate::docker_ssh::SshDockerConnector;
 use crate::error::{ClusterError, ClusterResult};
 use crate::js::{to_js, to_serde};
 use crate::node_host::NodeHost;
-use crate::remote_fs::{NameRng, read_remote_file_no_follow, run_remote, write_remote_file};
+use crate::remote_fs::{NameRng, read_remote_file_no_follow, run_remote, write_body};
 use crate::ssh::session::{SshSession, shell_quote};
 
 pub const GATE_CONTAINER: &str = "kin-slot-gate";
@@ -212,6 +212,7 @@ pub struct GateDeploy {
 
 /// Inputs Node reads from globals (`fs.readFileSync(gateBin)`, `isOverlap()`).
 pub struct GateEnv<'a> {
+    pub authority: crate::manager::GateEpoch<'a>,
     /// The gate binary's bytes, or `None` when `gateBin` could not be read.
     pub binary: Option<&'a [u8]>,
     pub gate_bin: &'a str,
@@ -278,6 +279,7 @@ pub async fn ensure_node_gate(
     }
     let mut changed = false;
     if !(running && same) {
+        let _permit = env.authority.enter().await?;
         let dir = format!("{}/gate", host.root);
         let tls = format!("{dir}/tls");
         run_remote(
@@ -293,36 +295,41 @@ pub async fn ensure_node_gate(
         )
         .await?;
         let sftp = open_sftp(s).await?;
-        write_remote_file(
+        env.authority.check()?;
+        write_body(
             &*sftp,
             env.rng,
             &format!("{dir}/kin-slot-gate"),
             binary,
             0o755,
             None,
-            None,
+            &|| env.authority.current(),
         )
         .await?;
-        write_remote_file(
+        env.authority.check()?;
+        write_body(
             &*sftp,
             env.rng,
             &format!("{dir}/gate.json"),
             body.as_bytes(),
             0o600,
             None,
-            None,
+            &|| env.authority.current(),
         )
         .await?;
         if existing.is_some() {
+            env.authority.check()?;
             docker
                 .remove_container(GATE_CONTAINER, true, true)
                 .await
                 .map_err(engine_err)?;
         }
+        env.authority.check()?;
         docker
             .create_container(GATE_CONTAINER, &to_js(&spec))
             .await
             .map_err(engine_err)?;
+        env.authority.check()?;
         docker
             .container_action(GATE_CONTAINER, "start", None)
             .await
@@ -343,18 +350,21 @@ pub async fn remove_node_gate(
     s: &dyn SshSession,
     host: &NodeHost,
     docker: &Engine<SshDockerConnector>,
+    authority: &crate::manager::GateEpoch<'_>,
 ) -> ClusterResult<()> {
-    if docker
+    let exists = docker
         .inspect_container(GATE_CONTAINER)
         .await
         .map_err(engine_err)?
-        .is_some()
-    {
+        .is_some();
+    let _permit = authority.enter().await?;
+    if exists {
         docker
             .remove_container(GATE_CONTAINER, true, true)
             .await
             .map_err(engine_err)?;
     }
+    authority.check()?;
     run_remote(
         s,
         &format!("rm -rf {}", shell_quote(&format!("{}/gate", host.root))),

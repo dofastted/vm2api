@@ -846,7 +846,8 @@ impl SlotTrash {
         }
         // The pinned copy first, verified against the record it belongs to: a copy that is
         // missing or altered refuses the restore with nothing moved.
-        let pinned = self.restore_pin(&name, &entry_dir, &rec_src, &meta.slot_id)?;
+        let (pinned, remote_record) =
+            self.restore_pin(&name, &entry_dir, &rec_src, &meta.slot_id)?;
         let unpin = || {
             if pinned {
                 if let Some(store) = self.spec_store() {
@@ -862,14 +863,29 @@ impl SlotTrash {
             }
         }
         // The record goes last: a slot only "exists" again once its record is back.
-        if Path::new(&rec_src).is_file() {
-            if let Err(e) = fs::rename(&rec_src, &record) {
-                if has_dir {
-                    let _ = fs::rename(&dir, &slot_src);
-                }
-                unpin();
-                return Err(cross(e));
+        let publish = if let Some(mut vm) = remote_record {
+            // Publish a new generation atomically. The original backup remains retryable
+            // until the replacement record is durable in the live tree.
+            vm.set(
+                "slot_generation",
+                crate::lifecycle::remove::fresh_slot_generation(),
+            );
+            crate::vm_file::write_atomic_text(
+                &record,
+                &jsjson::stringify_pretty(&JsValue::Object(vm)),
+                Some(0o600),
+            )
+        } else if Path::new(&rec_src).is_file() {
+            fs::rename(&rec_src, &record)
+        } else {
+            Ok(())
+        };
+        if let Err(e) = publish {
+            if has_dir {
+                let _ = fs::rename(&dir, &slot_src);
             }
+            unpin();
+            return Err(cross(e));
         }
         sync_dir(&vms);
         fs::remove_dir_all(&entry_dir)?;
@@ -877,7 +893,8 @@ impl SlotTrash {
     }
 
     /// Put the entry's `computer-spec/` copy back into the store when the entry's record pins
-    /// a file. `Ok(true)`: written. A record that pins a file needs `computer-spec/<file>` with
+    /// a file. Return the pin status and any remote record needing a fresh generation.
+    /// A record that pins a file needs `computer-spec/<file>` with
     /// the record's digest: without it the entry is damaged (refused, kept), never restored
     /// into a slot that cannot rebuild its computer.
     fn restore_pin(
@@ -886,7 +903,7 @@ impl SlotTrash {
         entry_dir: &str,
         rec_src: &str,
         slot_id: &str,
-    ) -> Result<bool, TrashError> {
+    ) -> Result<(bool, Option<JsObject>), TrashError> {
         let damaged = || TrashError::Damaged(name.to_string());
         // Nothing of an entry is followed through a symlink (Codex round 4 P2-2): `record.json`
         // must be a regular file, `slot/` and `computer-spec/` real directories, when present.
@@ -907,23 +924,26 @@ impl SlotTrash {
         // round 3 P2).
         let record = if has_record {
             match fs::read_to_string(rec_src).map(|t| jsjson::parse(&t)) {
-                Ok(Ok(v @ JsValue::Object(_))) => Some(v),
+                Ok(Ok(JsValue::Object(v))) => Some(v),
                 _ => return Err(damaged()),
             }
         } else {
             None
         };
+        let snap = record
+            .as_ref()
+            .and_then(|v| v.get("computer_spec_snapshot").cloned());
+        let remote = record.filter(|v| v.get("node_id").is_some_and(JsValue::truthy));
         let Some(store) = self.spec_store() else {
-            return Ok(false);
+            return Ok((false, remote));
         };
-        let snap = record.and_then(|v| v.get("computer_spec_snapshot").cloned());
         let file = snap
             .as_ref()
             .and_then(|s| s.get("file"))
             .and_then(JsValue::as_str)
             .map(str::to_string);
         let Some(file) = file else {
-            return Ok(false);
+            return Ok((false, remote));
         };
         if !has_copy {
             return Err(damaged());
@@ -937,7 +957,7 @@ impl SlotTrash {
         store
             .import_slot_pin(slot_id, Path::new(&pin_src), &file, &sha)
             .map_err(|_| TrashError::Damaged(name.to_string()))?;
-        Ok(true)
+        Ok((true, remote))
     }
 
     fn mtime_ms(path: &str) -> Option<i64> {
@@ -1137,6 +1157,39 @@ mod p2_1_trash_executor_tests {
     use super::*;
     use std::path::PathBuf;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn restore_remote_slot_publishes_fresh_generation() {
+        let tmp = std::env::temp_dir().join(format!("vm2-restore-{}", random_hex(8).unwrap()));
+        let vms = tmp.join("vms");
+        fs::create_dir_all(vms.join("vm-restore")).unwrap();
+        let record = vms.join("vm-restore.json");
+        fs::write(
+            &record,
+            r#"{"id":"vm-restore","node_id":"node","slot_generation":"G1","created_at":"old"}"#,
+        )
+        .unwrap();
+        let trash = SlotTrash::new(tmp.to_string_lossy(), Arc::new(crate::util::SystemClock));
+        let archived = trash
+            .trash("vm-restore", TrashReason::Delete, "test")
+            .unwrap();
+        trash
+            .restore_with_executor(&archived.entry, &crate::executor::SlotExecutor::new())
+            .await
+            .unwrap();
+        let restored = jsjson::parse(&fs::read_to_string(record).unwrap()).unwrap();
+        assert!(
+            restored
+                .get("slot_generation")
+                .and_then(JsValue::as_str)
+                .is_some_and(|g| !g.is_empty() && g != "G1")
+        );
+        assert_eq!(
+            restored.get("created_at").and_then(JsValue::as_str),
+            Some("old")
+        );
+        fs::remove_dir_all(tmp).unwrap();
+    }
 
     #[tokio::test]
     async fn p2_1_restore_with_executor_revalidates_entry_identity_after_lock() {

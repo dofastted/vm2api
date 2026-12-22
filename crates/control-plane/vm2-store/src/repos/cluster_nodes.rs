@@ -475,6 +475,43 @@ impl ClusterNodesRepo {
         Ok(committed((), &["cluster_node_direct_links"]))
     }
 
+    /// Recheck the activation after both pool checkout and row-lock acquisition.
+    pub async fn pin_gate_cert(
+        &self,
+        id: &str,
+        cert: &str,
+        matches: impl FnOnce(&DirectLink) -> bool,
+    ) -> Result<Option<Committed<()>>> {
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
+        let Some(row) = tx.query_opt(
+            "SELECT address, port, token, cert_sha256 FROM cluster_node_direct_links WHERE node_id = $1 FOR UPDATE",
+            &[&id],
+        ).await? else {
+            return Ok(None);
+        };
+        let link = DirectLink {
+            address: row.get(0),
+            port: i64::from(row.get::<_, i32>(1)),
+            token: self
+                .store
+                .secret()
+                .maybe_decrypt(row.get::<_, Option<&str>>(2))?,
+            cert_sha256: Some(row.get::<_, Option<String>>(3).filter(|s| !s.is_empty())),
+        };
+        if !matches(&link) {
+            return Ok(None);
+        }
+        tx.execute(
+            "UPDATE cluster_node_direct_links SET cert_sha256 = $1 WHERE node_id = $2",
+            &[&cert, &id],
+        )
+        .await?;
+        tx.commit().await?;
+        self.cache().clear();
+        Ok(Some(committed((), &["cluster_node_direct_links"])))
+    }
+
     /// `clearDirectLinkAsync(id)`.
     pub async fn clear_direct_link(&self, id: &str) -> Result<Committed<bool>> {
         let c = self.store.db().write().await?;
