@@ -753,6 +753,12 @@ fn hash_len_bytes(hasher: &mut Sha256, bytes: &[u8]) {
 /// directly into `Sha256` without allocating a heap `String`. Returns `true` if any non-whitespace
 /// character was emitted.
 fn hash_normalized_text_streaming(hasher: &mut Sha256, input: &str) -> bool {
+    // Long transcripts often arrive already normalized. Hash the original
+    // bytes in one call only when the normalizer would be the identity.
+    if is_normalized_ascii(input.as_bytes()) {
+        hasher.update(input.as_bytes());
+        return !input.is_empty();
+    }
     let mut buf = [0u8; 1024];
     let mut len = 0usize;
     let mut saw_non_ws = false;
@@ -776,6 +782,18 @@ fn hash_normalized_text_streaming(hasher: &mut Sha256, input: &str) -> bool {
             pending_ws = false;
         }
         saw_non_ws = true;
+        // ASCII lowercasing always emits exactly one byte. Keep the same
+        // whitespace and escape state across ASCII and Unicode runs.
+        if ch.is_ascii() {
+            if len == buf.len() {
+                hasher.update(buf.as_slice());
+                len = 0;
+            }
+            buf[len] = ch.to_ascii_lowercase() as u8;
+            len += 1;
+            prev_was_backslash = ch == '\\';
+            continue;
+        }
         for lc in ch.to_lowercase() {
             let need = lc.len_utf8();
             if len + need > buf.len() {
@@ -785,12 +803,28 @@ fn hash_normalized_text_streaming(hasher: &mut Sha256, input: &str) -> bool {
             lc.encode_utf8(&mut buf[len..len + need]);
             len += need;
         }
-        prev_was_backslash = ch == '\\';
+        prev_was_backslash = false;
     }
     if len > 0 {
         hasher.update(&buf[..len]);
     }
     saw_non_ws
+}
+
+fn is_normalized_ascii(bytes: &[u8]) -> bool {
+    let mut previous = b' ';
+    for &byte in bytes {
+        match byte {
+            b' '..=b'~' if !byte.is_ascii_uppercase() => {
+                if byte == b' ' && matches!(previous, b' ' | b'\\') {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        previous = byte;
+    }
+    previous != b' '
 }
 
 fn evict_sliding_window_map(map: &DashMap<String, SlidingWindowBucket>, cutoff: u64, cap: usize) {
@@ -1028,6 +1062,40 @@ mod tests {
                 h_ref.as_slice(),
                 "digest mismatch for {s:?} (expected {expected:?})"
             );
+        }
+    }
+
+    #[test]
+    fn canonical_ascii_digest_keeps_byte_boundaries_and_escapes() {
+        assert!(is_normalized_ascii(b"synthetic question 12 a a"));
+        for byte in 0..=127u8 {
+            for prefix in ["", "x", "x ", "x\\"] {
+                for suffix in ["", " t", "a", "中"] {
+                    let s = format!("{prefix}{}{suffix}", char::from(byte));
+                    let mut h = Sha256::new();
+                    let expected = crate::text_prepare::normalize_text(&s);
+                    assert_eq!(
+                        hash_normalized_text_streaming(&mut h, &s),
+                        !expected.is_empty()
+                    );
+                    assert_eq!(h.finalize(), Sha256::digest(expected.as_bytes()), "{s:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_hash_keeps_whitespace_and_unicode_across_buffer_boundaries() {
+        for size in [1022, 1023, 1024, 1025, 2048] {
+            for tail in [" \tA", " 中İ文", "\\ \n Z", "🚲 \u{000b}B", "ZZ  "] {
+                let input = format!("{}{tail}", "A".repeat(size));
+                let mut hash = Sha256::new();
+                assert!(hash_normalized_text_streaming(&mut hash, &input));
+                assert_eq!(
+                    hash.finalize(),
+                    Sha256::digest(crate::text_prepare::normalize_text(&input))
+                );
+            }
         }
     }
 

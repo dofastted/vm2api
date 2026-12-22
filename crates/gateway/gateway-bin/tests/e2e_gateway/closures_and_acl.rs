@@ -863,6 +863,12 @@ pub(crate) async fn closure_1_3_three_layer_pricing_override_and_multiplatform_e
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["x-request-id"], "req_price_override_1");
+    let ingress = resp.headers()["x-kin-ingress-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(ingress, "req_price_override_1");
 
     wired
         .store
@@ -882,8 +888,8 @@ pub(crate) async fn closure_1_3_three_layer_pricing_override_and_multiplatform_e
         let r = client
             .query_one(
                 "SELECT input_cost, output_cost, web_search_cost, total_cost, price_source
-                 FROM usage_logs WHERE request_id = 'req_price_override_1'",
-                &[],
+                 FROM usage_logs WHERE request_id = $1",
+                &[&ingress],
             )
             .await
             .unwrap();
@@ -1469,6 +1475,12 @@ pub(crate) async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fall
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["x-request-id"], "req_agent_e2e_1");
+    let ingress = resp.headers()["x-kin-ingress-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(ingress, "req_agent_e2e_1");
     assert_eq!(
         resp.headers()
             .get("x-claude-code-session-id")
@@ -1511,8 +1523,8 @@ pub(crate) async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fall
         let r = client
             .query_one(
                 "SELECT protocol, via, input_tokens, output_tokens, total_cost
-                 FROM usage_logs WHERE request_id = 'req_agent_e2e_1'",
-                &[],
+                 FROM usage_logs WHERE request_id = $1",
+                &[&ingress],
             )
             .await
             .unwrap();
@@ -2288,6 +2300,12 @@ pub(crate) async fn legacy_scope_admin_key_managed_proxy_vm_opus_and_503_observa
         .await
         .unwrap();
     assert_eq!(err_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err_resp.headers()["x-request-id"], "req_mp_503_obs");
+    let ingress = err_resp.headers()["x-kin-ingress-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(ingress, "req_mp_503_obs");
     assert!(err_resp.headers().contains_key(header::RETRY_AFTER));
     let err_body_bytes = err_resp.into_body().collect().await.unwrap().to_bytes();
     let err_json: Value = serde_json::from_slice(&err_body_bytes).unwrap();
@@ -2318,8 +2336,8 @@ pub(crate) async fn legacy_scope_admin_key_managed_proxy_vm_opus_and_503_observa
         let r = client
             .query_one(
                 "SELECT status, error_code, user_id, error_details
-                 FROM usage_logs WHERE request_id = 'req_mp_503_obs'",
-                &[],
+                 FROM usage_logs WHERE request_id = $1",
+                &[&ingress],
             )
             .await
             .unwrap();

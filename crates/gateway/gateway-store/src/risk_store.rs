@@ -758,6 +758,7 @@ impl RiskDataStore for RiskSnapshotStore {
         principal: &RiskPrincipal,
     ) -> Result<Option<BanRecord>, StoreError> {
         if !self.bans_warm.load(Ordering::Acquire) {
+            tracing::debug!(target: "gateway_risk::ban_reload", "refreshing cold ban index");
             let _ = self.refresh_all().await;
         }
         let now_ms = current_time_ms();

@@ -274,6 +274,52 @@ pub(crate) fn flatten_headers_lowercase(headers: &http::HeaderMap) -> BTreeMap<S
     out
 }
 
+impl GatewayDataPlane {
+    /// Bind the final billing handle before the first scheduler attempt. Retries and
+    /// streaming tails must clone this handle, never reserve another unit.
+    pub(crate) async fn for_billable_dispatch(
+        &self,
+        key: &ApiKeyAuthRecord,
+        request_id: &str,
+        proto: WireProtocol,
+        deadline: tokio::time::Instant,
+    ) -> Result<Self, Response> {
+        if !self.auth_store.requires_request_reservation(key) {
+            return Ok(self.clone());
+        }
+        let auth_store = match tokio::time::timeout_at(
+            deadline,
+            self.auth_store
+                .reserve_for_dispatch(&key.id, request_id, request_id, false),
+        )
+        .await
+        {
+            Ok(Ok(Some(store))) => store,
+            Ok(Ok(None)) => {
+                return Err(localized_error_response(
+                    proto,
+                    429,
+                    "api_key_quota_exhausted",
+                    "API key request quota exhausted",
+                ));
+            }
+            Ok(Err(_)) | Err(_) => {
+                warn!("request quota reservation unavailable before dispatch");
+                return Err(localized_error_response(
+                    proto,
+                    503,
+                    "quota_unavailable",
+                    "Request quota temporarily unavailable",
+                ));
+            }
+        };
+        Ok(Self {
+            auth_store,
+            ..self.clone()
+        })
+    }
+}
+
 pub(crate) async fn authenticate_and_check_quota(
     dp: &GatewayDataPlane,
     rate_limiter: Option<&GatewayRateLimiter>,
@@ -312,9 +358,10 @@ pub(crate) async fn authenticate_and_peek_quota(
         None,
         None,
         operation,
+        None,
     )
     .await
-    .map(|(rec, _)| rec)
+    .map(|(rec, _, _)| rec)
 }
 
 pub(crate) async fn rollback_rpm_bounded(
@@ -342,11 +389,13 @@ pub(crate) async fn rollback_rpm_bounded(
     }
 }
 
+type AdmissionResult = Result<(RpmCheckResult, Option<ConcurrencyPermit>), StoreError>;
+
 struct PendingRpmChargeGuard {
     handover: Arc<HandoverCoordinator>,
     auth_store: Arc<dyn AuthStore>,
     key_id: CompactString,
-    task: Option<tokio::task::JoinHandle<Result<RpmCheckResult, StoreError>>>,
+    task: Option<tokio::task::JoinHandle<(AdmissionResult, Instant)>>,
 }
 
 impl PendingRpmChargeGuard {
@@ -366,7 +415,8 @@ impl Drop for PendingRpmChargeGuard {
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {
                 let _inflight = inflight;
-                if let Ok(Ok(res)) = task.await {
+                if let Ok((Ok((res, permit)), _)) = task.await {
+                    drop(permit);
                     if let Some(reservation) = res.reservation_for_rollback() {
                         auth_store
                             .rollback_rpm_reservation(key_id.as_str(), reservation)
@@ -398,8 +448,10 @@ pub(crate) async fn authenticate_and_gate_quota(
         None,
         None,
         KeyOperation::Other,
+        None,
     )
     .await
+    .map(|(key, rpm, _)| (key, rpm))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -424,8 +476,10 @@ pub(crate) async fn authenticate_and_gate_quota_bounded(
         Some((handover, deadline, timeout_msg)),
         None,
         KeyOperation::Other,
+        None,
     )
     .await
+    .map(|(key, rpm, _)| (key, rpm))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -439,7 +493,15 @@ pub(super) async fn authenticate_and_gate_quota_inner(
     bound: Option<(&Arc<HandoverCoordinator>, tokio::time::Instant, String)>,
     pre_verified_api_key: Option<ApiKeyAuthRecord>,
     operation: KeyOperation,
-) -> Result<(ApiKeyAuthRecord, Option<RpmReservation>), Response> {
+    ingress: Option<&str>,
+) -> Result<
+    (
+        ApiKeyAuthRecord,
+        Option<RpmReservation>,
+        Option<ConcurrencyPermit>,
+    ),
+    Response,
+> {
     if let Some((_, deadline, timeout_msg)) = &bound {
         if tokio::time::Instant::now() >= *deadline {
             return Err(localized_error_response(
@@ -514,6 +576,9 @@ pub(super) async fn authenticate_and_gate_quota_inner(
         }
     };
 
+    if let Some(request_id) = ingress {
+        tracing::debug!(target: "gateway_dispatch::authenticated", %request_id);
+    }
     if !authorize_key_operation(&api_key, operation) {
         return Err(image_forbidden());
     }
@@ -586,8 +651,12 @@ pub(super) async fn authenticate_and_gate_quota_inner(
         }
     }
 
+    if let Some(request_id) = ingress {
+        tracing::debug!(target: "gateway_dispatch::rpm_start", %request_id);
+    }
     let rpm_limit = api_key.effective_rpm();
     let mut rpm_reservation = None;
+    let mut ingress_permit = None;
     if rpm_limit > 0 {
         let rpm_check = if consume_rpm {
             if let Some((handover, deadline, timeout_msg)) = bound {
@@ -601,10 +670,20 @@ pub(super) async fn authenticate_and_gate_quota_inner(
                 }
                 let auth_store = Arc::clone(&dp.auth_store);
                 let key_id = api_key.id.clone();
+                let ordinary = ingress.map(|id| (api_key.clone(), id.to_owned()));
+                let submitted = Instant::now();
                 let rpm_task = tokio::spawn(async move {
-                    auth_store
-                        .check_and_incr_rpm(key_id.as_str(), rpm_limit, now_ms)
-                        .await
+                    let result = if let Some((key, request_id)) = ordinary {
+                        tracing::debug!(target:"gateway_dispatch::admission_task", %request_id,
+                            spawn_us=submitted.elapsed().as_micros() as u64);
+                        auth_store.admit_ingress(&key, now_ms, &request_id).await
+                    } else {
+                        auth_store
+                            .check_and_incr_rpm(key_id.as_str(), rpm_limit, now_ms)
+                            .await
+                            .map(|rpm| (rpm, None))
+                    };
+                    (result, Instant::now())
                 });
                 let mut rpm_guard = PendingRpmChargeGuard {
                     handover: Arc::clone(handover),
@@ -618,9 +697,16 @@ pub(super) async fn authenticate_and_gate_quota_inner(
                 )
                 .await
                 {
-                    Ok(Ok(res)) => {
+                    Ok(Ok((res, finished))) => {
                         rpm_guard.disarm();
-                        res
+                        if let Some(request_id) = ingress {
+                            tracing::debug!(target:"gateway_dispatch::admission_join", %request_id,
+                                join_us=finished.elapsed().as_micros() as u64);
+                        }
+                        res.map(|(rpm, permit)| {
+                            ingress_permit = permit;
+                            rpm
+                        })
                     }
                     Ok(Err(join_err)) => {
                         rpm_guard.disarm();
@@ -709,7 +795,7 @@ pub(super) async fn authenticate_and_gate_quota_inner(
         }
     }
 
-    Ok((api_key, rpm_reservation))
+    Ok((api_key, rpm_reservation, ingress_permit))
 }
 
 pub(crate) async fn acquire_key_and_user_conc_or_429(

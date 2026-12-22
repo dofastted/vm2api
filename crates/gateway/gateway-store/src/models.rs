@@ -417,6 +417,13 @@ impl ApiKeyAuthRecord {
         crate::auth::parse_iso_to_ms(raw).is_some_and(|exp_ms| exp_ms <= now_ms)
     }
 
+    /// Shared by unified inference and the action routes that bill separately.
+    pub fn needs_request_hold(&self) -> bool {
+        self.key_mode == KeyMode::Standard
+            && !crate::is_synthetic_auth_key_id(&self.id)
+            && self.effective_quota_requests() > 0
+    }
+
     pub fn effective_quota_requests(&self) -> i64 {
         if self.quota_requests > 0 {
             self.quota_requests
@@ -701,10 +708,15 @@ impl RpmCheckResult {
 pub struct ConcurrencyPermit {
     pub key_id: CompactString,
     pub slot_token: CompactString,
+    pub(crate) quota_hint_clear: bool,
     on_drop: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl ConcurrencyPermit {
+    pub fn quota_hint_clear(&self) -> bool {
+        self.quota_hint_clear
+    }
+
     pub fn new(
         key_id: impl Into<CompactString>,
         slot_token: impl Into<CompactString>,
@@ -713,6 +725,7 @@ impl ConcurrencyPermit {
         Self {
             key_id: key_id.into(),
             slot_token: slot_token.into(),
+            quota_hint_clear: false,
             on_drop,
         }
     }

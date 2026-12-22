@@ -1335,6 +1335,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn settings_capacity_and_disabled_gemini_queue_round_trip() {
+        let path = std::env::temp_dir().join(format!("vm2-queue-{}.json", std::process::id()));
+        let rt = RoutingRuntime::new(path.clone(), json!({}), Arc::new(NoRoutingHooks));
+        rt.put(json!({
+            "pool": {"queue_max": 23, "fallback_wait_timeout_ms": 17000},
+            "inference": {"session_slots": 5},
+            "gemini": {"pool": {
+                "max_concurrency_per_account": 3, "max_queue": 0, "queue_timeout_ms": 6000
+            }}
+        }))
+        .await
+        .unwrap();
+        let reloaded = RoutingRuntime::load(path.clone(), Arc::new(NoRoutingHooks)).unwrap();
+        let view = reloaded.view().await;
+        for (key, value) in [
+            ("/pool/queue_max", 23),
+            ("/pool/fallback_wait_timeout_ms", 17000),
+            ("/inference/session_slots", 5),
+            ("/gemini/pool/max_concurrency_per_account", 3),
+            ("/gemini/pool/max_queue", 0),
+            ("/gemini/pool/queue_timeout_ms", 6000),
+        ] {
+            assert_eq!(
+                view["data"].pointer(key).and_then(Value::as_f64),
+                Some(f64::from(value)),
+                "{key}"
+            );
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
     async fn account_cap_round_trips_and_invalid_updates_leave_routing_untouched() {
         let path =
             std::env::temp_dir().join(format!("vm2-account-cap-{}.json", std::process::id()));

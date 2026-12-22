@@ -157,11 +157,22 @@ fn credentials(headers: &HeaderMap, uri: &Uri) -> Vec<String> {
     tokens
 }
 
+// Keep the original list for the raw count limit and image-only conflict checks.
+// At most eight entries reach this loop. Compare exact bytes in first-seen order
+// without allocating another collection or caching authority across requests.
+fn distinct_credentials(tokens: &[String]) -> impl Iterator<Item = &String> {
+    tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(i, token)| (!tokens[..i].contains(token)).then_some(token))
+}
+
 pub(super) async fn check_credentials(
     state: &GatewayHttpState,
     headers: &HeaderMap,
     uri: &Uri,
     operation: KeyOperation,
+    mut timing: Option<&mut super::CredentialTiming>,
 ) -> Result<Option<ApiKeyAuthRecord>, Response> {
     let tokens = credentials(headers, uri);
     if tokens.is_empty() {
@@ -193,20 +204,27 @@ pub(super) async fn check_credentials(
     let ms = gateway_upstream::effective_pre_commit_deadline_ms(cfg.total_retry_deadline_ms, false);
     let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
     let mut verified = None;
-    for token in &tokens {
-        let Some(key) =
-            tokio::time::timeout_at(deadline, dp.auth_store.authenticate_api_key(token))
-                .await
-                .map_err(|_| {
-                    localized_error_response(
-                        WireProtocol::OpenAiChat,
-                        504,
-                        "gateway_timeout",
-                        format!("pre-commit deadline ({ms}ms) exceeded during authentication"),
-                    )
-                })?
-                .map_err(|_| unavailable())?
-        else {
+    if let Some(timing) = timing.as_deref_mut() {
+        timing.presented = tokens.len();
+    }
+    for token in distinct_credentials(&tokens) {
+        let began = timing.as_ref().map(|_| std::time::Instant::now());
+        let key = tokio::time::timeout_at(deadline, dp.auth_store.authenticate_api_key(token))
+            .await
+            .map_err(|_| {
+                localized_error_response(
+                    WireProtocol::OpenAiChat,
+                    504,
+                    "gateway_timeout",
+                    format!("pre-commit deadline ({ms}ms) exceeded during authentication"),
+                )
+            })?
+            .map_err(|_| unavailable())?;
+        if let (Some(timing), Some(began)) = (timing.as_deref_mut(), began) {
+            timing.lookup_us += began.elapsed().as_micros() as u64;
+            timing.lookups += 1;
+        }
+        let Some(key) = key else {
             continue;
         };
         if key.key_mode == KeyMode::ImageOnly
@@ -241,7 +259,7 @@ pub(super) async fn dispatch(
             return p2_routes::handle_me_usage(state, dp, req.headers(), req.uri()).await;
         }
         KeyOperation::Models => {
-            let (key, _) = match super::auth_quota::authenticate_and_gate_quota_inner(
+            let (key, _, _) = match super::auth_quota::authenticate_and_gate_quota_inner(
                 dp,
                 None,
                 req.headers(),
@@ -251,6 +269,7 @@ pub(super) async fn dispatch(
                 None,
                 Some(key),
                 operation,
+                None,
             )
             .await
             {
@@ -338,7 +357,7 @@ pub(super) async fn dispatch(
     }
     let id = format!("img_{}", uuid::Uuid::new_v4().simple());
     let execute = async {
-        let (key, _) = super::auth_quota::authenticate_and_gate_quota_inner(
+        let (key, _, _) = super::auth_quota::authenticate_and_gate_quota_inner(
             dp,
             state.rate_limiter.as_ref(),
             &parts.headers,
@@ -352,6 +371,7 @@ pub(super) async fn dispatch(
             )),
             Some(key),
             operation,
+            None,
         )
         .await?;
         request
@@ -465,4 +485,34 @@ fn image_body(
         return Err(image_forbidden());
     }
     Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credential_lookup_keeps_original_multiplicity_and_distinct_secrets() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", "synthetic".parse().unwrap());
+        headers.insert("x-goog-api-key", "synthetic".parse().unwrap());
+        headers.insert(header::AUTHORIZATION, "Bearer synthetic".parse().unwrap());
+        let presented = credentials(&headers, &Uri::from_static("/v1/messages"));
+        assert_eq!(distinct_credentials(&presented).count(), 1);
+        assert_eq!(presented.len(), 3);
+
+        headers.append("x-api-key", "Synthetic".parse().unwrap());
+        let uri = Uri::from_static("/v1/models?key=hidden&key=synthetic");
+        let presented = credentials(&headers, &uri);
+        assert_eq!(
+            distinct_credentials(&presented)
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["synthetic", "Synthetic", "hidden"]
+        );
+        for _ in 0..8 {
+            headers.append("x-api-key", "synthetic".parse().unwrap());
+        }
+        assert_eq!(credentials(&headers, &uri).len(), 9);
+    }
 }

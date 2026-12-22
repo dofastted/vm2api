@@ -13,13 +13,13 @@ use super::{
     GeminiLineageInflightGuard, GeminiSessionAcp, GeminiSessionPresetStore,
     GeminiToolContinuationEntry, GeminiToolContinuationStore, GeminiTurnLogAction,
     GenericStreamMaskState, HeaderMap, Instant, KeepaliveTarget, LeaseGuard, LogSink,
-    ParsedInbound, PersonaHideConfig, PersonaResponseMaskConfig, PreviousResponseStore,
-    PriceCatalog, ProtoCacheTtl, QuotaHeaders, RawAttemptTelemetry, ReleaseOutcome,
-    ResolvedRequestLog, RiskPrincipal, SchedulerEngine, SidebandObservabilitySink, SseMode,
-    SseRedactionRestorer, SseStreamProcessor, StreamKeepalive, StreamOutcome, SystemDirective,
-    TargetChannel, ToolContinuationRecord, UnifiedInflightGuard, UnifiedRawStream,
-    UnifiedRequestContext, UnifiedUsageLogMeta, UpstreamRefusalRememberInput, Utf8SseFrameDecoder,
-    Value, VmRuntimeRecord, advisor_usage_from_iterations_json, append_collected_blocks_to_items,
+    PersonaHideConfig, PersonaResponseMaskConfig, PreviousResponseStore, PriceCatalog,
+    ProtoCacheTtl, QuotaHeaders, RawAttemptTelemetry, ReleaseOutcome, ResolvedRequestLog,
+    RiskPrincipal, SchedulerEngine, SidebandObservabilitySink, SseMode, SseRedactionRestorer,
+    SseStreamProcessor, StreamKeepalive, StreamOutcome, SystemDirective, TargetChannel,
+    ToolContinuationRecord, UnifiedInflightGuard, UnifiedRawStream, UnifiedRequestContext,
+    UnifiedUsageLogMeta, UpstreamRefusalRememberInput, Utf8SseFrameDecoder, Value, VmRuntimeRecord,
+    advisor_usage_from_iterations_json, append_collected_blocks_to_items,
     apply_persona_hide_to_flat_usage, clear_gemini_continuation_ids,
     collect_response_custom_call_ids, collect_response_namespaced_tools,
     committed_stream_log_outcome, encode_stream_events, enqueue_client_cancelled_usage_log,
@@ -77,7 +77,7 @@ pub(super) struct RawSseStreamTaskArgs {
     pub(super) is_auto_mode_classifier: bool,
     pub(super) pre_dispatch: Arc<dyn gateway_risk::PreDispatchGate>,
     pub(super) risk_principal: RiskPrincipal,
-    pub(super) inbound_clone: Arc<ParsedInbound>,
+    pub(super) inbound_json: Option<Arc<Value>>,
     pub(super) resume_session_key_clone: Option<String>,
     pub(super) slot_id_str: String,
     pub(super) outbound_epoch_str: String,
@@ -142,7 +142,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         is_auto_mode_classifier,
         pre_dispatch,
         risk_principal,
-        inbound_clone,
+        inbound_json,
         resume_session_key_clone,
         slot_id_str,
         outbound_epoch_str,
@@ -230,7 +230,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                             Some(CancelledUsageBilling {
                                 auth_store: &auth_store,
                                 price_catalog: &price_catalog,
-                                inbound_json: inbound_clone.raw_json(),
+                                inbound_json: inbound_json.as_deref(),
                                 target_channel,
                                 observed_usage: Some(&telemetry.observed_usage),
                                 extra_billing: Some(&telemetry.observed_extra_billing),
@@ -279,7 +279,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                     Some(CancelledUsageBilling {
                         auth_store: &auth_store,
                         price_catalog: &price_catalog,
-                        inbound_json: inbound_clone.raw_json(),
+                        inbound_json: inbound_json.as_deref(),
                         target_channel,
                         observed_usage: Some(&telemetry.observed_usage),
                         extra_billing: Some(&telemetry.observed_extra_billing),
@@ -346,7 +346,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                         Some(CancelledUsageBilling {
                             auth_store: &auth_store,
                             price_catalog: &price_catalog,
-                            inbound_json: inbound_clone.raw_json(),
+                            inbound_json: inbound_json.as_deref(),
                             target_channel,
                             observed_usage: Some(&telemetry.observed_usage),
                             extra_billing: Some(&telemetry.observed_extra_billing),
@@ -447,7 +447,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         {
             let allow_device_ban = refusal_marker != "refusal:reasoning_extraction"
                 || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
-            let refusal_body = inbound_clone.raw_json().unwrap_or(&Value::Null);
+            let refusal_body = inbound_json.as_deref().unwrap_or(&Value::Null);
             let refusal_hdrs = flatten_headers_lowercase(&ctx_clone.headers);
             let _ = pre_dispatch
                 .remember_upstream_refusal_body(&UpstreamRefusalRememberInput {
@@ -574,7 +574,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         &price_catalog,
         observability.as_ref(),
         &ctx_clone,
-        inbound_clone.raw_json(),
+        inbound_json.as_deref(),
         &req_model_str,
         &up_model_str,
         &slot_id_str,
@@ -690,7 +690,7 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) is_auto_mode_classifier: bool,
     pub(super) pre_dispatch: Arc<dyn gateway_risk::PreDispatchGate>,
     pub(super) risk_principal: RiskPrincipal,
-    pub(super) inbound_clone: Arc<ParsedInbound>,
+    pub(super) inbound_json: Option<Arc<Value>>,
     pub(super) quota_hdrs: Option<QuotaHeaders>,
     pub(super) resume_session_key_clone: Option<String>,
     pub(super) slot_id_str: String,
@@ -1068,7 +1068,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         is_auto_mode_classifier,
         pre_dispatch,
         risk_principal,
-        inbound_clone,
+        inbound_json,
         quota_hdrs,
         resume_session_key_clone,
         slot_id_str,
@@ -1138,7 +1138,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             Some(CancelledUsageBilling {
                 auth_store: &auth_store,
                 price_catalog: &price_catalog,
-                inbound_json: inbound_clone.raw_json(),
+                inbound_json: inbound_json.as_deref(),
                 target_channel,
                 observed_usage: Some(observed_usage),
                 extra_billing: Some(observed_extra),
@@ -1805,7 +1805,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         {
             let allow_device_ban = refusal_marker != "refusal:reasoning_extraction"
                 || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
-            let refusal_body = inbound_clone.raw_json().unwrap_or(&Value::Null);
+            let refusal_body = inbound_json.as_deref().unwrap_or(&Value::Null);
             let refusal_hdrs = flatten_headers_lowercase(&ctx_clone.headers);
             let _ = pre_dispatch
                 .remember_upstream_refusal_body(&UpstreamRefusalRememberInput {
@@ -1947,7 +1947,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 &price_catalog,
                 observability.as_ref(),
                 &ctx_clone,
-                inbound_clone.raw_json(),
+                inbound_json.as_deref(),
                 &req_model_str,
                 &up_model_str,
                 &slot_id_str,

@@ -1,0 +1,92 @@
+--- a/window.py
++++ b/window.py
+@@ -1,5 +1,7 @@
+ """Host-side measurements, without signals, process environment or command line capture."""
+ from pathlib import Path
+-from park import owns,work
++from park import owns
++from verify_window import is_compiler
++from cache_guard import guard_sample, stop_if_contaminated
+ import json,time,sys
+ def classify(s,lease,last):
+@@ -7,5 +9,5 @@
+     if not lease or s['leases']!=[lease]:blocks.append('exclusive_lease')
+     if last and not (0 < s['t']-last['t'] <= 1500):blocks.append('sampling_gap')
+-    blocks.extend(n+':'+str(pid) for pid,n,*_ in s['procs'] if n in work)
++    blocks.extend(n+':'+str(pid) for pid,n,*_ in s['procs'] if is_compiler(n))
+     return blocks
+ 
+@@ -13,15 +15,12 @@
+     s['owned']=owns()
+     s['blocked']=classify(s,s['owned'],last)
+-    from dual import probe_lock
+-    s['cache_held'],s['cache_waiters']=probe_lock()
+-    if not s['cache_held']:s['blocked'].append('cache_lock_missing')
++    guard_sample(s,json.loads(Path('cache-lock.json').read_text()))
+     s['armed']=Path('qualified').exists()
+-    if s['armed'] and s['blocked'] and not Path('unclean.json').exists():
+-        with open('unclean.json','x') as f:json.dump(s,f)
++    stop_if_contaminated(s,Path('.'))
+ 
+ def qualify():
+     rows=[json.loads(x) for x in Path('guard.jsonl').read_bytes().splitlines(keepends=True) if x.endswith(b'\n')]
+     now=time.time_ns()//1_000_000
+-    from dual import probe_lock
++    from reserve_window import probe_lock
+     if not probe_lock()[0]:raise SystemExit("lost Cargo cache lock")
+     last=rows[-1]
+--- a/guard.py
++++ b/guard.py
+@@ -1,5 +1,5 @@
+ import json,time,subprocess as sp,os,sys
+ from pathlib import Path
+-from collections import Counter
++from verify_window import is_compiler
+ names={'rustc','rust-lld','clippy-driver','cc1plus','cc1','cc','gcc','g++','ld.lld','ld','mold','ld.mold','clang','clang++','rustdoc','go','compile','link','ninja','make','cmake','build-script-bu','build-script-ma','swiftc','javac','zig','esbuild','tsc','vite','webpack','cargo','cargo-clippy','mbx-rustc','mbx','sccache'}
+ def sample():
+@@ -12,5 +12,5 @@
+             line=(proc/'stat').read_text()
+             name=line.split('(',1)[1].rsplit(')',1)[0]
+-            if name not in names:continue
++            if name not in names and not is_compiler(name):continue
+             fields=line.rsplit(')',1)[1].split()
+             if fields[0]=='Z':continue
+--- a/park.py
++++ b/park.py
+@@ -1,4 +1,5 @@
+ """Treat only verified, CPU-idle Cargo with blocked compiler shims as parked."""
+ from pathlib import Path
++from verify_window import is_compiler
+ import time,json,collections
+ pool=Path.home()/'.cache/mbx/scheduler/leases'
+@@ -24,5 +25,5 @@
+         pid=int(p.name)
+         procs[pid]=(n,st,cpu,start);kids[parent].append(pid)
+-    activity=[(pid,x[0])for pid,x in procs.items() if x[0] in work]
++    activity=[(pid,x[0])for pid,x in procs.items() if is_compiler(x[0])]
+     cargo=[]
+     for pid,(n,st,cpu,start) in procs.items():
+@@ -63,5 +64,6 @@
+                     self.recent=row['t']
+                     for pid,n,st,_,_ in row['procs']:
+-                        if n in work:active.add((pid,n))
++                        if is_compiler(n):active.add((pid,n))
++                    if 'unreserved_cargo_cache' in row['blocked']:active.add((0,'unreserved_cargo_cache'))
+                     if not row.get('cache_held'):active.add((0,'cache_lock_lost'))
+                     if row['leases']!=[lease]:active.add((0,'lease_change'))
+@@ -69,5 +71,5 @@
+         else:self.pos=0
+         self.since+=1
+-        from dual import probe_lock
++        from reserve_window import probe_lock
+         held,waiting=probe_lock()
+         if not held:active.add((0,'cache_lock_missing'))
+--- a/reserve.sh
++++ b/reserve.sh
+@@ -15,5 +15,5 @@
+  date -u
+  test "$(nproc)" = 12
+- python3 -Bu dual.py >dual.jsonl 2>dual.err || rc=$?
++ python3 -Bu reserve_window.py >dual.jsonl 2>dual.err || rc=$?
+ fi
+ echo "$rc" >reserve.exit

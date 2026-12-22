@@ -2250,7 +2250,7 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
         }
     };
 
-    let compiled_opt = snap.get_pool_compiled(&pool.id);
+    let compiled_opt = snap.compiled_pool(&pool.id);
     let continuation_home = bound_continuation_home(req, continuing_node);
 
     for (member_idx, member) in pool.members.iter().enumerate() {
@@ -2445,12 +2445,8 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
         }
 
         let node_rt = compiled_opt
-            .and_then(|ci| {
-                ci.members
-                    .iter()
-                    .find(|cm| cm.member_idx == member_idx)
-                    .and_then(|cm| cm.node_rt.clone())
-            })
+            .and_then(|ci| ci.member(member_idx))
+            .and_then(|cm| cm.node_rt.clone())
             .or_else(|| snap.get_node_rt(&node.node_key).cloned())
             .or_else(|| nodes.get(&node.node_key).map(|r| Arc::clone(&r)));
 

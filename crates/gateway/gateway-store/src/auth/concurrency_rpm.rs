@@ -1,15 +1,17 @@
-use super::lua::{acquire_slot_script, check_and_incr_rpm_script, release_slot_script};
-use super::{GatewayAuthStore, current_time_ms};
-use crate::cache::GatewayCache;
+use super::lua::{acquire_slot_script, check_and_incr_rpm_script};
+use super::{
+    GatewayAuthStore,
+    slot_lease::{self, SlotLease},
+};
 use crate::error::StoreError;
 use crate::models::{ConcurrencyPermit, RpmChargeBackend, RpmCheckResult, RpmReservation};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 const CONC_SLOT_PREFIX: &str = "conc:slot:";
 const CONC_ACTIVE_INDEX_KEY: &str = "conc:active:scopes";
 const RPM_KEY_PREFIX: &str = "rpm:";
+const WIN_SEC: u64 = 60;
 const MAX_LOCAL_RPM_ENTRIES: usize = 16_384;
 
 struct ScopeSlotGuard(Option<Box<dyn FnOnce() + Send>>);
@@ -29,54 +31,6 @@ impl Drop for ScopeSlotGuard {
         if let Some(cb) = self.0.take() {
             cb();
         }
-    }
-}
-
-struct PendingRedisSlotGuard {
-    armed: bool,
-    cache: Arc<GatewayCache>,
-    conn: redis::aio::ConnectionManager,
-    slot_key: String,
-    active_key: String,
-    token: String,
-    scope: String,
-    rt: Option<tokio::runtime::Handle>,
-}
-
-impl PendingRedisSlotGuard {
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for PendingRedisSlotGuard {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let Some(rt) = self.rt.take() else {
-            return;
-        };
-        let cache = Arc::clone(&self.cache);
-        let mut conn = self.conn.clone();
-        let slot_key = std::mem::take(&mut self.slot_key);
-        let active_key = std::mem::take(&mut self.active_key);
-        let token = std::mem::take(&mut self.token);
-        let scope = std::mem::take(&mut self.scope);
-        rt.spawn(async move {
-            let script = release_slot_script();
-            let _: Option<i32> = cache
-                .state_redis_op(async {
-                    script
-                        .key(&slot_key)
-                        .key(&active_key)
-                        .arg(&token)
-                        .arg(&scope)
-                        .invoke_async(&mut conn)
-                        .await
-                })
-                .await;
-        });
     }
 }
 
@@ -103,20 +57,16 @@ impl GatewayAuthStore {
                 .redis_key(&format!("{}{}", CONC_SLOT_PREFIX, scope));
             let res: Option<i64> = self
                 .cache
-                .state_redis_op(async {
-                    let now_pair: (i64, i64) = redis::cmd("TIME").query_async(&mut conn).await?;
-                    let cutoff = now_pair.0.saturating_sub(self.slot_ttl_sec as i64);
-                    let _: i64 = redis::cmd("ZREMRANGEBYSCORE")
+                .state_redis_op(
+                    redis::cmd("EVAL")
+                        .arg(slot_lease::COUNT)
+                        .arg(2)
                         .arg(&slot_key)
-                        .arg("-inf")
-                        .arg(cutoff)
-                        .query_async(&mut conn)
-                        .await?;
-                    redis::cmd("ZCARD")
-                        .arg(&slot_key)
-                        .query_async(&mut conn)
-                        .await
-                })
+                        .arg(self.cache.redis_key(CONC_ACTIVE_INDEX_KEY))
+                        .arg(self.slot_ttl_sec)
+                        .arg(scope)
+                        .query_async(&mut conn),
+                )
                 .await;
             if let Some(c) = res {
                 return c.max(0) as usize;
@@ -137,16 +87,13 @@ impl GatewayAuthStore {
                 .redis_key(&format!("{}{}", CONC_SLOT_PREFIX, scope));
             let active_key = self.cache.redis_key(CONC_ACTIVE_INDEX_KEY);
             let script = acquire_slot_script();
-            let mut pending_guard = PendingRedisSlotGuard {
-                armed: true,
-                cache: Arc::clone(&self.cache),
-                conn: conn.clone(),
-                slot_key: slot_key.clone(),
-                active_key: active_key.clone(),
-                token: token.to_string(),
-                scope: scope.to_string(),
-                rt: tokio::runtime::Handle::try_current().ok(),
-            };
+            let mut pending_guard = SlotLease::pending(
+                &self.cache,
+                conn.clone(),
+                token,
+                [scope.to_owned()],
+                tokio::runtime::Handle::try_current().map_err(|_| ())?,
+            );
             let res: Option<i32> = self
                 .cache
                 .state_redis_op(async {
@@ -163,34 +110,8 @@ impl GatewayAuthStore {
                 .await;
             match res {
                 Some(1) => {
-                    pending_guard.disarm();
-                    let release_cache = Arc::clone(&self.cache);
-                    let release_conn = conn.clone();
-                    let release_token = token.to_string();
-                    let release_scope = scope.to_string();
-                    let release_slot_key = slot_key.clone();
-                    let release_active_key = active_key.clone();
-                    let handle = tokio::runtime::Handle::try_current().ok();
-                    let on_drop: Box<dyn FnOnce() + Send> = Box::new(move || {
-                        if let Some(rt) = handle {
-                            rt.spawn(async move {
-                                let mut c = release_conn;
-                                let script = release_slot_script();
-                                let _: Option<i32> = release_cache
-                                    .state_redis_op(async {
-                                        script
-                                            .key(&release_slot_key)
-                                            .key(&release_active_key)
-                                            .arg(&release_token)
-                                            .arg(&release_scope)
-                                            .invoke_async(&mut c)
-                                            .await
-                                    })
-                                    .await;
-                            });
-                        }
-                    });
-                    return Ok(on_drop);
+                    pending_guard.activate(self.slot_ttl_sec);
+                    return Ok(Box::new(move || drop(pending_guard)));
                 }
                 Some(_) => {
                     pending_guard.disarm();
@@ -216,7 +137,32 @@ impl GatewayAuthStore {
         let slots = Arc::clone(&self.local_slots);
         let drop_scope = scope.to_string();
         let drop_token = token.to_string();
+        let ttl = self.slot_ttl_sec;
+        let heartbeat = tokio::runtime::Handle::try_current().ok().map(|rt| {
+            let slots = slots.clone();
+            let scope = drop_scope.clone();
+            let token = drop_token.clone();
+            rt.spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(ttl / 3)).await;
+                    let Some(mut map) = slots.get_mut(&scope) else {
+                        return;
+                    };
+                    let Some(expiry) = map.get_mut(&token) else {
+                        return;
+                    };
+                    let now = Instant::now();
+                    if *expiry <= now {
+                        return;
+                    }
+                    *expiry = now + Duration::from_secs(ttl);
+                }
+            })
+        });
         let on_drop: Box<dyn FnOnce() + Send> = Box::new(move || {
+            if let Some(task) = heartbeat {
+                task.abort();
+            }
             let mut remove_scope = false;
             if let Some(mut map) = slots.get_mut(&drop_scope) {
                 map.remove(&drop_token);
@@ -240,8 +186,8 @@ impl GatewayAuthStore {
         user_max: u32,
         #[cfg(test)] pause_before_user: Option<(&tokio::sync::Notify, &tokio::sync::Notify)>,
     ) -> Result<ConcurrencyPermit, StoreError> {
-        let seq = self.slot_seq.fetch_add(1, Ordering::Relaxed);
-        let token = format!("{}:{}:{seq}", std::process::id(), current_time_ms());
+        // PIDs and per-process counters can coincide on separate gateways.
+        let token = uuid::Uuid::new_v4().simple().to_string();
 
         let key_guard = if key_max > 0 {
             let scope = format!("key:{key_id}");
@@ -336,16 +282,41 @@ impl GatewayAuthStore {
         }
     }
 
-    async fn redis_now_sec(&self) -> Option<u64> {
+    fn rpm_key(&self, key_id: &str, bucket: u64) -> String {
+        self.cache
+            .redis_key(&format!("{RPM_KEY_PREFIX}key:{key_id}:{bucket}"))
+    }
+
+    // Reads stay read-only. Pipeline the likely GET with TIME, and discard
+    // the speculative value if the server is in a different window.
+    async fn redis_rpm_count(&self, key_id: &str, now_ms: u64) -> Option<(u64, u32)> {
         let mut conn = self.cache.state_redis_connection()?;
-        let sec: Option<i64> = self
+        let guess = now_ms / 1_000 / WIN_SEC;
+        let ((now, _), raw): ((u64, u64), Option<String>) = self
             .cache
             .state_redis_op(async {
-                let pair: (i64, i64) = redis::cmd("TIME").query_async(&mut conn).await?;
-                Ok(pair.0)
+                redis::pipe()
+                    .cmd("TIME")
+                    .cmd("GET")
+                    .arg(self.rpm_key(key_id, guess))
+                    .query_async(&mut conn)
+                    .await
             })
-            .await;
-        sec.filter(|&s| s > 0).map(|s| s as u64)
+            .await?;
+        let raw = if now / WIN_SEC == guess {
+            raw
+        } else {
+            self.cache
+                .state_redis_op(async {
+                    redis::cmd("GET")
+                        .arg(self.rpm_key(key_id, now / WIN_SEC))
+                        .query_async(&mut conn)
+                        .await
+                })
+                .await?
+        };
+        let count = raw.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0).max(0) as u32;
+        Some((now, count))
     }
 
     pub(super) async fn check_and_incr_rpm_impl(
@@ -357,52 +328,56 @@ impl GatewayAuthStore {
         if limit == 0 || key_id.is_empty() {
             return Ok(RpmCheckResult::allowed_unlimited(now_ms));
         }
-        const WIN_SEC: u64 = 60;
-        if let Some(now_sec) = self.redis_now_sec().await {
-            if let Some(mut conn) = self.cache.state_redis_connection() {
-                let bucket = now_sec / WIN_SEC;
-                let reset_sec = (bucket + 1) * WIN_SEC;
-                let retry_after_sec = reset_sec.saturating_sub(now_sec).max(1);
-                let rkey = self
-                    .cache
-                    .redis_key(&format!("{RPM_KEY_PREFIX}key:{key_id}:{bucket}"));
-                let script = check_and_incr_rpm_script();
-                let res: Option<(i32, i64)> = self
+        if let Some(mut conn) = self.cache.state_redis_connection() {
+            let mut bucket = now_ms / 1_000 / WIN_SEC;
+            // One correction for clock skew and one for a rollover between
+            // replies. Only an explicit no-write response permits another try.
+            for attempt in 0..3 {
+                let res: Option<(i32, i64, u64)> = self
                     .cache
                     .state_redis_op(async {
-                        script
-                            .key(&rkey)
-                            .arg(limit as i64)
-                            .arg((WIN_SEC * 2) as i64)
+                        check_and_incr_rpm_script()
+                            .key(self.rpm_key(key_id, bucket))
+                            .arg(limit)
+                            .arg(WIN_SEC * 2)
+                            .arg(bucket)
+                            .arg(WIN_SEC)
                             .invoke_async(&mut conn)
                             .await
                     })
                     .await;
-                if let Some((allowed_flag, raw_count)) = res {
-                    let count = raw_count.max(0) as u32;
-                    if allowed_flag == 0 {
-                        return Ok(RpmCheckResult {
-                            allowed: false,
-                            current: limit.max(count),
-                            limit,
-                            retry_after_sec,
-                            reset_at_ms: reset_sec * 1_000,
-                            reservation: None,
-                        });
-                    }
-                    return Ok(RpmCheckResult {
-                        allowed: true,
-                        current: count,
-                        limit,
-                        retry_after_sec: 0,
-                        reset_at_ms: reset_sec * 1_000,
-                        reservation: Some(RpmReservation {
-                            backend: RpmChargeBackend::Redis,
-                            bucket,
-                            reset_at_ms: reset_sec * 1_000,
-                        }),
-                    });
+                let Some((status, raw_count, now_sec)) = res else {
+                    break;
+                };
+                if status == -1 && attempt < 2 {
+                    bucket = now_sec / WIN_SEC;
+                    continue;
                 }
+                if !matches!(status, 0 | 1) || bucket != now_sec / WIN_SEC {
+                    return Err(StoreError::Redis(
+                        "RPM window could not be confirmed".into(),
+                    ));
+                }
+                let reset_sec = (bucket + 1) * WIN_SEC;
+                let reset_at_ms = reset_sec * 1_000;
+                let count = raw_count.max(0) as u32;
+                let allowed = status == 1;
+                return Ok(RpmCheckResult {
+                    allowed,
+                    current: if allowed { count } else { limit.max(count) },
+                    limit,
+                    retry_after_sec: if allowed {
+                        0
+                    } else {
+                        reset_sec.saturating_sub(now_sec).max(1)
+                    },
+                    reset_at_ms,
+                    reservation: allowed.then_some(RpmReservation {
+                        backend: RpmChargeBackend::Redis,
+                        bucket,
+                        reset_at_ms,
+                    }),
+                });
             }
         }
 
@@ -450,26 +425,8 @@ impl GatewayAuthStore {
         if key_id.is_empty() {
             return 0;
         }
-        const WIN_SEC: u64 = 60;
-        if let Some(now_sec) = self.redis_now_sec().await {
-            if let Some(mut conn) = self.cache.state_redis_connection() {
-                let bucket = now_sec / WIN_SEC;
-                let rkey = self
-                    .cache
-                    .redis_key(&format!("{RPM_KEY_PREFIX}key:{key_id}:{bucket}"));
-                let val: Option<Option<String>> = self
-                    .cache
-                    .state_redis_op(async {
-                        redis::cmd("GET").arg(&rkey).query_async(&mut conn).await
-                    })
-                    .await;
-                if let Some(raw_opt) = val {
-                    return raw_opt
-                        .and_then(|s| s.parse::<i64>().ok())
-                        .unwrap_or(0)
-                        .max(0) as u32;
-                }
-            }
+        if let Some((_, count)) = self.redis_rpm_count(key_id, now_ms).await {
+            return count;
         }
         let bucket = (now_ms / 1_000) / WIN_SEC;
         let local_key = format!("key:{key_id}:{bucket}");
@@ -489,46 +446,20 @@ impl GatewayAuthStore {
         if limit == 0 || key_id.is_empty() {
             return Ok(RpmCheckResult::allowed_unlimited(now_ms));
         }
-        const WIN_SEC: u64 = 60;
-        if let Some(now_sec) = self.redis_now_sec().await {
-            if let Some(mut conn) = self.cache.state_redis_connection() {
-                let bucket = now_sec / WIN_SEC;
-                let reset_sec = (bucket + 1) * WIN_SEC;
-                let retry_after_sec = reset_sec.saturating_sub(now_sec).max(1);
-                let rkey = self
-                    .cache
-                    .redis_key(&format!("{RPM_KEY_PREFIX}key:{key_id}:{bucket}"));
-                let val: Option<Option<String>> = self
-                    .cache
-                    .state_redis_op(async {
-                        redis::cmd("GET").arg(&rkey).query_async(&mut conn).await
-                    })
-                    .await;
-                if let Some(raw_opt) = val {
-                    let count = raw_opt
-                        .and_then(|s| s.parse::<i64>().ok())
-                        .unwrap_or(0)
-                        .max(0) as u32;
-                    if count >= limit {
-                        return Ok(RpmCheckResult {
-                            allowed: false,
-                            current: count,
-                            limit,
-                            retry_after_sec,
-                            reset_at_ms: reset_sec * 1_000,
-                            reservation: None,
-                        });
-                    }
-                    return Ok(RpmCheckResult {
-                        allowed: true,
-                        current: count,
-                        limit,
-                        retry_after_sec: 0,
-                        reset_at_ms: reset_sec * 1_000,
-                        reservation: None,
-                    });
-                }
-            }
+        if let Some((now_sec, count)) = self.redis_rpm_count(key_id, now_ms).await {
+            let reset_sec = (now_sec / WIN_SEC + 1) * WIN_SEC;
+            return Ok(RpmCheckResult {
+                allowed: count < limit,
+                current: count,
+                limit,
+                retry_after_sec: if count < limit {
+                    0
+                } else {
+                    reset_sec.saturating_sub(now_sec).max(1)
+                },
+                reset_at_ms: reset_sec * 1_000,
+                reservation: None,
+            });
         }
 
         let now_sec = now_ms / 1_000;
@@ -563,7 +494,6 @@ impl GatewayAuthStore {
     }
 
     pub(super) async fn rollback_rpm_impl(&self, key_id: &str, reset_at_ms: u64) {
-        const WIN_SEC: u64 = 60;
         if key_id.is_empty() || reset_at_ms < WIN_SEC * 1_000 {
             return;
         }

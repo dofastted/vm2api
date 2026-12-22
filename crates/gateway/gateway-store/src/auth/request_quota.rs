@@ -1,6 +1,8 @@
 //! One durable hold per logical request. The request-scoped auth handle is cloned
 //! into both SSE paths and cancellation tails. Only the final owner may refund.
-use super::{AuthStore, GatewayAuthStore, GatewayCache, StoreError};
+use super::{
+    AccumulatedBillingDelta, GatewayAuthStore, GatewayCache, StoreError, current_time_ms, ms_to_iso,
+};
 use crate::PgPool;
 use std::sync::{
     Arc,
@@ -26,14 +28,14 @@ impl RequestHold {
     }
 }
 
-fn hint(cache: &GatewayCache, key: &str) -> String {
+pub(super) fn hint(cache: &GatewayCache, key: &str) -> String {
     cache.redis_key(&format!("quota:requests:full:{key}"))
 }
 
 async fn release(pool: &PgPool, key: &str, op: &str) -> Result<(), StoreError> {
     let db = pool.get().await.map_err(db_error)?;
     db.execute(
-        "DELETE FROM request_quota_holds WHERE api_key_id=$1 AND op_id=$2",
+        "DELETE FROM request_quota_holds WHERE api_key_id=$1 AND op_id=$2 AND terminal_delta IS NULL",
         &[&key, &op],
     )
     .await
@@ -89,13 +91,17 @@ fn db_error(err: impl std::fmt::Display) -> StoreError {
 }
 
 impl GatewayAuthStore {
-    pub(super) async fn reserve_request_quota_impl(
+    pub(super) async fn prepare_request(
         &self,
         key_id: &str,
         request_id: &str,
-    ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+        hint_clear: bool,
+    ) -> Result<Option<Self>, StoreError> {
+        tracing::debug!(target: "gateway_dispatch::quota_start", %request_id);
         let marker = hint(&self.cache, key_id);
-        if let Some(mut conn) = self.cache.state_redis_connection() {
+        // A positive hint could have expired during risk checks. Re-read it.
+        // A missed update on a clear hint still reaches the same PG row lock.
+        if !hint_clear && let Some(mut conn) = self.cache.state_redis_connection() {
             let full: Option<bool> = self
                 .cache
                 .state_redis_op(async {
@@ -113,6 +119,7 @@ impl GatewayAuthStore {
         // must never turn into a future admission.
         tracing::debug!(target: "gateway_dispatch::pg_start", %request_id);
         let db = self.db.pool().get().await.map_err(db_error)?;
+        tracing::debug!(target: "gateway_dispatch::pg_connected", %request_id);
         let scoped = self.clone_handle();
         let key = key_id.to_owned();
         let request = request_id.to_owned();
@@ -131,7 +138,7 @@ impl GatewayAuthStore {
         key: String,
         request: String,
         marker: String,
-    ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+    ) -> Result<Option<Self>, StoreError> {
         let op = format!("req:{}", uuid::Uuid::new_v4().simple());
         let tx = db.transaction().await.map_err(db_error)?;
         tx.batch_execute(
@@ -155,21 +162,26 @@ impl GatewayAuthStore {
             .map_err(db_error)?;
         let insert = tx
             .prepare_cached(
-                "INSERT INTO request_quota_holds(op_id,api_key_id,request_id)
-                 SELECT $1,$2,$3 WHERE $4::bigint <= 0 OR
+                "INSERT INTO request_quota_holds(op_id,api_key_id,request_id,owner_id,prepare_until)
+                 SELECT $1,$2,$3,$6,clock_timestamp()+interval '30 seconds' WHERE $4::bigint <= 0 OR
                    (SELECT count(*) FROM request_quota_holds WHERE api_key_id=$2) < $5::bigint",
             )
             .await
             .map_err(db_error)?;
+        tracing::debug!(target: "gateway_dispatch::pg_prepared", request_id = %request);
         let Some(row) = tx.query_opt(&lock, &[&key]).await.map_err(db_error)? else {
             return Ok(None);
         };
+        tracing::debug!(target: "gateway_dispatch::pg_locked", request_id = %request);
         let limit: i64 = row.get(0);
         let used: i64 = row.get(1);
         let remaining = limit.saturating_sub(used);
         let admitted = row.get::<_, &str>(2) == "active"
             && tx
-                .execute(&insert, &[&op, &key, &request, &limit, &remaining])
+                .execute(
+                    &insert,
+                    &[&op, &key, &request, &limit, &remaining, &self.instance_id],
+                )
                 .await
                 .map_err(db_error)?
                 == 1;
@@ -182,10 +194,12 @@ impl GatewayAuthStore {
                 claimed: AtomicBool::new(false),
             });
         }
+        tracing::debug!(target: "gateway_dispatch::pg_written", request_id = %request);
         tx.commit().await.map_err(db_error)?;
+        tracing::debug!(target: "gateway_dispatch::pg_committed", request_id = %request);
         drop(db);
         if admitted {
-            return Ok(Some(Arc::new(self)));
+            return Ok(Some(self));
         }
         if let Some(mut conn) = self.cache.state_redis_connection() {
             let _: Option<()> = self
@@ -202,5 +216,94 @@ impl GatewayAuthStore {
                 .await;
         }
         Ok(None)
+    }
+
+    // No scheduler may see this handle until this compare-and-set commits.
+    // The competing reaper can only win before that boundary.
+    pub(super) async fn arm_request_impl(&self, scheduler_id: &str) -> Result<(), StoreError> {
+        let hold = self
+            .request_hold
+            .as_ref()
+            .ok_or_else(|| db_error("missing prepared hold"))?;
+        let mut db = self.db.pool().get().await.map_err(db_error)?;
+        let tx = db.transaction().await.map_err(db_error)?;
+        tx.batch_execute("SET LOCAL synchronous_commit=on; SET LOCAL statement_timeout='3s'")
+            .await
+            .map_err(db_error)?;
+        if tx
+            .execute(
+                "UPDATE request_quota_holds SET prepare_until=NULL,
+                       dispatch_intent_at=clock_timestamp(), scheduler_request_id=$4
+                       WHERE api_key_id=$1 AND op_id=$2 AND owner_id=$3
+                         AND prepare_until > clock_timestamp() AND terminal_delta IS NULL",
+                &[&hold.key_id, &hold.op_id, &self.instance_id, &scheduler_id],
+            )
+            .await
+            .map_err(db_error)?
+            != 1
+        {
+            return Err(db_error("expired or superseded request reservation"));
+        }
+        tx.commit().await.map_err(db_error)
+    }
+
+    // A second process can finish accounting, never resend the upstream request.
+    // retry_at is a scheduling lease only. A late worker still has to consume
+    // the exact same (key, op) in the idempotent billing transaction.
+    pub(super) async fn recover_requests(&self) -> Result<usize, StoreError> {
+        let db = self.db.pool().get().await.map_err(db_error)?;
+        let rows = db
+            .query(
+                "WITH expired AS (
+            SELECT op_id FROM request_quota_holds WHERE prepare_until <= statement_timestamp()
+            ORDER BY prepare_until LIMIT 64 FOR UPDATE SKIP LOCKED
+        ), reclaimed AS (
+            DELETE FROM request_quota_holds USING expired e WHERE request_quota_holds.op_id=e.op_id
+        ), due AS (
+            SELECT op_id FROM request_quota_holds WHERE recover_after <= statement_timestamp()
+            ORDER BY recover_after LIMIT 32 FOR UPDATE SKIP LOCKED
+        ) UPDATE request_quota_holds h SET recover_after=clock_timestamp()+interval '15 seconds'
+          FROM due WHERE h.op_id=due.op_id RETURNING h.op_id,h.api_key_id,h.terminal_delta",
+                &[],
+            )
+            .await
+            .map_err(db_error)?;
+        drop(db);
+        let mut applied = 0;
+        let mut failed = false;
+        for row in rows {
+            let op: String = row.get(0);
+            let key: String = row.get(1);
+            let Ok(delta) = serde_json::from_str::<AccumulatedBillingDelta>(row.get(2)) else {
+                tracing::error!(%op,"malformed terminal delta retained");
+                failed = true;
+                continue;
+            };
+            if delta.key_id != key || !op.starts_with("req:") {
+                tracing::error!(%op,"terminal identity mismatch");
+                failed = true;
+                continue;
+            }
+            let ops = [(op, delta)];
+            let now = current_time_ms();
+            match self
+                .commit_billing_ops_to_db(&ops, &ms_to_iso(now), true)
+                .await
+            {
+                Ok(keys) => {
+                    applied += keys.len();
+                    self.apply_cache_and_retire_after_commit(&[key], &ops, now, true)
+                        .await;
+                }
+                Err(err) => {
+                    tracing::warn!(%err,"terminal settlement retained for retry");
+                    failed = true;
+                }
+            }
+        }
+        if failed {
+            return Err(db_error("incomplete request recovery"));
+        }
+        Ok(applied)
     }
 }

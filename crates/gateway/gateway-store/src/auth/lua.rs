@@ -394,25 +394,22 @@ end
 return 0
 "#;
 
-const RELEASE_SLOT_LUA: &str = r#"
-redis.call('ZREM', KEYS[1], ARGV[1])
-if redis.call('ZCARD', KEYS[1]) == 0 then
-  redis.call('DEL', KEYS[1])
-  redis.call('SREM', KEYS[2], ARGV[2])
-end
-return 1
-"#;
-
 const CHECK_AND_INCR_RPM_LUA: &str = r#"
+-- The gateway proposes a key, but only Redis decides which minute may be charged.
+-- On a boundary or clock skew return before touching the proposed key.
+local now = tonumber(redis.call('TIME')[1])
+if math.floor(now / tonumber(ARGV[4])) ~= tonumber(ARGV[3]) then
+  return {-1, 0, now}
+end
 local cur = tonumber(redis.call('GET', KEYS[1]) or '0') or 0
 local limit = tonumber(ARGV[1])
 local ttl = tonumber(ARGV[2])
 if cur >= limit then
-  return {0, cur}
+  return {0, cur, now}
 end
 local next = redis.call('INCR', KEYS[1])
 redis.call('EXPIRE', KEYS[1], ttl)
-return {1, next}
+return {1, next, now}
 "#;
 
 pub(super) fn accumulate_key_usage_script() -> &'static Script {
@@ -438,11 +435,6 @@ pub(super) fn reclaim_key_usage_script() -> &'static Script {
 pub(super) fn acquire_slot_script() -> &'static Script {
     static SCRIPT: OnceLock<Script> = OnceLock::new();
     SCRIPT.get_or_init(|| Script::new(ACQUIRE_SLOT_LUA))
-}
-
-pub(super) fn release_slot_script() -> &'static Script {
-    static SCRIPT: OnceLock<Script> = OnceLock::new();
-    SCRIPT.get_or_init(|| Script::new(RELEASE_SLOT_LUA))
 }
 
 pub(super) fn check_and_incr_rpm_script() -> &'static Script {

@@ -491,7 +491,7 @@ export function PoolPane({
           icon={Armchair}
           title='会话占位容量'
           value={`${seatCap} 个 / 实例`}
-          desc='按活跃会话占用，请求结束后即释放'
+          desc='限制实例上的会话数量，执行并发由账号策略控制'
           pending={pendingCards ? !!pendingCards.seats : pending}
           disabled={saving}
           onClick={openDialog('seats')}
@@ -735,7 +735,7 @@ export function PoolPane({
             <SliderSetting
               id='pool-queue-max'
               label='允许排队数量'
-              desc='全池总排队请求上限；达到上限后新请求直接返回 529 过载保护。'
+              desc='每个网关按池限制等待执行位的请求数。自定义池使用自己的排队设置。'
               value={numOf(poolDraft, 'queue_max', POOL_DEFAULTS.queue_max)}
               min={1}
               max={999}
@@ -747,7 +747,7 @@ export function PoolPane({
             <SliderSetting
               id='pool-fallback-wait'
               label='全局等待'
-              desc='所有兼容账号均无空闲会话占位时，新请求在全局队列中的最长等待时长；超时返回 529 并附带 Retry-After。'
+              desc='兼容账号的执行位全部占满时，默认最多等待这么久。平台或自定义池可单独设置，请求截止时间更早时会提前结束。'
               value={numOf(
                 poolDraft,
                 'fallback_wait_timeout_ms',

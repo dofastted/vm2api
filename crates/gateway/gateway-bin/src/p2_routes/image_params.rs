@@ -457,37 +457,71 @@ pub(super) fn body_has_gif_data_url(body: &Value) -> bool {
     images_has || mask_has
 }
 
-/// Zero-extra-base64-allocation SSE envelope for `/v1/images/{generations,edits}` streams.
-/// Unknown fields (including multi-megabyte `b64_json` payloads) are skipped by serde without
-/// allocating strings or DOM nodes.
+// Serde borrows directly on Cow fields but would allocate for Option<Cow>.
 #[derive(serde::Deserialize)]
-struct CodexImageStreamEnvelope {
+struct ImagePayload<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+
+#[derive(serde::Deserialize)]
+struct CodexImageStreamEnvelope<'a> {
     #[serde(rename = "type", default)]
     kind: Option<String>,
+    #[serde(default, borrow)]
+    b64_json: Option<ImagePayload<'a>>,
+    #[serde(default, borrow)]
+    url: Option<ImagePayload<'a>>,
     #[serde(default)]
     usage: Option<Value>,
     #[serde(default)]
     error: Option<serde::de::IgnoredAny>,
 }
 
-/// Extract `(usage, has_error)` from a single SSE `data:` JSON payload without allocating `b64_json`.
-pub(crate) fn extract_codex_image_stream_usage(data: &str) -> Option<(Option<Value>, bool)> {
-    let trimmed = data.trim();
-    if trimmed.is_empty() || trimmed == "[DONE]" {
-        return None;
+#[derive(Default)]
+pub(super) struct CodexImageStreamEvidence {
+    pub(super) usage: Option<Value>,
+    completed: bool,
+    failed: bool,
+}
+
+impl CodexImageStreamEvidence {
+    pub(super) fn observe(&mut self, name: Option<&str>, data: &str) {
+        let failed = |k: &str| k == "error" || k.ends_with(".failed") || k.ends_with(".error");
+        self.failed |= name.is_some_and(failed);
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            return;
+        }
+        let Ok(env) = serde_json::from_str::<CodexImageStreamEnvelope<'_>>(data) else {
+            self.failed = true;
+            return;
+        };
+        let kind = env.kind.as_deref().or(name).unwrap_or_default();
+        self.failed |= env.error.is_some() || failed(kind);
+        if matches!(kind, "image_generation.completed" | "image_edit.completed")
+            && [env.b64_json, env.url]
+                .into_iter()
+                .flatten()
+                .any(|s| !s.0.trim().is_empty())
+        {
+            self.completed = true;
+        }
+        if let Some(usage) = env.usage.filter(Value::is_object) {
+            self.usage = Some(usage);
+        }
     }
-    let env: CodexImageStreamEnvelope = serde_json::from_str(trimmed).ok()?;
-    let has_error = env.error.is_some()
-        || env
-            .kind
-            .as_deref()
-            .is_some_and(|k| k.ends_with(".failed") || k == "error");
-    let usage = env.usage.filter(Value::is_object);
-    if usage.is_some() || has_error {
-        Some((usage, has_error))
-    } else {
-        None
+
+    pub(super) fn delivered(&self) -> bool {
+        self.completed && !self.failed
     }
+}
+
+#[test]
+fn image_payload_borrows_unescaped_base64() {
+    let frame = r#"{"b64_json":"a+/=","url":null}"#;
+    let env: CodexImageStreamEnvelope<'_> = serde_json::from_str(frame).unwrap();
+    assert!(matches!(
+        env.b64_json,
+        Some(ImagePayload(std::borrow::Cow::Borrowed("a+/=")))
+    ));
 }
 
 /// Forward verbatim Codex image quota headers (`x-image-gen-*`, `x-imagegen-premium-*`, etc.)

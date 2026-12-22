@@ -218,8 +218,9 @@ use lifecycle::{
 };
 pub(crate) use lifecycle::{KeepaliveTarget, StreamKeepalive};
 pub use lifecycle::{
-    PreCommitKeepalivePlan, effective_pre_commit_deadline_ms, encode_pre_commit_stream_error,
-    gemini_first_byte_budget_ms, keepalive_pre_commit_deadline_ms, plan_pre_commit_keepalive,
+    PreCommitKeepalivePlan, UnifiedIngress, effective_pre_commit_deadline_ms,
+    encode_pre_commit_stream_error, gemini_first_byte_budget_ms, keepalive_pre_commit_deadline_ms,
+    plan_pre_commit_keepalive,
 };
 pub use request_prep::{
     EnabledTargetPlatforms, GeminiTransportOverride, UnifiedExecutionOutcome,
@@ -396,12 +397,36 @@ impl FailoverRunner {
         pre_commit_keepalive: Option<Arc<std::sync::atomic::AtomicBool>>,
         ws_replay: Option<ResponseMetadata>,
     ) -> Result<UnifiedExecutionOutcome, GatewayError> {
+        self.execute_unified_admitted(
+            ctx,
+            ingress_started_at,
+            ingress_deadline,
+            inflight_token,
+            pre_commit_keepalive,
+            ws_replay,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_unified_admitted(
+        &self,
+        ingress: impl Into<UnifiedIngress>,
+        ingress_started_at: Option<Instant>,
+        ingress_deadline: Option<Instant>,
+        inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        pre_commit_keepalive: Option<Arc<std::sync::atomic::AtomicBool>>,
+        ws_replay: Option<ResponseMetadata>,
+        quota_hint_clear: bool,
+    ) -> Result<UnifiedExecutionOutcome, GatewayError> {
+        let ingress = ingress.into();
         let started_at = Instant::now();
         let mut cancel_guard = ClientCancelDropGuard::new(
             Arc::clone(self.engine()),
             Arc::clone(self.log_sink()),
             self.observability().cloned(),
-            &ctx,
+            ingress.context(),
             started_at,
         )
         .with_billing(
@@ -412,13 +437,14 @@ impl FailoverRunner {
         // Box the large unified state machine off caller async frames so deep
         // multi-turn callers and Axum handlers stay well within default thread stacks.
         let res = Box::pin(self.execute_unified_inner(
-            ctx,
+            ingress,
             started_at,
             ingress_started_at,
             ingress_deadline,
             inflight_token,
             pre_commit_keepalive,
             ws_replay,
+            quota_hint_clear,
             cancel_guard.state_mut(),
         ))
         .await;
@@ -429,16 +455,19 @@ impl FailoverRunner {
     #[allow(clippy::too_many_arguments)]
     async fn execute_unified_inner(
         &self,
-        ctx: UnifiedRequestContext,
+        ingress: UnifiedIngress,
         started_at: Instant,
         ingress_started_at: Option<Instant>,
         ingress_deadline: Option<Instant>,
         inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
         pre_commit_keepalive: Option<Arc<std::sync::atomic::AtomicBool>>,
         ws_replay: Option<ResponseMetadata>,
+        quota_hint_clear: bool,
         cancel_state: &mut ClientCancelDropState,
     ) -> Result<UnifiedExecutionOutcome, GatewayError> {
-        let inbound_proto = ctx.endpoint_kind.wire_protocol();
+        let inbound_proto = ingress.context().endpoint_kind.wire_protocol();
+        let (ctx, parsed) = ingress.into_parts();
+        tracing::debug!(target: "gateway_dispatch::unified", request_id = %ctx.request_id);
 
         let pre_dispatch::PreDispatchIngressState {
             parsed_inbound,
@@ -474,12 +503,20 @@ impl FailoverRunner {
             gemini_ban_model,
             gemini_ban_session_id,
         } = match self
-            .run_pre_dispatch_ingress(&ctx, inbound_proto, started_at, cancel_state, ws_replay)
+            .run_pre_dispatch_ingress(
+                &ctx,
+                inbound_proto,
+                parsed,
+                started_at,
+                cancel_state,
+                ws_replay,
+            )
             .await?
         {
             pre_dispatch::PreDispatchIngressOutcome::ShortCircuit(outcome) => return Ok(outcome),
             pre_dispatch::PreDispatchIngressOutcome::Continue(state) => *state,
         };
+        tracing::debug!(target: "gateway_dispatch::parsed", request_id = %ctx.request_id);
         let has_previous_response_id = has_raw_previous_id || previous_metadata.is_some();
         let get_raw_body_json = || -> Option<Arc<Value>> { parsed_inbound.raw_json_arc() };
         let inbound_body_json: &Value = inbound_body_json_arc.as_deref().unwrap_or(&Value::Null);
@@ -560,6 +597,7 @@ impl FailoverRunner {
             pre_dispatch::PreDispatchGateOutcome::ShortCircuit(outcome) => return Ok(outcome),
             pre_dispatch::PreDispatchGateOutcome::Continue(ready) => *ready,
         };
+        tracing::debug!(target: "gateway_dispatch::gated", request_id = %ctx.request_id);
 
         let inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>> =
             match (inflight_token, concurrency_guard) {
@@ -635,14 +673,19 @@ impl FailoverRunner {
         };
         // Reserve once per logical request, outside scheduler attempts and
         // transport retries. The stream task owns the last clone after handoff.
-        if ctx.api_key.effective_quota_requests() > 0
-            && ctx.api_key.key_mode == gateway_store::KeyMode::Standard
-            && !gateway_store::is_synthetic_auth_key_id(&ctx.api_key.id)
-        {
+        if scheduler_request_id != ctx.request_id {
+            tracing::debug!(target:"gateway_dispatch::identity",
+                request_id = %ctx.request_id, scheduler_id = %scheduler_request_id);
+        }
+        if self.auth_store().requires_request_reservation(&ctx.api_key) {
             let reservation = tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
-                self.auth_store()
-                    .reserve_request_quota(&ctx.api_key.id, &ctx.request_id),
+                self.auth_store().reserve_for_dispatch(
+                    &ctx.api_key.id,
+                    &ctx.request_id,
+                    &scheduler_request_id,
+                    quota_hint_clear,
+                ),
             )
             .await;
             match reservation {
@@ -663,7 +706,7 @@ impl FailoverRunner {
                             "Request quota temporarily unavailable",
                         )
                     };
-                    return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                    let rendered = write_error_as(
                         inbound_proto,
                         &CanonicalStreamError {
                             code: CompactString::const_new(code),
@@ -672,7 +715,24 @@ impl FailoverRunner {
                             retryable: !exhausted,
                             is_context_length_exceeded: false,
                         },
-                    )));
+                    );
+                    self.record_inbound_gate_log(
+                        &ctx,
+                        &facts,
+                        log_cfg,
+                        effective_device_id.as_deref(),
+                        started_at,
+                        inbound_body_json,
+                        &rendered,
+                        UsageLogRow {
+                            final_state: Some("blocked".to_owned()),
+                            error_code: Some(code.to_owned()),
+                            error_message: Some(message.to_owned()),
+                            attempt_count: Some(0),
+                            ..Default::default()
+                        },
+                    );
+                    return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                 }
             }
         }
@@ -953,6 +1013,7 @@ impl FailoverRunner {
                 {
                     Ok(acq) => {
                         tracing::debug!(target: "gateway_dispatch::scheduler_end",
+                            node = %acq.selected_node.node_key, lease = %acq.lease_id,
                             request_id = %ctx.request_id, decide_us = acq.explain.decide_us,
                             queue_ms = acq.session_gate_wait_ms.saturating_add(acq.explain.pool_queue_wait_ms.unwrap_or_default()));
                         if keep_home_eligible && acquired_with_session_pin(&acq) {
@@ -1297,6 +1358,7 @@ impl FailoverRunner {
             }
 
             // Step 2: Parse & normalize once into `Arc<NormalizedFlatRequest>` (+ C4 async image materialization).
+            tracing::debug!(target: "gateway_dispatch::slot_ready", request_id = %ctx.request_id);
             if shared_flat_opt.is_none() {
                 match self
                     .normalize_and_materialize_request(
@@ -1661,7 +1723,9 @@ impl FailoverRunner {
                 }
                 // Step 4: Strongly-typed PlatformBuilder::fill & Upstream Dispatch.
                 // Handoff is an attempt, before HTTP serialization, I/O and upstream headers.
-                tracing::debug!(target: "gateway_dispatch::handoff", request_id = %ctx.request_id);
+                tracing::debug!(target: "gateway_dispatch::handoff", request_id = %ctx.request_id,
+                    ingress_us = ingress_started_at.map(|start| start.elapsed().as_micros() as u64),
+                    node = %node.node_key, lease = %acquired.lease_id);
                 let dispatched = match tokio::time::timeout_at(
                     tokio::time::Instant::from_std(deadline),
                     self.dispatch_built_attempt_with_sub_key(
@@ -4506,8 +4570,8 @@ impl FailoverRunner {
                         let price_catalog = Arc::clone(self.price_catalog());
                         let observability = self.observability().cloned();
                         let log_engine = Arc::clone(self.engine());
-                        let ctx_clone = ctx.clone();
-                        let inbound_clone = Arc::clone(&parsed_inbound);
+                        let ctx_clone = ctx.committed_stream_context();
+                        let inbound_json = parsed_inbound.raw_json_arc();
                         let req_model_str = facts.requested_model.clone();
                         let up_model_str = upstream_model.clone();
                         let slot_id_str = node.node_id.to_string();
@@ -4621,7 +4685,7 @@ impl FailoverRunner {
                                 is_auto_mode_classifier,
                                 pre_dispatch,
                                 risk_principal,
-                                inbound_clone,
+                                inbound_json,
                                 resume_session_key_clone,
                                 slot_id_str,
                                 outbound_epoch_str,
@@ -5031,8 +5095,8 @@ impl FailoverRunner {
                     let price_catalog = Arc::clone(self.price_catalog());
                     let observability = self.observability().cloned();
                     let log_engine = Arc::clone(self.engine());
-                    let ctx_clone = ctx.clone();
-                    let inbound_clone = Arc::clone(&parsed_inbound);
+                    let ctx_clone = ctx.committed_stream_context();
+                    let inbound_json = parsed_inbound.raw_json_arc();
                     let req_model_str = facts.requested_model.clone();
                     let up_model_str = upstream_model.clone();
                     let slot_id_str = node.node_id.to_string();
@@ -5180,7 +5244,7 @@ impl FailoverRunner {
                             is_auto_mode_classifier,
                             pre_dispatch,
                             risk_principal,
-                            inbound_clone,
+                            inbound_json,
                             quota_hdrs,
                             resume_session_key_clone,
                             slot_id_str,

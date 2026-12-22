@@ -142,6 +142,41 @@ pub fn resolve_request_id(headers: &http::HeaderMap) -> CompactString {
     CompactString::from(uuid::Uuid::new_v4().to_string())
 }
 
+/// Keep client-facing correlation separate from the immutable identity used
+/// by scheduling, cancellation, quota and PG logs. Internal retries keep it.
+pub(crate) struct IngressIdentity {
+    pub(crate) id: CompactString,
+    correlation: CompactString,
+}
+
+impl IngressIdentity {
+    pub(crate) fn new(headers: &mut http::HeaderMap) -> Self {
+        headers.remove("x-kin-ingress-id");
+        let correlation = resolve_request_id(headers);
+        let id = if headers.contains_key("x-request-id") {
+            CompactString::from(uuid::Uuid::new_v4().to_string())
+        } else {
+            correlation.clone()
+        };
+        Self { id, correlation }
+    }
+
+    pub(crate) async fn finish(self, mut response: Response, proto: WireProtocol) -> Response {
+        if response.extensions().get::<NodeProxiedResponse>().is_some() {
+            return response;
+        }
+        if let Ok(id) = HeaderValue::from_str(&self.id) {
+            // The agent transport can echo the server id. Restore the public
+            // correlation header without overwriting a provider's own id.
+            if self.correlation != self.id && response.headers().get("x-request-id") == Some(&id) {
+                response.headers_mut().remove("x-request-id");
+            }
+            response.headers_mut().insert("x-kin-ingress-id", id);
+        }
+        stamp_dataplane_response(response, Some(proto), &self.correlation).await
+    }
+}
+
 /// Largest error body [`stamp_dataplane_response`] will buffer to backfill `error.request_id`.
 const STAMP_MAX_ERROR_BODY_BYTES: u64 = 65_536;
 
@@ -232,22 +267,22 @@ pub(crate) async fn stamp_dataplane_response(
 pub(crate) async fn handle_unified_http(
     state: &GatewayHttpState,
     endpoint_kind: InboundEndpointKind,
-    req: Request,
+    mut req: Request,
     inflight: InflightGuard,
 ) -> Response {
     let proto = endpoint_kind.wire_protocol();
-    let req_id = resolve_request_id(req.headers());
+    let ingress = IngressIdentity::new(req.headers_mut());
     // Keep the large inference future off the router stack, including internal rewrites.
     let resp = Box::pin(handle_unified_http_inner(
         state,
         endpoint_kind,
         proto,
-        req_id.clone(),
+        ingress.id.clone(),
         req,
         inflight,
     ))
     .await;
-    stamp_dataplane_response(resp, Some(proto), req_id.as_str()).await
+    ingress.finish(resp, proto).await
 }
 
 async fn handle_unified_http_inner(
@@ -258,6 +293,16 @@ async fn handle_unified_http_inner(
     req: Request,
     inflight: InflightGuard,
 ) -> Response {
+    if tracing::enabled!(target: "gateway_dispatch::http", tracing::Level::DEBUG) {
+        let timing = req
+            .extensions()
+            .get::<super::CredentialTiming>()
+            .copied()
+            .unwrap_or_default();
+        tracing::debug!(target: "gateway_dispatch::http", request_id = %req_id,
+            credentials_us = timing.checked_us, lookup_us = timing.lookup_us,
+            presented = timing.presented, lookups = timing.lookups);
+    }
     let is_explicit_gap = crate::google_ai_plan_routes::is_explicit_google_ai_plan_request(
         req.uri().path(),
         req.headers(),
@@ -388,6 +433,7 @@ async fn handle_unified_http_inner(
         }
         frame
     }));
+    tracing::debug!(target: "gateway_dispatch::read_start", request_id = %req_id);
     let raw_bytes = match tokio::time::timeout_at(
         pre_auth_deadline,
         axum::body::to_bytes(body, body_limit),
@@ -411,6 +457,7 @@ async fn handle_unified_http_inner(
         }
     };
 
+    tracing::debug!(target: "gateway_dispatch::body_read", request_id = %req_id);
     let plain_bytes =
         match decompress_request_body_if_encoded(&mut parts.headers, raw_bytes, body_limit) {
             Ok(b) => b,
@@ -440,6 +487,7 @@ async fn handle_unified_http_inner(
             }
         };
 
+    tracing::debug!(target: "gateway_dispatch::decoded", request_id = %req_id);
     // Quick pre-auth platform fallback check so disabled platforms cleanly proxy to hosted Node
     // even before API-key/inbound-gate evaluation on non-owned families.
     if !is_explicit_gap && !state.dataplane_platforms.all_enabled() {
@@ -461,8 +509,9 @@ async fn handle_unified_http_inner(
         }
     }
 
+    tracing::debug!(target: "gateway_dispatch::auth_start", request_id = %req_id);
     let consume_rpm = !endpoint_kind.is_count_tokens();
-    let (api_key, rpm_reservation) = match authenticate_and_gate_quota_inner(
+    let (api_key, rpm_reservation, ingress_permit) = match authenticate_and_gate_quota_inner(
         dp,
         state.rate_limiter.as_ref(),
         &parts.headers,
@@ -478,6 +527,7 @@ async fn handle_unified_http_inner(
         )),
         pre_verified_api_key,
         super::KeyOperation::Other,
+        Some(req_id.as_str()),
     )
     .await
     {
@@ -490,24 +540,26 @@ async fn handle_unified_http_inner(
         }
     };
 
+    tracing::debug!(target: "gateway_dispatch::admitted", request_id = %req_id);
     let panel_diagnostics =
         gateway_upstream::is_panel_diagnostics_request(&api_key, &parts.headers);
-    let keepalive_plan = gateway_upstream::plan_pre_commit_keepalive(
-        &endpoint_kind,
-        &parts.headers,
-        &plain_bytes,
-        &routing_snap.raw,
-        panel_diagnostics,
-    );
+    let mut ingress = gateway_upstream::UnifiedIngress::from(UnifiedRequestContext {
+        request_id: req_id.clone(),
+        endpoint_kind: endpoint_kind.clone(),
+        method: parts.method.as_str().to_owned(),
+        path: parts.uri.path().to_owned(),
+        headers: parts.headers.clone(),
+        raw_body: plain_bytes.clone(),
+        api_key,
+        client_ip: extract_client_ip(&parts.headers),
+        device_id: extract_device_id(&parts.headers, None),
+        enabled_platforms: to_enabled_target_platforms(state.dataplane_platforms),
+    });
+    let keepalive_plan = ingress.keepalive(&routing_snap.raw, panel_diagnostics);
     // With pre-first-byte keepalive the client is never silent, so the 55s silent cap does not
     // apply; the runner narrows this outer bound per model family (Gemini first-byte budget).
     let ingress_deadline_ms = if keepalive_plan.is_some() {
-        gateway_upstream::keepalive_pre_commit_deadline_ms(
-            &eff_cfg,
-            &routing_snap.raw,
-            true,
-            &plain_bytes,
-        )
+        ingress.keepalive_deadline_ms(&eff_cfg, &routing_snap.raw)
     } else {
         gateway_upstream::effective_pre_commit_deadline_ms(
             eff_cfg.total_retry_deadline_ms,
@@ -524,10 +576,11 @@ async fn handle_unified_http_inner(
     // Inbound dual-gates (`BlockedClient`, `ClaudeDesktopProbe`, `claude_code_only`, and `#3141`
     // `panelDiagnostics` bypass across `/v1/messages` AND `/v1/messages/count_tokens`) are enforced
     // in `FailoverRunner::execute_unified` (SSOT).
-    let resolved_device_id = extract_device_id(&parts.headers, None);
+    let api_key = &ingress.context().api_key;
 
     // Enforce API key & user concurrency limit; hold RAII permit until streaming response completes.
     let inflight = Arc::new(inflight);
+    tracing::debug!(target: "gateway_dispatch::conc_start", request_id = %req_id);
     let conc_permit = if tokio::time::Instant::now() >= req_deadline {
         if let Some(reservation) = rpm_reservation {
             rollback_rpm_bounded(
@@ -548,10 +601,12 @@ async fn handle_unified_http_inner(
                 "pre-commit deadline ({ingress_deadline_ms}ms) exceeded waiting for concurrency slot"
             ),
         );
+    } else if let Some(permit) = ingress_permit {
+        permit
     } else {
         match tokio::time::timeout_at(
             req_deadline,
-            acquire_key_and_user_conc_or_429(dp, &api_key, proto),
+            acquire_key_and_user_conc_or_429(dp, api_key, proto),
         )
         .await
         {
@@ -593,6 +648,7 @@ async fn handle_unified_http_inner(
         }
     };
 
+    tracing::debug!(target: "gateway_dispatch::conc_end", request_id = %req_id);
     // P0-12: `image-model-bridge` — when Chat Completions or Responses requests a known
     // `gpt-image-*` model on a non-API key, serve through the unified `/v1/images/*` pipeline
     // and render the result back in the caller's protocol (non-streaming JSON or SSE).
@@ -601,7 +657,7 @@ async fn handle_unified_http_inner(
         InboundEndpointKind::OpenAiChatCompletions | InboundEndpointKind::OpenAiResponsesHttp
     ) && api_key.effective_category() != "api"
     {
-        if let Ok(inbound_val) = serde_json::from_slice::<serde_json::Value>(&plain_bytes) {
+        if let Some(inbound_val) = ingress.raw_json() {
             let req_model = inbound_val
                 .get("model")
                 .and_then(serde_json::Value::as_str)
@@ -611,6 +667,7 @@ async fn handle_unified_http_inner(
                 })
                 .map(str::to_owned);
             if let Some(req_model) = req_model {
+                let api_key = ingress.into_context().api_key;
                 let inflight_owned =
                     Arc::try_unwrap(inflight).unwrap_or_else(|_| state.handover.track_request());
                 return crate::p2_routes::handle_image_model_bridge(
@@ -618,7 +675,7 @@ async fn handle_unified_http_inner(
                     proto,
                     req_id,
                     parts,
-                    inbound_val,
+                    Arc::unwrap_or_clone(inbound_val),
                     req_model,
                     api_key,
                     conc_permit,
@@ -631,42 +688,34 @@ async fn handle_unified_http_inner(
         }
     }
 
+    let api_key = &ingress.context().api_key;
     let api_key_id = api_key.id.clone();
     let (pool_binding_mode, _, _) =
         api_key.resolve_scheduler_pool_scope(&CompactString::const_new("__virtual_gemini__"));
-    let client_ip = extract_client_ip(&parts.headers);
-    let keepalive_endpoint_kind = endpoint_kind.clone();
+    let keepalive_endpoint_kind = endpoint_kind;
     let keepalive_user_agent = parts
         .headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_owned();
-    let u_ctx = UnifiedRequestContext {
-        request_id: req_id.clone(),
-        endpoint_kind,
-        method: parts.method.as_str().to_owned(),
-        path: parts.uri.path().to_owned(),
-        headers: parts.headers.clone(),
-        raw_body: plain_bytes.clone(),
-        api_key,
-        client_ip,
-        device_id: resolved_device_id,
-        enabled_platforms: to_enabled_target_platforms(state.dataplane_platforms),
-    };
+    tracing::debug!(target: "gateway_dispatch::context_start", request_id = %req_id);
 
     let inflight_token: Arc<dyn std::any::Any + Send + Sync> =
         Arc::clone(&inflight) as Arc<dyn std::any::Any + Send + Sync>;
     let failover = Arc::clone(&dp.failover);
     let pre_commit_keepalive = keepalive_plan.as_ref().map(|plan| plan.committed.clone());
+    let quota_hint_clear = conc_permit.quota_hint_clear();
     let exec = async move {
         failover
-            .execute_unified_with_keepalive(
-                u_ctx,
+            .execute_unified_admitted(
+                ingress,
                 Some(ingress_started_at),
                 Some(req_deadline_std),
                 Some(inflight_token),
                 pre_commit_keepalive,
+                None,
+                quota_hint_clear,
             )
             .await
     };

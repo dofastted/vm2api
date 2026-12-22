@@ -50,6 +50,42 @@ pub struct PoolCompiledIndex {
     pub tier_slices: SmallVec<[TierSlice; 10]>,
 }
 
+/// Ranking and admission walk the same snapshot in different orders. Build
+/// the inverse permutation once so every capacity wake can reuse it.
+#[derive(Debug)]
+pub(crate) struct CompiledPool {
+    ranked: PoolCompiledIndex,
+    positions: Box<[usize]>,
+}
+
+impl CompiledPool {
+    fn new(ranked: PoolCompiledIndex) -> Self {
+        let mut positions = Box::default();
+        if ranked
+            .members
+            .iter()
+            .enumerate()
+            .any(|(i, m)| m.member_idx != i)
+        {
+            let mut inverse = vec![0; ranked.members.len()];
+            for (rank, member) in ranked.members.iter().enumerate() {
+                inverse[member.member_idx] = rank;
+            }
+            positions = inverse.into_boxed_slice();
+        }
+        Self { ranked, positions }
+    }
+
+    pub(crate) fn member(&self, config_idx: usize) -> Option<&CompiledMember> {
+        let rank = if self.positions.is_empty() {
+            config_idx
+        } else {
+            *self.positions.get(config_idx)?
+        };
+        self.ranked.members.get(rank)
+    }
+}
+
 /// Compiled read-optimized view of `ConfigSnapshot` stored inside `ArcSwap`.
 /// Pre-resolves `NodeRuntimeState` pointers, per-pool tier slices, and reverse `node_pools`
 /// so the acquire & release hot paths never touch `DashMap::entry()`.
@@ -59,7 +95,7 @@ pub struct IndexedSnapshot {
     pools_by_id: HashMap<PoolId, usize>,
     nodes_by_key: HashMap<NodeKey, usize>,
     node_rts: Vec<Option<Arc<NodeRuntimeState>>>,
-    pool_indices: Vec<PoolCompiledIndex>,
+    pool_indices: Vec<CompiledPool>,
     node_pools: HashMap<NodeKey, SmallVec<[PoolId; 4]>>,
     trusted_downgrade_pools: HashSet<PoolId>,
     overlay_reenabled_nodes: HashSet<NodeKey>,
@@ -199,12 +235,12 @@ impl IndexedSnapshot {
                 });
             }
 
-            pool_indices.push(PoolCompiledIndex {
+            pool_indices.push(CompiledPool::new(PoolCompiledIndex {
                 pool_idx,
                 main_pool: pool.resolved_main_pool(),
                 members: compiled_members,
                 tier_slices,
-            });
+            }));
         }
 
         Self {
@@ -253,6 +289,10 @@ impl IndexedSnapshot {
     }
 
     pub fn get_pool_compiled(&self, pool_id: &str) -> Option<&PoolCompiledIndex> {
+        self.compiled_pool(pool_id).map(|pool| &pool.ranked)
+    }
+
+    pub(crate) fn compiled_pool(&self, pool_id: &str) -> Option<&CompiledPool> {
         self.pools_by_id
             .get(pool_id)
             .and_then(|&idx| self.pool_indices.get(idx))
@@ -581,6 +621,9 @@ fn build_prompt_policy(
         },
     }
 }
+
+#[cfg(test)]
+mod member_index_tests;
 
 #[cfg(test)]
 mod tests {

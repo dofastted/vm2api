@@ -14,6 +14,25 @@ use std::time::Duration;
 
 #[async_trait]
 pub trait AuthStore: Send + Sync {
+    fn requires_request_reservation(&self, key: &ApiKeyAuthRecord) -> bool {
+        key.needs_request_hold()
+    }
+
+    fn has_request_reservation(&self) -> bool {
+        false
+    }
+
+    async fn reserve_for_dispatch(
+        &self,
+        key_id: &str,
+        request_id: &str,
+        _scheduler_id: &str,
+        hint_clear: bool,
+    ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+        self.reserve_after_admission(key_id, request_id, hint_clear)
+            .await
+    }
+
     /// A request-scoped billing handle. None means the last unit is already held or used.
     /// Implementations without a durable arbiter must not grant a capped request.
     async fn reserve_request_quota(
@@ -26,6 +45,29 @@ pub trait AuthStore: Send + Sync {
 
     fn image_billing_pool(&self) -> Option<&crate::PgPool> {
         None
+    }
+
+    /// A clear Redis hint can save a read, never the durable reservation.
+    async fn reserve_after_admission(
+        &self,
+        key_id: &str,
+        request_id: &str,
+        _hint_clear: bool,
+    ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+        self.reserve_request_quota(key_id, request_id).await
+    }
+
+    /// Only a returned permit replaces the ordinary concurrency step.
+    async fn admit_ingress(
+        &self,
+        key: &ApiKeyAuthRecord,
+        now_ms: u64,
+        _request_id: &str,
+    ) -> Result<(RpmCheckResult, Option<ConcurrencyPermit>), StoreError> {
+        let rpm = self
+            .check_and_incr_rpm(&key.id, key.effective_rpm(), now_ms)
+            .await?;
+        Ok((rpm, None))
     }
 
     async fn authenticate_api_key(

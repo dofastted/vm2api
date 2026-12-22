@@ -21,10 +21,10 @@
 use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
 use crate::handover::InflightGuard;
 use crate::proxy::{
-    GatewayDataPlane, GatewayHttpState, acquire_key_and_user_conc_or_429,
+    GatewayDataPlane, GatewayHttpState, IngressIdentity, acquire_key_and_user_conc_or_429,
     authenticate_and_gate_quota_bounded, authenticate_and_peek_quota, current_time_ms,
     extract_client_ip, extract_device_id, is_internal_token_authorized, is_model_allowed_by_key,
-    localized_error_response, resolve_request_id, rollback_rpm_bounded,
+    localized_error_response, rollback_rpm_bounded,
 };
 use axum::Json;
 use axum::body::Body;
@@ -581,11 +581,29 @@ pub(crate) fn streaming_first_byte_window(
 pub async fn handle_native_interactions(
     state: &GatewayHttpState,
     dp: &GatewayDataPlane,
+    mut req: Request,
+    inflight: InflightGuard,
+) -> Response {
+    let ingress = IngressIdentity::new(req.headers_mut());
+    let resp = handle_native_interactions_inner(state, dp, ingress.id.clone(), req, inflight).await;
+    let mut resp = ingress.finish(resp, WireProtocol::Gemini).await;
+    // Both public response headers historically echoed the caller's correlation ID.
+    if resp.headers().contains_key("x-vm2api-request-id")
+        && let Some(public_id) = resp.headers().get("x-request-id").cloned()
+    {
+        resp.headers_mut().insert("x-vm2api-request-id", public_id);
+    }
+    resp
+}
+
+async fn handle_native_interactions_inner(
+    state: &GatewayHttpState,
+    dp: &GatewayDataPlane,
+    req_id: CompactString,
     req: Request,
     inflight: InflightGuard,
 ) -> Response {
     let started_at = Instant::now();
-    let req_id = resolve_request_id(req.headers());
     let Some(gap_client) = dp.failover.google_ai_plan_client().cloned() else {
         return localized_error_response(
             WireProtocol::Gemini,
@@ -762,6 +780,20 @@ pub async fn handle_native_interactions(
                 "gateway_timeout",
                 format!("Google Interactions pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
             );
+        }
+    };
+
+    let dp = &match dp
+        .for_billable_dispatch(&api_key, &req_id, WireProtocol::Gemini, req_deadline)
+        .await
+    {
+        Ok(scoped) => scoped,
+        Err(resp) => {
+            if let Some(reservation) = rpm_reservation {
+                rollback_rpm_bounded(dp, &state.handover, &api_key.id, reservation, req_deadline)
+                    .await;
+            }
+            return resp;
         }
     };
 

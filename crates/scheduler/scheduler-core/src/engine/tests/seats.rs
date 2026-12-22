@@ -1,5 +1,7 @@
 use super::*;
 
+mod shared_match;
+
 #[derive(Debug)]
 struct PauseClock {
     time: crate::ManualClock,

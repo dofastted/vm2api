@@ -1545,11 +1545,13 @@ impl NodeMutable {
     }
 
     pub fn has_seat_for(&self, session_key: &ScopedSessionKey, now_ms: u64) -> bool {
-        self.has_online_root(session_key)
-            || self
-                .held_seats
-                .get(session_key)
-                .is_some_and(|h| h.held_until_ms > now_ms)
+        self.has_online_root(session_key) || self.has_held_seat_for(session_key, now_ms)
+    }
+
+    pub(crate) fn has_held_seat_for(&self, session_key: &ScopedSessionKey, now_ms: u64) -> bool {
+        self.held_seats
+            .get(session_key)
+            .is_some_and(|h| h.held_until_ms > now_ms)
     }
 
     pub fn online_root_count(&self) -> u32 {
@@ -1811,6 +1813,11 @@ impl NodeMutable {
 pub struct NodeRuntimeState {
     pub fast: AtomicNodeFast,
     pub inner: Mutex<NodeMutable>,
+    /// Local requests that could bring a root online while awaiting the board.
+    /// No session, lease or Redis grant is issued by this counter.
+    pub(crate) pending_new_roots: AtomicU32,
+    /// A cancelled claim may never produce a Redis release event.
+    pub(crate) pending_root_wake: std::sync::OnceLock<std::sync::Arc<tokio::sync::Notify>>,
 }
 
 impl NodeRuntimeState {

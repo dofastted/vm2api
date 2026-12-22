@@ -56,7 +56,7 @@ use image_bridge::{
 use image_params::parse_aspect_or_size_to_agy_ratio;
 pub(crate) use image_params::split_multipart_form;
 use image_params::{
-    body_has_gif_data_url, canonicalize_gemini_image_model, extract_codex_image_stream_usage,
+    CodexImageStreamEvidence, body_has_gif_data_url, canonicalize_gemini_image_model,
     forward_codex_image_quota_headers, is_gemini_routed_image_model,
     normalize_gemini_image_outbound_body,
 };
