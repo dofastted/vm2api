@@ -577,7 +577,7 @@ impl SchedulerPersistenceStore {
                         "SELECT node_type, node_id, axis, scope_kind, scope_id, channel, code,
                                 source, observed_at_ms, until_ms, confirm_deadline_ms, history_json, codex_grant
                          FROM scheduler_credential_health_states
-                         WHERE NOT (axis = 'capacity' AND until_ms <= $1)
+                         WHERE source = 'model_test' OR NOT (axis = 'capacity' AND until_ms <= $1)
                          ORDER BY node_type ASC, node_id ASC, axis ASC, scope_kind ASC, scope_id ASC",
                         &[&now_i64],
                     )

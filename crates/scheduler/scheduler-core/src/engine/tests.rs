@@ -53,33 +53,8 @@ fn minimal_acquire_req(pool_id: &str, model: &str) -> AcquireRequest {
     }
 }
 
-#[test]
-fn gemini_generic_403_keeps_dataplane_latch_open() {
-    for (status, code, locked) in [
-        (403, "upstream_403", false),
-        (403, "upstream_403_empty", false),
-        (403, "gemini_auth_failed", true),
-        (403, "crag_license_denied", true),
-        (401, "unauthenticated", true),
-    ] {
-        let engine = SchedulerEngine::new(EngineOptions::default());
-        let node_key = NodeKey::from("gemini_env:observe");
-        let node = engine.get_or_ensure_node_state(&node_key);
-        engine.observe_health(scheduler_proto::HealthObserveRequest {
-            node_key,
-            source: "inference".into(),
-            http_status: Some(status),
-            error_code: Some(code.into()),
-            ..Default::default()
-        });
-        let state = node.inner.lock();
-        assert_eq!(state.dataplane_locked_unschedulable, locked, "{code}");
-        assert_eq!(state.schedulable, !locked, "{code}");
-    }
-}
-
 #[tokio::test]
-async fn gemini_stale_success_cannot_clear_new_credential_lock() {
+async fn gemini_requires_model_test_and_business_errors_do_not_replace_it() {
     let clock = Arc::new(crate::ManualClock::new(1_790_000_000_000));
     let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
     let key = NodeKey::from("gemini_env:g1");
@@ -88,6 +63,7 @@ async fn gemini_stale_success_cannot_clear_new_credential_lock() {
         role: Role::Leader,
         config_version: Some(1),
         config_snapshot: serde_json::from_value(serde_json::json!({
+            "gemini_turn_bindings":{"gemini_env:g1":{"resources":[],"api_key":false}},
             "pools": [{
                 "id": "google", "provider_scope": "google", "main_pool": "google",
                 "members": [{"node_key": key, "node_type": "gemini_env", "node_id": "g1"}]
@@ -99,77 +75,34 @@ async fn gemini_stale_success_cannot_clear_new_credential_lock() {
     let mut req = minimal_acquire_req("google", "gemini-2.5-pro");
     req.model_family = ModelFamily::Gemini;
     req.protocol = "gemini".into();
-    let failed = engine.acquire(req.clone()).await.unwrap();
-    let rt = engine.get_or_ensure_node_state(&key);
-
-    // Split the successful turn at the boundary between the tracker and the node lock.
-    let generation = rt.inner.lock().credential_lock_generation;
-    let out = engine.health_tracker.observe_inference_success(
-        NodeType::GeminiEnv,
-        &key,
-        &engine.config.load().raw,
-        &engine.delta_ring,
-        engine.now_ms(),
-    );
-    assert!(out.accepted > 0 && !out.verdict.unwrap().quarantined);
-    clock.advance_ms(1);
+    assert!(engine.acquire(req.clone()).await.is_err());
+    let mut diagnostic = req.clone();
+    diagnostic.is_admin_diagnostic = true;
+    diagnostic.pin_node_key = Some(key.clone());
+    diagnostic.request_id = "diagnostic".into();
+    let lease = engine.acquire(diagnostic).await.unwrap();
     engine.release(ReleaseRequest {
-        lease_id: failed.lease_id,
-        outcome: ReleaseOutcome::Error,
-        http_status: Some(403),
-        error_class: Some(scheduler_proto::ErrorClass::AuthError),
-        error_signature: Some("license_invalid".into()),
+        lease_id: lease.lease_id,
+        outcome: ReleaseOutcome::Ok,
         ..Default::default()
     });
-    {
-        let mut st = rt.inner.lock();
-        assert_eq!(st.unschedulable_reason.as_deref(), Some("reauth_required"));
-        st.recover_gemini_inference_lock(generation);
-        st.sync_fast(&rt.fast);
-    }
-    clock.advance_ms(600_001);
-    let verdict = engine
-        .health_tracker
-        .verdict_for(&key, engine.now_ms())
-        .unwrap();
-    assert!(verdict.quarantined);
-    req.request_id = "after-cooldown".into();
-    let result = engine.acquire(req).await;
-    assert!(
-        matches!(result, Err(ScheduleError::PoolExhausted { .. })),
-        "{result:?}"
-    );
-    let mut st = rt.inner.lock();
-    let current = st.credential_lock_generation;
-    assert_ne!(current, generation);
-    st.recover_gemini_inference_lock(current);
-    let refresh = NodeTelemetryUpdate {
-        node_key: key,
-        schedulable: Some(true),
-        unschedulable_reason: Some(None),
+    assert!(!engine.is_node_effectively_schedulable(&key));
+    engine.observe_health(scheduler_proto::HealthObserveRequest {
+        node_key: key.clone(),
+        source: "model_test".into(),
+        http_status: Some(200),
         ..Default::default()
-    };
-    st.apply_telemetry_scoped(&refresh, false, TelemetrySource::DataPlane);
-    assert!(!st.schedulable);
-    assert_eq!(st.unschedulable_reason.as_deref(), Some("reauth_required"));
-}
-
-#[test]
-fn gemini_stale_success_cannot_clear_renewed_telemetry_lock() {
-    let mut st = crate::node_state::NodeMutable::default();
-    let update = NodeTelemetryUpdate {
-        node_key: "gemini_env:g1".into(),
-        schedulable: Some(false),
-        unschedulable_reason: Some(Some("auth_dead".into())),
+    });
+    assert!(engine.is_node_effectively_schedulable(&key));
+    req.request_id = "business".into();
+    let lease = engine.acquire(req).await.unwrap();
+    engine.release(ReleaseRequest {
+        lease_id: lease.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(400),
         ..Default::default()
-    };
-    st.apply_telemetry_scoped(&update, false, TelemetrySource::DataPlane);
-    let generation = st.credential_lock_generation;
-    st.apply_telemetry_scoped(&update, false, TelemetrySource::DataPlane);
-    st.recover_gemini_inference_lock(generation);
-    assert!(!st.schedulable);
-    st.recover_gemini_inference_lock(st.credential_lock_generation);
-    assert!(st.schedulable);
+    });
+    assert!(engine.is_node_effectively_schedulable(&key));
 }
 
 #[tokio::test]

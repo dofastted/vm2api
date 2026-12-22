@@ -1124,6 +1124,29 @@ fn evaluate_gemini_group_gates(
     now_ms: u64,
     out: &mut NodeClassification,
 ) {
+    if let Some(health) = &st.gemini_health {
+        let Some(req) = req_opt else { return };
+        let keys =
+            applicable_gemini_group_keys(req.model_group.as_deref(), req.quota_group.as_deref());
+        for finding in &health.groups {
+            let blocked = match &finding.scope {
+                credential_health::Scope::QuotaGroup(group) => keys.contains(&group.as_str()),
+                credential_health::Scope::Model(model) => req.model.as_str() == model,
+                credential_health::Scope::Account => false,
+            };
+            if blocked {
+                out.push_restrict(RestrictReason::QuotaGateReached);
+                out.dispatchable_now = false;
+                out.exclude_reason = Some(ExcludeReason::QuotaExhausted);
+                out.exclude_detail = finding.message.clone();
+                if let credential_health::Recovery::Probe { next_probe_at_ms } = finding.recovery {
+                    out.note_until(next_probe_at_ms, now_ms);
+                }
+                return;
+            }
+        }
+        return;
+    }
     match req_opt {
         None => {
             // Node-level `/live`: restricted ONLY when model_group_quotas is non-empty AND
@@ -1381,11 +1404,11 @@ pub fn classify_node_with_state(
         }
         if !st.effective_schedulable() && !is_timed_all_api_keys_cooling(st) {
             cls.push_unavailable(classify_unschedulable_reason(
-                st.unschedulable_reason.as_deref(),
+                st.effective_reason().as_deref(),
             ));
             cls.exclude_reason = Some(ExcludeReason::NotSchedulable);
             cls.exclude_detail = Some(
-                st.unschedulable_reason
+                st.effective_reason()
                     .as_deref()
                     .unwrap_or("unschedulable")
                     .to_owned(),
