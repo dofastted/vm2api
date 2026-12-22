@@ -13,6 +13,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
+#[cfg(unix)]
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -192,6 +194,11 @@ async fn run_gateway(
     };
 
     let restoring_flag = Arc::new(AtomicBool::new(false));
+
+    // Activation can arrive as soon as standby reports readiness. Buffer only SIGUSR2:
+    // a delayed SIGUSR1 could demote the leader after rollback, and shutdown must stay immediate.
+    #[cfg(unix)]
+    let mut sigusr2 = signal(SignalKind::user_defined2())?;
 
     // 2. Start in-process `scheduler-daemon` UDS server before spawning hosted Node child.
     #[cfg(unix)]
@@ -373,9 +380,7 @@ async fn run_gateway(
     // 5. PID 1 Blue-Green signal loop (`SIGUSR1`, `SIGUSR2`, `SIGHUP`, `SIGTERM`, `SIGINT`).
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{SignalKind, signal};
         let mut sigusr1 = signal(SignalKind::user_defined1())?;
-        let mut sigusr2 = signal(SignalKind::user_defined2())?;
         let mut sighup = signal(SignalKind::hangup())?;
         let mut sigterm = signal(SignalKind::terminate())?;
         let mut sigint = signal(SignalKind::interrupt())?;
