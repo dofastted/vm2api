@@ -1133,7 +1133,7 @@ impl FailoverRunner {
                     && acq
                         .pinned_node_key
                         .as_ref()
-                        .is_some_and(|key| key.starts_with("gemini_env:")),
+                        .is_some_and(|key| self.engine().uses_gemini_model_test(key)),
             no_queue: disable_queue,
             is_admin_diagnostic: acq.panel_diagnostics,
             pin_node_key: acq.pinned_node_key.cloned(),
