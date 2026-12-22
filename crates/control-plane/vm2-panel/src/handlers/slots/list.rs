@@ -349,7 +349,7 @@ pub fn build_vm_list(
     pool_queue.insert("queue_max".into(), queue_max);
     let total = items.len();
     let mut data = Map::new();
-    if total != listed.len() {
+    if inputs.runtime_unavailable || total != listed.len() {
         data.insert("stale".into(), Value::Bool(true));
     }
     data.insert("items".into(), Value::Array(items));

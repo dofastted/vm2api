@@ -1300,15 +1300,19 @@ impl LiveListInputs {
             if !want_runtime {
                 return (None, timed(t));
             }
-            let m = self.store.account_runtime().list().await.ok().map(|rows| {
-                let mut m = HashMap::new();
-                for r in rows {
-                    if let (Some(id), Ok(v)) = (r.account_id.clone(), serde_json::to_value(&r)) {
-                        m.insert(id, v);
-                    }
+            let m = match self.store.account_runtime().list().await {
+                Ok(rows) => rows
+                    .into_iter()
+                    .map(|row| {
+                        let id = row.account_id.clone()?;
+                        Some((id, serde_json::to_value(row).ok()?))
+                    })
+                    .collect::<Option<HashMap<_, _>>>(),
+                Err(_) => {
+                    tracing::warn!("[panel] account_runtime list failed, snapshot is incomplete");
+                    None
                 }
-                m
-            });
+            };
             (m, timed(t))
         };
         let want_identities = i.slot_identities.is_none();
@@ -1421,7 +1425,8 @@ impl LiveListInputs {
             ));
         }
         i.phase_ms.push(("sched", sched_ms));
-        if runtime.is_some() {
+        if want_runtime {
+            i.runtime_unavailable = runtime.is_none();
             i.runtime_by_id = runtime;
         }
         i.phase_ms.push(("runtime", runtime_ms));
@@ -1639,6 +1644,7 @@ impl vm2_panel::p10::dashboard::DashboardFacts for ProcessDashboardFacts {
             .filter_map(|r| r.get("id").map(|id| (to_js_string(id), r)))
             .collect();
         let complete = complete
+            && !inputs.runtime_unavailable
             && by_id.len() == listed.len()
             && listed
                 .iter()

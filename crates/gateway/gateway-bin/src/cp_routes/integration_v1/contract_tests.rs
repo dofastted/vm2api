@@ -515,7 +515,7 @@ async fn incomplete_vm_file_scan_is_never_cached_or_replayed() {
     use crate::cp_wire::panel::FileSlotData;
     use vm2_panel::handlers::slots::SlotsService;
     let Some(url) = test_pg_url() else { return };
-    let (store, _pool, cleanup) = dispatch_store(&url, "vm_scan").await;
+    let (store, pool, cleanup) = dispatch_store(&url, "vm_scan").await;
     let root = std::env::temp_dir().join(format!(
         "integration-scan-{}-{}",
         std::process::id(),
@@ -533,7 +533,17 @@ async fn incomplete_vm_file_scan_is_never_cached_or_replayed() {
         project_root: root.clone(),
         routing: Arc::new(|| json!({})),
         store: None,
-        live: None,
+        live: Some(Arc::new(crate::cp_wire::p10live::LiveListInputs {
+            accounts: Arc::new(vm2_panel::p10::NoAccountQuota),
+            engine: Arc::new(scheduler_core::SchedulerEngine::new(
+                scheduler_core::EngineOptions::default(),
+            )),
+            store: store.clone(),
+            facts: Default::default(),
+            host: None,
+            project_root: root.clone(),
+            slots: None,
+        })),
         billing: None,
         tags: None,
         detail: None,
@@ -578,6 +588,22 @@ async fn incomplete_vm_file_scan_is_never_cached_or_replayed() {
         send(&rt, "PATCH", "vms/b", json!({"id":"b"})).await.0,
         StatusCode::NOT_FOUND
     );
+    // Simulate a failed runtime read in the isolated test schema, with healthy VM files.
+    let conn = pool.get().await.unwrap();
+    conn.batch_execute("ALTER TABLE account_runtime RENAME TO unavailable_runtime")
+        .await
+        .unwrap();
+    for (method, path) in [("GET", "vms?refresh=1"), ("GET", "vms"), ("PATCH", "vms/a")] {
+        let (status, err) = send(&rt, method, path, json!({"id":"a","name":"ok"})).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {err}");
+        assert_eq!(err["error"]["code"], "snapshot_unavailable");
+        assert!(rt.read_cache.lock().entries.is_empty());
+    }
+    conn.batch_execute("ALTER TABLE unavailable_runtime RENAME TO account_runtime")
+        .await
+        .unwrap();
+    assert_eq!(send(&rt, "GET", "vms", Value::Null).await.0, StatusCode::OK);
+    drop(conn);
     std::fs::remove_dir_all(root).unwrap();
     cleanup.await;
 }
