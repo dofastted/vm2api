@@ -348,6 +348,15 @@ fn kernel_ctx_models(host: &HostPlane) -> Option<JsObject> {
         })
 }
 
+/// `slotHost(vm)`: a cluster slot runs the CLIs baked at `/opt/kin-live`, not the slot home's.
+fn slot_host_shape(vm: &JsValue) -> vm2_slot::kernel_config::HostShape {
+    if vm2_hostports::host::node_id(&to_serde(vm)).is_some() {
+        vm2_cluster::node_boot::node_host_shape()
+    } else {
+        vm2_slot::kernel_config::HostShape::default()
+    }
+}
+
 /// `syncClaudeKernelConfigs(projectRoot, routing)`: rewrites `kernel.json` for every Claude slot.
 pub fn sync_claude_kernel_configs(slots: &SlotPlane, host: &HostPlane, routing: &Value) -> Value {
     let root = slots.project_root.to_string_lossy().into_owned();
@@ -391,7 +400,10 @@ pub fn sync_claude_kernel_configs(slots: &SlotPlane, host: &HostPlane, routing: 
             .and_then(JsValue::as_str)
             .map(str::to_owned);
         match vm2_slot::kernel_config::write_kernel_config(
-            &ctx,
+            &vm2_slot::kernel_config::KernelCtx {
+                host: slot_host_shape(&vm),
+                ..ctx.clone()
+            },
             &vm,
             None,
             &vm2_slot::kernel_config::KernelOpts {
@@ -1236,6 +1248,22 @@ mod phase3_risk_pg_tests {
             .expect("admin conn drop")
             .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
             .await;
+    }
+}
+
+#[cfg(test)]
+mod kernel_sync_host_tests {
+    use super::*;
+
+    #[test]
+    fn routing_rewrite_keeps_the_baked_cli_of_node_slots() {
+        let bins = |vm: Value| slot_host_shape(&from_serde(&vm)).bins.map(|(cli, _)| cli);
+        assert_eq!(
+            bins(json!({ "runtime_type": "kvm", "node_id": "node-1" })).as_deref(),
+            Some("/opt/kin-live/cli-node")
+        );
+        assert_eq!(bins(json!({ "runtime_type": "kvm" })), None);
+        assert_eq!(bins(json!({ "runtime_type": "kvm", "node_id": "" })), None);
     }
 }
 
