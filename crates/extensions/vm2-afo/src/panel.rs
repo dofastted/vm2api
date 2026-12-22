@@ -85,7 +85,8 @@ impl PanelExtension for Plugin {
         &[(READ_ONLY_PANEL_TOKEN_PREFIX, READ_ONLY_SESSION_HASH_DOMAIN)]
     }
     fn session_prefix(&self, role: &str) -> Option<&'static str> {
-        is_read_only_panel_role(role).then_some(READ_ONLY_PANEL_TOKEN_PREFIX)
+        is_read_only_panel_role(&role.trim().to_ascii_lowercase())
+            .then_some(READ_ONLY_PANEL_TOKEN_PREFIX)
     }
     async fn signed_session(&self, token: &str, now: i64) -> Option<Option<SessionEntry>> {
         if !token.starts_with(STATELESS_PANEL_TOKEN_PREFIX) {

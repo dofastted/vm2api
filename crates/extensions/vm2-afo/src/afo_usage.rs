@@ -1674,11 +1674,21 @@ mod tests {
 
     #[test]
     fn only_admin_passes_the_panel_acl() {
-        use vm2_panel::acl::authorize_panel_route;
-        assert!(authorize_panel_route("GET", "/api/panel/afo/usage", Some("admin")).ok);
-        for role in ["super", "user", "viewer", ""] {
-            let d = authorize_panel_route("GET", "/api/panel/afo/usage", Some(role));
-            assert!(!d.ok, "{role} must be denied");
+        use vm2_panel::acl::PanelRole;
+        let allowed = |role| {
+            crate::panel::authorize("GET", "/api/panel/afo/usage", role)
+                .unwrap()
+                .ok
+        };
+        assert!(allowed(PanelRole::Admin));
+        for role in [
+            PanelRole::Super,
+            PanelRole::User,
+            crate::POOL,
+            crate::GEMINI,
+            PanelRole::Unknown,
+        ] {
+            assert!(!allowed(role), "{role:?} must be denied");
         }
     }
 }

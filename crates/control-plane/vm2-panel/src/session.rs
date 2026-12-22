@@ -194,9 +194,17 @@ impl SessionService {
         &self,
         username: &str,
         ttl_ms: Option<i64>,
-        extra: NewSession,
+        mut extra: NewSession,
         now: i64,
     ) -> String {
+        // Resolve once so the token domain and the persisted role always agree.
+        if self.extension.is_some() && extra.role.as_deref().is_none_or(str::is_empty) {
+            extra.role = Some(
+                self.lookup_role(username)
+                    .await
+                    .unwrap_or_else(|| self.fallback_role(username)),
+            );
+        }
         let prefix = self
             .extension
             .as_ref()
