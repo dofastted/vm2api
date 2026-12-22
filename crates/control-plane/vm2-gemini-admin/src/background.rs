@@ -523,32 +523,56 @@ impl Background {
             {
                 continue;
             }
-            let requested = self.scheduler().recheck_model(id);
             let due = health["next_probe_at_ms"]
                 .as_i64()
                 .is_some_and(|at| at <= now);
+            let initial_limit = health["initial_group_limit"] == true;
+            let groups = health["groups"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            // Before the first 200, an untested group can establish admission
+            // without probing a held group ahead of its reset.
+            let requested = if initial_limit && !due {
+                self.panel.test_model(env, None, |model| {
+                    self.scheduler()
+                        .quota_group(model)
+                        .is_some_and(|group| !groups.iter().any(|g| g["scope"]["id"] == group))
+                })
+            } else if initial_limit {
+                None
+            } else {
+                self.scheduler().recheck_model(id)
+            };
             if !due
                 && requested.is_none()
                 && !(health["status"] == "initializing" && health["next_probe_at_ms"].is_null())
             {
                 continue;
             }
-            let account_probe =
-                health["status"] == "restricted" || !health["runtime_fault"].is_null();
+            let account_probe = (health["status"] == "restricted" && !initial_limit)
+                || !health["runtime_fault"].is_null();
             if account_probe && !due {
                 continue;
             }
-            let mut group = None;
+            let mut group = requested
+                .as_deref()
+                .filter(|_| initial_limit)
+                .and_then(|model| self.scheduler().quota_group(model));
             if due && !account_probe && requested.is_none() {
-                group = health["groups"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
+                group = groups
+                    .iter()
                     .filter_map(|g| {
                         let at = g["recovery"]["next_probe_at_ms"].as_i64()?;
                         let scope = g["scope"]["id"].as_str()?;
-                        (at <= now && self.panel.test_model(env, None, Some(scope)).is_some())
-                            .then_some((at, scope))
+                        (at <= now
+                            && self
+                                .panel
+                                .test_model(env, None, |model| {
+                                    self.scheduler().quota_group(model).as_deref() == Some(scope)
+                                })
+                                .is_some())
+                        .then_some((at, scope))
                     })
                     .min_by_key(|(at, _)| *at)
                     .map(|(_, scope)| scope.to_owned());
