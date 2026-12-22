@@ -117,7 +117,7 @@ impl GeminiWafPreSanitizer {
     /// or conflates `agy_cli_strip` with `strict_pure` (#2989 / #3006).
     pub fn apply_agy_cli_strip(&self, draft: &mut AttemptDraft) -> bool {
         let cfg = self.resolve_effective_config(draft);
-        agy_strip::apply_agy_cli_strip_with_config(draft, &cfg)
+        agy_strip::apply_agy_cli_strip_with_config(draft, &cfg, TargetChannel::GeminiCrag)
     }
 
     /// Step B (standalone): Apply `system`-scoped and `all`-scoped `replacement-rules` + inbound
@@ -290,7 +290,7 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
         let existing_gp = placement::detach_existing_global_prompt(draft, ctx, &cfg);
         let had_caller_leading_system =
             placement::has_caller_leading_system_before_policy(draft, &cfg);
-        let is_official_agy = agy_strip::apply_agy_cli_strip_with_config(draft, &cfg);
+        let is_official_agy = agy_strip::apply_agy_cli_strip_with_config(draft, &cfg, ctx.channel);
         let official_agy_passthrough = ctx.official_passthrough && is_official_agy;
 
         // Step B1 (Policy pre-WAF): apply KeywordReplace + directive replacement-rules ONLY to

@@ -1364,12 +1364,14 @@ fn extract_gemini_facts_streaming(
 
     let mut facts = RoutingFacts::new(WireProtocol::Gemini, model, stream);
     sf.preview.apply_to(&mut facts);
-    facts.client_origin =
-        if sf.saw_agy_cli_anchor || is_agy_cli_identity_text(&facts.system_preview) {
-            ClientOrigin::AgyCli { version: None }
-        } else {
-            detect_non_cc_client_origin(headers, &facts.system_preview)
-        };
+    let detected_origin = detect_non_cc_client_origin(headers, &facts.system_preview);
+    facts.client_origin = if detected_origin.is_agy_cli() {
+        detected_origin
+    } else if sf.saw_agy_cli_anchor || is_agy_cli_identity_text(&facts.system_preview) {
+        ClientOrigin::AgyCli { version: None }
+    } else {
+        detected_origin
+    };
     facts.session_key = sf
         .session_key
         .or_else(|| extract_header_session_key(headers));
@@ -1693,7 +1695,10 @@ fn parse_gemini_full(
     }
 
     preview.apply_to(&mut facts);
-    if saw_agy_cli_anchor
+    let detected_origin = detect_non_cc_client_origin(headers, &facts.system_preview);
+    if detected_origin.is_agy_cli() {
+        facts.client_origin = detected_origin;
+    } else if saw_agy_cli_anchor
         || is_agy_cli_identity_text(&facts.system_preview)
         || req.directives.iter().any(|d| {
             d.origin == DirectiveOrigin::OfficialHarness(OfficialHarnessKind::AgyCliIdentity)
@@ -1701,7 +1706,7 @@ fn parse_gemini_full(
     {
         facts.client_origin = ClientOrigin::AgyCli { version: None };
     } else {
-        facts.client_origin = detect_non_cc_client_origin(headers, &facts.system_preview);
+        facts.client_origin = detected_origin;
     }
     facts.has_media = req.items.iter().any(|item| match &item.block {
         FlatBlock::Media(_) => true,
@@ -4620,5 +4625,68 @@ mod tests {
                 name: "lookup".to_owned()
             }
         );
+    }
+
+    #[test]
+    fn agy_cli_official_detection_parses_160_ua_x_client_name_and_featured_plugins_header() {
+        let parser = GeminiWireParser::new(Some("gemini-2.5-pro".to_owned()), true);
+        let body = serde_json::to_vec(&json!({
+            "systemInstruction": {
+                "parts": [{
+                    "text": "<identity>\nYou are Antigravity, a powerful agentic AI assistant designed by the Google Deepmind team.\n</identity>\n<featured_plugins>\nCanva\n</featured_plugins>"
+                }]
+            },
+            "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }]
+        }))
+        .unwrap();
+
+        let mut ua_headers = HeaderMap::new();
+        ua_headers.insert(
+            http::header::USER_AGENT,
+            http::HeaderValue::from_static(
+                "antigravity/cli/1.6.0 (aidev_client; os_type=linux; arch=amd64; cl=1046865824)",
+            ),
+        );
+        let facts_ua = parser.extract_facts(&body, &ua_headers).unwrap();
+        assert_eq!(
+            facts_ua.client_origin,
+            ClientOrigin::AgyCli {
+                version: Some(CompactString::const_new("1.6.0")),
+            }
+        );
+        let norm_ua = parser.parse_normalized(&body, &ua_headers).unwrap();
+        assert_eq!(
+            norm_ua.facts.client_origin,
+            ClientOrigin::AgyCli {
+                version: Some(CompactString::const_new("1.6.0")),
+            }
+        );
+
+        let mut xclient_headers = HeaderMap::new();
+        xclient_headers.insert(
+            http::header::HeaderName::from_static("x-client-name"),
+            http::HeaderValue::from_static("antigravity-cli/1.6.0"),
+        );
+        let plain_body = serde_json::to_vec(&json!({
+            "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }]
+        }))
+        .unwrap();
+        let facts_xc = parser.extract_facts(&plain_body, &xclient_headers).unwrap();
+        assert_eq!(
+            facts_xc.client_origin,
+            ClientOrigin::AgyCli {
+                version: Some(CompactString::const_new("1.6.0")),
+            }
+        );
+
+        assert!(is_pure_agy_cli_header_block(concat!(
+            "<identity>\nYou are Antigravity, designed by Google Deepmind.\n</identity>\n",
+            "<featured_plugins>\nGoogle Drive\n</featured_plugins>\n",
+            "<user_information>\nApp Data Directory: /home/u/.gemini/antigravity-cli\n</user_information>"
+        )));
+        assert!(!is_pure_agy_cli_header_block(concat!(
+            "<identity>\nYou are Antigravity, designed by Google Deepmind.\n</identity>\n",
+            "<USER_REQUEST>\nhi\n</USER_REQUEST>"
+        )));
     }
 }

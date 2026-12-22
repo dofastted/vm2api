@@ -5419,3 +5419,149 @@ pub(super) async fn gemini_client_terms_rejections_stop_the_account_without_a_ba
     check();
     assert!(engine.is_node_effectively_schedulable(&terms_key));
 }
+
+#[test]
+fn agy_cli_official_requests_strip_all_leading_system_before_crag_gemini_across_all_four_protocols()
+{
+    use gateway_proto::wire::InboundParser;
+    use gateway_proto::wire::anthropic::AnthropicWireParser;
+    use gateway_proto::wire::gemini::GeminiWireParser;
+    use gateway_proto::wire::openai_chat::OpenAiChatWireParser;
+    use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
+
+    let mut agy_headers = HeaderMap::new();
+    agy_headers.insert(
+        http::header::USER_AGENT,
+        http::HeaderValue::from_static(
+            "antigravity/cli/1.6.0 (aidev_client; os_type=linux; arch=amd64; cl=1046865824)",
+        ),
+    );
+    let agy_sys = concat!(
+        "<identity>\nYou are Antigravity, designed by Google Deepmind.\n</identity>\n",
+        "<featured_plugins>\nCanva\n</featured_plugins>\n",
+        "<future_system_tag>\nInternal system block\n</future_system_tag>\n",
+        "Follow all workspace rules."
+    );
+    let agy_user = concat!(
+        "<ADDITIONAL_METADATA>\nCurrent time: 2026-12-22T17:19:59+08:00\n</ADDITIONAL_METADATA>\n",
+        "<USER_REQUEST>\nSummarize Cargo.toml\n</USER_REQUEST>"
+    );
+
+    let cases: Vec<(&str, NormalizedFlatRequest)> = vec![
+        (
+            "gemini",
+            GeminiWireParser::new(Some("gemini-2.5-pro".to_owned()), true)
+                .parse_normalized(
+                    &serde_json::to_vec(&json!({
+                        "systemInstruction": { "parts": [{ "text": agy_sys }] },
+                        "contents": [{ "role": "user", "parts": [{ "text": agy_user }] }]
+                    }))
+                    .unwrap(),
+                    &agy_headers,
+                )
+                .unwrap(),
+        ),
+        (
+            "anthropic",
+            AnthropicWireParser
+                .parse_normalized(
+                    &serde_json::to_vec(&json!({
+                        "model": "gemini-2.5-pro",
+                        "max_tokens": 1024,
+                        "system": [{ "type": "text", "text": agy_sys }],
+                        "messages": [{ "role": "user", "content": format!("<system-reminder>Leading ctx</system-reminder>\n{agy_user}") }]
+                    }))
+                    .unwrap(),
+                    &agy_headers,
+                )
+                .unwrap(),
+        ),
+        (
+            "openai_chat",
+            OpenAiChatWireParser
+                .parse_normalized(
+                    &serde_json::to_vec(&json!({
+                        "model": "gemini-2.5-pro",
+                        "messages": [
+                            { "role": "system", "content": agy_sys },
+                            { "role": "developer", "content": "Secondary leading developer prompt." },
+                            { "role": "user", "content": agy_user }
+                        ]
+                    }))
+                    .unwrap(),
+                    &agy_headers,
+                )
+                .unwrap(),
+        ),
+        (
+            "openai_responses",
+            OpenAiResponsesWireParser
+                .parse_normalized(
+                    &serde_json::to_vec(&json!({
+                        "model": "gemini-2.5-pro",
+                        "instructions": agy_sys,
+                        "input": [
+                            { "type": "message", "role": "developer", "content": "Extra leading instructions." },
+                            { "type": "message", "role": "user", "content": agy_user }
+                        ]
+                    }))
+                    .unwrap(),
+                    &agy_headers,
+                )
+                .unwrap(),
+        ),
+    ];
+
+    for (label, norm) in cases {
+        assert!(
+            norm.facts.client_origin.is_agy_cli(),
+            "{label}: expected AgyCli origin, got {:?}",
+            norm.facts.client_origin
+        );
+        let shared = Arc::new(norm);
+
+        // Without operator global_prompt: outbound CRAG Gemini body has zero systemInstruction
+        // and clean user contents with no `<system_prompt>` or leading system residue.
+        let mut draft = AttemptDraft::from_shared(Arc::clone(&shared));
+        let mut slot = SlotContext::new(TargetChannel::GeminiCrag, "slot-agy");
+        slot.official_passthrough = true;
+        GeminiWafPreSanitizer::new(GeminiWafConfig::default())
+            .sanitize(&mut draft, &slot)
+            .unwrap();
+        let outbound = GeminiNativeBuilder::default().fill(&draft, &slot).unwrap();
+        let wire: Value = serde_json::to_value(&outbound.payload).unwrap();
+        assert!(
+            wire.get("systemInstruction").is_none(),
+            "{label}: expected no systemInstruction, got {wire}"
+        );
+        assert_eq!(
+            wire["contents"],
+            json!([{ "role": "user", "parts": [{ "text": "Summarize Cargo.toml" }] }]),
+            "{label}: expected clean user-only contents, got {wire}"
+        );
+
+        // With operator global_prompt: operator prompt survives in systemInstruction while
+        // all caller leading system content remains stripped.
+        let mut draft_op = AttemptDraft::from_shared(shared);
+        GeminiWafPreSanitizer::new(GeminiWafConfig {
+            global_prompt: Some("Operator policy.".to_owned()),
+            ..GeminiWafConfig::default()
+        })
+        .sanitize(&mut draft_op, &slot)
+        .unwrap();
+        let outbound_op = GeminiNativeBuilder::default()
+            .fill(&draft_op, &slot)
+            .unwrap();
+        let wire_op: Value = serde_json::to_value(&outbound_op.payload).unwrap();
+        assert_eq!(
+            wire_op["systemInstruction"],
+            json!({ "parts": [{ "text": "Operator policy." }] }),
+            "{label}: expected only operator global_prompt in systemInstruction, got {wire_op}"
+        );
+        assert_eq!(
+            wire_op["contents"],
+            json!([{ "role": "user", "parts": [{ "text": "Summarize Cargo.toml" }] }]),
+            "{label}: expected clean user-only contents with global_prompt, got {wire_op}"
+        );
+    }
+}
