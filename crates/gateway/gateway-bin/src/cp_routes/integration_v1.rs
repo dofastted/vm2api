@@ -3299,6 +3299,14 @@ impl IntegrationRuntime {
             )
             .await;
         if !status.is_success() {
+            // Replay refreshes bypass commit(). A failed source invalidates every query
+            // variant and supersedes builds already in flight. Local overload read no data.
+            if status == StatusCode::SERVICE_UNAVAILABLE
+                && data["error"]["code"] != "list_busy"
+                && CACHED_LIST_PATHS.contains(&panel)
+            {
+                self.invalidate_read_cache();
+            }
             return Some((status, data));
         }
         let Some(row) = LIST_ARRAYS

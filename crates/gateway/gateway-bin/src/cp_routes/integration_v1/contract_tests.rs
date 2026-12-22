@@ -574,6 +574,26 @@ async fn incomplete_vm_file_scan_is_never_cached_or_replayed() {
     let (status, body) = send(&rt, "GET", "vms", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["items"][0]["id"], "a");
+    assert_eq!(
+        send(&rt, "GET", "vms?fields=id", Value::Null).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&rt, "GET", "vms?group=mine", Value::Null).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(rt.read_cache.lock().entries.len(), 2);
+    std::fs::write(dir.join("b.json"), "{").unwrap();
+    let (status, err) = send(&rt, "PATCH", "vms/a", body["data"]["items"][0].clone()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err["error"]["code"], "snapshot_unavailable");
+    assert!(rt.read_cache.lock().entries.is_empty());
+    assert_eq!(
+        send(&rt, "GET", "vms", Value::Null).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    std::fs::remove_file(dir.join("b.json")).unwrap();
+    assert_eq!(send(&rt, "GET", "vms", Value::Null).await.0, StatusCode::OK);
     std::fs::write(dir.join("b.json"), "{").unwrap();
     assert_eq!(
         send(&rt, "GET", "vms?refresh=1", Value::Null).await.0,
