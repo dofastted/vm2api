@@ -417,7 +417,7 @@ async fn slot_containers_memory<C: DockerConnector>(
 }
 
 /// `Promise.all` over boxed futures (requests start in order, answers keep their slots).
-async fn join_all<F: Future>(futs: impl Iterator<Item = F>) -> Vec<F::Output> {
+pub(crate) async fn join_all<F: Future>(futs: impl Iterator<Item = F>) -> Vec<F::Output> {
     let mut set: Vec<Pin<Box<F>>> = futs.map(Box::pin).collect();
     let mut out: Vec<Option<F::Output>> = (0..set.len()).map(|_| None).collect();
     std::future::poll_fn(|cx| {

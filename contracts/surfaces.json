@@ -606,6 +606,7 @@
     "vm",
     "fleet",
     "cluster",
+    "machines",
     "afo"
    ]
   }

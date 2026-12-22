@@ -9,6 +9,7 @@ import {
   Cpu,
   Database,
   Download,
+  HardDrive,
   History,
   KeyRound,
   Layers,
@@ -40,6 +41,7 @@ const ALL_GROUPS: NavGroup[] = [
     title: '资源',
     items: [
       { title: '集群', url: '/cluster', icon: Boxes },
+      { title: '机器', url: '/machines', icon: HardDrive },
       { title: '虚拟机', url: '/vm', icon: Server },
       { title: '账号生命周期', url: '/lifecycles', icon: History },
       { title: '导入', url: '/import', icon: Download },

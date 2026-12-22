@@ -103,6 +103,7 @@ pub mod gate;
 pub mod jobs;
 pub mod js;
 pub mod local_status;
+pub mod machines;
 pub mod manager;
 pub mod migration;
 pub mod migration_remote;

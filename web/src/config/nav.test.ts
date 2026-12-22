@@ -46,6 +46,7 @@ const BACKEND_VIEWS: ViewId[] = [
   'wrap',
   'billing',
   'crag-subscription',
+  'machines',
 ]
 // 前端独立出来、后端还没单独下发的视图：由 normalizeMeViews 跟随 `vm` 补上。
 const FRONTEND_VIEWS: ViewId[] = ['lifecycles']

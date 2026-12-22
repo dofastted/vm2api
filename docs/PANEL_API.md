@@ -818,6 +818,27 @@ sessionKey / 授权码导入必须走该槽 SOCKS5。
 - 回退：gate 回复 `OK` 之前不转发业务字节，此阶段失败可回退到同一 VM 的 SSH。两个通道均不可用时，已有会话在原调度预算内等待，超时返回 `503 cluster_slot_reconnecting`（响应已进入 SSE 时发错误事件），保留会话绑定。已可能投递的请求不自动重放或换号，无法确认结果时返回 `502 cluster_delivery_unconfirmed`；已开始的流以错误事件结束，不补成功终止符，也不续传。
 - 本机 Docker 桥：每个节点在 `<data>/cluster/<id>/docker.sock`（0600）监听，`docker -H unix://…/docker.sock ps` 直接操作远端 daemon。数据目录所在文件系统不支持 unix socket（如 WSL `/mnt/*`）时设 `VM2API_CLUSTER_SOCKET_DIR`。
 
+## 机器（普通 Docker 机器，仅 admin）
+
+和账号槽位无关的普通机器。`:host` 填 `local`（控制面所在主机）或已接入的 Linux 节点 ID。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/machines/:host` | `{ address, machines, jobs }`。只列出带 `vm2api.machine` 标签的容器。`address` 是外部访问这台主机用的地址，本机未设 `PUBLIC_HOST` 时为 `null` |
+| POST | `/machines/:host` | 创建 `{ kind: "docker", image, cpus?, memory_mb?, name?, ports?, env?, restart?, cmd? }`，返回 202 和后台任务 |
+| GET | `/machines/:host/usage` | `{ <容器 ID>: { cpu, memory } }`，只含运行中的机器。`cpu` 是正在使用的核数，`memory` 是字节。读不到的那一台为 `null`，不影响其他机器 |
+| POST | `/machines/:host/:id/{start,stop,restart}` | 开机、关机、重启，返回 202 |
+| POST | `/machines/:host/:id/resize` | `{ cpus, memory_mb }`，返回 202 |
+| GET | `/machines/:host/:id/logs?tail=` | `{ tty, lines: [{ stream, text }] }`，tail 1–5000 |
+| DELETE | `/machines/:host/:id` | 删除机器和其中的数据，返回 202 |
+| DELETE | `/machines/:host/jobs/:job` | 清掉一条失败记录 |
+
+- 所有针对单台机器的操作都先核对标签，不带 `vm2api.machine` 的容器返回 `403 not_a_machine`。
+- 创建、开关机、改大小和删除都是后台任务，进度和失败原因在列表的 `jobs` 里。成功的任务直接消失，失败的保留到清掉或对同一台机器再次操作。同一台机器同时只能有一个任务，否则返回 `409 machine_busy`。
+- 创建失败会删掉已经建出来的容器。面板中途重启时留下的容器仍带标签，会出现在列表里，可以删除。
+- 不填 `cpus`、`memory_mb` 表示不设上限。填了就必须是正数，且不超过宿主机总量，否则返回 `400 invalid_size`。
+- 只填系统镜像（`debian`、`ubuntu` 等）而没有启动命令时，会自动加上让它保持运行的命令。
+
 ## 账号生命周期与死亡槽自动关机
 
 支持按平台、槽位、状态、死因、时间范围与关键词检索活跃与历史凭证台账及事件流水。`user` 只能查询当前仍归自己所有的 VM 或 Gemini 环境中、记录属主也为本人的数据。槽位收回、转配或删除后，原租户的台账、详情、流水和汇总均排除该槽位。历史记录仍由 `admin` 和 `super` 查询。
