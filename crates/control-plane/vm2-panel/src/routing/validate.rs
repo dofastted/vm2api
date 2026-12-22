@@ -1345,6 +1345,8 @@ pub fn redaction_strict(value: Js<'_>) -> Result<Value, Bad> {
                 "redaction.rules[{i}].regex exceeds 300 bytes"
             )));
         }
+        gateway_sanitize::redactor::compile_panel_rule(&prefix, &regex)
+            .map_err(|reason| fail(format!("redaction.rules[{i}].regex: {reason}")))?;
     }
     // The remaining checks (kinds, allow, enabled-requires) and the normalized value are the
     // lenient normalizer's (identical once the strict rule checks passed).

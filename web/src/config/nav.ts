@@ -1,3 +1,5 @@
+import { CORE_ROLES, extensionForRole, extensions } from '@/extensions/registry'
+import type { WebExtension } from '@/extensions/types'
 import type { FileRoutesById } from '@/routeTree.gen'
 
 export type ViewId =
@@ -111,7 +113,7 @@ export const ROUTE_VIEWS = {
 } as const satisfies Record<AuthenticatedPath, ViewId | null>
 
 /**
- * 路由匹配大小写不敏感（`/VM/one`、`/Slot-Lifecycle` 都能进页面），鉴权也按同一口径：
+ * 路由匹配大小写不敏感（`/VM/one` 也能进页面），鉴权按同一口径比较：
  * 去掉查询串和锚点、转小写、合并重复斜杠、去掉末尾斜杠。
  */
 export function canonicalPath(path: string): string {
@@ -124,11 +126,39 @@ export function canonicalPath(path: string): string {
 }
 
 /** `undefined` = not a console page (left to the not-found route). */
-export function viewForPath(path: string): ViewId | null | undefined {
+export function viewForPath(
+  path: string,
+  exts: readonly WebExtension[] = extensions
+): string | null | undefined {
   const head = `/${canonicalPath(path).split('/').find(Boolean) ?? ''}`
-  return head in ROUTE_VIEWS
-    ? ROUTE_VIEWS[head as keyof typeof ROUTE_VIEWS]
-    : undefined
+  if (head in ROUTE_VIEWS) return ROUTE_VIEWS[head as keyof typeof ROUTE_VIEWS]
+  for (const ext of exts) {
+    const view = extensionViews(ext).find((v) => v.route.toLowerCase() === head)
+    if (view) return view.id
+  }
+  return undefined
+}
+
+const CORE_VIEW_IDS: ReadonlySet<string> = new Set(Object.keys(VIEW_TITLES))
+
+/**
+ * 扩展登记的视图里可以生效的那些：路由必须是一段路径，且不能占用主干的路由或视图 ID
+ * （否则扩展可以把 `/users` 改挂到自己的视图上，或让自己的页面跟随 `users` 权限）。
+ */
+export function extensionViews(
+  ext: WebExtension
+): NonNullable<WebExtension['views']> {
+  return (ext.views ?? []).filter((v) => {
+    const id = canonicalViewId(v.id)
+    const route = canonicalPath(String(v.route ?? ''))
+    return (
+      id !== '' &&
+      id === v.id &&
+      !CORE_VIEW_IDS.has(id) &&
+      /^\/[^/]+$/.test(route) &&
+      !(route in ROUTE_VIEWS)
+    )
+  })
 }
 
 /**
@@ -142,7 +172,7 @@ export function canonicalViewId(view: unknown): string {
 /** Missing views list = server without panel roles (show everything). */
 export function hasPanelView(
   views: readonly unknown[] | null | undefined,
-  view: ViewId
+  view: ViewId | (string & {})
 ): boolean {
   if (views == null) return true
   return views.some((v) => canonicalViewId(v) === view)
@@ -150,14 +180,14 @@ export function hasPanelView(
 
 export function canOpenPath(
   views: readonly unknown[] | null | undefined,
-  path: string
+  path: string,
+  exts: readonly WebExtension[] = extensions
 ): boolean {
-  const view = viewForPath(path)
+  const view = viewForPath(path, exts)
   return view == null || hasPanelView(views, view)
 }
 
-/** 只读客户（gemini_viewer / pool_viewer）最多能看的视图，与 vm2-panel acl.rs `VIEWER_VIEWS` 一致。 */
-const VIEWER_MAX_VIEWS: readonly string[] = ['vm', 'logs']
+export { CORE_ROLES }
 
 /**
  * 只有新版 ACL（#4645 起）才会下发、且只给管理员的视图。`lifecycles` 不算：
@@ -172,11 +202,9 @@ export function backendSupportsViewerRoles(
   return (views ?? []).some((v) => AFO_ACL_VIEWS.includes(canonicalViewId(v)))
 }
 
-const WRITABLE_ROLES: readonly string[] = ['admin', 'super', 'user']
-
 /**
  * `/me` 的 `views` 字段转成去重的裸 ID 列表。`null` / 缺省返回 `undefined`（旧后端没有
- * 角色表）；显式下发但不是数组时按空表处理；数组里不是字符串或为空的元素直接丢弃。
+ * 角色表）；显式下发但不是数组时按空表处理；不是字符串或为空的元素直接丢弃。
  */
 function viewIdsOf(views: unknown): string[] | undefined {
   if (views == null) return undefined
@@ -185,33 +213,32 @@ function viewIdsOf(views: unknown): string[] | undefined {
 }
 
 /**
- * 把 `/api/panel/me` 下发的视图归一成前端守卫、侧栏共用的那一份（可重复调用，结果不变）：
- * - 视图 ID 去掉前导斜杠并去重，非字符串元素丢弃（异常响应不能让整个 `/me` 失败）；
- * - 只读客户无论后端给没给 `views`，最多只能看 `vm` / `logs`；
- * - 角色缺失或不认识（`undefined`、空串、`guest`…）一律收紧为空表，后端给了什么
- *   `views` 都不认：身份不明时不能进任何控制台页面；
+ * 把 `/api/panel/me` 下发的视图归一成守卫、侧栏共用的那一份（可重复调用，结果不变）：
+ * - 视图 ID 去掉前导斜杠并去重，非字符串元素丢弃；
+ * - 扩展认领的角色交给该扩展的 `normalizeViews`，扩展没提供时为空表；
+ * - 角色缺失或谁都不认识（`undefined`、空串、`guest`…）一律为空表（fail closed），
+ *   后端给了什么 `views` 都不认；
  * - admin / super / user 缺 `views` 时保持 `undefined`（没有角色表的服务端，全部放行）；
- *   显式下发但全部不合法时是空表，不能退回这个全放行分支；
- * - 老后端（`views` 不含任何新版 AFO 视图）里，有 `vm` 的 admin / super / user
- *   继续能打开账号生命周期（旧版 `/lifecycles` 跟随 `vm` 视图）。
+ * - 老后端有 `vm` 时补上 `lifecycles`，新版 AFO 以后端下发的独立权限为准。
  */
 export function normalizeMeViews(
   role: unknown,
-  views: unknown
+  views: unknown,
+  exts: readonly WebExtension[] = extensions
 ): string[] | undefined {
   const ids = viewIdsOf(views)
-  if (role === 'gemini_viewer' || role === 'pool_viewer') {
-    if (ids == null) return [...VIEWER_MAX_VIEWS]
-    return ids.filter((v) => VIEWER_MAX_VIEWS.includes(v))
+  const ext = extensionForRole(role, exts)
+  if (ext) {
+    if (!ext.normalizeViews) return []
+    return viewIdsOf(ext.normalizeViews(role as string, ids)) ?? []
   }
-  if (typeof role !== 'string' || !WRITABLE_ROLES.includes(role)) return []
+  if (typeof role !== 'string' || !CORE_ROLES.includes(role)) return []
   if (ids == null) return undefined
   if (
     !backendSupportsViewerRoles(ids) &&
     ids.includes('vm') &&
     !ids.includes('lifecycles')
-  ) {
+  )
     ids.push('lifecycles')
-  }
   return ids
 }

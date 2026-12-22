@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import type { PanelRole } from '@/types/panel-auth'
 import type { UserVmEntry, UserVmRow } from '@/types/panel-users'
 import type { Vm } from '@/types/panel-vm'
 import {
@@ -47,6 +46,7 @@ import {
 import { TableSkeleton } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
 import { userVmDirectoryQueryOptions } from '@/features/users/queries'
+import { roleLabel } from '@/features/users/role-options'
 import { USER_VM_PAGE_SIZES } from '@/features/users/user-vm-search'
 
 /** VMs shown before a row collapses the rest behind `+N`. */
@@ -54,14 +54,6 @@ export const VM_CHIP_LIMIT = 20
 
 const COARSE_HIT =
   'relative inline-flex min-h-6 cursor-pointer items-center focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
-
-const ROLE_LABELS: Record<PanelRole, string> = {
-  admin: '管理员',
-  super: '运维',
-  user: '租户',
-  gemini_viewer: 'Gemini 只读客户',
-  pool_viewer: '号池只读（商务站）',
-}
 
 function vmState(vm: UserVmEntry): { dot: string; label: string } {
   if (!vm.has_token) return { dot: 'bg-muted-foreground/40', label: '无凭证' }
@@ -236,7 +228,7 @@ function RoleCell({ row }: { row: UserVmRow }) {
   }
   return (
     <div className='flex items-center gap-1.5'>
-      <span>{ROLE_LABELS[row.role] ?? row.role}</span>
+      <span>{roleLabel(row.role)}</span>
       {row.enabled === false ? <Badge variant='secondary'>已停用</Badge> : null}
     </div>
   )

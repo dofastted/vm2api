@@ -28,6 +28,19 @@ pub const HANDOVER_RELEASE_DEADLINE: Duration = Duration::from_secs(17);
 /// Default path to the blue/green entrypoint sync helper.
 pub const DEFAULT_ENTRYPOINT_BIN: &str = "/usr/local/bin/vm2api-entrypoint";
 
+fn report_log_flush(
+    signal: &str,
+    result: Result<gateway_store::DrainStats, gateway_store::StoreError>,
+) {
+    match result {
+        Ok(stats) if stats.timed_out || stats.errors > 0 => {
+            warn!(signal, ?stats, "LogSink flush reported errors or timeout");
+        }
+        Err(e) => warn!(signal, error = %e, "LogSink flush failed"),
+        Ok(_) => {}
+    }
+}
+
 /// Hydrate active sticky bindings, node penalties, reset watermarks, and 7-day daily session
 /// creations directly from PostgreSQL into `SchedulerEngine` without marking `DirtyDeltaRing`
 /// dirty. Used both at gateway startup and on blue-green `SIGUSR2` standby promotion after
@@ -325,6 +338,7 @@ pub struct HandoverCoordinator {
     load_sink: Mutex<Arc<dyn LoadSink>>,
     load_writer: Mutex<Option<LoadWriter>>,
     load_reader: Mutex<Option<LoadReader>>,
+    codex_takeover_started: Mutex<Option<tokio::time::Instant>>,
     exclusive_pass: OnceCell<()>,
     codex_recovery_succeeded: AtomicBool,
 }
@@ -387,6 +401,7 @@ impl HandoverCoordinator {
             load_sink: Mutex::new(Arc::new(NoLoadSink)),
             load_writer: Mutex::new(None),
             load_reader: Mutex::new(None),
+            codex_takeover_started: Mutex::new(None),
             exclusive_pass: OnceCell::new(),
             codex_recovery_succeeded: AtomicBool::new(false),
         }
@@ -394,6 +409,14 @@ impl HandoverCoordinator {
 
     pub fn data_dir(&self) -> &std::path::Path {
         &self.data_dir
+    }
+
+    // Bound a lost peer-gone/SIGHUP notification as well as each individual dial.
+    pub(crate) fn codex_takeover_pending(&self) -> bool {
+        self.role() == GatewayRole::Leader
+            && self.codex_takeover_started.lock().is_some_and(|start| {
+                start.elapsed() < self.shutdown_drain_timeout() + Duration::from_secs(15)
+            })
     }
 
     pub fn bluegreen_enabled(&self) -> bool {
@@ -781,9 +804,7 @@ impl HandoverCoordinator {
             // (and whatever haproxy still sends before the switch) until SIGTERM's drain, and their
             // usage_logs / request_attempts / request_log_debug rows must still be written.
             if let Some(sink) = log_sink {
-                if let Err(e) = sink.flush_pending(Duration::from_secs(5)).await {
-                    warn!(error = %e, "LogSink flush error during SIGUSR1 handover");
-                }
+                report_log_flush("SIGUSR1", sink.flush_pending(Duration::from_secs(5)).await);
             }
             if let Some(obs) = observability {
                 let _ = tokio::time::timeout(Duration::from_secs(5), obs.flush()).await;
@@ -966,6 +987,9 @@ impl HandoverCoordinator {
                 warn!("timed out waiting for hosted Node standby-activated after SIGUSR2");
             }
         }
+        if self.bluegreen_enabled {
+            *self.codex_takeover_started.lock() = Some(tokio::time::Instant::now());
+        }
         self.set_role(GatewayRole::Leader);
         if self.bluegreen_enabled && node.is_none() {
             self.events
@@ -1084,6 +1108,7 @@ impl HandoverCoordinator {
                     Some(f) => f.await,
                     None => Vec::new(),
                 };
+                *self.codex_takeover_started.lock() = None;
                 if wrap_changed && self.auto_sync_wrap {
                     if let Some((ok, err, failed)) = wrap_opt.take() {
                         let failed: Vec<Value> = failed.into_iter().take(20).collect();
@@ -1154,6 +1179,7 @@ impl HandoverCoordinator {
             )
             .await;
             let codex_recycled = recycle_codex.await;
+            *self.codex_takeover_started.lock() = None;
             self.events.stdout(&events::handover_exclusive(
                 true,
                 false,
@@ -1202,9 +1228,7 @@ impl HandoverCoordinator {
             }
         }
         if let Some(sink) = log_sink {
-            if let Err(e) = sink.drain(Duration::from_secs(10)).await {
-                warn!(error = %e, "LogSink drain error during SIGTERM");
-            }
+            report_log_flush("SIGTERM", sink.drain(Duration::from_secs(10)).await);
         }
         if let Some(obs) = observability {
             let _ = tokio::time::timeout(Duration::from_secs(10), obs.flush()).await;
@@ -1537,6 +1561,11 @@ mod tests {
         assert!(promoted);
         assert_eq!(standby_coord.role(), GatewayRole::Leader);
         assert_eq!(standby_engine.role(), Role::Leader);
+        assert!(standby_coord.codex_takeover_pending());
+        standby_coord
+            .run_exclusive_pass(vec![], async { Value::Null }, async { vec![] }, None)
+            .await;
+        assert!(!standby_coord.codex_takeover_pending());
 
         let _ = standby_coord.unlock_bootstrap_fd();
         let _ = std::fs::remove_dir_all(&tmp);

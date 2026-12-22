@@ -4,6 +4,7 @@ import type {
   OpenAIQuotaPolicy,
 } from '@/types/panel-vm'
 import { validTimezone } from '@/lib/timezone'
+import capacityDefaults from '../../../../config/capacity-defaults.json'
 
 export type Obj = Record<string, unknown>
 
@@ -69,7 +70,7 @@ const DAILY_SESSION_TIER_LABELS: Record<DailySessionTierKey, string> =
 export const OPENAI_DEFAULTS: OpenAIQuotaPolicy = {
   limit_5h: 1,
   limit_7d: 1,
-  max_concurrency: 2,
+  max_concurrency: capacityDefaults.openai_plus.max_concurrency,
   max_rpm: 0,
   max_sessions: 0,
 }

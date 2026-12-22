@@ -8,10 +8,11 @@ import { geminiSlot } from './gemini-slot'
 import { VmQuotaActions } from './usage-windows'
 import { VmActionsContext, type VmActions } from './vm-actions-context'
 import { VmActionsProvider } from './vm-actions-provider'
-import { VmHeatmapMatrix } from './vm-heatmap-matrix'
+import { VmBriefList } from './vm-brief-list'
+import { groupSlots } from './vm-brief-model'
+import { VmDrawerBody } from './vm-drawer'
 import { VmTable } from './vm-list-table'
-import { VmRack } from './vm-rack'
-import { VmRowDetail } from './vm-row-detail'
+import { useTableColumns } from './vm-table-columns'
 
 // 记录所有 useQuery 的选项与 `['panel','me']` 的订阅次数（真实 react-query 照常执行）。
 const seen = vi.hoisted(() => ({
@@ -128,18 +129,37 @@ function mutatingCalls() {
     .map(([url]) => String(url))
 }
 
+function Table({ vms, scope = 'all' }: { vms: Vm[]; scope?: string }) {
+  return (
+    <VmTable
+      vms={vms}
+      scope={scope}
+      columns={useTableColumns(scope)}
+      sort={[]}
+      onSortChange={() => {}}
+      onPageChange={() => {}}
+      onOpen={() => {}}
+    />
+  )
+}
+
 const LAYOUTS = {
-  list: () => <VmTable vms={SLOTS} />,
-  google: () => <VmTable colScope='gemini' vms={SLOTS} />,
+  list: () => <Table vms={SLOTS} />,
+  google: () => <Table scope='gemini' vms={SLOTS} />,
 } as const
 
 describe('P1-1 viewers never see or fire Gemini quota writes', () => {
   for (const role of VIEWERS) {
     for (const [name, layout] of Object.entries({
       ...LAYOUTS,
-      matrix: () => <VmHeatmapMatrix vms={SLOTS} />,
-      rack: () => <VmRack vms={SLOTS} filter='all' size='l' />,
-      compact: () => <VmRack vms={SLOTS} filter='all' size='s' />,
+      brief: () => (
+        <VmBriefList
+          groups={groupSlots(SLOTS, false)}
+          showSlotCode
+          openId={null}
+          onOpen={() => {}}
+        />
+      ),
     })) {
       it(`${role} · ${name}: no quota / callout actions, no row menu, no switch`, () => {
         const html = page(role, layout())
@@ -156,17 +176,12 @@ describe('P1-1 viewers never see or fire Gemini quota writes', () => {
     it(`${role} · expanded row detail: no quota actions, no /health, no full-detail link`, () => {
       const html = page(
         role,
-        <VmRowDetail
-          id='d'
-          vm={SLOTS[0]}
-          now={Date.parse('2026-12-20T00:00:00Z')}
-          onOpenDetail={() => {}}
-        />
+        <VmDrawerBody vm={SLOTS[0]} now={Date.parse('2026-12-20T00:00:00Z')} />
       )
       for (const label of QUOTA_BUTTONS) {
         expect(html, label).not.toContain(`>${label}<`)
       }
-      expect(html).not.toContain('打开完整详情')
+      expect(html).not.toContain('打开完整管理')
       expect(html).not.toContain('请求健康')
       // P2-4：viewer 不允许读 `/health`，不能挂这个查询。
       expect(
@@ -186,11 +201,9 @@ describe('P1-1 viewers never see or fire Gemini quota writes', () => {
     const stream = await renderToReadableStream(
       <QueryClientProvider client={client('admin')}>
         <VmActionsProvider slots={SLOTS}>
-          <VmRowDetail
-            id='d'
+          <VmDrawerBody
             vm={SLOTS[0]}
             now={Date.parse('2026-12-20T00:00:00Z')}
-            onOpenDetail={() => {}}
           />
         </VmActionsProvider>
       </QueryClientProvider>
@@ -198,7 +211,7 @@ describe('P1-1 viewers never see or fire Gemini quota writes', () => {
     await stream.allReady
     const detail = await new Response(stream).text()
     for (const label of QUOTA_BUTTONS) expect(detail).toContain(label)
-    expect(detail).toContain('打开完整详情')
+    expect(detail).toContain('打开完整管理')
     expect(detail).toContain('请求健康')
   })
 })
@@ -209,7 +222,8 @@ describe('account and quick-look triggers', () => {
       `%s · ${name} keeps accessible quick looks`,
       (role) => {
         const html = page(role, layout())
-        for (const vm of SLOTS) expect(html).toContain(`展开 ${vm.id} 明细`)
+        for (const vm of SLOTS)
+          expect(html).toContain(`data-vm-open="${vm.id}"`)
         expect(mutatingCalls()).toEqual([])
       }
     )
@@ -244,7 +258,7 @@ describe('P2-1 fail closed without an explicit writable context', () => {
       const html = renderToStaticMarkup(
         <QueryClientProvider client={c}>
           <VmActionsProvider slots={vms}>
-            <VmTable vms={vms} />
+            <Table vms={vms} />
           </VmActionsProvider>
         </QueryClientProvider>
       )
@@ -278,7 +292,7 @@ describe('P2-3 schedulable switch does not subscribe to /me per row', () => {
   }
 
   it('collapsed rows do not subscribe to /me per slot', () => {
-    const [one, thirty] = measure('user', (v) => <VmTable vms={v} />)
+    const [one, thirty] = measure('user', (v) => <Table vms={v} />)
     expect(thirty).toBe(one)
   })
 

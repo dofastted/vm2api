@@ -638,7 +638,7 @@ pub fn normalize_dead_slot_reap_config(raw: Option<&Value>) -> DeadSlotReapConfi
     }
 }
 
-/// `normalizeDeathReason` for `anthropic` / `openai`.
+/// `normalizeDeathReason` for `anthropic` / `openai` / `gemini`.
 pub fn normalize_death_reason(provider: &str, reason: &str) -> String {
     let raw = reason.trim().to_lowercase();
     if raw.is_empty() || EXCLUDED_NON_TERMINAL.contains(&raw.as_str()) {
@@ -692,6 +692,23 @@ pub fn is_terminal_account_death_reason(provider: &str, reason: &str) -> bool {
         .contains(&n.as_str()),
         _ => false,
     }
+}
+
+#[test]
+fn gemini_terminal_reasons_are_provider_specific() {
+    for reason in [
+        " GEMINI_ACCOUNT_SUSPENDED ",
+        "tos_violation",
+        "permanent_ban",
+    ] {
+        assert_eq!(death_lifecycle_status_of("gemini", reason), Some("banned"));
+        assert_eq!(death_lifecycle_status_of("openai", reason), None);
+    }
+    assert_eq!(death_lifecycle_status_of("gemini", "quota_exhausted"), None);
+    assert_eq!(
+        normalize_death_reason("gemini", "tos_violation"),
+        "account_tos_disabled"
+    );
 }
 
 /// `deathLifecycleStatusOf`: `banned` | `revoked` for terminal reasons.

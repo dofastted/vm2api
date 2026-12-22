@@ -286,9 +286,9 @@ export type GeminiComputerProfile = {
 }
 
 export type GeminiEnvironment = GeminiPanelEvidence & {
-  /** 只读客户视图：服务端已去掉订阅类型。 */
+  /** 服务端隐藏了订阅类型（受限视图）。 */
   plan_hidden?: boolean
-  /** 只读客户视图：服务端附带的代理（没有代理池可查时用）。 */
+  /** 服务端附带的代理快照（受限视图没有代理池可查时用）。 */
   proxy_view?: VmProxySnap | null
   id: string
   slot_code?: string | null
@@ -341,6 +341,9 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   oauth_imported?: boolean
   kernel_version: string | null
   max_concurrency?: number
+  concurrency_override?: boolean
+  max_sessions?: number
+  max_sessions_override?: boolean
   effective_max_concurrency?: number
   active_slots?: number
   active_sessions?: number
@@ -733,6 +736,13 @@ export function GeminiBasicPrefs({
     environment.max_concurrency ?? effectiveConcurrency ?? ''
   )
   const [concurrency, setConcurrency] = useState(savedConcurrency)
+  const savedSessions = String(environment.max_sessions ?? '')
+  const ownConcurrency =
+    environment.concurrency_override ?? environment.max_concurrency != null
+  const ownSessions = environment.max_sessions_override === true
+  const [sessions, setSessions] = useState(savedSessions)
+  const [customConcurrency, setCustomConcurrency] = useState(ownConcurrency)
+  const [customSessions, setCustomSessions] = useState(ownSessions)
   const [weight, setWeight] = useState(
     environment.weight != null ? String(environment.weight) : ''
   )
@@ -750,6 +760,9 @@ export function GeminiBasicPrefs({
   useEffect(() => {
     setName(environment.name || '')
     setConcurrency(savedConcurrency)
+    setSessions(savedSessions)
+    setCustomConcurrency(ownConcurrency)
+    setCustomSessions(ownSessions)
     setWeight(environment.weight != null ? String(environment.weight) : '')
     setLevelMode(
       environment.schedule_level_mode === 'manual' ? 'manual' : 'auto'
@@ -765,6 +778,9 @@ export function GeminiBasicPrefs({
     environment.id,
     environment.name,
     savedConcurrency,
+    savedSessions,
+    ownConcurrency,
+    ownSessions,
     environment.weight,
     environment.schedule_level,
     environment.schedule_level_mode,
@@ -776,12 +792,24 @@ export function GeminiBasicPrefs({
         name: name.trim(),
         schedule_level: levelMode === 'manual' ? level : null,
       }
-      if (concurrency !== savedConcurrency) {
+      if (!customConcurrency && ownConcurrency) payload.max_concurrency = null
+      if (
+        customConcurrency &&
+        (!ownConcurrency || concurrency !== savedConcurrency)
+      ) {
         const parsed = Number(concurrency.trim())
         if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 64) {
           throw new Error('同时请求数上限必须为 1 到 64 的整数')
         }
         payload.max_concurrency = parsed
+      }
+      if (!customSessions && ownSessions) payload.max_sessions = null
+      if (customSessions && (!ownSessions || sessions !== savedSessions)) {
+        const parsed = Number(sessions.trim())
+        if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 256) {
+          throw new Error('会话位必须为 1 到 256 的整数')
+        }
+        payload.max_sessions = parsed
       }
       if (weight.trim() === '') {
         if (environment.weight != null && environment.weight !== 10) {
@@ -843,7 +871,8 @@ export function GeminiBasicPrefs({
           </div>
           <div className='space-y-1.5'>
             <Label htmlFor={`gemini-pref-conc-${environment.id}`}>
-              同时请求数上限（1–64）
+              同时请求数上限（1–64）·{' '}
+              {customConcurrency ? '已自定义' : '跟随默认'}
             </Label>
             <Input
               id={`gemini-pref-conc-${environment.id}`}
@@ -853,15 +882,45 @@ export function GeminiBasicPrefs({
               step={1}
               placeholder={savedConcurrency ? '请输入 1–64' : '使用池默认值'}
               value={concurrency}
-              disabled={busy || save.isPending}
+              disabled={busy || save.isPending || !customConcurrency}
               onChange={(e) => setConcurrency(e.target.value)}
             />
+            <Button
+              size='sm'
+              variant='outline'
+              disabled={busy || save.isPending}
+              onClick={() => setCustomConcurrency(!customConcurrency)}
+            >
+              {customConcurrency ? '恢复跟随并发默认值' : '自定义并发'}
+            </Button>
             {effectiveConcurrency != null &&
             effectiveConcurrency !== environment.max_concurrency ? (
               <p className='text-[11px] text-muted-foreground'>
                 当前生效上限：{effectiveConcurrency}
               </p>
             ) : null}
+          </div>
+          <div className='space-y-1.5'>
+            <Label htmlFor={`gemini-pref-sessions-${environment.id}`}>
+              会话位（1–256）· {customSessions ? '已自定义' : '跟随默认'}
+            </Label>
+            <Input
+              id={`gemini-pref-sessions-${environment.id}`}
+              type='number'
+              min={1}
+              max={256}
+              value={sessions}
+              disabled={busy || save.isPending || !customSessions}
+              onChange={(event) => setSessions(event.target.value)}
+            />
+            <Button
+              size='sm'
+              variant='outline'
+              disabled={busy || save.isPending}
+              onClick={() => setCustomSessions(!customSessions)}
+            >
+              {customSessions ? '恢复跟随会话默认值' : '自定义会话位'}
+            </Button>
           </div>
           <div className='space-y-1.5'>
             <Label htmlFor={`gemini-pref-weight-${environment.id}`}>

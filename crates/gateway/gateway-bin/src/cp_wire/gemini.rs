@@ -3562,6 +3562,22 @@ mod tests {
             75,
             "every gemini slot must have a unique slot_seq"
         );
+        // Login can create a slot before init learns the email. Even a failed init
+        // must fill that row without merging it with another slot for the same user.
+        let ensure = |email| {
+            GeminiSlotSync::ensure_gemini_slot_identity(&store, "gemini-new", email, None, None)
+        };
+        assert!(ensure(None).await);
+        assert!(!ensure(Some("g7@example.com")).await);
+        let new_slot = store
+            .slot_identities()
+            .get("gemini:gemini-new")
+            .await
+            .expect("get new slot")
+            .expect("new slot");
+        assert_eq!(new_slot.email, ident.email);
+        assert_eq!(new_slot.email.as_deref(), Some("g7@example.com"));
+        assert_ne!(new_slot.slot_seq, ident.slot_seq);
         drop(pool);
         admin
             .get()

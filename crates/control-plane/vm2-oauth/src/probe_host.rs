@@ -222,10 +222,7 @@ fn clamp_tier_number(v: Option<&Value>, fallback: f64, cap: f64) -> f64 {
     cap.min(n.round())
 }
 
-/// `syncTierConcurrencyIfInherited({ vm, tier, routingConfig, applyVmConcurrency, applyVmRpm })`: calls
-/// `apply(Some(concurrency), Some(rpm))` for the drifted non-overridden values → changed. The tier
-/// value is read through `normalizeTiers` (TIERCONC-1: rounded, capped at 256 / 1e6, a negative
-/// or non-numeric value falls back to the tier default, `null` reads as 0).
+/// Capacity follows the current plan at resolution time. Only RPM still needs a cached value.
 pub fn sync_tier_concurrency(
     routing: &Value,
     vm: &Value,
@@ -237,23 +234,11 @@ pub fn sync_tier_concurrency(
     }
     let tiers = routing.get("tiers");
     let t = tiers.and_then(|t| t.get(tier));
-    let (dc, dr) = match tier {
-        "max" => (4.0, 0.0),
-        _ => (2.0, 0.0),
-    };
     let pol = vm.get("policy");
     let mut changed = false;
-    let mut conc = None;
     let mut rpm = None;
-    if !truthy(js::get(pol, "concurrencyOverride")) {
-        let next = clamp_tier_number(js::get(t, "max_concurrency"), dc, 256.0);
-        if js::to_number(js::get(pol, "maxConcurrency")) != next {
-            conc = Some(next);
-            changed = true;
-        }
-    }
     if !truthy(js::get(pol, "rpmOverride")) {
-        let next = clamp_tier_number(js::get(t, "max_rpm"), dr, 1e6);
+        let next = clamp_tier_number(js::get(t, "max_rpm"), 0.0, 1e6);
         let cur = js::to_number(Some(
             js::get(pol, "maxRpm")
                 .filter(|v| !v.is_null())
@@ -265,7 +250,7 @@ pub fn sync_tier_concurrency(
         }
     }
     if changed {
-        apply(conc, rpm);
+        apply(None, rpm);
     }
     changed
 }

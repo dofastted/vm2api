@@ -1568,6 +1568,8 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
             live: usage.live.clone(),
         });
         let routing_for_keys = i.live_routing.clone();
+        let key_engine = i.engine.clone();
+        data.key_snapshot = Some(Arc::new(move || key_engine.config_snapshot().raw.clone()));
         data.live_default_key_concurrency = Some(Arc::new(move || {
             resolve_default_key_concurrency(&routing_for_keys())
         }));

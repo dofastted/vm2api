@@ -22,7 +22,6 @@ import sys
 import urllib.parse
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
-SEGMENTS = {'id', 'cid', 'runId', 'model', 'keyId', 'sessionId', 'hash', 'file_id'}
 
 
 # Paths nobody registered: counted as unregistered on every mode, forwarded to Node only in node mode.
@@ -44,7 +43,7 @@ def node_mode_owner(route):
 
 def substitute(path):
     path = path.replace('/**', '/assets/probe1.js').replace('{model}', 'gemini-2.5-pro')
-    return '/'.join('probe1' if s.startswith(':') and s[1:] in SEGMENTS else s for s in path.split('/'))
+    return '/'.join('probe1' if s.startswith(':') else s for s in path.split('/'))
 
 
 def request(base, key, method, path, extra_headers=None):
@@ -73,7 +72,7 @@ def probe_one(base, key, method, path):
 
 def route_owner(base, key, route):
     method = 'GET' if route['method'] == 'WS' else route['method']
-    paths = [route['path']] + route['aliases']
+    paths = [route['path']] + route.get('aliases', [])
     owners = [probe_one(base, key, method, substitute('/' if p == '*' else p)) for p in paths]
     if any(o.startswith('error') for o in owners):
         return 'error'
@@ -104,7 +103,7 @@ def unregistered_ok(mode, status, resp, body):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--manifest', default=str(ROOT / 'contracts' / 'routes.json'))
+    ap.add_argument('--manifest', type=pathlib.Path, help='probe a single manifest instead of the merged contracts')
     ap.add_argument('--mode', required=True, choices=['default', 'all', 'node'])
     ap.add_argument('--key', required=True)
     ap.add_argument('--base', default='http://127.0.0.1:18787')
@@ -115,14 +114,20 @@ def main():
     if args.update and args.mode == 'node':
         ap.error('--update writes owner_default / owner_all; node mode has no manifest column')
     base = urllib.parse.urlparse(args.base)
-    manifest = json.load(open(args.manifest, encoding='utf-8'))
+    contracts = ROOT / 'contracts'
+    paths = [args.manifest] if args.manifest else [contracts / 'routes.json']
+    if not args.manifest:
+        paths.extend(p for p in sorted((contracts / 'extensions').glob('*.json'))
+                     if not p.name.endswith('.surfaces.json'))
+    documents = {p: json.loads(p.read_text(encoding='utf-8')) for p in paths}
+    routes = [row for doc in documents.values() for row in doc['routes']]
     field = None if args.mode == 'node' else 'owner_' + args.mode
-    expected = [node_mode_owner(r) if field is None else r[field] for r in manifest['routes']]
+    expected = [node_mode_owner(r) if field is None else r[field] for r in routes]
     with cf.ThreadPoolExecutor(8) as ex:
-        measured = list(ex.map(lambda r: route_owner(base, args.key, r), manifest['routes']))
+        measured = list(ex.map(lambda r: route_owner(base, args.key, r), routes))
     by_group = collections.defaultdict(collections.Counter)
     drift = []
-    for r, m, want in zip(manifest['routes'], measured, expected):
+    for r, m, want in zip(routes, measured, expected):
         by_group[r['group']][m] += 1
         if m != want:
             drift.append((r['method'], r['path'], want, m))
@@ -136,6 +141,8 @@ def main():
     if args.internal_token:
         # Every manifest route above was forwarded or answered natively; none may have been unregistered.
         first = routes_snapshot(base, args.internal_token)
+        if not args.manifest and first['manifest_routes'] != len(routes):
+            raise SystemExit(f"manifest size mismatch: gateway={first['manifest_routes']} contracts={len(routes)}")
         before = first['forwarded']['unregistered']
         needs_node_ok = first['needs_node'] is (args.mode == 'node')
         print(f"needs_node={first['needs_node']} (expected {args.mode == 'node'}), owners={first['owners']}")
@@ -175,11 +182,10 @@ def main():
         for b in bad_answers:
             print('  COVERAGE FAIL', b)
     if args.update:
-        for r, m in zip(manifest['routes'], measured):
+        for r, m in zip(routes, measured):
             r[field] = m
-        with open(args.manifest, 'w', encoding='utf-8') as fh:
-            json.dump(manifest, fh, ensure_ascii=False, indent=1)
-            fh.write('\n')
+        for path, doc in documents.items():
+            path.write_text(json.dumps(doc, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
         print('manifest updated (status/owner_target are not recomputed; review the diff)')
     return 1 if (args.check and (drift or not coverage_ok)) else 0
 

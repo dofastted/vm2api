@@ -586,6 +586,7 @@ pub(crate) fn build_action_acquire_request(
                     default_pool_id: Some(pool.clone()),
                     allowed_pool_ids: vec![pool.clone()],
                     allowed_models: vec![model.into()],
+                    resource_routes: Vec::new(),
                     image_model_ids: Some(route.model_ids.clone()),
                     owner_id: Some(route.owner.clone()),
                     strict_tenant_only: true,
@@ -659,6 +660,21 @@ fn standard_action_scope(
     let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
         api_key.resolve_scheduler_pool_scope(&default_pool_cs);
     let requested_hdr = header_trimmed(headers, "x-vm2api-pool");
+    if api_key.has_resource_scope() {
+        let routes = api_key.resource_routes(
+            &dp.engine.config_snapshot().raw,
+            requested_hdr.as_deref(),
+            Some(model_family),
+            true,
+        );
+        return api_key.resource_scheduler_scope(
+            routes,
+            ApiKeyScope {
+                allowed_models: api_key.allowed_models.clone(),
+                ..Default::default()
+            },
+        );
+    }
     let origin_pool_id = api_key
         .resolve_requested_pool_id(requested_hdr.as_deref())
         .unwrap_or(default_pool_cs);
@@ -731,6 +747,7 @@ fn standard_action_scope(
     (
         origin_pool_id,
         ApiKeyScope {
+            resource_routes: Vec::new(),
             image_model_ids: None,
             api_key_id: api_key.id.clone(),
             pool_binding_mode,

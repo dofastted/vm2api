@@ -18,8 +18,11 @@ import {
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { PlatformChip } from '@/components/platform-chip'
 import { StatusMark } from '@/components/status-mark'
+import {
+  capabilitiesFor,
+  PanelCapabilitiesContext,
+} from '@/features/auth/capabilities'
 import { meQueryOptions } from '@/features/auth/queries'
-import { isReadOnlyRole } from '@/features/auth/read-only'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import {
   GEMINI_INVENTORY_KEY,
@@ -76,11 +79,6 @@ const VmAssignOwnerDialog = lazy(() =>
     default: m.VmAssignOwnerDialog,
   }))
 )
-const VmDetailCard = lazy(() =>
-  import('@/features/vm/vm-detail-card').then((m) => ({
-    default: m.VmDetailCard,
-  }))
-)
 const VmPackageDialog = lazy(() =>
   import('@/features/vm/vm-package-dialog').then((m) => ({
     default: m.VmPackageDialog,
@@ -117,23 +115,25 @@ export function OnceOpened({
 
 // 只读布局不挂载弹窗，也不向行组件下发写请求或打开弹窗的回调。
 const ignoreAction = () => {}
-const readOnlyActions: VmActions = {
-  readOnly: true,
-  isAdmin: false,
-  perms: vmPermsFor(undefined),
-  openDetail: ignoreAction,
-  openTest: ignoreAction,
-  openStats: ignoreAction,
-  openReauth: ignoreAction,
-  openRecovery: ignoreAction,
-  refreshToken: ignoreAction,
-  recover: ignoreAction,
-  refreshingId: null,
-  recoveringId: null,
-}
+let readOnlyActionsCache: VmActions | undefined
+const readOnlyActions = (): VmActions =>
+  (readOnlyActionsCache ??= {
+    readOnly: true,
+    isAdmin: false,
+    perms: vmPermsFor(undefined),
+    openDetail: ignoreAction,
+    openTest: ignoreAction,
+    openStats: ignoreAction,
+    openReauth: ignoreAction,
+    openRecovery: ignoreAction,
+    refreshToken: ignoreAction,
+    recover: ignoreAction,
+    refreshingId: null,
+    recoveringId: null,
+  })
 
 /**
- * 持有详情卡与测试 / 统计 / 重新授权 / 恢复服务弹窗的开关，行与卡片只发「打开哪台」。
+ * 持有 Gemini 环境与测试 / 统计 / 重新授权 / 恢复服务弹窗的开关，行与抽屉只发「打开哪台」。
  * 弹窗内的 Vm 始终从列表缓存里按 id 取，轮询刷新后卡面数据同步更新。
  */
 export function VmActionsProvider({
@@ -151,7 +151,9 @@ export function VmActionsProvider({
 }) {
   const qc = useQueryClient()
   const me = useQuery(meQueryOptions())
-  const readOnly = isReadOnlyRole(me.data?.role)
+  // 角色未知时与布局一样收紧为只读。
+  const caps = capabilitiesFor(me.data)
+  const readOnly = caps.readOnly
   const isAdmin = me.data?.role === 'admin'
   const isAfoMode =
     me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
@@ -162,7 +164,6 @@ export function VmActionsProvider({
     enabled: !hasExternalSlots,
     subscribed: !hasExternalSlots,
   })
-  const [detailId, setDetailId] = useState<string | null>(null)
   const [geminiTarget, setGeminiTarget] = useState<{
     vm: Vm
     tab: 'account' | 'proxy' | 'test'
@@ -308,6 +309,7 @@ export function VmActionsProvider({
     isPending: enablePending,
     variables: enableVars,
   } = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (vm: Vm) => enableGeminiEnvironment(vm.id),
     onSuccess: async (data, vm) => {
       const updated = unwrapGeminiEnvironment(data)
@@ -340,6 +342,7 @@ export function VmActionsProvider({
     isPending: activePending,
     variables: activeVars,
   } = useMutation({
+    meta: { vmWrite: true },
     mutationFn: ({ vm, active }: { vm: Vm; active: boolean }) =>
       api(
         `/api/panel/vms/${encodeURIComponent(vm.id)}/${active ? 'activate' : 'deactivate'}`,
@@ -383,10 +386,9 @@ export function VmActionsProvider({
   const actions = useMemo<VmActions>(
     () => ({
       readOnly: false,
-      openDetail: (vm) =>
-        vm.gemini
-          ? setGeminiTarget({ vm, tab: 'account' })
-          : setDetailId(vm.id),
+      openDetail: (vm) => {
+        if (vm.gemini) setGeminiTarget({ vm, tab: 'account' })
+      },
       openTest: (vm) =>
         vm.gemini ? setGeminiTarget({ vm, tab: 'test' }) : setTestId(vm.id),
       openProxy: (vm) => {
@@ -478,10 +480,13 @@ export function VmActionsProvider({
     : null
 
   if (readOnly) {
+    // 子树里读页面能力的共用组件（行展开明细、额度操作、调度开关）同样按只读渲染。
     return (
-      <VmActionsContext.Provider value={readOnlyActions}>
-        {children}
-      </VmActionsContext.Provider>
+      <PanelCapabilitiesContext.Provider value={caps}>
+        <VmActionsContext.Provider value={readOnlyActions()}>
+          {children}
+        </VmActionsContext.Provider>
+      </PanelCapabilitiesContext.Provider>
     )
   }
 
@@ -555,13 +560,6 @@ export function VmActionsProvider({
           </DialogContent>
         </Dialog>
       ) : null}
-      <OnceOpened open={detailId != null}>
-        <VmDetailCard
-          vm={byId(detailId)}
-          accounts={accounts}
-          onOpenChange={(open) => !open && setDetailId(null)}
-        />
-      </OnceOpened>
       <OnceOpened open={testId != null}>
         <VmTestDialog
           vm={byId(testId)}

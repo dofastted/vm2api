@@ -342,7 +342,21 @@ impl SchedulerEngine {
         s_key: &ScopedSessionKey,
         origin_pool_id: &PoolId,
         now: u64,
+        cross_pool_account: bool,
     ) -> Option<(NodeKey, u64)> {
+        let latest = || {
+            let idx_key = (
+                s_key.model_family,
+                s_key.api_key_id.clone(),
+                s_key.session_id.clone(),
+            );
+            self.session_latest_stick.get(&idx_key).and_then(|entry| {
+                (now <= entry.expires_at_ms).then(|| (entry.node_key.clone(), entry.generation))
+            })
+        };
+        if cross_pool_account && let Some(prior) = latest() {
+            return Some(prior);
+        }
         if let Some(s) = affinity::get_live_session_stick(&self.session_sticks, s_key, now) {
             return Some((s.pinned_node, s.generation));
         }
@@ -362,15 +376,7 @@ impl SchedulerEngine {
         if s_key.session_id.is_empty() {
             return None;
         }
-        let idx_key = (
-            s_key.model_family,
-            s_key.api_key_id.clone(),
-            s_key.session_id.clone(),
-        );
-        if let Some(found) = self.session_latest_stick.get(&idx_key).and_then(|entry| {
-            let v = entry.value();
-            (now <= v.expires_at_ms).then(|| (v.node_key.clone(), v.generation))
-        }) {
+        if !cross_pool_account && let Some(found) = latest() {
             return Some(found);
         }
         if !s_key.api_key_id.is_empty() {

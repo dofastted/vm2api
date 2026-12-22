@@ -4,8 +4,8 @@ import type { MeResponse } from '@/types/panel-auth'
 import { api } from '@/lib/api'
 
 /**
- * 守卫、侧栏和各页都读这一份 `/me`；视图在这里按角色归一，
- * 只读客户永远收不到管理页，老后端的账号生命周期也不会丢。
+ * 守卫、侧栏和各页都读这一份 `/me`；视图在这里按角色归一（见 `normalizeMeViews`），
+ * 角色不明的账号收不到任何控制台页面。
  */
 export function normalizeMe(me: MeResponse): MeResponse {
   const views = normalizeMeViews(me.role, me.views)

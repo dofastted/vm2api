@@ -1,105 +1,62 @@
 import {
   memo,
-  useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type KeyboardEvent,
-  type MouseEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react'
-import { useQueryClient } from '@tanstack/react-query'
-import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
+import { ArrowDown, ArrowUp, ExternalLink, RotateCcw } from 'lucide-react'
+import { credEndpointLabel, credentialRegistrationOf } from '@/lib/cred-type'
+import { expiresAtToMs, fmtResetClock } from '@/lib/fable-status'
+import { fmtAgo, fmtNum, fmtUsd } from '@/lib/format'
 import {
-  ArrowDown,
-  ArrowUp,
-  Ban,
-  ChevronDown,
-  ChevronRight,
-  ChevronsDownUp,
-  ChevronsUpDown,
-  Eye,
-  Layers,
-  CircleCheck,
-  CircleOff,
-  ExternalLink,
-  RotateCcw,
-  TriangleAlert,
-  Zap,
-} from 'lucide-react'
-import { credentialRegistrationOf } from '@/lib/cred-type'
-import { fmtResetClock, resetCountdown } from '@/lib/fable-status'
-import { fmtAgo, fmtExpiresAt, fmtNum, fmtUsd } from '@/lib/format'
-import {
-  geminiAccountStatus,
-  geminiBusinessEvidenceValid,
-  geminiEligibilityNotice,
-  geminiEvidenceDetail,
   geminiGoogleAccountBadge,
-  geminiInferenceErrorAction,
-  geminiInferenceErrorLabel,
   geminiModelAvailability,
-  geminiQuotaLabel,
 } from '@/lib/gemini-account-status'
-import { geminiPlanLabel } from '@/lib/gemini-plan'
 import { resolveSubscriptionExpiry } from '@/lib/subscription-expiry'
-import { tierVisual } from '@/lib/tier-visual'
 import { cn } from '@/lib/utils'
-import {
-  fmtHealthPct,
-  HEALTH_FG,
-  healthSummary,
-  healthTone,
-  SLOT_BG,
-} from '@/lib/vm-health'
+import { fmtHealthPct, healthSummary } from '@/lib/vm-health'
 import {
   isCodexVm,
-  isAutoSlotName,
   slotCodeOf,
   slotCustomName,
+  slotDisplayTitle,
+  slotListName,
+  slotListTip,
   slotRawEmail,
-  slotUnboundLabel,
 } from '@/lib/vm-kind'
 import {
   availabilityStateOf,
-  claudeTier,
   isRestrictedSchedule,
-  localProxyOptsFromProxy,
-  poolStatus,
-  proxyNamedLabel,
-  restrictionBadgeText,
-  scheduleStateLabel,
   seatTitle,
-  type ScheduleStateLabel,
+  slotNodeLabel,
   vmCredDead,
   vmManuallyOff,
   vmRequestingCount,
   vmSessionOccupancy,
-  warmupPhaseLabel,
 } from '@/lib/vm-status'
 import {
-  sumVmLifetimeUsage,
+  fmtHitPct,
   vmCostLedger,
   vmLifetimeCostTooltip,
   vmTodayStats,
   vmWeekOutcome,
 } from '@/lib/vm-usage'
-import { useBoolFlag } from '@/hooks/use-bool-flag'
-import { useIsMobile } from '@/hooks/use-mobile'
 import { useNow } from '@/hooks/use-now'
 import {
   DEFAULT_VIRTUAL_WINDOW_RECT,
   LIST_VIRTUALIZE_THRESHOLD,
-  useElementScrollMargin,
-  useWindowVirtualizer,
+  useVirtualizer,
 } from '@/hooks/use-virtualizer'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { GeminiMockBadge, SupplierBadge } from '@/features/afo/supplier-badge'
-import { meQueryOptions } from '@/features/auth/queries'
+import { usePanelCapabilities } from '@/features/auth/capabilities'
 import type { GeminiComputerGeo } from '@/features/import/gemini-environments'
 import {
   classifyGeoSource,
@@ -107,341 +64,207 @@ import {
 } from '@/features/import/gemini-identity-section'
 import { NodePoolBadges } from '@/features/pools/node-pool-badges'
 import { ProxyChip } from '@/features/proxies/proxy-chip'
-import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
+import { vmProxyTone } from '@/features/proxies/proxy-tone'
+import { ActiveVmBadge } from './active-vm-badge'
+import { AutoStopBadge } from './auto-stop-badge'
 import {
   GeminiCreditsBadge,
   GeminiFamilyMiniStrip,
-} from '@/features/vm/gemini-account-quota'
-import { HealthScopePills } from '@/features/vm/health-status-badges'
-import { OpenAiDegradationBadge } from '@/features/vm/openai-degradation-badge'
+} from './gemini-account-quota'
+import { HealthScopePills } from './health-status-badges'
+import type { VmTableSort } from './list-view-state'
+import { OpenAiDegradationBadge } from './openai-degradation-badge'
+import { degradationKey } from './openai-degradation-state'
+import { SchedulableSwitch, vmSchedulableProps } from './schedulable-switch'
+import { SubscriptionExpiryBadge } from './subscription-expiry-badge'
+import { PlatformMark, SlotCodeBadge } from './vm-account-identity'
+import { VmActionMenu } from './vm-action-menu'
+import { useVmActions } from './vm-actions-context'
+import type { VmBatchSelection } from './vm-batch-selection'
 import {
-  SchedulableSwitch,
-  vmSchedulableProps,
-} from '@/features/vm/schedulable-switch'
-import { SubscriptionExpiryBadge } from '@/features/vm/subscription-expiry-badge'
-import { riskFg, RISK_SOLID, riskLevel } from '@/features/vm/usage-meter'
-import { PlatformMark, SlotCodeBadge } from '@/features/vm/vm-account-identity'
-import { VmActionMenu } from '@/features/vm/vm-action-menu'
+  allowedAction,
+  quotaLevel,
+  quotaReading,
+  shortWait,
+  slotQuota,
+  slotReason,
+  type QuotaReading,
+  type SlotQuota,
+} from './vm-brief-model'
 import {
-  isReadOnlyActions,
-  useVmActions,
-} from '@/features/vm/vm-actions-context'
-import type { VmBatchSelection } from '@/features/vm/vm-batch-selection'
+  HealthPulse,
+  LeftTrack,
+  RATE_FG,
+  StateMark,
+  TierBadge,
+  type OpenSlot,
+} from './vm-brief-parts'
+import { VmRentedMark } from './vm-owner-line'
+import { useVmPerms } from './vm-perms'
+import { VM_STATES, vmListState, vmWindows } from './vm-rack-model'
 import {
-  compactGeminiPlanBadge,
-  HeatQuotaTile,
-  SLOT_HEIGHT,
-} from '@/features/vm/vm-heatmap-matrix'
-import type { VmPageTheme } from '@/features/vm/vm-page-theme'
-import { useVmPerms } from '@/features/vm/vm-perms'
-import {
-  emptyZoneCounts,
-  vmWindows,
-  type WindowKey,
-  type WindowReadout,
-  ZONES,
-  zoneOf,
-  type VmZone,
-} from '@/features/vm/vm-rack-model'
-import { VmRowDetail } from '@/features/vm/vm-row-detail'
-import { schedulingPriorityTextClass } from '@/features/vm/vm-type-visual'
-import { windowTiming } from '@/features/vm/window-timing'
-import { VmColumnSettings } from './vm-column-settings'
-import {
-  DEFAULT_COL_ORDER,
-  isDefaultColOrder,
+  buildVmTableGridTemplate,
+  colLabel,
+  DATA_COL_MAX_WIDTH,
+  DATA_COL_MIN_WIDTH,
+  FIRST_COL_DEFAULT_MIN,
+  FIRST_COL_MAX_WIDTH,
+  FIRST_COL_MIN_WIDTH,
+  colAllowed,
   moveCol,
-  readColOrder,
-  readHiddenCols,
-  scopedColStorage,
-  writeColOrder,
-  writeHiddenCols,
+  nextDataColWidthForKey,
+  nextFirstColWidthForKey,
+  type TableColumns,
 } from './vm-table-columns'
 
-/** 行内点到这些元素时不切换展开。 */
+/** 点到这些元素时不算点了整行。 */
 const ROW_INTERACTIVE =
-  'button, a, input, select, textarea, label, [role="switch"], [role="checkbox"], [role="menuitem"], [role="separator"], [data-row-stop]'
+  'button, a, input, select, textarea, label, [role="button"], [role="switch"], [role="checkbox"], [role="menuitem"], [data-row-stop]'
 
-export const FIRST_COL_STORAGE_KEY = 'kin.vm.first-col-width'
-export const FIRST_COL_MIN_WIDTH = 200
-export const FIRST_COL_MAX_WIDTH = 960
-export const FIRST_COL_STEP = 16
-export const FIRST_COL_DEFAULT_MIN = 240
-export const FIRST_COL_MOBILE_WIDTH = 156
+/** 表格每页行数；不足一页时不出现翻页条。 */
+const VM_TABLE_PAGE_SIZE = 50
+/** 行高固定，虚拟化不用逐行量。和 vm-editorial.css 里的 .ve-dt 一致。 */
+const ROW_HEIGHT = 47
 
-const SELECTION_COL_WIDTH = 34
+const NONE = <span className='ve-3'>—</span>
 
-/**
- * 可移动列的调宽契约：
- * `DATA_COL_KEYS` 保留尾部「轨道顺序 ↔ 存储键」映射，宽度按列 id（非轨道
- * 下标）存储，勾选形态在模板头部多插的 34px 不影响数据列键位；与首列的
- * `kin.vm.first-col-width` 互不读写对方存储。
- */
-export const DATA_COL_WIDTHS_STORAGE_KEY = 'kin.vm.col-widths'
-export const DATA_COL_MIN_WIDTH = 28
-export const DATA_COL_MAX_WIDTH = 960
-export const DATA_COL_STEP = 8
-/** 顺序即轨道顺序：今日请求数/会话占位在途/排队/请求中/全周期总消耗/Token/$每请求/操作。 */
-export const DATA_COL_KEYS: readonly string[] = [
-  'today',
-  'seats',
-  'queue',
-  'inflight',
-  'spend',
-  'tokens',
-  'perReq',
-  '__ops__',
-]
-/** 与 DATA_COL_KEYS 逐位对应的默认轨道宽；按内容定宽（minmax(min,auto)），拖拽后切固定像素宽。 */
-export const DATA_COL_DEFAULTS: readonly string[] = [
-  'minmax(76px,auto)',
-  'minmax(80px,auto)',
-  'minmax(40px,auto)',
-  'minmax(40px,auto)',
-  'minmax(80px,auto)',
-  'minmax(60px,auto)',
-  'minmax(62px,auto)',
-  '56px',
-]
+// ---------- 一行的数据 ----------
 
-// 保留旧尾部键的序列化相对顺序，新增可调列追加到白名单。
-const RESIZABLE_COL_KEYS = [
-  ...DATA_COL_KEYS,
-  ...DEFAULT_COL_ORDER.filter((id) => !DATA_COL_KEYS.includes(id)),
-]
-
-function trackMinPx(track: string): number {
-  return Number(/(\d+)px/.exec(track)?.[1] ?? 0)
+/** 一行需要的数字，排序与渲染共用。 */
+type RowData = {
+  vm: Vm
+  health: number | null
+  quota: SlotQuota
+  /** 5H / 7D / Fable 以及 Codex 的自定义窗口，都是剩余口径。 */
+  windows: QuotaReading[]
+  today: ReturnType<typeof vmTodayStats>
+  hasSeats: boolean
+  seatsUsed: number | null
+  seatsMax: number | null
+  queue: number | null
+  inflight: number | null
+  spend: number
+  tokens: number
+  perReq: number | null
 }
 
-export function clampDataColWidth(width: number): number {
-  if (!Number.isFinite(width)) {
-    return trackMinPx(DATA_COL_DEFAULTS[0]) || 76
+function rowData(vm: Vm, now: number): RowData {
+  const [, d7, total] = vmCostLedger(vm)
+  const week = vmWeekOutcome(vm)
+  const occ = vmSessionOccupancy(vm)
+  return {
+    vm,
+    health: healthSummary(vm.health_24h).pct,
+    quota: slotQuota(vm, now),
+    windows: vmWindows(vm, now).map(quotaReading),
+    today: vmTodayStats(vm),
+    hasSeats: occ !== null,
+    seatsUsed: occ ? occ.used : null,
+    seatsMax: occ ? occ.max : null,
+    queue:
+      vm.gemini && vm.queue_depth == null ? null : Number(vm.queue_depth) || 0,
+    inflight: vm.gemini && vm.inflight == null ? null : vmRequestingCount(vm),
+    spend: total.cost,
+    tokens: d7.tokens,
+    perReq: week.req > 0 && d7.cost ? d7.cost / week.req : null,
   }
-  return Math.min(
-    DATA_COL_MAX_WIDTH,
-    Math.max(DATA_COL_MIN_WIDTH, Math.round(width))
+}
+
+const leftOf = (key: string) => (r: RowData) =>
+  r.quota.kind === 'text'
+    ? null
+    : (r.windows.find((w) => w.key === key)?.left ?? null)
+
+/** 能排序的列。没有读数返回 null，排在同状态的最后。 */
+const SORT_VALUE = {
+  name: (r: RowData) => slotDisplayTitle(r.vm).toLowerCase(),
+  health: (r: RowData) => r.health,
+  '5h': leftOf('5h'),
+  '7d': leftOf('7d'),
+  fable: (r: RowData) =>
+    r.vm.gemini
+      ? r.vm.gemini.models_discovered
+        ? geminiModelAvailability(r.vm.gemini).availableCount
+        : null
+      : leftOf('fable')(r),
+  today: (r: RowData) => r.today.req,
+  seats: (r: RowData) =>
+    !r.hasSeats || r.seatsUsed == null
+      ? null
+      : r.seatsUsed / (r.seatsMax || 1000),
+  queue: (r: RowData) => r.queue,
+  inflight: (r: RowData) => r.inflight,
+  spend: (r: RowData) => r.spend,
+  tokens: (r: RowData) => r.tokens,
+  perReq: (r: RowData) => r.perReq,
+  cache: (r: RowData) => r.today.hit,
+  expiry: (r: RowData) => resolveSubscriptionExpiry(r.vm)?.ms ?? null,
+} satisfies Record<string, (r: RowData) => number | string | null>
+
+type SortKey = keyof typeof SORT_VALUE
+
+const isSortKey = (key: string): key is SortKey =>
+  Object.prototype.hasOwnProperty.call(SORT_VALUE, key)
+
+/** 第一次点按升序的列：先看差的、快用完的、快到期的。其余先看大的。 */
+const ASC_FIRST: ReadonlySet<string> = new Set([
+  'name',
+  'health',
+  '5h',
+  '7d',
+  'expiry',
+])
+
+/**
+ * 点一次表头后的排序列：默认方向 → 反向 → 取消。
+ * 普通点击只按这一列排；`additive`（按住 Shift）保留其他列，新列接在最后。
+ */
+export function nextColSort(
+  sort: readonly VmTableSort[],
+  key: string,
+  additive: boolean
+): VmTableSort[] {
+  const first = ASC_FIRST.has(key) ? 1 : -1
+  const current = sort.find((s) => s.key === key)
+  if (!current) {
+    return [...(additive ? sort : []), { key, dir: first }]
+  }
+  if (!additive && sort.length > 1) return [{ key, dir: current.dir }]
+  if (current.dir !== first) return sort.filter((s) => s.key !== key)
+  return sort.map((s) =>
+    s.key === key ? { key, dir: first === 1 ? -1 : 1 } : s
   )
 }
 
-export function readDataColWidths(
-  storage: Pick<Storage, 'getItem'> | undefined = typeof localStorage !==
-  'undefined'
-    ? localStorage
-    : undefined
-): Record<string, number> {
-  if (!storage) return {}
-  try {
-    const raw = storage.getItem(DATA_COL_WIDTHS_STORAGE_KEY)
-    if (!raw) return {}
-    const parsed = JSON.parse(raw)
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return {}
-    }
-    const out: Record<string, number> = {}
-    for (const [key, value] of Object.entries(parsed)) {
-      const num = Number(value)
-      if (RESIZABLE_COL_KEYS.includes(key) && Number.isFinite(num) && num > 0) {
-        out[key] = clampDataColWidth(num)
+/** 可用在前、受限沉底、不可用最后（凭证失效的再往后）；排序只在同状态内生效。 */
+function stateRank(vm: Vm): number {
+  if (availabilityStateOf(vm) !== 'unavailable')
+    return isRestrictedSchedule(vm) ? 1 : 0
+  return vmCredDead(vm) ? 3 : 2
+}
+
+function sortRows(rows: RowData[], sort: readonly VmTableSort[]): RowData[] {
+  const by = sort.flatMap(({ key, dir }) =>
+    isSortKey(key) ? [{ read: SORT_VALUE[key], dir }] : []
+  )
+  if (!by.length) return rows
+  return rows
+    .map((r) => ({ r, rank: stateRank(r.vm), v: by.map((s) => s.read(r)) }))
+    .sort((a, b) => {
+      if (a.rank !== b.rank) return a.rank - b.rank
+      for (const [n, { dir }] of by.entries()) {
+        const x = a.v[n]
+        const y = b.v[n]
+        if (x === y) continue
+        if (x == null || y == null) return x == null ? 1 : -1
+        return x < y ? -dir : dir
       }
-    }
-    return out
-  } catch {
-    return {}
-  }
+      return 0
+    })
+    .map((x) => x.r)
 }
 
-export function writeDataColWidths(
-  widths: Record<string, number>,
-  storage:
-    | Pick<Storage, 'setItem' | 'removeItem'>
-    | undefined = typeof localStorage !== 'undefined' ? localStorage : undefined
-): void {
-  if (!storage) return
-  try {
-    const hasAny = Object.keys(widths).length > 0
-    if (hasAny) {
-      storage.setItem(
-        DATA_COL_WIDTHS_STORAGE_KEY,
-        JSON.stringify(widths, RESIZABLE_COL_KEYS)
-      )
-    } else {
-      storage.removeItem(DATA_COL_WIDTHS_STORAGE_KEY)
-    }
-  } catch {
-    /* 隐私模式下写不进去，仅在当前会话内生效 */
-  }
-}
-
-function nextColWidthForKey(
-  key: string,
-  currentWidth: number | null,
-  fallbackWidth: number,
-  step: number,
-  clamp: (w: number) => number
-): { handled: boolean; next: number | null } {
-  if (key === 'Home') return { handled: true, next: null }
-  if (key === 'ArrowLeft' || key === 'ArrowRight') {
-    const base = currentWidth ?? fallbackWidth
-    const delta = key === 'ArrowRight' ? step : -step
-    return { handled: true, next: clamp(base + delta) }
-  }
-  return { handled: false, next: currentWidth }
-}
-
-export function nextDataColWidthForKey(
-  key: string,
-  currentWidth: number | null,
-  fallbackWidth: number
-): { handled: boolean; next: number | null } {
-  return nextColWidthForKey(
-    key,
-    currentWidth,
-    fallbackWidth,
-    DATA_COL_STEP,
-    clampDataColWidth
-  )
-}
-
-export function clampFirstColWidth(width: number): number {
-  if (!Number.isFinite(width)) return FIRST_COL_DEFAULT_MIN
-  return Math.min(
-    FIRST_COL_MAX_WIDTH,
-    Math.max(FIRST_COL_MIN_WIDTH, Math.round(width))
-  )
-}
-
-export function readFirstColWidth(
-  storage: Pick<Storage, 'getItem'> | undefined = typeof localStorage !==
-  'undefined'
-    ? localStorage
-    : undefined
-): number | null {
-  if (!storage) return null
-  try {
-    const raw = storage.getItem(FIRST_COL_STORAGE_KEY)
-    if (raw == null || raw === '') return null
-    const parsed = Number(raw)
-    if (
-      !Number.isInteger(parsed) ||
-      parsed < FIRST_COL_MIN_WIDTH ||
-      parsed > FIRST_COL_MAX_WIDTH
-    ) {
-      return null
-    }
-    return parsed
-  } catch {
-    return null
-  }
-}
-
-export function writeFirstColWidth(
-  width: number | null,
-  storage:
-    | Pick<Storage, 'setItem' | 'removeItem'>
-    | undefined = typeof localStorage !== 'undefined' ? localStorage : undefined
-): void {
-  if (!storage) return
-  try {
-    if (width == null) {
-      storage.removeItem(FIRST_COL_STORAGE_KEY)
-    } else {
-      storage.setItem(FIRST_COL_STORAGE_KEY, String(clampFirstColWidth(width)))
-    }
-  } catch {
-    /* 隐私模式下写不进去，仅在当前会话内生效 */
-  }
-}
-
-export function nextFirstColWidthForKey(
-  key: string,
-  currentWidth: number | null,
-  measuredWidth = FIRST_COL_DEFAULT_MIN
-): { handled: boolean; next: number | null } {
-  return nextColWidthForKey(
-    key,
-    currentWidth,
-    measuredWidth,
-    FIRST_COL_STEP,
-    clampFirstColWidth
-  )
-}
-
-/**
- * 共享网格轨道：默认首列 `minmax(240px,max-content)` 完整展示信息，
- * 用户拖拽/键盘微调后切为固定像素宽；通过 subgrid 保证表头与所有行严格对齐。
- *
- * - 「次要信息常显」时（`accountCol = true`），账号和出口单独成列，不再挤在槽位格里。
- * - 除槽位与用户手动拖拽定宽的列外，其余列按内容定宽（`minmax(min,auto)`），表头不叠字、数据不截断，
- *   屏幕更宽时多余宽度平均分给未固定的列，不再全堆给 5H / 7D / Fable。
- * - 第 3 参 `colWidths` 兼容原尾部列宽，第 5 参 `order` 同时决定表头、行和轨道顺序。
- */
-const COL_TRACK_DEFAULTS: Readonly<Record<string, string>> = {
-  account: 'minmax(96px,auto)',
-  exit: 'minmax(96px,auto)',
-  sched: 'minmax(170px,auto)',
-  health: 'minmax(190px,auto)',
-  '5h': 'minmax(104px,auto)',
-  '7d': 'minmax(104px,auto)',
-  fable: 'minmax(104px,auto)',
-  ...Object.fromEntries(
-    DATA_COL_KEYS.map((key, i) => [key, DATA_COL_DEFAULTS[i]])
-  ),
-}
-
-function visibleColOrder(order: readonly string[], accountCol: boolean) {
-  return order.filter((id) => accountCol || (id !== 'account' && id !== 'exit'))
-}
-
-function colTrack(id: string, colWidths: Readonly<Record<string, number>>) {
-  const width = colWidths[id]
-  return width != null
-    ? `${clampDataColWidth(width)}px`
-    : COL_TRACK_DEFAULTS[id]
-}
-
-export function buildVmTableGridTemplate(
-  selection: boolean,
-  firstColWidth: number | null,
-  colWidths: Readonly<Record<string, number>> = {},
-  accountCol = false,
-  order: readonly string[] = DEFAULT_COL_ORDER,
-  mobile = false,
-  coarse = false
-): string {
-  const firstTrack = mobile
-    ? `${FIRST_COL_MOBILE_WIDTH}px`
-    : firstColWidth == null
-      ? `minmax(${FIRST_COL_DEFAULT_MIN}px,max-content)`
-      : `${clampFirstColWidth(firstColWidth)}px`
-  const pre = coarse ? '44px' : '34px'
-  const trail = coarse ? '96px' : '56px'
-  const prefix = selection ? `${pre} ${pre}` : pre
-  const tracks = visibleColOrder(order, accountCol).map((id) =>
-    colTrack(id, colWidths)
-  )
-  return `${prefix} ${firstTrack} ${tracks.join(' ')} ${trail}`
-}
-
-export function buildVmTableMinWidth(
-  selection: boolean,
-  firstColWidth: number | null,
-  colWidths: Readonly<Record<string, number>> = {},
-  accountCol = false,
-  order: readonly string[] = DEFAULT_COL_ORDER,
-  mobile = false
-): number {
-  const firstMin = mobile
-    ? FIRST_COL_MOBILE_WIDTH
-    : firstColWidth == null
-      ? FIRST_COL_DEFAULT_MIN
-      : clampFirstColWidth(firstColWidth)
-  const columnsMin = visibleColOrder(order, accountCol).reduce(
-    (sum, id) => sum + trackMinPx(colTrack(id, colWidths)),
-    0
-  )
-  return 34 + (selection ? SELECTION_COL_WIDTH : 0) + firstMin + columnsMin + 56
-}
+// ---------- 单元格 ----------
 
 export function formatGeminiGeoChip(
   geo?: GeminiComputerGeo | null
@@ -467,109 +290,6 @@ export function formatGeminiGeoChip(
     return `${head}·${city}`
   }
   return head || regionCode || region || city || null
-}
-
-/** 悬停才出现的次要信息；触屏（pointer-coarse）常显以免操作入口不可达。 */
-const SEC =
-  'group-data-[pin=true]/tbl:opacity-100 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100 group-aria-expanded:opacity-100 pointer-coarse:opacity-100 motion-reduce:transition-none'
-
-const NUM = 'justify-end font-mono tabular-nums'
-const TERT = 'text-[color:var(--text-tertiary)]'
-
-const STATE_STYLE: Record<
-  ScheduleStateLabel,
-  { cls: string; icon: typeof CircleCheck }
-> = {
-  可用: { cls: 'text-muted-foreground font-medium', icon: CircleCheck },
-  不可用: { cls: 'text-[color:var(--status-bad)]', icon: Ban },
-}
-
-const STATE_ICON_FG: Partial<Record<ScheduleStateLabel, string>> = {
-  可用: 'text-[color:var(--status-ok)]',
-}
-
-function geminiSchedSummary(vm: Vm): {
-  text: string | null
-  title: string
-  warn: boolean
-} | null {
-  const environment = vm.gemini
-  if (!environment) return null
-  const status = geminiAccountStatus(environment, vm.unschedulable_text)
-  const { authorization, blocker, inference, lastInference, modelsLabel } =
-    status
-  const notice = geminiEligibilityNotice(environment.account, lastInference)
-  const failed =
-    lastInference?.state === 'failed'
-      ? geminiInferenceErrorLabel(
-          lastInference.error_code,
-          lastInference.upstream_reason
-        )
-      : null
-  const failureAction =
-    lastInference?.state === 'failed'
-      ? geminiInferenceErrorAction(
-          lastInference.error_code,
-          lastInference.upstream_reason
-        )
-      : null
-  const business = geminiBusinessEvidenceValid(environment)
-    ? environment.last_business_success
-    : null
-  const at =
-    business?.finished_at ??
-    lastInference?.finished_at ??
-    lastInference?.started_at
-  const age = at ? fmtAgo(at) || at : ''
-  const run = business
-    ? ['业务', business.model, age].filter(Boolean).join(' · ')
-    : lastInference
-      ? [lastInference.model, age].filter(Boolean).join(' · ')
-      : null
-  const warnText = notice?.label ?? failed
-  const aside = blocker ? authorization.text : modelsLabel
-  const title = [
-    status.tone.text,
-    authorization.text,
-    status.accountCheck,
-    modelsLabel,
-    blocker ??
-      (environment.auth_state === 'authorized' ? '候选条件已满足' : null),
-    environment.schedulable === false ? '已手动关闭调度' : null,
-    environment.restriction?.text
-      ? `当前受限：${environment.restriction.text}`
-      : null,
-    notice ? `${notice.label}：${notice.action}` : null,
-    [inference.text, run, failed].filter(Boolean).join(' · '),
-    failureAction,
-    geminiEvidenceDetail(environment),
-    geminiQuotaLabel(environment),
-    environment.quota_status?.exhausted_models.join('、'),
-    environment.quota_status?.checked_at
-      ? `额度更新时间：${environment.quota_status.checked_at}`
-      : null,
-    environment.quota_status?.reset_at
-      ? `最早已知额度恢复时间：${environment.quota_status.reset_at}`
-      : null,
-    '授权状态、模型列表与真实对话属于不同阶段校验；配额按账号已启用模型汇总，API Key 速率限制另计',
-    '5H / 7D 优先展示 Google 官方共享配额窗口已用比例，缺失时按模型配额推算',
-  ]
-    .filter(Boolean)
-    .join('\n')
-  const text =
-    vm.restriction_text ||
-    blocker ||
-    geminiQuotaLabel(environment) ||
-    (environment.auth_state === 'disabled'
-      ? '已停用'
-      : environment.schedulable === false
-        ? '手动关闭'
-        : warnText || run || aside)
-  return {
-    text,
-    title,
-    warn: Boolean(warnText && text === warnText),
-  }
 }
 
 function extractDetailText(val: unknown): string {
@@ -621,420 +341,325 @@ function unavailableReasonDetail(
   return `${cleanBase} · ${detail}`
 }
 
+function IdentityCell({
+  vm,
+  showSlotCode,
+  readOnly,
+  onOpen,
+}: {
+  vm: Vm
+  showSlotCode: boolean
+  readOnly: boolean
+  onOpen: OpenSlot
+}) {
+  const state = vmListState(vm)
+  const code = slotCodeOf(vm)
+  const custom = slotRawEmail(vm) ? slotCustomName(vm) : ''
+  return (
+    <>
+      <StateMark state={state} />
+      <span className='sr-only'>{VM_STATES[state].label}</span>
+      <PlatformMark vm={vm} />
+      <div className='min-w-0'>
+        <button
+          type='button'
+          data-vm-open={vm.id}
+          className='em ve-ell'
+          title={slotListTip(vm)}
+          onClick={() => onOpen(vm)}
+        >
+          {slotListName(vm)}
+        </button>
+        <div className='sub'>
+          {showSlotCode && code ? <SlotCodeBadge code={code} /> : null}
+          <TierBadge vm={vm} />
+          <span className='shrink-0'>
+            {credEndpointLabel(
+              vm.gemini?.auth_method === 'api_key'
+                ? 'api'
+                : credentialRegistrationOf(vm)
+            )}
+          </span>
+          <ActiveVmBadge vm={vm} />
+          {readOnly ? null : <GeminiMockBadge vm={vm} compact />}
+          <VmRentedMark vm={vm} />
+          {custom ? <span className='ve-ell'>{custom}</span> : null}
+        </div>
+      </div>
+    </>
+  )
+}
+
+/** 实例：运行方式、内核、所在机器。默认不显示。 */
+function InstanceCell({ vm }: { vm: Vm }) {
+  const crag = (vm.resolved_dataplane ?? vm.dataplane) === 'crag'
+  const type = (vm.runtime as { type?: unknown } | undefined)?.type
+  const { revealNode } = usePanelCapabilities()
+  const node = slotNodeLabel(vm, revealNode)
+  return (
+    <div className='min-w-0'>
+      <div>
+        {vm.gemini || vm.runtime_type === 'host' || type === 'host'
+          ? '宿主机'
+          : vm.runtime_type === 'kvm'
+            ? 'kvm'
+            : 'vm'}
+        {vm.gemini ? null : (
+          <span title='当前内核'> · {crag ? 'crag' : '默认内核'}</span>
+        )}
+      </div>
+      <div className='sub' title={node}>
+        <span className='ve-ell'>{node}</span>
+      </div>
+    </div>
+  )
+}
+
+function ExitCell({ vm }: { vm: Vm }) {
+  const { perms } = useVmActions()
+  const egress = vm.gemini?.computer_profile?.egress
+  const geo = egress?.geo ?? null
+  const chip = formatGeminiGeoChip(geo)
+  const source = classifyGeoSource(geo?.source)
+  const ip = vm.gemini
+    ? String(egress?.request_ip_address || egress?.bound_ip || '').trim()
+    : vm.proxy?.geo?.error
+      ? ''
+      : vm.proxy?.geo?.ip?.trim()
+  return (
+    <div className='min-w-0'>
+      <ProxyChip
+        vm={vm}
+        perms={perms}
+        // 通畅是常态，不铺底色；有问题的才显眼。
+        className={cn(
+          'max-w-[190px]',
+          vmProxyTone(vm) === 'ok' && 'bg-transparent p-0 text-foreground'
+        )}
+      />
+      <div className='sub'>
+        {ip ? <span className='font-mono'>{ip}</span> : null}
+        {chip ? (
+          <span
+            title={[
+              formatGeminiGeoLocation(geo),
+              source ? `来源：${source.label}` : null,
+            ]
+              .filter(Boolean)
+              .join(' · ')}
+          >
+            {chip}
+          </span>
+        ) : null}
+      </div>
+    </div>
+  )
+}
+
+function PriorityText({ vm }: { vm: Vm }) {
+  const level = Number(vm.schedule_level)
+  if (!Number.isInteger(level) || level < 1 || level > 10) {
+    return <span title='没有调度优先级'>P—</span>
+  }
+  const mode = vm.schedule_level_mode === 'manual' ? '手动' : '自动'
+  return (
+    <span title={`${mode} · 有效值 ${level}（1–10，数字越大越优先）`}>
+      <b>P{level}</b> <small>{mode}</small>
+    </span>
+  )
+}
+
 function SchedCell({ vm, now }: { vm: Vm; now: number }) {
   const actions = useVmActions()
   const perms = useVmPerms(actions.perms)
-  const readOnly = isReadOnlyActions(actions)
-  const level = Number(vm.schedule_level)
-  const levelOk = Number.isInteger(level) && level >= 1 && level <= 10
-  const manual = vm.schedule_level_mode === 'manual'
-  const label = scheduleStateLabel(vm)
-  const restricted = isRestrictedSchedule(vm)
-  const restrictLabel = restrictionBadgeText(vm)
-  const manuallyOff = vmManuallyOff(vm)
-  const tone = poolStatus(vm)
-  const breaker = restricted && tone.key === 'circuit'
-  const style = STATE_STYLE[label]
-  const Icon =
-    label === '不可用' && manuallyOff
-      ? CircleOff
-      : breaker
-        ? Zap
-        : restricted
-          ? TriangleAlert
-          : style.icon
-  const geminiSummary = geminiSchedSummary(vm)
-  const googleBadge = vm.gemini ? geminiGoogleAccountBadge(vm.gemini) : null
-  const baseUnavailable = manuallyOff
-    ? '手动关闭'
-    : vm.unschedulable_text || tone.text
-  const reason = geminiSummary
-    ? restricted && restrictLabel
-      ? `受限 · ${restrictLabel}`
-      : label === '不可用'
-        ? unavailableReasonDetail(vm, geminiSummary.text)
-        : geminiSummary.text
-    : restricted
-      ? `受限 · ${restrictLabel || tone.text}`
-      : label === '不可用'
-        ? unavailableReasonDetail(vm, baseUnavailable)
-        : null
-  const alwaysShowReason = label === '不可用'
-  const reasonTitle =
-    [reason, geminiSummary?.title].filter(Boolean).join('\n') || undefined
+  const state = vmListState(vm)
+  const base = slotReason(vm, now)
+  const reason =
+    state === 'unavailable' && !vmManuallyOff(vm)
+      ? unavailableReasonDetail(vm, base)
+      : base
+  const deg = degradationKey(vm.openai_degradation ?? null)
+  const google = vm.gemini ? geminiGoogleAccountBadge(vm.gemini) : null
+  const readOnly = actions.readOnly !== false
+  const canRecover = !readOnly && (perms.power || perms.admin)
   return (
     <>
-      {/* 模型降级状态放在调度列最前，手机和桌面不横滚可见；平板（md–lg，侧栏展开）改在首列显示。非 Codex 槽位返回 null。 */}
-      <span
-        data-degradation-in='sched'
-        className='contents md:max-lg:hidden max-sm:[&_[data-count-prefix]]:hidden'
-      >
-        <OpenAiDegradationBadge vm={vm} compact />
-      </span>
       <SchedulableSwitch {...vmSchedulableProps(vm)} readOnly={readOnly} />
-      <span
-        className={cn(
-          'inline-flex w-[64px] shrink-0 items-center gap-1 font-semibold',
-          label === '不可用' && manuallyOff
-            ? TERT
-            : breaker
-              ? 'text-[color:var(--status-caution)]'
-              : restricted
-                ? 'text-[color:var(--status-warn)]'
-                : style.cls
-        )}
-        title={reasonTitle}
-      >
-        <Icon
-          className={cn(
-            'size-3 shrink-0',
-            !restricted && !manuallyOff && STATE_ICON_FG[label]
-          )}
-          aria-hidden
-        />
-        {label}
-      </span>
-      {googleBadge ? (
-        <span
-          data-google-account-badge={googleBadge.kind}
-          className={cn(
-            'inline-flex shrink-0 items-center gap-1 rounded-[4px] border px-1.5 py-px text-[10.5px] leading-[1.4] font-semibold',
-            googleBadge.kind === 'verification_required'
-              ? 'border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-300'
-              : 'border-red-500/40 bg-red-500/12 text-red-700 dark:text-red-300'
-          )}
-          title={googleBadge.title}
-        >
-          <span>{googleBadge.label}</span>
-          {!readOnly && googleBadge.url && googleBadge.urlLabel ? (
+      <div className='min-w-0'>
+        <div className='flex items-center gap-1.5'>
+          <PriorityText vm={vm} />
+          {/* 降级和「生图可用」放在这里，不用横向滚动就能看到。 */}
+          {deg === 'restricted' || deg === 'degraded' ? (
+            <OpenAiDegradationBadge vm={vm} compact />
+          ) : null}
+          <HealthScopePills
+            vm={vm}
+            now={now}
+            compact
+            canRecover={canRecover}
+            canUnban={!readOnly && perms.admin}
+          />
+          {vm.auto_stop?.state === 'pending' ||
+          vm.auto_stop?.state === 'completed' ? (
+            <AutoStopBadge
+              vmId={vm.id}
+              isGemini={Boolean(vm.gemini)}
+              autoStop={vm.auto_stop}
+              canCancel={canRecover}
+              compact
+            />
+          ) : null}
+        </div>
+        <div className='sub'>
+          <span
+            data-secondary-status=''
+            data-state={state}
+            data-manual={vmManuallyOff(vm) ? '' : undefined}
+            className='ve-reason ve-ell max-w-[230px]'
+            title={reason ?? undefined}
+          >
+            {reason}
+          </span>
+          {!readOnly && google?.url && google.urlLabel ? (
             <a
-              href={googleBadge.url}
+              href={google.url}
               target='_blank'
               rel='noopener noreferrer'
-              data-row-stop=''
-              onClick={(e) => e.stopPropagation()}
-              className='inline-flex items-center gap-0.5 underline underline-offset-2 hover:opacity-80'
+              title={google.title}
+              data-google-account-badge={google.kind}
+              className='inline-flex shrink-0 items-center gap-0.5 text-foreground underline underline-offset-2'
             >
-              {googleBadge.urlLabel}
-              <ExternalLink className='size-3 shrink-0' aria-hidden />
+              {google.urlLabel}
+              <ExternalLink className='size-3' aria-hidden />
             </a>
           ) : null}
-        </span>
-      ) : null}
-      <span
-        className={cn(
-          'w-[42px] shrink-0 rounded-[3px] px-1 text-center text-[11px] leading-[1.5] font-bold tabular-nums',
-          levelOk
-            ? cn(
-                schedulingPriorityTextClass(level),
-                manual ? 'shadow-[inset_0_0_0_1px_currentColor]' : 'bg-muted'
-              )
-            : TERT
-        )}
-        title={
-          levelOk
-            ? `${manual ? '手动（manual）' : '自动（auto）'} · 有效值 ${level}（1–10，数字越大越优先）`
-            : '没有调度优先级'
-        }
-      >
-        P{levelOk ? level : '—'}
-        {levelOk ? (
-          <small className='ml-0.5 font-sans font-semibold'>
-            {manual ? '手' : '自'}
-          </small>
-        ) : null}
-      </span>
-      {reason ? (
-        <span
-          data-secondary-status=''
-          className={cn(
-            alwaysShowReason
-              ? 'max-w-[240px] min-w-0 flex-1 truncate font-medium'
-              : 'max-w-[180px] min-w-0 flex-1 truncate',
-            !alwaysShowReason && SEC,
-            label === '不可用' && manuallyOff
-              ? TERT
-              : restricted
-                ? breaker
-                  ? 'text-[color:var(--status-caution)]'
-                  : 'text-[color:var(--status-warn)]'
-                : geminiSummary?.warn
-                  ? 'text-[color:var(--status-caution)]'
-                  : label === '可用' && geminiSummary
-                    ? 'text-muted-foreground'
-                    : style.cls
-          )}
-          title={reasonTitle}
-        >
-          {reason}
-        </span>
-      ) : null}
-      <HealthScopePills
-        vm={vm}
-        now={now}
-        compact
-        canRecover={!readOnly && (perms.power || perms.admin)}
-        canUnban={!readOnly && perms.admin}
-      />
-      {vm.auto_stop?.state === 'pending' ||
-      vm.auto_stop?.state === 'completed' ? (
-        <AutoStopBadge
-          vmId={vm.id}
-          isGemini={Boolean(vm.gemini)}
-          autoStop={vm.auto_stop}
-          canCancel={!readOnly && (perms.power || perms.admin)}
-          compact
-        />
-      ) : null}
+        </div>
+      </div>
     </>
   )
 }
 
 function HealthCell({ vm }: { vm: Vm }) {
-  if (vm.gemini && !vm.gemini.billing_ready && !vm.health_24h) {
-    return <span className={TERT}>—</span>
-  }
   const h = healthSummary(vm.health_24h)
+  if (!h.req) return <span className='ve-3'>24h 无请求</span>
   return (
     <>
-      <span
+      <div
         role='img'
-        aria-label='近 24 小时 48 格请求健康时间线'
-        className='inline-grid h-4 shrink-0 auto-cols-[2px] grid-flow-col items-end gap-0 min-[1800px]:gap-px'
+        aria-label='近 24 小时请求健康时间线'
+        className='w-28 shrink-0'
       >
-        {h.slots.map((s, i) => (
-          <i
-            key={i}
-            className='block'
-            style={{ height: SLOT_HEIGHT[s], backgroundColor: SLOT_BG[s] }}
-          />
-        ))}
-      </span>
-      {h.req ? (
-        <>
-          <b
-            className={cn(
-              'font-mono font-bold tabular-nums',
-              HEALTH_FG[h.tone]
-            )}
-            title='近 24h 成功请求 ÷ 总请求'
-          >
-            {fmtHealthPct(h.pct)}
-          </b>
-          <span
-            className={cn(
-              'hidden font-mono text-muted-foreground tabular-nums min-[1800px]:inline',
-              SEC
-            )}
-            title={`成功 ${fmtNum(h.ok)} / 总数 ${fmtNum(h.req)}`}
-          >
-            {`${h.ok}/${h.req}`}
-          </span>
-        </>
-      ) : (
-        <span className={TERT}>24h 无请求</span>
-      )}
+        <HealthPulse raw={vm.health_24h} height={18} />
+      </div>
+      <b
+        className={cn('ms-auto', RATE_FG[h.tone])}
+        title={`近 24h 成功 ${fmtNum(h.ok)} / 总数 ${fmtNum(h.req)}`}
+      >
+        {fmtHealthPct(h.pct)}
+      </b>
     </>
   )
 }
 
+const QUOTA_TEXT: Record<
+  Extract<SlotQuota, { kind: 'text' }>['reason'],
+  string
+> = {
+  dead: '不可读',
+  vacant: '无凭证',
+  metered: '按量计费',
+  unknown: '额度未知',
+}
+
+/** 一个窗口的剩余额度。没有可信读数时写原因，不画进度条。 */
 function QuotaCell({
-  vm,
-  windowKey,
-  w,
+  r,
+  window,
   now,
-  theme = 'default',
 }: {
-  vm: Vm
-  windowKey: WindowKey
-  w: WindowReadout | undefined
+  r: RowData
+  window: '5h' | '7d' | 'fable'
   now: number
-  theme?: VmPageTheme
 }) {
-  if (w && w.key !== windowKey) {
-    return <HeatQuotaTile vm={vm} windowKey={w.key} w={w} now={now} compact />
-  }
-  if (theme === 'ops') {
+  if (r.quota.kind === 'text') {
     return (
-      <HeatQuotaTile
-        vm={vm}
-        windowKey={windowKey}
-        w={w}
-        now={now}
-        showLabel={false}
-        compact
-      />
+      <span className='ve-3' title={`${r.quota.title}：${r.quota.detail}`}>
+        {QUOTA_TEXT[r.quota.reason]}
+      </span>
     )
   }
-  if (!w) {
-    if (vm.gemini?.auth_method === 'api_key') {
+  let item = r.windows.find((w) => w.key === window)
+  if (!item && window !== 'fable') {
+    if (r.quota.weeklyOnly) {
       return (
-        <span className={TERT} title='API Key 按量计费，无订阅额度窗口'>
-          按量
+        <span className='ve-3' title='这个账号只有 7D 窗口'>
+          仅周额度
         </span>
       )
     }
+    // Codex 的自定义周期（如 24h）没有自己的列，按顺序借用 5H、7D 两列并写明周期。
+    const custom = r.windows.filter(
+      (w) => !['5h', '7d', 'fable'].includes(w.key)
+    )
+    const borrowed = r.windows.some((w) => w.key === '5h') ? 0 : 1
+    item = custom[window === '5h' ? 0 : borrowed]
+  }
+  if (!item) {
     return (
-      <span className={TERT} title='这个档位没有这项额度'>
+      <span className='ve-3' title='这个档位没有这项额度'>
         —
       </span>
     )
   }
-  if (w.note)
-    return (
-      <span className='truncate text-[color:var(--status-warn)]' title={w.note}>
-        {w.note}
-      </span>
-    )
-  if (w.pct == null)
-    return (
-      <div className='grid w-full grid-cols-[auto_1fr] gap-y-1 font-mono'>
-        <span className={TERT}>—</span>
-        <span className={cn('text-right text-[11px]', TERT)}>未探测</span>
-        <span
-          className='col-span-2 h-1 rounded-full bg-[repeating-linear-gradient(135deg,var(--muted)_0_3px,transparent_3px_6px)]'
-          aria-hidden
-        />
-      </div>
-    )
-  const t = windowTiming(w, now)
-  const full = w.pct >= 100
-  const hot = w.pct >= 90
-  const left = vm.has_token ? resetCountdown(w.reset, now) : null
-  const eta = full ? (left ? `${left}恢复` : '已满') : left || '未开窗'
+  const { left, note, reset } = item
+  const wait =
+    left != null && expiresAtToMs(reset) > now ? shortWait(reset, now) : null
   return (
     <div
-      className='grid w-full grid-cols-[auto_1fr] items-baseline gap-y-1 font-mono tabular-nums'
-      title={`${w.label} 用量 ${w.pct.toFixed(0)}%${
-        t.elapsedPct != null
-          ? ` · 时间已过 ${t.elapsedPct.toFixed(0)}% · ${fmtResetClock(w.reset)} 重置`
-          : ''
-      }`}
+      className='ve-mt'
+      title={
+        left == null
+          ? (note ?? undefined)
+          : `${item.label} 剩余 ${Math.round(left)}%${wait ? `，${fmtResetClock(reset)} 重置` : ''}`
+      }
     >
-      <span
-        className={cn(
-          w.pct >= 70 ? riskFg(w.pct) : 'text-foreground',
-          hot ? 'font-extrabold' : 'font-medium'
+      <div className='a'>
+        {left == null ? (
+          <span>{note}</span>
+        ) : (
+          <b data-level={quotaLevel(left)}>{Math.round(left)}%</b>
         )}
-      >
-        {w.pct.toFixed(0)}%
-      </span>
-      <span
-        className={cn(
-          'text-right text-[11px] whitespace-nowrap',
-          full
-            ? 'font-semibold text-[color:var(--status-bad)]'
-            : cn('text-muted-foreground', !hot && SEC)
-        )}
-      >
-        {eta}
-      </span>
-      <span className='relative col-span-2 h-1 rounded-full bg-muted'>
-        <i
-          className='absolute inset-y-0 left-0 rounded-full'
-          style={{
-            width: `${Math.min(100, w.pct)}%`,
-            backgroundColor: RISK_SOLID[riskLevel(w.pct)],
-          }}
-        />
-        {/* 时间进度只放 title 提示，不在轨道上画刻线——
-            进度条内任何竖线（无论形态/透明度）都会被读成「用量游标」，
-            降透明刻线两轮实测仍稳定被误读。 */}
-      </span>
+        <span>{item.key === window ? wait : item.label}</span>
+      </div>
+      <LeftTrack left={left} />
     </div>
   )
 }
 
-/** 一行需要的数字，排序与渲染共用。 */
-type RowData = {
-  vm: Vm
-  health: number | null
-  hOk: number
-  hReq: number
-  win: Partial<Record<WindowKey, WindowReadout>>
-  custom: WindowReadout[]
-  today: number
-  hasSeats: boolean
-  seatsUsed: number | null
-  seatsMax: number | null
-  queue: number | null
-  inflight: number | null
-  spend: number
-  tokens: number
-  perReq: number | null
+function DegradationCell({ vm, now }: { vm: Vm; now: number }) {
+  const deg = vm.openai_degradation ?? null
+  const key = degradationKey(deg)
+  return (
+    <div className='min-w-0'>
+      {deg && (key === 'restricted' || key === 'degraded') ? (
+        <span className='text-[color:var(--status-warn)]'>
+          降智信号 {deg.consecutive_degraded}/{deg.degraded_threshold ?? '—'}
+        </span>
+      ) : (
+        <OpenAiDegradationBadge vm={vm} compact />
+      )}
+      <div className='sub'>
+        {deg?.last_probe_at
+          ? `${fmtAgo(deg.last_probe_at, now)}检测`
+          : '尚未检测'}
+      </div>
+    </div>
+  )
 }
 
-function rowData(vm: Vm, accounts?: UsageAccountRow[], now = 0): RowData {
-  const [, d7, total] = vmCostLedger(vm, accounts)
-  const week = vmWeekOutcome(vm, accounts)
-  const win: RowData['win'] = {}
-  const windows = vmWindows(vm, now)
-  for (const w of windows) win[w.key] = w
-  const h = healthSummary(vm.health_24h)
-  const occ = vmSessionOccupancy(vm)
-  return {
-    vm,
-    health: h.pct,
-    hOk: h.ok,
-    hReq: h.req,
-    win,
-    custom: windows.filter((w) => !['5h', '7d', 'fable'].includes(w.key)),
-    today: vmTodayStats(vm, accounts).req,
-    hasSeats: occ !== null,
-    seatsUsed: occ ? occ.used : null,
-    seatsMax: occ ? occ.max : null,
-    queue:
-      vm.gemini && vm.queue_depth == null ? null : Number(vm.queue_depth) || 0,
-    inflight: vm.gemini && vm.inflight == null ? null : vmRequestingCount(vm),
-    spend: total.cost,
-    tokens: d7.tokens,
-    perReq: week.req > 0 && d7.cost ? d7.cost / week.req : null,
-  }
-}
-
-type SortKey =
-  | 'health'
-  | '5h'
-  | '7d'
-  | 'fable'
-  | 'today'
-  | 'seats'
-  | 'queue'
-  | 'inflight'
-  | 'spend'
-  | 'tokens'
-  | 'perReq'
-
-const SORT_VALUE: Record<SortKey, (r: RowData) => number | null> = {
-  health: (r) => r.health,
-  '5h': (r) => r.win['5h']?.pct ?? null,
-  '7d': (r) => r.win['7d']?.pct ?? null,
-  fable: (r) => r.win.fable?.pct ?? null,
-  today: (r) => r.today,
-  seats: (r) => {
-    if (!r.hasSeats || r.seatsUsed == null) return null
-    if (r.seatsMax && r.seatsMax > 0) return r.seatsUsed / r.seatsMax
-    return r.seatsUsed / 1000
-  },
-  queue: (r) => r.queue,
-  inflight: (r) => r.inflight,
-  spend: (r) => r.spend,
-  tokens: (r) => r.tokens,
-  perReq: (r) => r.perReq,
-}
-
-/** 健康默认升序（差的在前），其余默认降序。 */
-const ASC_FIRST: ReadonlySet<SortKey> = new Set(['health'])
-
-function GeminiModelsCell({
-  vm,
-  now,
-  theme = 'default',
-}: {
-  vm: Vm
-  now: number
-  theme?: VmPageTheme
-}) {
+/** Gemini 各模型系列的剩余额度，下面一行是可用模型数和 AI 积分。 */
+function GeminiModelsCell({ r, now }: { r: RowData; now: number }) {
+  const { vm, quota } = r
   const env = vm.gemini
   if (!env) return null
   const discovered = env.models_discovered === true
@@ -1047,13 +672,21 @@ function GeminiModelsCell({
   const geoSource = classifyGeoSource(geo?.source)
   const displayModelId = (m: (typeof availability.models)[number]): string =>
     m.provider === 'google' ? m.publicId : m.rawId
+  // 主文写了额度不可信（快照过期、未知等），悬停提示也不给旧余量和旧重置时间。
+  const untrusted =
+    quota.kind === 'text' || env.quota_status?.snapshot_state === 'unknown'
+  const models = untrusted
+    ? availability.models.map((m) => ({
+        ...m,
+        remainingFraction: null,
+        resetAt: null,
+      }))
+    : availability.models
   const modelDetailLines =
     discovered &&
     count > 0 &&
-    availability.models.some(
-      (m) => m.exhausted || m.remainingFraction != null || m.resetAt
-    )
-      ? availability.models.map((m) => {
+    models.some((m) => m.exhausted || m.remainingFraction != null || m.resetAt)
+      ? models.map((m) => {
           const status = m.exhausted
             ? '已耗尽'
             : m.remainingFraction != null
@@ -1079,136 +712,122 @@ function GeminiModelsCell({
       : null,
   ].filter(Boolean)
   return (
-    <div
-      className='flex min-w-0 items-center gap-1.5 overflow-hidden'
-      title={titleLines.join('\n')}
-    >
-      {discovered ? (
-        <span
-          className={cn(
-            'shrink-0 font-mono tabular-nums',
-            count === 0
-              ? TERT
-              : exhaustedCount === 0
-                ? 'font-medium text-foreground'
-                : availableCount === 0
-                  ? 'font-medium text-[color:var(--status-bad)]'
-                  : 'font-medium text-[color:var(--status-warn)]'
-          )}
-        >
-          {exhaustedCount > 0
-            ? `可用 ${availableCount}/${count} 模型`
-            : `${count} 模型`}
+    <div className='min-w-0' title={titleLines.join('\n')}>
+      {quota.kind === 'text' ? (
+        <span className='ve-3' title={`${quota.title}：${quota.detail}`}>
+          {quota.reason === 'unknown' ? quota.detail : QUOTA_TEXT[quota.reason]}
         </span>
       ) : (
-        <span className={cn('shrink-0', TERT)}>待拉取</span>
+        <GeminiFamilyMiniStrip vm={vm} now={now} />
       )}
-      <GeminiFamilyMiniStrip vm={vm} now={now} theme={theme} />
+      <div className='sub'>
+        <span
+          className={cn(
+            discovered &&
+              exhaustedCount > 0 &&
+              (availableCount
+                ? 'text-[color:var(--status-warn)]'
+                : 'text-[color:var(--status-bad)]')
+          )}
+        >
+          {!discovered
+            ? '模型待拉取'
+            : exhaustedCount > 0
+              ? `可用 ${availableCount}/${count} 模型`
+              : `${count} 模型`}
+        </span>
+        <GeminiCreditsBadge vm={vm} compact />
+      </div>
     </div>
   )
 }
 
-type ColCtx = {
-  pureGemini: boolean
-  theme: VmPageTheme
+function PlatformCell({ r, now }: { r: RowData; now: number }) {
+  if (r.vm.gemini) return <GeminiModelsCell r={r} now={now} />
+  if (isCodexVm(r.vm)) return <DegradationCell vm={r.vm} now={now} />
+  return <QuotaCell r={r} window='fable' now={now} />
 }
+
+function ExpiryCell({ vm, now }: { vm: Vm; now: number }) {
+  const actions = useVmActions()
+  const info = resolveSubscriptionExpiry(vm, now)
+  if (!info) return NONE
+  return (
+    <div>
+      <SubscriptionExpiryBadge
+        vm={vm}
+        now={now}
+        compact
+        onClick={
+          actions.openSubscriptionExpiry
+            ? () => actions.openSubscriptionExpiry?.(vm)
+            : undefined
+        }
+      />
+      <div className='sub'>{info.dateText}</div>
+    </div>
+  )
+}
+
+function SupplierCell({ vm }: { vm: Vm }) {
+  const actions = useVmActions()
+  return (
+    <div className='min-w-0'>
+      <SupplierBadge
+        vm={vm}
+        compact
+        showUntagged
+        onClick={
+          actions.openSupplierTag
+            ? () => actions.openSupplierTag?.(vm)
+            : undefined
+        }
+      />
+      {vm.pools?.length ? (
+        <div className='sub'>
+          <NodePoolBadges pools={vm.pools} maxVisible={1} compact />
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+const zero = (n: number) => (n ? fmtNum(n) : <span className='ve-3'>0</span>)
 
 type Col = {
-  id: string
-  label: string
-  sort?: SortKey
   num?: boolean
-  dim?: boolean
-  cell: (r: RowData, now: number, ctx: ColCtx) => ReactNode
+  cell: (r: RowData, now: number) => ReactNode
 }
 
-const COLS: Col[] = [
-  {
-    id: 'account',
-    label: '账号',
-    cell: (r, now, ctx) => (
-      <AccountCell vm={r.vm} now={now} theme={ctx.theme} />
-    ),
-  },
-  { id: 'exit', label: '出口', cell: (r) => <ExitCell vm={r.vm} /> },
-  {
-    id: 'sched',
-    label: '调度 · 优先级',
-    cell: (r, now) => <SchedCell vm={r.vm} now={now} />,
-  },
-  {
-    id: 'health',
-    label: '健康 · 24h',
-    sort: 'health',
-    cell: (r) => <HealthCell vm={r.vm} />,
-  },
-  {
-    id: '5h',
-    label: '5H',
-    sort: '5h',
-    cell: (r, now, ctx) => (
-      <QuotaCell
-        vm={r.vm}
-        windowKey='5h'
-        w={r.win['5h'] ?? r.custom[0]}
-        now={now}
-        theme={ctx.theme}
-      />
-    ),
-  },
-  {
-    id: '7d',
-    label: '7D',
-    sort: '7d',
-    cell: (r, now, ctx) => (
-      <QuotaCell
-        vm={r.vm}
-        windowKey='7d'
-        w={r.win['7d'] ?? r.custom[r.win['5h'] ? 0 : 1]}
-        now={now}
-        theme={ctx.theme}
-      />
-    ),
-  },
-  {
-    id: 'fable',
-    label: 'Fable',
-    sort: 'fable',
-    cell: (r, now, ctx) =>
-      r.vm.gemini ? (
-        <GeminiModelsCell vm={r.vm} now={now} theme={ctx.theme} />
-      ) : (
-        <QuotaCell
-          vm={r.vm}
-          windowKey='fable'
-          w={r.win.fable}
-          now={now}
-          theme={ctx.theme}
-        />
-      ),
-  },
-  {
-    id: 'today',
-    label: '今日请求数',
-    sort: 'today',
+const COLS: Record<string, Col> = {
+  account: { cell: (r) => <InstanceCell vm={r.vm} /> },
+  exit: { cell: (r) => <ExitCell vm={r.vm} /> },
+  sched: { cell: (r, now) => <SchedCell vm={r.vm} now={now} /> },
+  health: { cell: (r) => <HealthCell vm={r.vm} /> },
+  '5h': { cell: (r, now) => <QuotaCell r={r} window='5h' now={now} /> },
+  '7d': { cell: (r, now) => <QuotaCell r={r} window='7d' now={now} /> },
+  fable: { cell: (r, now) => <PlatformCell r={r} now={now} /> },
+  today: {
     num: true,
-    cell: (r) => (r.today ? fmtNum(r.today) : <span className={TERT}>0</span>),
+    cell: (r) => (
+      <div title='北京时间'>
+        {zero(r.today.req)}
+        <div className='sub'>{fmtUsd(r.today.today, 2)}</div>
+      </div>
+    ),
   },
-  {
-    id: 'seats',
-    label: '会话占位',
-    sort: 'seats',
+  seats: {
     num: true,
     cell: (r) =>
       !r.hasSeats ? (
-        <span className={TERT}>—</span>
+        NONE
       ) : (
         <span
           className={cn(
             r.seatsUsed != null &&
               r.seatsMax != null &&
-              r.seatsUsed >= r.seatsMax &&
               r.seatsMax > 0 &&
+              r.seatsUsed >= r.seatsMax &&
               'font-semibold text-[color:var(--status-warn)]'
           )}
           title={seatTitle(r.vm)}
@@ -1217,744 +836,77 @@ const COLS: Col[] = [
         </span>
       ),
   },
-  {
-    id: 'queue',
-    label: '排队',
-    sort: 'queue',
+  queue: {
     num: true,
     cell: (r) =>
       r.queue == null ? (
-        <span className={TERT} title='未上报排队数'>
+        <span className='ve-3' title='未上报排队数'>
           —
         </span>
       ) : r.queue ? (
         <b className='text-[color:var(--status-warn)]'>{r.queue}</b>
       ) : (
-        <span className={TERT}>0</span>
+        zero(0)
       ),
   },
-  {
-    id: 'inflight',
-    label: '请求中',
-    sort: 'inflight',
+  inflight: {
     num: true,
-    cell: (r) => {
-      const cap = Number(r.vm.max_concurrency) || 0
-      const tip =
-        r.inflight == null
-          ? undefined
-          : `当前执行中请求 ${r.inflight}/${cap > 0 ? cap : '不限'}`
-      return r.inflight == null ? (
-        <span className={TERT}>—</span>
-      ) : r.inflight ? (
-        <span title={tip}>{r.inflight}</span>
+    cell: (r) =>
+      r.inflight == null ? (
+        NONE
       ) : (
-        <span className={TERT} title={tip}>
-          0
+        <span
+          title={`当前执行中请求 ${r.inflight}/${Number(r.vm.max_concurrency) || '不限'}`}
+        >
+          {zero(r.inflight)}
         </span>
-      )
-    },
+      ),
   },
-  {
-    id: 'spend',
-    label: '全周期总消耗',
-    sort: 'spend',
+  spend: {
     num: true,
     cell: (r) => (
       <b title={vmLifetimeCostTooltip(r.vm)}>{fmtUsd(r.spend, 2)}</b>
     ),
   },
-  {
-    id: 'tokens',
-    label: 'Token',
-    sort: 'tokens',
+  tokens: { num: true, cell: (r) => (r.tokens ? fmtNum(r.tokens) : NONE) },
+  perReq: {
     num: true,
-    dim: true,
-    cell: (r) => (r.tokens ? fmtNum(r.tokens) : '—'),
+    cell: (r) => (r.perReq == null ? NONE : `$${r.perReq.toFixed(3)}`),
   },
-  {
-    id: 'perReq',
-    label: '$/请求',
-    sort: 'perReq',
-    num: true,
-    dim: true,
-    cell: (r) => (r.perReq == null ? '—' : `$${r.perReq.toFixed(3)}`),
-  },
-]
-
-function ProdCell({
-  vm,
-  now,
-  customWidth,
-  mobile = false,
-  split = false,
-  showSlotCode = true,
-  theme = 'default',
-  expanded = false,
-  detailId,
-  selectable = false,
-  onPrimaryAction,
-  onPrimaryShiftEnter,
-}: {
-  vm: Vm
-  now: number
-  customWidth: boolean
-  mobile?: boolean
-  /** 账号、出口在单独的列里时（次要信息常显），这里只留槽位本身。 */
-  split?: boolean
-  showSlotCode?: boolean
-  theme?: VmPageTheme
-  expanded?: boolean
-  detailId?: string
-  selectable?: boolean
-  onPrimaryAction?: (e: MouseEvent<HTMLButtonElement>) => void
-  onPrimaryShiftEnter?: () => void
-}) {
-  const truncatePrimary = customWidth || mobile
-  const email = slotRawEmail(vm)
-  const growCls =
-    truncatePrimary && (email || mobile || vm.gemini) ? 'flex-1' : undefined
-  const code = slotCodeOf(vm)
-  const customName = slotCustomName(vm)
-  const nonAutoId = !code && vm.id && !isAutoSlotName(vm.id) ? vm.id : ''
-  const fallbackPrimary = customName || nonAutoId || slotUnboundLabel(vm)
-  const isUnboundPrimary = !email && !customName && !nonAutoId
-  const fullPlan = vm.gemini ? geminiPlanLabel(vm.gemini.account) : null
-  const plan = vm.gemini
-    ? compactGeminiPlanBadge(fullPlan)
-    : claudeTier(vm).label
-  const idSummary = Array.from(
-    new Set([code, email, customName, vm.id].filter(Boolean))
-  ).join(' · ')
-  const primaryTitle = vm.gemini
-    ? idSummary
-    : split
-      ? idSummary || vm.id
-      : [idSummary || vm.id, slotAccountSummary(vm, now), slotExitSummary(vm)]
-          .filter(Boolean)
-          .join('\n')
-  return (
-    <>
-      <PlatformMark vm={vm} />
-      {showSlotCode && code ? <SlotCodeBadge code={code} /> : null}
-      {/* 平板（md–lg，侧栏展开）首列放在邮箱前：长邮箱只会截掉邮箱尾部，状态和生图可用标签始终可见。 */}
-      {isCodexVm(vm) ? (
-        <span
-          data-degradation-in='first'
-          className='hidden shrink-0 items-center gap-1 md:max-lg:inline-flex'
-        >
-          <OpenAiDegradationBadge vm={vm} compact />
-        </span>
-      ) : null}
-      {!mobile && plan && plan !== '—' ? (
-        <span
-          className={cn(
-            'shrink-0 rounded-[3px] px-1 font-mono text-[10px] leading-[1.5] font-semibold',
-            tierVisual(vm).badge
-          )}
-          title={vm.gemini ? (fullPlan ?? undefined) : undefined}
-        >
-          {plan}
-        </span>
-      ) : null}
-      <button
-        type='button'
-        data-vm-row-trigger
-        aria-expanded={selectable ? undefined : expanded}
-        aria-controls={selectable ? undefined : detailId}
-        onClick={onPrimaryAction}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' && e.shiftKey && onPrimaryShiftEnter) {
-            e.preventDefault()
-            onPrimaryShiftEnter()
-          }
-        }}
-        className={cn(
-          'flex min-h-6 min-w-6 cursor-pointer items-center text-left hover:underline focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11 pointer-coarse:min-w-11',
-          truncatePrimary ? 'min-w-0' : 'shrink-0',
-          growCls
-        )}
-        title={vm.gemini ? primaryTitle || vm.id : primaryTitle}
-      >
-        <span
-          className={cn(
-            !email && isUnboundPrimary
-              ? 'font-medium text-muted-foreground'
-              : 'font-semibold',
-            truncatePrimary ? 'min-w-0 truncate' : 'shrink-0',
-            growCls
-          )}
-        >
-          {email || fallbackPrimary}
-        </span>
-      </button>
-      {email && customName ? (
-        <span
-          className={cn(
-            'text-[11px] text-muted-foreground',
-            mobile
-              ? 'max-w-[3.5rem] shrink-0 truncate'
-              : customWidth
-                ? 'min-w-0 shrink truncate'
-                : 'shrink-0'
-          )}
-          title={vm.gemini ? `${customName} · ${vm.id}` : primaryTitle}
-        >
-          {customName}
-        </span>
-      ) : null}
-      {/* 多枚次要徽章在行尾流式预留空间并可横滚，避免压盖长邮箱或被裁切；窄屏（<md）走展开明细或「次要信息常显」。 */}
-      {!split && !mobile ? (
-        <span
-          data-unpinned-exit-overlay
-          className={cn(
-            'ml-auto flex max-w-[55%] shrink-0 items-center gap-1.5 overflow-x-auto pl-2',
-            'opacity-0 transition-opacity duration-150 motion-reduce:transition-none',
-            'group-focus-within:opacity-100 group-hover:opacity-100 group-aria-expanded:opacity-100',
-            'pointer-coarse:pl-1 pointer-coarse:opacity-100',
-            !customWidth && 'pointer-coarse:max-w-none'
-          )}
-        >
-          <AccountBadges vm={vm} now={now} theme={theme} />
-          <ExitCell vm={vm} />
-        </span>
-      ) : null}
-    </>
-  )
+  cache: { num: true, cell: (r) => fmtHitPct(r.today.hit) },
+  expiry: { cell: (r, now) => <ExpiryCell vm={r.vm} now={now} /> },
+  supplier: { cell: (r) => <SupplierCell vm={r.vm} /> },
 }
 
-function AccountBadges({
-  vm,
-  now,
-  theme,
-}: {
-  vm: Vm
-  now: number
-  theme: VmPageTheme
-}) {
-  const actions = useVmActions()
-  const qc = useQueryClient()
-  const isAfoMode =
-    actions.isAfoMode ??
-    (() => {
-      const me = qc.getQueryData?.(meQueryOptions().queryKey)
-      return me?.backend_mode === 'afo' || me?.afo_mode?.enabled === true
-    })()
-  const crag = (vm.resolved_dataplane ?? vm.dataplane) === 'crag'
-  return (
-    <>
-      {vm.gemini ? (
-        <>
-          <GeminiCreditsBadge vm={vm} compact theme={theme} />
-          {vm.gemini.auth_method === 'api_key' ? (
-            <span
-              className='shrink-0 rounded-[3px] bg-zinc-200 px-1 font-mono text-[10px] leading-[1.5] font-semibold text-zinc-700 dark:bg-zinc-300/20 dark:text-zinc-300'
-              title='认证方式：API Key'
-            >
-              API Key
-            </span>
-          ) : null}
-        </>
-      ) : (
-        <span
-          className={cn(
-            'shrink-0 rounded-[3px] px-1 font-mono text-[10px] leading-[1.5] font-semibold',
-            crag
-              ? 'bg-orange-200 text-orange-900 dark:bg-orange-400/20 dark:text-orange-300'
-              : 'bg-zinc-200 text-zinc-700 dark:bg-zinc-300/20 dark:text-zinc-300'
-          )}
-          title='当前内核'
-        >
-          {crag ? 'crag' : '默认'}
-        </span>
-      )}
-      {vm.warmup ? (
-        <span
-          className={cn(
-            'shrink-0 rounded-[3px] px-1 font-mono text-[10px] leading-[1.5] font-semibold',
-            vm.warmup.phase === 'abnormal'
-              ? 'bg-red-200 text-red-900 dark:bg-red-400/20 dark:text-red-300'
-              : vm.warmup.phase === 'paused'
-                ? 'bg-amber-200 text-amber-900 dark:bg-amber-400/20 dark:text-amber-300'
-                : 'bg-sky-200 text-sky-900 dark:bg-sky-400/20 dark:text-sky-300'
-          )}
-          title={`${warmupPhaseLabel[vm.warmup.phase]} · 累计 ${vm.warmup.accumulated_minutes} 分钟 · 目标 ${vm.warmup.target_rpm} RPM${vm.warmup.last_fatal_at ? ` · 最近一次严重错误 ${fmtExpiresAt(vm.warmup.last_fatal_at)}` : ''}`}
-        >
-          {warmupPhaseLabel[vm.warmup.phase]}
-        </span>
-      ) : null}
-      <NodePoolBadges
-        pools={vm.pools}
-        maxVisible={1}
-        compact
-        className='shrink-0'
-      />
-      {!isReadOnlyActions(actions) && (
-        <>
-          <GeminiMockBadge vm={vm} compact />
-          <SupplierBadge
-            vm={vm}
-            compact
-            showUntagged={isAfoMode}
-            onClick={
-              actions.openSupplierTag
-                ? () => actions.openSupplierTag?.(vm)
-                : undefined
-            }
-          />
-          <SubscriptionExpiryBadge
-            vm={vm}
-            now={now}
-            compact
-            onClick={
-              actions.openSubscriptionExpiry
-                ? () => actions.openSubscriptionExpiry?.(vm)
-                : undefined
-            }
-          />
-        </>
-      )}
-    </>
-  )
-}
-
-/**
- * 「次要信息常显」时，账号（邮箱 · 运行方式 · 凭证 · 机器）和出口各占一列，有表头、上下对齐，
- * 不再挤在槽位格里；内容和原来悬停时出现的一样。不常显时账号与出口摘要放在槽位名的悬停提示里，
- * 出口芯片以不占布局宽度的右侧悬浮层保留（悬停 / 聚焦 / 展开时显示并可点击探测）。
- * Gemini 的账号徽章与出口地区也遵循相同的列 / 浮层契约。
- */
-function slotAccountSummary(vm: Vm, now: number): string {
-  const email = slotRawEmail(vm)
-  const registration = credentialRegistrationOf(vm)
-  const node = vm.node_name || vm.node_id || 'local'
-  const sub = resolveSubscriptionExpiry(vm, now)
-  return [
-    email || '未绑定邮箱',
-    vm.runtime_type === 'host' ||
-    (vm.runtime as { type?: unknown } | undefined)?.type === 'host'
-      ? '宿主机'
-      : vm.runtime_type === 'kvm'
-        ? 'kvm'
-        : 'vm',
-    registration === 'none' ? '无凭证' : registration,
-    node,
-    sub ? `订阅 ${sub.detailText}` : null,
-  ]
-    .filter(Boolean)
-    .join(' · ')
-}
-
-function slotExitSummary(vm: Vm): string {
-  const named = proxyNamedLabel(vm.proxy, localProxyOptsFromProxy(vm.proxy))
-  if (!named || named === '—') return ''
-  const lat =
-    vm.proxy?.blocked_reason === 'ipv6_disabled'
-      ? 'IPv6 已关闭'
-      : vm.proxy?.latency_ms != null
-        ? `${vm.proxy.latency_ms}ms`
-        : ''
-  return lat ? `出口 · ${named} · ${lat}` : `出口 · ${named}`
-}
-
-function AccountCell({
-  vm,
-  now,
-  theme,
-}: {
-  vm: Vm
-  now: number
-  theme: VmPageTheme
-}) {
-  const email = slotRawEmail(vm)
-  const registration = credentialRegistrationOf(vm)
-  const node = vm.node_name || vm.node_id || 'local'
-  return (
-    <>
-      {!vm.gemini ? (
-        <>
-          <span
-            className='max-w-[200px] shrink-0 truncate text-[11.5px] text-muted-foreground'
-            title={email}
-          >
-            {email || '未绑定邮箱'}
-          </span>
-          <span className='flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground'>
-            <span>
-              {vm.runtime_type === 'host' ||
-              (vm.runtime as { type?: unknown } | undefined)?.type === 'host'
-                ? '宿主机'
-                : vm.runtime_type === 'kvm'
-                  ? 'kvm'
-                  : 'vm'}
-            </span>
-            <span aria-hidden>·</span>
-            <span>{registration === 'none' ? '无凭证' : registration}</span>
-            <span aria-hidden>·</span>
-            <span className='max-w-[96px] truncate' title={node}>
-              {node}
-            </span>
-          </span>
-        </>
-      ) : null}
-      <AccountBadges vm={vm} now={now} theme={theme} />
-    </>
-  )
-}
-
-function ExitCell({ vm }: { vm: Vm }) {
-  const actions = useVmActions()
-  if (isReadOnlyActions(actions)) return null
-  if (!vm.gemini) return <ProxyChip vm={vm} compact perms={actions.perms} />
-  const geo = vm.gemini.computer_profile?.egress?.geo ?? null
-  const geoChip = formatGeminiGeoChip(geo)
-  const geoSource =
-    classifyGeoSource(geo?.source) ??
-    (geo && (geo.city || geo.region || geo.country || geo.iso3166)
-      ? ({ kind: 'measured', label: '实测' } as const)
-      : null)
-  const egressIp = String(
-    vm.gemini.computer_profile?.egress?.request_ip_address ||
-      vm.gemini.computer_profile?.egress?.bound_ip ||
-      ''
-  ).trim()
-  const geoTitle = geoChip
-    ? [
-        formatGeminiGeoLocation(geo),
-        geoSource ? `来源：${geoSource.label}` : null,
-        egressIp ? `出口 IP：${egressIp}` : null,
-      ]
-        .filter(Boolean)
-        .join(' · ')
-    : undefined
-  return (
-    <>
-      <ProxyChip vm={vm} compact perms={actions.perms} />
-      {geoChip ? (
-        <span
-          className={cn(
-            'shrink-0 rounded-[3px] border px-1 font-mono text-[10px] leading-[1.5]',
-            geoSource?.kind === 'fallback'
-              ? 'border-dashed border-border/70 text-muted-foreground'
-              : 'border-border/60 bg-muted/50 text-foreground/80'
-          )}
-          title={geoTitle}
-        >
-          {geoChip}
-        </span>
-      ) : null}
-    </>
-  )
-}
-
-type Agg = {
-  n: number
-  gemini: number
-  ok: number
-  req: number
-  today: number
-  spend: number
-  used: number
-  cap: number
-  cappedUsed: number
-  unlimitedSeats: number
-  queue: number
-  unknownQueue: number
-  unknownSeats: number
-  queued: number
-  restricted: number
-  by: Record<VmZone, number>
-  top: RowData | null
-}
-
-function aggregate(rows: RowData[], accounts?: UsageAccountRow[]): Agg {
-  const a: Agg = {
-    n: rows.length,
-    gemini: 0,
-    ok: 0,
-    req: 0,
-    today: 0,
-    spend: sumVmLifetimeUsage(
-      rows.map((row) => row.vm),
-      accounts
-    ).cost,
-    used: 0,
-    cap: 0,
-    cappedUsed: 0,
-    unlimitedSeats: 0,
-    queue: 0,
-    unknownQueue: 0,
-    unknownSeats: 0,
-    queued: 0,
-    restricted: 0,
-    by: emptyZoneCounts(),
-    top: null,
-  }
-  for (const r of rows) {
-    if (r.vm.gemini) a.gemini++
-    a.ok += r.hOk
-    a.req += r.hReq
-    a.today += r.today
-    a.used += r.seatsUsed ?? 0
-    if (r.hasSeats && r.seatsMax != null && r.seatsMax > 0) {
-      a.cap += r.seatsMax
-      a.cappedUsed += r.seatsUsed ?? 0
-    } else if (r.hasSeats && r.seatsMax == null) {
-      a.unlimitedSeats++
-    }
-    a.queue += r.queue ?? 0
-    if (r.queue == null) a.unknownQueue++
-    if ((r.hasSeats || r.vm.gemini) && r.seatsUsed == null) a.unknownSeats++
-    if (r.queue) a.queued++
-    a.by[zoneOf(r.vm)]++
-    if (isRestrictedSchedule(r.vm)) a.restricted++
-    if (r.spend && (!a.top || r.spend > a.top.spend)) a.top = r
-  }
-  return a
-}
-
-const aggPct = (a: Agg) => (a.req ? (a.ok / a.req) * 100 : null)
-
-function Kpi({
-  k,
-  v,
-  x,
-  tone,
-}: {
-  k: string
-  v: ReactNode
-  x: ReactNode
-  tone?: string
-}) {
-  return (
-    <div className='min-w-0 border-border/60 px-3 py-1.5 max-sm:border-t sm:max-lg:border-t lg:flex-1 lg:border-t-0 lg:border-l lg:py-0 lg:first:border-l-0 sm:max-lg:[&:not(:nth-child(3n+1))]:border-l max-sm:[&:nth-child(-n+2)]:border-t-0 sm:max-lg:[&:nth-child(-n+3)]:border-t-0 max-sm:[&:nth-child(even)]:border-l'>
-      <div className='text-[11px] text-muted-foreground'>{k}</div>
-      <div className='flex items-baseline gap-2 whitespace-nowrap'>
-        <b className={cn('font-mono text-[15px] tabular-nums', tone)}>{v}</b>
-        <span className='truncate text-[11px] text-muted-foreground'>{x}</span>
-      </div>
+/** 手机上的详细运维：同一张卡片往下展开其余字段，不让表格横向滚。 */
+export function SlotExtra({ vm, now }: { vm: Vm; now: number }) {
+  const r = rowData(vm, now)
+  const readOnly = useVmActions().readOnly !== false
+  const scope = vm.gemini ? 'gemini' : isCodexVm(vm) ? 'gpt' : 'claude'
+  const item = (id: string, node: ReactNode = COLS[id].cell(r, now)) => (
+    <div key={id}>
+      <dt>{colLabel(id, scope)}</dt>
+      <dd>{node}</dd>
     </div>
   )
-}
-
-function summaryTopLabel(vm: Vm, showSlotCode: boolean): string {
-  const email = slotRawEmail(vm)
-  const custom = slotCustomName(vm)
-  const code = slotCodeOf(vm)
-  if (showSlotCode && code) return code
-  if (email) return email
-  if (custom) return custom
-  if (!code && vm.id && !isAutoSlotName(vm.id)) return vm.id
-  return slotUnboundLabel(vm)
-}
-
-function SummaryBar({
-  a,
-  showSlotCode = true,
-  ops = false,
-}: {
-  a: Agg
-  showSlotCode?: boolean
-  ops?: boolean
-}) {
-  const pct = aggPct(a)
   return (
-    <section
-      aria-label='全局汇总'
-      data-ops-summary={ops ? 'true' : undefined}
-      className={cn(
-        'grid grid-cols-2 bg-card sm:grid-cols-3 lg:flex lg:flex-wrap lg:gap-y-2',
-        ops
-          ? 'rounded-[6px] border border-border py-0.5 lg:min-h-[54px] lg:items-center lg:px-1.5 lg:py-2'
-          : 'rounded-lg border border-border/60 py-0.5 lg:py-2'
-      )}
-    >
-      <Kpi
-        k='可用'
-        v={
-          <>
-            {a.by.available}
-            <span className='text-muted-foreground'>/{a.n}</span>
-          </>
-        }
-        x={[
-          a.restricted > 0 ? `含受限 ${a.restricted}` : '',
-          a.gemini
-            ? a.n === a.gemini
-              ? `Google ${a.gemini}`
-              : `Google ${a.gemini} · 其他 ${a.n - a.gemini}`
-            : '',
-          `不可用 ${a.by.unavailable}`,
-        ]
-          .filter(Boolean)
-          .join(' · ')}
-      />
-      <Kpi
-        k='24h 成功率'
-        v={fmtHealthPct(pct)}
-        x={`失败 ${fmtNum(a.req - a.ok)}`}
-        tone={HEALTH_FG[healthTone(pct)]}
-      />
-      <Kpi
-        k='近 24h 请求'
-        v={fmtNum(a.req)}
-        x={`北京时间今日 ${fmtNum(a.today)}`}
-      />
-      <Kpi
-        k='全周期总消耗'
-        v={a.spend ? fmtUsd(a.spend, 2) : '—'}
-        x={
-          a.top
-            ? `最高 ${summaryTopLabel(a.top.vm, showSlotCode)} ${fmtUsd(a.top.spend, 2)}`
-            : ''
-        }
-      />
-      <Kpi
-        k='会话占位'
-        v={
-          <>
-            {a.unknownSeats ? '—' : a.used}
-            <span className='text-muted-foreground'>
-              /{a.unlimitedSeats > 0 ? '不限' : a.cap}
-            </span>
-          </>
-        }
-        x={
-          a.unknownSeats
-            ? `${a.unknownSeats} 台未上报`
-            : a.unlimitedSeats > 0
-              ? a.cap > 0
-                ? `限额 ${a.cappedUsed}/${a.cap} · ${a.unlimitedSeats} 台不限`
-                : `${a.unlimitedSeats} 台不限`
-              : a.cap
-                ? `${Math.round((a.used / a.cap) * 100)}%`
-                : ''
-        }
-      />
-      <Kpi
-        k='排队'
-        v={a.unknownQueue ? '—' : a.queue}
-        x={
-          a.unknownQueue
-            ? `${a.unknownQueue} 台未上报`
-            : a.queued
-              ? `${a.queued} 台有排队`
-              : '无排队'
-        }
-        tone={a.queue ? 'text-[color:var(--status-warn)]' : undefined}
-      />
-    </section>
+    <dl className='extra ve-extra'>
+      {readOnly ? null : item('exit')}
+      {item('sched', <PriorityText vm={vm} />)}
+      {['fable', 'spend', 'tokens', 'perReq', 'cache'].map((id) => item(id))}
+      <div>
+        <dt>请求中 / 排队</dt>
+        <dd>
+          {r.inflight ?? '—'} / {r.queue ?? '—'}
+        </dd>
+      </div>
+      {readOnly ? null : item('expiry')}
+      {readOnly ? null : item('supplier')}
+    </dl>
   )
 }
 
-/** 主题 2（现代 SaaS 运维台）顶部 6-KPI 汇总条，与列表复用同一套聚合口径（SSOT）。 */
-export function VmOpsSummaryStrip({
-  vms,
-  accounts,
-  showSlotCode = true,
-}: {
-  vms: Vm[]
-  accounts?: UsageAccountRow[]
-  showSlotCode?: boolean
-}) {
-  const total = useMemo(
-    () =>
-      aggregate(
-        vms.map((vm) => rowData(vm, accounts)),
-        accounts
-      ),
-    [vms, accounts]
-  )
-  return <SummaryBar a={total} showSlotCode={showSlotCode} ops />
-}
-
-function ToggleBtn({
-  on,
-  onClick,
-  icon: Icon,
-  children,
-}: {
-  on: boolean
-  onClick: () => void
-  icon: typeof Eye
-  children: ReactNode
-}) {
-  return (
-    <Button
-      type='button'
-      size='sm'
-      variant={on ? 'default' : 'outline'}
-      aria-pressed={on}
-      className='h-7 gap-1 px-2 text-xs'
-      onClick={onClick}
-    >
-      <Icon className='size-3.5' />
-      {children}
-    </Button>
-  )
-}
-
-type ColStorage = ReturnType<typeof scopedColStorage>
-
-function useFirstColWidth(storage: ColStorage) {
-  const [width, setWidthState] = useState<number | null>(() =>
-    readFirstColWidth(storage)
-  )
-  const setWidth = useCallback(
-    (next: number | null | ((prev: number | null) => number | null)) => {
-      setWidthState((prev) => {
-        const resolved = typeof next === 'function' ? next(prev) : next
-        const clamped = resolved == null ? null : clampFirstColWidth(resolved)
-        writeFirstColWidth(clamped, storage)
-        return clamped
-      })
-    },
-    [storage]
-  )
-  return [width, setWidth] as const
-}
-
-/** 可移动列宽：按列 id 存取；清空后 removeItem，与首列存储互不干扰。 */
-function useDataColWidths(storage: ColStorage) {
-  const [widths, setWidthsState] = useState<Record<string, number>>(() =>
-    readDataColWidths(storage)
-  )
-  const setWidth = useCallback(
-    (key: string, next: number | null) => {
-      setWidthsState((prev) => {
-        const out = { ...prev }
-        if (next == null) delete out[key]
-        else out[key] = clampDataColWidth(next)
-        writeDataColWidths(out, storage)
-        return out
-      })
-    },
-    [storage]
-  )
-  const resetWidths = useCallback(() => {
-    writeDataColWidths({}, storage)
-    setWidthsState({})
-  }, [storage])
-  return [widths, setWidth, resetWidths] as const
-}
-
-function useColOrder(storage: ColStorage) {
-  const [order, setOrderState] = useState(() => readColOrder(storage))
-  const setOrder = (next: string[]) => {
-    writeColOrder(next, storage)
-    setOrderState(next)
-  }
-  return [order, setOrder] as const
-}
-
-function useHiddenCols(storage: ColStorage) {
-  const [hidden, setHiddenState] = useState(() => readHiddenCols(storage))
-  const setHidden = (next: string[]) => {
-    writeHiddenCols(next, storage)
-    setHiddenState(next)
-  }
-  return [hidden, setHidden] as const
-}
+// ---------- 表格 ----------
 
 /** 所有可移动列表头共用把手，调宽手势不冒泡为换序拖动。 */
 function ColResizer({
@@ -2025,1247 +977,494 @@ function ColResizer({
   )
 }
 
-type VmTableRowProps = {
+/** 把手所在表头格现在的宽度，拖动和键盘调宽都从它算起。 */
+function headerWidth(handle: Element): number {
+  return (
+    handle.closest('[role="columnheader"]')?.getBoundingClientRect().width || 0
+  )
+}
+
+type RowProps = {
   r: RowData
-  accounts?: UsageAccountRow[]
   now: number
+  order: readonly string[]
+  showSlotCode: boolean
   open: boolean
   selected: boolean
-  selectable: boolean
-  onToggleSelect?: (id: string, shiftKey: boolean) => void
-  isOps: boolean
-  isMobile: boolean
-  customWidth: boolean
-  accountCol: boolean
-  showSlotCode: boolean
-  theme: VmPageTheme
-  stickyLeft: string
-  detailLeft: string
-  firstLeft: string
-  visibleCols: readonly Col[]
-  colCtx: ColCtx
-  onRowClick: (e: MouseEvent<HTMLElement>, vm: Vm) => void
-  onRowKeyDown: (e: KeyboardEvent<HTMLElement>, vm: Vm) => void
-  onRunRowAction: (e: { shiftKey?: boolean }, vm: Vm) => void
-  onToggleExpand: (id: string) => void
-  onOpenDetail?: (vm: Vm) => void
-  virtualIndex?: number
-  measureElement?: (el: HTMLDivElement | null) => void
+  onOpen: OpenSlot
+  /** 传了就是批量勾选状态，点整行也是勾选。 */
+  onToggle?: VmBatchSelection['onToggle']
+  /** 在整页里第几行，从 1 起；表头是第 1 行。 */
+  index: number
 }
 
 const VmTableRow = memo(function VmTableRow({
   r,
-  accounts,
   now,
+  order,
+  showSlotCode,
   open,
   selected,
-  selectable,
-  onToggleSelect,
-  isOps,
-  isMobile,
-  customWidth,
-  accountCol,
-  showSlotCode,
-  theme,
-  stickyLeft,
-  detailLeft,
-  firstLeft,
-  visibleCols,
-  colCtx,
-  onRowClick,
-  onRowKeyDown,
-  onRunRowAction,
-  onToggleExpand,
-  onOpenDetail,
-  virtualIndex,
-  measureElement,
-}: VmTableRowProps) {
-  const vm = r.vm
-  const dim = vmManuallyOff(vm)
-  const detailId = `vm-row-detail-${vm.id}`
-  const max = claudeTier(vm).key === 'max'
-  const edgeShadow = cn(
-    max && 'shadow-[inset_2px_0_0_var(--tier-max-border)]',
-    vm.gemini && 'shadow-[inset_2px_0_0_var(--tier-gemini-border)]'
-  )
+  onOpen,
+  onToggle,
+  index,
+}: RowProps) {
+  const { vm } = r
+  const actions = useVmActions()
+  const perms = useVmPerms(actions.perms)
+  const readOnly = actions.readOnly !== false
+  const recoverable = allowedAction(vm, perms, readOnly).kind === 'recover'
   return (
     <div
-      ref={measureElement}
-      data-index={virtualIndex}
-      role='rowgroup'
-      className='col-span-full grid grid-cols-subgrid'
+      role='row'
+      aria-rowindex={index}
+      aria-selected={onToggle ? selected : undefined}
+      data-vm-row={vm.id}
+      data-open={open ? '' : undefined}
+      data-selected={selected ? '' : undefined}
+      onClick={(e) => {
+        const target = e.target as Element
+        // 菜单和弹窗挂在 body 上，但 React 事件仍会冒泡到这一行。
+        if (!e.currentTarget.contains(target)) return
+        if (target.closest(ROW_INTERACTIVE)) return
+        if (String(globalThis.getSelection?.() ?? '')) return
+        if (onToggle) onToggle(vm.id, e.shiftKey)
+        else onOpen(vm)
+      }}
     >
-      <div
-        data-vm-row
-        role='row'
-        aria-expanded={open}
-        aria-selected={selectable ? selected : undefined}
-        onClick={(e) => onRowClick(e, vm)}
-        onKeyDown={(e) => onRowKeyDown(e, vm)}
-        className={cn(
-          'group relative col-span-full grid cursor-pointer grid-cols-subgrid border-b border-[color:var(--hairline)] bg-[var(--row-bg)] [--row-bg:var(--card)] pointer-coarse:h-12',
-          isOps ? 'h-[32px]' : 'h-[38px]',
-          isOps
-            ? 'hover:[--row-bg:var(--ops-row-hover)]'
-            : 'hover:[--row-bg:color-mix(in_oklab,var(--muted)_55%,var(--card))]',
-          open &&
-            (isOps
-              ? '[--row-bg:var(--ops-row-open)]'
-              : '[--row-bg:color-mix(in_oklab,var(--muted)_75%,var(--card))]'),
-          selected &&
-            '[--row-bg:color-mix(in_oklab,var(--primary)_12%,var(--card))]'
-        )}
-      >
-        {selectable ? (
-          <div
-            role='cell'
-            className={cn(
-              stickyLeft,
-              'left-0 flex items-center justify-center',
-              edgeShadow
-            )}
-          >
-            <Checkbox
-              checked={selected}
-              aria-label={`选择 ${vm.name || vm.id}`}
-              onClick={(e) => {
-                e.stopPropagation()
-                onToggleSelect?.(vm.id, e.shiftKey)
-              }}
-            />
-          </div>
-        ) : null}
-        <div
-          role='cell'
-          className={cn(
-            stickyLeft,
-            detailLeft,
-            'flex items-center justify-center',
-            !selectable && edgeShadow
-          )}
-        >
-          {onOpenDetail && (
-            <Button
-              type='button'
-              size='icon'
-              variant='ghost'
-              className='size-6 text-muted-foreground hover:text-foreground pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11'
-              title='打开详情页（Shift+Enter）'
-              aria-label={`打开 ${vm.id} 详情页`}
-              onClick={() => onOpenDetail(vm)}
-            >
-              <ExternalLink className='size-3.5' />
-            </Button>
-          )}
-        </div>
-        <div
-          role='cell'
-          className={cn(
-            stickyLeft,
-            firstLeft,
-            'flex min-w-0 items-center overflow-hidden border-r border-[color:var(--hairline)] whitespace-nowrap',
-            isMobile ? 'gap-1 px-1.5' : 'gap-1.5 px-2',
-            // 手动关闭时淡出首列，但平板放在首列的模型降级徽章保持原色（与调度列一致）。
-            dim && '[&>*:not([data-degradation-in])]:opacity-50'
-          )}
-        >
-          <ProdCell
-            vm={vm}
-            now={now}
-            customWidth={customWidth}
-            mobile={isMobile}
-            split={accountCol}
-            showSlotCode={showSlotCode}
-            theme={theme}
-            expanded={open}
-            detailId={detailId}
-            selectable={selectable}
-            onPrimaryAction={(e) => onRunRowAction(e, vm)}
-            onPrimaryShiftEnter={onOpenDetail && (() => onOpenDetail(vm))}
+      {onToggle ? (
+        <div role='cell' className='pick'>
+          <Checkbox
+            checked={selected}
+            aria-label={`选择 ${slotDisplayTitle(vm)}`}
+            onClick={(e) => onToggle(vm.id, e.shiftKey)}
           />
         </div>
-        {visibleCols.map((c) => (
-          <div
-            key={c.id}
-            role='cell'
-            data-col-id={c.id}
-            data-account-cell={c.id === 'account' || undefined}
-            data-exit-cell={c.id === 'exit' || undefined}
-            className={cn(
-              'flex min-w-0 items-center gap-[7px] overflow-hidden px-2 whitespace-nowrap',
-              c.num && NUM,
-              c.dim && 'text-muted-foreground',
-              // 调度列保持可读，其余在关闭时淡出。
-              dim && c.id !== 'sched' && 'opacity-50'
-            )}
-          >
-            {c.cell(r, now, colCtx)}
-          </div>
-        ))}
+      ) : null}
+      <div role='cell' className='id'>
+        <IdentityCell
+          vm={vm}
+          showSlotCode={showSlotCode}
+          readOnly={readOnly}
+          onOpen={onOpen}
+        />
+      </div>
+      {order.map((id) => (
         <div
+          key={id}
           role='cell'
-          className='flex items-center justify-end gap-px pr-1 pointer-coarse:gap-1 pointer-coarse:pr-2'
+          data-col-id={id}
+          className={COLS[id].num ? 'num' : undefined}
         >
+          {COLS[id].cell(r, now)}
+        </div>
+      ))}
+      <div role='cell' className='ops'>
+        {recoverable ? (
           <Button
             type='button'
             size='icon'
             variant='ghost'
-            className='size-6 text-muted-foreground pointer-coarse:size-11 pointer-coarse:after:right-0 pointer-coarse:after:left-auto pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:translate-x-0'
-            aria-expanded={open}
-            aria-controls={detailId}
-            aria-label={`${open ? '收起' : '展开'} ${vm.id} 明细`}
-            title='展开明细（Enter）'
-            onClick={() => onToggleExpand(vm.id)}
+            className='size-7 text-[color:var(--status-warn)]'
+            aria-label={`解除受限 ${vm.id}`}
+            title='解除受限'
+            loading={actions.recoveringId === vm.id}
+            onClick={(e) => actions.recover(vm, e.currentTarget)}
           >
-            <ChevronDown
-              className={cn(
-                'size-3.5 transition-transform duration-150 motion-reduce:transition-none',
-                open && 'rotate-180'
-              )}
-            />
+            <RotateCcw />
           </Button>
-          <span className={SEC}>
-            <VmActionMenu
-              vm={vm}
-              className='pointer-coarse:after:left-0 pointer-coarse:after:translate-x-0'
-            />
-          </span>
-        </div>
+        ) : null}
+        <VmActionMenu vm={vm} />
       </div>
-      {open ? (
-        <div
-          role='row'
-          className={cn(
-            'col-span-full',
-            isOps ? 'bg-[color:var(--ops-drawer-bg)]' : 'bg-muted/40'
-          )}
-        >
-          <div
-            role='cell'
-            className='sticky left-0 max-w-[calc(100vw-2rem)] md:static md:max-w-none'
-          >
-            <VmRowDetail
-              id={detailId}
-              vm={vm}
-              accounts={accounts}
-              now={now}
-              theme={theme}
-              onOpenDetail={onOpenDetail && (() => onOpenDetail(vm))}
-            />
-          </div>
-        </div>
-      ) : null}
     </div>
   )
 })
 
-/** 表格每页行数；不足一页时不出现翻页条，和旧版一样。 */
-export const VM_TABLE_PAGE_SIZE = 50
-
+/** 详细运维的表格。排序和列布局由页面持有，工具栏上才能一起显示和清除。 */
 export function VmTable({
   vms,
-  colScope = 'all',
+  scope = 'all',
+  columns,
+  sort,
+  onSortChange,
   page = 1,
   onPageChange,
   onPageIds,
-  initialSort,
-  onSortChange,
-  accounts,
-  zoom = 100,
   showSlotCode = true,
-  theme = 'default',
-  hideSummary = false,
+  openId = null,
   selection,
+  onOpen,
+  initialScroll = 0,
 }: {
   vms: Vm[]
-  /** 列宽、顺序、显隐按范围各记一份；换范围时由调用方用 `key` 重建。 */
-  colScope?: string
+  /** 当前平台，决定平台专属列的表头。 */
+  scope?: string
+  columns: TableColumns
+  /** 排序列，靠前的优先；不认识的列忽略。 */
+  sort: readonly VmTableSort[]
+  onSortChange: (sort: VmTableSort[]) => void
   page?: number
-  /** 不传则不分页。 */
-  onPageChange?: (page: number) => void
-  /** 本页实际行序（含表头排序），供批量勾选使用。 */
+  onPageChange: (page: number) => void
+  /** 本页实际行序，供批量勾选和抽屉翻页使用。 */
   onPageIds?: (ids: string[]) => void
-  initialSort?: { key: string; dir: 1 | -1 }
-  onSortChange?: (sort: { key: SortKey; dir: 1 | -1 } | undefined) => void
-  accounts?: UsageAccountRow[]
-  /** 列表放大，100–200。100 为原尺寸。 */
-  zoom?: number
   showSlotCode?: boolean
-  theme?: VmPageTheme
-  /** 主题 2 页面顶层已展示 6-KPI 汇总条时隐藏表内重复汇总。 */
-  hideSummary?: boolean
+  /** 抽屉里正开着的那台。 */
+  openId?: string | null
   selection?: VmBatchSelection
+  onOpen: OpenSlot
+  /** 回到本页时先滚到这里；列表数据没到齐之前传 0。 */
+  initialScroll?: number
 }) {
-  const isOps = theme === 'ops'
-  const isMobile = useIsMobile()
-  const actions = useVmActions()
   const now = useNow()
-  const [sort, setSort] = useState(() =>
-    initialSort &&
-    Object.prototype.hasOwnProperty.call(SORT_VALUE, initialSort.key)
-      ? { key: initialSort.key as SortKey, dir: initialSort.dir }
-      : undefined
+  const { order, hidden, firstWidth, widths, setOrder, setFirstWidth } = columns
+  const readOnly = useVmActions().readOnly !== false
+  const shown = useMemo(
+    () =>
+      order.filter((id) => !hidden.includes(id) && colAllowed(id, readOnly)),
+    [order, hidden, readOnly]
   )
-  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set())
-  const [grouped, setGrouped] = useBoolFlag('kin.vm.list-group', false)
-  const [pinSec, setPinSec] = useBoolFlag('kin.vm.list-pin-sec', false)
-  const colStorage = useMemo(() => scopedColStorage(colScope), [colScope])
-  const [firstColWidth, setFirstColWidth] = useFirstColWidth(colStorage)
-  const [dataColWidths, setDataColWidth, resetDataColWidths] =
-    useDataColWidths(colStorage)
-  const [colOrder, setColOrder] = useColOrder(colStorage)
-  const [hiddenCols, setHiddenCols] = useHiddenCols(colStorage)
-  const [draggingCol, setDraggingCol] = useState<string | null>(null)
-  const [colDrop, setColDrop] = useState<{
+  const [dragging, setDragging] = useState<string | null>(null)
+  const [drop, setDrop] = useState<{
     id: string
     side: 'before' | 'after'
   } | null>(null)
   const [resizing, setResizing] = useState(false)
-  const firstColHeaderRef = useRef<HTMLDivElement | null>(null)
-  const dragCleanupRef = useRef<(() => void) | null>(null)
-  const [collapsed, setCollapsed] = useState<ReadonlySet<VmZone>>(
-    () => new Set<VmZone>(['unavailable'])
-  )
+  const stopResize = useRef<(() => void) | null>(null)
+  useEffect(() => () => stopResize.current?.(), [])
 
-  useEffect(() => {
-    return () => {
-      dragCleanupRef.current?.()
-      dragCleanupRef.current = null
-    }
-  }, [])
-
-  const toggleGroup = (k: VmZone) =>
-    setCollapsed((prev) => {
-      const next = new Set(prev)
-      if (next.has(k)) next.delete(k)
-      else next.add(k)
-      return next
-    })
-
-  const pureGemini = vms.length > 0 && vms.every((vm) => Boolean(vm.gemini))
-
-  const rows = useMemo(() => {
-    const list = vms.map((vm) => rowData(vm, accounts, now))
-    if (!sort) return list
-    const f =
-      sort.key === 'fable' && pureGemini
-        ? (r: RowData) =>
-            r.vm.gemini?.models_discovered
-              ? geminiModelAvailability(r.vm.gemini).availableCount
-              : null
-        : SORT_VALUE[sort.key]
-    // 维持二态强序：可用在前、受限自动沉底，不可用在后；无数据排在同子组末尾。
-    return list
-      .map((r, i) => ({ r, i, v: f(r) }))
-      .sort((a, b) => {
-        const ua = availabilityStateOf(a.r.vm) === 'unavailable'
-        const ub = availabilityStateOf(b.r.vm) === 'unavailable'
-        if (ua !== ub) return ua ? 1 : -1
-        if (!ua) {
-          const ra = isRestrictedSchedule(a.r.vm)
-          const rb = isRestrictedSchedule(b.r.vm)
-          if (ra !== rb) return ra ? 1 : -1
-        } else {
-          const da = vmCredDead(a.r.vm)
-          const db = vmCredDead(b.r.vm)
-          if (da !== db) return da ? 1 : -1
-        }
-        if (a.v == null || b.v == null)
-          return a.v == null && b.v == null ? a.i - b.i : a.v == null ? 1 : -1
-        return sort.dir * (a.v - b.v) || a.i - b.i
-      })
-      .map((x) => x.r)
-  }, [vms, accounts, sort, pureGemini, now])
-
-  const total = useMemo(() => aggregate(rows, accounts), [rows, accounts])
-  const colCtx = useMemo<ColCtx>(
-    () => ({
-      pureGemini: total.gemini > 0 && total.gemini === total.n,
-      theme,
-    }),
-    [total.gemini, total.n, theme]
-  )
-  const allSections = useMemo(
+  const rows = useMemo(
     () =>
-      grouped
-        ? ZONES.map(({ key: k }) => {
-            const list = rows.filter((r) => zoneOf(r.vm) === k)
-            return {
-              key: k,
-              rows: list,
-              agg: aggregate(list, accounts),
-              head: true,
-            }
-          }).filter((g) => g.rows.length)
-        : [{ key: 'all' as const, rows, agg: total, head: false }],
-    [grouped, rows, accounts, total]
+      sortRows(
+        vms.map((vm) => rowData(vm, now)),
+        sort
+      ),
+    [vms, sort, now]
   )
-  const pages = onPageChange
-    ? Math.max(1, Math.ceil(rows.length / VM_TABLE_PAGE_SIZE))
-    : 1
-  const currentPage = Math.min(page, pages)
-  // 先分组排序再切页：组头的台数和汇总仍按整组算，只有行按页显示。
-  const sections = useMemo(() => {
-    if (pages === 1) return allSections.map((g) => ({ ...g, pageRows: g.rows }))
-    const start = (currentPage - 1) * VM_TABLE_PAGE_SIZE
-    const onPage = new Set(
-      allSections
-        .flatMap((g) => g.rows)
-        .slice(start, start + VM_TABLE_PAGE_SIZE)
-    )
-    return allSections
-      .map((g) => ({ ...g, pageRows: g.rows.filter((r) => onPage.has(r)) }))
-      .filter((g) => g.pageRows.length)
-  }, [allSections, pages, currentPage])
-  const pageKey = sections
-    .flatMap((g) => g.pageRows.map((r) => r.vm.id))
-    .join('\n')
+  const pages = Math.max(1, Math.ceil(rows.length / VM_TABLE_PAGE_SIZE))
+  const current = Math.min(page, pages)
+  const start = (current - 1) * VM_TABLE_PAGE_SIZE
+  const pageRows = useMemo(
+    () => rows.slice(start, start + VM_TABLE_PAGE_SIZE),
+    [rows, start]
+  )
+  const pageIds = pageRows.map((r) => r.vm.id)
+  const pageKey = pageIds.join('\n')
   useEffect(() => {
     onPageIds?.(pageKey ? pageKey.split('\n') : [])
   }, [onPageIds, pageKey])
 
-  const onSort = (key: SortKey) => {
-    const first = ASC_FIRST.has(key) ? 1 : -1
-    const next: typeof sort =
-      sort?.key !== key
-        ? { key, dir: first }
-        : sort.dir === first
-          ? { key, dir: first === 1 ? -1 : 1 }
-          : undefined
-    setSort(next)
-    onSortChange?.(next)
-  }
+  const scroller = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (initialScroll > 0 && scroller.current)
+      scroller.current.scrollTop = initialScroll
+  }, [initialScroll])
+  const virtual = pageRows.length > LIST_VIRTUALIZE_THRESHOLD
+  const virtualizer = useVirtualizer<HTMLDivElement, HTMLElement>({
+    enabled: virtual,
+    count: virtual ? pageRows.length : 0,
+    getScrollElement: () => scroller.current,
+    estimateSize: () => ROW_HEIGHT,
+    getItemKey: (index) => pageRows[index]?.vm.id ?? index,
+    overscan: 8,
+    initialRect: DEFAULT_VIRTUAL_WINDOW_RECT,
+    initialOffset: initialScroll,
+  })
+  const items = virtual ? virtualizer.getVirtualItems() : null
+  const from = items ? (items[0]?.index ?? 0) : 0
+  const to = items
+    ? (items[items.length - 1]?.index ?? -1) + 1
+    : pageRows.length
 
-  const measureFirstCol = () => {
-    const raw = firstColHeaderRef.current?.getBoundingClientRect().width
-    if (raw && Number.isFinite(raw) && raw > 0) {
-      return raw / (zoom / 100)
-    }
-    return firstColWidth ?? FIRST_COL_DEFAULT_MIN
-  }
-
-  const startColDrag = (
+  const startResize = (
     e: ReactPointerEvent<HTMLDivElement>,
-    startWidth: number,
-    applyWidth: (next: number) => void
+    apply: (width: number) => void
   ) => {
     e.preventDefault()
     e.stopPropagation()
-    dragCleanupRef.current?.()
+    stopResize.current?.()
     const startX = e.clientX
-    const scale = zoom / 100 || 1
+    const width = headerWidth(e.currentTarget)
     setResizing(true)
     e.currentTarget.setPointerCapture?.(e.pointerId)
-    const onMove = (ev: PointerEvent) =>
-      applyWidth(startWidth + (ev.clientX - startX) / scale)
+    const onMove = (ev: PointerEvent) => apply(width + ev.clientX - startX)
     const finish = () => {
       setResizing(false)
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', finish)
       window.removeEventListener('pointercancel', finish)
-      dragCleanupRef.current = null
+      stopResize.current = null
     }
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', finish)
     window.addEventListener('pointercancel', finish)
-    dragCleanupRef.current = finish
+    stopResize.current = finish
   }
 
-  const onResizePointerDown = (e: ReactPointerEvent<HTMLDivElement>) =>
-    startColDrag(e, measureFirstCol(), (w) =>
-      setFirstColWidth(clampFirstColWidth(w))
+  /** ↑ / ↓ 在各行的打开按钮之间移动。 */
+  const onKeyDown = (e: KeyboardEvent<HTMLElement>) => {
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
+    const target = e.target as HTMLElement
+    if (!target.hasAttribute('data-vm-open')) return
+    const list = Array.from(
+      e.currentTarget.querySelectorAll<HTMLElement>('[data-vm-open]')
     )
-
-  const onResizeKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    const result = nextFirstColWidthForKey(
-      e.key,
-      firstColWidth,
-      measureFirstCol()
-    )
-    if (!result.handled) return
+    const next = list[list.indexOf(target) + (e.key === 'ArrowDown' ? 1 : -1)]
+    if (!next) return
     e.preventDefault()
-    e.stopPropagation()
-    setFirstColWidth(result.next)
+    next.focus()
   }
 
-  /** 可移动列的拖拽/键盘调宽：与首列共用一套 dragCleanup 生命周期。 */
-  const onDataColResizePointerDown = (
-    key: string,
-    e: ReactPointerEvent<HTMLDivElement>
-  ) => {
-    const headerCell = (e.currentTarget as HTMLElement).closest(
-      '[role="columnheader"]'
-    ) as HTMLElement | null
-    const rawWidth = headerCell?.getBoundingClientRect().width ?? 0
-    const startWidth =
-      dataColWidths[key] ??
-      (rawWidth > 0 ? rawWidth / (zoom / 100) : DATA_COL_MIN_WIDTH)
-    startColDrag(e, startWidth, (w) =>
-      setDataColWidth(key, clampDataColWidth(w))
-    )
-  }
-
-  const onDataColResizeKeyDown = (
-    key: string,
-    e: KeyboardEvent<HTMLDivElement>
-  ) => {
-    const headerCell = (e.currentTarget as HTMLElement).closest(
-      '[role="columnheader"]'
-    ) as HTMLElement | null
-    const rawWidth = headerCell?.getBoundingClientRect().width ?? 0
-    const result = nextDataColWidthForKey(
-      e.key,
-      dataColWidths[key] ?? null,
-      rawWidth > 0 ? rawWidth / (zoom / 100) : DATA_COL_MIN_WIDTH
-    )
-    if (!result.handled) return
-    e.preventDefault()
-    e.stopPropagation()
-    setDataColWidth(key, result.next)
-  }
-
-  const expandedRef = useRef(expanded)
-  expandedRef.current = expanded
-  const onToggleSelect = selection?.onToggle
-  const openDetail = isReadOnlyActions(actions) ? undefined : actions.openDetail
-  const setOpen = useCallback(
-    (id: string, open: boolean) =>
-      setExpanded((prev) => {
-        if (prev.has(id) === open) return prev
-        const next = new Set(prev)
-        if (open) next.add(id)
-        else next.delete(id)
-        return next
-      }),
-    []
-  )
-  const toggle = useCallback(
-    (id: string) =>
-      setExpanded((prev) => {
-        const next = new Set(prev)
-        if (next.has(id)) next.delete(id)
-        else next.add(id)
-        return next
-      }),
-    []
-  )
-  const runRowAction = useCallback(
-    (e: { shiftKey?: boolean }, vm: Vm) => {
-      if (String(globalThis.getSelection?.() ?? '')) return
-      if (onToggleSelect) {
-        onToggleSelect(vm.id, Boolean(e.shiftKey))
-        return
-      }
-      toggle(vm.id)
-    },
-    [onToggleSelect, toggle]
-  )
-  const onRowClick = useCallback(
-    (e: MouseEvent<HTMLElement>, vm: Vm) => {
-      if ((e.target as HTMLElement).closest(ROW_INTERACTIVE)) return
-      runRowAction(e, vm)
-    },
-    [runRowAction]
-  )
-  const onRowKeyDown = useCallback(
-    (e: KeyboardEvent<HTMLElement>, vm: Vm) => {
-      const target = e.target as HTMLElement
-      if (
-        target.closest(
-          '[role="menu"],[role="dialog"],[role="alertdialog"],[role="listbox"]'
-        )
-      ) {
-        return
-      }
-      if (e.key === 'Escape' && expandedRef.current.has(vm.id)) {
-        e.preventDefault()
-        setOpen(vm.id, false)
-        e.currentTarget
-          .querySelector<HTMLElement>('[data-vm-row-trigger]')
-          ?.focus()
-        return
-      }
-      if (
-        (e.key === 'ArrowDown' || e.key === 'ArrowUp') &&
-        target.hasAttribute('data-vm-row-trigger')
-      ) {
-        const list = [
-          ...(e.currentTarget
-            .closest('[role="table"]')
-            ?.querySelectorAll<HTMLElement>('[data-vm-row-trigger]') ?? []),
-        ]
-        const idx = list.indexOf(target)
-        const next =
-          idx >= 0 ? list[idx + (e.key === 'ArrowDown' ? 1 : -1)] : undefined
-        if (next) {
-          e.preventDefault()
-          next.focus()
-        }
-      }
-    },
-    [setOpen]
-  )
-
-  const [coarse, setCoarse] = useState(false)
-  useEffect(() => {
-    const mq = window.matchMedia?.('(pointer: coarse)')
-    if (!mq) return
-    const sync = () => setCoarse(mq.matches)
-    sync()
-    mq.addEventListener?.('change', sync)
-    return () => mq.removeEventListener?.('change', sync)
-  }, [])
-
-  const detailLeft = selection
-    ? 'left-[34px] pointer-coarse:left-[44px]'
-    : 'left-0'
-  const firstLeft = selection
-    ? 'left-[68px] pointer-coarse:left-[88px]'
-    : 'left-[34px] pointer-coarse:left-[44px]'
-  const stickyLeft = 'sticky z-[2] bg-[var(--row-bg)]'
-  // 账号、出口单独成列只在「次要信息常显」时；不常显时不占槽位格宽度。
-  const accountCol = pinSec
-  const settingCols = useMemo(
-    () =>
-      visibleColOrder(colOrder, accountCol).map((id) =>
-        COLS.find((c) => c.id === id)!
-      ),
-    [colOrder, accountCol]
-  )
-  const shownOrder = useMemo(
-    () => colOrder.filter((id) => !hiddenCols.includes(id)),
-    [colOrder, hiddenCols]
-  )
-  const visibleCols = useMemo(
-    () => settingCols.filter((c) => !hiddenCols.includes(c.id)),
-    [settingCols, hiddenCols]
-  )
-  const flatItems = useMemo(() => {
-    const out: Array<
-      | {
-          kind: 'group'
-          key: string
-          sec: (typeof sections)[number]
-          isCol: boolean
-        }
-      | { kind: 'row'; key: string; row: RowData }
-    > = []
-    for (const sec of sections) {
-      const isCol = sec.head && collapsed.has(sec.key as VmZone)
-      if (sec.head) {
-        out.push({ kind: 'group', key: `group-${sec.key}`, sec, isCol })
-      }
-      if (!isCol) {
-        for (const r of sec.pageRows) {
-          out.push({ kind: 'row', key: r.vm.id, row: r })
-        }
-      }
-    }
-    return out
-  }, [sections, collapsed])
-  const tableRef = useRef<HTMLDivElement | null>(null)
-  const shouldVirtualize = flatItems.length > LIST_VIRTUALIZE_THRESHOLD
-  const scrollMargin = useElementScrollMargin(tableRef, shouldVirtualize)
-  const rowBaseHeight = coarse ? 48 : isOps ? 32 : 38
-  const zoomScale = zoom / 100 || 1
-  const rowVirtualizer = useWindowVirtualizer({
-    enabled: shouldVirtualize,
-    count: shouldVirtualize ? flatItems.length : 0,
-    estimateSize: (index) => {
-      const item = flatItems[index]
-      if (!item) return rowBaseHeight * zoomScale
-      if (item.kind === 'group') return 33 * zoomScale
-      return (expanded.has(item.row.vm.id) ? 340 : rowBaseHeight) * zoomScale
-    },
-    measureElement: (el) => {
-      const rectHeight = el.getBoundingClientRect().height
-      if (rectHeight > 0) return Math.round(rectHeight)
-      return Math.round((el as HTMLElement).offsetHeight * zoomScale)
-    },
-    getItemKey: (index) => flatItems[index]?.key ?? index,
-    overscan: 8,
-    scrollMargin,
-    initialRect: DEFAULT_VIRTUAL_WINDOW_RECT,
-  })
-  const rowVirtualizerRef = useRef(rowVirtualizer)
-  rowVirtualizerRef.current = rowVirtualizer
-  useEffect(() => {
-    if (shouldVirtualize) {
-      rowVirtualizerRef.current.measure()
-    }
-  }, [shouldVirtualize, zoomScale])
-  const virtualItems = shouldVirtualize ? rowVirtualizer.getVirtualItems() : []
-  const topPad =
-    shouldVirtualize && virtualItems.length > 0
-      ? Math.max(0, virtualItems[0].start - scrollMargin)
-      : 0
-  const bottomPad =
-    shouldVirtualize && virtualItems.length > 0
-      ? Math.max(
-          0,
-          rowVirtualizer.getTotalSize() -
-            (virtualItems[virtualItems.length - 1].end - scrollMargin)
-        )
-      : 0
-  // spacer 位于带 CSS `zoom: zoomScale` 的表格容器内，按 `zoomScale` 反除避免二次缩放。
-  const topSpacerHeight = topPad / zoomScale
-  const bottomSpacerHeight = bottomPad / zoomScale
-  const gridTemplate = buildVmTableGridTemplate(
-    Boolean(selection),
-    firstColWidth,
-    dataColWidths,
-    accountCol,
-    shownOrder,
-    isMobile,
-    coarse
-  )
-  const tableMinWidth = buildVmTableMinWidth(
-    Boolean(selection),
-    firstColWidth,
-    dataColWidths,
-    accountCol,
-    shownOrder,
-    isMobile
-  )
-  const allRowIds = sections.flatMap((g) => g.pageRows.map((r) => r.vm.id))
-  const selectedRowCount = selection
-    ? allRowIds.filter((id) => selection.selectedIds.has(id)).length
+  const picked = selection
+    ? pageIds.filter((id) => selection.selectedIds.has(id)).length
     : 0
-  const allSelected =
-    allRowIds.length > 0 && selectedRowCount === allRowIds.length
-  const someSelected = selectedRowCount > 0 && !allSelected
-  const customWidth = !isMobile && firstColWidth != null
+  const allPicked = pageIds.length > 0 && picked === pageIds.length
+
+  /** 表头里可以排序的文字。 */
+  const sortLabel = (key: string, label: string) => {
+    if (!isSortKey(key)) return label
+    const at = sort.findIndex((s) => s.key === key)
+    const active = sort[at]
+    const Icon = active?.dir === 1 ? ArrowUp : ArrowDown
+    return (
+      <button
+        type='button'
+        title='点击排序；按住 Shift 点击可叠加多列'
+        onClick={(e) => {
+          if (!dragging) onSortChange(nextColSort(sort, key, e.shiftKey))
+        }}
+      >
+        {label}
+        {active ? <Icon className='size-3' aria-hidden /> : null}
+        {active && sort.length > 1 ? (
+          <small>
+            <span className='sr-only'>排序优先级</span>
+            {at + 1}
+          </small>
+        ) : null}
+      </button>
+    )
+  }
+  // 读屏一次只认一列，报优先级最高的那列。
+  const ariaSort = (key: string) =>
+    sort[0]?.key === key
+      ? sort[0].dir > 0
+        ? 'ascending'
+        : 'descending'
+      : undefined
 
   return (
-    <div className='space-y-2'>
-      {hideSummary ? null : (
-        <SummaryBar a={total} showSlotCode={showSlotCode} ops={isOps} />
-      )}
-      <div className='flex flex-wrap items-center justify-end gap-1.5'>
-        {customWidth ? (
-          <Button
-            type='button'
-            size='sm'
-            variant='outline'
-            className='h-7 gap-1 px-2 text-xs'
-            title={`当前首列宽 ${firstColWidth}px，点击恢复完整显示`}
-            onClick={() => setFirstColWidth(null)}
-          >
-            <RotateCcw className='size-3.5' />
-            还原首列宽度
-          </Button>
-        ) : null}
-        {!isDefaultColOrder(colOrder) ||
-        hiddenCols.length > 0 ||
-        Object.keys(dataColWidths).length > 0 ? (
-          <Button
-            type='button'
-            size='sm'
-            variant='outline'
-            className='h-7 gap-1 px-2 text-xs'
-            onClick={() => {
-              setColOrder([...DEFAULT_COL_ORDER])
-              setHiddenCols([])
-              resetDataColWidths()
-            }}
-          >
-            <RotateCcw className='size-3.5' />
-            还原列布局
-          </Button>
-        ) : null}
-        <VmColumnSettings
-          columns={settingCols}
-          order={colOrder}
-          hidden={hiddenCols}
-          onOrderChange={setColOrder}
-          onHiddenChange={setHiddenCols}
-        />
-        <ToggleBtn
-          on={grouped}
-          icon={Layers}
-          onClick={() => setGrouped(!grouped)}
-        >
-          按状态分组
-        </ToggleBtn>
-        <ToggleBtn on={pinSec} icon={Eye} onClick={() => setPinSec(!pinSec)}>
-          次要信息常显
-        </ToggleBtn>
-        {isOps ? (
-          <>
-            <Button
-              type='button'
-              size='sm'
-              variant='outline'
-              className='h-7 gap-1 px-2 text-xs'
-              disabled={rows.length === 0}
-              onClick={() => setExpanded(new Set(rows.map((r) => r.vm.id)))}
-            >
-              <ChevronsUpDown className='size-3.5' />
-              全部展开
-            </Button>
-            <Button
-              type='button'
-              size='sm'
-              variant='outline'
-              className='h-7 gap-1 px-2 text-xs'
-              disabled={expanded.size === 0}
-              onClick={() => setExpanded(new Set())}
-            >
-              <ChevronsDownUp className='size-3.5' />
-              全部收起
-            </Button>
-          </>
-        ) : null}
-      </div>
+    <>
       <div
-        ref={tableRef}
+        ref={scroller}
         data-vm-table
-        data-virtualized={shouldVirtualize ? 'true' : undefined}
-        data-vm-theme={theme}
-        data-pin={pinSec}
-        data-first-col-mode={
-          isMobile ? 'mobile' : customWidth ? 'custom' : 'auto'
-        }
-        className={cn(
-          'group/tbl overflow-x-auto overscroll-y-auto border bg-card text-[12.5px]',
-          isOps ? 'rounded-[6px] border-border' : 'rounded-lg border-border/60'
-        )}
+        data-virtualized={virtual ? 'true' : undefined}
+        className='ve-tw'
+        // 屏幕很矮时至少露出五行，再不够就让页面滚动。
+        style={{ '--ve-rows': Math.min(pageRows.length, 5) } as CSSProperties}
       >
         <div
-          className='grid'
           role='table'
-          aria-label='槽位列表'
+          aria-label='槽位明细表'
+          aria-rowcount={pageRows.length + 1}
+          data-picking={selection ? '' : undefined}
+          className='ve-dt'
           style={{
-            gridTemplateColumns: gridTemplate,
-            // 按内容定宽、不截断；放不下时整表横向滚动（槽位列固定在左边）。
-            width: 'max-content',
-            minWidth: `max(100%, ${tableMinWidth}px)`,
-            ...(zoom === 100 ? {} : { zoom: zoom / 100 }),
+            gridTemplateColumns: buildVmTableGridTemplate(
+              Boolean(selection),
+              firstWidth,
+              widths,
+              shown
+            ),
           }}
+          onKeyDown={onKeyDown}
         >
-          <div
-            role='row'
-            className={cn(
-              'sticky top-0 z-[6] col-span-full grid h-8 grid-cols-subgrid border-b text-[11.5px] text-muted-foreground',
-              isOps
-                ? 'bg-[color:var(--ops-head-bg)] [--row-bg:var(--ops-head-bg)]'
-                : 'bg-muted/40 [--row-bg:var(--card)]'
-            )}
-          >
+          <div role='row' aria-rowindex={1} className='hd'>
             {selection ? (
-              <div
-                role='columnheader'
-                className={cn(
-                  stickyLeft,
-                  'left-0 flex items-center justify-center'
-                )}
-              >
+              <div role='columnheader' className='pick'>
                 <Checkbox
                   aria-label={pages > 1 ? '全选本页槽位' : '全选当前列表槽位'}
-                  className='data-[state=indeterminate]:border-primary data-[state=indeterminate]:bg-primary/20 data-[state=indeterminate]:text-primary'
-                  checked={
-                    allSelected ? true : someSelected ? 'indeterminate' : false
-                  }
-                  disabled={allRowIds.length === 0}
+                  checked={allPicked ? true : picked ? 'indeterminate' : false}
+                  disabled={!pageIds.length}
                   onCheckedChange={() =>
-                    selection.onToggleMany?.(allRowIds, !allSelected)
+                    selection.onToggleMany?.(pageIds, !allPicked)
                   }
                 />
               </div>
             ) : null}
-            <div role='columnheader' className={cn(stickyLeft, detailLeft)}>
-              {openDetail && <span className='sr-only'>详情页</span>}
-            </div>
             <div
-              ref={firstColHeaderRef}
               role='columnheader'
-              className={cn(
-                stickyLeft,
-                firstLeft,
-                'flex items-center justify-between border-r border-[color:var(--hairline)]',
-                isMobile ? 'px-1.5' : 'pr-3 pl-2'
-              )}
+              aria-sort={ariaSort('name')}
+              className='id'
             >
-              <span className='truncate'>槽位</span>
-              {!isMobile ? (
-                <ColResizer
-                  id='first'
-                  width={firstColWidth ?? undefined}
-                  resizing={resizing}
-                  min={FIRST_COL_MIN_WIDTH}
-                  max={FIRST_COL_MAX_WIDTH}
-                  valueNow={firstColWidth ?? FIRST_COL_DEFAULT_MIN}
-                  label='拖拽调整首列宽度，双击或按 Home 键恢复完整显示'
-                  title='拖拽调整首列宽度；双击或按 Home 恢复完整显示'
-                  activeBar={customWidth}
-                  onPointerDown={onResizePointerDown}
-                  onReset={() => setFirstColWidth(null)}
-                  onKeyDown={onResizeKeyDown}
-                />
-              ) : null}
+              {sortLabel('name', '账号')}
+              <ColResizer
+                id='first'
+                width={firstWidth ?? undefined}
+                resizing={resizing}
+                min={FIRST_COL_MIN_WIDTH}
+                max={FIRST_COL_MAX_WIDTH}
+                valueNow={firstWidth ?? FIRST_COL_DEFAULT_MIN}
+                label='拖拽调整首列宽度，双击或按 Home 键恢复完整显示'
+                title='拖拽调整首列宽度；双击或按 Home 恢复完整显示'
+                onPointerDown={(e) => startResize(e, setFirstWidth)}
+                onReset={() => setFirstWidth(null)}
+                onKeyDown={(e) => {
+                  const { handled, next } = nextFirstColWidthForKey(
+                    e.key,
+                    firstWidth,
+                    headerWidth(e.currentTarget)
+                  )
+                  if (!handled) return
+                  e.preventDefault()
+                  e.stopPropagation()
+                  setFirstWidth(next)
+                }}
+              />
             </div>
-            {visibleCols.map((c) => {
-              const active = sort && c.sort === sort.key
-              const headerLabel =
-                c.id === 'sched' && total.gemini > 0
-                  ? colCtx.pureGemini
-                    ? 'Gemini 状态'
-                    : '调度 · 优先级 / Gemini 状态'
-                  : c.id === 'fable' && total.gemini > 0
-                    ? colCtx.pureGemini
-                      ? '模型'
-                      : 'Fable / 模型'
-                    : c.label
-              return (
-                <div
-                  key={c.id}
-                  role='columnheader'
-                  data-col-id={c.id}
-                  draggable
-                  tabIndex={0}
-                  aria-keyshortcuts='Alt+ArrowLeft Alt+ArrowRight'
-                  title='拖动调整列顺序；Alt+←/→ 移动'
-                  onDragStart={(e) => {
-                    if (
-                      (e.target as HTMLElement).closest('[data-col-resizer]')
-                    ) {
-                      e.preventDefault()
-                      return
-                    }
-                    e.dataTransfer.setData('text/plain', c.id)
-                    e.dataTransfer.effectAllowed = 'move'
-                    setDraggingCol(c.id)
-                  }}
-                  onDragOver={(e) => {
-                    if (!draggingCol || draggingCol === c.id) return
+            {shown.map((id, at) => (
+              <div
+                key={id}
+                role='columnheader'
+                data-col-id={id}
+                aria-sort={ariaSort(id)}
+                className={COLS[id].num ? 'num' : undefined}
+                draggable
+                tabIndex={0}
+                aria-keyshortcuts='Alt+ArrowLeft Alt+ArrowRight'
+                title='拖动调整列顺序；Alt+←/→ 移动'
+                onDragStart={(e) => {
+                  if ((e.target as HTMLElement).closest('[data-col-resizer]')) {
                     e.preventDefault()
-                    e.dataTransfer.dropEffect = 'move'
-                    const rect = e.currentTarget.getBoundingClientRect()
-                    setColDrop({
-                      id: c.id,
-                      side:
-                        e.clientX < rect.left + rect.width / 2
-                          ? 'before'
-                          : 'after',
-                    })
-                  }}
-                  onDrop={(e) => {
-                    e.preventDefault()
-                    const from = e.dataTransfer.getData('text/plain')
-                    if (draggingCol === from && colDrop?.id === c.id) {
-                      setColOrder(moveCol(colOrder, from, c.id, colDrop.side))
-                    }
-                    setDraggingCol(null)
-                    setColDrop(null)
-                  }}
-                  onDragEnd={() => {
-                    setDraggingCol(null)
-                    setColDrop(null)
-                  }}
-                  onKeyDown={(e) => {
-                    if (
-                      e.target !== e.currentTarget ||
-                      !e.altKey ||
-                      (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')
-                    )
-                      return
-                    e.preventDefault()
-                    const right = e.key === 'ArrowRight'
-                    const neighbor =
-                      visibleCols[visibleCols.indexOf(c) + (right ? 1 : -1)]
-                    if (neighbor)
-                      setColOrder(
-                        moveCol(
-                          colOrder,
-                          c.id,
-                          neighbor.id,
-                          right ? 'after' : 'before'
-                        )
-                      )
-                  }}
-                  aria-sort={
-                    active
-                      ? sort.dir > 0
-                        ? 'ascending'
-                        : 'descending'
-                      : undefined
+                    return
                   }
-                  className={cn(
-                    'relative flex min-w-0 items-center px-2 whitespace-nowrap',
-                    c.num && 'justify-end',
-                    active && 'font-semibold text-foreground'
-                  )}
-                >
-                  {c.sort ? (
-                    <button
-                      type='button'
-                      className='inline-flex items-center gap-0.5 rounded-sm hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring'
-                      title='点击排序'
-                      onClick={() => {
-                        if (!draggingCol) onSort(c.sort!)
-                      }}
-                    >
-                      {headerLabel}
-                      {active ? (
-                        sort.dir > 0 ? (
-                          <ArrowUp className='size-3' />
-                        ) : (
-                          <ArrowDown className='size-3' />
-                        )
-                      ) : null}
-                    </button>
-                  ) : (
-                    headerLabel
-                  )}
-                  <ColResizer
-                    id={c.id}
-                    width={dataColWidths[c.id]}
-                    resizing={resizing}
-                    onPointerDown={(e) => onDataColResizePointerDown(c.id, e)}
-                    onReset={() => setDataColWidth(c.id, null)}
-                    onKeyDown={(e) => onDataColResizeKeyDown(c.id, e)}
-                  />
-                  {colDrop?.id === c.id ? (
-                    <span
-                      aria-hidden
-                      className={cn(
-                        'pointer-events-none absolute inset-y-0 z-[4] w-[2px] bg-primary',
-                        colDrop.side === 'before' ? 'left-0' : 'right-0'
-                      )}
-                    />
-                  ) : null}
-                </div>
-              )
-            })}
-            <div role='columnheader'>
+                  e.dataTransfer.setData('text/plain', id)
+                  e.dataTransfer.effectAllowed = 'move'
+                  setDragging(id)
+                }}
+                onDragOver={(e) => {
+                  if (!dragging || dragging === id) return
+                  e.preventDefault()
+                  e.dataTransfer.dropEffect = 'move'
+                  const rect = e.currentTarget.getBoundingClientRect()
+                  setDrop({
+                    id,
+                    side:
+                      e.clientX < rect.left + rect.width / 2
+                        ? 'before'
+                        : 'after',
+                  })
+                }}
+                onDrop={(e) => {
+                  e.preventDefault()
+                  const source = e.dataTransfer.getData('text/plain')
+                  if (dragging === source && drop?.id === id) {
+                    setOrder(moveCol(order, source, id, drop.side))
+                  }
+                  setDragging(null)
+                  setDrop(null)
+                }}
+                onDragEnd={() => {
+                  setDragging(null)
+                  setDrop(null)
+                }}
+                onKeyDown={(e) => {
+                  if (
+                    e.target !== e.currentTarget ||
+                    !e.altKey ||
+                    (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')
+                  )
+                    return
+                  e.preventDefault()
+                  const right = e.key === 'ArrowRight'
+                  const neighbor = shown[at + (right ? 1 : -1)]
+                  if (neighbor)
+                    setOrder(
+                      moveCol(order, id, neighbor, right ? 'after' : 'before')
+                    )
+                }}
+              >
+                {sortLabel(id, colLabel(id, scope))}
+                <ColResizer
+                  id={id}
+                  width={widths[id]}
+                  resizing={resizing}
+                  onPointerDown={(e) =>
+                    startResize(e, (width) => columns.setWidth(id, width))
+                  }
+                  onReset={() => columns.setWidth(id, null)}
+                  onKeyDown={(e) => {
+                    const { handled, next } = nextDataColWidthForKey(
+                      e.key,
+                      widths[id] ?? null,
+                      headerWidth(e.currentTarget)
+                    )
+                    if (!handled) return
+                    e.preventDefault()
+                    e.stopPropagation()
+                    columns.setWidth(id, next)
+                  }}
+                />
+                {drop?.id === id ? (
+                  <span aria-hidden className='drop' data-side={drop.side} />
+                ) : null}
+              </div>
+            ))}
+            <div role='columnheader' className='ops'>
               <span className='sr-only'>操作</span>
             </div>
           </div>
-          {topSpacerHeight > 0 ? (
+          {from > 0 ? (
             <div
-              aria-hidden='true'
+              aria-hidden
               data-virtual-spacer='top'
-              className='col-span-full'
-              style={{ height: `${topSpacerHeight}px` }}
+              style={{ height: from * ROW_HEIGHT }}
             />
           ) : null}
-          {(shouldVirtualize
-            ? virtualItems.map((vItem) => ({
-                item: flatItems[vItem.index],
-                virtualIndex: vItem.index,
-              }))
-            : flatItems.map((item) => ({
-                item,
-                virtualIndex: undefined,
-              }))
-          ).map(({ item, virtualIndex }) => {
-            if (!item) return null
-            if (item.kind === 'group') {
-              const { sec, isCol } = item
-              const pct = aggPct(sec.agg)
-              return (
-                <div
-                  key={item.key}
-                  ref={
-                    shouldVirtualize ? rowVirtualizer.measureElement : undefined
-                  }
-                  data-index={virtualIndex}
-                  role='row'
-                  className={cn(
-                    'col-span-full grid grid-cols-subgrid border-b',
-                    isOps ? 'bg-[color:var(--ops-group-bg)]' : 'bg-muted/50'
-                  )}
-                >
-                  <div
-                    role='cell'
-                    className='sticky left-0 col-span-full flex min-h-8 max-w-[calc(100vw-2rem)] flex-wrap items-center gap-x-3 gap-y-1 px-2.5 py-1 text-[11.5px] text-muted-foreground md:h-8 md:w-max md:max-w-none md:flex-nowrap md:gap-4 md:py-0 md:whitespace-nowrap'
-                  >
-                    <button
-                      type='button'
-                      aria-expanded={!isCol}
-                      className='inline-flex items-center gap-1.5 rounded-sm font-semibold text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring'
-                      onClick={() => toggleGroup(sec.key as VmZone)}
-                    >
-                      <ChevronRight
-                        className={cn(
-                          'size-3 transition-transform motion-reduce:transition-none',
-                          !isCol && 'rotate-90'
-                        )}
-                      />
-                      {ZONES.find((z) => z.key === sec.key)?.label}
-                      <span className='font-mono font-normal text-muted-foreground'>
-                        {sec.rows.length} 台
-                      </span>
-                    </button>
-                    <span>
-                      成功率{' '}
-                      <b className='font-mono text-foreground'>
-                        {fmtHealthPct(pct)}
-                      </b>
-                    </span>
-                    <span>
-                      近 24h 请求{' '}
-                      <b className='font-mono text-foreground'>
-                        {fmtNum(sec.agg.req)}
-                      </b>
-                    </span>
-                    <span>
-                      全周期总消耗{' '}
-                      <b className='font-mono text-foreground'>
-                        {sec.agg.spend ? fmtUsd(sec.agg.spend, 2) : '—'}
-                      </b>
-                    </span>
-                    <span
-                      title={
-                        sec.agg.unlimitedSeats > 0
-                          ? sec.agg.cap > 0
-                            ? `有上限实例 ${sec.agg.cappedUsed}/${sec.agg.cap} · ${sec.agg.unlimitedSeats} 台不限上限`
-                            : `${sec.agg.unlimitedSeats} 台不限上限`
-                          : undefined
-                      }
-                    >
-                      会话占位{' '}
-                      <b className='font-mono text-foreground'>
-                        {sec.agg.unknownSeats ? '—' : sec.agg.used}/
-                        {sec.agg.unlimitedSeats > 0 ? '不限' : sec.agg.cap}
-                      </b>
-                    </span>
-                    {isCol ? (
-                      <span className='text-[color:var(--text-tertiary)]'>
-                        已折叠
-                      </span>
-                    ) : null}
-                    {selection?.onToggleMany
-                      ? (() => {
-                          const secIds = sec.rows.map((r) => r.vm.id)
-                          const secAll =
-                            secIds.length > 0 &&
-                            secIds.every((id) => selection.selectedIds.has(id))
-                          return (
-                            <button
-                              type='button'
-                              className='rounded px-1.5 py-0.5 text-[11px] font-medium text-primary hover:bg-primary/10'
-                              onClick={() =>
-                                selection.onToggleMany?.(secIds, !secAll)
-                              }
-                            >
-                              {secAll ? '取消本组' : '全选本组'}
-                            </button>
-                          )
-                        })()
-                      : null}
-                  </div>
-                </div>
-              )
-            }
-            const r = item.row
-            const vm = r.vm
-            return (
-              <VmTableRow
-                key={vm.id}
-                r={r}
-                accounts={accounts}
-                now={now}
-                open={expanded.has(vm.id)}
-                selected={selection?.selectedIds.has(vm.id) ?? false}
-                selectable={Boolean(selection)}
-                onToggleSelect={onToggleSelect}
-                isOps={isOps}
-                isMobile={isMobile}
-                customWidth={customWidth}
-                accountCol={accountCol}
-                showSlotCode={showSlotCode}
-                theme={theme}
-                stickyLeft={stickyLeft}
-                detailLeft={detailLeft}
-                firstLeft={firstLeft}
-                visibleCols={visibleCols}
-                colCtx={colCtx}
-                onRowClick={onRowClick}
-                onRowKeyDown={onRowKeyDown}
-                onRunRowAction={runRowAction}
-                onToggleExpand={toggle}
-                onOpenDetail={openDetail}
-                virtualIndex={virtualIndex}
-                measureElement={
-                  shouldVirtualize ? rowVirtualizer.measureElement : undefined
-                }
-              />
-            )
-          })}
-          {bottomSpacerHeight > 0 ? (
+          {pageRows.slice(from, to).map((r, i) => (
+            <VmTableRow
+              key={r.vm.id}
+              r={r}
+              now={now}
+              order={shown}
+              showSlotCode={showSlotCode}
+              open={openId === r.vm.id}
+              selected={selection?.selectedIds.has(r.vm.id) ?? false}
+              onOpen={onOpen}
+              onToggle={selection?.onToggle}
+              index={from + i + 2}
+            />
+          ))}
+          {to < pageRows.length ? (
             <div
-              aria-hidden='true'
+              aria-hidden
               data-virtual-spacer='bottom'
-              className='col-span-full'
-              style={{ height: `${bottomSpacerHeight}px` }}
+              style={{ height: (pageRows.length - to) * ROW_HEIGHT }}
             />
           ) : null}
         </div>
       </div>
-      {pages > 1 ? (
-        <nav
-          aria-label='槽位分页'
-          className='flex items-center justify-end gap-2 text-xs text-muted-foreground tabular-nums'
-        >
-          <span aria-live='polite'>
-            共 {rows.length} 个 · {currentPage} / {pages} 页
-          </span>
-          {(
-            [
-              ['上一页', currentPage - 1],
-              ['下一页', currentPage + 1],
-            ] as const
-          ).map(([label, target]) => (
-            <Button
-              key={label}
-              type='button'
-              size='sm'
-              variant='outline'
-              disabled={target < 1 || target > pages}
-              onClick={() => {
-                onPageChange?.(target)
-                tableRef.current?.scrollIntoView({ block: 'start' })
-              }}
-            >
-              {label}
-            </Button>
-          ))}
-        </nav>
-      ) : null}
-      {isOps ? (
-        <p className='px-1 text-[11.5px] text-[color:var(--text-tertiary)]'>
-          操作提示：
-          <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
-            Enter
-          </kbd>{' '}
-          展开 / 收起，
-          {openDetail && (
-            <>
-              {' '}
-              <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
-                Shift
-              </kbd>
-              +
-              <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
-                Enter
-              </kbd>{' '}
-              详情页，
-            </>
-          )}
-          <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
-            Esc
-          </kbd>{' '}
-          收起，
-          <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
-            ↑
-          </kbd>{' '}
-          <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
-            ↓
-          </kbd>{' '}
-          换行。
-        </p>
-      ) : null}
-    </div>
+      <nav aria-label='槽位分页' className='ve-pager'>
+        <span aria-live='polite'>
+          {rows.length ? start + 1 : 0}–{start + pageRows.length}，共{' '}
+          {rows.length} 台
+        </span>
+        {pages > 1
+          ? Array.from({ length: pages }, (_, i) => i + 1).map((n) => (
+              <button
+                key={n}
+                type='button'
+                aria-label={`第 ${n} 页`}
+                aria-current={n === current ? 'page' : undefined}
+                onClick={() => {
+                  onPageChange(n)
+                  if (scroller.current) scroller.current.scrollTop = 0
+                }}
+              >
+                {n}
+              </button>
+            ))
+          : null}
+      </nav>
+    </>
   )
 }

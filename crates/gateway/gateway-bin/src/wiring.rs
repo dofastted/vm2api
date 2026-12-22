@@ -3396,6 +3396,9 @@ pub struct WiredGatewayRuntime {
     pub direct_dialer: Arc<ClusterDirectDialer>,
     pub agent_sessions: Arc<AgentSessionClient>,
     pub(crate) codex_per_slot_refresher: Arc<CodexPerSlotRefresher>,
+    /// The `claude-translation` plugin engine: the data plane writes through it, the panel
+    /// (`cp_wire::plugins`) loads and changes its settings.
+    pub translation: Arc<gateway_translation::engine::Engine>,
     engine: Arc<SchedulerEngine>,
     vm2_risk_engine: Arc<Vm2RiskEngine>,
     rust_topology_controller: Option<RustTopologyController>,
@@ -3537,6 +3540,15 @@ impl WiredGatewayRuntime {
                 store.runtime_view.clone(),
                 Arc::clone(&api_direct_client),
             )
+            .with_shared_takeover_check({
+                let coordinator = handover.as_ref().map(Arc::downgrade);
+                move || {
+                    coordinator
+                        .as_ref()
+                        .and_then(|h| h.upgrade())
+                        .is_some_and(|h| h.codex_takeover_pending())
+                }
+            })
             .with_direct_dialer(Arc::clone(&direct_dialer)),
         );
         let gemini_client = Arc::new(
@@ -3589,6 +3601,8 @@ impl WiredGatewayRuntime {
         let codex_degraded_monitor: Arc<
             OnceLock<Arc<vm2_monitors::openai_degraded::OpenAiDegradedMonitor>>,
         > = Arc::new(OnceLock::new());
+        // Off until the panel settings say otherwise; the control plane loads them later.
+        let translation = crate::cp_wire::plugins::new_translation_engine();
 
         let mut failover_builder = FailoverRunner::new(
             Arc::clone(&engine),
@@ -3608,7 +3622,10 @@ impl WiredGatewayRuntime {
         .with_codex_runtime_persist_hook(codex_runtime_persist_hook)
         .with_anthropic_quota_persist_hook(anthropic_quota_persist_hook)
         .with_codex_per_slot_refresh_hook(Arc::clone(&codex_per_slot_refresher).as_hook())
-        .with_codex_degraded_passive_hook(codex_degraded_passive_hook);
+        .with_codex_degraded_passive_hook(codex_degraded_passive_hook)
+        .with_prompt_translator(Arc::new(
+            crate::cp_wire::plugins::GatewayPromptTranslator(Arc::clone(&translation)),
+        ));
         if let Some(ref gap_cli) = google_ai_plan_client {
             failover_builder = failover_builder.with_google_ai_plan_client(Arc::clone(gap_cli));
         }
@@ -4126,6 +4143,7 @@ impl WiredGatewayRuntime {
             direct_dialer,
             agent_sessions,
             codex_per_slot_refresher,
+            translation,
             engine,
             vm2_risk_engine,
             rust_topology_controller,

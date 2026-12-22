@@ -706,14 +706,11 @@ impl VmStore {
     }
 }
 
-/// Serialize `vms/active.json` activation, deactivation, and D3 stale-pointer cleanup (`P1-6 / N2`)
-/// across both in-process threads (via [`with_record_lock`]) and concurrent processes (via OS
-/// `flock(LOCK_EX)` on sibling `.active.json.lock`).
+/// Serialize local writers and fail fast if another process owns the pointer during handover.
 pub fn with_active_pointer_lock<R>(
     active_path: &str,
     f: impl FnOnce(&Path) -> R,
 ) -> Result<R, String> {
-    use std::os::fd::AsRawFd;
     with_record_lock(active_path, || {
         let active = Path::new(active_path);
         let parent = active
@@ -735,19 +732,10 @@ pub fn with_active_pointer_lock<R>(
                     lock_path.display()
                 )
             })?;
-        // Acquire blocking exclusive flock (serialized across processes; unlocked automatically on Drop).
-        let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            return Err(format!(
-                "active_pointer_flock_failed: {}: {err}",
-                lock_path.display()
-            ));
-        }
-        let out = f(active);
-        let _ = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN) };
-        drop(lock_file);
-        Ok(out)
+        lock_file
+            .try_lock()
+            .map_err(|e| format!("active_pointer_flock_failed: {}: {e}", lock_path.display()))?;
+        Ok(f(active))
     })
 }
 

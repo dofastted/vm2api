@@ -56,7 +56,12 @@ import { PageHeader } from '@/components/page-header'
 import { TableSkeleton } from '@/components/page-skeletons'
 import { PasswordInput } from '@/components/password-input'
 import { QueryGate } from '@/components/query-gate'
+import { isViewerRole } from '@/features/auth/read-only'
 import { usersQueryOptions } from '@/features/users/queries'
+import {
+  roleLabel,
+  selectableRoles as registeredRoles,
+} from '@/features/users/role-options'
 import {
   CONCURRENCY_DEFAULT,
   CONCURRENCY_MAX,
@@ -78,32 +83,6 @@ function parseQuota(raw: string): number | null {
   if (!/^\d+$/.test(trimmed)) return null
   const n = Number(trimmed)
   return Number.isSafeInteger(n) && n >= 0 && n <= 100 ? n : null
-}
-
-const ROLE_LABELS: Record<PanelRole, string> = {
-  admin: '管理员',
-  super: '运维',
-  user: '租户',
-  gemini_viewer: 'Gemini 只读客户',
-  pool_viewer: '号池只读（商务站）',
-}
-
-const BASE_ROLES: PanelRole[] = ['admin', 'super', 'user']
-
-/**
- * 角色下拉可选的值。老后端的 `assert_role` 只认 admin / super / user，
- * 只有 `/me` 下发了新版 AFO 视图（后端已支持只读客户）时才列出两个只读角色；
- * 编辑一个本来就是只读客户的账号时，保留他现有的角色。
- */
-export function selectableRoles(
-  views: readonly string[] | null | undefined,
-  current?: PanelRole
-): PanelRole[] {
-  const roles = backendSupportsViewerRoles(views)
-    ? (Object.keys(ROLE_LABELS) as PanelRole[])
-    : [...BASE_ROLES]
-  if (current && !roles.includes(current)) roles.push(current)
-  return roles
 }
 
 function userErrText(raw: string): string {
@@ -291,7 +270,7 @@ export function UsersPage({
                               u.role === 'admin' ? 'default' : 'secondary'
                             }
                           >
-                            {ROLE_LABELS[u.role] || u.role}
+                            {roleLabel(u.role)}
                           </Badge>
                         </TableCell>
                         <TableCell>
@@ -1049,6 +1028,20 @@ function PasswordFields({
   )
 }
 
+export function selectableRoles(
+  views?: readonly string[] | null,
+  current?: PanelRole
+): PanelRole[] {
+  return registeredRoles(current)
+    .map((r) => r.value)
+    .filter(
+      (role) =>
+        role === current ||
+        !isViewerRole(role) ||
+        backendSupportsViewerRoles(views)
+    )
+}
+
 export function RoleFields({
   role,
   setRole,
@@ -1090,9 +1083,9 @@ export function RoleFields({
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            {roles.map((r) => (
-              <SelectItem key={r} value={r}>
-                {ROLE_LABELS[r]} ({r})
+            {roles.map((value) => (
+              <SelectItem key={value} value={value}>
+                {roleLabel(value)} ({value})
               </SelectItem>
             ))}
           </SelectContent>

@@ -12,7 +12,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from urllib.parse import parse_qsl, urlencode, urlsplit
+from urllib.parse import urlencode, urlsplit
 
 DEFAULT_TOKEN_REFRESH_SKEW_SECONDS = 60
 _PROFILE_REFRESH_LOCKS_GUARD = threading.Lock()
@@ -2133,7 +2133,9 @@ def _agy_cli_build(raw):
     return AGY_CLI_DEFAULT_BUILD
 
 
-def probe_oauth(proxy_url, profile, *, oauth_clients=None, platform=None, stage=None, agy_cli=None):
+def probe_oauth(
+    proxy_url, profile, *, oauth_clients=None, platform=None, stage=None, agy_cli=None, init_progress=False
+):
     token = read_token(profile)
     if token is None:
         return checked(
@@ -2143,6 +2145,15 @@ def probe_oauth(proxy_url, profile, *, oauth_clients=None, platform=None, stage=
             http_status=401,
             error_kind="grant_revoked",
         )
+    init = _InitEvidence(init_progress) if stage == "init" else None
+    result = _probe_profile_token(proxy_url, profile, token, oauth_clients, platform, stage, agy_cli, init)
+    if init is not None:
+        # A failed refresh must not discard the first read's identity or eligibility evidence.
+        result.update(init.summary)
+    return result
+
+
+def _probe_profile_token(proxy_url, profile, token, oauth_clients, platform, stage, agy_cli, init):
     refreshed_already = False
     token_refreshed = False
     pre_refresh_error = None
@@ -2174,6 +2185,8 @@ def probe_oauth(proxy_url, profile, *, oauth_clients=None, platform=None, stage=
         "cli_build": _agy_cli_build(agy_cli),
         "onboarded": {},
     }
+    if init is not None:
+        probe_kwargs["init"] = init
     result = probe_oauth_token(proxy_url, token, **probe_kwargs)
     if result.get("state") == "reauth_required" and not refreshed_already:
         if pre_refresh_error is not None:
@@ -2607,8 +2620,10 @@ def probe_oauth_validation_url(
     return {"ok": False}
 
 
-def _code_assist_headers(auth_header, user_agent):
+def _code_assist_headers(auth_header, user_agent, *, consumer_track=False):
     headers = [auth_header, f"User-Agent: {user_agent}"]
+    if consumer_track:
+        headers.append("X-Aicode-Account-Track: consumer")
     if "google-api-nodejs-client/" in user_agent:
         headers.append(f"X-Goog-Api-Client: {ANTIGRAVITY_API_CLIENT}")
     return headers
@@ -2693,8 +2708,42 @@ def _eligibility_failure(step, status, data, client, email, base):
     )
 
 
-def _onboard_user(proxy_url, base, headers, body):
+class _InitEvidence:
+    """Only the host requests progress on its private pipe, in case a later call times out."""
+
+    def __init__(self, progress):
+        self.summary = {"checks": []}
+        self.progress = progress
+
+    def publish(self):
+        if self.progress:
+            print(json.dumps(self.summary), flush=True)
+
+    def record(self, step, status, data):
+        response = data.get("response") if isinstance(data.get("response"), dict) else data
+        error = data.get("error") if isinstance(data.get("error"), dict) else {}
+        reasons = [r for r in _eligibility_reasons(data) if not _SAFE_URL_SECRET_RE.search(r)]
+        if not reasons and error.get("message") == _UNSUPPORTED_GOOGLE_TOS:
+            reasons = [_UNSUPPORTED_GOOGLE_TOS]
+        check = {
+            "step": step,
+            "http_status": status,
+            "reasons": reasons[:16],
+            "has_project": bool(project_id_of(response.get("cloudaicompanionProject"))),
+            "has_tier": bool(tier(response.get("currentTier")) or tier(response.get("paidTier"))),
+            "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        # An operation can fail with a google.rpc.Status inside an HTTP 200 response.
+        if status == 200 and type(error.get("code")) is int:
+            check["rpc_code"] = error["code"]
+        self.summary["checks"].append(check)
+        self.publish()
+
+
+def _onboard_user(proxy_url, base, headers, body, *, init=None):
     status, operation = get_json(proxy_url, base + "onboardUser", headers, body, timeout=10)
+    if init:
+        init.record("onboardUser", status, operation)
     name = operation.get("name")
     # Google omits done=false in protobuf JSON. Keep polling the original operation on
     # the same origin and bound proxy, within the host's 35 s account-read timeout.
@@ -2712,6 +2761,8 @@ def _onboard_user(proxy_url, base, headers, body):
         polls += 1
         url = base.removesuffix(":") + "/" + name
         status, operation = get_json(proxy_url, url, headers, timeout=min(4, remaining - 1))
+        if init:
+            init.record("poll", status, operation)
     if status == 200 and "error" in operation:
         # A terminal long-running operation embeds a google.rpc.Status in HTTP 200.
         error = operation["error"] if isinstance(operation["error"], dict) else {}
@@ -2728,7 +2779,7 @@ def _onboard_user(proxy_url, base, headers, body):
 
 
 def probe_oauth_token(
-    proxy_url, token, *, imported=False, platform=None, cli_build=None, stage=None, onboarded=None
+    proxy_url, token, *, imported=False, platform=None, cli_build=None, stage=None, onboarded=None, init=None
 ):
     """cli_build: (version, cl) of the AGY whose identity a profile read sends. stage="init":
     the onboarding init step. onboarded: shared by the reads of one call, so a token-refresh
@@ -2779,7 +2830,7 @@ def probe_oauth_token(
         client += "（未读到宿主 agy 版本或 cl，用默认值）"
     # Align with Antigravity-Manager: Daily primary -> Prod -> Sandbox.
     assist_base = CODE_ASSIST_DAILY
-    code_assist_headers = _code_assist_headers(auth_header, primary_ua)
+    code_assist_headers = _code_assist_headers(auth_header, primary_ua, consumer_track=unified_file)
     with ThreadPoolExecutor(max_workers=2) as executor:
         user = executor.submit(get_json, proxy_url, GOOGLE_USERINFO, auth_header)
         assist = executor.submit(
@@ -2790,8 +2841,16 @@ def probe_oauth_token(
             metadata,
         )
         user_status, user_data = user.result()
+        user_email = text(user_data.get("email"), 254) if user_status == 200 else None
+        if (
+            init and user_email and re.fullmatch(r"[\w.+-]+@[\w.-]+", user_email)
+            and not _SAFE_URL_SECRET_RE.search(user_email)
+        ):
+            init.summary["email"] = user_email
+            init.publish()
         assist_status, assist_data = assist.result()
-    user_email = text(user_data.get("email"), 254) if user_status == 200 else None
+    if init:
+        init.record("loadCodeAssist", assist_status, assist_data)
     if assist_status in (400, 403):
         failure = classify_http_error(assist_status, assist_data)
         if (
@@ -2831,6 +2890,8 @@ def probe_oauth_token(
                 metadata,
                 timeout=max(4, min(10, int(remaining))),
             )
+            if init:
+                init.record("loadCodeAssist", fb_status, fb_data)
             if (
                 fb_status == 200
                 and isinstance(fb_data, dict)
@@ -2862,6 +2923,8 @@ def probe_oauth_token(
                 metadata,
                 timeout=max(4, min(10, int(remaining))),
             )
+            if init:
+                init.record("loadCodeAssist", fb_status, fb_data)
             if fb_status == 200 and isinstance(fb_data, dict):
                 assist_base = fb_base
                 assist_status, assist_data = fb_status, fb_data
@@ -2933,8 +2996,12 @@ def probe_oauth_token(
             ) or project_id_of(token.get("project_id"))
             if existing_project and not unified_consumer:
                 onboard_body["cloudaicompanionProject"] = existing_project
+            # The consumer track applies to reads only. Keep the selected Hub fallback for other accounts.
+            onboard_headers = (
+                _code_assist_headers(auth_header, primary_ua) if unified_file else code_assist_headers
+            )
             onboard_status, onboard_data = _onboard_user(
-                proxy_url, assist_base, code_assist_headers, onboard_body
+                proxy_url, assist_base, onboard_headers, onboard_body, init=init
             )
             if onboard_status == 200:
                 response_obj = onboard_data.get("response")
@@ -2956,6 +3023,8 @@ def probe_oauth_token(
                     metadata,
                     timeout=10,
                 )
+                if init:
+                    init.record("reloadCodeAssist", onboard_status, onboard_data)
             if onboard_status == 200:
                 assist_data = onboard_data
                 refusal = _explicit_refusal(assist_data) if unified_consumer else None
@@ -3017,7 +3086,7 @@ def probe_oauth_token(
     # alternative-tier eligibility failures. A URL alone never blocks scheduling.
     validation_url = validation_url or verification_url(assist_data)
     principal_email = (
-        text(user_data.get("email"), 254)
+        user_email
         or text(token.get("principal_email"), 254)
         or text(token.get("id_token_email"), 254)
     )
@@ -3107,6 +3176,7 @@ def probe_oauth_token(
             AGY_CONSUMER_USER_AGENT.format(os_type=os_type)
             if unified_file
             else build_hub_user_agent(os_type),
+            consumer_track=unified_file,
         )
     if assist_status == 200 and onboard_rate_limited is None:
         project_body = {"project": project} if project else {}
@@ -3488,6 +3558,7 @@ if __name__ == "__main__":
             platform=request.get("platform"),
             stage=request.get("stage"),
             agy_cli=request.get("agy_cli"),
+            init_progress=request.get("init_progress") is True,
         )
     elif sys.argv[1] == "oauth-token-refresh":
         raw_skew = request.get("skew_seconds", DEFAULT_TOKEN_REFRESH_SKEW_SECONDS)

@@ -893,6 +893,14 @@ fn sanitize_api_key_write_body_with_afo(
     afo_enabled: bool,
     existing: Option<&Value>,
 ) -> Result<Value, SanitizeError> {
+    // The integration allowlist would otherwise silently discard the requested scope.
+    if body.get("access_mode").is_some() || body.get("platforms").is_some() {
+        return Err(SanitizeError {
+            status: StatusCode::BAD_REQUEST,
+            code: "integration_resource_scope_unsupported",
+            message: "integration keys use the existing authorization fields",
+        });
+    }
     let mut out = match pick_allowed(body, API_KEY_WRITE_ALLOWED) {
         Value::Object(m) => m,
         _ => Map::new(),
@@ -3990,6 +3998,17 @@ mod tests {
 
     #[test]
     fn afo_buyer_key_write_sanitizer_enforces_fail_closed_invariants() {
+        for scope in [
+            json!({"access_mode":"all"}),
+            json!({"platforms":["google"]}),
+        ] {
+            let mut body = scope;
+            body["afo_key_role"] = json!("buyer");
+            body["afo_user_id"] = json!("u1");
+            let err =
+                sanitize_api_key_write_body_with_afo(&body, true, false, true, None).unwrap_err();
+            assert_eq!(err.code, "integration_resource_scope_unsupported");
+        }
         // Requires backend_mode=afo
         let err = sanitize_api_key_write_body_with_afo(
             &json!({ "name": "b", "afo_key_role": "buyer", "afo_user_id": "u1" }),

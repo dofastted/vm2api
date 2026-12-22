@@ -219,16 +219,24 @@ with tempfile.TemporaryDirectory(prefix="gemini-shards-") as temporary:
         assert single["policy"]["accounts_per_daemon"] == 1
         assert host._use_sharded_daemon() is False
 
-        # Default concurrency and max_sessions are both 10.
-        assert host.runtime_policy["max_concurrency_per_account"] == 10
-        assert host.runtime_policy["max_sessions_per_account"] == 10
-        assert impl.env_concurrency({}) == 10
+        # New accounts inherit Starter capacity until a plan is known.
+        assert host.runtime_policy["max_concurrency_per_account"] == 2
+        assert host.runtime_policy["max_sessions_per_account"] == 2
+        assert impl.env_concurrency({}) == 2
         env0 = host.environments[ids[0]]
         view0 = host.view(env0)
-        assert view0["max_concurrency"] == 10
-        assert view0["max_sessions"] == 10
+        assert view0["max_concurrency"] == 2
+        assert view0["max_sessions"] == 2
+        host._request("concurrency-set", {"id": ids[0], "max_concurrency": 2, "max_sessions": 8})
+        table = {**impl.CAPACITY_DEFAULTS, "gemini_starter": {"max_concurrency": 4, "max_sessions": 4}}
+        stats = host._request("apply-policy", {"policy": {"capacity_defaults": table}, "apply_capacity": True})
+        assert stats["capacity_skipped"] == 1
+        assert host.view(env0)["max_concurrency"] == 2 and host.view(env0)["max_sessions"] == 8
+        host._request("concurrency-set", {"id": ids[0], "max_concurrency": None, "max_sessions": None})
+        assert host.view(env0)["max_concurrency"] == 4 and host.view(env0)["max_sessions"] == 4
+        host._request("apply-policy", {"policy": {"capacity_defaults": impl.CAPACITY_DEFAULTS}, "apply_capacity": False})
 
-        # Active API inference below max_concurrency=20 must NOT block operation_account(allow_concurrent_infer=True).
+        # An active request below the concurrency cap leaves room for another request.
         host.active_infers[ids[0]] = {"req-live-1": {"cancel_event": Mock()}}
         with patch.object(impl, "profile_secrets", return_value=(("tok",), b"{}")):
             uid, key, auth = host.operation_account(env0, allow_concurrent_infer=True)

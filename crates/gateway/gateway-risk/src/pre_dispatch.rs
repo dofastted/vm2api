@@ -168,10 +168,10 @@ fn is_tool_reference_missing_msg(lower: &str) -> bool {
     let mut rest = lower;
     while let Some(idx) = rest.find(PREFIX) {
         let after_prefix = &rest[idx + PREFIX.len()..];
-        if let Some(quote_idx) = after_prefix.find('\'') {
-            if after_prefix[quote_idx..].starts_with(SUFFIX) {
-                return true;
-            }
+        if let Some(quote_idx) = after_prefix.find('\'')
+            && after_prefix[quote_idx..].starts_with(SUFFIX)
+        {
+            return true;
         }
         rest = after_prefix;
     }
@@ -525,8 +525,7 @@ pub fn classify_upstream_400_error(
         });
     }
 
-    // Non-blocking `tool_reference_missing` (matching claudeify refusal-guard rule):
-    // `/tool reference '[^']*' not found in available tools/i` must not 10m-ban the session.
+    // A stale tool reference can be repaired by resending the available tools.
     if is_tool_reference_missing_msg(&combined) {
         return Some(Upstream400Verdict {
             category: "tool_reference_missing",

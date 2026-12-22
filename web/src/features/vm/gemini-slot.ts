@@ -447,7 +447,7 @@ export function geminiSlot(
       environment.proxy_view ?? {
         id: environment.proxy_id,
       },
-    ...(environment.plan_hidden ? { plan_hidden: true } : {}),
+    ...(environment.plan_hidden === true ? { plan_hidden: true } : {}),
     proxy_id: environment.proxy_id,
     proxy_configured: true,
     credential_mode: environment.auth_method === 'oauth' ? 'oauth' : 'apikey',

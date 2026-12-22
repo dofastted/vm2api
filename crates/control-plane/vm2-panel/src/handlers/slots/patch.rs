@@ -701,12 +701,55 @@ async fn run_patch(
         }
     };
     let tiers = resolve_inherit(&routing, &cur);
-    if has_conc && !next_conc.is_null() {
-        let v = number(Some(&next_conc)).clamp(0.0, 256.0);
-        policy_patch(lc, id, |p| {
-            p.set("maxConcurrency", v);
-            p.set("concurrencyOverride", true);
-        });
+    if has_conc || has_slots || has_sub || has_primary {
+        let Some(record) = policy_patch(lc, id, |p| {
+            if has_conc {
+                p.set(
+                    "maxConcurrency",
+                    if next_conc.is_null() {
+                        tiers.0
+                    } else {
+                        number(Some(&next_conc))
+                    },
+                );
+                p.set("concurrencyOverride", !next_conc.is_null());
+            }
+            for (key, field, marker) in [
+                ("session_slots", "sessionSlots", "sessionSlotsOverride"),
+                (
+                    "max_primary_sessions",
+                    "maxPrimarySessions",
+                    "maxPrimarySessionsOverride",
+                ),
+                (
+                    "max_subagents_per_session",
+                    "maxSubagentsPerSession",
+                    "maxSubagentsPerSessionOverride",
+                ),
+            ] {
+                if let Some(value) = b.get(key) {
+                    p.set(marker, !value.is_null());
+                    p.set(field, from_serde(value));
+                }
+            }
+        }) else {
+            return fail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"ok":false,"error":{"code":"slot_capacity_write_failed","message":"保存槽位容量失败"}}),
+            );
+        };
+        if has_conc
+            && !is_codex
+            && let Some(ops) = &svc.ops_runtime
+        {
+            ops.account_limits(&obj_value(&record), true, false);
+        }
+        if let Some(runtime) = rt {
+            if has_slots {
+                runtime.project_kernel_config(&obj_value(&record)).await;
+            }
+            runtime.scheduler_changed();
+        }
     }
     if has_rpm && !next_rpm.is_null() {
         let v = number(Some(&next_rpm)).clamp(0.0, 1e6);
@@ -715,21 +758,12 @@ async fn run_patch(
             p.set("rpmOverride", true);
         });
     }
-    if (has_conc && next_conc.is_null()) || (has_rpm && next_rpm.is_null()) {
-        if has_conc && next_conc.is_null() {
-            let v = tiers.0;
-            policy_patch(lc, id, |p| {
-                p.set("maxConcurrency", v);
-                p.set("concurrencyOverride", false);
-            });
-        }
-        if has_rpm && next_rpm.is_null() {
-            let v = tiers.1;
-            policy_patch(lc, id, |p| {
-                p.set("maxRpm", v);
-                p.set("rpmOverride", false);
-            });
-        }
+    if has_rpm && next_rpm.is_null() {
+        let v = tiers.1;
+        policy_patch(lc, id, |p| {
+            p.set("maxRpm", v);
+            p.set("rpmOverride", false);
+        });
     }
     if has_conc || has_rpm {
         notify(rt, lc);
@@ -754,51 +788,6 @@ async fn run_patch(
             }
         });
         notify(rt, lc);
-        if let Some(r) = rt {
-            r.scheduler_changed();
-        }
-    }
-    if has_slots {
-        let (val, ov) = if b["session_slots"].is_null() {
-            (
-                vm2_slot::engine::normalize_session_slots(
-                    path_js(&routing, &["inference", "session_slots"]).as_ref(),
-                    None,
-                ),
-                false,
-            )
-        } else {
-            (
-                vm2_slot::engine::normalize_session_slots(
-                    Some(&from_serde(&b["session_slots"])),
-                    None,
-                ),
-                true,
-            )
-        };
-        policy_patch(lc, id, |p| {
-            p.set("sessionSlots", val);
-            p.set("sessionSlotsOverride", ov);
-        });
-        if let Some(r) = rt {
-            r.scheduler_changed();
-        }
-    }
-    if has_primary || has_sub {
-        let (pv, sv) = (
-            b.get("max_primary_sessions").cloned(),
-            b.get("max_subagents_per_session").cloned(),
-        );
-        policy_patch(lc, id, |p| {
-            if let Some(v) = pv {
-                p.set("maxPrimarySessionsOverride", !v.is_null());
-                p.set("maxPrimarySessions", from_serde(&v));
-            }
-            if let Some(v) = sv {
-                p.set("maxSubagentsPerSessionOverride", !v.is_null());
-                p.set("maxSubagentsPerSession", from_serde(&v));
-            }
-        });
         if let Some(r) = rt {
             r.scheduler_changed();
         }
@@ -1218,16 +1207,16 @@ fn path_v<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a Value> {
     super::js::path(Some(v), keys)
 }
 
-fn path_js(v: &Value, keys: &[&str]) -> Option<JsValue> {
-    path_v(v, keys).map(from_serde)
-}
-
 /// Tier defaults a PATCH `null` returns the slot to (`inheritVmScheduling`): `(maxConcurrency, maxRpm)`.
 pub(crate) fn resolve_inherit(routing: &Value, vm: &Value) -> (f64, f64) {
     if super::summary::is_codex_vm_val(vm) {
         let p = super::summary::normalize_openai_quota_policy(path_v(routing, &["codex", "quota"]));
         return (
-            number(p.get("max_concurrency")).max(1.0),
+            number(
+                vm2_core::routing::capacity::table(routing)
+                    [vm2_core::routing::capacity::openai_key(vm)]
+                .get("max_concurrency"),
+            ),
             number(p.get("max_rpm")).max(0.0),
         );
     }
@@ -1240,7 +1229,14 @@ pub(crate) fn resolve_inherit(routing: &Value, vm: &Value) -> (f64, f64) {
         || truthy(vm.get("has_token"));
     let tier = if known { tier } else { "default" };
     let p = super::quota::resolve_tier_policy(routing.get("tiers"), tier);
-    (number(p.get("max_concurrency")), number(p.get("max_rpm")))
+    (
+        number(
+            vm2_core::routing::capacity::table(routing)
+                [vm2_core::routing::capacity::claude_key(vm, None)]
+            .get("max_concurrency"),
+        ),
+        number(p.get("max_rpm")),
+    )
 }
 
 /// `parseAllowedModelsPatch(raw, { vm })` (Claude catalog).

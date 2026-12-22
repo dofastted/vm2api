@@ -35,7 +35,7 @@ pub mod pools;
 pub mod telemetry;
 pub mod tier;
 
-use crate::js::{clamp_int, is_integer_number, is_nullish, n, optional_positive_int, path, prop};
+use crate::js::{is_integer_number, is_nullish, n, optional_positive_int, prop};
 use serde_json::{Map, Value, json};
 
 pub use scheduler_proto::ConfigSnapshot;
@@ -78,6 +78,9 @@ pub fn list_vms(records: &[Value], routing: &Value, now_ms: f64) -> Vec<Value> {
             let mut summary = vm2_sched_helpers::panel::slots::summary::summarize_vm(r, now_ms);
             if codex::is_codex_vm(r) {
                 codex_summary_overlay(&mut summary, r, routing);
+            } else {
+                vm2_core::routing::capacity::Capacity::resolve(routing, r, None, false)
+                    .project(&mut summary, false);
             }
             summary
         })
@@ -131,21 +134,9 @@ pub fn codex_summary_overlay(summary: &mut Value, raw: &Value, routing: &Value) 
         return;
     };
     let r = Some(raw);
-    let g_conc = openai_policy_int(routing, "max_concurrency", 1.0, 256.0, 2.0);
+    let limits = vm2_core::routing::capacity::Capacity::resolve(routing, raw, None, true);
     let g_rpm = openai_policy_int(routing, "max_rpm", 0.0, 1_000_000.0, 0.0);
     let g_sess = openai_policy_int(routing, "max_sessions", 0.0, 256.0, 0.0);
-    let conc = openai_own(
-        raw,
-        [&["policy", "maxConcurrency"], &["max_concurrency"]],
-        &[
-            &["policy", "concurrencyOverride"],
-            &["concurrency_override"],
-            &["max_concurrency_override"],
-        ],
-        g_conc,
-    );
-    // `return raw || 2` for an own `0`.
-    let conc = if conc == 0.0 { 2.0 } else { conc };
     let rpm = openai_own(
         raw,
         [&["policy", "maxRpm"], &["max_rpm"]],
@@ -164,15 +155,10 @@ pub fn codex_summary_overlay(summary: &mut Value, raw: &Value, routing: &Value) 
     );
     let p = |k: &str| crate::js::path(r, &["policy", k]);
     let is_true = |v: Option<&Value>| v == Some(&Value::Bool(true));
-    let int_pos = |v: Option<&Value>, ne: Option<f64>| {
+    let int_pos = |v: Option<&Value>| {
         v.and_then(Value::as_f64)
-            .is_some_and(|x| x.fract() == 0.0 && x > 0.0 && ne != Some(x))
+            .is_some_and(|x| x.fract() == 0.0 && x > 0.0)
     };
-    let conc_override = is_true(p("concurrencyOverride"))
-        || is_true(crate::js::prop(r, "max_concurrency_override"))
-        || is_true(crate::js::prop(r, "concurrency_override"))
-        || (crate::js::is_nullish(p("concurrencyOverride"))
-            && int_pos(p("maxConcurrency"), Some(g_conc)));
     let rpm_override = is_true(p("rpmOverride"))
         || is_true(crate::js::prop(r, "max_rpm_override"))
         || is_true(crate::js::prop(r, "rpm_override"))
@@ -182,7 +168,7 @@ pub fn codex_summary_overlay(summary: &mut Value, raw: &Value, routing: &Value) 
                 .is_some_and(|x| x.fract() == 0.0 && x != g_rpm));
     let sess_override = is_true(p("sessionsOverride"))
         || is_true(crate::js::prop(r, "max_sessions_override"))
-        || (crate::js::is_nullish(p("sessionsOverride")) && int_pos(p("maxSessions"), None));
+        || (crate::js::is_nullish(p("sessionsOverride")) && int_pos(p("maxSessions")));
     let codex_obj = crate::js::prop(r, "codex");
     let email = crate::js::or(
         crate::js::prop(codex_obj, "email"),
@@ -219,8 +205,11 @@ pub fn codex_summary_overlay(summary: &mut Value, raw: &Value, routing: &Value) 
     m.insert("account_tier".into(), json!("codex"));
     m.insert("subscription_type".into(), Value::Null);
     m.insert("rate_limit_tier".into(), Value::Null);
-    m.insert("max_concurrency".into(), n(conc));
-    m.insert("max_concurrency_override".into(), json!(conc_override));
+    m.insert("max_concurrency".into(), limits.max_concurrency().clone());
+    m.insert(
+        "max_concurrency_override".into(),
+        json!(limits.concurrency.is_some()),
+    );
     m.insert("max_rpm".into(), n(rpm));
     m.insert("max_rpm_override".into(), json!(rpm_override));
     m.insert("max_sessions".into(), n(sess));
@@ -251,12 +240,6 @@ pub fn build_config_snapshot(input: &TopologyInput) -> BuildOutput {
     let reset_priority = prop(pool_routing, "reset_priority") == Some(&Value::Bool(true));
     let now = input.now_ms;
     let routing_js = vm2_sched_helpers::slot::json_bridge::from_serde(routing);
-    let default_vm_conc = clamp_int(
-        prop(conc_routing, "default_max_per_account"),
-        1.0,
-        256.0,
-        4.0,
-    );
     let default_vm_rpm = optional_positive_int(prop(conc_routing, "default_max_rpm"));
     let default_primary = optional_positive_int(prop(pool_routing, "max_primary_sessions"));
     let raw_subagents = prop(pool_routing, "max_subagents_per_session");
@@ -280,7 +263,6 @@ pub fn build_config_snapshot(input: &TopologyInput) -> BuildOutput {
         health: input.kernel_health.as_ref(),
         now,
         reset_priority,
-        default_vm_conc,
         default_vm_rpm,
         default_primary_sessions: default_primary,
         default_subagents,
@@ -327,25 +309,12 @@ pub fn build_config_snapshot(input: &TopologyInput) -> BuildOutput {
         }
     }
 
-    // normalizeGeminiRouting(routing.gemini).pool; v203 default concurrency is 10 (:3376).
-    let gemini_routing =
-        vm2_core::routing::normalize::normalize_gemini_routing(path(r, &["gemini"]));
-    let gpool = gemini_routing.get("pool");
-    let default_gemini_conc =
-        clamp_int(prop(gpool, "max_concurrency_per_account"), 1.0, 256.0, 10.0);
-    let default_gemini_sessions = clamp_int(
-        prop(gpool, "max_sessions_per_account"),
-        1.0,
-        256.0,
-        default_gemini_conc,
-    );
     let gctx = gemini::GeminiCtx {
         prefs: &input.gemini_prefs,
         owners: input.gemini_owners.as_deref(),
         now,
         reset_priority,
-        default_conc: default_gemini_conc,
-        default_sessions: default_gemini_sessions,
+        routing,
         default_primary_sessions: default_primary,
         default_subagents,
     };
@@ -443,6 +412,30 @@ pub fn build_config_snapshot(input: &TopologyInput) -> BuildOutput {
             .fold(Vec::new(), drift::upsert),
         has_claude_nodes,
         has_codex_nodes,
+    }
+}
+
+#[test]
+fn snapshot_resolves_current_plan_after_summary_and_preserves_manual_limits() {
+    let mut routing = json!({"capacity_defaults":*vm2_core::routing::capacity::STANDARD});
+    routing["capacity_defaults"]["openai_pro_ultra"]["max_concurrency"] = json!(55);
+    let raw = [
+        json!({"id":"cc","platform":"anthropic","claude":{"rate_limit_tier":"default_claude_max_5x"},"policy":{"sessionSlots":17,"sessionSlotsOverride":false}}),
+        json!({"id":"gpt","platform":"openai","family":"codex","codex":{"plan_type":"promax"},"policy":{"maxConcurrency":2,"concurrencyOverride":false,"maxSessions":9,"sessionsOverride":true}}),
+    ];
+    let input = TopologyInput {
+        vms: list_vms(&raw, &routing, 0.),
+        routing,
+        gemini_envs: vec![
+            json!({"id":"gem","account":{"plan_id":"g1-ultra-tier"},"max_concurrency":8,"concurrency_override":true,"max_sessions":10,"max_sessions_override":false}),
+        ],
+        ..Default::default()
+    };
+    let output = build_config_snapshot(&input);
+    let nodes = &output.snapshot["nodes"];
+    for (i, concurrency, sessions) in [(0, 6, 6), (1, 55, 9), (2, 8, 20)] {
+        assert_eq!(nodes[i]["capacity"]["max_concurrency"], concurrency);
+        assert_eq!(nodes[i]["capacity"]["max_sessions"], sessions);
     }
 }
 

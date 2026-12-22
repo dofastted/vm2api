@@ -23,8 +23,91 @@ export type ImagePolicy = {
   image_billing: ImageBilling
 }
 
+export type KeyPlatform = 'anthropic' | 'openai' | 'google'
+export type KeyAccessMode = 'all' | 'scoped'
+
+/** 保存范围时提交的字段；预览接口收同一组。`all` 时 platforms 必须为空。 */
+export type KeyScope = {
+  access_mode: KeyAccessMode
+  platforms: KeyPlatform[]
+  allowed_pool_ids: string[]
+  default_pool_id: string | null
+  owner_id: string | null
+}
+
+export type KeyScopeChange = {
+  accounts_added: number
+  accounts_removed: number
+  channels_added: number
+  channels_removed: number
+}
+
+export type KeyConversionReason =
+  | 'channel_only'
+  | 'pinned_resources'
+  | 'no_resources'
+  | 'multiple_pools'
+  | 'pool_missing'
+  | 'pool_with_platform'
+  | 'google_included'
+  | 'downgrade_channels'
+  | 'scope_differs'
+
+/** 旧密钥改用新规则的建议范围。equivalent = 与现在的实际范围完全一致。 */
+export type KeyScopeConversion = KeyScopeChange & {
+  access_mode: KeyAccessMode
+  platforms: KeyPlatform[]
+  allowed_pool_ids: string[]
+  default_pool_id: string | null
+  requires_selection: boolean
+  equivalent: boolean
+  reason: KeyConversionReason | null
+}
+
+/** 后端算出的实际范围。数量为 null 表示暂时不知道，不能当成 0。 */
+export type KeyScopeSummary = {
+  kind: 'new' | 'legacy' | 'image_only'
+  access_mode: KeyAccessMode | null
+  platforms: KeyPlatform[] | null
+  owner_id: string | null
+  pool_ids: string[]
+  pools?: { id: string; name: string; is_default: boolean }[]
+  account_count: number | null
+  channel_count: number | null
+  conversion: KeyScopeConversion | null
+}
+
+export type KeyScopePreview = {
+  account_count: number | null
+  channel_count: number | null
+  platforms: Partial<Record<KeyPlatform, number | null>>
+  /** extra = 相对其余选择多出的数量。 */
+  pools: {
+    id: string
+    account_count: number
+    channel_count: number
+    accounts_extra: number
+    channels_extra: number
+  }[]
+  /** 仅预览已有密钥时返回。 */
+  change: KeyScopeChange | null
+}
+
 export type ApiKeyItem = {
+  afo_key_role?: 'buyer' | 'supplier_self' | null
+  afo_meta?: Record<string, unknown> | null
   key_mode?: 'standard' | 'image_only'
+  access_mode?: KeyAccessMode | null
+  platforms?: KeyPlatform[] | null
+  /** 读取分组池失败时后端会省略，不能当成「全部可用」。 */
+  scope_summary?: KeyScopeSummary
+  user_id?: string | null
+  rate_limit_5h?: number
+  rate_limit_1d?: number
+  rate_limit_7d?: number
+  usage_5h?: number
+  usage_1d?: number
+  usage_7d?: number
   image_config_version?: string
   image_billing?: ImageBilling
   group_id?: number
@@ -89,6 +172,8 @@ export type ApiKeysPayload = {
   keys?: ApiKeyItem[]
   total?: number
   active?: number
+  /** 创建时不填并发所用的系统默认值。 */
+  default_key_concurrency?: number
 }
 
 export type KeyUsageStats = {

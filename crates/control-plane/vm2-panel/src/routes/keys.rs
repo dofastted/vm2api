@@ -5,6 +5,7 @@ use super::spec::*;
 pub const ROUTES: &[RouteSpec] = &[
     get("/api/panel/api-keys").done(),
     post("/api/panel/api-keys").done(),
+    post("/api/panel/api-keys/scope-preview").done(),
     patch("/api/panel/api-keys/:id").done(),
     delete("/api/panel/api-keys/:id").done(),
     post("/api/panel/api-keys/:id/reset-quota").done(),

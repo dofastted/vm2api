@@ -15,8 +15,8 @@
 
 use crate::{PlatformPreSanitizer, SanitizeError};
 use gateway_ir::{
-    AttemptDraft, AttemptIdMap, FenceProtectionMode, FlatStreamEvent, FlatTextVisitor, SlotContext,
-    TextSlotKind, TextVisitorScope,
+    AttemptDraft, AttemptIdMap, CodexFileScope, FenceProtectionMode, FlatStreamEvent,
+    FlatTextVisitor, SlotContext, TextSlotKind, TextVisitorScope,
 };
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -60,6 +60,90 @@ pub struct CustomRedactionRule {
     pub case_insensitive: bool,
 }
 
+/// The panel stores both fields, with the unused one empty. Its prefix and
+/// capture semantics differ from the gateway's native `custom_rules`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PanelRedactionRule {
+    pub kind: String,
+    pub prefix: String,
+    pub regex: String,
+}
+
+/// Translate only RE2 escapes. Consuming escaped pairs keeps `\\w` literal;
+/// nested bracket classes work both standalone and inside e.g. `[\w-]`.
+fn panel_regex(pattern: &str) -> String {
+    let mut expression = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            // RE2 treats && and ~~ in character classes as literal characters.
+            if matches!(ch, '&' | '~') {
+                expression.push('\\');
+            }
+            expression.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some(angle @ ('<' | '>')) => expression.push(angle),
+            Some('b') => expression.push_str(r"(?-u:\b)"),
+            Some('B') => expression.push_str(r"(?-u:\B)"),
+            Some('w') => expression.push_str("[A-Za-z0-9_]"),
+            Some('W') => expression.push_str("[^A-Za-z0-9_]"),
+            Some('d') => expression.push_str("[0-9]"),
+            Some('D') => expression.push_str("[^0-9]"),
+            Some('s') => expression.push_str(r"[\t\n\f\r ]"),
+            Some('S') => expression.push_str(r"[^\t\n\f\r ]"),
+            Some('Q') => {
+                let rest = chars.as_str();
+                let (literal, tail) = rest.split_once(r"\E").unwrap_or((rest, ""));
+                expression.push_str(&regex::escape(literal));
+                chars = tail.chars();
+            }
+            Some(other) => {
+                expression.push('\\');
+                expression.push(other);
+            }
+            None => expression.push('\\'),
+        }
+    }
+    expression
+}
+
+pub fn compile_panel_rule(prefix: &str, pattern: &str) -> Result<Regex, &'static str> {
+    let expression = match (prefix.is_empty(), pattern.is_empty()) {
+        (false, true) => format!(r"{}[A-Za-z0-9_-]{{8,}}", regex::escape(prefix)),
+        (true, false) => panel_regex(pattern),
+        _ => return Err("expected exactly one prefix or regex"),
+    };
+    let re = Regex::new(&expression).map_err(|_| "invalid or unsupported regular expression")?;
+    if re.is_match("") {
+        return Err("regular expression must not match the empty string");
+    }
+    Ok(re)
+}
+
+fn panel_rule_label(kind: &str) -> String {
+    let mut label = String::new();
+    for ch in kind.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if label.is_empty() && ch.is_ascii_digit() {
+                label.push_str("CUSTOM_");
+            }
+            label.push(ch.to_ascii_uppercase());
+        } else if !label.is_empty() && matches!(ch, '_' | '-' | ' ' | '.') {
+            label.push('_');
+        }
+        if label.len() == 24 {
+            break;
+        }
+    }
+    if label.is_empty() {
+        return "CUSTOM".to_owned();
+    }
+    label.trim_end_matches('_').to_owned()
+}
+
 /// Output placeholder syntax style.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -84,8 +168,13 @@ pub struct RedactorConfig {
     #[serde(default)]
     pub words: Vec<String>,
     /// Match `words` case-insensitively.
-    #[serde(default)]
+    #[serde(default, alias = "wordsAnyCase")]
     pub words_any_case: bool,
+    #[serde(default)]
+    pub rules: Vec<PanelRedactionRule>,
+    /// Panel exemptions compare the complete matched value ignoring case.
+    #[serde(default)]
+    pub allow: Vec<String>,
     /// Exact tokens exempted from redaction.
     #[serde(default)]
     pub allowlist: Vec<String>,
@@ -116,6 +205,8 @@ impl Default for RedactorConfig {
             personal: true,
             words: Vec::new(),
             words_any_case: false,
+            rules: Vec::new(),
+            allow: Vec::new(),
             allowlist: Vec::new(),
             literal_rules: Vec::new(),
             custom_rules: Vec::new(),
@@ -129,6 +220,7 @@ impl Default for RedactorConfig {
 enum CompiledCustomMatcher {
     Literal(String),
     Regex(Regex),
+    PanelRule(Regex),
 }
 
 #[derive(Clone, Debug)]
@@ -144,6 +236,7 @@ pub struct NativeRedactor {
     config: RedactorConfig,
     compiled_custom: Vec<CompiledCustomEntry>,
     allow_set: HashSet<String>,
+    panel_allow: HashSet<String>,
 }
 
 impl NativeRedactor {
@@ -155,6 +248,7 @@ impl NativeRedactor {
             config: RedactorConfig::default(),
             compiled_custom: Vec::new(),
             allow_set: HashSet::new(),
+            panel_allow: HashSet::new(),
         }
     }
 
@@ -171,6 +265,8 @@ impl NativeRedactor {
             personal: false,
             words: Vec::new(),
             words_any_case: false,
+            rules: Vec::new(),
+            allow: Vec::new(),
             allowlist: Vec::new(),
             literal_rules: rules,
             custom_rules: Vec::new(),
@@ -181,7 +277,7 @@ impl NativeRedactor {
 
     /// Builds a [`NativeRedactor`] from `config`. If any custom rule or limit is invalid, records
     /// the failure internally so `sanitize()` fails closed whenever `ctx.redaction_enabled == true`.
-    pub fn new(config: RedactorConfig) -> Self {
+    pub fn new(mut config: RedactorConfig) -> Self {
         if config.max_slice_bytes == 0 {
             return Self {
                 initialized: true,
@@ -189,6 +285,7 @@ impl NativeRedactor {
                 config,
                 compiled_custom: Vec::new(),
                 allow_set: HashSet::new(),
+                panel_allow: HashSet::new(),
             };
         }
 
@@ -304,6 +401,27 @@ impl NativeRedactor {
             }
         }
 
+        if init_error.is_none() && !config.rules.is_empty() {
+            config.placeholder_style = PlaceholderStyle::BracketLabeled;
+            for (i, rule) in config.rules.iter().enumerate() {
+                match compile_panel_rule(&rule.prefix, &rule.regex) {
+                    Ok(re) => compiled_custom.push(CompiledCustomEntry {
+                        label: panel_rule_label(&rule.kind),
+                        matcher: CompiledCustomMatcher::PanelRule(re),
+                    }),
+                    Err(reason) => {
+                        init_error = Some(format!("redaction.rules[{i}]: {reason}"));
+                        break;
+                    }
+                }
+            }
+        }
+
+        let panel_allow = config
+            .allow
+            .iter()
+            .map(|s| s.trim().to_lowercase())
+            .collect();
         let allow_set: HashSet<String> = config
             .allowlist
             .iter()
@@ -318,7 +436,39 @@ impl NativeRedactor {
             config,
             compiled_custom,
             allow_set,
+            panel_allow,
         }
+    }
+
+    /// Whether `text` carries anything this redactor would mask. The data boundary a third-party
+    /// consumer (e.g. the `claude-translation` plugin) must respect before sending text off-box:
+    /// a `true` answer means the text may not leave. Applies the same rules, allowlist and
+    /// existing-placeholder handling as [`NativeRedactor::sanitize`], but records nothing.
+    /// Fail-closed like `sanitize`: uninitialized, misconfigured, or oversized inputs are all
+    /// `true` — the text stays on the box.
+    pub fn would_redact(&self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        if !self.initialized || self.init_error.is_some() {
+            return true;
+        }
+        if text.len() > self.config.max_slice_bytes {
+            return true;
+        }
+        let has_any_detector = self.config.secrets
+            || self.config.personal
+            || !self.config.literal_rules.is_empty()
+            || !self.compiled_custom.is_empty();
+        if !has_any_detector {
+            return false;
+        }
+        let mut id_map = AttemptIdMap::default();
+        let mut counter = 1usize;
+        matches!(
+            self.mask_plain_slice(text, &mut id_map, &mut counter),
+            Cow::Owned(_)
+        )
     }
 
     fn mask_plain_slice<'a>(
@@ -352,6 +502,21 @@ impl NativeRedactor {
             match &entry.matcher {
                 CompiledCustomMatcher::Literal(needle) => {
                     collect_literal_matches(slice, needle, &entry.label, &mut candidates);
+                }
+                CompiledCustomMatcher::PanelRule(re) => {
+                    // kin-redact masks group 1 when it participated, otherwise the full match.
+                    for captures in re.captures_iter(slice) {
+                        let Some(value) = captures.get(1).or_else(|| captures.get(0)) else {
+                            continue;
+                        };
+                        if value.len() >= 4 {
+                            candidates.push(CandidateMatch {
+                                start: value.start(),
+                                end: value.end(),
+                                label: entry.label.clone(),
+                            });
+                        }
+                    }
                 }
                 CompiledCustomMatcher::Regex(re) => {
                     for m in re.find_iter(slice) {
@@ -405,11 +570,22 @@ impl NativeRedactor {
 
         let mut accepted: Vec<CandidateMatch> = Vec::with_capacity(candidates.len());
         let mut cursor = 0usize;
+        let mut allowed_end = 0usize;
         for cand in candidates {
-            if cand.start >= cursor {
-                cursor = cand.end;
-                accepted.push(cand);
+            // Sorted starts mean only fully contained matches may inherit an exemption.
+            if cand.start < cursor || cand.end <= allowed_end {
+                continue;
             }
+            let value = &slice[cand.start..cand.end];
+            if !self.panel_allow.is_empty() && self.panel_allow.contains(&value.to_lowercase()) {
+                allowed_end = cand.end;
+                continue;
+            }
+            cursor = cand.end;
+            accepted.push(cand);
+        }
+        if accepted.is_empty() {
+            return Cow::Borrowed(slice);
         }
 
         let mut out = String::with_capacity(slice.len() + accepted.len() * 16);
@@ -438,7 +614,7 @@ impl NativeRedactor {
         counter: &mut usize,
     ) -> Cow<'a, str> {
         if let Ok(mut parsed) = serde_json::from_str::<Value>(args_json) {
-            if self.mask_json_value(&mut parsed, id_map, counter) {
+            if self.mask_json_value(&mut parsed, id_map, counter, "", CodexFileScope::Mention) {
                 if let Ok(serialized) = serde_json::to_string(&parsed) {
                     return Cow::Owned(serialized);
                 }
@@ -472,7 +648,7 @@ impl NativeRedactor {
             return Ok(());
         }
         let mut counter = 1usize;
-        self.mask_json_value(val, id_map, &mut counter);
+        self.mask_json_value(val, id_map, &mut counter, "", CodexFileScope::Body);
         Ok(())
     }
 
@@ -506,9 +682,14 @@ impl NativeRedactor {
         val: &mut Value,
         id_map: &mut AttemptIdMap,
         counter: &mut usize,
+        key: &str,
+        scope: CodexFileScope,
     ) -> bool {
         match val {
             Value::String(s) => {
+                if scope.references_file(key, s) {
+                    return false;
+                }
                 if let Cow::Owned(masked) = self.mask_plain_slice(s, id_map, counter) {
                     *s = masked;
                     true
@@ -519,7 +700,7 @@ impl NativeRedactor {
             Value::Array(arr) => {
                 let mut changed = false;
                 for elem in arr {
-                    if self.mask_json_value(elem, id_map, counter) {
+                    if self.mask_json_value(elem, id_map, counter, key, scope) {
                         changed = true;
                     }
                 }
@@ -527,8 +708,22 @@ impl NativeRedactor {
             }
             Value::Object(map) => {
                 let mut changed = false;
-                for (_k, v) in map.iter_mut() {
-                    if self.mask_json_value(v, id_map, counter) {
+                let past_search =
+                    map.get("type").and_then(Value::as_str) == Some("file_search_call");
+                for (key, v) in map.iter_mut() {
+                    // Image payloads are opaque. The same keys in prompt variables and
+                    // tool arguments still carry user text.
+                    if matches!(
+                        (scope, key.as_str()),
+                        (
+                            CodexFileScope::Body,
+                            "image" | "images" | "mask" | "reference_images"
+                        ) | (CodexFileScope::Body | CodexFileScope::Content, "image_url")
+                    ) {
+                        continue;
+                    }
+                    let child = scope.field(key, past_search);
+                    if self.mask_json_value(v, id_map, counter, key, child) {
                         changed = true;
                     }
                 }
@@ -2035,6 +2230,16 @@ mod tests {
             "Contact alice@secret-corp.io about sk-proj-AbCdEfGhIjKlMnOpQrStUvWx12"
         );
         assert_eq!(val["nested"][0], "Bearer topsecret_token_value_12345");
+
+        let redactor = NativeRedactor::new(RedactorConfig {
+            words: vec!["Public".into()],
+            allow: vec!["PUBLIC".into()],
+            ..Default::default()
+        });
+        let args = r#"{ "value" : "Public" }"#;
+        let mut counter = 1;
+        let masked = redactor.mask_json_args_slice(args, &mut id_map, &mut counter);
+        assert_eq!(masked, args);
     }
     #[test]
     fn stop_safeguard_results_tool_ids_restore_for_client() {
@@ -2071,5 +2276,57 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn would_redact_fails_closed_like_sanitize() {
+        // Review 2.2: uninitialized, misconfigured, or oversized — all `true`, the text stays.
+        let unconfigured = NativeRedactor::unconfigured();
+        assert!(unconfigured.would_redact("普通中文"));
+        let broken = NativeRedactor::new(RedactorConfig {
+            custom_rules: vec![CustomRedactionRule {
+                label: "BAD".to_owned(),
+                mode: CustomRedactionMode::Regex,
+                pattern: "[unclosed(".to_owned(),
+                case_insensitive: false,
+            }],
+            ..RedactorConfig::default()
+        });
+        assert!(broken.would_redact("普通中文"));
+        let small = NativeRedactor::new(RedactorConfig {
+            max_slice_bytes: 8,
+            ..RedactorConfig::default()
+        });
+        assert!(small.would_redact("超过八个字节的普通中文文本"));
+        // 8 bytes: exactly at the limit, and nothing to mask in it.
+        assert!(!small.would_redact("12345678"));
+        // A configured redactor with no detectors at all masks nothing.
+        let empty = NativeRedactor::new(RedactorConfig {
+            secrets: false,
+            personal: false,
+            ..RedactorConfig::default()
+        });
+        assert!(!empty.would_redact("普通中文"));
+    }
+
+    #[test]
+    fn would_redact_mirrors_sanitize_hits_and_ignores_allowlist_and_placeholders() {
+        let redactor = NativeRedactor::new(RedactorConfig {
+            allowlist: vec!["AKIAIOSFODNN7EXAMPLE".to_owned()],
+            ..RedactorConfig::default()
+        });
+        // Built-in secret detector (same shapes `sanitize` masks).
+        assert!(redactor.would_redact("混合中文 Key: sk-proj-AbCdEfGhIjKlMnOpQrStUvWx12 请翻译"));
+        assert!(redactor.would_redact("Email: alice.dev@corp.io, Phone: +86-13800138000"));
+        // Allowlisted text is not sensitive here, exactly as in `sanitize`; the same shape
+        // without the allowlist entry is.
+        assert!(!redactor.would_redact("AKIAIOSFODNN7EXAMPLE is allowed"));
+        let strict = NativeRedactor::default_configured();
+        assert!(strict.would_redact("AKIAIOSFODNN7EXAMPLE is not allowed"));
+        // Existing placeholders are not re-flagged.
+        assert!(!redactor.would_redact("已脱敏 [[KIN_REDACT_0001]] 之后"));
+        // Plain text: nothing to mask.
+        assert!(!redactor.would_redact("普通中文文本 nothing special"));
+        assert!(!redactor.would_redact(""));
     }
 }

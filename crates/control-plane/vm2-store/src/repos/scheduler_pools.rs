@@ -372,6 +372,8 @@ impl KeyPoolBinding {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BoundKeySummary {
+    pub access_mode: Option<String>,
+    pub platforms: Option<Value>,
     pub api_key_id: String,
     pub pool_id: String,
     pub name: Option<String>,
@@ -388,6 +390,8 @@ impl BoundKeySummary {
     fn from_row(r: &Row) -> Self {
         let mode: String = r.get("pool_binding_mode");
         BoundKeySummary {
+            access_mode: r.get("access_mode"),
+            platforms: r.get("platforms"),
             api_key_id: r.get("api_key_id"),
             pool_id: r.get("pool_id"),
             name: r.get("name"),
@@ -601,9 +605,10 @@ pub struct BootstrapReport {
 
 const MEMBERS_BY_POOL: &str = "SELECT * FROM scheduler_pool_members WHERE pool_id = $1 ORDER BY member_order, node_type, node_id";
 const BOUND_KEY_SUMMARY_SELECT: &str = "SELECT b.api_key_id, b.pool_id, b.is_default, b.created_at, k.name, k.key_prefix, \
-     k.status, k.pool_binding_mode, k.max_concurrency, k.rpm, k.requests \
+     k.status, k.pool_binding_mode, k.max_concurrency, k.rpm, k.requests, \
+     to_jsonb(k)->>'access_mode' AS access_mode, to_jsonb(k)->'platforms' AS platforms \
      FROM api_key_pool_bindings b INNER JOIN api_keys k ON k.id = b.api_key_id";
-const UPDATE_KEY_DEFAULT_AND_VM_POOL: &str = "UPDATE api_keys SET default_pool_id = $1, vm_pool_id = CASE WHEN LOWER(TRIM(COALESCE(group_type, ''))) = 'gemini' THEN vm_pool_id ELSE $2 END WHERE id = $3";
+const UPDATE_KEY_DEFAULT_AND_VM_POOL: &str = "UPDATE api_keys SET default_pool_id = $1, vm_pool_id = CASE WHEN group_type = 'gemini' THEN vm_pool_id ELSE $2 END WHERE id = $3";
 const POOL_TABLES: &[&str] = &["scheduler_pools", "scheduler_pool_members"];
 
 /// `mapConstraint(error, { op })`.
@@ -652,7 +657,7 @@ async fn lock_standard_key(tx: &tokio_postgres::Transaction<'_>, id: &str) -> Re
 /// The caller holds the pool row FOR UPDATE so a concurrent binding cannot appear
 /// between the reference check and deletion (including the legacy VM pool mirror).
 pub async fn check_image_pool_delete(tx: &tokio_postgres::Transaction<'_>, id: &str) -> Result<()> {
-    if tx.query_opt("SELECT 1 FROM api_keys k WHERE to_jsonb(k)->>'key_mode'='image_only' AND (k.default_pool_id=$1 OR EXISTS (SELECT 1 FROM api_key_pool_bindings b WHERE b.api_key_id=k.id AND b.pool_id=$1)) LIMIT 1", &[&id]).await?.is_some() {
+    if tx.query_opt("SELECT 1 FROM api_keys k WHERE to_jsonb(k)->>'key_mode'='image_only' AND (k.default_pool_id=$1 OR k.vm_pool_id=$1 OR EXISTS (SELECT 1 FROM api_key_pool_bindings b WHERE b.api_key_id=k.id AND b.pool_id=$1)) LIMIT 1", &[&id]).await?.is_some() {
         return Err(image_binding_conflict());
     }
     Ok(())
@@ -1285,9 +1290,7 @@ impl SchedulerPoolsRepo {
     }
 
     pub async fn count_bound_keys(&self, pool_id: &str) -> Result<i64> {
-        // P1-7 (N3): Count live keys referencing `pool_id` via `api_key_pool_bindings` OR direct
-        // legacy `vm_pool_id` / `default_pool_id` columns (never treat legacy `vm_pool_id`-only
-        // keys as zero references!).
+        // Older keys can reference a pool directly without a binding row.
         self.count(
             "SELECT COUNT(DISTINCT k.id) AS n FROM api_keys k \
              WHERE k.deleted_at IS NULL \
@@ -1345,7 +1348,15 @@ impl SchedulerPoolsRepo {
                 unique.push(t);
             }
         }
+        let scoped: bool = tx
+            .query_one(
+                "SELECT access_mode IS NOT NULL FROM api_keys WHERE id=$1 FOR UPDATE",
+                &[&api_key_id],
+            )
+            .await?
+            .get(0);
         let resolved: Option<String> = match default_pool_id.filter(|d| !d.is_empty()) {
+            None if scoped => None,
             Some(d) if unique.iter().any(|u| u == d) => Some(d.to_string()),
             _ => unique.first().cloned(),
         };
@@ -1371,12 +1382,135 @@ impl SchedulerPoolsRepo {
         Ok(())
     }
 
+    /// Apply only the requested delta under the key lock. Replacing a previously
+    /// read list can resurrect a binding removed by a concurrent editor.
+    pub async fn change_resource_binding(
+        &self,
+        key: &str,
+        pool: &str,
+        bind: bool,
+        priority: bool,
+    ) -> Result<Committed<Vec<KeyPoolBinding>>> {
+        let mut conn = self.store.db().write().await?;
+        let tx = conn.transaction().await?;
+        if tx.query_opt("SELECT id FROM scheduler_pools WHERE id=$1 FOR SHARE", &[&pool]).await?.is_none()
+            || tx.query_opt("SELECT id FROM api_keys WHERE id=$1 AND access_mode IS NOT NULL AND deleted_at IS NULL FOR UPDATE", &[&key]).await?.is_none() {
+            return Err(StoreError::rejected("key_config_conflict", "密钥或分组池已更新"));
+        }
+        if bind {
+            if priority {
+                tx.execute(
+                    "UPDATE api_key_pool_bindings SET is_default=0 WHERE api_key_id=$1",
+                    &[&key],
+                )
+                .await?;
+            }
+            tx.execute("INSERT INTO api_key_pool_bindings(api_key_id,pool_id,is_default,created_at) VALUES($1,$2,$3,$4) ON CONFLICT(api_key_id,pool_id) DO UPDATE SET is_default=GREATEST(api_key_pool_bindings.is_default,EXCLUDED.is_default)", &[&key,&pool,&i32::from(priority),&self.store.now_iso()]).await?;
+        } else {
+            tx.execute(
+                "DELETE FROM api_key_pool_bindings WHERE api_key_id=$1 AND pool_id=$2",
+                &[&key, &pool],
+            )
+            .await?;
+        }
+        tx.execute("UPDATE api_keys SET default_pool_id=(SELECT pool_id FROM api_key_pool_bindings WHERE api_key_id=$1 AND is_default=1), updated_at=$2 WHERE id=$1", &[&key,&self.store.now_iso()]).await?;
+        let rows = tx.query("SELECT * FROM api_key_pool_bindings WHERE api_key_id=$1 ORDER BY is_default DESC,pool_id", &[&key]).await?;
+        tx.commit().await?;
+        Ok(committed(
+            rows.iter().map(KeyPoolBinding::from_row).collect(),
+            &["api_key_pool_bindings", "api_keys"],
+        ))
+    }
+
+    /// The single-pool panel edit must not replace a stale snapshot of the other bindings.
+    /// Serialize with deletion before locking the key, then update its legacy mirror in this tx.
+    pub async fn change_legacy_binding(
+        &self,
+        key: &str,
+        pool: &str,
+        bind: bool,
+        priority: bool,
+        requested_mode: Option<&str>,
+    ) -> Result<Committed<Vec<KeyPoolBinding>>> {
+        let mut conn = self.store.db().write().await?;
+        let tx = conn.transaction().await?;
+        if tx
+            .query_opt(
+                "SELECT id FROM scheduler_pools WHERE id=$1 FOR SHARE",
+                &[&pool],
+            )
+            .await?
+            .is_none()
+        {
+            return Err(StoreError::rejected("pool_not_found", "分组池不存在"));
+        }
+        let row = tx.query_opt(
+            "SELECT group_type, default_pool_id, pool_binding_mode, to_jsonb(k)->>'key_mode' \
+             FROM api_keys k WHERE id=$1 AND deleted_at IS NULL AND to_jsonb(k)->>'access_mode' IS NULL FOR UPDATE",
+            &[&key],
+        ).await?.ok_or_else(|| StoreError::rejected("key_config_conflict", "请刷新后按新范围修改分组池"))?;
+        if row.get::<_, Option<&str>>(3) == Some("image_only") {
+            return Err(image_binding_conflict());
+        }
+        let is_gemini = row.get::<_, Option<&str>>(0) == Some("gemini");
+        let old_default: Option<&str> = row.get(1);
+        let mode = requested_mode
+            .or_else(|| row.get::<_, Option<&str>>(2).filter(|s| !s.is_empty()))
+            .unwrap_or(if bind { "strict_pool" } else { "legacy_scope" });
+        if bind {
+            tx.execute(
+                "INSERT INTO api_key_pool_bindings (api_key_id,pool_id,is_default,created_at) \
+                 VALUES ($1,$2,0,$3) ON CONFLICT (api_key_id,pool_id) DO NOTHING",
+                &[&key, &pool, &self.store.now_iso()],
+            )
+            .await?;
+        } else {
+            tx.execute(
+                "DELETE FROM api_key_pool_bindings WHERE api_key_id=$1 AND pool_id=$2",
+                &[&key, &pool],
+            )
+            .await?;
+        }
+        let preferred = if bind && priority {
+            Some(pool)
+        } else {
+            old_default
+        };
+        let next: Option<String> = tx
+            .query_opt(
+                "SELECT pool_id FROM api_key_pool_bindings WHERE api_key_id=$1 \
+             ORDER BY (pool_id=$2) DESC, is_default DESC, (pool_id=$3) DESC, pool_id LIMIT 1",
+                &[&key, &preferred, &pool],
+            )
+            .await?
+            .map(|r| r.get(0));
+        tx.execute(
+            "UPDATE api_key_pool_bindings SET is_default=(pool_id=$2)::int WHERE api_key_id=$1",
+            &[&key, &next],
+        )
+        .await?;
+        let legacy = legacy_pool_id(next.as_deref());
+        let strict = bind && mode == "strict_pool" && !is_gemini;
+        tx.execute(
+            "UPDATE api_keys SET default_pool_id=$2, pool_binding_mode=$3, \
+             vm_pool_id=CASE WHEN $4 THEN vm_pool_id ELSE $5 END, \
+             group_type=CASE WHEN $6 THEN 'all' ELSE group_type END, \
+             allowed_vms=CASE WHEN $6 THEN '[]' ELSE allowed_vms END WHERE id=$1",
+            &[&key, &next, &mode, &is_gemini, &legacy, &strict],
+        )
+        .await?;
+        let rows = tx.query(
+            "SELECT * FROM api_key_pool_bindings WHERE api_key_id=$1 ORDER BY is_default DESC,pool_id",
+            &[&key],
+        ).await?;
+        tx.commit().await?;
+        Ok(committed(
+            rows.iter().map(KeyPoolBinding::from_row).collect(),
+            &["api_key_pool_bindings", "api_keys"],
+        ))
+    }
+
     /// `setKeyBindings(apiKeyId, poolIds, { defaultPoolId, bindingMode })`.
-    ///
-    /// P1-8 (N4): Obeys the canonical global PG lock order:
-    ///   Level 1: `vm2api:vm_pool_ref` advisory locks (sorted)
-    ///   Level 2: `api_keys` row (`FOR UPDATE`)
-    ///   Level 3: `api_key_pool_bindings` replace + `api_keys` mirror update
     pub async fn set_key_bindings(
         &self,
         api_key_id: &str,
@@ -1395,39 +1529,35 @@ impl SchedulerPoolsRepo {
             Some(d) if unique.iter().any(|u| u == d) => Some(d.to_string()),
             _ => unique.first().cloned(),
         };
+        let now = self.store.now_iso();
         {
             let mut conn = self.store.db().write().await?;
             let tx = conn.transaction().await?;
-            // Level 1: Acquire sorted pool advisory locks for EVERY touched pool BEFORE locking `api_keys`.
-            let mut lock_pools = unique.clone();
-            if let Some(ref p) = resolved {
-                lock_pools.push(p.clone());
-            }
-            lock_pools.sort();
-            lock_pools.dedup();
-            if !lock_pools.is_empty() {
-                self.store
-                    .api_keys()
-                    .acquire_pool_ref_advisory_locks_in_tx(&tx, &lock_pools)
-                    .await?;
-            }
-            // Level 2: Lock `api_keys` row BEFORE modifying `api_key_pool_bindings`.
-            let exists = tx
-                .query_opt(
-                    "SELECT id FROM api_keys WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
-                    &[&api_key_id],
-                )
+            self.store
+                .api_keys()
+                .acquire_pool_ref_advisory_locks_in_tx(&tx, &unique)
                 .await?;
-            if exists.is_some() {
-                self.set_key_bindings_in_tx(
-                    &tx,
-                    api_key_id,
-                    &unique,
-                    resolved.as_deref(),
-                    binding_mode,
-                )
-                .await?;
+            lock_standard_key(&tx, api_key_id).await?;
+            if tx.query_opt("SELECT 1 FROM api_keys k WHERE id=$1 AND to_jsonb(k)->>'access_mode' IS NOT NULL", &[&api_key_id]).await?.is_some() {
+                return Err(StoreError::rejected("key_config_conflict", "请刷新后按新范围修改分组池"));
             }
+            replace_bindings(&tx, api_key_id, &unique, resolved.as_deref(), &now).await?;
+            match binding_mode {
+                Some(mode) => {
+                    tx.execute(
+                        "UPDATE api_keys SET default_pool_id = $1, pool_binding_mode = $2 WHERE id = $3",
+                        &[&resolved, &mode, &api_key_id],
+                    )
+                    .await?
+                }
+                None => {
+                    tx.execute(
+                        "UPDATE api_keys SET default_pool_id = $1 WHERE id = $2",
+                        &[&resolved, &api_key_id],
+                    )
+                    .await?
+                }
+            };
             tx.commit().await?;
         }
         Ok(committed(
@@ -1445,16 +1575,7 @@ impl SchedulerPoolsRepo {
         self.remove_with_options(id, true, migrate_to).await
     }
 
-    /// Transactional pool deletion with explicit `force` intent (`P1-7 / N3` + `P1-8 / N4`):
-    ///
-    /// Strictly obeys the canonical global PG lock order shared by `bind`, `unbind`, `PATCH`, and
-    /// `reset-quota`:
-    ///   Level 1: sorted `vm2api:vm_pool_ref` advisory locks (`[id, target, ...promoted pools]`)
-    ///   Level 2: affected `api_keys` rows locked `FOR UPDATE` in sorted `id ASC` order
-    ///   Level 3: in-tx live reference check (aborting with `scheduler_pool_in_use` when `!force`
-    ///            and `migrate_to.is_none()` and ANY live binding or direct `vm_pool_id`/`default_pool_id`
-    ///            reference exists!) + `api_key_pool_bindings` + `api_keys` migration/updates +
-    ///            `scheduler_pools` delete.
+    /// Recheck references under the pool and key locks to close the gap after the panel preflight.
     pub async fn remove_with_options(
         &self,
         id: &str,
@@ -1469,8 +1590,6 @@ impl SchedulerPoolsRepo {
         if let Some(ref t) = target {
             pre_locked_pools.push(t.clone());
         }
-        pre_locked_pools.sort();
-        pre_locked_pools.dedup();
 
         let mut conn = self.store.db().write().await?;
         let mut attempt = 0u8;
@@ -1485,6 +1604,9 @@ impl SchedulerPoolsRepo {
                 .acquire_pool_ref_advisory_locks_in_tx(&tx, &pre_locked_pools)
                 .await?;
 
+            // VM pool PATCH locks its legacy row before updating the scheduler mirror.
+            tx.query_opt("SELECT id FROM vm_pools WHERE id=$1 FOR UPDATE", &[&id])
+                .await?;
             let locked = tx
                 .query(
                     "SELECT id FROM scheduler_pools WHERE id=$1 OR id=$2 ORDER BY id FOR UPDATE",
@@ -1592,14 +1714,24 @@ impl SchedulerPoolsRepo {
                         ));
                     }
                     pre_locked_pools.extend(missing);
-                    pre_locked_pools.sort();
-                    pre_locked_pools.dedup();
                     continue;
                 }
             }
 
-            // Level 3: Now we hold Level-1 locks on EVERY touched pool AND Level-2 `FOR UPDATE`
-            // locks on EVERY affected `api_keys` row in canonical sorted order.
+            // Migration is a new grant. Scoped keys lose only the source binding and must
+            // never enter the legacy migration or default promotion below.
+            tx.execute(
+                "UPDATE api_keys k SET default_pool_id = NULL WHERE default_pool_id = $1 \
+                 AND to_jsonb(k)->>'access_mode' IS NOT NULL",
+                &[&id],
+            )
+            .await?;
+            tx.execute(
+                "DELETE FROM api_key_pool_bindings b USING api_keys k WHERE b.pool_id = $1 \
+                 AND b.api_key_id = k.id AND to_jsonb(k)->>'access_mode' IS NOT NULL",
+                &[&id],
+            )
+            .await?;
             let bound = tx
                 .query(
                     "SELECT * FROM api_key_pool_bindings WHERE pool_id = $1 ORDER BY api_key_id ASC, is_default DESC",
@@ -1653,7 +1785,7 @@ impl SchedulerPoolsRepo {
                     }
                     let Some(krow) = tx
                         .query_opt(
-                            "SELECT default_pool_id, vm_pool_id, group_type FROM api_keys WHERE id = $1",
+                            "SELECT default_pool_id, vm_pool_id, group_type FROM api_keys k WHERE id = $1 AND to_jsonb(k)->>'access_mode' IS NULL",
                             &[kid],
                         )
                         .await?
@@ -1762,7 +1894,7 @@ impl SchedulerPoolsRepo {
                             "UPDATE api_keys SET \
                                default_pool_id = CASE WHEN default_pool_id = $1 THEN NULL ELSE default_pool_id END, \
                                vm_pool_id = CASE WHEN vm_pool_id = $1 THEN NULL ELSE vm_pool_id END \
-                             WHERE id = $2",
+                             WHERE id = $2 AND (default_pool_id = $1 OR vm_pool_id = $1)",
                             &[&id, kid],
                         )
                         .await?;
@@ -1783,10 +1915,15 @@ impl SchedulerPoolsRepo {
                 .execute("DELETE FROM scheduler_pools WHERE id = $1", &[&id])
                 .await
                 .map_err(|e| map_constraint(e.into(), true))?;
+            // A key writer could otherwise find the legacy mirror after the advisory lock drops.
+            tx.execute("DELETE FROM vm_pools WHERE id = $1", &[&id])
+                .await?;
             tx.commit().await?;
             return Ok(committed(
                 n > 0,
                 &[
+                    "vm_pools",
+                    "vm_pool_members",
                     "scheduler_pools",
                     "scheduler_pool_members",
                     "api_key_pool_bindings",
