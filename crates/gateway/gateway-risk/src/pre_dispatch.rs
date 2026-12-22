@@ -29,6 +29,7 @@ use scheduler_proto::PoolId;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
+pub use vm2_risk::upstream::beta_rejection_text;
 
 mod gemini_fingerprint;
 
@@ -539,6 +540,15 @@ pub fn classify_upstream_400_error(
         return Some(Upstream400Verdict {
             category: "capability_unsupported",
             reason: format!("{UPSTREAM_400_SESSION_REASON}:capability_unsupported"),
+            is_policy_refusal: false,
+            block_session: false,
+        });
+    }
+
+    if !is_third_party_client && beta_rejection_text(error_message).is_none() {
+        return Some(Upstream400Verdict {
+            category: "required_beta_missing",
+            reason: format!("{UPSTREAM_400_SESSION_REASON}:required_beta_missing"),
             is_policy_refusal: false,
             block_session: false,
         });
@@ -1759,6 +1769,7 @@ pub fn upstream_400_category_label(category: &str) -> &'static str {
         "message_structure_invalid" => "消息角色或空内容结构损坏",
         "tool_schema_invalid" => "工具 Schema 或参数校验失败",
         "state_reference_invalid" => "会话/响应引用 ID 已失效",
+        "required_beta_missing" => "缺少必需的 Beta 请求头",
         "beta_or_header_invalid" => "Beta 请求头或采样参数非法",
         "unknown" => "其他上游 400 请求错误",
         _ => "",
