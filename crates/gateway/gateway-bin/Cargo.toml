@@ -81,5 +81,8 @@ vm2-store.workspace = true
 webpki-roots.workspace = true
 zstd.workspace = true
 
+[build-dependencies]
+serde_json.workspace = true
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

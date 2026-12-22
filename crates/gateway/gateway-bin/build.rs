@@ -1,3 +1,4 @@
+use serde_json::Value;
 use std::{env, fs, io, path::PathBuf};
 
 fn main() -> io::Result<()> {
@@ -11,10 +12,23 @@ fn main() -> io::Result<()> {
         }
     }
     files.sort();
-    let manifests = files
-        .iter()
-        .map(fs::read_to_string)
-        .collect::<io::Result<Vec<_>>>()?;
+    let mut manifests = Vec::new();
+    for file in files {
+        let data = fs::read(&file)?;
+        let manifest: Value = serde_json::from_slice(&data).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: {err}", file.display()),
+            )
+        })?;
+        if manifest["schema"] != 1 || !manifest["routes"].is_array() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: expected schema 1 and routes array", file.display()),
+            ));
+        }
+        manifests.push(manifest);
+    }
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("extensions.json");
-    fs::write(output, format!("[{}]", manifests.join(",")))
+    fs::write(output, serde_json::to_vec(&manifests)?)
 }

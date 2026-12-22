@@ -15,6 +15,36 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 export const COPY_PAIRS = [['contracts/routes.json', 'crates/gateway/gateway-bin/assets/routes.json']]
 const SOURCE = 'contracts/extensions'
 const ASSETS = 'crates/gateway/gateway-bin/assets/extensions'
+// Keep in sync with CONTROL_PLANE_GROUPS and Compiled in route_manifest.rs.
+const CONTROL_PLANE_GROUPS = new Set(['panel', 'oauth', 'vm_cluster', 'gemini_host', 'billing_shop', 'integration'])
+
+function routeKey(method, pattern) {
+  const parts = pattern.split('/').filter(Boolean)
+  if (parts.includes('.') || parts.includes('..')) throw new Error(`invalid dot segment in ${method} ${pattern}`)
+  if (pattern === '*') return `${method.toUpperCase()} *`
+  const normalized = []
+  for (const part of parts) {
+    if (part.startsWith(':')) normalized.push('{}')
+    else normalized.push(part.replace(/\{[^}]*\}/, '{}'))
+    if (part === '**') break
+  }
+  return `${method.toUpperCase()} /${normalized.join('/')}`
+}
+
+function validateRoutes(routes, baseLength) {
+  const seen = new Set()
+  for (const [index, route] of routes.entries()) {
+    const extension = index >= baseLength
+    if (extension && !CONTROL_PLANE_GROUPS.has(route.group)) {
+      throw new Error(`unsupported extension group ${route.group} for ${route.path}`)
+    }
+    for (const pattern of [route.path, ...(route.aliases ?? [])]) {
+      const key = routeKey(route.method, pattern)
+      if (extension && seen.has(key)) throw new Error(`duplicate extension route ${route.method} ${pattern}`)
+      seen.add(key)
+    }
+  }
+}
 
 function extensionFiles(root, dir, surfaces = false) {
   const folder = path.join(root, dir)
@@ -27,12 +57,14 @@ function extensionFiles(root, dir, surfaces = false) {
 
 export function readContract(root, kind) {
   const doc = JSON.parse(fs.readFileSync(path.join(root, 'contracts', `${kind}.json`), 'utf8'))
+  const baseLength = doc[kind]?.length
   for (const name of extensionFiles(root, SOURCE, kind === 'surfaces')) {
     const file = path.join(root, SOURCE, name)
     const ext = JSON.parse(fs.readFileSync(file, 'utf8'))
     if (ext.schema !== 1 || !Array.isArray(ext[kind])) throw new Error(`${file}: expected schema 1 and ${kind} array`)
     doc[kind].push(...ext[kind])
   }
+  if (kind === 'routes') validateRoutes(doc.routes, baseLength)
   return doc
 }
 
@@ -419,6 +451,7 @@ export function findUncoveredRustIncludes(
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  readContract(REPO_ROOT, 'routes')
   const pairs = copyPairs(REPO_ROOT)
   const drift = findDrift(REPO_ROOT, pairs)
   for (const d of drift) {
