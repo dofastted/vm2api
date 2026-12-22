@@ -1537,6 +1537,13 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
             {"role": "user", "content": [
                 {"type": "document", "source": {"type": "file", "file_id": "file_lost"}}]}]}),
         ),
+        // An image model on `/v1/responses` is bridged to an image edit.
+        (
+            "/v1/responses",
+            json!({"model": "gpt-image-2", "stream": false, "input": [{"role": "user", "content": [
+                {"type": "input_text", "text": "edit"},
+                {"type": "input_image", "file_id": "file_lost"}]}]}),
+        ),
         ("/v1/images/edits", edit(json!({"file_id": "file_lost"}))),
         (
             "/v1/images/edits",
