@@ -54,7 +54,9 @@ async def tools():
                 'type': 'object',
                 'additionalProperties': False,
                 'required': ['path'],
-                'properties': {'path': {'type': 'string'}},
+                'properties': {
+                    'path': {'type': 'string', 'description': '用户选定且已授权的 MP4/WebM 本地路径。'}
+                },
             },
         ),
         types.Tool(
@@ -69,11 +71,25 @@ async def tools():
                 'additionalProperties': False,
                 'required': ['source_ref'],
                 'properties': {
-                    'source_ref': {'type': 'string', 'pattern': f'^{SOURCE}$'},
-                    'start': {'type': 'number', 'minimum': 0},
-                    'end': {'type': 'number', 'exclusiveMinimum': 0},
-                    'fps': {'type': 'number', 'exclusiveMinimum': 0},
+                    # Codex normalizes away pattern, numeric bounds and uniqueItems on the wire.
+                    'source_ref': {
+                        'type': 'string',
+                        'pattern': f'^{SOURCE}$',
+                        'description': '原样传入附件或 get_metadata 返回的 sediment://file_… 引用。',
+                    },
+                    'start': {'type': 'number', 'minimum': 0, 'description': '起始秒数，默认 0，非负。'},
+                    'end': {
+                        'type': 'number',
+                        'exclusiveMinimum': 0,
+                        'description': '结束秒数，大于 start，单个窗口最长 10800 秒。',
+                    },
+                    'fps': {
+                        'type': 'number',
+                        'exclusiveMinimum': 0,
+                        'description': '每秒采样帧数，须大于 0。',
+                    },
                     'resolution': {
+                        'description': '短边像素数或指定宽高，均为正整数。',
                         'oneOf': [
                             size,
                             {
@@ -82,14 +98,15 @@ async def tools():
                                 'required': ['width', 'height'],
                                 'properties': {'width': size, 'height': size},
                             },
-                        ]
+                        ],
                     },
                     'modalities': {
                         'type': 'array',
+                        'description': '每种模态最多一次，空数组仅取元数据。',
                         'uniqueItems': True,
                         'items': {'enum': ['frames', 'audio']},
                     },
-                    'cursor': {'type': 'string'},
+                    'cursor': {'type': 'string', 'description': '续页时原样传入上一页的 next_cursor。'},
                 },
             },
         ),

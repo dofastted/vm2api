@@ -4,6 +4,7 @@ import asyncio
 import importlib.util
 import json
 import os
+import tomllib
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -82,9 +83,14 @@ class VideoTests(unittest.IsolatedAsyncioTestCase):
             self.selection.open(str(self.clip))
 
     async def test_stdio_decline_and_missing_path(self):
+        docs = (SCRIPT.parents[1] / 'docs/API.md').read_text()
+        start = docs.index('[mcp_servers.vm2api_video]\n')
+        snippet = docs[start : docs.index('```', start)]
+        config = tomllib.loads(snippet)['mcp_servers']['vm2api_video']
+        self.assertCountEqual(config['omit_tools_from'], ['deferred', 'code_mode'])
         (self.root / 'config.toml').write_text(
             'model="gpt-6.3-astra"\n[model_providers.vm2api]\n'
-            'base_url="https://gateway.test/v1"\nenv_key="VM2API_KEY"\n'
+            'base_url="https://gateway.test/v1"\nenv_key="VM2API_KEY"\n' + snippet
         )
         params = StdioServerParameters(
             command=video.sys.executable,
@@ -102,9 +108,18 @@ class VideoTests(unittest.IsolatedAsyncioTestCase):
             ClientSession(*pipes, elicitation_callback=decline) as client,
         ):
             await client.initialize()
-            self.assertEqual(
-                [t.name for t in (await client.list_tools()).tools], ['get_metadata', 'video_view']
+            metadata, view = (await client.list_tools()).tools
+            self.assertEqual([metadata.name, view.name], ['get_metadata', 'video_view'])
+            self.assertEqual(metadata.inputSchema['required'], ['path'])
+            self.assertEqual(view.inputSchema['required'], ['source_ref'])
+            self.assertCountEqual(
+                view.inputSchema['properties'],
+                ['source_ref', 'start', 'end', 'fps', 'resolution', 'modalities', 'cursor'],
             )
+            for tool in (metadata, view):
+                self.assertTrue(tool.description)
+                for parameter in tool.inputSchema['properties'].values():
+                    self.assertTrue(parameter.get('description'))
             missing = await client.call_tool('get_metadata', {'path': ''})
             self.assertTrue(missing.isError)
             assert missing.content[0].type == 'text'
