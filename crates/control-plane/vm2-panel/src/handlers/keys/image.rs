@@ -60,6 +60,25 @@ fn editor(state: &PanelState) -> Result<&dyn ImageKeys, KeyError> {
         })
 }
 
+pub(super) fn check_version(
+    state: &PanelState,
+    auth: &AuthContext,
+    version: &str,
+    header: Option<&str>,
+) -> Result<(), KeyError> {
+    if header != Some(version) && header != Some(format!("\"{version}\"").as_str()) {
+        return Err(KeyError::new(
+            "image_config_conflict",
+            "密钥配置已更新，请刷新并重新打开编辑器",
+        )
+        .with_status(409));
+    }
+    if is_delegated(auth) {
+        editor(state)?;
+    }
+    Ok(())
+}
+
 pub(super) async fn read_body(body: Body) -> Result<Value, KeyError> {
     let body = read_finite_json_body(body, API_KEY_BODY_MAX)
         .await
@@ -306,6 +325,7 @@ pub(super) async fn save(
     require_admin(auth)?;
     let repo = data.store.api_keys();
     if let Some((id, _)) = edit
+        && !is_delegated(auth)
         && body == json!({"status":"disabled"})
     {
         let Some(record) = repo
@@ -322,6 +342,13 @@ pub(super) async fn save(
             add_policy(&mut view, &record, &pools);
         }
         return Ok(json(StatusCode::OK, &json!({"ok":true,"item":view})));
+    }
+    if edit.is_some()
+        && is_delegated(auth)
+        && let Some(map) = body.as_object_mut()
+        && let Some(quota) = map.remove("quota")
+    {
+        map.entry("quota_usd").or_insert(quota);
     }
     check_fields(&body)?;
     if let Some(days) = body.get("expires_in_days") {
@@ -347,12 +374,12 @@ pub(super) async fn save(
             return Ok(not_found());
         };
         let version = old.image_config_version(&pools);
-        if header != Some(version.as_str()) && header != Some(format!("\"{version}\"").as_str()) {
-            return Err(KeyError::new(
-                "image_config_conflict",
-                "密钥配置已更新，请刷新并重新打开编辑器",
-            )
-            .with_status(409));
+        check_version(state, auth, &version, header)?;
+        // An exact list replay is a versioned read. Avoid changing updated_at or billing.
+        if is_delegated(auth) && body.as_object().is_some_and(|m| m.is_empty()) {
+            let mut item = public_key_view(&rec_json(&old), false, data);
+            add_policy(&mut item, &old, &pools);
+            return Ok(json(StatusCode::OK, &json!({"ok":true,"item":item})));
         }
         if let Some(name) = body["name"]
             .as_str()

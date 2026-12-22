@@ -43,6 +43,15 @@ pub struct IntegrationDelegated;
 #[derive(Clone, Debug)]
 pub struct IntegrationTokenId(pub String);
 
+/// Capabilities supplied by the authenticated in-process dispatcher, never from HTTP headers.
+#[derive(Clone, Default)]
+pub struct IntegrationPermissions {
+    pub read_endpoints: bool,
+    pub read_keys: bool,
+    pub manage_all_keys: bool,
+    pub key_scope_guard: Option<vm2_store::repos::api_keys::KeyScopeGuard>,
+}
+
 /// Optional transport facts the embedding server may attach (`req.socket`).
 #[derive(Clone, Debug, Default)]
 pub struct TransportInfo {
@@ -563,11 +572,6 @@ pub async fn gate(State(state): State<PanelState>, mut req: Request, next: Next)
         }
         if let Ok(plan) = mutation_plan(&method, &path) {
             let sync = should_sync_scheduler(&method, &path);
-            if plan.is_some() || sync {
-                state
-                    .mutations
-                    .on_mutation(&method, &path, plan.as_ref(), sync);
-            }
             if let (Some(p), Some(d)) = (plan.as_ref(), state.data.as_ref()) {
                 if p.namespaces.contains(&"panel") {
                     d.key_list_cache.invalidate_namespace("panel");
@@ -586,6 +590,12 @@ pub async fn gate(State(state): State<PanelState>, mut req: Request, next: Next)
                 if p.namespaces.contains(&"panel") {
                     d.pool_cache.invalidate_namespace("panel");
                 }
+            }
+            // A new outer generation must never be populated from a pre-write panel snapshot.
+            if plan.is_some() || sync || (method != "GET" && path.starts_with("/api/panel/pools")) {
+                state
+                    .mutations
+                    .on_mutation(&method, &path, plan.as_ref(), sync);
             }
         }
     }
@@ -782,7 +792,26 @@ mod mutation_cache_tests {
     use std::sync::Arc;
     use tower::ServiceExt as _;
 
+    struct CheckInvalidated(Arc<P10Deps>);
+
+    impl crate::services::MutationObserver for CheckInvalidated {
+        fn on_mutation(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&crate::mutation::MutationPlan>,
+            _: bool,
+        ) {
+            assert_eq!(
+                self.0.pool_cache.metrics()["l1"]["size"],
+                0,
+                "outer invalidation ran before the dashboard was cleared"
+            );
+        }
+    }
+
     fn state() -> PanelState {
+        let deps = Arc::new(P10Deps::new(&std::env::temp_dir()));
         PanelStateBuilder::new(
             PanelConfig::from_env(Env::from_pairs([
                 ("VM2API_API_KEY", "test-master-key"),
@@ -793,7 +822,8 @@ mod mutation_cache_tests {
             Arc::new(MemoryUsers::new()),
             Arc::new(MemorySessions::new()),
         )
-        .p10(Arc::new(P10Deps::new(&std::env::temp_dir())))
+        .mutations(Arc::new(CheckInvalidated(deps.clone())))
+        .p10(deps)
         .build()
     }
 

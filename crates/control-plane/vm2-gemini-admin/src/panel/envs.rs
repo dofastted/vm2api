@@ -1382,6 +1382,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inventory_observer_sees_the_new_generation_after_invalidation() {
+        let f = fixture();
+        get(&f.panel).await;
+        let epoch = f.panel.inv.lock().epoch;
+        let panel = Arc::downgrade(&f.panel);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        f.panel.on_inventory_invalidated(Arc::new(move || {
+            let panel = panel.upgrade().unwrap();
+            let state = panel.inv.try_lock().unwrap();
+            assert_eq!(state.epoch, epoch + 1);
+            assert!(state.cache.is_none());
+            counter.fetch_add(1, Ordering::Relaxed);
+        }));
+        f.panel.invalidate_inventory_cache(Some("env-1"));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
     async fn inventory_reads_each_collaborator_once_per_request_not_per_environment() {
         let f = fixture();
         let ans = get(&f.panel).await;

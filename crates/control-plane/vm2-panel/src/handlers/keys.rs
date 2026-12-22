@@ -662,7 +662,10 @@ fn store_err(e: vm2_store::StoreError) -> KeyError {
     }
     match e {
         vm2_store::StoreError::Rejected {
-            code: code @ ("image_billing_inflight" | "image_key_binding_conflict"),
+            code:
+                code @ ("image_billing_inflight"
+                | "image_key_binding_conflict"
+                | "image_config_conflict"),
             message,
         } => KeyError::new(code, message).with_status(409),
         vm2_store::StoreError::Rejected { code, message } => KeyError::new(code, message),
@@ -1252,16 +1255,36 @@ async fn reset_quota(
 async fn delete_key(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
+    Extension(meta): Extension<RequestMeta>,
     Path(id): Path<String>,
 ) -> Response {
     let data = match data_of(&state) {
         Ok(d) => d,
         Err(e) => return e.into_response(),
     };
-    if let Err(r) = owned(data, &auth, &id).await {
-        return *r;
-    }
-    match data.store.api_keys().remove(&id).await {
+    let current = match owned(data, &auth, &id).await {
+        Ok(r) => r,
+        Err(r) => return *r,
+    };
+    let repo = data.store.api_keys();
+    let deleted = if is_delegated(&auth) && current["key_mode"] == "image_only" {
+        let (key, pools) = match repo.panel_keys(Some(&id)).await {
+            Ok(mut keys) => match keys.pop() {
+                Some(row) => row,
+                None => return not_found(),
+            },
+            Err(_) => return key_failure(image::unavailable(), None),
+        };
+        let version = key.image_config_version(&pools);
+        if let Err(e) = image::check_version(&state, &auth, &version, meta.headers.get("if-match"))
+        {
+            return key_failure(e, None);
+        }
+        repo.remove_with_version(&id, Some(&version)).await
+    } else {
+        repo.remove(&id).await
+    };
+    match deleted {
         Ok(true) => {}
         Ok(false) => return not_found(),
         Err(e @ vm2_store::StoreError::Rejected { .. }) => return key_failure(store_err(e), None),
@@ -1461,12 +1484,15 @@ fn coerce_record(v: &Value) -> Result<ApiKeyRecord, KeyError> {
 async fn create_key(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
+    permissions: Option<Extension<crate::app::IntegrationPermissions>>,
     body: Body,
 ) -> Response {
     let data = match data_of(&state) {
         Ok(d) => d,
         Err(e) => return e.into_response(),
     };
+    let scoped = scoped_data(data, permissions);
+    let data = scoped.as_ref().unwrap_or(data);
     let body = match image::read_body(body).await {
         Ok(body) => body,
         Err(e) => return key_failure(e, None),
@@ -1960,11 +1986,23 @@ async fn apply_update(
     Ok(updated.as_ref().map(rec_json))
 }
 
+fn scoped_data(
+    data: &PanelData,
+    permissions: Option<Extension<crate::app::IntegrationPermissions>>,
+) -> Option<PanelData> {
+    let guard = permissions?.0.key_scope_guard?;
+    Some(PanelData {
+        store: data.store.with_key_scope_guard(guard),
+        ..data.clone()
+    })
+}
+
 /// `PATCH /api/panel/api-keys/:id`.
 async fn update_key(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
     Extension(meta): Extension<RequestMeta>,
+    permissions: Option<Extension<crate::app::IntegrationPermissions>>,
     Path(id): Path<String>,
     body: Body,
 ) -> Response {
@@ -1972,6 +2010,8 @@ async fn update_key(
         Ok(d) => d,
         Err(e) => return e.into_response(),
     };
+    let scoped = scoped_data(data, permissions);
+    let data = scoped.as_ref().unwrap_or(data);
     let current = match owned(data, &auth, &id).await {
         Ok(r) => r,
         Err(r) => return *r,
@@ -1992,7 +2032,8 @@ async fn update_key(
     }
     if current["key_mode"] == "image_only" {
         // PR3's legacy quota-only PATCH uses USD here. It cannot alter the model or price policy.
-        if body.as_object().is_some_and(|map| map.len() == 1)
+        if !is_delegated(&auth)
+            && body.as_object().is_some_and(|map| map.len() == 1)
             && body["quota"].as_f64().is_some_and(|v| v >= 0.)
             && meta.headers.get("if-match").is_none()
         {
@@ -3251,6 +3292,7 @@ mod p0_keys_cache_tests {
                 State(state.clone()),
                 Extension(session_auth("alice", "user", "u-a")),
                 Extension(meta_with("", None)),
+                None,
                 Path(id.to_owned()),
                 Body::from(patch.to_string()),
             )

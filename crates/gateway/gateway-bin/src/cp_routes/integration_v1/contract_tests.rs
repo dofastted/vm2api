@@ -13,19 +13,58 @@ fn runtime(store: Vm2Store, panel: Router) -> IntegrationRuntime {
     IntegrationRuntime::new(store, mode, panel, None)
 }
 
+async fn set_scopes(store: &Vm2Store, scopes: &[&str]) {
+    let mut tokens = store
+        .settings()
+        .get(INTEGRATION_TOKENS_KEY)
+        .await
+        .unwrap()
+        .unwrap();
+    tokens[0]["scopes"] = json!(scopes);
+    store
+        .settings()
+        .set(INTEGRATION_TOKENS_KEY, &tokens)
+        .await
+        .unwrap();
+}
+
+fn key_panel(store: &Vm2Store) -> Router {
+    let state = PanelStateBuilder::new(
+        vm2_panel::config::PanelConfig::from_env(PanelEnv::from_process()),
+        Arc::new(MemorySettings::new()),
+        Arc::new(MemoryUsers::new()),
+        Arc::new(MemorySessions::new()),
+    )
+    .data(PanelData::new(store.clone(), Arc::new(NoSlots)))
+    .build();
+    vm2_panel::app::panel_app(state)
+}
+
 async fn send(
     rt: &IntegrationRuntime,
     method: &str,
     path: &str,
     body: Value,
 ) -> (StatusCode, Value) {
-    let request = Request::builder()
+    send_with_version(rt, method, path, body, None).await
+}
+
+async fn send_with_version(
+    rt: &IntegrationRuntime,
+    method: &str,
+    path: &str,
+    body: Value,
+    version: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut request = Request::builder()
         .method(method)
         .uri(format!("{INTEGRATION_PREFIX}/{path}"))
         .header("x-integration-token", DISPATCH_TOKEN)
-        .header("content-type", "application/json")
-        .body(Body::from(body.to_string()))
-        .unwrap();
+        .header("content-type", "application/json");
+    if let Some(v) = version {
+        request = request.header(header::IF_MATCH, v);
+    }
+    let request = request.body(Body::from(body.to_string())).unwrap();
     let response = rt.dispatch(request).await;
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
@@ -35,8 +74,8 @@ async fn send(
 #[test]
 fn api_key_create_forwards_pool_binding_fields_and_rejects_plaintext() {
     let input = json!({"pool_binding_mode":"strict_pool","default_pool_id":"p1","allowed_pool_ids":["p1"],
-        "vm_pool_id":"old","access_mode":"scoped","platforms":["google"],"note":"ok","group_id":"g",
-        "default_concurrency":4,"device_id_trust":"trusted","key_mode":"standard"});
+        "vm_pool_id":"old","access_mode":"scoped","platforms":["google"],"group_id":"g",
+        "max_concurrency":4,"device_id_trust":"trusted","key_mode":"standard"});
     assert_eq!(
         sanitize_api_key_write_body(&input, true, false, None).unwrap(),
         input
@@ -52,6 +91,22 @@ fn api_key_create_forwards_pool_binding_fields_and_rejects_plaintext() {
         }
     }
     for create in [true, false] {
+        assert_eq!(
+            sanitize_api_key_write_body(&json!({"note":"unsupported"}), create, true, None)
+                .unwrap_err()
+                .code,
+            "unsupported_field"
+        );
+        assert_eq!(
+            sanitize_api_key_write_body(
+                &json!({"max_concurrency":3,"default_concurrency":7}),
+                create,
+                true,
+                None
+            )
+            .unwrap(),
+            json!({"max_concurrency":3})
+        );
         let safe = sanitize_api_key_write_body(
             &json!({"extension_only":"x","unknown":1}),
             create,
@@ -61,6 +116,38 @@ fn api_key_create_forwards_pool_binding_fields_and_rejects_plaintext() {
         .unwrap();
         assert_eq!(safe, json!({}));
     }
+}
+
+#[test]
+fn reserved_owners_are_never_tenant_scope() {
+    for reserved in [
+        gateway_store::PLATFORM_OWNER_SENTINEL,
+        gateway_store::UNOWNED_DENY_SENTINEL,
+        gateway_store::NO_ELIGIBLE_NODE_SENTINEL,
+    ] {
+        let body = json!({"owner_id":format!(" {reserved} "),"access_mode":"all"});
+        for global in [true, false] {
+            assert_eq!(
+                sanitize_api_key_write_body(&body, true, global, None)
+                    .unwrap_err()
+                    .status,
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert!(
+            sanitize_api_key_write_body(&json!({"name":"rename"}), false, false, Some(&body))
+                .is_err()
+        );
+    }
+    assert!(
+        sanitize_api_key_write_body(
+            &json!({"owner_id":"tenant","access_mode":"all"}),
+            true,
+            false,
+            None
+        )
+        .is_ok()
+    );
 }
 
 #[test]
@@ -190,9 +277,14 @@ fn route_table_matches_contracts() {
 async fn vm_create_zone_vm_patch_user_id_gemini_supplier_and_unknown_field_contracts() {
     let Some(url) = test_pg_url() else { return };
     let (store, _pool, cleanup) = dispatch_store(&url, "forward").await;
-    let panel = Router::new().fallback(|axum::Json(body): axum::Json<Value>| async move {
-        axum::Json(json!({"ok":true,"data":body}))
-    });
+    let panel = Router::new().fallback(
+        |uri: axum::http::Uri, axum::Json(body): axum::Json<Value>| async move {
+            if uri.path().ends_with("/gemini/environments/g") {
+                assert_eq!(body["supplier_email"], "e");
+            }
+            axum::Json(json!({"ok":true,"data":body}))
+        },
+    );
     let rt = runtime(store, panel);
     for (method, path, expected) in [
         (
@@ -210,7 +302,7 @@ async fn vm_create_zone_vm_patch_user_id_gemini_supplier_and_unknown_field_contr
         (
             "PATCH",
             "gemini/environments/g",
-            json!({"weight":2,"computer_profile":{},"subscription_expires_at":null,"supplier":"s","supplier_id":"i","supplier_name":"a","supplier_email":"e","supplier_tier":"b","external_source":"manual"}),
+            json!({"weight":2,"subscription_expires_at":null,"supplier":"s","supplier_id":"i","supplier_name":"a","supplier_tier":"b","external_source":"manual"}),
         ),
         (
             "PATCH",
@@ -219,11 +311,23 @@ async fn vm_create_zone_vm_patch_user_id_gemini_supplier_and_unknown_field_contr
         ),
     ] {
         let mut input = expected.clone();
+        if path == "gemini/environments/g" {
+            input["supplier_email"] = json!("e");
+        }
         input["unknown"] = json!(1);
         let (status, resp) = send(&rt, method, path, input).await;
         assert_eq!(status, StatusCode::OK, "{path}: {resp}");
         assert_eq!(resp["data"], expected, "{path}");
     }
+    let (status, body) = send(
+        &rt,
+        "PATCH",
+        "gemini/environments/g",
+        json!({"computer_profile":{}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "unsupported_field");
     cleanup.await;
 }
 
@@ -234,16 +338,8 @@ async fn api_key_default_pool_access_mode_quota_requests_rpm_precedence_and_get_
     let conn = pool.get().await.unwrap();
     let now = vm2_panel::jscompat_local::iso_from_ms(store.now_ms());
     conn.execute("INSERT INTO scheduler_pools(id,slug,name,description,enabled,provider_scope,created_at,updated_at) VALUES ('pool-strict-1','pool-strict-1','Pool','',1,'mixed',$1,$1)",&[&now]).await.unwrap();
-    let state = PanelStateBuilder::new(
-        vm2_panel::config::PanelConfig::from_env(PanelEnv::from_process()),
-        Arc::new(MemorySettings::new()),
-        Arc::new(MemoryUsers::new()),
-        Arc::new(MemorySessions::new()),
-    )
-    .data(PanelData::new(store.clone(), Arc::new(NoSlots)))
-    .build();
-    let rt = runtime(store, vm2_panel::app::panel_app(state));
-    let (status,body)=send(&rt,"POST","api-keys",json!({"name":"precedence","pool_binding_mode":"strict_pool","default_pool_id":"pool-strict-1","vm_pool_id":"ignored","quota_requests":12,"quota":20,"rpm":23,"rate_limit_rpm":40})).await;
+    let rt = runtime(store.clone(), key_panel(&store));
+    let (status,body)=send(&rt,"POST","api-keys",json!({"name":"precedence","pool_binding_mode":"strict_pool","default_pool_id":"pool-strict-1","vm_pool_id":"ignored","quota_requests":12,"quota":20,"rpm":23,"rate_limit_rpm":40,"default_concurrency":4})).await;
     assert_eq!(status, StatusCode::CREATED, "{}", body["error"]);
     let id = body["data"]["id"].as_str().unwrap();
     let row = || {
@@ -256,6 +352,7 @@ async fn api_key_default_pool_access_mode_quota_requests_rpm_precedence_and_get_
     assert_eq!(before["default_pool_id"], "pool-strict-1");
     assert_eq!(before["quota_requests"], 12);
     assert_eq!(before["rpm"], 23);
+    assert_eq!(before["max_concurrency"], 4);
     let (_, list) = send(&rt, "GET", "api-keys", Value::Null).await;
     let item = list["data"]["items"][0].clone();
     assert_eq!(item["id"], id);
@@ -263,6 +360,18 @@ async fn api_key_default_pool_access_mode_quota_requests_rpm_precedence_and_get_
     assert_eq!(status, StatusCode::OK, "{}", patched["error"]);
     let after: Value = row().await.unwrap().get(0);
     assert!(before == after, "GET -> PATCH changed the persisted row");
+    let (status, response) = send(
+        &rt,
+        "PATCH",
+        &format!("api-keys/{id}"),
+        json!({"default_concurrency":5}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", response["error"]);
+    assert_eq!(
+        row().await.unwrap().get::<_, Value>(0)["max_concurrency"],
+        5
+    );
     let (status,body)=send(&rt,"POST","api-keys",json!({"name":"scoped","access_mode":"scoped","platforms":["openai"],"pool_binding_mode":"legacy_scope","vm_pool_id":"ignored"})).await;
     assert_eq!(status, StatusCode::CREATED, "{}", body["error"]);
     assert_eq!(body["data"]["access_mode"], "scoped");
@@ -280,9 +389,9 @@ async fn vm_gemini_and_endpoint_get_then_patch_roundtrip_is_noop() {
     let panel=Router::new().fallback(move |req:Request<Body>| {
         if req.method()!=HttpMethod::GET {count.fetch_add(1,Ordering::Relaxed);}
         let data=match req.uri().path() {
-            "/api/panel/vms"=>json!({"vms":[{"id":"a","machine":{"memory":2048},"owner_user_id":"u","status":"running"}]}),
-            "/api/panel/gemini"=>json!({"environments":[{"id":"a","weight":10,"computer_profile":{},"supplier_id":"s"}]}),
-            "/api/panel/api-endpoints"=>json!({"items":[{"id":"a","models":["m"],"api_key_entries":[{"id":"k","api_key":"secret"}]}]}),
+            "/api/panel/vms"=>json!({"vms":[{"id":"a","machine":{"memory":2048},"owner_user_id":"u","status":"running","proxy":{"username":"secret","password":"secret"},"supplier":{"email":"secret"}}]}),
+            "/api/panel/gemini"=>json!({"environments":[{"id":"a","weight":10,"computer_profile":{},"supplier_id":"s","supplier_email":"secret"}]}),
+            "/api/panel/api-endpoints"=>json!({"items":[{"id":"a","models":["m"],"headers":{"X-Private":"secret"},"supplier":{"supplier_email":"secret"},"api_key_entries":[{"id":"k","api_key":"secret","proxy_url":"socks5://secret:secret@host"}]}]}),
             _=>Value::Null,
         };
         async move {axum::Json(json!({"ok":true,"data":data}))}
@@ -294,6 +403,7 @@ async fn vm_gemini_and_endpoint_get_then_patch_roundtrip_is_noop() {
         ("api-endpoints", "items"),
     ] {
         let (_, list) = send(&rt, "GET", path, Value::Null).await;
+        assert!(!list.to_string().contains("secret"), "{path}");
         let item = list["data"][field][0].clone();
         assert_eq!(item["id"], "a");
         let (status, reply) = send(&rt, "PATCH", &format!("{path}/a"), item.clone()).await;
@@ -303,5 +413,252 @@ async fn vm_gemini_and_endpoint_get_then_patch_roundtrip_is_noop() {
     }
     send(&rt, "PATCH", "vms/a", json!({"id":"a","name":"changed"})).await;
     assert_eq!(writes.load(Ordering::Relaxed), 1);
+    cleanup.await;
+}
+
+#[tokio::test]
+async fn delegated_sources_pool_bindings_and_node_details_are_scoped() {
+    let Some(url) = test_pg_url() else { return };
+    let (store, _pool, cleanup) = dispatch_store(&url, "permissions").await;
+    let panel = Router::new().fallback(|req: Request<Body>| async move {
+        let permissions = req.extensions().get::<IntegrationPermissions>().unwrap();
+        let data = match req.uri().path() {
+            "/api/panel/suppliers" => json!({"endpoint_count":usize::from(permissions.read_endpoints)}),
+            "/api/panel/cluster/nodes" => json!({"items":[{"id":"n1","name":"n","created_by":"private","ssh_host":"private","direct_link":{"key":"private"}}]}),
+            "/api/panel/dashboard" => json!({"vms":[{"id":"a","supplier":{"supplier_email":"private","email":"private"},"credential_lifecycle":{"status":"active","loaded_at":"now","last_reason":"login","email":"private"}}]}),
+            _ => json!({"item":{"bound_keys":["private"]},"items":[{"bound_keys":["private"]}]}),
+        };
+        axum::Json(json!({"ok":true,"data":data}))
+    });
+    let rt = runtime(store.clone(), panel);
+    assert_eq!(
+        send(&rt, "GET", "suppliers", Value::Null).await.1["data"]["endpoint_count"],
+        1
+    );
+    assert!(
+        send(&rt, "GET", "pools", Value::Null).await.1["data"]["items"][0]["bound_keys"].is_array()
+    );
+    set_scopes(&store, &["vms:read", "vms:write", "overview:read"]).await;
+    let hash = hmac_hex(&hash_secret(&PanelEnv::from_process()), DISPATCH_TOKEN);
+    store
+        .settings()
+        .touch_integration_token(INTEGRATION_TOKENS_KEY, 0, &hash, "2026-12-22T00:00:00.000Z")
+        .await
+        .unwrap();
+    let tokens = store
+        .settings()
+        .get(INTEGRATION_TOKENS_KEY)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(tokens[0]["last_used_at"].is_string());
+    assert_eq!(
+        send(&rt, "GET", "suppliers", Value::Null).await.1["data"]["endpoint_count"],
+        0
+    );
+    for (method, path) in [
+        ("GET", "pools"),
+        ("GET", "pools/p"),
+        ("POST", "pools"),
+        ("PATCH", "pools/p"),
+        ("PUT", "pools/p/members"),
+        ("GET", "cluster/nodes?include_created_by=1"),
+        ("GET", "overview"),
+    ] {
+        let (status, body) = send(&rt, method, path, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        assert!(
+            !body.to_string().contains("private"),
+            "{method} {path}: {body}"
+        );
+        if path == "overview" {
+            assert_eq!(
+                body["data"]["vms"][0]["lifecycle"],
+                json!({"state":"active","since":"now","reason":"login"})
+            );
+        }
+        if path.starts_with("cluster/") {
+            assert_eq!(body["data"]["items"][0], json!({"id":"n1","name":"n"}));
+        }
+    }
+    for extra in ["keys:read", "keys:write", "keys:global"] {
+        set_scopes(&store, &["vms:write", extra]).await;
+        for (path, body) in [
+            ("pools/p?force=1", json!({})),
+            ("pools/p?migrate_to_pool_id=q", json!({})),
+            ("pools/p", json!({"force":true})),
+            ("pools/p", json!({"migrate_to_pool_id":"q"})),
+        ] {
+            assert_eq!(
+                send(&rt, "DELETE", path, body).await.0,
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert_eq!(
+            send(&rt, "DELETE", "pools/p", json!({})).await.0,
+            StatusCode::OK
+        );
+    }
+    set_scopes(&store, &["vms:write", "keys:write", "keys:global"]).await;
+    assert_eq!(
+        send(&rt, "DELETE", "pools/p?force=1", json!({})).await.0,
+        StatusCode::OK
+    );
+    cleanup.await;
+}
+
+#[tokio::test]
+async fn source_bytes_are_charged_evicted_and_released_with_variants() {
+    let cache = Arc::new(Mutex::new(IntegrationReadCache::new(true)));
+    let total = cache.lock().retained_bytes.clone();
+    for n in 0..6 {
+        let key = format!("/api/panel/vms?arbitrary={n}");
+        let length = if n == 5 {
+            READ_CACHE_MAX_ENTRY_BYTES
+        } else {
+            READ_CACHE_MAX_ENTRY_BYTES - 1024
+        };
+        let load = rebuild_list(&cache, &key, false, || {
+            Box::pin(async move { (StatusCode::OK, Value::String("x".repeat(length))) })
+        })
+        .unwrap();
+        assert_eq!(load.await.0, StatusCode::OK);
+        assert!(total.load(Ordering::Relaxed) <= READ_CACHE_MAX_TOTAL_BYTES);
+        assert_eq!(cache.lock().entries.contains_key(&key), n != 5);
+    }
+    assert_eq!(cache.lock().entries.len(), 4);
+    let held = cache.lock().entries.values().next().unwrap().clone();
+    cache.lock().clear();
+    assert!(total.load(Ordering::Relaxed) > 0);
+    drop(held);
+    assert_eq!(total.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn owner_bypass_and_replay_share_build_permits_and_reject_stale_inventory() {
+    let Some(url) = test_pg_url() else { return };
+    let (store, _pool, cleanup) = dispatch_store(&url, "stale").await;
+    let panel=Router::new().fallback(|req:Request<Body>| async move {
+        assert_eq!(req.method(),HttpMethod::GET,"failed comparison must not write");
+        assert_eq!(req.uri().query(),Some("refresh=1"));
+        axum::Json(json!({"ok":true,"data":{"stale":true,"host_error":"timeout","environments":[{"id":"g","weight":2}]}}))
+    });
+    let rt = runtime(store, panel);
+    let permits = rt
+        .read_cache
+        .lock()
+        .permits
+        .clone()
+        .try_acquire_many_owned(READ_CACHE_MAX_INFLIGHT as u32)
+        .unwrap();
+    for (method, path) in [
+        ("GET", "vms?owner_user_id=o"),
+        ("PATCH", "gemini/environments/g"),
+    ] {
+        let (status, body) = send(&rt, method, path, json!({"id":"g","weight":2})).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"]["code"], "list_busy");
+    }
+    drop(permits);
+    for (method, path) in [
+        ("GET", "gemini/environments?refresh=1"),
+        ("PATCH", "gemini/environments/g"),
+    ] {
+        let (status, body) = send(&rt, method, path, json!({"id":"g","weight":2})).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"]["code"], "snapshot_unavailable");
+        assert!(rt.read_cache.lock().entries.is_empty());
+    }
+    cleanup.await;
+}
+
+#[tokio::test]
+async fn locked_key_and_binding_must_still_match_integration_approval() {
+    let Some(url) = test_pg_url() else { return };
+    let (store, pool, cleanup) = dispatch_store(&url, "scope_race").await;
+    let conn = pool.get().await.unwrap();
+    conn.batch_execute(r#"
+        INSERT INTO scheduler_pools(id,slug,name,description,enabled,provider_scope,created_at,updated_at) VALUES ('p1','p1','p1','',1,'mixed','now','now');
+        INSERT INTO api_keys (id,name,key,permission_tier,category,group_type,allowed_vms,vm_pool_id,default_pool_id) VALUES ('k','before','fixture','platform','oauth','all','[]','p1','p1');
+    "#).await.unwrap();
+    let result = store
+        .scheduler_pools()
+        .remove_with_key_permission("p1", false, None, false)
+        .await;
+    assert_eq!(result.err().unwrap().code(), Some("scope_denied"));
+    let real = key_panel(&store);
+    let panel = Router::new().fallback(move |req: Request<Body>| {
+        let pool = pool.clone();
+        let real = real.clone();
+        async move {
+            let conn = pool.get().await.unwrap();
+            conn.batch_execute(
+                r#"UPDATE api_keys SET vm_pool_id=NULL,default_pool_id=NULL,
+                group_type='openai',allowed_vms='["vm-b"]' WHERE id='k'"#,
+            )
+            .await
+            .unwrap();
+            drop(conn);
+            real.oneshot(req).await.unwrap()
+        }
+    });
+    let rt = runtime(store.clone(), panel);
+    let (status, response) = send(&rt, "PATCH", "api-keys/k", json!({"group_type":"all"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert_eq!(response["error"]["code"], "key_config_conflict");
+    let key = store.api_keys().get_by_id("k").await.unwrap().unwrap();
+    assert_eq!(key.allowed_vms_list(), ["vm-b"]);
+    let guard = scope_guard(Some(key_scope_record(&key, &["p1".into()])));
+    assert!(!guard(KeyScopePhase::Locked, &key, &[]));
+    let mut unscoped = key.clone();
+    unscoped.allowed_vms = None;
+    unscoped.group_type = Some("all".into());
+    assert!(!guard(KeyScopePhase::Final, &unscoped, &[]));
+    drop(conn);
+    cleanup.await;
+}
+
+#[tokio::test]
+async fn delegated_image_quota_disable_and_replay_require_version_and_editor() {
+    let Some(url) = test_pg_url() else { return };
+    let (store, pool, cleanup) = dispatch_store(&url, "image_gate").await;
+    let conn = pool.get().await.unwrap();
+    conn.batch_execute(r#"
+        INSERT INTO scheduler_pools(id,slug,name,description,enabled,provider_scope,created_at,updated_at) VALUES ('p1','p1','p1','',1,'mixed','now','now');
+        INSERT INTO api_keys (id,name,key,key_mode,permission_tier,category,group_type,allowed_vms,allowed_endpoints,allowed_gemini_envs,allowed_models,pool_binding_mode,default_pool_id,image_billing,status,quota)
+        VALUES ('image','fixture','fixture','image_only','platform','oauth','all','[]','[]','[]','["gpt-image-2"]','strict_pool','p1','{"mode":"actual"}','active',10);
+    "#).await.unwrap();
+    let rt = runtime(store.clone(), key_panel(&store));
+    let (_, list) = send(&rt, "GET", "api-keys", Value::Null).await;
+    let row = &list["data"]["items"][0];
+    let version = row["image_config_version"].as_str().unwrap();
+    for (method, patch) in [
+        ("PATCH", json!({"status":"disabled"})),
+        ("PATCH", json!({"quota":3})),
+        ("PATCH", row.clone()),
+        ("DELETE", json!({})),
+    ] {
+        for (header, expected) in [
+            (None, StatusCode::CONFLICT),
+            (Some("stale"), StatusCode::CONFLICT),
+            (Some(version), StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let (status, body) =
+                send_with_version(&rt, method, "api-keys/image", patch.clone(), header).await;
+            assert_eq!(status, expected, "{}", body["error"]);
+            assert_eq!(
+                body["error"]["code"],
+                if expected == StatusCode::CONFLICT {
+                    "image_config_conflict"
+                } else {
+                    "image_registry_unavailable"
+                }
+            );
+        }
+    }
+    let stored = store.api_keys().get_by_id("image").await.unwrap().unwrap();
+    assert_eq!(stored.status.as_deref(), Some("active"));
+    assert_eq!(stored.quota, Some(10.));
+    drop(conn);
     cleanup.await;
 }

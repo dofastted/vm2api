@@ -485,6 +485,32 @@ pub struct SupplierTagStore {
     now: Clock,
 }
 
+#[test]
+fn concurrent_supplier_updates_keep_distinct_tags() {
+    let settings = Arc::new(crate::settings::MemorySettingsKv::new());
+    let tags = SupplierTagStore::new(Some(settings), None, Arc::new(|| 1234));
+    std::thread::scope(|threads| {
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        for id in 0..8 {
+            let tags = &tags;
+            let barrier = barrier.clone();
+            threads.spawn(move || {
+                let key = id.to_string();
+                barrier.wait();
+                tags.set(
+                    "endpoint",
+                    &key,
+                    &json!({"supplier_id":format!("vendor-{id}")}),
+                )
+                .unwrap();
+                tags.rename("endpoint", &key, &format!("next-{id}"))
+                    .unwrap();
+            });
+        }
+    });
+    assert_eq!(tags.map_for("endpoint").len(), 8);
+}
+
 impl SupplierTagStore {
     pub fn new(
         settings: Option<Arc<dyn SettingsKv>>,
@@ -510,14 +536,21 @@ impl SupplierTagStore {
         }
     }
 
-    fn write_all(&self, next: Map<String, Value>) {
-        *self.memory.lock() = next.clone();
+    /// Serialize the snapshot read through publication to the ordered settings writer.
+    fn update(&self, edit: impl FnOnce(&mut Map<String, Value>) -> Option<Value>) -> Option<Value> {
+        let mut rows = self.memory.lock();
         if let Some(s) = &self.settings {
-            s.set(AFO_SUPPLIER_TAGS_KEY, &Value::Object(next));
+            *rows = plain_object(s.get(AFO_SUPPLIER_TAGS_KEY));
         }
+        let result = edit(&mut rows)?;
+        if let Some(s) = &self.settings {
+            s.set(AFO_SUPPLIER_TAGS_KEY, &Value::Object(rows.clone()));
+        }
+        drop(rows);
         if let Some(cb) = &self.on_change {
             cb();
         }
+        Some(result)
     }
 
     /// `get(kind, id)`.
@@ -539,19 +572,16 @@ impl SupplierTagStore {
         let Some(normalized) = sanitize_stored_tag(Some(&Value::Object(merged)), self.now()) else {
             return self.remove(kind, id);
         };
-        let mut store = self.read_all();
-        store.insert(key, normalized.clone());
-        self.write_all(store);
-        Some(normalized)
+        self.update(|store| {
+            store.insert(key, normalized.clone());
+            Some(normalized)
+        })
     }
 
     /// `remove(kind, id)` (always `null`).
     pub fn remove(&self, kind: &str, id: &str) -> Option<Value> {
         let key = resource_tag_key(kind, id)?;
-        let mut store = self.read_all();
-        if store.shift_remove(&key).is_some() {
-            self.write_all(store);
-        }
+        self.update(|store| store.shift_remove(&key));
         None
     }
 
@@ -562,18 +592,18 @@ impl SupplierTagStore {
         if old_key == new_key {
             return None;
         }
-        let mut store = self.read_all();
-        let existing = sanitize_stored_tag(store.get(&old_key), self.now())?;
-        store.shift_remove(&old_key);
-        let mut moved = match existing {
-            Value::Object(m) => m,
-            _ => Map::new(),
-        };
-        moved.insert("updated_at".into(), Value::from(now_iso(&self.now)));
-        let moved = Value::Object(moved);
-        store.insert(new_key, moved.clone());
-        self.write_all(store);
-        Some(moved)
+        self.update(|store| {
+            let existing = sanitize_stored_tag(store.get(&old_key), self.now())?;
+            store.shift_remove(&old_key);
+            let mut moved = match existing {
+                Value::Object(m) => m,
+                _ => Map::new(),
+            };
+            moved.insert("updated_at".into(), Value::from(now_iso(&self.now)));
+            let moved = Value::Object(moved);
+            store.insert(new_key, moved.clone());
+            Some(moved)
+        })
     }
 
     /// `mapFor(kind)` → `[id, tag]` in stored order.

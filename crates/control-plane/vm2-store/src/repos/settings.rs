@@ -108,6 +108,26 @@ impl SettingsRepo {
         Ok(Some(value))
     }
 
+    /// A delayed usage touch must not restore revoked scopes, deleted tokens or an old hash.
+    pub async fn touch_integration_token(
+        &self,
+        key: &str,
+        index: i32,
+        hash: &str,
+        timestamp: &str,
+    ) -> Result<()> {
+        let c = self.store.db().write().await?;
+        let changed = c.execute(
+            "UPDATE settings SET value=jsonb_set(value::jsonb, ARRAY[($2::int)::text,'last_used_at'],to_jsonb($4::text))::text,
+                updated_at=$4 WHERE key=$1 AND value::jsonb -> $2::int ->> 'token_hash' = $3",
+            &[&key, &index, &hash, &timestamp],
+        ).await?;
+        if changed > 0 {
+            self.invalidate_key(key);
+        }
+        Ok(())
+    }
+
     /// `set(key, value)`: upsert `JSON.stringify(value)`; returns the stored value.
     pub async fn set(&self, key: &str, value: &Value) -> Result<Value> {
         let text = json_stringify(value);

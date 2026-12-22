@@ -15,6 +15,34 @@ use std::collections::HashMap;
 use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
 
+pub enum KeyScopePhase {
+    Locked,
+    Final,
+}
+
+pub type KeyScopeGuard =
+    std::sync::Arc<dyn Fn(KeyScopePhase, &ApiKeyRecord, &[String]) -> bool + Send + Sync>;
+
+/// All binding writers lock the parent key first. Read the bindings after acquiring that lock.
+async fn check_scope(
+    tx: &tokio_postgres::Transaction<'_>,
+    guard: &KeyScopeGuard,
+    phase: KeyScopePhase,
+    key: &ApiKeyRecord,
+) -> Result<()> {
+    let ids: Vec<String> = tx.query_one(
+        "SELECT ARRAY(SELECT pool_id FROM api_key_pool_bindings WHERE api_key_id=$1 ORDER BY pool_id)",
+        &[&key.id],
+    ).await?.get(0);
+    if !guard(phase, key, &ids) {
+        return Err(StoreError::rejected(
+            "key_config_conflict",
+            "密钥范围已变化，请刷新后重试",
+        ));
+    }
+    Ok(())
+}
+
 macro_rules! api_key_record {
     ($($field:ident : $ty:ty),* $(,)?) => {
         /// One `api_keys` row (`{ ...row }` in Node).
@@ -666,12 +694,12 @@ impl ApiKeysRepo {
         Self::rows(&rows)
     }
 
-    /// Keep image policy and bindings in one MVCC snapshot, including during a concurrent edit.
+    /// Include bindings for image lists and for single-key scope checks in one MVCC snapshot.
     pub async fn panel_keys(&self, id: Option<&str>) -> Result<Vec<(ApiKeyRecord, Vec<String>)>> {
         let c = self.store.db().hot().await?;
         c.query(
             "SELECT k.*, ARRAY(SELECT b.pool_id FROM api_key_pool_bindings b
-                    WHERE k.key_mode='image_only' AND b.api_key_id=k.id ORDER BY b.pool_id)
+                    WHERE (k.key_mode='image_only' OR $1::text IS NOT NULL) AND b.api_key_id=k.id ORDER BY b.pool_id)
                     AS image_pools FROM api_keys k WHERE k.deleted_at IS NULL
                     AND ($1::text IS NULL OR k.id=$1) ORDER BY k.created_at",
             &[&id],
@@ -828,6 +856,9 @@ impl ApiKeysRepo {
                 return Ok(None);
             };
             let locked = ApiKeyRecord::from_row(&row)?;
+            if let Some(guard) = &self.store.key_scope_guard {
+                check_scope(&tx, guard, KeyScopePhase::Locked, &locked).await?;
+            }
             if locked.key_hash != expected.key_hash
                 || locked.access_mode != expected.access_mode
                 || locked.platforms != expected.platforms
@@ -888,6 +919,9 @@ impl ApiKeysRepo {
             let updated = tx.query_one("UPDATE api_keys SET default_pool_id=$2, pool_binding_mode=$3 WHERE id=$1 RETURNING *", &[&rec.id, &default, &rec.pool_binding_mode]).await?;
             result = Some(ApiKeyRecord::from_row(&updated)?);
         }
+        if let (Some(guard), Some(key)) = (&self.store.key_scope_guard, &result) {
+            check_scope(&tx, guard, KeyScopePhase::Final, key).await?;
+        }
         tx.commit().await?;
         if bindings.is_some() {
             self.store
@@ -937,6 +971,9 @@ impl ApiKeysRepo {
         if !create {
             let row = tx.query_opt("SELECT * FROM api_keys WHERE id=$1 AND key_mode='image_only' AND deleted_at IS NULL FOR UPDATE", &[&rec.id]).await?.ok_or_else(invalid)?;
             let old = ApiKeyRecord::from_row(&row)?;
+            if let Some(guard) = &self.store.key_scope_guard {
+                check_scope(&tx, guard, KeyScopePhase::Locked, &old).await?;
+            }
             if let ImageWrite::Panel {
                 expected: Some(expected),
                 ..
@@ -1024,6 +1061,9 @@ impl ApiKeysRepo {
             &now,
         )
         .await?;
+        if let Some(guard) = &self.store.key_scope_guard {
+            check_scope(&tx, guard, KeyScopePhase::Final, &result).await?;
+        }
         tx.commit().await?;
         self.store
             .cache()
@@ -1212,17 +1252,29 @@ impl ApiKeysRepo {
 
     /// Hard delete.
     pub async fn remove(&self, id: &str) -> Result<bool> {
+        self.remove_with_version(id, None).await
+    }
+
+    pub async fn remove_with_version(&self, id: &str, version: Option<&str>) -> Result<bool> {
         let mut c = self.store.db().write().await?;
         let tx = c.transaction().await?;
-        if tx
+        if let Some(row) = tx
             .query_opt(
-                "SELECT 1 FROM api_keys WHERE id=$1 AND key_mode='image_only' FOR UPDATE",
+                "SELECT * FROM api_keys WHERE id=$1 AND key_mode='image_only' FOR UPDATE",
                 &[&id],
             )
             .await?
-            .is_some()
         {
+            if let Some(expected) = version {
+                let key = ApiKeyRecord::from_row(&row)?;
+                let ids: Vec<String> = tx.query_one("SELECT ARRAY(SELECT pool_id FROM api_key_pool_bindings WHERE api_key_id=$1 ORDER BY pool_id)", &[&id]).await?.get(0);
+                if key.image_config_version(&ids) != expected {
+                    return Err(image_conflict());
+                }
+            }
             Self::check_image_idle(&tx, id).await?;
+        } else if version.is_some() {
+            return Err(image_conflict());
         }
         let n = tx
             .execute("DELETE FROM api_keys WHERE id = $1", &[&id])

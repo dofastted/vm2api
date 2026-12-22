@@ -1170,12 +1170,16 @@ impl ControlPlaneRuntime {
             public_base_url.clone(),
         );
         let clear_lists = integration.read_cache_invalidator();
+        gemini_plane
+            .panel
+            .on_inventory_invalidated(clear_lists.clone());
         let inventory = Arc::downgrade(&gemini_plane.panel);
         let _ = integration_cache_invalidator.set(Arc::new(move || {
             if let Some(panel) = inventory.upgrade() {
                 panel.invalidate_inventory_cache(None);
+            } else {
+                clear_lists();
             }
-            clear_lists();
         }));
 
         info!(

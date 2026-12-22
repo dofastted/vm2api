@@ -36,7 +36,7 @@ use tower::ServiceExt as _;
 use vm2_crag::artifacts::sha256_hex;
 use vm2_hostports::stores::AfoBackendModeStore;
 use vm2_panel::Env as PanelEnv;
-use vm2_panel::app::{IntegrationDelegated, IntegrationTokenId};
+use vm2_panel::app::{IntegrationDelegated, IntegrationPermissions, IntegrationTokenId};
 use vm2_panel::handlers::integration::{
     DEFAULT_SCOPES, INTEGRATION_CONFIG_KEY, INTEGRATION_SCOPES, INTEGRATION_TOKEN_PREFIX,
     INTEGRATION_TOKENS_KEY, hash_secret, hmac_hex, is_ip, is_loopback, normalize_remote_ip,
@@ -47,6 +47,7 @@ use vm2_panel::handlers::keyscope::{
 };
 use vm2_panel::response::negotiate_encoding_with_identity;
 use vm2_store::Store as Vm2Store;
+use vm2_store::repos::api_keys::{ApiKeyRecord, KeyScopeGuard, KeyScopePhase};
 
 const MAX_JSON_BODY: usize = 2 * 1024 * 1024;
 const LAST_USED_TOUCH_INTERVAL_MS: i64 = 60_000;
@@ -65,9 +66,9 @@ const READ_CACHE_MAX_ENTRIES: usize = 32;
 const READ_CACHE_MAX_INFLIGHT: usize = 16;
 /// `?fields=` variants kept per cached list (least recently used evicted first).
 const READ_CACHE_MAX_VARIANTS: usize = 8;
-/// Bytes charged for the variants of one cached list.
+/// Retained source and wire variants of one cached list.
 const READ_CACHE_MAX_ENTRY_BYTES: usize = 16 << 20;
-/// Bytes charged for every cached variant together.
+/// Total retained source and wire bytes across the cache.
 const READ_CACHE_MAX_TOTAL_BYTES: usize = 64 << 20;
 const COMPRESS_MIN_BYTES: usize = 1024;
 
@@ -194,7 +195,6 @@ const SUPPLIER_PATCH_ALLOWED: &[&str] = &[
 const GEMINI_PATCH_ALLOWED: &[&str] = &[
     "weight",
     "subscription_expires_at",
-    "computer_profile",
     "name",
     "schedulable",
     "schedule_level",
@@ -250,7 +250,6 @@ const API_KEY_WRITE_ALLOWED: &[&str] = &[
     "vm_pool_id",
     "key_mode",
     "image_billing",
-    "note",
     "device_id_trust",
     "default_concurrency",
     "group_id",
@@ -359,6 +358,15 @@ struct AuthenticatedToken {
 impl AuthenticatedToken {
     fn has_scope(&self, scope: &str) -> bool {
         self.scopes.iter().any(|s| s == scope)
+    }
+
+    fn permissions(&self) -> IntegrationPermissions {
+        IntegrationPermissions {
+            read_endpoints: self.has_scope("endpoints:read"),
+            read_keys: self.has_scope("keys:read"),
+            manage_all_keys: self.has_scope("keys:write") && self.has_scope("keys:global"),
+            key_scope_guard: None,
+        }
     }
 }
 
@@ -554,26 +562,111 @@ fn package_body_has_inline_proxy(raw_body: &Value) -> bool {
     true
 }
 
-fn strip_endpoint_secrets(ep: &Value) -> Value {
-    let Some(obj) = ep.as_object() else {
-        return ep.clone();
-    };
-    let mut copy = obj.clone();
-    if let Some(Value::Array(entries)) = copy.get("api_key_entries").cloned() {
-        let safe: Vec<Value> = entries
-            .into_iter()
-            .map(|entry| {
-                if let Some(mut m) = entry.as_object().cloned() {
-                    m.remove("api_key");
-                    Value::Object(m)
-                } else {
-                    entry
+/// Scrub before projection, replay comparison or retention. Panel error and write envelopes can
+/// contain the same nested rows as lists. A generated key on key creation is a separate field.
+fn redact_integration(value: &mut Value, read_keys: bool, proxy: bool, supplier: bool) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                redact_integration(item, read_keys, proxy, supplier);
+            }
+        }
+        Value::Object(map) => {
+            map.retain(|key, val| {
+                let k = key.as_str();
+                if matches!(
+                    k,
+                    "api_key"
+                        | "headers"
+                        | "custom_headers"
+                        | "customHeaders"
+                        | "proxy_url"
+                        | "proxyUrl"
+                        | "proxy_user"
+                        | "proxy_username"
+                        | "proxy_pass"
+                        | "proxy_password"
+                        | "supplier_email"
+                        | "supplierEmail"
+                ) || (!read_keys && k == "bound_keys")
+                    || (supplier && k == "email")
+                    || (proxy
+                        && matches!(
+                            k,
+                            "username"
+                                | "user"
+                                | "pass"
+                                | "password"
+                                | "auth"
+                                | "url"
+                                | "uri"
+                                | "credentials"
+                        ))
+                    || (k == "proxy" && val.is_string())
+                {
+                    return false;
                 }
-            })
-            .collect();
-        copy.insert("api_key_entries".into(), Value::Array(safe));
+                redact_integration(
+                    val,
+                    read_keys,
+                    proxy || matches!(k, "proxy" | "proxies" | "proxy_pool"),
+                    supplier || matches!(k, "supplier" | "suppliers"),
+                );
+                true
+            });
+        }
+        _ => {}
     }
-    Value::Object(copy)
+}
+
+fn placement_nodes(data: &Value) -> Value {
+    let items: Vec<_> = data["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .map(|node| {
+            let mut row = Map::new();
+            for key in [
+                "id", "name", "status", "platform", "enabled", "online", "region", "zone",
+            ] {
+                if let Some(v) = node
+                    .get(key)
+                    .filter(|v| v.is_string() || v.is_boolean() || v.is_number())
+                {
+                    row.insert(key.to_owned(), v.clone());
+                }
+            }
+            Value::Object(row)
+        })
+        .collect();
+    json!({"items":items})
+}
+
+fn project_lifecycle(vm: &Value) -> Value {
+    let lifecycle = &vm["lifecycle"];
+    if let Some(state) = lifecycle["state"].as_str() {
+        return json!({"state":state,"since":lifecycle["since"],"reason":lifecycle["reason"]});
+    }
+    // format_lifecycle_summary exposes status, loaded_at and the last/end reasons. Keep the
+    // overview shape narrow: the credential record also carries identity and billing details.
+    let credential = &vm["credential_lifecycle"];
+    let Some(state) = credential["status"]
+        .as_str()
+        .or_else(|| credential["state"].as_str())
+    else {
+        return Value::Null;
+    };
+    let field = |names: &[&str]| {
+        names
+            .iter()
+            .find_map(|name| credential.get(*name).filter(|v| !v.is_null()))
+    };
+    json!({
+        "state":state,
+        "since":field(&["since", "ended_at", "active_since", "loaded_at"]),
+        "reason":field(&["reason", "end_reason", "last_reason"]),
+    })
 }
 
 fn project_overview(raw: &Value, backend_mode_view: &Value) -> Value {
@@ -632,18 +725,7 @@ fn project_overview(raw: &Value, backend_mode_view: &Value) -> Value {
                             .unwrap_or_else(|| json!([])),
                         "schedule_state": v.get("schedule_state").cloned().unwrap_or(Value::Null),
                         "schedule_disabled_reason": v.get("schedule_disabled_reason").cloned().unwrap_or(Value::Null),
-                        "lifecycle": v
-                            .get("lifecycle")
-                            .and_then(Value::as_object)
-                            .and_then(|l| {
-                                let state = l.get("state").and_then(Value::as_str)?;
-                                Some(json!({
-                                    "state": state,
-                                    "since": l.get("since").cloned().unwrap_or(Value::Null),
-                                    "reason": l.get("reason").cloned().unwrap_or(Value::Null),
-                                }))
-                            })
-                            .unwrap_or(Value::Null),
+                        "lifecycle": project_lifecycle(v),
                         "has_token": v.get("has_token").and_then(Value::as_bool).unwrap_or(false),
                         "has_refresh": v.get("has_refresh").and_then(Value::as_bool).unwrap_or(false),
                         "inflight": v.get("inflight").and_then(Value::as_i64).unwrap_or(0),
@@ -771,6 +853,49 @@ fn key_has_pool_pin(rec: &Value) -> bool {
         || !parse_allowed_vms(rec.get("allowed_pool_ids")).is_empty()
 }
 
+fn validate_owner(record: &Value) -> Result<(), SanitizeError> {
+    if matches!(
+        normalize_owner_id(record.get("owner_id")).as_deref(),
+        Some(
+            gateway_store::PLATFORM_OWNER_SENTINEL
+                | gateway_store::UNOWNED_DENY_SENTINEL
+                | gateway_store::NO_ELIGIBLE_NODE_SENTINEL
+        )
+    ) {
+        return Err(key_write_error(
+            StatusCode::FORBIDDEN,
+            "scope_denied",
+            "Reserved owner_id",
+        ));
+    }
+    Ok(())
+}
+
+fn key_scope_record(rec: &ApiKeyRecord, pools: &[String]) -> Value {
+    let mut scope = json!({
+        "id":rec.id, "owner_id":rec.owner_id, "user_id":rec.user_id, "permission_tier":rec.permission_tier,
+        "category":rec.category, "group_type":rec.group_type, "key_mode":rec.key_mode,
+        "access_mode":rec.access_mode, "platforms":rec.platforms, "allowed_pool_ids":pools,
+        "default_pool_id":rec.default_pool_id, "vm_pool_id":rec.vm_pool_id, "pool_binding_mode":rec.pool_binding_mode,
+        "allowed_vms":rec.allowed_vms, "allowed_endpoints":rec.allowed_endpoints,
+        "api_endpoint_id":rec.api_endpoint_id, "allowed_gemini_envs":rec.allowed_gemini_envs,
+    });
+    if rec.default_pool_id.is_none() && rec.access_mode.is_none() {
+        scope["default_pool_id"] = json!(rec.vm_pool_id);
+    }
+    scope
+}
+
+fn scope_guard(approved: Option<Value>) -> KeyScopeGuard {
+    Arc::new(move |phase, key, pools| {
+        let scope = key_scope_record(key, pools);
+        match phase {
+            KeyScopePhase::Locked => approved.as_ref() == Some(&scope),
+            KeyScopePhase::Final => assert_scoped_key_record(&scope).is_ok(),
+        }
+    })
+}
+
 /// New resource policies can store `group_type=all` even for a scoped key.
 fn is_global_platform_key(rec: &Value) -> bool {
     let policy = key_tier_policy_from_record(Some(rec));
@@ -787,6 +912,7 @@ fn is_global_platform_key(rec: &Value) -> bool {
 /// - `resource` keeps at least one non-empty pin;
 /// - `platform` keeps an effective pin for its service.
 fn assert_scoped_key_record(rec: &Value) -> Result<(), SanitizeError> {
+    validate_owner(rec)?;
     let policy = key_tier_policy_from_record(Some(rec));
     // Resource mode replaces legacy pins. Never let an old VM or default pool justify `all`.
     if let Some(mode) = rec["access_mode"].as_str() {
@@ -989,6 +1115,14 @@ fn sanitize_api_key_write_body(
     allow_global: bool,
     existing: Option<&Value>,
 ) -> Result<Value, SanitizeError> {
+    validate_owner(body)?;
+    if body.get("note").is_some() {
+        return Err(key_write_error(
+            StatusCode::BAD_REQUEST,
+            "unsupported_field",
+            "note is not writable",
+        ));
+    }
     if body.get("key").is_some() || body.get("custom_key").is_some() {
         return Err(key_write_error(
             StatusCode::BAD_REQUEST,
@@ -1000,6 +1134,18 @@ fn sanitize_api_key_write_body(
         Value::Object(m) => m,
         _ => Map::new(),
     };
+    if let Some(value) = out.remove("default_concurrency")
+        && !out.contains_key("max_concurrency")
+    {
+        if !value.as_u64().is_some_and(|n| n <= 128) {
+            return Err(key_write_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_concurrency",
+                "default_concurrency must be an integer from 0 to 128",
+            ));
+        }
+        out.insert("max_concurrency".into(), value);
+    }
 
     let has_non_empty = |k: &str| {
         out.get(k).is_some_and(|v| match v {
@@ -1695,22 +1841,9 @@ fn apply_projection(
         Some(ResponseProjector::Overview) => project_overview(&data, &afo.get_view()),
         Some(ResponseProjector::PackageSecrets) => strip_package_response_secrets(&data, 0),
         Some(ResponseProjector::EndpointList) => {
-            let items: Vec<Value> = data
-                .get("items")
-                .and_then(Value::as_array)
-                .map(|arr| arr.iter().map(strip_endpoint_secrets).collect())
-                .unwrap_or_default();
-            json!({ "items": items })
+            json!({"items":data["items"].as_array().cloned().unwrap_or_default()})
         }
-        Some(ResponseProjector::EndpointItem) => strip_endpoint_secrets(&data),
-        Some(ResponseProjector::EndpointKey) => {
-            if let Some(mut obj) = data.as_object().cloned() {
-                obj.remove("api_key");
-                Value::Object(obj)
-            } else {
-                data
-            }
-        }
+        Some(ResponseProjector::EndpointItem | ResponseProjector::EndpointKey) => data,
         Some(ResponseProjector::ProxyPool) => project_proxy_pool(&data),
         Some(ResponseProjector::ApiKeyList) => {
             let items = data
@@ -2226,7 +2359,25 @@ struct IntegrationReadCache {
     queue: Arc<tokio::sync::Semaphore>,
     next_seq: u64,
     clock: u64,
-    variant_bytes: Arc<AtomicUsize>,
+    retained_bytes: Arc<AtomicUsize>,
+}
+
+/// Count allocations, not just JSON text. Include Vec spare capacity, map slots, hash index
+/// and a second copy of field names for the lazily populated projection index.
+fn retained_json_bytes(value: &Value) -> usize {
+    match value {
+        Value::String(s) => s.capacity() + 16,
+        Value::Array(a) => {
+            a.capacity() * size_of::<Value>() + a.iter().map(retained_json_bytes).sum::<usize>()
+        }
+        Value::Object(m) => m
+            .iter()
+            .map(|(k, v)| {
+                2 * (size_of::<(String, Value)>() + k.capacity() + 32) + retained_json_bytes(v)
+            })
+            .sum(),
+        _ => 0,
+    }
 }
 
 impl IntegrationReadCache {
@@ -2240,7 +2391,7 @@ impl IntegrationReadCache {
             queue: Arc::new(tokio::sync::Semaphore::new(READ_CACHE_MAX_INFLIGHT)),
             next_seq: 0,
             clock: 0,
-            variant_bytes: Arc::default(),
+            retained_bytes: Arc::default(),
         }
     }
 
@@ -2273,6 +2424,7 @@ impl IntegrationReadCache {
 
     /// A finished build `seq` that started at `generation`: publish its answer only when it
     /// succeeded and still owns the registration, even if a newer answer was already evicted.
+    #[allow(clippy::too_many_arguments)]
     fn commit(
         &mut self,
         key: &str,
@@ -2281,6 +2433,7 @@ impl IntegrationReadCache {
         at_ms: i64,
         status: StatusCode,
         body: Arc<Value>,
+        bytes: usize,
     ) -> bool {
         if !status.is_success()
             || self.generation != generation
@@ -2290,6 +2443,30 @@ impl IntegrationReadCache {
             return false;
         }
         self.sweep(at_ms);
+        self.entries.remove(key);
+        if bytes > READ_CACHE_MAX_ENTRY_BYTES {
+            return false;
+        }
+        while self.entries.len() >= READ_CACHE_MAX_ENTRIES
+            || self
+                .retained_bytes
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    (used + bytes <= READ_CACHE_MAX_TOTAL_BYTES).then_some(used + bytes)
+                })
+                .is_err()
+        {
+            let Some(victim) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.used)
+                .map(|(k, _)| k.clone())
+            else {
+                return false;
+            };
+            self.entries.remove(&victim);
+        }
+        let mut variants = VariantTable::new(self.retained_bytes.clone());
+        variants.set.get_mut().bytes = bytes;
         self.clock += 1;
         self.entries.insert(
             key.to_owned(),
@@ -2299,21 +2476,9 @@ impl IntegrationReadCache {
                 used: self.clock,
                 status,
                 body,
-                variants: Arc::new(VariantTable::new(Arc::clone(&self.variant_bytes))),
+                variants: Arc::new(variants),
             },
         );
-        while self.entries.len() > READ_CACHE_MAX_ENTRIES {
-            let Some(victim) = self
-                .entries
-                .iter()
-                .filter(|(k, _)| k.as_str() != key)
-                .min_by_key(|(_, e)| e.used)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            self.entries.remove(&victim);
-        }
         true
     }
 }
@@ -2410,9 +2575,20 @@ fn schedule_list(
         };
         match tokio::time::timeout_at(deadline, fut).await {
             Ok((status, body)) => {
+                let bytes = size_of::<CachedListEntry>()
+                    + size_of::<Value>()
+                    + k.len()
+                    + retained_json_bytes(&body);
                 let body = Arc::new(body);
-                c.lock()
-                    .commit(&k, seq, generation, now_ms(), status, Arc::clone(&body));
+                c.lock().commit(
+                    &k,
+                    seq,
+                    generation,
+                    now_ms(),
+                    status,
+                    Arc::clone(&body),
+                    bytes,
+                );
                 (status, body)
             }
             Err(_) => (StatusCode::GATEWAY_TIMEOUT, Arc::new(list_timeout_body())),
@@ -2547,20 +2723,6 @@ fn etag_matches(header_val: Option<&str>, etag: &str) -> bool {
     })
 }
 
-fn strip_refresh_query(query: Option<&str>) -> Option<String> {
-    let q = query.filter(|s| !s.is_empty())?;
-    let mut ser = url::form_urlencoded::Serializer::new(String::new());
-    let mut any = false;
-    for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
-        if k == "refresh" {
-            continue;
-        }
-        ser.append_pair(&k, &v);
-        any = true;
-    }
-    any.then(|| ser.finish())
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn run_delegated_on(
     panel_router: Router,
@@ -2571,6 +2733,7 @@ async fn run_delegated_on(
     host_header: Option<&str>,
     if_match: Option<&HeaderValue>,
     token_id: &str,
+    permissions: IntegrationPermissions,
     body_bytes: Bytes,
     projector: Option<ResponseProjector>,
     unwrap_item: bool,
@@ -2600,6 +2763,8 @@ async fn run_delegated_on(
         );
     };
     delegated_req.extensions_mut().insert(IntegrationDelegated);
+    let read_keys = permissions.read_keys && panel_path.starts_with("/api/panel/pools");
+    delegated_req.extensions_mut().insert(permissions);
     delegated_req
         .extensions_mut()
         .insert(IntegrationTokenId(token_id.to_owned()));
@@ -2609,18 +2774,45 @@ async fn run_delegated_on(
         Err(infallible) => match infallible {},
     };
     let status = resp.status();
+    let stale = resp
+        .headers()
+        .get("x-snapshot-cache")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.starts_with("stale"));
     let raw_bytes = match resp.into_body().collect().await {
         Ok(c) => c.to_bytes(),
         Err(_) => Bytes::new(),
     };
-    let payload: Value = serde_json::from_slice(&raw_bytes).unwrap_or_else(|_| {
-        if status.is_success() {
-            json!({})
-        } else {
+    let mut payload: Value = serde_json::from_slice(&raw_bytes).unwrap_or_else(|_| {
+        if status.is_success() && *method != HttpMethod::GET { json!({}) } else {
             json!({ "ok": false, "error": { "code": "request_failed", "message": "Request failed" } })
         }
     });
-    normalize_envelope(status, payload, projector, unwrap_item, afo)
+    if *method == HttpMethod::GET && status.is_success() {
+        let data = payload.get("data").unwrap_or(&payload);
+        if stale
+            || payload["ok"] == false
+            || data["stale"] == true
+            || (panel_path == "/api/panel/gemini"
+                && (data["available"] == false || !data["host_error"].is_null()))
+        {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"ok":false,"error":{"code":"snapshot_unavailable","message":"A fresh snapshot is unavailable"}}),
+            );
+        }
+    }
+    redact_integration(
+        &mut payload,
+        read_keys,
+        panel_path.starts_with("/api/panel/proxies"),
+        false,
+    );
+    let (status, mut envelope) = normalize_envelope(status, payload, projector, unwrap_item, afo);
+    if panel_path == "/api/panel/cluster/nodes" && status.is_success() {
+        envelope["data"] = placement_nodes(&envelope["data"]);
+    }
+    (status, envelope)
 }
 
 // ---------------------------------------------------------------------------
@@ -2777,7 +2969,7 @@ impl IntegrationRuntime {
         }
 
         let env_rec = read_env_token(&self.env);
-        let mut records = self.read_db_tokens().await;
+        let records = self.read_db_tokens().await;
         let now = now_ms();
         let has_active_db = records.iter().any(|rec| {
             if rec.get("enabled") == Some(&Value::Bool(false)) {
@@ -2889,20 +3081,23 @@ impl IntegrationRuntime {
                 false
             }
         };
-        if should_touch {
-            if let Some(obj) = records[idx].as_object_mut() {
-                obj.insert(
-                    "last_used_at".into(),
-                    json!(vm2_store::jscompat_local::iso_from_ms(now)),
-                );
-            }
+        if should_touch && let Ok(index) = i32::try_from(idx) {
             let store = self.store.clone();
-            let next_records = Value::Array(records);
+            let timestamp = vm2_store::jscompat_local::iso_from_ms(now);
             tokio::spawn(async move {
-                let _ = store
+                if store
                     .settings()
-                    .set(INTEGRATION_TOKENS_KEY, &next_records)
-                    .await;
+                    .touch_integration_token(
+                        INTEGRATION_TOKENS_KEY,
+                        index,
+                        &presented_hash,
+                        &timestamp,
+                    )
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("failed to update integration token usage timestamp");
+                }
             });
         }
 
@@ -2922,22 +3117,14 @@ impl IntegrationRuntime {
     async fn load_existing_api_key(&self, raw_id: &str) -> Result<Option<Value>, ()> {
         let id = vm2_panel::jscompat_local::decode_uri_component(raw_id)
             .unwrap_or_else(|| raw_id.to_owned());
-        let Some(rec) = self.store.api_keys().get_by_id(&id).await.map_err(|_| ())? else {
-            return Ok(None);
-        };
-        let bindings = self
+        Ok(self
             .store
-            .scheduler_pools()
-            .list_bindings_by_key(&id)
+            .api_keys()
+            .panel_keys(Some(&id))
             .await
-            .map_err(|_| ())?;
-        let mut record = serde_json::to_value(rec).map_err(|_| ())?;
-        record["allowed_pool_ids"] =
-            json!(bindings.into_iter().map(|b| b.pool_id).collect::<Vec<_>>());
-        if record["default_pool_id"].is_null() && record["access_mode"].is_null() {
-            record["default_pool_id"] = record["vm_pool_id"].clone();
-        }
-        Ok(Some(record))
+            .map_err(|_| ())?
+            .pop()
+            .map(|(rec, pools)| key_scope_record(&rec, &pools)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2949,11 +3136,12 @@ impl IntegrationRuntime {
         host_header: Option<&str>,
         if_match: Option<&HeaderValue>,
         token_id: &str,
+        permissions: IntegrationPermissions,
         body_bytes: Bytes,
         projector: Option<ResponseProjector>,
         unwrap_item: bool,
     ) -> (StatusCode, Value) {
-        run_delegated_on(
+        let delegated = run_delegated_on(
             self.panel_router.clone(),
             &self.afo,
             method,
@@ -2962,11 +3150,28 @@ impl IntegrationRuntime {
             host_header,
             if_match,
             token_id,
+            permissions,
             body_bytes,
             projector,
             unwrap_item,
+        );
+        if *method != HttpMethod::GET {
+            return delegated.await;
+        }
+        // Owner-specific lists and replay reads bypass retention, never build admission.
+        let permits = self.read_cache.lock().permits.clone();
+        let Ok(_permit) = permits.try_acquire_owned() else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"ok":false,"error":{"code":"list_busy","message":"List builder is busy"}}),
+            );
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_millis(READ_CACHE_BUILD_MS),
+            delegated,
         )
         .await
+        .unwrap_or_else(|_| (StatusCode::GATEWAY_TIMEOUT, list_timeout_body()))
     }
 
     // A list row includes derived defaults, masked credentials and live counters. Replaying it
@@ -2978,7 +3183,8 @@ impl IntegrationRuntime {
         path: &str,
         body: &Value,
         host: Option<&str>,
-    ) -> Option<Value> {
+        if_match: Option<&HeaderValue>,
+    ) -> Option<(StatusCode, Value)> {
         let id = body.get("id")?.as_str()?;
         let (collection, raw_id) = path.rsplit_once('/')?;
         if vm2_panel::jscompat_local::decode_uri_component(raw_id).as_deref() != Some(id) {
@@ -3014,24 +3220,52 @@ impl IntegrationRuntime {
                 host,
                 None,
                 &token.id,
+                token.permissions(),
                 Bytes::new(),
                 projector,
                 false,
             )
             .await;
         if !status.is_success() {
-            return None;
+            return Some((status, data));
         }
         let row = LIST_ARRAYS
             .iter()
             .filter_map(|key| data["data"][*key].as_array())
             .flatten()
             .find(|row| row["id"] == id)?;
-        if body.get("key") != row.get("key") || writable.iter().any(|k| body.get(*k) != row.get(*k))
+        if body.get("key") != row.get("key")
+            || writable.iter().any(|k| body.get(*k) != row.get(*k))
+            || (collection == "/api/panel/gemini/environments"
+                && body.get("computer_profile") != row.get("computer_profile"))
+            || (collection == "/api/panel/api-keys" && body.get("note") != row.get("note"))
         {
             return None;
         }
-        Some(json!({"ok":true, "data":row}))
+        if collection == "/api/panel/api-keys" && row["key_mode"] == "image_only" {
+            if body.get("image_config_version") != row.get("image_config_version") {
+                return Some((
+                    StatusCode::CONFLICT,
+                    json!({"ok":false,"error":{"code":"image_config_conflict"}}),
+                ));
+            }
+            return Some(
+                self.run_delegated(
+                    &HttpMethod::PATCH,
+                    path,
+                    None,
+                    host,
+                    if_match,
+                    &token.id,
+                    token.permissions(),
+                    Bytes::from_static(b"{}"),
+                    None,
+                    true,
+                )
+                .await,
+            );
+        }
+        Some((StatusCode::OK, json!({"ok":true, "data":row})))
     }
 
     /// Dispatch an `/api/integration/*` request end-to-end.
@@ -3188,8 +3422,36 @@ impl IntegrationRuntime {
                         )
                         .await;
                 }
-                if method != HttpMethod::GET {
-                    self.invalidate_read_cache();
+                let mut permissions = token.permissions();
+                if method == HttpMethod::DELETE
+                    && panel_path.starts_with("/api/panel/pools/")
+                    && !permissions.manage_all_keys
+                {
+                    let body = match parse_write_body(&raw_body_bytes) {
+                        Ok(body) => body,
+                        Err(message) => {
+                            return err_response(
+                                StatusCode::BAD_REQUEST,
+                                "invalid_json",
+                                &message,
+                                None,
+                                &req_headers,
+                                self.public_base_url.as_deref(),
+                            );
+                        }
+                    };
+                    if ["force", "migrate_to_pool_id"].iter().any(|k| {
+                        body.get(*k).is_some() || query_param(query.as_deref(), k).is_some()
+                    }) {
+                        return err_response(
+                            StatusCode::FORBIDDEN,
+                            "scope_denied",
+                            "Changing pool bindings requires keys:write and keys:global",
+                            None,
+                            &req_headers,
+                            self.public_base_url.as_deref(),
+                        );
+                    }
                 }
 
                 // 5. Optional write-boundary body parsing, inline-proxy scope check, and field filtering
@@ -3223,12 +3485,18 @@ impl IntegrationRuntime {
                         );
                     }
                     if method == HttpMethod::PATCH
-                        && let Some(unchanged) = self
-                            .unchanged_row(&token, &panel_path, &parsed, host_header.as_deref())
+                        && let Some((status, unchanged)) = self
+                            .unchanged_row(
+                                &token,
+                                &panel_path,
+                                &parsed,
+                                host_header.as_deref(),
+                                req_headers.get(header::IF_MATCH),
+                            )
                             .await
                     {
                         return json_response(
-                            StatusCode::OK,
+                            status,
                             &unchanged,
                             &req_headers,
                             self.public_base_url.as_deref(),
@@ -3242,6 +3510,16 @@ impl IntegrationRuntime {
                             pick_allowed(&parsed, SUPPLIER_PATCH_ALLOWED)
                         }
                         Some(BodySanitizer::GeminiPatch) => {
+                            if parsed.get("computer_profile").is_some() {
+                                return err_response(
+                                    StatusCode::BAD_REQUEST,
+                                    "unsupported_field",
+                                    "computer_profile is not writable",
+                                    None,
+                                    &req_headers,
+                                    self.public_base_url.as_deref(),
+                                );
+                            }
                             pick_allowed(&parsed, GEMINI_PATCH_ALLOWED)
                         }
                         Some(BodySanitizer::ApiEndpointWrite) => {
@@ -3253,7 +3531,12 @@ impl IntegrationRuntime {
                             token.has_scope("keys:global"),
                             None,
                         ) {
-                            Ok(v) => v,
+                            Ok(v) => {
+                                if !permissions.manage_all_keys {
+                                    permissions.key_scope_guard = Some(scope_guard(None));
+                                }
+                                v
+                            }
                             Err(e) => {
                                 return err_response(
                                     e.status,
@@ -3300,7 +3583,12 @@ impl IntegrationRuntime {
                                 allow_global,
                                 existing.as_ref(),
                             ) {
-                                Ok(v) => v,
+                                Ok(v) => {
+                                    if !allow_global {
+                                        permissions.key_scope_guard = Some(scope_guard(existing));
+                                    }
+                                    v
+                                }
                                 Err(e) => {
                                     return err_response(
                                         e.status,
@@ -3328,6 +3616,7 @@ impl IntegrationRuntime {
                         host_header.as_deref(),
                         req_headers.get(header::IF_MATCH),
                         &token.id,
+                        permissions,
                         forwarded_body,
                         projector,
                         unwrap_item,
@@ -3381,7 +3670,7 @@ impl IntegrationRuntime {
             let panel_router = self.panel_router.clone();
             let afo = Arc::clone(&self.afo);
             let path = panel_path.to_owned();
-            let q = strip_refresh_query(query);
+            let q = query.map(str::to_owned);
             let host = host_header.map(str::to_owned);
             let token = token_id.to_owned();
             let fut: futures_util::future::BoxFuture<'static, (StatusCode, Value)> =
@@ -3395,6 +3684,7 @@ impl IntegrationRuntime {
                         host.as_deref(),
                         None,
                         &token,
+                        IntegrationPermissions::default(),
                         Bytes::new(),
                         projector,
                         unwrap_item,
@@ -3472,6 +3762,9 @@ impl IntegrationRuntime {
                         .await;
                 }
                 response
+            }
+            Ok((status, body)) if body["error"]["code"] == "snapshot_unavailable" => {
+                json_response(status, &body, req_headers, self.public_base_url.as_deref())
             }
             outcome => {
                 // A failed or still-running build keeps the last copy until it is stale-old.
