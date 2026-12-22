@@ -1,6 +1,71 @@
 use super::*;
 
 #[test]
+fn panel_redaction_rules_words_and_allow_reach_gateway() {
+    use vm2_core::routing::normalize::normalize_redaction;
+
+    let mut config = json!({
+        "enabled": true, "secrets": false, "personal": false,
+        "words": ["Nightjar", "Public"], "wordsAnyCase": true, "allow": ["PUBLIC", "oc_abcd1234"],
+        "rules": [{"kind": "demo-key", "prefix": " oc_ "}, {"kind": "ref", "regex": "ID=([0-9]+)"}]
+    });
+    let routing = json!({"redaction": normalize_redaction(Some(&config)).unwrap()});
+    let mut body = json!([
+        "oc_aB-1_234.txt oc_1234567 OC_WXYZ1234",
+        "ID=1234 id=5678",
+        "NIGHTJAR Public oc_Abcd1234 oc_abcd12345"
+    ]);
+    let original = body.clone();
+    let (enabled, map) = prepare_redacted_action_body(&routing, &mut body).unwrap();
+    assert!(enabled);
+    assert_eq!(
+        body,
+        json!([
+            "[REDACTED_DEMO_KEY_1].txt oc_1234567 OC_WXYZ1234",
+            "ID=[REDACTED_REF_2] id=5678",
+            "[REDACTED_WORD_3] Public oc_Abcd1234 [REDACTED_DEMO_KEY_4]"
+        ])
+    );
+    gateway_sanitize::redactor::NativeRedactor::restore_json_value(&mut body, &map);
+    assert_eq!(body, original);
+
+    config["wordsAnyCase"] = json!(false);
+    let routing = json!({"redaction": normalize_redaction(Some(&config)).unwrap()});
+    let mut text = json!("NIGHTJAR Nightjar");
+    prepare_redacted_action_body(&routing, &mut text).unwrap();
+    assert_eq!(text, "NIGHTJAR [REDACTED_WORD_1]");
+}
+
+#[test]
+fn panel_redaction_bad_regex_rejected_on_save_and_fails_closed_on_load() {
+    for pattern in ["(?=demo)", "a*"] {
+        let config = json!({
+            "enabled": true, "secrets": false, "personal": false, "rules": [{"regex": pattern}]
+        });
+        let error = vm2_panel::routing::validate::redaction_strict(Some(&config)).unwrap_err();
+        assert_eq!(error.code, "invalid_redaction_config");
+        assert!(error.message.contains("redaction.rules[0].regex"));
+
+        let saved = vm2_core::routing::normalize::normalize_redaction(Some(&config)).unwrap();
+        let routing = json!({"redaction": saved});
+        let error = prepare_redacted_action_body(&routing, &mut json!("demo")).unwrap_err();
+        assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+}
+
+#[test]
+fn native_redaction_fields_keep_existing_matching_and_placeholders() {
+    let routing = json!({"redaction": {
+        "enabled": true, "secrets": false, "personal": false,
+        "words": ["Nightjar"], "words_any_case": true, "allowlist": ["Nightjar"],
+        "custom_rules": [{"mode": "prefix", "pattern": "oc_"}]
+    }});
+    let mut text = json!("oc_1.2 Nightjar NIGHTJAR");
+    prepare_redacted_action_body(&routing, &mut text).unwrap();
+    assert_eq!(text, "[[KIN_REDACT_0001]] Nightjar [[KIN_REDACT_0002]]");
+}
+
+#[test]
 fn gpt_seed_lists_gpt_63_astra_first_and_enabled() {
     let models = default_gpt_seed_models();
     assert_eq!(models[0]["id"], "gpt-6.3-astra");

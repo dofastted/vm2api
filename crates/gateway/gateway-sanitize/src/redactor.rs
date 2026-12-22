@@ -60,6 +60,50 @@ pub struct CustomRedactionRule {
     pub case_insensitive: bool,
 }
 
+/// The panel stores both fields, with the unused one empty. Its prefix and
+/// capture semantics differ from the gateway's native `custom_rules`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PanelRedactionRule {
+    pub kind: String,
+    pub prefix: String,
+    pub regex: String,
+}
+
+pub fn compile_panel_rule(prefix: &str, pattern: &str) -> Result<Regex, &'static str> {
+    let expression = match (prefix.is_empty(), pattern.is_empty()) {
+        (false, true) => format!(r"{}[A-Za-z0-9_-]{{8,}}", regex::escape(prefix)),
+        (true, false) => pattern.to_owned(),
+        _ => return Err("expected exactly one prefix or regex"),
+    };
+    let re = Regex::new(&expression).map_err(|_| "invalid or unsupported regular expression")?;
+    if re.is_match("") {
+        return Err("regular expression must not match the empty string");
+    }
+    Ok(re)
+}
+
+fn panel_rule_label(kind: &str) -> String {
+    let mut label = String::new();
+    for ch in kind.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if label.is_empty() && ch.is_ascii_digit() {
+                label.push_str("CUSTOM_");
+            }
+            label.push(ch.to_ascii_uppercase());
+        } else if !label.is_empty() && matches!(ch, '_' | '-' | ' ' | '.') {
+            label.push('_');
+        }
+        if label.len() == 24 {
+            break;
+        }
+    }
+    if label.is_empty() {
+        return "CUSTOM".to_owned();
+    }
+    label.trim_end_matches('_').to_owned()
+}
+
 /// Output placeholder syntax style.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -84,8 +128,13 @@ pub struct RedactorConfig {
     #[serde(default)]
     pub words: Vec<String>,
     /// Match `words` case-insensitively.
-    #[serde(default)]
+    #[serde(default, alias = "wordsAnyCase")]
     pub words_any_case: bool,
+    #[serde(default)]
+    pub rules: Vec<PanelRedactionRule>,
+    /// Panel exemptions compare the complete matched value ignoring case.
+    #[serde(default)]
+    pub allow: Vec<String>,
     /// Exact tokens exempted from redaction.
     #[serde(default)]
     pub allowlist: Vec<String>,
@@ -116,6 +165,8 @@ impl Default for RedactorConfig {
             personal: true,
             words: Vec::new(),
             words_any_case: false,
+            rules: Vec::new(),
+            allow: Vec::new(),
             allowlist: Vec::new(),
             literal_rules: Vec::new(),
             custom_rules: Vec::new(),
@@ -129,6 +180,7 @@ impl Default for RedactorConfig {
 enum CompiledCustomMatcher {
     Literal(String),
     Regex(Regex),
+    PanelRule(Regex),
 }
 
 #[derive(Clone, Debug)]
@@ -144,6 +196,7 @@ pub struct NativeRedactor {
     config: RedactorConfig,
     compiled_custom: Vec<CompiledCustomEntry>,
     allow_set: HashSet<String>,
+    panel_allow: HashSet<String>,
 }
 
 impl NativeRedactor {
@@ -155,6 +208,7 @@ impl NativeRedactor {
             config: RedactorConfig::default(),
             compiled_custom: Vec::new(),
             allow_set: HashSet::new(),
+            panel_allow: HashSet::new(),
         }
     }
 
@@ -171,6 +225,8 @@ impl NativeRedactor {
             personal: false,
             words: Vec::new(),
             words_any_case: false,
+            rules: Vec::new(),
+            allow: Vec::new(),
             allowlist: Vec::new(),
             literal_rules: rules,
             custom_rules: Vec::new(),
@@ -181,7 +237,7 @@ impl NativeRedactor {
 
     /// Builds a [`NativeRedactor`] from `config`. If any custom rule or limit is invalid, records
     /// the failure internally so `sanitize()` fails closed whenever `ctx.redaction_enabled == true`.
-    pub fn new(config: RedactorConfig) -> Self {
+    pub fn new(mut config: RedactorConfig) -> Self {
         if config.max_slice_bytes == 0 {
             return Self {
                 initialized: true,
@@ -189,6 +245,7 @@ impl NativeRedactor {
                 config,
                 compiled_custom: Vec::new(),
                 allow_set: HashSet::new(),
+                panel_allow: HashSet::new(),
             };
         }
 
@@ -304,6 +361,27 @@ impl NativeRedactor {
             }
         }
 
+        if init_error.is_none() && !config.rules.is_empty() {
+            config.placeholder_style = PlaceholderStyle::BracketLabeled;
+            for (i, rule) in config.rules.iter().enumerate() {
+                match compile_panel_rule(&rule.prefix, &rule.regex) {
+                    Ok(re) => compiled_custom.push(CompiledCustomEntry {
+                        label: panel_rule_label(&rule.kind),
+                        matcher: CompiledCustomMatcher::PanelRule(re),
+                    }),
+                    Err(reason) => {
+                        init_error = Some(format!("redaction.rules[{i}]: {reason}"));
+                        break;
+                    }
+                }
+            }
+        }
+
+        let panel_allow = config
+            .allow
+            .iter()
+            .map(|s| s.trim().to_lowercase())
+            .collect();
         let allow_set: HashSet<String> = config
             .allowlist
             .iter()
@@ -318,6 +396,7 @@ impl NativeRedactor {
             config,
             compiled_custom,
             allow_set,
+            panel_allow,
         }
     }
 
@@ -352,6 +431,21 @@ impl NativeRedactor {
             match &entry.matcher {
                 CompiledCustomMatcher::Literal(needle) => {
                     collect_literal_matches(slice, needle, &entry.label, &mut candidates);
+                }
+                CompiledCustomMatcher::PanelRule(re) => {
+                    // kin-redact masks group 1 when it participated, otherwise the full match.
+                    for captures in re.captures_iter(slice) {
+                        let Some(value) = captures.get(1).or_else(|| captures.get(0)) else {
+                            continue;
+                        };
+                        if value.len() >= 4 {
+                            candidates.push(CandidateMatch {
+                                start: value.start(),
+                                end: value.end(),
+                                label: entry.label.clone(),
+                            });
+                        }
+                    }
                 }
                 CompiledCustomMatcher::Regex(re) => {
                     for m in re.find_iter(slice) {
@@ -408,6 +502,12 @@ impl NativeRedactor {
         for cand in candidates {
             if cand.start >= cursor {
                 cursor = cand.end;
+                // An allowed value also protects shorter matches inside it.
+                let value = &slice[cand.start..cand.end];
+                if !self.panel_allow.is_empty() && self.panel_allow.contains(&value.to_lowercase())
+                {
+                    continue;
+                }
                 accepted.push(cand);
             }
         }
