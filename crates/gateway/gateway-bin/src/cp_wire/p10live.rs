@@ -1134,7 +1134,7 @@ pub async fn live_credentials(
         Box::pin(async move {
             let id = vm.get("id").map(to_js_string).unwrap_or_default();
             let home = root.join("vms").join(&id).join("cli-home");
-            let file = tokio::task::spawn_blocking(move || {
+            let file = vm2_panel::swr::spawn_blocking_load(move || {
                 vm2_oauth::credfile::read_slot_credential_identity(&home)
             })
             .await
@@ -1466,7 +1466,7 @@ impl ProcessDashboardFacts {
     pub(crate) async fn pool_snapshot_async(&self) -> Option<Value> {
         let (vms, pool) = tokio::join!(self.slots.list_views(), self.pool_rows());
         let nodes = self.cluster_nodes.nodes();
-        tokio::task::spawn_blocking(move || {
+        vm2_panel::swr::spawn_blocking_load(move || {
             let anthropic =
                 |_p: &vm2_slot::jscompat_local::json::JsObject| -> Option<Value> { None };
             let input = vm2_panel::handlers::proxy_view::SnapshotInput {
@@ -1488,7 +1488,7 @@ impl ProcessDashboardFacts {
     async fn proxy_snapshot_async(&self) -> Option<Value> {
         let (vms, pool) = tokio::join!(self.slots.list_views(), self.pool_rows());
         let nodes = self.cluster_nodes.nodes();
-        tokio::task::spawn_blocking(move || {
+        vm2_panel::swr::spawn_blocking_load(move || {
             let anthropic =
                 |_p: &vm2_slot::jscompat_local::json::JsObject| -> Option<Value> { None };
             let input = vm2_panel::handlers::proxy_view::SnapshotInput {

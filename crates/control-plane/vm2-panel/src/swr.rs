@@ -45,11 +45,10 @@ pub fn spawn_load<T: Send + 'static>(
 pub fn spawn_blocking_load<T: Send + 'static>(
     load: impl FnOnce() -> T + Send + 'static,
 ) -> tokio::task::JoinHandle<T> {
-    let permit = BUILD_PERMIT.try_with(Arc::clone).ok();
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        load()
-    })
+    match BUILD_PERMIT.try_with(Arc::clone) {
+        Ok(permit) => tokio::task::spawn_blocking(move || BUILD_PERMIT.sync_scope(permit, load)),
+        Err(_) => tokio::task::spawn_blocking(load),
+    }
 }
 
 /// Optional external cache metrics provider (e.g. `gateway-store`'s live L1 + dual-Redis L2 cache)
@@ -368,6 +367,8 @@ impl PanelCache {
             };
             (generation, key_epoch)
         };
+        // Poll foreground loads in the caller's admission scope. Any detached child must
+        // inherit it through spawn_load or spawn_blocking_load, just like an SWR refresh.
         let value = Arc::new(loader().await?);
         let etag = compute_etag(&value);
         self.store(
