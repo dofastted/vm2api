@@ -386,6 +386,7 @@ pub const UPSTREAM_400_CATEGORIES: &[Upstream400Category] = &[
     cat("state_reference_invalid", "会话/响应引用 ID 已失效", false),
     cat("encrypted_content_invalid", "加密推理内容校验失败", false),
     cat("advisor_result_invalid", "Advisor 工具结果不可回放", false),
+    cat("required_beta_missing", "缺少必需的 Beta 请求头", false),
     cat("beta_or_header_invalid", "Beta 请求头或采样参数非法", true),
     cat("capability_unsupported", "模型能力或参数不支持", false),
     cat("unknown", "其他上游 400 请求错误", false),
@@ -617,6 +618,16 @@ static BETA_OR_HEADER_RE: Re = Re::new(
     "i",
 );
 
+// A missing feature declaration can be corrected on the same conversation and request body.
+static REQUIRED_BETA_MISSING_RE: Re = Re::new(
+    r#"\b(?:requires?|missing(?:\s+required)?)\s+(?:the\s+)?(?:\\?"|['`])?anthropic-beta\b(?!-)"#,
+    "i",
+);
+
+pub fn is_required_beta_missing(message: &str) -> bool {
+    REQUIRED_BETA_MISSING_RE.test(&w(message))
+}
+
 /// The model or account lacks a feature the request asks for, or Gemini wants a `thought_signature`
 /// the client did not replay. Neither is abuse, so the caller only needs the upstream's own answer.
 static CAPABILITY_RE: Re = Re::new(
@@ -716,6 +727,9 @@ pub fn classify_upstream_400(
     }
     if CAPABILITY_RE.test(&text) {
         return verdict("capability_unsupported");
+    }
+    if REQUIRED_BETA_MISSING_RE.test(&text) {
+        return verdict("required_beta_missing");
     }
     if TOOL_PAIR_RE.test(&text) {
         return verdict("tool_pair_broken");

@@ -1196,6 +1196,10 @@ pub(crate) fn extract_rejected_betas_from_error_body(
     body_text: &str,
     spec: &ClaudeCodeSpec,
 ) -> Vec<String> {
+    // Learning a required token here would suppress it on every later turn for this account.
+    if gateway_risk::is_required_beta_missing(body_text) {
+        return Vec::new();
+    }
     let lower = body_text.to_ascii_lowercase();
     if !(lower.contains("anthropic-beta")
         || (lower.contains("beta")

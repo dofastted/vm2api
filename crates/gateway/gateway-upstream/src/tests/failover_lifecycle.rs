@@ -964,10 +964,15 @@ pub(super) async fn failover_sticky_rejected_betas_atomic_strip_and_same_account
                             .to_owned();
                         beta_store.lock().unwrap().push(beta_hdr);
 
-                        if hit_no == 1 {
-                            let err_body = Bytes::from_static(
-                                br#"{"type":"error","error":{"type":"invalid_request_error","message":"Unexpected value(s) 'advanced-tool-use-2025-11-20' for the 'anthropic-beta' header."}}"#,
-                            );
+                        if hit_no == 1 || hit_no == 4 {
+                            let message = if hit_no == 1 {
+                                "Unexpected value(s) 'advanced-tool-use-2025-11-20' for the 'anthropic-beta' header."
+                            } else {
+                                "messages.3.content.1.tool_addition.tool: a `tool_definition` requires anthropic-beta: inline-tools-2026-09-15"
+                            };
+                            let err_body = Bytes::from(serde_json::json!({
+                                "type": "error", "error": {"type": "invalid_request_error", "message": message}
+                            }).to_string());
                             let frames = vec![Ok::<_, Infallible>(Frame::data(err_body))];
                             Ok::<_, Infallible>(
                                 Response::builder()
@@ -1073,8 +1078,54 @@ pub(super) async fn failover_sticky_rejected_betas_atomic_strip_and_same_account
     assert_eq!(resp2.status, StatusCode::OK);
     assert_eq!(hits.load(Ordering::SeqCst), 3);
 
+    // A missing requirement must reach the caller without a strip-and-retry on this account.
+    let resume = |id: &str| {
+        let mut headers = HeaderMap::new();
+        headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+        headers.insert(
+            "x-claude-code-session-id",
+            HeaderValue::from_static("11111111-1111-4111-8111-111111111111"),
+        );
+        let body = serde_json::json!({
+            "model": "claude-opus-5-5", "max_tokens": 128,
+            "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "user", "content": "Previous conversation summary"},
+                {"role": "assistant", "content": "Acknowledged"},
+                {"role": "user", "content": "Check notes"},
+                {"role": "system", "content": [
+                    {"type": "text", "text": "A tool was added."},
+                    {"type": "tool_addition", "tool": {"type": "tool_definition",
+                        "definition": {"name": "lookup_note", "input_schema": {"type": "object"}}}}
+                ]},
+                {"role": "assistant", "content": "Ready"},
+                {"role": "user", "content": "Continue"}
+            ]
+        });
+        sample_unified_ctx(id, Bytes::from(body.to_string()), headers)
+    };
+    for (id, expected) in [
+        ("req-beta-3", StatusCode::BAD_REQUEST),
+        ("req-beta-4", StatusCode::OK),
+    ] {
+        let UnifiedExecutionOutcome::Immediate(resp) =
+            runner.execute_unified(resume(id)).await.unwrap()
+        else {
+            panic!("expected immediate response");
+        };
+        assert_eq!(resp.status, expected);
+        assert_eq!(
+            runner.sticky_rejected_betas_for("acc-beta-1"),
+            ["advanced-tool-use-2025-11-20"]
+        );
+    }
     let captured = seen_betas.lock().unwrap();
-    assert_eq!(captured.len(), 3);
+    assert_eq!(captured.len(), 5);
+    assert!(
+        captured[3..]
+            .iter()
+            .all(|hdr| hdr.contains("inline-tools-2026-09-15"))
+    );
     assert!(captured[0].contains("advanced-tool-use-2025-11-20"));
     assert!(!captured[1].contains("advanced-tool-use-2025-11-20"));
     assert!(!captured[2].contains("advanced-tool-use-2025-11-20"));
