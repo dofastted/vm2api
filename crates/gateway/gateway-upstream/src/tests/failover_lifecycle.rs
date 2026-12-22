@@ -966,7 +966,7 @@ pub(super) async fn failover_sticky_rejected_betas_atomic_strip_and_same_account
 
                         if hit_no == 1 || hit_no == 4 {
                             let message = if hit_no == 1 {
-                                "Unexpected value(s) 'advanced-tool-use-2025-11-20' for the 'anthropic-beta' header."
+                                "Unexpected value(s) 'advanced-tool-use-2025-11-20' for the 'anthropic-beta' header.\nMissing required anthropic-beta header: inline-tools-2026-09-15, structured-outputs-2025-12-15"
                             } else {
                                 "messages.3.content.1.tool_addition.tool: a `tool_definition` requires anthropic-beta: inline-tools-2026-09-15"
                             };
@@ -1059,12 +1059,9 @@ pub(super) async fn failover_sticky_rejected_betas_atomic_strip_and_same_account
     };
     assert_eq!(resp1.status, StatusCode::OK);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
-    assert!(
-        runner
-            .sticky_rejected_betas_for("acc-beta-1")
-            .iter()
-            .any(|b| b == "advanced-tool-use-2025-11-20"),
-        "sticky cache must remember rejected beta for acc-beta-1"
+    assert_eq!(
+        runner.sticky_rejected_betas_for("acc-beta-1"),
+        ["advanced-tool-use-2025-11-20"]
     );
 
     // 2. Subsequent request reuses sticky cache and strips the rejected beta on attempt 1!

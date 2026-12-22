@@ -15,6 +15,7 @@
 use crate::js::{
     self, Obj, coalesce, get, is_str, is_true, join_truthy, number, path, string_or_empty, truthy,
 };
+use std::borrow::Cow;
 use vm2_jscompat::json::Value;
 use vm2_jscompat::regexp::Re;
 use vm2_jscompat::string::{JsString, eq_str, to_lower, trim, w};
@@ -618,14 +619,46 @@ static BETA_OR_HEADER_RE: Re = Re::new(
     "i",
 );
 
-// A missing feature declaration can be corrected on the same conversation and request body.
-static REQUIRED_BETA_MISSING_RE: Re = Re::new(
-    r#"\b(?:requires?|missing(?:\s+required)?)\s+(?:the\s+)?(?:\\?"|['`])?anthropic-beta\b(?!-)"#,
+// Both raw JSON error bodies and decoded messages reach the classifiers. Match only the
+// header and its token list, so a neighbouring rejection survives in the same message.
+static BETA_SEPARATORS_RE: Re = Re::new(r#"\\[nrt]|\\?["'`]"#, "g");
+static BETA_CLAUSE_RE: Re = Re::new(
+    concat!(
+        r"(\b(?:requires?|missing(?:\s+required)?)\s+(?:(?:an|the)\s+)?)?",
+        r"\banthropic-beta\b(?!-)(?:\s+header)?",
+        r"(?:(?:\s*[:=])?\s*[a-z0-9][a-z0-9_-]*-\d{4}-?\d{2}-?\d{2}\b",
+        r"(?:\s*(?:,|and|or)\s*[a-z0-9][a-z0-9_-]*-\d{4}-?\d{2}-?\d{2}\b)*)?",
+        r"(\s+is\s+required\b)?",
+    ),
+    "gi",
+);
+
+static BETA_REJECTION_RE: Re = Re::new(
+    r"\banthropic-beta\b|\b(?:unexpected|invalid|unsupported|unknown)\s+beta\b|\bbeta\s+(?:is\s+)?(?:invalid|unsupported|unknown)\b",
     "i",
 );
 
-pub fn is_required_beta_missing(message: &str) -> bool {
-    REQUIRED_BETA_MISSING_RE.test(&w(message))
+/// `None` means the only beta error is a missing declaration. Mixed errors retain the
+/// rejected tokens for same-account recovery, without teaching the cache required tokens.
+pub fn beta_rejection_text(message: &str) -> Option<Cow<'_, str>> {
+    if !message.to_ascii_lowercase().contains("anthropic-beta") {
+        return Some(Cow::Borrowed(message));
+    }
+    let text = BETA_SEPARATORS_RE.replace(&w(message), &w(" "));
+    let mut removed = false;
+    let remaining = BETA_CLAUSE_RE.replace_with(&text, |m| {
+        if m.group(1).is_none() && m.group(2).is_none() {
+            return m.text(&text).to_vec();
+        }
+        removed = true;
+        w(" ")
+    });
+    if !removed {
+        return Some(Cow::Borrowed(message));
+    }
+    BETA_REJECTION_RE
+        .test(&remaining)
+        .then(|| Cow::Owned(vm2_jscompat::string::lossy(&remaining)))
 }
 
 /// The model or account lacks a feature the request asks for, or Gemini wants a `thought_signature`
@@ -728,7 +761,7 @@ pub fn classify_upstream_400(
     if CAPABILITY_RE.test(&text) {
         return verdict("capability_unsupported");
     }
-    if REQUIRED_BETA_MISSING_RE.test(&text) {
+    if beta_rejection_text(&vm2_jscompat::string::lossy(&text)).is_none() {
         return verdict("required_beta_missing");
     }
     if TOOL_PAIR_RE.test(&text) {

@@ -29,7 +29,7 @@ use scheduler_proto::PoolId;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
-pub use vm2_risk::upstream::is_required_beta_missing;
+pub use vm2_risk::upstream::beta_rejection_text;
 
 mod gemini_fingerprint;
 
@@ -545,7 +545,7 @@ pub fn classify_upstream_400_error(
         });
     }
 
-    if !is_third_party_client && is_required_beta_missing(error_message) {
+    if !is_third_party_client && beta_rejection_text(error_message).is_none() {
         return Some(Upstream400Verdict {
             category: "required_beta_missing",
             reason: format!("{UPSTREAM_400_SESSION_REASON}:required_beta_missing"),
