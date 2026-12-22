@@ -486,6 +486,29 @@ pub struct SupplierTagStore {
 }
 
 #[test]
+fn legacy_supplier_aliases_keep_hidden_email_on_rename() {
+    let settings = crate::settings::MemorySettingsKv::new();
+    settings.set(
+        AFO_SUPPLIER_TAGS_KEY,
+        &json!({"endpoint:e":{"id":"vendor","email":"hidden@example.org"}}),
+    );
+    let tags = SupplierTagStore::new(Some(Arc::new(settings)), None, Arc::new(|| 1234));
+    let mut tag = tags.get("endpoint", "e").unwrap();
+    tag.as_object_mut().unwrap().remove("supplier_email");
+    let body = json!({"name":"renamed","supplier":tag,"supplier_id":"vendor"});
+    tags.apply_from_body("endpoint", "e", &body, &ApplyOpts::default())
+        .unwrap();
+    assert_eq!(
+        tags.get("endpoint", "e").unwrap()["supplier_email"],
+        "hidden@example.org"
+    );
+    let changed = json!({"supplier_id":"other"});
+    tags.apply_from_body("endpoint", "e", &changed, &ApplyOpts::default())
+        .unwrap();
+    assert!(tags.get("endpoint", "e").unwrap()["supplier_email"].is_null());
+}
+
+#[test]
 fn concurrent_supplier_updates_keep_distinct_tags() {
     let settings = Arc::new(crate::settings::MemorySettingsKv::new());
     let tags = SupplierTagStore::new(Some(settings), None, Arc::new(|| 1234));
@@ -585,7 +608,7 @@ impl SupplierTagStore {
         };
         self.update(|store| {
             if !has_email
-                && let Some(previous) = store.get(&key)
+                && let Some(previous) = sanitize_stored_tag(store.get(&key), self.now())
                 && previous["supplier_id"] == normalized["supplier_id"]
             {
                 normalized["supplier_email"] = previous["supplier_email"].clone();
