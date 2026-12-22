@@ -70,9 +70,7 @@ vi.mock('@/hooks/use-mobile', () => ({
   useIsMobile: () => mockIsMobile,
 }))
 vi.mock('./vm-actions-context', () => ({
-  useOptionalVmActions: () => ({ readOnly: false }),
   useVmActions: () => ({
-    readOnly: false,
     openSupplierTag: vi.fn(),
     openSubscriptionExpiry: vi.fn(),
   }),

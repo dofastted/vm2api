@@ -1,4 +1,4 @@
-import { canOpenPath, normalizeMeViews } from '@/config/nav'
+import { canOpenPath, normalizeMeViews, viewForPath } from '@/config/nav'
 import { extensions } from '@/extensions/registry'
 import type { WebExtension } from '@/extensions/types'
 import {
@@ -22,8 +22,6 @@ import {
   Server,
   Settings,
   ShieldAlert,
-  ShieldCheck,
-  ShieldHalf,
   Sparkles,
 } from 'lucide-react'
 import type { NavGroup, SidebarData } from '../types'
@@ -37,7 +35,6 @@ const ALL_GROUPS: NavGroup[] = [
       { title: '总览', url: '/overview', icon: LayoutDashboard },
       { title: '统计', url: '/statistics', icon: ChartColumn },
       { title: '日志', url: '/logs', icon: ScrollText },
-      { title: '只读客户', url: '/gemini-audit', icon: ShieldCheck },
     ],
   },
   {
@@ -47,7 +44,6 @@ const ALL_GROUPS: NavGroup[] = [
       { title: '机器', url: '/machines', icon: HardDrive },
       { title: '虚拟机', url: '/vm', icon: Server },
       { title: '账号生命周期', url: '/lifecycles', icon: History },
-      { title: '槽位生命周期', url: '/slot-lifecycle', icon: ShieldHalf },
       { title: '导入', url: '/import', icon: Download },
       { title: '分组池', url: '/pools', icon: Network },
       { title: '规格', url: '/specs', icon: Cpu },
@@ -80,7 +76,12 @@ const ALL_GROUPS: NavGroup[] = [
 export function allNavGroups(
   exts: readonly WebExtension[] = extensions
 ): NavGroup[] {
-  const extra = exts.flatMap((ext) => ext.nav ?? [])
+  // 只认能落到某个视图的扩展条目：视图因冲突被丢弃后，不留一条点不开的链接。
+  const extra = exts
+    .flatMap((ext) => ext.nav ?? [])
+    .filter(
+      ({ item }) => viewForPath(String(item.url ?? ''), exts) !== undefined
+    )
   if (!extra.length) return ALL_GROUPS
   const groups = ALL_GROUPS.map((group) => ({
     ...group,

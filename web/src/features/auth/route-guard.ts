@@ -7,12 +7,6 @@ import { ApiError } from '@/lib/api'
 import { hasSession } from '@/lib/session'
 import { homePathFor } from '@/components/layout/data/sidebar-data'
 import { meQueryOptions } from './queries'
-import { isViewerRole } from './read-only'
-
-/** `/vm/<id>`（单槽详情），不含 `/vm` 列表本身；大小写、末尾斜杠与路由匹配口径一致。 */
-export function isVmDetailPath(pathname: string): boolean {
-  return /^\/vm\/[^/]+/.test(canonicalPath(pathname))
-}
 
 // Welcome, the sidebar logo and the error pages all link here as the console
 // entry, so roles without 总览 are sent to their own home without a warning.
@@ -61,11 +55,7 @@ export async function guardPanelRoute({
   preload: boolean
 }): Promise<MeResponse> {
   const me = await resolveCurrentMe(queryClient, location)
-  // 只读客户没有单槽详情接口（/api/panel/vms/:id、…/health 都会 403），回到列表页。
-  if (isViewerRole(me.role) && isVmDetailPath(location.pathname)) {
-    throw redirect({ to: '/vm', replace: true })
-  }
-  // 不依赖缓存里的 me 已经归一过：未知角色缺 views 时这里同样收紧为空表。
+  // 不依赖缓存里的 me 已经归一过：角色不明又缺 views 时这里同样收紧为空表。
   const views = normalizeMeViews(me.role, me.views)
   if (canOpenPath(views, location.pathname)) return me
   if (!preload && canonicalPath(location.pathname) !== CONSOLE_ENTRY) {

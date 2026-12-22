@@ -151,9 +151,10 @@ export function VmActionsProvider({
 }) {
   const qc = useQueryClient()
   const me = useQuery(meQueryOptions())
-  // 角色未知时与布局一样收紧为只读。
-  const caps = capabilitiesFor(me.data)
-  const readOnly = caps.readOnly
+  // 与布局的 PanelCapabilitiesProvider 同源（同一份 `/me`）。路由守卫保证页面渲染前
+  // `/me` 已返回；返回前 perms 本身就全部关闭，这里不再额外收成只读。
+  const caps = me.data != null ? capabilitiesFor(me.data) : null
+  const readOnly = caps?.readOnly === true
   const isAdmin = me.data?.role === 'admin'
   const isAfoMode =
     me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
@@ -385,7 +386,6 @@ export function VmActionsProvider({
 
   const actions = useMemo<VmActions>(
     () => ({
-      readOnly: false,
       openDetail: (vm) => {
         if (vm.gemini) setGeminiTarget({ vm, tab: 'account' })
       },

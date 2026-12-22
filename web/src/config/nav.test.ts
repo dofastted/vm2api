@@ -1,3 +1,4 @@
+import { extensions } from '@/extensions/registry'
 import { describe, expect, it } from 'vitest'
 import { navGroupsFor } from '@/components/layout/data/sidebar-data'
 import {
@@ -5,6 +6,7 @@ import {
   canOpenPath,
   canonicalPath,
   canonicalViewId,
+  extensionViews,
   hasPanelView,
   normalizeMeViews,
   viewForPath,
@@ -156,7 +158,11 @@ describe('nested pages follow their parent view', () => {
 
 describe('pages each role can open', () => {
   it('admin opens every page', () => {
-    expect(openPages(ROLE_VIEWS.admin)).toEqual(PAGE_PATHS)
+    // 管理员另有已登记扩展的视图（扩展后端一并下发给管理员）。
+    const extViews = extensions.flatMap((e) =>
+      extensionViews(e).map((v) => v.id)
+    )
+    expect(openPages([...ROLE_VIEWS.admin, ...extViews])).toEqual(PAGE_PATHS)
   })
 
   it('super opens monitoring, subscriptions and the VM pages', () => {

@@ -2,8 +2,8 @@ import type { ReactNode } from 'react'
 import type { ViewerUsage, Vm } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
+import { VmKpiBand } from '@/features/vm/vm-posture'
 import { ViewerSummary } from './viewer-summary'
-import { VmKpiBand } from './vm-posture'
 
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children?: ReactNode }) => <a>{children}</a>,

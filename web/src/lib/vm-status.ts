@@ -1474,7 +1474,12 @@ export function localProxyOptsFromProxy(
   proxy?: ProxyRef | null,
   fallback?: LocalProxyLabelOpts
 ): LocalProxyLabelOpts {
-  if (proxy && Object.prototype.hasOwnProperty.call(proxy, 'node_name')) {
+  // 调用方明确不允许看节点时，不因代理上残留的 node_name 改成显示节点。
+  if (
+    fallback?.revealNode !== false &&
+    proxy &&
+    Object.prototype.hasOwnProperty.call(proxy, 'node_name')
+  ) {
     return {
       nodeName: proxy.node_name ?? null,
       nodeId: proxy.node_id ?? null,

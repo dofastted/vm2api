@@ -1,24 +1,11 @@
-import { ViewerSummary } from '@/features/vm/viewer-summary'
+import afo from './afo'
 import type { WebExtension } from './types'
 
 /**
  * 已启用的前端扩展。`dev` 上为空；下游分支在这里登记自己的扩展。
  * 主干只在函数体内读取它，避免扩展模块反向引用主干时出现循环初始化。
  */
-export const extensions: readonly WebExtension[] = [
-  {
-    id: 'afo-viewers',
-    roles: [
-      { value: 'gemini_viewer', label: 'Gemini 只读客户' },
-      { value: 'pool_viewer', label: '号池只读（商务站）' },
-    ],
-    normalizeViews: (_, views) =>
-      (views ?? ['vm', 'logs']).filter(
-        (view) => view === 'vm' || view === 'logs'
-      ),
-    slots: { vmSummary: ViewerSummary },
-  },
-]
+export const extensions: readonly WebExtension[] = [afo]
 
 /** 主干内置角色：判断与能力都由主干决定，扩展不能认领。 */
 export const CORE_ROLES: readonly string[] = ['admin', 'super', 'user']

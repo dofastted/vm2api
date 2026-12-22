@@ -1,5 +1,5 @@
-import type { Vm } from '@/types/panel-vm'
 import { expect, it } from 'vitest'
+import type { Vm } from '@/types/panel-vm'
 import { draftOf, patchOf } from './vm-scheduling-model'
 
 it('edits only supported Codex windows and clears the final override', () => {

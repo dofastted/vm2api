@@ -800,140 +800,6 @@ describe('VM today sort wording and query convergence', () => {
     })
   })
 
-  // P2-5：viewer 的槽位全部来自 Gemini 库存；库存未到或读取失败时不能显示
-  // 「暂无槽位，创建一个开始使用」。
-  it.each(['gemini_viewer', 'pool_viewer'])(
-    '%s waits for the Gemini inventory instead of the empty state',
-    (role) => {
-      const client = new QueryClient({
-        defaultOptions: { queries: { retry: false } },
-      })
-      client.setQueryData(['panel', 'me'], { user: 'c', role, views: ['vm'] })
-      client.setQueryData(['panel', 'vms'], { items: [] })
-      const html = renderToStaticMarkup(
-        <QueryClientProvider client={client}>
-          <VmListPage />
-        </QueryClientProvider>
-      )
-      expect(html).not.toContain('暂无槽位')
-      expect(html).not.toContain('>创建<')
-    }
-  )
-
-  it.each(['gemini_viewer', 'pool_viewer'])(
-    '%s sees an error with retry when the Gemini inventory fails, not the empty state',
-    async (role) => {
-      const client = new QueryClient({
-        defaultOptions: { queries: { retry: false } },
-      })
-      client.setQueryData(['panel', 'me'], { user: 'c', role, views: ['vm'] })
-      client.setQueryData(['panel', 'vms'], { items: [] })
-      const { geminiInventoryOptions } =
-        await import('@/features/import/gemini-operations')
-      // SSR 下挂载会按 retryOnMount 乐观地回到 pending；这里表示页面自己的那次
-      // `/gemini` 已经失败（浏览器里重试耗尽后的状态）。
-      client.setQueryDefaults(geminiInventoryOptions().queryKey, {
-        retryOnMount: false,
-      })
-      await client
-        .prefetchQuery({
-          ...geminiInventoryOptions(),
-          queryFn: () => Promise.reject(new ApiError('forbidden', 403)),
-        })
-        .catch(() => undefined)
-      const html = renderToStaticMarkup(
-        <QueryClientProvider client={client}>
-          <VmListPage />
-        </QueryClientProvider>
-      )
-      expect(html).toContain('加载失败')
-      expect(html).toContain('forbidden')
-      expect(html).toContain('>重试<')
-      expect(html).not.toContain('暂无槽位')
-    }
-  )
-
-  it('pool_viewer keeps its /vms slots with an inline alert when only /gemini fails', async () => {
-    const client = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    })
-    client.setQueryData(['panel', 'me'], {
-      user: 'c',
-      role: 'pool_viewer',
-      views: ['vm'],
-    })
-    client.setQueryData(['panel', 'vms'], {
-      items: [{ id: 'vm-pool-1', email: 'pool@example.com', has_token: true }],
-    })
-    const { geminiInventoryOptions } =
-      await import('@/features/import/gemini-operations')
-    client.setQueryDefaults(geminiInventoryOptions().queryKey, {
-      retryOnMount: false,
-    })
-    await client
-      .prefetchQuery({
-        ...geminiInventoryOptions(),
-        queryFn: () => Promise.reject(new ApiError('gemini down', 503)),
-      })
-      .catch(() => undefined)
-    const stream = await renderToReadableStream(
-      <QueryClientProvider client={client}>
-        <VmListPage />
-      </QueryClientProvider>
-    )
-    await stream.allReady
-    const html = await new Response(stream).text()
-    expect(html).toContain('pool@example.com')
-    expect(html).toContain('读取 Gemini 槽位失败')
-    expect(html).not.toContain('暂无槽位')
-    expect(html).not.toContain('加载失败')
-  })
-
-  it('viewer keeps stale Gemini slots with a stale-data notice when a refresh fails', async () => {
-    const client = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    })
-    client.setQueryData(['panel', 'me'], {
-      user: 'c',
-      role: 'gemini_viewer',
-      views: ['vm'],
-    })
-    client.setQueryData(['panel', 'vms'], { items: [] })
-    const { geminiInventoryOptions } =
-      await import('@/features/import/gemini-operations')
-    client.setQueryData(geminiInventoryOptions().queryKey, {
-      available: true,
-      environments: [
-        {
-          id: 'g-1',
-          name: 'Gem 1',
-          proxy_id: 'px-1',
-          auth_state: 'authorized',
-          auth_method: 'oauth',
-          runtime_ready: true,
-          billing_ready: true,
-          kernel_version: '0.6.1',
-          models: [],
-          created_at: null,
-          updated_at: null,
-          account: null,
-        },
-      ],
-    } as never)
-    // 后台刷新失败：保留旧数据、状态为 error（等价于 refetch 503）。
-    client
-      .getQueryCache()
-      .find({ queryKey: geminiInventoryOptions().queryKey })!
-      .setState({ status: 'error', error: new ApiError('boom', 503) })
-    const html = renderToStaticMarkup(
-      <QueryClientProvider client={client}>
-        <VmListPage />
-      </QueryClientProvider>
-    )
-    expect(html).toContain('数据可能已过期')
-    expect(html).not.toContain('暂无槽位')
-  })
-
   it('distinguishes empty VM list from empty filter results with clear-filter action', () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -2778,13 +2644,11 @@ describe('VM destructive action confirmations', () => {
       const removeSpy = vi.fn()
       const hMenu = await setupStatefulQueryHarness()
       hMenu.client.setQueryData(['panel', 'me'], { role: 'admin' })
-      vi.doMock('./vm-actions-context', async (importOriginal) => ({
-        ...(await importOriginal<typeof import('./vm-actions-context')>()),
+      vi.doMock('./vm-actions-context', () => ({
         VmActionsContext: {
           Provider: ({ children }: { children?: ReactNode }) => children,
         },
         useVmActions: () => ({
-          readOnly: false,
           openDetail: vi.fn(),
           openTest: vi.fn(),
           openStats: vi.fn(),
@@ -3259,8 +3123,7 @@ describe('VM destructive action confirmations', () => {
       // 4) VmActionMenu never mounts VmPackageDialog and registers zero extra ['panel','me'] observers
       const hMenu = await setupStatefulQueryHarness()
       hMenu.client.setQueryData(['panel', 'me'], { role: 'admin' })
-      vi.doMock('./vm-actions-context', async (importOriginal) => ({
-        ...(await importOriginal<typeof import('./vm-actions-context')>()),
+      vi.doMock('./vm-actions-context', () => ({
         useVmActions: () => ctxValue,
       }))
       try {

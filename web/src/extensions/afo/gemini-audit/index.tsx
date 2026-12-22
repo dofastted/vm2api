@@ -9,7 +9,6 @@ import {
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query'
-import { VIEW_DESCRIPTIONS, VIEW_TITLES } from '@/config/nav'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import {
@@ -176,10 +175,7 @@ export function GeminiAuditPage() {
   const me = useQuery(meQueryOptions())
   const isAdmin = me.data?.role === 'admin'
   return (
-    <PageHeader
-      title={VIEW_TITLES['gemini-audit']}
-      description={VIEW_DESCRIPTIONS['gemini-audit']}
-    >
+    <PageHeader title='只读客户' description='只读客户的 Key 绑定与预览'>
       <QueryGate loading={me.isLoading} error={me.error}>
         <AuditTabs isAdmin={isAdmin} />
       </QueryGate>

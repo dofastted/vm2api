@@ -165,7 +165,7 @@ export function scopeConfigured(scope: AccountScope) {
 export function defaultScopeCopy(scope: AccountScope) {
   const extra = [
     scope.openai_platform_enabled ? 'OpenAI' : '',
-    scope.google_platform_enabled !== false ? 'Google' : '',
+    scope.google_platform_enabled ? 'Google' : '',
   ].filter(Boolean)
   return extra.length
     ? `默认对 Anthropic（Claude）账号生效，另开启 ${extra.join('、')} 平台`
@@ -174,14 +174,14 @@ export function defaultScopeCopy(scope: AccountScope) {
 
 /**
  * 与后端 `jev_account_in_scope` 同一套判断：平台+套餐和指定账号取并集；
- * 全空时检查 Anthropic 和开关启用的平台，Google 默认开启。
+ * 全空时只有 Anthropic 账号，加上单独开启的平台。
  */
 function accountInScope(scope: AccountScope, account: JevScopeAccount) {
   const key = (account.scope_key || '').trim().toLowerCase()
   const platform = key.split(':')[0]
   if (!scopeConfigured(scope)) {
     if (platform === 'gpt') return scope.openai_platform_enabled === true
-    if (platform === 'google') return scope.google_platform_enabled !== false
+    if (platform === 'google') return scope.google_platform_enabled === true
     return platform === 'claude'
   }
   const wanted = scope.account_ids.map((item) => item.trim().toLowerCase())
