@@ -57,6 +57,7 @@ import { TableSkeleton } from '@/components/page-skeletons'
 import { PasswordInput } from '@/components/password-input'
 import { QueryGate } from '@/components/query-gate'
 import { usersQueryOptions } from '@/features/users/queries'
+import { roleLabel, selectableRoles } from '@/features/users/role-options'
 import {
   CONCURRENCY_DEFAULT,
   CONCURRENCY_MAX,
@@ -78,12 +79,6 @@ function parseQuota(raw: string): number | null {
   if (!/^\d+$/.test(trimmed)) return null
   const n = Number(trimmed)
   return Number.isSafeInteger(n) && n >= 0 && n <= 100 ? n : null
-}
-
-const ROLE_LABELS: Record<PanelRole, string> = {
-  admin: '管理员',
-  super: '运维',
-  user: '租户',
 }
 
 function userErrText(raw: string): string {
@@ -271,7 +266,7 @@ export function UsersPage({
                               u.role === 'admin' ? 'default' : 'secondary'
                             }
                           >
-                            {ROLE_LABELS[u.role] || u.role}
+                            {roleLabel(u.role)}
                           </Badge>
                         </TableCell>
                         <TableCell>
@@ -1068,9 +1063,9 @@ export function RoleFields({
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            {(Object.keys(ROLE_LABELS) as PanelRole[]).map((r) => (
-              <SelectItem key={r} value={r}>
-                {ROLE_LABELS[r]} ({r})
+            {selectableRoles(role).map((r) => (
+              <SelectItem key={r.value} value={r.value}>
+                {r.label} ({r.value})
               </SelectItem>
             ))}
           </SelectContent>

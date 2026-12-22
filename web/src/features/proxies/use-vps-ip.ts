@@ -9,10 +9,14 @@ import { clusterNodesQueryOptions } from '@/features/cluster/queries'
  * on the generic `local代理` copy.
  */
 export function useLocalProxyLabelOpts(
-  nodeId: string | null | undefined
+  nodeId: string | null | undefined,
+  revealNodeOverride?: boolean
 ): LocalProxyLabelOpts {
-  const me = useQuery(meQueryOptions())
-  const revealNode = me.data?.role === 'admin' || me.data?.role === 'super'
+  const self = revealNodeOverride === undefined
+  const me = useQuery({ ...meQueryOptions(), enabled: self, subscribed: self })
+  const revealNode =
+    revealNodeOverride ??
+    (me.data?.role === 'admin' || me.data?.role === 'super')
   const nodes = useQuery({
     ...clusterNodesQueryOptions(),
     enabled: revealNode && !!nodeId,

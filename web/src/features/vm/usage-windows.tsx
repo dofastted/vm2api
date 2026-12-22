@@ -11,6 +11,7 @@ import { cn } from '@/lib/utils'
 import { isCodexVm } from '@/lib/vm-kind'
 import { vmCostLedger } from '@/lib/vm-usage'
 import { useNow } from '@/hooks/use-now'
+import { usePanelCapabilities } from '@/features/auth/capabilities'
 import { ActiveUsageAction } from '@/features/vm/active-usage-action'
 import { CompactResetActions } from '@/features/vm/claude-reset-compact'
 import { OpenaiQuotaActions } from '@/features/vm/openai-quota-actions'
@@ -176,6 +177,7 @@ export function ClaudeQuotaObservations({ vm, now }: { vm: Vm; now: number }) {
 
 /** GPT 槽：刷新额度和积分 / 使用重置券；Claude 完整 OAuth：原生限额查询 / 重置；Gemini：刷新数据 / 拉取模型。 */
 export function VmQuotaActions({ vm, now }: { vm: Vm; now: number }) {
+  if (usePanelCapabilities().readOnly) return null
   if (vm.gemini) {
     return (
       <Suspense fallback={<div className='h-6' />}>

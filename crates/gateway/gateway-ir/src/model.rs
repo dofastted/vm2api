@@ -554,6 +554,48 @@ pub fn is_sediment_uri_str(url: &str) -> bool {
         .is_some_and(|p| p.eq_ignore_ascii_case("sediment://"))
 }
 
+/// The ownership check and action redaction must agree on which strings load files.
+/// Arrays inherit the enclosing field's key and scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodexFileScope {
+    Body,
+    Content,
+    Prompt,
+    Mention,
+}
+
+impl CodexFileScope {
+    pub fn field(self, key: &str, past_search: bool) -> Self {
+        match self {
+            Self::Body => match key {
+                "metadata" | "client_metadata" => Self::Mention,
+                "prompt" => Self::Prompt,
+                _ => Self::Content,
+            },
+            Self::Content => match key {
+                "parameters" | "input_schema" | "schema" | "arguments" | "input"
+                | "annotations" => Self::Mention,
+                "results" if past_search => Self::Mention,
+                _ => Self::Content,
+            },
+            // Prompt variable names are caller-chosen. None may be skipped.
+            Self::Prompt | Self::Mention => self,
+        }
+    }
+
+    pub fn references_file(self, key: &str, raw: &str) -> bool {
+        if !matches!(self, Self::Content | Self::Prompt) {
+            return false;
+        }
+        match key {
+            "file_id" | "file_ids" => !raw.trim().is_empty(),
+            "text" | "content" | "output" | "input" | "prompt" | "instructions" | "description"
+            | "stdout" | "stderr" => false,
+            _ => is_sediment_uri_str(raw),
+        }
+    }
+}
+
 impl MediaSource {
     pub fn is_remote_http_url(&self) -> bool {
         matches!(self, Self::Url { url } if is_remote_http_url_str(url))

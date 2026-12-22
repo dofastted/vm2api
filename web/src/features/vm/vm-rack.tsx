@@ -13,6 +13,7 @@ import {
   useResponsiveGridColumns,
 } from '@/hooks/virtual-layout'
 import { StatusMark } from '@/components/status-mark'
+import { usePanelCapabilities } from '@/features/auth/capabilities'
 import type { VmBatchSelection } from '@/features/vm/vm-batch-selection'
 import type { VmPageTheme } from '@/features/vm/vm-page-theme'
 import { VmBlade, type RackSize } from '@/features/vm/vm-rack-blade'
@@ -220,6 +221,12 @@ function RackZoneGrid({
   )
 }
 
+/** 机架标题：不允许看节点时按顺序编号，不显示节点名或节点 ID。 */
+function rackLabel(rack: Rack, revealNode: boolean): string {
+  if (revealNode) return rack.label
+  return rack.nodeId ? '机架' : '本机'
+}
+
 function RackHeader({
   rack,
   accounts,
@@ -227,6 +234,7 @@ function RackHeader({
   rack: Rack
   accounts?: UsageAccountRow[]
 }) {
+  const { revealNode } = usePanelCapabilities()
   const t = rackTotals(rack.vms, accounts)
   const groups = GROUP_SWATCH.filter((g) => t.groups[g.key] > 0)
   return (
@@ -234,11 +242,13 @@ function RackHeader({
       <div className='grid gap-0.5'>
         <h2 className='m-0 flex items-center gap-2 text-sm font-[620] tracking-[-0.01em]'>
           <Server className='size-4 text-muted-foreground' aria-hidden='true' />
-          {rack.label}
+          {rackLabel(rack, revealNode)}
         </h2>
-        <span className='ps-6 font-mono text-[11.5px] text-[color:var(--text-tertiary)]'>
-          {rack.nodeId ? rack.nodeId : '控制面本机'}
-        </span>
+        {revealNode ? (
+          <span className='ps-6 font-mono text-[11.5px] text-[color:var(--text-tertiary)]'>
+            {rack.nodeId ? rack.nodeId : '控制面本机'}
+          </span>
+        ) : null}
       </div>
       <div className='grid min-w-0 gap-1.5'>
         <div className='flex h-2 gap-0.5 overflow-hidden rounded-[3px]'>
@@ -338,13 +348,14 @@ export function VmRack({
   const now = useNow(60_000)
   const racks = useMemo(() => buildRacks(vms, filter), [vms, filter])
   const isOps = theme === 'ops'
+  const { revealNode } = usePanelCapabilities()
   const onToggleSelect = selection?.onToggle
   return (
     <div className={cn('grid', isOps ? 'gap-2.5' : 'gap-3.5')}>
       {racks.map((rack) => (
         <section
           key={rack.nodeId ?? 'local'}
-          aria-label={rack.label}
+          aria-label={rackLabel(rack, revealNode)}
           className={cn(
             'border bg-card',
             isOps ? 'rounded-[8px] border-border' : 'rounded-xl'

@@ -24,9 +24,10 @@ export function ProfileDropdown() {
   const [open, setOpen] = useDialogState()
   const user = useAuthStore((s) => s.user) || 'admin'
   const role = useAuthStore((s) => s.me?.role) || ''
-  const views = useAuthStore((s) => s.me?.views)
-  const canSettings = hasPanelView(views, 'settings')
-  const canUsers = hasPanelView(views, 'users')
+  const me = useAuthStore((s) => s.me)
+  // `/me` 未返回前不放出任何管理入口。
+  const canSettings = me != null && hasPanelView(me.views, 'settings')
+  const canUsers = me != null && hasPanelView(me.views, 'users')
   return (
     <>
       <DropdownMenu modal={false}>

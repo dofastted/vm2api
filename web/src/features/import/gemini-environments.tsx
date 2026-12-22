@@ -17,6 +17,7 @@ import type {
   HealthVerdict,
   LiveModelCooldown,
   VmCircuit,
+  VmProxySnap,
 } from '@/types/panel-vm'
 import {
   Check,
@@ -285,6 +286,10 @@ export type GeminiComputerProfile = {
 }
 
 export type GeminiEnvironment = GeminiPanelEvidence & {
+  /** 服务端隐藏了订阅类型（受限视图）。 */
+  plan_hidden?: boolean
+  /** 服务端附带的代理快照（受限视图没有代理池可查时用）。 */
+  proxy_view?: VmProxySnap | null
   id: string
   slot_code?: string | null
   slot_seq?: number | null

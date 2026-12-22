@@ -1,5 +1,5 @@
 import type { Vm } from '@/types/panel-vm'
-import { geminiPlanLabel } from '@/lib/gemini-plan'
+import { slotGeminiPlanLabel } from '@/lib/gemini-plan'
 import { isCodexVm } from '@/lib/vm-kind'
 import { claudeTier, teamSeat } from '@/lib/vm-status'
 
@@ -80,7 +80,7 @@ export function tierVisual(vm: Vm | undefined): TierVisual {
   if (vm?.gemini) {
     return {
       ...SKIN.gemini,
-      label: geminiPlanLabel(vm.gemini.account) || SKIN.gemini.label,
+      label: slotGeminiPlanLabel(vm) || SKIN.gemini.label,
     }
   }
   if (isCodexVm(vm)) return SKIN.codex

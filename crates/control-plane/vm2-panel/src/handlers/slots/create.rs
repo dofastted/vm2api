@@ -240,6 +240,21 @@ pub async fn create(
             data[k] = to_serde(v);
         }
     }
+    if let Some(v) = done
+        .extra
+        .get("active_pointer_error")
+        .filter(|v| v.truthy())
+    {
+        let raw = v.to_js_string();
+        tracing::warn!(vm_id = %id, error = %raw, "[slot-create] failed to persist active.json pointer");
+        let sanitized = raw
+            .split(':')
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("active_pointer_update_failed");
+        data["active_pointer_error"] = json!(sanitized);
+    }
     json(StatusCode::OK, &json!({ "ok": true, "data": data }))
 }
 

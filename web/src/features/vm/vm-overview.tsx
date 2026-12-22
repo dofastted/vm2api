@@ -1,4 +1,4 @@
-import { useId, useMemo } from 'react'
+import { useId, useMemo, type ReactNode } from 'react'
 import type { MainPoolKind } from '@/types/panel-pools'
 import type { Vm } from '@/types/panel-vm'
 import Claude from '@lobehub/icons/es/Claude/components/Color'
@@ -106,10 +106,13 @@ export function VmOverview({
   vms,
   filter,
   onFilter,
+  summary,
 }: {
   vms: Vm[]
   filter: VmZoneFilter
   onFilter: (next: VmZoneFilter) => void
+  /** 扩展插槽（`slots.vmSummary`）：给出时替换右侧的请求趋势与今日费用。 */
+  summary?: ReactNode
 }) {
   const { counts, costs, total, buckets, hasHealth } = useMemo(
     () => summarize(vms),
@@ -188,62 +191,68 @@ export function VmOverview({
           ))}
         </div>
       </div>
-      <div className='min-w-0 border-s ps-[8%] @min-[920px]/vms:flex @min-[920px]/vms:items-center @min-[920px]/vms:gap-4 @min-[920px]/vms:border-e @min-[920px]/vms:px-[6%]'>
-        <div className='shrink-0'>
-          <span className='text-muted-foreground'>近 24 小时请求</span>
-          <strong className='block text-xl sm:my-1 sm:text-[1.75rem] sm:leading-10'>
-            {hasHealth ? req.toLocaleString('en-US') : '—'}
-          </strong>
-          <span className='sr-only text-xs font-semibold text-[color:var(--status-ok)] sm:not-sr-only'>
-            成功率 {fmtHealthPct(pct)}
-          </span>
-        </div>
-        <div className='min-w-0 flex-1'>
-          <Trend values={buckets.map(([ok, err]) => ok + err)} />
-          <div className='mt-2 hidden justify-between text-xs text-muted-foreground @min-[920px]/vms:flex'>
-            <span>24 小时前</span>
-            <span>12 小时前</span>
-            <span>现在</span>
-          </div>
-        </div>
-      </div>
-      <div className='col-span-full flex items-center justify-between gap-1 border-t pt-2 @min-[920px]/vms:col-span-1 @min-[920px]/vms:block @min-[920px]/vms:border-0 @min-[920px]/vms:ps-[8%] @min-[920px]/vms:pt-0'>
-        <div className='items-center justify-between @min-[920px]/vms:flex'>
-          <span className='text-muted-foreground' title='北京时间'>
-            今日费用
-          </span>
-          <strong className='block text-sm sm:text-2xl'>
-            {pools.length ? fmtUsd(total, 2) : '—'}
-          </strong>
-        </div>
-        <div className='w-[62%] @min-[920px]/vms:w-full'>
-          <div
-            aria-hidden
-            className='my-1 flex h-1.5 gap-0.5 overflow-hidden rounded bg-muted sm:my-3 sm:h-2.5'
-          >
-            {total > 0 &&
-              pools.map((pool) => (
-                <i
-                  key={pool}
-                  className={colors[pool]}
-                  style={{ flex: costs[pool] }}
-                />
-              ))}
-          </div>
-          <div className='flex flex-wrap justify-between gap-1 text-[11px] sm:text-sm'>
-            {pools.map((pool) => (
-              <span
-                className='inline-flex items-center gap-0.5 font-semibold sm:gap-1'
-                key={pool}
-              >
-                <VendorIcon pool={pool} className='size-3 sm:size-4' />
-                <span className='sr-only'>{MAIN_POOL_LABELS[pool]}</span>
-                {fmtUsd(costs[pool], 2)}
+      {summary !== undefined ? (
+        summary
+      ) : (
+        <>
+          <div className='min-w-0 border-s ps-[8%] @min-[920px]/vms:flex @min-[920px]/vms:items-center @min-[920px]/vms:gap-4 @min-[920px]/vms:border-e @min-[920px]/vms:px-[6%]'>
+            <div className='shrink-0'>
+              <span className='text-muted-foreground'>近 24 小时请求</span>
+              <strong className='block text-xl sm:my-1 sm:text-[1.75rem] sm:leading-10'>
+                {hasHealth ? req.toLocaleString('en-US') : '—'}
+              </strong>
+              <span className='sr-only text-xs font-semibold text-[color:var(--status-ok)] sm:not-sr-only'>
+                成功率 {fmtHealthPct(pct)}
               </span>
-            ))}
+            </div>
+            <div className='min-w-0 flex-1'>
+              <Trend values={buckets.map(([ok, err]) => ok + err)} />
+              <div className='mt-2 hidden justify-between text-xs text-muted-foreground @min-[920px]/vms:flex'>
+                <span>24 小时前</span>
+                <span>12 小时前</span>
+                <span>现在</span>
+              </div>
+            </div>
           </div>
-        </div>
-      </div>
+          <div className='col-span-full flex items-center justify-between gap-1 border-t pt-2 @min-[920px]/vms:col-span-1 @min-[920px]/vms:block @min-[920px]/vms:border-0 @min-[920px]/vms:ps-[8%] @min-[920px]/vms:pt-0'>
+            <div className='items-center justify-between @min-[920px]/vms:flex'>
+              <span className='text-muted-foreground' title='北京时间'>
+                今日费用
+              </span>
+              <strong className='block text-sm sm:text-2xl'>
+                {pools.length ? fmtUsd(total, 2) : '—'}
+              </strong>
+            </div>
+            <div className='w-[62%] @min-[920px]/vms:w-full'>
+              <div
+                aria-hidden
+                className='my-1 flex h-1.5 gap-0.5 overflow-hidden rounded bg-muted sm:my-3 sm:h-2.5'
+              >
+                {total > 0 &&
+                  pools.map((pool) => (
+                    <i
+                      key={pool}
+                      className={colors[pool]}
+                      style={{ flex: costs[pool] }}
+                    />
+                  ))}
+              </div>
+              <div className='flex flex-wrap justify-between gap-1 text-[11px] sm:text-sm'>
+                {pools.map((pool) => (
+                  <span
+                    className='inline-flex items-center gap-0.5 font-semibold sm:gap-1'
+                    key={pool}
+                  >
+                    <VendorIcon pool={pool} className='size-3 sm:size-4' />
+                    <span className='sr-only'>{MAIN_POOL_LABELS[pool]}</span>
+                    {fmtUsd(costs[pool], 2)}
+                  </span>
+                ))}
+              </div>
+            </div>
+          </div>
+        </>
+      )}
     </section>
   )
 }

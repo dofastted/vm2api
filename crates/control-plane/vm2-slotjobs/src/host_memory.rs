@@ -200,6 +200,13 @@ impl HostMemoryPressure {
         }
     }
 
+    /// `hostMemoryPressureOf(key)`: `{ level, ratio }` of a sampled machine (`level` as
+    /// [`Self::level_of`] reports it), `None` when it was never sampled.
+    pub fn pressure_of(&self, key: &str) -> Option<(Level, f64)> {
+        let ratio = self.hosts.lock().get(key)?.ratio;
+        Some((self.level_of(key), ratio))
+    }
+
     pub fn level_for_vm(&self, vm: &JsObject) -> Level {
         self.level_of(&crate::common::node_id(vm).unwrap_or_else(|| LOCAL.into()))
     }
