@@ -401,6 +401,8 @@ pub struct NodeMutable {
     pub external_in_flight: u32,
     pub runtime_capabilities: BTreeMap<String, bool>,
     pub worker_capability_overrides: BTreeMap<String, bool>,
+    /// `worker_capability_overrides` is the running worker's live report only until this time.
+    pub worker_capability_overrides_until_ms: u64,
     pub runtime_max_concurrency: Option<u32>,
     pub dataplane_reported_runtime_max_concurrency: bool,
     pub cached_cfg_max_concurrency: Option<u32>,
@@ -563,6 +565,7 @@ impl Default for NodeMutable {
             external_in_flight: 0,
             runtime_capabilities: BTreeMap::new(),
             worker_capability_overrides: BTreeMap::new(),
+            worker_capability_overrides_until_ms: 0,
             runtime_max_concurrency: None,
             dataplane_reported_runtime_max_concurrency: false,
             cached_cfg_max_concurrency: None,
@@ -1370,6 +1373,12 @@ impl NodeMutable {
             }
             self.runtime_capabilities = caps;
         }
+        if !upd.worker_capability_overrides.is_empty() {
+            self.worker_capability_overrides_until_ms = now_ms.saturating_add(
+                upd.worker_capability_ttl_ms
+                    .unwrap_or(DEFAULT_KERNEL_HEALTH_WINDOW_MS),
+            );
+        }
         for (key, &supported) in &upd.worker_capability_overrides {
             self.worker_capability_overrides
                 .insert(key.clone(), supported);
@@ -1739,6 +1748,13 @@ impl NodeMutable {
     #[inline]
     pub fn effective_sink_seq(&self, now_ms: u64) -> u64 {
         effective_sink_seq_at(self.sink_seq, self.sink_expires_at_ms, now_ms)
+    }
+
+    /// The running worker's last probe decisions while that answer is still inside its health
+    /// window: `None` before the first answer and once it expired (no topology input).
+    pub fn fresh_worker_capabilities(&self, now_ms: u64) -> Option<&BTreeMap<String, bool>> {
+        (now_ms < self.worker_capability_overrides_until_ms)
+            .then_some(&self.worker_capability_overrides)
     }
 
     pub(crate) fn kernel_ready_slots_at(&self, now_ms: u64) -> Option<u32> {

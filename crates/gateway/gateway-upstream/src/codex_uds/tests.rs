@@ -212,6 +212,7 @@ async fn assert_dedicated_workspace_swap_blocked(remote_only: bool) {
             &vm,
             &mut envelope,
             Some(&owner),
+            None,
             false,
             timeout,
             timeout,
@@ -1234,56 +1235,18 @@ async fn codex_uds_file_upload_abi1_abi2_capability_gate_and_409_retry() {
     assert_eq!(out_json.response.status, StatusCode::OK);
     assert_eq!(upload_hits.load(Ordering::SeqCst), 3);
 
-    // 4) ABI 1 single-account socket routes to `/internal/v1/codex/files`
+    // 4) A dedicated kernel reports no login binding, so it must not receive files at all: they
+    //    could never be told apart from another login's afterwards.
     let abi1_sock = project_root.join("abi1-codex.sock");
     let _ = std::fs::remove_file(&abi1_sock);
     let abi1_listener = UnixListener::bind(&abi1_sock).unwrap();
-    let abi1_hits = Arc::new(AtomicUsize::new(0));
-    let srv_abi1_hits = Arc::clone(&abi1_hits);
-    let abi1_srv = tokio::spawn(async move {
-        while let Ok((stream, _)) = abi1_listener.accept().await {
-            let h = Arc::clone(&srv_abi1_hits);
-            tokio::spawn(async move {
-                let svc = service_fn(move |req: Request<Incoming>| {
-                    let h = Arc::clone(&h);
-                    async move {
-                        let path = req.uri().path().to_owned();
-                        if req.method() == Method::GET && path == "/internal/v1/describe" {
-                            return Ok::<_, Infallible>(
-                                Response::builder()
-                                    .status(StatusCode::OK)
-                                    .body(Full::new(Bytes::from_static(
-                                        br#"{"abi":1,"capabilities":["responses","files_upload"]}"#,
-                                    )))
-                                    .unwrap(),
-                            );
-                        }
-                        assert_eq!(path, "/internal/v1/codex/files");
-                        assert_eq!(req.headers().get("x-kin-file-name").unwrap(), "single.wav");
-                        assert!(req.headers().get("x-kin-account-ref").is_none());
-                        h.fetch_add(1, Ordering::SeqCst);
-                        Ok(Response::builder()
-                            .status(StatusCode::OK)
-                            .header("x-kin-upstream-sent", "1")
-                            .body(Full::new(Bytes::from_static(
-                                br#"{"file_id":"file_abi1","uri":"sediment://file_abi1","download_url":"https://example.invalid/1","file_name":"single.wav","file_size_bytes":4}"#,
-                            )))
-                            .unwrap())
-                    }
-                });
-                let _ = srv_http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), svc)
-                    .await;
-            });
-        }
-    });
     let abi1_vm = VmRuntimeRecord {
         vm_id: CompactString::const_new("vm-abi1"),
         node_key: CompactString::const_new("codex_vm:vm-abi1"),
         kernel_socket: Some(abi1_sock),
         ..Default::default()
     };
-    let out_abi1 = client
+    let refused = client
         .dispatch_file_upload(
             &abi1_vm,
             CodexFileUploadRequest {
@@ -1301,11 +1264,20 @@ async fn codex_uds_file_upload_abi1_abi2_capability_gate_and_409_retry() {
             Duration::from_secs(2),
             Duration::from_secs(2),
         )
-        .await
-        .expect("ABI 1 file upload should route to /internal/v1/codex/files");
-    assert_eq!(out_abi1.response.status, StatusCode::OK);
-    assert_eq!(abi1_hits.load(Ordering::SeqCst), 1);
-    abi1_srv.abort();
+        .await;
+    assert!(matches!(
+        refused,
+        Err(CodexKernelFeatureError::UnsupportedCapability {
+            capability: "files_upload",
+            ..
+        })
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), abi1_listener.accept())
+            .await
+            .is_err(),
+        "a dedicated kernel must not even be contacted"
+    );
 
     srv_task.abort();
     let _ = std::fs::remove_dir_all(&project_root);
@@ -1572,28 +1544,115 @@ async fn codex_uds_realtime_create_sideband_ws_and_hangup_with_capability_gate()
     let _ = std::fs::remove_dir_all(&project_root);
 }
 
-#[test]
-fn codex_file_and_realtime_registries_enforce_tenant_isolation_ttl_and_seq_safety() {
+fn shared_file_registry(url: &str, prefix: &str, ttl: Duration) -> CodexFileOwnershipRegistry {
+    let cache = GatewayCache::new(gateway_store::GatewayCacheConfig {
+        key_prefix: prefix.to_owned(),
+        redis_state_url: Some(url.to_owned()),
+        ..Default::default()
+    });
+    CodexFileOwnershipRegistry::new(ttl, 2).with_cache(Arc::new(cache))
+}
+
+fn video_ownership() -> CodexFileOwnership {
+    CodexFileOwnership {
+        api_key_id: "key-a".into(),
+        node_key: NodeKey::from("codex_vm:vm-a"),
+        node_id: "vm-a".into(),
+        account_ref: "vm-a".into(),
+        account_id: Some("acct-a".into()),
+        env_generation: 2,
+        binding_generation: None,
+        video: Some(CodexVideoFile {
+            model: "gpt-5.4".into(),
+            download_hash: Some("00ff".into()),
+        }),
+    }
+}
+
+#[tokio::test]
+async fn configured_but_unavailable_redis_rejects_file_ownership() {
+    let registry = shared_file_registry("redis://127.0.0.1:1", "test:", Duration::from_secs(60));
+    assert_eq!(
+        registry.record("file_1", video_ownership()).await,
+        Err(CodexFileRegistryUnavailable)
+    );
+    assert_eq!(
+        registry.lookup_checked("file_1", "key-a").await,
+        Err(CodexFileRegistryUnavailable)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires isolated loopback VM2API_TEST_REDIS_STATE_URL"]
+async fn redis_file_ownership_is_shared_renewed_and_expires() {
+    let url = std::env::var("VM2API_TEST_REDIS_STATE_URL").unwrap();
+    assert!(url.starts_with("redis://127.0.0.1:"));
+    let prefix = format!("test:{}:", uuid::Uuid::new_v4());
+    let ttl = Duration::from_millis(900);
+    let mut registries = Vec::new();
+    for _ in 0..2 {
+        let cache = GatewayCache::connect(gateway_store::GatewayCacheConfig {
+            key_prefix: prefix.clone(),
+            redis_state_url: Some(url.clone()),
+            ..Default::default()
+        })
+        .await;
+        registries.push(CodexFileOwnershipRegistry::new(ttl, 2).with_cache(Arc::new(cache)));
+    }
+    let (first, second) = (&registries[0], &registries[1]);
+    let owned = Ok(CodexFileLookupResult::Owned(video_ownership()));
+    first.record("file_1", video_ownership()).await.unwrap();
+    // Each owner hit restarts the TTL, so the record outlives its original deadline.
+    for _ in 0..3 {
+        tokio::time::sleep(ttl / 2).await;
+        assert_eq!(second.lookup_checked("file_1", "key-a").await, owned);
+    }
+    // Another key neither sees the record nor keeps it alive.
+    tokio::time::sleep(ttl / 2).await;
+    assert_eq!(
+        second.lookup_checked("file_1", "key-b").await,
+        Ok(CodexFileLookupResult::ForbiddenOwner)
+    );
+    tokio::time::sleep(ttl * 2 / 3).await;
+    assert_eq!(
+        first.lookup_checked("file_1", "key-a").await,
+        Ok(CodexFileLookupResult::NotTracked)
+    );
+}
+
+#[tokio::test]
+async fn codex_file_and_realtime_registries_enforce_tenant_isolation_ttl_and_seq_safety() {
     let file_reg = CodexFileOwnershipRegistry::new(Duration::from_secs(60), 2);
     let own_a = CodexFileOwnership {
         api_key_id: CompactString::const_new("key-a"),
         node_key: NodeKey::from("codex_vm:vm-a"),
         node_id: CompactString::const_new("vm-a"),
         account_ref: CompactString::const_new("vm-a"),
+        account_id: None,
         env_generation: 2,
         binding_generation: Some(7),
+        video: None,
     };
-    file_reg.record("sediment://file_1", own_a.clone());
+    file_reg
+        .record("sediment://file_1", own_a.clone())
+        .await
+        .unwrap();
     assert_eq!(
-        file_reg.lookup_checked("file_1", "key-a"),
+        file_reg.lookup_checked("file_1", "key-a").await.unwrap(),
         CodexFileLookupResult::Owned(own_a.clone())
     );
     assert_eq!(
-        file_reg.lookup_checked("sediment://file_1", "key-b"),
+        file_reg
+            .lookup_checked("sediment://file_1", "key-b")
+            .await
+            .unwrap(),
         CodexFileLookupResult::ForbiddenOwner
     );
     assert_eq!(
-        file_reg.lookup_checked("file_unknown", "key-a"),
+        file_reg
+            .lookup_checked("file_unknown", "key-a")
+            .await
+            .unwrap(),
         CodexFileLookupResult::NotTracked
     );
 
@@ -1623,6 +1682,73 @@ fn codex_file_and_realtime_registries_enforce_tenant_isolation_ttl_and_seq_safet
             "file_tool_audio",
             "file_chat"
         ]
+    );
+    let nested = extract_referenced_file_ids(&serde_json::json!({
+        "input": [
+            {"role": "user", "content": [
+                {"type": "input_image", "image_url": {"file_id": "f1"}},
+                {"type": "input_image", "image_url": " SEDIMENT://f2"},
+                {"type": "input_text", "text": "sediment://mentioned"}
+            ]},
+            {"type": "function_call", "arguments": "{\"file_id\":\"mentioned\"}"},
+            {"type": "custom_tool_call", "input": "sediment://mentioned"},
+            {"type": "file_search_call", "results": [{"file_id": "mentioned", "text": "hit"}]},
+            {"type": "shell_call_output", "output": [
+                {"stdout": "sediment://mentioned", "stderr": "sediment://mentioned"}]}
+        ],
+        "messages": [{"role": "user", "content": [
+            {"type": "document", "source": {"type": "file", "file_id": "f3"}},
+            {"type": "tool_use", "input": {"file_id": "mentioned"}},
+            {"type": "tool_result", "content": [
+                {"type": "image", "source": {"type": "file", "file_id": "f4"}}
+            ]}
+        ]}],
+        // Variable names are the caller's, so they must not pass for a past search.
+        "prompt": {"id": "p", "variables": {
+            "input": {"type": "input_file", "file_id": "f5"},
+            "type": "file_search_call",
+            "results": {"type": "input_file", "file_id": "f8"}}},
+        "tools": [
+            {"type": "code_interpreter", "container": {"type": "auto", "file_ids": ["f6", "f1"]}},
+            {"type": "function", "description": "sediment://mentioned",
+                "parameters": {"properties": {"file_id": {"type": "string"}}}}
+        ],
+        "mask": {"file_id": "f7"},
+        "metadata": {"file_id": "mentioned"}
+    }));
+    let mut nested = nested;
+    nested.sort();
+    assert_eq!(nested, ["f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8"]);
+
+    let ids = |list: &[&str]| list.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+    let code = |result: Result<Option<CodexFileOwnership>, GatewayError>| match result {
+        Err(GatewayError::Blocked { code, .. }) => code.to_string(),
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    let known = ids(&["file_1"]);
+    let mixed = ids(&["file_1", "file_lost"]);
+    assert_eq!(
+        file_reg
+            .resolve_owner(&known, "key-a", false)
+            .await
+            .unwrap(),
+        Some(own_a.clone())
+    );
+    assert_eq!(
+        file_reg.resolve_owner(&mixed, "key-a", true).await.unwrap(),
+        Some(own_a.clone())
+    );
+    assert_eq!(
+        code(file_reg.resolve_owner(&mixed, "key-a", false).await),
+        "file_unavailable"
+    );
+    assert_eq!(
+        code(file_reg.resolve_owner(&known, "key-b", true).await),
+        "file_access_denied"
+    );
+    assert_eq!(
+        file_reg.resolve_owner(&[], "key-a", false).await.unwrap(),
+        None
     );
 
     let rt_reg = CodexRealtimeCallRegistry::new(Duration::from_secs(60), 4);
@@ -2068,6 +2194,319 @@ async fn codex_uds_json_request_rejects_invalid_json_on_200_and_marks_not_listen
 
     srv.abort();
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Two logins can share a workspace, and a dedicated or remote kernel reports nothing else. A
+/// file recorded for such a slot must be refused before anything is sent, whatever leftover
+/// credentials the controller still has on disk.
+#[tokio::test]
+async fn codex_uds_files_never_reach_kernels_without_login_bindings() {
+    let root = PathBuf::from("/tmp").join(format!(
+        "cxfb-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..10]
+    ));
+    let slot = root.join("vms/vm-a");
+    std::fs::create_dir_all(&slot).unwrap();
+    std::fs::write(
+        slot.join("codex-credentials.json"),
+        serde_json::json!({"accounts":[{"access_token":"test","chatgpt_account_id":"W1"}]})
+            .to_string(),
+    )
+    .unwrap();
+    let sock = root.join("dedicated.sock");
+    let kernel = UnixListener::bind(&sock).unwrap();
+    let gate = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+    struct OneSlot(Arc<VmRuntimeRecord>);
+    impl FleetSnapshotStore for OneSlot {
+        fn routing(&self) -> Arc<RoutingSnapshot> {
+            Arc::new(RoutingSnapshot::default())
+        }
+        fn get_vm(&self, _: &str) -> Option<Arc<VmRuntimeRecord>> {
+            Some(Arc::clone(&self.0))
+        }
+        fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+            vec![Arc::clone(&self.0)]
+        }
+        fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+            None
+        }
+        fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
+            Err(StoreError::NotFound(path.display().to_string()))
+        }
+    }
+    let vm = Arc::new(VmRuntimeRecord {
+        vm_id: "vm-a".into(),
+        node_key: "codex_vm:vm-a".into(),
+        account_id: Some("W1".into()),
+        kernel_socket: Some(sock),
+        ..Default::default()
+    });
+    let (_, _, pin) = make_mock_gate_tls_identity(8001);
+    let dialer = Arc::new(ClusterDirectDialer::new());
+    dialer.upsert_link(ClusterDirectLinkConfig {
+        node_id: "node-1".into(),
+        address: "127.0.0.1".into(),
+        port: gate.local_addr().unwrap().port(),
+        token: "c".repeat(64),
+        cert_sha256: pin,
+    });
+    dialer.register_vm_node("vm-a", "node-1");
+    let timeout = Duration::from_secs(2);
+    for remote in [false, true] {
+        let mut client = CodexUdsClient::new(
+            root.clone(),
+            Arc::new(OneSlot(Arc::clone(&vm))),
+            Arc::new(ApiDirectClient::default()),
+        );
+        if remote {
+            client = client.with_direct_dialer(Arc::clone(&dialer));
+        }
+        for binding_generation in [None, Some(7)] {
+            let file = CodexFileOwnership {
+                account_id: Some("W1".into()),
+                binding_generation,
+                video: None,
+                ..video_ownership()
+            };
+            let mut envelope = sample_codex_envelope();
+            envelope.account = binding_generation.map(|binding| CodexKernelAccount {
+                account_ref: "vm-a".to_owned(),
+                env_generation: 1,
+                binding_generation: Some(binding),
+            });
+            let turn = client
+                .dispatch_responses_in_place(
+                    &vm,
+                    &mut envelope,
+                    None,
+                    Some(&file),
+                    false,
+                    timeout,
+                    timeout,
+                    None,
+                )
+                .await;
+            let edit = client
+                .dispatch_account_op(
+                    &vm,
+                    "vm-a",
+                    "images_edit",
+                    1,
+                    None,
+                    Some(&serde_json::json!({"images": [{"file_id": "file_1"}]})),
+                    Some(&file),
+                    &BTreeMap::new(),
+                    timeout,
+                    timeout,
+                )
+                .await;
+            for result in [turn, edit] {
+                assert!(
+                    matches!(&result, Err(GatewayError::Blocked { http_status: 404, code, .. }) if code == "file_unavailable"),
+                    "remote={remote} binding={binding_generation:?}"
+                );
+            }
+        }
+    }
+    let quiet = Duration::from_millis(50);
+    assert!(tokio::time::timeout(quiet, kernel.accept()).await.is_err());
+    assert!(tokio::time::timeout(quiet, gate.accept()).await.is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The slot is on the shared kernel when the request starts and on another node once the kernel
+/// has answered the account lookup. Nothing carrying a file may be sent to either after that.
+#[tokio::test]
+async fn codex_uds_files_stay_local_when_the_slot_moves_to_another_node_mid_request() {
+    let root = PathBuf::from("/tmp").join(format!(
+        "cxmv-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..10]
+    ));
+    let run_dir = root.join("vms/run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let listener = UnixListener::bind(run_dir.join("codex-shared-kernel.sock")).unwrap();
+    let gate = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_, _, pin) = make_mock_gate_tls_identity(8001);
+    let dialer = Arc::new(ClusterDirectDialer::new());
+    dialer.upsert_link(ClusterDirectLinkConfig {
+        node_id: "node-1".into(),
+        address: "127.0.0.1".into(),
+        port: gate.local_addr().unwrap().port(),
+        token: "c".repeat(64),
+        cert_sha256: pin,
+    });
+
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (srv_dialer, srv_lookups, srv_sent) =
+        (Arc::clone(&dialer), Arc::clone(&lookups), Arc::clone(&sent));
+    let kernel = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (dialer, lookups, sent) = (
+                Arc::clone(&srv_dialer),
+                Arc::clone(&srv_lookups),
+                Arc::clone(&srv_sent),
+            );
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let body = match req.uri().path() {
+                        "/internal/v1/describe" => serde_json::json!({
+                            "capabilities": [CODEX_CAP_FILES_UPLOAD, "video_files_v1"]}),
+                        "/internal/v1/accounts" => {
+                            lookups.fetch_add(1, Ordering::SeqCst);
+                            dialer.register_vm_node("vm-a", "node-1");
+                            serde_json::json!({"accounts": [
+                                {"ref": "vm-a", "env_generation": 1, "binding_generation": 7}]})
+                        }
+                        path => {
+                            sent.lock().unwrap().push(path.to_owned());
+                            serde_json::json!({})
+                        }
+                    };
+                    async move {
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(body.to_string()))))
+                    }
+                });
+                let _ = srv_http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    struct OneSlot(Arc<VmRuntimeRecord>);
+    impl FleetSnapshotStore for OneSlot {
+        fn routing(&self) -> Arc<RoutingSnapshot> {
+            Arc::new(RoutingSnapshot::default())
+        }
+        fn get_vm(&self, _: &str) -> Option<Arc<VmRuntimeRecord>> {
+            Some(Arc::clone(&self.0))
+        }
+        fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+            vec![Arc::clone(&self.0)]
+        }
+        fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+            None
+        }
+        fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
+            Err(StoreError::NotFound(path.display().to_string()))
+        }
+    }
+    let vm = Arc::new(VmRuntimeRecord {
+        vm_id: "vm-a".into(),
+        node_key: "codex_vm:vm-a".into(),
+        account_id: Some("W1".into()),
+        ..Default::default()
+    });
+    let file = CodexFileOwnership {
+        account_id: Some("W1".into()),
+        binding_generation: Some(7),
+        video: None,
+        ..video_ownership()
+    };
+    let timeout = Duration::from_secs(2);
+    // Every request starts on the shared kernel, with nothing cached.
+    let fresh = || {
+        dialer.unregister_vm_node("vm-a");
+        let client = CodexUdsClient::new(
+            root.clone(),
+            Arc::new(OneSlot(Arc::clone(&vm))),
+            Arc::new(ApiDirectClient::default()),
+        )
+        .with_direct_dialer(Arc::clone(&dialer));
+        assert!(client.is_shared_target(&vm));
+        client
+    };
+
+    let mut envelope = sample_codex_envelope();
+    envelope.account = None;
+    let turn = fresh()
+        .dispatch_responses_in_place(
+            &vm,
+            &mut envelope,
+            None,
+            Some(&file),
+            false,
+            timeout,
+            timeout,
+            None,
+        )
+        .await;
+    let edit = fresh()
+        .dispatch_account_op(
+            &vm,
+            "vm-a",
+            "images_edit",
+            0,
+            None,
+            Some(&serde_json::json!({"images": [{"file_id": "file_1"}]})),
+            Some(&file),
+            &BTreeMap::new(),
+            timeout,
+            timeout,
+        )
+        .await;
+    for (name, result) in [("turn", turn), ("edit", edit)] {
+        assert!(
+            matches!(&result, Err(GatewayError::Blocked { http_status: 404, code, .. }) if code == "file_unavailable"),
+            "{name}"
+        );
+    }
+    let upload = fresh()
+        .dispatch_file_upload(
+            &vm,
+            CodexFileUploadRequest {
+                account_ref: "vm-a".to_owned(),
+                env_generation: None,
+                binding_generation: None,
+                request_id: None,
+                payload: CodexFileUploadPayload::Raw {
+                    bytes: Bytes::from_static(b"data"),
+                    content_type: None,
+                    file_name: "a.wav".to_owned(),
+                    use_case: None,
+                },
+            },
+            timeout,
+            timeout,
+        )
+        .await
+        .map(|_| ());
+    let video = fresh()
+        .dispatch_video_op(
+            &vm,
+            "vm-a",
+            "video_create",
+            "video_files_v1",
+            1,
+            None,
+            "req-1",
+            &serde_json::json!({}),
+            timeout,
+            timeout,
+        )
+        .await
+        .map(|_| ());
+    for (name, result) in [("upload", upload), ("video", video)] {
+        assert!(
+            matches!(
+                result,
+                Err(CodexKernelFeatureError::UnsupportedCapability { .. })
+            ),
+            "{name}: {result:?}"
+        );
+    }
+
+    assert_eq!(lookups.load(Ordering::SeqCst), 4, "each request must wait");
+    assert_eq!(*sent.lock().unwrap(), Vec::<String>::new());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), gate.accept())
+            .await
+            .is_err()
+    );
+    kernel.abort();
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]

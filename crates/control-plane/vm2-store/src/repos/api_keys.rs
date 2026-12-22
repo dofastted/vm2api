@@ -101,6 +101,8 @@ api_key_record! {
     default_pool_id: Option<String>,
     pool_binding_mode: Option<String>,
     device_id_trust: Option<String>,
+    access_mode: Option<String>,
+    platforms: Option<serde_json::Value>,
 }
 
 pub enum ImageWrite {
@@ -228,6 +230,8 @@ const WRITE_COLUMNS: &[&str] = &[
     "ip_blacklist",
     "deleted_at",
     "device_id_trust",
+    "access_mode",
+    "platforms",
     "key_mode",
     "image_billing",
 ];
@@ -268,6 +272,8 @@ const METADATA_UPDATE_COLUMNS: &[&str] = &[
     "ip_blacklist",
     "deleted_at",
     "device_id_trust",
+    "access_mode",
+    "platforms",
     "key_mode",
     "image_billing",
 ];
@@ -347,6 +353,8 @@ fn column_param(r: &ApiKeyRecord, col: &str) -> Param {
         "ip_blacklist" => s(&r.ip_blacklist),
         "deleted_at" => s(&r.deleted_at),
         "device_id_trust" => s_or(&r.device_id_trust, "trusted"),
+        "access_mode" => s(&r.access_mode),
+        "platforms" => Box::new(r.platforms.clone()),
         "key_mode" => Box::new(r.key_mode.clone()),
         "image_billing" => Box::new(r.image_billing.clone()),
         "pool_binding_mode" => s(&r.pool_binding_mode),
@@ -762,51 +770,117 @@ impl ApiKeysRepo {
         sql: &str,
         params: Vec<Param>,
         update: bool,
+        bindings: Option<&[String]>,
+        expected: Option<&ApiKeyRecord>,
     ) -> Result<Option<ApiKeyRecord>> {
         let refs: Vec<&(dyn ToSql + Sync)> = params
             .iter()
             .map(|p| p.as_ref() as &(dyn ToSql + Sync))
             .collect();
         let mut c = self.store.db().write().await?;
-        let row = match advisory_pool_ref(rec) {
-            None => c.query_opt(sql, &refs).await?,
-            Some(pool_ref) => {
-                let tx = c.transaction().await?;
-                tx.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext('vm2api:vm_pool_ref'), hashtext($1))",
-                    &[&pool_ref],
+        let tx = c.transaction().await?;
+        // Use the same pool -> key lock order as force_remove and single-pool edits.
+        if let Some(ids) = bindings
+            && !ids.is_empty()
+        {
+            let locked = tx
+                .query(
+                    "SELECT id FROM scheduler_pools WHERE id=ANY($1) ORDER BY id FOR SHARE",
+                    &[&ids],
                 )
                 .await?;
-                let ok: bool = if update {
-                    tx.query_one(
+            if locked.len() != ids.len() {
+                return Err(StoreError::rejected(
+                    "vm_pool_unknown",
+                    "账号池不存在或重复",
+                ));
+            }
+        }
+        if let Some(expected) = expected {
+            let Some(row) = tx
+                .query_opt(
+                    "SELECT * FROM api_keys WHERE id=$1 AND deleted_at IS NULL FOR UPDATE",
+                    &[&rec.id],
+                )
+                .await?
+            else {
+                return Ok(None);
+            };
+            let locked = ApiKeyRecord::from_row(&row)?;
+            if locked.key_hash != expected.key_hash
+                || locked.access_mode != expected.access_mode
+                || locked.platforms != expected.platforms
+                || locked.owner_id != expected.owner_id
+                || locked.default_pool_id != expected.default_pool_id
+                || locked.key_mode != expected.key_mode
+            {
+                return Err(StoreError::rejected(
+                    "key_config_conflict",
+                    "密钥配置已更新，请刷新后重试",
+                ));
+            }
+        }
+        if let Some(pool_ref) = advisory_pool_ref(rec) {
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('vm2api:vm_pool_ref'), hashtext($1))",
+                &[&pool_ref],
+            )
+            .await?;
+            let ok: bool = if update {
+                tx.query_one(
                         "SELECT (EXISTS (SELECT 1 FROM vm_pools WHERE id = $1) OR EXISTS (SELECT 1 FROM scheduler_pools WHERE id = $1) \
                          OR EXISTS (SELECT 1 FROM api_keys WHERE id = $2 AND vm_pool_id = $1 AND deleted_at IS NULL)) AS ok",
                         &[&pool_ref, &rec.id],
                     )
                     .await?
                     .get(0)
-                } else {
-                    tx.query_one(
+            } else {
+                tx.query_one(
                         "SELECT (EXISTS (SELECT 1 FROM vm_pools WHERE id = $1) OR EXISTS (SELECT 1 FROM scheduler_pools WHERE id = $1)) AS ok",
                         &[&pool_ref],
                     )
                     .await?
                     .get(0)
-                };
-                if !ok {
-                    return Err(StoreError::Rejected {
-                        code: "vm_pool_unknown",
-                        message: "账号池不存在".to_string(),
-                    });
-                }
-                let row = tx.query_opt(sql, &refs).await?;
-                tx.commit().await?;
-                row
+            };
+            if !ok {
+                return Err(StoreError::Rejected {
+                    code: "vm_pool_unknown",
+                    message: "账号池不存在".to_string(),
+                });
             }
-        };
-        drop(c);
-        self.structural_change();
-        row.as_ref().map(ApiKeyRecord::from_row).transpose()
+        }
+        let row = tx.query_opt(sql, &refs).await?;
+        let mut result = row.as_ref().map(ApiKeyRecord::from_row).transpose()?;
+        if let Some(ids) = bindings
+            && result.is_some()
+        {
+            let default = rec.default_pool_id.as_deref();
+            if default.is_some_and(|id| !ids.iter().any(|p| p == id)) {
+                return Err(StoreError::rejected(
+                    "invalid_default_pool",
+                    "优先池必须在已选池中",
+                ));
+            }
+            super::scheduler_pools::replace_bindings(
+                &tx,
+                &rec.id,
+                ids,
+                default,
+                &self.store.now_iso(),
+            )
+            .await?;
+            let updated = tx.query_one("UPDATE api_keys SET default_pool_id=$2, pool_binding_mode=$3 WHERE id=$1 RETURNING *", &[&rec.id, &default, &rec.pool_binding_mode]).await?;
+            result = Some(ApiKeyRecord::from_row(&updated)?);
+        }
+        tx.commit().await?;
+        if bindings.is_some() {
+            self.store
+                .cache()
+                .on_tables_mutated(&["api_keys", "api_key_pool_bindings"]);
+        } else {
+            self.structural_change();
+        }
+        Ok(result)
     }
 
     /// Compare the editor snapshot under the same locks used for the policy and binding write.
@@ -943,6 +1017,14 @@ impl ApiKeysRepo {
 
     /// `insertAsync`.
     pub async fn insert(&self, rec: &ApiKeyRecord) -> Result<Option<ApiKeyRecord>> {
+        self.insert_with_bindings(rec, None).await
+    }
+
+    pub async fn insert_with_bindings(
+        &self,
+        rec: &ApiKeyRecord,
+        bindings: Option<&[String]>,
+    ) -> Result<Option<ApiKeyRecord>> {
         if rec.key_mode == "image_only" {
             return Err(StoreError::rejected(
                 "image_key_binding_conflict",
@@ -951,7 +1033,7 @@ impl ApiKeysRepo {
         }
         let columns = WRITE_COLUMNS;
         let params = columns.iter().map(|col| column_param(rec, col)).collect();
-        self.write_with_pool_check(rec, &insert_sql(columns), params, false)
+        self.write_with_pool_check(rec, &insert_sql(columns), params, false, bindings, None)
             .await
     }
 
@@ -966,7 +1048,7 @@ impl ApiKeysRepo {
         let mut params = to_params(rec);
         let id = params.remove(0);
         params.push(id);
-        self.write_with_pool_check(rec, &update_sql(), params, true)
+        self.write_with_pool_check(rec, &update_sql(), params, true, None, None)
             .await
     }
 
@@ -978,6 +1060,17 @@ impl ApiKeysRepo {
         &self,
         rec: &ApiKeyRecord,
         reset_quota: bool,
+    ) -> Result<Option<ApiKeyRecord>> {
+        self.update_with_bindings(rec, reset_quota, None, None)
+            .await
+    }
+
+    pub async fn update_with_bindings(
+        &self,
+        rec: &ApiKeyRecord,
+        reset_quota: bool,
+        bindings: Option<&[String]>,
+        expected: Option<&ApiKeyRecord>,
     ) -> Result<Option<ApiKeyRecord>> {
         if rec.key_mode == "image_only" {
             return self.update_image_limits(rec, reset_quota).await;
@@ -991,8 +1084,15 @@ impl ApiKeysRepo {
             params.push(Box::new(0.0_f64));
         }
         params.push(Box::new(rec.id.clone()));
-        self.write_with_pool_check(rec, &metadata_update_sql(reset_quota), params, true)
-            .await
+        self.write_with_pool_check(
+            rec,
+            &metadata_update_sql(reset_quota),
+            params,
+            true,
+            bindings,
+            expected,
+        )
+        .await
     }
 
     /// `updateKeyMaterialAsync`: rotate/migrate secret & hash columns only without touching
@@ -1187,6 +1287,7 @@ impl ApiKeysRepo {
                 continue;
             };
             if quota_or_window_cap_reached(r) {
+                let hash = hash.strip_prefix("scope:").unwrap_or(hash);
                 dropped.push(format!("{}{hash}", crate::cache::APIKEY_AUTH_PREFIX));
             } else {
                 caches.api_key_auth.put(hash, r);

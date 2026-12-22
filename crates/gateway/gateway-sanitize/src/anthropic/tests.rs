@@ -3427,25 +3427,15 @@ fn crag_round2_regressions_guest_home_lowercase_users_multiuser_claude_and_no_cw
     );
 }
 
-/// #4806 (synthetic, de-identified; not the reporter's request). Pins the gateway's current,
-/// intentionally conservative behaviour for a Linux client cwd on a CcNativeCrag slot.
-///
-/// - Same-OS (`slot_os_family = linux`, what a KVM macOS-choice slot with a missing or
-///   <= 6.0.33 recorded version resolves to): the cwd goes out verbatim (#4327) and NO cwd
-///   mapping is recorded, so a guest-HOME path the model may emit is left as-is. The gateway
-///   has no reliable signal that the running kernel re-aligned the cwd (missing version and
-///   genuine 6.0.33 are indistinguishable), and `/home/slotuser/demo-project` can equally be a
-///   real client path, so restoring it would rewrite legitimate client paths.
-/// - Cross-OS (`slot_os_family = darwin`, recorded CRAG >= 6.0.34): the cwd is virtualized
-///   into the slot work root and that slot path restores exactly (#4622).
-#[test]
-fn crag_4806_linux_client_cwd_mapping_follows_resolved_slot_os_only() {
-    let make_req = |cwd: &str| {
-        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
-            WireProtocol::Anthropic,
-            "claude-sonnet-5-5",
-            true,
-        ));
+/// #4806 (synthetic, de-identified; not the reporter's request) request: a client `pwd` plus a
+/// client `# Memory` directory, as Claude Code sends them.
+fn crag_4806_request(cwd: Option<&str>, memory_dir: Option<&str>) -> AttemptDraft {
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    if let Some(cwd) = cwd {
         req.directives.push(SystemDirective {
             origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock),
             role_hint: DirectiveRole::System,
@@ -3455,175 +3445,228 @@ fn crag_4806_linux_client_cwd_mapping_follows_resolved_slot_os_only() {
             cache_control: None,
             turn_controls: None,
         });
-        req.items
-            .push(FlatItem::user_text(0, "analyze this project".to_owned()));
-        req.after_parse();
-        AttemptDraft::from_shared(Arc::new(req))
-    };
-    let client = "/home/localuser/demo-project";
-    let guest_aligned = "/home/slotuser/demo-project";
-    let ctx_for = |os: &'static str, work_root: &str| {
-        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-4806");
-        ctx.slot_os_family = Some(CompactString::const_new(os));
-        ctx.effective_work_root = Some(work_root.to_owned());
-        ctx.slot_guest_home = Some("/home/slotuser".to_owned());
-        ctx
-    };
+    }
+    if let Some(memory_dir) = memory_dir {
+        req.directives.push(SystemDirective::custom_leading(format!(
+            "# Memory\n\nYou have a persistent file-based memory at `{memory_dir}`. Write to it directly."
+        )));
+    }
+    req.items
+        .push(FlatItem::user_text(0, "analyze this project".to_owned()));
+    req.after_parse();
+    AttemptDraft::from_shared(Arc::new(req))
+}
 
-    // 1. Linux-resolved slot (KVM macOS choice with missing / <= 6.0.33 version, or a plain
-    //    Linux / Docker Linux slot): verbatim outbound, no mapping, nothing rewritten back.
-    let mut same = make_req(client);
+fn crag_4806_ctx(os: &'static str, work_root: &str, paths_verbatim: bool) -> SlotContext {
+    let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-4806");
+    ctx.slot_os_family = Some(CompactString::const_new(os));
+    ctx.effective_work_root = Some(work_root.to_owned());
+    ctx.slot_guest_home = Some("/home/slotuser".to_owned());
+    ctx.crag_caller_paths_verbatim = paths_verbatim;
+    ctx
+}
+
+/// #4806 cwd contract. A worker reporting `caller_paths_verbatim_v1` in its live health gets the
+/// client cwd unmapped on every OS pairing: the model sees exactly the client's directory, never a
+/// slot path, and nothing is reverse-mapped (a slot-looking path the model prints is the client's
+/// own text). Old/unknown workers keep the #4622 cross-OS virtualization they depend on
+/// (documented old-kernel limitation, see the PR compatibility matrix).
+#[test]
+fn crag_4806_new_kernel_forwards_client_cwd_verbatim_across_os_old_kernel_keeps_mapping() {
+    let mac = concat!("/", "Users");
+    let mac_client = format!("{mac}/localuser/demo-project");
+    let linux_client = "/home/localuser/demo-project";
+    let mac_root = format!("{mac}/slotuser/work");
+    let linux_root = "/home/slotuser/work";
+
+    // 1. New kernel: verbatim on all four pairings, including cross-OS (P1-1).
+    for (client, os, root) in [
+        (linux_client, "linux", linux_root),
+        (mac_client.as_str(), "darwin", mac_root.as_str()),
+        (linux_client, "darwin", mac_root.as_str()),
+        (mac_client.as_str(), "linux", linux_root),
+    ] {
+        let label = format!("{client} -> {os}");
+        let mut draft = crag_4806_request(Some(client), None);
+        AnthropicPreSanitizer
+            .sanitize(&mut draft, &crag_4806_ctx(os, root, true))
+            .unwrap();
+        assert!(!draft.caller_cwd_virtualized, "{label}");
+        assert_eq!(
+            draft.outbound_caller_cwd.as_deref(),
+            Some(client),
+            "{label}"
+        );
+        let slot_form = format!("{root}/demo-project");
+        assert_eq!(
+            draft
+                .id_map
+                .restore_virtual_paths_in_json(&format!(r#"{{"command":"cd {slot_form}"}}"#)),
+            format!(r#"{{"command":"cd {slot_form}"}}"#),
+            "{label}: no slot-path mapping is recorded"
+        );
+        assert_eq!(
+            draft.id_map.restore_virtual_paths_in_text(client),
+            client,
+            "{label}"
+        );
+    }
+
+    // 2. Same-name collision: a client whose real cwd equals the would-be slot path keeps it, and a
+    //    tool call on it is the client's own path, never rewritten.
+    let collide = format!("{linux_root}/demo-project");
+    let mut draft = crag_4806_request(Some(&collide), None);
     AnthropicPreSanitizer
-        .sanitize(&mut same, &ctx_for("linux", "/home/slotuser/work"))
+        .sanitize(&mut draft, &crag_4806_ctx("linux", linux_root, true))
+        .unwrap();
+    assert_eq!(draft.outbound_caller_cwd.as_deref(), Some(collide.as_str()));
+    assert_eq!(
+        draft
+            .id_map
+            .restore_virtual_paths_in_json(&format!(r#"{{"command":"cd {collide}/src"}}"#)),
+        format!(r#"{{"command":"cd {collide}/src"}}"#)
+    );
+
+    // 3. Old/unknown kernel: same-OS verbatim (#4327); cross-OS still virtualized and restored
+    //    exactly (#4622), because an old kernel would otherwise re-root the cwd itself with no
+    //    reverse mapping. This is the deploy-order dependency, not the target behaviour.
+    let mut same = crag_4806_request(Some(linux_client), None);
+    AnthropicPreSanitizer
+        .sanitize(&mut same, &crag_4806_ctx("linux", linux_root, false))
         .unwrap();
     assert!(!same.caller_cwd_virtualized);
-    assert_eq!(same.outbound_caller_cwd.as_deref(), Some(client));
-    assert_eq!(
-        same.id_map.restore_virtual_paths_in_text(client),
-        client,
-        "the real client cwd is never rewritten"
-    );
-    // Exact collision: a legitimate client path equal to the would-be guest alignment must be
-    // left untouched; the gateway cannot tell it apart from a kernel-aligned slot path.
-    assert_eq!(
-        same.id_map
-            .restore_virtual_paths_in_text(&format!("cd {guest_aligned} && ls -la")),
-        format!("cd {guest_aligned} && ls -la")
-    );
-    assert_eq!(
-        same.id_map
-            .restore_virtual_paths_in_json(&format!(r#"{{"command":"cd {guest_aligned}"}}"#)),
-        format!(r#"{{"command":"cd {guest_aligned}"}}"#)
-    );
-
-    // 2. Darwin-resolved slot (recorded CRAG >= 6.0.34): virtualized and restored exactly.
-    let mac_root = concat!("/", "Users", "/slotuser/work");
-    let mac_cwd = format!("{mac_root}/demo-project");
-    let mut cross = make_req(client);
+    assert_eq!(same.outbound_caller_cwd.as_deref(), Some(linux_client));
+    let mac_slot_cwd = format!("{mac_root}/demo-project");
+    let mut cross = crag_4806_request(Some(linux_client), None);
     AnthropicPreSanitizer
-        .sanitize(&mut cross, &ctx_for("darwin", mac_root))
+        .sanitize(&mut cross, &crag_4806_ctx("darwin", &mac_root, false))
         .unwrap();
     assert!(cross.caller_cwd_virtualized);
-    assert_eq!(cross.outbound_caller_cwd.as_deref(), Some(mac_cwd.as_str()));
     assert_eq!(
-        cross
-            .id_map
-            .restore_virtual_paths_in_text(&format!("cd {mac_cwd} && ls -la")),
-        format!("cd {client} && ls -la")
+        cross.outbound_caller_cwd.as_deref(),
+        Some(mac_slot_cwd.as_str())
     );
     assert_eq!(
         cross
             .id_map
-            .restore_virtual_paths_in_json(&format!(r#"{{"command":"cd {mac_cwd}/src"}}"#)),
-        format!(r#"{{"command":"cd {client}/src"}}"#)
-    );
-    // Even on the virtualized path, the guest-HOME form is not a recorded mapping.
-    assert_eq!(
-        cross.id_map.restore_virtual_paths_in_text(guest_aligned),
-        guest_aligned
+            .restore_virtual_paths_in_json(&format!(r#"{{"command":"cd {mac_slot_cwd}/src"}}"#)),
+        format!(r#"{{"command":"cd {linux_client}/src"}}"#)
     );
 
-    // 3. No caller cwd in the request (#4421 / #4429): on both resolutions the gateway forwards
-    //    no `caller_cwd` and fabricates none from the slot work root or guest HOME.
-    for (os, root) in [("linux", "/home/slotuser/work"), ("darwin", mac_root)] {
-        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
-            WireProtocol::Anthropic,
-            "claude-sonnet-5-5",
-            true,
-        ));
-        req.items
-            .push(FlatItem::user_text(0, "analyze this project".to_owned()));
-        req.after_parse();
-        let mut none = AttemptDraft::from_shared(Arc::new(req));
-        AnthropicPreSanitizer
-            .sanitize(&mut none, &ctx_for(os, root))
-            .unwrap();
-        assert!(none.caller_cwd_resolved, "{os}");
-        assert_eq!(none.detected_caller_cwd, None, "{os}");
-        assert_eq!(none.outbound_caller_cwd, None, "{os}");
-        assert!(!none.caller_cwd_virtualized, "{os}");
+    // 4. No cwd in the request (#4421 / #4429): nothing is forwarded or fabricated on any kernel.
+    for (os, root) in [("linux", linux_root), ("darwin", mac_root.as_str())] {
+        for verbatim in [false, true] {
+            let mut none = crag_4806_request(None, None);
+            AnthropicPreSanitizer
+                .sanitize(&mut none, &crag_4806_ctx(os, root, verbatim))
+                .unwrap();
+            assert!(none.caller_cwd_resolved, "{os}/{verbatim}");
+            assert_eq!(none.detected_caller_cwd, None, "{os}/{verbatim}");
+            assert_eq!(none.outbound_caller_cwd, None, "{os}/{verbatim}");
+            assert_eq!(none.outbound_client_memory_dir, None, "{os}/{verbatim}");
+        }
     }
 }
 
-/// #4806 memory restore after CRAG stops deriving `# Memory` from its slot work root: without a
-/// forwarded cwd (request without `pwd`, or a slot whose `caller_cwd` is not accepted), CRAG
-/// writes `<default_crag_home>/.claude/projects/-workspace/memory`. The client's memory dir must
-/// still come back; a client dir equal to that path records no alias.
+/// #4806 memory contract (review P2-1 / P2-2). A new kernel receives the client's `# Memory` dir
+/// verbatim and writes exactly it, so the gateway records NO memory alias: the result no longer
+/// depends on the gateway's OS resolution (missing or wrong recorded version) and never guesses
+/// guest paths. A `-workspace` path the model reads is a real other project and is left alone.
+/// Old kernels keep their legacy aliases (they never write `-workspace`).
 #[test]
-fn crag_4806_memory_dir_without_forwarded_cwd_restores_from_workspace_slug() {
-    let make_req = |memory_dir: Option<&str>| {
-        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
-            WireProtocol::Anthropic,
-            "claude-sonnet-5-5",
-            true,
-        ));
-        if let Some(memory_dir) = memory_dir {
-            req.directives.push(SystemDirective::custom_leading(format!(
-                "# Memory\n\nYou have a persistent file-based memory at `{memory_dir}`. Write to it directly."
-            )));
-        }
-        req.items
-            .push(FlatItem::user_text(0, "remember this".to_owned()));
-        req.after_parse();
-        AttemptDraft::from_shared(Arc::new(req))
+fn crag_4806_memory_dir_is_forwarded_verbatim_to_new_kernels_without_aliases() {
+    let mac = concat!("/", "Users");
+    let client_mem_linux = "/home/localuser/.claude/projects/-home-localuser-demo-project/memory";
+    let client_mem_mac =
+        format!("{mac}/localuser/.claude/projects/-Users-localuser-demo-project/memory");
+    let mac_root = format!("{mac}/slotuser/work");
+    let linux_root = "/home/slotuser/work";
+    let workspace_mem = |os: &str| match os {
+        "darwin" => format!("{mac}/claude/.claude/projects/-workspace/memory"),
+        _ => "/home/claude/.claude/projects/-workspace/memory".to_owned(),
     };
-    let client_mem = "/home/localuser/.claude/projects/-home-localuser-demo-project/memory";
-    for (os, work_root, crag_mem) in [
+
+    // 1. New kernel, every OS resolution (including a Linux resolution of an actual darwin slot,
+    //    i.e. a missing / <= 6.0.33 recorded version), with and without cwd, align on/off.
+    for (client_cwd, client_mem) in [
+        ("/home/localuser/demo-project", client_mem_linux.to_owned()),
         (
-            "linux",
-            "/home/slotuser/work",
-            "/home/claude/.claude/projects/-workspace/memory",
-        ),
-        (
-            "darwin",
-            concat!("/", "Users", "/slotuser/work"),
-            concat!("/", "Users", "/claude/.claude/projects/-workspace/memory"),
+            &*format!("{mac}/localuser/demo-project"),
+            client_mem_mac.clone(),
         ),
     ] {
-        for memory_align in [false, true] {
-            let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-4806-mem");
-            ctx.slot_os_family = Some(CompactString::const_new(os));
-            ctx.effective_work_root = Some(work_root.to_owned());
-            ctx.slot_guest_home = Some("/home/slotuser".to_owned());
-            ctx.crag_memory_aligns_to_caller_cwd = memory_align;
-            let mut draft = make_req(Some(&format!("{client_mem}/")));
-            AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
-            assert_eq!(draft.outbound_caller_cwd, None, "{os}/{memory_align}");
-            assert_eq!(
-                draft
-                    .id_map
-                    .restore_virtual_paths_in_text(&format!("Saved {crag_mem}/MEMORY.md")),
-                format!("Saved {client_mem}/MEMORY.md"),
-                "{os}/{memory_align}"
-            );
-            assert_eq!(
-                draft.id_map.restore_virtual_paths_in_json(&format!(
-                    r#"{{"file_path":"{crag_mem}/user.md"}}"#
-                )),
-                format!(r#"{{"file_path":"{client_mem}/user.md"}}"#),
-                "{os}/{memory_align}"
-            );
+        for (os, root) in [("linux", linux_root), ("darwin", mac_root.as_str())] {
+            for cwd in [Some(client_cwd), None] {
+                for align in [false, true] {
+                    let label = format!("{client_mem} {os} cwd={cwd:?} align={align}");
+                    let mut ctx = crag_4806_ctx(os, root, true);
+                    ctx.crag_memory_aligns_to_caller_cwd = align;
+                    let mut draft = crag_4806_request(cwd, Some(&format!("{client_mem}/")));
+                    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+                    assert_eq!(
+                        draft.outbound_client_memory_dir.as_deref(),
+                        Some(client_mem.as_str()),
+                        "{label}"
+                    );
+                    // P2-2: another project's `-workspace` memory read by the model stays exactly.
+                    let other = format!("{}/MEMORY.md", workspace_mem(os));
+                    assert_eq!(
+                        draft.id_map.restore_virtual_paths_in_json(&format!(
+                            r#"{{"file_path":"{other}"}}"#
+                        )),
+                        format!(r#"{{"file_path":"{other}"}}"#),
+                        "{label}"
+                    );
+                    // No guessed guest/slot alias either.
+                    for slot_mem in [
+                        "/home/slotuser/.claude/projects/-home-slotuser-work/memory/MEMORY.md",
+                        "/home/claude/.claude/projects/-home-slotuser-work/memory/MEMORY.md",
+                    ] {
+                        assert_eq!(
+                            draft.id_map.restore_virtual_paths_in_text(slot_mem),
+                            slot_mem,
+                            "{label}"
+                        );
+                    }
+                }
+            }
         }
     }
 
-    // Negative controls: a client memory dir equal to CRAG's records no alias, and a request
-    // without a memory dir records none.
-    let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-4806-mem");
-    ctx.slot_os_family = Some(CompactString::const_new("linux"));
-    ctx.effective_work_root = Some("/home/slotuser/work".to_owned());
-    let same_mem = "/home/claude/.claude/projects/-workspace/memory";
-    let mut same = make_req(Some(&format!("{same_mem}/")));
-    AnthropicPreSanitizer.sanitize(&mut same, &ctx).unwrap();
-    assert_eq!(
-        same.id_map
-            .restore_virtual_paths_in_text(&format!("{same_mem}/MEMORY.md")),
-        format!("{same_mem}/MEMORY.md")
+    // 2. P2-2 on an old kernel with a cwd (Linux slot, align=false): the `-workspace` path is a
+    //    legitimate other project and must not be redirected to the current project's memory.
+    let mut ctx = crag_4806_ctx("linux", linux_root, false);
+    ctx.crag_memory_aligns_to_caller_cwd = false;
+    let mut draft = crag_4806_request(
+        Some("/home/localuser/demo-project"),
+        Some(&format!("{client_mem_linux}/")),
     );
-    let mut none = make_req(None);
-    AnthropicPreSanitizer.sanitize(&mut none, &ctx).unwrap();
+    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
     assert_eq!(
-        none.id_map
-            .restore_virtual_paths_in_text(&format!("{same_mem}/MEMORY.md")),
-        format!("{same_mem}/MEMORY.md")
+        draft.outbound_client_memory_dir, None,
+        "old kernel: not forwarded"
     );
+    let other = format!("{}/MEMORY.md", workspace_mem("linux"));
+    assert_eq!(
+        draft
+            .id_map
+            .restore_virtual_paths_in_json(&format!(r#"{{"file_path":"{other}"}}"#)),
+        format!(r#"{{"file_path":"{other}"}}"#)
+    );
+    // ...while the genuine old-kernel legacy alias (slot work root slug) still restores.
+    assert_eq!(
+        draft.id_map.restore_virtual_paths_in_text(
+            "/home/slotuser/.claude/projects/-home-slotuser-work/memory/MEMORY.md"
+        ),
+        format!("{client_mem_linux}/MEMORY.md")
+    );
+
+    // 3. No client memory dir: nothing forwarded, nothing recorded.
+    let mut none = crag_4806_request(None, None);
+    AnthropicPreSanitizer
+        .sanitize(&mut none, &crag_4806_ctx("linux", linux_root, true))
+        .unwrap();
+    assert_eq!(none.outbound_client_memory_dir, None);
+    let other = format!("{}/MEMORY.md", workspace_mem("linux"));
+    assert_eq!(none.id_map.restore_virtual_paths_in_text(&other), other);
 }
