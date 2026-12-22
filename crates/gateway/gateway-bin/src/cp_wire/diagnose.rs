@@ -1109,12 +1109,13 @@ pub async fn diagnose_slot(
     } else {
         "rust"
     };
+    // Only the pool config is read: a bounded read that answers the last copy while the prober or
+    // an exit write holds `ctl` across its PostgreSQL save (an unbounded wait here made a diagnose
+    // take 5.5-6 s in the 2.0.233 cutover; Node reads its in-memory pool).
     let ipv6 = slots
         .proxies
-        .ctl
-        .lock()
+        .pool_copy(vm2_panel::handlers::proxies::POOL_READ_WAIT)
         .await
-        .pool
         .config
         .get("ipv6_enabled")
         == Some(&JsValue::Bool(true));

@@ -32,6 +32,32 @@ pub const MAX_VMS_PER_PROXY: f64 = 5.0;
 pub const BIND_LIMIT_MIN: f64 = 1.0;
 pub const BIND_LIMIT_MAX: f64 = 32.0;
 
+/// Parse `proxies.retired_for` from a `JsValue` (JSON string, array, or single object).
+pub fn parse_retired_for_js(value: Option<&JsValue>) -> Option<Vec<JsValue>> {
+    let v = value?;
+    let parsed = match v {
+        JsValue::Null => return None,
+        JsValue::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return None;
+            }
+            jsjson::parse(t).ok()?
+        }
+        JsValue::Array(_) | JsValue::Object(_) => v.clone(),
+        _ => return None,
+    };
+    let list: Vec<JsValue> = match parsed {
+        JsValue::Array(arr) => arr
+            .into_iter()
+            .filter(|e| matches!(e, JsValue::Object(_)))
+            .collect(),
+        JsValue::Object(_) => vec![parsed],
+        _ => Vec::new(),
+    };
+    if list.is_empty() { None } else { Some(list) }
+}
+
 /// `clampBindLimit(value, fallback)`.
 pub fn clamp_bind_limit(value: &JsValue, fallback: f64) -> f64 {
     let n = match value {

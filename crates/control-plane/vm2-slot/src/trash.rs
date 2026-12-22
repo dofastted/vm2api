@@ -114,7 +114,7 @@ pub struct TrashEntry {
 }
 
 impl TrashEntry {
-    fn to_json(&self) -> JsObject {
+    pub(crate) fn to_json(&self) -> JsObject {
         let mut o = JsObject::new();
         o.set("schema", "vm2-slot-trash/1");
         o.set("entry", self.entry.clone());
@@ -239,6 +239,19 @@ pub struct Maintenance {
     pub failed: Vec<String>,
 }
 
+/// Fixed-size striped lock table count for [`SlotTrash`] (`P2-1 / N5`) so swept or missing
+/// entry names can never accumulate unboundedly in memory.
+const ENTRY_LOCK_STRIPES: usize = 64;
+
+fn entry_lock_stripe(entry: &str) -> usize {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in entry.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    (h as usize) % ENTRY_LOCK_STRIPES
+}
+
 /// The recycle bin of one project.
 pub struct SlotTrash {
     project_root: String,
@@ -247,6 +260,11 @@ pub struct SlotTrash {
     /// in this process: [`SlotTrash::maintain`] leaves them alone (they look meta-only while the
     /// teardown runs).
     in_flight: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// Bounded fixed-size hash-striped coordination locks (`P2-1 / N5`) shared across
+    /// [`Self::restore_with_executor`] (initial snapshot & commit), [`Self::maintain`],
+    /// [`Self::purge_expired`], and [`Self::purge`] so memory stays strictly O(1) while preventing
+    /// concurrent sweeps from removing an entry mid-read or mid-restore!
+    entry_locks: Vec<std::sync::Mutex<()>>,
     /// The `/specs` store root whose `slots/<id>/` pinned copies travel with a deleted slot.
     pinned_specs: Option<std::path::PathBuf>,
 }
@@ -330,8 +348,17 @@ impl SlotTrash {
             project_root: project_root.into(),
             clock,
             in_flight: std::sync::Mutex::default(),
+            entry_locks: (0..ENTRY_LOCK_STRIPES)
+                .map(|_| std::sync::Mutex::new(()))
+                .collect(),
             pinned_specs: None,
         }
+    }
+
+    fn lock_entry(&self, entry: &str) -> std::sync::MutexGuard<'_, ()> {
+        self.entry_locks[entry_lock_stripe(entry)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     fn set_in_flight(&self, entry: &str, on: bool) {
@@ -691,20 +718,107 @@ impl SlotTrash {
             .sum())
     }
 
-    /// Put an entry back. Refuses when the id is in use (record or directory), when the entry
-    /// holds nothing, and when it is on another filesystem (an old `data/slot-trash` entry in
-    /// production): nothing is copied.
-    pub fn restore(&self, entry: &str) -> Result<TrashEntry, TrashError> {
-        let listed = self
-            .list_all()?
-            .into_iter()
-            .find(|l| l.name == entry)
-            .ok_or_else(|| TrashError::NoSuchEntry(entry.into()))?;
+    /// Snapshot a single entry directly while the caller holds [`Self::lock_entry`] (`P2-2 / N6`)
+    /// so concurrent maintenance removal can never interleave between directory check and `meta.json`
+    /// read to produce a spurious `Damaged` error instead of `NoSuchEntry`.
+    fn snapshot_entry_locked(&self, entry: &str) -> Result<Listed, TrashError> {
+        if !valid_entry_name(entry) {
+            return Err(TrashError::NoSuchEntry(entry.into()));
+        }
+        for area in [TrashArea::Current, TrashArea::Legacy] {
+            let path = jspath::join(&[&self.area_dir(area), entry]);
+            match fs::symlink_metadata(&path) {
+                Ok(m) if m.is_dir() => {
+                    let meta = fs::read_to_string(jspath::join(&[&path, META_FILE]))
+                        .ok()
+                        .and_then(|t| jsjson::parse(&t).ok())
+                        .and_then(|v| TrashEntry::from_json(entry, &v));
+                    let meta_only = fs::symlink_metadata(jspath::join(&[&path, RECORD_FILE]))
+                        .is_err()
+                        && fs::symlink_metadata(jspath::join(&[&path, SLOT_SUBDIR])).is_err();
+                    return Ok(Listed {
+                        area,
+                        name: entry.to_owned(),
+                        meta,
+                        meta_only,
+                    });
+                }
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(TrashError::NoSuchEntry(entry.into()))
+    }
+
+    /// Put an entry back while holding the target slot's shared [`crate::executor::SlotExecutor`]
+    /// exclusively AND this trash bin's bounded entry coordination lock (`P2-1` + `P2-2`),
+    /// serializing BOTH the initial snapshot AND final restore commit against concurrent
+    /// retirement, create, post-trash sweep, [`Self::maintain`], [`Self::purge_expired`], and
+    /// [`Self::purge`] on the exact same entry.
+    ///
+    /// Restricted to `pub(crate)`: external callers MUST go through
+    /// [`crate::lifecycle::SlotLifecycle::restore_from_trash`] so the owning lifecycle's executor
+    /// is always used.
+    pub(crate) async fn restore_with_executor(
+        &self,
+        entry: &str,
+        exec: &crate::executor::SlotExecutor,
+    ) -> Result<TrashEntry, TrashError> {
+        // P2-2 (N6): Take the entry guard briefly for the initial snapshot, then release it
+        // BEFORE awaiting `exec.acquire_exclusive` and revalidate inside the guard at commit!
+        let (expected_slot_id, expected_trashed_at_ms, expected_area) = {
+            let _snap_guard = self.lock_entry(entry);
+            let listed = self.snapshot_entry_locked(entry)?;
+            let meta = listed
+                .meta
+                .ok_or_else(|| TrashError::Damaged(listed.name.clone()))?;
+            if !is_valid_vm_id(&meta.slot_id) || listed.meta_only {
+                return Err(TrashError::Damaged(listed.name));
+            }
+            (meta.slot_id, meta.trashed_at_ms, listed.area)
+        };
+        let _guard = exec
+            .acquire_exclusive(&expected_slot_id)
+            .await
+            .map_err(|e| {
+                TrashError::Io(std::io::Error::other(format!(
+                    "slot executor unavailable for {expected_slot_id}: {e}"
+                )))
+            })?;
+        // Coordinate per-entry with `maintain()`, `purge_expired()`, and `purge()` so an expired
+        // entry can never be purged mid-restore between directory rename and record rename!
+        let _entry_guard = self.lock_entry(entry);
+        self.restore_unlocked(
+            entry,
+            Some((&expected_slot_id, expected_trashed_at_ms, expected_area)),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn restore(&self, entry: &str) -> Result<TrashEntry, TrashError> {
+        self.restore_unlocked(entry, None)
+    }
+
+    /// Unlocked restore implementation — ONLY reachable through [`Self::restore_with_executor`]
+    /// (or `SlotLifecycle::restore_from_trash`) in non-test builds so trash restoration always
+    /// serializes on the shared `SlotExecutor` and re-validates identity inside the lock.
+    fn restore_unlocked(
+        &self,
+        entry: &str,
+        expected: Option<(&str, i64, TrashArea)>,
+    ) -> Result<TrashEntry, TrashError> {
+        let listed = self.snapshot_entry_locked(entry)?;
         let name = listed.name.clone();
         let meta = listed
             .meta
             .ok_or_else(|| TrashError::Damaged(name.clone()))?;
         if !is_valid_vm_id(&meta.slot_id) || listed.meta_only {
+            return Err(TrashError::Damaged(name));
+        }
+        if let Some((exp_slot, exp_ts, exp_area)) = expected
+            && (meta.slot_id != exp_slot || meta.trashed_at_ms != exp_ts || listed.area != exp_area)
+        {
             return Err(TrashError::Damaged(name));
         }
         let record = self.vm_record(&meta.slot_id);
@@ -844,13 +958,26 @@ impl SlotTrash {
 
     /// Delete entries whose retention has passed (and damaged ones older than the retention by
     /// their directory mtime), in both areas. Returns the purged entry names.
+    /// P2-2 (N6): Coordinates per-entry through the same bounded stripe lock as `restore_with_executor`
+    /// and `maintain`.
     pub fn purge_expired(&self) -> Result<Vec<String>, TrashError> {
         let now = self.clock.now_ms();
         let mut purged = Vec::new();
         for l in self.list_all()? {
+            let _entry_guard = self.lock_entry(&l.name);
+            let path = jspath::join(&[&self.area_dir(l.area), &l.name]);
+            if !Path::new(&path).exists() {
+                continue;
+            }
+            if l.area == TrashArea::Current && self.is_in_flight(&l.name) {
+                continue;
+            }
             if self.expired(&l, now) {
-                fs::remove_dir_all(jspath::join(&[&self.area_dir(l.area), &l.name]))?;
-                purged.push(l.name);
+                match fs::remove_dir_all(&path) {
+                    Ok(()) => purged.push(l.name),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                }
             }
         }
         Ok(purged)
@@ -901,7 +1028,12 @@ impl SlotTrash {
         };
         let mut legacy_mount: Option<bool> = None;
         for l in listed {
+            let _entry_guard = self.lock_entry(&l.name);
             let path = jspath::join(&[&self.area_dir(l.area), &l.name]);
+            if !Path::new(&path).exists() {
+                // Restored or purged concurrently while waiting for `entry_lock`.
+                continue;
+            }
             if l.area == TrashArea::Current && self.is_in_flight(&l.name) {
                 // A delete / reset of this process is between prepare and commit.
                 continue;
@@ -991,10 +1123,199 @@ impl SlotTrash {
 
     /// Delete one entry now (operator "empty this item"), in either area.
     pub fn purge(&self, entry: &str) -> Result<(), TrashError> {
+        let _entry_guard = self.lock_entry(entry);
         let path = self
             .entry_path(entry)
             .ok_or_else(|| TrashError::NoSuchEntry(entry.into()))?;
         fs::remove_dir_all(path)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod p2_1_trash_executor_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn p2_1_restore_with_executor_revalidates_entry_identity_after_lock() {
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-trash-p21-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = tmp.to_string_lossy().into_owned();
+        let vms = tmp.join("vms");
+        fs::create_dir_all(&vms).unwrap();
+        let trash = Arc::new(SlotTrash::new(
+            root.clone(),
+            Arc::new(crate::util::SystemClock),
+        ));
+        let exec = Arc::new(crate::executor::SlotExecutor::new());
+
+        // Seed a valid trash entry for `vm-tr-1`.
+        let entry_name = "vm-tr-1.1700000000000.abcd";
+        let entry_dir = PathBuf::from(trash.trash_dir()).join(entry_name);
+        fs::create_dir_all(entry_dir.join(SLOT_SUBDIR)).unwrap();
+        fs::write(
+            entry_dir.join(RECORD_FILE),
+            r#"{"id":"vm-tr-1","name":"restorable"}"#,
+        )
+        .unwrap();
+        let meta1 = TrashEntry {
+            entry: entry_name.into(),
+            slot_id: "vm-tr-1".into(),
+            reason: TrashReason::Delete.as_str().into(),
+            trashed_at_ms: 1_700_000_000_000,
+            expires_at_ms: 1_700_000_000_000 + TRASH_RETENTION_MS,
+            bytes: 32,
+            had_record: true,
+            had_dir: true,
+            actor: "op".into(),
+        };
+        fs::write(
+            entry_dir.join(META_FILE),
+            jsjson::stringify_pretty(&JsValue::Object(meta1.to_json())),
+        )
+        .unwrap();
+
+        // Hold exclusive executor lock on `vm-tr-1` while restore starts!
+        let hold = exec.acquire_exclusive("vm-tr-1").await.unwrap();
+        let t_clone = Arc::clone(&trash);
+        let e_clone = Arc::clone(&exec);
+        let task =
+            tokio::spawn(async move { t_clone.restore_with_executor(entry_name, &e_clone).await });
+        tokio::task::yield_now().await;
+        assert!(
+            !task.is_finished(),
+            "restore_with_executor must wait on shared SlotExecutor"
+        );
+
+        // Mutate the trash entry's generation (`trashed_at_ms`) while lock is held!
+        let meta2 = TrashEntry {
+            entry: entry_name.into(),
+            slot_id: "vm-tr-1".into(),
+            reason: TrashReason::Delete.as_str().into(),
+            trashed_at_ms: 1_700_086_400_000,
+            expires_at_ms: 1_700_086_400_000 + TRASH_RETENTION_MS,
+            bytes: 32,
+            had_record: true,
+            had_dir: true,
+            actor: "op".into(),
+        };
+        fs::write(
+            entry_dir.join(META_FILE),
+            jsjson::stringify_pretty(&JsValue::Object(meta2.to_json())),
+        )
+        .unwrap();
+        drop(hold);
+
+        let err = task
+            .await
+            .unwrap()
+            .expect_err("swapped trash entry identity after lock acquisition must fail closed");
+        assert!(
+            matches!(err, TrashError::Damaged(_)),
+            "expected TrashError::Damaged on generation swap, got {err:?}"
+        );
+        assert!(
+            !vms.join("vm-tr-1.json").exists(),
+            "swapped trash entry must NOT be restored to vms/"
+        );
+
+        // P2-1 (Round 7): Deterministic lock coordination — hold per-entry lock (simulating active
+        // restore), launch real `maintain()` on a blocking thread, assert `maintain()` blocks on
+        // the exact same per-entry lock until released, and finishes with 0 errors!
+        let exp_entry = "vm-tr-exp.1000.beef";
+        let exp_dir = PathBuf::from(trash.trash_dir()).join(exp_entry);
+        fs::create_dir_all(exp_dir.join(SLOT_SUBDIR)).unwrap();
+        fs::write(exp_dir.join(SLOT_SUBDIR).join("marker.txt"), "intact").unwrap();
+        fs::write(
+            exp_dir.join(RECORD_FILE),
+            r#"{"id":"vm-tr-exp","name":"expired-but-restorable"}"#,
+        )
+        .unwrap();
+        let exp_meta = TrashEntry {
+            entry: exp_entry.into(),
+            slot_id: "vm-tr-exp".into(),
+            reason: TrashReason::Delete.as_str().into(),
+            trashed_at_ms: 1_000,
+            expires_at_ms: 2_000, // already expired relative to SystemClock!
+            bytes: 32,
+            had_record: true,
+            had_dir: true,
+            actor: "op".into(),
+        };
+        fs::write(
+            exp_dir.join(META_FILE),
+            jsjson::stringify_pretty(&JsValue::Object(exp_meta.to_json())),
+        )
+        .unwrap();
+
+        let guard = trash.lock_entry(exp_entry);
+        let t_maint = Arc::clone(&trash);
+        let maint_handle = std::thread::spawn(move || t_maint.maintain());
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert!(
+            !maint_handle.is_finished(),
+            "P2-1: maintain() must coordinate on the same per-entry lock as restore"
+        );
+        drop(guard);
+        let maint_res = maint_handle.join().unwrap();
+        assert!(maint_res.failed.is_empty());
+
+        // P2-1 (N5): Verify lock table stays strictly O(1) bounded regardless of missing/purged names!
+        for k in 0..256 {
+            let _ = trash.purge(&format!("missing-entry-{k}.1000.aaaa"));
+        }
+        assert_eq!(trash.entry_locks.len(), ENTRY_LOCK_STRIPES);
+
+        // P2-2 (N6): Gate initial metadata-read interleaving AND `purge_expired` coordination —
+        // when `purge_expired` holds the entry lock, `restore_with_executor` waits at the initial
+        // snapshot and sees clean `NoSuchEntry` (NEVER `Damaged`) once `purge_expired` removes it!
+        let exp2 = "vm-tr-exp2.1000.cafe";
+        let exp2_dir = PathBuf::from(trash.trash_dir()).join(exp2);
+        fs::create_dir_all(exp2_dir.join(SLOT_SUBDIR)).unwrap();
+        fs::write(exp2_dir.join(SLOT_SUBDIR).join("marker.txt"), "intact").unwrap();
+        fs::write(exp2_dir.join(RECORD_FILE), r#"{"id":"vm-tr-exp2"}"#).unwrap();
+        let exp2_meta = TrashEntry {
+            entry: exp2.into(),
+            slot_id: "vm-tr-exp2".into(),
+            reason: TrashReason::Delete.as_str().into(),
+            trashed_at_ms: 1_000,
+            expires_at_ms: 2_000,
+            bytes: 16,
+            had_record: true,
+            had_dir: true,
+            actor: "op".into(),
+        };
+        fs::write(
+            exp2_dir.join(META_FILE),
+            jsjson::stringify_pretty(&JsValue::Object(exp2_meta.to_json())),
+        )
+        .unwrap();
+        let guard2 = trash.lock_entry(exp2);
+        let t_pe = Arc::clone(&trash);
+        let pe_handle = std::thread::spawn(move || t_pe.purge_expired());
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(
+            !pe_handle.is_finished(),
+            "P2-2/N6: purge_expired() must coordinate on the entry stripe lock"
+        );
+        // Simulate maintenance winning right before restore reads metadata:
+        fs::remove_dir_all(&exp2_dir).unwrap();
+        drop(guard2);
+        let _ = pe_handle.join().unwrap().unwrap();
+        let res_after_purge = trash.restore_with_executor(exp2, &exec).await;
+        assert!(
+            matches!(res_after_purge, Err(TrashError::NoSuchEntry(_))),
+            "P2-2/N6: restore after maintenance wins must return NoSuchEntry, never Damaged: {res_after_purge:?}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

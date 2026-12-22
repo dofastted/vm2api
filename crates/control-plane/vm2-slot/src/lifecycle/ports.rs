@@ -271,6 +271,14 @@ pub trait WatchdogPort: Send + Sync {
     fn reset(&self, vm_id: &str) -> bool;
     /// `releaseKernelInstallSafetyHold(projectRoot, id, watchdog)`.
     fn release_install_hold(&self, vm_id: &str);
+    /// `watchdog.trackedIds()` for `C2` reconciler check.
+    fn tracked_ids(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// `watchdog.forget(id)` for `C2` reconciler repair.
+    fn forget(&self, vm_id: &str) -> bool {
+        self.reset(vm_id)
+    }
 }
 
 pub trait CredentialPort: Send + Sync {
@@ -317,6 +325,10 @@ pub trait ClusterPort: Send + Sync {
 pub trait PanelPort: Send + Sync {
     fn supplier_tag_remove(&self, vm_id: &str);
     fn test_schedule_remove(&self, vm_id: &str);
+    /// List all slot IDs currently having saved test schedules (`D3` reconciler scan).
+    fn test_schedule_vm_ids(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// `clearActiveVmFromDb()` + `reloadActiveVm(cfg)`.
     fn active_cleared(&self);
     /// `activateVmSlot(id)` after `vms/active.json` was written: `reloadActiveVm`
