@@ -155,6 +155,7 @@ pub struct ProbeError {
 #[async_trait]
 pub trait ProbeBackend: Send + Sync {
     fn policy(&self) -> ProbePolicy;
+    fn publish_usage(&self) {}
     async fn list_environments(&self) -> Result<Vec<Value>, ProbeError>;
     /// `getEnvironment(id)`; `Ok(None)` = falsy.
     async fn get_environment(&self, id: &str) -> Result<Option<Value>, ProbeError>;
@@ -289,6 +290,7 @@ impl UsageProbeMonitor {
         manual: bool,
         reason: String,
         timeout_ms: i64,
+        publish: bool,
     ) -> Value {
         self.acquire().await;
         let started = self.now();
@@ -362,6 +364,9 @@ impl UsageProbeMonitor {
                 }
             }
         }
+        if publish && out.get("ok") == Some(&Value::Bool(true)) {
+            backend.publish_usage();
+        }
         self.release();
         Value::Object(out)
     }
@@ -382,6 +387,17 @@ impl UsageProbeMonitor {
         manual: bool,
         reason: &str,
         timeout_ms: Option<i64>,
+    ) -> SharedOutcome {
+        self.start_probe(env, manual, reason, timeout_ms, true)
+    }
+
+    fn start_probe(
+        self: &Arc<Self>,
+        env: Value,
+        manual: bool,
+        reason: &str,
+        timeout_ms: Option<i64>,
+        publish: bool,
     ) -> SharedOutcome {
         let id = env.get("id").filter(|v| truthy(v)).map(to_js_string);
         let reason = reason.to_owned();
@@ -430,7 +446,8 @@ impl UsageProbeMonitor {
             .unwrap_or_else(|| self.backend.policy().timeout_ms);
         let me = self.clone();
         let id2 = id.clone();
-        let fut = async move { me.execute(id2, env, manual, reason, timeout).await }.boxed();
+        let fut =
+            async move { me.execute(id2, env, manual, reason, timeout, publish).await }.boxed();
         self.track(&id, fut)
     }
 
@@ -517,7 +534,7 @@ impl UsageProbeMonitor {
             let timeout = timeout_ms
                 .filter(|t| *t > 0)
                 .unwrap_or_else(|| me.backend.policy().timeout_ms);
-            me.execute(id2.clone(), env, manual, reason.clone(), timeout)
+            me.execute(id2.clone(), env, manual, reason.clone(), timeout, true)
                 .await
         }
         .boxed();
@@ -568,11 +585,18 @@ impl UsageProbeMonitor {
                 .collect();
             let futs: Vec<SharedOutcome> = targets
                 .iter()
-                .map(|env| me.run_single(env.clone(), manual, &reason, Some(policy.timeout_ms)))
+                .map(|env| {
+                    me.start_probe(env.clone(), manual, &reason, Some(policy.timeout_ms), false)
+                })
                 .collect();
             let items = futures_util::future::join_all(futs).await;
             let skipped = |v: &Value| v.get("skipped").is_some_and(truthy);
             let ok = |v: &Value| v.get("ok").is_some_and(truthy);
+            // A scheduled pass reads all accounts. Publishing every successful sample
+            // separately makes the topology owner re-fetch the full host list per account.
+            if items.iter().any(ok) {
+                me.backend.publish_usage();
+            }
             let mut m = Map::new();
             m.insert(
                 "at".into(),
@@ -713,4 +737,38 @@ impl UsageProbeMonitor {
         m.insert("backoff".into(), Value::Array(active));
         m
     }
+}
+
+#[tokio::test]
+async fn usage_pass_publishes_once_and_single_probe_publishes_immediately() {
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Host(AtomicUsize);
+    #[async_trait]
+    impl ProbeBackend for Host {
+        fn policy(&self) -> ProbePolicy {
+            ProbePolicy::from_routing(&json!({}))
+        }
+        fn publish_usage(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        async fn list_environments(&self) -> Result<Vec<Value>, ProbeError> {
+            Ok((0..123).map(|i| json!({"id":format!("gem-{i}"),"auth_state":"authorized","proxy_id":"px-1"})).collect())
+        }
+        async fn get_environment(&self, id: &str) -> Result<Option<Value>, ProbeError> {
+            Ok(Some(json!({"id":id})))
+        }
+        async fn probe_one(&self, _: &Value, _: i64, _: bool) -> Result<Value, ProbeError> {
+            Ok(json!({"ok":true}))
+        }
+    }
+    let host = Arc::new(Host(AtomicUsize::new(0)));
+    let monitor = UsageProbeMonitor::new(host.clone(), Arc::new(|| 0));
+    let summary = monitor.run_now("scheduled", false, None).await;
+    assert_eq!(summary["succeeded"], 123);
+    assert_eq!(host.0.load(Ordering::Relaxed), 1);
+    let single = monitor.probe_account("gem-0", true, "manual", None).await;
+    assert_eq!(single["ok"], true);
+    assert_eq!(host.0.load(Ordering::Relaxed), 2);
 }
