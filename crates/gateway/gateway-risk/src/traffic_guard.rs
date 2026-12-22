@@ -781,6 +781,18 @@ fn hash_normalized_text_streaming(hasher: &mut Sha256, input: &str) -> bool {
             pending_ws = false;
         }
         saw_non_ws = true;
+        // ASCII lowercasing always emits exactly one byte. Keep the same
+        // whitespace and escape state across ASCII and Unicode runs.
+        if ch.is_ascii() {
+            if len == buf.len() {
+                hasher.update(buf.as_slice());
+                len = 0;
+            }
+            buf[len] = ch.to_ascii_lowercase() as u8;
+            len += 1;
+            prev_was_backslash = ch == '\\';
+            continue;
+        }
         for lc in ch.to_lowercase() {
             let need = lc.len_utf8();
             if len + need > buf.len() {
@@ -790,7 +802,7 @@ fn hash_normalized_text_streaming(hasher: &mut Sha256, input: &str) -> bool {
             lc.encode_utf8(&mut buf[len..len + need]);
             len += need;
         }
-        prev_was_backslash = ch == '\\';
+        prev_was_backslash = false;
     }
     if len > 0 {
         hasher.update(&buf[..len]);
@@ -1033,6 +1045,21 @@ mod tests {
                 h_ref.as_slice(),
                 "digest mismatch for {s:?} (expected {expected:?})"
             );
+        }
+    }
+
+    #[test]
+    fn duplicate_hash_keeps_whitespace_and_unicode_across_buffer_boundaries() {
+        for size in [1022, 1023, 1024, 1025, 2048] {
+            for tail in [" \tA", " 中İ文", "\\ \n Z", "🚲 \u{000b}B", "ZZ  "] {
+                let input = format!("{}{tail}", "A".repeat(size));
+                let mut hash = Sha256::new();
+                assert!(hash_normalized_text_streaming(&mut hash, &input));
+                assert_eq!(
+                    hash.finalize(),
+                    Sha256::digest(crate::text_prepare::normalize_text(&input))
+                );
+            }
         }
     }
 

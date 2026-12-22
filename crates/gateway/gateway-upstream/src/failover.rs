@@ -1196,6 +1196,9 @@ pub(crate) fn extract_rejected_betas_from_error_body(
     body_text: &str,
     spec: &ClaudeCodeSpec,
 ) -> Vec<String> {
+    let Some(body_text) = gateway_risk::beta_rejection_text(body_text) else {
+        return Vec::new();
+    };
     let lower = body_text.to_ascii_lowercase();
     if !(lower.contains("anthropic-beta")
         || (lower.contains("beta")
