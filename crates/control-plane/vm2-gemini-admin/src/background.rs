@@ -516,17 +516,29 @@ impl Background {
             {
                 continue;
             }
-            let group = health["groups"]
-                .as_array()
-                .and_then(|groups| {
-                    groups.iter().find(|g| {
-                        g["recovery"]["next_probe_at_ms"]
-                            .as_i64()
-                            .is_some_and(|at| at <= now)
+            let account_probe =
+                health["status"] == "restricted" || !health["runtime_fault"].is_null();
+            if account_probe && !due {
+                continue;
+            }
+            let mut group = None;
+            if due && !account_probe && requested.is_none() {
+                group = health["groups"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|g| {
+                        let at = g["recovery"]["next_probe_at_ms"].as_i64()?;
+                        let scope = g["scope"]["id"].as_str()?;
+                        (at <= now && self.panel.test_model(env, None, Some(scope)).is_some())
+                            .then_some((at, scope))
                     })
-                })
-                .and_then(|g| g["scope"]["id"].as_str())
-                .map(str::to_owned);
+                    .min_by_key(|(at, _)| *at)
+                    .map(|(_, scope)| scope.to_owned());
+                if group.is_none() && health["status"] != "initializing" {
+                    continue;
+                }
+            }
             jobs.push((
                 health["next_probe_at_ms"].as_i64().unwrap_or(now).min(now),
                 id.to_owned(),

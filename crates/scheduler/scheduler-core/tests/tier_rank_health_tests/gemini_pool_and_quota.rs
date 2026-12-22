@@ -578,7 +578,7 @@ pub(super) async fn gemini_business_403_requests_one_recheck_without_penalty() {
         eng.gemini_recheck_model("gemini_env:a").as_deref(),
         Some("gemini-2.5-pro")
     );
-    eng.start_gemini_test("gemini_env:a");
+    model_result(&eng, 200, "");
     assert!(eng.gemini_recheck_model("gemini_env:a").is_none());
     let batch = eng.drain_persistence(DrainRequest::default()).unwrap();
     assert!(batch.penalty_upserts.is_empty());
