@@ -19,7 +19,12 @@ use vm2_jscompat::string::{self, JsString};
 /// snake_case identifiers; table pipes.
 const PROTECTED: &str = concat!(
     r#"`[^`\n]+`|\]\([^) \n]+\)|https?://[^\s)>\]，。！？；]+"#,
-    r#"|(?:[A-Za-z]:\\|(?:~|\.\.?)?/)[^\s，。；！？、："'`<>⟦⟧]+"#,
+    // A path-like span, except a reminder's closing tag: `</system-reminder…>` would otherwise
+    // be taken whole as a literal, hiding the tag from the outgoing-prose check while the
+    // reminder's inner content ahead of it still leaks (review #4905). The exclusion sits
+    // on the `/` start: only a closing tag's slash is followed by `system-reminder`, so
+    // `/docs` and `</div>` keep their protection.
+    r#"|(?!system-reminder)(?:[A-Za-z]:\\|(?:~|\.\.?)?/)[^\s，。；！？、："'`<>⟦⟧]+"#,
     r#"|(?:sk-|ghp_|github_pat_|AKIA)[a-zA-Z0-9_-]{8,}"#,
     r#"|(?:Bearer\s+|(?<![\w-])[\w-]{0,64}(?:password|secret|token|api[_-]?key)\s*[:=]\s*)[^\s,;，。]+"#,
     r#"|(?<![\w$.])[\w$]+(?:\.[\w$]+)*\([^()\n]*\)"#,
@@ -68,15 +73,27 @@ static ENVELOPE: Re = Re::new(
 /// drift from them (review 6.1, closing the inline-code-bridging, raw-`⟦⟧`, quote-eating and
 /// cross-line-tag shapes). A reminder tag left standing in the prose is a broken half of an
 /// envelope; masking it whole is impossible, so the block stays home.
-pub fn stray_reminder_outside_markers(masked: &[u16], marker: &Regex) -> bool {
+pub fn stray_reminder_outside_markers(masked: &[u16], marker: &Regex, saved: &[JsString]) -> bool {
     // Markers stand where protected spans were taken out; the prose around them is what
     // goes to the provider. A marker itself never breaks a tag in two — but the span it
     // replaced might sit inside one (`PROTECTED`'s hex rule takes an id), so the check runs
     // over the whole text with markers blanked: the surrounding prose keeps its shape and
     // a tag skeleton split by a marker still reads as a tag.
     let blanked = marker.replace_with(masked, |_| string::w(" "));
-    OPEN_REMINDER.test(&blanked) || CLOSE_REMINDER.test(&blanked)
+    if OPEN_REMINDER.test(&blanked) || CLOSE_REMINDER.test(&blanked) {
+        return true;
+    }
+    // The path rule still takes a closing tag's `/system-reminder` part as a literal
+    // (review #4905): the tag then never shows in the blanked prose. The saved span is
+    // where it lives instead. A span that *starts with* the closing-tag stem was taken by
+    // that rule — a code span merely *containing* the tag starts with a backtick, a
+    // quote, or `<`, and stays exempt.
+    saved.iter().any(|span| CLOSE_STEM.test(span))
 }
+
+/// A closing-tag stem: `/system-reminder` at the very start of a saved span, exactly what
+/// the path rule takes out of `</system-reminder…>`.
+static CLOSE_STEM: Re = Re::new(r"^/system-reminder", "");
 
 /// Any `<system-reminder…>` opening tag in the outgoing prose: with the well-formed
 /// envelopes already inside markers, one left here has no closing partner.
@@ -357,18 +374,14 @@ mod tests {
         // whatever `mask_text` judged as code or a whole envelope is inside one and never
         // trips it; a broken half left in the prose does.
         let stray = |text: &str| {
-            let (masked_text, _) = masked(text);
-            stray_reminder_outside_markers(&masked_text, &EVERY_MARKER)
+            let (masked_text, keeper) = masked(text);
+            stray_reminder_outside_markers(&masked_text, &EVERY_MARKER, &keeper.saved)
         };
         // Half envelopes in translatable prose: the turn stays home.
         assert!(stray("继续 <system-reminder>没有闭标签"));
-        // A stray closing tag is itself a protected literal (`mask_text`'s path rule takes
-        // `/system-reminder` whole): it leaves inside a marker, never as prose — nothing
-        // leaks either way, so the outgoing-prose check correctly does not trip. The prose
-        // around it translates.
-        assert!(!stray(
-            "继续 </system-reminder id=\"abcd0123ef567890\">收尾"
-        ));
+        // A stray closing tag is not a path (review #4905): it stays in the outgoing prose
+        // where the check sees it — the text before it may be a reminder's inner content.
+        assert!(stray("继续 </system-reminder id=\"abcd0123ef567890\">收尾"));
         // Line-leading code blocks and inline code are inside markers: prose about the
         // protocol, never rejected.
         assert!(!stray("```\n<system-reminder>例子\n```\n继续"));

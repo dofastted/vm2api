@@ -751,8 +751,11 @@ impl GatewayPlugins {
             Ok(()) => {}
             Err(error) if at_promotion => {
                 // `locked_load` marks stale itself on a read error; a *timeout* outside it
-                // needs the mark too.
-                self.claude_translation.mark_stale().await;
+                // needs the mark too — straight to the engine, without waiting on the
+                // `changes` lock: a wedged panel save must not hold up the promotion
+                // (review #4905). Worst case a just-saved setting waits one 30 s retry
+                // cycle before taking effect.
+                self.claude_translation.engine().mark_stale();
                 tracing::warn!(
                     %error,
                     "[plugin:claude-translation] settings could not be re-read at promotion; marked stale: last-known on_failure applies, nothing is sent to the provider until a reload succeeds"

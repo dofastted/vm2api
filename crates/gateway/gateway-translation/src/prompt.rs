@@ -492,7 +492,9 @@ pub fn prepare(items: &[FlatItem], opts: &Options) -> Result<Current, Translatio
         // tag standing there is a broken half: masking it whole is impossible, so the
         // turn stays home. Judging exactly this text keeps the check in step with
         // `mask_text` for every input shape (review 6.1); the markers never carry one.
-        if protect::stray_reminder_outside_markers(&masked, &prepared.marker) {
+        // A closing tag whose stem the path rule took as a literal lives in `saved` —
+        // the check reads the saved spans for that stem too (review #4905).
+        if protect::stray_reminder_outside_markers(&masked, &prepared.marker, &prepared.saved) {
             return Err(TranslationError::new("translation_envelope"));
         }
         prepared.slots.push(if i < texts.len() {
@@ -1038,27 +1040,36 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "translation_envelope");
-        // A stray closing tag never reaches the provider as prose: `mask_text`'s path rule
-        // takes `/system-reminder` whole as a protected literal, so it travels inside a
-        // marker and comes back byte-exact — nothing leaks, the check correctly stays
-        // quiet, and the prose around it translates.
+        // A stray closing tag is *not* a path (review #4905: the path rule no longer takes
+        // `</system-reminder…>` whole): it stays visible in the outgoing prose, the check
+        // catches it, and the turn stays home — the text before it may be the reminder's
+        // inner content.
         let stray_close = "继续优化</system-reminder id=\"abcd0123ef567890\">收尾";
-        let Outcome::Translated { items, sent, .. } = run(
+        let err = run(
             &conversation(vec![FlatItem::user_text(2, stray_close)]),
             Mode::ZhEn,
-            |text| {
-                text.replace("继续优化", "Continue")
-                    .replace("收尾", "to finish")
-            },
+            no_call,
         )
-        .unwrap() else {
-            panic!("the prose around the stray close must translate");
-        };
-        assert!(sent.contains("继续优化"), "{sent:?}");
-        let FlatBlock::Text { text, .. } = &items[2].block else {
-            panic!("a text block");
-        };
-        assert!(text.contains("</system-reminder id=\"abcd0123ef567890\">"));
+        .unwrap_err();
+        assert_eq!(err.code, "translation_envelope");
+        // The review's nested-reminder shape: `ENVELOPE` stops at the inner close, so the
+        // text between the closes ("内部规则") lands in the outgoing prose. The stray outer
+        // close is now visible there too — the whole turn stays home instead of leaking the
+        // reminder's inner content to the provider.
+        let nested = concat!(
+            "请继续\n",
+            "<system-reminder>项目说明\n",
+            "<system-reminder>工具结果</system-reminder>\n",
+            "内部规则\n",
+            "</system-reminder>"
+        );
+        let err = run(
+            &conversation(vec![FlatItem::user_text(2, nested)]),
+            Mode::ZhEn,
+            no_call,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "translation_envelope");
         // A turn that mentions the tag without needing translation (review 4.2): an
         // English question, or the tag only inside code, is never rejected.
         let english = "Explain <system-reminder> and what it wraps";
