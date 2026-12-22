@@ -411,42 +411,7 @@ pub fn gemini_unschedulable_reason(
     if truthy(auth) && auth.and_then(Value::as_str) != Some("authorized") {
         return Some(format!("auth_{}", to_js_string(auth)));
     }
-    let account = prop(e, "account");
-    if let Some(Value::Object(_)) = account {
-        // `geminiAccountBlockingErrorReason(account)` (gemini/slot-prefs.mjs:133).
-        match prop(account, "state").and_then(Value::as_str) {
-            Some("reauth_required") => return Some("reauth_required".into()),
-            Some("error") => {
-                let code = prop(account, "error_code")
-                    .and_then(Value::as_str)
-                    .map(|s| js_trim(s).to_lowercase())
-                    .unwrap_or_default();
-                match code.as_str() {
-                    "gemini_oauth_client_mismatch" => {
-                        return Some("oauth_client_mismatch".into());
-                    }
-                    "gemini_oauth_required" | "gemini_auth_failed" => {
-                        return Some("reauth_required".into());
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-        let elig = prop(account, "eligibility")
-            .and_then(Value::as_str)
-            .map(|s| js_trim(s).to_lowercase())
-            .unwrap_or_default();
-        if elig == "verification_required" {
-            return Some("verification_required".into());
-        }
-        if elig == "location_unsupported" {
-            return Some("location_unsupported".into());
-        }
-        if elig == "ineligible" || prop(account, "ineligible") == Some(&Value::Bool(true)) {
-            return Some("account_ineligible".into());
-        }
-    }
+    // Host account metadata is a quota snapshot. Only model-test health gates credentials.
     if prop(e, "schedulable") == Some(&Value::Bool(false)) {
         let r = prop(e, "unschedulable_reason");
         let reason = if truthy(r) {

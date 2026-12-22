@@ -45,7 +45,7 @@ pub struct ObserveOutcome {
 pub struct CredentialHealthTracker {
     codex_locks: [Mutex<()>; 32],
     grants: DashMap<NodeKey, CodexGrant>,
-    gemini_generations: DashMap<NodeKey, String>,
+    gemini_generations: DashMap<NodeKey, Option<String>>,
     inherited: dashmap::DashSet<NodeKey>,
     states: DashMap<NodeKey, HealthState>,
     persisted_keys: DashMap<NodeKey, HashSet<PersistedSlotKey>>,
@@ -207,11 +207,19 @@ impl CredentialHealthTracker {
         let mut loaded = 0usize;
         for (node_key, rows) in grouped {
             let _guard = self.lock_codex(&node_key);
-            let generation = self.gemini_generations.get(&node_key).map(|g| g.clone());
+            let generation = self
+                .gemini_generations
+                .get(&node_key)
+                .and_then(|g| g.clone());
+            let host = self.uses_gemini_model_test(&node_key);
             let slots: Vec<_> = rows
                 .into_iter()
                 .filter(|dto| self.accepts(&node_key, &dto.codex_grant))
                 .filter_map(|dto| dto_to_slot(dto, generation.as_deref()))
+                .filter(|slot| {
+                    slot.channel.platform() != Platform::Gemini
+                        || (slot.channel == Channel::GeminiHost) == host
+                })
                 .collect();
             let Some(first) = slots.first() else { continue };
             let state = hydrate_from_persisted(first.channel, &slots, now_ms);
@@ -226,35 +234,60 @@ impl CredentialHealthTracker {
         loaded
     }
 
-    pub fn initialize_gemini(
+    // The presence of the turn binding, including a host without a generation,
+    // identifies which Gemini accounts can be tested through the host.
+    pub(crate) fn bind_gemini(
         &self,
         key: &NodeKey,
-        generation: Option<&str>,
+        binding: Option<&scheduler_proto::GeminiTurnBinding>,
         now_ms: u64,
-    ) -> Verdict {
-        // The host can commit a replacement even if the login RPC timed out.
-        // Bind before publishing the topology, under the same lock as observe/hydrate.
-        if !self.matches_gemini_generation(key, generation) {
-            self.states.remove(key);
-            if let Some(generation) = generation {
-                self.gemini_generations
-                    .insert(key.clone(), generation.to_owned());
-            } else {
-                self.gemini_generations.remove(key);
+    ) -> Option<Verdict> {
+        let Some(binding) = binding else {
+            if self.gemini_generations.remove(key).is_some() {
+                self.states.remove(key);
             }
+            return None;
+        };
+        let generation = binding.credential_generation.clone();
+        if self
+            .gemini_generations
+            .insert(key.clone(), generation.clone())
+            != Some(generation)
+        {
+            self.states.remove(key);
         }
         let state = self
             .states
             .entry(key.clone())
             .or_insert_with(|| HealthState::new(Channel::GeminiHost));
-        verdict(&state, now_ms)
+        Some(verdict(&state, now_ms))
+    }
+
+    pub(crate) fn uses_gemini_model_test(&self, key: &str) -> bool {
+        key.starts_with("gemini_env:") && self.gemini_generations.contains_key(key)
+    }
+
+    fn node_channel(
+        &self,
+        key: &NodeKey,
+        node_type: NodeType,
+        raw: Option<&str>,
+    ) -> Option<Channel> {
+        if node_type == NodeType::GeminiEnv {
+            return Some(if self.uses_gemini_model_test(key) {
+                Channel::GeminiHost
+            } else {
+                Channel::GeminiNative
+            });
+        }
+        Self::parse_channel(raw, node_type)
     }
 
     fn matches_gemini_generation(&self, key: &NodeKey, generation: Option<&str>) -> bool {
         self.gemini_generations
             .get(key)
             .as_ref()
-            .map(|g| g.as_str())
+            .and_then(|g| g.as_deref())
             == generation
     }
 
@@ -370,7 +403,7 @@ impl CredentialHealthTracker {
         legacy_schedulable_after: bool,
         legacy_reason_after: Option<CompactString>,
     ) -> ObserveOutcome {
-        let Some(channel) = Self::channel_for_node_type(node_type) else {
+        let Some(channel) = self.node_channel(node_key, node_type, None) else {
             return ObserveOutcome {
                 verdict: None,
                 breaker_tripped: false,
@@ -586,6 +619,7 @@ impl CredentialHealthTracker {
                 &gemini::Evidence {
                     http,
                     model: None,
+                    eligibility: None,
                     upstream_reason: failure.upstream_reason.as_ref().map(|s| s.to_string()),
                     validation_url: failure.action_url.clone(),
                     appeal_url: failure.action_url.clone(),
@@ -619,7 +653,7 @@ impl CredentialHealthTracker {
         delta_ring: &DirtyDeltaRing,
         now_ms: u64,
     ) -> ObserveOutcome {
-        let Some(channel) = Self::channel_for_node_type(node_type) else {
+        let Some(channel) = self.node_channel(node_key, node_type, None) else {
             return ObserveOutcome {
                 verdict: None,
                 breaker_tripped: false,
@@ -644,7 +678,7 @@ impl CredentialHealthTracker {
         delta_ring: &DirtyDeltaRing,
         now_ms: u64,
     ) -> ObserveOutcome {
-        let Some(channel) = Self::channel_for_node_type(node_type) else {
+        let Some(channel) = self.node_channel(node_key, node_type, None) else {
             return ObserveOutcome {
                 verdict: None,
                 breaker_tripped: false,
@@ -676,7 +710,8 @@ impl CredentialHealthTracker {
                 verdict: None,
             };
         };
-        let Some(channel) = Self::parse_channel(req.channel.as_deref(), node_type) else {
+        let Some(channel) = self.node_channel(&req.node_key, node_type, req.channel.as_deref())
+        else {
             return HealthObserveResponse {
                 ok: false,
                 accepted: 0,
@@ -755,6 +790,7 @@ impl CredentialHealthTracker {
             }
             Platform::Gemini => {
                 let raw = gemini::Evidence {
+                    eligibility: req.eligibility.as_deref().map(str::to_owned),
                     http,
                     model: req
                         .raw_json
@@ -799,7 +835,8 @@ impl CredentialHealthTracker {
                 verdict: None,
             };
         };
-        let Some(channel) = Self::parse_channel(req.channel.as_deref(), node_type) else {
+        let Some(channel) = self.node_channel(&req.node_key, node_type, req.channel.as_deref())
+        else {
             return HealthCredentialReplacedResponse {
                 ok: false,
                 cleared: false,
@@ -814,7 +851,7 @@ impl CredentialHealthTracker {
             .unwrap_or(Source::Refresh);
         let observed_at_ms = req.observed_at_ms.unwrap_or(now_ms).min(now_ms);
         let tr = reset_for_new_credential(channel, source, observed_at_ms, now_ms);
-        let cleared = channel.platform() == Platform::Gemini || !tr.events.is_empty();
+        let cleared = channel == Channel::GeminiHost || !tr.events.is_empty();
         let v = verdict(&tr.state, now_ms);
         self.states.insert(req.node_key.clone(), tr.state);
         self.clear_all_persisted_for_node(node_type, &req.node_key, node_id.as_str(), delta_ring);
@@ -835,7 +872,7 @@ impl CredentialHealthTracker {
         let Some((node_type, node_id)) = Self::infer_node_type_and_id(node_key.as_str()) else {
             return false;
         };
-        let Some(channel) = Self::channel_for_node_type(node_type) else {
+        let Some(channel) = self.node_channel(node_key, node_type, None) else {
             return false;
         };
         let prev = self
@@ -870,7 +907,7 @@ impl CredentialHealthTracker {
         let Some((node_type, node_id)) = Self::infer_node_type_and_id(node_key.as_str()) else {
             return false;
         };
-        let Some(channel) = Self::channel_for_node_type(node_type) else {
+        let Some(channel) = self.node_channel(node_key, node_type, None) else {
             return false;
         };
         let prev = self
@@ -979,7 +1016,7 @@ impl CredentialHealthTracker {
             }
         };
         let mode = cfg.credential_health.mode_for_node_type(node_type);
-        if platform != Platform::Gemini
+        if channel != Channel::GeminiHost
             && mode == CredentialHealthMode::Enforce
             && entered_quarantine
             && breaker_tripped
@@ -1075,7 +1112,7 @@ impl CredentialHealthTracker {
                 self.gemini_generations
                     .get(node_key)
                     .as_ref()
-                    .map(|g| g.as_str()),
+                    .and_then(|g| g.as_deref()),
             ));
         }
 

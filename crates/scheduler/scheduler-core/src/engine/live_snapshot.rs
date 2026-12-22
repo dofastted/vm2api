@@ -149,7 +149,7 @@ impl SchedulerEngine {
                 };
                 let health_mode = snap.raw.credential_health.mode_for_node_type(cfg.node_type);
                 let health_verdict = (health_mode != CredentialHealthMode::Off
-                    || snap.raw.gemini_turn_bindings.contains_key(&cfg.node_key))
+                    || self.health_tracker.uses_gemini_model_test(&cfg.node_key))
                 .then(|| self.health_tracker.verdict_json_for(&cfg.node_key, now))
                 .flatten();
                 if let Some(rt) = self.nodes.get(&cfg.node_key) {
