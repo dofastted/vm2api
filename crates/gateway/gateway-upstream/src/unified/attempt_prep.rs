@@ -916,7 +916,8 @@ impl FailoverRunner {
             .ctx
             .api_key
             .resolve_scheduler_pool_scope(acq.origin_pool_id);
-        let mut allowed_node_keys: Vec<NodeKey> = if acq.panel_diagnostics
+        let mut allowed_node_keys: Vec<NodeKey> = if acq.ctx.api_key.has_resource_scope()
+            || acq.panel_diagnostics
             || pool_binding_mode == PoolBindingMode::StrictPool
             || !allowed_pool_ids.is_empty()
         {
@@ -1069,6 +1070,7 @@ impl FailoverRunner {
             origin_pool_id: acq.origin_pool_id.clone(),
             jev_downgrade_pool_id: acq.jev_downgrade_pool_id.cloned(),
             api_key_scope: ApiKeyScope {
+                resource_routes: Vec::new(),
                 image_model_ids: None,
                 api_key_id: acq.ctx.api_key.id.clone(),
                 pool_binding_mode,
@@ -1125,6 +1127,37 @@ impl FailoverRunner {
                     .min(u64::MAX as u128) as u64,
             ),
         };
+        if acq.ctx.api_key.has_resource_scope() {
+            let snapshot = self.engine().config_snapshot();
+            // A trusted account pool cannot move an existing file or Response to another slot.
+            if let (Some(pin), Some(pool)) = (
+                acq.codex_slot_pin,
+                acq.jev_downgrade_pool_id
+                    .and_then(|id| snapshot.get_pool(id)),
+            ) {
+                req.exclude_nodes.extend(
+                    pool.members
+                        .iter()
+                        .filter(|m| m.node_key != *pin)
+                        .map(|m| m.node_key.clone()),
+                );
+            }
+            let requested = acq
+                .ctx
+                .headers
+                .get("x-vm2api-pool")
+                .and_then(|v| v.to_str().ok());
+            let routes = acq.ctx.api_key.resource_routes(
+                &snapshot.raw,
+                requested,
+                Some(acq.model_family),
+                acq.gemini_transport_override == Some(GeminiTransportOverride::GoogleAiPlanOnly),
+            );
+            (req.origin_pool_id, req.api_key_scope) = acq
+                .ctx
+                .api_key
+                .resource_scheduler_scope(routes, req.api_key_scope);
+        }
         req.continuing_node_keys = resolve_continuing_node_keys_for_family(
             self.engine(),
             acq.has_stable_scheduler_session,

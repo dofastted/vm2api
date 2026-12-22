@@ -51,7 +51,7 @@ fn str_or_null(v: Option<&Value>, max: usize) -> Value {
 pub fn redact(text: &str) -> String {
     static SECRET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r#"(?i)bearer\s+\S+|(?:ya29\.|1//|4/0|AIza|eyJ[\w-]+\.)[^\s"'<>]*|postgres(?:ql)?://[^\s"'<>]+|[a-z][a-z0-9+.-]*://[^\s/"'<>]*@[^\s"'<>]*|(?:code|access[_-]?token|refresh[_-]?token|id[_-]?token|client_secret|password)[\\"']*\s*[:=]\s*.*|(?s:.*(?:%[a-f0-9]{2}|\\u[a-f0-9]{4}).*)"#,
+            r#"(?i)bearer\s+\S+|(?:ya29\.|1//|4/0|AIza|eyJ[\w-]+\.)[^\s"'<>]*|postgres(?:ql)?://[^\s"'<>]+|[a-z][a-z0-9+.-]*://[^\s/"'<>]*@[^\s"'<>]*|(?:code|access[_-]?token|refresh[_-]?token|id[_-]?token|client_secret|password|cookie)[\\"']*\s*[:=]\s*.*|(?s:.*(?:%[a-f0-9]{2}|\\u[a-f0-9]{4}).*)"#,
         )
         .expect("secret regex")
     });
@@ -128,8 +128,14 @@ pub fn sanitized(raw: Option<&Value>) -> Option<Value> {
                         m.insert(k.into(), text_or_null(s.get(k), 254));
                     }
                 }
-                if let Some(b) = s.get("seat_bound").and_then(Value::as_bool) {
-                    m.insert("seat_bound".into(), Value::Bool(b));
+                for key in ["seat_bound", "seat_reused"] {
+                    if let Some(b) = s.get(key).and_then(Value::as_bool) {
+                        m.insert(key.into(), Value::Bool(b));
+                    }
+                }
+                if let Some(checks) = s.get("checks").and_then(Value::as_array) {
+                    let checks = checks.iter().take(32).filter_map(init_check).collect();
+                    m.insert("checks".into(), Value::Array(checks));
                 }
             }
             "probe_models" => {
@@ -207,6 +213,43 @@ pub fn sanitized(raw: Option<&Value>) -> Option<Value> {
     );
     m.insert("steps".into(), Value::Object(steps));
     Some(Value::Object(m))
+}
+
+fn init_check(raw: &Value) -> Option<Value> {
+    let step = match raw.get("step")?.as_str()? {
+        step @ ("loadCodeAssist" | "onboardUser" | "poll" | "reloadCodeAssist") => step,
+        _ => return None,
+    };
+    let mut check = Map::new();
+    check.insert("step".into(), Value::from(step));
+    for key in ["http_status", "rpc_code"] {
+        if let Some(code) = raw.get(key).and_then(Value::as_u64) {
+            check.insert(key.into(), Value::from(code));
+        }
+    }
+    for key in ["has_project", "has_tier"] {
+        if let Some(b) = raw.get(key).and_then(Value::as_bool) {
+            check.insert(key.into(), Value::Bool(b));
+        }
+    }
+    if let Some(reasons) = raw.get("reasons").and_then(Value::as_array) {
+        let reasons = reasons
+            .iter()
+            .take(16)
+            .map(|v| safe_reason(Some(v)))
+            .filter(|v| !v.is_null())
+            .collect();
+        check.insert("reasons".into(), Value::Array(reasons));
+    }
+    if let Some(ts) = raw.get("checked_at").and_then(Value::as_str)
+        && ts.len() <= 40
+        && ts
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b"-T:.+Z".contains(&b))
+    {
+        check.insert("checked_at".into(), Value::from(ts));
+    }
+    Some(Value::Object(check))
 }
 
 fn safe_reason(v: Option<&Value>) -> Value {
@@ -302,11 +345,14 @@ impl GeminiPanel {
         if !crag {
             return None;
         }
+        let reused = env["crag_license"]["valid"] == true;
         if let Some(sub) = &self.deps.subscription
-            && (env.get("crag_license").and_then(|l| l.get("valid")) == Some(&Value::Bool(true))
-                || sub.ensure_environment_seat(id, env).await)
+            && (reused || sub.ensure_environment_seat(id, env).await)
         {
-            return Some(obj([("bound", Value::Bool(true))]));
+            return Some(obj([
+                ("bound", Value::Bool(true)),
+                ("reused", Value::Bool(reused)),
+            ]));
         }
         Some(obj([
             ("bound", Value::Bool(false)),
@@ -321,15 +367,16 @@ impl GeminiPanel {
         ]))
     }
 
-    /// Runs the remaining steps in order. Returns the final host answer
+    /// Runs one step or all remaining steps in order. Returns the final host answer
     /// (`{ onboarding, environment }`) or the error that stopped the run.
-    async fn drive_onboarding(&self, id: &str) -> Result<Value, PanelError> {
+    async fn drive_onboarding(&self, id: &str, single_step: bool) -> Result<Value, PanelError> {
         let mut last = self
             .deps
             .host
             .call("onboarding-get", id_payload(id))
             .await?;
-        for _ in 0..RUNNABLE.len() {
+        let limit = if single_step { 1 } else { RUNNABLE.len() };
+        for _ in 0..limit {
             let ob = last.get("onboarding").cloned().unwrap_or(Value::Null);
             let status = ob.get("status").and_then(Value::as_str);
             let Some(step) = ob
@@ -376,6 +423,19 @@ impl GeminiPanel {
                 .host
                 .call("onboarding-step", Value::Object(payload))
                 .await?;
+            // A committed init can identify the slot even when eligibility was denied.
+            // Only release_onboarded may mark the credential loaded and healthy.
+            if step == "init"
+                && let Some(env) = last.get("environment")
+                && env["id"] == id
+                && env["account"]["email"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            {
+                self.deps
+                    .slot_sync
+                    .sync_slot_and_lifecycle(env, &obj([("loaded", Value::Bool(false))]));
+            }
             let after = last.get("onboarding").cloned().unwrap_or(Value::Null);
             match after.get("status").and_then(Value::as_str) {
                 Some("completed") => {
@@ -437,11 +497,11 @@ impl GeminiPanel {
     }
 
     /// Starts the driver in the background unless one already runs for `id`.
-    fn spawn_onboarding(self: &Arc<Self>, claim: Claim) {
+    fn spawn_onboarding(self: &Arc<Self>, claim: Claim, single_step: bool) {
         let me = Arc::clone(self);
         tokio::spawn(async move {
             let id = claim.id.clone();
-            if let Err(e) = me.drive_onboarding(&id).await {
+            if let Err(e) = me.drive_onboarding(&id, single_step).await {
                 tracing::warn!(env = %id, code = %redact(e.code()), "[gemini] onboarding stopped");
             }
             me.invalidate_inventory_cache(Some(&id));
@@ -906,13 +966,18 @@ impl GeminiPanel {
         Ok(ok(Value::Object(m)))
     }
 
-    /// `POST /environments/:id/onboarding/retry` `{ from_failed? }`.
+    /// `POST /environments/:id/onboarding/retry` `{ from_failed?, single_step? }`.
     pub(crate) async fn onboarding_retry(
         self: &Arc<Self>,
         req: &PanelRequest,
         id: &str,
     ) -> Result<PanelAnswer, PanelError> {
         let body = req.read_body(1024)?;
+        let single_step = match body.get("single_step") {
+            None => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Ok(fail(400, "invalid_request", "single_step 必须为布尔值")),
+        };
         let from_failed = match body.get("from_failed") {
             None | Some(Value::Null) => true,
             Some(Value::Bool(b)) => *b,
@@ -943,7 +1008,7 @@ impl GeminiPanel {
             false
         } else {
             self.sync_gate(id).await;
-            self.spawn_onboarding(claim);
+            self.spawn_onboarding(claim, single_step);
             true
         };
         let env = reset.get("environment").cloned().unwrap_or(Value::Null);
@@ -982,7 +1047,7 @@ impl crate::terminal::LoginComplete for PanelLoginComplete {
         let panel = self.0.upgrade()?;
         panel.resolved_action_urls.lock().remove(id);
         if let Some(claim) = panel.onboarding.claim(id) {
-            panel.spawn_onboarding(claim);
+            panel.spawn_onboarding(claim, false);
         }
         let env = match committed {
             Some(e) => e,

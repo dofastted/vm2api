@@ -1876,7 +1876,9 @@ pub async fn handle_codex_files_upload(
     inflight: InflightGuard,
 ) -> Response {
     let req_id = resolve_request_id(req.headers());
-    let resp = handle_codex_files_upload_inner(state, req_id.clone(), req, inflight).await;
+    // Box the Codex operations inside their wrappers so the shared router only polls small futures.
+    let upload = handle_codex_files_upload_inner(state, req_id.clone(), req, inflight);
+    let resp = Box::pin(upload).await;
     stamp_dataplane_response(resp, Some(WireProtocol::OpenAiResponses), req_id.as_str()).await
 }
 
@@ -2303,7 +2305,8 @@ pub async fn handle_codex_realtime_create(
     inflight: InflightGuard,
 ) -> Response {
     let req_id = resolve_request_id(req.headers());
-    let resp = handle_codex_realtime_create_inner(state, req_id.clone(), req, inflight).await;
+    let create = handle_codex_realtime_create_inner(state, req_id.clone(), req, inflight);
+    let resp = Box::pin(create).await;
     stamp_dataplane_response(resp, Some(WireProtocol::OpenAiResponses), req_id.as_str()).await
 }
 
@@ -2972,8 +2975,8 @@ pub async fn handle_codex_realtime_hangup(
     inflight: InflightGuard,
 ) -> Response {
     let req_id = resolve_request_id(req.headers());
-    let resp =
-        handle_codex_realtime_hangup_inner(state, call_id, req_id.clone(), req, inflight).await;
+    let hangup = handle_codex_realtime_hangup_inner(state, call_id, req_id.clone(), req, inflight);
+    let resp = Box::pin(hangup).await;
     stamp_dataplane_response(resp, Some(WireProtocol::OpenAiResponses), req_id.as_str()).await
 }
 

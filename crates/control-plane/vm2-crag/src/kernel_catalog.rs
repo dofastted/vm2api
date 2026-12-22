@@ -27,9 +27,18 @@ pub struct PinnedRelease {
 /// `CRAG_PINNED_RELEASES` (admin/kernel-catalog.mjs:72-446), generated from the Node array.
 pub const CRAG_PINNED_RELEASES: &[PinnedRelease] = &[
     PinnedRelease {
+        tag: "payload-2026.12.22-crag-6.0.43",
+        label: Some(
+            "6.0.43（推荐）模拟 macOS 时保留客户端工作目录和 memory 目录（需网关 v2.0.243 或更高，绑定 CC 2.1.354）",
+        ),
+        size: 174866490,
+        manifest_sha256: "c4f58f7d31d3a4b41675022f402e8faea1b2dbe240176502cc7817b5a2fd3a0d",
+        sha256: "f661834307f91a7548ee21fbcbcd5ecd369790c9e4b4aa06aacdf473774ee92a",
+    },
+    PinnedRelease {
         tag: "payload-2026.12.22-crag-6.0.42",
         label: Some(
-            "6.0.42（推荐）对齐官方 Claude Code 2.1.354 线协议并新增 Opus 5.6 / Sonnet 5.6 模型支持（密钥零轮换）",
+            "6.0.42 对齐官方 Claude Code 2.1.354 线协议并新增 Opus 5.6 / Sonnet 5.6 模型支持（密钥零轮换）",
         ),
         size: 174818367,
         manifest_sha256: "84235e4314f0ff6b852a5c2208c0cd2fd06f4538d3b6a66866fdfbe24de2b78f",

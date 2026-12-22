@@ -19,13 +19,7 @@ import {
   credTypeOf,
   supportsOfficialCc,
 } from '@/lib/cred-type'
-import {
-  concInfo,
-  fableCap,
-  rpmInfo,
-  vmCost,
-  weeklySplitInfo,
-} from '@/lib/fable-status'
+import { concInfo, rpmInfo, vmCost, weeklySplitInfo } from '@/lib/fable-status'
 import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { isCodexVm, slotCodeOf, slotDisplayTitle } from '@/lib/vm-kind'
 import {
@@ -431,7 +425,7 @@ export function VmDetailBody({
   const split = weeklySplitInfo(
     (acc.weekly_split ? acc : vm) as Record<string, unknown>
   )
-  const conc = concInfo(vm, undefined, fableCap(undefined))
+  const conc = concInfo(vm)
   const rpm = rpmInfo(vm, acc)
   const todayReadCache = Number(
     acc.today_cache_read_tokens ?? vm.today_cache_read_tokens ?? 0

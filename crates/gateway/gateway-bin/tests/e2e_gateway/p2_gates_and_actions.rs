@@ -720,6 +720,7 @@ pub(crate) async fn p2_public_models_usage_self_quota_and_me_usage_e2e() {
     wired.stop_background_jobs();
 
     let raw_all = "sk-p2-ro-all";
+    let raw_scoped = "sk-p2-ro-scoped";
     let raw_oai = "sk-p2-ro-oai";
     let raw_exp = "sk-p2-ro-exp";
     let raw_dis = "sk-p2-ro-dis";
@@ -727,11 +728,22 @@ pub(crate) async fn p2_public_models_usage_self_quota_and_me_usage_e2e() {
 
     let secret = resolve_api_key_hash_secret(None);
     let h_oai = hmac_sha256_hex(secret.as_bytes(), raw_oai.as_bytes());
+    let scoped_digest = hmac_sha256_hex(secret.as_bytes(), raw_scoped.as_bytes());
     let h_exp = hmac_sha256_hex(secret.as_bytes(), raw_exp.as_bytes());
     let h_dis = hmac_sha256_hex(secret.as_bytes(), raw_dis.as_bytes());
 
     {
         let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute(concat!(
+                "CREATE TABLE IF NOT EXISTS scheduler_pool_members (pool_id TEXT, node_type TEXT, enabled INTEGER);",
+                include_str!("../../../../../migrations/042_api_keys_image_policy.sql"),
+                include_str!("../../../../../migrations/061_key_resource_scope.sql")
+            ))
+            .await
+            .unwrap();
+        client.execute("INSERT INTO api_keys(id,key,key_hash,access_mode,platforms,pool_binding_mode)
+            VALUES('scoped','hmac:' || $1, 'scope:' || $1, 'scoped', '[\"anthropic\"]','strict_pool')", &[&scoped_digest]).await.unwrap();
         client
             .batch_execute(
                 "CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, vm_id TEXT, extra TEXT, deleted_at TEXT);
@@ -965,6 +977,37 @@ pub(crate) async fn p2_public_models_usage_self_quota_and_me_usage_e2e() {
     assert_eq!(st_uok, StatusCode::OK);
     assert_eq!(v_uok["platform"], "anthropic");
     assert_eq!(v_uok["five_hour"]["utilization"], 25.0);
+
+    for path in ["/v1/models", "/v1/usage?platform=claude"] {
+        let request = || Request::get(path).header("x-api-key", raw_scoped);
+        let (status, _, body) = resp_json_and_status(
+            app.clone()
+                .oneshot(request().body(Body::empty()).unwrap())
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if path == "/v1/models" {
+            let models = body["data"].as_array().unwrap();
+            assert!(!models.is_empty());
+            assert!(models.iter().all(|model| model["id"] == "auto"
+                || model["id"].as_str().unwrap().starts_with("claude-")));
+        } else {
+            assert_eq!(body["platform"], "anthropic");
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                request()
+                    .header("x-vm2api-pool", "__virtual_claude__")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
 
     // 3) `GET /v1/me/quota` & `GET /v1/me/usage` (master -> 400; disabled -> 401; expired -> 200 blocked_by; pagination & tz)
     let (st_master, _, v_master) = resp_json_and_status(

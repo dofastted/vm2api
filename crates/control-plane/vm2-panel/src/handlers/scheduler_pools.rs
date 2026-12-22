@@ -108,6 +108,8 @@ fn first_truthy(meta: &RequestMeta, body: &Value, name: &str) -> Option<String> 
 fn summary_json(s: &BoundKeySummary) -> Value {
     json!({
         "api_key_id": s.api_key_id,
+        "access_mode": s.access_mode,
+        "platforms": s.platforms,
         "pool_id": s.pool_id,
         "name": s.name,
         "key_prefix": s.key_prefix,
@@ -147,6 +149,7 @@ async fn pool_exists(deps: &P7Deps, id: &str) -> Result<bool, StoreError> {
 
 /// The key row fields the binding routes read (`apiKeyStore.getById`).
 struct KeyFacts {
+    resource_scope: bool,
     group_type: Option<String>,
     default_pool_id: Option<String>,
     pool_binding_mode: Option<String>,
@@ -156,11 +159,12 @@ async fn key_facts(deps: &P7Deps, id: &str) -> Result<Option<KeyFacts>, StoreErr
     let c = deps.store.db().hot().await?;
     let row = c
         .query_opt(
-            "SELECT group_type, default_pool_id, pool_binding_mode FROM api_keys WHERE id = $1 AND deleted_at IS NULL",
+            "SELECT group_type, default_pool_id, pool_binding_mode, to_jsonb(k)->>'access_mode' IS NOT NULL FROM api_keys k WHERE id = $1 AND deleted_at IS NULL",
             &[&id],
         )
         .await?;
     Ok(row.map(|r| KeyFacts {
+        resource_scope: r.get(3),
         group_type: r.get(0),
         default_pool_id: r.get(1),
         pool_binding_mode: r.get(2),
@@ -314,6 +318,10 @@ async fn keys_bind(
     let Some(key) = db!(key_facts(&deps, &api_key_id).await) else {
         return key_not_found();
     };
+    if key.resource_scope {
+        let priority = body.get("is_default") == Some(&Value::Bool(true));
+        return change_resource_binding(&deps, &api_key_id, &id, true, priority).await;
+    }
     let existing = db!(repo.list_bindings_by_key(&api_key_id).await);
     let mut next_allowed: Vec<String> = Vec::new();
     for p in existing
@@ -400,6 +408,9 @@ async fn keys_unbind(
     let Some(key) = db!(key_facts(&deps, &api_key_id).await) else {
         return key_not_found();
     };
+    if key.resource_scope {
+        return change_resource_binding(&deps, &api_key_id, &id, false, false).await;
+    }
     let remaining: Vec<String> = db!(repo.list_bindings_by_key(&api_key_id).await)
         .into_iter()
         .map(|b| b.pool_id)
@@ -448,6 +459,31 @@ async fn keys_unbind(
         StatusCode::OK,
         &ok(
             json!({ "pool_id": id, "api_key_id": api_key_id, "bindings": bindings.iter().map(binding_json).collect::<Vec<_>>() }),
+        ),
+    )
+}
+
+async fn change_resource_binding(
+    deps: &P7Deps,
+    key: &str,
+    pool: &str,
+    bind: bool,
+    priority: bool,
+) -> Response {
+    let bindings = match deps
+        .store
+        .scheduler_pools()
+        .change_resource_binding(key, pool, bind, priority)
+        .await
+    {
+        Ok(change) => change.publish(deps.store.cache().as_ref()),
+        Err(error) => return pool_failure(&error, "binding_failed"),
+    };
+    deps.scheduler.config_changed("panel_pool_key_scope");
+    json(
+        StatusCode::OK,
+        &ok(
+            json!({"pool_id":pool,"api_key_id":key,"bindings":bindings.iter().map(binding_json).collect::<Vec<_>>()}),
         ),
     )
 }
