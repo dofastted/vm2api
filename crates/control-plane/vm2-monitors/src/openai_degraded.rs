@@ -27,6 +27,7 @@ use base64::Engine as _;
 use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 use vm2_slotjobs::world::BoxFut;
 use vm2_store::repos::plugins::{PluginRecord, PluginRunRecord, PluginSlotStateRecord};
 
@@ -448,6 +449,8 @@ struct ProbeRound {
     outcome: ProbeOutcome,
     source: &'static str,
 }
+
+type CompletedProbe = (usize, Result<ProbeRound, String>);
 
 impl ProbeRound {
     fn can_apply_to(&self, current: Option<&PluginSlotStateRecord>) -> bool {
@@ -1370,6 +1373,37 @@ impl OpenAiDegradedMonitor {
                 .collect(),
         };
 
+        let concurrency = cfg.concurrency.max(1);
+        let (tx, rx) = mpsc::channel(concurrency);
+        // Writeback borrows from the same pool as probe reads. Keep polling every in-flight
+        // read even when a completed probe is waiting for space in the result channel.
+        let probes = async {
+            stream::iter(0..targets.len())
+                .for_each_concurrent(concurrency, |index| {
+                    let probe = self.probe_round(&targets[index], &cfg);
+                    let sender = &tx;
+                    async move {
+                        // The receiver lives until all probes finish or the entire run is dropped.
+                        let _ = sender.send((index, probe.await)).await;
+                    }
+                })
+                .await;
+            drop(tx); // Let the writer finish draining, including when there were no targets.
+        };
+        let writer = self.finish_run(trigger_kind, single_vm_id, enabled, &cfg, &targets, rx);
+        let (result, ()) = tokio::join!(writer, probes);
+        result
+    }
+
+    async fn finish_run(
+        &self,
+        trigger_kind: &str,
+        single_vm_id: Option<&str>,
+        enabled: bool,
+        cfg: &OpenAiDegradedConfig,
+        targets: &[OpenAiSlotInfo],
+        mut rounds: mpsc::Receiver<CompletedProbe>,
+    ) -> Result<OpenAiDegradedRunResult, PluginRunError> {
         let started_at = self.now_iso();
         let mut proxies = self.world.list_healthy_proxies().await;
         let mut normal_count: i32 = 0;
@@ -1378,19 +1412,13 @@ impl OpenAiDegradedMonitor {
         let mut switched: Vec<Value> = Vec::new();
         // Commit in completion order, but preserve the target order of the API response.
         let mut slot_results = vec![Value::Null; targets.len()];
-        let mut rounds = stream::iter(0..targets.len())
-            .map(|index| {
-                let probe = self.probe_round(&targets[index], &cfg);
-                async move { (index, probe.await) }
-            })
-            .buffer_unordered(cfg.concurrency.max(1));
-        while let Some((index, round)) = rounds.next().await {
+        while let Some((index, round)) = rounds.recv().await {
             let slot = &targets[index];
             let state_guard = self.state_lock.lock().await;
             let config_current = self
                 .load_effective_record()
                 .await
-                .is_ok_and(|(_, latest, _)| latest == cfg);
+                .is_ok_and(|(_, latest, _)| latest == *cfg);
             let current = self.world.get_slot_state(&slot.id).await;
             let (round, current) = match (round, current) {
                 (Ok(round), Ok(current))
@@ -1913,6 +1941,10 @@ mod tests {
         seen_sessions: Vec<(String, String)>,
         questions: Vec<(String, String, String, u64)>,
         pause_question: Option<Arc<tokio::sync::Notify>>,
+        pending_read: Option<(
+            tokio::sync::OwnedSemaphorePermit,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
         level_calls: Vec<(String, Option<u8>)>,
         switch_calls: Vec<(String, Option<String>, String)>,
         quota_refresh_calls: Vec<String>,
@@ -2061,8 +2093,14 @@ mod tests {
         fn load_slot_states(
             &self,
         ) -> BoxFut<'_, Result<HashMap<String, PluginSlotStateRecord>, String>> {
-            let m = self.st.lock().slot_states.clone();
-            Box::pin(async move { Ok(m) })
+            let pending = self.st.lock().pending_read.take();
+            Box::pin(async move {
+                if let Some((connection, ready)) = pending {
+                    ready.await.unwrap();
+                    drop(connection);
+                }
+                Ok(self.st.lock().slot_states.clone())
+            })
         }
 
         fn save_slot_state<'a>(
@@ -2783,6 +2821,47 @@ mod tests {
             assert!(st.restrict_calls.is_empty() && st.switch_calls.is_empty());
             assert_eq!(st.seen_sessions.len(), 2);
             st.seen_sessions.clear();
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_writeback_keeps_polling_reads_that_hold_pool_connections() {
+        let pool = Arc::new(tokio::sync::Semaphore::new(1));
+        let (finish_read, ready) = tokio::sync::oneshot::channel();
+        let world = FakeWorld::new(FakeWorldState {
+            plugin: Some(PluginRecord {
+                config: json!({"concurrency":2}),
+                ..Default::default()
+            }),
+            slots: (0..6)
+                .map(|n| slot(&format!("vm-{n}"), "running"))
+                .collect(),
+            pending_read: Some((pool.clone().acquire_owned().await.unwrap(), ready)),
+            ..Default::default()
+        });
+        let mon = OpenAiDegradedMonitor::new(world.clone(), Arc::new(|| 1_700_000_000_000));
+        let block_writer = mon.state_lock.lock().await;
+        let run = mon.run_now(None);
+        tokio::pin!(run);
+        tokio::select! {
+            biased;
+            _ = &mut run => panic!("writeback must still be waiting"),
+            _ = tokio::task::yield_now() => {}
+        }
+        // The first probe holds a connection. Others can fill the two-entry result channel.
+        assert!(probed_ids(&world).contains(&"vm-1".to_owned()));
+        finish_read.send(()).unwrap();
+        tokio::select! {
+            _ = &mut run => panic!("writeback must still be waiting"),
+            permit = tokio::time::timeout(Duration::from_secs(1), pool.acquire()) => {
+                drop(permit.expect("pending probe must release its connection").unwrap());
+            }
+        }
+        drop(block_writer);
+        let result = run.await.unwrap();
+        assert_eq!(result.run.normal_count, 6);
+        for (index, result) in result.results.iter().enumerate() {
+            assert_eq!(result["vm_id"], format!("vm-{index}"));
         }
     }
 

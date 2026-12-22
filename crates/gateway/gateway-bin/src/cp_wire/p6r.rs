@@ -3075,7 +3075,10 @@ impl SlotSchedRuntime for P6Runtime {
                 .get_slot_state(vm2_monitors::openai_degraded::PLUGIN_ID, &vm_id)
                 .await
             {
-                if st_rec.restricted || st_rec.consecutive_degraded > 0 {
+                if st_rec.restricted
+                    || st_rec.consecutive_degraded > 0
+                    || st_rec.status == "degraded"
+                {
                     vm2_monitors::openai_degraded::apply_manual_recovery(
                         &mut st_rec,
                         self.store.now_iso(),
