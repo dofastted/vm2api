@@ -2509,6 +2509,7 @@ pub(super) fn http_200_sse_gemini_business_verification_does_not_lock_node() {
         config_version: Some(1),
         config_snapshot: scheduler_proto::ConfigSnapshot {
             config_version: 1,
+            gemini_turn_bindings: [("gemini_env:g_sse".into(), Default::default())].into(),
             nodes: vec![g1],
             pools: vec![],
             ..Default::default()
@@ -2516,6 +2517,14 @@ pub(super) fn http_200_sse_gemini_business_verification_does_not_lock_node() {
         ..Default::default()
     });
     eng.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
+
+    eng.observe_health(scheduler_proto::HealthObserveRequest {
+        node_key: "gemini_env:g_sse".into(),
+        source: "model_test".into(),
+        http_status: Some(200),
+        raw_json: Some(serde_json::json!({"model":"gemini-2.5-pro"})),
+        ..Default::default()
+    });
 
     for (body, _) in [
         (

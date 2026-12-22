@@ -52,6 +52,7 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
         config_version: Some(1),
         config_snapshot: scheduler_proto::ConfigSnapshot {
             config_version: 1,
+            gemini_turn_bindings: [("gemini_env:gemini-1".into(), Default::default())].into(),
             nodes: vec![
                 make_test_node(
                     "claude_vm:vm-a-01",

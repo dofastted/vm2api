@@ -28,6 +28,10 @@ fn user_action_unschedulable_reason(action: credential_health::UserAction) -> &'
 }
 
 impl SchedulerEngine {
+    pub fn uses_gemini_model_test(&self, node_key: &str) -> bool {
+        self.health_tracker.uses_gemini_model_test(node_key)
+    }
+
     pub fn credential_health_mode_for(&self, node_key: &str) -> CredentialHealthMode {
         let snap = self.config.load();
         snap.get_node(node_key)
@@ -42,6 +46,7 @@ impl SchedulerEngine {
             let mut st = rt.inner.lock();
             st.schedulable = false;
             st.dataplane_locked_unschedulable = true;
+            st.credential_lock_generation = st.credential_lock_generation.wrapping_add(1);
             st.unschedulable_reason = Some(CompactString::const_new(reason));
             st.sync_fast(&rt.fast);
         }
