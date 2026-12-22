@@ -531,14 +531,13 @@ impl Background {
                 .as_array()
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            // Before the first 200, an untested group can establish admission
-            // without probing a held group ahead of its reset.
-            let requested = if initial_limit && !due {
-                self.panel.test_model(env, None, |model| {
-                    self.scheduler()
-                        .quota_group(model)
-                        .is_some_and(|group| !groups.iter().any(|g| g["scope"]["id"] == group))
-                })
+            let missing = due && health["last_test"]["http_status"] == 404;
+            let requested = if missing || (initial_limit && !due) {
+                let after = health["last_test"]["model"].as_str().filter(|_| missing);
+                let Some(model) = self.panel.next_probe_model(env, after, groups, now) else {
+                    continue;
+                };
+                Some(model)
             } else if initial_limit {
                 None
             } else {
@@ -568,7 +567,7 @@ impl Background {
                         (at <= now
                             && self
                                 .panel
-                                .test_model(env, None, |model| {
+                                .test_model(env, None, None, |model| {
                                     self.scheduler().quota_group(model).as_deref() == Some(scope)
                                 })
                                 .is_some())
