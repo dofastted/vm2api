@@ -148,17 +148,18 @@ impl SchedulerEngine {
         let resp = self
             .health_tracker
             .observe_request(&req, &snap.raw, &self.delta_ring, now);
-        if (resp.mode == CredentialHealthMode::Enforce
-            || self.health_tracker.uses_gemini_model_test(&req.node_key))
-            && resp.accepted > 0
+        let host = self.uses_gemini_model_test(&req.node_key);
+        // `accepted` counts state transitions. A repeated 200 in the same
+        // millisecond is still a completed test of this credential generation.
+        if host
+            && resp.ok
+            && req.source == "model_test"
+            && let Some(rt) = self.nodes.get(&req.node_key)
         {
+            rt.inner.lock().gemini_recheck = None;
+        }
+        if (resp.mode == CredentialHealthMode::Enforce || host) && resp.accepted > 0 {
             if let Some(v) = self.health_tracker.verdict_for(req.node_key.as_str(), now) {
-                if v.gemini.is_some()
-                    && req.source == "model_test"
-                    && let Some(rt) = self.nodes.get(&req.node_key)
-                {
-                    rt.inner.lock().gemini_recheck = None;
-                }
                 if v.gemini.is_some() || !resp.breaker_tripped {
                     self.apply_health_verdict_to_node(req.node_key.as_str(), &v);
                 }
