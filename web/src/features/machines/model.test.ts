@@ -75,6 +75,7 @@ it('启动命令按引号拆开，大小按宿主机总量挡住', () => {
 it('SSH 有响应之前不给登录命令，也不说可以登录', () => {
   const now = Date.parse('2026-01-01T00:10:00Z')
   const vm = {
+    machine_id: 'abcdef012345',
     kind: 'kvm',
     os: 'debian-12',
     state: 'running',
@@ -86,7 +87,11 @@ it('SSH 有响应之前不给登录命令，也不说可以登录', () => {
     machineTone(m, usage(ssh), now).text,
     sshCommand(m, usage(ssh), '192.0.2.1'),
   ]
-  expect(seen(true)).toEqual(['可登录', 'ssh -p 12200 debian@192.0.2.1'])
+  // 端口会被后来的机器重用，主机密钥按机器记，不按端口记。
+  expect(seen(true)).toEqual([
+    '可登录',
+    'ssh -p 12200 debian@192.0.2.1 -o HostKeyAlias=abcdef012345',
+  ])
   expect(seen(false)).toEqual(['启动中', null])
   expect(seen(null)).toEqual(['运行中', null])
   const old = { ...vm, started_at: '2026-01-01T00:00:00Z' }
