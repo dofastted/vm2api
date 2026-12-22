@@ -933,7 +933,14 @@ impl GeminiHostCache {
     }
 
     fn cached_view(&mut self) -> Option<Arc<GeminiHostListView>> {
-        self.inventory.resolve(None, tokio::time::Instant::now())
+        let view = self.inventory.resolve(None, tokio::time::Instant::now());
+        if view.is_none() && self.next_retry_at_ms > 0 {
+            // Expiry can happen on a skipped probe. Keep an earlier deadline intact.
+            self.next_retry_at_ms = self
+                .next_retry_at_ms
+                .min(current_epoch_ms().saturating_add(GEMINI_HOST_LIST_RETRY_MIN_MS));
+        }
+        view
     }
 
     fn pending_retry(&self) -> Option<(u64, u64)> {
@@ -968,7 +975,10 @@ impl GeminiHostCache {
             GeminiHostListFetch::TransientError(stage) => {
                 self.last_loaded_at = None;
                 self.consecutive_errors = self.consecutive_errors.saturating_add(1);
-                let delay = if self.backoff_ms == 0 {
+                let view = self.inventory.resolve(None, now_instant);
+                let delay = if self.backoff_ms == 0
+                    || view.as_ref().is_none_or(|v| v.environments.is_empty())
+                {
                     GEMINI_HOST_LIST_RETRY_MIN_MS
                 } else {
                     (self.backoff_ms.saturating_mul(2)).min(GEMINI_HOST_LIST_RETRY_MAX_MS)
@@ -976,11 +986,7 @@ impl GeminiHostCache {
                 self.backoff_ms = delay;
                 let retry_at = now_ms.saturating_add(delay);
                 self.next_retry_at_ms = retry_at;
-                (
-                    self.inventory.resolve(None, now_instant),
-                    Some(stage),
-                    Some((retry_at, delay)),
-                )
+                (view, Some(stage), Some((retry_at, delay)))
             }
         }
     }
@@ -5787,6 +5793,41 @@ mod tests {
             parse_gemini_host_list_timeout_ms(Some(" 7500 ")),
             Duration::from_millis(7500)
         );
+    }
+
+    #[test]
+    fn gemini_backoff_only_shortens_after_inventory_disappears() {
+        let mut cache = GeminiHostCache::default();
+        let now = tokio::time::Instant::now();
+        let list = GeminiHostListView {
+            environments: vec![make_test_gemini_env("one")],
+            payload_mode_subscription: false,
+            oauth_runtime_issue: false,
+        };
+        cache.apply_fetch(GeminiHostListFetch::Loaded(list), 0, now);
+        let failed = || GeminiHostListFetch::TransientError("timeout");
+        for delay in [5_000, 10_000, 20_000, 40_000, 60_000] {
+            let (view, _, retry) =
+                cache.apply_fetch(failed(), 59_000, now + Duration::from_secs(59));
+            assert!(view.is_some());
+            assert_eq!(retry, Some((59_000 + delay, delay)));
+        }
+
+        // An ordinary wake can expire the list in the middle of a long backoff.
+        cache.inventory.last.as_mut().unwrap().0 = now - GEMINI_HOST_LIST_MAX_AGE;
+        let start = current_epoch_ms();
+        cache.next_retry_at_ms = start + 20_000;
+        assert!(cache.cached_view().is_none());
+        assert!((start + 5_000..=current_epoch_ms() + 5_000).contains(&cache.next_retry_at_ms));
+        cache.next_retry_at_ms = start + 1_000;
+        assert!(cache.cached_view().is_none());
+        assert_eq!(cache.next_retry_at_ms, start + 1_000);
+        for at in [65_000, 70_000] {
+            assert_eq!(
+                cache.apply_fetch(failed(), at, now).2,
+                Some((at + 5_000, 5_000))
+            );
+        }
     }
 
     #[test]
