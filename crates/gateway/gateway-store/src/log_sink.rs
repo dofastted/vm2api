@@ -2804,35 +2804,31 @@ impl GatewayLogSink {
     /// Write out the queued usage/attempt/debug rows and pending Redis live removals within
     /// `timeout`, without closing the sink.
     async fn flush_queued(&self, timeout: Duration) -> DrainStats {
-        let mut stats = DrainStats::default();
         let deadline = tokio::time::Instant::now() + timeout;
+        let before = self.stats();
+        let mut timed_out = false;
 
         let mut consecutive_failures: u32 = 0;
         loop {
-            let remaining = self.queues.lock().total_len();
-            if remaining == 0 {
+            // An empty queue is conclusive only under flush_lock: the previous writer may
+            // still be committing, or may put its whole batch back before releasing it.
+            if tokio::time::Instant::now() >= deadline {
+                timed_out = match self.flush_lock.try_lock() {
+                    Ok(_guard) => self.queues.lock().total_len() != 0,
+                    Err(_) => true,
+                };
                 break;
             }
 
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if left.is_zero() {
-                stats.timed_out = true;
-                break;
-            }
-
-            match tokio::time::timeout(left, self.flush_one_batch()).await {
-                Ok((u, a, d, e)) => {
-                    stats.usage_flushed += u;
-                    stats.attempts_flushed += a;
-                    stats.debug_flushed += d;
-                    stats.errors += e;
-                    if u + a + d > 0 {
+            match tokio::time::timeout_at(deadline, self.flush_one_batch_inner()).await {
+                Ok((u, a, d, merges, e, _)) => {
+                    if u + a + d + merges > 0 {
                         consecutive_failures = 0;
                     } else if e > 0 {
                         consecutive_failures = consecutive_failures.saturating_add(1);
                         let after = deadline.saturating_duration_since(tokio::time::Instant::now());
                         if after.is_zero() {
-                            stats.timed_out = true;
+                            timed_out = true;
                             break;
                         }
                         let backoff = Duration::from_millis(
@@ -2845,11 +2841,24 @@ impl GatewayLogSink {
                     }
                 }
                 Err(_) => {
-                    stats.timed_out = true;
+                    timed_out = true;
                     break;
                 }
             }
         }
+
+        // Include commits, isolated row failures and queue evictions by concurrent writers.
+        let after = self.stats();
+        let stats = DrainStats {
+            usage_flushed: after.flushed_usage - before.flushed_usage,
+            attempts_flushed: after.flushed_attempts - before.flushed_attempts,
+            debug_flushed: after.flushed_debug - before.flushed_debug,
+            errors: (after.errors - before.errors)
+                + (after.dropped_usage - before.dropped_usage)
+                + (after.dropped_attempts - before.dropped_attempts)
+                + (after.dropped_debug - before.dropped_debug),
+            timed_out,
+        };
 
         // Flush any pending Redis `live:inflight` / `live:sess:conc:*` removals before exit.
         if self.cache.is_some() {
@@ -3863,6 +3872,43 @@ mod tests {
             request_id: id.to_string(),
             ..UsageLogRow::default()
         }
+    }
+
+    #[tokio::test]
+    async fn drain_waits_for_dequeued_batch_and_retries_after_requeue() {
+        let StoreDatabase::Postgres(pool) = lazy_test_pg_db();
+        // Block the writer at pool acquisition, after dequeue and before BEGIN.
+        pool.resize(0);
+        let sink = GatewayLogSink::new(
+            StoreDatabase::Postgres(pool.clone()),
+            LogSinkConfig {
+                auto_spawn_worker: false,
+                ..LogSinkConfig::default()
+            },
+        );
+        sink.enqueue_usage(usage_row("req_in_flight"));
+        let mut writer = std::pin::pin!(sink.flush_one_batch());
+        tokio::select! {
+            biased;
+            _ = &mut writer => panic!("writer should be blocked on the pool"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(sink.stats().pending_usage, 0);
+        assert!(sink.flush_lock.try_lock().is_err());
+
+        let mut drain = std::pin::pin!(sink.drain(Duration::from_millis(100)));
+        tokio::select! {
+            biased;
+            result = &mut drain => panic!("drain returned before the writer: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(sink.flush_pending(Duration::ZERO).await.unwrap().timed_out);
+        pool.close();
+        assert_eq!(writer.await, (0, 0, 0, 1));
+        let stats = drain.await.unwrap();
+        assert!(stats.timed_out);
+        assert!(stats.errors >= 2, "expected the writer and retry errors");
+        assert_eq!(sink.stats().pending_usage, 1);
     }
 
     // Blue/green SIGUSR1: the handed-over instance keeps finishing in-flight streams, so a flush

@@ -28,6 +28,19 @@ pub const HANDOVER_RELEASE_DEADLINE: Duration = Duration::from_secs(17);
 /// Default path to the blue/green entrypoint sync helper.
 pub const DEFAULT_ENTRYPOINT_BIN: &str = "/usr/local/bin/vm2api-entrypoint";
 
+fn report_log_flush(
+    signal: &str,
+    result: Result<gateway_store::DrainStats, gateway_store::StoreError>,
+) {
+    match result {
+        Ok(stats) if stats.timed_out || stats.errors > 0 => {
+            warn!(signal, ?stats, "LogSink flush reported errors or timeout");
+        }
+        Err(e) => warn!(signal, error = %e, "LogSink flush failed"),
+        Ok(_) => {}
+    }
+}
+
 /// Hydrate active sticky bindings, node penalties, reset watermarks, and 7-day daily session
 /// creations directly from PostgreSQL into `SchedulerEngine` without marking `DirtyDeltaRing`
 /// dirty. Used both at gateway startup and on blue-green `SIGUSR2` standby promotion after
@@ -779,9 +792,7 @@ impl HandoverCoordinator {
             // (and whatever haproxy still sends before the switch) until SIGTERM's drain, and their
             // usage_logs / request_attempts / request_log_debug rows must still be written.
             if let Some(sink) = log_sink {
-                if let Err(e) = sink.flush_pending(Duration::from_secs(5)).await {
-                    warn!(error = %e, "LogSink flush error during SIGUSR1 handover");
-                }
+                report_log_flush("SIGUSR1", sink.flush_pending(Duration::from_secs(5)).await);
             }
             if let Some(obs) = observability {
                 let _ = tokio::time::timeout(Duration::from_secs(5), obs.flush()).await;
@@ -1135,9 +1146,7 @@ impl HandoverCoordinator {
             }
         }
         if let Some(sink) = log_sink {
-            if let Err(e) = sink.drain(Duration::from_secs(10)).await {
-                warn!(error = %e, "LogSink drain error during SIGTERM");
-            }
+            report_log_flush("SIGTERM", sink.drain(Duration::from_secs(10)).await);
         }
         if let Some(obs) = observability {
             let _ = tokio::time::timeout(Duration::from_secs(10), obs.flush()).await;
