@@ -1582,6 +1582,17 @@ impl SchedulerPoolsRepo {
         force: bool,
         migrate_to: Option<&str>,
     ) -> Result<Committed<bool>> {
+        self.remove_with_key_permission(id, force, migrate_to, true)
+            .await
+    }
+
+    pub async fn remove_with_key_permission(
+        &self,
+        id: &str,
+        force: bool,
+        migrate_to: Option<&str>,
+        allow_key_changes: bool,
+    ) -> Result<Committed<bool>> {
         let target = migrate_to
             .map(|t| js_trim(t).to_string())
             .filter(|t| !t.is_empty());
@@ -1617,7 +1628,6 @@ impl SchedulerPoolsRepo {
                 let _ = tx.rollback().await;
                 return Ok(Committed::new(false, super::Invalidation::none()));
             }
-            check_image_pool_delete(&tx, id).await?;
             if let Some(t) = &target {
                 if t == id || locked.len() != 2 {
                     let _ = tx.rollback().await;
@@ -1645,6 +1655,13 @@ impl SchedulerPoolsRepo {
                 .iter()
                 .map(|r| r.get::<_, String>("api_key_id"))
                 .collect();
+            if !allow_key_changes && (force || target.is_some() || !affected_key_ids.is_empty()) {
+                return Err(StoreError::rejected(
+                    "scope_denied",
+                    "需要 keys:write 和 keys:global 权限",
+                ));
+            }
+            check_image_pool_delete(&tx, id).await?;
             if !affected_key_ids.is_empty() {
                 // Level 2: Lock ALL affected `api_keys` rows in sorted `id ASC` order BEFORE
                 // touching `api_key_pool_bindings` or `api_keys`!
@@ -2254,7 +2271,7 @@ impl SchedulerPoolsRepo {
                 "SELECT node_type, node_id, axis, scope_kind, scope_id, channel, code, \
                  source, observed_at_ms, until_ms, confirm_deadline_ms, history_json \
                  FROM scheduler_credential_health_states \
-                 WHERE NOT (axis = 'capacity' AND until_ms <= $1) \
+                 WHERE source = 'model_test' OR NOT (axis = 'capacity' AND until_ms <= $1) \
                  ORDER BY node_type ASC, node_id ASC, axis ASC, scope_kind ASC, scope_id ASC",
                 &[&now],
             )
@@ -2267,7 +2284,7 @@ impl SchedulerPoolsRepo {
         let now = now_ms.unwrap_or_else(|| self.store.now_ms());
         let c = self.store.db().write().await?;
         Ok(c.execute(
-            "DELETE FROM scheduler_credential_health_states WHERE axis = 'capacity' AND until_ms <= $1",
+            "DELETE FROM scheduler_credential_health_states WHERE source <> 'model_test' AND axis = 'capacity' AND until_ms <= $1",
             &[&now],
         )
         .await?)

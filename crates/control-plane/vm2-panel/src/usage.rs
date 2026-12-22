@@ -272,30 +272,31 @@ pub fn tenant_owner_or_sentinel(auth: &AuthContext) -> String {
     }
 }
 
-/// `scopedLogsOwner(req)`: a tenant sees its own rows; `pool_viewer` sees only the pool's keys
-/// (`keys:<id1>,<id2>`). `None` = unscoped.
-pub fn scoped_logs_owner(auth: &AuthContext) -> Option<String> {
-    match auth.identity().role {
-        PanelRole::User => Some(tenant_owner_or_sentinel(auth)),
-        PanelRole::PoolViewer => {
-            let keys = auth.key_scope.as_deref().unwrap_or(&[]);
-            Some(crate::pool_viewer::pool_viewer_logs_owner(keys))
-        }
-        _ => None,
-    }
-}
-
 /// `logsOwner(req, u)`.
 pub fn logs_owner(auth: &AuthContext, q: &Query) -> Option<String> {
-    if let Some(scoped) = scoped_logs_owner(auth) {
-        return Some(scoped);
-    }
-    q.non_empty("user_id").map(str::to_owned)
+    tenant_id(auth).or_else(|| q.non_empty("user_id").map(str::to_owned))
 }
 
-/// `tenantId()` in the usage-logs routes: scoped owner or `null`.
+/// Only the extension may supply a key scope. A tenant id must never be
+/// interpreted as the reserved key-list syntax.
 pub fn tenant_id(auth: &AuthContext) -> Option<String> {
-    scoped_logs_owner(auth)
+    use vm2_store::usage_logs_view::KEY_SCOPE_PREFIX;
+    if is_tenant(auth) {
+        let owner = tenant_owner_or_sentinel(auth);
+        if owner.starts_with(KEY_SCOPE_PREFIX) {
+            return Some(KEY_SCOPE_PREFIX.to_owned());
+        }
+        return Some(owner);
+    }
+    if let Some(keys) = auth.scope.as_ref().and_then(|s| s.log_keys.as_ref()) {
+        let ids = keys
+            .iter()
+            .filter(|key| !key.contains(',') && key.trim() == key.as_str())
+            .cloned()
+            .collect::<Vec<_>>();
+        return Some(format!("{KEY_SCOPE_PREFIX}{}", ids.join(",")));
+    }
+    None
 }
 
 /// `usageLogFilters(req, u)` (panel-routes.mjs:603-638).
@@ -365,12 +366,6 @@ pub fn usage_log_filters(auth: &AuthContext, q: &Query) -> Map<String, Value> {
     put("start_time", q.val("start_time"));
     put("end_time", q.val("end_time"));
     put("q", q.val("q"));
-    put(
-        "owner_user_id",
-        match scoped_logs_owner(auth) {
-            Some(s) => Value::String(s),
-            None => Value::Null,
-        },
-    );
+    put("owner_user_id", json!(tenant_id(auth)));
     m
 }

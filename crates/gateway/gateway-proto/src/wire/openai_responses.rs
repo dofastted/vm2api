@@ -1026,7 +1026,7 @@ fn parse_responses_full(
 
     preview.apply_to(&mut facts);
     facts.client_origin = detect_non_cc_client_origin(headers, &facts.system_preview);
-    if is_agy_cli_identity_text(&facts.system_preview) {
+    if !facts.client_origin.is_agy_cli() && is_agy_cli_identity_text(&facts.system_preview) {
         facts.client_origin = ClientOrigin::AgyCli { version: None };
     }
     facts.session_key = body_session.or_else(|| extract_header_session_key(headers));

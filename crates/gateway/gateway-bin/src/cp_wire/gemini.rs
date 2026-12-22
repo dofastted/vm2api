@@ -11,7 +11,9 @@ use crate::cp_wire::slots::{ResyncCallback, SlotPlane};
 use async_trait::async_trait;
 use gateway_store::GatewayStore;
 use scheduler_core::SchedulerEngine;
-use scheduler_proto::{LiveNodeSnapshot, NodeKey, UnrestRequest};
+use scheduler_proto::{
+    HealthCredentialReplacedRequest, HealthObserveRequest, LiveNodeSnapshot, NodeKey,
+};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -495,66 +497,6 @@ pub struct DispatchSchedulerView {
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
 }
 
-fn extract_verdict_lock_fields(
-    verdict: Option<&Value>,
-) -> (Option<String>, Option<String>, Option<String>, Option<u64>) {
-    let Some(v) = verdict else {
-        return (None, None, None, None);
-    };
-    let mut validation_url: Option<String> = None;
-    let mut appeal_url: Option<String> = None;
-    let mut detail: Option<String> = None;
-    let mut at_ms: Option<u64> = v
-        .get("observed_at_ms")
-        .and_then(Value::as_u64)
-        .filter(|t| *t > 0);
-
-    if let Some(findings) = v.get("findings").and_then(Value::as_array) {
-        for f in findings {
-            if let Some(u) = f
-                .get("action_url")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if validation_url.is_none() && u.starts_with("https://accounts.google.com/") {
-                    validation_url = Some(u.to_owned());
-                } else if appeal_url.is_none()
-                    && (u.starts_with("https://support.google.com/")
-                        || u.starts_with("https://forms.gle/"))
-                {
-                    appeal_url = Some(u.to_owned());
-                }
-            }
-            if detail.is_none()
-                && let Some(msg) = f
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                detail = Some(msg.to_owned());
-            }
-            if let Some(since) = f.get("since").and_then(Value::as_u64).filter(|t| *t > 0) {
-                at_ms = Some(at_ms.map_or(since, |cur| cur.max(since)));
-            }
-            if let Some(evidence) = f.get("evidence").and_then(Value::as_array) {
-                for ev in evidence {
-                    if let Some(ts) = ev
-                        .get("observed_at_ms")
-                        .and_then(Value::as_u64)
-                        .filter(|t| *t > 0)
-                    {
-                        at_ms = Some(at_ms.map_or(ts, |cur| cur.max(ts)));
-                    }
-                }
-            }
-        }
-    }
-
-    (validation_url, appeal_url, detail, at_ms)
-}
-
 /// `environmentRestriction(envId, now)` over the live `SchedulerEngine` node snapshot.
 pub fn environment_restriction_of(node: Option<&LiveNodeSnapshot>, now: u64) -> Value {
     let Some(n) = node else {
@@ -618,123 +560,13 @@ pub fn environment_restriction_of(node: Option<&LiveNodeSnapshot>, now: u64) -> 
         "health_mode": n.health_mode.map(|m| serde_json::to_value(m).unwrap_or(Value::Null)),
         "source": "rust-live",
     });
-    let unsched_reason_str = s(&n.permanent_reason).or_else(|| s(&n.unschedulable_reason));
-    let is_dataplane_credential_lock = n.permanent_unschedulable
-        || (!n.schedulable
-            && unsched_reason_str.as_deref().is_some_and(|r| {
-                matches!(
-                    r,
-                    "verification_required"
-                        | "account_verification_required"
-                        | "reauth_required"
-                        | "oauth_revoked"
-                        | "location_unsupported"
-                        | "client_unsupported"
-                        | "account_ineligible"
-                        | "auth_dead"
-                        | "permanent_ban"
-                        | "account_suspended"
-                        | "account_tos_disabled"
-                        | "tos_violation"
-                        | "suspended"
-                )
-            }));
-    if is_dataplane_credential_lock {
-        let reason = unsched_reason_str.unwrap_or_else(|| "permanent_unschedulable".into());
-        let is_perm_ban = matches!(
-            reason.as_str(),
-            "permanent_ban"
-                | "account_suspended"
-                | "account_tos_disabled"
-                | "tos_violation"
-                | "suspended"
-        ) || (n.permanent_unschedulable
-            && !matches!(
-                reason.as_str(),
-                "verification_required"
-                    | "account_verification_required"
-                    | "reauth_required"
-                    | "oauth_revoked"
-                    | "location_unsupported"
-                    | "client_unsupported"
-                    | "account_ineligible"
-            ));
-        let text = if matches!(
-            reason.as_str(),
-            "verification_required" | "account_verification_required"
-        ) {
-            "需验证"
-        } else if is_perm_ban {
-            "账号永久不可调度"
-        } else {
-            "不可调度"
-        };
-        let (validation_url, appeal_url, detail, at_ms) =
-            extract_verdict_lock_fields(n.health_verdict.as_ref());
-        let mut live_unsched = Map::new();
-        live_unsched.insert("reason".into(), Value::String(reason.clone()));
-        live_unsched.insert("permanent".into(), Value::Bool(is_perm_ban));
-        if matches!(
-            reason.as_str(),
-            "verification_required" | "account_verification_required"
-        ) {
-            live_unsched.insert(
-                "upstream_reason".into(),
-                Value::String("VALIDATION_REQUIRED".into()),
-            );
-        }
-        if let Some(u) = validation_url {
-            live_unsched.insert("validation_url".into(), Value::String(u));
-        }
-        if let Some(u) = appeal_url {
-            live_unsched.insert("appeal_url".into(), Value::String(u));
-        }
-        if let Some(d) = detail {
-            live_unsched.insert("detail".into(), Value::String(d));
-        }
-        if let Some(at) = at_ms {
-            live_unsched.insert("at".into(), Value::from(at));
-        }
-        return json!({
-            "restriction": { "reason": reason, "text": text, "until": null, "permanent": is_perm_ban },
-            "circuit": null,
-            "liveUnschedulable": Value::Object(live_unsched),
-            "modelCooldowns": model_cooldowns,
-            "liveNode": live,
-        });
-    }
-    if in_cooldown {
-        let reason = s(&n.node_cooldown_reason);
-        let text = if matches!(reason.as_deref(), Some("quota" | "quota_exhausted")) {
-            "额度冷却"
-        } else {
-            "冷却中"
-        };
-        let until_v = live["cooldown_until_ms"].as_u64().filter(|v| *v > 0);
-        return json!({
-            "restriction": { "reason": reason.unwrap_or_else(|| "cooldown".into()), "text": text, "until": until_v },
-            "circuit": null,
-            "liveUnschedulable": null,
-            "modelCooldowns": model_cooldowns,
-            "liveNode": live,
-        });
-    }
-    if n.probe_in_flight {
-        return json!({
-            "restriction": { "reason": "probe_in_flight", "text": "探测恢复中", "until": null },
-            "circuit": null,
-            "liveUnschedulable": null,
-            "modelCooldowns": model_cooldowns,
-            "liveNode": live,
-        });
-    }
-    json!({
-        "restriction": null,
-        "circuit": null,
-        "liveUnschedulable": null,
-        "modelCooldowns": model_cooldowns,
-        "liveNode": live
-    })
+    let health = &live["health_verdict"]["gemini"];
+    let restriction = (health["status"] == "restricted").then(|| {
+        json!({
+            "reason":health["reason"],"until":health["next_probe_at_ms"],"text":health["reason"]
+        })
+    });
+    json!({"restriction":restriction,"circuit":null,"modelCooldowns":model_cooldowns,"liveNode":live})
 }
 
 #[async_trait]
@@ -790,31 +622,77 @@ impl SchedulerView for DispatchSchedulerView {
             .collect()
     }
 
-    async fn clear_restriction(&self, env_id: &str) {
-        self.unrest_env(env_id, false).await;
+    async fn credential_replaced(&self, env_id: &str) {
+        self.engine
+            .credential_replaced(HealthCredentialReplacedRequest {
+                node_key: NodeKey::from(format!("gemini_env:{env_id}")),
+                ..Default::default()
+            });
     }
 
-    async fn credential_replaced(&self, env_id: &str) {
-        self.engine.unrest(UnrestRequest {
-            node_key: NodeKey::from(format!("gemini_env:{env_id}")),
-            credential_replaced: true,
+    fn test_started(&self, id: &str) {
+        self.engine.start_gemini_test(&format!("gemini_env:{id}"));
+    }
+
+    fn recheck_model(&self, id: &str) -> Option<String> {
+        self.engine
+            .gemini_recheck_model(&format!("gemini_env:{id}"))
+            .map(|m| m.to_string())
+    }
+
+    fn quota_group(&self, model: &str) -> Option<String> {
+        gateway_upstream::gemini_test_group(model)
+    }
+
+    fn model_result(&self, id: &str, model: &str, result: &Value) {
+        let status = result["http_status"]
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok());
+        let group = if status == Some(200) {
+            self.quota_group(model)
+        } else {
+            result["group"].as_str().map(str::to_owned)
+        };
+        let retry = result["retry_after_sec"].as_u64().map(|sec| {
+            self.engine
+                .now_ms()
+                .saturating_add(sec.saturating_mul(1000))
+        });
+        let url = result.get("action_url");
+        self.engine.observe_health(HealthObserveRequest {
+            node_key: format!("gemini_env:{id}").into(),
+            source: if model.is_empty() {
+                "refresh"
+            } else {
+                "model_test"
+            }
+            .into(),
+            raw_json: Some(serde_json::json!({
+                "model": model,
+                "credential_generation": result["credential_generation"],
+            })),
+            http_status: status,
+            error_code: result["error_code"]
+                .as_str()
+                .or_else(|| result["code"].as_str())
+                .map(Into::into),
+            upstream_reason: result["upstream_reason"].as_str().map(Into::into),
+            retry_at_ms: retry,
+            message: result["message"]
+                .as_str()
+                .filter(|_| status.is_none())
+                .map(str::to_owned),
+            validation_url: vm2_gemini_admin::prefs::safe_google_validation_url(
+                result.get("validation_url").or(url),
+            ),
+            appeal_url: vm2_gemini_admin::prefs::safe_google_appeal_url(
+                result.get("appeal_url").or(url),
+            ),
+            html_or_edge_403: result["html_or_edge_403"] == true,
+            quota_scope_kind: group.as_ref().map(|_| "quota_group".into()),
+            quota_scope_id: group.map(Into::into),
             ..Default::default()
         });
-    }
-
-    async fn unrest_env(&self, env_id: &str, clear_ban: bool) {
-        let node_key = format!("gemini_env:{env_id}");
-        let _ = self.engine.unrest(UnrestRequest {
-            node_key: NodeKey::from(node_key.as_str()),
-            model_scope: None,
-            permanent_only: false,
-            clear_ban,
-            credential_replaced: false,
-        });
-    }
-
-    async fn clear_permanent_ban(&self, env_id: &str) {
-        self.unrest_env(env_id, true).await;
     }
 
     async fn sync_config_now(&self, reason: &str) {
@@ -1744,6 +1622,7 @@ fn panel_deps(
 
 /// Inputs of [`build`].
 pub struct GeminiInputs<'a> {
+    pub supplier_tags: Option<Arc<dyn vm2_gemini_admin::collab::SupplierTags>>,
     pub env: &'a vm2_core::EnvMap,
     pub project_root: PathBuf,
     pub data_dir: PathBuf,
@@ -1838,18 +1717,20 @@ pub async fn build(i: GeminiInputs<'_>) -> GeminiPlane {
     deps.computers = identity;
 
     deps.routing = Arc::clone(&i.routing);
-    deps.supplier_tags = Some(Arc::new(
-        vm2_hostports::stores::GeminiSupplierTags::with_afo(
-            Arc::clone(&i.host.tags),
-            Arc::clone(&i.host.afo),
-        ),
-    ));
+    deps.supplier_tags = i.supplier_tags.or_else(|| {
+        Some(Arc::new(
+            vm2_hostports::stores::GeminiSupplierTags::with_afo(
+                Arc::clone(&i.host.tags),
+                Arc::clone(&i.host.afo),
+            ),
+        ))
+    });
     let proxy_view = Arc::new(ServiceProxyView::new(Arc::clone(&i.slots.proxies)));
     deps.proxy_pool = Some(Arc::clone(&proxy_view) as Arc<dyn ProxyPoolView>);
 
     let clock: vm2_gemini_admin::panel::Clock =
         Arc::new(|| vm2_jscompat::time::now_millis() as i64);
-    let prefs = Arc::new(SlotPrefs::new(Some(kv_dyn), clock.clone()));
+    let prefs = Arc::new(SlotPrefs::new(Some(kv_dyn)));
     deps.prefs = Arc::clone(&prefs);
     deps.owners = Some(Arc::new(PgOwners {
         store: i.store.clone(),
@@ -2252,6 +2133,7 @@ mod tests {
 
     fn admin_auth() -> AuthContext {
         AuthContext {
+            scope: None,
             kind: AuthKind::Master,
             user: Some("master".into()),
             role: Some("admin".into()),
@@ -2259,7 +2141,6 @@ mod tests {
             vm_create_quota: None,
             buyer_owner: None,
             token: String::new(),
-            key_scope: None,
         }
     }
 
@@ -2415,214 +2296,6 @@ mod tests {
         drop(held);
         assert!(Arc::ptr_eq(&fallback, &newer));
         assert_eq!(fallback.rows.len(), 2);
-    }
-
-    /// R25 P1-4: the read-only viewer roles' `/api/panel/gemini` sanitization builds its proxy
-    /// map from a bounded pool copy, off `ProxyService.ctl`: with `ctl` held by a slow save, both
-    /// roles are answered promptly, with the same pool scope and redaction as on a free lock.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn r25_p1_4_viewer_gemini_reads_do_not_queue_on_a_held_pool_lock() {
-        use tower::ServiceExt as _;
-        use vm2_panel::routes::spec::Method as RouteMethod;
-        use vm2_panel::store::{MemorySessions, MemorySettings, MemoryUsers, PanelUserRecord};
-
-        const VIEW_KEYS: &[&str] = &[
-            "id",
-            "host",
-            "port",
-            "label",
-            "scheme",
-            "status",
-            "enabled",
-            "blocked_reason",
-            "latency_ms",
-            "last_probe_at",
-            "geo",
-        ];
-        let rows = vec![
-            make_proxy_row(
-                "px-1",
-                "socks5",
-                "198.51.100.7",
-                1080.0,
-                Some("proxy-user-1"),
-                Some("proxy-secret-1"),
-                Some("lbl-1"),
-                false,
-                false,
-                None,
-                &[],
-            ),
-            make_proxy_row(
-                "px-2",
-                "http",
-                "198.51.100.8",
-                3128.0,
-                Some("proxy-user-2"),
-                Some("proxy-secret-2"),
-                Some("lbl-2"),
-                false,
-                false,
-                None,
-                &[],
-            ),
-        ];
-        let (svc, _pers) = make_proxy_service(rows);
-        let pg = gateway_store::build_pg_pool("postgres://127.0.0.1:1/unused", 1).expect("pool");
-        let store = vm2_store::Store::new(
-            vm2_store::pool::Db::from_pool(pg),
-            Arc::new(vm2_store::time::SystemClock),
-            vm2_store::config::CacheConfig {
-                disabled: true,
-                ..vm2_store::config::CacheConfig::from_env()
-            },
-            vm2_store::secure::SecretBox::new(None),
-        );
-        let users = Arc::new(MemoryUsers::new());
-        for (id, name, role) in [
-            ("u-gv", "gv-user", "gemini_viewer"),
-            ("u-pv", "pv-user", "pool_viewer"),
-        ] {
-            users.upsert(PanelUserRecord {
-                id: id.into(),
-                username: name.into(),
-                password_hash: String::new(),
-                role: role.into(),
-                enabled: true,
-                vm_create_quota: 0.0,
-            });
-        }
-        let state = vm2_panel::state::PanelStateBuilder::new(
-            vm2_panel::config::PanelConfig::default(),
-            Arc::new(MemorySettings::default()),
-            users,
-            Arc::new(MemorySessions::default()),
-        )
-        .p7(Arc::new(vm2_panel::p7::P7Deps {
-            store,
-            slots: Arc::new(vm2_panel::p7::NoSlotViews),
-            gemini: Arc::new(vm2_panel::p7::NoGemini),
-            scheduler: Arc::new(vm2_panel::p7::NoSchedulerHooks),
-            routing: Arc::new(vm2_panel::p7::DefaultRouting),
-            proxies: Some(svc.clone()),
-            cluster: None,
-            cluster_cache: Arc::new(vm2_panel::handlers::cluster::ClusterCache::default()),
-        }))
-        .build();
-        // The pool viewer's scope: only `g-1` (one key's recent slots).
-        assert!(state.pool_share.try_commit_scope(
-            state.pool_share.current_scope_epoch(),
-            state.now(),
-            vm2_panel::pool_share::PoolViewerScope {
-                keys: vec!["k-pool".into()],
-                vm_ids: std::collections::HashSet::from(["gemini:g-1".to_owned()]),
-            },
-        ));
-        async fn inventory() -> axum::Json<Value> {
-            axum::Json(json!({
-                "ok": true,
-                "environments": [
-                    { "id": "g-1", "name": "one", "proxy_id": "px-1", "auth_state": "authorized" },
-                    { "id": "g-2", "name": "two", "proxy_id": "px-2", "auth_state": "authorized" },
-                ],
-            }))
-        }
-        let app = vm2_panel::app::panel_app_with(
-            state.clone(),
-            vec![(
-                RouteMethod::Get,
-                "/api/panel/gemini",
-                axum::routing::get(inventory),
-            )],
-            |r| r,
-        );
-        let mut tokens = Vec::new();
-        for (name, role) in [("gv-user", "gemini_viewer"), ("pv-user", "pool_viewer")] {
-            let t = state
-                .sessions
-                .create(
-                    name,
-                    None,
-                    vm2_panel::session::NewSession {
-                        role: Some(role.into()),
-                        ..Default::default()
-                    },
-                    state.now(),
-                )
-                .await;
-            tokens.push(t);
-        }
-        let read = |token: String| {
-            let app = app.clone();
-            async move {
-                let req = axum::http::Request::builder()
-                    .method("GET")
-                    .uri("/api/panel/gemini")
-                    .header("authorization", format!("Bearer {token}"))
-                    .body(axum::body::Body::empty())
-                    .unwrap();
-                let resp = app.oneshot(req).await.unwrap();
-                let status = resp.status();
-                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-                (status, String::from_utf8_lossy(&bytes).into_owned())
-            }
-        };
-        let check = |gv: &(axum::http::StatusCode, String),
-                     pv: &(axum::http::StatusCode, String)| {
-            assert_eq!(gv.0, axum::http::StatusCode::OK, "{}", gv.1);
-            assert_eq!(pv.0, axum::http::StatusCode::OK, "{}", pv.1);
-            for body in [&gv.1, &pv.1] {
-                for secret in [
-                    "proxy-secret-1",
-                    "proxy-secret-2",
-                    "proxy-user-1",
-                    "proxy-user-2",
-                ] {
-                    assert!(!body.contains(secret), "{secret} leaked: {body}");
-                }
-            }
-            let gv_json: Value = serde_json::from_str(&gv.1).unwrap();
-            let envs = gv_json["environments"].as_array().expect("environments");
-            assert_eq!(envs.len(), 2);
-            let pview = envs[0]["proxy_view"].as_object().expect("proxy_view");
-            assert_eq!(pview["host"], json!("198.51.100.7"), "{gv_json}");
-            for k in pview.keys() {
-                assert!(VIEW_KEYS.contains(&k.as_str()), "unexpected proxy key {k}");
-            }
-            let pv_json: Value = serde_json::from_str(&pv.1).unwrap();
-            let envs = pv_json["environments"].as_array().expect("environments");
-            assert_eq!(envs.len(), 1, "pool scope: {pv_json}");
-            assert_eq!(envs[0]["id"], json!("g-1"));
-            let slim = envs[0]["proxy_view"].as_object().expect("slim proxy_view");
-            assert!(
-                !slim.contains_key("host") && !slim.contains_key("port"),
-                "{pv_json}"
-            );
-        };
-
-        let free = (read(tokens[0].clone()).await, read(tokens[1].clone()).await);
-        check(&free.0, &free.1);
-
-        // A prober / exit write holds `ctl` across a slow PostgreSQL save.
-        let held = svc.ctl.lock().await;
-        let started = std::time::Instant::now();
-        let busy = tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::join!(read(tokens[0].clone()), read(tokens[1].clone()))
-        })
-        .await
-        .expect("viewer reads queued behind the held pool lock");
-        let busy_ms = started.elapsed().as_millis();
-        drop(held);
-        check(&busy.0, &busy.1);
-        assert_eq!(
-            busy.0.1, free.0.1,
-            "gemini_viewer: same answer from the last copy"
-        );
-        assert_eq!(
-            busy.1.1, free.1.1,
-            "pool_viewer: same answer from the last copy"
-        );
-        eprintln!("BENCH viewer /api/panel/gemini with ctl held: {busy_ms}ms");
     }
 
     struct EmptySlotData;
@@ -3164,42 +2837,14 @@ mod tests {
         assert_eq!(qs["model_count"], json!(1));
         assert_eq!(qs["available_count"], json!(1));
 
-        // Verification lock with permanent_unschedulable == false still surfaces liveUnschedulable & action_url.
         let mut locked = node.clone();
         locked.schedulable = false;
-        locked.permanent_unschedulable = false;
-        locked.permanent_reason = None;
-        locked.unschedulable_reason = Some("verification_required".into());
-        locked.health_verdict = Some(json!({
-            "findings": [{
-                "code": "verify_account",
-                "since": 1_765_000_123_000_u64,
-                "message": "403 VALIDATION_REQUIRED",
-                "action_url": "https://accounts.google.com/signin/continue?sarp=1&scc=1&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini&plt=AKgnsbt7"
-            }]
-        }));
-        let locked_rest = environment_restriction_of(Some(&locked), 2_000);
-        assert_eq!(
-            locked_rest["liveUnschedulable"]["reason"],
-            json!("verification_required")
+        locked.health_verdict = Some(
+            json!({"gemini":{"status":"restricted", "reason":"VALIDATION_REQUIRED", "next_probe_at_ms":4000}}),
         );
-        assert_eq!(locked_rest["liveUnschedulable"]["permanent"], json!(false));
-        assert_eq!(
-            locked_rest["liveUnschedulable"]["upstream_reason"],
-            json!("VALIDATION_REQUIRED")
-        );
-        assert_eq!(
-            locked_rest["liveUnschedulable"]["validation_url"],
-            json!(
-                "https://accounts.google.com/signin/continue?sarp=1&scc=1&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini&plt=AKgnsbt7"
-            )
-        );
-        assert_eq!(
-            locked_rest["liveNode"]["health_verdict"]["findings"][0]["action_url"],
-            json!(
-                "https://accounts.google.com/signin/continue?sarp=1&scc=1&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini&plt=AKgnsbt7"
-            )
-        );
+        let restriction = environment_restriction_of(Some(&locked), 2_000);
+        assert_eq!(restriction["restriction"]["reason"], "VALIDATION_REQUIRED");
+        assert_eq!(restriction["restriction"]["until"], 4000);
     }
 
     #[tokio::test]
@@ -3214,9 +2859,9 @@ mod tests {
         };
         let response = engine.observe_health(scheduler_proto::HealthObserveRequest {
             node_key: "gemini_env:replaced".into(),
-            source: "kernel_health".into(),
-            http_status: Some(403),
-            error_code: Some("reauth_required".into()),
+            source: "refresh".into(),
+            http_status: Some(400),
+            error_code: Some("invalid_grant".into()),
             ..Default::default()
         });
         assert_eq!(response.accepted, 1);
@@ -3242,7 +2887,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
 
-        // Build a realistic >1.5 MiB (150-env) `/list` payload matching claudeify's exact
+        // Build a realistic >1.5 MiB (150-env) `/list` payload with representative
         // top-level keys and 23 per-environment keys.
         let pad = "x".repeat(9_600);
         let envs: Vec<Value> = (0..150)
@@ -3408,13 +3053,11 @@ mod tests {
                 )
             })
             .collect();
-        let suppliers = vm2_panel::handlers::slots::ops::aggregate_catalog_with_endpoints(
+        let suppliers = vm2_panel::handlers::slots::ops::aggregate_catalog(
             &[],
             &[],
             &listed_envs,
             &gemini_tags,
-            &[],
-            &[],
         );
         assert_eq!(
             suppliers.len(),

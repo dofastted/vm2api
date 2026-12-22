@@ -399,13 +399,27 @@ impl FailoverRunner {
             }
         });
 
+        if gemini_transport_override != Some(GeminiTransportOverride::GoogleAiPlanOnly)
+            && self
+                .fleet_store()
+                .scope_overlay()
+                .is_some_and(|overlay| overlay.delegate_to_node(model_family))
+        {
+            return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                UnifiedExecutionOutcome::FallbackToNode,
+            ));
+        }
         if ctx.api_key.has_resource_scope() {
-            let routes = ctx.api_key.resource_routes(
-                &self.engine().config_snapshot().raw,
+            let snapshot = self.engine().config_snapshot();
+            let mut routes = ctx.api_key.resource_routes(
+                &snapshot.raw,
                 requested_pool_hdr,
                 Some(model_family),
                 gemini_transport_override == Some(GeminiTransportOverride::GoogleAiPlanOnly),
             );
+            if let Some(overlay) = self.fleet_store().key_scope(&ctx.api_key, &snapshot.raw) {
+                overlay.restrict_routes(&mut routes);
+            }
             let Some(first) = routes.first() else {
                 let err = CanonicalStreamError {
                     code: "pool_forbidden".into(),

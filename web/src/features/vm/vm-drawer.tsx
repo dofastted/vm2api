@@ -633,7 +633,10 @@ function GeminiSection({ vm, now }: { vm: Vm; now: number }) {
   if (!env) return null
   const status = geminiAccountStatus(env, vm.unschedulable_text)
   const badge = geminiGoogleAccountBadge(env)
-  const notice = geminiEligibilityNotice(env.account, status.lastInference)
+  const notice = geminiEligibilityNotice(
+    env.account_health,
+    env.account?.validation_url
+  )
   const failed =
     status.lastInference?.state === 'failed' ? status.lastInference : null
   const failedAction = failed
@@ -693,6 +696,9 @@ function GeminiSection({ vm, now }: { vm: Vm; now: number }) {
           {status.inference.text}
           {tested ? <span className='ve-3'>{tested}</span> : null}
         </Item>
+        {status.runtimeFault ? (
+          <Item label='运行故障'>{status.runtimeFault}</Item>
+        ) : null}
         <Item
           label='最近业务成功'
           title={geminiEvidenceDetail(env) ?? undefined}

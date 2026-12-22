@@ -242,7 +242,14 @@ pub struct PoolConfig {
 /// `vmNodeOf(vmId)`: the cluster node a slot runs on.
 pub type VmNodeOf = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
+pub trait ProxyEligibility: Send + Sync {
+    fn reserved(&self, _proxy: &JsObject, _owner: Option<&str>) -> bool {
+        false
+    }
+}
+
 pub struct ProxyPool {
+    pub eligibility: Option<std::sync::Arc<dyn ProxyEligibility>>,
     pub rows: Vec<JsObject>,
     pub config: PoolConfig,
     /// `vmNodeOf(vmId)` — the cluster node a slot runs on.
@@ -271,6 +278,7 @@ fn owner_of(row: &JsObject) -> Option<String> {
 impl ProxyPool {
     pub fn new(rows: Vec<JsObject>, config: PoolConfig) -> Self {
         Self {
+            eligibility: None,
             rows,
             config,
             vm_node_of: Box::new(|_| None),
@@ -581,6 +589,13 @@ impl ProxyPool {
             self.ensure_local_for_node(n.as_deref());
         }
         let eligible = |p: &JsObject| {
+            if self
+                .eligibility
+                .as_ref()
+                .is_some_and(|e| e.reserved(p, owner.as_deref()))
+            {
+                return false;
+            }
             if is_local_egress_proxy(Some(&row_value(p)))
                 && str_or_empty(p.get("id")) != local_target
             {
@@ -989,6 +1004,26 @@ mod proxy_geo_tests {
             JsValue::Object(o) => o,
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn proxy_eligibility_only_filters_new_allocations_when_installed() {
+        struct Reserved;
+        impl ProxyEligibility for Reserved {
+            fn reserved(&self, proxy: &JsObject, _: Option<&str>) -> bool {
+                str_or_empty(proxy.get("id")) == "p1"
+            }
+        }
+        let mut pool = ProxyPool::new(
+            vec![obj(
+                r#"{"id":"p1","enabled":true,"status":"ok","host":"1.2.3.4"}"#,
+            )],
+            PoolConfig::default(),
+        );
+        assert!(pool.allocate_for_vm("vm-a", None, true).is_some());
+        pool.eligibility = Some(std::sync::Arc::new(Reserved));
+        assert!(pool.allocate_for_vm("vm-a", None, true).is_some());
+        assert!(pool.allocate_for_vm("vm-b", None, true).is_none());
     }
 
     #[test]

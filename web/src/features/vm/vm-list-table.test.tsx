@@ -709,10 +709,32 @@ describe('VM row interaction and health', () => {
   })
 })
 
+const testedGemini = {
+  account_health: {
+    status: 'available',
+    last_test: {
+      model: 'gemini-2.5-pro',
+      observed_at_ms: Date.parse('2026-11-24T02:00:05Z'),
+      http_status: 200,
+    },
+  },
+  availability_state: 'available',
+  schedulable: true,
+  schedule_state: 'on',
+} as const
+
+const unavailableGemini = {
+  availability_state: 'unavailable',
+  schedulable: false,
+  schedule_state: 'unschedulable',
+} as const
+
 describe('VM account column kernel label', () => {
   it('shares the VM table and list with a host Gemini account without VM controls or fake readiness', () => {
     const gemini = geminiSlot({
       id: 'gemini-fixture',
+      ...unavailableGemini,
+      account_health: { status: 'initializing', reason: 'model_test_pending' },
       name: 'Gemini account',
       proxy_id: 'px-011f7746',
       auth_state: 'authorized',
@@ -808,6 +830,7 @@ describe('VM account column kernel label', () => {
   it('hides stale eligibility after a newer verified run', () => {
     const verified = geminiSlot({
       id: 'verified-gemini',
+      ...testedGemini,
       name: 'Verified Gemini',
       proxy_id: 'px-011f7746',
       auth_state: 'authorized',
@@ -819,13 +842,7 @@ describe('VM account column kernel label', () => {
       updated_at: null,
       models_discovered: true,
       models: ['gemini-2.5-pro'],
-      last_inference: {
-        state: 'completed',
-        model: 'gemini-2.5-pro',
-        started_at: '2026-11-24T02:00:00Z',
-        finished_at: '2026-11-24T02:00:05Z',
-        error_code: null,
-      },
+      last_inference: null,
       account: {
         state: 'ok',
         checked_at: '2026-11-24T01:00:00Z',
@@ -850,8 +867,10 @@ describe('VM account column kernel label', () => {
     }
   })
 
-  it('projects Gemini accounts into 可用 and says how the last test went', () => {
+  it('admits only a successful Gemini model test and displays its persisted result', () => {
     const candidate: NonNullable<Vm['gemini']> = {
+      ...unavailableGemini,
+      account_health: { status: 'initializing', reason: 'model_test_pending' },
       id: 'pending-gemini',
       name: 'Pending Gemini',
       proxy_id: 'px-011f7746',
@@ -867,25 +886,49 @@ describe('VM account column kernel label', () => {
       account: null,
     }
     const pending = geminiSlot(candidate)
-    const states = ['cancelled', 'failed', 'completed'] as const
-    const [cancelled, failed, verified] = states.map((state) =>
-      geminiSlot({
-        ...candidate,
-        id: `${state}-gemini`,
-        name: `${state} Gemini`,
-        last_inference: {
-          state,
-          model: candidate.models[0],
-          started_at: '2026-11-22T09:00:00Z',
-          finished_at: '2026-11-22T09:00:05Z',
-          error_code: state === 'failed' ? 'gemini_location_unsupported' : null,
+    const cancelled = geminiSlot({
+      ...candidate,
+      id: 'cancelled-gemini',
+      last_inference: {
+        state: 'cancelled',
+        model: candidate.models[0],
+        started_at: '2026-11-22T09:00:00Z',
+        finished_at: '2026-11-22T09:00:05Z',
+        error_code: null,
+      },
+    })
+    const failed = geminiSlot({
+      ...candidate,
+      id: 'failed-gemini',
+      restricted: true,
+      account_health: {
+        status: 'restricted',
+        reason: 'gemini_location_unsupported',
+        last_test: {
+          ...testedGemini.account_health.last_test,
+          http_status: 403,
+          reason: 'gemini_location_unsupported',
         },
-      })
-    )
+      },
+    })
+    const verified = geminiSlot({
+      ...candidate,
+      ...testedGemini,
+      id: 'verified-gemini',
+    })
     const vms = [pending, cancelled, failed, verified]
-    expect(vms.map(zoneOf)).toEqual(vms.map(() => 'available'))
-    expect(filterVms(vms, '', 'available', 'gemini')).toEqual(vms)
-    expect(filterVms(vms, '', 'unavailable', 'gemini')).toEqual([])
+    expect(vms.map(zoneOf)).toEqual([
+      'unavailable',
+      'unavailable',
+      'unavailable',
+      'available',
+    ])
+    expect(filterVms(vms, '', 'available', 'gemini')).toEqual([verified])
+    expect(filterVms(vms, '', 'unavailable', 'gemini')).toEqual([
+      pending,
+      cancelled,
+      failed,
+    ])
 
     const table = html(<Table vms={vms} />)
     expect(table.match(/role="switch"/g)).toHaveLength(vms.length)
@@ -894,7 +937,7 @@ describe('VM account column kernel label', () => {
 
     const drawer = (vm: Vm) => textOf(html(<Drawer vm={vm} />))
     expect(drawer(pending)).toContain('尚无测试或推理记录')
-    expect(drawer(cancelled)).toContain('最近连通测试已取消')
+    expect(drawer(cancelled)).toContain('尚无测试或推理记录')
     expect(drawer(verified)).toContain('最近连通测试通过')
     expect(drawer(failed)).toContain('最近连通测试失败')
     expect(drawer(failed)).toContain('Google 403：地区不受支持或账号受限')
@@ -907,8 +950,9 @@ describe('VM account column kernel label', () => {
     const kpi = textOf(
       html(<VmKpiBand vms={vms} kind='gemini' filter='all' onFilter={noop} />)
     )
-    expect(kpi).toMatch(/正常\s+4/)
+    expect(kpi).toMatch(/正常\s+1/)
     expect(kpi).toMatch(/受限\s+0/)
+    expect(kpi).toMatch(/不可用\s+3/)
   })
 
   const kernel = (over: Partial<Vm>) =>
@@ -1140,6 +1184,7 @@ describe('Gemini VM page full UI alignment', () => {
     )
     const gemini = geminiSlot({
       id: 'gem-pro-1',
+      ...testedGemini,
       name: 'Gemini Pro 1',
       proxy_id: 'px-gem',
       auth_state: 'authorized',
@@ -1448,6 +1493,7 @@ describe('Gemini VM page full UI alignment', () => {
   it('renders Gemini scheduling switch, priority badge, restriction, paused, and owner states', () => {
     const base: NonNullable<Vm['gemini']> = {
       id: 'gem-ctl-1',
+      ...testedGemini,
       name: 'Gemini Ctrl',
       proxy_id: 'px-gem',
       auth_state: 'authorized',
@@ -1490,7 +1536,9 @@ describe('Gemini VM page full UI alignment', () => {
     const paused = geminiSlot({
       ...base,
       id: 'gem-off',
-      schedulable: false,
+      ...unavailableGemini,
+      operator_disabled: true,
+      schedule_state: 'off',
     })
     expect(zoneOf(paused)).toBe('unavailable')
     for (const view of [
@@ -1504,6 +1552,7 @@ describe('Gemini VM page full UI alignment', () => {
     const cooled = geminiSlot({
       ...base,
       id: 'gem-cool',
+      restricted: true,
       restriction: {
         reason: 'account_cooldown',
         text: '账号冷却中',
@@ -1518,6 +1567,7 @@ describe('Gemini VM page full UI alignment', () => {
     const tripped = geminiSlot({
       ...base,
       id: 'gem-trip',
+      restricted: true,
       restriction: {
         reason: 'circuit_open',
         text: '熔断中',
@@ -2789,6 +2839,13 @@ describe('状态、额度与占位', () => {
     }
     const proxyFailedGemini = geminiSlot({
       id: 'gem-sec-01',
+      ...unavailableGemini,
+      unschedulable_reason: 'gemini_proxy_error',
+      account_health: {
+        ...testedGemini.account_health,
+        runtime_fault: 'gemini_proxy_error',
+        next_probe_at_ms: now + 60_000,
+      },
       slot_code: 'g-09',
       name: 'G-09',
       email: 'g09@example.com',
@@ -2796,7 +2853,6 @@ describe('状态、额度与占位', () => {
       proxy_ready: true,
       auth_state: 'authorized',
       auth_method: 'oauth',
-      schedulable: true,
       runtime_ready: true,
       billing_ready: false,
       kernel_version: '0.1.0',
@@ -2804,13 +2860,6 @@ describe('状态、额度与占位', () => {
       updated_at: '2029-12-31T23:59:00Z',
       models_discovered: true,
       models: ['gemini-2.5-pro'],
-      last_inference: {
-        state: 'failed',
-        model: 'gemini-2.5-pro',
-        started_at: '2029-12-31T23:55:00Z',
-        finished_at: '2029-12-31T23:56:00Z',
-        error_code: 'gemini_proxy_error',
-      },
       quota_status: {
         state: 'available',
         snapshot_state: 'fresh',
@@ -2844,9 +2893,9 @@ describe('状态、额度与占位', () => {
     expect(
       cellOf(html(<Table vms={both} />), 'sched', proxyFailedGemini.id)
     ).toMatch(/data-secondary-status=""[^>]*>代理连接错误<\/span>/)
-    expect(textOf(html(<Drawer vm={proxyFailedGemini} now={now} />))).toMatch(
-      /最近推理：\s*代理连接错误/
-    )
+    const drawer = textOf(html(<Drawer vm={proxyFailedGemini} now={now} />))
+    expect(drawer).toMatch(/运行故障\s*代理连接错误/)
+    expect(drawer).toContain('最近连通测试通过')
   })
 
   it('renders pending auto-stop countdown and completed badge in the table and the drawer', () => {
@@ -3035,30 +3084,16 @@ describe('状态、额度与占位', () => {
       kernel_version: '0.3.0',
       created_at: '2026-12-07T00:00:00Z',
       updated_at: '2026-12-07T00:00:00Z',
-      models: [],
-      schedulable: false,
-      google_account_status: 'verification_required',
-      validation_url: 'https://accounts.google.com/v3/signin/challenge?id=ui1',
-      unschedulable: {
-        reason: 'verification_required',
-        upstream_reason: 'VALIDATION_REQUIRED',
-        validation_url:
-          'https://accounts.google.com/v3/signin/challenge?id=ui1',
-      },
-      account: {
-        state: 'ok',
-        checked_at: null,
-        email: 'verify-ui@gmail.com',
-        project_id: null,
-        region: null,
-        plan: null,
-        expires_at: null,
-        quotas: [],
-        quota_groups: [],
-        credits: [],
-        eligibility: 'verification_required',
-        validation_url:
-          'https://accounts.google.com/v3/signin/challenge?id=ui1',
+      ...unavailableGemini,
+      models_discovered: true,
+      models: ['gemini-2.5-pro'],
+      account: null,
+      restricted: true,
+      account_health: {
+        status: 'restricted',
+        reason: 'VALIDATION_REQUIRED',
+        next_probe_at_ms: Date.now() + 60_000,
+        action_url: 'https://accounts.google.com/v3/signin/challenge?id=ui1',
       },
     })
     const banVm = geminiSlot({
@@ -3073,31 +3108,16 @@ describe('状态、额度与占位', () => {
       kernel_version: '0.3.0',
       created_at: '2026-12-07T00:00:00Z',
       updated_at: '2026-12-07T00:00:00Z',
-      models: [],
-      schedulable: false,
-      google_account_status: 'banned',
-      appeal_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
-      unschedulable: {
-        reason: 'account_tos_disabled',
-        upstream_reason: 'TOS_VIOLATION',
-        detail:
-          'Google 因违反服务条款已停用该账号的 Antigravity 服务（403 TOS_VIOLATION），请通过申诉链接提交复核或更换其他健康账号 (gemini_account_ineligible)',
-        appeal_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
-      },
-      account: {
-        state: 'ok',
-        checked_at: null,
-        email: 'ban-ui@gmail.com',
-        project_id: null,
-        region: null,
-        plan: null,
-        expires_at: null,
-        quotas: [],
-        quota_groups: [],
-        credits: [],
-        eligibility: 'ineligible',
-        upstream_reason: 'TOS_VIOLATION',
-        appeal_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
+      ...unavailableGemini,
+      models_discovered: true,
+      models: ['gemini-2.5-pro'],
+      account: null,
+      restricted: true,
+      account_health: {
+        status: 'restricted',
+        reason: 'TOS_VIOLATION',
+        next_probe_at_ms: Date.now() + 60_000,
+        action_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
       },
     })
 

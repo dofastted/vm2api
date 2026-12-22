@@ -1264,17 +1264,7 @@ pub fn apply_failure(
             }
             ErrorClass::AuthError => {
                 let reason = CompactString::const_new("auth_error");
-                // Start at the first durable step, advancing the stored cursor as
-                // well as the duration so consecutive denials reach 300s and 600s.
-                let durable = gemini_durable_auth_penalty(lease.node_type, failure);
-                let mut step = st.node_cooldown_step as usize;
-                if durable {
-                    step = step.max(
-                        NODE_COOLDOWN_LADDER_MS
-                            .partition_point(|&ms| ms <= LONG_COOLDOWN_PERSIST_THRESHOLD_MS),
-                    );
-                }
-                step = step.min(NODE_COOLDOWN_LADDER_MS.len() - 1);
+                let step = (st.node_cooldown_step as usize).min(NODE_COOLDOWN_LADDER_MS.len() - 1);
                 if !lease.is_probe_one {
                     st.node_cooldown_step =
                         (step + 1).min(NODE_COOLDOWN_LADDER_MS.len() - 1) as u32;
@@ -1287,11 +1277,6 @@ pub fn apply_failure(
                     .map(|reset| reset.saturating_sub(now_ms).max(1_000))
                     .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)))
                     .unwrap_or(ladder_ms);
-                let dur_ms = if durable {
-                    dur_ms.max(ladder_ms)
-                } else {
-                    dur_ms
-                };
                 let target_until = now_ms.saturating_add(dur_ms);
                 if st.node_cooldown_until_ms <= now_ms || target_until >= st.node_cooldown_until_ms
                 {
@@ -1542,9 +1527,7 @@ pub fn apply_failure(
     let poison_eligible = (failure.http_status == 403 || failure.http_status >= 500)
         && effective_class != ErrorClass::Overloaded529
         && !(effective_class == ErrorClass::AuthError
-            && (failure.http_status != 403
-                || is_account_level_403_auth_error(failure)
-                || gemini_durable_auth_penalty(lease.node_type, failure)))
+            && (failure.http_status != 403 || is_account_level_403_auth_error(failure)))
         && was_healthy_node
         && is_provider_recently_healthy(provider_last_healthy, lease.provider, now_ms);
 
@@ -1782,18 +1765,6 @@ pub fn is_account_model_unsupported_text(text: &str) -> bool {
 /// `true` when an HTTP 400 upstream message carries that wording.
 pub fn is_account_model_unsupported_400(http_status: u16, message: &str) -> bool {
     http_status == 400 && is_account_model_unsupported_text(message)
-}
-
-fn gemini_durable_auth_penalty(node_type: NodeType, failure: &FailureReport) -> bool {
-    node_type == NodeType::GeminiEnv
-        && !failure.html_or_edge_403
-        && !failure.wording_only_ban
-        && (failure.http_status == 401
-            || (failure.http_status == 403
-                && failure.error_signature.as_deref().is_some_and(|code| {
-                    matches!(code, "upstream_403" | "upstream_403_empty")
-                        || credential_health::adapters::gemini::is_auth_rejection(code)
-                })))
 }
 
 fn gemini_environment_conflict(node_type: NodeType, failure: &FailureReport) -> bool {

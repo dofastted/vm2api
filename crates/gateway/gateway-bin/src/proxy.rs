@@ -517,9 +517,10 @@ async fn handle_gateway_request(
             let _inflight = inflight;
             return cp.dispatch_integration(req).await;
         }
-        if state
-            .route_ownership
-            .should_serve_control_plane_http_in_rust(method.as_str(), &path)
+        if cp.owns_extension_path(&path)
+            || state
+                .route_ownership
+                .should_serve_control_plane_http_in_rust(method.as_str(), &path)
             || state
                 .route_ownership
                 .should_serve_other_admin_in_rust(method.as_str(), &path)
@@ -602,27 +603,31 @@ async fn handle_gateway_request(
                 if let Some((models_route, single_model)) =
                     crate::p2_routes::parse_models_route(&path)
                 {
-                    if !dp.fleet_store.afo_runtime().gemini_mock {
-                        let req_id = resolve_request_id(req.headers());
-                        let wire_proto = match &models_route {
-                            crate::p2_routes::ModelsEndpointRoute::ListGeminiV1Beta
-                            | crate::p2_routes::ModelsEndpointRoute::Single { v1beta: true } => {
-                                WireProtocol::Gemini
-                            }
-                            _ => WireProtocol::OpenAiChat,
-                        };
-                        let resp = crate::p2_routes::handle_models_route(
-                            &state,
-                            dp,
-                            models_route,
-                            single_model,
-                            req.headers(),
-                            req.uri(),
-                        )
-                        .await;
-                        return stamp_dataplane_response(resp, Some(wire_proto), req_id.as_str())
-                            .await;
+                    let req_id = resolve_request_id(req.headers());
+                    let wire_proto = match &models_route {
+                        crate::p2_routes::ModelsEndpointRoute::ListGeminiV1Beta
+                        | crate::p2_routes::ModelsEndpointRoute::Single { v1beta: true } => {
+                            WireProtocol::Gemini
+                        }
+                        _ => WireProtocol::OpenAiChat,
+                    };
+                    if wire_proto == WireProtocol::Gemini
+                        && dp.fleet_store.scope_overlay().is_some_and(|o| {
+                            o.delegate_to_node(scheduler_proto::ModelFamily::Gemini)
+                        })
+                    {
+                        return proxy_http_streaming(&state, req, inflight).await;
                     }
+                    let resp = crate::p2_routes::handle_models_route(
+                        &state,
+                        dp,
+                        models_route,
+                        single_model,
+                        req.headers(),
+                        req.uri(),
+                    )
+                    .await;
+                    return stamp_dataplane_response(resp, Some(wire_proto), req_id.as_str()).await;
                 }
             }
         }

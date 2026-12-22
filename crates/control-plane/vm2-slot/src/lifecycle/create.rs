@@ -2312,6 +2312,14 @@ pub(crate) mod codex_lifecycle_tests {
         let s = |o: &JsObject, k: &str| o.get(k).and_then(JsValue::as_str).map(str::to_owned);
         let no_routing = JsValue::Object(JsObject::new());
 
+        let zone = JsObject::new().with("zone", "eu");
+        let built = build(zone.clone(), no_routing.clone()).await.unwrap();
+        assert_eq!(s(&built.record, "region").as_deref(), Some("eu"));
+        let built = build(zone.with("region", "us"), no_routing.clone())
+            .await
+            .unwrap();
+        assert_eq!(s(&built.record, "region").as_deref(), Some("us"));
+
         // Default (`routing.vm.default_computer_os` unset) is macOS.
         let built = build(JsObject::new(), no_routing.clone()).await.unwrap();
         assert_eq!(s(&built.record, "computer_os").as_deref(), Some("macos"));
@@ -2365,6 +2373,34 @@ pub(crate) mod codex_lifecycle_tests {
         assert!(built.record.get("target_computer_os").is_none());
         let probe = env.probes.lock().unwrap().last().cloned().unwrap();
         assert!(probe.get("target_computer_os").is_none());
+    }
+
+    #[tokio::test]
+    async fn lifecycle_policy_runs_inside_slot_queue() {
+        use crate::lifecycle::{LifecyclePolicy, SlotCmd};
+        struct Deny;
+        impl LifecyclePolicy for Deny {
+            fn check(&self, _: &JsObject, _: &SlotCmd) -> Result<(), StepError> {
+                Err(StepError::new(409, "locked", "locked"))
+            }
+        }
+        let root =
+            std::env::temp_dir().join(format!("vm2-slot-hook-{}", super::super::power::uuid_v4()));
+        std::fs::create_dir_all(root.join("vms")).unwrap();
+        let (lc, _, _) = make_lifecycle(&root);
+        lc.write(
+            "vm-a-01",
+            &JsObject::new()
+                .with("id", "vm-a-01")
+                .with("status", "stopped"),
+        )
+        .await
+        .unwrap();
+        assert!(lc.policy.get().is_none());
+        assert!(lc.policy.set(Arc::new(Deny)).is_ok());
+        let err = lc.execute("vm-a-01", SlotCmd::Reload).await.unwrap_err();
+        assert_eq!(err.code, "locked");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

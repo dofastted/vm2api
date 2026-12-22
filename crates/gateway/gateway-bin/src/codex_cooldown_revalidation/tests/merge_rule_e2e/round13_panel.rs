@@ -221,6 +221,7 @@ pub(super) fn state(
 
 pub(super) fn auth() -> axum::Extension<AuthContext> {
     axum::Extension(AuthContext {
+        scope: None,
         kind: AuthKind::Session,
         user: Some("fake-admin".into()),
         role: Some("admin".into()),

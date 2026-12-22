@@ -29,6 +29,10 @@ use std::sync::Arc;
 pub trait SlotDataSource: Send + Sync {
     /// Raw vm.json records in listing order (`listVms` reads `readdirSync(vms/)`), `id == file name`.
     async fn records(&self) -> Vec<Value>;
+    /// Best-effort panel rows plus whether the source could enumerate every slot.
+    async fn records_snapshot(&self) -> (Vec<Value>, bool) {
+        (self.records().await, true)
+    }
     /// The live inputs of one list/detail build. `bypass` = `?refresh=1` (fresh reads).
     async fn inputs(&self, records: &[Value], bypass: bool) -> ListInputs;
     /// The inputs of the detail drawer (`buildVmDetail`). rev69 PANEL-7: Node probes the slot's
@@ -348,6 +352,9 @@ pub fn build_vm_list(
     pool_queue.insert("queue_max".into(), queue_max);
     let total = items.len();
     let mut data = Map::new();
+    if inputs.runtime_unavailable || total != listed.len() {
+        data.insert("stale".into(), Value::Bool(true));
+    }
     data.insert("items".into(), Value::Array(items));
     data.insert(
         "active_vm".into(),
@@ -573,11 +580,16 @@ async fn load_list(
     let key = list_key(svc, role, owner_user_id.as_deref());
     let data = svc.data.clone();
     let clock = svc.clock.clone();
+    let policy = svc
+        .lifecycle
+        .as_ref()
+        .and_then(|lc| lc.policy.get())
+        .cloned();
     svc.list_cache
         .get_or_load(&key, bypass, move || {
             Box::pin(async move {
                 let t0 = std::time::Instant::now();
-                let records = data.records().await;
+                let (records, complete) = data.records_snapshot().await;
                 let t_records = t0.elapsed();
                 let inputs = data.inputs(&records, bypass).await;
                 let t_inputs = t0.elapsed();
@@ -590,8 +602,31 @@ async fn load_list(
                     .join(" ");
                 let now = clock() as f64;
                 let n = records.len();
-                let built = tokio::task::spawn_blocking(move || {
-                    build_vm_list(&records, &inputs, role, owner_user_id.as_deref(), now)
+                let built = crate::swr::spawn_blocking_load(move || {
+                    let mut list =
+                        build_vm_list(&records, &inputs, role, owner_user_id.as_deref(), now);
+                    if !complete {
+                        list["data"]["stale"] = Value::Bool(true);
+                    }
+                    if let Some(policy) = policy
+                        && let Some(items) = list["data"]["items"].as_array_mut()
+                    {
+                        for (item, record) in items.iter_mut().zip(filter_for_role(
+                            &records,
+                            role,
+                            owner_user_id.as_deref(),
+                        )) {
+                            if let vm2_slot::jscompat_local::json::JsValue::Object(raw) =
+                                vm2_slot::json_bridge::from_serde(record)
+                                && let Some(state) = policy.state(&raw)
+                            {
+                                item["lifecycle"] = vm2_slot::json_bridge::to_serde(
+                                    &vm2_slot::jscompat_local::json::JsValue::Object(state),
+                                );
+                            }
+                        }
+                    }
+                    list
                 })
                 .await
                 .map_err(|e| e.to_string());

@@ -25,8 +25,7 @@ use crate::routes::spec::Method;
 use crate::state::PanelState;
 use crate::swr::{Loader, send_cached_json};
 use crate::usage::{
-    Query, UsageDeps, is_tenant, logs_owner, tenant_owner_or_sentinel, unavailable,
-    usage_log_filters,
+    Query, UsageDeps, is_tenant, logs_owner, tenant_id, unavailable, usage_log_filters,
 };
 use axum::Extension;
 use axum::body::Body;
@@ -223,16 +222,9 @@ impl Where {
         }
     }
     fn owner(&mut self, owner: Option<&str>) {
-        if let Some((_, id)) = owner_pred_pg(owner, 1) {
-            if let Some(scoped) = vm2_store::usage_logs_view::owner_key_scope(&id) {
-                let p = self.bind(scoped);
-                self.parts.push(format!("api_key_id = ANY({p}::text[])"));
-            } else {
-                let p = self.bind(id);
-                self.parts.push(format!(
-                    "(user_id = {p} OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = {p} AND deleted_at IS NULL) OR vm_owner_user_id = {p})"
-                ));
-            }
+        if let Some((predicate, id)) = owner_pred_pg(owner, self.params.len() + 1) {
+            self.bind(id);
+            self.parts.push(predicate);
         }
     }
 }
@@ -375,12 +367,12 @@ async fn repo_list_debug(
 ) -> Result<Vec<Value>, String> {
     let n = num_or(Some(&number_value(limit).to_string()), 20.0).clamp(1.0, 100.0) as i64;
     let c = d.store.db().heavy().await.map_err(|e| e.to_string())?;
-    let rows = match owner_pred_pg(owner, 1) {
+    let rows = match owner.map(js_trim).filter(|id| !id.is_empty()) {
         None => c
             .query("SELECT record_json FROM request_log_debug ORDER BY ts DESC LIMIT $1", &[&n])
             .await,
-        Some((_, id)) => {
-            if let Some(scoped) = vm2_store::usage_logs_view::owner_key_scope(&id) {
+        Some(id) => {
+            if let Some(scoped) = vm2_store::usage_logs_view::owner_key_scope(id) {
                 c.query(
                     "SELECT d.record_json FROM request_log_debug d JOIN usage_logs u ON u.request_id = d.request_id \
                      WHERE u.api_key_id = ANY($1::text[]) \
@@ -694,7 +686,7 @@ async fn detail(
         return unavailable();
     };
     let id = meta.path.rsplit('/').next().unwrap_or("").to_owned();
-    let owner = is_tenant(&auth).then(|| tenant_owner_or_sentinel(&auth));
+    let owner = tenant_id(&auth);
     match get_debug(&d, &id, owner.as_deref()).await {
         Ok(Some(rec)) => json(StatusCode::OK, &json!({ "ok": true, "item": rec })),
         Ok(None) => not_found(),
@@ -897,8 +889,7 @@ async fn attempts(
         return unavailable();
     };
     let id = raw_segment(&meta, 4);
-    if is_tenant(&auth) {
-        let owner = tenant_owner_or_sentinel(&auth);
+    if let Some(owner) = tenant_id(&auth) {
         match belongs_to_owner(&d, &id, &owner).await {
             Ok(true) => {}
             Ok(false) => return not_found(),

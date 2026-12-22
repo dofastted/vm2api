@@ -5,6 +5,7 @@ import type { FileRoutesById } from '@/routeTree.gen'
 export type ViewId =
   | 'overview'
   | 'cluster'
+  | 'machines'
   | 'vm'
   | 'import'
   | 'pools'
@@ -32,6 +33,7 @@ export type ViewId =
 export const VIEW_TITLES: Record<ViewId, string> = {
   overview: '总览',
   cluster: '集群',
+  machines: '机器',
   vm: '虚拟机',
   import: '导入',
   pools: '分组池',
@@ -87,6 +89,7 @@ export const ROUTE_VIEWS = {
   '/statistics': 'statistics',
   '/logs': 'logs',
   '/cluster': 'cluster',
+  '/machines': 'machines',
   '/vm': 'vm',
   // 账号生命周期独立成 lifecycles 视图（admin / super / user），租户后端按归属隔离；只读客户不开放。
   '/lifecycles': 'lifecycles',

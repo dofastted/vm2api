@@ -116,18 +116,11 @@ fn assert_concurrency(v: Option<&Value>) -> Result<i64, UserError> {
     }
 }
 
-fn assert_role(v: Option<&Value>) -> Result<String, UserError> {
+fn assert_role(state: &PanelState, v: Option<&Value>) -> Result<String, UserError> {
     let r = normalize_role(&string_or_empty_falsy(v));
-    if matches!(
-        r.as_str(),
-        "admin" | "super" | "user" | "gemini_viewer" | "pool_viewer"
-    ) {
-        Ok(r)
-    } else {
-        Err(UserError::new(
-            "invalid_role",
-            "角色必须是 admin / super / user / gemini_viewer / pool_viewer",
-        ))
+    match state.resolve_role(&r) {
+        crate::acl::PanelRole::Unknown => Err(UserError::new("invalid_role", "角色未注册")),
+        role => Ok(role.as_str().to_owned()),
     }
 }
 
@@ -280,7 +273,7 @@ async fn create_user(State(state): State<PanelState>, body: Body) -> Response {
     if body.is_null() {
         return store_failure(null_read("username"), "create_failed");
     }
-    match create(svc, &body).await {
+    match create(&state, svc, &body).await {
         Ok(rec) => json(
             StatusCode::CREATED,
             &ok(json!({ "item": public_user_view(&rec) })),
@@ -296,7 +289,11 @@ async fn create_user(State(state): State<PanelState>, body: Body) -> Response {
     }
 }
 
-async fn create(svc: &crate::services::PanelData, body: &Value) -> Result<UserRecord, UserError> {
+async fn create(
+    state: &PanelState,
+    svc: &crate::services::PanelData,
+    body: &Value,
+) -> Result<UserRecord, UserError> {
     let username = either(body, "username", "user");
     let password = either(body, "password", "pass");
     let role_in = prop(body, "role");
@@ -330,7 +327,7 @@ async fn create(svc: &crate::services::PanelData, body: &Value) -> Result<UserRe
         clamp_vm_create_quota(quota_in, 0.0)
     };
     let hash = crate::password::hash_password(&assert_password(password)?);
-    let role = assert_role(Some(&role_value))?;
+    let role = assert_role(state, Some(&role_value))?;
     let now = svc.store.now_iso();
     let input = UserInput {
         id: random_uuid(),
@@ -383,7 +380,7 @@ async fn update_user(
         Ok(b) => b,
         Err(e) => return store_failure(e, "update_failed"),
     };
-    let rec = match update(svc, &id, &patch_body, auth.user_id.as_deref()).await {
+    let rec = match update(&state, svc, &id, &patch_body, auth.user_id.as_deref()).await {
         Ok(Some(rec)) => rec,
         Ok(None) => {
             return json(
@@ -421,6 +418,7 @@ async fn update_user(
 
 /// `PanelUserStore.updateAsync(id, patch, { actorId })` + `_buildUpdatedUser`.
 async fn update(
+    state: &PanelState,
     svc: &crate::services::PanelData,
     id: &str,
     patch: &Value,
@@ -442,7 +440,7 @@ async fn update(
     };
     let mut next = input_from(&rec);
     if !is_nullish(role_in) {
-        let role = assert_role(role_in)?;
+        let role = assert_role(state, role_in)?;
         if rec.role == "admin" && role != "admin" && enabled_admins <= 1 {
             return Err(UserError::new("last_admin", "不能取消最后一个管理员"));
         }

@@ -1160,7 +1160,7 @@ class SessionLayoutTests(unittest.TestCase):
 class ProbeRegressionTests(unittest.TestCase):
     def test_project_candidates_are_filtered_before_fallback(self):
         placeholder = " DEFAULT-CLI-PROJECT "
-        for fn in (account.fetch_oauth_models, account.probe_oauth_validation_url):
+        for fn in (account.fetch_oauth_models,):
             fallback = None if fn is account.fetch_oauth_models else "aicode-consumers"
             for doc, cache, expected in (("synthetic-doc", "synthetic-cache", "synthetic-doc"),
                                          (placeholder, "synthetic-cache", "synthetic-cache"),
@@ -1170,7 +1170,6 @@ class ProbeRegressionTests(unittest.TestCase):
                     patch.object(account, "read_token", return_value=dict(unified_doc(), project_id=doc)),
                     patch.object(account, "_read_cached_project_id", return_value=cache),
                     patch.object(account, "_fetch_available_models_request", return_value=(403, {})) as fetch,
-                    patch.object(account, "_url_probe_outcome_from_http", return_value={"ok": False}),
                 ):
                     fn(None, "fixture", project_id=placeholder)
                     self.assertEqual(fetch.call_args.kwargs["project_id"], expected)
@@ -1270,11 +1269,12 @@ class ProbeRegressionTests(unittest.TestCase):
             fx.write(host.TOKEN_NAME_UNIFIED, original)
             (fx.token_dir / MARKER).touch(mode=0o600)
             result = account.probe_oauth(None, fx.dir, oauth_clients={"KIN_GEMINI_OAUTH_CLOUD_CLIENT_ID": CLOUD_ID})
-            self.assertTrue(result["token_refreshed"])
-            merged = fx.read(host.TOKEN_NAME_UNIFIED)
+            self.assertNotIn("token_refreshed", result)
+            self.assertEqual(fx.read(host.TOKEN_NAME_UNIFIED), original)
+            merged = account._merge_refreshed_token_doc(original, refreshed)
             self.assertEqual(merged["auth_method"], "consumer")
             self.assertEqual(merged["oauth_client_key"], "cloud")
-        self.assertCountEqual(calls, ["loadCodeAssist", "loadCodeAssist", "fetchAvailableModels", "retrieveUserQuotaSummary"])
+        self.assertEqual(calls, ["loadCodeAssist"])
         for hint in (
             {"auth_method": "gcp"}, {"auth_method": "enterprise"}, {"is_gcp_tos": True},
             {"wif_provider": "synthetic-provider"}, {"saved_wif_provider": "synthetic-provider"},

@@ -67,6 +67,8 @@ pub struct P7Deps {
     pub cluster: Option<Arc<dyn crate::handlers::cluster::ClusterApi>>,
     /// The cluster routes' read cache (`cachedRead`, container TTY cache).
     pub cluster_cache: Arc<crate::handlers::cluster::ClusterCache>,
+    /// Plain machines (`/api/panel/machines/*`).
+    pub machines: Option<Arc<vm2_cluster::machines::Machines>>,
 }
 
 /// No slots.

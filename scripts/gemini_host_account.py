@@ -2163,7 +2163,7 @@ def _refresh_error_account(refresh_res):
     if isinstance(refresh_res, dict) and refresh_res.get("state") == "reauth_required":
         return checked(
             "reauth_required",
-            error_code="gemini_oauth_required",
+            error_code="invalid_grant" if err == "invalid_grant" else "gemini_oauth_required",
             error_message=err_msg or "Google OAuth 凭证刷新被拒绝，请重新完成授权",
             http_status=http_status if isinstance(http_status, int) and http_status > 0 else 401,
             error_kind=err_kind or "grant_revoked",
@@ -2264,71 +2264,13 @@ def probe_oauth(
             error_kind="grant_revoked",
         )
     init = _InitEvidence(init_progress) if stage == "init" else None
-    result = _probe_profile_token(proxy_url, profile, token, oauth_clients, platform, stage, agy_cli, init)
+    result = probe_oauth_token(
+        proxy_url, token, platform=platform, stage=stage, cli_build=_agy_cli_build(agy_cli),
+        onboarded={}, **({"init": init} if init is not None else {}),
+    )
     if init is not None:
         # A failed refresh must not discard the first read's identity or eligibility evidence.
         result.update(init.summary)
-    return result
-
-
-def _probe_profile_token(proxy_url, profile, token, oauth_clients, platform, stage, agy_cli, init):
-    refreshed_already = False
-    token_refreshed = False
-    pre_refresh_error = None
-    has_refresh = _token_has_refresh(token)
-    configured_clients = _resolve_oauth_clients(oauth_clients)
-    at_expired = _token_needs_refresh(token, skew_seconds=0)
-    if _token_needs_refresh(token):
-        if not configured_clients:
-            if at_expired and has_refresh:
-                return _refresh_error_account({"state": "error", "error": "oauth_client_not_configured"})
-        elif has_refresh:
-            res_token, refresh_res, did_refresh = _refresh_profile_token_locked(
-                proxy_url, profile, token, oauth_clients=oauth_clients
-            )
-            if res_token is not None:
-                token = res_token
-                refreshed_already = True
-                if did_refresh:
-                    token_refreshed = True
-            elif isinstance(refresh_res, dict):
-                if at_expired or refresh_res.get("state") == "reauth_required":
-                    return _refresh_error_account(refresh_res)
-                pre_refresh_error = refresh_res
-    # A profile read is an AGY login: eligibility goes out with the installed AGY's identity.
-    # `onboarded` keeps a token-refresh retry from activating the account a second time.
-    probe_kwargs = {
-        "platform": platform,
-        "stage": stage,
-        "cli_build": _agy_cli_build(agy_cli),
-        "onboarded": {},
-    }
-    if init is not None:
-        probe_kwargs["init"] = init
-    result = probe_oauth_token(proxy_url, token, **probe_kwargs)
-    if result.get("state") == "reauth_required" and not refreshed_already:
-        if pre_refresh_error is not None:
-            return _refresh_error_account(pre_refresh_error)
-        if has_refresh:
-            if not configured_clients:
-                return _refresh_error_account({"state": "error", "error": "oauth_client_not_configured"})
-            stale_access = _token_access_value(token)
-            res_token, refresh_res, did_refresh = _refresh_profile_token_locked(
-                proxy_url,
-                profile,
-                token,
-                oauth_clients=oauth_clients,
-                force=(stale_access is None),
-                stale_access_token=stale_access,
-            )
-            if res_token is not None:
-                if did_refresh:
-                    token_refreshed = True
-                result = probe_oauth_token(proxy_url, res_token, **probe_kwargs)
-            elif isinstance(refresh_res, dict):
-                return _refresh_error_account(refresh_res)
-    if token_refreshed and isinstance(result, dict):
-        result = {**result, "token_refreshed": True}
     return result
 
 
@@ -2413,320 +2355,6 @@ def fetch_oauth_models(proxy_url, profile, *, project_id=None, oauth_clients=Non
         "reauth_required" if status == 401 else "error",
         **err_info,
     )
-
-
-_PROBE_NON_TEXT_MODEL_RE = re.compile(
-    r"(?:image|imagen|tts|embedding|embed|banana|veo|audio|live|tab_)",
-    re.IGNORECASE,
-)
-_PROBE_BARE_CODENAME_RE = re.compile(
-    r"gemini-(?:4-(?:hydrogen|neon|argon|carbon|helium)|helium)\Z",
-    re.IGNORECASE,
-)
-_PROBE_NUM_PLACEHOLDER_RE = re.compile(r"M[0-9]+")
-
-
-def _select_probe_generation_models(available_models, model_hint=None):
-    clean_hint = model_hint.strip() if isinstance(model_hint, str) else ""
-    if clean_hint.startswith("models/"):
-        clean_hint = clean_hint[len("models/") :]
-    if not MODEL.fullmatch(clean_hint):
-        clean_hint = ""
-
-    raw_models = (
-        available_models.get("models")
-        if isinstance(available_models, dict) and isinstance(available_models.get("models"), dict)
-        else {}
-    )
-    entries = []
-    for name, info in list(raw_models.items())[:128]:
-        if not MODEL.fullmatch(name) or not isinstance(info, dict):
-            continue
-        provider = classify_model_provider(name, info.get("modelProvider"))
-        if provider != "google" or _PROBE_NON_TEXT_MODEL_RE.search(name):
-            continue
-        entries.append((name, info))
-    available_set = {name for name, _ in entries}
-
-    def sort_key(item):
-        name, info = item
-        lower = name.lower()
-        placeholder = str(info.get("model") or "")
-        is_alias_placeholder = bool(
-            placeholder and not _PROBE_NUM_PLACEHOLDER_RE.search(placeholder)
-        )
-        recommended_rank = 0 if info.get("recommended") is not False else 1
-        flash_low_rank = 0 if ("flash" in lower and "low" in lower) else 1
-        flash_lite_rank = 0 if "flash-lite" in lower else 1
-        flash_rank = 0 if "flash" in lower else 1
-        low_rank = 0 if lower.endswith("-low") else 1
-        return (
-            1 if (is_alias_placeholder and len(entries) > 1) else 0,
-            recommended_rank,
-            flash_low_rank,
-            flash_lite_rank,
-            flash_rank,
-            low_rank,
-            lower,
-        )
-
-    ranked_available = [name for name, _ in sorted(entries, key=sort_key)]
-    candidates = []
-
-    def add_candidate(m):
-        if isinstance(m, str) and MODEL.fullmatch(m) and m not in candidates:
-            candidates.append(m)
-
-    for m in ranked_available[:2]:
-        add_candidate(m)
-    if clean_hint:
-        if _PROBE_BARE_CODENAME_RE.fullmatch(clean_hint):
-            suffixed = f"{clean_hint}-low"
-            if suffixed in available_set or not ranked_available:
-                add_candidate(suffixed)
-        if clean_hint in available_set:
-            add_candidate(clean_hint)
-    add_candidate("gemini-3.8-flash-low")
-    add_candidate("gemini-3.5-flash-lite")
-    if clean_hint:
-        add_candidate(clean_hint)
-    return candidates[:3]
-
-
-def _resolve_probe_user_agent(token):
-    candidates = []
-    if isinstance(token, dict):
-        for key in ("principal_email", "email", "id_token_email"):
-            if isinstance(token.get(key), str) and token[key].strip():
-                candidates.append(token[key].strip())
-        cred = token.get("token") if isinstance(token.get("token"), dict) else {}
-        if isinstance(cred.get("id_token"), str):
-            em = _email_from_id_token(cred["id_token"])
-            if em:
-                candidates.append(em)
-    for email in candidates:
-        if "@" in email:
-            domain = email.rsplit("@", 1)[-1].lower()
-            if domain not in ("gmail.com", "googlemail.com"):
-                return "jetski"
-            return "antigravity"
-    return "antigravity"
-
-
-def _build_probe_v1internal_envelope(project_id, model, user_agent):
-    conv_id = secrets.token_hex(8)
-    traj_id = secrets.token_hex(4)
-    ts_ms = int(time.time() * 1000)
-    return {
-        "project": project_id,
-        "requestId": f"agent/{conv_id}/{ts_ms}/{traj_id}/1",
-        "request": {
-            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
-            "systemInstruction": {
-                "role": "user",
-                "parts": [{"text": "You are Antigravity, a helpful assistant."}],
-            },
-            "generationConfig": {"maxOutputTokens": 10, "temperature": 0.0},
-            "sessionId": f"probe-{conv_id}",
-        },
-        "model": model,
-        "userAgent": user_agent,
-    }
-
-
-def _url_probe_outcome_from_http(status, data):
-    if status != 403 or _is_proxy_edge_response(status, data):
-        return None
-    err_info = classify_http_error(status, data)
-    v_url = err_info.get("validation_url")
-    a_url = err_info.get("appeal_url")
-    if not v_url and not a_url:
-        return None
-    out = {"ok": True}
-    if v_url:
-        out["validation_url"] = v_url
-    if a_url:
-        out["appeal_url"] = a_url
-    if err_info.get("upstream_reason"):
-        out["upstream_reason"] = err_info["upstream_reason"]
-    return out
-
-
-def probe_oauth_validation_url(
-    proxy_url,
-    profile,
-    *,
-    model=None,
-    project_id=None,
-    oauth_clients=None,
-    platform=None,
-):
-    """Best-effort bound-proxy Code Assist probe to extract a 403 VALIDATION_REQUIRED URL."""
-    token = read_token(profile)
-    if token is None:
-        return {"ok": False}
-    refreshed_already = False
-    if _token_needs_refresh(token):
-        if _resolve_oauth_clients(oauth_clients) and _token_has_refresh(token):
-            res_token, _, _ = _refresh_profile_token_locked(
-                proxy_url, profile, token, oauth_clients=oauth_clients
-            )
-            if res_token is not None:
-                token = res_token
-                refreshed_already = True
-
-    access_token = _token_access_value(token)
-    if not isinstance(access_token, str) or not ACCESS_TOKEN_RE.fullmatch(access_token):
-        return {"ok": False}
-
-    effective_project = _probe_project(profile, token, project_id) or "aicode-consumers"
-    os_type = _normalize_platform(platform)
-    hub_ua = build_hub_user_agent(os_type)
-    headers = _code_assist_headers(f"Authorization: Bearer {access_token}", hub_ua)
-    oa_user_agent = _resolve_probe_user_agent(token)
-
-    def _try_force_refresh_once():
-        nonlocal token, access_token, headers, refreshed_already
-        if refreshed_already or not (_resolve_oauth_clients(oauth_clients) and _token_has_refresh(token)):
-            return False
-        refreshed_already = True
-        res_token, _, _ = _refresh_profile_token_locked(
-            proxy_url,
-            profile,
-            token,
-            oauth_clients=oauth_clients,
-            force=True,
-            stale_access_token=access_token,
-        )
-        new_access = _token_access_value(res_token)
-        if not isinstance(new_access, str) or not ACCESS_TOKEN_RE.fullmatch(new_access):
-            return False
-        token = res_token
-        access_token = new_access
-        headers = _code_assist_headers(f"Authorization: Bearer {access_token}", hub_ua)
-        return True
-
-    models_status, models_data = _fetch_available_models_request(
-        proxy_url,
-        headers,
-        project_id=effective_project,
-        prefer_empty_body=False,
-        timeout=5,
-        bases=(CODE_ASSIST_DAILY, CODE_ASSIST_SANDBOX, CODE_ASSIST),
-    )
-    if models_status == 401 and _try_force_refresh_once():
-        models_status, models_data = _fetch_available_models_request(
-            proxy_url,
-            headers,
-            project_id=effective_project,
-            prefer_empty_body=False,
-            timeout=5,
-            bases=(CODE_ASSIST_DAILY, CODE_ASSIST_SANDBOX, CODE_ASSIST),
-        )
-    hit = _url_probe_outcome_from_http(models_status, models_data)
-    if hit is not None:
-        return hit
-
-    candidate_models = _select_probe_generation_models(models_data, model_hint=model)
-    probe_endpoints = (
-        (CODE_ASSIST_DAILY, "streamGenerateContent?alt=sse", True),
-        (CODE_ASSIST_SANDBOX, "streamGenerateContent?alt=sse", True),
-        (CODE_ASSIST, "streamGenerateContent?alt=sse", True),
-        (CODE_ASSIST_DAILY, "generateContent", False),
-    )
-    stop_generation_probe = False
-    for candidate_model in candidate_models:
-        if stop_generation_probe:
-            break
-        gen_body = _build_probe_v1internal_envelope(
-            effective_project, candidate_model, oa_user_agent
-        )
-        for base_url, action_suffix, is_stream in probe_endpoints:
-            status, data = _post_code_assist_probe(
-                proxy_url,
-                base_url + action_suffix,
-                headers,
-                gen_body,
-                timeout=6,
-                stream_probe=is_stream,
-            )
-            if status == 401 and _try_force_refresh_once():
-                status, data = _post_code_assist_probe(
-                    proxy_url,
-                    base_url + action_suffix,
-                    headers,
-                    gen_body,
-                    timeout=6,
-                    stream_probe=is_stream,
-                )
-            hit = _url_probe_outcome_from_http(status, data)
-            if hit is not None:
-                return hit
-            if status == 200:
-                stop_generation_probe = True
-                break
-            if status in (400, 404):
-                if is_stream and base_url == CODE_ASSIST_DAILY:
-                    # Try non-streaming generateContent on daily once for model/endpoint parity.
-                    fallback_st, fallback_data = _post_code_assist_probe(
-                        proxy_url,
-                        CODE_ASSIST_DAILY + "generateContent",
-                        headers,
-                        gen_body,
-                        timeout=6,
-                        stream_probe=False,
-                    )
-                    hit = _url_probe_outcome_from_http(fallback_st, fallback_data)
-                    if hit is not None:
-                        return hit
-                break
-            if status == 403 and not _is_proxy_edge_response(status, data):
-                # Upstream returned a definitive 403 without any action URL; no need to hammer prod/sandbox.
-                stop_generation_probe = True
-                break
-
-    project_body = {"project": effective_project} if effective_project else {}
-    summary_status, summary_data = _fetch_quota_summary_request(
-        proxy_url,
-        headers,
-        project_body,
-        timeout=5,
-        bases=(CODE_ASSIST_DAILY, CODE_ASSIST_SANDBOX),
-    )
-    hit = _url_probe_outcome_from_http(summary_status, summary_data)
-    if hit is not None:
-        return hit
-
-    metadata = {
-        "metadata": {
-            "ideName": "antigravity",
-            "ideType": "ANTIGRAVITY",
-            "ideVersion": ANTIGRAVITY_VERSION,
-            "platform": "WINDOWS_AMD64" if os_type == "windows" else "LINUX_AMD64",
-            "pluginType": "GEMINI",
-        }
-    }
-    assist_status, assist_data = get_json(
-        proxy_url,
-        CODE_ASSIST_DAILY + "loadCodeAssist",
-        headers,
-        metadata,
-        timeout=5,
-    )
-    if assist_status == 200 and isinstance(assist_data, dict):
-        _, v_url = parse_ineligibility(assist_data)
-        v_url = v_url or verification_url(assist_data)
-        if v_url:
-            return {
-                "ok": True,
-                "validation_url": v_url,
-                "upstream_reason": "VALIDATION_REQUIRED",
-            }
-    else:
-        hit = _url_probe_outcome_from_http(assist_status, assist_data)
-        if hit is not None:
-            return hit
-    return {"ok": False}
 
 
 def _code_assist_headers(auth_header, user_agent, *, consumer_track=False):
@@ -3278,8 +2906,6 @@ def probe_oauth_token(
         account["is_gcp_tos"] = is_gcp_tos_val
     if has_firebase_id_token:
         account["has_firebase_id_token"] = True
-    if eligibility:
-        account["eligibility"] = eligibility
     if validation_url:
         account["validation_url"] = validation_url
     paid = assist_data.get("paidTier")
@@ -3343,41 +2969,8 @@ def probe_oauth_token(
             catalog = model_catalog(model_data)
             if catalog:
                 account["model_catalog"] = catalog
-            if (
-                account.get("eligibility") == "client_unsupported"
-                and account.get("models")
-            ):
-                account.pop("eligibility", None)
-        if summary is not None:
-            if summary_status == 200:
-                account["quota_groups"] = quota_groups(summary_data)
-            elif summary_status == 403:
-                summary_err = classify_http_error(summary_status, summary_data)
-                summary_elig = summary_err.get("eligibility")
-                # fetchQuotaSummary is a secondary quota endpoint that can return
-                # transient/false 403 VALIDATION_REQUIRED even on active paid/current
-                # accounts whose loadCodeAssist and fetchAvailableModels both succeed.
-                # Keep only a safe validation_url hint in that case; real inference 403
-                # will still mark verification_required through the inference failure path.
-                suppress_summary_verification = (
-                    summary_elig == "verification_required"
-                    and model_status == 200
-                    and bool(account.get("models"))
-                    and not account.get("eligibility")
-                )
-                if summary_err.get("validation_url") and not account.get("validation_url"):
-                    account["validation_url"] = summary_err["validation_url"]
-                if not suppress_summary_verification:
-                    if summary_elig and not account.get("eligibility"):
-                        account["eligibility"] = summary_elig
-                    if summary_err.get("upstream_reason") and not account.get("upstream_reason"):
-                        account["upstream_reason"] = summary_err["upstream_reason"]
-                    if summary_err.get("appeal_url") and not account.get("appeal_url"):
-                        account["appeal_url"] = summary_err["appeal_url"]
-                    if not account.get("error_code"):
-                        account["error_code"] = summary_err["error_code"]
-                        account["error_message"] = summary_err["error_message"]
-                        account["http_status"] = 403
+        if summary_status == 200:
+            account["quota_groups"] = quota_groups(summary_data)
     has_rate_limit = onboard_rate_limited is not None or 429 in (
         user_status,
         assist_status,
@@ -3436,8 +3029,6 @@ def probe_oauth_token(
             account["http_status"] = err_info["http_status"]
             if failed_pair[0] == 429:
                 account["error_kind"] = "rate_limited"
-            if err_info.get("eligibility") and not account.get("eligibility"):
-                account["eligibility"] = err_info["eligibility"]
             if err_info.get("upstream_reason") and not account.get("upstream_reason"):
                 account["upstream_reason"] = err_info["upstream_reason"]
             if err_info.get("validation_url") and not account.get("validation_url"):
@@ -3692,19 +3283,6 @@ if __name__ == "__main__":
             agy_cli=request.get("agy_cli"),
             init_progress=request.get("init_progress") is True,
         )
-    elif sys.argv[1] == "oauth-token-refresh":
-        raw_skew = request.get("skew_seconds", DEFAULT_TOKEN_REFRESH_SKEW_SECONDS)
-        try:
-            skew_seconds = max(0, min(int(raw_skew), 3600))
-        except (TypeError, ValueError):
-            skew_seconds = DEFAULT_TOKEN_REFRESH_SKEW_SECONDS
-        result = refresh_profile_oauth_token(
-            request["proxy_url"],
-            sys.argv[2],
-            oauth_clients=request.get("oauth_clients"),
-            skew_seconds=skew_seconds,
-            force=bool(request.get("force")),
-        )
     elif sys.argv[1] == "oauth-models":
         oauth_meta = request.get("oauth_token")
         project_hint = (
@@ -3714,15 +3292,6 @@ if __name__ == "__main__":
             request["proxy_url"],
             sys.argv[2],
             project_id=project_hint,
-            oauth_clients=request.get("oauth_clients"),
-            platform=request.get("platform"),
-        )
-    elif sys.argv[1] == "oauth-validation-url":
-        result = probe_oauth_validation_url(
-            request["proxy_url"],
-            sys.argv[2],
-            model=request.get("model"),
-            project_id=request.get("project_id"),
             oauth_clients=request.get("oauth_clients"),
             platform=request.get("platform"),
         )

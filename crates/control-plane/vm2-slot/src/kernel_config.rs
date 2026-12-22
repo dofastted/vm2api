@@ -1829,6 +1829,16 @@ fn prepare_run_dir(run_dir: &str, owner: FileOwner, privilege: Privilege) -> std
     crate::runfiles::ensure_run_dir(run_dir, owner, privilege)
 }
 
+/// Whether this host can serve the guest kernel over vhost-vsock. A local custom-erofs
+/// KVM slot written without `listen_vsock_port` is unreachable after its next restart.
+pub fn host_vhost_vsock_usable() -> bool {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(concat!("/dev", "/vhost-vsock"))
+        .is_ok()
+}
+
 /// `writeKernelConfig(projectRoot, vm, opts)` for a local slot.
 pub fn write_kernel_config(
     ctx: &KernelCtx<'_>,

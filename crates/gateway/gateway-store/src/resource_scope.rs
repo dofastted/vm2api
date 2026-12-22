@@ -154,3 +154,76 @@ impl ApiKeyAuthRecord {
         (origin, scope)
     }
 }
+
+/// A positive node allowlist. Explicit emptiness is a denial, including for legacy keys
+/// whose empty scheduler allowlist normally means unrestricted.
+#[derive(Default, Clone, Debug)]
+pub struct ScopeOverride {
+    pub nodes: HashSet<scheduler_proto::NodeKey>,
+}
+
+impl ScopeOverride {
+    pub fn restrict_routes(&self, routes: &mut Vec<ResourceRoute>) {
+        for route in routes.iter_mut() {
+            route.node_keys.retain(|key| self.nodes.contains(key));
+        }
+        routes.retain(|route| !route.node_keys.is_empty());
+    }
+    pub fn narrow(&self, scope: &mut ApiKeyScope) {
+        if scope.allowed_node_keys.is_empty() && scope.resource_routes.is_empty() {
+            scope.allowed_node_keys.extend(self.nodes.iter().cloned());
+            scope.allowed_node_keys.sort();
+        } else {
+            scope
+                .allowed_node_keys
+                .retain(|key| self.nodes.contains(key));
+        }
+        self.restrict_routes(&mut scope.resource_routes);
+        if scope.allowed_node_keys.is_empty() {
+            scope
+                .allowed_node_keys
+                .push(crate::NO_ELIGIBLE_NODE_SENTINEL.into());
+        }
+    }
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+    use crate::KeyScopeOverlay;
+    struct Empty;
+    impl KeyScopeOverlay for Empty {}
+    struct OnlyA;
+    impl KeyScopeOverlay for OnlyA {
+        fn resolve(&self, _: &ApiKeyAuthRecord, _: &ConfigSnapshot) -> Option<ScopeOverride> {
+            Some(ScopeOverride {
+                nodes: HashSet::from(["codex_vm:a".into()]),
+            })
+        }
+        fn delegate_to_node(&self, family: ModelFamily) -> bool {
+            family == ModelFamily::Gemini
+        }
+    }
+    #[test]
+    fn scope_overlay_only_intersects_existing_routes_and_never_widens_empty_results() {
+        let key = ApiKeyAuthRecord::default();
+        let snapshot: ConfigSnapshot =
+            serde_json::from_value(serde_json::json!({"nodes":[],"pools":[]})).unwrap();
+        assert!(Empty.resolve(&key, &snapshot).is_none());
+        assert!(!Empty.delegate_to_node(ModelFamily::Gemini));
+        assert!(OnlyA.delegate_to_node(ModelFamily::Gemini));
+        let overlay = OnlyA.resolve(&key, &snapshot).unwrap();
+        let mut scope = ApiKeyScope::default();
+        overlay.narrow(&mut scope);
+        assert_eq!(scope.allowed_node_keys, ["codex_vm:a"]);
+        scope.allowed_node_keys = vec!["codex_vm:b".into()];
+        scope.resource_routes = vec![ResourceRoute {
+            pool_id: "p".into(),
+            node_keys: scope.allowed_node_keys.clone(),
+            preferred: true,
+        }];
+        overlay.narrow(&mut scope);
+        assert!(scope.resource_routes.is_empty());
+        assert_eq!(scope.allowed_node_keys, [crate::NO_ELIGIBLE_NODE_SENTINEL]);
+    }
+}

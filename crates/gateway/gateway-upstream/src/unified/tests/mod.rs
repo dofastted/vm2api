@@ -352,8 +352,8 @@ async fn gemini_client_terms_rejections_stop_the_account_without_a_ban() {
 }
 
 #[test]
-fn http_200_sse_gemini_verification_required_sets_auth_dead_and_locks_node() {
-    gemini_policy_and_tools::http_200_sse_gemini_verification_required_sets_auth_dead_and_locks_node();
+fn http_200_sse_gemini_business_verification_does_not_lock_node() {
+    gemini_policy_and_tools::http_200_sse_gemini_business_verification_does_not_lock_node();
 }
 
 #[test]

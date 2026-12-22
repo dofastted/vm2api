@@ -68,6 +68,7 @@ fn key_not_found() -> Response {
 /// `httpStatusForPoolError(err)`.
 fn pool_error_status(code: &str) -> StatusCode {
     match code {
+        "scope_denied" => StatusCode::FORBIDDEN,
         "pool_not_found" | "vm_pool_not_found" => StatusCode::NOT_FOUND,
         "scheduler_pool_name_taken"
         | "scheduler_pool_slug_taken"
@@ -181,6 +182,8 @@ macro_rules! db {
 async fn pool_delete(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
+    delegated: Option<Extension<crate::app::IntegrationDelegated>>,
+    permissions: Option<Extension<crate::app::IntegrationPermissions>>,
     body: Body,
 ) -> Response {
     let deps = deps!(state);
@@ -198,6 +201,13 @@ async fn pool_delete(
         .map(|s| vm2_store::jscompat_local::js_trim(&s).to_owned())
         .filter(|s| !s.is_empty());
     let bound = db!(repo.count_bound_keys(&id).await);
+    let allow_key_changes = delegated.is_none() || permissions.is_some_and(|p| p.manage_all_keys);
+    if !allow_key_changes && (bound > 0 || force || migrate.is_some()) {
+        return pool_failure(
+            &StoreError::rejected("scope_denied", "需要 keys:write 和 keys:global 权限"),
+            "delete_pool_failed",
+        );
+    }
     let active = db!(repo.count_active_keys(&id).await);
     if bound > 0 && !force && migrate.is_none() {
         return json(
@@ -219,7 +229,7 @@ async fn pool_delete(
         );
     }
     let deleted = match repo
-        .remove_with_options(&id, force, migrate.as_deref())
+        .remove_with_key_permission(&id, force, migrate.as_deref(), allow_key_changes)
         .await
     {
         Ok(c) => c.publish(deps.store.cache().as_ref()),

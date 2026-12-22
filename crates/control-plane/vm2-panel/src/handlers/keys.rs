@@ -662,7 +662,10 @@ fn store_err(e: vm2_store::StoreError) -> KeyError {
     }
     match e {
         vm2_store::StoreError::Rejected {
-            code: code @ ("image_billing_inflight" | "image_key_binding_conflict"),
+            code:
+                code @ ("image_billing_inflight"
+                | "image_key_binding_conflict"
+                | "image_config_conflict"),
             message,
         } => KeyError::new(code, message).with_status(409),
         vm2_store::StoreError::Rejected { code, message } => KeyError::new(code, message),
@@ -977,39 +980,10 @@ async fn list_keys(
         Ok(d) => d,
         Err(e) => return e.into_response(),
     };
-    let (afo_user_id, afo_key_role) = afo_list_filters(&auth, &meta);
-    let loader_state = state.clone();
-    list_keys_with_loader(data, &auth, &meta, move |data, auth, filter_owner| {
-        let state = loader_state.clone();
-        let afo_user_id = afo_user_id.clone();
-        let afo_key_role = afo_key_role.clone();
-        async move {
-            build_key_list(
-                &state,
-                &data,
-                &auth,
-                filter_owner.as_deref(),
-                afo_user_id.as_deref(),
-                afo_key_role.as_deref(),
-            )
-            .await
-        }
+    list_keys_with_loader(data, &auth, &meta, |data, auth, filter_owner| async move {
+        build_key_list(&data, &auth, filter_owner.as_deref()).await
     })
     .await
-}
-
-/// Admin-only `?afo_user_id=` / `?afo_key_role=` list filters (part of the SWR cache key).
-fn afo_list_filters(auth: &AuthContext, meta: &RequestMeta) -> (Option<String>, Option<String>) {
-    if auth.identity().role.as_str() != "admin" {
-        return (None, None);
-    }
-    let user_id = search_param(&meta.search, "afo_user_id")
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let key_role = search_param(&meta.search, "afo_key_role")
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-    (user_id, key_role)
 }
 
 async fn list_keys_with_loader<F, Fut>(
@@ -1025,7 +999,7 @@ where
     let ident = auth.identity();
     let admin = ident.role.as_str() == "admin";
     let filter_owner = if admin {
-        normalize_owner_id(
+        ks::normalize_key_owner_id(
             search_param(&meta.search, "owner_id")
                 .map(Value::String)
                 .as_ref(),
@@ -1033,7 +1007,6 @@ where
     } else {
         None
     };
-    let (filter_afo_user_id, filter_afo_key_role) = afo_list_filters(auth, meta);
     let bypass = search_param(&meta.search, "refresh").as_deref() == Some("1");
     let cache_params = json!({
         "delegated": is_delegated(auth),
@@ -1041,8 +1014,6 @@ where
         "role": ident.role.as_str(),
         "panelUserId": normalize_owner_id(auth.user_id.as_ref().map(|s| json!(s)).as_ref()),
         "filterOwner": filter_owner,
-        "filterAfoUserId": filter_afo_user_id,
-        "filterAfoKeyRole": filter_afo_key_role,
     });
     let data_owned = data.clone();
     let auth_owned = auth.clone();
@@ -1069,51 +1040,13 @@ where
     }
 }
 
-async fn is_afo_mode_enabled(state: &PanelState) -> bool {
-    if let Some(env_mode) = state.config.env.get("VM2API_BACKEND_MODE") {
-        let m = env_mode.trim().to_ascii_lowercase();
-        if m == "afo" {
-            return true;
-        }
-        if m == "standalone" {
-            return false;
-        }
-    }
-    state
-        .settings
-        .get("afo_backend_mode")
-        .await
-        .ok()
-        .flatten()
-        .and_then(|v| {
-            v.get("mode")
-                .and_then(Value::as_str)
-                .map(|s| s.eq_ignore_ascii_case("afo"))
-        })
-        .unwrap_or(false)
-}
-
-fn invalidate_afo_cache(data: &PanelData) {
-    data.store
-        .cache()
-        .invalidate(vm2_store::cache::Invalidation::prefixes(["afo:"]));
-}
-
 async fn build_key_list(
-    state: &PanelState,
     data: &PanelData,
     auth: &AuthContext,
     filter_owner: Option<&str>,
-    filter_afo_user_id: Option<&str>,
-    filter_afo_key_role: Option<&str>,
 ) -> Result<Value, NoData> {
     // `liveInflightByKey` is collected before the key rows are read (panel-routes.mjs:3655).
     let live_inflight = data.key_inflight.live_inflight_by_key();
-    let afo_meta_map = state
-        .afo_key_meta
-        .get_all_map(false)
-        .await
-        .map_err(|_| NoData)?;
     let rows = data
         .store
         .api_keys()
@@ -1129,26 +1062,11 @@ async fn build_key_list(
             continue;
         }
         let mut view = public_key_view(&rec, false, data);
-        let afo_meta = afo_meta_map.get(&r.id);
         if r.key_mode == "image_only" {
             image::add_policy(&mut view, r, pools);
         }
         if let Some(f) = filter_owner {
-            if normalize_owner_id(view.get("owner_id")).as_deref() != Some(f) {
-                continue;
-            }
-        }
-        if let Some(want_uid) = filter_afo_user_id {
-            let got = afo_meta
-                .and_then(|m| m.get("afo_user_id"))
-                .and_then(Value::as_str);
-            if got != Some(want_uid) {
-                continue;
-            }
-        }
-        if let Some(want_role) = filter_afo_key_role {
-            let got = afo_meta.and_then(|m| m.get("role")).and_then(Value::as_str);
-            if got != Some(want_role) {
+            if ks::normalize_key_owner_id(view.get("owner_id")).as_deref() != Some(f) {
                 continue;
             }
         }
@@ -1178,18 +1096,7 @@ async fn build_key_list(
         raw_by_id.insert(r.id.clone(), rec);
         mine.push(view);
     }
-    let keys: Vec<Map<String, Value>> = enrich_with_pools(data, mine, &raw_by_id)
-        .await
-        .into_iter()
-        .map(|k| {
-            let id = k.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
-            match crate::afo_key_meta::attach_afo_key_meta(Value::Object(k), afo_meta_map.get(&id))
-            {
-                Value::Object(m) => m,
-                _ => Map::new(),
-            }
-        })
-        .collect();
+    let keys = enrich_with_pools(data, mine, &raw_by_id).await;
     let active = keys
         .iter()
         .filter(|k| k.get("status") == Some(&json!("active")))
@@ -1330,64 +1237,88 @@ async fn reset_quota(
         Ok(d) => d,
         Err(e) => return e.into_response(),
     };
-    if let Err(r) = owned(data, &auth, &id).await {
-        return *r;
-    }
-    // P1-G: Targeted column update (zeroes quota + restores quota_exhausted -> active + updated_at)
-    // without rewriting unrelated metadata columns or taking a pool advisory lock!
-    let now_iso = data.store.now_iso();
-    match data
-        .store
-        .api_keys()
-        .reset_quota_columns(&id, &now_iso)
-        .await
-        .map_err(store_err)
-    {
-        Ok(Some(updated)) => {
-            data.key_list_cache.clear();
-            let v = rec_json(&updated);
-            json(
-                StatusCode::OK,
-                &json!({ "ok": true, "item": Value::Object(public_key_view(&v, false, data)) }),
-            )
-        }
+    let rec = match owned(data, &auth, &id).await {
+        Ok(r) => r,
+        Err(r) => return *r,
+    };
+    match apply_update(data, &rec, &json!({ "reset_quota": true }), None).await {
+        Ok(Some(updated)) => json(
+            StatusCode::OK,
+            &json!({ "ok": true, "item": Value::Object(public_key_view(&updated, false, data)) }),
+        ),
         Ok(None) => not_found(),
         Err(e) => key_failure(e, None),
     }
+}
+
+fn prepare_key_write(
+    state: &PanelState,
+    data: &PanelData,
+    auth: &AuthContext,
+    existing: Option<&Value>,
+    body: &mut Value,
+    deleting: bool,
+) -> Result<PanelData, KeyError> {
+    let mut prepared = data.clone();
+    if let Some(ext) = &state.extension
+        && let Some(hook) = ext.prepare_key(
+            crate::ext::KeyWriteContext {
+                auth,
+                existing,
+                deleting,
+            },
+            body,
+        )?
+    {
+        prepared.store = data.store.with_key_hook(hook);
+    }
+    Ok(prepared)
 }
 
 /// `DELETE /api/panel/api-keys/:id`.
 async fn delete_key(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
+    Extension(meta): Extension<RequestMeta>,
     Path(id): Path<String>,
 ) -> Response {
     let data = match data_of(&state) {
         Ok(d) => d,
         Err(e) => return e.into_response(),
     };
-    if let Err(r) = owned(data, &auth, &id).await {
-        return *r;
-    }
-    // Atomically delete api_keys row + archive afo_key_meta -> afo_key_meta_archive in one PG tx,
-    // immediately publish canonical `apikey:` / `apikey:auth:` / bindings invalidations BEFORE the
-    // fallible runtime refresh barrier (`P1-12`), and clear key list cache even on refresh error.
-    match state
-        .afo_key_meta
-        .delete_key_and_archive_pg(&data.store, &id)
-        .await
+    let current = match owned(data, &auth, &id).await {
+        Ok(r) => r,
+        Err(r) => return *r,
+    };
+    let data = match prepare_key_write(&state, data, &auth, Some(&current), &mut Value::Null, true)
     {
+        Ok(d) => d,
+        Err(e) => return key_failure(e, None),
+    };
+    let repo = data.store.api_keys();
+    let deleted = if is_delegated(&auth) && current["key_mode"] == "image_only" {
+        let (key, pools) = match repo.panel_keys(Some(&id)).await {
+            Ok(mut keys) => match keys.pop() {
+                Some(row) => row,
+                None => return not_found(),
+            },
+            Err(_) => return key_failure(image::unavailable(), None),
+        };
+        let version = key.image_config_version(&pools);
+        if let Err(e) = image::check_version(&state, &auth, &version, meta.headers.get("if-match"))
+        {
+            return key_failure(e, None);
+        }
+        repo.remove_with_version(&id, Some(&version)).await
+    } else {
+        repo.remove(&id).await
+    };
+    match deleted {
         Ok(true) => {}
         Ok(false) => return not_found(),
         Err(e @ vm2_store::StoreError::Rejected { .. }) => return key_failure(store_err(e), None),
-        Err(e) => {
-            data.key_list_cache.clear();
-            tracing::error!(key_id = %id, error = %e, "atomic api_key delete + afo archive failed");
-            return crate::response::internal_error();
-        }
+        Err(_) => return crate::response::internal_error(),
     }
-    data.key_list_cache.clear();
-    invalidate_afo_cache(data);
     // `try { deleteBindingsForKey } catch {}`
     if let Ok(c) = data
         .store
@@ -1532,7 +1463,12 @@ async fn create_record(
         return Err(KeyError::new("key_exists", "key already exists"));
     }
     resources::apply(&mut rec_t, input, binding)?;
-    Ok((rec_t, key))
+    let stored = repo
+        .insert_with_bindings(&rec_t, binding.map(|b| b.allowed_pool_ids.as_slice()))
+        .await
+        .map_err(store_err)?
+        .ok_or_else(|| KeyError::plain("insert returned no row"))?;
+    Ok((stored, key))
 }
 
 /// Build the typed row; values PostgreSQL would reject surface with node-pg's message.
@@ -1577,16 +1513,24 @@ fn coerce_record(v: &Value) -> Result<ApiKeyRecord, KeyError> {
 async fn create_key(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
+    permissions: Option<Extension<crate::app::IntegrationPermissions>>,
     body: Body,
 ) -> Response {
     let data = match data_of(&state) {
         Ok(d) => d,
         Err(e) => return e.into_response(),
     };
-    let body = match image::read_body(body).await {
+    let scoped = scoped_data(data, permissions);
+    let data = scoped.as_ref().unwrap_or(data);
+    let mut body = match image::read_body(body).await {
         Ok(body) => body,
         Err(e) => return key_failure(e, None),
     };
+    let prepared = match prepare_key_write(&state, data, &auth, None, &mut body, false) {
+        Ok(d) => d,
+        Err(e) => return key_failure(e, None),
+    };
+    let data = &prepared;
     if body["key_mode"] == "image_only" {
         return image::save(&state, data, &auth, body, None)
             .await
@@ -1628,24 +1572,6 @@ async fn create_key(
     }
 }
 
-fn check_afo_scope(
-    body: &Value,
-    current: &Value,
-    existing_meta: bool,
-    metadata_edit: bool,
-) -> Result<(), KeyError> {
-    let resource_scope = current["access_mode"].is_string()
-        || has_own(body, "access_mode")
-        || has_own(body, "platforms");
-    if resource_scope && (existing_meta || metadata_edit || !body["afo_meta"].is_null()) {
-        return Err(
-            KeyError::new("afo_scope_conflict", "AFO 密钥保留原授权，不能切换资源范围")
-                .with_status(409),
-        );
-    }
-    Ok(())
-}
-
 async fn create_inner(
     state: &PanelState,
     data: &PanelData,
@@ -1654,82 +1580,6 @@ async fn create_inner(
     body: &Value,
     input: &Value,
 ) -> Result<Response, KeyError> {
-    let afo_enabled = is_afo_mode_enabled(state).await;
-    let default_afo_uid =
-        normalize_owner_id(get(body, "owner_id").or_else(|| get(input, "user_id")));
-    let parsed_afo_meta =
-        crate::afo_key_meta::parse_afo_key_meta_input(body, None, default_afo_uid.as_deref())
-            .map_err(|e| KeyError::new(e.code, e.message).with_status(e.status))?;
-    check_afo_scope(body, &Value::Null, false, parsed_afo_meta.present)?;
-    if parsed_afo_meta.present && !afo_enabled {
-        return Err(KeyError::new(
-            "afo_mode_required",
-            "afo_key_role requires backend_mode=afo",
-        )
-        .with_status(403));
-    }
-    let mut body_owned = body.clone();
-    let mut input_owned = input.clone();
-    if let Some(meta) = parsed_afo_meta.meta.as_ref() {
-        let role = meta.get("role").and_then(Value::as_str).unwrap_or("");
-        if role == "buyer" {
-            let has_pool = get(body, "vm_pool_id")
-                .is_some_and(|v| !is_nullish(Some(v)) && v.as_str() != Some(""))
-                || get(body, "default_pool_id")
-                    .is_some_and(|v| !is_nullish(Some(v)) && v.as_str() != Some(""))
-                || get(body, "allowed_pool_ids")
-                    .and_then(Value::as_array)
-                    .is_some_and(|a| !a.is_empty());
-            if has_pool {
-                return Err(KeyError::new(
-                    "scope_owner_mismatch",
-                    "AFO 买家密钥不能绑定平台调度池或 VM 池",
-                )
-                .with_status(403));
-            }
-            let Some(buyer_uid) = meta
-                .get("afo_user_id")
-                .and_then(Value::as_str)
-                .and_then(crate::afo_key_meta::afo_buyer_owner_id)
-            else {
-                return Err(KeyError::new(
-                    "key_owner_required",
-                    "buyer key requires a non-empty afo_user_id",
-                )
-                .with_status(400));
-            };
-            if let Some(m) = body_owned.as_object_mut() {
-                m.insert("owner_id".into(), json!(buyer_uid));
-                m.insert("permission_tier".into(), json!("tenant"));
-            }
-            if let Some(m) = input_owned.as_object_mut() {
-                m.insert("owner_id".into(), json!(buyer_uid));
-                m.insert("permission_tier".into(), json!("tenant"));
-            }
-        }
-        let has_format = has_own(body, "format");
-        let has_cat =
-            get(body, "category").is_some_and(|v| !is_nullish(Some(v)) && v.as_str() != Some(""));
-        let (reconciled_cat, auto_sel) = crate::afo_key_meta::reconcile_afo_format_category(
-            get(body, "format"),
-            None,
-            has_format,
-            get(body, "category"),
-            has_cat,
-            None,
-        )
-        .map_err(|e| KeyError::new(e.code, e.message).with_status(e.status))?;
-        if auto_sel && let Some(cat) = reconciled_cat {
-            if let Some(m) = body_owned.as_object_mut() {
-                m.insert("category".into(), json!(cat));
-            }
-            if let Some(m) = input_owned.as_object_mut() {
-                m.insert("category".into(), json!(cat));
-            }
-        }
-    }
-    let body = &body_owned;
-    let input = &input_owned;
     let (sched_ids, legacy_ids) = pool_exists_maps(data).await?;
     let sched_exists = |id: &str| sched_ids.iter().any(|p| p == id);
     let has_unified = has_own(body, "pool_binding_mode")
@@ -1953,76 +1803,8 @@ async fn create_inner(
             .filter(|p| admin && scope.group_type != "gemini" && sched_exists(p))
             .map(|p| resources::legacy_binding(Some(p), "legacy_scope"))
     });
-    let (rec_t, plain) =
+    let (latest, plain) =
         create_record(state, data, &Value::Object(create_in), binding.as_ref()).await?;
-    let pools = data.store.scheduler_pools();
-    let now_iso = data.store.now_iso();
-    // P1-G: Commit key row + pool bindings + `afo_key_meta` in a single serialized PG transaction
-    // so any metadata or binding error rolls back the entire creation atomically.
-    let (latest, saved_afo_meta) = {
-        let _meta_guard = if parsed_afo_meta.present {
-            Some(state.afo_key_meta.lock_meta().await)
-        } else {
-            None
-        };
-        let mut conn = data.store.db().write().await.map_err(store_err)?;
-        let tx = conn.transaction().await.map_err(|e| store_err(e.into()))?;
-        if let Some(b) = &binding {
-            data.store
-                .api_keys()
-                .acquire_pool_ref_advisory_locks_in_tx(&tx, &b.allowed_pool_ids)
-                .await
-                .map_err(store_err)?;
-        }
-        let stored = data
-            .store
-            .api_keys()
-            .insert_in_tx(&tx, &rec_t)
-            .await
-            .map_err(store_err)?
-            .ok_or_else(|| KeyError::plain("insert returned no row"))?;
-        if let Some(b) = &binding {
-            pools
-                .set_key_bindings_in_tx(
-                    &tx,
-                    &stored.id,
-                    &b.allowed_pool_ids,
-                    b.default_pool_id.as_deref(),
-                    Some(&b.pool_binding_mode),
-                )
-                .await
-                .map_err(store_err)?;
-        }
-        let saved_afo_meta = if parsed_afo_meta.present {
-            let op = match parsed_afo_meta.meta.as_ref() {
-                Some(meta) => crate::afo_key_meta::AfoMetaTxOp::Set(meta),
-                None => crate::afo_key_meta::AfoMetaTxOp::Remove,
-            };
-            state
-                .afo_key_meta
-                .apply_meta_in_tx(&tx, &stored.id, op, &now_iso)
-                .await
-                .map_err(|e| KeyError::new("afo_key_meta_persist_failed", e).with_status(500))?
-        } else {
-            None
-        };
-        tx.commit().await.map_err(|e| store_err(e.into()))?;
-        (stored, saved_afo_meta)
-    };
-    data.store.api_keys().mark_structural_change();
-    data.store
-        .cache()
-        .invalidate(vm2_store::cache::Invalidation::prefixes([
-            "api_key_pool_bindings",
-            "entity:api_key",
-        ]));
-    if parsed_afo_meta.present {
-        state
-            .afo_key_meta
-            .finish_pg_mutation(&data.store, true)
-            .await
-            .map_err(|e| KeyError::new("afo_runtime_refresh_failed", e).with_status(500))?;
-    }
     data.key_list_cache.clear();
     let mut latest_json = rec_json(&latest);
     if let Some(o) = latest_json.as_object_mut() {
@@ -2034,9 +1816,7 @@ async fn create_inner(
         .await
         .into_iter()
         .next()
-        .map(|v| {
-            crate::afo_key_meta::attach_afo_key_meta(Value::Object(v), saved_afo_meta.as_ref())
-        })
+        .map(Value::Object)
         .unwrap_or(Value::Null);
     Ok(json(
         StatusCode::CREATED,
@@ -2058,13 +1838,13 @@ async fn gemini_owner_map(data: &PanelData) -> Result<BTreeMap<String, String>, 
 
 // ------------------------------------------------------------------------------- update
 
-/// Prepare the patch before the caller's standard or image-specific write transaction.
-fn apply_update(
+/// `ApiKeyStore._applyUpdatePatch(id, rec, patch)` + `updateAsync`: `Ok(None)` = row gone.
+async fn apply_update(
     data: &PanelData,
     current: &Value,
     patch: &Value,
     binding: Option<&PoolBinding>,
-) -> Result<(ApiKeyRecord, bool), KeyError> {
+) -> Result<Option<Value>, KeyError> {
     let mut rec = current.as_object().cloned().unwrap_or_default();
     let p = |k: &str| get(patch, k);
     let set = |rec: &mut Map<String, Value>, k: &str, v: Value| {
@@ -2156,7 +1936,13 @@ fn apply_update(
     }
     if current["key_mode"] == "image_only" {
         let record = coerce_record(&Value::Object(rec))?;
-        return Ok((record, p("reset_quota") == Some(&Value::Bool(true))));
+        let updated = data
+            .store
+            .api_keys()
+            .update_metadata(&record, p("reset_quota") == Some(&Value::Bool(true)))
+            .await
+            .map_err(store_err)?;
+        return Ok(updated.as_ref().map(rec_json));
     }
     let current_v = Value::Object(rec.clone());
     let tier = ks::normalize_multi_tier_key_config(patch, true, Some(&current_v))?;
@@ -2219,7 +2005,30 @@ fn apply_update(
         rec_t.key_secret = data.store.secret().maybe_encrypt(Some(&rec_t.key));
     }
     resources::apply(&mut rec_t, patch, binding)?;
-    Ok((rec_t, reset_quota))
+    let expected = coerce_record(current)?;
+    let updated = data
+        .store
+        .api_keys()
+        .update_with_bindings(
+            &rec_t,
+            reset_quota,
+            binding.map(|b| b.allowed_pool_ids.as_slice()),
+            Some(&expected),
+        )
+        .await
+        .map_err(store_err)?;
+    Ok(updated.as_ref().map(rec_json))
+}
+
+fn scoped_data(
+    data: &PanelData,
+    permissions: Option<Extension<crate::app::IntegrationPermissions>>,
+) -> Option<PanelData> {
+    let guard = permissions?.0.key_scope_guard?;
+    Some(PanelData {
+        store: data.store.with_key_scope_guard(guard),
+        ..data.clone()
+    })
 }
 
 /// `PATCH /api/panel/api-keys/:id`.
@@ -2227,6 +2036,7 @@ async fn update_key(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
     Extension(meta): Extension<RequestMeta>,
+    permissions: Option<Extension<crate::app::IntegrationPermissions>>,
     Path(id): Path<String>,
     body: Body,
 ) -> Response {
@@ -2234,14 +2044,42 @@ async fn update_key(
         Ok(d) => d,
         Err(e) => return e.into_response(),
     };
-    let current = match owned(data, &auth, &id).await {
-        Ok(r) => r,
-        Err(r) => return *r,
+    let scoped = scoped_data(data, permissions);
+    let data = scoped.as_ref().unwrap_or(data);
+    // Derive the PATCH exclusively from one row + bindings snapshot. Bind both this read and
+    // the dispatcher's earlier approval to the locked preimage, including for global editors.
+    let mut snapshot_data;
+    let (data, current, bound) = if is_delegated(&auth) {
+        let (key, ids) = match data.store.api_keys().panel_keys(Some(&id)).await {
+            Ok(mut rows) => match rows.pop() {
+                Some(row) => row,
+                None => return not_found(),
+            },
+            Err(_) => return crate::response::internal_error(),
+        };
+        let current = rec_json(&key);
+        if !panel_owns_key(&auth, &current) {
+            return not_found();
+        }
+        snapshot_data = data.clone();
+        snapshot_data.store = data.store.with_key_edit_snapshot(key, ids.clone());
+        (&snapshot_data, current, Some(ids))
+    } else {
+        let current = match owned(data, &auth, &id).await {
+            Ok(r) => r,
+            Err(r) => return *r,
+        };
+        (data, current, None)
     };
-    let body = match image::read_body(body).await {
+    let mut body = match image::read_body(body).await {
         Ok(body) => body,
         Err(e) => return key_failure(e, None),
     };
+    let prepared = match prepare_key_write(&state, data, &auth, Some(&current), &mut body, false) {
+        Ok(d) => d,
+        Err(e) => return key_failure(e, None),
+    };
+    let data = &prepared;
     if body
         .get("key_mode")
         .is_some_and(|mode| mode != &current["key_mode"])
@@ -2254,24 +2092,21 @@ async fn update_key(
     }
     if current["key_mode"] == "image_only" {
         // PR3's legacy quota-only PATCH uses USD here. It cannot alter the model or price policy.
-        if body.as_object().is_some_and(|map| map.len() == 1)
+        if !is_delegated(&auth)
+            && body.as_object().is_some_and(|map| map.len() == 1)
             && body["quota"].as_f64().is_some_and(|v| v >= 0.)
             && meta.headers.get("if-match").is_none()
         {
-            let (record, reset) = match apply_update(data, &current, &body, None) {
-                Ok(record) => record,
-                Err(e) => return key_failure(e, None),
-            };
-            return match data.store.api_keys().update_metadata(&record, reset).await {
+            return match apply_update(data, &current, &body, None).await {
                 Ok(Some(updated)) => {
                     data.key_list_cache.clear();
                     json(
                         StatusCode::OK,
-                        &json!({"ok":true,"item":public_key_view(&rec_json(&updated),false,data)}),
+                        &json!({"ok":true,"item":public_key_view(&updated,false,data)}),
                     )
                 }
                 Ok(None) => not_found(),
-                Err(e) => key_failure(store_err(e), None),
+                Err(e) => key_failure(e, None),
             };
         }
         return image::save(
@@ -2317,669 +2152,317 @@ async fn update_key(
     if !admin && (cat == "api" || cat == "all") {
         return forbidden("key_category_forbidden", "只有管理员可以创建 API 直连密钥");
     }
-    match update_inner(&state, data, &auth, admin, &id, &current, &body).await {
+    match update_inner(data, &auth, admin, &id, &current, &body, bound.as_deref()).await {
         Ok(r) => r,
         Err(e) => key_failure(e, None),
     }
 }
 
 async fn update_inner(
-    state: &PanelState,
     data: &PanelData,
     auth: &AuthContext,
     admin: bool,
     id: &str,
-    initial_current: &Value,
+    current: &Value,
     body: &Value,
+    bound: Option<&[String]>,
 ) -> Result<Response, KeyError> {
-    // Pre-fetch read-only auxiliary catalogs outside the write transaction so we never hold PG
-    // row locks across separate DB pool checkouts.
-    let afo_enabled = is_afo_mode_enabled(state).await;
     let (sched_ids, legacy_ids) = pool_exists_maps(data).await?;
     let sched_exists = |pid: &str| sched_ids.iter().any(|p| p == pid);
-    let vms = data.slots.list_views().await;
-    let (endpoints, owners) = tokio::try_join!(api_endpoints_raw(data), gemini_owner_map(data))?;
     let pools = data.store.scheduler_pools();
-
-    // P1-G: Collect candidate Level-1 `vm2api:vm_pool_ref` advisory locks BEFORE locking `api_keys`
-    // (`FOR UPDATE`), ensuring strict global lock order:
-    //   Level 1: vm2api:vm_pool_ref (sorted) -> Level 2: api_keys FOR UPDATE -> Level 3: afo_key_meta FOR UPDATE
-    let mut pre_locked_pools: Vec<String> = Vec::new();
-    for cand in [
-        get(initial_current, "vm_pool_id").and_then(Value::as_str),
-        get(initial_current, "default_pool_id").and_then(Value::as_str),
-        get(body, "vm_pool_id").and_then(Value::as_str),
-        get(body, "default_pool_id").and_then(Value::as_str),
-    ] {
-        if let Some(p) = cand.map(js_trim).filter(|s| !s.is_empty()) {
-            pre_locked_pools.push(p.to_owned());
-        }
-    }
-    if let Some(arr) = get(body, "allowed_pool_ids").and_then(Value::as_array) {
-        for v in arr {
-            if let Some(p) = v.as_str().map(js_trim).filter(|s| !s.is_empty()) {
-                pre_locked_pools.push(p.to_owned());
-            }
-        }
-    }
-    pre_locked_pools.sort();
-    pre_locked_pools.dedup();
-
-    let tx_out = {
-        let mut conn = data.store.db().write().await.map_err(store_err)?;
-        let mut attempt = 0u8;
-        loop {
-            attempt += 1;
-            let tx = conn.transaction().await.map_err(|e| store_err(e.into()))?;
-            // Level 1: Acquire sorted pool advisory locks BEFORE locking `api_keys`.
-            data.store
-                .api_keys()
-                .acquire_pool_ref_advisory_locks_in_tx(&tx, &pre_locked_pools)
-                .await
-                .map_err(store_err)?;
-            // Level 2: Lock authoritative `api_keys` row directly from PG (`P1-F`).
-            let Some(locked_rec) = data
-                .store
-                .api_keys()
-                .lock_by_id_in_tx(&tx, id)
-                .await
-                .map_err(store_err)?
-            else {
-                let _ = tx.rollback().await;
-                return Ok(not_found());
-            };
-            let current = rec_json(&locked_rec);
-            // Re-verify caller ownership & non-admin RBAC against the locked authoritative PG row.
-            let ident = auth.identity();
-            if ident.role.as_str() != "admin" {
-                let uid = auth.user_id.as_deref().unwrap_or("");
-                let row_uid = get(&current, "user_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if uid.is_empty() || row_uid != uid {
-                    let _ = tx.rollback().await;
-                    return Ok(not_found());
-                }
-                if get(&current, "group_type") == Some(&json!("gemini")) {
-                    let _ = tx.rollback().await;
-                    return Ok(forbidden(
-                        "gemini_key_forbidden",
-                        "只有管理员可以修改 Gemini 密钥",
-                    ));
-                }
-                let touches_b = has_own(body, "pool_binding_mode")
-                    || has_own(body, "default_pool_id")
-                    || has_own(body, "allowed_pool_ids");
-                if get(&current, "pool_binding_mode") == Some(&json!("strict_pool")) && touches_b {
-                    let _ = tx.rollback().await;
-                    return Ok(forbidden("key_pool_forbidden", "只有管理员可以设置账号池"));
-                }
-            }
-            // Level 3: Lock authoritative `afo_key_meta` directly from PG (`P1-F`).
-            let existing_afo_meta = state
-                .afo_key_meta
-                .load_locked_entry_in_tx(&tx, id)
-                .await
-                .map_err(|e| KeyError::new("afo_key_meta_read_failed", e).with_status(500))?;
-
-            let parsed_afo_meta = crate::afo_key_meta::parse_afo_key_meta_input(
-                body,
-                existing_afo_meta.as_ref(),
-                normalize_owner_id(get(&current, "owner_id").or_else(|| get(&current, "user_id")))
-                    .as_deref(),
-            )
-            .map_err(|e| KeyError::new(e.code, e.message).with_status(e.status))?;
-            check_afo_scope(
-                body,
-                &current,
-                existing_afo_meta.is_some(),
-                parsed_afo_meta.present,
-            )?;
-            if parsed_afo_meta.present && !afo_enabled {
-                let _ = tx.rollback().await;
-                return Err(KeyError::new(
-                    "afo_mode_required",
-                    "afo_key_role requires backend_mode=afo",
-                )
-                .with_status(403));
-            }
-            let mut body_owned = body.clone();
-            let effective_meta = if parsed_afo_meta.present {
-                parsed_afo_meta.meta.as_ref()
-            } else {
-                existing_afo_meta.as_ref()
-            };
-            if let Some(meta) = effective_meta {
-                let role = meta.get("role").and_then(Value::as_str).unwrap_or("");
-                if role == "buyer" {
-                    let has_pool = get(body, "vm_pool_id")
-                        .is_some_and(|v| !is_nullish(Some(v)) && v.as_str() != Some(""))
-                        || get(body, "default_pool_id")
-                            .is_some_and(|v| !is_nullish(Some(v)) && v.as_str() != Some(""))
-                        || get(body, "allowed_pool_ids")
-                            .and_then(Value::as_array)
-                            .is_some_and(|a| !a.is_empty());
-                    if has_pool {
-                        let _ = tx.rollback().await;
-                        return Err(KeyError::new(
-                            "scope_owner_mismatch",
-                            "AFO 买家密钥不能绑定平台调度池或 VM 池",
-                        )
-                        .with_status(403));
-                    }
-                    if parsed_afo_meta.present {
-                        let Some(buyer_uid) = meta
-                            .get("afo_user_id")
-                            .and_then(Value::as_str)
-                            .and_then(crate::afo_key_meta::afo_buyer_owner_id)
-                        else {
-                            let _ = tx.rollback().await;
-                            return Err(KeyError::new(
-                                "key_owner_required",
-                                "buyer key requires a non-empty afo_user_id",
-                            )
-                            .with_status(400));
-                        };
-                        if let Some(m) = body_owned.as_object_mut() {
-                            m.insert("owner_id".into(), json!(buyer_uid));
-                            m.insert("permission_tier".into(), json!("tenant"));
-                        }
-                    }
-                }
-                if parsed_afo_meta.present || has_own(body, "category") {
-                    let has_format = has_own(body, "format");
-                    let has_cat = get(body, "category")
-                        .is_some_and(|v| !is_nullish(Some(v)) && v.as_str() != Some(""));
-                    let (reconciled_cat, auto_sel) =
-                        crate::afo_key_meta::reconcile_afo_format_category(
-                            get(body, "format"),
-                            existing_afo_meta
-                                .as_ref()
-                                .and_then(|m| m.get("format"))
-                                .and_then(Value::as_str),
-                            has_format,
-                            get(body, "category"),
-                            has_cat,
-                            get(&current, "category").and_then(Value::as_str),
-                        )
-                        .map_err(|e| KeyError::new(e.code, e.message).with_status(e.status))?;
-                    if auto_sel && let Some(cat) = reconciled_cat {
-                        if let Some(m) = body_owned.as_object_mut() {
-                            m.insert("category".into(), json!(cat));
-                        }
-                    }
-                }
-            }
-            let body = &body_owned;
-            let touches_binding = has_own(body, "pool_binding_mode")
-                || has_own(body, "default_pool_id")
-                || has_own(body, "allowed_pool_ids");
-            let resource_edit = !body["access_mode"].is_null()
-                || !body["platforms"].is_null()
-                || current["access_mode"].is_string();
-            let touches_scope = touches_binding
-                || [
-                    "access_mode",
-                    "platforms",
-                    "group_type",
-                    "allowed_vms",
-                    "vm_pool_id",
-                    "category",
-                    "api_endpoint_id",
-                    "owner_id",
-                    "permission_tier",
-                    "allowed_endpoints",
-                    "allowed_gemini_envs",
-                ]
-                .iter()
-                .any(|key| has_own(body, key));
-            let mut tx_cur_bindings: Vec<String> = Vec::new();
-            if (admin && touches_binding) || (resource_edit && touches_scope) {
-                let rows = tx
-                    .query(
-                        "SELECT pool_id FROM api_key_pool_bindings WHERE api_key_id = $1 ORDER BY is_default DESC, pool_id ASC",
-                        &[&id],
-                    )
-                    .await
-                    .map_err(|e| store_err(e.into()))?;
-                tx_cur_bindings = rows
-                    .into_iter()
-                    .filter_map(|r| r.try_get::<_, String>("pool_id").ok())
-                    .collect();
-            }
-            if resource_edit && touches_scope {
-                resources::normalize(
-                    &mut body_owned,
-                    admin,
-                    &current,
-                    &tx_cur_bindings,
-                    &sched_ids,
-                    false,
-                )?;
-            }
-            let body = &body_owned;
-            let binding = if resource_edit {
-                (touches_binding || current["access_mode"].is_null())
-                    .then(|| resources::binding(body))
-                    .transpose()?
-            } else if admin && touches_binding {
-                // P1-8: Re-check live scheduler_pools inside the locked tx so a pool deleted
-                // concurrently by `force_remove` is cleanly rejected instead of causing an FK error.
-                let live_rows = tx
-                    .query("SELECT id FROM scheduler_pools", &[])
-                    .await
-                    .map_err(|e| store_err(e.into()))?;
-                let live_sched_ids: Vec<String> = live_rows
-                    .into_iter()
-                    .filter_map(|r| r.try_get::<_, String>("id").ok())
-                    .collect();
-                let live_sched_exists = |pid: &str| live_sched_ids.iter().any(|p| p == pid);
-                ks::normalize_key_pool_binding_input(
-                    body,
-                    Some(&current),
-                    &tx_cur_bindings,
-                    true,
-                    &live_sched_exists,
-                )?
-            } else {
-                None
-            };
-            let mut input = normalize_panel_api_key_input(body, auth, admin);
-            if resource_edit {
-                input["user_id"] = current["user_id"].clone();
-                if touches_scope {
-                    input["access_mode"] = body["access_mode"].clone();
-                    input["platforms"] = body["platforms"].clone();
-                }
-            }
-            let tier = if admin {
-                let mut t_in = body.as_object().cloned().unwrap_or_default();
-                t_in.insert(
-                    "user_id".into(),
-                    get(&current, "user_id").cloned().unwrap_or(Value::Null),
-                );
-                Some(ks::normalize_multi_tier_key_config(
-                    &Value::Object(t_in),
-                    true,
-                    Some(&current),
-                )?)
-            } else {
-                None
-            };
-            let effective_category = match &tier {
-                Some(t) => t.category.clone(),
-                None => match get(body, "category") {
-                    None | Some(Value::Null) => js_string(get(&current, "category")),
-                    v => js_string(v),
-                },
-            };
-            let eff_cat = js_trim(&effective_category).to_lowercase();
-            let is_api = eff_cat == "api";
-            let allows_endpoint = eff_cat == "api" || eff_cat == "all";
-            if has_own(&input, "api_endpoint_id") {
-                let prev = get(&current, "api_endpoint_id")
-                    .and_then(Value::as_str)
-                    .map(js_trim)
-                    .filter(|s| !s.is_empty());
-                let validated = match get(&input, "api_endpoint_id") {
-                    v if is_nullish(v) => None,
-                    v => {
-                        let ep_id = match v {
-                            Some(Value::String(s)) => js_trim(s).to_owned(),
-                            _ => String::new(),
-                        };
-                        if ep_id.is_empty() || !allows_endpoint {
-                            return Err(KeyError::new(
-                                "invalid_api_endpoint_id",
-                                "请选择有效的 API 渠道",
-                            ));
-                        }
-                        if prev != Some(ep_id.as_str()) {
-                            let found = endpoints.iter().find(|e| {
-                                e.get("id").and_then(Value::as_str) == Some(ep_id.as_str())
-                            });
-                            let disabled = found
-                                .and_then(|e| e.get("disabled"))
-                                .and_then(Value::as_bool)
-                                .unwrap_or(true);
-                            if found.is_none() || disabled {
-                                return Err(KeyError::new(
-                                    "api_endpoint_unavailable",
-                                    "所选 API 渠道不存在或已停用",
-                                ));
-                            }
-                        }
-                        Some(ep_id)
-                    }
-                };
-                if let Some(o) = input.as_object_mut() {
-                    o.insert("api_endpoint_id".into(), json!(validated));
-                }
-            }
-            let req_gt = ks::normalize_group_type(
-                match get(body, "group_type") {
-                    None | Some(Value::Null) => get(&current, "group_type"),
-                    v => v,
-                },
-                Some("all"),
-            );
-            let strict = binding
-                .as_ref()
-                .is_some_and(|b| b.pool_binding_mode == "strict_pool");
-            let mut scope_in = Map::new();
-            scope_in.insert(
-                "group_type".into(),
-                if strict && req_gt.as_deref() != Some("gemini") {
-                    json!("all")
-                } else {
-                    get(body, "group_type").cloned().unwrap_or(Value::Null)
-                },
-            );
-            if strict {
-                scope_in.insert("allowed_vms".into(), json!([]));
-            } else if let Some(v) = get(body, "allowed_vms") {
-                scope_in.insert("allowed_vms".into(), v.clone());
-            }
-            scope_in.insert(
-                "category".into(),
-                json!(if effective_category.is_empty() {
-                    "oauth".to_owned()
-                } else {
-                    effective_category.clone()
-                }),
-            );
-            if let Some(t) = &tier {
-                scope_in.insert("permission_tier".into(), json!(t.permission_tier));
-                scope_in.insert("owner_id".into(), json!(t.owner_id));
-            }
-            if admin {
-                if let Some(b) = &binding {
-                    let pool = b.default_pool_id.clone().filter(|d| {
-                        !resource_edit && req_gt.as_deref() != Some("gemini") && ks::is_pool_id(d)
-                    });
-                    scope_in.insert("vm_pool_id".into(), json!(pool));
-                } else if has_own(body, "vm_pool_id") {
-                    scope_in.insert(
-                        "vm_pool_id".into(),
-                        get(body, "vm_pool_id").cloned().unwrap_or(Value::Null),
-                    );
-                }
-            }
-            let mut scope =
-                ks::normalize_key_scope(&Value::Object(scope_in), true, Some(&current), is_api)?;
-            if let Some(sc) = scope.as_mut() {
-                if !admin && truthy(get(&current, "vm_pool_id")) {
-                    sc.vm_pool_id = get(&current, "vm_pool_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                }
-                if !is_api {
-                    if let Some(p) = &sc.vm_pool_id {
-                        if !sched_exists(p) && !legacy_ids.iter().any(|l| l == p) {
-                            return Err(KeyError::new("vm_pool_unknown", "账号池不存在"));
-                        }
-                    } else if binding
-                        .as_ref()
-                        .and_then(|b| b.default_pool_id.as_ref())
-                        .is_none()
-                    {
-                        let ident = auth.identity();
-                        let visible =
-                            key_scope_vms(&vms, ident.role.as_str(), auth.user_id.as_deref());
-                        ks::assert_vm_scope(&visible, sc)?;
-                    }
-                }
-                if let Some(o) = input.as_object_mut() {
-                    o.insert("group_type".into(), json!(sc.group_type));
-                    o.insert("allowed_vms".into(), json!(sc.allowed_vms));
-                    o.insert("vm_pool_id".into(), json!(sc.vm_pool_id));
-                }
-            }
-            if let Some(t) = &tier {
-                if let Some(o) = input.as_object_mut() {
-                    o.insert("permission_tier".into(), json!(t.permission_tier));
-                    o.insert("owner_id".into(), json!(t.owner_id));
-                    o.insert("category".into(), json!(t.category));
-                    o.insert("allowed_endpoints".into(), json!(t.allowed_endpoints));
-                    o.insert("allowed_gemini_envs".into(), json!(t.allowed_gemini_envs));
-                }
-                let cur_tier = get(&current, "permission_tier");
-                let enforce = is_delegated(auth)
-                    || has_own(body, "permission_tier")
-                    || has_own(body, "owner_id")
-                    || has_own(body, "allowed_endpoints")
-                    || has_own(body, "allowed_gemini_envs")
-                    || has_own(body, "api_endpoint_id")
-                    || truthy(get(&current, "owner_id"))
-                    || (truthy(cur_tier) && cur_tier != Some(&json!("platform")));
-                if enforce {
-                    let mut merged = current.as_object().cloned().unwrap_or_default();
-                    for (k, v) in input.as_object().cloned().unwrap_or_default() {
-                        merged.insert(k, v);
-                    }
-                    let pick = |k: &str| -> Value {
-                        match get(&input, k) {
-                            None | Some(Value::Null) => {
-                                get(&current, k).cloned().unwrap_or(Value::Null)
-                            }
-                            Some(v) => v.clone(),
-                        }
-                    };
-                    merged.insert("group_type".into(), pick("group_type"));
-                    merged.insert("allowed_vms".into(), pick("allowed_vms"));
-                    merged.insert(
-                        "vm_pool_id".into(),
-                        if has_own(&input, "vm_pool_id") {
-                            get(&input, "vm_pool_id").cloned().unwrap_or(Value::Null)
-                        } else {
-                            get(&current, "vm_pool_id").cloned().unwrap_or(Value::Null)
-                        },
-                    );
-                    merged.insert(
-                        "api_endpoint_id".into(),
-                        if has_own(&input, "api_endpoint_id") {
-                            get(&input, "api_endpoint_id")
-                                .cloned()
-                                .unwrap_or(Value::Null)
-                        } else {
-                            get(&current, "api_endpoint_id")
-                                .cloned()
-                                .unwrap_or(Value::Null)
-                        },
-                    );
-                    let policy = ks::key_tier_policy_from_record(Some(&Value::Object(merged)));
-                    let owner_scope = ks::owner_scope_from_api_key(
-                        policy.owner_id.as_deref(),
-                        get(&current, "user_id"),
-                        &policy.permission_tier,
-                        auth.identity().role.as_str(),
-                    );
-                    let default_pool = binding
-                        .as_ref()
-                        .and_then(|b| b.default_pool_id.clone())
-                        .or_else(|| {
-                            get(&current, "default_pool_id")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
-                        });
-                    ks::assert_key_resource_ownership(
-                        &vms,
-                        &endpoints,
-                        &owners,
-                        &policy,
-                        default_pool.as_deref(),
-                        binding
-                            .as_ref()
-                            .map(|b| b.allowed_pool_ids.as_slice())
-                            .unwrap_or(&[]),
-                        &owner_scope,
-                    )?;
-                }
-            }
-            let binding = if resource_edit || !admin || binding.is_some() {
-                binding
-            } else if has_own(body, "vm_pool_id") {
-                let legacy = scope
-                    .as_ref()
-                    .filter(|sc| sc.group_type != "gemini")
-                    .and_then(|sc| sc.vm_pool_id.clone());
-                let mode = current["pool_binding_mode"]
-                    .as_str()
-                    .unwrap_or("legacy_scope");
-                legacy
-                    .as_ref()
-                    .is_none_or(|id| sched_exists(id))
-                    .then(|| resources::legacy_binding(legacy, mode))
-            } else {
-                let manual_change = scope.as_ref().is_some_and(|sc| {
-                    sc.vm_pool_id.is_none()
-                        && ((has_own(body, "group_type") && sc.group_type != "all")
-                            || (has_own(body, "allowed_vms") && !sc.allowed_vms.is_empty()))
-                });
-                let bound = current["pool_binding_mode"] == "strict_pool"
-                    || truthy(get(&current, "default_pool_id"))
-                    || truthy(get(&current, "vm_pool_id"));
-                (manual_change && bound).then(|| resources::legacy_binding(None, "legacy_scope"))
-            };
-            let (rec_t, reset_quota) = apply_update(data, &current, &input, binding.as_ref())?;
-            // P1-G / P1-8: Collect EVERY pool touched by this tx (legacy mirror + current bindings
-            // + next bindings). If ANY touched pool wasn't in our Level-1 `pre_locked_pools`,
-            // rollback and retry acquiring Level-1 locks FIRST so we NEVER invert lock order!
-            let mut missing_pools: Vec<String> = Vec::new();
-            if let Some(pool_ref) =
-                vm2_store::repos::api_keys::ApiKeysRepo::advisory_pool_ref_for(&rec_t)
-                && !pre_locked_pools.iter().any(|p| p == &pool_ref)
-            {
-                missing_pools.push(pool_ref);
-            }
-            for p in &tx_cur_bindings {
-                if !pre_locked_pools.iter().any(|l| l == p) {
-                    missing_pools.push(p.clone());
-                }
-            }
-            if let Some(ref b) = binding {
-                for p in b.allowed_pool_ids.iter().chain(b.default_pool_id.iter()) {
-                    if !pre_locked_pools.iter().any(|l| l == p) {
-                        missing_pools.push(p.clone());
-                    }
-                }
-            }
-            if !missing_pools.is_empty() {
-                let _ = tx.rollback().await;
-                if attempt >= 5 {
-                    return Err(KeyError::new(
-                        "key_concurrent_modification",
-                        "API key pool binding changed concurrently; please retry",
-                    )
-                    .with_status(409));
-                }
-                pre_locked_pools.extend(missing_pools);
-                pre_locked_pools.sort();
-                pre_locked_pools.dedup();
-                continue;
-            }
-            let now_iso = data.store.now_iso();
-            let Some(updated_rec) = data
-                .store
-                .api_keys()
-                .update_metadata_in_tx(&tx, &rec_t, reset_quota, true)
-                .await
-                .map_err(store_err)?
-            else {
-                let _ = tx.rollback().await;
-                return Ok(not_found());
-            };
-            let rec_id = updated_rec.id.clone();
-            if let Some(b) = &binding {
-                pools
-                    .set_key_bindings_in_tx(
-                        &tx,
-                        &rec_id,
-                        &b.allowed_pool_ids,
-                        b.default_pool_id.as_deref(),
-                        Some(&b.pool_binding_mode),
-                    )
-                    .await
-                    .map_err(store_err)?;
-            }
-            let saved_afo_meta = if parsed_afo_meta.present {
-                if parsed_afo_meta.clear {
-                    state
-                        .afo_key_meta
-                        .apply_meta_in_tx(
-                            &tx,
-                            &rec_id,
-                            crate::afo_key_meta::AfoMetaTxOp::Remove,
-                            &now_iso,
-                        )
-                        .await
-                        .map_err(|e| {
-                            if e == "api_key_not_found" {
-                                KeyError::new("not_found", "API key not found").with_status(404)
-                            } else {
-                                KeyError::new("afo_key_meta_persist_failed", e).with_status(500)
-                            }
-                        })?
-                } else if let Some(ref meta) = parsed_afo_meta.meta {
-                    state
-                        .afo_key_meta
-                        .apply_meta_in_tx(
-                            &tx,
-                            &rec_id,
-                            crate::afo_key_meta::AfoMetaTxOp::Set(meta),
-                            &now_iso,
-                        )
-                        .await
-                        .map_err(|e| {
-                            if e == "api_key_not_found" {
-                                KeyError::new("not_found", "API key not found").with_status(404)
-                            } else {
-                                KeyError::new("afo_key_meta_persist_failed", e).with_status(500)
-                            }
-                        })?
-                } else {
-                    existing_afo_meta
-                }
-            } else {
-                existing_afo_meta
-            };
-            tx.commit().await.map_err(|e| store_err(e.into()))?;
-            break (
-                rec_json(&updated_rec),
-                rec_id,
-                saved_afo_meta,
-                parsed_afo_meta.present,
-            );
-        }
-    };
-    let (rec, rec_id, saved_afo_meta, parsed_afo_present) = tx_out;
-    data.key_list_cache.clear();
-    data.store.api_keys().mark_structural_change();
-    data.store
-        .cache()
-        .invalidate(vm2_store::cache::Invalidation::prefixes([
-            vm2_store::cache::APIKEY_PREFIX,
-            vm2_store::cache::APIKEY_AUTH_PREFIX,
-            "api_key_pool_bindings",
-            "entity:api_key",
-        ]));
-    if parsed_afo_present {
-        state
-            .afo_key_meta
-            .finish_pg_mutation(&data.store, true)
+    let touches_binding = has_own(body, "pool_binding_mode")
+        || has_own(body, "default_pool_id")
+        || has_own(body, "allowed_pool_ids");
+    let mut prepared;
+    let resource_edit = !body["access_mode"].is_null()
+        || !body["platforms"].is_null()
+        || current["access_mode"].is_string();
+    let touches_scope = touches_binding
+        || [
+            "access_mode",
+            "platforms",
+            "group_type",
+            "allowed_vms",
+            "vm_pool_id",
+            "category",
+            "api_endpoint_id",
+            "owner_id",
+            "permission_tier",
+            "allowed_endpoints",
+            "allowed_gemini_envs",
+        ]
+        .iter()
+        .any(|key| has_own(body, key));
+    let read_bindings;
+    let ids: &[String] = if let Some(bound) = bound {
+        bound
+    } else if (resource_edit && touches_scope) || (admin && touches_binding) {
+        read_bindings = pools
+            .list_bindings_by_key(id)
             .await
-            .map_err(|e| KeyError::new("afo_runtime_refresh_failed", e).with_status(500))?;
+            .map_err(store_err)?
+            .into_iter()
+            .map(|b| b.pool_id)
+            .collect::<Vec<_>>();
+        &read_bindings
+    } else {
+        &[]
+    };
+    let body = if resource_edit && touches_scope {
+        prepared = body.clone();
+        resources::normalize(&mut prepared, admin, current, ids, &sched_ids, false)?;
+        &prepared
+    } else {
+        body
+    };
+    let binding = if resource_edit {
+        (touches_binding || current["access_mode"].is_null())
+            .then(|| resources::binding(body))
+            .transpose()?
+    } else if admin && touches_binding {
+        ks::normalize_key_pool_binding_input(body, Some(current), ids, true, &sched_exists)?
+    } else {
+        None
+    };
+    let mut input = normalize_panel_api_key_input(body, auth, admin);
+    if resource_edit {
+        input["user_id"] = current["user_id"].clone();
     }
-    let latest = load(data, &rec_id).await.ok().flatten().unwrap_or(rec);
+    let tier = if admin {
+        let mut t_in = body.as_object().cloned().unwrap_or_default();
+        t_in.insert(
+            "user_id".into(),
+            get(current, "user_id").cloned().unwrap_or(Value::Null),
+        );
+        Some(ks::normalize_multi_tier_key_config(
+            &Value::Object(t_in),
+            true,
+            Some(current),
+        )?)
+    } else {
+        None
+    };
+    let effective_category = match &tier {
+        Some(t) => t.category.clone(),
+        None => match get(body, "category") {
+            None | Some(Value::Null) => js_string(get(current, "category")),
+            v => js_string(v),
+        },
+    };
+    let eff_cat = js_trim(&effective_category).to_lowercase();
+    let is_api = eff_cat == "api";
+    let allows_endpoint = eff_cat == "api" || eff_cat == "all";
+    if has_own(&input, "api_endpoint_id") {
+        let prev = get(current, "api_endpoint_id")
+            .and_then(Value::as_str)
+            .map(js_trim)
+            .filter(|s| !s.is_empty());
+        let validated =
+            validate_key_endpoint(data, get(&input, "api_endpoint_id"), allows_endpoint, prev)
+                .await?;
+        if let Some(o) = input.as_object_mut() {
+            o.insert("api_endpoint_id".into(), json!(validated));
+        }
+    }
+    let req_gt = ks::normalize_group_type(
+        match get(body, "group_type") {
+            None | Some(Value::Null) => get(current, "group_type"),
+            v => v,
+        },
+        Some("all"),
+    );
+    let strict = binding
+        .as_ref()
+        .is_some_and(|b| b.pool_binding_mode == "strict_pool");
+    let mut scope_in = Map::new();
+    scope_in.insert(
+        "group_type".into(),
+        if strict && req_gt.as_deref() != Some("gemini") {
+            json!("all")
+        } else {
+            get(body, "group_type").cloned().unwrap_or(Value::Null)
+        },
+    );
+    if strict {
+        scope_in.insert("allowed_vms".into(), json!([]));
+    } else if let Some(v) = get(body, "allowed_vms") {
+        scope_in.insert("allowed_vms".into(), v.clone());
+    }
+    scope_in.insert(
+        "category".into(),
+        json!(if effective_category.is_empty() {
+            "oauth".to_owned()
+        } else {
+            effective_category.clone()
+        }),
+    );
+    if let Some(t) = &tier {
+        scope_in.insert("permission_tier".into(), json!(t.permission_tier));
+        scope_in.insert("owner_id".into(), json!(t.owner_id));
+    }
+    if admin {
+        if let Some(b) = &binding {
+            let pool = b.default_pool_id.clone().filter(|d| {
+                body["access_mode"].is_null()
+                    && req_gt.as_deref() != Some("gemini")
+                    && ks::is_pool_id(d)
+            });
+            scope_in.insert("vm_pool_id".into(), json!(pool));
+        } else if has_own(body, "vm_pool_id") {
+            scope_in.insert(
+                "vm_pool_id".into(),
+                get(body, "vm_pool_id").cloned().unwrap_or(Value::Null),
+            );
+        }
+    }
+    let scope = ks::normalize_key_scope(&Value::Object(scope_in), true, Some(current), is_api)?;
+    let vms = data.slots.list_views().await;
+    let mut scope = scope;
+    if let Some(sc) = scope.as_mut() {
+        if !admin && truthy(get(current, "vm_pool_id")) {
+            sc.vm_pool_id = get(current, "vm_pool_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+        if !is_api {
+            if let Some(p) = &sc.vm_pool_id {
+                if !sched_exists(p) && !legacy_ids.iter().any(|l| l == p) {
+                    return Err(KeyError::new("vm_pool_unknown", "账号池不存在"));
+                }
+            } else if binding
+                .as_ref()
+                .and_then(|b| b.default_pool_id.as_ref())
+                .is_none()
+            {
+                let ident = auth.identity();
+                let visible = key_scope_vms(&vms, ident.role.as_str(), auth.user_id.as_deref());
+                ks::assert_vm_scope(&visible, sc)?;
+            }
+        }
+        if let Some(o) = input.as_object_mut() {
+            o.insert("group_type".into(), json!(sc.group_type));
+            o.insert("allowed_vms".into(), json!(sc.allowed_vms));
+            o.insert("vm_pool_id".into(), json!(sc.vm_pool_id));
+        }
+    }
+    if let Some(t) = &tier {
+        if let Some(o) = input.as_object_mut() {
+            o.insert("permission_tier".into(), json!(t.permission_tier));
+            o.insert("owner_id".into(), json!(t.owner_id));
+            o.insert("category".into(), json!(t.category));
+            o.insert("allowed_endpoints".into(), json!(t.allowed_endpoints));
+            o.insert("allowed_gemini_envs".into(), json!(t.allowed_gemini_envs));
+        }
+        let cur_tier = get(current, "permission_tier");
+        let enforce = is_delegated(auth)
+            || has_own(body, "permission_tier")
+            || has_own(body, "owner_id")
+            || has_own(body, "allowed_endpoints")
+            || has_own(body, "allowed_gemini_envs")
+            || has_own(body, "api_endpoint_id")
+            || truthy(get(current, "owner_id"))
+            || (truthy(cur_tier) && cur_tier != Some(&json!("platform")));
+        if enforce {
+            let mut merged = current.as_object().cloned().unwrap_or_default();
+            for (k, v) in input.as_object().cloned().unwrap_or_default() {
+                merged.insert(k, v);
+            }
+            let pick = |k: &str| -> Value {
+                match get(&input, k) {
+                    None | Some(Value::Null) => get(current, k).cloned().unwrap_or(Value::Null),
+                    Some(v) => v.clone(),
+                }
+            };
+            merged.insert("group_type".into(), pick("group_type"));
+            merged.insert("allowed_vms".into(), pick("allowed_vms"));
+            merged.insert(
+                "vm_pool_id".into(),
+                if has_own(&input, "vm_pool_id") {
+                    get(&input, "vm_pool_id").cloned().unwrap_or(Value::Null)
+                } else {
+                    get(current, "vm_pool_id").cloned().unwrap_or(Value::Null)
+                },
+            );
+            merged.insert(
+                "api_endpoint_id".into(),
+                if has_own(&input, "api_endpoint_id") {
+                    get(&input, "api_endpoint_id")
+                        .cloned()
+                        .unwrap_or(Value::Null)
+                } else {
+                    get(current, "api_endpoint_id")
+                        .cloned()
+                        .unwrap_or(Value::Null)
+                },
+            );
+            let policy = ks::key_tier_policy_from_record(Some(&Value::Object(merged)));
+            let owner_scope = ks::owner_scope_from_api_key(
+                policy.owner_id.as_deref(),
+                get(current, "user_id"),
+                &policy.permission_tier,
+                auth.identity().role.as_str(),
+            );
+            let (endpoints, owners) =
+                tokio::try_join!(api_endpoints_raw(data), gemini_owner_map(data))?;
+            let default_pool = binding
+                .as_ref()
+                .and_then(|b| b.default_pool_id.clone())
+                .or_else(|| {
+                    get(current, "default_pool_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                });
+            ks::assert_key_resource_ownership(
+                &vms,
+                &endpoints,
+                &owners,
+                &policy,
+                default_pool.as_deref(),
+                binding
+                    .as_ref()
+                    .map(|b| b.allowed_pool_ids.as_slice())
+                    .unwrap_or(&[]),
+                &owner_scope,
+            )?;
+        }
+    }
+    let binding = if resource_edit || !admin || binding.is_some() {
+        binding
+    } else if has_own(body, "vm_pool_id") {
+        let legacy = scope
+            .as_ref()
+            .filter(|sc| sc.group_type != "gemini")
+            .and_then(|sc| sc.vm_pool_id.clone());
+        let mode = current["pool_binding_mode"]
+            .as_str()
+            .unwrap_or("legacy_scope");
+        legacy
+            .as_ref()
+            .is_none_or(|id| sched_exists(id))
+            .then(|| resources::legacy_binding(legacy, mode))
+    } else {
+        let manual_change = scope.as_ref().is_some_and(|sc| {
+            sc.vm_pool_id.is_none()
+                && ((has_own(body, "group_type") && sc.group_type != "all")
+                    || (has_own(body, "allowed_vms") && !sc.allowed_vms.is_empty()))
+        });
+        let bound = current["pool_binding_mode"] == "strict_pool"
+            || truthy(get(current, "default_pool_id"))
+            || truthy(get(current, "vm_pool_id"));
+        (manual_change && bound).then(|| resources::legacy_binding(None, "legacy_scope"))
+    };
+    let Some(latest) = apply_update(data, current, &input, binding.as_ref()).await? else {
+        return Ok(not_found());
+    };
+    data.key_list_cache.clear();
+    let rec_id = id.to_owned();
     let view = public_key_view(&latest, false, data);
     let raw = HashMap::from([(rec_id, latest)]);
     let item = enrich_with_pools(data, vec![view], &raw)
         .await
         .into_iter()
         .next()
-        .map(|v| {
-            crate::afo_key_meta::attach_afo_key_meta(Value::Object(v), saved_afo_meta.as_ref())
-        })
+        .map(Value::Object)
         .unwrap_or(Value::Null);
     Ok(json(StatusCode::OK, &json!({ "ok": true, "item": item })))
 }
@@ -2987,28 +2470,6 @@ async fn update_inner(
 #[cfg(test)]
 mod scope_equivalence_tests {
     use super::*;
-
-    #[test]
-    fn afo_scope_is_exclusive_but_limits_remain_editable() {
-        let scope = json!({"access_mode":"scoped", "platforms":["openai"]});
-        let quota = json!({"quota":42});
-        assert!(check_afo_scope(&scope, &Value::Null, false, true).is_err());
-        assert!(
-            check_afo_scope(
-                &json!({"access_mode":"all","afo_meta":{"role":"buyer"}}),
-                &Value::Null,
-                false,
-                false
-            )
-            .is_err()
-        );
-        assert!(check_afo_scope(&scope, &Value::Null, true, false).is_err());
-        assert!(check_afo_scope(&json!({"platforms":[]}), &Value::Null, true, false).is_err());
-        assert!(check_afo_scope(&json!({"afo_key_role":"buyer"}), &scope, false, true).is_err());
-        assert!(check_afo_scope(&quota, &json!({"category":"api"}), true, false).is_ok());
-        assert!(check_afo_scope(&scope, &Value::Null, false, false).is_ok());
-        assert!(check_afo_scope(&quota, &scope, false, false).is_ok());
-    }
 
     #[test]
     fn legacy_scope_is_equivalent_only_when_proven() {
@@ -3154,6 +2615,7 @@ mod p0_keys_cache_tests {
 
     fn session_auth(user: &str, role: &str, user_id: &str) -> AuthContext {
         AuthContext {
+            scope: None,
             kind: AuthKind::Session,
             user: Some(user.to_owned()),
             role: Some(role.to_owned()),
@@ -3161,7 +2623,6 @@ mod p0_keys_cache_tests {
             vm_create_quota: Some(0.0),
             buyer_owner: None,
             token: String::new(),
-            key_scope: None,
         }
     }
 
@@ -3516,41 +2977,6 @@ mod p0_keys_cache_tests {
         assert_eq!(cs_adm_f, "miss");
         assert_eq!(body_adm_f["keys"][0]["id"], "admin-filter-ub");
 
-        // The admin AFO filters are part of the SWR key: a different `afo_user_id` /
-        // `afo_key_role` never reuses another filter's cached list.
-        for (search, id) in [
-            ("?afo_user_id=afo-1", "admin-afo-1"),
-            ("?afo_user_id=afo-2", "admin-afo-2"),
-            ("?afo_user_id=afo-2&afo_key_role=Admin", "admin-afo-2-admin"),
-        ] {
-            let (_, cs, _, body) = read_res(
-                list_keys_with_loader(
-                    &data,
-                    &admin,
-                    &meta_with(search, None),
-                    move |_, _, _| async move { Ok(key_payload(id)) },
-                )
-                .await,
-            )
-            .await;
-            assert_eq!(cs, "miss", "{search}");
-            assert_eq!(body["keys"][0]["id"], id, "{search}");
-        }
-        assert_eq!(
-            afo_list_filters(
-                &admin,
-                &meta_with("?afo_user_id=%20u1%20&afo_key_role=ADMIN", None)
-            ),
-            (Some("u1".to_owned()), Some("admin".to_owned()))
-        );
-        assert_eq!(
-            afo_list_filters(
-                &user_a,
-                &meta_with("?afo_user_id=u1&afo_key_role=admin", None)
-            ),
-            (None, None)
-        );
-
         let (_, cs_del, _, body_del) = read_res(
             list_keys_with_loader(&data, &delegated, &meta, |_, _, _| async {
                 Ok(key_payload("delegated-all"))
@@ -3701,7 +3127,6 @@ mod p0_keys_cache_tests {
 
         let config = PanelConfig::from_env(Env::from_pairs([
             ("KIN_API_KEY", "sk-p0-keys-master"),
-            ("VM2API_BACKEND_MODE", "afo"),
             ("VM2API_ADMIN_USER", "admin"),
             ("VM2API_ADMIN_PASSWORD", "test-pass-123"),
         ]));
@@ -3924,6 +3349,7 @@ mod p0_keys_cache_tests {
                 State(state.clone()),
                 Extension(session_auth("alice", "user", "u-a")),
                 Extension(meta_with("", None)),
+                None,
                 Path(id.to_owned()),
                 Body::from(patch.to_string()),
             )
@@ -4183,32 +3609,168 @@ mod p0_keys_cache_tests {
             Some("renamed")
         );
 
-        let mut buyer = json!({"afo_key_role":"buyer", "afo_user_id":"test-buyer", "format":"api"});
-        assert_eq!(
-            send("PATCH", &url, buyer.clone()).await.0,
-            StatusCode::CONFLICT
+        // The same panel handler with a request-scoped extension. The hook sees the
+        // updated row through its transaction; a rejection rolls back both changes.
+        use vm2_store::repos::api_keys::{KeyMutation, KeyWriteHook};
+        struct Hook {
+            reject: bool,
+            committed: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl KeyWriteHook for Hook {
+            fn before_in_tx<'a>(
+                &'a self,
+                tx: &'a tokio_postgres::Transaction<'_>,
+                op: KeyMutation,
+                key: &'a ApiKeyRecord,
+            ) -> vm2_store::repos::api_keys::KeyHookFuture<'a> {
+                Box::pin(async move {
+                    if op == KeyMutation::Update && self.reject {
+                        let old = tx
+                            .query_one("SELECT name FROM api_keys WHERE id=$1", &[&key.id])
+                            .await?
+                            .get::<_, String>(0);
+                        assert_eq!(old, "prepared");
+                    }
+                    Ok(())
+                })
+            }
+            fn in_tx<'a>(
+                &'a self,
+                tx: &'a tokio_postgres::Transaction<'_>,
+                op: KeyMutation,
+                key: &'a ApiKeyRecord,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = vm2_store::error::Result<()>> + Send + 'a>,
+            > {
+                Box::pin(async move {
+                    let n = tx
+                        .execute(
+                            "INSERT INTO ext_key_events SELECT id, name FROM api_keys WHERE id=$1",
+                            &[&key.id],
+                        )
+                        .await?;
+                    assert_eq!(n, 1);
+                    if self.reject {
+                        return Err(vm2_store::StoreError::rejected(
+                            "policy_rejected",
+                            "rejected",
+                        ));
+                    }
+                    assert!(matches!(
+                        op,
+                        KeyMutation::Create | KeyMutation::Update | KeyMutation::Delete
+                    ));
+                    Ok(())
+                })
+            }
+            fn after_commit(&self, _: &str, _: KeyMutation) {
+                self.committed
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        struct ExtensionProbe(Arc<std::sync::atomic::AtomicUsize>);
+        impl crate::ext::PanelExtension for ExtensionProbe {
+            fn key_view(&self, _: &AuthContext, meta: &RequestMeta) -> Option<crate::ext::KeyView> {
+                if meta.search != "?probe" {
+                    return None;
+                }
+                Some(Box::new(|row| {
+                    row["decorated"] = json!(true);
+                    row["name"] == "prepared"
+                }))
+            }
+            fn prepare_key(
+                &self,
+                _: crate::ext::KeyWriteContext<'_>,
+                body: &mut Value,
+            ) -> Result<Option<Arc<dyn KeyWriteHook>>, KeyError> {
+                let reject = body["name"] == "rollback";
+                if body["name"] == "prepare" {
+                    body["name"] = json!("prepared");
+                }
+                Ok(Some(Arc::new(Hook {
+                    reject,
+                    committed: self.0.clone(),
+                })))
+            }
+        }
+        db.batch_execute("CREATE TABLE ext_key_events(id text, name text)")
+            .await
+            .unwrap();
+        let commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let state = PanelStateBuilder::new(
+            PanelConfig::from_env(Env::from_pairs([("KIN_API_KEY", "sk-p0-keys-master")])),
+            Arc::new(MemorySettings::new()),
+            Arc::new(MemoryUsers::new()),
+            Arc::new(MemorySessions::new()),
+        )
+        .extension(Arc::new(ExtensionProbe(commits.clone())))
+        .data(PanelData::new(store.clone(), Arc::new(OneOpenAiSlot)))
+        .build();
+        let hooked = crate::app::panel_app(state);
+        let change = |method: &str, path: &str, body: Value| {
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("authorization", "Bearer sk-p0-keys-master")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let router = hooked.clone();
+            async move { read_res(router.oneshot(req).await.unwrap()).await }
+        };
+        let (status, _, _, created) = change(
+            "POST",
+            path,
+            json!({"name":"prepare","access_mode":"scoped","platforms":["openai"]}),
+        )
+        .await;
+        assert!(status.is_success(), "{}", created["error"]);
+        let hook_id = created["item"]["id"].as_str().unwrap();
+        let hook_path = format!("{path}/{hook_id}");
+        let (_, _, _, filtered) = change("GET", &format!("{path}?probe"), json!({})).await;
+        assert_eq!(filtered["total"], 1);
+        assert_eq!(filtered["keys"][0]["decorated"], true);
+        let (_, _, _, normal) = change("GET", path, json!({})).await;
+        assert!(
+            normal["keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|key| key.get("decorated").is_none())
         );
-        buyer["access_mode"] = json!("all");
-        assert_eq!(
-            send("POST", path, buyer.clone()).await.0,
-            StatusCode::CONFLICT
-        );
-        buyer.as_object_mut().unwrap().remove("access_mode");
-        let (status, _, _, result) = send("POST", path, buyer).await;
-        assert_eq!(status, StatusCode::CREATED);
-        let buyer_url = format!("{path}/{}", result["item"]["id"].as_str().unwrap());
-        assert_eq!(
-            send("PATCH", &buyer_url, json!({"access_mode":"all"}))
+        assert!(
+            !change("PATCH", &hook_path, json!({"name":"rollback"}))
                 .await
-                .0,
-            StatusCode::CONFLICT
+                .0
+                .is_success()
         );
-        let (status, _, _, saved) = send("PATCH", &buyer_url, json!({"quota_usd":42})).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(saved["item"]["afo_key_role"], "buyer");
-        assert_eq!(saved["item"]["category"], "api");
-        assert_eq!(saved["item"]["quota_usd"].as_f64(), Some(42.0));
-        assert!(saved["item"]["access_mode"].is_null());
+        assert_eq!(
+            store
+                .api_keys()
+                .get_by_id(hook_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("prepared")
+        );
+        assert!(
+            change("PATCH", &hook_path, json!({"name":"updated"}))
+                .await
+                .0
+                .is_success()
+        );
+        assert!(change("DELETE", &hook_path, json!({})).await.0.is_success());
+        assert_eq!(commits.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(
+            db.query_one("SELECT count(*) FROM ext_key_events", &[])
+                .await
+                .unwrap()
+                .get::<_, i64>(0),
+            3
+        );
 
         if let Ok(c) = admin.get().await {
             let _ = c

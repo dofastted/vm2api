@@ -916,6 +916,7 @@ mod tests {
 
     fn auth_with_role(role: &str) -> AuthContext {
         AuthContext {
+            scope: None,
             kind: AuthKind::Session,
             user: Some(role.into()),
             role: Some(role.into()),

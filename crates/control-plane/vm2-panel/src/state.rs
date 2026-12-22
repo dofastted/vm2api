@@ -38,6 +38,7 @@ pub trait GeminiPanelEnvsLoader: Send + Sync {
 }
 
 pub struct PanelInner {
+    pub extension: Option<Arc<dyn crate::ext::PanelExtension>>,
     pub config: PanelConfig,
     pub cors: CorsPolicy,
     pub settings: Arc<dyn SettingsStore>,
@@ -115,6 +116,7 @@ impl PanelState {
 
 /// Builder with conservative defaults for every service port.
 pub struct PanelStateBuilder {
+    extension: Option<Arc<dyn crate::ext::PanelExtension>>,
     config: PanelConfig,
     settings: Arc<dyn SettingsStore>,
     users: Arc<dyn UserStore>,
@@ -184,6 +186,7 @@ impl PanelStateBuilder {
             p5: None,
             p7: None,
             p10: None,
+            extension: None,
             slots: None,
             slot_lifecycle: None,
             gemini_panel_envs: None,
@@ -352,10 +355,21 @@ impl PanelStateBuilder {
         self
     }
 
+    pub fn extension(mut self, ext: Arc<dyn crate::ext::PanelExtension>) -> Self {
+        self.extension = Some(ext);
+        self
+    }
+
     pub fn build(self) -> PanelState {
         let cfg = self.config;
         let db_secret = db_secret_from_env(&cfg.env);
+        let prefixes = self
+            .extension
+            .as_ref()
+            .map(|ext| ext.session_token_prefixes())
+            .unwrap_or_default();
         PanelState(Arc::new(PanelInner {
+            extension: self.extension,
             cors: CorsPolicy::from_env(&cfg.env),
             settings: self.settings.clone(),
             afo_key_meta: Arc::new(crate::afo_key_meta::AfoKeyMetaStore::new(
@@ -367,7 +381,8 @@ impl PanelStateBuilder {
                 self.users.clone(),
                 Some(self.settings.clone()),
                 cfg.admin.username.clone(),
-            ),
+            )
+            .with_prefixes(prefixes),
             two_factor: TwoFactorService::new(self.settings, db_secret),
             users: self.users,
             gemini_viewer: crate::gemini_viewer::GeminiViewerState::new(),
