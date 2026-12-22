@@ -64,18 +64,53 @@ static ENVELOPE: Re = Re::new(
 /// Whether `text` carries a `<system-reminder>` envelope that cannot be kept whole: an
 /// id-paired opening tag whose closing partner never comes, or a stray closing tag. Such a
 /// span is not a well-formed envelope, so masking it whole is not possible — the block it
-/// sits in stays home (review 3.4). Every well-formed envelope `ENVELOPE` matches is
-/// removed first, then code — fences and inline spans, where a tag is prose about the
-/// protocol, never a live envelope (review 4.2); any reminder tag left in the remainder
-/// belongs to a broken half.
+/// sits in stays home (review 3.4).
+///
+/// The scan mirrors `mask_text`'s own view of the text (review 5.2): well-formed envelopes
+/// become placeholders (not deletions — deleting one would move the line after it to the
+/// start of a line, turning mid-line fences into line-leading ones and drifting the two
+/// scans apart); fences are line-leading only, exactly like `FENCE_OPEN` there, so a fence
+/// opened mid-line is *not* code here either; inside-code tags are prose about the protocol,
+/// never a live envelope. What survives carries a broken half of an envelope.
 pub fn unpaired_reminder(text: &[u16]) -> bool {
-    let no_envelopes = ENVELOPE.replace_with(text, |_| Vec::new());
-    let no_code = CODE_SPAN.replace_with(&no_envelopes, |_| Vec::new());
-    OPEN_REMINDER.test(&no_code) || CLOSE_REMINDER.test(&no_code)
+    // 1. Well-formed envelopes out, as placeholders.
+    let mut saved: Vec<JsString> = Vec::new();
+    let no_envelopes = ENVELOPE.replace_with(text, |m| {
+        let n = saved.len();
+        saved.push(m.text(text).to_vec());
+        string::w(&format!("\u{FFFC}{n}\u{FFFC}"))
+    });
+    // 2. Line by line, with `mask_text`'s fence state machine: a fence starts a line, and
+    //    everything until its matching close is code.
+    let mut fence: JsString = Vec::new();
+    for (i, piece) in LINE_BREAK.split(&no_envelopes).iter().enumerate() {
+        if i % 2 == 1 {
+            continue; // the newline itself
+        }
+        let line = piece.as_deref().unwrap_or(&[]);
+        if !fence.is_empty() {
+            if let Some(open) = FENCE_OPEN.find(line).and_then(|m| m.get(line, 1))
+                && open.starts_with(&fence)
+            {
+                fence.clear();
+            }
+            continue; // inside a fence: code, not translatable text
+        }
+        if let Some(open) = FENCE_OPEN.find(line).and_then(|m| m.get(line, 1)) {
+            fence = open.to_vec();
+            continue; // the opening line is code too
+        }
+        // 3. Inline code out; anything left is translatable text.
+        let no_inline = INLINE_CODE.replace_with(line, |_| Vec::new());
+        if OPEN_REMINDER.test(&no_inline) || CLOSE_REMINDER.test(&no_inline) {
+            return true;
+        }
+    }
+    false
 }
 
-/// Fenced (``` … ```, ~~~ … ~~~) and inline (` … `) code spans.
-static CODE_SPAN: Re = Re::new(r"(?:~~~[\s\S]*?~~~|```[\s\S]*?```|`[^`\n]+`)", "g");
+/// A single inline code span: backtick to backtick, never across a line.
+static INLINE_CODE: Re = Re::new(r"`[^`\n]+`", "g");
 
 /// Any `<system-reminder…>` opening tag left over after the well-formed spans were removed.
 static OPEN_REMINDER: Re = Re::new(r#"<system-reminder(?:\s[^>]*)?>"#, "i");
@@ -347,6 +382,31 @@ mod tests {
             left.contains("只有开头") && left.contains("然后继续"),
             "{left:?}"
         );
+    }
+
+    #[test]
+    fn unpaired_reminder_matches_mask_texts_fence_rules_not_mid_line_ones() {
+        // Review 5.2: `mask_text` only treats *line-leading* fences as code. A fence opened
+        // mid-line is translatable text there, so the unpaired scan must judge it the same
+        // way — the three shapes the review demonstrated, plus the kept exemptions.
+        let unpaired = |text: &str| unpaired_reminder(&w(text));
+        // A fence opened mid-line does not open a code block: the half envelope inside is
+        // seen and the block stays home.
+        assert!(unpaired("继续 ~~~<system-reminder>内部~~~"));
+        assert!(unpaired("继续 ```\n<system-reminder>没有闭标签"));
+        assert!(unpaired("- ```\n<system-reminder>没有闭标签"));
+        // Line-leading fences and inline code stay exempt: tags there are prose.
+        assert!(!unpaired("```\n<system-reminder>例子\n```\n继续"));
+        assert!(!unpaired("看看 `<system-reminder>` 标签怎么写"));
+        // A well-formed envelope still never trips the check, wherever it sits.
+        assert!(!unpaired(
+            "正文\n<system-reminder id=\"abcd0123ef567890\">内部</system-reminder id=\"abcd0123ef567890\">\n结尾"
+        ));
+        // Deleting a well-formed envelope would have moved its trailing ``` to a
+        // line-leading position; placeholders keep the line structure stable.
+        assert!(!unpaired(
+            "正文\n<system-reminder id=\"abcd0123ef567890\">内部</system-reminder id=\"abcd0123ef567890\">\n```代码```"
+        ));
     }
 
     #[test]

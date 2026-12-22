@@ -386,9 +386,23 @@ impl Engine {
         }
         // Stale settings (a promotion whose re-read failed): the provider is off-limits, but
         // the last-known failure policy still governs the request — `forward` lets the
-        // original text through to Claude, `reject` answers 503 (review 4.1).
+        // original text through to Claude, `reject` answers 503 (review 4.1). A turn that
+        // needs no translation in the first place passes untouched either way (review 5.3).
         if settings.stale {
-            if config.on_failure == OnFailure::Forward {
+            if config.on_failure == OnFailure::Forward
+                || matches!(
+                    prepare(
+                        items,
+                        &Options {
+                            mode: config.mode,
+                            answers: req.answers,
+                            split: false,
+                            redaction: None,
+                        },
+                    ),
+                    Ok(Current::Skip(_))
+                )
+            {
                 return Ok(Outcome {
                     meta: None,
                     changed: false,

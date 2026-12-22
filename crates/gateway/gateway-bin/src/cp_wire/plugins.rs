@@ -727,20 +727,22 @@ impl GatewayPlugins {
     }
 
     /// Read the stored translation settings into the engine; run once the store is reachable.
-    /// At boot a failed read only warns: the engine still holds its defaults (the plugin is
-    /// off). At a promotion the failure mode is different (review 4.1): the settings are
-    /// marked stale — nothing leaves for the provider, requests follow the last-known
-    /// `on_failure` (`forward` = original text, `reject` = 503) — and a background loop
-    /// retries the reload every 30 s until it succeeds.
+    /// Every read carries a 5 s timeout. At a promotion the failure mode is stale (review
+    /// 4.1): the last-known `on_failure` applies, nothing leaves for the provider, and the
+    /// background loop retries until a reload succeeds. At boot the failure is milder
+    /// (review 5.1): the engine still holds its defaults — the plugin is off, requests pass
+    /// through untranslated, and a deployment that never opted in sees no 503s — while the
+    /// same background loop retries until the row is readable and the stored settings take
+    /// over.
     pub async fn load_translation(&self, at_promotion: bool) {
-        let load = self.claude_translation.load();
-        let outcome = if at_promotion {
-            match tokio::time::timeout(std::time::Duration::from_secs(5), load).await {
-                Ok(outcome) => outcome,
-                Err(_) => Err("translation settings reload timed out after 5s".to_owned()),
-            }
-        } else {
-            load.await
+        let outcome = match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.claude_translation.load(),
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => Err("translation settings load timed out after 5s".to_owned()),
         };
         match outcome {
             Ok(()) => {}
@@ -750,23 +752,38 @@ impl GatewayPlugins {
                     %error,
                     "[plugin:claude-translation] settings could not be re-read at promotion; marked stale: last-known on_failure applies, nothing is sent to the provider until a reload succeeds"
                 );
-                let plugin = Arc::clone(&self.claude_translation);
-                tokio::spawn(async move {
-                    loop {
-                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                        if plugin.retry_load().await {
-                            tracing::info!(
-                                "[plugin:claude-translation] stale settings re-read; stored settings back in force"
-                            );
-                            break;
-                        }
-                    }
-                });
+                self.spawn_translation_reload_loop();
             }
             Err(error) => {
-                tracing::warn!(%error, "[plugin:claude-translation] settings not loaded; plugin stays as last configured");
+                tracing::warn!(
+                    %error,
+                    "[plugin:claude-translation] settings not loaded at boot; plugin stays off and requests pass through untranslated until the retry succeeds"
+                );
+                self.spawn_translation_reload_loop();
             }
         }
+    }
+
+    /// Retry the stored settings every 30 s until a read succeeds. The retried `load` is
+    /// serialized with panel saves through the plugin's `changes` lock, and carries the
+    /// same 5 s timeout so a stuck database cannot wedge the lock.
+    fn spawn_translation_reload_loop(&self) {
+        let plugin = Arc::clone(&self.claude_translation);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                let reloaded =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), plugin.retry_load())
+                        .await
+                        .unwrap_or(false);
+                if reloaded {
+                    tracing::info!(
+                        "[plugin:claude-translation] settings re-read; stored settings back in force"
+                    );
+                    break;
+                }
+            }
+        });
     }
 }
 
