@@ -445,7 +445,10 @@ impl OwnerConfig {
         };
         warn!(
             "Node owns all control-plane groups and `other` because of {}.{overrides} \
-             Panel endpoints for plugins, aggregated risk logs, live usage logs, computer specs and computer databases return 404.{quota} \
+             Panel endpoints for plugins, aggregated risk logs, live usage logs, computer specs, computer databases, \
+             Gemini onboarding progress and retries, editing dynamic risk rules, manually blocking devices and sessions, \
+             and API key scope previews return 404. Unblocking devices and sessions remains available. \
+             Without the Rust dataplane, Google AI Plan status reports supported=false and other Google AI Plan panel endpoints return 404.{quota} \
              To restore full Rust, remove KIN_CONTROL_PLANE=node and all KIN_ROUTE_OWNER_*=node settings \
              and unset KIN_RUST_DATAPLANE_MODE and KIN_RUST_DATAPLANE_PLATFORMS. \
              On Docker, recreate the container because a restart does not reload .env. Otherwise, restart the gateway.",
@@ -1047,7 +1050,14 @@ mod tests {
         assert!(explicit.contains("scheduled quota probes"));
         for output in [narrowed, node, mixed, inference, off, explicit] {
             assert_eq!(output.lines().count(), 1, "{output}");
-            assert!(output.contains("plugins, aggregated risk logs, live usage logs, computer specs and computer databases return 404"));
+            assert!(output.contains(
+                "plugins, aggregated risk logs, live usage logs, computer specs, computer databases, \
+                 Gemini onboarding progress and retries, editing dynamic risk rules, manually blocking devices and sessions, \
+                 and API key scope previews return 404. Unblocking devices and sessions remains available."
+            ));
+            assert!(output.contains(
+                "Without the Rust dataplane, Google AI Plan status reports supported=false and other Google AI Plan panel endpoints return 404."
+            ));
             assert!(output.contains("To restore full Rust, remove"));
         }
     }

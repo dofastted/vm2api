@@ -64,7 +64,8 @@ SELECT to_regclass('codex_slot_revision') AS slot_revision,
 
 1. **业务回退**。默认由 Rust 应答，未知路由返回 404。`KIN_CONTROL_PLANE=node`、任一 `KIN_ROUTE_OWNER_<GROUP>=node`（含 `INFERENCE`）或缩窄 Rust 数据面都会启用托管 Node，统一接管 `panel`、`oauth`、`vm_cluster`、`gemini_host`、`billing_shop`、`integration` 和 `other`。网关启动时会发出一条告警，列出触发项和被覆盖的显式设置。例如同时设置 `KIN_CONTROL_PLANE=node` 和 `KIN_ROUTE_OWNER_GEMINI_HOST=rust` 时，Gemini 宿主控制面也由 Node 处理。[入口](../../scripts/docker-entrypoint.sh) · [路由](../../contracts/routes.json)
 
-   - 所有 Node 控制面部署都缺少插件、风控聚合日志、实时用量日志、电脑规格和电脑数据库五项面板功能，相关接口返回 404。
+   - Node 控制面下，插件、风控聚合日志、实时用量日志、电脑规格、电脑数据库、Gemini 接入验证进度和重试、修改风控动态规则、手动封禁设备和会话、密钥范围预览的面板接口返回 404。设备和会话仍可通过 `DELETE` 解封。
+   - **Google AI Plan** 的面板请求由 Rust 数据面在控制面分派前处理。即使设置 `KIN_RUST_DATAPLANE_MODE=off`，只要网关成功初始化数据面，仍会走 Rust 处理。纯 Node 或网关缺少 Rust 数据面时，只有 `GET /api/panel/gemini/google-ai-plan/status` 返回 `supported: false`，其余 Google AI Plan 管理接口返回 404。
    - 若 Claude 推理仍由 Rust 处理，Node 收不到请求产生的被动配额样本，面板上的 Claude 配额只随探测更新，建议开启定时配额探测。实际推理取决于 `KIN_RUST_DATAPLANE_PLATFORMS` 和 `KIN_RUST_DATAPLANE_MODE`。例如仅设 `KIN_ROUTE_OWNER_INFERENCE=node` 时，Rust 默认仍处理 Claude 推理。设 `KIN_RUST_DATAPLANE_MODE=off` 且未指定平台时，Claude 推理由 Node 处理。
 
    要恢复全 Rust，移除所有指向 Node 的路由和控制面设置，清空 `KIN_RUST_DATAPLANE_MODE` 和 `KIN_RUST_DATAPLANE_PLATFORMS` 后重建容器。`KIN_LEGACY_NODE=1` 或 `KIN_GATEWAY_ENABLED=0` 仍可启动纯 Node。[npm start](../../package.json) 也仍启动旧服务器。先采集各部署实际配置、子进程数和按组请求数，完成差分及上一镜像回滚演练。
