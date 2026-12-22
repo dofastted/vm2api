@@ -478,8 +478,7 @@ impl Background {
             let Some(id) = env["id"].as_str().filter(|id| valid_id(id)) else {
                 continue;
             };
-            if env["auth_state"] != "authorized"
-                || env["oauth_imported"] == true
+            if env["oauth_imported"] == true
                 || self.panel.onboarding.is_running(id)
                 || prefs.resolved(id)["schedulable"] == false
             {
@@ -489,6 +488,24 @@ impl Background {
                 .get(id)
                 .map_or(&Value::Null, |v| &v["liveNode"]["health_verdict"]["gemini"]);
             if health["status"] == "reauth_required" {
+                continue;
+            }
+            if env["auth_state"] != "authorized" {
+                // A markerless refresh-only profile still has an agy recovery path.
+                // Only a bound host has a Gemini verdict to reconcile.
+                if env["auth_state"] == "reauth_required"
+                    && health.is_object()
+                    && env["credential_state"]["state"] != "refreshable"
+                {
+                    self.scheduler().model_result(
+                        id,
+                        "",
+                        &serde_json::json!({
+                            "error_code":"host_reauth_required",
+                            "credential_generation":env["credential_generation"],
+                        }),
+                    );
+                }
                 continue;
             }
             let ob = &env["onboarding"];

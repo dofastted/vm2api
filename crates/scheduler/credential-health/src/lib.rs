@@ -808,7 +808,10 @@ pub fn hydrate_from_persisted(
             if slot.source != Source::ModelTest
                 && !(slot.source == Source::Refresh
                     && slot.code == Reauth
-                    && slot.message.as_deref() == Some("invalid_grant"))
+                    && matches!(
+                        slot.message.as_deref(),
+                        Some("invalid_grant" | "host_reauth_required")
+                    ))
             {
                 continue;
             }
