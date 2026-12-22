@@ -65,11 +65,17 @@ static ENVELOPE: Re = Re::new(
 /// id-paired opening tag whose closing partner never comes, or a stray closing tag. Such a
 /// span is not a well-formed envelope, so masking it whole is not possible — the block it
 /// sits in stays home (review 3.4). Every well-formed envelope `ENVELOPE` matches is
-/// removed first; any reminder tag left in the remainder belongs to a broken half.
+/// removed first, then code — fences and inline spans, where a tag is prose about the
+/// protocol, never a live envelope (review 4.2); any reminder tag left in the remainder
+/// belongs to a broken half.
 pub fn unpaired_reminder(text: &[u16]) -> bool {
-    let remainder = ENVELOPE.replace_with(text, |_| Vec::new());
-    OPEN_REMINDER.test(&remainder) || CLOSE_REMINDER.test(&remainder)
+    let no_envelopes = ENVELOPE.replace_with(text, |_| Vec::new());
+    let no_code = CODE_SPAN.replace_with(&no_envelopes, |_| Vec::new());
+    OPEN_REMINDER.test(&no_code) || CLOSE_REMINDER.test(&no_code)
 }
+
+/// Fenced (``` … ```, ~~~ … ~~~) and inline (` … `) code spans.
+static CODE_SPAN: Re = Re::new(r"(?:~~~[\s\S]*?~~~|```[\s\S]*?```|`[^`\n]+`)", "g");
 
 /// Any `<system-reminder…>` opening tag left over after the well-formed spans were removed.
 static OPEN_REMINDER: Re = Re::new(r#"<system-reminder(?:\s[^>]*)?>"#, "i");

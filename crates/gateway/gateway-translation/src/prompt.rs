@@ -448,16 +448,6 @@ pub fn prepare(items: &[FlatItem], opts: &Options) -> Result<Current, Translatio
             return Err(TranslationError::new("translation_redaction_blocked"));
         }
     }
-    // A `<system-reminder>` envelope that cannot be kept whole — an opening tag without its
-    // id-paired close, or a stray close — makes the block it sits in untranslatable: masking
-    // it whole is what keeps its inner context off the wire (review 3.4). This is the
-    // plugin's own envelope rule, independent of the deployment's redaction switch.
-    if texts
-        .iter()
-        .any(|(_, text)| protect::unpaired_reminder(text))
-    {
-        return Err(TranslationError::new("translation_redaction_blocked"));
-    }
     let id = fresh_id();
     let marker = Regex::new(
         &format!("\u{27E6}{}:(\\d+)\u{27E7}", string::lossy(&id)),
@@ -514,6 +504,18 @@ pub fn prepare(items: &[FlatItem], opts: &Options) -> Result<Current, Translatio
             Skip::Unchanged
         };
         return Ok(Current::Skip(skip));
+    }
+    // A `<system-reminder>` envelope that cannot be kept whole — an opening tag without its
+    // id-paired close, or a stray close — makes its block untranslatable: masking it whole
+    // is what keeps its inner context off the wire. The plugin's own envelope rule, so its
+    // own code (review 4.2). Checked only now that something really is about to leave: a
+    // turn that needs no translation is never rejected for mentioning a tag in prose or
+    // code. The whole turn is the scope, typed answers included (review 4.4).
+    if candidates
+        .iter()
+        .any(|text| protect::unpaired_reminder(text))
+    {
+        return Err(TranslationError::new("translation_envelope"));
     }
     prepared.text = string::join(&prepared.inputs, &prepared.boundary);
     if !opts.split && prepared.text.len() > MAX_UNSPLIT {
@@ -1038,7 +1040,7 @@ mod tests {
             no_call,
         )
         .unwrap_err();
-        assert_eq!(err.code, "translation_redaction_blocked");
+        assert_eq!(err.code, "translation_envelope");
         let stray_close = "继续优化</system-reminder id=\"abcd0123ef567890\">收尾";
         let err = run(
             &conversation(vec![FlatItem::user_text(2, stray_close)]),
@@ -1046,7 +1048,31 @@ mod tests {
             no_call,
         )
         .unwrap_err();
-        assert_eq!(err.code, "translation_redaction_blocked");
+        assert_eq!(err.code, "translation_envelope");
+        // A turn that mentions the tag without needing translation (review 4.2): an
+        // English question, or the tag only inside code, is never rejected.
+        let english = "Explain <system-reminder> and what it wraps";
+        assert_eq!(
+            run(
+                &conversation(vec![FlatItem::user_text(2, english)]),
+                Mode::ZhEn,
+                no_call
+            )
+            .unwrap(),
+            Outcome::Skipped(Skip::English)
+        );
+        let tag_in_code = "解释一下 `<system-reminder>` 这个标签的用途";
+        let Outcome::Translated { .. } = run(
+            &conversation(vec![FlatItem::user_text(2, tag_in_code)]),
+            Mode::ZhEn,
+            |text| {
+                text.replace("解释一下", "Explain")
+                    .replace("这个标签的用途", "what this tag is for")
+            },
+        )
+        .unwrap() else {
+            panic!("the prose around the code span must translate");
+        };
         // A well-formed envelope around prose still translates the prose around it.
         let whole = concat!(
             "请继续\n",

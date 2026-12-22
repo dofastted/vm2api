@@ -727,10 +727,11 @@ impl GatewayPlugins {
     }
 
     /// Read the stored translation settings into the engine; run once the store is reachable.
-    /// At boot a failed read only warns: the engine still holds its defaults (the plugin is off)
-    /// or, when the row predates this boot, what the same boot last read. At a promotion the
-    /// failure mode is different (review 3.2): the standby's stale settings must not survive a
-    /// read that fails or times out — the plugin is disabled until the next successful load.
+    /// At boot a failed read only warns: the engine still holds its defaults (the plugin is
+    /// off). At a promotion the failure mode is different (review 4.1): the settings are
+    /// marked stale — nothing leaves for the provider, requests follow the last-known
+    /// `on_failure` (`forward` = original text, `reject` = 503) — and a background loop
+    /// retries the reload every 30 s until it succeeds.
     pub async fn load_translation(&self, at_promotion: bool) {
         let load = self.claude_translation.load();
         let outcome = if at_promotion {
@@ -744,11 +745,23 @@ impl GatewayPlugins {
         match outcome {
             Ok(()) => {}
             Err(error) if at_promotion => {
-                self.claude_translation.disable_stale();
+                self.claude_translation.mark_stale().await;
                 tracing::warn!(
                     %error,
-                    "[plugin:claude-translation] settings could not be re-read at promotion; plugin disabled until the next successful load"
+                    "[plugin:claude-translation] settings could not be re-read at promotion; marked stale: last-known on_failure applies, nothing is sent to the provider until a reload succeeds"
                 );
+                let plugin = Arc::clone(&self.claude_translation);
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                        if plugin.retry_load().await {
+                            tracing::info!(
+                                "[plugin:claude-translation] stale settings re-read; stored settings back in force"
+                            );
+                            break;
+                        }
+                    }
+                });
             }
             Err(error) => {
                 tracing::warn!(%error, "[plugin:claude-translation] settings not loaded; plugin stays as last configured");
@@ -989,6 +1002,28 @@ mod translation_tests {
         ));
         engine.configure(config, Some(Secret::Environment(key.to_owned())));
         GatewayPromptTranslator(engine)
+    }
+
+    #[test]
+    fn a_routing_document_without_redaction_never_blocks_a_preview() {
+        // Review 3.3 (kept green through round 4): a deployment that has not switched
+        // redaction on has no boundary — not even the built-in detectors apply.
+        let redaction_off = serde_json::json!({});
+        let (_, redactor) = gateway_upstream::build_redactor_from_routing(&redaction_off);
+        assert!(redactor.would_redact("我的电话 13800138000"));
+        // The gate the panel uses: `enabled` decides, not the detectors.
+        let gate = |text: &str| {
+            let (enabled, redactor) = gateway_upstream::build_redactor_from_routing(&redaction_off);
+            enabled && redactor.would_redact(text)
+        };
+        assert!(!gate("我的电话 13800138000"));
+        let redaction_on = serde_json::json!({"redaction": {"enabled": true}});
+        let gate_on = |text: &str| {
+            let (enabled, redactor) = gateway_upstream::build_redactor_from_routing(&redaction_on);
+            enabled && redactor.would_redact(text)
+        };
+        assert!(gate_on("我的电话 13800138000"));
+        assert!(!gate_on("普通中文"));
     }
 
     fn text_of(item: &gateway_ir::FlatItem) -> &str {

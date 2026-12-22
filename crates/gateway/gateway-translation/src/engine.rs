@@ -116,10 +116,16 @@ impl Meta {
 
 /// The configuration in force and the key it runs with. Replaced whole on every change, so a
 /// request reads one consistent pair.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Settings {
     pub config: TranslationConfig,
     pub secret: Option<Secret>,
+    /// The stored settings could not be re-read when they had to be (a promotion whose
+    /// database read failed). Not the administrator's switch: a stale deployment still
+    /// honours its last-known `on_failure` — `forward` sends the original text to Claude,
+    /// `reject` answers 503 — but nothing goes to the translation provider until a reload
+    /// succeeds. Cleared by the next `configure` (review 4.1).
+    pub stale: bool,
 }
 
 impl std::fmt::Debug for Settings {
@@ -309,9 +315,28 @@ impl Engine {
         }
     }
 
-    /// Load or change the configuration; takes effect for the next request.
+    /// Load or change the configuration; takes effect for the next request. Clears any
+    /// stale mark: this is a settings state the deployment vouches for.
     pub fn configure(&self, config: TranslationConfig, secret: Option<Secret>) {
-        *self.settings.write() = Arc::new(Settings { config, secret });
+        *self.settings.write() = Arc::new(Settings {
+            config,
+            secret,
+            stale: false,
+        });
+    }
+
+    /// The stored settings could not be re-read when they had to be (a promotion). The
+    /// last-known settings stay — `on_failure` included — but nothing goes to the provider
+    /// until a reload succeeds (review 4.1). Distinct from `enabled: false`: a stale
+    /// deployment has not been switched off by its administrator.
+    pub fn mark_stale(&self) {
+        let mut settings = self.settings.write();
+        if !settings.stale {
+            *settings = Arc::new(Settings {
+                stale: true,
+                ..(**settings).clone()
+            });
+        }
     }
 
     /// Whether requests are translated at all. The data plane asks this before it touches a request.
@@ -357,6 +382,25 @@ impl Engine {
             return Ok(Outcome {
                 meta: None,
                 changed: false,
+            });
+        }
+        // Stale settings (a promotion whose re-read failed): the provider is off-limits, but
+        // the last-known failure policy still governs the request — `forward` lets the
+        // original text through to Claude, `reject` answers 503 (review 4.1).
+        if settings.stale {
+            if config.on_failure == OnFailure::Forward {
+                return Ok(Outcome {
+                    meta: None,
+                    changed: false,
+                });
+            }
+            return Err(Failure {
+                error: TranslationError::new("translation_stale"),
+                meta: Box::new(Meta::new(
+                    &config,
+                    config.mode,
+                    self.validator_for(config.mode),
+                )),
             });
         }
         let cancel = req.cancel.cloned().unwrap_or_default();
@@ -649,6 +693,9 @@ impl Engine {
         let settings = Arc::new(Settings {
             config: config.clone(),
             secret: settings.secret.clone(),
+            // A preview runs on the panel's own text against the stored settings; stale
+            // never applies here (the reload loop is the data plane's concern).
+            stale: false,
         });
         let meta = Meta::new(&config, mode, Validator::Legacy);
         let (restored, _) = self

@@ -90,6 +90,12 @@ fn panel_message(error: &TranslationError) -> String {
         "translation_redaction_blocked" => {
             "本机脱敏规则命中了本轮文本：文本未外发，按失败策略继续或拒绝".into()
         }
+        "translation_envelope" => {
+            "本轮文本里有未闭合的 <system-reminder> 标签，无法整段保留：本轮不翻译，按失败策略继续或拒绝".into()
+        }
+        "translation_stale" => {
+            "插件设置在接管后未能重新读取（数据库不可达）：本轮按既有失败策略处理，恢复读库前不外发".into()
+        }
         "translation_input_too_large" => "本轮文本过长，无法在时限内翻译".into(),
         "translation_invalid" => match error.reason {
             "translation_response_parse"
@@ -195,13 +201,21 @@ impl Plugin {
         Ok(())
     }
 
-    /// Stop translating until a successful `load` says otherwise. Called when the stored
-    /// settings cannot be read at a point where the stale ones must not keep running (a
-    /// blue-green promotion): whatever the previous settings were, nothing leaves the box.
-    pub fn disable_stale(&self) {
-        let mut config = self.engine.settings().config.clone();
-        config.enabled = false;
-        self.engine.configure(config, None);
+    /// The stored settings could not be re-read when they had to be (a blue-green promotion
+    /// whose database read failed). Not the administrator's switch: the engine keeps its
+    /// last-known settings — `on_failure` included — and refuses to send anything to the
+    /// provider until a reload succeeds (review 4.1).
+    pub async fn mark_stale(&self) {
+        let _change = self.changes.lock().await;
+        self.engine.mark_stale();
+    }
+
+    /// One background reload after a stale-marking failure, serialized with panel saves
+    /// through the same `changes` lock: a retried read can never overwrite a setting the
+    /// administrator just saved.
+    pub async fn retry_load(&self) -> bool {
+        let _change = self.changes.lock().await;
+        self.load().await.is_ok()
     }
 
     /// `save(patch)`: apply a panel patch, check it, persist it and make it the settings in force.
@@ -601,13 +615,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_reload_disables_the_stale_settings() {
-        // Review 3.2: at a promotion, a read that fails must not leave a standby's stale
-        // `enabled=true` running — the plugin is switched off until the next good load.
+    async fn a_failed_reload_marks_the_settings_stale_not_off() {
+        // Review 4.1: at a promotion, a read that fails must not leave a standby's stale
+        // settings *translating* — but it must not silently switch the plugin off either:
+        // a `reject` deployment would forward un-translated text as if nothing happened.
+        // Stale keeps the last-known `on_failure` in force and cuts off the provider.
         let world = Memory::new(Some("unit-test-only"));
         let plugin = load(world.clone(), None).await;
+        // A `reject` deployment: without the stale state, a failed reload would let
+        // un-translated text through silently (review 4.1's scenario).
         plugin
-            .update(&json!({"api_key": "fixture-secret", "enabled": true}))
+            .update(&json!({
+                "api_key": "fixture-secret",
+                "enabled": true,
+                "on_failure": "reject"
+            }))
             .await
             .unwrap();
         assert!(plugin.engine.enabled());
@@ -616,14 +638,34 @@ mod tests {
             .fail_load
             .store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(plugin.load().await.is_err());
-        plugin.disable_stale();
-        assert!(!plugin.engine.enabled());
-        // The next successful load restores the stored settings.
+        plugin.mark_stale().await;
+        // Not off — the administrator's switch is untouched — but nothing goes out.
+        assert!(plugin.engine.enabled());
+        let mut items = [gateway_ir::FlatItem::user_text(0, "请整理会议纪要")];
+        let failure = plugin
+            .engine()
+            .translate(&mut items, crate::engine::Request::default())
+            .await
+            .unwrap_err();
+        assert_eq!(failure.error.code, "translation_stale");
+        match &items.last().unwrap().block {
+            gateway_ir::FlatBlock::Text { text, .. } => assert_eq!(
+                text, "请整理会议纪要",
+                "the original text is never rewritten while stale"
+            ),
+            _ => panic!("a text block"),
+        }
+        // The background retry succeeds: the stored settings are back in force.
         world
             .fail_load
             .store(false, std::sync::atomic::Ordering::Relaxed);
-        plugin.load().await.unwrap();
-        assert!(plugin.engine.enabled());
+        assert!(plugin.retry_load().await);
+        let out = plugin
+            .engine()
+            .translate(&mut items, crate::engine::Request::default())
+            .await
+            .unwrap();
+        assert!(out.changed, "translation works again once reloaded");
     }
 
     #[tokio::test]
