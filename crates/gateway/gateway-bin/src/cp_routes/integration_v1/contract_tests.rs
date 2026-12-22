@@ -125,20 +125,45 @@ fn reserved_owners_are_never_tenant_scope() {
         gateway_store::UNOWNED_DENY_SENTINEL,
         gateway_store::NO_ELIGIBLE_NODE_SENTINEL,
     ] {
-        let body = json!({"owner_id":format!(" {reserved} "),"access_mode":"all"});
-        for global in [true, false] {
-            assert_eq!(
-                sanitize_api_key_write_body(&body, true, global, None)
-                    .unwrap_err()
-                    .status,
-                StatusCode::FORBIDDEN
+        for owner in [
+            format!(" {reserved} "),
+            format!("\u{0085}{reserved}"),
+            format!("\u{feff}\u{0085}\u{feff}{reserved}\u{85}\u{feff}"),
+        ] {
+            let body = json!({"owner_id":owner,"access_mode":"all"});
+            for global in [true, false] {
+                assert_eq!(
+                    sanitize_api_key_write_body(&body, true, global, None)
+                        .unwrap_err()
+                        .status,
+                    StatusCode::FORBIDDEN
+                );
+            }
+            assert!(
+                sanitize_api_key_write_body(&json!({"name":"rename"}), false, false, Some(&body))
+                    .is_err()
             );
         }
-        assert!(
-            sanitize_api_key_write_body(&json!({"name":"rename"}), false, false, Some(&body))
-                .is_err()
-        );
     }
+    assert_eq!(
+        sanitize_api_key_write_body(
+            &json!({"owner_id":"\u{85}tenant\u{feff}","access_mode":"all"}),
+            true,
+            false,
+            None
+        )
+        .unwrap()["owner_id"],
+        "tenant"
+    );
+    assert!(
+        sanitize_api_key_write_body(
+            &json!({"owner_id":"\u{85}","access_mode":"all"}),
+            true,
+            false,
+            None
+        )
+        .is_err()
+    );
     assert!(
         sanitize_api_key_write_body(
             &json!({"owner_id":"tenant","access_mode":"all"}),

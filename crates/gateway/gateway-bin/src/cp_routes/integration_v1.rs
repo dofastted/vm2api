@@ -860,11 +860,18 @@ fn key_has_pool_pin(rec: &Value) -> bool {
         || !parse_allowed_vms(rec.get("allowed_pool_ids")).is_empty()
 }
 
+fn canonical_owner(owner: &str) -> &str {
+    // JS ignores NEXT LINE while Rust ignores BOM. Trim their union even when interleaved.
+    owner.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+}
+
 fn validate_owner(record: &Value) -> Result<(), SanitizeError> {
     if matches!(
-        normalize_owner_id(record.get("owner_id")).as_deref(),
+        normalize_owner_id(record.get("owner_id"))
+            .as_deref()
+            .map(canonical_owner),
         Some(
-            gateway_store::PLATFORM_OWNER_SENTINEL
+            "" | gateway_store::PLATFORM_OWNER_SENTINEL
                 | gateway_store::UNOWNED_DENY_SENTINEL
                 | gateway_store::NO_ELIGIBLE_NODE_SENTINEL
         )
@@ -1141,6 +1148,9 @@ fn sanitize_api_key_write_body(
         Value::Object(m) => m,
         _ => Map::new(),
     };
+    if let Some(Value::String(owner)) = out.get_mut("owner_id") {
+        *owner = canonical_owner(owner).to_owned();
+    }
     if let Some(value) = out.remove("default_concurrency")
         && !out.contains_key("max_concurrency")
     {
