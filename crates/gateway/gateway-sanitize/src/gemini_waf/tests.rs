@@ -803,7 +803,8 @@ fn acp_admission_v1_deconflicts_host_tags_even_in_zero_mode_and_respects_api_dir
         "<identity>Custom role</identity>\n<USER_REQUEST>Rules</USER_REQUEST>"
     );
 
-    // 2. `zero` + `acp_admission_v1 = true` via `target_protocol_capabilities`: MUST deconflict!
+    // 2. Legacy `zero` + `acp_admission_v1 = true` WITHOUT `acp_custom_agent_v1` (falls back to
+    //    `official_full` in `gemini_native.rs`): MUST still deconflict!
     let mut req_acp = make_req();
     req_acp.passthrough.extra_fields.insert(
         "target_protocol_capabilities".to_owned(),
@@ -818,6 +819,95 @@ fn acp_admission_v1_deconflicts_host_tags_even_in_zero_mode_and_respects_api_dir
     .unwrap();
     assert_eq!(
         draft_acp_zero.directives()[0].text,
+        "<caller_identity>Custom role</caller_identity>\n<caller_request>Rules</caller_request>"
+    );
+
+    // 2b. Route 1 `zero` + `acp_admission_v1 = true` + `acp_custom_agent_v1 = true`:
+    //     MUST preserve XML tags verbatim (NO `<caller_*>` rewriting) while STILL rewriting
+    //     third-party brands (`Claude Code` / `Anthropic`)!
+    let mut req_route1 = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Gemini,
+        "gemini-2.5-pro",
+        true,
+    ));
+    req_route1.directives.push(SystemDirective::custom_leading(
+        "<identity>Custom role</identity>\n<user_rules>Rules for Claude Code</user_rules>\n<USER_REQUEST>Keep tag</USER_REQUEST>",
+    ));
+    req_route1.items.push(FlatItem::user_text(0, "Hello"));
+    req_route1.passthrough.extra_fields.insert(
+        "target_protocol_capabilities".to_owned(),
+        json!({ "acp_admission_v1": true, "acp_custom_agent_v1": true }),
+    );
+    req_route1.after_parse();
+    let mut draft_route1 = AttemptDraft::from_shared(Arc::new(req_route1));
+    GeminiWafPreSanitizer::new(GeminiWafConfig {
+        system_placement: SystemPlacementMode::System,
+        ..GeminiWafConfig::default()
+    })
+    .sanitize(&mut draft_route1, &ctx_zero)
+    .unwrap();
+    let route1_sys = &draft_route1.directives()[0].text;
+    assert!(
+        route1_sys.contains("<identity>Custom role</identity>")
+            && route1_sys.contains("<user_rules>")
+            && route1_sys.contains("<USER_REQUEST>Keep tag</USER_REQUEST>"),
+        "Route 1 custom_agent zero mode must NOT rewrite XML tags to <caller_*>: {route1_sys}"
+    );
+    assert!(
+        !route1_sys.contains("<caller_"),
+        "Route 1 custom_agent zero mode must emit zero <caller_*> tags: {route1_sys}"
+    );
+    assert!(
+        !route1_sys.to_ascii_lowercase().contains("claude code"),
+        "Route 1 custom_agent zero mode must still enforce third-party brand rewriting: {route1_sys}"
+    );
+
+    // 2c. Precedence (`ctx > pool_prompt_mode > cfg.persona_preset`):
+    //     Pool `zero` overrides global routing `official_full` + `StrictPure`, while pool
+    //     `official` overrides global routing `zero`!
+    let mut req_pool_zero = make_req();
+    req_pool_zero
+        .passthrough
+        .extra_fields
+        .insert("pool_prompt_mode".to_owned(), json!("zero_inject"));
+    req_pool_zero.passthrough.extra_fields.insert(
+        "target_protocol_capabilities".to_owned(),
+        json!({ "acp_admission_v1": true, "acp_custom_agent_v1": true }),
+    );
+    let mut draft_pool_zero = AttemptDraft::from_shared(Arc::new(req_pool_zero));
+    GeminiWafPreSanitizer::new(GeminiWafConfig {
+        persona_preset: Some("official_full".to_owned()),
+        inbound_system_mode: InboundSystemMode::StrictPure,
+        system_placement: SystemPlacementMode::UserAttachment,
+        ..GeminiWafConfig::default()
+    })
+    .sanitize(&mut draft_pool_zero, &make_gemini_ctx())
+    .unwrap();
+    assert_eq!(
+        draft_pool_zero.directives().len(),
+        1,
+        "pool zero_inject must beat global official_full + StrictPure"
+    );
+    assert_eq!(
+        draft_pool_zero.directives()[0].text,
+        "<identity>Custom role</identity>\n<USER_REQUEST>Rules</USER_REQUEST>"
+    );
+
+    let mut req_pool_official = make_req();
+    req_pool_official
+        .passthrough
+        .extra_fields
+        .insert("pool_prompt_mode".to_owned(), json!("official"));
+    let mut draft_pool_official = AttemptDraft::from_shared(Arc::new(req_pool_official));
+    GeminiWafPreSanitizer::new(GeminiWafConfig {
+        persona_preset: Some("zero".to_owned()),
+        system_placement: SystemPlacementMode::System,
+        ..GeminiWafConfig::default()
+    })
+    .sanitize(&mut draft_pool_official, &make_gemini_ctx())
+    .unwrap();
+    assert_eq!(
+        draft_pool_official.directives()[0].text,
         "<caller_identity>Custom role</caller_identity>\n<caller_request>Rules</caller_request>"
     );
 
