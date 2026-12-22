@@ -1,29 +1,6 @@
-/* 「机器」页的配色。两套二选一，选定后删掉另一套。
-   中性色沿用全站（258°），只有资源条、数字和类型标签用这里的颜色。 */
+/* 「机器」页的配色。中性色沿用全站（258°），只有资源条、数字和类型标签用这里的颜色。 */
 .machines {
-  /* A 青绿：和全站主色同族，CPU 绿 → 内存青 → 磁盘蓝。 */
-  --m-host: oklch(0.985 0.008 175);
-  --m-line: oklch(0.905 0.018 175);
-  --m-ink: oklch(0.32 0.055 175);
-  --m-cpu: oklch(0.6 0.125 160);
-  --m-mem: oklch(0.61 0.105 195);
-  --m-disk: oklch(0.59 0.115 232);
-  --m-docker-bg: oklch(0.945 0.03 228);
-  --m-docker-fg: oklch(0.42 0.1 232);
-}
-.dark .machines {
-  --m-host: oklch(0.2 0.014 180);
-  --m-line: oklch(0.31 0.022 180);
-  --m-ink: oklch(0.93 0.045 172);
-  --m-cpu: oklch(0.78 0.15 160);
-  --m-mem: oklch(0.78 0.115 195);
-  --m-disk: oklch(0.74 0.12 232);
-  --m-docker-bg: oklch(0.29 0.045 232);
-  --m-docker-fg: oklch(0.84 0.085 228);
-}
-
-[data-machines-palette='b'] .machines {
-  /* B 靛蓝：和侧栏的冷灰同族，CPU 蓝 → 内存靛 → 磁盘紫。 */
+  /* 靛蓝：和侧栏的冷灰同族，CPU 蓝 → 内存靛 → 磁盘紫。 */
   --m-host: oklch(0.982 0.009 270);
   --m-line: oklch(0.905 0.022 270);
   --m-ink: oklch(0.33 0.09 268);
@@ -33,7 +10,7 @@
   --m-docker-bg: oklch(0.945 0.03 245);
   --m-docker-fg: oklch(0.43 0.13 250);
 }
-.dark[data-machines-palette='b'] .machines {
+.dark .machines {
   --m-host: oklch(0.205 0.02 270);
   --m-line: oklch(0.32 0.035 270);
   --m-ink: oklch(0.93 0.035 270);

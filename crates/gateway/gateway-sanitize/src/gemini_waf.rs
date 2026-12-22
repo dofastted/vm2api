@@ -67,6 +67,50 @@ use placement::{
 #[cfg(test)]
 use waf_v2::{clean_tool_output_billing_leaks, is_technical_cursor_term};
 
+pub(super) fn is_zero_preset_str(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "zero" | "0" | "replace" | "zero-inject" | "zero_inject" | "0-inject" | "0inject"
+    )
+}
+
+/// Resolve effective zero-injection mode with canonical precedence:
+/// `ctx.persona_preset` > explicit `pool_prompt_mode` (`zero*` / `official*`) > `cfg.persona_preset`.
+pub(super) fn resolve_effective_is_zero_preset(
+    draft: &AttemptDraft,
+    ctx: &SlotContext,
+    cfg: &GeminiWafConfig,
+) -> bool {
+    if ctx.channel == TargetChannel::GoogleAiPlan {
+        return false;
+    }
+    if let Some(raw) = ctx
+        .persona_preset
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return is_zero_preset_str(raw);
+    }
+    if let Some(pool_mode) = draft
+        .passthrough()
+        .extra_fields
+        .get("pool_prompt_mode")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+    {
+        if is_zero_preset_str(&pool_mode) {
+            return true;
+        }
+        if matches!(pool_mode.as_str(), "official" | "official_full") {
+            return false;
+        }
+    }
+    cfg.persona_preset
+        .as_deref()
+        .is_some_and(is_zero_preset_str)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct GeminiWafPreSanitizer {
     config: GeminiWafConfig,
@@ -207,41 +251,7 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
 
         let is_google_ai_plan = ctx.channel == TargetChannel::GoogleAiPlan;
         let mut cfg = self.resolve_effective_config(draft);
-        let pool_is_zero = draft
-            .passthrough()
-            .extra_fields
-            .get("pool_prompt_mode")
-            .and_then(Value::as_str)
-            .is_some_and(|s| {
-                matches!(
-                    s.trim().to_ascii_lowercase().as_str(),
-                    "zero"
-                        | "0"
-                        | "replace"
-                        | "zero-inject"
-                        | "zero_inject"
-                        | "0-inject"
-                        | "0inject"
-                )
-            });
-        let explicit_preset = ctx
-            .persona_preset
-            .as_deref()
-            .or(cfg.persona_preset.as_deref());
-        let is_zero_preset = !is_google_ai_plan
-            && match explicit_preset {
-                Some(raw) => matches!(
-                    raw.trim().to_ascii_lowercase().as_str(),
-                    "zero"
-                        | "0"
-                        | "replace"
-                        | "zero-inject"
-                        | "zero_inject"
-                        | "0-inject"
-                        | "0inject"
-                ),
-                None => pool_is_zero,
-            };
+        let is_zero_preset = resolve_effective_is_zero_preset(draft, ctx, &cfg);
         let user_waf_enabled = cfg.waf_enabled;
         if is_zero_preset {
             // Pure Google zero-injection: ALL system prompts (operator `global_prompt` + caller

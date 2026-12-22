@@ -994,6 +994,13 @@ pub(super) fn auto_negotiated_acp_custom_agent_drives_zero_profile_with_preceden
 }
 
 pub(super) fn gemini_quota_and_model_group_resolution() {
+    let raw = r#"{"error":{"code":429,"details":[{"reason":"QUOTA_EXHAUSTED","metadata":{"model":"gemini-2.5-flash","quotaResetDelay":"45s"}}]}}"#;
+    let status = StatusCode::TOO_MANY_REQUESTS;
+    let class = classify_gemini_upstream_response(status, &HeaderMap::new(), Some(raw), 1000);
+    let facts = gemini_test_error(status, raw, &class, Some("gemini"), 1000);
+    assert!(
+        facts["group"] == "gemini" && facts["retry_at_ms"] == 46_000 && facts["http_status"] == 429
+    );
     assert_eq!(
         quota_group_for_model("models/claude-sonnet-4-6").as_deref(),
         Some("3p")
