@@ -501,6 +501,11 @@ pub struct PanelProbeBackend {
 
 #[async_trait]
 impl ProbeBackend for PanelProbeBackend {
+    fn publish_usage(&self) {
+        self.bg.scheduler().invalidate_catalog_cache();
+        self.bg.panel.invalidate_inventory_cache(None);
+    }
+
     fn policy(&self) -> ProbePolicy {
         ProbePolicy::from_routing(&(self.bg.panel.deps.routing)())
     }
@@ -592,11 +597,13 @@ impl ProbeBackend for PanelProbeBackend {
                 .await
                 .ok();
         }
-        if let Some(env) = latest.as_ref().filter(|e| truthy(e)) {
-            reconcile_account_check(&self.bg.reconcile_ctx(), &id, env, owner.as_deref(), manual);
+        if let Some(env) = latest.as_ref().filter(|e| truthy(e))
+            && reconcile_account_check(&self.bg.reconcile_ctx(), &id, env, owner.as_deref(), manual)
+        {
+            // Reconciliation already wakes the scheduler on a gate change. Expose that
+            // change immediately, even when the rest of a periodic pass is still pending.
+            self.bg.panel.invalidate_inventory_cache(Some(&id));
         }
-        self.bg.scheduler().invalidate_catalog_cache();
-        self.bg.panel.invalidate_inventory_cache(Some(&id));
         let source = response
             .get("source")
             .filter(|v| truthy(v))

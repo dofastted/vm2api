@@ -694,6 +694,7 @@ pub struct EnvViewInput<'a> {
     pub usage: Value,
     pub inflight: Option<Value>,
     pub scheduler: Option<&'a dyn SchedulerView>,
+    pub reset_priority: Option<bool>,
     pub now_ms: i64,
     pub slot_pref: Option<Value>,
     pub global_config: Option<Value>,
@@ -729,6 +730,7 @@ impl<'a> EnvViewInput<'a> {
             usage: Value::Null,
             inflight: None,
             scheduler: None,
+            reset_priority: None,
             now_ms,
             slot_pref: None,
             global_config: None,
@@ -1631,7 +1633,9 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     };
     let explicit_manual = pref_manual.or(env_manual);
     let is_manual_level = pref_mode == Some("manual") || explicit_manual.is_some();
-    let reset_priority = o.scheduler.is_none_or(|s| s.reset_priority());
+    let reset_priority = o
+        .reset_priority
+        .unwrap_or_else(|| o.scheduler.is_none_or(|s| s.reset_priority()));
     let resolved_schedule_level: i64 = if is_manual_level {
         explicit_manual.unwrap_or(5)
     } else if !reset_priority {

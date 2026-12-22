@@ -29,6 +29,12 @@ const INVENTORY_SLOW_MS: u128 = 300;
 /// Floor of the stale-while-revalidate window: the panel polls every 5 s, so a 4 s window made
 /// every poll a synchronous miss.
 const INVENTORY_STALE_FLOOR_MS: i64 = 15_000;
+/// How long one inventory load waits for the proxy pool lock before it renders from the previous
+/// pool copy instead (a probe or panel write can hold the lock across its PostgreSQL save).
+const POOL_SNAPSHOT_WAIT: std::time::Duration = std::time::Duration::from_millis(1_500);
+/// Upper bound of one whole inventory build (host list, billing, slots, overlay, projection): a
+/// wedged collaborator fails this load (the stale copy keeps answering) instead of piling up.
+const INVENTORY_LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 const PAYLOAD_STATES: &[&str] = &[
     "installed",
@@ -95,7 +101,7 @@ impl BillingIndex {
 /// for the overlay digest, once for the view).
 type ProxyRowsByOwner = HashMap<Option<String>, Arc<HashMap<String, Value>>>;
 
-struct ProxySnapshot {
+pub(crate) struct ProxySnapshot {
     inner: Arc<dyn ProxyPoolView>,
     rows: Mutex<ProxyRowsByOwner>,
     auth: Mutex<HashMap<String, Option<Value>>>,
@@ -163,7 +169,11 @@ pub(crate) struct InvCtx {
     /// `None` = no supplier store.
     suppliers: Option<HashMap<String, Value>>,
     runtime: HashMap<String, Value>,
-    proxies: Option<ProxySnapshot>,
+    reset_priority: bool,
+    inflight: HashMap<String, Value>,
+    /// One copy of the proxy pool per load, shared by the overlay digest, every row's view and the
+    /// cache hits of that load (never one pool lock per environment).
+    proxies: Option<Arc<ProxySnapshot>>,
     slots: Option<Arc<SlotReadBatch>>,
 }
 
@@ -220,6 +230,7 @@ pub struct InvEntry {
     subscription: Option<Value>,
     billing: Arc<BillingIndex>,
     slots: Option<Arc<SlotReadBatch>>,
+    proxies: Option<Arc<ProxySnapshot>>,
     overlay_stamp: String,
     overlay_global: String,
     overlay_rows: HashMap<String, String>,
@@ -233,11 +244,24 @@ pub struct InvEntry {
 
 type SharedLoad = Shared<BoxFuture<'static, Result<Arc<InvEntry>, PanelError>>>;
 
+/// The one registered inventory build (cold miss, stale refresh and `refresh=1` alike).
+struct InvLoad {
+    seq: u64,
+    /// A `refresh=1` build: it skips reusing rendered rows, so later forced callers may join it.
+    forced: bool,
+    fut: SharedLoad,
+}
+
 #[derive(Default)]
 pub(crate) struct InvState {
     cache: Option<Arc<InvEntry>>,
-    inflight: Option<SharedLoad>,
-    refresh_bg: bool,
+    /// The one shared build in flight. Its task always clears this on exit (normal, error,
+    /// timeout, cancellation and unwind) through [`InflightGuard`].
+    inflight: Option<InvLoad>,
+    next_load: u64,
+    /// Sequence of the newest build that published: an older build that finishes later never
+    /// replaces a newer one's answer.
+    published_seq: u64,
     pub(crate) epoch: u64,
     /// `lastProjectedEntry`: views a fresh load may reuse row by row.
     last: Option<Arc<InvEntry>>,
@@ -250,6 +274,42 @@ impl InvState {
         self.cache = None;
         self.inflight = None;
         self.last = None;
+    }
+
+    /// Register a new build at the current epoch: `(epoch, seq)` are fixed here, so a write
+    /// between registration and the build's start still keeps its answer out.
+    fn next_ticket(&mut self) -> (u64, u64) {
+        self.next_load += 1;
+        (self.epoch, self.next_load)
+    }
+
+    /// Publish a finished build only when no write happened since it was registered and no
+    /// newer build already published.
+    fn publish(&mut self, epoch: u64, seq: u64, entry: &Arc<InvEntry>, cache: bool) -> bool {
+        if epoch != self.epoch || seq <= self.published_seq {
+            return false;
+        }
+        self.published_seq = seq;
+        self.last = Some(entry.clone());
+        if cache {
+            self.cache = Some(entry.clone());
+        }
+        true
+    }
+}
+
+/// Clears the build's own `inflight` registration when its task ends, however it ends.
+struct InflightGuard {
+    panel: Arc<GeminiPanel>,
+    seq: u64,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        let mut st = self.panel.inv.lock();
+        if st.inflight.as_ref().is_some_and(|l| l.seq == self.seq) {
+            st.inflight = None;
+        }
     }
 }
 
@@ -340,15 +400,32 @@ impl GeminiPanel {
         &self,
         env_ids: &[String],
         slots: Option<Arc<SlotReadBatch>>,
+        proxies: Option<Arc<ProxySnapshot>>,
     ) -> InvCtx {
         InvCtx {
             now: self.now(),
             prefs: self.deps.prefs.snapshot(),
             suppliers: self.deps.supplier_tags.as_ref().map(|s| s.map()),
             runtime: self.deps.scheduler.environment_restrictions(env_ids),
-            proxies: self.deps.proxy_pool.clone().map(ProxySnapshot::new),
+            reset_priority: self.deps.scheduler.reset_priority(),
+            inflight: env_ids
+                .iter()
+                .filter_map(|id| self.deps.scheduler.inflight_of(id).map(|v| (id.clone(), v)))
+                .collect(),
+            proxies,
             slots,
         }
+    }
+
+    /// One copy of the proxy pool for an inventory load: the pool's own point-in-time snapshot
+    /// (one lock, bounded wait) when it offers one, else a per-request memo over the live pool.
+    pub(crate) async fn proxy_snapshot(&self) -> Option<Arc<ProxySnapshot>> {
+        let pool = self.deps.proxy_pool.clone()?;
+        let inner = match pool.snapshot(POOL_SNAPSHOT_WAIT).await {
+            Some(copy) => copy,
+            None => pool,
+        };
+        Some(Arc::new(ProxySnapshot::new(inner)))
     }
 
     /// `toEnvView(value, opts)`.
@@ -412,7 +489,7 @@ impl GeminiPanel {
             Some(o) => o,
             None => self.env_owner_of(id),
         };
-        let pool: Option<&dyn ProxyPoolView> = match ctx.and_then(|c| c.proxies.as_ref()) {
+        let pool: Option<&dyn ProxyPoolView> = match ctx.and_then(|c| c.proxies.as_deref()) {
             Some(p) => Some(p),
             None => self.deps.proxy_pool.as_deref(),
         };
@@ -424,7 +501,11 @@ impl GeminiPanel {
             billing_ready: self.deps.billing.is_some(),
             owner_user_id: owner,
             usage: opts.usage,
-            inflight: self.deps.scheduler.inflight_of(id),
+            inflight: match ctx {
+                Some(c) => c.inflight.get(id).cloned(),
+                None => self.deps.scheduler.inflight_of(id),
+            },
+            reset_priority: ctx.map(|c| c.reset_priority),
             scheduler: Some(self.deps.scheduler.as_ref()),
             now_ms: now,
             slot_pref: Some(pref),
@@ -470,11 +551,11 @@ impl GeminiPanel {
                     .as_bool()
                     .unwrap_or(false),
             ),
-            Value::Bool(self.deps.scheduler.reset_priority()),
+            Value::Bool(ctx.reset_priority),
         ]);
         let mut items = vec![global.clone()];
         let mut rows = HashMap::new();
-        let pool: Option<&dyn ProxyPoolView> = ctx.proxies.as_ref().map(|p| p as _);
+        let pool: Option<&dyn ProxyPoolView> = ctx.proxies.as_deref().map(|p| p as _);
         for raw in raw_envs.as_array().map(Vec::as_slice).unwrap_or_default() {
             let Some(id) = raw.get("id").filter(|v| truthy(v)) else {
                 continue;
@@ -506,7 +587,7 @@ impl GeminiPanel {
                 owner.map_or(Value::Null, Value::from),
                 supplier,
                 proxy_digest.map_or(Value::Null, |u| Value::from(sha256_hex(&u))),
-                self.deps.scheduler.inflight_of(&id).unwrap_or(Value::Null),
+                ctx.inflight.get(&id).cloned().unwrap_or(Value::Null),
                 ctx.prefs.resolved(&id),
                 ctx.prefs.get(&id)["subscription_expires_account"].clone(),
                 rf("restriction"),
@@ -572,7 +653,6 @@ impl GeminiPanel {
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        self.deps.slot_sync.sync_for_read(envs, true);
         // Views are reused row by row across reprojections and fresh `list` responses alike:
         // adding one account renders that account only instead of all 50+.
         let reuse = previous.filter(|p| p.overlay_global == overlay.global);
@@ -662,6 +742,7 @@ impl GeminiPanel {
             subscription,
             billing,
             slots: ctx.slots.clone(),
+            proxies: ctx.proxies.clone(),
             overlay_stamp: overlay.stamp,
             overlay_global: overlay.global,
             overlay_rows: overlay.rows,
@@ -676,6 +757,28 @@ impl GeminiPanel {
         self.deps.inventory_swr_ms.map_or(2_000, |v| v.max(0))
     }
 
+    // A single poll can spend seconds in catalog projection, cloning and ETag computation.
+    // Keep the permit in the blocking task even if the HTTP caller times out.
+    async fn inventory_work<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Self) -> Result<T, PanelError> + Send + 'static,
+    ) -> Result<T, PanelError> {
+        let permit = tokio::time::timeout(
+            INVENTORY_LOAD_TIMEOUT,
+            self.inventory_cpu.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| PanelError::host("gemini_host_timeout", 504))?
+        .map_err(|_| PanelError::host("gemini_host_unavailable", 503))?;
+        let panel = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            work(&panel)
+        })
+        .await
+        .map_err(|_| PanelError::host("gemini_host_unavailable", 503))?
+    }
+
     fn stale_ms(&self) -> i64 {
         let swr = self.swr_ms();
         if swr > 0 {
@@ -685,13 +788,24 @@ impl GeminiPanel {
         }
     }
 
-    /// `loadBaseInventory(forceRefresh)`.
+    /// `loadBaseInventory(forceRefresh)` as one unregistered build (tests and direct callers).
+    #[cfg(test)]
     async fn load_base_inventory(
         self: Arc<Self>,
         force_refresh: bool,
     ) -> Result<Arc<InvEntry>, PanelError> {
+        let (epoch, seq) = self.inv.lock().next_ticket();
+        self.load_inventory(force_refresh, epoch, seq).await
+    }
+
+    /// One inventory build registered as `(load_epoch, seq)`.
+    async fn load_inventory(
+        self: Arc<Self>,
+        force_refresh: bool,
+        load_epoch: u64,
+        seq: u64,
+    ) -> Result<Arc<InvEntry>, PanelError> {
         let started = Instant::now();
-        let load_epoch = self.inv.lock().epoch;
         let crag = self.deps.crag.clone();
         if let Some(sub) = crag.as_ref().filter(|s| s.has_sync_pending()) {
             let _ = sub.recover().await;
@@ -729,7 +843,7 @@ impl GeminiPanel {
             .unwrap_or_default();
         let live_ids = env_ids_of(&view["environments"]);
         let billing_started = Instant::now();
-        let (subscription, billing, slots) = futures_util::future::join3(
+        let (subscription, billing, slots, proxies) = futures_util::future::join4(
             async {
                 match crag.as_ref() {
                     Some(sub) => sub.status(false).await.ok(),
@@ -738,33 +852,41 @@ impl GeminiPanel {
             },
             self.billing_index(force_refresh, &env_ids),
             self.deps.slot_sync.read_batch(&live_ids),
+            self.proxy_snapshot(),
         )
         .await;
         let billing_ms = billing_started.elapsed().as_millis();
         let pg_queries = slots.as_ref().map_or(0, |b| b.queries);
-        let billing = Arc::new(billing);
-        let overlay_started = Instant::now();
-        let ctx = self.inventory_ctx(&live_ids, slots.map(Arc::new));
-        let overlay = self.compute_overlay(&view["environments"], &ctx);
-        let overlay_ms = overlay_started.elapsed().as_millis();
-        let previous = if force_refresh {
-            None
-        } else {
-            self.inv.lock().last.clone()
-        };
-        let project_started = Instant::now();
-        let entry = Arc::new(self.project_entry(
-            ctx.now,
-            Arc::new(view),
-            subscription,
-            billing,
-            overlay,
-            &ctx,
-            previous.as_deref(),
-        )?);
-        let project_ms = project_started.elapsed().as_millis();
-        let total_ms = started.elapsed().as_millis();
         let envs = live_ids.len();
+        // An overlay-only refresh has no new host metadata to persist.
+        if let Some(rows) = view["environments"].as_array() {
+            self.deps.slot_sync.sync_for_read(rows, true);
+        }
+        let (entry, overlay_ms, project_ms) = self
+            .inventory_work(move |panel| {
+                let overlay_started = Instant::now();
+                let ctx = panel.inventory_ctx(&live_ids, slots.map(Arc::new), proxies);
+                let overlay = panel.compute_overlay(&view["environments"], &ctx);
+                let overlay_ms = overlay_started.elapsed().as_millis();
+                let previous = if force_refresh {
+                    None
+                } else {
+                    panel.inv.lock().last.clone()
+                };
+                let project_started = Instant::now();
+                let entry = Arc::new(panel.project_entry(
+                    ctx.now,
+                    Arc::new(view),
+                    subscription,
+                    Arc::new(billing),
+                    overlay,
+                    &ctx,
+                    previous.as_deref(),
+                )?);
+                Ok((entry, overlay_ms, project_started.elapsed().as_millis()))
+            })
+            .await?;
+        let total_ms = started.elapsed().as_millis();
         if total_ms >= INVENTORY_SLOW_MS {
             tracing::warn!(
                 envs,
@@ -788,14 +910,110 @@ impl GeminiPanel {
                 "[gemini] inventory load"
             );
         }
-        let mut st = self.inv.lock();
-        if load_epoch == st.epoch {
-            st.last = Some(entry.clone());
-            if self.swr_ms() > 0 {
-                st.cache = Some(entry.clone());
+        let cache = self.swr_ms() > 0;
+        self.inv.lock().publish(load_epoch, seq, &entry, cache);
+        Ok(entry)
+    }
+
+    /// [`Self::load_inventory`] bounded by [`INVENTORY_LOAD_TIMEOUT`].
+    async fn bounded_load(
+        self: Arc<Self>,
+        force_refresh: bool,
+        epoch: u64,
+        seq: u64,
+    ) -> Result<Arc<InvEntry>, PanelError> {
+        match tokio::time::timeout(
+            INVENTORY_LOAD_TIMEOUT,
+            self.load_inventory(force_refresh, epoch, seq),
+        )
+        .await
+        {
+            Ok(out) => out,
+            Err(_) => {
+                tracing::warn!(
+                    timeout_ms = INVENTORY_LOAD_TIMEOUT.as_millis() as u64,
+                    "[gemini] inventory load timed out"
+                );
+                Err(PanelError::host("gemini_host_timeout", 504))
             }
         }
-        Ok(entry)
+    }
+
+    /// Register and start the one shared build (caller holds the `inv` lock). It runs as its own
+    /// task, so a caller that disconnects neither cancels it for the other waiters nor leaves
+    /// `inflight` pointing at a dead future: the task's [`InflightGuard`] clears its own
+    /// registration on every exit, including a panic, so the next caller starts a fresh build.
+    fn register_load(self: &Arc<Self>, st: &mut InvState, forced: bool) -> SharedLoad {
+        let (epoch, seq) = st.next_ticket();
+        let me = self.clone();
+        let task = tokio::spawn(async move {
+            let _guard = InflightGuard {
+                panel: me.clone(),
+                seq,
+            };
+            me.bounded_load(forced, epoch, seq).await
+        });
+        let fut = async move {
+            match task.await {
+                Ok(out) => out,
+                Err(_) => Err(PanelError::host("gemini_host_unavailable", 503)),
+            }
+        }
+        .boxed()
+        .shared();
+        st.inflight = Some(InvLoad {
+            seq,
+            forced,
+            fut: fut.clone(),
+        });
+        fut
+    }
+
+    /// The build a caller shares: a forced (`refresh=1`) caller joins only a forced build of the
+    /// current epoch, so it never answers with rows rendered before its request; any other caller
+    /// joins whatever build is in flight.
+    fn join_or_register(self: &Arc<Self>, forced: bool) -> SharedLoad {
+        let mut st = self.inv.lock();
+        if let Some(l) = st.inflight.as_ref()
+            && (l.forced || !forced)
+        {
+            return l.fut.clone();
+        }
+        if forced {
+            st.epoch += 1;
+        }
+        self.register_load(&mut st, forced)
+    }
+
+    fn refresh_overlay(&self, base: Arc<InvEntry>) -> Result<Arc<InvEntry>, PanelError> {
+        let ids = env_ids_of(&base.raw_view["environments"]);
+        // The load's own pool copy: a cache hit costs no pool lock at all.
+        let ctx = self.inventory_ctx(&ids, base.slots.clone(), base.proxies.clone());
+        let current = self.compute_overlay(&base.raw_view["environments"], &ctx);
+        let any_row_expired = base.row_keys.iter().any(|(id, (_, rendered))| {
+            base.views_by_id
+                .get(id)
+                .is_some_and(|kept| row_needs_reproject(kept, id, *rendered, &ctx))
+        });
+        if current.stamp != base.overlay_stamp || any_row_expired {
+            let re = Arc::new(self.project_entry(
+                base.at,
+                base.raw_view.clone(),
+                base.subscription.clone(),
+                base.billing.clone(),
+                current,
+                &ctx,
+                Some(&base),
+            )?);
+            let mut st = self.inv.lock();
+            if st.cache.as_ref().is_some_and(|c| Arc::ptr_eq(c, &base)) {
+                st.cache = Some(re.clone());
+                st.last = Some(re.clone());
+            }
+            drop(st);
+            return Ok(re);
+        }
+        Ok(base)
     }
 
     /// `GET /api/panel/gemini`.
@@ -813,93 +1031,50 @@ impl GeminiPanel {
             _ => None,
         };
         let swr = self.swr_ms();
-        let (mut base, cache_status): (Arc<InvEntry>, &str) = if swr > 0 && !bypass {
+        let (base, cache_status): (Arc<InvEntry>, &str) = if swr > 0 && !bypass {
             enum Plan {
-                Use(Arc<InvEntry>, &'static str, bool),
-                Await(SharedLoad),
-                Load,
+                Use(Arc<InvEntry>, &'static str),
+                Await(SharedLoad, &'static str),
             }
+            // Register under the same lock so concurrent panel and integration reads share a build.
             let plan = {
                 let mut st = self.inv.lock();
                 let now = self.now();
                 let age = st.cache.as_ref().map(|c| (now - c.at).max(0));
                 match (st.cache.clone(), age) {
-                    (Some(c), Some(a)) if a <= swr => Plan::Use(c, "hit", false),
+                    (Some(c), Some(a)) if a <= swr => Plan::Use(c, "hit"),
                     (Some(c), Some(a)) if a <= self.stale_ms() => {
-                        let spawn = !st.refresh_bg;
-                        if spawn {
-                            st.refresh_bg = true;
+                        // Stale-while-revalidate: the refresh is the same single registration a
+                        // miss would share, and nobody waits on it here.
+                        if st.inflight.is_none() {
+                            drop(self.register_load(&mut st, false));
                         }
-                        Plan::Use(c, "stale", spawn)
+                        Plan::Use(c, "stale")
                     }
                     _ => match &st.inflight {
-                        Some(f) => Plan::Await(f.clone()),
-                        None => Plan::Load,
+                        Some(l) => Plan::Await(l.fut.clone(), "hit"),
+                        None => Plan::Await(self.register_load(&mut st, false), "miss"),
                     },
                 }
             };
             match plan {
-                Plan::Use(entry, status, spawn) => {
-                    if spawn {
-                        let me = self.clone();
-                        tokio::spawn(async move {
-                            let _ = me.clone().load_base_inventory(false).await;
-                            me.inv.lock().refresh_bg = false;
-                        });
-                    }
-                    (entry, status)
-                }
-                Plan::Await(f) => (f.await?, "hit"),
-                Plan::Load => {
-                    let fut: SharedLoad = self.clone().load_base_inventory(false).boxed().shared();
-                    self.inv.lock().inflight = Some(fut.clone());
-                    let out = fut.clone().await;
-                    {
-                        let mut st = self.inv.lock();
-                        if st.inflight.as_ref().is_some_and(|f| f.ptr_eq(&fut)) {
-                            st.inflight = None;
-                        }
-                    }
-                    (out?, "miss")
-                }
+                Plan::Use(entry, status) => (
+                    self.inventory_work(move |p| p.refresh_overlay(entry))
+                        .await?,
+                    status,
+                ),
+                Plan::Await(f, status) => (f.await?, status),
             }
+        } else if bypass {
+            // `refresh=1`: concurrent forced refreshes share one forced build.
+            let entry = self.join_or_register(true).await?;
+            (entry, "bypass")
         } else {
-            if bypass {
-                let mut st = self.inv.lock();
-                st.epoch += 1;
-                st.inflight = None;
-            }
-            let entry = self.clone().load_base_inventory(bypass).await?;
-            (entry, if bypass { "bypass" } else { "miss" })
+            // No SWR window configured: every request builds (nothing is cached to share).
+            let (epoch, seq) = self.inv.lock().next_ticket();
+            let entry = self.clone().bounded_load(false, epoch, seq).await?;
+            (entry, "miss")
         };
-        if cache_status == "hit" || cache_status == "stale" {
-            let ids = env_ids_of(&base.raw_view["environments"]);
-            let ctx = self.inventory_ctx(&ids, base.slots.clone());
-            let current = self.compute_overlay(&base.raw_view["environments"], &ctx);
-            let any_row_expired = base.row_keys.iter().any(|(id, (_, rendered))| {
-                base.views_by_id
-                    .get(id)
-                    .is_some_and(|kept| row_needs_reproject(kept, id, *rendered, &ctx))
-            });
-            if current.stamp != base.overlay_stamp || any_row_expired {
-                let re = Arc::new(self.project_entry(
-                    base.at,
-                    base.raw_view.clone(),
-                    base.subscription.clone(),
-                    base.billing.clone(),
-                    current,
-                    &ctx,
-                    Some(&base),
-                )?);
-                let mut st = self.inv.lock();
-                if st.cache.as_ref().is_some_and(|c| Arc::ptr_eq(c, &base)) {
-                    st.cache = Some(re.clone());
-                    st.last = Some(re.clone());
-                }
-                drop(st);
-                base = re;
-            }
-        }
         let full = base.body["data"].clone();
         let (inventory, body, etag) = if filter_owner.is_some() || filter_supplier.is_some() {
             let suppliers = filter_supplier
@@ -941,8 +1116,20 @@ impl GeminiPanel {
         } else {
             (full, base.body.clone(), Some(base.etag.clone()))
         };
-        self.last_good
-            .remember(inventory_key_of(&req.raw_url), self.now(), inventory);
+        let key = inventory_key_of(&req.raw_url);
+        let now = self.now();
+        {
+            // `last` identifies the exact accepted projection, including overlay changes and
+            // loads with SWR disabled. A superseded response belongs only to its own caller.
+            let st = self.inv.lock();
+            if st
+                .last
+                .as_ref()
+                .is_some_and(|entry| Arc::ptr_eq(entry, &base))
+            {
+                self.last_good.remember(key, now, inventory);
+            }
+        }
         Ok(send_cached_json(req, body, etag, Some(cache_status)))
     }
 
@@ -1344,6 +1531,472 @@ mod tests {
             after.row_keys.get(&env_id(2)).unwrap().1 > start,
             "aged row (> VIEW_REUSE_MAX_AGE_MS) must re-project on cache hit/stale"
         );
+    }
+
+    /// A host whose `list` returns `n` environments after `delay`, counting calls.
+    struct SlowHost {
+        n: usize,
+        delay: std::time::Duration,
+        lists: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl crate::host_api::HostApi for SlowHost {
+        async fn call(&self, op: &str, _payload: Value) -> Result<Value, PanelError> {
+            assert_eq!(op, "list");
+            self.lists.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(self.delay).await;
+            let envs: Vec<Value> = (0..self.n)
+                .map(|i| {
+                    json!({
+                        "id": env_id(i),
+                        "name": format!("g-{i:03}"),
+                        "proxy_id": format!("px-{}", i % PROXIES),
+                        "auth_state": "authorized",
+                        "auth_method": "oauth",
+                        "models_discovered": true,
+                        "account": { "email": format!("g{i}@example.com") },
+                    })
+                })
+                .collect();
+            Ok(json!({ "environments": envs, "payload_state": "installed" }))
+        }
+    }
+
+    /// The live proxy pool as production sees it: every direct read has to take the pool lock,
+    /// which a prober or panel write holds across its PostgreSQL save (`per_call`), while
+    /// `snapshot()` hands one point-in-time copy to the whole load.
+    struct BusyPool {
+        live: Pool,
+        per_call: std::time::Duration,
+        snapshots: AtomicUsize,
+        offers_snapshot: bool,
+    }
+
+    impl ProxyPoolView for BusyPool {
+        fn proxies(&self, owner: Option<&str>) -> Vec<Value> {
+            std::thread::sleep(self.per_call);
+            self.live.proxies(owner)
+        }
+        fn with_auth(&self, id: &str) -> Option<Value> {
+            std::thread::sleep(self.per_call);
+            self.live.with_auth(id)
+        }
+        fn snapshot(
+            &self,
+            _wait: std::time::Duration,
+        ) -> futures_util::future::BoxFuture<'_, Option<Arc<dyn ProxyPoolView>>> {
+            Box::pin(async move {
+                if !self.offers_snapshot {
+                    return None;
+                }
+                self.snapshots.fetch_add(1, Ordering::Relaxed);
+                Some(Arc::new(Pool::default()) as Arc<dyn ProxyPoolView>)
+            })
+        }
+    }
+
+    fn busy_panel(
+        n: usize,
+        list_delay: std::time::Duration,
+        offers_snapshot: bool,
+    ) -> (Arc<GeminiPanel>, Arc<SlowHost>, Arc<BusyPool>) {
+        let host = Arc::new(SlowHost {
+            n,
+            delay: list_delay,
+            lists: AtomicUsize::new(0),
+        });
+        let pool = Arc::new(BusyPool {
+            live: Pool::default(),
+            per_call: std::time::Duration::from_millis(5),
+            snapshots: AtomicUsize::new(0),
+            offers_snapshot,
+        });
+        let mut deps = GeminiPanelDeps::new(host.clone(), Arc::new(NoMaint));
+        deps.slot_sync = Arc::new(Slots::default());
+        deps.proxy_pool = Some(pool.clone());
+        (Arc::new(GeminiPanel::new(deps)), host, pool)
+    }
+
+    /// Blocker 1 (2.0.233 cutover): 126 environments took 71.7 s → 478.6 s of `overlay_ms`
+    /// because every environment's proxy lookup (overlay digest and view) took the busy pool
+    /// lock again, and every cache hit rebuilt that lookup from the live pool. One load must now
+    /// take exactly one pool copy, render from memory, and a hit must not touch the pool at all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_126_env_inventory_takes_one_pool_copy_and_its_hits_take_none() {
+        const N: usize = 126;
+        let (panel, host, pool) = busy_panel(N, std::time::Duration::ZERO, true);
+        let started = Instant::now();
+        let a = get(&panel).await;
+        let miss_ms = started.elapsed().as_millis();
+        assert_eq!(a.header("X-Snapshot-Cache"), Some("miss"));
+        let rows = a.body.as_ref().unwrap()["data"]["environments"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rows.len(), N);
+        assert_eq!(rows[7]["proxy_ready"], json!(true), "{}", rows[7]);
+        assert_eq!(pool.snapshots.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.live.lists.load(Ordering::Relaxed), 0, "live pool read");
+        assert_eq!(pool.live.auths.load(Ordering::Relaxed), 0, "live pool read");
+
+        let started = Instant::now();
+        for _ in 0..20 {
+            let b = get(&panel).await;
+            assert_eq!(b.header("X-Snapshot-Cache"), Some("hit"));
+        }
+        let hit_ms = started.elapsed().as_millis() / 20;
+        assert_eq!(
+            pool.snapshots.load(Ordering::Relaxed),
+            1,
+            "a hit took a pool copy"
+        );
+        assert_eq!(pool.live.lists.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.live.auths.load(Ordering::Relaxed), 0);
+        assert_eq!(host.lists.load(Ordering::Relaxed), 1);
+
+        // Before: the same 126-env load over the live pool (no snapshot) pays one pool lock per
+        // distinct proxy lookup (the pre-fix hit path paid it again on every hit, since it built
+        // a fresh lookup per request).
+        let (old, _, old_pool) = busy_panel(N, std::time::Duration::ZERO, false);
+        let started = Instant::now();
+        get(&old).await;
+        let old_miss_ms = started.elapsed().as_millis();
+        let old_reads = old_pool.live.lists.load(Ordering::Relaxed)
+            + old_pool.live.auths.load(Ordering::Relaxed);
+        eprintln!(
+            "BENCH gemini inventory envs={N} pool_lock=5ms: before load={old_miss_ms}ms \
+             live_pool_locks={old_reads} (per load and per hit); after miss={miss_ms}ms \
+             hit={hit_ms}ms live_pool_locks=0 pool_copies=1"
+        );
+        assert!(
+            old_reads > PROXIES,
+            "baseline did not exercise the live pool"
+        );
+        assert!(miss_ms < 1_000, "126-env miss took {miss_ms} ms");
+        assert!(hit_ms < 100, "126-env hit took {hit_ms} ms");
+    }
+
+    /// N concurrent callers on a cold cache share ONE host `list` (int-read-cache-v2 parity), and
+    /// callers that disconnect mid-build neither cancel it for the others nor leak `inflight`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_cold_callers_share_one_build_and_disconnects_do_not_cancel_it() {
+        let (panel, host, pool) = busy_panel(126, std::time::Duration::from_millis(200), true);
+        let mut keep = Vec::new();
+        let mut gone = Vec::new();
+        for i in 0..64 {
+            let p = panel.clone();
+            let h = tokio::spawn(async move { get(&p).await.header("ETag").map(str::to_owned) });
+            if i % 8 == 0 {
+                gone.push(h);
+            } else {
+                keep.push(h);
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        for h in &gone {
+            h.abort();
+        }
+        let mut etags = std::collections::HashSet::new();
+        for h in keep {
+            etags.insert(h.await.unwrap());
+        }
+        assert_eq!(etags.len(), 1, "callers saw different builds");
+        assert_eq!(
+            host.lists.load(Ordering::Relaxed),
+            1,
+            "one build per cold miss"
+        );
+        assert_eq!(pool.snapshots.load(Ordering::Relaxed), 1);
+        assert!(panel.inv.lock().inflight.is_none(), "inflight leaked");
+        assert!(panel.inv.lock().cache.is_some());
+    }
+
+    /// A wedged host fails the load at its timeout instead of parking callers forever.
+    #[tokio::test(start_paused = true)]
+    async fn a_wedged_host_list_fails_the_load_at_its_timeout() {
+        let (panel, _host, _pool) = busy_panel(4, std::time::Duration::from_secs(3_600), true);
+        let err = panel
+            .inventory(&PanelRequest::new("GET", PANEL_PATH))
+            .await
+            .map(|_| ())
+            .expect_err("timed out");
+        assert_eq!(err.status(), Some(504), "{err:?}");
+        assert_eq!(err.code(), "gemini_host_timeout");
+        assert!(panel.inv.lock().inflight.is_none());
+    }
+
+    /// A host whose `list` replies are scripted per call: `Panic` unwinds the build task,
+    /// `Version(n, delay)` answers after `delay` with every env named `v<n>`.
+    enum Step {
+        Panic,
+        Version(u32, std::time::Duration),
+    }
+
+    struct ScriptedHost {
+        steps: Mutex<std::collections::VecDeque<Step>>,
+        lists: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl crate::host_api::HostApi for ScriptedHost {
+        async fn call(&self, op: &str, _payload: Value) -> Result<Value, PanelError> {
+            assert_eq!(op, "list");
+            self.lists.fetch_add(1, Ordering::SeqCst);
+            let step = self
+                .steps
+                .lock()
+                .pop_front()
+                .unwrap_or(Step::Version(99, std::time::Duration::ZERO));
+            let (v, delay) = match step {
+                Step::Panic => panic!("scripted host panic"),
+                Step::Version(v, d) => (v, d),
+            };
+            tokio::time::sleep(delay).await;
+            let envs: Vec<Value> = (0..2)
+                .map(|i| {
+                    json!({
+                        "id": env_id(i),
+                        "name": format!("v{v}"),
+                        "proxy_id": format!("px-{i}"),
+                        "auth_state": "authorized",
+                    })
+                })
+                .collect();
+            Ok(json!({ "environments": envs, "payload_state": "installed" }))
+        }
+    }
+
+    fn scripted_panel(
+        steps: Vec<Step>,
+        clock: Arc<AtomicI64>,
+    ) -> (Arc<GeminiPanel>, Arc<ScriptedHost>) {
+        let host = Arc::new(ScriptedHost {
+            steps: Mutex::new(steps.into()),
+            lists: AtomicUsize::new(0),
+        });
+        let mut deps = GeminiPanelDeps::new(host.clone(), Arc::new(NoMaint));
+        deps.slot_sync = Arc::new(Slots::default());
+        let c = clock.clone();
+        deps.clock = Arc::new(move || c.load(Ordering::Relaxed));
+        (Arc::new(GeminiPanel::new(deps)), host)
+    }
+
+    fn version_of(ans: &PanelAnswer) -> String {
+        ans.body.as_ref().unwrap()["data"]["environments"][0]["name"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned()
+    }
+
+    /// Round 25 P1-1: a build that panics must not leave its failed shared future registered.
+    /// Before, every later caller re-awaited that dead future (permanent 503, never a host call).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r25_p1_1_a_panicking_build_unregisters_and_the_retry_rebuilds() {
+        let clock = Arc::new(AtomicI64::new(1_790_000_000_000));
+        let (panel, host) = scripted_panel(
+            vec![Step::Panic, Step::Version(1, std::time::Duration::ZERO)],
+            clock,
+        );
+        let err = panel
+            .inventory(&PanelRequest::new("GET", PANEL_PATH))
+            .await
+            .map(|_| ())
+            .expect_err("the panicking build fails");
+        assert_eq!(err.status(), Some(503), "{err:?}");
+        assert!(
+            panel.inv.lock().inflight.is_none(),
+            "a panicking build must clear its own registration"
+        );
+        let ans = get(&panel).await;
+        assert_eq!(ans.header("X-Snapshot-Cache"), Some("miss"));
+        assert_eq!(version_of(&ans), "v1");
+        assert_eq!(
+            host.lists.load(Ordering::SeqCst),
+            2,
+            "the retry built again"
+        );
+        assert!(panel.inv.lock().inflight.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn r26_p2_2_late_cold_read_cannot_roll_back_timeout_fallback() {
+        let clock = Arc::new(AtomicI64::new(1_790_000_000_000));
+        let (panel, host) = scripted_panel(
+            vec![
+                Step::Version(1, std::time::Duration::from_secs(5)),
+                Step::Version(2, std::time::Duration::ZERO),
+            ],
+            clock,
+        );
+        let first = panel.clone();
+        let cold = tokio::spawn(async move { get(&first).await });
+        tokio::task::yield_now().await;
+        assert_eq!(host.lists.load(Ordering::SeqCst), 1);
+        let forced = panel
+            .inventory(&PanelRequest::new(
+                "GET",
+                &format!("{PANEL_PATH}?refresh=1"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(version_of(&forced), "v2");
+        assert_eq!(version_of(&cold.await.unwrap()), "v1");
+        let stale = panel.last_good.failure_answer(
+            "",
+            &PanelError::host("gemini_host_timeout", 504),
+            panel.now(),
+        );
+        assert_eq!(version_of(&stale), "v2");
+        assert_eq!(version_of(&get(&panel).await), "v2");
+    }
+
+    /// Round 25 P1-1: a slow background (stale) refresh v2 that finishes after a newer forced
+    /// foreground build v3 must not replace v3 in the cache.
+    #[tokio::test(start_paused = true)]
+    async fn r25_p1_1_a_late_background_build_never_overwrites_a_newer_one() {
+        let clock = Arc::new(AtomicI64::new(1_790_000_000_000));
+        let (panel, host) = scripted_panel(
+            vec![
+                Step::Version(1, std::time::Duration::ZERO),
+                Step::Version(2, std::time::Duration::from_secs(5)),
+                Step::Version(3, std::time::Duration::ZERO),
+            ],
+            clock.clone(),
+        );
+        assert_eq!(version_of(&get(&panel).await), "v1");
+        // Age v1 into the stale window: the next read serves v1 and starts background v2.
+        clock.fetch_add(3_000, Ordering::Relaxed);
+        let stale = get(&panel).await;
+        assert_eq!(stale.header("X-Snapshot-Cache"), Some("stale"));
+        assert_eq!(version_of(&stale), "v1");
+        tokio::task::yield_now().await;
+        // A forced refresh does not join the (pre-refresh) background build: it builds v3.
+        let forced = panel
+            .inventory(&PanelRequest::new(
+                "GET",
+                &format!("{PANEL_PATH}?refresh=1"),
+            ))
+            .await
+            .expect("forced");
+        assert_eq!(forced.header("X-Snapshot-Cache"), Some("bypass"));
+        assert_eq!(version_of(&forced), "v3");
+        // Let background v2 finish: it must not publish over v3.
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        assert_eq!(host.lists.load(Ordering::SeqCst), 3);
+        let after = get(&panel).await;
+        assert_eq!(after.header("X-Snapshot-Cache"), Some("hit"));
+        assert_eq!(
+            version_of(&after),
+            "v3",
+            "an older build replaced a newer one"
+        );
+        assert!(panel.inv.lock().inflight.is_none());
+    }
+
+    /// Round 25 P1-1 (the reported interleaving): a stale read starts background v2; once the
+    /// cache expires, a foreground read must join that same build instead of starting a second
+    /// one (before: a second foreground build v3 published, then the late v2 replaced it).
+    #[tokio::test(start_paused = true)]
+    async fn r25_p1_1_an_expired_read_joins_the_background_build_instead_of_racing_it() {
+        let clock = Arc::new(AtomicI64::new(1_790_000_000_000));
+        let (panel, host) = scripted_panel(
+            vec![
+                Step::Version(1, std::time::Duration::ZERO),
+                Step::Version(2, std::time::Duration::from_secs(5)),
+                Step::Version(3, std::time::Duration::ZERO),
+            ],
+            clock.clone(),
+        );
+        assert_eq!(version_of(&get(&panel).await), "v1");
+        clock.fetch_add(3_000, Ordering::Relaxed);
+        assert_eq!(get(&panel).await.header("X-Snapshot-Cache"), Some("stale"));
+        tokio::task::yield_now().await;
+        // Past the stale window: no cache to serve, the background build is still running.
+        clock.fetch_add(INVENTORY_STALE_FLOOR_MS + 1_000, Ordering::Relaxed);
+        let fg = get(&panel).await;
+        assert_eq!(
+            version_of(&fg),
+            "v2",
+            "the foreground read joined the background build"
+        );
+        assert_eq!(
+            host.lists.load(Ordering::SeqCst),
+            2,
+            "no second concurrent build"
+        );
+        let after = get(&panel).await;
+        assert_eq!(after.header("X-Snapshot-Cache"), Some("hit"));
+        assert_eq!(version_of(&after), "v2");
+        assert!(panel.inv.lock().inflight.is_none());
+    }
+
+    /// Round 25 P1-1: publication is monotonic in the registration sequence and fenced by the
+    /// epoch captured at registration.
+    #[test]
+    fn r25_p1_1_publish_requires_current_epoch_and_a_newer_sequence() {
+        let entry = |v: &str| {
+            Arc::new(InvEntry {
+                at: 0,
+                raw_view: Arc::new(Value::Null),
+                subscription: None,
+                billing: Arc::new(BillingIndex::default()),
+                slots: None,
+                proxies: None,
+                overlay_stamp: String::new(),
+                overlay_global: String::new(),
+                overlay_rows: HashMap::new(),
+                views_by_id: HashMap::new(),
+                row_keys: HashMap::new(),
+                body: Value::Null,
+                etag: v.to_owned(),
+            })
+        };
+        let mut st = InvState::default();
+        let (e_old, s_old) = st.next_ticket();
+        let (e_new, s_new) = st.next_ticket();
+        assert!(st.publish(e_new, s_new, &entry("new"), true));
+        assert!(!st.publish(e_old, s_old, &entry("old"), true), "older seq");
+        assert_eq!(st.cache.as_ref().unwrap().etag, "new");
+        let (e3, s3) = st.next_ticket();
+        st.invalidate();
+        assert!(
+            !st.publish(e3, s3, &entry("pre-write"), true),
+            "write since registration"
+        );
+        assert!(st.cache.is_none());
+    }
+
+    /// Round 25 P1-1: concurrent `refresh=1` callers share one forced build.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn r25_p1_1_concurrent_forced_refreshes_coalesce_into_one_build() {
+        let clock = Arc::new(AtomicI64::new(1_790_000_000_000));
+        let (panel, host) = scripted_panel(
+            vec![Step::Version(7, std::time::Duration::from_millis(200))],
+            clock,
+        );
+        let mut joins = Vec::new();
+        for _ in 0..16 {
+            let p = panel.clone();
+            joins.push(tokio::spawn(async move {
+                let ans = p
+                    .inventory(&PanelRequest::new(
+                        "GET",
+                        &format!("{PANEL_PATH}?refresh=1"),
+                    ))
+                    .await
+                    .expect("forced");
+                version_of(&ans)
+            }));
+        }
+        for j in joins {
+            assert_eq!(j.await.unwrap(), "v7");
+        }
+        assert_eq!(
+            host.lists.load(Ordering::SeqCst),
+            1,
+            "16 forced refreshes => 1 build"
+        );
+        assert!(panel.inv.lock().inflight.is_none());
     }
 
     #[test]
