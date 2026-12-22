@@ -2474,11 +2474,16 @@ impl IntegrationReadCache {
         body: Arc<Value>,
         bytes: usize,
     ) -> bool {
-        if !status.is_success()
-            || self.generation != generation
+        if self.generation != generation
             || self.inflight.get(key).is_none_or(|b| b.seq != seq)
             || self.entries.get(key).is_some_and(|e| e.seq >= seq)
         {
+            return false;
+        }
+        if !status.is_success() {
+            if body["error"]["code"] == "snapshot_unavailable" {
+                self.entries.remove(key);
+            }
             return false;
         }
         self.sweep(at_ms);
@@ -3271,11 +3276,17 @@ impl IntegrationRuntime {
         if !status.is_success() {
             return Some((status, data));
         }
-        let row = LIST_ARRAYS
+        let Some(row) = LIST_ARRAYS
             .iter()
             .filter_map(|key| data["data"][*key].as_array())
             .flatten()
-            .find(|row| row["id"] == id)?;
+            .find(|row| row["id"] == id)
+        else {
+            return Some((
+                StatusCode::NOT_FOUND,
+                json!({"ok":false,"error":{"code":"not_found","message":"Resource missing from current snapshot"}}),
+            ));
+        };
         if body.get("key") != row.get("key")
             || writable.iter().any(|k| body.get(*k) != row.get(*k))
             || (collection == "/api/panel/gemini/environments"

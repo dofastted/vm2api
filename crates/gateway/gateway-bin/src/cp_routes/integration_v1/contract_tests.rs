@@ -410,9 +410,90 @@ async fn vm_gemini_and_endpoint_get_then_patch_roundtrip_is_noop() {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(reply["data"], item);
         assert_eq!(writes.load(Ordering::Relaxed), 0);
+        let (missing, _) = send(
+            &rt,
+            "PATCH",
+            &format!("{path}/missing"),
+            json!({"id":"missing","name":"rename"}),
+        )
+        .await;
+        assert_eq!(missing, StatusCode::NOT_FOUND);
+        assert_eq!(writes.load(Ordering::Relaxed), 0);
     }
     send(&rt, "PATCH", "vms/a", json!({"id":"a","name":"changed"})).await;
     assert_eq!(writes.load(Ordering::Relaxed), 1);
+    cleanup.await;
+}
+
+#[tokio::test]
+async fn incomplete_vm_file_scan_is_never_cached_or_replayed() {
+    use crate::cp_wire::panel::FileSlotData;
+    use vm2_panel::handlers::slots::SlotsService;
+    let Some(url) = test_pg_url() else { return };
+    let (store, _pool, cleanup) = dispatch_store(&url, "vm_scan").await;
+    let root = std::env::temp_dir().join(format!(
+        "integration-scan-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let dir = root.join("vms");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.json"), r#"{"id":"a","name":"ok"}"#).unwrap();
+    std::fs::write(dir.join("b.json"), "{").unwrap();
+    let data = FileSlotData {
+        vm_store: Arc::new(vm2_slot::vm_file::VmStore::new(
+            root.to_string_lossy().to_string(),
+            Arc::new(vm2_slot::util::SystemClock),
+        )),
+        project_root: root.clone(),
+        routing: Arc::new(|| json!({})),
+        store: None,
+        live: None,
+        billing: None,
+        tags: None,
+        detail: None,
+    };
+    let slots = Arc::new(SlotsService::new(Arc::new(data), Arc::new(now_ms)));
+    let state = PanelStateBuilder::new(
+        vm2_panel::config::PanelConfig::from_env(PanelEnv::from_process()),
+        Arc::new(MemorySettings::new()),
+        Arc::new(MemoryUsers::new()),
+        Arc::new(MemorySessions::new()),
+    )
+    .slots(slots)
+    .build();
+    let rt = runtime(store, vm2_panel::app::panel_app(state));
+    for (method, path) in [("GET", "vms"), ("PATCH", "vms/b"), ("PATCH", "vms/a")] {
+        let (status, body) = send(
+            &rt,
+            method,
+            path,
+            json!({"id":path.rsplit('/').next().unwrap(),"name":"ok"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
+        assert_eq!(body["error"]["code"], "snapshot_unavailable");
+        assert!(rt.read_cache.lock().entries.is_empty());
+    }
+    std::fs::remove_file(dir.join("b.json")).unwrap();
+    let (status, body) = send(&rt, "GET", "vms", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["items"][0]["id"], "a");
+    std::fs::write(dir.join("b.json"), "{").unwrap();
+    assert_eq!(
+        send(&rt, "GET", "vms?refresh=1", Value::Null).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        send(&rt, "GET", "vms", Value::Null).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    std::fs::remove_file(dir.join("b.json")).unwrap();
+    assert_eq!(
+        send(&rt, "PATCH", "vms/b", json!({"id":"b"})).await.0,
+        StatusCode::NOT_FOUND
+    );
+    std::fs::remove_dir_all(root).unwrap();
     cleanup.await;
 }
 

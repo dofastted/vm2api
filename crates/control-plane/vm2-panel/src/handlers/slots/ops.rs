@@ -602,13 +602,11 @@ pub async fn suppliers(
         None => return unavailable(),
     };
     let now = (svc.clock)() as f64;
-    let vms: Vec<Value> = svc
-        .data
-        .records()
-        .await
-        .iter()
-        .map(|r| summarize_vm(r, now))
-        .collect();
+    let (records, complete) = svc.data.records_snapshot().await;
+    if !complete && delegated.is_some() {
+        return unavailable();
+    }
+    let vms: Vec<Value> = records.iter().map(|r| summarize_vm(r, now)).collect();
     let envs = rt.gemini_envs().await;
     let (endpoints, endpoint_tags) = supplier_endpoints(delegated.is_some(), permissions, async {
         (rt.api_endpoints().await, rt.supplier_tags("endpoint"))

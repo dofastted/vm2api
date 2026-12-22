@@ -29,6 +29,10 @@ use std::sync::Arc;
 pub trait SlotDataSource: Send + Sync {
     /// Raw vm.json records in listing order (`listVms` reads `readdirSync(vms/)`), `id == file name`.
     async fn records(&self) -> Vec<Value>;
+    /// Best-effort panel rows plus whether the source could enumerate every slot.
+    async fn records_snapshot(&self) -> (Vec<Value>, bool) {
+        (self.records().await, true)
+    }
     /// The live inputs of one list/detail build. `bypass` = `?refresh=1` (fresh reads).
     async fn inputs(&self, records: &[Value], bypass: bool) -> ListInputs;
     /// The inputs of the detail drawer (`buildVmDetail`). rev69 PANEL-7: Node probes the slot's
@@ -345,6 +349,9 @@ pub fn build_vm_list(
     pool_queue.insert("queue_max".into(), queue_max);
     let total = items.len();
     let mut data = Map::new();
+    if total != listed.len() {
+        data.insert("stale".into(), Value::Bool(true));
+    }
     data.insert("items".into(), Value::Array(items));
     data.insert(
         "active_vm".into(),
@@ -520,7 +527,7 @@ async fn load_list(
         .get_or_load(&key, bypass, move || {
             Box::pin(async move {
                 let t0 = std::time::Instant::now();
-                let records = data.records().await;
+                let (records, complete) = data.records_snapshot().await;
                 let t_records = t0.elapsed();
                 let inputs = data.inputs(&records, bypass).await;
                 let t_inputs = t0.elapsed();
@@ -533,8 +540,13 @@ async fn load_list(
                     .join(" ");
                 let now = clock() as f64;
                 let n = records.len();
-                let built = tokio::task::spawn_blocking(move || {
-                    build_vm_list(&records, &inputs, role, owner_user_id.as_deref(), now)
+                let built = crate::swr::spawn_blocking_load(move || {
+                    let mut result =
+                        build_vm_list(&records, &inputs, role, owner_user_id.as_deref(), now);
+                    if !complete {
+                        result["data"]["stale"] = Value::Bool(true);
+                    }
+                    result
                 })
                 .await
                 .map_err(|e| e.to_string());

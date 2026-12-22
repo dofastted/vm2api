@@ -1622,14 +1622,28 @@ impl vm2_panel::p10::dashboard::DashboardFacts for ProcessDashboardFacts {
         _active: Option<&str>,
         bypass: bool,
     ) -> Vec<Value> {
-        let records = self.slot_data.records().await;
+        self.vm_snapshot(listed, _active, bypass).await.0
+    }
+
+    async fn vm_snapshot(
+        &self,
+        listed: Vec<Value>,
+        _active: Option<&str>,
+        bypass: bool,
+    ) -> (Vec<Value>, bool) {
+        let (records, complete) = self.slot_data.records_snapshot().await;
         let inputs = self.slot_data.inputs(&records, bypass).await;
         let now = now_ms();
         let by_id: HashMap<String, &Value> = records
             .iter()
             .filter_map(|r| r.get("id").map(|id| (to_js_string(id), r)))
             .collect();
-        listed
+        let complete = complete
+            && by_id.len() == listed.len()
+            && listed
+                .iter()
+                .all(|s| s["id"].as_str().is_some_and(|id| by_id.contains_key(id)));
+        let views = listed
             .into_iter()
             .map(|s| {
                 let id = s.get("id").map(to_js_string).unwrap_or_default();
@@ -1643,7 +1657,8 @@ impl vm2_panel::p10::dashboard::DashboardFacts for ProcessDashboardFacts {
                 };
                 vm2_panel::handlers::slots::view::enrich_vm(&summary, &inputs, "admin", now)
             })
-            .collect()
+            .collect();
+        (views, complete)
     }
 
     fn host_stats(&self) -> Value {

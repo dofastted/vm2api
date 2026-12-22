@@ -275,13 +275,17 @@ impl ListCache {
         if let Ok(built) = res
             && still_current
         {
-            g.map.insert(
-                key.to_owned(),
-                Stored {
-                    built: built.clone(),
-                    at: now,
-                },
-            );
+            if built.value["data"]["stale"] == true {
+                g.map.remove(key);
+            } else {
+                g.map.insert(
+                    key.to_owned(),
+                    Stored {
+                        built: built.clone(),
+                        at: now,
+                    },
+                );
+            }
         }
         if is_refresh {
             if g.refreshing.get(key) == Some(&token) {

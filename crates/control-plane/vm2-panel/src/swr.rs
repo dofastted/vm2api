@@ -308,6 +308,10 @@ impl PanelCache {
         if g.key_epochs.get(key).copied().unwrap_or(0) != key_epoch {
             return;
         }
+        if value["data"]["stale"] == true {
+            g.map.remove(key);
+            return;
+        }
         if g.map.len() >= self.max_entries {
             let oldest = g
                 .map
