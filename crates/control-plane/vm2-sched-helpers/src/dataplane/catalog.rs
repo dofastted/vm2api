@@ -250,6 +250,27 @@ fn coalesce<'a>(vals: &[Option<&'a Value>]) -> Option<&'a Value> {
     vals.iter().copied().flatten().find(|v| !v.is_null())
 }
 
+/// Resolve a `{ "supported": bool }` Anthropic `/v1/models` parity feature entry while preserving
+/// any explicit nested object or flat boolean override stored in `caps`.
+fn resolve_parity_feature(
+    raw: &Map<String, Value>,
+    nested_key: &str,
+    flat_keys: &[&str],
+    default: bool,
+) -> Value {
+    if let Some(Value::Object(obj)) = raw.get(nested_key) {
+        if obj.get("supported").is_some_and(Value::is_boolean) {
+            return Value::Object(obj.clone());
+        }
+    }
+    for key in flat_keys {
+        if let Some(Value::Bool(b)) = raw.get(*key) {
+            return json!({ "supported": *b });
+        }
+    }
+    json!({ "supported": default })
+}
+
 /// models.mjs:345 `buildAnthropicParityModelEntry(meta)`.
 pub fn build_parity_entry(m: &Map<String, Value>) -> Value {
     let id = vm2_core::jscompat_local::string::js_trim(&if truthy(m.get("id")) {
@@ -258,6 +279,7 @@ pub fn build_parity_entry(m: &Map<String, Value>) -> Value {
         String::new()
     })
     .to_owned();
+    let empty_map = Map::new();
     let empty = Value::Object(Map::new());
     let caps = m
         .get("capabilities")
@@ -302,7 +324,7 @@ pub fn build_parity_entry(m: &Map<String, Value>) -> Value {
     out.insert("object".into(), json!("model"));
     out.insert("type".into(), json!("model"));
     out.insert("display_name".into(), display);
-    out.insert("owned_by".into(), owned_by);
+    out.insert("owned_by".into(), owned_by.clone());
     if let Some(v) = m.get("family").filter(|v| !v.is_null()) {
         out.insert("family".into(), v.clone());
     }
@@ -320,10 +342,50 @@ pub fn build_parity_entry(m: &Map<String, Value>) -> Value {
     if let Some(n) = max_tokens {
         out.insert("max_tokens".into(), num(n));
     }
-    out.insert(
-        "capabilities".into(),
-        format_parity_capabilities(caps, supported_efforts.as_deref(), thinking_types),
-    );
+    let mut formatted_caps =
+        format_parity_capabilities(caps, supported_efforts.as_deref(), thinking_types);
+    if owned_by.as_str() == Some("anthropic") {
+        if let Value::Object(ref mut cap_map) = formatted_caps {
+            let raw_caps = caps.as_object().unwrap_or(&empty_map);
+            cap_map.insert(
+                "image_input".into(),
+                resolve_parity_feature(
+                    raw_caps,
+                    "image_input",
+                    &["supports_image", "supports_image_input"],
+                    true,
+                ),
+            );
+            cap_map.insert(
+                "pdf_input".into(),
+                resolve_parity_feature(
+                    raw_caps,
+                    "pdf_input",
+                    &["supports_pdf", "supports_pdf_input"],
+                    true,
+                ),
+            );
+            cap_map.insert(
+                "structured_outputs".into(),
+                resolve_parity_feature(
+                    raw_caps,
+                    "structured_outputs",
+                    &["supports_structured_outputs"],
+                    true,
+                ),
+            );
+            cap_map.insert(
+                "context_management".into(),
+                resolve_parity_feature(
+                    raw_caps,
+                    "context_management",
+                    &["supports_context_management"],
+                    true,
+                ),
+            );
+        }
+    }
+    out.insert("capabilities".into(), formatted_caps);
     Value::Object(out)
 }
 
@@ -378,4 +440,69 @@ pub fn gateway_model_catalog(policy: &ModelPolicy, worker_ids: &[String], source
         "data": list_official_models(policy, worker_ids, source),
         "source": source,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anthropic_parity_entries_advertise_image_pdf_structured_and_context_management() {
+        let policy = ModelPolicy::seed_default("2026-12-22T00:00:00Z");
+        let models = list_official_models(&policy, &[], "model-policy");
+        for id in ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5"] {
+            let row = models
+                .iter()
+                .find(|m| m["id"] == id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            assert_eq!(
+                row["capabilities"]["image_input"]["supported"], true,
+                "{id}"
+            );
+            assert_eq!(row["capabilities"]["pdf_input"]["supported"], true, "{id}");
+            assert_eq!(
+                row["capabilities"]["structured_outputs"]["supported"], true,
+                "{id}"
+            );
+            assert_eq!(
+                row["capabilities"]["context_management"]["supported"], true,
+                "{id}"
+            );
+            assert_eq!(row["capabilities"]["thinking"]["supported"], true, "{id}");
+        }
+
+        let haiku45 = models
+            .iter()
+            .find(|m| m["id"] == "claude-haiku-4-5-20251001")
+            .expect("missing haiku 4.5");
+        assert_eq!(haiku45["capabilities"]["image_input"]["supported"], true);
+        assert_eq!(
+            haiku45["capabilities"]["context_management"]["supported"],
+            false
+        );
+
+        let mut custom = Map::new();
+        custom.insert("id".into(), json!("claude-opus-5-6"));
+        custom.insert("owned_by".into(), json!("anthropic"));
+        custom.insert(
+            "capabilities".into(),
+            json!({
+                "supports_image": false,
+                "context_management": { "supported": true, "compact_20260112": { "supported": true } }
+            }),
+        );
+        let built = build_parity_entry(&custom);
+        assert_eq!(built["capabilities"]["image_input"]["supported"], false);
+        assert_eq!(
+            built["capabilities"]["context_management"]["compact_20260112"]["supported"],
+            true
+        );
+
+        let mut gemini = Map::new();
+        gemini.insert("id".into(), json!("gemini-4-neon"));
+        gemini.insert("owned_by".into(), json!("google"));
+        gemini.insert("family".into(), json!("gemini"));
+        let built_gemini = build_parity_entry(&gemini);
+        assert!(built_gemini["capabilities"].get("image_input").is_none());
+    }
 }

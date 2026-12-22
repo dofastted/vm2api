@@ -380,6 +380,19 @@ export function formatAnthropicParityCapabilities(
   }
 }
 
+function resolveParityFeature(rawCaps, nestedKey, flatKeys, defaultSupported) {
+  const nested = rawCaps?.[nestedKey]
+  if (nested && typeof nested === 'object' && !Array.isArray(nested) && typeof nested.supported === 'boolean') {
+    return { ...nested }
+  }
+  for (const key of flatKeys) {
+    if (typeof rawCaps?.[key] === 'boolean') {
+      return { supported: rawCaps[key] }
+    }
+  }
+  return { supported: defaultSupported }
+}
+
 /**
  * Build an Anthropic 2026 `/v1/models` parity entry while retaining existing flat gateway fields.
  */
@@ -405,6 +418,21 @@ export function buildAnthropicParityModelEntry(meta = {}) {
   )
   const maxTokens = Number.isFinite(maxTokensRaw) && maxTokensRaw > 0 ? maxTokensRaw : null
   const ownedBy = m.owned_by || (m.family === 'codex' ? 'openai' : m.family === 'gemini' ? 'google' : 'anthropic')
+  const formattedCaps = formatAnthropicParityCapabilities(caps, {
+    supportedEfforts,
+    defaultEffort,
+    thinkingTypes,
+  })
+  const capabilities =
+    ownedBy === 'anthropic'
+      ? {
+          ...formattedCaps,
+          image_input: resolveParityFeature(caps, 'image_input', ['supports_image', 'supports_image_input'], true),
+          pdf_input: resolveParityFeature(caps, 'pdf_input', ['supports_pdf', 'supports_pdf_input'], true),
+          structured_outputs: resolveParityFeature(caps, 'structured_outputs', ['supports_structured_outputs'], true),
+          context_management: resolveParityFeature(caps, 'context_management', ['supports_context_management'], true),
+        }
+      : formattedCaps
 
   return {
     id,
@@ -418,11 +446,7 @@ export function buildAnthropicParityModelEntry(meta = {}) {
     ...(m.created_at != null ? { created_at: m.created_at } : {}),
     ...(maxInputTokens != null ? { max_input_tokens: maxInputTokens } : {}),
     ...(maxTokens != null ? { max_tokens: maxTokens } : {}),
-    capabilities: formatAnthropicParityCapabilities(caps, {
-      supportedEfforts,
-      defaultEffort,
-      thinkingTypes,
-    }),
+    capabilities,
   }
 }
 
