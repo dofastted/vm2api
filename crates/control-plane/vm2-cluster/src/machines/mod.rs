@@ -47,8 +47,12 @@ const INSPECT_TIMEOUT: Duration = Duration::from_secs(8);
 const USAGE_TIMEOUT: Duration = Duration::from_secs(6);
 /// Requests in flight per host: a node's SSH bridge carries six at a time, shared with the slots.
 const PARALLEL: usize = 4;
-/// Finished (failed) jobs kept until the operator dismisses them.
+/// Finished jobs (failed, or with something to tell) kept until the operator dismisses them.
 const JOBS_KEPT: usize = 50;
+/// How long after its start a new machine is looked at, and how often again when that look does not
+/// settle it.
+const SETTLE: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 2000 });
+const SETTLE_CHECKS: usize = 6;
 
 fn engine_err(e: EngineError) -> ClusterError {
     ClusterError::new(e.status, e.code, e.message)
@@ -257,6 +261,8 @@ fn machine_view(row: &Value, inspect: Option<&Value>) -> Value {
         "name": name,
         "image": text("Image"),
         "state": text("State"),
+        // Without it, `null` below means "not read", not "no limit" or "no port".
+        "inspected": inspect.is_some(),
         "exit_code": if running { None } else { at("/State/ExitCode") },
         "created_at": created,
         "started_at": if running { at("/State/StartedAt") } else { None },
@@ -284,14 +290,19 @@ fn cpu_cores(stats: &Value) -> Option<f64> {
 struct Job {
     id: String,
     host: String,
-    /// The container it works on (`None` for a create).
+    /// The container it works on (`None` for a create that has not made it yet).
     machine: Option<String>,
+    /// The machine's own id ([`LABEL_ID`]), known before there is a container: what makes two jobs
+    /// work on the same machine.
+    machine_id: String,
     kind: String,
     name: String,
     action: &'static str,
     step: String,
     running: bool,
     error: Option<String>,
+    /// It worked, but there is something the operator has to know.
+    notice: Option<String>,
     started_at: i64,
 }
 
@@ -300,8 +311,12 @@ impl Job {
         json!({
             "id": self.id, "machine": self.machine, "kind": self.kind, "name": self.name,
             "action": self.action, "step": self.step,
-            "status": if self.running { "running" } else { "failed" },
-            "error": self.error, "started_at": iso_from_ms(self.started_at),
+            "status": match (self.running, &self.error) {
+                (true, _) => "running",
+                (false, Some(_)) => "failed",
+                (false, None) => "done",
+            },
+            "error": self.error, "notice": self.notice, "started_at": iso_from_ms(self.started_at),
         })
     }
 }
@@ -315,6 +330,15 @@ struct Step(SharedJob);
 impl Step {
     fn set(&self, text: impl Into<String>) {
         self.0.lock().step = text.into();
+    }
+
+    /// The container a create just made: what the page shows this job on.
+    fn made(&self, container: &str) {
+        self.0.lock().machine = Some(container.to_string());
+    }
+
+    fn notice(&self, text: impl Into<String>) {
+        self.0.lock().notice = Some(text.into());
     }
 }
 
@@ -464,8 +488,9 @@ impl Machines {
         let (me, h, jid) = (self.clone(), host.to_string(), id.clone());
         self.start_job(
             host,
-            id,
+            id.clone(),
             None,
+            id,
             "docker",
             &name,
             "create",
@@ -488,7 +513,7 @@ impl Machines {
                 e.status,
                 &e.code,
                 format!(
-                    "{}（残留没有清理掉，请在列表里删除：{}）",
+                    "{}（有残留没清理掉：{}。列表里能看到的可以手动删除）",
                     e.message, left.message
                 ),
             ),
@@ -533,15 +558,21 @@ impl Machines {
         }
         self.machine_job(host, &doc, "resize", move |cid, step| async move {
             step.set("正在改大小");
-            docker
+            let warnings = docker
                 .update_container(
                     &cid,
                     &to_js(&Value::Object(limits(&size))),
                     Duration::from_secs(30),
                 )
                 .await
-                .map(|_| ())
-                .map_err(engine_err)
+                .map_err(engine_err)?;
+            if !warnings.is_empty() {
+                step.notice(format!(
+                    "大小已经改了，但 Docker 提醒：{}",
+                    warnings.join("；")
+                ));
+            }
+            Ok(())
         })
     }
 
@@ -557,7 +588,7 @@ impl Machines {
         })
     }
 
-    /// Forgets a failed job.
+    /// Forgets a finished job.
     pub fn dismiss(&self, host: &str, job: &str) -> ClusterResult<()> {
         let mut jobs = self.jobs.lock();
         let before = jobs.len();
@@ -566,7 +597,7 @@ impl Machines {
             j.running || j.host != host || j.id != job
         });
         if jobs.len() == before {
-            return Err(ClusterError::new(404, "job_not_found", "没有这条失败记录"));
+            return Err(ClusterError::new(404, "job_not_found", "没有这条记录"));
         }
         Ok(())
     }
@@ -589,11 +620,13 @@ impl Machines {
         let id =
             random_hex(6).map_err(|e| ClusterError::new(500, "random_failed", e.to_string()))?;
         let kind = label(doc, LABEL_KIND).unwrap_or("").to_string();
+        let machine_id = label(doc, LABEL_ID).unwrap_or(&cid).to_string();
         let target = cid.clone();
         self.start_job(
             host,
             id,
             Some(cid),
+            machine_id,
             &kind,
             name.trim_start_matches('/'),
             action,
@@ -602,14 +635,15 @@ impl Machines {
     }
 
     /// Registers a job and runs it in the background. One operation per machine at a time; a new one
-    /// replaces what an earlier failure left on the page. A finished job disappears: the list shows
-    /// its result.
+    /// replaces what an earlier one left on the page. A job that worked disappears, unless it has a
+    /// notice: the list shows its result.
     #[allow(clippy::too_many_arguments)]
     fn start_job<F, Fut>(
         self: &Arc<Self>,
         host: &str,
         id: String,
         machine: Option<String>,
+        machine_id: String,
         kind: &str,
         name: &str,
         action: &'static str,
@@ -622,33 +656,33 @@ impl Machines {
         let job = Arc::new(Mutex::new(Job {
             id,
             host: host.to_string(),
-            machine: machine.clone(),
+            machine,
+            machine_id: machine_id.clone(),
             kind: kind.to_string(),
             name: name.to_string(),
             action,
             step: "准备中".into(),
             running: true,
             error: None,
+            notice: None,
             started_at: SystemClock.now_ms(),
         }));
         {
             let mut jobs = self.jobs.lock();
-            if machine.is_some() {
-                let same = |j: &SharedJob| {
-                    let j = j.lock();
-                    j.host == host && j.machine == machine
-                };
-                if jobs.iter().any(|j| same(j) && j.lock().running) {
-                    return Err(ClusterError::new(
-                        409,
-                        "machine_busy",
-                        "这台机器还有操作没完成，稍等再试",
-                    ));
-                }
-                jobs.retain(|j| !same(j));
+            let same = |j: &SharedJob| {
+                let j = j.lock();
+                j.host == host && j.machine_id == machine_id
+            };
+            if jobs.iter().any(|j| same(j) && j.lock().running) {
+                return Err(ClusterError::new(
+                    409,
+                    "machine_busy",
+                    "这台机器还有操作没完成，稍等再试",
+                ));
             }
-            let failed = jobs.iter().filter(|j| !j.lock().running).count();
-            if failed >= JOBS_KEPT {
+            jobs.retain(|j| !same(j));
+            let finished = jobs.iter().filter(|j| !j.lock().running).count();
+            if finished >= JOBS_KEPT {
                 if let Some(i) = jobs.iter().position(|j| !j.lock().running) {
                     jobs.remove(i);
                 }
@@ -664,6 +698,7 @@ impl Machines {
                 Err(ClusterError::new(500, "machine_job_failed", e.to_string()))
             });
             match result {
+                Ok(()) if job.lock().notice.is_some() => job.lock().running = false,
                 Ok(()) => me.jobs.lock().retain(|j| !Arc::ptr_eq(j, &job)),
                 Err(e) => {
                     let mut j = job.lock();
@@ -786,12 +821,22 @@ async fn create_docker(docker: &HostEngine, spec: &CreateSpec, step: &Step) -> C
             ),
             _ => engine_err(e),
         })?;
+    step.made(&id);
     step.set("启动机器");
-    docker
-        .container_action(&id, "start", None)
+    let unanswered = match docker.container_action(&id, "start", None).await {
+        Ok(()) => None,
+        // No answer is not a no: the machine may be running. Its state decides.
+        Err(e) if e.is_unreachable() => Some(e),
+        Err(e) => return Err(start_error(e)),
+    };
+    step.set("确认机器在运行");
+    let unsure = settled(docker, &id)
         .await
-        .map_err(start_error)?;
-    stays_up(docker, &id).await
+        .map_err(|e| unanswered.map_or(e, engine_err))?;
+    if let Some(unsure) = unsure {
+        step.notice(unsure);
+    }
+    Ok(())
 }
 
 fn image_error(image: &str, e: ClusterError) -> ClusterError {
@@ -811,21 +856,56 @@ fn image_error(image: &str, e: ClusterError) -> ClusterError {
     e
 }
 
-/// A container whose process ends right away is not a machine: say so, with its last words.
-async fn stays_up(docker: &HostEngine, id: &str) -> ClusterResult<()> {
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let doc = docker
-        .inspect_container(id)
-        .await
-        .map_err(engine_err)?
-        .as_ref()
-        .map(to_serde)
-        .unwrap_or(Value::Null);
-    let up = doc.pointer("/State/Running").and_then(Value::as_bool) == Some(true)
-        && doc.get("RestartCount").and_then(Value::as_i64).unwrap_or(0) == 0;
-    if up {
-        return Ok(());
+/// Whether a machine that was just started runs. `Err` = its program surely ended or keeps
+/// restarting: that is a failed create. `Ok(Some(…))` = it could not be told; the machine may well
+/// be fine, so it stays and the operator is asked to look.
+async fn settled(docker: &HostEngine, id: &str) -> ClusterResult<Option<String>> {
+    let mut restarts = 0;
+    // How many looks found it restarting, and the last look when that was one of them.
+    let mut troubled = 0;
+    let mut last = None;
+    for _ in 0..SETTLE_CHECKS {
+        tokio::time::sleep(SETTLE).await;
+        last = None;
+        let Ok(doc) = docker.inspect_container(id).await else {
+            continue;
+        };
+        let Some(doc) = doc.as_ref().map(to_serde) else {
+            return Err(ClusterError::new(
+                502,
+                "machine_exited",
+                "机器启动后被删掉了",
+            ));
+        };
+        if doc.pointer("/State/Status").and_then(Value::as_str) == Some("created") {
+            // The start was not answered and has not happened yet: it still may.
+            continue;
+        }
+        let is = |p: &str| doc.pointer(p).and_then(Value::as_bool) == Some(true);
+        let count = doc.get("RestartCount").and_then(Value::as_i64).unwrap_or(0);
+        // `Running` is also true while Docker waits to restart it.
+        let restarting = is("/State/Restarting");
+        if !restarting && !is("/State/Running") {
+            return Err(exited(docker, id, &doc).await);
+        }
+        if !restarting && count == restarts {
+            // Never restarted, or restarted and up ever since the look before.
+            return Ok(None);
+        }
+        restarts = count;
+        troubled += 1;
+        last = Some(doc);
     }
+    match last {
+        Some(doc) if troubled > 1 => Err(exited(docker, id, &doc).await),
+        _ => Ok(Some(
+            "机器建好了，但没能确认它在正常运行。机器保留着，请看一下它的状态和日志。".to_string(),
+        )),
+    }
+}
+
+/// Why a program that ended is not a machine, with its last words.
+async fn exited(docker: &HostEngine, id: &str, doc: &Value) -> ClusterError {
     let logs = container_logs(docker, id, 5, None)
         .await
         .unwrap_or_default();
@@ -843,7 +923,7 @@ async fn stays_up(docker: &HostEngine, id: &str) -> ClusterResult<()> {
         .filter(|t| !t.is_empty())
         .collect();
     let code = doc.pointer("/State/ExitCode").and_then(Value::as_i64);
-    Err(ClusterError::new(
+    ClusterError::new(
         502,
         "machine_exited",
         match code {
@@ -856,18 +936,32 @@ async fn stays_up(docker: &HostEngine, id: &str) -> ClusterResult<()> {
                 last.join(" ")
             ),
         },
-    ))
+    )
 }
 
-/// Removes every container a create labelled with `id`.
+/// Removes every container the create `id` made. One that does not carry both of a machine's labels
+/// is left alone and reported, whatever the daemon's filter answered.
 async fn sweep(docker: &HostEngine, id: &str) -> ClusterResult<()> {
+    let mut foreign = Vec::new();
     for row in containers_with(docker, &format!("{LABEL_ID}={id}")).await? {
+        let cid = full_id(&row)?;
+        if label(&row, LABEL_KIND).is_none() || label(&row, LABEL_ID) != Some(id) {
+            foreign.push(cid.get(..12).unwrap_or(cid).to_string());
+            continue;
+        }
         docker
-            .remove_container(full_id(&row)?, true, true)
+            .remove_container(cid, true, true)
             .await
             .map_err(engine_err)?;
     }
-    Ok(())
+    if foreign.is_empty() {
+        return Ok(());
+    }
+    Err(ClusterError::new(
+        403,
+        "not_a_machine",
+        format!("容器 {} 的标签不全，没有删除", foreign.join("、")),
+    ))
 }
 
 #[cfg(test)]

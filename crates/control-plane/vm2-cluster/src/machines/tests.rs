@@ -15,7 +15,7 @@ impl ManagerHooks for NoHooks {
     }
 }
 
-/// `(method, path, body)` → `(status, body)`; `None` = never answer.
+/// `(method, path, body)` → `(status, body)`; `None` = never answer, status 0 = hang up.
 type Answer = dyn Fn(&str, &str, &Value) -> Option<(u16, Value)> + Send + Sync;
 
 struct Daemon {
@@ -100,6 +100,9 @@ fn daemon(
                     tokio::time::sleep(Duration::from_secs(3600)).await;
                     return;
                 };
+                if status == 0 {
+                    return;
+                }
                 let out = if out.is_null() {
                     String::new()
                 } else {
@@ -344,7 +347,7 @@ async fn only_a_machine_that_surely_failed_is_deleted() {
         (500, json!({ "message": "boom" }))
     }
     // (what the reads after the start say, deleted, the job left on the page)
-    let cases: [(&str, Reads, bool, Value); 6] = [
+    let cases: [(&str, Reads, bool, Value); 7] = [
         ("never readable", |_| unreadable(), false, json!("done")),
         (
             "unreadable once",
@@ -358,6 +361,12 @@ async fn only_a_machine_that_surely_failed_is_deleted() {
             |n| up(n.min(3) + 1),
             false,
             Value::Null,
+        ),
+        (
+            "restarted, then unreadable",
+            |n| if n == 0 { up(1) } else { unreadable() },
+            false,
+            json!("done"),
         ),
         ("keeps restarting", |n| up(n + 1), true, json!("failed")),
         (
@@ -379,6 +388,23 @@ async fn only_a_machine_that_surely_failed_is_deleted() {
         want.push((name, deleted, status));
     }
     assert_eq!(got, want);
+}
+
+#[tokio::test]
+async fn a_start_without_an_answer_is_settled_by_the_machines_state() {
+    // Still `created`: Docker may be about to start it, so nothing is known to have failed.
+    for (status, deleted) in [("running", false), ("exited", true), ("created", false)] {
+        let state = json!({ "State": { "Status": status, "Running": status == "running" } });
+        let d = creating(Some((0, Value::Null)), move |_| (200, state.clone()));
+        d.machines.create(LOCAL, &debian()).await.unwrap();
+        d.idle().await;
+        let gone = d.writes().iter().any(|c| c.starts_with("DELETE"));
+        assert_eq!(gone, deleted, "{status}");
+        // Not blamed on the image when it was the start that failed.
+        let left = d.machines.jobs.lock().first().map(|j| j.lock().to_json());
+        let error = left.map(|j| j["error"].as_str().unwrap_or("").to_string());
+        assert!(!error.is_some_and(|e| e.contains("常驻程序")));
+    }
 }
 
 #[tokio::test]

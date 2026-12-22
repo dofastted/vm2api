@@ -80,7 +80,13 @@ export function MachinesPage() {
   )
   const createJobs = hosts.flatMap((host, i) =>
     (lists[i].data?.jobs ?? [])
-      .filter((j) => j.action === 'create')
+      // 机器已经在列表里的（没清理掉，或建好了但有提醒），显示在那一行上。
+      .filter(
+        (j) =>
+          j.action === 'create' &&
+          j.status !== 'done' &&
+          !lists[i].data?.machines.some((m) => m.id === j.machine)
+      )
       .map((job) => ({ host: host.id, job }))
   )
   const open = rows.find((r) => r.machine.id === openId)
@@ -194,6 +200,9 @@ export function MachinesPage() {
             )
           }
           onDelete={() => setConfirm({ action: 'delete', row: open })}
+          onDismiss={(id) =>
+            void run(open.host.id, dismissJob(open.host.id, id))
+          }
         />
       ) : null}
       {confirm ? (

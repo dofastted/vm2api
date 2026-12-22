@@ -14,6 +14,8 @@ export type Machine = {
   name: string | null
   image: string
   state: string
+  /** 配置有没有读到。没读到时下面的 null 不代表「没设上限」或「没开端口」。 */
+  inspected: boolean
   exit_code: number | null
   created_at: string | null
   started_at: string | null
@@ -26,17 +28,19 @@ export type Machine = {
   command: string[] | null
 }
 
-/** 后台任务。成功的会直接消失，结果看列表。 */
+/** 后台任务。成功的会直接消失，结果看列表；有提醒的留着，状态是 done。 */
 export type MachineJob = {
   id: string
-  /** 操作的容器；创建任务为 null。 */
+  /** 操作的容器；创建任务在容器建出来之前为 null。 */
   machine: string | null
   kind: MachineKind
   name: string
   action: 'create' | 'start' | 'stop' | 'restart' | 'resize' | 'delete'
   step: string
-  status: 'running' | 'failed'
+  status: 'running' | 'failed' | 'done'
   error: string | null
+  /** 做成了，但有事要告诉用户。 */
+  notice: string | null
   started_at: string
 }
 

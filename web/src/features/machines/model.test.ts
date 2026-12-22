@@ -1,5 +1,9 @@
+import { createElement } from 'react'
 import type { ClusterApiNode } from '@/types/panel-cluster'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
+import { Resize } from './detail-dialog'
+import { MachineList, type Row } from './machine-list'
 import { left, nodeHost, splitCommand, tooBig, usageOf } from './model'
 
 describe('用量如实显示', () => {
@@ -52,4 +56,66 @@ it('启动命令按引号拆开，大小按宿主机总量挡住', () => {
   const host = { cpu: { total: 2, used: 0 }, memory: null } as never
   expect(tooBig({ cpus: 4, memory_mb: 512 }, host)).toContain('只有 2 核')
   expect(tooBig({ cpus: 2, memory_mb: 512 }, host)).toBeNull()
+})
+
+describe('分得清「没读到」和「没设上限」', () => {
+  const row = (machine: object) =>
+    ({
+      host: { id: 'local', name: '本机', address: '', cpu: null, memory: null },
+      machine: {
+        id: 'm1',
+        kind: 'docker',
+        name: 'web',
+        image: 'nginx',
+        state: 'running',
+        cpus: null,
+        memory: null,
+        ports: null,
+        ...machine,
+      },
+      job: undefined,
+      usage: { cpu: 0.5, memory: 100 * 1024 ** 2 },
+    }) as unknown as Row
+  const noop = () => {}
+  const list = (r: Row) =>
+    renderToStaticMarkup(
+      createElement(MachineList, {
+        rows: [r],
+        creating: [],
+        showHost: false,
+        onOpen: noop,
+        onStart: noop,
+        onStop: noop,
+        onDismiss: noop,
+      })
+    )
+  const resize = (r: Row) =>
+    renderToStaticMarkup(
+      createElement(Resize, { row: r, busy: false, onResize: noop })
+    )
+  const unread = row({ inspected: false })
+  const unlimited = row({ inspected: true, ports: [] })
+
+  it('列表', () => {
+    expect(list(unlimited)).toContain('未设上限')
+    expect(list(unread)).not.toContain('未设上限')
+    expect(list(unread)).toContain('上限读不到')
+  })
+
+  it('没读到时不能改大小', () => {
+    expect(resize(unread)).toContain('读不到')
+    expect(resize(unread)).not.toContain('<button')
+  })
+
+  it('没设上限时不替用户选档位，也不能直接提交', () => {
+    const html = resize(unlimited)
+    expect(html).toContain('没设上限')
+    expect(html).not.toContain('aria-checked="true"')
+    expect(html).toMatch(
+      /<button[^>]* disabled=""[^>]*>(<span[^>]*>)?改成这个大小/
+    )
+    // 设过上限的照常选中现在的大小。
+    const set = resize(row({ inspected: true, cpus: 1, memory: 1024 ** 3 }))
+    expect(set).toContain('aria-checked="true"')
+  })
 })

@@ -831,11 +831,12 @@ sessionKey / 授权码导入必须走该槽 SOCKS5。
 | POST | `/machines/:host/:id/resize` | `{ cpus, memory_mb }`，返回 202 |
 | GET | `/machines/:host/:id/logs?tail=` | `{ tty, lines: [{ stream, text }] }`，tail 1–5000 |
 | DELETE | `/machines/:host/:id` | 删除机器和其中的数据，返回 202 |
-| DELETE | `/machines/:host/jobs/:job` | 清掉一条失败记录 |
+| DELETE | `/machines/:host/jobs/:job` | 清掉一条已结束的记录 |
 
 - 所有针对单台机器的操作都先核对标签，不带 `vm2api.machine` 的容器返回 `403 not_a_machine`。
-- 创建、开关机、改大小和删除都是后台任务，进度和失败原因在列表的 `jobs` 里。成功的任务直接消失，失败的保留到清掉或对同一台机器再次操作。同一台机器同时只能有一个任务，否则返回 `409 machine_busy`。
-- 创建失败会删掉已经建出来的容器。面板中途重启时留下的容器仍带标签，会出现在列表里，可以删除。
+- 创建、开关机、改大小和删除都是后台任务，进度和失败原因在列表的 `jobs` 里。`status` 为 `running`、`failed` 或 `done`。成功的任务直接消失，失败的（`error`）和成功但有提醒的（`notice`，例如改大小时 Docker 的警告）保留到清掉或对同一台机器再次操作。同一台机器同时只能有一个任务，创建期间也算，否则返回 `409 machine_busy`。
+- `inspected` 为 `false` 表示这台机器的配置没读到，此时 `cpus`、`memory`、`ports` 的 `null` 不代表「没设上限」或「没开端口」。
+- 启动失败、程序自己退出或一直反复重启，才算创建失败，会删掉已经建出来的容器。启动后读不到状态时保留机器，并在 `notice` 里说明没有确认。面板中途重启时留下的容器仍带标签，会出现在列表里，可以删除。
 - 不填 `cpus`、`memory_mb` 表示不设上限。填了就必须是正数，且不超过宿主机总量，否则返回 `400 invalid_size`。
 - 只填系统镜像（`debian`、`ubuntu` 等）而没有启动命令时，会自动加上让它保持运行的命令。
 
