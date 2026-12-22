@@ -292,28 +292,30 @@ impl FailoverRunner {
             && gemini_state_mismatch_retry_salt.is_none()
         {
             direct_continuation_binding
-                .as_ref()
-                .filter(|b| b.account_id == slot_ctx.account_id)
-                .cloned()
+                .clone()
                 .or_else(|| {
-                    if sticky_switched
-                        || !has_trailing_tool_results
-                        || !continuation_call_ids.is_empty()
-                    {
+                    // A streaming turn can publish its batch after ingress but before acquisition.
+                    if !continuation_call_ids.is_empty() {
+                        return gemini_cont_store.resolve_trailing_batch(
+                            continuation_call_ids,
+                            trailing_tool_result_count,
+                        );
+                    }
+                    if sticky_switched || !has_trailing_tool_results {
                         return None;
                     }
                     let scoped_conv_id = attempt_base_gemini_conv_id.as_deref()?;
                     gemini_cont_store
                         .resolve_by_conv_id(scoped_conv_id)
                         .filter(|b| {
-                            b.account_id == slot_ctx.account_id
-                                && continuation_binding_matches_inbound(
-                                    b,
-                                    continuation_call_ids,
-                                    trailing_tool_result_count,
-                                )
+                            continuation_binding_matches_inbound(
+                                b,
+                                continuation_call_ids,
+                                trailing_tool_result_count,
+                            )
                         })
                 })
+                .filter(|b| b.account_id == slot_ctx.account_id)
         } else {
             None
         };

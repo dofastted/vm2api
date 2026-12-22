@@ -2187,6 +2187,41 @@ pub(super) async fn gemini_lineage_isolates_concurrent_branches_and_preserves_mu
 }
 
 pub(super) async fn gemini_cold_start_400_self_heals_once_on_same_slot_without_reset_or_ban() {
+    #[derive(Default)]
+    struct SettleAtAdmission {
+        pending: Mutex<
+            Option<(
+                crate::unified::GeminiToolContinuationStore,
+                crate::unified::GeminiToolContinuationEntry,
+            )>,
+        >,
+    }
+
+    #[async_trait]
+    impl PreDispatchGate for SettleAtAdmission {
+        async fn evaluate(
+            &self,
+            _: &PreDispatchInput<'_>,
+        ) -> Result<PreDispatchDecision, RiskError> {
+            Ok(PreDispatchDecision::Allow)
+        }
+
+        fn evaluate_admission(&self, _: &PreDispatchInput<'_>) -> Option<PreDispatchDecision> {
+            // Admission runs after ingress looks up the IDs and before the attempt is built.
+            if let Some((store, batch)) = self.pending.lock().unwrap().take() {
+                store.record(
+                    &batch.account_id,
+                    &batch.conversation_id,
+                    batch.session_id.as_deref(),
+                    &batch.parent_request_id,
+                    &batch.pending_tool_calls,
+                    &[],
+                );
+            }
+            None
+        }
+    }
+
     #[derive(Debug, Clone)]
     struct SeenReq {
         conv_id: String,
@@ -2199,6 +2234,7 @@ pub(super) async fn gemini_cold_start_400_self_heals_once_on_same_slot_without_r
         PreCommitSseNoMatch,
         Ownership,
         ResumeAfterFailover,
+        LateBinding,
         DifferentAccount,
         DifferentSession,
     }
@@ -2209,6 +2245,7 @@ pub(super) async fn gemini_cold_start_400_self_heals_once_on_same_slot_without_r
         (false, MismatchMode::PreCommitSseNoMatch),
         (true, MismatchMode::PreCommitSseNoMatch),
         (false, MismatchMode::ResumeAfterFailover),
+        (false, MismatchMode::LateBinding),
         (false, MismatchMode::DifferentAccount),
         (false, MismatchMode::DifferentSession),
         (false, MismatchMode::Ownership),
@@ -2216,6 +2253,7 @@ pub(super) async fn gemini_cold_start_400_self_heals_once_on_same_slot_without_r
         let failover = matches!(
             mode,
             MismatchMode::ResumeAfterFailover
+                | MismatchMode::LateBinding
                 | MismatchMode::DifferentAccount
                 | MismatchMode::DifferentSession
         );
@@ -2295,7 +2333,7 @@ pub(super) async fn gemini_cold_start_400_self_heals_once_on_same_slot_without_r
                                         .header("content-type", "application/json")
                                         .body(http_body_util::Full::new(Bytes::from_static(ownership_error)))
                                         .unwrap()),
-                                    MismatchMode::ResumeAfterFailover | MismatchMode::DifferentAccount | MismatchMode::DifferentSession => unreachable!(),
+                                    MismatchMode::ResumeAfterFailover | MismatchMode::LateBinding | MismatchMode::DifferentAccount | MismatchMode::DifferentSession => unreachable!(),
                                     MismatchMode::Http400Batch => Ok::<_, Infallible>(
                                         Response::builder()
                                             .status(StatusCode::BAD_REQUEST)
@@ -2437,12 +2475,13 @@ pub(super) async fn gemini_cold_start_400_self_heals_once_on_same_slot_without_r
             );
         }
         let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        let gate = Arc::new(SettleAtAdmission::default());
         let runner = FailoverRunner::with_config(
             Arc::clone(&engine),
             Arc::new(MockAuthStore::default()),
             Arc::clone(&fleet_arc),
             Arc::new(MockLogSink::default()) as Arc<dyn LogSink>,
-            Arc::new(NoopPreDispatchGate),
+            gate.clone(),
             Arc::new(CragUdsClient::new(
                 PathBuf::from("/virtual"),
                 Arc::clone(&fleet_arc),
@@ -2505,11 +2544,25 @@ pub(super) async fn gemini_cold_start_400_self_heals_once_on_same_slot_without_r
             };
             assert_eq!(first.status, StatusCode::OK);
             assert_eq!(seen.lock().unwrap().len(), 2);
-            // Force a node switch independently of whether the account and session match.
-            bootstrap.config_snapshot.nodes[0].temp_unschedulable_until_ms =
-                Some(scheduler_core::now_ms() + 60_000);
-            bootstrap.config_snapshot.nodes[2].enabled = true;
-            engine.bootstrap(bootstrap);
+            if matches!(mode, MismatchMode::LateBinding) {
+                let store = runner.gemini_tool_continuations().scoped(
+                    Some("user:user_cold_v2"),
+                    "__virtual_gemini__",
+                    "ak_cold_v2",
+                    "sess-cold-v2",
+                );
+                let ids = ["call_cold_1".to_owned()];
+                let batch = store.resolve_by_call_ids(&ids).unwrap();
+                store.clear(&[&batch.conversation_id], &ids);
+                assert!(store.resolve_by_call_ids(&ids).is_none());
+                *gate.pending.lock().unwrap() = Some((store, batch));
+            } else {
+                // Force a node switch independently of whether the account and session match.
+                bootstrap.config_snapshot.nodes[0].temp_unschedulable_until_ms =
+                    Some(scheduler_core::now_ms() + 60_000);
+                bootstrap.config_snapshot.nodes[2].enabled = true;
+                engine.bootstrap(bootstrap);
+            }
         }
         let mut request = make_req("req-cold-1", t1_messages);
         if matches!(mode, MismatchMode::DifferentSession) {
@@ -2518,6 +2571,7 @@ pub(super) async fn gemini_cold_start_400_self_heals_once_on_same_slot_without_r
                 .insert("x-session-id", HeaderValue::from_static("other-session"));
         }
         let out = runner.execute_unified(request).await.unwrap();
+        assert!(gate.pending.lock().unwrap().is_none());
         if failover || matches!(mode, MismatchMode::Ownership) {
             let UnifiedExecutionOutcome::Immediate(resp) = out else {
                 panic!()

@@ -1359,13 +1359,8 @@ impl FailoverRunner {
         } else {
             Arc::clone(self.gemini_tool_continuations())
         };
-        let direct_continuation_binding = if !continuation_call_ids.is_empty()
-            && continuation_call_ids.len() == trailing_tool_result_count
-        {
-            gemini_cont_store.resolve_by_call_ids(&continuation_call_ids)
-        } else {
-            None
-        };
+        let direct_continuation_binding = gemini_cont_store
+            .resolve_trailing_batch(&continuation_call_ids, trailing_tool_result_count);
         if let Some(ref binding) = direct_continuation_binding {
             if let Some(ref sid) = binding.session_id {
                 if !sid.is_empty() {

@@ -1138,6 +1138,17 @@ impl GeminiToolContinuationStore {
         format!("{}:{}", self.scope, id.trim())
     }
 
+    pub(super) fn resolve_trailing_batch(
+        &self,
+        call_ids: &[String],
+        result_count: usize,
+    ) -> Option<GeminiToolContinuationEntry> {
+        if call_ids.is_empty() || call_ids.len() != result_count {
+            return None;
+        }
+        self.resolve_by_call_ids(call_ids)
+    }
+
     pub fn resolve_by_call_ids(&self, call_ids: &[String]) -> Option<GeminiToolContinuationEntry> {
         let guard = self.inner.lock().ok()?;
         let now = Instant::now();
