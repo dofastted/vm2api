@@ -10,11 +10,11 @@ import { claudeTier, slotNodeLabel } from '@/lib/vm-status'
 import { PanelCapabilitiesContext } from '@/features/auth/capabilities'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import { geminiSlot } from './gemini-slot'
-import { VmAccountIdentity } from './vm-account-identity'
-import { VmHeatmapMatrix } from './vm-heatmap-matrix'
+import { VmBriefList } from './vm-brief-list'
+import { groupSlots } from './vm-brief-model'
+import { VmDrawerBody, VmDrawerHead } from './vm-drawer'
 import { VmTable } from './vm-list-table'
-import { VmRack } from './vm-rack'
-import { VmRowDetail } from './vm-row-detail'
+import { useTableColumns } from './vm-table-columns'
 
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children?: ReactNode }) => <a>{children}</a>,
@@ -50,27 +50,35 @@ function render(caps: PanelCapabilities, node: ReactElement) {
   )
 }
 
-/** 「次要信息常显」开着时账号列（含节点）单独成列。 */
-function withPinnedSecondary<T>(run: () => T): T {
-  const store = new Map([['kin.vm.list-pin-sec', '1']])
-  const prev = globalThis.localStorage
-  Object.defineProperty(globalThis, 'localStorage', {
-    configurable: true,
-    value: {
-      getItem: (k: string) => store.get(k) ?? null,
-      setItem: (k: string, v: string) => void store.set(k, v),
-      removeItem: (k: string) => void store.delete(k),
-    },
-  })
-  try {
-    return run()
-  } finally {
-    Object.defineProperty(globalThis, 'localStorage', {
-      configurable: true,
-      value: prev,
-    })
-  }
+/** 新界面的三处：详细表（可选列全开）、简明列表、抽屉。 */
+function Table({ vms, scope = 'all' }: { vms: Vm[]; scope?: string }) {
+  const columns = useTableColumns(scope)
+  return (
+    <VmTable
+      vms={vms}
+      scope={scope}
+      columns={{ ...columns, hidden: [] }}
+      sort={[]}
+      onSortChange={() => {}}
+      onPageChange={() => {}}
+      onOpen={() => {}}
+    />
+  )
 }
+const Brief = ({ vms }: { vms: Vm[] }) => (
+  <VmBriefList
+    groups={groupSlots(vms, false)}
+    showSlotCode
+    openId={null}
+    onOpen={() => {}}
+  />
+)
+const Drawer = ({ vm }: { vm: Vm }) => (
+  <>
+    <VmDrawerHead vm={vm} now={0} onOpen={() => {}} />
+    <VmDrawerBody vm={vm} now={0} />
+  </>
+)
 
 const nodeVm: Vm = {
   id: 'vm-01',
@@ -87,15 +95,12 @@ describe('P2-2 revealNode=false never renders node names or ids', () => {
     expect(slotNodeLabel({ node_id: NODE_ID }, true)).toBe(NODE_ID)
   })
 
-  const LAYOUTS: [string, () => ReactElement, boolean][] = [
-    ['list (hover summary)', () => <VmTable vms={[nodeVm]} />, false],
-    ['list (pinned account column)', () => <VmTable vms={[nodeVm]} />, true],
-    ['identity', () => <VmAccountIdentity vm={nodeVm} now={0} />, false],
-    ['rack', () => <VmRack vms={[nodeVm]} filter='all' size='l' />, false],
-  ]
-  it.each(LAYOUTS)('%s', (_name, layout, pinned) => {
-    const run = () => [render(HIDDEN, layout()), render(ADMIN, layout())]
-    const [hidden, admin] = pinned ? withPinnedSecondary(run) : run()
+  it.each([
+    ['table (instance column)', () => <Table vms={[nodeVm]} />],
+    ['drawer', () => <Drawer vm={nodeVm} />],
+  ] as const)('%s', (_name, layout) => {
+    const hidden = render(HIDDEN, layout())
+    const admin = render(ADMIN, layout())
     expect(hidden).not.toContain(NODE_NAME)
     expect(hidden).not.toContain(NODE_ID)
     // 同一份数据在允许看节点时确实会显示，断言不是空过。
@@ -156,16 +161,18 @@ describe('P2-3 plan_hidden cannot be bypassed by raw plan fields', () => {
     )
   })
 
+  it('the brief list never carries node names, whatever the capability', () => {
+    for (const caps of [HIDDEN, ADMIN]) {
+      const list = render(caps, <Brief vms={[nodeVm]} />)
+      expect(list).not.toContain(NODE_NAME)
+      expect(list).not.toContain(NODE_ID)
+    }
+  })
+
   it.each([
-    ['list', (vm: Vm) => <VmTable colScope='gemini' vms={[vm]} />],
-    ['matrix', (vm: Vm) => <VmHeatmapMatrix vms={[vm]} />],
-    ['identity', (vm: Vm) => <VmAccountIdentity vm={vm} now={0} />],
-    [
-      'row detail',
-      (vm: Vm) => (
-        <VmRowDetail id='d' vm={vm} now={0} onOpenDetail={() => {}} />
-      ),
-    ],
+    ['table', (vm: Vm) => <Table scope='gemini' vms={[vm]} />],
+    ['brief list', (vm: Vm) => <Brief vms={[vm]} />],
+    ['drawer', (vm: Vm) => <Drawer vm={vm} />],
   ] as const)('%s never shows the raw plan when hidden', (_name, layout) => {
     expect(render(HIDDEN, layout(geminiVm(true)))).not.toContain('Ultra')
     expect(render(ADMIN, layout(geminiVm(false)))).toContain('Ultra')

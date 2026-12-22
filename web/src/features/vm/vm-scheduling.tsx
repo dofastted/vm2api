@@ -182,6 +182,7 @@ export function VmSchedulingBlock({
   const qc = useQueryClient()
 
   const warmupMutation = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (kind: 'start' | 'graduate') =>
       kind === 'start' ? startVmWarmup(vm.id) : graduateVmWarmup(vm.id),
     onSuccess: async (_data, kind) => {

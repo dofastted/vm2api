@@ -18,7 +18,7 @@ function platformKey(): string {
   return name ? `kin.vm.list-platform:${name}` : 'kin.vm.list-platform'
 }
 
-/** 记下列表页当前打开的平台弹窗，槽位详情的「列表」据此回到同一个弹窗。 */
+/** 记下列表页当前选中的平台，槽位详情的「列表」据此回到同一个平台。 */
 export function rememberListPlatform(platform: VmPlatform | undefined) {
   try {
     window.sessionStorage.setItem(platformKey(), platform ?? '')
