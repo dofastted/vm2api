@@ -1381,6 +1381,11 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
             creator_columns: true,
         })),
         cluster_cache: Default::default(),
+        machines: Some(vm2_cluster::machines::Machines::new(
+            i.slots.engine.connector().clone(),
+            i.slots.cluster.clone(),
+            vm2_panel::config::resolve_public_host(&panel_env(i.env)),
+        )),
     });
 
     // P10 full assembly.

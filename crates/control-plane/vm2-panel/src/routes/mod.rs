@@ -15,6 +15,7 @@ pub mod crag;
 pub mod gemini;
 pub mod keys;
 pub mod logs;
+pub mod machines;
 pub mod misc;
 pub mod notify;
 pub mod plugins;
@@ -39,6 +40,7 @@ pub const GROUPS: &[(&str, &[RouteSpec])] = &[
     ("crag", crag::ROUTES),
     ("gemini", gemini::ROUTES),
     ("cluster", cluster::ROUTES),
+    ("machines", machines::ROUTES),
     ("misc", misc::ROUTES),
     ("risk", risk::ROUTES),
     ("proxies", proxies::ROUTES),

@@ -37,6 +37,7 @@ pub const PANEL_VIEWS: &[&str] = &[
     "wrap",
     "billing",
     "crag-subscription",
+    "machines",
 ];
 
 /// Retired views (empty: `api` and `anthropic` are active in [`PANEL_VIEWS`]).
@@ -599,6 +600,19 @@ mod tests {
         assert!(allowed("GET", "/api/panel/vms/create-options", "user"));
         assert!(allowed("POST", "/api/panel/vms/create", "user"));
         assert!(!allowed("GET", "/api/panel/vms/create-options", "super"));
+    }
+
+    #[test]
+    fn machines_are_admin_only() {
+        for r in crate::routes::machines::ROUTES {
+            let (m, p) = (r.method.as_str(), r.path.replace(':', "x"));
+            assert!(allowed(m, &p, "admin"), "admin {m} {p}");
+            assert!(!allowed(m, &p, "user"), "user {m} {p}");
+            assert!(!allowed(m, &p, "super"), "super {m} {p}");
+        }
+        assert!(can_view_page(PanelRole::Admin, "machines"));
+        assert!(!can_view_page(PanelRole::User, "machines"));
+        assert!(!can_view_page(PanelRole::Super, "machines"));
     }
 
     #[test]
