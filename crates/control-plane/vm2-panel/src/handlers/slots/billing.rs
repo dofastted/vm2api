@@ -529,6 +529,9 @@ mod tests {
             "id": id, "platform": "openai", "codex": {"has_access": true, "chatgpt_account_id": "shared-business"}
         })).collect();
         let inputs = ListInputs {
+            account_snapshot: Some(json!({"accounts": [
+                {"account_id": "vm-28", "vm_id": "vm-28", "last_probe": {"ok": true}}
+            ]})),
             billing: Some(billing.clone()),
             ..Default::default()
         };
