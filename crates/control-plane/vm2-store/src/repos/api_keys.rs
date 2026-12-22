@@ -702,6 +702,41 @@ impl UsageDelta {
     }
 }
 
+/// Hook order: sorted pool_ref advisory locks, pool rows, key row (or INSERT), then
+/// extension locks. Returning an error from `in_tx` rolls back both writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyMutation {
+    Create,
+    Update,
+    Delete,
+}
+
+pub type KeyHookFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
+
+pub trait KeyWriteHook: Send + Sync {
+    /// The key row is locked. On create it has just been inserted so foreign keys are valid.
+    fn before_in_tx<'a>(
+        &'a self,
+        _tx: &'a tokio_postgres::Transaction<'_>,
+        _op: KeyMutation,
+        _key: &'a ApiKeyRecord,
+    ) -> KeyHookFuture<'a> {
+        Box::pin(async { Ok(()) })
+    }
+    /// Write metadata after bindings are installed, or archive it before the key is deleted.
+    fn in_tx<'a>(
+        &'a self,
+        _tx: &'a tokio_postgres::Transaction<'_>,
+        _op: KeyMutation,
+        _key: &'a ApiKeyRecord,
+    ) -> KeyHookFuture<'a> {
+        Box::pin(async { Ok(()) })
+    }
+    /// Invalidate extension views only once the database commit succeeded.
+    fn after_commit(&self, _id: &str, _op: KeyMutation) {}
+}
+
 pub struct ApiKeysRepo {
     store: Store,
 }
@@ -748,16 +783,35 @@ impl ApiKeysRepo {
     }
 
     pub async fn disable_image_key(&self, id: &str) -> Result<Option<ApiKeyRecord>> {
-        let c = self.store.db().write().await?;
-        let row = c
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
+        if let Some(hook) = &self.store.key_hook {
+            let Some(row) = tx.query_opt(
+                "SELECT * FROM api_keys WHERE id=$1 AND key_mode='image_only' AND deleted_at IS NULL FOR UPDATE",
+                &[&id],
+            ).await? else {
+                return Ok(None);
+            };
+            hook.before_in_tx(&tx, KeyMutation::Update, &ApiKeyRecord::from_row(&row)?)
+                .await?;
+        }
+        let row = tx
             .query_opt(
                 "UPDATE api_keys SET status='disabled', updated_at=$2
             WHERE id=$1 AND key_mode='image_only' AND deleted_at IS NULL RETURNING *",
                 &[&id, &self.store.now_iso()],
             )
             .await?;
+        let record = row.as_ref().map(ApiKeyRecord::from_row).transpose()?;
+        if let (Some(hook), Some(saved)) = (&self.store.key_hook, &record) {
+            hook.in_tx(&tx, KeyMutation::Update, saved).await?;
+        }
+        tx.commit().await?;
+        if let (Some(hook), Some(_)) = (&self.store.key_hook, &record) {
+            hook.after_commit(id, KeyMutation::Update);
+        }
         self.structural_change();
-        row.as_ref().map(ApiKeyRecord::from_row).transpose()
+        Ok(record)
     }
 
     pub async fn get_by_id(&self, id: &str) -> Result<Option<ApiKeyRecord>> {
@@ -862,10 +916,10 @@ impl ApiKeysRepo {
         let tx = c.transaction().await?;
         // Use the same pool -> key lock order as force_remove and single-pool edits.
         let pool_ref = advisory_pool_ref(rec);
-        if let Some(pool) = &pool_ref {
-            self.acquire_pool_ref_advisory_locks_in_tx(&tx, std::slice::from_ref(pool))
-                .await?;
-        }
+        let mut refs_to_lock = bindings.unwrap_or_default().to_vec();
+        refs_to_lock.extend(pool_ref.iter().cloned());
+        self.acquire_pool_ref_advisory_locks_in_tx(&tx, &refs_to_lock)
+            .await?;
         if let Some(ids) = bindings
             && !ids.is_empty()
         {
@@ -933,8 +987,22 @@ impl ApiKeysRepo {
                 });
             }
         }
+        if update && let Some(hook) = &self.store.key_hook {
+            if expected.is_none()
+                && tx
+                    .query_opt("SELECT id FROM api_keys WHERE id=$1 FOR UPDATE", &[&rec.id])
+                    .await?
+                    .is_none()
+            {
+                return Ok(None);
+            }
+            hook.before_in_tx(&tx, KeyMutation::Update, rec).await?;
+        }
         let row = tx.query_opt(sql, &refs).await?;
         let mut result = row.as_ref().map(ApiKeyRecord::from_row).transpose()?;
+        if !update && let (Some(hook), Some(saved)) = (&self.store.key_hook, &result) {
+            hook.before_in_tx(&tx, KeyMutation::Create, saved).await?;
+        }
         if let Some(ids) = bindings
             && result.is_some()
         {
@@ -959,7 +1027,18 @@ impl ApiKeysRepo {
         if let (Some(guard), Some(key)) = (&self.store.key_scope_guard, &result) {
             check_scope(&tx, guard, KeyScopePhase::Final, key).await?;
         }
+        let op = if update {
+            KeyMutation::Update
+        } else {
+            KeyMutation::Create
+        };
+        if let (Some(hook), Some(saved)) = (&self.store.key_hook, &result) {
+            hook.in_tx(&tx, op, saved).await?;
+        }
         tx.commit().await?;
+        if let (Some(hook), Some(saved)) = (&self.store.key_hook, &result) {
+            hook.after_commit(&saved.id, op);
+        }
         if bindings.is_some() {
             self.store
                 .cache()
@@ -1001,10 +1080,14 @@ impl ApiKeysRepo {
         }
         let mut c = self.store.db().write().await?;
         let tx = c.transaction().await?;
+        self.acquire_pool_ref_advisory_locks_in_tx(&tx, pools)
+            .await?;
         let create = matches!(
             write,
             ImageWrite::Create | ImageWrite::Panel { expected: None, .. }
         );
+        let locked =
+            super::scheduler_pools::SchedulerPoolsRepo::lock_image_pools(&tx, pools).await?;
         if !create {
             let row = tx.query_opt("SELECT * FROM api_keys WHERE id=$1 AND key_mode='image_only' AND deleted_at IS NULL FOR UPDATE", &[&rec.id]).await?.ok_or_else(invalid)?;
             let old = ApiKeyRecord::from_row(&row)?;
@@ -1042,9 +1125,10 @@ impl ApiKeysRepo {
                 return Err(StoreError::rejected("image_owner_forbidden", "租户已失效"));
             }
         }
-        let locked =
-            super::scheduler_pools::SchedulerPoolsRepo::lock_image_pools(&tx, pools).await?;
         validate(rec, &locked)?;
+        if !create && let Some(hook) = &self.store.key_hook {
+            hook.before_in_tx(&tx, KeyMutation::Update, rec).await?;
+        }
         let now = self.store.now_iso();
         let row = if create {
             let mut columns = WRITE_COLUMNS.to_vec();
@@ -1090,6 +1174,9 @@ impl ApiKeysRepo {
             tx.query_one("UPDATE api_keys SET default_pool_id=$1, vm_pool_id=NULL, allowed_models=$2, updated_at=$3, pool_binding_mode=$5 WHERE id=$4 RETURNING *", &[&rec.default_pool_id, &rec.allowed_models, &now, &rec.id, &rec.pool_binding_mode]).await?
         };
         let result = ApiKeyRecord::from_row(&row)?;
+        if create && let Some(hook) = &self.store.key_hook {
+            hook.before_in_tx(&tx, KeyMutation::Create, &result).await?;
+        }
         super::scheduler_pools::replace_bindings(
             &tx,
             &rec.id,
@@ -1101,7 +1188,18 @@ impl ApiKeysRepo {
         if let Some(guard) = &self.store.key_scope_guard {
             check_scope(&tx, guard, KeyScopePhase::Final, &result).await?;
         }
+        let op = if create {
+            KeyMutation::Create
+        } else {
+            KeyMutation::Update
+        };
+        if let Some(hook) = &self.store.key_hook {
+            hook.in_tx(&tx, op, &result).await?;
+        }
         tx.commit().await?;
+        if let Some(hook) = &self.store.key_hook {
+            hook.after_commit(&result.id, op);
+        }
         self.store
             .cache()
             .on_tables_mutated(&["api_keys", "api_key_pool_bindings"]);
@@ -1244,6 +1342,9 @@ impl ApiKeysRepo {
                 "密钥已更新，请重新加载",
             ));
         }
+        if let Some(hook) = &self.store.key_hook {
+            hook.before_in_tx(&tx, KeyMutation::Update, rec).await?;
+        }
         let result = tx
             .query_one(
                 "UPDATE api_keys SET status=$2, quota_requests=$3, quota=$4, rate_limit_5h=$5,
@@ -1265,7 +1366,13 @@ impl ApiKeysRepo {
             )
             .await?;
         let record = ApiKeyRecord::from_row(&result)?;
+        if let Some(hook) = &self.store.key_hook {
+            hook.in_tx(&tx, KeyMutation::Update, &record).await?;
+        }
         tx.commit().await?;
+        if let Some(hook) = &self.store.key_hook {
+            hook.after_commit(&rec.id, KeyMutation::Update);
+        }
         self.structural_change();
         Ok(Some(record))
     }
@@ -1295,17 +1402,17 @@ impl ApiKeysRepo {
     pub async fn remove_with_version(&self, id: &str, version: Option<&str>) -> Result<bool> {
         let mut c = self.store.db().write().await?;
         let tx = c.transaction().await?;
-        if let Some(row) = tx
-            .query_opt(
-                "SELECT * FROM api_keys WHERE id=$1 AND key_mode='image_only' FOR UPDATE",
-                &[&id],
-            )
+        let Some(row) = tx
+            .query_opt("SELECT * FROM api_keys WHERE id=$1 FOR UPDATE", &[&id])
             .await?
-        {
+        else {
+            return Ok(false);
+        };
+        let record = ApiKeyRecord::from_row(&row)?;
+        if record.key_mode == "image_only" {
             if let Some(expected) = version {
-                let key = ApiKeyRecord::from_row(&row)?;
                 let ids: Vec<String> = tx.query_one("SELECT ARRAY(SELECT pool_id FROM api_key_pool_bindings WHERE api_key_id=$1 ORDER BY pool_id)", &[&id]).await?.get(0);
-                if key.image_config_version(&ids) != expected {
+                if record.image_config_version(&ids) != expected {
                     return Err(image_conflict());
                 }
             }
@@ -1313,12 +1420,19 @@ impl ApiKeysRepo {
         } else if version.is_some() {
             return Err(image_conflict());
         }
+        if let Some(hook) = &self.store.key_hook {
+            hook.before_in_tx(&tx, KeyMutation::Delete, &record).await?;
+            hook.in_tx(&tx, KeyMutation::Delete, &record).await?;
+        }
         let n = tx
             .execute("DELETE FROM api_keys WHERE id = $1", &[&id])
             .await?;
         tx.commit().await?;
         drop(c);
         if n > 0 {
+            if let Some(hook) = &self.store.key_hook {
+                hook.after_commit(id, KeyMutation::Delete);
+            }
             self.structural_change();
         }
         Ok(n > 0)

@@ -549,6 +549,6 @@ fn single(k: &str, v: Value) -> Map<String, Value> {
     m
 }
 
-fn prefs_err(e: crate::prefs::PrefsError) -> PanelError {
+pub(super) fn prefs_err(e: crate::prefs::PrefsError) -> PanelError {
     crate::gemini_host::GeminiError::with_message(e.code, 400, &e.message).into()
 }

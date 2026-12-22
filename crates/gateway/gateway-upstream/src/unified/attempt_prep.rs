@@ -1163,6 +1163,13 @@ impl FailoverRunner {
                     .min(u64::MAX as u128) as u64,
             ),
         };
+        let overlay = self
+            .fleet_store()
+            .scope_overlay()
+            .and_then(|ext| ext.resolve(&acq.ctx.api_key, &self.engine().config_snapshot().raw));
+        if let Some(overlay) = overlay {
+            overlay.narrow(&mut req.api_key_scope);
+        }
         if acq.ctx.api_key.has_resource_scope() {
             let snapshot = self.engine().config_snapshot();
             // A trusted account pool cannot move an existing file or Response to another slot.

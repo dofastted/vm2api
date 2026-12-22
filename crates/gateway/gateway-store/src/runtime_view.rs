@@ -130,6 +130,7 @@ struct RuntimeViewInner {
 ///
 /// Guarantees ZERO per-request synchronous disk I/O on hot paths.
 pub struct RuntimeViewStore {
+    pub overlay: std::sync::OnceLock<Arc<dyn crate::KeyScopeOverlay>>,
     inner: Arc<RuntimeViewInner>,
     db: Option<StoreDatabase>,
 }
@@ -168,6 +169,7 @@ impl RuntimeViewStore {
         });
 
         let store = Arc::new(Self {
+            overlay: std::sync::OnceLock::new(),
             inner: Arc::clone(&inner),
             db,
         });
@@ -517,6 +519,9 @@ impl RuntimeViewStore {
 }
 
 impl FleetSnapshotStore for RuntimeViewStore {
+    fn scope_overlay(&self) -> Option<&dyn crate::KeyScopeOverlay> {
+        self.overlay.get().map(Arc::as_ref)
+    }
     fn routing(&self) -> Arc<RoutingSnapshot> {
         self.inner.routing.load_full()
     }

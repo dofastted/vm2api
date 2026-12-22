@@ -1619,6 +1619,7 @@ fn panel_deps(
 
 /// Inputs of [`build`].
 pub struct GeminiInputs<'a> {
+    pub supplier_tags: Option<Arc<dyn vm2_gemini_admin::collab::SupplierTags>>,
     pub env: &'a vm2_core::EnvMap,
     pub project_root: PathBuf,
     pub data_dir: PathBuf,
@@ -1713,9 +1714,14 @@ pub async fn build(i: GeminiInputs<'_>) -> GeminiPlane {
     deps.computers = identity;
 
     deps.routing = Arc::clone(&i.routing);
-    deps.supplier_tags = Some(Arc::new(vm2_hostports::stores::GeminiSupplierTags(
-        Arc::clone(&i.host.tags),
-    )));
+    deps.supplier_tags = i.supplier_tags.or_else(|| {
+        Some(Arc::new(
+            vm2_hostports::stores::GeminiSupplierTags::with_afo(
+                Arc::clone(&i.host.tags),
+                Arc::clone(&i.host.afo),
+            ),
+        ))
+    });
     let proxy_view = Arc::new(ServiceProxyView::new(Arc::clone(&i.slots.proxies)));
     deps.proxy_pool = Some(Arc::clone(&proxy_view) as Arc<dyn ProxyPoolView>);
 
@@ -2124,6 +2130,7 @@ mod tests {
 
     fn admin_auth() -> AuthContext {
         AuthContext {
+            scope: None,
             kind: AuthKind::Master,
             user: Some("master".into()),
             role: Some("admin".into()),

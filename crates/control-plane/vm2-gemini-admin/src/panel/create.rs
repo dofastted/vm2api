@@ -260,11 +260,18 @@ impl GeminiPanel {
         for (pid, n) in self.pending_seats.lock().iter() {
             add(&mut counts, pid, *n);
         }
-        let picked = self
-            .deps
-            .proxy_pool
-            .as_deref()
-            .and_then(|p| pick_auto_proxy(p, owner, true, &counts, &ips))?;
+        let picked = self.deps.proxy_pool.as_deref().and_then(|p| {
+            pick_auto_proxy(
+                p,
+                owner,
+                self.deps
+                    .supplier_tags
+                    .as_ref()
+                    .is_none_or(|s| s.allow_platform_proxy_fallback()),
+                &counts,
+                &ips,
+            )
+        })?;
         self.auto_reservations.lock().0.push(picked.clone());
         let mut reserved_ip = None;
         if let Some(pool) = self.deps.proxy_pool.as_deref() {
@@ -590,6 +597,18 @@ impl GeminiPanel {
                 .apply_from_body(&created_id, body, owner.as_deref(), "manual")
                 .ok()
                 .flatten();
+            if body.get("schedule_level").is_none()
+                && let Some(level) = saved_supplier
+                    .as_ref()
+                    .and_then(|tag| s.default_schedule_level_for(tag))
+            {
+                let mut patch = Map::new();
+                patch.insert("schedule_level".into(), Value::from(level));
+                self.deps
+                    .prefs
+                    .patch(&created_id, &patch)
+                    .map_err(super::patch::prefs_err)?;
+            }
         }
         if method == "oauth"
             && let Some(sub) = self.deps.subscription.as_ref()

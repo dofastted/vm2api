@@ -80,6 +80,7 @@ pub(crate) struct StoreInner {
 /// Cheap-to-clone handle shared by every repository.
 #[derive(Clone)]
 pub struct Store {
+    pub(crate) key_hook: Option<Arc<dyn repos::api_keys::KeyWriteHook>>,
     pub(crate) inner: Arc<StoreInner>,
     key_scope_guard: Option<repos::api_keys::KeyScopeGuard>,
 }
@@ -88,8 +89,8 @@ impl Store {
     /// Restrict just this request's writes, never other handles sharing the same pool.
     pub fn with_key_scope_guard(&self, guard: repos::api_keys::KeyScopeGuard) -> Self {
         Self {
-            inner: self.inner.clone(),
             key_scope_guard: Some(guard),
+            ..self.clone()
         }
     }
 
@@ -120,6 +121,7 @@ impl Store {
         }
         Store {
             key_scope_guard: None,
+            key_hook: None,
             inner: Arc::new(StoreInner {
                 db,
                 clock,
@@ -183,6 +185,14 @@ impl Store {
     pub fn groups(&self) -> repos::groups::GroupsRepo {
         repos::groups::GroupsRepo::new(self.clone())
     }
+    /// Clone a request-local handle. The shared store and other requests retain their own policy.
+    pub fn with_key_hook(&self, hook: Arc<dyn repos::api_keys::KeyWriteHook>) -> Self {
+        Self {
+            key_hook: Some(hook),
+            ..self.clone()
+        }
+    }
+
     pub fn api_keys(&self) -> repos::api_keys::ApiKeysRepo {
         repos::api_keys::ApiKeysRepo::new(self.clone())
     }

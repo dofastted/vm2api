@@ -107,6 +107,18 @@ pub trait OwnersStore: Send + Sync {
 /// `supplierTagStore.get('gemini', id)` / `set` / `remove` / `applyFromBody`
 /// (implemented by [`crate::supplier::SupplierTagStore`]).
 pub trait SupplierTags: Send + Sync {
+    fn external_mode(&self) -> bool {
+        false
+    }
+    fn allow_platform_proxy_fallback(&self) -> bool {
+        true
+    }
+    fn allow_external_owner_ids(&self) -> bool {
+        false
+    }
+    fn default_schedule_level_for(&self, _tag: &Value) -> Option<i64> {
+        None
+    }
     fn get(&self, env_id: &str) -> Option<Value>;
     /// `supplierTagStore.mapFor('gemini')`: every tag from one read of the store.
     fn map(&self) -> HashMap<String, Value>;
@@ -420,4 +432,42 @@ pub trait IdentityPort: Send + Sync {
 #[async_trait]
 pub trait GeoDetect: Send + Sync {
     async fn detect_geo(&self, proxy_id: &str) -> Option<Value>;
+}
+
+#[cfg(test)]
+mod extension_tests {
+    use super::*;
+
+    struct Tagged;
+    impl SupplierTags for Tagged {
+        fn default_schedule_level_for(&self, tag: &Value) -> Option<i64> {
+            tag["level"].as_i64()
+        }
+        fn get(&self, _: &str) -> Option<Value> {
+            None
+        }
+        fn map(&self) -> HashMap<String, Value> {
+            HashMap::new()
+        }
+        fn set(&self, _: &str, _: Option<&Value>) -> Option<Value> {
+            None
+        }
+        fn apply_from_body(
+            &self,
+            _: &str,
+            _: &Value,
+            _: Option<&str>,
+            _: &str,
+        ) -> Result<Option<Value>, crate::supplier::TagError> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn schedule_policy_is_opt_in() {
+        let base = crate::supplier::SupplierTagStore::new(None, Arc::new(|| 1));
+        let tag = serde_json::json!({"level": 3});
+        assert_eq!(base.default_schedule_level_for(&tag), None);
+        assert_eq!(Tagged.default_schedule_level_for(&tag), Some(3));
+    }
 }

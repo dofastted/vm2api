@@ -686,6 +686,7 @@ pub async fn handle_user_usage(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    let overlay = dp.fleet_store.key_scope(&api_key, &snap.raw);
     let run_explain = |family: ModelFamily, default_pool: &'static str, protocol: &'static str| {
         let origin_pool_id = resolve_usage_explain_pool_id(
             &api_key,
@@ -716,7 +717,7 @@ pub async fn handle_user_usage(
         } else {
             Vec::new()
         };
-        let scope = ApiKeyScope {
+        let mut scope = ApiKeyScope {
             resource_routes: Vec::new(),
             image_model_ids: None,
             api_key_id: api_key.id.clone(),
@@ -728,6 +729,9 @@ pub async fn handle_user_usage(
             strict_tenant_only: owner_strict,
             allowed_node_keys,
         };
+        if let Some(overlay) = &overlay {
+            overlay.narrow(&mut scope);
+        }
         let (origin_pool_id, scope) = if api_key.has_resource_scope() {
             let routes =
                 api_key.resource_routes(&snap.raw, requested_pool_hdr, Some(family), false);

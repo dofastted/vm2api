@@ -2376,6 +2376,34 @@ pub(crate) mod codex_lifecycle_tests {
     }
 
     #[tokio::test]
+    async fn lifecycle_policy_runs_inside_slot_queue() {
+        use crate::lifecycle::{LifecyclePolicy, SlotCmd};
+        struct Deny;
+        impl LifecyclePolicy for Deny {
+            fn check(&self, _: &JsObject, _: &SlotCmd) -> Result<(), StepError> {
+                Err(StepError::new(409, "locked", "locked"))
+            }
+        }
+        let root =
+            std::env::temp_dir().join(format!("vm2-slot-hook-{}", super::super::power::uuid_v4()));
+        std::fs::create_dir_all(root.join("vms")).unwrap();
+        let (lc, _, _) = make_lifecycle(&root);
+        lc.write(
+            "vm-a-01",
+            &JsObject::new()
+                .with("id", "vm-a-01")
+                .with("status", "stopped"),
+        )
+        .await
+        .unwrap();
+        assert!(lc.policy.get().is_none());
+        assert!(lc.policy.set(Arc::new(Deny)).is_ok());
+        let err = lc.execute("vm-a-01", SlotCmd::Reload).await.unwrap_err();
+        assert_eq!(err.code, "locked");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn codex_host_slot_full_lifecycle_and_validation() {
         let tmp = std::env::temp_dir().join(format!(
             "vm2-slot-codex-lc-{}",

@@ -173,6 +173,7 @@ pub struct Deps {
 
 /// The lifecycle orchestrator of one control plane.
 pub struct SlotLifecycle {
+    pub policy: std::sync::OnceLock<Arc<dyn LifecyclePolicy>>,
     pub deps: Arc<Deps>,
     pub exec: SlotExecutor,
     recovering: Mutex<BTreeSet<String>>,
@@ -185,9 +186,20 @@ pub struct SlotLifecycle {
     reset_failures: Mutex<std::collections::BTreeMap<String, String>>,
 }
 
+/// Additional lifecycle state is evaluated on the slot queue against the current record.
+pub trait LifecyclePolicy: Send + Sync {
+    fn check(&self, _record: &JsObject, _command: &SlotCmd) -> Result<(), StepError> {
+        Ok(())
+    }
+    fn state(&self, _record: &JsObject) -> Option<JsObject> {
+        None
+    }
+}
+
 impl SlotLifecycle {
     pub fn new(deps: Deps) -> Arc<Self> {
         Arc::new(Self {
+            policy: std::sync::OnceLock::new(),
             deps: Arc::new(deps),
             exec: SlotExecutor::new(),
             recovering: Mutex::new(BTreeSet::new()),
@@ -270,6 +282,9 @@ impl SlotLifecycle {
                     "migration_busy",
                     "slot migration in progress",
                 ));
+            }
+            if let Some(policy) = self.policy.get() {
+                policy.check(&vm, &cmd)?;
             }
         }
         match cmd {

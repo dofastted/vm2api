@@ -20,6 +20,7 @@ pub mod backup;
 pub mod billing_stats;
 pub mod body;
 pub mod config;
+pub mod ext;
 pub mod handlers;
 pub mod jscompat_local;
 pub mod lifecycle;

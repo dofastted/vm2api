@@ -1109,19 +1109,31 @@ pub async fn handle_models_route(
             }
         };
 
-    let routes = api_key.resource_routes(
+    let overlay = dp.fleet_store.key_scope(&api_key, &snap.raw);
+    let mut routes = api_key.resource_routes(
         &snap.raw,
         headers.get("x-vm2api-pool").and_then(|v| v.to_str().ok()),
         None,
         is_gemini_sessions,
     );
+    if let Some(overlay) = &overlay {
+        overlay.restrict_routes(&mut routes);
+    }
     let has_kind = |kind| {
         routes
             .iter()
             .flat_map(|r| &r.node_keys)
             .any(|k| snap.get_node(k).is_some_and(|node| node.node_type == kind))
     };
-    if api_key.has_resource_scope() && is_gemini_sessions && !has_kind(NodeType::GeminiEnv) {
+    if is_gemini_sessions
+        && ((api_key.has_resource_scope() && !has_kind(NodeType::GeminiEnv))
+            || overlay.as_ref().is_some_and(|scope| {
+                !scope.nodes.iter().any(|key| {
+                    snap.get_node(key)
+                        .is_some_and(|n| n.enabled && n.node_type == NodeType::GeminiEnv)
+                })
+            }))
+    {
         return localized_error_response(
             err_proto,
             403,
@@ -1467,6 +1479,17 @@ pub async fn handle_models_route(
         }
     }
 
+    if let Some(overlay) = &overlay {
+        catalog.retain(|item| {
+            item["id"].as_str().is_some_and(|id| {
+                overlay
+                    .nodes
+                    .iter()
+                    .filter_map(|k| snap.get_node(k))
+                    .any(|node| node.enabled && node_serves_model(node, id))
+            })
+        });
+    }
     // 2. Pool-bound member model filtering (`filterModelsForPoolAccess`)
     if api_key.has_resource_scope() {
         catalog.retain(|item| {

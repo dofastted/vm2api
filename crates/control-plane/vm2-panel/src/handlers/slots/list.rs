@@ -523,6 +523,11 @@ async fn load_list(
     let key = list_key(svc, role, owner_user_id.as_deref());
     let data = svc.data.clone();
     let clock = svc.clock.clone();
+    let policy = svc
+        .lifecycle
+        .as_ref()
+        .and_then(|lc| lc.policy.get())
+        .cloned();
     svc.list_cache
         .get_or_load(&key, bypass, move || {
             Box::pin(async move {
@@ -541,12 +546,30 @@ async fn load_list(
                 let now = clock() as f64;
                 let n = records.len();
                 let built = crate::swr::spawn_blocking_load(move || {
-                    let mut result =
+                    let mut list =
                         build_vm_list(&records, &inputs, role, owner_user_id.as_deref(), now);
                     if !complete {
-                        result["data"]["stale"] = Value::Bool(true);
+                        list["data"]["stale"] = Value::Bool(true);
                     }
-                    result
+                    if let Some(policy) = policy
+                        && let Some(items) = list["data"]["items"].as_array_mut()
+                    {
+                        for (item, record) in items.iter_mut().zip(filter_for_role(
+                            &records,
+                            role,
+                            owner_user_id.as_deref(),
+                        )) {
+                            if let vm2_slot::jscompat_local::json::JsValue::Object(raw) =
+                                vm2_slot::json_bridge::from_serde(record)
+                                && let Some(state) = policy.state(&raw)
+                            {
+                                item["lifecycle"] = vm2_slot::json_bridge::to_serde(
+                                    &vm2_slot::jscompat_local::json::JsValue::Object(state),
+                                );
+                            }
+                        }
+                    }
+                    list
                 })
                 .await
                 .map_err(|e| e.to_string());
