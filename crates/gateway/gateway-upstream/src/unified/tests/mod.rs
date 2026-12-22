@@ -1,6 +1,7 @@
 //! Scenario-organized test suite for `unified`, preserving original `unified::tests::*` discovery names.
 
 mod billing_crag_and_audit;
+mod caller_paths_4806;
 mod failover_and_routing;
 mod gemini_policy_and_tools;
 mod session_identity_and_codex;
@@ -524,4 +525,15 @@ async fn upstream_400_copy_distinguishes_unblocked_from_timed_out_risk_store() {
 async fn codex_billing_canonicalizes_openai_usage_account_and_fast_alias_priority() {
     billing_crag_and_audit::codex_billing_canonicalizes_openai_usage_account_and_fast_alias_priority()
         .await;
+}
+
+#[test]
+fn bare_cwd_key_in_environment_is_the_caller_working_directory() {
+    caller_paths_4806::bare_cwd_key_in_environment_is_the_caller_working_directory();
+}
+
+#[test]
+fn caller_path_facts_reach_crag_in_every_prompt_mode_and_are_never_synthesized() {
+    caller_paths_4806::caller_path_facts_reach_crag_in_every_prompt_mode_and_are_never_synthesized(
+    );
 }

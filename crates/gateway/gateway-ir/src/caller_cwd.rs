@@ -46,6 +46,43 @@ static RE_WORKING_DIR: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid working dir regex")
 });
 
+/// A bare `cwd:` key (any case, optional `-`/`*` bullet), as CRAG `split_fact_line` reads it.
+static RE_BARE_CWD_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:[-*][ \t]*)?cwd:[ \t]*(.+)$").expect("valid bare cwd regex")
+});
+
+/// Lowest tier (vm2api#4806): a bare `cwd:` line, only inside an exact `# Environment` section or
+/// an `<env>…</env>` block, so ordinary prose or YAML `cwd:` never becomes the working directory.
+fn extract_bare_env_cwd(text: &str) -> Option<String> {
+    let mut in_section = false;
+    let mut in_tag = false;
+    for raw in text.split('\n') {
+        let line = raw.trim_end_matches('\r').trim_matches([' ', '\t']);
+        if line.starts_with('#') {
+            in_section = line == "# Environment";
+            continue;
+        }
+        if line.eq_ignore_ascii_case("<env>") {
+            in_tag = true;
+            continue;
+        }
+        if line.eq_ignore_ascii_case("</env>") {
+            in_tag = false;
+            continue;
+        }
+        if !(in_section || in_tag) {
+            continue;
+        }
+        if let Some(valid) = RE_BARE_CWD_LINE
+            .captures(line)
+            .and_then(|c| validate_caller_cwd(&c[1]))
+        {
+            return Some(valid);
+        }
+    }
+    None
+}
+
 fn is_internal_probe_or_sandbox_cwd(normalized: &str) -> bool {
     let lower_fwd = normalized.replace('\\', "/").to_ascii_lowercase();
     INTERNAL_PROBE_CWD_MARKERS
@@ -311,6 +348,7 @@ pub fn derive_cross_os_virtual_cwd(
 /// 2. `Primary working directory:`
 /// 3. `Current working directory:`
 /// 4. `Working directory:`
+/// 5. bare `cwd:` inside `# Environment` / `<env>` only
 pub fn extract_caller_cwd_from_texts(texts: &[&str]) -> Option<String> {
     let patterns: [&Regex; 4] = [
         &RE_CWD_TAG,
@@ -329,7 +367,7 @@ pub fn extract_caller_cwd_from_texts(texts: &[&str]) -> Option<String> {
             }
         }
     }
-    None
+    texts.iter().find_map(|text| extract_bare_env_cwd(text))
 }
 
 /// Extracts the real inbound caller working directory from an [`AttemptDraft`] BEFORE
