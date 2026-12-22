@@ -1400,6 +1400,11 @@ mod tests {
                 config_version: 1,
                 pools: vec![pool],
                 nodes: nodes.clone(),
+                gemini_turn_bindings: nodes
+                    .iter()
+                    .filter(|n| n.node_type == NodeType::GeminiEnv)
+                    .map(|n| (n.node_key.clone(), Default::default()))
+                    .collect(),
                 credential_health: policy,
                 ..Default::default()
             },
@@ -1711,6 +1716,7 @@ mod tests {
             config_version: Some(2),
             config_snapshot: ConfigSnapshot {
                 config_version: 2,
+                gemini_turn_bindings: [("gemini_env:g1".into(), Default::default())].into(),
                 pools: vec![PoolConfig {
                     id: PoolId::from("pool_1"),
                     slug: CompactString::const_new("pool-1"),
@@ -1896,7 +1902,7 @@ mod tests {
     #[tokio::test]
     async fn gemini_requires_model_test_after_capacity_deadline() {
         let clock = Arc::new(ManualClock::new(10_000));
-        let node = test_node("standalone", NodeType::GeminiEnv, Provider::Google);
+        let node = test_node("host", NodeType::GeminiEnv, Provider::Google);
         let engine = setup_engine(
             clock.clone(),
             CredentialHealthPolicy::default(),
@@ -1997,6 +2003,7 @@ mod tests {
             config_snapshot: ConfigSnapshot {
                 config_version: 1,
                 nodes: vec![g1.clone()],
+                gemini_turn_bindings: [(g1.node_key.clone(), Default::default())].into(),
                 pools: vec![gpool.clone()],
                 credential_health: policy,
                 ..Default::default()
@@ -2068,6 +2075,7 @@ mod tests {
                 config_version: 1,
                 nodes: raw_snap.nodes.clone(),
                 pools: raw_snap.pools.clone(),
+                gemini_turn_bindings: raw_snap.gemini_turn_bindings.clone(),
                 credential_health: policy,
                 ..Default::default()
             },
