@@ -237,6 +237,9 @@ async fn one_stuck_machine_does_not_hide_the_others() {
     assert_eq!(names, ["bad", "good", "off", "err"]);
     assert_eq!(list["machines"][0]["cpus"], Value::Null);
     assert_eq!(list["machines"][1]["cpus"], json!(0.5));
+    // "Not read" is told apart from "no limit".
+    let inspected: Vec<&Value> = (0..4).map(|i| &list["machines"][i]["inspected"]).collect();
+    assert_eq!(inspected, [false, true, true, false]);
     // Unknown is `null`, never 0; a stopped machine is not read at all.
     assert_eq!(
         usage.unwrap(),
@@ -244,25 +247,51 @@ async fn one_stuck_machine_does_not_hide_the_others() {
     );
 }
 
-#[tokio::test]
-async fn a_failed_create_leaves_nothing_behind() {
-    let d = daemon(|method, path, _| {
+/// A daemon where a create gets as far as the container `half`, which carries the labels it was
+/// created with. `start` answers its start; `inspect` its state, read by read.
+fn creating(
+    start: Option<(u16, Value)>,
+    inspect: impl Fn(usize) -> (u16, Value) + Send + Sync + 'static,
+) -> Daemon {
+    let labels = Mutex::new(Value::Null);
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    daemon(move |method, path, body| {
         Some(match (method, path) {
             ("GET", "/version") => (200, json!({})),
             ("GET", "/info") => (200, json!({ "NCPU": 4, "MemTotal": 8_589_934_592u64 })),
             ("GET", p) if p.starts_with("/images/") => (200, json!({})),
-            ("GET", p) if p.starts_with("/containers/json") => (200, json!([{ "Id": "half" }])),
-            ("POST", p) if p.starts_with("/containers/create") => (201, json!({ "Id": "half" })),
-            ("POST", "/containers/half/start") => (
-                500,
-                json!({ "message": "Bind for 0.0.0.0:80 failed: port is already allocated" }),
+            ("GET", p) if p.starts_with("/containers/json") => (
+                200,
+                json!([{ "Id": "half", "Names": ["/half"], "Labels": labels.lock().clone() }]),
             ),
+            ("POST", p) if p.starts_with("/containers/create") => {
+                *labels.lock() = body["Labels"].clone();
+                (201, json!({ "Id": "half" }))
+            }
+            ("POST", "/containers/half/start") => return start.clone(),
+            ("GET", "/containers/half/json") => {
+                let n = reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let (status, mut doc) = inspect(n);
+                doc["Id"] = json!("half");
+                doc["Config"] = json!({ "Labels": labels.lock().clone() });
+                (status, doc)
+            }
+            ("GET", p) if p.starts_with("/containers/half/logs") => (200, Value::Null),
             ("DELETE", _) => (204, Value::Null),
             _ => (404, json!({ "message": "?" })),
         })
-    });
-    let body = json!({ "kind": "docker", "image": "debian:12", "cpus": 1, "memory_mb": 512, "ports": ["80:80"] });
-    let job = d.machines.create(LOCAL, &body).await.unwrap();
+    })
+}
+
+fn debian() -> Value {
+    json!({ "kind": "docker", "image": "debian:12", "cpus": 1, "memory_mb": 512, "ports": ["80:80"] })
+}
+
+#[tokio::test]
+async fn a_failed_create_leaves_nothing_behind() {
+    let taken = json!({ "message": "Bind for 0.0.0.0:80 failed: port is already allocated" });
+    let d = creating(Some((500, taken)), |_| (200, json!({})));
+    let job = d.machines.create(LOCAL, &debian()).await.unwrap();
     d.idle().await;
     let id = job["id"].as_str().unwrap();
     assert!(
@@ -279,6 +308,132 @@ async fn a_failed_create_leaves_nothing_behind() {
     assert_eq!(left["error"], "宿主机端口 80 已被占用，换一个再试");
     d.machines.dismiss(LOCAL, id).unwrap();
     assert!(d.machines.jobs.lock().is_empty());
+}
+
+#[tokio::test]
+async fn a_sweep_deletes_only_containers_with_both_labels() {
+    let d = daemon(|method, path, _| {
+        Some(match (method, path) {
+            ("GET", _) => (
+                200,
+                json!([
+                    { "Id": "ours", "Labels": { LABEL_KIND: "docker", LABEL_ID: "me" } },
+                    { "Id": "unmarked", "Labels": { LABEL_ID: "me" } },
+                    { "Id": "other", "Labels": { LABEL_KIND: "docker", LABEL_ID: "someone-else" } },
+                ]),
+            ),
+            _ => (204, Value::Null),
+        })
+    });
+    let docker = d.machines.engine(LOCAL).await.unwrap();
+    let swept = sweep(&docker, "me").await;
+    assert_eq!(d.writes(), ["DELETE /containers/ours?force=1&v=1"]);
+    assert_eq!(swept.unwrap_err().code, "not_a_machine");
+}
+
+#[tokio::test]
+async fn only_a_machine_that_surely_failed_is_deleted() {
+    type Reads = fn(usize) -> (u16, Value);
+    fn up(restarts: usize) -> (u16, Value) {
+        (
+            200,
+            json!({ "State": { "Running": true, "Restarting": false }, "RestartCount": restarts }),
+        )
+    }
+    fn unreadable() -> (u16, Value) {
+        (500, json!({ "message": "boom" }))
+    }
+    // (what the reads after the start say, deleted, the job left on the page)
+    let cases: [(&str, Reads, bool, Value); 6] = [
+        ("never readable", |_| unreadable(), false, json!("done")),
+        (
+            "unreadable once",
+            |n| if n == 0 { unreadable() } else { up(0) },
+            false,
+            Value::Null,
+        ),
+        ("restarted once, runs", |_| up(1), false, Value::Null),
+        (
+            "restarted a few times, runs",
+            |n| up(n.min(3) + 1),
+            false,
+            Value::Null,
+        ),
+        ("keeps restarting", |n| up(n + 1), true, json!("failed")),
+        (
+            "exited",
+            |_| (200, json!({ "State": { "Running": false, "ExitCode": 3 } })),
+            true,
+            json!("failed"),
+        ),
+    ];
+    let mut got = Vec::new();
+    let mut want = Vec::new();
+    for (name, reads, deleted, status) in cases {
+        let d = creating(Some((204, Value::Null)), reads);
+        d.machines.create(LOCAL, &debian()).await.unwrap();
+        d.idle().await;
+        let gone = d.writes().iter().any(|c| c.starts_with("DELETE"));
+        let jobs = d.machines.list(LOCAL).await.unwrap()["jobs"].clone();
+        got.push((name, gone, jobs[0]["status"].clone()));
+        want.push((name, deleted, status));
+    }
+    assert_eq!(got, want);
+}
+
+#[tokio::test]
+async fn a_machine_being_created_cannot_be_operated_on() {
+    // The start never answers: the create stays in progress.
+    let d = creating(None, |_| (200, json!({ "State": { "Running": true } })));
+    d.machines.create(LOCAL, &debian()).await.unwrap();
+    for _ in 0..200 {
+        if d.writes().iter().any(|c| c.ends_with("/start")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let before = d.writes();
+    let m = &d.machines;
+    let size = json!({ "cpus": 1, "memory_mb": 512 });
+    for r in [
+        m.power(LOCAL, "half", "stop").await,
+        m.power(LOCAL, "half", "restart").await,
+        m.resize(LOCAL, "half", &size).await,
+        m.remove(LOCAL, "half").await,
+    ] {
+        let e = r.expect_err("must be refused while the create runs");
+        assert_eq!((e.status, e.code.as_str()), (409, "machine_busy"));
+    }
+    assert_eq!(d.writes(), before);
+}
+
+#[tokio::test]
+async fn what_docker_warns_about_a_resize_is_shown() {
+    let d = daemon(|method, path, _| {
+        Some(match (method, path) {
+            ("GET", "/version") => (200, json!({})),
+            ("GET", "/info") => (200, json!({ "NCPU": 4, "MemTotal": 8_589_934_592u64 })),
+            ("GET", "/containers/vm/json") => (
+                200,
+                json!({ "Id": "vm", "Name": "/vm", "Config": { "Labels": { LABEL_KIND: "docker", LABEL_ID: "me" } } }),
+            ),
+            ("POST", "/containers/vm/update") => {
+                (200, json!({ "Warnings": ["no swap limit support"] }))
+            }
+            _ => (404, json!({ "message": "?" })),
+        })
+    });
+    let size = json!({ "cpus": 1, "memory_mb": 512 });
+    d.machines.resize(LOCAL, "vm", &size).await.unwrap();
+    d.idle().await;
+    let job = d.machines.jobs.lock().first().map(|j| j.lock().to_json());
+    let job = job.expect("the warning stays on the page");
+    assert_eq!(
+        (&job["status"], &job["error"]),
+        (&json!("done"), &Value::Null)
+    );
+    let notice = job["notice"].as_str().unwrap();
+    assert!(notice.contains("no swap limit support"), "{notice}");
 }
 
 #[test]
