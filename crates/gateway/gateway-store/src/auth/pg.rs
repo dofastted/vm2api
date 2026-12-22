@@ -85,7 +85,10 @@ const LOAD_API_KEY_PG_BY_HASH_SQL: &str = r#"SELECT
     k.last_used_at,
     COALESCE(to_jsonb(k) ->> 'device_id_trust', 'trusted'),
     CASE WHEN to_jsonb(k) ? 'key_mode' THEN to_jsonb(k) ->> 'key_mode' ELSE 'standard' END,
-    to_jsonb(k) ->> 'image_billing', k.xmin::text
+    to_jsonb(k) ->> 'image_billing', k.xmin::text,
+    to_regclass('api_key_pool_bindings') IS NOT NULL AS has_bindings,
+    EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('scheduler_pools')
+            AND attname = 'jev_profile' AND NOT attisdropped) AS has_jev_profile
  FROM api_keys k
  LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
  LEFT JOIN groups g ON g.id = COALESCE(k.group_id, 1) AND g.deleted_at IS NULL
@@ -137,7 +140,10 @@ const LOAD_API_KEY_PG_BY_ID_SQL: &str = r#"SELECT
     k.last_used_at,
     COALESCE(to_jsonb(k) ->> 'device_id_trust', 'trusted'),
     CASE WHEN to_jsonb(k) ? 'key_mode' THEN to_jsonb(k) ->> 'key_mode' ELSE 'standard' END,
-    to_jsonb(k) ->> 'image_billing', k.xmin::text
+    to_jsonb(k) ->> 'image_billing', k.xmin::text,
+    to_regclass('api_key_pool_bindings') IS NOT NULL AS has_bindings,
+    EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('scheduler_pools')
+            AND attname = 'jev_profile' AND NOT attisdropped) AS has_jev_profile
  FROM api_keys k
  LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
  LEFT JOIN groups g ON g.id = COALESCE(k.group_id, 1) AND g.deleted_at IS NULL
@@ -299,12 +305,17 @@ pub(super) async fn load_api_key_pg_with_client(
             let stmt = client.prepare_cached(sql).await?;
             return client.query(&stmt, &[&id, &version]).await;
         }
+        // A missing optional relation aborts the entire reconciliation transaction,
+        // even if Rust ignores the error and proceeds to read billing_applied_ops.
+        if !row.get::<_, bool>("has_bindings") {
+            return Ok(Vec::new());
+        }
         let stmt = client.prepare_cached(LOAD_API_KEY_POOLS_PG_SQL).await?;
         client.query(&stmt, &[&id]).await
     }.await;
     match bindings {
         Err(_) if key_mode == KeyMode::ImageOnly => return Err(invalid_policy()),
-        Err(_) => {} // legacy schemas can predate the bindings table
+        Err(e) => return Err(StoreError::Database(e.to_string())),
         Ok(pool_rows) => {
             for pr in pool_rows {
                 let pid: String = pr.try_get(0).map_err(|_| invalid_policy())?;
@@ -364,31 +375,32 @@ pub(super) async fn load_api_key_pg_with_client(
         }
     }
     let mut pool_jev_profiles = serde_json::Map::new();
-    if !candidate_pool_ids.is_empty() {
-        if let Ok(sp_stmt) = client
+    if !candidate_pool_ids.is_empty() && row.get::<_, bool>("has_jev_profile") {
+        let sp_stmt = client
             .prepare_cached(LOAD_SCHEDULER_POOL_JEV_PROFILES_PG_SQL)
             .await
-        {
-            if let Ok(sp_rows) = client.query(&sp_stmt, &[&candidate_pool_ids]).await {
-                for sr in sp_rows {
-                    let pid: String = sr.get(0);
-                    let prof: Option<String> = sr.get(1);
-                    let pid_trimmed = pid.trim();
-                    if let Some(norm) = prof
-                        .as_deref()
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .filter(|s| {
-                            matches!(
-                                s.as_str(),
-                                "inherit_global" | "enforce" | "downgrade_only" | "bypass_trusted"
-                            )
-                        })
-                    {
-                        if !pid_trimmed.is_empty() {
-                            pool_jev_profiles
-                                .insert(pid_trimmed.to_owned(), serde_json::Value::String(norm));
-                        }
-                    }
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let sp_rows = client
+            .query(&sp_stmt, &[&candidate_pool_ids])
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        for sr in sp_rows {
+            let pid: String = sr.get(0);
+            let prof: Option<String> = sr.get(1);
+            let pid_trimmed = pid.trim();
+            if let Some(norm) = prof
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| {
+                    matches!(
+                        s.as_str(),
+                        "inherit_global" | "enforce" | "downgrade_only" | "bypass_trusted"
+                    )
+                })
+            {
+                if !pid_trimmed.is_empty() {
+                    pool_jev_profiles
+                        .insert(pid_trimmed.to_owned(), serde_json::Value::String(norm));
                 }
             }
         }
