@@ -346,7 +346,7 @@ fn openai_quota_defaults(routing: &JsValue) -> (f64, f64, f64) {
         _ => def,
     };
     (
-        clamp_int("max_concurrency", 2.0, 1.0, 256.0),
+        vm2_core::routing::capacity::table(&crate::json_bridge::to_serde(routing))["openai_plus"]["max_concurrency"].as_f64().expect("validated concurrency"),
         clamp_int("max_rpm", 0.0, 0.0, 1e6),
         clamp_int("max_sessions", 0.0, 0.0, 256.0),
     )
@@ -1119,13 +1119,12 @@ impl BodyFactory<'_> {
                 p.set("sessionsOverride", sess_override);
             }
         } else {
-            let conc_default = crate::engine::js_number(
-                self.routing
-                    .get("concurrency")
-                    .and_then(|c| c.get("default_max_per_account"))
-                    .filter(|v| !v.is_null())
-                    .or(Some(&JsValue::Number(2.0))),
-            );
+            let conc_default = vm2_core::routing::capacity::table(&crate::json_bridge::to_serde(
+                &self.routing,
+            ))["anthropic_pro"]["max_concurrency"]
+                .as_f64()
+                .expect("validated concurrency");
+            let has_conc = has_conc && !matches!(raw_conc, Some(JsValue::Null));
             let rpm_default = crate::engine::js_number(
                 self.routing
                     .get("concurrency")

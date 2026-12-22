@@ -346,12 +346,25 @@ pub fn normalize_session_slots(value: Option<&JsValue>, fallback: Option<&JsValu
 
 /// `resolveSessionSlots(vm, routing)`.
 pub fn resolve_session_slots(vm: &JsValue, routing: &JsValue) -> f64 {
+    let raw = super::json_bridge::to_serde(vm);
+    let key = vm2_core::routing::capacity::claude_key(&raw, None);
+    let defaults = get(get(routing.get("capacity_defaults"), key), "session_slots");
+    let standard = JsValue::Number(
+        vm2_core::routing::capacity::STANDARD[key]["session_slots"]
+            .as_f64()
+            .expect("standard sessions"),
+    );
+    let pinned = nullish(
+        get(vm.get("policy"), "sessionSlotsOverride"),
+        vm.get("session_slots_override"),
+    );
+    let slots = nullish(
+        get(vm.get("policy"), "sessionSlots"),
+        vm.get("session_slots"),
+    );
     normalize_session_slots(
-        nullish(
-            get(vm.get("policy"), "sessionSlots"),
-            vm.get("session_slots"),
-        ),
-        get(routing.get("inference"), "session_slots"),
+        slots.filter(|_| pinned != Some(&JsValue::Bool(false))),
+        defaults.or(Some(&standard)),
     )
 }
 

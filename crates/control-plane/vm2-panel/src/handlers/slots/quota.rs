@@ -508,11 +508,11 @@ pub fn gate_zone(util: f64, limit: f64, g: Gate) -> &'static str {
 fn tier_defaults(key: &str) -> Value {
     match key {
         "max" => json!({
-            "max_concurrency": 4, "max_rpm": 0, "limit_5h": 0.95, "limit_7d": 0.95,
+            "max_concurrency": vm2_core::routing::capacity::STANDARD["anthropic_max"]["max_concurrency"], "max_rpm": 0, "limit_5h": 0.95, "limit_7d": 0.95,
             "safety_ratio": 0.95, "weekly_safety_ratio": 0.95, "warn_ratio": 0.85
         }),
         _ => json!({
-            "max_concurrency": 2, "max_rpm": 0, "limit_5h": 0.85, "limit_7d": 0.8,
+            "max_concurrency": vm2_core::routing::capacity::STANDARD["anthropic_pro"]["max_concurrency"], "max_rpm": 0, "limit_5h": 0.85, "limit_7d": 0.8,
             "safety_ratio": 0.85, "weekly_safety_ratio": 0.8, "warn_ratio": 0.75
         }),
     }

@@ -1446,15 +1446,9 @@ impl Accounts {
 
     fn default_max(&self) -> f64 {
         let r = (self.routing)();
-        let c = r.get("concurrency");
-        let n = c
-            .and_then(|c| c.get("default_max_per_account"))
-            .filter(|v| !v.is_null())
-            .or_else(|| c.and_then(|c| c.get("default_key_concurrency")))
-            .filter(|v| !v.is_null())
-            .map(|v| num(Some(v)))
-            .unwrap_or(2.0);
-        if n.is_finite() && n >= 0.0 { n } else { 2.0 }
+        vm2_core::routing::capacity::table(&r)["anthropic_pro"]["max_concurrency"]
+            .as_f64()
+            .expect("validated concurrency")
     }
 
     fn default_rpm(&self) -> f64 {

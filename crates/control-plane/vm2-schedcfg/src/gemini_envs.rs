@@ -20,8 +20,6 @@ static MODEL: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"^[a-z0-9][a-z0-9._-]{0,99}$").unwrap_or_else(|e| panic!("model re: {e}"))
 });
 
-/// `DEFAULT_CONCURRENCY` (:159).
-const DEFAULT_CONCURRENCY: f64 = 20.0;
 /// `MAX_CONCURRENCY` (:158).
 const MAX_CONCURRENCY: f64 = 64.0;
 /// `DEFAULT_GEMINI_WEIGHT` (gemini/slot-prefs.mjs:19).
@@ -36,14 +34,16 @@ const BLOCKING_ACCOUNT_ERROR_CODES: &[&str] = &[
 ];
 
 /// `normalizeConcurrency(value, fallback)` (:439): a safe integer in 1..=64.
-fn normalize_concurrency(v: Js<'_>, fallback: Option<f64>) -> f64 {
-    let ok = |x: f64| x.fract() == 0.0 && (1.0..=MAX_CONCURRENCY).contains(&x) && x.abs() < 9.0e15;
+fn normalize_concurrency(v: Js<'_>, fallback: Option<f64>, max: f64) -> f64 {
+    let ok = |x: f64| x.fract() == 0.0 && (1.0..=max).contains(&x) && x.abs() < 9.0e15;
     if let Some(x) = v.and_then(Value::as_f64).filter(|x| ok(*x)) {
         return x;
     }
     match fallback {
         Some(f) if ok(f) => f,
-        _ => DEFAULT_CONCURRENCY,
+        _ => vm2_core::routing::capacity::STANDARD["gemini_starter"]["max_concurrency"]
+            .as_f64()
+            .expect("standard concurrency"),
     }
 }
 
@@ -69,7 +69,7 @@ fn pick(src: &Value, keys: &[(&str, &str)]) -> Value {
 /// Map source of `model_catalog` has no JSON form (an array `model_catalog` only).
 pub fn project_gemini_quota_account(account: Js<'_>) -> Value {
     let mut head = Map::new();
-    for k in ["state", "eligibility"] {
+    for k in ["state", "eligibility", "plan", "plan_id"] {
         if let Some(s @ Value::String(v)) = prop(account, k)
             && !v.is_empty()
         {
@@ -489,6 +489,7 @@ pub fn list_environments(raw_envs: &[Value], ctx: &ProjectCtx<'_>) -> Vec<Value>
             crate::js::n(normalize_concurrency(
                 env.get("max_concurrency"),
                 default_conc,
+                MAX_CONCURRENCY,
             )),
         );
         m.insert(
@@ -496,7 +497,19 @@ pub fn list_environments(raw_envs: &[Value], ctx: &ProjectCtx<'_>) -> Vec<Value>
             crate::js::n(normalize_concurrency(
                 env.get("max_sessions"),
                 default_sessions,
+                256.0,
             )),
+        );
+        // Old hosts always projected the global session value; only concurrency was editable.
+        m.insert(
+            "concurrency_override".into(),
+            env.get("concurrency_override")
+                .cloned()
+                .unwrap_or_else(|| json!(env["max_concurrency"].is_number())),
+        );
+        m.insert(
+            "max_sessions_override".into(),
+            json!(env["max_sessions_override"] == true),
         );
         m.insert("models".into(), Value::Array(models));
         m.insert(

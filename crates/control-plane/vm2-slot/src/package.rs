@@ -260,7 +260,7 @@ fn policy_from_vm_kind(vm: &JsObject, codex: bool) -> JsObject {
         );
         out.set(
             "concurrencyOverride",
-            policy.get("concurrencyOverride") == Some(&JsValue::Bool(true)),
+            policy.get("concurrencyOverride") != Some(&JsValue::Bool(false)),
         );
     }
     if integer(policy.get("maxRpm"), 0.0, 1_000_000.0) {
@@ -296,7 +296,7 @@ fn policy_from_vm_kind(vm: &JsObject, codex: bool) -> JsObject {
         );
         out.set(
             "sessionSlotsOverride",
-            policy.get("sessionSlotsOverride") == Some(&JsValue::Bool(true)),
+            policy.get("sessionSlotsOverride") != Some(&JsValue::Bool(false)),
         );
     }
     if !codex {
@@ -315,7 +315,7 @@ fn policy_from_vm_kind(vm: &JsObject, codex: bool) -> JsObject {
             out.set("maxPrimarySessions", JsValue::Null);
             out.set("maxPrimarySessionsOverride", false);
         }
-        if policy.get("maxSubagentsPerSessionOverride") == Some(&JsValue::Bool(true))
+        if policy.get("maxSubagentsPerSessionOverride") != Some(&JsValue::Bool(false))
             && integer(policy.get("maxSubagentsPerSession"), 0.0, SESSION_SLOT_MAX)
         {
             out.set(
