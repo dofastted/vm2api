@@ -2663,6 +2663,33 @@ fn cross_os_cwd_b1_b2_b3_b4_and_lowercase_users_regressions() {
 }
 
 #[test]
+fn virtual_cwd_preserves_multibyte_whitespace_and_remote_urls() {
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        true,
+    ));
+    req.items.push(FlatItem::user_text(
+        0,
+        "查看\u{3000}/Users/alice/notes.txt 和\u{3000}https://example.com/?path=/Users/alice/notes.txt",
+    ));
+    req.after_parse();
+    let mut draft = AttemptDraft::from_shared(Arc::new(req));
+    let mut ctx = SlotContext::new(TargetChannel::CcNativeShm, "slot-linux");
+    ctx.virtual_cwd = Some("/home/slot/work".to_owned());
+
+    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+
+    let FlatBlock::Text { text, .. } = &draft.items()[0].block else {
+        panic!("expected user text");
+    };
+    assert_eq!(
+        text,
+        "查看\u{3000}/home/slot/notes.txt 和\u{3000}https://example.com/?path=/Users/alice/notes.txt"
+    );
+}
+
+#[test]
 fn outbound_replace_path_outside_urls_matches_prose_punctuation_and_guards_siblings() {
     assert_eq!(
         replace_path_outside_urls(
