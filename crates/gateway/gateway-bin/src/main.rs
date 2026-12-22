@@ -422,8 +422,11 @@ async fn run_gateway(
                 }
                 _ = sigusr2.recv() => {
                     if handover.role() == GatewayRole::Standby {
-                        if let Some(w) = wired.as_ref() {
-                            w.sync_topology_now("sigusr2_pre_hydrate").await;
+                        if let Some(w) = wired.as_ref()
+                            && let Err(reason) = w.sync_topology_now("sigusr2_pre_hydrate").await
+                        {
+                            events::emit_stderr(&events::standby_activate_failed(reason));
+                            continue;
                         }
                     }
                     let handover_gone = Arc::clone(&handover);

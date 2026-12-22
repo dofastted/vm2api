@@ -577,6 +577,8 @@ impl GeminiPanel {
                     seat_release = Some(sub.release_environment(id, true, true).await?);
                 }
                 self.deps.host.call("delete", id_payload(id)).await?;
+                // Invalidate the old inventory before removing PG ownership can wake a rebuild.
+                sched.invalidate_catalog_cache();
                 self.deps.computers.remove_computer_dir(id);
                 if let Some(o) = self.deps.owners.as_ref() {
                     o.remove(id);
@@ -602,7 +604,6 @@ impl GeminiPanel {
                     ("provider", Value::from("gemini")),
                 ]));
                 sched.clear_restriction(id).await;
-                sched.invalidate_catalog_cache();
                 sched.sync_config_now("gemini_delete").await;
                 let mut m = Map::new();
                 m.insert("deleted".into(), Value::Bool(true));

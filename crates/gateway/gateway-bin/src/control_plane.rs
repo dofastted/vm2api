@@ -460,7 +460,7 @@ impl ControlPlaneRuntime {
         ));
         let gpt_policy =
             GptPolicyCache::load(vm2_store.clone(), tokio::runtime::Handle::current()).await;
-        let codex_supervisor = Arc::new(CodexKernelSupervisor::new(cfg.project_root.clone()));
+        let codex_supervisor = Arc::new(CodexKernelSupervisor::for_gateway(cfg));
 
         // 3. Shared `UsageDeps` with `GatewayPriceEngine`, PR #4294 `codex_metrics`, and live
         //    `mode_sink` syncing `GatewayStore::runtime_view`.
@@ -823,7 +823,7 @@ impl ControlPlaneRuntime {
                 slots: Arc::clone(&slot_plane),
                 host: Arc::clone(&host_plane),
                 engine: Arc::clone(&engine),
-                on_resync: Arc::clone(&on_resync),
+                on_resync: wired.gemini_resync_callback(Arc::clone(&on_resync)),
                 routing: Arc::clone(&live_routing),
                 policy_store: Arc::clone(&policy_store),
                 loopback_router: loopback_router.clone(),
@@ -1340,6 +1340,7 @@ impl ControlPlaneRuntime {
     }
 
     pub fn stop_leader_jobs_for_handover(&self) -> Vec<&'static str> {
+        self.cluster.set_leader(false);
         self.panel_state.lifecycle.set_role(HandoverRole::Draining);
         self.role.stop_leader_jobs();
         for h in self.activation_tasks.lock().drain(..) {
@@ -1364,12 +1365,11 @@ impl ControlPlaneRuntime {
 
     pub async fn finish_handover_demote(&self) {
         self.role.set_role(Vm2Role::Draining);
+        self.cluster.demote(false).await;
         let _ = self.quota_flusher.flush().await;
         let _ = self.lifecycle_flusher.flush().await;
         self.host.flush_stores().await;
         self.gemini_plane.flush_stores().await;
-        self.cluster.set_leader(false);
-        self.cluster.demote_relays(false);
         self.panel_state.streams.close_all();
         self.gemini_terminal.close();
         info!(
@@ -1406,21 +1406,49 @@ impl ControlPlaneRuntime {
         )
         .await;
         self.monitors.schedule.reload();
-        self.cluster.set_leader(true);
-        if let Err(e) = self.cluster.promote_to_leader().await {
-            warn!(error = %e, "cluster relay promotion after SIGUSR2 failed; rolling back Standby leadership");
-            self.cluster.demote_relays(false);
+        let local_codex_vms = collect_local_codex_vms(&self.vm_store);
+        let routing = (*self.routing.current()).clone();
+        let activation = async {
+            if self.handover.bluegreen_enabled()
+                && self.codex_supervisor.mode() == crate::codex_supervisor::CodexKernelMode::Shared
+                && !local_codex_vms.is_empty()
+                && std::env::var("KIN_CRS_MOCK").as_deref() != Ok("1")
+            {
+                let result = self
+                    .codex_supervisor
+                    .reconcile_shared_codex_accounts_verified(&local_codex_vms, &routing, 3)
+                    .await;
+                if !result.ok {
+                    return Err(format!(
+                        "shared Codex activation failed: {} missing",
+                        result.missing.len()
+                    ));
+                }
+            }
+            self.cluster
+                .promote_to_leader()
+                .await
+                .map_err(|e| format!("cluster promotion failed: {e}"))
+        }
+        .await;
+        if let Err(e) = activation {
+            warn!(error = %e, "promotion after SIGUSR2 failed; rolling back Standby leadership");
+            self.cluster.demote(false).await;
+            if self.handover.bluegreen_enabled() {
+                self.codex_supervisor.stop_shared_codex_kernel().await;
+            }
             self.role.set_overlap(false);
             self.role.set_role(Vm2Role::Standby);
             self.panel_state.lifecycle.set_role(HandoverRole::Standby);
-            return Err(format!("cluster promotion failed: {e}"));
+            return Err(e);
         }
-        let local_codex_vms = collect_local_codex_vms(&self.vm_store);
-        spawn_startup_shared_reconcile(
-            Arc::clone(&self.codex_supervisor),
-            local_codex_vms,
-            (*self.routing.current()).clone(),
-        );
+        if !self.handover.bluegreen_enabled() {
+            spawn_startup_shared_reconcile(
+                Arc::clone(&self.codex_supervisor),
+                local_codex_vms,
+                routing,
+            );
+        }
         self.host_memory.refresh();
         self.spawn_leader_activation_tasks(false);
         info!(
@@ -1487,12 +1515,12 @@ impl ControlPlaneRuntime {
             handle.abort();
         }
         let _ = self.jobs.shutdown(Duration::from_secs(3)).await;
-        // P0: An unpromoted Standby instance shares `/opt/vm2api/vms` with the live color and must
-        // NEVER tear down or unlink the active color's shared Codex socket on SIGTERM.
-        if self.handover.role() == GatewayRole::Standby {
-            self.codex_supervisor.mark_shutting_down();
-        } else {
-            self.codex_supervisor.stop_all_codex_kernels().await;
+        match self.handover.role() {
+            GatewayRole::Standby => self.codex_supervisor.mark_shutting_down(),
+            GatewayRole::Draining if self.handover.bluegreen_enabled() => {
+                self.codex_supervisor.shutdown_after_handover().await;
+            }
+            _ => self.codex_supervisor.stop_all_codex_kernels().await,
         }
         let _ = self.quota_flusher.flush().await;
         let _ = self.lifecycle_flusher.flush().await;

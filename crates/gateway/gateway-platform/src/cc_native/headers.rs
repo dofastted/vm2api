@@ -146,6 +146,32 @@ pub(super) fn inbound_has_anthropic_beta(draft: &AttemptDraft, target_beta: &str
     }
 }
 
+/// Assembly can fold away a tool change or strip individual fields after a beta rejection.
+pub(crate) fn inline_tool_betas<'a>(messages: &[Value], spec: &'a ClaudeCodeSpec) -> Vec<&'a str> {
+    let mut required = Vec::new();
+    let mut has_definition = false;
+    for block in messages
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+    {
+        if block["type"] != "tool_addition" || block["tool"]["type"] != "tool_definition" {
+            continue;
+        }
+        has_definition = true;
+        let definition = &block["tool"]["definition"];
+        for (field, beta) in &spec.tools.tool_field_betas {
+            if definition.get(field).is_some() && !required.contains(&beta.as_str()) {
+                required.push(beta.as_str());
+            }
+        }
+    }
+    if has_definition {
+        required.push(BETA_INLINE_TOOLS);
+    }
+    required
+}
+
 /// True for replayed advisor history blocks (`server_tool_use(name="advisor")`,
 /// `advisor_tool_result`, legacy top-level `advisor_redacted_result`).
 pub(super) fn is_advisor_history_payload(payload: &Value) -> bool {

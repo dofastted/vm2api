@@ -440,8 +440,8 @@ GATEWAY_ENABLED=0
 # serves the whole inference dataplane (KIN_RUST_DATAPLANE_MODE / KIN_RUST_DATAPLANE_PLATFORMS
 # unset = all), every control-plane route (KIN_CONTROL_PLANE unset = rust) and owns the scheduler
 # topology; an unknown route gets a 404. Rollback is one restart: KIN_CONTROL_PLANE=node (or
-# KIN_ROUTE_OWNER_<GROUP>=node, or a narrowed dataplane) makes kin-gateway host Node again for those
-# routes, and the legacy pure-Node escape hatch wins over every other setting: KIN_LEGACY_NODE=1 or
+# KIN_ROUTE_OWNER_<GROUP>=node, or a narrowed dataplane) gives the whole control plane and other
+# to hosted Node. The legacy pure-Node escape hatch wins over every other setting: KIN_LEGACY_NODE=1 or
 # an explicit KIN_GATEWAY_ENABLED=0.
 LEGACY_NODE=0
 case "${KIN_LEGACY_NODE:-}" in
@@ -481,5 +481,11 @@ fi
 # Legacy pure Node: no gateway owns the scheduler topology, so an inherited
 # KIN_SCHEDULER_TOPOLOGY_OWNER=rust must not make Node back off.
 unset KIN_SCHEDULER_TOPOLOGY_OWNER
-echo "vm2api: legacy pure-Node control plane (KIN_LEGACY_NODE=1 or KIN_GATEWAY_ENABLED=0)." >&2
+echo "vm2api: legacy pure-Node control plane (KIN_LEGACY_NODE=1 or KIN_GATEWAY_ENABLED=0). \
+Panel endpoints for plugins, aggregated risk logs, live usage logs, computer specs, computer databases, \
+Gemini onboarding progress and retries, editing dynamic risk rules, manually blocking devices and sessions, \
+and API key scope previews return 404. Unblocking devices and sessions remains available. \
+Without the Rust dataplane, Google AI Plan status reports supported=false and other Google AI Plan panel endpoints return 404. \
+To restore full Rust, remove KIN_LEGACY_NODE, KIN_GATEWAY_ENABLED=0, KIN_CONTROL_PLANE=node and all KIN_ROUTE_OWNER_*=node settings, \
+unset KIN_RUST_DATAPLANE_MODE and KIN_RUST_DATAPLANE_PLATFORMS, then recreate the container to reload .env." >&2
 exec node legacy/node/src/server.mjs

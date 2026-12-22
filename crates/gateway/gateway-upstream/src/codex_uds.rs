@@ -1117,6 +1117,7 @@ struct PooledUdsSender {
 }
 
 pub struct CodexUdsClient {
+    shared_run_dir: Option<PathBuf>,
     project_root: PathBuf,
     fleet_store: Arc<dyn FleetSnapshotStore>,
     http_bridge: Arc<ApiDirectClient>,
@@ -1138,6 +1139,7 @@ impl CodexUdsClient {
         http_bridge: Arc<ApiDirectClient>,
     ) -> Self {
         Self {
+            shared_run_dir: None,
             project_root,
             fleet_store,
             http_bridge,
@@ -1151,6 +1153,11 @@ impl CodexUdsClient {
             idle_ttl: Duration::from_secs(60),
             direct_dialer: None,
         }
+    }
+
+    pub fn with_shared_run_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.shared_run_dir = dir;
+        self
     }
 
     pub fn with_shared_takeover_check(
@@ -1225,7 +1232,10 @@ impl CodexUdsClient {
     /// Resolve shared ABI 2 daemon paths (`<project_root>/vms/run/codex-shared-kernel.{json,sock,token}`)
     /// matching `sharedCodexKernelPaths` in `src/lib/transport/codex-kernel-supervisor.mjs`.
     fn resolve_shared_daemon_info(&self) -> (PathBuf, Option<Arc<str>>) {
-        let run_dir = self.project_root.join("vms").join("run");
+        let run_dir = self
+            .shared_run_dir
+            .clone()
+            .unwrap_or_else(|| self.project_root.join("vms/run"));
         let cfg_path = run_dir.join("codex-shared-kernel.json");
         let token_path = run_dir.join("codex-shared-kernel.token");
 
@@ -1240,11 +1250,12 @@ impl CodexUdsClient {
                 .or_else(|| std::fs::read_to_string(&cfg_path).ok().map(Arc::from));
             if let Some(raw) = raw_cfg {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    if let Some(sp) = val
-                        .get("socket_path")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
+                    if self.shared_run_dir.is_none()
+                        && let Some(sp) = val
+                            .get("socket_path")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
                     {
                         sock_path = PathBuf::from(sp);
                     }
@@ -1316,7 +1327,13 @@ impl CodexUdsClient {
         };
 
         if let Some(ref explicit_sock) = vm.kernel_socket {
-            if allow_shared && !shared_sock.as_os_str().is_empty() && *explicit_sock == shared_sock
+            // A persisted shared socket can still point at the previous color during drain.
+            if allow_shared
+                && (*explicit_sock == shared_sock
+                    || (self.shared_run_dir.is_some()
+                        && explicit_sock
+                            .file_name()
+                            .is_some_and(|name| name == "codex-shared-kernel.sock")))
             {
                 return ResolvedCodexTarget {
                     socket_path: shared_sock,

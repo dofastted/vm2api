@@ -29,6 +29,24 @@ impl SchedulerEngine {
     /// 0-based `rank: Some(idx)`), and `main_pools` (`anthropic | openai | google`) summaries.
     pub fn live_snapshot(&self) -> LiveSnapshotResponse {
         let now = self.now_ms();
+        if self
+            .startup_hydration_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return LiveSnapshotResponse {
+                ok: false,
+                ts_ms: now,
+                config_version: 0,
+                active_leases: 0,
+                active_session_gates: 0,
+                global_queue_depth: 0,
+                queue_max: 0,
+                nodes: Vec::new(),
+                pools: Vec::new(),
+                main_pools: BTreeMap::new(),
+                health_breakers: None,
+            };
+        }
         let snap = self.config.load();
         let dummy_pool = PoolConfig::default();
 

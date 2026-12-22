@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{Notify, OnceCell};
+use tokio::sync::Notify;
 use tracing::{error, info, warn};
 
 /// Upper bound for waiting on must-finish leader runs during `SIGUSR1` (ported from `vm2d`).
@@ -339,8 +339,13 @@ pub struct HandoverCoordinator {
     load_writer: Mutex<Option<LoadWriter>>,
     load_reader: Mutex<Option<LoadReader>>,
     codex_takeover_started: Mutex<Option<tokio::time::Instant>>,
-    exclusive_pass: OnceCell<()>,
-    codex_recovery_succeeded: AtomicBool,
+    exclusive_pass: tokio::sync::Mutex<ExclusivePass>,
+}
+
+enum ExclusivePass {
+    Pending,
+    RetryCodex,
+    Complete,
 }
 
 fn resolve_entrypoint_bin() -> PathBuf {
@@ -402,8 +407,7 @@ impl HandoverCoordinator {
             load_writer: Mutex::new(None),
             load_reader: Mutex::new(None),
             codex_takeover_started: Mutex::new(None),
-            exclusive_pass: OnceCell::new(),
-            codex_recovery_succeeded: AtomicBool::new(false),
+            exclusive_pass: tokio::sync::Mutex::new(ExclusivePass::Pending),
         }
     }
 
@@ -840,7 +844,12 @@ impl HandoverCoordinator {
         .await
         .is_err()
         {
-            warn!("[handover] demote did not finish before the release deadline");
+            // bg-deploy restarts the incumbent on a failed release. Never give the peer
+            // permission to mutate gates while an old SSH or certificate write can finish.
+            warn!("[handover] demotion timed out; retaining bootstrap lock");
+            self.events
+                .stdout(&events::handover_released(false, self.in_flight_count()));
+            return false;
         }
 
         self.set_role(GatewayRole::Draining);
@@ -998,6 +1007,7 @@ impl HandoverCoordinator {
         if let Err(err) = promote_control_plane.await {
             warn!(error = %err, "control-plane promotion failed on SIGUSR2; aborting standby activation");
             self.set_role(GatewayRole::Standby);
+            *self.codex_takeover_started.lock() = None;
             if let Some(eng) = engine {
                 eng.set_role(Role::Standby);
             }
@@ -1067,14 +1077,27 @@ impl HandoverCoordinator {
         CFut: Future<Output = Value>,
         MFut: Future<Output = Vec<String>>,
     {
-        if self.role() != GatewayRole::Leader && !self.exclusive_pass.initialized() {
+        // SIGHUP and peer-gone can arrive together. Serialize the retry as well as the
+        // initial pass so a late failed attempt cannot rearm a verified recovery.
+        let mut pass = self.exclusive_pass.lock().await;
+        if self.role() != GatewayRole::Leader || matches!(*pass, ExclusivePass::Complete) {
             return;
         }
-        let mut ran_primary = false;
-        let mut recycle_fut = Some(recycle_codex);
-        let mut mark_fut = Some(mark_exclusive);
-        let mut wrap_opt = wrap_sync;
-        let deferred_for_retry = deferred_keys.clone();
+        let initial = matches!(*pass, ExclusivePass::Pending);
+        let (synced, wrap_changed) = if initial {
+            self.stop_load_reader();
+            self.entrypoint_sync().await
+        } else {
+            (true, false)
+        };
+        let codex_recycled = recycle_codex.await;
+        let done = if initial {
+            let done = mark_exclusive.await;
+            *self.codex_takeover_started.lock() = None;
+            done
+        } else {
+            Vec::new()
+        };
         let is_codex_verified = |v: &Value| -> bool {
             if let Some(verified) = v.get("verified").and_then(Value::as_bool) {
                 return verified;
@@ -1092,55 +1115,25 @@ impl HandoverCoordinator {
                 .is_none_or(|s| s.is_null() || s.as_str().is_some_and(|x| x.is_empty()));
             failed_empty && deferred_empty && no_skip
         };
-        self.exclusive_pass
-            .get_or_init(|| async {
-                ran_primary = true;
-                self.stop_load_reader();
-                let (synced, wrap_changed) = self.entrypoint_sync().await;
-                let codex_recycled = match recycle_fut.take() {
-                    Some(f) => f.await,
-                    None => events::empty_codex_recycled(),
-                };
-                let codex_ok = is_codex_verified(&codex_recycled);
-                self.codex_recovery_succeeded
-                    .store(codex_ok, Ordering::Release);
-                let done = match mark_fut.take() {
-                    Some(f) => f.await,
-                    None => Vec::new(),
-                };
-                *self.codex_takeover_started.lock() = None;
-                if wrap_changed && self.auto_sync_wrap {
-                    if let Some((ok, err, failed)) = wrap_opt.take() {
-                        let failed: Vec<Value> = failed.into_iter().take(20).collect();
-                        self.events
-                            .stdout(&events::handover_wrap_sync(ok, err.as_deref(), failed));
-                    }
-                }
-                self.events.stdout(&events::handover_exclusive(
-                    synced,
-                    wrap_changed,
-                    codex_recycled,
-                    &deferred_keys,
-                    &done,
-                ));
-            })
-            .await;
-
-        if !ran_primary && !self.codex_recovery_succeeded.load(Ordering::Acquire) {
-            if let Some(f) = recycle_fut.take() {
-                let codex_recycled = f.await;
-                let codex_ok = is_codex_verified(&codex_recycled);
-                self.codex_recovery_succeeded
-                    .store(codex_ok, Ordering::Release);
-                self.events.stdout(&events::handover_exclusive(
-                    true,
-                    false,
-                    codex_recycled,
-                    &deferred_for_retry,
-                    &[],
-                ));
+        *pass = if is_codex_verified(&codex_recycled) {
+            ExclusivePass::Complete
+        } else {
+            ExclusivePass::RetryCodex
+        };
+        if wrap_changed && self.auto_sync_wrap {
+            if let Some((ok, err, failed)) = wrap_sync {
+                let failed: Vec<Value> = failed.into_iter().take(20).collect();
+                self.events
+                    .stdout(&events::handover_wrap_sync(ok, err.as_deref(), failed));
             }
         }
+        self.events.stdout(&events::handover_exclusive(
+            synced,
+            wrap_changed,
+            codex_recycled,
+            &deferred_keys,
+            &done,
+        ));
     }
 
     /// Blue-green Step 6 (`SIGHUP`): forward `SIGHUP` to Node (when hosted) or run the pure-Rust

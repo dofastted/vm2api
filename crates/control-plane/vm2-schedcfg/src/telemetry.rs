@@ -630,7 +630,7 @@ pub fn build_telemetry_batch(input: &crate::TopologyInput, live: &BatchLive<'_>)
                         crate::tier::gemini_shared_quota_util_pcts(prop(e, "account"), now);
                     let runtime_max_conc = {
                         let x = crate::js::to_number(prop(e, "runtime_max_concurrency"));
-                        (x.is_finite() && x >= 1.0).then(|| x.floor())
+                        (x.is_finite() && x >= 1.0).then(|| x.floor().min(f64::from(u32::MAX)))
                     };
                     let kernel_busy = match prop(e, "kernel_busy") {
                         Some(Value::Bool(b)) => *b,

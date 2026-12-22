@@ -1251,7 +1251,7 @@ impl SchedulerEngine {
         min_config_version: u64,
         req_deadline: Option<tokio::time::Instant>,
     ) -> Result<Arc<IndexedSnapshot>, ScheduleError> {
-        if !self.bootstrapped.load(Ordering::Acquire) {
+        if !self.ready_for_admission() {
             return Err(ScheduleError::NotBootstrapped);
         }
         let snap = self.config.load_full();
