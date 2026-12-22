@@ -513,10 +513,14 @@ impl HandoverCoordinator {
     }
 
     /// Start watching `<data_dir>/run/handover-load.json` from the outgoing draining leader.
-    pub fn start_load_reader(&self, on_peer_gone: Option<Box<dyn FnOnce() + Send>>) {
+    pub fn start_load_reader(
+        &self,
+        on_peer_gone: Option<Box<dyn FnOnce() + Send>>,
+        engine: Option<&Arc<SchedulerEngine>>,
+    ) {
         let sink = Arc::clone(&self.events);
         let load_sink = Arc::clone(&self.load_sink.lock());
-        let foreign = Arc::new(ForeignLoad::new(load_sink));
+        let foreign = Arc::new(ForeignLoad::new(load_sink).with_scheduler(engine));
         let on_gone: Option<Box<dyn FnOnce() + Send>> = Some(Box::new(move || {
             sink.stdout(&events::handover_peer_gone());
             if let Some(cb) = on_peer_gone {
@@ -1053,7 +1057,7 @@ impl HandoverCoordinator {
             return false;
         }
         if self.bluegreen_enabled && node.is_none() {
-            self.start_load_reader(on_peer_gone);
+            self.start_load_reader(on_peer_gone, engine);
         }
         self.events.stdout(&events::standby_activated());
         true

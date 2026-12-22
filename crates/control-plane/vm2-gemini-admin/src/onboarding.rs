@@ -439,6 +439,10 @@ impl GeminiPanel {
                 };
                 payload.insert("model_test".into(), outcome);
             }
+            // Leave the step pending for the new leader when its test was cancelled.
+            if !self.test_runs.is_leader() {
+                break;
+            }
             last = self
                 .deps
                 .host

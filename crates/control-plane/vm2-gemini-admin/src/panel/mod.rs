@@ -293,6 +293,11 @@ pub struct GeminiPanel {
 }
 
 impl GeminiPanel {
+    /// Returns interrupted model tests for the incoming leader to reschedule.
+    pub fn set_model_test_leader(&self, leader: bool) -> Vec<(String, String)> {
+        self.test_runs.set_leader(leader)
+    }
+
     pub fn new(deps: GeminiPanelDeps) -> Self {
         let clock = deps.clock.clone();
         Self {

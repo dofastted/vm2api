@@ -32,6 +32,18 @@ impl SchedulerEngine {
         self.health_tracker.uses_gemini_model_test(node_key)
     }
 
+    /// Only transfer the intent to test. The receiver resolves its own current credential.
+    pub fn request_gemini_recheck(&self, key: &str, model: &str) {
+        if self.uses_gemini_model_test(key)
+            && let Some(rt) = self.nodes.get(key)
+        {
+            rt.inner
+                .lock()
+                .gemini_recheck
+                .get_or_insert_with(|| model.into());
+        }
+    }
+
     pub fn credential_health_mode_for(&self, node_key: &str) -> CredentialHealthMode {
         let snap = self.config.load();
         snap.get_node(node_key)
