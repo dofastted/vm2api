@@ -40,6 +40,11 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     vec![
         (Method::Get, "/api/panel/api-keys", get_route(list_keys)),
         (Method::Post, "/api/panel/api-keys", post(create_key)),
+        (
+            Method::Post,
+            crate::mutation::KEY_SCOPE_PREVIEW,
+            post(resources::preview),
+        ),
         (Method::Patch, "/api/panel/api-keys/:id", patch(update_key)),
         (
             Method::Delete,
@@ -1523,7 +1528,7 @@ async fn create_inner(
     let mut prepared;
     let body = if !body["access_mode"].is_null() || !body["platforms"].is_null() {
         prepared = body.clone();
-        resources::normalize(&mut prepared, admin, &Value::Null, &[], &sched_ids)?;
+        resources::normalize(&mut prepared, admin, &Value::Null, &[], &sched_ids, false)?;
         &prepared
     } else {
         body
@@ -2095,7 +2100,7 @@ async fn update_inner(
             .map(|b| b.pool_id)
             .collect();
         prepared = body.clone();
-        resources::normalize(&mut prepared, admin, current, &ids, &sched_ids)?;
+        resources::normalize(&mut prepared, admin, current, &ids, &sched_ids, false)?;
         &prepared
     } else {
         body
@@ -2363,6 +2368,125 @@ async fn update_inner(
         .map(Value::Object)
         .unwrap_or(Value::Null);
     Ok(json(StatusCode::OK, &json!({ "ok": true, "item": item })))
+}
+
+#[cfg(test)]
+mod scope_equivalence_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_scope_is_equivalent_only_when_proven() {
+        let snapshot = |trusted: Value| -> scheduler_proto::ConfigSnapshot {
+            let vm = json!({"node_key":"codex_vm:a","node_id":"a","node_type":"codex_vm","provider":"openai"});
+            let api = json!({"node_key":"api_endpoint:p","node_id":"p","node_type":"api_endpoint","provider":"openai"});
+            serde_json::from_value(json!({"nodes":[vm,api],"trusted_downgrade_pool_ids":trusted,"pools":[
+                {"id":"__virtual_codex__","members":[vm]},{"id":"p1","members":[vm,api]},{"id":"p2","members":[vm]}
+            ]}))
+            .unwrap()
+        };
+        let (plain, risky) = (snapshot(json!([])), snapshot(json!(["p1"])));
+        let conversion = |raw: Value, ids: &[&str], role: Option<&str>, snap| {
+            let ids: Vec<String> = ids.iter().map(|s| (*s).to_owned()).collect();
+            resources::summary(&raw, &ids, role, Some(snap))["conversion"].clone()
+        };
+        let all = json!({"group_type":"all","category":"oauth"});
+        for (raw, ids, role) in [
+            (all.clone(), &[][..], None),
+            (json!({"group_type":"gemini"}), &[][..], None),
+            (
+                json!({"group_type":"all","pool_binding_mode":"strict_pool"}),
+                &["p1"][..],
+                None,
+            ),
+        ] {
+            let got = conversion(raw.clone(), ids, role, &plain);
+            assert_eq!(got["equivalent"], true, "{raw} {got}");
+            assert!(got["reason"].is_null());
+        }
+        for (raw, ids, role, snap, reason) in [
+            // Every current account pinned: no difference today, but new accounts are not included.
+            (
+                json!({"group_type":"openai","allowed_vms":["a"]}),
+                &[][..],
+                None,
+                &plain,
+                "pinned_resources",
+            ),
+            (
+                json!({"group_type":"all","permission_tier":"resource"}),
+                &[][..],
+                None,
+                &plain,
+                "pinned_resources",
+            ),
+            (
+                json!({"group_type":"all","category":"api"}),
+                &[][..],
+                None,
+                &plain,
+                "channel_only",
+            ),
+            (
+                json!({"group_type":"all","user_id":"u"}),
+                &[][..],
+                Some("user"),
+                &plain,
+                "google_included",
+            ),
+            (
+                json!({"group_type":"all","default_pool_id":"p1"}),
+                &["p1", "p2"][..],
+                None,
+                &plain,
+                "multiple_pools",
+            ),
+            (
+                json!({"group_type":"all","pool_binding_mode":"strict_pool"}),
+                &[][..],
+                None,
+                &plain,
+                "no_resources",
+            ),
+            (
+                json!({"group_type":"all"}),
+                &["gone"][..],
+                None,
+                &plain,
+                "pool_missing",
+            ),
+            (all.clone(), &[][..], None, &risky, "downgrade_channels"),
+            // Tenant tier without an owner is denied everything; saving it would open the platform.
+            (
+                json!({"group_type":"all","permission_tier":"tenant"}),
+                &[][..],
+                None,
+                &plain,
+                "no_resources",
+            ),
+            (
+                json!({"group_type":"all","permission_tier":"tenant","user_id":"u"}),
+                &[][..],
+                Some("admin"),
+                &plain,
+                "no_resources",
+            ),
+            (
+                json!({"group_type":"openai","permission_tier":"tenant","user_id":"u"}),
+                &[][..],
+                Some("admin"),
+                &plain,
+                "no_resources",
+            ),
+        ] {
+            let got = conversion(raw.clone(), ids, role, snap);
+            assert_eq!(got["equivalent"], false, "{raw} {got}");
+            assert_eq!(got["reason"], reason, "{raw} {got}");
+            if raw["permission_tier"] == "tenant" {
+                assert_eq!(got["accounts_added"], 1, "{raw} {got}");
+            }
+        }
+        assert!(resources::summary(&all, &[], None, None)["conversion"].is_null());
+    }
 }
 
 #[cfg(test)]
@@ -3297,6 +3421,69 @@ mod p0_keys_cache_tests {
         assert_eq!(status, StatusCode::OK, "{converted}");
         assert_eq!(converted["item"]["scope_summary"]["channel_count"], 0);
         assert_eq!(converted["item"]["scope_summary"]["account_count"], 1);
+        // Scope preview: same numbers as the saved summary, owner-checked, no side effects.
+        let preview = "/api/panel/api-keys/scope-preview";
+        for selection in [
+            json!({"access_mode":"all"}),
+            json!({"access_mode":"scoped","platforms":["openai"]}),
+            json!({"access_mode":"scoped","platforms":["google"]}),
+            json!({"access_mode":"scoped","platforms":[],"allowed_pool_ids":["target"]}),
+        ] {
+            let mut query = selection.clone();
+            query["key_id"] = json!(id);
+            query["platforms"] = selection.get("platforms").cloned().unwrap_or(json!([]));
+            query["allowed_pool_ids"] = selection
+                .get("allowed_pool_ids")
+                .cloned()
+                .unwrap_or(json!([]));
+            let (status, _, _, seen) = send("POST", preview, query.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{seen}");
+            query.as_object_mut().unwrap().remove("key_id");
+            let (status, _, _, saved) = send("PATCH", &url, query).await;
+            assert_eq!(status, StatusCode::OK, "{saved}");
+            for field in ["account_count", "channel_count"] {
+                assert_eq!(
+                    seen[field], saved["item"]["scope_summary"][field],
+                    "{selection}"
+                );
+            }
+        }
+        let (status, _, _, empty) = send(
+            "POST",
+            preview,
+            json!({"access_mode":"scoped","platforms":[]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{empty}");
+        assert_eq!(empty["account_count"], 0);
+        assert_eq!(
+            empty["platforms"],
+            json!({"anthropic":0,"openai":1,"google":0})
+        );
+        let _ = read_res(app.clone().oneshot(get_req()).await.unwrap()).await;
+        send("POST", preview, json!({"access_mode":"all"})).await;
+        let (_, cache, _, _) = read_res(app.clone().oneshot(get_req()).await.unwrap()).await;
+        assert_eq!(cache, "hit", "a preview must not clear the key list cache");
+        let as_user = |input: Value| {
+            resources::preview(
+                State(state.clone()),
+                Extension(session_auth("alice", "user", "u-a")),
+                Body::from(input.to_string()),
+            )
+        };
+        assert_eq!(
+            as_user(json!({"key_id":id,"access_mode":"all"}))
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        let (status, _, _, own) =
+            read_res(as_user(json!({"access_mode":"all","owner_id":"u-b"})).await).await;
+        assert_eq!(status, StatusCode::OK, "{own}");
+        assert!(own["account_count"].is_null(), "unknown owner role: {own}");
+        assert_eq!(own["platforms"], json!({"anthropic":null,"openai":null}));
+        let reset = json!({"access_mode":"all","platforms":[],"allowed_pool_ids":[]});
+        assert_eq!(send("PATCH", &url, reset).await.0, StatusCode::OK);
         // Fail after the key row has been written, inside the binding INSERT.
         db.batch_execute("ALTER TABLE api_key_pool_bindings ADD CHECK (pool_id <> 'target')")
             .await

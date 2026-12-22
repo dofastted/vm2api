@@ -11,6 +11,7 @@ use crate::unified::CodexResponseOwner;
 use bytes::Bytes;
 use compact_str::CompactString;
 use dashmap::DashMap;
+use gateway_ir::CodexFileScope;
 use gateway_platform::codex_oauth::{
     CODEX_KERNEL_RESPONSES_PACKED_PATH, CODEX_KERNEL_RESPONSES_PATH, CodexKernelAccount,
     CodexKernelEnvelope, CodexOAuthPayload,
@@ -239,66 +240,52 @@ pub fn normalize_codex_file_id(raw: &str) -> Option<&str> {
     Some(id)
 }
 
-/// Keys whose content names files without loading them: schemas, call arguments (`input` on a
-/// tool call) and citations.
-const FILE_MENTION_KEYS: [&str; 6] = [
-    "parameters",
-    "input_schema",
-    "schema",
-    "arguments",
-    "input",
-    "annotations",
-];
-
 /// Collects every `file_id`, `file_ids` and `sediment://` reference below `value`, wherever it
 /// is nested, so a new content shape cannot slip past the ownership check.
-fn collect_file_ids(key: &str, value: &serde_json::Value, skip: &[&str], out: &mut Vec<String>) {
+fn collect_file_ids(
+    key: &str,
+    value: &serde_json::Value,
+    scope: CodexFileScope,
+    out: &mut Vec<String>,
+) {
     match value {
-        serde_json::Value::String(raw) => {
-            let referenced = match key {
-                "file_id" | "file_ids" => !raw.trim().is_empty(),
-                // Plain text may mention such a URI without loading the file.
-                "text" | "content" | "output" | "input" | "prompt" | "instructions"
-                | "description" | "stdout" | "stderr" => false,
-                _ => gateway_ir::is_sediment_uri_str(raw),
-            };
+        serde_json::Value::String(raw) if scope.references_file(key, raw) => {
             // An ID that cannot be normalized is kept: it is unknown, not absent.
             let id = normalize_codex_file_id(raw).unwrap_or(raw.trim());
-            if referenced && !out.iter().any(|seen| seen == id) {
+            if !out.iter().any(|seen| seen == id) {
                 out.push(id.to_owned());
             }
         }
         serde_json::Value::Array(items) => {
             for item in items {
-                collect_file_ids(key, item, skip, out);
+                collect_file_ids(key, item, scope, out);
             }
         }
         serde_json::Value::Object(map) => {
-            // Hits of a past search. Not under `prompt`, where a caller could name its variables
-            // `type` and `results`.
-            let past_search = !skip.is_empty()
-                && map.get("type").and_then(serde_json::Value::as_str) == Some("file_search_call");
-            for (key, value) in map {
-                if !skip.contains(&key.as_str()) && !(past_search && key == "results") {
-                    collect_file_ids(key, value, skip, out);
-                }
-            }
+            collect_object_file_ids(map, scope, out);
         }
         _ => {}
     }
 }
 
-fn body_file_ids(body: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
-    let mut out = Vec::new();
+fn collect_object_file_ids(
+    body: &serde_json::Map<String, serde_json::Value>,
+    scope: CodexFileScope,
+    out: &mut Vec<String>,
+) {
+    let past_search =
+        body.get("type").and_then(serde_json::Value::as_str) == Some("file_search_call");
     for (key, value) in body {
-        match key.as_str() {
-            // Caller data, never loaded.
-            "metadata" | "client_metadata" => {}
-            // Callers choose the names of prompt variables, so none may be skipped.
-            "prompt" => collect_file_ids(key, value, &[], &mut out),
-            _ => collect_file_ids(key, value, &FILE_MENTION_KEYS, &mut out),
+        let child = scope.field(key, past_search);
+        if child != CodexFileScope::Mention {
+            collect_file_ids(key, value, child, out);
         }
     }
+}
+
+fn body_file_ids(body: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_object_file_ids(body, CodexFileScope::Body, &mut out);
     out
 }
 
@@ -314,7 +301,7 @@ pub(crate) fn outbound_file_ids(payload: &CodexOAuthPayload) -> Vec<String> {
     }
     let mut out = Vec::new();
     for value in payload.input.iter().chain(&payload.tools) {
-        collect_file_ids("", value, &FILE_MENTION_KEYS, &mut out);
+        collect_file_ids("", value, CodexFileScope::Content, &mut out);
     }
     out
 }

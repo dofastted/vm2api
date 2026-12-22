@@ -30,6 +30,7 @@ gateway-proto.workspace = true
 gateway-risk.workspace = true
 gateway-sanitize.workspace = true
 gateway-store.workspace = true
+gateway-translation.workspace = true
 gateway-upstream.workspace = true
 hmac.workspace = true
 http.workspace = true

@@ -1,7 +1,10 @@
 import { queryOptions } from '@tanstack/react-query'
 import type {
+  ClaudeTranslationConfig,
+  ClaudeTranslationPlugin,
   OpenAiDegradedConfig,
   PluginDetail,
+  PluginDetailResponse,
   PluginListResponse,
   PluginRunResponse,
 } from '@/types/panel-plugins'
@@ -21,7 +24,7 @@ export function pluginDetailQueryOptions(id: string, runsLimit = 50) {
   return queryOptions({
     queryKey: ['panel', 'plugins', id, runsLimit],
     queryFn: () =>
-      api<PluginDetail>(
+      api<PluginDetailResponse>(
         `/api/panel/plugins/${encodeURIComponent(id)}?runs_limit=${runsLimit}`
       ),
     enabled: Boolean(id),
@@ -37,6 +40,59 @@ export function updatePlugin(
     method: 'PUT',
     body: JSON.stringify(payload),
   })
+}
+
+/** What `claude-translation` saves: its writable settings, a key to store, or both. */
+export type ClaudeTranslationPatch = Partial<
+  Omit<
+    ClaudeTranslationConfig,
+    'has_key' | 'key_source' | 'key_locked' | 'can_store'
+  >
+> & {
+  /** Stored encrypted. Left out keeps the key in force. */
+  api_key?: string
+  /** Forget the saved key. */
+  clear_key?: boolean
+}
+
+/** `PUT` of `claude-translation`: saves a patch and returns the plugin as saved. */
+export function updateClaudeTranslation(
+  id: string,
+  payload: ClaudeTranslationPatch
+) {
+  return api<ClaudeTranslationPlugin>(
+    `/api/panel/plugins/${encodeURIComponent(id)}`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }
+  )
+}
+
+/** A test changes nothing: `connect` tries the key alone, `preview` translates `text`. */
+export type ClaudeTranslationPreview = ClaudeTranslationPatch &
+  ({ action: 'connect' } | { action: 'preview'; text: string })
+
+/** The reply of a test. */
+export type ClaudeTranslationPreviewReply = {
+  plugin_id: string
+  text: string
+  /** The text needs no translation in that direction. */
+  skipped: boolean
+}
+
+/** `run` of `claude-translation`: tries a patch without saving it. */
+export function previewClaudeTranslation(
+  id: string,
+  body: ClaudeTranslationPreview
+) {
+  return api<ClaudeTranslationPreviewReply>(
+    `/api/panel/plugins/${encodeURIComponent(id)}/run`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }
+  )
 }
 
 export function runPlugin(id: string, vmId?: string) {
