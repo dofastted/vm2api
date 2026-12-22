@@ -199,7 +199,8 @@ export function DetailDialog({
           <Alert variant='destructive'>
             <AlertTitle>上次操作失败</AlertTitle>
             <AlertDescription className='break-words'>
-              {job.error}
+              <p>{job.error}</p>
+              {job.notice ? <p>{job.notice}</p> : null}
             </AlertDescription>
           </Alert>
         ) : job?.status === 'done' ? (

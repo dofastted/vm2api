@@ -411,8 +411,10 @@ impl Step {
         self.0.lock().machine = Some(container.to_string());
     }
 
-    fn notice(&self, text: impl Into<String>) {
-        self.0.lock().notice = Some(text.into());
+    /// Added to what is already there: a resize can have two things to tell.
+    fn notice(&self, text: impl AsRef<str>) {
+        let mut job = self.0.lock();
+        job.notice.get_or_insert_default().push_str(text.as_ref());
     }
 }
 
@@ -642,7 +644,7 @@ impl Machines {
             });
             if is_kvm && action != "start" {
                 // Docker's own restart has no way to give the guest the time it needs.
-                kvm::stop(&docker, &cid).await?;
+                kvm::stop(&docker, &cid, &step).await?;
                 return match action {
                     "stop" => Ok(()),
                     _ => kvm::start(&docker, &cid).await,
@@ -953,14 +955,7 @@ fn start_error(e: EngineError) -> ClusterError {
     if e.message.contains("port is already allocated")
         || e.message.contains("address already in use")
     {
-        // `… Bind for 0.0.0.0:8080 failed: port is already allocated`
-        let port = e
-            .message
-            .split("Bind for ")
-            .nth(1)
-            .and_then(|t| t.split(" failed").next())
-            .and_then(|a| a.rsplit(':').next())
-            .unwrap_or("");
+        let port = refused_port(&e.message).unwrap_or_default();
         return ClusterError::new(
             409,
             "port_in_use",
@@ -968,6 +963,22 @@ fn start_error(e: EngineError) -> ClusterError {
         );
     }
     engine_err(e)
+}
+
+/// The host port a refused start names. Another container has it: `Bind for 0.0.0.0:80 failed`;
+/// another program: `failed to bind host port 0.0.0.0:80/tcp`, `… host port for
+/// 0.0.0.0:80:172.17.0.2:80/tcp` or `listen tcp4 0.0.0.0:80`, depending on Docker's version.
+fn refused_port(message: &str) -> Option<String> {
+    let (_, rest) = ["Bind for", "bind host port", "listen "]
+        .iter()
+        .find_map(|m| message.split_once(m))?;
+    let address = rest.split_whitespace().find(|w| w.contains(':'))?;
+    // Past the address, which can be IPv6: `[::]:80`, or `:::80`.
+    let port = match (address.split_once("]:"), address.strip_prefix(":::")) {
+        (Some((_, port)), _) | (None, Some(port)) => port,
+        (None, None) => address.split_once(':')?.1,
+    };
+    Some(port.chars().take_while(char::is_ascii_digit).collect())
 }
 
 async fn create_docker(docker: &HostEngine, spec: &CreateSpec, step: &Step) -> ClusterResult<()> {
@@ -1047,10 +1058,22 @@ async fn after_start(docker: &HostEngine, id: &str) -> Option<String> {
     let doc = doc.as_ref().map(to_serde).unwrap_or_default();
     let state = doc.get("State").cloned().unwrap_or_default();
     let is = |k: &str| state.get(k).and_then(Value::as_bool);
+    let restarted = doc.get("RestartCount").and_then(Value::as_i64) > Some(0);
+    let last = async {
+        let last = last_lines(docker, id, 5, None).await.join(" ");
+        match last.trim_start_matches("@fail ") {
+            "" => String::new(),
+            last => format!("：{last}"),
+        }
+    };
     // `Running` is also true while Docker waits to restart it.
     match (is("Running"), is("Restarting")) {
         (None, _) => return Some(UNSURE.to_string()),
-        (Some(true), None | Some(false)) => return None,
+        (Some(true), None | Some(false)) if !restarted => return None,
+        // Up for a moment between two crashes: `ExitCode` is not the last one's now.
+        (Some(true), None | Some(false)) => {
+            return Some(format!("机器建好了，但启动后在反复重启{}", last.await));
+        }
         _ => {}
     }
     let code = state.get("ExitCode").and_then(Value::as_i64);
@@ -1060,12 +1083,10 @@ async fn after_start(docker: &HostEngine, id: &str) -> Option<String> {
                 .to_string(),
         );
     }
-    let last = last_lines(docker, id, 5, None).await;
     Some(format!(
-        "机器建好了，但启动后退出了（退出码 {}）{}{}",
+        "机器建好了，但启动后退出了（退出码 {}）{}",
         code.map_or("未知".to_string(), |c| c.to_string()),
-        if last.is_empty() { "" } else { "：" },
-        last.join(" ").trim_start_matches("@fail ")
+        last.await
     ))
 }
 

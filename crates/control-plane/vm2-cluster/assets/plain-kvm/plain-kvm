@@ -8,6 +8,9 @@ set -uo pipefail
 step() { printf '@step %s\n' "$1"; }
 fail() { printf '@fail %s\n' "$1"; exit 1; }
 
+# The disk's size, for the panel. Never half written: the panel reads it at any time.
+note_size() { printf '%s' "$DISK_GB" >/vm/disk-gb.part && mv /vm/disk-gb.part /vm/disk-gb; }
+
 prepare() {
   local name=${IMAGE_URL##*/} sums want base part got pid total have err
   local headers=/tmp/headers errors=/tmp/errors
@@ -26,7 +29,7 @@ prepare() {
   if [[ -f $base ]]; then
     step "核对已下载的系统镜像"
     got=$("$SUMS_TOOL" "$base" | cut -d' ' -f1)
-    [[ $got == "$want" ]] || rm -f "$base"
+    [[ $got == "$want" ]] || rm -f "$base" || fail "缓存的系统镜像已损坏，但删不掉，没有用它建机"
   fi
   if [[ ! -f $base ]]; then
     rm -f "$part" "$headers"
@@ -61,7 +64,7 @@ prepare() {
   err=$({ cp --reflink=auto "$base" /vm/disk.part \
     && qemu-img resize -q -f qcow2 /vm/disk.part "${DISK_GB}G" \
     && mv /vm/disk.part /vm/disk.qcow2 \
-    && printf '%s' "$DISK_GB" >/vm/disk-gb; } 2>&1) || fail "准备虚拟机磁盘失败：$err"
+    && note_size; } 2>&1) || fail "准备虚拟机磁盘失败：$err"
 
   local seed
   seed=$(mktemp -d)
@@ -75,7 +78,7 @@ prepare() {
 grow() {
   local err
   err=$({ qemu-img resize -q -f qcow2 /vm/disk.qcow2 "${DISK_GB}G" \
-    && printf '%s' "$DISK_GB" >/vm/disk-gb; } 2>&1) || fail "扩大磁盘失败：$err"
+    && note_size; } 2>&1) || fail "扩大磁盘失败：$err"
 }
 
 # qmp <socket> <command>...: sends the commands, prints QEMU's answers.
@@ -110,7 +113,7 @@ run() {
     exec setpriv --reuid=vm --regid=vm --clear-groups "$0" run
   fi
 
-  local cpus memory forwards='' f qemu code=1 i
+  local cpus memory forwards='' f qemu code=1 cut=0 i
   size
   for f in $FORWARDS; do forwards+=",hostfwd=${f%:*}::${f#*:}-:${f#*:}"; done
   rm -f /run/vm/*.sock
@@ -128,7 +131,8 @@ run() {
   qemu=$!
 
   # Ask the guest to shut down, again every few seconds: one that is still booting misses it.
-  # `quit` right before Docker's own deadline still flushes the disk.
+  # `quit` right before Docker's own deadline still flushes what QEMU has, not what the guest has:
+  # that ends with 137, as when Docker cuts it off, so the panel can tell the operator.
   shut_down() {
     local end=$((SECONDS + STOP_SECONDS - 10))
     trap '' TERM INT
@@ -139,6 +143,8 @@ run() {
         sleep 1
       done
     done
+    kill -0 "$qemu" 2>/dev/null || return
+    cut=1
     qmp stop '{"execute":"quit"}' >/dev/null
   }
   trap shut_down TERM INT
@@ -147,6 +153,7 @@ run() {
     code=$?
   done
   wait "$qemu" 2>/dev/null && code=0
+  ((cut)) && code=137
   exit "$code"
 }
 

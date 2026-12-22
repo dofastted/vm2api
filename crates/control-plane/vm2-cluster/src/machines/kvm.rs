@@ -36,6 +36,11 @@ const SSH_PORTS: std::ops::Range<u32> = 12_200..13_000;
 const OVERHEAD_MB: f64 = 256.0;
 /// How long a guest has to shut down before it is cut off.
 const STOP_SECONDS: u32 = 90;
+/// What the container ends with when the guest did not shut down in time, whether the script cut it
+/// off or Docker did.
+const CUT_OFF: i64 = 137;
+/// A helper that did not say how it ended: what it worked on may be half done.
+const UNCLEAR: &str = "helper_unclear";
 const GIB: f64 = 1024.0 * MIB;
 const MIN_MEMORY_MB: f64 = 512.0;
 const MIN_DISK_GB: f64 = 5.0;
@@ -252,17 +257,22 @@ pub(super) fn kvm_spec(
 }
 
 /// A helper on a machine's disk (`prepare` / `grow`): an ordinary user, no device, no capability.
-fn helper_body(id: &str, command: &str, env: Vec<String>) -> Value {
+/// Only `prepare` gets the shared images.
+fn helper_body(image: &str, id: &str, command: &str, env: Vec<String>) -> Value {
+    let mut mounts = vec![json!({
+        "Type": "volume", "Source": format!("{VOLUME_PREFIX}{id}"), "Target": DISK_DIR,
+    })];
+    if command == "prepare" {
+        mounts.push(json!({
+            "Type": "volume", "Source": CACHE_VOLUME, "Target": "/images",
+            "VolumeOptions": { "Labels": { LABEL_CACHE: "1" } },
+        }));
+    }
     json!({
-        "Image": runtime_image(), "Cmd": [command], "User": "vm", "Env": env,
+        "Image": image, "Cmd": [command], "User": "vm", "Env": env,
         "Labels": { LABEL_KIND: HELPER, LABEL_ID: id },
         "HostConfig": {
-            "CapDrop": ["ALL"], "SecurityOpt": ["no-new-privileges"],
-            "Mounts": [
-                { "Type": "volume", "Source": format!("{VOLUME_PREFIX}{id}"), "Target": DISK_DIR },
-                { "Type": "volume", "Source": CACHE_VOLUME, "Target": "/images",
-                    "VolumeOptions": { "Labels": { LABEL_CACHE: "1" } } },
-            ],
+            "CapDrop": ["ALL"], "SecurityOpt": ["no-new-privileges"], "Mounts": mounts,
         },
     })
 }
@@ -368,7 +378,9 @@ async fn probe(docker: &HostEngine) -> ClusterResult<f64> {
 }
 
 /// Runs a throwaway container to its end and removes it in every case → its exit code and last
-/// lines. `on_lines` sees the output while it runs.
+/// lines. `on_lines` sees the output while it runs. A read of its state that fails is tried again
+/// until `timeout`: it may be in the middle of writing a disk. The error is [`UNCLEAR`] when it
+/// started, or may have, and its end was not seen.
 async fn run_helper(
     docker: &HostEngine,
     body: &Value,
@@ -384,18 +396,24 @@ async fn run_helper(
         docker
             .container_action(&id, "start", None)
             .await
-            .map_err(engine_err)?;
+            .map_err(|e| match e.is_unreachable() {
+                true => ClusterError::new(e.status, UNCLEAR, e.message),
+                false => engine_err(e),
+            })?;
         let mut pause = Duration::from_millis(200);
         loop {
             tokio::time::sleep(pause).await;
             pause = Duration::from_secs(1);
-            let doc = docker
-                .inspect_container(&id)
-                .await
-                .map_err(engine_err)?
-                .as_ref()
-                .map(to_serde)
-                .ok_or_else(|| ClusterError::new(502, "helper_gone", "准备用的容器被删掉了"))?;
+            let doc = match docker.inspect_container(&id).await {
+                Ok(Some(doc)) => to_serde(&doc),
+                Ok(None) => {
+                    return Err(ClusterError::new(502, UNCLEAR, "准备用的容器被删掉了"));
+                }
+                Err(e) => {
+                    tracing::warn!(target: "machines", container = %id, "helper not read: {}", e.message);
+                    continue;
+                }
+            };
             // Read after the state: a finished container's output is complete.
             let lines = last_lines(docker, &id, 20, Some(false)).await;
             on_lines(&lines);
@@ -407,7 +425,7 @@ async fn run_helper(
     };
     let out = tokio::time::timeout(timeout, run)
         .await
-        .unwrap_or_else(|_| Err(ClusterError::new(504, "helper_timeout", "等太久了，已停止")));
+        .unwrap_or_else(|_| Err(ClusterError::new(504, UNCLEAR, "等太久了，已停止")));
     if let Err(e) = docker.remove_container(&id, true, true).await {
         tracing::warn!(target: "machines", container = %id, "helper not removed: {}", e.message);
     }
@@ -432,7 +450,26 @@ async fn disk_job(docker: &HostEngine, body: &Value, step: &Step) -> ClusterResu
         .find_map(|l| l.strip_prefix("@fail "))
         .or(lines.last().map(String::as_str))
         .unwrap_or("没有说明原因");
-    Err(ClusterError::new(502, "machine_disk_failed", why))
+    // The script's own `fail` ends with 1. Anything else (killed, say) cut it short somewhere.
+    Err(match code {
+        1 => ClusterError::new(502, "machine_disk_failed", why),
+        _ => ClusterError::new(502, UNCLEAR, format!("{why}（退出码 {code}）")),
+    })
+}
+
+/// Refuses a volume that only has the name of the shared image cache. None yet is fine: the
+/// helper's mount makes it, with the label.
+async fn own_cache(docker: &HostEngine) -> ClusterResult<()> {
+    match volume(docker, CACHE_VOLUME).await? {
+        Some(doc) if label(&doc, LABEL_CACHE) != Some("1") => Err(ClusterError::new(
+            409,
+            "cache_not_ours",
+            format!(
+                "数据卷 {CACHE_VOLUME} 不是「机器」页创建的，不能用来放系统镜像。请改名或删掉它再试"
+            ),
+        )),
+        _ => Ok(()),
+    }
 }
 
 async fn ensure_runtime(docker: &HostEngine, lock: &BuildLock, step: &Step) -> ClusterResult<()> {
@@ -671,11 +708,13 @@ impl Machines {
             move |step| async move {
                 let made = async {
                     ensure_runtime(&docker, &me.build, &step).await?;
+                    own_cache(&docker).await?;
                     step.set("创建机器");
                     // The container first: from here on a panel restart leaves something the list shows.
                     let mut cid = create_named(&docker, &spec, &step).await?;
                     let env = prepare_env(system, &jid, &name, &key, &size);
-                    disk_job(&docker, &helper_body(&jid, "prepare", env), &step).await?;
+                    let helper = helper_body(&spec.image, &jid, "prepare", env);
+                    disk_job(&docker, &helper, &step).await?;
                     let (mut port, mut taken) = (port, wanted);
                     while let Err(e) = first_start(&docker, &cid, &step).await {
                         // Something outside Docker holds the port we picked: take the next one.
@@ -727,18 +766,34 @@ impl Machines {
             let was_up = doc.pointer("/State/Running").and_then(Value::as_bool) == Some(true);
             if was_up {
                 step.set("正在关机");
-                stop(&docker, &cid).await?;
+                stop(&docker, &cid, &step).await?;
             }
             let change = async {
                 if size.disk_gb > now {
                     step.set("正在扩大磁盘");
                     let env = vec![format!("DISK_GB={}", size.disk_gb)];
-                    disk_job(&docker, &helper_body(&id, "grow", env), &step).await?;
+                    // The machine's own image: the current one may never have been built here.
+                    let image = doc.pointer("/Config/Image").and_then(Value::as_str);
+                    let helper = helper_body(image.unwrap_or(""), &id, "grow", env);
+                    disk_job(&docker, &helper, &step).await?;
                 }
                 step.set("正在改大小");
                 update_limits(&docker, &cid, kvm_limits(&size), &step).await
             };
             let changed = change.await;
+            if let Err(e) = &changed
+                && e.is(UNCLEAR)
+            {
+                // The disk may be half changed: whether to boot from it is the operator's call.
+                return Err(ClusterError::new(
+                    e.status,
+                    &e.code,
+                    format!(
+                        "扩大磁盘没有明确结果：{}。没有自动开机，可以再改一次大小，或者自己开机",
+                        e.message
+                    ),
+                ));
+            }
             if was_up {
                 // Also after a failed change: the machine was running.
                 step.set("正在开机");
@@ -792,14 +847,39 @@ impl Machines {
         let doc = own_volume(&docker, name, &id)
             .await?
             .ok_or_else(not_found)?;
+        no_machine(&docker, &id).await?;
         let title = label(&doc, LABEL_NAME).unwrap_or(name);
         let row = json!({ "Id": name, "Name": title, "Labels": doc.get("Labels") });
         self.machine_job(host, &row, "delete", move |name, step| async move {
             step.set("正在删除");
-            sweep(&docker, &id).await?;
+            // From here on no other job of this machine can start: what is there now stays.
+            for helper in no_machine(&docker, &id).await? {
+                docker
+                    .remove_container(&helper, true, true)
+                    .await
+                    .map_err(engine_err)?;
+            }
+            // Without force: Docker refuses while any container still has it.
             remove_disk(&docker, &name, &id).await
         })
     }
+}
+
+/// The helpers left on the disk of machine `id`. Refused while the machine itself is there: the page
+/// that called its disk a leftover is outdated.
+async fn no_machine(docker: &HostEngine, id: &str) -> ClusterResult<Vec<String>> {
+    let rows = containers_with(docker, &format!("{LABEL_ID}={id}")).await?;
+    let helper = |r: &Value| label(r, LABEL_KIND) == Some(HELPER) && label(r, LABEL_ID) == Some(id);
+    if !rows.iter().all(helper) {
+        return Err(ClusterError::new(
+            409,
+            "machine_exists",
+            "这块磁盘的机器还在，没有删除任何东西，请刷新后再看",
+        ));
+    }
+    rows.iter()
+        .map(|r| full_id(r).map(str::to_string))
+        .collect()
 }
 
 /// [`check_current`] for a KVM machine → its disk in GB.
@@ -834,10 +914,23 @@ pub(super) async fn start(docker: &HostEngine, id: &str) -> ClusterResult<()> {
         .map_err(start_error)
 }
 
-/// Asks the guest to shut down; Docker cuts it off only after [`STOP_SECONDS`].
-pub(super) async fn stop(docker: &HostEngine, id: &str) -> ClusterResult<()> {
+/// Asks the guest to shut down; it is cut off only after [`STOP_SECONDS`], and the operator is told.
+pub(super) async fn stop(docker: &HostEngine, id: &str, step: &Step) -> ClusterResult<()> {
     docker
         .container_action(id, "stop", Some(STOP_SECONDS))
         .await
-        .map_err(engine_err)
+        .map_err(engine_err)?;
+    let doc = docker.inspect_container(id).await.ok().flatten();
+    let code = doc
+        .as_ref()
+        .map(to_serde)
+        .and_then(|d| d.pointer("/State/ExitCode")?.as_i64());
+    match code {
+        Some(CUT_OFF) => {
+            step.notice("虚拟机没有正常关机，已强制断电，没写入磁盘的数据可能丢失。");
+        }
+        Some(_) => {}
+        None => step.notice("虚拟机已经关机，但没能确认是不是正常关机。"),
+    }
+    Ok(())
 }

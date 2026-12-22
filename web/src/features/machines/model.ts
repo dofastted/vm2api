@@ -136,15 +136,22 @@ const systemOf = (m: Machine) => SYSTEMS.find((s) => s.id === m.os)
 export const sourceOf = (m: Machine) =>
   m.kind === 'kvm' ? (systemOf(m)?.name ?? m.os ?? 'KVM') : m.image
 
-/** 登录命令。SSH 确认有响应之前为 null。 */
+/**
+ * 登录命令。SSH 确认有响应之前为 null。删掉的机器的端口会给后来的机器用：主机密钥按机器记，
+ * 不按端口记，否则 ssh 会当成密钥被换掉而拒绝登录。
+ */
 export function sshCommand(
   m: Machine,
   usage: MachineUsage | null | undefined,
   address: string
 ): string | null {
   const user = systemOf(m)?.user
-  return m.state === 'running' && usage?.ssh && m.ssh_port && user
-    ? `ssh -p ${m.ssh_port} ${user}@${address}`
+  return m.state === 'running' &&
+    usage?.ssh &&
+    m.ssh_port &&
+    m.machine_id &&
+    user
+    ? `ssh -p ${m.ssh_port} ${user}@${address} -o HostKeyAlias=${m.machine_id}`
     : null
 }
 
