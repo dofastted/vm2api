@@ -1,62 +1,55 @@
 use super::*;
 
 #[test]
-fn gemini_continuation_requires_one_idle_owner_and_a_complete_batch() {
+fn gemini_switched_continuation_requires_one_idle_owner_and_the_complete_batch() {
     let store = crate::unified::GeminiToolContinuationStore::new();
-    let scoped = store.scoped(Some("user:one"), "pool", "key", "session");
+    let lineage = crate::unified::GeminiConversationLineageStore::new();
+    let scope = |owner, pool, key| {
+        gateway_platform::gemini_native::derive_scoped_gemini_conversation_id(
+            Some(owner),
+            Some(pool),
+            Some(key),
+            "",
+            "",
+        )
+    };
+    let caller = scope("one", "pool", "key");
     let call = |id: &str| gateway_platform::gemini_native::GeminiObservedToolCall {
         call_id: id.to_owned(),
         raw_call_id: Some(format!("raw_{id}")),
         name: "read".into(),
     };
-    let ids = ["raw_second".to_owned(), "first".to_owned()];
     let batch = [call("first"), call("second")];
-    scoped.record("a", "conv_one", None, "parent", &batch, &[]);
-    assert!(scoped.resolve_by_call_ids(&ids[..1]).is_none());
-    assert!(
-        scoped
-            .resolve_by_call_ids(&["first".into(), "raw_first".into()])
-            .is_none()
-    );
+    let ids = ["raw_second".to_owned(), "first".to_owned()];
+    let record = || store.record_with_scope(&caller, "a", "conv_one", None, "parent", &batch, &[]);
+    let resume = |acct: &str, scope: &str, ids: &[String], count| {
+        store.try_resume_switched(&lineage, acct, scope, ids, count)
+    };
+    record();
+    assert!(resume("b", &caller, &ids, 2).is_none());
     for other in [
-        store.scoped(Some("user:two"), "pool", "key", "session"),
-        store.scoped(Some("user:one"), "pool", "other", "session"),
+        scope("two", "pool", "key"),
+        scope("one", "other", "key"),
+        scope("one", "pool", "other"),
     ] {
-        assert!(other.resolve_by_call_ids(&ids).is_none());
-        other.record("b", "conv_two", None, "other", &batch, &[]);
-        assert_eq!(other.resolve_by_call_ids(&ids).unwrap().account_id, "b");
+        assert!(resume("a", &other, &ids, 2).is_none());
     }
-    assert_eq!(
-        scoped.resolve_by_call_ids(&ids).unwrap().conversation_id,
-        "conv_one"
-    );
-    let other = store.scoped(Some("user:one"), "pool", "key", "other");
-    assert!(other.resolve_by_call_ids(&ids).is_none());
-    let anonymous = store.scoped(Some("user:one"), "pool", "key", "");
-    assert_eq!(
-        anonymous.resolve_by_call_ids(&ids).unwrap().conversation_id,
-        "conv_one"
-    );
-    other.record("a", "conv_other", None, "other", &batch, &[]);
-    assert!(anonymous.resolve_by_call_ids(&ids).is_none());
-    assert!(other.resolve_by_call_ids(&ids).is_none());
-    scoped.record("a", "conv_two", None, "other", &[call("first")], &[]);
-    assert!(scoped.resolve_by_call_ids(&ids).is_none());
-    assert!(scoped.resolve_by_call_ids(&ids[1..]).is_none());
-
-    let lineage = crate::unified::GeminiConversationLineageStore::default();
-    let lease = lineage.reserve_conv_inflight("a", "conv_one").unwrap();
-    assert!(lineage.reserve_conv_inflight("a", "conv_one").is_none());
-    assert_ne!(
-        lineage
-            .resolve_conversation_id("a", "conv_one", &[], false, true, &ids[..1], 1, None)
-            .routed_conv_id,
-        "conv_one"
-    );
+    assert!(resume("a", &caller, &[], 2).is_none());
+    assert!(resume("a", &caller, &ids[..1], 1).is_none());
+    assert!(resume("a", &caller, &ids, 3).is_none());
+    for other in ["first", "raw_first", "missing"] {
+        assert!(resume("a", &caller, &["first".into(), other.into()], 2).is_none());
+    }
+    let (entry, lease) = resume("a", &caller, &ids, 2).unwrap();
+    assert_eq!(entry.conversation_id, "conv_one");
+    assert!(resume("a", &caller, &ids, 2).is_none());
     drop(lease);
-    assert!(lineage.reserve_conv_inflight("a", "conv_one").is_some());
-    lineage.mark_conv_conflicted("a", "conv_one", "conv_one");
-    assert!(lineage.reserve_conv_inflight("a", "conv_one").is_none());
+    assert!(resume("a", &caller, &ids, 2).is_some());
+
+    // Even if the direct index points at the complete batch, another conversation owns one ID.
+    store.record("a", "conv_two", None, "other", &[call("first")], &[]);
+    record();
+    assert!(resume("a", &caller, &ids, 2).is_none());
 }
 
 pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_protocols_and_3_meta_shapes()
@@ -81,17 +74,13 @@ pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_pro
     let addr = listener.local_addr().unwrap();
     let srv_scripted = Arc::clone(&scripted);
     let srv_captured = Arc::clone(&captured);
-    let release_eof = Arc::new(tokio::sync::Notify::new());
-    let server_eof = release_eof.clone();
     let server = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let server_eof = server_eof.clone();
             let scripted = Arc::clone(&srv_scripted);
             let captured = Arc::clone(&srv_captured);
             tokio::spawn(async move {
                 let io = TokioIo::new(stream);
                 let svc = service_fn(move |req: Request<Incoming>| {
-                    let server_eof = server_eof.clone();
                     let scripted = Arc::clone(&scripted);
                     let captured = Arc::clone(&captured);
                     async move {
@@ -131,24 +120,11 @@ pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_pro
                         for (k, v) in reply.headers {
                             builder = builder.header(k, v);
                         }
-                        let hold = reply.sse_body.contains("call_a1");
-                        let frames =
-                            futures_util::stream::unfold(Some(reply.sse_body), move |body| {
-                                let server_eof = server_eof.clone();
-                                async move {
-                                    if let Some(body) = body {
-                                        return Some((
-                                            Ok::<_, Infallible>(Frame::data(Bytes::from(body))),
-                                            None,
-                                        ));
-                                    }
-                                    if hold {
-                                        server_eof.notified().await;
-                                    }
-                                    None
-                                }
-                            });
-                        Ok::<_, Infallible>(builder.body(StreamBody::new(frames)).unwrap())
+                        Ok::<_, Infallible>(
+                            builder
+                                .body(http_body_util::Full::new(Bytes::from(reply.sse_body)))
+                                .unwrap(),
+                        )
                     }
                 });
                 let _ = hyper_http1::Builder::new().serve_connection(io, svc).await;
@@ -339,31 +315,16 @@ pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_pro
         panic!("expected stream");
     };
     assert!(s1.headers.get("x-vm2api-local-tool-drain").is_none());
-    let mut first_rx = s1.body_rx;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while let Some(chunk) = first_rx.recv().await {
-            if String::from_utf8_lossy(&chunk).contains("message_stop") {
-                return;
-            }
-        }
-        panic!("missing terminal frame");
-    })
-    .await
-    .unwrap();
-    let active = captured.lock().unwrap()[0]
-        .envelope_conv_id
-        .clone()
-        .unwrap();
-    assert!(
-        runner
-            .gemini_conversation_lineage()
-            .reserve_conv_inflight("gem-a", &active)
-            .is_none()
-    );
-    assert_eq!(engine.health().active_leases, 1);
+    let _ = collect_rx_bytes(s1.body_rx).await;
+    wait_until_zero_leases(&engine, 500).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(log_sink.usage.lock().unwrap().len(), 1);
+    assert_eq!(log_sink.attempts.lock().unwrap().len(), 1);
+    assert_eq!(auth_store.deltas.lock().unwrap().len(), 1);
+    assert_eq!(log_sink.merges.lock().unwrap().len(), 0);
 
     // Turn 2 (header-based local_tool_drain, stateless caller)
-    let continuation = runner
+    let out2 = runner
         .execute_unified(UnifiedRequestContext {
             request_id: CompactString::const_new("req-anth-2"),
             endpoint_kind: InboundEndpointKind::AnthropicMessages,
@@ -388,23 +349,8 @@ pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_pro
             client_ip: None,
             device_id: None,
             enabled_platforms: EnabledTargetPlatforms::all(),
-        });
-    tokio::pin!(continuation);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(40), &mut continuation)
-            .await
-            .is_err()
-    );
-    assert_eq!(captured.lock().unwrap().len(), 1);
-    release_eof.notify_one();
-    let _ = collect_rx_bytes(first_rx).await;
-    assert_eq!(log_sink.usage.lock().unwrap().len(), 1);
-    assert_eq!(log_sink.attempts.lock().unwrap().len(), 1);
-    assert_eq!(auth_store.deltas.lock().unwrap().len(), 1);
-    assert_eq!(log_sink.merges.lock().unwrap().len(), 0);
-    let out2 = tokio::time::timeout(Duration::from_secs(2), continuation)
+        })
         .await
-        .unwrap()
         .unwrap();
     let UnifiedExecutionOutcome::Stream(s2) = out2 else {
         panic!("expected stream");
@@ -528,7 +474,6 @@ pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_pro
     assert!(
         runner
             .gemini_tool_continuations()
-            .scoped(Some("user:user_1"), "__virtual_gemini__", "ak_gem_cont", "")
             .resolve_by_conv_id("conv_anth_1")
             .is_none()
     );
@@ -681,14 +626,7 @@ pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_pro
     let UnifiedExecutionOutcome::Stream(rs1) = r1 else {
         panic!("expected stream");
     };
-    let output = collect_rx_bytes(rs1.body_rx).await;
-    let previous_id = std::str::from_utf8(&output)
-        .unwrap()
-        .lines()
-        .filter_map(|line| line.strip_prefix("data: "))
-        .filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
-        .find_map(|event| event["response"]["id"].as_str().map(str::to_owned))
-        .unwrap();
+    let _ = collect_rx_bytes(rs1.body_rx).await;
     wait_until_zero_leases(&engine, 500).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
 
@@ -704,8 +642,9 @@ pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_pro
                     "model": "gemini-3-pro",
                     "stream": true,
                     "tools": resp_tools,
-                    "previous_response_id": previous_id,
                     "input": [
+                        {"role": "user", "content": "find docs"},
+                        {"type": "function_call", "call_id": "call_r1", "name": "search_docs", "arguments": "{\"q\":\"rust\"}"},
                         {"type": "function_call_output", "call_id": "call_r1", "output": "hit"}
                     ]
                 }))
@@ -721,16 +660,6 @@ pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_pro
     let UnifiedExecutionOutcome::Stream(rs2) = r2 else {
         panic!("expected stream");
     };
-    assert_eq!(
-        captured
-            .lock()
-            .unwrap()
-            .last()
-            .unwrap()
-            .envelope_conv_id
-            .as_deref(),
-        Some("conv_resp_1")
-    );
     assert_eq!(
         rs2.headers
             .get("x-vm2api-local-tool-drain")
@@ -986,21 +915,18 @@ pub(super) async fn gemini_tool_continuation_negative_guards_never_false_fold() 
     };
 
     let seed_binding = |call_id: &str, acct: &str| {
-        runner
-            .gemini_tool_continuations()
-            .scoped(Some("user:user_1"), "__virtual_gemini__", "ak_neg", "")
-            .record(
-                acct,
-                "conv_neg_1",
-                Some("sess_neg"),
-                "req-parent-neg",
-                &[gateway_platform::gemini_native::GeminiObservedToolCall {
-                    call_id: call_id.to_owned(),
-                    raw_call_id: Some(call_id.to_owned()),
-                    name: "read_file".to_owned(),
-                }],
-                &[],
-            );
+        runner.gemini_tool_continuations().record(
+            acct,
+            "conv_neg_1",
+            Some("sess_neg"),
+            "req-parent-neg",
+            &[gateway_platform::gemini_native::GeminiObservedToolCall {
+                call_id: call_id.to_owned(),
+                raw_call_id: Some(call_id.to_owned()),
+                name: "read_file".to_owned(),
+            }],
+            &[],
+        );
     };
     let run_tool_result_turn = |req_id: &'static str, call_id: &'static str| {
         let runner = &runner;
@@ -2259,41 +2185,6 @@ pub(super) async fn gemini_lineage_isolates_concurrent_branches_and_preserves_mu
 }
 
 pub(super) async fn gemini_cold_start_400_self_heals_once_on_same_slot_without_reset_or_ban() {
-    #[derive(Default)]
-    struct SettleAtAdmission {
-        pending: Mutex<
-            Option<(
-                crate::unified::GeminiToolContinuationStore,
-                crate::unified::GeminiToolContinuationEntry,
-            )>,
-        >,
-    }
-
-    #[async_trait]
-    impl PreDispatchGate for SettleAtAdmission {
-        async fn evaluate(
-            &self,
-            _: &PreDispatchInput<'_>,
-        ) -> Result<PreDispatchDecision, RiskError> {
-            Ok(PreDispatchDecision::Allow)
-        }
-
-        fn evaluate_admission(&self, _: &PreDispatchInput<'_>) -> Option<PreDispatchDecision> {
-            // Admission runs after ingress looks up the IDs and before the attempt is built.
-            if let Some((store, batch)) = self.pending.lock().unwrap().take() {
-                store.record(
-                    &batch.account_id,
-                    &batch.conversation_id,
-                    batch.session_id.as_deref(),
-                    &batch.parent_request_id,
-                    &batch.pending_tool_calls,
-                    &[],
-                );
-            }
-            None
-        }
-    }
-
     #[derive(Debug, Clone)]
     struct SeenReq {
         conv_id: String,
@@ -2306,9 +2197,7 @@ pub(super) async fn gemini_cold_start_400_self_heals_once_on_same_slot_without_r
         PreCommitSseNoMatch,
         Ownership,
         ResumeAfterFailover,
-        LateBinding,
         DifferentAccount,
-        DifferentSession,
     }
 
     for (stream, mode) in [
@@ -2317,17 +2206,13 @@ pub(super) async fn gemini_cold_start_400_self_heals_once_on_same_slot_without_r
         (false, MismatchMode::PreCommitSseNoMatch),
         (true, MismatchMode::PreCommitSseNoMatch),
         (false, MismatchMode::ResumeAfterFailover),
-        (false, MismatchMode::LateBinding),
+        (true, MismatchMode::ResumeAfterFailover),
         (false, MismatchMode::DifferentAccount),
-        (false, MismatchMode::DifferentSession),
         (false, MismatchMode::Ownership),
     ] {
         let failover = matches!(
             mode,
-            MismatchMode::ResumeAfterFailover
-                | MismatchMode::LateBinding
-                | MismatchMode::DifferentAccount
-                | MismatchMode::DifferentSession
+            MismatchMode::ResumeAfterFailover | MismatchMode::DifferentAccount
         );
         let stale_base_conv_id =
             gateway_platform::gemini_native::derive_scoped_gemini_conversation_id_with_reset(
@@ -2405,7 +2290,7 @@ pub(super) async fn gemini_cold_start_400_self_heals_once_on_same_slot_without_r
                                         .header("content-type", "application/json")
                                         .body(http_body_util::Full::new(Bytes::from_static(ownership_error)))
                                         .unwrap()),
-                                    MismatchMode::ResumeAfterFailover | MismatchMode::LateBinding | MismatchMode::DifferentAccount | MismatchMode::DifferentSession => unreachable!(),
+                                    MismatchMode::ResumeAfterFailover | MismatchMode::DifferentAccount => unreachable!(),
                                     MismatchMode::Http400Batch => Ok::<_, Infallible>(
                                         Response::builder()
                                             .status(StatusCode::BAD_REQUEST)
@@ -2547,13 +2432,12 @@ pub(super) async fn gemini_cold_start_400_self_heals_once_on_same_slot_without_r
             );
         }
         let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
-        let gate = Arc::new(SettleAtAdmission::default());
         let runner = FailoverRunner::with_config(
             Arc::clone(&engine),
             Arc::new(MockAuthStore::default()),
             Arc::clone(&fleet_arc),
             Arc::new(MockLogSink::default()) as Arc<dyn LogSink>,
-            gate.clone(),
+            Arc::new(NoopPreDispatchGate),
             Arc::new(CragUdsClient::new(
                 PathBuf::from("/virtual"),
                 Arc::clone(&fleet_arc),
@@ -2580,17 +2464,14 @@ pub(super) async fn gemini_cold_start_400_self_heals_once_on_same_slot_without_r
         let make_req = |req_id: &str, messages: serde_json::Value| {
             let mut headers = HeaderMap::new();
             headers.insert("x-session-id", HeaderValue::from_static("sess-cold-v2"));
-            let mut body = serde_json::json!({
+            let body = serde_json::json!({
                 "model": "gemini-3-pro",
                 "stream": stream,
                 "max_tokens": 128,
                 "tools": [{"name": "read_file", "input_schema": {"type": "object"}}],
                 "messages": messages,
             });
-            if matches!(mode, MismatchMode::DifferentSession) {
-                body["cachedContent"] = serde_json::json!("cachedContents/shared");
-            }
-            UnifiedRequestContext {
+            let mut request = UnifiedRequestContext {
                 request_id: CompactString::from(req_id),
                 endpoint_kind: InboundEndpointKind::AnthropicMessages,
                 method: "POST".to_owned(),
@@ -2601,7 +2482,24 @@ pub(super) async fn gemini_cold_start_400_self_heals_once_on_same_slot_without_r
                 client_ip: None,
                 device_id: None,
                 enabled_platforms: EnabledTargetPlatforms::all(),
+            };
+            if failover && stream {
+                request.path = "/v1beta/models/gemini-3-pro:streamGenerateContent?alt=sse".into();
+                request.endpoint_kind = InboundEndpointKind::Gemini {
+                    path_and_query: request.path.clone(),
+                };
+                let mut contents =
+                    vec![serde_json::json!({"role":"user","parts":[{"text":"Read foo.rs"}]})];
+                if req_id == "req-cold-1" {
+                    contents.push(serde_json::json!({"role":"model","parts":[{"functionCall":{"id":"call_cold_1","name":"read_file","args":{"path":"foo.rs"}}}]}));
+                    contents.push(serde_json::json!({"role":"user","parts":[{"functionResponse":{"id":"call_cold_1","name":"read_file","response":{"result":"ok"}}}]}));
+                }
+                request.raw_body = Bytes::from(serde_json::to_vec(&serde_json::json!({
+                    "tools": [{"functionDeclarations": [{"name":"read_file","parameters":{"type":"object"}}]}],
+                    "contents": contents,
+                })).unwrap());
             }
+            request
         };
 
         let t1_messages = serde_json::json!([
@@ -2614,62 +2512,57 @@ pub(super) async fn gemini_cold_start_400_self_heals_once_on_same_slot_without_r
                 .execute_unified(make_req("req-before", serde_json::json!([t1_messages[0]])))
                 .await
                 .unwrap();
-            let UnifiedExecutionOutcome::Immediate(first) = first else {
-                panic!()
-            };
-            assert_eq!(first.status, StatusCode::OK);
-            assert_eq!(seen.lock().unwrap().len(), 2);
-            if matches!(mode, MismatchMode::LateBinding) {
-                let store = runner.gemini_tool_continuations().scoped(
-                    Some("user:user_cold_v2"),
-                    "__virtual_gemini__",
-                    "ak_cold_v2",
-                    "sess-cold-v2",
-                );
-                let ids = ["call_cold_1".to_owned()];
-                let batch = store.resolve_by_call_ids(&ids).unwrap();
-                store.clear(&[&batch.conversation_id], &ids);
-                assert!(store.resolve_by_call_ids(&ids).is_none());
-                *gate.pending.lock().unwrap() = Some((store, batch));
-            } else {
-                // Force a node switch independently of whether the account and session match.
-                bootstrap.config_snapshot.nodes[0].temp_unschedulable_until_ms =
-                    Some(scheduler_core::now_ms() + 60_000);
-                bootstrap.config_snapshot.nodes[2].enabled = true;
-                engine.bootstrap(bootstrap);
+            match first {
+                UnifiedExecutionOutcome::Stream(s) if stream => {
+                    assert_eq!(s.status, StatusCode::OK);
+                    assert_eq!(s.selected_node.as_deref(), Some("gemini_env:gem-cold"));
+                    let bytes = collect_rx_bytes(s.body_rx).await;
+                    assert!(String::from_utf8_lossy(&bytes).contains("call_cold_1"));
+                }
+                UnifiedExecutionOutcome::Immediate(r) if !stream => {
+                    assert_eq!(r.status, StatusCode::OK)
+                }
+                _ => panic!("expected successful tool call"),
             }
+            assert_eq!(seen.lock().unwrap().len(), 2);
+            // Switch nodes while keeping the selected account for the positive case.
+            bootstrap.config_snapshot.nodes[0].temp_unschedulable_until_ms =
+                Some(scheduler_core::now_ms() + 60_000);
+            bootstrap.config_snapshot.nodes[2].enabled = true;
+            engine.bootstrap(bootstrap);
         }
-        let mut request = make_req("req-cold-1", t1_messages);
-        if matches!(mode, MismatchMode::DifferentSession) {
-            request
-                .headers
-                .insert("x-session-id", HeaderValue::from_static("other-session"));
-        }
-        let out = runner.execute_unified(request).await.unwrap();
-        assert!(gate.pending.lock().unwrap().is_none());
+        let out = runner
+            .execute_unified(make_req("req-cold-1", t1_messages))
+            .await
+            .unwrap();
         if failover || matches!(mode, MismatchMode::Ownership) {
-            let UnifiedExecutionOutcome::Immediate(resp) = out else {
-                panic!()
+            let status = match out {
+                UnifiedExecutionOutcome::Stream(s) if stream => {
+                    assert_eq!(
+                        s.selected_node.as_deref(),
+                        Some("gemini_env:gem-replacement")
+                    );
+                    let bytes = collect_rx_bytes(s.body_rx).await;
+                    assert!(String::from_utf8_lossy(&bytes).contains("OK"));
+                    s.status
+                }
+                UnifiedExecutionOutcome::Immediate(r) => r.status,
+                _ => panic!("unexpected fallback"),
             };
             let cap = seen.lock().unwrap();
             if matches!(mode, MismatchMode::Ownership) {
                 assert_eq!(cap.len(), 1);
-                assert_eq!(resp.status, StatusCode::BAD_REQUEST);
-            } else if matches!(
-                mode,
-                MismatchMode::DifferentAccount | MismatchMode::DifferentSession
-            ) {
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+            } else if matches!(mode, MismatchMode::DifferentAccount) {
                 assert_eq!(cap.len(), 3);
-                if matches!(mode, MismatchMode::DifferentAccount) {
-                    assert!(cap[2].reset_hdr.is_some());
-                }
+                assert!(cap[2].reset_hdr.is_some());
                 assert_ne!(cap[2].conv_id, cap[1].conv_id);
-                assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+                assert_eq!(status, StatusCode::BAD_REQUEST);
             } else {
                 assert_eq!(cap[2].conv_id, cap[1].conv_id);
                 assert_eq!(cap.len(), 3);
                 assert!(cap[2].reset_hdr.is_none());
-                assert_eq!(resp.status, StatusCode::OK);
+                assert_eq!(status, StatusCode::OK);
             }
             server.abort();
             continue;

@@ -96,7 +96,7 @@ pub(super) struct AttemptPrepInput<'a> {
     pub(super) gemini_compact_trim_pass: u8,
     pub(super) gemini_state_mismatch_retry_salt: Option<u8>,
     pub(super) gemini_owner_scope_str: &'a Option<String>,
-    pub(super) gemini_cont_store: &'a super::GeminiToolContinuationStore,
+    pub(super) gemini_caller_scope: &'a str,
     pub(super) effective_pre_session_id: &'a Option<CompactString>,
     pub(super) direct_continuation_binding: &'a Option<GeminiToolContinuationEntry>,
     pub(super) continuation_call_ids: &'a [String],
@@ -147,7 +147,7 @@ impl FailoverRunner {
             gemini_compact_trim_pass,
             gemini_state_mismatch_retry_salt,
             gemini_owner_scope_str,
-            gemini_cont_store,
+            gemini_caller_scope,
             effective_pre_session_id,
             direct_continuation_binding,
             continuation_call_ids,
@@ -285,64 +285,51 @@ impl FailoverRunner {
             None
         };
 
-        // A stand-in or later hop may still be the account that issued the entire batch.
-        // Only an explicit match can override a switch. An isolated retry must stay isolated.
-        let candidate = if target_channel == TargetChannel::GeminiCrag
+        // Resolve account-scoped CRAGGemini tool-continuation binding and pin exact `conversation_id`.
+        let can_bind = target_channel == TargetChannel::GeminiCrag
             && !is_gemini_compact
-            && gemini_state_mismatch_retry_salt.is_none()
-        {
+            && gemini_state_mismatch_retry_salt.is_none();
+        let mut switched_lease = None;
+        let attempt_continuation_binding = if can_bind && sticky_switched {
+            self.gemini_tool_continuations()
+                .try_resume_switched(
+                    self.gemini_conversation_lineage(),
+                    slot_ctx.account_id.as_str(),
+                    gemini_caller_scope,
+                    continuation_call_ids,
+                    trailing_tool_result_count,
+                )
+                .map(|(binding, lease)| {
+                    switched_lease = Some(lease);
+                    binding
+                })
+        } else if can_bind {
             direct_continuation_binding
-                .clone()
+                .as_ref()
+                .filter(|b| b.account_id == slot_ctx.account_id)
+                .cloned()
                 .or_else(|| {
-                    // A streaming turn can publish its batch after ingress but before acquisition.
-                    if !continuation_call_ids.is_empty() {
-                        return gemini_cont_store.resolve_trailing_batch(
-                            continuation_call_ids,
-                            trailing_tool_result_count,
-                        );
-                    }
-                    if sticky_switched || !has_trailing_tool_results {
+                    if !has_trailing_tool_results {
                         return None;
                     }
                     let scoped_conv_id = attempt_base_gemini_conv_id.as_deref()?;
-                    gemini_cont_store
+                    self.gemini_tool_continuations()
                         .resolve_by_conv_id(scoped_conv_id)
                         .filter(|b| {
-                            continuation_binding_matches_inbound(
-                                b,
-                                continuation_call_ids,
-                                trailing_tool_result_count,
-                            )
+                            b.account_id == slot_ctx.account_id
+                                && continuation_binding_matches_inbound(
+                                    b,
+                                    continuation_call_ids,
+                                    trailing_tool_result_count,
+                                )
                         })
                 })
-                .filter(|b| b.account_id == slot_ctx.account_id)
         } else {
             None
         };
-        let (attempt_continuation_binding, continuation_lease) = candidate
-            .and_then(|binding| {
-                let lease = self.gemini_conversation_lineage().reserve_conv_inflight(
-                    slot_ctx.account_id.as_str(),
-                    &binding.conversation_id,
-                )?;
-                // The previous turn can settle while this request waits for its scheduler slot.
-                let current = if continuation_call_ids.is_empty() {
-                    gemini_cont_store.resolve_by_conv_id(&binding.conversation_id)
-                } else {
-                    gemini_cont_store.resolve_by_call_ids(continuation_call_ids)
-                }?;
-                (current.account_id == binding.account_id
-                    && current.conversation_id == binding.conversation_id
-                    && current.parent_request_id == binding.parent_request_id
-                    && current.pending_tool_calls == binding.pending_tool_calls)
-                    .then_some((current, lease))
-            })
-            .unzip();
 
-        if target_channel == TargetChannel::GeminiCrag {
-            // Resetting the issuing conversation would discard its pending state in the kernel.
-            // Recompute on every hop so an isolated retry still gets normal switch handling.
-            slot_ctx.slot_switched = sticky_switched && attempt_continuation_binding.is_none();
+        if sticky_switched && target_channel == TargetChannel::GeminiCrag {
+            slot_ctx.slot_switched = switched_lease.is_none();
         }
 
         let pre_tool_validation =
@@ -360,15 +347,17 @@ impl FailoverRunner {
         // onto deterministic `cs_<24hex>` `conversation_id`s without resetting shared `base_conv_id`.
         let (attempt_routed_gemini_conv_id, gemini_lineage_branched, attempt_gemini_lineage_lease) =
             if let Some(ref binding) = attempt_continuation_binding {
-                (
-                    Some(binding.conversation_id.clone()),
-                    false,
-                    continuation_lease,
-                )
+                let lease = switched_lease.or_else(|| {
+                    self.gemini_conversation_lineage().reserve_conv_inflight(
+                        slot_ctx.account_id.as_str(),
+                        &binding.conversation_id,
+                    )
+                });
+                (Some(binding.conversation_id.clone()), false, lease)
             } else if let Some(ref base_cid) = attempt_base_gemini_conv_id {
-                // A conflicting caller session still occupies a shared cachedContent base.
-                let base_has_unmatched_pending_tools = gemini_cont_store
-                    .lookup_conversation(base_cid)
+                let base_has_unmatched_pending_tools = self
+                    .gemini_tool_continuations()
+                    .resolve_by_conv_id(base_cid)
                     .is_some_and(|b| b.account_id == slot_ctx.account_id);
                 let resolved = self.gemini_conversation_lineage().resolve_conversation_id(
                     slot_ctx.account_id.as_str(),

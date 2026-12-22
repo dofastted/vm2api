@@ -63,7 +63,6 @@ pub(super) struct PreDispatchIngressState {
     pub(super) continuation_call_ids: Vec<String>,
     pub(super) trailing_tool_result_count: usize,
     pub(super) has_trailing_tool_results: bool,
-    pub(super) gemini_cont_store: Arc<super::GeminiToolContinuationStore>,
     pub(super) direct_continuation_binding: Option<GeminiToolContinuationEntry>,
     pub(super) gemini_prefix_seed: String,
     pub(super) gemini_owner_scope_str: Option<String>,
@@ -1320,6 +1319,22 @@ impl FailoverRunner {
                 (Vec::new(), 0)
             };
         let has_trailing_tool_results = trailing_tool_result_count > 0;
+        let direct_continuation_binding = if !continuation_call_ids.is_empty() {
+            self.gemini_tool_continuations()
+                .resolve_by_call_ids(&continuation_call_ids)
+        } else {
+            None
+        };
+        if let Some(ref binding) = direct_continuation_binding {
+            if let Some(ref sid) = binding.session_id {
+                if !sid.is_empty() {
+                    effective_pre_session_id = Some(sid.clone());
+                    has_stable_scheduler_session = true;
+                }
+            }
+            is_ephemeral_probe = false;
+        }
+
         let gemini_prefix_seed = if model_family == ModelFamily::Gemini {
             derive_gemini_prefix_seed_from_json(&ctx.raw_body)
                 .unwrap_or_else(|| facts.tail_text_8kb.clone())
@@ -1338,37 +1353,6 @@ impl FailoverRunner {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
             });
-        let gemini_cont_store = if model_family == ModelFamily::Gemini {
-            // A cachedContent pin and previous_response_id are routing hints, not caller IDs.
-            let caller_session = gateway_proto::session_identity::extract_direct_caller_session(
-                "",
-                &ctx.headers,
-                eff_body,
-                outer_body,
-            );
-            Arc::new(self.gemini_tool_continuations().scoped(
-                gemini_owner_scope_str.as_deref(),
-                origin_pool_id.as_str(),
-                ctx.api_key.id.as_str(),
-                caller_session.as_deref().unwrap_or_default(),
-            ))
-        } else {
-            Arc::clone(self.gemini_tool_continuations())
-        };
-        gemini_cont_store
-            .wait_for_handoff(&continuation_call_ids, trailing_tool_result_count)
-            .await;
-        let direct_continuation_binding = gemini_cont_store
-            .resolve_trailing_batch(&continuation_call_ids, trailing_tool_result_count);
-        if let Some(ref binding) = direct_continuation_binding {
-            if let Some(ref sid) = binding.session_id {
-                if !sid.is_empty() {
-                    effective_pre_session_id = Some(sid.clone());
-                    has_stable_scheduler_session = true;
-                }
-            }
-            is_ephemeral_probe = false;
-        }
         let gemini_ban_model = if model_family == ModelFamily::Gemini
             && !is_gemini_scope_model(&facts.requested_model)
         {
@@ -1431,7 +1415,6 @@ impl FailoverRunner {
                 continuation_call_ids,
                 trailing_tool_result_count,
                 has_trailing_tool_results,
-                gemini_cont_store,
                 direct_continuation_binding,
                 gemini_prefix_seed,
                 gemini_owner_scope_str,

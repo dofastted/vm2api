@@ -233,7 +233,7 @@ pub(super) struct CollectedNonStreamFinalizeArgs<'a> {
     pub(super) attempt_persona_mask: &'a Option<PersonaResponseMaskConfig>,
     pub(super) attempt_persona_hide: &'a Option<PersonaHideConfig>,
     pub(super) session_acp: &'a Option<GeminiSessionAcp>,
-    pub(super) gemini_cont_store: &'a super::GeminiToolContinuationStore,
+    pub(super) gemini_caller_scope: &'a str,
     pub(super) attempt_continuation_binding: &'a Option<GeminiToolContinuationEntry>,
     pub(super) attempt_continuation_call_ids: &'a [String],
     pub(super) trailing_tool_result_count: usize,
@@ -525,7 +525,7 @@ impl FailoverRunner {
             attempt_persona_mask,
             attempt_persona_hide,
             session_acp,
-            gemini_cont_store,
+            gemini_caller_scope,
             attempt_continuation_binding,
             attempt_continuation_call_ids,
             trailing_tool_result_count,
@@ -732,7 +732,8 @@ impl FailoverRunner {
             }
         }
         let gemini_log_action = finalize_gemini_tool_continuation(
-            gemini_cont_store,
+            self.gemini_tool_continuations(),
+            gemini_caller_scope,
             target_channel,
             is_gemini_compact,
             slot_ctx.account_id.as_str(),

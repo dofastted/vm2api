@@ -506,7 +506,6 @@ impl FailoverRunner {
             continuation_call_ids,
             trailing_tool_result_count,
             has_trailing_tool_results,
-            gemini_cont_store,
             direct_continuation_binding,
             gemini_prefix_seed,
             gemini_owner_scope_str,
@@ -527,6 +526,19 @@ impl FailoverRunner {
             pre_dispatch::PreDispatchIngressOutcome::Continue(state) => *state,
         };
         tracing::debug!(target: "gateway_dispatch::parsed", request_id = %ctx.request_id);
+        // A continuation may outlive the scheduler session or move to another node.
+        let gemini_caller_scope =
+            if model_family == ModelFamily::Gemini && !ctx.api_key.id.is_empty() {
+                derive_scoped_gemini_conversation_id(
+                    gemini_owner_scope_str.as_deref(),
+                    Some(origin_pool_id.as_str()),
+                    Some(ctx.api_key.id.as_str()),
+                    "",
+                    "",
+                )
+            } else {
+                String::new()
+            };
         let has_previous_response_id = has_raw_previous_id || previous_metadata.is_some();
         let get_raw_body_json = || -> Option<Arc<Value>> { parsed_inbound.raw_json_arc() };
         let inbound_body_json: &Value = inbound_body_json_arc.as_deref().unwrap_or(&Value::Null);
@@ -1836,8 +1848,8 @@ impl FailoverRunner {
                             gemini_compact_trim_pass,
                             gemini_state_mismatch_retry_salt,
                             gemini_owner_scope_str: &gemini_owner_scope_str,
+                            gemini_caller_scope: &gemini_caller_scope,
                             effective_pre_session_id: &effective_pre_session_id,
-                            gemini_cont_store: &gemini_cont_store,
                             direct_continuation_binding: &direct_continuation_binding,
                             continuation_call_ids: &continuation_call_ids,
                             trailing_tool_result_count,
@@ -2028,7 +2040,7 @@ impl FailoverRunner {
                                     UnifiedAttemptFailureAction::ReturnImmediate(resp) => {
                                         if !is_gemini_compact {
                                             clear_gemini_continuation_ids(
-                                                &gemini_cont_store,
+                                                self.gemini_tool_continuations(),
                                                 None,
                                                 attempt_continuation_binding
                                                     .as_ref()
@@ -2312,7 +2324,7 @@ impl FailoverRunner {
                                         && !is_gemini_compact
                                     {
                                         clear_gemini_continuation_ids(
-                                            &gemini_cont_store,
+                                            self.gemini_tool_continuations(),
                                             None,
                                             attempt_continuation_binding
                                                 .as_ref()
@@ -3964,7 +3976,7 @@ impl FailoverRunner {
                                         attempt_persona_mask: &attempt_persona_mask,
                                         attempt_persona_hide: &attempt_persona_hide,
                                         session_acp: &session_acp,
-                                        gemini_cont_store: &gemini_cont_store,
+                                        gemini_caller_scope: &gemini_caller_scope,
                                         attempt_continuation_binding: &attempt_continuation_binding,
                                         attempt_continuation_call_ids:
                                             &attempt_continuation_call_ids,
@@ -4227,7 +4239,7 @@ impl FailoverRunner {
                                         && !is_gemini_compact
                                     {
                                         clear_gemini_continuation_ids(
-                                            &gemini_cont_store,
+                                            self.gemini_tool_continuations(),
                                             None,
                                             attempt_continuation_binding
                                                 .as_ref()
@@ -4681,7 +4693,7 @@ impl FailoverRunner {
                                         && !is_gemini_compact
                                     {
                                         clear_gemini_continuation_ids(
-                                            &gemini_cont_store,
+                                            self.gemini_tool_continuations(),
                                             None,
                                             attempt_continuation_binding
                                                 .as_ref()
@@ -5230,7 +5242,7 @@ impl FailoverRunner {
                     let (tx, rx) = mpsc::channel::<Bytes>(self.config().stream_channel_capacity);
                     let id_map = draft.id_map.clone();
                     let prev_store = Arc::clone(self.previous_responses());
-                    let gemini_cont_store = Arc::clone(&gemini_cont_store);
+                    let gemini_cont_store = Arc::clone(self.gemini_tool_continuations());
                     let gemini_lineage_store = Arc::clone(self.gemini_conversation_lineage());
                     let gemini_preset_store = Arc::clone(self.gemini_session_presets());
                     let stream_frozen_preset = slot_ctx.persona_preset.clone();
@@ -5395,6 +5407,7 @@ impl FailoverRunner {
                             tx,
                             is_gemini_compact,
                             gemini_cont_store,
+                            gemini_caller_scope,
                             gemini_lineage_store,
                             stream_base_gemini_conv_id,
                             stream_gemini_lineage_lease,

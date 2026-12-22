@@ -666,6 +666,7 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) tx: mpsc::Sender<Bytes>,
     pub(super) is_gemini_compact: bool,
     pub(super) gemini_cont_store: Arc<GeminiToolContinuationStore>,
+    pub(super) gemini_caller_scope: String,
     pub(super) gemini_lineage_store: Arc<GeminiConversationLineageStore>,
     pub(super) stream_base_gemini_conv_id: Option<String>,
     pub(super) stream_gemini_lineage_lease: Option<GeminiLineageInflightGuard>,
@@ -1045,6 +1046,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         tx,
         is_gemini_compact,
         gemini_cont_store,
+        gemini_caller_scope,
         gemini_lineage_store,
         stream_base_gemini_conv_id,
         stream_gemini_lineage_lease,
@@ -1188,21 +1190,6 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             col.set_usage_iterations(Some(owned));
         }
     }
-    // Stop can arrive in the initial read, a subsequent [DONE] frame, or at EOF.
-    // Announce this batch before exposing Stop, while the real conversation lease is held.
-    let mut handoff = None;
-    let mut announce_stop = |events: &[FlatStreamEvent], decoder: &AnyUpstreamDecoder| {
-        if target_channel == TargetChannel::GeminiCrag
-            && !is_gemini_compact
-            && handoff.is_none()
-            && events
-                .iter()
-                .any(|event| matches!(event, FlatStreamEvent::Stop { .. }))
-        {
-            handoff = gemini_cont_store.begin_handoff(decoder.gemini_observed_tool_calls());
-        }
-    };
-    announce_stop(&initial_events, &decoder);
     let first_bytes = encode_stream_events(
         initial_events,
         &mut restorer,
@@ -1464,7 +1451,6 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                     {
                         hop_first_token_ms = Some(hop_started_at.elapsed().as_millis() as i64);
                     }
-                    announce_stop(&raw_evs, &decoder);
                     let out_bytes = encode_stream_events(
                         raw_evs,
                         &mut restorer,
@@ -1682,7 +1668,6 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             &mut observed_stop_reason,
             &mut stream_error,
         );
-        announce_stop(&tail_evs, &decoder);
         if flush_stream_tail(
             &tx,
             tail_evs,
@@ -1794,6 +1779,8 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             }
         }
     }
+    drop(stream_gemini_lineage_lease);
+
     if let Some(risk_platform) = risk_platform.filter(|_| saw_refusal) {
         let refusal_marker = if decoder
             .stop_details_category()
@@ -1842,40 +1829,6 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 .await;
         }
     }
-
-    let gemini_log_action = if truncated || saw_error_event {
-        if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
-            clear_gemini_continuation_ids(
-                &gemini_cont_store,
-                decoder
-                    .gemini_provider_result_meta()
-                    .and_then(|m| m.conversation_id.as_deref()),
-                effective_outbound_session.as_deref(),
-                &stream_continuation_call_ids,
-            );
-        }
-        GeminiTurnLogAction::Normal
-    } else {
-        finalize_gemini_tool_continuation(
-            &gemini_cont_store,
-            target_channel,
-            is_gemini_compact,
-            &acct_id_str,
-            ctx_clone.request_id.as_str(),
-            Some(stream_session_id_for_cont.as_str()),
-            effective_outbound_session.as_deref(),
-            stream_continuation_binding.as_ref(),
-            &stream_continuation_call_ids,
-            stream_trailing_tool_result_count,
-            stream_has_trailing_tool_results,
-            decoder.gemini_provider_result_meta(),
-            decoder.gemini_observed_tool_calls(),
-            &usage,
-        )
-    };
-    // Publish the new pending batch before a continuation can reserve this conversation.
-    drop(stream_gemini_lineage_lease);
-    drop(handoff);
 
     let stream_error_code = stream_error.as_ref().map(|error| error.code.clone());
     if truncated || saw_error_event {
@@ -1939,6 +1892,37 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         transport_error,
         stream_error_code.as_deref(),
     );
+    let gemini_log_action = if truncated || saw_error_event {
+        if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
+            clear_gemini_continuation_ids(
+                &gemini_cont_store,
+                decoder
+                    .gemini_provider_result_meta()
+                    .and_then(|m| m.conversation_id.as_deref()),
+                effective_outbound_session.as_deref(),
+                &stream_continuation_call_ids,
+            );
+        }
+        GeminiTurnLogAction::Normal
+    } else {
+        finalize_gemini_tool_continuation(
+            &gemini_cont_store,
+            &gemini_caller_scope,
+            target_channel,
+            is_gemini_compact,
+            &acct_id_str,
+            ctx_clone.request_id.as_str(),
+            Some(stream_session_id_for_cont.as_str()),
+            effective_outbound_session.as_deref(),
+            stream_continuation_binding.as_ref(),
+            &stream_continuation_call_ids,
+            stream_trailing_tool_result_count,
+            stream_has_trailing_tool_results,
+            decoder.gemini_provider_result_meta(),
+            decoder.gemini_observed_tool_calls(),
+            &usage,
+        )
+    };
     if target_channel == TargetChannel::GeminiCrag
         && !stream_is_ephemeral_probe
         && !is_gemini_compact
