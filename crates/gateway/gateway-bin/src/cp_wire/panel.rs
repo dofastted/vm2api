@@ -1368,6 +1368,7 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
             facts: Arc::new(ClusterFacts {
                 images: i.slots.images.clone(),
                 allow_tcg: i.slots.allow_tcg,
+                host_memory: Some(i.host_memory.clone()),
             }),
             migrations: crate::cp_wire::p6::migrations(
                 &i.slots,

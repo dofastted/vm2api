@@ -661,6 +661,15 @@ impl Engine<UnixConnector> {
     }
 }
 
+/// Strict Docker network delete result (`P1-3`): distinguishes `204` (removed) and `404`
+/// (confirmed absent) from `403` / `409` (in-use / forbidden — NEVER reported as removed!).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkDeleteOutcome {
+    Removed,
+    NotFound,
+    InUseOrForbidden(u16),
+}
+
 impl<C: DockerConnector> Engine<C> {
     pub fn new(connector: C, public_ip: &str) -> Self {
         Self {
@@ -1528,6 +1537,9 @@ impl<C: DockerConnector> Engine<C> {
     // -- networks ----------------------------------------------------------
 
     /// `listNetworks`.
+    /// P1-2 (P1-B): Fail closed with `Err` if HTTP 200 returns malformed, non-array, or
+    /// structurally invalid network entries (e.g. `[{}]` with missing/empty `Id` or `Name`),
+    /// so live egress bridges/rundirs can NEVER look orphaned due to a truncated/corrupt response.
     pub async fn list_networks(&self) -> Result<Vec<JsValue>, EngineError> {
         let res = self
             .request("GET", "/networks", None, Duration::from_secs(20))
@@ -1535,13 +1547,46 @@ impl<C: DockerConnector> Engine<C> {
         if res.status != 200 {
             return Err(EngineError::answer("docker_api_error", &res));
         }
-        Ok(res
-            .json()
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default())
+        let Some(JsValue::Array(arr)) = res.json() else {
+            return Err(EngineError {
+                status: 502,
+                code: "docker_invalid_json",
+                message: "docker GET /networks returned non-array or malformed JSON".into(),
+                http_status: Some(res.status),
+            });
+        };
+        for item in &arr {
+            let valid = item.as_object().is_some_and(|obj| {
+                let id_ok = obj
+                    .get("Id")
+                    .and_then(JsValue::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                let name_ok = obj
+                    .get("Name")
+                    .and_then(JsValue::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                let driver_ok = obj
+                    .get("Driver")
+                    .and_then(JsValue::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                id_ok && name_ok && driver_ok
+            });
+            if !valid {
+                return Err(EngineError {
+                    status: 502,
+                    code: "docker_invalid_json",
+                    message: "docker GET /networks entry missing non-empty Id/Name/Driver".into(),
+                    http_status: Some(res.status),
+                });
+            }
+        }
+        Ok(arr)
     }
 
     /// `inspectNetworkOrNull`.
+    /// P1-2 (P1-B): Return `Ok(None)` ONLY on HTTP 404; fail closed with `Err` on HTTP 200 with
+    /// malformed, non-object, incomplete (`{Id, Name}` without `Driver`, or owned `kin-eg-*`
+    /// missing `Options["com.docker.network.bridge.name"]`), or identity-mismatched JSON!
     pub async fn inspect_network(&self, name: &str) -> Result<Option<JsValue>, EngineError> {
         let path = format!("/networks/{}", encode_uri_component(name));
         let res = self
@@ -1553,7 +1598,54 @@ impl<C: DockerConnector> Engine<C> {
         if res.status != 200 {
             return Err(EngineError::answer("docker_api_error", &res));
         }
-        Ok(res.json())
+        match res.json() {
+            Some(v @ JsValue::Object(_)) => {
+                let id_str = v
+                    .get("Id")
+                    .and_then(JsValue::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let name_str = v
+                    .get("Name")
+                    .and_then(JsValue::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let driver_str = v
+                    .get("Driver")
+                    .and_then(JsValue::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if id_str.is_empty() || name_str.is_empty() || driver_str.is_empty() {
+                    return Err(EngineError {
+                        status: 502,
+                        code: "docker_invalid_json",
+                        message: format!(
+                            "docker GET {path} object missing non-empty Id/Name/Driver"
+                        ),
+                        http_status: Some(res.status),
+                    });
+                }
+                let identity_matches =
+                    name_str == name || id_str == name || id_str.starts_with(name);
+                if !identity_matches {
+                    return Err(EngineError {
+                        status: 502,
+                        code: "docker_invalid_json",
+                        message: format!(
+                            "docker GET {path} identity mismatch: got Name={name_str}, Id={id_str}"
+                        ),
+                        http_status: Some(res.status),
+                    });
+                }
+                Ok(Some(v))
+            }
+            _ => Err(EngineError {
+                status: 502,
+                code: "docker_invalid_json",
+                message: format!("docker GET {path} returned malformed or non-object JSON"),
+                http_status: Some(res.status),
+            }),
+        }
     }
 
     /// `createNetwork` (409 = a concurrent create won; the caller re-inspects).
@@ -1575,6 +1667,29 @@ impl<C: DockerConnector> Engine<C> {
             });
         }
         Ok(())
+    }
+
+    /// Strict network delete (`P1-3`) for B4 deferred remote cleanup: never collapses HTTP 403 or
+    /// 409 into `Ok(())`.
+    pub async fn remove_network_strict(
+        &self,
+        id_or_name: &str,
+    ) -> Result<NetworkDeleteOutcome, EngineError> {
+        let path = format!("/networks/{}", encode_uri_component(id_or_name));
+        let res = self
+            .request("DELETE", &path, None, Duration::from_secs(30))
+            .await?;
+        match res.status {
+            204 => Ok(NetworkDeleteOutcome::Removed),
+            404 => Ok(NetworkDeleteOutcome::NotFound),
+            403 | 409 => Ok(NetworkDeleteOutcome::InUseOrForbidden(res.status)),
+            _ => Err(EngineError {
+                status: 502,
+                code: "docker_network_failed",
+                message: docker_message(&res),
+                http_status: Some(res.status),
+            }),
+        }
     }
 
     /// `removeNetwork` (404 gone; 403/409 still in use — kept).
@@ -1836,5 +1951,172 @@ impl<C: DockerConnector> DockerApi for Engine<C> {
                     .unwrap_or_default(),
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod p1_2_network_json_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn p1_2_rejects_malformed_and_non_array_200_network_responses() {
+        let sock = std::env::temp_dir().join(format!(
+            "vm2-docker-p12-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&sock);
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let srv = tokio::spawn(async move {
+            let mut list_calls = 0usize;
+            for _ in 0..7 {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (status, body) = if req.starts_with("GET /networks/kin-eg-bad ") {
+                    ("200 OK", "{not-valid-json")
+                } else if req.starts_with("GET /networks/kin-eg-empty ") {
+                    // Valid JSON object `{}` missing Id/Name/Driver!
+                    ("200 OK", "{}")
+                } else if req.starts_with("GET /networks/kin-eg-px-live ") {
+                    // Valid JSON `{Id, Name}` without Driver or bridge!
+                    ("200 OK", r#"{"Id":"net-1","Name":"kin-eg-px-live"}"#)
+                } else if req.starts_with("GET /networks/kin-eg-mismatch ") {
+                    // Inspect returns a DIFFERENT network Name/Id than requested!
+                    (
+                        "200 OK",
+                        r#"{"Id":"net-other","Name":"kin-eg-other","Driver":"bridge","Options":{"com.docker.network.bridge.name":"kegother"}}"#,
+                    )
+                } else if req.starts_with("GET /networks/kin-eg-404 ") {
+                    ("404 Not Found", "{\"message\":\"no such network\"}")
+                } else {
+                    list_calls += 1;
+                    if list_calls == 1 {
+                        // HTTP 200 returning a JSON object instead of an array!
+                        ("200 OK", "{\"unexpected\":\"object\"}")
+                    } else {
+                        // Valid JSON array containing unnamed/driverless object `[{}]`!
+                        ("200 OK", "[{}]")
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let eng = Engine::new(UnixConnector::new(sock.to_string_lossy().as_ref()), "");
+        let err_list = eng
+            .list_networks()
+            .await
+            .expect_err("200 non-array /networks must return Err, never []");
+        assert_eq!(err_list.code, "docker_invalid_json");
+
+        let err_empty_row = eng
+            .list_networks()
+            .await
+            .expect_err("200 [{}] /networks must return Err, never unnamed rows");
+        assert_eq!(err_empty_row.code, "docker_invalid_json");
+
+        let err_insp = eng
+            .inspect_network("kin-eg-bad")
+            .await
+            .expect_err("200 malformed /networks/<name> must return Err, never Ok(None)");
+        assert_eq!(err_insp.code, "docker_invalid_json");
+
+        let err_empty_insp = eng
+            .inspect_network("kin-eg-empty")
+            .await
+            .expect_err("200 {} /networks/<name> must return Err, never empty NetworkView");
+        assert_eq!(err_empty_insp.code, "docker_invalid_json");
+
+        let err_partial = eng
+            .inspect_network("kin-eg-px-live")
+            .await
+            .expect_err("200 {Id,Name} without Driver/bridge must return Err");
+        assert_eq!(err_partial.code, "docker_invalid_json");
+
+        let err_mismatch = eng
+            .inspect_network("kin-eg-mismatch")
+            .await
+            .expect_err("200 inspect returning wrong Name/Id must return Err");
+        assert_eq!(err_mismatch.code, "docker_invalid_json");
+
+        let ok_404 = eng
+            .inspect_network("kin-eg-404")
+            .await
+            .expect("404 inspect returns Ok(None)");
+        assert!(ok_404.is_none());
+
+        srv.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn p1_3_remove_network_strict_distinguishes_204_404_from_403_and_409() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let sock = std::env::temp_dir().join(format!(
+            "vm2-docker-del-strict-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let srv = tokio::spawn(async move {
+            let responses = [
+                (403u16, r#"{"message":"network forbidden"}"#),
+                (409u16, r#"{"message":"network has active endpoints"}"#),
+                (404u16, r#"{"message":"no such network"}"#),
+                (204u16, ""),
+            ];
+            for (status, body) in responses {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status} TEST\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let eng = Engine::new(UnixConnector::new(sock.to_string_lossy().as_ref()), "");
+        assert_eq!(
+            eng.remove_network_strict("net-id-1").await.unwrap(),
+            NetworkDeleteOutcome::InUseOrForbidden(403)
+        );
+        assert_eq!(
+            eng.remove_network_strict("net-id-1").await.unwrap(),
+            NetworkDeleteOutcome::InUseOrForbidden(409)
+        );
+        assert_eq!(
+            eng.remove_network_strict("net-id-1").await.unwrap(),
+            NetworkDeleteOutcome::NotFound
+        );
+        assert_eq!(
+            eng.remove_network_strict("net-id-1").await.unwrap(),
+            NetworkDeleteOutcome::Removed
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_file(&sock);
     }
 }

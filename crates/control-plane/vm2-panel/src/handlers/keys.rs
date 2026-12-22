@@ -3235,6 +3235,21 @@ mod p0_keys_cache_tests {
             .unwrap()
             .publish(store.cache().as_ref());
         db.execute("INSERT INTO scheduler_pools(id,slug,name,created_at,updated_at) VALUES('target','target','target','now','now')", &[]).await.unwrap();
+        // Exercise a legacy key in the same migration as the two resource-scoped keys.
+        db.batch_execute(
+            "INSERT INTO api_keys(id,name,key,status,max_concurrency,created_at,updated_at,key_hash,key_prefix,key_suffix,group_type,vm_pool_id)
+             VALUES ('legacy-direct','legacy','legacy-test','active',1,'now','now','legacy-test','leg','test','all','pool-strict-1')",
+        ).await.unwrap();
+        let pools = store.scheduler_pools();
+        assert_eq!(pools.count_bound_keys("pool-strict-1").await.unwrap(), 3);
+        assert!(matches!(
+            pools.remove_with_options("pool-strict-1", false, None).await,
+            Err(e) if e.code() == Some("scheduler_pool_in_use")
+        ));
+        assert!(matches!(
+            pools.change_legacy_binding(id, "target", true, true, None).await,
+            Err(e) if e.code() == Some("key_config_conflict")
+        ));
         store
             .scheduler_pools()
             .force_remove("pool-strict-1", Some("target"))
@@ -3247,6 +3262,18 @@ mod p0_keys_cache_tests {
         assert!(legacy_lookup(token).await.is_none());
         assert!(legacy_lookup(default_token).await.is_some());
         assert!(default_auth().await.allowed_pool_ids.is_empty());
+        let migrated = pools.list_bindings_by_key("legacy-direct").await.unwrap();
+        assert_eq!(migrated.len(), 1);
+        assert_eq!(migrated[0].pool_id, "target");
+        assert!(migrated[0].is_default);
+        for bind in [false, true, false] {
+            let bindings = pools
+                .change_legacy_binding("legacy-direct", "target", bind, true, None)
+                .await
+                .unwrap()
+                .publish(store.cache().as_ref());
+            assert_eq!(bindings.len(), usize::from(bind));
+        }
         let (status, _, _, rotated) =
             send("POST", &format!("{default_url}/rotate"), json!({})).await;
         assert_eq!(status, StatusCode::OK, "{rotated}");

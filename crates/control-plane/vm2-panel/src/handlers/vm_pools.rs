@@ -753,9 +753,6 @@ async fn remove(
         Ok(keys) => return delete_rejected("vm_pool_in_use", Some(keys)),
         Err(e) => return fail(&PoolErr::from(e), "delete_failed"),
     }
-    if let Err(response) = super::scheduler_pools::revoke_pool(&deps, &id).await {
-        return response;
-    }
     let hook_id = id.clone();
     let hook = tx_hook(move |tx, _out: &DeleteOutcome| {
         let id = hook_id.clone();
@@ -776,6 +773,9 @@ async fn remove(
                 );
             }
             deps.scheduler.config_changed("panel_vm_pool_delete");
+            if let Err(response) = super::scheduler_pools::revoke_pool(&deps, &id).await {
+                return response;
+            }
             json(StatusCode::OK, &json!({ "ok": true, "deleted": id }))
         }
         Err(e) => fail(&PoolErr::from(e), "delete_failed"),
