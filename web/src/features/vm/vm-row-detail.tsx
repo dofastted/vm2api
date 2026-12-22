@@ -18,7 +18,7 @@ import {
   geminiQuotaLabel,
   isGeminiQuotaUnprobeable,
 } from '@/lib/gemini-account-status'
-import { geminiPlanLabel } from '@/lib/gemini-plan'
+import { slotGeminiPlanLabel } from '@/lib/gemini-plan'
 import { cn } from '@/lib/utils'
 import {
   fmtHealthPct,
@@ -587,7 +587,7 @@ function RowDetailAccountStatus({
           </span>
         ) : null}
         <span>{email || '未提供邮箱'}</span>
-        <span>{geminiPlanLabel(env.account) || 'Gemini'}</span>
+        <span>{slotGeminiPlanLabel(vm) || 'Gemini'}</span>
         <StatusMark tone={statusTone} />
         {googleBadge ? (
           <span

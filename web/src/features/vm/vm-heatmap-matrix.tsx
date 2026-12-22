@@ -33,7 +33,7 @@ import {
   geminiAccountStatus,
   geminiGoogleAccountBadge,
 } from '@/lib/gemini-account-status'
-import { geminiPlanLabel } from '@/lib/gemini-plan'
+import { slotGeminiPlanLabel } from '@/lib/gemini-plan'
 import { tierVisual } from '@/lib/tier-visual'
 import { cn } from '@/lib/utils'
 import {
@@ -440,7 +440,7 @@ const HeatCard = memo(function HeatCard({
   const tier = tierVisual(vm)
   const planLabel = claudeTier(vm).label
   const geminiPlan = isGemini
-    ? compactGeminiPlanBadge(geminiPlanLabel(vm.gemini?.account))
+    ? compactGeminiPlanBadge(slotGeminiPlanLabel(vm))
     : null
   const isCrag = !isGemini && (vm.resolved_dataplane ?? vm.dataplane) === 'crag'
 

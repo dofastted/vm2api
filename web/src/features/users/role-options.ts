@@ -1,4 +1,4 @@
-import { extensions } from '@/extensions/registry'
+import { extensionRoles, extensions } from '@/extensions/registry'
 import type { WebExtension } from '@/extensions/types'
 import type { PanelRole } from '@/types/panel-auth'
 
@@ -17,7 +17,7 @@ export function roleOptions(
     label,
   }))
   for (const ext of exts) {
-    for (const role of ext.roles ?? []) {
+    for (const role of extensionRoles(ext)) {
       if (!options.some((o) => o.value === role.value)) options.push(role)
     }
   }

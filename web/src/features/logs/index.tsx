@@ -163,6 +163,9 @@ export function LogsPage() {
   const role = me.data?.role
   const isAdmin = role === 'admin' || role === 'super'
   const { canExport } = usePanelCapabilities()
+  // 提交时读最新能力：弹窗打开后能力被撤销，已经拿到的提交函数也会被拦下。
+  const canExportRef = useRef(canExport)
+  canExportRef.current = canExport
   const user = me.data?.user ?? ''
 
   const filters = useMemo(() => searchToFilters(search), [search])
@@ -187,6 +190,9 @@ export function LogsPage() {
   if (isFullscreen && !fullscreenOpened) setFullscreenOpened(true)
   const fullscreenTriggerRef = useRef<HTMLButtonElement>(null)
   const [exportOpen, setExportOpen] = useState(false)
+  // 导出能力被撤销（`/me` 刷新后角色变了）时，已经打开的导出弹窗立即收起；
+  // 能力之后恢复也不会自己再弹出来。
+  if (exportOpen && !canExport) setExportOpen(false)
   const [exportOpened, setExportOpened] = useState(false)
   if (exportOpen && !exportOpened) setExportOpened(true)
   const [detail, setDetail] = useState<DetailState | null>(null)
@@ -402,6 +408,12 @@ export function LogsPage() {
   }, [])
 
   async function handleExport(opts: ExportOptions) {
+    // 弹窗打开后能力才被撤销时，提交也不能发出导出请求。
+    if (!canExportRef.current) {
+      setExportOpen(false)
+      toast.error('当前账号没有导出权限')
+      throw new Error('当前账号没有导出权限')
+    }
     try {
       const qs = exportQuery(opts, filters, muted)
       const res = await panelFetch(`/api/panel/request-logs/export?${qs}`)
@@ -646,7 +658,7 @@ export function LogsPage() {
           <LogDetailDialog state={detail} onClose={() => setDetail(null)} />
         </Suspense>
       ) : null}
-      {exportOpened ? (
+      {exportOpened && canExport ? (
         <Suspense fallback={LAZY_FALLBACK}>
           <ExportDialog
             open={exportOpen}

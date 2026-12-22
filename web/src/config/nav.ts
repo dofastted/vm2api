@@ -1,4 +1,4 @@
-import { extensionForRole, extensions } from '@/extensions/registry'
+import { CORE_ROLES, extensionForRole, extensions } from '@/extensions/registry'
 import type { WebExtension } from '@/extensions/types'
 import type { FileRoutesById } from '@/routeTree.gen'
 
@@ -126,10 +126,32 @@ export function viewForPath(
   const head = `/${canonicalPath(path).split('/').find(Boolean) ?? ''}`
   if (head in ROUTE_VIEWS) return ROUTE_VIEWS[head as keyof typeof ROUTE_VIEWS]
   for (const ext of exts) {
-    const view = ext.views?.find((v) => v.route.toLowerCase() === head)
+    const view = extensionViews(ext).find((v) => v.route.toLowerCase() === head)
     if (view) return view.id
   }
   return undefined
+}
+
+const CORE_VIEW_IDS: ReadonlySet<string> = new Set(Object.keys(VIEW_TITLES))
+
+/**
+ * 扩展登记的视图里可以生效的那些：路由必须是一段路径，且不能占用主干的路由或视图 ID
+ * （否则扩展可以把 `/users` 改挂到自己的视图上，或让自己的页面跟随 `users` 权限）。
+ */
+export function extensionViews(
+  ext: WebExtension
+): NonNullable<WebExtension['views']> {
+  return (ext.views ?? []).filter((v) => {
+    const id = canonicalViewId(v.id)
+    const route = canonicalPath(String(v.route ?? ''))
+    return (
+      id !== '' &&
+      id === v.id &&
+      !CORE_VIEW_IDS.has(id) &&
+      /^\/[^/]+$/.test(route) &&
+      !(route in ROUTE_VIEWS)
+    )
+  })
 }
 
 /**
@@ -158,8 +180,7 @@ export function canOpenPath(
   return view == null || hasPanelView(views, view)
 }
 
-/** 主干认识、可以出现写操作的角色。 */
-export const CORE_ROLES: readonly string[] = ['admin', 'super', 'user']
+export { CORE_ROLES }
 
 /**
  * `/me` 的 `views` 字段转成去重的裸 ID 列表。`null` / 缺省返回 `undefined`（旧后端没有

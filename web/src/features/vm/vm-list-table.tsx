@@ -44,7 +44,7 @@ import {
   geminiModelAvailability,
   geminiQuotaLabel,
 } from '@/lib/gemini-account-status'
-import { geminiPlanLabel } from '@/lib/gemini-plan'
+import { slotGeminiPlanLabel } from '@/lib/gemini-plan'
 import { resolveSubscriptionExpiry } from '@/lib/subscription-expiry'
 import { tierVisual } from '@/lib/tier-visual'
 import { cn } from '@/lib/utils'
@@ -73,6 +73,7 @@ import {
   restrictionBadgeText,
   scheduleStateLabel,
   seatTitle,
+  slotNodeLabel,
   type ScheduleStateLabel,
   vmCredDead,
   vmManuallyOff,
@@ -99,6 +100,7 @@ import {
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { GeminiMockBadge, SupplierBadge } from '@/features/afo/supplier-badge'
+import { usePanelCapabilities } from '@/features/auth/capabilities'
 import { meQueryOptions } from '@/features/auth/queries'
 import type { GeminiComputerGeo } from '@/features/import/gemini-environments'
 import {
@@ -1308,6 +1310,7 @@ function ProdCell({
   onPrimaryShiftEnter?: () => void
 }) {
   const truncatePrimary = customWidth || mobile
+  const { revealNode } = usePanelCapabilities()
   const email = slotRawEmail(vm)
   const growCls =
     truncatePrimary && (email || mobile || vm.gemini) ? 'flex-1' : undefined
@@ -1316,7 +1319,7 @@ function ProdCell({
   const nonAutoId = !code && vm.id && !isAutoSlotName(vm.id) ? vm.id : ''
   const fallbackPrimary = customName || nonAutoId || slotUnboundLabel(vm)
   const isUnboundPrimary = !email && !customName && !nonAutoId
-  const fullPlan = vm.gemini ? geminiPlanLabel(vm.gemini.account) : null
+  const fullPlan = slotGeminiPlanLabel(vm)
   const plan = vm.gemini
     ? compactGeminiPlanBadge(fullPlan)
     : claudeTier(vm).label
@@ -1327,7 +1330,11 @@ function ProdCell({
     ? idSummary
     : split
       ? idSummary || vm.id
-      : [idSummary || vm.id, slotAccountSummary(vm, now), slotExitSummary(vm)]
+      : [
+          idSummary || vm.id,
+          slotAccountSummary(vm, now, revealNode),
+          slotExitSummary(vm),
+        ]
           .filter(Boolean)
           .join('\n')
   return (
@@ -1521,10 +1528,10 @@ function AccountBadges({
  * 出口芯片以不占布局宽度的右侧悬浮层保留（悬停 / 聚焦 / 展开时显示并可点击探测）。
  * Gemini 的账号徽章与出口地区也遵循相同的列 / 浮层契约。
  */
-function slotAccountSummary(vm: Vm, now: number): string {
+function slotAccountSummary(vm: Vm, now: number, revealNode: boolean): string {
   const email = slotRawEmail(vm)
   const registration = credentialRegistrationOf(vm)
-  const node = vm.node_name || vm.node_id || 'local'
+  const node = slotNodeLabel(vm, revealNode)
   const sub = resolveSubscriptionExpiry(vm, now)
   return [
     email || '未绑定邮箱',
@@ -1565,7 +1572,8 @@ function AccountCell({
 }) {
   const email = slotRawEmail(vm)
   const registration = credentialRegistrationOf(vm)
-  const node = vm.node_name || vm.node_id || 'local'
+  const { revealNode } = usePanelCapabilities()
+  const node = slotNodeLabel(vm, revealNode)
   return (
     <>
       {!vm.gemini ? (

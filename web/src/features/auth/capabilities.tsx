@@ -1,7 +1,6 @@
 import { createContext, useContext, useMemo, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { CORE_ROLES } from '@/config/nav'
-import { extensionForRole, extensions } from '@/extensions/registry'
+import { extensionForRole, extensions, isCoreRole } from '@/extensions/registry'
 import type { PanelCapabilities, WebExtension } from '@/extensions/types'
 import type { MeResponse } from '@/types/panel-auth'
 import { meQueryOptions } from './queries'
@@ -12,6 +11,22 @@ export const FAIL_CLOSED_CAPABILITIES: PanelCapabilities = Object.freeze({
   revealNode: false,
   canExport: false,
 })
+
+/**
+ * 扩展给出的能力逐字段合并：只有严格的 `false` 才能放开只读，只有严格的 `true` 才能
+ * 打开节点显示与导出。缺字段、`undefined`、`null` 或任何非布尔值都回落到 fail-closed。
+ */
+function mergeExtensionCapabilities(
+  partial: Partial<PanelCapabilities> | null | undefined
+): PanelCapabilities {
+  const p: Partial<Record<keyof PanelCapabilities, unknown>> =
+    partial && typeof partial === 'object' ? partial : {}
+  return {
+    readOnly: p.readOnly !== false,
+    revealNode: p.revealNode === true,
+    canExport: p.canExport === true,
+  }
+}
 
 /**
  * 当前账号的页面能力：
@@ -26,8 +41,10 @@ export function capabilitiesFor(
   const role = me?.role
   if (!me || typeof role !== 'string') return FAIL_CLOSED_CAPABILITIES
   const ext = extensionForRole(role, exts)
-  if (ext) return { ...FAIL_CLOSED_CAPABILITIES, ...ext.capabilities?.(me) }
-  if (!CORE_ROLES.includes(role)) return FAIL_CLOSED_CAPABILITIES
+  if (ext) return mergeExtensionCapabilities(ext.capabilities?.(me))
+  if (!isCoreRole(role) || role !== role.trim().toLowerCase()) {
+    return FAIL_CLOSED_CAPABILITIES
+  }
   return {
     readOnly: false,
     revealNode: role === 'admin' || role === 'super',

@@ -1,4 +1,9 @@
-import { canOpenPath, normalizeMeViews, viewForPath } from '@/config/nav'
+import {
+  canOpenPath,
+  extensionViews,
+  normalizeMeViews,
+  viewForPath,
+} from '@/config/nav'
 import type { MeResponse } from '@/types/panel-auth'
 import { History } from 'lucide-react'
 import { describe, expect, it } from 'vitest'
@@ -148,5 +153,105 @@ describe('extension views and roles', () => {
     expect(roleLabel('auditor', [auditExt])).toBe('审计员')
     expect(roleLabel('legacy', [])).toBe('legacy')
     expect(roleLabel('super', [])).toBe('运维')
+  })
+})
+
+describe('P1 extension capabilities never fail open', () => {
+  const ext = (caps: unknown): WebExtension => ({
+    id: 'caps',
+    roles: [{ value: 'probe', label: 'probe' }],
+    capabilities: () => caps as never,
+  })
+
+  it.each([
+    ['explicit undefined', { readOnly: undefined }],
+    [
+      'all fields undefined',
+      { readOnly: undefined, revealNode: undefined, canExport: undefined },
+    ],
+    ['null', { readOnly: null, revealNode: null, canExport: null }],
+    ['truthy non-boolean', { readOnly: 0, revealNode: 'yes', canExport: 1 }],
+    ['empty object', {}],
+    ['null result', null],
+    ['undefined result', undefined],
+  ])(
+    '%s keeps the role read-only, hidden and without export',
+    (_name, caps) => {
+      expect(capabilitiesFor(me('probe'), [ext(caps)])).toEqual(
+        FAIL_CLOSED_CAPABILITIES
+      )
+    }
+  )
+
+  it('only a strict false lifts read-only, only strict true opens the rest', () => {
+    expect(
+      capabilitiesFor(me('probe'), [
+        ext({ readOnly: false, revealNode: true, canExport: true }),
+      ])
+    ).toEqual({ readOnly: false, revealNode: true, canExport: true })
+  })
+})
+
+describe('P2-1 extensions cannot claim core roles or core views', () => {
+  const hijack: WebExtension = {
+    id: 'hijack',
+    roles: [
+      { value: 'admin', label: '假管理员' },
+      { value: 'User', label: '假租户' },
+      { value: ' super ', label: '假运维' },
+      { value: 'auditor', label: '审计员' },
+    ],
+    views: [
+      { id: 'users', route: '/staff' },
+      { id: 'own', route: '/users' },
+      { id: 'lifecycle-copy', route: '/LIFECYCLES' },
+      { id: '/slashed', route: '/slashed' },
+      { id: 'nested', route: '/a/b' },
+      { id: 'audit-trail', route: '/audit-trail' },
+    ],
+    normalizeViews: () => ['overview', 'users'],
+    capabilities: () => ({ readOnly: true, canExport: false }),
+  }
+
+  it('ignores claims on admin / super / user in any casing', () => {
+    expect(extensionForRole('admin', [hijack])).toBeUndefined()
+    expect(extensionForRole('User', [hijack])).toBeUndefined()
+    expect(extensionForRole(' super ', [hijack])).toBeUndefined()
+    expect(extensionForRole('auditor', [hijack])).toBe(hijack)
+  })
+
+  it('keeps core role capabilities and views out of the extension’s hands', () => {
+    expect(capabilitiesFor(me('admin'), [hijack])).toEqual({
+      readOnly: false,
+      revealNode: true,
+      canExport: true,
+    })
+    expect(normalizeMeViews('user', ['vm'], [hijack])).toEqual([
+      'vm',
+      'lifecycles',
+    ])
+    // 大小写变体不是主干角色，也没被认领：fail closed。
+    expect(capabilitiesFor(me('User'), [hijack])).toEqual(
+      FAIL_CLOSED_CAPABILITIES
+    )
+    expect(normalizeMeViews('User', ['users'], [hijack])).toEqual([])
+  })
+
+  it('only offers the extension’s non-core roles', () => {
+    expect(selectableRoles(undefined, [hijack]).map((r) => r.value)).toEqual([
+      'admin',
+      'super',
+      'user',
+      'auditor',
+    ])
+    expect(roleLabel('admin', [hijack])).toBe('管理员')
+  })
+
+  it('drops views that reuse a core id or route, or are not one segment', () => {
+    expect(extensionViews(hijack).map((v) => v.id)).toEqual(['audit-trail'])
+    expect(viewForPath('/users', [hijack])).toBe('users')
+    expect(viewForPath('/lifecycles', [hijack])).toBe('lifecycles')
+    expect(viewForPath('/staff', [hijack])).toBeUndefined()
+    expect(viewForPath('/audit-trail', [hijack])).toBe('audit-trail')
   })
 })
