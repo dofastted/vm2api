@@ -14,9 +14,21 @@ const SLOT_ROOT: &str = "/home/slotuser/work";
 struct Out {
     envelope: Value,
     draft: AttemptDraft,
+    payload_messages: Value,
 }
 
 fn run(system: &[&str], verbatim: bool, slot_os: &str, mode: &str, env_section: bool) -> Out {
+    run_with_user(system, "inspect repo", verbatim, slot_os, mode, env_section)
+}
+
+fn run_with_user(
+    system: &[&str],
+    user: &str,
+    verbatim: bool,
+    slot_os: &str,
+    mode: &str,
+    env_section: bool,
+) -> Out {
     let blocks: Vec<Value> = system
         .iter()
         .map(|t| json!({"type": "text", "text": t}))
@@ -24,7 +36,7 @@ fn run(system: &[&str], verbatim: bool, slot_os: &str, mode: &str, env_section: 
     let raw = json!({
         "model": "claude-sonnet-5-5", "stream": true, "max_tokens": 128,
         "system": blocks,
-        "messages": [{"role": "user", "content": "inspect repo"}],
+        "messages": [{"role": "user", "content": user}],
     })
     .to_string();
     let req = AnthropicWireParser
@@ -49,6 +61,7 @@ fn run(system: &[&str], verbatim: bool, slot_os: &str, mode: &str, env_section: 
         .fill_with_options(&draft, &ctx, &opts)
         .unwrap();
     Out {
+        payload_messages: serde_json::to_value(&out.payload.messages).unwrap(),
         envelope: out.transport_envelope.unwrap(),
         draft,
     }
@@ -173,6 +186,49 @@ pub(super) fn caller_path_facts_reach_crag_in_every_prompt_mode_and_are_never_sy
                     assert!(!wire.contains(SLOT_ROOT), "{label}: no slot-derived cwd");
                 }
             }
+        }
+    }
+}
+
+/// r3 review: a bare `cwd:` inside a Markdown code fence or an unclosed `<env>` is the user's own
+/// example, never the working directory. On an old kernel (cross-OS mapping on) the text must
+/// also reach CRAG byte for byte, from `system` and from the first user message alike.
+pub(super) fn bare_cwd_in_code_fences_or_unclosed_env_is_not_a_working_directory() {
+    let p = "/Users/example/repo";
+    for text in [
+        format!("Explain this config:\n```yaml\n# Environment\ncwd: {p}\nrun: make\n```"),
+        format!("Explain this config:\n~~~yaml\n# Environment\ncwd: {p}\nrun: make\n~~~"),
+        format!("# Environment\n - Platform: linux\n```yaml\ncwd: {p}\n```"),
+        format!("Notes\n<env>\ncwd: {p}\nrun: make"),
+        format!("Intro\n<env>\n# Project\n - cwd: {p}"),
+    ] {
+        for (verbatim, slot_os) in [(false, "linux"), (false, "darwin"), (true, "linux")] {
+            let label = format!("verbatim={verbatim} slot={slot_os} {text:?}");
+            let from_user = run_with_user(&[], &text, verbatim, slot_os, "official_full", true);
+            assert_eq!(caller_cwd(&from_user), None, "user {label}");
+            assert_eq!(from_user.draft.outbound_caller_cwd, None, "user {label}");
+            let wire = from_user.envelope.to_string();
+            assert!(!wire.contains(SLOT_ROOT), "user {label}");
+            let quoted = serde_json::to_string(&text).unwrap();
+            let messages = serde_json::to_string(&from_user.payload_messages).unwrap();
+            assert!(
+                messages.contains(&quoted[1..quoted.len() - 1]),
+                "user text not verbatim: {label}: {messages}"
+            );
+            let from_system = run(&[&text], verbatim, slot_os, "official_full", true);
+            assert_eq!(caller_cwd(&from_system), None, "system {label}");
+            assert_eq!(
+                from_system.draft.outbound_caller_cwd, None,
+                "system {label}"
+            );
+            assert_eq!(
+                from_system
+                    .draft
+                    .id_map
+                    .restore_virtual_paths_in_json(&json!({"p": p}).to_string()),
+                json!({"p": p}).to_string(),
+                "system {label}: no path mapping recorded"
+            );
         }
     }
 }

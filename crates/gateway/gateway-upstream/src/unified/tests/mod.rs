@@ -537,3 +537,8 @@ fn caller_path_facts_reach_crag_in_every_prompt_mode_and_are_never_synthesized()
     caller_paths_4806::caller_path_facts_reach_crag_in_every_prompt_mode_and_are_never_synthesized(
     );
 }
+
+#[test]
+fn bare_cwd_in_code_fences_or_unclosed_env_is_not_a_working_directory() {
+    caller_paths_4806::bare_cwd_in_code_fences_or_unclosed_env_is_not_a_working_directory();
+}

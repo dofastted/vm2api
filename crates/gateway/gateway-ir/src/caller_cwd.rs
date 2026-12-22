@@ -51,19 +51,49 @@ static RE_BARE_CWD_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:[-*][ \t]*)?cwd:[ \t]*(.+)$").expect("valid bare cwd regex")
 });
 
+/// A Markdown fence opener/closer: 3+ backticks or tildes (CommonMark), returning its char/length.
+fn code_fence(line: &str) -> Option<(char, usize)> {
+    let ch = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let len = line.chars().take_while(|&c| c == ch).count();
+    (len >= 3).then_some((ch, len))
+}
+
 /// Lowest tier (vm2api#4806): a bare `cwd:` line, only inside an exact `# Environment` section or
-/// an `<env>…</env>` block, so ordinary prose or YAML `cwd:` never becomes the working directory.
+/// a closed `<env>…</env>` block and never inside a Markdown code fence, so prose, YAML or a
+/// pasted example `cwd:` never becomes the working directory.
 fn extract_bare_env_cwd(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text
+        .split('\n')
+        .map(|raw| raw.trim_end_matches('\r').trim_matches([' ', '\t']))
+        .collect();
+    let mut fence: Option<(char, usize)> = None;
     let mut in_section = false;
     let mut in_tag = false;
-    for raw in text.split('\n') {
-        let line = raw.trim_end_matches('\r').trim_matches([' ', '\t']);
+    for (i, &line) in lines.iter().enumerate() {
+        if let Some((ch, len)) = fence {
+            // An unclosed fence runs to the end of the text.
+            if code_fence(line).is_some_and(|(c, l)| c == ch && l >= len)
+                && line.trim_start_matches(ch).is_empty()
+            {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(open) = code_fence(line) {
+            fence = Some(open);
+            continue;
+        }
         if line.starts_with('#') {
             in_section = line == "# Environment";
+            in_tag = false;
             continue;
         }
         if line.eq_ignore_ascii_case("<env>") {
-            in_tag = true;
+            // Only a block with its own `</env>` (before any heading or fence) counts.
+            in_tag = lines[i + 1..]
+                .iter()
+                .take_while(|l| !l.starts_with('#') && code_fence(l).is_none())
+                .any(|l| l.eq_ignore_ascii_case("</env>"));
             continue;
         }
         if line.eq_ignore_ascii_case("</env>") {

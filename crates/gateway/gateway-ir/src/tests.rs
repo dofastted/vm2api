@@ -1407,3 +1407,33 @@ fn bare_cwd_key_counts_only_inside_an_environment_section() {
         assert_eq!(extract_caller_cwd_from_texts(&[&prose]), None, "{prose:?}");
     }
 }
+
+#[test]
+fn bare_cwd_key_ignores_code_fences_and_unclosed_env_tags() {
+    let p = "/Users/example/repo";
+    for text in [
+        format!("Explain this config:\n```yaml\n# Environment\ncwd: {p}\nrun: make\n```"),
+        format!("Explain this config:\n~~~yaml\n# Environment\ncwd: {p}\nrun: make\n~~~"),
+        format!("# Environment\n - Platform: linux\n```yaml\ncwd: {p}\n```"),
+        format!("Notes\n<env>\ncwd: {p}\nrun: make"),
+        format!("Intro\n<env>\n# Project\n - cwd: {p}"),
+        // A shorter or different closer does not end the fence; an unclosed fence runs to the end.
+        format!("````\n```\n# Environment\ncwd: {p}\n````"),
+        format!("```\n# Environment\ncwd: {p}\n~~~"),
+        format!("<env>\n```\n</env>\n```\ncwd: {p}"),
+    ] {
+        assert_eq!(extract_caller_cwd_from_texts(&[&text]), None, "{text:?}");
+    }
+    // Real sections around a closed fence still count.
+    for text in [
+        format!("```sh\nmake\n```\n# Environment\n - cwd: {p}"),
+        format!("<ENV>\nPlatform: linux\ncwd: {p}\n</ENV>"),
+        format!("~~~\nx\n~~~\n<env>\ncwd: {p}\n</env>"),
+    ] {
+        assert_eq!(
+            extract_caller_cwd_from_texts(&[&text]).as_deref(),
+            Some(p),
+            "{text:?}"
+        );
+    }
+}
