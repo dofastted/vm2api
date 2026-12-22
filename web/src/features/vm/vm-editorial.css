@@ -1,84 +1,4 @@
-/* 虚拟机列表页和运维抽屉的专属样式，只随 /vm 下载。
-   上半部分覆盖全局 token，共用控件放进来就跟着换色；抽屉挂在 body 上，要另加一次 .vm-ed。 */
-.vm-ed {
-  --radius: 0.625rem;
-  --background: #f5f4f0;
-  --foreground: #1c1b18;
-  --card: #fefdfb;
-  --card-foreground: #1c1b18;
-  --muted: #eceae3;
-  --muted-foreground: #57534a;
-  --secondary: #eceae3;
-  --secondary-foreground: #1c1b18;
-  --accent: #eceae3;
-  --accent-foreground: #1c1b18;
-  --text-tertiary: #6b665b;
-  --border: rgb(28 27 24 / 14%);
-  --input: rgb(28 27 24 / 22%);
-  --hairline: rgb(28 27 24 / 10%);
-  --track: rgb(28 27 24 / 10%);
-  --primary: #1c1b18;
-  --primary-foreground: #fbfaf6;
-  --ring: #2456a6;
-  --status-ok: #12675b;
-  --status-ok-solid: #1a9787;
-  --status-ok-bg: #e3f0ec;
-  --status-caution: #97420f;
-  --status-caution-solid: #d56f24;
-  --status-caution-bg: #f9eadd;
-  --status-warn: #97420f;
-  --status-warn-solid: #d56f24;
-  --status-warn-bg: #f9eadd;
-  --status-bad: #a11a4c;
-  --status-bad-solid: #a11a4c;
-  --status-bad-bg: #f7e4ea;
-  --ve-hover: #f7f5f0;
-  --ve-selected: #e9eef7;
-  --ve-bar: #4a4740;
-  --ve-ok-soft: #8ccbc2;
-  color: var(--foreground);
-  background: var(--background);
-  font-variant-numeric: tabular-nums;
-}
-.dark .vm-ed {
-  --background: #151412;
-  --foreground: #f2efe8;
-  --card: #1d1c19;
-  --card-foreground: #f2efe8;
-  --muted: #2a2824;
-  --muted-foreground: #bdb8ac;
-  --secondary: #2a2824;
-  --secondary-foreground: #f2efe8;
-  --accent: #2a2824;
-  --accent-foreground: #f2efe8;
-  --text-tertiary: #a09a8d;
-  --border: rgb(242 239 232 / 15%);
-  --input: rgb(242 239 232 / 26%);
-  --hairline: rgb(242 239 232 / 11%);
-  --track: rgb(242 239 232 / 14%);
-  --primary: #f2efe8;
-  --primary-foreground: #1c1b18;
-  --ring: #92b8f2;
-  --status-ok: #74cfbf;
-  --status-ok-solid: #40ae9c;
-  --status-ok-bg: #1c322d;
-  --status-caution: #f0a267;
-  --status-caution-solid: #dc8238;
-  --status-caution-bg: #3a2818;
-  --status-warn: #f0a267;
-  --status-warn-solid: #dc8238;
-  --status-warn-bg: #3a2818;
-  --status-bad: #f48aa8;
-  --status-bad-solid: #d2426f;
-  --status-bad-bg: #3d1c28;
-  --ve-hover: #23221e;
-  --ve-selected: #232b38;
-  --ve-bar: #c9c4b7;
-  --ve-ok-soft: #2f7468;
-}
-.vm-ed [data-slot='switch'][data-state='checked'] {
-  background: var(--status-ok-solid);
-}
+/* 虚拟机列表页和运维抽屉的专属样式，只随 /vm 下载。颜色变量和状态标记在 @/styles/editorial.css。 */
 .ve-page {
   container: vm-page / inline-size;
 }
@@ -90,29 +10,6 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-/* 状态标记：颜色之外再用形状区分。正常圆点，受限菱形，不可用方块带横杠。 */
-.ve-mk {
-  display: inline-block;
-  flex: none;
-  width: 10px;
-  height: 10px;
-}
-.ve-mk.normal {
-  border-radius: 50%;
-  background: var(--status-ok-solid);
-}
-.ve-mk.restricted {
-  border-radius: 1px;
-  background: var(--status-warn-solid);
-  transform: rotate(45deg) scale(0.86);
-}
-.ve-mk.unavailable {
-  border-radius: 2px;
-  background:
-    linear-gradient(var(--card), var(--card)) center / 6px 2px no-repeat,
-    var(--status-bad-solid);
 }
 .ve-tier {
   flex: none;

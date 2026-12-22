@@ -135,6 +135,8 @@ type CreateVmResponse = {
   start_error?: string
   /** 指定出口在创建瞬间没绑上（被别处占满等）。 */
   proxy_error?: string
+  /** 建好时已绑的出口；null = 没接上（自动分配没分到时后端不报错，只有这里能看出来）。 */
+  allocated_proxy?: { id?: string } | null
 }
 
 /**
@@ -163,7 +165,13 @@ const MEMORY_SHORT: Record<VmMemoryOption, string> = {
   '16g': '16G',
 }
 
-type CreateVmResult = { id: string; startError: string; proxyError: string }
+export type CreateVmResult = {
+  id: string
+  startError: string
+  proxyError: string
+  /** 后端明确说没有出口。 */
+  exitMissing: boolean
+}
 
 /** 创建表单的草稿：表单与规格单读同一份。 */
 export interface CreateVmDraft {
@@ -196,7 +204,7 @@ export interface CreateVmDraft {
   computerSpecId: string
   setComputerSpecId: (next: string) => void
   customSpecs: CreateOptionSpec[]
-  /** 系统唯一的共享真机数据库（条目统计）。 */
+  /** 特征库的条目统计。 */
   computerDatabase: CreateOptionDatabase | null
   /** 已选来源但缺选项 / 系统不匹配 / 远端节点：提交按钮禁用的原因。 */
   computerSourceBlocked: string | null
@@ -314,14 +322,20 @@ export function resolveCreateVmRuntime(input: {
  * 创建槽位的全部草稿状态 + 提交。表单与规格单是同一份草稿的两种呈现，
  * 所以状态放在外层，导入流程把规格单放右栏，弹窗把它省掉。
  *
- * pinnedAfter：传入即固定「之后」档位（导入流程用 idle，出口在下一步手选）。
+ * pinnedAfter：传入即固定「之后」档位。
+ * inline：结果由所在页面自己展示（导入页、规格页），不弹提示；选了出口就发，不开机也绑。
  */
 export function useCreateVmDraft({
   pinnedAfter,
   onCreated,
   nodeId,
+  inline = false,
+  defaultPlatform,
 }: {
   pinnedAfter?: CreateVmAfter
+  inline?: boolean
+  /** 不跟随「默认平台」设置，固定从这个平台开始。 */
+  defaultPlatform?: Platform
   onCreated?: (id: string) => void
   /** 预选的目标机器；空 = 本机。 */
   nodeId?: string
@@ -329,7 +343,7 @@ export function useCreateVmDraft({
   const qc = useQueryClient()
   const navigate = useNavigate()
   const [platformOverride, setPlatformOverride] = useState<Platform | null>(
-    null
+    defaultPlatform ?? null
   )
   const [dataplaneOverride, setDataplaneOverride] =
     useState<CreateVmDataplane | null>(null)
@@ -451,13 +465,13 @@ export function useCreateVmDraft({
     computerSource === 'custom_spec'
       ? customSpecs.find((s) => s.id === computerSpecId)
       : undefined
-  // 指定自定义规格时，规格自己的系统说了算。
+  // 指定「我的规格」时，规格自己的系统说了算。
   const submitComputerOs: ComputerOsOption = pickedSpec?.os ?? computerOs
   const computerSourceBlocked =
     platform !== 'anthropic' || computerSource === 'builtin'
       ? null
       : placement.nodeId
-        ? '自定义规格 / 共享真机数据库只能在本机建槽'
+        ? '你的特征只能用来在本机建机'
         : computerSourceBlockedReason({
             source: computerSource,
             specId: computerSpecId,
@@ -465,13 +479,41 @@ export function useCreateVmDraft({
             database: computerDatabase,
             computerOs,
           })
-  const wantsExit = after !== 'idle'
+  const wantsExit = inline || after !== 'idle'
   const [desktop, setDesktop] = useState(false)
   // 桌面伴生仅管理员可开（后端同口径），且只对 Claude 容器槽有意义。
   const desktopAllowed =
     me.data?.role === 'admin' &&
     platform === 'anthropic' &&
     runtimeType !== 'kvm'
+
+  const announceCreated = (created: CreateVmResult) => {
+    if (created.proxyError) {
+      toast.warning(`出口未绑定：${created.proxyError}`)
+    }
+    // 建完不跳转：连着建好几台时不被打断。要去这台槽里配出口、导账号的，从提示上直接
+    // 进详情；默认 4 秒太短，按钮还没看清就没了。
+    const openCreated = created.id
+      ? {
+          duration: 8000,
+          action: {
+            label: '打开槽位详情',
+            onClick: () =>
+              void navigate({ to: '/vm/$id', params: { id: created.id } }),
+          },
+        }
+      : undefined
+    if (created.startError) {
+      toast.warning(
+        created.id
+          ? `已创建 ${created.id}，开机失败：${created.startError}`
+          : `已创建，开机失败：${created.startError}`,
+        openCreated
+      )
+    } else {
+      toast.success(created.id ? `已创建 ${created.id}` : '已创建', openCreated)
+    }
+  }
 
   const create = useMutation({
     meta: { vmWrite: true },
@@ -496,7 +538,7 @@ export function useCreateVmDraft({
             id,
             ...(typedName ? { name: typedName } : {}),
             kernel: effectiveKernel,
-            // 自定义规格且没手选语言：不发，让规格预设生效（后端：手选 > 预设 > 默认）。
+            // 用「我的规格」且没手选语言：不发，让规格预设生效（后端：手选 > 预设 > 默认）。
             ...createLocaleField({
               source: platform === 'anthropic' ? computerSource : 'builtin',
               localeOverride,
@@ -530,37 +572,11 @@ export function useCreateVmDraft({
         id: data.id || data.vm_id || data.vm?.id || id || '',
         startError: data.start_error || '',
         proxyError: data.proxy_error || '',
+        exitMissing: data.allocated_proxy === null,
       }
     },
     onSuccess: async (created) => {
-      if (created.proxyError) {
-        toast.warning(`出口未绑定：${created.proxyError}`)
-      }
-      // 建完不跳转：连着建好几台时不被打断。要去这台槽里配出口、导账号的，从提示上直接
-      // 进详情；默认 4 秒太短，按钮还没看清就没了。
-      const openCreated = created.id
-        ? {
-            duration: 8000,
-            action: {
-              label: '打开槽位详情',
-              onClick: () =>
-                void navigate({ to: '/vm/$id', params: { id: created.id } }),
-            },
-          }
-        : undefined
-      if (created.startError) {
-        toast.warning(
-          created.id
-            ? `已创建 ${created.id}，开机失败：${created.startError}`
-            : `已创建，开机失败：${created.startError}`,
-          openCreated
-        )
-      } else {
-        toast.success(
-          created.id ? `已创建 ${created.id}` : '已创建',
-          openCreated
-        )
-      }
+      if (!inline) announceCreated(created)
       setName('')
       await Promise.all([
         qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
@@ -570,7 +586,7 @@ export function useCreateVmDraft({
       if (created.id) onCreated?.(created.id)
     },
     onError: (error: Error) => {
-      toast.error(importErrorMessage(error))
+      if (!inline) toast.error(importErrorMessage(error))
       // 预检在提交前后可能变了（节点掉线 / 镜像被删），刷新一次让检查项同步。
       if (isApiError(error) && error.code === 'placement_preflight_failed') {
         void placement.preflight.refetch()
@@ -1075,7 +1091,7 @@ export function CreateVmForm({
               />
               {d.computerSource === 'custom_spec' && d.computerSpecId ? (
                 <p className='text-xs text-muted-foreground'>
-                  已指定自定义规格，系统按规格固定为{' '}
+                  已指定「我的规格」，系统按规格固定为{' '}
                   {computerOsLabel(d.computerOs)}。
                 </p>
               ) : null}
@@ -1311,19 +1327,19 @@ export function ComputerSourceSection({ d }: { d: CreateVmDraft }) {
     d.computerSource === 'user_db' || d.computerSource === 'merged_prefer_user'
   const dbCount = databaseCountForOs(d.computerDatabase, d.computerOs)
   const dbLine = d.computerDatabase
-    ? `共享真机数据库：macOS ${d.computerDatabase.distribution.macos} 条 · PC ${d.computerDatabase.distribution.pc} 条` +
+    ? `特征库：macOS ${d.computerDatabase.distribution.macos} 条 · PC ${d.computerDatabase.distribution.pc} 条` +
       (d.computerOs === 'auto' ? '' : `（当前系统可用 ${dbCount} 条）`)
-    : '本机未启用共享真机数据库'
+    : '本机未启用特征库'
   return (
     <Section
-      title='规格来源'
-      hint='机器身份从哪份真机规格里抽：内置真机池，或全员共享的真机数据库 / 自定义规格。创建时固定一份副本到槽位。'
+      title='特征来源'
+      hint='这台机器用哪份特征：内置特征，或你的特征数据库里的「特征库」「我的规格」。创建时固定一份副本到槽位。'
       action={
         <Link
           to='/specs'
           className='text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline'
         >
-          管理共享规格
+          管理你的特征数据库
         </Link>
       }
     >
@@ -1336,7 +1352,7 @@ export function ComputerSourceSection({ d }: { d: CreateVmDraft }) {
           >
             <SelectTrigger
               id='vm-computer-source'
-              aria-label='规格来源'
+              aria-label='特征来源'
               className='w-60'
             >
               <SelectValue />
@@ -1352,14 +1368,14 @@ export function ComputerSourceSection({ d }: { d: CreateVmDraft }) {
         </div>
         {isSpec && d.customSpecs.length ? (
           <div className='space-y-1.5'>
-            <Label htmlFor='vm-computer-spec'>自定义规格</Label>
+            <Label htmlFor='vm-computer-spec'>我的规格</Label>
             <Select
               value={d.computerSpecId || undefined}
               onValueChange={d.setComputerSpecId}
             >
               <SelectTrigger
                 id='vm-computer-spec'
-                aria-label='自定义规格'
+                aria-label='我的规格'
                 className='w-64'
               >
                 <SelectValue placeholder='请选择' />
@@ -1379,13 +1395,13 @@ export function ComputerSourceSection({ d }: { d: CreateVmDraft }) {
         <p className='text-xs text-muted-foreground tabular-nums'>
           {dbLine}
           {d.computerSource === 'merged_prefer_user' && dbCount === 0
-            ? '；当前系统没有共享模板，将回落内置真机池。'
+            ? '；当前系统没有可用特征，将改用内置特征。'
             : ''}
         </p>
       ) : null}
       {isSpec && !d.customSpecs.length ? (
         <p className='text-xs text-muted-foreground'>
-          还没有自定义规格，先到{' '}
+          「我的规格」还是空的，先到{' '}
           <Link to='/specs' className='underline underline-offset-4'>
             规格页
           </Link>{' '}

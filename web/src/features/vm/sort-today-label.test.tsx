@@ -1837,6 +1837,76 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
     }
   })
 
+  it('binds the picked exit without booting only for inline callers, and reports a missing exit', async () => {
+    const submit = async (
+      options: Record<string, unknown>,
+      response: Record<string, unknown>
+    ) => {
+      const h = await setupStatefulQueryHarness()
+      const { useCreateVmDraft } = await import('./create-vm-form')
+      h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+      h.client.setQueryData(['panel', 'proxies'], {
+        proxies: [{ id: 'px-1', ok: true, bindable: true, slots: 0 }],
+      })
+      h.client.setQueryData(['panel', 'vms', 'create-options'], {
+        vm: { default_runtime: 'docker', default_platform: 'openai' },
+        kvm: { available: false },
+      })
+      h.apiMock.mockResolvedValue(response)
+      let draft: ReturnType<typeof useCreateVmDraft> = null!
+      function DraftProbe() {
+        draft = useCreateVmDraft(options)
+        return null
+      }
+      try {
+        h.render(DraftProbe, {})
+        draft.exit.setValue('px-1')
+        h.render(DraftProbe, {})
+        const result = await draft.create.mutateAsync()
+        await new Promise((r) => setTimeout(r, 0))
+        const call = h.apiMock.mock.calls.find(
+          ([path]) => path === '/api/panel/vms/create'
+        )
+        return {
+          result,
+          body: JSON.parse(String((call?.[1] as { body: string }).body)),
+          toasts:
+            h.toastMock.success.mock.calls.length +
+            h.toastMock.warning.mock.calls.length,
+        }
+      } finally {
+        h.unmount()
+      }
+    }
+    // 现有弹窗：不开机就不发出口，照旧弹提示。
+    const dialog = await submit({ pinnedAfter: 'idle' }, { id: 'vm-new' })
+    expect(dialog.body.proxy_id).toBeUndefined()
+    expect(dialog.body.platform).toBe('openai')
+    expect(dialog.toasts).toBe(1)
+    // 没带 allocated_proxy 的旧后端：不知道，不提示。
+    expect(dialog.result.exitMissing).toBe(false)
+
+    const inline = await submit(
+      { pinnedAfter: 'idle', inline: true, defaultPlatform: 'anthropic' },
+      { vm: { id: 'vm-new' }, allocated_proxy: null }
+    )
+    expect(inline.body).toMatchObject({
+      proxy_id: 'px-1',
+      start: false,
+      activate: false,
+      platform: 'anthropic',
+    })
+    expect(inline.toasts).toBe(0)
+    // 自动分配没分到时后端不报错，只有 allocated_proxy 是 null。
+    expect(inline.result).toMatchObject({ id: 'vm-new', exitMissing: true })
+
+    const bound = await submit(
+      { inline: true },
+      { vm: { id: 'vm-new' }, allocated_proxy: { id: 'px-1' } }
+    )
+    expect(bound.result.exitMissing).toBe(false)
+  })
+
   it('keeps the shortcut on the created-but-failed-to-start warning', async () => {
     const h = await setupStatefulQueryHarness()
     h.client.setQueryData(['panel', 'me'], { role: 'admin' })

@@ -510,13 +510,13 @@ export function strippedTotal(
 // ------------------------------------------------------------------ create form source
 
 export const COMPUTER_SOURCE_OPTIONS: [ComputerSource, string][] = [
-  ['builtin', '内置真机池（默认）'],
-  ['user_db', '共享真机数据库'],
-  ['merged_prefer_user', '合并（优先共享真机数据库）'],
-  ['custom_spec', '指定自定义规格'],
+  ['builtin', '内置特征（默认）'],
+  ['user_db', '特征库（随机抽一份）'],
+  ['merged_prefer_user', '特征库优先，没有再用内置'],
+  ['custom_spec', '我的规格'],
 ]
 
-/** 共享真机数据库里能造这个系统的模板条数（macOS 用 macOS 模板，Linux / Windows 用 PC 模板）。 */
+/** 特征库里能造这个系统的条数（macOS 用 macOS 模板，Linux / Windows 用 PC 模板）。 */
 export function databaseCountForOs(
   db: CreateOptionDatabase | null | undefined,
   os: string
@@ -528,7 +528,7 @@ export function databaseCountForOs(
   return db.entries
 }
 
-/** 建槽载荷里的来源字段；builtin 不发任何新字段，与旧版完全一致。共享库不需要库 ID。 */
+/** 建槽载荷里的来源字段；builtin 不发任何新字段，与旧版完全一致。特征库不需要库 ID。 */
 export function computerSourcePayload(input: {
   source: ComputerSource
   specId: string
@@ -546,7 +546,7 @@ export function computerSourcePayload(input: {
 
 /**
  * Claude 槽建槽载荷里与计算机相关的字段。builtin 只发 `{dataplane, computer_os}`，
- * 与旧版逐字节一致；指定自定义规格时系统取规格自己的 os。
+ * 与旧版逐字节一致；指定「我的规格」时系统取规格自己的 os。
  */
 export function claudeComputerFields<D extends string>(input: {
   dataplane: D
@@ -566,7 +566,7 @@ export function claudeComputerFields<D extends string>(input: {
   }
 }
 
-/** 选了来源但还不能提交的原因；null = 可以提交。合并模式在共享库为空时回落内置池，不拦。 */
+/** 选了来源但还不能提交的原因；null = 可以提交。「特征库优先」在特征库为空时改用内置特征，不拦。 */
 export function computerSourceBlockedReason(input: {
   source: ComputerSource
   specId: string
@@ -577,27 +577,27 @@ export function computerSourceBlockedReason(input: {
   if (input.source === 'builtin' || input.source === 'merged_prefer_user')
     return null
   if (input.source === 'custom_spec') {
-    if (!input.specs.length) return '还没有自定义规格，请先到「规格」页添加'
-    if (!input.specId) return '请选择一个自定义规格'
+    if (!input.specs.length) return '「我的规格」还是空的，请先到「规格」页导入'
+    if (!input.specId) return '请选一份「我的规格」'
     // 选中后规格被删除：以最新列表为准，不提交过期 ID。
     return input.specs.some((s) => s.id === input.specId)
       ? null
-      : '所选自定义规格已不存在，请重新选择'
+      : '选中的规格已被删除，请重新选择'
   }
   if (databaseCountForOs(input.database, input.computerOs) > 0) return null
   if (input.computerOs === 'macos')
-    return '共享真机数据库还没有 macOS 机型模板，请先到「规格」页导入'
+    return '特征库里还没有 macOS 特征，请先到「规格」页导入'
   if (input.computerOs === 'linux' || input.computerOs === 'windows')
-    return '共享真机数据库还没有 PC（Linux / Windows）模板，请先到「规格」页导入'
-  return '共享真机数据库还是空的，请先到「规格」页导入'
+    return '特征库里还没有 PC（Linux / Windows）特征，请先到「规格」页导入'
+  return '特征库还是空的，请先到「规格」页导入'
 }
 
 export const DATABASE_IMPORT_MODES: [DatabaseImportMode, string, string][] = [
-  ['append', '追加合并', '加到共享库里，完全相同的模板自动跳过'],
+  ['append', '追加', '加到特征库里，完全相同的自动跳过'],
   [
     'replace',
     '按系统替换',
-    '导入内容里有哪种系统，就用它替换共享库里这种系统的全部模板',
+    '导入内容里有哪种系统，就用它换掉特征库里这种系统的全部条目',
   ],
 ]
 
@@ -617,7 +617,7 @@ export function canImportDatabase(
 }
 
 /**
- * 建槽载荷里的 `locale`。自定义规格且用户没手动选语言时不发，让规格预设生效
+ * 建槽载荷里的 `locale`。用「我的规格」且用户没手动选语言时不发，让规格预设生效
  * （优先级：本次手选 > 规格预设 > 全局默认）；其余来源与旧版一致，总是发。
  */
 export function createLocaleField(input: {

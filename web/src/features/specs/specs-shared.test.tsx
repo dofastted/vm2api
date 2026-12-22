@@ -439,7 +439,7 @@ describe('create form source selection', () => {
         source: 'custom_spec',
         computerOs: 'macos',
       })
-    ).toBe('请选择一个自定义规格')
+    ).toBe('请选一份「我的规格」')
     expect(
       computerSourceBlockedReason({
         ...base,

@@ -16,7 +16,7 @@ import { VmOpsTab } from './detail-ops-tab'
 import { VmPhysicalFeaturesCard } from './physical-features-card'
 import { RuntimeChip } from './runtime-chip'
 
-// The Claude form links to /specs from its 规格来源 section.
+// The Claude form links to /specs from its 特征来源 section.
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children: React.ReactNode }) => children,
 }))
@@ -64,23 +64,21 @@ describe('slot name wording', () => {
             computerOs: 'macos',
             computerDatabase: {
               id: 'shared',
-              name: '共享真机数据库',
+              name: '特征库',
               entries: 3,
               kinds: ['pc'],
               distribution: { macos: 0, pc: 3 },
             },
-            computerSourceBlocked: '共享真机数据库还没有 macOS 机型模板',
+            computerSourceBlocked: '特征库里还没有 macOS 特征',
           } as never
         }
         variant='dialog'
       />
     )
-    expect(html).toContain('规格来源')
-    expect(html).toContain(
-      '共享真机数据库：macOS 0 条 · PC 3 条（当前系统可用 0 条）'
-    )
-    expect(html).toContain('共享真机数据库还没有 macOS 机型模板')
-    expect(html).toContain('管理共享规格')
+    expect(html).toContain('特征来源')
+    expect(html).toContain('特征库：macOS 0 条 · PC 3 条（当前系统可用 0 条）')
+    expect(html).toContain('特征库里还没有 macOS 特征')
+    expect(html).toContain('管理你的特征数据库')
   })
 
   it('keeps the display-name explanation visible', () => {

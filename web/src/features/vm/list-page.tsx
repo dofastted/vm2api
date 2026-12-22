@@ -12,6 +12,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
 import { extensionForRole } from '@/extensions/registry'
+import '@/styles/editorial.css'
 import type { PoolBriefRef } from '@/types/panel-pools'
 import type { Vm, VmProxySnap } from '@/types/panel-vm'
 import {
