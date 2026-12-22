@@ -148,9 +148,10 @@ impl SchedulerEngine {
                     member_order: 0,
                 };
                 let health_mode = snap.raw.credential_health.mode_for_node_type(cfg.node_type);
-                let health_verdict = (health_mode != CredentialHealthMode::Off)
-                    .then(|| self.health_tracker.verdict_json_for(&cfg.node_key, now))
-                    .flatten();
+                let health_verdict = (health_mode != CredentialHealthMode::Off
+                    || snap.raw.gemini_turn_bindings.contains_key(&cfg.node_key))
+                .then(|| self.health_tracker.verdict_json_for(&cfg.node_key, now))
+                .flatten();
                 if let Some(rt) = self.nodes.get(&cfg.node_key) {
                     let st = rt.inner.lock();
                     let weight_tier = cfg
@@ -279,8 +280,12 @@ impl SchedulerEngine {
                         node_type: cfg.node_type,
                         node_id: cfg.node_id.clone(),
                         enabled: cfg.enabled,
-                        schedulable: st.schedulable,
-                        unschedulable_reason: st.unschedulable_reason.clone(),
+                        schedulable: if st.gemini_health.is_some() {
+                            st.effective_schedulable()
+                        } else {
+                            st.schedulable
+                        },
+                        unschedulable_reason: st.effective_reason(),
                         in_flight: st.in_flight,
                         external_in_flight: st.external_in_flight,
                         effective_in_flight: st.effective_in_flight(),

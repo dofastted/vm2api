@@ -621,6 +621,9 @@ impl GeminiPanel {
             .sync_slot_and_lifecycle(&created, &Value::Object(opts));
         self.deps.scheduler.invalidate_catalog_cache();
         self.deps.scheduler.sync_config_now("gemini_create").await;
+        if created["onboarding"]["status"] == "pending" {
+            self.start_onboarding(&created_id);
+        }
         let view = self.to_env_view(
             &created,
             ToEnvOpts {
@@ -973,7 +976,7 @@ impl GeminiPanel {
                     if let Some(s) = self.deps.supplier_tags.as_ref() {
                         s.set(&created_id, None);
                     }
-                    self.deps.scheduler.clear_restriction(&created_id).await;
+                    self.deps.scheduler.credential_replaced(&created_id).await;
                 }
                 if release_attempted && let Some(sub) = self.deps.subscription.as_ref() {
                     let _ = sub.ensure_environment_seat(id, &Value::Null).await;
@@ -989,7 +992,8 @@ impl GeminiPanel {
             if let Some(s) = self.deps.supplier_tags.as_ref() {
                 s.set(id, None);
             }
-            self.deps.scheduler.clear_restriction(id).await;
+            self.test_runs.invalidate(id);
+            self.deps.scheduler.credential_replaced(id).await;
         }
         let _ = self.deps.prefs.patch(&created_id, &carry);
         if method == "oauth"
@@ -1013,6 +1017,7 @@ impl GeminiPanel {
                 ),
             ]));
         } else {
+            self.test_runs.invalidate(id);
             self.deps.scheduler.credential_replaced(id).await;
             let mut opts = Map::new();
             opts.insert("loaded".into(), Value::Bool(true));
@@ -1035,6 +1040,9 @@ impl GeminiPanel {
         }
         self.deps.scheduler.invalidate_catalog_cache();
         self.deps.scheduler.sync_config_now("gemini_import").await;
+        if created["onboarding"]["status"] == "pending" {
+            self.start_onboarding(&created_id);
+        }
         let view = self.to_env_view(
             &created,
             ToEnvOpts {

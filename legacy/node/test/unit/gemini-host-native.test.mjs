@@ -17,7 +17,7 @@ test('native Gemini worker response parser and Unix-socket request client', { ti
 // `test/deploy -p test_native_cli.py`, and test:ci's standing set is 12 keywords
 // that do not include this area. Without a driver the resident-eligibility cases
 // pass on a developer's machine and never run again.
-test('resident pre-warming skips accounts blocked by eligibility', { timeout: 15_000 }, () => {
+test('resident pre-warming ignores old account eligibility metadata', { timeout: 15_000 }, () => {
   execFileSync('python3', ['-B', path.join(root, 'legacy/node/test/unit/gemini-host-resident.py')], {
     cwd: root,
     stdio: 'pipe',
@@ -25,7 +25,7 @@ test('resident pre-warming skips accounts blocked by eligibility', { timeout: 15
   })
 })
 
-test('re-auth worker refreshes outside host.lock, logs failures, and cleans up checking state', {
+test('account metadata refresh probes outside host.lock and fences removed environments', {
   timeout: 15_000,
 }, () => {
   execFileSync('python3', ['-B', path.join(root, 'legacy/node/test/unit/gemini-reauth-worker.py')], {

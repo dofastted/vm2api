@@ -44,8 +44,11 @@ class InitTests(unittest.TestCase):
                 for name in ("init", "probe_models"):
                     ob["steps"][name]["status"] = "completed"
                 ob["current_step"] = "smoke_chat"
-                with patch.object(h, "_acquire_native_session", return_value=fixture.FakeSession([], fail=error)):
-                    result = h.request("onboarding-step", fixture.step_body("smoke_chat"))
+                result = h.request("onboarding-step", fixture.step_body("smoke_chat", model_test={
+                    "ok": False, "error_code": error.code,
+                    "upstream_status": getattr(error, "upstream_status", None),
+                    "upstream_status_source": getattr(error, "upstream_status_source", None),
+                }))
                 smoke = result["onboarding"]["steps"]["smoke_chat"]
                 self.assertEqual(smoke.get("upstream_status"), getattr(error, "upstream_status", None))
                 self.assertEqual(smoke.get("upstream_status_source"), getattr(error, "upstream_status_source", None))

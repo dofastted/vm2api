@@ -633,7 +633,10 @@ function GeminiSection({ vm, now }: { vm: Vm; now: number }) {
   if (!env) return null
   const status = geminiAccountStatus(env, vm.unschedulable_text)
   const badge = geminiGoogleAccountBadge(env)
-  const notice = geminiEligibilityNotice(env.account, status.lastInference)
+  const notice = geminiEligibilityNotice(
+    env.account_health,
+    env.account?.validation_url
+  )
   const failed =
     status.lastInference?.state === 'failed' ? status.lastInference : null
   const failedAction = failed

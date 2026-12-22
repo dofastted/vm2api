@@ -15,7 +15,7 @@ import {
   vmScopePills,
 } from '@/lib/health-verdict'
 import { cn } from '@/lib/utils'
-import { isRestrictedSchedule } from '@/lib/vm-status'
+import { accountStatus, isRestrictedSchedule } from '@/lib/vm-status'
 import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import {
@@ -207,7 +207,11 @@ export function HealthEvidenceDialog({
   }, [open])
 
   const verdict = vm.health_verdict ?? null
-  const primary = verdict ? verdictPrimaryView(verdict, now) : null
+  const primary = vm.gemini
+    ? { tone: accountStatus(vm) }
+    : verdict
+      ? verdictPrimaryView(verdict, now)
+      : null
   const pills = vmScopePills(vm, now)
   const findings = verdict?.findings ?? []
 
@@ -230,7 +234,7 @@ export function HealthEvidenceDialog({
       isRestrictedSchedule(vm))
 
   const showRecover = canRecover && hasRecoverableIssue
-  const showUnban = canUnban && isBanCandidate
+  const showUnban = !vm.gemini && canUnban && isBanCandidate
 
   const credAxisSummary = (() => {
     if (!verdict) return { key: 'unknown', text: '无裁决快照', cls: 'off' }
@@ -308,7 +312,13 @@ export function HealthEvidenceDialog({
         qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY }),
         qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
       ])
-      toast.success(clearBan ? '已解除账号封禁标记' : '已清理可恢复限制')
+      toast.success(
+        vm.gemini
+          ? '模型复测完成'
+          : clearBan
+            ? '已解除账号封禁标记'
+            : '已清理可恢复限制'
+      )
       setConfirmStep(null)
       onOpenChange(false)
     } catch (err) {
@@ -522,7 +532,7 @@ export function HealthEvidenceDialog({
                   onClick={() => setConfirmStep('recover')}
                 >
                   <RefreshCw className='mr-1.5 size-3.5' aria-hidden />
-                  一键恢复
+                  {vm.gemini ? '立即复测' : '一键恢复'}
                 </Button>
               ) : null}
               {showUnban ? (
@@ -544,13 +554,21 @@ export function HealthEvidenceDialog({
       <ConfirmDialog
         open={confirmStep !== null}
         onOpenChange={(next) => !next && setConfirmStep(null)}
-        title={isUnban ? '强制解封账号？' : '一键恢复调度？'}
-        desc={
-          isUnban
-            ? `清除 ${vm.id} 封禁并恢复调度。`
-            : `清除 ${vm.id} 冷却与熔断并恢复调度。`
+        title={
+          vm.gemini
+            ? '立即复测模型'
+            : isUnban
+              ? '强制解封账号？'
+              : '一键恢复调度？'
         }
-        confirmText={isUnban ? '确认解封' : '确认恢复'}
+        desc={
+          vm.gemini
+            ? `使用 ${vm.id} 测试模型，通过后恢复调度。`
+            : isUnban
+              ? `清除 ${vm.id} 封禁并恢复调度。`
+              : `清除 ${vm.id} 冷却与熔断并恢复调度。`
+        }
+        confirmText={vm.gemini ? '立即复测' : isUnban ? '确认解封' : '确认恢复'}
         destructive
         isLoading={busy !== null}
         handleConfirm={() => void runAction(isUnban)}

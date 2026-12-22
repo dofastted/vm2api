@@ -136,15 +136,13 @@ pub struct GeminiPanelDeps {
     /// `inventorySwrMs`: `None` = Node's default (2 s against the real host).
     pub inventory_swr_ms: Option<i64>,
     pub clock: Clock,
-    /// Optional container-side Cloud Code Assist validation URL probe config (None = production defaults).
-    pub validation_probe: Option<crate::validation_probe::ValidationProbeConfig>,
 }
 
 impl GeminiPanelDeps {
     pub fn new(host: Arc<dyn HostApi>, maintenance: Arc<dyn MaintenanceApi>) -> Self {
         let clock: Clock = Arc::new(now_ms);
         Self {
-            prefs: Arc::new(crate::prefs::SlotPrefs::in_memory(clock.clone())),
+            prefs: Arc::new(crate::prefs::SlotPrefs::in_memory()),
             host,
             maintenance,
             previews: None,
@@ -185,7 +183,6 @@ impl GeminiPanelDeps {
             control_plane_version: None,
             inventory_swr_ms: None,
             clock,
-            validation_probe: None,
         }
     }
 }
@@ -292,9 +289,6 @@ pub struct GeminiPanel {
     pub(crate) usage_probe: Mutex<Option<Arc<crate::usage_probe::UsageProbeMonitor>>>,
     /// Post-login onboarding drivers in flight (one per environment).
     pub(crate) onboarding: Arc<crate::onboarding::OnboardingRuns>,
-    /// Recovered verification / appeal URLs per environment id (helps container-only upgrades).
-    pub(crate) resolved_action_urls:
-        Mutex<HashMap<String, crate::validation_probe::CachedActionUrls>>,
 }
 
 impl GeminiPanel {
@@ -311,7 +305,6 @@ impl GeminiPanel {
             auto_reservations: Mutex::new((Vec::new(), Vec::new())),
             test_runs: Arc::new(crate::testchat::TestRuns::new(clock)),
             onboarding: Arc::default(),
-            resolved_action_urls: Mutex::new(HashMap::new()),
         }
     }
 

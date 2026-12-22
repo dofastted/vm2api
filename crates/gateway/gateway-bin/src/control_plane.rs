@@ -20,7 +20,10 @@
 //!     `panelwb::boot`, and triggers an immediate topology resync.
 
 use crate::codex_cooldown_revalidation::CodexCooldownRevalidator;
-use crate::codex_supervisor::{CodexKernelSupervisor, spawn_startup_shared_reconcile};
+use crate::codex_supervisor::{
+    CodexKernelSupervisor, recycle_and_recover_codex_kernels, spawn_startup_per_slot_recovery,
+    spawn_startup_shared_reconcile,
+};
 use crate::config::{DataplanePlatforms, GatewayConfig};
 use crate::cp_routes::CpRoutesState;
 use crate::cp_routes::codex_cred_runtime::{GatewaySlotCredRuntime, GptPolicyCache};
@@ -1153,6 +1156,11 @@ impl ControlPlaneRuntime {
                 local_codex_vms,
                 (*routing.current()).clone(),
             );
+            spawn_startup_per_slot_recovery(
+                Arc::clone(&codex_supervisor),
+                Arc::clone(&slot_plane.lifecycle),
+                handover.peer_may_be_draining(),
+            );
         }
 
         let integration = IntegrationRuntime::new(
@@ -1479,10 +1487,15 @@ impl ControlPlaneRuntime {
         let inflight = self.handover.in_flight_count() as u64;
         let local_codex_vms = collect_local_codex_vms(&self.vm_store);
         let routing_cur = (*self.routing.current()).clone();
-        let outcome = self
-            .codex_supervisor
-            .recycle_stale_codex_kernels(exclusive, inflight, &local_codex_vms, &routing_cur)
-            .await;
+        let outcome = recycle_and_recover_codex_kernels(
+            &self.codex_supervisor,
+            &self.slots.lifecycle,
+            exclusive,
+            inflight,
+            &local_codex_vms,
+            &routing_cur,
+        )
+        .await;
         if outcome.recycled_shared || !outcome.recycled_per_slot.is_empty() {
             info!(
                 recycled_shared = outcome.recycled_shared,
