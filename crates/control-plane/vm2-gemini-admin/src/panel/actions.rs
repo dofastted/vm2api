@@ -923,9 +923,9 @@ impl GeminiPanel {
             &public_id,
             payload,
             &target,
-            post,
             (self.deps.run_id_gen)(),
             crate::testchat::ModelTest {
+                post,
                 host: self.deps.host.clone(),
                 scheduler: self.deps.scheduler.clone(),
                 automatic: body.is_null(),

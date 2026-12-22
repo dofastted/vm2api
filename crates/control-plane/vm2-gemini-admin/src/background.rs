@@ -278,15 +278,7 @@ impl Background {
                 .and_then(Value::as_str)
                 .filter(|i| valid_id(i));
             let auth = env.get("auth_state").and_then(Value::as_str);
-            let grant_revoked = auth == Some("reauth_required")
-                && env
-                    .get("account")
-                    .and_then(|a| a.get("error_kind"))
-                    .and_then(Value::as_str)
-                    == Some("grant_revoked");
-            let Some(id) = id.filter(|_| {
-                matches!(auth, Some("authorized" | "reauth_required")) && !grant_revoked
-            }) else {
+            let Some(id) = id.filter(|_| auth == Some("authorized")) else {
                 skipped += 1;
                 continue;
             };
@@ -436,6 +428,7 @@ impl Background {
         let Some(envs) = view["environments"].as_array() else {
             return Ok(());
         };
+        let prefs = self.prefs().snapshot();
         let ids: Vec<_> = envs
             .iter()
             .filter(|e| {
@@ -451,7 +444,7 @@ impl Background {
             .filter(|id| {
                 valid_id(id)
                     && !self.panel.onboarding.is_running(id)
-                    && self.prefs().resolved(id)["schedulable"] != false
+                    && prefs.resolved(id)["schedulable"] != false
             })
             .map(str::to_owned)
             .collect();

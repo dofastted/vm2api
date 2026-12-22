@@ -98,6 +98,7 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
             "profile": PROFILE,
             "max_concurrency": 1,
             "call_models": [MODEL_A, MODEL_B],
+            "account": {"state":"ok", "plan":"Google AI Pro"},
             "updated_at": "2030-01-01T00:00:00+00:00",
             "slot": 0,
         }

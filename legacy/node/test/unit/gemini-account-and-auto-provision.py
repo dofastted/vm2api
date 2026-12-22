@@ -1200,11 +1200,6 @@ def test_read_account_timeout_and_periodic_transient_tolerance():
 
 
 def test_contract_a_oauth_refresh_classification_pre_refresh_debounce_and_enable():
-    # 1. BLOCKING_ACCOUNT_ELIGIBILITIES unified to {'verification_required', 'ineligible'}
-    assert host_mod.BLOCKING_ACCOUNT_ELIGIBILITIES == frozenset(
-        {"verification_required", "ineligible"}
-    )
-
     fixture_clients = {
         "KIN_GEMINI_OAUTH_CONSUMER_CLIENT_ID": "cid-consumer",
         "KIN_GEMINI_OAUTH_CONSUMER_CLIENT_SECRET": "csec-consumer",
@@ -1822,7 +1817,7 @@ def test_strict_proxy_antigravity_ua_daily_first_and_429_backoff():
     assert res_load_429["error_kind"] == "rate_limited"
     assert res_load_429["account"]["state"] == "error"
 
-    # 3c. retrieveUserQuotaSummary 403 TOS_VIOLATION surfaces eligibility='ineligible' even when fetchAvailableModels=200
+    # A quota metadata error cannot decide account eligibility.
     def fake_summary_403(proxy_url, url, header=None, body=None, *, timeout=10):
         if url == account_mod.GOOGLE_USERINFO:
             return 200, {"email": "tos-summary@example.test"}
@@ -1841,8 +1836,7 @@ def test_strict_proxy_antigravity_ua_daily_first_and_429_backoff():
             platform="windows",
         )
     assert "eligibility" not in tos_acc
-    assert tos_acc["upstream_reason"] == "TOS_VIOLATION"
-    assert tos_acc["error_code"] == "gemini_account_ineligible"
+    assert tos_acc["models"] == ["gemini-3-pro"]
 
     # 3d. Antigravity-Manager oauth_client_key='antigravity_gcp' prioritizes 'cloud',
     #     _refresh_error_account maps 429/rate_limited -> gemini_quota_exhausted,

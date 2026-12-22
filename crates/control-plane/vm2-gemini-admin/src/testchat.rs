@@ -455,6 +455,7 @@ type RunHandle = (
 );
 
 pub struct ModelTest {
+    pub post: Arc<dyn LoopbackPost>,
     pub host: Arc<dyn crate::host_api::HostApi>,
     pub scheduler: Arc<dyn crate::collab::SchedulerView>,
     pub refresh: Option<Value>,
@@ -499,7 +500,6 @@ impl TestRuns {
         model: &str,
         payload: Value,
         target: &LoopbackTarget,
-        post: Arc<dyn LoopbackPost>,
         run_id: String,
         test: ModelTest,
     ) -> Result<String, crate::error::PanelError> {
@@ -547,6 +547,7 @@ impl TestRuns {
         let id = env_id.to_owned();
         let model = model.to_owned();
         let task = tokio::spawn(async move {
+            let post = test.post;
             let exec = async {
                 execute(
                     r.clone(),
