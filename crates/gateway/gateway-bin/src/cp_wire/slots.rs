@@ -813,6 +813,10 @@ impl vm2_cluster::manager::ManagerHooks for NodeSlots {
         self.role.is_leader()
     }
 
+    fn handover_overlap(&self) -> bool {
+        self.role.is_overlap()
+    }
+
     fn assert_node_editable(&self, node_id: &str) -> vm2_cluster::error::ClusterResult<()> {
         let slot_busy = self
             .lifecycle
@@ -1547,6 +1551,46 @@ mod tests {
         )
         .unwrap();
         assert!(fc.has_schedulable_credential(&claude_obj));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn node_slots_forwards_role_overlap_and_leader_state() {
+        use vm2_cluster::manager::ManagerHooks;
+        use vm2_core::role::Role as Vm2Role;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kin-slots-overlap-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let role = Arc::new(RoleCell::new(Vm2Role::Standby));
+        let hooks = NodeSlots {
+            vm_store: Arc::new(VmStore::new(
+                dir.to_string_lossy().into_owned(),
+                Arc::new(SlotSystemClock),
+            )),
+            role: Arc::clone(&role),
+            on_resync: Arc::new(|_| {}),
+            lifecycle: std::sync::OnceLock::new(),
+            images: std::sync::OnceLock::new(),
+            local_egress: std::sync::OnceLock::new(),
+        };
+
+        assert!(!hooks.is_leader());
+        assert!(!hooks.handover_overlap());
+
+        // SIGUSR2 enters overlap before promoting to Leader.
+        role.set_overlap(true);
+        role.set_role(Vm2Role::Leader);
+        assert!(hooks.is_leader());
+        assert!(hooks.handover_overlap());
+
+        // SIGHUP clears overlap once old peer has exited.
+        role.set_overlap(false);
+        assert!(hooks.is_leader());
+        assert!(!hooks.handover_overlap());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
