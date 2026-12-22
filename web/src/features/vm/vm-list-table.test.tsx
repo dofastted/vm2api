@@ -232,6 +232,16 @@ describe('顶部态势', () => {
     expect(
       html(<VmKpiBand vms={vms} kind='all' filter='all' onFilter={noop} />)
     ).toContain('$1.25')
+
+    const slots = [397.4, 832.15, 422.19, 322.06].map((today_cost, i) => ({
+      id: `vm-${28 + i}`,
+      platform: 'openai',
+      org_uuid: 'shared-business',
+      today_cost,
+    }))
+    expect(
+      html(<VmKpiBand vms={slots} kind='all' filter='all' onFilter={noop} />)
+    ).toContain('$1973.80')
   })
 
   const mixed: Vm[] = [
