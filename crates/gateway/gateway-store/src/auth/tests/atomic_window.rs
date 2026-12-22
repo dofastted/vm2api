@@ -1886,7 +1886,10 @@ async fn direct_pg_flush_marks_ops_in_flight_so_mvcc_auth_never_double_counts() 
     // 3. Cold auth read between PG commit and overlay retirement must reconcile via MVCC and read 1 (not 2!).
     let rec = auth.authenticate_api_key(raw_key).await.unwrap().unwrap();
     // The binding survives even when the legacy schema has no scheduler_pools.
-    assert_eq!(rec.policy_str("default_pool_id"), Some("__virtual_claude__"));
+    assert_eq!(
+        rec.policy_str("default_pool_id"),
+        Some("__virtual_claude__")
+    );
     assert_eq!(rec.effective_quota_requests_used(), 1);
     assert!((rec.quota_used - 0.25).abs() < 1e-9);
     assert!(auth.pending_overlay.get(key_id).is_none());
