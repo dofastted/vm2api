@@ -259,6 +259,7 @@ class HostTests(unittest.TestCase):
         rows = h.request("list", {})["environments"]
         h.run_craggemini_license_cli.assert_called_once()
         self.assertEqual(rows[0]["crag_license"]["status"], "sync_pending")
+        self.assertEqual(rows[0]["crag_license"]["code"], "gemini_subscription_sync_pending")
         self.assertIsNone(rows[0]["crag_license"].get("valid"))
         self.assertTrue(all(row["crag_license"]["valid"] for row in rows[1:]))
 
@@ -281,6 +282,30 @@ class HostTests(unittest.TestCase):
         self.assertEqual(row["auth_state"], "disabled")
         self.assertFalse(row["crag_license"]["valid"])
         h.run_craggemini_license_cli.assert_not_called()
+
+    def test_entitlement_removed_after_fingerprint_is_blocked_at_publication(self):
+        h = self.host
+        h.payload_mode = "crag_subscription"
+        env = h.environments["one"]
+        env.update(auth_method="oauth", oauth_imported=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            h.crag_host_dir = Path(tmp)
+            entitlement = h.crag_host_dir / "entitlement.code"
+            entitlement.touch()
+            fp = h._license_status_fingerprint(env)
+            h._license_status_cache = {"one": (fp, time.monotonic(), {"valid": True})}
+            h.run_craggemini_license_cli = Mock(side_effect=host.Failure(403, "license_required"))
+            timed_lock = h._timed_lock
+
+            def before_lock(stage):
+                if stage == "list_publish" and entitlement.exists():
+                    entitlement.unlink()
+                return timed_lock(stage)
+
+            h._timed_lock = before_lock
+            row = h.request("list", {})["environments"][0]
+            self.assertFalse(row["crag_license"]["valid"])
+            h.run_craggemini_license_cli.assert_called_once()
 
     def test_late_license_check_cannot_repopulate_cleared_cache(self):
         h = self.host

@@ -13343,10 +13343,16 @@ class Host:
             return False
         return cached_fp[:9] == current_fp[:9] and cached_fp[10:] == current_fp[10:]
 
-    def _license_status_fingerprint(self, env):
-        env_id = env["id"]
+    def _license_registration_tokens(self, env_id):
         directory = getattr(self, "directory", None)
         lic_dir = (directory / env_id / "crag-license") if directory is not None else None
+        return (
+            self._stat_token(lic_dir / "registration.code" if lic_dir is not None else None),
+            self._stat_token(lic_dir / "device.json" if lic_dir is not None else None),
+        )
+
+    def _license_status_fingerprint(self, env):
+        env_id = env["id"]
         host_dir = getattr(self, "crag_host_dir", None)
         payload_dir = getattr(self, "payload", None)
         return (
@@ -13357,8 +13363,7 @@ class Host:
             self._stat_token(payload_dir / "craggemini" if payload_dir is not None else None),
             self._stat_token(payload_dir / "craggemini.payload.enc" if payload_dir is not None else None),
             self._stat_token(payload_dir / "crag-license-public.pem" if payload_dir is not None else None),
-            self._stat_token(lic_dir / "registration.code" if lic_dir is not None else None),
-            self._stat_token(lic_dir / "device.json" if lic_dir is not None else None),
+            *self._license_registration_tokens(env_id),
             self._stat_token(host_dir / "entitlement.code" if host_dir is not None else None),
             self._stat_token(host_dir / "revoked" if host_dir is not None else None),
             self._stat_token(host_dir / "sync-pending" if host_dir is not None else None),
@@ -15306,14 +15311,24 @@ class Host:
             if env.get("auth_method", "oauth") == "oauth" and not env.get("oauth_imported"):
                 credentials[key] = self._profile_credential_health(env)
         log_slow_stage("list_profiles", started)
-        started = time.monotonic()
-        fingerprints = {
-            key: self._license_status_fingerprint(env)
-            for key, (_, env, _, _) in snapshots.items()
-            if subscription and env.get("auth_method") != "api_key"
-        }
-        log_slow_stage("list_fingerprints", started)
         with self._timed_lock("list_publish"):
+            started = time.monotonic()
+            # Sample shared payload, entitlement and revocation files once under the
+            # publication lock. Only registration and device files vary by account.
+            fingerprints = {}
+            shared = None
+            if subscription and self.payload_mode == "crag_subscription":
+                for key, env in self.environments.items():
+                    if env.get("auth_method") == "api_key":
+                        continue
+                    if shared is None or getattr(self, "directory", None) is None:
+                        shared = self._license_status_fingerprint(env)
+                        fingerprints[key] = shared
+                    else:
+                        fingerprints[key] = (
+                            key, *shared[1:7], *self._license_registration_tokens(key), *shared[9:]
+                        )
+            log_slow_stage("list_fingerprints", started)
             views = []
             missing = set()
             for key, env in self.environments.items():
@@ -15336,7 +15351,10 @@ class Host:
                             continue
                         # A second invalidation is indeterminate. Keep this account
                         # gated without reporting a definitive license rejection.
-                        license_info = {"status": "sync_pending", "sync_pending": True, "seat_required": True}
+                        license_info = {
+                            "status": "sync_pending", "sync_pending": True, "seat_required": True,
+                            "code": "gemini_subscription_sync_pending",
+                        }
                     elif license_info is None:
                         license_info = {"valid": False, "status": "unconfigured", "seat_required": True}
                 prepared = (ready, license_info, credentials.get(key) if same else None)
