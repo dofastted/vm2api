@@ -14,6 +14,11 @@ import { useCreateExit } from './create-exit-field'
 import { VmDetailBody, VmDetailPage } from './detail-page'
 import { VmListEmptyState, VmListPage } from './list-page'
 import {
+  consumeListViewState,
+  markListViewReturnOnNavigate,
+  trackDetailEntry,
+} from './list-view-state'
+import {
   geminiCragSubscriptionQueryOptions,
   officialCcBootstrapQueryOptions,
   vmSeedQueryOptions,
@@ -76,7 +81,20 @@ const detailHarness = vi.hoisted(() => ({
     | ((
         options: UseMutationOptions<unknown, Error, unknown, unknown>
       ) => boolean),
+  /** 路由上当前的槽位 id；测试改它再渲染一次，等于详情页里切换节点。 */
+  params: { id: 'vm-01' } as { id: string },
+  /** 路由器的历史；默认那一份只会被读，要推入/替换条目的测试自己换一个。 */
+  history: null as FakeHistory | null,
+  /** 渲染过的每个 Link 收到的 props。 */
+  links: [] as Array<Record<string, unknown>>,
 }))
+
+type FakeHistory = {
+  location: { pathname: string; state?: { __TSR_key?: string } | null }
+  subscribe: (
+    listener: (event: { location: FakeHistory['location'] }) => void
+  ) => () => void
+}
 
 vi.mock('react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react')>()
@@ -294,9 +312,18 @@ vi.mock('@/lib/api', async (importOriginal) => {
   return { ...actual, api: vi.fn() }
 })
 vi.mock('@tanstack/react-router', () => ({
-  Link: ({ children }: { children?: ReactNode }) => <a>{children}</a>,
+  Link: (props: { children?: ReactNode }) => {
+    detailHarness.links.push(props)
+    return <a>{props.children}</a>
+  },
   useNavigate: () => detailHarness.navigateSpy,
-  useParams: () => ({ id: 'vm-01' }),
+  useParams: () => ({ id: detailHarness.params.id }),
+  useRouter: () => ({
+    history: detailHarness.history ?? {
+      location: { pathname: '/vm', state: { __TSR_key: 'entry-list' } },
+      subscribe: () => () => {},
+    },
+  }),
   useBlocker: (opts: (typeof detailHarness.blockers)[number]) => {
     detailHarness.blockers.push(opts)
   },
@@ -388,8 +415,9 @@ describe('VM today sort wording and query convergence', () => {
     )
   })
 
-  // 离开列表页再回来（槽位详情的「虚拟机列表」、浏览器后退），视图接着上次离开时的样子：
-  // 搜索词、状态、平台、供应商、排序都从 sessionStorage 里存下的那份恢复。
+  // 离开列表页再回来，视图接着上次离开时的样子：搜索词、状态、平台、供应商、排序都从
+  // sessionStorage 里存下的那份恢复。但只有「回来」才恢复——浏览器后退/前进回到了离开时
+  // 的那个历史条目，或者从槽位详情页点「列表」；从导航栏重新进来是初始视图。
   describe('VM list view restore', () => {
     const pad = (n: number) => String(n).padStart(2, '0')
     const ids = (from: number, to: number) =>
@@ -412,14 +440,50 @@ describe('VM today sort wording and query convergence', () => {
       sort: 'slot',
       dir: 'asc',
     }
-    async function renderSaved(saved: Record<string, unknown> | null) {
+    /** 列表页离开时所在的历史条目，和它去的那一条（详情页开在这上面）。 */
+    const ENTRY = 'entry-list'
+    const DETAIL = 'entry-detail'
+    /**
+     * 怎么回到列表页：
+     * - back：浏览器后退/前进，回到了离开时的那个历史条目；
+     * - link：在从列表点进去的详情页上点了「列表」，推入的是新条目；
+     * - elsewhere：在从别的页面进到的详情页上点了「列表」，推入的也是新条目；
+     * - new：从导航栏重新进来，同样推入新条目。
+     */
+    type Arrival = 'back' | 'link' | 'elsewhere' | 'new'
+    const plainClick = {
+      defaultPrevented: false,
+      button: 0,
+      metaKey: false,
+      ctrlKey: false,
+      shiftKey: false,
+      altKey: false,
+    }
+    async function renderSaved(
+      saved: Record<string, unknown> | null,
+      arrival: Arrival = 'back'
+    ) {
       const store = new Map<string, string>()
       if (saved) {
         store.set('kin.vm.list-view-state:alice', JSON.stringify(saved))
       }
-      vi.stubGlobal('window', {
-        sessionStorage: { getItem: (k: string) => store.get(k) ?? null },
-      })
+      const win = {
+        sessionStorage: {
+          getItem: (k: string) => store.get(k) ?? null,
+          setItem: (k: string, v: string) => void store.set(k, v),
+        },
+        history: {
+          state: {
+            __TSR_key:
+              arrival === 'back'
+                ? ENTRY
+                : arrival === 'link'
+                  ? DETAIL
+                  : 'entry-elsewhere',
+          },
+        },
+      }
+      vi.stubGlobal('window', win)
       vi.stubGlobal('localStorage', {
         getItem: (k: string) =>
           k === 'kin_console_user'
@@ -428,6 +492,12 @@ describe('VM today sort wording and query convergence', () => {
               ? 'list'
               : null,
       })
+      // 详情页挂载时判断自己是不是从列表点进来的，然后才轮到点「列表」
+      if (arrival === 'link' || arrival === 'elsewhere') {
+        trackDetailEntry(true)
+        markListViewReturnOnNavigate(plainClick)
+        win.history.state = { __TSR_key: 'entry-pushed' }
+      }
       detailHarness.inputs.length = 0
       const client = new QueryClient({
         defaultOptions: { queries: { retry: false } },
@@ -450,7 +520,10 @@ describe('VM today sort wording and query convergence', () => {
         )?.value,
       }
     }
-    afterEach(() => vi.unstubAllGlobals())
+    afterEach(() => {
+      consumeListViewState()
+      vi.unstubAllGlobals()
+    })
 
     it('starts from a blank view when nothing was saved', async () => {
       const view = await renderSaved(null)
@@ -462,6 +535,8 @@ describe('VM today sort wording and query convergence', () => {
     it('restores the view the user left with', async () => {
       const savedWith = (patch: Record<string, unknown>) => ({
         ...blank,
+        entryKey: ENTRY,
+        detailKey: DETAIL,
         ...patch,
       })
       const search = await renderSaved(savedWith({ q: 'vm-4' }))
@@ -488,8 +563,44 @@ describe('VM today sort wording and query convergence', () => {
       expect(newest.html).toContain('当前降序，切到升序')
     })
 
+    it('restores through the detail page’s list link, which pushes a new entry', async () => {
+      const searched = await renderSaved(
+        { ...blank, entryKey: ENTRY, detailKey: DETAIL, q: 'vm-4' },
+        'link'
+      )
+      expect(searched.search).toBe('vm-4')
+      expect(searched.rows).toEqual(ids(40, 49))
+    })
+
+    it('starts from a blank view when the list is entered fresh', async () => {
+      // 留着旧筛选进来的话，刚建的槽可能被筛掉、找不到；从导航栏重新进来得是完整列表
+      const fresh = await renderSaved(
+        { ...blank, entryKey: ENTRY, detailKey: DETAIL, q: 'vm-4' },
+        'new'
+      )
+      expect(fresh.search).toBe('')
+      expect(fresh.rows).toEqual((await renderSaved(null)).rows)
+    })
+
+    it('starts from a blank view through the list link of a detail page that was not opened from the list', async () => {
+      // 比如导入账号后从导入页进到详情页：这一路的「列表」只是重新进入
+      const view = await renderSaved(
+        { ...blank, entryKey: ENTRY, detailKey: DETAIL, q: 'vm-4' },
+        'elsewhere'
+      )
+      expect(view.search).toBe('')
+      expect(view.rows).toEqual((await renderSaved(null)).rows)
+    })
+
+    it('starts from a blank view when the saved view did not record its entry', async () => {
+      const view = await renderSaved({ ...blank, q: 'vm-4' })
+      expect(view.search).toBe('')
+      expect(view.rows[0]).toBe('vm-26')
+    })
+
     it('keeps the page usable when what was saved is no longer valid', async () => {
       const view = await renderSaved({
+        entryKey: ENTRY,
         q: 'vm-4',
         filter: 'gone-with-an-update',
         page: -1,
@@ -2762,5 +2873,213 @@ describe('VM destructive action confirmations', () => {
       clearIntervalSpy.mockRestore()
       vi.useRealTimers()
     }
+  })
+
+  // 下面几个放最后：夹具会把 react 等模块换成手写的假实现，换过之后只认它自己的夹具。
+  // 静态渲染不跑副作用，靠副作用做的几件事（清掉存下的视图、跟着历史条目走）得用它来验。
+  describe('VM list view restore with effects', () => {
+    const KEY = 'kin.vm.list-view-state:alice'
+    const savedView = {
+      q: 'vm-4',
+      filter: 'all',
+      kind: 'all',
+      supplierFilter: 'all',
+      page: 1,
+      sort: 'slot',
+      dir: 'asc',
+    }
+    const plainClick = {
+      defaultPrevented: false,
+      button: 0,
+      metaKey: false,
+      ctrlKey: false,
+      shiftKey: false,
+      altKey: false,
+    }
+    afterEach(() => {
+      detailHarness.history = null
+      detailHarness.params.id = 'vm-01'
+      vi.unstubAllGlobals()
+    })
+
+    /** 假窗口：alice 登录，主列表存着 `saved` 那份视图，当前在 `entry` 这一条。 */
+    function stubWindow(saved: Record<string, unknown> | null, entry: string) {
+      const store = new Map<string, string>()
+      if (saved) store.set(KEY, JSON.stringify(saved))
+      const removed: string[] = []
+      const win = {
+        scrollY: 0,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        history: { state: { __TSR_key: entry } },
+        sessionStorage: {
+          getItem: (k: string) => store.get(k) ?? null,
+          setItem: (k: string, v: string) => void store.set(k, v),
+          removeItem: (k: string) => {
+            removed.push(k)
+            store.delete(k)
+          },
+        },
+      }
+      vi.stubGlobal('window', win)
+      vi.stubGlobal('localStorage', {
+        getItem: (k: string) =>
+          k === 'kin_console_user'
+            ? 'alice'
+            : k === 'vm-list-view'
+              ? 'list'
+              : null,
+      })
+      return { win, store, removed }
+    }
+
+    async function mountList(scope?: 'gpt') {
+      const h = await setupStatefulQueryHarness()
+      h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+      h.client.setQueryData(['panel', 'vms'], { items: [] })
+      const { VmListPage } = await import('./list-page')
+      h.render(VmListPage, { scope })
+      return h
+    }
+
+    /** 在详情页上点了一次「列表」，回到推入的新条目上读列表的视图。 */
+    async function returnFromDetail(win: { history: { state: unknown } }) {
+      const { markListViewReturnOnNavigate, readListViewState } =
+        await import('./list-view-state')
+      markListViewReturnOnNavigate(plainClick)
+      win.history.state = { __TSR_key: 'entry-list-again' }
+      return readListViewState()
+    }
+
+    it('gives the restored view up once the page is up, so a refresh starts clean', async () => {
+      const view = stubWindow(
+        { ...savedView, entryKey: 'entry-list' },
+        'entry-list'
+      )
+      const h = await mountList()
+      try {
+        expect(view.removed).toEqual([KEY])
+      } finally {
+        h.unmount()
+      }
+    })
+
+    it('leaves the platform dialog’s saved view alone when the list page is entered', async () => {
+      const view = stubWindow(savedView, 'entry-list')
+      view.store.set('kin.vm.list-view-state.gpt:alice', '{"q":"gpt"}')
+      const h = await mountList('gpt')
+      try {
+        expect(view.removed).toEqual([])
+      } finally {
+        h.unmount()
+      }
+    })
+
+    it('remembers the entry the list ends up on after the platform dialog opened and closed', async () => {
+      const view = stubWindow(null, 'entry-list')
+      const listeners = new Set<
+        (event: { location: FakeHistory['location'] }) => void
+      >()
+      const history: FakeHistory = {
+        location: { pathname: '/vm', state: { __TSR_key: 'entry-list' } },
+        subscribe: (listener) => {
+          listeners.add(listener)
+          return () => void listeners.delete(listener)
+        },
+      }
+      const go = (key: string) => {
+        history.location = { pathname: '/vm', state: { __TSR_key: key } }
+        view.win.history.state = { __TSR_key: key }
+        for (const listener of listeners)
+          listener({ location: history.location })
+      }
+      detailHarness.history = history
+      const h = await mountList()
+      try {
+        // 打开平台弹窗推入一条，关闭时替换成另一条；列表页没重新挂载
+        go('entry-dialog')
+        go('entry-after-close')
+        h.unmount()
+        expect(JSON.parse(view.store.get(KEY) ?? '{}')).toMatchObject({
+          entryKey: 'entry-after-close',
+        })
+      } finally {
+        h.unmount()
+      }
+    })
+
+    /** 新开一份夹具渲染详情页，等于（重新）进到详情页。 */
+    async function mountDetail() {
+      const h = await setupStatefulQueryHarness()
+      h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+      h.client.setQueryData(['panel', 'vms'], { items: [] })
+      const { VmDetailPage } = await import('./detail-page')
+      h.render(VmDetailPage, {})
+      return { h, VmDetailPage }
+    }
+
+    it('counts the detail page’s list link as a return only while the slot chain was opened from the list', async () => {
+      const saved = {
+        ...savedView,
+        entryKey: 'entry-list',
+        detailKey: 'entry-detail',
+      }
+      // 从列表点进详情页：详情页就在列表去的那一条上
+      const view = stubWindow(saved, 'entry-detail')
+      const first = await mountDetail()
+      try {
+        expect(await returnFromDetail(view.win)).not.toBeNull()
+        // 详情页里切换节点：推入新条目，这一串还是从列表来的
+        detailHarness.params.id = 'vm-02'
+        view.win.history.state = { __TSR_key: 'entry-detail-2' }
+        first.h.render(first.VmDetailPage, {})
+        expect(await returnFromDetail(view.win)).not.toBeNull()
+      } finally {
+        first.h.unmount()
+      }
+      // 切过去之后离开详情页、再回到这一条：仍然算从列表来的
+      view.win.history.state = { __TSR_key: 'entry-detail-2' }
+      const again = await mountDetail()
+      try {
+        expect(await returnFromDetail(view.win)).not.toBeNull()
+      } finally {
+        again.h.unmount()
+      }
+
+      // 从别的页面进到详情页（比如导入页）：它的「列表」只是重新进入
+      const elsewhere = stubWindow(
+        { ...saved, detailKey: 'entry-import' },
+        'entry-other-detail'
+      )
+      const other = await mountDetail()
+      try {
+        expect(await returnFromDetail(elsewhere.win)).toBeNull()
+      } finally {
+        other.h.unmount()
+      }
+    })
+  })
+
+  it('hooks the detail page’s list link up as a return', () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    client.setQueryData(['panel', 'me'], { role: 'admin' })
+    client.setQueryData(['panel', 'vms'], {
+      items: [{ id: 'vm-01', name: 'slot-01' }],
+    })
+    client.setQueryData(['panel', 'vm', 'vm-01'], {
+      vm: { id: 'vm-01', name: 'slot-01' },
+    })
+    detailHarness.links.length = 0
+
+    renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <VmDetailBody id='vm-01' tab='overview' onTabChange={() => {}} />
+      </QueryClientProvider>
+    )
+
+    const listLink = detailHarness.links.find((link) => link.to === '/vm')
+    expect(listLink?.onClick).toBe(markListViewReturnOnNavigate)
   })
 })

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useMemo, useState } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react'
 import {
   useMutation,
   useMutationState,
@@ -114,6 +114,10 @@ import {
 } from '@/features/vm/vm-perms'
 import { readListPlatform } from '@/features/vm/vm-platform'
 import { VmWriteGuard } from '@/features/vm/vm-write-guard'
+import {
+  markListViewReturnOnNavigate,
+  trackDetailEntry,
+} from './list-view-state'
 import { resetNotice } from './reset-start-copy'
 
 function postVm<T = unknown>(id: string, path: string, body?: unknown) {
@@ -133,6 +137,10 @@ type VmJob = {
 export function VmDetailPage() {
   const { id } = useParams({ from: '/_authenticated/vm/$id' })
   const [tab, setTab] = useState('overview')
+  // 「列表」算不算回来，看这串详情页是不是从槽位列表点进来的：进到详情页时看一次；
+  // 本页不重挂，之后 id 变了都是详情页里切换节点，把「从列表来的」带到新的条目上。
+  useEffect(() => trackDetailEntry(true), [])
+  useEffect(() => trackDetailEntry(false), [id])
   return <VmDetailBody key={id} id={id} tab={tab} onTabChange={setTab} />
 }
 
@@ -478,7 +486,11 @@ export function VmDetailBody({
       >
         <div className='mb-4 flex min-w-0 flex-wrap items-center gap-2'>
           <Button variant='ghost' size='sm' asChild>
-            <Link to='/vm' search={{ platform: readListPlatform() }}>
+            <Link
+              to='/vm'
+              search={{ platform: readListPlatform() }}
+              onClick={markListViewReturnOnNavigate}
+            >
               列表
             </Link>
           </Button>

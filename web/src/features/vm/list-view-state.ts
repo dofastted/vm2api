@@ -6,9 +6,11 @@ import { VM_SORTS } from './vm-sort-options'
 import type { VmKindFilter, VmSortKey } from './vm-table'
 
 /**
- * 离开虚拟机列表页时的视图状态。同一个标签页里再回到本页——槽位详情的「虚拟机列表」、
- * 浏览器后退——筛选、搜索、页码、排序和滚动位置都还是离开时的样子。
- * 三个平台弹窗各存一份，和主列表互不影响。
+ * 离开虚拟机列表页时的视图状态。`/vm` 页面只在「回来」时接着用：浏览器后退/前进回到了
+ * 离开时的那个历史条目，或者从槽位详情页点「列表」——前提是那个详情页是从列表点进去的。
+ * 这时筛选、搜索、页码、排序和滚动位置都还是离开时的样子。从导航栏、其它页面的链接
+ * 重新进来，或者刷新本页，看到的是初始视图：上次的筛选不该让新进的页面找不到刚建的槽。
+ * 三个平台弹窗各存一份，和主列表互不影响；弹窗不是路由页面，关了再开照旧接着上次的视图。
  *
  * 放 sessionStorage：跟着标签页走，关掉即清。键名带当前登录用户，换人登录读不到上一个人
  * 搜过的内容。
@@ -27,6 +29,24 @@ export type ListViewFilters = {
 export type ListViewState = ListViewFilters & {
   /** 离开页面那一刻的窗口滚动位置。 */
   scrollY: number
+  /**
+   * 离开时所在的历史条目。路由器给每个条目一个键，写在 `history.state` 里，推入新页面就
+   * 换一个；后退/前进回到同一个键才算回来。平台弹窗恒为空串。
+   */
+  entryKey: string
+  /**
+   * 离开列表去的那一条。从列表点进槽位详情页时详情页就开在这一条上，它的「列表」才算
+   * 回来；在详情页里切换节点后，是切过去的那一条。平台弹窗恒为空串。
+   */
+  detailKey: string
+}
+
+/** 路由器的历史里本模块用得到的那一点；传 `router.history`。 */
+export type ListHistory = {
+  location: { pathname: string; state?: { __TSR_key?: string } | null }
+  subscribe: (
+    listener: (event: { location: ListHistory['location'] }) => void
+  ) => () => void
 }
 
 const BASE_KEY = 'kin.vm.list-view-state'
@@ -35,6 +55,21 @@ function viewKey(platform?: VmPlatform): string {
   const base = platform ? `${BASE_KEY}.${platform}` : BASE_KEY
   const name = (storedUser() || '').trim()
   return name ? `${base}:${name}` : base
+}
+
+/** 历史条目的键；读不到算空串。 */
+function entryKeyOf(state: unknown): string {
+  const { __TSR_key, key } = (state ?? {}) as {
+    __TSR_key?: unknown
+    key?: unknown
+  }
+  if (typeof __TSR_key === 'string') return __TSR_key
+  return typeof key === 'string' ? key : ''
+}
+
+/** 当前历史条目的键。 */
+function currentEntryKey(): string {
+  return entryKeyOf(window.history?.state)
 }
 
 const ZONE_FILTERS: readonly string[] = [
@@ -83,16 +118,97 @@ export function parseListViewState(raw: string | null): ListViewState | null {
       ? { tableSort: { key: column.key, dir: column.dir } }
       : {}),
     scrollY: positive(o.scrollY, false) ? (o.scrollY as number) : 0,
+    entryKey: text(o.entryKey) ?? '',
+    detailKey: text(o.detailKey) ?? '',
   }
 }
 
-/** 读上次离开本页时留下的视图状态；没有、读不懂或浏览器不让读，都返回 null。 */
+// 详情页的「列表」是个普通链接，推入的是新条目，键对不上，只能靠这个标记认；
+// 列表页挂载时读一次就清（见 consumeListViewState），所以一次点击至多让一次进入算作回来。
+let returnViaLink = false
+// 当前这串详情页（含在里面切换过的节点）是从槽位列表点进来的；每回到详情页重新判断。
+let detailFromList = false
+
+/**
+ * 判断这串详情页是不是从槽位列表点进来的；是的话，在它里面点「列表」算回来。
+ *
+ * 列表离开时记下了去的那个条目（`detailKey`），进到详情页（`entered`）时就开在这一条上
+ * 才算从列表去的；从别的页面进到详情页，对不上，不算。切换节点（`entered` 为 false）
+ * 会推入新条目，这一串仍然算从列表来的，把记下的那一条挪到新的上。
+ */
+export function trackDetailEntry(entered: boolean): void {
+  try {
+    const here = currentEntryKey()
+    const state = parseListViewState(window.sessionStorage.getItem(viewKey()))
+    if (entered) {
+      detailFromList = here !== '' && state?.detailKey === here
+    } else if (
+      detailFromList &&
+      state &&
+      here !== '' &&
+      state.detailKey !== here
+    ) {
+      writeListViewState({ ...state, detailKey: here })
+    }
+  } catch {
+    // 隐私模式 / 禁用了存储：认不出来，之后的「列表」按重新进入算
+    detailFromList = false
+  }
+}
+
+/** 详情页「列表」的 onClick：从列表点进来的详情页上，普通点击才标记回来，新标签页打开的不算。 */
+export function markListViewReturnOnNavigate(event: {
+  defaultPrevented: boolean
+  button: number
+  metaKey: boolean
+  ctrlKey: boolean
+  shiftKey: boolean
+  altKey: boolean
+}): void {
+  if (
+    event.defaultPrevented ||
+    event.button !== 0 ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.shiftKey ||
+    event.altKey
+  )
+    return
+  returnViaLink = detailFromList
+}
+
+/**
+ * 上次离开本页时留下的视图状态。`/vm` 页面仅当这次是「回来」才有值；没有、读不懂、
+ * 不是回来，或浏览器不让读，都返回 null。平台弹窗不受这条限制。
+ *
+ * 只读不清，可以重复调用；清掉要另调 `consumeListViewState`（留给挂载后的副作用去做，
+ * 初始化 state 的函数得是纯的）。
+ */
 export function readListViewState(platform?: VmPlatform): ListViewState | null {
   try {
-    return parseListViewState(window.sessionStorage.getItem(viewKey(platform)))
+    const state = parseListViewState(
+      window.sessionStorage.getItem(viewKey(platform))
+    )
+    if (!state) return null
+    // 平台弹窗关了再开照旧接着上次的视图；详情页的「列表」由 markListViewReturnOnNavigate 认过
+    if (platform || returnViaLink) return state
+    // 浏览器后退/前进：回到了离开时的那一条才算回来。存下的没有条目键（旧版本存的）对不上。
+    return state.entryKey !== '' && state.entryKey === currentEntryKey()
+      ? state
+      : null
   } catch {
     // 隐私模式 / 禁用了存储：这次不恢复，页面照常可用
     return null
+  }
+}
+
+/** 恢复只算一次：清掉存下的视图和回来标记。之后刷新本页、从导航栏再进都是初始视图。 */
+export function consumeListViewState(platform?: VmPlatform): void {
+  returnViaLink = false
+  try {
+    window.sessionStorage.removeItem(viewKey(platform))
+  } catch {
+    // 清不掉只影响下次回到本页时的恢复
   }
 }
 
@@ -107,26 +223,46 @@ function writeListViewState(view: ListViewState, platform?: VmPlatform) {
 /**
  * 记住窗口的滚动位置，页面卸载时连同筛选一起留下。给 `useEffect` 当副作用用：
  *
- *     useEffect(() => trackListViewScroll(() => viewRef.current), [])
+ *     useEffect(() => trackListViewScroll(() => viewRef.current, undefined, undefined, router.history), [])
  *
  * 滚动位置要边滚边记。卸载的时候本页内容已经从文档里拿掉、新页面还没撑开，那时再去读
  * `window.scrollY`，读到的是被夹小之后的位置。平台弹窗传自己的滚动元素。
+ *
+ * 所在的历史条目同样要在还挂着的时候记，原因相同：路由器先推入新条目、后卸载本页，
+ * 卸载那一刻 `history.state` 里已经是去的那一条的键了。本页挂着期间条目也会换
+ * （开关平台弹窗：打开推入一条，关闭替换一条），所以要传路由器的历史，换了就跟着记。
  */
 export function trackListViewScroll(
   view: () => ListViewFilters,
   platform?: VmPlatform,
-  scroller?: HTMLElement | null
+  scroller?: HTMLElement | null,
+  history?: ListHistory
 ): () => void {
   if (typeof window === 'undefined') return () => {}
   const source = scroller ?? window
   const position = () => (scroller ? scroller.scrollTop : window.scrollY)
+  const where = () =>
+    entryKeyOf(history?.location.state ?? window.history?.state)
+  let entryKey = platform ? '' : where()
+  const pathname = history?.location.pathname
+  const unsubscribe =
+    platform || !history
+      ? undefined
+      : history.subscribe(({ location }) => {
+          if (location.pathname === pathname) {
+            entryKey = entryKeyOf(location.state)
+          }
+        })
   let scrollY = position()
   const remember = () => {
     scrollY = position()
   }
   source.addEventListener('scroll', remember, { passive: true })
   return () => {
+    unsubscribe?.()
     source.removeEventListener('scroll', remember)
-    writeListViewState({ ...view(), scrollY }, platform)
+    // 去的那一条也记下：详情页开在这一条上，就是从列表点进去的
+    const detailKey = platform ? '' : where()
+    writeListViewState({ ...view(), scrollY, entryKey, detailKey }, platform)
   }
 }

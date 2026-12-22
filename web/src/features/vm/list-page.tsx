@@ -8,7 +8,7 @@ import {
   useState,
 } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Link } from '@tanstack/react-router'
+import { Link, useRouter } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
 import type { PoolBriefRef } from '@/types/panel-pools'
 import type { Vm, VmProxySnap } from '@/types/panel-vm'
@@ -117,6 +117,7 @@ import {
 } from '@/features/vm/vm-table'
 import { useCloseGuard, VmWriteGuard } from '@/features/vm/vm-write-guard'
 import {
+  consumeListViewState,
   readListViewState,
   trackListViewScroll,
   type ListViewFilters,
@@ -380,6 +381,7 @@ export function VmListPage({
     retry: false,
   })
   usePoolSeatStream(!scope)
+  const router = useRouter()
   const [savedView] = useState(() => readListViewState(scope))
   const [q, setQ] = useState(savedView?.q ?? '')
   const [filter, setFilter] = useState<VmZoneFilter>(savedView?.filter ?? 'all')
@@ -407,9 +409,20 @@ export function VmListPage({
   const viewRef = useRef(currentView)
   viewRef.current = currentView
   useEffect(
-    () => trackListViewScroll(() => viewRef.current, scope, scroller),
-    [scope, scroller]
+    () =>
+      trackListViewScroll(
+        () => viewRef.current,
+        scope,
+        scroller,
+        router.history
+      ),
+    [scope, scroller, router]
   )
+  // 视图只在回来的时候恢复一次：读进 state 之后就把存下的清掉，刷新本页、
+  // 从导航栏再进都是初始视图。平台弹窗关了再开照旧接着上次的视图，不清。
+  useEffect(() => {
+    if (!scope) consumeListViewState()
+  }, [scope])
   useEffect(() => {
     if (!scope) rememberListPlatform(openPlatform)
   }, [scope, openPlatform])
