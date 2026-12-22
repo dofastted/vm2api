@@ -59,28 +59,54 @@ fn panel_redaction_re2_ascii_classes_and_quoted_literals() {
         text,
         "中文[REDACTED_CUSTOM_1] [REDACTED_CUSTOM_2]中文 [REDACTED_CUSTOM_3] [REDACTED_CUSTOM_4]"
     );
+
+    for (pattern, literal) in [
+        (r"\<TOKEN\>", "<TOKEN>"),
+        ("[a&&b]+", "a&&b"),
+        ("[a~~b]+", "a~~b"),
+        ("a&b~c", "a&b~c"),
+        ("[^&]{4}", "abcd"),
+    ] {
+        let re = gateway_sanitize::redactor::compile_panel_rule("", pattern).unwrap();
+        assert_eq!(
+            re.find(literal).map(|m| m.as_str()),
+            Some(literal),
+            "{pattern}"
+        );
+    }
 }
 
 #[test]
 fn panel_redaction_preserves_action_references_and_image_data_only() {
     let routing = json!({"redaction": {
         "enabled": true, "secrets": false, "personal": false,
-        "rules": [{"prefix": "file_"}, {"regex": "iVBORw0K"}]
+        "rules": [{"prefix": "file_"}, {"regex": "[A-Za-z0-9+/]{32,}"}]
     }});
+    let data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
+    let uri = format!("data:image/png;base64,{data}");
     let mut body = json!({
         "file_id": "file_abcdefgh", "file_ids": ["file_abcdefgh"],
-        "images": [{"image_url": "sediment://file_abcdefgh"}, {"image_url": "data:image/png;base64,iVBORw0K"}],
-        "prompt": "sediment://file_abcdefgh", "metadata": {"file_id": "file_abcdefgh"},
-        "tools": [{"arguments": {"file_id": "file_abcdefgh"}}], "name": "data: iVBORw0K"
+        "images": [
+            {"image_url": "sediment://file_abcdefgh"}, {"image_url": uri},
+            {"source": {"type": "base64", "media_type": "image/png", "data": data}}
+        ],
+        "reference_images": [uri],
+        "mask": {"image_url": {"url": uri}}, "image": "data: file_abcdefgh",
+        "prompt": uri, "instructions": data, "text": "sediment://file_abcdefgh",
+        "metadata": {"file_id": "file_abcdefgh"},
+        "tools": [{"arguments": {"file_id": "file_abcdefgh", "image_url": uri}}]
     });
     let original = body.clone();
     prepare_redacted_action_body(&routing, &mut body).unwrap();
-    for key in ["file_id", "file_ids", "images"] {
+    for key in ["file_id", "file_ids", "images", "mask", "reference_images"] {
         assert_eq!(body[key], original[key]);
     }
-    for key in ["prompt", "metadata", "tools", "name"] {
+    for key in ["prompt", "instructions", "text", "metadata", "image"] {
         assert!(body[key].to_string().contains("[REDACTED_"));
     }
+    let arguments = &body["tools"][0]["arguments"];
+    assert_eq!(arguments["file_id"], body["metadata"]["file_id"]);
+    assert_eq!(arguments["image_url"], body["prompt"]);
 }
 
 #[test]

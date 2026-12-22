@@ -77,10 +77,15 @@ fn panel_regex(pattern: &str) -> String {
     let mut chars = pattern.chars();
     while let Some(ch) = chars.next() {
         if ch != '\\' {
+            // RE2 treats && and ~~ in character classes as literal characters.
+            if matches!(ch, '&' | '~') {
+                expression.push('\\');
+            }
             expression.push(ch);
             continue;
         }
         match chars.next() {
+            Some(angle @ ('<' | '>')) => expression.push(angle),
             Some('b') => expression.push_str(r"(?-u:\b)"),
             Some('B') => expression.push_str(r"(?-u:\B)"),
             Some('w') => expression.push_str("[A-Za-z0-9_]"),
@@ -548,6 +553,9 @@ impl NativeRedactor {
             cursor = cand.end;
             accepted.push(cand);
         }
+        if accepted.is_empty() {
+            return Cow::Borrowed(slice);
+        }
 
         let mut out = String::with_capacity(slice.len() + accepted.len() * 16);
         let mut last_end = 0usize;
@@ -575,7 +583,14 @@ impl NativeRedactor {
         counter: &mut usize,
     ) -> Cow<'a, str> {
         if let Ok(mut parsed) = serde_json::from_str::<Value>(args_json) {
-            if self.mask_json_value(&mut parsed, id_map, counter, "", CodexFileScope::Mention) {
+            if self.mask_json_value(
+                &mut parsed,
+                id_map,
+                counter,
+                "",
+                CodexFileScope::Mention,
+                ImageField::Other,
+            ) {
                 if let Ok(serialized) = serde_json::to_string(&parsed) {
                     return Cow::Owned(serialized);
                 }
@@ -609,7 +624,14 @@ impl NativeRedactor {
             return Ok(());
         }
         let mut counter = 1usize;
-        self.mask_json_value(val, id_map, &mut counter, "", CodexFileScope::Body);
+        self.mask_json_value(
+            val,
+            id_map,
+            &mut counter,
+            "",
+            CodexFileScope::Body,
+            ImageField::Body,
+        );
         Ok(())
     }
 
@@ -645,12 +667,11 @@ impl NativeRedactor {
         counter: &mut usize,
         key: &str,
         scope: CodexFileScope,
+        image: ImageField,
     ) -> bool {
         match val {
             Value::String(s) => {
-                if scope.references_file(key, s)
-                    || (scope != CodexFileScope::Mention && BASE64_DATA_URI.is_match(s))
-                {
+                if scope.references_file(key, s) || image.is_data(s) {
                     return false;
                 }
                 if let Cow::Owned(masked) = self.mask_plain_slice(s, id_map, counter) {
@@ -663,7 +684,7 @@ impl NativeRedactor {
             Value::Array(arr) => {
                 let mut changed = false;
                 for elem in arr {
-                    if self.mask_json_value(elem, id_map, counter, key, scope) {
+                    if self.mask_json_value(elem, id_map, counter, key, scope, image) {
                         changed = true;
                     }
                 }
@@ -675,7 +696,7 @@ impl NativeRedactor {
                     map.get("type").and_then(Value::as_str) == Some("file_search_call");
                 for (key, v) in map.iter_mut() {
                     let child = scope.field(key, past_search);
-                    if self.mask_json_value(v, id_map, counter, key, child) {
+                    if self.mask_json_value(v, id_map, counter, key, child, image.field(key)) {
                         changed = true;
                     }
                 }
@@ -806,10 +827,46 @@ struct CandidateMatch {
     label: String,
 }
 
-// Multipart edits materialize image and mask bytes as complete data URIs before redaction.
-static BASE64_DATA_URI: LazyLock<Regex> = LazyLock::new(|| {
+// Image edits can carry data URIs or a Gemini source.data payload. Identical
+// strings in prompts and tool arguments are still user text.
+#[derive(Clone, Copy)]
+enum ImageField {
+    Body,
+    Entry,
+    ImageUrl,
+    Url,
+    Source,
+    Data,
+    Other,
+}
+
+impl ImageField {
+    fn field(self, key: &str) -> Self {
+        match (self, key) {
+            (Self::Body, "image" | "images" | "mask" | "reference_images") => Self::Entry,
+            (Self::Body | Self::Entry, "image_url") => Self::ImageUrl,
+            (Self::Entry | Self::ImageUrl, "url") => Self::Url,
+            (Self::Entry, "source") => Self::Source,
+            (Self::Source, "data") => Self::Data,
+            _ => Self::Other,
+        }
+    }
+
+    fn is_data(self, value: &str) -> bool {
+        let value = value.trim();
+        match self {
+            Self::Entry | Self::ImageUrl | Self::Url => {
+                value.contains(':') && IMAGE_BASE64.is_match(value)
+            }
+            Self::Data => IMAGE_BASE64.is_match(value),
+            _ => false,
+        }
+    }
+}
+
+static IMAGE_BASE64: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"\A(?i-u:data:[a-z0-9.+_-]+/[a-z0-9.+_-]+(?:;[a-z0-9.+_-]+=[a-z0-9.+_-]+)*;base64,)",
+        r"\A(?i-u:data:image/[a-z0-9.+_-]+(?:;[a-z0-9.+_-]+=[a-z0-9.+_-]+)*;base64,)?",
         r"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{3}=?|[A-Za-z0-9+/]{2}(?:==)?)\z"
     ))
     .unwrap()
@@ -2191,6 +2248,16 @@ mod tests {
             "Contact alice@secret-corp.io about sk-proj-AbCdEfGhIjKlMnOpQrStUvWx12"
         );
         assert_eq!(val["nested"][0], "Bearer topsecret_token_value_12345");
+
+        let redactor = NativeRedactor::new(RedactorConfig {
+            words: vec!["Public".into()],
+            allow: vec!["PUBLIC".into()],
+            ..Default::default()
+        });
+        let args = r#"{ "value" : "Public" }"#;
+        let mut counter = 1;
+        let masked = redactor.mask_json_args_slice(args, &mut id_map, &mut counter);
+        assert_eq!(masked, args);
     }
     #[test]
     fn stop_safeguard_results_tool_ids_restore_for_client() {
