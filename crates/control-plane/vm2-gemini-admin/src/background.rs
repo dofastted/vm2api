@@ -23,7 +23,7 @@ use crate::inventory::normalize_owner_id;
 use crate::jsv::{self, empty, to_js_string, truthy};
 use crate::panel::{GeminiPanel, valid_id};
 use crate::prefs::{SlotPrefs, merge_slot_prefs_into_envs};
-use crate::reconcile::{ReconcileCtx, gemini_slot_id, reconcile_account_check};
+use crate::reconcile::gemini_slot_id;
 use crate::usage_probe::{ProbeBackend, ProbeError, ProbePolicy, UsageProbeMonitor};
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -42,8 +42,6 @@ pub const STARTUP_RETRY_DELAYS_MS: [u64; 3] = [5_000, 10_000, 20_000];
 /// integration calls `JobRunner::trigger` for these from its activation hook. Prewarm and the
 /// usage-probe driver tick every second and detect activation themselves.
 pub const ACTIVATION_JOBS: &[&str] = &["gemini_subscription_maintain"];
-
-const ACCOUNT_ELIGIBILITIES: &[&str] = crate::view::ACCOUNT_ELIGIBILITIES;
 
 fn obj(entries: Vec<(&str, Value)>) -> Value {
     let mut m = Map::new();
@@ -82,10 +80,6 @@ impl Background {
 
     fn owner_of(&self, id: &str) -> Option<String> {
         normalize_owner_id(self.panel.env_owner_of(id).as_deref())
-    }
-
-    fn reconcile_ctx(&self) -> ReconcileCtx<'_> {
-        self.panel.reconcile_ctx()
     }
 
     /// `{ proxy_id, proxy_url, egress_options? }` for an environment's bound proxy.
@@ -146,7 +140,6 @@ impl Background {
             if env.get("auth_method").and_then(Value::as_str) == Some("api_key")
                 || env.get("oauth_imported") == Some(&Value::Bool(true))
                 || env.get("auth_state").and_then(Value::as_str) != Some("authorized")
-                || crate::onboarding::gate(env).is_some()
                 || (crag_mode
                     && env.get("crag_license").and_then(|l| l.get("valid"))
                         != Some(&Value::Bool(true)))
@@ -154,14 +147,8 @@ impl Background {
                 skipped += 1;
                 continue;
             }
-            let blocking = env
-                .get("account")
-                .and_then(|a| a.get("eligibility"))
-                .and_then(Value::as_str)
-                .is_some_and(|e| ACCOUNT_ELIGIBILITIES.contains(&e));
             if env.get("runtime_ready") == Some(&Value::Bool(true))
                 && env.get("models_discovered") == Some(&Value::Bool(true))
-                && !blocking
             {
                 warmed += 1;
                 continue;
@@ -284,7 +271,6 @@ impl Background {
             return report(0, 0, 0, 0, 0, 0);
         }
         let ts = self.panel.now() as f64;
-        let mut any_changed = false;
         let mut token_attempted = 0;
         for env in &envs {
             let id = env
@@ -292,17 +278,7 @@ impl Background {
                 .and_then(Value::as_str)
                 .filter(|i| valid_id(i));
             let auth = env.get("auth_state").and_then(Value::as_str);
-            let grant_revoked = auth == Some("reauth_required")
-                && env
-                    .get("account")
-                    .and_then(|a| a.get("error_kind"))
-                    .and_then(Value::as_str)
-                    == Some("grant_revoked");
-            let Some(id) = id.filter(|_| {
-                matches!(auth, Some("authorized" | "reauth_required"))
-                    && !grant_revoked
-                    && crate::onboarding::gate(env).is_none()
-            }) else {
+            let Some(id) = id.filter(|_| auth == Some("authorized")) else {
                 skipped += 1;
                 continue;
             };
@@ -319,8 +295,7 @@ impl Background {
                     .get("credential_state")
                     .filter(|c| matches!(c, Value::Object(_) | Value::Array(_)));
                 let pref = self.prefs().resolved(id);
-                let blocked = pref.get("schedulable") == Some(&Value::Bool(false))
-                    || pref.get("unschedulable").is_some_and(truthy);
+                let blocked = pref.get("schedulable") == Some(&Value::Bool(false));
                 let method = match env.get("auth_method") {
                     Some(m) if truthy(m) => to_js_string(m),
                     _ => "oauth".to_owned(),
@@ -369,22 +344,9 @@ impl Background {
                         self.refresh_event(id, ok_refresh);
                         if ok_refresh && res.get("refreshed") == Some(&Value::Bool(true)) {
                             token_refreshed += 1;
-                        } else if res.get("state").and_then(Value::as_str)
-                            == Some("reauth_required")
-                        {
-                            let snapshot = match res.get("environment") {
-                                Some(e @ (Value::Object(_) | Value::Array(_))) => e.clone(),
-                                _ => reauth_snapshot(env, &res),
-                            };
-                            if reconcile_account_check(
-                                &self.reconcile_ctx(),
-                                id,
-                                &snapshot,
-                                owner.as_deref(),
-                                false,
-                            ) {
-                                any_changed = true;
-                            }
+                            self.run_model_test(id, None, None).await;
+                        } else if res["error_code"] == "invalid_grant" {
+                            self.scheduler().model_result(id, "", &res);
                             token_refresh_errors += 1;
                         } else if !ok_refresh {
                             token_refresh_errors += 1;
@@ -415,14 +377,10 @@ impl Background {
             match self.host().call("refresh", Value::Object(payload)).await {
                 Ok(refreshed) => {
                     checked += 1;
-                    if reconcile_account_check(
-                        &self.reconcile_ctx(),
-                        id,
-                        &refreshed,
-                        owner.as_deref(),
-                        false,
-                    ) {
-                        any_changed = true;
+                    if refreshed["token_refreshed"] == true {
+                        self.run_model_test(id, None, None).await;
+                    } else if refreshed["account"]["error_code"] == "invalid_grant" {
+                        self.scheduler().model_result(id, "", &refreshed["account"]);
                     }
                     let ok_r = refreshed
                         .get("account")
@@ -444,12 +402,6 @@ impl Background {
                 }
             }
         }
-        if any_changed {
-            self.scheduler().invalidate_catalog_cache();
-            self.scheduler()
-                .sync_config_now("gemini_account_check")
-                .await;
-        }
         report(
             checked,
             ok_n,
@@ -460,6 +412,89 @@ impl Background {
         )
     }
 
+    async fn run_model_test(&self, id: &str, model: Option<&str>, group: Option<&str>) {
+        if let Err(error) = self.panel.retest(id, model, group).await {
+            tracing::warn!(
+                env = id,
+                code = error.code(),
+                "Gemini model test could not start"
+            );
+        }
+    }
+
+    async fn check_models(&self) -> Result<(), PanelError> {
+        use futures_util::{StreamExt, stream};
+        let view = self.host().call("list", empty()).await?;
+        let Some(envs) = view["environments"].as_array() else {
+            return Ok(());
+        };
+        let prefs = self.prefs().snapshot();
+        let ids: Vec<_> = envs
+            .iter()
+            .filter(|e| {
+                e["auth_state"] == "authorized"
+                    && e["oauth_imported"] != true
+                    && e["models_discovered"] == true
+                    && !matches!(
+                        e["onboarding"]["status"].as_str(),
+                        Some("pending" | "running")
+                    )
+            })
+            .filter_map(|e| e["id"].as_str())
+            .filter(|id| {
+                valid_id(id)
+                    && !self.panel.onboarding.is_running(id)
+                    && prefs.resolved(id)["schedulable"] != false
+            })
+            .map(str::to_owned)
+            .collect();
+        let runtime = self.scheduler().environment_restrictions(&ids);
+        let now = self.panel.now();
+        let mut jobs = Vec::new();
+        for id in ids {
+            let Some(node) = runtime
+                .get(&id)
+                .map(|v| &v["liveNode"])
+                .filter(|v| v.is_object())
+            else {
+                continue;
+            };
+            let health = &node["health_verdict"]["gemini"];
+            if health["status"] == "reauth_required" {
+                continue;
+            }
+            let requested = self.scheduler().recheck_model(&id);
+            let due = health["next_probe_at_ms"]
+                .as_i64()
+                .is_some_and(|at| at <= now);
+            if !due
+                && requested.is_none()
+                && !(health["status"] == "initializing" && health["next_probe_at_ms"].is_null())
+            {
+                continue;
+            }
+            let group = health["groups"]
+                .as_array()
+                .and_then(|groups| {
+                    groups.iter().find(|g| {
+                        g["recovery"]["next_probe_at_ms"]
+                            .as_i64()
+                            .is_some_and(|at| at <= now)
+                    })
+                })
+                .and_then(|g| g["scope"]["id"].as_str())
+                .map(str::to_owned);
+            jobs.push((id, requested, group));
+        }
+        stream::iter(jobs)
+            .for_each_concurrent(4, |(id, model, group)| async move {
+                self.run_model_test(&id, model.as_deref(), group.as_deref())
+                    .await;
+            })
+            .await;
+        Ok(())
+    }
+
     fn refresh_event(&self, id: &str, ok: bool) {
         self.slot_sync().lifecycle_event(obj(vec![
             ("fn", Value::from("onCredentialRefresh")),
@@ -468,30 +503,6 @@ impl Background {
             ("ok", Value::Bool(ok)),
         ]));
     }
-}
-
-/// The synthetic `reauth_required` snapshot `checkGeminiAccounts` builds when the host's
-/// token-refresh answer carries no environment.
-fn reauth_snapshot(env: &Value, res: &Value) -> Value {
-    let mut account = Map::new();
-    if let Some(a) = env.get("account").filter(|a| truthy(a)) {
-        crate::panel::spread_into(&mut account, a);
-    }
-    account.insert("state".into(), Value::from("reauth_required"));
-    if let Some(c) = res.get("error_code").filter(|v| truthy(v)) {
-        account.insert("error_code".into(), c.clone());
-    }
-    if let Some(m) = res.get("error_message").filter(|v| truthy(v)) {
-        account.insert("error_message".into(), m.clone());
-    }
-    if let Some(s) = jsv::safe_int(res.get("http_status")) {
-        account.insert("http_status".into(), Value::from(s));
-    }
-    let mut m = Map::new();
-    crate::panel::spread_into(&mut m, env);
-    m.insert("auth_state".into(), Value::from("reauth_required"));
-    m.insert("account".into(), Value::Object(account));
-    Value::Object(m)
 }
 
 /// `createGeminiPanelUsageProbeMonitor`: the monitor backend over the panel's host client.
@@ -539,7 +550,7 @@ impl ProbeBackend for PanelProbeBackend {
         &self,
         env: &Value,
         timeout_ms: i64,
-        manual: bool,
+        _manual: bool,
     ) -> Result<Value, ProbeError> {
         let id = env.get("id").map(to_js_string).unwrap_or_default();
         let owner = self.bg.panel.env_owner_of(&id);
@@ -560,6 +571,9 @@ impl ProbeBackend for PanelProbeBackend {
             .call_with_timeout("usage-probe", payload, opts.timeout_ms)
             .await
             .map_err(probe_err)?;
+        if response["token_refreshed"] == true {
+            self.bg.run_model_test(&id, None, None).await;
+        }
         if response.get("ok") == Some(&Value::Bool(false)) {
             let code = response
                 .get("code")
@@ -596,13 +610,6 @@ impl ProbeBackend for PanelProbeBackend {
                 .call("get", obj(vec![("id", Value::from(id.as_str()))]))
                 .await
                 .ok();
-        }
-        if let Some(env) = latest.as_ref().filter(|e| truthy(e))
-            && reconcile_account_check(&self.bg.reconcile_ctx(), &id, env, owner.as_deref(), manual)
-        {
-            // Reconciliation already wakes the scheduler on a gate change. Expose that
-            // change immediately, even when the rest of a periodic pass is still pending.
-            self.bg.panel.invalidate_inventory_cache(Some(&id));
         }
         let source = response
             .get("source")
@@ -674,6 +681,26 @@ pub fn register(
     }
     if crs_mock {
         return;
+    }
+    {
+        let bg = bg.clone();
+        runner.register(
+            JobSpec::leader("gemini_model_test", Duration::from_secs(10))
+                .initial_delay(Duration::ZERO)
+                .timeout(Duration::from_secs(600)),
+            move |_ctx: JobCtx| -> JobFuture {
+                let bg = bg.clone();
+                Box::pin(async move {
+                    if let Err(error) = bg.check_models().await {
+                        tracing::warn!(
+                            code = error.code(),
+                            "Gemini host inventory unavailable for model tests"
+                        );
+                    }
+                    Ok(JobOutcome::Done)
+                })
+            },
+        );
     }
     let startup = Arc::new(Mutex::new(StartupWarm::default()));
     {

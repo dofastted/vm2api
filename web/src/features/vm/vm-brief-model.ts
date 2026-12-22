@@ -5,9 +5,7 @@ import { fmtAgo } from '@/lib/format'
 import {
   geminiAccountStatus,
   geminiBusinessEvidenceValid,
-  geminiEligibilityNotice,
   geminiGoogleAccountBadge,
-  geminiInferenceErrorLabel,
   isGeminiQuotaUnprobeable,
 } from '@/lib/gemini-account-status'
 import { summarizeGeminiQuotaFamilies } from '@/lib/gemini-quota-groups'
@@ -237,13 +235,17 @@ function stateReason(vm: Vm, now: number): string {
     }
     const until = expiresAtToMs(restrictionUntilOf(vm))
     const left = until > now ? shortWait(until, now) : null
-    return left ? `${text} · ${left}后恢复` : text
+    return left ? `${text} · ${left}后${vm.gemini ? '复测' : '恢复'}` : text
   }
   if (state === 'unavailable') {
     if (vm.gemini) {
       if (vm.gemini.auth_state === 'disabled') return '已停用'
       if (vmManuallyOff(vm)) return '已手动暂停调度'
       const status = geminiAccountStatus(vm.gemini, vm.unschedulable_text)
+      const probe = vm.gemini.account_health?.next_probe_at_ms
+      if (probe && status.blocker) {
+        return `${status.blocker} · ${probe > now ? `${shortWait(probe, now)}后复测` : '待复测'}`
+      }
       return (
         geminiGoogleAccountBadge(vm.gemini)?.label ??
         status.blocker ??
@@ -255,18 +257,6 @@ function stateReason(vm: Vm, now: number): string {
     return vm.unschedulable_text || poolStatus(vm).text || '不可用'
   }
   if (vm.openai_degradation?.status === 'degraded') return '降级，仍在接单'
-  if (vm.gemini) {
-    // 还能接单，但 Google 给了资格提示，或最近一次推理失败了：写出来，不能显示成「正常」。
-    const { inference, lastInference } = geminiAccountStatus(vm.gemini)
-    const notice = geminiEligibilityNotice(vm.gemini.account, lastInference)
-    if (notice && !notice.advisory) return notice.label
-    if (inference.key === 'failed') {
-      return geminiInferenceErrorLabel(
-        lastInference?.error_code,
-        lastInference?.upstream_reason
-      )
-    }
-  }
   const quota = slotQuota(vm, now)
   if (
     quota.kind === 'readings' &&
@@ -296,13 +286,13 @@ export function slotAction(vm: Vm): SlotAction {
     if (WAITING.has(poolStatus(vm).key) || !restrictionTitle(vm)) {
       return { kind: 'switch' }
     }
-    return { kind: 'recover', label: '解除受限' }
+    return { kind: 'recover', label: vm.gemini ? '立即复测' : '解除受限' }
   }
   const env = vm.gemini
   if (env) {
     const byKey = env.auth_method === 'api_key'
     if (env.auth_state === 'disabled') return { kind: 'enable', label: '启用' }
-    if (env.auth_state === 'reauth_required') {
+    if (env.account_health?.status === 'reauth_required') {
       return byKey
         ? { kind: 'detail', label: '配置密钥' }
         : { kind: 'reauth', label: '重新授权' }
@@ -312,6 +302,8 @@ export function slotAction(vm: Vm): SlotAction {
     if (badge?.url && badge.urlLabel) {
       return { kind: 'link', label: badge.urlLabel, url: badge.url }
     }
+    if (env.account_health?.status === 'restricted')
+      return { kind: 'recover', label: '立即复测' }
     if (!vm.has_token) {
       return byKey
         ? { kind: 'detail', label: '配置密钥' }

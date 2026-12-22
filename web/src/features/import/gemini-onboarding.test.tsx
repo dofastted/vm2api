@@ -321,14 +321,14 @@ test('gated environments never read as ready in the list', () => {
       auth_method: 'oauth',
       onboarding: { status: 'failed' },
     })
-  ).toContain('不可调度')
+  ).toBe('已完成官方 Google 授权')
   expect(
     geminiAuthorizationLabel({
       auth_state: 'authorized',
       auth_method: 'oauth',
       onboarding: { status: 'pending' },
     })
-  ).toContain('接入验证中')
+  ).toBe('已完成官方 Google 授权')
   const html = render(
     <GeminiOnboardingNotice
       environment={{
@@ -355,10 +355,12 @@ test('gated environments never read as ready in the list', () => {
     models: ['gemini-3-flash'],
     proxy_ready: true,
     schedulable: false,
+    availability_state: 'unavailable',
+    account_health: { status: 'restricted' },
     onboarding: { status: 'failed' },
   })
   expect(failedStatus.availability).toBe('unavailable')
-  expect(failedStatus.tone.text).toBe('接入验证未通过（不可调度）')
+  expect(failedStatus.tone.text).toBe('受限')
 
   const runningStatus = geminiAccountStatus({
     auth_state: 'authorized',
@@ -367,10 +369,12 @@ test('gated environments never read as ready in the list', () => {
     models: ['gemini-3-flash'],
     proxy_ready: true,
     schedulable: false,
+    availability_state: 'unavailable',
+    account_health: { status: 'initializing' },
     onboarding: { status: 'running' },
   })
   expect(runningStatus.availability).toBe('unavailable')
-  expect(runningStatus.tone.text).toBe('接入验证中（暂不可调度）')
+  expect(runningStatus.tone.text).toBe('初始化中')
 })
 
 test('failed smoke_chat step and notice render fallback validation_url when step omits it', () => {
