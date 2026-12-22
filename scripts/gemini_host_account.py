@@ -3182,9 +3182,8 @@ def probe_oauth_token(
                     **({"email": user_email} if user_email else {}),
                 )
     project = project_id_of(assist_data.get("cloudaicompanionProject")) or onboard_project
-    # Unified consumer activation allocates its own project. An import hint cannot
-    # prove that an empty allocation succeeded.
-    if not project and not (unified_consumer and onboard_tier):
+    # Init and unified activation require a project confirmed by this probe.
+    if not project and stage != "init" and not (unified_consumer and onboard_tier):
         project = project_id_of(token.get("project_id"))
     eligibility, validation_url = parse_ineligibility(assist_data, unified_consumer=unified_consumer)
     if (
