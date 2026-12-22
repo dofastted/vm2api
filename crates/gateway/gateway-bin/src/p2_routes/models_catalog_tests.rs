@@ -134,3 +134,36 @@ fn gpt_fast_alias_skips_codex_model_mapping_collisions() {
     let ids: Vec<&str> = gpt_public.iter().filter_map(|m| m["id"].as_str()).collect();
     assert_eq!(ids, vec!["gpt-5.4"]);
 }
+
+#[test]
+fn default_claude_seed_models_advertise_image_and_multimodal_capabilities() {
+    let models = super::models_catalog::default_claude_seed_models();
+    for id in ["claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6"] {
+        let row = models
+            .iter()
+            .find(|m| m["id"] == id)
+            .unwrap_or_else(|| panic!("missing {id}"));
+        assert_eq!(
+            row["capabilities"]["image_input"]["supported"], true,
+            "{id}"
+        );
+        assert_eq!(row["capabilities"]["pdf_input"]["supported"], true, "{id}");
+        assert_eq!(
+            row["capabilities"]["structured_outputs"]["supported"], true,
+            "{id}"
+        );
+        assert_eq!(
+            row["capabilities"]["context_management"]["supported"], true,
+            "{id}"
+        );
+    }
+    let haiku45 = models
+        .iter()
+        .find(|m| m["id"] == "claude-haiku-4-5")
+        .expect("missing claude-haiku-4-5");
+    assert_eq!(haiku45["capabilities"]["image_input"]["supported"], true);
+    assert_eq!(
+        haiku45["capabilities"]["context_management"]["supported"],
+        false
+    );
+}

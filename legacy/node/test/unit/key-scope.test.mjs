@@ -22,7 +22,11 @@ import {
 } from '../../src/lib/admin/key-scope.mjs'
 import { classifyAnthropicModelTier, poolAllowsModel } from '../../src/lib/protocol/pool-model-policy.mjs'
 import { modelMatchesAllowlist } from '../../src/lib/pool/slot-model-gate.mjs'
-import { gatewayModelCatalog, resolveCatalogModel } from '../../src/lib/protocol/models.mjs'
+import {
+  buildAnthropicParityModelEntry,
+  gatewayModelCatalog,
+  resolveCatalogModel,
+} from '../../src/lib/protocol/models.mjs'
 import { normalizePolicy } from '../../src/lib/protocol/model-policy.mjs'
 import { modelSupportsFastMode, prepareAnthropicRequest } from '../../src/lib/protocol/anthropic-policy.mjs'
 import { minCacheableTokens } from '../../src/lib/protocol/cache-ttl.mjs'
@@ -417,6 +421,10 @@ test('Claude 5.6 defaults preserve manual policy and pinned family aliases', () 
     assert.equal(rows.length, 1)
     assert.equal(rows[0].max_tokens, 128000)
     assert.equal(rows[0].max_input_tokens, 1000000)
+    assert.equal(rows[0].capabilities?.image_input?.supported, true)
+    assert.equal(rows[0].capabilities?.pdf_input?.supported, true)
+    assert.equal(rows[0].capabilities?.structured_outputs?.supported, true)
+    assert.equal(rows[0].capabilities?.context_management?.supported, true)
     assert.equal(resolveCatalogModel(dotted).model, id)
     assert.equal(minCacheableTokens(dotted), 512)
     assert.equal(modelSupportsFastMode(id), false)
@@ -437,6 +445,23 @@ test('Claude 5.6 defaults preserve manual policy and pinned family aliases', () 
       message: /between_tools/,
     })
   }
+  const opus55 = data.find((row) => row.id === 'claude-opus-5-5')
+  assert.equal(opus55?.capabilities?.image_input?.supported, true)
+  const haiku45 = data.find((row) => row.id === 'claude-haiku-4-5-20251001')
+  assert.equal(haiku45?.capabilities?.image_input?.supported, true)
+  assert.equal(haiku45?.capabilities?.context_management?.supported, false)
+  const overridden = buildAnthropicParityModelEntry({
+    id: 'claude-opus-5-6',
+    owned_by: 'anthropic',
+    capabilities: { supports_image: false },
+  })
+  assert.equal(overridden.capabilities?.image_input?.supported, false)
+  const geminiEntry = buildAnthropicParityModelEntry({
+    id: 'gemini-4-neon',
+    owned_by: 'google',
+    family: 'gemini',
+  })
+  assert.equal(geminiEntry.capabilities?.image_input, undefined)
 })
 
 test('pool-model-policy and slot-model-gate satisfy shared golden fixture and anti-prefix checks', () => {
