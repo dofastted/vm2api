@@ -1208,8 +1208,6 @@ _CONTEXT_OVERFLOW_RE = re.compile(
     r"maxMessageTokens must be positive|serializing trajectory:.*(?:no messages fit|token budget|context length|context window|too many tokens)",
     re.I,
 )
-_TOS_DISABLED_TEXT_RE = re.compile(r"terms of service|service has been disabled in this account", re.IGNORECASE)
-_ACCOUNT_SUSPENDED_TEXT_RE = re.compile(r"\baccount\s+(?:has been\s+|is\s+)?(?:suspended|disabled|banned)\b", re.IGNORECASE)
 
 
 def _map_effective_403(payload, message, extracted=None, *, make_err=None):
@@ -1258,35 +1256,16 @@ def _map_effective_403(payload, message, extracted=None, *, make_err=None):
     if reason == "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT":
         # Terms the client cannot present, not a TOS violation: never read it as a ban.
         return _build("gemini_client_unsupported", 403, message, upstream_reason=reason)
-    is_tos_text = bool(_TOS_DISABLED_TEXT_RE.search(hay))
-    if (
-        code == "gemini_account_ineligible"
-        or reason in ("TOS_VIOLATION", "ACCOUNT_INELIGIBLE", "SUBSCRIPTION_REQUIRED", "INSUFFICIENT_TIER")
-        or is_tos_text
+    if code == "gemini_account_ineligible" or reason in (
+        "TOS_VIOLATION", "ACCOUNT_INELIGIBLE", "SUBSCRIPTION_REQUIRED", "INSUFFICIENT_TIER"
     ):
-        resolved_reason = (
-            "TOS_VIOLATION"
-            if (reason == "TOS_VIOLATION" or is_tos_text)
-            else (
-                reason
-                if reason in ("ACCOUNT_INELIGIBLE", "SUBSCRIPTION_REQUIRED", "INSUFFICIENT_TIER")
-                else "ACCOUNT_INELIGIBLE"
-            )
-        )
-        return _build(
-            "gemini_account_ineligible",
-            403,
-            message,
-            upstream_reason=resolved_reason,
-        )
+        return _build("gemini_account_ineligible", 403, message, upstream_reason=reason)
     if code == "gemini_account_verification_required" or reason == "VALIDATION_REQUIRED":
         return _build("gemini_account_verification_required", 403, message, upstream_reason=reason or "VALIDATION_REQUIRED")
     if code == "gemini_client_unsupported" or reason in ("UNSUPPORTED_CLIENT", "CLIENT_NOT_ALLOWED", "APP_VERSION_OUTDATED"):
         return _build("gemini_client_unsupported", 403, message, upstream_reason=reason or "UNSUPPORTED_CLIENT")
     if code == "gemini_location_unsupported" or reason in ("UNSUPPORTED_REGION", "LOCATION_NOT_SUPPORTED", "USER_LOCATION_UNSUPPORTED"):
         return _build("gemini_location_unsupported", 403, message, upstream_reason=reason or "UNSUPPORTED_REGION")
-    if _ACCOUNT_SUSPENDED_TEXT_RE.search(hay):
-        return _build("gemini_account_suspended", 403, message, upstream_reason=reason or "ACCOUNT_SUSPENDED")
     if _PROXY_EDGE_403_RE.search(hay):
         return _build(
             "gemini_proxy_error",

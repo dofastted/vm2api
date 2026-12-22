@@ -11,7 +11,9 @@ use crate::cp_wire::slots::{ResyncCallback, SlotPlane};
 use async_trait::async_trait;
 use gateway_store::GatewayStore;
 use scheduler_core::SchedulerEngine;
-use scheduler_proto::{LiveNodeSnapshot, NodeKey, UnrestRequest};
+use scheduler_proto::{
+    HealthCredentialReplacedRequest, HealthObserveRequest, LiveNodeSnapshot, NodeKey,
+};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -495,66 +497,6 @@ pub struct DispatchSchedulerView {
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
 }
 
-fn extract_verdict_lock_fields(
-    verdict: Option<&Value>,
-) -> (Option<String>, Option<String>, Option<String>, Option<u64>) {
-    let Some(v) = verdict else {
-        return (None, None, None, None);
-    };
-    let mut validation_url: Option<String> = None;
-    let mut appeal_url: Option<String> = None;
-    let mut detail: Option<String> = None;
-    let mut at_ms: Option<u64> = v
-        .get("observed_at_ms")
-        .and_then(Value::as_u64)
-        .filter(|t| *t > 0);
-
-    if let Some(findings) = v.get("findings").and_then(Value::as_array) {
-        for f in findings {
-            if let Some(u) = f
-                .get("action_url")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if validation_url.is_none() && u.starts_with("https://accounts.google.com/") {
-                    validation_url = Some(u.to_owned());
-                } else if appeal_url.is_none()
-                    && (u.starts_with("https://support.google.com/")
-                        || u.starts_with("https://forms.gle/"))
-                {
-                    appeal_url = Some(u.to_owned());
-                }
-            }
-            if detail.is_none()
-                && let Some(msg) = f
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                detail = Some(msg.to_owned());
-            }
-            if let Some(since) = f.get("since").and_then(Value::as_u64).filter(|t| *t > 0) {
-                at_ms = Some(at_ms.map_or(since, |cur| cur.max(since)));
-            }
-            if let Some(evidence) = f.get("evidence").and_then(Value::as_array) {
-                for ev in evidence {
-                    if let Some(ts) = ev
-                        .get("observed_at_ms")
-                        .and_then(Value::as_u64)
-                        .filter(|t| *t > 0)
-                    {
-                        at_ms = Some(at_ms.map_or(ts, |cur| cur.max(ts)));
-                    }
-                }
-            }
-        }
-    }
-
-    (validation_url, appeal_url, detail, at_ms)
-}
-
 /// `environmentRestriction(envId, now)` over the live `SchedulerEngine` node snapshot.
 pub fn environment_restriction_of(node: Option<&LiveNodeSnapshot>, now: u64) -> Value {
     let Some(n) = node else {
@@ -618,123 +560,13 @@ pub fn environment_restriction_of(node: Option<&LiveNodeSnapshot>, now: u64) -> 
         "health_mode": n.health_mode.map(|m| serde_json::to_value(m).unwrap_or(Value::Null)),
         "source": "rust-live",
     });
-    let unsched_reason_str = s(&n.permanent_reason).or_else(|| s(&n.unschedulable_reason));
-    let is_dataplane_credential_lock = n.permanent_unschedulable
-        || (!n.schedulable
-            && unsched_reason_str.as_deref().is_some_and(|r| {
-                matches!(
-                    r,
-                    "verification_required"
-                        | "account_verification_required"
-                        | "reauth_required"
-                        | "oauth_revoked"
-                        | "location_unsupported"
-                        | "client_unsupported"
-                        | "account_ineligible"
-                        | "auth_dead"
-                        | "permanent_ban"
-                        | "account_suspended"
-                        | "account_tos_disabled"
-                        | "tos_violation"
-                        | "suspended"
-                )
-            }));
-    if is_dataplane_credential_lock {
-        let reason = unsched_reason_str.unwrap_or_else(|| "permanent_unschedulable".into());
-        let is_perm_ban = matches!(
-            reason.as_str(),
-            "permanent_ban"
-                | "account_suspended"
-                | "account_tos_disabled"
-                | "tos_violation"
-                | "suspended"
-        ) || (n.permanent_unschedulable
-            && !matches!(
-                reason.as_str(),
-                "verification_required"
-                    | "account_verification_required"
-                    | "reauth_required"
-                    | "oauth_revoked"
-                    | "location_unsupported"
-                    | "client_unsupported"
-                    | "account_ineligible"
-            ));
-        let text = if matches!(
-            reason.as_str(),
-            "verification_required" | "account_verification_required"
-        ) {
-            "需验证"
-        } else if is_perm_ban {
-            "账号永久不可调度"
-        } else {
-            "不可调度"
-        };
-        let (validation_url, appeal_url, detail, at_ms) =
-            extract_verdict_lock_fields(n.health_verdict.as_ref());
-        let mut live_unsched = Map::new();
-        live_unsched.insert("reason".into(), Value::String(reason.clone()));
-        live_unsched.insert("permanent".into(), Value::Bool(is_perm_ban));
-        if matches!(
-            reason.as_str(),
-            "verification_required" | "account_verification_required"
-        ) {
-            live_unsched.insert(
-                "upstream_reason".into(),
-                Value::String("VALIDATION_REQUIRED".into()),
-            );
-        }
-        if let Some(u) = validation_url {
-            live_unsched.insert("validation_url".into(), Value::String(u));
-        }
-        if let Some(u) = appeal_url {
-            live_unsched.insert("appeal_url".into(), Value::String(u));
-        }
-        if let Some(d) = detail {
-            live_unsched.insert("detail".into(), Value::String(d));
-        }
-        if let Some(at) = at_ms {
-            live_unsched.insert("at".into(), Value::from(at));
-        }
-        return json!({
-            "restriction": { "reason": reason, "text": text, "until": null, "permanent": is_perm_ban },
-            "circuit": null,
-            "liveUnschedulable": Value::Object(live_unsched),
-            "modelCooldowns": model_cooldowns,
-            "liveNode": live,
-        });
-    }
-    if in_cooldown {
-        let reason = s(&n.node_cooldown_reason);
-        let text = if matches!(reason.as_deref(), Some("quota" | "quota_exhausted")) {
-            "额度冷却"
-        } else {
-            "冷却中"
-        };
-        let until_v = live["cooldown_until_ms"].as_u64().filter(|v| *v > 0);
-        return json!({
-            "restriction": { "reason": reason.unwrap_or_else(|| "cooldown".into()), "text": text, "until": until_v },
-            "circuit": null,
-            "liveUnschedulable": null,
-            "modelCooldowns": model_cooldowns,
-            "liveNode": live,
-        });
-    }
-    if n.probe_in_flight {
-        return json!({
-            "restriction": { "reason": "probe_in_flight", "text": "探测恢复中", "until": null },
-            "circuit": null,
-            "liveUnschedulable": null,
-            "modelCooldowns": model_cooldowns,
-            "liveNode": live,
-        });
-    }
-    json!({
-        "restriction": null,
-        "circuit": null,
-        "liveUnschedulable": null,
-        "modelCooldowns": model_cooldowns,
-        "liveNode": live
-    })
+    let health = &live["health_verdict"]["gemini"];
+    let restriction = (health["status"] == "restricted").then(|| {
+        json!({
+            "reason":health["reason"],"until":health["next_probe_at_ms"],"text":health["reason"]
+        })
+    });
+    json!({"restriction":restriction,"circuit":null,"modelCooldowns":model_cooldowns,"liveNode":live})
 }
 
 #[async_trait]
@@ -790,31 +622,74 @@ impl SchedulerView for DispatchSchedulerView {
             .collect()
     }
 
-    async fn clear_restriction(&self, env_id: &str) {
-        self.unrest_env(env_id, false).await;
+    async fn credential_replaced(&self, env_id: &str) {
+        self.engine
+            .credential_replaced(HealthCredentialReplacedRequest {
+                node_key: NodeKey::from(format!("gemini_env:{env_id}")),
+                ..Default::default()
+            });
     }
 
-    async fn credential_replaced(&self, env_id: &str) {
-        self.engine.unrest(UnrestRequest {
-            node_key: NodeKey::from(format!("gemini_env:{env_id}")),
-            credential_replaced: true,
+    fn test_started(&self, id: &str) {
+        self.engine.start_gemini_test(&format!("gemini_env:{id}"));
+    }
+
+    fn recheck_model(&self, id: &str) -> Option<String> {
+        self.engine
+            .gemini_recheck_model(&format!("gemini_env:{id}"))
+            .map(|m| m.to_string())
+    }
+
+    fn quota_group(&self, model: &str) -> Option<String> {
+        gateway_upstream::gemini_test_group(model)
+    }
+
+    fn model_result(&self, id: &str, model: &str, result: &Value) {
+        let status = result["http_status"]
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok());
+        let group = if status == Some(200) {
+            self.quota_group(model)
+        } else {
+            result["group"].as_str().map(str::to_owned)
+        };
+        let retry = result["retry_after_sec"].as_u64().map(|sec| {
+            self.engine
+                .now_ms()
+                .saturating_add(sec.saturating_mul(1000))
+        });
+        let url = result.get("action_url");
+        self.engine.observe_health(HealthObserveRequest {
+            node_key: format!("gemini_env:{id}").into(),
+            source: if model.is_empty() {
+                "refresh"
+            } else {
+                "model_test"
+            }
+            .into(),
+            raw_json: Some(serde_json::json!({"model":model})),
+            http_status: status,
+            error_code: result["error_code"]
+                .as_str()
+                .or_else(|| result["code"].as_str())
+                .map(Into::into),
+            upstream_reason: result["upstream_reason"].as_str().map(Into::into),
+            retry_at_ms: retry,
+            message: result["message"]
+                .as_str()
+                .filter(|_| status.is_none())
+                .map(str::to_owned),
+            validation_url: vm2_gemini_admin::prefs::safe_google_validation_url(
+                result.get("validation_url").or(url),
+            ),
+            appeal_url: vm2_gemini_admin::prefs::safe_google_appeal_url(
+                result.get("appeal_url").or(url),
+            ),
+            html_or_edge_403: result["html_or_edge_403"] == true,
+            quota_scope_kind: group.as_ref().map(|_| "quota_group".into()),
+            quota_scope_id: group.map(Into::into),
             ..Default::default()
         });
-    }
-
-    async fn unrest_env(&self, env_id: &str, clear_ban: bool) {
-        let node_key = format!("gemini_env:{env_id}");
-        let _ = self.engine.unrest(UnrestRequest {
-            node_key: NodeKey::from(node_key.as_str()),
-            model_scope: None,
-            permanent_only: false,
-            clear_ban,
-            credential_replaced: false,
-        });
-    }
-
-    async fn clear_permanent_ban(&self, env_id: &str) {
-        self.unrest_env(env_id, true).await;
     }
 
     async fn sync_config_now(&self, reason: &str) {
@@ -1846,7 +1721,7 @@ pub async fn build(i: GeminiInputs<'_>) -> GeminiPlane {
 
     let clock: vm2_gemini_admin::panel::Clock =
         Arc::new(|| vm2_jscompat::time::now_millis() as i64);
-    let prefs = Arc::new(SlotPrefs::new(Some(kv_dyn), clock.clone()));
+    let prefs = Arc::new(SlotPrefs::new(Some(kv_dyn)));
     deps.prefs = Arc::clone(&prefs);
     deps.owners = Some(Arc::new(PgOwners {
         store: i.store.clone(),
@@ -2952,42 +2827,14 @@ mod tests {
         assert_eq!(qs["model_count"], json!(1));
         assert_eq!(qs["available_count"], json!(1));
 
-        // Verification lock with permanent_unschedulable == false still surfaces liveUnschedulable & action_url.
         let mut locked = node.clone();
         locked.schedulable = false;
-        locked.permanent_unschedulable = false;
-        locked.permanent_reason = None;
-        locked.unschedulable_reason = Some("verification_required".into());
-        locked.health_verdict = Some(json!({
-            "findings": [{
-                "code": "verify_account",
-                "since": 1_765_000_123_000_u64,
-                "message": "403 VALIDATION_REQUIRED",
-                "action_url": "https://accounts.google.com/signin/continue?sarp=1&scc=1&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini&plt=AKgnsbt7"
-            }]
-        }));
-        let locked_rest = environment_restriction_of(Some(&locked), 2_000);
-        assert_eq!(
-            locked_rest["liveUnschedulable"]["reason"],
-            json!("verification_required")
+        locked.health_verdict = Some(
+            json!({"gemini":{"status":"restricted", "reason":"VALIDATION_REQUIRED", "next_probe_at_ms":4000}}),
         );
-        assert_eq!(locked_rest["liveUnschedulable"]["permanent"], json!(false));
-        assert_eq!(
-            locked_rest["liveUnschedulable"]["upstream_reason"],
-            json!("VALIDATION_REQUIRED")
-        );
-        assert_eq!(
-            locked_rest["liveUnschedulable"]["validation_url"],
-            json!(
-                "https://accounts.google.com/signin/continue?sarp=1&scc=1&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini&plt=AKgnsbt7"
-            )
-        );
-        assert_eq!(
-            locked_rest["liveNode"]["health_verdict"]["findings"][0]["action_url"],
-            json!(
-                "https://accounts.google.com/signin/continue?sarp=1&scc=1&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini&plt=AKgnsbt7"
-            )
-        );
+        let restriction = environment_restriction_of(Some(&locked), 2_000);
+        assert_eq!(restriction["restriction"]["reason"], "VALIDATION_REQUIRED");
+        assert_eq!(restriction["restriction"]["until"], 4000);
     }
 
     #[tokio::test]
@@ -3002,9 +2849,9 @@ mod tests {
         };
         let response = engine.observe_health(scheduler_proto::HealthObserveRequest {
             node_key: "gemini_env:replaced".into(),
-            source: "kernel_health".into(),
-            http_status: Some(403),
-            error_code: Some("reauth_required".into()),
+            source: "refresh".into(),
+            http_status: Some(400),
+            error_code: Some("invalid_grant".into()),
             ..Default::default()
         });
         assert_eq!(response.accepted, 1);

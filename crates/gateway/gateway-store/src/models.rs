@@ -17,6 +17,18 @@ pub const UNOWNED_DENY_SENTINEL: &str = "__unowned_deny__";
 /// preventing `allowed_node_keys = []` from widening to "allow all nodes in pool".
 pub const NO_ELIGIBLE_NODE_SENTINEL: &str = "__no_eligible_node__";
 
+/// JS trim misses NEXT LINE and Rust trim misses BOM. Historical key owners can contain both.
+pub fn canonical_key_owner(owner: &str) -> &str {
+    owner.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+}
+
+pub fn is_reserved_key_owner(owner: &str) -> bool {
+    matches!(
+        canonical_key_owner(owner),
+        "" | PLATFORM_OWNER_SENTINEL | UNOWNED_DENY_SENTINEL | NO_ELIGIBLE_NODE_SENTINEL
+    )
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WindowQuotaState {
     pub limit: Option<f64>,
@@ -701,10 +713,15 @@ impl RpmCheckResult {
 pub struct ConcurrencyPermit {
     pub key_id: CompactString,
     pub slot_token: CompactString,
+    pub(crate) quota_hint_clear: bool,
     on_drop: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl ConcurrencyPermit {
+    pub fn quota_hint_clear(&self) -> bool {
+        self.quota_hint_clear
+    }
+
     pub fn new(
         key_id: impl Into<CompactString>,
         slot_token: impl Into<CompactString>,
@@ -713,6 +730,7 @@ impl ConcurrencyPermit {
         Self {
             key_id: key_id.into(),
             slot_token: slot_token.into(),
+            quota_hint_clear: false,
             on_drop,
         }
     }

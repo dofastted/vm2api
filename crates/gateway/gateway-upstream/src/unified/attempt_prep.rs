@@ -1128,7 +1128,12 @@ impl FailoverRunner {
             session_id_source: acq.effective_session_id_source.cloned(),
             raw_session_id: acq.raw_session_id.map(Into::into),
             parent_session_id: acq.effective_parent_session_id.cloned(),
-            is_ephemeral_probe: acq.is_ephemeral_probe,
+            is_ephemeral_probe: acq.is_ephemeral_probe
+                || acq.panel_diagnostics
+                    && acq
+                        .pinned_node_key
+                        .as_ref()
+                        .is_some_and(|key| key.starts_with("gemini_env:")),
             no_queue: disable_queue,
             is_admin_diagnostic: acq.panel_diagnostics,
             pin_node_key: acq.pinned_node_key.cloned(),

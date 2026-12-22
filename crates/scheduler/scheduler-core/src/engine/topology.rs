@@ -694,6 +694,16 @@ impl SchedulerEngine {
         // Bind under each node lock before publishing. Old snapshots must pass both
         // the node and snapshot checks during this interval.
         for node in &indexed.raw.nodes {
+            if indexed
+                .raw
+                .gemini_turn_bindings
+                .contains_key(&node.node_key)
+            {
+                let _guard = self.health_tracker.lock_codex(&node.node_key);
+                self.get_or_ensure_node_state(&node.node_key);
+                let v = self.health_tracker.initialize_gemini(&node.node_key, now);
+                self.apply_health_verdict_to_node(&node.node_key, &v);
+            }
             if let Some(grant) = indexed.codex_grant(&node.node_key) {
                 let _guard = self.health_tracker.lock_codex(&node.node_key);
                 // Re-reading an unmirrored file must not undo a PG binding.
@@ -774,6 +784,9 @@ impl SchedulerEngine {
     fn hydrate_penalties(&self, active_penalties: &[NodePenaltyDto], now: u64) -> usize {
         let mut penalties_loaded = 0usize;
         for p in active_penalties {
+            if p.node_type == NodeType::GeminiEnv {
+                continue;
+            }
             if !p.permanent && p.cooldown_until_ms <= now {
                 continue;
             }
@@ -1122,14 +1135,9 @@ impl SchedulerEngine {
             let health_mode = node_type
                 .map(|nt| snap.raw.credential_health.mode_for_node_type(nt))
                 .unwrap_or(CredentialHealthMode::Off);
-            // The standalone Node client sends unscoped batches (Full). A clean
-            // account snapshot is not proof that a quarantined Gemini worker
-            // is ready. Keep explicit DataPlane updates and other providers as-is.
-            let gemini_full = source == TelemetrySource::Full
-                && node_type == Some(NodeType::GeminiEnv)
-                && health_mode == CredentialHealthMode::Enforce;
             let allow_enable = if health_mode != CredentialHealthMode::Off
-                && (source == TelemetrySource::ControlPlane || gemini_full)
+                && node_type != Some(NodeType::GeminiEnv)
+                && source == TelemetrySource::ControlPlane
                 && upd.schedulable == Some(true)
             {
                 self.health_tracker
@@ -1191,7 +1199,7 @@ impl SchedulerEngine {
                 continue;
             };
             if health_mode == CredentialHealthMode::Enforce
-                && (source == TelemetrySource::ControlPlane || gemini_full)
+                && source == TelemetrySource::ControlPlane
             {
                 let _guard = self.health_tracker.lock_codex(&upd.node_key);
                 if let Some(v) = self.health_tracker.verdict_for(&upd.node_key, now) {

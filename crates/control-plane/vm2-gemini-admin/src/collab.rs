@@ -251,14 +251,15 @@ pub trait SchedulerView: Send + Sync {
     }
     /// `geminiScheduler?.invalidateCatalogCache?.()`.
     fn invalidate_catalog_cache(&self) {}
-    /// `geminiScheduler?.clearRestriction?.(id)`.
-    async fn clear_restriction(&self, _env_id: &str) {}
-    /// A completed authorization or in-place import replaces the old credential.
-    async fn credential_replaced(&self, env_id: &str) {
-        self.clear_restriction(env_id).await;
+    async fn credential_replaced(&self, _env_id: &str) {}
+    fn test_started(&self, _id: &str) {}
+    fn model_result(&self, _id: &str, _model: &str, _result: &Value) {}
+    fn recheck_model(&self, _id: &str) -> Option<String> {
+        None
     }
-    /// `schedulerRuntime?.unrestNode?.(formatNodeKey('gemini_env', id), { clearBan })`.
-    async fn unrest_env(&self, _env_id: &str, _clear_ban: bool) {}
+    fn quota_group(&self, _model: &str) -> Option<String> {
+        None
+    }
     /// `triggerSchedulerSync(reason)` (`syncSchedulerConfig` / `syncConfigNow`).
     async fn sync_config_now(&self, _reason: &str) {}
     /// `geminiScheduler.listEnvironments().length`.
@@ -269,8 +270,6 @@ pub trait SchedulerView: Send + Sync {
     fn list_environments(&self) -> Vec<Value> {
         Vec::new()
     }
-    /// `geminiScheduler?.clearPermanentBan?.(id)`.
-    async fn clear_permanent_ban(&self, _env_id: &str) {}
     /// Whether global `routing.pool.reset_priority` is enabled (defaults to `true`).
     fn reset_priority(&self) -> bool {
         true

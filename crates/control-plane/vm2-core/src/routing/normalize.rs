@@ -239,7 +239,6 @@ pub fn normalize_gemini_routing(raw: Js<'_>) -> Value {
         }
     };
     let idle_ttl = zero_or("session_idle_ttl_secs", 10.0, 86_400.0, 1800.0);
-    let eligibility = zero_or("eligibility_probe_interval_secs", 30.0, 3_600.0, 180.0);
     let account_check = zero_or("account_check_interval_secs", 60.0, 3_600.0, 300.0);
     let usage_probe = zero_or("usage_probe_interval_secs", 15.0, 3_600.0, 60.0);
     let raw_idle = to_number(p("idle_timeout_ms"));
@@ -319,10 +318,6 @@ pub fn normalize_gemini_routing(raw: Js<'_>) -> Value {
             30_000.0,
         )),
     );
-    pool.insert(
-        "eligibility_probe_interval_secs".into(),
-        number(eligibility),
-    );
     pool.insert("account_check_interval_secs".into(), number(account_check));
     pool.insert("usage_probe_interval_secs".into(), number(usage_probe));
     pool.insert(
@@ -349,11 +344,9 @@ pub fn normalize_gemini_routing(raw: Js<'_>) -> Value {
         "ttl_seconds": number(clamp_int(prop(raw_sticky, "ttl_seconds"), 0.0, 604_800.0, 1800.0)),
     });
     let raw_failover = prop(src, "failover").filter(|v| plain_object(Some(v)).is_some());
-    let u502 = prop(raw_failover, "unschedulable_on_502");
     let failover = json!({
         "max_account_switches": number(clamp_int(prop(raw_failover, "max_account_switches"), 0.0, 20.0, 3.0)),
         "quota_cooldown_ms": number(clamp_int(prop(raw_failover, "quota_cooldown_ms"), 5_000.0, 3_600_000.0, 60_000.0)),
-        "unschedulable_on_502": if u502.is_some() { not_false(u502) } else { false },
     });
     let raw_shm = prop(src, "shm").filter(|v| plain_object(Some(v)).is_some());
     let shm = json!({

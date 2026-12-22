@@ -102,7 +102,6 @@ pub fn is_usage_probe_target(env: &Value, account_ids: &[String], ignore_whiteli
     }
     if env.get("disabled") == Some(&Value::Bool(true))
         || env.get("schedulable") == Some(&Value::Bool(false))
-        || crate::onboarding::gate(env).is_some()
     {
         return false;
     }
@@ -124,17 +123,6 @@ pub fn is_usage_probe_target(env: &Value, account_ids: &[String], ignore_whiteli
         _ => return false,
     }
     let account = env.get("account");
-    let elig_src = match env.get("eligibility") {
-        Some(e) if truthy(e) => Some(e),
-        _ => account.and_then(|a| a.get("eligibility")),
-    };
-    let elig = s(elig_src, "").to_lowercase();
-    if account.and_then(|a| a.get("ineligible")) == Some(&Value::Bool(true))
-        || elig == "ineligible"
-        || elig == "verification_required"
-    {
-        return false;
-    }
     if vm2_catalog::gemini_policy::quota_admission::is_gemini_quota_unprobeable(account) {
         return false;
     }

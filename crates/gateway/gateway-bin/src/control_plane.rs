@@ -20,7 +20,10 @@
 //!     `panelwb::boot`, and triggers an immediate topology resync.
 
 use crate::codex_cooldown_revalidation::CodexCooldownRevalidator;
-use crate::codex_supervisor::{CodexKernelSupervisor, spawn_startup_shared_reconcile};
+use crate::codex_supervisor::{
+    CodexKernelSupervisor, recycle_and_recover_codex_kernels, spawn_startup_shared_reconcile,
+    startup_per_slot_recovery,
+};
 use crate::config::{DataplanePlatforms, GatewayConfig};
 use crate::cp_routes::CpRoutesState;
 use crate::cp_routes::codex_cred_runtime::{GatewaySlotCredRuntime, GptPolicyCache};
@@ -46,6 +49,7 @@ use crate::cp_wire::plugins::{GatewayOpenAiDegradedWorld, GatewayPlugins, LatePl
 use crate::cp_wire::retention::{Retention, RetentionConfig};
 use crate::cp_wire::slots::{ResyncCallback, SlotAssembleInputs, SlotPlane, slot_env};
 use crate::cp_wire::telemetry::{LiveSources, WorkerHealthCache};
+use crate::foreign_load::ReaderTimings;
 use crate::handover::{GatewayRole, HandoverCoordinator};
 use crate::proxy::{GatewayHttpState, GatewayRuntimeMeta, build_gateway_router};
 use crate::route_manifest::RouteOwnership;
@@ -170,6 +174,7 @@ impl GatewayTopologyTrigger {
 /// the route syncs the scheduler, plus billing slot-binding invalidation on VM/account writes.
 struct GatewayMutationObserver {
     trigger: Arc<GatewayTopologyTrigger>,
+    invalidate_integration_cache: Arc<OnceLock<Arc<dyn Fn() + Send + Sync>>>,
     billing: Option<Arc<vm2_panel::billing_stats::BillingStats>>,
 }
 
@@ -209,6 +214,9 @@ impl MutationObserver for GatewayMutationObserver {
         let inv = Self::invalidation(plan, sync_scheduler);
         if !inv.is_empty() {
             self.trigger.invalidate(inv);
+        }
+        if let Some(f) = self.invalidate_integration_cache.get() {
+            f();
         }
     }
 }
@@ -862,6 +870,7 @@ impl ControlPlaneRuntime {
             desktop: Some(Arc::clone(&host_plane.desktop)),
             handover: Arc::clone(&handover),
             cooldown_revalidator: Arc::clone(&cooldown_revalidator),
+            supplier_tags: Arc::clone(&host_plane.tags),
             slots_list_cache: Some(Arc::clone(&slots_cache_slot)),
         });
         // `buildProbeOne`'s GPT branch (panel probe, probe-all, usage-probe monitor) runs the
@@ -889,11 +898,14 @@ impl ControlPlaneRuntime {
             Some(Arc::clone(&panel_state_slot)),
         );
         let late_monitors = Arc::new(LateMonitors::default());
+        let integration_cache_invalidator: Arc<OnceLock<Arc<dyn Fn() + Send + Sync>>> =
+            Arc::new(OnceLock::new());
         let late_plugins = Arc::new(LatePlugins::default());
         let gate_rebuild = Arc::new(
             GateRebuild::new(
                 Arc::new(GatewayMutationObserver {
                     trigger: Arc::clone(&trigger),
+                    invalidate_integration_cache: Arc::clone(&integration_cache_invalidator),
                     billing: Some(Arc::clone(&billing)),
                 }),
                 Arc::clone(&wired.store),
@@ -1153,6 +1165,12 @@ impl ControlPlaneRuntime {
                 local_codex_vms,
                 (*routing.current()).clone(),
             );
+            tokio::spawn(startup_per_slot_recovery(
+                Arc::clone(&codex_supervisor),
+                Arc::clone(&slot_plane.lifecycle),
+                Arc::clone(&handover),
+                ReaderTimings::default(),
+            ));
         }
 
         let integration = IntegrationRuntime::new(
@@ -1161,6 +1179,18 @@ impl ControlPlaneRuntime {
             router.clone(),
             public_base_url.clone(),
         );
+        let clear_lists = integration.read_cache_invalidator();
+        gemini_plane
+            .panel
+            .on_inventory_invalidated(clear_lists.clone());
+        let inventory = Arc::downgrade(&gemini_plane.panel);
+        let _ = integration_cache_invalidator.set(Arc::new(move || {
+            if let Some(panel) = inventory.upgrade() {
+                panel.invalidate_inventory_cache(None);
+            } else {
+                clear_lists();
+            }
+        }));
 
         info!(
             role = ?initial_gw_role,
@@ -1479,10 +1509,15 @@ impl ControlPlaneRuntime {
         let inflight = self.handover.in_flight_count() as u64;
         let local_codex_vms = collect_local_codex_vms(&self.vm_store);
         let routing_cur = (*self.routing.current()).clone();
-        let outcome = self
-            .codex_supervisor
-            .recycle_stale_codex_kernels(exclusive, inflight, &local_codex_vms, &routing_cur)
-            .await;
+        let outcome = recycle_and_recover_codex_kernels(
+            &self.codex_supervisor,
+            &self.slots.lifecycle,
+            exclusive,
+            inflight,
+            &local_codex_vms,
+            &routing_cur,
+        )
+        .await;
         if outcome.recycled_shared || !outcome.recycled_per_slot.is_empty() {
             info!(
                 recycled_shared = outcome.recycled_shared,
