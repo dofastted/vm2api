@@ -249,13 +249,13 @@ pub fn apply(mut state: HealthState, observation: Observation, now_ms: u64) -> T
         || observation.observed_at_ms > now_ms
         || now_ms > MAX_WIRE_MS
         || observation.source == Source::Timer
-        || observation.source == Source::ModelTest && state.channel.platform() != Platform::Gemini
+        || observation.source == Source::ModelTest && state.channel != Channel::GeminiHost
     {
         return Transition { state, events };
     }
 
     let source = observation.source;
-    if state.channel.platform() == Platform::Gemini
+    if state.channel == Channel::GeminiHost
         && source != Source::ModelTest
         && !(source == Source::Refresh && observation.signals.iter().all(|s| s.code == Reauth))
     {
@@ -342,10 +342,7 @@ pub fn reset_for_new_credential(
 /// Explicit operator unban clearing `AccountBanned` or `BanSuspected` (ordinary inference/refresh cannot).
 pub fn manual_unban(mut state: HealthState, observed_at_ms: u64, now_ms: u64) -> Transition {
     let mut events = Vec::new();
-    if state.channel.platform() == Platform::Gemini
-        || observed_at_ms > now_ms
-        || now_ms > MAX_WIRE_MS
-    {
+    if state.channel == Channel::GeminiHost || observed_at_ms > now_ms || now_ms > MAX_WIRE_MS {
         return Transition { state, events };
     }
     let key = (Axis::Credential, Scope::Account);
@@ -403,10 +400,7 @@ pub fn clear_recoverable(
     now_ms: u64,
 ) -> Transition {
     let mut events = Vec::new();
-    if state.channel.platform() == Platform::Gemini
-        || observed_at_ms > now_ms
-        || now_ms > MAX_WIRE_MS
-    {
+    if state.channel == Channel::GeminiHost || observed_at_ms > now_ms || now_ms > MAX_WIRE_MS {
         return Transition { state, events };
     }
     state
@@ -743,7 +737,7 @@ pub fn export_long_lived_slots(state: &HealthState, now_ms: u64) -> Vec<Persiste
         .entries
         .iter()
         .filter(|(_, entry)| {
-            if state.channel.platform() == Platform::Gemini {
+            if state.channel == Channel::GeminiHost {
                 return entry.current.code == Reauth
                     || entry.current.source == Source::ModelTest
                         && matches!(
@@ -795,7 +789,7 @@ pub fn hydrate_from_persisted(
         if eff.axis() != slot.axis {
             continue;
         }
-        if channel.platform() == Platform::Gemini {
+        if channel == Channel::GeminiHost {
             if slot.source != Source::ModelTest
                 && !(slot.source == Source::Refresh
                     && slot.code == Reauth
@@ -991,7 +985,7 @@ pub fn verdict(state: &HealthState, now_ms: u64) -> Verdict {
         });
     }
     let initializing =
-        state.channel.platform() == Platform::Gemini && credential == CredentialState::Unknown;
+        state.channel == Channel::GeminiHost && credential == CredentialState::Unknown;
     let schedulability = if initializing
         || findings
             .iter()
@@ -1018,7 +1012,7 @@ pub fn verdict(state: &HealthState, now_ms: u64) -> Verdict {
             | CredentialState::Revoked
             | CredentialState::Banned
     );
-    let gemini = (state.channel.platform() == Platform::Gemini).then(|| {
+    let gemini = (state.channel == Channel::GeminiHost).then(|| {
         let account = findings
             .iter()
             .find(|f| f.scope == Scope::Account && f.axis == Axis::Capacity);
