@@ -2060,12 +2060,14 @@ pub(super) fn gemini_attempt_is_zero_mode(
         return is_zero(preset);
     }
     let extra = &draft.passthrough().extra_fields;
-    if extra
-        .get("pool_prompt_mode")
-        .and_then(Value::as_str)
-        .is_some_and(is_zero)
-    {
-        return true;
+    if let Some(pool_mode) = extra.get("pool_prompt_mode").and_then(Value::as_str) {
+        let lower = pool_mode.trim().to_ascii_lowercase();
+        if is_zero(&lower) {
+            return true;
+        }
+        if matches!(lower.as_str(), "official" | "official_full") {
+            return false;
+        }
     }
     gemini_cfg.persona_preset.as_deref().is_some_and(is_zero)
 }
