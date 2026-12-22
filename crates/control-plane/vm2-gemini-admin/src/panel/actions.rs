@@ -830,15 +830,35 @@ impl GeminiPanel {
             == "available"
     }
 
+    pub(crate) fn next_probe_model(
+        &self,
+        env: &Value,
+        after: Option<&str>,
+        groups: &[Value],
+        now: i64,
+    ) -> Option<String> {
+        self.test_model(env, None, after, |model| {
+            self.deps.scheduler.quota_group(model).is_some_and(|group| {
+                !groups.iter().any(|g| {
+                    g["scope"]["id"] == group
+                        && g["recovery"]["next_probe_at_ms"]
+                            .as_i64()
+                            .is_none_or(|at| at > now)
+                })
+            })
+        })
+    }
+
     pub(crate) fn test_model(
         &self,
         env: &Value,
         requested: Option<&str>,
+        after: Option<&str>,
         allowed: impl Fn(&str) -> bool,
     ) -> Option<String> {
         let models = self.deps.catalog.project_models(env);
         let visible = models.call_visible.as_ref().unwrap_or(&models.visible);
-        visible
+        let mut candidates: Vec<_> = visible
             .iter()
             .filter(|model| {
                 !model.starts_with("tab_")
@@ -854,16 +874,21 @@ impl GeminiPanel {
                     .any(|tag| model.contains(tag))
             })
             .filter(|model| allowed(model))
-            .min_by_key(|model| {
-                (
-                    requested != Some(model.as_str()),
-                    !model.starts_with("gemini-4-neon"),
-                    !model.starts_with("gemini-helium"),
-                    !model.starts_with("gemini-"),
-                    !model.contains("flash"),
-                )
-            })
-            .cloned()
+            .collect();
+        candidates.sort_by_key(|model| {
+            (
+                requested != Some(model.as_str()),
+                !model.starts_with("gemini-4-neon"),
+                !model.starts_with("gemini-helium"),
+                !model.starts_with("gemini-"),
+                !model.contains("flash"),
+            )
+        });
+        // Last attempted model is the cursor. A removed model starts a new pass.
+        let next = after
+            .and_then(|last| candidates.iter().position(|m| m.as_str() == last))
+            .and_then(|pos| candidates.get(pos + 1));
+        next.or_else(|| candidates.first()).copied().cloned()
     }
 
     pub(crate) async fn retest(
@@ -874,7 +899,7 @@ impl GeminiPanel {
     ) -> Result<crate::testchat::Run, PanelError> {
         let env = self.deps.host.call("get", id_payload(id)).await?;
         let model = self
-            .test_model(&env, requested, |model| {
+            .test_model(&env, requested, None, |model| {
                 group.is_none_or(|g| self.deps.scheduler.quota_group(model).as_deref() == Some(g))
             })
             .ok_or_else(|| PanelError::host("gemini_model_unavailable", 409))?;

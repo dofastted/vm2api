@@ -307,7 +307,38 @@ pub fn apply(mut state: HealthState, observation: Observation, now_ms: u64) -> T
         }
         accept(&mut state, signal, source, observed_at_ms, &mut events);
     }
+    if source == Source::ModelTest {
+        reconcile_gemini_limit(&mut state);
+    }
     Transition { state, events }
+}
+
+// A later scoped 429 replaces the account failure's retry deadline. It cannot
+// restore the validation that preceded that failure. Also reconcile old PG rows.
+fn reconcile_gemini_limit(state: &mut HealthState) {
+    let account = (Axis::Capacity, Scope::Account);
+    let Some(failure) = state.entries.get(&account) else {
+        return;
+    };
+    if !matches!(failure.current.code, Overloaded | RateLimited) {
+        return;
+    }
+    let failed_at = failure.current.observed_at_ms;
+    if !state.entries.iter().any(|((axis, scope), e)| {
+        *axis == Axis::Capacity
+            && *scope != Scope::Account
+            && e.current.code == RateLimited
+            && e.current.observed_at_ms > failed_at
+    }) {
+        return;
+    }
+    state.entries.remove(&account);
+    let credential = (Axis::Credential, Scope::Account);
+    if state.entries.get(&credential).is_some_and(|e| {
+        e.current.code == CredentialValidated && e.current.observed_at_ms <= failed_at
+    }) {
+        state.entries.remove(&credential);
+    }
 }
 
 /// Reset state for a newly imported/replaced credential, clearing prior credential faults and capacity windows.
@@ -878,6 +909,9 @@ pub fn hydrate_from_persisted(
                 },
             );
         }
+    }
+    if channel == Channel::GeminiHost {
+        reconcile_gemini_limit(&mut state);
     }
     state
 }

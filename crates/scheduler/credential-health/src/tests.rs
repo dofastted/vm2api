@@ -838,6 +838,41 @@ fn gemini_scoped_limit_and_verification_retain_upstream_facts() {
             "retry_at_ms":456, "quota_scope":{"kind":"quota_group","id":"pro"}
         }),
     );
+    // An account-level failure invalidates the older success. A subsequent
+    // quota group failure supplies the new retry deadline, not a new success.
+    for status in [404, 503] {
+        let mut blocked = test(
+            HealthState::new(channel),
+            1,
+            json!({"http_status":200,"model":"gemini-hydrogen"}),
+        );
+        for at in [2, 70_002, 140_002] {
+            blocked = test(
+                blocked,
+                at,
+                json!({"http_status":status,"model":"gemini-4-neon"}),
+            );
+        }
+        let reset = 210_002 + 304_175_800;
+        let held = test(
+            blocked,
+            210_002,
+            json!({
+                "model":"gemini-helium", "http_status":429, "upstream_reason":"RESOURCE_EXHAUSTED",
+                "retry_at_ms":reset, "quota_scope":{"kind":"quota_group","id":"gemini"}
+            }),
+        );
+        let current = verdict(&held, 220_002).gemini.unwrap();
+        assert_eq!(current.next_probe_at_ms, Some(reset));
+        assert!(current.initial_group_limit && !current.available());
+        let other = test(
+            held,
+            220_002,
+            json!({"model":"claude-sonnet", "http_status":200, "quota_scope":{"kind":"quota_group","id":"3p"}}),
+        );
+        let recovered = verdict(&other, 220_003).gemini.unwrap();
+        assert!(recovered.available() && recovered.next_probe_at_ms == Some(reset));
+    }
     let first = verdict(&first_limit, 2);
     let health = first.gemini.unwrap();
     assert_eq!(
