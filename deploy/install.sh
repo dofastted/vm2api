@@ -33,7 +33,7 @@ SERVICE_NAME="vm2api"
 DEFAULT_PORT="${PORT:-8787}"
 TARGET_VERSION=""
 CRAG_TARGET_VERSION=""
-DEFAULT_CLAUDE_CODE_VERSION="2.1.348"
+DEFAULT_CLAUDE_CODE_VERSION="2.1.354"
 ASSUME_YES=0
 NO_START=0
 SYNC_WRAP=1
@@ -2919,7 +2919,7 @@ except Exception:
 
 # Keep Tier-2 share/crag/kernels/v2/protocol-spec.json aligned with the release's
 # config/claude-code-spec.json (monotonic: upgrades stale <= release specs such as
-# 2.1.337 -> 2.1.348, while preserving any strictly newer cloud-pushed spec).
+# 2.1.348 -> 2.1.354, while preserving any strictly newer cloud-pushed spec).
 sync_crag_protocol_spec() {
   local src="" tmp_src="" dest="${INSTALL_DIR}/share/crag/kernels/v2/protocol-spec.json"
   local src_ver="" dst_ver="" tmp_dest=""

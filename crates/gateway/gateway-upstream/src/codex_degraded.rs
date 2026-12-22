@@ -16,8 +16,12 @@
 //!     `response.model` still echoes `"gpt-6.3-astra"`.
 //!
 //! **Zero-false-positive invariants**:
-//! - `*-sol` (`gpt-6.1-sol`, `gpt-6.2-sol`) natively returns `top_p == 0.98` even when healthy,
-//!   so `Sol` NEVER uses `top_p == 0.98` as a degradation signal — only Signal 1 on HTTP responses.
+//! - `*-sol` (`gpt-6.1-sol` natively returns `top_p == 0.98` even when healthy, while healthy
+//!   `gpt-6.2-sol` returns `top_p == 1.0`) NEVER uses `top_p == 0.98` as a standalone degradation
+//!   signal — primary detection relies on Signal 1 on HTTP responses. However, when
+//!   `x-codex-safety-buffering-enabled` is absent while `observed_top_p == 1.0` (and the caller
+//!   did not explicitly specify `top_p`), `Sol` mirrors `Astra` and stays conservative (`None`),
+//!   because `luna` fallback returns `top_p == 0.98`, never `1.0`.
 //! - Direct `*-luna` (`gpt-6-luna`, `gpt-5.6-luna`), image models, and lightweight/other models
 //!   are classified as [`CodexModelClass::NotApplicable`] and NEVER marked degraded.
 //! - WebSocket turns (`x-codex-transport: ws-new | ws-reused`, or 101 upgrade headers) lack
@@ -40,7 +44,9 @@ const TOP_P_EPSILON: f64 = 0.001;
 pub enum CodexModelClass {
     /// `gpt-6.3-astra`, `gpt-6.2-astra`, etc.: Signal 1 (HTTP header) + Signal 2 (`top_p`).
     AstraFrontier,
-    /// `gpt-6.1-sol`, `gpt-6.2-sol`, etc.: Signal 1 (HTTP header) ONLY (`top_p` is natively 0.98).
+    /// `gpt-6.1-sol`, `gpt-6.2-sol`, etc.: Signal 1 (HTTP header) primary; `top_p == 0.98` is
+    /// never treated as degraded on its own, while `top_p == 1.0` conservatively vetoes
+    /// `safety_buffering_absent` (mirroring `AstraFrontier`).
     SolFrontier,
     /// `*-luna`, image models, mini/nano/spark, and unverified models: never passively judged.
     NotApplicable,
@@ -502,12 +508,22 @@ impl CodexDegradedCell {
                         "safety_buffering_false",
                         "HTTP 响应返回 x-codex-safety-buffering-enabled: false".to_owned(),
                     )),
-                    None if sig.has_upstream_http_headers => Some((
-                        true,
-                        "safety_buffering_absent",
-                        "HTTP 响应缺少 x-codex-safety-buffering-enabled 头 (sol 疑似降级)"
-                            .to_owned(),
-                    )),
+                    None if sig.has_upstream_http_headers => {
+                        if observed_top_p.is_some_and(top_p_is_normal) {
+                            // Cross-check disagreement: header absent while top_p == 1.0
+                            // (e.g., healthy `gpt-6.2-sol` where upstream omitted the header or
+                            // a UDS/WS kernel turn lacked `x-codex-transport`). `luna` fallback
+                            // returns `top_p == 0.98`, never `1.0`, so stay conservative.
+                            None
+                        } else {
+                            Some((
+                                true,
+                                "safety_buffering_absent",
+                                "HTTP 响应缺少 x-codex-safety-buffering-enabled 头 (sol 疑似降级)"
+                                    .to_owned(),
+                            ))
+                        }
+                    }
                     None => None,
                 },
             },
@@ -939,5 +955,99 @@ mod tests {
             cell.finalize_once().is_none(),
             "missing header contradicted by top_p=1.0 must stay inconclusive"
         );
+    }
+
+    #[test]
+    fn sol_missing_http_header_with_top_p_1_0_is_inconclusive_never_false_positive() {
+        // Matches live `codex-uds` kernel turns on healthy `gpt-6.2-sol`: upstream HTTP headers
+        // such as `x-request-id` are present, `x-codex-transport` and
+        // `x-codex-safety-buffering-enabled` are absent, and SSE returns `top_p: 1.0`.
+        let missing_hdrs = hdrs(&[("x-request-id", "req_sol_no_sb")]);
+        let healthy_cell = CodexDegradedCell::new(
+            "vm-sol-62",
+            "acc-sol-62",
+            "req-sol-62-ok",
+            "gpt-6.2-sol",
+            &missing_hdrs,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        healthy_cell.observe_frame(
+            b"data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-sol\",\"top_p\":1.0}}\n\n",
+        );
+        assert!(
+            healthy_cell.finalize_once().is_none(),
+            "healthy gpt-6.2-sol with top_p=1.0 and missing safety-buffering header must stay inconclusive"
+        );
+
+        // If the caller explicitly specified `top_p=1.0`, do not let caller top_p veto header absence.
+        let caller_top_p_cell = CodexDegradedCell::new(
+            "vm-sol-62",
+            "acc-sol-62",
+            "req-sol-62-explicit",
+            "gpt-6.2-sol",
+            &missing_hdrs,
+            true,
+            false,
+            None,
+        )
+        .unwrap();
+        caller_top_p_cell.observe_frame(
+            b"data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-sol\",\"top_p\":1.0}}\n\n",
+        );
+        let obs_explicit = caller_top_p_cell
+            .finalize_once()
+            .expect("explicit caller top_p must not suppress header-absent verdict");
+        assert!(obs_explicit.degraded);
+        assert_eq!(obs_explicit.reason, "safety_buffering_absent");
+
+        // Actual degradation on `gpt-6.2-sol` (luna fallback returns top_p=0.98 + missing header)
+        // must still be flagged as degraded.
+        let degraded_cell = CodexDegradedCell::new(
+            "vm-sol-62",
+            "acc-sol-62",
+            "req-sol-62-deg",
+            "gpt-6.2-sol",
+            &missing_hdrs,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        degraded_cell.observe_frame(
+            b"data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-sol\",\"top_p\":0.98}}\n\n",
+        );
+        let obs_deg = degraded_cell
+            .finalize_once()
+            .expect("degraded gpt-6.2-sol with top_p=0.98 must still be detected");
+        assert!(obs_deg.degraded);
+        assert_eq!(obs_deg.reason, "safety_buffering_absent");
+
+        // Explicit `x-codex-safety-buffering-enabled: false` remains authoritative even with top_p=1.0.
+        let false_hdrs = hdrs(&[
+            ("x-codex-transport", "http-sse"),
+            ("x-codex-safety-buffering-enabled", "false"),
+        ]);
+        let explicit_false_cell = CodexDegradedCell::new(
+            "vm-sol-62",
+            "acc-sol-62",
+            "req-sol-62-false",
+            "gpt-6.2-sol",
+            &false_hdrs,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        explicit_false_cell.observe_frame(
+            b"data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-sol\",\"top_p\":1.0}}\n\n",
+        );
+        let obs_false = explicit_false_cell
+            .finalize_once()
+            .expect("explicit safety-buffering=false must still be detected");
+        assert!(obs_false.degraded);
+        assert_eq!(obs_false.reason, "safety_buffering_false");
     }
 }

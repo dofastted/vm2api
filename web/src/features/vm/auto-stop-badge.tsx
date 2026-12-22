@@ -1,4 +1,3 @@
-import { useRef } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { AutoStopSummary } from '@/types/panel-vm'
 import { Clock, PowerOff, X } from 'lucide-react'
@@ -13,10 +12,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
-import {
-  GEMINI_INVENTORY_KEY,
-  type BeginGeminiWrite,
-} from '@/features/import/gemini-operations'
+import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
 import { lifecycleEndReasonLabel } from '@/features/lifecycles/labels'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
@@ -87,7 +83,6 @@ export function autoStopTooltip(
 
 export function AutoStopBadge({
   vmId,
-  beginWrite,
   isGemini = false,
   autoStop,
   canCancel = false,
@@ -95,7 +90,6 @@ export function AutoStopBadge({
   className,
 }: {
   vmId: string
-  beginWrite?: BeginGeminiWrite
   isGemini?: boolean
   autoStop?: AutoStopSummary | null
   canCancel?: boolean
@@ -105,16 +99,13 @@ export function AutoStopBadge({
   const qc = useQueryClient()
   const now = useNow(30_000, autoStop?.state === 'pending')
   const verb = isGemini ? '自动停用' : '自动关机'
-  const submitting = useRef(false)
   const mutation = useMutation({
-    onMutate: () => beginWrite?.('取消自动停用'),
     mutationFn: () =>
       isGemini ? cancelGeminiAutoStop(vmId) : cancelVmAutoStop(vmId),
     onSuccess: async (data) => {
-      if (!beginWrite)
-        toast.success(
-          data.cancelled ? `已取消${verb}` : `${verb}计划已变更，已同步最新状态`
-        )
+      toast.success(
+        data.cancelled ? `已取消${verb}` : `${verb}计划已变更，已同步最新状态`
+      )
       await Promise.all([
         ...(isGemini
           ? [qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })]
@@ -128,20 +119,8 @@ export function AutoStopBadge({
         qc.invalidateQueries({ queryKey: ['panel', 'credential-lifecycles'] }),
       ])
     },
-    onError: (error: Error) => {
-      if (!beginWrite) toast.error(error.message)
-    },
-    onSettled: (data, error, _, finish) => {
-      submitting.current = false
-      // 取消成功会移除徽标，详情始终通过同一条全局通知反馈结果。
-      finish?.(error ? 'error' : data?.cancelled ? 'success' : 'changed', true)
-    },
+    onError: (error: Error) => toast.error(error.message),
   })
-  const cancel = () => {
-    if (submitting.current || mutation.isPending) return
-    submitting.current = true
-    mutation.mutate()
-  }
 
   if (!autoStop || autoStop.state === 'cancelled') return null
   if (autoStop.state !== 'pending' && autoStop.state !== 'completed') {
@@ -209,7 +188,7 @@ export function AutoStopBadge({
             disabled={mutation.isPending}
             onClick={(e) => {
               e.stopPropagation()
-              cancel()
+              if (!mutation.isPending) mutation.mutate()
             }}
             aria-label={`取消${verb}`}
             title={`取消${verb}`}
@@ -255,7 +234,9 @@ export function AutoStopBadge({
           size='sm'
           variant='outline'
           disabled={mutation.isPending}
-          onClick={cancel}
+          onClick={() => {
+            if (!mutation.isPending) mutation.mutate()
+          }}
           className='h-7 border-current/40 bg-background/80 px-2.5 text-xs text-current hover:bg-background'
         >
           {mutation.isPending ? '取消中…' : `取消${verb}`}

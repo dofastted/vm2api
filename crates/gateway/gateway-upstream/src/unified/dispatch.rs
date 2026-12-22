@@ -884,6 +884,16 @@ impl FailoverRunner {
                         &default_vm
                     }
                 };
+                // Checked on what is actually sent, so neither an inbound format nor restored
+                // history can carry a file this key does not own.
+                let codex_file_owner = self
+                    .codex_file_registry()
+                    .resolve_owner(
+                        &crate::codex_uds::outbound_file_ids(&envelope.body),
+                        ctx.api_key.id.as_str(),
+                        false,
+                    )
+                    .await?;
                 let direct_ws_cancel = crate::codex_ws::CancelToken::new();
                 let resp = self
                     .codex_client()
@@ -891,6 +901,7 @@ impl FailoverRunner {
                         vm,
                         &mut envelope,
                         codex_response_owner,
+                        codex_file_owner.as_ref(),
                         false,
                         fb_timeout,
                         idle_timeout,

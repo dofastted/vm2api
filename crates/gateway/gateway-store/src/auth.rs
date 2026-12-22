@@ -490,6 +490,51 @@ impl GatewayAuthStore {
 
 #[async_trait]
 impl AuthStore for GatewayAuthStore {
+    async fn claude_session_known(&self, digest: &str, days: i32) -> Result<bool, StoreError> {
+        let db = self
+            .db
+            .pool()
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        db.query_opt(
+            "SELECT 1 FROM claude_session_trust WHERE session_digest = $1 AND
+             ($2::int = 0 OR last_success_at > statement_timestamp() - make_interval(days => $2))",
+            &[&digest, &days],
+        )
+        .await
+        .map(|row| row.is_some())
+        .map_err(|e| StoreError::Database(e.to_string()))
+    }
+
+    async fn confirm_claude_session(&self, digest: &str, days: i32) -> Result<(), StoreError> {
+        let db = self
+            .db
+            .pool()
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        // Expiry is enforced on reads. Bound physical cleanup and never delete a
+        // concurrently refreshed row or the row being confirmed by this request.
+        db.execute(
+            "WITH expired AS (
+                DELETE FROM claude_session_trust WHERE session_digest IN (
+                    SELECT session_digest FROM claude_session_trust
+                    WHERE $2::int > 0 AND session_digest <> $1
+                      AND last_success_at <= statement_timestamp() - make_interval(days => $2)
+                    ORDER BY last_success_at LIMIT 16 FOR UPDATE SKIP LOCKED
+                )
+            )
+            INSERT INTO claude_session_trust (session_digest) VALUES ($1)
+            ON CONFLICT (session_digest) DO UPDATE SET last_success_at =
+                GREATEST(claude_session_trust.last_success_at, EXCLUDED.last_success_at)",
+            &[&digest, &days],
+        )
+        .await
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+        Ok(())
+    }
+
     async fn reserve_request_quota(
         &self,
         key_id: &str,
@@ -940,3 +985,51 @@ mod atomic_window_tests;
 #[cfg(test)]
 #[path = "auth/tests/request_quota.rs"]
 mod request_quota_tests;
+
+#[cfg(test)]
+#[tokio::test]
+async fn foreign_session_trust_survives_restart_refreshes_and_expires() {
+    use crate::{GatewayCacheConfig, db::test_pg::IsolatedPgSchema};
+    let Some(pg) = IsolatedPgSchema::open("sessiontrust", 4).await else {
+        return;
+    };
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute("CREATE TABLE scheduler_pools (id TEXT PRIMARY KEY)")
+        .await
+        .unwrap();
+    db.batch_execute(include_str!(
+        "../../../../migrations/060_claude_session_trust.sql"
+    ))
+    .await
+    .unwrap();
+    let open = || {
+        GatewayAuthStore::new(
+            pg.db(),
+            Arc::new(GatewayCache::new(GatewayCacheConfig::default())),
+            AuthStoreConfig::default(),
+        )
+    };
+    assert!(!open().claude_session_known("a", 0).await.unwrap());
+    open().confirm_claude_session("a", 30).await.unwrap();
+    assert!(open().claude_session_known("a", 30).await.unwrap());
+    db.execute(
+        "UPDATE claude_session_trust SET last_success_at = now() - interval '31 days'",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(!open().claude_session_known("a", 30).await.unwrap());
+    assert!(open().claude_session_known("a", 0).await.unwrap());
+    open().confirm_claude_session("a", 30).await.unwrap();
+    assert!(open().claude_session_known("a", 30).await.unwrap());
+    db.execute(
+        "UPDATE claude_session_trust SET last_success_at = now() - interval '31 days'",
+        &[],
+    )
+    .await
+    .unwrap();
+    open().confirm_claude_session("b", 30).await.unwrap();
+    assert!(!open().claude_session_known("a", 0).await.unwrap());
+    drop(db);
+    pg.cleanup().await;
+}

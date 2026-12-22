@@ -72,6 +72,23 @@ const FABLE_51_ID: &str = "claude-fable-5-1";
 const FABLE_51_LEGACY_ID: &str = "claude-fable-5.1";
 const OPUS_55_ID: &str = "claude-opus-5-5";
 const OPUS_55_LEGACY_ID: &str = "claude-opus-5.5";
+pub const CLAUDE_56_IDS: [(&str, &str); 2] = [
+    ("claude-opus-5-6", "claude-opus-5.6"),
+    ("claude-sonnet-5-6", "claude-sonnet-5.6"),
+];
+pub const DOTTED_IDS: [(&str, &str); 4] = [
+    (FABLE_51_ID, FABLE_51_LEGACY_ID),
+    (OPUS_55_ID, OPUS_55_LEGACY_ID),
+    CLAUDE_56_IDS[0],
+    CLAUDE_56_IDS[1],
+];
+
+pub fn canonical_worker_id(id: &str) -> &str {
+    DOTTED_IDS
+        .iter()
+        .find(|(_, dotted)| *dotted == id)
+        .map_or(id, |(canonical, _)| *canonical)
+}
 
 /// model-policy.mjs:1123 `filterPublicModelIds(workerIds)`.
 pub fn filter_public_model_ids(policy: &ModelPolicy, worker_ids: &[String]) -> Vec<String> {
@@ -84,11 +101,7 @@ pub fn filter_public_model_ids(policy: &ModelPolicy, worker_ids: &[String]) -> V
     if mode == "worker_only" {
         let mut ids: Vec<String> = Vec::new();
         for id in worker_ids.iter().filter(|s| !s.is_empty()) {
-            let id = match id.as_str() {
-                FABLE_51_LEGACY_ID => FABLE_51_ID.to_owned(),
-                OPUS_55_LEGACY_ID => OPUS_55_ID.to_owned(),
-                other => other.to_owned(),
-            };
+            let id = canonical_worker_id(id).to_owned();
             if !ids.contains(&id) {
                 ids.push(id);
             }

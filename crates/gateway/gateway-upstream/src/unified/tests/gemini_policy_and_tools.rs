@@ -5222,3 +5222,218 @@ pub(super) fn gemini_session_preset_store_freezes_existing_session_and_uses_late
     store.resolve_or_freeze(sk_e, None, Some("zero"));
     assert_eq!(store.freeze_acp(sk_e, None, "genv-1", full), full);
 }
+
+pub(super) async fn gemini_client_terms_rejections_stop_the_account_without_a_ban() {
+    use scheduler_core::{EngineOptions, ManualClock};
+    use scheduler_proto::{
+        BootstrapRequest, ConfigSnapshot, CredentialHealthMode, CredentialHealthPolicy,
+        NodeCapacityConfig, PoolConfig, PoolMemberConfig, Provider, Role, UnavailableReason,
+    };
+
+    let terms = r#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Terms of service are not supported by this client","details":[{"reason":"GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"}]}}"#;
+    // Every entry point reads the structured reason first; explicit ban codes still ban.
+    for body in [
+        terms,
+        r#"{"error":{"code":403,"details":[{"reason":"GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"}]}}"#,
+        r#"{"error":{"code":"gemini_client_unsupported","upstream_reason":"GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT","message":"Terms of service are not supported by this client"}}"#,
+    ] {
+        let class = classify_gemini_upstream_response(
+            StatusCode::FORBIDDEN,
+            &HeaderMap::new(),
+            Some(body),
+            0,
+        );
+        assert_eq!(class.error_class, ErrorClass::AuthError, "{body}");
+        assert_eq!(class.reason, "gemini_client_unsupported");
+        assert!(!class.wording_only_ban);
+        assert_eq!(
+            class.upstream_reason.as_deref(),
+            Some("GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT")
+        );
+    }
+    let banned = classify_gemini_upstream_response(
+        StatusCode::FORBIDDEN,
+        &HeaderMap::new(),
+        Some(
+            r#"{"error":{"code":403,"message":"Terms of service","details":[{"reason":"GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"},{"reason":"TOS_VIOLATION"}]}}"#,
+        ),
+        0,
+    );
+    assert_eq!(banned.error_class, ErrorClass::PermanentBan);
+    let canonical = |message: &str| CanonicalStreamError {
+        code: "PERMISSION_DENIED".into(),
+        message: message.to_owned(),
+        status: 403,
+        retryable: false,
+        is_context_length_exceeded: false,
+    };
+    let sse = PendingAttemptFailure::from_gemini_canonical(canonical("denied"), None, Some(terms));
+    let sse_text = PendingAttemptFailure::from_gemini_canonical(
+        canonical(
+            "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT: Terms of service are not supported by this client",
+        ),
+        None,
+        None,
+    );
+    for pending in [&sse, &sse_text] {
+        assert_eq!(pending.error_class, ErrorClass::AuthError);
+        assert_eq!(
+            pending.auth_dead_reason.as_deref(),
+            Some("client_unsupported")
+        );
+        assert!(!pending.wording_only_ban);
+    }
+
+    let node = |id: &str| scheduler_proto::BackendNodeConfig {
+        node_key: NodeKey::from(format!("gemini_env:{id}")),
+        node_type: NodeType::GeminiEnv,
+        node_id: CompactString::from(id),
+        provider: Provider::Google,
+        protocol: None,
+        owner_id: None,
+        plan_tier: None,
+        weight_tier_mode: Default::default(),
+        weight_tier: if id == "g-terms" { 10 } else { 5 },
+        auto_weight_tier: None,
+        sub_weight: 10,
+        supported_models: vec![],
+        capacity: NodeCapacityConfig {
+            max_concurrency: 4,
+            max_sessions: 4,
+            ..Default::default()
+        },
+        enabled: true,
+        temp_unschedulable_until_ms: None,
+        temp_unschedulable_reason: None,
+        quota_override: None,
+        model_allowlist: vec![],
+        active_hours_window: None,
+        account_session_key: None,
+        has_spendable_credits: None,
+        codex_credits_expires_at_ms: None,
+        codex_credits_balance: None,
+    };
+    let nodes = vec![node("g-terms"), node("g-other")];
+    let clock = Arc::new(ManualClock::new(10_000));
+    let engine = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+    ));
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("pool_g"),
+                members: nodes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| PoolMemberConfig {
+                        node_key: n.node_key.clone(),
+                        node_type: n.node_type,
+                        node_id: n.node_id.clone(),
+                        enabled: true,
+                        member_role: Default::default(),
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: i as i32,
+                    })
+                    .collect(),
+                ..Default::default()
+            }],
+            nodes: nodes.clone(),
+            credential_health: CredentialHealthPolicy {
+                gemini: CredentialHealthMode::Enforce,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        initial_telemetry: nodes
+            .iter()
+            .map(|n| NodeTelemetryUpdate {
+                node_key: n.node_key.clone(),
+                schedulable: Some(true),
+                proxy_ready: Some(true),
+                crag_license_ok: Some(true),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    });
+    engine.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
+    let acquire = |id: &str| {
+        let req: scheduler_proto::AcquireRequest = serde_json::from_value(json!({
+            "request_id": id,
+            "attempt_no": 1,
+            "controller_epoch": "ep1",
+            "min_config_version": 1,
+            "origin_pool_id": "pool_g",
+            "api_key_scope": {
+                "api_key_id": "ak_g",
+                "pool_binding_mode": "legacy_scope",
+                "allowed_pool_ids": ["pool_g"]
+            },
+            "model": "gemini-3-pro",
+            "model_family": "gemini",
+            "protocol": "gemini",
+            "session_id": format!("sess-{id}"),
+            "no_queue": true,
+        }))
+        .unwrap();
+        let engine = Arc::clone(&engine);
+        async move { engine.acquire(req).await.unwrap() }
+    };
+    let terms_key = NodeKey::from("gemini_env:g-terms");
+    let first = acquire("r1").await;
+    let second = acquire("r2").await;
+    assert_eq!(first.selected_node.node_key, terms_key);
+    assert_eq!(second.selected_node.node_key, terms_key);
+
+    let reject = |lease: scheduler_proto::AcquireResponse, pending: &PendingAttemptFailure| {
+        // Passive telemetry runs before the release report, as on the live path.
+        apply_upstream_response_telemetry(
+            &engine,
+            terms_key.clone(),
+            StatusCode::FORBIDDEN,
+            &HeaderMap::new(),
+            Some(terms),
+        );
+        LeaseGuard::new(Arc::clone(&engine), lease.lease_id).release_failure(
+            ReleaseOutcome::Error,
+            pending.to_failure_report(None),
+            None,
+        );
+    };
+    let check = || {
+        let view = engine
+            .live_snapshot()
+            .nodes
+            .into_iter()
+            .find(|n| n.node_key == terms_key)
+            .unwrap();
+        assert!(!view.permanent_unschedulable, "{view:?}");
+        assert_ne!(view.node_cooldown_reason.as_deref(), Some("ban_suspected"));
+        assert!(
+            !view
+                .unavailable_reasons
+                .contains(&UnavailableReason::BanSuspected)
+        );
+        assert!(!view.schedulable);
+        assert_eq!(
+            view.unschedulable_reason.as_deref(),
+            Some("client_unsupported")
+        );
+    };
+    reject(first, &sse);
+    check();
+    // A repeat past the 5-minute quarantine window, still inside the 30-minute confirm window.
+    clock.advance_ms(6 * 60_000);
+    reject(second, &sse_text);
+    check();
+    // The next request goes to the other account.
+    let next = acquire("r3").await;
+    assert_eq!(next.selected_node.node_key.as_str(), "gemini_env:g-other");
+}

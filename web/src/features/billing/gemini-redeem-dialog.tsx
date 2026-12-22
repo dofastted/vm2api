@@ -1,69 +1,61 @@
 import { lazy, Suspense, useRef, useState, type RefObject } from 'react'
 import { Button } from '@/components/ui/button'
 
-const loadPanel = () => import('@/features/vm/gemini-redeem-panel')
-// 静态渲染同步输出表单。浏览器仅在点击兑换入口时加载表单和焦点管理。
+const loadPanel = () => import('./gemini-redeem-panel')
+// 点开兑换入口才下载表单；静态渲染没有「点开」，直接同步输出。
 const Panel = import.meta.env.SSR
   ? (await loadPanel()).default
   : lazy(loadPanel)
 
-export function GeminiRedeemDialog(props: {
+export function GeminiRedeemDialog({
+  mode = 'legacy_release',
+  triggerVisible = true,
+  triggerLabel,
+  returnFocusTo,
+  onRedeemed,
+}: {
   mode?: 'legacy_release' | 'crag_subscription'
   triggerVisible?: boolean
   triggerLabel?: string
   returnFocusTo?: RefObject<HTMLElement | null>
-  confirmDiscard?: boolean
-  syncPending?: boolean
-  hostId?: string | null
-  onDirtyChange?: (dirty: boolean) => void
   onRedeemed: () => void
 }) {
-  const {
-    mode,
-    triggerVisible = true,
-    syncPending,
-    triggerLabel,
-    returnFocusTo,
-  } = props
   const [open, setOpen] = useState(false)
+  // 打开过就留在树上，关闭动画和焦点归还照常。
+  const [opened, setOpened] = useState(false)
   const trigger = useRef<HTMLButtonElement>(null)
-  const title =
-    mode === 'crag_subscription' ? '兑换 CRAGGemini 订阅' : '兑换 CRAGGemini'
   return (
     <>
-      {triggerVisible && !syncPending ? (
+      {triggerVisible ? (
         <Button
           ref={trigger}
           type='button'
           size='sm'
           variant='outline'
-          onClick={() => setOpen(true)}
-          onKeyDown={(event) => {
-            if (open && event.key === 'Escape') {
-              event.preventDefault()
-              setOpen(false)
-            }
+          aria-haspopup='dialog'
+          aria-expanded={open}
+          onClick={() => {
+            setOpened(true)
+            setOpen(true)
           }}
         >
-          {triggerLabel ?? title}
+          {triggerLabel ??
+            (mode === 'crag_subscription'
+              ? '兑换 CRAGGemini 订阅'
+              : '兑换 CRAGGemini')}
         </Button>
       ) : null}
-      {open || import.meta.env.SSR ? (
-        <Suspense
-          fallback={
-            <Button
-              variant='outline'
-              onClick={() => {
-                setOpen(false)
-                const target = trigger.current ?? returnFocusTo?.current
-                target?.focus()
-              }}
-            >
-              取消加载
-            </Button>
-          }
-        >
-          <Panel {...props} open={open} setOpen={setOpen} trigger={trigger} />
+      {opened || import.meta.env.SSR ? (
+        <Suspense fallback={null}>
+          <Panel
+            mode={mode}
+            open={open}
+            setOpen={setOpen}
+            returnFocusRef={
+              triggerVisible ? trigger : (returnFocusTo ?? trigger)
+            }
+            onRedeemed={onRedeemed}
+          />
         </Suspense>
       ) : null}
     </>

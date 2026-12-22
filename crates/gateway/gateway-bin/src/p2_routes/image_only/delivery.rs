@@ -49,9 +49,11 @@ fn failure(kind: &str) -> bool {
 }
 
 fn log_label(value: &Value) -> String {
+    clean_label(value.as_str().unwrap_or_default())
+}
+
+fn clean_label(value: &str) -> String {
     let label: String = value
-        .as_str()
-        .unwrap_or_default()
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
         .take(64)
@@ -60,6 +62,26 @@ fn log_label(value: &Value) -> String {
         return "-".to_owned();
     }
     label
+}
+
+fn log_content_type(headers: &HeaderMap) -> &str {
+    // Parameters can contain arbitrary strings (e.g. multipart boundaries).
+    let mime = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(str::trim)
+        .unwrap_or_default();
+    let valid = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".+-_".contains(&b))
+    };
+    match mime.split_once('/') {
+        Some((kind, subtype)) if mime.len() <= 64 && valid(kind) && valid(subtype) => mime,
+        _ => "-",
+    }
 }
 
 // Carry only bounded labels across the async read boundary, never the rejected payload.
@@ -86,7 +108,13 @@ impl Rejection {
         }
     }
 
-    pub(super) fn warn(&self, bill: &Settlement, format: &'static str) {
+    pub(super) fn warn(
+        &self,
+        bill: &Settlement,
+        format: &'static str,
+        reader: Option<&EventReader>,
+    ) {
+        let eof = reader.filter(|_| self.reason == "eof_without_image");
         tracing::warn!(
             request_id = bill.row.request_id.as_str(),
             model = bill.quote.model,
@@ -94,6 +122,10 @@ impl Rejection {
             upstream_model = self.upstream_model.as_str(),
             error_code = self.error_code.as_str(),
             error_type = self.error_type.as_str(),
+            upstream_content_type = eof.map(|e| e.content_type.as_str()),
+            frame_count = eof.map(|r| r.events.frame_count),
+            data_frame_count = eof.map(|r| r.events.data_frame_count),
+            event_names = eof.map(|r| r.events.event_names.join(",")),
             "rejected upstream image {format}"
         );
     }
@@ -199,9 +231,11 @@ fn output_slot(row: &Value, fallback: Option<usize>, n: u32) -> Option<String> {
 }
 
 pub(super) fn validate_json(payload: &mut Value, model: &str, n: u32) -> Result<(), Rejection> {
-    // Codex reports a shared backend label for these two models in the JSON envelope.
+    // Codex reports a shared backend label in the JSON envelope.
     // It is not an input alias or a product identity. Billing uses the requested model.
-    let allow_codex_label = matches!(model, "gpt-image-2" | "gpt-image-2.6-flare");
+    let allow_codex_label = gateway_ir::IMAGE_MODELS
+        .iter()
+        .any(|spec| spec.id == model && spec.adapter == gateway_ir::ImageAdapter::CodexImages);
     let reject = |reason| Rejection::new(reason, payload);
     check_envelope(payload, model, allow_codex_label).map_err(reject)?;
     let mut slots = BTreeMap::new();
@@ -246,10 +280,23 @@ struct ImageEvents {
     boundaries: Vec<usize>,
     done: bool,
     usage: Option<Value>,
+    frame_count: usize,
+    data_frame_count: usize,
+    event_names: Vec<String>,
 }
 
 impl ImageEvents {
+    fn record_event(&mut self, name: &str) {
+        if self.event_names.len() < 8 && !name.is_empty() {
+            let label = clean_label(name);
+            if !self.event_names.contains(&label) {
+                self.event_names.push(label);
+            }
+        }
+    }
+
     fn push(&mut self, frame: &[u8], model: &str, n: u32) -> Result<(), Rejection> {
+        self.frame_count += 1;
         let text = std::str::from_utf8(frame).map_err(|_| "invalid_utf8")?;
         let event = parse_sse_frame_event(frame);
         if text.lines().any(|line| {
@@ -264,9 +311,14 @@ impl ImageEvents {
             ));
         }
         let Some((name, data)) = event else {
+            if let Some(name) = text.lines().find_map(|line| line.strip_prefix("event:")) {
+                self.record_event(name.trim());
+            }
             return Ok(());
         };
+        self.data_frame_count += 1;
         if data.trim() == "[DONE]" {
+            self.record_event(name.as_deref().unwrap_or("[DONE]"));
             self.done = true;
             return Ok(());
         }
@@ -284,6 +336,7 @@ impl ImageEvents {
         if name.as_deref().is_some_and(|s| s != "message" && s != kind) {
             return Err(reject("event_name_mismatch"));
         }
+        self.record_event(kind);
         if let Some(usage) = v.get("usage") {
             self.usage = Some(usage.clone());
         }
@@ -326,7 +379,8 @@ impl ImageEvents {
     }
 }
 
-struct EventReader {
+pub(super) struct EventReader {
+    content_type: String,
     decoder: Utf8SseFrameDecoder,
     events: ImageEvents,
     remaining: usize,
@@ -334,9 +388,10 @@ struct EventReader {
 }
 
 impl EventReader {
-    fn new(body: CodexBodyStream) -> Self {
+    pub(super) fn new(body: CodexBodyStream, headers: &HeaderMap) -> Self {
         Self {
             decoder: Utf8SseFrameDecoder::new(MAX_ACTION_RESPONSE_BYTES),
+            content_type: log_content_type(headers).to_owned(),
             events: ImageEvents::default(),
             remaining: MAX_ACTION_RESPONSE_BYTES,
             body,
@@ -345,7 +400,7 @@ impl EventReader {
 
     async fn advance(&mut self, bill: &mut Settlement) -> Result<bool, Response> {
         self.read_batch(bill).await.map_err(|rejection| {
-            rejection.warn(bill, "SSE");
+            rejection.warn(bill, "SSE", Some(self));
             broken()
         })
     }
@@ -385,10 +440,9 @@ impl EventReader {
 }
 
 pub(super) async fn read_sse(
-    body: CodexBodyStream,
+    mut reader: EventReader,
     bill: &mut Settlement,
 ) -> Result<(Vec<u8>, Vec<usize>), Response> {
-    let mut reader = EventReader::new(body);
     while !reader.advance(bill).await? {}
     Ok((reader.events.output, reader.events.boundaries))
 }
@@ -396,13 +450,12 @@ pub(super) async fn read_sse(
 /// At most one unacknowledged batch. An upstream failure invalidates even previously
 /// written products, while a downstream cancellation retains the confirmed subset.
 pub(super) async fn stream_fixed(
-    body: CodexBodyStream,
+    mut reader: EventReader,
     mut bill: Settlement,
     connection: GatewayConnection,
     deadline: Instant,
     lease: LeaseGuard,
 ) -> Result<Response, Response> {
-    let mut reader = EventReader::new(body);
     let mut eof = false;
     while !eof && reader.events.output.is_empty() {
         eof = reader.advance(&mut bill).await?;
@@ -441,7 +494,7 @@ pub(super) async fn stream_fixed(
         })
         .await
         .unwrap_or_else(|_| {
-            Rejection::from("stream_timeout").warn(&bill, "SSE");
+            Rejection::from("stream_timeout").warn(&bill, "SSE", None);
             "failed"
         });
         bill.outcome = result;
@@ -487,6 +540,38 @@ mod tests {
     }
 
     #[test]
+    fn image_eof_diagnostics_count_frames_and_bound_event_names() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream; charset=utf-8"),
+        );
+        assert_eq!(log_content_type(&headers), "text/event-stream");
+        let mut events = ImageEvents::default();
+        let model = "gpt-image-2";
+        for frame in [
+            ": keep-alive\n\n",
+            "event: stage /1\n\n",
+            "data: {\"type\":\"image_generation.partial_image\"}\n\n",
+            "data: {\"type\":\"image_generation.partial_image\"}\n\n",
+            "data: [DONE]\n\n",
+        ] {
+            events.push(frame.as_bytes(), model, 1).unwrap();
+        }
+        assert_eq!(events.frame_count, 5);
+        assert_eq!(events.data_frame_count, 3);
+        assert_eq!(
+            events.event_names,
+            ["stage1", "image_generation.partial_image", "DONE"]
+        );
+        for i in 0..10 {
+            events.record_event(&format!("{i}{}", "a".repeat(80)));
+        }
+        assert_eq!(events.event_names.len(), 8);
+        assert_eq!(events.event_names[7], format!("4{}", "a".repeat(63)));
+    }
+
+    #[test]
     fn image_sse_rejections_keep_the_reason_and_only_sanitized_labels() {
         let model = "gpt-image-2";
         let mut events = ImageEvents::default();
@@ -526,18 +611,32 @@ mod tests {
         let row = json!({"url":"https://files.oaiusercontent.com/test.png"});
         let mut payload = json!({"model": label, "data": [row]});
         assert!(gateway_ir::resolve_image_model(label).is_none());
-        for other in ["gemini-3.1-flash-image", "gpt-image-2.6-sunburst"] {
+        for codex in [
+            "gpt-image-2",
+            "gpt-image-2.6-flare",
+            "gpt-image-2.6-sunburst",
+            "gpt-image-2.5-flare",
+            "gpt-image-2.5-sunburst",
+        ] {
+            validate_json(&mut payload, codex, 1).unwrap();
+            for top_level in [codex, label] {
+                let mut with_row = json!({"model": top_level, "data": [row]});
+                with_row["data"][0]["model"] = json!(label);
+                let rejection = validate_json(&mut with_row, codex, 1).unwrap_err();
+                assert_eq!(rejection.reason, "model_mismatch");
+                assert_eq!(rejection.upstream_model, label);
+            }
+        }
+        for other in ["gemini-3.1-flash-image", "gemini-nano-banana-3"] {
             let rejection = validate_json(&mut payload, other, 1).unwrap_err();
             assert_eq!(rejection.reason, "model_mismatch");
             assert_eq!(rejection.upstream_model, label);
         }
-        for top_level in [model, label] {
-            let mut with_row = json!({"model": top_level, "data": [row]});
-            with_row["data"][0]["model"] = json!(label);
-            let rejection = validate_json(&mut with_row, model, 1).unwrap_err();
-            assert_eq!(rejection.reason, "model_mismatch");
-            assert_eq!(rejection.upstream_model, label);
-        }
+        let mut prefixed = json!({"model":"gpt-image-2-codex-extra", "data":[row]});
+        assert_eq!(
+            validate_json(&mut prefixed, model, 1).unwrap_err().reason,
+            "model_mismatch"
+        );
         payload["data"] = json!([row, row]);
         assert_eq!(
             validate_json(&mut payload, model, 1).unwrap_err().reason,

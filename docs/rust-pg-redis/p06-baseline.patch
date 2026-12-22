@@ -1,0 +1,23 @@
+--- a/crates/gateway/gateway-bin/src/execution.rs
++++ b/crates/gateway/gateway-bin/src/execution.rs
+@@ -50,0 +51 @@
++    queued: Option<std::time::Instant>,
+@@ -61 +62,2 @@
+-        if let Some((tx, msg)) = self.pending.take() {
++        if let Some((tx, mut msg)) = self.pending.take() {
++            msg.queued = Some(std::time::Instant::now());
+@@ -109,0 +112 @@
++                        queued: None,
+@@ -227,0 +231 @@
++            let started = std::time::Instant::now();
+@@ -254,0 +259,3 @@
++            tracing::debug!(target: "gateway_execution::release",
++                batch = 1_u64, release_us = started.elapsed().as_micros() as u64,
++                lag_us = msg.queued.map_or(0, |t| started.saturating_duration_since(t).as_micros() as u64));
+--- a/crates/scheduler/scheduler-core/src/engine/acquire.rs
++++ b/crates/scheduler/scheduler-core/src/engine/acquire.rs
+@@ -1193 +1193,3 @@
+-            waited += began.elapsed();
++            let elapsed = began.elapsed();
++            waited += elapsed;
++            tracing::debug!(target: "gateway_execution::wake", wait_us = elapsed.as_micros() as u64);

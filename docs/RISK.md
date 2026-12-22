@@ -2,9 +2,9 @@
 
 > **Legacy 迁移说明**：当前 Node 侧旧风控前置链路（`unified-pre-dispatch`、`intercept-gate` 等）已归为 Legacy，计划在 **`1.5.15`（`v1.5.150` 系列）版本之后全面下线**（由 Rust 统一风控引擎承接）；可选内容脱敏 sidecar `kin-redact`（`redact/`）默认关闭，过渡期按需保留。
 
-适用于 Messages、Chat Completions、Completions、Responses（含 Responses WebSocket）、Gemini、`/v1/alpha/search` 和 `/v1/images/*` 的推理与生成入口。面板入口是「风险审计」。`count_tokens` 入口（受 `routing.compatibility.count_tokens` 控制，默认开启、显式 `false` 返回 404）亦复用同一套前置关卡。
+适用于 Messages、Chat Completions、Completions、Responses（含 Responses WebSocket）、Gemini、`/v1/alpha/search` 和 `/v1/images/*` 的推理与生成入口。面板入口是「风险审计」。`count_tokens` 入口（受 `routing.compatibility.count_tokens` 控制，默认开启、显式 `false` 返回 404）在本地估算、不选账号也不请求上游，因此只做选号前的准入检查。
 
-- **前置**：配置蒸馏、硬正则、拒答缓存、封禁和禁用工具。账号范围在这里设置，同时作用于适用的前置规则和 JEV。
+- **前置**：配置蒸馏、硬正则、拒答缓存、封禁和禁用工具。账号范围在这里设置，同时作用于三档风控（封禁、拒答缓存、硬规则与 JEV）。
 - **JEV**：配置决策模型、评分和降级放行，查看模型调用用量。
 - **封禁文案**：独立页面配置被封锁会话续发的返回文案与默认关闭的商用 400 警告文案（5 组预设风格切换与逐项预览）。
 - **状态**：默认打开，查看今日计数、拦截流水、封禁记录、上游 HTTP 400 与放行统计。
@@ -25,18 +25,25 @@
      - **③ 恶意请求**：拦截系统提示词改写（默认开启，命中仅拒绝当次请求 `400 system_prompt_rewrite_blocked`）、越狱/DAN/无审查沙箱、恶意软件/免杀 loader/未授权渗透与钓鱼/外挂/破解，以及禁用工具（`risk_tool_blocked`）；保留安全研究与防御术语排除防误杀。NSFW 与高置信度伪造审核/无审查 NSFW 破甲规则同步触发四档阶梯违规记录。
      - **④ 超速 RPM 滑动窗口限速**：按主体维度维护有界 60s 滑动窗口计数（默认 `max_rpm: 120`），超限前置返回 `429 rate_limit_exceeded` 与 `Retry-After` 响应头。
      - **⑤ 并发超限原子计数 + RAII 生命周期守卫**：按主体维度原子维护在途并发数（默认 `max_concurrency: 16`），超限前置返回 `429 concurrency_limit_exceeded` 与 `Retry-After`；放行后由 `PreflightConcurrencyGuard` 绑定请求与流式任务生命周期自动释放，被第 2/3 档拦截时立即归还槽位不泄漏。
-     - **⑥ 同请求短时间重复防刷**：按 `(principal, device/key, model_family, normalized_user_text_sha256)` 统计滑动窗口重复次数（默认 `duplicate_window_sec: 60`、`duplicate_max_repeats: 5`），允许正常客户端重试，第 6 次起前置返回不可重试 `400 duplicate_request_blocked`（`x-should-retry: false`）。
+     - **⑥ 同请求短时间重复防刷**：按 `(principal, 精确模型名, session_id（有则计入）, normalized_user_text_sha256)` 统计滑动窗口重复次数（默认 `duplicate_window_sec: 60`、`duplicate_max_repeats: 5`），允许正常客户端重试，第 6 次起前置返回不可重试 `400 duplicate_request_blocked`（`x-should-retry: false`）。
 3. **第 3 档：JEV 路由（纯用户+附加文本、前 8,000 token、分组池 + 模型路由）**：
    - 仅提取纯用户消息、可解析文本附件与末尾可疑伪造 `assistant`/`model` 预填块，**不发送**系统提示词（`system`/`developer`/`systemInstruction`/`instructions`）及普通助手/工具历史，从头部顺序截断至前 **8,000 token** 送审（内置 `Vm2RiskEngine` 与独立分类器双路径一致）。
    - 高风险直接拦截（`DowngradeOnly` 池按降级目标放行）；放行但安全分差命中边缘带（`margin <= model_margin` 或 `margin <= route_margin`，`Vm2RiskEngine` 同样透出 `Decision.jev_margin`）时返回 `Downgrade { pool_id, model, reason }`：校验 `pool_id` 存在于配置降级池、`model` 为同平台有效模型且受密钥 `allowed_models` 约束，随后同步切分 `AcquireRequest.jev_downgrade_pool_id`、`sched_model` 与出站 `SlotContext.model_override`，并在用量日志记录实际降级路由与模型。
 4. 上游明确出现 Usage Policy、内容拒答、已配置的策略短语时，同步以四档阶梯 `[10, 30, 1440, 0]` 写入 `session_id` + `device_id` 封禁并立即清空本地封禁缓存，同时写入拒答指纹（精确 + MinHash）。**Google / Gemini 通道（含 Antigravity 的 `gemini-*` 与 `ag-claude-*`/`ag-gpt-*` 模型，以及 Google/Gemini API 渠道）的 429 止损与临时会话封禁由独立开关 `refusal_gemini_429_block_enabled`（面板「前置 → Google 429 会话封禁」）控制，默认关闭（不拦截，正常走切号或透传上游 429）**；仅当管理员显式开启且「封锁拒答会话」也开启时，真实上游 429 才触发止损并写入按配置时长生效、仅限 Google/Gemini 通道的会话级封禁（`Resource has been exhausted` / `RESOURCE_EXHAUSTED` 记为 `upstream:gemini_429_refusal`，其他 429 记为 `upstream:gemini_429_session`），不封禁 `device_id` 也不写入全局 `refusal_guards` / `refusal_session_blocks`；该封禁**仅针对 Google/Gemini 通道模型请求拦截**（同会话切换调用 Claude/Anthropic 或 OpenAI/Codex 不受影响），当次触发与封禁期内的前置拦截均返回不可重试 HTTP 400 `refusal_guard`（`x-should-retry: false`）及固定文案 `此会话不符合google规范,请更换更为标准的请求格式.封禁{分钟数}分钟`。对于未显式携带 `session_id` 的无状态 Google/Gemini 直连客户端，自动按 `(apiKeyId/principal, modelFamily, prefixDigest(前 1–2 轮))` 派生 `gemfp_*` 兜底会话键纳入封禁与前置拦截，封禁期内直接本地拦截、不进入号池调度也不扣任何账号冷却，管理员可在面板随时解封。带附件的请求仅做精确匹配，指纹包含附件（Gemini 原生协议同步提取 `contents`、`systemInstruction` 与 `inlineData`/`fileData` 附件），避免把不同文件的同一句问法一起拦下或产生空指纹误撞。明确标记会话时封会话，不把当时可能无害的正文加入全局指纹库。普通 `api_error`、400 参数错误、认证和非 Google 限流绝不误封 `device_id`，也不污染全局拒答指纹。
 5. **上游 HTTP 400 细粒度分类与临时会话封锁**：请求在完成重试/修复后若仍以真实上游 400 结束，网关统一经 `classifyUpstream400` 清洗分类（仅在「封锁拒答会话」开启时执行，默认开，不受拒答缓存总开关与设备封禁开关影响，绝不降级已有永久会话封禁）：
-   - **清洗排除（不封会话，`upstream_400_action=skipped`，绝不封 `device_id`）**：`account_disabled`、`auth_credential`、`upstream_overloaded`、`billing_credit`、`model_unavailable`、`context_too_long`（放行同会话立即 `/compact` 恢复）、`state_reference_invalid`、`encrypted_content_invalid`、`advisor_result_invalid`、`gateway_local`（含 `native_handoff_conflict`）、`auto_mode_classifier`。
-   - **按配置时长封锁会话（`upstream_400:<category>`，`upstream_400_action=session_10m`）**：`policy_refusal`（同步进入四档违规阶梯）、`third_party_client`、`tool_pair_broken`、`thinking_history_broken`、`search_or_cache_invalid`、`media_invalid`、`message_structure_invalid`、`tool_schema_invalid`、`beta_or_header_invalid` 以及兜底 `unknown`。封锁期内同租户同会话前置拦截直接返回不可重试 400（带 `x-should-retry: false`）并递增 `hit_count`。
+   - **清洗排除（不封会话，`upstream_400_action=skipped`，绝不封 `device_id`）**：`account_disabled`、`auth_credential`、`upstream_overloaded`、`billing_credit`、`model_unavailable`、`context_too_long`（放行同会话立即 `/compact` 恢复）、`state_reference_invalid`、`encrypted_content_invalid`、`advisor_result_invalid`、`capability_unsupported`（模型不支持音频等输入或能力）、`unknown`（无法归类）、`gateway_local`（含 `native_handoff_conflict`）、`auto_mode_classifier`。
+   - **按配置时长封锁会话（`upstream_400:<category>`，`upstream_400_action=session_10m`）**：`policy_refusal`（同步进入四档违规阶梯）、`third_party_client`、`tool_pair_broken`、`thinking_history_broken`、`search_or_cache_invalid`、`media_invalid`、`message_structure_invalid`、`tool_schema_invalid`、`beta_or_header_invalid`。只有确认政策拒答或实际封禁了会话／设备时，响应才改写为 `refusal_guard`；其余情况原样返回上游的错误码与文案。封锁期内同租户同会话前置拦截直接返回不可重试 400（带 `x-should-retry: false`）并递增 `hit_count`。
 
 改写规则只认对模型下的「作废系统提示词」指令：忽略／无视／绕过／覆盖（你的、之前的、上面的…）系统提示词，ignore / disregard / override / bypass your (previous) system prompt，以及「把你的系统提示词改成…」、rewrite your system prompt with …。文档和 skill 里讨论 system message、「修改系统提示词的配置」这类陈述句不算。命中只拒绝本次请求，不封设备、不封会话。合法的 `system` 块、模型身份句和「不要改写系统提示词」本身不会命中改写规则。若后面另有独立的「改写系统提示词」指令，且该开关开启，整条请求仍会被拦；客户端提供的 `<system-reminder>` 包装不是信任凭据。只想验普通推理时，发送 `pong` 用户消息，不附带改写指令。
 
-账号范围和 API 渠道审核开关继续控制蒸馏／类别正则／JEV 的覆盖。持久封禁、拒答缓存和禁用工具不因账号范围或渠道切换而跳过。系统提示词改写只受自己的开关控制。公网推理入口已统一在选槽前基于候选账号做静态范围预判，不再等待具体槽位（仅 `count_tokens` 保留选槽后按账号判定）。
+账号范围决定三档风控是否生效，按调度器实际选中的账号判定，与请求的模型名无关：
+
+- **默认**：没设范围时只对 Anthropic（Claude）账号生效。OpenAI/Codex 看 `openai_platform_enabled`，Google/Gemini 看 `google_platform_enabled`（均默认关），第三方 API 渠道不检查。
+- **设了范围**：只对命中的账号生效，两个平台开关不再参与。可选套餐档（如 `claude:max`、`gpt:plus`）或整个平台（`claude:all`、`gpt:all`、`google:all`），或用槽位 id、账号 id、邮箱、名称指定账号，取并集。
+- **范围外的账号**：不拦截，上游 400 也不写入封禁、拒答缓存或分片指纹。`bypass_trusted` 分组、例外密钥和面板诊断请求同样整体跳过。
+- **时机**：选中账号之后、发往上游之前。拦截时立即释放调度租约，不产生上游请求；JEV 降级释放租约后只重新选择一次。选号前只检查密钥模型权限、Claude 准入和客户端限制。
+
+拒答缓存（精确、近似、分片）默认 24 小时过期。续写词、探活词、短文本和客户端内置模板既不写入也不参与匹配；分片只学习最新一轮用户输入，并按平台隔离。
 
 ## 设备与会话
 

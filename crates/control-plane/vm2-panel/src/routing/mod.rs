@@ -1705,6 +1705,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn foreign_session_policy_roundtrips_and_rejects_invalid_values() {
+        let dir = std::env::temp_dir().join(format!("vm2-foreign-session-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("routing.json");
+        let rt = RoutingRuntime::new(path.clone(), json!({}), Arc::new(NoRoutingHooks));
+        for mode in ["observe", "enforce", "off"] {
+            rt.put(
+                json!({"pool":{"reject_foreign_session":mode,"foreign_session_retention_days":30}}),
+            )
+            .await
+            .unwrap();
+            rt.put(json!({"pool":{"queue_max": 20}})).await.unwrap();
+            let view = rt.view().await;
+            assert_eq!(view["data"]["pool"]["reject_foreign_session"], mode);
+            assert_eq!(view["data"]["pool"]["foreign_session_retention_days"], 30);
+        }
+        for pool in [
+            json!({"reject_foreign_session": "typo"}),
+            json!({"foreign_session_retention_days":1}),
+        ] {
+            assert_eq!(rt.put(json!({"pool":pool})).await.unwrap_err().status, 400);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn global_pool_and_gemini_strategy_validation_override_and_reset_to_null() {
         let dir = std::env::temp_dir().join(format!("vm2-pool-strat-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

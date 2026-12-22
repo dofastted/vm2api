@@ -1278,6 +1278,14 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
     }
     #[async_trait::async_trait]
     impl AuthStore for StubAuth {
+        async fn read_setting_json(&self, key: &str) -> Result<Option<Value>, StoreError> {
+            Ok((key == "model_policy").then(|| {
+                json!({"models": {
+                    "claude-opus-5.6": {"display_name": "Manual"},
+                    "claude-opus-5-6": {"params": {"max_tokens_cap": 7777}}
+                }})
+            }))
+        }
         async fn authenticate_api_key(
             &self,
             raw_key: &str,
@@ -1437,6 +1445,16 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
 
     let mut keys = std::collections::HashMap::new();
     keys.insert(
+        "k_claude".to_owned(),
+        ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_claude"),
+            status: CompactString::const_new("active"),
+            allowed_vms: vec![CompactString::const_new("vm-claude-1")],
+            tier_policy: Some(json!({ "category": "oauth", "group_type": "anthropic" })),
+            ..Default::default()
+        },
+    );
+    keys.insert(
         "k_oai".to_owned(),
         ApiKeyAuthRecord {
             id: CompactString::const_new("ak_oai"),
@@ -1543,6 +1561,22 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
             (status, val)
         }
     };
+
+    let (st, v) = call("k_claude", ModelsEndpointRoute::ListOpenAi { v1: true }).await;
+    assert_eq!(st, StatusCode::OK);
+    for id in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+        let data = v["data"].as_array().unwrap();
+        assert_eq!(data.iter().filter(|row| row["id"] == id).count(), 1, "{id}");
+        let row = data.iter().find(|row| row["id"] == id).unwrap();
+        assert_eq!(row["max_input_tokens"], 1_000_000);
+        if id == "claude-opus-5-6" {
+            assert_eq!(row["display_name"], "Manual");
+            assert_eq!(row["max_tokens"], 7777);
+        } else {
+            assert_eq!(row["max_tokens"], 128_000);
+        }
+        assert_eq!(gateway_proto::min_cacheable_tokens(id), 512);
+    }
 
     // 1. OpenAI key calling /v1beta/models MUST NOT leak Gemini models
     let (st, v) = call("k_oai", ModelsEndpointRoute::ListGeminiV1Beta).await;

@@ -422,10 +422,13 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
         .unwrap();
     drop(log_guard);
     assert_eq!(resp_partial.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(resp_partial.headers()["x-request-id"], "req-4711-slow-body");
+    let ingress = resp_partial.headers()["x-kin-ingress-id"].to_str().unwrap();
+    assert_ne!(ingress, "req-4711-slow-body");
     let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
     let line = logged
         .lines()
-        .find(|l| l.contains("req-4711-slow-body"))
+        .find(|l| l.contains(ingress))
         .unwrap_or_else(|| panic!("no pre-commit failure log for slow body: {logged}"));
     for field in [
         "stage=reading_body",

@@ -109,13 +109,13 @@ pub(super) fn third_party_fill_enforces_system_4_blocks_c3_fp3_bare_reminder_and
         ]
     );
 
-    // 2. Verify `system[0..3]` fixed 4 blocks & C3 Rule 1 (`"hello"` -> `2.1.348.b98`)
+    // 2. Verify `system[0..3]` fixed 4 blocks & C3 Rule 1 (`"hello"` -> `2.1.354.7b7`)
     //    with coherent interactive `cli` entrypoint (`CC_CLI_IDENTITY`).
     let sys = out.payload.system.as_ref().unwrap();
     assert_eq!(sys.len(), 4);
     assert_eq!(
         sys[0]["text"].as_str().unwrap(),
-        "x-anthropic-billing-header: cc_version=2.1.348.b98; cc_entrypoint=cli; cch=00000;"
+        "x-anthropic-billing-header: cc_version=2.1.354.7b7; cc_entrypoint=cli; cch=00000;"
     );
     assert!(sys[0].get("cache_control").is_none());
     assert_eq!(sys[1]["text"].as_str().unwrap(), CC_CLI_IDENTITY);
@@ -302,7 +302,7 @@ pub(super) fn sys3_templates_pure_control_cascade_guard_neutral_os_and_pasted_co
     let sys = out_pasted.payload.system.as_ref().unwrap();
     assert_eq!(
         sys[0]["text"].as_str().unwrap(),
-        "x-anthropic-billing-header: cc_version=2.1.348.b98; cc_entrypoint=cli; cch=00000;"
+        "x-anthropic-billing-header: cc_version=2.1.354.7b7; cc_entrypoint=cli; cch=00000;"
     );
     assert_eq!(out_pasted.payload.messages.len(), 1);
 
@@ -460,6 +460,21 @@ pub(super) fn cc_2_1_337_guidance_deltas_model_catalog_1m_and_live_utc_date_matc
         official_cc_model_line("claude-opus-5", false),
         "You are powered by the model named Opus 5. The exact model ID is claude-opus-5. Assistant knowledge cutoff is May 2026."
     );
+    assert_eq!(
+        official_cc_model_line("claude-opus-5-6", false),
+        "You are powered by the model named Opus 5.6. The exact model ID is claude-opus-5-6. Assistant knowledge cutoff is October 2026."
+    );
+    assert_eq!(
+        official_cc_model_line("claude-sonnet-5-6", false),
+        "You are powered by the model named Sonnet 5.6. The exact model ID is claude-sonnet-5-6. Assistant knowledge cutoff is October 2026."
+    );
+    let opus56_sys3 = build_cc_2_1_337_system_3_guidance("claude-opus-5-6", "/tmp/workspace");
+    assert!(opus56_sys3.contains("The training of Opus 5.6 included measures"));
+    assert!(opus56_sys3.contains("Opus 5.6: 'claude-opus-5-6', Sonnet 5.6: 'claude-sonnet-5-6'"));
+    assert!(!opus56_sys3.contains("For actions that are hard to reverse or outward-facing"));
+    let sonnet56_sys3 = build_cc_2_1_337_system_3_guidance("claude-sonnet-5-6", "/tmp/workspace");
+    assert!(sonnet56_sys3.contains("The training of Sonnet 5.6 included measures"));
+    assert!(sonnet56_sys3.contains("The user knows their situation better than you do"));
     assert_eq!(
         official_cc_model_line("claude-mythos-5", false),
         "You are powered by the model named Mythos 5. The exact model ID is claude-mythos-5. Assistant knowledge cutoff is January 2026."

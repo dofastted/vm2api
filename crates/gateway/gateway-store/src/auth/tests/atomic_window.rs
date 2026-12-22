@@ -5,6 +5,27 @@ use crate::db::test_pg::IsolatedPgSchema;
 use crate::traits::AuthStore;
 
 #[tokio::test]
+async fn billing_ledger_rejects_a_conflicting_type_and_can_retry() {
+    let Some(pg) = IsolatedPgSchema::open("auth_ledger_type", 2).await else {
+        return;
+    };
+    let client = pg.pool.get().await.unwrap();
+    let ready = AtomicBool::new(false);
+    client
+        .batch_execute("CREATE TYPE billing_applied_ops AS ENUM ('conflict')")
+        .await
+        .unwrap();
+    assert!(ensure_billing_ops_table_pg(&client, &ready).await.is_err());
+    assert!(!ready.load(std::sync::atomic::Ordering::Acquire));
+    client
+        .batch_execute("DROP TYPE billing_applied_ops")
+        .await
+        .unwrap();
+    ensure_billing_ops_table_pg(&client, &ready).await.unwrap();
+    assert!(ready.load(std::sync::atomic::Ordering::Acquire));
+}
+
+#[tokio::test]
 async fn redisless_dual_process_concurrent_pg_billing_preserves_every_cent_and_rolls_windows_atomically()
  {
     let Some(pg) = IsolatedPgSchema::open("auth_atomic", 8).await else {
@@ -119,6 +140,16 @@ async fn redisless_dual_process_concurrent_pg_billing_preserves_every_cent_and_r
     for h in handles {
         h.await.unwrap();
     }
+    let ops: i64 = pg
+        .pool
+        .get()
+        .await
+        .unwrap()
+        .query_one("SELECT count(*) FROM billing_applied_ops", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(ops, 40);
 
     // Verify 40 concurrent dual-instance writes produced ZERO lost updates!
     let check_row = |pool: deadpool_postgres::Pool| async move {
@@ -1963,6 +1994,130 @@ async fn check_and_incr_rpm_atomic_limit_and_rollback_with_optional_redis() {
         .unwrap();
     assert!(r3.allowed && r3.current == 1);
     auth.rollback_rpm("ak_atomic_rpm", r3.reset_at_ms).await;
+}
+
+async fn rpm_test_store(url: &str, prefix: String) -> (Arc<GatewayAuthStore>, Arc<GatewayCache>) {
+    let cache = Arc::new(GatewayCache::new(GatewayCacheConfig {
+        key_prefix: prefix,
+        ..GatewayCacheConfig::default()
+    }));
+    cache.connect_state_redis(url).await.unwrap();
+    let db = StoreDatabase::Postgres(
+        build_pg_pool("postgresql://postgres:postgres@127.0.0.1:1/vm2api", 2).unwrap(),
+    );
+    let auth = GatewayAuthStore::new(db, Arc::clone(&cache), AuthStoreConfig::default());
+    (auth, cache)
+}
+
+#[tokio::test]
+async fn two_redis_clients_share_one_rpm_charge_even_with_skew() {
+    let Ok(url) = std::env::var("VM2API_TEST_REDIS_STATE_URL") else {
+        return;
+    };
+    let prefix = format!("test_rpm_race_{}:", uuid::Uuid::new_v4().simple());
+    let (a, _) = rpm_test_store(&url, prefix.clone()).await;
+    let (b, _) = rpm_test_store(&url, prefix).await;
+    for id in ["race", "rollover"] {
+        let (first, second) = tokio::join!(
+            a.check_and_incr_rpm(id, 1, 1),
+            b.check_and_incr_rpm(id, 1, current_time_ms()),
+        );
+        let (first, second) = (first.unwrap(), second.unwrap());
+        // Distinct Redis minutes legitimately allow one charge each.
+        if first.reset_at_ms != second.reset_at_ms {
+            assert!(first.allowed && second.allowed);
+            continue;
+        }
+        assert_ne!(first.allowed, second.allowed);
+        assert_eq!((first.current, second.current), (1, 1));
+        let (winner, loser) = if first.allowed {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert!(loser.reservation_for_rollback().is_none());
+        let charge = winner.reservation_for_rollback().unwrap();
+        assert_eq!(charge.backend, RpmChargeBackend::Redis);
+        b.rollback_rpm_reservation(id, charge).await;
+        assert_eq!(a.peek_rpm_count(id, 1).await, 0);
+        return;
+    }
+    panic!("Redis minute changed during both races");
+}
+
+#[tokio::test]
+async fn redis_rpm_uses_server_minute_for_skewed_charges_peeks_and_rollback() {
+    let Ok(url) = std::env::var("VM2API_TEST_REDIS_STATE_URL") else {
+        return;
+    };
+    let prefix = format!("test_rpm_window_{}:", uuid::Uuid::new_v4().simple());
+    let (auth, cache) = rpm_test_store(&url, prefix).await;
+    let mut conn = cache.state_redis_connection().unwrap();
+    let id = "window";
+    let key = |bucket| cache.redis_key(&format!("rpm:key:{id}:{bucket}"));
+    let stale = key(0);
+    // A speculative request for minute zero must neither read nor write its value.
+    let _: () = redis::cmd("SET")
+        .arg(&stale)
+        .arg(7)
+        .arg("EX")
+        .arg(120)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let first = auth.check_and_incr_rpm(id, 1, 1).await.unwrap();
+        let reservation = first
+            .reservation_for_rollback()
+            .expect("first server charge");
+        assert_eq!(reservation.backend, RpmChargeBackend::Redis);
+        assert!(reservation.bucket > 0);
+        assert_eq!(first.current, 1);
+        assert_eq!(first.reset_at_ms, (reservation.bucket + 1) * 60_000);
+        let ttl: i64 = redis::cmd("TTL")
+            .arg(key(reservation.bucket))
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert!((1..=120).contains(&ttl));
+        let peek = auth.check_rpm_peek(id, 1, 1).await.unwrap();
+        let count = auth.peek_rpm_count(id, 1).await;
+        let next = auth
+            .check_and_incr_rpm(id, 1, first.reset_at_ms + 60_000)
+            .await
+            .unwrap();
+        auth.rollback_rpm_reservation(id, reservation).await;
+        // If real Redis time crossed the boundary, undo both distinct charges
+        // and verify the full sequence in the new minute.
+        if first.reset_at_ms != next.reset_at_ms {
+            auth.rollback_rpm_reservation(id, next.reservation_for_rollback().unwrap())
+                .await;
+            continue;
+        }
+        assert_eq!(count, 1);
+        for rejected in [peek, next] {
+            assert!(!rejected.allowed);
+            assert_eq!(rejected.current, 1);
+            assert_eq!(rejected.reset_at_ms, first.reset_at_ms);
+            assert!((1..=60).contains(&rejected.retry_after_sec));
+            assert!(rejected.reservation_for_rollback().is_none());
+        }
+        let counts: Vec<i64> = redis::cmd("MGET")
+            .arg(&stale)
+            .arg(key(first.reset_at_ms / 60_000 - 1))
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(counts, [7, 0]);
+        let _: usize = redis::cmd("DEL")
+            .arg(&stale)
+            .arg(key(first.reset_at_ms / 60_000 - 1))
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        return;
+    }
+    panic!("Redis window rolled twice during the same test");
 }
 
 #[tokio::test]

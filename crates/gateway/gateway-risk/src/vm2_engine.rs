@@ -150,6 +150,26 @@ pub struct UpstreamRefusalRememberInput<'a> {
     pub stop_reason: Option<&'a str>,
     pub device_trusted: bool,
     pub is_auto_mode_classifier: bool,
+    /// Scope platform of the account that refused (`claude`, `gpt`, `google`, `api`).
+    pub platform: &'a str,
+}
+
+/// See [`vm2_review::refusal::is_low_signal_text`].
+pub(crate) fn is_low_signal_text(text: &str) -> bool {
+    vm2_review::refusal::is_low_signal_text(&vm2_jscompat::string::w(text))
+}
+
+/// See [`vm2_review::refusal::is_low_signal_request`]; `fallback_text` stands in for a missing body.
+pub(crate) fn is_low_signal_inbound(inbound: Option<&JsonValue>, fallback_text: &str) -> bool {
+    match inbound {
+        Some(body) => vm2_review::refusal::is_low_signal_request(Some(&to_js(body)), None),
+        None => is_low_signal_text(fallback_text),
+    }
+}
+
+/// Scope platform of a selected account.
+pub fn account_platform(account: Option<&JsonValue>) -> &'static str {
+    vm2_review::jev::scope::scope_platform_of(account.map(to_js).as_ref())
 }
 
 fn to_js(v: &JsonValue) -> JsValue {
@@ -1303,6 +1323,7 @@ impl Vm2RiskEngine {
         body_ctx: Option<&PreDispatchBodyContext<'_>>,
     ) -> Option<Decision> {
         let cfg = self.current_gate_config();
+        tracing::debug!(target: "gateway_dispatch::risk_config_ready", %request_id);
         let inbound_js = build_review_body_for_protocol(
             protocol,
             model,
@@ -1414,32 +1435,9 @@ impl Vm2RiskEngine {
         device_trusted: bool,
         fallback_tail_text: &str,
         is_auto_mode_classifier: bool,
-        trusted_pool: bool,
-        scope_matched: bool,
+        account: Option<&JsonValue>,
         body_ctx: Option<&PreDispatchBodyContext<'_>>,
-    ) -> (GateOutcome, Option<AccountReview>) {
-        // Strict Tier-1 priority: refusal_guard (device/session cooldown + stored refusal)
-        // must always precede Tier-2 hard rules inside Vm2RiskEngine::run_gate as well.
-        if !body_ctx.is_some_and(|c| c.panel_diagnostics) {
-            if let Some(decision) = self.check_tier1_refusal_guard_decision(
-                request_id,
-                protocol,
-                model,
-                headers,
-                device_trusted,
-                fallback_tail_text,
-                is_auto_mode_classifier,
-                body_ctx,
-            ) {
-                return (
-                    GateOutcome {
-                        decision,
-                        step_limit_tripped: false,
-                    },
-                    None,
-                );
-            }
-        }
+    ) -> GateOutcome {
         let cfg = self.current_gate_config();
         let inbound_js = build_review_body_for_protocol(
             protocol,
@@ -1458,8 +1456,8 @@ impl Vm2RiskEngine {
             ClassifierPurpose::None
         };
         req.zero_inject = body_ctx.is_some_and(|c| c.zero_inject);
-        req.trusted_pool = trusted_pool;
-        req.scope_matched = scope_matched;
+        // The caller already settled trust; the gate sees only accounts under review.
+        req.account = account.map(to_js);
         req.repo_present = true;
 
         if !request_id.is_empty() {
@@ -1471,17 +1469,7 @@ impl Vm2RiskEngine {
         };
 
         let req = Arc::new(req);
-        let outcome = self.gate.run(&cfg, &req).await;
-        // Only the gate knows whether earlier guards, trust or force already settled review.
-        let deferred = (outcome.decision.is_pass()
-            && vm2_review::jev::scope::jev_scope_configured(Some(&cfg.jev))
-            && outcome.decision.intercept == Decision::pass("scope-wait", &[]).intercept)
-            .then(|| AccountReview {
-                gate: self.gate.clone(),
-                cfg,
-                req,
-            });
-        (outcome, deferred)
+        self.gate.run(&cfg, &req).await
     }
 
     /// Extract `(http_status, code, message)` from a blocking `vm2-gate::Decision`.
@@ -1527,84 +1515,26 @@ impl Vm2RiskEngine {
     }
 }
 
-/// Resume a scoped decision with exactly the original policy snapshot and trusted request.
-pub struct AccountReview {
-    gate: Arc<Gate>,
-    cfg: Arc<GateConfig>,
-    req: Arc<GateRequest>,
-}
-
-pub struct AccountBlock {
-    pub status: u16,
-    pub code: CompactString,
-    pub message: String,
-    pub via: Option<String>,
-    pub final_state: Option<String>,
-    pub intercept: Option<String>,
-}
-
-pub enum AccountReviewOutcome {
-    Pass { intercept: Option<String> },
-    Block(AccountBlock),
-}
-
-impl AccountReview {
-    pub async fn evaluate(
-        &self,
-        vm_id: &str,
-        codex: bool,
-        plan: Option<&str>,
-    ) -> AccountReviewOutcome {
-        let account = to_js(&json!({
-            "id": vm_id,
-            "platform": if codex { "gpt" } else { "claude" },
-            "account_tier": plan,
-            "plan_type": plan,
-        }));
-        if !vm2_review::jev::scope::jev_account_in_scope(Some(&self.cfg.jev), Some(&account)) {
-            return AccountReviewOutcome::Pass {
-                intercept: Decision::pass("scope", &[])
-                    .intercept
-                    .as_deref()
-                    .map(vm2_jscompat::string::lossy),
-            };
-        }
-        let mut req = (*self.req).clone();
-        req.account = Some(account);
-        let outcome = self.gate.run(&self.cfg, &Arc::new(req)).await;
-        if !outcome.is_block() {
-            return AccountReviewOutcome::Pass {
-                intercept: outcome
-                    .decision
-                    .intercept
-                    .as_deref()
-                    .map(vm2_jscompat::string::lossy),
-            };
-        }
-        let decision = outcome.decision;
-        let (status, code, message) = Vm2RiskEngine::extract_block_parts(&decision);
-        AccountReviewOutcome::Block(AccountBlock {
-            status,
-            code,
-            message,
-            via: decision.via,
-            final_state: decision.final_state,
-            intercept: decision
-                .intercept
-                .as_deref()
-                .map(vm2_jscompat::string::lossy),
-        })
-    }
-
-    pub async fn blocked(
-        &self,
-        vm_id: &str,
-        codex: bool,
-        plan: Option<&str>,
-    ) -> Option<AccountBlock> {
-        match self.evaluate(vm_id, codex, plan).await {
-            AccountReviewOutcome::Pass { .. } => None,
-            AccountReviewOutcome::Block(block) => Some(block),
+/// Whether the selected account is in the configured account scope. The fused engine keeps the
+/// normalized config; without it the raw setting is normalized here.
+pub(crate) fn account_in_scope(
+    engine: Option<&Vm2RiskEngine>,
+    raw_jev: &JsonValue,
+    account: Option<&JsonValue>,
+) -> bool {
+    use vm2_review::jev::config::{JevConfig, normalize_jev_config};
+    let account = account.map(to_js);
+    let in_scope =
+        |jev: &JevConfig| vm2_review::jev::scope::jev_account_in_scope(Some(jev), account.as_ref());
+    match engine {
+        Some(engine) => in_scope(&engine.current_gate_config().jev),
+        None => {
+            let builtins = vm2_review::jev::builtins::JevBuiltins::fallback_graceful();
+            let raw = to_js(raw_jev);
+            in_scope(&JevConfig::from_normalized(&normalize_jev_config(
+                &builtins,
+                Some(&raw),
+            )))
         }
     }
 }
@@ -1983,7 +1913,9 @@ mod tests {
         let rid = "req-tool-only-fail-closed";
         user_docs.insert(rid.to_owned(), user_doc);
         let mut req = GateRequest::new(inbound_js, rid);
-        req.scope_matched = true;
+        req.account = Some(to_js(
+            &serde_json::json!({ "id": "slot-1", "platform": "anthropic" }),
+        ));
         req.repo_present = true;
 
         struct NoopRiskStore;

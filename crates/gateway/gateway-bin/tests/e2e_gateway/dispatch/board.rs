@@ -361,10 +361,21 @@ impl Board {
             .get(0);
         assert_eq!(count, 4 * n as i64);
         if !rows.is_empty() {
-            let joined:i64=db.query_one("SELECT count(DISTINCT e.rid) FROM dispatch_events e
-                JOIN usage_logs u ON e.rid=u.request_id JOIN request_attempts t ON t.request_id=u.request_id
-                WHERE e.phase='accepted' AND u.status=200",&[]).await?.get(0);
-            assert_eq!(joined, n as i64);
+            // The pre-gateway event carries the workload ID. Bind it to the
+            // independent Rust ingress returned by that exact HTTP response.
+            let links = serde_json::to_string(rows)?;
+            let joined = db
+                .query_one(
+                    "SELECT count(DISTINCT e.rid), count(DISTINCT u.request_id)
+                 FROM jsonb_to_recordset($1::text::jsonb) AS link(id text, ingress_id text)
+                 JOIN dispatch_events e ON e.rid=link.id AND e.phase='accepted'
+                 JOIN usage_logs u ON u.request_id=link.ingress_id AND u.status=200
+                 JOIN request_attempts t ON t.request_id=u.request_id",
+                    &[&links],
+                )
+                .await?;
+            assert_eq!(joined.get::<_, i64>(0), rows.len() as i64);
+            assert_eq!(joined.get::<_, i64>(1), rows.len() as i64);
         }
         for r in rows {
             r["projection"] = json!(self.lag.lock()[r["id"].as_str().unwrap()]);

@@ -238,7 +238,8 @@ impl RefusalGuardIndex {
                 .get("error_message")
                 .and_then(|v| v.as_str())
                 .map(str::to_owned);
-            let expires_at_ms = parse_expires_at_ms(obj.get("expires_at"));
+            let expires_at_ms =
+                guard_row_expires_at_ms(obj.get("expires_at"), obj.get("first_seen_at"));
             let signature = obj.get("signature").and_then(|v| match v {
                 serde_json::Value::String(s) => decode_signature(s),
                 serde_json::Value::Array(arr) if arr.len() == MINHASH_SLOTS => {
@@ -269,6 +270,16 @@ impl RefusalGuardIndex {
             signatures,
         }
     }
+}
+
+/// End of a stored guard. Rows older gateways wrote without one get the default TTL.
+fn guard_row_expires_at_ms(
+    expires_at: Option<&serde_json::Value>,
+    first_seen_at: Option<&serde_json::Value>,
+) -> Option<i64> {
+    parse_expires_at_ms(expires_at).or_else(|| {
+        parse_expires_at_ms(first_seen_at).map(|t| t + gateway_store::REFUSAL_GUARD_TTL_MS)
+    })
 }
 
 fn parse_expires_at_ms(val: Option<&serde_json::Value>) -> Option<i64> {
@@ -518,6 +529,10 @@ pub fn extract_high_entropy_chunks(
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ChunkGuardEntry {
     pub fingerprint: String,
+    /// Scope platform of the account that refused. Entries stored before this field existed match
+    /// no platform and lapse with their 30-minute TTL.
+    #[serde(default)]
+    pub platform: String,
     pub kind: String,
     pub turn_sha256: String,
     pub turn_simhash: Option<u64>,
@@ -544,6 +559,11 @@ impl ChunkGuardEntry {
             match_kind,
         }
     }
+}
+
+/// Index key of a chunk or turn hash: equal text refused on another platform is another entry.
+fn platform_key(platform: &str, hash: &str) -> String {
+    format!("{platform}:{hash}")
 }
 
 #[derive(Clone, Debug, Default)]
@@ -573,7 +593,8 @@ impl ChunkGuardIndex {
             if is_policy_block_memory(err_msg.as_deref()) {
                 continue;
             }
-            let expires_at_ms = parse_expires_at_ms(row.get("expires_at"));
+            let expires_at_ms =
+                guard_row_expires_at_ms(row.get("expires_at"), row.get("first_seen_at"));
             let Some(raw_chunks) = row
                 .get("chunk_signatures")
                 .and_then(|v| v.as_str())
@@ -605,11 +626,14 @@ impl ChunkGuardIndex {
     }
 
     pub fn push_entry(&mut self, entry: ChunkGuardEntry) {
-        // Older gateways can still write system signatures during a rolling upgrade.
-        if entry.kind == "custom_system" || is_policy_block_memory(entry.error_message.as_deref()) {
+        // Older gateways can still write system and history signatures during a rolling upgrade.
+        if entry.kind != "latest_user" || is_policy_block_memory(entry.error_message.as_deref()) {
             return;
         }
-        if let Some(&pos) = self.by_turn_sha.get(&entry.turn_sha256) {
+        if let Some(&pos) = self
+            .by_turn_sha
+            .get(&platform_key(&entry.platform, &entry.turn_sha256))
+        {
             let existing = &mut self.entries[pos];
             if let (Some(old), Some(new)) = (existing.expires_at_ms, entry.expires_at_ms) {
                 existing.expires_at_ms = Some(old.max(new));
@@ -622,14 +646,21 @@ impl ChunkGuardIndex {
         }
         let pos = self.entries.len();
         if !entry.turn_sha256.is_empty() {
-            self.by_turn_sha.insert(entry.turn_sha256.clone(), pos);
+            self.by_turn_sha
+                .insert(platform_key(&entry.platform, &entry.turn_sha256), pos);
         }
         for c in &entry.chunks {
             if !c.chunk_hash.is_empty() {
-                self.by_chunk_hash.insert(c.chunk_hash.clone(), pos);
+                self.by_chunk_hash
+                    .insert(platform_key(&entry.platform, &c.chunk_hash), pos);
             }
         }
         self.entries.push_back(entry);
+    }
+
+    /// Whether any platform still holds this turn. The circuit breaker counts turns, not platforms.
+    pub(crate) fn contains_turn(&self, turn_sha256: &str) -> bool {
+        self.entries.iter().any(|e| e.turn_sha256 == turn_sha256)
     }
 
     pub(crate) fn remove_tripped(&mut self, tripped: &HashSet<String>) {
@@ -645,11 +676,13 @@ impl ChunkGuardIndex {
         self.by_chunk_hash.clear();
         for (pos, entry) in self.entries.iter().enumerate() {
             if !entry.turn_sha256.is_empty() {
-                self.by_turn_sha.insert(entry.turn_sha256.clone(), pos);
+                self.by_turn_sha
+                    .insert(platform_key(&entry.platform, &entry.turn_sha256), pos);
             }
             for c in &entry.chunks {
                 if !c.chunk_hash.is_empty() {
-                    self.by_chunk_hash.insert(c.chunk_hash.clone(), pos);
+                    self.by_chunk_hash
+                        .insert(platform_key(&entry.platform, &c.chunk_hash), pos);
                 }
             }
         }
@@ -659,8 +692,13 @@ impl ChunkGuardIndex {
     /// 1) Turn-level normalized SHA-256
     /// 2) 64-bit 3-gram SimHash (`hamming <= 3`) for 32..=1024 char turns
     /// 3) Long-text high-entropy sliding-window chunks (`chunk_hash` or `hamming <= 3`)
-    pub fn match_slices(&self, slices: &[&str], now_ms: i64) -> Option<ChunkGuardMatch> {
-        if self.entries.is_empty() || slices.is_empty() {
+    pub fn match_slices(
+        &self,
+        platform: &str,
+        slices: &[&str],
+        now_ms: i64,
+    ) -> Option<ChunkGuardMatch> {
+        if platform.is_empty() || self.entries.is_empty() || slices.is_empty() {
             return None;
         }
         for &raw in slices {
@@ -669,7 +707,7 @@ impl ChunkGuardIndex {
                 continue;
             }
             let sha = normalized_turn_sha256(&norm);
-            if let Some(&pos) = self.by_turn_sha.get(&sha) {
+            if let Some(&pos) = self.by_turn_sha.get(&platform_key(platform, &sha)) {
                 if let Some(entry) = self.entries.get(pos) {
                     if entry.expires_at_ms.is_none_or(|e| e > now_ms) {
                         return Some(entry.matched("chunk_turn_sha256"));
@@ -681,7 +719,9 @@ impl ChunkGuardIndex {
             if (32..=1024).contains(&char_len) {
                 let q_sim = simhash64(&norm);
                 for entry in &self.entries {
-                    if entry.expires_at_ms.is_some_and(|e| e <= now_ms) {
+                    if entry.platform != platform
+                        || entry.expires_at_ms.is_some_and(|e| e <= now_ms)
+                    {
                         continue;
                     }
                     if let Some(stored_sim) = entry.turn_simhash {
@@ -700,7 +740,10 @@ impl ChunkGuardIndex {
                     CHUNK_TOP_K,
                 );
                 for qc in &q_chunks {
-                    if let Some(&pos) = self.by_chunk_hash.get(&qc.chunk_hash) {
+                    if let Some(&pos) = self
+                        .by_chunk_hash
+                        .get(&platform_key(platform, &qc.chunk_hash))
+                    {
                         if let Some(entry) = self.entries.get(pos) {
                             if entry.expires_at_ms.is_none_or(|e| e > now_ms) {
                                 return Some(entry.matched("chunk_window_sha256"));
@@ -708,7 +751,9 @@ impl ChunkGuardIndex {
                         }
                     }
                     for entry in &self.entries {
-                        if entry.expires_at_ms.is_some_and(|e| e <= now_ms) {
+                        if entry.platform != platform
+                            || entry.expires_at_ms.is_some_and(|e| e <= now_ms)
+                        {
                             continue;
                         }
                         if entry.chunks.iter().any(|sc| {

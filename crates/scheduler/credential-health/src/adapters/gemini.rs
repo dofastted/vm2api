@@ -36,9 +36,10 @@ fn eligibility(code: &str) -> Option<ReasonCode> {
         | "USER_LOCATION_UNSUPPORTED"
         | "location_unsupported"
         | "gemini_location_unsupported" => Some(LocationUnsupported),
-        "UNSUPPORTED_CLIENT" | "client_unsupported" | "gemini_client_unsupported" => {
-            Some(ClientUnsupported)
-        }
+        "UNSUPPORTED_CLIENT"
+        | "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"
+        | "client_unsupported"
+        | "gemini_client_unsupported" => Some(ClientUnsupported),
         "ineligible" | "gemini_account_ineligible" => Some(AccountIneligible),
         "TOS_VIOLATION"
         | "ACCOUNT_SUSPENDED"

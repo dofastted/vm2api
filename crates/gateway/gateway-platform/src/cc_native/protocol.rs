@@ -646,7 +646,9 @@ pub(super) fn build_cc_thinking_value(
             budget_tokens,
             display,
         } => {
-            if supports_adaptive_thinking(model_lower) && budget_tokens.is_none() {
+            if supports_adaptive_thinking(model_lower)
+                && (budget_tokens.is_none() || gateway_proto::is_claude_56_model_id(model_lower))
+            {
                 let disp = display.as_deref().unwrap_or("updates");
                 return Some(json!({
                     "type": "adaptive",

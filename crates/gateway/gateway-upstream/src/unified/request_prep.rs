@@ -28,6 +28,7 @@ pub(super) struct UnifiedSchedulerIdentityResolution {
     pub(super) parent_session_id: Option<CompactString>,
     pub(super) is_ephemeral_probe: bool,
     pub(super) has_stable_session: bool,
+    pub(super) is_auxiliary_or_side_call: bool,
 }
 
 pub(super) fn resolve_unified_scheduler_identity(
@@ -180,6 +181,7 @@ pub(super) fn resolve_unified_scheduler_identity(
         parent_session_id,
         is_ephemeral_probe,
         has_stable_session,
+        is_auxiliary_or_side_call,
     }
 }
 
@@ -719,6 +721,8 @@ pub(super) fn is_opus_55_model_id(s: &str) -> bool {
 /// Match `model` against a slot's `allowed_models` allowlist
 /// (parity with `src/lib/pool/slot-model-gate.mjs:modelMatchesAllowlist`).
 pub(crate) fn model_matches_allowlist_entry(model: &str, allowed: &[CompactString]) -> bool {
+    use gateway_proto::is_claude_56_model_id;
+
     if allowed.is_empty() {
         return true;
     }
@@ -742,6 +746,9 @@ pub(crate) fn model_matches_allowlist_entry(model: &str, allowed: &[CompactStrin
             continue;
         }
         if is_opus_55_model_id(&a) != is_opus_55_model_id(&b) {
+            continue;
+        }
+        if is_claude_56_model_id(&a) != is_claude_56_model_id(&b) {
             continue;
         }
         if a.strip_prefix(b.as_str())
@@ -2772,6 +2779,20 @@ pub(crate) fn vm_supports_caller_cwd_memory_align(
         }
         None => vm.supports_caller_cwd_memory_align_with_runtime(&BTreeMap::new()),
     }
+}
+
+/// vm2api#4806: only the running worker's own fresh health answer counts (no topology input).
+pub(crate) fn vm_supports_caller_paths_verbatim(
+    engine: &SchedulerEngine,
+    vm: &gateway_store::VmRuntimeRecord,
+) -> bool {
+    let snap = engine.config_snapshot();
+    snap.get_node_rt(vm.node_key.as_str()).is_some_and(|rt| {
+        rt.inner
+            .lock()
+            .fresh_worker_capabilities(scheduler_core::now_ms())
+            .is_some_and(|live| vm.supports_caller_paths_verbatim_with_runtime(live))
+    })
 }
 
 pub(super) fn resolve_target_channel(

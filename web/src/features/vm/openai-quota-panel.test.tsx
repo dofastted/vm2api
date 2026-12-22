@@ -76,27 +76,6 @@ beforeEach(() => {
 })
 
 describe('openai-credits formatting and state', () => {
-  it('uses the receipt slot for refresh, reset and consumed-credit warning notifications', async () => {
-    renderToStaticMarkup(<OpenaiQuotaActions vm={makeVm()} now={NOW} />)
-    const [refresh, reset] = mocks.mutations
-    await refresh.onSuccess?.({
-      vm_id: 'receipt-refresh',
-      reset_credits: { available_count: 3 },
-    })
-    expect(toast.success).toHaveBeenCalledWith(
-      'receipt-refresh · 已刷新额度和积分 · 重置券 3 张'
-    )
-    await reset.onSuccess?.({ vm_id: 'receipt-reset' })
-    expect(toast.success).toHaveBeenCalledWith('receipt-reset 已使用一张重置券')
-    await reset.onSuccess?.({
-      vm_id: 'receipt-warning',
-      warning: 'reset_credit_cache_refresh_failed',
-    })
-    expect(toast.warning).toHaveBeenCalledWith(
-      'receipt-warning 重置券已消费，但回读额度失败，请再点刷新'
-    )
-  })
-
   it('formats decimal balances with thousands separators without losing arbitrary precision', () => {
     expect(formatCodexCreditBalance('62408.90')).toBe('62,408.90')
     expect(

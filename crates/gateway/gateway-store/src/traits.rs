@@ -14,6 +14,15 @@ use std::time::Duration;
 
 #[async_trait]
 pub trait AuthStore: Send + Sync {
+    /// Only successful, locally started Claude conversations establish trust.
+    async fn claude_session_known(&self, _digest: &str, _days: i32) -> Result<bool, StoreError> {
+        Err(StoreError::NotImplemented("Claude session trust"))
+    }
+
+    async fn confirm_claude_session(&self, _digest: &str, _days: i32) -> Result<(), StoreError> {
+        Err(StoreError::NotImplemented("Claude session trust"))
+    }
+
     /// A request-scoped billing handle. None means the last unit is already held or used.
     /// Implementations without a durable arbiter must not grant a capped request.
     async fn reserve_request_quota(
@@ -201,6 +210,12 @@ pub trait FleetSnapshotStore: Send + Sync {
         Vec::new()
     }
     fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError>;
+    /// Identity and plan of the account behind a node, as the panel's risk scope shows it
+    /// (`id`, `account_id`, `email`, `name`, `platform`, plan). `None` before the first topology
+    /// sync and for nodes without a slot.
+    fn scope_account(&self, _node_key: &str) -> Option<Arc<serde_json::Value>> {
+        None
+    }
 }
 
 #[async_trait]

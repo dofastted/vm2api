@@ -1,8 +1,7 @@
-import { useId, useState } from 'react'
 import type { Vm } from '@/types/panel-vm'
-import { RefreshCw } from 'lucide-react'
-import type { CredType } from '@/lib/cred-type'
+import { type CredType, credTypeLabel } from '@/lib/cred-type'
 import { Button } from '@/components/ui/button'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import {
@@ -20,41 +19,29 @@ import {
 } from '@/features/vm/dataplane-contract'
 import { TestChatResultCard } from '@/features/vm/test-chat-result-card'
 import type { TestChatResult } from '@/features/vm/test-chat-types'
-import { VmDialogActions } from './vm-dialog-actions'
-import type { TestResultBindings } from './vm-test-dialog'
 
-type TestParameterProps = {
-  advanced?: React.ReactNode
-  disabled?: boolean
+type VmTestTabProps = {
+  vm: Vm
   models: { id: string; label?: string; display_name?: string }[]
   model: string
   prompt: string
   maxTokens: number
   reasoningEffort: string
-  isCodex?: boolean
-  onModelChange: (value: string) => void
-  onPromptChange: (value: string) => void
-  onMaxTokensChange: (value: number) => void
-  onReasoningEffortChange: (value: string) => void
-}
-
-type VmTestTabProps = TestParameterProps & {
-  vm: Vm
-  resultBindings: TestResultBindings
-  noticeIcon: React.ReactNode
-  credentialLabel: string
   credType: CredType
+  isCodex?: boolean
   dataplane?: string | null
   cragKernelVersion?: 'legacy' | 'v2' | null
   result: TestChatResult | null
   running: boolean
   modelsRefreshing: boolean
-  modelsError?: string
+  onModelChange: (value: string) => void
+  onPromptChange: (value: string) => void
+  onMaxTokensChange: (value: number) => void
+  onReasoningEffortChange: (value: string) => void
   onTest: () => void
   onRefreshModels: () => void
   canRefreshModels?: boolean
   schedule?: React.ReactNode
-  schedulePending?: boolean
 }
 
 const CODEX_EFFORTS = [
@@ -66,121 +53,6 @@ const CODEX_EFFORTS = [
   { id: 'max', label: 'max' },
   { id: 'ultra', label: 'ultra' },
 ] as const
-
-export function VmTestParameters({
-  advanced,
-  disabled,
-  models,
-  model,
-  prompt,
-  maxTokens,
-  reasoningEffort,
-  isCodex,
-  onModelChange,
-  onPromptChange,
-  onMaxTokensChange,
-  onReasoningEffortChange,
-}: TestParameterProps) {
-  const id = useId()
-  const [empty, setEmpty] = useState(false)
-  const missingModel = model && !models.some((item) => item.id === model)
-  const thinking = (
-    <div className='space-y-1.5'>
-      <Label htmlFor={`${id}-thinking`}>
-        {isCodex ? '思考档位' : '思考预算'}
-      </Label>
-      {isCodex ? (
-        <Select
-          disabled={disabled}
-          value={reasoningEffort}
-          onValueChange={onReasoningEffortChange}
-        >
-          <SelectTrigger id={`${id}-thinking`} className='w-40'>
-            <SelectValue placeholder='medium' />
-          </SelectTrigger>
-          <SelectContent>
-            {CODEX_EFFORTS.map((item) => (
-              <SelectItem key={item.id} value={item.id}>
-                {item.label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      ) : (
-        <Input
-          disabled={disabled}
-          id={`${id}-thinking`}
-          type='number'
-          min={1}
-          max={128000}
-          className='w-32'
-          value={empty ? '' : maxTokens}
-          onBlur={() => setEmpty(false)}
-          onChange={(event) => {
-            setEmpty(!event.target.value)
-            if (!event.target.value) return
-            const value = Number(event.target.value)
-            onMaxTokensChange(
-              !Number.isFinite(value) || value <= 0
-                ? 8192
-                : Math.min(128000, Math.max(1, Math.floor(value)))
-            )
-          }}
-        />
-      )}
-    </div>
-  )
-  return (
-    <>
-      <div className='space-y-1.5'>
-        <Label htmlFor={`${id}-model`}>模型</Label>
-        <Select
-          disabled={disabled}
-          value={model || models[0]?.id || ''}
-          onValueChange={onModelChange}
-        >
-          <SelectTrigger id={`${id}-model`} className='w-full min-w-0'>
-            <SelectValue placeholder='选择模型' />
-          </SelectTrigger>
-          <SelectContent>
-            {missingModel ? (
-              <SelectItem value={model}>{model}</SelectItem>
-            ) : null}
-            {models.map((m) => (
-              <SelectItem key={m.id} value={m.id}>
-                {m.label || m.display_name || m.id}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        {missingModel && advanced && (
-          <p role='status' className='text-xs text-[color:var(--status-warn)]'>
-            当前模型 {model}{' '}
-            已不在模型列表中。发送前请核对，或改选列表中的模型。
-          </p>
-        )}
-      </div>
-      <div className='space-y-1.5'>
-        <Label htmlFor={`${id}-prompt`}>测试提示词</Label>
-        <Textarea
-          id={`${id}-prompt`}
-          disabled={disabled}
-          value={prompt}
-          onChange={(event) => onPromptChange(event.target.value)}
-        />
-      </div>
-      {advanced ? (
-        <details className='space-y-3 rounded-md border p-3'>
-          <summary className='cursor-pointer font-medium'>调整测试参数</summary>
-          {thinking}
-          {advanced}
-        </details>
-      ) : (
-        thinking
-      )}
-    </>
-  )
-}
 
 export function VmTestTab(props: VmTestTabProps) {
   return (
@@ -194,6 +66,11 @@ export function VmTestTab(props: VmTestTabProps) {
 export function VmTestPanel(props: VmTestTabProps & { className?: string }) {
   const {
     vm,
+    models,
+    model,
+    prompt,
+    maxTokens,
+    reasoningEffort,
     credType,
     isCodex = false,
     dataplane,
@@ -201,6 +78,10 @@ export function VmTestPanel(props: VmTestTabProps & { className?: string }) {
     result,
     running,
     modelsRefreshing,
+    onModelChange,
+    onPromptChange,
+    onMaxTokensChange,
+    onReasoningEffortChange,
     onTest,
     onRefreshModels,
     canRefreshModels = true,
@@ -209,86 +90,113 @@ export function VmTestPanel(props: VmTestTabProps & { className?: string }) {
 
   return (
     <>
-      <div className={props.className}>
-        <div className='space-y-3'>
-          <p className='flex items-start gap-2'>
-            {props.noticeIcon}
-            发送一条真实测试对话，将消耗少量上游额度。确认提交后才会发出请求。
-          </p>
-          {props.modelsError && (
-            <p role='alert' className='text-destructive'>
-              {props.modelsError}
-            </p>
-          )}
-          <VmTestParameters
-            {...props}
-            disabled={running}
-            advanced={
-              <>
-                <div className='space-y-1'>
-                  <Label>凭证</Label>
-                  <p className='text-xs text-muted-foreground'>
-                    {isCodex
-                      ? 'GPT OAuth · Codex kernel / OpenAI Responses'
-                      : credType === 'none'
-                        ? '无凭证 · 测试会被拒绝，请先导入凭证'
-                        : `${props.credentialLabel}${
-                            credType === 'setup-token' || credType === 'apikey'
-                              ? ' · 按通用兼容接口测试，不要求官方 Claude Code 客户端特征'
-                              : ' · 按官方 Claude Code 请求形态测试'
-                          }`}
-                  </p>
-                </div>
-                {isCodex ? null : (
-                  <div className='space-y-1'>
-                    <Label>内核</Label>
-                    <p className='text-xs text-muted-foreground'>
-                      {kernelRouteLabel(dataplane, cragKernelVersion)}。
-                      {kernelRouteHint(dataplane, cragKernelVersion)}
-                    </p>
-                  </div>
-                )}
-                {canRefreshModels && (
-                  <Button
-                    variant='outline'
-                    disabled={running}
-                    onClick={onRefreshModels}
-                    loading={modelsRefreshing}
-                  >
-                    <RefreshCw />
-                    刷新模型
-                  </Button>
-                )}
-              </>
-            }
-          />
-          <VmDialogActions pending={running || props.schedulePending}>
-            <Button
-              onClick={onTest}
-              disabled={
-                running || props.schedulePending || !props.prompt.trim()
-              }
-              loading={running}
+      <Card className={props.className}>
+        <CardHeader className='pb-2'>
+          <CardTitle className='text-sm'>发一条测试对话</CardTitle>
+        </CardHeader>
+        <CardContent className='space-y-3 pt-0'>
+          <div className='space-y-1.5'>
+            <Label>模型</Label>
+            <Select
+              value={model || models[0]?.id || ''}
+              onValueChange={onModelChange}
             >
-              发送测试
-            </Button>
-          </VmDialogActions>
-          {(running || result) && (
-            <div role={result && !result.ok ? 'alert' : 'status'}>
-              <TestChatResultCard
-                bindings={props.resultBindings}
-                result={result}
-                running={running}
-                vm={vm}
+              <SelectTrigger>
+                <SelectValue placeholder='选择模型' />
+              </SelectTrigger>
+              <SelectContent>
+                {models.map((m) => (
+                  <SelectItem key={m.id} value={m.id}>
+                    {m.label || m.display_name || m.id}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <div className='space-y-1.5'>
+            <Label>Prompt</Label>
+            <Textarea
+              value={prompt}
+              onChange={(event) => onPromptChange(event.target.value)}
+            />
+          </div>
+          <div className='space-y-1.5'>
+            <Label>{isCodex ? '思考档位' : '思考预算'}</Label>
+            {isCodex ? (
+              <Select
+                value={reasoningEffort}
+                onValueChange={onReasoningEffortChange}
+              >
+                <SelectTrigger className='w-40'>
+                  <SelectValue placeholder='medium' />
+                </SelectTrigger>
+                <SelectContent>
+                  {CODEX_EFFORTS.map((item) => (
+                    <SelectItem key={item.id} value={item.id}>
+                      {item.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            ) : (
+              <Input
+                type='number'
+                min={1}
+                max={128000}
+                className='w-32'
+                value={maxTokens}
+                onChange={(event) => {
+                  const value = Number(event.target.value)
+                  onMaxTokensChange(
+                    !Number.isFinite(value) || value <= 0
+                      ? 8192
+                      : Math.min(128000, Math.max(1, Math.floor(value)))
+                  )
+                }}
               />
+            )}
+          </div>
+          <div className='space-y-1'>
+            <Label>凭证</Label>
+            <p className='text-xs text-muted-foreground'>
+              {isCodex
+                ? 'GPT OAuth · Codex kernel / OpenAI Responses'
+                : credType === 'none'
+                  ? '无凭证 · 测试会被拒绝，请先导入凭证'
+                  : `${credTypeLabel(credType)}${
+                      credType === 'setup-token' || credType === 'apikey'
+                        ? ' · 按通用兼容接口测试，不要求官方 Claude Code 客户端特征'
+                        : ' · 按官方 Claude Code 请求形态测试'
+                    }`}
+            </p>
+          </div>
+          {isCodex ? null : (
+            <div className='space-y-1'>
+              <Label>内核</Label>
+              <p className='text-xs text-muted-foreground'>
+                {kernelRouteLabel(dataplane, cragKernelVersion)}。
+                {kernelRouteHint(dataplane, cragKernelVersion)}
+              </p>
             </div>
           )}
-          <details className='space-y-3 rounded-md border p-3'>
-            <summary className='cursor-pointer font-medium'>定时测试</summary>
-            {schedule}
-          </details>
-        </div>
-      </div>
+          <div className='flex gap-2'>
+            <Button onClick={onTest} disabled={running} loading={running}>
+              开始测试
+            </Button>
+            {canRefreshModels ? (
+              <Button
+                variant='ghost'
+                onClick={onRefreshModels}
+                loading={modelsRefreshing}
+              >
+                刷新列表
+              </Button>
+            ) : null}
+          </div>
+          {schedule}
+        </CardContent>
+      </Card>
+      <TestChatResultCard result={result} running={running} vm={vm} />
     </>
   )
 }

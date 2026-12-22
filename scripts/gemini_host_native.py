@@ -868,6 +868,7 @@ _UPSTREAM_403_REASON_TOKENS = (
     "UNSUPPORTED_REGION",
     "LOCATION_NOT_SUPPORTED",
     "USER_LOCATION_UNSUPPORTED",
+    "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT",
 )
 
 _GRPC_STATUS_TO_HTTP = {
@@ -1146,15 +1147,36 @@ def _extract_crag_error_fields(payload):
     }
 
 
+_GOOGLE_BAN_REASONS = ("ACCOUNT_SUSPENDED", "GEMINI_ACCOUNT_SUSPENDED", "TOS_VIOLATION")
+
+
 def _payload_upstream_reason(payload, extracted=None):
     if not isinstance(payload, dict):
         return None
     info = extracted or _extract_crag_error_fields(payload)
-    for cand in [info["upstream_reason"], *info["detail_reasons"], info["code"]]:
-        if isinstance(cand, str) and cand.strip():
-            upper = cand.strip().upper()
-            if upper in _UPSTREAM_403_REASON_TOKENS:
-                return upper
+    nested = payload.get("error") if isinstance(payload.get("error"), dict) else None
+    if nested is None and isinstance(payload.get("response"), dict) and isinstance(payload["response"].get("error"), dict):
+        nested = payload["response"]["error"]
+    nested = nested or {}
+    # Collect every structured reason first: an explicit ban code wins wherever it sits, so the
+    # client-terms signal can never mask it. Other reasons keep their first-seen order.
+    reasons = [
+        cand.strip().upper()
+        for cand in (
+            info["upstream_reason"],
+            nested.get("reason"),
+            nested.get("reasonCode"),
+            *info["detail_reasons"],
+            info["code"],
+        )
+        if isinstance(cand, str) and cand.strip()
+    ]
+    for ban in _GOOGLE_BAN_REASONS:
+        if ban in reasons:
+            return ban
+    for upper in reasons:
+        if upper in _UPSTREAM_403_REASON_TOKENS:
+            return upper
     if isinstance(info["upstream_reason"], str) and info["upstream_reason"].strip():
         return info["upstream_reason"].strip().upper()
     for val in (payload.get("message"), payload.get("error"), info["message"]):
@@ -1226,6 +1248,9 @@ def _map_effective_403(payload, message, extracted=None, *, make_err=None):
         return _build("gemini_auth_failed", 403, message, upstream_reason=reason or "AUTH_FAILED")
     if code == "gemini_account_suspended" or reason in ("ACCOUNT_SUSPENDED", "GEMINI_ACCOUNT_SUSPENDED"):
         return _build("gemini_account_suspended", 403, message, upstream_reason=reason or "ACCOUNT_SUSPENDED")
+    if reason == "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT":
+        # Terms the client cannot present, not a TOS violation: never read it as a ban.
+        return _build("gemini_client_unsupported", 403, message, upstream_reason=reason)
     is_tos_text = bool(_TOS_DISABLED_TEXT_RE.search(hay))
     if (
         code == "gemini_account_ineligible"

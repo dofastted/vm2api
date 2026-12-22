@@ -444,6 +444,7 @@ export function isConfirmedPermanentBan403(failure, code = String(failure?.code 
     .trim()
     .toUpperCase()
   if (reasonUpper === 'ACCOUNT_SUSPENDED') return true
+  if (reasonUpper === 'GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT') return false
   const message = String(failure?.message || '')
   if (code === 'gemini_account_ineligible') {
     if (reasonUpper === 'TOS_VIOLATION') return true

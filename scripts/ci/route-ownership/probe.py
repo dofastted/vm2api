@@ -22,7 +22,7 @@ import sys
 import urllib.parse
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
-SEGMENTS = {'id', 'cid', 'runId', 'model', 'keyId', 'sessionId', 'hash'}
+SEGMENTS = {'id', 'cid', 'runId', 'model', 'keyId', 'sessionId', 'hash', 'file_id'}
 
 
 # Paths nobody registered: counted as unregistered on every mode, forwarded to Node only in node mode.

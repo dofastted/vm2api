@@ -26,6 +26,7 @@ use crate::policy::RefusalPolicy;
 use crate::store::{RiskReads, RiskWrites};
 use crate::upstream::is_upstream_refusal;
 use crate::writer::RiskWriter;
+use gateway_store::REFUSAL_GUARD_TTL_MS;
 use gateway_store::vm2_risk_repo::js_compat::iso_from_ms;
 use gateway_store::vm2_risk_repo::policy_device_cooldowns::{
     CooldownRecord, ViolationInput as CooldownViolation,
@@ -34,6 +35,7 @@ use gateway_store::vm2_risk_repo::refusal_device_blocks::TimedBlockInput;
 use gateway_store::vm2_risk_repo::refusal_guards::RememberInput;
 use sha2::{Digest, Sha256};
 use vm2_jscompat::json::Value;
+use vm2_review::refusal::is_low_signal_request;
 
 /// The request as the gate sees it (`inbound`, the converted `body` when it differs, lower-cased
 /// `headers` object).
@@ -209,7 +211,13 @@ pub fn match_stored_refusal(
             });
         }
     }
-    if !opts.use_fingerprints {
+    // Device enforcement above does not depend on stored prompt guards.
+    // Avoid normalizing the entire request when nothing can match it.
+    if !opts.use_fingerprints || !index.has_guard_records() {
+        return None;
+    }
+    // Rows stored before low-signal text was filtered out must not block anyone either.
+    if is_low_signal_request(Some(req.inbound), req.body) {
         return None;
     }
     let fingerprint = opts
@@ -226,7 +234,7 @@ pub fn match_stored_refusal(
             row: Some(guard_record_value(&rec)),
         });
     }
-    if !opts.similarity_enabled {
+    if !opts.similarity_enabled || !index.has_guard_signatures() {
         return None;
     }
     let signature = refusal_request_signature(req.inbound, req.body)?;
@@ -398,6 +406,7 @@ pub async fn commit_protocol_block(
     policy: &RefusalPolicy,
     request_id: Option<&str>,
     jev_penalty: bool,
+    low_signal: bool,
 ) -> Disposition {
     let device_id = opt(&decision.device_id);
     let reject = |strikes: Option<f64>| {
@@ -454,7 +463,7 @@ pub async fn commit_protocol_block(
         }
     }
 
-    if decision.remember && policy.enabled {
+    if decision.remember && policy.enabled && !low_signal {
         if let Some(fp) = &fingerprint {
             let _ = writer
                 .guard_remember(RememberInput {
@@ -463,7 +472,9 @@ pub async fn commit_protocol_block(
                     request_id: request_id.filter(|r| !r.is_empty()).map(str::to_string),
                     error_message: decision.error_message.clone().filter(|m| !m.is_empty()),
                     preview: decision.preview.clone().filter(|p| !p.is_empty()),
-                    expires_at: None,
+                    expires_at: Some(iso_from_ms(
+                        vm2_jscompat::time::now_millis() as i64 + REFUSAL_GUARD_TTL_MS,
+                    )),
                     signature: decision.signature.clone().filter(|s| !s.is_empty()),
                     chunk_signatures: None,
                 })
@@ -598,7 +609,15 @@ pub async fn commit_and_stamp(
     jev_penalty: bool,
     req: &RequestView<'_>,
 ) -> Disposition {
-    let mut d = commit_protocol_block(writer, decision, policy, request_id, jev_penalty).await;
+    let mut d = commit_protocol_block(
+        writer,
+        decision,
+        policy,
+        request_id,
+        jev_penalty,
+        is_low_signal_request(Some(req.inbound), req.body),
+    )
+    .await;
     if d.device_id.is_none() {
         d.device_id = opt(&req.device_id());
     }
@@ -651,6 +670,9 @@ pub async fn remember_refusal(
         return none;
     }
     let req = input.req;
+    if is_low_signal_request(Some(req.inbound), req.body) {
+        return none;
+    }
     let fingerprint = js::as_str(get(input.log_bag, "refusal_fingerprint"))
         .filter(|s| !s.is_empty())
         .map(rs)
@@ -678,11 +700,13 @@ pub async fn remember_refusal(
                 .map(str::to_string),
             error_message: js::truthy(error_message).then(|| rs(&js::string(error_message))),
             preview: Some(refusal_preview(req.body(), Some(req.inbound))).filter(|p| !p.is_empty()),
-            expires_at: if content_refusal || ttl <= 0.0 {
-                None
-            } else {
-                Some(iso_from_ms(now + ttl as i64))
-            },
+            expires_at: Some(iso_from_ms(
+                now + if ttl > 0.0 {
+                    ttl as i64
+                } else {
+                    REFUSAL_GUARD_TTL_MS
+                },
+            )),
             signature: refusal_prompt_signature(req.inbound, req.body),
             chunk_signatures: None,
         })
@@ -734,3 +758,7 @@ pub fn match_value(m: &RefusalMatch) -> Value {
     }
     o.set("row", m.row.clone().unwrap_or(Value::Null)).done()
 }
+
+#[cfg(test)]
+#[path = "gate_tests.rs"]
+mod tests;

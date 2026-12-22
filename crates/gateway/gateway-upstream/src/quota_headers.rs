@@ -1306,6 +1306,15 @@ fn auth_dead_classification_reason(raw: &str, text_lower: &str) -> CompactString
     }
 }
 
+/// Google's structured `GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT` (often worded "Terms of service ...
+/// not supported by this client"): the calling client cannot present the account's terms. It is
+/// not a suspension, so it wins over the "terms of service" prose unless an explicit ban code
+/// (`TOS_VIOLATION`, `ACCOUNT_SUSPENDED`, ...) is present as well.
+pub(crate) fn is_google_client_terms_rejection(text_lower: &str) -> bool {
+    text_lower.contains("google_tos_not_supported_by_client")
+        && !is_structured_permanent_ban_code(text_lower)
+}
+
 pub(crate) fn is_wording_only_ban_text(text_lower: &str) -> bool {
     is_permanent_ban_text(text_lower)
         && !is_grant_revoked(text_lower)
@@ -1327,6 +1336,10 @@ pub(crate) fn extract_structured_upstream_reason(text_lower: &str) -> Option<Com
         || text_lower.contains("verify your account")
     {
         Some(CompactString::const_new("VALIDATION_REQUIRED"))
+    } else if is_google_client_terms_rejection(text_lower) {
+        Some(CompactString::const_new(
+            "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT",
+        ))
     } else if text_lower.contains("tos_violation")
         || text_lower.contains("account_tos_disabled")
         || text_lower.contains("terms of service")
@@ -1349,7 +1362,8 @@ pub(crate) fn extract_structured_upstream_reason(text_lower: &str) -> Option<Com
 pub(crate) fn is_permanent_ban_text(text_lower: &str) -> bool {
     is_org_disabled(text_lower)
         || is_grant_revoked(text_lower)
-        || is_google_permanent_ban_text(text_lower)
+        || (is_google_permanent_ban_text(text_lower)
+            && !is_google_client_terms_rejection(text_lower))
 }
 
 fn is_google_auth_dead_403(text_lower: &str) -> bool {
@@ -2220,6 +2234,25 @@ pub fn classify_gemini_upstream_response(
         };
     }
 
+    if code == 403 && is_google_client_terms_rejection(&text_lower) {
+        // Recoverable: stop scheduling this account until the client is changed, never a ban.
+        return UpstreamHttpClassification {
+            error_class: ErrorClass::AuthError,
+            retryable: true,
+            retry_same_account: false,
+            auth_dead: true,
+            refusal: false,
+            reason: CompactString::const_new("gemini_client_unsupported"),
+            retry_after_sec,
+            wording_only_ban: false,
+            upstream_reason: Some(CompactString::const_new(
+                "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT",
+            )),
+            action_url: extract_google_action_url(raw),
+            ..Default::default()
+        };
+    }
+
     if is_permanent_ban_text(&text_lower) {
         return UpstreamHttpClassification {
             error_class: ErrorClass::PermanentBan,
@@ -2618,6 +2651,7 @@ pub(crate) fn apply_response_at(
                 Some(CompactString::const_new("verification_required"))
             }
             "gemini_location_unsupported" => Some(CompactString::const_new("location_unsupported")),
+            "gemini_client_unsupported" => Some(CompactString::const_new("client_unsupported")),
             _ => auth_dead_reason,
         };
     }

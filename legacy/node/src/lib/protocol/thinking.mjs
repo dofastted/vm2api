@@ -324,10 +324,14 @@ export function ensureUnofficialEffortHigh(body = {}) {
 // Same order as cli-node getDefaultEffortForModel: longer ids first.
 const CATALOG_EFFORT = [
   ['haiku-5', 'medium'],
+  ['sonnet-5-6', 'medium'],
+  ['sonnet-5.6', 'medium'],
   ['sonnet-5-5', 'medium'],
   ['sonnet-5', 'high'],
   ['sonnet-4-6', 'high'],
   ['opus-5-5', 'medium'],
+  ['opus-5-6', 'medium'],
+  ['opus-5.6', 'medium'],
   ['opus-5', 'high'],
   ['opus-4-8', 'high'],
   ['opus-4-7', 'xhigh'],

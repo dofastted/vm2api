@@ -315,7 +315,7 @@ Node 兼容入口收到上一轮带显式 ID 的多工具调用结果时，要�
 - **本地文件一律拒绝**：`file:`、绝对/相对路径（`/`、`./`、`../`、`~/`）、UNC（`\\`）、盘符路径（`C:\`、`C:/`）作为媒体引用时不读盘、不外发；`file_data` 只接受 base64 或 `data:` URL，其他 `scheme://` 拒绝。
 - **Codex 出站**：
   - 音频 base64 发 `{"type":"input_audio","audio_url":"data:<mime>;base64,…"}`。MIME 归一为 `audio/wav`、`audio/mpeg`、`audio/mp4`、`audio/webm`、`audio/ogg` 五种；超过 50 MiB 或 base64 非法时，改发官方占位文本。
-  - 音频 `file_id` 发 `{"type":"input_audio","file_id":"…"}`；通过网关 `POST /v1/files` 上传的 `file_id` 由进程内有界 TTL 归属表强制同 Key 校验（跨 Key 返回 `403 file_access_denied`）并钉选回原上传 Codex 账号。
+  - 音频 `file_id` 发 `{"type":"input_audio","file_id":"…"}`；通过网关 `POST /v1/files` 上传的 `file_id` 由 24 小时归属登记（Redis，未配置时为进程内表）强制同 Key 校验（跨 Key 返回 `403 file_access_denied`）并钉选回原上传 Codex 账号。
   - 工具结果中的音频留在 `function_call_output` 的输出数组里。
   - 视频没有 `input_video`，按 `input_file` 发送。
 - **Codex 内核 ABI 2 `/files` 与 `/realtime` 桥接**：
