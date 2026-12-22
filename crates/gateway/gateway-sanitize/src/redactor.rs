@@ -583,14 +583,7 @@ impl NativeRedactor {
         counter: &mut usize,
     ) -> Cow<'a, str> {
         if let Ok(mut parsed) = serde_json::from_str::<Value>(args_json) {
-            if self.mask_json_value(
-                &mut parsed,
-                id_map,
-                counter,
-                "",
-                CodexFileScope::Mention,
-                ImageField::Other,
-            ) {
+            if self.mask_json_value(&mut parsed, id_map, counter, "", CodexFileScope::Mention) {
                 if let Ok(serialized) = serde_json::to_string(&parsed) {
                     return Cow::Owned(serialized);
                 }
@@ -624,14 +617,7 @@ impl NativeRedactor {
             return Ok(());
         }
         let mut counter = 1usize;
-        self.mask_json_value(
-            val,
-            id_map,
-            &mut counter,
-            "",
-            CodexFileScope::Body,
-            ImageField::Body,
-        );
+        self.mask_json_value(val, id_map, &mut counter, "", CodexFileScope::Body);
         Ok(())
     }
 
@@ -667,11 +653,10 @@ impl NativeRedactor {
         counter: &mut usize,
         key: &str,
         scope: CodexFileScope,
-        image: ImageField,
     ) -> bool {
         match val {
             Value::String(s) => {
-                if scope.references_file(key, s) || image.is_data(s) {
+                if scope.references_file(key, s) {
                     return false;
                 }
                 if let Cow::Owned(masked) = self.mask_plain_slice(s, id_map, counter) {
@@ -684,7 +669,7 @@ impl NativeRedactor {
             Value::Array(arr) => {
                 let mut changed = false;
                 for elem in arr {
-                    if self.mask_json_value(elem, id_map, counter, key, scope, image) {
+                    if self.mask_json_value(elem, id_map, counter, key, scope) {
                         changed = true;
                     }
                 }
@@ -695,8 +680,19 @@ impl NativeRedactor {
                 let past_search =
                     map.get("type").and_then(Value::as_str) == Some("file_search_call");
                 for (key, v) in map.iter_mut() {
+                    // Image payloads are opaque. The same keys in prompt variables and
+                    // tool arguments still carry user text.
+                    if matches!(
+                        (scope, key.as_str()),
+                        (
+                            CodexFileScope::Body,
+                            "image" | "images" | "mask" | "reference_images"
+                        ) | (CodexFileScope::Body | CodexFileScope::Content, "image_url")
+                    ) {
+                        continue;
+                    }
                     let child = scope.field(key, past_search);
-                    if self.mask_json_value(v, id_map, counter, key, child, image.field(key)) {
+                    if self.mask_json_value(v, id_map, counter, key, child) {
                         changed = true;
                     }
                 }
@@ -826,51 +822,6 @@ struct CandidateMatch {
     end: usize,
     label: String,
 }
-
-// Image edits can carry data URIs or a Gemini source.data payload. Identical
-// strings in prompts and tool arguments are still user text.
-#[derive(Clone, Copy)]
-enum ImageField {
-    Body,
-    Entry,
-    ImageUrl,
-    Url,
-    Source,
-    Data,
-    Other,
-}
-
-impl ImageField {
-    fn field(self, key: &str) -> Self {
-        match (self, key) {
-            (Self::Body, "image" | "images" | "mask" | "reference_images") => Self::Entry,
-            (Self::Body | Self::Entry, "image_url") => Self::ImageUrl,
-            (Self::Entry | Self::ImageUrl, "url") => Self::Url,
-            (Self::Entry, "source") => Self::Source,
-            (Self::Source, "data") => Self::Data,
-            _ => Self::Other,
-        }
-    }
-
-    fn is_data(self, value: &str) -> bool {
-        let value = value.trim();
-        match self {
-            Self::Entry | Self::ImageUrl | Self::Url => {
-                value.contains(':') && IMAGE_BASE64.is_match(value)
-            }
-            Self::Data => IMAGE_BASE64.is_match(value),
-            _ => false,
-        }
-    }
-}
-
-static IMAGE_BASE64: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"\A(?i-u:data:image/[a-z0-9.+_-]+(?:;[a-z0-9.+_-]+=[a-z0-9.+_-]+)*;base64,)?",
-        r"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{3}=?|[A-Za-z0-9+/]{2}(?:==)?)\z"
-    ))
-    .unwrap()
-});
 
 static RE_EXISTING_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\[\[KIN_REDACT_[0-9]{1,8}\]\]|\[REDACTED_[A-Z0-9_]+_[0-9]{1,8}\]").unwrap()

@@ -86,27 +86,43 @@ fn panel_redaction_preserves_action_references_and_image_data_only() {
     let uri = format!("data:image/png;base64,{data}");
     let mut body = json!({
         "file_id": "file_abcdefgh", "file_ids": ["file_abcdefgh"],
+        "image": data, "image_url": "data: file_abcdefgh",
         "images": [
-            {"image_url": "sediment://file_abcdefgh"}, {"image_url": uri},
+            {"image_url": "sediment://file_abcdefgh"}, {"image_url": data},
             {"source": {"type": "base64", "media_type": "image/png", "data": data}}
         ],
-        "reference_images": [uri],
-        "mask": {"image_url": {"url": uri}}, "image": "data: file_abcdefgh",
-        "prompt": uri, "instructions": data, "text": "sediment://file_abcdefgh",
-        "metadata": {"file_id": "file_abcdefgh"},
-        "tools": [{"arguments": {"file_id": "file_abcdefgh", "image_url": uri}}]
+        "reference_images": [uri], "mask": {"image_url": {"url": uri}},
+        "input": [{"content": [{"image_url": data}]}],
+        "prompt": {"variables": {"image_url": data}}, "instructions": data,
+        "text": "sediment://file_abcdefgh", "metadata": {"file_id": "file_abcdefgh", "image_url": data},
+        "tools": [{"arguments": {"file_id": "file_abcdefgh", "image_url": data}}]
     });
     let original = body.clone();
     prepare_redacted_action_body(&routing, &mut body).unwrap();
-    for key in ["file_id", "file_ids", "images", "mask", "reference_images"] {
+    for key in [
+        "file_id",
+        "file_ids",
+        "image",
+        "images",
+        "mask",
+        "reference_images",
+        "image_url",
+        "input",
+    ] {
         assert_eq!(body[key], original[key]);
     }
-    for key in ["prompt", "instructions", "text", "metadata", "image"] {
-        assert!(body[key].to_string().contains("[REDACTED_"));
+    for value in [
+        &body["instructions"],
+        &body["text"],
+        &body["metadata"]["file_id"],
+    ] {
+        assert!(value.as_str().unwrap().contains("[REDACTED_"));
     }
     let arguments = &body["tools"][0]["arguments"];
     assert_eq!(arguments["file_id"], body["metadata"]["file_id"]);
-    assert_eq!(arguments["image_url"], body["prompt"]);
+    for field in [&body["prompt"]["variables"], &body["metadata"], arguments] {
+        assert_eq!(field["image_url"], body["instructions"]);
+    }
 }
 
 #[test]
