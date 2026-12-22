@@ -809,6 +809,9 @@ impl PrefsError {
 
 pub struct SlotPrefs {
     settings: Option<Arc<dyn SettingsKv>>,
+    // All slots share one settings row. Serialize read/modify/enqueue across
+    // environment IDs so the ordered PG writer always sees a cumulative map.
+    slot_write: Mutex<()>,
     memory: Mutex<Map<String, Value>>,
     memory_config: Mutex<Value>,
 }
@@ -869,6 +872,7 @@ impl SlotPrefs {
         cfg.insert("telemetry_enabled".into(), Value::Bool(true));
         Self {
             settings,
+            slot_write: Mutex::new(()),
             memory: Mutex::new(Map::new()),
             memory_config: Mutex::new(Value::Object(cfg)),
         }
@@ -946,6 +950,7 @@ impl SlotPrefs {
         if env_id.is_empty() {
             return Ok(self.resolved(env_id));
         }
+        let _write = self.slot_write.lock();
         let mut store = self.read_all();
         let mut cur = sanitize_entry(store.get(env_id));
         if let Some(v) = update.get("schedulable") {
@@ -1076,13 +1081,14 @@ impl SlotPrefs {
                 }
             }
         }
+        let resolved = format_resolved(&format_raw(&cur), &self.get_config());
         if cur.is_empty() {
             store.shift_remove(env_id);
         } else {
             store.insert(env_id.to_owned(), Value::Object(cur));
         }
         self.write_all(store);
-        Ok(self.resolved(env_id))
+        Ok(resolved)
     }
 
     /// `setAutoStop(envId, autoStop)`.
@@ -1103,6 +1109,7 @@ impl SlotPrefs {
         if env_id.is_empty() {
             return;
         }
+        let _write = self.slot_write.lock();
         let mut store = self.read_all();
         if store.shift_remove(env_id).is_none() {
             return;
@@ -1344,5 +1351,24 @@ mod snapshot_tests {
         assert_eq!(stored["env-b"]["schedulable"], false, "{stored}");
         assert_eq!(stored["env-b"]["display_name"], "B-renamed", "{stored}");
         assert_eq!(kv.writes.load(std::sync::atomic::Ordering::SeqCst), 1);
+        std::thread::scope(|scope| {
+            for id in ["env-a", "env-b", "env-c"] {
+                let prefs = &prefs;
+                scope.spawn(move || {
+                    prefs
+                        .patch(
+                            id,
+                            &Map::from_iter([("schedulable".into(), Value::Bool(false))]),
+                        )
+                        .unwrap();
+                });
+            }
+        });
+        let stored = kv.get(GEMINI_SLOT_PREFS_KEY).unwrap();
+        assert!(
+            ["env-a", "env-b", "env-c"]
+                .iter()
+                .all(|id| stored[*id]["schedulable"] == false)
+        );
     }
 }

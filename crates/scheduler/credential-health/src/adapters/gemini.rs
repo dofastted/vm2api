@@ -62,22 +62,9 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
         }
         return origin.observation(signals);
     }
-    if revoked
-        || (status == Some(401)
-            && matches!(
-                http.error_code.as_deref(),
-                Some("reauth_required" | "oauth_refresh_failed" | "gemini_account_reauth_required")
-            ))
-    {
+    if revoked {
         return origin.observation(vec![tested(
-            Signal::account(Reauth).with_message(Some(
-                if revoked {
-                    "invalid_grant"
-                } else {
-                    "reauth_required"
-                }
-                .to_owned(),
-            )),
+            Signal::account(Reauth).with_message(Some("invalid_grant".into())),
         )]);
     }
     if let Some(path) = http.path_failure() {

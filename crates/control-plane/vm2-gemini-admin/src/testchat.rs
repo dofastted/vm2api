@@ -558,17 +558,23 @@ impl TestRuns {
                     body.clone(),
                 )
                 .await;
-                let unauthorized = {
+                let (unauthorized, worker_only) = {
                     let state = r.lock();
-                    state
-                        .evidence
-                        .as_ref()
-                        .or(state.sse_error.as_ref())
-                        .is_some_and(|e| {
-                            e["http_status"] == 401
-                                && e["upstream_reason"] != "invalid_grant"
-                                && e["error_code"] != "invalid_grant"
-                        })
+                    let evidence = state.evidence.as_ref().or(state.sse_error.as_ref());
+                    let unauthorized = evidence.is_some_and(|e| {
+                        e["http_status"] == 401
+                            && ![&e["upstream_reason"], &e["error_code"]]
+                                .iter()
+                                .filter_map(|code| code.as_str())
+                                .any(|code| {
+                                    code.eq_ignore_ascii_case("invalid_grant")
+                                        || code == "oauth_revoked"
+                                })
+                    });
+                    (
+                        unauthorized,
+                        evidence.is_some_and(|e| e["upstream_status_source"] == "worker_http"),
+                    )
                 };
                 if !unauthorized {
                     return;
@@ -591,17 +597,18 @@ impl TestRuns {
                         execute(r.clone(), post, url, headers, body).await;
                     }
                     Ok(res)
-                        if res["error_code"] == "invalid_grant" || res["http_status"] == 401 =>
+                        if matches!(
+                            res["error_code"].as_str(),
+                            Some("invalid_grant" | "oauth_revoked")
+                        ) =>
                     {
                         r.lock().evidence = Some(
-                            serde_json::json!({"http_status":401,"error_code":"oauth_refresh_failed", "upstream_reason":res["error_code"]}),
+                            serde_json::json!({"http_status":401,"error_code":res["error_code"]}),
                         );
                     }
-                    Ok(res) if res["ok"] == true && res["skipped"] != true => {
-                        r.lock().evidence = Some(
-                            serde_json::json!({"http_status":401,"error_code":"oauth_refresh_failed"}),
-                        );
-                    }
+                    // Listing models can succeed without exchanging a token. Keep the
+                    // original 401 eligible for another model test in that case.
+                    Ok(res) if !worker_only && res["ok"] == true => {}
                     _ => {
                         r.lock().evidence = Some(
                             serde_json::json!({"error_code":"transport_error","message":"oauth_refresh_failed"}),

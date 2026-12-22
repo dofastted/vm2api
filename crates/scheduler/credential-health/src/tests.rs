@@ -768,6 +768,16 @@ fn gemini_only_model_tests_admit_and_deadlines_never_auto_release() {
             Schedulability::Eligible
         );
     }
+    let local_failure = step(
+        valid.clone(),
+        test,
+        2,
+        json!({"http_status":401,"error_code":"oauth_refresh_failed"}),
+    );
+    assert!(matches!(
+        verdict(&local_failure, 2).findings[0].recovery,
+        Recovery::Probe { .. }
+    ));
     let revoked = step(
         valid,
         Source::Refresh,
