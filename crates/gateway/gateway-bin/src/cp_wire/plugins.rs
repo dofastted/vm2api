@@ -727,26 +727,31 @@ impl GatewayPlugins {
     }
 
     /// Read the stored translation settings into the engine; run once the store is reachable.
-    /// Every read carries a 5 s timeout. At a promotion the failure mode is stale (review
-    /// 4.1): the last-known `on_failure` applies, nothing leaves for the provider, and the
-    /// background loop retries until a reload succeeds. At boot the failure is milder
-    /// (review 5.1): the engine still holds its defaults — the plugin is off, requests pass
-    /// through untranslated, and a deployment that never opted in sees no 503s — while the
-    /// same background loop retries until the row is readable and the stored settings take
-    /// over.
+    /// Every read carries a 5 s timeout. At a promotion the read goes through the plugin's
+    /// `changes` lock, serialized with panel saves (review 6.2): a read cannot land on
+    /// pre-save data, and a failure marks stale under the same lock. The stale failure mode
+    /// is review 4.1's: the last-known `on_failure` applies, nothing leaves for the
+    /// provider, and the background loop retries until a reload succeeds. At boot the
+    /// failure is milder (review 5.1): the engine still holds its defaults — the plugin is
+    /// off, requests pass through untranslated — while the same loop retries.
     pub async fn load_translation(&self, at_promotion: bool) {
-        let outcome = match tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            self.claude_translation.load(),
-        )
-        .await
-        {
+        let plugin = Arc::clone(&self.claude_translation);
+        let load = async move {
+            if at_promotion {
+                plugin.locked_load().await
+            } else {
+                plugin.load().await
+            }
+        };
+        let outcome = match tokio::time::timeout(std::time::Duration::from_secs(5), load).await {
             Ok(outcome) => outcome,
             Err(_) => Err("translation settings load timed out after 5s".to_owned()),
         };
         match outcome {
             Ok(()) => {}
             Err(error) if at_promotion => {
+                // `locked_load` marks stale itself on a read error; a *timeout* outside it
+                // needs the mark too.
                 self.claude_translation.mark_stale().await;
                 tracing::warn!(
                     %error,

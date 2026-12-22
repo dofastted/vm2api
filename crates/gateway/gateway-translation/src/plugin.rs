@@ -218,6 +218,19 @@ impl Plugin {
         self.load().await.is_ok()
     }
 
+    /// A settings read that must not race a panel save (a promotion's first re-read): the
+    /// same `changes` lock serializes read and save, so whatever the read finds is at least
+    /// as fresh as the last save (review 6.2). `mark_stale` then also runs under the lock,
+    /// so a save queued behind a stuck read cannot be overwritten by stale data either.
+    pub async fn locked_load(&self) -> Result<(), String> {
+        let _change = self.changes.lock().await;
+        let outcome = self.load().await;
+        if outcome.is_err() {
+            self.engine.mark_stale();
+        }
+        outcome
+    }
+
     /// `save(patch)`: apply a panel patch, check it, persist it and make it the settings in force.
     pub async fn update(&self, body: &Value) -> Result<Value, PluginError> {
         let _change = self.changes.lock().await;

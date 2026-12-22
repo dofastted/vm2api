@@ -486,6 +486,15 @@ pub fn prepare(items: &[FlatItem], opts: &Options) -> Result<Current, Translatio
         if !in_source_language {
             continue;
         }
+        // The block really is about to leave (it passed every skip rule and its masked
+        // form goes into `prepared.inputs`): what `mask_text` left outside the markers —
+        // the translatable prose itself — is the envelope check's subject. Any reminder
+        // tag standing there is a broken half: masking it whole is impossible, so the
+        // turn stays home. Judging exactly this text keeps the check in step with
+        // `mask_text` for every input shape (review 6.1); the markers never carry one.
+        if protect::stray_reminder_outside_markers(&masked, &prepared.marker) {
+            return Err(TranslationError::new("translation_envelope"));
+        }
         prepared.slots.push(if i < texts.len() {
             Slot::Text { item: texts[i].0 }
         } else {
@@ -504,18 +513,6 @@ pub fn prepare(items: &[FlatItem], opts: &Options) -> Result<Current, Translatio
             Skip::Unchanged
         };
         return Ok(Current::Skip(skip));
-    }
-    // A `<system-reminder>` envelope that cannot be kept whole — an opening tag without its
-    // id-paired close, or a stray close — makes its block untranslatable: masking it whole
-    // is what keeps its inner context off the wire. The plugin's own envelope rule, so its
-    // own code (review 4.2). Checked only now that something really is about to leave: a
-    // turn that needs no translation is never rejected for mentioning a tag in prose or
-    // code. The whole turn is the scope, typed answers included (review 4.4).
-    if candidates
-        .iter()
-        .any(|text| protect::unpaired_reminder(text))
-    {
-        return Err(TranslationError::new("translation_envelope"));
     }
     prepared.text = string::join(&prepared.inputs, &prepared.boundary);
     if !opts.split && prepared.text.len() > MAX_UNSPLIT {
@@ -1041,14 +1038,27 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "translation_envelope");
+        // A stray closing tag never reaches the provider as prose: `mask_text`'s path rule
+        // takes `/system-reminder` whole as a protected literal, so it travels inside a
+        // marker and comes back byte-exact — nothing leaks, the check correctly stays
+        // quiet, and the prose around it translates.
         let stray_close = "继续优化</system-reminder id=\"abcd0123ef567890\">收尾";
-        let err = run(
+        let Outcome::Translated { items, sent, .. } = run(
             &conversation(vec![FlatItem::user_text(2, stray_close)]),
             Mode::ZhEn,
-            no_call,
+            |text| {
+                text.replace("继续优化", "Continue")
+                    .replace("收尾", "to finish")
+            },
         )
-        .unwrap_err();
-        assert_eq!(err.code, "translation_envelope");
+        .unwrap() else {
+            panic!("the prose around the stray close must translate");
+        };
+        assert!(sent.contains("继续优化"), "{sent:?}");
+        let FlatBlock::Text { text, .. } = &items[2].block else {
+            panic!("a text block");
+        };
+        assert!(text.contains("</system-reminder id=\"abcd0123ef567890\">"));
         // A turn that mentions the tag without needing translation (review 4.2): an
         // English question, or the tag only inside code, is never rejected.
         let english = "Explain <system-reminder> and what it wraps";
