@@ -762,6 +762,7 @@ impl LocalSlots {
         routing: &Value,
         accel: Option<&str>,
         network_mode: Option<String>,
+        vhost_vsock_usable: bool,
     ) -> Result<Value, Value> {
         let root = self.root();
         let models = self
@@ -779,7 +780,7 @@ impl LocalSlots {
             model_policy_models: models.as_ref(),
             process_arch: self.host.process_arch(),
             dev_kvm: self.host.dev_kvm(),
-            vhost_vsock_usable: false,
+            vhost_vsock_usable,
             crag_claude_version: vm2_hostports::slothost::DEFAULT_CRAG_CLAUDE_VERSION,
             host: vm2_slot::kernel_config::HostShape::default(),
             privilege: self.host.privilege(),
@@ -1361,7 +1362,13 @@ impl LocalSlots {
             }
         }
         // :2093 worker files.
-        let worker = match self.worker_files(vm, &routing, kvm.then_some(accel.as_str()), None) {
+        let worker = match self.worker_files(
+            vm,
+            &routing,
+            kvm.then_some(accel.as_str()),
+            None,
+            slot_vsock_usable(vm, &host),
+        ) {
             Ok(w) => w,
             Err(r) => return r,
         };
@@ -1734,11 +1741,16 @@ impl LocalSlots {
         if eg.get("ok") != Some(&Value::Bool(true)) {
             return eg;
         }
-        let worker =
-            match self.worker_files(vm, &routing, None, ex.inspected.info.network_mode.clone()) {
-                Ok(w) => w,
-                Err(r) => return r,
-            };
+        let worker = match self.worker_files(
+            vm,
+            &routing,
+            None,
+            ex.inspected.info.network_mode.clone(),
+            slot_vsock_usable(vm, &host),
+        ) {
+            Ok(w) => w,
+            Err(r) => return r,
+        };
         let mem = vm2_slot::capacity::slot_memory(&js, &rjs);
         self.runtime_patch(vm, Some(&ex.inspected.info), &mem, worker);
         json!({ "ok": true, "action": "reloaded", "runtime": vm["runtime"], "restart_kernel": true })
@@ -1787,6 +1799,12 @@ fn allocate_custom_vsock_cid(
         .cid()
         .and_then(|c| u32::try_from(c).ok())
         .filter(|c| *c >= 1000))
+}
+
+/// Whether the slot's guest kernel is reached over this host's vhost-vsock. Node slots are reached
+/// through their agent instead.
+fn slot_vsock_usable(vm: &Value, host: &HostFacts) -> bool {
+    !truthy(vm.get("node_id")) && host.vhost_vsock_usable
 }
 
 #[cfg(test)]
@@ -1848,6 +1866,7 @@ mod tests {
         fail_sync_for: StdMutex<Vec<PathBuf>>,
         fail_all_sync: std::sync::atomic::AtomicBool,
         layout_caps: StdMutex<Option<Value>>,
+        kvm: std::sync::atomic::AtomicBool,
     }
 
     impl TestBootHost {
@@ -1860,6 +1879,7 @@ mod tests {
                 fail_sync_for: StdMutex::new(Vec::new()),
                 fail_all_sync: std::sync::atomic::AtomicBool::new(false),
                 layout_caps: StdMutex::new(None),
+                kvm: std::sync::atomic::AtomicBool::new(false),
             }
         }
     }
@@ -1997,7 +2017,7 @@ mod tests {
             crate::cp_wire::slotexec::host_facts(&self.root, &self.env)
         }
         fn dev_kvm(&self) -> bool {
-            false
+            self.kvm.load(Ordering::SeqCst)
         }
         fn model_policy_models(&self) -> Option<Value> {
             None
@@ -3506,6 +3526,49 @@ mod tests {
             extract_docker_container_id_from_mountinfo("1 2 0:1 / / rw - tmpfs tmpfs rw\n"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn worker_files_keep_the_vsock_port_of_a_local_custom_kvm_slot() {
+        let root = uniq_temp_dir("vsock-port");
+        let vm_id = "slot-vsock";
+        seed_container_computer(&root, vm_id, "21cf003wus-945ea0");
+        let (slots, host) = build_local_slots(&root, SlotEnv::empty(), &root.join("d.sock"));
+        host.kvm.store(true, Ordering::SeqCst);
+        let mut vm = crag_debian13_docker_vm(vm_id);
+        vm["runtime_type"] = json!("kvm");
+        vm["kvm_mode"] = json!("custom-erofs");
+        let mut facts = host.host_facts();
+        let config = root.join("vms").join(vm_id).join("run").join("kernel.json");
+        let port = || -> Value {
+            let raw = std::fs::read_to_string(&config).unwrap();
+            serde_json::from_str::<Value>(&raw).unwrap()["listen_vsock_port"].clone()
+        };
+        let write = |vm: &Value, facts: &HostFacts| {
+            slots
+                .worker_files(
+                    vm,
+                    &json!({}),
+                    Some("kvm"),
+                    None,
+                    slot_vsock_usable(vm, facts),
+                )
+                .unwrap();
+        };
+
+        facts.vhost_vsock_usable = true;
+        // Boot and reload both rewrite the file: the port is there after each.
+        for _ in 0..2 {
+            write(&vm, &facts);
+            assert_eq!(port(), json!(7070));
+        }
+        facts.vhost_vsock_usable = false;
+        write(&vm, &facts);
+        assert_eq!(port(), Value::Null);
+        facts.vhost_vsock_usable = true;
+        vm["node_id"] = json!("node-1");
+        assert!(!slot_vsock_usable(&vm, &facts));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
