@@ -1475,6 +1475,19 @@ fn validate_afo(
     Ok(a)
 }
 
+#[test]
+fn vm_patch_user_id_alias_wins_over_owner_user_id() {
+    let input = json!({"user_id":"new-owner", "owner_user_id":"legacy-owner"});
+    let changes = validate_afo(
+        input.as_object().unwrap(),
+        &json!({}),
+        PanelRole::Admin,
+        None,
+    )
+    .unwrap();
+    assert_eq!(changes.owner, Some(Some("new-owner".into())));
+}
+
 async fn apply_afo(
     lc: &SlotLifecycle,
     rt: Option<&dyn SlotPatchRuntime>,

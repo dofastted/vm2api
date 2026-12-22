@@ -22,7 +22,9 @@ pub trait ImageKeys: Send + Sync {
 pub(crate) fn admin(auth: &AuthContext) -> bool {
     matches!(
         auth.kind,
-        crate::auth::AuthKind::Session | crate::auth::AuthKind::Master
+        crate::auth::AuthKind::Session
+            | crate::auth::AuthKind::Master
+            | crate::auth::AuthKind::Integration
     ) && auth.identity().role.as_str() == "admin"
 }
 
@@ -466,9 +468,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_direct_admin_can_manage_image_policies() {
+    fn delegated_integration_and_direct_admin_can_manage_image_policies() {
         assert!(admin(&AuthContext::master()));
-        assert!(!admin(&AuthContext::integration()));
+        assert!(admin(&AuthContext::integration()));
         let mut session = AuthContext::master();
         session.kind = crate::auth::AuthKind::Session;
         assert!(admin(&session));

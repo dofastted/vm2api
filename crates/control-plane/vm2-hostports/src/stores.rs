@@ -447,7 +447,7 @@ fn cs(v: Option<&Value>, max: usize) -> Option<String> {
 pub fn resource_tag_key(kind: &str, id: &str) -> Option<String> {
     let k = trim(kind).to_lowercase();
     let rid = trim(id);
-    if !matches!(k.as_str(), "vm" | "gemini") || rid.is_empty() {
+    if !matches!(k.as_str(), "vm" | "gemini" | "endpoint") || rid.is_empty() {
         return None;
     }
     Some(format!("{k}:{rid}"))
