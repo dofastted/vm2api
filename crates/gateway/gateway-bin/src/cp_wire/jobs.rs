@@ -449,7 +449,7 @@ impl vm2_slotjobs::world::EgressPort for ExecEgressPort {
     fn alive<'a>(&'a self, proxy_id: &'a str) -> BoxFut<'a, bool> {
         Box::pin(async move {
             match self.0.exec.get() {
-                Some(exec) => exec.helper_alive(proxy_id),
+                Some(exec) => exec.helper_alive(proxy_id).await,
                 None => true,
             }
         })
@@ -955,10 +955,12 @@ pub fn register(
         Arc::clone(&now),
     );
     let _ = slots.runtime.idle_reload.set(Arc::clone(&idle));
-    let _ = slots.kernel_watch.set(KernelWatchView {
+    let watch_view = KernelWatchView {
         faults: Arc::clone(&faults),
         watchdog: Arc::downgrade(&watchdog),
-    });
+    };
+    let _ = slots.kernel_watch.set(watch_view.clone());
+    let _ = slots.watchdog_port.watch.set(watch_view);
 
     let s9b = s9b_loops(S9bInputs {
         env: i.env,
