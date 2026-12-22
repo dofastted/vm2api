@@ -362,7 +362,7 @@ fn not_session_expiry(status: u16) -> u16 {
 }
 
 /// `fail(res, err)` (never the session-expiry status, see module docs).
-fn fail(e: &ClusterFailure) -> Response {
+pub(super) fn fail(e: &ClusterFailure) -> Response {
     let status = not_session_expiry(e.status);
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     json(
@@ -390,7 +390,7 @@ fn ctx(state: &PanelState) -> Result<Ctx, Box<Response>> {
 
 /// `readBody(req, MAX_BODY)` failures inside `handle()`: an error with `status` that is not a
 /// `ClusterError` → `{ type:'cluster', code:'bad_request', message }` (cluster-routes.mjs:321-327).
-async fn body(body: Body) -> Result<Value, Box<Response>> {
+pub(super) async fn body(body: Body) -> Result<Value, Box<Response>> {
     read_json_body(body, 64 * 1024).await.map_err(|e| {
         let message = e
             .body
@@ -427,7 +427,7 @@ pub fn cluster_not_found() -> Response {
     )
 }
 
-fn query(meta: &RequestMeta, name: &str) -> Option<String> {
+pub(super) fn query(meta: &RequestMeta, name: &str) -> Option<String> {
     url::form_urlencoded::parse(meta.search.trim_start_matches('?').as_bytes())
         .find(|(k, _)| k == name)
         .map(|(_, v)| v.into_owned())
@@ -472,7 +472,7 @@ fn runtime_of(v: Option<&Value>) -> String {
 }
 
 /// `clampInt(v, lo, hi, dflt)` (`Number.parseInt(v, 10)`).
-fn clamp_int(v: Option<&str>, lo: i64, hi: i64, dflt: i64) -> i64 {
+pub(super) fn clamp_int(v: Option<&str>, lo: i64, hi: i64, dflt: i64) -> i64 {
     let Some(s) = v else { return dflt };
     let t = s.trim_start();
     let (neg, digits) = match t.as_bytes().first() {

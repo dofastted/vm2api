@@ -17,7 +17,7 @@ const validation_url =
 
 describe('paid-tier verification link is an action, not an eligibility verdict', () => {
   it('keeps the official action available without claiming the account is blocked', () => {
-    const notice = geminiEligibilityNotice({ validation_url })
+    const notice = geminiEligibilityNotice(null, validation_url)
     expect(notice?.validationUrl).toBe(validation_url)
     expect(notice?.advisory).toBe(true)
     expect(notice?.label).toContain('不代表当前账号不可用')
@@ -79,34 +79,20 @@ describe('paid-tier verification link is an action, not an eligibility verdict',
     expect(panelHtml).not.toContain('border-amber-500/40')
   })
 
-  it('does not resurrect a stale action after a newer successful inference', () => {
+  it('hides metadata actions after a successful model test', () => {
     expect(
       geminiEligibilityNotice(
-        { validation_url, checked_at: '2026-11-25T01:00:00Z' },
         {
-          state: 'completed',
-          finished_at: '2026-11-25T02:00:00Z',
-        }
+          status: 'available',
+          last_test: {
+            model: 'gemini-flash',
+            observed_at_ms: 75000,
+            http_status: 200,
+          },
+        },
+        validation_url
       )
     ).toBeNull()
-    expect(
-      geminiEligibilityNotice(
-        { validation_url, checked_at: '2026-11-25T02:00:00Z' },
-        {
-          state: 'completed',
-          finished_at: '2026-11-25T01:00:00Z',
-        }
-      )?.validationUrl
-    ).toBe(validation_url)
-    expect(
-      geminiEligibilityNotice(
-        { validation_url },
-        {
-          state: 'failed',
-          finished_at: '2026-11-25T02:00:00Z',
-        }
-      )?.validationUrl
-    ).toBe(validation_url)
   })
 
   it('does not display unsafe or missing URLs', () => {
@@ -119,31 +105,30 @@ describe('paid-tier verification link is an action, not an eligibility verdict',
       'https://accounts.google.com/check#fragment',
       'javascript:alert(1)',
     ]) {
-      expect(geminiEligibilityNotice({ validation_url: url })).toBeNull()
+      expect(geminiEligibilityNotice(null, url)).toBeNull()
     }
   })
 
   it('accepts Google Cloud Code Assist signin continue validation URLs and rejects arbitrary continue redirects', () => {
     const realUrl =
       'https://accounts.google.com/v3/signin/continue?plt=AKgnsbu3ZuQGx6YibEZ3zYFj&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini&sarp=1&scc=1&flowName=GlifWebSignIn&authuser'
-    expect(
-      geminiEligibilityNotice({ validation_url: realUrl })?.validationUrl
-    ).toBe(realUrl)
+    expect(geminiEligibilityNotice(null, realUrl)?.validationUrl).toBe(realUrl)
     const badRedirect =
       'https://accounts.google.com/v3/signin/continue?plt=AKgnsbu3&continue=https://evil.example/phish&sarp=1&scc=1&authuser'
-    expect(geminiEligibilityNotice({ validation_url: badRedirect })).toBeNull()
+    expect(geminiEligibilityNotice(null, badRedirect)).toBeNull()
   })
 
   it('preserves blocking notices independently of link availability', () => {
     const blocking = geminiEligibilityNotice({
-      eligibility: 'verification_required',
+      status: 'restricted',
+      reason: 'VALIDATION_REQUIRED',
     })
     expect(blocking?.label).toContain('VALIDATION_REQUIRED')
     expect(blocking?.advisory).toBe(false)
     expect(
       geminiEligibilityNotice({
-        eligibility: 'location_unsupported',
-        validation_url,
+        status: 'restricted',
+        reason: 'UNSUPPORTED_REGION',
       })?.validationUrl
     ).toBeNull()
   })
@@ -156,14 +141,16 @@ describe('paid-tier verification link is an action, not an eligibility verdict',
 
     expect(
       geminiEligibilityNotice({
-        eligibility: 'verification_required',
-        validation_url: realUrl,
+        status: 'restricted',
+        reason: 'VALIDATION_REQUIRED',
+        action_url: realUrl,
       })?.validationUrl
     ).toBe(realUrl)
     expect(
       geminiEligibilityNotice({
-        eligibility: 'verification_required',
-        validation_url: nestedUrl,
+        status: 'restricted',
+        reason: 'VALIDATION_REQUIRED',
+        action_url: nestedUrl,
       })?.validationUrl
     ).toBe(nestedUrl)
 
@@ -177,8 +164,9 @@ describe('paid-tier verification link is an action, not an eligibility verdict',
     ]) {
       expect(
         geminiEligibilityNotice({
-          eligibility: 'verification_required',
-          validation_url: badUrl,
+          status: 'restricted',
+          reason: 'VALIDATION_REQUIRED',
+          action_url: badUrl,
         })?.validationUrl
       ).toBeNull()
     }
@@ -187,8 +175,9 @@ describe('paid-tier verification link is an action, not an eligibility verdict',
       'https://accounts.google.com/v3/signin/continue?plt=AKgnsbu_123&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini&sarp=1&scc=1&flowName=GlifWebSignIn&authuser'
     expect(
       geminiEligibilityNotice({
-        eligibility: 'verification_required',
-        validation_url: bareAuthuser,
+        status: 'restricted',
+        reason: 'VALIDATION_REQUIRED',
+        action_url: bareAuthuser,
       })?.validationUrl
     ).toBe(bareAuthuser)
 
@@ -196,8 +185,9 @@ describe('paid-tier verification link is an action, not an eligibility verdict',
       'https://accounts.google.com/signin/continue?sarp=1&continue=https%3A%2F%2Faccounts.google.com%2FAccountChooser%3Fcontinue%3Dhttps%253A%252F%252Fdevelopers.google.com%252Fgemini-code-assist%252Fauth%252Fauth_success_gemini%26authuser&plt=AKgnsbt7_xyz-123'
     expect(
       geminiEligibilityNotice({
-        eligibility: 'verification_required',
-        validation_url: encodedNestedBareAuthuser,
+        status: 'restricted',
+        reason: 'VALIDATION_REQUIRED',
+        action_url: encodedNestedBareAuthuser,
       })?.validationUrl
     ).toBe(encodedNestedBareAuthuser)
   })

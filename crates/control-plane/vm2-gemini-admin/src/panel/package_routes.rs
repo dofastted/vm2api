@@ -219,18 +219,18 @@ impl GeminiPanel {
             return Ok(fail(400, "invalid_request", "无效的租户用户 ID"));
         }
         if let (Some(o), Some(users)) = (&owner, self.deps.panel_users.as_ref())
-            && !self.allow_external_owner_ids()
+            && !self
+                .deps
+                .supplier_tags
+                .as_ref()
+                .is_some_and(|s| s.allow_external_owner_ids())
             && !users.exists(o)
         {
             return Ok(fail(404, "user_not_found", "user not found"));
         }
         if self.deps.supplier_tags.is_some()
-            && let Err(e) = crate::supplier::parse_tag_input(
-                &opts,
-                owner.as_deref(),
-                self.afo_default_source(),
-                self.now(),
-            )
+            && let Err(e) =
+                crate::supplier::parse_tag_input(&opts, owner.as_deref(), "manual", self.now())
         {
             return Ok(fail(e.status, e.code, e.message));
         }
@@ -409,13 +409,9 @@ impl GeminiPanel {
     ) -> Result<Result<Value, PanelAnswer>, PanelError> {
         let _ = req;
         let pool = self.deps.proxy_pool.clone();
-        let global_fallback = self.allow_platform_proxy_fallback();
-        if want_explicit_auto || (proxy_id.is_empty() && spec.proxy.is_none() && global_fallback) {
-            let allow_fallback = global_fallback || want_explicit_auto;
-            let Some((picked, ip)) = self
-                .reserve_auto_proxy(owner.as_deref(), allow_fallback)
-                .await
-            else {
+        // afoConfig().allow_platform_proxy_fallback is false without the AFO backend mode.
+        if want_explicit_auto {
+            let Some((picked, ip)) = self.reserve_auto_proxy(owner.as_deref()).await else {
                 return Ok(Err(fail(
                     409,
                     "gemini_no_unique_proxy",
@@ -770,24 +766,10 @@ impl GeminiPanel {
         let mut saved_supplier = None;
         if let Some(s) = self.deps.supplier_tags.as_ref() {
             saved_supplier = s
-                .apply_from_body(
-                    &created_id,
-                    options,
-                    owner.as_deref(),
-                    self.afo_default_source(),
-                )
+                .apply_from_body(&created_id, options, owner.as_deref(), "manual")
                 .ok()
                 .flatten();
         }
-        crate::supplier::apply_supplier_default_schedule_level(
-            &self.deps.prefs,
-            &created_id,
-            None,
-            None,
-            saved_supplier.as_ref(),
-            owner.as_deref(),
-            Some(options),
-        );
         if method == "oauth"
             && normalized.is_some()
             && let Some(sub) = self.deps.subscription.as_ref()

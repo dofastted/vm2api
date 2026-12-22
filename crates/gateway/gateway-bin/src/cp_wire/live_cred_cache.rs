@@ -219,7 +219,7 @@ impl LiveCredCache {
         // removes its inflight entry even when every collect awaiting it was dropped.
         let task_state = state.clone();
         let task_key = k.clone();
-        let task = tokio::spawn(async move {
+        let task = vm2_panel::swr::spawn_load(async move {
             let live = run.await;
             let mut g = task_state.lock();
             if !inv.load(Ordering::SeqCst) && start_epoch == g.epoch {
@@ -272,6 +272,73 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    async fn cancelled_dashboard_keeps_admission_in_probe_and_blocking_work() {
+        use std::time::Duration;
+        use vm2_panel::swr::{Loader, PanelCache, admitted_build, spawn_blocking_load};
+
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = permits.clone().acquire_owned().await.unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let probe_gate = Arc::new(tokio::sync::Notify::new());
+        let (release, blocked) = std::sync::mpsc::channel();
+        let blocked = Arc::new(parking_lot::Mutex::new(blocked));
+        let (begin, gate) = (started.clone(), probe_gate.clone());
+        let probe: ProbeFn = Arc::new(move |_| {
+            let (begin, gate, blocked) = (begin.clone(), gate.clone(), blocked.clone());
+            Box::pin(async move {
+                begin.notify_one();
+                gate.notified().await;
+                // The probe exits while its blocking child is still active.
+                drop(spawn_blocking_load(move || {
+                    begin.notify_one();
+                    blocked.lock().recv_timeout(Duration::from_secs(5)).unwrap();
+                }));
+                (json!({"ok":true}), None)
+            })
+        });
+        let cache = Arc::new(LiveCredCache::new(Arc::new(|| 1000.)));
+        let loader: Loader = Arc::new(move || {
+            let (cache, probe) = (cache.clone(), probe.clone());
+            Box::pin(async move {
+                cache
+                    .collect("/test", &[json!({"id":"vm"})], 0., 1, probe)
+                    .await;
+                Ok(json!({}))
+            })
+        });
+        let dashboard = Arc::new(PanelCache::new(Arc::new(|| 1000)));
+        let request = tokio::spawn(admitted_build(permit, async move {
+            let _ = dashboard
+                .swr(
+                    "panel",
+                    &json!({"ep":"dashboard"}),
+                    loader,
+                    5000,
+                    15000,
+                    true,
+                )
+                .await;
+        }));
+        let wait = Duration::from_secs(5);
+        tokio::time::timeout(wait, started.notified())
+            .await
+            .unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        assert_eq!(permits.available_permits(), 0);
+        probe_gate.notify_one();
+        tokio::time::timeout(wait, started.notified())
+            .await
+            .unwrap();
+        assert_eq!(permits.available_permits(), 0);
+        release.send(()).unwrap();
+        let _returned = tokio::time::timeout(wait, permits.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn collect_caches_running_and_stopped_slots_preserving_file_fallback() {

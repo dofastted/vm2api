@@ -114,8 +114,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 #[cfg(test)]
-mod afo_tests;
-#[cfg(test)]
 mod models_catalog_tests;
 #[cfg(test)]
 mod tests;

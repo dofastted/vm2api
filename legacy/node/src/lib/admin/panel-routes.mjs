@@ -206,14 +206,6 @@ import {
   resolveDefaultAnthropicRuntime,
 } from '../afo/backend-mode.mjs'
 import { attachSupplierFields, parseSupplierTagInput, SupplierTagStore } from '../afo/supplier-tags.mjs'
-import {
-  AfoKeyMetaStore,
-  afoBuyerOwnerId,
-  assertAfoBuyerKeyResourcePins,
-  attachAfoKeyMeta,
-  parseAfoKeyMetaInput,
-  reconcileAfoFormatCategory,
-} from '../afo/key-meta.mjs'
 import { GeminiMockStore } from '../afo/gemini-mock.mjs'
 import { applyAfoVmPatchFields, handleAfoPanelRoute, validateAfoVmPatchFields } from '../afo/integration-ext.mjs'
 import {
@@ -1226,7 +1218,6 @@ export function createPanelHandler(ctx) {
   const isolatedDb = ctx.apiKeyStore?.db || null
   const afoBackendModeStore = ctx.afoBackendModeStore || new AfoBackendModeStore(isolatedDb ? { db: isolatedDb } : {})
   const supplierTagStore = ctx.supplierTagStore || new SupplierTagStore(isolatedDb ? { db: isolatedDb } : {})
-  const afoKeyMetaStore = ctx.afoKeyMetaStore || new AfoKeyMetaStore(isolatedDb ? { db: isolatedDb } : {})
   const geminiMockStore = ctx.geminiMockStore || new GeminiMockStore(isolatedDb ? { db: isolatedDb } : {})
   const slotRegistry = ctx.slotRegistry || null
   const lifecycleTracker = ctx.lifecycleTracker || null
@@ -3186,16 +3177,12 @@ export function createPanelHandler(ctx) {
       }
       if (
         p === '/api/panel/afo/mode' ||
-        p === '/api/panel/afo/usage' ||
         p === '/api/panel/suppliers' ||
         /^\/api\/panel\/vms\/[^/]+\/(supplier|restart)$/.test(p)
       ) {
         const handled = await handleAfoPanelRoute(req, res, p, {
           backendModeStore: afoBackendModeStore,
           supplierTagStore,
-          afoKeyMetaStore,
-          apiEndpointStore,
-          db: apiKeyStore?.db || resolvePanelDb(),
           cfg,
           routingConfig: ctx.routingConfig,
           proxyPool,
@@ -3626,12 +3613,6 @@ export function createPanelHandler(ctx) {
       if (req.method === 'GET' && p === '/api/panel/api-keys') {
         const ident = panelIdentity(req)
         const filterOwner = ident.role === 'admin' ? normalizeOwnerId(url.searchParams.get('owner_id')) : null
-        const filterAfoUser = ident.role === 'admin' ? normalizeOwnerId(url.searchParams.get('afo_user_id')) : null
-        const filterAfoRoleRaw = ident.role === 'admin' ? url.searchParams.get('afo_key_role') : null
-        const filterAfoRole =
-          filterAfoRoleRaw != null && String(filterAfoRoleRaw).trim() !== ''
-            ? String(filterAfoRoleRaw).trim().toLowerCase()
-            : null
         const bypass = url.searchParams.get('refresh') === '1'
         const entry = await getCacheRuntime().dashboard.getOrSetSWRWithMeta(
           'panel',
@@ -3643,11 +3624,8 @@ export function createPanelHandler(ctx) {
             role: ident.role,
             panelUserId: normalizeOwnerId(req.panelUserId),
             filterOwner,
-            filterAfoUser,
-            filterAfoRole,
           },
           async () => {
-            const keyMetaMap = afoKeyMetaStore.getAllMap()
             const liveInflightByKey = new Map()
             try {
               const liveLogs = getCacheRuntime()?.liveLogs
@@ -3684,10 +3662,8 @@ export function createPanelHandler(ctx) {
               for (const raw of rawList) {
                 const rec = typeof apiKeyStore._overlayDbRecord === 'function' ? apiKeyStore._overlayDbRecord(raw) : raw
                 if (!panelOwnsKey(req, rec)) continue
-                const view = attachAfoKeyMeta(publicKeyView(rec, { reveal: false }), keyMetaMap.get(rec.id) || null)
+                const view = publicKeyView(rec, { reveal: false })
                 if (filterOwner && normalizeOwnerId(view.owner_id) !== filterOwner) continue
-                if (filterAfoUser && normalizeOwnerId(view.afo_user_id) !== filterAfoUser) continue
-                if (filterAfoRole && view.afo_key_role !== filterAfoRole) continue
                 view.inflight = Math.max(apiKeyStore.inflight?.get?.(rec.id) || 0, liveInflightByKey.get(rec.id) || 0)
                 if (view.vm_pool_id) view.vm_pool_name = (await getVmPoolNames()).get(view.vm_pool_id) || null
                 rawById.set(rec.id, rec)
@@ -3699,13 +3675,8 @@ export function createPanelHandler(ctx) {
                   ? await apiKeyStore.snapshotAsync()
                   : apiKeyStore.snapshot()
               mine = (snap.keys || [])
-                .filter((key) => panelOwnsKey(req, key))
-                .map((key) => attachAfoKeyMeta(key, keyMetaMap.get(key.id) || null))
                 .filter(
-                  (key) =>
-                    (!filterOwner || normalizeOwnerId(key.owner_id) === filterOwner) &&
-                    (!filterAfoUser || normalizeOwnerId(key.afo_user_id) === filterAfoUser) &&
-                    (!filterAfoRole || key.afo_key_role === filterAfoRole),
+                  (key) => panelOwnsKey(req, key) && (!filterOwner || normalizeOwnerId(key.owner_id) === filterOwner),
                 )
                 .map((key) => ({
                   ...key,
@@ -3758,13 +3729,7 @@ export function createPanelHandler(ctx) {
             error: { code: 'key_pool_forbidden', message: '只有管理员可以设置账号池' },
           })
         }
-        if (
-          ident.role !== 'admin' &&
-          (isMixedOrApiCategory(body?.category) ||
-            String(body?.format || '')
-              .trim()
-              .toLowerCase() === 'api')
-        ) {
+        if (ident.role !== 'admin' && isMixedOrApiCategory(body?.category)) {
           return json(res, 403, {
             ok: false,
             error: { code: 'key_category_forbidden', message: '只有管理员可以创建 API 直连密钥' },
@@ -3787,20 +3752,9 @@ export function createPanelHandler(ctx) {
             ident.role === 'admin' && hasUnifiedPoolFields
               ? normalizeKeyPoolBindingInput(body || {}, { partial: false, poolsRepo: schedPoolsRepo })
               : null
-          const createBody = { ...(body || {}) }
-          if (ident.role === 'admin') {
-            const hasCat = createBody.category != null && String(createBody.category).trim() !== ''
-            const formatCat = reconcileAfoFormatCategory({
-              format: createBody.format,
-              hasFormat: Object.hasOwn(createBody, 'format'),
-              category: createBody.category,
-              hasCategory: hasCat,
-            })
-            if (formatCat.autoSelected) createBody.category = formatCat.category
-          }
           const tierCfg =
             ident.role === 'admin'
-              ? normalizeMultiTierKeyConfig({ ...createBody, user_id: input.user_id }, { partial: false })
+              ? normalizeMultiTierKeyConfig({ ...body, user_id: input.user_id }, { partial: false })
               : {
                   permission_tier: 'platform',
                   owner_id: null,
@@ -3845,12 +3799,6 @@ export function createPanelHandler(ctx) {
               assertVmScope(keyScopeVms(req), scope)
             }
           }
-          const afoCfg = afoBackendModeStore.getConfig()
-          const parsedAfoMeta =
-            ident.role === 'admin'
-              ? parseAfoKeyMetaInput(body || {}, { defaultUserId: tierCfg.owner_id || input.user_id || null })
-              : { present: false, meta: null }
-          const isAfoBuyerKey = Boolean(afoCfg.enabled && parsedAfoMeta.present && parsedAfoMeta.meta?.role === 'buyer')
           const enforceMultiTierOwnership =
             req[INTEGRATION_DELEGATED] === true ||
             Object.hasOwn(body || {}, 'permission_tier') ||
@@ -3858,7 +3806,7 @@ export function createPanelHandler(ctx) {
             tierCfg.allowed_endpoints.length > 0 ||
             tierCfg.allowed_gemini_envs.length > 0 ||
             Boolean(validEndpointId)
-          if (ident.role === 'admin' && (enforceMultiTierOwnership || isAfoBuyerKey)) {
+          if (ident.role === 'admin' && enforceMultiTierOwnership) {
             const policy = keyTierPolicyFromRecord({
               permission_tier: tierCfg.permission_tier,
               owner_id: tierCfg.owner_id,
@@ -3870,6 +3818,10 @@ export function createPanelHandler(ctx) {
               allowed_endpoints: tierCfg.allowed_endpoints,
               allowed_gemini_envs: tierCfg.allowed_gemini_envs,
             })
+            const keyOwnerScope = ownerScopeFromApiKey(
+              { owner_id: policy.owner_id, user_id: input.user_id, permission_tier: policy.permission_tier },
+              { ownerRole: ident.role },
+            )
             const [endpointsList, geminiOwnerMap] = await Promise.all([
               typeof apiEndpointStore?.listRawAsync === 'function'
                 ? apiEndpointStore.listRawAsync()
@@ -3878,35 +3830,17 @@ export function createPanelHandler(ctx) {
                 ? ctx.geminiOwnersRepo.ownerMapAsync()
                 : ctx.geminiOwnersRepo?.ownerMap?.() || null,
             ])
-            if (isAfoBuyerKey) {
-              assertAfoBuyerKeyResourcePins({
-                vms: listVms(cfg.paths.project),
-                endpoints: endpointsList,
-                geminiEnvs: afoCfg.gemini_mock ? geminiMockStore.list() : [],
-                supplierTagStore,
-                policy: {
-                  ...policy,
-                  default_pool_id: poolBinding?.default_pool_id ?? null,
-                  allowed_pool_ids: poolBinding?.allowed_pool_ids ?? [],
-                },
-              })
-            } else {
-              const keyOwnerScope = ownerScopeFromApiKey(
-                { owner_id: policy.owner_id, user_id: input.user_id, permission_tier: policy.permission_tier },
-                { ownerRole: ident.role },
-              )
-              assertKeyResourceOwnership({
-                vms: listVms(cfg.paths.project),
-                endpoints: endpointsList,
-                geminiOwnerMap,
-                policy: {
-                  ...policy,
-                  default_pool_id: poolBinding?.default_pool_id ?? null,
-                  allowed_pool_ids: poolBinding?.allowed_pool_ids ?? [],
-                },
-                ownerScope: keyOwnerScope,
-              })
-            }
+            assertKeyResourceOwnership({
+              vms: listVms(cfg.paths.project),
+              endpoints: endpointsList,
+              geminiOwnerMap,
+              policy: {
+                ...policy,
+                default_pool_id: poolBinding?.default_pool_id ?? null,
+                allowed_pool_ids: poolBinding?.allowed_pool_ids ?? [],
+              },
+              ownerScope: keyOwnerScope,
+            })
           }
           const defaultConc = Number(
             ctx.routingConfig?.concurrency?.default_key_concurrency ??
@@ -3948,8 +3882,6 @@ export function createPanelHandler(ctx) {
             typeof apiKeyStore.createAsync === 'function'
               ? await apiKeyStore.createAsync(createInput)
               : apiKeyStore.create(createInput)
-          const savedAfoMeta =
-            parsedAfoMeta.present && parsedAfoMeta.meta ? afoKeyMetaStore.set(rec.id, parsedAfoMeta.meta) : null
           if (ident.role === 'admin' && poolBinding) {
             schedPoolsRepo.setKeyBindings(rec.id, poolBinding.allowed_pool_ids, {
               defaultPoolId: poolBinding.default_pool_id,
@@ -3968,10 +3900,7 @@ export function createPanelHandler(ctx) {
             (typeof apiKeyStore.getByIdAsync === 'function'
               ? await apiKeyStore.getByIdAsync(rec.id)
               : apiKeyStore.getById(rec.id)) || rec
-          const baseView = attachAfoKeyMeta(
-            publicKeyView({ ...latestRec, _plain_key: rec._plain_key }, { reveal: true }),
-            savedAfoMeta,
-          )
+          const baseView = publicKeyView({ ...latestRec, _plain_key: rec._plain_key }, { reveal: true })
           const [item] = enrichApiKeyViewsWithPools(apiKeyStore.db, [baseView], new Map([[latestRec.id, latestRec]]))
           return json(res, 201, {
             ok: true,
@@ -4017,13 +3946,7 @@ export function createPanelHandler(ctx) {
             error: { code: 'key_pool_forbidden', message: '只有管理员可以设置账号池' },
           })
         }
-        if (
-          ident.role !== 'admin' &&
-          (isMixedOrApiCategory(body?.category) ||
-            String(body?.format || '')
-              .trim()
-              .toLowerCase() === 'api')
-        ) {
+        if (ident.role !== 'admin' && isMixedOrApiCategory(body?.category)) {
           return json(res, 403, {
             ok: false,
             error: { code: 'key_category_forbidden', message: '只有管理员可以创建 API 直连密钥' },
@@ -4044,28 +3967,14 @@ export function createPanelHandler(ctx) {
                 })
               : null
           const input = normalizePanelApiKeyInput(body || {}, req)
-          const existingAfoMeta = afoKeyMetaStore.get(id)
-          const patchBody = { ...(body || {}) }
-          if (ident.role === 'admin') {
-            const hasCat = patchBody.category != null && String(patchBody.category).trim() !== ''
-            const formatCat = reconcileAfoFormatCategory({
-              format: patchBody.format,
-              existingFormat: existingAfoMeta?.format ?? null,
-              hasFormat: Object.hasOwn(patchBody, 'format'),
-              category: patchBody.category,
-              hasCategory: hasCat,
-              currentCategory: currentRec?.category ?? null,
-            })
-            if (formatCat.autoSelected) patchBody.category = formatCat.category
-          }
           const tierCfg =
             ident.role === 'admin'
               ? normalizeMultiTierKeyConfig(
-                  { ...patchBody, user_id: currentRec?.user_id },
+                  { ...body, user_id: currentRec?.user_id },
                   { partial: true, current: currentRec },
                 )
               : null
-          const effectiveCategory = tierCfg ? tierCfg.category : (patchBody?.category ?? currentRec?.category)
+          const effectiveCategory = tierCfg ? tierCfg.category : (body?.category ?? currentRec?.category)
           const isApi = isApiCategory(effectiveCategory)
           const allowsEndpoint = isMixedOrApiCategory(effectiveCategory)
           if (Object.hasOwn(input, 'api_endpoint_id')) {
@@ -4123,26 +4032,12 @@ export function createPanelHandler(ctx) {
             input.vm_pool_id = scope.vm_pool_id
             input.has_pool_binding = effectiveHasPoolBinding
           }
-          const afoCfg = afoBackendModeStore.getConfig()
-          const parsedAfoMeta =
-            ident.role === 'admin'
-              ? parseAfoKeyMetaInput(body || {}, { existing: existingAfoMeta, defaultUserId: currentRec?.owner_id })
-              : { present: false, meta: existingAfoMeta }
-          const effectiveAfoMeta = parsedAfoMeta.present ? parsedAfoMeta.meta : existingAfoMeta
-          const isAfoBuyerKey = Boolean(afoCfg.enabled && effectiveAfoMeta?.role === 'buyer')
           if (tierCfg) {
             input.permission_tier = tierCfg.permission_tier
             input.owner_id = tierCfg.owner_id
             input.category = tierCfg.category
             input.allowed_endpoints = tierCfg.allowed_endpoints
             input.allowed_gemini_envs = tierCfg.allowed_gemini_envs
-            if (isAfoBuyerKey) {
-              // Fail-closed invariant: an AFO buyer key can never be escalated via PATCH to platform tier or foreign owner.
-              const buyerUid = effectiveAfoMeta?.afo_user_id || null
-              const expectedOwner = buyerUid ? afoBuyerOwnerId(buyerUid) : currentRec?.owner_id || null
-              input.permission_tier = 'tenant'
-              if (expectedOwner) input.owner_id = expectedOwner
-            }
             const enforceMultiTierOwnership =
               req[INTEGRATION_DELEGATED] === true ||
               Object.hasOwn(body || {}, 'permission_tier') ||
@@ -4152,7 +4047,7 @@ export function createPanelHandler(ctx) {
               Object.hasOwn(body || {}, 'api_endpoint_id') ||
               Boolean(currentRec?.owner_id) ||
               (currentRec?.permission_tier && currentRec.permission_tier !== 'platform')
-            if (enforceMultiTierOwnership || isAfoBuyerKey) {
+            if (enforceMultiTierOwnership) {
               const policy = keyTierPolicyFromRecord({
                 ...currentRec,
                 ...input,
@@ -4163,6 +4058,10 @@ export function createPanelHandler(ctx) {
                   ? input.api_endpoint_id
                   : currentRec?.api_endpoint_id,
               })
+              const keyOwnerScope = ownerScopeFromApiKey(
+                { owner_id: policy.owner_id, user_id: currentRec?.user_id, permission_tier: policy.permission_tier },
+                { ownerRole: ident.role },
+              )
               const [endpointsList, geminiOwnerMap] = await Promise.all([
                 typeof apiEndpointStore?.listRawAsync === 'function'
                   ? apiEndpointStore.listRawAsync()
@@ -4171,35 +4070,17 @@ export function createPanelHandler(ctx) {
                   ? ctx.geminiOwnersRepo.ownerMapAsync()
                   : ctx.geminiOwnersRepo?.ownerMap?.() || null,
               ])
-              if (isAfoBuyerKey) {
-                assertAfoBuyerKeyResourcePins({
-                  vms: listVms(cfg.paths.project),
-                  endpoints: endpointsList,
-                  geminiEnvs: afoCfg.gemini_mock ? geminiMockStore.list() : [],
-                  supplierTagStore,
-                  policy: {
-                    ...policy,
-                    default_pool_id: poolBinding?.default_pool_id ?? currentRec?.default_pool_id ?? null,
-                    allowed_pool_ids: poolBinding?.allowed_pool_ids ?? [],
-                  },
-                })
-              } else {
-                const keyOwnerScope = ownerScopeFromApiKey(
-                  { owner_id: policy.owner_id, user_id: currentRec?.user_id, permission_tier: policy.permission_tier },
-                  { ownerRole: ident.role },
-                )
-                assertKeyResourceOwnership({
-                  vms: listVms(cfg.paths.project),
-                  endpoints: endpointsList,
-                  geminiOwnerMap,
-                  policy: {
-                    ...policy,
-                    default_pool_id: poolBinding?.default_pool_id ?? currentRec?.default_pool_id ?? null,
-                    allowed_pool_ids: poolBinding?.allowed_pool_ids ?? [],
-                  },
-                  ownerScope: keyOwnerScope,
-                })
-              }
+              assertKeyResourceOwnership({
+                vms: listVms(cfg.paths.project),
+                endpoints: endpointsList,
+                geminiOwnerMap,
+                policy: {
+                  ...policy,
+                  default_pool_id: poolBinding?.default_pool_id ?? currentRec?.default_pool_id ?? null,
+                  allowed_pool_ids: poolBinding?.allowed_pool_ids ?? [],
+                },
+                ownerScope: keyOwnerScope,
+              })
             }
           }
           const rec =
@@ -4208,12 +4089,6 @@ export function createPanelHandler(ctx) {
               : apiKeyStore.update(id, input)
           if (!rec) {
             return json(res, 404, { ok: false, error: { message: 'api key not found' } })
-          }
-          let savedAfoMeta = existingAfoMeta
-          if (parsedAfoMeta.present) {
-            savedAfoMeta = parsedAfoMeta.clear
-              ? afoKeyMetaStore.remove(id)
-              : afoKeyMetaStore.set(id, parsedAfoMeta.meta)
           }
           if (ident.role === 'admin' && poolBinding) {
             schedPoolsRepo.setKeyBindings(rec.id, poolBinding.allowed_pool_ids, {
@@ -4244,7 +4119,7 @@ export function createPanelHandler(ctx) {
               : apiKeyStore.getById(rec.id)) || rec
           const [item] = enrichApiKeyViewsWithPools(
             apiKeyStore.db,
-            [attachAfoKeyMeta(publicKeyView(latestRec, { reveal: false }), savedAfoMeta)],
+            [publicKeyView(latestRec, { reveal: false })],
             new Map([[latestRec.id, latestRec]]),
           )
           return json(res, 200, { ok: true, item })
@@ -4301,7 +4176,6 @@ export function createPanelHandler(ctx) {
         const ok =
           typeof apiKeyStore.removeAsync === 'function' ? await apiKeyStore.removeAsync(id) : apiKeyStore.remove(id)
         if (!ok) return json(res, 404, { ok: false, error: { message: 'api key not found' } })
-        afoKeyMetaStore.archive(id)
         try {
           new SchedulerPoolsRepo(apiKeyStore.db).deleteBindingsForKey(id)
         } catch {}
@@ -4310,18 +4184,11 @@ export function createPanelHandler(ctx) {
 
       if (req.method === 'GET' && p === '/api/panel/api-endpoints') {
         const filterOwner = normalizeOwnerId(url.searchParams.get('owner_user_id'))
-        const filterSupplier = normalizeOwnerId(url.searchParams.get('supplier_id'))
-        const epTags = supplierTagStore.mapFor('endpoint')
-        const rawAllItems =
+        const allItems =
           typeof apiEndpointStore.listAsync === 'function'
             ? await apiEndpointStore.listAsync({ reveal: false })
             : apiEndpointStore.list({ reveal: false })
-        const allItems = rawAllItems.map((ep) => attachSupplierFields(ep, epTags.get(ep.id) || null))
-        const items = allItems.filter(
-          (ep) =>
-            (!filterOwner || endpointOwnerId(ep) === filterOwner) &&
-            (!filterSupplier || ep.supplier_id === filterSupplier),
-        )
+        const items = filterOwner ? allItems.filter((ep) => endpointOwnerId(ep) === filterOwner) : allItems
         return json(res, 200, {
           ok: true,
           items,
@@ -4368,12 +4235,6 @@ export function createPanelHandler(ctx) {
             typeof apiEndpointStore.createAsync === 'function'
               ? await apiEndpointStore.createAsync(body || {})
               : apiEndpointStore.create(body || {})
-          const afoCfg = afoBackendModeStore.getConfig()
-          const savedTag = supplierTagStore.applyFromBody('endpoint', rec.id, body || {}, {
-            fallbackOwnerId: endpointOwnerId(rec),
-            afoMode: afoCfg.enabled,
-            defaultSource: afoCfg.enabled ? 'afo' : 'manual',
-          })
           const rawEndpoints =
             typeof apiEndpointStore.listRawAsync === 'function'
               ? await apiEndpointStore.listRawAsync()
@@ -4381,10 +4242,7 @@ export function createPanelHandler(ctx) {
           apiScheduler.reload(rawEndpoints)
           return json(res, 201, {
             ok: true,
-            item: attachSupplierFields(
-              publicEndpointView(rec, { reveal: req[INTEGRATION_DELEGATED] !== true }),
-              savedTag,
-            ),
+            item: publicEndpointView(rec, { reveal: req[INTEGRATION_DELEGATED] !== true }),
           })
         } catch (e) {
           return json(res, 400, {
@@ -4434,12 +4292,6 @@ export function createPanelHandler(ctx) {
               apiEndpointStore.addKey(id, keyInput)
             }
           }
-          const afoCfg = afoBackendModeStore.getConfig()
-          const savedTag = supplierTagStore.applyFromBody('endpoint', id, body || {}, {
-            fallbackOwnerId: endpointOwnerId(rec),
-            afoMode: false,
-            defaultSource: afoCfg.enabled ? 'afo' : 'manual',
-          })
           const [rawEndpoints, saved] = await Promise.all([
             typeof apiEndpointStore.listRawAsync === 'function'
               ? apiEndpointStore.listRawAsync()
@@ -4449,7 +4301,7 @@ export function createPanelHandler(ctx) {
               : apiEndpointStore.getRaw(id),
           ])
           apiScheduler.reload(rawEndpoints)
-          return json(res, 200, { ok: true, item: attachSupplierFields(publicEndpointView(saved || rec), savedTag) })
+          return json(res, 200, { ok: true, item: publicEndpointView(saved || rec) })
         } catch (e) {
           return json(res, 400, { ok: false, error: { message: String(e.message || e), code: e.code } })
         }
@@ -4461,7 +4313,6 @@ export function createPanelHandler(ctx) {
             ? await apiEndpointStore.removeAsync(id)
             : apiEndpointStore.remove(id)
         if (!ok) return json(res, 404, { ok: false, error: { message: 'endpoint not found' } })
-        supplierTagStore.remove('endpoint', id)
         const rawEndpoints =
           typeof apiEndpointStore.listRawAsync === 'function'
             ? await apiEndpointStore.listRawAsync()
@@ -5327,19 +5178,12 @@ export function createPanelHandler(ctx) {
       // GET /api/panel/dashboard
       if (req.method === 'GET' && p === '/api/panel/dashboard') {
         const bypass = url.searchParams.get('refresh') === '1'
-        const isIntegration = req[INTEGRATION_DELEGATED] === true
-        const light =
-          url.searchParams.get('light') === '1' ||
-          url.searchParams.get('light') === 'true' ||
-          url.searchParams.get('mode') === 'light'
         const entry = await getCacheRuntime().dashboard.getOrSetSWRWithMeta(
           'panel',
           {
             ep: 'dashboard',
             scope: cacheScopeOf(requestLog?.repo?.db || resolvePanelDb()),
             project: cfg?.paths?.project || null,
-            ...(isIntegration ? { integration: true } : {}),
-            ...(light ? { light: true } : {}),
           },
           () =>
             panel.buildDashboard({
@@ -5357,11 +5201,6 @@ export function createPanelHandler(ctx) {
               slotRegistry,
               lifecycleTracker,
               bypass,
-              light,
-              includeDbTotals: !light && !isIntegration,
-              includeBilling: !light,
-              includeOps: !light,
-              dbQueryTimeoutMs: isIntegration && !light ? 2_500 : 0,
             }),
           { freshTtlMs: 5_000, ttlMs: 15_000, bypass },
         )
@@ -5677,8 +5516,7 @@ export function createPanelHandler(ctx) {
           panel.ok({
             vm: normalizeVmConfig(ctx.routingConfig?.vm),
             kvm,
-            crag_supported:
-              process.platform === 'linux' && ['amd64', 'arm64'].includes(cragTargetArch(cfg.paths.project)),
+            crag_supported: process.platform === 'linux' && ['amd64', 'arm64'].includes(cragTargetArch(cfg.paths.project)),
             crag_debian13_kvm_ready: Boolean(kvm?.ok && hasCragDebian13ErofsAssets(cfg.paths.project)),
             ...afoBackendModeStore.getView(),
           }),
@@ -9305,8 +9143,7 @@ export function createPanelHandler(ctx) {
         const placementPolicy = normalizeAutoPlacement(ctx.routingConfig?.cluster?.auto_placement)
         const wanted = requestedPlacement(body, placementPolicy)
         const exitPinsHost = typeof body.proxy_id === 'string' && isLocalEgressId(body.proxy_id.trim())
-        const localCragSupported =
-          process.platform === 'linux' && ['amd64', 'arm64'].includes(cragTargetArch(cfg.paths.project))
+        const localCragSupported = process.platform === 'linux' && ['amd64', 'arm64'].includes(cragTargetArch(cfg.paths.project))
         const cragCapableNodes = new Set()
         if (
           !hostCodexCreate &&
@@ -9401,10 +9238,7 @@ export function createPanelHandler(ctx) {
           if (explicitKernel) {
             return json(res, 409, {
               ok: false,
-              error: {
-                code: 'crag_v2_unsupported_placement',
-                message: 'Arch Linux 缺少 ARM64 镜像，请选择 Debian 或 Ubuntu',
-              },
+              error: { code: 'crag_v2_unsupported_placement', message: 'Arch Linux 缺少 ARM64 镜像，请选择 Debian 或 Ubuntu' },
             })
           }
           wantKernel = 'debian-12'

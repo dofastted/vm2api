@@ -394,6 +394,22 @@ pub async fn patch_vm(
     }
 }
 
+/// The apply phase commits several independent writes. An error or cancellation after any one
+/// of them must invalidate the same lower caches as the normal successful response path.
+struct PartialPatch<'a> {
+    state: &'a PanelState,
+    meta: &'a RequestMeta,
+    finished: bool,
+}
+
+impl Drop for PartialPatch<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            crate::app::invalidate_mutation(self.state, &self.meta.method, &self.meta.path);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_patch(
     state: &PanelState,
@@ -695,6 +711,11 @@ async fn run_patch(
         }
     }
     // 2. Apply, in Node's order.
+    let mut changes = PartialPatch {
+        state,
+        meta,
+        finished: false,
+    };
     let notify = |rt: Option<&dyn SlotPatchRuntime>, lc: &SlotLifecycle| {
         if let (Some(r), Some(v)) = (rt, lc.deps.store.read(id).ok().flatten()) {
             r.account_limits_changed(&obj_value(&v));
@@ -1183,6 +1204,7 @@ async fn run_patch(
             d.insert("memory_raise".into(), m);
         }
     }
+    changes.finished = code.is_success();
     json(code, &detail)
 }
 
@@ -1473,6 +1495,19 @@ fn validate_afo(
         return Err(forbidden());
     }
     Ok(a)
+}
+
+#[test]
+fn vm_patch_user_id_alias_wins_over_owner_user_id() {
+    let input = json!({"user_id":"new-owner", "owner_user_id":"legacy-owner"});
+    let changes = validate_afo(
+        input.as_object().unwrap(),
+        &json!({}),
+        PanelRole::Admin,
+        None,
+    )
+    .unwrap();
+    assert_eq!(changes.owner, Some(Some("new-owner".into())));
 }
 
 async fn apply_afo(

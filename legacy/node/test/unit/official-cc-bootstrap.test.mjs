@@ -826,12 +826,9 @@ test('bootstrap stages native ARM64 Claude Code from pulled CRAG on Linux ARM64 
     const missing = ensureOfficialCcNativeCli(root, vm, home, runtimeEnv)
     assert.equal(fs.existsSync(missing), false)
 
-    seedEncryptedPackage(root, { arch: 'amd64' })
-    assert.equal(fs.existsSync(ensureOfficialCcNativeCli(root, vm, home, runtimeEnv)), false)
     seedEncryptedPackage(root, { arch: 'arm64' })
     const staged = ensureOfficialCcNativeCli(root, vm, home, runtimeEnv)
     assert.equal(fs.existsSync(staged), true)
-    assert.equal(fs.readFileSync(staged).readUInt16LE(18), 183)
     assert.equal(fs.readFileSync(path.join(home, '.kin', 'kin-kernel'), 'utf8'), '#!/bin/sh\nexec wrap\n')
   } finally {
     fs.rmSync(root, { recursive: true, force: true })

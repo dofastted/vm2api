@@ -369,6 +369,7 @@ mod tests {
 
     fn who(role: &str, user_id: &str) -> AuthContext {
         AuthContext {
+            scope: None,
             kind: AuthKind::Session,
             user: Some(user_id.into()),
             role: Some(role.into()),
@@ -376,7 +377,6 @@ mod tests {
             vm_create_quota: None,
             buyer_owner: None,
             token: String::new(),
-            key_scope: None,
         }
     }
 

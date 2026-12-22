@@ -353,7 +353,7 @@ test('KVM reset keeps machine sizing and always leaves a bootable identity (#108
   assert.equal(buildRecreatedVmRecord({ id: 'vm-32', name: '32', runtime: { type: 'docker' } }).machine, undefined)
 })
 
-test('ARM64 Docker slots require native CRAG and preserve legacy runtime.arch on recreate', (t) => {
+test('bare ARM64 host with amd64 CRAG preflights unstaged slots and recreates slots while preserving runtime.arch', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-arm64-unstaged-recreate-'))
   const keys = ['KIN_WRAP_CLI_ROOT', 'KIN_CRAG_V2_ROOT', 'KIN_KERNEL_BIN']
   const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]))
@@ -375,13 +375,11 @@ test('ARM64 Docker slots require native CRAG and preserve legacy runtime.arch on
   assert.throws(() => preflightFreshClaudeKernels(root, freshWrapVm, bareArm64), { code: 'crag_v2_package_missing' })
 
   seedEncryptedPackage(root, { arch: 'amd64' })
-  assert.throws(() => preflightFreshClaudeKernels(root, freshWrapVm, bareArm64), { code: 'crag_v2_arch_mismatch' })
-  seedEncryptedPackage(root, { arch: 'arm64' })
   preflightFreshClaudeKernels(root, freshWrapVm, bareArm64)
   assert.equal(fs.existsSync(path.join(root, 'vms', freshWrapVm.id)), false)
 
   const seeded = seedFreshCliHome(root, freshWrapVm, { preinstallBoth: true, ...bareArm64 })
-  assert.equal(verifyCragV2Tree(path.join(seeded.homeDir, '.kin/crag-v2'), { arch: 'arm64' }).ok, true)
+  assert.equal(verifyCragV2Tree(path.join(seeded.homeDir, '.kin/crag-v2'), { arch: 'amd64' }).ok, true)
   assert.doesNotMatch(fs.readFileSync(path.join(seeded.homeDir, '.kin/kin-kernel'), 'utf8'), /crag-v2/)
 
   const prevCrag = {
@@ -397,7 +395,7 @@ test('ARM64 Docker slots require native CRAG and preserve legacy runtime.arch on
   const recreated = recreateVmFiles(root, prevCrag, { mode: 'traits', ...bareArm64 })
   assert.equal(recreated.vm.runtime.arch, 'amd64')
   assert.equal(
-    verifyCragV2Tree(path.join(root, 'vms', prevCrag.id, 'cli-home/.kin/crag-v2'), { arch: 'arm64' }).ok,
+    verifyCragV2Tree(path.join(root, 'vms', prevCrag.id, 'cli-home/.kin/crag-v2'), { arch: 'amd64' }).ok,
     true,
   )
 
@@ -414,7 +412,7 @@ test('ARM64 Docker slots require native CRAG and preserve legacy runtime.arch on
   const recreatedImplicit = recreateVmFiles(root, prevImplicitCrag, { mode: 'traits', ...bareArm64 })
   assert.equal(recreatedImplicit.vm.runtime.arch, undefined)
   assert.equal(
-    verifyCragV2Tree(path.join(root, 'vms', prevImplicitCrag.id, 'cli-home/.kin/crag-v2'), { arch: 'arm64' }).ok,
+    verifyCragV2Tree(path.join(root, 'vms', prevImplicitCrag.id, 'cli-home/.kin/crag-v2'), { arch: 'amd64' }).ok,
     true,
   )
 
@@ -427,7 +425,6 @@ test('ARM64 Docker slots require native CRAG and preserve legacy runtime.arch on
     runtime: { type: 'docker', arch: 'arm64' },
   }
   assert.equal(buildRecreatedVmRecord(prevArmNative).runtime.arch, 'arm64')
-  fs.rmSync(path.join(root, 'share/crag/kernels/v2/arm64'), { recursive: true })
   assert.throws(() => recreateVmFiles(root, prevArmNative, { mode: 'traits', ...bareArm64 }), {
     code: 'crag_v2_arch_mismatch',
   })

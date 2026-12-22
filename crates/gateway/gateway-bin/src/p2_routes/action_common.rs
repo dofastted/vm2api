@@ -563,7 +563,7 @@ pub(crate) fn build_action_acquire_request(
         max_wait_ms,
     } = spec;
     let mut min_config_version = dp.failover.config().min_config_version;
-    let (origin_pool_id, api_key_scope) = match (api_key.key_mode, image_route) {
+    let (mut origin_pool_id, mut api_key_scope) = match (api_key.key_mode, image_route) {
         (gateway_store::KeyMode::Standard, None) => {
             standard_action_scope(dp, api_key, headers, default_pool, model_family)
         }
@@ -596,6 +596,19 @@ pub(crate) fn build_action_acquire_request(
         }
         _ => return Err(ImageRouteError::PolicyConflict),
     };
+    if let Some(overlay) = dp
+        .fleet_store
+        .scope_overlay()
+        .and_then(|ext| ext.resolve(api_key, &dp.engine.config_snapshot().raw))
+    {
+        overlay.narrow(&mut api_key_scope);
+        if api_key.has_resource_scope() {
+            (origin_pool_id, api_key_scope) = api_key.resource_scheduler_scope(
+                std::mem::take(&mut api_key_scope.resource_routes),
+                api_key_scope,
+            );
+        }
+    }
     let no_queue = force_no_queue
         || header_trimmed(headers, "x-no-queue")
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -656,6 +669,7 @@ fn standard_action_scope(
     default_pool: &str,
     model_family: ModelFamily,
 ) -> (CompactString, ApiKeyScope) {
+    let (owner_id_opt, owner_strict) = api_key.resolve_scheduler_owner_scope(false);
     let default_pool_cs = CompactString::from(default_pool);
     let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
         api_key.resolve_scheduler_pool_scope(&default_pool_cs);
@@ -678,71 +692,59 @@ fn standard_action_scope(
     let origin_pool_id = api_key
         .resolve_requested_pool_id(requested_hdr.as_deref())
         .unwrap_or(default_pool_cs);
-    let afo_buyer_scope = dp.fleet_store.afo_runtime().resolve_buyer_scope(
-        api_key,
-        &dp.fleet_store.list_vms(),
-        &dp.fleet_store.list_api_endpoints(),
-    );
-    let (allowed_node_keys, owner_id_opt, owner_strict) = if let Some(ref scope) = afo_buyer_scope {
-        let (owner, strict) = scope.resolve_scheduler_owner_scope(model_family);
-        (scope.resolve_allowed_node_keys(model_family), owner, strict)
-    } else {
-        let (owner, strict) = api_key.resolve_scheduler_owner_scope(false);
-        let is_managed_pool = matches!(pool_binding_mode, PoolBindingMode::StrictPool)
-            || !allowed_pool_ids.is_empty();
-        let allowed_node_keys: Vec<NodeKey> = if !is_managed_pool {
-            if model_family == ModelFamily::Gemini {
-                match api_key.constrained_gemini_env_pins() {
-                    Some(envs) if envs.is_empty() => {
-                        vec![CompactString::const_new("__no_eligible_node__")]
-                    }
-                    Some(envs) => envs
-                        .iter()
-                        .map(|id| {
-                            if id.contains(':') {
-                                id.clone()
-                            } else {
-                                CompactString::from(format!("gemini_env:{id}"))
-                            }
-                        })
-                        .collect(),
-                    None => Vec::new(),
+    let is_managed_pool =
+        matches!(pool_binding_mode, PoolBindingMode::StrictPool) || !allowed_pool_ids.is_empty();
+    let allowed_node_keys: Vec<NodeKey> = if !is_managed_pool {
+        if model_family == ModelFamily::Gemini {
+            match api_key.constrained_gemini_env_pins() {
+                Some(envs) if envs.is_empty() => {
+                    vec![CompactString::const_new("__no_eligible_node__")]
                 }
-            } else {
-                match api_key.constrained_vm_pins() {
-                    Some(vms) if vms.is_empty() => {
-                        vec![CompactString::const_new("__no_eligible_node__")]
-                    }
-                    Some(vms) => {
-                        let mut keys: Vec<NodeKey> = Vec::with_capacity(vms.len());
-                        for id in &vms {
-                            let resolved = if id.contains(':') {
-                                id.clone()
-                            } else if let Some(rec) = dp.fleet_store.get_vm(id.as_str()) {
-                                if !rec.node_key.is_empty() {
-                                    rec.node_key.clone()
-                                } else {
-                                    CompactString::from(format!("codex_vm:{id}"))
-                                }
-                            } else {
-                                CompactString::from(format!("codex_vm:{id}"))
-                            };
-                            if !keys.contains(&resolved) {
-                                keys.push(resolved);
-                            }
+                Some(envs) => envs
+                    .iter()
+                    .map(|id| {
+                        if id.contains(':') {
+                            id.clone()
+                        } else {
+                            CompactString::from(format!("gemini_env:{id}"))
                         }
-                        if keys.is_empty() {
-                            keys.push(CompactString::const_new("__no_eligible_node__"));
-                        }
-                        keys
-                    }
-                    None => Vec::new(),
-                }
+                    })
+                    .collect(),
+                None => Vec::new(),
             }
         } else {
-            Vec::new()
-        };
-        (allowed_node_keys, owner, strict)
+            match api_key.constrained_vm_pins() {
+                Some(vms) if vms.is_empty() => {
+                    vec![CompactString::const_new("__no_eligible_node__")]
+                }
+                Some(vms) => {
+                    let mut keys: Vec<NodeKey> = Vec::with_capacity(vms.len());
+                    for id in &vms {
+                        let resolved = if id.contains(':') {
+                            id.clone()
+                        } else if let Some(rec) = dp.fleet_store.get_vm(id.as_str()) {
+                            if !rec.node_key.is_empty() {
+                                rec.node_key.clone()
+                            } else {
+                                CompactString::from(format!("codex_vm:{id}"))
+                            }
+                        } else {
+                            CompactString::from(format!("codex_vm:{id}"))
+                        };
+                        if !keys.contains(&resolved) {
+                            keys.push(resolved);
+                        }
+                    }
+                    if keys.is_empty() {
+                        keys.push(CompactString::const_new("__no_eligible_node__"));
+                    }
+                    keys
+                }
+                None => Vec::new(),
+            }
+        }
+    } else {
+        Vec::new()
     };
     (
         origin_pool_id,

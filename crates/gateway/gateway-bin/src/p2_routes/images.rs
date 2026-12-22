@@ -486,8 +486,14 @@ async fn execute_images_authorized(
     let resolved_explicit_pool = api_key.resolve_requested_pool_id(requested_pool_hdr.as_deref());
     let has_pool_binding = resolved_explicit_pool.is_some() || api_key.has_pool_binding();
     let snap = dp.engine.config_snapshot();
+    let overlay = dp.fleet_store.key_scope(&api_key, &snap.raw);
     let image_routes = |family| {
-        api_key.resource_routes(&snap.raw, requested_pool_hdr.as_deref(), Some(family), true)
+        let mut routes =
+            api_key.resource_routes(&snap.raw, requested_pool_hdr.as_deref(), Some(family), true);
+        if let Some(overlay) = &overlay {
+            overlay.restrict_routes(&mut routes);
+        }
+        routes
     };
     let (resolved_explicit_pool, scoped_members) = if api_key.has_resource_scope() {
         let mut routes = image_routes(if is_gemini_image_model {
@@ -873,6 +879,7 @@ async fn execute_images_authorized(
                 &fwd_hdrs,
                 fb_timeout.min(hop_rem),
                 idle_timeout.min(hop_rem),
+                node.gemini_binding.as_deref(),
             );
             let dispatch_res = match tokio::time::timeout_at(action_deadline, dispatch_fut).await {
                 Ok(res) => res,
@@ -1266,16 +1273,7 @@ async fn execute_images_authorized(
     let mut free_excluded_nodes: Vec<NodeKey> = Vec::new();
     let mut free_excluded_count = 0usize;
     let mut usable_count = 0usize;
-    let afo_buyer_scope = dp.fleet_store.afo_runtime().resolve_buyer_scope(
-        &api_key,
-        &dp.fleet_store.list_vms(),
-        &dp.fleet_store.list_api_endpoints(),
-    );
-    let (owner_id_opt, owner_strict) = if let Some(ref scope) = afo_buyer_scope {
-        scope.resolve_scheduler_owner_scope(ModelFamily::Openai)
-    } else {
-        api_key.resolve_scheduler_owner_scope(false)
-    };
+    let (owner_id_opt, owner_strict) = api_key.resolve_scheduler_owner_scope(false);
     let effective_pool_id = resolved_explicit_pool
         .clone()
         .unwrap_or_else(|| CompactString::const_new("__virtual_codex__"));
@@ -1301,6 +1299,12 @@ async fn execute_images_authorized(
         .iter()
         .filter(|n| n.enabled && n.node_type == NodeType::CodexVm)
     {
+        if overlay
+            .as_ref()
+            .is_some_and(|o| !o.nodes.contains(&node.node_key))
+        {
+            continue;
+        }
         if managed_pool_members.is_none() {
             if let Some(ref owner) = owner_id_opt {
                 let mismatch = match node.owner_id.as_deref().filter(|s| !s.is_empty()) {
@@ -1312,18 +1316,14 @@ async fn execute_images_authorized(
                 }
             }
         }
-        let in_scope = if let Some(ref scope) = afo_buyer_scope {
-            scope.allows_vm(node.node_id.as_str(), node.node_key.as_str())
-        } else {
-            match managed_pool_members.as_ref() {
-                Some(members) => members.iter().any(|nk| **nk == node.node_key),
-                None => {
-                    api_key.allowed_vms.is_empty()
-                        || api_key
-                            .allowed_vms
-                            .iter()
-                            .any(|id| id == node.node_id || id == node.node_key)
-                }
+        let in_scope = match managed_pool_members.as_ref() {
+            Some(members) => members.iter().any(|nk| **nk == node.node_key),
+            None => {
+                api_key.allowed_vms.is_empty()
+                    || api_key
+                        .allowed_vms
+                        .iter()
+                        .any(|id| id == node.node_id || id == node.node_key)
             }
         };
         let is_free = node

@@ -6,7 +6,7 @@
 //! (both run before the RBAC check, as in Node).
 
 use super::RequestMeta;
-use crate::acl::{capabilities_for_role, me_payload, normalize_panel_role, views_for_role};
+use crate::acl::{capabilities_for_role, me_payload, views_for_role};
 use crate::auth::{
     AuthContext, LoginIdentity, bootstrap_env_admin, login_rejected, totp_required,
     two_factor_failure, verify_panel_login,
@@ -83,6 +83,13 @@ async fn grant_panel_session(
     password: &str,
 ) -> Response {
     let now = state.now();
+    let role = state.resolve_role(&authed.role);
+    if role == crate::acl::PanelRole::Unknown {
+        return crate::response::json(
+            StatusCode::FORBIDDEN,
+            &crate::response::fail_body("forbidden", "Forbidden"),
+        );
+    }
     let mut buyer_id = authed.id.clone();
     if authed.from_env && !password.is_empty() {
         buyer_id = bootstrap_env_admin(state, &authed.username, password, now).await;
@@ -106,7 +113,7 @@ async fn grant_panel_session(
         )
         .await;
     let secure = panel_cookie_secure(&meta.headers, meta.encrypted, &state.config.env);
-    let role = normalize_panel_role(Some(&authed.role));
+
     let mut res = json(
         StatusCode::OK,
         &json!({

@@ -27,7 +27,6 @@ import {
   materializeCragV2,
   materializeResolvedKernel,
   materializeWrapCli,
-  missingCragPackageResult,
   verifyCragV2Tree,
 } from './wrap-cli-runtime.mjs'
 import { listVms } from './vm-registry.mjs'
@@ -127,7 +126,11 @@ export function preflightFreshClaudeKernels(projectRoot, vm, runtimeOptions = {}
   if (slotHost(vm).bakedKernel) return
   const arch = cragSlotArch(projectRoot, vm, runtimeOptions)
   const root = cragV2PackageRoot(projectRoot, arch)
-  if (!root) requireKernelResult(missingCragPackageResult(projectRoot, arch))
+  if (!root) {
+    throw Object.assign(new Error(`CRAG v2 package missing (share/crag/kernels/v2/${arch} or KIN_CRAG_V2_ROOT)`), {
+      code: 'crag_v2_package_missing',
+    })
+  }
   requireKernelResult(verifyCragV2Tree(root, { arch }))
 }
 

@@ -33,7 +33,6 @@
 // `?` on helpers); boxing it would only add an allocation per error path.
 #![allow(clippy::result_large_err)]
 
-pub mod afo_usage;
 pub mod availability;
 pub mod billing;
 pub mod cache;
@@ -52,7 +51,6 @@ pub mod patch;
 pub mod process_status;
 pub mod quota;
 pub mod sched;
-pub mod slot_lifecycle_routes;
 pub mod summary;
 pub mod tz;
 pub mod view;
@@ -205,11 +203,6 @@ fn ops_handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
             "/api/panel/afo/mode",
             patch(ops::afo_mode_put),
         ),
-        (
-            Method::Get,
-            "/api/panel/afo/usage",
-            get(afo_usage::afo_usage),
-        ),
         (Method::Get, "/api/panel/suppliers", get(ops::suppliers)),
         (
             Method::Put,
@@ -338,67 +331,7 @@ fn ops_handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
         (
             Method::Get,
             "/api/panel/lifecycle/reconcile",
-            get(slot_lifecycle_routes::lifecycle_reconcile_get),
-        ),
-        (
-            Method::Post,
-            "/api/panel/lifecycle/reconcile/fix",
-            post(slot_lifecycle_routes::lifecycle_reconcile_fix),
-        ),
-        (
-            Method::Get,
-            "/api/panel/lifecycle/slots",
-            get(slot_lifecycle_routes::lifecycle_slots),
-        ),
-        (
-            Method::Get,
-            "/api/panel/lifecycle/slots/:id",
-            get(slot_lifecycle_routes::lifecycle_slot_detail),
-        ),
-        (
-            Method::Post,
-            "/api/panel/lifecycle/slots/:id/quarantine",
-            post(slot_lifecycle_routes::lifecycle_slot_quarantine),
-        ),
-        (
-            Method::Post,
-            "/api/panel/lifecycle/slots/:id/restore",
-            post(slot_lifecycle_routes::lifecycle_slot_restore),
-        ),
-        (
-            Method::Post,
-            "/api/panel/lifecycle/slots/:id/retire",
-            post(slot_lifecycle_routes::lifecycle_slot_retire),
-        ),
-        (
-            Method::Post,
-            "/api/panel/lifecycle/retire",
-            post(slot_lifecycle_routes::lifecycle_retire_batch),
-        ),
-        (
-            Method::Get,
-            "/api/panel/lifecycle/archived",
-            get(slot_lifecycle_routes::lifecycle_archived),
-        ),
-        (
-            Method::Post,
-            "/api/panel/lifecycle/breaker/reset",
-            post(slot_lifecycle_routes::lifecycle_breaker_reset),
-        ),
-        (
-            Method::Post,
-            "/api/panel/lifecycle/judge/run",
-            post(slot_lifecycle_routes::lifecycle_judge_run),
-        ),
-        (
-            Method::Post,
-            "/api/panel/vms/:id/retire",
-            post(slot_lifecycle_routes::vm_retire),
-        ),
-        (
-            Method::Post,
-            "/api/panel/vms/:id/retire/cancel",
-            post(slot_lifecycle_routes::vm_retire_cancel),
+            get(ops::lifecycle_reconcile),
         ),
         (
             Method::Post,

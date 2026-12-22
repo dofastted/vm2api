@@ -1,4 +1,3 @@
-use crate::afo::AfoRuntimeSnapshot;
 use crate::error::StoreError;
 use crate::models::{
     ApiEndpointRecord, ApiKeyAuthRecord, BanRecord, BillingDelta, ConcurrencyPermit, DrainStats,
@@ -213,7 +212,31 @@ pub trait AuthStore: Send + Sync {
     }
 }
 
+/// Resolve from a live snapshot; a missing overlay preserves normal authorization.
+pub trait KeyScopeOverlay: Send + Sync {
+    fn resolve(
+        &self,
+        _key: &ApiKeyAuthRecord,
+        _snapshot: &scheduler_proto::ConfigSnapshot,
+    ) -> Option<crate::resource_scope::ScopeOverride> {
+        None
+    }
+    fn delegate_to_node(&self, _family: scheduler_proto::ModelFamily) -> bool {
+        false
+    }
+}
+
 pub trait FleetSnapshotStore: Send + Sync {
+    fn scope_overlay(&self) -> Option<&dyn KeyScopeOverlay> {
+        None
+    }
+    fn key_scope(
+        &self,
+        key: &ApiKeyAuthRecord,
+        snapshot: &scheduler_proto::ConfigSnapshot,
+    ) -> Option<crate::resource_scope::ScopeOverride> {
+        self.scope_overlay()?.resolve(key, snapshot)
+    }
     fn routing(&self) -> Arc<RoutingSnapshot>;
     /// Authoritative path to the live `routing.json` watched by this store (SSOT).
     fn routing_file_path(&self) -> Option<std::path::PathBuf> {
@@ -234,9 +257,6 @@ pub trait FleetSnapshotStore: Send + Sync {
         Vec::new()
     }
     fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError>;
-    fn afo_runtime(&self) -> Arc<AfoRuntimeSnapshot> {
-        Arc::new(AfoRuntimeSnapshot::default())
-    }
     /// Identity and plan of the account behind a node, as the panel's risk scope shows it
     /// (`id`, `account_id`, `email`, `name`, `platform`, plan). `None` before the first topology
     /// sync and for nodes without a slot.

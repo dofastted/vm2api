@@ -48,10 +48,7 @@ test('ARM64 download rejects a late digest mismatch or corrupt archive before pu
   fs.writeFileSync(manifest, JSON.stringify(doc))
   await assert.rejects(runFetchPayload(args, { fetchImpl }), { code: 'Z_DATA_ERROR' })
   assert.equal(fs.readFileSync(first, 'utf8'), 'previous')
-  assert.deepEqual(
-    seen,
-    arm.map((f) => `https://github.com/${doc.repo}/releases/download/${doc.crag_release}/${f.asset}`),
-  )
+  assert.deepEqual(seen, arm.map((f) => `https://github.com/${doc.repo}/releases/download/${doc.crag_release}/${f.asset}`))
 })
 
 test('installation payload verifies and stages without cc-node', (t) => {

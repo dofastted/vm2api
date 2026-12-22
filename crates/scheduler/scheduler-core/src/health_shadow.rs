@@ -45,6 +45,7 @@ pub struct ObserveOutcome {
 pub struct CredentialHealthTracker {
     codex_locks: [Mutex<()>; 32],
     grants: DashMap<NodeKey, CodexGrant>,
+    gemini_generations: DashMap<NodeKey, String>,
     inherited: dashmap::DashSet<NodeKey>,
     states: DashMap<NodeKey, HealthState>,
     persisted_keys: DashMap<NodeKey, HashSet<PersistedSlotKey>>,
@@ -62,7 +63,7 @@ impl CredentialHealthTracker {
     // Serialize topology rebinding with observation through node application. The stripe
     // precedes both tracker and node locks and is never held during handoff or I/O.
     pub(crate) fn lock_codex(&self, key: &str) -> Option<parking_lot::MutexGuard<'_, ()>> {
-        key.starts_with("codex_vm:").then(|| {
+        (key.starts_with("codex_vm:") || key.starts_with("gemini_env:")).then(|| {
             let mut hash = DefaultHasher::new();
             key.hash(&mut hash);
             self.codex_locks[hash.finish() as usize % self.codex_locks.len()].lock()
@@ -206,10 +207,11 @@ impl CredentialHealthTracker {
         let mut loaded = 0usize;
         for (node_key, rows) in grouped {
             let _guard = self.lock_codex(&node_key);
+            let generation = self.gemini_generations.get(&node_key).map(|g| g.clone());
             let slots: Vec<_> = rows
                 .into_iter()
                 .filter(|dto| self.accepts(&node_key, &dto.codex_grant))
-                .filter_map(dto_to_slot)
+                .filter_map(|dto| dto_to_slot(dto, generation.as_deref()))
                 .collect();
             let Some(first) = slots.first() else { continue };
             let state = hydrate_from_persisted(first.channel, &slots, now_ms);
@@ -222,6 +224,38 @@ impl CredentialHealthTracker {
             }
         }
         loaded
+    }
+
+    pub fn initialize_gemini(
+        &self,
+        key: &NodeKey,
+        generation: Option<&str>,
+        now_ms: u64,
+    ) -> Verdict {
+        // The host can commit a replacement even if the login RPC timed out.
+        // Bind before publishing the topology, under the same lock as observe/hydrate.
+        if !self.matches_gemini_generation(key, generation) {
+            self.states.remove(key);
+            if let Some(generation) = generation {
+                self.gemini_generations
+                    .insert(key.clone(), generation.to_owned());
+            } else {
+                self.gemini_generations.remove(key);
+            }
+        }
+        let state = self
+            .states
+            .entry(key.clone())
+            .or_insert_with(|| HealthState::new(Channel::GeminiHost));
+        verdict(&state, now_ms)
+    }
+
+    fn matches_gemini_generation(&self, key: &NodeKey, generation: Option<&str>) -> bool {
+        self.gemini_generations
+            .get(key)
+            .as_ref()
+            .map(|g| g.as_str())
+            == generation
     }
 
     pub fn verdict_for(&self, node_key: &str, now_ms: u64) -> Option<Verdict> {
@@ -551,7 +585,7 @@ impl CredentialHealthTracker {
                 origin,
                 &gemini::Evidence {
                     http,
-                    eligibility: failure.upstream_reason.as_ref().map(|s| s.to_string()),
+                    model: None,
                     upstream_reason: failure.upstream_reason.as_ref().map(|s| s.to_string()),
                     validation_url: failure.action_url.clone(),
                     appeal_url: failure.action_url.clone(),
@@ -652,6 +686,22 @@ impl CredentialHealthTracker {
             };
         };
         let mode = cfg.credential_health.mode_for_node_type(node_type);
+        if node_type == NodeType::GeminiEnv
+            && !self.matches_gemini_generation(
+                &req.node_key,
+                req.raw_json
+                    .as_ref()
+                    .and_then(|raw| raw["credential_generation"].as_str()),
+            )
+        {
+            return HealthObserveResponse {
+                ok: false,
+                accepted: 0,
+                mode,
+                breaker_tripped: false,
+                verdict: None,
+            };
+        }
         let source = parse_source(&req.source).unwrap_or(Source::Refresh);
         let observed_at_ms = req.observed_at_ms.unwrap_or(now_ms).min(now_ms);
         let origin = Origin {
@@ -704,25 +754,13 @@ impl CredentialHealthTracker {
                 codex::observe(origin, &raw)
             }
             Platform::Gemini => {
-                // Only forward a dated, explicit recheck for an existing finding.
-                // A missing timestamp must not turn a replay into a fresh check.
-                let eligibility = req.eligibility.as_deref().filter(|&value| {
-                    value != "eligible"
-                        || (node_type == NodeType::GeminiEnv
-                            && req.observed_at_ms.is_some_and(|at| at <= now_ms)
-                            // Metadata alone is not worker readiness. Older senders
-                            // without an explicit target check must leave the lock intact.
-                            && req.raw_json.as_ref().and_then(|raw| raw.get("runtime_ready"))
-                                .and_then(Value::as_bool) == Some(true)
-                            && self.verdict_for(&req.node_key, now_ms).is_some_and(|v| {
-                                v.findings
-                                    .iter()
-                                    .any(|f| f.code == ReasonCode::AccountIneligible)
-                            }))
-                });
                 let raw = gemini::Evidence {
                     http,
-                    eligibility: eligibility.map(str::to_owned),
+                    model: req
+                        .raw_json
+                        .as_ref()
+                        .and_then(|raw| raw["model"].as_str())
+                        .map(str::to_owned),
                     upstream_reason: req.upstream_reason.as_ref().map(|s| s.to_string()),
                     validation_url: req.validation_url.clone(),
                     appeal_url: req.appeal_url.clone(),
@@ -776,7 +814,7 @@ impl CredentialHealthTracker {
             .unwrap_or(Source::Refresh);
         let observed_at_ms = req.observed_at_ms.unwrap_or(now_ms).min(now_ms);
         let tr = reset_for_new_credential(channel, source, observed_at_ms, now_ms);
-        let cleared = !tr.events.is_empty();
+        let cleared = channel.platform() == Platform::Gemini || !tr.events.is_empty();
         let v = verdict(&tr.state, now_ms);
         self.states.insert(req.node_key.clone(), tr.state);
         self.clear_all_persisted_for_node(node_type, &req.node_key, node_id.as_str(), delta_ring);
@@ -941,7 +979,11 @@ impl CredentialHealthTracker {
             }
         };
         let mode = cfg.credential_health.mode_for_node_type(node_type);
-        if mode == CredentialHealthMode::Enforce && entered_quarantine && breaker_tripped {
+        if platform != Platform::Gemini
+            && mode == CredentialHealthMode::Enforce
+            && entered_quarantine
+            && breaker_tripped
+        {
             drop(entry);
             return ObserveOutcome {
                 verdict: self.verdict_for(node_key.as_str(), now_ms),
@@ -1030,6 +1072,10 @@ impl CredentialHealthTracker {
                 s,
                 now_ms,
                 self.grant(node_key),
+                self.gemini_generations
+                    .get(node_key)
+                    .as_ref()
+                    .map(|g| g.as_str()),
             ));
         }
 
@@ -1167,6 +1213,7 @@ fn slot_to_dto(
     slot: &PersistedHealthSlot,
     now_ms: u64,
     codex_grant: CodexGrant,
+    generation: Option<&str>,
 ) -> PersistedCredentialHealthDto {
     let (scope_kind, scope_id) = scope_parts(&slot.scope);
     PersistedCredentialHealthDto {
@@ -1183,20 +1230,40 @@ fn slot_to_dto(
         observed_at_ms: slot.observed_at_ms,
         until_ms: slot.until_ms,
         confirm_deadline_ms: slot.confirm_deadline_ms,
-        history_json: serde_json::to_string(&slot.history).unwrap_or_else(|_| "[]".to_owned()),
+        history_json: if node_type == NodeType::GeminiEnv {
+            serde_json::json!({"credential_generation":generation,"last_test":slot.last_test,"history":slot.history,"message":slot.message,"action_url":slot.action_url,"http_status":slot.http_status}).to_string()
+        } else {
+            serde_json::to_string(&slot.history).unwrap_or_else(|_| "[]".to_owned())
+        },
         updated_at_ms: now_ms,
     }
 }
 
-fn dto_to_slot(dto: &PersistedCredentialHealthDto) -> Option<PersistedHealthSlot> {
+fn dto_to_slot(
+    dto: &PersistedCredentialHealthDto,
+    generation: Option<&str>,
+) -> Option<PersistedHealthSlot> {
     let channel: Channel = de_enum_snake(dto.channel.as_str())?;
     let axis: Axis = de_enum_snake(dto.axis.as_str())?;
     let scope = parse_scope(dto.scope_kind.as_str(), dto.scope_id.as_str())?;
     let code: ReasonCode = de_enum_snake(dto.code.as_str())?;
     let source: Source = de_enum_snake(dto.source.as_str())?;
+    let detail = serde_json::from_str::<Value>(&dto.history_json).unwrap_or_default();
+    if dto.node_type == NodeType::GeminiEnv
+        && detail["credential_generation"].as_str() != generation
+    {
+        return None;
+    }
     let history: Vec<Evidence> =
-        serde_json::from_str(dto.history_json.as_str()).unwrap_or_default();
+        serde_json::from_value(detail.get("history").unwrap_or(&detail).clone())
+            .unwrap_or_default();
     Some(PersistedHealthSlot {
+        last_test: serde_json::from_value(detail["last_test"].clone()).ok(),
+        http_status: detail["http_status"]
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok()),
+        message: detail["message"].as_str().map(str::to_owned),
+        action_url: detail["action_url"].as_str().map(str::to_owned),
         channel,
         axis,
         scope,
@@ -1751,65 +1818,15 @@ mod tests {
             }
         }
 
-        // 3. Gemini 503 MODEL_CAPACITY_EXHAUSTED does not penalize node; 403 VALIDATION_REQUIRED captures action_url
-        let mut gem_req = acq_req("gem-503");
-        gem_req.model = CompactString::const_new("gemini-2.5-pro");
-        gem_req.model_family = scheduler_proto::ModelFamily::Gemini;
-        gem_req.protocol = CompactString::const_new("gemini");
-        gem_req.pin_node_key = Some(NodeKey::from("gemini_env:g1"));
-        gem_req.is_admin_diagnostic = true;
-        let gacq = engine.acquire(gem_req).await.unwrap();
-        engine.release(ReleaseRequest {
-            lease_id: gacq.lease_id,
-            outcome: ReleaseOutcome::Error,
-            http_status: Some(503),
-            error_class: Some(ErrorClass::Server5xx),
-            error_signature: Some("model_capacity_exhausted".to_owned()),
-            upstream_reason: Some(CompactString::const_new("MODEL_CAPACITY_EXHAUSTED")),
-            ..Default::default()
-        });
-        let gnode1 = engine
-            .live_snapshot()
-            .nodes
-            .into_iter()
-            .find(|n| n.node_key == "gemini_env:g1")
-            .unwrap();
-        assert_eq!(gnode1.node_cooldown_reason, None);
-        assert!(gnode1.schedulable);
-
-        let mut gem_req2 = acq_req("gem-403");
-        gem_req2.model = CompactString::const_new("gemini-2.5-pro");
-        gem_req2.model_family = scheduler_proto::ModelFamily::Gemini;
-        gem_req2.protocol = CompactString::const_new("gemini");
-        gem_req2.pin_node_key = Some(NodeKey::from("gemini_env:g1"));
-        gem_req2.is_admin_diagnostic = true;
-        let gacq2 = engine.acquire(gem_req2).await.unwrap();
-        engine.release(ReleaseRequest {
-            lease_id: gacq2.lease_id,
-            outcome: ReleaseOutcome::Error,
+        // A business failure is not a model-test observation.
+        let req = HealthObserveRequest {
+            node_key: "gemini_env:g1".into(),
+            source: "inference".into(),
             http_status: Some(403),
-            error_class: Some(ErrorClass::AuthError),
-            error_signature: Some("gemini_auth_failed".to_owned()),
-            upstream_reason: Some(CompactString::const_new("VALIDATION_REQUIRED")),
-            action_url: Some("https://accounts.google.com/signin/continue?sarp=1".to_owned()),
+            upstream_reason: Some("VALIDATION_REQUIRED".into()),
             ..Default::default()
-        });
-        let gnode2 = engine
-            .live_snapshot()
-            .nodes
-            .into_iter()
-            .find(|n| n.node_key == "gemini_env:g1")
-            .unwrap();
-        assert!(!gnode2.schedulable);
-        assert_eq!(
-            gnode2.unschedulable_reason.as_deref(),
-            Some("verification_required")
-        );
-        assert!(!gnode2.permanent_unschedulable);
-        assert_eq!(
-            gnode2.health_verdict.as_ref().unwrap()["findings"][0]["action_url"],
-            "https://accounts.google.com/signin/continue?sarp=1"
-        );
+        };
+        assert_eq!(engine.observe_health(req).accepted, 0);
 
         // 4. Claude Fable 7d_oi 429 records scoped capacity cooldown
         let cl_acq = engine.acquire(acq_req("cl-fable")).await.unwrap();
@@ -1840,7 +1857,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gemini_standalone_full_telemetry_cannot_bypass_eligibility_quarantine() {
+    async fn gemini_requires_model_test_after_capacity_deadline() {
         let clock = Arc::new(ManualClock::new(10_000));
         let node = test_node("standalone", NodeType::GeminiEnv, Provider::Google);
         let engine = setup_engine(
@@ -1861,104 +1878,43 @@ mod tests {
         };
         let mut probe = HealthObserveRequest {
             node_key: node.node_key.clone(),
-            source: CompactString::const_new("kernel_health"),
-            http_status: Some(403),
-            error_code: Some(CompactString::const_new("gemini_account_ineligible")),
+            source: CompactString::const_new("model_test"),
+            http_status: Some(503),
+            error_code: Some(CompactString::const_new("MODEL_CAPACITY_EXHAUSTED")),
             ..Default::default()
         };
-        assert_eq!(engine.observe_health(probe.clone()).accepted, 1);
+        assert_eq!(engine.observe_health(probe.clone()).accepted, 2);
         telemetry();
         assert!(!engine.live_snapshot().nodes[0].schedulable);
-        clock.advance_ms(1);
+        clock.advance_ms(30_001);
+        assert!(!engine.live_snapshot().nodes[0].schedulable);
         probe.http_status = Some(200);
         probe.error_code = None;
         probe.eligibility = Some(CompactString::const_new("eligible"));
-        probe.observed_at_ms = Some(10_001);
-        probe.raw_json = Some(serde_json::json!({"runtime_ready": true}));
-        assert_eq!(engine.observe_health(probe).accepted, 1);
+        probe.observed_at_ms = Some(40_001);
+        probe.raw_json = Some(serde_json::json!({"model":"gemini-flash"}));
+        probe.source = "kernel_health".into();
+        assert_eq!(engine.observe_health(probe.clone()).accepted, 0);
+        assert!(!engine.live_snapshot().nodes[0].schedulable);
+        probe.source = "model_test".into();
+        assert_eq!(engine.observe_health(probe).accepted, 3);
         telemetry();
         assert!(engine.live_snapshot().nodes[0].schedulable);
-    }
-
-    #[tokio::test]
-    async fn gemini_metadata_recheck_releases_only_the_matching_lock_after_hydration() {
-        let clock = Arc::new(ManualClock::new(10_000));
-        let node = test_node("recheck", NodeType::GeminiEnv, Provider::Google);
-        let new_engine = || {
-            let engine = setup_engine(
-                clock.clone(),
-                CredentialHealthPolicy::default(),
-                vec![node.clone()],
-            );
-            engine.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
-            engine
-        };
-        let engine = new_engine();
-        let probe = HealthObserveRequest {
-            node_key: node.node_key.clone(),
-            source: CompactString::const_new("kernel_health"),
-            http_status: Some(403),
-            error_code: Some(CompactString::const_new("gemini_account_ineligible")),
-            ..Default::default()
-        };
-        assert_eq!(engine.observe_health(probe.clone()).accepted, 1);
         let persisted = engine
             .drain_persistence(DrainRequest::default())
             .unwrap()
             .credential_health_upserts;
-        let restored = new_engine();
-        assert_eq!(restored.hydrate_credential_health_states(&persisted), 1);
-        clock.advance_ms(300_000);
-        for runtime in [&engine, &restored] {
-            let telemetry = |on| {
-                runtime.update_telemetry(TelemetryBatchRequest {
-                    source: TelemetrySource::ControlPlane,
-                    nodes: vec![NodeTelemetryUpdate {
-                        node_key: node.node_key.clone(),
-                        schedulable: Some(on),
-                        unschedulable_reason: Some(
-                            (!on).then(|| CompactString::const_new("manual_off")),
-                        ),
-                        ..Default::default()
-                    }],
-                });
-            };
-            let mut ok = HealthObserveRequest {
-                http_status: Some(200),
-                error_code: None,
-                ..probe.clone()
-            };
-            assert_eq!(runtime.observe_health(ok.clone()).accepted, 0);
-            telemetry(true);
-            assert!(!runtime.live_snapshot().nodes[0].schedulable);
-            ok.eligibility = Some(CompactString::const_new("eligible"));
-            ok.raw_json = Some(serde_json::json!({"runtime_ready": true}));
-            assert_eq!(runtime.observe_health(ok.clone()).accepted, 0);
-            ok.observed_at_ms = Some(310_001);
-            assert_eq!(runtime.observe_health(ok.clone()).accepted, 0);
-            ok.observed_at_ms = Some(10_000);
-            assert_eq!(runtime.observe_health(ok.clone()).accepted, 0);
-            ok.observed_at_ms = Some(310_000);
-            // A fresh tier alone must not release a cold node, even across a restart.
-            ok.raw_json = None;
-            assert_eq!(runtime.observe_health(ok.clone()).accepted, 0);
-            ok.raw_json = Some(serde_json::json!({"runtime_ready": false}));
-            assert_eq!(runtime.observe_health(ok.clone()).accepted, 0);
-            telemetry(true);
-            assert!(!runtime.live_snapshot().nodes[0].schedulable);
-            ok.raw_json = Some(serde_json::json!({"runtime_ready": true}));
-            assert_eq!(runtime.observe_health(ok.clone()).accepted, 1);
-            assert_eq!(runtime.observe_health(ok).accepted, 0);
-            let delta = runtime.drain_persistence(DrainRequest::default()).unwrap();
-            assert_eq!(delta.credential_health_deletes.len(), 1);
-            assert_eq!(delta.credential_health_deletes[0].axis, "credential");
-            // Recheck is not a force-enable. The next control-plane snapshot still decides.
-            assert!(!runtime.live_snapshot().nodes[0].schedulable);
-            telemetry(false);
-            assert!(!runtime.live_snapshot().nodes[0].schedulable);
-            telemetry(true);
-            assert!(runtime.live_snapshot().nodes[0].schedulable);
-        }
+        clock.advance_ms(75_000);
+        let restarted = setup_engine(clock, CredentialHealthPolicy::default(), vec![node]);
+        assert!(restarted.hydrate_credential_health_states(&persisted) > 0);
+        let snapshot = restarted.live_snapshot();
+        let live = &snapshot.nodes[0];
+        let health = &live.health_verdict.as_ref().unwrap()["gemini"];
+        assert_eq!(health["status"], "available");
+        assert_eq!(health["last_test"]["model"], "gemini-flash");
+        assert_eq!(health["last_test"]["observed_at_ms"], 40_001);
+        assert_eq!(health["last_test"]["http_status"], 200);
+        assert!(live.schedulable);
     }
 
     #[tokio::test]
@@ -2015,7 +1971,7 @@ mod tests {
 
         let resp = engine.observe_health(HealthObserveRequest {
             node_key: NodeKey::from("gemini_env:g_verify"),
-            source: CompactString::const_new("inference"),
+            source: CompactString::const_new("model_test"),
             http_status: Some(403),
             error_code: Some(CompactString::const_new(
                 "gemini_account_verification_required",
@@ -2024,7 +1980,7 @@ mod tests {
             upstream_reason: Some(CompactString::const_new("VALIDATION_REQUIRED")),
             ..Default::default()
         });
-        assert_eq!(resp.accepted, 1);
+        assert_eq!(resp.accepted, 2);
 
         engine.update_telemetry_from(
             TelemetrySource::ControlPlane,
@@ -2048,7 +2004,7 @@ mod tests {
         assert!(!node.schedulable);
         assert_eq!(
             node.unschedulable_reason.as_deref(),
-            Some("verification_required")
+            Some("VALIDATION_REQUIRED")
         );
 
         let mut acq = acq_req("verify-lock");
@@ -2091,7 +2047,7 @@ mod tests {
         assert!(!node2.schedulable);
         assert_eq!(
             node2.unschedulable_reason.as_deref(),
-            Some("verification_required")
+            Some("VALIDATION_REQUIRED")
         );
         assert!(engine2.acquire(acq).await.is_err());
     }

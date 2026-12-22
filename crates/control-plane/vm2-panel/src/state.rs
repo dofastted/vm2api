@@ -30,24 +30,13 @@ use std::sync::Arc;
 /// Clock source (ms since epoch); tests swap it for a fake.
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
-/// Optional loader of enriched Gemini panel environments (`GET /api/panel/gemini` shape),
-/// used by `gemini_viewer` and `pool_share`.
-#[async_trait::async_trait]
-pub trait GeminiPanelEnvsLoader: Send + Sync {
-    async fn load_environments(&self) -> Vec<serde_json::Value>;
-}
-
 pub struct PanelInner {
+    pub extension: Option<Arc<dyn crate::ext::PanelExtension>>,
     pub config: PanelConfig,
     pub cors: CorsPolicy,
-    pub settings: Arc<dyn SettingsStore>,
-    pub afo_key_meta: Arc<crate::afo_key_meta::AfoKeyMetaStore>,
     pub sessions: SessionService,
     pub two_factor: TwoFactorService,
     pub users: Arc<dyn UserStore>,
-    pub gemini_viewer: crate::gemini_viewer::GeminiViewerState,
-    pub pool_share: crate::pool_share::PoolShareState,
-    pub gemini_panel_envs: Option<Arc<dyn GeminiPanelEnvsLoader>>,
     pub login_guard: LoginGuard,
     pub rate_limiter: RateLimiter,
     pub lifecycle: Lifecycle,
@@ -89,9 +78,6 @@ pub struct PanelInner {
     pub p10: Option<Arc<crate::p10::P10Deps>>,
     /// P6 slot views and lifecycle (`None`: slot data routes answer 503).
     pub slots: Option<Arc<crate::handlers::slots::SlotsService>>,
-    /// Slot lifecycle judge / retirer / reconciler bundle (`/api/panel/lifecycle/*`).
-    pub slot_lifecycle:
-        Option<Arc<crate::handlers::slots::slot_lifecycle_routes::SlotLifecycleBundle>>,
     /// Built-in panel plugins (`None`: `/api/panel/plugins*` answers 503).
     pub plugins: Option<Arc<dyn crate::handlers::plugins::PluginRuntime>>,
 }
@@ -115,6 +101,7 @@ impl PanelState {
 
 /// Builder with conservative defaults for every service port.
 pub struct PanelStateBuilder {
+    extension: Option<Arc<dyn crate::ext::PanelExtension>>,
     config: PanelConfig,
     settings: Arc<dyn SettingsStore>,
     users: Arc<dyn UserStore>,
@@ -143,9 +130,6 @@ pub struct PanelStateBuilder {
     p7: Option<Arc<crate::p7::P7Deps>>,
     p10: Option<Arc<crate::p10::P10Deps>>,
     slots: Option<Arc<crate::handlers::slots::SlotsService>>,
-    slot_lifecycle: Option<Arc<crate::handlers::slots::slot_lifecycle_routes::SlotLifecycleBundle>>,
-    gemini_panel_envs: Option<Arc<dyn GeminiPanelEnvsLoader>>,
-    afo_meta_on_change: Option<crate::afo_key_meta::AfoMetaChangeHook>,
     plugins: Option<Arc<dyn crate::handlers::plugins::PluginRuntime>>,
 }
 
@@ -184,34 +168,10 @@ impl PanelStateBuilder {
             p5: None,
             p7: None,
             p10: None,
+            extension: None,
             slots: None,
-            slot_lifecycle: None,
-            gemini_panel_envs: None,
-            afo_meta_on_change: None,
             plugins: None,
         }
-    }
-
-    /// Async post-commit hook awaited after `afo_key_meta` / `afo_key_meta_archive` mutations so
-    /// the local gateway runtime view has read-after-write visibility before HTTP responses return.
-    pub fn afo_meta_on_change(mut self, hook: crate::afo_key_meta::AfoMetaChangeHook) -> Self {
-        self.afo_meta_on_change = Some(hook);
-        self
-    }
-
-    /// Slot lifecycle bundle (judge / retirer / reconciler) behind `/api/panel/lifecycle/*`.
-    pub fn slot_lifecycle(
-        mut self,
-        v: Arc<crate::handlers::slots::slot_lifecycle_routes::SlotLifecycleBundle>,
-    ) -> Self {
-        self.slot_lifecycle = Some(v);
-        self
-    }
-
-    /// Enriched Gemini panel environment loader (used by `/api/panel/gv/*` and `/api/panel/pool-share/*`).
-    pub fn gemini_panel_envs(mut self, v: Arc<dyn GeminiPanelEnvsLoader>) -> Self {
-        self.gemini_panel_envs = Some(v);
-        self
     }
 
     /// Services behind the P8 CRAG / kernel routes.
@@ -352,27 +312,30 @@ impl PanelStateBuilder {
         self
     }
 
+    pub fn extension(mut self, ext: Arc<dyn crate::ext::PanelExtension>) -> Self {
+        self.extension = Some(ext);
+        self
+    }
+
     pub fn build(self) -> PanelState {
         let cfg = self.config;
         let db_secret = db_secret_from_env(&cfg.env);
+        let prefixes = self
+            .extension
+            .as_ref()
+            .map(|ext| ext.session_token_prefixes())
+            .unwrap_or_default();
         PanelState(Arc::new(PanelInner {
+            extension: self.extension,
             cors: CorsPolicy::from_env(&cfg.env),
-            settings: self.settings.clone(),
-            afo_key_meta: Arc::new(crate::afo_key_meta::AfoKeyMetaStore::new(
-                self.settings.clone(),
-                self.afo_meta_on_change,
-            )),
-            sessions: SessionService::new_with_settings(
+            sessions: SessionService::new(
                 self.sessions,
                 self.users.clone(),
-                Some(self.settings.clone()),
                 cfg.admin.username.clone(),
-            ),
+            )
+            .with_prefixes(prefixes),
             two_factor: TwoFactorService::new(self.settings, db_secret),
             users: self.users,
-            gemini_viewer: crate::gemini_viewer::GeminiViewerState::new(),
-            pool_share: crate::pool_share::PoolShareState::new(),
-            gemini_panel_envs: self.gemini_panel_envs,
             login_guard: LoginGuard::new(),
             rate_limiter: RateLimiter::new(cfg.rate_capacity, cfg.rate_refill_per_sec, None),
             lifecycle: Lifecycle::new(),
@@ -405,7 +368,6 @@ impl PanelStateBuilder {
             p7: self.p7,
             p10: self.p10,
             slots: self.slots,
-            slot_lifecycle: self.slot_lifecycle,
             plugins: self.plugins,
             config: cfg,
         }))

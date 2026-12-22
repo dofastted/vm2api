@@ -666,12 +666,7 @@ pub async fn handle_user_usage(
         }
     };
 
-    let afo_buyer_scope = dp.fleet_store.afo_runtime().resolve_buyer_scope(
-        &api_key,
-        &dp.fleet_store.list_vms(),
-        &dp.fleet_store.list_api_endpoints(),
-    );
-    let (default_owner_id_opt, default_owner_strict) = api_key.resolve_scheduler_owner_scope(false);
+    let (owner_id_opt, owner_strict) = api_key.resolve_scheduler_owner_scope(false);
     let has_virtual_api_pool = dp.engine.has_pool("__virtual_api__");
     let candidate_families =
         usage_candidate_families(wanted, group_type, bound_pool, &snap.raw.nodes);
@@ -691,6 +686,7 @@ pub async fn handle_user_usage(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    let overlay = dp.fleet_store.key_scope(&api_key, &snap.raw);
     let run_explain = |family: ModelFamily, default_pool: &'static str, protocol: &'static str| {
         let origin_pool_id = resolve_usage_explain_pool_id(
             &api_key,
@@ -709,26 +705,19 @@ pub async fn handle_user_usage(
             .filter(|s| !s.is_empty())
             .map(CompactString::from)
             .unwrap_or_else(|| CompactString::from(format!("usage_sess_{:x}", current_time_ms())));
-        let (allowed_node_keys, owner_id_opt, owner_strict) =
-            if let Some(ref scope) = afo_buyer_scope {
-                let (owner, strict) = scope.resolve_scheduler_owner_scope(family);
-                (scope.resolve_allowed_node_keys(family), owner, strict)
-            } else {
-                let is_managed_pool = matches!(pool_binding_mode, PoolBindingMode::StrictPool)
-                    || !allowed_pool_ids.is_empty();
-                let allowed: Vec<NodeKey> = if !is_managed_pool {
-                    resolve_usage_allowed_node_keys(
-                        &api_key,
-                        family,
-                        dp.fleet_store.as_ref(),
-                        &snap.raw.nodes,
-                    )
-                } else {
-                    Vec::new()
-                };
-                (allowed, default_owner_id_opt.clone(), default_owner_strict)
-            };
-        let scope = ApiKeyScope {
+        let is_managed_pool = matches!(pool_binding_mode, PoolBindingMode::StrictPool)
+            || !allowed_pool_ids.is_empty();
+        let allowed_node_keys: Vec<NodeKey> = if !is_managed_pool {
+            resolve_usage_allowed_node_keys(
+                &api_key,
+                family,
+                dp.fleet_store.as_ref(),
+                &snap.raw.nodes,
+            )
+        } else {
+            Vec::new()
+        };
+        let mut scope = ApiKeyScope {
             resource_routes: Vec::new(),
             image_model_ids: None,
             api_key_id: api_key.id.clone(),
@@ -736,10 +725,13 @@ pub async fn handle_user_usage(
             default_pool_id: default_pool_id.clone(),
             allowed_pool_ids: allowed_pool_ids.clone(),
             allowed_models: api_key.allowed_models.clone(),
-            owner_id: owner_id_opt,
+            owner_id: owner_id_opt.clone(),
             strict_tenant_only: owner_strict,
             allowed_node_keys,
         };
+        if let Some(overlay) = &overlay {
+            overlay.narrow(&mut scope);
+        }
         let (origin_pool_id, scope) = if api_key.has_resource_scope() {
             let routes =
                 api_key.resource_routes(&snap.raw, requested_pool_hdr, Some(family), false);

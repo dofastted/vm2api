@@ -14,6 +14,7 @@ pub mod kernels;
 pub mod keys;
 pub mod keyscope;
 pub mod logs;
+pub mod machines;
 pub mod onboarding;
 pub mod p7util;
 pub mod plugins;
@@ -93,11 +94,11 @@ pub fn registry() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     out.extend(vm_pools::handlers());
     out.extend(proxies::handlers());
     out.extend(cluster::handlers());
+    out.extend(machines::handlers());
     out.extend(scheduler_pools::handlers());
     out.extend(crate::p10::handlers());
     out.extend(slots::handlers());
     out.extend(computer_specs::handlers());
-    out.extend(crate::gemini_viewer::handlers());
     out.extend(plugins::handlers());
     out
 }

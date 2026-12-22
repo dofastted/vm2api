@@ -1,7 +1,3 @@
-use crate::afo::{
-    AFO_BACKEND_MODE_SETTING_KEY, AFO_KEY_META_SETTING_KEY, AFO_SUPPLIER_TAGS_SETTING_KEY,
-    AfoRuntimeSnapshot,
-};
 use crate::auth::{current_time_ms, ms_to_iso, parse_iso_to_ms};
 use crate::cache::GatewayCache;
 use crate::config::StoreConfig;
@@ -113,7 +109,6 @@ struct RuntimeViewInner {
     vm_db_states: DashMap<CompactString, VmDbRuntimeOverlay>,
     vm_sigs: DashMap<PathBuf, FileStatSig>,
     api_endpoints: DashMap<CompactString, Arc<ApiEndpointRecord>>,
-    afo_runtime: ArcSwap<AfoRuntimeSnapshot>,
     /// Risk scope views by node key, replaced whole by every topology sync.
     scope_accounts: ArcSwap<HashMap<String, Arc<serde_json::Value>>>,
     file_cache: DashMap<PathBuf, CachedFileEntry>,
@@ -125,7 +120,6 @@ struct RuntimeViewInner {
     watcher: Mutex<Option<RecommendedWatcher>>,
     refresh_dirty_ep: AtomicBool,
     refresh_dirty_vm: AtomicBool,
-    refresh_dirty_afo: AtomicBool,
     refresh_wake: Arc<tokio::sync::Notify>,
     closed: AtomicBool,
 }
@@ -136,6 +130,7 @@ struct RuntimeViewInner {
 ///
 /// Guarantees ZERO per-request synchronous disk I/O on hot paths.
 pub struct RuntimeViewStore {
+    pub overlay: std::sync::OnceLock<Arc<dyn crate::KeyScopeOverlay>>,
     inner: Arc<RuntimeViewInner>,
     db: Option<StoreDatabase>,
 }
@@ -162,9 +157,6 @@ impl RuntimeViewStore {
             vm_db_states: DashMap::new(),
             vm_sigs: DashMap::new(),
             api_endpoints: DashMap::new(),
-            afo_runtime: ArcSwap::from_pointee(AfoRuntimeSnapshot::from_settings_with_process_env(
-                None, None, None,
-            )),
             scope_accounts: ArcSwap::default(),
             file_cache: DashMap::new(),
             watched_dirs: Mutex::new(HashSet::new()),
@@ -172,12 +164,12 @@ impl RuntimeViewStore {
             watcher: Mutex::new(None),
             refresh_dirty_ep: AtomicBool::new(false),
             refresh_dirty_vm: AtomicBool::new(false),
-            refresh_dirty_afo: AtomicBool::new(false),
             refresh_wake: Arc::new(tokio::sync::Notify::new()),
             closed: AtomicBool::new(false),
         });
 
         let store = Arc::new(Self {
+            overlay: std::sync::OnceLock::new(),
             inner: Arc::clone(&inner),
             db,
         });
@@ -230,15 +222,13 @@ impl RuntimeViewStore {
                         }
                         let do_ep = s.inner.refresh_dirty_ep.swap(false, Ordering::AcqRel);
                         let do_vm = s.inner.refresh_dirty_vm.swap(false, Ordering::AcqRel);
-                        let do_afo = s.inner.refresh_dirty_afo.swap(false, Ordering::AcqRel);
-                        if !do_ep && !do_vm && !do_afo {
+                        if !do_ep && !do_vm {
                             let notified = Arc::clone(&s.inner.refresh_wake).notified_owned();
                             if s.inner.closed.load(Ordering::Acquire) {
                                 break;
                             }
                             if s.inner.refresh_dirty_ep.load(Ordering::Acquire)
                                 || s.inner.refresh_dirty_vm.load(Ordering::Acquire)
-                                || s.inner.refresh_dirty_afo.load(Ordering::Acquire)
                             {
                                 continue;
                             }
@@ -251,9 +241,6 @@ impl RuntimeViewStore {
                         }
                         if do_vm {
                             let _ = s.refresh_vm_runtime_states_from_db().await;
-                        }
-                        if do_afo {
-                            let _ = s.refresh_afo_runtime_from_db().await;
                         }
                     }
                 });
@@ -276,18 +263,7 @@ impl RuntimeViewStore {
                         || p.starts_with("entity:gemini")
                         || p.starts_with("entity:prox")
                 });
-                let hit_afo = prefixes.iter().any(|p| {
-                    p.starts_with("settings")
-                        || p.starts_with("entity:setting")
-                        || p.starts_with("afo:")
-                        || p.starts_with("entity:api_key")
-                        || p.starts_with("entity:gemini")
-                        || p.starts_with("entity:vm")
-                        || p.starts_with("entity:account")
-                        || p.starts_with("entity:api_endpoint")
-                        || p.starts_with("sched:")
-                });
-                if !hit_ep && !hit_vm && !hit_afo {
+                if !hit_ep && !hit_vm {
                     return;
                 }
                 if let Some(s) = store_weak.upgrade() {
@@ -296,9 +272,6 @@ impl RuntimeViewStore {
                     }
                     if hit_vm {
                         s.inner.refresh_dirty_vm.store(true, Ordering::Release);
-                    }
-                    if hit_afo {
-                        s.inner.refresh_dirty_afo.store(true, Ordering::Release);
                     }
                     s.inner.refresh_wake.notify_one();
                 }
@@ -495,25 +468,6 @@ impl RuntimeViewStore {
         Ok(count)
     }
 
-    /// Manually replace the in-memory `AfoRuntimeSnapshot` (useful for deterministic tests).
-    pub fn set_afo_runtime_snapshot(&self, snapshot: AfoRuntimeSnapshot) {
-        self.inner.afo_runtime.store(Arc::new(snapshot));
-    }
-
-    /// Load `settings['afo_backend_mode']`, `settings['afo_key_meta']`, and
-    /// `settings['afo_supplier_tags']` from PostgreSQL and atomically swap the in-memory snapshot.
-    pub async fn refresh_afo_runtime_from_db(&self) -> Result<bool, StoreError> {
-        let Some(ref db) = self.db else {
-            return Ok(false);
-        };
-        let snap = match db {
-            StoreDatabase::Postgres(pool) => load_afo_runtime_pg(pool).await?,
-        };
-        let enabled = snap.enabled;
-        self.inner.afo_runtime.store(Arc::new(snap));
-        Ok(enabled)
-    }
-
     /// Read any cached file (e.g. `cli-home/credentials.json` or `worker/config.json`) without
     /// per-request disk syscalls once cached.
     pub fn read_file_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
@@ -554,6 +508,10 @@ impl Drop for RuntimeViewStore {
 }
 
 impl RuntimeViewStore {
+    pub fn has_scope_accounts(&self) -> bool {
+        !self.inner.scope_accounts.load().is_empty()
+    }
+
     /// Publish the risk scope view of every slot account, keyed by node key.
     pub fn set_scope_accounts(&self, accounts: HashMap<String, Arc<serde_json::Value>>) {
         self.inner.scope_accounts.store(Arc::new(accounts));
@@ -561,6 +519,9 @@ impl RuntimeViewStore {
 }
 
 impl FleetSnapshotStore for RuntimeViewStore {
+    fn scope_overlay(&self) -> Option<&dyn crate::KeyScopeOverlay> {
+        self.overlay.get().map(Arc::as_ref)
+    }
     fn routing(&self) -> Arc<RoutingSnapshot> {
         self.inner.routing.load_full()
     }
@@ -602,10 +563,6 @@ impl FleetSnapshotStore for RuntimeViewStore {
 
     fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
         self.read_file_cached(path)
-    }
-
-    fn afo_runtime(&self) -> Arc<AfoRuntimeSnapshot> {
-        self.inner.afo_runtime.load_full()
     }
 
     fn scope_account(&self, node_key: &str) -> Option<Arc<serde_json::Value>> {
@@ -2111,57 +2068,6 @@ async fn load_api_endpoints_pg(
         });
     }
     Ok(out)
-}
-
-async fn load_afo_runtime_pg(
-    pool: &deadpool_postgres::Pool,
-) -> Result<AfoRuntimeSnapshot, StoreError> {
-    let client = pool
-        .get()
-        .await
-        .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
-    let rows = match client
-        .query(
-            "SELECT key, value FROM settings WHERE key = ANY($1::text[])",
-            &[&vec![
-                AFO_BACKEND_MODE_SETTING_KEY,
-                AFO_KEY_META_SETTING_KEY,
-                AFO_SUPPLIER_TAGS_SETTING_KEY,
-            ]],
-        )
-        .await
-    {
-        Ok(rows) => rows,
-        Err(e) if e.code().map(|c| c.code() == "42P01").unwrap_or(false) => {
-            return Ok(AfoRuntimeSnapshot::from_settings_with_process_env(
-                None, None, None,
-            ));
-        }
-        Err(e) => return Err(StoreError::Database(e.to_string())),
-    };
-
-    let mut backend_mode_val: Option<serde_json::Value> = None;
-    let mut key_meta_val: Option<serde_json::Value> = None;
-    let mut supplier_tags_val: Option<serde_json::Value> = None;
-    for r in rows {
-        let k: String = r.get(0);
-        let raw_val: Option<String> = r.try_get::<_, Option<String>>(1).unwrap_or(None);
-        let parsed = raw_val
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
-        match k.as_str() {
-            AFO_BACKEND_MODE_SETTING_KEY => backend_mode_val = parsed,
-            AFO_KEY_META_SETTING_KEY => key_meta_val = parsed,
-            AFO_SUPPLIER_TAGS_SETTING_KEY => supplier_tags_val = parsed,
-            _ => {}
-        }
-    }
-
-    Ok(AfoRuntimeSnapshot::from_settings_with_process_env(
-        backend_mode_val.as_ref(),
-        key_meta_val.as_ref(),
-        supplier_tags_val.as_ref(),
-    ))
 }
 
 #[cfg(test)]

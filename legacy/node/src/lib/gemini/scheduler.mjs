@@ -6626,10 +6626,6 @@ export function createGeminiScheduler({
                 outboundBody = { ...outboundBody, conversation_id: outboundConversationId }
               }
             }
-            // Upstream always streams; the public handler collects SSE for non-streaming callers.
-            if (streamHost && target === 'antigravity' && outboundBody?.stream === false) {
-              outboundBody = { ...outboundBody, stream: true }
-            }
             if (outboundConversationId) {
               emitLivePhase(requestId, { outbound_session_id: outboundConversationId }, callRequestLog)
             }

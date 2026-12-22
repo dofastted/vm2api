@@ -27,38 +27,10 @@ use crate::naming::{
     local_egress_id_for_node, local_egress_node_id,
 };
 use crate::socks::proxy_blocked_reason;
-use std::collections::HashSet;
 
 pub const MAX_VMS_PER_PROXY: f64 = 5.0;
 pub const BIND_LIMIT_MIN: f64 = 1.0;
 pub const BIND_LIMIT_MAX: f64 = 32.0;
-
-const SUPPLIER_MARK: &str = "供应商占用";
-
-/// Parse `proxies.retired_for` (JSON array or single object, stored as string or value).
-pub fn parse_retired_for(value: Option<&serde_json::Value>) -> Option<Vec<serde_json::Value>> {
-    let v = value?;
-    if v.is_null() {
-        return None;
-    }
-    let parsed: serde_json::Value = match v {
-        serde_json::Value::String(s) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            serde_json::from_str(trimmed).ok()?
-        }
-        serde_json::Value::Array(_) | serde_json::Value::Object(_) => v.clone(),
-        _ => return None,
-    };
-    let list: Vec<serde_json::Value> = match parsed {
-        serde_json::Value::Array(arr) => arr.into_iter().filter(|e| e.is_object()).collect(),
-        serde_json::Value::Object(_) => vec![parsed],
-        _ => Vec::new(),
-    };
-    if list.is_empty() { None } else { Some(list) }
-}
 
 /// Parse `proxies.retired_for` from a `JsValue` (JSON string, array, or single object).
 pub fn parse_retired_for_js(value: Option<&JsValue>) -> Option<Vec<JsValue>> {
@@ -84,35 +56,6 @@ pub fn parse_retired_for_js(value: Option<&JsValue>) -> Option<Vec<JsValue>> {
         _ => Vec::new(),
     };
     if list.is_empty() { None } else { Some(list) }
-}
-
-/// Whether a proxy row is reserved for one or more retired accounts.
-pub fn proxy_has_retired_for(row: &JsObject) -> bool {
-    parse_retired_for_js(row.get("retired_for")).is_some()
-}
-
-/// Whether a proxy row is marked as supplier-reserved (`供应商占用`).
-pub fn is_supplier_reserved(row: &JsObject) -> bool {
-    str_or_empty(row.get("label")).starts_with(SUPPLIER_MARK)
-}
-
-/// Whether a proxy host belongs to the local supplier batch (`167.253.154.<octet>`).
-pub fn is_supplier_batch_host(host: &str) -> bool {
-    let Some(rest) = host.trim().strip_prefix("167.253.154.") else {
-        return false;
-    };
-    !rest.is_empty() && rest.len() <= 3 && rest.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn retired_account_key(entry: &JsValue) -> String {
-    let provider = str_or_empty(entry.get("provider"));
-    let uuid = str_or_empty(entry.get("account_uuid"));
-    let id = if !uuid.is_empty() {
-        uuid
-    } else {
-        str_or_empty(entry.get("email")).to_lowercase()
-    };
-    format!("{provider}:{id}")
 }
 
 /// `clampBindLimit(value, fallback)`.
@@ -242,7 +185,14 @@ pub struct PoolConfig {
 /// `vmNodeOf(vmId)`: the cluster node a slot runs on.
 pub type VmNodeOf = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
+pub trait ProxyEligibility: Send + Sync {
+    fn reserved(&self, _proxy: &JsObject, _owner: Option<&str>) -> bool {
+        false
+    }
+}
+
 pub struct ProxyPool {
+    pub eligibility: Option<std::sync::Arc<dyn ProxyEligibility>>,
     pub rows: Vec<JsObject>,
     pub config: PoolConfig,
     /// `vmNodeOf(vmId)` — the cluster node a slot runs on.
@@ -271,6 +221,7 @@ fn owner_of(row: &JsObject) -> Option<String> {
 impl ProxyPool {
     pub fn new(rows: Vec<JsObject>, config: PoolConfig) -> Self {
         Self {
+            eligibility: None,
             rows,
             config,
             vm_node_of: Box::new(|_| None),
@@ -449,104 +400,8 @@ impl ProxyPool {
         }
     }
 
-    /// Reserve this exit for the account whose slot was retired (`proxy-pool.mjs:markRetired`).
-    /// A slot that never logged in has no account to protect: returns `Ok(None)`.
-    pub fn mark_retired(
-        &mut self,
-        proxy_id: &str,
-        entry: &JsObject,
-        now_iso: &str,
-    ) -> Result<Option<JsObject>, &'static str> {
-        let has_email = !str_or_empty(entry.get("email")).is_empty();
-        let has_uuid = !str_or_empty(entry.get("account_uuid")).is_empty();
-        if !has_email && !has_uuid {
-            return Ok(None);
-        }
-        let Some(idx) = self.row_index(proxy_id) else {
-            return Err("proxy_not_found");
-        };
-        if is_local_egress_proxy(Some(&row_value(&self.rows[idx]))) {
-            return Err("local_egress");
-        }
-        let mut next = entry.clone();
-        if str_or_empty(next.get("at")).is_empty() {
-            next.set("at", now_iso);
-        }
-        let next_val = JsValue::Object(next);
-        let next_key = retired_account_key(&next_val);
-        let mut list: Vec<JsValue> = parse_retired_for_js(self.rows[idx].get("retired_for"))
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|e| retired_account_key(e) != next_key)
-            .collect();
-        list.push(next_val);
-        self.rows[idx].set("retired_for", JsValue::Array(list));
-        Ok(Some(self.rows[idx].clone()))
-    }
-
-    /// Claim one free address from the supplier batch (`167.253.154.*`) and mark its label.
-    pub fn claim_supplier_proxy(
-        &mut self,
-        user: &str,
-        used_proxy_ids: Option<&HashSet<String>>,
-        used_egress_ips: Option<&HashSet<String>>,
-    ) -> Option<JsObject> {
-        let idx = self.rows.iter().position(|p| {
-            let host = str_or_empty(p.get("host"));
-            if !is_supplier_batch_host(&host) {
-                return false;
-            }
-            if !enabled(p) || status(p) != "ok" {
-                return false;
-            }
-            if !str_or_empty(p.get("label")).is_empty() {
-                return false;
-            }
-            if owner_of(p).is_some() || !bound_vm_ids_of(p).is_empty() {
-                return false;
-            }
-            if proxy_has_retired_for(p) {
-                return false;
-            }
-            if let Some(used) = used_proxy_ids
-                && used.contains(&str_or_empty(p.get("id")))
-            {
-                return false;
-            }
-            if let Some(used_ips) = used_egress_ips {
-                let geo_ip = str_or_empty(p.get("geo_ip"));
-                let nested_ip = p
-                    .get("geo")
-                    .and_then(|g| g.get("ip"))
-                    .map(|v| str_or_empty(Some(v)))
-                    .unwrap_or_default();
-                let ip = if !geo_ip.is_empty() {
-                    geo_ip
-                } else {
-                    nested_ip
-                }
-                .trim()
-                .to_lowercase();
-                if !ip.is_empty() && used_ips.contains(&ip) {
-                    return false;
-                }
-            }
-            if self.blocked(p).is_some() {
-                return false;
-            }
-            // Skip proxies whose Anthropic probe explicitly failed.
-            if p.get("anthropic_ok") == Some(&JsValue::Bool(false)) {
-                return false;
-            }
-            true
-        })?;
-        let label: String = format!("{SUPPLIER_MARK} {user}").chars().take(64).collect();
-        self.rows[idx].set("label", label);
-        Some(self.rows[idx].clone())
-    }
-
     /// `allocateForVm(vmId, { ownerUserId, allowPlatformFallback })` — healthy row with room,
-    /// same owner first (platform rows or supplier batch as fallback), `ok` before `unknown`,
+    /// same owner first (platform rows as fallback when allowed), `ok` before `unknown`,
     /// then fewest bound slots; stable order otherwise.
     pub fn allocate_for_vm(
         &mut self,
@@ -581,6 +436,13 @@ impl ProxyPool {
             self.ensure_local_for_node(n.as_deref());
         }
         let eligible = |p: &JsObject| {
+            if self
+                .eligibility
+                .as_ref()
+                .is_some_and(|e| e.reserved(p, owner.as_deref()))
+            {
+                return false;
+            }
             if is_local_egress_proxy(Some(&row_value(p)))
                 && str_or_empty(p.get("id")) != local_target
             {
@@ -590,53 +452,35 @@ impl ProxyPool {
             if !enabled(p) || st == "dead" || st == "fail" {
                 return false;
             }
-            if is_supplier_reserved(p) || proxy_has_retired_for(p) {
-                return false;
-            }
             if self.blocked(p).is_some() {
                 return false;
             }
             (bound_vm_ids_of(p).len() as f64) < limit
         };
-        let pick = {
-            let mut candidates: Vec<&JsObject> = self
+        let mut candidates: Vec<&JsObject> = self
+            .rows
+            .iter()
+            .filter(|p| eligible(p) && owner_of(p) == owner)
+            .collect();
+        if candidates.is_empty() && owner.is_some() && allow_platform_fallback {
+            candidates = self
                 .rows
                 .iter()
-                .filter(|p| eligible(p) && owner_of(p) == owner)
+                .filter(|p| eligible(p) && owner_of(p).is_none())
                 .collect();
-            if candidates.is_empty() && owner.is_some() && allow_platform_fallback {
-                candidates = self
-                    .rows
-                    .iter()
-                    .filter(|p| eligible(p) && owner_of(p).is_none())
-                    .collect();
-            }
-            let score = |p: &JsObject| match status(p).as_str() {
-                "ok" => 0,
-                "unknown" => 1,
-                _ => 2,
-            };
-            candidates.sort_by(|a, b| {
-                score(a)
-                    .cmp(&score(b))
-                    .then(bound_vm_ids_of(a).len().cmp(&bound_vm_ids_of(b).len()))
-            });
-            candidates.first().map(|c| str_or_empty(c.get("id")))
+        }
+        let score = |p: &JsObject| match status(p).as_str() {
+            "ok" => 0,
+            "unknown" => 1,
+            _ => 2,
         };
-        if let Some(pick) = pick {
-            return self.bind(&pick, vm_id, false).ok();
-        }
-        if owner.is_some() && !allow_platform_fallback {
-            let has_proxy = self
-                .rows
-                .iter()
-                .any(|p| bound_vm_ids_of(p).iter().any(|v| v == vm_id));
-            if !has_proxy && let Some(claimed) = self.claim_supplier_proxy(vm_id, None, None) {
-                let pick = str_or_empty(claimed.get("id"));
-                return self.bind(&pick, vm_id, false).ok();
-            }
-        }
-        None
+        candidates.sort_by(|a, b| {
+            score(a)
+                .cmp(&score(b))
+                .then(bound_vm_ids_of(a).len().cmp(&bound_vm_ids_of(b).len()))
+        });
+        let pick = str_or_empty(candidates.first()?.get("id"));
+        self.bind(&pick, vm_id, false).ok()
     }
 }
 
@@ -989,6 +833,26 @@ mod proxy_geo_tests {
             JsValue::Object(o) => o,
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn proxy_eligibility_only_filters_new_allocations_when_installed() {
+        struct Reserved;
+        impl ProxyEligibility for Reserved {
+            fn reserved(&self, proxy: &JsObject, _: Option<&str>) -> bool {
+                str_or_empty(proxy.get("id")) == "p1"
+            }
+        }
+        let mut pool = ProxyPool::new(
+            vec![obj(
+                r#"{"id":"p1","enabled":true,"status":"ok","host":"1.2.3.4"}"#,
+            )],
+            PoolConfig::default(),
+        );
+        assert!(pool.allocate_for_vm("vm-a", None, true).is_some());
+        pool.eligibility = Some(std::sync::Arc::new(Reserved));
+        assert!(pool.allocate_for_vm("vm-a", None, true).is_some());
+        assert!(pool.allocate_for_vm("vm-b", None, true).is_none());
     }
 
     #[test]

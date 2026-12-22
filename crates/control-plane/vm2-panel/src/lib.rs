@@ -13,7 +13,6 @@
 //! Only [`auth`] answers 401: the console treats any 401 as an expired session.
 
 pub mod acl;
-pub mod afo_key_meta;
 pub mod aggregator;
 pub mod app;
 pub mod auth;
@@ -21,7 +20,7 @@ pub mod backup;
 pub mod billing_stats;
 pub mod body;
 pub mod config;
-pub mod gemini_viewer;
+pub mod ext;
 pub mod handlers;
 pub mod jscompat_local;
 pub mod lifecycle;
@@ -38,9 +37,6 @@ pub mod p7;
 pub mod p8;
 pub mod password;
 pub mod pgrow;
-pub mod pool_share;
-pub mod pool_share_page;
-pub mod pool_viewer;
 pub mod response;
 pub mod routes;
 pub mod routing;
@@ -48,11 +44,6 @@ pub mod security;
 pub mod services;
 pub mod session;
 pub mod shop_route;
-pub mod slot_archive;
-pub mod slot_inventory;
-pub mod slot_judge;
-pub mod slot_reconciler;
-pub mod slot_retire;
 pub mod slot_usage;
 pub mod sse;
 pub mod state;

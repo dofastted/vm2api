@@ -518,7 +518,7 @@ pub(super) fn push_pre_commit_auth_dead_telemetry(
     node_key: &NodeKey,
     pending: &PendingAttemptFailure,
 ) {
-    if !pending.auth_dead {
+    if !pending.auth_dead || node_key.starts_with("gemini_env:") {
         return;
     }
     let reason = pending

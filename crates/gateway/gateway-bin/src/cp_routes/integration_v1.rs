@@ -1,11 +1,11 @@
-//! Native Rust Integration API (`/api/integration/v1/*`, 69 routes).
+//! Native Rust Integration API (`/api/integration/v1/*`, strict allowlist).
 //!
 //! 1:1 port of:
 //! - `src/lib/admin/integration-routes.mjs`
 //! - `src/lib/admin/integration-tokens.mjs`
 //! - `src/lib/afo/integration-ext.mjs`
 //!
-//! All 69 routes execute strictly in-process against the mounted `vm2-panel` / `vm2-gemini-admin` /
+//! All routes execute strictly in-process against the mounted `vm2-panel` / `vm2-gemini-admin` /
 //! `cp_routes` Axum router (`IntegrationDelegated` + `IntegrationTokenId`), sharing the single
 //! PostgreSQL pool (`vm2_store::Store::from_gateway`), single `Arc<SchedulerEngine>`, and
 //! `AfoBackendModeStore` — zero HTTP loopback and zero Node child fallback.
@@ -36,24 +36,26 @@ use tower::ServiceExt as _;
 use vm2_crag::artifacts::sha256_hex;
 use vm2_hostports::stores::AfoBackendModeStore;
 use vm2_panel::Env as PanelEnv;
-use vm2_panel::app::{IntegrationDelegated, IntegrationTokenId};
+use vm2_panel::app::{IntegrationDelegated, IntegrationPermissions, IntegrationTokenId};
+use vm2_panel::ext::{BodySanitizer, IntegrationExt, SanitizeError};
 use vm2_panel::handlers::integration::{
     DEFAULT_SCOPES, INTEGRATION_CONFIG_KEY, INTEGRATION_SCOPES, INTEGRATION_TOKEN_PREFIX,
     INTEGRATION_TOKENS_KEY, hash_secret, hmac_hex, is_ip, is_loopback, normalize_remote_ip,
 };
 use vm2_panel::handlers::keyscope::{
-    TierPolicy, key_tier_policy_from_record, normalize_group_type, normalize_key_category,
-    normalize_owner_id, normalize_permission_tier, parse_allowed_vms,
+    key_tier_policy_from_record, normalize_group_type, normalize_key_category,
+    normalize_key_owner_id, normalize_owner_id, normalize_permission_tier, parse_allowed_vms,
 };
 use vm2_panel::response::negotiate_encoding_with_identity;
 use vm2_store::Store as Vm2Store;
+use vm2_store::repos::api_keys::{ApiKeyRecord, KeyScopeGuard, KeyScopePhase};
 
 const MAX_JSON_BODY: usize = 2 * 1024 * 1024;
 const LAST_USED_TOUCH_INTERVAL_MS: i64 = 60_000;
 const READ_CACHE_FRESH_MS: i64 = 10_000;
 const READ_CACHE_STALE_MS: i64 = 120_000;
 /// One budget from dispatch through authentication, loading, projection and compression.
-/// Stay under AFO's 30 s client timeout, so a slow build never leaves
+/// Stay under the 30 s client timeout, so a slow build never leaves
 /// requests parked behind the proxy (HAProxy keeps the backend request when the client leaves).
 const READ_CACHE_WAIT_MS: u64 = 25_000;
 /// How long one shared list build may run: past it the delegated panel request is dropped and
@@ -65,9 +67,9 @@ const READ_CACHE_MAX_ENTRIES: usize = 32;
 const READ_CACHE_MAX_INFLIGHT: usize = 16;
 /// `?fields=` variants kept per cached list (least recently used evicted first).
 const READ_CACHE_MAX_VARIANTS: usize = 8;
-/// Bytes charged for the variants of one cached list.
+/// Retained source and wire variants of one cached list.
 const READ_CACHE_MAX_ENTRY_BYTES: usize = 16 << 20;
-/// Bytes charged for every cached variant together.
+/// Total retained source and wire bytes across the cache.
 const READ_CACHE_MAX_TOTAL_BYTES: usize = 64 << 20;
 const COMPRESS_MIN_BYTES: usize = 1024;
 
@@ -98,6 +100,19 @@ const PACKAGE_SECRET_KEYS: &[&str] = &[
 ];
 
 const VM_CREATE_ALLOWED: &[&str] = &[
+    "computer_os",
+    "computer_source",
+    "computer_db_id",
+    "computer_spec_id",
+    "node_id",
+    "machine_profile_mode",
+    "enable_3os",
+    "machine_profile_opt_in",
+    "proxy_cli_enabled",
+    "desktop",
+    "activate",
+    "geo",
+    "zone",
     "id",
     "name",
     "owner_user_id",
@@ -130,6 +145,23 @@ const VM_CREATE_ALLOWED: &[&str] = &[
 ];
 
 const VM_PATCH_ALLOWED: &[&str] = &[
+    "user_id",
+    "session_slots",
+    "max_primary_sessions",
+    "max_subagents_per_session",
+    "quota_override",
+    "auth_scheme",
+    "inference_engine",
+    "persona_preset",
+    "prompt_mask_override",
+    "dataplane",
+    "crag_kernel_version",
+    "active_hours",
+    "timezone",
+    "timezone_follow_proxy",
+    "subscription_expires_at",
+    "memory",
+    "machine",
     "name",
     "note",
     "schedulable",
@@ -162,6 +194,8 @@ const SUPPLIER_PATCH_ALLOWED: &[&str] = &[
 ];
 
 const GEMINI_PATCH_ALLOWED: &[&str] = &[
+    "weight",
+    "subscription_expires_at",
     "name",
     "schedulable",
     "schedule_level",
@@ -182,6 +216,12 @@ const GEMINI_PATCH_ALLOWED: &[&str] = &[
 ];
 
 const API_ENDPOINT_WRITE_ALLOWED: &[&str] = &[
+    "supplier",
+    "supplier_id",
+    "supplier_name",
+    "supplier_email",
+    "supplier_tier",
+    "external_source",
     "name",
     "kind",
     "protocol",
@@ -202,15 +242,20 @@ const API_ENDPOINT_WRITE_ALLOWED: &[&str] = &[
     "risk_review_enabled",
     "owner_user_id",
     "fetched_models",
-    "supplier",
-    "supplier_id",
-    "supplier_name",
-    "supplier_email",
-    "supplier_tier",
-    "external_source",
 ];
 
 const API_KEY_WRITE_ALLOWED: &[&str] = &[
+    "pool_binding_mode",
+    "default_pool_id",
+    "allowed_pool_ids",
+    "vm_pool_id",
+    "key_mode",
+    "image_billing",
+    "device_id_trust",
+    "default_concurrency",
+    "group_id",
+    "access_mode",
+    "platforms",
     "name",
     "status",
     "category",
@@ -233,11 +278,6 @@ const API_KEY_WRITE_ALLOWED: &[&str] = &[
     "rate_limit_7d",
     "expires_at",
     "expires_in_days",
-    "afo_key_role",
-    "afo_user_id",
-    "exclude_from_consumption",
-    "format",
-    "dynamic_afo_pool",
 ];
 
 fn now_ms() -> i64 {
@@ -319,6 +359,15 @@ struct AuthenticatedToken {
 impl AuthenticatedToken {
     fn has_scope(&self, scope: &str) -> bool {
         self.scopes.iter().any(|s| s == scope)
+    }
+
+    fn permissions(&self) -> IntegrationPermissions {
+        IntegrationPermissions {
+            read_endpoints: self.has_scope("endpoints:read"),
+            read_keys: self.has_scope("keys:read"),
+            manage_all_keys: self.has_scope("keys:write") && self.has_scope("keys:global"),
+            key_scope_guard: None,
+        }
     }
 }
 
@@ -434,10 +483,10 @@ fn json_response(
 // ---------------------------------------------------------------------------
 // Sanitization & Projection Helpers (1:1 port of integration-routes.mjs & afo/integration-ext.mjs)
 
-fn pick_allowed(body: &Value, allowed: &[&str]) -> Value {
+fn pick_allowed(body: &Value, allowed: &[&str], extra: &[&str]) -> Value {
     let mut out = Map::new();
     if let Some(obj) = body.as_object() {
-        for &key in allowed {
+        for &key in allowed.iter().chain(extra) {
             if let Some(val) = obj.get(key) {
                 out.insert(key.to_owned(), val.clone());
             }
@@ -446,28 +495,22 @@ fn pick_allowed(body: &Value, allowed: &[&str]) -> Value {
     Value::Object(out)
 }
 
-fn strip_package_response_secrets(value: &Value, depth: usize) -> Value {
-    if depth > 8 {
-        return value.clone();
-    }
+fn strip_package_response_secrets(value: &mut Value) {
     match value {
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|item| strip_package_response_secrets(item, depth + 1))
-                .collect(),
-        ),
+        Value::Array(items) => items.iter_mut().for_each(strip_package_response_secrets),
         Value::Object(map) => {
-            let mut out = Map::new();
-            for (k, v) in map {
-                if PACKAGE_SECRET_KEYS.contains(&k.as_str()) {
-                    continue;
+            map.retain(|k, v| {
+                if PACKAGE_SECRET_KEYS
+                    .iter()
+                    .any(|secret| k.eq_ignore_ascii_case(secret))
+                {
+                    return false;
                 }
-                out.insert(k.clone(), strip_package_response_secrets(v, depth + 1));
-            }
-            Value::Object(out)
+                strip_package_response_secrets(v);
+                true
+            });
         }
-        _ => value.clone(),
+        _ => {}
     }
 }
 
@@ -514,26 +557,124 @@ fn package_body_has_inline_proxy(raw_body: &Value) -> bool {
     true
 }
 
-fn strip_endpoint_secrets(ep: &Value) -> Value {
-    let Some(obj) = ep.as_object() else {
-        return ep.clone();
-    };
-    let mut copy = obj.clone();
-    if let Some(Value::Array(entries)) = copy.get("api_key_entries").cloned() {
-        let safe: Vec<Value> = entries
-            .into_iter()
-            .map(|entry| {
-                if let Some(mut m) = entry.as_object().cloned() {
-                    m.remove("api_key");
-                    Value::Object(m)
+/// Scrub before projection, replay comparison or retention. Panel error and write envelopes can
+/// contain the same nested rows as lists. A generated key on key creation is a separate field.
+fn redact_integration(value: &mut Value, read_keys: bool, proxy: bool, supplier: bool) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                redact_integration(item, read_keys, proxy, supplier);
+            }
+        }
+        Value::Object(map) => {
+            map.retain(|key, val| {
+                let lower;
+                let k = if key.bytes().any(|b| b.is_ascii_uppercase()) {
+                    lower = key.to_ascii_lowercase();
+                    lower.as_str()
                 } else {
-                    entry
+                    key.as_str()
+                };
+                if matches!(
+                    k,
+                    "api_key"
+                        | "apikey"
+                        | "key_suffix"
+                        | "keysuffix"
+                        | "headers"
+                        | "custom_headers"
+                        | "customheaders"
+                        | "proxy_url"
+                        | "proxyurl"
+                        | "proxy_user"
+                        | "proxy_username"
+                        | "proxyusername"
+                        | "proxyuser"
+                        | "proxy_pass"
+                        | "proxy_password"
+                        | "proxypassword"
+                        | "proxypass"
+                        | "supplier_email"
+                        | "supplieremail"
+                ) || (!read_keys && matches!(k, "bound_keys" | "boundkeys"))
+                    || (supplier && k == "email")
+                    || (proxy
+                        && matches!(
+                            k,
+                            "username"
+                                | "user"
+                                | "pass"
+                                | "password"
+                                | "auth"
+                                | "url"
+                                | "uri"
+                                | "credentials"
+                        ))
+                    || (k == "proxy" && val.is_string())
+                {
+                    return false;
                 }
-            })
-            .collect();
-        copy.insert("api_key_entries".into(), Value::Array(safe));
+                redact_integration(
+                    val,
+                    read_keys,
+                    proxy || matches!(k, "proxy" | "proxies" | "proxy_pool" | "proxypool"),
+                    supplier || matches!(k, "supplier" | "suppliers"),
+                );
+                true
+            });
+        }
+        _ => {}
     }
-    Value::Object(copy)
+}
+
+fn placement_nodes(data: &Value) -> Value {
+    let items: Vec<_> = data["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .map(|node| {
+            let mut row = Map::new();
+            for key in [
+                "id", "name", "status", "platform", "enabled", "online", "region", "zone",
+            ] {
+                if let Some(v) = node
+                    .get(key)
+                    .filter(|v| v.is_string() || v.is_boolean() || v.is_number())
+                {
+                    row.insert(key.to_owned(), v.clone());
+                }
+            }
+            Value::Object(row)
+        })
+        .collect();
+    json!({"items":items})
+}
+
+fn project_lifecycle(vm: &Value) -> Value {
+    let lifecycle = &vm["lifecycle"];
+    if let Some(state) = lifecycle["state"].as_str() {
+        return json!({"state":state,"since":lifecycle["since"],"reason":lifecycle["reason"]});
+    }
+    // format_lifecycle_summary exposes status, loaded_at and the last/end reasons. Keep the
+    // overview shape narrow: the credential record also carries identity and billing details.
+    let credential = &vm["credential_lifecycle"];
+    let Some(state) = credential["status"]
+        .as_str()
+        .or_else(|| credential["state"].as_str())
+    else {
+        return Value::Null;
+    };
+    let field = |names: &[&str]| {
+        names
+            .iter()
+            .find_map(|name| credential.get(*name).filter(|v| !v.is_null()))
+    };
+    json!({
+        "state":state,
+        "since":field(&["since", "ended_at", "active_since", "loaded_at"]),
+        "reason":field(&["reason", "end_reason", "last_reason"]),
+    })
 }
 
 fn project_overview(raw: &Value, backend_mode_view: &Value) -> Value {
@@ -592,18 +733,7 @@ fn project_overview(raw: &Value, backend_mode_view: &Value) -> Value {
                             .unwrap_or_else(|| json!([])),
                         "schedule_state": v.get("schedule_state").cloned().unwrap_or(Value::Null),
                         "schedule_disabled_reason": v.get("schedule_disabled_reason").cloned().unwrap_or(Value::Null),
-                        "lifecycle": v
-                            .get("lifecycle")
-                            .and_then(Value::as_object)
-                            .and_then(|l| {
-                                let state = l.get("state").and_then(Value::as_str)?;
-                                Some(json!({
-                                    "state": state,
-                                    "since": l.get("since").cloned().unwrap_or(Value::Null),
-                                    "reason": l.get("reason").cloned().unwrap_or(Value::Null),
-                                }))
-                            })
-                            .unwrap_or(Value::Null),
+                        "lifecycle": project_lifecycle(v),
                         "has_token": v.get("has_token").and_then(Value::as_bool).unwrap_or(false),
                         "has_refresh": v.get("has_refresh").and_then(Value::as_bool).unwrap_or(false),
                         "inflight": v.get("inflight").and_then(Value::as_i64).unwrap_or(0),
@@ -711,13 +841,6 @@ fn parse_allowed_ids(v: Option<&Value>) -> Vec<String> {
     parse_allowed_vms(v)
 }
 
-#[derive(Debug)]
-struct SanitizeError {
-    status: StatusCode,
-    code: &'static str,
-    message: &'static str,
-}
-
 fn key_write_error(status: StatusCode, code: &'static str, message: &'static str) -> SanitizeError {
     SanitizeError {
         status,
@@ -726,26 +849,105 @@ fn key_write_error(status: StatusCode, code: &'static str, message: &'static str
     }
 }
 
-/// A pool binding (legacy `vm_pool_id`, unified `default_pool_id`, or `strict_pool`) narrows the VMs a key reaches.
-fn key_has_pool_pin(rec: &Value, policy: &TierPolicy) -> bool {
-    policy.vm_pool_id.is_some()
-        || normalize_owner_id(rec.get("default_pool_id")).is_some()
-        || rec.get("pool_binding_mode") == Some(&json!("strict_pool"))
+fn key_has_pool_pin(rec: &Value) -> bool {
+    normalize_owner_id(rec.get("default_pool_id").or_else(|| rec.get("vm_pool_id"))).is_some()
+        || !parse_allowed_vms(rec.get("allowed_pool_ids")).is_empty()
 }
 
-/// `platform` + `group_type: 'all'` reaches every platform VM, endpoint and Gemini env (a pool narrows VMs only).
+fn validate_owner(record: &Value) -> Result<(), SanitizeError> {
+    validate_owner_id(record.get("owner_id"))
+}
+
+fn validate_owner_id(owner: Option<&Value>) -> Result<(), SanitizeError> {
+    if normalize_owner_id(owner)
+        .as_deref()
+        .is_some_and(gateway_store::is_reserved_key_owner)
+    {
+        return Err(key_write_error(
+            StatusCode::FORBIDDEN,
+            "scope_denied",
+            "Reserved owner_id",
+        ));
+    }
+    Ok(())
+}
+
+fn key_scope_record(rec: &ApiKeyRecord, pools: &[String]) -> Value {
+    let mut scope = json!({
+        "status":rec.status, "allowed_models":rec.allowed_models,
+        "id":rec.id, "owner_id":rec.owner_id, "user_id":rec.user_id, "permission_tier":rec.permission_tier,
+        "category":rec.category, "group_type":rec.group_type, "key_mode":rec.key_mode,
+        "access_mode":rec.access_mode, "platforms":rec.platforms, "allowed_pool_ids":pools,
+        "default_pool_id":rec.default_pool_id, "vm_pool_id":rec.vm_pool_id, "pool_binding_mode":rec.pool_binding_mode,
+        "allowed_vms":rec.allowed_vms, "allowed_endpoints":rec.allowed_endpoints,
+        "api_endpoint_id":rec.api_endpoint_id, "allowed_gemini_envs":rec.allowed_gemini_envs,
+    });
+    if rec.default_pool_id.is_none() && rec.access_mode.is_none() {
+        scope["default_pool_id"] = json!(rec.vm_pool_id);
+    }
+    scope
+}
+
+fn scope_guard(approved: Option<Value>) -> KeyScopeGuard {
+    Arc::new(move |phase, key, pools| {
+        let scope = key_scope_record(key, pools);
+        match phase {
+            KeyScopePhase::Locked => approved.as_ref() == Some(&scope),
+            KeyScopePhase::Final => assert_scoped_key_record(&scope).is_ok(),
+        }
+    })
+}
+
+/// New resource policies can store `group_type=all` even for a scoped key.
 fn is_global_platform_key(rec: &Value) -> bool {
     let policy = key_tier_policy_from_record(Some(rec));
-    policy.permission_tier == "platform" && policy.group_type == "all"
+    policy.permission_tier == "platform"
+        && match rec["access_mode"].as_str() {
+            Some("scoped") => false,
+            Some(_) => true,
+            None => policy.group_type == "all" && !key_has_pool_pin(rec),
+        }
 }
 
 /// Effective-scope rules a token without `keys:global` must satisfy, checked on the final key
 /// (the create body, or the stored key merged with the patch):
 /// - `resource` keeps at least one non-empty pin;
-/// - `platform` never targets every platform resource (`group_type: 'all'`) and keeps the pin of its service.
+/// - `platform` keeps an effective pin for its service.
 fn assert_scoped_key_record(rec: &Value) -> Result<(), SanitizeError> {
+    validate_owner(rec)?;
     let policy = key_tier_policy_from_record(Some(rec));
-    let pool_pin = key_has_pool_pin(rec, &policy);
+    // Resource mode replaces legacy pins. Never let an old VM or default pool justify `all`.
+    if let Some(mode) = rec["access_mode"].as_str() {
+        if mode == "scoped"
+            && ["platforms", "allowed_pool_ids"].iter().any(|field| {
+                rec[*field].as_array().is_some_and(|ids| {
+                    ids.iter()
+                        .any(|id| id.as_str().is_some_and(|s| !s.trim().is_empty()))
+                })
+            })
+        {
+            return Ok(());
+        }
+        if mode == "all" && policy.owner_id.is_some() {
+            return Ok(());
+        }
+        return Err(key_write_error(
+            StatusCode::FORBIDDEN,
+            "scope_denied",
+            "A scoped key requires platforms or allowed_pool_ids",
+        ));
+    }
+    let pool_pin = key_has_pool_pin(rec);
+    if rec["key_mode"] == "image_only" {
+        if policy.owner_id.is_some() || (rec["pool_binding_mode"] == "strict_pool" && pool_pin) {
+            return Ok(());
+        }
+        return Err(key_write_error(
+            StatusCode::FORBIDDEN,
+            "scope_denied",
+            "Unscoped image keys require keys:global",
+        ));
+    }
     if policy.permission_tier == "resource" {
         let pinned = pool_pin
             || !policy.allowed_vms.is_empty()
@@ -764,7 +966,7 @@ fn assert_scoped_key_record(rec: &Value) -> Result<(), SanitizeError> {
     if policy.permission_tier != "platform" {
         return Ok(());
     }
-    if policy.group_type == "all" {
+    if policy.group_type == "all" && !(pool_pin && policy.category == "oauth") {
         return Err(key_write_error(
             StatusCode::FORBIDDEN,
             "scope_denied",
@@ -812,8 +1014,10 @@ fn assert_scoped_key_patch(
             "Global unscoped platform API keys can only be modified with the keys:global integration scope",
         ));
     }
-    let current_owner = normalize_owner_id(existing.get("owner_id"));
-    if patch.contains_key("owner_id") && normalize_owner_id(patch.get("owner_id")) != current_owner
+    validate_owner(existing)?;
+    let current_owner = normalize_key_owner_id(existing.get("owner_id"));
+    if patch.contains_key("owner_id")
+        && normalize_key_owner_id(patch.get("owner_id")) != current_owner
     {
         return Err(key_write_error(
             StatusCode::FORBIDDEN,
@@ -844,9 +1048,42 @@ fn assert_scoped_key_patch(
         "allowed_endpoints",
         "allowed_gemini_envs",
         "api_endpoint_id",
+        "pool_binding_mode",
+        "default_pool_id",
+        "allowed_pool_ids",
+        "vm_pool_id",
+        "access_mode",
+        "platforms",
+        "key_mode",
     ] {
         if let Some(v) = patch.get(key) {
             merged.insert(key.into(), v.clone());
+        }
+    }
+    if existing["key_mode"] != "image_only"
+        && existing["access_mode"].is_null()
+        && merged.get("access_mode").is_none_or(Value::is_null)
+    {
+        // Reuse the panel's precedence and strict -> legacy reset, including implicit clears.
+        let bindings = parse_allowed_vms(existing.get("allowed_pool_ids"));
+        let binding = vm2_panel::handlers::keyscope::normalize_key_pool_binding_input(
+            &Value::Object(patch.clone()),
+            Some(existing),
+            &bindings,
+            true,
+            &|_| true,
+        )
+        .map_err(|_| {
+            key_write_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_pool_binding",
+                "Invalid or empty pool binding",
+            )
+        })?;
+        if let Some(binding) = binding {
+            merged.insert("default_pool_id".into(), json!(binding.default_pool_id));
+            merged.insert("vm_pool_id".into(), json!(binding.default_pool_id));
+            merged.insert("allowed_pool_ids".into(), json!(binding.allowed_pool_ids));
         }
     }
     let merged = Value::Object(merged);
@@ -883,90 +1120,72 @@ fn sanitize_api_key_write_body(
     allow_global: bool,
     existing: Option<&Value>,
 ) -> Result<Value, SanitizeError> {
-    sanitize_api_key_write_body_with_afo(body, is_create, allow_global, false, existing)
+    sanitize_key(body, is_create, allow_global, existing, None, &[])
 }
 
-fn sanitize_api_key_write_body_with_afo(
+fn sanitize_key(
     body: &Value,
     is_create: bool,
     allow_global: bool,
-    afo_enabled: bool,
     existing: Option<&Value>,
+    ext: Option<&dyn IntegrationExt>,
+    extra: &[&str],
 ) -> Result<Value, SanitizeError> {
-    // The integration allowlist would otherwise silently discard the requested scope.
-    if body.get("access_mode").is_some() || body.get("platforms").is_some() {
-        return Err(SanitizeError {
-            status: StatusCode::BAD_REQUEST,
-            code: "integration_resource_scope_unsupported",
-            message: "integration keys use the existing authorization fields",
-        });
+    validate_owner(body)?;
+    if body.get("note").is_some() {
+        return Err(key_write_error(
+            StatusCode::BAD_REQUEST,
+            "unsupported_field",
+            "note is not writable",
+        ));
     }
-    let mut out = match pick_allowed(body, API_KEY_WRITE_ALLOWED) {
+    if body.get("key").is_some() || body.get("custom_key").is_some() {
+        return Err(key_write_error(
+            StatusCode::BAD_REQUEST,
+            "custom_key_forbidden",
+            "Integration keys must use generated credentials",
+        ));
+    }
+    let mut out = match pick_allowed(body, API_KEY_WRITE_ALLOWED, extra) {
         Value::Object(m) => m,
         _ => Map::new(),
     };
-
-    let afo_role = out
-        .get("afo_key_role")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
-    if afo_role.is_some() && !afo_enabled {
-        return Err(SanitizeError {
-            status: StatusCode::FORBIDDEN,
-            code: "afo_mode_required",
-            message: "afo_key_role requires backend_mode=afo",
-        });
+    if let Some(ext) = ext {
+        ext.sanitize_key_write(body, &mut out, is_create)?;
+        validate_owner_id(out.get("owner_id"))?;
+        if out.contains_key("key") || out.contains_key("custom_key") {
+            return Err(key_write_error(
+                StatusCode::BAD_REQUEST,
+                "custom_key_forbidden",
+                "Integration keys must use generated credentials",
+            ));
+        }
     }
-    if afo_role.as_deref() == Some("buyer") {
-        let has_pool = body
-            .get("vm_pool_id")
-            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
-            || body
-                .get("default_pool_id")
-                .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
-            || body
-                .get("allowed_pool_ids")
-                .and_then(Value::as_array)
-                .is_some_and(|a| !a.is_empty());
-        if has_pool {
-            return Err(SanitizeError {
-                status: StatusCode::FORBIDDEN,
-                code: "scope_owner_mismatch",
-                message: "AFO 买家密钥不能绑定平台调度池或 VM 池",
-            });
-        }
-        let Some(buyer_uid) = normalize_owner_id(out.get("afo_user_id"))
-            .and_then(|u| vm2_panel::afo_key_meta::afo_buyer_owner_id(&u))
-        else {
-            return Err(SanitizeError {
-                status: StatusCode::BAD_REQUEST,
-                code: "key_owner_required",
-                message: "buyer key requires a non-empty afo_user_id",
-            });
-        };
-        out.insert("owner_id".into(), json!(buyer_uid));
-        out.insert("permission_tier".into(), json!("tenant"));
-        if is_create && !out.contains_key("exclude_from_consumption") {
-            out.insert("exclude_from_consumption".into(), json!(false));
-        }
-    } else if afo_role.as_deref() == Some("supplier_self")
-        && is_create
-        && !out.contains_key("exclude_from_consumption")
+    if let Some(owner) = out.get_mut("owner_id") {
+        *owner = json!(normalize_key_owner_id(Some(owner)));
+    }
+    if let Some(value) = out.remove("default_concurrency")
+        && !out.contains_key("max_concurrency")
     {
-        out.insert("exclude_from_consumption".into(), json!(true));
+        if !value.as_u64().is_some_and(|n| n <= 128) {
+            return Err(key_write_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_concurrency",
+                "default_concurrency must be an integer from 0 to 128",
+            ));
+        }
+        out.insert("max_concurrency".into(), value);
     }
 
-    let has_non_empty = |m: &Map<String, Value>, k: &str| {
-        m.get(k).is_some_and(|v| match v {
+    let has_non_empty = |k: &str| {
+        out.get(k).is_some_and(|v| match v {
             Value::Null => false,
             Value::String(s) => !s.trim().is_empty(),
             _ => true,
         })
     };
 
-    let has_type = has_non_empty(&out, "group_type");
+    let has_type = has_non_empty("group_type");
     let group_type = if has_type {
         normalize_group_type(out.get("group_type"), None)
     } else if is_create {
@@ -982,30 +1201,7 @@ fn sanitize_api_key_write_body_with_afo(
         });
     }
 
-    let has_format = out.contains_key("format");
-    let has_cat_in = has_non_empty(&out, "category");
-    match vm2_panel::afo_key_meta::reconcile_afo_format_category(
-        out.get("format"),
-        None,
-        has_format,
-        out.get("category"),
-        has_cat_in,
-        None,
-    ) {
-        Ok((Some(cat), true)) => {
-            out.insert("category".into(), json!(cat));
-        }
-        Ok(_) => {}
-        Err(e) => {
-            return Err(SanitizeError {
-                status: StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST),
-                code: e.code,
-                message: "format=\"api\" is incompatible with category=\"oauth\"",
-            });
-        }
-    }
-
-    let has_cat = has_non_empty(&out, "category");
+    let has_cat = has_non_empty("category");
     let category = if has_cat {
         normalize_key_category(out.get("category"), None)
     } else if is_create {
@@ -1021,8 +1217,8 @@ fn sanitize_api_key_write_body_with_afo(
         });
     }
 
-    let owner_id = normalize_owner_id(out.get("owner_id"));
-    let has_tier = has_non_empty(&out, "permission_tier");
+    let owner_id = normalize_key_owner_id(out.get("owner_id"));
+    let has_tier = has_non_empty("permission_tier");
     let tier = if has_tier {
         normalize_permission_tier(out.get("permission_tier"), None)
     } else if owner_id.is_some() {
@@ -1075,16 +1271,16 @@ fn sanitize_api_key_write_body_with_afo(
     //   moving owner_id, or touching a global key cannot widen an existing scoped key.
     if !allow_global {
         if is_create {
-            assert_scoped_key_record(&json!({
-                "permission_tier": tier_s,
-                "owner_id": owner_id,
-                "group_type": group_type,
-                "category": category,
-                "allowed_vms": vms,
-                "allowed_endpoints": endpoints,
-                "allowed_gemini_envs": gemini_envs,
-                "api_endpoint_id": pinned_endpoint_id,
-            }))?;
+            let mut record = Value::Object(out.clone());
+            record["permission_tier"] = json!(tier_s);
+            record["owner_id"] = json!(owner_id);
+            record["group_type"] = json!(group_type);
+            record["category"] = json!(category);
+            record["allowed_vms"] = json!(vms);
+            record["allowed_endpoints"] = json!(endpoints);
+            record["allowed_gemini_envs"] = json!(gemini_envs);
+            record["api_endpoint_id"] = json!(pinned_endpoint_id);
+            assert_scoped_key_record(&record)?;
         } else if let Some(existing) = existing {
             assert_scoped_key_patch(
                 existing,
@@ -1109,19 +1305,7 @@ fn sanitize_api_key_write_body_with_afo(
 }
 
 // ---------------------------------------------------------------------------
-// Strict 69-Route Allowlist (`matchIntegrationRoute` + `matchAfoIntegrationRoute`)
-
-#[derive(Clone)]
-enum BodySanitizer {
-    VmCreate,
-    VmPatch,
-    SupplierPatch,
-    GeminiPatch,
-    ApiEndpointWrite,
-    ApiKeyCreate,
-    /// The raw `:id` path segment of the key being patched.
-    ApiKeyPatch(String),
-}
+// Strict Route Allowlist (`matchIntegrationRoute` + `matchAfoIntegrationRoute`)
 
 #[derive(Clone, Copy)]
 enum ResponseProjector {
@@ -1168,6 +1352,32 @@ fn match_integration_route(method: &HttpMethod, pathname: &str) -> Option<Matche
     }
 
     let segs: Vec<&str> = sub.split('/').filter(|s| !s.is_empty()).collect();
+
+    let pool_scopes: Option<&'static [&'static str]> = match (method.as_str(), segs.as_slice()) {
+        ("GET", ["pools"] | ["pools", _] | ["cluster", "nodes"]) => Some(&["vms:read"]),
+        (
+            "POST",
+            ["pools"] | ["pools", "presets", "reset"] | ["pools", _, "reset-machine-sticky"],
+        )
+        | ("PATCH" | "DELETE", ["pools", _])
+        | ("PUT", ["pools", _, "members"]) => Some(&["vms:write"]),
+        ("GET", ["pools", _, "keys"]) => Some(&["vms:read", "keys:read"]),
+        // These handlers change arbitrary key bindings outside the guarded key PATCH path.
+        ("POST", ["pools", _, "keys"]) | ("DELETE", ["pools", _, "keys", _]) => {
+            Some(&["vms:write", "keys:write", "keys:global"])
+        }
+        _ => None,
+    };
+    if let Some(scopes) = pool_scopes {
+        return Some(MatchedRoute::Delegate {
+            scopes,
+            panel_path: format!("/api/panel/{}", segs.join("/")),
+            require_proxy_write_when_inline: false,
+            unwrap_item: false,
+            sanitizer: None,
+            projector: None,
+        });
+    }
 
     match segs.as_slice() {
         // 2. VMs
@@ -1626,14 +1836,6 @@ fn match_integration_route(method: &HttpMethod, pathname: &str) -> Option<Matche
                 projector: None,
             })
         }
-        ["afo", "usage"] if *method == HttpMethod::GET => Some(MatchedRoute::Delegate {
-            scopes: &["overview:read"],
-            panel_path: "/api/panel/afo/usage".to_owned(),
-            require_proxy_write_when_inline: false,
-            unwrap_item: false,
-            sanitizer: None,
-            projector: None,
-        }),
         ["suppliers"] if *method == HttpMethod::GET => Some(MatchedRoute::Delegate {
             scopes: &["vms:read"],
             panel_path: "/api/panel/suppliers".to_owned(),
@@ -1655,24 +1857,15 @@ fn apply_projection(
     match projector {
         None => data,
         Some(ResponseProjector::Overview) => project_overview(&data, &afo.get_view()),
-        Some(ResponseProjector::PackageSecrets) => strip_package_response_secrets(&data, 0),
+        Some(ResponseProjector::PackageSecrets) => {
+            let mut data = data;
+            strip_package_response_secrets(&mut data);
+            data
+        }
         Some(ResponseProjector::EndpointList) => {
-            let items: Vec<Value> = data
-                .get("items")
-                .and_then(Value::as_array)
-                .map(|arr| arr.iter().map(strip_endpoint_secrets).collect())
-                .unwrap_or_default();
-            json!({ "items": items })
+            json!({"items":data["items"].as_array().cloned().unwrap_or_default()})
         }
-        Some(ResponseProjector::EndpointItem) => strip_endpoint_secrets(&data),
-        Some(ResponseProjector::EndpointKey) => {
-            if let Some(mut obj) = data.as_object().cloned() {
-                obj.remove("api_key");
-                Value::Object(obj)
-            } else {
-                data
-            }
-        }
+        Some(ResponseProjector::EndpointItem | ResponseProjector::EndpointKey) => data,
         Some(ResponseProjector::ProxyPool) => project_proxy_pool(&data),
         Some(ResponseProjector::ApiKeyList) => {
             let items = data
@@ -1695,16 +1888,19 @@ fn normalize_envelope(
     unwrap_item: bool,
     afo: &AfoBackendModeStore,
 ) -> (StatusCode, Value) {
-    if payload.get("ok") == Some(&Value::Bool(false)) {
-        return (status, payload);
-    }
-    if status.as_u16() >= 400 {
-        if let Some(err) = payload.get("error") {
-            return (status, json!({ "ok": false, "error": err }));
-        }
+    // Proxy and upstream diagnostics can echo full URLs and headers. Keep only machine codes.
+    if status.as_u16() >= 400 || payload["ok"] == false {
+        let code = payload["error"]["code"]
+            .as_str()
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 80
+                    && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            })
+            .unwrap_or("request_failed");
         return (
             status,
-            json!({ "ok": false, "error": { "code": "request_failed", "message": "Request failed" } }),
+            json!({"ok":false,"error":{"code":code,"message":"Request failed"}}),
         );
     }
     // A Gemini list is several MiB. Move its values across the delegated response boundary.
@@ -1874,6 +2070,7 @@ struct ListVariant {
     etag: String,
     br: WireCell<Option<Bytes>>,
     gzip: WireCell<Option<Bytes>>,
+    registration: Option<VariantRegistration>,
     #[cfg(test)]
     compressions: Arc<AtomicUsize>,
 }
@@ -1881,8 +2078,11 @@ struct ListVariant {
 impl ListVariant {
     fn build(body: &Value, fields: &[String]) -> Self {
         let projected = (!fields.is_empty()).then(|| project_list_fields(body, fields));
-        let raw =
-            Bytes::from(serde_json::to_vec(projected.as_ref().unwrap_or(body)).unwrap_or_default());
+        let raw = Bytes::from(
+            serde_json::to_vec(projected.as_ref().unwrap_or(body))
+                .unwrap_or_default()
+                .into_boxed_slice(),
+        );
         let hash = sha256_hex(&raw);
         let etag = format!("W/\"{}\"", &hash[..22.min(hash.len())]);
         Self {
@@ -1890,6 +2090,7 @@ impl ListVariant {
             etag,
             br: WireCell::default(),
             gzip: WireCell::default(),
+            registration: None,
             #[cfg(test)]
             compressions: Arc::default(),
         }
@@ -1923,12 +2124,17 @@ impl ListVariant {
             _ => return Ok(None),
         };
         let raw = self.raw.clone();
+        let registration = self.registration.clone();
         #[cfg(test)]
         let compressions = self.compressions.clone();
         cell.get_or_build(budget, move || {
             #[cfg(test)]
             compressions.fetch_add(1, Ordering::SeqCst);
-            compress_body(&raw, enc)
+            let payload = compress_body(&raw, enc)?;
+            if let Some(registration) = registration {
+                registration.charge(payload.len());
+            }
+            Some(payload)
         })
         .await
     }
@@ -1951,7 +2157,7 @@ fn compress_body(payload: &[u8], enc: &str) -> Option<Bytes> {
         }
         _ => return None,
     };
-    (!out.is_empty()).then(|| Bytes::from(out))
+    (!out.is_empty()).then(|| Bytes::from(out.into_boxed_slice()))
 }
 
 /// The item keys of a list body (`None` = no list array, so `?fields=` leaves it whole).
@@ -1990,9 +2196,25 @@ fn canonical_fields(requested: &[String], known: Option<&BTreeSet<String>>) -> V
 
 type VariantSlot = Arc<WireCell<Arc<ListVariant>>>;
 
+/// Weak identities keep a late compression from charging a replacement with the same fields.
+#[derive(Clone)]
+struct VariantRegistration {
+    table: std::sync::Weak<VariantTable>,
+    slot: std::sync::Weak<WireCell<Arc<ListVariant>>>,
+    key: Arc<str>,
+}
+
+impl VariantRegistration {
+    fn charge(&self, bytes: usize) {
+        if let (Some(table), Some(slot)) = (self.table.upgrade(), self.slot.upgrade()) {
+            table.charge(&self.key, &slot, bytes);
+        }
+    }
+}
+
 struct VariantRec {
     slot: VariantSlot,
-    /// Bytes charged once built (raw plus worst-case `br` and `gzip` copies).
+    /// Actual serialized bytes, plus each encoding as its single-flight job finishes.
     charged: usize,
     used: u64,
 }
@@ -2073,26 +2295,29 @@ impl VariantTable {
         else {
             return false;
         };
-        if let Some(rec) = set.recs.remove(&victim) {
-            set.bytes -= rec.charged;
-            self.total.fetch_sub(rec.charged, Ordering::Relaxed);
-        }
+        self.remove(set, &victim);
         true
     }
 
-    /// Charge a freshly built variant once. Older variants make room first; one that still does
-    /// not fit the whole-cache budget is answered but not kept.
+    fn remove(&self, set: &mut VariantSet, key: &str) {
+        if let Some(rec) = set.recs.remove(key) {
+            set.bytes -= rec.charged;
+            self.total.fetch_sub(rec.charged, Ordering::Relaxed);
+        }
+    }
+
+    /// Each wire job charges its output exactly once. Reject the entire variant on overflow.
     fn charge(&self, key: &str, slot: &VariantSlot, bytes: usize) {
         let mut set = self.set.lock();
         if !set
             .recs
             .get(key)
-            .is_some_and(|r| Arc::ptr_eq(&r.slot, slot) && r.charged == 0)
+            .is_some_and(|r| Arc::ptr_eq(&r.slot, slot))
         {
             return;
         }
         if bytes > READ_CACHE_MAX_ENTRY_BYTES {
-            set.recs.remove(key);
+            self.remove(&mut set, key);
             return;
         }
         while (set.bytes + bytes > READ_CACHE_MAX_ENTRY_BYTES
@@ -2100,7 +2325,7 @@ impl VariantTable {
             && self.evict_lru(&mut set, key)
         {}
         if set.bytes + bytes > READ_CACHE_MAX_ENTRY_BYTES {
-            set.recs.remove(key);
+            self.remove(&mut set, key);
             return;
         }
         let fits = self
@@ -2110,12 +2335,12 @@ impl VariantTable {
             })
             .is_ok();
         if !fits {
-            set.recs.remove(key);
+            self.remove(&mut set, key);
             return;
         }
         set.bytes += bytes;
         if let Some(rec) = set.recs.get_mut(key) {
-            rec.charged = bytes;
+            rec.charged += bytes;
         }
     }
 }
@@ -2148,10 +2373,20 @@ impl CachedListEntry {
         slot.get_or_build(budget, move || {
             #[cfg(test)]
             table.builds.fetch_add(1, Ordering::SeqCst);
-            let variant = Arc::new(ListVariant::build(&body, &fields));
-            // Account for retained bytes even if every caller has disconnected.
-            table.charge(&key, &registered, variant.raw.len().saturating_mul(3));
-            variant
+            let mut variant = ListVariant::build(&body, &fields);
+            let registration = VariantRegistration {
+                table: Arc::downgrade(&table),
+                slot: Arc::downgrade(&registered),
+                key: Arc::from(key),
+            };
+            let overhead = size_of::<ListVariant>()
+                + size_of::<VariantRec>()
+                + size_of::<String>()
+                + registration.key.len() * 2
+                + variant.etag.capacity();
+            registration.charge(variant.raw.len() + overhead);
+            variant.registration = Some(registration);
+            Arc::new(variant)
         })
         .await
     }
@@ -2188,7 +2423,25 @@ struct IntegrationReadCache {
     queue: Arc<tokio::sync::Semaphore>,
     next_seq: u64,
     clock: u64,
-    variant_bytes: Arc<AtomicUsize>,
+    retained_bytes: Arc<AtomicUsize>,
+}
+
+/// Count allocations, not just JSON text. Include Vec spare capacity, map slots, hash index
+/// and a second copy of field names for the lazily populated projection index.
+fn retained_json_bytes(value: &Value) -> usize {
+    match value {
+        Value::String(s) => s.capacity() + 16,
+        Value::Array(a) => {
+            a.capacity() * size_of::<Value>() + a.iter().map(retained_json_bytes).sum::<usize>()
+        }
+        Value::Object(m) => m
+            .iter()
+            .map(|(k, v)| {
+                2 * (size_of::<(String, Value)>() + k.capacity() + 32) + retained_json_bytes(v)
+            })
+            .sum(),
+        _ => 0,
+    }
 }
 
 impl IntegrationReadCache {
@@ -2202,7 +2455,7 @@ impl IntegrationReadCache {
             queue: Arc::new(tokio::sync::Semaphore::new(READ_CACHE_MAX_INFLIGHT)),
             next_seq: 0,
             clock: 0,
-            variant_bytes: Arc::default(),
+            retained_bytes: Arc::default(),
         }
     }
 
@@ -2235,6 +2488,7 @@ impl IntegrationReadCache {
 
     /// A finished build `seq` that started at `generation`: publish its answer only when it
     /// succeeded and still owns the registration, even if a newer answer was already evicted.
+    #[allow(clippy::too_many_arguments)]
     fn commit(
         &mut self,
         key: &str,
@@ -2243,15 +2497,45 @@ impl IntegrationReadCache {
         at_ms: i64,
         status: StatusCode,
         body: Arc<Value>,
+        bytes: usize,
     ) -> bool {
-        if !status.is_success()
-            || self.generation != generation
+        if self.generation != generation
             || self.inflight.get(key).is_none_or(|b| b.seq != seq)
             || self.entries.get(key).is_some_and(|e| e.seq >= seq)
         {
             return false;
         }
+        if !status.is_success() {
+            if body["error"]["code"] == "snapshot_unavailable" {
+                self.entries.remove(key);
+            }
+            return false;
+        }
         self.sweep(at_ms);
+        self.entries.remove(key);
+        if bytes > READ_CACHE_MAX_ENTRY_BYTES {
+            return false;
+        }
+        while self.entries.len() >= READ_CACHE_MAX_ENTRIES
+            || self
+                .retained_bytes
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    (used + bytes <= READ_CACHE_MAX_TOTAL_BYTES).then_some(used + bytes)
+                })
+                .is_err()
+        {
+            let Some(victim) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.used)
+                .map(|(k, _)| k.clone())
+            else {
+                return false;
+            };
+            self.entries.remove(&victim);
+        }
+        let mut variants = VariantTable::new(self.retained_bytes.clone());
+        variants.set.get_mut().bytes = bytes;
         self.clock += 1;
         self.entries.insert(
             key.to_owned(),
@@ -2261,21 +2545,9 @@ impl IntegrationReadCache {
                 used: self.clock,
                 status,
                 body,
-                variants: Arc::new(VariantTable::new(Arc::clone(&self.variant_bytes))),
+                variants: Arc::new(variants),
             },
         );
-        while self.entries.len() > READ_CACHE_MAX_ENTRIES {
-            let Some(victim) = self
-                .entries
-                .iter()
-                .filter(|(k, _)| k.as_str() != key)
-                .min_by_key(|(_, e)| e.used)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            self.entries.remove(&victim);
-        }
         true
     }
 }
@@ -2358,7 +2630,7 @@ fn schedule_list(
         };
         let deadline =
             tokio::time::Instant::now() + std::time::Duration::from_millis(READ_CACHE_BUILD_MS);
-        let _permit = match admission {
+        let permit = match admission {
             Admission::Active(permit) => permit,
             Admission::Queued(queued) => {
                 let wait = std::time::Duration::from_millis(READ_CACHE_WAIT_MS);
@@ -2370,15 +2642,29 @@ fn schedule_list(
                 permit
             }
         };
-        match tokio::time::timeout_at(deadline, fut).await {
-            Ok((status, body)) => {
-                let body = Arc::new(body);
-                c.lock()
-                    .commit(&k, seq, generation, now_ms(), status, Arc::clone(&body));
-                (status, body)
+        vm2_panel::swr::admitted_build(permit, async move {
+            match tokio::time::timeout_at(deadline, fut).await {
+                Ok((status, body)) => {
+                    let bytes = size_of::<CachedListEntry>()
+                        + size_of::<Value>()
+                        + k.len()
+                        + retained_json_bytes(&body);
+                    let body = Arc::new(body);
+                    c.lock().commit(
+                        &k,
+                        seq,
+                        generation,
+                        now_ms(),
+                        status,
+                        Arc::clone(&body),
+                        bytes,
+                    );
+                    (status, body)
+                }
+                Err(_) => (StatusCode::GATEWAY_TIMEOUT, Arc::new(list_timeout_body())),
             }
-            Err(_) => (StatusCode::GATEWAY_TIMEOUT, Arc::new(list_timeout_body())),
-        }
+        })
+        .await
     });
     let shared = async move {
         task.await.unwrap_or_else(|_| {
@@ -2509,20 +2795,6 @@ fn etag_matches(header_val: Option<&str>, etag: &str) -> bool {
     })
 }
 
-fn strip_refresh_query(query: Option<&str>) -> Option<String> {
-    let q = query.filter(|s| !s.is_empty())?;
-    let mut ser = url::form_urlencoded::Serializer::new(String::new());
-    let mut any = false;
-    for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
-        if k == "refresh" {
-            continue;
-        }
-        ser.append_pair(&k, &v);
-        any = true;
-    }
-    any.then(|| ser.finish())
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn run_delegated_on(
     panel_router: Router,
@@ -2531,7 +2803,9 @@ async fn run_delegated_on(
     panel_path: &str,
     query: Option<&str>,
     host_header: Option<&str>,
+    if_match: Option<&HeaderValue>,
     token_id: &str,
+    permissions: IntegrationPermissions,
     body_bytes: Bytes,
     projector: Option<ResponseProjector>,
     unwrap_item: bool,
@@ -2548,6 +2822,9 @@ async fn run_delegated_on(
     if let Some(h) = host_header.filter(|s| !s.is_empty()) {
         builder = builder.header(header::HOST, h);
     }
+    if let Some(version) = if_match {
+        builder = builder.header(header::IF_MATCH, version);
+    }
     if !body_bytes.is_empty() {
         builder = builder.header(header::CONTENT_TYPE, "application/json");
     }
@@ -2558,6 +2835,8 @@ async fn run_delegated_on(
         );
     };
     delegated_req.extensions_mut().insert(IntegrationDelegated);
+    let read_keys = permissions.read_keys && panel_path.starts_with("/api/panel/pools");
+    delegated_req.extensions_mut().insert(permissions);
     delegated_req
         .extensions_mut()
         .insert(IntegrationTokenId(token_id.to_owned()));
@@ -2567,18 +2846,45 @@ async fn run_delegated_on(
         Err(infallible) => match infallible {},
     };
     let status = resp.status();
+    let stale = resp
+        .headers()
+        .get("x-snapshot-cache")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.starts_with("stale"));
     let raw_bytes = match resp.into_body().collect().await {
         Ok(c) => c.to_bytes(),
         Err(_) => Bytes::new(),
     };
-    let payload: Value = serde_json::from_slice(&raw_bytes).unwrap_or_else(|_| {
-        if status.is_success() {
-            json!({})
-        } else {
+    let mut payload: Value = serde_json::from_slice(&raw_bytes).unwrap_or_else(|_| {
+        if status.is_success() && *method != HttpMethod::GET { json!({}) } else {
             json!({ "ok": false, "error": { "code": "request_failed", "message": "Request failed" } })
         }
     });
-    normalize_envelope(status, payload, projector, unwrap_item, afo)
+    if *method == HttpMethod::GET && status.is_success() {
+        let data = payload.get("data").unwrap_or(&payload);
+        if stale
+            || payload["ok"] == false
+            || data["stale"] == true
+            || (panel_path == "/api/panel/gemini"
+                && (data["available"] == false || !data["host_error"].is_null()))
+        {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"ok":false,"error":{"code":"snapshot_unavailable","message":"A fresh snapshot is unavailable"}}),
+            );
+        }
+    }
+    redact_integration(
+        &mut payload,
+        read_keys,
+        panel_path.starts_with("/api/panel/proxies"),
+        false,
+    );
+    let (status, mut envelope) = normalize_envelope(status, payload, projector, unwrap_item, afo);
+    if panel_path == "/api/panel/cluster/nodes" && status.is_success() {
+        envelope["data"] = placement_nodes(&envelope["data"]);
+    }
+    (status, envelope)
 }
 
 // ---------------------------------------------------------------------------
@@ -2587,6 +2893,7 @@ async fn run_delegated_on(
 /// Self-contained native Rust `/api/integration/v1/*` dispatcher mounted inside
 /// `ControlPlaneRuntime`.
 pub struct IntegrationRuntime {
+    pub(crate) extension: Option<Arc<dyn IntegrationExt>>,
     store: Vm2Store,
     afo: Arc<AfoBackendModeStore>,
     panel_router: Router,
@@ -2609,6 +2916,7 @@ impl IntegrationRuntime {
             .map(str::trim)
             .is_none_or(|v| v != "0");
         Self {
+            extension: None,
             store,
             afo,
             panel_router,
@@ -2735,7 +3043,7 @@ impl IntegrationRuntime {
         }
 
         let env_rec = read_env_token(&self.env);
-        let mut records = self.read_db_tokens().await;
+        let records = self.read_db_tokens().await;
         let now = now_ms();
         let has_active_db = records.iter().any(|rec| {
             if rec.get("enabled") == Some(&Value::Bool(false)) {
@@ -2847,20 +3155,23 @@ impl IntegrationRuntime {
                 false
             }
         };
-        if should_touch {
-            if let Some(obj) = records[idx].as_object_mut() {
-                obj.insert(
-                    "last_used_at".into(),
-                    json!(vm2_store::jscompat_local::iso_from_ms(now)),
-                );
-            }
+        if should_touch && let Ok(index) = i32::try_from(idx) {
             let store = self.store.clone();
-            let next_records = Value::Array(records);
+            let timestamp = vm2_store::jscompat_local::iso_from_ms(now);
             tokio::spawn(async move {
-                let _ = store
+                if store
                     .settings()
-                    .set(INTEGRATION_TOKENS_KEY, &next_records)
-                    .await;
+                    .touch_integration_token(
+                        INTEGRATION_TOKENS_KEY,
+                        index,
+                        &presented_hash,
+                        &timestamp,
+                    )
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("failed to update integration token usage timestamp");
+                }
             });
         }
 
@@ -2880,11 +3191,14 @@ impl IntegrationRuntime {
     async fn load_existing_api_key(&self, raw_id: &str) -> Result<Option<Value>, ()> {
         let id = vm2_panel::jscompat_local::decode_uri_component(raw_id)
             .unwrap_or_else(|| raw_id.to_owned());
-        match self.store.api_keys().get_by_id(&id).await {
-            Ok(Some(rec)) => Ok(Some(serde_json::to_value(rec).unwrap_or(Value::Null))),
-            Ok(None) => Ok(None),
-            Err(_) => Err(()),
-        }
+        Ok(self
+            .store
+            .api_keys()
+            .panel_keys(Some(&id))
+            .await
+            .map_err(|_| ())?
+            .pop()
+            .map(|(rec, pools)| key_scope_record(&rec, &pools)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2894,30 +3208,177 @@ impl IntegrationRuntime {
         panel_path: &str,
         query: Option<&str>,
         host_header: Option<&str>,
+        if_match: Option<&HeaderValue>,
         token_id: &str,
+        permissions: IntegrationPermissions,
         body_bytes: Bytes,
         projector: Option<ResponseProjector>,
         unwrap_item: bool,
     ) -> (StatusCode, Value) {
-        run_delegated_on(
+        let delegated = run_delegated_on(
             self.panel_router.clone(),
             &self.afo,
             method,
             panel_path,
             query,
             host_header,
+            if_match,
             token_id,
+            permissions,
             body_bytes,
             projector,
             unwrap_item,
+        );
+        if *method != HttpMethod::GET {
+            return delegated.await;
+        }
+        // Owner-specific lists and replay reads bypass retention, never build admission.
+        let permits = self.read_cache.lock().permits.clone();
+        let Ok(permit) = permits.try_acquire_owned() else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"ok":false,"error":{"code":"list_busy","message":"List builder is busy"}}),
+            );
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_millis(READ_CACHE_BUILD_MS),
+            vm2_panel::swr::admitted_build(permit, delegated),
         )
         .await
+        .unwrap_or_else(|_| (StatusCode::GATEWAY_TIMEOUT, list_timeout_body()))
+    }
+
+    // A list row includes derived defaults, masked credentials and live counters. Replaying it
+    // through a PATCH handler can reset policy or replace credentials. Compare the writable
+    // projection with a fresh, authorized read only for full rows carrying their own id.
+    async fn unchanged_row(
+        &self,
+        token: &AuthenticatedToken,
+        path: &str,
+        body: &Value,
+        host: Option<&str>,
+        if_match: Option<&HeaderValue>,
+        extra: &[&str],
+    ) -> Option<(StatusCode, Value)> {
+        let id = body.get("id")?.as_str()?;
+        let (collection, raw_id) = path.rsplit_once('/')?;
+        if vm2_panel::jscompat_local::decode_uri_component(raw_id).as_deref() != Some(id) {
+            return None;
+        }
+        let (scope, panel, projector, writable) = match collection {
+            "/api/panel/api-keys" => (
+                "keys:read",
+                collection,
+                Some(ResponseProjector::ApiKeyList),
+                API_KEY_WRITE_ALLOWED,
+            ),
+            "/api/panel/api-endpoints" => (
+                "endpoints:read",
+                collection,
+                Some(ResponseProjector::EndpointList),
+                API_ENDPOINT_WRITE_ALLOWED,
+            ),
+            "/api/panel/vms" => ("vms:read", collection, None, VM_PATCH_ALLOWED),
+            "/api/panel/gemini/environments" => {
+                ("vms:read", "/api/panel/gemini", None, GEMINI_PATCH_ALLOWED)
+            }
+            _ => return None,
+        };
+        if !token.has_scope(scope) || body.get("custom_key").is_some() {
+            return None;
+        }
+        let (status, data) = self
+            .run_delegated(
+                &HttpMethod::GET,
+                panel,
+                Some("refresh=1"),
+                host,
+                None,
+                &token.id,
+                token.permissions(),
+                Bytes::new(),
+                projector,
+                false,
+            )
+            .await;
+        if !status.is_success() {
+            // Replay refreshes bypass commit(). A failed source invalidates every query
+            // variant and supersedes builds already in flight. Local overload read no data.
+            if status == StatusCode::SERVICE_UNAVAILABLE
+                && data["error"]["code"] != "list_busy"
+                && CACHED_LIST_PATHS.contains(&panel)
+            {
+                self.invalidate_read_cache();
+            }
+            return Some((status, data));
+        }
+        let Some(row) = LIST_ARRAYS
+            .iter()
+            .filter_map(|key| data["data"][*key].as_array())
+            .flatten()
+            .find(|row| row["id"] == id)
+        else {
+            return Some((
+                StatusCode::NOT_FOUND,
+                json!({"ok":false,"error":{"code":"not_found","message":"Resource missing from current snapshot"}}),
+            ));
+        };
+        if body.get("key") != row.get("key")
+            || writable
+                .iter()
+                .chain(extra)
+                .any(|k| body.get(*k) != row.get(*k))
+            || (collection == "/api/panel/gemini/environments"
+                && body.get("computer_profile") != row.get("computer_profile"))
+            || (collection == "/api/panel/api-keys" && body.get("note") != row.get("note"))
+        {
+            return None;
+        }
+        if collection == "/api/panel/api-keys" && row["key_mode"] == "image_only" {
+            if body.get("image_config_version") != row.get("image_config_version") {
+                return Some((
+                    StatusCode::CONFLICT,
+                    json!({"ok":false,"error":{"code":"image_config_conflict"}}),
+                ));
+            }
+            return Some(
+                self.run_delegated(
+                    &HttpMethod::PATCH,
+                    path,
+                    None,
+                    host,
+                    if_match,
+                    &token.id,
+                    token.permissions(),
+                    Bytes::from_static(b"{}"),
+                    None,
+                    true,
+                )
+                .await,
+            );
+        }
+        Some((StatusCode::OK, json!({"ok":true, "data":row})))
     }
 
     /// Dispatch an `/api/integration/*` request end-to-end.
     pub async fn dispatch(&self, req: Request<Body>) -> Response {
         let budget = ListBudget::new(&WIRE_POOL);
-        let route = match_integration_route(req.method(), req.uri().path());
+        let route = match_integration_route(req.method(), req.uri().path()).or_else(|| {
+            let rest = req.uri().path().strip_prefix("/api/integration/v1/")?;
+            let segs = rest.split('/').collect::<Vec<_>>();
+            let route = self.extension.as_ref()?.match_route(req.method(), &segs)?;
+            if !route.panel_path.starts_with("/api/panel/") || route.scopes.is_empty() {
+                return None;
+            }
+            Some(MatchedRoute::Delegate {
+                scopes: route.scopes,
+                panel_path: route.panel_path,
+                require_proxy_write_when_inline: false,
+                unwrap_item: false,
+                sanitizer: route.sanitizer,
+                projector: None,
+            })
+        });
         if req.method() == HttpMethod::GET
             && matches!(&route, Some(MatchedRoute::Delegate {panel_path, ..}) if CACHED_LIST_PATHS.contains(&panel_path.as_str()))
         {
@@ -3068,8 +3529,36 @@ impl IntegrationRuntime {
                         )
                         .await;
                 }
-                if method != HttpMethod::GET {
-                    self.read_cache.lock().clear();
+                let mut permissions = token.permissions();
+                if method == HttpMethod::DELETE
+                    && panel_path.starts_with("/api/panel/pools/")
+                    && !permissions.manage_all_keys
+                {
+                    let body = match parse_write_body(&raw_body_bytes) {
+                        Ok(body) => body,
+                        Err(message) => {
+                            return err_response(
+                                StatusCode::BAD_REQUEST,
+                                "invalid_json",
+                                &message,
+                                None,
+                                &req_headers,
+                                self.public_base_url.as_deref(),
+                            );
+                        }
+                    };
+                    if ["force", "migrate_to_pool_id"].iter().any(|k| {
+                        body.get(*k).is_some() || query_param(query.as_deref(), k).is_some()
+                    }) {
+                        return err_response(
+                            StatusCode::FORBIDDEN,
+                            "scope_denied",
+                            "Changing pool bindings requires keys:write and keys:global",
+                            None,
+                            &req_headers,
+                            self.public_base_url.as_deref(),
+                        );
+                    }
                 }
 
                 // 5. Optional write-boundary body parsing, inline-proxy scope check, and field filtering
@@ -3102,44 +3591,82 @@ impl IntegrationRuntime {
                             self.public_base_url.as_deref(),
                         );
                     }
+                    let extra = self
+                        .extension
+                        .as_ref()
+                        .zip(sanitizer.as_ref())
+                        .map_or(&[][..], |(e, kind)| e.extra_allowed(kind));
+                    if method == HttpMethod::PATCH
+                        && let Some((status, unchanged)) = self
+                            .unchanged_row(
+                                &token,
+                                &panel_path,
+                                &parsed,
+                                host_header.as_deref(),
+                                req_headers.get(header::IF_MATCH),
+                                extra,
+                            )
+                            .await
+                    {
+                        return json_response(
+                            status,
+                            &unchanged,
+                            &req_headers,
+                            self.public_base_url.as_deref(),
+                        );
+                    }
                     let next_val = match sanitizer {
                         None => parsed,
-                        Some(BodySanitizer::VmCreate) => pick_allowed(&parsed, VM_CREATE_ALLOWED),
-                        Some(BodySanitizer::VmPatch) => pick_allowed(&parsed, VM_PATCH_ALLOWED),
+                        Some(BodySanitizer::VmCreate) => {
+                            pick_allowed(&parsed, VM_CREATE_ALLOWED, extra)
+                        }
+                        Some(BodySanitizer::VmPatch) => {
+                            pick_allowed(&parsed, VM_PATCH_ALLOWED, extra)
+                        }
                         Some(BodySanitizer::SupplierPatch) => {
-                            pick_allowed(&parsed, SUPPLIER_PATCH_ALLOWED)
+                            pick_allowed(&parsed, SUPPLIER_PATCH_ALLOWED, extra)
                         }
                         Some(BodySanitizer::GeminiPatch) => {
-                            pick_allowed(&parsed, GEMINI_PATCH_ALLOWED)
+                            if parsed.get("computer_profile").is_some() {
+                                return err_response(
+                                    StatusCode::BAD_REQUEST,
+                                    "unsupported_field",
+                                    "computer_profile is not writable",
+                                    None,
+                                    &req_headers,
+                                    self.public_base_url.as_deref(),
+                                );
+                            }
+                            pick_allowed(&parsed, GEMINI_PATCH_ALLOWED, extra)
                         }
                         Some(BodySanitizer::ApiEndpointWrite) => {
-                            pick_allowed(&parsed, API_ENDPOINT_WRITE_ALLOWED)
+                            pick_allowed(&parsed, API_ENDPOINT_WRITE_ALLOWED, extra)
                         }
-                        Some(BodySanitizer::ApiKeyCreate) => {
-                            match sanitize_api_key_write_body_with_afo(
-                                &parsed,
-                                true,
-                                token.has_scope("keys:global"),
-                                self.afo
-                                    .get_config()
-                                    .get("enabled")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(false),
-                                None,
-                            ) {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    return err_response(
-                                        e.status,
-                                        e.code,
-                                        e.message,
-                                        None,
-                                        &req_headers,
-                                        self.public_base_url.as_deref(),
-                                    );
+                        Some(BodySanitizer::ApiKeyCreate) => match sanitize_key(
+                            &parsed,
+                            true,
+                            token.has_scope("keys:global"),
+                            None,
+                            self.extension.as_deref(),
+                            extra,
+                        ) {
+                            Ok(v) => {
+                                if !permissions.manage_all_keys {
+                                    permissions.key_scope_guard = Some(scope_guard(None));
                                 }
+                                v
                             }
-                        }
+                            Err(e) => {
+                                return err_response(
+                                    e.status,
+                                    e.code,
+                                    e.message,
+                                    None,
+                                    &req_headers,
+                                    self.public_base_url.as_deref(),
+                                );
+                            }
+                        },
                         Some(BodySanitizer::ApiKeyPatch(key_id)) => {
                             // A PATCH by a token without keys:global is judged against the stored key it would change.
                             let allow_global = token.has_scope("keys:global");
@@ -3169,18 +3696,20 @@ impl IntegrationRuntime {
                                     }
                                 }
                             };
-                            match sanitize_api_key_write_body_with_afo(
+                            match sanitize_key(
                                 &parsed,
                                 false,
                                 allow_global,
-                                self.afo
-                                    .get_config()
-                                    .get("enabled")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(false),
                                 existing.as_ref(),
+                                self.extension.as_deref(),
+                                extra,
                             ) {
-                                Ok(v) => v,
+                                Ok(v) => {
+                                    if !allow_global {
+                                        permissions.key_scope_guard = Some(scope_guard(existing));
+                                    }
+                                    v
+                                }
                                 Err(e) => {
                                     return err_response(
                                         e.status,
@@ -3206,7 +3735,9 @@ impl IntegrationRuntime {
                         &panel_path,
                         query.as_deref(),
                         host_header.as_deref(),
+                        req_headers.get(header::IF_MATCH),
                         &token.id,
+                        permissions,
                         forwarded_body,
                         projector,
                         unwrap_item,
@@ -3214,7 +3745,7 @@ impl IntegrationRuntime {
                     .await;
 
                 if method != HttpMethod::GET {
-                    self.read_cache.lock().clear();
+                    self.invalidate_read_cache();
                 }
 
                 // P2-3: Uncached owner-scoped GETs on covered list routes MUST still share the
@@ -3260,7 +3791,7 @@ impl IntegrationRuntime {
             let panel_router = self.panel_router.clone();
             let afo = Arc::clone(&self.afo);
             let path = panel_path.to_owned();
-            let q = strip_refresh_query(query);
+            let q = query.map(str::to_owned);
             let host = host_header.map(str::to_owned);
             let token = token_id.to_owned();
             let fut: futures_util::future::BoxFuture<'static, (StatusCode, Value)> =
@@ -3272,7 +3803,9 @@ impl IntegrationRuntime {
                         &path,
                         q.as_deref(),
                         host.as_deref(),
+                        None,
                         &token,
+                        IntegrationPermissions::default(),
                         Bytes::new(),
                         projector,
                         unwrap_item,
@@ -3350,6 +3883,9 @@ impl IntegrationRuntime {
                         .await;
                 }
                 response
+            }
+            Ok((status, body)) if body["error"]["code"] == "snapshot_unavailable" => {
+                json_response(status, &body, req_headers, self.public_base_url.as_deref())
             }
             outcome => {
                 // A failed or still-running build keeps the last copy until it is stale-old.
@@ -3583,6 +4119,9 @@ impl IntegrationRuntime {
 }
 
 #[cfg(test)]
+mod contract_tests;
+
+#[cfg(test)]
 mod tests {
     //! Shared vectors with `legacy/node/test/unit/integration-api.test.mjs`.
     use super::*;
@@ -3648,7 +4187,7 @@ mod tests {
         );
     }
 
-    fn test_pg_url() -> Option<String> {
+    pub(super) fn test_pg_url() -> Option<String> {
         ["TEST_PG_URL", "VM2API_TEST_PG_URL"].iter().find_map(|k| {
             std::env::var(k)
                 .ok()
@@ -3657,9 +4196,9 @@ mod tests {
         })
     }
 
-    const DISPATCH_TOKEN: &str = "sk-int-it3351-scoped-token-0123456789abcdef";
+    pub(super) const DISPATCH_TOKEN: &str = "sk-int-it3351-scoped-token-0123456789abcdef";
 
-    async fn dispatch_store(
+    pub(super) async fn dispatch_store(
         base_url: &str,
         case: &str,
     ) -> (
@@ -3953,21 +4492,6 @@ mod tests {
     }
 
     #[test]
-    fn afo_usage_delegates_to_the_panel_route_with_overview_read() {
-        let Some(MatchedRoute::Delegate {
-            scopes, panel_path, ..
-        }) = match_integration_route(&HttpMethod::GET, "/api/integration/v1/afo/usage")
-        else {
-            panic!("GET afo/usage must match");
-        };
-        assert_eq!(scopes, &["overview:read"]);
-        assert_eq!(panel_path, "/api/panel/afo/usage");
-        assert!(
-            match_integration_route(&HttpMethod::POST, "/api/integration/v1/afo/usage").is_none()
-        );
-    }
-
-    #[test]
     fn overview_projects_lifecycle_availability_and_proxy_pool_aliases() {
         let out = project_overview(
             &json!({
@@ -3981,7 +4505,7 @@ mod tests {
                 }],
                 "proxy_pool": { "total": 12, "ok": 10, "dead": 2, "bound": 8 }
             }),
-            &json!({ "backend_mode": "afo" }),
+            &json!({ "backend_mode": "standard" }),
         );
         assert_eq!(out["vms"][0]["availability_state"], json!("unavailable"));
         assert_eq!(
@@ -3994,58 +4518,6 @@ mod tests {
         assert_eq!(out["proxy_pool"]["online"], json!(10));
         assert_eq!(out["proxy_pool"]["offline"], json!(2));
         assert_eq!(out["proxy_pool"]["bound_vms"], json!(8));
-    }
-
-    #[test]
-    fn afo_buyer_key_write_sanitizer_enforces_fail_closed_invariants() {
-        for scope in [
-            json!({"access_mode":"all"}),
-            json!({"platforms":["google"]}),
-        ] {
-            let mut body = scope;
-            body["afo_key_role"] = json!("buyer");
-            body["afo_user_id"] = json!("u1");
-            let err =
-                sanitize_api_key_write_body_with_afo(&body, true, false, true, None).unwrap_err();
-            assert_eq!(err.code, "integration_resource_scope_unsupported");
-        }
-        // Requires backend_mode=afo
-        let err = sanitize_api_key_write_body_with_afo(
-            &json!({ "name": "b", "afo_key_role": "buyer", "afo_user_id": "u1" }),
-            true,
-            false,
-            false,
-            None,
-        )
-        .unwrap_err();
-        assert_eq!(err.code, "afo_mode_required");
-        assert_eq!(err.status, StatusCode::FORBIDDEN);
-
-        // Buyer key with AFO enabled gets fail-closed owner_id & tenant tier, format=api -> category=api
-        let ok = sanitize_api_key_write_body_with_afo(
-            &json!({ "name": "b", "afo_key_role": "buyer", "afo_user_id": "u1", "format": "api" }),
-            true,
-            false,
-            true,
-            None,
-        )
-        .unwrap();
-        assert_eq!(ok["owner_id"], json!("afo-buyer:u1"));
-        assert_eq!(ok["permission_tier"], json!("tenant"));
-        assert_eq!(ok["category"], json!("api"));
-        assert_eq!(ok["exclude_from_consumption"], json!(false));
-
-        // Buyer key cannot pin platform pool
-        let pool_err = sanitize_api_key_write_body_with_afo(
-            &json!({ "name": "b", "afo_key_role": "buyer", "afo_user_id": "u1", "default_pool_id": "pool-1" }),
-            true,
-            false,
-            true,
-            None,
-        )
-        .unwrap_err();
-        assert_eq!(pool_err.code, "scope_owner_mismatch");
-        assert_eq!(pool_err.status, StatusCode::FORBIDDEN);
     }
 
     #[test]
@@ -4631,12 +5103,12 @@ mod tests {
     /// R25 P1-3: a variant larger than one list's byte budget is answered but not kept.
     #[tokio::test]
     async fn r25_p1_3_oversized_variant_is_served_but_not_retained() {
-        let entry = test_entry(big_env_list(15_000));
+        let entry = test_entry(Value::String("x".repeat(READ_CACHE_MAX_ENTRY_BYTES)));
         let v = entry
             .variant(&[], ListBudget::new(&WIRE_POOL))
             .await
             .unwrap();
-        assert!(v.raw.len() * 3 > READ_CACHE_MAX_ENTRY_BYTES);
+        assert!(v.raw.len() > READ_CACHE_MAX_ENTRY_BYTES);
         let set = entry.variants.set.lock();
         assert!(set.recs.is_empty());
         assert_eq!(set.bytes, 0);

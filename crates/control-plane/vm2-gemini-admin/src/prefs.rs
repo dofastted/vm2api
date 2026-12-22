@@ -1,6 +1,5 @@
 //! Gemini slot preferences (gemini/slot-prefs.mjs `createGeminiSlotPrefs`): operator toggles,
-//! priority, weight, display name, slot code, telemetry override, the persisted unschedulable
-//! fault, the auto-stop record and the manual subscription expiry, stored under the settings key
+//! priority, weight, display name, slot code, telemetry override, the auto-stop record and the manual subscription expiry, stored under the settings key
 //! `gemini_slot_prefs` (+ `gemini_config` for the panel-wide telemetry default).
 //!
 //! Also the helpers it shares with the panel: `sanitizeAutoStop` / `summarizeAutoStop` /
@@ -501,92 +500,10 @@ pub fn resolve_effective_telemetry(env: Option<bool>, global: Option<&Value>) ->
         .unwrap_or(true)
 }
 
-/// `isTransientUnschedulableReason`.
-pub fn is_transient_reason(reason: &str) -> bool {
-    matches!(
-        trim(reason).to_lowercase().as_str(),
-        "upstream_502" | "proxy_502" | "quota_exhausted_paused"
-    )
-}
-
-/// `String(v || '')`.
-fn string_or_empty(v: Option<&Value>) -> String {
-    match v {
-        Some(x) if jsv::truthy(x) => to_js_string(x),
-        _ => String::new(),
-    }
-}
-
-/// `transientMarkExpired(unsched)`.
-fn transient_mark(unsched: Option<&Value>) -> bool {
-    match unsched {
-        Some(u) if jsv::truthy(u) => is_transient_reason(&string_or_empty(u.get("reason"))),
-        _ => false,
-    }
-}
-
 fn lower_trim_str(v: Option<&Value>) -> String {
     v.and_then(Value::as_str)
         .map(|s| trim(s).to_lowercase())
         .unwrap_or_default()
-}
-
-/// `sanitizeUnschedulable` (`now` = `new Date().toISOString()` for a missing `at`).
-pub fn sanitize_unschedulable(raw: Option<&Value>, now_ms: i64) -> Option<Value> {
-    let raw = object(raw)?;
-    let reason = lower_trim_str(raw.get("reason"));
-    if !REASON_CODE.is_match(&reason) || is_transient_reason(&reason) {
-        return None;
-    }
-    let detail = raw
-        .get("detail")
-        .and_then(Value::as_str)
-        .map(trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| slice16(s, 240));
-    let at = raw
-        .get("at")
-        .and_then(Value::as_str)
-        .map(trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| slice16(s, 64))
-        .unwrap_or_else(|| iso(now_ms as f64).unwrap_or_default());
-    let mut out = Map::new();
-    out.insert("reason".into(), Value::from(reason));
-    out.insert("at".into(), Value::from(at));
-    if let Some(d) = detail {
-        out.insert("detail".into(), Value::from(crate::onboarding::redact(&d)));
-    }
-    if let Some(s) = safe_int(raw.get("upstream_status"))
-        && (100..=599).contains(&s)
-    {
-        out.insert("upstream_status".into(), Value::from(s));
-    }
-    if let Some(code) = raw.get("error_code").and_then(Value::as_str) {
-        let c = trim(code).to_lowercase();
-        if REASON_CODE.is_match(&c) {
-            out.insert("error_code".into(), Value::from(c));
-        }
-    }
-    if let Some(r) = normalize_google_upstream_reason(raw.get("upstream_reason")) {
-        out.insert("upstream_reason".into(), Value::from(r));
-    }
-    if let Some(u) = safe_google_validation_url(raw.get("validation_url")) {
-        out.insert("validation_url".into(), Value::from(u));
-    }
-    let appeal_src = match raw.get("appeal_url") {
-        Some(v) if jsv::truthy(v) => Some(v),
-        _ => raw.get("validation_url"),
-    };
-    if let Some(u) = safe_google_appeal_url(appeal_src) {
-        out.insert("appeal_url".into(), Value::from(u));
-    }
-    if let Some(p) = raw.get("pause_until").and_then(Value::as_str)
-        && date_parse(trim(p)).is_some()
-    {
-        out.insert("pause_until".into(), Value::from(slice16(trim(p), 64)));
-    }
-    Some(Value::Object(out))
 }
 
 // ---- dead-slot-reaper.mjs helpers -------------------------------------------------------------
@@ -890,16 +807,13 @@ impl PrefsError {
     }
 }
 
-type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
-
 pub struct SlotPrefs {
     settings: Option<Arc<dyn SettingsKv>>,
     memory: Mutex<Map<String, Value>>,
     memory_config: Mutex<Value>,
-    now: Clock,
 }
 
-fn sanitize_entry(raw: Option<&Value>, now_ms: i64) -> Map<String, Value> {
+fn sanitize_entry(raw: Option<&Value>) -> Map<String, Value> {
     let mut out = Map::new();
     let Some(raw) = object(raw) else { return out };
     if raw.get("schedulable") == Some(&Value::Bool(false)) {
@@ -922,9 +836,6 @@ fn sanitize_entry(raw: Option<&Value>, now_ms: i64) -> Map<String, Value> {
     }
     if let Some(Value::Bool(b)) = raw.get("telemetry_enabled") {
         out.insert("telemetry_enabled".into(), Value::Bool(*b));
-    }
-    if let Some(u) = sanitize_unschedulable(raw.get("unschedulable"), now_ms) {
-        out.insert("unschedulable".into(), u);
     }
     if let Some(a) = sanitize_auto_stop(raw.get("auto_stop")) {
         out.insert("auto_stop".into(), a);
@@ -953,23 +864,18 @@ fn or_null(m: &Map<String, Value>, k: &str) -> Value {
 }
 
 impl SlotPrefs {
-    pub fn new(settings: Option<Arc<dyn SettingsKv>>, now: Clock) -> Self {
+    pub fn new(settings: Option<Arc<dyn SettingsKv>>) -> Self {
         let mut cfg = Map::new();
         cfg.insert("telemetry_enabled".into(), Value::Bool(true));
         Self {
             settings,
             memory: Mutex::new(Map::new()),
             memory_config: Mutex::new(Value::Object(cfg)),
-            now,
         }
     }
 
-    pub fn in_memory(now: Clock) -> Self {
-        Self::new(None, now)
-    }
-
-    fn now(&self) -> i64 {
-        (self.now)()
+    pub fn in_memory() -> Self {
+        Self::new(None)
     }
 
     /// `getConfig()`.
@@ -1015,33 +921,12 @@ impl SlotPrefs {
         *self.memory.lock() = next;
     }
 
-    fn prune_expired(&self, env_id: &str) -> Map<String, Value> {
-        let mut store = self.read_all();
-        let raw = store.get(env_id).cloned();
-        let had_transient = raw
-            .as_ref()
-            .and_then(|r| object(Some(r)))
-            .is_some_and(|r| transient_mark(r.get("unschedulable")));
-        let mut entry = sanitize_entry(raw.as_ref(), self.now());
-        if !had_transient {
-            return entry;
-        }
-        entry.shift_remove("unschedulable");
-        if entry.is_empty() {
-            store.shift_remove(env_id);
-        } else {
-            store.insert(env_id.to_owned(), Value::Object(entry.clone()));
-        }
-        self.write_all(store);
-        entry
-    }
-
     /// `get(envId)`.
     pub fn get(&self, env_id: &str) -> Value {
         if env_id.is_empty() {
             return empty_raw();
         }
-        format_raw(&self.prune_expired(env_id))
+        format_raw(&sanitize_entry(self.read_all().get(env_id)))
     }
 
     /// `resolved(envId)`.
@@ -1049,36 +934,10 @@ impl SlotPrefs {
         format_resolved(&self.get(env_id), &self.get_config())
     }
 
-    /// `snapshot()`: the prefs map and global config read once for a batch projection (the
-    /// inventory poll), pruning transient marks the way per-id [`SlotPrefs::get`] does.
     pub fn snapshot(&self) -> PrefsSnapshot {
-        // Read-only: transient marks are pruned on this copy only. Writing the whole map back
-        // here would race a concurrent `patch` of another environment (read-modify-write of the
-        // one settings key) and persist the stale copy over it. The per-id `get` and the write
-        // paths still prune persistently.
-        let mut store = self.read_all();
-        let now = self.now();
-        let ids: Vec<String> = store.keys().cloned().collect();
-        for id in ids {
-            let had_transient = store
-                .get(&id)
-                .and_then(|r| object(Some(r)))
-                .is_some_and(|r| transient_mark(r.get("unschedulable")));
-            if !had_transient {
-                continue;
-            }
-            let mut entry = sanitize_entry(store.get(&id), now);
-            entry.shift_remove("unschedulable");
-            if entry.is_empty() {
-                store.shift_remove(&id);
-            } else {
-                store.insert(id, Value::Object(entry));
-            }
-        }
         PrefsSnapshot {
-            store,
+            store: self.read_all(),
             global: self.get_config(),
-            now,
         }
     }
 
@@ -1087,48 +946,15 @@ impl SlotPrefs {
         if env_id.is_empty() {
             return Ok(self.resolved(env_id));
         }
-        let now = self.now();
         let mut store = self.read_all();
-        let mut cur = sanitize_entry(store.get(env_id), now);
+        let mut cur = sanitize_entry(store.get(env_id));
         if let Some(v) = update.get("schedulable") {
             if v == &Value::Bool(false) {
                 cur.insert("schedulable".into(), Value::Bool(false));
             } else {
                 cur.shift_remove("schedulable");
-                cur.shift_remove("unschedulable");
                 if auto_stop_pending(&cur) {
                     cur.shift_remove("auto_stop");
-                }
-            }
-        }
-        if let Some(u) = update.get("unschedulable") {
-            if u.is_null() {
-                cur.shift_remove("unschedulable");
-                if auto_stop_pending(&cur) {
-                    cur.shift_remove("auto_stop");
-                }
-            } else if is_transient_reason(&string_or_empty(u.get("reason"))) {
-                if transient_mark(cur.get("unschedulable")) {
-                    cur.shift_remove("unschedulable");
-                }
-            } else {
-                let mut merged = Map::new();
-                merged.insert(
-                    "at".into(),
-                    Value::from(iso(now as f64).unwrap_or_default()),
-                );
-                if let Value::Object(m) = u {
-                    for (k, v) in jsv::ordered_entries(m) {
-                        merged.insert(k.clone(), v.clone());
-                    }
-                }
-                match sanitize_unschedulable(Some(&Value::Object(merged)), now) {
-                    Some(s) => {
-                        cur.insert("unschedulable".into(), s);
-                    }
-                    None => {
-                        cur.shift_remove("unschedulable");
-                    }
                 }
             }
         }
@@ -1259,61 +1085,6 @@ impl SlotPrefs {
         Ok(self.resolved(env_id))
     }
 
-    /// `markUnschedulable(envId, reason, detail, extra)`.
-    pub fn mark_unschedulable(
-        &self,
-        env_id: &str,
-        reason: &str,
-        detail: &str,
-        extra: &Map<String, Value>,
-    ) -> Value {
-        if env_id.is_empty() {
-            return self.resolved(env_id);
-        }
-        let normalized = trim(reason).to_lowercase();
-        if normalized.is_empty() || is_transient_reason(&normalized) {
-            return self.resolved(env_id);
-        }
-        let mut u = Map::new();
-        u.insert("reason".into(), Value::from(normalized));
-        u.insert("detail".into(), Value::from(detail));
-        u.insert(
-            "at".into(),
-            Value::from(iso(self.now() as f64).unwrap_or_default()),
-        );
-        for (k, v) in jsv::ordered_entries(extra) {
-            u.insert(k.clone(), v.clone());
-        }
-        let mut update = Map::new();
-        update.insert("unschedulable".into(), Value::Object(u));
-        self.patch(env_id, &update)
-            .unwrap_or_else(|_| self.resolved(env_id))
-    }
-
-    /// `clearUnschedulable(envId)`.
-    pub fn clear_unschedulable(&self, env_id: &str) -> Value {
-        if env_id.is_empty() {
-            return self.resolved(env_id);
-        }
-        let mut store = self.read_all();
-        let mut cur = sanitize_entry(store.get(env_id), self.now());
-        let had_pending = auto_stop_pending(&cur);
-        if !cur.contains_key("unschedulable") && !had_pending {
-            return self.resolved(env_id);
-        }
-        cur.shift_remove("unschedulable");
-        if had_pending {
-            cur.shift_remove("auto_stop");
-        }
-        if cur.is_empty() {
-            store.shift_remove(env_id);
-        } else {
-            store.insert(env_id.to_owned(), Value::Object(cur));
-        }
-        self.write_all(store);
-        self.resolved(env_id)
-    }
-
     /// `setAutoStop(envId, autoStop)`.
     pub fn set_auto_stop(&self, env_id: &str, auto_stop: Value) -> Value {
         let mut update = Map::new();
@@ -1339,13 +1110,11 @@ impl SlotPrefs {
         self.write_all(store);
     }
 
-    /// `all()`: prunes legacy transient marks, then the raw store.
     pub fn all(&self) -> Map<String, Value> {
-        let store = self.read_all();
-        for k in store.keys() {
-            self.prune_expired(k);
-        }
         self.read_all()
+            .into_iter()
+            .map(|(id, value)| (id, Value::Object(sanitize_entry(Some(&value)))))
+            .collect()
     }
 }
 
@@ -1354,7 +1123,6 @@ impl SlotPrefs {
 pub struct PrefsSnapshot {
     store: Map<String, Value>,
     global: Value,
-    now: i64,
 }
 
 impl PrefsSnapshot {
@@ -1366,7 +1134,7 @@ impl PrefsSnapshot {
         if env_id.is_empty() {
             return empty_raw();
         }
-        format_raw(&sanitize_entry(self.store.get(env_id), self.now))
+        format_raw(&sanitize_entry(self.store.get(env_id)))
     }
 
     pub fn resolved(&self, env_id: &str) -> Value {
@@ -1384,7 +1152,6 @@ fn empty_raw() -> Value {
         "slot_code",
         "slot_seq",
         "telemetry_enabled",
-        "unschedulable",
         "auto_stop",
         "subscription_expires_at",
         "subscription_expires_account",
@@ -1418,7 +1185,6 @@ fn format_raw(raw: &Map<String, Value>) -> Value {
         },
     );
     for k in [
-        "unschedulable",
         "auto_stop",
         "subscription_expires_at",
         "subscription_expires_account",
@@ -1430,8 +1196,6 @@ fn format_raw(raw: &Map<String, Value>) -> Value {
 
 /// `formatResolvedEntry(raw, globalConfig)`.
 fn format_resolved(raw: &Value, global: &Value) -> Value {
-    let u = raw.get("unschedulable").filter(|v| !v.is_null());
-    let uf = |k: &str| u.and_then(|u| u.get(k)).cloned().unwrap_or(Value::Null);
     let level = raw["schedule_level"].clone();
     let mut m = Map::new();
     m.insert("schedulable".into(), raw["schedulable"].clone());
@@ -1465,17 +1229,6 @@ fn format_resolved(raw: &Value, global: &Value) -> Value {
             Some(global),
         )),
     );
-    m.insert("unschedulable".into(), raw["unschedulable"].clone());
-    m.insert("unschedulable_reason".into(), uf("reason"));
-    m.insert("unschedulable_detail".into(), uf("detail"));
-    m.insert("unschedulable_at".into(), uf("at"));
-    m.insert("unschedulable_pause_until".into(), uf("pause_until"));
-    m.insert(
-        "unschedulable_upstream_reason".into(),
-        uf("upstream_reason"),
-    );
-    m.insert("unschedulable_validation_url".into(), uf("validation_url"));
-    m.insert("unschedulable_appeal_url".into(), uf("appeal_url"));
     m.insert("auto_stop".into(), raw["auto_stop"].clone());
     m.insert(
         "subscription_expires_at".into(),
@@ -1565,10 +1318,7 @@ mod snapshot_tests {
                 "env-b": { "display_name": "B" },
             }),
         );
-        let prefs = Arc::new(SlotPrefs::new(
-            Some(kv.clone() as Arc<dyn SettingsKv>),
-            Arc::new(|| 1_000),
-        ));
+        let prefs = Arc::new(SlotPrefs::new(Some(kv.clone() as Arc<dyn SettingsKv>)));
         let snap = prefs.snapshot();
         // The transient mark is gone from what the poll projects ...
         assert!(

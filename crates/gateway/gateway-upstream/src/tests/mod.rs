@@ -1,4 +1,3 @@
-mod afo_buyer_scope;
 mod cc_identity;
 mod codex_cancel_billing;
 mod crag_uds_and_direct;
@@ -201,7 +200,6 @@ struct MockFleetStore {
     endpoints: HashMap<String, Arc<ApiEndpointRecord>>,
     tokens: HashMap<PathBuf, Arc<str>>,
     routing_raw: serde_json::Value,
-    afo_runtime: Option<Arc<gateway_store::AfoRuntimeSnapshot>>,
 }
 
 impl FleetSnapshotStore for MockFleetStore {
@@ -228,11 +226,6 @@ impl FleetSnapshotStore for MockFleetStore {
             .get(path)
             .cloned()
             .ok_or_else(|| StoreError::NotFound(format!("missing token {}", path.display())))
-    }
-    fn afo_runtime(&self) -> Arc<gateway_store::AfoRuntimeSnapshot> {
-        self.afo_runtime
-            .clone()
-            .unwrap_or_else(|| Arc::new(gateway_store::AfoRuntimeSnapshot::default()))
     }
 }
 

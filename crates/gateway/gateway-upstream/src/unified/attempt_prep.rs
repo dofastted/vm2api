@@ -74,7 +74,6 @@ pub(super) struct AcquireRequestBuildCtx<'a> {
     pub(super) anthropic_prompt_risk: Option<AnthropicPromptRisk>,
     pub(super) quota_turn: Option<&'a quota_reads::QuotaTurn>,
     pub(super) is_tool_continuation: bool,
-    pub(super) afo_buyer_scope: Option<&'a gateway_store::AfoBuyerScope>,
     pub(super) has_trailing_tool_results: bool,
     pub(super) deadline: Instant,
 }
@@ -948,37 +947,22 @@ impl FailoverRunner {
             .ctx
             .api_key
             .resolve_scheduler_pool_scope(acq.origin_pool_id);
-        let (mut allowed_node_keys, sched_owner_id, strict_tenant_only) =
-            if let Some(scope) = acq.afo_buyer_scope {
-                let (owner, strict) = scope.resolve_scheduler_owner_scope(acq.model_family);
-                (
-                    scope.resolve_allowed_node_keys(acq.model_family),
-                    owner,
-                    strict,
-                )
-            } else {
-                let allowed_node_keys: Vec<NodeKey> = if acq.ctx.api_key.has_resource_scope()
-                    || acq.panel_diagnostics
-                    || pool_binding_mode == PoolBindingMode::StrictPool
-                    || !allowed_pool_ids.is_empty()
-                {
-                    // Pool-bound keys authorize membership via the resolved pool; never intersect stale allowed_vms.
-                    Vec::new()
-                } else {
-                    resolve_legacy_allowed_node_keys_for_request(
-                        &acq.ctx.api_key,
-                        acq.model_family,
-                        Some(acq.inbound_proto),
-                        Some(acq.facts.requested_model.as_str()),
-                        self.fleet_store().as_ref(),
-                    )
-                };
-                let (owner, strict) = acq
-                    .ctx
-                    .api_key
-                    .resolve_scheduler_owner_scope(acq.panel_diagnostics);
-                (allowed_node_keys, owner, strict)
-            };
+        let mut allowed_node_keys: Vec<NodeKey> = if acq.ctx.api_key.has_resource_scope()
+            || acq.panel_diagnostics
+            || pool_binding_mode == PoolBindingMode::StrictPool
+            || !allowed_pool_ids.is_empty()
+        {
+            // Pool-bound keys authorize membership via the resolved pool; never intersect stale allowed_vms.
+            Vec::new()
+        } else {
+            resolve_legacy_allowed_node_keys_for_request(
+                &acq.ctx.api_key,
+                acq.model_family,
+                Some(acq.inbound_proto),
+                Some(acq.facts.requested_model.as_str()),
+                self.fleet_store().as_ref(),
+            )
+        };
         if acq.pinned_node_key.is_none() {
             if let Some(owner) = acq.codex_slot_pin {
                 if allowed_node_keys.is_empty() {
@@ -992,6 +976,10 @@ impl FailoverRunner {
                 }
             }
         }
+        let (sched_owner_id, strict_tenant_only) = acq
+            .ctx
+            .api_key
+            .resolve_scheduler_owner_scope(acq.panel_diagnostics);
         let mut allowed_models = acq
             .ctx
             .api_key
@@ -1140,7 +1128,12 @@ impl FailoverRunner {
             session_id_source: acq.effective_session_id_source.cloned(),
             raw_session_id: acq.raw_session_id.map(Into::into),
             parent_session_id: acq.effective_parent_session_id.cloned(),
-            is_ephemeral_probe: acq.is_ephemeral_probe,
+            is_ephemeral_probe: acq.is_ephemeral_probe
+                || acq.panel_diagnostics
+                    && acq
+                        .pinned_node_key
+                        .as_ref()
+                        .is_some_and(|key| key.starts_with("gemini_env:")),
             no_queue: disable_queue,
             is_admin_diagnostic: acq.panel_diagnostics,
             pin_node_key: acq.pinned_node_key.cloned(),
@@ -1170,6 +1163,13 @@ impl FailoverRunner {
                     .min(u64::MAX as u128) as u64,
             ),
         };
+        let overlay = self
+            .fleet_store()
+            .scope_overlay()
+            .and_then(|ext| ext.resolve(&acq.ctx.api_key, &self.engine().config_snapshot().raw));
+        if let Some(overlay) = overlay {
+            overlay.narrow(&mut req.api_key_scope);
+        }
         if acq.ctx.api_key.has_resource_scope() {
             let snapshot = self.engine().config_snapshot();
             // A trusted account pool cannot move an existing file or Response to another slot.

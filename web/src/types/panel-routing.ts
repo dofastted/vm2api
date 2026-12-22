@@ -951,7 +951,6 @@ export type GeminiRoutingPoolConfig = {
   idle_timeout_ms?: number
   circuit_failure_threshold?: number
   circuit_open_ms?: number
-  eligibility_probe_interval_secs?: number
   account_check_interval_secs?: number
   /** `agy -p /usage` 自动轮询间隔（秒），默认 60；0 表示关闭；非 0 范围 15..3600。 */
   usage_probe_interval_secs?: number
@@ -999,7 +998,6 @@ export type GeminiRoutingConfig = {
     max_accounts_per_request?: number
     max_account_switches?: number
     quota_cooldown_ms?: number
-    unschedulable_on_502?: boolean
   }
   shm?: {
     require_shm?: boolean

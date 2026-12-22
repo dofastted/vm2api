@@ -233,6 +233,9 @@ pub struct ProbeFailure {
 pub trait LegacySlots: Send + Sync {
     /// `listVms(cfg.paths.project, ctx.routingConfig)`: credential-free summaries, file-name order.
     async fn list(&self) -> Vec<Value>;
+    async fn list_snapshot(&self) -> (Vec<Value>, bool) {
+        (self.list().await, true)
+    }
     /// `summarizeVm(getVm(project, id), project, routing)`; `None` = no such slot (`getVm` null).
     async fn summary(&self, id: &str) -> Option<Value>;
     /// `getActiveVmId(cfg.paths.project)` (the `vms/active.json` pointer, PG `vms.active`).

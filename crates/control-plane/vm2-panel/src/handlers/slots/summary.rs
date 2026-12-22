@@ -1336,10 +1336,6 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
                 v => or_null(&[v]),
             }
         },
-    )
-    .set(
-        "lifecycle",
-        crate::slot_archive::lifecycle_view(vm).unwrap_or(Value::Null),
     );
     let mut out = o.build();
     limits.project(&mut out, is_codex);

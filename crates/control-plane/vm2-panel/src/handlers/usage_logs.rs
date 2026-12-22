@@ -74,35 +74,19 @@ pub fn success_pred() -> String {
     )
 }
 
-/// `ownerPredPg(owner, start)`: `(sql, boxed param)` supporting both plain user owner ids and
-/// `keys:<id>,<id>` key-scoped read-only owners (`pool_viewer`).
-pub fn owner_pred_pg_boxed(
-    owner: Option<&str>,
-    idx: usize,
-) -> Option<(String, Box<dyn ToSql + Sync + Send>)> {
-    let id = js_trim(owner.unwrap_or("")).to_owned();
-    if id.is_empty() {
-        return None;
-    }
-    let p = format!("${idx}");
-    if let Some(scoped) = vm2_store::usage_logs_view::owner_key_scope(&id) {
-        return Some((format!("api_key_id = ANY({p}::text[])"), Box::new(scoped)));
-    }
-    Some((
-        format!(
-            "(user_id = {p} OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = {p} AND deleted_at IS NULL) OR vm_owner_user_id = {p})"
-        ),
-        Box::new(id),
-    ))
-}
-
-/// `ownerPredPg(owner, start)` (legacy string-returning wrapper for callers that inspect `owner`).
+/// `ownerPredPg(owner, start)`: `(sql, bound owner)`.
 pub fn owner_pred_pg(owner: Option<&str>, idx: usize) -> Option<(String, String)> {
     let id = js_trim(owner.unwrap_or("")).to_owned();
     if id.is_empty() {
         return None;
     }
     let p = format!("${idx}");
+    if let Some(ids) = vm2_store::usage_logs_view::owner_key_scope(&id) {
+        return Some((
+            format!("api_key_id = ANY(string_to_array({p}, ','))"),
+            ids.join(","),
+        ));
+    }
     Some((
         format!(
             "(user_id = {p} OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = {p} AND deleted_at IS NULL) OR vm_owner_user_id = {p})"
@@ -420,7 +404,7 @@ pub async fn filter_options_data(d: &UsageDeps, owner: Option<&str>) -> Result<V
         .map(js_trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let own = owner_pred_pg_boxed(owner_id.as_deref(), 1);
+    let own = owner_pred_pg(owner_id.as_deref(), 1);
     let recent_where = own
         .as_ref()
         .map(|(s, _)| format!("WHERE {s}"))
@@ -485,78 +469,67 @@ pub async fn filter_options_data(d: &UsageDeps, owner: Option<&str>) -> Result<V
         }
     };
     let (users, keys, vm_ids, account_ids);
-    if let Some(oid) = &owner_id {
-        if let Some((_, boxed_param)) = own {
-            if vm2_store::usage_logs_view::owner_key_scope(oid).is_some() {
-                let c = pool.heavy().await.map_err(|e| e.to_string())?;
-                let rows = c
-                    .query(&recent_sql, &[boxed_param.as_ref()])
-                    .await
-                    .map(|r| rows_json(&r))
-                    .map_err(|e| e.to_string())?;
-                collect(&rows, &mut buckets);
-                users = Vec::new();
-                keys = Vec::new();
-                let bucket = |k: &str| -> Vec<Value> {
-                    buckets
-                        .get(k)
-                        .map(|v| v.iter().map(|s| json!(s)).collect())
-                        .unwrap_or_default()
-                };
-                vm_ids = uniq_ids(bucket("vm_id").iter().map(Some));
-                let mut accs = bucket("final_account_id");
-                accs.extend(bucket("account_id"));
-                account_ids = uniq_ids(accs.iter().map(Some));
-            } else {
-                let (u, k, g, v, r) = tokio::join!(
-                    q("SELECT id, username, email FROM users WHERE id = $1".into(), vec![oid.clone()]),
-                    q(
-                        "SELECT id, name, user_id FROM api_keys WHERE user_id = $1 AND deleted_at IS NULL ORDER BY name".into(),
-                        vec![oid.clone()]
-                    ),
-                    q(
-                        "SELECT env_id FROM gemini_environment_owners WHERE owner_user_id = $1".into(),
-                        vec![oid.clone()]
-                    ),
-                    q("SELECT id FROM vms WHERE owner_user_id = $1".into(), vec![oid.clone()]),
-                    q(recent_sql.clone(), vec![oid.clone()]),
-                );
-                collect(&r?, &mut buckets);
-                users = u?;
-                keys = k?;
-                let gem: Vec<Value> = g
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|r| {
-                        r.get("env_id")
-                            .filter(|v| vm2_store::jscompat_local::truthy(v))
-                    })
-                    .map(|v| json!(format!("gemini:{}", to_js_string(v))))
-                    .collect();
-                let vrows = v?;
-                let bucket = |k: &str| -> Vec<Value> {
-                    buckets
-                        .get(k)
-                        .map(|v| v.iter().map(|s| json!(s)).collect())
-                        .unwrap_or_default()
-                };
-                let mut all: Vec<Value> = vrows
-                    .iter()
-                    .map(|r| r.get("id").cloned().unwrap_or(Value::Null))
-                    .collect();
-                all.extend(gem);
-                all.extend(bucket("vm_id"));
-                vm_ids = uniq_ids(all.iter().map(Some));
-                let mut accs = bucket("final_account_id");
-                accs.extend(bucket("account_id"));
-                account_ids = uniq_ids(accs.iter().map(Some));
-            }
-        } else {
-            users = Vec::new();
-            keys = Vec::new();
-            vm_ids = Vec::new();
-            account_ids = Vec::new();
-        }
+    if let Some(ids) = owner_id
+        .as_deref()
+        .and_then(vm2_store::usage_logs_view::owner_key_scope)
+    {
+        collect(
+            &q(recent_sql.clone(), vec![ids.join(",")]).await?,
+            &mut buckets,
+        );
+        users = Vec::new();
+        keys = Vec::new();
+        vm_ids = buckets.get("vm_id").cloned().unwrap_or_default();
+        let accounts = ["final_account_id", "account_id"]
+            .into_iter()
+            .filter_map(|name| buckets.get(name))
+            .flatten()
+            .map(|id| json!(id))
+            .collect::<Vec<_>>();
+        account_ids = uniq_ids(accounts.iter().map(Some));
+    } else if let Some(oid) = &owner_id {
+        let (u, k, g, v, r) = tokio::join!(
+            q("SELECT id, username, email FROM users WHERE id = $1".into(), vec![oid.clone()]),
+            q(
+                "SELECT id, name, user_id FROM api_keys WHERE user_id = $1 AND deleted_at IS NULL ORDER BY name".into(),
+                vec![oid.clone()]
+            ),
+            q(
+                "SELECT env_id FROM gemini_environment_owners WHERE owner_user_id = $1".into(),
+                vec![oid.clone()]
+            ),
+            q("SELECT id FROM vms WHERE owner_user_id = $1".into(), vec![oid.clone()]),
+            q(recent_sql.clone(), vec![oid.clone()]),
+        );
+        collect(&r?, &mut buckets);
+        users = u?;
+        keys = k?;
+        let gem: Vec<Value> = g
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|r| {
+                r.get("env_id")
+                    .filter(|v| vm2_store::jscompat_local::truthy(v))
+            })
+            .map(|v| json!(format!("gemini:{}", to_js_string(v))))
+            .collect();
+        let vrows = v?;
+        let bucket = |k: &str| -> Vec<Value> {
+            buckets
+                .get(k)
+                .map(|v| v.iter().map(|s| json!(s)).collect())
+                .unwrap_or_default()
+        };
+        let mut all: Vec<Value> = vrows
+            .iter()
+            .map(|r| r.get("id").cloned().unwrap_or(Value::Null))
+            .collect();
+        all.extend(gem);
+        all.extend(bucket("vm_id"));
+        vm_ids = uniq_ids(all.iter().map(Some));
+        let mut accs = bucket("final_account_id");
+        accs.extend(bucket("account_id"));
+        account_ids = uniq_ids(accs.iter().map(Some));
     } else {
         let (u, k, s, v, a, r) = tokio::join!(
             q(
@@ -744,9 +717,9 @@ pub async fn session_suggestions_data(
         ];
         params.push(Box::new(prefix.clone()));
         params.push(Box::new(format!("{prefix}\u{ffff}")));
-        if let Some((s, p)) = owner_pred_pg_boxed(owner, 3) {
+        if let Some((s, id)) = owner_pred_pg(owner, 3) {
             wh.push(s);
-            params.push(p);
+            params.push(Box::new(id));
         }
         params.push(Box::new(n));
         format!(
@@ -756,9 +729,9 @@ pub async fn session_suggestions_data(
         )
     } else {
         let mut wh = vec!["outbound_session_id IS NOT NULL".to_owned()];
-        if let Some((s, p)) = owner_pred_pg_boxed(owner, 1) {
+        if let Some((s, id)) = owner_pred_pg(owner, 1) {
             wh.push(s);
-            params.push(p);
+            params.push(Box::new(id));
         }
         params.push(Box::new(n));
         format!(
@@ -799,10 +772,10 @@ async fn session_suggestions(
 
 // ------------------------------------------------------------------------------ active sessions
 
-/// `loadOwnerKeyIdsAsync(db, owner)` (errors → empty). Supports `keys:<id>,<id>` scoped owner.
+/// `loadOwnerKeyIdsAsync(db, owner)` (errors → empty).
 pub async fn owner_key_ids(d: &UsageDeps, owner: &str) -> Vec<String> {
-    if let Some(scoped) = vm2_store::usage_logs_view::owner_key_scope(owner) {
-        return scoped;
+    if let Some(ids) = vm2_store::usage_logs_view::owner_key_scope(owner) {
+        return ids;
     }
     let Ok(c) = d.store.db().heavy().await else {
         return Vec::new();
@@ -822,9 +795,16 @@ pub async fn owner_key_ids(d: &UsageDeps, owner: &str) -> Vec<String> {
     }
 }
 
-fn active_sessions_sql(owner: bool, keys: bool) -> String {
+fn active_sessions_sql(owner: bool, keys: bool, key_scope: bool) -> String {
     let cols = "id, session_id, scheduler_session_id, outbound_session_id, created_at, has_tools, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, total_cost, user_id, api_key_id, vm_id, model, status, duration_ms, final_account_id, account_id";
-    let (scoped, limit_ph) = if owner {
+    let (scoped, limit_ph) = if key_scope {
+        (
+            format!(
+                "SELECT {cols} FROM usage_logs WHERE api_key_id = ANY($2::text[]) AND created_at >= $1 AND outbound_session_id IS NOT NULL"
+            ),
+            "$3",
+        )
+    } else if owner {
         let mut branches = vec![
             format!(
                 "SELECT {cols} FROM usage_logs WHERE user_id = $2 AND created_at >= $1 AND outbound_session_id IS NOT NULL"
@@ -848,7 +828,9 @@ fn active_sessions_sql(owner: bool, keys: bool) -> String {
             "$2",
         )
     };
-    let owner_sql = if owner {
+    let owner_sql = if key_scope {
+        " AND p.api_key_id = ANY($2::text[])".to_owned()
+    } else if owner {
         format!(
             " AND (p.user_id = $2 OR p.vm_owner_user_id = $2{})",
             if keys {
@@ -993,9 +975,14 @@ pub async fn active_sessions_base(
         Some(o) => owner_key_ids(d, o).await,
         None => Vec::new(),
     };
-    let sql = active_sessions_sql(owner_id.is_some(), !keys.is_empty());
+    let key_scope = owner_id
+        .as_deref()
+        .is_some_and(|id| id.starts_with(vm2_store::usage_logs_view::KEY_SCOPE_PREFIX));
+    let sql = active_sessions_sql(owner_id.is_some(), !keys.is_empty(), key_scope);
     let mut params: Params = vec![Box::new(since)];
-    if let Some(o) = &owner_id {
+    if key_scope {
+        params.push(Box::new(keys));
+    } else if let Some(o) = &owner_id {
         params.push(Box::new(o.clone()));
         if !keys.is_empty() {
             params.push(Box::new(keys));
@@ -1122,17 +1109,17 @@ pub async fn overview_data(
     let active_start = now - 5 * 60_000;
     let minute_start = now - 60_000;
     let recent_start = today_start.min(active_start);
-    let mut rp: Params = vec![
-        Box::new(iso_from_ms(recent_start)),
-        Box::new(iso_from_ms(now + 1)),
-        Box::new(iso_from_ms(today_start)),
-        Box::new(iso_from_ms(active_start)),
-        Box::new(iso_from_ms(minute_start)),
+    let mut rp: Vec<String> = vec![
+        iso_from_ms(recent_start),
+        iso_from_ms(now + 1),
+        iso_from_ms(today_start),
+        iso_from_ms(active_start),
+        iso_from_ms(minute_start),
     ];
     let mut rw = vec!["created_at >= $1".to_owned(), "created_at < $2".to_owned()];
-    if let Some((s, p)) = owner_pred_pg_boxed(owner, rp.len() + 1) {
+    if let Some((s, id)) = owner_pred_pg(owner, rp.len() + 1) {
         rw.push(s);
-        rp.push(p);
+        rp.push(id);
     }
     let ck = conversation_key_sql();
     let ep = error_pred();
@@ -1159,20 +1146,21 @@ pub async fn overview_data(
         rw.join(" AND ")
     );
     let pool = d.store.db();
-    let run = |sql: String, params: Params| async move {
+    let run = |sql: String, params: Vec<String>| async move {
         let c = pool.heavy().await.map_err(|e| e.to_string())?;
-        c.query_one(&sql, &refs(&params))
+        let p: Vec<&(dyn ToSql + Sync)> = params.iter().map(|s| s as &(dyn ToSql + Sync)).collect();
+        c.query_one(&sql, &p)
             .await
             .map(|r| row_json(&r))
             .map_err(|e| e.to_string())
     };
     let yesterday = async {
         if y_end > y_start {
-            let mut yp: Params = vec![Box::new(iso_from_ms(y_start)), Box::new(iso_from_ms(y_end))];
+            let mut yp = vec![iso_from_ms(y_start), iso_from_ms(y_end)];
             let mut yw = vec!["created_at >= $1".to_owned(), "created_at < $2".to_owned()];
-            if let Some((s, p)) = owner_pred_pg_boxed(owner, yp.len() + 1) {
+            if let Some((s, id)) = owner_pred_pg(owner, yp.len() + 1) {
                 yw.push(s);
-                yp.push(p);
+                yp.push(id);
             }
             run(
                 format!(

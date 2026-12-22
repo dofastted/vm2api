@@ -15,6 +15,65 @@ use std::collections::HashMap;
 use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
 
+pub enum KeyScopePhase {
+    Locked,
+    Final,
+}
+
+pub type KeyScopeGuard =
+    std::sync::Arc<dyn Fn(KeyScopePhase, &ApiKeyRecord, &[String]) -> bool + Send + Sync>;
+
+impl Store {
+    /// Bind the panel's normalized edit to the exact metadata it read, excluding live counters.
+    pub fn with_key_edit_snapshot(&self, key: ApiKeyRecord, bindings: Vec<String>) -> Self {
+        let approval = self.key_scope_guard.clone();
+        self.with_key_scope_guard(std::sync::Arc::new(move |phase, row, ids| {
+            if matches!(phase, KeyScopePhase::Locked)
+                && (row.id != key.id
+                    || ids != bindings
+                    || row.default_pool_id != key.default_pool_id
+                    || row.pool_binding_mode != key.pool_binding_mode
+                    || !same_metadata(&key, row))
+            {
+                return false;
+            }
+            approval.as_ref().is_none_or(|check| check(phase, row, ids))
+        }))
+    }
+}
+
+fn same_metadata(expected: &ApiKeyRecord, locked: &ApiKeyRecord) -> bool {
+    let (Ok(expected), Ok(locked)) = (serde_json::to_value(expected), serde_json::to_value(locked))
+    else {
+        return false;
+    };
+    METADATA_UPDATE_COLUMNS
+        .iter()
+        // Both settlement paths advance this timestamp without changing key configuration.
+        .filter(|&&key| key != "updated_at")
+        .all(|&key| expected[key] == locked[key])
+}
+
+/// All binding writers lock the parent key first. Read the bindings after acquiring that lock.
+async fn check_scope(
+    tx: &tokio_postgres::Transaction<'_>,
+    guard: &KeyScopeGuard,
+    phase: KeyScopePhase,
+    key: &ApiKeyRecord,
+) -> Result<()> {
+    let ids: Vec<String> = tx.query_one(
+        "SELECT ARRAY(SELECT pool_id FROM api_key_pool_bindings WHERE api_key_id=$1 ORDER BY pool_id)",
+        &[&key.id],
+    ).await?.get(0);
+    if !guard(phase, key, &ids) {
+        return Err(StoreError::rejected(
+            "key_config_conflict",
+            "密钥范围已变化，请刷新后重试",
+        ));
+    }
+    Ok(())
+}
+
 macro_rules! api_key_record {
     ($($field:ident : $ty:ty),* $(,)?) => {
         /// One `api_keys` row (`{ ...row }` in Node).
@@ -368,17 +427,6 @@ fn to_params(r: &ApiKeyRecord) -> Vec<Param> {
     WRITE_COLUMNS.iter().map(|c| column_param(r, c)).collect()
 }
 
-/// INSERT statement + params for `rec`; image-only keys also write their strict default pool
-/// because the image policy CHECK must hold on the INSERT itself.
-fn insert_statement(rec: &ApiKeyRecord) -> (String, Vec<Param>) {
-    let mut columns = WRITE_COLUMNS.to_vec();
-    if rec.key_mode == "image_only" {
-        columns.extend(["pool_binding_mode", "default_pool_id"]);
-    }
-    let params = columns.iter().map(|col| column_param(rec, col)).collect();
-    (insert_sql(&columns), params)
-}
-
 fn insert_sql(columns: &[&str]) -> String {
     let ph: Vec<String> = (1..=columns.len()).map(|i| format!("${i}")).collect();
     format!(
@@ -388,11 +436,17 @@ fn insert_sql(columns: &[&str]) -> String {
     )
 }
 
-fn update_columns_sql(cols: &[&str]) -> String {
+fn update_columns_sql(cols: &[&str], metadata_only: bool) -> String {
     let sets: Vec<String> = cols
         .iter()
         .enumerate()
-        .map(|(i, c)| format!("{c} = ${}", i + 1))
+        .map(|(i, &c)| {
+            if metadata_only && c == "updated_at" {
+                // A concurrent settlement may have committed after the edit was prepared.
+                return format!("updated_at = GREATEST(updated_at, ${})", i + 1);
+            }
+            format!("{c} = ${}", i + 1)
+        })
         .collect();
     format!(
         "UPDATE api_keys SET {} WHERE id = ${} RETURNING *",
@@ -402,7 +456,7 @@ fn update_columns_sql(cols: &[&str]) -> String {
 }
 
 fn update_sql() -> String {
-    update_columns_sql(&WRITE_COLUMNS[1..])
+    update_columns_sql(&WRITE_COLUMNS[1..], false)
 }
 
 fn metadata_update_sql(reset_quota: bool) -> String {
@@ -411,9 +465,9 @@ fn metadata_update_sql(reset_quota: bool) -> String {
             Vec::with_capacity(METADATA_UPDATE_COLUMNS.len() + RESET_QUOTA_EXTRA_COLUMNS.len());
         cols.extend_from_slice(METADATA_UPDATE_COLUMNS);
         cols.extend_from_slice(RESET_QUOTA_EXTRA_COLUMNS);
-        update_columns_sql(&cols)
+        update_columns_sql(&cols, true)
     } else {
-        update_columns_sql(METADATA_UPDATE_COLUMNS)
+        update_columns_sql(METADATA_UPDATE_COLUMNS, true)
     }
 }
 
@@ -648,6 +702,41 @@ impl UsageDelta {
     }
 }
 
+/// Hook order: sorted pool_ref advisory locks, pool rows, key row (or INSERT), then
+/// extension locks. Returning an error from `in_tx` rolls back both writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyMutation {
+    Create,
+    Update,
+    Delete,
+}
+
+pub type KeyHookFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
+
+pub trait KeyWriteHook: Send + Sync {
+    /// The key row is locked. On create it has just been inserted so foreign keys are valid.
+    fn before_in_tx<'a>(
+        &'a self,
+        _tx: &'a tokio_postgres::Transaction<'_>,
+        _op: KeyMutation,
+        _key: &'a ApiKeyRecord,
+    ) -> KeyHookFuture<'a> {
+        Box::pin(async { Ok(()) })
+    }
+    /// Write metadata after bindings are installed, or archive it before the key is deleted.
+    fn in_tx<'a>(
+        &'a self,
+        _tx: &'a tokio_postgres::Transaction<'_>,
+        _op: KeyMutation,
+        _key: &'a ApiKeyRecord,
+    ) -> KeyHookFuture<'a> {
+        Box::pin(async { Ok(()) })
+    }
+    /// Invalidate extension views only once the database commit succeeded.
+    fn after_commit(&self, _id: &str, _op: KeyMutation) {}
+}
+
 pub struct ApiKeysRepo {
     store: Store,
 }
@@ -677,12 +766,12 @@ impl ApiKeysRepo {
         Self::rows(&rows)
     }
 
-    /// Keep image policy and bindings in one MVCC snapshot, including during a concurrent edit.
+    /// Include bindings for image lists and for single-key scope checks in one MVCC snapshot.
     pub async fn panel_keys(&self, id: Option<&str>) -> Result<Vec<(ApiKeyRecord, Vec<String>)>> {
         let c = self.store.db().hot().await?;
         c.query(
             "SELECT k.*, ARRAY(SELECT b.pool_id FROM api_key_pool_bindings b
-                    WHERE k.key_mode='image_only' AND b.api_key_id=k.id ORDER BY b.pool_id)
+                    WHERE (k.key_mode='image_only' OR $1::text IS NOT NULL) AND b.api_key_id=k.id ORDER BY b.pool_id)
                     AS image_pools FROM api_keys k WHERE k.deleted_at IS NULL
                     AND ($1::text IS NULL OR k.id=$1) ORDER BY k.created_at",
             &[&id],
@@ -694,16 +783,35 @@ impl ApiKeysRepo {
     }
 
     pub async fn disable_image_key(&self, id: &str) -> Result<Option<ApiKeyRecord>> {
-        let c = self.store.db().write().await?;
-        let row = c
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
+        if let Some(hook) = &self.store.key_hook {
+            let Some(row) = tx.query_opt(
+                "SELECT * FROM api_keys WHERE id=$1 AND key_mode='image_only' AND deleted_at IS NULL FOR UPDATE",
+                &[&id],
+            ).await? else {
+                return Ok(None);
+            };
+            hook.before_in_tx(&tx, KeyMutation::Update, &ApiKeyRecord::from_row(&row)?)
+                .await?;
+        }
+        let row = tx
             .query_opt(
                 "UPDATE api_keys SET status='disabled', updated_at=$2
             WHERE id=$1 AND key_mode='image_only' AND deleted_at IS NULL RETURNING *",
                 &[&id, &self.store.now_iso()],
             )
             .await?;
+        let record = row.as_ref().map(ApiKeyRecord::from_row).transpose()?;
+        if let (Some(hook), Some(saved)) = (&self.store.key_hook, &record) {
+            hook.in_tx(&tx, KeyMutation::Update, saved).await?;
+        }
+        tx.commit().await?;
+        if let (Some(hook), Some(_)) = (&self.store.key_hook, &record) {
+            hook.after_commit(id, KeyMutation::Update);
+        }
         self.structural_change();
-        row.as_ref().map(ApiKeyRecord::from_row).transpose()
+        Ok(record)
     }
 
     pub async fn get_by_id(&self, id: &str) -> Result<Option<ApiKeyRecord>> {
@@ -775,6 +883,22 @@ impl ApiKeysRepo {
         Self::rows(&rows)
     }
 
+    /// Pool deletion and key edits must take these locks before any pool or key row locks.
+    pub(super) async fn acquire_pool_ref_advisory_locks_in_tx(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        pools: &[String],
+    ) -> Result<()> {
+        for pool in pools.iter().collect::<std::collections::BTreeSet<_>>() {
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('vm2api:vm_pool_ref'), hashtext($1))",
+                &[pool],
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     async fn write_with_pool_check(
         &self,
         rec: &ApiKeyRecord,
@@ -792,10 +916,10 @@ impl ApiKeysRepo {
         let tx = c.transaction().await?;
         // Use the same pool -> key lock order as force_remove and single-pool edits.
         let pool_ref = advisory_pool_ref(rec);
-        if let Some(pool) = &pool_ref {
-            self.acquire_pool_ref_advisory_locks_in_tx(&tx, std::slice::from_ref(pool))
-                .await?;
-        }
+        let mut refs_to_lock = bindings.unwrap_or_default().to_vec();
+        refs_to_lock.extend(pool_ref.iter().cloned());
+        self.acquire_pool_ref_advisory_locks_in_tx(&tx, &refs_to_lock)
+            .await?;
         if let Some(ids) = bindings
             && !ids.is_empty()
         {
@@ -823,6 +947,9 @@ impl ApiKeysRepo {
                 return Ok(None);
             };
             let locked = ApiKeyRecord::from_row(&row)?;
+            if let Some(guard) = &self.store.key_scope_guard {
+                check_scope(&tx, guard, KeyScopePhase::Locked, &locked).await?;
+            }
             if locked.key_hash != expected.key_hash
                 || locked.access_mode != expected.access_mode
                 || locked.platforms != expected.platforms
@@ -860,8 +987,22 @@ impl ApiKeysRepo {
                 });
             }
         }
+        if update && let Some(hook) = &self.store.key_hook {
+            if expected.is_none()
+                && tx
+                    .query_opt("SELECT id FROM api_keys WHERE id=$1 FOR UPDATE", &[&rec.id])
+                    .await?
+                    .is_none()
+            {
+                return Ok(None);
+            }
+            hook.before_in_tx(&tx, KeyMutation::Update, rec).await?;
+        }
         let row = tx.query_opt(sql, &refs).await?;
         let mut result = row.as_ref().map(ApiKeyRecord::from_row).transpose()?;
+        if !update && let (Some(hook), Some(saved)) = (&self.store.key_hook, &result) {
+            hook.before_in_tx(&tx, KeyMutation::Create, saved).await?;
+        }
         if let Some(ids) = bindings
             && result.is_some()
         {
@@ -883,7 +1024,21 @@ impl ApiKeysRepo {
             let updated = tx.query_one("UPDATE api_keys SET default_pool_id=$2, pool_binding_mode=$3 WHERE id=$1 RETURNING *", &[&rec.id, &default, &rec.pool_binding_mode]).await?;
             result = Some(ApiKeyRecord::from_row(&updated)?);
         }
+        if let (Some(guard), Some(key)) = (&self.store.key_scope_guard, &result) {
+            check_scope(&tx, guard, KeyScopePhase::Final, key).await?;
+        }
+        let op = if update {
+            KeyMutation::Update
+        } else {
+            KeyMutation::Create
+        };
+        if let (Some(hook), Some(saved)) = (&self.store.key_hook, &result) {
+            hook.in_tx(&tx, op, saved).await?;
+        }
         tx.commit().await?;
+        if let (Some(hook), Some(saved)) = (&self.store.key_hook, &result) {
+            hook.after_commit(&saved.id, op);
+        }
         if bindings.is_some() {
             self.store
                 .cache()
@@ -892,184 +1047,6 @@ impl ApiKeysRepo {
             self.structural_change();
         }
         Ok(result)
-    }
-
-    /// Canonical Level-1 pool advisory lock acquisition (`P1-G`): acquires `vm2api:vm_pool_ref`
-    /// advisory locks in sorted deduplicated order BEFORE any `api_keys` row lock so concurrent
-    /// PATCH / CREATE / pool-delete writers can never deadlock via lock inversion.
-    pub async fn acquire_pool_ref_advisory_locks_in_tx(
-        &self,
-        tx: &tokio_postgres::Transaction<'_>,
-        pool_refs: &[String],
-    ) -> Result<()> {
-        let mut sorted: Vec<&str> = pool_refs
-            .iter()
-            .map(String::as_str)
-            .filter(|s| !s.is_empty())
-            .collect();
-        sorted.sort_unstable();
-        sorted.dedup();
-        for pool_ref in sorted {
-            tx.execute(
-                "SELECT pg_advisory_xact_lock(hashtext('vm2api:vm_pool_ref'), hashtext($1))",
-                &[&pool_ref],
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
-    /// Return the pool reference ID guarded by `vm2api:vm_pool_ref` advisory lock for `rec`, if any.
-    pub fn advisory_pool_ref_for(rec: &ApiKeyRecord) -> Option<String> {
-        advisory_pool_ref(rec)
-    }
-
-    /// Lock and read an active `api_keys` row `FOR UPDATE` inside a caller-managed PG transaction
-    /// (`P1-F`). Callers that may touch a pool reference MUST acquire Level-1 pool advisory locks
-    /// via [`Self::acquire_pool_ref_advisory_locks_in_tx`] BEFORE calling this!
-    pub async fn lock_by_id_in_tx(
-        &self,
-        tx: &tokio_postgres::Transaction<'_>,
-        id: &str,
-    ) -> Result<Option<ApiKeyRecord>> {
-        let row = tx
-            .query_opt(
-                "SELECT * FROM api_keys WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
-                &[&id],
-            )
-            .await?;
-        row.as_ref().map(ApiKeyRecord::from_row).transpose()
-    }
-
-    /// Targeted quota-only reset (`P1-G`): zeroes `quota_requests_used` and `quota_used`, restores
-    /// `status = 'active'` when `status = 'quota_exhausted'`, and updates `updated_at` WITHOUT
-    /// rewriting unrelated metadata columns or taking a `vm2api:vm_pool_ref` advisory lock.
-    pub async fn reset_quota_columns(
-        &self,
-        id: &str,
-        updated_at: &str,
-    ) -> Result<Option<ApiKeyRecord>> {
-        let mut c = self.store.db().write().await?;
-        let tx = c.transaction().await?;
-        self.lock_and_check_image_idle(&tx, id).await?;
-        let row = tx
-            .query_opt(
-                "UPDATE api_keys \
-                 SET quota_requests_used = 0, \
-                     quota_used = 0, \
-                     status = CASE WHEN status = 'quota_exhausted' THEN 'active' ELSE status END, \
-                     updated_at = $2 \
-                 WHERE id = $1 AND deleted_at IS NULL \
-                 RETURNING *",
-                &[&id, &updated_at],
-            )
-            .await?;
-        tx.commit().await?;
-        drop(c);
-        self.structural_change();
-        row.as_ref().map(ApiKeyRecord::from_row).transpose()
-    }
-
-    async fn write_in_tx(
-        &self,
-        tx: &tokio_postgres::Transaction<'_>,
-        rec: &ApiKeyRecord,
-        sql: &str,
-        params: Vec<Param>,
-        update: bool,
-        pool_already_locked: bool,
-    ) -> Result<Option<ApiKeyRecord>> {
-        if rec.key_mode == "image_only" {
-            return Err(StoreError::rejected(
-                "image_key_binding_conflict",
-                "生图密钥须通过专用编辑事务写入",
-            ));
-        }
-        let refs: Vec<&(dyn ToSql + Sync)> = params
-            .iter()
-            .map(|p| p.as_ref() as &(dyn ToSql + Sync))
-            .collect();
-        if let Some(pool_ref) = advisory_pool_ref(rec) {
-            if !pool_already_locked {
-                tx.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext('vm2api:vm_pool_ref'), hashtext($1))",
-                    &[&pool_ref],
-                )
-                .await?;
-            }
-            let ok: bool = if update {
-                tx.query_one(
-                    "SELECT (EXISTS (SELECT 1 FROM vm_pools WHERE id = $1) OR EXISTS (SELECT 1 FROM scheduler_pools WHERE id = $1) \
-                     OR EXISTS (SELECT 1 FROM api_keys WHERE id = $2 AND vm_pool_id = $1 AND deleted_at IS NULL)) AS ok",
-                    &[&pool_ref, &rec.id],
-                )
-                .await?
-                .get(0)
-            } else {
-                tx.query_one(
-                    "SELECT (EXISTS (SELECT 1 FROM vm_pools WHERE id = $1) OR EXISTS (SELECT 1 FROM scheduler_pools WHERE id = $1)) AS ok",
-                    &[&pool_ref],
-                )
-                .await?
-                .get(0)
-            };
-            if !ok {
-                return Err(StoreError::Rejected {
-                    code: "vm_pool_unknown",
-                    message: "账号池不存在".to_string(),
-                });
-            }
-        }
-        let row = tx.query_opt(sql, &refs).await?;
-        row.as_ref().map(ApiKeyRecord::from_row).transpose()
-    }
-
-    /// Insert an API key row inside a caller-managed PG transaction (caller must call
-    /// [`Self::mark_structural_change`] after `tx.commit()`).
-    pub async fn insert_in_tx(
-        &self,
-        tx: &tokio_postgres::Transaction<'_>,
-        rec: &ApiKeyRecord,
-    ) -> Result<Option<ApiKeyRecord>> {
-        let (sql, params) = insert_statement(rec);
-        self.write_in_tx(tx, rec, &sql, params, false, false).await
-    }
-
-    /// Update non-usage metadata columns inside a caller-managed PG transaction (caller must call
-    /// [`Self::mark_structural_change`] after `tx.commit()`).
-    ///
-    /// Pass `pool_already_locked = true` when the caller has already acquired the Level-1
-    /// `vm2api:vm_pool_ref` advisory lock BEFORE locking the `api_keys` row (`P1-G`).
-    pub async fn update_metadata_in_tx(
-        &self,
-        tx: &tokio_postgres::Transaction<'_>,
-        rec: &ApiKeyRecord,
-        reset_quota: bool,
-        pool_already_locked: bool,
-    ) -> Result<Option<ApiKeyRecord>> {
-        let mut params: Vec<Param> = METADATA_UPDATE_COLUMNS
-            .iter()
-            .map(|c| column_param(rec, c))
-            .collect();
-        if reset_quota {
-            params.push(Box::new(0_i64));
-            params.push(Box::new(0.0_f64));
-        }
-        params.push(Box::new(rec.id.clone()));
-        self.write_in_tx(
-            tx,
-            rec,
-            &metadata_update_sql(reset_quota),
-            params,
-            true,
-            pool_already_locked,
-        )
-        .await
-    }
-
-    /// Publish structural cache invalidation after a caller-managed transaction commits.
-    pub fn mark_structural_change(&self) {
-        self.structural_change();
     }
 
     /// Compare the editor snapshot under the same locks used for the policy and binding write.
@@ -1109,9 +1086,14 @@ impl ApiKeysRepo {
             write,
             ImageWrite::Create | ImageWrite::Panel { expected: None, .. }
         );
+        let locked =
+            super::scheduler_pools::SchedulerPoolsRepo::lock_image_pools(&tx, pools).await?;
         if !create {
             let row = tx.query_opt("SELECT * FROM api_keys WHERE id=$1 AND key_mode='image_only' AND deleted_at IS NULL FOR UPDATE", &[&rec.id]).await?.ok_or_else(invalid)?;
             let old = ApiKeyRecord::from_row(&row)?;
+            if let Some(guard) = &self.store.key_scope_guard {
+                check_scope(&tx, guard, KeyScopePhase::Locked, &old).await?;
+            }
             if let ImageWrite::Panel {
                 expected: Some(expected),
                 ..
@@ -1143,17 +1125,20 @@ impl ApiKeysRepo {
                 return Err(StoreError::rejected("image_owner_forbidden", "租户已失效"));
             }
         }
-        let locked =
-            super::scheduler_pools::SchedulerPoolsRepo::lock_image_pools(&tx, pools).await?;
         validate(rec, &locked)?;
+        if !create && let Some(hook) = &self.store.key_hook {
+            hook.before_in_tx(&tx, KeyMutation::Update, rec).await?;
+        }
         let now = self.store.now_iso();
         let row = if create {
-            let (sql, params) = insert_statement(rec);
+            let mut columns = WRITE_COLUMNS.to_vec();
+            columns.extend(["pool_binding_mode", "default_pool_id"]);
+            let params: Vec<_> = columns.iter().map(|col| column_param(rec, col)).collect();
             let refs: Vec<_> = params
                 .iter()
                 .map(|p| p.as_ref() as &(dyn ToSql + Sync))
                 .collect();
-            tx.query_one(&sql, &refs).await?
+            tx.query_one(&insert_sql(&columns), &refs).await?
         } else if matches!(write, ImageWrite::Panel { .. }) {
             tx.query_one(
                 "UPDATE api_keys SET name=$2, status=$3, max_concurrency=$4, rpm=$5,
@@ -1189,6 +1174,9 @@ impl ApiKeysRepo {
             tx.query_one("UPDATE api_keys SET default_pool_id=$1, vm_pool_id=NULL, allowed_models=$2, updated_at=$3, pool_binding_mode=$5 WHERE id=$4 RETURNING *", &[&rec.default_pool_id, &rec.allowed_models, &now, &rec.id, &rec.pool_binding_mode]).await?
         };
         let result = ApiKeyRecord::from_row(&row)?;
+        if create && let Some(hook) = &self.store.key_hook {
+            hook.before_in_tx(&tx, KeyMutation::Create, &result).await?;
+        }
         super::scheduler_pools::replace_bindings(
             &tx,
             &rec.id,
@@ -1197,7 +1185,21 @@ impl ApiKeysRepo {
             &now,
         )
         .await?;
+        if let Some(guard) = &self.store.key_scope_guard {
+            check_scope(&tx, guard, KeyScopePhase::Final, &result).await?;
+        }
+        let op = if create {
+            KeyMutation::Create
+        } else {
+            KeyMutation::Update
+        };
+        if let Some(hook) = &self.store.key_hook {
+            hook.in_tx(&tx, op, &result).await?;
+        }
         tx.commit().await?;
+        if let Some(hook) = &self.store.key_hook {
+            hook.after_commit(&result.id, op);
+        }
         self.store
             .cache()
             .on_tables_mutated(&["api_keys", "api_key_pool_bindings"]);
@@ -1340,6 +1342,9 @@ impl ApiKeysRepo {
                 "密钥已更新，请重新加载",
             ));
         }
+        if let Some(hook) = &self.store.key_hook {
+            hook.before_in_tx(&tx, KeyMutation::Update, rec).await?;
+        }
         let result = tx
             .query_one(
                 "UPDATE api_keys SET status=$2, quota_requests=$3, quota=$4, rate_limit_5h=$5,
@@ -1361,7 +1366,13 @@ impl ApiKeysRepo {
             )
             .await?;
         let record = ApiKeyRecord::from_row(&result)?;
+        if let Some(hook) = &self.store.key_hook {
+            hook.in_tx(&tx, KeyMutation::Update, &record).await?;
+        }
         tx.commit().await?;
+        if let Some(hook) = &self.store.key_hook {
+            hook.after_commit(&rec.id, KeyMutation::Update);
+        }
         self.structural_change();
         Ok(Some(record))
     }
@@ -1383,36 +1394,45 @@ impl ApiKeysRepo {
         Ok(())
     }
 
-    /// Hold the image key lock through reset or deletion, including AFO's archive transaction.
-    pub async fn lock_and_check_image_idle(
-        &self,
-        tx: &deadpool_postgres::Transaction<'_>,
-        id: &str,
-    ) -> Result<()> {
-        if tx
-            .query_opt(
-                "SELECT 1 FROM api_keys WHERE id=$1 AND key_mode='image_only' FOR UPDATE",
-                &[&id],
-            )
-            .await?
-            .is_some()
-        {
-            Self::check_image_idle(tx, id).await?;
-        }
-        Ok(())
-    }
-
     /// Hard delete.
     pub async fn remove(&self, id: &str) -> Result<bool> {
+        self.remove_with_version(id, None).await
+    }
+
+    pub async fn remove_with_version(&self, id: &str, version: Option<&str>) -> Result<bool> {
         let mut c = self.store.db().write().await?;
         let tx = c.transaction().await?;
-        self.lock_and_check_image_idle(&tx, id).await?;
+        let Some(row) = tx
+            .query_opt("SELECT * FROM api_keys WHERE id=$1 FOR UPDATE", &[&id])
+            .await?
+        else {
+            return Ok(false);
+        };
+        let record = ApiKeyRecord::from_row(&row)?;
+        if record.key_mode == "image_only" {
+            if let Some(expected) = version {
+                let ids: Vec<String> = tx.query_one("SELECT ARRAY(SELECT pool_id FROM api_key_pool_bindings WHERE api_key_id=$1 ORDER BY pool_id)", &[&id]).await?.get(0);
+                if record.image_config_version(&ids) != expected {
+                    return Err(image_conflict());
+                }
+            }
+            Self::check_image_idle(&tx, id).await?;
+        } else if version.is_some() {
+            return Err(image_conflict());
+        }
+        if let Some(hook) = &self.store.key_hook {
+            hook.before_in_tx(&tx, KeyMutation::Delete, &record).await?;
+            hook.in_tx(&tx, KeyMutation::Delete, &record).await?;
+        }
         let n = tx
             .execute("DELETE FROM api_keys WHERE id = $1", &[&id])
             .await?;
         tx.commit().await?;
         drop(c);
         if n > 0 {
+            if let Some(hook) = &self.store.key_hook {
+                hook.after_commit(id, KeyMutation::Delete);
+            }
             self.structural_change();
         }
         Ok(n > 0)
@@ -1714,7 +1734,7 @@ mod tests {
             .and_then(|s| s.split(" WHERE ").next())
             .unwrap_or("");
         body.split(',')
-            .filter_map(|assign| assign.split('=').next().map(str::trim))
+            .filter_map(|assign| assign.split_once('=').map(|(column, _)| column.trim()))
             .collect()
     }
 
