@@ -898,6 +898,50 @@ async fn find_saved_endpoint_key(cp: &CpRoutesState, key_id: &str) -> Option<Sav
 // ---------------------------------------------------------------------------
 // 9 API-endpoint route handlers
 
+pub(super) fn endpoint_supplier(
+    body: &Value,
+    owner: Option<&str>,
+) -> Result<Option<Option<Value>>, Response> {
+    vm2_hostports::stores::parse_supplier_tag_input(body, owner, "manual", CpRoutesState::now_ms())
+        .map(|(present, clear, tag)| present.then_some(if clear { None } else { tag }))
+        .map_err(|e| {
+            panel_json(
+                StatusCode::BAD_REQUEST,
+                &json!({"ok":false,"error":{"code":e.code,"message":e.message}}),
+            )
+        })
+}
+
+pub(super) fn save_endpoint_supplier(
+    tags: &vm2_hostports::stores::SupplierTagStore,
+    id: &str,
+    change: Option<Option<Value>>,
+    body: &Value,
+) -> Option<Value> {
+    match change {
+        Some(Some(tag)) => tags.set_from_body("endpoint", id, &tag, body),
+        Some(None) => tags.remove("endpoint", id),
+        None => tags.get("endpoint", id),
+    }
+}
+
+fn attach_endpoint_supplier(mut view: Value, tag: Option<Value>) -> Value {
+    if let Some(m) = view.as_object_mut() {
+        let supplier_id = tag
+            .as_ref()
+            .and_then(|t| t.get("supplier_id").cloned())
+            .unwrap_or(Value::Null);
+        let supplier_name = tag
+            .as_ref()
+            .and_then(|t| t.get("supplier_name").cloned())
+            .unwrap_or(Value::Null);
+        m.insert("supplier".into(), tag.unwrap_or(Value::Null));
+        m.insert("supplier_id".into(), supplier_id);
+        m.insert("supplier_name".into(), supplier_name);
+    }
+    view
+}
+
 /// `GET /api/panel/api-endpoints` (live PG rows + `API_ENDPOINT_PRESETS`)
 async fn list_endpoints(
     Extension(cp): Extension<Arc<CpRoutesState>>,
@@ -907,6 +951,11 @@ async fn list_endpoints(
         .find(|(k, _)| k == "owner_user_id")
         .map(|(_, v)| v.trim().to_owned())
         .filter(|s| !s.is_empty());
+    let filter_supplier =
+        url::form_urlencoded::parse(meta.search.trim_start_matches('?').as_bytes())
+            .find(|(k, _)| k == "supplier_id")
+            .map(|(_, v)| v.trim().to_owned())
+            .filter(|s| !s.is_empty());
     let all = match cp.vm2_store.api_endpoints().list_hydrated().await {
         Ok(v) => v,
         Err(e) => {
@@ -924,7 +973,22 @@ async fn list_endpoints(
                 .as_deref()
                 .is_none_or(|want| ep.owner_user_id.as_deref() == Some(want))
         })
-        .map(|ep| public_endpoint_view(ep, false))
+        .filter_map(|ep| {
+            let tag = cp.supplier_tags.get("endpoint", &ep.id);
+            if let Some(want_sup) = filter_supplier.as_deref()
+                && tag
+                    .as_ref()
+                    .and_then(|t| t.get("supplier_id"))
+                    .and_then(Value::as_str)
+                    != Some(want_sup)
+            {
+                return None;
+            }
+            Some(attach_endpoint_supplier(
+                public_endpoint_view(ep, false),
+                tag,
+            ))
+        })
         .collect();
     panel_json(
         StatusCode::OK,
@@ -1128,6 +1192,10 @@ async fn create_endpoint(
     };
 
     let repo = cp.vm2_store.api_endpoints();
+    let supplier = match endpoint_supplier(&body, rec.owner_user_id.as_deref()) {
+        Ok(change) => change,
+        Err(response) => return response,
+    };
     match repo.insert_endpoint(&rec).await {
         Ok(c) => {
             c.publish(cp.vm2_store.cache().as_ref());
@@ -1204,6 +1272,7 @@ async fn create_endpoint(
         .ok()
         .flatten()
         .unwrap_or(rec);
+    let saved_tag = save_endpoint_supplier(&cp.supplier_tags, &ep_id, supplier, &body);
     cp.notify_topology_resync(
         "api_endpoints_create",
         &["api_endpoints", "api_endpoint_keys", "api_endpoint_models"],
@@ -1211,7 +1280,7 @@ async fn create_endpoint(
     let reveal = delegated.is_none();
     panel_json(
         StatusCode::CREATED,
-        &json!({ "ok": true, "item": public_endpoint_view(&hydrated, reveal) }),
+        &json!({ "ok": true, "item": attach_endpoint_supplier(public_endpoint_view(&hydrated, reveal), saved_tag) }),
     )
 }
 
@@ -1337,6 +1406,10 @@ async fn update_endpoint(
     }
     rec.updated_at = CpRoutesState::now_iso();
 
+    let supplier = match endpoint_supplier(&body, rec.owner_user_id.as_deref()) {
+        Ok(change) => change,
+        Err(response) => return response,
+    };
     if let Err(e) = repo.update_endpoint(&rec).await {
         return panel_json(
             StatusCode::BAD_REQUEST,
@@ -1395,13 +1468,14 @@ async fn update_endpoint(
     }
 
     let saved = repo.get_hydrated(&id).await.ok().flatten().unwrap_or(rec);
+    let saved_tag = save_endpoint_supplier(&cp.supplier_tags, &id, supplier, &body);
     cp.notify_topology_resync(
         "api_endpoints_update",
         &["api_endpoints", "api_endpoint_keys", "api_endpoint_models"],
     );
     panel_json(
         StatusCode::OK,
-        &json!({ "ok": true, "item": public_endpoint_view(&saved, false) }),
+        &json!({ "ok": true, "item": attach_endpoint_supplier(public_endpoint_view(&saved, false), saved_tag) }),
     )
 }
 
@@ -1415,6 +1489,7 @@ async fn delete_endpoint(
     match repo.remove_endpoint(&id).await {
         Ok(c) if *c.value() => {
             c.publish(cp.vm2_store.cache().as_ref());
+            let _ = cp.supplier_tags.remove("endpoint", &id);
             cp.notify_topology_resync(
                 "api_endpoints_delete",
                 &["api_endpoints", "api_endpoint_keys", "api_endpoint_models"],

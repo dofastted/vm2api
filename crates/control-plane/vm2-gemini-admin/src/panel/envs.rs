@@ -759,7 +759,7 @@ impl GeminiPanel {
         .map_err(|_| PanelError::host("gemini_host_timeout", 504))?
         .map_err(|_| PanelError::host("gemini_host_unavailable", 503))?;
         let panel = self.clone();
-        tokio::task::spawn_blocking(move || {
+        vm2_panel::swr::spawn_blocking_load(move || {
             let _permit = permit;
             work(&panel)
         })
@@ -934,7 +934,7 @@ impl GeminiPanel {
     fn register_load(self: &Arc<Self>, st: &mut InvState, forced: bool) -> SharedLoad {
         let (epoch, seq) = st.next_ticket();
         let me = self.clone();
-        let task = tokio::spawn(async move {
+        let task = vm2_panel::swr::spawn_load(async move {
             let _guard = InflightGuard {
                 panel: me.clone(),
                 seq,
@@ -1364,6 +1364,25 @@ mod tests {
             .expect("inventory");
         assert_eq!(ans.status, 200, "{:?}", ans.body);
         ans
+    }
+
+    #[tokio::test]
+    async fn inventory_observer_sees_the_new_generation_after_invalidation() {
+        let f = fixture();
+        get(&f.panel).await;
+        let epoch = f.panel.inv.lock().epoch;
+        let panel = Arc::downgrade(&f.panel);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        f.panel.on_inventory_invalidated(Arc::new(move || {
+            let panel = panel.upgrade().unwrap();
+            let state = panel.inv.try_lock().unwrap();
+            assert_eq!(state.epoch, epoch + 1);
+            assert!(state.cache.is_none());
+            counter.fetch_add(1, Ordering::Relaxed);
+        }));
+        f.panel.invalidate_inventory_cache(Some("env-1"));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

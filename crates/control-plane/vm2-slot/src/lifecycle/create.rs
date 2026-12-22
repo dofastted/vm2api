@@ -2312,6 +2312,14 @@ pub(crate) mod codex_lifecycle_tests {
         let s = |o: &JsObject, k: &str| o.get(k).and_then(JsValue::as_str).map(str::to_owned);
         let no_routing = JsValue::Object(JsObject::new());
 
+        let zone = JsObject::new().with("zone", "eu");
+        let built = build(zone.clone(), no_routing.clone()).await.unwrap();
+        assert_eq!(s(&built.record, "region").as_deref(), Some("eu"));
+        let built = build(zone.with("region", "us"), no_routing.clone())
+            .await
+            .unwrap();
+        assert_eq!(s(&built.record, "region").as_deref(), Some("us"));
+
         // Default (`routing.vm.default_computer_os` unset) is macOS.
         let built = build(JsObject::new(), no_routing.clone()).await.unwrap();
         assert_eq!(s(&built.record, "computer_os").as_deref(), Some("macos"));
