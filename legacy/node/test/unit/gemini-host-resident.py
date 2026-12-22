@@ -72,6 +72,7 @@ def make_fake_session(proxy_digest=PROXY_DIGEST, concurrency=1, alive=True):
         return {"ready": True, "ok": True, "needs_recovery": False}
 
     sess.health.side_effect = _health
+    sess.probe_health.side_effect = lambda timeout: None if sess._fail_next_health else {"ready": True}
     return sess
 
 
@@ -107,6 +108,8 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
 
     with (
         patch.object(impl, "check_root_owned"),
+        # Exercise resident lifecycle independently of the asynchronous account CLI.
+        patch.object(FixtureHost, "_schedule_provision_locked", return_value=False),
         patch.object(
             impl, "read_root_file", side_effect=lambda path, limit: path.read_bytes()
         ),
