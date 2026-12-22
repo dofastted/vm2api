@@ -374,6 +374,12 @@ impl Engine {
                     mode: config.mode,
                     answers: req.answers,
                     split,
+                    // The slot's redaction boundary: `prepare` checks each candidate block's
+                    // pre-mask original; a hit stops the turn (`on_failure` then decides
+                    // between forwarding the original and rejecting the request).
+                    redaction: (!config.mode.is_local())
+                        .then_some(req.outbound_filter)
+                        .flatten(),
                 },
             )? {
                 Current::Skip(skip) => {
@@ -386,15 +392,6 @@ impl Engine {
             // `getKey(c)` raises `translation_key_locked` for a stored key that cannot be opened.
             if adaptive && settings.get_key()?.is_none() {
                 return Err(TranslationError::new("translation_key_missing"));
-            }
-            // The deployment's redactor would mask something in what is about to leave: the
-            // text stays. A quality fault, not a closed one — `on_failure` decides whether the
-            // request continues in its original language or is rejected.
-            if !config.mode.is_local()
-                && let Some(filter) = req.outbound_filter.as_ref()
-                && filter(&string::lossy(&prepared.text))
-            {
-                return Err(TranslationError::new("translation_redaction_blocked"));
             }
             let deadline = match (adaptive && config.prompt_window_ms > 0, req.received_at_ms) {
                 (true, Some(received)) => Some(
@@ -599,7 +596,11 @@ impl Engine {
     }
 
     /// `preview(patch)`: translate one text with the settings of `patch` applied, storing nothing.
-    pub async fn preview(&self, patch: &Value) -> Result<Preview, TranslationError> {
+    pub async fn preview(
+        &self,
+        patch: &Value,
+        redaction: OutboundFilter<'_>,
+    ) -> Result<Preview, TranslationError> {
         let settings = self.settings();
         let previous = StoredConfig {
             public: settings.config.clone(),
@@ -628,6 +629,10 @@ impl Engine {
                 mode,
                 answers: false,
                 split: false,
+                // A panel test text is the admin's own, but it leaves for the same provider
+                // a real request would: the deployment's redaction boundary applies here too
+                // (review 2.5). A hit fails the preview with `translation_redaction_blocked`.
+                redaction: Some(redaction),
             },
         )? {
             Current::Skip(_) => {
@@ -998,6 +1003,47 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn the_redaction_boundary_sees_each_blocks_original_not_the_masked_join() {
+        // Review 2.1: a protected span can swallow part of an email or key during masking; the
+        // boundary therefore checks the pre-mask original of each candidate block, never the
+        // assembled `prepared.text`. Here the filter models the deployed redactor noticing the
+        // email — the masked join would not.
+        let saw = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = std::sync::Arc::clone(&saw);
+        let filter = move |text: &str| {
+            seen.lock().unwrap().push(text.to_owned());
+            text.contains("zhangsan@")
+        };
+        let mock = Mock::new(|_, _| Step::Ok("Continue"));
+        let engine = Arc::new(Engine::new(mock.clone(), Validator::default()));
+        engine.configure(
+            TranslationConfig {
+                on_failure: OnFailure::Reject,
+                ..enabled()
+            },
+            Some(Secret::Environment("mock".to_owned())),
+        );
+        let mut items = [FlatItem::user_text(0, "继续 zhangsan@公司域名 改一下")];
+        let failure = engine
+            .translate(
+                &mut items,
+                Request {
+                    outbound_filter: Some(&filter),
+                    ..Request::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(failure.error.code, "translation_redaction_blocked");
+        assert_eq!(mock.calls().len(), 0);
+        // The boundary judged the block's original text, before any masking.
+        assert_eq!(
+            *saw.lock().unwrap(),
+            vec!["继续 zhangsan@公司域名 改一下".to_owned()]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn the_gateway_deadline_ends_a_stalled_attempt_in_the_fixed_mode() {
         // Not in #4058, whose caller owned the clock: here the request brings its deadline, and
         // the fixed mode has to honour it as the adaptive one does.
@@ -1137,7 +1183,7 @@ mod tests {
 
         let preview = s
             .engine
-            .preview(&json!({"text": "运行时错误"}))
+            .preview(&json!({"text": "运行时错误"}), &|_: &str| false)
             .await
             .unwrap();
         assert_eq!(
@@ -1156,7 +1202,7 @@ mod tests {
         );
         assert_eq!(
             s.engine
-                .preview(&json!({"text": "工作階段與協定"}))
+                .preview(&json!({"text": "工作階段與協定"}), &|_: &str| false)
                 .await
                 .unwrap()
                 .text,
@@ -1281,7 +1327,10 @@ mod tests {
         // "connect" checks the key against DeepSeek without changing any setting.
         assert_eq!(
             s.engine
-                .preview(&json!({"action": "connect", "api_key": "fixture-secret"}))
+                .preview(
+                    &json!({"action": "connect", "api_key": "fixture-secret"}),
+                    &|_: &str| false
+                )
                 .await
                 .unwrap(),
             Preview {
@@ -1293,7 +1342,10 @@ mod tests {
         assert!(!s.engine.settings().config.enabled);
         assert_eq!(
             s.engine
-                .preview(&json!({"action": "preview", "text": "Continue"}))
+                .preview(
+                    &json!({"action": "preview", "text": "Continue"}),
+                    &|_: &str| false
+                )
                 .await
                 .unwrap(),
             Preview {
@@ -1303,7 +1355,7 @@ mod tests {
         );
         assert_eq!(
             s.engine
-                .preview(&json!({"action": "preview", "text": " "}))
+                .preview(&json!({"action": "preview", "text": " "}), &|_: &str| false)
                 .await
                 .unwrap_err()
                 .code,
@@ -1311,7 +1363,10 @@ mod tests {
         );
         assert_eq!(
             s.engine
-                .preview(&json!({"action": "preview", "text": "继续", "model": "gpt-4"}))
+                .preview(
+                    &json!({"action": "preview", "text": "继续", "model": "gpt-4"}),
+                    &|_: &str| false
+                )
                 .await
                 .unwrap_err()
                 .code,

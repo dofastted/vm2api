@@ -689,6 +689,9 @@ fn unknown_plugin(id: &str) -> PluginApiError {
 pub struct GatewayPlugins {
     pub openai_degraded: Arc<OpenAiDegradedMonitor>,
     pub claude_translation: Arc<TranslationPlugin>,
+    /// The deployment's routing document, as of now. A panel preview is bound by the same
+    /// redaction rules a real request meets: the boundary is rebuilt per preview from this.
+    routing: Arc<dyn Fn() -> serde_json::Value + Send + Sync>,
 }
 
 impl GatewayPlugins {
@@ -696,6 +699,7 @@ impl GatewayPlugins {
         world: Arc<GatewayOpenAiDegradedWorld>,
         translation_world: Arc<GatewayTranslationWorld>,
         translation: Arc<Engine>,
+        routing: Arc<dyn Fn() -> serde_json::Value + Send + Sync>,
     ) -> Self {
         let now: Arc<dyn Fn() -> i64 + Send + Sync> =
             Arc::new(|| vm2_jscompat::time::now_millis() as i64);
@@ -706,6 +710,18 @@ impl GatewayPlugins {
                 translation_world,
                 std::env::var("DEEPSEEK_API_KEY").ok(),
             )),
+            routing,
+        }
+    }
+
+    /// The redaction boundary of the deployment's current routing: `true` means the text may
+    /// not leave. Fail-closed on a routing document that cannot be read (an empty value falls
+    /// back to `build_redactor_from_routing`'s "redaction off" default, which stays `false`).
+    fn translation_redaction(&self) -> impl Fn(&str) -> bool + '_ {
+        move |text: &str| {
+            let routing = (self.routing)();
+            let (_, redactor) = gateway_upstream::build_redactor_from_routing(&routing);
+            redactor.would_redact(text)
         }
     }
 
@@ -763,10 +779,12 @@ impl PluginRuntime for GatewayPlugins {
 
     async fn run_plugin(&self, id: &str, body: &Value) -> Result<Value, PluginApiError> {
         if id == TRANSLATION_PLUGIN_ID {
-            // "Run" is a preview with the settings of the request; nothing is stored.
+            // "Run" is a preview with the settings of the request; nothing is stored. The
+            // preview meets the same redaction boundary a real request does.
+            let redaction = self.translation_redaction();
             return self
                 .claude_translation
-                .preview(body)
+                .preview(body, &redaction)
                 .await
                 .map_err(map_translation);
         }
@@ -1264,7 +1282,7 @@ mod translation_store_tests {
         assert!(restarted.engine().enabled());
         assert_eq!(
             restarted
-                .preview(&json!({"action": "connect"}))
+                .preview(&json!({"action": "connect"}), &|_: &str| false)
                 .await
                 .unwrap()["text"],
             "Continue"
@@ -1282,7 +1300,10 @@ mod translation_store_tests {
             again.summary().await.unwrap()["config"]["timeout_ms"],
             json!(5000)
         );
-        again.preview(&json!({"action": "connect"})).await.unwrap();
+        again
+            .preview(&json!({"action": "connect"}), &|_: &str| false)
+            .await
+            .unwrap();
         assert_eq!(transport.keys(), ["sk-store-fixture-key"]);
 
         // The database secret is gone after a restart: the key stays closed, an environment key
@@ -1300,7 +1321,7 @@ mod translation_store_tests {
         );
         assert_eq!(
             locked
-                .preview(&json!({"action": "connect"}))
+                .preview(&json!({"action": "connect"}), &|_: &str| false)
                 .await
                 .unwrap_err()
                 .code,

@@ -189,12 +189,17 @@ pub struct Restored {
     pub answers: Vec<Answer>,
 }
 
-pub struct Options {
+pub struct Options<'a> {
     pub mode: Mode,
     /// Inspect tool results for typed `AskUserQuestion` answers.
     pub answers: bool,
     /// The caller splits long text itself; lift the single-request size limit.
     pub split: bool,
+    /// The slot's redaction boundary: rejects text the deployment's redactor would mask. The
+    /// check runs per candidate block, on the pre-mask originals — masking first could hide
+    /// the very shapes the redactor looks for (a protected span swallowing half an email or
+    /// key). Any hit stops the whole turn.
+    pub redaction: Option<&'a (dyn Fn(&str) -> bool + Send + Sync)>,
 }
 
 /// An answer before translation.
@@ -421,6 +426,14 @@ pub fn prepare(items: &[FlatItem], opts: &Options) -> Result<Current, Translatio
         .collect();
     if candidates.iter().map(|c| c.len()).sum::<usize>() > MAX_INPUT {
         return Err(TranslationError::new("translation_input_too_large"));
+    }
+    // The redaction boundary sees each block's pre-mask original: any hit stops the whole
+    // turn. Checking the masked, joined text instead would let a protected span that
+    // swallowed part of an email or key hide the remainder from the redactor's rules.
+    if let Some(rejects) = opts.redaction
+        && candidates.iter().any(|text| rejects(&string::lossy(text)))
+    {
+        return Err(TranslationError::new("translation_redaction_blocked"));
     }
     let id = fresh_id();
     let marker = Regex::new(
@@ -741,6 +754,7 @@ mod tests {
             mode,
             answers: true,
             split: false,
+            redaction: None,
         };
         match prepare(&items, &opts)? {
             Current::Skip(skip) => Ok(Outcome::Skipped(skip)),
@@ -874,11 +888,13 @@ mod tests {
         }
         // A parsed `<system-reminder id="...">` block (the wire parser marks it
         // `is_system_context = true`) is an envelope, not user input: never translated,
-        // never sent. Review point 2.
-        let mut reminder = FlatItem::user_text(
-            2,
-            "<system-reminder id=\"abcd0123ef567890\">不要外发</system-reminder>",
+        // never sent. Real CC shape — the closing tag pairs the same hex id.
+        let reminder_text = concat!(
+            r#"<system-reminder id="abcd0123ef567890">"#,
+            "\n不要外发\n",
+            r#"</system-reminder id="abcd0123ef567890">"#
         );
+        let mut reminder = FlatItem::user_text(2, reminder_text);
         reminder.is_system_context = true;
         let found = run(
             &conversation(vec![reminder.clone(), FlatItem::user_text(2, "优化")]),
@@ -897,6 +913,43 @@ mod tests {
             "the reminder text leaked into {sent:?}"
         );
         assert_eq!(sent, "优化");
+    }
+
+    #[test]
+    fn an_id_reminder_wedged_into_the_middle_of_user_text_stays_home() {
+        // The wire parser only splits *leading* reminders; one can sit in the middle or tail
+        // of the user's own text. `protect::mask` keeps the whole envelope (both tags carry
+        // the pairing id), so its inner text never reaches the provider (review 2.3).
+        let prompt = concat!(
+            "请继续优化\n",
+            r#"<system-reminder id="abcd0123ef567890">"#,
+            "\n内部上下文\n",
+            r#"</system-reminder id="abcd0123ef567890">"#,
+            "\n马上开始"
+        );
+        let Outcome::Translated { items, sent, .. } = run(
+            &conversation(vec![FlatItem::user_text(2, prompt)]),
+            Mode::ZhEn,
+            |text| {
+                text.replace("请继续优化", "Please continue to optimize")
+                    .replace("马上开始", "Start now")
+            },
+        )
+        .unwrap() else {
+            panic!("the prose around the envelope must be translated");
+        };
+        for hidden in ["内部上下文", "system-reminder"] {
+            assert!(!sent.contains(hidden), "{hidden} leaked into {sent:?}");
+        }
+        assert!(sent.contains("请继续优化"));
+        let FlatBlock::Text { text, .. } = &items[2].block else {
+            panic!("a text block");
+        };
+        // The envelope survives untouched around the translated prose.
+        assert!(text.contains(r#"<system-reminder id="abcd0123ef567890">"#));
+        assert!(text.contains("内部上下文"));
+        assert!(text.contains("Please continue to optimize"));
+        assert!(text.contains("Start now"));
     }
 
     #[test]
@@ -997,6 +1050,7 @@ mod tests {
             mode: Mode::ZhEn,
             answers: false,
             split: false,
+            redaction: None,
         };
         let (Current::Prompt(first), Current::Prompt(second)) = (
             prepare(&items, &opts).unwrap(),

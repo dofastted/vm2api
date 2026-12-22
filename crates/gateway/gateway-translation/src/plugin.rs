@@ -306,8 +306,14 @@ impl Plugin {
     }
 
     /// `POST /api/panel/plugins/claude-translation/run`: `preview(patch)`, changing nothing.
-    pub async fn preview(&self, body: &Value) -> Result<Value, PluginError> {
-        let preview = self.engine.preview(body).await?;
+    /// `redaction` is the deployment's redaction boundary: text it rejects is not sent to the
+    /// provider, mirroring what happens to a real request (review 2.5).
+    pub async fn preview(
+        &self,
+        body: &Value,
+        redaction: crate::engine::OutboundFilter<'_>,
+    ) -> Result<Value, PluginError> {
+        let preview = self.engine.preview(body, redaction).await?;
         Ok(json!({
             "plugin_id": PLUGIN_ID,
             "text": preview.text,
@@ -440,7 +446,7 @@ mod tests {
         );
         assert_eq!(
             reloaded
-                .preview(&json!({"action": "connect"}))
+                .preview(&json!({"action": "connect"}), &|_: &str| false)
                 .await
                 .unwrap()["text"],
             "Continue"
@@ -448,7 +454,10 @@ mod tests {
         assert_eq!(
             reloaded
                 .engine()
-                .preview(&json!({"text": "继续", "action": "preview"}))
+                .preview(
+                    &json!({"text": "继续", "action": "preview"}),
+                    &|_: &str| false
+                )
                 .await
                 .unwrap()
                 .text,
@@ -530,7 +539,7 @@ mod tests {
         // A test from the panel names the same fault: the key is there, it cannot be opened.
         assert_eq!(
             plugin
-                .preview(&json!({"action": "connect"}))
+                .preview(&json!({"action": "connect"}), &|_: &str| false)
                 .await
                 .unwrap_err()
                 .code,

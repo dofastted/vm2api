@@ -52,9 +52,10 @@ fn whole_quoted() -> &'static Regex {
 }
 
 /// Claude Code serialises internal context as envelopes; they are never translated, multi-line
-/// bodies included.
+/// bodies included. `<system-reminder>` also carries CC `2.1.337+` pairing ids on both tags —
+/// a reminder wedged into the middle or tail of user text is kept whole the same way.
 static ENVELOPE: Re = Re::new(
-    r"<(system-reminder|task-notification|ide_selection|ide_opened_file|local-command-stdout|local-command-stderr|command-name|command-message|command-args|user-prompt-submit-hook)>[\s\S]*?<\/\1>",
+    r#"(?:(?:<system-reminder(?:\s+id="[0-9a-f]{16,32}")?>)[\s\S]*?(?:<\/system-reminder(?:\s+id="[0-9a-f]{16,32}")?>)|<(task-notification|ide_selection|ide_opened_file|local-command-stdout|local-command-stderr|command-name|command-message|command-args|user-prompt-submit-hook)>[\s\S]*?<\/\1>)"#,
     "gi",
 );
 /// A slash command (`/review …`) or a bang command (`!echo …`) stays as typed.
@@ -297,6 +298,30 @@ mod tests {
         assert_eq!(
             keeper.expand(&masked_text),
             "<system-reminder>不要外发</system-reminder>继续"
+        );
+    }
+
+    #[test]
+    fn an_id_pairing_reminder_wedged_into_text_is_kept_whole() {
+        // CC `2.1.337+` pairs the tags with the same hex id; the wire parser only splits
+        // leading reminders, so one can sit in the middle or tail of user text (review 2.3).
+        let whole = concat!(
+            "请继续优化\n",
+            r#"<system-reminder id="abcd0123ef567890">"#,
+            "\n内部上下文\n",
+            r#"</system-reminder id="abcd0123ef567890">"#,
+            "\n马上开始"
+        );
+        let (masked_text, keeper) = masked(whole);
+        // The edge spaces around the kept span fold away; the envelope itself never moves.
+        assert_eq!(lossy(&without_markers(&masked_text)), "请继续优化马上开始");
+        assert_eq!(keeper.expand(&masked_text), whole);
+        // A closing tag alone is not an envelope: it does not swallow the rest of the text.
+        let (masked_text, _) = masked("只有开头</system-reminder id=\"abcd0123ef567890\">然后继续");
+        let left = lossy(&without_markers(&masked_text));
+        assert!(
+            left.contains("只有开头") && left.contains("然后继续"),
+            "{left:?}"
         );
     }
 

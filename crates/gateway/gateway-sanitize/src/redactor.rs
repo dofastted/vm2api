@@ -444,8 +444,23 @@ impl NativeRedactor {
     /// consumer (e.g. the `claude-translation` plugin) must respect before sending text off-box:
     /// a `true` answer means the text may not leave. Applies the same rules, allowlist and
     /// existing-placeholder handling as [`NativeRedactor::sanitize`], but records nothing.
+    /// Fail-closed like `sanitize`: uninitialized, misconfigured, or oversized inputs are all
+    /// `true` — the text stays on the box.
     pub fn would_redact(&self, text: &str) -> bool {
         if text.is_empty() {
+            return false;
+        }
+        if !self.initialized || self.init_error.is_some() {
+            return true;
+        }
+        if text.len() > self.config.max_slice_bytes {
+            return true;
+        }
+        let has_any_detector = self.config.secrets
+            || self.config.personal
+            || !self.config.literal_rules.is_empty()
+            || !self.compiled_custom.is_empty();
+        if !has_any_detector {
             return false;
         }
         let mut id_map = AttemptIdMap::default();
@@ -2261,6 +2276,37 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn would_redact_fails_closed_like_sanitize() {
+        // Review 2.2: uninitialized, misconfigured, or oversized — all `true`, the text stays.
+        let unconfigured = NativeRedactor::unconfigured();
+        assert!(unconfigured.would_redact("普通中文"));
+        let broken = NativeRedactor::new(RedactorConfig {
+            custom_rules: vec![CustomRedactionRule {
+                label: "BAD".to_owned(),
+                mode: CustomRedactionMode::Regex,
+                pattern: "[unclosed(".to_owned(),
+                case_insensitive: false,
+            }],
+            ..RedactorConfig::default()
+        });
+        assert!(broken.would_redact("普通中文"));
+        let small = NativeRedactor::new(RedactorConfig {
+            max_slice_bytes: 8,
+            ..RedactorConfig::default()
+        });
+        assert!(small.would_redact("超过八个字节的普通中文文本"));
+        // 8 bytes: exactly at the limit, and nothing to mask in it.
+        assert!(!small.would_redact("12345678"));
+        // A configured redactor with no detectors at all masks nothing.
+        let empty = NativeRedactor::new(RedactorConfig {
+            secrets: false,
+            personal: false,
+            ..RedactorConfig::default()
+        });
+        assert!(!empty.would_redact("普通中文"));
     }
 
     #[test]
