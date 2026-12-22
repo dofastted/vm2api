@@ -234,6 +234,33 @@ impl SlotLifecycle {
         })
     }
 
+    /// Run an arbitrary async closure exclusively on `vm_id`'s shared slot executor (`P1-C` / `P1-H`),
+    /// serializing retirement, post-trash pending cleanup, and B4 remote teardown with create/restore.
+    pub async fn run_exclusive_op<F, Fut, T>(
+        &self,
+        vm_id: &str,
+        f: F,
+    ) -> Result<T, crate::executor::ExecError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        let _guard = self.exec.acquire_exclusive(vm_id).await?;
+        Ok(f().await)
+    }
+
+    /// Restore a trashed slot entry through this owning `SlotLifecycle`'s shared `SlotExecutor`
+    /// (`P2-1`), guaranteeing exclusive serialization and post-lock identity re-validation.
+    pub async fn restore_from_trash(
+        &self,
+        entry: &str,
+    ) -> Result<crate::trash::TrashEntry, crate::trash::TrashError> {
+        self.deps
+            .trash
+            .restore_with_executor(entry, &self.exec)
+            .await
+    }
+
     /// The command body (already on the slot's queue).
     pub async fn run(&self, vm_id: &str, cmd: SlotCmd) -> CmdResult {
         if let Some(vm) = self.read(vm_id) {
@@ -457,6 +484,9 @@ fn iso_or_null(v: Option<&JsValue>) -> Option<String> {
 /// `Date.parse` for `YYYY-MM-DDTHH:MM:SS(.fff)Z` / `±HH:MM` and `YYYY-MM-DD`
 /// (the shapes vm2 writes; DIFFERENCES.md S6-5).
 pub fn parse_iso_ms(s: &str) -> Option<i64> {
+    if !s.is_ascii() {
+        return None;
+    }
     let b = s.as_bytes();
     let num = |r: std::ops::Range<usize>| -> Option<i64> {
         let t = s.get(r)?;
@@ -468,14 +498,15 @@ pub fn parse_iso_ms(s: &str) -> Option<i64> {
     }
     let mo = num(5..7)?;
     let d = num(8..10)?;
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) {
+    let max_day = days_in_month(y, mo)?;
+    if !(1..=max_day).contains(&d) {
         return None;
     }
     let days = days_from_civil(y, mo as u32, d as u32);
     if b.len() == 10 {
         return Some(days * 86_400_000);
     }
-    if b.get(10) != Some(&b'T') || b.get(13) != Some(&b':') {
+    if !matches!(b.get(10), Some(b'T' | b't')) || b.get(13) != Some(&b':') {
         return None;
     }
     let h = num(11..13)?;
@@ -485,6 +516,9 @@ pub fn parse_iso_ms(s: &str) -> Option<i64> {
     } else {
         (0, 16)
     };
+    if h > 23 || mi > 59 || sec > 59 {
+        return None;
+    }
     let mut ms = 0i64;
     if b.get(i) == Some(&b'.') {
         let start = i + 1;
@@ -501,19 +535,29 @@ pub fn parse_iso_ms(s: &str) -> Option<i64> {
         i = end;
     }
     let offset_min = match b.get(i) {
-        Some(b'Z') if i + 1 == b.len() => 0,
+        Some(b'Z' | b'z') if i + 1 == b.len() => 0,
         Some(c @ (b'+' | b'-')) if b.len() == i + 6 && b[i + 3] == b':' => {
             let oh = num(i + 1..i + 3)?;
             let om = num(i + 4..i + 6)?;
+            if oh > 23 || om > 59 {
+                return None;
+            }
             let sign = if *c == b'+' { 1 } else { -1 };
             sign * (oh * 60 + om)
         }
         _ => return None,
     };
-    if h > 24 || mi > 59 || sec > 59 {
-        return None;
-    }
     Some(days * 86_400_000 + ((h * 60 + mi - offset_min) * 60 + sec) * 1000 + ms)
+}
+
+fn days_in_month(y: i64, mo: i64) -> Option<i64> {
+    let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+    match mo {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 => Some(if leap { 29 } else { 28 }),
+        _ => None,
+    }
 }
 
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {

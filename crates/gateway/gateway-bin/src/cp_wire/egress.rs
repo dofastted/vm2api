@@ -128,6 +128,86 @@ impl EgressHost {
     }
 }
 
+fn helper_container(
+    env: &EnvMap,
+    socket_exists: bool,
+) -> Option<vm2_hostports::egress::HelperContainer> {
+    let name = env.or("VM2API_CONTAINER_NAME", "").trim();
+    let enabled = match env
+        .or("KIN_EGRESS_RUNTIME", "")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "container" => true,
+        "process" => false,
+        _ => !name.is_empty() && socket_exists,
+    };
+    enabled.then(|| {
+        let primary = env.or("VM2API_HOST_ROOT", "").trim();
+        vm2_hostports::egress::HelperContainer {
+            name: if name.is_empty() { "vm2api" } else { name }.to_owned(),
+            platform: vm2_slot::egress::helper::native_docker_platform(std::env::consts::ARCH),
+            host_root: if primary.is_empty() {
+                env.or("KIN_HOST_ROOT", "").trim()
+            } else {
+                primary
+            }
+            .to_owned(),
+        }
+    })
+}
+
+#[test]
+fn compose_uses_sibling_helpers_unless_explicitly_overridden() {
+    let named = ("VM2API_CONTAINER_NAME", "vm2api-green");
+    let env = EnvMap::from_pairs([named]);
+    assert_eq!(helper_container(&env, true).unwrap().name, named.1);
+    assert!(helper_container(&env, false).is_none());
+    let process = EnvMap::from_pairs([named, ("KIN_EGRESS_RUNTIME", "process")]);
+    assert!(helper_container(&process, true).is_none());
+    let forced = EnvMap::from_pairs([("KIN_EGRESS_RUNTIME", "container")]);
+    assert_eq!(helper_container(&forced, false).unwrap().name, "vm2api");
+}
+
+#[tokio::test]
+async fn bridge_recovery_recognizes_compose_helpers_without_gateway_pid_files() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use vm2_hostports::egress::{HelperStatus, VmEgress};
+
+    let tmp = std::env::temp_dir().join(format!("egress-adopt-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let sock = tmp.join("docker.sock");
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let server = tokio::spawn(async move {
+        for i in 0..41 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 2048];
+            let n = stream.read(&mut request).await.unwrap();
+            let line = String::from_utf8_lossy(&request[..n]);
+            assert!(
+                line.starts_with("GET ")
+                    && line.contains(&format!("/containers/kin-cp-egress-px-{i}/json ")),
+                "{line}"
+            );
+            let body = r#"{"State":{"Running":true,"Restarting":false,"Pid":99}}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    let env = EnvMap::from_pairs([("VM2API_CONTAINER_NAME", "vm2api-green")]);
+    let exec = host_executor(&env, &tmp, Arc::new(Engine::unix(&sock, "")));
+    for i in 0..41 {
+        assert!(exec.helper_alive(&format!("px-{i}")).await);
+    }
+    server.await.unwrap();
+    assert_eq!(exec.helper_status("px-0").await, HelperStatus::Pending);
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
 /// The production exit executor of this host (`resolveEgressBin`, `KIN_EGRESS_CMD_PREFIX`,
 /// `KIN_PROXY_INTERNAL_PROBE`).
 pub fn host_executor(
@@ -143,6 +223,7 @@ pub fn host_executor(
         .map(str::to_owned)
         .collect();
     Arc::new(vm2_hostports::egress::EgressExec {
+        container: helper_container(env, engine.connector().path.exists()),
         docker: vm2_hostports::egress::EngineEgressDocker(engine),
         host: vm2_hostports::egress::SystemHostNet {
             prefix: prefix.clone(),

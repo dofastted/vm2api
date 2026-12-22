@@ -764,6 +764,22 @@ impl ApiKeysRepo {
         Self::rows(&rows)
     }
 
+    /// Pool deletion and key edits must take these locks before any pool or key row locks.
+    pub(super) async fn acquire_pool_ref_advisory_locks_in_tx(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        pools: &[String],
+    ) -> Result<()> {
+        for pool in pools.iter().collect::<std::collections::BTreeSet<_>>() {
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('vm2api:vm_pool_ref'), hashtext($1))",
+                &[pool],
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     async fn write_with_pool_check(
         &self,
         rec: &ApiKeyRecord,
@@ -780,6 +796,11 @@ impl ApiKeysRepo {
         let mut c = self.store.db().write().await?;
         let tx = c.transaction().await?;
         // Use the same pool -> key lock order as force_remove and single-pool edits.
+        let pool_ref = advisory_pool_ref(rec);
+        if let Some(pool) = &pool_ref {
+            self.acquire_pool_ref_advisory_locks_in_tx(&tx, std::slice::from_ref(pool))
+                .await?;
+        }
         if let Some(ids) = bindings
             && !ids.is_empty()
         {
@@ -820,12 +841,7 @@ impl ApiKeysRepo {
                 ));
             }
         }
-        if let Some(pool_ref) = advisory_pool_ref(rec) {
-            tx.execute(
-                "SELECT pg_advisory_xact_lock(hashtext('vm2api:vm_pool_ref'), hashtext($1))",
-                &[&pool_ref],
-            )
-            .await?;
+        if let Some(pool_ref) = pool_ref {
             let ok: bool = if update {
                 tx.query_one(
                         "SELECT (EXISTS (SELECT 1 FROM vm_pools WHERE id = $1) OR EXISTS (SELECT 1 FROM scheduler_pools WHERE id = $1) \
