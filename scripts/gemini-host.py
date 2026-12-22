@@ -6172,6 +6172,17 @@ def record_worker_health(worker, status):
     return False
 
 
+def worker_has_direct_requests(status):
+    if not isinstance(status, dict):
+        return False
+    if pool_slot_count(status, "active") or pool_slot_count(status, "queued"):
+        return True
+    pool = status.get("pool")
+    return isinstance(pool, dict) and bool(
+        pool_slot_count(pool, "active_slots") or pool_slot_count(pool, "queued")
+    )
+
+
 class NativeSession(NativeAgy):
     """Resident, reusable CRAGGemini native-worker session (unified pool mode)."""
 
@@ -8542,6 +8553,8 @@ class Host:
                         model=ctx["model"],
                         egress_options=egress_opts,
                     )
+                # Direct target acquisition need not open a host-side stream.
+                shard.last_used = time.monotonic()
                 return shard, shard_id
             except (Failure, OSError, subprocess.SubprocessError):
                 with self.lock:
@@ -9738,6 +9751,8 @@ class Host:
         env = self.environments.get(identifier)
         if (
             not env
+            or identifier in getattr(self, "_provisioning", ())
+            or identifier in self._account_refreshing
             or env.get("auth_method", "oauth") != "oauth"
             or env.get("oauth_imported")
             or env.get("auth_state") != "authorized"
@@ -9769,6 +9784,7 @@ class Host:
         now_mono = time.monotonic()
         if now_mono < cooldowns.get(identifier, 0.0):
             return False
+        target = (env, self.business_inference_binding(env))
         checking.add(identifier)
         cooldowns[identifier] = now_mono + 120.0
 
@@ -9776,13 +9792,15 @@ class Host:
             try:
                 with self.lock:
                     cur = self.environments.get(identifier)
-                    if not cur or cur.get("auth_state") != "authorized":
+                    if cur is not env or cur.get("auth_state") != "authorized":
                         return
+                    snapshot = dict(self._refresh_target_locked(cur, target))
                 self.refresh_account(
-                    cur,
+                    snapshot,
                     proxy_url,
                     auto_pull_models=False,
                     periodic=True,
+                    refresh_target=target,
                     **({"egress_options": egress_opts} if egress_opts else {}),
                 )
             except Exception as exc:
@@ -9805,9 +9823,14 @@ class Host:
                 with self.lock:
                     getattr(self, "_reauth_checking", set()).discard(identifier)
 
-        threading.Thread(
-            target=_worker, name=f"gemini-reauth-{identifier[-8:]}", daemon=True
-        ).start()
+        try:
+            threading.Thread(
+                target=_worker, name=f"gemini-reauth-{identifier[-8:]}", daemon=True
+            ).start()
+        except BaseException:
+            checking.discard(identifier)
+            cooldowns.pop(identifier, None)
+            raise
         return True
 
     def _warm_worker(self, identifier, model=None):
@@ -9908,7 +9931,7 @@ class Host:
         if provisioning is None:
             provisioning = set()
             self._provisioning = provisioning
-        if identifier in provisioning:
+        if identifier in provisioning or identifier in getattr(self, "_reauth_checking", ()):
             return False
         cooldowns = getattr(self, "_provision_next_at", None)
         if cooldowns is None:
@@ -9926,7 +9949,12 @@ class Host:
             name=f"gemini-prov-{identifier[-8:]}",
             daemon=True,
         )
-        worker.start()
+        try:
+            worker.start()
+        except BaseException:
+            provisioning.discard(identifier)
+            cooldowns.pop(identifier, None)
+            raise
         return True
 
     def _provision_worker(self, identifier, proxy_url, egress_options, target):
@@ -12781,7 +12809,7 @@ class Host:
                    for key in members)
 
     def _cleanup_worker(self, candidate):
-        identifier, worker, shard, last_probe = candidate
+        identifier, worker, shard, last_probe, last_used = candidate
         # health() also changes readiness. Only the socket read may run speculatively.
         alive = worker.is_alive()
         if alive:
@@ -12796,9 +12824,13 @@ class Host:
         try:
             with self._timed_lock("cleanup_apply"):
                 if (not self._worker_idle_locked(identifier, worker, shard)
-                        or getattr(worker, "_last_health_at", 0.0) != last_probe):
+                        or getattr(worker, "_last_health_at", 0.0) != last_probe
+                        or getattr(worker, "last_used", None) != last_used):
                     return
                 if alive and worker.is_alive():
+                    if worker_has_direct_requests(status):
+                        worker._last_health_at = time.monotonic()
+                        return
                     if record_worker_health(worker, status):
                         if shard:
                             self._clear_shard_fault(identifier)
@@ -12808,6 +12840,7 @@ class Host:
                         return
                 if shard:
                     del self.daemon_shards[identifier]
+                    retiring = True
                     self._record_shard_fault(identifier)
                 else:
                     diag = session_diagnostic(worker) if alive else None
@@ -12817,12 +12850,17 @@ class Host:
                     if not getattr(worker, "_ever_ready", False) or diag is not None:
                         self._record_warm_failure_locked(identifier)
                         self._schedule_reauth_check_locked(identifier)
-            worker.close()
         finally:
-            if retiring:
-                with self._timed_lock("cleanup_retire"):
-                    self._retiring_native.discard(identifier)
-            guard.release()
+            # Once detached, even a failed re-auth thread launch must close the
+            # old worker before a replacement can take over its files and network.
+            try:
+                if retiring:
+                    worker.close()
+            finally:
+                if retiring and not shard:
+                    with self._timed_lock("cleanup_retire"):
+                        self._retiring_native.discard(identifier)
+                guard.release()
 
     def cleanup(self):
         with self._timed_lock("cleanup_select"):
@@ -12834,7 +12872,7 @@ class Host:
                         continue
                     last = getattr(worker, "_last_health_at", 0.0)
                     if not worker.is_alive() or now_mono - last >= NATIVE_HEALTH_POLL_INTERVAL:
-                        due.append((identifier, worker, shard, last))
+                        due.append((identifier, worker, shard, last, getattr(worker, "last_used", None)))
         if len(due) == 1:
             self._cleanup_worker(due[0])
         elif due:

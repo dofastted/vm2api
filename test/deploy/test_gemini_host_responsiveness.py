@@ -88,6 +88,89 @@ class HostTests(unittest.TestCase):
                     workers.pop("one").close.assert_not_called()
                     h.active_infers.clear()
 
+    def test_cleanup_skips_reused_and_directly_busy_workers(self):
+        h = self.host
+        h._shard_faults = {}
+        for workers in (h.native_sessions, h.daemon_shards):
+            for case in ("reused", "busy", "active", "queued"):
+                with self.subTest(shard=workers is h.daemon_shards, case=case):
+                    worker = Mock(members={"one"}, _ever_ready=True, last_used=1,
+                                  native_diagnostic=None, _health_failures=0,
+                                  _last_health_at=time.monotonic() - 30)
+                    workers["one"] = worker
+
+                    def probe(timeout):
+                        if case == "reused":
+                            worker.last_used = time.monotonic()
+                        if case in ("active", "queued"):
+                            return {"needs_recovery": True, case: 1}
+                        return {"needs_recovery": True, "pool": {"total_active_slots": int(case == "busy")}}
+
+                    worker.probe_health.side_effect = probe
+                    h.cleanup()
+                    worker.probe_health.assert_called_once()
+                    worker.close.assert_not_called()
+                    self.assertIs(workers.pop("one"), worker)
+
+    def prepare_reauth(self):
+        h = self.host
+        h.environments["one"].update(auth_method="oauth", profile="fixture", slot=1)
+        h._profile_credential_health = Mock(return_value={"state": "missing"})
+        h._runtime_proxy_entry = Mock(return_value=(None, "fixture", None, {}))
+        h.egress = True
+        h._provisioning = set()
+        return h
+
+    def test_failed_reauth_start_closes_detached_session_and_releases_reservation(self):
+        h = self.prepare_reauth()
+        worker = Mock(_ever_ready=False, _last_health_at=0)
+        worker.is_alive.return_value = False
+        h.native_sessions["one"] = worker
+        with patch.object(threading.Thread, "start", side_effect=RuntimeError("thread limit")):
+            with self.assertRaises(RuntimeError):
+                h.cleanup()
+        worker.close.assert_called_once()
+        self.assertFalse(h._retiring_native)
+        self.assertFalse(h._reauth_checking)
+        self.assertNotIn("one", h._reauth_check_next_at)
+
+    def test_reauth_late_success_cannot_undo_disable(self):
+        h = self.prepare_reauth()
+        h._run_with_maintenance_lock = lambda fn: fn()
+        h._profile_token_state = Mock(return_value=(False, False))
+        h._heal_env_dir_perms = Mock()
+        h.recover_network = Mock()
+        h.save = Mock()
+        h.env_uid = Mock(return_value=1000)
+        h.view = Mock(return_value={})
+        h._sync_account_meta_into_computer_profile = Mock()
+        h.egress = None
+
+        def disable(*args, **kwargs):
+            h.request("disable", {"id": "one"})
+            return {"state": "ok", "checked_at": "2030-01-02T00:00:00Z"}
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(threading, "Thread") as thread, \
+                patch.object(host, "_resolve_host_oauth_clients", return_value=[]), \
+                patch.object(host, "read_account", side_effect=disable) as read:
+            h.directory = Path(tmp)
+            with h.lock:
+                self.assertTrue(h._schedule_reauth_check_locked("one"))
+            thread.call_args.kwargs["target"]()
+            read.assert_called_once()
+            h.recover_network.assert_called_once_with(h.directory / "one", 1)
+            self.assertEqual(h.environments["one"]["auth_state"], "disabled")
+            self.assertFalse(h._reauth_checking)
+
+    def test_reauth_and_provision_cannot_reserve_the_same_account(self):
+        h = self.prepare_reauth()
+        with h.lock, patch.object(threading, "Thread"):
+            h._provisioning.add("one")
+            self.assertFalse(h._schedule_reauth_check_locked("one"))
+            h._provisioning.clear()
+            self.assertTrue(h._schedule_reauth_check_locked("one"))
+            self.assertFalse(h._schedule_provision_locked("one", "fixture"))
+
     def test_retiring_session_blocks_destructive_operations_until_close_returns(self):
         h = self.host
         h.environments["one"].update(auth_method="oauth", slot=1)
