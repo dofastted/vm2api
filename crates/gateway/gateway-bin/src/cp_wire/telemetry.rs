@@ -969,6 +969,45 @@ mod health_probe_update_tests {
         assert!(!fresh_at(now()), "answer without the bit");
     }
 
+    /// vm2api#4806: the explicit `caller_paths_verbatim_v1 = false` a probe now writes must not
+    /// change the other worker gates. An unanswered probe keeps the node unschedulable, and the
+    /// next CRAG 6.0.42-style answer (always with `capabilities`) yields the same gates as before.
+    #[test]
+    fn crag_verbatim_withdrawal_leaves_other_worker_gates_as_before() {
+        let engine = crag_engine();
+        let vm = gateway_store::VmRuntimeRecord {
+            dataplane: "crag".into(),
+            kernel_capabilities: vec![
+                gateway_store::CAP_REQUEST_CACHE_TTL_NONE.into(),
+                gateway_store::CAP_CALLER_CWD_MEMORY_ALIGN_V1.into(),
+            ],
+            ..Default::default()
+        };
+        let answer = |health: Value| {
+            apply_probe_answer(
+                &engine,
+                health_probe_update("claude_vm:vm1", DataPath::Direct, &health),
+            );
+        };
+        let schedulable = || {
+            engine
+                .config_snapshot()
+                .get_node_rt("claude_vm:vm1")
+                .unwrap()
+                .inner
+                .lock()
+                .schedulable
+        };
+        answer(json!({"ok": false, "status": 0}));
+        assert!(!schedulable(), "unanswered: nothing is dispatched here");
+        answer(json!({"ok": true, "capabilities": vm.kernel_capabilities}));
+        assert!(schedulable());
+        let caps = live_caps(&engine);
+        assert!(vm.supports_request_cache_ttl_none_with_runtime(&caps));
+        assert!(vm.supports_caller_cwd_memory_align_with_runtime(&caps));
+        assert!(!verbatim_now(&engine, &vm));
+    }
+
     /// vm2api#4806 re-review: a successful answer without a `capabilities` field is still the
     /// worker's report, and it does not advertise the bit: withdraw an earlier `true`.
     #[test]
