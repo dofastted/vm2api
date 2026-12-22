@@ -4608,3 +4608,124 @@ pub(super) fn codex_model_mappings_rewrites_aliases_and_protects_catalog_models(
     assert_eq!(err.status, 400);
     assert_eq!(err.code.as_str(), "codex_model_mapping_invalid");
 }
+
+/// Files uploaded to an API provider are unknown to the gateway. Only Codex accounts refuse
+/// them, so a request that ends up on an API endpoint must keep its reference untouched.
+#[tokio::test]
+async fn unknown_file_ids_still_reach_api_endpoints() {
+    use scheduler_core::{EngineOptions, SchedulerEngine};
+    use scheduler_proto::{BootstrapRequest, ConfigSnapshot, Role};
+    struct AllowLicense;
+    impl gateway_risk::CragLicenseVerifier for AllowLicense {
+        fn check_slot(
+            &self,
+            _: &std::path::Path,
+            _: &gateway_store::VmRuntimeRecord,
+            _: i64,
+        ) -> gateway_risk::CragLicenseVerdict {
+            gateway_risk::CragLicenseVerdict::Allowed
+        }
+    }
+
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let server_seen = Arc::clone(&seen);
+    let (base_url, server) = spawn_qa_mock_server(move |req| {
+        let seen = Arc::clone(&server_seen);
+        async move {
+            use http_body_util::BodyExt;
+            let raw = req.into_body().collect().await.unwrap().to_bytes();
+            seen.lock()
+                .unwrap()
+                .push(serde_json::from_slice(&raw).unwrap());
+            http::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(http_body_util::Full::new(Bytes::from_static(
+                    br#"{"id":"c1","object":"chat.completion","model":"gpt-5.4","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}"#,
+                )))
+                .unwrap()
+        }
+    })
+    .await;
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine.set_dataplane_owned_node_types(&[NodeType::ApiEndpoint]);
+    let snapshot: ConfigSnapshot = serde_json::from_value(json!({
+        "config_version": 1,
+        "nodes": [{
+            "node_key": "api_endpoint:oai", "node_type": "api_endpoint", "node_id": "oai",
+            "provider": "openai", "protocol": "openai", "weight_tier_mode": "manual",
+            "weight_tier": 1, "sub_weight": 10, "capacity": {"max_concurrency": 4}, "enabled": true
+        }],
+        "pools": [{
+            "id": "__virtual_api__",
+            "members": [{
+                "node_key": "api_endpoint:oai", "node_type": "api_endpoint", "node_id": "oai",
+                "enabled": true, "member_role": "active", "member_order": 1
+            }]
+        }]
+    }))
+    .unwrap();
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: "ep-file-api".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snapshot,
+        ..Default::default()
+    });
+    let fleet = Arc::new(QaTestFleetStore {
+        routing: json!({}),
+        endpoints: vec![make_qa_endpoint("oai", &base_url, "openai", true)],
+    });
+    let runner = FailoverRunner::new(
+        engine,
+        Arc::new(QaTestAuthStore),
+        fleet.clone(),
+        Arc::new(QaTestLogSink),
+        Arc::new(QaAllowAllGate),
+        Arc::new(crate::crag_uds::CragUdsClient::new(
+            std::path::PathBuf::from("/virtual"),
+            fleet,
+            Arc::new(AllowLicense),
+        )),
+        Arc::new(crate::api_direct::ApiDirectClient::new(
+            Duration::from_secs(5),
+        )),
+    );
+    let body = json!({"model": "gpt-5.4", "stream": false, "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "Summarize the attached report."},
+        {"type": "file", "file": {"file_id": "file-provider-1"}}
+    ]}]});
+    let outcome = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: "file-api".into(),
+            endpoint_kind: InboundEndpointKind::OpenAiChatCompletions,
+            method: "POST".into(),
+            path: "/v1/chat/completions".into(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(body.to_string()),
+            api_key: ApiKeyAuthRecord {
+                id: "ak-file-api".into(),
+                status: "active".into(),
+                tier_policy: Some(json!({"category": "api"})),
+                allowed_pool_ids: vec!["__virtual_api__".into()],
+                ..Default::default()
+            },
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .unwrap();
+    server.abort();
+    let UnifiedExecutionOutcome::Immediate(reply) = outcome else {
+        panic!("expected a non-stream reply");
+    };
+    assert_eq!(reply.status.as_u16(), 200, "{:?}", reply.body);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(
+        seen[0].to_string().contains("file-provider-1"),
+        "{}",
+        seen[0]
+    );
+}

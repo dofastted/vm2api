@@ -691,6 +691,37 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
                         }
                         if let Some((account, op)) = path
                             .strip_prefix("/internal/v1/accounts/")
+                            .and_then(|rest| rest.split_once("/ops/images_"))
+                        {
+                            let raw = req.into_body().collect().await.unwrap().to_bytes();
+                            let envelope = serde_json::from_slice::<Value>(&raw).unwrap();
+                            let current = rebound + if account == "vm-codex-a" { 101 } else { 202 };
+                            let (status, reply) = match envelope["binding_generation"].as_u64() {
+                                Some(binding) if binding != current as u64 => (
+                                    StatusCode::CONFLICT,
+                                    json!({"error": {"code": "account_binding_changed"}}),
+                                ),
+                                binding => {
+                                    vo.lock().unwrap().push((
+                                        format!("images_{op}"),
+                                        account.to_owned(),
+                                        json!({"bound": binding.is_some(), "images": envelope["body"]["images"]}),
+                                    ));
+                                    (
+                                        StatusCode::OK,
+                                        json!({"data": [{"b64_json": "iVBORw0KGgo="}]}),
+                                    )
+                                }
+                            };
+                            return Ok(http::Response::builder()
+                                .status(status)
+                                .header("x-kin-upstream-sent", "0")
+                                .header("content-type", "application/json")
+                                .body(http_body_util::Full::new(Bytes::from(reply.to_string())))
+                                .unwrap());
+                        }
+                        if let Some((account, op)) = path
+                            .strip_prefix("/internal/v1/accounts/")
                             .and_then(|rest| rest.split_once("/ops/video_"))
                         {
                             let raw = req.into_body().collect().await.unwrap().to_bytes();
@@ -1440,6 +1471,127 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     assert_eq!(video(a, "ps/mcp", view).await.0, 200);
     assert_eq!(reference("file_audio_1").await.0, 200);
 
+    // C3b) An ID this key has no record of may be another key's file whose record was lost, so no
+    //      spelling of it may reach a Codex account. The same goes for image edits.
+    let post = |path: &'static str, key: &'static str, body: Value| {
+        let app = app.clone();
+        async move {
+            let (status, _, body) = resp_json_and_status(
+                app.oneshot(
+                    Request::post(path)
+                        .header("x-api-key", key)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+            )
+            .await;
+            (status.as_u16(), body)
+        }
+    };
+    let turn = |part: Value| {
+        json!({"model": "gpt-5.4", "stream": false,
+            "input": [{"role": "user", "content": [part]}]})
+    };
+    let edit = |image: Value| json!({"model": "gpt-image-2", "prompt": "edit", "images": [image]});
+    let sent = || {
+        (
+            video_ops.lock().unwrap().len(),
+            responses_accounts.lock().unwrap().len(),
+        )
+    };
+    let before = sent();
+    let unknown = [
+        (
+            "/v1/responses",
+            turn(json!({"type": "input_file", "file_id": "file_lost"})),
+        ),
+        (
+            "/v1/responses",
+            turn(json!({"type": "input_image", "image_url": "SEDIMENT://file_lost"})),
+        ),
+        (
+            "/v1/responses",
+            turn(json!({"type": "input_image", "image_url": {"file_id": "file_lost"}})),
+        ),
+        (
+            "/v1/responses",
+            json!({"type": "response.create",
+            "response": turn(json!({"type": "input_audio", "file_id": "file_lost"}))}),
+        ),
+        (
+            "/v1/responses",
+            json!({"model": "gpt-5.4", "stream": false, "input": "hi",
+            "tools": [{"type": "code_interpreter", "container": {"type": "auto", "file_ids": ["file_lost"]}}]}),
+        ),
+        (
+            "/v1/chat/completions",
+            json!({"model": "gpt-5.4", "stream": false, "messages": [
+            {"role": "user", "content": [{"type": "file", "file": {"file_id": "file_lost"}}]}]}),
+        ),
+        (
+            "/v1/messages",
+            json!({"model": "gpt-5.4", "stream": false, "max_tokens": 16, "messages": [
+            {"role": "user", "content": [
+                {"type": "document", "source": {"type": "file", "file_id": "file_lost"}}]}]}),
+        ),
+        ("/v1/images/edits", edit(json!({"file_id": "file_lost"}))),
+        (
+            "/v1/images/edits",
+            edit(json!({"image_url": "Sediment://file_lost"})),
+        ),
+    ];
+    for (path, body) in unknown {
+        let shown = body.to_string();
+        let (st, reply) = post(path, a, body).await;
+        assert_eq!(st, 404, "{path} {shown}: {reply}");
+        assert!(reply.to_string().contains("upload it again"), "{reply}");
+    }
+    let (st, reply) = post(
+        "/v1/images/edits",
+        b,
+        edit(json!({"file_id": "file_audio_1"})),
+    )
+    .await;
+    assert_eq!(
+        (st, &reply["error"]["code"]),
+        (403, &json!("file_access_denied"))
+    );
+    assert_eq!(sent(), before, "refused references must not reach a kernel");
+
+    // Known files keep working on their own login only.
+    apply_cfg(5, 1, 100);
+    let own = edit(json!({"file_id": "file_audio_1"}));
+    let (st, reply) = post("/v1/images/edits", a, own.clone()).await;
+    assert_eq!(st, 200, "{reply}");
+    assert_eq!(
+        *video_ops.lock().unwrap().last().unwrap(),
+        (
+            "images_edit".to_owned(),
+            "vm-codex-a".to_owned(),
+            json!({"bound": true, "images": [{"file_id": "file_audio_1"}]})
+        )
+    );
+    let before = sent();
+    rebound.store(1, Ordering::SeqCst);
+    let (st, reply) = post("/v1/images/edits", a, own).await;
+    assert_eq!(
+        (st, &reply["error"]["code"]),
+        (404, &json!("file_unavailable"))
+    );
+    rebound.store(0, Ordering::SeqCst);
+    assert_eq!(sent(), before);
+    let (st, reply) = post(
+        "/v1/images/edits",
+        a,
+        edit(json!({"image_url": "data:image/png;base64,iVBORw0KGgo="})),
+    )
+    .await;
+    assert_eq!(st, 200, "{reply}");
+    assert_eq!(video_ops.lock().unwrap().last().unwrap().2["bound"], false);
+
     // C4) Failed video requests must not count as successes: earlier text failures stay recorded.
     let slot_keys = ["codex_vm:vm-codex-a", "codex_vm:vm-codex-b"];
     for key in slot_keys {
@@ -1470,9 +1622,16 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     codex_client.invalidate_capability_cache();
     assert_eq!(video(a, "files", create("clip.mp4")).await.0, 501);
     assert_eq!(failures(), [1, 1], "after a kernel without video support");
+    let upload = json!({"file_name": "a.wav", "content_base64": "UklGRg=="});
+    let (st, body) = post("/v1/files", a, upload).await;
+    assert_eq!(
+        (st, &body["error"]["code"]),
+        (501, &json!("codex_kernel_capability_unsupported"))
+    );
+    assert_eq!(failures(), [1, 1], "after a kernel without file uploads");
     advertise_caps.store(true, Ordering::SeqCst);
     codex_client.invalidate_capability_cache();
-    apply_cfg(4, 1, 100);
+    apply_cfg(6, 1, 100);
 
     // D) Security Premise 2: Realtime call create + plain GET 426 + cross-tenant sideband/hangup
     //    rejection + real TCP WebSocket bidirectional relay + 410 & hangup cleanup!

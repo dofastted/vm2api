@@ -13,7 +13,8 @@ use super::{
 use crate::handover::InflightGuard;
 use crate::proxy::{
     GatewayDataPlane, GatewayHttpState, authenticate_and_gate_quota_bounded,
-    is_model_allowed_by_key, localized_error_response, rollback_rpm_bounded,
+    is_model_allowed_by_key, localized_error_response, rendered_to_axum_response,
+    rollback_rpm_bounded,
 };
 use axum::Json;
 use axum::extract::Request;
@@ -21,10 +22,11 @@ use axum::http::header::{self, HeaderValue};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use compact_str::CompactString;
-use gateway_ir::WireProtocol;
+use gateway_ir::{CanonicalStreamError, WireProtocol};
+use gateway_proto::wire::error_localize::write_error_as;
 use gateway_sanitize::redactor::NativeRedactor;
 use gateway_store::{ApiKeyAuthRecord, VmRuntimeRecord};
-use gateway_upstream::LeaseGuard;
+use gateway_upstream::{CodexFileOwnership, GatewayError, LeaseGuard, extract_referenced_file_ids};
 use scheduler_proto::{ErrorClass, ModelFamily, NodeKey};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -41,6 +43,55 @@ pub(super) struct CodexAccountOpSpec<'a> {
     pub(super) jev_downgrade_pool_id: Option<CompactString>,
     pub(super) exclude_nodes: Vec<NodeKey>,
     pub(super) action_deadline: tokio::time::Instant,
+}
+
+/// Finds the account holding the files `body` references and narrows `exclude` to it.
+async fn pin_referenced_files(
+    dp: &GatewayDataPlane,
+    api_key: &ApiKeyAuthRecord,
+    body: &Value,
+    exclude: &mut Vec<NodeKey>,
+) -> Result<Option<CodexFileOwnership>, Response> {
+    let owner = dp
+        .failover
+        .codex_file_registry()
+        .resolve_owner(
+            &extract_referenced_file_ids(body),
+            api_key.id.as_str(),
+            false,
+        )
+        .await
+        .map_err(blocked_response)?;
+    if let Some(owner) = &owner {
+        let nodes = dp.engine.config_snapshot();
+        exclude.extend(
+            nodes
+                .raw
+                .nodes
+                .iter()
+                .filter(|node| node.node_key != owner.node_key)
+                .map(|node| node.node_key.clone()),
+        );
+    }
+    Ok(owner)
+}
+
+fn blocked_response(err: GatewayError) -> Response {
+    let status = err.http_status();
+    let (code, message) = match err {
+        GatewayError::Blocked { code, message, .. } => (code, message),
+        other => ("upstream_transport".into(), other.to_string()),
+    };
+    rendered_to_axum_response(write_error_as(
+        WireProtocol::OpenAiResponses,
+        &CanonicalStreamError {
+            code,
+            message,
+            status,
+            retryable: status == 503,
+            is_context_length_exceeded: false,
+        },
+    ))
 }
 
 pub(super) async fn execute_codex_account_op_with_failover(
@@ -68,6 +119,9 @@ pub(super) async fn execute_codex_account_op_with_failover(
         .or_else(|| header_trimmed(headers, "x-session-id").map(CompactString::from));
 
     let mut hard_exclude_nodes = exclude_nodes;
+    let file = pin_referenced_files(dp, api_key, outbound_body, &mut hard_exclude_nodes).await?;
+    // Only the account holding the files can serve them.
+    let max_attempts = if file.is_some() { 1 } else { max_attempts };
     let mut transient_tried_nodes: Vec<NodeKey> = Vec::new();
     let mut node_attempt_counts: std::collections::HashMap<NodeKey, usize> =
         std::collections::HashMap::new();
@@ -256,6 +310,7 @@ pub(super) async fn execute_codex_account_op_with_failover(
                 env_gen,
                 Some(request_id.as_str()),
                 Some(outbound_body),
+                file.as_ref(),
                 &op_headers,
                 fb_timeout.min(hop_rem),
                 idle_timeout.min(hop_rem),
@@ -526,6 +581,12 @@ pub(super) async fn execute_codex_account_op_with_failover(
                 );
                 last_outcome = Some((resp.status, resp.headers, parsed, vm_id, billing_acct, qh));
             }
+            Err(e) if e.is_blocked() => {
+                if let Some(guard) = active_lease.take() {
+                    let _ = guard.release_aborted(Some("file_unavailable".into()));
+                }
+                return Err(blocked_response(e));
+            }
             Err(e) => {
                 let is_to = e.is_timeout();
                 let st = if is_to { 504 } else { 502 };
@@ -649,6 +710,9 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
         .or_else(|| header_trimmed(headers, "x-session-id").map(CompactString::from));
 
     let mut hard_exclude_nodes = exclude_nodes;
+    let file = pin_referenced_files(dp, api_key, outbound_body, &mut hard_exclude_nodes).await?;
+    // Only the account holding the files can serve them.
+    let max_attempts = if file.is_some() { 1 } else { max_attempts };
     let mut transient_tried_nodes: Vec<NodeKey> = Vec::new();
     let mut node_attempt_counts: std::collections::HashMap<NodeKey, usize> =
         std::collections::HashMap::new();
@@ -807,6 +871,7 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
             env_gen,
             Some(request_id.as_str()),
             Some(outbound_body),
+            file.as_ref(),
             &op_headers,
             fb_timeout.min(hop_rem),
             idle_timeout.min(hop_rem),
@@ -934,6 +999,12 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
                     &mut transient_tried_nodes,
                 );
                 last_err_resp = Some(err_resp);
+            }
+            Err(e) if e.is_blocked() => {
+                if let Some(guard) = active_lease.take() {
+                    let _ = guard.release_aborted(Some("file_unavailable".into()));
+                }
+                return Err(blocked_response(e));
             }
             Err(e) => {
                 let is_to = e.is_timeout();

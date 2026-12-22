@@ -74,14 +74,15 @@ OpenAI 模型页的 Fast 开关只对已同步、已启用且目录明确声明 
 
 ### Codex 文件上传 `/v1/files`
 
-仅 Rust 网关提供（需启用 Codex 数据面平台，且 `kin-codex-kernel` 在 `/internal/v1/describe` 声明 `files_upload` 能力；缺失能力返回 `501 codex_kernel_capability_unsupported`，内核不可达返回 `503 codex_kernel_unavailable`）。
+仅 Rust 网关提供（需启用 Codex 数据面平台，且 `kin-codex-kernel` 以共享模式运行并在 `/internal/v1/describe` 声明 `files_upload` 能力；独占内核和远端槽位无法证明文件属于哪个登录，不接受上传。没有可用槽位时返回 `501 codex_kernel_capability_unsupported`，内核不可达返回 `503 codex_kernel_unavailable`）。
 
 - **鉴权与载荷**：先校验 API Key、分组权限（`openai`/`all`）、额度/RPM 与并发，再读取请求体。支持 `multipart/form-data`（`file` 必填，可选 `purpose`/`use_case`）、`application/json`（`file_name` + `content_base64`；自动剥离入站伪造的 `account`/`env_generation`/`binding_generation`）及原始二进制（需携带 `x-kin-file-name`，可选 `x-kin-use-case`）。
 - **租户隔离与同账号钉选**：上传成功后登记 `file_id -> (api_key_id, node_key/account_ref)`。后续 `/v1/responses`、`/v1/chat/completions` 或 Responses WebSocket 携带 `input_audio`/`input_image`/`input_file`/`file` 的 `file_id`（含 `sediment://` 前缀）命中登记表时：
   - 若发起方 `api_key_id` 与上传方不一致，调度前直接返回 `403 file_access_denied`（零上游请求）；
   - 若为同一 Key，调度自动将候选范围收窄回原上传 Codex 账号（不绕过池、租户或模型策略），保证 OpenAI `file_id` 回到上传时的同一账号；同一请求混用分属不同账号的已登记 `file_id` 返回 `400 conflicting_file_accounts`；
-  - 登记同时记录上游账号与内核的 `binding_generation`。槽位换绑其他账号后，再引用旧文件返回 `404 file_unavailable`，不会发给新账号；同一账号刷新登录不受影响；
-  - 未登记的 `file_id`（含登记已过期）网关无法判断归属，按普通请求调度，由上游决定是否可用。
+  - 登记同时记录上游账号与内核的 `binding_generation`。槽位换绑其他登录（包括同一工作区的另一个用户）后，再引用旧文件返回 `404 file_unavailable`，不会发给新账号；同一账号刷新登录不受影响；
+  - 未登记的 `file_id`（在别处上传、登记已过期，或未配置 Redis 时网关重启过）不会发给 Codex 账号，返回 `404 file_unavailable`，需要重新上传。多个 Key 可能共用同一上游账号，放行就可能读到别人的文件。请求最终由 API 直连通道处理时不受此限制，`file_id` 原样转发；
+  - 以上检查针对实际发往 Codex 的内容，`/v1/messages`、`/v1/images/edits` 等入口引用的文件同样适用。
 
 - **归属登记的存放与生命周期**：配置了状态 Redis（`REDIS_STATE_URL`，未单独配置时用 `REDIS_URL`）时，登记写入 Redis，网关重启和多实例共享；未配置 Redis 时退回进程内有界表。有效期 24 小时，上传者每次命中都重新计时，到期自动删除，不写 PostgreSQL。Redis 已配置但不可用时返回 `503 file_registry_unavailable`，不猜测归属。登记过期后不再固定账号，需要重新上传。
 

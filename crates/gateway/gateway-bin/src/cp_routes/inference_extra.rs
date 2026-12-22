@@ -2003,6 +2003,7 @@ async fn handle_codex_files_upload_inner(
     let mut exclude_nodes = collect_non_codex_vm_exclusions(dp);
     let mut transient_tried: Vec<NodeKey> = Vec::new();
     let mut active_lease: Option<LeaseGuard> = None;
+    let mut unsupported: Option<Response> = None;
 
     for attempt_idx in 1..=max_attempts {
         let rem = action_deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -2074,7 +2075,12 @@ async fn handle_codex_files_upload_inner(
                     ));
                     acq
                 }
-                Err(sched_err) => return crate::p2_routes::schedule_error_to_response(sched_err),
+                // Prefer the reason the earlier slots were refused over "no more accounts".
+                Err(sched_err) => {
+                    return unsupported.unwrap_or_else(|| {
+                        crate::p2_routes::schedule_error_to_response(sched_err)
+                    });
+                }
             }
         };
 
@@ -2235,8 +2241,23 @@ async fn handle_codex_files_upload_inner(
                     raw_resp,
                 );
             }
-            Err(err @ CodexKernelFeatureError::UnsupportedCapability { .. })
-            | Err(err @ CodexKernelFeatureError::InvalidRequest(_)) => {
+            Err(err @ CodexKernelFeatureError::UnsupportedCapability { .. }) => {
+                // Says nothing about the account; another slot may run the shared kernel.
+                if let Some(guard) = active_lease.take() {
+                    guard.release_aborted(Some("files_unsupported".into()));
+                }
+                let client = dp.failover.codex_client();
+                exclude_nodes.push(node.node_key.clone());
+                exclude_nodes.extend(
+                    dp.fleet_store
+                        .list_vms()
+                        .iter()
+                        .filter(|vm| !client.is_shared_target(vm))
+                        .map(|vm| vm.node_key.clone()),
+                );
+                unsupported = Some(map_codex_feature_error(err));
+            }
+            Err(err @ CodexKernelFeatureError::InvalidRequest(_)) => {
                 if let Some(guard) = active_lease.take() {
                     guard.release_ok(None, None, None);
                 }
@@ -2263,12 +2284,14 @@ async fn handle_codex_files_upload_inner(
         }
     }
 
-    localized_error_response(
-        WireProtocol::OpenAiResponses,
-        503,
-        "codex_kernel_unavailable",
-        "No available Codex slot could complete file upload",
-    )
+    unsupported.unwrap_or_else(|| {
+        localized_error_response(
+            WireProtocol::OpenAiResponses,
+            503,
+            "codex_kernel_unavailable",
+            "No available Codex slot could complete file upload",
+        )
+    })
 }
 
 /// `POST /v1/realtime/calls` (and `/realtime/calls`): forwards SDP offer (`application/json`,

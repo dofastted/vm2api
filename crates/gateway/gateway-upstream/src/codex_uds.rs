@@ -13,7 +13,7 @@ use compact_str::CompactString;
 use dashmap::DashMap;
 use gateway_platform::codex_oauth::{
     CODEX_KERNEL_RESPONSES_PACKED_PATH, CODEX_KERNEL_RESPONSES_PATH, CodexKernelAccount,
-    CodexKernelEnvelope,
+    CodexKernelEnvelope, CodexOAuthPayload,
 };
 use gateway_store::{ApiEndpointRecord, FleetSnapshotStore, GatewayCache, VmRuntimeRecord};
 use http::header::{
@@ -145,7 +145,6 @@ pub const CODEX_CAP_FILES_UPLOAD: &str = "files_upload";
 pub const CODEX_CAP_REALTIME_CALLS: &str = "realtime_calls";
 pub const CODEX_CAP_VIDEO_FILES: &str = "video_files_v1";
 pub const CODEX_CAP_VIDEO_MCP: &str = "video_mcp_v1";
-pub const CODEX_KERNEL_FILES_PATH: &str = "/internal/v1/codex/files";
 pub const CODEX_KERNEL_REALTIME_CALLS_PATH: &str = "/internal/v1/codex/realtime/calls";
 pub const CODEX_KERNEL_INTERRUPT_PATH: &str = "/internal/v1/interrupt";
 pub const CODEX_KERNEL_CANCEL_PATH: &str = "/internal/v1/cancel";
@@ -229,93 +228,88 @@ pub fn parse_realtime_call_id_from_location(location: &str) -> Option<String> {
 /// Normalizes an OpenAI / Codex file ID by trimming whitespace and stripping `sediment://`.
 pub fn normalize_codex_file_id(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
-    let id = trimmed
-        .strip_prefix("sediment://")
-        .unwrap_or(trimmed)
-        .trim();
+    let id = if gateway_ir::is_sediment_uri_str(trimmed) {
+        trimmed["sediment://".len()..].trim()
+    } else {
+        trimmed
+    };
     if id.is_empty() || id.len() > 256 {
         return None;
     }
     Some(id)
 }
 
-/// Extracts all OpenAI/Codex `file_id` references from an inbound Responses or Chat JSON payload
-/// (`input_audio`, `input_image`, `input_file`, `file`, `function_call_output`, and `sediment://` URIs).
-pub fn extract_referenced_file_ids(body: &serde_json::Value) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    let mut push_id = |raw: &str| {
-        if let Some(id) = normalize_codex_file_id(raw) {
-            if seen.insert(id.to_owned()) {
+/// Keys whose content names files without loading them: schemas, call arguments (`input` on a
+/// tool call) and citations.
+const FILE_MENTION_KEYS: [&str; 6] = [
+    "parameters",
+    "input_schema",
+    "schema",
+    "arguments",
+    "input",
+    "annotations",
+];
+
+/// Collects every `file_id`, `file_ids` and `sediment://` reference below `value`, wherever it
+/// is nested, so a new content shape cannot slip past the ownership check.
+fn collect_file_ids(key: &str, value: &serde_json::Value, skip: &[&str], out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(raw) => {
+            let referenced = match key {
+                "file_id" | "file_ids" => !raw.trim().is_empty(),
+                // Plain text may mention such a URI without loading the file.
+                "text" | "content" | "output" | "input" | "prompt" | "instructions" => false,
+                _ => gateway_ir::is_sediment_uri_str(raw),
+            };
+            // An ID that cannot be normalized is kept: it is unknown, not absent.
+            let id = normalize_codex_file_id(raw).unwrap_or(raw.trim());
+            if referenced && !out.iter().any(|seen| seen == id) {
                 out.push(id.to_owned());
             }
         }
-    };
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_file_ids(key, item, skip, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (key, value) in map {
+                if !skip.contains(&key.as_str()) {
+                    collect_file_ids(key, value, skip, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
 
-    fn walk_content_part(part: &serde_json::Value, push_id: &mut impl FnMut(&str)) {
-        let Some(obj) = part.as_object() else {
-            return;
-        };
-        let ty = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        // Direct `file_id` on `input_audio`, `input_image`, `input_file`, `file`, etc.
-        if let Some(fid) = obj.get("file_id").and_then(|v| v.as_str()) {
-            push_id(fid);
-        }
-        // Nested Chat `{"type":"file","file":{"file_id":"..."}}` or `input_audio: {"file_id":"..."}`
-        for nested_key in ["file", "input_audio", "input_image", "input_file"] {
-            if let Some(nested) = obj.get(nested_key).and_then(|v| v.as_object()) {
-                if let Some(fid) = nested.get("file_id").and_then(|v| v.as_str()) {
-                    push_id(fid);
-                }
-                for url_key in ["url", "audio_url", "image_url", "file_url"] {
-                    if let Some(u) = nested.get(url_key).and_then(|v| v.as_str()) {
-                        if let Some(rest) = u.trim().strip_prefix("sediment://") {
-                            push_id(rest);
-                        }
-                    }
-                }
-            }
-        }
-        // `sediment://file_...` URIs on `audio_url`, `image_url`, `file_url`, `video_url`
-        for url_key in ["audio_url", "image_url", "file_url", "video_url"] {
-            if let Some(u) = obj.get(url_key).and_then(|v| v.as_str()) {
-                if let Some(rest) = u.trim().strip_prefix("sediment://") {
-                    push_id(rest);
-                }
-            } else if let Some(u) = obj
-                .get(url_key)
-                .and_then(|v| v.get("url"))
-                .and_then(|v| v.as_str())
-            {
-                if let Some(rest) = u.trim().strip_prefix("sediment://") {
-                    push_id(rest);
-                }
-            }
-        }
-        // Recursive message content / function_call_output array
-        if let Some(content) = obj.get("content").and_then(|v| v.as_array()) {
-            for item in content {
-                walk_content_part(item, push_id);
-            }
-        }
-        if matches!(ty, "function_call_output" | "custom_tool_call_output") {
-            if let Some(arr) = obj.get("output").and_then(|v| v.as_array()) {
-                for item in arr {
-                    walk_content_part(item, push_id);
-                }
-            }
+fn body_file_ids(body: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    for (key, value) in body {
+        match key.as_str() {
+            // Caller data, never loaded.
+            "metadata" | "client_metadata" => {}
+            // Callers choose the names of prompt variables, so none may be skipped.
+            "prompt" => collect_file_ids(key, value, &[], &mut out),
+            _ => collect_file_ids(key, value, &FILE_MENTION_KEYS, &mut out),
         }
     }
+    out
+}
 
-    if let Some(input) = body.get("input").and_then(|v| v.as_array()) {
-        for item in input {
-            walk_content_part(item, &mut push_id);
-        }
+/// Files referenced by a Responses, Chat, Messages or account operation body.
+pub fn extract_referenced_file_ids(body: &serde_json::Value) -> Vec<String> {
+    body.as_object().map(body_file_ids).unwrap_or_default()
+}
+
+/// Files referenced by the Responses body about to be sent to a Codex account.
+pub(crate) fn outbound_file_ids(payload: &CodexOAuthPayload) -> Vec<String> {
+    if let Some(raw) = &payload.raw_passthrough {
+        return body_file_ids(raw);
     }
-    if let Some(messages) = body.get("messages").and_then(|v| v.as_array()) {
-        for msg in messages {
-            walk_content_part(msg, &mut push_id);
-        }
+    let mut out = Vec::new();
+    for value in payload.input.iter().chain(&payload.tools) {
+        collect_file_ids("", value, &FILE_MENTION_KEYS, &mut out);
     }
     out
 }
@@ -331,8 +325,9 @@ pub struct CodexFileOwnership {
     /// Upstream ChatGPT account, so a slot re-bound to another login cannot reuse the file.
     pub account_id: Option<CompactString>,
     pub env_generation: u64,
-    /// Kernel login binding at upload time. Unlike `env_generation` it only changes when the
-    /// slot switches accounts, and the kernel sees that before the fleet snapshot does.
+    /// Kernel login binding at upload time, without which the file is unusable. Unlike
+    /// `env_generation` it only changes when the slot switches accounts, and the kernel sees
+    /// that before the fleet snapshot does.
     pub binding_generation: Option<u64>,
     /// Present only for files created through the direct video upload route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -493,6 +488,61 @@ impl CodexFileOwnershipRegistry {
         }
         entry.expires_at = now + self.ttl;
         Ok(CodexFileLookupResult::Owned(entry.record.clone()))
+    }
+
+    /// Finds the account holding all `file_ids`, or the reason they cannot be used together.
+    ///
+    /// Several keys share an upstream account, so an unknown ID may be another key's file whose
+    /// record was lost. Only pass `allow_unknown` while the request may still go elsewhere.
+    pub async fn resolve_owner(
+        &self,
+        file_ids: &[String],
+        caller_api_key_id: &str,
+        allow_unknown: bool,
+    ) -> Result<Option<CodexFileOwnership>, GatewayError> {
+        let blocked = |http_status, code: &str, message: String| GatewayError::Blocked {
+            http_status,
+            code: code.into(),
+            message,
+        };
+        let mut owner: Option<CodexFileOwnership> = None;
+        for id in file_ids {
+            let found = self
+                .lookup_checked(id, caller_api_key_id)
+                .await
+                .map_err(|_| {
+                    blocked(
+                        503,
+                        "file_registry_unavailable",
+                        "File ownership cannot be verified right now; please retry".to_owned(),
+                    )
+                })?;
+            let record = match found {
+                CodexFileLookupResult::Owned(record) => record,
+                CodexFileLookupResult::NotTracked if allow_unknown => continue,
+                CodexFileLookupResult::NotTracked => return Err(stale_file_owner()),
+                CodexFileLookupResult::ForbiddenOwner => {
+                    return Err(blocked(
+                        403,
+                        "file_access_denied",
+                        format!("Referenced file_id '{id}' does not belong to this API key"),
+                    ));
+                }
+            };
+            if owner.as_ref().is_some_and(|first| {
+                first.node_key != record.node_key
+                    || first.account_id != record.account_id
+                    || first.binding_generation != record.binding_generation
+            }) {
+                return Err(blocked(
+                    400,
+                    "conflicting_file_accounts",
+                    "Referenced file_ids belong to different Codex accounts and cannot be combined in one request".to_owned(),
+                ));
+            }
+            owner.get_or_insert(record);
+        }
+        Ok(owner)
     }
 }
 
@@ -1039,7 +1089,9 @@ fn stale_file_owner() -> GatewayError {
     GatewayError::Blocked {
         http_status: 404,
         code: "file_unavailable".into(),
-        message: "A referenced file is no longer available on its account; upload it again.".into(),
+        message:
+            "A referenced file is unknown, expired or no longer on its account; upload it again."
+                .into(),
     }
 }
 
@@ -1612,11 +1664,13 @@ impl CodexUdsClient {
     }
 
     /// A file only exists on the account that received it, so its slot must still hold that login.
+    /// `binding` is what the kernel will enforce. Dedicated kernels have none: they only expose
+    /// the workspace, which two logins can share.
     fn verify_file_owner(
         &self,
         vm: &VmRuntimeRecord,
         file: Option<&CodexFileOwnership>,
-        account: Option<&CodexKernelAccount>,
+        binding: Option<u64>,
     ) -> Result<(), GatewayError> {
         let Some(file) = file else { return Ok(()) };
         let active = self
@@ -1625,8 +1679,8 @@ impl CodexUdsClient {
             .ok_or_else(stale_file_owner)?;
         if active.node_key != file.node_key
             || active.account_id != file.account_id
-            || (file.account_id.is_none() && file.binding_generation.is_none())
-            || account.is_some_and(|a| a.binding_generation != file.binding_generation)
+            || binding.is_none()
+            || binding != file.binding_generation
         {
             return Err(stale_file_owner());
         }
@@ -1786,22 +1840,18 @@ impl CodexUdsClient {
             // the live fleet workspace and ABI2 binding after the asynchronous lookup.
             let payload = serde_json::to_vec(prepared_envelope)
                 .map_err(|e| GatewayError::Upstream(format!("serialize codex envelope: {e}")))?;
+            let binding = prepared_envelope
+                .account
+                .as_ref()
+                .filter(|_| shared)
+                .and_then(|account| account.binding_generation);
             self.verify_response_owner(vm, owner, prepared_envelope.account.as_ref())?;
-            self.verify_file_owner(vm, file, prepared_envelope.account.as_ref())?;
-            let dedicated = if shared {
-                None
-            } else {
-                owner
-                    .map(|owner| (&owner.account_id, stale_response_owner as fn() -> _))
-                    .or(file.map(|file| (&file.account_id, stale_file_owner as fn() -> _)))
-            };
-            let credential = if let Some((account_id, stale)) = dedicated {
-                let credential = self
-                    .dedicated_credential_workspace(vm)
-                    .await
-                    .map_err(|_| stale())?;
-                if credential.is_some() && credential != *account_id {
-                    return Err(stale());
+            self.verify_file_owner(vm, file, binding)?;
+            let dedicated = owner.filter(|_| !shared);
+            let credential = if let Some(owner) = dedicated {
+                let credential = self.dedicated_credential_workspace(vm).await?;
+                if credential.is_some() && credential != owner.account_id {
+                    return Err(stale_response_owner());
                 }
                 credential
             } else {
@@ -1809,30 +1859,17 @@ impl CodexUdsClient {
             };
             let remote_workspace = dedicated
                 .filter(|_| credential.is_none())
-                .and_then(|(account_id, _)| account_id.as_deref());
-            let connection = match self
+                .and_then(|owner| owner.account_id.as_deref());
+            let connection = self
                 .checkout_or_dial_vm(vm, &target.socket_path, remote_workspace)
-                .await
-            {
-                // The dialer only blocks when the slot no longer holds the pinned workspace.
-                Err(GatewayError::Blocked { .. }) if owner.is_none() && file.is_some() => {
-                    return Err(stale_file_owner());
-                }
-                other => other?,
-            };
-            if let Some((_, stale)) = dedicated
-                && self
-                    .dedicated_credential_workspace(vm)
-                    .await
-                    .map_err(|_| stale())?
-                    != credential
-            {
-                return Err(stale());
+                .await?;
+            if dedicated.is_some() && self.dedicated_credential_workspace(vm).await? != credential {
+                return Err(stale_response_owner());
             }
             // A gate handshake or pooled sender checkout can outlive the slot binding.
             // Keep the original target/token and leave no await before send_request.
             self.verify_response_owner(vm, owner, prepared_envelope.account.as_ref())?;
-            self.verify_file_owner(vm, file, prepared_envelope.account.as_ref())?;
+            self.verify_file_owner(vm, file, binding)?;
             let mut resp = self
                 .send_uds_request_on_connection(
                     connection,
@@ -1926,23 +1963,41 @@ impl CodexUdsClient {
         env_generation: u64,
         request_id: Option<&str>,
         body: Option<&serde_json::Value>,
+        file: Option<&CodexFileOwnership>,
         headers: &BTreeMap<String, String>,
         first_byte_timeout: Duration,
         stream_idle_timeout: Duration,
     ) -> Result<CodexUpstreamResponse, GatewayError> {
-        self.dispatch_bound_account_op(
-            vm,
-            account_ref,
-            op,
-            env_generation,
-            None,
-            request_id,
-            body,
-            headers,
-            first_byte_timeout,
-            stream_idle_timeout,
-        )
-        .await
+        let binding = file
+            .filter(|_| self.is_shared_target(vm) && self.resolve_http_mock_url(vm).is_none())
+            .and_then(|file| file.binding_generation);
+        self.verify_file_owner(vm, file, binding)?;
+        let mut resp = self
+            .dispatch_bound_account_op(
+                vm,
+                account_ref,
+                op,
+                env_generation,
+                binding,
+                request_id,
+                body,
+                headers,
+                first_byte_timeout,
+                stream_idle_timeout,
+            )
+            .await?;
+        if binding.is_some() && resp.status == StatusCode::CONFLICT {
+            let raw = resp
+                .body
+                .collect_bounded(MAX_MISMATCH_BODY_BYTES)
+                .await
+                .unwrap_or_default();
+            if body_is_account_binding_changed(&raw) {
+                return Err(stale_file_owner());
+            }
+            resp.body = CodexBodyStream::Buffered(Some(raw));
+        }
+        Ok(resp)
     }
 
     /// `binding_generation` survives the `env_generation` retries below, so the kernel refuses
@@ -2397,9 +2452,8 @@ impl CodexUdsClient {
         Ok((resp, binding))
     }
 
-    /// Forward a Codex 3-stage file upload to `POST /internal/v1/codex/files` (ABI 1) or
-    /// `POST /internal/v1/accounts/{ref}/files` (ABI 2), checking the kernel `files_upload`
-    /// capability before dispatch.
+    /// Forward a Codex 3-stage file upload to `POST /internal/v1/accounts/{ref}/files`, checking
+    /// the kernel `files_upload` capability before dispatch.
     pub async fn dispatch_file_upload(
         &self,
         vm: &VmRuntimeRecord,
@@ -2408,44 +2462,43 @@ impl CodexUdsClient {
         stream_idle_timeout: Duration,
     ) -> Result<CodexFileUploadOutcome, CodexKernelFeatureError> {
         let target = self.resolve_codex_target(vm);
+        // A dedicated kernel cannot tell which login received the file, so nothing could safely
+        // reference it afterwards.
+        if !target.is_shared {
+            return Err(CodexKernelFeatureError::UnsupportedCapability {
+                capability: CODEX_CAP_FILES_UPLOAD,
+                detail: "file uploads require the shared kernel".to_owned(),
+            });
+        }
         self.ensure_capability(vm, &target, CODEX_CAP_FILES_UPLOAD, first_byte_timeout)
             .await?;
 
         let acct_clean = req.account_ref.trim();
-        let (path, mut env_gen, binding_gen) = if target.is_shared {
-            if !is_valid_codex_account_ref(acct_clean) {
-                return Err(CodexKernelFeatureError::InvalidRequest(
-                    "invalid Codex account_ref for file upload".to_owned(),
-                ));
-            }
-            let fetched = self
-                .resolve_shared_account_generations(
-                    &target.socket_path,
-                    target.token.as_deref(),
-                    acct_clean,
-                    false,
-                )
-                .await;
-            let resolved_env = req
-                .env_generation
-                .filter(|&g| g >= 1)
-                .or_else(|| fetched.map(|(g, _)| g))
-                .unwrap_or(1);
-            let resolved_binding = req
-                .binding_generation
-                .or_else(|| fetched.and_then(|(_, b)| b));
-            (
-                format!("/internal/v1/accounts/{acct_clean}/files"),
-                resolved_env,
-                resolved_binding,
+        if !is_valid_codex_account_ref(acct_clean) {
+            return Err(CodexKernelFeatureError::InvalidRequest(
+                "invalid Codex account_ref for file upload".to_owned(),
+            ));
+        }
+        let fetched = self
+            .resolve_shared_account_generations(
+                &target.socket_path,
+                target.token.as_deref(),
+                acct_clean,
+                true,
             )
-        } else {
-            (
-                CODEX_KERNEL_FILES_PATH.to_owned(),
-                req.env_generation.unwrap_or(1).max(1),
-                req.binding_generation,
-            )
-        };
+            .await;
+        let binding_gen = req
+            .binding_generation
+            .or_else(|| fetched.and_then(|(_, binding)| binding))
+            .ok_or_else(|| CodexKernelFeatureError::KernelUnavailable {
+                detail: "the kernel did not report the account binding".to_owned(),
+            })?;
+        let mut env_gen = req
+            .env_generation
+            .filter(|&g| g >= 1)
+            .or_else(|| fetched.map(|(g, _)| g))
+            .unwrap_or(1);
+        let path = format!("/internal/v1/accounts/{acct_clean}/files");
 
         let build_req = |cur_env_gen: u64| -> Result<(HeaderMap, Bytes), CodexKernelFeatureError> {
             let mut hdrs = HeaderMap::new();
@@ -2486,26 +2539,22 @@ impl CodexUdsClient {
                         })?;
                         hdrs.insert(HeaderName::from_static("x-kin-use-case"), uc_hv);
                     }
-                    if target.is_shared {
-                        hdrs.insert(
-                            HeaderName::from_static("x-kin-account-ref"),
-                            HeaderValue::from_str(acct_clean).map_err(|_| {
-                                CodexKernelFeatureError::InvalidRequest(
-                                    "invalid x-kin-account-ref".to_owned(),
-                                )
-                            })?,
-                        );
-                        hdrs.insert(
-                            HeaderName::from_static("x-kin-env-generation"),
-                            HeaderValue::from_str(&cur_env_gen.to_string()).unwrap(),
-                        );
-                        if let Some(bg) = binding_gen {
-                            hdrs.insert(
-                                HeaderName::from_static("x-kin-binding-generation"),
-                                HeaderValue::from_str(&bg.to_string()).unwrap(),
-                            );
-                        }
-                    }
+                    hdrs.insert(
+                        HeaderName::from_static("x-kin-account-ref"),
+                        HeaderValue::from_str(acct_clean).map_err(|_| {
+                            CodexKernelFeatureError::InvalidRequest(
+                                "invalid x-kin-account-ref".to_owned(),
+                            )
+                        })?,
+                    );
+                    hdrs.insert(
+                        HeaderName::from_static("x-kin-env-generation"),
+                        HeaderValue::from(cur_env_gen),
+                    );
+                    hdrs.insert(
+                        HeaderName::from_static("x-kin-binding-generation"),
+                        HeaderValue::from(binding_gen),
+                    );
                     let effective_ct = content_type
                         .as_deref()
                         .map(str::trim)
@@ -2534,26 +2583,16 @@ impl CodexUdsClient {
                         obj.entry("request_id".to_owned())
                             .or_insert_with(|| serde_json::Value::String(rid.to_owned()));
                     }
-                    if target.is_shared {
-                        let mut acct_obj = serde_json::Map::new();
-                        acct_obj.insert(
-                            "ref".to_owned(),
-                            serde_json::Value::String(acct_clean.to_owned()),
-                        );
-                        acct_obj.insert(
-                            "env_generation".to_owned(),
-                            serde_json::Value::from(cur_env_gen),
-                        );
-                        if let Some(bg) = binding_gen {
-                            acct_obj.insert(
-                                "binding_generation".to_owned(),
-                                serde_json::Value::from(bg),
-                            );
-                        }
-                        obj.insert("account".to_owned(), serde_json::Value::Object(acct_obj));
-                        obj.remove("env_generation");
-                        obj.remove("binding_generation");
-                    }
+                    obj.insert(
+                        "account".to_owned(),
+                        serde_json::json!({
+                            "ref": acct_clean,
+                            "env_generation": cur_env_gen,
+                            "binding_generation": binding_gen,
+                        }),
+                    );
+                    obj.remove("env_generation");
+                    obj.remove("binding_generation");
                     let body_bytes = Bytes::from(
                         serde_json::to_vec(&serde_json::Value::Object(obj)).map_err(|e| {
                             CodexKernelFeatureError::InvalidRequest(format!(
@@ -2581,17 +2620,14 @@ impl CodexUdsClient {
             )
             .await?;
 
-        if target.is_shared
-            && resp.status == StatusCode::CONFLICT
-            && header_upstream_sent_is_zero(&resp.headers)
-        {
+        if resp.status == StatusCode::CONFLICT && header_upstream_sent_is_zero(&resp.headers) {
             let err_bytes = resp
                 .body
                 .collect_bounded(MAX_MISMATCH_BODY_BYTES)
                 .await
                 .unwrap_or_default();
             if body_is_account_generation_mismatch(&err_bytes) {
-                if let Some((next_gen, next_binding)) = self
+                if let Some((next_gen, _)) = self
                     .resolve_shared_account_generations(
                         &target.socket_path,
                         target.token.as_deref(),
@@ -2618,7 +2654,7 @@ impl CodexUdsClient {
                         return Ok(CodexFileUploadOutcome {
                             response: retry_resp,
                             env_generation: env_gen,
-                            binding_generation: req.binding_generation.or(next_binding),
+                            binding_generation: Some(binding_gen),
                         });
                     }
                 }
@@ -2630,14 +2666,14 @@ impl CodexUdsClient {
                     body: CodexBodyStream::Buffered(Some(err_bytes)),
                 },
                 env_generation: env_gen,
-                binding_generation: binding_gen,
+                binding_generation: Some(binding_gen),
             });
         }
 
         Ok(CodexFileUploadOutcome {
             response: resp,
             env_generation: env_gen,
-            binding_generation: binding_gen,
+            binding_generation: Some(binding_gen),
         })
     }
 
