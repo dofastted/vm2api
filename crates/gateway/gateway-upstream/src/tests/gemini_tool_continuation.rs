@@ -1,5 +1,55 @@
 use super::*;
 
+#[test]
+fn gemini_continuation_requires_one_idle_owner_and_a_complete_batch() {
+    let store = crate::unified::GeminiToolContinuationStore::new();
+    let scoped = store.scoped(Some("user:one"), "pool", "key", "session");
+    let call = |id: &str| gateway_platform::gemini_native::GeminiObservedToolCall {
+        call_id: id.to_owned(),
+        raw_call_id: Some(format!("raw_{id}")),
+        name: "read".into(),
+    };
+    let ids = ["raw_second".to_owned(), "first".to_owned()];
+    let batch = [call("first"), call("second")];
+    scoped.record("a", "conv_one", None, "parent", &batch, &[]);
+    assert!(scoped.resolve_by_call_ids(&ids[..1]).is_none());
+    assert!(
+        scoped
+            .resolve_by_call_ids(&["first".into(), "raw_first".into()])
+            .is_none()
+    );
+    for other in [
+        store.scoped(Some("user:two"), "pool", "key", "session"),
+        store.scoped(Some("user:one"), "pool", "other", "session"),
+        store.scoped(Some("user:one"), "pool", "key", "other"),
+    ] {
+        assert!(other.resolve_by_call_ids(&ids).is_none());
+        other.record("b", "conv_two", None, "other", &batch, &[]);
+        assert_eq!(other.resolve_by_call_ids(&ids).unwrap().account_id, "b");
+    }
+    assert_eq!(
+        scoped.resolve_by_call_ids(&ids).unwrap().conversation_id,
+        "conv_one"
+    );
+    scoped.record("a", "conv_two", None, "other", &[call("first")], &[]);
+    assert!(scoped.resolve_by_call_ids(&ids).is_none());
+    assert!(scoped.resolve_by_call_ids(&ids[1..]).is_none());
+
+    let lineage = crate::unified::GeminiConversationLineageStore::default();
+    let lease = lineage.reserve_conv_inflight("a", "conv_one").unwrap();
+    assert!(lineage.reserve_conv_inflight("a", "conv_one").is_none());
+    assert_ne!(
+        lineage
+            .resolve_conversation_id("a", "conv_one", &[], false, true, &ids[..1], 1, None)
+            .routed_conv_id,
+        "conv_one"
+    );
+    drop(lease);
+    assert!(lineage.reserve_conv_inflight("a", "conv_one").is_some());
+    lineage.mark_conv_conflicted("a", "conv_one", "conv_one");
+    assert!(lineage.reserve_conv_inflight("a", "conv_one").is_none());
+}
+
 pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_protocols_and_3_meta_shapes()
  {
     #[derive(Clone)]
@@ -422,6 +472,7 @@ pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_pro
     assert!(
         runner
             .gemini_tool_continuations()
+            .scoped(Some("user:user_1"), "__virtual_gemini__", "ak_gem_cont", "")
             .resolve_by_conv_id("conv_anth_1")
             .is_none()
     );
@@ -863,18 +914,21 @@ pub(super) async fn gemini_tool_continuation_negative_guards_never_false_fold() 
     };
 
     let seed_binding = |call_id: &str, acct: &str| {
-        runner.gemini_tool_continuations().record(
-            acct,
-            "conv_neg_1",
-            Some("sess_neg"),
-            "req-parent-neg",
-            &[gateway_platform::gemini_native::GeminiObservedToolCall {
-                call_id: call_id.to_owned(),
-                raw_call_id: Some(call_id.to_owned()),
-                name: "read_file".to_owned(),
-            }],
-            &[],
-        );
+        runner
+            .gemini_tool_continuations()
+            .scoped(Some("user:user_1"), "__virtual_gemini__", "ak_neg", "")
+            .record(
+                acct,
+                "conv_neg_1",
+                Some("sess_neg"),
+                "req-parent-neg",
+                &[gateway_platform::gemini_native::GeminiObservedToolCall {
+                    call_id: call_id.to_owned(),
+                    raw_call_id: Some(call_id.to_owned()),
+                    name: "read_file".to_owned(),
+                }],
+                &[],
+            );
     };
     let run_tool_result_turn = |req_id: &'static str, call_id: &'static str| {
         let runner = &runner;
@@ -2143,6 +2197,10 @@ pub(super) async fn gemini_cold_start_400_self_heals_once_on_same_slot_without_r
     enum MismatchMode {
         Http400Batch,
         PreCommitSseNoMatch,
+        Ownership,
+        ResumeAfterFailover,
+        DifferentAccount,
+        DifferentSession,
     }
 
     for (stream, mode) in [
@@ -2150,7 +2208,17 @@ pub(super) async fn gemini_cold_start_400_self_heals_once_on_same_slot_without_r
         (true, MismatchMode::Http400Batch),
         (false, MismatchMode::PreCommitSseNoMatch),
         (true, MismatchMode::PreCommitSseNoMatch),
+        (false, MismatchMode::ResumeAfterFailover),
+        (false, MismatchMode::DifferentAccount),
+        (false, MismatchMode::DifferentSession),
+        (false, MismatchMode::Ownership),
     ] {
+        let failover = matches!(
+            mode,
+            MismatchMode::ResumeAfterFailover
+                | MismatchMode::DifferentAccount
+                | MismatchMode::DifferentSession
+        );
         let stale_base_conv_id =
             gateway_platform::gemini_native::derive_scoped_gemini_conversation_id_with_reset(
                 Some("user:user_cold_v2"),
@@ -2175,6 +2243,7 @@ pub(super) async fn gemini_cold_start_400_self_heals_once_on_same_slot_without_r
                         let seen = Arc::clone(&seen);
                         let stale_base = stale_base.clone();
                         async move {
+                            let first_account = req.uri().path().contains("/accounts/gem-first/");
                             let reset_hdr = req
                                 .headers()
                                 .get("x-craggemini-session-reset")
@@ -2195,8 +2264,38 @@ pub(super) async fn gemini_cold_start_400_self_heals_once_on_same_slot_without_r
                                 conv_id: conv_id.clone(),
                                 reset_hdr,
                             });
+                            let ownership_error = br#"{"error":{"code":400,"message":"tool results do not belong to the requested conversation","details":[{"reason":"unmatched_tool_result"}]}}"#;
+                            if failover {
+                                let seen = seen.lock().unwrap();
+                                let (status, content_type, body) = if first_account {
+                                    (429, "application/json", Bytes::from_static(br#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}"#))
+                                } else if seen.len() == 2 {
+                                    (200, "text/event-stream", Bytes::from_static(concat!(
+                                        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call_cold_1\",\"name\":\"read_file\",\"args\":{\"path\":\"foo.rs\"}}}]},\"finishReason\":\"STOP\"}]}\n\n",
+                                        "event: kin_provider_result\ndata: {\"awaiting_tool_results\":true}\n\ndata: [DONE]\n\n"
+                                    ).as_bytes()))
+                                } else if seen.get(1).is_some_and(|prior| conv_id == prior.conv_id)
+                                {
+                                    (200, "text/event-stream", Bytes::from_static(b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"OK\"}]},\"finishReason\":\"STOP\"}]}\n\n"))
+                                } else {
+                                    (400, "application/json", Bytes::from_static(ownership_error))
+                                };
+                                return Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(status)
+                                        .header("content-type", content_type)
+                                        .body(http_body_util::Full::new(body))
+                                        .unwrap(),
+                                );
+                            }
                             if conv_id == stale_base {
                                 return match mode {
+                                    MismatchMode::Ownership => Ok(Response::builder()
+                                        .status(StatusCode::BAD_REQUEST)
+                                        .header("content-type", "application/json")
+                                        .body(http_body_util::Full::new(Bytes::from_static(ownership_error)))
+                                        .unwrap()),
+                                    MismatchMode::ResumeAfterFailover | MismatchMode::DifferentAccount | MismatchMode::DifferentSession => unreachable!(),
                                     MismatchMode::Http400Batch => Ok::<_, Infallible>(
                                         Response::builder()
                                             .status(StatusCode::BAD_REQUEST)
@@ -2234,7 +2333,7 @@ pub(super) async fn gemini_cold_start_400_self_heals_once_on_same_slot_without_r
         });
 
         let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-        engine.bootstrap(BootstrapRequest {
+        let mut bootstrap = BootstrapRequest {
             controller_epoch: CompactString::const_new("ep-cold-heal"),
             role: Role::Leader,
             config_version: Some(1),
@@ -2290,20 +2389,53 @@ pub(super) async fn gemini_cold_start_400_self_heals_once_on_same_slot_without_r
             initial_telemetry: vec![],
             sticky_reset_watermarks: vec![],
             ..Default::default()
-        });
+        };
+        if failover {
+            let snap = &mut bootstrap.config_snapshot;
+            let mut first = snap.nodes[0].clone();
+            first.node_id = "gem-first".into();
+            first.node_key = "gemini_env:gem-first".into();
+            let mut member = snap.pools[0].members[0].clone();
+            member.node_id = first.node_id.clone();
+            member.node_key = first.node_key.clone();
+            snap.nodes[0].weight_tier = 5;
+            snap.pools[0].members[0].weight_tier_override = Some(5);
+            snap.nodes.push(first);
+            snap.pools[0].members.push(member);
+            let mut replacement = snap.nodes[0].clone();
+            replacement.node_id = "gem-replacement".into();
+            replacement.node_key = "gemini_env:gem-replacement".into();
+            replacement.enabled = false;
+            let mut member = snap.pools[0].members[0].clone();
+            member.node_id = replacement.node_id.clone();
+            member.node_key = replacement.node_key.clone();
+            snap.nodes.push(replacement);
+            snap.pools[0].members.push(member);
+        }
+        engine.bootstrap(bootstrap.clone());
         let mut fleet = MockFleetStore::default();
-        fleet.vms.insert(
-            "gem-cold".to_owned(),
-            Arc::new(VmRuntimeRecord {
-                vm_id: CompactString::const_new("gem-cold"),
-                node_key: CompactString::const_new("gemini_env:gem-cold"),
-                dataplane: CompactString::const_new("http_mock"),
-                account_id: Some(CompactString::const_new("gem-cold")),
-                proxy_url: Some(format!("http://{addr}")),
-                schedulable: true,
-                ..VmRuntimeRecord::default()
-            }),
-        );
+        for node in &bootstrap.config_snapshot.nodes {
+            fleet.vms.insert(
+                node.node_id.to_string(),
+                Arc::new(VmRuntimeRecord {
+                    vm_id: node.node_id.clone(),
+                    node_key: node.node_key.clone(),
+                    dataplane: CompactString::const_new("http_mock"),
+                    account_id: Some(
+                        if node.node_id == "gem-replacement"
+                            && !matches!(mode, MismatchMode::DifferentAccount)
+                        {
+                            "gem-cold".into()
+                        } else {
+                            node.node_id.clone()
+                        },
+                    ),
+                    proxy_url: Some(format!("http://{addr}")),
+                    schedulable: true,
+                    ..VmRuntimeRecord::default()
+                }),
+            );
+        }
         let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
         let runner = FailoverRunner::with_config(
             Arc::clone(&engine),
@@ -2319,7 +2451,7 @@ pub(super) async fn gemini_cold_start_400_self_heals_once_on_same_slot_without_r
             Arc::new(ApiDirectClient::default()),
             FailoverConfig {
                 delivery_mode: SseMode::Realtime,
-                max_accounts_per_request: 1,
+                max_accounts_per_request: bootstrap.config_snapshot.nodes.len(),
                 max_same_account_retries: 0,
                 ..Default::default()
             },
@@ -2363,10 +2495,56 @@ pub(super) async fn gemini_cold_start_400_self_heals_once_on_same_slot_without_r
             {"role": "assistant", "content": [{"type": "tool_use", "id": "call_cold_1", "name": "read_file", "input": {"path": "foo.rs"}}]},
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_cold_1", "content": "ok"}]}
         ]);
-        let out = runner
-            .execute_unified(make_req("req-cold-1", t1_messages))
-            .await
-            .unwrap();
+        if failover {
+            let first = runner
+                .execute_unified(make_req("req-before", serde_json::json!([t1_messages[0]])))
+                .await
+                .unwrap();
+            let UnifiedExecutionOutcome::Immediate(first) = first else {
+                panic!()
+            };
+            assert_eq!(first.status, StatusCode::OK);
+            assert_eq!(seen.lock().unwrap().len(), 2);
+            // Force a node switch independently of whether the account and session match.
+            bootstrap.config_snapshot.nodes[0].temp_unschedulable_until_ms =
+                Some(scheduler_core::now_ms() + 60_000);
+            bootstrap.config_snapshot.nodes[2].enabled = true;
+            engine.bootstrap(bootstrap);
+        }
+        let mut request = make_req("req-cold-1", t1_messages);
+        if matches!(mode, MismatchMode::DifferentSession) {
+            request
+                .headers
+                .insert("x-session-id", HeaderValue::from_static("other-session"));
+        }
+        let out = runner.execute_unified(request).await.unwrap();
+        if failover || matches!(mode, MismatchMode::Ownership) {
+            let UnifiedExecutionOutcome::Immediate(resp) = out else {
+                panic!()
+            };
+            let cap = seen.lock().unwrap();
+            if matches!(mode, MismatchMode::Ownership) {
+                assert_eq!(cap.len(), 1);
+                assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+            } else if matches!(
+                mode,
+                MismatchMode::DifferentAccount | MismatchMode::DifferentSession
+            ) {
+                assert_eq!(cap.len(), 3);
+                if matches!(mode, MismatchMode::DifferentAccount) {
+                    assert!(cap[2].reset_hdr.is_some());
+                }
+                assert_ne!(cap[2].conv_id, cap[1].conv_id);
+                assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+            } else {
+                assert_eq!(cap[2].conv_id, cap[1].conv_id);
+                assert_eq!(cap.len(), 3);
+                assert!(cap[2].reset_hdr.is_none());
+                assert_eq!(resp.status, StatusCode::OK);
+            }
+            server.abort();
+            continue;
+        }
         match out {
             UnifiedExecutionOutcome::Immediate(resp) => {
                 assert_eq!(resp.status, StatusCode::OK);

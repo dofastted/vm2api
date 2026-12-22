@@ -1039,6 +1039,7 @@ pub struct GeminiToolContinuationEntry {
 pub(super) struct StoredContinuation {
     pub(super) entry: GeminiToolContinuationEntry,
     pub(super) seq: u64,
+    ambiguous: bool,
 }
 
 #[derive(Default)]
@@ -1090,7 +1091,18 @@ impl GeminiToolContinuationInner {
         seq: u64,
         now: Instant,
     ) {
-        map.insert(key.clone(), StoredContinuation { entry, seq });
+        let ambiguous = map.get(&key).is_some_and(|previous| {
+            now.duration_since(previous.entry.updated_at) <= GEMINI_TOOL_CONTINUATION_TTL
+                && (previous.ambiguous || previous.entry.conversation_id != entry.conversation_id)
+        });
+        map.insert(
+            key.clone(),
+            StoredContinuation {
+                entry,
+                seq,
+                ambiguous,
+            },
+        );
         order.push_back((key, seq));
         Self::prune_map(map, order, now);
     }
@@ -1098,7 +1110,8 @@ impl GeminiToolContinuationInner {
 
 #[derive(Default)]
 pub struct GeminiToolContinuationStore {
-    pub(super) inner: Mutex<GeminiToolContinuationInner>,
+    inner: Arc<Mutex<GeminiToolContinuationInner>>,
+    scope: String,
 }
 
 impl GeminiToolContinuationStore {
@@ -1106,44 +1119,47 @@ impl GeminiToolContinuationStore {
         Self::default()
     }
 
+    // Keep the shared capacity bound, but never let a caller's IDs overwrite or consume
+    // another caller's bindings. Account selection and reset generation can change per hop.
+    pub(crate) fn scoped(&self, owner: Option<&str>, pool: &str, key: &str, session: &str) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            scope: super::derive_scoped_gemini_conversation_id(
+                owner,
+                Some(pool),
+                Some(key),
+                "",
+                session,
+            ),
+        }
+    }
+
+    fn index_key(&self, id: &str) -> String {
+        format!("{}:{}", self.scope, id.trim())
+    }
+
     pub fn resolve_by_call_ids(&self, call_ids: &[String]) -> Option<GeminiToolContinuationEntry> {
-        if call_ids.is_empty() {
-            return None;
-        }
-        let Ok(mut guard) = self.inner.lock() else {
-            return None;
-        };
+        let guard = self.inner.lock().ok()?;
         let now = Instant::now();
+        let mut binding = None;
         for raw in call_ids {
-            let key = raw.trim();
-            if key.is_empty() {
-                continue;
+            let stored = guard.by_call_id.get(&self.index_key(raw))?;
+            let entry = &stored.entry;
+            if stored.ambiguous
+                || now.duration_since(entry.updated_at) > GEMINI_TOOL_CONTINUATION_TTL
+                || binding.is_some_and(|b: &GeminiToolContinuationEntry| {
+                    b.conversation_id != entry.conversation_id || b.account_id != entry.account_id
+                })
+            {
+                return None;
             }
-            let expired = guard.by_call_id.get(key).is_some_and(|s| {
-                now.duration_since(s.entry.updated_at) > GEMINI_TOOL_CONTINUATION_TTL
-            });
-            if expired {
-                guard.by_call_id.remove(key);
-                continue;
-            }
-            if guard.by_call_id.contains_key(key) {
-                let seq = guard.bump_seq();
-                let mut entry = guard.by_call_id.get(key).unwrap().entry.clone();
-                entry.updated_at = now;
-                let entry_ret = entry.clone();
-                let g = &mut *guard;
-                GeminiToolContinuationInner::upsert(
-                    &mut g.by_call_id,
-                    &mut g.by_call_id_order,
-                    key.to_owned(),
-                    entry,
-                    seq,
-                    now,
-                );
-                return Some(entry_ret);
-            }
+            binding = Some(entry);
         }
-        None
+        let entry = &guard
+            .by_conv_id
+            .get(&self.index_key(&binding?.conversation_id))?
+            .entry;
+        continuation_binding_matches_inbound(entry, call_ids, call_ids.len()).then(|| entry.clone())
     }
 
     pub fn resolve_by_conv_id(&self, conv_id: &str) -> Option<GeminiToolContinuationEntry> {
@@ -1151,21 +1167,22 @@ impl GeminiToolContinuationStore {
         if !is_valid_gemini_conversation_id(key) {
             return None;
         }
+        let key = self.index_key(key);
         let Ok(mut guard) = self.inner.lock() else {
             return None;
         };
         let now = Instant::now();
         let expired = guard
             .by_conv_id
-            .get(key)
+            .get(&key)
             .is_some_and(|s| now.duration_since(s.entry.updated_at) > GEMINI_TOOL_CONTINUATION_TTL);
         if expired {
-            guard.by_conv_id.remove(key);
+            guard.by_conv_id.remove(&key);
             return None;
         }
-        if guard.by_conv_id.contains_key(key) {
+        if guard.by_conv_id.contains_key(&key) {
             let seq = guard.bump_seq();
-            let mut entry = guard.by_conv_id.get(key).unwrap().entry.clone();
+            let mut entry = guard.by_conv_id.get(&key).unwrap().entry.clone();
             entry.updated_at = now;
             let entry_ret = entry.clone();
             let g = &mut *guard;
@@ -1194,31 +1211,14 @@ impl GeminiToolContinuationStore {
         let Ok(mut guard) = self.inner.lock() else {
             return;
         };
-        for consumed in consumed_call_ids {
-            let key = consumed.trim();
-            if !key.is_empty() {
-                guard.by_call_id.remove(key);
-            }
-        }
         let acct = account_id.trim();
         let conv = conversation_id.trim();
         if acct.is_empty() || !is_valid_gemini_conversation_id(conv) {
             return;
         }
+        self.remove_consumed(&mut guard, &[conv], consumed_call_ids);
         let now = Instant::now();
-        if let Some(prev) = guard.by_conv_id.get(conv).cloned() {
-            for prev_tc in &prev.entry.pending_tool_calls {
-                let cid = prev_tc.call_id.trim();
-                if !cid.is_empty() {
-                    guard.by_call_id.remove(cid);
-                }
-                if let Some(raw_id) = prev_tc.raw_call_id.as_deref().map(str::trim) {
-                    if !raw_id.is_empty() {
-                        guard.by_call_id.remove(raw_id);
-                    }
-                }
-            }
-        }
+        self.remove_conversation(&mut guard, conv);
         let entry = GeminiToolContinuationEntry {
             account_id: CompactString::from(acct),
             conversation_id: conv.to_owned(),
@@ -1236,7 +1236,7 @@ impl GeminiToolContinuationStore {
             GeminiToolContinuationInner::upsert(
                 &mut g.by_conv_id,
                 &mut g.by_conv_id_order,
-                conv.to_owned(),
+                self.index_key(conv),
                 entry.clone(),
                 conv_seq,
                 now,
@@ -1250,7 +1250,7 @@ impl GeminiToolContinuationStore {
                 GeminiToolContinuationInner::upsert(
                     &mut g.by_call_id,
                     &mut g.by_call_id_order,
-                    client_id.to_owned(),
+                    self.index_key(client_id),
                     entry.clone(),
                     seq,
                     now,
@@ -1263,7 +1263,7 @@ impl GeminiToolContinuationStore {
                     GeminiToolContinuationInner::upsert(
                         &mut g.by_call_id,
                         &mut g.by_call_id_order,
-                        raw_id.to_owned(),
+                        self.index_key(raw_id),
                         entry.clone(),
                         seq,
                         now,
@@ -1273,33 +1273,41 @@ impl GeminiToolContinuationStore {
         }
     }
 
+    fn remove_consumed(
+        &self,
+        guard: &mut GeminiToolContinuationInner,
+        conversation_ids: &[&str],
+        call_ids: &[String],
+    ) {
+        for id in call_ids {
+            let key = self.index_key(id);
+            if guard.by_call_id.get(&key).is_some_and(|stored| {
+                !stored.ambiguous
+                    && conversation_ids.contains(&stored.entry.conversation_id.as_str())
+            }) {
+                guard.by_call_id.remove(&key);
+            }
+        }
+    }
+
+    fn remove_conversation(&self, guard: &mut GeminiToolContinuationInner, cid: &str) {
+        if let Some(prev) = guard.by_conv_id.remove(&self.index_key(cid)) {
+            for call in prev.entry.pending_tool_calls {
+                self.remove_consumed(guard, &[cid], &[call.call_id]);
+                if let Some(raw) = call.raw_call_id {
+                    self.remove_consumed(guard, &[cid], &[raw]);
+                }
+            }
+        }
+    }
+
     pub fn clear(&self, conversation_ids: &[&str], call_ids: &[String]) {
         let Ok(mut guard) = self.inner.lock() else {
             return;
         };
-        for id in call_ids {
-            let key = id.trim();
-            if !key.is_empty() {
-                guard.by_call_id.remove(key);
-            }
-        }
+        self.remove_consumed(&mut guard, conversation_ids, call_ids);
         for cid in conversation_ids {
-            let key = cid.trim();
-            if !key.is_empty() {
-                if let Some(prev) = guard.by_conv_id.remove(key) {
-                    for prev_tc in &prev.entry.pending_tool_calls {
-                        let c = prev_tc.call_id.trim();
-                        if !c.is_empty() {
-                            guard.by_call_id.remove(c);
-                        }
-                        if let Some(raw_id) = prev_tc.raw_call_id.as_deref().map(str::trim) {
-                            if !raw_id.is_empty() {
-                                guard.by_call_id.remove(raw_id);
-                            }
-                        }
-                    }
-                }
-            }
+            self.remove_conversation(&mut guard, cid.trim());
         }
     }
 }
@@ -2814,12 +2822,17 @@ impl GeminiConversationLineageStore {
         }
         let mut guard = self.inner.lock().ok()?;
         let now = Instant::now();
-        Some(reserve_inflight_locked(
-            &self.inner,
-            &mut guard,
-            (acct, cid.to_owned()),
-            now,
-        ))
+        let key = (acct, cid.to_owned());
+        guard.prune_heads(now);
+        if guard.is_conv_inflight(&key, now)
+            || guard
+                .head_by_conv
+                .get(&key)
+                .is_some_and(|head| head.conflicted)
+        {
+            return None;
+        }
+        Some(reserve_inflight_locked(&self.inner, &mut guard, key, now))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2973,7 +2986,7 @@ impl GeminiConversationLineageStore {
             };
         }
 
-        if !draft_self_consistent {
+        if !draft_self_consistent && !base_inflight && !base_has_unmatched_pending_tools {
             return GeminiLineageResolution {
                 routed_conv_id: base.to_owned(),
                 branched: false,

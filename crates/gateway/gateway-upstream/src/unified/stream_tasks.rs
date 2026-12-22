@@ -1777,8 +1777,6 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             }
         }
     }
-    drop(stream_gemini_lineage_lease);
-
     if let Some(risk_platform) = risk_platform.filter(|_| saw_refusal) {
         let refusal_marker = if decoder
             .stop_details_category()
@@ -1920,6 +1918,8 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             &usage,
         )
     };
+    // Publish the new pending batch before a continuation can reserve this conversation.
+    drop(stream_gemini_lineage_lease);
     if target_channel == TargetChannel::GeminiCrag
         && !stream_is_ephemeral_probe
         && !is_gemini_compact

@@ -300,6 +300,37 @@ fn is_craggemini_stateful_tool_mismatch_400(
         || raw_error_json.is_some_and(contains_phrase)
 }
 
+fn craggemini_tool_retry_reason(
+    status: u16,
+    code: Option<&str>,
+    message: &str,
+    raw_error_json: Option<&str>,
+) -> Option<&'static str> {
+    if !is_craggemini_stateful_tool_mismatch_400(status, code, message, raw_error_json) {
+        return None;
+    }
+    // Ownership is checked across conversations. A new branch cannot release the original IDs.
+    let contains = |phrase: &str| {
+        [Some(message), raw_error_json, code]
+            .into_iter()
+            .flatten()
+            .any(|text| text.to_ascii_lowercase().contains(phrase))
+    };
+    if contains("tool results do not belong to the requested conversation") {
+        return None;
+    }
+    if contains("unmatched_tool_result") {
+        return Some("unmatched_tool_result");
+    }
+    if contains("no matching pending tool") {
+        return Some("no_matching_pending_tool");
+    }
+    if contains("no matching call in this conversation") {
+        return Some("no_matching_call");
+    }
+    Some("tool_batch_size_mismatch")
+}
+
 pub use gateway_proto::convert::InboundEndpointKind;
 
 use gateway_proto::convert::{
@@ -472,6 +503,7 @@ impl FailoverRunner {
             continuation_call_ids,
             trailing_tool_result_count,
             has_trailing_tool_results,
+            gemini_cont_store,
             direct_continuation_binding,
             gemini_prefix_seed,
             gemini_owner_scope_str,
@@ -1795,6 +1827,7 @@ impl FailoverRunner {
                             gemini_state_mismatch_retry_salt,
                             gemini_owner_scope_str: &gemini_owner_scope_str,
                             effective_pre_session_id: &effective_pre_session_id,
+                            gemini_cont_store: &gemini_cont_store,
                             direct_continuation_binding: &direct_continuation_binding,
                             continuation_call_ids: &continuation_call_ids,
                             trailing_tool_result_count,
@@ -1985,7 +2018,7 @@ impl FailoverRunner {
                                     UnifiedAttemptFailureAction::ReturnImmediate(resp) => {
                                         if !is_gemini_compact {
                                             clear_gemini_continuation_ids(
-                                                self.gemini_tool_continuations(),
+                                                &gemini_cont_store,
                                                 None,
                                                 attempt_continuation_binding
                                                     .as_ref()
@@ -2269,7 +2302,7 @@ impl FailoverRunner {
                                         && !is_gemini_compact
                                     {
                                         clear_gemini_continuation_ids(
-                                            self.gemini_tool_continuations(),
+                                            &gemini_cont_store,
                                             None,
                                             attempt_continuation_binding
                                                 .as_ref()
@@ -2869,12 +2902,8 @@ impl FailoverRunner {
                         && gemini_state_mismatch_retry_salt.is_none()
                         && attempt_base_gemini_conv_id.is_some()
                         && attempt_draft_tool_validation.is_self_consistent()
-                        && is_craggemini_stateful_tool_mismatch_400(
-                            up_status.as_u16(),
-                            None,
-                            &err_text,
-                            None,
-                        )
+                        && let Some(first_error_code) =
+                            craggemini_tool_retry_reason(up_status.as_u16(), None, &err_text, None)
                     {
                         if let Some(base_cid) = attempt_base_gemini_conv_id.as_deref() {
                             let conflicted_cid =
@@ -2890,6 +2919,7 @@ impl FailoverRunner {
                             request_id = %ctx.request_id,
                             env_id = %node.node_id,
                             status = up_status.as_u16(),
+                            first_error_code,
                             "craggemini returned stateful tool mismatch 400 for self-consistent draft; retrying once on same slot with isolated branch conversation_id"
                         );
                         continue;
@@ -3924,6 +3954,7 @@ impl FailoverRunner {
                                         attempt_persona_mask: &attempt_persona_mask,
                                         attempt_persona_hide: &attempt_persona_hide,
                                         session_acp: &session_acp,
+                                        gemini_cont_store: &gemini_cont_store,
                                         attempt_continuation_binding: &attempt_continuation_binding,
                                         attempt_continuation_call_ids:
                                             &attempt_continuation_call_ids,
@@ -3955,7 +3986,7 @@ impl FailoverRunner {
                                 && gemini_state_mismatch_retry_salt.is_none()
                                 && attempt_base_gemini_conv_id.is_some()
                                 && attempt_draft_tool_validation.is_self_consistent()
-                                && is_craggemini_stateful_tool_mismatch_400(
+                                && let Some(first_error_code) = craggemini_tool_retry_reason(
                                     err.status,
                                     Some(err.code.as_str()),
                                     &err.message,
@@ -3977,6 +4008,7 @@ impl FailoverRunner {
                                     request_id = %ctx.request_id,
                                     env_id = %node.node_id,
                                     status = err.status,
+                                    first_error_code,
                                     "craggemini non-stream returned stateful tool mismatch 400; retrying once on same slot with isolated branch conversation_id"
                                 );
                                 continue;
@@ -4185,7 +4217,7 @@ impl FailoverRunner {
                                         && !is_gemini_compact
                                     {
                                         clear_gemini_continuation_ids(
-                                            self.gemini_tool_continuations(),
+                                            &gemini_cont_store,
                                             None,
                                             attempt_continuation_binding
                                                 .as_ref()
@@ -4639,7 +4671,7 @@ impl FailoverRunner {
                                         && !is_gemini_compact
                                     {
                                         clear_gemini_continuation_ids(
-                                            self.gemini_tool_continuations(),
+                                            &gemini_cont_store,
                                             None,
                                             attempt_continuation_binding
                                                 .as_ref()
@@ -4870,7 +4902,7 @@ impl FailoverRunner {
                                 && gemini_state_mismatch_retry_salt.is_none()
                                 && attempt_base_gemini_conv_id.is_some()
                                 && attempt_draft_tool_validation.is_self_consistent()
-                                && is_craggemini_stateful_tool_mismatch_400(
+                                && let Some(first_error_code) = craggemini_tool_retry_reason(
                                     err.status,
                                     Some(err.code.as_str()),
                                     &err.message,
@@ -4892,6 +4924,7 @@ impl FailoverRunner {
                                     request_id = %ctx.request_id,
                                     env_id = %node.node_id,
                                     status = err.status,
+                                    first_error_code,
                                     "craggemini pre-commit stream returned stateful tool mismatch 400; retrying once on same slot with isolated branch conversation_id"
                                 );
                                 continue;
@@ -5187,7 +5220,7 @@ impl FailoverRunner {
                     let (tx, rx) = mpsc::channel::<Bytes>(self.config().stream_channel_capacity);
                     let id_map = draft.id_map.clone();
                     let prev_store = Arc::clone(self.previous_responses());
-                    let gemini_cont_store = Arc::clone(self.gemini_tool_continuations());
+                    let gemini_cont_store = Arc::clone(&gemini_cont_store);
                     let gemini_lineage_store = Arc::clone(self.gemini_conversation_lineage());
                     let gemini_preset_store = Arc::clone(self.gemini_session_presets());
                     let stream_frozen_preset = slot_ctx.persona_preset.clone();

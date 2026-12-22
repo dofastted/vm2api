@@ -96,6 +96,7 @@ pub(super) struct AttemptPrepInput<'a> {
     pub(super) gemini_compact_trim_pass: u8,
     pub(super) gemini_state_mismatch_retry_salt: Option<u8>,
     pub(super) gemini_owner_scope_str: &'a Option<String>,
+    pub(super) gemini_cont_store: &'a super::GeminiToolContinuationStore,
     pub(super) effective_pre_session_id: &'a Option<CompactString>,
     pub(super) direct_continuation_binding: &'a Option<GeminiToolContinuationEntry>,
     pub(super) continuation_call_ids: &'a [String],
@@ -146,6 +147,7 @@ impl FailoverRunner {
             gemini_compact_trim_pass,
             gemini_state_mismatch_retry_salt,
             gemini_owner_scope_str,
+            gemini_cont_store,
             effective_pre_session_id,
             direct_continuation_binding,
             continuation_call_ids,
@@ -283,12 +285,10 @@ impl FailoverRunner {
             None
         };
 
-        // Resolve account-scoped CRAGGemini tool-continuation binding and pin exact `conversation_id`.
-        // Never bind to a prior continuation on an active account switch (`sticky_switched`) or
-        // on a reactive cold-start state-mismatch retry (`gemini_state_mismatch_retry_salt`).
-        let attempt_continuation_binding = if target_channel == TargetChannel::GeminiCrag
+        // A stand-in or later hop may still be the account that issued the entire batch.
+        // Only an explicit match can override a switch. An isolated retry must stay isolated.
+        let candidate = if target_channel == TargetChannel::GeminiCrag
             && !is_gemini_compact
-            && !sticky_switched
             && gemini_state_mismatch_retry_salt.is_none()
         {
             direct_continuation_binding
@@ -296,11 +296,14 @@ impl FailoverRunner {
                 .filter(|b| b.account_id == slot_ctx.account_id)
                 .cloned()
                 .or_else(|| {
-                    if !has_trailing_tool_results {
+                    if sticky_switched
+                        || !has_trailing_tool_results
+                        || !continuation_call_ids.is_empty()
+                    {
                         return None;
                     }
                     let scoped_conv_id = attempt_base_gemini_conv_id.as_deref()?;
-                    self.gemini_tool_continuations()
+                    gemini_cont_store
                         .resolve_by_conv_id(scoped_conv_id)
                         .filter(|b| {
                             b.account_id == slot_ctx.account_id
@@ -314,6 +317,31 @@ impl FailoverRunner {
         } else {
             None
         };
+        let (attempt_continuation_binding, continuation_lease) = candidate
+            .and_then(|binding| {
+                let lease = self.gemini_conversation_lineage().reserve_conv_inflight(
+                    slot_ctx.account_id.as_str(),
+                    &binding.conversation_id,
+                )?;
+                // The previous turn can settle while this request waits for its scheduler slot.
+                let current = if continuation_call_ids.is_empty() {
+                    gemini_cont_store.resolve_by_conv_id(&binding.conversation_id)
+                } else {
+                    gemini_cont_store.resolve_by_call_ids(continuation_call_ids)
+                }?;
+                (current.account_id == binding.account_id
+                    && current.conversation_id == binding.conversation_id
+                    && current.parent_request_id == binding.parent_request_id
+                    && current.pending_tool_calls == binding.pending_tool_calls)
+                    .then_some((current, lease))
+            })
+            .unzip();
+
+        if target_channel == TargetChannel::GeminiCrag {
+            // Resetting the issuing conversation would discard its pending state in the kernel.
+            // Recompute on every hop so an isolated retry still gets normal switch handling.
+            slot_ctx.slot_switched = sticky_switched && attempt_continuation_binding.is_none();
+        }
 
         let pre_tool_validation =
             if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
@@ -330,13 +358,13 @@ impl FailoverRunner {
         // onto deterministic `cs_<24hex>` `conversation_id`s without resetting shared `base_conv_id`.
         let (attempt_routed_gemini_conv_id, gemini_lineage_branched, attempt_gemini_lineage_lease) =
             if let Some(ref binding) = attempt_continuation_binding {
-                let lease = self
-                    .gemini_conversation_lineage()
-                    .reserve_conv_inflight(slot_ctx.account_id.as_str(), &binding.conversation_id);
-                (Some(binding.conversation_id.clone()), false, lease)
+                (
+                    Some(binding.conversation_id.clone()),
+                    false,
+                    continuation_lease,
+                )
             } else if let Some(ref base_cid) = attempt_base_gemini_conv_id {
-                let base_has_unmatched_pending_tools = self
-                    .gemini_tool_continuations()
+                let base_has_unmatched_pending_tools = gemini_cont_store
                     .resolve_by_conv_id(base_cid)
                     .is_some_and(|b| b.account_id == slot_ctx.account_id);
                 let resolved = self.gemini_conversation_lineage().resolve_conversation_id(
