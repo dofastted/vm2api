@@ -1516,9 +1516,13 @@ mod codex_lifecycle {
         }
     }
 
+    /// Runs with the slot id inside `power_on`, right before the runtime start.
+    pub(super) type BeforeStart = Box<dyn Fn(&str) + Send + Sync>;
+
     struct SupRuntime {
         sup: Arc<CodexKernelSupervisor>,
         routing: Value,
+        before_start: Option<BeforeStart>,
     }
     impl SlotRuntime for SupRuntime {
         fn start_ready<'a>(
@@ -1631,7 +1635,10 @@ mod codex_lifecycle {
         fn check_crag_license(&self, _vm: &JsObject) -> Result<(), StepError> {
             Ok(())
         }
-        fn fill_timezone<'a>(&'a self, _vm_id: &'a str) -> BoxFut<'a, ()> {
+        fn fill_timezone<'a>(&'a self, vm_id: &'a str) -> BoxFut<'a, ()> {
+            if let Some(hook) = &self.before_start {
+                hook(vm_id);
+            }
             Box::pin(async {})
         }
         fn wait_drained<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Result<(), StepError>> {
@@ -1749,6 +1756,14 @@ mod codex_lifecycle {
     }
 
     pub(super) fn build(root: &Path, sup: Arc<CodexKernelSupervisor>) -> Arc<SlotLifecycle> {
+        build_with(root, sup, None)
+    }
+
+    pub(super) fn build_with(
+        root: &Path,
+        sup: Arc<CodexKernelSupervisor>,
+        before_start: Option<BeforeStart>,
+    ) -> Arc<SlotLifecycle> {
         let clock = Arc::new(SystemClock);
         let root_str = root.to_string_lossy().to_string();
         let store = Arc::new(VmStore::new(root_str.clone(), clock.clone()));
@@ -1763,6 +1778,7 @@ mod codex_lifecycle {
             runtime: Arc::new(SupRuntime {
                 sup,
                 routing: json!({}),
+                before_start,
             }),
             exit: Arc::new(E2eExit(store.clone())),
             mirror: noop.clone(),
@@ -2589,4 +2605,117 @@ async fn exclusive_pass_recovers_per_slot_kernel_once_after_the_peer_exits() {
     notify().await;
     assert_eq!(outcomes.lock().len(), 2);
     assert_eq!(read_recorded_argvs(&argv_log).len(), 2);
+}
+
+/// #4891: a process that binds the slot's socket between the recovery's check and the start keeps
+/// it, even when it does not answer; a dead socket left in the same window is replaced.
+#[tokio::test]
+async fn recovery_leaves_a_socket_bound_right_before_the_start_alone() {
+    let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+    let root_guard = short_test_root("late-bind");
+    let root = root_guard.0.clone();
+    let argv_log = root.join("argv.log");
+    let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+    write_strict_mock_kernel(&bin, &argv_log);
+    let sup = per_slot_supervisor(&root, &bin);
+    let _kill = KillPerSlot(Arc::clone(&sup));
+    for id in ["vm-dead", "vm-late"] {
+        write_slot(
+            &root,
+            json!({"id": id, "platform": "openai", "status": "running", "runtime": {"type": "host"}}),
+        );
+        fs::create_dir_all(sup.per_slot_paths(id).run_dir).unwrap();
+    }
+
+    let late = Arc::new(Mutex::new(None));
+    let (paths_of, held) = (Arc::clone(&sup), Arc::clone(&late));
+    let bind = move |id: &str| {
+        let sock = paths_of.per_slot_paths(id).sock_path;
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        if id == "vm-late" {
+            *held.lock() = Some((listener, socket_stat_key(&sock)));
+        }
+    };
+    let lc = codex_lifecycle::build_with(&root, Arc::clone(&sup), Some(Box::new(bind)));
+    let out = recover_per_slot_codex_kernels(&sup, &lc).await;
+
+    assert_eq!(out.deferred, ["vm-late"], "{out:?}");
+    assert_eq!(out.started, ["vm-dead"], "{out:?}");
+    let late_key = late.lock().as_ref().unwrap().1;
+    assert!(late_key.is_some());
+    assert_eq!(
+        socket_stat_key(&sup.per_slot_paths("vm-late").sock_path),
+        late_key
+    );
+    assert_eq!(
+        read_recorded_argvs(&argv_log),
+        [vec![
+            sup.per_slot_paths("vm-dead").cfg_path.display().to_string()
+        ]]
+    );
+}
+
+/// #4891: a leader that boots next to a peer's load file starts nothing while the file keeps
+/// changing, and recovers without any notification once it stops, whatever the file says.
+#[tokio::test]
+async fn startup_recovery_resumes_once_the_peer_load_file_stops_changing() {
+    use crate::foreign_load::{ReaderTimings, foreign_load_path};
+    use crate::handover::{GatewayRole, HandoverCoordinator};
+
+    let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+    let timings = ReaderTimings {
+        interval: Duration::from_millis(20),
+        stale: Duration::from_secs(1),
+        gone: Duration::from_secs(1),
+    };
+    let future = |n: u64| json!({"at": now_ms() + 86_400_000 + n, "load": {}}).to_string();
+    for (tag, body, refreshes, role, recovers) in [
+        ("future", future(0), 30, GatewayRole::Leader, true),
+        ("corrupt", "{".to_owned(), 0, GatewayRole::Leader, true),
+        ("demoted", "{".to_owned(), 0, GatewayRole::Draining, false),
+    ] {
+        let root_guard = short_test_root(tag);
+        let root = root_guard.0.clone();
+        let argv_log = root.join("argv.log");
+        let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+        write_strict_mock_kernel(&bin, &argv_log);
+        write_slot(
+            &root,
+            json!({"id": "vm-1", "platform": "openai", "status": "running", "runtime": {"type": "host"}}),
+        );
+        let data = root.join("data");
+        let load_file = foreign_load_path(&data);
+        fs::create_dir_all(load_file.parent().unwrap()).unwrap();
+        fs::write(&load_file, body).unwrap();
+
+        let sup = per_slot_supervisor(&root, &bin);
+        let _kill = KillPerSlot(Arc::clone(&sup));
+        let lc = codex_lifecycle::build(&root, Arc::clone(&sup));
+        let coord = Arc::new(HandoverCoordinator::with_options(
+            GatewayRole::Leader,
+            None,
+            data,
+            true,
+            100,
+        ));
+        let recovery = tokio::spawn(startup_per_slot_recovery(
+            Arc::clone(&sup),
+            lc,
+            Arc::clone(&coord),
+            timings,
+        ));
+        // Longer than `stale + gone`.
+        for n in 1..=refreshes {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            fs::write(&load_file, future(n)).unwrap();
+        }
+        assert!(!argv_log.exists(), "{tag}: started next to a live peer");
+        coord.set_role(role);
+        tokio::time::timeout(Duration::from_secs(30), recovery)
+            .await
+            .unwrap_or_else(|_| panic!("{tag}: still waiting"))
+            .unwrap();
+        assert_eq!(sup.diagnose_kernel("vm-1").await.healthy, recovers, "{tag}");
+        assert_eq!(argv_log.exists(), recovers, "{tag}");
+    }
 }

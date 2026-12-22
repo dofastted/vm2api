@@ -21,8 +21,8 @@
 
 use crate::codex_cooldown_revalidation::CodexCooldownRevalidator;
 use crate::codex_supervisor::{
-    CodexKernelSupervisor, recycle_and_recover_codex_kernels, spawn_startup_per_slot_recovery,
-    spawn_startup_shared_reconcile,
+    CodexKernelSupervisor, recycle_and_recover_codex_kernels, spawn_startup_shared_reconcile,
+    startup_per_slot_recovery,
 };
 use crate::config::{DataplanePlatforms, GatewayConfig};
 use crate::cp_routes::CpRoutesState;
@@ -49,6 +49,7 @@ use crate::cp_wire::plugins::{GatewayOpenAiDegradedWorld, GatewayPlugins, LatePl
 use crate::cp_wire::retention::{Retention, RetentionConfig};
 use crate::cp_wire::slots::{ResyncCallback, SlotAssembleInputs, SlotPlane, slot_env};
 use crate::cp_wire::telemetry::{LiveSources, WorkerHealthCache};
+use crate::foreign_load::ReaderTimings;
 use crate::handover::{GatewayRole, HandoverCoordinator};
 use crate::proxy::{GatewayHttpState, GatewayRuntimeMeta, build_gateway_router};
 use crate::route_manifest::RouteOwnership;
@@ -1164,11 +1165,12 @@ impl ControlPlaneRuntime {
                 local_codex_vms,
                 (*routing.current()).clone(),
             );
-            spawn_startup_per_slot_recovery(
+            tokio::spawn(startup_per_slot_recovery(
                 Arc::clone(&codex_supervisor),
                 Arc::clone(&slot_plane.lifecycle),
-                handover.peer_may_be_draining(),
-            );
+                Arc::clone(&handover),
+                ReaderTimings::default(),
+            ));
         }
 
         let integration = IntegrationRuntime::new(
