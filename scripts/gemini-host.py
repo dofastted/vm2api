@@ -3867,9 +3867,17 @@ def _token_layout(raw):
     return getattr(raw, "name", TOKEN_NAME), getattr(raw, "marker", None)
 
 
+def _runtime_token_layout(raw):
+    # AGY and CRAGGemini select solely by marker presence, including for old
+    # profiles whose only readable file has the unified name but no marker.
+    if getattr(raw, "marker", None) is not None:
+        return TOKEN_NAME_UNIFIED, b""
+    return TOKEN_NAME, None
+
+
 def _write_runtime_token(cli_fd, raw, uid):
     """Only for isolated runtime copies, which may be reused across logins."""
-    name, marker = _token_layout(raw)
+    name, marker = _runtime_token_layout(raw)
     _atomic_write_bytes_in_dir_fd(cli_fd, name, raw, mode=0o600, uid=uid)
     stale = []
     if marker is None:
@@ -10840,9 +10848,11 @@ class Host:
         _, new_bytes = updated
         if initial_bytes is not None and new_bytes == initial_bytes:
             return False
-        layout = _token_layout(new_bytes)
-        if isinstance(initial_bytes, _ProfileToken) and layout != _token_layout(initial_bytes):
-            return False
+        source_layout = _token_layout(new_bytes)
+        if isinstance(initial_bytes, _ProfileToken):
+            if source_layout != _runtime_token_layout(initial_bytes):
+                return False
+            source_layout = _token_layout(initial_bytes)
         profile_dir = self.directory / env["id"] / profile_name
         flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
         try:
@@ -10855,7 +10865,7 @@ class Host:
                 os.fchown(lock.fileno(), uid, uid)
                 fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
                 _, name, current, marker = read_profile_token(dir_fd, uid)
-                if (name, marker) != layout or current == new_bytes:
+                if (name, marker) != source_layout or current == new_bytes:
                     return False
                 if initial_bytes is not None and current != initial_bytes:
                     new_exp = self._token_expiry_ts(new_bytes)

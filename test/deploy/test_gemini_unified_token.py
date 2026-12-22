@@ -870,10 +870,10 @@ class SessionLayoutTests(unittest.TestCase):
         run.initialize_home(run.directory / "home")
         return run
 
-    def assert_layout(self, directory, name, marker):
+    def assert_layout(self, directory, name, marker, *, source=None):
         cli = directory / account.TOKEN_DIR
         self.assertEqual([n for n in host.TOKEN_NAMES if (cli / n).exists()], [name])
-        self.assertEqual((cli / name).read_bytes(), (self.fx.token_dir / name).read_bytes())
+        self.assertEqual((cli / name).read_bytes(), (source or self.fx.token_dir / name).read_bytes())
         self.assertEqual((cli / MARKER).read_bytes() if (cli / MARKER).exists() else None, marker)
 
     def test_models_and_usage_copy_the_snapshot_including_empty_marker(self):
@@ -882,9 +882,28 @@ class SessionLayoutTests(unittest.TestCase):
         for cls in (host.Headless, host.UsageProbeHeadless):
             with self.subTest(cls=cls):
                 self.assert_layout(self.start(cls, auth).directory, host.TOKEN_NAME_UNIFIED, b"")
-        self.assert_layout(self.start().directory, host.TOKEN_NAME_UNIFIED, None)
+        self.assert_layout(self.start().directory, host.TOKEN_NAME, None, source=self.source)
         self.fx.write(host.TOKEN_NAME, legacy_doc("synthetic-legacy"))
         self.assert_layout(self.start().directory, host.TOKEN_NAME, None)
+
+    def test_markerless_unified_runtime_rotates_back_only_to_original_source(self):
+        self.marker.unlink()
+        auth = self.auth()
+        run = self.start(auth=auth)
+        self.assert_layout(run.directory, host.TOKEN_NAME, None, source=self.source)
+        self.assertFalse(self.h._sync_profile_token(self.env, run, initial_bytes=auth[1]))
+        child = run.directory / account.TOKEN_DIR / host.TOKEN_NAME
+        rotated = unified_doc()
+        rotated["token"].update(access_token="synthetic-child", expiry="2100-01-01T00:00:00Z")
+        child.write_text(json.dumps(rotated))
+        self.assertTrue(self.h._sync_profile_token(self.env, run, initial_bytes=auth[1]))
+        self.assertEqual(self.source.read_bytes(), child.read_bytes())
+        self.assertFalse((self.fx.token_dir / host.TOKEN_NAME).exists())
+        self.assertFalse(self.marker.exists())
+        replacement = self.fx.write(host.TOKEN_NAME, legacy_doc("synthetic-replacement"))
+        before = replacement.read_bytes()
+        self.assertFalse(self.h._sync_profile_token(self.env, run, initial_bytes=auth[1]))
+        self.assertEqual(replacement.read_bytes(), before)
 
     def test_marker_selects_only_unified_for_reads_and_refresh(self):
         old = self.fx.write(host.TOKEN_NAME, legacy_doc("synthetic-legacy"))
@@ -992,8 +1011,13 @@ class SessionLayoutTests(unittest.TestCase):
         self.fx.write(self.source.name, legacy_doc("synthetic-live"))
         self.assertTrue(self.h._sync_live_runtime_token(self.env))
         for directory in (staged, session.directory):
-            self.assert_layout(directory, self.source.name, b"synthetic-marker")
+            self.assert_layout(directory, self.source.name, b"")
         self.marker.unlink()
+        self.assertTrue(self.h._sync_live_runtime_token(self.env))
+        for directory in (staged, session.directory):
+            self.assert_layout(directory, host.TOKEN_NAME, None, source=self.source)
+        shard._stage_account_files(self.env, self.auth())
+        self.assert_layout(staged, host.TOKEN_NAME, None, source=self.source)
         self.fx.write(host.TOKEN_NAME, legacy_doc("synthetic-legacy"))
         self.assertTrue(self.h._sync_live_runtime_token(self.env))
         for directory in (staged, session.directory):
