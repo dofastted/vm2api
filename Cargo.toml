@@ -14,6 +14,7 @@ members = [
     "crates/gateway/gateway-platform",
     "crates/gateway/gateway-upstream",
     "crates/gateway/gateway-bin",
+    "crates/gateway/gateway-translation",
     "crates/proxy/proxy-core",
     "crates/proxy/proxy-daemon",
     "crates/control-plane/vm2-jscompat",
@@ -62,6 +63,7 @@ gateway-proto = { path = "crates/gateway/gateway-proto" }
 gateway-sanitize = { path = "crates/gateway/gateway-sanitize" }
 gateway-platform = { path = "crates/gateway/gateway-platform" }
 gateway-upstream = { path = "crates/gateway/gateway-upstream" }
+gateway-translation = { path = "crates/gateway/gateway-translation" }
 proxy-core = { path = "crates/proxy/proxy-core" }
 vm2-jscompat = { path = "crates/control-plane/vm2-jscompat" }
 vm2-core = { path = "crates/control-plane/vm2-core" }
@@ -151,6 +153,13 @@ regress = "0.12"
 regex-syntax = "0.8"
 ryu-js = "1"
 unicode-normalization = "0.1"
+
+# gateway-translation: Chinese script conversion (Simplified <-> Traditional) for the built-in
+# `claude-translation` plugin. `default-features = false` drops the GPL MediaWiki tables: only the
+# Apache-2.0 OpenCC dictionaries are bundled, so the MIT binary ships no dictionary files. Only the
+# two targets the plugin needs are compiled in (`tw` = s2twp, `cn` = tw2sp). No `compress`: it
+# would add a C build dependency (zstd-sys) to cross builds for ~4 MB of binary size.
+zhconv = { version = "0.4.2", default-features = false, features = ["opencc-cn", "opencc-tw", "opencc-twp"] }
 
 # vm2 control-plane foundation crates (M3/M4 Wave 3.1)
 # httparse: vm2-crag Node-fetch-compatible HTTPS client, vm2-slot/vm2-cluster Docker Engine API answers.
