@@ -20,6 +20,37 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use vm2_store::jscompat_local::number_to_string;
 
+tokio::task_local! {
+    static BUILD_PERMIT: Arc<tokio::sync::OwnedSemaphorePermit>;
+}
+
+/// Detached panel loaders must retain admission even when their HTTP waiter disconnects.
+pub fn admitted_build<T>(
+    permit: tokio::sync::OwnedSemaphorePermit,
+    build: impl Future<Output = T>,
+) -> impl Future<Output = T> {
+    BUILD_PERMIT.scope(Arc::new(permit), build)
+}
+
+pub fn spawn_load<T: Send + 'static>(
+    load: impl Future<Output = T> + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    match BUILD_PERMIT.try_with(Arc::clone) {
+        Ok(permit) => tokio::spawn(BUILD_PERMIT.scope(permit, load)),
+        Err(_) => tokio::spawn(load),
+    }
+}
+
+/// A submitted blocking job may outlive even the loader's own timeout.
+pub fn spawn_blocking_load<T: Send + 'static>(
+    load: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    match BUILD_PERMIT.try_with(Arc::clone) {
+        Ok(permit) => tokio::task::spawn_blocking(move || BUILD_PERMIT.sync_scope(permit, load)),
+        Err(_) => tokio::task::spawn_blocking(load),
+    }
+}
+
 /// Optional external cache metrics provider (e.g. `gateway-store`'s live L1 + dual-Redis L2 cache)
 /// injected by the host runtime so `GET /api/panel/database/metrics` reports real Redis L2 state
 /// (`mode`, `l2_redis`, optional `l2_redis_state`, `dual_redis`, and ping latency).
@@ -276,6 +307,10 @@ impl PanelCache {
         if g.key_epochs.get(key).copied().unwrap_or(0) != key_epoch {
             return;
         }
+        if value["data"]["stale"] == true {
+            g.map.remove(key);
+            return;
+        }
         if g.map.len() >= self.max_entries {
             let oldest = g
                 .map
@@ -332,6 +367,8 @@ impl PanelCache {
             };
             (generation, key_epoch)
         };
+        // Poll foreground loads in the caller's admission scope. Any detached child must
+        // inherit it through spawn_load or spawn_blocking_load, just like an SWR refresh.
         let value = Arc::new(loader().await?);
         let etag = compute_etag(&value);
         self.store(
@@ -423,7 +460,7 @@ impl PanelCache {
             let me = self.clone();
             let key = key.to_owned();
             let loader = loader.clone();
-            tokio::spawn(async move {
+            spawn_load(async move {
                 if let Ok(v) = loader().await {
                     let v = Arc::new(v);
                     let etag = compute_etag(&v);

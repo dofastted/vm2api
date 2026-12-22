@@ -171,8 +171,8 @@ export function GeminiTestPanel({
   const test = useGeminiTestChat(resource)
   const isOAuth = environment.auth_method === 'oauth'
   const eligibilityNotice = geminiEligibilityNotice(
-    environment.account,
-    environment.last_inference
+    environment.account_health,
+    environment.account?.validation_url
   )
   const authorizationHint = isOAuth
     ? '请在「账号」完成 Google 授权后再试。'

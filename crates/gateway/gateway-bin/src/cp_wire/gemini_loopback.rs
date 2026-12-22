@@ -133,12 +133,19 @@ impl LoopbackPost for InProcessGeminiLoopback {
             ))));
         // Spawn onto a fresh Tokio task so the inner dataplane Router::oneshot call does not nest
         // its stack frame on top of the caller's stack.
-        let resp = tokio::spawn(async move {
-            match router.oneshot(request).await {
-                Ok(resp) => resp,
-                Err(infallible) => match infallible {},
-            }
-        })
+        let (resp, evidence) = tokio::spawn(gateway_upstream::GEMINI_MODEL_TEST.scope(
+            Default::default(),
+            async move {
+                let response = match router.oneshot(request).await {
+                    Ok(resp) => resp,
+                    Err(infallible) => match infallible {},
+                };
+                (
+                    response,
+                    gateway_upstream::GEMINI_MODEL_TEST.with(|result| result.take()),
+                )
+            },
+        ))
         .await
         .map_err(|e| format!("loopback task failed: {e}"))?;
         let status = i64::from(resp.status().as_u16());
@@ -172,6 +179,7 @@ impl LoopbackPost for InProcessGeminiLoopback {
             }
         });
         Ok(LoopbackResponse {
+            evidence,
             status,
             content_type,
             chunks: rx,

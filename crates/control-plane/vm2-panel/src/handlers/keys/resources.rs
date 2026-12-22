@@ -116,7 +116,6 @@ fn auth_record(raw: &Value, ids: &[String], role: Option<&str>) -> ApiKeyAuthRec
         "access_mode",
         "platforms",
         "permission_tier",
-        "owner_id",
         "category",
         "group_type",
         "pool_binding_mode",
@@ -125,6 +124,7 @@ fn auth_record(raw: &Value, ids: &[String], role: Option<&str>) -> ApiKeyAuthRec
     ] {
         policy[k] = raw[k].clone();
     }
+    policy["owner_id"] = json!(ks::normalize_key_owner_id(raw.get("owner_id")));
     for k in ["allowed_gemini_envs", "allowed_endpoints"] {
         policy[k] = json!(ks::parse_allowed_vms(raw.get(k)));
     }
@@ -388,7 +388,7 @@ pub(super) fn normalize(
     } else {
         &current["owner_id"]
     };
-    let owner = normalize_owner_id(Some(owner));
+    let owner = ks::normalize_key_owner_id(Some(owner));
     body["permission_tier"] = json!(saved_tier(owner.as_deref()));
     body["owner_id"] = json!(owner);
     body["access_mode"] = json!(mode);

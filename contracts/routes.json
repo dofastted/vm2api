@@ -5215,6 +5215,126 @@
   },
   {
    "method": "GET",
+   "path": "/api/integration/v1/pools",
+   "aliases": [],
+   "group": "integration",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/integration/v1/pools",
+   "aliases": [],
+   "group": "integration",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/integration/v1/pools/presets/reset",
+   "aliases": [],
+   "group": "integration",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "GET",
+   "path": "/api/integration/v1/pools/:id",
+   "aliases": [],
+   "group": "integration",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "PATCH",
+   "path": "/api/integration/v1/pools/:id",
+   "aliases": [],
+   "group": "integration",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/integration/v1/pools/:id",
+   "aliases": [],
+   "group": "integration",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "PUT",
+   "path": "/api/integration/v1/pools/:id/members",
+   "aliases": [],
+   "group": "integration",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/integration/v1/pools/:id/reset-machine-sticky",
+   "aliases": [],
+   "group": "integration",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "GET",
+   "path": "/api/integration/v1/pools/:id/keys",
+   "aliases": [],
+   "group": "integration",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/integration/v1/pools/:id/keys",
+   "aliases": [],
+   "group": "integration",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/integration/v1/pools/:id/keys/:keyId",
+   "aliases": [],
+   "group": "integration",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "GET",
+   "path": "/api/integration/v1/cluster/nodes",
+   "aliases": [],
+   "group": "integration",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "GET",
    "path": "/api/integration/v1/vms",
    "aliases": [],
    "group": "integration",

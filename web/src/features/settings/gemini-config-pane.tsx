@@ -171,7 +171,6 @@ export const GEMINI_DEFAULTS = {
     idle_timeout_ms: 180_000,
     circuit_failure_threshold: 0,
     circuit_open_ms: 30_000,
-    eligibility_probe_interval_secs: 180,
     account_check_interval_secs: 300,
     usage_probe_interval_secs: 60,
     usage_probe_concurrency: 2,
@@ -185,7 +184,6 @@ export const GEMINI_DEFAULTS = {
   failover: {
     max_account_switches: 3,
     quota_cooldown_ms: 60_000,
-    unschedulable_on_502: false,
   },
   shm: {
     require_shm: true,
@@ -574,11 +572,6 @@ export function GeminiConfigPane({
     maxConc,
     numOf(pool, 'min_warm_slots', GEMINI_DEFAULTS.pool.min_warm_slots)
   )
-  const eligibilityProbeInterval = numOf(
-    pool,
-    'eligibility_probe_interval_secs',
-    GEMINI_DEFAULTS.pool.eligibility_probe_interval_secs
-  )
   const accountCheckInterval = numOf(
     pool,
     'account_check_interval_secs',
@@ -662,7 +655,6 @@ export function GeminiConfigPane({
     'quota_cooldown_ms',
     GEMINI_DEFAULTS.failover.quota_cooldown_ms
   )
-  const unschedulableOn502 = failover.unschedulable_on_502 === true
   const shmRequire = shm.require_shm !== false
   const shmReqMb = numOf(shm, 'request_mb', GEMINI_DEFAULTS.shm.request_mb)
   const shmRespMb = numOf(shm, 'response_mb', GEMINI_DEFAULTS.shm.response_mb)
@@ -1274,27 +1266,11 @@ export function GeminiConfigPane({
             />
           </div>
 
-          <div className='border-t pt-4'>
-            <SettingRow
-              label='502 自动打入不可调度'
-              desc='默认关闭：遇到上游 502/520 等瞬态服务故障时直接热切号重试并进入短冷却，不会因偶发 502 永久摘除健康账号。'
-            >
-              <Switch
-                id='gemini-unschedulable-502'
-                checked={unschedulableOn502}
-                disabled={saving}
-                onCheckedChange={(unschedulable_on_502) =>
-                  updateFailover({ unschedulable_on_502 })
-                }
-              />
-            </SettingRow>
-          </div>
-
           <div className='grid gap-4 border-t pt-4 sm:grid-cols-2'>
             <SliderSetting
               id='gemini-account-check-interval'
-              label='账号定时状态检查间隔'
-              desc='定期巡检所有已启用 Gemini 账号的凭证、资格与额度状态，自动刷新错误归因并在额度恢复时解除冷却（0 表示关闭）。'
+              label='账号资料刷新间隔'
+              desc='定期刷新账号资料和额度。换票后自动测试模型。设为 0 关闭资料刷新。'
               value={accountCheckInterval}
               min={0}
               max={3600}
@@ -1309,27 +1285,6 @@ export function GeminiConfigPane({
                     account_check_interval_secs < 60
                       ? 60
                       : account_check_interval_secs,
-                })
-              }
-            />
-            <SliderSetting
-              id='gemini-eligibility-probe'
-              label='资格警告定时探测间隔'
-              desc='对标记 VALIDATION_REQUIRED 等上游受限状态的账号定期探测；一旦能够成功推理即自动清除警告并恢复调度（0 表示关闭定时探测）。'
-              value={eligibilityProbeInterval}
-              min={0}
-              max={3600}
-              step={30}
-              format={(s) => (s === 0 ? '关闭' : fmtDuration(s * 1000))}
-              fallback={GEMINI_DEFAULTS.pool.eligibility_probe_interval_secs}
-              presets={[60, 180, 300, 900]}
-              onChange={(eligibility_probe_interval_secs) =>
-                updatePool({
-                  eligibility_probe_interval_secs:
-                    eligibility_probe_interval_secs > 0 &&
-                    eligibility_probe_interval_secs < 30
-                      ? 30
-                      : eligibility_probe_interval_secs,
                 })
               }
             />

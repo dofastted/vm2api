@@ -447,7 +447,7 @@ fn cs(v: Option<&Value>, max: usize) -> Option<String> {
 pub fn resource_tag_key(kind: &str, id: &str) -> Option<String> {
     let k = trim(kind).to_lowercase();
     let rid = trim(id);
-    if !matches!(k.as_str(), "vm" | "gemini") || rid.is_empty() {
+    if !matches!(k.as_str(), "vm" | "gemini" | "endpoint") || rid.is_empty() {
         return None;
     }
     Some(format!("{k}:{rid}"))
@@ -485,6 +485,55 @@ pub struct SupplierTagStore {
     now: Clock,
 }
 
+#[test]
+fn legacy_supplier_aliases_keep_hidden_email_on_rename() {
+    let settings = crate::settings::MemorySettingsKv::new();
+    settings.set(
+        AFO_SUPPLIER_TAGS_KEY,
+        &json!({"endpoint:e":{"id":"vendor","email":"hidden@example.org"}}),
+    );
+    let tags = SupplierTagStore::new(Some(Arc::new(settings)), None, Arc::new(|| 1234));
+    let mut tag = tags.get("endpoint", "e").unwrap();
+    tag.as_object_mut().unwrap().remove("supplier_email");
+    let body = json!({"name":"renamed","supplier":tag,"supplier_id":"vendor"});
+    tags.apply_from_body("endpoint", "e", &body, &ApplyOpts::default())
+        .unwrap();
+    assert_eq!(
+        tags.get("endpoint", "e").unwrap()["supplier_email"],
+        "hidden@example.org"
+    );
+    let changed = json!({"supplier_id":"other"});
+    tags.apply_from_body("endpoint", "e", &changed, &ApplyOpts::default())
+        .unwrap();
+    assert!(tags.get("endpoint", "e").unwrap()["supplier_email"].is_null());
+}
+
+#[test]
+fn concurrent_supplier_updates_keep_distinct_tags() {
+    let settings = Arc::new(crate::settings::MemorySettingsKv::new());
+    let tags = SupplierTagStore::new(Some(settings), None, Arc::new(|| 1234));
+    std::thread::scope(|threads| {
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        for id in 0..8 {
+            let tags = &tags;
+            let barrier = barrier.clone();
+            threads.spawn(move || {
+                let key = id.to_string();
+                barrier.wait();
+                tags.set(
+                    "endpoint",
+                    &key,
+                    &json!({"supplier_id":format!("vendor-{id}")}),
+                )
+                .unwrap();
+                tags.rename("endpoint", &key, &format!("next-{id}"))
+                    .unwrap();
+            });
+        }
+    });
+    assert_eq!(tags.map_for("endpoint").len(), 8);
+}
+
 impl SupplierTagStore {
     pub fn new(
         settings: Option<Arc<dyn SettingsKv>>,
@@ -510,14 +559,21 @@ impl SupplierTagStore {
         }
     }
 
-    fn write_all(&self, next: Map<String, Value>) {
-        *self.memory.lock() = next.clone();
+    /// Serialize the snapshot read through publication to the ordered settings writer.
+    fn update(&self, edit: impl FnOnce(&mut Map<String, Value>) -> Option<Value>) -> Option<Value> {
+        let mut rows = self.memory.lock();
         if let Some(s) = &self.settings {
-            s.set(AFO_SUPPLIER_TAGS_KEY, &Value::Object(next));
+            *rows = plain_object(s.get(AFO_SUPPLIER_TAGS_KEY));
         }
+        let result = edit(&mut rows)?;
+        if let Some(s) = &self.settings {
+            s.set(AFO_SUPPLIER_TAGS_KEY, &Value::Object(rows.clone()));
+        }
+        drop(rows);
         if let Some(cb) = &self.on_change {
             cb();
         }
+        Some(result)
     }
 
     /// `get(kind, id)`.
@@ -528,6 +584,16 @@ impl SupplierTagStore {
 
     /// `set(kind, id, tag)`.
     pub fn set(&self, kind: &str, id: &str, tag: &Value) -> Option<Value> {
+        self.set_from_body(kind, id, tag, tag)
+    }
+
+    /// Parsed tags use null for both absent and explicitly cleared email. Consult the original
+    /// body and merge against the latest tag under the same lock as publication.
+    pub fn set_from_body(&self, kind: &str, id: &str, tag: &Value, body: &Value) -> Option<Value> {
+        let has_email = body.get("supplier_email").is_some()
+            || body["supplier"].get("supplier_email").is_some()
+            || body["supplier"].get("email").is_some()
+            || body.get("email").is_some();
         let key = resource_tag_key(kind, id)?;
         let mut merged = Map::new();
         if let Value::Object(t) = tag {
@@ -536,22 +602,26 @@ impl SupplierTagStore {
             }
         }
         merged.insert("updated_at".into(), Value::from(now_iso(&self.now)));
-        let Some(normalized) = sanitize_stored_tag(Some(&Value::Object(merged)), self.now()) else {
+        let Some(mut normalized) = sanitize_stored_tag(Some(&Value::Object(merged)), self.now())
+        else {
             return self.remove(kind, id);
         };
-        let mut store = self.read_all();
-        store.insert(key, normalized.clone());
-        self.write_all(store);
-        Some(normalized)
+        self.update(|store| {
+            if !has_email
+                && let Some(previous) = sanitize_stored_tag(store.get(&key), self.now())
+                && previous["supplier_id"] == normalized["supplier_id"]
+            {
+                normalized["supplier_email"] = previous["supplier_email"].clone();
+            }
+            store.insert(key, normalized.clone());
+            Some(normalized)
+        })
     }
 
     /// `remove(kind, id)` (always `null`).
     pub fn remove(&self, kind: &str, id: &str) -> Option<Value> {
         let key = resource_tag_key(kind, id)?;
-        let mut store = self.read_all();
-        if store.shift_remove(&key).is_some() {
-            self.write_all(store);
-        }
+        self.update(|store| store.shift_remove(&key));
         None
     }
 
@@ -562,18 +632,18 @@ impl SupplierTagStore {
         if old_key == new_key {
             return None;
         }
-        let mut store = self.read_all();
-        let existing = sanitize_stored_tag(store.get(&old_key), self.now())?;
-        store.shift_remove(&old_key);
-        let mut moved = match existing {
-            Value::Object(m) => m,
-            _ => Map::new(),
-        };
-        moved.insert("updated_at".into(), Value::from(now_iso(&self.now)));
-        let moved = Value::Object(moved);
-        store.insert(new_key, moved.clone());
-        self.write_all(store);
-        Some(moved)
+        self.update(|store| {
+            let existing = sanitize_stored_tag(store.get(&old_key), self.now())?;
+            store.shift_remove(&old_key);
+            let mut moved = match existing {
+                Value::Object(m) => m,
+                _ => Map::new(),
+            };
+            moved.insert("updated_at".into(), Value::from(now_iso(&self.now)));
+            let moved = Value::Object(moved);
+            store.insert(new_key, moved.clone());
+            Some(moved)
+        })
     }
 
     /// `mapFor(kind)` → `[id, tag]` in stored order.
@@ -607,7 +677,7 @@ impl SupplierTagStore {
             if clear {
                 return Ok(self.remove(kind, id));
             }
-            return Ok(tag.and_then(|t| self.set(kind, id, &t)));
+            return Ok(tag.and_then(|t| self.set_from_body(kind, id, &t, body)));
         }
         if let Some(existing) = self.get(kind, id) {
             return Ok(Some(existing));
@@ -670,7 +740,7 @@ impl vm2_gemini_admin::collab::SupplierTags for GeminiSupplierTags {
                 self.0.remove("gemini", env_id);
                 return Ok(None);
             }
-            return Ok(tag.and_then(|t| self.0.set("gemini", env_id, &t)));
+            return Ok(tag.and_then(|t| self.0.set_from_body("gemini", env_id, &t, body)));
         }
         Ok(self.0.get("gemini", env_id))
     }

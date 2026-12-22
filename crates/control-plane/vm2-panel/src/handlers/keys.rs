@@ -662,7 +662,10 @@ fn store_err(e: vm2_store::StoreError) -> KeyError {
     }
     match e {
         vm2_store::StoreError::Rejected {
-            code: code @ ("image_billing_inflight" | "image_key_binding_conflict"),
+            code:
+                code @ ("image_billing_inflight"
+                | "image_key_binding_conflict"
+                | "image_config_conflict"),
             message,
         } => KeyError::new(code, message).with_status(409),
         vm2_store::StoreError::Rejected { code, message } => KeyError::new(code, message),
@@ -996,7 +999,7 @@ where
     let ident = auth.identity();
     let admin = ident.role.as_str() == "admin";
     let filter_owner = if admin {
-        normalize_owner_id(
+        ks::normalize_key_owner_id(
             search_param(&meta.search, "owner_id")
                 .map(Value::String)
                 .as_ref(),
@@ -1063,7 +1066,7 @@ async fn build_key_list(
             image::add_policy(&mut view, r, pools);
         }
         if let Some(f) = filter_owner {
-            if normalize_owner_id(view.get("owner_id")).as_deref() != Some(f) {
+            if ks::normalize_key_owner_id(view.get("owner_id")).as_deref() != Some(f) {
                 continue;
             }
         }
@@ -1252,16 +1255,36 @@ async fn reset_quota(
 async fn delete_key(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
+    Extension(meta): Extension<RequestMeta>,
     Path(id): Path<String>,
 ) -> Response {
     let data = match data_of(&state) {
         Ok(d) => d,
         Err(e) => return e.into_response(),
     };
-    if let Err(r) = owned(data, &auth, &id).await {
-        return *r;
-    }
-    match data.store.api_keys().remove(&id).await {
+    let current = match owned(data, &auth, &id).await {
+        Ok(r) => r,
+        Err(r) => return *r,
+    };
+    let repo = data.store.api_keys();
+    let deleted = if is_delegated(&auth) && current["key_mode"] == "image_only" {
+        let (key, pools) = match repo.panel_keys(Some(&id)).await {
+            Ok(mut keys) => match keys.pop() {
+                Some(row) => row,
+                None => return not_found(),
+            },
+            Err(_) => return key_failure(image::unavailable(), None),
+        };
+        let version = key.image_config_version(&pools);
+        if let Err(e) = image::check_version(&state, &auth, &version, meta.headers.get("if-match"))
+        {
+            return key_failure(e, None);
+        }
+        repo.remove_with_version(&id, Some(&version)).await
+    } else {
+        repo.remove(&id).await
+    };
+    match deleted {
         Ok(true) => {}
         Ok(false) => return not_found(),
         Err(e @ vm2_store::StoreError::Rejected { .. }) => return key_failure(store_err(e), None),
@@ -1461,12 +1484,15 @@ fn coerce_record(v: &Value) -> Result<ApiKeyRecord, KeyError> {
 async fn create_key(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
+    permissions: Option<Extension<crate::app::IntegrationPermissions>>,
     body: Body,
 ) -> Response {
     let data = match data_of(&state) {
         Ok(d) => d,
         Err(e) => return e.into_response(),
     };
+    let scoped = scoped_data(data, permissions);
+    let data = scoped.as_ref().unwrap_or(data);
     let body = match image::read_body(body).await {
         Ok(body) => body,
         Err(e) => return key_failure(e, None),
@@ -1960,11 +1986,23 @@ async fn apply_update(
     Ok(updated.as_ref().map(rec_json))
 }
 
+fn scoped_data(
+    data: &PanelData,
+    permissions: Option<Extension<crate::app::IntegrationPermissions>>,
+) -> Option<PanelData> {
+    let guard = permissions?.0.key_scope_guard?;
+    Some(PanelData {
+        store: data.store.with_key_scope_guard(guard),
+        ..data.clone()
+    })
+}
+
 /// `PATCH /api/panel/api-keys/:id`.
 async fn update_key(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
     Extension(meta): Extension<RequestMeta>,
+    permissions: Option<Extension<crate::app::IntegrationPermissions>>,
     Path(id): Path<String>,
     body: Body,
 ) -> Response {
@@ -1972,9 +2010,32 @@ async fn update_key(
         Ok(d) => d,
         Err(e) => return e.into_response(),
     };
-    let current = match owned(data, &auth, &id).await {
-        Ok(r) => r,
-        Err(r) => return *r,
+    let scoped = scoped_data(data, permissions);
+    let data = scoped.as_ref().unwrap_or(data);
+    // Derive the PATCH exclusively from one row + bindings snapshot. Bind both this read and
+    // the dispatcher's earlier approval to the locked preimage, including for global editors.
+    let mut snapshot_data;
+    let (data, current, bound) = if is_delegated(&auth) {
+        let (key, ids) = match data.store.api_keys().panel_keys(Some(&id)).await {
+            Ok(mut rows) => match rows.pop() {
+                Some(row) => row,
+                None => return not_found(),
+            },
+            Err(_) => return crate::response::internal_error(),
+        };
+        let current = rec_json(&key);
+        if !panel_owns_key(&auth, &current) {
+            return not_found();
+        }
+        snapshot_data = data.clone();
+        snapshot_data.store = data.store.with_key_edit_snapshot(key, ids.clone());
+        (&snapshot_data, current, Some(ids))
+    } else {
+        let current = match owned(data, &auth, &id).await {
+            Ok(r) => r,
+            Err(r) => return *r,
+        };
+        (data, current, None)
     };
     let body = match image::read_body(body).await {
         Ok(body) => body,
@@ -1992,7 +2053,8 @@ async fn update_key(
     }
     if current["key_mode"] == "image_only" {
         // PR3's legacy quota-only PATCH uses USD here. It cannot alter the model or price policy.
-        if body.as_object().is_some_and(|map| map.len() == 1)
+        if !is_delegated(&auth)
+            && body.as_object().is_some_and(|map| map.len() == 1)
             && body["quota"].as_f64().is_some_and(|v| v >= 0.)
             && meta.headers.get("if-match").is_none()
         {
@@ -2051,7 +2113,7 @@ async fn update_key(
     if !admin && (cat == "api" || cat == "all") {
         return forbidden("key_category_forbidden", "只有管理员可以创建 API 直连密钥");
     }
-    match update_inner(data, &auth, admin, &id, &current, &body).await {
+    match update_inner(data, &auth, admin, &id, &current, &body, bound.as_deref()).await {
         Ok(r) => r,
         Err(e) => key_failure(e, None),
     }
@@ -2064,6 +2126,7 @@ async fn update_inner(
     id: &str,
     current: &Value,
     body: &Value,
+    bound: Option<&[String]>,
 ) -> Result<Response, KeyError> {
     let (sched_ids, legacy_ids) = pool_exists_maps(data).await?;
     let sched_exists = |pid: &str| sched_ids.iter().any(|p| p == pid);
@@ -2091,16 +2154,24 @@ async fn update_inner(
         ]
         .iter()
         .any(|key| has_own(body, key));
-    let body = if resource_edit && touches_scope {
-        let ids: Vec<_> = pools
+    let read_bindings;
+    let ids: &[String] = if let Some(bound) = bound {
+        bound
+    } else if (resource_edit && touches_scope) || (admin && touches_binding) {
+        read_bindings = pools
             .list_bindings_by_key(id)
             .await
             .map_err(store_err)?
             .into_iter()
             .map(|b| b.pool_id)
-            .collect();
+            .collect::<Vec<_>>();
+        &read_bindings
+    } else {
+        &[]
+    };
+    let body = if resource_edit && touches_scope {
         prepared = body.clone();
-        resources::normalize(&mut prepared, admin, current, &ids, &sched_ids, false)?;
+        resources::normalize(&mut prepared, admin, current, ids, &sched_ids, false)?;
         &prepared
     } else {
         body
@@ -2110,20 +2181,7 @@ async fn update_inner(
             .then(|| resources::binding(body))
             .transpose()?
     } else if admin && touches_binding {
-        let cur_bindings: Vec<String> = pools
-            .list_bindings_by_key(id)
-            .await
-            .map_err(store_err)?
-            .into_iter()
-            .map(|b| b.pool_id)
-            .collect();
-        ks::normalize_key_pool_binding_input(
-            body,
-            Some(current),
-            &cur_bindings,
-            true,
-            &sched_exists,
-        )?
+        ks::normalize_key_pool_binding_input(body, Some(current), ids, true, &sched_exists)?
     } else {
         None
     };
@@ -3251,6 +3309,7 @@ mod p0_keys_cache_tests {
                 State(state.clone()),
                 Extension(session_auth("alice", "user", "u-a")),
                 Extension(meta_with("", None)),
+                None,
                 Path(id.to_owned()),
                 Body::from(patch.to_string()),
             )
