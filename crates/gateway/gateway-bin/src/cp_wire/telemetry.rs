@@ -320,11 +320,11 @@ fn apply_probe_answer(engine: &SchedulerEngine, mut update: Value) {
             health.runtime_capabilities_add = Some(live);
         }
     }
-    // vm2api#4806: verbatim caller paths need this answer to be healthy and to list the bit. A
-    // missed, unanswered or unhealthy probe, or an answer without `capabilities`, withdraws it.
+    // vm2api#4806: verbatim caller paths need an answered, fresh, `ok == true` report listing the
+    // bit (`health_probe_update` / `refresh` drop it otherwise). Anything else, including an
+    // answer without `capabilities`, writes an explicit false.
     let verbatim = vm2_schedcfg::claude::CAP_CALLER_PATHS_VERBATIM_V1;
-    let supported = health.schedulable == Some(true)
-        && health.worker_capability_overrides.get(verbatim) == Some(&true);
+    let supported = health.worker_capability_overrides.get(verbatim) == Some(&true);
     health
         .worker_capability_overrides
         .insert(verbatim.into(), supported);
@@ -404,7 +404,12 @@ fn health_probe_update(key: &str, dp: DataPath, kept: &Value) -> Value {
         "kernel_ready_slots": vm2_schedcfg::gate::extract_kernel_ready_slots(Some(kept)),
         "runtime_max_concurrency": vm2_schedcfg::gate::extract_kernel_max_concurrency(Some(kept)),
     });
-    if let Some(caps) = health_runtime_capabilities(kept) {
+    if let Some(mut caps) = health_runtime_capabilities(kept) {
+        // vm2api#4806: only an `ok == true` answer may advertise verbatim caller paths. A busy
+        // `!ok` answer stays schedulable through `kernel_busy` but is not a healthy report.
+        if kept.get("ok") != Some(&Value::Bool(true)) {
+            caps.remove(vm2_schedcfg::claude::CAP_CALLER_PATHS_VERBATIM_V1);
+        }
         update["runtime_capabilities"] = Value::Object(caps);
     }
     update
@@ -967,6 +972,21 @@ mod health_probe_update_tests {
         assert!(!fresh_at(now()), "unhealthy answer");
         step(json!({"ok": true, "capabilities": ["request_cache_ttl"]})).await;
         assert!(!fresh_at(now()), "answer without the bit");
+        // Answered but busy (`!ok`, still schedulable through `kernel_busy`): never the bit, both
+        // withdrawing an earlier true and not turning a false on (r3 review).
+        for busy in [
+            json!({"ok": false, "status": 503, "engine": "rust", "recovering": true,
+                   "capabilities": [cap]}),
+            json!({"ok": false, "status": 503, "engine": "rust", "runtime_variant": "crag-v2",
+                   "ready_slots": 0, "active": 3, "capabilities": [cap]}),
+        ] {
+            step(json!({"ok": true, "capabilities": [cap]})).await;
+            assert!(fresh_at(now()));
+            step(busy.clone()).await;
+            assert!(!fresh_at(now()), "busy answer must withdraw: {busy}");
+            step(busy.clone()).await;
+            assert!(!fresh_at(now()), "busy answer must not turn it on: {busy}");
+        }
     }
 
     /// vm2api#4806: the explicit `caller_paths_verbatim_v1 = false` a probe now writes must not
