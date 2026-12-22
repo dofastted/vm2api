@@ -32,6 +32,18 @@ impl SchedulerEngine {
         self.health_tracker.uses_gemini_model_test(node_key)
     }
 
+    /// Only transfer the intent to test. The receiver resolves its own current credential.
+    pub fn request_gemini_recheck(&self, key: &str, model: &str) {
+        if self.uses_gemini_model_test(key)
+            && let Some(rt) = self.nodes.get(key)
+        {
+            rt.inner
+                .lock()
+                .gemini_recheck
+                .get_or_insert_with(|| model.into());
+        }
+    }
+
     pub fn credential_health_mode_for(&self, node_key: &str) -> CredentialHealthMode {
         let snap = self.config.load();
         snap.get_node(node_key)
@@ -105,9 +117,20 @@ impl SchedulerEngine {
     ) -> usize {
         let now = self.now_ms();
         let hydrated = self.health_tracker.hydrate(states, now);
+        let snap = self.config.load();
+        let mut seen = HashSet::new();
+        for key in snap.raw.gemini_turn_bindings.keys() {
+            if self.uses_gemini_model_test(key) {
+                self.replay_enforced_health_verdict(
+                    key,
+                    NodeType::GeminiEnv,
+                    &snap.raw.credential_health,
+                    now,
+                );
+                seen.insert(key.as_str());
+            }
+        }
         if hydrated > 0 {
-            let snap = self.config.load();
-            let mut seen = HashSet::new();
             for dto in states {
                 if !seen.insert(dto.node_key.as_str()) {
                     continue;
@@ -127,15 +150,9 @@ impl SchedulerEngine {
         hydrated
     }
 
-    /// One pending diagnostic per host. A test takes the request when it starts.
+    /// Keep one pending diagnostic until an accepted result covers the in-flight requests.
     pub fn gemini_recheck_model(&self, key: &str) -> Option<CompactString> {
         self.nodes.get(key)?.inner.lock().gemini_recheck.clone()
-    }
-
-    pub fn start_gemini_test(&self, key: &str) {
-        if let Some(rt) = self.nodes.get(key) {
-            rt.inner.lock().gemini_recheck = None;
-        }
     }
 
     pub fn observe_health(&self, req: HealthObserveRequest) -> HealthObserveResponse {
@@ -154,10 +171,17 @@ impl SchedulerEngine {
         let resp = self
             .health_tracker
             .observe_request(&req, &snap.raw, &self.delta_ring, now);
-        if (resp.mode == CredentialHealthMode::Enforce
-            || self.health_tracker.uses_gemini_model_test(&req.node_key))
-            && resp.accepted > 0
+        let host = self.uses_gemini_model_test(&req.node_key);
+        // `accepted` counts state transitions. A repeated 200 in the same
+        // millisecond is still a completed test of this credential generation.
+        if host
+            && resp.ok
+            && req.source == "model_test"
+            && let Some(rt) = self.nodes.get(&req.node_key)
         {
+            rt.inner.lock().gemini_recheck = None;
+        }
+        if (resp.mode == CredentialHealthMode::Enforce || host) && resp.accepted > 0 {
             if let Some(v) = self.health_tracker.verdict_for(req.node_key.as_str(), now) {
                 if v.gemini.is_some() || !resp.breaker_tripped {
                     self.apply_health_verdict_to_node(req.node_key.as_str(), &v);

@@ -310,7 +310,7 @@ def test_post_oauth_auto_pulls_models_and_refreshes_expired_token():
 
         token_state = {"bytes": expired_token}
 
-        def fake_profile_secrets(profile, uid, *, include_raw=False):
+        def fake_profile_secrets(profile, uid, *, include_raw=False, allow_refresh_only=False):
             raw = token_state["bytes"]
             if include_raw:
                 return (("ya29.token",), raw)
@@ -1577,7 +1577,7 @@ def test_credential_json_export_and_in_place_rt_reauthorization():
             patch.object(
                 host_mod,
                 "profile_secrets",
-                side_effect=lambda prof, uid, include_raw=False: (
+                side_effect=lambda prof, uid, include_raw=False, *, allow_refresh_only=False: (
                     (("ya29.exported-access", "1//06ExportedRefreshToken12345"), (Path(prof) / "home/.gemini/antigravity-cli/antigravity-oauth-token").read_bytes())
                     if (Path(prof) / "home/.gemini/antigravity-cli/antigravity-oauth-token").is_file()
                     else None
@@ -2516,7 +2516,7 @@ def test_proactive_one_minute_refresh_window_locking_backoff_and_live_sync():
         }
         (directory / "environments.json").write_text(json.dumps(records), encoding="utf-8")
 
-        def fake_host_profile_secrets(prof, uid, include_raw=False):
+        def fake_host_profile_secrets(prof, uid, include_raw=False, *, allow_refresh_only=False):
             p = Path(prof) / "home" / ".gemini" / "antigravity-cli" / host_mod.TOKEN_NAME
             if not p.is_file():
                 return None

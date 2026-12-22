@@ -64,7 +64,7 @@ class FixtureHost(host_mod.Host):
         return fn()
 
 
-def fake_profile_secrets(profile, uid, *, include_raw=False):
+def fake_profile_secrets(profile, uid, *, include_raw=False, allow_refresh_only=False):
     raw = json.dumps({"token": {"access_token": ACCESS, "refresh_token": REFRESH}}).encode()
     secrets_ = (ACCESS, REFRESH)
     return (secrets_, raw) if include_raw else secrets_

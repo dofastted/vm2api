@@ -746,6 +746,25 @@ fn gemini_only_model_tests_admit_and_deadlines_never_auto_release() {
     let test: Source = Source::ModelTest;
     let initial = HealthState::new(channel);
     assert_eq!(verdict(&initial, 0).schedulability, Schedulability::Blocked);
+    let logged_out = step(
+        initial.clone(),
+        Source::Refresh,
+        1,
+        json!({"error_code":"host_reauth_required"}),
+    );
+    let restored = hydrate_from_persisted(channel, &export_long_lived_slots(&logged_out, 2), 2);
+    assert_eq!(
+        verdict(&restored, 2).gemini.unwrap().status,
+        "reauth_required"
+    );
+    let login = reset_for_new_credential(channel, Source::Refresh, 3, 3).state;
+    assert!(
+        verdict(&login, 3).gemini.unwrap().status == "initializing"
+            && verdict(&step(login, test, 4, json!({"http_status":200})), 4)
+                .gemini
+                .unwrap()
+                .available()
+    );
     let valid = step(initial, test, 1, json!({"http_status":200}));
     assert_eq!(verdict(&valid, 1).schedulability, Schedulability::Eligible);
     for status in [400, 401, 403, 429, 503] {
@@ -768,6 +787,16 @@ fn gemini_only_model_tests_admit_and_deadlines_never_auto_release() {
             Schedulability::Eligible
         );
     }
+    let local_failure = step(
+        valid.clone(),
+        test,
+        2,
+        json!({"http_status":401,"error_code":"oauth_refresh_failed"}),
+    );
+    assert!(matches!(
+        verdict(&local_failure, 2).findings[0].recovery,
+        Recovery::Probe { .. }
+    ));
     let revoked = step(
         valid,
         Source::Refresh,
@@ -801,6 +830,74 @@ fn gemini_scoped_limit_and_verification_retain_upstream_facts() {
         )
         .state
     };
+    let first_limit = test(
+        HealthState::new(channel),
+        1,
+        json!({
+            "model":"gemini-2.5-pro", "http_status":429, "upstream_reason":"QUOTA_EXHAUSTED",
+            "retry_at_ms":456, "quota_scope":{"kind":"quota_group","id":"pro"}
+        }),
+    );
+    // An account-level failure invalidates the older success. A subsequent
+    // quota group failure supplies the new retry deadline, not a new success.
+    for status in [404, 503] {
+        let mut blocked = test(
+            HealthState::new(channel),
+            1,
+            json!({"http_status":200,"model":"gemini-hydrogen"}),
+        );
+        for at in [2, 70_002, 140_002] {
+            blocked = test(
+                blocked,
+                at,
+                json!({"http_status":status,"model":"gemini-4-neon"}),
+            );
+        }
+        let reset = 210_002 + 304_175_800;
+        let held = test(
+            blocked,
+            210_002,
+            json!({
+                "model":"gemini-helium", "http_status":429, "upstream_reason":"RESOURCE_EXHAUSTED",
+                "retry_at_ms":reset, "quota_scope":{"kind":"quota_group","id":"gemini"}
+            }),
+        );
+        let current = verdict(&held, 220_002).gemini.unwrap();
+        assert_eq!(current.next_probe_at_ms, Some(reset));
+        assert!(current.initial_group_limit && !current.available());
+        let other = test(
+            held,
+            220_002,
+            json!({"model":"claude-sonnet", "http_status":200, "quota_scope":{"kind":"quota_group","id":"3p"}}),
+        );
+        let recovered = verdict(&other, 220_003).gemini.unwrap();
+        assert!(recovered.available() && recovered.next_probe_at_ms == Some(reset));
+    }
+    let first = verdict(&first_limit, 2);
+    let health = first.gemini.unwrap();
+    assert_eq!(
+        (
+            first.schedulability,
+            health.status,
+            health.reason.as_deref(),
+            health.next_probe_at_ms,
+            health.initial_group_limit
+        ),
+        (
+            Schedulability::Blocked,
+            "restricted",
+            Some("QUOTA_EXHAUSTED"),
+            Some(456),
+            true
+        )
+    );
+    let state = test(
+        first_limit,
+        2,
+        json!({"http_status":200,"quota_scope":{"kind":"quota_group","id":"other"}}),
+    );
+    let recovered = verdict(&state, 2).gemini.unwrap();
+    assert!(recovered.available() && !recovered.initial_group_limit && recovered.groups.len() == 1);
     let state = test(HealthState::new(channel), 1, json!({"http_status":200}));
     let state = test(
         state,
@@ -821,6 +918,10 @@ fn gemini_scoped_limit_and_verification_retain_upstream_facts() {
     assert_eq!(
         verdict(&state, 4).findings[0].action_url.as_deref(),
         Some("https://accounts.google.com/check")
+    );
+    assert_eq!(
+        verdict(&state, 457).gemini.unwrap().next_probe_at_ms,
+        Some(3_600_004)
     );
     let state = test(state, 5, json!({"http_status":200}));
     assert!(matches!(

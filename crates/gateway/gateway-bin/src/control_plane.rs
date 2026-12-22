@@ -850,6 +850,7 @@ impl ControlPlaneRuntime {
             })
             .await,
         );
+        gemini_plane.panel.set_model_test_leader(is_leader);
         ports
             .gemini
             .get_or_init(|| Arc::downgrade(&gemini_plane.host));
@@ -1403,6 +1404,10 @@ impl ControlPlaneRuntime {
     }
 
     pub fn stop_leader_jobs_for_handover(&self) -> Vec<&'static str> {
+        for (id, model) in self.gemini_plane.panel.set_model_test_leader(false) {
+            self.engine
+                .request_gemini_recheck(&format!("gemini_env:{id}"), &model);
+        }
         self.cluster.set_leader(false);
         self.panel_state.lifecycle.set_role(HandoverRole::Draining);
         self.role.stop_leader_jobs();
@@ -1512,6 +1517,7 @@ impl ControlPlaneRuntime {
                 routing,
             );
         }
+        self.gemini_plane.panel.set_model_test_leader(true);
         self.host_memory.refresh();
         self.spawn_leader_activation_tasks(false);
         info!(

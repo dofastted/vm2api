@@ -1,5 +1,6 @@
 //! One Redis decision for ordinary dual-limited HTTP ingress.
 //! No execution slot or PG quota is granted here.
+use super::concurrency_rpm::release_redis_slot;
 use super::{
     ApiKeyAuthRecord, ConcurrencyPermit, GatewayAuthStore, GatewayCache, RpmCheckResult,
     RpmReservation, StoreError, request_quota,
@@ -63,7 +64,7 @@ struct PendingPair {
 
 impl Drop for PendingPair {
     fn drop(&mut self) {
-        let Some(mut conn) = self.conn.take() else {
+        let Some(conn) = self.conn.take() else {
             return;
         };
         let mut cmd = redis::cmd("EVAL");
@@ -76,10 +77,10 @@ impl Drop for PendingPair {
         let cache = Arc::clone(&self.cache);
         // A response body can be dropped on a thread outside the runtime.
         self.runtime.spawn(async move {
-            let result: Option<i32> = cache.state_redis_op(cmd.query_async(&mut conn)).await;
-            if result != Some(1) {
-                tracing::warn!("ingress slot release unconfirmed; bounded by slot TTL");
-            }
+            release_redis_slot(&cache, || async {
+                cmd.query_async(&mut conn.clone()).await
+            })
+            .await;
         });
     }
 }

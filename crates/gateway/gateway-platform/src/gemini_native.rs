@@ -1410,8 +1410,12 @@ fn resolve_system_prompt_mode(draft: &AttemptDraft, ctx: &SlotContext) -> &'stat
     }
     let extra = &draft.passthrough().extra_fields;
     if let Some(pool_mode) = extra.get("pool_prompt_mode").and_then(Value::as_str) {
-        if is_zero_preset_str(pool_mode) {
+        let lower = pool_mode.trim().to_ascii_lowercase();
+        if is_zero_preset_str(&lower) {
             return "zero";
+        }
+        if matches!(lower.as_str(), "official" | "official_full") {
+            return "official_full";
         }
     }
     if let Some(preset) = extra

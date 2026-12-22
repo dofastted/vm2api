@@ -55,6 +55,8 @@ _ERROR_MESSAGES = {
     "gemini_models_empty": "Gemini returned no available models.",
     "gemini_model_unavailable": "The selected model is unavailable.",
     "gemini_oauth_required": "Sign in to Gemini again to run this diagnostic.",
+    "invalid_grant": "Google rejected the OAuth refresh grant.",
+    "gemini_account_ineligible": "Google reported that the account is disabled or ineligible.",
     "gemini_location_unsupported": (
         "Google rejected Antigravity access (403). The egress region may be unsupported or the account may be "
         "disabled; eligibility checks can still look normal—confirm with an actual conversation."
@@ -67,12 +69,15 @@ _UPSTREAM_CODES = frozenset(
     (
         "gemini_model_unavailable",
         "gemini_oauth_required",
+        "invalid_grant",
+        "gemini_account_ineligible",
         "gemini_api_key_invalid",
         "gemini_proxy_error",
         "gemini_quota_exhausted",
     )
 )
 _DIAGNOSTIC_CODES = (
+    ("invalid_grant", re.compile(r"\binvalid_grant\b")),
     (
         "gemini_location_unsupported",
         re.compile(
@@ -89,7 +94,7 @@ _DIAGNOSTIC_CODES = (
         "gemini_oauth_required",
         re.compile(
             r"authentication required|not (?:logged|signed) in|(?:re)?authenticate with"
-            r"|invalid_grant|unauthenticated|reauthentication required|credentials (?:expired|revoked)"
+            r"|unauthenticated|reauthentication required|credentials (?:expired|revoked)"
             r"|please sign in to view available models"
         ),
     ),

@@ -578,7 +578,7 @@ pub(super) async fn gemini_business_403_requests_one_recheck_without_penalty() {
         eng.gemini_recheck_model("gemini_env:a").as_deref(),
         Some("gemini-2.5-pro")
     );
-    eng.start_gemini_test("gemini_env:a");
+    model_result(&eng, 200, "");
     assert!(eng.gemini_recheck_model("gemini_env:a").is_none());
     let batch = eng.drain_persistence(DrainRequest::default()).unwrap();
     assert!(batch.penalty_upserts.is_empty());
@@ -611,6 +611,8 @@ pub(super) async fn gemini_health_explicit_403_survives_drain_and_hydration() {
     assert!(!restored.live_snapshot().nodes[0].schedulable);
     model_result(&restored, 200, "");
     assert!(restored.live_snapshot().nodes[0].schedulable);
+    restored.hydrate_credential_health_states(&[]);
+    assert!(!restored.live_snapshot().nodes[0].schedulable);
 }
 
 pub(super) async fn gemini_unrest_keeps_operator_stop_until_explicit_enable() {

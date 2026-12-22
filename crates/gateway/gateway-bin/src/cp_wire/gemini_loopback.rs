@@ -133,7 +133,9 @@ impl LoopbackPost for InProcessGeminiLoopback {
             ))));
         // Spawn onto a fresh Tokio task so the inner dataplane Router::oneshot call does not nest
         // its stack frame on top of the caller's stack.
-        let (resp, evidence) = tokio::spawn(gateway_upstream::GEMINI_MODEL_TEST.scope(
+        // Dropping a JoinSet aborts the inner request on cancellation or demotion.
+        let mut request_task = tokio::task::JoinSet::new();
+        request_task.spawn(gateway_upstream::GEMINI_MODEL_TEST.scope(
             Default::default(),
             async move {
                 let response = match router.oneshot(request).await {
@@ -145,9 +147,12 @@ impl LoopbackPost for InProcessGeminiLoopback {
                     gateway_upstream::GEMINI_MODEL_TEST.with(|result| result.take()),
                 )
             },
-        ))
-        .await
-        .map_err(|e| format!("loopback task failed: {e}"))?;
+        ));
+        let (resp, evidence) = request_task
+            .join_next()
+            .await
+            .ok_or_else(|| "loopback task missing".to_owned())?
+            .map_err(|e| format!("loopback task failed: {e}"))?;
         let status = i64::from(resp.status().as_u16());
         let content_type = resp
             .headers()

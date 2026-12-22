@@ -431,6 +431,8 @@ pub struct Verdict {
 pub struct GeminiHealth {
     pub last_test: Option<GeminiModelTest>,
     pub status: &'static str,
+    /// The account still needs its first 200 and only specific groups are blocked.
+    pub initial_group_limit: bool,
     pub reason: Option<String>,
     pub next_probe_at_ms: Option<u64>,
     pub action_url: Option<String>,
