@@ -1380,7 +1380,9 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
     std::fs::create_dir_all(&dir).unwrap();
     let codex = UnixListener::bind(dir.join("codex-kernel.sock")).unwrap();
     let google = UnixListener::bind(dir.join("craggemini.sock")).unwrap();
+    static CODEX_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     async fn codex_images(Json(v): Json<Value>) -> axum::response::Response {
+        CODEX_HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let body = &v["body"];
         assert!(body.get("messages").is_none() && body.get("input").is_none());
         let prompt = body["prompt"].as_str().unwrap();
@@ -1623,6 +1625,76 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
             .bearer_auth(IMAGE)
             .json(&body)
     };
+    // A borderline JEV score asks for a downgrade. The key is bound to one pool and model, so any
+    // other target is a conflict: nothing is dispatched and the lease goes back.
+    let jev_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let jev_addr = jev_listener.local_addr().unwrap();
+    let jev = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/v1/systemone",
+            post(|| async { Json(json!({"answers":{"nsfw":{"noul":0.51}}})) }),
+        );
+        axum::serve(jev_listener, app).await.unwrap()
+    });
+    let put_setting = async |key: &str, value: Value| {
+        db.execute(
+            "INSERT INTO settings (key, value) VALUES ($1, $2)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            &[&key, &value.to_string()],
+        )
+        .await
+        .unwrap();
+    };
+    put_setting(
+        "jev_intercept",
+        json!({
+            "enabled": true, "openai_platform_enabled": true, "fail_open": false,
+            "questions": [{"id": "nsfw", "instructions": "Is this content safe for work?"}],
+            "base_url": format!("http://{jev_addr}"), "api_key": "jev-test",
+            "safety_threshold": 0.5, "block_if_below": true
+        }),
+    )
+    .await;
+    for (case, audit, status) in [
+        ("other model", json!({"downgrade_model":gpt}), 403),
+        ("other pool", json!({"downgrade_pool":"p9"}), 403),
+        ("same pool", json!({"downgrade_pool":"p1"}), 200),
+    ] {
+        put_setting("risk_audit_policy", audit).await;
+        wired.store.risk.refresh_all().await.unwrap();
+        let model = if status == 200 { gpt } else { "gpt-image-2" };
+        let hits = CODEX_HITS.load(std::sync::atomic::Ordering::SeqCst);
+        let result = request(
+            json!({"model":model,"prompt":format!("a quiet harbour at dawn, {case} variation")}),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(result.status(), status, "{case}");
+        let id = result.headers()["x-request-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let body: Value = result.json().await.unwrap();
+        let sent = CODEX_HITS.load(std::sync::atomic::Ordering::SeqCst) - hits;
+        assert_eq!(sent, usize::from(status == 200), "{case} {body}");
+        if status == 403 {
+            assert_eq!(body["error"]["code"], "image_policy_conflict", "{case}");
+        } else {
+            // Billing rewrites the key row; let it settle before the next authentication.
+            wait_log(&id).await;
+        }
+        assert_eq!(
+            wired.dataplane.engine.node_inflight("codex_vm:o"),
+            0,
+            "{case}"
+        );
+    }
+    db.batch_execute("DELETE FROM settings WHERE key IN ('jev_intercept','risk_audit_policy')")
+        .await
+        .unwrap();
+    wired.store.risk.refresh_all().await.unwrap();
+    jev.abort();
     for (stream, actual, expected) in [
         (false, false, 0.0),
         (true, false, 0.04),

@@ -16,21 +16,24 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use compact_str::CompactString;
 use gateway_ir::{AttemptIdMap, WireProtocol};
-use gateway_risk::{PreDispatchDecision, PreDispatchInput};
+use gateway_risk::{
+    PreDispatchBodyContext, PreDispatchDecision, PreDispatchInput, RiskApplicability,
+};
 use gateway_store::{
     ApiKeyAuthRecord, BillingDelta, ConcurrencyPermit, MASTER_API_KEY_ID, PANEL_SESSION_KEY_PREFIX,
     QuotaCheckVerdict, StoreError, UsageLogRow, VmRuntimeRecord, check_api_key_quota,
 };
 use gateway_upstream::{
     CodexInboundIdentity, DebugOutboundCapture, DebugRecordInput, DebugResponseCapture,
-    ImageUsageInput, PricingChannelContext, UnifiedPricingInput, build_redactor_from_routing,
-    build_request_debug_row, compute_model_mismatch, emit_sideband_observability,
-    extract_upstream_error_type, format_utc_rfc3339_ms, group_id_for_log, resolve_request_log,
-    should_force_sync_flush_for_request, summarize_schedule_error,
+    ImageUsageInput, LeaseGuard, PricingChannelContext, UnifiedPricingInput,
+    build_redactor_from_routing, build_request_debug_row, compute_model_mismatch,
+    emit_sideband_observability, extract_upstream_error_type, format_utc_rfc3339_ms,
+    group_id_for_log, resolve_request_log, should_force_sync_flush_for_request,
+    summarize_schedule_error,
 };
 use scheduler_proto::{
-    AcquireRequest, ApiKeyScope, ErrorClass, FailureReport, ModelFamily, NodeKey, PoolBindingMode,
-    ScheduleError,
+    AcquireRequest, AcquireResponse, ApiKeyScope, ErrorClass, FailureReport, ModelFamily, NodeKey,
+    PoolBindingMode, ScheduleError,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -281,114 +284,225 @@ pub(super) fn extract_action_pre_dispatch_text(body: &Value) -> (String, bool) {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn run_pre_dispatch_gate(
-    dp: &GatewayDataPlane,
-    api_key: &ApiKeyAuthRecord,
-    headers: &HeaderMap,
-    request_id: &CompactString,
-    protocol: &'static str,
-    model: &str,
-    default_pool: &str,
-    body: &Value,
-    image: Option<&ImageRoute>,
-) -> Result<(Option<CompactString>, Option<String>), Response> {
-    let codex = image.map_or(default_pool == "__virtual_codex__", |route| {
-        route.family == ModelFamily::Openai
-    });
-    let device_id = if codex {
-        CodexInboundIdentity::resolve(headers, body, None).device_id
-    } else {
-        extract_device_id(headers, None)
-    };
-    let client_ip = extract_client_ip(headers);
-    let session_id = header_trimmed(headers, "x-session-id")
-        .or_else(|| header_trimmed(headers, "session_id"))
-        .map(CompactString::from);
-    let resolved_pool_id = match (api_key.key_mode, image) {
-        (gateway_store::KeyMode::ImageOnly, Some(route)) if model == route.canonical_id => {
-            route.chosen_pool_id.clone()
-        }
-        (gateway_store::KeyMode::Standard, None) => api_key
-            .resolve_requested_pool_id(header_trimmed(headers, "x-vm2api-pool").as_deref())
-            .unwrap_or_else(|| CompactString::from(default_pool)),
-        _ => return Err(ImageRouteError::PolicyConflict.into_response()),
-    };
-    let pool_jev_profile = dp
-        .engine
-        .config_snapshot()
-        .get_pool(resolved_pool_id.as_str())
-        .map(|p| p.jev_profile);
-    let (action_text, has_prompt) = extract_action_pre_dispatch_text(body);
-    let refusal_text = if body.get("messages").is_some() || body.get("input").is_some() {
-        gateway_risk::refusal_user_text(body)
-    } else {
-        (has_prompt && action_text.len() <= 8192).then(|| action_text.clone())
-    };
-    let pre_input = PreDispatchInput {
-        request_id: request_id.clone(),
-        protocol: CompactString::from(protocol),
-        model: CompactString::from(model),
-        api_key,
-        resolved_pool_id: Some(resolved_pool_id),
-        pool_jev_profile,
-        session_id,
-        device_id,
-        client_ip,
-        headers: flatten_headers_lowercase(headers),
-        refusal_text,
-        messages_tail_text: clamp_utf8_tail_8kb(action_text),
-        is_auto_mode_classifier: false,
-    };
-    match dp.pre_dispatch.evaluate(&pre_input).await {
-        Ok(PreDispatchDecision::Allow) => Ok((None, None)),
-        Ok(PreDispatchDecision::Downgrade {
-            pool_id,
-            model: downgrade_model,
-            reason,
-        }) => {
-            if let Some(route) = image {
-                route
-                    .check_downgrade(
-                        pool_id.as_ref().map(|p| p.as_pool_id().as_str()),
-                        downgrade_model.as_deref(),
-                    )
-                    .map_err(IntoResponse::into_response)?;
-            }
-            Ok((
-                pool_id.map(|p| p.as_pool_id().clone()),
-                Some(reason.to_string()),
-            ))
-        }
-        Ok(PreDispatchDecision::Block {
+/// Risk review of an action request. Admission runs up front; the tiers run once the scheduler has
+/// picked an account, because only that account decides whether they apply.
+pub(super) struct ActionRisk<'a> {
+    input: PreDispatchInput<'a>,
+    panel_diagnostics: bool,
+    /// Scope platform this request already passed the tiers on.
+    reviewed: Option<&'static str>,
+    downgrade: Option<ActionDowngrade>,
+    /// Concurrency slot of the risk policy, held for the whole request.
+    pub(super) guard: Option<gateway_risk::PreflightConcurrencyGuard>,
+}
+
+struct ActionDowngrade {
+    pool_id: CompactString,
+    /// The scheduler keys leases by `(request_id, attempt_no)`, so the reselection needs its own.
+    request_id: CompactString,
+}
+
+impl<'a> ActionRisk<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn admit(
+        dp: &GatewayDataPlane,
+        api_key: &'a ApiKeyAuthRecord,
+        headers: &HeaderMap,
+        request_id: &CompactString,
+        protocol: &'static str,
+        model: &str,
+        pool: &str,
+        family: ModelFamily,
+        body: &Value,
+    ) -> Result<Self, Response> {
+        let device_id = if family == ModelFamily::Openai {
+            CodexInboundIdentity::resolve(headers, body, None).device_id
+        } else {
+            extract_device_id(headers, None)
+        };
+        let session_id = header_trimmed(headers, "x-session-id")
+            .or_else(|| header_trimmed(headers, "session_id"))
+            .map(CompactString::from);
+        let (action_text, has_prompt) = extract_action_pre_dispatch_text(body);
+        let refusal_text = if body.get("messages").is_some() || body.get("input").is_some() {
+            gateway_risk::refusal_user_text(body)
+        } else {
+            (has_prompt && action_text.len() <= 8192).then(|| action_text.clone())
+        };
+        let input = PreDispatchInput {
+            request_id: request_id.clone(),
+            protocol: CompactString::from(protocol),
+            model: CompactString::from(model),
+            api_key,
+            resolved_pool_id: Some(CompactString::from(pool)),
+            pool_jev_profile: None,
+            session_id,
+            device_id,
+            client_ip: extract_client_ip(headers),
+            headers: flatten_headers_lowercase(headers),
+            refusal_text,
+            messages_tail_text: clamp_utf8_tail_8kb(action_text),
+            is_auto_mode_classifier: false,
+            account: None,
+        };
+        if let Some(PreDispatchDecision::Block {
             http_status,
             code,
             message,
-        }) => {
-            let mut resp = (
-                StatusCode::from_u16(http_status).unwrap_or(StatusCode::TOO_MANY_REQUESTS),
-                Json(json!({
-                    "error": {
-                        "type": if http_status == 403 { "permission_error" } else if http_status == 429 { "rate_limit_error" } else { "invalid_request_error" },
-                        "code": code,
-                        "message": message,
-                    }
-                })),
-            )
-                .into_response();
-            if http_status == 429 {
-                resp.headers_mut()
-                    .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
-            }
-            Err(resp)
+        }) = dp.pre_dispatch.evaluate_admission(&input)
+        {
+            return Err(action_block_response(http_status, &code, &message));
         }
-        Err(e) => Err(localized_error_response(
-            WireProtocol::OpenAiResponses,
-            503,
-            "risk_gate_unavailable",
-            e.to_string(),
-        )),
+        Ok(Self {
+            panel_diagnostics: gateway_upstream::unified::is_panel_diagnostics_request(
+                api_key, headers,
+            ),
+            input,
+            reviewed: None,
+            downgrade: None,
+            guard: None,
+        })
     }
+
+    /// Request id the scheduler should see.
+    pub(super) fn scheduler_request_id(&self) -> CompactString {
+        self.downgrade
+            .as_ref()
+            .map_or(&self.input.request_id, |d| &d.request_id)
+            .clone()
+    }
+
+    pub(super) fn downgrade_pool_id(&self) -> Option<CompactString> {
+        self.downgrade.as_ref().map(|d| d.pool_id.clone())
+    }
+
+    /// Review the selected account before anything is sent to it. `Ok(false)` asks for one
+    /// reselection in the downgrade pool; that and a block release the lease here.
+    pub(super) async fn review(
+        &mut self,
+        dp: &GatewayDataPlane,
+        acquired: &AcquireResponse,
+        lease: &mut Option<LeaseGuard>,
+        deadline: tokio::time::Instant,
+    ) -> Result<bool, Response> {
+        let node = &acquired.selected_node;
+        let vm = dp.fleet_store.get_vm(node.node_id.as_str());
+        self.input.account = Some(gateway_upstream::unified::selected_scope_account(
+            dp.fleet_store.as_ref(),
+            node,
+            vm.as_deref(),
+        ));
+        self.input.pool_jev_profile = dp
+            .engine
+            .config_snapshot()
+            .get_pool(acquired.resolved_pool_id.as_str())
+            .map(|p| p.jev_profile);
+        self.input.resolved_pool_id = Some(acquired.resolved_pool_id.clone());
+        let platform = gateway_risk::account_platform(self.input.account.as_deref());
+        if self.downgrade.is_some()
+            || self.reviewed == Some(platform)
+            || dp
+                .pre_dispatch
+                .applicability(&self.input, self.panel_diagnostics)
+                != RiskApplicability::InScope
+        {
+            return Ok(true);
+        }
+        self.guard = None;
+        let context = PreDispatchBodyContext {
+            inbound_json: None,
+            raw_body: None,
+            method: "POST",
+            path: "",
+            official_client: false,
+            zero_inject: false,
+            panel_diagnostics: self.panel_diagnostics,
+            routing_raw: None,
+            normalized_flat: None,
+        };
+        let result = tokio::time::timeout_at(
+            deadline,
+            dp.pre_dispatch
+                .evaluate_for_selection_with_guard(&self.input, &context),
+        )
+        .await;
+        let rejected = match result {
+            Ok(Ok((outcome, guard))) => match outcome.decision {
+                PreDispatchDecision::Allow => {
+                    self.reviewed = Some(platform);
+                    self.guard = guard;
+                    return Ok(true);
+                }
+                // A dedicated image key is priced and bound to one pool and model: only a downgrade
+                // that keeps both may go on.
+                PreDispatchDecision::Downgrade { pool_id, model, .. }
+                    if self.input.api_key.key_mode == gateway_store::KeyMode::ImageOnly =>
+                {
+                    if pool_id.is_none_or(|p| {
+                        Some(p.as_pool_id()) == self.input.resolved_pool_id.as_ref()
+                    }) && model.is_none_or(|m| m == self.input.model)
+                    {
+                        self.reviewed = Some(platform);
+                        self.guard = guard;
+                        return Ok(true);
+                    }
+                    Some(ImageRouteError::PolicyConflict.into_response())
+                }
+                PreDispatchDecision::Downgrade { pool_id, .. } => {
+                    self.guard = guard;
+                    let Some(pool_id) = pool_id else {
+                        self.reviewed = Some(platform);
+                        return Ok(true);
+                    };
+                    self.downgrade = Some(ActionDowngrade {
+                        pool_id: pool_id.as_pool_id().clone(),
+                        request_id: format!("{}-downgrade", self.input.request_id).into(),
+                    });
+                    None
+                }
+                PreDispatchDecision::Block {
+                    http_status,
+                    code,
+                    message,
+                } => Some(action_block_response(http_status, &code, &message)),
+            },
+            Ok(Err(e)) => Some(localized_error_response(
+                WireProtocol::OpenAiResponses,
+                503,
+                "risk_gate_unavailable",
+                e.to_string(),
+            )),
+            Err(_) => Some(localized_error_response(
+                WireProtocol::OpenAiResponses,
+                504,
+                "action_deadline_exceeded",
+                "Request exceeded action retry deadline in pre-dispatch gate",
+            )),
+        };
+        if let Some(lease) = lease.take() {
+            let _ = lease.release_aborted(Some("risk_guard".into()));
+        }
+        rejected.map_or(Ok(false), Err)
+    }
+}
+
+fn action_block_response(http_status: u16, code: &str, message: &str) -> Response {
+    let mut resp = (
+        StatusCode::from_u16(http_status).unwrap_or(StatusCode::TOO_MANY_REQUESTS),
+        Json(json!({
+            "error": {
+                "type": if http_status == 403 { "permission_error" } else if http_status == 429 { "rate_limit_error" } else { "invalid_request_error" },
+                "code": code,
+                "message": message,
+            }
+        })),
+    )
+        .into_response();
+    if http_status == 429 {
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+    }
+    resp
 }
 
 pub(crate) struct ActionAcquireSpec<'a> {
@@ -907,44 +1021,6 @@ pub(super) struct ActionBillingLogSpec<'a> {
     pub(super) response_headers: Option<&'a HeaderMap>,
     pub(super) error_code: Option<String>,
     pub(super) error_message: Option<String>,
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn run_action_pre_dispatch_with_deadline(
-    dp: &GatewayDataPlane,
-    api_key: &ApiKeyAuthRecord,
-    headers: &HeaderMap,
-    req_id: &CompactString,
-    protocol: &'static str,
-    model: &str,
-    default_pool: &'static str,
-    body: &Value,
-    action_deadline: tokio::time::Instant,
-) -> Result<(Option<CompactString>, Option<String>), Response> {
-    match tokio::time::timeout_at(
-        action_deadline,
-        run_pre_dispatch_gate(
-            dp,
-            api_key,
-            headers,
-            req_id,
-            protocol,
-            model,
-            default_pool,
-            body,
-            None,
-        ),
-    )
-    .await
-    {
-        Ok(res) => res,
-        Err(_) => Err(localized_error_response(
-            WireProtocol::OpenAiResponses,
-            504,
-            "action_deadline_exceeded",
-            "Request exceeded action retry deadline in pre-dispatch gate",
-        )),
-    }
 }
 
 pub(super) async fn acquire_action_conc_and_recheck_quota(

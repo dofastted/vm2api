@@ -55,18 +55,13 @@ export function DeleteActiveVmHint({
       <p className='mt-2 text-destructive'>
         此槽仍是全局活跃槽。确认后将先把活跃切到下方候选，再删除本槽。
       </p>
-      <p className='mt-2 flex min-w-0 flex-wrap items-center gap-1.5 text-sm'>
+      <p className='mt-2 flex min-w-0 items-center gap-1.5 text-sm'>
         <span className='shrink-0 text-muted-foreground'>接管槽位</span>
         <SlotIdentity vm={plan.replacement} compact />
-        <span className='font-mono text-xs text-muted-foreground'>
+        <span className='shrink-0 font-mono text-xs text-muted-foreground'>
           · {plan.replacement.id}
         </span>
       </p>
-      {!force && (
-        <p className='mt-2 text-destructive'>
-          删除槽位不可恢复：容器、家目录、凭证与代理绑定一并清除。
-        </p>
-      )}
       {forceNote}
     </>
   )

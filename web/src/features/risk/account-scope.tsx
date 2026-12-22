@@ -22,7 +22,12 @@ import {
   LoadingPulse,
   ResetButton,
 } from './blocks'
-import { type AccountScope, scopeConfigured, scopeMatches } from './model'
+import {
+  type AccountScope,
+  defaultScopeCopy,
+  scopeConfigured,
+  scopeMatches,
+} from './model'
 import { jevInterceptQueryOptions } from './queries'
 
 type Draft = {
@@ -87,7 +92,7 @@ function Chip({
 
 /**
  * 风控的账号范围，独立于当前关卡。按平台+套餐收窄，可收起。
- * 全空 = 所有账号都进关卡。指定账号和勾选是并集。
+ * 全空 = 只有 Anthropic 账号进关卡（另看两个平台开关）。指定账号和勾选是并集。
  */
 export function AccountScopeSettings({
   onDirtyChange,
@@ -134,7 +139,12 @@ export function AccountScopeSettings({
   const total = inventory?.accounts_total ?? accounts.length
   const options = inventory?.account_platform_plan_options || []
   const configured = scopeConfigured(current)
-  const matched = configured ? scopeMatches(current, accounts) : accounts
+  const effective = {
+    ...current,
+    openai_platform_enabled: q.data?.openai_platform_enabled,
+    google_platform_enabled: q.data?.google_platform_enabled,
+  }
+  const matched = scopeMatches(effective, accounts)
   const selectedLabels = options
     .filter((option) => draft.account_platform_plans.includes(option.id))
     .map((option) => option.label)
@@ -147,7 +157,7 @@ export function AccountScopeSettings({
       ]
         .filter(Boolean)
         .join(' · ')
-    : `全部账号 · ${total}`
+    : `${defaultScopeCopy(effective)} · 命中 ${matched.length}/${total}`
   const shown = open || dirty
 
   const toggle = (id: string) =>
@@ -182,10 +192,10 @@ export function AccountScopeSettings({
       </CollapsibleTrigger>
       <CollapsibleContent className='space-y-6 border-t px-4 py-4'>
         <p className='text-xs leading-5 text-muted-foreground'>
-          账号范围同时用于前置蒸馏、类别正则与
-          JEV，不跳过封禁、系统改写或禁用工具。都不选 = 默认 Anthropic Claude 与
-          Google Gemini 进关卡，OpenAI GPT 仍看「OpenAI
-          平台」开关；勾选套餐（或「全部」）或指定账号后仅命中项进关卡，指定账号和勾选取并集。
+          选定账号后才判断范围，对全部风控生效：封禁、拒答缓存、硬规则、限速、重复请求和
+          JEV。都不选 = 默认仅对 Anthropic（Claude）账号生效，OpenAI、Google
+          看各自的平台开关，第三方 API
+          渠道不检查；勾选套餐（或「全部」）或指定账号后仅命中的账号生效，两者取并集。范围外的账号不拦截，也不写入风控记录。
         </p>
 
         <Group
@@ -219,13 +229,13 @@ export function AccountScopeSettings({
 
         <Group
           title='指定账号'
-          hint='一行一个：槽位 id、邮箱或名称。留空即不按账号限制。'
+          hint='一行一个：槽位 id、账号 id、邮箱或名称，不区分大小写。第三方 API 渠道只能在这里指定。'
         >
           <Textarea
             aria-label='指定账号'
             rows={3}
             className='font-mono text-xs'
-            placeholder={'vm-02\naldanacharles9564@aol.com'}
+            placeholder={'vm-02\nuser@example.com'}
             value={draft.account_ids}
             onChange={(event) =>
               setDraft({ ...draft, account_ids: event.target.value })
@@ -237,7 +247,7 @@ export function AccountScopeSettings({
           <p className='font-medium'>
             {configured
               ? `当前范围命中 ${matched.length} / ${total} 个槽位`
-              : `当前范围：全部账号（${total} 个槽位）`}
+              : `${defaultScopeCopy(effective)}（${matched.length} / ${total} 个槽位）`}
           </p>
           {configured && !matched.length ? (
             <p className='text-[var(--status-caution)]'>

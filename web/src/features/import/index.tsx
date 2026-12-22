@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useSearch } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
@@ -8,9 +8,17 @@ import { SectionSkeleton } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
 import { meQueryOptions } from '@/features/auth/queries'
 import { dashboardQueryOptions } from '@/features/overview/queries'
-import { GeminiEnvironments } from './gemini-environments'
-import { OnboardFlow } from './onboard-flow'
 import { VmPackageImportCard } from './vm-package-card'
+
+// 两个页签各自很大，只下载当前打开的那个。
+const OnboardFlow = lazy(() =>
+  import('./onboard-flow').then((m) => ({ default: m.OnboardFlow }))
+)
+const GeminiEnvironments = lazy(() =>
+  import('./gemini-environments').then((m) => ({
+    default: m.GeminiEnvironments,
+  }))
+)
 
 export function ImportPage() {
   const me = useQuery(meQueryOptions())
@@ -78,7 +86,17 @@ export function ImportPage() {
                 />
               }
             >
-              <OnboardFlow />
+              <Suspense
+                fallback={
+                  <SectionSkeleton
+                    titleWidth='w-28'
+                    showDescription={false}
+                    rows={8}
+                  />
+                }
+              >
+                <OnboardFlow />
+              </Suspense>
             </QueryGate>
           ) : null}
         </TabsContent>
@@ -87,7 +105,19 @@ export function ImportPage() {
         </TabsContent>
         {isAdmin ? (
           <TabsContent value='gemini'>
-            {activeTab === 'gemini' ? <GeminiEnvironments /> : null}
+            {activeTab === 'gemini' ? (
+              <Suspense
+                fallback={
+                  <SectionSkeleton
+                    titleWidth='w-28'
+                    showDescription={false}
+                    rows={8}
+                  />
+                }
+              >
+                <GeminiEnvironments />
+              </Suspense>
+            ) : null}
           </TabsContent>
         ) : null}
       </Tabs>

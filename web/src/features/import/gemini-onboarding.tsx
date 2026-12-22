@@ -20,7 +20,7 @@ import type { GeminiEnvironment } from './gemini-environments'
 import {
   GEMINI_INVENTORY_KEY,
   geminiResource,
-  useGeminiWrite,
+  trackVmWrite,
 } from './gemini-operations'
 
 export type GeminiOnboardingStepName =
@@ -380,8 +380,8 @@ export function GeminiOnboardingProgress({
   const client = useQueryClient()
   const [retryError, setRetryError] = useState<string | null>(null)
   const [retrying, setRetrying] = useState(false)
+  // 按钮重新渲染成禁用之前，也要拦住连点。
   const retryPending = useRef(false)
-  const begin = useGeminiWrite()
   const [attempt, setAttempt] = useState(initial)
   const [generation, setGeneration] = useState(0)
   const [polledRun, setPolledRun] = useState<{
@@ -474,14 +474,13 @@ export function GeminiOnboardingProgress({
     syncedFailureKeyRef.current = null
     setRetrying(true)
     setRetryError(null)
-    const finish = begin?.('重试账号接入验证')
     try {
-      const reset = await retryGeminiOnboarding(environmentId, true)
-      finish?.('success')
+      const reset = await trackVmWrite(client, () =>
+        retryGeminiOnboarding(environmentId, true)
+      )
       setAttempt(reset.onboarding)
       setGeneration((previous) => previous + 1)
     } catch (error) {
-      finish?.('error')
       setRetryError(retryErrorText(error))
     } finally {
       retryPending.current = false
@@ -611,7 +610,6 @@ export function GeminiOnboardingNotice({
   const retryPending = useRef(false)
   const [error, setError] = useState<string | null>(null)
   const notice = onboardingNotice(environment)
-  const begin = useGeminiWrite()
   if (!notice) return null
   const ob = environment.onboarding
   const failedStep =
@@ -643,13 +641,12 @@ export function GeminiOnboardingNotice({
     retryPending.current = true
     setBusy(true)
     setError(null)
-    const finish = begin?.('重试账号接入验证')
     try {
-      await retryGeminiOnboarding(environment.id, true)
+      await trackVmWrite(client, () =>
+        retryGeminiOnboarding(environment.id, true)
+      )
       await client.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
-      finish?.('success')
     } catch (e) {
-      finish?.('error')
       setError(retryErrorText(e))
     } finally {
       retryPending.current = false

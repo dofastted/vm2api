@@ -14,6 +14,8 @@ export const UPSTREAM_400_CATEGORY_LABELS: Record<string, string> = {
   state_reference_invalid: '会话/响应引用 ID 已失效',
   encrypted_content_invalid: '加密推理内容校验失败',
   advisor_result_invalid: 'Advisor 工具结果不可回放',
+  capability_unsupported: '模型不支持该输入或能力',
+  unknown: '其他上游 400 请求错误',
 
   // Blocked (escalates 10m -> 30m -> 1440m -> permanent for policy refusals, or 10m replay cooldown)
   policy_refusal: '上游内容/使用政策拒答',
@@ -25,7 +27,6 @@ export const UPSTREAM_400_CATEGORY_LABELS: Record<string, string> = {
   message_structure_invalid: '消息角色或空内容结构损坏',
   tool_schema_invalid: '工具 Schema 或参数校验失败',
   beta_or_header_invalid: 'Beta 请求头或采样参数非法',
-  unknown: '其他上游 400 请求错误',
 }
 
 /**

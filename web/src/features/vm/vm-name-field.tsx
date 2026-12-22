@@ -1,10 +1,9 @@
-import { useId, useState, useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import type { Vm } from '@/types/panel-vm'
 import { isAutoSlotName, slotCodeOf, slotCustomName } from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { VmDialogActions } from './vm-dialog-actions'
 
 /** Matches `VM_DISPLAY_NAME_MAX` in vm-registry. */
 export const VM_DISPLAY_NAME_MAX = 80
@@ -23,14 +22,8 @@ export function VmNameField({ vm, canEdit, saving, onSave }: VmNameFieldProps) {
   const current =
     custom || (isAutoSlotName(vm.name) ? '' : String(vm.name || '').trim())
   const currentId = String(vm.id || '')
-  const formId = useId()
-  const [edit, setEdit] = useState<{ name: string; original: string } | null>(
-    null
-  )
-  const draft = edit?.name ?? current
-  useEffect(() => {
-    if (edit && current === edit.name.trim()) setEdit(null)
-  }, [current, edit])
+  const [draft, setDraft] = useState(current)
+  useEffect(() => setDraft(current), [current])
   const next = draft.trim()
   const dirty = next !== current
   const tooLong = [...next].length > VM_DISPLAY_NAME_MAX
@@ -58,7 +51,6 @@ export function VmNameField({ vm, canEdit, saving, onSave }: VmNameFieldProps) {
   return (
     <div className='mb-4 space-y-2'>
       <form
-        id={formId}
         autoComplete='off'
         className='flex w-full flex-wrap items-end gap-2 sm:w-auto'
         onSubmit={(event) => {
@@ -87,35 +79,10 @@ export function VmNameField({ vm, canEdit, saving, onSave }: VmNameFieldProps) {
             spellCheck={false}
             className='h-8 w-full sm:w-56'
             aria-label='自定义名称'
-            onChange={(event) =>
-              setEdit(
-                event.target.value === current
-                  ? null
-                  : {
-                      name: event.target.value,
-                      original: edit?.original ?? current,
-                    }
-              )
-            }
+            onChange={(event) => setDraft(event.target.value)}
           />
         </div>
-      </form>
-      {edit && edit.original !== current && (
-        <p role='alert'>远端名称已变更，请核对后再保存。</p>
-      )}
-      <VmDialogActions pending={saving}>
-        {edit && (
-          <Button
-            size='sm'
-            variant='outline'
-            disabled={saving}
-            onClick={() => setEdit(null)}
-          >
-            放弃修改
-          </Button>
-        )}
         <Button
-          form={formId}
           size='sm'
           type='submit'
           className='cursor-pointer'
@@ -124,7 +91,7 @@ export function VmNameField({ vm, canEdit, saving, onSave }: VmNameFieldProps) {
         >
           保存名称
         </Button>
-      </VmDialogActions>
+      </form>
       <p className='text-xs text-muted-foreground'>名称只用于面板显示。</p>
       {tooLong ? (
         <p className='text-xs text-[color:var(--status-bad)]'>

@@ -377,18 +377,18 @@ impl TrafficGuard {
     pub fn check_duplicate_at(
         &self,
         principal: &RiskPrincipal,
-        model_family: &str,
+        model: &str,
         user_text: &str,
         policy: &HardRulesPolicy,
         now_ms: u64,
     ) -> Result<(), TrafficRejection> {
-        self.check_duplicate_request_at(principal, model_family, None, user_text, policy, now_ms)
+        self.check_duplicate_request_at(principal, model, None, user_text, policy, now_ms)
     }
 
     pub fn check_duplicate_request_at(
         &self,
         principal: &RiskPrincipal,
-        model_family: &str,
+        model: &str,
         inbound_body: Option<&serde_json::Value>,
         fallback_text: &str,
         policy: &HardRulesPolicy,
@@ -397,13 +397,18 @@ impl TrafficGuard {
         if !policy.is_duplicate_active() {
             return Ok(());
         }
+        // Health probes and "continue" are repeated by design.
+        if crate::vm2_engine::is_low_signal_inbound(inbound_body, fallback_text) {
+            return Ok(());
+        }
         let Some(request_hash) = duplicate_request_fingerprint(inbound_body, fallback_text) else {
             return Ok(());
         };
         let key = format!(
-            "{}|{}|{}",
+            "{}|{}|{}|{}",
             traffic_subject_key(principal),
-            model_family.trim().to_ascii_lowercase(),
+            model.trim().to_ascii_lowercase(),
+            principal.session_id.as_deref().unwrap_or("").trim(),
             request_hash
         );
         let window_ms = policy.duplicate_window_sec.saturating_mul(1000);
@@ -1350,10 +1355,8 @@ mod tests {
         let p = test_principal("dev-spam", "ak-spam");
 
         for i in 0..20u64 {
-            // Rotate session_id, temperature, max_tokens, stream, system, cache_control,
+            // Rotate temperature, max_tokens, stream, system, cache_control,
             // string vs pure text block, JSON key ordering, and whitespace/casing.
-            let mut principal = p.clone();
-            principal.session_id = Some(CompactString::new(format!("rot-sess-{i}")));
             let body = if i % 2 == 0 {
                 serde_json::json!({
                     "model": "claude-opus-5-5",
@@ -1383,8 +1386,8 @@ mod tests {
                 })
             };
             let res = guard.check_duplicate_request_at(
-                &principal,
-                "claude",
+                &p,
+                "claude-opus-5-5",
                 Some(&body),
                 "explain rust ownership",
                 &policy,
@@ -1396,6 +1399,31 @@ mod tests {
                 let rej = res.expect_err("attempt > 5 must be blocked");
                 assert_eq!(rej.http_status, 400);
                 assert_eq!(rej.code.as_str(), "duplicate_request_blocked");
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_request_is_counted_per_model_and_session_and_ignores_probes() {
+        let guard = TrafficGuard::new();
+        let policy = HardRulesPolicy::default();
+        let text = "Explain the ownership rules of this Rust module";
+        let blocked = |session: &str, model: &str, text: &str| {
+            let mut p = test_principal("dev-shared", "ak-shared");
+            p.session_id = Some(CompactString::new(session));
+            guard
+                .check_duplicate_at(&p, model, text, &policy, 10_000)
+                .is_err()
+        };
+        for i in 0..5 {
+            assert!(!blocked("sess-a", "claude-opus-5-5", text), "attempt {i}");
+        }
+        assert!(!blocked("sess-b", "claude-opus-5-5", text));
+        assert!(!blocked("sess-a", "claude-sonnet-4-6", text));
+        assert!(blocked("sess-a", "Claude-Opus-5-5", text));
+        for probe in ["ping", "继续", "说'好'"] {
+            for _ in 0..20 {
+                assert!(!blocked("sess-a", "claude-opus-5-5", probe), "{probe}");
             }
         }
     }

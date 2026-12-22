@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { api, isApiError } from '@/lib/api'
 import {
-  type BeginGeminiWrite,
   GEMINI_INVENTORY_KEY,
   type GeminiError,
   geminiError,
@@ -46,10 +45,7 @@ function nextPoll(signal: AbortSignal) {
   })
 }
 
-export function useGeminiTestChat(
-  resource: string,
-  beginWrite?: BeginGeminiWrite
-) {
+export function useGeminiTestChat(resource: string) {
   const client = useQueryClient()
   const mounted = useRef(false)
   const active = useRef<Run | null>(null)
@@ -70,7 +66,6 @@ export function useGeminiTestChat(
   const test = useGeminiMutation({
     mutationFn: async (input: TestInput) => {
       if (!mounted.current) return
-      const finish = beginWrite?.('连通性测试')
       const run: Run = {
         poll: new AbortController(),
         cancelled: false,
@@ -184,16 +179,6 @@ export function useGeminiTestChat(
           error: geminiError(error, '无法启动或继续测试。'),
         })
       } finally {
-        finish?.(
-          latest.state === 'completed'
-            ? 'success'
-            : latest.state === 'failed'
-              ? 'error'
-              : latest.state === 'cancelled'
-                ? 'cancelled'
-                : 'unknown',
-          run.closed
-        )
         active.current = null
       }
     },

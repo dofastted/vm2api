@@ -3579,13 +3579,18 @@ pub(super) async fn upstream_400_copy_distinguishes_unblocked_from_timed_out_ris
     let UnifiedExecutionOutcome::Immediate(imm_unblocked_off) = res_unblocked_off else {
         panic!("expected immediate 400 on unblocked refusal");
     };
-    let body_unblocked_off = String::from_utf8_lossy(&imm_unblocked_off.body);
-    assert!(
-        body_unblocked_off.contains(
-            "本次请求因上游 400 错误（工具调用历史配对损坏）被拒绝，请调整请求或开启新会话后重试。"
-        ),
-        "confirmed unblocked copy should not claim session block, got: {body_unblocked_off}"
-    );
+    // Nothing was blocked, so the caller sees the upstream's own error, not `refusal_guard`.
+    let assert_upstream_error = |body: &[u8]| {
+        let body: Value = serde_json::from_slice(body).unwrap();
+        assert_ne!(body["error"]["code"], "refusal_guard", "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("toolu_01timeout")),
+            "{body}"
+        );
+    };
+    assert_upstream_error(&imm_unblocked_off.body);
 
     // 3) Confirmed unblocked with commercial notice ON:
     let mut unblocked_on_snap = RefusalPolicySnapshot::default();
@@ -3613,17 +3618,7 @@ pub(super) async fn upstream_400_copy_distinguishes_unblocked_from_timed_out_ris
     let UnifiedExecutionOutcome::Immediate(imm_unblocked_on) = res_unblocked_on else {
         panic!("expected immediate 400 on commercial unblocked refusal");
     };
-    let body_unblocked_on = String::from_utf8_lossy(&imm_unblocked_on.body);
-    assert!(
-        body_unblocked_on.contains("工具调用历史配对损坏"),
-        "commercial unblocked copy should keep category label: {body_unblocked_on}"
-    );
-    for forbidden in ["封锁", "封禁", "临时保护拦截", "blocked"] {
-        assert!(
-            !body_unblocked_on.to_ascii_lowercase().contains(forbidden),
-            "commercial unblocked copy must not claim block ({forbidden}): {body_unblocked_on}"
-        );
-    }
+    assert_upstream_error(&imm_unblocked_on.body);
 
     // 4) Stalled risk store (timeout) with commercial notice ON and session blocking enabled:
     //    background write will persist the session ban, so commercial copy MUST keep blocked wording.
@@ -3807,13 +3802,7 @@ pub(super) async fn upstream_400_copy_distinguishes_unblocked_from_timed_out_ris
     let UnifiedExecutionOutcome::Immediate(imm_disabled) = res_disabled else {
         panic!("expected immediate 400 on stalled disabled refusal");
     };
-    let body_disabled = String::from_utf8_lossy(&imm_disabled.body);
-    assert!(
-        body_disabled.contains(
-            "本次请求因上游 400 错误（工具调用历史配对损坏）被拒绝，请调整请求或开启新会话后重试。"
-        ),
-        "timed-out refusal with session blocking disabled should use unblocked copy, got: {body_disabled}"
-    );
+    assert_upstream_error(&imm_disabled.body);
     disabled_gate_open.store(true, Ordering::SeqCst);
     disabled_gate_notify.notify_waiters();
 

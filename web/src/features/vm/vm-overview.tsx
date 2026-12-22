@@ -1,23 +1,18 @@
-import { useId, useMemo, type ReactNode } from 'react'
+import { useId, useMemo } from 'react'
 import type { MainPoolKind } from '@/types/panel-pools'
 import type { Vm } from '@/types/panel-vm'
 import Claude from '@lobehub/icons/es/Claude/components/Color'
 import OpenAI from '@lobehub/icons/es/OpenAI/components/Mono'
-import { LayoutGrid } from 'lucide-react'
 import { fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { fmtHealthPct, healthBuckets, healthSummary } from '@/lib/vm-health'
 import { MAIN_POOL_LABELS, MAIN_POOL_ORDER, mainPoolOf } from '@/lib/vm-status'
-import { TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import {
-  VM_KINDS,
   VM_STATES,
   vmListState,
   type VmListState,
-  type VmKindFilter,
   type VmZoneFilter,
-} from './vm-table'
-import { VendorSummary } from './vm-vendor-fields'
+} from './vm-rack-model'
 
 const colors = {
   anthropic: 'bg-brand-anthropic',
@@ -44,57 +39,6 @@ export function VendorIcon({
       />
     )
   return <Claude aria-hidden className={size} />
-}
-
-export function VmVendorTabs({
-  vms,
-  showGoogle,
-  children,
-}: {
-  vms: Vm[]
-  showGoogle: boolean
-  children: ReactNode
-}) {
-  const counts = { anthropic: 0, openai: 0, google: 0 }
-  for (const vm of vms) counts[mainPoolOf(vm)]++
-  const tabs = (['all', ...MAIN_POOL_ORDER] as const)
-    .filter((pool) => pool !== 'google' || showGoogle)
-    .map((pool) => ({ pool, value: pool === 'all' ? 'all' : VM_KINDS[pool] }))
-  return (
-    <>
-      <TabsList
-        aria-label='按厂牌查看槽位'
-        className='h-12 w-full justify-between gap-1 rounded-none border-b bg-transparent p-0 sm:h-14 sm:justify-start sm:gap-7'
-      >
-        {tabs.map(({ pool, value }) => (
-          <TabsTrigger
-            key={pool}
-            value={value}
-            className='group h-full flex-none gap-1 rounded-none border-0 border-b-[3px] px-0.5 text-xs font-semibold text-muted-foreground transition-none hover:text-foreground focus-visible:ring-inset data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none sm:gap-2 sm:px-1.5 sm:text-base dark:data-[state=active]:bg-transparent'
-          >
-            {pool === 'all' ? (
-              <LayoutGrid className='size-4 text-primary sm:size-5' />
-            ) : (
-              <VendorIcon pool={pool} className='sm:size-5' />
-            )}
-            {pool === 'all' ? '全部' : MAIN_POOL_LABELS[pool]}
-            <span className='hidden rounded-md bg-muted px-1.5 py-0.5 text-xs tabular-nums group-data-[state=active]:bg-primary/10 group-data-[state=active]:text-primary sm:inline'>
-              {pool === 'all' ? vms.length : counts[pool]}
-            </span>
-          </TabsTrigger>
-        ))}
-      </TabsList>
-      {tabs.map(({ value }) => (
-        <TabsContent
-          key={value}
-          value={value}
-          className='min-w-0 focus-visible:ring-2 focus-visible:ring-ring'
-        >
-          {children}
-        </TabsContent>
-      ))}
-    </>
-  )
 }
 
 function summarize(vms: Vm[]) {
@@ -159,12 +103,10 @@ function Trend({ values }: { values: number[] }) {
 }
 
 export function VmOverview({
-  kind = 'all',
   vms,
   filter,
   onFilter,
 }: {
-  kind?: VmKindFilter
   vms: Vm[]
   filter: VmZoneFilter
   onFilter: (next: VmZoneFilter) => void
@@ -175,7 +117,7 @@ export function VmOverview({
   )
   const { req, pct } = healthSummary(buckets)
   const pools = MAIN_POOL_ORDER.filter((pool) => costs[pool] != null)
-  let offset = 0
+  const shares = states.map((key) => (counts[key] * 100) / (vms.length || 1))
   return (
     <section
       aria-label='槽位概况'
@@ -196,10 +138,11 @@ export function VmOverview({
               stroke='var(--muted)'
               strokeWidth='10'
             />
-            {states.map((key) => {
-              const part = (counts[key] * 100) / (vms.length || 1)
-              const start = offset
-              offset += part
+            {states.map((key, index) => {
+              const part = shares[index]
+              const start = shares
+                .slice(0, index)
+                .reduce((sum, share) => sum + share, 0)
               if (!part) return null
               const gap = part === 100 ? 0 : Math.min(0.7, part / 4)
               return (
@@ -264,47 +207,43 @@ export function VmOverview({
           </div>
         </div>
       </div>
-      {kind !== 'all' ? (
-        <VendorSummary kind={kind} vms={vms} />
-      ) : (
-        <div className='col-span-full flex items-center justify-between gap-1 border-t pt-2 @min-[920px]/vms:col-span-1 @min-[920px]/vms:block @min-[920px]/vms:border-0 @min-[920px]/vms:ps-[8%] @min-[920px]/vms:pt-0'>
-          <div className='items-center justify-between @min-[920px]/vms:flex'>
-            <span className='text-muted-foreground' title='北京时间'>
-              今日费用
-            </span>
-            <strong className='block text-sm sm:text-2xl'>
-              {pools.length ? fmtUsd(total, 2) : '—'}
-            </strong>
-          </div>
-          <div className='w-[62%] @min-[920px]/vms:w-full'>
-            <div
-              aria-hidden
-              className='my-1 flex h-1.5 gap-0.5 overflow-hidden rounded bg-muted sm:my-3 sm:h-2.5'
-            >
-              {total > 0 &&
-                pools.map((pool) => (
-                  <i
-                    key={pool}
-                    className={colors[pool]}
-                    style={{ flex: costs[pool] }}
-                  />
-                ))}
-            </div>
-            <div className='flex flex-wrap justify-between gap-1 text-[11px] sm:text-sm'>
-              {pools.map((pool) => (
-                <span
-                  className='inline-flex items-center gap-0.5 font-semibold sm:gap-1'
+      <div className='col-span-full flex items-center justify-between gap-1 border-t pt-2 @min-[920px]/vms:col-span-1 @min-[920px]/vms:block @min-[920px]/vms:border-0 @min-[920px]/vms:ps-[8%] @min-[920px]/vms:pt-0'>
+        <div className='items-center justify-between @min-[920px]/vms:flex'>
+          <span className='text-muted-foreground' title='北京时间'>
+            今日费用
+          </span>
+          <strong className='block text-sm sm:text-2xl'>
+            {pools.length ? fmtUsd(total, 2) : '—'}
+          </strong>
+        </div>
+        <div className='w-[62%] @min-[920px]/vms:w-full'>
+          <div
+            aria-hidden
+            className='my-1 flex h-1.5 gap-0.5 overflow-hidden rounded bg-muted sm:my-3 sm:h-2.5'
+          >
+            {total > 0 &&
+              pools.map((pool) => (
+                <i
                   key={pool}
-                >
-                  <VendorIcon pool={pool} className='size-3 sm:size-4' />
-                  <span className='sr-only'>{MAIN_POOL_LABELS[pool]}</span>
-                  {fmtUsd(costs[pool], 2)}
-                </span>
+                  className={colors[pool]}
+                  style={{ flex: costs[pool] }}
+                />
               ))}
-            </div>
+          </div>
+          <div className='flex flex-wrap justify-between gap-1 text-[11px] sm:text-sm'>
+            {pools.map((pool) => (
+              <span
+                className='inline-flex items-center gap-0.5 font-semibold sm:gap-1'
+                key={pool}
+              >
+                <VendorIcon pool={pool} className='size-3 sm:size-4' />
+                <span className='sr-only'>{MAIN_POOL_LABELS[pool]}</span>
+                {fmtUsd(costs[pool], 2)}
+              </span>
+            ))}
           </div>
         </div>
-      )}
+      </div>
     </section>
   )
 }

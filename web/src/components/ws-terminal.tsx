@@ -76,9 +76,6 @@ export const WsTerminal = forwardRef<
   LoginTerminalHandle,
   {
     ticketPath: string
-    beginWrite?: (
-      action: string
-    ) => (result: 'success' | 'error', disposed: boolean) => void
     socketPath: string
     commands?: SlashCommand[]
     startupCommand?: string
@@ -95,7 +92,6 @@ export const WsTerminal = forwardRef<
 >(function WsTerminal(
   {
     ticketPath,
-    beginWrite,
     socketPath,
     commands,
     startupCommand,
@@ -340,15 +336,11 @@ export const WsTerminal = forwardRef<
     )
     const observer = new ResizeObserver(fitTerminal)
     observer.observe(host)
-    const finishTicket = beginWrite?.(
-      officialLogin ? '获取授权终端票据' : '获取维护终端票据'
-    )
     api<{ ticket: string; cli_bin?: string }>(ticketPath, {
       method: 'POST',
       body: officialLogin ? JSON.stringify({ login: true }) : undefined,
     })
       .then(({ ticket, cli_bin }) => {
-        finishTicket?.('success', disposed)
         if (disposed) return
         if (cli_bin) onCliBinRef.current?.(cli_bin)
         const base = new URL(apiBase() || window.location.origin)
@@ -434,7 +426,6 @@ export const WsTerminal = forwardRef<
         }
       })
       .catch((err: Error) => {
-        finishTicket?.('error', disposed)
         if (disposed) return
         pendingMessagesRef.current = []
         setNote(err.message)
@@ -463,7 +454,6 @@ export const WsTerminal = forwardRef<
     }
   }, [
     ticketPath,
-    beginWrite,
     socketPath,
     session,
     execute,
