@@ -15229,6 +15229,15 @@ class Host:
         }
 
     def _list_environments(self):
+        result, missing = self._list_snapshot()
+        if not missing:
+            return result
+        # Payload maintenance can invalidate even in-flight checks. Take one new
+        # snapshot so the retry uses current bindings, including a replaced payload.
+        result, _ = self._list_snapshot(recheck=missing)
+        return result
+
+    def _list_snapshot(self, *, recheck=None):
         with self._timed_lock("list_snapshot"):
             self.inspect_payload()
             subscription = self.payload_mode == "crag_subscription"
@@ -15241,8 +15250,16 @@ class Host:
         log_slow_stage("list_runtime", started)
         if subscription:
             started = time.monotonic()
-            self._prewarm_license_cache_unlocked([item[1] for item in snapshots.values()])
-            log_slow_stage("list_license_prewarm", started)
+            if recheck is None:
+                self._prewarm_license_cache_unlocked([item[1] for item in snapshots.values()])
+                log_slow_stage("list_license_prewarm", started)
+            else:
+                self._run_license_prewarm_batch([
+                    env for key, (_, env, _, _) in snapshots.items()
+                    if key in recheck and env.get("auth_method") != "api_key"
+                    and env.get("auth_state") == "authorized"
+                ])
+                log_slow_stage("list_license_recheck", started)
         started = time.monotonic()
         readiness = {}
         credentials = {}
@@ -15260,6 +15277,7 @@ class Host:
         log_slow_stage("list_fingerprints", started)
         with self._timed_lock("list_publish"):
             views = []
+            missing = set()
             for key, env in self.environments.items():
                 snapshot = snapshots.get(key)
                 same = (snapshot is not None and snapshot[0] is env
@@ -15270,12 +15288,18 @@ class Host:
                     if env.get("auth_method") == "api_key":
                         license_info = self.license_status(env)
                     elif same and key in fingerprints:
-                        # Recheck invalidation and wall-clock expiry at publication. A miss
-                        # must close this account, never wait for a CLI under Host.lock.
+                        # Recheck invalidation and wall-clock expiry at publication.
                         license_info, _ = self._get_cached_license_status(
                             env, allow_swr=True, fingerprint=fingerprints[key]
                         )
-                    if license_info is None:
+                    if license_info is None and env.get("auth_state") == "authorized":
+                        missing.add(key)
+                        if recheck is None:
+                            continue
+                        # A second invalidation is indeterminate. Keep this account
+                        # gated without reporting a definitive license rejection.
+                        license_info = {"status": "sync_pending", "sync_pending": True, "seat_required": True}
+                    elif license_info is None:
                         license_info = {"valid": False, "status": "unconfigured", "seat_required": True}
                 prepared = (ready, license_info, credentials.get(key) if same else None)
                 views.append(self.view(env, prepared=prepared))
@@ -15286,7 +15310,7 @@ class Host:
                 "release_activated": self.payload_state == "installed",
                 "oauth_runtime_issue": issue,
                 "environments": views,
-            }
+            }, missing
 
     def request(self, operation, body):
         if operation == "refresh":
@@ -15911,6 +15935,9 @@ class Host:
         if not isinstance(identifier, str) or identifier not in self.environments:
             raise Failure(404)
         env = self.environments[identifier]
+        # Cleanup detached the session but close() still owns its network and files.
+        if operation in ("logout", "delete", "disable") and identifier in self._retiring_native:
+            raise Failure(409, "gemini_operation_busy")
         if operation in ("logout", "delete", "disable", "license-clear", "authorize-rt", "proxy-bind") and (
             identifier in self._onboarding_active() or identifier in getattr(self, "_smoke_draining", ())
         ):

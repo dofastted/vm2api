@@ -9,7 +9,7 @@ import time
 import unittest
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -87,6 +87,97 @@ class HostTests(unittest.TestCase):
                     worker.close.assert_not_called()
                     workers.pop("one").close.assert_not_called()
                     h.active_infers.clear()
+
+    def test_retiring_session_blocks_destructive_operations_until_close_returns(self):
+        h = self.host
+        h.environments["one"].update(auth_method="oauth", slot=1)
+        h._run_with_maintenance_lock = lambda fn: fn()
+        h.recover_network = Mock()
+        h.save = Mock()
+        closing = threading.Event()
+        finish = threading.Event()
+
+        def close():
+            closing.set()
+            finish.wait(5)
+
+        worker = Mock(_ever_ready=True, _last_health_at=0)
+        worker.is_alive.return_value = False
+        worker.close.side_effect = close
+        h.native_sessions["one"] = worker
+        with tempfile.TemporaryDirectory() as tmp:
+            h.directory = Path(tmp)
+            (h.directory / "one").mkdir()
+            thread = threading.Thread(target=h.cleanup)
+            thread.start()
+            try:
+                self.assertTrue(closing.wait(2))
+                self.assertNotIn("one", h.native_sessions)
+                for op in ("logout", "disable", "delete"):
+                    with self.subTest(op=op):
+                        with self.assertRaises(host.Failure) as error:
+                            h.request(op, {"id": "one"})
+                        self.assertEqual((error.exception.status, error.exception.code),
+                                         (409, "gemini_operation_busy"))
+                h.recover_network.assert_not_called()
+                self.assertTrue((h.directory / "one").exists())
+            finally:
+                finish.set()
+                thread.join(2)
+            self.assertFalse(thread.is_alive())
+            h.request("delete", {"id": "one"})
+            h.recover_network.assert_called_once()
+            self.assertNotIn("one", h.environments)
+
+    def test_list_rechecks_only_missing_licenses_after_inflight_clear(self):
+        h = self.host
+        h.payload_mode = "crag_subscription"
+        h.environments = {
+            str(i): dict(h.environments["one"], id=str(i), auth_method="oauth", oauth_imported=True)
+            for i in range(8)
+        }
+        h._license_status_fingerprint = lambda env: (env["id"],)
+        h._expected_payload_key_id = Mock(return_value="fixture")
+        h._crag_host_sync_pending = Mock(return_value=False)
+        calls = {key: 0 for key in h.environments}
+        barrier = threading.Barrier(8, action=h._invalidate_license_cache, timeout=3)
+
+        def check(env, args):
+            key = env["id"]
+            calls[key] += 1
+            if calls[key] == 1:
+                barrier.wait()
+            return {"valid": True, "payload_key_id": "fixture"}
+
+        h.run_craggemini_license_cli = check
+        with patch.object(host.os, "cpu_count", return_value=8):
+            rows = h.request("list", {})["environments"]
+        self.assertEqual(sum(row["crag_license"]["valid"] is True for row in rows), 8)
+        self.assertEqual(list(calls.values()), [2] * 8)
+
+        # A targeted clear during the next list must not re-probe seven healthy peers.
+        def revoke(env, args):
+            self.assertFalse(h.lock._is_owned())
+            calls[env["id"]] += 1
+            return {"valid": False, "status": "revoked", "payload_key_id": "fixture"}
+
+        h.run_craggemini_license_cli = revoke
+        h._prewarm_license_cache_unlocked = lambda envs: h._invalidate_license_cache("0")
+        rows = h.request("list", {})["environments"]
+        self.assertEqual(rows[0]["crag_license"]["status"], "revoked")
+        self.assertEqual(list(calls.values()), [3] + [2] * 7)
+
+        # A second clear cannot start an unbounded loop or grant a late success.
+        def clear_again(env, args):
+            h._invalidate_license_cache(env["id"])
+            return {"valid": True, "payload_key_id": "fixture"}
+
+        h.run_craggemini_license_cli = Mock(side_effect=clear_again)
+        rows = h.request("list", {})["environments"]
+        h.run_craggemini_license_cli.assert_called_once()
+        self.assertEqual(rows[0]["crag_license"]["status"], "sync_pending")
+        self.assertIsNone(rows[0]["crag_license"].get("valid"))
+        self.assertTrue(all(row["crag_license"]["valid"] for row in rows[1:]))
 
     def test_list_rechecks_revocation_while_reading_profile(self):
         h = self.host
