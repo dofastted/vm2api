@@ -57,6 +57,8 @@ jobs:
               - 'migrations/**'
               - 'deploy/payload.json'
               - 'legacy/node/test/unit/**'
+              - 'scripts/gemini-host.py'
+              - 'test/deploy/test_gemini_host_responsiveness.py'
               - 'test/fixtures/**'
               - 'legacy/node/test/harness.mjs'
               - 'scripts/**/*.mjs'
@@ -258,6 +260,7 @@ jobs:
         run: |
           python3 legacy/node/test/unit/gemini-host-license-align.py
           python3 legacy/node/test/unit/gemini-host-onboarding.py
+          python3 -m unittest discover -s test/deploy -p test_gemini_host_responsiveness.py -v
           # egress.test.mjs spawns the real helper from bin/kin-egress.
           if [ "$FULL" = true ] || jq -e 'index("legacy/node/test/unit/egress.test.mjs") != null' <<< "$CHANGED_TESTS" >/dev/null; then
             (cd worker && CGO_ENABLED=0 go build -o ../bin/kin-egress ./cmd/kin-egress)
