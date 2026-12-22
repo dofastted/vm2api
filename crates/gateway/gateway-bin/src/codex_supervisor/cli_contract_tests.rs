@@ -193,6 +193,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not self.check_auth():
             return
         path = self.path.split('?', 1)[0]
+        if path == '/test-stream':
+            self.send_response(200)
+            self.send_header('Content-Length', '10')
+            self.end_headers()
+            self.wfile.write(b'first')
+            self.connection.settimeout(10)
+            if self.rfile.read(1) == b'+':
+                self.wfile.write(b'final')
+            return
         if path == '/internal/health':
             if mode == 'shared':
                 with state_lock:
@@ -1984,6 +1993,66 @@ fn shared_and_per_slot_kernel_config_emit_ws_and_ingress_limits() {
     assert_eq!(ing["requests"], 256);
     assert_eq!(ing["body_mib"], 256);
     assert_eq!(ing["images"], 8);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn promoted_stream_finishes_after_old_gateway_and_kernel_exit() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+    let root = short_test_root("stream-bg");
+    let bin = root.0.join("bin").join(CODEX_KERNEL_BIN);
+    write_strict_mock_kernel(&bin, &root.0.join("argv.log"));
+    let supervisor = |listen_port| {
+        let mut sup = CodexKernelSupervisor::for_gateway(&crate::config::GatewayConfig {
+            project_root: root.0.clone(),
+            bluegreen_enabled: true,
+            listen_port,
+            ..Default::default()
+        });
+        sup.mode = CodexKernelMode::Shared;
+        sup.bin_override = Some(bin.clone());
+        sup
+    };
+    let old = supervisor(8788);
+    let new = supervisor(8789);
+    let original = old.ensure_shared_codex_kernel().await.unwrap();
+    let slots = [json!({"id":"vm-bg", "enabled":true})];
+    let ready = new
+        .reconcile_shared_codex_accounts_verified(&slots, &json!({}), 1)
+        .await;
+    assert!(ready.ok, "{ready:?}");
+    let active = new.ensure_shared_codex_kernel().await.unwrap();
+    assert_ne!(active.pid, original.pid);
+    let mut stream = tokio::net::UnixStream::connect(&active.socket_path)
+        .await
+        .unwrap();
+    let request = format!(
+        "GET /test-stream HTTP/1.1\r\nHost: local\r\nX-Kin-Internal-Token: {}\r\n\r\n",
+        active.token.unwrap()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !response.ends_with(b"first") {
+            response.push(stream.read_u8().await.unwrap());
+            assert!(response.len() < 1024);
+        }
+    })
+    .await
+    .unwrap();
+    old.shutdown_after_handover().await;
+    drop(old);
+    assert!(
+        tokio::net::UnixStream::connect(original.socket_path)
+            .await
+            .is_err()
+    );
+    stream.write_all(b"+").await.unwrap();
+    let mut tail = [0; 5];
+    stream.read_exact(&mut tail).await.unwrap();
+    assert_eq!(&tail, b"final");
+    new.stop_all_codex_kernels().await;
 }
 
 #[cfg(unix)]

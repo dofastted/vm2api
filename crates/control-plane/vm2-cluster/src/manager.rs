@@ -386,6 +386,34 @@ struct DeferredGateState {
     drain_epoch: u64,
 }
 
+pub struct GateEpoch<'a> {
+    manager: &'a ClusterManager,
+    epoch: u64,
+}
+
+impl GateEpoch<'_> {
+    pub(crate) fn current(&self) -> bool {
+        self.manager.is_leader_in(self.epoch)
+    }
+
+    pub(crate) fn check(&self) -> ClusterResult<()> {
+        if self.current() {
+            return Ok(());
+        }
+        Err(ClusterError::new(
+            409,
+            "not_leader",
+            "直连网关操作所属的主控已让权",
+        ))
+    }
+
+    pub(crate) async fn enter(&self) -> ClusterResult<tokio::sync::RwLockReadGuard<'_, ()>> {
+        let permit = self.manager.gate_writes.read().await;
+        self.check()?;
+        Ok(permit)
+    }
+}
+
 pub struct ClusterManager {
     pub repo: Arc<dyn NodeRepo>,
     cfg: ManagerConfig,
@@ -424,6 +452,7 @@ pub struct ClusterManager {
     prewarmed: Mutex<BTreeMap<String, PrewarmedLink>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     gate_bin: Mutex<Option<PathBuf>>,
+    gate_writes: tokio::sync::RwLock<()>,
     deferred_gates: Mutex<DeferredGateState>,
     /// Explicit leadership gate (AND-ed with `hooks.is_leader()`): prevents non-Leader processes
     /// from ever binding Docker or slot Unix relay sockets.
@@ -477,6 +506,7 @@ impl ClusterManager {
             prewarmed: Mutex::new(BTreeMap::new()),
             tasks: Mutex::new(Vec::new()),
             gate_bin: Mutex::new(None),
+            gate_writes: tokio::sync::RwLock::new(()),
             deferred_gates: Mutex::new(DeferredGateState::default()),
             leader: AtomicBool::new(true),
             activation_epoch: AtomicU64::new(0),
@@ -876,6 +906,7 @@ impl ClusterManager {
             return;
         }
         self.set_leader(false);
+        drop(self.gate_writes.write().await);
         // Drain every registered (possibly in-flight) or published Docker bridge (`Round 23 P1`).
         for id in self.bridge_node_ids() {
             let lock = self.node_attach_lock(&id);
@@ -979,11 +1010,18 @@ impl ClusterManager {
         Ok(())
     }
 
+    /// Close admission before waiting for already submitted SSH/Docker and PG writes.
+    /// The bootstrap flock must remain held until this barrier completes.
+    pub async fn demote(&self, unlink: bool) {
+        self.demote_relays(unlink);
+        drop(self.gate_writes.write().await);
+    }
+
     /// Demote from Leader (e.g. `SIGUSR1` standby handover): stop and drop all local Docker and
     /// slot relay listeners while keeping SSH links alive, draining any in-flight per-node Docker
     /// bridge and per-slot relay bind / restart / teardown before returning ownership to the
     /// successor color (`Round 22 P1`, `Round 23 P1`).
-    pub fn demote_relays(&self, unlink: bool) {
+    fn demote_relays(&self, unlink: bool) {
         let demote_epoch = self.activation_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         self.set_leader(false);
         // Snapshot `bridge_locks` and `bridges` independently (never nested), then take each
@@ -1041,6 +1079,8 @@ impl ClusterManager {
 
     pub async fn stop(&self, unlink: bool) {
         self.activation_epoch.fetch_add(1, Ordering::AcqRel);
+        self.set_leader(false);
+        drop(self.gate_writes.write().await);
         for t in self.tasks.lock().drain(..) {
             t.abort();
         }
@@ -1186,7 +1226,7 @@ impl ClusterManager {
                     m.check_health(&nid).await;
                     // A reconnect keeps a healthy direct link's gate as it is (`onState`).
                     if m.is_leader_in(epoch) && (!ssh_was_ready || !m.direct_healthy(&nid)) {
-                        let _ = m.ensure_gate(&nid, false).await;
+                        m.ensure_watcher_gate(&nid, epoch).await;
                     }
                     ssh_was_ready = true;
                 } else {
@@ -1211,7 +1251,7 @@ impl ClusterManager {
                     let _ = m.remote_host(&nid).await;
                     m.check_health(&nid).await;
                     if m.is_leader_in(epoch) {
-                        let _ = m.ensure_gate(&nid, false).await;
+                        m.ensure_watcher_gate(&nid, epoch).await;
                     }
                 }
                 m.hooks.link_state(&nid, st);
@@ -1744,7 +1784,17 @@ impl ClusterManager {
     /// recreated: the node is remembered and [`Self::run_deferred_gates`] retries it.
     pub async fn ensure_gate(&self, id: &str, strict: bool) -> ClusterResult<()> {
         let epoch = self.activation_epoch.load(Ordering::SeqCst);
-        self.ensure_gate_with(id, strict, |conn, cfg, overlap| async move {
+        self.ensure_gate_in(id, strict, epoch).await
+    }
+
+    async fn ensure_watcher_gate(&self, id: &str, epoch: u64) {
+        if let Err(e) = self.ensure_gate_in(id, false, epoch).await {
+            tracing::warn!(target: "cluster", "[cluster] gate watcher on {id}: {}", e.message);
+        }
+    }
+
+    async fn ensure_gate_in(&self, id: &str, strict: bool, epoch: u64) -> ClusterResult<()> {
+        self.ensure_gate_with(id, strict, epoch, |conn, cfg, overlap| async move {
             let host = self.remote_host(id).await?;
             if !self.is_leader_in(epoch) {
                 return Ok(None);
@@ -1754,6 +1804,10 @@ impl ClusterManager {
             let binary = std::fs::read(&bin_path).ok();
             let gate_bin = bin_path.to_string_lossy().to_string();
             let env = crate::gate::GateEnv {
+                authority: GateEpoch {
+                    manager: self,
+                    epoch,
+                },
                 binary: binary.as_deref(),
                 gate_bin: &gate_bin,
                 overlap,
@@ -1771,6 +1825,7 @@ impl ClusterManager {
         &'a self,
         id: &'a str,
         strict: bool,
+        epoch: u64,
         mut run_gate: F,
     ) -> ClusterResult<()>
     where
@@ -1780,7 +1835,10 @@ impl ClusterManager {
         // P1-1 / P2-1: Loop at most twice so if blue/green exclusivity arrives while an overlap
         // gate check is in flight (after `run_deferred_gates()` already drained), we immediately
         // re-run with `overlap = false` instead of orphaning `id` in an already-drained queue.
-        let epoch = self.activation_epoch.load(Ordering::SeqCst);
+        let authority = GateEpoch {
+            manager: self,
+            epoch,
+        };
         for _pass in 0..2 {
             if !self.is_leader_in(epoch) {
                 return Ok(());
@@ -1835,12 +1893,14 @@ impl ClusterManager {
                         self.deferred_gates.lock().ids.remove(id);
                     }
                     if cfg.cert_sha256.as_deref() != Some(result.cert_sha256.as_str()) {
-                        if !self.is_leader_in(epoch) {
+                        let _permit = authority.enter().await?;
+                        let pinned = self
+                            .repo
+                            .pin_gate_cert(id, &cfg, &result.cert_sha256, &|| authority.current())
+                            .await?;
+                        if !pinned || !authority.current() {
                             return Ok(());
                         }
-                        self.repo
-                            .set_direct_link_cert(id, Some(&result.cert_sha256))
-                            .await?;
                         self.direct.lock().remove(id);
                         let prefix = &result.cert_sha256[..result.cert_sha256.len().min(16)];
                         tracing::info!(target: "cluster", "[cluster] slot gate on {id}: pinned certificate {prefix}…");
@@ -1852,6 +1912,9 @@ impl ClusterManager {
                     return Ok(());
                 }
                 Err(e) => {
+                    if !authority.current() {
+                        return Ok(());
+                    }
                     self.direct_patch(id, |st| st.gate_error = Some(e.message.clone()));
                     tracing::warn!(target: "cluster", "[cluster] slot gate on {id}: {}", e.message);
                     return if strict { Err(e) } else { Ok(()) };
@@ -1930,16 +1993,23 @@ impl ClusterManager {
     }
 
     pub async fn clear_direct_link(&self, id: &str) -> ClusterResult<()> {
+        let authority = GateEpoch {
+            manager: self,
+            epoch: self.activation_epoch.load(Ordering::SeqCst),
+        };
         if self.repo.get(id).await?.is_none() {
             return Err(ClusterError::new(404, "node_not_found", "节点不存在"));
         }
-        self.repo.clear_direct_link(id).await?;
+        {
+            let _permit = authority.enter().await?;
+            self.repo.clear_direct_link(id).await?;
+        }
         self.direct.lock().remove(id);
         if let Some(conn) = self.link(id).and_then(|l| l.conn()) {
             let r = async {
                 let host = self.remote_host(id).await?;
                 let docker = crate::docker_ssh::node_engine(&conn, &self.cfg.public_ip);
-                crate::gate::remove_node_gate(&*conn.session, &host, &docker).await
+                crate::gate::remove_node_gate(&*conn.session, &host, &docker, &authority).await
             };
             if let Err(e) = r.await {
                 tracing::warn!(target: "cluster", "[cluster] remove slot gate on {id}: {}", e.message);
@@ -3491,6 +3561,57 @@ mod standby_promotion_tests {
     }
 
     #[tokio::test]
+    async fn demotion_drains_gate_writer_and_fences_late_ssh_and_cert_results() {
+        let tmp = short_test_socket_dir("gate-epoch");
+        let repo = Arc::new(MemoryRepo::default());
+        repo.set_direct_link("n", "localhost", 1234, "test")
+            .await
+            .unwrap();
+        let cfg = repo.direct_link("n").await.unwrap().unwrap();
+        let mgr = ClusterManager::new(
+            repo.clone(),
+            ManagerConfig {
+                socket_dir: tmp.clone(),
+                public_ip: "127.0.0.1".into(),
+            },
+            Arc::new(ToggleHooks {
+                leader: AtomicBool::new(true),
+                overlap: AtomicBool::new(false),
+                slots_by_node: BTreeMap::new(),
+            }),
+        );
+        let old = GateEpoch {
+            manager: &mgr,
+            epoch: mgr.activation_epoch.load(Ordering::Acquire),
+        };
+        let in_flight = old.enter().await.unwrap();
+        let allowed = || old.current();
+        let pin = repo.pin_gate_cert("n", &cfg, "stale", &allowed);
+        let mut demote = std::pin::pin!(mgr.demote(false));
+        tokio::select! {
+            biased;
+            _ = &mut demote => panic!("handover overtook a submitted gate operation"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(old.check().unwrap_err().code, "not_leader");
+        assert!(!pin.await.unwrap());
+        drop(in_flight);
+        tokio::time::timeout(Duration::from_secs(1), demote)
+            .await
+            .unwrap();
+        mgr.set_leader(true);
+        assert!(old.enter().await.is_err());
+        assert!(
+            !repo
+                .pin_gate_cert("n", &cfg, "stale", &allowed)
+                .await
+                .unwrap()
+        );
+        assert_eq!(repo.direct_link("n").await.unwrap(), Some(cfg));
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
     async fn p1_1_demoted_standby_skips_ensure_gate_and_run_deferred_gates() {
         struct CountingSession {
             execs: Arc<std::sync::atomic::AtomicUsize>,
@@ -3964,33 +4085,38 @@ mod standby_promotion_tests {
         let calls_ref = Arc::clone(&calls);
         let gate_fut = tokio::spawn(async move {
             mgr_task
-                .ensure_gate_with("node-g1", true, |_conn, _cfg, overlap| {
-                    let s1 = Arc::clone(&s1);
-                    let r1 = Arc::clone(&r1);
-                    let calls_ref = Arc::clone(&calls_ref);
-                    async move {
-                        calls_ref.lock().push(overlap);
-                        if overlap {
-                            // Signal that pass 1 snapshotted overlap=true, then wait until
-                            // exclusivity clears overlap and drains `run_deferred_gates()`.
-                            s1.notify_one();
-                            r1.notified().await;
-                            Ok(Some(crate::gate::GateDeploy {
-                                changed: false,
-                                deferred: true,
-                                image: "vm2api-slot:latest".into(),
-                                cert_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
-                            }))
-                        } else {
-                            Ok(Some(crate::gate::GateDeploy {
-                                changed: true,
-                                deferred: false,
-                                image: "vm2api-slot:latest".into(),
-                                cert_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
-                            }))
+                .ensure_gate_with(
+                    "node-g1",
+                    true,
+                    mgr_task.activation_epoch.load(Ordering::Acquire),
+                    |_conn, _cfg, overlap| {
+                        let s1 = Arc::clone(&s1);
+                        let r1 = Arc::clone(&r1);
+                        let calls_ref = Arc::clone(&calls_ref);
+                        async move {
+                            calls_ref.lock().push(overlap);
+                            if overlap {
+                                // Signal that pass 1 snapshotted overlap=true, then wait until
+                                // exclusivity clears overlap and drains `run_deferred_gates()`.
+                                s1.notify_one();
+                                r1.notified().await;
+                                Ok(Some(crate::gate::GateDeploy {
+                                    changed: false,
+                                    deferred: true,
+                                    image: "vm2api-slot:latest".into(),
+                                    cert_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                                }))
+                            } else {
+                                Ok(Some(crate::gate::GateDeploy {
+                                    changed: true,
+                                    deferred: false,
+                                    image: "vm2api-slot:latest".into(),
+                                    cert_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+                                }))
+                            }
                         }
-                    }
-                })
+                    },
+                )
                 .await
         });
 
@@ -4022,16 +4148,21 @@ mod standby_promotion_tests {
 
         // A gate result from before demotion must not pin its certificate even if leadership
         // has already been regained by the time the SSH request finishes.
-        mgr.ensure_gate_with("node-g1", true, |_, _, _| async {
-            mgr.demote_relays(false);
-            mgr.set_leader(true);
-            Ok(Some(crate::gate::GateDeploy {
-                changed: true,
-                deferred: false,
-                image: "vm2api-slot:latest".into(),
-                cert_sha256: "stale".into(),
-            }))
-        })
+        mgr.ensure_gate_with(
+            "node-g1",
+            true,
+            mgr.activation_epoch.load(Ordering::Acquire),
+            |_, _, _| async {
+                mgr.demote_relays(false);
+                mgr.set_leader(true);
+                Ok(Some(crate::gate::GateDeploy {
+                    changed: true,
+                    deferred: false,
+                    image: "vm2api-slot:latest".into(),
+                    cert_sha256: "stale".into(),
+                }))
+            },
+        )
         .await
         .unwrap();
         assert_eq!(repo.direct_link("node-g1").await.unwrap().unwrap(), dl);

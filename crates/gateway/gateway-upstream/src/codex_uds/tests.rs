@@ -488,6 +488,29 @@ async fn checkout_or_dial_drops_dashmap_guard_before_awaiting_sender_ready() {
 }
 
 #[tokio::test]
+async fn bluegreen_shared_target_ignores_old_color_socket_in_vm_record() {
+    let root = PathBuf::from("/tmp").join(format!("bg-{}", uuid::Uuid::new_v4().simple()));
+    let dir = root.join("vms/run/bg-8789");
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = root.join("vms/run/codex-shared-kernel.sock");
+    let _listener = UnixListener::bind(&old).unwrap();
+    let client = CodexUdsClient::new(
+        root.clone(),
+        Arc::new(DummyFleet),
+        Arc::new(ApiDirectClient::default()),
+    )
+    .with_shared_run_dir(Some(dir.clone()));
+    let vm = VmRuntimeRecord {
+        kernel_socket: Some(old),
+        ..Default::default()
+    };
+    let target = client.resolve_codex_target(&vm);
+    assert!(target.is_shared);
+    assert_eq!(target.socket_path, dir.join("codex-shared-kernel.sock"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn codex_uds_discovers_shared_abi2_daemon_and_injects_account_generation() {
     let short_id = &uuid::Uuid::new_v4().simple().to_string()[..10];
     let project_root = PathBuf::from("/tmp").join(format!("cxsh-{short_id}"));

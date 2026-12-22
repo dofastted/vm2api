@@ -844,7 +844,12 @@ impl HandoverCoordinator {
         .await
         .is_err()
         {
-            warn!("[handover] demote did not finish before the release deadline");
+            // bg-deploy restarts the incumbent on a failed release. Never give the peer
+            // permission to mutate gates while an old SSH or certificate write can finish.
+            warn!("[handover] demotion timed out; retaining bootstrap lock");
+            self.events
+                .stdout(&events::handover_released(false, self.in_flight_count()));
+            return false;
         }
 
         self.set_role(GatewayRole::Draining);

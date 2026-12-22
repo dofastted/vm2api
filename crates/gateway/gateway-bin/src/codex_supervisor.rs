@@ -523,6 +523,7 @@ impl Default for SupervisorStats {
 
 /// Process supervisor for `kin-codex-kernel` (ABI 2 shared host daemon + ABI 1 per-slot fallback).
 pub struct CodexKernelSupervisor {
+    shared_run_dir: Option<PathBuf>,
     project_root: PathBuf,
     mode: CodexKernelMode,
     shared: Mutex<SharedDaemonState>,
@@ -558,6 +559,7 @@ pub struct CodexKernelSupervisor {
 impl CodexKernelSupervisor {
     pub fn new(project_root: PathBuf) -> Self {
         Self {
+            shared_run_dir: None,
             project_root,
             mode: CodexKernelMode::from_env(),
             shared: Mutex::new(SharedDaemonState::default()),
@@ -611,7 +613,16 @@ impl CodexKernelSupervisor {
         self.mode = CodexKernelMode::PerSlot;
     }
 
+    pub(crate) fn for_gateway(cfg: &crate::config::GatewayConfig) -> Self {
+        let mut supervisor = Self::new(cfg.project_root.clone());
+        supervisor.shared_run_dir = cfg.codex_run_dir();
+        supervisor
+    }
+
     pub fn shared_paths(&self) -> SharedCodexKernelPaths {
+        if let Some(dir) = &self.shared_run_dir {
+            return SharedCodexKernelPaths::in_dir(dir.clone());
+        }
         SharedCodexKernelPaths::for_project(&self.project_root)
     }
 
@@ -2709,11 +2720,13 @@ impl CodexKernelSupervisor {
         }
     }
 
-    /// After SIGUSR1 the successor can be serving long streams through our original daemon.
-    /// Let the supervisor drop its std::process::Child handle without signalling or unlinking it.
+    /// Only a private color socket is safe to stop after our own requests drain.
     pub(crate) async fn shutdown_after_handover(&self) {
         self.mark_shutting_down();
         self.stop_owned_per_slot_kernels().await;
+        if self.shared_run_dir.is_some() {
+            self.stop_shared_codex_kernel().await;
+        }
     }
 
     pub async fn stop_all_codex_kernels(&self) {

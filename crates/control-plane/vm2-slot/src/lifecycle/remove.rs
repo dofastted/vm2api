@@ -1027,8 +1027,13 @@ impl SlotLifecycle {
                 );
             }
         }
-        if self.read(&id).as_ref() != Some(prev) {
-            if let Err(w) = self.write(&id, prev).await {
+        let mut restored = prev.clone();
+        if prev.get("node_id").is_some_and(JsValue::truthy) {
+            // Remote teardown retired this directory generation even when rebuilding failed.
+            restored.set("slot_generation", fresh_slot_generation());
+        }
+        if self.read(&id).as_ref() != Some(&restored) {
+            if let Err(w) = self.write(&id, &restored).await {
                 let kept = entry.map_or(String::new(), |e| {
                     format!("，回收站条目 {} 已保留", e.entry)
                 });
