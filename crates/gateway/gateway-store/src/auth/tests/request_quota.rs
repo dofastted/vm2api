@@ -95,7 +95,18 @@ async fn parallel_last_unit_refund_late_replay_and_exactly_one_charge() {
     let mut tasks = tokio::task::JoinSet::new();
     for i in 0..32 {
         let store = if i % 2 == 0 { a.clone() } else { b.clone() };
-        tasks.spawn(async move { store.reserve_request_quota("k", "same-id").await.unwrap() });
+        tasks.spawn(async move {
+            // Half the contenders observed an empty hint before anyone committed.
+            // The later PG lock must still serialize both paths.
+            if i % 2 == 0 {
+                store
+                    .reserve_after_admission("k", "same-id", true)
+                    .await
+                    .unwrap()
+            } else {
+                store.reserve_request_quota("k", "same-id").await.unwrap()
+            }
+        });
     }
     let mut winners = Vec::new();
     while let Some(result) = tasks.join_next().await {
@@ -245,6 +256,12 @@ async fn state_redis_only_rejects_and_pg_still_guards_after_expiry() {
         .await
         .unwrap();
     assert!((1..=250).contains(&ttl));
+    assert!(
+        a.reserve_after_admission("k", "stale-clear", true)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(
         b.reserve_request_quota("k", "redisless")
             .await
