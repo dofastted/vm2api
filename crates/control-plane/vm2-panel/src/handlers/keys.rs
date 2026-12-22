@@ -2455,10 +2455,35 @@ mod scope_equivalence_tests {
                 "pool_missing",
             ),
             (all.clone(), &[][..], None, &risky, "downgrade_channels"),
+            // Tenant tier without an owner is denied everything; saving it would open the platform.
+            (
+                json!({"group_type":"all","permission_tier":"tenant"}),
+                &[][..],
+                None,
+                &plain,
+                "no_resources",
+            ),
+            (
+                json!({"group_type":"all","permission_tier":"tenant","user_id":"u"}),
+                &[][..],
+                Some("admin"),
+                &plain,
+                "no_resources",
+            ),
+            (
+                json!({"group_type":"openai","permission_tier":"tenant","user_id":"u"}),
+                &[][..],
+                Some("admin"),
+                &plain,
+                "no_resources",
+            ),
         ] {
             let got = conversion(raw.clone(), ids, role, snap);
             assert_eq!(got["equivalent"], false, "{raw} {got}");
             assert_eq!(got["reason"], reason, "{raw} {got}");
+            if raw["permission_tier"] == "tenant" {
+                assert_eq!(got["accounts_added"], 1, "{raw} {got}");
+            }
         }
         assert!(resources::summary(&all, &[], None, None)["conversion"].is_null());
     }

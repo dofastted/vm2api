@@ -1,5 +1,5 @@
 use super::*;
-use gateway_store::{ApiKeyAuthRecord, PLATFORM_OWNER_SENTINEL};
+use gateway_store::{ApiKeyAuthRecord, PLATFORM_OWNER_SENTINEL, UNOWNED_DENY_SENTINEL};
 use scheduler_proto::{ConfigSnapshot, NodeType};
 use std::collections::BTreeSet;
 
@@ -150,6 +150,15 @@ fn auth_record(raw: &Value, ids: &[String], role: Option<&str>) -> ApiKeyAuthRec
     key
 }
 
+/// The tier every new-rule save stores; it decides whose resources the key may use.
+fn saved_tier(owner_id: Option<&str>) -> &'static str {
+    if owner_id.is_some() {
+        "tenant"
+    } else {
+        "platform"
+    }
+}
+
 /// Why a legacy key's scope is not exactly its suggested conversion; `None` = identical now and
 /// for resources added later. Anything not proven identical gets a reason. Selection order is
 /// not part of the scope.
@@ -159,6 +168,9 @@ fn conversion_reason(
     platforms: &BTreeSet<&str>,
     snapshot: &ConfigSnapshot,
 ) -> Option<&'static str> {
+    if key.resolve_scheduler_owner_scope(false).0.as_deref() == Some(UNOWNED_DENY_SENTINEL) {
+        return Some("no_resources");
+    }
     if key.effective_category() == "api" {
         return Some("channel_only");
     }
@@ -269,12 +281,17 @@ pub(super) fn summary(
             }
         }
         let mut reason = conversion_reason(&key, mode, &platforms, snapshot);
+        let owner = key.resolve_scheduler_owner_scope(false).0;
+        let tier = saved_tier(key.policy_str("owner_id"));
         if let Some(policy) = &mut key.tier_policy {
             policy["access_mode"] = json!(mode);
             policy["platforms"] = json!(platforms);
+            policy["permission_tier"] = json!(tier);
         }
         let after = Resources::collect(&key, snapshot);
-        if reason.is_none() && after != before {
+        // Counts alone cannot prove it: with no accounts yet, any two owners look the same.
+        let same_owner = key.resolve_scheduler_owner_scope(false).0 == owner;
+        if reason.is_none() && (!same_owner || after != before) {
             reason = Some("scope_differs");
         }
         let (accounts_added, channels_added) = after.beyond(&before);
@@ -372,11 +389,7 @@ pub(super) fn normalize(
         &current["owner_id"]
     };
     let owner = normalize_owner_id(Some(owner));
-    body["permission_tier"] = json!(if owner.is_some() {
-        "tenant"
-    } else {
-        "platform"
-    });
+    body["permission_tier"] = json!(saved_tier(owner.as_deref()));
     body["owner_id"] = json!(owner);
     body["access_mode"] = json!(mode);
     body["platforms"] = json!(platforms);

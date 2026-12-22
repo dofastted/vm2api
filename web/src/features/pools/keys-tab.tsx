@@ -498,6 +498,8 @@ function ScopeImpact({
 /** 旧配置仍按旧规则解绑，后果照实写。 */
 function legacyUnbindText(key: ApiKeyItem, pool: SchedulerPool): string {
   const name = key.name || key.id
+  if (key.scope_summary?.conversion?.reason === 'no_resources')
+    return `受影响的密钥：${name}（旧配置）。它现在的请求都会被拒绝，解绑后仍然如此。`
   const rest = keyAllowedPoolIds(key).filter((id) => id !== pool.id).length
   if (rest)
     return `受影响的密钥：${name}（旧配置）。它不能再用「${pool.name}」，其余 ${rest} 个分组池仍按旧规则使用。`
