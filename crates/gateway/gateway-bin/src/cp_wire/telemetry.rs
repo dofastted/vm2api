@@ -35,6 +35,8 @@ pub const DIRECT_HEALTH_TIMEOUT_MS: u64 = 4_500;
 /// `WORKER_HEALTH_STALL_SLACK_MS` / `WORKER_HEALTH_MISS_GRACE` (pool-scheduler.mjs:51-53).
 pub const WORKER_HEALTH_STALL_SLACK_MS: u64 = 1_000;
 pub const WORKER_HEALTH_MISS_GRACE: u32 = 1;
+/// In-process field of a probe answer: how long its worker capability decisions stay live.
+const WORKER_CAPABILITY_TTL_KEY: &str = "worker_capability_ttl_ms";
 
 #[derive(Clone, Debug)]
 struct HealthEntry {
@@ -294,7 +296,11 @@ pub fn build_pool_health(
     })
 }
 
-fn apply_probe_answer(engine: &SchedulerEngine, update: Value) {
+fn apply_probe_answer(engine: &SchedulerEngine, mut update: Value) {
+    let report_ttl_ms = update
+        .as_object_mut()
+        .and_then(|m| m.remove(WORKER_CAPABILITY_TTL_KEY))
+        .and_then(|v| v.as_u64());
     let mut health = match serde_json::from_value::<NodeTelemetryUpdate>(update) {
         Ok(health) => health,
         Err(error) => {
@@ -314,6 +320,15 @@ fn apply_probe_answer(engine: &SchedulerEngine, update: Value) {
             health.runtime_capabilities_add = Some(live);
         }
     }
+    // vm2api#4806: verbatim caller paths need this answer to be healthy and to list the bit. A
+    // missed, unanswered or unhealthy probe, or an answer without `capabilities`, withdraws it.
+    let verbatim = vm2_schedcfg::claude::CAP_CALLER_PATHS_VERBATIM_V1;
+    let supported = health.schedulable == Some(true)
+        && health.worker_capability_overrides.get(verbatim) == Some(&true);
+    health
+        .worker_capability_overrides
+        .insert(verbatim.into(), supported);
+    health.worker_capability_ttl_ms = report_ttl_ms;
     let send = |source, node| {
         engine.update_telemetry(TelemetryBatchRequest {
             source,
@@ -436,14 +451,19 @@ impl vm2_slotjobs::misc::PoolHealthPort for PoolHealth {
                 .record(&id, dp, value, started, now, timeout, ttl);
             let key = format!("claude_vm:{id}");
             let mut update = health_probe_update(&key, dp, &kept);
+            let window_ms = vm2_schedcfg::gate::worker_health_window_ms(ttl) as u64;
             if missed {
                 if let Some(fields) = update.as_object_mut() {
                     fields.remove("kernel_ready_slots");
                 }
+                // A replayed answer is not the worker's report (vm2api#4806).
+                if let Some(Value::Object(caps)) = update.get_mut("runtime_capabilities") {
+                    caps.remove(vm2_schedcfg::claude::CAP_CALLER_PATHS_VERBATIM_V1);
+                }
             } else if update["kernel_ready_slots"].is_number() {
-                update["kernel_ready_slots_ttl_ms"] =
-                    Value::from(vm2_schedcfg::gate::worker_health_window_ms(ttl) as u64);
+                update["kernel_ready_slots_ttl_ms"] = Value::from(window_ms);
             }
+            update[WORKER_CAPABILITY_TTL_KEY] = Value::from(window_ms);
             (self.on_answer)(update);
         })
     }
@@ -715,6 +735,14 @@ mod health_probe_update_tests {
         engine
     }
 
+    /// The production gate (`request_prep::vm_supports_caller_paths_verbatim`) over `claude_vm:vm1`.
+    fn verbatim_now(engine: &SchedulerEngine, vm: &gateway_store::VmRuntimeRecord) -> bool {
+        let snap = engine.config_snapshot();
+        let st = snap.get_node_rt("claude_vm:vm1").unwrap().inner.lock();
+        st.fresh_worker_capabilities(scheduler_core::now_ms())
+            .is_some_and(|live| vm.supports_caller_paths_verbatim_with_runtime(live))
+    }
+
     fn live_caps(engine: &SchedulerEngine) -> std::collections::BTreeMap<String, bool> {
         engine
             .config_snapshot()
@@ -816,15 +844,150 @@ mod health_probe_update_tests {
             );
         };
         // Installed but never reported by the worker: old/unknown.
-        assert!(!vm.supports_caller_paths_verbatim_with_runtime(&live_caps(&engine)));
+        assert!(!verbatim_now(&engine, &vm));
         assert!(!vm.supports_caller_paths_verbatim_with_runtime(&Default::default()));
         probe(json!(["request_cache_ttl"]));
-        assert!(!vm.supports_caller_paths_verbatim_with_runtime(&live_caps(&engine)));
+        assert!(!verbatim_now(&engine, &vm));
         probe(json!([gateway_store::CAP_CALLER_PATHS_VERBATIM_V1]));
-        assert!(vm.supports_caller_paths_verbatim_with_runtime(&live_caps(&engine)));
+        assert!(verbatim_now(&engine, &vm));
         // Rolled back to an old worker: withdrawn by its next report.
         probe(json!(["request_cache_ttl"]));
-        assert!(!vm.supports_caller_paths_verbatim_with_runtime(&live_caps(&engine)));
+        assert!(!verbatim_now(&engine, &vm));
+    }
+
+    /// vm2api#4806 re-review: a cold scheduler fed only topology (install record, persisted
+    /// capability lists, explicit boolean table) has no worker report, so the gate stays off.
+    #[test]
+    fn crag_caller_paths_verbatim_never_comes_from_topology_on_cold_start() {
+        let cap = gateway_store::CAP_CALLER_PATHS_VERBATIM_V1;
+        let vm = gateway_store::VmRuntimeRecord {
+            dataplane: "crag".into(),
+            ..Default::default()
+        };
+        for (record, cached) in [
+            (
+                json!({"kernel_installation": {"capabilities": [cap]}}),
+                None,
+            ),
+            (json!({"capabilities": [cap]}), None),
+            (json!({"runtime": {"capabilities": [cap]}}), None),
+            (json!({"workerStatus": {"capabilities": [cap]}}), None),
+            (json!({"runtime_capabilities": {cap: true}}), None),
+            // A cached health document replayed by a later topology refresh is not a new report.
+            (json!({}), Some(json!({"ok": true, "capabilities": [cap]}))),
+        ] {
+            let mut raw = json!({"id": "s1", "status": "running", "dataplane": "crag"});
+            raw.as_object_mut()
+                .unwrap()
+                .extend(record.as_object().unwrap().clone());
+            let input = vm2_schedcfg::TopologyInput {
+                vms: vec![raw],
+                project_root: "/virtual".into(),
+                kernel_health: cached.map(|h| Map::from_iter([("s1".into(), h)])),
+                ..Default::default()
+            };
+            let live = BatchLive {
+                ctx: &LiveCtx::default(),
+                ipv6_enabled: false,
+                proxy_pool: None,
+                omit_codex_dynamic: false,
+                slot_live: &|_| SlotLive::default(),
+                gemini_external: &|_, _| 0.0,
+            };
+            let batch = vm2_schedcfg::telemetry::build_telemetry_batch(&input, &live);
+            let upd: NodeTelemetryUpdate = serde_json::from_value(batch[0].clone()).unwrap();
+            let state = scheduler_core::node_state::NodeRuntimeState::new();
+            state.apply_telemetry_synced(&upd);
+            let merged = state.inner.lock().runtime_capabilities.clone();
+            assert_eq!(merged.get(cap), None, "{record}");
+            assert!(
+                !vm.supports_caller_paths_verbatim_with_runtime(&merged),
+                "{record}"
+            );
+        }
+    }
+
+    /// vm2api#4806 re-review: the gate is the running worker's fresh answer only. A missed probe
+    /// (even when the last good answer is replayed), an unhealthy answer, an answer without the
+    /// bit, and a report older than the health window all leave it off.
+    #[tokio::test]
+    async fn crag_caller_paths_verbatim_needs_a_fresh_healthy_worker_answer() {
+        use vm2_slotjobs::misc::PoolHealthPort;
+        let cap = gateway_store::CAP_CALLER_PATHS_VERBATIM_V1;
+        let engine = Arc::new(crag_engine());
+        let answer = Arc::new(Mutex::new(Value::Null));
+        let clock = Arc::new(Mutex::new(1_000_000.0_f64));
+        let (probe_answer, eng) = (Arc::clone(&answer), Arc::clone(&engine));
+        let pool = PoolHealth {
+            cache: Arc::new(WorkerHealthCache::default()),
+            probe: Arc::new(move |_vm: Value, _timeout: u64| {
+                let v = probe_answer.lock().clone();
+                Box::pin(async move { v })
+            }),
+            data_path: Arc::new(|_: &Value| DataPath::Direct),
+            routing: Arc::new(|| json!({})),
+            now: {
+                let clock = Arc::clone(&clock);
+                Arc::new(move || *clock.lock())
+            },
+            on_answer: Arc::new(move |u| apply_probe_answer(&eng, u)),
+        };
+        let vm = match vm2_slot::json_bridge::from_serde(&json!({"id": "vm1"})) {
+            JsValue::Object(o) => o,
+            _ => unreachable!(),
+        };
+        let record = gateway_store::VmRuntimeRecord {
+            dataplane: "crag".into(),
+            ..Default::default()
+        };
+        let window = vm2_schedcfg::gate::worker_health_window_ms(5_000.0) as u64;
+        let fresh_at = |now: u64| {
+            let rt = engine.config_snapshot();
+            let st = rt.get_node_rt("claude_vm:vm1").unwrap().inner.lock();
+            st.fresh_worker_capabilities(now)
+                .is_some_and(|live| record.supports_caller_paths_verbatim_with_runtime(live))
+        };
+        let step = |health: Value| {
+            *answer.lock() = health;
+            *clock.lock() += 6_000.0; // past the 5 s cache TTL, inside the health window
+            pool.refresh(&vm)
+        };
+        let now = scheduler_core::now_ms;
+        step(json!({"ok": true, "capabilities": [cap]})).await;
+        assert!(fresh_at(now()));
+        assert!(
+            !fresh_at(now() + window + 1),
+            "no answer for a whole window"
+        );
+        step(json!({"ok": false, "status": 0})).await; // replayed through the miss grace
+        assert!(!fresh_at(now()), "missed probe");
+        step(json!({"ok": true, "capabilities": [cap]})).await;
+        assert!(fresh_at(now()));
+        step(json!({"ok": false, "status": 503, "capabilities": [cap]})).await;
+        assert!(!fresh_at(now()), "unhealthy answer");
+        step(json!({"ok": true, "capabilities": ["request_cache_ttl"]})).await;
+        assert!(!fresh_at(now()), "answer without the bit");
+    }
+
+    /// vm2api#4806 re-review: a successful answer without a `capabilities` field is still the
+    /// worker's report, and it does not advertise the bit: withdraw an earlier `true`.
+    #[test]
+    fn crag_caller_paths_verbatim_withdrawn_when_report_omits_capabilities() {
+        let engine = crag_engine();
+        let vm = gateway_store::VmRuntimeRecord {
+            dataplane: "crag".into(),
+            ..Default::default()
+        };
+        let answer = |health: Value| {
+            apply_probe_answer(
+                &engine,
+                health_probe_update("claude_vm:vm1", DataPath::Direct, &health),
+            );
+        };
+        answer(json!({"ok": true, "capabilities": [gateway_store::CAP_CALLER_PATHS_VERBATIM_V1]}));
+        assert!(verbatim_now(&engine, &vm));
+        answer(json!({"ok": true}));
+        assert!(!verbatim_now(&engine, &vm));
     }
 
     /// dofastted/vm2api#4560: CRAG 6.0.33 / 6.0.34 ship a `manifest.json` without `caller_cwd*`,

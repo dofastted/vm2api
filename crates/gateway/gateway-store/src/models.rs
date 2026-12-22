@@ -955,6 +955,7 @@ impl VmRuntimeRecord {
     /// live health (vm2api#4806). Unlike [`Self::crag_worker_supports`] there is no fallback to the
     /// installed `kernel_capabilities`: an install can be ahead of the worker (#4718), and an old
     /// worker still re-roots a cross-OS cwd itself, so an unknown worker is treated as old.
+    /// `runtime` must be the worker's fresh report (`NodeMutable::fresh_worker_capabilities`).
     pub fn supports_caller_paths_verbatim_with_runtime(
         &self,
         runtime: &BTreeMap<String, bool>,

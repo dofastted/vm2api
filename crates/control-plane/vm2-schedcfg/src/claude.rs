@@ -258,6 +258,9 @@ pub fn build_vm_runtime_capabilities(
             caps.insert(key.into(), Value::Bool(supported));
         }
     }
+    // vm2api#4806: verbatim caller paths come only from the running worker's fresh probe answer
+    // (`apply_probe_answer`), never from install records, persisted lists or replayed health.
+    caps.remove(CAP_CALLER_PATHS_VERBATIM_V1);
     (!caps.is_empty()).then_some(Value::Object(caps))
 }
 
