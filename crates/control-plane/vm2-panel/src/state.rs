@@ -325,15 +325,17 @@ impl PanelStateBuilder {
             .as_ref()
             .map(|ext| ext.session_token_prefixes())
             .unwrap_or_default();
+        let mut sessions = SessionService::new(
+            self.sessions,
+            self.users.clone(),
+            cfg.admin.username.clone(),
+        )
+        .with_prefixes(prefixes);
+        sessions.extension = self.extension.clone();
         PanelState(Arc::new(PanelInner {
             extension: self.extension,
             cors: CorsPolicy::from_env(&cfg.env),
-            sessions: SessionService::new(
-                self.sessions,
-                self.users.clone(),
-                cfg.admin.username.clone(),
-            )
-            .with_prefixes(prefixes),
+            sessions,
             two_factor: TwoFactorService::new(self.settings, db_secret),
             users: self.users,
             login_guard: LoginGuard::new(),

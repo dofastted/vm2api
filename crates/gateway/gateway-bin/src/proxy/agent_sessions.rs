@@ -272,7 +272,12 @@ async fn handle_agent_sessions_http_inner(
     let origin_pool_id = resolve_origin_pool_id(&parts.headers, &api_key);
     let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
         api_key.resolve_scheduler_pool_scope(&origin_pool_id);
-    let (sched_owner_id, strict_tenant_only) = api_key.resolve_scheduler_owner_scope(false);
+    // The list above has already intersected the extension's positive node grants.
+    let (sched_owner_id, strict_tenant_only) = if overlay.as_ref().is_some_and(|o| o.cross_owner) {
+        (None, false)
+    } else {
+        api_key.resolve_scheduler_owner_scope(false)
+    };
     let sched_model = if requested_model.is_empty() {
         CompactString::const_new("claude-sonnet-4-6")
     } else {

@@ -11,7 +11,7 @@ pub struct ExtBuilder {
     pub scope: Option<Arc<dyn gateway_store::KeyScopeOverlay>>,
     pub lifecycle: Option<Arc<dyn vm2_slot::lifecycle::LifecyclePolicy>>,
     pub eligibility: Option<Arc<dyn vm2_slot::exit::ProxyEligibility>>,
-    pub gemini_tags: Option<Arc<dyn vm2_gemini_admin::collab::SupplierTags>>,
+    pub gemini_tags: Option<Arc<vm2_afo::Suppliers>>,
 }
 
 impl ExtBuilder {
@@ -32,7 +32,58 @@ impl ExtBuilder {
     }
 }
 
-pub fn install(_builder: &mut ExtBuilder, _host: Arc<dyn SlotHost>) {}
+pub(crate) fn install_suppliers(builder: &mut ExtBuilder, ports: &HostPorts) {
+    builder.gemini_tags = Some(vm2_afo::supplier_tags(
+        ports.host.tags.clone(),
+        ports.host.afo.clone(),
+    ));
+}
+
+pub(crate) async fn install(
+    builder: &mut ExtBuilder,
+    ports: &HostPorts,
+    env: &vm2_core::EnvMap,
+    fleet: &Arc<gateway_store::RuntimeViewStore>,
+    gemini: &crate::cp_wire::gemini::GeminiPlane,
+) {
+    use crate::cp_wire::slot_lifecycle::{
+        InventorySources, build_slot_lifecycle_bundle, register_jobs,
+    };
+    if let Some(tags) = builder.gemini_tags.take() {
+        tags.attach(gemini.prefs.clone(), gemini.owners_cache.clone());
+    }
+    let inventory = InventorySources::from_env(
+        env,
+        &ports.slots.project_root,
+        &ports.data_dir,
+        Some(gemini.host.clone()),
+    );
+    let bundle = build_slot_lifecycle_bundle(
+        ports.slots.clone(),
+        ports.host.clone(),
+        ports.runtime.clone(),
+        ports.store.clone(),
+        ports.engine.clone(),
+        ports.role.clone(),
+        ports.data_dir.clone(),
+        inventory,
+    );
+    let plugin = vm2_afo::install(
+        ports.store.clone(),
+        ports.host.afo.clone(),
+        ports.host.tags.clone(),
+        fleet,
+        bundle,
+        gemini.panel.clone(),
+        register_jobs,
+    )
+    .await;
+    builder.panel = Some(plugin.clone());
+    builder.scope = Some(plugin.clone());
+    builder.lifecycle = Some(plugin.clone());
+    builder.integration = Some(plugin);
+    builder.eligibility = Some(Arc::new(vm2_afo::proxy::Reservations));
+}
 
 pub(crate) struct HostPorts {
     pub slots: Arc<SlotPlane>,

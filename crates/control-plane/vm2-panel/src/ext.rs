@@ -42,6 +42,17 @@ pub trait PanelExtension: Send + Sync {
     fn session_token_prefixes(&self) -> &'static [(&'static str, &'static str)] {
         &[]
     }
+    fn session_prefix(&self, _role: &str) -> Option<&'static str> {
+        None
+    }
+    /// The outer option distinguishes an unclaimed token from an invalid signed token.
+    async fn signed_session(
+        &self,
+        _token: &str,
+        _now: i64,
+    ) -> Option<Option<crate::session::SessionEntry>> {
+        None
+    }
     fn roles(&self) -> &'static [RoleSpec] {
         &[]
     }
@@ -81,6 +92,10 @@ pub trait PanelExtension: Send + Sync {
         _value: &mut Value,
     ) -> Result<(), Response> {
         Ok(())
+    }
+    /// Recheck long-lived subscriptions at delivery, including heartbeat frames.
+    fn pool_stream_open(&self, _auth: &AuthContext) -> bool {
+        true
     }
     fn filter_pool_event(&self, _auth: &AuthContext, _name: &str, _data: &mut Value) -> bool {
         true
@@ -270,6 +285,10 @@ mod tests {
             assert!(auth.scope.is_some());
             value.as_object_mut().unwrap().remove("private");
             Ok(())
+        }
+        /// Recheck long-lived subscriptions at delivery, including heartbeat frames.
+        fn pool_stream_open(&self, _auth: &AuthContext) -> bool {
+            true
         }
         fn filter_pool_event(&self, _: &AuthContext, name: &str, data: &mut Value) -> bool {
             data.as_object_mut().unwrap().remove("hidden");

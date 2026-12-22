@@ -744,16 +744,7 @@ impl ControlPlaneRuntime {
             data_dir: cfg.data_dir.clone(),
             gemini: Default::default(),
         });
-        crate::extensions::install(&mut extensions, ports.clone());
-        if let Some(scope) = extensions.scope.take() {
-            wired.store.runtime_view.overlay.get_or_init(|| scope);
-        }
-        if let Some(policy) = extensions.lifecycle.take() {
-            slot_plane.lifecycle.policy.get_or_init(|| policy);
-        }
-        if let Some(policy) = extensions.eligibility.take() {
-            slot_plane.proxies.ctl.lock().await.pool.pool.eligibility = Some(policy);
-        }
+        crate::extensions::install_suppliers(&mut extensions, &ports);
         let usage_plane = p6_runtime.usage_plane();
         p6_runtime.attach_official_cc_hooks();
 
@@ -836,7 +827,7 @@ impl ControlPlaneRuntime {
         let shop_auth = build_shop_auth(&env_map, &vm2_store);
         let gemini_plane = Arc::new(
             crate::cp_wire::gemini::build(GeminiInputs {
-                supplier_tags: extensions.gemini_tags.take(),
+                supplier_tags: extensions.gemini_tags.clone().map(|tags| tags as _),
                 env: &env_map,
                 project_root: cfg.project_root.clone(),
                 data_dir: cfg.data_dir.clone(),
@@ -862,6 +853,23 @@ impl ControlPlaneRuntime {
         ports
             .gemini
             .get_or_init(|| Arc::downgrade(&gemini_plane.host));
+        crate::extensions::install(
+            &mut extensions,
+            &ports,
+            &env_map,
+            &wired.store.runtime_view,
+            &gemini_plane,
+        )
+        .await;
+        if let Some(scope) = extensions.scope.take() {
+            wired.store.runtime_view.overlay.get_or_init(|| scope);
+        }
+        if let Some(policy) = extensions.lifecycle.take() {
+            slot_plane.lifecycle.policy.get_or_init(|| policy);
+        }
+        if let Some(policy) = extensions.eligibility.take() {
+            slot_plane.proxies.ctl.lock().await.pool.pool.eligibility = Some(policy);
+        }
         let gemini_terminal = Arc::clone(&gemini_plane.terminal);
 
         let jev_builtins =

@@ -1305,7 +1305,7 @@ async fn execute_images_authorized(
         {
             continue;
         }
-        if managed_pool_members.is_none() {
+        if managed_pool_members.is_none() && !overlay.as_ref().is_some_and(|o| o.cross_owner) {
             if let Some(ref owner) = owner_id_opt {
                 let mismatch = match node.owner_id.as_deref().filter(|s| !s.is_empty()) {
                     Some(no) => no != owner.as_str(),

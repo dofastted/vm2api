@@ -116,6 +116,7 @@ fn from_row(row: SessionRow) -> SessionEntry {
 
 /// Session service used by the auth layer and the login/logout/2FA handlers.
 pub struct SessionService {
+    pub(crate) extension: Option<Arc<dyn crate::ext::PanelExtension>>,
     prefixes: &'static [(&'static str, &'static str)],
     backend: Arc<dyn SessionBackend>,
     users: Arc<dyn UserStore>,
@@ -133,6 +134,7 @@ impl SessionService {
         admin_username: impl Into<String>,
     ) -> Self {
         Self {
+            extension: None,
             prefixes: &[],
             backend,
             users,
@@ -195,7 +197,13 @@ impl SessionService {
         extra: NewSession,
         now: i64,
     ) -> String {
-        let token = format!("{PANEL_TOKEN_PREFIX}{}", hex::encode(random_bytes::<24>()));
+        let prefix = self
+            .extension
+            .as_ref()
+            .and_then(|ext| ext.session_prefix(extra.role.as_deref()?))
+            .filter(|p| self.prefixes.iter().any(|(registered, _)| registered == p))
+            .unwrap_or(PANEL_TOKEN_PREFIX);
+        let token = format!("{prefix}{}", hex::encode(random_bytes::<24>()));
         self.create_with_token(&token, username, ttl_ms, extra, now)
             .await;
         token
@@ -281,6 +289,14 @@ impl SessionService {
     ) -> Result<Option<VerifiedSession>, StoreError> {
         if !token.starts_with(PANEL_TOKEN_PREFIX) {
             return Ok(None);
+        }
+        if let Some(ext) = &self.extension
+            && let Some(session) = ext.signed_session(token, now).await
+        {
+            return Ok(session.map(|session| VerifiedSession {
+                session,
+                subject: SessionUserLookup::NotLoaded,
+            }));
         }
         let hash = self.session_key(token);
         {
@@ -384,6 +400,14 @@ impl SessionService {
     ) -> Option<VerifiedSession> {
         if !token.starts_with(PANEL_TOKEN_PREFIX) {
             return None;
+        }
+        if let Some(ext) = &self.extension
+            && let Some(session) = ext.signed_session(token, now).await
+        {
+            return session.map(|session| VerifiedSession {
+                session,
+                subject: SessionUserLookup::NotLoaded,
+            });
         }
         let hash = self.session_key(token);
         if self

@@ -1,0 +1,47 @@
+[package]
+name = "vm2-afo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+compact_str.workspace = true
+futures-util.workspace = true
+gateway-store.workspace = true
+hex.workspace = true
+hmac.workspace = true
+http.workspace = true
+indexmap = "2"
+libc.workspace = true
+parking_lot.workspace = true
+regex.workspace = true
+scheduler-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+tracing.workspace = true
+url.workspace = true
+vm2-gemini-admin.workspace = true
+vm2-hostports.workspace = true
+vm2-jobs.workspace = true
+vm2-jscompat.workspace = true
+vm2-oauth.workspace = true
+vm2-panel.workspace = true
+vm2-slot.workspace = true
+vm2-store.workspace = true
+
+[dev-dependencies]
+vm2-core.workspace = true
+http-body-util.workspace = true
+tower.workspace = true
+
+[lints]
+workspace = true

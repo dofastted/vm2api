@@ -160,6 +160,8 @@ impl ApiKeyAuthRecord {
 #[derive(Default, Clone, Debug)]
 pub struct ScopeOverride {
     pub nodes: HashSet<scheduler_proto::NodeKey>,
+    /// A trusted extension may authorize specific nodes owned by a different principal.
+    pub cross_owner: bool,
 }
 
 impl ScopeOverride {
@@ -183,6 +185,9 @@ impl ScopeOverride {
             scope
                 .allowed_node_keys
                 .push(crate::NO_ELIGIBLE_NODE_SENTINEL.into());
+        } else if self.cross_owner && !self.nodes.is_empty() {
+            scope.owner_id = None;
+            scope.strict_tenant_only = false;
         }
     }
 }
@@ -198,6 +203,7 @@ mod overlay_tests {
         fn resolve(&self, _: &ApiKeyAuthRecord, _: &ConfigSnapshot) -> Option<ScopeOverride> {
             Some(ScopeOverride {
                 nodes: HashSet::from(["codex_vm:a".into()]),
+                ..Default::default()
             })
         }
         fn delegate_to_node(&self, family: ModelFamily) -> bool {
