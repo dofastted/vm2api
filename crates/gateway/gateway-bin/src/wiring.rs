@@ -892,7 +892,7 @@ struct GeminiHostCache {
     prefs: Option<Value>,
     inventory: GeminiHostInventory,
     last_loaded_at: Option<tokio::time::Instant>,
-    next_retry_at_ms: u64,
+    next_retry_at: Option<tokio::time::Instant>,
     backoff_ms: u64,
     consecutive_errors: u32,
 }
@@ -900,7 +900,7 @@ struct GeminiHostCache {
 type GeminiHostCacheUpdate = (
     Option<Arc<GeminiHostListView>>,
     Option<&'static str>,
-    Option<(u64, u64)>,
+    Option<(tokio::time::Instant, u64)>,
 );
 
 impl GeminiHostCache {
@@ -924,26 +924,17 @@ impl GeminiHostCache {
             })
     }
 
-    fn is_retry_due(&self, now_ms: u64) -> bool {
-        self.consecutive_errors > 0 && now_ms >= self.next_retry_at_ms
+    fn is_retry_due(&self, now: tokio::time::Instant) -> bool {
+        self.next_retry_at.is_some_and(|at| now >= at)
     }
 
-    fn should_fetch(
-        &self,
-        now_ms: u64,
-        now_instant: tokio::time::Instant,
-        policy: GeminiFetchPolicy,
-    ) -> bool {
+    fn should_fetch(&self, now_instant: tokio::time::Instant, policy: GeminiFetchPolicy) -> bool {
+        let ready = self.next_retry_at.is_none_or(|at| now_instant >= at);
         match policy {
             GeminiFetchPolicy::ForceRetryProbe => true,
-            GeminiFetchPolicy::Normal => {
-                self.next_retry_at_ms == 0 || now_ms >= self.next_retry_at_ms
-            }
+            GeminiFetchPolicy::Normal => ready,
             GeminiFetchPolicy::ReuseIfFresh | GeminiFetchPolicy::Promotion => {
-                if self.is_fresh(now_instant) {
-                    return false;
-                }
-                self.next_retry_at_ms == 0 || now_ms >= self.next_retry_at_ms
+                ready && !self.is_fresh(now_instant)
             }
         }
     }
@@ -952,16 +943,14 @@ impl GeminiHostCache {
         self.inventory.resolve(None, tokio::time::Instant::now())
     }
 
-    fn pending_retry(&self) -> Option<(u64, u64)> {
-        (self.next_retry_at_ms > 0 && self.backoff_ms > 0)
-            .then_some((self.next_retry_at_ms, self.backoff_ms))
+    fn pending_retry(&self) -> Option<(tokio::time::Instant, u64)> {
+        self.next_retry_at.map(|at| (at, self.backoff_ms))
     }
 
     /// Apply a `fetch_gemini_host_list` outcome, returning `(effective_view, transient_stage, retry_schedule)`.
     fn apply_fetch(
         &mut self,
         fetch: GeminiHostListFetch,
-        now_ms: u64,
         now_instant: tokio::time::Instant,
     ) -> GeminiHostCacheUpdate {
         match fetch {
@@ -969,7 +958,7 @@ impl GeminiHostCache {
                 self.recovery_requested = false;
                 let view = self.inventory.resolve(Some(view), now_instant);
                 self.last_loaded_at = Some(now_instant);
-                self.next_retry_at_ms = 0;
+                self.next_retry_at = None;
                 self.backoff_ms = 0;
                 self.consecutive_errors = 0;
                 (view, None, None)
@@ -977,7 +966,7 @@ impl GeminiHostCache {
             GeminiHostListFetch::SocketAbsent => {
                 self.inventory.last = None;
                 self.last_loaded_at = None;
-                self.next_retry_at_ms = 0;
+                self.next_retry_at = None;
                 self.backoff_ms = 0;
                 self.consecutive_errors = 0;
                 (None, None, None)
@@ -1001,8 +990,8 @@ impl GeminiHostCache {
                     delay = GEMINI_HOST_LIST_RETRY_MIN_MS;
                 }
                 self.backoff_ms = delay;
-                let retry_at = now_ms.saturating_add(delay);
-                self.next_retry_at_ms = retry_at;
+                let retry_at = now_instant + Duration::from_millis(delay);
+                self.next_retry_at = Some(retry_at);
                 (view, Some(stage), Some((retry_at, delay)))
             }
         }
@@ -1239,7 +1228,7 @@ struct GatheredTopology {
     daily_gate_enabled: bool,
     codex_daily_gate_enabled: bool,
     cluster_node_ids: HashSet<String>,
-    gemini_retry: Option<(u64, u64)>,
+    gemini_retry: Option<(tokio::time::Instant, u64)>,
     /// Whether `input.codex_runtime` was read (an empty map then means no rows).
     codex_runtime_read: crate::codex_cooldown_revalidation::RuntimeRows,
 }
@@ -1853,7 +1842,7 @@ impl RustTopologyController {
                 cache.last_loaded_at = None;
                 true
             } else {
-                recovery || cache.should_fetch(now_u64, now_instant, gemini_policy)
+                recovery || cache.should_fetch(now_instant, gemini_policy)
             }
         };
         let gemini_timeout = {
@@ -1930,7 +1919,7 @@ impl RustTopologyController {
                         cache.prefs.clone_from(prefs);
                     }
                     let (view, transient_stage, retry_sched) =
-                        cache.apply_fetch(fetch, current_epoch_ms(), tokio::time::Instant::now());
+                        cache.apply_fetch(fetch, tokio::time::Instant::now());
                     if transient_stage.is_none()
                         && cache.refresh == GeminiRefresh::AwaitingInventory
                     {
@@ -2555,7 +2544,11 @@ impl RustTopologyController {
                 .await;
             return;
         }
-        let gemini_retry_due = self.inner.gemini_host.lock().is_retry_due(now_u64);
+        let gemini_retry_due = self
+            .inner
+            .gemini_host
+            .lock()
+            .is_retry_due(tokio::time::Instant::now());
         if gemini_retry_due {
             let _ = self
                 .sync_topology_locked("gemini_host_retry", GeminiFetchPolicy::ForceRetryProbe)
@@ -4013,13 +4006,10 @@ impl WiredGatewayRuntime {
                     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     loop {
                         // The 2 s polling phase can otherwise stretch a 5 s retry to 7 s.
-                        let retry = controller.inner.gemini_host.lock().pending_retry();
+                        let retry = controller.inner.gemini_host.lock().next_retry_at;
                         let retry_wait = async {
-                            if let Some((at, _)) = retry {
-                                tokio::time::sleep(Duration::from_millis(
-                                    at.saturating_sub(current_epoch_ms()),
-                                ))
-                                .await;
+                            if let Some(at) = retry {
+                                tokio::time::sleep_until(at).await;
                             } else {
                                 std::future::pending::<()>().await;
                             }
@@ -5933,12 +5923,12 @@ mod tests {
 
         // 1. Cold-start TransientError projects empty safely and schedules bounded retry.
         let (view0, stage0, retry0) =
-            cache.apply_fetch(GeminiHostListFetch::TransientError("timeout"), 1_000, t0);
+            cache.apply_fetch(GeminiHostListFetch::TransientError("timeout"), t0);
         assert!(view0.is_none());
         assert_eq!(stage0, Some("timeout"));
-        assert_eq!(retry0, Some((6_000, 5_000)));
-        assert!(!cache.should_fetch(5_999, t0, GeminiFetchPolicy::Normal));
-        assert!(cache.should_fetch(6_000, t0, GeminiFetchPolicy::Normal));
+        assert_eq!(retry0, Some((t0 + Duration::from_millis(5_000), 5_000)));
+        assert!(!cache.should_fetch(t0 + Duration::from_millis(4999), GeminiFetchPolicy::Normal));
+        assert!(cache.should_fetch(t0 + Duration::from_secs(5), GeminiFetchPolicy::Normal));
         let envs0 = project_gemini_envs_from_host(
             view0.as_deref(),
             &routing,
@@ -5956,31 +5946,28 @@ mod tests {
             oauth_runtime_issue: false,
         };
         let (view1, stage1, retry1) =
-            cache.apply_fetch(GeminiHostListFetch::Loaded(loaded_view.clone()), 6_000, t0);
+            cache.apply_fetch(GeminiHostListFetch::Loaded(loaded_view.clone()), t0);
         assert_eq!(view1.as_ref().map(|v| v.environments.len()), Some(2));
         assert_eq!(stage1, None);
         assert_eq!(retry1, None);
-        assert!(cache.should_fetch(6_001, t0, GeminiFetchPolicy::Normal));
-        assert!(!cache.should_fetch(6_001, t0, GeminiFetchPolicy::ReuseIfFresh));
-        assert!(!cache.should_fetch(6_001, t0, GeminiFetchPolicy::Promotion));
+        assert!(cache.should_fetch(t0, GeminiFetchPolicy::Normal));
+        assert!(!cache.should_fetch(t0, GeminiFetchPolicy::ReuseIfFresh));
+        assert!(!cache.should_fetch(t0, GeminiFetchPolicy::Promotion));
 
         // 3. TransientError after Loaded retains BOTH environments AND re-projects against updated
         //    PG metadata (manual schedulable=false, owner change, proxy dead), with bounded backoff.
         let (view2, stage2, retry2) =
-            cache.apply_fetch(GeminiHostListFetch::TransientError("timeout"), 10_000, t0);
+            cache.apply_fetch(GeminiHostListFetch::TransientError("timeout"), t0);
         assert_eq!(view2.as_ref().map(|v| v.environments.len()), Some(2));
         assert_eq!(stage2, Some("timeout"));
-        assert_eq!(retry2, Some((15_000, 5_000)));
-        assert!(!cache.should_fetch(12_000, t0, GeminiFetchPolicy::Normal));
+        assert_eq!(retry2, Some((t0 + Duration::from_millis(5_000), 5_000)));
+        assert!(!cache.should_fetch(t0 + Duration::from_secs(2), GeminiFetchPolicy::Normal));
         // Second consecutive error doubles backoff to 10s (bounded up to 60s).
-        let (view2b, stage2b, retry2b) = cache.apply_fetch(
-            GeminiHostListFetch::TransientError("http_status"),
-            15_000,
-            t0,
-        );
+        let (view2b, stage2b, retry2b) =
+            cache.apply_fetch(GeminiHostListFetch::TransientError("http_status"), t0);
         assert_eq!(view2b.as_ref().map(|v| v.environments.len()), Some(2));
         assert_eq!(stage2b, Some("http_status"));
-        assert_eq!(retry2b, Some((25_000, 10_000)));
+        assert_eq!(retry2b, Some((t0 + Duration::from_millis(10_000), 10_000)));
 
         let mut prefs = Map::new();
         prefs.insert("g-1".into(), serde_json::json!({ "schedulable": false }));
@@ -6027,7 +6014,6 @@ mod tests {
                 payload_mode_subscription: false,
                 oauth_runtime_issue: false,
             }),
-            25_000,
             t0,
         );
         assert_eq!(view3.as_ref().map(|v| v.environments.len()), Some(0));
@@ -6035,10 +6021,9 @@ mod tests {
         assert_eq!(retry3, None);
 
         // 5. Re-load 2 envs, then SocketAbsent clears cache completely to None/empty.
-        let _ = cache.apply_fetch(GeminiHostListFetch::Loaded(loaded_view), 30_000, t0);
+        let _ = cache.apply_fetch(GeminiHostListFetch::Loaded(loaded_view), t0);
         assert_eq!(cache.cached_view().map(|v| v.environments.len()), Some(2));
-        let (view4, stage4, retry4) =
-            cache.apply_fetch(GeminiHostListFetch::SocketAbsent, 32_000, t0);
+        let (view4, stage4, retry4) = cache.apply_fetch(GeminiHostListFetch::SocketAbsent, t0);
         assert!(view4.is_none());
         assert_eq!(stage4, None);
         assert_eq!(retry4, None);
@@ -6602,6 +6587,35 @@ mod tests {
         std::fs::remove_dir_all(tmp).unwrap();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn gemini_retry_does_not_need_wall_clock_progress() {
+        let tmp = std::env::temp_dir().join(format!("topology-clock-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+        let port = Arc::new(MockTopologyPort {
+            state: Mutex::new(MockTopologyState::healthy_with(
+                vec![make_test_gemini_env("one")],
+                vec![],
+                None,
+            )),
+        });
+        let (ctrl, engine) = make_test_controller(&tmp, port.clone(), 20);
+        let healthy = std::mem::replace(
+            &mut port.state.lock().gemini_fetch,
+            GeminiHostListFetch::TransientError("timeout"),
+        );
+        assert!(ctrl.sync_topology("startup").await);
+        port.state.lock().gemini_fetch = healthy;
+        assert_eq!(ctrl.known_host_environments(), 0);
+        tokio::time::advance(Duration::from_secs(5)).await;
+        ctrl.tick().await;
+        assert_eq!(port.state.lock().gemini_fetch_count, 2);
+        assert_eq!(engine.config_snapshot().raw.nodes.len(), 1);
+        assert_eq!(ctrl.known_host_environments(), 1);
+        tokio::time::advance(GEMINI_HOST_LIST_MAX_AGE).await;
+        assert_eq!(ctrl.known_host_environments(), 0);
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
     #[tokio::test]
     async fn gemini_list_recovers_after_expiry_without_waiting_for_long_backoff() {
         let tmp = std::env::temp_dir().join(format!("topology-recovery-{}", uuid::Uuid::new_v4()));
@@ -6624,7 +6638,7 @@ mod tests {
                 let mut cache = ctrl.inner.gemini_host.lock();
                 cache.inventory.last.as_mut().unwrap().0 =
                     tokio::time::Instant::now() - Duration::from_secs(age);
-                cache.next_retry_at_ms = 1;
+                cache.next_retry_at = Some(tokio::time::Instant::now());
             }
             ctrl.tick().await;
             assert_eq!(engine.config_snapshot().raw.nodes.len(), 2);
@@ -6636,7 +6650,7 @@ mod tests {
         }
         assert!(ctrl.sync_topology("metadata_wake").await);
         assert!(engine.config_snapshot().raw.nodes.is_empty());
-        ctrl.inner.gemini_host.lock().next_retry_at_ms = 1;
+        ctrl.inner.gemini_host.lock().next_retry_at = Some(tokio::time::Instant::now());
         ctrl.tick().await;
         port.state.lock().gemini_fetch = healthy;
         let delay = ctrl.inner.gemini_host.lock().backoff_ms;
@@ -6781,7 +6795,7 @@ mod tests {
             payload_mode_subscription: false,
             oauth_runtime_issue: false,
         });
-        ctrl.inner.gemini_host.lock().next_retry_at_ms = 1;
+        ctrl.inner.gemini_host.lock().next_retry_at = Some(tokio::time::Instant::now());
         ctrl.tick().await;
         assert!(engine.acquire(gemini_request("old")).await.is_err());
         assert!(engine.acquire(gemini_request("new")).await.is_ok());
@@ -6845,7 +6859,7 @@ mod tests {
             pool("new"),
         ]);
         assert!(!ctrl.inner.config_retry.lock().dirty);
-        ctrl.inner.gemini_host.lock().next_retry_at_ms = 1;
+        ctrl.inner.gemini_host.lock().next_retry_at = Some(tokio::time::Instant::now());
         ctrl.tick().await;
         assert!(engine.acquire(request("old")).await.is_err());
         assert!(engine.acquire(request("new")).await.is_err());
@@ -6885,7 +6899,7 @@ mod tests {
             payload_mode_subscription: false,
             oauth_runtime_issue: false,
         });
-        ctrl.inner.gemini_host.lock().next_retry_at_ms = 1;
+        ctrl.inner.gemini_host.lock().next_retry_at = Some(tokio::time::Instant::now());
         ctrl.tick().await;
         assert_eq!(port.state.lock().gemini_fetch_count, 4);
         assert!(ctrl.inner.gemini_host.lock().pending_retry().is_none());
@@ -7011,14 +7025,14 @@ mod tests {
             payload_mode_subscription: false,
             oauth_runtime_issue: false,
         });
-        ctrl.inner.gemini_host.lock().next_retry_at_ms = 1;
+        ctrl.inner.gemini_host.lock().next_retry_at = Some(tokio::time::Instant::now());
         ctrl.tick().await;
         assert_gemini_grant(&engine, request(FLASH)).await;
 
         port.state.lock().gemini_fetch = GeminiHostListFetch::TransientError("timeout");
         assert!(ctrl.sync_topology("resync_wake").await);
         set_models(&[PRO]);
-        ctrl.inner.gemini_host.lock().next_retry_at_ms = 1;
+        ctrl.inner.gemini_host.lock().next_retry_at = Some(tokio::time::Instant::now());
         ctrl.tick().await;
         assert!(engine.acquire(request(FLASH)).await.is_err());
         assert_gemini_grant(&engine, request(PRO)).await;
@@ -7137,7 +7151,7 @@ mod tests {
             payload_mode_subscription: false,
             oauth_runtime_issue: false,
         });
-        ctrl.inner.gemini_host.lock().next_retry_at_ms = 1;
+        ctrl.inner.gemini_host.lock().next_retry_at = Some(tokio::time::Instant::now());
         ctrl.tick().await;
         assert!(!ctrl.inner.config_retry.lock().dirty);
         assert!(
