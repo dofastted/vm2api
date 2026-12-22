@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { Server } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { usePanelCapabilities } from '@/features/auth/capabilities'
 import { meQueryOptions } from '@/features/auth/queries'
 import { clusterNodesQueryOptions } from '@/features/cluster/queries'
 
@@ -10,12 +11,14 @@ import { clusterNodesQueryOptions } from '@/features/cluster/queries'
  * 不挂轮询：列表每行一个实例，靠共享缓存拿标签，避免 N 个定时器。
  */
 export function NodeChip({
-  nodeId,
+  nodeId: rawNodeId,
   className,
 }: {
   nodeId?: string | null
   className?: string
 }) {
+  // 页面能力不允许看节点时，不显示后端可能残留的 node_id（与 slotNodeLabel 一致）。
+  const nodeId = usePanelCapabilities().revealNode ? rawNodeId : null
   const me = useQuery(meQueryOptions())
   const canReadNodes = me.data?.role === 'admin' || me.data?.role === 'super'
   const nodes = useQuery({

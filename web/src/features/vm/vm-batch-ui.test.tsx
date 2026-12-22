@@ -11,11 +11,7 @@ import { groupSlots, slotAction } from './vm-brief-model'
 import { VmTable } from './vm-list-table'
 import { DEFAULT_COL_ORDER } from './vm-table-columns'
 
-vi.mock('./vm-actions-context', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('./vm-actions-context')>()),
-  useVmActions: () => ({ readOnly: false }),
-  useOptionalVmActions: () => ({ readOnly: false }),
-}))
+vi.mock('./vm-actions-context', () => ({ useVmActions: () => ({}) }))
 vi.mock('@/lib/api', () => ({ api: vi.fn() }))
 vi.mock('./vm-action-menu', () => ({ VmActionMenu: () => null }))
 vi.mock('./vm-owner-line', () => ({ VmRentedMark: () => null }))

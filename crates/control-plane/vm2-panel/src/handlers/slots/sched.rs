@@ -167,12 +167,6 @@ pub async fn schedulable(
                 return json(StatusCode::BAD_REQUEST, &json!({ "ok": false, "error": { "message": "schedulable required" } }));
             };
             let cur = obj_value(&current);
-            if on && crate::slot_archive::is_quarantined(&cur) {
-                return json(
-                    StatusCode::CONFLICT,
-                    &json!({ "ok": false, "error": { "code": "slot_quarantined", "message": "槽位处于隔离状态，请先在生命周期页恢复或重新导入凭证" } }),
-                );
-            }
             let is_codex = super::summary::is_codex_vm_val(&cur);
             let _guard = lock_schedule(rt.as_deref(), &id2, is_codex).await;
             if is_codex && on && (cur["id"].as_str() != Some(id2.as_str())

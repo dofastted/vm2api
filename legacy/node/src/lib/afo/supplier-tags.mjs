@@ -12,7 +12,7 @@ import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 
 export const AFO_SUPPLIER_TAGS_KEY = 'afo_supplier_tags'
 
-const VALID_KINDS = new Set(['vm', 'gemini', 'endpoint'])
+const VALID_KINDS = new Set(['vm', 'gemini'])
 // eslint-disable-next-line no-control-regex
 const CTRL_RE = /[\u0000-\u001f\u007f]/g
 
@@ -269,10 +269,9 @@ export class SupplierTagStore {
     return null
   }
 
-  aggregateCatalog({ vms = [], geminiEnvs = [], apiEndpoints = [] } = {}) {
+  aggregateCatalog({ vms = [], geminiEnvs = [] } = {}) {
     const vmTags = this.mapFor('vm')
     const geminiTags = this.mapFor('gemini')
-    const endpointTags = this.mapFor('endpoint')
     const byId = new Map()
 
     const ensureEntry = (tag) => {
@@ -289,7 +288,6 @@ export class SupplierTagStore {
           vm_count: 0,
           gemini_count: 0,
           gemini_env_count: 0,
-          endpoint_count: 0,
           total_count: 0,
           updated_at: tag.updated_at || null,
         }
@@ -324,15 +322,6 @@ export class SupplierTagStore {
       const row = ensureEntry(tag)
       row.gemini_count += 1
       row.gemini_env_count += 1
-      row.total_count += 1
-    }
-
-    for (const ep of apiEndpoints) {
-      if (!ep?.id) continue
-      const tag = sanitizeStoredTag(ep.supplier) || endpointTags.get(ep.id) || null
-      if (!tag) continue
-      const row = ensureEntry(tag)
-      row.endpoint_count += 1
       row.total_count += 1
     }
 

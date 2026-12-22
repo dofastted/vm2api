@@ -74,6 +74,16 @@ pub fn normalize_owner_id(v: Option<&Value>) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// Keep legacy JS coercion for arrays and numbers, then match the key auth reader.
+pub fn normalize_key_owner_id(v: Option<&Value>) -> Option<String> {
+    if !truthy(v) {
+        return None;
+    }
+    let raw = js_string(v);
+    let owner = gateway_store::canonical_key_owner(&raw);
+    (!owner.is_empty()).then(|| owner.to_owned())
+}
+
 fn empty_or_null(v: Option<&Value>) -> bool {
     matches!(v, None | Some(Value::Null)) || v == Some(&Value::String(String::new()))
 }
@@ -203,7 +213,7 @@ pub fn key_scope_from_record(rec: Option<&Value>) -> Map<String, Value> {
     let group_type =
         normalize_group_type(get(rec, "group_type"), Some("all")).unwrap_or_else(|| "all".into());
     let vm_pool_id = pool_id_of(get(rec, "vm_pool_id"));
-    let owner_id = normalize_owner_id(get(rec, "owner_id"));
+    let owner_id = normalize_key_owner_id(get(rec, "owner_id"));
     let explicit = normalize_permission_tier(get(rec, "permission_tier"), None);
     let mut tier = explicit.unwrap_or_else(|| {
         if owner_id.is_some() {
@@ -356,7 +366,8 @@ pub fn normalize_key_scope(
     } else {
         get(input, "owner_id")
     };
-    let allow_tenant_empty = effective_tier == "tenant" && normalize_owner_id(owner_src).is_some();
+    let allow_tenant_empty =
+        effective_tier == "tenant" && normalize_key_owner_id(owner_src).is_some();
     if group_type != "all" && allowed_vms.is_empty() && !allow_tenant_empty && !mixed_mode {
         return Err(KeyError::new(
             "key_vms_required",
@@ -469,7 +480,7 @@ pub fn key_tier_policy_from_record(rec: Option<&Value>) -> TierPolicy {
             allowed_gemini_envs: Vec::new(),
         };
     };
-    let owner_id = normalize_owner_id(get(rec, "owner_id"));
+    let owner_id = normalize_key_owner_id(get(rec, "owner_id"));
     let category = normalize_key_category(get(rec, "category"), Some("oauth"))
         .unwrap_or_else(|| "oauth".into());
     let group_type =
@@ -567,7 +578,7 @@ pub fn normalize_multi_tier_key_config(
         ));
     };
     let owner_id = if has_owner {
-        normalize_owner_id(get(input, "owner_id"))
+        normalize_key_owner_id(get(input, "owner_id"))
     } else {
         cur.owner_id.clone()
     };
@@ -654,7 +665,10 @@ pub fn owner_scope_from_api_key(
     permission_tier: &str,
     owner_role: &str,
 ) -> OwnerScope {
-    if let Some(o) = owner_id.map(js_trim).filter(|s| !s.is_empty()) {
+    if let Some(o) = owner_id
+        .map(gateway_store::canonical_key_owner)
+        .filter(|s| !s.is_empty())
+    {
         return OwnerScope::User(o.to_owned());
     }
     let tier = js_trim(permission_tier).to_lowercase();

@@ -68,9 +68,7 @@ export function cragSlotPayload(
     allowUnbundledStore !== undefined
       ? Boolean(allowUnbundledStore)
       : isCustomOsSlot(vm || (kernel ? { kernel } : null), { runtimeMode, env })
-  const storeRoot = customOs
-    ? resolveHostSharedStoreDir(projectRoot, { sharedClaudeStoreRoot, env, storeArch: arch })
-    : ''
+  const storeRoot = customOs ? resolveHostSharedStoreDir(projectRoot, { sharedClaudeStoreRoot, env, storeArch: arch }) : ''
   const verifyOpts = {
     arch,
     ...(customOs ? { allowUnbundledStore: true, sharedClaudeStoreRoot: storeRoot } : {}),

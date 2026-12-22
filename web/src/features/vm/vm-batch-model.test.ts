@@ -91,6 +91,11 @@ describe('partitionBatchTargets & quickSelectIds', () => {
     unschedulable_reason: 'oauth_revoked',
   }
   const gemRestricted = makeGemini('gem-r', {
+    account_health: { status: 'available' },
+    availability_state: 'available',
+    schedule_state: 'on',
+    schedulable: true,
+    restricted: true,
     restriction: { reason: 'cooldown', text: '冷却中', until: null },
     circuit: {
       state: 'open',
@@ -101,7 +106,13 @@ describe('partitionBatchTargets & quickSelectIds', () => {
     },
   })
   const gemDisabled = makeGemini('gem-dis', { auth_state: 'disabled' })
-  const gemReauth = makeGemini('gem-reauth', { auth_state: 'reauth_required' })
+  const gemReauth = makeGemini('gem-reauth', {
+    auth_state: 'reauth_required',
+    account_health: { status: 'reauth_required', reason: 'invalid_grant' },
+    availability_state: 'unavailable',
+    schedule_state: 'unschedulable',
+    schedulable: false,
+  })
   const all = [
     healthy,
     off,

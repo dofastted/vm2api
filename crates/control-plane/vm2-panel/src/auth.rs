@@ -36,6 +36,7 @@ pub enum AuthKind {
 /// Request extension carrying the authenticated caller.
 #[derive(Clone, Debug)]
 pub struct AuthContext {
+    pub scope: Option<std::sync::Arc<crate::ext::RequestScope>>,
     pub kind: AuthKind,
     /// `req.panelUser`.
     pub user: Option<String>,
@@ -49,13 +50,12 @@ pub struct AuthContext {
     pub buyer_owner: Option<String>,
     /// The panel token that authenticated this request (empty for keys).
     pub token: String,
-    /// `req.panelKeyScope`: fixed API key ids visible to a `pool_viewer` session.
-    pub key_scope: Option<Vec<String>>,
 }
 
 impl AuthContext {
     pub fn master() -> Self {
         Self {
+            scope: None,
             kind: AuthKind::Master,
             user: Some("master".to_owned()),
             role: Some("admin".to_owned()),
@@ -63,7 +63,6 @@ impl AuthContext {
             vm_create_quota: None,
             buyer_owner: None,
             token: String::new(),
-            key_scope: None,
         }
     }
 
@@ -97,12 +96,12 @@ impl AuthContext {
         }
         PanelIdentity {
             user: self.user.clone(),
-            role: normalize_panel_role(Some(
-                self.role
-                    .as_deref()
-                    .filter(|r| !r.is_empty())
-                    .unwrap_or("user"),
-            )),
+            role: self
+                .scope
+                .as_ref()
+                .and_then(|s| s.role)
+                .map(PanelRole::Extension)
+                .unwrap_or_else(|| normalize_panel_role(self.role.as_deref())),
             source: "session",
         }
     }
@@ -192,11 +191,7 @@ pub fn resolve_active_subject(
                 return None;
             }
         }
-        let role = if !rec.role.is_empty() {
-            rec.role.clone()
-        } else {
-            session_role.unwrap_or("user").to_owned()
-        };
+        let role = rec.role.clone();
         return Some(Subject {
             user: session_user.to_owned(),
             role,
@@ -286,16 +281,6 @@ fn unauthorized(code: &str, message: &str) -> Response {
 /// The Integration API's own 401 (`missing_integration_token` / `invalid_integration_token`).
 pub fn integration_rejected(body: &Value) -> Response {
     unauthorized_json(body)
-}
-
-/// The Pool-Share API's own 401 (`missing` / `expired` / `revoked` / `invalid` `X-Pool-Share` token).
-pub(crate) fn pool_share_unauthorized(body: &Value) -> Response {
-    let mut res = unauthorized_json(body);
-    res.headers_mut().insert(
-        http::header::CACHE_CONTROL,
-        http::HeaderValue::from_static("no-store"),
-    );
-    res
 }
 
 /// 401 `missing_api_key`.
@@ -446,16 +431,6 @@ pub async fn authenticate(
                 }
                 return AuthOutcome::Rejected(invalid_credentials());
             };
-            // Read-only viewer roles (`gemini_viewer` / `pool_viewer`) may only read `/api/panel/*`:
-            // no `/admin/*` or protocol `/v1/*` calls.
-            if crate::security::is_read_only_panel_role(&subject.role)
-                && !req.path.starts_with("/api/panel/")
-            {
-                return AuthOutcome::Rejected(crate::response::json(
-                    StatusCode::FORBIDDEN,
-                    &crate::response::make_error_body("permission_error", "forbidden", "Forbidden"),
-                ));
-            }
             let buyer_owner = if buyer_mode {
                 session_buyer_owner(
                     &session.user,
@@ -466,7 +441,16 @@ pub async fn authenticate(
             } else {
                 None
             };
+            let scope = match state.resolve_role(&subject.role) {
+                PanelRole::Unknown => return AuthOutcome::Rejected(invalid_credentials()),
+                PanelRole::Extension(role) => Some(std::sync::Arc::new(crate::ext::RequestScope {
+                    role: Some(role),
+                    ..Default::default()
+                })),
+                _ => None,
+            };
             return AuthOutcome::Authenticated(AuthContext {
+                scope,
                 kind: AuthKind::Session,
                 user: Some(subject.user),
                 role: Some(subject.role),
@@ -474,7 +458,6 @@ pub async fn authenticate(
                 vm_create_quota: Some(subject.vm_create_quota),
                 buyer_owner,
                 token,
-                key_scope: None,
             });
         }
         Ok(None) => {}
@@ -517,6 +500,7 @@ pub async fn authenticate(
             AuthOutcome::Rejected(res)
         }
         ManagedKeyOutcome::Valid => AuthOutcome::Authenticated(AuthContext {
+            scope: None,
             kind: AuthKind::Managed,
             user: None,
             role: None,
@@ -524,7 +508,6 @@ pub async fn authenticate(
             vm_create_quota: None,
             buyer_owner: None,
             token: String::new(),
-            key_scope: None,
         }),
     }
 }
@@ -583,11 +566,7 @@ pub async fn verify_panel_login(
             {
                 if touched.enabled {
                     return Ok(Some(LoginIdentity {
-                        role: if touched.role.is_empty() {
-                            "user".to_owned()
-                        } else {
-                            touched.role.clone()
-                        },
+                        role: touched.role.clone(),
                         username: touched.username,
                         id: Some(touched.id),
                         from_env: false,
@@ -596,9 +575,7 @@ pub async fn verify_panel_login(
             }
         }
         // An existing DB user (even disabled) never falls through to the env password.
-        if !rec.role.is_empty() {
-            return Ok(None);
-        }
+        return Ok(None);
     }
     let admin = &state.config.admin;
     if admin.password.is_empty() {

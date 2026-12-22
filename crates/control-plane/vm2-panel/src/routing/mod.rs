@@ -632,24 +632,11 @@ impl RoutingRuntime {
             draft.insert("concurrency".into(), Value::Object(m));
         }
         if let Some(v) = prop(b, "pool").filter(|v| truthy(Some(v))) {
-            let prev_rp = draft
-                .get("pool")
-                .and_then(|p| p.get("reset_priority"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
             let m = merge2(draft.get("pool").filter(|v| truthy(Some(v))), Some(v));
-            let normalized =
-                vm2_core::routing::normalize::normalize_pool_routing(Some(&Value::Object(m)));
-            let next_rp = normalized
-                .get("reset_priority")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if !prev_rp && next_rp {
-                tracing::warn!(
-                    "[routing] pool.reset_priority turned ON (was off); automatic reset-time priority boosting is now enabled"
-                );
-            }
-            draft.insert("pool".into(), normalized);
+            draft.insert(
+                "pool".into(),
+                vm2_core::routing::normalize::normalize_pool_routing(Some(&Value::Object(m))),
+            );
         }
         if let Some(v) = prop(b, "batch_group").filter(|v| plain_object(Some(v)).is_some()) {
             let m = merge2(

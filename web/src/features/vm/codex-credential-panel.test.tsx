@@ -82,9 +82,8 @@ describe('GPT quota after login', () => {
 vi.mock('@/features/vm/vm-perms', () => ({
   useVmPerms: () => ({ credential: true }),
 }))
-vi.mock('@/features/vm/vm-actions-context', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('./vm-actions-context')>()),
-  useVmActions: () => ({ readOnly: false, refreshToken: vi.fn() }),
+vi.mock('@/features/vm/vm-actions-context', () => ({
+  useVmActions: () => ({ refreshToken: vi.fn() }),
 }))
 it('offers a quota-only retry for an unprobed GPT slot', async () => {
   vi.clearAllMocks()

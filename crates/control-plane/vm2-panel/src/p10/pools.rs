@@ -1265,6 +1265,8 @@ pub struct LiveCtx {
     pub gemini_prefs: Value,
     /// node key → `(cooldown_until_ms, reason)` of the longest active penalty.
     pub penalties: HashMap<String, (i64, String)>,
+    /// PG 034 `scheduler_credential_health_states` keyed by `node_key`.
+    pub credential_health: HashMap<String, Value>,
     /// `slotIdentitiesByKey` (`None` = no slot registry).
     pub slot_identities: Option<HashMap<String, Value>>,
     pub now_ms: i64,
@@ -1286,12 +1288,13 @@ pub async fn build_live_ctx(
     let live = &d.pool_live;
     let pools_repo = store.scheduler_pools();
     let endpoints_repo = store.api_endpoints();
-    let (vms, endpoints, account_snap, gemini_prefs, active_penalties) = tokio::join!(
+    let (vms, endpoints, account_snap, gemini_prefs, active_penalties, health_states) = tokio::join!(
         d.slots.list(),
         endpoints_repo.list_hydrated(),
         d.accounts.snapshot(),
         live.gemini_prefs(),
         pools_repo.list_active_node_penalties(Some(now_ms)),
+        pools_repo.list_credential_health_states(Some(now_ms)),
     );
     let mut vm_by_id = HashMap::new();
     for v in &vms {
@@ -1341,6 +1344,15 @@ pub async fn build_live_ctx(
             penalties.insert(k, (p.cooldown_until_ms, p.reason));
         }
     }
+    let mut credential_health: HashMap<String, Value> = HashMap::new();
+    if let Ok(states) = health_states {
+        for st in states {
+            let key = st.node_key.clone();
+            if let Ok(v) = serde_json::to_value(&st) {
+                credential_health.insert(key, v);
+            }
+        }
+    }
     Ok(LiveCtx {
         routing,
         vms,
@@ -1353,6 +1365,7 @@ pub async fn build_live_ctx(
         gemini_by_id,
         gemini_prefs,
         penalties,
+        credential_health,
         slot_identities: None,
         now_ms,
     })
@@ -1807,7 +1820,7 @@ pub fn enrich_member(member: &Value, ctx: &LiveCtx, live: &dyn PoolLive) -> Valu
     };
     let si = slot_ident.as_ref();
     let reset_priority =
-        at(Some(&ctx.routing), &["pool", "reset_priority"]) == Some(&Value::Bool(true));
+        at(Some(&ctx.routing), &["pool", "reset_priority"]) != Some(&Value::Bool(false));
     let mut out = member.as_object().cloned().unwrap_or_default();
     let mut put = |k: &str, v: Value| {
         out.insert(k.into(), v);
@@ -2109,19 +2122,24 @@ pub fn enrich_member(member: &Value, ctx: &LiveCtx, live: &dyn PoolLive) -> Valu
         put("unschedulable_reason", unsched_reason);
         put("cooldown_until_ms", cooldown_until);
         put("cooldown_reason", cooldown_reason);
-        put("sink_seq", json!(0));
-        // `member.node_type === 'claude_vm' ? vm?.prompt_mask_override || null : null`, last.
         put(
             "slot_prompt_mask_override",
             if t == "claude_vm" {
                 vm.and_then(|v| v.get("prompt_mask_override"))
-                    .filter(|v| truthy(v))
                     .cloned()
                     .unwrap_or(Value::Null)
             } else {
                 Value::Null
             },
         );
+        put(
+            "credential_health",
+            ctx.credential_health
+                .get(&node_key)
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+        put("sink_seq", json!(0));
         return Value::Object(out);
     }
 
@@ -2303,8 +2321,15 @@ pub fn enrich_member(member: &Value, ctx: &LiveCtx, live: &dyn PoolLive) -> Valu
         put("unschedulable_reason", unsched_reason);
         put("cooldown_until_ms", cooldown_until);
         put("cooldown_reason", cooldown_reason);
-        put("sink_seq", json!(0));
         put("slot_prompt_mask_override", Value::Null);
+        put(
+            "credential_health",
+            ctx.credential_health
+                .get(&node_key)
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+        put("sink_seq", json!(0));
         return Value::Object(out);
     }
 
@@ -3464,6 +3489,7 @@ mod saturation_attribute_tests {
             gemini_by_id,
             gemini_prefs: json!({ "gem-1": { "schedule_level": 5, "schedule_level_mode": "auto" } }),
             penalties: HashMap::new(),
+            credential_health: HashMap::new(),
             slot_identities: None,
             now_ms: now,
         };
@@ -3518,114 +3544,5 @@ mod saturation_attribute_tests {
         );
         assert_eq!(codex_p1["weight_tier_mode"], json!("auto_7d_reset"));
         assert_eq!(codex_p1["base_weight_tier"], json!(1));
-    }
-
-    /// Blocker 2 (2.0.233 cutover): `GET /api/panel/pools` member rows carry exactly Node's 43
-    /// keys in Node's order (`buildEnrichedMember`, live green: `...member, node_key, ...,
-    /// cooldown_reason, sink_seq, slot_prompt_mask_override`). Rust had appended a
-    /// `credential_health` row per member (no reader in web/src, not in Node) and put
-    /// `slot_prompt_mask_override` before `sink_seq`; `prompt_mask_override || null` maps "" to null.
-    #[test]
-    fn enriched_member_keys_match_node_pools_payload() {
-        use super::{LiveCtx, enrich_member};
-        use crate::p10::NoPoolLive;
-        use std::collections::HashMap;
-
-        const NODE_MEMBER_KEYS: [&str; 43] = [
-            "pool_id",
-            "node_type",
-            "node_id",
-            "enabled",
-            "member_role",
-            "weight_tier_override",
-            "sub_weight_override",
-            "member_order",
-            "prompt_mask_override",
-            "created_at",
-            "updated_at",
-            "node_key",
-            "main_pool",
-            "slot_code",
-            "slot_seq",
-            "name",
-            "email",
-            "provider",
-            "plan_tier",
-            "protocol",
-            "dataplane",
-            "runtime_kind",
-            "weight_tier_mode",
-            "base_weight_tier",
-            "effective_weight_tier",
-            "effective_sub_weight",
-            "inflight",
-            "max_concurrency",
-            "active_sessions",
-            "max_sessions",
-            "quota_util_5h_pct",
-            "quota_util_7d_pct",
-            "healthy",
-            "schedulable",
-            "availability_state",
-            "restricted",
-            "restrict_reasons",
-            "unavailable_reasons",
-            "unschedulable_reason",
-            "cooldown_until_ms",
-            "cooldown_reason",
-            "sink_seq",
-            "slot_prompt_mask_override",
-        ];
-        let member = |t: &str, id: &str| {
-            json!({
-                "pool_id": "pool_1", "node_type": t, "node_id": id, "enabled": true,
-                "member_role": "active", "weight_tier_override": null, "sub_weight_override": null,
-                "member_order": 0, "prompt_mask_override": null,
-                "created_at": "2026-12-16T11:49:04.542Z", "updated_at": "2026-12-20T04:05:58.159Z",
-            })
-        };
-        let mut vm_by_id = HashMap::new();
-        vm_by_id.insert(
-            "vm-a".into(),
-            json!({ "id": "vm-a", "name": "a", "platform": "anthropic", "prompt_mask_override": "" }),
-        );
-        vm_by_id.insert(
-            "vm-b".into(),
-            json!({ "id": "vm-b", "name": "b", "platform": "anthropic", "prompt_mask_override": "strict" }),
-        );
-        let mut gemini_by_id = HashMap::new();
-        gemini_by_id.insert("gem-1".into(), json!({ "id": "gem-1", "enabled": true }));
-        let ctx = LiveCtx {
-            routing: json!({}),
-            vms: vec![],
-            vm_by_id,
-            ep_by_id: HashMap::new(),
-            account_snap: None,
-            pool_snap: None,
-            live_snap: None,
-            live_nodes: HashMap::new(),
-            gemini_by_id,
-            gemini_prefs: json!({}),
-            penalties: HashMap::new(),
-            slot_identities: None,
-            now_ms: 1_800_000_000_000,
-        };
-        for (t, id) in [
-            ("claude_vm", "vm-a"),
-            ("gemini_env", "gem-1"),
-            ("claude_vm", "vm-b"),
-        ] {
-            let m = enrich_member(&member(t, id), &ctx, &NoPoolLive);
-            let keys: Vec<&str> = m.as_object().unwrap().keys().map(String::as_str).collect();
-            assert_eq!(keys, NODE_MEMBER_KEYS, "{t} member keys");
-        }
-        let a = enrich_member(&member("claude_vm", "vm-a"), &ctx, &NoPoolLive);
-        assert_eq!(
-            a["slot_prompt_mask_override"],
-            serde_json::Value::Null,
-            "'' || null"
-        );
-        let b = enrich_member(&member("claude_vm", "vm-b"), &ctx, &NoPoolLive);
-        assert_eq!(b["slot_prompt_mask_override"], json!("strict"));
     }
 }

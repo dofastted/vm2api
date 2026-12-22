@@ -68,7 +68,6 @@ pub(super) struct PreDispatchIngressState {
     pub(super) gemini_owner_scope_str: Option<String>,
     pub(super) gemini_ban_model: String,
     pub(super) gemini_ban_session_id: Option<CompactString>,
-    pub(super) afo_buyer_scope: Option<gateway_store::AfoBuyerScope>,
 }
 
 pub(super) enum PreDispatchIngressOutcome {
@@ -127,20 +126,7 @@ impl FailoverRunner {
 
         let explicit_pool = ctx.api_key.resolve_requested_pool_id(requested_pool_hdr);
         let has_virtual_api_pool = self.engine().has_pool("__virtual_api__");
-        let afo_snap = self.fleet_store().afo_runtime();
-        let afo_buyer_scope = if panel_diagnostics {
-            None
-        } else {
-            afo_snap.resolve_buyer_scope(
-                &ctx.api_key,
-                &self.fleet_store().list_vms(),
-                &self.fleet_store().list_api_endpoints(),
-            )
-        };
-        let key_cat = afo_buyer_scope
-            .as_ref()
-            .map(|s| s.category)
-            .unwrap_or_else(|| ctx.api_key.effective_category());
+        let key_cat = ctx.api_key.effective_category();
 
         let can_probe_unrecognized_model = || -> bool {
             if panel_diagnostics
@@ -172,9 +158,7 @@ impl FailoverRunner {
             .is_some()
         };
 
-        let codex_mapped_model = if key_cat == "api"
-            && (has_virtual_api_pool || afo_buyer_scope.is_some())
-        {
+        let codex_mapped_model = if key_cat == "api" && has_virtual_api_pool {
             None
         } else {
             match resolve_codex_inbound_model_mapping(&facts.requested_model, &routing_snap.raw) {
@@ -190,18 +174,13 @@ impl FailoverRunner {
             .as_deref()
             .unwrap_or(facts.requested_model.as_str());
 
-        let classified_family = if key_cat == "api" && afo_buyer_scope.is_some() {
-            classify_model_family_and_virtual_pool(&ctx.endpoint_kind, &facts.requested_model)
-        } else {
-            classify_model_family_for_request(
-                &ctx.endpoint_kind,
-                effective_routing_model,
-                &ctx.api_key,
-                explicit_pool.as_deref(),
-                &routing_snap.raw,
-            )
-        };
-        let (model_family, default_virtual_pool) = match classified_family {
+        let (model_family, default_virtual_pool) = match classify_model_family_for_request(
+            &ctx.endpoint_kind,
+            effective_routing_model,
+            &ctx.api_key,
+            explicit_pool.as_deref(),
+            &routing_snap.raw,
+        ) {
             Some(pair) => pair,
             None => {
                 if explicit_pool.is_some() {
@@ -230,34 +209,24 @@ impl FailoverRunner {
 
         let prefer_virtual_api_pool = has_virtual_api_pool
             && (key_cat == "api"
-                || if let Some(ref scope) = afo_buyer_scope {
-                    key_cat == "all"
-                        && !scope.allowed_endpoints.is_empty()
-                        && if model_family == ModelFamily::Gemini {
-                            scope.allowed_gemini_envs.is_empty()
-                        } else {
-                            scope.allowed_vms.is_empty()
-                        }
-                } else {
-                    key_cat == "all"
-                        && ctx.api_key.is_resource_tier()
-                        && ctx
-                            .api_key
-                            .constrained_endpoint_pins()
+                || (key_cat == "all"
+                    && ctx.api_key.is_resource_tier()
+                    && ctx
+                        .api_key
+                        .constrained_endpoint_pins()
+                        .as_ref()
+                        .is_some_and(|eps| !eps.is_empty())
+                    && if model_family == ModelFamily::Gemini {
+                        ctx.api_key
+                            .constrained_gemini_env_pins()
                             .as_ref()
-                            .is_some_and(|eps| !eps.is_empty())
-                        && if model_family == ModelFamily::Gemini {
-                            ctx.api_key
-                                .constrained_gemini_env_pins()
-                                .as_ref()
-                                .is_some_and(Vec::is_empty)
-                        } else {
-                            ctx.api_key
-                                .constrained_vm_pins()
-                                .as_ref()
-                                .is_some_and(Vec::is_empty)
-                        }
-                });
+                            .is_some_and(Vec::is_empty)
+                    } else {
+                        ctx.api_key
+                            .constrained_vm_pins()
+                            .as_ref()
+                            .is_some_and(Vec::is_empty)
+                    }));
         let gemini_transport_override = resolve_gemini_transport_override(&ctx.path, &ctx.headers);
         let gap_client = self.google_ai_plan_client().cloned();
         let gap_config = gap_client
@@ -399,13 +368,27 @@ impl FailoverRunner {
             }
         });
 
+        if gemini_transport_override != Some(GeminiTransportOverride::GoogleAiPlanOnly)
+            && self
+                .fleet_store()
+                .scope_overlay()
+                .is_some_and(|overlay| overlay.delegate_to_node(model_family))
+        {
+            return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                UnifiedExecutionOutcome::FallbackToNode,
+            ));
+        }
         if ctx.api_key.has_resource_scope() {
-            let routes = ctx.api_key.resource_routes(
-                &self.engine().config_snapshot().raw,
+            let snapshot = self.engine().config_snapshot();
+            let mut routes = ctx.api_key.resource_routes(
+                &snapshot.raw,
                 requested_pool_hdr,
                 Some(model_family),
                 gemini_transport_override == Some(GeminiTransportOverride::GoogleAiPlanOnly),
             );
+            if let Some(overlay) = self.fleet_store().key_scope(&ctx.api_key, &snapshot.raw) {
+                overlay.restrict_routes(&mut routes);
+            }
             let Some(first) = routes.first() else {
                 let err = CanonicalStreamError {
                     code: "pool_forbidden".into(),
@@ -429,18 +412,6 @@ impl FailoverRunner {
             && !ctx
                 .enabled_platforms
                 .allows_family_or_api(model_family, ctx.enabled_platforms.api)
-        {
-            return Ok(PreDispatchIngressOutcome::ShortCircuit(
-                UnifiedExecutionOutcome::FallbackToNode,
-            ));
-        }
-
-        // Step 1c-afo: When AFO `gemini_mock` is explicitly enabled (dev/staging), delegate
-        // non-API Gemini requests to hosted Node's `handleGeminiMockPublic`.
-        if afo_snap.gemini_mock
-            && model_family == ModelFamily::Gemini
-            && key_cat != "api"
-            && !prefer_virtual_api_pool
         {
             return Ok(PreDispatchIngressOutcome::ShortCircuit(
                 UnifiedExecutionOutcome::FallbackToNode,
@@ -1463,7 +1434,6 @@ impl FailoverRunner {
                 gemini_owner_scope_str,
                 gemini_ban_model,
                 gemini_ban_session_id,
-                afo_buyer_scope,
             },
         )))
     }

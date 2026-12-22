@@ -478,12 +478,7 @@ function slotAuthority(projectRoot, vm, preferInstalled = true) {
     projectRoot,
     preferInstalled ? installedCragV2Root(projectRoot, vm) : undefined,
     arch,
-    customOs
-      ? {
-          allowUnbundledStore: true,
-          sharedClaudeStoreRoot: resolveHostSharedStoreDir(projectRoot, { storeArch: arch }),
-        }
-      : undefined,
+    customOs ? { allowUnbundledStore: true, sharedClaudeStoreRoot: resolveHostSharedStoreDir(projectRoot, { storeArch: arch }) } : undefined,
   )
 }
 

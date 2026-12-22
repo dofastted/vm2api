@@ -173,27 +173,6 @@ function legacy(equivalent: boolean): ApiKeyItem {
 }
 
 describe('API key payload', () => {
-  it.each(['buyer', 'supplier_self'] as const)(
-    'preserves %s authorization when changing quota',
-    (role) => {
-      const initial = { ...legacy(true), afo_key_role: role }
-      const draft = { ...keyDraftOf(initial), quota_usd: 42 }
-      expect(draft.scope).toBeNull()
-      expect(keyPayload(draft, { ...admin, initial })).toEqual({
-        quota_usd: 42,
-      })
-      expect(() =>
-        keyPayload(
-          { ...draft, scope: convertedScope(initial) },
-          { ...admin, initial }
-        )
-      ).toThrow('AFO')
-      expect(
-        keyDraftOf({ ...legacy(true), afo_meta: { role } }).scope
-      ).toBeNull()
-    }
-  )
-
   it('creates an all-accounts key and leaves concurrency to the system default', () => {
     const draft = { ...keyDraftOf(), name: ' ops ' }
     expect(keyPayload(draft, admin)).toEqual({

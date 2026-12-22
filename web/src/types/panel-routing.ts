@@ -444,9 +444,9 @@ export type JevInterceptConfig = {
   hard_regex_enabled: boolean
   /** 没设账号范围时，OpenAI / Codex 账号是否过拦截关卡，默认 false。 */
   openai_platform_enabled: boolean
-  /** 没设账号范围时，Google / Gemini 账号是否过拦截关卡，默认 true。 */
+  /** 没设账号范围时，Google / Gemini 账号是否过拦截关卡，默认 false。 */
   google_platform_enabled?: boolean
-  /** 账号范围。空 = 默认检查 Anthropic 和 Google 账号（以平台开关为准）。平台+套餐与指定账号取并集。 */
+  /** 账号范围。空 = 只有 Anthropic 账号进关卡（另看两个平台开关）。平台+套餐与指定账号取并集。 */
   account_platform_plans: string[]
   account_types: string[]
   account_plan_types: string[]
@@ -951,7 +951,6 @@ export type GeminiRoutingPoolConfig = {
   idle_timeout_ms?: number
   circuit_failure_threshold?: number
   circuit_open_ms?: number
-  eligibility_probe_interval_secs?: number
   account_check_interval_secs?: number
   /** `agy -p /usage` 自动轮询间隔（秒），默认 60；0 表示关闭；非 0 范围 15..3600。 */
   usage_probe_interval_secs?: number
@@ -999,7 +998,6 @@ export type GeminiRoutingConfig = {
     max_accounts_per_request?: number
     max_account_switches?: number
     quota_cooldown_ms?: number
-    unschedulable_on_502?: boolean
   }
   shm?: {
     require_shm?: boolean

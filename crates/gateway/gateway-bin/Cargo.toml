@@ -71,6 +71,7 @@ vm2-monitors.workspace = true
 vm2-notify.workspace = true
 vm2-oauth.workspace = true
 vm2-panel.workspace = true
+vm2-afo = { path = "../../extensions/vm2-afo" }
 vm2-proxyprobe.workspace = true
 vm2-review.workspace = true
 vm2-risk.workspace = true

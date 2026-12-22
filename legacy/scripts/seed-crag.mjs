@@ -134,8 +134,7 @@ function updateReleaseIndex(base, arch, current, added) {
 
 function syncSharedStoreIfPresent(root, arch, srcDir) {
   const storeRoot = resolveHostSharedStoreDir(root, { storeArch: arch })
-  if (!storeRoot || !fs.existsSync(resolveHostSharedStoreDir(root)))
-    return { changed: false, skipped: true, claude_version: null }
+  if (!storeRoot || !fs.existsSync(resolveHostSharedStoreDir(root))) return { changed: false, skipped: true, claude_version: null }
   const synced = syncSharedStoreCrag(root, { arch, srcDir, createIfMissing: arch === 'arm64' })
   if (!synced.ok) throw new Error(synced.code || 'crag_v2_store_sync_failed')
   return {

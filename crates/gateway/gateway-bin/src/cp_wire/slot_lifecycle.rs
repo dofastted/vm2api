@@ -16,14 +16,14 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use vm2_jobs::{JobOutcome, JobRunner, JobSpec, job};
-use vm2_panel::handlers::slots::slot_lifecycle_routes::SlotLifecycleBundle;
-use vm2_panel::slot_archive::{
+use vm2_afo::slot_archive::{
     DEFAULT_ARCHIVE_MAX_AGE_DAYS, DEFAULT_ARCHIVE_MAX_BYTES, slot_archive_root,
 };
-use vm2_panel::slot_judge::{SlotJudge, SlotJudgeRuntime};
-use vm2_panel::slot_reconciler::{SlotReconcileRuntime, SlotReconciler};
-use vm2_panel::slot_retire::{SlotRetireRuntime, SlotRetirer};
+use vm2_afo::slot_judge::{SlotJudge, SlotJudgeRuntime};
+use vm2_afo::slot_lifecycle_routes::SlotLifecycleBundle;
+use vm2_afo::slot_reconciler::{SlotReconcileRuntime, SlotReconciler};
+use vm2_afo::slot_retire::{SlotRetireRuntime, SlotRetirer};
+use vm2_jobs::{JobOutcome, JobRunner, JobSpec, job};
 use vm2_slot::exit::{bound_vm_ids_of, parse_retired_for_js};
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::{from_serde, to_serde};
@@ -337,7 +337,7 @@ async fn persist_proxy_release_atomic_with<S: vm2_slot::exit_control::SlotRecord
                     JsValue::Object(o) => o,
                     _ => JsObject::new(),
                 };
-                if let Err(code) = mini_pool.mark_retired(pid, &entry_js, &now_iso) {
+                if let Err(code) = vm2_afo::mark_retired(&mut mini_pool, pid, &entry_js, &now_iso) {
                     return Err(format!("proxy_mark_retired_failed: {code}"));
                 }
                 if let Some(updated_js) = mini_pool.row(pid) {
@@ -375,8 +375,7 @@ async fn persist_proxy_release_atomic_with<S: vm2_slot::exit_control::SlotRecord
                 }
             }
         }
-        let next_cfg = ctl.pool.pool.config.clone();
-        ctl.pool.pool = vm2_slot::exit::ProxyPool::new(next_rows, next_cfg);
+        ctl.pool.pool.rows = next_rows;
         ctl.pool.pool.unbind_vm(vm_id);
 
         // Compute final occupancy as the union of committed PG bindings AND current in-memory
@@ -486,7 +485,7 @@ impl SlotRetireRuntime for GatewaySlotRetireRuntime {
             .ok_or_else(|| "vm_not_found".to_owned())?;
         let vm_val = to_serde(&JsValue::Object(vm_js.clone()));
         // P1-D: Fail hard if a credential file exists on disk but is unreadable/corrupt.
-        let _ = vm2_panel::slot_archive::slot_disk_credential_presence(
+        let _ = vm2_afo::slot_archive::slot_disk_credential_presence(
             std::path::Path::new(&self.slots.lifecycle.deps.project_root),
             &vm_val,
         )?;
@@ -1605,7 +1604,7 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                                 if let Some(obj) = updated.as_object_mut() {
                                     obj.insert("pending_network".into(), net.to_json());
                                 }
-                                vm2_panel::slot_archive::update_slot_archive_record(
+                                vm2_afo::slot_archive::update_slot_archive_record(
                                     &arch_dir_for_cb,
                                     None,
                                     Some(&updated),
@@ -1616,7 +1615,7 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                         if res.get("ok").and_then(Value::as_bool) == Some(true) {
                             // P1-3 (P1-C): Strictly require `Ok(true)` from marker clear (never
                             // treat `Ok(false)` as cleared!).
-                            let cleared = vm2_panel::slot_archive::mark_deferred_remote_cleared(
+                            let cleared = vm2_afo::slot_archive::mark_deferred_remote_cleared(
                                 std::path::Path::new(&archive_dir),
                                 now_ms(),
                             )
@@ -1708,7 +1707,7 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                 if vm_id.starts_with("gemini-") || vm_id.starts_with("gemini:") {
                     return Err("d1_refused_gemini".to_owned());
                 }
-                if !vm2_panel::slot_reconciler::D1_FIX_TABLES.contains(&table) {
+                if !vm2_afo::slot_reconciler::D1_FIX_TABLES.contains(&table) {
                     return Err(format!("d1_table_not_fixable: {table}"));
                 }
                 match self.slots.vm_store.read(vm_id) {
@@ -1855,7 +1854,7 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
             }
             "H1" => {
                 let root = slot_archive_root(&self.data_dir);
-                let rep = vm2_panel::slot_archive::prune_slot_archives_checked(
+                let rep = vm2_afo::slot_archive::prune_slot_archives_checked(
                     &root,
                     now_ms(),
                     DEFAULT_ARCHIVE_MAX_AGE_DAYS,
@@ -2022,7 +2021,7 @@ pub fn register_jobs(runner: &Arc<JobRunner>, bundle: Arc<SlotLifecycleBundle>) 
             async move {
                 let _ = r.sweep_in_flight().await;
                 let root = slot_archive_root(&dir);
-                let rep = vm2_panel::slot_archive::prune_slot_archives_checked(
+                let rep = vm2_afo::slot_archive::prune_slot_archives_checked(
                     &root,
                     now_ms(),
                     DEFAULT_ARCHIVE_MAX_AGE_DAYS,
@@ -2260,6 +2259,7 @@ fn inventory_read_slot_files(root: &std::path::Path) -> Value {
     for sk in &skipped {
         use vm2_slot::vm_file::SkippedRecord;
         match sk {
+            SkippedRecord::DirectoryRead => continue,
             SkippedRecord::Unreadable(f) | SkippedRecord::NoId(f) => record_names.remove(f),
             SkippedRecord::IdMismatch { file, .. } => record_names.remove(file),
         };
@@ -2272,6 +2272,7 @@ fn inventory_read_slot_files(root: &std::path::Path) -> Value {
     for sk in skipped {
         use vm2_slot::vm_file::SkippedRecord;
         errors.push(json!(match sk {
+            SkippedRecord::DirectoryRead => "incomplete VM directory scan".to_owned(),
             SkippedRecord::Unreadable(f) => format!("{f}: unreadable or not a JSON object"),
             SkippedRecord::NoId(f) => format!("{f}: no id"),
             SkippedRecord::IdMismatch { file, id } => {
@@ -2817,7 +2818,7 @@ impl GatewaySlotReconcileRuntime {
             .collect();
         let codex_require_vm = self.inventory.codex_require_vm;
         let mut report = tokio::task::spawn_blocking(move || {
-            vm2_panel::slot_inventory::build_inventory(&snap, now, codex_require_vm)
+            vm2_afo::slot_inventory::build_inventory(&snap, now, codex_require_vm)
         })
         .await
         .map_err(|e| format!("inventory_build_failed: {e}"))?;
@@ -2839,7 +2840,7 @@ impl GatewaySlotReconcileRuntime {
         let archives = tokio::time::timeout(
             left,
             tokio::task::spawn_blocking(move || {
-                vm2_panel::slot_archive::list_slot_archive_records(&archive_root, false, 0)
+                vm2_afo::slot_archive::list_slot_archive_records(&archive_root, false, 0)
             }),
         )
         .await
@@ -2859,7 +2860,7 @@ impl GatewaySlotReconcileRuntime {
         &self,
         report: &mut Value,
         live: &HashSet<String>,
-        archives: &[vm2_panel::slot_archive::ArchiveEntry],
+        archives: &[vm2_afo::slot_archive::ArchiveEntry],
         now: i64,
     ) {
         let mut extra = Vec::new();
@@ -2868,7 +2869,7 @@ impl GatewaySlotReconcileRuntime {
                 extra.push(json!({ "check": "C2", "id": id }));
             }
         }
-        for dr in vm2_panel::slot_archive::deferred_remote_records_of(archives.iter().rev()) {
+        for dr in vm2_afo::slot_archive::deferred_remote_records_of(archives.iter().rev()) {
             // A reused slot id is live again: its archive is not a leftover.
             if dr["id"]
                 .as_str()
@@ -2884,7 +2885,7 @@ impl GatewaySlotReconcileRuntime {
                 "since": dr.get("since").cloned().unwrap_or(Value::Null),
             }));
         }
-        let usage = vm2_panel::slot_archive::slot_archive_usage_of(archives);
+        let usage = vm2_afo::slot_archive::slot_archive_usage_of(archives);
         let total_bytes = usage.get("bytes").and_then(Value::as_u64).unwrap_or(0);
         let cutoff = now - (DEFAULT_ARCHIVE_MAX_AGE_DAYS as i64) * 86_400_000;
         let expired = archives.iter().filter(|e| e.at_ms < cutoff).count();
@@ -3053,7 +3054,7 @@ mod tests {
             "activeVm": { "file": null, "settings": inventory_parse_json(st.get("active_vm"), Value::Null) },
             "gemini": { "prefs": {} },
         });
-        let report = vm2_panel::slot_inventory::build_inventory(&snap, now, false);
+        let report = vm2_afo::slot_inventory::build_inventory(&snap, now, false);
         for c in ["A1", "A3", "D1", "D2", "E1", "D3"] {
             assert_eq!(
                 report["coverage"][c],
@@ -3119,7 +3120,7 @@ mod tests {
         let db_row_ids = HashSet::new();
         for it in &scoped {
             assert!(
-                vm2_panel::slot_reconciler::fixable_item(it, &db_row_ids),
+                vm2_afo::slot_reconciler::fixable_item(it, &db_row_ids),
                 "{it}"
             );
         }
@@ -3595,12 +3596,17 @@ mod tests {
                 };
                 let settings_store: Arc<dyn vm2_panel::store::SettingsStore> =
                     Arc::new(SettingsRepoStore(SettingsRepo::new(st.clone())));
+                let context=Arc::new(vm2_afo::state::Context::new(settings_store.clone(),None));
+                let mode=vm2_hostports::stores::AfoBackendModeStore::new(None,Arc::new(|k|(k=="VM2API_BACKEND_MODE").then(||"afo".to_string())),Arc::new(now_ms));
+                let tags=vm2_hostports::stores::SupplierTagStore::new(None,None,Arc::new(now_ms));
+                let plugin=vm2_afo::Plugin::new(st.clone(),Arc::new(mode),Arc::new(tags),std::sync::Weak::new(),context.clone(),|_,_|{});
                 let ps = vm2_panel::state::PanelStateBuilder::new(
                     panel_cfg,
                     settings_store,
                     Arc::new(vm2_panel::store::MemoryUsers::default()),
                     Arc::new(vm2_panel::store::MemorySessions::default()),
                 )
+                .extension(plugin)
                 .data(vm2_panel::services::PanelData::new(
                     st.clone(),
                     Arc::new(vm2_panel::services::NoSlots),
@@ -3619,7 +3625,7 @@ mod tests {
                 }))
                 .build();
                 let router = vm2_panel::app::panel_app(ps.clone());
-                (ps, router)
+                (vm2_afo::state::PanelState{core:ps,plugin:context}, router)
             };
             let (panel_state, app1) = make_panel(&store);
             let (_panel_state_2, app2) = make_panel(&store2);
@@ -3671,8 +3677,7 @@ mod tests {
                 Some("afo-buyer:buyer-777"),
                 "P1-F: cross-process buyer owner_id must NOT be overwritten with old-owner by rename"
             );
-            let final_meta = panel_state
-                .afo_key_meta
+            let final_meta = vm2_afo::afo_key_meta::AfoKeyMetaStore::new(panel_state.plugin.settings.clone(),None)
                 .get(kid)
                 .await
                 .expect("read afo_key_meta")
@@ -4458,16 +4463,16 @@ mod tests {
             });
             let empty_db_rows = std::collections::HashSet::new();
             assert!(
-                vm2_panel::slot_reconciler::fixable_item(&d3_file_item, &empty_db_rows),
+                vm2_afo::slot_reconciler::fixable_item(&d3_file_item, &empty_db_rows),
                 "P1-4: fixable_item must accept emitted kind=active_vm_file"
             );
             assert!(
-                vm2_panel::slot_reconciler::fixable_item(&d3_setting_a, &empty_db_rows),
+                vm2_afo::slot_reconciler::fixable_item(&d3_setting_a, &empty_db_rows),
                 "P1-4: fixable_item must accept emitted kind=active_vm_setting"
             );
             assert_ne!(
-                vm2_panel::slot_reconciler::SlotReconciler::item_key(&d3_setting_a),
-                vm2_panel::slot_reconciler::SlotReconciler::item_key(&d3_setting_b),
+                vm2_afo::slot_reconciler::SlotReconciler::item_key(&d3_setting_a),
+                vm2_afo::slot_reconciler::SlotReconciler::item_key(&d3_setting_b),
                 "P1-4: item_key must distinguish D3 items by setting_key"
             );
 
@@ -4760,14 +4765,15 @@ mod tests {
                     sink.lock().extend(prefixes.iter().cloned());
                 });
             }
-            let failing_hook: vm2_panel::afo_key_meta::AfoMetaChangeHook =
+            let failing_hook: vm2_afo::afo_key_meta::AfoMetaChangeHook =
                 Arc::new(|| Box::pin(async { Err("forced_refresh_failure".to_owned()) }));
-            let failing_meta_store = vm2_panel::afo_key_meta::AfoKeyMetaStore::new(
+            let failing_meta_store = vm2_afo::afo_key_meta::AfoKeyMetaStore::new(
                 Arc::new(vm2_panel::store::MemorySettings::default()),
                 Some(failing_hook),
             );
+            assert!(store.api_keys().remove(kid).await.expect("delete key"));
             let del_err = failing_meta_store
-                .delete_key_and_archive_pg(&store, kid)
+                .finish_pg_mutation(&store, true)
                 .await
                 .expect_err("forced refresh failure must surface as Err");
             assert!(del_err.to_string().contains("forced_refresh_failure"));
@@ -4785,7 +4791,7 @@ mod tests {
             let base_ts = now_ms() + 100_000;
             let t_high = base_ts + 50_000;
             let t_low = base_ts + 10_000;
-            let c_high = vm2_panel::pool_share::persist_monotonic_not_before(&panel_state, t_high)
+            let c_high = vm2_afo::pool_share::persist_monotonic_not_before(&panel_state, t_high)
                 .await
                 .expect("persist t_high");
             assert!(c_high >= t_high);
@@ -4797,7 +4803,7 @@ mod tests {
                     "P1-12: revoke-all raw SQL must invalidate settings cache; saw: {got:?}"
                 );
             }
-            let c_low = vm2_panel::pool_share::persist_monotonic_not_before(&panel_state, t_low)
+            let c_low = vm2_afo::pool_share::persist_monotonic_not_before(&panel_state, t_low)
                 .await
                 .expect("persist out-of-order t_low");
             assert_eq!(
@@ -4947,7 +4953,7 @@ mod tests {
             "vms": [], "db": { "settings": settings },
             "activeVm": av, "testSchedules": [], "gemini": { "prefs": {} },
         });
-        let report = vm2_panel::slot_inventory::build_inventory(&snap, 0, false);
+        let report = vm2_afo::slot_inventory::build_inventory(&snap, 0, false);
         let kinds: Vec<&str> = report["items"]
             .as_array()
             .unwrap()
@@ -5050,7 +5056,7 @@ mod tests {
         }
         // A timed-out host is incomplete coverage for its checks, never an orphan source.
         let snap = json!({ "vms": [], "hosts": hosts });
-        let report = vm2_panel::slot_inventory::build_inventory(&snap, 0, false);
+        let report = vm2_afo::slot_inventory::build_inventory(&snap, 0, false);
         let b1: Vec<&Value> = report["items"]
             .as_array()
             .unwrap()
@@ -5074,7 +5080,7 @@ mod tests {
         let out = residue_phase(&files, &proxies, hung, INVENTORY_RESIDUE_SCAN).await;
         assert_eq!(out, json!({ "items": [], "unavailable": ["timed_out"] }));
         assert!(started.elapsed() <= INVENTORY_RESIDUE_SCAN + Duration::from_millis(1));
-        let report = vm2_panel::slot_inventory::build_inventory(
+        let report = vm2_afo::slot_inventory::build_inventory(
             &json!({ "vms": [], "egressResidue": out }),
             0,
             false,

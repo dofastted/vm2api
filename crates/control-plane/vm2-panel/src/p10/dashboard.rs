@@ -112,6 +112,14 @@ pub trait DashboardFacts: Send + Sync {
     ) -> Vec<Value> {
         listed
     }
+    async fn vm_snapshot(
+        &self,
+        listed: Vec<Value>,
+        active: Option<&str>,
+        bypass: bool,
+    ) -> (Vec<Value>, bool) {
+        (self.vm_views(listed, active, bypass).await, true)
+    }
     /// `hostStats()`.
     fn host_stats(&self) -> Value {
         json!({})
@@ -903,7 +911,7 @@ pub async fn build_dashboard(state: &PanelState, d: &P10Deps, bypass: bool, now:
         .map(|r| (*r.current()).clone())
         .unwrap_or_else(|| json!({}));
     let active = d.slots.active_vm_id();
-    let listed = d.slots.list().await;
+    let (listed, list_complete) = d.slots.list_snapshot().await;
     let ops_since = vm2_store::jscompat_local::iso_from_ms(now - 3_600_000);
     let sticky = match &d.routing {
         Some(rt) => rt.hooks.sticky_stats(&routing).await,
@@ -915,9 +923,9 @@ pub async fn build_dashboard(state: &PanelState, d: &P10Deps, bypass: bool, now:
     let snap = d.accounts.snapshot().await;
     let live = d.pool_live.live_snapshot();
     let pool = d.scheduler.pool_snapshot().await;
-    let mut vms = d
+    let (mut vms, views_complete) = d
         .facts
-        .vm_views(listed.clone(), active.as_deref(), bypass)
+        .vm_snapshot(listed.clone(), active.as_deref(), bypass)
         .await;
     let snap_accounts = snap
         .get("accounts")
@@ -1013,6 +1021,9 @@ pub async fn build_dashboard(state: &PanelState, d: &P10Deps, bypass: bool, now:
     out.insert("summary".into(), Value::Object(summary));
     out.insert("proxy_pool".into(), proxy_pool);
     out.insert("vms".into(), Value::Array(vms));
+    if !list_complete || !views_complete {
+        out.insert("stale".into(), Value::Bool(true));
+    }
     if let Some(m) = live
         .as_ref()
         .and_then(|l| l.get("main_pools"))

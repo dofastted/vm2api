@@ -4,12 +4,20 @@ import type { PanelCapabilities } from '@/extensions/types'
 import type { Vm } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
+import { isGeminiQuotaUnprobeable } from '@/lib/gemini-account-status'
 import { isPlanHidden, slotGeminiPlanLabel } from '@/lib/gemini-plan'
+import { resolveSubscriptionExpiry } from '@/lib/subscription-expiry'
 import { tierVisual } from '@/lib/tier-visual'
-import { claudeTier, slotNodeLabel } from '@/lib/vm-status'
+import {
+  claudeTier,
+  localProxyOptsFromProxy,
+  proxyHostLabel,
+  slotNodeLabel,
+} from '@/lib/vm-status'
 import { PanelCapabilitiesContext } from '@/features/auth/capabilities'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import { geminiSlot } from './gemini-slot'
+import { NodeChip } from './node-chip'
 import { VmBriefList } from './vm-brief-list'
 import { groupSlots } from './vm-brief-model'
 import { VmDrawerBody, VmDrawerHead } from './vm-drawer'
@@ -176,5 +184,55 @@ describe('P2-3 plan_hidden cannot be bypassed by raw plan fields', () => {
   ] as const)('%s never shows the raw plan when hidden', (_name, layout) => {
     expect(render(HIDDEN, layout(geminiVm(true)))).not.toContain('Ultra')
     expect(render(ADMIN, layout(geminiVm(false)))).toContain('Ultra')
+  })
+})
+
+describe('#4888 review leftovers', () => {
+  it('NodeChip hides the node id without revealNode', () => {
+    const hidden = render(HIDDEN, <NodeChip nodeId={NODE_ID} />)
+    expect(hidden).not.toContain(NODE_ID)
+    expect(render(ADMIN, <NodeChip nodeId={NODE_ID} />)).toContain(NODE_ID)
+  })
+
+  it('a local proxy carrying node_name stays generic when the caller hides nodes', () => {
+    const proxy = {
+      id: 'px-local',
+      kind: 'local',
+      host: 'local',
+      node_name: NODE_NAME,
+      node_id: NODE_ID,
+    }
+    const hidden = proxyHostLabel(
+      proxy,
+      localProxyOptsFromProxy(proxy, { revealNode: false })
+    )
+    expect(hidden).toBe('local代理')
+    expect(proxyHostLabel(proxy, localProxyOptsFromProxy(proxy))).toContain(
+      NODE_NAME
+    )
+  })
+
+  it('plan_hidden Gemini env does not infer Business from the leftover plan', () => {
+    const env = {
+      auth_method: 'oauth' as const,
+      account: { plan: 'Workspace Business', plan_id: 'ws-gemini-teams-tier' },
+    }
+    expect(isGeminiQuotaUnprobeable(env)).toBe(true)
+    expect(isGeminiQuotaUnprobeable({ ...env, plan_hidden: true })).toBe(false)
+  })
+
+  it('plan_hidden Codex slot keeps the paid tier out of the expiry title', () => {
+    const now = new Date(2026, 11, 1).getTime()
+    const vm: Vm = {
+      id: 'gpt-01',
+      platform: 'openai',
+      has_token: true,
+      plan_type: 'promax',
+      chatgpt_subscription_active_until: new Date(2026, 10, 26).toISOString(),
+    }
+    expect(resolveSubscriptionExpiry(vm, now)?.staleOauthCycle).toBe(true)
+    const hidden = resolveSubscriptionExpiry({ ...vm, plan_hidden: true }, now)
+    expect(hidden?.staleOauthCycle).toBeFalsy()
+    expect(hidden?.title).not.toMatch(/Pro|付费套餐/)
   })
 })

@@ -7,7 +7,6 @@ import { ActiveUsageAction } from '@/features/vm/active-usage-action'
 import { CompactResetActions } from '@/features/vm/claude-reset-compact'
 import { OpenaiQuotaActions } from '@/features/vm/openai-quota-actions'
 import { codexWindowMode } from '@/features/vm/vm-rack-model'
-import { useOptionalVmActions } from './vm-actions-context'
 
 // Gemini 的查询按钮只在页面上有 Gemini 槽位时下载；占位与按钮同高，不跳动。
 const GeminiQuotaActions = lazy(() =>
@@ -88,9 +87,7 @@ export function ClaudeQuotaObservations({ vm, now }: { vm: Vm; now: number }) {
 
 /** GPT 槽：刷新额度和积分 / 使用重置券；Claude 完整 OAuth：原生限额查询 / 重置；Gemini：刷新数据 / 拉取模型。 */
 export function VmQuotaActions({ vm, now }: { vm: Vm; now: number }) {
-  const caps = usePanelCapabilities()
-  const actions = useOptionalVmActions()
-  if (caps.readOnly || actions?.readOnly !== false) return null
+  if (usePanelCapabilities().readOnly) return null
   if (vm.gemini) {
     return (
       <Suspense fallback={<div className='h-6' />}>

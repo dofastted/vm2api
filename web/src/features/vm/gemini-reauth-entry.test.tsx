@@ -48,10 +48,8 @@ vi.mock('@/components/ui/button', async (importOriginal) => {
   }
 })
 
-vi.mock('./vm-actions-context', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('./vm-actions-context')>()
-  const actions = () => ({
-    readOnly: false,
+vi.mock('./vm-actions-context', () => ({
+  useVmActions: () => ({
     openDetail: harness.openDetail,
     openReauth: harness.openReauth,
     openTest: vi.fn(),
@@ -72,9 +70,8 @@ vi.mock('./vm-actions-context', async (importOriginal) => {
       test: true,
       usageQuery: true,
     },
-  })
-  return { ...actual, useVmActions: actions, useOptionalVmActions: actions }
-})
+  }),
+}))
 
 function makeGeminiVm(overrides: Partial<NonNullable<Vm['gemini']>> = {}): Vm {
   return {
@@ -135,7 +132,10 @@ function clickRowAction(vm: Vm): string | undefined {
 
 describe('Gemini regular reauth direct entries on VM list views', () => {
   it('routes the row action 重新授权 directly to openReauth for reauth_required OAuth Gemini slots', () => {
-    const vm = makeGeminiVm({ auth_state: 'reauth_required' })
+    const vm = makeGeminiVm({
+      auth_state: 'reauth_required',
+      account_health: { status: 'reauth_required' },
+    })
     expect(clickRowAction(vm)).toBe('重新授权')
     expect(harness.openReauth).toHaveBeenCalledWith(vm, null)
     expect(harness.openDetail).not.toHaveBeenCalled()
@@ -167,7 +167,10 @@ describe('Gemini regular reauth direct entries on VM list views', () => {
   })
 
   it('shows a direct 重新授权 button at the top of the drawer for reauth_required Gemini slots', () => {
-    const vm = makeGeminiVm({ auth_state: 'reauth_required' })
+    const vm = makeGeminiVm({
+      auth_state: 'reauth_required',
+      account_health: { status: 'reauth_required' },
+    })
     const html = renderToStaticMarkup(
       <QueryClientProvider client={new QueryClient()}>
         <VmDrawerHead

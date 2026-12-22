@@ -362,22 +362,6 @@ pub fn sync_claude_kernel_configs(slots: &SlotPlane, host: &HostPlane, routing: 
     let root = slots.project_root.to_string_lossy().into_owned();
     let models = kernel_ctx_models(host);
     let env = &host.env;
-    let ctx = vm2_slot::kernel_config::KernelCtx {
-        project_root: &root,
-        env,
-        routing_file: None,
-        model_policy_models: models.as_ref(),
-        process_arch: if cfg!(target_arch = "aarch64") {
-            "arm64"
-        } else {
-            "x64"
-        },
-        dev_kvm: std::path::Path::new(concat!("/dev", "/kvm")).exists(),
-        vhost_vsock_usable: false,
-        crag_claude_version: vm2_hostports::slothost::DEFAULT_CRAG_CLAUDE_VERSION,
-        host: vm2_slot::kernel_config::HostShape::default(),
-        privilege: vm2_slot::runfiles::Privilege::current(),
-    };
     let routing_js = from_serde(routing);
     let (mut updated, mut skipped) = (0u32, 0u32);
     for (_, rec) in vm2_slot::vm_file::scan_vm_records(&slots.vm_store.vms_dir()).0 {
@@ -395,6 +379,24 @@ pub fn sync_claude_kernel_configs(slots: &SlotPlane, host: &HostPlane, routing: 
             continue;
         }
         let owner = vm2_slot::owner::runtime_file_owner(&vm, env);
+        let ctx = vm2_slot::kernel_config::KernelCtx {
+            project_root: &root,
+            env,
+            routing_file: None,
+            model_policy_models: models.as_ref(),
+            process_arch: if cfg!(target_arch = "aarch64") {
+                "arm64"
+            } else {
+                "x64"
+            },
+            dev_kvm: std::path::Path::new(concat!("/dev", "/kvm")).exists(),
+            // Node slots are reached through their agent, not this host's vsock.
+            vhost_vsock_usable: vm.get("node_id").is_none_or(|v| !v.truthy())
+                && vm2_slot::kernel_config::host_vhost_vsock_usable(),
+            crag_claude_version: vm2_hostports::slothost::DEFAULT_CRAG_CLAUDE_VERSION,
+            host: vm2_slot::kernel_config::HostShape::default(),
+            privilege: vm2_slot::runfiles::Privilege::current(),
+        };
         let tz = vm
             .get("timezone")
             .and_then(JsValue::as_str)

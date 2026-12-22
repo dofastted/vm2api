@@ -522,11 +522,8 @@ export function verifyCragV2Tree(
   }
   const v6 = manifest.kernel_generation === 6 || /^6\./.test(manifest.software_version)
   if (
-    targetArch === 'arm64' &&
-    v6 &&
-    (manifest.target !== 'aarch64-unknown-linux-gnu' ||
-      manifest.elf?.machine !== 183 ||
-      manifest.officialClaude?.elf?.machine !== 183)
+    targetArch === 'arm64' && v6 &&
+    (manifest.target !== 'aarch64-unknown-linux-gnu' || manifest.elf?.machine !== 183 || manifest.officialClaude?.elf?.machine !== 183)
   ) {
     return { ok: false, code: 'crag_v2_arch_mismatch', error: 'CRAG 6 requires Linux ARM64 binaries' }
   }
@@ -2650,9 +2647,7 @@ export function inspectKernelChanges(projectRoot, vms, { routing, nativeCliOptio
         continue
       }
       const customOs = isCustomOsSlot(vm, runtimeOptions)
-      const storeRoot = customOs
-        ? resolveHostSharedStoreDir(projectRoot, { ...runtimeOptions, storeArch: slotArch })
-        : ''
+      const storeRoot = customOs ? resolveHostSharedStoreDir(projectRoot, { ...runtimeOptions, storeArch: slotArch }) : ''
       const verifyOpts = {
         arch: slotArch,
         ...(customOs ? { allowUnbundledStore: true, sharedClaudeStoreRoot: storeRoot } : {}),

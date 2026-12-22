@@ -90,7 +90,10 @@ pub fn needs_gemini_members_sync(
                     .join(",")
             })
         };
-        if binding.get("api_key") != current.get("api_key") || join(binding) != join(&current) {
+        if binding.get("api_key") != current.get("api_key")
+            || binding.get("credential_generation") != current.get("credential_generation")
+            || join(binding) != join(&current)
+        {
             return true;
         }
     }

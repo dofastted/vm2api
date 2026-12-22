@@ -15,6 +15,7 @@ pub mod crag;
 pub mod gemini;
 pub mod keys;
 pub mod logs;
+pub mod machines;
 pub mod misc;
 pub mod notify;
 pub mod plugins;
@@ -39,6 +40,7 @@ pub const GROUPS: &[(&str, &[RouteSpec])] = &[
     ("crag", crag::ROUTES),
     ("gemini", gemini::ROUTES),
     ("cluster", cluster::ROUTES),
+    ("machines", machines::ROUTES),
     ("misc", misc::ROUTES),
     ("risk", risk::ROUTES),
     ("proxies", proxies::ROUTES),
@@ -117,5 +119,15 @@ pub fn router_with(
         "handlers without a route table entry: {:?}",
         handlers.keys().collect::<Vec<_>>()
     );
+    if let Some(ext) = &state.extension {
+        let mut additional = BTreeMap::<&str, MethodRouter<PanelState>>::new();
+        for (_, path, mr) in ext.routes() {
+            let previous = additional.remove(path).unwrap_or_default();
+            additional.insert(path, previous.merge(mr));
+        }
+        for (path, handler) in additional {
+            router = router.route(&spec::get(path).axum_path(), handler.fallback(fallback));
+        }
+    }
     router.fallback(fallback).with_state(state)
 }

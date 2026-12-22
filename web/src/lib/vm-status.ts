@@ -372,7 +372,7 @@ export function vmSessionOccupancy(vm: Vm): VmSessionOccupancy | null {
               Number(seat.inflight) > 0 ||
               Number(seat.subagents_running) > 0 ||
               Number(seat.subagents_queued) > 0 ||
-              (seat.state === 'held' && Number(vm.held_sessions) > 0),
+              (seat.state === 'held' && Number(vm.held_sessions) > 0)
           )
     return {
       kind: 'codex',
@@ -504,7 +504,8 @@ export function vmCooldownTitle(vm: Vm): string {
 }
 
 function enforcedVerdictView(vm: Vm | undefined): VerdictPrimaryView | null {
-  if (vm?.health_mode !== 'enforce' || !vm.health_verdict) return null
+  if (vm?.gemini || vm?.health_mode !== 'enforce' || !vm.health_verdict)
+    return null
   return verdictPrimaryView(vm.health_verdict)
 }
 
@@ -1318,17 +1319,7 @@ export function mainPoolCounts(
  * 这台槽的凭证是不是已经废了（吊销 / 过期 / 后端判定不可调度）。
  */
 export function vmCredDead(vm: Vm): boolean {
-  if (vm.gemini) {
-    if (vm.gemini.auth_state === 'reauth_required') return true
-    if (
-      vm.unavailable_reasons?.some(
-        (r) => r === 'permanent_ban' || r === 'auth_dead'
-      )
-    ) {
-      return true
-    }
-    return false
-  }
+  if (vm.gemini) return vm.gemini.account_health?.status === 'reauth_required'
   if (parkedGrantDeath(vm) || vmRevoked(vm)) return true
   if (unschedulableTone(vm) != null) return true
   if (
@@ -1350,9 +1341,7 @@ export function vmCredDead(vm: Vm): boolean {
 export function vmManuallyOff(vm: Vm): boolean {
   if (availabilityStateOf(vm) !== 'unavailable' || vmCredDead(vm)) return false
   if (vm.gemini) {
-    return (
-      vm.gemini.auth_state === 'disabled' || vm.gemini.schedulable === false
-    )
+    return vm.gemini.operator_disabled === true
   }
   return (
     vm.schedule_state === 'off' ||
@@ -1485,7 +1474,12 @@ export function localProxyOptsFromProxy(
   proxy?: ProxyRef | null,
   fallback?: LocalProxyLabelOpts
 ): LocalProxyLabelOpts {
-  if (proxy && Object.prototype.hasOwnProperty.call(proxy, 'node_name')) {
+  // 调用方明确不允许看节点时，不因代理上残留的 node_name 改成显示节点。
+  if (
+    fallback?.revealNode !== false &&
+    proxy &&
+    Object.prototype.hasOwnProperty.call(proxy, 'node_name')
+  ) {
     return {
       nodeName: proxy.node_name ?? null,
       nodeId: proxy.node_id ?? null,

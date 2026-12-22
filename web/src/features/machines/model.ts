@@ -1,0 +1,231 @@
+import type { ClusterApiNode, ClusterLocalStatus } from '@/types/panel-cluster'
+import type { HostStats } from '@/types/panel-overview'
+import type { StatusTone } from '@/types/status'
+import { GiB, LINK_STATE_TEXT, shortNodeLabel } from '@/features/cluster/model'
+import {
+  LOCAL_HOST,
+  type Machine,
+  type MachineJob,
+  type MachineUsage,
+} from './queries'
+
+const MiB = 1024 ** 2
+
+/** 一项资源：总量和已用；`used` 读不到为 null。 */
+export type Amount = { total: number; used: number | null }
+
+export type Host = {
+  id: string
+  name: string
+  address: string
+  /** 核数。 */
+  cpu: Amount | null
+  memory: Amount | null
+  disk: Amount | null
+  /** 不能用的原因；null = 可以用。 */
+  blocked: string | null
+}
+
+function amount(
+  total: number | null | undefined,
+  used: number | null | undefined
+): Amount | null {
+  return total ? { total, used: used ?? null } : null
+}
+
+function resources(
+  h: Pick<HostStats, 'cpu_count' | 'cpu_pct' | 'mem_total' | 'mem_used'> | null,
+  disk:
+    { disk_total?: number | null; disk_used?: number | null } | null | undefined
+): Pick<Host, 'cpu' | 'memory' | 'disk'> {
+  return {
+    cpu: amount(
+      h?.cpu_count,
+      h?.cpu_pct == null ? null : ((h.cpu_count ?? 0) * h.cpu_pct) / 100
+    ),
+    memory: amount(h?.mem_total, h?.mem_used),
+    disk: amount(disk?.disk_total, disk?.disk_used),
+  }
+}
+
+export function localHost(
+  stats: HostStats | undefined,
+  status: ClusterLocalStatus | undefined,
+  address: string
+): Host {
+  return {
+    id: LOCAL_HOST,
+    name: '本机',
+    address,
+    ...resources(stats ?? null, status?.disk),
+    blocked:
+      status?.docker.ok === false
+        ? `Docker 没装或连不上${status.docker.error ? `：${status.docker.error}` : ''}`
+        : null,
+  }
+}
+
+export function nodeHost(node: ClusterApiNode): Host {
+  const ready = node.link.state === 'ready'
+  let blocked: string | null = null
+  if (node.platform === 'darwin') {
+    blocked = 'macOS 原生节点不支持 Docker，不能在这里建机器'
+  } else if (!ready) {
+    blocked = `节点断开（${LINK_STATE_TEXT[node.link.state]}）${
+      node.link.error ? `：${node.link.error.message}` : ''
+    }`
+  } else if (node.health?.docker.ok === false) {
+    blocked = `Docker 没装或连不上${node.health.docker.error ? `：${node.health.docker.error}` : ''}`
+  }
+  const h = ready ? (node.health?.host ?? null) : null
+  return {
+    id: node.id,
+    name: shortNodeLabel(node.label || node.host),
+    address: node.host,
+    ...resources(h, h),
+    blocked,
+  }
+}
+
+type Round = (n: number) => number
+
+const trim = (n: number, round: Round) => String(round(n * 10) / 10)
+
+/** 剩余量传 `Math.floor`，不让人以为还放得下。 */
+export function cores(n: number, round: Round = Math.round): string {
+  return n > 0 && round(n * 10) === 0 ? '不到 0.1 核' : `${trim(n, round)} 核`
+}
+
+/** 字节 → `1.5 GB` / `512 MB`。 */
+export function bytes(n: number, round: Round = Math.round): string {
+  if (n >= 100 * GiB) return `${round(n / GiB)} GB`
+  if (n >= GiB) return `${trim(n / GiB, round)} GB`
+  return n > 0 && round(n / MiB) === 0 ? '不到 1 MB' : `${round(n / MiB)} MB`
+}
+
+/** 剩余一律向下取整，不让人以为还放得下。 */
+export function left(a: Amount, unit: number): number | null {
+  if (a.used == null) return null
+  return Math.floor((Math.max(0, a.total - a.used) / unit) * 10) / 10
+}
+
+/** 剩余占比低于 15% 提醒，低于 5% 告急。 */
+export function lowLevel(a: Amount): 'low' | 'critical' | null {
+  if (a.used == null) return null
+  const share = (a.total - a.used) / a.total
+  return share < 0.05 ? 'critical' : share < 0.15 ? 'low' : null
+}
+
+const tone = (cls: string, text: string): StatusTone => ({
+  key: cls,
+  cls,
+  text,
+  label: text,
+})
+
+export function machineTone(m: Machine): StatusTone {
+  switch (m.state) {
+    case 'running':
+      return tone('ok', '运行中')
+    case 'exited':
+      // 0 正常结束；137 / 143 是关机信号。其余是程序自己挂了。
+      return [0, 137, 143, null].includes(m.exit_code)
+        ? tone('off', '已关机')
+        : tone('bad', `异常退出（${m.exit_code}）`)
+    case 'restarting':
+      return tone('bad', '反复重启')
+    case 'created':
+      return tone('caution', '没建完')
+    case 'paused':
+      return tone('caution', '已暂停')
+    default:
+      return tone('bad', `异常（${m.state}）`)
+  }
+}
+
+/** 已开机多久。 */
+export function uptime(startedAt: string | null, now = Date.now()): string {
+  const min = Math.floor((now - Date.parse(startedAt ?? '')) / 60_000)
+  if (!Number.isFinite(min)) return '—'
+  if (min < 1) return '刚开机'
+  if (min < 60) return `${min} 分钟`
+  const h = Math.floor(min / 60)
+  if (h < 24) return `${h} 小时 ${min % 60} 分`
+  return `${Math.floor(h / 24)} 天 ${h % 24} 小时`
+}
+
+/** 这台机器正在跑的或失败的任务。 */
+export function jobOf(jobs: MachineJob[], m: Machine): MachineJob | undefined {
+  return jobs.find((j) => j.machine === m.id)
+}
+
+/** 一台的用量：`undefined` 还没读到，`null` 读不到。 */
+export function usageOf(
+  data: Record<string, MachineUsage | null> | undefined,
+  failed: boolean,
+  id: string
+): MachineUsage | null | undefined {
+  return failed ? null : data?.[id]
+}
+
+/** 按行拆开，去掉空行。 */
+export const lines = (text: string) =>
+  text
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+
+/** 启动命令拆成参数，引号里的空格保留（和 `docker run 镜像 …` 后面的写法一样）。 */
+export function splitCommand(text: string): string[] {
+  return [...text.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map(
+    (m) => m[1] ?? m[2] ?? m[3]
+  )
+}
+
+export type Size = { cpus: number; memory_mb: number }
+
+/** 常用规格。 */
+export const SIZES: Size[] = [
+  { cpus: 1, memory_mb: 1024 },
+  { cpus: 2, memory_mb: 2048 },
+  { cpus: 4, memory_mb: 8192 },
+]
+
+export type SizeDraft = { preset: string; cpus: string; memoryGb: string }
+
+export const sizeKey = (s: Size) => `${s.cpus}-${s.memory_mb}`
+
+export const DEFAULT_SIZE: SizeDraft = {
+  preset: sizeKey(SIZES[0]),
+  cpus: '',
+  memoryGb: '',
+}
+
+export function draftOf(size: Size): SizeDraft {
+  const known = SIZES.some((s) => sizeKey(s) === sizeKey(size))
+  return {
+    preset: known ? sizeKey(size) : 'custom',
+    cpus: String(size.cpus),
+    memoryGb: String(size.memory_mb / 1024),
+  }
+}
+
+/** 选中的大小；自定义没填对时为 null。 */
+export function sizeOf(draft: SizeDraft): Size | null {
+  const preset = SIZES.find((s) => sizeKey(s) === draft.preset)
+  if (preset) return preset
+  const cpus = Number(draft.cpus)
+  const memory_mb = Math.round(Number(draft.memoryGb) * 1024)
+  return cpus > 0 && memory_mb > 0 ? { cpus, memory_mb } : null
+}
+
+/** 超过宿主机总量的原因；放得下为 null。总量读不到时交给后端判断。 */
+export function tooBig(size: Size, host: Host): string | null {
+  if (host.cpu && size.cpus > host.cpu.total) {
+    return `这台宿主机只有 ${cores(host.cpu.total)}`
+  }
+  if (host.memory && size.memory_mb * MiB > host.memory.total) {
+    return `这台宿主机只有 ${bytes(host.memory.total)} 内存`
+  }
+  return null
+}

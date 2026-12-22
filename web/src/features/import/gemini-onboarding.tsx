@@ -27,8 +27,6 @@ export type GeminiOnboardingStepName =
   'token_exchange' | 'init' | 'probe_models' | 'smoke_chat'
 export type GeminiOnboardingStatus =
   'pending' | 'running' | 'completed' | 'failed'
-export type GeminiOnboardingGate =
-  'onboarding_in_progress' | 'onboarding_failed'
 
 export type GeminiOnboardingStep = {
   status: GeminiOnboardingStatus
@@ -120,7 +118,7 @@ export function onboardingErrorText(step: GeminiOnboardingStep): string {
 
 /** The onboarding state of an environment as the list shows it (`null` = not gated). */
 export function onboardingNotice(
-  environment: Pick<GeminiEnvironment, 'onboarding' | 'onboarding_gate'>
+  environment: Pick<GeminiEnvironment, 'onboarding'>
 ): { tone: 'progress' | 'failed'; text: string } | null {
   const ob = environment.onboarding
   if (!ob || ob.status === 'completed') return null
@@ -593,10 +591,7 @@ export function GeminiOnboardingPanel({
 export function GeminiOnboardingNotice({
   environment,
 }: {
-  environment: Pick<
-    GeminiEnvironment,
-    'id' | 'onboarding' | 'onboarding_gate'
-  > & {
+  environment: Pick<GeminiEnvironment, 'id' | 'onboarding'> & {
     validation_url?: string | null
     appeal_url?: string | null
     account?: {

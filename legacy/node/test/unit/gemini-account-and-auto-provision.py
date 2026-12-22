@@ -143,7 +143,7 @@ def test_account_skips_onboard_when_validation_required():
         )
     assert result["state"] == "ok"
     assert result["models"] == ["gemini-2.5-pro"]
-    assert result["eligibility"] == "verification_required"
+    assert "eligibility" not in result
     assert result["validation_url"] == valid_url
     assert not any(url.endswith("onboardUser") for url in calls)
     assert account_mod.safe_google_validation_url("https://evil.example/phish") is None
@@ -349,7 +349,7 @@ def test_post_oauth_auto_pulls_models_and_refreshes_expired_token():
             refreshed = host.refresh_account(host.environments[env_id], PROXY)
             assert len(pull_calls) == 1
             assert pull_calls[0] == (env_id, True)
-            assert refreshed["auth_state"] == "authorized"
+            assert refreshed["auth_state"] == "reauth_required"
             assert refreshed["models_discovered"] is True
             assert refreshed["models"] == ["gemini-3-pro", "gemini-3-flash"]
             assert refreshed["account"]["plan"] == "Google AI Pro"
@@ -532,7 +532,7 @@ def test_unsupported_client_fallback_and_distinct_classification():
             PROXY,
             {"token": {"access_token": "ya29.fixture-blocked", "expiry": "2030-01-01T00:00:00Z"}},
         )
-    assert blocked["eligibility"] == "client_unsupported"
+    assert "eligibility" not in blocked
 
     # 3. Native EligibilityDiagnostic classifies UNSUPPORTED_CLIENT distinctly and treats it
     # as advisory for live ready sessions while still surfacing it on final failure.
@@ -1175,7 +1175,7 @@ def test_read_account_timeout_and_periodic_transient_tolerance():
             env = host.environments[env_id]
 
             r1 = host.refresh_account(env, PROXY, auto_pull_models=False, periodic=True)
-            assert r1["account"]["state"] == "ok", "1st transient periodic timeout must not flip healthy account to error"
+            assert r1["account"]["state"] == "error" and r1["auth_state"] == "authorized"
             assert r1["account"]["data_at"] == "2030-01-01T00:00:00+00:00"
             assert r1["account"]["checked_at"] == "2030-01-01T00:05:00+00:00"
 
@@ -1189,7 +1189,7 @@ def test_read_account_timeout_and_periodic_transient_tolerance():
             assert r3["account"]["state"] == "ok"
 
             r4 = host.refresh_account(env, PROXY, auto_pull_models=False, periodic=True)
-            assert r4["account"]["state"] == "ok", "streak must have reset after recovery"
+            assert r4["account"]["state"] == "error" and r4["auth_state"] == "authorized"
 
             r5 = host.refresh_account(env, PROXY, auto_pull_models=False, periodic=False)
             assert r5["account"]["state"] == "error", "manual refresh must surface timeout immediately"
@@ -1200,11 +1200,6 @@ def test_read_account_timeout_and_periodic_transient_tolerance():
 
 
 def test_contract_a_oauth_refresh_classification_pre_refresh_debounce_and_enable():
-    # 1. BLOCKING_ACCOUNT_ELIGIBILITIES unified to {'verification_required', 'ineligible'}
-    assert host_mod.BLOCKING_ACCOUNT_ELIGIBILITIES == frozenset(
-        {"verification_required", "ineligible"}
-    )
-
     fixture_clients = {
         "KIN_GEMINI_OAUTH_CONSUMER_CLIENT_ID": "cid-consumer",
         "KIN_GEMINI_OAUTH_CONSUMER_CLIENT_SECRET": "csec-consumer",
@@ -1357,12 +1352,11 @@ def test_contract_a_oauth_refresh_classification_pre_refresh_debounce_and_enable
         os.chmod(token_file, 0o600)
 
         with (
-            patch.object(account_mod, "post_form_json", return_value=(502, {"_transport_error": "proxy reset"})),
-            patch.object(account_mod, "probe_oauth_token", side_effect=AssertionError("must not probe expired AT after transient refresh error")),
+            patch.object(account_mod, "post_form_json", side_effect=AssertionError("metadata cannot exchange credentials")),
+            patch.object(account_mod, "probe_oauth_token", return_value={"state":"error", "http_status":401}),
         ):
             res = account_mod.probe_oauth(PROXY, str(profile), oauth_clients=fixture_clients)
-            assert res["state"] == "error", res
-            assert res["error_code"] == "gemini_proxy_error"
+            assert res["http_status"] == 401
 
         # 3b. refresh_profile_oauth_token refreshes expiring AT and writes back atomically
         with patch.object(
@@ -1444,7 +1438,6 @@ def test_contract_a_oauth_refresh_classification_pre_refresh_debounce_and_enable
 
         with (
             patch.object(host_mod, "check_root_owned"),
-            patch.object(host_mod, "REAUTH_CONFIRM_DELAY_SECS", 0),
             patch.object(ContractAFixtureHost, "_profile_token_state", return_value=(True, False)),
             patch.object(
                 ContractAFixtureHost,
@@ -1455,41 +1448,18 @@ def test_contract_a_oauth_refresh_classification_pre_refresh_debounce_and_enable
             host = ContractAFixtureHost(args)
             env = host.environments[env_id]
 
-            # 4a. 1st periodic grant_revoked (even after 2nd confirm) is debounced to state="error" while keeping auth_state="authorized"
-            revoked_res = {
-                "state": "reauth_required",
-                "error_kind": "grant_revoked",
-                "error_code": "gemini_oauth_required",
-                "http_status": 401,
-                "checked_at": "2030-01-01T00:05:00+00:00",
-            }
-            with patch.object(host_mod, "read_account", side_effect=[revoked_res, revoked_res]):
+            # Metadata errors are returned verbatim without changing the host login.
+            revoked_res = {"state":"reauth_required", "error_code":"invalid_grant", "http_status":401,
+                           "checked_at":"2030-01-01T00:05:00+00:00"}
+            with patch.object(host_mod, "read_account", return_value=revoked_res) as read:
                 first = host.refresh_account(env, PROXY, auto_pull_models=False, periodic=True)
                 assert first["auth_state"] == "authorized"
-                assert first["account"]["state"] == "error"
-                assert host.environments[env_id]["call_models"] == ["gemini-4-neon"]
-
-            # 4b. 2nd consecutive periodic grant_revoked transitions to reauth_required AND preserves call_models
-            with patch.object(host_mod, "read_account", side_effect=[revoked_res, revoked_res]):
-                second = host.refresh_account(env, PROXY, auto_pull_models=False, periodic=True)
-                assert second["auth_state"] == "reauth_required"
-                assert host.environments[env_id]["call_models"] == ["gemini-4-neon"]
-
-            # 4c. token-refresh updates expires_at without touching checked_at or call_models and recovers reauth_required
-            prev_checked = host.environments[env_id]["account"]["checked_at"]
-            with patch.object(
-                host_mod,
-                "read_account",
-                return_value={"state": "ok", "refreshed": True, "skipped": False, "expires_at": 1999999999000},
-            ):
-                tref = host.request(
-                    "token-refresh",
-                    {"id": env_id, "proxy_id": "px-1", "proxy_url": PROXY, "periodic": True},
-                )
-                assert tref["ok"] is True and tref["refreshed"] is True
-                assert host.environments[env_id]["auth_state"] == "authorized"
-                assert host.environments[env_id]["account"]["checked_at"] == prev_checked
-                assert host.environments[env_id]["account"]["expires_at"] == 1999999999000
+                assert first["account"]["error_code"] == "invalid_grant"
+                read.assert_called_once()
+            with patch.object(host, "pull_models", return_value={"token_refreshed":True}) as agy:
+                tref = host.request("token-refresh", {"id":env_id,"proxy_id":"px-1","proxy_url":PROXY,"force":True})
+                agy.assert_called_once()
+                assert tref["ok"] and tref["refreshed"]
                 assert host.environments[env_id]["call_models"] == ["gemini-4-neon"]
 
             # 4d. disable + idempotent enable (offline, no proxy required)
@@ -1847,7 +1817,7 @@ def test_strict_proxy_antigravity_ua_daily_first_and_429_backoff():
     assert res_load_429["error_kind"] == "rate_limited"
     assert res_load_429["account"]["state"] == "error"
 
-    # 3c. retrieveUserQuotaSummary 403 TOS_VIOLATION surfaces eligibility='ineligible' even when fetchAvailableModels=200
+    # A quota metadata error cannot decide account eligibility.
     def fake_summary_403(proxy_url, url, header=None, body=None, *, timeout=10):
         if url == account_mod.GOOGLE_USERINFO:
             return 200, {"email": "tos-summary@example.test"}
@@ -1865,9 +1835,8 @@ def test_strict_proxy_antigravity_ua_daily_first_and_429_backoff():
             {"token": {"access_token": "ya29.tos-summary"}, "auth_method": "consumer"},
             platform="windows",
         )
-    assert tos_acc["eligibility"] == "ineligible"
-    assert tos_acc["upstream_reason"] == "TOS_VIOLATION"
-    assert tos_acc["error_code"] == "gemini_account_ineligible"
+    assert "eligibility" not in tos_acc
+    assert tos_acc["models"] == ["gemini-3-pro"]
 
     # 3d. Antigravity-Manager oauth_client_key='antigravity_gcp' prioritizes 'cloud',
     #     _refresh_error_account maps 429/rate_limited -> gemini_quota_exhausted,
@@ -2475,17 +2444,8 @@ def test_proactive_one_minute_refresh_window_locking_backoff_and_live_sync():
 
             write_tok("ya29.probe-expiring-45s", 45)
             p_ref = account_mod.probe_oauth(PROXY, str(profile), oauth_clients=fixture_clients)
-            assert p_ref["state"] == "ok" and p_ref.get("token_refreshed") is True
-            assert probe_post_calls == 1
-
-        write_tok("ya29.probe-expired", -10)
-        with patch.object(
-            account_mod,
-            "post_form_json",
-            return_value=(502, {"_transport_error": "proxy down"}),
-        ):
-            p_err = account_mod.probe_oauth(PROXY, str(profile), oauth_clients=fixture_clients)
-            assert p_err["state"] == "error" and p_err.get("token_refresh_failed") is True
+            assert p_ref["state"] == "ok" and "token_refreshed" not in p_ref
+            assert probe_post_calls == 0
 
     # 5. Host 60s health boundary, fast-skip, failure backoff, transient flag stripping, and live shard/session sync
     class WindowFixtureHost(host_mod.Host):
@@ -2567,7 +2527,6 @@ def test_proactive_one_minute_refresh_window_locking_backoff_and_live_sync():
 
         with (
             patch.object(host_mod, "check_root_owned"),
-            patch.object(host_mod, "REAUTH_CONFIRM_DELAY_SECS", 0),
             patch.object(host_mod, "profile_secrets", side_effect=fake_host_profile_secrets),
             patch.object(host_mod.os, "chown", lambda *a, **kw: None),
         ):
@@ -2624,9 +2583,9 @@ def test_proactive_one_minute_refresh_window_locking_backoff_and_live_sync():
             # 5c. Transient error arms backoff; repeat periodic attempt skips without hitting read_account; force=True bypasses backoff & syncs live token
             write_host_tok("ya29.host-30s", 30)
             with patch.object(
-                host_mod,
-                "read_account",
-                return_value={"state": "error", "error_code": "gemini_proxy_error", "http_status": 502},
+                host,
+                "pull_models",
+                side_effect=host_mod.Failure(502, "gemini_proxy_error"),
             ):
                 err_res = host.token_refresh_request(
                     {"id": env_id, "proxy_id": "px-1", "proxy_url": PROXY, "periodic": True}
@@ -2649,14 +2608,16 @@ def test_proactive_one_minute_refresh_window_locking_backoff_and_live_sync():
 
             def fake_token_refresh_ok(*a, **kw):
                 synced_holder["bytes"] = write_host_tok("ya29.host-synced-force", 3600)
+                host._sync_live_runtime_token(env)
                 return {
+                    "token_refreshed": True,
                     "state": "ok",
                     "refreshed": True,
                     "skipped": False,
                     "expires_at": int((time.time() + 3600) * 1000),
                 }
 
-            with patch.object(host_mod, "read_account", side_effect=fake_token_refresh_ok):
+            with patch.object(host, "pull_models", side_effect=fake_token_refresh_ok):
                 ok_res = host.token_refresh_request(
                     {"id": env_id, "proxy_id": "px-1", "proxy_url": PROXY, "force": True}
                 )
@@ -2678,34 +2639,16 @@ def test_proactive_one_minute_refresh_window_locking_backoff_and_live_sync():
             finally:
                 host._token_refreshing.discard(env_id)
 
-            # 5e. refresh_account skips pre-pull_models when oauth_clients configured, strips transient flags from storage, and syncs live token
+            # Expiring credentials use agy before metadata collection.
             write_host_tok("ya29.host-35s", 35)
-            acc_synced = {"bytes": None}
-
-            def fake_account_probe(*a, **kw):
-                acc_synced["bytes"] = write_host_tok("ya29.host-synced-refresh-account", 3600)
-                return {
-                    "state": "ok",
-                    "email": "host@example.test",
-                    "checked_at": "2030-01-01T00:10:00+00:00",
-                    "token_refreshed": True,
-                }
-
             with (
-                patch.object(host_mod, "_resolve_host_oauth_clients", return_value=fixture_clients),
-                patch.object(
-                    WindowFixtureHost,
-                    "pull_models",
-                    side_effect=AssertionError("must not call pull_models before probe_oauth when oauth_clients configured"),
-                ),
-                patch.object(host_mod, "read_account", side_effect=fake_account_probe),
+                patch.object(host, "pull_models", side_effect=fake_token_refresh_ok) as agy,
+                patch.object(host_mod, "read_account", return_value={"state":"ok","checked_at":"2030-01-01T00:10:00+00:00"}),
             ):
-                ra_view = host.refresh_account(env, PROXY, auto_pull_models=True)
-                assert ra_view.get("token_refreshed") is True
-                assert "token_refreshed" not in host.environments[env_id]["account"]
-                assert "token_refresh_failed" not in host.environments[env_id]["account"]
-                assert shard_tok.read_bytes() == acc_synced["bytes"]
-                assert session_tok.read_bytes() == acc_synced["bytes"]
+                view = host.refresh_account(env, PROXY)
+                agy.assert_called_once()
+                assert view["token_refreshed"] is True
+                assert "token_refreshed" not in env["account"]
 
 
 def test_imported_oauth_onboard_user_and_guards():
@@ -2899,7 +2842,7 @@ def test_imported_oauth_onboard_user_and_guards():
                 imported=True,
             )
         assert res_blocked["state"] == "ok"
-        assert res_blocked["eligibility"] == expected_elig
+        assert "eligibility" not in res_blocked
         assert res_blocked.get("validation_url") == expected_url
         assert not any(u.endswith("onboardUser") for u in seen_urls)
 

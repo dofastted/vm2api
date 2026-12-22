@@ -23,7 +23,7 @@ export async function clearVmRestriction(
   if (vm.gemini) {
     await api(`${geminiResource(vm.id)}/recover`, {
       method: 'POST',
-      body,
+      body: JSON.stringify({}),
     })
     return
   }

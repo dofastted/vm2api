@@ -62,10 +62,7 @@ export function createArtifactDownloadHandler({
           }
         }),
       )
-      return json(res, 200, {
-        ok: true,
-        data: { products: Object.fromEntries(entries), crag_asset: CRAG_REQUIRED_ASSETS[0] },
-      })
+      return json(res, 200, { ok: true, data: { products: Object.fromEntries(entries), crag_asset: CRAG_REQUIRED_ASSETS[0] } })
     }
 
     if (req.method === 'GET' && pathname === `${ROOT}/catalog`) {

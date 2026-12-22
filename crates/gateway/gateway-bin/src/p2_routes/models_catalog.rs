@@ -1109,19 +1109,31 @@ pub async fn handle_models_route(
             }
         };
 
-    let routes = api_key.resource_routes(
+    let overlay = dp.fleet_store.key_scope(&api_key, &snap.raw);
+    let mut routes = api_key.resource_routes(
         &snap.raw,
         headers.get("x-vm2api-pool").and_then(|v| v.to_str().ok()),
         None,
         is_gemini_sessions,
     );
+    if let Some(overlay) = &overlay {
+        overlay.restrict_routes(&mut routes);
+    }
     let has_kind = |kind| {
         routes
             .iter()
             .flat_map(|r| &r.node_keys)
             .any(|k| snap.get_node(k).is_some_and(|node| node.node_type == kind))
     };
-    if api_key.has_resource_scope() && is_gemini_sessions && !has_kind(NodeType::GeminiEnv) {
+    if is_gemini_sessions
+        && ((api_key.has_resource_scope() && !has_kind(NodeType::GeminiEnv))
+            || overlay.as_ref().is_some_and(|scope| {
+                !scope.nodes.iter().any(|key| {
+                    snap.get_node(key)
+                        .is_some_and(|n| n.enabled && n.node_type == NodeType::GeminiEnv)
+                })
+            }))
+    {
         return localized_error_response(
             err_proto,
             403,
@@ -1212,34 +1224,10 @@ pub async fn handle_models_route(
         .unwrap_or_else(default_gemini_seed_models);
 
     let group_type = api_key.effective_group_type();
-    let afo_buyer_scope = dp.fleet_store.afo_runtime().resolve_buyer_scope(
-        &api_key,
-        &dp.fleet_store.list_vms(),
-        &dp.fleet_store.list_api_endpoints(),
-    );
-    let effective_category = afo_buyer_scope
-        .as_ref()
-        .map(|scope| scope.category)
-        .unwrap_or_else(|| api_key.effective_category());
+    let effective_category = api_key.effective_category();
     let backend_api = effective_category == "api";
     let backend_all = effective_category == "all";
     let endpoint_pins = api_key.constrained_endpoint_pins();
-    let api_catalog_with_pins = |group, pins: Option<&[CompactString]>| {
-        let mut endpoints = dp.fleet_store.list_api_endpoints();
-        if let Some(scope) = &afo_buyer_scope {
-            endpoints.retain(|ep| scope.allows_endpoint(ep.id.as_str(), ep.node_key.as_str()));
-        }
-        build_api_endpoints_catalog(
-            &endpoints,
-            group,
-            pins,
-            &claude_models,
-            &gpt_public_models,
-            &gemini_models,
-            api_force_prefix,
-        )
-    };
-    let api_catalog = |group| api_catalog_with_pins(group, endpoint_pins.as_deref());
 
     let mut catalog: Vec<Value> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
@@ -1252,9 +1240,6 @@ pub async fn handle_models_route(
         }
     };
 
-    let allow_gemini = afo_buyer_scope
-        .as_ref()
-        .is_none_or(|scope| !scope.allowed_gemini_envs.is_empty());
     let scoped_endpoints = api_key.has_resource_scope().then(|| {
         routes
             .iter()
@@ -1292,7 +1277,9 @@ pub async fn handle_models_route(
         });
 
     if is_gemini_sessions {
-        gemini_models.iter().cloned().for_each(&mut push_unique);
+        for m in &gemini_models {
+            push_unique(m.clone());
+        }
     } else if backend_api && !pool_bound {
         let ep_group = if is_v1beta {
             if api_key.is_master_session() || group_type == "all" || group_type == "gemini" {
@@ -1304,27 +1291,44 @@ pub async fn handle_models_route(
             group_type
         };
         if ep_group != "__none__" {
-            api_catalog(ep_group).into_iter().for_each(&mut push_unique);
+            let api_items = build_api_endpoints_catalog(
+                &dp.fleet_store.list_api_endpoints(),
+                ep_group,
+                endpoint_pins.as_deref(),
+                &claude_models,
+                &gpt_public_models,
+                &gemini_models,
+                api_force_prefix,
+            );
+            for m in api_items {
+                push_unique(m);
+            }
         }
     } else if is_v1beta {
         let can_use_gemini = api_key.is_master_session()
             || pool_grants_gemini
             || (!pool_bound && matches!(group_type, "all" | "gemini"));
         if can_use_gemini {
-            if allow_gemini {
-                gemini_models.iter().cloned().for_each(&mut push_unique);
+            for m in &gemini_models {
+                push_unique(m.clone());
             }
             if backend_all || pool_has_api_endpoints {
-                api_catalog_with_pins(
+                let api_items = build_api_endpoints_catalog(
+                    &dp.fleet_store.list_api_endpoints(),
                     "gemini",
                     if pool_bound {
                         scoped_endpoints.as_deref()
                     } else {
                         endpoint_pins.as_deref()
                     },
-                )
-                .into_iter()
-                .for_each(&mut push_unique);
+                    &claude_models,
+                    &gpt_public_models,
+                    &gemini_models,
+                    api_force_prefix,
+                );
+                for m in api_items {
+                    push_unique(m);
+                }
             }
         }
     } else if pool_bound {
@@ -1344,43 +1348,55 @@ pub async fn handle_models_route(
             push_unique(m.clone());
         }
         if pool_has_api_endpoints || backend_api || backend_all {
-            api_catalog_with_pins("all", scoped_endpoints.as_deref())
-                .into_iter()
-                .for_each(&mut push_unique);
+            let api_items = build_api_endpoints_catalog(
+                &dp.fleet_store.list_api_endpoints(),
+                "all",
+                scoped_endpoints.as_deref(),
+                &claude_models,
+                &gpt_public_models,
+                &gemini_models,
+                api_force_prefix,
+            );
+            for m in api_items {
+                push_unique(m);
+            }
         }
     } else if group_type == "gemini" {
-        if allow_gemini {
-            gemini_models.iter().cloned().for_each(&mut push_unique);
-        }
-        if backend_all && afo_buyer_scope.is_some() {
-            api_catalog("gemini").into_iter().for_each(&mut push_unique);
+        for m in &gemini_models {
+            push_unique(m.clone());
         }
     } else {
-        let has_vm_family = |prefix| {
-            afo_buyer_scope.as_ref().is_none_or(|scope| {
-                scope
-                    .allowed_vm_node_keys
-                    .iter()
-                    .any(|nk| nk.starts_with(prefix))
-            })
-        };
-        if group_type != "anthropic" && has_vm_family("codex_vm:") {
-            gpt_public_models
-                .iter()
-                .chain(&gpt_image_models)
-                .cloned()
-                .for_each(&mut push_unique);
+        if group_type != "anthropic" {
+            for m in &gpt_public_models {
+                push_unique(m.clone());
+            }
+            for m in &gpt_image_models {
+                push_unique(m.clone());
+            }
         }
-        if group_type != "openai" && has_vm_family("claude_vm:") {
-            claude_models.iter().cloned().for_each(&mut push_unique);
+        if group_type != "openai" {
+            for m in &claude_models {
+                push_unique(m.clone());
+            }
         }
-        if group_type == "all" && allow_gemini {
-            gemini_models.iter().cloned().for_each(&mut push_unique);
+        if group_type == "all" {
+            for m in &gemini_models {
+                push_unique(m.clone());
+            }
         }
-        if effective_category == "all" {
-            api_catalog(group_type)
-                .into_iter()
-                .for_each(&mut push_unique);
+        if backend_all {
+            let api_items = build_api_endpoints_catalog(
+                &dp.fleet_store.list_api_endpoints(),
+                group_type,
+                endpoint_pins.as_deref(),
+                &claude_models,
+                &gpt_public_models,
+                &gemini_models,
+                api_force_prefix,
+            );
+            for m in api_items {
+                push_unique(m);
+            }
         }
     }
 
@@ -1463,6 +1479,17 @@ pub async fn handle_models_route(
         }
     }
 
+    if let Some(overlay) = &overlay {
+        catalog.retain(|item| {
+            item["id"].as_str().is_some_and(|id| {
+                overlay
+                    .nodes
+                    .iter()
+                    .filter_map(|k| snap.get_node(k))
+                    .any(|node| node.enabled && node_serves_model(node, id))
+            })
+        });
+    }
     // 2. Pool-bound member model filtering (`filterModelsForPoolAccess`)
     if api_key.has_resource_scope() {
         catalog.retain(|item| {

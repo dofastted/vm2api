@@ -898,6 +898,33 @@ async fn find_saved_endpoint_key(cp: &CpRoutesState, key_id: &str) -> Option<Sav
 // ---------------------------------------------------------------------------
 // 9 API-endpoint route handlers
 
+pub(super) fn endpoint_supplier(
+    body: &Value,
+    owner: Option<&str>,
+) -> Result<Option<Option<Value>>, Response> {
+    vm2_hostports::stores::parse_supplier_tag_input(body, owner, "manual", CpRoutesState::now_ms())
+        .map(|(present, clear, tag)| present.then_some(if clear { None } else { tag }))
+        .map_err(|e| {
+            panel_json(
+                StatusCode::BAD_REQUEST,
+                &json!({"ok":false,"error":{"code":e.code,"message":e.message}}),
+            )
+        })
+}
+
+pub(super) fn save_endpoint_supplier(
+    tags: &vm2_hostports::stores::SupplierTagStore,
+    id: &str,
+    change: Option<Option<Value>>,
+    body: &Value,
+) -> Option<Value> {
+    match change {
+        Some(Some(tag)) => tags.set_from_body("endpoint", id, &tag, body),
+        Some(None) => tags.remove("endpoint", id),
+        None => tags.get("endpoint", id),
+    }
+}
+
 fn attach_endpoint_supplier(mut view: Value, tag: Option<Value>) -> Value {
     if let Some(m) = view.as_object_mut() {
         let supplier_id = tag
@@ -1165,6 +1192,10 @@ async fn create_endpoint(
     };
 
     let repo = cp.vm2_store.api_endpoints();
+    let supplier = match endpoint_supplier(&body, rec.owner_user_id.as_deref()) {
+        Ok(change) => change,
+        Err(response) => return response,
+    };
     match repo.insert_endpoint(&rec).await {
         Ok(c) => {
             c.publish(cp.vm2_store.cache().as_ref());
@@ -1241,29 +1272,7 @@ async fn create_endpoint(
         .ok()
         .flatten()
         .unwrap_or(rec);
-    let afo_mode = cp
-        .afo
-        .get_config()
-        .get("enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let saved_tag = cp
-        .supplier_tags
-        .apply_from_body(
-            "endpoint",
-            &ep_id,
-            &body,
-            &vm2_hostports::stores::ApplyOpts {
-                fallback_owner: hydrated.owner_user_id.as_deref(),
-                afo_mode,
-                default_source: None,
-            },
-        )
-        .ok()
-        .flatten();
-    cp.vm2_store
-        .cache()
-        .invalidate(vm2_store::cache::Invalidation::prefixes(["afo:"]));
+    let saved_tag = save_endpoint_supplier(&cp.supplier_tags, &ep_id, supplier, &body);
     cp.notify_topology_resync(
         "api_endpoints_create",
         &["api_endpoints", "api_endpoint_keys", "api_endpoint_models"],
@@ -1397,6 +1406,10 @@ async fn update_endpoint(
     }
     rec.updated_at = CpRoutesState::now_iso();
 
+    let supplier = match endpoint_supplier(&body, rec.owner_user_id.as_deref()) {
+        Ok(change) => change,
+        Err(response) => return response,
+    };
     if let Err(e) = repo.update_endpoint(&rec).await {
         return panel_json(
             StatusCode::BAD_REQUEST,
@@ -1455,29 +1468,7 @@ async fn update_endpoint(
     }
 
     let saved = repo.get_hydrated(&id).await.ok().flatten().unwrap_or(rec);
-    let afo_mode = cp
-        .afo
-        .get_config()
-        .get("enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let saved_tag = cp
-        .supplier_tags
-        .apply_from_body(
-            "endpoint",
-            &id,
-            &body,
-            &vm2_hostports::stores::ApplyOpts {
-                fallback_owner: saved.owner_user_id.as_deref(),
-                afo_mode,
-                default_source: None,
-            },
-        )
-        .ok()
-        .flatten();
-    cp.vm2_store
-        .cache()
-        .invalidate(vm2_store::cache::Invalidation::prefixes(["afo:"]));
+    let saved_tag = save_endpoint_supplier(&cp.supplier_tags, &id, supplier, &body);
     cp.notify_topology_resync(
         "api_endpoints_update",
         &["api_endpoints", "api_endpoint_keys", "api_endpoint_models"],
@@ -1499,9 +1490,6 @@ async fn delete_endpoint(
         Ok(c) if *c.value() => {
             c.publish(cp.vm2_store.cache().as_ref());
             let _ = cp.supplier_tags.remove("endpoint", &id);
-            cp.vm2_store
-                .cache()
-                .invalidate(vm2_store::cache::Invalidation::prefixes(["afo:"]));
             cp.notify_topology_resync(
                 "api_endpoints_delete",
                 &["api_endpoints", "api_endpoint_keys", "api_endpoint_models"],

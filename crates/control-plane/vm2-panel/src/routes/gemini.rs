@@ -55,12 +55,4 @@ pub const ROUTES: &[RouteSpec] = &[
     get("/api/panel/gemini/usage-probe"),
     post("/api/panel/gemini/usage-probe"),
     post("/api/panel/gemini/waf-sanitizer/preview"),
-    // Gemini viewer audit routes (2.0.214-pool-viewer-v2/admin/gemini-viewer.mjs).
-    get("/api/panel/gv/accounts"),
-    get("/api/panel/gv/logs"),
-    get("/api/panel/gv/logs/:requestId/attempts"),
-    get("/api/panel/gv/stats"),
-    get("/api/panel/gv/live"),
-    get("/api/panel/gv/bindings"),
-    put("/api/panel/gv/bindings"),
 ];

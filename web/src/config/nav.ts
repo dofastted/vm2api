@@ -5,6 +5,7 @@ import type { FileRoutesById } from '@/routeTree.gen'
 export type ViewId =
   | 'overview'
   | 'cluster'
+  | 'machines'
   | 'vm'
   | 'import'
   | 'pools'
@@ -25,13 +26,12 @@ export type ViewId =
   | 'plugins'
   | 'users'
   | 'wrap'
-  | 'gemini-audit'
   | 'lifecycles'
-  | 'slots'
 
 export const VIEW_TITLES: Record<ViewId, string> = {
   overview: '总览',
   cluster: '集群',
+  machines: '机器',
   vm: '虚拟机',
   import: '导入',
   pools: '分组池',
@@ -52,9 +52,7 @@ export const VIEW_TITLES: Record<ViewId, string> = {
   plugins: '插件',
   users: '用户',
   wrap: '内核',
-  'gemini-audit': '只读客户',
   lifecycles: '账号生命周期',
-  slots: '槽位生命周期',
 }
 
 // 监控组四页的职责边界，避免同一块数据在多页重复出现。
@@ -62,7 +60,6 @@ export const VIEW_DESCRIPTIONS: Partial<Record<ViewId, string>> = {
   overview: '集群健康、账号可用性与近 1 小时服务质量',
   statistics: '今日与历史的请求、费用、Token 和缓存；租户可按每台可用 VM 查看',
   logs: '逐条请求记录，支持筛选、导出与查看详情',
-  'gemini-audit': '只读客户的 Key 绑定与预览',
   lifecycles: '每个账号从上号到下线的记录',
 }
 
@@ -87,11 +84,11 @@ export const ROUTE_VIEWS = {
   '/statistics': 'statistics',
   '/logs': 'logs',
   '/cluster': 'cluster',
+  '/machines': 'machines',
   '/vm': 'vm',
-  // 账号生命周期独立成 lifecycles 视图（admin / super / user），租户后端按归属隔离；只读客户不开放。
+  // 账号生命周期是独立视图（admin / super / user，租户后端按归属隔离）。后端还没有单独
+  // 下发它，normalizeMeViews 让它跟随 `vm`；扩展可以按自己的角色收紧。
   '/lifecycles': 'lifecycles',
-  // 槽位生命周期（隔离、退役、对账）只给管理员。
-  '/slot-lifecycle': 'slots',
   '/import': 'import',
   '/pools': 'pools',
   '/specs': 'specs',
@@ -109,8 +106,16 @@ export const ROUTE_VIEWS = {
   '/wrap': 'wrap',
   '/database': 'database',
   '/users': 'users',
-  '/gemini-audit': 'gemini-audit',
-} as const satisfies Record<AuthenticatedPath, ViewId | null>
+  // 扩展页面的路由壳也在 _authenticated 下，由 extensionViews 认领，不写进这张表。
+} as const satisfies Partial<Record<AuthenticatedPath, ViewId | null>>
+
+/** 不经登录的公开页面；扩展视图不能占用这些路由。 */
+const PUBLIC_ROUTES: ReadonlySet<string> = new Set([
+  '/login',
+  '/welcome',
+  '/crag-preview',
+  '/crag-purchase',
+])
 
 /**
  * 路由匹配大小写不敏感（`/VM/one` 也能进页面），鉴权按同一口径比较：
@@ -156,7 +161,8 @@ export function extensionViews(
       id === v.id &&
       !CORE_VIEW_IDS.has(id) &&
       /^\/[^/]+$/.test(route) &&
-      !(route in ROUTE_VIEWS)
+      !(route in ROUTE_VIEWS) &&
+      !PUBLIC_ROUTES.has(route)
     )
   })
 }
@@ -190,19 +196,6 @@ export function canOpenPath(
 export { CORE_ROLES }
 
 /**
- * 只有新版 ACL（#4645 起）才会下发、且只给管理员的视图。`lifecycles` 不算：
- * 前端会给老后端补上它，拿它判断新旧会把老后端误认成新版。
- */
-const AFO_ACL_VIEWS: readonly string[] = ['gemini-audit', 'slots']
-
-/** 后端是否已认识只读客户角色（`/me` 下发了 gemini-audit 或 slots）。 */
-export function backendSupportsViewerRoles(
-  views: readonly unknown[] | null | undefined
-): boolean {
-  return (views ?? []).some((v) => AFO_ACL_VIEWS.includes(canonicalViewId(v)))
-}
-
-/**
  * `/me` 的 `views` 字段转成去重的裸 ID 列表。`null` / 缺省返回 `undefined`（旧后端没有
  * 角色表）；显式下发但不是数组时按空表处理；不是字符串或为空的元素直接丢弃。
  */
@@ -219,7 +212,8 @@ function viewIdsOf(views: unknown): string[] | undefined {
  * - 角色缺失或谁都不认识（`undefined`、空串、`guest`…）一律为空表（fail closed），
  *   后端给了什么 `views` 都不认；
  * - admin / super / user 缺 `views` 时保持 `undefined`（没有角色表的服务端，全部放行）；
- * - 老后端有 `vm` 时补上 `lifecycles`，新版 AFO 以后端下发的独立权限为准。
+ * - admin / super / user 有 `vm` 时补上 `lifecycles`：后端还没有单独下发账号生命周期视图，
+ *   沿用它一直跟随 `vm` 的口径。
  */
 export function normalizeMeViews(
   role: unknown,
@@ -234,11 +228,6 @@ export function normalizeMeViews(
   }
   if (typeof role !== 'string' || !CORE_ROLES.includes(role)) return []
   if (ids == null) return undefined
-  if (
-    !backendSupportsViewerRoles(ids) &&
-    ids.includes('vm') &&
-    !ids.includes('lifecycles')
-  )
-    ids.push('lifecycles')
+  if (ids.includes('vm') && !ids.includes('lifecycles')) ids.push('lifecycles')
   return ids
 }

@@ -39,6 +39,8 @@ pub struct ListInputs {
     pub concurrency: Option<Value>,
     /// Runtime states by account key (`prefetchRuntimeMapAsync`); `None` = no runtime repo.
     pub runtime_by_id: Option<HashMap<String, Value>>,
+    /// Missing runtime data after a failed read cannot prove that the account is unblocked.
+    pub runtime_unavailable: bool,
     /// `poolScheduler.snapshot(liveSnap)` (`seats`, `pool_queue`, `inflight_family`, `main_pools`, ...).
     pub pool: Value,
     /// `liveSnap.nodes` keyed by `node_key` (scheduler live snapshot).

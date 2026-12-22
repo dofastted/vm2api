@@ -1195,6 +1195,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "vm2-afo",
  "vm2-catalog",
  "vm2-cluster",
  "vm2-core",
@@ -4133,6 +4134,45 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "uuid",
+]
+
+[[package]]
+name = "vm2-afo"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "compact_str",
+ "futures-util",
+ "gateway-store",
+ "hex",
+ "hmac 0.12.1",
+ "http",
+ "http-body-util",
+ "indexmap",
+ "libc",
+ "parking_lot",
+ "regex",
+ "scheduler-proto",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tokio",
+ "tokio-postgres",
+ "tower",
+ "tracing",
+ "url",
+ "vm2-core",
+ "vm2-gemini-admin",
+ "vm2-hostports",
+ "vm2-jobs",
+ "vm2-jscompat",
+ "vm2-oauth",
+ "vm2-panel",
+ "vm2-slot",
+ "vm2-store",
 ]
 
 [[package]]

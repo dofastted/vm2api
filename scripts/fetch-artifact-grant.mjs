@@ -119,8 +119,7 @@ export async function requestArtifactGrantFromFiles({
   const rawKey = key.asymmetricKeyType === 'ed25519' ? Buffer.from(key.export({ format: 'jwk' }).x, 'base64url') : null
   const pinnedHash =
     product === 'crag'
-      ? (nativeCragArch === 'arm64' ? descriptor.cragDefaultLinuxArm64 : descriptor.cragDefaultLinuxAmd64)
-          ?.issuer_public_key_sha256 || cragIssuerPin(descriptor)
+      ? (nativeCragArch === 'arm64' ? descriptor.cragDefaultLinuxArm64 : descriptor.cragDefaultLinuxAmd64)?.issuer_public_key_sha256 || cragIssuerPin(descriptor)
       : descriptor.geminiPublicKeyPin?.['crag-license-public.pem']?.sha256 ||
         descriptor.geminiDefaultLinuxAmd64?.assets?.['crag-license-public.pem']?.sha256
   if (

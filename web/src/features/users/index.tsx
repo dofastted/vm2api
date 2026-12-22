@@ -1,7 +1,7 @@
 import { useCallback, useId, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
-import { VIEW_TITLES, backendSupportsViewerRoles } from '@/config/nav'
+import { VIEW_TITLES } from '@/config/nav'
 import type { PanelRole } from '@/types/panel-auth'
 import type { PanelUser } from '@/types/panel-users'
 import { KeyRound, Pencil, Plus, ShieldOff, Trash2 } from 'lucide-react'
@@ -56,12 +56,8 @@ import { PageHeader } from '@/components/page-header'
 import { TableSkeleton } from '@/components/page-skeletons'
 import { PasswordInput } from '@/components/password-input'
 import { QueryGate } from '@/components/query-gate'
-import { isViewerRole } from '@/features/auth/read-only'
 import { usersQueryOptions } from '@/features/users/queries'
-import {
-  roleLabel,
-  selectableRoles as registeredRoles,
-} from '@/features/users/role-options'
+import { roleLabel, selectableRoles } from '@/features/users/role-options'
 import {
   CONCURRENCY_DEFAULT,
   CONCURRENCY_MAX,
@@ -1028,20 +1024,6 @@ function PasswordFields({
   )
 }
 
-export function selectableRoles(
-  views?: readonly string[] | null,
-  current?: PanelRole
-): PanelRole[] {
-  return registeredRoles(current)
-    .map((r) => r.value)
-    .filter(
-      (role) =>
-        role === current ||
-        !isViewerRole(role) ||
-        backendSupportsViewerRoles(views)
-    )
-}
-
 export function RoleFields({
   role,
   setRole,
@@ -1069,8 +1051,6 @@ export function RoleFields({
   concurrencyInvalid: boolean
   lockSelf?: boolean
 }) {
-  const views = useAuthStore((s) => s.me?.views)
-  const roles = selectableRoles(views, role)
   return (
     <>
       <Field id='user-role' label='角色'>
@@ -1083,9 +1063,9 @@ export function RoleFields({
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            {roles.map((value) => (
-              <SelectItem key={value} value={value}>
-                {roleLabel(value)} ({value})
+            {selectableRoles(role).map((r) => (
+              <SelectItem key={r.value} value={r.value}>
+                {r.label} ({r.value})
               </SelectItem>
             ))}
           </SelectContent>

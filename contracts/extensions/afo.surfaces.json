@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "surfaces": [
+    {
+      "id": "afo-gemini-audit",
+      "phase": 2,
+      "title": "Gemini audit",
+      "state": "rust",
+      "route_groups": [
+        "panel"
+      ],
+      "tables": [],
+      "node_paths": [],
+      "rust_crates": [
+        "vm2-afo"
+      ],
+      "web_features": [
+        "gemini-audit"
+      ]
+    },
+    {
+      "id": "afo-slot-lifecycle",
+      "phase": 2,
+      "title": "Slot lifecycle",
+      "state": "rust",
+      "route_groups": [
+        "vm_cluster"
+      ],
+      "tables": [],
+      "node_paths": [],
+      "rust_crates": [
+        "vm2-afo"
+      ],
+      "web_features": [
+        "slot-lifecycle"
+      ]
+    }
+  ]
+}

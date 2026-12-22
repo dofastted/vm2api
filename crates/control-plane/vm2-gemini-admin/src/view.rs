@@ -1,6 +1,6 @@
 //! Projections of host data the panel shows (routes.mjs:689-1200): `text`, `items`,
-//! `accountView`, `lastInferenceView`, `cragLicenseView`, `geminiUsageView`, the billing-row
-//! merge, `runView`, `probeView`, `geminiEmailOf`, `confirmedGeminiCheckBanReason`.
+//! `accountView`, `cragLicenseView`, `geminiUsageView`, the billing-row
+//! merge, `runView`, `probeView`, `geminiEmailOf`.
 
 use crate::error::PanelError;
 use crate::jsv::{
@@ -56,32 +56,6 @@ static MODEL: LazyLock<Regex> = LazyLock::new(|| re(r"^[a-z0-9][a-z0-9._-]{0,99}
 static CODE: LazyLock<Regex> = LazyLock::new(|| re(r"^[a-z0-9][a-z0-9._-]{0,63}$"));
 static PLAN_ID: LazyLock<Regex> = LazyLock::new(|| re(r"^[a-z0-9][a-z0-9._-]{0,63}$"));
 static USAGE_SOURCE: LazyLock<Regex> = LazyLock::new(|| re(r"^[a-z0-9][a-z0-9_-]{0,47}$"));
-static INFERENCE_TIMESTAMP: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$")
-});
-static TOS_DISABLED_TEXT: LazyLock<Regex> = LazyLock::new(|| {
-    re(&format!(
-        "{}|{}|违反服务条款|因违反服务条款已停用",
-        ci("terms of service"),
-        ci("service has been disabled in this account")
-    ))
-});
-static ACCOUNT_SUSPENDED_TEXT: LazyLock<Regex> = LazyLock::new(|| {
-    re(&format!(
-        r"(?-u:\b){acc}[{sp}]+(?:{hb}[{sp}]+|{is}[{sp}]+)?(?:{s}|{d}|{b})(?-u:\b)",
-        acc = ci("account"),
-        hb = ci("has been"),
-        is = ci("is"),
-        s = ci("suspended"),
-        d = ci("disabled"),
-        b = ci("banned"),
-        sp = JS_SPACE_CLASS
-    ))
-});
-static ORG_DISABLED_TEXT: LazyLock<Regex> =
-    LazyLock::new(|| re(&ci("organization has been disabled")));
-static SUSPEND: LazyLock<Regex> = LazyLock::new(|| re(&ci("suspend")));
-
 /// `redactProxyAuth(value)`.
 pub fn redact_proxy_auth(s: &str) -> String {
     PROXY_AUTH
@@ -167,12 +141,6 @@ fn str_in(v: Option<&Value>, set: &[&str]) -> Option<String> {
 }
 
 pub const ACCOUNT_STATES: &[&str] = &["ok", "partial", "error", "reauth_required"];
-pub const ACCOUNT_ELIGIBILITIES: &[&str] = &[
-    "verification_required",
-    "location_unsupported",
-    "client_unsupported",
-    "ineligible",
-];
 const PROVIDERS: &[&str] = &["google", "anthropic", "openai"];
 const QUOTA_GROUPS: &[&str] = &["gemini", "gemini-argon-wtu", "3p"];
 
@@ -212,8 +180,6 @@ pub fn account_view(account: Option<&Value>) -> Option<Value> {
     let a = account?;
     let state = str_in(a.get("state"), ACCOUNT_STATES)?;
     let current = state == "ok" || state == "partial";
-    let eligibility = str_in(a.get("eligibility"), ACCOUNT_ELIGIBILITIES);
-    let upstream_reason = normalize_google_upstream_reason(a.get("upstream_reason"));
     let validation_url = safe_google_validation_url(a.get("validation_url"));
     let appeal_url = safe_google_appeal_url(or_value(a.get("appeal_url"), a.get("validation_url")));
     let model_catalog = items(a.get("model_catalog"), 128, |e| {
@@ -267,12 +233,6 @@ pub fn account_view(account: Option<&Value>) -> Option<Value> {
         put(&mut m, "plan_id", p);
     }
     m.insert("expires_at".into(), text_v(a.get("expires_at"), 128));
-    if let Some(e) = eligibility {
-        put(&mut m, "eligibility", e);
-    }
-    if let Some(r) = upstream_reason {
-        put(&mut m, "upstream_reason", r);
-    }
     if let Some(u) = validation_url {
         put(&mut m, "validation_url", u);
     }
@@ -412,20 +372,6 @@ fn quota_groups(raw: Option<&Value>) -> Vec<Value> {
         .collect()
 }
 
-/// `inferenceTimestamp(value)`.
-fn inference_timestamp(v: Option<&Value>) -> Option<String> {
-    let s = v?.as_str()?;
-    (INFERENCE_TIMESTAMP.is_match(s) && date_parse(s).is_some()).then(|| s.to_owned())
-}
-
-/// `RUN_ERRORS` codes + the two inference-only ones.
-fn is_inference_error_code(code: &str) -> bool {
-    matches!(
-        code,
-        "gemini_inference_bad_input" | "gemini_native_bridge_timeout"
-    ) || is_run_error(code)
-}
-
 /// `Object.hasOwn(RUN_ERRORS, code)`.
 pub fn is_run_error(code: &str) -> bool {
     crate::view::run_error(code).is_some()
@@ -437,60 +383,6 @@ pub fn run_error(code: &str) -> Option<(u16, &'static str)> {
         .iter()
         .find(|(c, _, _)| *c == code)
         .map(|(_, s, m)| (*s, *m))
-}
-
-/// `lastInferenceView(value)`.
-pub fn last_inference_view(v: Option<&Value>) -> Option<Value> {
-    let v = v?;
-    let state = str_in(
-        v.get("state"),
-        &["running", "completed", "failed", "cancelled"],
-    )?;
-    let model = model_name(v.get("model"))?;
-    let started = inference_timestamp(v.get("started_at"))?;
-    let finished = if state == "running" {
-        None
-    } else {
-        Some(inference_timestamp(v.get("finished_at"))?)
-    };
-    let failed = state == "failed";
-    let error_code = if failed || state == "cancelled" {
-        v.get("error_code")
-            .and_then(Value::as_str)
-            .filter(|c| is_inference_error_code(c))
-            .map(str::to_owned)
-    } else {
-        None
-    };
-    let mut m = Map::new();
-    put(&mut m, "state", state);
-    put(&mut m, "model", model);
-    put(&mut m, "started_at", started);
-    m.insert(
-        "finished_at".into(),
-        finished.map_or(Value::Null, Value::from),
-    );
-    m.insert(
-        "error_code".into(),
-        error_code.map_or(Value::Null, Value::from),
-    );
-    if failed {
-        if let Some(d) = sanitize_upstream_detail(v.get("error_detail"), 300) {
-            put(&mut m, "error_detail", d);
-        }
-        if let Some(r) = normalize_google_upstream_reason(v.get("upstream_reason")) {
-            put(&mut m, "upstream_reason", r);
-        }
-        if let Some(u) = safe_google_validation_url(v.get("validation_url")) {
-            put(&mut m, "validation_url", u);
-        }
-        if let Some(u) =
-            safe_google_appeal_url(or_value(v.get("appeal_url"), v.get("validation_url")))
-        {
-            put(&mut m, "appeal_url", u);
-        }
-    }
-    Some(Value::Object(m))
 }
 
 /// `cragLicenseView(value)`.
@@ -865,92 +757,6 @@ pub fn gemini_email_of(env: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// `isGeminiEnvCredentialHealthy(env)`.
-pub fn is_env_credential_healthy(env: &Value) -> bool {
-    if env.get("auth_state").and_then(Value::as_str) != Some("authorized") {
-        return false;
-    }
-    match env.get("account").and_then(|a| a.get("state")) {
-        None | Some(Value::Null) => true,
-        Some(s) => !truthy(s) || matches!(s.as_str(), Some("ok" | "partial")),
-    }
-}
-
-fn js_string_or_empty(v: Option<&Value>) -> String {
-    match v {
-        Some(x) if truthy(x) => jsv::to_js_string(x),
-        _ => String::new(),
-    }
-}
-
-/// `isConfirmedPermanentBan403({ code, upstreamReason, message }, code)` (error-policy.mjs:386).
-pub fn is_confirmed_permanent_ban_403(code: &str, upstream_reason: &str, message: &str) -> bool {
-    if code == "gemini_account_suspended" {
-        return true;
-    }
-    let reason = trim(upstream_reason).to_uppercase();
-    if reason == "ACCOUNT_SUSPENDED" {
-        return true;
-    }
-    // Terms the client cannot present ("Terms of service ..." in the text) are not a ban.
-    if reason == "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT" {
-        return false;
-    }
-    let texts = TOS_DISABLED_TEXT.is_match(message)
-        || ACCOUNT_SUSPENDED_TEXT.is_match(message)
-        || ORG_DISABLED_TEXT.is_match(message);
-    if code == "gemini_account_ineligible" {
-        return reason == "TOS_VIOLATION" || texts;
-    }
-    if code == "gemini_account_verification_required" || code == "gemini_location_unsupported" {
-        return false;
-    }
-    reason == "TOS_VIOLATION" || texts
-}
-
-/// `confirmedGeminiCheckBanReason(account)`.
-pub fn confirmed_check_ban_reason(account: Option<&Value>) -> Option<&'static str> {
-    let a = account?;
-    if !matches!(a, Value::Object(_) | Value::Array(_)) {
-        return None;
-    }
-    let err_code = trim(&js_string_or_empty(a.get("error_code"))).to_lowercase();
-    let upstream = trim(&js_string_or_empty(or_value(
-        a.get("upstream_reason"),
-        a.get("reason"),
-    )))
-    .to_uppercase();
-    let err_msg = trim(&js_string_or_empty(a.get("error_message"))).to_owned();
-    if err_code == "gemini_account_suspended"
-        || err_code == "account_suspended"
-        || upstream == "ACCOUNT_SUSPENDED"
-    {
-        return Some("account_suspended");
-    }
-    if err_code == "account_tos_disabled"
-        || err_code == "tos_violation"
-        || upstream == "TOS_VIOLATION"
-    {
-        return Some("account_tos_disabled");
-    }
-    let code = if !err_code.is_empty() {
-        err_code.clone()
-    } else if a.get("eligibility").and_then(Value::as_str) == Some("ineligible") {
-        "gemini_account_ineligible".to_owned()
-    } else {
-        String::new()
-    };
-    if is_confirmed_permanent_ban_403(&code, &upstream, &err_msg) {
-        let hay = format!("{err_code} {upstream} {err_msg}");
-        return Some(if SUSPEND.is_match(&hay) {
-            "account_suspended"
-        } else {
-            "account_tos_disabled"
-        });
-    }
-    None
-}
-
 /// `probeView(result)`.
 pub fn probe_view(result: &Value) -> Result<Value, PanelError> {
     let Some(ok) = result.get("ok").and_then(Value::as_bool) else {
@@ -1033,23 +839,3 @@ pub fn run_view(result: &Value) -> Result<Value, PanelError> {
 }
 
 pub use crate::run_errors::RUN_ERRORS;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn client_terms_rejection_is_not_a_ban() {
-        let msg = "Terms of service are not supported by this client";
-        assert!(!is_confirmed_permanent_ban_403(
-            "gemini_client_unsupported",
-            "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT",
-            msg
-        ));
-        assert!(is_confirmed_permanent_ban_403(
-            "gemini_client_unsupported",
-            "TOS_VIOLATION",
-            msg
-        ));
-    }
-}

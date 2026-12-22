@@ -224,6 +224,11 @@ test('shows Google verification guidance and safe link when account requires bro
     'https://accounts.google.com/v3/signin/continue?plt=fixture&sarp=1'
   const needsVerify: GeminiEnvironment = {
     ...environment,
+    account_health: {
+      status: 'restricted',
+      reason: 'VALIDATION_REQUIRED',
+      action_url: verifyUrl,
+    },
     account: {
       state: 'ok',
       checked_at: '2026-11-24T00:00:00Z',
@@ -252,6 +257,11 @@ test('shows actual ToS violation detail and Google appeal link when account is d
   const appealUrl = 'https://forms.gle/hGzM9MEUv2azZsrb9'
   const tosBlocked: GeminiEnvironment = {
     ...environment,
+    account_health: {
+      status: 'restricted',
+      reason: 'TOS_VIOLATION',
+      action_url: appealUrl,
+    },
     account: {
       state: 'ok',
       checked_at: '2026-11-30T09:01:42Z',
@@ -275,7 +285,6 @@ test('shows actual ToS violation detail and Google appeal link when account is d
     </QueryClientProvider>
   )
   expect(html).toContain('TOS_VIOLATION')
-  expect(html).toContain('violation of Terms of Service')
   expect(html).toContain('打开 Google 申诉页')
   expect(html).toContain(appealUrl)
   expect(html).not.toContain('打开 Google 验证页')

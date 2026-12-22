@@ -316,7 +316,7 @@ function unavailableReasonDetail(
     vm.gemini?.disabled_reason,
     vm.gemini?.last_error,
     vm.gemini?.account?.error_message,
-    vm.gemini?.last_inference?.error_detail,
+    vm.gemini?.account_health?.reason,
     finding?.message,
     vm.refresh_error,
     vm.last_probe?.error,
@@ -475,12 +475,12 @@ function SchedCell({ vm, now }: { vm: Vm; now: number }) {
   const state = vmListState(vm)
   const base = slotReason(vm, now)
   const reason =
-    state === 'unavailable' && !vmManuallyOff(vm)
+    state === 'unavailable' && !vmManuallyOff(vm) && !vm.gemini?.account_health
       ? unavailableReasonDetail(vm, base)
       : base
   const deg = degradationKey(vm.openai_degradation ?? null)
   const google = vm.gemini ? geminiGoogleAccountBadge(vm.gemini) : null
-  const readOnly = actions.readOnly !== false
+  const readOnly = actions.readOnly === true
   const canRecover = !readOnly && (perms.power || perms.admin)
   return (
     <>
@@ -881,7 +881,7 @@ const COLS: Record<string, Col> = {
 /** 手机上的详细运维：同一张卡片往下展开其余字段，不让表格横向滚。 */
 export function SlotExtra({ vm, now }: { vm: Vm; now: number }) {
   const r = rowData(vm, now)
-  const readOnly = useVmActions().readOnly !== false
+  const readOnly = useVmActions().readOnly === true
   const scope = vm.gemini ? 'gemini' : isCodexVm(vm) ? 'gpt' : 'claude'
   const item = (id: string, node: ReactNode = COLS[id].cell(r, now)) => (
     <div key={id}>
@@ -1012,7 +1012,7 @@ const VmTableRow = memo(function VmTableRow({
   const { vm } = r
   const actions = useVmActions()
   const perms = useVmPerms(actions.perms)
-  const readOnly = actions.readOnly !== false
+  const readOnly = actions.readOnly === true
   const recoverable = allowedAction(vm, perms, readOnly).kind === 'recover'
   return (
     <div
@@ -1117,7 +1117,7 @@ export function VmTable({
 }) {
   const now = useNow()
   const { order, hidden, firstWidth, widths, setOrder, setFirstWidth } = columns
-  const readOnly = useVmActions().readOnly !== false
+  const readOnly = useVmActions().readOnly === true
   const shown = useMemo(
     () =>
       order.filter((id) => !hidden.includes(id) && colAllowed(id, readOnly)),

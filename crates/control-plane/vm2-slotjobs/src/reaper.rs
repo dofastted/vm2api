@@ -516,13 +516,7 @@ impl DeadSlotReaper {
             .records
             .list()
             .iter()
-            .filter(|vm| {
-                vm.get("lifecycle")
-                    .and_then(|l| l.get("state"))
-                    .and_then(JsValue::as_str)
-                    != Some("retiring")
-                    && sanitize(vm.get("auto_stop")).is_some_and(|a| pending_due(&a, started))
-            })
+            .filter(|vm| sanitize(vm.get("auto_stop")).is_some_and(|a| pending_due(&a, started)))
             .cloned()
             .collect();
         if self.d.concurrency <= 1 {

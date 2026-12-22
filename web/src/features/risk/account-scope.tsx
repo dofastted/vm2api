@@ -92,7 +92,7 @@ function Chip({
 
 /**
  * 风控的账号范围，独立于当前关卡。按平台+套餐收窄，可收起。
- * 全空 = 默认检查 Anthropic 和 Google 账号（以平台开关为准）。指定账号和勾选是并集。
+ * 全空 = 只有 Anthropic 账号进关卡（另看两个平台开关）。指定账号和勾选是并集。
  */
 export function AccountScopeSettings({
   onDirtyChange,
@@ -193,7 +193,7 @@ export function AccountScopeSettings({
       <CollapsibleContent className='space-y-6 border-t px-4 py-4'>
         <p className='text-xs leading-5 text-muted-foreground'>
           选定账号后才判断范围，对全部风控生效：封禁、拒答缓存、硬规则、限速、重复请求和
-          JEV。都不选时默认检查 Anthropic（Claude）和 Google 账号，OpenAI、Google
+          JEV。都不选 = 默认仅对 Anthropic（Claude）账号生效，OpenAI、Google
           看各自的平台开关，第三方 API
           渠道不检查；勾选套餐（或「全部」）或指定账号后仅命中的账号生效，两者取并集。范围外的账号不拦截，也不写入风控记录。
         </p>
