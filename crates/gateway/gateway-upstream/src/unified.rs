@@ -219,8 +219,9 @@ use lifecycle::{
 };
 pub(crate) use lifecycle::{KeepaliveTarget, StreamKeepalive};
 pub use lifecycle::{
-    PreCommitKeepalivePlan, effective_pre_commit_deadline_ms, encode_pre_commit_stream_error,
-    gemini_first_byte_budget_ms, keepalive_pre_commit_deadline_ms, plan_pre_commit_keepalive,
+    PreCommitKeepalivePlan, UnifiedIngress, effective_pre_commit_deadline_ms,
+    encode_pre_commit_stream_error, gemini_first_byte_budget_ms, keepalive_pre_commit_deadline_ms,
+    plan_pre_commit_keepalive,
 };
 pub use pre_dispatch::selected_scope_account;
 pub use request_prep::{
@@ -391,7 +392,7 @@ impl FailoverRunner {
 
     pub async fn execute_unified_with_replay(
         &self,
-        ctx: UnifiedRequestContext,
+        ingress: impl Into<UnifiedIngress>,
         ingress_started_at: Option<Instant>,
         ingress_deadline: Option<Instant>,
         inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
@@ -399,7 +400,7 @@ impl FailoverRunner {
         ws_replay: Option<ResponseMetadata>,
     ) -> Result<UnifiedExecutionOutcome, GatewayError> {
         self.execute_unified_admitted(
-            ctx,
+            ingress,
             ingress_started_at,
             ingress_deadline,
             inflight_token,
@@ -413,7 +414,7 @@ impl FailoverRunner {
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_unified_admitted(
         &self,
-        ctx: UnifiedRequestContext,
+        ingress: impl Into<UnifiedIngress>,
         ingress_started_at: Option<Instant>,
         ingress_deadline: Option<Instant>,
         inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
@@ -421,12 +422,13 @@ impl FailoverRunner {
         ws_replay: Option<ResponseMetadata>,
         quota_hint_clear: bool,
     ) -> Result<UnifiedExecutionOutcome, GatewayError> {
+        let ingress = ingress.into();
         let started_at = Instant::now();
         let mut cancel_guard = ClientCancelDropGuard::new(
             Arc::clone(self.engine()),
             Arc::clone(self.log_sink()),
             self.observability().cloned(),
-            &ctx,
+            ingress.context(),
             started_at,
         )
         .with_billing(
@@ -437,7 +439,7 @@ impl FailoverRunner {
         // Box the large unified state machine off caller async frames so deep
         // multi-turn callers and Axum handlers stay well within default thread stacks.
         let res = Box::pin(self.execute_unified_inner(
-            ctx,
+            ingress,
             started_at,
             ingress_started_at,
             ingress_deadline,
@@ -455,7 +457,7 @@ impl FailoverRunner {
     #[allow(clippy::too_many_arguments)]
     async fn execute_unified_inner(
         &self,
-        ctx: UnifiedRequestContext,
+        ingress: UnifiedIngress,
         started_at: Instant,
         ingress_started_at: Option<Instant>,
         ingress_deadline: Option<Instant>,
@@ -465,7 +467,8 @@ impl FailoverRunner {
         quota_hint_clear: bool,
         cancel_state: &mut ClientCancelDropState,
     ) -> Result<UnifiedExecutionOutcome, GatewayError> {
-        let inbound_proto = ctx.endpoint_kind.wire_protocol();
+        let inbound_proto = ingress.context().endpoint_kind.wire_protocol();
+        let (ctx, parsed) = ingress.into_parts();
         tracing::debug!(target: "gateway_dispatch::unified", request_id = %ctx.request_id);
 
         let pre_dispatch::PreDispatchIngressState {
@@ -503,7 +506,14 @@ impl FailoverRunner {
             gemini_ban_model,
             gemini_ban_session_id,
         } = match self
-            .run_pre_dispatch_ingress(&ctx, inbound_proto, started_at, cancel_state, ws_replay)
+            .run_pre_dispatch_ingress(
+                &ctx,
+                inbound_proto,
+                parsed,
+                started_at,
+                cancel_state,
+                ws_replay,
+            )
             .await?
         {
             pre_dispatch::PreDispatchIngressOutcome::ShortCircuit(outcome) => return Ok(outcome),

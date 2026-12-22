@@ -71,13 +71,15 @@ async fn reset_locked(cx: &CommitCtx, id: &str) -> Response {
     };
     // `assignComputerFingerprint` throws when kin-computer fails; the route has no catch, so
     // server.mjs answers its generic 500 and nothing is written (P6-17).
-    let generated = match cx.lc.deps.identity.computer_pack(&prev_obj) {
+    let mut generated = match cx.lc.deps.identity.computer_pack(&prev_obj) {
         Ok(g) => g,
         Err(e) => {
             tracing::warn!(vm = id, code = %e.code, "reset-fingerprint: computer pack failed: {}", e.message);
             return crate::response::internal_error();
         }
     };
+    // Only the kernel restarts below; the guest keeps the user it was created with.
+    vm2_slot::kind::keep_guest_user(&prev_obj, &mut generated);
     let physical = {
         let g = generated
             .get("guest_machine_id")

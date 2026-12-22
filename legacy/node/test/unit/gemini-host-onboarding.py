@@ -1443,7 +1443,62 @@ def test_periodic_model_pull_rechecks_binding_before_token_and_catalog_writes():
             assert "call_models" not in host.environments[ENV_ID]
 
 
+def test_usage_timeout_persists_rotation_before_home_cleanup():
+    with (
+        tempfile.TemporaryDirectory(prefix="gemini-usage-") as tmp,
+        tempfile.TemporaryDirectory() as home,
+        patch.object(host_mod, "check_root_owned"),
+    ):
+        host = make_host(Path(tmp), {ENV_ID: env_record(ENV_ID, 0)})
+        profile = Path(tmp) / ENV_ID / PROFILE_A / account_mod.TOKEN_DIR / host_mod.TOKEN_NAME
+        child = Path(home) / account_mod.TOKEN_DIR / host_mod.TOKEN_NAME
+        for path in (profile, child):
+            path.parent.mkdir(parents=True)
+        host_mod.private_json(profile, {"token": {"access_token": ACCESS, "refresh_token": REFRESH}})
+        rotated = {"access_token": "synthetic-new", "refresh_token": "1//synthetic-rotated",
+                   "expiry": "2100-01-01T00:00:00.456Z"}
+        events = []
+
+        def poll():
+            host_mod.private_json(child, {"token": rotated})
+            return {"state": "running"}
+
+        def close():
+            events.append("close")
+            child.unlink()
+
+        run = SimpleNamespace(directory=Path(home), poll=poll, close=close,
+                              _kill_proc=lambda: events.append("stop"))
+
+        # Use the fixture owner's uid for both profiles and keep real file validation and writes.
+        def token_directory(path, *, host_uid):
+            if path == run.directory:
+                events.append("sync")
+            return account_mod.token_directory(path)
+
+        with (
+            patch.object(host, "env_uid", return_value=os.getuid()),
+            patch.object(host_mod, "token_directory", side_effect=token_directory),
+            patch.object(host_mod.os, "fchown"),
+            patch.object(host, "_start_usage_probe_run", return_value=run),
+            patch.object(host_mod.time, "monotonic", side_effect=[1000.0, 1006.0]),
+        ):
+            try:
+                host.request("usage-probe", {"id": ENV_ID, "proxy_url": PROXY, "timeout_ms": 5000})
+            except host_mod.Failure as error:
+                assert (error.status, error.code) == (504, "gemini_inference_timeout")
+            else:
+                raise AssertionError("usage timeout must return 504")
+        assert events == ["stop", "sync", "close"], events
+        assert json.loads(profile.read_bytes())["token"] == rotated
+        account = json.loads(host.state_file.read_bytes())[ENV_ID]["account"]
+        assert account["expires_at"] == rotated["expiry"]
+        assert account["usage_probe_error"]["code"] == "gemini_inference_timeout"
+        host.close()
+
+
 if __name__ == "__main__":
+    test_usage_timeout_persists_rotation_before_home_cleanup()
     test_periodic_refresh_keeps_inventory_live_and_discards_stale_results()
     test_periodic_model_pull_rechecks_binding_before_token_and_catalog_writes()
     test_admission_during_environment_save()
