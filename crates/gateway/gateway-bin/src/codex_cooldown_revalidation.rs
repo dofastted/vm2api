@@ -1,7 +1,5 @@
 //! `#4190` Codex quota cooldown out-of-band revalidation monitor.
 //!
-//! 1:1 port of `src/lib/scheduler/quota-cooldown-revalidation.mjs`.
-//!
 //! Periodically revalidates active `codex_vm` `quota_exhausted` node cooldowns on the Leader
 //! using the read-only `query_openai_quota_for_slot` probe and clears a cooldown ONLY when
 //! all five guards hold:
@@ -9,9 +7,8 @@
 //! 2. Respects `min_remaining_secs`, `min_penalty_age_secs`, per-slot `recheck_backoff_secs`
 //!    after conclusive negative answers (`window_full` / `window_limited`), serial execution
 //!    (`concurrency = 1`), `max_per_tick`, and 60s probe timeout.
-//! 3. Sample validity: `ok == true`, snapshot has finite `primary_used_percent < 100` &
-//!    `secondary_used_percent < 100`, parseable `updated_at` strictly `> penalty_since_ms`,
-//!    and neither `quota.status_5h` nor `quota.status_7d` is `"limited"`.
+//! 3. Require a complete, fresh sample (two readings or an explicit weekly-only primary).
+//!    Unless fresh spendable credits apply, no window may be full or limited.
 //! 4. Re-read active penalty immediately before `unrest`: clears only while `reason == "quota_exhausted"`
 //!    and `until` still matches the penalty that was verified.
 //! 5. Hot-configurable via `routing.quota_cooldown_revalidation` and strictly Leader-only.
@@ -22,7 +19,7 @@ use compact_str::CompactString;
 use gateway_upstream::quota_headers::CodexCreditsHeaders;
 use parking_lot::Mutex;
 use scheduler_core::SchedulerEngine;
-use scheduler_proto::codex_quota::{QuotaField, Stamped};
+use scheduler_proto::codex_quota::{QuotaField, Stamped, WINDOW_7D_MINUTES};
 use scheduler_proto::{
     NodeKey, NodeTelemetryUpdate, NodeType, TelemetryBatchRequest, TelemetrySource,
 };
@@ -624,7 +621,7 @@ fn sample_has_spendable_credits(sample: &QuotaSample, now_ms: i64) -> bool {
     now_ms.saturating_sub(fetched_at_ms) <= ttl_ms
 }
 
-/// 1:1 port of `evaluateQuotaCooldownSample`, plus fresh spendable Codex credits early-clear.
+/// Evaluate a cooldown sample, including the fresh spendable credits early-clear.
 pub fn evaluate_quota_cooldown_sample(
     sample: &QuotaSample,
     penalty_since_ms: Option<i64>,
@@ -647,7 +644,19 @@ pub fn evaluate_quota_cooldown_sample_at(
     };
     let primary = num_val(snapshot.get("primary_used_percent"));
     let secondary = num_val(snapshot.get("secondary_used_percent"));
-    let (Some(primary), Some(secondary)) = (primary, secondary) else {
+    // WHAM can return just a weekly primary. A partial second window is not
+    // evidence of a single-window account; never infer a missing window from zero.
+    let weekly_only = primary.is_some_and(|p| p >= 0.0)
+        && num_val(snapshot.get("primary_window_minutes")) == Some(WINDOW_7D_MINUTES as f64)
+        && [
+            "secondary_used_percent",
+            "secondary_window_minutes",
+            "secondary_reset_at",
+            "secondary_reset_after_seconds",
+        ]
+        .iter()
+        .all(|key| snapshot.get(*key).is_none_or(Value::is_null));
+    if primary.is_none() || (secondary.is_none() && !weekly_only) {
         return QuotaCooldownDecision {
             clear: false,
             reason: "window_missing".to_owned(),
@@ -673,7 +682,7 @@ pub fn evaluate_quota_cooldown_sample_at(
             reason: "credits_spendable".to_owned(),
         };
     }
-    if primary >= 100.0 || secondary >= 100.0 {
+    if primary.is_some_and(|p| p >= 100.0) || secondary.is_some_and(|p| p >= 100.0) {
         return QuotaCooldownDecision {
             clear: false,
             reason: "window_full".to_owned(),
@@ -2814,6 +2823,73 @@ mod tests {
 
         assert_eq!(seeded, 0);
         assert_eq!(live_node(&engine).quota_util_5h_pct, 0.0);
+    }
+
+    #[test]
+    fn weekly_only_refresh_reopens_the_gate_and_allows_cooldown_recovery() {
+        let (engine, clock) = boot_codex_engine_with_clock();
+        let before = engine.now_ms();
+        push_passive_reading(&engine, 0.0, 100.0, None, Some(before + 41 * 3_600_000));
+        assert!(
+            live_node(&engine)
+                .restrict_reasons
+                .contains(&scheduler_proto::RestrictReason::QuotaGateReached)
+        );
+        clock.advance_ms(1_000);
+        let now = engine.now_ms() as i64;
+        let (_, usage) = crate::cp_routes::vm_codex::build_extra_and_usage(
+            &json!({"primary_window": {
+                "used_percent": 0, "limit_window_seconds": 604800, "reset_after_seconds": 604800
+            }}),
+            now,
+        );
+        let sample = extract_quota_sample(&json!({"ok": true, "usage": usage})).unwrap();
+        assert!(push_persisted_quota_reading(
+            &engine, "vm-test", &usage, None, now
+        ));
+        let node = live_node(&engine);
+        assert_eq!(node.quota_util_7d_pct, 0.0);
+        assert_eq!(node.quota_reset_7d_at_ms, Some(now as u64 + 604_800_000));
+        assert!(!node.restricted);
+        let decision = evaluate_quota_cooldown_sample_at(&sample, Some(before as i64), now);
+        assert!(decision.clear, "{}", decision.reason);
+    }
+
+    #[test]
+    fn weekly_revalidation_keeps_incomplete_stale_and_limited_samples_closed() {
+        let now = 1_700_000_000_000;
+        let check = |patch: Value, status: &str, at| {
+            let mut snapshot = json!({"primary_window_minutes": 10080, "primary_used_percent": 0});
+            snapshot
+                .as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            let sample = QuotaSample {
+                snapshot: Some(snapshot),
+                quota: Some(json!({"status_7d": status})),
+                credits: None,
+                updated_at_ms: Some(at),
+            };
+            let decision = evaluate_quota_cooldown_sample_at(&sample, Some(now - 1), now);
+            assert!(!decision.clear);
+            decision.reason
+        };
+        for partial in [
+            json!({"primary_window_minutes": 300}),
+            json!({"primary_window_minutes": null}),
+            json!({"primary_used_percent": null}),
+            json!({"secondary_window_minutes": 300}),
+            json!({"secondary_reset_after_seconds": 600}),
+            json!({"secondary_used_percent": "unknown"}),
+        ] {
+            assert_eq!(check(partial, "ok", now), "window_missing");
+        }
+        assert_eq!(check(json!({}), "ok", now - 1), "sample_stale");
+        assert_eq!(check(json!({}), "limited", now), "window_limited");
+        assert_eq!(
+            check(json!({"primary_used_percent": 100}), "ok", now),
+            "window_full"
+        );
     }
 
     #[test]

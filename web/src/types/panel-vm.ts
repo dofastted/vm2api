@@ -1056,7 +1056,7 @@ export type Vm = {
   fable_cooldown_until?: number
   fable_cooldown_reason?: string
   fable_inflight?: number
-  /** 每账号 Fable 并发上限，取自 `routing.concurrency.fable_max_per_account`（VM 级回落值）。 */
+  /** 兼容旧面板的字段。Fable 与其他模型共用账号并发。 */
   fable_max?: number
   schedule_disabled_reason?: string
   container?: string

@@ -8,7 +8,6 @@ import type {
 } from '@/types/panel-vm'
 import type { StatusTone } from '@/types/status'
 import {
-  fableCap,
   fableCardInfo,
   type ConcurrencyInfo,
   type RpmInfo,
@@ -206,7 +205,7 @@ export function VmStatusBoard(props: Props) {
   } = props
   const verdict = slotVerdict(vm, kernel, proxy)
   const proxyH = proxyHealthOf(vm, proxy)
-  const fable = fableCardInfo(vm, fableCap(undefined))
+  const fable = fableCardInfo(vm)
   const windows = vmWindows(vm, now)
   const weeklyOnly = codexWindowMode(vm) === 'weekly_only'
   const five = windows.find((w) => w.key === '5h')

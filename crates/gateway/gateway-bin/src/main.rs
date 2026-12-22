@@ -86,6 +86,20 @@ async fn run_schema_migrations(cfg: &GatewayConfig) -> Result<(), Box<dyn std::e
     Ok(())
 }
 
+// A hosted Node child only starts *after* the embedded scheduler reads its state.
+// Use the shared migration ledger and advisory lock before opening the store; Node
+// then sees an up-to-date schema. Leave external Node and pure proxy mode alone.
+async fn prepare_gateway_schema(
+    cfg: &GatewayConfig,
+    ownership: &RouteOwnership,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let hosted_dataplane = cfg.manage_node && cfg.dataplane_mode != DataplaneMode::Off;
+    if !ownership.needs_node() || ownership.any_control_plane_rust() || hosted_dataplane {
+        run_schema_migrations(cfg).await?;
+    }
+    Ok(())
+}
+
 async fn run_gateway(
     cfg: GatewayConfig,
     route_ownership: Arc<RouteOwnership>,
@@ -126,12 +140,7 @@ async fn run_gateway(
         }
     }
 
-    // 0. PostgreSQL schema migrations when no Node control plane runs them first (Node's
-    //    `database.mjs` applies them on boot). Before any store hydration, background job or
-    //    Node child, so an empty database is fully migrated before anything reads it.
-    if !route_ownership.needs_node() || route_ownership.any_control_plane_rust() {
-        run_schema_migrations(&cfg).await?;
-    }
+    prepare_gateway_schema(&cfg, &route_ownership).await?;
 
     // 1. Wire concrete `gateway-{store,risk,proto,upstream}` runtime and background supervisors.
     let mut wired = match WiredGatewayRuntime::open_with_handover(
@@ -582,4 +591,32 @@ async fn run_gateway(
 
     let _ = server_handle.await;
     Ok(())
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn hosted_node_cannot_skip_a_failed_schema_check_before_hydration() {
+        let ownership = RouteOwnership::embedded_default();
+        let mut cfg = GatewayConfig {
+            // Invalid locally: no DB, child process or network access required.
+            database_url: Some("postgresql://[invalid".into()),
+            manage_node: true,
+            ..Default::default()
+        };
+        for mode in [DataplaneMode::Anthropic, DataplaneMode::All] {
+            cfg.dataplane_mode = mode;
+            for standby in [false, true] {
+                cfg.standby_start = standby;
+                assert!(prepare_gateway_schema(&cfg, &ownership).await.is_err());
+            }
+        }
+        cfg.dataplane_mode = DataplaneMode::Off;
+        prepare_gateway_schema(&cfg, &ownership).await.unwrap();
+        cfg.dataplane_mode = DataplaneMode::All;
+        cfg.manage_node = false;
+        prepare_gateway_schema(&cfg, &ownership).await.unwrap();
+    }
 }
