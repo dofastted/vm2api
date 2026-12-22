@@ -9,6 +9,7 @@ import { apiKeysQueryOptions } from './queries'
 const keysLoadingState = vi.hoisted(() => ({
   role: 'user' as 'admin' | 'user',
   keysLoading: false,
+  platforms: ['anthropic'],
   capturedQueries: [] as Array<{
     queryKey: readonly unknown[]
     enabled?: boolean
@@ -108,7 +109,7 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
                     scope_summary: {
                       kind: 'new',
                       access_mode: 'scoped',
-                      platforms: ['anthropic'],
+                      platforms: keysLoadingState.platforms,
                       owner_id: null,
                       pool_ids: [],
                       pools: [],
@@ -226,6 +227,17 @@ describe('keys VM list enabled guard (§4.6 ⑤)', () => {
     )
     expect(loadedHtml).toContain('Tenant Key')
     expect(loadedHtml).not.toContain('data-slot="skeleton"')
+  })
+
+  it('says so when a key has no resource left', () => {
+    keysLoadingState.platforms = []
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <KeysPage />
+      </QueryClientProvider>
+    )
+    keysLoadingState.platforms = ['anthropic']
+    expect(html).toContain('没有可用资源，请求都会被拒绝')
   })
 })
 

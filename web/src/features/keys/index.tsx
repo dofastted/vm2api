@@ -931,6 +931,12 @@ function ScopeTags({ item }: { item: ApiKeyItem }) {
         {view.text}
       </div>
     )
+  if (!view.all && !view.platforms.length && !view.pools.length)
+    return (
+      <span className='text-xs text-(--status-caution)'>
+        没有可用资源，请求都会被拒绝
+      </span>
+    )
   return (
     <div className='flex flex-wrap items-center gap-1.5'>
       {view.all ? (
