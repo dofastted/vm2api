@@ -410,6 +410,12 @@ pub fn clear_recoverable(
     if let Some(held) = state.entries.get(&key) {
         let should_clear = match held.current.code {
             AuthRejected | BanSuspected => true,
+            Reauth
+                if state.channel == Channel::GeminiNative
+                    && held.current.source == Source::Inference =>
+            {
+                true
+            }
             AccountBanned | CredentialRevoked | Reauth | VerifyAccount | LocationUnsupported
             | ClientUnsupported | AccountIneligible => clear_ban,
             _ => false,
@@ -475,6 +481,15 @@ fn accept(
         code: signal.code,
         observed_at_ms,
     };
+    // An in-flight success may clear a passive latch, never an explicit rejection.
+    if state.channel == Channel::GeminiNative
+        && matches!(signal.code, InferenceSucceeded | CredentialValidated)
+        && state.entries.get(&key).is_some_and(|entry| {
+            entry.current.code == Reauth && entry.current.source == Source::Inference
+        })
+    {
+        return;
+    }
     if state
         .entries
         .get(&key)
