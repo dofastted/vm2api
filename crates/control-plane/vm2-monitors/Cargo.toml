@@ -16,6 +16,7 @@ publish.workspace = true
 # - vm2-slot: slot records (JsObject), naming, kinds.
 [dependencies]
 base64.workspace = true
+futures-util.workspace = true
 gateway-proto.workspace = true
 http.workspace = true
 parking_lot.workspace = true

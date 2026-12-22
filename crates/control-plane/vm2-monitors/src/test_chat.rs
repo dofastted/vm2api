@@ -820,8 +820,44 @@ fn terminal_responses_failure(code: &str, message: String, mut base: Consumed) -
     base
 }
 
+// Test chat normally renders all text. A graded probe must exclude intermediate commentary.
+fn final_message(item: &Value) -> Option<String> {
+    if item["type"].as_str().is_some_and(|t| t != "message")
+        || item["role"].as_str().is_some_and(|r| r != "assistant")
+        || item["phase"].as_str().is_some_and(|p| p != "final_answer")
+        || item["status"].as_str().is_some_and(|s| s != "completed")
+    {
+        return None;
+    }
+    let content = item["content"].as_array()?;
+    Some(
+        content
+            .iter()
+            .filter(|part| part["type"] == "output_text")
+            .filter_map(|part| part["text"].as_str())
+            .collect(),
+    )
+}
+
+fn final_response_text(response: &Value) -> Option<String> {
+    if let Some(output) = response["output"]
+        .as_array()
+        .filter(|items| !items.is_empty())
+    {
+        // Structured output is authoritative even if it contains only reasoning or a refusal.
+        return Some(
+            output
+                .iter()
+                .rev()
+                .find_map(final_message)
+                .unwrap_or_default(),
+        );
+    }
+    response["output_text"].as_str().map(str::to_owned)
+}
+
 /// `consumeResponsesResponse(res, { requireTerminal })`.
-fn consume_responses(reply: &ChatReply, require_terminal: bool) -> Consumed {
+fn consume_responses(reply: &ChatReply, require_terminal: bool, final_only: bool) -> Consumed {
     let text_body = String::from_utf8_lossy(&reply.body).into_owned();
     let st = reply.status;
     if !(200..300).contains(&st) {
@@ -848,7 +884,11 @@ fn consume_responses(reply: &ChatReply, require_terminal: bool) -> Consumed {
     let ct = reply.content_type.to_lowercase();
     if !ct.contains("text/event-stream") && !ct.contains("text/plain") {
         let body = serde_json::from_str::<Value>(&text_body).unwrap_or(Value::Null);
-        let text = extract_responses_text(&body);
+        let text = if final_only {
+            final_response_text(&body).unwrap_or_default()
+        } else {
+            extract_responses_text(&body)
+        };
         let usage = body
             .get("usage")
             .filter(|v| truthy(Some(v)))
@@ -871,7 +911,7 @@ fn consume_responses(reply: &ChatReply, require_terminal: bool) -> Consumed {
             .unwrap_or(Value::Null);
         if require_terminal {
             let raw_st = body.get("status").and_then(Value::as_str).unwrap_or("");
-            if raw_st != "completed" {
+            if raw_st != "completed" || truthy(body.get("error")) {
                 let (code, msg) = if raw_st == "incomplete" {
                     (
                         "response_incomplete",
@@ -925,6 +965,7 @@ fn consume_responses(reply: &ChatReply, require_terminal: bool) -> Consumed {
     let mut last_err: Option<Value> = None;
     let mut stop_reason = Value::Null;
     let mut saw_completed_terminal = false;
+    let mut final_item = None;
     let mut terminal_fail: Option<(&'static str, String)> = None;
 
     for line in text_body.split('\n') {
@@ -937,12 +978,27 @@ fn consume_responses(reply: &ChatReply, require_terminal: bool) -> Consumed {
             continue;
         }
         let Ok(ev) = serde_json::from_str::<Value>(raw) else {
+            if final_only {
+                terminal_fail = Some(("response_incomplete", "invalid SSE data".into()));
+            }
             continue;
         };
         if !ev.is_object() {
             continue;
         }
         let ty = ev.get("type").and_then(Value::as_str).unwrap_or("");
+        if final_only {
+            if saw_completed_terminal {
+                terminal_fail = Some(("response_incomplete", "data after completion".into()));
+            }
+            if ty == "response.output_item.added" && ev["item"]["type"] == "message" {
+                // Do not fall back to partial deltas from an unfinished message.
+                final_item = Some(String::new());
+            }
+            if ty == "response.output_item.done" && ev["item"]["type"] == "message" {
+                final_item = Some(final_message(&ev["item"]).unwrap_or_default());
+            }
+        }
         if ty == "response.output_text.delta" {
             let delta = ev
                 .get("delta")
@@ -953,6 +1009,12 @@ fn consume_responses(reply: &ChatReply, require_terminal: bool) -> Consumed {
             continue;
         }
         if ty == "response.incomplete" {
+            if require_terminal {
+                terminal_fail = Some((
+                    "response_incomplete",
+                    "upstream response.incomplete".to_owned(),
+                ));
+            }
             if let Some(resp) = ev.get("response").filter(|v| v.is_object()) {
                 if truthy(resp.get("id")) {
                     response_id = resp["id"].clone();
@@ -968,12 +1030,6 @@ fn consume_responses(reply: &ChatReply, require_terminal: bool) -> Consumed {
                     .filter(|v| truthy(Some(v)))
                     .cloned()
                     .unwrap_or_else(|| json!("incomplete"));
-                if require_terminal {
-                    terminal_fail = Some((
-                        "response_incomplete",
-                        "upstream response.incomplete".to_owned(),
-                    ));
-                }
                 continue;
             }
         }
@@ -988,9 +1044,14 @@ fn consume_responses(reply: &ChatReply, require_terminal: bool) -> Consumed {
                 if truthy(resp.get("usage")) {
                     usage = resp["usage"].clone();
                 }
-                let completed = extract_responses_text(resp);
-                if !completed.is_empty() && text.is_empty() {
-                    text = completed;
+                if final_only {
+                    if let Some(final_text) =
+                        final_response_text(resp).or_else(|| final_item.take())
+                    {
+                        text = final_text;
+                    }
+                } else if text.is_empty() {
+                    text = extract_responses_text(resp);
                 }
                 let raw_status = resp.get("status").and_then(Value::as_str).unwrap_or("");
                 stop_reason = if raw_status.is_empty() {
@@ -999,7 +1060,7 @@ fn consume_responses(reply: &ChatReply, require_terminal: bool) -> Consumed {
                     json!(raw_status)
                 };
                 if require_terminal {
-                    if raw_status == "completed" {
+                    if raw_status == "completed" && !truthy(resp.get("error")) {
                         saw_completed_terminal = true;
                     } else if raw_status == "incomplete" {
                         terminal_fail = Some((
@@ -1676,10 +1737,15 @@ pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) 
         body: inbound.clone(),
         timeout_ms,
     };
+    let final_only = is_codex
+        && i.require_codex_terminal
+        && i.extra_headers.iter().any(|(k, v)| {
+            *k == "x-session-id" && v.starts_with(crate::openai_degraded::QUESTION_SESSION_PREFIX)
+        });
     let consumed = match transport.send(&req).await {
         Ok(reply) => {
             if is_codex {
-                consume_responses(&reply, i.require_codex_terminal)
+                consume_responses(&reply, i.require_codex_terminal, final_only)
             } else {
                 consume(&reply)
             }
@@ -1701,7 +1767,7 @@ pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) 
         },
     };
     let duration = now() - started;
-    let text = if !consumed.text.is_empty() {
+    let text = if final_only || !consumed.text.is_empty() {
         consumed.text.clone()
     } else {
         extract_text(Some(&consumed.body))
@@ -1859,7 +1925,7 @@ pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) 
         "status": consumed.status,
         "stop_reason": stop,
         "usage": usage,
-        "text": if text.is_empty() { Value::Null } else { json!(vm2_core::jscompat_local::utf16_prefix(&text, 4000)) },
+        "text": if text.is_empty() { Value::Null } else if final_only { json!(text) } else { json!(vm2_core::jscompat_local::utf16_prefix(&text, 4000)) },
         "body": if consumed.ok { consumed.body.clone() } else { Value::Null },
         "error": if consumed.ok { Value::Null } else { err },
         "duration_ms": duration,
@@ -2414,6 +2480,97 @@ mod tests {
         .await;
         assert_eq!(unauth["ok"], false);
         assert_eq!(unauth["error"]["code"], "oauth_unauthorized");
+    }
+
+    #[test]
+    fn question_probe_excludes_reasoning_commentary_and_unfinished_output() {
+        let mut reply = ChatReply {
+            status: 200,
+            headers: Map::new(),
+            content_type: "text/event-stream".into(),
+            body: b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"21\"}\n\n".to_vec(),
+        };
+        assert!(!consume_responses(&reply, true, true).ok);
+        reply.body.extend_from_slice(
+            b"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+        );
+        assert_eq!(consume_responses(&reply, true, true).text, "21");
+        reply.content_type = "application/json".into();
+        reply.body = json!({"status":"completed", "output_text":"21", "output":[
+            {"type":"reasoning", "content":[{"type":"output_text", "text":"21"}]},
+            {"type":"message", "phase":"commentary", "content":[{"type":"output_text", "text":"21"}]}
+        ]}).to_string().into_bytes();
+        assert!(consume_responses(&reply, true, true).text.is_empty());
+    }
+
+    #[tokio::test]
+    async fn question_probe_only_grades_completed_final_assistant_text() {
+        let vm = codex_vm(true);
+        let policy = ModelPolicy::new(json!({ "models": {} }));
+        let gpt = gpt_policy_doc();
+        let sid = "audio-probe-question-vm-cx1-uuid";
+        let transport = FakeTransport {
+            seen: Mutex::new(Vec::new()),
+            reply: Ok(ChatReply {
+                status: 200,
+                headers: Map::new(),
+                content_type: "text/event-stream".into(),
+                body: concat!(
+                    "data: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"21\"}\n\n",
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"21\"}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[",
+                    "{\"type\":\"reasoning\",\"content\":[{\"type\":\"output_text\",\"text\":\"21\"}]},",
+                    "{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"22\"}]}]}}\n\n"
+                ).as_bytes().to_vec(),
+            }),
+        };
+        let out = run_vm_test_chat(
+            ChatInputs {
+                vm: Some(&vm),
+                vm_id: "vm-cx1",
+                routing: &json!({}),
+                policy: &policy,
+                gpt_policy: Some(&gpt),
+                api_key: "test",
+                model: "gpt-6.3-astra",
+                prompt: "一道题",
+                max_tokens: None,
+                reasoning_effort: Some("low"),
+                timeout_ms: Some(&json!(31000)),
+                extra_headers: &[("x-session-id", sid), ("session-id", sid)],
+                now: &|| 1_700_000_000_000,
+                default_model: None,
+                codex_has_credential: Some(true),
+                codex_catalog_version: None,
+                require_codex_terminal: true,
+                extra_input_content: None,
+                skip_model_policy_check: true,
+            },
+            &transport,
+        )
+        .await;
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["text"], "22");
+        let seen = transport.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let req = &seen[0];
+        assert_eq!(
+            req.body["input"][0]["content"],
+            json!([{"type":"input_text","text":"一道题"}])
+        );
+        assert_eq!(req.body["model"], "gpt-6.3-astra");
+        assert_eq!(req.timeout_ms, 31000);
+        for (k, v) in [
+            ("x-kin-vm", "vm-cx1"),
+            ("x-session-id", sid),
+            ("session-id", sid),
+        ] {
+            assert!(
+                req.headers
+                    .iter()
+                    .any(|(key, value)| key == k && value == v)
+            );
+        }
     }
 
     #[tokio::test]
