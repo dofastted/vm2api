@@ -1618,7 +1618,11 @@ impl RustTopologyController {
         let slot_env = SlotEnv::from_process();
         let run_root = slot_env.trimmed("KIN_SLOT_RUN_ROOT");
         let initial_ver = engine.config_snapshot().config_version();
-        engine.begin_startup_hydration();
+        // Embedded callers may have already supplied a complete bootstrap. A failed
+        // gather installs nothing, so that graph can continue serving until replacement.
+        if !engine.is_control_plane_bootstrapped() || !engine.health().bootstrapped {
+            engine.begin_startup_hydration();
+        }
         Self {
             inner: Arc::new(RustTopologyInner {
                 project_root,
@@ -2248,6 +2252,10 @@ impl RustTopologyController {
         };
         let node_count = snap.nodes.len();
         let pool_count = snap.pools.len();
+        let first = self.inner.last.lock().is_none();
+        if first {
+            self.inner.engine.begin_startup_hydration();
+        }
         let res = self.inner.engine.sync_config(ConfigSyncRequest {
             config_version: next_ver,
             config_snapshot: snap,
@@ -2273,7 +2281,6 @@ impl RustTopologyController {
                 .store(res.config_version, Ordering::Release);
             // The persisted penalties and credential locks need the installed Codex grants.
             // `last` is set only after hydration succeeds, including a late first config retry.
-            let first = self.inner.last.lock().is_none();
             if first
                 && let Err(error) = self
                     .inner
