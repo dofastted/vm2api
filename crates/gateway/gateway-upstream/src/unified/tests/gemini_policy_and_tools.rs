@@ -2969,6 +2969,7 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         ..Default::default()
     };
     let valid_binding = |proxy: &str| scheduler_proto::GeminiTurnBinding {
+        credential_generation: None,
         api_key: false,
         resources: vec![crate::gemini_turn::digest(&format!("proxy:{proxy}"))],
     };
@@ -3525,6 +3526,7 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         bindings.insert(
             "gemini_env:genv-a".into(),
             scheduler_proto::GeminiTurnBinding {
+                credential_generation: None,
                 api_key: false,
                 resources: vec![],
             },

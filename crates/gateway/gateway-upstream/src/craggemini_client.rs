@@ -568,6 +568,7 @@ impl CragGeminiClient {
             first_byte_timeout,
             stream_idle_timeout,
             target.as_ref(),
+            binding.and_then(|b| b.credential_generation.as_deref()),
         );
         let result = match turn.as_mut() {
             Some(guard) => tokio::select! {
@@ -650,6 +651,7 @@ impl CragGeminiClient {
         first_byte_timeout: Duration,
         stream_idle_timeout: Duration,
         target: Option<&(TurnTarget, &str)>,
+        credential_generation: Option<&str>,
     ) -> Result<CragGeminiResponse, GatewayError> {
         let model = outbound
             .payload
@@ -727,6 +729,7 @@ impl CragGeminiClient {
             first_byte_timeout,
             stream_idle_timeout,
             target,
+            credential_generation,
         )
         .await
     }
@@ -742,6 +745,7 @@ impl CragGeminiClient {
         headers: &HeaderMap,
         first_byte_timeout: Duration,
         stream_idle_timeout: Duration,
+        binding: Option<&scheduler_proto::GeminiTurnBinding>,
     ) -> Result<CragGeminiResponse, GatewayError> {
         let op = if kind == "edits" {
             "edits"
@@ -774,6 +778,7 @@ impl CragGeminiClient {
             first_byte_timeout,
             stream_idle_timeout,
             None,
+            binding.and_then(|b| b.credential_generation.as_deref()),
         )
         .await
     }
@@ -789,6 +794,7 @@ impl CragGeminiClient {
         first_byte_timeout: Duration,
         stream_idle_timeout: Duration,
         target: Option<&(TurnTarget, &str)>,
+        credential_generation: Option<&str>,
     ) -> Result<CragGeminiResponse, GatewayError> {
         let internal_token = vm
             .and_then(|v| v.worker_token_file.as_deref())
@@ -937,6 +943,7 @@ impl CragGeminiClient {
                     first_byte_timeout,
                     stream_idle_timeout,
                     target,
+                    credential_generation,
                 )
                 .await;
 
@@ -998,6 +1005,7 @@ impl CragGeminiClient {
                             first_byte_timeout,
                             stream_idle_timeout,
                             target,
+                            credential_generation,
                         )
                         .await;
                 }
@@ -1127,6 +1135,7 @@ impl CragGeminiClient {
         first_byte_timeout: Duration,
         stream_idle_timeout: Duration,
         target: Option<&(TurnTarget, &str)>,
+        credential_generation: Option<&str>,
     ) -> Result<CragGeminiResponse, (GatewayError, bool)> {
         let (mut sender, gate_node) = self
             .dial_gemini_http1_sender(vm, &plan.sock_path)
@@ -1250,10 +1259,16 @@ impl CragGeminiClient {
         }
         // Discovery and cached sockets identify a worker, never an authorization. Check
         // after dialing (including retries) so a stale scheduler snapshot cannot admit it.
-        if plan.from_host_daemon || vm.is_some_and(|v| v.node_key.starts_with("gemini_env:")) {
+        if credential_generation.is_some()
+            || plan.from_host_daemon
+            || vm.is_some_and(|v| v.node_key.starts_with("gemini_env:"))
+        {
             let id = extract_target_env_id(vm, &plan.endpoint_path, extra_headers)
                 .or_else(|| plan.account_id.clone());
-            if let Err(code) = self.host_admission(id.as_deref()).await {
+            if let Err(code) = self
+                .host_admission(id.as_deref(), credential_generation)
+                .await
+            {
                 self.invalidate_target_cache(id.as_deref());
                 if let Some((submission, _)) = target {
                     submission.rejected();
@@ -1623,7 +1638,11 @@ impl CragGeminiClient {
     /// host's own refusal is `gemini_environment_conflict`. A draining or busy host keeps its
     /// code, and a host with no usable answer within the budget is `gemini_admission_unavailable`:
     /// neither is a verdict on the account.
-    async fn host_admission(&self, id: Option<&str>) -> Result<(), &'static str> {
+    async fn host_admission(
+        &self,
+        id: Option<&str>,
+        credential_generation: Option<&str>,
+    ) -> Result<(), &'static str> {
         const DENIED: &str = "gemini_environment_conflict";
         const UNAVAILABLE: &str = "gemini_admission_unavailable";
         let Some(id) = id.filter(|id| !id.is_empty()) else {
@@ -1659,6 +1678,10 @@ impl CragGeminiClient {
             let (status, reply) = read("/infer-admit").await.ok_or(UNAVAILABLE)?;
             match status {
                 StatusCode::OK => {
+                    // A host replacement can commit before the next topology refresh.
+                    if reply["credential_generation"].as_str() != credential_generation {
+                        return Err(DENIED);
+                    }
                     return match reply.get("allowed").and_then(Value::as_bool) {
                         Some(true) => Ok(()),
                         Some(false) => Err(DENIED),
@@ -1675,6 +1698,7 @@ impl CragGeminiClient {
                 return Err(host_failure(status, &env));
             }
             if env.get("id").and_then(Value::as_str) != Some(id)
+                || env["credential_generation"].as_str() != credential_generation
                 || env.get("auth_state").and_then(Value::as_str) != Some("authorized")
             {
                 return Err(DENIED);
@@ -2828,6 +2852,7 @@ mod tests {
         let mut first = sample_gemini_outbound("/internal/v1/accounts/slot-a/messages");
         let mut other = sample_gemini_outbound("/internal/v1/accounts/slot-b/messages");
         let binding = |name: &str| scheduler_proto::GeminiTurnBinding {
+            credential_generation: None,
             resources: vec![digest(name)],
             api_key: false,
         };
@@ -3006,6 +3031,7 @@ mod tests {
                 &img_hdrs,
                 Duration::from_secs(3),
                 Duration::from_secs(3),
+                None,
             )
             .await
             .expect("images per-slot daemon dispatch should succeed");
@@ -3386,6 +3412,7 @@ mod tests {
                 &img_hdrs,
                 Duration::from_secs(3),
                 Duration::from_secs(3),
+                None,
             )
             .await
             .expect("legacy images fallback should preserve /internal/v1/images/generations");
@@ -3575,11 +3602,11 @@ mod tests {
         // A single stalled lookup must leave the next environment eligible.
         *mode.lock() = (StatusCode::NOT_FOUND, "{}");
         assert_eq!(
-            client.host_admission(Some("first")).await,
+            client.host_admission(Some("first"), None).await,
             Err("gemini_admission_unavailable")
         );
         *mode.lock() = (StatusCode::OK, r#"{"allowed":true}"#);
-        assert_eq!(client.host_admission(Some("second")).await, Ok(()));
+        assert_eq!(client.host_admission(Some("second"), None).await, Ok(()));
 
         // Two older checks stall on the legacy fallback while another env recovers.
         admits.store(0, Ordering::SeqCst);
@@ -3589,17 +3616,20 @@ mod tests {
                 tokio::task::yield_now().await;
             }
             *mode.lock() = (StatusCode::OK, r#"{"allowed":true}"#);
-            client.host_admission(Some("live")).await
+            client.host_admission(Some("live"), None).await
         };
         let (a, b, live) = tokio::join!(
-            client.host_admission(Some("old-a")),
-            client.host_admission(Some("old-b")),
+            client.host_admission(Some("old-a"), None),
+            client.host_admission(Some("old-b"), None),
             tokio::time::timeout(Duration::from_secs(1), recovery),
         );
         assert_eq!(live.unwrap(), Ok(()));
         assert_eq!(a, Err("gemini_admission_unavailable"));
         assert_eq!(b, Err("gemini_admission_unavailable"));
-        assert_eq!(client.host_admission(Some("still-live")).await, Ok(()));
+        assert_eq!(
+            client.host_admission(Some("still-live"), None).await,
+            Ok(())
+        );
 
         // Only the host's own refusal is `gemini_environment_conflict`; a draining, failing or
         // stalled host is not a verdict on the account.
@@ -3650,7 +3680,10 @@ mod tests {
                 admits.load(Ordering::SeqCst)
             );
             if status == StatusCode::NOT_FOUND {
-                assert_eq!(client.host_admission(Some("another")).await, Err(expected));
+                assert_eq!(
+                    client.host_admission(Some("another"), None).await,
+                    Err(expected)
+                );
                 assert_eq!(
                     admits.load(Ordering::SeqCst),
                     1,
@@ -3658,9 +3691,9 @@ mod tests {
                 );
                 tokio::time::sleep(Duration::from_millis(260)).await;
                 *mode.lock() = (StatusCode::OK, r#"{"allowed":true}"#);
-                assert_eq!(client.host_admission(Some("probe")).await, Ok(()));
+                assert_eq!(client.host_admission(Some("probe"), None).await, Ok(()));
                 assert!(client.admission_backoff.lock().blocked_until.is_none());
-                assert_eq!(client.host_admission(Some("recovered")).await, Ok(()));
+                assert_eq!(client.host_admission(Some("recovered"), None).await, Ok(()));
             }
         }
         assert!(
@@ -4445,6 +4478,7 @@ mod tests {
                 &HeaderMap::new(),
                 Duration::from_secs(5),
                 Duration::from_secs(5),
+                None,
                 None,
             )
             .await

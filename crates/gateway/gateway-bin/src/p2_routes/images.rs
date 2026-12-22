@@ -873,6 +873,7 @@ async fn execute_images_authorized(
                 &fwd_hdrs,
                 fb_timeout.min(hop_rem),
                 idle_timeout.min(hop_rem),
+                node.gemini_binding.as_deref(),
             );
             let dispatch_res = match tokio::time::timeout_at(action_deadline, dispatch_fut).await {
                 Ok(res) => res,

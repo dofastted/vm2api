@@ -36,11 +36,14 @@ pub fn env_enabled(env: &Value) -> bool {
 /// `#geminiTurnBinding(env)` (scheduler-runtime.mjs:2865): `{ api_key: true, resources: [] }` for
 /// an API-key environment, else `{ resources: [] }`.
 pub fn gemini_turn_binding(env: &Value) -> Value {
+    let mut binding = json!({ "resources": [] });
     if env.get("auth_method").and_then(Value::as_str) == Some("api_key") {
-        json!({ "api_key": true, "resources": [] })
-    } else {
-        json!({ "resources": [] })
+        binding["api_key"] = Value::Bool(true);
     }
+    if let Some(generation) = env.get("credential_generation") {
+        binding["credential_generation"] = generation.clone();
+    }
+    binding
 }
 
 pub struct GeminiCtx<'a> {

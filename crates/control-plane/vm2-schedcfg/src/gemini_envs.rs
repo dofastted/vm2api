@@ -303,6 +303,9 @@ pub fn list_environments(raw_envs: &[Value], ctx: &ProjectCtx<'_>) -> Vec<Value>
         ]);
         let mut m = Map::new();
         m.insert("id".into(), json!(id));
+        if let Some(generation) = env.get("credential_generation") {
+            m.insert("credential_generation".into(), generation.clone());
+        }
         if let Some(p) = env.get("proxy_id") {
             m.insert("proxy_id".into(), p.clone());
         }

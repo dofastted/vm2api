@@ -9674,6 +9674,8 @@ class Host:
                         if (
                             current_env is not None
                             and self._can_keep_resident(current_env)
+                            and current_env.get("business_evidence_generation")
+                            == env_snapshot.get("business_evidence_generation")
                             and current_env["proxy_id"] == proxy_id
                             and current_cached is not None
                             and secrets.compare_digest(current_cached[2], egress_key)
@@ -12514,6 +12516,7 @@ class Host:
         return {
             "id": env["id"],
             **({"slot": env["slot"]} if isinstance(env.get("slot"), int) else {}),
+            "credential_generation": env.get("business_evidence_generation"),
             "name": env["name"],
             "proxy_id": env["proxy_id"],
             "auth_state": env["auth_state"],
@@ -13844,7 +13847,10 @@ class Host:
                 self._check_admission_locked(env)
                 if self.environments.get(identifier) is not env:
                     raise Failure(409, "gemini_environment_conflict")
-            return {"allowed": True}
+                return {
+                    "allowed": True,
+                    "credential_generation": env.get("business_evidence_generation"),
+                }
         finally:
             elapsed_ms = int((time.monotonic() - started) * 1000)
             if elapsed_ms >= 100:
