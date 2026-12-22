@@ -2,13 +2,14 @@
 //! including the independent Gemini-images failover chain and Codex-images SSE/JSON dispatch.
 
 use super::{
-    ActionAcquireSpec, ActionBillingLogSpec, ActionRisk, CodexAccountOpSpec, ImageBridgeRendered,
-    MAX_ACTION_RESPONSE_BYTES, acquire_action_conc_and_recheck_quota, action_failure_report,
-    body_has_gif_data_url, build_action_acquire_request, canonicalize_gemini_image_model,
-    classify_action_failed_node, codex_vm_is_free_plan, desensitize_action_terminal_outcome,
+    ActionAcquireSpec, ActionBillingLogSpec, ActionRisk, CodexAccountOpSpec,
+    CodexImageStreamEvidence, ImageBridgeRendered, MAX_ACTION_RESPONSE_BYTES,
+    acquire_action_conc_and_recheck_quota, action_failure_report, body_has_gif_data_url,
+    build_action_acquire_request, canonicalize_gemini_image_model, classify_action_failed_node,
+    codex_vm_is_free_plan, desensitize_action_terminal_outcome,
     execute_codex_account_op_stream_with_failover, execute_codex_account_op_with_failover,
-    extract_codex_image_stream_usage, forward_codex_image_quota_headers, header_trimmed,
-    images_request_from_turn, is_failoverable_action_status, is_failoverable_gemini_image_response,
+    forward_codex_image_quota_headers, header_trimmed, images_request_from_turn,
+    is_failoverable_action_status, is_failoverable_gemini_image_response,
     is_gemini_routed_image_model, is_multipart_form_data, map_remote_image_materialize_error,
     materialize_images_request_body, normalize_gemini_image_outbound_body,
     normalize_image_edit_body, parse_json_object_or_400, parse_retry_after_header,
@@ -681,6 +682,13 @@ async fn execute_images_authorized(
             .min(eff_cfg.effective_account_cap())
             .clamp(1, 16);
 
+        let dp = &match dp
+            .for_billable_dispatch(&api_key, &req_id, error_proto, action_deadline)
+            .await
+        {
+            Ok(scoped) => scoped,
+            Err(resp) => return ImagesAuthorizedOutcome::DirectResponse(resp),
+        };
         let mut hard_exclude_nodes: Vec<NodeKey> = Vec::new();
         let mut transient_tried_nodes: Vec<NodeKey> = Vec::new();
         let mut node_attempt_counts: std::collections::HashMap<NodeKey, usize> =
@@ -1378,6 +1386,13 @@ async fn execute_images_authorized(
     } else {
         "images_generate"
     };
+    let dp = &match dp
+        .for_billable_dispatch(&api_key, &req_id, error_proto, action_deadline)
+        .await
+    {
+        Ok(scoped) => scoped,
+        Err(resp) => return ImagesAuthorizedOutcome::DirectResponse(resp),
+    };
     let wants_stream = allow_upstream_sse_passthrough
         && outbound.get("stream").and_then(Value::as_bool) == Some(true);
     if wants_stream {
@@ -1425,74 +1440,42 @@ async fn execute_images_authorized(
 
         tokio::spawn(async move {
             let _risk_guard = risk_guard;
-            let mut line_buf: Vec<u8> = Vec::new();
-            let mut captured_usage: Option<Value> = None;
-            let mut stream_had_error = false;
+            let mut decoder =
+                gateway_proto::sse::Utf8SseFrameDecoder::new(MAX_ACTION_RESPONSE_BYTES);
+            let mut evidence = CodexImageStreamEvidence::default();
             let mut transport_err: Option<String> = None;
-
-            loop {
-                match up_body.next_chunk().await {
-                    Some(Ok(chunk)) => {
-                        line_buf.extend_from_slice(&chunk);
-                        while let Some(nl) = line_buf.iter().position(|&b| b == b'\n') {
-                            let line_bytes: Vec<u8> = line_buf.drain(..=nl).collect();
-                            if let Ok(line_str) = std::str::from_utf8(&line_bytes) {
-                                let trimmed = line_str.trim();
-                                if let Some(data) = trimmed
-                                    .strip_prefix("data:")
-                                    .or_else(|| trimmed.strip_prefix("data: "))
-                                {
-                                    if let Some((u, has_err)) =
-                                        extract_codex_image_stream_usage(data)
-                                    {
-                                        if let Some(u) = u {
-                                            captured_usage = Some(u);
-                                        }
-                                        if has_err {
-                                            stream_had_error = true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if tx.send(Ok(chunk)).await.is_err() {
-                            break;
-                        }
-                    }
-                    None => {
-                        if !line_buf.is_empty() {
-                            if let Ok(line_str) = std::str::from_utf8(&line_buf) {
-                                let trimmed = line_str.trim();
-                                if let Some(data) = trimmed
-                                    .strip_prefix("data:")
-                                    .or_else(|| trimmed.strip_prefix("data: "))
-                                {
-                                    if let Some((u, has_err)) =
-                                        extract_codex_image_stream_usage(data)
-                                    {
-                                        if let Some(u) = u {
-                                            captured_usage = Some(u);
-                                        }
-                                        if has_err {
-                                            stream_had_error = true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        break;
-                    }
-                    Some(Err(e)) => {
+            while let Some(next) = up_body.next_chunk().await {
+                let chunk = match next {
+                    Ok(chunk) => chunk,
+                    Err(e) => {
                         transport_err = Some(e.to_string());
                         let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
                         break;
                     }
+                };
+                let Ok(events) = decoder.push_events(&chunk) else {
+                    transport_err =
+                        Some("Image stream frame exceeded the response limit".to_owned());
+                    let _ = tx
+                        .send(Err(std::io::Error::other("Oversized image stream frame")))
+                        .await;
+                    break;
+                };
+                for (name, data) in events {
+                    evidence.observe(name.as_deref(), &data);
+                }
+                if tx.send(Ok(chunk)).await.is_err() {
+                    break;
                 }
             }
+            if let Some((name, data)) = decoder.finish_events() {
+                evidence.observe(name.as_deref(), &data);
+            }
+            let success = transport_err.is_none() && status.is_success() && evidence.delivered();
             drop(tx);
 
             if let Some(guard) = lease_opt {
-                if transport_err.is_none() && !stream_had_error {
+                if success {
                     guard.commit();
                     guard.release_ok(None, None, None);
                 } else {
@@ -1529,18 +1512,20 @@ async fn execute_images_authorized(
                     up_model: &raw_model_bg,
                     vm_id: Some(&vm_id),
                     account_id: Some(&account_id),
-                    status: status.as_u16(),
+                    status: if success { status.as_u16() } else { 502 },
                     attempt_count: attempts as i32,
                     duration_ms: started_at.elapsed().as_millis() as i64,
-                    usage_json: captured_usage.as_ref(),
+                    usage_json: evidence.usage.as_ref(),
                     is_images: true,
                     inbound_val: Some(&inbound_bg),
                     outbound_val: Some(&outbound_bg),
                     response_val: None,
                     response_headers: Some(&up_headers_bg),
-                    error_code: transport_err
-                        .as_ref()
-                        .map(|_| "upstream_transport".to_owned()),
+                    error_code: if transport_err.is_some() {
+                        Some("upstream_transport".to_owned())
+                    } else {
+                        (!success).then(|| "image_stream_failed".to_owned())
+                    },
                     error_message: transport_err,
                 },
             )

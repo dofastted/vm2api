@@ -309,6 +309,17 @@ pub struct UnifiedRequestContext {
     pub enabled_platforms: EnabledTargetPlatforms,
 }
 
+impl UnifiedRequestContext {
+    /// After commit, cancellation, refusals and billing read the shared JSON
+    /// document. Only the retry path needs the original wire bytes.
+    pub(super) fn committed_stream_context(&self) -> Self {
+        Self {
+            raw_body: Bytes::new(),
+            ..self.clone()
+        }
+    }
+}
+
 /// Outcome of `FailoverRunner::execute_unified`.
 #[derive(Debug)]
 pub enum UnifiedExecutionOutcome {

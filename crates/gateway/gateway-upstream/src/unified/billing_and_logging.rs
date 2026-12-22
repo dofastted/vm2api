@@ -453,6 +453,7 @@ pub(super) async fn record_usage_and_billing_impl(
         || in_tok > 0
         || out_tok > 0
         || ctx.api_key.effective_quota_requests() > 0
+        || auth_store.has_request_reservation()
     {
         let force_sync =
             should_force_sync_flush_for_request(&ctx.api_key, cost.actual_cost, 1, now_ms);

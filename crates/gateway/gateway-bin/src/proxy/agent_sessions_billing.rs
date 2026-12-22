@@ -460,7 +460,17 @@ impl AgentSessionBillingCtx {
             || cc_tok > 0
             || eff_extra.web_search_requests > 0
             || cost.actual_cost > 0.0;
-        if has_billable {
+        // A confirmed zero-token result still consumes one capped request.
+        // An HTTP 200 followed only by keepalives/EOF provides no such evidence.
+        let completed = (200..300).contains(&status)
+            && !is_err
+            && error_code.is_none()
+            && (!self.stream || usage.is_some());
+        if has_billable
+            || (completed
+                && (self.api_key.needs_request_hold()
+                    || self.dp.auth_store.has_request_reservation()))
+        {
             let force_sync_flush = should_force_sync_flush(&self.api_key, cost.actual_cost, now_ms);
             let _ = self
                 .dp
@@ -804,21 +814,18 @@ pub(super) fn build_agent_session_body_stream<B: AgentSessionOutcomeRecorder + '
                 None => {
                     st.finished = true;
                     if let Some(g) = st.guard.take() {
-                        if (200..300).contains(&st.status) {
-                            let _ = g.release_ok(st.first_chunk_ms, None, None);
-                        } else {
-                            let _ = g.release_aborted(Some("agent stream eof".to_owned()));
-                        }
+                        let _ =
+                            g.release_aborted(Some("agent stream eof before terminal".to_owned()));
                     }
                     if !st.billed {
                         st.billed = true;
                         st.billing
                             .record_outcome(
-                                st.status,
+                                if st.status < 400 { 502 } else { st.status },
                                 None,
                                 None,
-                                None,
-                                None,
+                                Some("agent_stream_incomplete"),
+                                Some("Agent stream ended before a terminal event"),
                                 st.debug_resp_tap.take(),
                             )
                             .await;

@@ -1,10 +1,11 @@
-use super::lua::{acquire_slot_script, check_and_incr_rpm_script, release_slot_script};
-use super::{GatewayAuthStore, current_time_ms};
-use crate::cache::GatewayCache;
+use super::lua::{acquire_slot_script, check_and_incr_rpm_script};
+use super::{
+    GatewayAuthStore,
+    slot_lease::{self, SlotLease},
+};
 use crate::error::StoreError;
 use crate::models::{ConcurrencyPermit, RpmChargeBackend, RpmCheckResult, RpmReservation};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 const CONC_SLOT_PREFIX: &str = "conc:slot:";
@@ -33,54 +34,6 @@ impl Drop for ScopeSlotGuard {
     }
 }
 
-struct PendingRedisSlotGuard {
-    armed: bool,
-    cache: Arc<GatewayCache>,
-    conn: redis::aio::ConnectionManager,
-    slot_key: String,
-    active_key: String,
-    token: String,
-    scope: String,
-    rt: Option<tokio::runtime::Handle>,
-}
-
-impl PendingRedisSlotGuard {
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for PendingRedisSlotGuard {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let Some(rt) = self.rt.take() else {
-            return;
-        };
-        let cache = Arc::clone(&self.cache);
-        let mut conn = self.conn.clone();
-        let slot_key = std::mem::take(&mut self.slot_key);
-        let active_key = std::mem::take(&mut self.active_key);
-        let token = std::mem::take(&mut self.token);
-        let scope = std::mem::take(&mut self.scope);
-        rt.spawn(async move {
-            let script = release_slot_script();
-            let _: Option<i32> = cache
-                .state_redis_op(async {
-                    script
-                        .key(&slot_key)
-                        .key(&active_key)
-                        .arg(&token)
-                        .arg(&scope)
-                        .invoke_async(&mut conn)
-                        .await
-                })
-                .await;
-        });
-    }
-}
-
 impl GatewayAuthStore {
     pub fn active_local_concurrency(&self, key_id: &str) -> usize {
         self.count_local_scope_slots(&format!("key:{key_id}"))
@@ -104,20 +57,16 @@ impl GatewayAuthStore {
                 .redis_key(&format!("{}{}", CONC_SLOT_PREFIX, scope));
             let res: Option<i64> = self
                 .cache
-                .state_redis_op(async {
-                    let now_pair: (i64, i64) = redis::cmd("TIME").query_async(&mut conn).await?;
-                    let cutoff = now_pair.0.saturating_sub(self.slot_ttl_sec as i64);
-                    let _: i64 = redis::cmd("ZREMRANGEBYSCORE")
+                .state_redis_op(
+                    redis::cmd("EVAL")
+                        .arg(slot_lease::COUNT)
+                        .arg(2)
                         .arg(&slot_key)
-                        .arg("-inf")
-                        .arg(cutoff)
-                        .query_async(&mut conn)
-                        .await?;
-                    redis::cmd("ZCARD")
-                        .arg(&slot_key)
-                        .query_async(&mut conn)
-                        .await
-                })
+                        .arg(self.cache.redis_key(CONC_ACTIVE_INDEX_KEY))
+                        .arg(self.slot_ttl_sec)
+                        .arg(scope)
+                        .query_async(&mut conn),
+                )
                 .await;
             if let Some(c) = res {
                 return c.max(0) as usize;
@@ -138,16 +87,13 @@ impl GatewayAuthStore {
                 .redis_key(&format!("{}{}", CONC_SLOT_PREFIX, scope));
             let active_key = self.cache.redis_key(CONC_ACTIVE_INDEX_KEY);
             let script = acquire_slot_script();
-            let mut pending_guard = PendingRedisSlotGuard {
-                armed: true,
-                cache: Arc::clone(&self.cache),
-                conn: conn.clone(),
-                slot_key: slot_key.clone(),
-                active_key: active_key.clone(),
-                token: token.to_string(),
-                scope: scope.to_string(),
-                rt: tokio::runtime::Handle::try_current().ok(),
-            };
+            let mut pending_guard = SlotLease::pending(
+                &self.cache,
+                conn.clone(),
+                token,
+                [scope.to_owned()],
+                tokio::runtime::Handle::try_current().map_err(|_| ())?,
+            );
             let res: Option<i32> = self
                 .cache
                 .state_redis_op(async {
@@ -164,34 +110,8 @@ impl GatewayAuthStore {
                 .await;
             match res {
                 Some(1) => {
-                    pending_guard.disarm();
-                    let release_cache = Arc::clone(&self.cache);
-                    let release_conn = conn.clone();
-                    let release_token = token.to_string();
-                    let release_scope = scope.to_string();
-                    let release_slot_key = slot_key.clone();
-                    let release_active_key = active_key.clone();
-                    let handle = tokio::runtime::Handle::try_current().ok();
-                    let on_drop: Box<dyn FnOnce() + Send> = Box::new(move || {
-                        if let Some(rt) = handle {
-                            rt.spawn(async move {
-                                let mut c = release_conn;
-                                let script = release_slot_script();
-                                let _: Option<i32> = release_cache
-                                    .state_redis_op(async {
-                                        script
-                                            .key(&release_slot_key)
-                                            .key(&release_active_key)
-                                            .arg(&release_token)
-                                            .arg(&release_scope)
-                                            .invoke_async(&mut c)
-                                            .await
-                                    })
-                                    .await;
-                            });
-                        }
-                    });
-                    return Ok(on_drop);
+                    pending_guard.activate(self.slot_ttl_sec);
+                    return Ok(Box::new(move || drop(pending_guard)));
                 }
                 Some(_) => {
                     pending_guard.disarm();
@@ -217,7 +137,32 @@ impl GatewayAuthStore {
         let slots = Arc::clone(&self.local_slots);
         let drop_scope = scope.to_string();
         let drop_token = token.to_string();
+        let ttl = self.slot_ttl_sec;
+        let heartbeat = tokio::runtime::Handle::try_current().ok().map(|rt| {
+            let slots = slots.clone();
+            let scope = drop_scope.clone();
+            let token = drop_token.clone();
+            rt.spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(ttl / 3)).await;
+                    let Some(mut map) = slots.get_mut(&scope) else {
+                        return;
+                    };
+                    let Some(expiry) = map.get_mut(&token) else {
+                        return;
+                    };
+                    let now = Instant::now();
+                    if *expiry <= now {
+                        return;
+                    }
+                    *expiry = now + Duration::from_secs(ttl);
+                }
+            })
+        });
         let on_drop: Box<dyn FnOnce() + Send> = Box::new(move || {
+            if let Some(task) = heartbeat {
+                task.abort();
+            }
             let mut remove_scope = false;
             if let Some(mut map) = slots.get_mut(&drop_scope) {
                 map.remove(&drop_token);
@@ -241,8 +186,8 @@ impl GatewayAuthStore {
         user_max: u32,
         #[cfg(test)] pause_before_user: Option<(&tokio::sync::Notify, &tokio::sync::Notify)>,
     ) -> Result<ConcurrencyPermit, StoreError> {
-        let seq = self.slot_seq.fetch_add(1, Ordering::Relaxed);
-        let token = format!("{}:{}:{seq}", std::process::id(), current_time_ms());
+        // PIDs and per-process counters can coincide on separate gateways.
+        let token = uuid::Uuid::new_v4().simple().to_string();
 
         let key_guard = if key_max > 0 {
             let scope = format!("key:{key_id}");

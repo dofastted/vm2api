@@ -2033,7 +2033,7 @@ impl SchedulerPersistenceStore {
                 ProviderScope::Api => api_members.clone(),
                 ProviderScope::Mixed => all_members.clone(),
             };
-            // PG warm-up has its own queue policy. Only share the seat settings.
+            // Capacity waits follow Settings even before the first control-plane sync.
             let vp = PoolConfig {
                 id: settings.id,
                 slug: settings.slug,
@@ -2044,6 +2044,8 @@ impl SchedulerPersistenceStore {
                 main_pool: MainPoolKind::from_provider_scope(settings.provider_scope),
                 sort_order: 10_000,
                 intra_tier_strategy: settings.intra_tier_strategy,
+                queue_max: settings.queue_max,
+                queue_wait_ms: settings.queue_wait_ms,
                 session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
                 reject_foreign_session: None,
                 unbound_idle_first_window_seconds: settings.unbound_idle_first_window_seconds,

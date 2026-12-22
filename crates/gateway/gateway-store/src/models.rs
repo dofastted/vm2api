@@ -429,6 +429,13 @@ impl ApiKeyAuthRecord {
         crate::auth::parse_iso_to_ms(raw).is_some_and(|exp_ms| exp_ms <= now_ms)
     }
 
+    /// Shared by unified inference and the action routes that bill separately.
+    pub fn needs_request_hold(&self) -> bool {
+        self.key_mode == KeyMode::Standard
+            && !crate::is_synthetic_auth_key_id(&self.id)
+            && self.effective_quota_requests() > 0
+    }
+
     pub fn effective_quota_requests(&self) -> i64 {
         if self.quota_requests > 0 {
             self.quota_requests

@@ -23,6 +23,25 @@ pub trait AuthStore: Send + Sync {
         Err(StoreError::NotImplemented("Claude session trust"))
     }
 
+    fn requires_request_reservation(&self, key: &ApiKeyAuthRecord) -> bool {
+        key.needs_request_hold()
+    }
+
+    fn has_request_reservation(&self) -> bool {
+        false
+    }
+
+    async fn reserve_for_dispatch(
+        &self,
+        key_id: &str,
+        request_id: &str,
+        _scheduler_id: &str,
+        hint_clear: bool,
+    ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+        self.reserve_after_admission(key_id, request_id, hint_clear)
+            .await
+    }
+
     /// A request-scoped billing handle. None means the last unit is already held or used.
     /// Implementations without a durable arbiter must not grant a capped request.
     async fn reserve_request_quota(

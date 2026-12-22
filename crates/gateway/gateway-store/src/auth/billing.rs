@@ -143,8 +143,18 @@ impl GatewayAuthStore {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + tick, tick);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut recovery = tokio::time::interval(Duration::from_secs(5));
+            recovery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
+                    _ = recovery.tick() => {
+                        if *shutdown.borrow() { break; }
+                        match tokio::time::timeout(Duration::from_secs(2),store.recover_requests()).await {
+                            Ok(Ok(_)) => (),
+                            Ok(Err(err)) => tracing::warn!(%err,"request recovery failed"),
+                            Err(_) => tracing::warn!("request recovery timed out"),
+                        }
+                    }
                     _ = ticker.tick() => {
                         if *shutdown.borrow() {
                             break;
@@ -1305,7 +1315,7 @@ impl GatewayAuthStore {
                     handed_off: false,
                 },
             );
-        // Synchronously enqueue into durable `local_dirty_queue` before HTTP response returns so
+        // Synchronously enqueue into the in-process queue before HTTP response returns so
         // shutdown `drain_billing_with_timeout` never loses the delta even if `wait_inflight_drain`
         // times out while `record_billing_delta_with_stage` is still blocked in cold DB lookup.
         self.accumulate_local_dirty_with_op(&op_id, &acc);
