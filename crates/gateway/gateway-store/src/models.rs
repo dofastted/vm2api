@@ -1332,6 +1332,9 @@ pub struct DrainStats {
     pub attempts_flushed: usize,
     pub debug_flushed: usize,
     pub errors: usize,
+    /// Queued and in-flight log entries (including merges) still unconfirmed at timeout.
+    #[serde(default)]
+    pub unconfirmed: usize,
     pub timed_out: bool,
 }
 

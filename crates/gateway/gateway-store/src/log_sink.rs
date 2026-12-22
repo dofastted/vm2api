@@ -786,6 +786,7 @@ struct QueuedDebugRow {
 }
 
 struct Queues {
+    in_flight: usize,
     usage: VecDeque<UsageLogRow>,
     attempts: VecDeque<RequestAttemptRow>,
     debug: VecDeque<QueuedDebugRow>,
@@ -1054,6 +1055,7 @@ fn schedule_stale_finishes(
 /// `live:inflight` / `live:req:*` / `live:recent` (`redis-cache`) + `live:sess:conc:*`
 /// (`redis-state`) synchronization aligned with Node.
 pub struct GatewayLogSink {
+    weak_self: std::sync::Weak<Self>,
     db: StoreDatabase,
     cache: Option<Arc<GatewayCache>>,
     batch_size: usize,
@@ -1077,7 +1079,7 @@ pub struct GatewayLogSink {
     counters: Counters,
     wake: Arc<Notify>,
     flush_done: Notify,
-    flush_lock: tokio::sync::Mutex<()>,
+    flush_lock: Arc<tokio::sync::Mutex<()>>,
     closing: AtomicBool,
     closed: AtomicBool,
 }
@@ -1121,7 +1123,8 @@ impl GatewayLogSink {
             (None, None)
         };
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
-        let sink = Arc::new(Self {
+        let sink = Arc::new_cyclic(|weak_self| Self {
+            weak_self: weak_self.clone(),
             db,
             cache,
             batch_size: config.batch_size.clamp(1, 10_000),
@@ -1130,6 +1133,7 @@ impl GatewayLogSink {
             synchronous_commit: config.synchronous_commit,
             max_debug_bytes: config.max_debug_bytes,
             queues: Mutex::new(Queues {
+                in_flight: 0,
                 usage: VecDeque::new(),
                 attempts: VecDeque::new(),
                 debug: VecDeque::new(),
@@ -1150,7 +1154,7 @@ impl GatewayLogSink {
             counters: Counters::default(),
             wake: Arc::new(Notify::new()),
             flush_done: Notify::new(),
-            flush_lock: tokio::sync::Mutex::new(()),
+            flush_lock: Arc::new(tokio::sync::Mutex::new(())),
             closing: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         });
@@ -2176,6 +2180,7 @@ impl GatewayLogSink {
         merge_items: Vec<PendingToolContinuationMerge>,
     ) {
         let mut q = self.queues.lock();
+        q.in_flight = 0;
         // Restore highest-priority billing/usage rows first at the front (FIFO order preserved).
         for row in usage_batch.into_iter().rev() {
             if q.total_len() >= self.max_pending {
@@ -2242,6 +2247,10 @@ impl GatewayLogSink {
 
     async fn flush_one_batch_inner(&self) -> (usize, usize, usize, usize, usize, Vec<String>) {
         let _guard = self.flush_lock.lock().await;
+        self.flush_one_batch_locked().await
+    }
+
+    async fn flush_one_batch_locked(&self) -> (usize, usize, usize, usize, usize, Vec<String>) {
         let (usage_items, attempt_items, debug_items, merge_items) = {
             let mut q = self.queues.lock();
             let mut u = Vec::with_capacity(q.usage.len().min(self.batch_size));
@@ -2276,6 +2285,7 @@ impl GatewayLogSink {
                     break;
                 }
             }
+            q.in_flight = u.len() + a.len() + d.len() + m.len();
             (u, a, d, m)
         };
 
@@ -2315,6 +2325,7 @@ impl GatewayLogSink {
             return (0, 0, 0, 0, err_count, Vec::new());
         }
 
+        self.queues.lock().in_flight = 0;
         self.counters
             .flushed_usage
             .fetch_add(outcome.usage_ok, Ordering::Relaxed);
@@ -2792,47 +2803,64 @@ impl LogSink for GatewayLogSink {
         self.wake.notify_waiters();
         self.live_wake.notify_waiters();
         self.redis_hint_gap_wake.notify_waiters();
-        Ok(stats)
+        stats
     }
 
     async fn flush_pending(&self, timeout: Duration) -> Result<DrainStats, StoreError> {
-        Ok(self.flush_queued(timeout).await)
+        self.flush_queued(timeout).await
     }
 }
 
 impl GatewayLogSink {
+    // Acquire before spawning so concurrent timeouts cannot accumulate detached writers.
+    // Once started, the writer owns the lock through COMMIT or requeue, even if the
+    // handover deadline drops the JoinHandle. Replaying a merge could add its duration twice.
+    async fn flush_drain_batch(&self) -> Result<(usize, usize), StoreError> {
+        let guard = Arc::clone(&self.flush_lock).lock_owned().await;
+        if self.queues.lock().total_len() == 0 {
+            return Ok((0, 0));
+        }
+        let sink = self.weak_self.upgrade().ok_or_else(|| {
+            StoreError::Config("log drain requires a shared sink owner".to_owned())
+        })?;
+        tokio::spawn(async move {
+            let _guard = guard;
+            let (u, a, d, merges, errors, _) = sink.flush_one_batch_locked().await;
+            (u + a + d + merges, errors)
+        })
+        .await
+        .map_err(|err| StoreError::Database(format!("log drain writer failed: {err}")))
+    }
+
     /// Write out the queued usage/attempt/debug rows and pending Redis live removals within
     /// `timeout`, without closing the sink.
-    async fn flush_queued(&self, timeout: Duration) -> DrainStats {
-        let mut stats = DrainStats::default();
+    async fn flush_queued(&self, timeout: Duration) -> Result<DrainStats, StoreError> {
         let deadline = tokio::time::Instant::now() + timeout;
+        let before = self.stats();
+        let mut timed_out = false;
 
         let mut consecutive_failures: u32 = 0;
         loop {
-            let remaining = self.queues.lock().total_len();
-            if remaining == 0 {
+            // An empty queue is conclusive only under flush_lock: the previous writer may
+            // still be committing, or may put its whole batch back before releasing it.
+            if tokio::time::Instant::now() >= deadline {
+                timed_out = match self.flush_lock.try_lock() {
+                    Ok(_guard) => self.queues.lock().total_len() != 0,
+                    Err(_) => true,
+                };
                 break;
             }
 
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if left.is_zero() {
-                stats.timed_out = true;
-                break;
-            }
-
-            match tokio::time::timeout(left, self.flush_one_batch()).await {
-                Ok((u, a, d, e)) => {
-                    stats.usage_flushed += u;
-                    stats.attempts_flushed += a;
-                    stats.debug_flushed += d;
-                    stats.errors += e;
-                    if u + a + d > 0 {
+            match tokio::time::timeout_at(deadline, self.flush_drain_batch()).await {
+                Ok(batch) => {
+                    let (flushed, errors) = batch?;
+                    if flushed > 0 {
                         consecutive_failures = 0;
-                    } else if e > 0 {
+                    } else if errors > 0 {
                         consecutive_failures = consecutive_failures.saturating_add(1);
                         let after = deadline.saturating_duration_since(tokio::time::Instant::now());
                         if after.is_zero() {
-                            stats.timed_out = true;
+                            timed_out = true;
                             break;
                         }
                         let backoff = Duration::from_millis(
@@ -2845,11 +2873,31 @@ impl GatewayLogSink {
                     }
                 }
                 Err(_) => {
-                    stats.timed_out = true;
+                    timed_out = true;
                     break;
                 }
             }
         }
+
+        // Include commits, isolated row failures and queue evictions by concurrent writers.
+        let unconfirmed = if timed_out {
+            let q = self.queues.lock();
+            q.total_len() + q.in_flight
+        } else {
+            0
+        };
+        let after = self.stats();
+        let stats = DrainStats {
+            usage_flushed: after.flushed_usage - before.flushed_usage,
+            attempts_flushed: after.flushed_attempts - before.flushed_attempts,
+            debug_flushed: after.flushed_debug - before.flushed_debug,
+            errors: (after.errors - before.errors)
+                + (after.dropped_usage - before.dropped_usage)
+                + (after.dropped_attempts - before.dropped_attempts)
+                + (after.dropped_debug - before.dropped_debug),
+            unconfirmed,
+            timed_out,
+        };
 
         // Flush any pending Redis `live:inflight` / `live:sess:conc:*` removals before exit.
         if self.cache.is_some() {
@@ -2894,7 +2942,7 @@ impl GatewayLogSink {
             }
         }
 
-        stats
+        Ok(stats)
     }
 }
 
@@ -3172,7 +3220,7 @@ pub(crate) async fn exec_usage_unnest_pg(
 }
 
 async fn exec_attempts_unnest_pg(
-    client: &deadpool_postgres::Client,
+    client: &deadpool_postgres::Transaction<'_>,
     rows: &[RequestAttemptRow],
 ) -> Result<(), tokio_postgres::Error> {
     let stmt = client.prepare_cached(attempts_unnest_sql()).await?;
@@ -3284,7 +3332,7 @@ async fn exec_attempts_unnest_pg(
 }
 
 async fn exec_debug_unnest_pg(
-    client: &deadpool_postgres::Client,
+    client: &deadpool_postgres::Transaction<'_>,
     rows: &[RequestDebugRow],
 ) -> Result<(), tokio_postgres::Error> {
     let stmt = client.prepare_cached(debug_unnest_sql()).await?;
@@ -3303,7 +3351,7 @@ async fn exec_debug_unnest_pg(
 }
 
 async fn exec_tool_continuation_merge_pg(
-    client: &deadpool_postgres::Client,
+    client: &deadpool_postgres::Transaction<'_>,
     merge: &PendingToolContinuationMerge,
     max_debug_bytes: usize,
 ) -> Result<(), tokio_postgres::Error> {
@@ -3439,7 +3487,7 @@ async fn flush_batch_pg(
     max_debug_bytes: usize,
     synchronous_commit: bool,
 ) -> PgBatchFlushOutcome {
-    let client = match pool.get().await {
+    let mut connection = match pool.get().await {
         Ok(c) => c,
         Err(err) => {
             tracing::warn!(error = %err, "pg log sink pool acquire failed");
@@ -3457,16 +3505,20 @@ async fn flush_batch_pg(
     let mut committed_row_ids: Vec<String> = Vec::new();
     let mut committed_row_seen: HashSet<String> = HashSet::new();
 
-    if let Err(err) = client.batch_execute("BEGIN").await {
-        tracing::warn!(error = %err, "pg log sink BEGIN failed");
-        return PgBatchFlushOutcome::uncommitted(1);
-    }
+    // Fast recycling does not reset transactions. Drop queues ROLLBACK before any
+    // subsequent borrower can issue a query, including on cancellation or early return.
+    let client = match connection.transaction().await {
+        Ok(tx) => tx,
+        Err(err) => {
+            tracing::warn!(error = %err, "pg log sink BEGIN failed");
+            return PgBatchFlushOutcome::uncommitted(1);
+        }
+    };
     if !synchronous_commit {
         if let Err(err) = client
             .batch_execute("SET LOCAL synchronous_commit = off")
             .await
         {
-            let _ = client.batch_execute("ROLLBACK").await;
             tracing::warn!(error = %err, "pg log sink SET LOCAL failed");
             return PgBatchFlushOutcome::uncommitted(1);
         }
@@ -3474,7 +3526,6 @@ async fn flush_batch_pg(
         .batch_execute("SET LOCAL synchronous_commit = on")
         .await
     {
-        let _ = client.batch_execute("ROLLBACK").await;
         tracing::warn!(error = %err, "pg log sink SET LOCAL failed");
         return PgBatchFlushOutcome::uncommitted(1);
     }
@@ -3482,14 +3533,12 @@ async fn flush_batch_pg(
     // 1. usage_logs inside SAVEPOINT so poison-row fallback preserves remaining tables.
     if !usage_rows.is_empty() {
         if let Err(err) = client.batch_execute("SAVEPOINT sp_usage").await {
-            let _ = client.batch_execute("ROLLBACK").await;
             tracing::warn!(error = %err, "pg log sink SAVEPOINT sp_usage failed");
             return PgBatchFlushOutcome::uncommitted(errors + 1);
         }
         match exec_usage_unnest_pg(&client, usage_rows).await.map(|_| ()) {
             Ok(()) => {
                 if let Err(err) = client.batch_execute("RELEASE SAVEPOINT sp_usage").await {
-                    let _ = client.batch_execute("ROLLBACK").await;
                     tracing::warn!(error = %err, "pg log sink RELEASE sp_usage failed");
                     return PgBatchFlushOutcome::uncommitted(errors + 1);
                 }
@@ -3506,13 +3555,12 @@ async fn flush_batch_pg(
             }
             Err(err) => {
                 errors += 1;
-                if client.is_closed()
+                if client.client().is_closed()
                     || client
                         .batch_execute("ROLLBACK TO SAVEPOINT sp_usage; RELEASE SAVEPOINT sp_usage")
                         .await
                         .is_err()
                 {
-                    let _ = client.batch_execute("ROLLBACK").await;
                     tracing::warn!(error = %err, count = usage_rows.len(), "usage_logs batch aborted due to connection/tx failure; requeuing batch");
                     return PgBatchFlushOutcome::uncommitted(errors);
                 }
@@ -3523,7 +3571,6 @@ async fn flush_batch_pg(
                         .await
                         .is_err()
                     {
-                        let _ = client.batch_execute("ROLLBACK").await;
                         return PgBatchFlushOutcome::uncommitted(errors + 1);
                     }
                     match exec_usage_unnest_pg(&client, std::slice::from_ref(row))
@@ -3536,7 +3583,6 @@ async fn flush_batch_pg(
                                 .await
                                 .is_err()
                             {
-                                let _ = client.batch_execute("ROLLBACK").await;
                                 return PgBatchFlushOutcome::uncommitted(errors + 1);
                             }
                             usage_ok += 1;
@@ -3550,13 +3596,12 @@ async fn flush_batch_pg(
                         }
                         Err(_) => {
                             errors += 1;
-                            if client.is_closed()
+                            if client.client().is_closed()
                                 || client
                                     .batch_execute("ROLLBACK TO SAVEPOINT sp_usage_row; RELEASE SAVEPOINT sp_usage_row")
                                     .await
                                     .is_err()
                             {
-                                let _ = client.batch_execute("ROLLBACK").await;
                                 return PgBatchFlushOutcome::uncommitted(errors);
                             }
                         }
@@ -3569,14 +3614,12 @@ async fn flush_batch_pg(
     // 2. request_attempts inside SAVEPOINT.
     if !attempt_rows.is_empty() {
         if let Err(err) = client.batch_execute("SAVEPOINT sp_attempts").await {
-            let _ = client.batch_execute("ROLLBACK").await;
             tracing::warn!(error = %err, "pg log sink SAVEPOINT sp_attempts failed");
             return PgBatchFlushOutcome::uncommitted(errors + 1);
         }
         match exec_attempts_unnest_pg(&client, attempt_rows).await {
             Ok(()) => {
                 if let Err(err) = client.batch_execute("RELEASE SAVEPOINT sp_attempts").await {
-                    let _ = client.batch_execute("ROLLBACK").await;
                     tracing::warn!(error = %err, "pg log sink RELEASE sp_attempts failed");
                     return PgBatchFlushOutcome::uncommitted(errors + 1);
                 }
@@ -3591,7 +3634,7 @@ async fn flush_batch_pg(
             }
             Err(err) => {
                 errors += 1;
-                if client.is_closed()
+                if client.client().is_closed()
                     || client
                         .batch_execute(
                             "ROLLBACK TO SAVEPOINT sp_attempts; RELEASE SAVEPOINT sp_attempts",
@@ -3599,14 +3642,12 @@ async fn flush_batch_pg(
                         .await
                         .is_err()
                 {
-                    let _ = client.batch_execute("ROLLBACK").await;
                     tracing::warn!(error = %err, count = attempt_rows.len(), "request_attempts batch aborted due to connection/tx failure; requeuing batch");
                     return PgBatchFlushOutcome::uncommitted(errors);
                 }
                 tracing::warn!(error = %err, count = attempt_rows.len(), "request_attempts batch failed, isolating poison rows");
                 for row in attempt_rows {
                     if client.batch_execute("SAVEPOINT sp_att_row").await.is_err() {
-                        let _ = client.batch_execute("ROLLBACK").await;
                         return PgBatchFlushOutcome::uncommitted(errors + 1);
                     }
                     match exec_attempts_unnest_pg(&client, std::slice::from_ref(row)).await {
@@ -3616,7 +3657,6 @@ async fn flush_batch_pg(
                                 .await
                                 .is_err()
                             {
-                                let _ = client.batch_execute("ROLLBACK").await;
                                 return PgBatchFlushOutcome::uncommitted(errors + 1);
                             }
                             attempts_ok += 1;
@@ -3628,13 +3668,12 @@ async fn flush_batch_pg(
                         }
                         Err(_) => {
                             errors += 1;
-                            if client.is_closed()
+                            if client.client().is_closed()
                                 || client
                                     .batch_execute("ROLLBACK TO SAVEPOINT sp_att_row; RELEASE SAVEPOINT sp_att_row")
                                     .await
                                     .is_err()
                             {
-                                let _ = client.batch_execute("ROLLBACK").await;
                                 return PgBatchFlushOutcome::uncommitted(errors);
                             }
                         }
@@ -3648,14 +3687,12 @@ async fn flush_batch_pg(
     if !debug_rows.is_empty() {
         let plain_debug: Vec<RequestDebugRow> = debug_rows.iter().map(|d| d.row.clone()).collect();
         if let Err(err) = client.batch_execute("SAVEPOINT sp_debug").await {
-            let _ = client.batch_execute("ROLLBACK").await;
             tracing::warn!(error = %err, "pg log sink SAVEPOINT sp_debug failed");
             return PgBatchFlushOutcome::uncommitted(errors + 1);
         }
         match exec_debug_unnest_pg(&client, &plain_debug).await {
             Ok(()) => {
                 if let Err(err) = client.batch_execute("RELEASE SAVEPOINT sp_debug").await {
-                    let _ = client.batch_execute("ROLLBACK").await;
                     tracing::warn!(error = %err, "pg log sink RELEASE sp_debug failed");
                     return PgBatchFlushOutcome::uncommitted(errors + 1);
                 }
@@ -3672,20 +3709,18 @@ async fn flush_batch_pg(
             }
             Err(err) => {
                 errors += 1;
-                if client.is_closed()
+                if client.client().is_closed()
                     || client
                         .batch_execute("ROLLBACK TO SAVEPOINT sp_debug; RELEASE SAVEPOINT sp_debug")
                         .await
                         .is_err()
                 {
-                    let _ = client.batch_execute("ROLLBACK").await;
                     tracing::warn!(error = %err, count = debug_rows.len(), "request_log_debug batch aborted due to connection/tx failure; requeuing batch");
                     return PgBatchFlushOutcome::uncommitted(errors);
                 }
                 tracing::warn!(error = %err, count = debug_rows.len(), "request_log_debug batch failed, isolating poison rows");
                 for item in debug_rows {
                     if client.batch_execute("SAVEPOINT sp_dbg_row").await.is_err() {
-                        let _ = client.batch_execute("ROLLBACK").await;
                         return PgBatchFlushOutcome::uncommitted(errors + 1);
                     }
                     match exec_debug_unnest_pg(&client, std::slice::from_ref(&item.row)).await {
@@ -3695,7 +3730,6 @@ async fn flush_batch_pg(
                                 .await
                                 .is_err()
                             {
-                                let _ = client.batch_execute("ROLLBACK").await;
                                 return PgBatchFlushOutcome::uncommitted(errors + 1);
                             }
                             debug_ok += 1;
@@ -3709,13 +3743,12 @@ async fn flush_batch_pg(
                         }
                         Err(_) => {
                             errors += 1;
-                            if client.is_closed()
+                            if client.client().is_closed()
                                 || client
                                     .batch_execute("ROLLBACK TO SAVEPOINT sp_dbg_row; RELEASE SAVEPOINT sp_dbg_row")
                                     .await
                                     .is_err()
                             {
-                                let _ = client.batch_execute("ROLLBACK").await;
                                 return PgBatchFlushOutcome::uncommitted(errors);
                             }
                         }
@@ -3732,7 +3765,6 @@ async fn flush_batch_pg(
             .await
             .is_err()
         {
-            let _ = client.batch_execute("ROLLBACK").await;
             return PgBatchFlushOutcome::uncommitted(errors + 1);
         }
         match exec_tool_continuation_merge_pg(&client, merge, max_debug_bytes).await {
@@ -3742,7 +3774,6 @@ async fn flush_batch_pg(
                     .await
                     .is_err()
                 {
-                    let _ = client.batch_execute("ROLLBACK").await;
                     return PgBatchFlushOutcome::uncommitted(errors + 1);
                 }
                 merges_ok += 1;
@@ -3759,7 +3790,7 @@ async fn flush_batch_pg(
                     "tool_continuation merge failed"
                 );
                 errors += 1;
-                if client.is_closed()
+                if client.client().is_closed()
                     || client
                         .batch_execute(
                             "ROLLBACK TO SAVEPOINT sp_merge_row; RELEASE SAVEPOINT sp_merge_row",
@@ -3767,15 +3798,13 @@ async fn flush_batch_pg(
                         .await
                         .is_err()
                 {
-                    let _ = client.batch_execute("ROLLBACK").await;
                     return PgBatchFlushOutcome::uncommitted(errors);
                 }
             }
         }
     }
 
-    if let Err(err) = client.batch_execute("COMMIT").await {
-        let _ = client.batch_execute("ROLLBACK").await;
+    if let Err(err) = client.commit().await {
         tracing::warn!(error = %err, "pg log sink COMMIT failed");
         return PgBatchFlushOutcome::uncommitted(errors + 1);
     }
@@ -3863,6 +3892,160 @@ mod tests {
             request_id: id.to_string(),
             ..UsageLogRow::default()
         }
+    }
+
+    #[tokio::test]
+    async fn timed_out_flush_finishes_once_and_releases_the_pg_transaction() {
+        let Some(pg) = crate::db::test_pg::IsolatedPgSchema::open("log_timeout", 2).await else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let mut admin = pg.pool.get().await.unwrap();
+        let columns = USAGE_LOG_COLUMNS
+            .iter()
+            .map(|(name, ty)| format!("{name} {ty}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        admin
+            .batch_execute(&format!(
+                "CREATE TABLE usage_logs ({columns}, PRIMARY KEY (id), UNIQUE (request_id));
+                 CREATE TABLE request_log_debug (request_id TEXT PRIMARY KEY, ts TEXT, record_json TEXT);
+                 CREATE TABLE reuse_probe (id INT)"
+            ))
+            .await
+            .unwrap();
+        let sink = GatewayLogSink::new(
+            pg.db(),
+            LogSinkConfig {
+                auto_spawn_worker: false,
+                ..LogSinkConfig::default()
+            },
+        );
+        // Queue the non-idempotent duration update separately from its parent row.
+        sink.merge_tool_continuation("parent", 7, ToolContinuationRecord::default());
+        for id in ["parent", "second", "third"] {
+            sink.enqueue_usage(usage_row(id));
+        }
+        let lock = admin.transaction().await.unwrap();
+        lock.batch_execute("LOCK TABLE usage_logs IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let stats = tokio::time::timeout(
+            Duration::from_secs(3),
+            sink.flush_pending(Duration::from_millis(500)),
+        )
+        .await
+        .expect("flush must return while the lock is still held")
+        .unwrap();
+        assert!(stats.timed_out);
+        assert_eq!(stats.unconfirmed, 4);
+        let blocked: bool = lock
+            .query_one(
+                "SELECT EXISTS (SELECT FROM pg_locks WHERE relation = 'usage_logs'::regclass AND NOT granted)",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert!(blocked, "the batch must have reached the locked table");
+        lock.commit().await.unwrap();
+
+        let recovered = sink.flush_pending(Duration::from_secs(5)).await.unwrap();
+        assert!(!recovered.timed_out);
+        assert_eq!(recovered.errors, 0);
+        // The only other pooled connection must now commit an unrelated write on its own.
+        let reused = pg.pool.get().await.unwrap();
+        let pid: i32 = reused
+            .query_one(
+                "INSERT INTO reuse_probe VALUES (1) RETURNING pg_backend_pid()",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        let row = admin
+            .query_one(
+                "SELECT count(*), sum(duration_ms)::bigint, (SELECT count(*) FROM reuse_probe),
+                        (SELECT xact_start IS NULL FROM pg_stat_activity WHERE pid = $1)
+                 FROM usage_logs",
+                &[&pid],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, i64>(2), 1, "pooled write left uncommitted");
+        assert!(
+            row.get::<_, bool>(3),
+            "pooled connection still in transaction"
+        );
+        assert_eq!(row.get::<_, i64>(0), 3);
+        assert_eq!(row.get::<_, i64>(1), 7);
+        assert_eq!(sink.stats().flushed_usage, 3);
+        drop(reused);
+
+        // The handed-over sink still accepts writes. SIGTERM must count queued and
+        // in-flight entries even if the process cannot stay up to see their commit.
+        let lock = admin.transaction().await.unwrap();
+        lock.batch_execute("LOCK TABLE usage_logs IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        for id in ["fourth", "fifth", "sixth"] {
+            sink.enqueue_usage(usage_row(id));
+        }
+        let shutdown = tokio::time::timeout(
+            Duration::from_secs(3),
+            sink.drain(Duration::from_millis(500)),
+        )
+        .await
+        .expect("shutdown must return while the lock is still held")
+        .unwrap();
+        assert!(shutdown.timed_out);
+        assert_eq!(shutdown.unconfirmed, 3);
+        lock.commit().await.unwrap();
+        let guard = tokio::time::timeout(Duration::from_secs(5), sink.flush_lock.lock())
+            .await
+            .expect("the original writer must complete after unlock");
+        assert_eq!(sink.stats().flushed_usage, 6);
+        drop(guard);
+        drop(admin);
+        pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn drain_waits_for_dequeued_batch_and_retries_after_requeue() {
+        let StoreDatabase::Postgres(pool) = lazy_test_pg_db();
+        // Block the writer at pool acquisition, after dequeue and before BEGIN.
+        pool.resize(0);
+        let sink = GatewayLogSink::new(
+            StoreDatabase::Postgres(pool.clone()),
+            LogSinkConfig {
+                auto_spawn_worker: false,
+                ..LogSinkConfig::default()
+            },
+        );
+        sink.enqueue_usage(usage_row("req_in_flight"));
+        let mut writer = std::pin::pin!(sink.flush_one_batch());
+        tokio::select! {
+            biased;
+            _ = &mut writer => panic!("writer should be blocked on the pool"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(sink.stats().pending_usage, 0);
+        assert!(sink.flush_lock.try_lock().is_err());
+
+        let mut drain = std::pin::pin!(sink.drain(Duration::from_millis(100)));
+        tokio::select! {
+            biased;
+            result = &mut drain => panic!("drain returned before the writer: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(sink.flush_pending(Duration::ZERO).await.unwrap().timed_out);
+        pool.close();
+        assert_eq!(writer.await, (0, 0, 0, 1));
+        let stats = drain.await.unwrap();
+        assert!(stats.timed_out);
+        assert_eq!(stats.unconfirmed, 1);
+        assert!(stats.errors >= 2, "expected the writer and retry errors");
+        assert_eq!(sink.stats().pending_usage, 1);
     }
 
     // Blue/green SIGUSR1: the handed-over instance keeps finishing in-flight streams, so a flush
