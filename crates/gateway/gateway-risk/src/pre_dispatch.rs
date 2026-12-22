@@ -18,7 +18,7 @@ use crate::text_prepare::{
 };
 use crate::traffic_guard::{HardRulesPolicy, PreflightConcurrencyGuard, TrafficGuard};
 use crate::vm2_engine::{
-    ClaudeAdmissionCheck, ClaudeAdmissionOutcome, PreDispatchBodyContext,
+    ClaudeAdmissionCheck, ClaudeAdmissionOutcome, PreDispatchBodyContext, PreparedReview,
     UpstreamRefusalRememberInput, Vm2RiskEngine,
 };
 use async_trait::async_trait;
@@ -3168,26 +3168,29 @@ impl UnifiedPreDispatchGate {
         }
 
         tracing::debug!(target: "gateway_dispatch::risk_refusal", request_id = %input.request_id);
-        // Tier 1.2: Vm2RiskEngine RiskIndex cooldowns & stored refusal guards (exact + MinHash)
-        if let Some(ref vm2) = self.vm2_engine {
-            {
-                let device_trusted = input.api_key.trusts_inbound_device_id();
-                if let Some((http_status, code, message)) = vm2.check_tier1_refusal_guard(
-                    input.request_id.as_str(),
-                    input.protocol.as_str(),
-                    input.model.as_str(),
-                    &input.headers,
-                    device_trusted,
-                    &input.messages_tail_text,
-                    input.is_auto_mode_classifier,
-                    body_ctx,
-                ) {
-                    return Ok(PreDispatchDecision::Block {
-                        http_status,
-                        code,
-                        message,
-                    });
-                }
+        let prepared_review = self.vm2_engine.as_ref().map(|vm2| {
+            let review = PreparedReview::new(
+                &input.protocol,
+                &input.model,
+                &input.headers,
+                input.api_key.trusts_inbound_device_id(),
+                &input.messages_tail_text,
+                body_ctx,
+            );
+            (vm2, review)
+        });
+        if let Some((vm2, review)) = &prepared_review {
+            if let Some(decision) = vm2.check_prepared_refusal(
+                input.request_id.as_str(),
+                input.is_auto_mode_classifier,
+                review,
+            ) {
+                let (http_status, code, message) = Vm2RiskEngine::extract_block_parts(&decision);
+                return Ok(PreDispatchDecision::Block {
+                    http_status,
+                    code,
+                    message,
+                });
             }
         }
 
@@ -3484,16 +3487,11 @@ impl UnifiedPreDispatchGate {
         // =========================================================================
         // Tier 3: JEV Routing (fused `vm2-gate` or standalone `JevClassifier`)
         // =========================================================================
-        if let Some(ref vm2) = self.vm2_engine {
-            let device_trusted = input.api_key.trusts_inbound_device_id();
+        if let Some((vm2, review)) = prepared_review {
             let outcome = vm2
                 .run_gate(
                     input.request_id.as_str(),
-                    input.protocol.as_str(),
-                    input.model.as_str(),
-                    &input.headers,
-                    device_trusted,
-                    &input.messages_tail_text,
+                    review,
                     input.is_auto_mode_classifier,
                     input.account.as_deref(),
                     body_ctx,
