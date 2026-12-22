@@ -223,6 +223,16 @@ def _private_file(dir_fd, name, uid, limit):
         return raw
 
 
+def _nested_token_doc(data):
+    """Expose flat AGY credentials through the same interface as a nested token."""
+    if not isinstance(data, dict) or "token" in data:
+        return data
+    doc = dict(data)
+    fields = ("access_token", "refresh_token", "id_token", "token_type", "scope", "expiry", "expires_at", "expiresAt")
+    doc["token"] = {key: doc.pop(key) for key in fields if key in doc}
+    return doc
+
+
 def read_profile_token(dir_fd, uid, *, names=TOKEN_NAMES, allow_refresh_only=False):
     """AGY's session marker is authoritative, even when it contains zero bytes."""
     try:
@@ -237,7 +247,7 @@ def read_profile_token(dir_fd, uid, *, names=TOKEN_NAMES, allow_refresh_only=Fal
             continue
         try:
             raw = _private_file(dir_fd, name, uid, 16384)
-            data = json.loads(raw)
+            data = _nested_token_doc(json.loads(raw))
         except (FileNotFoundError, ValueError, RecursionError):
             continue
         credential = data.get("token") if isinstance(data, dict) else None
@@ -366,15 +376,15 @@ def _token_expiry_ms(token_doc):
     if type(expiry) in (int, float) and expiry > 0:
         return int(expiry) if expiry >= 10_000_000_000 else int(expiry * 1000)
     if isinstance(expiry, str) and expiry.strip():
-        normalized = re.sub(r"\.[0-9]+", "", expiry.strip())
+        normalized = expiry.strip()
         if normalized.endswith("Z"):
             normalized = normalized[:-1] + "+00:00"
         try:
             parsed = datetime.fromisoformat(normalized)
             if parsed.tzinfo is None:
                 parsed = parsed.replace(tzinfo=timezone.utc)
-            return int(parsed.timestamp() * 1000)
-        except ValueError:
+            return int(parsed.replace(microsecond=0).timestamp()) * 1000 + parsed.microsecond // 1000
+        except (ValueError, OverflowError, OSError):
             return None
     return None
 

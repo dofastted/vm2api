@@ -443,6 +443,18 @@ pub fn slot_user(vm: &JsValue, opts: &ModeOpts, env: &SlotEnv) -> String {
     }
 }
 
+/// A new fingerprint for a slot whose guest is kept: the runner's `KIN_SLOT_USER` was fixed when
+/// it was created, so a legacy `kincli` guest must not be marked as a persona-user one.
+pub fn keep_guest_user(prev: &JsObject, generated: &mut JsObject) {
+    let custom = prev
+        .get("fingerprint")
+        .and_then(|f| f.get("kvm_custom_user"))
+        == Some(&JsValue::Bool(true));
+    if !custom {
+        generated.remove("kvm_custom_user");
+    }
+}
+
 pub fn slot_home(vm: &JsValue, opts: &ModeOpts, env: &SlotEnv) -> String {
     format!("/home/{}", slot_user(vm, opts, env))
 }
@@ -542,5 +554,16 @@ mod slot_user_tests {
                 ),
         );
         assert_eq!(slot_user(&new_legacy, &opts, &env), "alexchen");
+
+        // A new fingerprint on the kept guest does not move its home.
+        for (vm, user) in [(&old_legacy, "kincli"), (&new_legacy, "alexchen")] {
+            let mut vm = vm.as_object().unwrap().clone();
+            let mut generated = JsObject::new()
+                .with("username", "alexchen")
+                .with("kvm_custom_user", true);
+            keep_guest_user(&vm, &mut generated);
+            vm.set("fingerprint", generated);
+            assert_eq!(slot_user(&JsValue::Object(vm), &opts, &env), user);
+        }
     }
 }

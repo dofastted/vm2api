@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 
 use super::catalog::{
     ResolveOpts, Resolved, classify_antigravity_model, index_account_model_catalog,
-    resolve_upstream_model,
+    index_candidates,
 };
 use super::js;
 use super::jsre::LazyJsRegex;
@@ -236,31 +236,6 @@ fn model_spec(id: &str) -> AntigravityModelSpec {
     spec
 }
 
-fn matches_model(quota_model: &str, resolved: &Resolved) -> bool {
-    if js::trim(quota_model).is_empty() {
-        return false;
-    }
-    let quota = model_spec(quota_model);
-    [
-        resolved.upstream_model.as_str(),
-        resolved.public_id.as_str(),
-    ]
-    .iter()
-    .any(|id| {
-        if id.is_empty() {
-            return false;
-        }
-        let model = model_spec(id);
-        let target_effort = if model.implied_effort.is_empty() {
-            resolved.resolved_effort.as_str()
-        } else {
-            model.implied_effort.as_str()
-        };
-        quota.base == model.base
-            && (quota.implied_effort.is_empty() || quota.implied_effort == target_effort)
-    })
-}
-
 fn parse_reset_ms(reset_at: Option<&Value>) -> Option<i64> {
     let s = reset_at.and_then(Value::as_str)?;
     if js::trim(s).is_empty() {
@@ -482,7 +457,31 @@ fn window_json(entry: &GroupWindowEntry) -> Value {
     Value::Object(m)
 }
 
-fn applicable_quota_windows(account: Option<&Value>, resolved: &Resolved) -> Vec<QuotaWindow> {
+/// Parse each account's model names once. A summary checks every public model against
+/// the same quotas, including both its upstream and public names and their effort tiers.
+struct AccountQuotas<'a> {
+    models: Vec<(AntigravityModelSpec, &'a Value)>,
+    groups: Vec<QuotaWindow>,
+}
+
+impl<'a> AccountQuotas<'a> {
+    fn new(account: Option<&'a Value>) -> Self {
+        let models = account
+            .and_then(|a| a.get("quotas"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|row| {
+                let name = row.get("model")?.as_str()?;
+                (!js::trim(name).is_empty()).then(|| (model_spec(name), row))
+            })
+            .collect();
+        let groups = iter_quota_group_windows(account.and_then(|a| a.get("quota_groups")));
+        Self { models, groups }
+    }
+}
+
+fn applicable_quota_windows(quotas: &AccountQuotas<'_>, resolved: &Resolved) -> Vec<QuotaWindow> {
     let group = if !resolved.quota_group.is_empty() {
         resolved.quota_group.as_str()
     } else {
@@ -500,36 +499,41 @@ fn applicable_quota_windows(account: Option<&Value>, resolved: &Resolved) -> Vec
         applicable_groups.push("gemini");
     }
     let mut windows = Vec::new();
-    if let Some(quotas) = account
-        .and_then(|a| a.get("quotas"))
-        .and_then(Value::as_array)
-    {
-        for q in quotas {
-            let Some(obj) = q.as_object() else {
-                continue;
-            };
-            let Some(model) = obj.get("model").and_then(Value::as_str) else {
-                continue;
-            };
-            if matches_model(model, resolved) {
+    if !quotas.models.is_empty() {
+        let targets = [&resolved.upstream_model, &resolved.public_id].map(|id| {
+            if id.is_empty() {
+                return None;
+            }
+            let mut model = model_spec(id);
+            if model.implied_effort.is_empty() {
+                model.implied_effort.clone_from(&resolved.resolved_effort);
+            }
+            Some(model)
+        });
+        for (quota, row) in &quotas.models {
+            if targets.iter().flatten().any(|model| {
+                quota.base == model.base
+                    && (quota.implied_effort.is_empty()
+                        || quota.implied_effort == model.implied_effort)
+            }) {
                 windows.push(QuotaWindow {
                     has_model: true,
                     id: None,
                     group_name: String::new(),
                     period: None,
-                    remaining_fraction: obj.get("remaining_fraction").cloned(),
-                    reset_at: obj.get("reset_at").cloned(),
+                    remaining_fraction: row.get("remaining_fraction").cloned(),
+                    reset_at: row.get("reset_at").cloned(),
                 });
             }
         }
     }
-    for win in iter_quota_group_windows(account.and_then(|a| a.get("quota_groups"))) {
+    for win in &quotas.groups {
         if let Some(id) = win.id.as_deref()
             && let Some(m) = GROUP_WINDOW_ID_RE.exec(id)
             && let Some(g) = m.group(1)
             && applicable_groups.contains(&g)
         {
-            windows.push(win);
+            windows.push(win.clone());
         }
     }
     windows
@@ -541,7 +545,11 @@ pub fn evaluate_gemini_quota(
     resolved: &Resolved,
     now_ms: i64,
 ) -> (bool, Option<i64>) {
-    let windows = applicable_quota_windows(account, resolved);
+    let windows = applicable_quota_windows(&AccountQuotas::new(account), resolved);
+    evaluate_windows(&windows, now_ms)
+}
+
+fn evaluate_windows(windows: &[QuotaWindow], now_ms: i64) -> (bool, Option<i64>) {
     let exhausted: Vec<&QuotaWindow> = windows
         .iter()
         .filter(|w| {
@@ -766,6 +774,8 @@ pub fn summarize_gemini_quota(
     let mut states: Vec<ModelQuotaState> = Vec::new();
     let mut seen_public_ids: HashSet<String> = HashSet::new();
     let resolve_opts = ResolveOpts::default();
+    let candidates = index_candidates(&candidate_pool, &catalog_index);
+    let quotas = AccountQuotas::new(account);
     for raw in &models {
         let hint = catalog_index
             .iter()
@@ -776,12 +786,7 @@ pub fn summarize_gemini_quota(
         if seen_public_ids.contains(&classified.public_id) {
             continue;
         }
-        let Some(resolved) = resolve_upstream_model(
-            &classified.public_id,
-            &candidate_pool,
-            &catalog_index,
-            &resolve_opts,
-        ) else {
+        let Some(resolved) = candidates.resolve(&classified.public_id, &resolve_opts) else {
             continue;
         };
         if seen_public_ids.contains(&resolved.public_id) {
@@ -789,12 +794,9 @@ pub fn summarize_gemini_quota(
         }
         seen_public_ids.insert(classified.public_id.clone());
         seen_public_ids.insert(resolved.public_id.clone());
-        let (exhausted, reset_at) = evaluate_gemini_quota(account, &resolved, now_ms);
-        let windows = superseded_model_quotas_dropped(
-            applicable_quota_windows(account, &resolved),
-            is_agy_usage,
-            now_ms,
-        );
+        let windows = applicable_quota_windows(&quotas, &resolved);
+        let (exhausted, reset_at) = evaluate_windows(&windows, now_ms);
+        let windows = superseded_model_quotas_dropped(windows, is_agy_usage, now_ms);
         let known = !windows.is_empty()
             && windows.iter().all(|w| {
                 is_valid_fraction(w.remaining_fraction.as_ref()).is_some()

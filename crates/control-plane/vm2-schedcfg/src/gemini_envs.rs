@@ -351,8 +351,7 @@ pub fn list_environments(raw_envs: &[Value], ctx: &ProjectCtx<'_>) -> Vec<Value>
             .and_then(Value::as_str)
             .map(|s| js_trim(s).to_lowercase())
             .unwrap_or_default();
-        let disabled = env.get("disabled") == Some(&Value::Bool(true))
-            || env.get("auth_state").and_then(Value::as_str) == Some("disabled");
+        let disabled = !crate::gemini::env_enabled(env);
         let hard_down = disabled || HARD_DOWN.contains(&status.as_str());
         let oauth_issue = auth_method == "oauth" && ctx.oauth_runtime_issue;
         let fault = account_blocking_fault(env);

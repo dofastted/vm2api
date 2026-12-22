@@ -37,6 +37,29 @@ pub trait AuthStore: Send + Sync {
         None
     }
 
+    /// A clear Redis hint can save a read, never the durable reservation.
+    async fn reserve_after_admission(
+        &self,
+        key_id: &str,
+        request_id: &str,
+        _hint_clear: bool,
+    ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+        self.reserve_request_quota(key_id, request_id).await
+    }
+
+    /// Only a returned permit replaces the ordinary concurrency step.
+    async fn admit_ingress(
+        &self,
+        key: &ApiKeyAuthRecord,
+        now_ms: u64,
+        _request_id: &str,
+    ) -> Result<(RpmCheckResult, Option<ConcurrencyPermit>), StoreError> {
+        let rpm = self
+            .check_and_incr_rpm(&key.id, key.effective_rpm(), now_ms)
+            .await?;
+        Ok((rpm, None))
+    }
+
     async fn authenticate_api_key(
         &self,
         raw_key: &str,

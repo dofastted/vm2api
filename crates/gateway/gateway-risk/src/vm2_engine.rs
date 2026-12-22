@@ -98,6 +98,35 @@ pub struct PreDispatchBodyContext<'a> {
     pub normalized_flat: Option<&'a NormalizedFlatRequest>,
 }
 
+/// Immutable input for both refusal checks and the gate. Policy snapshots, identity
+/// bans and cooldowns must still be read at each check, even within one request.
+pub(crate) struct PreparedReview {
+    inbound: JsValue,
+    headers: JsValue,
+}
+
+impl PreparedReview {
+    pub(crate) fn new(
+        protocol: &str,
+        model: &str,
+        headers: &BTreeMap<String, String>,
+        device_trusted: bool,
+        fallback_tail_text: &str,
+        body_ctx: Option<&PreDispatchBodyContext<'_>>,
+    ) -> Self {
+        Self {
+            inbound: build_review_body_for_protocol(
+                protocol,
+                model,
+                body_ctx.and_then(|c| c.inbound_json),
+                body_ctx.and_then(|c| c.normalized_flat),
+                fallback_tail_text,
+            ),
+            headers: headers_map_to_js(headers, device_trusted),
+        }
+    }
+}
+
 /// Input for inbound Claude client admission (`vm2-admission`).
 pub struct ClaudeAdmissionCheck<'a> {
     pub headers: &'a HeaderMap,
@@ -1186,7 +1215,9 @@ impl Vm2RiskEngine {
         let key_id = api_key_id
             .map(str::trim)
             .filter(|k| !k.is_empty() && *k != "__master__")?;
-        if raw_body.is_empty() {
+        // An empty table is a definitive miss under its mutex. Never hold that
+        // mutex while digesting a large body, or cache a miss across requests.
+        if raw_body.is_empty() || self.replay400.is_empty() {
             return None;
         }
         let digest = request_body_digest(raw_body);
@@ -1322,20 +1353,29 @@ impl Vm2RiskEngine {
         is_auto_mode_classifier: bool,
         body_ctx: Option<&PreDispatchBodyContext<'_>>,
     ) -> Option<Decision> {
-        let cfg = self.current_gate_config();
-        tracing::debug!(target: "gateway_dispatch::risk_config_ready", %request_id);
-        let inbound_js = build_review_body_for_protocol(
+        let review = PreparedReview::new(
             protocol,
             model,
-            body_ctx.and_then(|c| c.inbound_json),
-            body_ctx.and_then(|c| c.normalized_flat),
+            headers,
+            device_trusted,
             fallback_tail_text,
+            body_ctx,
         );
-        let headers_js = headers_map_to_js(headers, device_trusted);
+        self.check_prepared_refusal(request_id, is_auto_mode_classifier, &review)
+    }
+
+    pub(crate) fn check_prepared_refusal(
+        &self,
+        request_id: &str,
+        is_auto_mode_classifier: bool,
+        review: &PreparedReview,
+    ) -> Option<Decision> {
+        let cfg = self.current_gate_config();
+        tracing::debug!(target: "gateway_dispatch::risk_config_ready", %request_id);
         let view = RequestView {
-            inbound: &inbound_js,
+            inbound: &review.inbound,
             body: None,
-            headers: Some(&headers_js),
+            headers: Some(&review.headers),
         };
         let now_ms = self.store.now_ms();
         let enforce_mode = cfg.mode != vm2_review::jev::strike::PolicyMode::Off;
@@ -1425,30 +1465,18 @@ impl Vm2RiskEngine {
 
     /// Run `vm2-gate::Gate::run` (S0–S10, V8 regex step budget → 529 `policy_judge_busy`,
     /// `policy_device_cooldowns`, `RiskIndex` refusal fingerprints/MinHash, `JevClient`).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_gate(
         &self,
         request_id: &str,
-        protocol: &str,
-        model: &str,
-        headers: &BTreeMap<String, String>,
-        device_trusted: bool,
-        fallback_tail_text: &str,
+        review: PreparedReview,
         is_auto_mode_classifier: bool,
         account: Option<&JsonValue>,
         body_ctx: Option<&PreDispatchBodyContext<'_>>,
     ) -> GateOutcome {
         let cfg = self.current_gate_config();
-        let inbound_js = build_review_body_for_protocol(
-            protocol,
-            model,
-            body_ctx.and_then(|c| c.inbound_json),
-            body_ctx.and_then(|c| c.normalized_flat),
-            fallback_tail_text,
-        );
-        let user_doc = build_user_only_jev_document(&inbound_js, &cfg, body_ctx);
-        let mut req = GateRequest::new(inbound_js, request_id);
-        req.headers = Some(headers_map_to_js(headers, device_trusted));
+        let user_doc = build_user_only_jev_document(&review.inbound, &cfg, body_ctx);
+        let mut req = GateRequest::new(review.inbound, request_id);
+        req.headers = Some(review.headers);
         req.official = body_ctx.is_some_and(|c| c.official_client);
         req.classifier = if is_auto_mode_classifier {
             ClassifierPurpose::AutoModeClassifier
@@ -1543,6 +1571,54 @@ pub(crate) fn account_in_scope(
 mod tests {
     use super::*;
     use vm2_review::distill::{DistillCtx, LEGACY_PROMPT_SCAN, detect_distill};
+
+    #[test]
+    fn prepared_review_preserves_trust_boundary_and_protocol_projection() {
+        let headers =
+            BTreeMap::from([("x-kin-device-id".to_owned(), "device-0123456789".to_owned())]);
+        for protocol in [
+            "anthropic.messages",
+            "openai.chat",
+            "openai.responses",
+            "gemini",
+        ] {
+            let body = json!({"model":"sample","messages":[{"role":"user","content":"原文"}]});
+            let ctx = PreDispatchBodyContext {
+                inbound_json: Some(&body),
+                raw_body: None,
+                method: "POST",
+                path: "/",
+                official_client: false,
+                zero_inject: false,
+                panel_diagnostics: false,
+                routing_raw: None,
+                normalized_flat: None,
+            };
+            for trusted in [false, true] {
+                let review =
+                    PreparedReview::new(protocol, "sample", &headers, trusted, "", Some(&ctx));
+                let view = RequestView {
+                    inbound: &review.inbound,
+                    body: None,
+                    headers: Some(&review.headers),
+                };
+                assert_eq!(
+                    view.device_id(),
+                    if trusted { "device-0123456789" } else { "" }
+                );
+                assert_eq!(
+                    from_js(view.body()),
+                    from_js(&build_review_body_for_protocol(
+                        protocol,
+                        "sample",
+                        Some(&body),
+                        None,
+                        ""
+                    ))
+                );
+            }
+        }
+    }
 
     fn factory_host_403_rules() -> (JsValue, DistillRules) {
         // Mirrors claudeify's host-mounted config/distill-rules.json (skip_official=false, status=403).
