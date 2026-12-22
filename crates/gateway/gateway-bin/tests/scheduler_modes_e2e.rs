@@ -320,6 +320,15 @@ async fn routing_modes_propagate_from_config_through_schedcfg_and_drive_schedule
         ..Default::default()
     });
     assert!(boot.ok);
+    for key in ["gemini_env:gem-hi", "gemini_env:gem-lo"] {
+        engine.observe_health(scheduler_proto::HealthObserveRequest {
+            node_key: key.into(),
+            source: "model_test".into(),
+            http_status: Some(200),
+            raw_json: Some(json!({"model":"gemini-2.5-pro"})),
+            ..Default::default()
+        });
+    }
 
     let mut counts: HashMap<String, usize> = HashMap::new();
     for i in 0..4 {
