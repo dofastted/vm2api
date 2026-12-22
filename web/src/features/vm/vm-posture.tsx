@@ -608,6 +608,12 @@ export function VmPosture({
           <div className='ve-split'>
             <div className='ve-sh'>
               <span title='北京时间'>今日费用</span>
+              <span
+                className='ve-life'
+                title='全周期总消耗：各槽位凭证累计，同一账号只算一次'
+              >
+                全周期 {fmtUsd(lifetime, 2)}
+              </span>
               <b>{summary.cost == null ? '—' : fmtUsd(summary.cost, 2)}</b>
             </div>
             {kind === 'all' && costs.length ? (
@@ -616,10 +622,6 @@ export function VmPosture({
                 format={(value) => fmtUsd(value, 2)}
               />
             ) : null}
-            <div className='ve-sh ve-life'>
-              <span title='各槽位凭证累计，同一账号只算一次'>全周期总消耗</span>
-              <span>{fmtUsd(lifetime, 2)}</span>
-            </div>
           </div>
         </section>
       )}

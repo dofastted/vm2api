@@ -393,7 +393,7 @@
 /* 简明模式的三段态势 */
 .ve-pos {
   display: grid;
-  grid-template-columns: 1.02fr 1.12fr 1fr;
+  grid-template-columns: 0.98fr 1.06fr 1.12fr;
   padding: 24px 0 22px;
 }
 .ve-pos > section {
@@ -508,8 +508,8 @@ button.ve-focus:hover {
   font-size: 12px;
   color: var(--text-tertiary);
 }
-.ve-life {
-  margin: 8px 0 0;
+.ve-sh > .ve-life {
+  margin-inline-end: auto;
 }
 .ve-lg {
   display: flex;
@@ -754,7 +754,7 @@ b[data-level='out'] {
 }
 .ve-gh {
   position: sticky;
-  top: var(--app-header-height);
+  top: var(--ve-top, var(--app-header-height));
   z-index: 10;
   height: 42px;
   border: 1px solid var(--hairline);
@@ -816,6 +816,10 @@ b[data-level='out'] {
   font-size: 13px;
   color: var(--text-tertiary);
 }
+.ve-who .l3 {
+  grid-column: 2;
+  margin-top: 4px;
+}
 /* 次要标签：放不下的整个换到下一行并被裁掉，不挤状态原因 */
 .ve-rest {
   display: flex;
@@ -837,6 +841,12 @@ b[data-level='out'] {
 .ve-who .em {
   font-size: 14.5px;
   font-weight: 500;
+}
+/* 套餐名太长时先截套餐（悬停看全名），邮箱留全 */
+.ve-who .l1 > .ve-tier {
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .ve-who .em:hover {
   text-decoration: underline;
@@ -917,7 +927,9 @@ b[data-level='out'] {
 }
 
 /* 详细运维：页面占满一屏，只有表格自己滚动 */
+/* 基准高度取 0：按内容算会把换行后的应用顶栏压扁，按钮盖住标题 */
 .ve-page[data-layout='fixed'] {
+  flex-basis: 0;
   padding-bottom: 0;
   overflow-y: auto;
 }
@@ -1363,6 +1375,17 @@ b[data-level='out'] {
   background: var(--card);
 }
 
+/* 列宽先收窄，保证身份列放得下完整的状态原因 */
+@container vm-page (max-width: 1320px) {
+  .ve-grid {
+    grid-template-columns: 10px minmax(0, 1fr) 246px 118px 148px 186px;
+    column-gap: 16px;
+  }
+  .ve-list[data-picking] .ve-grid {
+    grid-template-columns: 17px 10px minmax(0, 1fr) 236px 104px 140px 186px;
+    column-gap: 14px;
+  }
+}
 @container vm-page (max-width: 1240px) {
   .ve-say {
     font-size: 21px;
@@ -1373,14 +1396,6 @@ b[data-level='out'] {
   .ve-levels {
     grid-template-columns: minmax(88px, auto) 48px 1fr 1fr;
     column-gap: 10px;
-  }
-  .ve-grid {
-    grid-template-columns: 10px minmax(0, 1fr) 250px 120px 150px 186px;
-    column-gap: 18px;
-  }
-  .ve-list[data-picking] .ve-grid {
-    grid-template-columns: 17px 10px minmax(0, 1fr) 240px 110px 146px 186px;
-    column-gap: 16px;
   }
 }
 @container vm-page (max-width: 1000px) {

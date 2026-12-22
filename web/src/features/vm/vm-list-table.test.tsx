@@ -224,8 +224,9 @@ describe('顶部态势', () => {
         onPlatform={noop}
       />
     )
-    expect(posture).toMatch(/title="北京时间">今日费用<\/span><b>\$1\.25<\/b>/)
-    expect(posture).toMatch(/全周期总消耗<\/span><span>\$18\.75</)
+    expect(posture).toMatch(
+      /title="北京时间">今日费用<\/span><span [^>]*title="全周期总消耗[^"]*">全周期 \$18\.75<\/span><b>\$1\.25<\/b>/
+    )
     expect(posture).not.toContain('$37.50')
     expect(posture).not.toContain('$4.50')
     expect(

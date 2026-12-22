@@ -1,4 +1,11 @@
-import { lazy, memo, Suspense, type MouseEvent, type ReactNode } from 'react'
+import {
+  lazy,
+  memo,
+  Suspense,
+  useRef,
+  type MouseEvent,
+  type ReactNode,
+} from 'react'
 import type { Vm } from '@/types/panel-vm'
 import { fmtNum, fmtUsd } from '@/lib/format'
 import { resolveSubscriptionExpiry } from '@/lib/subscription-expiry'
@@ -14,7 +21,10 @@ import { seatTitle, vmManuallyOff, vmSessionOccupancy } from '@/lib/vm-status'
 import { vmTodayStats } from '@/lib/vm-usage'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { useNow } from '@/hooks/use-now'
-import { LIST_VIRTUALIZE_THRESHOLD } from '@/hooks/virtual-layout'
+import {
+  LIST_VIRTUALIZE_THRESHOLD,
+  useIsomorphicLayoutEffect,
+} from '@/hooks/virtual-layout'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { GeminiMockBadge, SupplierBadge } from '@/features/afo/supplier-badge'
@@ -172,17 +182,6 @@ const BriefRow = memo(function BriefRow({
           {deg === 'restricted' || deg === 'degraded' ? (
             <OpenAiDegradationBadge vm={vm} compact />
           ) : null}
-          {autoStop ? (
-            <Suspense fallback={null}>
-              <AutoStopBadge
-                vmId={vm.id}
-                isGemini={Boolean(vm.gemini)}
-                autoStop={autoStop}
-                canCancel={!readOnly && (perms.power || perms.admin)}
-                compact
-              />
-            </Suspense>
-          ) : null}
           <span className='ve-rest'>
             {readOnly ? null : (
               <>
@@ -206,6 +205,20 @@ const BriefRow = memo(function BriefRow({
             <VmRentedMark vm={vm} />
           </span>
         </div>
+        {/* 倒计时较长，单独一行，不挤掉停用原因。 */}
+        {autoStop ? (
+          <div className='l3'>
+            <Suspense fallback={null}>
+              <AutoStopBadge
+                vmId={vm.id}
+                isGemini={Boolean(vm.gemini)}
+                autoStop={autoStop}
+                canCancel={!readOnly && (perms.power || perms.admin)}
+                compact
+              />
+            </Suspense>
+          </div>
+        ) : null}
       </div>
       <div className='quota'>
         <QuotaSummary vm={vm} now={now} />
@@ -270,9 +283,11 @@ const BriefRow = memo(function BriefRow({
   )
 })
 
-function groupNote({ state, attention }: SlotGroup): string {
+function groupNote({ state, attention }: SlotGroup, readOnly: boolean): string {
   if (state === 'normal') return '正在参与调度'
-  if (state === 'restricted') return '多数会自动恢复，也可手动解除'
+  if (state === 'restricted') {
+    return readOnly ? '多数会自动恢复' : '多数会自动恢复，也可手动解除'
+  }
   return attention ? `${attention} 台需人工处理` : '已手动暂停'
 }
 
@@ -283,6 +298,7 @@ function GroupHead({
   group: SlotGroup
   selection?: VmBatchSelection
 }) {
+  const readOnly = useVmActions().readOnly === true
   const { state, vms } = group
   const label = VM_STATES[state].label
   const picked = selection
@@ -310,7 +326,7 @@ function GroupHead({
       </span>
       <h2>
         {label} {vms.length}
-        <small className='ve-ell'>{groupNote(group)}</small>
+        <small className='ve-ell'>{groupNote(group, readOnly)}</small>
       </h2>
       <span className='col'>剩余额度</span>
       <span className='col ve-health'>24h 健康</span>
@@ -318,6 +334,22 @@ function GroupHead({
       <span className='col' />
     </div>
   )
+}
+
+/** 平板宽度下应用顶栏会换行变高，组头按它的实际高度吸顶，才不会被盖住。 */
+function useStickyTop() {
+  const ref = useRef<HTMLDivElement>(null)
+  useIsomorphicLayoutEffect(() => {
+    const list = ref.current
+    const header = document.querySelector<HTMLElement>('.header-fixed')
+    if (!list || !header || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() =>
+      list.style.setProperty('--ve-top', `${header.offsetHeight}px`)
+    )
+    observer.observe(header)
+    return () => observer.disconnect()
+  }, [])
+  return ref
 }
 
 /** 简明巡检：按状态分组的宽行列表，组头吸顶；窄屏每台一张卡。 */
@@ -338,10 +370,15 @@ export function VmBriefList({
   extra?: SlotExtraRender
 }) {
   const now = useNow()
+  const ref = useStickyTop()
   const rowHeight = useIsMobile() ? (extra ? 480 : 210) : 75
   const count = groups.reduce((sum, group) => sum + group.vms.length, 0)
   return (
-    <div className='ve-list' data-picking={selection ? '' : undefined}>
+    <div
+      ref={ref}
+      className='ve-list'
+      data-picking={selection ? '' : undefined}
+    >
       {groups.map((group) => {
         const { state, vms } = group
         const render = (

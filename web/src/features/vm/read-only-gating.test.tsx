@@ -116,6 +116,7 @@ describe('VM page read-only gating follows panel capabilities', () => {
         expect(html).not.toContain('data-slot-menu')
         expect(html).not.toContain('data-slot-action')
         expect(html).not.toContain('解除受限')
+        expect(html).not.toContain('手动解除')
         expect(mutatingCalls()).toEqual([])
       })
     }
