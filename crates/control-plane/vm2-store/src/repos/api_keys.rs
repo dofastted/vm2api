@@ -23,6 +23,35 @@ pub enum KeyScopePhase {
 pub type KeyScopeGuard =
     std::sync::Arc<dyn Fn(KeyScopePhase, &ApiKeyRecord, &[String]) -> bool + Send + Sync>;
 
+impl Store {
+    /// Bind the panel's normalized edit to the exact metadata it read, excluding live counters.
+    pub fn with_key_edit_snapshot(&self, key: ApiKeyRecord, bindings: Vec<String>) -> Self {
+        let approval = self.key_scope_guard.clone();
+        self.with_key_scope_guard(std::sync::Arc::new(move |phase, row, ids| {
+            if matches!(phase, KeyScopePhase::Locked)
+                && (row.id != key.id
+                    || ids != bindings
+                    || row.default_pool_id != key.default_pool_id
+                    || row.pool_binding_mode != key.pool_binding_mode
+                    || !same_metadata(&key, row))
+            {
+                return false;
+            }
+            approval.as_ref().is_none_or(|check| check(phase, row, ids))
+        }))
+    }
+}
+
+fn same_metadata(expected: &ApiKeyRecord, locked: &ApiKeyRecord) -> bool {
+    let (Ok(expected), Ok(locked)) = (serde_json::to_value(expected), serde_json::to_value(locked))
+    else {
+        return false;
+    };
+    METADATA_UPDATE_COLUMNS
+        .iter()
+        .all(|&key| expected[key] == locked[key])
+}
+
 /// All binding writers lock the parent key first. Read the bindings after acquiring that lock.
 async fn check_scope(
     tx: &tokio_postgres::Transaction<'_>,

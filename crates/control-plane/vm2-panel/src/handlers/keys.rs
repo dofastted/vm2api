@@ -2012,9 +2012,30 @@ async fn update_key(
     };
     let scoped = scoped_data(data, permissions);
     let data = scoped.as_ref().unwrap_or(data);
-    let current = match owned(data, &auth, &id).await {
-        Ok(r) => r,
-        Err(r) => return *r,
+    // Derive the PATCH exclusively from one row + bindings snapshot. Bind both this read and
+    // the dispatcher's earlier approval to the locked preimage, including for global editors.
+    let mut snapshot_data;
+    let (data, current, bound) = if is_delegated(&auth) {
+        let (key, ids) = match data.store.api_keys().panel_keys(Some(&id)).await {
+            Ok(mut rows) => match rows.pop() {
+                Some(row) => row,
+                None => return not_found(),
+            },
+            Err(_) => return crate::response::internal_error(),
+        };
+        let current = rec_json(&key);
+        if !panel_owns_key(&auth, &current) {
+            return not_found();
+        }
+        snapshot_data = data.clone();
+        snapshot_data.store = data.store.with_key_edit_snapshot(key, ids.clone());
+        (&snapshot_data, current, Some(ids))
+    } else {
+        let current = match owned(data, &auth, &id).await {
+            Ok(r) => r,
+            Err(r) => return *r,
+        };
+        (data, current, None)
     };
     let body = match image::read_body(body).await {
         Ok(body) => body,
@@ -2092,7 +2113,7 @@ async fn update_key(
     if !admin && (cat == "api" || cat == "all") {
         return forbidden("key_category_forbidden", "只有管理员可以创建 API 直连密钥");
     }
-    match update_inner(data, &auth, admin, &id, &current, &body).await {
+    match update_inner(data, &auth, admin, &id, &current, &body, bound.as_deref()).await {
         Ok(r) => r,
         Err(e) => key_failure(e, None),
     }
@@ -2105,6 +2126,7 @@ async fn update_inner(
     id: &str,
     current: &Value,
     body: &Value,
+    bound: Option<&[String]>,
 ) -> Result<Response, KeyError> {
     let (sched_ids, legacy_ids) = pool_exists_maps(data).await?;
     let sched_exists = |pid: &str| sched_ids.iter().any(|p| p == pid);
@@ -2132,16 +2154,24 @@ async fn update_inner(
         ]
         .iter()
         .any(|key| has_own(body, key));
-    let body = if resource_edit && touches_scope {
-        let ids: Vec<_> = pools
+    let read_bindings;
+    let ids: &[String] = if let Some(bound) = bound {
+        bound
+    } else if (resource_edit && touches_scope) || (admin && touches_binding) {
+        read_bindings = pools
             .list_bindings_by_key(id)
             .await
             .map_err(store_err)?
             .into_iter()
             .map(|b| b.pool_id)
-            .collect();
+            .collect::<Vec<_>>();
+        &read_bindings
+    } else {
+        &[]
+    };
+    let body = if resource_edit && touches_scope {
         prepared = body.clone();
-        resources::normalize(&mut prepared, admin, current, &ids, &sched_ids, false)?;
+        resources::normalize(&mut prepared, admin, current, ids, &sched_ids, false)?;
         &prepared
     } else {
         body
@@ -2151,20 +2181,7 @@ async fn update_inner(
             .then(|| resources::binding(body))
             .transpose()?
     } else if admin && touches_binding {
-        let cur_bindings: Vec<String> = pools
-            .list_bindings_by_key(id)
-            .await
-            .map_err(store_err)?
-            .into_iter()
-            .map(|b| b.pool_id)
-            .collect();
-        ks::normalize_key_pool_binding_input(
-            body,
-            Some(current),
-            &cur_bindings,
-            true,
-            &sched_exists,
-        )?
+        ks::normalize_key_pool_binding_input(body, Some(current), ids, true, &sched_exists)?
     } else {
         None
     };

@@ -887,6 +887,7 @@ fn validate_owner(record: &Value) -> Result<(), SanitizeError> {
 
 fn key_scope_record(rec: &ApiKeyRecord, pools: &[String]) -> Value {
     let mut scope = json!({
+        "status":rec.status, "allowed_models":rec.allowed_models,
         "id":rec.id, "owner_id":rec.owner_id, "user_id":rec.user_id, "permission_tier":rec.permission_tier,
         "category":rec.category, "group_type":rec.group_type, "key_mode":rec.key_mode,
         "access_mode":rec.access_mode, "platforms":rec.platforms, "allowed_pool_ids":pools,

@@ -899,6 +899,108 @@ async fn locked_key_and_binding_must_still_match_integration_approval() {
 }
 
 #[tokio::test]
+async fn rename_cannot_undo_disable_or_model_restriction() {
+    let Some(url) = test_pg_url() else { return };
+    let (store, pool, cleanup) = dispatch_store(&url, "key_metadata").await;
+    let conn = pool.get().await.unwrap();
+    conn.batch_execute(r#"INSERT INTO api_keys (id,name,key,key_hash,status,permission_tier,category,group_type,access_mode,platforms,allowed_models,allowed_vms,allowed_endpoints,allowed_gemini_envs)
+        VALUES ('k','original','hmac:fixture','fixture','active','platform','oauth','all','scoped','["openai"]','[]','[]','[]','[]')"#).await.unwrap();
+    for sql in [
+        "UPDATE api_keys SET status='disabled' WHERE id='k'",
+        r#"UPDATE api_keys SET allowed_models='["one"]' WHERE id='k'"#,
+    ] {
+        let real = key_panel(&store);
+        let pool = pool.clone();
+        let panel = Router::new().fallback(move |req: Request<Body>| {
+            let pool = pool.clone();
+            let real = real.clone();
+            async move {
+                pool.get().await.unwrap().batch_execute(sql).await.unwrap();
+                real.oneshot(req).await.unwrap()
+            }
+        });
+        let rt = runtime(store.clone(), panel);
+        let (status, reply) = send(&rt, "PATCH", "api-keys/k", json!({"name":"rename"})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+        assert_eq!(reply["error"]["code"], "key_config_conflict");
+    }
+    let key = store.api_keys().get_by_id("k").await.unwrap().unwrap();
+    assert_eq!(key.name.as_deref(), Some("original"));
+    assert_eq!(key.status.as_deref(), Some("disabled"));
+    assert_eq!(key.allowed_models_list(), ["one"]);
+    drop(conn);
+    cleanup.await;
+}
+
+#[tokio::test]
+async fn priority_edit_cannot_restore_a_revoked_intermediate_binding() {
+    // A at approval, A+B while normalizing panel inputs, A again when the write locks the row.
+    struct Revoke(Vm2Store);
+    #[async_trait::async_trait]
+    impl vm2_panel::services::SlotDirectory for Revoke {
+        async fn list_views(&self) -> Vec<Value> {
+            let conn = self.0.db().write().await.unwrap();
+            assert_eq!(
+                conn.execute(
+                    "DELETE FROM api_key_pool_bindings WHERE api_key_id='k' AND pool_id='b'",
+                    &[]
+                )
+                .await
+                .unwrap(),
+                1
+            );
+            Vec::new()
+        }
+        async fn reclaim_assigned(&self, _: &str) -> Result<Vec<String>, String> {
+            unreachable!()
+        }
+    }
+    let Some(url) = test_pg_url() else { return };
+    let (store, pool, cleanup) = dispatch_store(&url, "binding_aba").await;
+    let conn = pool.get().await.unwrap();
+    conn.batch_execute(r#"
+        INSERT INTO scheduler_pools(id,slug,name,description,enabled,provider_scope,created_at,updated_at)
+        VALUES ('a','a','a','',1,'mixed','now','now'),('b','b','b','',1,'mixed','now','now');
+        INSERT INTO api_keys (id,name,key,key_hash,status,permission_tier,category,group_type,access_mode,platforms,default_pool_id,allowed_vms,allowed_endpoints,allowed_gemini_envs)
+        VALUES ('k','original','hmac:fixture','fixture','active','platform','oauth','all','scoped','[]','a','[]','[]','[]');
+        INSERT INTO api_key_pool_bindings(api_key_id,pool_id,is_default,created_at) VALUES ('k','a',1,'now');
+    "#).await.unwrap();
+    let state = PanelStateBuilder::new(
+        vm2_panel::config::PanelConfig::from_env(PanelEnv::from_process()),
+        Arc::new(MemorySettings::new()),
+        Arc::new(MemoryUsers::new()),
+        Arc::new(MemorySessions::new()),
+    )
+    .data(PanelData::new(
+        store.clone(),
+        Arc::new(Revoke(store.clone())),
+    ))
+    .build();
+    let real = vm2_panel::app::panel_app(state);
+    let panel=Router::new().fallback(move |req:Request<Body>| {
+        let pool=pool.clone();
+        let real=real.clone();
+        async move {
+            pool.get().await.unwrap().execute("INSERT INTO api_key_pool_bindings(api_key_id,pool_id,is_default,created_at) VALUES ('k','b',0,'now')",&[]).await.unwrap();
+            real.oneshot(req).await.unwrap()
+        }
+    });
+    let rt = runtime(store.clone(), panel);
+    let (status, reply) = send(&rt, "PATCH", "api-keys/k", json!({"default_pool_id":"a"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["error"]["code"], "key_config_conflict");
+    let bindings = store
+        .scheduler_pools()
+        .list_bindings_by_key("k")
+        .await
+        .unwrap();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].pool_id, "a");
+    drop(conn);
+    cleanup.await;
+}
+
+#[tokio::test]
 async fn delegated_image_quota_disable_and_replay_require_version_and_editor() {
     let Some(url) = test_pg_url() else { return };
     let (store, pool, cleanup) = dispatch_store(&url, "image_gate").await;
