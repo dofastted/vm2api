@@ -9,7 +9,10 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -830,6 +833,253 @@ class BareRefreshImportTests(unittest.TestCase):
         )
         self.assertEqual(merged["auth_method"], "consumer")
         self.assertIs(merged["unified"], True)
+
+
+MARKER = host.TOKEN_NAME_UNIFIED + "-session"
+
+
+@unittest.skipIf(NEEDS_ROOT, "run under unshare -r for the host profile checks")
+class SessionLayoutTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.fx = ProfileFixture(root / "slot")
+        self.env = {"id": "slot", "slot": 0, "profile": "profile", "auth_state": "authorized"}
+        self.h = host.Host.__new__(host.Host)
+        self.h.directory = root
+        self.h.uid_base = self.h.egress_uid = self.fx.uid
+        self.h.lock = threading.RLock()
+        self.h.environments = {"slot": self.env}
+        self.h.runs, self.h.active_infers, self.h.terminals = {}, {}, {}
+        self.h.runtime_policy = {}
+        self.h.ensure_payload = lambda **kw: None
+        self.h.oauth_runtime_issue = lambda: None
+        self.marker = self.fx.token_dir / MARKER
+        self.marker.touch(mode=0o600)
+        self.source = self.fx.write(host.TOKEN_NAME_UNIFIED, unified_doc())
+
+    def auth(self):
+        return self.h.operation_account(self.env)[2]
+
+    def start(self, cls=host.Headless, auth=None):
+        args = (self.h, self.env, "http://proxy.invalid:8080", auth or self.auth(), ["models"])
+        with patch.object(host.Agy, "start"):
+            run = cls(*args, None) if cls is host.Headless else cls(*args)
+        run.directory.mkdir(mode=0o711)
+        run.initialize_home(run.directory / "home")
+        return run
+
+    def assert_layout(self, directory, name, marker):
+        cli = directory / account.TOKEN_DIR
+        self.assertEqual([n for n in host.TOKEN_NAMES if (cli / n).exists()], [name])
+        self.assertEqual((cli / name).read_bytes(), (self.fx.token_dir / name).read_bytes())
+        self.assertEqual((cli / MARKER).read_bytes() if (cli / MARKER).exists() else None, marker)
+
+    def test_models_and_usage_copy_the_snapshot_including_empty_marker(self):
+        auth = self.auth()
+        self.marker.unlink()
+        for cls in (host.Headless, host.UsageProbeHeadless):
+            with self.subTest(cls=cls):
+                self.assert_layout(self.start(cls, auth).directory, host.TOKEN_NAME_UNIFIED, b"")
+        self.assert_layout(self.start().directory, host.TOKEN_NAME_UNIFIED, None)
+        self.fx.write(host.TOKEN_NAME, legacy_doc("synthetic-legacy"))
+        self.assert_layout(self.start().directory, host.TOKEN_NAME, None)
+
+    def test_marker_selects_only_unified_for_reads_and_refresh(self):
+        old = self.fx.write(host.TOKEN_NAME, legacy_doc("synthetic-legacy"))
+        self.assertEqual(self.auth()[1], self.source.read_bytes())
+        self.assertEqual(host.profile_token_name(self.fx.dir, self.fx.uid), self.source.name)
+        self.assertEqual(account.profile_token_name(self.fx.dir), self.source.name)
+        self.assertEqual(account.read_token(self.fx.dir, with_name=True)[1], self.source.name)
+        original = old.read_bytes()
+        self.assertTrue(account._write_token(self.fx.dir, legacy_doc("synthetic-rotation")))
+        self.assertEqual(old.read_bytes(), original)
+        old.write_bytes(b"{")
+        for marked in (True, False):
+            if not marked:
+                self.marker.unlink()
+            self.assertEqual(self.auth()[1], self.source.read_bytes())
+            self.assertEqual(account.read_token(self.fx.dir, with_name=True)[1], self.source.name)
+
+    def test_marker_forbids_legacy_fallback_and_unsafe_markers(self):
+        self.fx.write(host.TOKEN_NAME, legacy_doc())
+        for case in ("missing", "broken", "symlink", "oversized", "permissions", "hardlink"):
+            with self.subTest(case=case):
+                self.source.unlink(missing_ok=True)
+                self.marker.unlink(missing_ok=True)
+                self.marker.touch(mode=0o600)
+                if case == "broken":
+                    self.source.touch(mode=0o600)
+                    self.source.write_bytes(b"{")
+                elif case != "missing":
+                    self.fx.write(self.source.name, unified_doc())
+                    if case == "symlink":
+                        self.marker.unlink()
+                        self.marker.symlink_to(self.source)
+                    elif case == "oversized":
+                        self.marker.write_bytes(b"x" * 4097)
+                    elif case == "permissions":
+                        self.marker.chmod(0o644)
+                    else:
+                        os.link(self.marker, self.fx.token_dir / "alias")
+                self.assertIsNone(host.profile_secrets(self.fx.dir, self.fx.uid))
+                self.assertIsNone(account.read_token(self.fx.dir))
+                self.assertFalse(account._write_token(self.fx.dir, legacy_doc()))
+
+    def test_writeback_skips_unchanged_and_newer_concurrent_refresh(self):
+        run = self.start()
+        original = self.source.read_bytes()
+
+        def sync():
+            return self.h._sync_profile_token(self.env, run, initial_bytes=original)
+
+        self.assertFalse(sync())
+        child = run.directory / account.TOKEN_DIR / self.source.name
+        rotated = legacy_doc("synthetic-child")
+        rotated["token"]["expiry"] = "2100-01-01T00:00:00Z"
+        child.write_text(json.dumps(rotated))
+        self.assertTrue(sync())
+        self.assertEqual(self.source.read_bytes(), child.read_bytes())
+        rotated["token"]["expiry"] = "2101-01-01T00:00:00Z"
+        self.fx.write(self.source.name, rotated)
+        self.assertFalse(sync())
+        self.assertEqual(json.loads(self.source.read_bytes()), rotated)
+        self.assertFalse((self.fx.token_dir / host.TOKEN_NAME).exists())
+
+    def test_writeback_requires_same_name_marker_and_existing_destination(self):
+        temp = ProfileFixture(self.h.directory / "child")
+        run = SimpleNamespace(directory=temp.dir)
+        original = self.source.read_bytes()
+        child = temp.write(self.source.name, legacy_doc("synthetic-child"))
+        self.assertFalse(self.h._sync_profile_token(self.env, run, initial_bytes=original))
+        child.rename(temp.token_dir / host.TOKEN_NAME)
+        self.assertFalse(self.h._sync_profile_token(self.env, run, initial_bytes=original))
+        self.assertEqual(self.source.read_bytes(), original)
+        self.source.unlink()
+        self.marker.unlink()
+        self.assertFalse(self.h._sync_profile_token(self.env, run, initial_bytes=original))
+        self.assertFalse(any((self.fx.token_dir / n).exists() for n in host.TOKEN_NAMES))
+
+    def test_failed_models_run_preserves_valid_rotation_before_close(self):
+        run = self.start()
+        child = run.directory / account.TOKEN_DIR / self.source.name
+        child.write_text(json.dumps(legacy_doc("synthetic-rotated")))
+        with (
+            patch.object(host, "Headless", return_value=run),
+            patch.object(host, "invocation_module", return_value=SimpleNamespace(MODEL_ARGS=["models"])),
+            patch.object(run, "poll", return_value={"state": "failed"}),
+            patch.object(run, "close") as close,
+            self.assertRaises(host.Failure),
+        ):
+            self.h.pull_models(self.env, "http://proxy.invalid:8080")
+        close.assert_called_once()
+        self.assertEqual(self.source.read_bytes(), child.read_bytes())
+
+    def test_shard_and_live_layout_switch_and_direct_mount(self):
+        shard = host.CragDaemonShard.__new__(host.CragDaemonShard)
+        shard.host, shard.uid = self.h, self.fx.uid
+        shard.accounts_root = self.h.directory / "accounts"
+        shard.members, shard._lock = {"slot": {}}, threading.RLock()
+        shard._stage_account_files(self.env, self.auth())
+        staged = shard.accounts_root / "slot"
+        self.assert_layout(staged, self.source.name, b"")
+        self.h.daemon_shards, self.h._account_shard_map = {"s": shard}, {"slot": "s"}
+        session = SimpleNamespace(directory=self.h.directory / "session", uid=self.fx.uid)
+        session.directory.mkdir()
+        self.h.native_sessions = {"slot": session}
+        self.marker.write_bytes(b"synthetic-marker")
+        self.fx.write(self.source.name, legacy_doc("synthetic-live"))
+        self.assertTrue(self.h._sync_live_runtime_token(self.env))
+        for directory in (staged, session.directory):
+            self.assert_layout(directory, self.source.name, b"synthetic-marker")
+        self.marker.unlink()
+        self.fx.write(host.TOKEN_NAME, legacy_doc("synthetic-legacy"))
+        self.assertTrue(self.h._sync_live_runtime_token(self.env))
+        for directory in (staged, session.directory):
+            self.assert_layout(directory, host.TOKEN_NAME, None)
+        session.profile = self.fx.dir
+        session.directory = self.h.directory / "direct"
+        session.directory.mkdir()
+        self.h._sync_live_runtime_token(self.env)
+        self.assertFalse((session.directory / "home").exists())
+
+
+class ProbeRegressionTests(unittest.TestCase):
+    def test_project_candidates_are_filtered_before_fallback(self):
+        placeholder = " DEFAULT-CLI-PROJECT "
+        for fn in (account.fetch_oauth_models, account.probe_oauth_validation_url):
+            fallback = None if fn is account.fetch_oauth_models else "aicode-consumers"
+            for doc, cache, expected in (("synthetic-doc", "synthetic-cache", "synthetic-doc"),
+                                         (placeholder, "synthetic-cache", "synthetic-cache"),
+                                         (placeholder, placeholder, fallback)):
+                with (
+                    self.subTest(probe=fn.__name__, expected=expected),
+                    patch.object(account, "read_token", return_value=dict(unified_doc(), project_id=doc)),
+                    patch.object(account, "_read_cached_project_id", return_value=cache),
+                    patch.object(account, "_fetch_available_models_request", return_value=(403, {})) as fetch,
+                    patch.object(account, "_url_probe_outcome_from_http", return_value={"ok": False}),
+                ):
+                    fn(None, "fixture", project_id=placeholder)
+                    self.assertEqual(fetch.call_args.kwargs["project_id"], expected)
+
+    def test_fallback_400_stops_before_another_endpoint_or_onboarding(self):
+        calls = []
+        reason = "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"
+
+        def google(proxy, url, *args, **kwargs):
+            if url == account.GOOGLE_USERINFO:
+                return 200, {}
+            calls.append(url)
+            if len(calls) == 1:
+                return 503, {}
+            return 400, {"error": {"details": [{"reason": reason}]}}
+
+        with patch.object(account, "get_json", side_effect=google):
+            result = account.probe_oauth_token(None, unified_doc(), stage="init")
+        self.assertEqual(calls, [account.CODE_ASSIST_DAILY + "loadCodeAssist",
+                                 account.CODE_ASSIST_SANDBOX + "loadCodeAssist"])
+        self.assertEqual(result["state"], "error")
+        self.assertEqual(result["upstream_reason"], reason)
+        self.assertEqual(result["http_status"], 400)
+
+    def test_cloud_refresh_keeps_untyped_unified_consumer_track(self):
+        original = unified_doc()
+        del original["auth_method"]
+        refreshed = dict(legacy_doc("synthetic-refreshed"), auth_method="gcp", oauth_client_key="cloud")
+        calls = []
+
+        def google(proxy, url, headers, *args, **kwargs):
+            if url == account.GOOGLE_USERINFO:
+                return 200, {}
+            self.assertIn("X-Aicode-Account-Track: consumer", headers)
+            calls.append(url.rsplit(":", 1)[1])
+            if len(calls) == 1:
+                return 401, {}
+            return 200, {"currentTier": {"id": "free-tier"}, "cloudaicompanionProject": "synthetic-project",
+                         "models": {"gemini-3-pro": {}}}
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(account, "get_json", side_effect=google),
+            patch.object(account, "refresh_oauth_token", return_value={"state": "ok", "token_doc": refreshed}),
+        ):
+            fx = AccountProfileFixture(tmp)
+            fx.write(host.TOKEN_NAME_UNIFIED, original)
+            (fx.token_dir / MARKER).touch(mode=0o600)
+            result = account.probe_oauth(None, fx.dir, oauth_clients={"KIN_GEMINI_OAUTH_CLOUD_CLIENT_ID": CLOUD_ID})
+            self.assertTrue(result["token_refreshed"])
+            merged = fx.read(host.TOKEN_NAME_UNIFIED)
+            self.assertEqual(merged["auth_method"], "consumer")
+            self.assertEqual(merged["oauth_client_key"], "cloud")
+        self.assertCountEqual(calls, ["loadCodeAssist", "loadCodeAssist", "fetchAvailableModels", "retrieveUserQuotaSummary"])
+        for hint in (
+            {"auth_method": "gcp"}, {"auth_method": "enterprise"}, {"is_gcp_tos": True},
+            {"wif_provider": "synthetic-provider"}, {"saved_wif_provider": "synthetic-provider"},
+            {"oauth_client_key": "enterprise"}, {"oauth_client_key": "wif"},
+        ):
+            doc = account._merge_refreshed_token_doc({**original, **hint}, refreshed)
+            self.assertEqual(doc["auth_method"], hint.get("auth_method", "gcp"))
 
 
 if __name__ == "__main__":
