@@ -312,6 +312,25 @@ impl PluginsRepo {
         &self,
         rec: &PluginSlotStateRecord,
     ) -> Result<Committed<PluginSlotStateRecord>> {
+        self.write_slot_state(rec, false, None).await
+    }
+
+    /// A probe may overlap a manual recovery or an observation on another gateway.
+    /// `None` expects the slot to still have no row.
+    pub async fn save_probe_state(
+        &self,
+        rec: &PluginSlotStateRecord,
+        expected: Option<&PluginSlotStateRecord>,
+    ) -> Result<Committed<PluginSlotStateRecord>> {
+        self.write_slot_state(rec, true, expected).await
+    }
+
+    async fn write_slot_state(
+        &self,
+        rec: &PluginSlotStateRecord,
+        check_previous: bool,
+        expected: Option<&PluginSlotStateRecord>,
+    ) -> Result<Committed<PluginSlotStateRecord>> {
         let plugin_id = rec.plugin_id.trim().to_owned();
         let vm_id = rec.vm_id.trim().to_owned();
         let status = clean_status(&rec.status);
@@ -339,14 +358,16 @@ impl PluginsRepo {
             serde_json::to_string(&rec.switches).unwrap_or_else(|_| "[]".to_owned());
 
         let c = self.store.db().write().await?;
-        c.execute(
+        let written = c.execute(
             "INSERT INTO plugin_slot_states ( \
                plugin_id, vm_id, status, consecutive_degraded, last_probe_at, last_probe_result, \
                last_probe_detail, last_error, last_error_at, last_model, last_action, \
                tried_proxies_json, switches_json, updated_at, \
                detection_source, last_signals_json, restricted, restricted_at, restricted_reason \
-             ) VALUES ( \
+             ) SELECT \
                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19 \
+             WHERE NOT $20 OR $21::text IS NULL OR EXISTS ( \
+               SELECT 1 FROM plugin_slot_states WHERE plugin_id = $1 AND vm_id = $2 \
              ) \
              ON CONFLICT (plugin_id, vm_id) DO UPDATE SET \
                status = EXCLUDED.status, \
@@ -365,7 +386,10 @@ impl PluginsRepo {
                last_signals_json = EXCLUDED.last_signals_json, \
                restricted = EXCLUDED.restricted, \
                restricted_at = EXCLUDED.restricted_at, \
-               restricted_reason = EXCLUDED.restricted_reason",
+               restricted_reason = EXCLUDED.restricted_reason \
+             WHERE NOT $20 OR (plugin_slot_states.updated_at = $21 \
+               AND plugin_slot_states.status = $22 AND plugin_slot_states.restricted = $23 \
+               AND plugin_slot_states.consecutive_degraded = $24)",
             &[
                 &plugin_id,
                 &vm_id,
@@ -386,10 +410,21 @@ impl PluginsRepo {
                 &restricted,
                 &restricted_at,
                 &restricted_reason,
+                &check_previous,
+                &expected.map(|r| r.updated_at.as_str()),
+                &expected.map(|r| r.status.as_str()),
+                &expected.map(|r| r.restricted),
+                &expected.map(|r| r.consecutive_degraded),
             ],
         )
         .await?;
 
+        if written == 0 {
+            return Err(crate::error::StoreError::rejected(
+                "stale_plugin_probe",
+                "槽位状态已变化，已丢弃旧探测结果",
+            ));
+        }
         let saved = PluginSlotStateRecord {
             plugin_id,
             vm_id,

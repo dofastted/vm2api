@@ -15,6 +15,12 @@ export type OpenAiDegradationSignals = {
   detail?: string | null
 }
 
+export type ProbeQuestion = {
+  name: string
+  prompt: string
+  answer: string
+}
+
 export type OpenAiDegradedConfig = {
   interval_sec: number
   model: string
@@ -23,6 +29,8 @@ export type OpenAiDegradedConfig = {
   auto_switch_proxy: boolean
   passive_detect_enabled: boolean
   restrict_on_degraded: boolean
+  test_question_on_normal?: boolean
+  custom_question?: ProbeQuestion | null
   timeout_ms: number
   concurrency: number
 }
@@ -38,6 +46,7 @@ export type PluginStats = {
 }
 
 export type PluginLastRunSummary = {
+  probes?: Array<{ vm_id: string; source: string | null; detail: string }>
   method?: string
   model?: string
   total?: number

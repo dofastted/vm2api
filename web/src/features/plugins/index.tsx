@@ -7,6 +7,7 @@ import type {
   PluginDetail,
   PluginRunRecord,
   PluginSlotState,
+  ProbeQuestion,
 } from '@/types/panel-plugins'
 import {
   AlertTriangle,
@@ -50,6 +51,7 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { Textarea } from '@/components/ui/textarea'
 import { Segmented } from '@/components/choice-tiles'
 import { PageHeader } from '@/components/page-header'
 import { CardGridSkeleton, SectionSkeleton } from '@/components/page-skeletons'
@@ -139,6 +141,8 @@ function detectionSourceLabel(source?: string | null): string | null {
       return '被动流量'
     case 'audio_probe':
       return '音频探针'
+    case 'audio_question':
+      return '音频与答题'
     case 'manual_recover':
       return '手动恢复'
     default:
@@ -198,6 +202,9 @@ type ConfigDraft = {
   auto_switch_proxy: boolean
   passive_detect_enabled: boolean
   restrict_on_degraded: boolean
+  test_question_on_normal: boolean
+  useCustomQuestion: boolean
+  question: ProbeQuestion
 }
 
 function configToDraft(cfg: OpenAiDegradedConfig): ConfigDraft {
@@ -209,6 +216,9 @@ function configToDraft(cfg: OpenAiDegradedConfig): ConfigDraft {
     auto_switch_proxy: cfg.auto_switch_proxy,
     passive_detect_enabled: cfg.passive_detect_enabled ?? true,
     restrict_on_degraded: cfg.restrict_on_degraded ?? true,
+    test_question_on_normal: cfg.test_question_on_normal ?? false,
+    useCustomQuestion: Boolean(cfg.custom_question),
+    question: cfg.custom_question ?? { name: '', prompt: '', answer: '' },
   }
 }
 
@@ -572,7 +582,20 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
       toast.error('繁忙重试次数必须为 0 到 10 之间的整数')
       return
     }
+    const custom_question = draft.useCustomQuestion
+      ? {
+          name: draft.question.name.trim(),
+          prompt: draft.question.prompt.trim(),
+          answer: draft.question.answer.trim(),
+        }
+      : null
+    if (custom_question && Object.values(custom_question).some((v) => !v)) {
+      toast.error('请填写题名、题干和预期答案')
+      return
+    }
     saveConfigMutation.mutate({
+      test_question_on_normal: draft.test_question_on_normal,
+      custom_question,
       model: draft.model.trim(),
       degraded_threshold,
       max_busy_retries,
@@ -891,7 +914,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                 </CardTitle>
                 <CardDescription>
                   连续 {threshold}{' '}
-                  次降智信号（被动流量或音频探针）置入受限：常规密钥不再调度，生图专属密钥仍可用。定时探针测到恢复正常后自动解除受限，权重保持原值。
+                  次降智信号（被动检测、音频拒绝或答错）置入受限。常规密钥暂停调度，生图专属密钥仍可用。同轮通过音频和答题后自动恢复，权重保持原值。
                 </CardDescription>
               </div>
               {plugin.slots.length > 0 ? (
@@ -1142,7 +1165,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                   </div>
 
                   <div className='space-y-1.5'>
-                    <Label htmlFor='cfg-retries'>瞬时繁忙最大重试次数</Label>
+                    <Label htmlFor='cfg-retries'>音频探针最大重试次数</Label>
                     <Input
                       id='cfg-retries'
                       type='number'
@@ -1166,6 +1189,112 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
               </fieldset>
 
               <fieldset className='space-y-3 border-t pt-4'>
+                <legend className='text-sm font-medium'>
+                  音频通过后加测一道题
+                </legend>
+                <p className='text-xs text-muted-foreground'>
+                  降级或受限账号每次恢复都要加测。答错计一次降智信号，超时或响应异常保留原状态。业务请求只做被动检测。
+                </p>
+                <div className='flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5'>
+                  <div className='space-y-1'>
+                    <Label htmlFor='cfg-question-normal'>
+                      普通主动探测也加测
+                    </Label>
+                    <p className='text-xs text-muted-foreground'>
+                      默认关闭。开启后，正常和未探测账号每次音频通过都会多发一次文本请求。
+                    </p>
+                  </div>
+                  <Switch
+                    id='cfg-question-normal'
+                    checked={draft.test_question_on_normal}
+                    onCheckedChange={(checked) =>
+                      setDraft((d) => ({
+                        ...d,
+                        test_question_on_normal: checked,
+                      }))
+                    }
+                  />
+                </div>
+                <div className='space-y-3 rounded-lg border px-3 py-2.5'>
+                  <div className='flex items-center justify-between gap-3'>
+                    <div className='space-y-1'>
+                      <Label htmlFor='cfg-question-custom'>
+                        用自定义题替换糖果题
+                      </Label>
+                      <p className='text-xs text-muted-foreground'>
+                        {draft.useCustomQuestion
+                          ? '恢复与普通加测共用此题。仅发送题干和作答要求。最终答复去掉首尾空白后须与预期答案完全一致，区分大小写和标点。'
+                          : '恢复与普通加测均使用内置糖果题，最终答案为 21。'}
+                      </p>
+                    </div>
+                    <Switch
+                      id='cfg-question-custom'
+                      checked={draft.useCustomQuestion}
+                      onCheckedChange={(checked) =>
+                        setDraft((d) => ({ ...d, useCustomQuestion: checked }))
+                      }
+                    />
+                  </div>
+                  {draft.useCustomQuestion && (
+                    <div className='grid gap-3 sm:grid-cols-2'>
+                      <div className='space-y-1.5'>
+                        <Label htmlFor='cfg-question-name'>题名</Label>
+                        <Input
+                          id='cfg-question-name'
+                          placeholder='例如：叮咚鸡'
+                          maxLength={64}
+                          value={draft.question.name}
+                          onChange={(e) =>
+                            setDraft({
+                              ...draft,
+                              question: {
+                                ...draft.question,
+                                name: e.target.value,
+                              },
+                            })
+                          }
+                        />
+                      </div>
+                      <div className='space-y-1.5'>
+                        <Label htmlFor='cfg-question-answer'>预期答案</Label>
+                        <Input
+                          id='cfg-question-answer'
+                          maxLength={256}
+                          value={draft.question.answer}
+                          onChange={(e) =>
+                            setDraft({
+                              ...draft,
+                              question: {
+                                ...draft.question,
+                                answer: e.target.value,
+                              },
+                            })
+                          }
+                        />
+                      </div>
+                      <div className='space-y-1.5 sm:col-span-2'>
+                        <Label htmlFor='cfg-question-prompt'>题干</Label>
+                        <Textarea
+                          id='cfg-question-prompt'
+                          maxLength={4000}
+                          value={draft.question.prompt}
+                          onChange={(e) =>
+                            setDraft({
+                              ...draft,
+                              question: {
+                                ...draft.question,
+                                prompt: e.target.value,
+                              },
+                            })
+                          }
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </fieldset>
+
+              <fieldset className='space-y-3 border-t pt-4'>
                 <legend className='sr-only'>被动检测</legend>
                 <p aria-hidden='true' className='text-sm font-medium'>
                   被动检测
@@ -1178,7 +1307,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                     <p className='text-xs text-muted-foreground'>
                       从上游 Codex 响应头 x-codex-safety-buffering-enabled 与
                       response.top_p 实时识别降级；sol 仅判响应头、luna
-                      直调不误判。被动检测为正常只清零信号，不解除受限。
+                      直调不误判。被动正常会清零连续计数，降级或受限账号仍需双测恢复。
                     </p>
                   </div>
                   <Switch
@@ -1232,7 +1361,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                         达阈值置入受限
                       </Label>
                       <p className='text-xs text-muted-foreground'>
-                        常规密钥不再调度；测试、探针和生图专属密钥仍可调用。定时探针测到正常自动解除，也可手动恢复。
+                        常规密钥暂停调度，测试、探针和生图专属密钥仍可调用。双测通过后自动解除，也可手动恢复。
                       </p>
                     </div>
                     <Switch
@@ -1314,6 +1443,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                         <TableHead>正常</TableHead>
                         <TableHead>降级</TableHead>
                         <TableHead>瞬时错误</TableHead>
+                        <TableHead>探测详情</TableHead>
                         <TableHead>切代理</TableHead>
                         <TableHead>切换详情</TableHead>
                       </TableRow>
@@ -1349,6 +1479,27 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                           </TableCell>
                           <TableCell className='font-mono text-xs text-[color:var(--status-warn)] tabular-nums'>
                             {run.error_count}
+                          </TableCell>
+                          <TableCell className='text-xs'>
+                            {run.summary?.probes?.length ? (
+                              <details>
+                                <summary className='cursor-pointer'>
+                                  查看结果
+                                </summary>
+                                <ul className='mt-2 max-h-52 max-w-sm space-y-1 overflow-auto break-words whitespace-normal'>
+                                  {run.summary.probes.map((probe) => (
+                                    <li key={probe.vm_id}>
+                                      {probe.vm_id} ·{' '}
+                                      {probe.source === 'audio_probe' &&
+                                        '音频 '}
+                                      {probe.detail}
+                                    </li>
+                                  ))}
+                                </ul>
+                              </details>
+                            ) : (
+                              '—'
+                            )}
                           </TableCell>
                           <TableCell className='font-mono text-xs tabular-nums'>
                             {run.switched_count}

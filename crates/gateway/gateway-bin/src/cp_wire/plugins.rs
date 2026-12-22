@@ -24,6 +24,7 @@ use crate::cp_wire::slots::{ResyncCallback, SlotPlane};
 
 /// Production [`OpenAiDegradedWorld`] over `SlotPlane`, `MonitorShared`, `SlotPatchRuntime`,
 /// `CpRoutesState`, and `vm2_store::Store`.
+#[derive(Clone)]
 pub struct GatewayOpenAiDegradedWorld {
     pub slots: Arc<SlotPlane>,
     pub engine: Arc<scheduler_core::SchedulerEngine>,
@@ -65,6 +66,18 @@ fn schedule_level_of(v: &Value) -> Option<u8> {
         .and_then(Value::as_u64)
         .filter(|&n| (1..=10).contains(&n))
         .map(|n| n as u8)
+}
+
+fn probe_binding(vm: &Value) -> Option<(String, Option<u64>)> {
+    if !vm2_schedcfg::codex::is_codex_vm(vm) {
+        return None;
+    }
+    let version = vm2_schedcfg::codex::grant_version(vm);
+    let identity = vm2_schedcfg::codex::codex_chatgpt_account_session_key(vm)
+        .or_else(|| str_field(&vm["codex"], "email"))
+        .or_else(|| str_field(vm, "email"))
+        .or_else(|| version.map(|_| vm2_schedcfg::codex::resolve_codex_account_session_key(vm)))?;
+    Some((identity, version))
 }
 
 impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
@@ -142,6 +155,7 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
                     };
                 out.push(OpenAiSlotInfo {
                     id,
+                    binding: probe_binding(&val),
                     name,
                     email,
                     status,
@@ -237,16 +251,24 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
         })
     }
 
-    fn probe_slot_audio<'a>(
+    fn binding_matches(&self, slot: &OpenAiSlotInfo) -> bool {
+        let Ok(Some(record)) = self.slots.vm_store.read(&slot.id) else {
+            return false;
+        };
+        slot.binding.is_some() && slot.binding == probe_binding(&to_serde(&JsValue::Object(record)))
+    }
+
+    fn probe_slot<'a>(
         &'a self,
         vm_id: &'a str,
         model: &'a str,
         session_id: &'a str,
         timeout_ms: u64,
+        question: Option<&'a str>,
     ) -> BoxFut<'a, Value> {
         Box::pin(async move {
             self.monitors_shared
-                .probe_codex_audio(vm_id, model, session_id, timeout_ms)
+                .probe_codex_degradation(vm_id, model, session_id, timeout_ms, question)
                 .await
         })
     }
@@ -308,7 +330,7 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
 
     fn switch_proxy<'a>(
         &'a self,
-        vm_id: &'a str,
+        slot: &'a OpenAiSlotInfo,
         _old_proxy_id: Option<&'a str>,
         new_proxy_id: &'a str,
     ) -> BoxFut<'a, Result<(), String>> {
@@ -316,14 +338,18 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
             let Some(patch_rt) = self.patch_runtime.clone() else {
                 return Err("patch_runtime_unavailable".to_owned());
             };
-            let id = vm_id.to_owned();
+            let world = self.clone();
+            let target = slot.clone();
             let pid = new_proxy_id.to_owned();
             let res = self
                 .slots
                 .lifecycle
                 .exec
-                .run(vm_id, move || async move {
-                    patch_rt.rebind_exit(&id, Some(pid.as_str())).await
+                .run(&slot.id, move || async move {
+                    if !world.binding_matches(&target) {
+                        return Err("probe_account_changed".into());
+                    }
+                    patch_rt.rebind_exit(&target.id, Some(pid.as_str())).await
                 })
                 .await
                 .map_err(|e| e.to_string())?;
@@ -437,6 +463,48 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
                 .map_err(|e| e.to_string())?;
             committed.publish(self.store.cache().as_ref());
             Ok(())
+        })
+    }
+
+    fn save_probe_state<'a>(
+        &'a self,
+        slot: &'a OpenAiSlotInfo,
+        rec: &'a PluginSlotStateRecord,
+        expected: Option<&'a PluginSlotStateRecord>,
+    ) -> BoxFut<'a, Result<(), String>> {
+        // Serialize only the final account check and write with lifecycle operations.
+        let world = self.clone();
+        let target = slot.clone();
+        let rec = rec.clone();
+        let expected = expected.cloned();
+        Box::pin(async move {
+            self.slots
+                .lifecycle
+                .exec
+                .run(&slot.id, move || async move {
+                    if !world.binding_matches(&target) {
+                        return Err("probe_account_changed".into());
+                    }
+                    let committed = world
+                        .store
+                        .plugins()
+                        .save_probe_state(&rec, expected.as_ref())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    committed.publish(world.store.cache().as_ref());
+                    if rec.restricted != expected.is_some_and(|r| r.restricted) {
+                        world
+                            .set_degraded_restricted(
+                                &target.id,
+                                rec.restricted,
+                                rec.restricted_reason.as_deref(),
+                            )
+                            .await?;
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|e| e.to_string())?
         })
     }
 
@@ -674,6 +742,20 @@ pub fn register_jobs(runner: &Arc<JobRunner>, plugins: Arc<GatewayPlugins>) {
 #[cfg(test)]
 mod slot_identity_tests {
     use super::*;
+
+    #[test]
+    fn probes_follow_account_and_credential_version() {
+        let vm = |id: &str, version: u64| {
+            json!({
+                "id": "vm-test", "platform": "openai",
+                "codex": {"chatgpt_account_id":id,"_token_version":version}
+            })
+        };
+        let binding = probe_binding(&vm("a", 1));
+        assert!(binding.is_some());
+        assert_ne!(binding, probe_binding(&vm("b", 1)));
+        assert_ne!(binding, probe_binding(&vm("a", 2)));
+    }
 
     /// #4663 review P2-2: after a switch to A the row still holds B's email and plan; the plugin
     /// must not report them for A. The row of the current account is used as before.
