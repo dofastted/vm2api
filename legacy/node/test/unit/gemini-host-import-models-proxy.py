@@ -597,11 +597,15 @@ def test_c_direct_oauth_pull_models_and_accurate_error_status_codes():
 
             for expected_status, err_code, err_message in (
                 (401, "gemini_oauth_required", "Sign in to Gemini again to run this diagnostic."),
+                (401, "invalid_grant", "OAuth error: invalid_grant"),
                 (403, "gemini_location_unsupported", "unsupported region"),
                 (403, "gemini_account_ineligible", "account disabled"),
                 (429, "gemini_quota_exhausted", "quota exceeded"),
                 (504, "gemini_inference_timeout", "timed out"),
             ):
+                if err_code in ("invalid_grant", "gemini_account_ineligible"):
+                    agy = host_mod.invocation_module()
+                    assert agy._diagnostic_code(err_message) == err_code and agy._ERROR_MESSAGES[err_code]
                 failed_run = Mock()
                 failed_run.poll.return_value = {
                     "state": "failed",

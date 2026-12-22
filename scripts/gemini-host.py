@@ -1615,7 +1615,7 @@ def _atomic_write_bytes_in_dir_fd(
                 raise OSError(errno.ELOOP, f"Refusing symlink file target: {name}")
             if not stat.S_ISREG(existing_after.st_mode):
                 raise OSError(errno.EPERM, f"Refusing non-regular file target: {name}")
-        if expected_token is not None and read_profile_token(dir_fd, uid)[1:] != expected_token:
+        if expected_token is not None and read_profile_token(dir_fd, uid, allow_refresh_only=True)[1:] != expected_token:
             # Native writers do not take the refresh lock and may update the marker in place.
             raise OSError(errno.ESTALE, "credential changed during write-back")
         # renameat() replaces the directory entry atomically and never follows a dst symlink.
@@ -2605,6 +2605,7 @@ def _sanitize_host_error_detail(value, limit=300):
 # Fixed categories only: process output and exception details are not inventory data.
 INFERENCE_ERROR_CODES = frozenset(
     {
+        "invalid_grant",
         "gemini_account_ineligible",
         "gemini_account_suspended",
         "gemini_account_verification_required",
@@ -3805,11 +3806,13 @@ def profile_token_name(profile, uid, *, names=TOKEN_NAMES, default=TOKEN_NAME):
         return None
 
 
-def profile_secrets(profile, uid, *, include_raw=False, names=TOKEN_NAMES):
+def profile_secrets(profile, uid, *, include_raw=False, names=TOKEN_NAMES, allow_refresh_only=False):
     """Read credentials and session marker from the same validated profile directory."""
     try:
         with token_directory(profile, host_uid=uid) as fd:
-            data, name, raw, marker = read_profile_token(fd, uid, names=names)
+            data, name, raw, marker = read_profile_token(
+                fd, uid, names=names, allow_refresh_only=allow_refresh_only
+            )
     except (OSError, ValueError):
         return None
     if data is None:
@@ -3818,7 +3821,7 @@ def profile_secrets(profile, uid, *, include_raw=False, names=TOKEN_NAMES):
     secrets = tuple(
         item
         for item in (
-            credential["access_token"],
+            credential.get("access_token"),
             credential.get("refresh_token"),
             credential.get("id_token"),
         )
@@ -10026,7 +10029,9 @@ class Host:
         profile = env.get("profile")
         if profile:
             self._heal_env_dir_perms(env)
-        auth = profile and profile_secrets(directory / profile, uid, include_raw=True)
+        auth = profile and profile_secrets(
+            directory / profile, uid, include_raw=True, allow_refresh_only=allow_reauth_probe
+        )
         if not auth:
             raise Failure(409, "gemini_oauth_required")
         issue = self.oauth_runtime_issue()
@@ -10072,7 +10077,7 @@ class Host:
                     return False
                 os.fchown(lock.fileno(), uid, uid)
                 fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-                doc, name, current, marker = read_profile_token(dir_fd, uid)
+                doc, name, current, marker = read_profile_token(dir_fd, uid, allow_refresh_only=True)
                 if doc is None or (name, marker) != source_layout or current == new_bytes:
                     return False
                 incoming = _nested_token_doc(json.loads(new_bytes))
@@ -10092,6 +10097,8 @@ class Host:
                 # AGY may emit only the credential. Keep the account type and client hints
                 # from the locked document, never from a stale copy of the original HOME.
                 merged = _merge_refreshed_token_doc(doc, incoming)
+                if not merged["token"].get("refresh_token") and doc["token"].get("refresh_token"):
+                    merged["token"]["refresh_token"] = doc["token"]["refresh_token"]
                 original = json.loads(current)
                 if "token" not in original:
                     merged.update(merged.pop("token"))
@@ -10112,7 +10119,7 @@ class Host:
             return None
         uid = self.env_uid(env)
         loaded = profile_secrets(
-            self.directory / env["id"] / profile_name, uid, include_raw=True
+            self.directory / env["id"] / profile_name, uid, include_raw=True, allow_refresh_only=True
         )
         if not loaded:
             return {
@@ -10181,6 +10188,7 @@ class Host:
         return bool(health.get("has_refresh")), bool(health.get("needs_refresh"))
 
     _HEADLESS_ERROR_STATUS = {
+        "invalid_grant": 401,
         "gemini_oauth_required": 401,
         "gemini_api_key_invalid": 401,
         "gemini_location_unsupported": 403,
@@ -11092,6 +11100,7 @@ class Host:
         current = ob.get("current_step")
         return {
             "run_id": hashlib.sha256(str(ob.get("attempt")).encode()).hexdigest()[:32],
+            "single_step": ob.get("single_step") is True,
             "status": status,
             "current_step": current if current in ONBOARDING_STEPS else None,
             "started_at": ob.get("started_at") if isinstance(ob.get("started_at"), str) else None,
@@ -11150,6 +11159,8 @@ class Host:
                 if self.running(env["id"]) or env["id"] in self.terminals:
                     raise Failure(409, "gemini_operation_busy")
                 ob = env.get("onboarding")
+                if "run_id" in body and body["run_id"] != (self.onboarding_view(env) or {}).get("run_id"):
+                    raise Failure(409, "gemini_environment_conflict")
                 if not isinstance(ob, dict):
                     # A retry on a legacy environment starts a fresh (post-login) onboarding.
                     ob = self._onboarding_begin_locked(env, token_exchange="completed")
@@ -11166,6 +11177,7 @@ class Host:
                     else:
                         start = len(ONBOARDING_STEPS)
                 ts = now()
+                ob["single_step"] = body.get("single_step") is True
                 for idx, name in enumerate(ONBOARDING_STEPS):
                     if idx >= start and name != "token_exchange":
                         ob["steps"][name] = self._onboarding_step_record()
@@ -11568,6 +11580,7 @@ class Host:
             ob["steps"][name] = self._onboarding_step_record()
         ob.update(
             attempt=secrets.token_hex(16),
+            single_step=False,
             status="pending",
             current_step="init",
             updated_at=ts,
@@ -12744,6 +12757,15 @@ class Host:
                 refresh_target=(env, binding),
                 **({"egress_options": egress_opts} if egress_opts else {}),
             )
+        except Failure as error:
+            if error.code not in ("invalid_grant", "gemini_account_ineligible"):
+                raise
+            with self.lock:
+                live = self._refresh_target_locked(snapshot, (env, binding))
+                return {
+                    **self.view(live), "token_refresh_failed": True,
+                    "error_code": error.code, "http_status": error.status,
+                }
         finally:
             with self.lock:
                 self._account_refreshing.discard(identifier)
@@ -12833,8 +12855,10 @@ class Host:
                     )
                     agy_rotated = bool(refreshed_view.get("token_refreshed"))
                     agy_refreshed = True
+                except Failure as error:
+                    if error.code in ("invalid_grant", "gemini_account_ineligible"):
+                        raise
                 except (
-                    Failure,
                     OSError,
                     subprocess.SubprocessError,
                     ValueError,

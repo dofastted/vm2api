@@ -82,7 +82,7 @@ def make_host():
             patch.object(
                 impl,
                 "profile_secrets",
-                side_effect=lambda _p, _u, *, include_raw=False: (
+                side_effect=lambda _p, _u, *, include_raw=False, allow_refresh_only=False: (
                     (("ya29.expired",), EXPIRED_RAW) if include_raw else ("ya29.expired",)
                 ),
             ),
