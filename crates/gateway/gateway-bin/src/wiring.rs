@@ -6216,6 +6216,18 @@ mod tests {
             if let Some(error) = state.hydration_error {
                 return Err(error.into());
             }
+            // A healthy host inventory alone no longer grants admission. Seed the
+            // successful model tests that these topology fixtures assume.
+            for key in engine.config_snapshot().raw.gemini_turn_bindings.keys() {
+                let result = engine.observe_health(scheduler_proto::HealthObserveRequest {
+                    node_key: key.clone(),
+                    source: "model_test".into(),
+                    http_status: Some(200),
+                    raw_json: Some(serde_json::json!({"model":"gemini-2.5-pro"})),
+                    ..Default::default()
+                });
+                assert!(result.ok && result.accepted > 0);
+            }
             Ok(())
         }
 
