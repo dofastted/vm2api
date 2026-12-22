@@ -440,6 +440,22 @@ impl NativeRedactor {
         }
     }
 
+    /// Whether `text` carries anything this redactor would mask. The data boundary a third-party
+    /// consumer (e.g. the `claude-translation` plugin) must respect before sending text off-box:
+    /// a `true` answer means the text may not leave. Applies the same rules, allowlist and
+    /// existing-placeholder handling as [`NativeRedactor::sanitize`], but records nothing.
+    pub fn would_redact(&self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let mut id_map = AttemptIdMap::default();
+        let mut counter = 1usize;
+        matches!(
+            self.mask_plain_slice(text, &mut id_map, &mut counter),
+            Cow::Owned(_)
+        )
+    }
+
     fn mask_plain_slice<'a>(
         &self,
         slice: &'a str,
@@ -2245,5 +2261,26 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn would_redact_mirrors_sanitize_hits_and_ignores_allowlist_and_placeholders() {
+        let redactor = NativeRedactor::new(RedactorConfig {
+            allowlist: vec!["AKIAIOSFODNN7EXAMPLE".to_owned()],
+            ..RedactorConfig::default()
+        });
+        // Built-in secret detector (same shapes `sanitize` masks).
+        assert!(redactor.would_redact("混合中文 Key: sk-proj-AbCdEfGhIjKlMnOpQrStUvWx12 请翻译"));
+        assert!(redactor.would_redact("Email: alice.dev@corp.io, Phone: +86-13800138000"));
+        // Allowlisted text is not sensitive here, exactly as in `sanitize`; the same shape
+        // without the allowlist entry is.
+        assert!(!redactor.would_redact("AKIAIOSFODNN7EXAMPLE is allowed"));
+        let strict = NativeRedactor::default_configured();
+        assert!(strict.would_redact("AKIAIOSFODNN7EXAMPLE is not allowed"));
+        // Existing placeholders are not re-flagged.
+        assert!(!redactor.would_redact("已脱敏 [[KIN_REDACT_0001]] 之后"));
+        // Plain text: nothing to mask.
+        assert!(!redactor.would_redact("普通中文文本 nothing special"));
+        assert!(!redactor.would_redact(""));
     }
 }

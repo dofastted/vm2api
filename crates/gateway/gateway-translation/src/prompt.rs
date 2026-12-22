@@ -245,7 +245,9 @@ fn fresh_id() -> JsString {
     string::w(&string::sha256_hex(&seed)[..10])
 }
 
-/// A text block the gateway may rewrite: no signature, no read-only asset.
+/// A text block the gateway may rewrite: no signature, no read-only asset, no system context.
+/// `<system-reminder>` blocks (with or without an id) are machine envelopes, not user input —
+/// their text never goes to the provider.
 fn is_text_slot(item: &FlatItem) -> bool {
     matches!(
         item.block,
@@ -254,6 +256,7 @@ fn is_text_slot(item: &FlatItem) -> bool {
             ..
         }
     ) && !item.readonly_protected
+        && !item.is_system_context
 }
 
 /// `typedAnswers(body)`: only an explicit JSON answer paired with the `AskUserQuestion` call right
@@ -869,6 +872,31 @@ mod tests {
         for hidden in ["不要外发", "不动"] {
             assert!(!sent.contains(hidden), "{hidden} leaked into {sent:?}");
         }
+        // A parsed `<system-reminder id="...">` block (the wire parser marks it
+        // `is_system_context = true`) is an envelope, not user input: never translated,
+        // never sent. Review point 2.
+        let mut reminder = FlatItem::user_text(
+            2,
+            "<system-reminder id=\"abcd0123ef567890\">不要外发</system-reminder>",
+        );
+        reminder.is_system_context = true;
+        let found = run(
+            &conversation(vec![reminder.clone(), FlatItem::user_text(2, "优化")]),
+            Mode::ZhEn,
+            |text| text.replace("优化", "Optimize"),
+        )
+        .unwrap();
+        let Outcome::Translated { items, sent, .. } = found else {
+            panic!("the user text after the reminder must still be translated");
+        };
+        assert_eq!(items[2], reminder);
+        assert_eq!(items[3], FlatItem::user_text(2, "Optimize"));
+        // `sent` is what left for the provider: the reminder text is absent, the user text is.
+        assert!(
+            !sent.contains("不要外发"),
+            "the reminder text leaked into {sent:?}"
+        );
+        assert_eq!(sent, "优化");
     }
 
     #[test]

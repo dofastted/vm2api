@@ -43,7 +43,7 @@ const isLocal = (mode: ClaudeTranslationMode) =>
 
 /** `[field, label, min, max]`; a price takes any value, the others whole numbers. */
 const numberFields = [
-  ['timeout_ms', '单次尝试超时（毫秒）', 500, 120000],
+  ['timeout_ms', '单次尝试超时（毫秒）', 500, 50000],
   ['max_retries', '失败后最多重试次数', 0, 2],
   ['input_price', '输入单价（元 / 百万 tokens）', 0, 1000000],
   ['output_price', '输出单价（元 / 百万 tokens）', 0, 1000000],

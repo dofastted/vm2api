@@ -45,7 +45,6 @@ impl TranslationError {
                 | "translation_cancelled"
         )
     }
-
     /// `code === 'translation_invalid'`.
     pub fn is_invalid(&self) -> bool {
         self.code == Self::INVALID
@@ -108,6 +107,7 @@ mod tests {
             "translation_timeout",
             "translation_unavailable",
             "translation_rate_limit",
+            "translation_redaction_blocked",
         ] {
             assert!(!TranslationError::new(code).is_closed(), "{code}");
         }

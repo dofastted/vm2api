@@ -1467,6 +1467,8 @@ impl FailoverRunner {
                             target_channel,
                             TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
                         ),
+                        &native_redactor,
+                        redaction_enabled,
                     )
                     .await
                 {

@@ -832,6 +832,8 @@ impl FailoverRunner {
         deadline: Instant,
         eff_deadline_ms: u64,
         claude_slot: bool,
+        native_redactor: &NativeRedactor,
+        redaction_enabled: bool,
     ) -> Result<Arc<NormalizedFlatRequest>, Step2NormalizeAbort> {
         let mut parsed = parsed_inbound
             .parse_owned(headers)
@@ -846,6 +848,11 @@ impl FailoverRunner {
         }
         // Step 2b: the `claude-translation` plugin may rewrite the current user turn. It runs before
         // the image fetch so neither waits on the other, and inside the gateway's own deadline.
+        // When the slot's native redaction is on, the redactor stays between the plugin and its
+        // provider: text it would mask never leaves the box (the plugin then follows its own
+        // failure policy).
+        let redaction_filter =
+            redaction_enabled.then_some(move |text: &str| native_redactor.would_redact(text));
         crate::prompt_translation::translate_prompt(
             self.prompt_translator(),
             &mut parsed,
@@ -858,6 +865,9 @@ impl FailoverRunner {
                 deadline,
                 total_ms: eff_deadline_ms,
             },
+            redaction_filter
+                .as_ref()
+                .map(|f| f as &(dyn Fn(&str) -> bool + Send + Sync)),
         )
         .await
         .map_err(Step2NormalizeAbort::Translation)?;

@@ -227,7 +227,7 @@ impl Stats {
 }
 
 /// What the gateway knows about the request being translated.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub struct Request<'a> {
     /// Cancelled when the client goes away or the gateway's own deadline passes.
     pub cancel: Option<&'a Cancel>,
@@ -237,7 +237,16 @@ pub struct Request<'a> {
     pub received_at_ms: Option<f64>,
     /// Only the Anthropic protocol carries typed `AskUserQuestion` answers.
     pub answers: bool,
+    /// The slot's data boundary, set when its native redaction is on: answers `true` when
+    /// `text` carries content the deployment's redactor would mask. What it rejects is not
+    /// sent to the provider — the failure policy then decides between forwarding the
+    /// original prompt and rejecting the request. Borrowed for the duration of the call,
+    /// like `cancel`.
+    pub outbound_filter: Option<OutboundFilter<'a>>,
 }
+
+/// The redaction boundary a cloud provider request is shown to before it leaves.
+pub type OutboundFilter<'a> = &'a (dyn Fn(&str) -> bool + Send + Sync);
 
 /// A request after the plugin looked at it.
 #[derive(Debug)]
@@ -377,6 +386,15 @@ impl Engine {
             // `getKey(c)` raises `translation_key_locked` for a stored key that cannot be opened.
             if adaptive && settings.get_key()?.is_none() {
                 return Err(TranslationError::new("translation_key_missing"));
+            }
+            // The deployment's redactor would mask something in what is about to leave: the
+            // text stays. A quality fault, not a closed one — `on_failure` decides whether the
+            // request continues in its original language or is rejected.
+            if !config.mode.is_local()
+                && let Some(filter) = req.outbound_filter.as_ref()
+                && filter(&string::lossy(&prepared.text))
+            {
+                return Err(TranslationError::new("translation_redaction_blocked"));
             }
             let deadline = match (adaptive && config.prompt_window_ms > 0, req.received_at_ms) {
                 (true, Some(received)) => Some(
@@ -928,6 +946,55 @@ mod tests {
         let (out, _) = translate(&s.engine, "继续").await;
         assert_eq!(out.unwrap_err().error.code, "translation_timeout");
         assert_eq!(s.mock.calls().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_redaction_boundary_keeps_sensitive_text_off_the_wire() {
+        // Review point 1: text the deployment's redactor would mask is never sent to the
+        // provider; the failure policy then decides between forwarding and rejecting.
+        let blocked = |_: &str| true;
+        let config = enabled();
+        let mock = Mock::new(|_, _| Step::Ok("Continue"));
+        let engine = Arc::new(Engine::new(mock.clone(), Validator::default()));
+        engine.configure(config, Some(Secret::Environment("mock".to_owned())));
+        let mut items = msg("继续 13800138000");
+        let out = engine
+            .translate(
+                &mut items,
+                Request {
+                    outbound_filter: Some(&blocked),
+                    ..Request::default()
+                },
+            )
+            .await
+            .unwrap();
+        // `on_failure = forward`: nothing left, the original text goes to Claude unchanged.
+        assert_eq!(
+            (out.changed, last_text(&items)),
+            (false, "继续 13800138000")
+        );
+        assert_eq!(mock.calls().len(), 0);
+
+        // `on_failure = reject`: the request is answered, not forwarded.
+        let strict = TranslationConfig {
+            on_failure: OnFailure::Reject,
+            ..enabled()
+        };
+        engine.configure(strict, Some(Secret::Environment("mock".to_owned())));
+        let mut items = msg("继续 13800138000");
+        let failure = engine
+            .translate(
+                &mut items,
+                Request {
+                    outbound_filter: Some(&blocked),
+                    ..Request::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(failure.error.code, "translation_redaction_blocked");
+        assert_eq!(mock.calls().len(), 0);
+        assert_eq!(last_text(&items), "继续 13800138000");
     }
 
     #[tokio::test(start_paused = true)]

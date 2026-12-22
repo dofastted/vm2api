@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use gateway_translation::{
     cancel::Cancel,
     config::PLUGIN_ID as TRANSLATION_PLUGIN_ID,
-    engine::{Engine, Request},
+    engine::{Engine, OutboundFilter, Request},
     plugin::{
         Plugin as TranslationPlugin, PluginError as TranslationError, Stored,
         World as TranslationWorld,
@@ -17,6 +17,7 @@ use gateway_translation::{
 };
 use gateway_upstream::prompt_translation::{
     PromptTranslation, PromptTranslationBudget, PromptTranslationScope, PromptTranslator,
+    RedactionFilter,
 };
 use serde_json::{Value, json};
 use vm2_jobs::{JobOutcome, JobRunner, JobSpec, job};
@@ -617,6 +618,7 @@ impl PromptTranslator for GatewayPromptTranslator {
         items: &mut [gateway_ir::FlatItem],
         scope: PromptTranslationScope,
         budget: PromptTranslationBudget,
+        redaction: RedactionFilter<'_>,
     ) -> PromptTranslation {
         // Nothing around Step 2 enforces the request's deadline, so the engine is given it and
         // stops there by itself; the token covers a cancellation of this future only.
@@ -627,6 +629,10 @@ impl PromptTranslator for GatewayPromptTranslator {
             .saturating_duration_since(Instant::now())
             .as_secs_f64()
             * 1000.0;
+        // The slot's redaction boundary crosses into the engine as a plain borrow: what the
+        // deployment's redactor would mask never leaves to the provider. The future the engine
+        // returns is awaited inside this method, so the borrow never outlives `redaction`.
+        let outbound_filter = redaction.map(|blocks| blocks as OutboundFilter<'_>);
         let outcome = self
             .0
             .translate(
@@ -636,6 +642,7 @@ impl PromptTranslator for GatewayPromptTranslator {
                     deadline_ms: Some(now + left_ms),
                     received_at_ms: Some(now + left_ms - budget.total_ms as f64),
                     answers: scope.anthropic_inbound,
+                    outbound_filter,
                 },
             )
             .await;
@@ -968,7 +975,7 @@ mod translation_tests {
         let mut items = [gateway_ir::FlatItem::user_text(0, "继续")];
         let began = tokio::time::Instant::now();
         let outcome = stalled(config.clone(), "fixture-key")
-            .translate(&mut items, scope, budget)
+            .translate(&mut items, scope, budget, None)
             .await;
         assert_eq!(outcome, PromptTranslation::Untouched);
         assert_eq!(text_of(&items[0]), "继续");
@@ -984,7 +991,7 @@ mod translation_tests {
             ..config
         };
         let outcome = stalled(strict, "fixture-key")
-            .translate(&mut items, scope, budget)
+            .translate(&mut items, scope, budget, None)
             .await;
         assert_eq!(
             outcome,
@@ -1012,7 +1019,7 @@ mod translation_tests {
         let translator = GatewayPromptTranslator(engine);
         assert!(!translator.enabled());
         let mut items = [gateway_ir::FlatItem::user_text(0, "继续")];
-        let outcome = translator.translate(&mut items, scope, budget).await;
+        let outcome = translator.translate(&mut items, scope, budget, None).await;
         assert_eq!(outcome, PromptTranslation::Untouched);
         assert_eq!(text_of(&items[0]), "继续");
     }

@@ -29,6 +29,11 @@ pub struct PromptTranslationBudget {
     pub total_ms: u64,
 }
 
+/// The slot's data boundary, when its native redaction is on: answers `true` when `text`
+/// carries content the deployment's redactor would mask, meaning it may not be sent to the
+/// third-party translation provider. `None` when the slot's redaction is off.
+pub type RedactionFilter<'a> = Option<&'a (dyn Fn(&str) -> bool + Send + Sync)>;
+
 /// What the plugin did with a request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PromptTranslation {
@@ -49,12 +54,14 @@ pub trait PromptTranslator: Send + Sync {
     /// Whether requests are translated at all. Answered from a snapshot; nothing is locked.
     fn enabled(&self) -> bool;
     /// Rewrite the current user turn of `items` in place. History, tool calls, tool results and
-    /// read-only assets are the plugin's to leave alone.
+    /// read-only assets are the plugin's to leave alone. `redaction` is the slot's data
+    /// boundary: text it rejects may not leave to the provider.
     async fn translate(
         &self,
         items: &mut [FlatItem],
         scope: PromptTranslationScope,
         budget: PromptTranslationBudget,
+        redaction: RedactionFilter<'_>,
     ) -> PromptTranslation;
 }
 
@@ -64,6 +71,7 @@ pub(crate) async fn translate_prompt(
     parsed: &mut NormalizedFlatRequest,
     scope: PromptTranslationScope,
     budget: PromptTranslationBudget,
+    redaction: RedactionFilter<'_>,
 ) -> Result<(), CanonicalStreamError> {
     let (Some(translator), true) = (translator, scope.claude_slot) else {
         return Ok(());
@@ -71,7 +79,10 @@ pub(crate) async fn translate_prompt(
     if !translator.enabled() {
         return Ok(());
     }
-    match translator.translate(&mut parsed.items, scope, budget).await {
+    match translator
+        .translate(&mut parsed.items, scope, budget, redaction)
+        .await
+    {
         PromptTranslation::Untouched => Ok(()),
         // The items changed under the repairs and facts `after_parse()` derived from them.
         PromptTranslation::Changed => {
@@ -110,9 +121,19 @@ mod tests {
             items: &mut [FlatItem],
             _scope: PromptTranslationScope,
             _budget: PromptTranslationBudget,
+            redaction: RedactionFilter<'_>,
         ) -> PromptTranslation {
             self.calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // A real plugin asks before text leaves to the provider.
+            if let Some(blocks) = redaction
+                && blocks("anything")
+            {
+                return PromptTranslation::Rejected {
+                    code: "translation_redaction_blocked",
+                    reason: "translation_redaction_blocked",
+                };
+            }
             // The fake plugin translates the current turn only, like the real one.
             if self.outcome == PromptTranslation::Changed
                 && let Some(FlatItem {
@@ -169,11 +190,11 @@ mod tests {
             anthropic_inbound: true,
         };
         // No plugin attached.
-        translate_prompt(None, &mut req, claude, budget())
+        translate_prompt(None, &mut req, claude, budget(), None)
             .await
             .unwrap();
         // Plugin attached but switched off.
-        translate_prompt(Some(&translator), &mut req, claude, budget())
+        translate_prompt(Some(&translator), &mut req, claude, budget(), None)
             .await
             .unwrap();
         // Switched on, but the request goes to a Codex slot.
@@ -190,6 +211,7 @@ mod tests {
                 anthropic_inbound: false,
             },
             budget(),
+            None,
         )
         .await
         .unwrap();
@@ -217,6 +239,7 @@ mod tests {
             &mut req,
             claude,
             budget(),
+            None,
         )
         .await
         .unwrap();
@@ -226,6 +249,7 @@ mod tests {
             &mut req,
             claude,
             budget(),
+            None,
         )
         .await
         .unwrap();
@@ -241,6 +265,7 @@ mod tests {
             &mut req,
             claude,
             budget(),
+            None,
         )
         .await
         .unwrap_err();
@@ -248,5 +273,29 @@ mod tests {
         assert_eq!(error.code.as_str(), "translation_auth");
         assert!(!error.retryable);
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn a_slot_redaction_boundary_that_blocks_keeps_the_request_original() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let on: Arc<dyn PromptTranslator> = Arc::new(Recorder {
+            enabled: true,
+            outcome: PromptTranslation::Changed,
+            calls: Arc::clone(&calls),
+        });
+        let claude = PromptTranslationScope {
+            claude_slot: true,
+            anthropic_inbound: true,
+        };
+        let mut req = request();
+        // The slot's redactor would mask something in the outbound text: nothing leaves, the
+        // request continues in its original language.
+        let blocks = |_: &str| true;
+        let error = translate_prompt(Some(&on), &mut req, claude, budget(), Some(&blocks))
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, 503);
+        assert_eq!(error.code.as_str(), "translation_redaction_blocked");
+        assert_eq!(text_of(&req.items[2]), "继续");
     }
 }

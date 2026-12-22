@@ -87,6 +87,9 @@ fn panel_message(error: &TranslationError) -> String {
         "translation_rate_limit" => "DeepSeek 限流，请稍后重试".into(),
         "translation_timeout" => "DeepSeek 响应超时".into(),
         "translation_unavailable" => "DeepSeek 暂时不可用".into(),
+        "translation_redaction_blocked" => {
+            "本机脱敏规则命中了本轮文本：文本未外发，按失败策略继续或拒绝".into()
+        }
         "translation_input_too_large" => "本轮文本过长，无法在时限内翻译".into(),
         "translation_invalid" => match error.reason {
             "translation_response_parse"
@@ -256,12 +259,20 @@ impl Plugin {
             config,
             updated_at: current.and_then(|current| current.updated_at),
         };
-        // Credentials alone never opt a deployment into third-party processing: the switch and a
-        // usable key are both needed.
-        let secret = self.resolve(&stored.config)?;
-        if stored.enabled && !public.mode.is_local() && secret.is_none() {
-            return Err(TranslationError::new("translation_key_missing").into());
-        }
+        // Disabling never requires a usable key: a deployment whose stored key has become
+        // unopenable must still be able to switch the plugin off (review point 3). Enabling
+        // still checks "credentials alone never opt a deployment into third-party processing":
+        // the switch and a usable key are both needed, and an unopenable stored key fails
+        // closed rather than leaking any text.
+        let secret = if stored.enabled {
+            let secret = self.resolve(&stored.config)?;
+            if !public.mode.is_local() && secret.is_none() {
+                return Err(TranslationError::new("translation_key_missing").into());
+            }
+            secret
+        } else {
+            None
+        };
         self.world
             .save(&stored)
             .await
@@ -546,6 +557,22 @@ mod tests {
                 .unwrap_err()
                 .code,
             "translation_bad_key"
+        );
+        // A stored key that cannot be opened does not trap the plugin on: switching it off
+        // takes effect without the key ever being decrypted (review point 3).
+        let saved = plugin.update(&json!({"enabled": false})).await.unwrap();
+        assert_eq!(field(&saved, "enabled"), json!(false));
+        assert!(!plugin.engine.enabled());
+        // Enabling while the stored key still cannot be opened still fails closed, but with
+        // the lock named, not a silent missing key: the row has a key, the deployment just
+        // cannot read it.
+        assert_eq!(
+            plugin
+                .update(&json!({"enabled": true, "mode": "zh-en"}))
+                .await
+                .unwrap_err()
+                .code,
+            "translation_key_locked"
         );
     }
 

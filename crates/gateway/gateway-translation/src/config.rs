@@ -93,6 +93,10 @@ impl std::str::FromStr for OnFailure {
     }
 }
 
+/// Ceiling of `timeout_ms`: below the gateway's 55 s silent-window so an attempt cannot hold a
+/// slot past the request's own lifetime.
+pub const MAX_ATTEMPT_MS: u64 = 50_000;
+
 /// The public configuration: what the panel reads and writes. The API key is never part of it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -100,7 +104,9 @@ pub struct TranslationConfig {
     pub enabled: bool,
     pub mode: Mode,
     pub model: String,
-    /// Fixed per-attempt timeout (`adaptive_prompt` off, and previews).
+    /// Fixed per-attempt timeout (`adaptive_prompt` off, and previews). Capped below the
+    /// gateway's 55 s silent-window for non-streaming requests: a translation attempt must not
+    /// outlive the slot it is stalling.
     pub timeout_ms: u64,
     /// Scale the prompt budget with the length of the current turn.
     pub adaptive_prompt: bool,
@@ -159,7 +165,7 @@ impl TranslationConfig {
         if let Some(model) = text(obj, "model").filter(|m| MODEL_NAME.is_match(&w(m))) {
             cfg.model = model.to_owned();
         }
-        cfg.timeout_ms = integer(obj, "timeout_ms", 500, 120_000).unwrap_or(cfg.timeout_ms);
+        cfg.timeout_ms = integer(obj, "timeout_ms", 500, MAX_ATTEMPT_MS).unwrap_or(cfg.timeout_ms);
         cfg.prompt_window_ms =
             integer(obj, "prompt_window_ms", 0, 600_000).unwrap_or(cfg.prompt_window_ms);
         cfg.reply_reserve_ms =
@@ -274,7 +280,7 @@ pub fn apply_patch(previous: &StoredConfig, patch: &Value) -> Result<Patched, Tr
         }
         Ok(())
     };
-    assign_u64("timeout_ms", 500, 120_000, |c| &mut c.timeout_ms)?;
+    assign_u64("timeout_ms", 500, MAX_ATTEMPT_MS, |c| &mut c.timeout_ms)?;
     assign_u64("prompt_window_ms", 0, 600_000, |c| &mut c.prompt_window_ms)?;
     assign_u64("reply_reserve_ms", 1_000, 120_000, |c| {
         &mut c.reply_reserve_ms
@@ -350,8 +356,16 @@ mod tests {
         assert_eq!(patch(json!({"model": "gpt-4o"})).unwrap_err(), bad_config());
         assert_eq!(patch(json!({"timeout_ms": 499})).unwrap_err(), bad_config());
         assert_eq!(
-            patch(json!({"timeout_ms": 120_001})).unwrap_err(),
+            patch(json!({ "timeout_ms": MAX_ATTEMPT_MS + 1 })).unwrap_err(),
             bad_config()
+        );
+        assert_eq!(
+            patch(json!({"timeout_ms": MAX_ATTEMPT_MS}))
+                .unwrap()
+                .stored
+                .public
+                .timeout_ms,
+            MAX_ATTEMPT_MS
         );
         assert_eq!(patch(json!({"max_retries": 3})).unwrap_err(), bad_config());
         assert_eq!(
