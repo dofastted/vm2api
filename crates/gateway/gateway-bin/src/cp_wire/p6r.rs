@@ -216,7 +216,7 @@ impl AccountQuotaBook {
         let mut map = self.entries.lock();
         if let Some(entry) = map.get(&id) {
             let mut g = entry.lock();
-            carry_newer_windows(&mut acc, &g.acc);
+            window::merge_quota(&mut acc, &g.acc);
             g.acc = acc;
             if let Some(u) = used {
                 g.last_used_ms = Some(g.last_used_ms.map_or(u, |prev| prev.max(u)));
@@ -498,102 +498,13 @@ fn is_rejected_status(v: Option<&Value>) -> bool {
     v.and_then(Value::as_str).is_some_and(is_rejected_text)
 }
 
-/// When each source last observed `key`: `(headers, official)`. `7d_oi` has no slot of its own
-/// under `headers`; the official probe and Node also keep that window at `unified["7d_oi"]`,
-/// which the panel reads first, so its stamp counts as a header observation.
-fn window_observed_ms(u: &Value, key: &str) -> (Option<f64>, Option<f64>) {
-    let headers = [
-        window::parse_timestamp_ms(u["headers"][key].get("sampled_at")),
-        window::parse_timestamp_ms(u["quota_observed_at"]["headers"].get(key)),
-        (key == "7d_oi")
-            .then(|| window::parse_timestamp_ms(u[key].get("sampled_at")))
-            .flatten(),
-    ];
-    let official = [
-        window::parse_timestamp_ms(u["official"][key].get("sampled_at")),
-        window::parse_timestamp_ms(u["quota_observed_at"]["official"].get(key)),
-    ];
-    let newest = |v: &[Option<f64>]| v.iter().flatten().copied().reduce(f64::max);
-    (newest(&headers), newest(&official))
-}
-
 /// A passive sample stamped `at` may replace the stored `key` window: it is newer than the
 /// stored official reading, and not older than the stored passive one. Equal passive stamps are
 /// allowed because the scheduler's lossy `QuotaSample` of the same response (`merge_passive_windows`)
 /// carries the same millisecond; the precise header snapshot must win over it.
 fn passive_sample_is_newer(u: &Value, key: &str, at: f64) -> bool {
-    let (headers, official) = window_observed_ms(u, key);
+    let (headers, official) = window::window_observed_ms(u, key);
     headers.is_none_or(|t| at >= t) && official.is_none_or(|t| at > t)
-}
-
-/// `load`'s merge: copy every quota window `hot` observed strictly after `incoming` did.
-fn carry_newer_windows(incoming: &mut Map<String, Value>, hot: &Map<String, Value>) {
-    let Some(Value::Object(hot_u)) = hot.get("unified") else {
-        return;
-    };
-    let hot_v = Value::Object(hot_u.clone());
-    let stamp = |v: &Value| window::parse_timestamp_ms(v.get("sampled_at"));
-    let newer = |h: Option<f64>, i: Option<f64>| h.is_some_and(|h| i.is_none_or(|i| h > i));
-    let mut carried_headers = false;
-    for key in ["5h", "7d", "7d_oi"] {
-        let in_v = incoming.get("unified").cloned().unwrap_or(Value::Null);
-        let (hot_h, hot_o) = window_observed_ms(&hot_v, key);
-        let (in_h, in_o) = window_observed_ms(&in_v, key);
-        // An operator clear drops the sample stamp on purpose; it must win.
-        let cleared = in_v["headers"][key]["stale_reason"] == "operator_clear";
-        if !cleared && newer(hot_h, in_h) {
-            let u = window::unified_mut(incoming);
-            if let Some(w) = hot_u.get("headers").and_then(|h| h.get(key)) {
-                window::obj_mut(u, "headers").insert(key.into(), w.clone());
-            }
-            if let Some(t) = hot_v["quota_observed_at"]["headers"].get(key) {
-                let times = window::obj_mut(u, "quota_observed_at");
-                window::obj_mut(times, "headers").insert(key.into(), t.clone());
-            }
-            carried_headers = true;
-        }
-        if newer(hot_o, in_o) {
-            let u = window::unified_mut(incoming);
-            if let Some(w) = hot_u.get("official").and_then(|o| o.get(key)) {
-                window::obj_mut(u, "official").insert(key.into(), w.clone());
-            }
-            if let Some(t) = hot_v["quota_observed_at"]["official"].get(key) {
-                let times = window::obj_mut(u, "quota_observed_at");
-                window::obj_mut(times, "official").insert(key.into(), t.clone());
-            }
-            if key != "7d_oi" {
-                if let Some(w) = hot_u.get(key) {
-                    u.insert(key.into(), w.clone());
-                }
-            }
-        }
-        if key == "7d_oi"
-            && let Some(w) = hot_u.get(key)
-            && newer(stamp(w), stamp(&in_v[key]))
-        {
-            window::unified_mut(incoming).insert(key.into(), w.clone());
-        }
-    }
-    if carried_headers {
-        let headers = window::obj_mut(window::unified_mut(incoming), "headers");
-        let hot_h = &hot_v["headers"];
-        if newer(stamp(hot_h), stamp(&Value::Object(headers.clone()))) {
-            headers.insert("sampled_at".into(), hot_h["sampled_at"].clone());
-        }
-        let exhausted = |v: Option<&Value>| window::parse_timestamp_ms(v);
-        if newer(
-            exhausted(hot_h.get("exhausted_at")),
-            exhausted(headers.get("exhausted_at")),
-        ) {
-            headers.insert("exhausted_at".into(), hot_h["exhausted_at"].clone());
-        }
-        let rejected = ["5h", "7d"]
-            .iter()
-            .any(|k| is_rejected_status(headers.get(*k).and_then(|w| w.get("status"))));
-        if !rejected && headers.get("exhausted_at").is_some_and(|v| !v.is_null()) {
-            headers.insert("exhausted_at".into(), Value::Null);
-        }
-    }
 }
 
 /// The stored reset as ISO when it parses, else the header text verbatim.

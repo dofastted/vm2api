@@ -8,7 +8,7 @@
  * The unified/blocked/rate-limit snapshots live inside the `extra` JSON.
  */
 
-import { getDb } from '../database.mjs'
+import { getDb, withTransaction } from '../database.mjs'
 import { notifyPrimaryTablesMutated, resolveRepoPgPool, withPgTransaction } from '../pg/repo-helper.mjs'
 
 const MAX_ALLOCATIONS_PER_ACCOUNT = 50
@@ -62,9 +62,59 @@ export function rowToAccount(row) {
   }
 }
 
-function buildExtra(acc) {
+function timestamp(value) {
+  const ms = typeof value === 'number' ? value : Date.parse(value)
+  return Number.isFinite(ms) ? ms : -Infinity
+}
+
+function observedAt(u, source, key) {
+  const window = u[source]?.[key]
+  const observed = u.quota_observed_at?.[source]?.[key]
+  const clock = source === 'headers' ? 'sampled_at' : 'updated_at'
+  const legacy = window && observed === undefined && !window.sampled_at ? u[source][clock] : null
+  return Math.max(timestamp(window?.sampled_at), timestamp(observed), timestamp(legacy))
+}
+
+// A queued header sample can predate a probe in the other process. Compare observations
+// per source and window, since a new 5h header says nothing about the weekly windows.
+function mergeQuota(incoming, stored) {
+  if (!stored) return incoming ?? null
+  if (!incoming) return stored
+  const probedAt = (u) => timestamp(u.last_probe?.at ?? u.last_probe?.probed_at)
+  const [base, other] = probedAt(stored) > probedAt(incoming) ? [stored, incoming] : [incoming, stored]
+  const result = structuredClone(base)
+  for (const key of ['5h', '7d', '7d_oi']) {
+    const boundary = (u) => timestamp(u.reset_boundaries?.[key]?.at_ms ?? u.reset_boundaries?.[key]?.at)
+    if (boundary(other) < boundary(base)) continue
+    if (boundary(other) > boundary(base)) (result.reset_boundaries ??= {})[key] = other.reset_boundaries[key]
+    for (const source of ['headers', 'official']) {
+      const sample = other[source]?.[key]
+      const at = observedAt(other, source, key)
+      if (!sample || at <= observedAt(base, source, key)) continue
+      if (
+        source === 'headers' &&
+        (base.headers?.[key]?.stale_reason === 'operator_clear' || at < observedAt(base, 'official', key))
+      )
+        continue
+      const group = (result[source] ??= {})
+      group[key] = sample
+      const clock = source === 'headers' ? 'sampled_at' : 'updated_at'
+      if (timestamp(other[source][clock]) > timestamp(group[clock])) group[clock] = other[source][clock]
+      const times = (result.quota_observed_at ??= {})
+      const observations = (times[source] ??= {})
+      observations[key] = new Date(at).toISOString()
+      if (source === 'official' && key !== '7d_oi' && other[key]) result[key] = other[key]
+    }
+    if (key === '7d_oi' && timestamp(other[key]?.sampled_at) > timestamp(base[key]?.sampled_at))
+      result[key] = other[key]
+  }
+  if (timestamp(other.updated_at) > timestamp(result.updated_at)) result.updated_at = other.updated_at
+  return result
+}
+
+export function buildExtra(acc, current) {
   return JSON.stringify({
-    unified: acc.unified ?? null,
+    unified: mergeQuota(acc.unified, parse(current)?.unified),
     last_blocked: acc.last_blocked ?? null,
     last_cli_rate_limit: acc.last_cli_rate_limit ?? null,
     window_history: acc.window_history ?? null,
@@ -106,7 +156,7 @@ export class AccountsRepo {
                           max_rpm = ?, rpm_override = ?,
                           requests = ?, tokens_in = ?, tokens_out = ?,
                           cache_read_tokens = ?, cache_creation_tokens = ?,
-                          extra = ?, updated_at = ?
+                          extra = ?, updated_at = ${db.engine === 'postgres' ? 'GREATEST(updated_at, ?)' : '?'}
       WHERE id = ?
     `)
     this._insertAlloc = db.prepare(`
@@ -219,6 +269,14 @@ export class AccountsRepo {
 
   /** Full-row save of a mutated account object. */
   save(acc) {
+    if (this.db.engine !== 'postgres') return this._save(acc)
+    return withTransaction(this.db, () => {
+      const current = this.db.prepare('SELECT extra FROM accounts WHERE id = ? FOR UPDATE').get(acc.account_id)
+      return this._save(acc, current?.extra)
+    })
+  }
+
+  _save(acc, current) {
     this._update.run(
       acc.vm_id ?? null,
       acc.email ?? null,
@@ -233,7 +291,7 @@ export class AccountsRepo {
       acc.tokens_out ?? 0,
       acc.cache_read_tokens ?? 0,
       acc.cache_creation_tokens ?? 0,
-      buildExtra(acc),
+      buildExtra(acc, current),
       new Date().toISOString(),
       acc.account_id,
     )
@@ -243,34 +301,37 @@ export class AccountsRepo {
   async saveAsync(acc) {
     const pgPool = this._resolvePgPool()
     if (!pgPool) return this.save(acc)
-    const res = await pgPool.query(
-      `UPDATE accounts SET vm_id = $1, email = $2, name = $3, type = $4,
+    const res = await withPgTransaction(pgPool, async (client) => {
+      const { rows } = await client.query('SELECT extra FROM accounts WHERE id = $1 FOR UPDATE', [acc.account_id])
+      return client.query(
+        `UPDATE accounts SET vm_id = $1, email = $2, name = $3, type = $4,
                            concurrency = $5, concurrency_override = $6,
                            max_rpm = $7, rpm_override = $8,
                            requests = $9, tokens_in = $10, tokens_out = $11,
                            cache_read_tokens = $12, cache_creation_tokens = $13,
-                           extra = $14, updated_at = $15
+                           extra = $14, updated_at = GREATEST(updated_at, $15)
        WHERE id = $16
        RETURNING *`,
-      [
-        acc.vm_id ?? null,
-        acc.email ?? null,
-        acc.name ?? acc.email ?? acc.account_id,
-        acc.type ?? 'oauth',
-        acc.max_concurrency ?? 2,
-        acc.concurrency_override ? 1 : 0,
-        acc.max_rpm ?? 0,
-        acc.rpm_override ? 1 : 0,
-        acc.requests ?? 0,
-        acc.tokens_in ?? 0,
-        acc.tokens_out ?? 0,
-        acc.cache_read_tokens ?? 0,
-        acc.cache_creation_tokens ?? 0,
-        buildExtra(acc),
-        new Date().toISOString(),
-        acc.account_id,
-      ],
-    )
+        [
+          acc.vm_id ?? null,
+          acc.email ?? null,
+          acc.name ?? acc.email ?? acc.account_id,
+          acc.type ?? 'oauth',
+          acc.max_concurrency ?? 2,
+          acc.concurrency_override ? 1 : 0,
+          acc.max_rpm ?? 0,
+          acc.rpm_override ? 1 : 0,
+          acc.requests ?? 0,
+          acc.tokens_in ?? 0,
+          acc.tokens_out ?? 0,
+          acc.cache_read_tokens ?? 0,
+          acc.cache_creation_tokens ?? 0,
+          buildExtra(acc, rows[0]?.extra),
+          new Date().toISOString(),
+          acc.account_id,
+        ],
+      )
+    })
     notifyPrimaryTablesMutated(this.db, ['accounts'])
     return rowToAccount(res?.rows?.[0] || null)
   }

@@ -12,7 +12,8 @@
 import { getDb, getPgPool, isDbOpen, resolveStoreDb, withTransaction } from '../db/database.mjs'
 import { enqueueWrite, writeBehindArmed } from '../db/write-behind.mjs'
 import { getCacheRuntime, notifyDbTablesMutated } from '../cache/index.mjs'
-import { AccountsRepo, rowToAccount } from '../db/repos/accounts-repo.mjs'
+import { AccountsRepo, buildExtra, rowToAccount } from '../db/repos/accounts-repo.mjs'
+import { withPgTransaction } from '../db/pg/repo-helper.mjs'
 import { computeWeeklySplit, weeklySplitConfig } from './weekly-split.mjs'
 import {
   applyEffectiveWindows,
@@ -94,15 +95,6 @@ const ALLOC_TRIM_EVERY = 10
 function cloneAccount(acc) {
   if (!acc || typeof acc !== 'object') return acc
   return structuredClone(acc)
-}
-
-function buildAccountExtraJson(acc) {
-  return JSON.stringify({
-    unified: acc.unified ?? null,
-    last_blocked: acc.last_blocked ?? null,
-    last_cli_rate_limit: acc.last_cli_rate_limit ?? null,
-    window_history: acc.window_history ?? null,
-  })
 }
 
 function toIsoMs(ms) {
@@ -532,12 +524,13 @@ export class AccountQuota {
         tokensOut.push(Math.trunc(Number(acc.tokens_out ?? 0) || 0))
         cacheRead.push(Math.trunc(Number(acc.cache_read_tokens ?? 0) || 0))
         cacheCreation.push(Math.trunc(Number(acc.cache_creation_tokens ?? 0) || 0))
-        extras.push(buildAccountExtraJson(acc))
+        extras.push(buildExtra(acc))
         createdAts.push(acc.created_at ?? nowIso)
         updatedAts.push(acc.updated_at ?? nowIso)
       }
-      await pgPool.query(
-        `INSERT INTO accounts (
+      await withPgTransaction(pgPool, async (client) => {
+        const { rows } = await client.query(
+          `INSERT INTO accounts (
           id, vm_id, email, name, platform, type, status,
           concurrency, concurrency_override, max_rpm, rpm_override,
           requests, tokens_in, tokens_out, cache_read_tokens, cache_creation_tokens,
@@ -548,7 +541,7 @@ export class AccountQuota {
           $8::integer[], $9::integer[], $10::integer[], $11::integer[],
           $12::bigint[], $13::bigint[], $14::bigint[], $15::bigint[], $16::bigint[],
           $17::text[], $18::text[], $19::text[]
-        )
+        ) ORDER BY 1
         ON CONFLICT (id) DO UPDATE SET
           vm_id = COALESCE(EXCLUDED.vm_id, accounts.vm_id),
           email = COALESCE(EXCLUDED.email, accounts.email),
@@ -563,30 +556,47 @@ export class AccountQuota {
           tokens_out = GREATEST(COALESCE(accounts.tokens_out, 0), EXCLUDED.tokens_out),
           cache_read_tokens = GREATEST(COALESCE(accounts.cache_read_tokens, 0), EXCLUDED.cache_read_tokens),
           cache_creation_tokens = GREATEST(COALESCE(accounts.cache_creation_tokens, 0), EXCLUDED.cache_creation_tokens),
-          extra = EXCLUDED.extra,
-          updated_at = EXCLUDED.updated_at`,
-        [
-          ids,
-          vmIds,
-          emails,
-          names,
-          platforms,
-          types,
-          statuses,
-          concurrencies,
-          concOverrides,
-          maxRpms,
-          rpmOverrides,
-          requests,
-          tokensIn,
-          tokensOut,
-          cacheRead,
-          cacheCreation,
-          extras,
-          createdAts,
-          updatedAts,
-        ],
-      )
+          updated_at = GREATEST(accounts.updated_at, EXCLUDED.updated_at)
+        RETURNING id, extra`,
+          [
+            ids,
+            vmIds,
+            emails,
+            names,
+            platforms,
+            types,
+            statuses,
+            concurrencies,
+            concOverrides,
+            maxRpms,
+            rpmOverrides,
+            requests,
+            tokensIn,
+            tokensOut,
+            cacheRead,
+            cacheCreation,
+            extras,
+            createdAts,
+            updatedAts,
+          ],
+        )
+        // The upsert holds the row locks through the merge, including concurrent first inserts.
+        const byId = new Map(accountsBatch.map((acc) => [String(acc.account_id), acc]))
+        const changed = []
+        const values = []
+        for (const row of rows) {
+          const extra = buildExtra(byId.get(row.id), row.extra)
+          if (extra === row.extra) continue
+          changed.push(row.id)
+          values.push(extra)
+        }
+        if (changed.length) {
+          await client.query(
+            'UPDATE accounts a SET extra = v.extra FROM UNNEST($1::text[], $2::text[]) AS v(id, extra) WHERE a.id = v.id',
+            [changed, values],
+          )
+        }
+      })
     }
 
     if (windowsBatch.length > 0) {
@@ -619,7 +629,7 @@ export class AccountQuota {
           session_window_start = v.session_window_start,
           session_window_end = v.session_window_end,
           session_window_status = v.session_window_status,
-          updated_at = v.updated_at
+          updated_at = GREATEST(a.updated_at, v.updated_at)
         FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[])
           AS v(id, vm_id, session_window_start, session_window_end, session_window_status, updated_at)
         WHERE a.id = v.id`,
@@ -3636,6 +3646,9 @@ function writeOfficialWindow(acc, key, incoming = {}, updatedAt = new Date().toI
   acc.unified.official = acc.unified.official || {}
   acc.unified.official[key] = next
   acc.unified.official.updated_at = updatedAt
+  const observed = (acc.unified.quota_observed_at ??= {})
+  const official = (observed.official ??= {})
+  official[key] = updatedAt
   acc.unified[key] = { ...next }
   return true
 }

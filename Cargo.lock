@@ -4479,6 +4479,7 @@ dependencies = [
  "tracing",
  "url",
  "vm2-core",
+ "vm2-sched-helpers",
 ]
 
 [[package]]

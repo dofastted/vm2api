@@ -10,7 +10,9 @@ use crate::error::Result;
 use crate::jscompat_local::{iso_from_ms, json_stringify, to_js_string, to_number, truthy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 use tokio_postgres::Row;
+use vm2_sched_helpers::dataplane::window::merge_quota;
 
 pub const MAX_ALLOCATIONS_PER_ACCOUNT: i64 = 50;
 /// `ALLOC_TRIM_EVERY` (account-quota.mjs:93): trim an account's allocation history every N inserts.
@@ -122,6 +124,15 @@ pub fn build_extra(acc: &Map<String, Value>) -> String {
     m.insert("last_cli_rate_limit".into(), g("last_cli_rate_limit"));
     m.insert("window_history".into(), g("window_history"));
     json_stringify(&Value::Object(m))
+}
+
+fn merged_extra(acc: &Map<String, Value>, current: &str) -> String {
+    let mut incoming = acc.clone();
+    // Same legacy fallback as AccountRecord::from_row for an absent/invalid extra.
+    if let Ok(Value::Object(stored)) = serde_json::from_str(current) {
+        merge_quota(&mut incoming, &stored);
+    }
+    build_extra(&incoming)
 }
 
 /// One allocation sample (`formatAllocationRow`; absent `source` / `status_*` are omitted).
@@ -308,13 +319,23 @@ impl AccountsRepo {
     /// `saveAsync(acc)`: full-row save of a mutated account object.
     pub async fn save(&self, acc: &Map<String, Value>) -> Result<Committed<Option<AccountRecord>>> {
         let (t, i, b) = self.row_params(acc)?;
-        let extra = build_extra(acc);
-        let c = self.store.db().write().await?;
-        let row = c
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
+        let Some(current) = tx
+            .query_opt(
+                "SELECT extra FROM accounts WHERE id = $1 FOR UPDATE",
+                &[&t[0]],
+            )
+            .await?
+        else {
+            return Ok(committed(None, &["accounts"]));
+        };
+        let extra = merged_extra(acc, current.get(0));
+        let row = tx
             .query_opt(
                 "UPDATE accounts SET vm_id = $1, email = $2, name = $3, type = $4, concurrency = $5, \
                  concurrency_override = $6, max_rpm = $7, rpm_override = $8, requests = $9, tokens_in = $10, \
-                 tokens_out = $11, cache_read_tokens = $12, cache_creation_tokens = $13, extra = $14, updated_at = $15 \
+                 tokens_out = $11, cache_read_tokens = $12, cache_creation_tokens = $13, extra = $14, updated_at = GREATEST(updated_at, $15) \
                  WHERE id = $16 RETURNING *",
                 &[
                     &t[1], &t[2], &t[3], &t[5], &i[0], &i[1], &i[2], &i[3], &b[0], &b[1], &b[2], &b[3], &b[4], &extra,
@@ -322,6 +343,7 @@ impl AccountsRepo {
                 ],
             )
             .await?;
+        tx.commit().await?;
         Ok(committed(
             row.as_ref().map(AccountRecord::from_row),
             &["accounts"],
@@ -435,7 +457,7 @@ impl AccountsRepo {
         trim: &[String],
     ) -> Result<()> {
         let now = self.store.now_iso();
-        let c = self.store.db().write().await?;
+        let mut c = self.store.db().write().await?;
         if !accounts.is_empty() {
             let mut cols_t: Vec<Vec<Option<String>>> = vec![Vec::new(); 7];
             let mut cols_i: Vec<Vec<i32>> = vec![Vec::new(); 4];
@@ -484,12 +506,15 @@ impl AccountsRepo {
                 created.push(acc_str(acc, "created_at").unwrap_or_else(|| now.clone()));
                 updated.push(acc_str(acc, "updated_at").unwrap_or_else(|| now.clone()));
             }
-            c.execute(
+            // UPSERT locks even a concurrently inserted account. On conflict leave extra in
+            // place until we have reconciled the locked value with this process's hot copy.
+            let tx = c.transaction().await?;
+            let current = tx.query(
                 "INSERT INTO accounts (id, vm_id, email, name, platform, type, status, concurrency, concurrency_override, \
                  max_rpm, rpm_override, requests, tokens_in, tokens_out, cache_read_tokens, cache_creation_tokens, extra, \
                  created_at, updated_at) SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], \
                  $6::text[], $7::text[], $8::integer[], $9::integer[], $10::integer[], $11::integer[], $12::bigint[], \
-                 $13::bigint[], $14::bigint[], $15::bigint[], $16::bigint[], $17::text[], $18::text[], $19::text[]) \
+                 $13::bigint[], $14::bigint[], $15::bigint[], $16::bigint[], $17::text[], $18::text[], $19::text[]) ORDER BY 1 \
                  ON CONFLICT (id) DO UPDATE SET vm_id = COALESCE(EXCLUDED.vm_id, accounts.vm_id), \
                  email = COALESCE(EXCLUDED.email, accounts.email), \
                  name = CASE WHEN EXCLUDED.name <> '' THEN EXCLUDED.name ELSE accounts.name END, type = EXCLUDED.type, \
@@ -500,7 +525,7 @@ impl AccountsRepo {
                  tokens_out = GREATEST(COALESCE(accounts.tokens_out, 0), EXCLUDED.tokens_out), \
                  cache_read_tokens = GREATEST(COALESCE(accounts.cache_read_tokens, 0), EXCLUDED.cache_read_tokens), \
                  cache_creation_tokens = GREATEST(COALESCE(accounts.cache_creation_tokens, 0), EXCLUDED.cache_creation_tokens), \
-                 extra = EXCLUDED.extra, updated_at = EXCLUDED.updated_at",
+                 updated_at = GREATEST(accounts.updated_at, EXCLUDED.updated_at) RETURNING id, extra",
                 &[
                     &cols_t[0], &cols_t[1], &cols_t[2], &cols_t[3], &cols_t[4], &cols_t[5], &cols_t[6], &cols_i[0],
                     &cols_i[1], &cols_i[2], &cols_i[3], &cols_b[0], &cols_b[1], &cols_b[2], &cols_b[3], &cols_b[4],
@@ -508,6 +533,30 @@ impl AccountsRepo {
                 ],
             )
             .await?;
+            let by_id: HashMap<_, _> = cols_t[0]
+                .iter()
+                .flatten()
+                .map(String::as_str)
+                .zip(accounts)
+                .collect();
+            let mut ids = Vec::new();
+            let mut merged = Vec::new();
+            for row in &current {
+                let id: &str = row.get("id");
+                let before: &str = row.get("extra");
+                let after = merged_extra(by_id[id], before);
+                if after != before {
+                    ids.push(id);
+                    merged.push(after);
+                }
+            }
+            if !ids.is_empty() {
+                tx.execute(
+                    "UPDATE accounts a SET extra = v.extra FROM UNNEST($1::text[], $2::text[]) AS v(id, extra) WHERE a.id = v.id",
+                    &[&ids, &merged],
+                ).await?;
+            }
+            tx.commit().await?;
         }
         if !windows.is_empty() {
             let mut ids = Vec::new();
@@ -538,7 +587,7 @@ impl AccountsRepo {
             c.execute(
                 "UPDATE accounts AS a SET vm_id = COALESCE(v.vm_id, a.vm_id), session_window_start = v.session_window_start, \
                  session_window_end = v.session_window_end, session_window_status = v.session_window_status, \
-                 updated_at = v.updated_at FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[]) \
+                 updated_at = GREATEST(a.updated_at, v.updated_at) FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[]) \
                  AS v(id, vm_id, session_window_start, session_window_end, session_window_status, updated_at) WHERE a.id = v.id",
                 &[&ids, &vms, &starts, &ends, &statuses, &upd],
             )
@@ -597,5 +646,89 @@ impl AccountsRepo {
             .await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    const OLD: &str = "2026-12-22T05:40:09.496Z";
+    const PROBE: &str = "2026-12-22T06:49:48.776Z";
+    const HEADER: &str = "2026-12-22T06:52:16.000Z";
+
+    #[tokio::test]
+    async fn quota_batch_preserves_concurrent_probe_and_accepts_newer_header() {
+        let Ok(url) = std::env::var("TEST_PG_URL") else {
+            return;
+        };
+        let pool = gateway_store::build_pg_pool(&url, 1).unwrap();
+        // One connection, so the repository sees only this test's session-local table.
+        let ddl = include_str!("../../../../../migrations/001_init.sql")
+            .split_once("CREATE TABLE IF NOT EXISTS accounts (")
+            .unwrap()
+            .1
+            .split_once(");")
+            .unwrap()
+            .0;
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute(&format!("CREATE TEMP TABLE accounts ({ddl})"))
+            .await
+            .unwrap();
+        let store = Store::new(
+            crate::pool::Db::from_pool(pool),
+            Arc::new(crate::time::SystemClock),
+            crate::config::CacheConfig {
+                disabled: true,
+                ..crate::config::CacheConfig::from_env()
+            },
+            crate::secure::SecretBox::new(None),
+        );
+        let repo = store.accounts();
+        let snapshot = |at: &str| {
+            json!({
+                "account_id":"a", "updated_at":at,
+                "unified": {
+                    "updated_at":at, "last_probe":{"ok":true,"at":at},
+                    "official":{"updated_at":at, "5h":{"utilization":0.25}, "7d":{"utilization":0.5}},
+                    "headers":{"sampled_at":at, "5h":{"sampled_at":at}, "7d":{"sampled_at":at}},
+                    "quota_observed_at":{"official":{"5h":at,"7d":at},"headers":{"5h":at,"7d":at}}
+                }
+            })
+        };
+        let mut stale = snapshot(OLD);
+        stale["unified"]["official"]["7d"]["utilization"] = json!(0.1);
+        let probe = snapshot(PROBE);
+        repo.apply_quota_batch(&[probe.as_object().unwrap().clone()], &[], &[], &[])
+            .await
+            .unwrap();
+        let flusher = crate::flushers::QuotaFlusher::new(store);
+        for fresh_header in [false, true] {
+            if fresh_header {
+                let u = &mut stale["unified"];
+                u["updated_at"] = json!(HEADER);
+                u["headers"]["5h"] = json!({"sampled_at":HEADER,"utilization":0.75});
+                u["headers"]["sampled_at"] = json!(HEADER);
+                u["quota_observed_at"]["headers"]["5h"] = json!(HEADER);
+            }
+            flusher.account(stale.as_object().unwrap().clone());
+            flusher.window(WindowUpdate {
+                account_id: "a".into(),
+                updated_at: Some(OLD.into()),
+                ..Default::default()
+            });
+            flusher.flush().await.unwrap();
+            let row = repo.get("a").await.unwrap().unwrap();
+            assert_eq!(row.unified["last_probe"]["at"], PROBE);
+            assert!(row.updated_at.as_deref() >= Some(PROBE));
+            assert_eq!(row.unified["official"], probe["unified"]["official"]);
+            assert_eq!(row.unified["headers"]["7d"]["sampled_at"], PROBE);
+            let expected = if fresh_header { HEADER } else { PROBE };
+            assert_eq!(row.unified["headers"]["5h"]["sampled_at"], expected);
+            assert_eq!(row.unified["quota_observed_at"]["headers"]["5h"], expected);
+        }
     }
 }
