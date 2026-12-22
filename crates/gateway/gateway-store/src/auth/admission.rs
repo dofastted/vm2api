@@ -203,10 +203,11 @@ impl GatewayAuthStore {
             } else {
                 op.await
             };
-            // An unknown reply may already have charged the minute. Never
-            // double-charge it by issuing the legacy request after a timeout.
-            let (status, count, now, clear) =
-                response.ok_or_else(|| StoreError::Redis("ingress decision unconfirmed".into()))?;
+            let Some((status, count, now, clear)) = response else {
+                // Redis may have charged RPM and acquired both slots. Keep PendingPair
+                // armed and count locally without replaying or refunding the Redis charge.
+                return Ok((self.check_and_incr_local_rpm(&key.id, limit, now_ms), None));
+            };
             if status == -1 {
                 bucket = now / 60;
                 continue;

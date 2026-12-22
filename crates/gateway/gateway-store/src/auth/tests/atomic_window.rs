@@ -2016,6 +2016,56 @@ async fn rpm_test_store(url: &str, prefix: String) -> (Arc<GatewayAuthStore>, Ar
 
 #[tokio::test]
 #[ignore = "requires the isolated CLI Replay state Redis"]
+async fn ingress_timeout_charges_local_rpm_and_releases_both_slots() {
+    let url = std::env::var("VM2API_TEST_REDIS_STATE_URL").unwrap();
+    assert!(url.starts_with("redis://127.0.0.1:"));
+    let prefix = format!("p13_timeout_{}:", uuid::Uuid::new_v4().simple());
+    let (auth, cache) = rpm_test_store(&url, prefix).await;
+    let key = ApiKeyAuthRecord {
+        id: "a".into(),
+        owner_id: Some("u".into()),
+        rpm: 10,
+        max_concurrency: Some(1),
+        owner_max_concurrency: Some(1),
+        ..Default::default()
+    };
+
+    // Stall only this multiplexed connection. Redis can still run the queued
+    // admission after the caller times out, before PendingPair's release.
+    let mut conn = cache.state_redis_connection().unwrap();
+    let mut block = redis::cmd("BLPOP");
+    block
+        .arg(cache.redis_key("empty"))
+        .arg(cache.command_timeout().as_secs_f64() + 0.5);
+    let (blocked, admission) = tokio::join!(
+        biased;
+        block.query_async::<()>(&mut conn),
+        auth.admit_ingress(&key, current_time_ms(), "timeout"),
+    );
+    assert!(blocked.unwrap_err().is_timeout());
+    let (rpm, permit) = admission.unwrap();
+    assert!(rpm.allowed);
+    assert_eq!(rpm.current, 1);
+    assert_eq!(rpm.reservation.unwrap().backend, RpmChargeBackend::Local);
+    assert!(permit.is_none());
+
+    let mut counts = redis::pipe();
+    for scope in ["key:a", "user:u"] {
+        counts
+            .cmd("ZCARD")
+            .arg(cache.redis_key(&format!("conc:slot:{scope}")));
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while counts.query_async::<(u32, u32)>(&mut conn).await.unwrap() != (0, 0) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both ingress slots released after Redis recovery");
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated CLI Replay state Redis"]
 async fn ingress_pair_has_one_winner_no_half_slot_and_exact_rpm_rollback() {
     let url = std::env::var("VM2API_TEST_REDIS_STATE_URL").unwrap();
     assert!(url.starts_with("redis://127.0.0.1:"));
