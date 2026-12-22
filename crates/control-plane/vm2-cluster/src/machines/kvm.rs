@@ -486,7 +486,7 @@ async fn free_port(docker: &HostEngine, taken: &[u32]) -> ClusterResult<u32> {
     let mut used = taken.to_vec();
     used.extend(rows.iter().flat_map(|r| {
         let ports = r.get("Ports").and_then(Value::as_array);
-        let public = |p: &Value| p.get("PublicPort")?.as_u64()?.try_into().ok();
+        let public = |p: &Value| -> Option<u32> { p.get("PublicPort")?.as_u64()?.try_into().ok() };
         ports.into_iter().flatten().filter_map(public)
     }));
     let machines: Vec<Value> = rows
