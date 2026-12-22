@@ -18,15 +18,18 @@ use vm2_jscompat::string::{self, JsString};
 /// paths; common credentials and `password: …` style assignments; calls; hashes, dotted and
 /// snake_case identifiers; table pipes.
 const PROTECTED: &str = concat!(
-    r#"`[^`\n]+`|\]\([^) \n]+\)|https?://[^\s)>\]，。！？；]+"#,
-    // A path-like span, except a reminder's closing tag: `</system-reminder…>` would otherwise
-    // be taken whole as a literal, hiding the tag from the outgoing-prose check while the
-    // reminder's inner content ahead of it still leaks (review #4905). The exclusion sits
-    // on the `/` start: only a closing tag's slash is followed by `system-reminder`, so
-    // `/docs` and `</div>` keep their protection.
-    r#"|(?!system-reminder)(?:[A-Za-z]:\\|(?:~|\.\.?)?/)[^\s，。；！？、："'`<>⟦⟧]+"#,
+    // Inline code, links and URLs — with a reminder's closing tag kept visible: the engine
+    // would otherwise swallow `</system-reminder…>` (even right after a URL) into the
+    // span, hiding the tag from the outgoing-prose check while the reminder's inner
+    // content ahead of it still leaks (review #4905).
+    r#"`[^`\n]+`|\]\([^) \n]+\)|https?://(?:[^\s)<>\]，。！？；]|<(?!/?system-reminder(?=[\s>])))+"#,
+    // A path-like span, except a reminder's closing tag (same review): only a `<`-preceded
+    // `system-reminder` right before a space or `>` is a tag; `/docs` and `</div>` keep
+    // their protection.
+    r#"|(?!(?<=<)/system-reminder(?=[\s>]))(?:[A-Za-z]:\\|(?:~|\.\.?)?/)[^\s，。；！？、："'`<>⟦⟧]+"#,
     r#"|(?:sk-|ghp_|github_pat_|AKIA)[a-zA-Z0-9_-]{8,}"#,
-    r#"|(?:Bearer\s+|(?<![\w-])[\w-]{0,64}(?:password|secret|token|api[_-]?key)\s*[:=]\s*)[^\s,;，。]+"#,
+    // Credentials — with the closing-tag exclusion for the same reason as above.
+    r#"|(?:Bearer\s+|(?<![\w-])[\w-]{0,64}(?:password|secret|token|api[_-]?key)\s*[:=]\s*)(?:[^\s,;，。<]|<(?!/?system-reminder(?=[\s>])))+"#,
     r#"|(?<![\w$.])[\w$]+(?:\.[\w$]+)*\([^()\n]*\)"#,
     r#"|(?<![\w.-])(?:[a-f0-9]{7,64}\b|[a-z0-9_-]+(?:\.[a-z0-9_-]+)+\b|[\w]+_[\w]+\b)"#,
     r"|\|",
@@ -73,27 +76,17 @@ static ENVELOPE: Re = Re::new(
 /// drift from them (review 6.1, closing the inline-code-bridging, raw-`⟦⟧`, quote-eating and
 /// cross-line-tag shapes). A reminder tag left standing in the prose is a broken half of an
 /// envelope; masking it whole is impossible, so the block stays home.
-pub fn stray_reminder_outside_markers(masked: &[u16], marker: &Regex, saved: &[JsString]) -> bool {
+pub fn stray_reminder_outside_markers(masked: &[u16], marker: &Regex) -> bool {
     // Markers stand where protected spans were taken out; the prose around them is what
     // goes to the provider. A marker itself never breaks a tag in two — but the span it
     // replaced might sit inside one (`PROTECTED`'s hex rule takes an id), so the check runs
     // over the whole text with markers blanked: the surrounding prose keeps its shape and
-    // a tag skeleton split by a marker still reads as a tag.
+    // a tag skeleton split by a marker still reads as a tag. A closing tag itself is no
+    // longer taken as a literal (the `PROTECTED` exclusions keep it in the prose), so what
+    // stands here really is everything a reminder could leak through.
     let blanked = marker.replace_with(masked, |_| string::w(" "));
-    if OPEN_REMINDER.test(&blanked) || CLOSE_REMINDER.test(&blanked) {
-        return true;
-    }
-    // The path rule still takes a closing tag's `/system-reminder` part as a literal
-    // (review #4905): the tag then never shows in the blanked prose. The saved span is
-    // where it lives instead. A span that *starts with* the closing-tag stem was taken by
-    // that rule — a code span merely *containing* the tag starts with a backtick, a
-    // quote, or `<`, and stays exempt.
-    saved.iter().any(|span| CLOSE_STEM.test(span))
+    OPEN_REMINDER.test(&blanked) || CLOSE_REMINDER.test(&blanked)
 }
-
-/// A closing-tag stem: `/system-reminder` at the very start of a saved span, exactly what
-/// the path rule takes out of `</system-reminder…>`.
-static CLOSE_STEM: Re = Re::new(r"^/system-reminder", "");
 
 /// Any `<system-reminder…>` opening tag in the outgoing prose: with the well-formed
 /// envelopes already inside markers, one left here has no closing partner.
@@ -374,8 +367,8 @@ mod tests {
         // whatever `mask_text` judged as code or a whole envelope is inside one and never
         // trips it; a broken half left in the prose does.
         let stray = |text: &str| {
-            let (masked_text, keeper) = masked(text);
-            stray_reminder_outside_markers(&masked_text, &EVERY_MARKER, &keeper.saved)
+            let (masked_text, _) = masked(text);
+            stray_reminder_outside_markers(&masked_text, &EVERY_MARKER)
         };
         // Half envelopes in translatable prose: the turn stays home.
         assert!(stray("继续 <system-reminder>没有闭标签"));

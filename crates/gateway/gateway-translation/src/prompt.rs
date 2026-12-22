@@ -494,7 +494,7 @@ pub fn prepare(items: &[FlatItem], opts: &Options) -> Result<Current, Translatio
         // `mask_text` for every input shape (review 6.1); the markers never carry one.
         // A closing tag whose stem the path rule took as a literal lives in `saved` —
         // the check reads the saved spans for that stem too (review #4905).
-        if protect::stray_reminder_outside_markers(&masked, &prepared.marker, &prepared.saved) {
+        if protect::stray_reminder_outside_markers(&masked, &prepared.marker) {
             return Err(TranslationError::new("translation_envelope"));
         }
         prepared.slots.push(if i < texts.len() {
@@ -1065,6 +1065,46 @@ mod tests {
         );
         let err = run(
             &conversation(vec![FlatItem::user_text(2, nested)]),
+            Mode::ZhEn,
+            no_call,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "translation_envelope");
+        // Review #4905 round 2: a *path* merely named after the tag stays a protected
+        // literal — the exclusions only keep real closing tags visible.
+        for path in [
+            "请解释 src/system-reminder.ts 的逻辑",
+            "请更新 docs/system-reminder.md 文档",
+            "看看 /system-reminder/docs 怎么写",
+        ] {
+            let Outcome::Translated { items, .. } = run(
+                &conversation(vec![FlatItem::user_text(2, path)]),
+                Mode::ZhEn,
+                |text| {
+                    text.replace("请解释", "Explain")
+                        .replace("请更新", "Update")
+                        .replace("看看", "Check")
+                        .replace("怎么写", "to write")
+                        .replace("的逻辑", " logic")
+                        .replace("文档", " the doc")
+                },
+            )
+            .unwrap() else {
+                panic!("a plain path named system-reminder must never be rejected: {path}");
+            };
+            let FlatBlock::Text { text, .. } = &items[2].block else {
+                panic!("a text block");
+            };
+            assert!(
+                text.contains("system-reminder"),
+                "the path survives: {text}"
+            );
+        }
+        // A closing tag right after a URL is not part of the URL: it stays visible and
+        // the turn stays home.
+        let url_then_close = "参考 https://example.com/a</system-reminder>后续说明";
+        let err = run(
+            &conversation(vec![FlatItem::user_text(2, url_then_close)]),
             Mode::ZhEn,
             no_call,
         )
