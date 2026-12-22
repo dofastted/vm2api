@@ -148,8 +148,8 @@ pub async fn hydrate_scheduler_state_from_store(
     } else {
         0
     };
-    if !health_states.is_empty() {
-        let h_cnt = engine.hydrate_credential_health_states(&health_states);
+    let h_cnt = engine.hydrate_credential_health_states(&health_states);
+    if h_cnt > 0 {
         info!(
             context,
             health_states_loaded = h_cnt,

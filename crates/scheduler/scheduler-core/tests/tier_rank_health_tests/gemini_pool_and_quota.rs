@@ -611,6 +611,8 @@ pub(super) async fn gemini_health_explicit_403_survives_drain_and_hydration() {
     assert!(!restored.live_snapshot().nodes[0].schedulable);
     model_result(&restored, 200, "");
     assert!(restored.live_snapshot().nodes[0].schedulable);
+    restored.hydrate_credential_health_states(&[]);
+    assert!(!restored.live_snapshot().nodes[0].schedulable);
 }
 
 pub(super) async fn gemini_unrest_keeps_operator_stop_until_explicit_enable() {

@@ -105,9 +105,20 @@ impl SchedulerEngine {
     ) -> usize {
         let now = self.now_ms();
         let hydrated = self.health_tracker.hydrate(states, now);
+        let snap = self.config.load();
+        let mut seen = HashSet::new();
+        for key in snap.raw.gemini_turn_bindings.keys() {
+            if self.uses_gemini_model_test(key) {
+                self.replay_enforced_health_verdict(
+                    key,
+                    NodeType::GeminiEnv,
+                    &snap.raw.credential_health,
+                    now,
+                );
+                seen.insert(key.as_str());
+            }
+        }
         if hydrated > 0 {
-            let snap = self.config.load();
-            let mut seen = HashSet::new();
             for dto in states {
                 if !seen.insert(dto.node_key.as_str()) {
                     continue;
