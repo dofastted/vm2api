@@ -131,7 +131,14 @@ fn reserved_owners_are_never_tenant_scope() {
             format!("\u{feff}\u{0085}\u{feff}{reserved}\u{85}\u{feff}"),
         ] {
             let body = json!({"owner_id":owner,"access_mode":"all"});
+            let array_body = json!({"owner_id":[owner],"access_mode":"all"});
             for global in [true, false] {
+                assert_eq!(
+                    sanitize_api_key_write_body(&array_body, true, global, None)
+                        .unwrap_err()
+                        .status,
+                    StatusCode::FORBIDDEN
+                );
                 assert_eq!(
                     sanitize_api_key_write_body(&body, true, global, None)
                         .unwrap_err()
@@ -353,6 +360,80 @@ async fn vm_create_zone_vm_patch_user_id_gemini_supplier_and_unknown_field_contr
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"]["code"], "unsupported_field");
+    cleanup.await;
+}
+
+#[tokio::test]
+async fn array_owner_round_trips_through_key_filters_and_pg_auth() {
+    use gateway_store::{
+        AuthStore, AuthStoreConfig, GatewayAuthStore, GatewayCache, StoreDatabase,
+    };
+    let Some(url) = test_pg_url() else { return };
+    let (store, pool, cleanup) = dispatch_store(&url, "array_owner").await;
+    let rt = runtime(store.clone(), key_panel(&store));
+    let (status, created) = send(
+        &rt,
+        "POST",
+        "api-keys",
+        json!({"name":"owner","owner_id":["\u{0085}tenant"],"access_mode":"all"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{}", created["error"]);
+    let id = created["data"]["id"].as_str().unwrap();
+    let token = created["data"]["key"].as_str().unwrap();
+    let saved = store.api_keys().get_by_id(id).await.unwrap().unwrap();
+    assert_eq!(saved.owner_id.as_deref(), Some("tenant"));
+    for historical in [
+        None,
+        Some("\u{85}tenant"),
+        Some("\u{feff}\u{85}tenant\u{feff}"),
+    ] {
+        if let Some(owner) = historical {
+            pool.get()
+                .await
+                .unwrap()
+                .execute(
+                    "UPDATE api_keys SET owner_id=$1 WHERE id=$2",
+                    &[&owner, &id],
+                )
+                .await
+                .unwrap();
+        }
+        for filter in ["tenant", "%C2%85tenant", "other"] {
+            let (status, list) = send(
+                &rt,
+                "GET",
+                &format!("api-keys?owner_id={filter}&refresh=1"),
+                Value::Null,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let items = list["data"]["items"].as_array().unwrap();
+            if filter == "other" {
+                assert!(items.is_empty());
+                continue;
+            }
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0]["id"], id);
+            assert_eq!(items[0]["owner_id"], "tenant");
+        }
+        let auth = GatewayAuthStore::new(
+            StoreDatabase::Postgres(pool.clone()),
+            Arc::new(GatewayCache::connect(Default::default()).await),
+            AuthStoreConfig {
+                hash_secret: Some(vm2_panel::handlers::keys::hash_secret(
+                    &PanelEnv::from_process(),
+                )),
+                ..Default::default()
+            },
+        );
+        let loaded = auth.authenticate_api_key(token).await.unwrap().unwrap();
+        assert_eq!(loaded.policy_str("owner_id"), Some("tenant"));
+        assert_eq!(
+            loaded.resolve_scheduler_owner_scope(false).0.as_deref(),
+            Some("tenant")
+        );
+    }
     cleanup.await;
 }
 

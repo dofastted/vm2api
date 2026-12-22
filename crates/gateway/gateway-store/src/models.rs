@@ -17,6 +17,18 @@ pub const UNOWNED_DENY_SENTINEL: &str = "__unowned_deny__";
 /// preventing `allowed_node_keys = []` from widening to "allow all nodes in pool".
 pub const NO_ELIGIBLE_NODE_SENTINEL: &str = "__no_eligible_node__";
 
+/// JS trim misses NEXT LINE and Rust trim misses BOM. Historical key owners can contain both.
+pub fn canonical_key_owner(owner: &str) -> &str {
+    owner.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+}
+
+pub fn is_reserved_key_owner(owner: &str) -> bool {
+    matches!(
+        canonical_key_owner(owner),
+        "" | PLATFORM_OWNER_SENTINEL | UNOWNED_DENY_SENTINEL | NO_ELIGIBLE_NODE_SENTINEL
+    )
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WindowQuotaState {
     pub limit: Option<f64>,

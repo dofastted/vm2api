@@ -42,8 +42,8 @@ use vm2_panel::handlers::integration::{
     INTEGRATION_TOKENS_KEY, hash_secret, hmac_hex, is_ip, is_loopback, normalize_remote_ip,
 };
 use vm2_panel::handlers::keyscope::{
-    key_tier_policy_from_record, normalize_group_type, normalize_key_category, normalize_owner_id,
-    normalize_permission_tier, parse_allowed_vms,
+    key_tier_policy_from_record, normalize_group_type, normalize_key_category,
+    normalize_key_owner_id, normalize_owner_id, normalize_permission_tier, parse_allowed_vms,
 };
 use vm2_panel::response::negotiate_encoding_with_identity;
 use vm2_store::Store as Vm2Store;
@@ -860,22 +860,11 @@ fn key_has_pool_pin(rec: &Value) -> bool {
         || !parse_allowed_vms(rec.get("allowed_pool_ids")).is_empty()
 }
 
-fn canonical_owner(owner: &str) -> &str {
-    // JS ignores NEXT LINE while Rust ignores BOM. Trim their union even when interleaved.
-    owner.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
-}
-
 fn validate_owner(record: &Value) -> Result<(), SanitizeError> {
-    if matches!(
-        normalize_owner_id(record.get("owner_id"))
-            .as_deref()
-            .map(canonical_owner),
-        Some(
-            "" | gateway_store::PLATFORM_OWNER_SENTINEL
-                | gateway_store::UNOWNED_DENY_SENTINEL
-                | gateway_store::NO_ELIGIBLE_NODE_SENTINEL
-        )
-    ) {
+    if normalize_owner_id(record.get("owner_id"))
+        .as_deref()
+        .is_some_and(gateway_store::is_reserved_key_owner)
+    {
         return Err(key_write_error(
             StatusCode::FORBIDDEN,
             "scope_denied",
@@ -1027,8 +1016,10 @@ fn assert_scoped_key_patch(
             "Global unscoped platform API keys can only be modified with the keys:global integration scope",
         ));
     }
-    let current_owner = normalize_owner_id(existing.get("owner_id"));
-    if patch.contains_key("owner_id") && normalize_owner_id(patch.get("owner_id")) != current_owner
+    validate_owner(existing)?;
+    let current_owner = normalize_key_owner_id(existing.get("owner_id"));
+    if patch.contains_key("owner_id")
+        && normalize_key_owner_id(patch.get("owner_id")) != current_owner
     {
         return Err(key_write_error(
             StatusCode::FORBIDDEN,
@@ -1149,8 +1140,8 @@ fn sanitize_api_key_write_body(
         Value::Object(m) => m,
         _ => Map::new(),
     };
-    if let Some(Value::String(owner)) = out.get_mut("owner_id") {
-        *owner = canonical_owner(owner).to_owned();
+    if let Some(owner) = out.get_mut("owner_id") {
+        *owner = json!(normalize_key_owner_id(Some(owner)));
     }
     if let Some(value) = out.remove("default_concurrency")
         && !out.contains_key("max_concurrency")
@@ -1205,7 +1196,7 @@ fn sanitize_api_key_write_body(
         });
     }
 
-    let owner_id = normalize_owner_id(out.get("owner_id"));
+    let owner_id = normalize_key_owner_id(out.get("owner_id"));
     let has_tier = has_non_empty("permission_tier");
     let tier = if has_tier {
         normalize_permission_tier(out.get("permission_tier"), None)

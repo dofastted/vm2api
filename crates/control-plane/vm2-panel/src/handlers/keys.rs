@@ -999,7 +999,7 @@ where
     let ident = auth.identity();
     let admin = ident.role.as_str() == "admin";
     let filter_owner = if admin {
-        normalize_owner_id(
+        ks::normalize_key_owner_id(
             search_param(&meta.search, "owner_id")
                 .map(Value::String)
                 .as_ref(),
@@ -1066,7 +1066,7 @@ async fn build_key_list(
             image::add_policy(&mut view, r, pools);
         }
         if let Some(f) = filter_owner {
-            if normalize_owner_id(view.get("owner_id")).as_deref() != Some(f) {
+            if ks::normalize_key_owner_id(view.get("owner_id")).as_deref() != Some(f) {
                 continue;
             }
         }
