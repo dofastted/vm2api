@@ -1,8 +1,8 @@
 import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import type { ApiKeyItem } from '@/types/panel-keys'
-import type { PoolBindingMode, SchedulerPool } from '@/types/panel-pools'
+import type { ApiKeyItem, KeyScope } from '@/types/panel-keys'
+import type { SchedulerPool } from '@/types/panel-pools'
 import { KeyRound, Plus, Unlink } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
@@ -36,7 +36,18 @@ import {
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { StatusMark } from '@/components/status-mark'
 import { keyStatusTone, maskApiKeyItem } from '@/features/keys/key-format'
-import { apiKeysQueryOptions } from '@/features/keys/queries'
+import {
+  convertedScope,
+  keyScopeOf,
+  keyScopeView,
+  resourceCountText,
+  scopeChangeText,
+  scopeIsEmpty,
+} from '@/features/keys/key-scope'
+import {
+  apiKeysQueryOptions,
+  keyScopePreviewQueryOptions,
+} from '@/features/keys/queries'
 import { SCHEDULER_POOLS_KEY, schedulerPoolDetailKey } from './queries'
 
 function keyAllowedPoolIds(item: ApiKeyItem): string[] {
@@ -46,6 +57,17 @@ function keyAllowedPoolIds(item: ApiKeyItem): string[] {
   return [...set]
 }
 
+const keyUrl = (id: string) => `/api/panel/api-keys/${encodeURIComponent(id)}`
+
+/** 旧密钥如果和新规则完全一致，先原样转过去（范围不变），之后都按新规则增减。 */
+async function convertIfLegacy(key: ApiKeyItem) {
+  if (key.scope_summary?.kind !== 'legacy') return
+  await api(keyUrl(key.id), {
+    method: 'PATCH',
+    body: JSON.stringify(convertedScope(key)),
+  })
+}
+
 export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
   const qc = useQueryClient()
   const keysQ = useQuery(apiKeysQueryOptions())
@@ -53,8 +75,7 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
 
   const [bindOpen, setBindOpen] = useState(false)
   const [selectedKeyId, setSelectedKeyId] = useState('')
-  const [asDefault, setAsDefault] = useState(true)
-  const [bindingMode, setBindingMode] = useState<PoolBindingMode>('strict_pool')
+  const [asDefault, setAsDefault] = useState(false)
   const [unbindTarget, setUnbindTarget] = useState<
     (typeof boundKeys)[number] | null
   >(null)
@@ -68,7 +89,6 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
         masked: string
         status: string
         isDefault: boolean
-        bindingMode: PoolBindingMode
         maxConcurrency: number
         rpm: number
         item?: ApiKeyItem
@@ -82,7 +102,6 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
         masked: k.key_prefix || k.api_key_id,
         status: k.status || 'active',
         isDefault: Boolean(k.is_default),
-        bindingMode: k.pool_binding_mode || 'strict_pool',
         maxConcurrency: Number(k.max_concurrency || 0),
         rpm: Number(k.rpm || 0),
       })
@@ -98,10 +117,6 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
           masked: maskApiKeyItem(item),
           status: item.status || 'active',
           isDefault: def === pool.id,
-          bindingMode:
-            item.pool_binding_mode === 'legacy_scope'
-              ? 'legacy_scope'
-              : 'strict_pool',
           maxConcurrency: Number(item.max_concurrency || 0),
           rpm: Number(item.rpm || 0),
           item,
@@ -118,6 +133,32 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
       (k) => k.key_mode !== 'image_only' && !boundIds.has(k.id)
     )
   }, [allKeys, boundKeys])
+  // 旧配置要先在密钥页改用新规则，否则绑定会悄悄改变它原来的范围。
+  const bindable = unboundKeys.filter((k) => keyScopeOf(k))
+  const legacyCount = unboundKeys.length - bindable.length
+
+  const bindKey = bindable.find((k) => k.id === selectedKeyId)
+  const bindFrom = bindKey ? keyScopeOf(bindKey) : null
+  const bindScope: KeyScope | null = bindFrom && {
+    ...bindFrom,
+    allowed_pool_ids: [...bindFrom.allowed_pool_ids, pool.id],
+    default_pool_id: asDefault ? pool.id : bindFrom.default_pool_id,
+  }
+  const bindImpact = useScopeImpact(bindOpen, bindKey, bindScope)
+
+  const unbindKey = unbindTarget?.item
+  const unbindFrom = unbindKey ? keyScopeOf(unbindKey) : null
+  const unbindScope: KeyScope | null = unbindFrom && {
+    ...unbindFrom,
+    allowed_pool_ids: unbindFrom.allowed_pool_ids.filter(
+      (id) => id !== pool.id
+    ),
+    default_pool_id:
+      unbindFrom.default_pool_id === pool.id
+        ? null
+        : unbindFrom.default_pool_id,
+  }
+  const unbindImpact = useScopeImpact(!!unbindTarget, unbindKey, unbindScope)
 
   const invalidateAll = async () => {
     await Promise.all([
@@ -129,23 +170,11 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
 
   const bindMut = useMutation({
     mutationFn: async () => {
-      const key = allKeys.find((k) => k.id === selectedKeyId)
-      if (!key) throw new Error('请选择要绑定的 API 密钥')
-      const nextAllowed = [...new Set([...keyAllowedPoolIds(key), pool.id])]
-      const nextDefault = asDefault
-        ? pool.id
-        : key.default_pool_id || key.vm_pool_id || pool.id
-      return api(`/api/panel/api-keys/${encodeURIComponent(key.id)}`, {
-        method: 'PATCH',
-        body: JSON.stringify({
-          default_pool_id: nextDefault,
-          vm_pool_id: nextDefault,
-          allowed_pool_ids: nextAllowed,
-          pool_binding_mode: bindingMode,
-          ...(bindingMode === 'strict_pool'
-            ? { group_type: 'all', allowed_vms: [] }
-            : {}),
-        }),
+      if (!bindKey) throw new Error('请选择要绑定的 API 密钥')
+      await convertIfLegacy(bindKey)
+      return api(`/api/panel/pools/${encodeURIComponent(pool.id)}/keys`, {
+        method: 'POST',
+        body: JSON.stringify({ api_key_id: bindKey.id, is_default: asDefault }),
       })
     },
     onSuccess: async () => {
@@ -158,31 +187,12 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
   })
 
   const unbindMut = useMutation({
-    mutationFn: async (keyId: string) => {
-      const key = allKeys.find((k) => k.id === keyId)
-      const remaining = key
-        ? keyAllowedPoolIds(key).filter((id) => id !== pool.id)
-        : []
-      const nextDefault =
-        key && (key.default_pool_id || key.vm_pool_id) !== pool.id
-          ? (key.default_pool_id ?? key.vm_pool_id ?? null)
-          : (remaining[0] ?? null)
-      const needsGroupReset =
-        remaining.length === 0 &&
-        (key?.group_type === 'openai' || key?.group_type === 'anthropic') &&
-        !(key.allowed_vms && key.allowed_vms.length > 0)
-      return api(`/api/panel/api-keys/${encodeURIComponent(keyId)}`, {
-        method: 'PATCH',
-        body: JSON.stringify({
-          default_pool_id: nextDefault,
-          vm_pool_id: nextDefault,
-          allowed_pool_ids: remaining,
-          pool_binding_mode: remaining.length
-            ? (key?.pool_binding_mode ?? 'strict_pool')
-            : 'legacy_scope',
-          ...(needsGroupReset ? { group_type: 'all' } : {}),
-        }),
-      })
+    mutationFn: async (key: ApiKeyItem) => {
+      if (keyScopeOf(key)) await convertIfLegacy(key)
+      return api(
+        `/api/panel/pools/${encodeURIComponent(pool.id)}/keys/${encodeURIComponent(key.id)}`,
+        { method: 'DELETE' }
+      )
     },
     onSuccess: async () => {
       toast.success('已解绑密钥')
@@ -198,8 +208,7 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
         <div>
           <h3 className='text-sm font-semibold'>绑定 API 密钥</h3>
           <p className='text-xs text-muted-foreground'>
-            所有通过默认池或允许池授权访问「{pool.name}」的 API
-            密钥（严格绑定遵循 Fail-Closed，停用或空池返 403）。
+            这些密钥能用「{pool.name}」里的账号和 API 渠道。
           </p>
         </div>
         <div className='flex items-center gap-2'>
@@ -209,9 +218,8 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
           <Button
             size='sm'
             onClick={() => {
-              setSelectedKeyId(unboundKeys[0]?.id || '')
-              setAsDefault(true)
-              setBindingMode('strict_pool')
+              setSelectedKeyId('')
+              setAsDefault(false)
               setBindOpen(true)
             }}
             disabled={unboundKeys.length === 0}
@@ -237,8 +245,8 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
               <TableRow>
                 <TableHead>名称</TableHead>
                 <TableHead>Key 前缀</TableHead>
-                <TableHead>绑定关系</TableHead>
-                <TableHead>绑定模式</TableHead>
+                <TableHead>使用顺序</TableHead>
+                <TableHead>范围规则</TableHead>
                 <TableHead>状态</TableHead>
                 <TableHead>限制</TableHead>
                 <TableHead className='text-right'>操作</TableHead>
@@ -253,22 +261,22 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
                   </TableCell>
                   <TableCell>
                     <Badge variant={row.isDefault ? 'default' : 'outline'}>
-                      {row.isDefault ? '默认池' : '允许池'}
+                      {row.isDefault ? '优先使用' : '按默认顺序'}
                     </Badge>
                   </TableCell>
                   <TableCell>
-                    <Badge
-                      variant={
-                        row.bindingMode === 'strict_pool'
-                          ? 'secondary'
-                          : 'outline'
-                      }
-                      className='font-mono text-[11px]'
-                    >
-                      {row.bindingMode === 'strict_pool'
-                        ? 'strict_pool'
-                        : 'legacy_scope'}
-                    </Badge>
+                    {!row.item ? (
+                      '—'
+                    ) : keyScopeView(row.item).kind === 'legacy' ? (
+                      <Badge
+                        variant='outline'
+                        className='border-(--status-caution)/40 bg-(--status-caution-bg) text-(--status-caution)'
+                      >
+                        旧配置
+                      </Badge>
+                    ) : (
+                      '新规则'
+                    )}
                   </TableCell>
                   <TableCell>
                     {row.item ? (
@@ -295,7 +303,7 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
                         size='sm'
                         variant='destructive-outline'
                         aria-label={`解绑 ${row.name || row.id}`}
-                        disabled={unbindMut.isPending}
+                        disabled={unbindMut.isPending || !row.item}
                         onClick={() => setUnbindTarget(row)}
                       >
                         <Unlink className='size-3.5' aria-hidden='true' />
@@ -315,8 +323,7 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
           <DialogHeader>
             <DialogTitle>绑定 API 密钥到「{pool.name}」</DialogTitle>
             <DialogDescription>
-              将已有密钥加入本池授权列表；推荐启用 strict_pool 确保 Fail-Closed
-              隔离。
+              密钥原有的范围不变，再加上本池里的账号和 API 渠道。
             </DialogDescription>
           </DialogHeader>
           <div className='space-y-4'>
@@ -327,7 +334,7 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
                   <SelectValue placeholder='选择一个 API 密钥' />
                 </SelectTrigger>
                 <SelectContent>
-                  {unboundKeys.map((k) => (
+                  {bindable.map((k) => (
                     <SelectItem key={k.id} value={k.id}>
                       {k.name || k.id} · {maskApiKeyItem(k)}
                     </SelectItem>
@@ -335,32 +342,28 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
                 </SelectContent>
               </Select>
             </div>
-            <div className='space-y-1.5'>
-              <Label htmlFor='bind-mode-select'>池绑定模式</Label>
-              <Select
-                value={bindingMode}
-                onValueChange={(v) => setBindingMode(v as PoolBindingMode)}
-              >
-                <SelectTrigger id='bind-mode-select'>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value='strict_pool'>
-                    strict_pool（严格绑定 · Fail-Closed）
-                  </SelectItem>
-                  <SelectItem value='legacy_scope'>
-                    legacy_scope（兼容旧作用域）
-                  </SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
+            {legacyCount > 0 ? (
+              <p className='text-xs text-muted-foreground'>
+                另有 {legacyCount} 把旧配置密钥没有列出，请先到
+                <Link className='text-primary underline' to='/keys'>
+                  密钥页
+                </Link>
+                点「改用新规则」。
+              </p>
+            ) : null}
             <label className='flex cursor-pointer items-center gap-2 text-xs'>
               <Checkbox
                 checked={asDefault}
                 onCheckedChange={(v) => setAsDefault(v === true)}
               />
-              同时设为该密钥的默认分组池（default_pool_id）
+              优先使用本池，不够用时再用其他资源
             </label>
+            {bindKey ? (
+              <ScopeImpact
+                name={bindKey.name || bindKey.id}
+                impact={bindImpact}
+              />
+            ) : null}
           </div>
           <DialogFooter>
             <Button
@@ -372,11 +375,11 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
             </Button>
             <Button
               type='button'
-              disabled={!selectedKeyId || bindMut.isPending}
+              disabled={!bindImpact.ready || bindMut.isPending}
               loading={bindMut.isPending}
               onClick={() => bindMut.mutate()}
             >
-              确认绑定
+              绑定密钥
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -392,30 +395,113 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
             ? `解绑密钥「${unbindTarget.name || unbindTarget.id}」`
             : ''
         }
-        desc={(() => {
-          if (!unbindTarget) return ''
-          const key = allKeys.find((k) => k.id === unbindTarget.id)
-          const remaining = key
-            ? keyAllowedPoolIds(key).filter((id) => id !== pool.id)
-            : []
-          const name = unbindTarget.name || unbindTarget.id
-          if (remaining.length > 0) {
-            return unbindTarget.bindingMode === 'strict_pool'
-              ? `将从「${pool.name}」解绑密钥「${name}」，其余 ${remaining.length} 个已绑定池仍保留。该密钥仍为 strict_pool 严格绑定，继续请求本池或无可用允许池时将返回 403。`
-              : `将从「${pool.name}」解绑密钥「${name}」，其余 ${remaining.length} 个已绑定池仍保留，显式指定本池将被拒绝。`
-          }
-          return `「${pool.name}」是密钥「${name}」绑定的最后一个分组池。解绑后将清空池绑定并自动切回 legacy_scope 模式，未指定分组池的请求将按原平台与模型权限放行。`
-        })()}
+        desc={
+          unbindKey ? (
+            unbindScope ? (
+              <ScopeImpact
+                name={unbindKey.name || unbindKey.id}
+                impact={unbindImpact}
+                empty={scopeIsEmpty(unbindScope)}
+              />
+            ) : (
+              legacyUnbindText(unbindKey, pool)
+            )
+          ) : (
+            ''
+          )
+        }
+        disabled={!!unbindScope && !unbindImpact.ready}
         confirmText='解绑密钥'
         cancelBtnText='取消'
         destructive
         isLoading={unbindMut.isPending}
         handleConfirm={() => {
-          if (unbindTarget && !unbindMut.isPending) {
-            unbindMut.mutate(unbindTarget.id)
+          if (unbindKey && !unbindMut.isPending) {
+            unbindMut.mutate(unbindKey)
           }
         }}
       />
     </div>
   )
+}
+
+/** 操作前由后端算出这把密钥会多什么、少什么。 */
+function useScopeImpact(
+  open: boolean,
+  key: ApiKeyItem | undefined,
+  scope: KeyScope | null
+) {
+  const active = open && !!key && !!scope
+  const query = useQuery({
+    ...keyScopePreviewQueryOptions(
+      scope ?? convertedScope({ id: '' }),
+      key?.id
+    ),
+    enabled: active,
+  })
+  return {
+    ready: active && !!query.data && !query.isError,
+    data: query.data,
+    failed: query.isError,
+    retry: () => void query.refetch(),
+  }
+}
+
+function ScopeImpact({
+  name,
+  impact,
+  empty = false,
+}: {
+  name: string
+  impact: ReturnType<typeof useScopeImpact>
+  empty?: boolean
+}) {
+  const { data } = impact
+  return (
+    <div role='status' className='space-y-1 rounded-lg border p-3 text-sm'>
+      <p className='font-medium'>受影响的密钥：{name}</p>
+      {impact.failed ? (
+        <div className='flex flex-wrap items-center gap-2'>
+          影响范围没有加载出来，看到变化后才能继续。
+          <Button
+            type='button'
+            size='sm'
+            variant='outline'
+            onClick={impact.retry}
+          >
+            重新加载影响范围
+          </Button>
+        </div>
+      ) : !data ? (
+        <p>正在核对会多什么、少什么…</p>
+      ) : (
+        <p>
+          {data.change
+            ? scopeChangeText(data.change)
+              ? `比现在${scopeChangeText(data.change)}。`
+              : '能用的账号和渠道和现在一样。'
+            : '暂时算不出增减。'}
+          {empty
+            ? ''
+            : `操作后：${resourceCountText(data.account_count, data.channel_count)}。`}
+        </p>
+      )}
+      {empty ? (
+        <p className='text-destructive'>
+          这是它唯一的资源来源，解绑后所有请求都会被拒绝，直到重新选择范围。
+        </p>
+      ) : null}
+    </div>
+  )
+}
+
+/** 旧配置仍按旧规则解绑，后果照实写。 */
+function legacyUnbindText(key: ApiKeyItem, pool: SchedulerPool): string {
+  const name = key.name || key.id
+  const rest = keyAllowedPoolIds(key).filter((id) => id !== pool.id).length
+  if (rest)
+    return `受影响的密钥：${name}（旧配置）。它不能再用「${pool.name}」，其余 ${rest} 个分组池仍按旧规则使用。`
+  return key.pool_binding_mode === 'strict_pool'
+    ? `受影响的密钥：${name}（旧配置）。「${pool.name}」是它唯一的分组池，解绑后所有请求都会被拒绝，直到重新选择范围。`
+    : `受影响的密钥：${name}（旧配置）。「${pool.name}」是它唯一的分组池，解绑后不再受分组池限制，会按旧的平台范围放行，可能比现在更大。想精确控制，请先到密钥页改用新规则。`
 }

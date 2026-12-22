@@ -105,9 +105,17 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
                     id: 'k1',
                     name: 'Tenant Key',
                     status: 'active',
-                    category: 'oauth',
-                    group_type: 'anthropic',
-                    allowed_vms: ['vm-1'],
+                    scope_summary: {
+                      kind: 'new',
+                      access_mode: 'scoped',
+                      platforms: ['anthropic'],
+                      owner_id: null,
+                      pool_ids: [],
+                      pools: [],
+                      account_count: 1,
+                      channel_count: 0,
+                      conversion: null,
+                    },
                     requests: 4,
                     revealable: true,
                   },
@@ -158,7 +166,7 @@ describe('keys VM list enabled guard (§4.6 ⑤)', () => {
         </QueryClientProvider>
       )
       expect(html).toContain('Tenant Key')
-      expect(html).toContain('Anthropic · 1 台')
+      expect(html).toContain('Anthropic 全部')
 
       const vmsQuery = keysLoadingState.capturedQueries.find(
         (q) => q.queryKey[0] === 'panel' && q.queryKey[1] === 'vms'
@@ -168,39 +176,35 @@ describe('keys VM list enabled guard (§4.6 ⑤)', () => {
     }
   })
 
-  it('enables /api/panel/vms on demand when opening the create/edit dialog', () => {
+  it('requests nothing beyond the list until the editor is opened', () => {
     const qc = new QueryClient()
-    keysLoadingState.hooks = { values: [], cursor: 0 }
-
-    const renderPage = () => {
-      keysLoadingState.hooks!.cursor = 0
+    for (const role of ['user', 'admin'] as const) {
+      keysLoadingState.role = role
+      keysLoadingState.hooks = { values: [], cursor: 0 }
       keysLoadingState.capturedQueries = []
       keysLoadingState.buttonClicks = []
-      return renderToStaticMarkup(
+      renderToStaticMarkup(
         <QueryClientProvider client={qc}>
           <KeysPage />
         </QueryClientProvider>
       )
+      expect(
+        keysLoadingState.capturedQueries
+          .filter((query) => query.enabled !== false)
+          .map((query) => query.queryKey[1])
+      ).toEqual(['api-keys', 'me'])
+      const labels = keysLoadingState.buttonClicks.map((b) => b.label)
+      expect(labels).toContain('创建密钥')
+      expect(labels.includes('创建生图密钥')).toBe(role === 'admin')
+      keysLoadingState.buttonClicks
+        .find((b) => b.label === '创建密钥')
+        ?.onClick?.()
+      expect(keysLoadingState.hooks.values[0]).toMatchObject({
+        open: true,
+        item: null,
+        image: false,
+      })
     }
-
-    renderPage()
-    const beforeVms = keysLoadingState.capturedQueries.find(
-      (q) => q.queryKey[0] === 'panel' && q.queryKey[1] === 'vms'
-    )
-    expect(beforeVms?.enabled).toBe(false)
-
-    // Open create dialog
-    const createBtn = keysLoadingState.buttonClicks.find((b) =>
-      b.label.includes('生成密钥')
-    )
-    expect(createBtn).toBeDefined()
-    createBtn?.onClick?.()
-
-    renderPage()
-    const afterVms = keysLoadingState.capturedQueries.find(
-      (q) => q.queryKey[0] === 'panel' && q.queryKey[1] === 'vms'
-    )
-    expect(afterVms?.enabled).toBe(true)
   })
 
   it('shows TableSkeleton while keys list is loading and hides it once loaded', () => {
@@ -260,36 +264,6 @@ describe('keys route loader (§4.4)', () => {
 })
 
 describe('keys dialogs VM loading placeholders (P2④, slow VM request)', () => {
-  it('shows local skeleton instead of false empty state in KeyLimitsDialog while VMs are loading', async () => {
-    const { KeyLimitsVmList } = await import('./key-limits-dialog')
-    const loadingHtml = renderToStaticMarkup(
-      <KeyLimitsVmList
-        uid='test'
-        listed={[]}
-        selectedIds={[]}
-        vmsReady={false}
-        vmsError={false}
-        onToggle={() => {}}
-      />
-    )
-    expect(loadingHtml).toContain('data-slot="skeleton"')
-    expect(loadingHtml).toContain('aria-busy="true"')
-    expect(loadingHtml).not.toContain('该分组下没有 VM')
-
-    const emptyHtml = renderToStaticMarkup(
-      <KeyLimitsVmList
-        uid='test'
-        listed={[]}
-        selectedIds={[]}
-        vmsReady={true}
-        vmsError={false}
-        onToggle={() => {}}
-      />
-    )
-    expect(emptyHtml).toContain('该分组下没有 VM')
-    expect(emptyHtml).not.toContain('data-slot="skeleton"')
-  })
-
   it('shows local skeleton instead of raw VM IDs in KeyStatsDialog while VMs are still loading', async () => {
     const { KeyStatsVmDistribution } = await import('./key-stats-dialog')
     const loadingHtml = renderToStaticMarkup(

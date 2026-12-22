@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Link,
@@ -29,6 +29,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ConfirmDialog } from '@/components/confirm-dialog'
@@ -37,7 +38,6 @@ import { TableSkeleton } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
 import { deleteSchedulerPool, updateSchedulerPool } from './api'
 import { PoolExplainTab } from './explain-tab'
-import { PoolKeysTab } from './keys-tab'
 import { PoolMembersTab } from './members-tab'
 import {
   PoolModelsBadge,
@@ -55,6 +55,10 @@ import {
   schedulerPoolsQueryOptions,
 } from './queries'
 import { PoolStickyTab } from './sticky-tab'
+
+const PoolKeysTab = lazy(() =>
+  import('./keys-tab').then((m) => ({ default: m.PoolKeysTab }))
+)
 
 function TabDirtyDot({ dirty }: { dirty: boolean }) {
   if (!dirty) return null
@@ -354,7 +358,9 @@ export function PoolDetailPage() {
                 ) : null}
               </TabsContent>
               <TabsContent value='keys'>
-                <PoolKeysTab pool={pool} />
+                <Suspense fallback={<Skeleton className='h-48 w-full' />}>
+                  <PoolKeysTab pool={pool} />
+                </Suspense>
               </TabsContent>
               <TabsContent value='explain'>
                 <PoolExplainTab pool={pool} />

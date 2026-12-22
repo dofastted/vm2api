@@ -1,43 +1,40 @@
-import type { ImagePolicy } from '@/types/panel-keys'
-import type { PoolBindingMode } from '@/types/panel-pools'
-
-export type KeyGroupType = 'all' | 'anthropic' | 'openai' | 'gemini'
+import type { ApiKeyItem, ImagePolicy, KeyScope } from '@/types/panel-keys'
+import { keyScopeOf, scopeIsEmpty } from './key-scope'
 
 export const KEY_ALLOWED_MODELS_MAX = 200
 
-export type KeyLimitsDraft = {
+export type KeyDraft = {
+  name: string
+  /** null = 旧配置，不动范围。 */
+  scope: KeyScope | null
   image?: ImagePolicy
   imageVersion?: string
-  name: string
-  category: 'oauth' | 'api' | 'all'
-  api_endpoint_id?: string
-  permission_tier?: 'platform' | 'tenant' | 'resource'
-  owner_id?: string | null
-  allowed_endpoints?: string[]
-  allowed_gemini_envs?: string[]
-  /** 入站 device_id 信任边界：untrusted = 中转 Key，不参与设备封禁（仅管理员可配）。 */
-  device_id_trust?: 'trusted' | 'untrusted'
-  pool_binding_mode?: PoolBindingMode
-  default_pool_id?: string
-  allowed_pool_ids?: string[]
-  max_concurrency: number
+  /** null = 跟随系统默认，仅创建时可选。 */
+  max_concurrency: number | null
   quota_requests: number
   quota_usd: number
   rpm: number
-  expires_in_days: number
-  group_type: KeyGroupType
-  allowed_vms: string[]
-  /** 兼容旧单池字段别名；新表单优先读写 default_pool_id。 */
-  vm_pool_id?: string
+  rate_limit_5h: number
+  rate_limit_1d: number
+  rate_limit_7d: number
+  /** 从现在起的天数，0 = 永不过期，null = 保持不变（仅编辑）。 */
+  expires_in_days: number | null
+  /** 计费分组。undefined = 没有改动。 */
+  group_id?: number
+  /** untrusted = 中转密钥，不参与设备封禁（仅管理员可配）。 */
+  device_id_trust: 'trusted' | 'untrusted'
   /** 逗号、空格或换行分隔；留空不限。 */
   allowed_models: string
 }
 
-function nonNegative(value: number, label: string): number {
-  if (!Number.isFinite(value) || value < 0)
-    throw new Error(`${label}必须是非负数`)
-  return value
-}
+const AMOUNTS = [
+  ['quota_usd', '总金额上限'],
+  ['rate_limit_5h', '每 5 小时金额上限'],
+  ['rate_limit_1d', '每 1 天金额上限'],
+  ['rate_limit_7d', '每 7 天金额上限'],
+  ['quota_requests', '总请求次数'],
+  ['rpm', '每分钟请求'],
+] as const
 
 /** 拆成模型名列表：去空白，按不分大小写去重，保留第一次的写法。 */
 export function parseModelList(text: string): string[] {
@@ -51,31 +48,88 @@ export function parseModelList(text: string): string[] {
   return out
 }
 
-function groupTypeOf(value: string): KeyGroupType {
-  if (value === 'anthropic' || value === 'openai' || value === 'gemini')
-    return value
-  return 'all'
-}
-
-function dedupeIds(list: string[] | undefined): string[] {
-  if (!Array.isArray(list)) return []
-  return [...new Set(list.map((id) => String(id || '').trim()).filter(Boolean))]
-}
-
-export function keyLimitsPayload(
-  draft: KeyLimitsDraft,
-  mode: 'create' | 'edit',
-  options: { isAdmin?: boolean } = {}
-): Record<string, unknown> {
-  const isAdmin = options.isAdmin ?? true
-  const requests = nonNegative(draft.quota_requests, '请求额度')
-  if (!Number.isInteger(requests)) throw new Error('请求额度必须是整数')
-  const body: Record<string, unknown> = {
-    max_concurrency: nonNegative(draft.max_concurrency, '并发'),
-    quota_requests: requests,
-    quota_usd: nonNegative(draft.quota_usd, 'USD 额度'),
-    rpm: nonNegative(draft.rpm, 'RPM'),
+export function keyDraftOf(initial?: ApiKeyItem | null): KeyDraft {
+  return {
+    name: initial?.name ?? '',
+    scope: initial
+      ? keyScopeOf(initial)
+      : {
+          access_mode: 'all',
+          platforms: [],
+          allowed_pool_ids: [],
+          default_pool_id: null,
+          owner_id: null,
+        },
+    imageVersion: initial?.image_config_version,
+    max_concurrency: initial ? Number(initial.max_concurrency ?? 0) : null,
+    quota_requests: Number(initial?.quota_requests ?? 0),
+    quota_usd: Number(initial?.quota_usd ?? 0),
+    rpm: Number(initial?.rpm ?? 0),
+    rate_limit_5h: Number(initial?.rate_limit_5h ?? 0),
+    rate_limit_1d: Number(initial?.rate_limit_1d ?? 0),
+    rate_limit_7d: Number(initial?.rate_limit_7d ?? 0),
+    expires_in_days: initial ? null : 30,
+    device_id_trust: initial?.device_id_trust ?? 'trusted',
+    allowed_models: (initial?.allowed_models ?? []).join(', '),
   }
+}
+
+/** 范围的比较键，不计选择的先后。 */
+export function scopeKey(scope: KeyScope | null): string {
+  return JSON.stringify(
+    scope && [
+      scope.access_mode,
+      [...scope.platforms].sort(),
+      [...scope.allowed_pool_ids].sort(),
+      scope.default_pool_id,
+      scope.owner_id,
+    ]
+  )
+}
+
+/**
+ * 创建提交完整配置；编辑（传 initial）只提交改过的字段。
+ * 旧密钥一旦提交任何范围字段就会转成新规则，所以没动过范围时绝不能带上它们。
+ */
+export function keyPayload(
+  draft: KeyDraft,
+  options: { isAdmin: boolean; initial?: ApiKeyItem | null }
+): Record<string, unknown> {
+  const { isAdmin, initial } = options
+  const before = initial ? keyDraftOf(initial) : null
+  const body: Record<string, unknown> = {}
+
+  const name = draft.name.trim()
+  if (!name) throw new Error('请填写名称')
+  if (name !== before?.name) body.name = name
+
+  for (const [field, label] of AMOUNTS) {
+    const value = draft[field]
+    if (!Number.isFinite(value) || value < 0)
+      throw new Error(`${label}要填 0 或更大的数字`)
+    if ((field === 'quota_requests' || field === 'rpm') && value % 1)
+      throw new Error(`${label}必须是整数`)
+    if (value !== (before?.[field] ?? 0)) body[field] = value
+  }
+  if (
+    draft.max_concurrency !== null &&
+    draft.max_concurrency !== before?.max_concurrency
+  )
+    body.max_concurrency = draft.max_concurrency
+
+  if (draft.expires_in_days !== null) {
+    if (!initial) {
+      if (draft.expires_in_days > 0)
+        body.expires_in_days = draft.expires_in_days
+    } else {
+      body.expires_at = draft.expires_in_days
+        ? new Date(
+            Date.now() + draft.expires_in_days * 86_400_000
+          ).toISOString()
+        : null
+    }
+  }
+
   if (draft.image) {
     if (!isAdmin) throw new Error('仅管理员可签发生图专属密钥')
     const image = draft.image
@@ -88,152 +142,42 @@ export function keyLimitsPayload(
       !image.allowed_models.length
     )
       throw new Error('请检查生图模型与默认池')
-    if (mode === 'edit' && !draft.imageVersion)
+    if (initial && !draft.imageVersion)
       throw new Error('缺少配置版本，请刷新后重试')
-    return {
-      ...body,
-      name: draft.name.trim(),
-      ...(mode === 'create' && draft.expires_in_days > 0
-        ? { expires_in_days: draft.expires_in_days }
-        : {}),
-      key_mode: 'image_only',
-      category: 'oauth',
-      group_type: 'all',
-      pool_binding_mode: image.pool_binding_mode,
-      permission_tier: image.permission_tier,
-      owner_id: image.owner_id,
-      group_id: image.group_id,
-      default_pool_id: image.default_pool_id,
-      allowed_pool_ids: image.allowed_pool_ids,
-      allowed_models: image.allowed_models,
-      image_billing: image.image_billing,
-    }
-  }
-  const isApi = draft.category === 'api'
-  const allowsEndpoint = isApi || draft.category === 'all'
-  const allowTenantEmptyVms =
-    draft.permission_tier === 'tenant' &&
-    Boolean(String(draft.owner_id || '').trim())
-
-  const poolBindingMode: PoolBindingMode =
-    isAdmin && draft.pool_binding_mode === 'strict_pool'
-      ? 'strict_pool'
-      : 'legacy_scope'
-  const hasPoolConfig =
-    isAdmin &&
-    (draft.pool_binding_mode !== undefined ||
-      draft.default_pool_id !== undefined ||
-      draft.allowed_pool_ids !== undefined ||
-      draft.vm_pool_id !== undefined)
-
-  if (draft.group_type === 'gemini' && (!isAdmin || isApi)) {
-    throw new Error('Gemini 平台只允许管理员创建宿主机 OAuth 密钥')
-  }
-  // API 直连与混合模式只有管理员可以设置
-  if (isAdmin) body.category = draft.category
-
-  // 权限分层、属主、多端点与多 Gemini 环境授权（仅管理员可配）
-  const effectiveGroupType =
-    poolBindingMode === 'strict_pool' ? 'all' : groupTypeOf(draft.group_type)
-  if (isAdmin && draft.permission_tier !== undefined) {
-    body.permission_tier = draft.permission_tier
-  }
-  if (isAdmin && draft.owner_id !== undefined) {
-    const owner = String(draft.owner_id || '').trim()
-    body.owner_id = owner || null
-  }
-  if (isAdmin && draft.allowed_endpoints !== undefined) {
-    body.allowed_endpoints =
-      allowsEndpoint && effectiveGroupType !== 'gemini'
-        ? dedupeIds(draft.allowed_endpoints)
-        : []
-  }
-  if (isAdmin && draft.allowed_gemini_envs !== undefined) {
-    body.allowed_gemini_envs =
-      !isApi &&
-      (effectiveGroupType === 'all' || effectiveGroupType === 'gemini')
-        ? dedupeIds(draft.allowed_gemini_envs)
-        : []
-  }
-  if (isAdmin && draft.device_id_trust !== undefined) {
-    body.device_id_trust =
-      draft.device_id_trust === 'untrusted' ? 'untrusted' : 'trusted'
+    return { ...body, ...image, category: 'oauth', group_type: 'all' }
   }
 
+  if (!initial && !draft.scope) throw new Error('请选择密钥能用什么')
   if (
-    isAdmin &&
-    poolBindingMode !== 'strict_pool' &&
-    allowsEndpoint &&
-    draft.api_endpoint_id !== undefined
+    draft.scope &&
+    (!before || scopeKey(draft.scope) !== scopeKey(before.scope))
   ) {
-    const endpointId = draft.api_endpoint_id.trim()
-    if (isApi && mode === 'create' && !endpointId)
-      throw new Error('请选择 API 渠道')
-    body.api_endpoint_id = endpointId || null
-  }
-
-  if (poolBindingMode === 'strict_pool') {
-    const rawDefault = String(
-      draft.default_pool_id ?? draft.vm_pool_id ?? ''
-    ).trim()
-    const allowed = dedupeIds(draft.allowed_pool_ids)
-    if (rawDefault && !allowed.includes(rawDefault)) allowed.unshift(rawDefault)
-    const effectiveDefault = rawDefault || allowed[0] || ''
-    if (!effectiveDefault) {
-      throw new Error('严格分组池模式下至少选择一个分组池')
-    }
-    body.pool_binding_mode = 'strict_pool'
-    body.default_pool_id = effectiveDefault
-    body.allowed_pool_ids = allowed
-    body.vm_pool_id = effectiveDefault
-    body.group_type = 'all'
-    body.allowed_vms = []
-  } else {
-    const group_type = effectiveGroupType
-    const keepResourceAllVms =
-      group_type === 'all' && draft.permission_tier === 'resource'
-    const allowed_vms =
-      isApi ||
-      group_type === 'gemini' ||
-      (group_type === 'all' && !keepResourceAllVms)
-        ? []
-        : dedupeIds(draft.allowed_vms)
-    const rawDefault = hasPoolConfig
-      ? String(draft.default_pool_id ?? draft.vm_pool_id ?? '').trim()
-      : ''
-    const allowed = hasPoolConfig ? dedupeIds(draft.allowed_pool_ids) : []
-    if (rawDefault && !allowed.includes(rawDefault)) allowed.unshift(rawDefault)
-    const hasLegacyPoolBinding = Boolean(rawDefault || allowed.length > 0)
-    if (
-      !isApi &&
-      draft.category !== 'all' &&
-      !allowTenantEmptyVms &&
-      !hasLegacyPoolBinding &&
-      group_type !== 'all' &&
-      group_type !== 'gemini' &&
-      allowed_vms.length === 0
-    ) {
-      throw new Error('至少选择一台 VM')
-    }
-    body.group_type = group_type
-    body.allowed_vms = allowed_vms
-    if (hasPoolConfig) {
-      body.pool_binding_mode = 'legacy_scope'
-      body.default_pool_id = rawDefault || null
-      body.allowed_pool_ids = allowed
-      body.vm_pool_id = rawDefault || null
+    const scope = draft.scope
+    if (scopeIsEmpty(scope))
+      throw new Error(`请至少选一个平台${isAdmin ? '或分组池' : ''}`)
+    body.access_mode = scope.access_mode
+    body.platforms = scope.access_mode === 'all' ? [] : scope.platforms
+    if (isAdmin) {
+      body.allowed_pool_ids = scope.allowed_pool_ids
+      body.default_pool_id = scope.default_pool_id
+      body.owner_id = scope.owner_id
     }
   }
 
-  const allowed_models = parseModelList(draft.allowed_models)
-  if (allowed_models.length > KEY_ALLOWED_MODELS_MAX) {
+  const models = parseModelList(draft.allowed_models)
+  if (models.length > KEY_ALLOWED_MODELS_MAX)
     throw new Error(`允许的模型最多 ${KEY_ALLOWED_MODELS_MAX} 个`)
-  }
-  body.allowed_models = allowed_models
-  if (mode === 'create') {
-    body.name = draft.name.trim()
-    const days = nonNegative(draft.expires_in_days, '有效期')
-    if (days > 0) body.expires_in_days = days
+  if (
+    models.join('\n') !==
+    parseModelList(before?.allowed_models ?? '').join('\n')
+  )
+    body.allowed_models = models
+
+  if (isAdmin) {
+    if (draft.group_id !== undefined && draft.group_id !== initial?.group_id)
+      body.group_id = draft.group_id
+    if (draft.device_id_trust !== (before?.device_id_trust ?? 'trusted'))
+      body.device_id_trust = draft.device_id_trust
   }
   return body
 }
