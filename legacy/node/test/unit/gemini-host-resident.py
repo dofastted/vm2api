@@ -134,7 +134,7 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
         warmed_evt = threading.Event()
         created_sessions = []
 
-        def fake_native_session(h, env, purl, auth, model):
+        def fake_native_session(h, env, purl, auth, model, **kwargs):
             s = make_fake_session()
             s.model = model
             created_sessions.append(s)
@@ -379,29 +379,18 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
             assert host._warm_backoff[ENV_ID][0] == 1
             assert host._warm_backoff[ENV_ID][1] > time.monotonic()
             spawned_names = [call.kwargs.get("name", "") for call in thread_cls.call_args_list]
-            # Backoff MUST block immediate re-warm spawn; missing/expired token schedules reauth check.
+            # A worker crash does not start an independent account probe.
             assert not any(n.startswith("gemini-warm-") for n in spawned_names), spawned_names
-            assert any(n.startswith("gemini-reauth-") for n in spawned_names), spawned_names
+            assert not any(n.startswith("gemini-reauth-") for n in spawned_names), spawned_names
 
-        # 10. Blocking account.eligibility prevents resident pre-warming and reports runtime_ready=False.
+        # 10. Old account metadata must not block warmup before a pinned model test.
         host.environments[ENV_ID]["account"] = {
             "state": "ok",
             "eligibility": "verification_required",
         }
         host.native_sessions.clear()
         host._warm_backoff = {}
-        assert host._can_keep_resident(host.environments[ENV_ID]) is False
-        warm_blocked = host._request(
-            "warm",
-            {
-                "id": ENV_ID,
-                "proxy_id": "px-1",
-                "proxy_url": PROXY,
-                "proxy_sha256": PROXY_SHA,
-            },
-        )
-        assert warm_blocked == {"warmed": False, "runtime_ready": False, "warming": False}
-        assert ENV_ID not in host.native_sessions
+        assert host._can_keep_resident(host.environments[ENV_ID]) is True
 
         # 11. Poisoned native_diagnostic marks live session not ready and cleanup() stops it without re-warming.
         poisoned_diag = SimpleNamespace(
