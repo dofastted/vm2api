@@ -334,6 +334,70 @@ class GatewayCliMarkerTests(unittest.TestCase):
                 self.assertIn(f'"{marker}"', source)
 
 
+class NodePreflightTests(unittest.TestCase):
+    """The target image is asked about old Node settings before the old container is replaced."""
+
+    # PREFLIGHT_EXIT stands for what `compose run` returns: 78 is kin-gateway's refusal.
+    # Keeps the real start_stack: the check sits between its pull and its up.
+    mock = ScheduleTests.install_mock.replace("start_stack() { :; }\n", "") + r'''
+prepare_crag_host() { :; }
+prepare_docker_crag_apparmor() { :; }
+prepare_gemini_host() { :; }
+update_default_crag() { :; }
+need_local_pg() { return 1; }
+need_local_redis() { return 1; }
+need_local_redis_state() { return 1; }
+resolve_local_db_ports() { :; }
+wait_health() { :; }
+verify_db_runtime() { :; }
+refresh_slot_services() { :; }
+print_login_banner() { :; }
+env_get() { case "$1" in VM2API_IMAGE_TAG) cat "$INSTALL_DIR/tag" ;; esac; }
+env_set() { [ "$1" != VM2API_IMAGE_TAG ] || printf '%s' "$2" >"$INSTALL_DIR/tag"; }
+image_tag_for() { echo "$1"; }
+compose() {
+  echo "compose $1 tag=$(cat "$INSTALL_DIR/tag")" >>"$INSTALL_DIR/calls"
+  if [ "$1" = run ]; then return "$PREFLIGHT_EXIT"; fi
+}
+'''
+
+    def upgrade(self, preflight_exit):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docker-compose.yml").write_text("services: {}\n")
+            (root / "tag").write_text("v0.9.0")
+            result = run_installer(
+                "cmd_upgrade",
+                extra_env={"TEST_INSTALL_DIR": tmp, "PREFLIGHT_EXIT": str(preflight_exit)},
+                mock=self.mock + 'INSTALL_DIR="$TEST_INSTALL_DIR"\n',
+            )
+            calls = (root / "calls").read_text().splitlines()
+            return result, calls, (root / "tag").read_text()
+
+    def test_refusal_stops_before_up_and_restores_the_image_tag(self):
+        result, calls, tag = self.upgrade(78)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls, ["compose pull tag=v1.0.0", "compose run tag=v1.0.0"])
+        self.assertEqual(tag, "v0.9.0")
+
+    def test_a_passing_or_failing_check_does_not_block(self):
+        for code in (0, 1):
+            with self.subTest(code=code):
+                result, calls, tag = self.upgrade(code)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual([c.split()[1] for c in calls], ["pull", "run", "up"])
+                self.assertEqual(tag, "v1.0.0")
+
+    def test_every_script_runs_the_same_check(self):
+        repo = INSTALLER.parents[1]
+        scripts = ("deploy/install.sh", "scripts/panel-upgrade.sh", "deploy/bluegreen/bg-deploy.sh")
+        checks = {re.search(r"^NODE_PREFLIGHT=(.+)$", (repo / s).read_text(), re.M).group(1) for s in scripts}
+        self.assertEqual(len(checks), 1, checks)
+        subcommand = re.search(r"kin-gateway ([a-z-]+)'", checks.pop()).group(1)
+        dispatch = (repo / "crates/gateway/gateway-bin/src/cli_ops/mod.rs").read_text()
+        self.assertIn(f'"{subcommand}" =>', dispatch)
+
+
 class VmMaintainTests(unittest.TestCase):
     def run_cli(self, cli_args, *, mock="", extra_env=None):
         env = os.environ.copy()

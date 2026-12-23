@@ -6,6 +6,7 @@
 pub mod crag_os_sync;
 pub mod fleet_services;
 pub mod migration_guard;
+pub mod node_preflight;
 mod panel_client;
 pub mod pull_os;
 pub mod seed_crag;
@@ -26,6 +27,7 @@ pub fn maybe_run_from_args() -> Option<i32> {
     let code = match subcommand.as_str() {
         "seed-crag" => seed_crag::run(&rest),
         "migration-guard" => migration_guard::run(&rest),
+        "node-preflight" => node_preflight::run(&rest),
         "pull-os" => pull_os::run(&rest),
         "vm-maintain" => vm_maintain::run(&rest),
         "crag-os-sync" => crag_os_sync::run(&rest),
