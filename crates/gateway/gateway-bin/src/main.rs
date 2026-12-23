@@ -48,7 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_target(false)
         .init();
 
-    let mut cfg = GatewayConfig::from_env()?;
+    let cfg = GatewayConfig::from_env()?;
     // Refuse to start on a mistyped ownership setting or a route Rust cannot serve, before any
     // port is bound.
     let route_ownership = Arc::new(RouteOwnership::from_env().map_err(std::io::Error::other)?);

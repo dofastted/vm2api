@@ -1876,7 +1876,7 @@ mod tests {
 
     #[tokio::test]
     async fn stamp_dataplane_response_buffers_only_small_sized_json_errors() {
-        use crate::proxy::{mark_node_proxied, stamp_dataplane_response};
+        use crate::proxy::{mark_unstamped, stamp_dataplane_response};
         use axum::response::Response;
         use gateway_ir::WireProtocol;
         use std::pin::Pin;
@@ -2025,7 +2025,7 @@ mod tests {
         assert!(r.headers().get("content-length").is_none());
 
         // Fallback answers are left untouched.
-        let r = stamp_dataplane_response(mark_node_proxied(sized(500, &ok)), proto, "rid-9").await;
+        let r = stamp_dataplane_response(mark_unstamped(sized(500, &ok)), proto, "rid-9").await;
         assert_eq!(rid(&r), None);
         assert_eq!(body_json(r).await, ok);
     }

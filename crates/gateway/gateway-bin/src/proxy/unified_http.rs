@@ -1,8 +1,8 @@
 use super::auth_quota::authenticate_and_gate_quota_inner;
 use super::{
-    GatewayDataPlane, GatewayHttpState, acquire_key_and_user_conc_or_429,
-    extract_api_key_token_with_uri, extract_client_ip, extract_device_id, proxy_http_streaming,
-    rollback_rpm_bounded, to_enabled_target_platforms,
+    GatewayDataPlane, GatewayHttpState, acquire_key_and_user_conc_or_429, answer_unhandled,
+    extract_api_key_token_with_uri, extract_client_ip, extract_device_id, rollback_rpm_bounded,
+    to_enabled_target_platforms,
 };
 use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
 use crate::handover::InflightGuard;
@@ -116,13 +116,13 @@ pub(crate) fn body_read_error_response(
     }
 }
 
-/// Response extension set on the fallback answer of [`proxy_http_streaming`]:
+/// Response extension set on the fallback answer of [`answer_unhandled`]:
 /// [`stamp_dataplane_response`] adds neither `x-request-id` nor `error.request_id` to it.
 #[derive(Clone, Copy)]
-struct NodeProxiedResponse;
+struct UnstampedResponse;
 
-pub(crate) fn mark_node_proxied(mut resp: Response) -> Response {
-    resp.extensions_mut().insert(NodeProxiedResponse);
+pub(crate) fn mark_unstamped(mut resp: Response) -> Response {
+    resp.extensions_mut().insert(UnstampedResponse);
     resp
 }
 
@@ -161,7 +161,7 @@ impl IngressIdentity {
     }
 
     pub(crate) async fn finish(self, mut response: Response, proto: WireProtocol) -> Response {
-        if response.extensions().get::<NodeProxiedResponse>().is_some() {
+        if response.extensions().get::<UnstampedResponse>().is_some() {
             return response;
         }
         if let Ok(id) = HeaderValue::from_str(&self.id) {
@@ -184,7 +184,7 @@ const STAMP_MAX_ERROR_BODY_BYTES: u64 = 65_536;
 ///
 /// This is the single place the id is attached: handlers render errors without knowing the
 /// request id, and the entry wrappers call this once on the way out. Fallback answers
-/// ([`mark_node_proxied`]) are left as they are. Only bodies whose size is known up
+/// ([`mark_unstamped`]) are left as they are. Only bodies whose size is known up
 /// front and `<= 64 KiB` are buffered; streamed or larger bodies keep the header but are never read.
 pub(crate) async fn stamp_dataplane_response(
     mut resp: Response,
@@ -193,7 +193,7 @@ pub(crate) async fn stamp_dataplane_response(
 ) -> Response {
     use axum::body::HttpBody;
 
-    if resp.extensions().get::<NodeProxiedResponse>().is_some() {
+    if resp.extensions().get::<UnstampedResponse>().is_some() {
         return resp;
     }
     let rid = req_id.trim();
@@ -325,7 +325,7 @@ async fn handle_unified_http_inner(
                 )
                 .is_some_and(|(fam, _)| enabled.allows_family_or_api(fam, enabled.api));
             if !can_handle {
-                return mark_node_proxied(proxy_http_streaming(state, req, inflight).await);
+                return mark_unstamped(answer_unhandled(state, req, inflight).await);
             }
         }
     }
@@ -506,7 +506,7 @@ async fn handle_unified_http_inner(
             let enabled = to_enabled_target_platforms(state.dataplane_platforms);
             if !enabled.allows_family_or_api(fam, enabled.api) {
                 let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
-                return mark_node_proxied(proxy_http_streaming(state, rebuilt, inflight).await);
+                return mark_unstamped(answer_unhandled(state, rebuilt, inflight).await);
             }
         }
     }
@@ -775,7 +775,7 @@ async fn handle_unified_http_inner(
             let inflight_owned =
                 Arc::try_unwrap(inflight).unwrap_or_else(|_| state.handover.track_request());
             let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
-            mark_node_proxied(proxy_http_streaming(state, rebuilt, inflight_owned).await)
+            mark_unstamped(answer_unhandled(state, rebuilt, inflight_owned).await)
         }
         Ok(UnifiedExecutionOutcome::Immediate(rendered)) => rendered_to_axum_response(rendered),
         Ok(UnifiedExecutionOutcome::Stream(stream_resp)) => {

@@ -24,9 +24,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod agent_sessions;
 mod agent_sessions_billing;
 mod auth_quota;
+mod fallback;
 mod image_key;
 mod internal_meta;
-mod node_proxy;
 mod unified_http;
 mod ws_codec;
 mod ws_session;
@@ -39,6 +39,8 @@ pub(crate) use auth_quota::{
     extract_api_key_token_with_uri, extract_client_ip, extract_device_id,
     flatten_headers_lowercase, is_model_allowed_by_key, rollback_rpm_bounded,
 };
+pub(crate) use fallback::{answer_unhandled, is_agent_sessions_request};
+use fallback::{answer_unhandled_websocket, is_websocket_upgrade};
 pub(crate) use image_key::{
     KeyOperation, authorize_key_operation, contains_forbidden, image_forbidden,
 };
@@ -48,12 +50,10 @@ use internal_meta::{
     handle_internal_gateway_stats, handle_internal_spec_reload, handle_leader_health,
     handle_v1_meta, reject_overloaded, restore_in_progress_429_response,
 };
-pub(crate) use node_proxy::{is_agent_sessions_request, proxy_http_streaming};
-use node_proxy::{is_websocket_upgrade, proxy_websocket_upgrade};
 pub use unified_http::resolve_request_id;
 pub(crate) use unified_http::{
     IngressIdentity, body_read_error_response, handle_unified_http, localized_error_response,
-    mark_node_proxied, rendered_to_axum_response, stamp_dataplane_response,
+    mark_unstamped, rendered_to_axum_response, stamp_dataplane_response,
 };
 use ws_session::handle_responses_websocket;
 
@@ -461,7 +461,7 @@ async fn handle_gateway_request(
                 return cp.dispatch_ws(req).await;
             }
         }
-        return proxy_websocket_upgrade(&state, req, inflight).await;
+        return answer_unhandled_websocket(&state, req, inflight).await;
     }
 
     // 4b. Plain HTTP GET on `/v1/responses` | `/responses` (`src/server.mjs:3046`) or
@@ -600,7 +600,7 @@ async fn handle_gateway_request(
                             o.delegate_to_node(scheduler_proto::ModelFamily::Gemini)
                         })
                     {
-                        return proxy_http_streaming(&state, req, inflight).await;
+                        return answer_unhandled(&state, req, inflight).await;
                     }
                     let resp = crate::p2_routes::handle_models_route(
                         &state,
@@ -624,7 +624,7 @@ async fn handle_gateway_request(
         if state.dataplane_platforms.anthropic && state.dataplane.is_some() {
             return handle_agent_sessions_http(&state, req, inflight).await;
         }
-        return proxy_http_streaming(&state, req, inflight).await;
+        return answer_unhandled(&state, req, inflight).await;
     }
 
     // 5c. P2 Native Action Routes:
@@ -636,7 +636,7 @@ async fn handle_gateway_request(
                 return crate::p2_routes::handle_alpha_search(&state, dp, req, inflight).await;
             }
         }
-        return proxy_http_streaming(&state, req, inflight).await;
+        return answer_unhandled(&state, req, inflight).await;
     }
     if method == Method::POST {
         if let Some(kind) = match path.as_str() {
@@ -649,7 +649,7 @@ async fn handle_gateway_request(
                     return crate::p2_routes::handle_images(&state, dp, kind, req, inflight).await;
                 }
             }
-            return proxy_http_streaming(&state, req, inflight).await;
+            return answer_unhandled(&state, req, inflight).await;
         }
     }
 
@@ -737,7 +737,7 @@ async fn handle_gateway_request(
 
     // 7. Catch-all `GET /**` 404 when `other` is owned by Rust (after static disk lookup and
     //    every API/panel/inference route had its turn), otherwise the JSON 404 of
-    //    `proxy_http_streaming`.
+    //    `answer_unhandled`.
     if state
         .route_ownership
         .should_serve_catchall_in_rust(method.as_str(), &path)
@@ -749,7 +749,7 @@ async fn handle_gateway_request(
         );
     }
 
-    proxy_http_streaming(&state, req, inflight).await
+    answer_unhandled(&state, req, inflight).await
 }
 
 fn classify_inbound_http_route(method: &Method, uri: &Uri) -> Option<InboundEndpointKind> {
