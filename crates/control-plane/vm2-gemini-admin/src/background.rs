@@ -366,7 +366,7 @@ impl Background {
                         } else if !ok_refresh {
                             token_refresh_errors += 1;
                             if res["error_code"] == "gemini_account_ineligible" {
-                                self.run_model_test(id, None, None).await;
+                                self.test_after_refresh(id, env, &res, false).await;
                             }
                         }
                     }
@@ -395,9 +395,9 @@ impl Background {
             match self.host().call("refresh", Value::Object(payload)).await {
                 Ok(mut refreshed) => {
                     checked += 1;
-                    if refreshed["error_code"] == "gemini_account_ineligible" {
-                        self.run_model_test(id, None, None).await;
-                    } else if refreshed["token_refreshed"] == true {
+                    if refreshed["error_code"] == "gemini_account_ineligible"
+                        || refreshed["token_refreshed"] == true
+                    {
                         self.test_after_refresh(id, env, &refreshed, false).await;
                     } else if refreshed["error_code"] == "invalid_grant"
                         || refreshed["account"]["error_code"] == "invalid_grant"
@@ -461,7 +461,15 @@ impl Background {
         if !changed && !recovered {
             let runtime = self.scheduler().environment_restriction(id);
             let health = &runtime["liveNode"]["health_verdict"]["gemini"];
-            if !health["next_probe_at_ms"].is_null() || health["status"] == "reauth_required" {
+            // A successful usage probe can renew an authorized host despite a
+            // stale reauth verdict. Only the ensuing model test can admit it.
+            if health["status"] == "reauth_required" {
+                if after["auth_state"] != "authorized"
+                    || after["error_code"] == "gemini_account_ineligible"
+                {
+                    return;
+                }
+            } else if !health["next_probe_at_ms"].is_null() {
                 return;
             }
         }
@@ -569,6 +577,21 @@ impl Background {
             let requested = if missing || (initial_limit && !due) || proxy_retry {
                 let after = health["last_test"]["model"].as_str().filter(|_| missing);
                 let Some(model) = self.panel.next_probe_model(env, after, groups, now) else {
+                    // All visible groups may still be waiting. Check the binding
+                    // locally without using a quota-limited model as a probe.
+                    if proxy_retry
+                        && self.panel.test_runs.is_leader()
+                        && self.panel.model_test_proxy(id, env).is_ok()
+                    {
+                        self.scheduler().model_result(
+                            id,
+                            "",
+                            &serde_json::json!({
+                                "error_code":"gemini_proxy_restored",
+                                "credential_generation":env["credential_generation"],
+                            }),
+                        );
+                    }
                     continue;
                 };
                 Some(model)

@@ -261,7 +261,7 @@ pub fn apply(mut state: HealthState, observation: Observation, now_ms: u64) -> T
             && observation
                 .signals
                 .iter()
-                .all(|s| matches!(s.code, Reauth | ProxyEgress)))
+                .all(|s| matches!(s.code, Reauth | ProxyEgress | PathRestored)))
     {
         return Transition { state, events };
     }
@@ -275,6 +275,21 @@ pub fn apply(mut state: HealthState, observation: Observation, now_ms: u64) -> T
         return Transition { state, events };
     }
     for signal in observation.signals {
+        // A local binding check can only clear the missing binding it retried.
+        if state.channel == Channel::GeminiHost
+            && source == Source::Refresh
+            && signal.code == PathRestored
+            && !state
+                .entries
+                .get(&(Axis::Path, Scope::Account))
+                .is_some_and(|entry| {
+                    entry.current.source == Source::Refresh
+                        && entry.current.code == ProxyEgress
+                        && entry.until_ms <= observed_at_ms
+                })
+        {
+            continue;
+        }
         if state.channel == Channel::GeminiHost
             && source == Source::Refresh
             && signal.code == ProxyEgress
