@@ -1721,8 +1721,20 @@ impl FailoverRunner {
                     || (codex_response_owner.is_none() && !single_slot)
                     || raw_previous.is_none()
                     || changed);
+            // Redaction placeholders are scoped to one attempt. Only expanded history
+            // can share the current turn's restoration map, even on the same account.
+            let missing_redaction_history = redaction_enabled
+                && raw_previous.is_some()
+                && matches!(
+                    target_channel,
+                    TargetChannel::CodexOAuth
+                        | TargetChannel::ApiDirect(
+                            WireProtocol::OpenAiResponses | WireProtocol::OpenAiChat
+                        )
+                );
             // Warmup IDs exist only in this process. History can expire during admission.
             if unsafe_raw
+                || missing_redaction_history
                 || raw_previous.is_some_and(|id| {
                     id.trim()
                         .starts_with(PreviousResponseStore::WS_WARMUP_PREFIX)

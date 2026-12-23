@@ -11,7 +11,7 @@ use super::js::{num, number, string, trim, truthy};
 use super::summary::normalize_owner;
 use super::view::{ListInputs, enrich_vm};
 use crate::acl::PanelRole;
-use crate::auth::AuthContext;
+use crate::auth::{AuthContext, AuthKind};
 use crate::handlers::RequestMeta;
 use crate::response::{JsonBody, json};
 use crate::state::PanelState;
@@ -482,6 +482,11 @@ pub async fn list_vms(
     let (built, status) = match loaded {
         Ok(v) => v,
         Err(_) => return crate::response::internal_error(),
+    };
+    let status = if built.refresh_failed && matches!(auth.kind, AuthKind::Integration) {
+        "stale-error"
+    } else {
+        status
     };
     if filter_owner.is_none() && filter_supplier.is_none() {
         return send_cached(&meta, built.body.clone(), &built.etag, status);

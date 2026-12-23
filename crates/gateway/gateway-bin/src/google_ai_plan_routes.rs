@@ -770,7 +770,31 @@ async fn handle_native_interactions_inner(
             return localized_error_response(WireProtocol::Gemini, 400, "invalid_request", msg);
         }
     };
-    let rewritten_body = Bytes::from(rewritten_bytes);
+    let (mut redaction, rewritten_body) =
+        match crate::native_redaction::NativeRedaction::prepare_bytes(
+            &routing_snap.raw,
+            rewritten_bytes,
+        ) {
+            Ok(prepared) => prepared,
+            Err(()) => {
+                if let Some(reservation) = rpm_reservation {
+                    rollback_rpm_bounded(
+                        dp,
+                        &state.handover,
+                        api_key.id.as_str(),
+                        reservation,
+                        req_deadline,
+                    )
+                    .await;
+                }
+                return localized_error_response(
+                    WireProtocol::Gemini,
+                    503,
+                    "redaction_failed_closed",
+                    "Google Interactions redaction failed",
+                );
+            }
+        };
 
     if !api_key.allows_model(spec.id) {
         if let Some(reservation) = rpm_reservation {
@@ -1206,6 +1230,9 @@ async fn handle_native_interactions_inner(
                                 match ev.get("event_type").and_then(Value::as_str) {
                                     Some("interaction.completed") => {
                                         if let Some(inter) = ev.get_mut("interaction") {
+                                            // Prompt masking must also see injected text that
+                                            // matched a vendor redaction rule on the way out.
+                                            redaction.restore(inter);
                                             prompt_mask.interaction(inter);
                                             *usage_tuple = extract_interactions_usage(inter);
                                             *final_interaction = Some(inter.clone());
@@ -1464,7 +1491,7 @@ async fn handle_native_interactions_inner(
                             upstream_chunk_err = true;
                             break;
                         };
-                        for frame in batch {
+                        for frame in batch.into_iter().flat_map(|frame| redaction.frames(frame)) {
                             let Ok(bytes) = prompt_mask.frame(frame, |ev| {
                                 match ev.get("event_type").and_then(Value::as_str) {
                                     Some("interaction.completed") => {

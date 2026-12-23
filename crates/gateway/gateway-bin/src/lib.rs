@@ -15,6 +15,7 @@ pub mod foreign_load;
 pub mod google_ai_plan_routes;
 pub mod handover;
 pub mod image_transport;
+mod native_redaction;
 pub mod node_supervisor;
 pub mod p2_routes;
 pub mod proxy;
