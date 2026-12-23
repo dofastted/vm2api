@@ -1597,7 +1597,6 @@ fn prompt_mask_override(
 
 pub(super) fn resolve_effective_gemini_prompt_mask_enabled(
     slot: &SlotContext,
-    is_official_agy: bool,
     policy: &ResolvedPromptPolicy,
     vm: Option<&gateway_store::VmRuntimeRecord>,
     routing: &Value,
@@ -1605,8 +1604,7 @@ pub(super) fn resolve_effective_gemini_prompt_mask_enabled(
     if !matches!(
         slot.channel,
         TargetChannel::GeminiCrag | TargetChannel::GoogleAiPlan
-    ) || (is_official_agy && slot.official_passthrough)
-    {
+    ) {
         return false;
     }
     if let Some(enabled) = prompt_mask_override(policy, vm) {

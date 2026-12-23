@@ -341,9 +341,9 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
         // Bypassed for verified official `agycli` passthrough traffic (`official_passthrough=true`)
         // so user text & tool descriptions are not mangled by third-party WAF rules while Step A/C/E/F
         // still enforce official tag/envelope stripping and wire hygiene.
-        if official_agy_passthrough {
-            draft.gateway_injected_system_indices.clear();
-        } else {
+        // Passthrough skips brand scrubbing, but Step B1 can still insert global or pool
+        // directives. Keep their provenance for the final payload audit.
+        if !official_agy_passthrough {
             waf_v2::apply_waf_v2_internal(
                 draft,
                 ctx,

@@ -646,12 +646,9 @@ fn gemini_provider_exempt_respects_convert_and_verified_origin() {
         );
         assert_eq!(slot.persona_preset.as_deref(), Some("zero"));
         assert_eq!(slot.official_passthrough, pass);
-        assert_eq!(
-            request_prep::resolve_effective_gemini_prompt_mask_enabled(
-                &slot, official, &policy, None, &routing
-            ),
-            !pass
-        );
+        assert!(request_prep::resolve_effective_gemini_prompt_mask_enabled(
+            &slot, &policy, None, &routing
+        ));
         let mut req = (*prompt_draft("").shared_base()).as_ref().clone();
         if official {
             req.facts.client_origin = ClientOrigin::AgyCli { version: None };
@@ -661,6 +658,7 @@ fn gemini_provider_exempt_respects_convert_and_verified_origin() {
             .sanitize(&mut draft, &slot)
             .unwrap();
         assert_eq!(draft.directives()[0].text.contains("Cursor"), pass);
+        assert_eq!(draft.gateway_injected_system_indices, [0]);
     }
 }
 
@@ -2674,18 +2672,14 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
     #[derive(Clone)]
     struct GeminiTwoSlotFleet {
         vms: Vec<gateway_store::VmRuntimeRecord>,
-        prompt_echo: bool,
+        compatibility: Value,
     }
     impl FleetSnapshotStore for GeminiTwoSlotFleet {
         fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
             Arc::new(gateway_store::RoutingSnapshot {
                 raw: json!({
                     "claude_code_only": false,
-                    "compatibility": if self.prompt_echo { json!({
-                        "craggemini_persona_preset": "official_full",
-                        "craggemini_system_prompt": "gateway injected rule",
-                        "craggemini_usage_passthrough_presets": {"official_full":true}
-                    }) } else { json!({}) },
+                    "compatibility": self.compatibility,
                     "gemini": { "waf_sanitizer": { "enabled": true } }
                 }),
                 ..Default::default()
@@ -2763,7 +2757,12 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
     #[derive(Clone, Copy)]
     enum SlotAMode {
         Ok,
-        PromptEcho,
+        PromptEcho {
+            preset: &'static str,
+            enabled: bool,
+            inject: bool,
+            cached: u64,
+        },
         GatewayTimeout504,
         FirstByteTimeout504,
         Empty200Eof,
@@ -2915,17 +2914,17 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                                         )))
                                         .unwrap());
                                 }
-                                SlotAMode::PromptEcho => {
+                                SlotAMode::PromptEcho { cached, .. } => {
                                     let echo = concat!(
                                         "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"think gateway inj\",\"thoughtSignature\":\"first-part-signature\"}]}}]}\n\n",
                                         "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"ected rule\"},{\"text\":\"caller system gateway inj\",\"thoughtSignature\":\"second-part-signature\"}]}}]}\n\n",
-                                        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ected rule done\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":50,\"candidatesTokenCount\":8}}\n\n"
+                                        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ected rule done\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":50,\"cachedContentTokenCount\":CACHE,\"candidatesTokenCount\":8,\"totalTokenCount\":58}}\n\n"
                                     );
                                     return Ok(http::Response::builder()
                                         .status(200)
                                         .header("content-type", "text/event-stream")
-                                        .body(http_body_util::Full::new(Bytes::from_static(
-                                            echo.as_bytes(),
+                                        .body(http_body_util::Full::new(Bytes::from(
+                                            echo.replace("CACHE", &cached.to_string()),
                                         )))
                                         .unwrap());
                                 }
@@ -3038,6 +3037,7 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         resources: vec![crate::gemini_turn::digest(&format!("proxy:{proxy}"))],
     };
     let clock = Arc::new(ManualClock::new(100_000));
+    let billing = Arc::new(super::billing_crag_and_audit::CaptureBillingAuthStore::new());
     let build_runner = |bindings: BTreeMap<NodeKey, scheduler_proto::GeminiTurnBinding>,
                         include_b: bool| {
         let engine = Arc::new(SchedulerEngine::with_clock(
@@ -3099,7 +3099,19 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         }
         let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(GeminiTwoSlotFleet {
             vms,
-            prompt_echo: matches!(*slot_a_mode.lock().unwrap(), SlotAMode::PromptEcho),
+            compatibility: match *slot_a_mode.lock().unwrap() {
+                SlotAMode::PromptEcho {
+                    preset,
+                    enabled,
+                    inject,
+                    ..
+                } => json!({
+                    "craggemini_persona_preset": preset,
+                    "craggemini_system_prompt": if inject { "gateway injected rule" } else { "" },
+                    "craggemini_usage_passthrough_presets": {(preset): enabled}
+                }),
+                _ => json!({}),
+            },
         });
         let api_direct = Arc::new(crate::api_direct::ApiDirectClient::new(
             Duration::from_secs(5),
@@ -3113,7 +3125,7 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let runner = FailoverRunner::new(
             Arc::clone(&engine),
-            Arc::new(QaTestAuthStore),
+            billing.clone(),
             Arc::clone(&fleet),
             Arc::new(CaptureSink {
                 usage: Arc::clone(&usage),
@@ -3171,35 +3183,98 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         }
     };
 
-    for stream in [false, true] {
-        *slot_a_mode.lock().unwrap() = SlotAMode::PromptEcho;
-        let mut bindings = BTreeMap::new();
-        bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
-        let (runner, _, _, usage, _) = build_runner(bindings, false);
-        let mut req = make_gem_req("mask-echo", "mask-session", stream);
-        req.raw_body = Bytes::from_static(br#"{"systemInstruction":{"parts":[{"text":"caller system"}]},"contents":[{"role":"user","parts":[{"text":"hello"}]}]}"#);
-        let body = match runner.execute_unified(req).await.unwrap() {
-            UnifiedExecutionOutcome::Immediate(resp) if !stream => resp.body.to_vec(),
-            UnifiedExecutionOutcome::Stream(mut resp) if stream => {
-                let mut buf = Vec::new();
-                while let Some(chunk) = resp.body_rx.recv().await {
-                    buf.extend_from_slice(&chunk);
-                }
-                buf
+    for (preset, agy, enabled, inject, cached) in [
+        ("official_full", false, true, true, 0),
+        ("zero", false, true, true, 20),
+        ("official_full", true, true, true, 20),
+        ("zero", true, true, true, 0),
+        ("zero", true, false, true, 0),
+        ("official_full", true, true, false, 0),
+    ] {
+        for stream in [false, true] {
+            *slot_a_mode.lock().unwrap() = SlotAMode::PromptEcho {
+                preset,
+                enabled,
+                inject,
+                cached,
+            };
+            let mut bindings = BTreeMap::new();
+            bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+            let (runner, _, _, usage, _) = build_runner(bindings, false);
+            let mut req = make_gem_req("mask-echo", "mask-session", stream);
+            req.api_key.rate_multiplier = 1.0;
+            if agy {
+                req.headers.insert(
+                    http::header::USER_AGENT,
+                    HeaderValue::from_static("antigravity/cli/1.6.0"),
+                );
             }
-            _ => panic!("unexpected Google response for stream={stream}"),
-        };
-        let text = String::from_utf8(body).unwrap();
-        assert!(
-            text.contains("caller system") && text.contains("done"),
-            "{text}"
-        );
-        assert!(
-            !text.contains("gateway inj") && !text.contains("ected rule"),
-            "{text}"
-        );
-        assert!(text.contains("\"promptTokenCount\":45"), "{text}");
-        assert_eq!(usage.lock().unwrap().last().unwrap().input_tokens, 45);
+            req.raw_body = Bytes::from_static(br#"{"systemInstruction":{"parts":[{"text":"caller system"}]},"contents":[{"role":"user","parts":[{"text":"hello"}]}]}"#);
+            let body = match runner.execute_unified(req).await.unwrap() {
+                UnifiedExecutionOutcome::Immediate(resp) if !stream => resp.body.to_vec(),
+                UnifiedExecutionOutcome::Stream(mut resp) if stream => {
+                    let mut buf = Vec::new();
+                    while let Some(chunk) = resp.body_rx.recv().await {
+                        buf.extend_from_slice(&chunk);
+                    }
+                    buf
+                }
+                _ => panic!("unexpected Google response for stream={stream}"),
+            };
+            let text = String::from_utf8(body).unwrap();
+            let sent: Value =
+                serde_json::from_slice(bodies.lock().unwrap().last().unwrap()).unwrap();
+            let wire = sent["body"].to_string();
+            assert_eq!(wire.contains("gateway injected rule"), inject, "{wire}");
+            assert_eq!(wire.contains("caller system"), !agy, "{wire}");
+            let masked = enabled && inject;
+            let prompt = if masked { 45 } else { 50 };
+            let read = if masked {
+                cached.saturating_sub(5)
+            } else {
+                cached
+            };
+            let input = prompt - read;
+            assert!(
+                text.contains("think ") && text.contains("caller system") && text.contains("done"),
+                "{text}"
+            );
+            assert_eq!(
+                text.contains("gateway inj"),
+                !masked,
+                "{preset} agy={agy} stream={stream} {text}"
+            );
+            assert_eq!(text.contains("ected rule"), !masked, "{text}");
+            assert!(
+                text.contains(&format!("\"promptTokenCount\":{prompt}")),
+                "{text}"
+            );
+            assert!(
+                text.contains(&format!("\"totalTokenCount\":{}", prompt + 8)),
+                "{text}"
+            );
+            if read > 0 {
+                assert!(
+                    text.contains(&format!("\"cachedContentTokenCount\":{read}")),
+                    "{text}"
+                );
+            }
+            let row = usage.lock().unwrap().last().unwrap().clone();
+            assert_eq!(row.input_tokens, input as i64);
+            assert_eq!(row.cache_read_tokens, read as i64);
+            let cost = crate::pricing::round8(
+                (input as f64 * 1.25 + read as f64 * 0.125 + 8.0 * 10.0) / 1e6,
+            );
+            assert_eq!(
+                row.actual_cost,
+                Some(cost),
+                "{preset} agy={agy} stream={stream}"
+            );
+            let deltas = billing.take_deltas();
+            assert_eq!(deltas.len(), 1);
+            assert_eq!((deltas[0].tokens_in, deltas[0].cache_read), (input, read));
+            assert!((deltas[0].cost_usd - cost).abs() < 1e-12);
+        }
     }
 
     // 1) A different session can concurrently use an account with an active turn.
