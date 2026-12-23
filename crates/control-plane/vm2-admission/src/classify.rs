@@ -406,9 +406,9 @@ pub fn official_side_query(headers: &NodeHeaders, body: &Value) -> &'static str 
     if texts.len() != 3 {
         return "";
     }
-    if first.starts_with("<session>")
-        && persona(texts[1])
+    if persona(texts[1])
         && trimmed_starts_with(texts[2], &["You are naming a coding session"])
+        && (first.starts_with("<session>") || SDK_TITLE_WITH_TOOL_SUMMARY.is_match(first))
     {
         return "session_title";
     }
@@ -621,6 +621,68 @@ mod stage3_admission_tests {
 
     fn mk_headers(pairs: &[(&str, &str)]) -> NodeHeaders {
         NodeHeaders::from_raw_pairs(pairs.iter().map(|&(k, v)| (k, v.as_bytes())))
+    }
+
+    #[test]
+    fn sdk_session_title_admits_only_one_optional_tool_summary_line() {
+        use crate::gate::{MessagesAdmission, MessagesGateInput, is_anthropic_model};
+
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../test/fixtures/official-cc-compatibility.json"
+        ))
+        .unwrap();
+        let title = &fixture["sdkSessionTitle"];
+        let headers = title["headers"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k, v.as_str().unwrap()))
+            .collect::<NodeHeaders>();
+        let routing =
+            AdmissionRouting::from_routing(&json!({"compatibility":{"claude_code_only":true}}));
+        let evaluate = |body: &Value| {
+            let input = MessagesGateInput {
+                headers: &headers,
+                body,
+                routing: &routing,
+                pool_policy: None,
+                panel_diagnostics: false,
+                anthropic_model: is_anthropic_model(body.get("model")),
+            };
+            MessagesAdmission::evaluate(&input, || RelayVerdict::Absent)
+        };
+        let mut body = title["body"].clone();
+        let text = title["body"]["messages"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        let (line, session) = text.split_once('\n').unwrap();
+        let summary = "unreadable-tools-used-before-summary";
+        let at_limit = text.replace(summary, &"x".repeat(4000));
+        for valid in [text, session, &at_limit] {
+            body["messages"][0]["content"][0]["text"] = json!(valid);
+            let result = evaluate(&body);
+            assert_eq!(result.claude_code_only_rejection(None, || false), None);
+            assert_eq!(
+                result.admission.unwrap().client,
+                Some(ClientClass::ClaudeCode)
+            );
+        }
+        for invalid in [
+            format!("{line}\n{text}"),
+            format!("<tools-used-before-summary>Read\n{session}"),
+            format!("{line}\nOther instructions\n{session}"),
+            text.replace(summary, "Read<tool>"),
+            text.replace(summary, "Read\nEdit"),
+            text.replace(summary, &"x".repeat(4001)),
+            "Ordinary user message".to_owned(),
+        ] {
+            body["messages"][0]["content"][0]["text"] = json!(invalid);
+            let rejection = evaluate(&body)
+                .claude_code_only_rejection(None, || false)
+                .unwrap_or_else(|| panic!("unexpected title admission: {invalid:?}"));
+            assert_eq!(rejection.error.status, 403);
+            assert_eq!(rejection.error_code(), "claude_code_only");
+        }
     }
 
     #[test]
