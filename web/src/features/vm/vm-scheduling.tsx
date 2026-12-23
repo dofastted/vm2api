@@ -748,7 +748,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
               {codex ? (
                 <KnobRow
                   label='活跃对话窗口上限'
-                  desc='每个 OpenAI 账号同时保留的活跃对话窗口；0 表示不限。'
+                  desc='每个 OpenAI 账号同时保留的活跃对话窗口；0 表示不限。窗口满了只拦新会话，老会话回来可以超出，个数和执行位相同。'
                   inheritedText={
                     inherited ? String(inherited.max_sessions || '不限') : '—'
                   }

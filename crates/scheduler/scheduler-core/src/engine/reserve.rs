@@ -128,12 +128,12 @@ impl SelectionProbeBudget {
     }
 }
 
-/// Session limits for one request. The Codex conversation window keeps its own
-/// limit, so a returning session cannot exceed it.
+/// Session limits for one request. A returning session may exceed each of them,
+/// including the Codex conversation window, by the same `overflow`. 0 stays unlimited.
 fn seat_limits(node: &BackendNodeConfig, overflow: u32) -> (u32, Option<u32>) {
     let cap = &node.capacity;
-    let max_sessions = if cap.max_sessions == 0 || node.node_type == NodeType::CodexVm {
-        cap.max_sessions
+    let max_sessions = if cap.max_sessions == 0 {
+        0
     } else {
         cap.max_sessions.saturating_add(overflow)
     };

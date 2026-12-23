@@ -1,7 +1,27 @@
 use super::*;
 use scheduler_proto::AcquireResponse;
 
-const VENDORS: [NodeType; 3] = [NodeType::ClaudeVm, NodeType::CodexVm, NodeType::GeminiEnv];
+/// Every vendor. OpenAI also with a conversation window as large as the limit, and with
+/// one that fills while this many more requests could still run.
+const CASES: [(NodeType, Option<u32>); 5] = [
+    (NodeType::ClaudeVm, None),
+    (NodeType::CodexVm, None),
+    (NodeType::CodexVm, Some(0)),
+    (NodeType::CodexVm, Some(5)),
+    (NodeType::GeminiEnv, None),
+];
+
+fn windowed(kind: NodeType, spare: Option<u32>, limit: u32, overflow: u32) -> BootstrapRequest {
+    let mut cfg = accounts(kind, limit, overflow);
+    if let Some(spare) = spare {
+        for node in &mut cfg.config_snapshot.nodes {
+            node.capacity.max_sessions = limit;
+            node.capacity.max_concurrency = limit + spare;
+            node.capacity.max_primary_sessions = None;
+        }
+    }
+    cfg
+}
 
 /// Two accounts with one seat each and `overflow` extra for returning sessions.
 /// B is only a fallback: a lower tier.
@@ -52,7 +72,7 @@ fn running(engine: &SchedulerEngine) -> [u32; 2] {
     let live = engine.live_snapshot();
     ["A", "B"].map(|id| {
         let node = live.nodes.iter().find(|n| n.node_id == id).unwrap();
-        assert_eq!(node.active_sessions, node.in_flight);
+        assert_eq!(node.online_sessions, Some(node.in_flight));
         node.in_flight
     })
 }
@@ -75,9 +95,9 @@ async fn start(engine: &SchedulerEngine, req: AcquireRequest) -> AcquireResponse
 
 #[tokio::test]
 async fn a_returning_session_may_exceed_the_limit_and_new_ones_never_do() {
-    for kind in VENDORS {
+    for (kind, window) in CASES {
         let engine = SchedulerEngine::new(EngineOptions::default());
-        engine.bootstrap(accounts(kind, 1, 1));
+        engine.bootstrap(windowed(kind, window, 1, 1));
         for sid in ["A", "D"] {
             let lease = start(&engine, ask(kind, sid, sid)).await;
             assert_eq!(lease.selected_node.node_id, "A");
@@ -89,9 +109,9 @@ async fn a_returning_session_may_exceed_the_limit_and_new_ones_never_do() {
         assert_eq!(b.selected_node.node_id, "A");
         let a = start(&engine, ask(kind, "A", "a2")).await;
         assert_eq!((a.selected_node.node_id.as_str(), a.stood_in), ("A", false));
-        assert_eq!(running(&engine), [2, 0], "{kind:?}");
+        assert_eq!(running(&engine), [2, 0], "{kind:?} {window:?}");
         let c = start(&engine, ask(kind, "C", "c")).await;
-        assert_eq!(c.selected_node.node_id, "B", "{kind:?}");
+        assert_eq!(c.selected_node.node_id, "B", "{kind:?} {window:?}");
         // The extra seat is taken, and B is full too.
         assert!(engine.acquire(ask(kind, "D", "d2")).await.is_err());
         finish(&engine, &c, ReleaseOutcome::Aborted);
@@ -108,9 +128,9 @@ async fn a_returning_session_may_exceed_the_limit_and_new_ones_never_do() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn many_returning_sessions_stay_within_the_extra_seats() {
-    for kind in VENDORS {
+    for (kind, window) in CASES {
         let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-        let mut cfg = accounts(kind, 2, 1);
+        let mut cfg = windowed(kind, window, 2, 1);
         cfg.config_snapshot.nodes.remove(1);
         cfg.config_snapshot.pools[0].members.remove(1);
         engine.bootstrap(cfg);
@@ -156,9 +176,9 @@ async fn many_returning_sessions_stay_within_the_extra_seats() {
 
 #[tokio::test]
 async fn restart_keeps_the_home_without_occupying_it() {
-    for kind in VENDORS {
+    for (kind, window) in CASES {
         let before = SchedulerEngine::new(EngineOptions::default());
-        let mut cfg = accounts(kind, 1, 1);
+        let mut cfg = windowed(kind, window, 1, 1);
         before.bootstrap(cfg.clone());
         turn(&before, ask(kind, "old", "seed"), ReleaseOutcome::Ok).await;
         cfg.active_sticky_bindings = before
@@ -171,7 +191,7 @@ async fn restart_keeps_the_home_without_occupying_it() {
         let new = start(&engine, ask(kind, "new", "new")).await;
         assert_eq!(new.selected_node.node_id, "A");
         let old = start(&engine, ask(kind, "old", "back")).await;
-        assert_eq!(old.selected_node.node_id, "A", "{kind:?}");
+        assert_eq!(old.selected_node.node_id, "A", "{kind:?} {window:?}");
         assert_eq!(running(&engine), [2, 0]);
 
         // A home that cannot serve still loses the session.
@@ -179,15 +199,15 @@ async fn restart_keeps_the_home_without_occupying_it() {
         cfg.config_snapshot.nodes[0].enabled = false;
         engine.bootstrap(cfg);
         let moved = start(&engine, ask(kind, "old", "moved")).await;
-        assert_eq!(moved.selected_node.node_id, "B", "{kind:?}");
+        assert_eq!(moved.selected_node.node_id, "B", "{kind:?} {window:?}");
     }
 }
 
 #[tokio::test]
 async fn a_queued_returning_session_takes_a_freed_extra_seat_before_new_ones() {
-    for kind in VENDORS {
+    for (kind, window) in CASES {
         let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-        let mut cfg = accounts(kind, 1, 1);
+        let mut cfg = windowed(kind, window, 1, 1);
         cfg.config_snapshot.nodes.remove(1);
         let pool = &mut cfg.config_snapshot.pools[0];
         pool.members.remove(1);
@@ -209,7 +229,10 @@ async fn a_queued_returning_session_takes_a_freed_extra_seat_before_new_ones() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let y = wait("y");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert!(!fresh.is_finished() && !y.is_finished(), "{kind:?}");
+        assert!(
+            !fresh.is_finished() && !y.is_finished(),
+            "{kind:?} {window:?}"
+        );
         finish(&engine, &x, ReleaseOutcome::Ok);
         let y = tokio::time::timeout(std::time::Duration::from_secs(2), y)
             .await
@@ -307,4 +330,53 @@ async fn a_kernel_without_room_reports_the_usable_extra_seats_and_why() {
             (3, usable, limit)
         );
     }
+}
+
+/// The window fills before the execution limit. Both take the same extra number, once.
+#[tokio::test]
+async fn a_full_conversation_window_lets_returning_sessions_in_and_new_ones_out() {
+    let engine = SchedulerEngine::new(EngineOptions::default());
+    let mut cfg = accounts(NodeType::CodexVm, 15, 1);
+    for node in &mut cfg.config_snapshot.nodes {
+        node.capacity.max_sessions = 8;
+    }
+    engine.bootstrap(cfg);
+    let ask = |session: &str, request: &str| ask(NodeType::CodexVm, session, request);
+    for sid in ["P", "Q"] {
+        turn(&engine, ask(sid, sid), ReleaseOutcome::Ok).await;
+    }
+    let mut busy = Vec::new();
+    for i in 0..8 {
+        busy.push(start(&engine, ask(&format!("n{i}"), &format!("n{i}"))).await);
+    }
+    assert_eq!(running(&engine), [8, 0]);
+    let p = start(&engine, ask("P", "p2")).await;
+    assert_eq!(running(&engine), [9, 0]);
+    let snap = engine.live_snapshot();
+    let node = snap.nodes.iter().find(|n| n.node_id == "A").unwrap();
+    assert_eq!((node.active_sessions, node.max_sessions), (9, 8));
+    assert_eq!(
+        (node.sticky_overflow_usable, node.sticky_overflow_limit),
+        (1, None)
+    );
+    // The one extra place is taken: the next returning session and a new one go elsewhere.
+    for sid in ["Q", "new"] {
+        let lease = start(&engine, ask(sid, &format!("{sid}-9"))).await;
+        assert_eq!(lease.selected_node.node_id, "B", "{sid}");
+        finish(&engine, &lease, ReleaseOutcome::Aborted);
+    }
+    // A child agent of a new conversation has no extra place either.
+    let mut child = ask("child", "child");
+    child.parent_session_id = Some("root".into());
+    let lease = start(&engine, child).await;
+    assert_eq!(lease.selected_node.node_id, "B");
+    finish(&engine, &lease, ReleaseOutcome::Aborted);
+    // At the limit the window is still full for a new session. Below it, it is not.
+    finish(&engine, &p, ReleaseOutcome::Ok);
+    let lease = start(&engine, ask("late", "late")).await;
+    assert_eq!(lease.selected_node.node_id, "B");
+    finish(&engine, &busy.pop().unwrap(), ReleaseOutcome::Aborted);
+    let lease = start(&engine, ask("later", "later")).await;
+    assert_eq!(lease.selected_node.node_id, "A");
+    assert_eq!(running(&engine), [8, 1]);
 }
