@@ -16,11 +16,11 @@ CREATE INDEX request_hold_pending ON request_quota_holds(recover_after) WHERE re
 
 -- A previously admitted operation can still be billed after a limit change.
 -- Key updates and new reservations serialize on the same api_keys row.
+-- Legacy gateways record incurred usage without reservations, so rejecting it would roll back the entire billing batch.
 CREATE FUNCTION guard_request_budget() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF NEW.quota_requests > 0 AND
-       (NEW.quota_requests IS DISTINCT FROM OLD.quota_requests OR
-        NEW.quota_requests_used > COALESCE(OLD.quota_requests_used,0)) AND
+       NEW.quota_requests IS DISTINCT FROM OLD.quota_requests AND
        COALESCE(to_jsonb(NEW)->>'key_mode','standard')='standard' AND
        (SELECT count(*) FROM request_quota_holds WHERE api_key_id=NEW.id)
           > NEW.quota_requests - COALESCE(NEW.quota_requests_used,0) THEN
@@ -28,7 +28,7 @@ BEGIN
     END IF;
     RETURN NEW;
 END $$;
-CREATE TRIGGER guard_request_budget BEFORE UPDATE OF quota_requests,quota_requests_used ON api_keys
+CREATE TRIGGER guard_request_budget BEFORE UPDATE OF quota_requests ON api_keys
     FOR EACH ROW EXECUTE FUNCTION guard_request_budget();
 
 -- Only explicit release instructions go here. No sweep of live Redis owners.

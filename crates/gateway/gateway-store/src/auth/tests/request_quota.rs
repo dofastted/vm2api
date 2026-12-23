@@ -100,7 +100,7 @@ async fn expired_prepare_is_fenced_but_dispatch_and_legacy_are_not_refunded() {
 }
 
 #[tokio::test]
-async fn changed_limit_counts_cached_unlimited_and_prevents_legacy_overspend() {
+async fn changed_limit_counts_cached_unlimited_and_allows_legacy_billing() {
     let Some(pg) = fixture().await else { return };
     let a = store(&pg);
     let db = pg.pool.get().await.unwrap();
@@ -138,14 +138,12 @@ async fn changed_limit_counts_cached_unlimited_and_prevents_legacy_overspend() {
             .unwrap()
             .is_none()
     );
-    assert!(
-        db.execute(
-            "UPDATE api_keys SET quota_requests_used=1 WHERE id='k'",
-            &[]
-        )
-        .await
-        .is_err()
-    );
+    db.execute(
+        "UPDATE api_keys SET quota_requests_used=1 WHERE id='k'",
+        &[],
+    )
+    .await
+    .unwrap();
     drop((first, second));
     tokio::time::timeout(Duration::from_secs(3), async {
         while db
