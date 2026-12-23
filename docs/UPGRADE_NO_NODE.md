@@ -84,11 +84,10 @@ chmod +x deploy/bluegreen/bg-deploy.sh
 
 这一节适用于升级到 v2.0.255 之后的版本。
 
-**用自签名 Gemini 载荷的机器，先看这段。** 自签名载荷指清单用 `files[]` 列文件的载荷，它只接受 agy 1.5.9。目前 `install.sh` 准备 Gemini 宿主时会把 agy 换成 1.6.0，宿主随后报 `gemini_payload_invalid`。修复发布前：
+**用自签名 Gemini 载荷的机器，先看这段。** 自签名载荷指清单用 `files[]` 列文件的载荷，它只接受自带的 agy 1.5.9。较早的 `install.sh` 准备 Gemini 宿主时会把 agy 换成 1.6.0，宿主随后报 `gemini_payload_invalid`。v2.0.256 起已修复：这一版的脚本不再换掉自签名载荷的 agy。
 
-- 不要补跑 `prepare-gemini`。
-- 用新脚本执行 `upgrade` 也会走到同一步。升级会继续完成，只提示 Gemini 宿主未就绪；升完按下面的步骤换回 agy。
-- 已经碰到的，把载荷目录里自带的 agy 复制回去，再重启宿主。`/opt/vm2api` 换成实际的部署目录，`/path/to/payload` 换成安装时用的载荷目录：
+- 仍在用更早脚本的，不要补跑 `prepare-gemini`。它按当前安装的版本下载宿主脚本，所以装的还是旧版本时，换用新的 `install.sh` 也没用：先用下面的 `upgrade` 命令升到 v2.0.256 或更新版本。
+- 已经被旧脚本换掉 agy 的机器，把载荷目录里自带的 agy 复制回去，再重启宿主。`/opt/vm2api` 换成实际的部署目录，`/path/to/payload` 换成安装时用的载荷目录：
 
 ```bash
 sudo install -m 755 /path/to/payload/agy /opt/vm2api/share/gemini/current/agy
