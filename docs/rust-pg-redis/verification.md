@@ -42,7 +42,7 @@ npm run test:contracts
 node scripts/ci/check-surfaces.mjs --strict
 VM2API_TEST_CONCURRENCY=2 npm run test:db
 VM2API_TEST_CONCURRENCY=2 npm run test:ci
-node --test --test-concurrency=1 legacy/node/test/unit/docker-control-image.test.mjs \
+node --test --test-concurrency=1 test/unit/docker-control-image.test.mjs \
   legacy/node/test/unit/database-metrics.test.mjs legacy/node/test/unit/pg-sql-compat.test.mjs \
   legacy/node/test/unit/codex-kernel-maintenance.test.mjs
 python3 -B -m unittest discover -s test/deploy -p test_install_pg.py
