@@ -1254,8 +1254,7 @@ enum StreamBufKey {
 /// Stateful cross-SSE-chunk prefix-buffering restorer for [`AttemptIdMap`] redaction placeholders.
 ///
 /// Handles arbitrary byte/token splits across SSE frames (e.g. `"[[KIN_RED"` + `"ACT_0001]]"` or
-/// `"[REDACTED_"` + `"APIKEY_1]"`), holding at most 64 bytes when a chunk ends mid-placeholder
-/// and flushing immediately on any non-placeholder byte or stream end.
+/// `"[REDACTED_"` + `"APIKEY_1]"`), buffering incomplete prefixes until the next chunk or stream end.
 #[derive(Clone, Debug, Default)]
 pub struct SseRedactionRestorer {
     pending: String,
@@ -1870,6 +1869,7 @@ mod tests {
             panic!("expected text");
         };
 
+        assert!(masked.starts_with("Email: [[KIN_REDACT_0001]], Phone: [[KIN_REDACT_0002]]"));
         assert!(!masked.contains("alice.dev@corp.io"));
         assert!(!masked.contains("13800138000\n"));
         assert!(!masked.contains("+86-13800138000"));

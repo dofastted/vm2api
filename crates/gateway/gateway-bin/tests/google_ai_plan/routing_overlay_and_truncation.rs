@@ -805,19 +805,13 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
             let wire = google_hits.lock().unwrap().last().unwrap().2.clone();
             if vendor == "google" {
                 let prefix = if failure { "fail" } else { "echo" };
-                assert_eq!(wire["input"], format!("{prefix}:[[KIN_REDACT_0001]]"));
-                assert_eq!(wire["system_instruction"], "[[KIN_REDACT_0002]]");
+                assert_eq!(wire["system_instruction"], "[[KIN_REDACT_0001]]");
+                assert_eq!(wire["input"], format!("{prefix}:[[KIN_REDACT_0002]]"));
             } else {
                 assert_eq!(wire["input"], input);
+                assert_eq!(wire["system_instruction"], "SYN_PLAN_INJECTED_123");
             }
             assert!(!text.contains("SYN_PLAN_INJECTED_123"));
-            assert_eq!(
-                wire["system_instruction"]
-                    .as_str()
-                    .unwrap()
-                    .contains("REDACT"),
-                vendor == "google"
-            );
             let logs = log_sink.usage.lock().unwrap();
             let row = logs.last().unwrap();
             assert_eq!(row.path.as_deref(), Some(path));
