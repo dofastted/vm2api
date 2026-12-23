@@ -115,7 +115,8 @@ type Verdict = {
 function slotVerdict(
   vm: Vm,
   kernel: VmKernelSnapshot | null | undefined,
-  proxy: VmProxySnap
+  proxy: VmProxySnap,
+  now: number
 ): Verdict {
   const acc = accountStatus(vm)
   const proxyH = proxyHealthOf(vm, proxy)
@@ -159,6 +160,9 @@ function slotVerdict(
     }
   }
   if (acc.cls === 'warn' || acc.cls === 'caution') notes.push(acc.text)
+  // 降智账号调度侧可能没有受限标记，原因和色调跟列表保持一致。
+  const degraded = !notes.length && vmListState(vm) === 'restricted'
+  if (degraded) notes.push(slotReason(vm, now))
   if (hop && kernelProcessUp(hop) && !kernelHopReady(hop)) {
     notes.push('CLI 未就绪')
   }
@@ -166,7 +170,7 @@ function slotVerdict(
     tone: {
       key: 'ok',
       text: accountUsable(vm) ? '可服务' : acc.text,
-      cls: acc.cls === 'ok' ? 'ok' : acc.cls,
+      cls: degraded ? 'warn' : acc.cls,
       label: notes.join(' · ') || '凭证有效',
     },
     notes,
@@ -207,7 +211,7 @@ export function VmStatusBoard(props: Props) {
     today,
     billing,
   } = props
-  const verdict = slotVerdict(vm, kernel, proxy)
+  const verdict = slotVerdict(vm, kernel, proxy, now)
   const proxyH = proxyHealthOf(vm, proxy)
   const fable = fableCardInfo(vm)
   const windows = vmWindows(vm, now)

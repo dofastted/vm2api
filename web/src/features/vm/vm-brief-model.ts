@@ -199,7 +199,7 @@ function isOccupied(vm: Vm): boolean {
 }
 
 /** 受限只因为模型降智：调度侧没有别的限制原因。 */
-function degradationOnly(vm: Vm): boolean {
+export function degradationOnly(vm: Vm): boolean {
   if (!openAiDegradedState(vm)) return false
   if (!isRestrictedSchedule(vm)) return true
   const reasons = vm.restrict_reasons ?? []
