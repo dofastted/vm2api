@@ -40,9 +40,11 @@ fn seat_probe<'a>(
     session_key: &ScopedSessionKey,
     now: u64,
     allow_lru_evict: bool,
+    overflow: u32,
     budget: &mut SelectionProbeBudget,
 ) -> SeatProbe<'a> {
     let cap = &cand.node_cfg.capacity;
+    let (max_sessions, max_primary) = seat_limits(cand.node_cfg, overflow);
     // Ranking may have happened before another task committed a session.
     // Never use the ranking snapshot as proof of a free local seat.
     if cap.max_sessions == 0 && cap.max_primary_sessions.is_none() {
@@ -55,10 +57,8 @@ fn seat_probe<'a>(
         return SeatProbe::Proceed;
     }
     let online = st.online_root_count();
-    let full = |n| {
-        (cap.max_sessions > 0 && n >= cap.max_sessions)
-            || cap.max_primary_sessions.is_some_and(|limit| n >= limit)
-    };
+    let full =
+        |n| (max_sessions > 0 && n >= max_sessions) || max_primary.is_some_and(|limit| n >= limit);
     // Even the eviction pass cannot evict an online root. Wait on the
     // existing capacity queue before spending a Redis grant on the last seat.
     let mut pending = rt.pending_new_roots.load(Ordering::Acquire);
@@ -81,13 +81,8 @@ fn seat_probe<'a>(
     // The online-root check above is still valid under the same node lock.
     if !allow_lru_evict
         && !st.has_held_seat_for(session_key, now)
-        && ((cap.max_sessions > 0
-            && st.occupied_seat_count_at(now).saturating_add(pending) >= cap.max_sessions)
-            || cap.max_primary_sessions.is_some_and(|limit| {
-                st.occupied_primary_seat_count_at(now)
-                    .saturating_add(pending)
-                    >= limit
-            }))
+        && max_sessions > 0
+        && st.occupied_seat_count_at(now).saturating_add(pending) >= max_sessions
     {
         return SeatProbe::Defer;
     }
@@ -99,6 +94,21 @@ pub(super) enum Authorization {
     Local,
     Busy,
     Shared(Box<dyn crate::execution::ExecutionPermit>),
+}
+
+/// Session limits for one request. The Codex conversation window keeps its own
+/// limit, so a returning session cannot exceed it.
+fn seat_limits(node: &BackendNodeConfig, overflow: u32) -> (u32, Option<u32>) {
+    let cap = &node.capacity;
+    let max_sessions = if cap.max_sessions == 0 || node.node_type == NodeType::CodexVm {
+        cap.max_sessions
+    } else {
+        cap.max_sessions.saturating_add(overflow)
+    };
+    let max_primary = cap
+        .max_primary_sessions
+        .map(|limit| limit.saturating_add(overflow));
+    (max_sessions, max_primary)
 }
 
 fn available_capacity(node: &BackendNodeConfig, rt: &NodeRuntimeState) -> (u32, u32) {
@@ -129,10 +139,49 @@ impl SchedulerEngine {
             .map_err(|_| "execution board already installed")
     }
 
+    /// Requests this session may run above the limits of `node`: zero unless its
+    /// own live sticky record names the node.
+    /// Child agents follow the ordinary limits. Never call under a node lock.
+    pub(super) fn returning_overflow(
+        &self,
+        pool: &PoolConfig,
+        node: &BackendNodeConfig,
+        rt: &NodeRuntimeState,
+        req: &AcquireRequest,
+        session_key: &ScopedSessionKey,
+        now: u64,
+    ) -> u32 {
+        if node.capacity.sticky_overflow == 0
+            || !pool.session_sticky_enabled
+            || req.is_ephemeral_probe
+            || req
+                .parent_session_id
+                .as_deref()
+                .is_some_and(|parent| !parent.is_empty() && parent != req.session_id)
+        {
+            return 0;
+        }
+        let home = crate::affinity::get_live_session_stick_with_legacy(
+            &self.session_sticks,
+            &session_key.pool_id,
+            session_key.model_family,
+            &session_key.api_key_id,
+            &session_key.session_id,
+            req.legacy_session_id.as_ref(),
+            now,
+        )
+        .map(|(stick, _)| stick.pinned_node);
+        if home.as_ref() != Some(&node.node_key) {
+            return 0;
+        }
+        rt.inner.lock().usable_overflow(&node.capacity)
+    }
+
     pub(super) async fn authorize_candidate(
         &self,
         node: &BackendNodeConfig,
         rt: &NodeRuntimeState,
+        overflow: u32,
         dry_run: bool,
         request_id: &str,
     ) -> Result<Authorization, crate::execution::ExecutionUnavailable> {
@@ -140,12 +189,12 @@ impl SchedulerEngine {
             return Ok(Authorization::Local);
         };
         let (local, cap) = available_capacity(node, rt);
-        if local >= cap {
+        if cap == 0 || local >= cap.saturating_add(overflow) {
             return Ok(Authorization::Busy);
         }
         Ok(
             match board
-                .claim_for_request(&node.node_key, cap, request_id)
+                .claim_for_request(&node.node_key, cap, overflow, request_id)
                 .await?
             {
                 Some(permit) => Authorization::Shared(permit),
@@ -256,9 +305,14 @@ impl SchedulerEngine {
         if budget.blocked.contains(&cand.node_key) {
             return Ok(None);
         }
+        let overflow = self.returning_overflow(pool, cand.node_cfg, &rt, req, session_key, now);
+        if overflow > 0 && !budget.returning.contains(&cand.node_key) {
+            budget.returning.push(cand.node_key.clone());
+        }
         // A known busy node needs neither a local seat probe nor one of the
         // bounded Redis attempts. Still subscribe to releases if no peer wins.
         if !dry_run
+            && overflow == 0
             && budget.has_alternative
             && let Some(board) = self.execution.get()
         {
@@ -281,6 +335,7 @@ impl SchedulerEngine {
                 session_key,
                 self.now_ms(),
                 allow_lru_evict,
+                overflow,
                 budget,
             )
         } else {
@@ -300,7 +355,7 @@ impl SchedulerEngine {
             return Ok(None);
         }
         let auth = self
-            .authorize_candidate(cand.node_cfg, &rt, dry_run, &req.request_id)
+            .authorize_candidate(cand.node_cfg, &rt, overflow, dry_run, &req.request_id)
             .await
             .map_err(|_| {
                 // Loss of authority must never wait on an unrelated busy node.
@@ -408,12 +463,14 @@ impl SchedulerEngine {
         let is_admin_pin =
             req.is_admin_diagnostic && req.pin_node_key.as_deref().is_some_and(|k| !k.is_empty());
         let cap = &node.capacity;
+        let overflow = self.returning_overflow(pool, node, rt, req, session_key, now);
+        let (max_sessions, max_primary_sessions) = seat_limits(node, overflow);
 
         // 1. Lock-free single-word CAS reservation on `AtomicNodeFast::packed_cap` (zero lock if full/busy!).
         let mut cas_guard = if !dry_run {
             if !rt
                 .fast
-                .try_inc_inflight_cas(cap.max_concurrency, is_admin_pin)
+                .try_inc_inflight_cas(cap.max_concurrency, overflow, is_admin_pin)
             {
                 return None;
             }
@@ -427,6 +484,7 @@ impl SchedulerEngine {
                 let account_cap = snap.raw.codex_quota.account_max_concurrency;
                 if let Some(key) = AccountConcurrency::shared_key(node).filter(|_| account_cap > 0)
                 {
+                    let account_cap = account_cap.saturating_add(overflow);
                     if !self.account_caps.try_acquire(&key, account_cap) {
                         if let Some(ex) = explain {
                             ex.excluded.push(ExcludedEntry {
@@ -479,6 +537,8 @@ impl SchedulerEngine {
 
         let (lease_id, daily_check_info, root_online) = {
             let mut st = rt.inner.lock();
+            // The kernel limit may have changed since `overflow` was read.
+            let overflow = overflow.min(st.usable_overflow(cap));
             // Read before this lease marks the root online itself.
             let root_online = DailySessionLedger::codex_child_root(req).is_some()
                 && parent_key
@@ -601,16 +661,14 @@ impl SchedulerEngine {
             // Concurrency & kernel-saturation limit (SSOT: `node.capacity` already resolves
             // inherited tier defaults vs. per-slot overrides, matching `admission` / `live_snapshot`).
             let eff_max_concurrency = st.effective_max_concurrency(cap);
-            // A wrap kernel that reports `ready_slots == 0` has every resident process slot
-            // taken: a NEW session would be refused by the kernel itself with its local
-            // no-capacity 503. A session already resident on it (own sticky session continuing)
-            // still gets served by its own live process.
+            // `ready_slots == 0` means every kernel slot ran a request when the kernel was
+            // sampled. The end of any request here discards that sample.
             let kernel_slots_full =
                 !is_admin_pin && !continuing_own_session && now < st.kernel_full_until_ms();
             if (!is_admin_pin && st.kernel_busy)
                 || kernel_slots_full
                 || eff_max_concurrency == 0
-                || st.effective_in_flight() >= eff_max_concurrency
+                || st.effective_in_flight() >= eff_max_concurrency.saturating_add(overflow)
             {
                 return None;
             }
@@ -621,7 +679,7 @@ impl SchedulerEngine {
                     st.sync_fast(&rt.fast);
                 }
 
-                let mut need_evict_any = false;
+                let mut need_evict = false;
                 let existing_turn = st.active_sessions.contains_key(session_key);
                 if existing_turn
                     && st.active_session_parents.get(session_key) != parent_key.as_ref()
@@ -636,36 +694,22 @@ impl SchedulerEngine {
                         .held_seats
                         .get(session_key)
                         .is_some_and(|h| h.held_until_ms > now);
-                if cap.max_sessions > 0 {
-                    if !already_active && st.online_root_count() >= cap.max_sessions {
+                if max_sessions > 0 {
+                    if !already_active && st.online_root_count() >= max_sessions {
                         return None;
                     }
                     let has_own_seat = merging_idle || st.has_seat_for(root, now);
-                    if !has_own_seat && st.occupied_seat_count_at(now) >= cap.max_sessions {
-                        if !allow_lru_evict || !st.has_evictable_idle_held_seat(now, false) {
+                    if !has_own_seat && st.occupied_seat_count_at(now) >= max_sessions {
+                        if !allow_lru_evict || !st.has_evictable_idle_held_seat(now) {
                             return None;
                         }
-                        need_evict_any = true;
+                        need_evict = true;
                     }
                 }
-
-                let mut need_evict_primary = false;
-                if let Some(max_primary) = cap.max_primary_sessions {
-                    if !already_active && st.online_root_count() >= max_primary {
-                        return None;
-                    }
-                    let has_own_primary = merging_idle
-                        || already_active
-                        || st
-                            .held_seats
-                            .get(root)
-                            .is_some_and(|h| h.is_primary && h.held_until_ms > now);
-                    if !has_own_primary && st.occupied_primary_seat_count_at(now) >= max_primary {
-                        if !allow_lru_evict || !st.has_evictable_idle_held_seat(now, true) {
-                            return None;
-                        }
-                        need_evict_primary = true;
-                    }
+                if !already_active
+                    && max_primary_sessions.is_some_and(|max| st.online_root_count() >= max)
+                {
+                    return None;
                 }
                 if let (Some(max_sub), Some(pk)) =
                     (cap.max_subagents_per_session, parent_key.as_ref())
@@ -684,16 +728,9 @@ impl SchedulerEngine {
                 }
 
                 // Perform LRU idle held-seat eviction only AFTER all admission checks (including RPM) passed.
-                if !dry_run && need_evict_primary {
-                    if let Some(max_primary) = cap.max_primary_sessions {
-                        while st.occupied_primary_seat_count_at(now) >= max_primary {
-                            st.evict_oldest_idle_held_seat(now, true)?;
-                        }
-                    }
-                }
-                if !dry_run && need_evict_any && cap.max_sessions > 0 {
-                    while st.occupied_seat_count_at(now) >= cap.max_sessions {
-                        st.evict_oldest_idle_held_seat(now, false)?;
+                if !dry_run && need_evict {
+                    while st.occupied_seat_count_at(now) >= max_sessions {
+                        st.evict_oldest_idle_held_seat(now)?;
                     }
                 }
             }
@@ -900,6 +937,9 @@ impl SchedulerEngine {
             return;
         }
         st.in_flight = st.in_flight.saturating_sub(1);
+        if st.kernel_ready_slots == Some(0) {
+            st.kernel_ready_slots = None;
+        }
         rt.fast.dec_inflight();
         st.committed_leases.remove(lease_id);
         if is_probe_one {

@@ -54,11 +54,11 @@ use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::Path;
 
-use crate::capacity::{effective_slot_count, resolve_native_multisession_capacity};
+use crate::capacity::{kernel_slot_counts, resolve_native_multisession_capacity};
 use crate::engine::{
-    CO_LOCATED_SHM_PROFILE, CragOpts, KERNEL_NATIVE_SLOT_COUNT, NATIVE_MULTISESSION_PROFILE,
-    is_headless_bridge_caps, js_number, js_round, resolve_crag_kernel_version,
-    resolve_kernel_dataplane, resolve_session_slots, resolve_slot_shm_profile, str_nullish,
+    CO_LOCATED_SHM_PROFILE, CragOpts, NATIVE_MULTISESSION_PROFILE, is_headless_bridge_caps,
+    js_number, js_round, resolve_crag_kernel_version, resolve_kernel_dataplane,
+    resolve_session_slots, resolve_slot_shm_profile, str_nullish,
 };
 use crate::env::SlotEnv;
 use crate::jscompat_local::json::{self as jsjson, JsObject, JsValue, js_trim};
@@ -1123,13 +1123,15 @@ pub fn resolve_slot_claude(
     }
 }
 
-/// `requestedCragSessionSlots(vm, routing, fallback)`.
+/// `requestedCragSessionSlots(vm, routing, fallback)`, with the extra requests of
+/// returning sessions.
 pub fn requested_crag_session_slots(
     vm: &JsValue,
     routing: Option<&JsValue>,
     fallback: &JsValue,
 ) -> f64 {
-    resolve_session_slots(vm, routing.unwrap_or(fallback))
+    let routing = routing.unwrap_or(fallback);
+    resolve_session_slots(vm, routing) + crate::engine::sticky_overflow(vm, routing)
 }
 
 // ---------------------------------------------------------------------------
@@ -1323,12 +1325,13 @@ pub fn plan_kernel_config(
         ),
     };
     let routing_or_empty = routing.cloned().unwrap_or_else(JsValue::object);
-    let slots_per_worker = KERNEL_NATIVE_SLOT_COUNT.min(1f64.max(effective_slot_count(
+    let (_, slots_per_worker) = kernel_slot_counts(
         vm,
         &routing_or_empty,
         &capacity_opts,
         env,
-    )));
+        dataplane == "crag",
+    );
     let persona = resolve_slot_persona_preset(vm, &routing_or_empty);
     let routing_for_telemetry: Option<&JsValue> = match routing {
         Some(r) if r.truthy() => Some(r),

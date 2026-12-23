@@ -874,7 +874,9 @@ describe('GPT plan label follows OpenAI plan_type', () => {
     expect(openaiPlanLabel('prolite')).toBe('Pro 100')
     expect(openaiPlanLabel(' Pro ')).toBe('Pro 200')
     expect(openaiPlanLabel('promax')).toBe('Pro 500')
-    expect(openaiPlanLabel('self_serve_business_prolite')).toBe('Business')
+    expect(openaiPlanLabel('self_serve_business_prolite')).toBe(
+      'Business Premium'
+    )
     expect(openaiPlanLabel(null)).toBe('GPT')
     expect(openaiPlanLabel('future_plan')).toBe('future_plan')
   })

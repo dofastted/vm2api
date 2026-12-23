@@ -353,7 +353,7 @@ async fn idle_seat_needs_only_one_grant_for_replacement() {
             let mut req = request("A", sid, None);
             req.request_id = format!("turn-{i}").into();
             turn(&engine, req, ReleaseOutcome::Ok).await;
-            assert_eq!(engine.live_snapshot().nodes[0].held_sessions, Some(1));
+            assert_eq!(engine.live_snapshot().nodes[0].held_sessions, Some(0));
             assert_eq!(board.grants.load(Ordering::Relaxed), i + 1);
             assert_eq!(board.releases.load(Ordering::Relaxed), i + 1);
         }

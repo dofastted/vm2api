@@ -196,11 +196,12 @@ impl SchedulerEngine {
             // Only the winning reservation consumes a former independent idle seat.
             if lease.parent_session_key.is_some()
                 && !lease.is_ephemeral_probe
-                && let Some(stick) = self
+                && let Some(mut stick) = self
                     .session_sticks
-                    .get(&lease.session_key)
+                    .get_mut(&lease.session_key)
                     .filter(|s| s.is_primary)
             {
+                stick.idle = false;
                 let serving = stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node);
                 self.remove_node_held_seat(serving, &lease.session_key);
             }
@@ -450,7 +451,9 @@ impl SchedulerEngine {
                         generation: lease_snapshot.target_generation,
                         stand_in_node: None,
                         model_gate_hint: None,
+                        idle: false,
                     });
+                entry.idle = false;
                 entry.publisher = std::sync::Arc::downgrade(&lease_snapshot.lifecycle);
                 entry.is_primary = lease_snapshot.parent_session_key.is_none();
                 entry.raw_session_id = lease_snapshot.raw_session_id.clone();
@@ -1049,9 +1052,14 @@ impl SchedulerEngine {
             return;
         }
         let Some(mut stick) = stick else { return };
-        st.upsert_held_seat(key.clone(), true, now, window);
-        let seat = &st.held_seats[key];
-        let start = seat.last_seen_ms;
+        // Only the Codex conversation window still counts idle sessions.
+        let start = if lease.node_type == NodeType::CodexVm {
+            st.upsert_held_seat(key.clone(), true, now, window);
+            st.held_seats[key].last_seen_ms
+        } else {
+            now
+        };
+        stick.idle = true;
         stick.advance_activity(start);
         stick.expires_at_ms = start.saturating_add(pool.session_ttl_seconds.saturating_mul(1000));
         st.record_recent_session(
@@ -1085,9 +1093,14 @@ impl SchedulerEngine {
         session_key: &ScopedSessionKey,
         node_type: NodeType,
     ) {
+        // The sticky shard comes before the node lock, as in `publish_completed_turn`.
+        let stick = self.session_sticks.get_mut(session_key);
         if let Some(rt) = self.nodes.get(node_key) {
             let mut st = rt.inner.lock();
             if st.active_sessions.get(session_key).copied().unwrap_or(0) <= 1 {
+                if let Some(mut stick) = stick {
+                    stick.idle = false;
+                }
                 let removed = st.remove_held_seat(session_key);
                 if node_type == NodeType::CodexVm {
                     st.codex_recent_sessions.remove(session_key);

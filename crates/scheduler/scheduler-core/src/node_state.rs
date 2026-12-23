@@ -91,6 +91,7 @@ pub struct RecentStickSlot {
     pub expires_at_ms: u64,
 }
 
+/// An idle conversation window of a Codex account. Other accounts never hold one.
 #[derive(Clone, Debug)]
 pub struct HeldSeatEntry {
     pub last_seen_ms: u64,
@@ -180,9 +181,10 @@ impl AtomicNodeFast {
 
     /// Lock-free single-word CAS reservation of 1 concurrency slot on `packed_cap`.
     /// Validates `eff_max > 0`, `in_flight + external < eff_max`, and `!kernel_busy` (unless `is_admin_pin`),
-    /// plus `in_flight + external < cap_limit`.
+    /// plus `in_flight + external < cap_limit`. `overflow` raises both limits for a session
+    /// returning to this node; the caller rechecks it under the node lock.
     #[inline]
-    pub fn try_inc_inflight_cas(&self, cap_limit: u32, is_admin_pin: bool) -> bool {
+    pub fn try_inc_inflight_cas(&self, cap_limit: u32, overflow: u32, is_admin_pin: bool) -> bool {
         let cap_u16 = cap_limit.min(u16::MAX as u32) as u16;
         loop {
             let cur = self.packed_cap.load(Ordering::Acquire);
@@ -191,7 +193,10 @@ impl AtomicNodeFast {
                 return false;
             }
             let eff_max = cached_max.min(cap_u16);
-            if eff_max == 0 || in_f.saturating_add(ext) >= eff_max || in_f == u16::MAX {
+            if eff_max == 0
+                || u32::from(in_f) + u32::from(ext) >= u32::from(eff_max).saturating_add(overflow)
+                || in_f == u16::MAX
+            {
                 return false;
             }
             let next = cur + 1;
@@ -223,10 +228,16 @@ impl AtomicNodeFast {
     /// Quick lock-free check whether this node has a free concurrency slot right now.
     #[inline]
     pub fn has_free_concurrency_fast(&self) -> bool {
+        self.has_room_fast(0)
+    }
+
+    /// The same check with the extra requests open to returning sessions.
+    #[inline]
+    pub fn has_room_fast(&self, overflow: u32) -> bool {
         let (in_f, ext, eff_max, flags) = self.load_packed();
         (flags & (HARD_UNAVAIL_FLAGS | FLAG_KERNEL_BUSY)) == 0
             && eff_max > 0
-            && in_f.saturating_add(ext) < eff_max
+            && u32::from(in_f) + u32::from(ext) < u32::from(eff_max).saturating_add(overflow)
     }
 
     #[inline]
@@ -433,7 +444,6 @@ pub struct NodeMutable {
     // Expiry includes temporarily active roots. LRU only indexes evictable seats.
     pub held_expiry: BTreeSet<(u64, ScopedSessionKey)>,
     pub idle_lru: BTreeSet<(u64, u64, ScopedSessionKey)>,
-    pub idle_primary: u32,
     pub online_roots: u32,
     pub rpm_ring: VecDeque<u64>,
     /// Bounded top-4 most recent distinct sticky sessions on this node (for O(1) idle-first check).
@@ -590,7 +600,6 @@ impl Default for NodeMutable {
             held_seats: HashMap::new(),
             held_expiry: BTreeSet::new(),
             idle_lru: BTreeSet::new(),
-            idle_primary: 0,
             online_roots: 0,
             rpm_ring: VecDeque::new(),
             recent_sessions: SmallVec::new(),
@@ -1486,11 +1495,9 @@ impl NodeMutable {
         };
         let entry = (seat.last_seen_ms, seat.held_until_ms, key.clone());
         if idle {
-            if self.idle_lru.insert(entry) && seat.is_primary {
-                self.idle_primary += 1;
-            }
-        } else if self.idle_lru.remove(&entry) && seat.is_primary {
-            self.idle_primary -= 1;
+            self.idle_lru.insert(entry);
+        } else {
+            self.idle_lru.remove(&entry);
         }
     }
 
@@ -1516,13 +1523,11 @@ impl NodeMutable {
     pub(crate) fn rebuild_held_indexes(&mut self) {
         self.held_expiry.clear();
         self.idle_lru.clear();
-        self.idle_primary = 0;
         for (key, seat) in &self.held_seats {
             self.held_expiry.insert((seat.held_until_ms, key.clone()));
             if self.can_be_idle(key) {
                 self.idle_lru
                     .insert((seat.last_seen_ms, seat.held_until_ms, key.clone()));
-                self.idle_primary += u32::from(seat.is_primary);
             }
         }
     }
@@ -1597,22 +1602,16 @@ impl NodeMutable {
     }
 
     // Dry-run reads cannot prune. Only visit the expired prefix in that case.
-    fn expired_idle_count(&self, now_ms: u64, primary_only: bool) -> u32 {
+    fn expired_idle_count(&self, now_ms: u64) -> u32 {
         self.held_expiry
             .iter()
             .take_while(|(expiry, _)| *expiry <= now_ms)
-            .filter(|(_, key)| {
-                self.can_be_idle(key) && (!primary_only || self.held_seats[key].is_primary)
-            })
+            .filter(|(_, key)| self.can_be_idle(key))
             .count() as u32
     }
 
     pub fn occupied_seat_count_at(&self, now_ms: u64) -> u32 {
-        self.online_roots + self.idle_lru.len() as u32 - self.expired_idle_count(now_ms, false)
-    }
-
-    pub fn occupied_primary_seat_count_at(&self, now_ms: u64) -> u32 {
-        self.online_roots + self.idle_primary - self.expired_idle_count(now_ms, true)
+        self.online_roots + self.idle_lru.len() as u32 - self.expired_idle_count(now_ms)
     }
 
     pub fn oldest_idle_held_last_seen_ms(&self, now_ms: u64) -> u64 {
@@ -1622,25 +1621,19 @@ impl NodeMutable {
             .map_or(0, |entry| entry.0)
     }
 
-    fn oldest_idle_key(&self, now_ms: u64, primary_only: bool) -> Option<&ScopedSessionKey> {
+    fn oldest_idle_key(&self, now_ms: u64) -> Option<&ScopedSessionKey> {
         self.idle_lru
             .iter()
-            .find(|(_, end, key)| {
-                *end > now_ms && (!primary_only || self.held_seats[key].is_primary)
-            })
+            .find(|(_, end, _)| *end > now_ms)
             .map(|entry| &entry.2)
     }
 
-    pub fn has_evictable_idle_held_seat(&self, now_ms: u64, primary_only: bool) -> bool {
-        self.oldest_idle_key(now_ms, primary_only).is_some()
+    pub fn has_evictable_idle_held_seat(&self, now_ms: u64) -> bool {
+        self.oldest_idle_key(now_ms).is_some()
     }
 
-    pub fn evict_oldest_idle_held_seat(
-        &mut self,
-        now_ms: u64,
-        primary_only: bool,
-    ) -> Option<ScopedSessionKey> {
-        let victim = self.oldest_idle_key(now_ms, primary_only)?.clone();
+    pub fn evict_oldest_idle_held_seat(&mut self, now_ms: u64) -> Option<ScopedSessionKey> {
+        let victim = self.oldest_idle_key(now_ms)?.clone();
         self.remove_held_seat(&victim);
         Some(victim)
     }
@@ -1673,6 +1666,16 @@ impl NodeMutable {
             Some(rt_max) => cap.max_concurrency.min(rt_max),
             None => cap.max_concurrency,
         }
+    }
+
+    /// `overflow` as far as the running kernel can serve it. A kernel that still
+    /// runs with the old limit would only queue the extra requests.
+    pub fn usable_overflow(&self, cap: &NodeCapacityConfig) -> u32 {
+        self.runtime_max_concurrency
+            .map_or(cap.sticky_overflow, |rt| {
+                cap.sticky_overflow
+                    .min(rt.saturating_sub(cap.max_concurrency))
+            })
     }
 
     pub fn effective_quota_5h_reset_at_ms(&self) -> Option<u64> {
@@ -2323,13 +2326,12 @@ impl NodeMetricsSnapshot {
         (self.in_flight as u64).saturating_mul(1_000_000) / w
     }
 
-    /// Weighted seat+concurrency load score (`max(in_flight, occupied_seats) * 1_000_000 / sub_weight`)
-    /// for `Balanced` strategy so accounts with fewer occupied execution seats receive new sessions
-    /// proportionally to `sub_weight` even between HTTP turns.
+    /// Weighted seat+concurrency load score (`max(in_flight, active_sessions) * 1_000_000 / sub_weight`)
+    /// for `Balanced` strategy. Idle sessions carry no load.
     #[inline]
     pub fn weighted_seat_load_score(&self, sub_weight: u32) -> u64 {
         let w = sub_weight.max(1) as u64;
-        let load = self.in_flight.max(self.occupied_seats) as u64;
+        let load = self.in_flight.max(self.active_sessions) as u64;
         load.saturating_mul(1_000_000) / w
     }
 

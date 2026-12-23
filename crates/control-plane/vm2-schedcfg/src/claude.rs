@@ -529,6 +529,7 @@ pub fn build_claude_node(
             "max_primary_sessions": opt_num(max_primary),
             "max_subagents_per_session": opt_num(max_subagents),
             "max_rpm": opt_num(max_rpm),
+            "sticky_overflow": limits.sticky_overflow(),
         }),
     );
     node.insert("enabled".into(), json!(enabled));

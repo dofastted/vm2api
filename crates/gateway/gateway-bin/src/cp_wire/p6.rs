@@ -277,6 +277,12 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
     }
 
     async fn project_kernel_config(&self, vm: &Value) -> bool {
+        if vm2_slot::kind::is_codex_vm(&from_serde(vm)) {
+            self.host
+                .codex_supervisor
+                .reload_shared_request_limit(&(self.host.routing)())
+                .await;
+        }
         let ops = vm2_hostports::execution::HostInstallOps {
             deps: self.host.exec_deps.clone(),
             bind: false,

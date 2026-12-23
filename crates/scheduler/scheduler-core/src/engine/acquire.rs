@@ -73,6 +73,47 @@ impl SchedulerEngine {
         }
     }
 
+    /// Turn the rows loaded at startup back into this session's sticky records.
+    /// They carry no caller, so the first authorized session with that ID takes
+    /// each row once. Child agents need a verified parent and stay on hints.
+    fn restore_session_sticks(&self, snap: &IndexedSnapshot, req: &AcquireRequest, now: u64) {
+        if self.route_hints.is_empty()
+            || req.is_ephemeral_probe
+            || req.session_id.is_empty()
+            || req
+                .parent_session_id
+                .as_deref()
+                .is_some_and(|p| !p.is_empty())
+        {
+            return;
+        }
+        for pool in &snap.raw.pools {
+            if !pool.session_sticky_enabled
+                || snap
+                    .resolve_authorized_pool(&pool.id, &req.api_key_scope)
+                    .is_err()
+            {
+                continue;
+            }
+            let hint = ScopedSessionKey::new(&pool.id, req.model_family, &req.session_id);
+            let Some((_, row)) = self.route_hints.remove(&hint) else {
+                continue;
+            };
+            if row.expires_at_ms <= now || !snap.is_enabled_member(&pool.id, &row.node_key) {
+                continue;
+            }
+            let key = ScopedSessionKey::for_api_key(
+                &pool.id,
+                req.model_family,
+                &req.api_key_scope.api_key_id,
+                &req.session_id,
+            );
+            self.session_sticks
+                .entry(key)
+                .or_insert_with(|| affinity::SessionStick::from_dto(&row));
+        }
+    }
+
     fn check_image_attempt(
         &self,
         req: &AcquireRequest,
@@ -263,7 +304,7 @@ impl SchedulerEngine {
             return (root.session_id != req.session_id).then(|| (root.clone(), path));
         }
         // A completed intermediate is only a link. Authority comes from the
-        // root's live leases (including descendants) or actual idle seat.
+        // root's live leases (including descendants) or its recently finished turn.
         let (root, path) = self
             .session_links
             .get(&key)
@@ -286,14 +327,11 @@ impl SchedulerEngine {
             pool.session_sticky_enabled
                 && config.is_enabled_member(&pool.id, serving)
                 && stick.is_primary
+                && stick.idle
                 && stick.expires_at_ms > now
+                && stick.last_seen_ms.saturating_add(pool.idle_window_ms()) > now
                 && self.nodes.get(serving).is_some_and(|node| {
-                    let st = node.inner.lock();
-                    !st.active_session_parents.contains_key(&root)
-                        && st
-                            .held_seats
-                            .get(&root)
-                            .is_some_and(|seat| seat.is_primary && seat.held_until_ms > now)
+                    !node.inner.lock().active_session_parents.contains_key(&root)
                 })
         });
         retained.then_some((root, path))
@@ -1097,7 +1135,7 @@ impl SchedulerEngine {
         let mut no_gate: Option<GateHoldGuard> = None;
 
         let auth = self
-            .authorize_candidate(node, &rt, dry_run, &req.request_id)
+            .authorize_candidate(node, &rt, 0, dry_run, &req.request_id)
             .await
             .map_err(|_| ScheduleError::NodeBusy {
                 node_key: pin_key.to_owned(),
@@ -1315,8 +1353,11 @@ impl SchedulerEngine {
                     Ok(Ok(key)) if !key.is_empty() && !probes.blocked.contains(&key) => {
                         unrelated += 1;
                     }
+                    // A returning session may fit where the waiter chosen for this
+                    // release cannot, so it does not wait for its turn.
                     Ok(Ok(key))
                         if !key.is_empty()
+                            && !probes.returning.contains(&key)
                             && waiter.as_ref().is_some_and(|w| !w.retry_ready(&key)) =>
                     {
                         deferred += 1;
@@ -1403,6 +1444,9 @@ impl SchedulerEngine {
             self.process_due_cooldown_wakeups();
         }
         let now = self.now_ms();
+        if !dry_run {
+            self.restore_session_sticks(snap, req, now);
+        }
         // The issuing slot can be in an authorized fallback pool even after the
         // parent's seat expires. Use the declared parent for routing only, and
         // keep the independently verified root for admission and queue counts.
@@ -1645,6 +1689,8 @@ impl SchedulerEngine {
                 if !dry_run && self.execution.get().is_some() {
                     for c in &admitted {
                         if c.metrics.concurrency_saturated()
+                            && !(own_continuing_node.as_ref() == Some(&c.node_key)
+                                && c.node_cfg.capacity.sticky_overflow > 0)
                             && c.metrics.idle_copy().has_free_slot()
                             && !probe_budget.blocked.contains(&c.node_key)
                         {

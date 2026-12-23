@@ -1234,7 +1234,7 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
     )
     expect(inheritHtml).toContain('id="pool-intra-strategy"')
     expect(inheritHtml).toContain('id="pool-idle-first-window"')
-    expect(inheritHtml).toContain('所有策略')
+    expect(inheritHtml).toContain('空闲会话不占执行位')
 
     const cacheFirstHtml = renderToStaticMarkup(
       createElement(

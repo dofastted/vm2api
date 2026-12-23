@@ -1630,6 +1630,7 @@ fn restrict_stale_gemini(snap: &mut ConfigSnapshot, previous: &IndexedSnapshot) 
         let capacity = &mut node.capacity;
         capacity.max_concurrency = capacity.max_concurrency.min(old.capacity.max_concurrency);
         capacity.max_sessions = capacity.max_sessions.min(old.capacity.max_sessions);
+        capacity.sticky_overflow = capacity.sticky_overflow.min(old.capacity.sticky_overflow);
         let min_limit = |a: Option<u32>, b: Option<u32>| a.into_iter().chain(b).min();
         capacity.max_primary_sessions = min_limit(
             capacity.max_primary_sessions,

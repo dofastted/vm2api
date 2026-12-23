@@ -413,6 +413,7 @@ impl SchedulerEngine {
                                     == b.capacity.max_primary_sessions
                                 && a.capacity.max_subagents_per_session
                                     == b.capacity.max_subagents_per_session
+                                && a.capacity.sticky_overflow == b.capacity.sticky_overflow
                         })
                 }
             };
@@ -661,6 +662,7 @@ impl SchedulerEngine {
 
     // 008 rows have no caller or lease identity. A replay must never publish
     // parents, seat indexes, recent activity, or overwrite live bindings.
+    // `restore_session_sticks` hands each row to its session when it returns.
     fn load_route_hints(&self, bindings: &[StickyBindingDto], now: u64) -> usize {
         let mut loaded = 0;
         for row in bindings.iter().filter(|row| row.expires_at_ms > now) {
@@ -937,12 +939,8 @@ impl SchedulerEngine {
         };
         let mut st = rt.inner.lock();
         let mut evicted = false;
-        while (cap.max_sessions > 0 && st.occupied_seat_count_at(now) > cap.max_sessions)
-            || cap
-                .max_primary_sessions
-                .is_some_and(|max| st.occupied_primary_seat_count_at(now) > max)
-        {
-            if st.evict_oldest_idle_held_seat(now, true).is_none() {
+        while cap.max_sessions > 0 && st.occupied_seat_count_at(now) > cap.max_sessions {
+            if st.evict_oldest_idle_held_seat(now).is_none() {
                 break;
             }
             evicted = true;

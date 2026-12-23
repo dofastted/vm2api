@@ -760,7 +760,8 @@ export function PoolStickyTab({
         </div>
         <div className='space-y-1.5 rounded-lg border bg-muted/20 p-3'>
           <Label htmlFor='pool-idle-first-window' className='text-xs'>
-            会话空闲保留窗口（秒，0–86400，所有策略生效，0 关闭）
+            会话空闲窗口（秒，0–86400，0
+            关闭）。空闲会话不占执行位；缓存优先策略下，新会话会先避开窗口内刚用过的账号
           </Label>
           <div className='flex flex-wrap items-center gap-2'>
             <Input

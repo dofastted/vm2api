@@ -87,6 +87,8 @@ struct WaitablePoolPlan {
 struct SelectionProbeBudget {
     probed: SmallVec<[NodeKey; 8]>,
     blocked: SmallVec<[NodeKey; 8]>,
+    /// Nodes this session may return to above their ordinary limit.
+    returning: SmallVec<[NodeKey; 2]>,
     pending_roots: Vec<std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>>,
     deferred_seats: usize,
     snapshot_changed: bool,

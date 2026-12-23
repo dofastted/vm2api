@@ -3610,8 +3610,8 @@ describe('状态、额度与占位', () => {
     const both = [cappedCodex, uncappedCodex]
     const table = html(<Table vms={both} />)
     const seats = (id: string) => cellOf(table, 'seats', id)
-    expect(seats('vm-cx-occ-1')).toContain('>2/6<')
-    expect(seats('vm-cx-occ-1')).toContain('会话占用 2/6 · 请求中 1/4')
+    expect(seats('vm-cx-occ-1')).toContain('>1/6<')
+    expect(seats('vm-cx-occ-1')).toContain('会话占用 1/6 · 请求中 1/4')
     expect(seats('vm-cx-occ-2')).toContain('>2/不限<')
     expect(cellOf(table, 'inflight', 'vm-cx-occ-2')).toContain(
       '当前执行中请求 3/4'
@@ -3619,7 +3619,7 @@ describe('状态、额度与占位', () => {
 
     const schedHtml = html(<VmSchedulingBlock vm={cappedCodex} />)
     expect(schedHtml).toContain('会话占用')
-    expect(schedHtml).toContain('2/6')
+    expect(schedHtml).toContain('1/6')
     expect(schedHtml).toContain('sess-cod…0001')
     expect(schedHtml).toContain('sess-cod…0002')
     expect(schedHtml).toContain('在线 1 · 保留中 1')
@@ -3627,12 +3627,12 @@ describe('状态、额度与占位', () => {
     expect(schedHtml).toContain('每个主会话的子代理上限')
 
     const list = textOf(html(<Brief vms={both} />))
-    expect(list).toMatch(/会话占用\s+2\/6/)
+    expect(list).toMatch(/会话占用\s+1\/6/)
     expect(list).toMatch(/会话占用\s+2\/不限/)
     expect(list).toMatch(/排队\s+1/)
 
     expect(html(<Drawer vm={cappedCodex} />)).toContain(
-      '会话占用 2/6 · 请求中 1 · 排队 1'
+      '会话占用 1/6 · 请求中 1 · 排队 1'
     )
   })
 

@@ -555,6 +555,12 @@ async fn routing_modes_propagate_from_config_through_schedcfg_and_drive_schedule
         telemetry_with_headroom(5.0, 45.0, 50.0, 5.0, 50.0, 5.0),
     );
 
+    // Phase A also left a recent session on claude-lo. Without it only claude-hi was used
+    // within the window, and avoiding it is the only reason to pick claude-lo.
+    engine.delete_sticky(&scheduler_proto::StickyQuery {
+        node_key: Some("claude_vm:claude-lo".into()),
+        ..Default::default()
+    });
     // Foreign session binds claude-hi within the 300s idle-first window -> new machine prefers idle claude-lo.
     let (foreign, _) = acquire_commit_release(
         &engine,

@@ -184,6 +184,10 @@ impl RoutingHooks for ProcessRoutingHooks {
                 updated += 1;
             }
         }
+        d.host
+            .codex_supervisor
+            .reload_shared_request_limit(routing)
+            .await;
         let payload =
             json!({"policy":{"capacity_defaults":table(routing)}, "apply_capacity": apply});
         let host = d.gemini_host.call("apply-policy", payload).await;
