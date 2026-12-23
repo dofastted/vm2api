@@ -2350,6 +2350,8 @@ struct CachedListEntry {
     /// The build that produced it: a later build only replaces it with a higher `seq`.
     seq: u64,
     at_ms: i64,
+    /// The last rebuild saw panel SWR. Check its outcome before serving this copy again.
+    revalidate: bool,
     used: u64,
     status: StatusCode,
     body: Arc<Value>,
@@ -2542,6 +2544,7 @@ impl IntegrationReadCache {
             CachedListEntry {
                 seq,
                 at_ms,
+                revalidate: false,
                 used: self.clock,
                 status,
                 body,
@@ -2612,6 +2615,7 @@ fn schedule_list(
     if foreground
         && !forced
         && let Some(entry) = g.entries.get(key)
+        && !entry.revalidate
         && now_ms().saturating_sub(entry.at_ms) < READ_CACHE_FRESH_MS
     {
         return Some(
@@ -2664,6 +2668,12 @@ fn schedule_list(
                     // SWR is valid for this read only. Giving it a new integration TTL would
                     // hide a failed background refresh and extend the panel's usable window.
                     if panel_swr {
+                        let mut cache = c.lock();
+                        if cache.inflight.get(&k).is_some_and(|build| build.seq == seq)
+                            && let Some(entry) = cache.entries.get_mut(&k)
+                        {
+                            entry.revalidate = true;
+                        }
                         return (status, Arc::new(body));
                     }
                     let bytes = size_of::<CachedListEntry>()
@@ -3862,6 +3872,7 @@ impl IntegrationRuntime {
         };
         if let (Some(hit), Some(age)) = (&existing, age_ms)
             && !force
+            && !hit.revalidate
             && age < READ_CACHE_STALE_MS
         {
             let label = if age < READ_CACHE_FRESH_MS {
@@ -3898,6 +3909,7 @@ impl IntegrationRuntime {
                     .unwrap_or_else(|| CachedListEntry {
                         seq: 0,
                         at_ms: now_ms(),
+                        revalidate: false,
                         used: 0,
                         status,
                         body,
@@ -4665,6 +4677,7 @@ mod tests {
         CachedListEntry {
             seq: 1,
             at_ms: 0,
+            revalidate: false,
             used: 0,
             status: StatusCode::OK,
             body: Arc::new(body),
