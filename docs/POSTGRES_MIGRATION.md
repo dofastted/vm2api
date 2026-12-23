@@ -104,7 +104,7 @@ sudo bash /opt/vm2api/deploy/replace-db-to-pg.sh \
 ```
 
 切换过程保证：
-1. **停服前完成全部前置校验**：依赖检查/自动补装（`postgresql-client`、`docker`/Compose、systemd 下 Node >= 22.5 + `pg`/`ioredis` + `legacy/scripts/migrate-sqlite-to-pg.mjs` 自动同步、Docker 镜像内 `migrate-sqlite-to-pg.mjs` + `pg`）、零停机 SQLite `--preflight`（表/列完整性、大小写重复用户名、外键孤儿行、目标库 `CREATE` 权限）、端口冲突检测与顺延、目标 PG `SELECT 1` 探针——任何条件不满足都在零停机下安全退出。
+1. **停服前完成全部前置校验**：依赖检查/自动补装（`postgresql-client`、`docker`/Compose、systemd 下 Node >= 22.5 + `pg`/`ioredis` + v2.0.251 的 `legacy/scripts/migrate-sqlite-to-pg.mjs` 自动同步、Docker 镜像内 `migrate-sqlite-to-pg.mjs` + `pg`）、零停机 SQLite `--preflight`（表/列完整性、大小写重复用户名、外键孤儿行、目标库 `CREATE` 权限）、端口冲突检测与顺延、目标 PG `SELECT 1` 探针——任何条件不满足都在零停机下安全退出。
 2. **绝不触碰运行中的 `kin-*` 槽容器、`vms/` 目录或设备授权**；仅短暂停机 `vm2api` 控制面（兼容普通 Compose、蓝绿与 systemd/overlay 部署，自动识别 `vm2api.service` 及 `strangler.conf` 等 drop-in 的真实 `PORT`/`KIN_API_KEY`/`KIN_DB_PATH`）。
 3. 停服后先对 `kin.db` 做 `WAL checkpoint(TRUNCATE)`；若检测到旧版 SQLite（低于最低基线 `084` / 80 迁移），自动先备份原始库至 `pre-catchup/` 并使用最终 SQLite 兼容版镜像离线追平至 `084` 后再将原 `kin.db`（含 WAL/SHM）、`.env`、`VERSION`、`docker-compose.yml` 与当前镜像标签快照备份至 `data/backups/pre-pg-migration-<时间戳>/`（ARM64 源码安装位于 `.local/arm64/data/backups/`），原 SQLite 永不删除。
 4. 流式分批迁移全部 48 张静态活跃业务表 + `thinking_signature_owners`（共 **49 张表**；历史废弃表 `*_legacy` 自动跳过；若发现未映射新表或缺失列立即中止防止静默丢数据），清理 PostgreSQL 禁止的 UTF-8 NUL 字节，协调 `groups`/`jev_usage_meta` 预置种子行，保留原 SQLite 建库时间至 `settings.usage_logs_db_created_at` 以保持 `logCoverageStart()` 连续，重置全部 `BIGSERIAL` 序列并运行 `ANALYZE`。
@@ -112,6 +112,8 @@ sudo bash /opt/vm2api/deploy/replace-db-to-pg.sh \
 6. systemd 模式将数据库/Redis 连接串写入 `0600` 权限的 `.env.postgres` 并通过 `20-postgres.conf` 的 `EnvironmentFile=` 加载（含 `[Unit] After=` 启动序约束）；Docker 模式使用 `--force-recreate` 启动控制面；随后核验真实端口 `/health` 与 `/api/panel/database/metrics` 返回 `engine: "postgres"` 且 `ok: true`；在 Linux amd64 且已部署 `vm2api-gemini.service` 的宿主机上自动初始化独立 `craggemini` schema 并同步 `/etc/vm2api/gemini-postgres.env`（与主库 `public` schema 隔离以免影响逻辑备份恢复）；停服后的失败通过 `EXIT` 触发恢复检查，仅在备份、原 SQLite 和 Git 状态核实通过后恢复 SQLite，不能核实时保留现场并报错。
 
 ### 3.3 仅执行纯数据迁移工具（开发/测试）
+
+下面的命令在 v2.0.251 的代码里执行（`git checkout v2.0.251` 或该版本的部署目录）：
 
 ```bash
 # 零停机预扫 SQLite 表结构与约束隐患

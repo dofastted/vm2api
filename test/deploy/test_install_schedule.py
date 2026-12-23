@@ -208,6 +208,27 @@ fetch_file() {
             self.assertTrue((root / "docker-compose.local.yml.upstream").exists())
             self.assertTrue((root / "store").is_dir())
 
+    def test_fetch_release_files_asks_a_new_release_only_for_files_it_ships(self):
+        repo = Path(__file__).resolve().parents[2]
+        mock = r'''
+fetch_file() {
+  local tag="$1" rel="$2" dest="$3"
+  printf '%s\n' "$rel" >> "$TEST_ROOT/requested"
+  : > "$dest"
+}
+'''
+        for arch in ("amd64", "arm64"):
+            with self.subTest(arch=arch), tempfile.TemporaryDirectory() as tmp:
+                res = run_installer(
+                    f'INSTALL_DIR="$TEST_ROOT"; HOST_ARCH={arch}; fetch_release_files v2.0.254',
+                    mock=mock,
+                    extra_env={"TEST_ROOT": tmp},
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                requested = (Path(tmp) / "requested").read_text().split()
+                self.assertIn("deploy/install.sh", requested)
+                self.assertEqual([], [rel for rel in requested if not (repo / rel).is_file()])
+
     def test_fetch_release_files_backs_up_changed_compose_and_skips_unchanged(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

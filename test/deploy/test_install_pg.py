@@ -652,6 +652,8 @@ class ReplaceDbToPgPreflightTests(unittest.TestCase):
             (root / "data").mkdir(parents=True)
             (root / "data" / "kin.db").write_text("sqlite", encoding="utf-8")
             (root / "package.json").write_text('{"name":"vm2api","type":"module"}\n', encoding="utf-8")
+            (root / "scripts").mkdir()
+            (root / "scripts" / "migrate-sqlite-to-pg.mjs").write_text("export {}\n", encoding="utf-8")
             fake_bin.mkdir()
 
             stop_log = Path(tmp) / "systemctl.log"
