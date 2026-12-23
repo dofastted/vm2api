@@ -494,7 +494,7 @@ function scheduler(v: VendorId): SettingPage {
           }),
         o &&
           N('单账号会话上限', 'codex.quota.max_sessions', '个', 0, 256, {
-            hint: '0 不限。',
+            hint: '0 不限。老会话可多进几个，见套餐容量的「老会话可超出」。',
           }),
         o &&
           N(
