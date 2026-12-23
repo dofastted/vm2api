@@ -28,6 +28,7 @@ test('Gemini maintenance runtime files, daemon -I import, and apparmor helper un
 }, () => {
   for (const relative of [
     'test/unit/gemini-maintenance-runtime-files.py',
+    'test/unit/gemini-maintenance-old-runtime-verify.py',
     'test/unit/gemini-maintenance-daemon-import.py',
     'test/unit/test_gemini_host_apparmor.py',
   ]) {

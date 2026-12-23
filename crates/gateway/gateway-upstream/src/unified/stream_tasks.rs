@@ -1410,6 +1410,15 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                                 truncated = true;
                                 break;
                             }
+                            // A search may publish its second billable step after thinking has
+                            // started. Keep pending cross-frame matches and replace the estimate.
+                            if ev_name.as_deref() == Some("kin_prompt_mask")
+                                && let Some((hide, mask)) =
+                                    super::response_stream::kernel_prompt_audit(&decoder)
+                            {
+                                mask_state.hide_cfg = hide.cloned();
+                                mask_state.mask_cfg = mask.cloned();
+                            }
                         }
                     } else if decoder.is_gemini() {
                         utf8_rem.extend_from_slice(&chunk);

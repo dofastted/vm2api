@@ -20,6 +20,26 @@ def quantiles(items):
     return [round(values[math.ceil(len(values) * p) - 1], 3) for p in (0.50, 0.95, 0.99, 1)]
 
 
+def optional_phase(values):
+    """Legacy risk stages vary by protocol and can finish after the old gate."""
+    accepted = []
+    missing = invalid = 0
+    for raw in values:
+        if raw is None or raw == "":
+            missing += 1
+            continue
+        value = float(raw)
+        if not math.isfinite(value) or value < 0:
+            invalid += 1
+            continue
+        accepted.append(value)
+    counts = {"valid": len(accepted), "missing": missing, "invalid": invalid}
+    # Do not present a provider subset as latency or total time for the whole cohort.
+    if missing or invalid or not accepted:
+        return None, None, counts
+    return quantiles(accepted), round(sum(accepted), 3), counts
+
+
 def unique(table):
     index = {row["rid"]: row for row in table}
     if "" in index or len(index) != len(table):
@@ -93,8 +113,11 @@ def summarize(folder):
 
     def cohort(ids):
         stats = {"size": len(ids)}
-        for k in ("pre_pg", "reserve", "match", "handoff", "dispatch", "hard", "review"):
+        for k in ("pre_pg", "reserve", "match", "handoff", "dispatch"):
             stats[k] = quantiles(float(phase[i][k]) for i in ids)
+        stats["risk_coverage"] = {}
+        for k in ("hard", "review"):
+            stats[k], _, stats["risk_coverage"][k] = optional_phase(phase[i].get(k) for i in ids)
         for k in ("byte_ms", "text_ms", "complete_ms", "settled_ms"):
             stats[k] = quantiles(float(joined[i][k]) for i in ids)
         for k in ("queued", "grants", "bound", "refresh", "deferred"):
@@ -116,8 +139,11 @@ def summarize(folder):
     report["slowest_50"] = cohort(tail)
     report["slowest_50"]["sum_ms"] = {
         k: round(sum(float(phase[i][k]) for i in tail), 3)
-        for k in ("dispatch", "pre_pg", "hard", "review", "reserve", "match", "handoff")
+        for k in ("dispatch", "pre_pg", "reserve", "match", "handoff")
     }
+    for k in ("hard", "review"):
+        _, total, _ = optional_phase(phase[i].get(k) for i in tail)
+        report["slowest_50"]["sum_ms"][k] = total
     report["samples"] = len(host)
     report["resource_coverage"] = coverage(host)
     observed = [h["procs"] for h in host if isinstance(h.get("procs"), dict)]

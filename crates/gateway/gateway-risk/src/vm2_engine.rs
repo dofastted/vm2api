@@ -209,10 +209,56 @@ pub(crate) fn is_low_signal_text(text: &str) -> bool {
     vm2_review::refusal::is_low_signal_text(&vm2_jscompat::string::w(text))
 }
 
+// The JS guard inspects the last *distinct* ask. For plain text conversations
+// prove it is unique before skipping the full UTF-16 projection. Attachment,
+// mixed and ambiguous payloads still go through the original guard.
+fn plain_last_ask(body: &JsonValue) -> Option<&str> {
+    fn text(turn: &JsonValue) -> Option<&str> {
+        if turn.get("role")?.as_str()? != "user" || turn.get("type").is_some_and(|t| t != "message")
+        {
+            return None;
+        }
+        let s = match turn.get("content")? {
+            JsonValue::String(s) => s.as_str(),
+            JsonValue::Array(parts) if parts.len() == 1 && parts[0].get("type")? == "text" => {
+                parts[0].get("text")?.as_str()?
+            }
+            _ => return None,
+        };
+        s.is_ascii().then_some(s)
+    }
+    // Equal normalized ASCII asks must agree after removing *all* JS
+    // whitespace. A false positive here only sends us to the full guard.
+    fn significant(s: &str) -> impl Iterator<Item = u8> + '_ {
+        s.bytes()
+            .filter(|b| !b.is_ascii_whitespace() && *b != 11)
+            .map(|b| b.to_ascii_lowercase())
+    }
+    if body.get("contents").is_some() || body.get("request").is_some() {
+        return None;
+    }
+    let (last, history) = body.get("messages")?.as_array()?.split_last()?;
+    let ask = text(last)?;
+    significant(ask).next()?;
+    for turn in history {
+        if turn.get("role")?.as_str()? == "assistant" {
+            continue;
+        }
+        if significant(text(turn)?).eq(significant(ask)) {
+            return None;
+        }
+    }
+    Some(ask)
+}
+
 /// See [`vm2_review::refusal::is_low_signal_request`]; `fallback_text` stands in for a missing body.
 pub(crate) fn is_low_signal_inbound(inbound: Option<&JsonValue>, fallback_text: &str) -> bool {
     match inbound {
-        Some(body) => vm2_review::refusal::is_low_signal_request(Some(&to_js(body)), None),
+        Some(body) => plain_last_ask(body)
+            .map(is_low_signal_text)
+            .unwrap_or_else(|| {
+                vm2_review::refusal::is_low_signal_request(Some(&to_js(body)), None)
+            }),
         None => is_low_signal_text(fallback_text),
     }
 }
@@ -1611,6 +1657,48 @@ pub(crate) fn account_in_scope(
 mod tests {
     use super::*;
     use vm2_review::distill::{DistillCtx, LEGACY_PROMPT_SCAN, detect_distill};
+
+    #[test]
+    fn plain_turn_low_signal_matches_legacy_and_falls_back_on_ambiguous_input() {
+        for last in [
+            "continue",
+            "long distinct request for analysis",
+            "  HELLO\tTHERE ",
+            "",
+            "\u{b}",
+        ] {
+            let body = json!({"messages":[
+                {"role":"user","content":[{"type":"text","text":"hello there"}]},
+                {"role":"assistant","content":"ignored"},
+                {"role":"user","content":last}
+            ]});
+            assert_eq!(
+                is_low_signal_inbound(Some(&body), ""),
+                vm2_review::refusal::is_low_signal_request(Some(&to_js(&body)), None)
+            );
+        }
+        let repeated = json!({"messages":[
+            {"role":"user","content":"cOntinue"},
+            {"role":"user","content":"long distinct request for analysis"},
+            {"role":"user","content":"   continue "}
+        ]});
+        assert_eq!(plain_last_ask(&repeated), None);
+        assert!(!is_low_signal_inbound(Some(&repeated), ""));
+        for part in [
+            json!({"type":"image"}),
+            json!({"type":"tool_result","content":"y"}),
+            json!({"type":"text","text":"世界"}),
+        ] {
+            let mixed = json!({"messages":[{"role":"user","content":[part]}, {"role":"user","content":"hi"}]});
+            assert_eq!(plain_last_ask(&mixed), None);
+            assert_eq!(
+                is_low_signal_inbound(Some(&mixed), ""),
+                vm2_review::refusal::is_low_signal_request(Some(&to_js(&mixed)), None)
+            );
+        }
+        let plain = json!({"messages":[{"role":"user","content":"question 1"},{"role":"user","content":[{"type":"text","text":"question 2"}]}]});
+        assert_eq!(plain_last_ask(&plain), Some("question 2"));
+    }
 
     #[test]
     fn projected_review_matches_js_parse_for_nested_unicode_and_numeric_keys() {

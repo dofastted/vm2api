@@ -79,6 +79,7 @@ def add_slot_counts(total, value):
 
 
 ROOT = Path(__file__).resolve().parents[1]
+PAYLOAD_TOOL = ROOT / "scripts/gemini_agy_patch.py"
 DEFAULT_MIN_AGY_VERSION = "1.5.20"
 _SEMVER_PARTS = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-([A-Za-z0-9._-]+))?$")
 _ACP_STATUS_PASSTHROUGH_KEYS = (
@@ -8478,18 +8479,17 @@ class Host:
         )
         for name in members:
             check_root_owned(source / name)
-        installer = ROOT / "legacy/scripts/install-gemini-payload.mjs"
-        if not installer.exists():
-            installer = ROOT / "scripts/install-gemini-payload.mjs"
         output = subprocess.run(
             [
-                "node",
-                str(installer),
+                sys.executable,
+                "-I",
+                str(PAYLOAD_TOOL),
+                "install-payload" if install else "verify-payload",
                 "--source",
                 str(source),
                 "--public-key",
                 str(public_key),
-                *(["--dest", str(self.payload)] if install else ["--check"]),
+                *(["--dest", str(self.payload)] if install else []),
             ],
             check=True,
             timeout=35,
@@ -15965,21 +15965,14 @@ def main():
         raise SystemExit("Gemini host paths must be absolute")
     check_root_owned(args.state.parent)
     args.state.mkdir(mode=0o711, exist_ok=True)
-    installer_script = ROOT / "legacy/scripts/install-gemini-payload.mjs"
-    if not installer_script.exists():
-        installer_script = ROOT / "scripts/install-gemini-payload.mjs"
-    payload_module = ROOT / "legacy/node/src/lib/gemini/payload.mjs"
-    if not payload_module.exists():
-        payload_module = ROOT / "src/lib/gemini/payload.mjs"
     for entry in (
         ROOT,
         Path(__file__),
         ROOT / "scripts/gemini-host-egress.sh",
-        installer_script,
+        PAYLOAD_TOOL,
         ROOT / "scripts/gemini_host_account.py",
         INFERENCE_MODULE,
         NATIVE_MODULE,
-        payload_module,
         args.state,
         args.socket.parent,
     ):

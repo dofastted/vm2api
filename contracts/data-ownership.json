@@ -126,6 +126,11 @@
     "rust"
    ]
   },
+  "execution_board_epochs": {
+   "writers": [
+    "rust"
+   ]
+  },
   "execution_release_retries": {
    "writers": [
     "rust"

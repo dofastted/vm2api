@@ -2059,7 +2059,6 @@ pub fn unrest_node(
                     if st.node_cooldown_until_ms > 0
                         || st.permanent_unschedulable
                         || st.has_transient_ban()
-                        || st.openai_degraded_restricted
                     {
                         cleared_cooldowns += 1;
                         cleared_scopes.push(CompactString::const_new("*"));
@@ -2070,7 +2069,7 @@ pub fn unrest_node(
                     st.node_cooldown_step = 0;
                     st.permanent_unschedulable = false;
                     st.permanent_reason = None;
-                    st.openai_degraded_restricted = false;
+                    // Only the plugin's persisted recovery can lift openai_degraded.
                     if st.dataplane_locked_unschedulable
                         || (!st.schedulable
                             && is_dataplane_hard_unschedulable_reason(

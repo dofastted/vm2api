@@ -750,9 +750,13 @@ fn iso_now(ports: &dyn UsagePorts) -> String {
 pub fn oauth_subscription_from_profile(profile: &Value, observed_at: i64) -> Value {
     static SEAT: OnceLock<Regex> = OnceLock::new();
     let id = flatten_oauth_identity(profile);
-    let seat = js::str_or_empty(js::get(js::get(Some(profile), "organization"), "seat_tier"))
-        .trim()
-        .to_lowercase();
+    let seat = js::str_or_empty(
+        profile
+            .pointer("/organization/seat_tier")
+            .or_else(|| profile.get("seat_tier")),
+    )
+    .trim()
+    .to_lowercase();
     let s = |v: &Option<String>| v.clone().map(Value::String).unwrap_or(Value::Null);
     json!({
         "account_uuid": s(&id.account_uuid),

@@ -553,6 +553,47 @@ fn release_db_error(err: impl std::fmt::Display) -> StoreError {
     StoreError::Database(format!("execution release recovery: {err}"))
 }
 
+// If both stores are unavailable, keep ownership of this bounded batch in
+// the existing writer. Never turn journal success into a Redis release ACK.
+// No detached retries per request: the bounded sender applies backpressure.
+async fn retain_failed_releases(
+    pool: &gateway_store::PgPool,
+    board: &str,
+    epoch: &str,
+    batch: &[Release],
+    cmd: &redis::Cmd,
+    writer: &mut ConnectionManager,
+    command_timeout: Duration,
+) -> bool {
+    let mut delay = Duration::from_millis(250);
+    loop {
+        if matches!(
+            timeout(
+                Duration::from_secs(2),
+                save_releases(pool, board, epoch, batch)
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
+            tracing::warn!(
+                batch = batch.len(),
+                "execution releases journaled for recovery"
+            );
+            return false;
+        }
+        tracing::error!(
+            batch = batch.len(),
+            "release journal unavailable, retaining fenced owners"
+        );
+        tokio::time::sleep(delay).await;
+        let response = timeout(command_timeout, cmd.query_async::<i32>(writer)).await;
+        if matches!(response, Ok(Ok(n)) if n >= 0 && n as usize <= batch.len()) {
+            return true;
+        }
+        delay = (delay * 2).min(Duration::from_secs(5));
+    }
+}
+
 async fn retry_releases(
     pool: &gateway_store::PgPool,
     conn: &mut ConnectionManager,
@@ -626,6 +667,60 @@ fn spawn_release_recovery(
     })
 }
 
+// PG remembers the first Redis generation, including when both gateways
+// restart. Serialise initial registration, never restore a missing epoch
+// from PG: doing so would re-enable stale owners on an empty board.
+async fn pinned_epoch(
+    pool: &gateway_store::PgPool,
+    conn: &mut ConnectionManager,
+    ns: &str,
+) -> Result<String, StoreError> {
+    let mut db = pool.get().await.map_err(release_db_error)?;
+    let tx = db.transaction().await.map_err(release_db_error)?;
+    tx.batch_execute("SET LOCAL synchronous_commit=on; SET LOCAL lock_timeout='2s'")
+        .await
+        .map_err(release_db_error)?;
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        &[&ns],
+    )
+    .await
+    .map_err(release_db_error)?;
+    let saved = tx
+        .query_opt(
+            "SELECT epoch FROM execution_board_epochs WHERE board=$1",
+            &[&ns],
+        )
+        .await
+        .map_err(release_db_error)?;
+    let key = format!("{ns}:epoch");
+    if saved.is_none() {
+        let _: bool = conn
+            .set_nx(&key, uuid::Uuid::new_v4().simple().to_string())
+            .await
+            .map_err(|_| startup_error())?;
+    }
+    let epoch: Option<String> = conn.get(&key).await.map_err(|_| startup_error())?;
+    let mismatch = || {
+        StoreError::Redis("execution board generation missing or changed; reconcile outstanding owners before restart".into())
+    };
+    let epoch = epoch.filter(|v| !v.is_empty()).ok_or_else(mismatch)?;
+    if let Some(row) = saved {
+        if row.get::<_, String>(0) != epoch {
+            return Err(mismatch());
+        }
+    } else {
+        tx.execute(
+            "INSERT INTO execution_board_epochs(board,epoch) VALUES ($1,$2)",
+            &[&ns, &epoch],
+        )
+        .await
+        .map_err(release_db_error)?;
+    }
+    tx.commit().await.map_err(release_db_error)?;
+    Ok(epoch)
+}
+
 pub(crate) async fn connect(
     cfg: &GatewayConfig,
     pool: gateway_store::PgPool,
@@ -670,12 +765,7 @@ pub(crate) async fn connect(
                 return Err(startup_error());
             }
         }
-        let key = format!("{ns}:epoch");
-        let _: bool = conn
-            .set_nx(&key, uuid::Uuid::new_v4().simple().to_string())
-            .await
-            .map_err(|_| startup_error())?;
-        let epoch: String = conn.get(&key).await.map_err(|_| startup_error())?;
+        let epoch = pinned_epoch(&pool, &mut conn, &ns).await?;
         let sub = subscribe(&client, &channel, full_topic.as_deref())
             .await
             .map_err(|_| startup_error())?;
@@ -762,19 +852,16 @@ pub(crate) async fn connect(
                 }
             }
             if !released {
-                if !matches!(
-                    timeout(
-                        Duration::from_secs(2),
-                        save_releases(&pool, &prefix, &generation, &batch)
-                    )
-                    .await,
-                    Ok(Ok(()))
-                ) {
-                    tracing::error!("could not persist release retries");
-                }
-                for msg in &batch {
-                    tracing::error!(node=%msg.node,owner=%msg.owner,"shared execution needs reconciliation");
-                }
+                released = retain_failed_releases(
+                    &pool,
+                    &prefix,
+                    &generation,
+                    &batch,
+                    &cmd,
+                    &mut writer,
+                    command_timeout,
+                )
+                .await;
             }
             // An epoch-checked script returning zero also confirms absence:
             // a previous attempt may already have deleted this exact owner.
@@ -807,6 +894,34 @@ pub(crate) async fn connect(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    #[ignore = "isolated migrated PG and state Redis on loopback"]
+    async fn cold_peers_share_epoch_and_reject_lost_or_replaced_board() {
+        let url = std::env::var("VM2API_TEST_REDIS_STATE_URL").unwrap();
+        let pg = std::env::var("VM2API_TEST_PG_URL").unwrap();
+        assert!(url.starts_with("redis://127.0.0.1:"));
+        assert!(pg.starts_with("postgres://postgres@127.0.0.1:"));
+        let pool = gateway_store::build_pg_pool(&pg, 2).unwrap();
+        let client = Client::open(url).unwrap();
+        let mut a = client.get_connection_manager().await.unwrap();
+        let mut b = client.get_connection_manager().await.unwrap();
+        let ns = format!("test:{}:{{execution}}:v1", uuid::Uuid::new_v4());
+        let key = format!("{ns}:epoch");
+        let (x, y) = tokio::join!(
+            pinned_epoch(&pool, &mut a, &ns),
+            pinned_epoch(&pool, &mut b, &ns)
+        );
+        let original = x.unwrap();
+        assert_eq!(original, y.unwrap());
+        let _: usize = a.del(&key).await.unwrap();
+        assert!(pinned_epoch(&pool, &mut b, &ns).await.is_err());
+        assert!(!a.exists::<_, bool>(&key).await.unwrap());
+        let _: () = a.set(&key, "other").await.unwrap();
+        assert!(pinned_epoch(&pool, &mut b, &ns).await.is_err());
+        let _: () = a.set(&key, &original).await.unwrap();
+        assert_eq!(pinned_epoch(&pool, &mut b, &ns).await.unwrap(), original);
+    }
+
     #[tokio::test]
     #[ignore = "isolated migrated PG and state Redis on loopback"]
     async fn competing_nodes_and_persisted_release_recovery() {
@@ -854,7 +969,19 @@ mod tests {
             queued: None,
             ack: None,
         }];
-        save_releases(&pool, &board, "e1", &batch).await.unwrap();
+        let cmd = release_command(&board, "e1", "test:available", &batch);
+        assert!(
+            !retain_failed_releases(
+                &pool,
+                &board,
+                "e1",
+                &batch,
+                &cmd,
+                &mut c,
+                Duration::from_secs(1)
+            )
+            .await
+        );
         save_releases(&pool, &board, "e1", &batch).await.unwrap();
         drop(pool);
         let _: () = c.set(&epoch, "e2").await.unwrap();
@@ -911,13 +1038,30 @@ mod tests {
             queued: None,
             ack: None,
         }];
-        assert_eq!(
-            release_command(&board, "e1", &format!("{board}:available"), &second)
-                .query_async::<i32>(&mut c)
-                .await
-                .unwrap(),
-            1
+        // Lose both release routes, then restore Redis while PG is still
+        // unavailable. A stale epoch can never free the replacement owner.
+        let unavailable_pg = gateway_store::build_pg_pool(&pg, 1).unwrap();
+        unavailable_pg.close();
+        let _: () = c.set(&epoch, "e2").await.unwrap();
+        let cmd = release_command(&board, "e1", &format!("{board}:available"), &second);
+        let recovery = retain_failed_releases(
+            &unavailable_pg,
+            &board,
+            "e1",
+            &second,
+            &cmd,
+            &mut other,
+            Duration::from_secs(1),
         );
+        tokio::pin!(recovery);
+        assert!(
+            timeout(Duration::from_millis(400), &mut recovery)
+                .await
+                .is_err()
+        );
+        assert_eq!(c.hlen::<_, usize>(format!("{board}:B")).await.unwrap(), 2);
+        let _: () = c.set(&epoch, "e1").await.unwrap();
+        assert!(timeout(Duration::from_secs(3), recovery).await.unwrap());
         assert!(
             !c.exists::<_, bool>(format!("{board}:owners"))
                 .await

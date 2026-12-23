@@ -953,6 +953,25 @@ def load_tests(loader, tests, pattern):
     return suite
 
 
+def test_malformed_grant_token_is_reported_as_a_grant_error():
+    for token in ("CRAGD1.!!!.AAAA", "CRAGD1.AAAA.!!!", "CRAGD1.AB.AAAA"):
+        data = {"grant": token, "broker_url": "https://dl.vm2api.org"}
+        try:
+            impl._checked_grant(
+                data,
+                host_id="a" * 64,
+                public_key=b"\0" * 32,
+                broker_url="https://dl.vm2api.org",
+                now=0,
+            )
+        except RuntimeError as error:
+            assert str(error) == "invalid artifact download grant", (token, error)
+        except ValueError as error:
+            raise AssertionError(f"{token} reported as {error}") from None
+        else:
+            raise AssertionError(f"{token} accepted")
+
+
 if __name__ == "__main__":
     for name, case in sorted(globals().items()):
         if name.startswith("test_"):

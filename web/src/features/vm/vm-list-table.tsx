@@ -32,7 +32,6 @@ import {
 } from '@/lib/vm-kind'
 import {
   availabilityStateOf,
-  isRestrictedSchedule,
   seatTitle,
   slotNodeLabel,
   vmCredDead,
@@ -239,7 +238,7 @@ export function nextColSort(
 /** 可用在前、受限沉底、不可用最后（凭证失效的再往后）；排序只在同状态内生效。 */
 function stateRank(vm: Vm): number {
   if (availabilityStateOf(vm) !== 'unavailable')
-    return isRestrictedSchedule(vm) ? 1 : 0
+    return vmListState(vm) === 'restricted' ? 1 : 0
   return vmCredDead(vm) ? 3 : 2
 }
 

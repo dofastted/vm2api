@@ -275,10 +275,12 @@ impl PanelCache {
             .invalidations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let prefix = format!("{ns}:");
+        let snapshot_prefix = format!("snap:{prefix}");
+        let keep = |key: &str| !key.starts_with(&prefix) && !key.starts_with(&snapshot_prefix);
         let mut g = self.inner.lock();
-        g.map.retain(|k, _| !k.starts_with(&prefix));
-        g.refreshing.retain(|k, _| !k.starts_with(&prefix));
-        g.key_epochs.retain(|k, _| !k.starts_with(&prefix));
+        g.map.retain(|k, _| keep(k));
+        g.refreshing.retain(|k, _| keep(k));
+        g.key_epochs.retain(|k, _| keep(k));
         g.generation = g.generation.wrapping_add(1);
     }
 
@@ -517,6 +519,29 @@ impl PanelCache {
             cache_status: "hit",
         })
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn p1_snapshot_coalesces_and_invalidates_only_its_namespace() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let cache = Arc::new(PanelCache::new(Arc::new(|| 42)));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let loader: Loader = Arc::new(move || {
+        let count = calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            Ok(Value::from(count))
+        })
+    });
+    let read = |ns: &'static str| cache.snapshot(ns, &Value::Null, loader.clone(), 1000, false);
+    let (first, second) = tokio::join!(read("panel"), read("panel"));
+    assert_eq!(*first.unwrap().value, 0);
+    assert_eq!(*second.unwrap().value, 0);
+    assert_eq!(*read("panel-extra").await.unwrap().value, 1);
+    cache.invalidate_namespace("panel");
+    assert_eq!(*read("panel-extra").await.unwrap().value, 1);
+    assert_eq!(*read("panel").await.unwrap().value, 2);
 }
 
 /// `sendCachedJson(req, res, status, payload, { etag, cacheStatus })`.

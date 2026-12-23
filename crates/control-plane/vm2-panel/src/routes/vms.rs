@@ -27,6 +27,7 @@ pub const ROUTES: &[RouteSpec] = &[
     post("/api/panel/vms/:id/activate").done(),
     post("/api/panel/vms/:id/auto-stop/cancel").done(),
     post("/api/panel/vms/:id/circuit/reset").done(),
+    post("/api/panel/vms/:id/maintain").same_origin().done(),
     post("/api/panel/vms/:id/claude-reset/query").done(),
     post("/api/panel/vms/:id/claude-reset/redeem").done(),
     post("/api/panel/vms/:id/collect-identity").done(),

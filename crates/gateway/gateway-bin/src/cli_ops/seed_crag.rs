@@ -787,7 +787,7 @@ pub fn seed_crag_factory(root: &Path, image_root: &Path, arch: &str) -> Result<V
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -815,7 +815,7 @@ mod tests {
         b
     }
 
-    fn seed_signed_crag_pkg(dir: &Path) {
+    pub(in crate::cli_ops) fn seed_signed_crag_pkg(dir: &Path) {
         fs::create_dir_all(dir.join("claude-code-2.1.321")).unwrap();
         let crag_bin = fake_elf64(b"crag-5.0.3");
         let claude_bin = fake_elf64(b"claude-2.1.321");

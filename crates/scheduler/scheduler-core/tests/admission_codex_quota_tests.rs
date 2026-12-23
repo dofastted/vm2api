@@ -763,6 +763,7 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
         CompactString::const_new("claude-opus-5"),
     ];
     max_node.quota_override = Some(NodeQuotaOverride {
+        fable_plan_eligible: None,
         limit_5h: Some(0.90),
         limit_7d: Some(0.95),
         block_on_5h: None,
@@ -2285,6 +2286,7 @@ fn codex_vm_honors_per_node_quota_override_limits_and_block_flags() {
     };
     let mut node = codex_node("c_ov", None, None);
     node.quota_override = Some(scheduler_proto::NodeQuotaOverride {
+        fable_plan_eligible: None,
         limit_5h: Some(0.60),
         limit_7d: Some(0.95),
         block_on_5h: Some(true),
@@ -2355,6 +2357,7 @@ fn codex_vm_honors_per_node_quota_override_limits_and_block_flags() {
     rt.apply_telemetry_synced(&NodeTelemetryUpdate {
         node_key: NodeKey::from("codex_vm:c_ov"),
         quota_override: Some(Some(scheduler_proto::NodeQuotaOverride {
+            fable_plan_eligible: None,
             limit_5h: Some(0.60),
             limit_7d: Some(0.95),
             block_on_5h: Some(false),

@@ -309,22 +309,22 @@ pub use lifecycle::{
 pub use pre_dispatch::selected_scope_account;
 pub use request_prep::{
     EnabledTargetPlatforms, GeminiTransportOverride, UnifiedExecutionOutcome,
-    UnifiedRequestContext, build_gemini_waf_config_from_routing, build_redactor_from_routing,
-    classify_model_family_and_virtual_pool, classify_model_family_for_request,
-    extract_pinned_vm_id, is_count_tokens_enabled, is_panel_diagnostics_request,
+    UnifiedRequestContext, apply_persona_hide_to_flat_usage, build_gemini_waf_config_from_routing,
+    build_redactor_from_routing, classify_model_family_and_virtual_pool,
+    classify_model_family_for_request, extract_pinned_vm_id, is_count_tokens_enabled,
+    is_panel_diagnostics_request, native_interactions_mask_enabled,
     resolve_gemini_transport_override,
 };
 use request_prep::{
-    apply_persona_hide_to_flat_usage, apply_pool_prompt_policy_to_draft, build_health_probe_target,
-    draft_has_video, eager_tool_streaming_enabled, effective_api_direct_cache_ttl,
-    effective_target_model_family, estimate_anthropic_large_cold, estimate_value_tokens,
-    extract_inbound_parent_session_id, gemini_attempt_is_zero_mode, inbound_body_has_tools,
-    pool_chain_supports_model_family, populate_acp_extra_fields, proto_to_ir_cache_ttl,
-    resolve_continuing_node_keys_for_family, resolve_effective_prompt_mask_enabled,
-    resolve_gemini_target_channel_plan, resolve_pinned_node_key, resolve_proto_cache_ttl,
-    resolve_risk_session_id, resolve_slot_prompt_flags, resolve_target_channel,
-    resolve_unified_scheduler_identity, run_sanitizer_with_prefix_cache,
-    third_party_request_has_zero_cache_signals,
+    apply_pool_prompt_policy_to_draft, build_health_probe_target, draft_has_video,
+    eager_tool_streaming_enabled, effective_api_direct_cache_ttl, effective_target_model_family,
+    estimate_anthropic_large_cold, estimate_value_tokens, extract_inbound_parent_session_id,
+    gemini_attempt_is_zero_mode, inbound_body_has_tools, pool_chain_supports_model_family,
+    populate_acp_extra_fields, proto_to_ir_cache_ttl, resolve_continuing_node_keys_for_family,
+    resolve_effective_prompt_mask_enabled, resolve_gemini_target_channel_plan,
+    resolve_pinned_node_key, resolve_proto_cache_ttl, resolve_risk_session_id,
+    resolve_slot_prompt_flags, resolve_target_channel, resolve_unified_scheduler_identity,
+    run_sanitizer_with_prefix_cache, third_party_request_has_zero_cache_signals,
 };
 pub(crate) use request_prep::{
     codex_kernel_options_from_routing, collect_model_gated_nodes_for_request,
@@ -837,7 +837,9 @@ impl FailoverRunner {
         let mut transient_tried_nodes: Vec<NodeKey> = Vec::new();
         let mut queue_recovered = false;
         let mut gemini_model_capacity_nodes: HashSet<NodeKey> = HashSet::new();
-        let mut active_lease: Option<(LeaseGuard, scheduler_proto::AcquireResponse)> = None;
+        // Retry only needs the prior destination. Do not duplicate the entire
+        // ranked candidate list and exclusion diagnostics on every grant.
+        let mut active_lease: Option<(LeaseGuard, scheduler_proto::SelectedNodeInfo)> = None;
         let mut last_attempt_failure: Option<PendingAttemptFailure> = None;
         let mut last_attempt_log_snap: Option<LastAttemptLogSnapshot> = None;
         let mut home_node_key: Option<NodeKey> = None;
@@ -932,6 +934,7 @@ impl FailoverRunner {
                 .as_ref()
                 .is_some_and(|sent| sent.load(std::sync::atomic::Ordering::Acquire))
         };
+        let mut host_wait = crate::craggemini_client::GeminiHostWait::default();
         let mut attempt_idx = 0;
         'attempts: while attempt_idx < max_attempts {
             attempt_idx += 1;
@@ -952,7 +955,7 @@ impl FailoverRunner {
             let (acquired, attempt_allowed_node_keys) = if let Some((prev_guard, prev_acq)) =
                 active_lease.take()
             {
-                let exit_id = self.resolve_exit_id(&prev_acq.selected_node);
+                let exit_id = self.resolve_exit_id(&prev_acq);
                 let fail_report = last_attempt_failure
                     .as_ref()
                     .map(|f| f.to_failure_report(exit_id.clone()))
@@ -1008,7 +1011,7 @@ impl FailoverRunner {
                 }
                 let next_acq = build_acq_req(
                     &acq_req_ctx,
-                    attempt_idx as u32,
+                    host_wait.scheduler_attempt(attempt_idx as u32),
                     hard_exclude_nodes.clone(),
                     transient_tried_nodes.clone(),
                     &attempt_model_gated_nodes,
@@ -1024,7 +1027,7 @@ impl FailoverRunner {
                     .await
                 {
                     Ok((next, next_guard)) => {
-                        active_lease = Some((next_guard, next.clone()));
+                        active_lease = Some((next_guard, next.selected_node.clone()));
                         (next, allowed_keys)
                     }
                     Err(sched_err) => {
@@ -1073,7 +1076,7 @@ impl FailoverRunner {
             } else {
                 let acq_req = build_acq_req(
                     &acq_req_ctx,
-                    1,
+                    host_wait.scheduler_attempt(attempt_idx as u32),
                     hard_exclude_nodes.clone(),
                     transient_tried_nodes.clone(),
                     &attempt_model_gated_nodes,
@@ -1107,11 +1110,41 @@ impl FailoverRunner {
                             acq.lease_id.clone(),
                             acq.selected_node.node_key.clone(),
                         );
-                        active_lease = Some((guard, acq.clone()));
+                        active_lease = Some((guard, acq.selected_node.clone()));
                         (acq, allowed_keys)
                     }
                     Err(sched_err) => {
-                        let guard = quota_guard_rejection(&sched_err);
+                        let withdrawn = model_family == ModelFamily::Gemini
+                            && pinned_node_key.is_none()
+                            && crate::craggemini_client::inventory_withdrawn(
+                                self.engine(),
+                                &sched_err,
+                            );
+                        let guard = if withdrawn {
+                            if host_wait
+                                .recovered(
+                                    self.gemini_client(),
+                                    self.engine(),
+                                    crate::craggemini_client::INVENTORY_UNAVAILABLE,
+                                    None,
+                                    deadline,
+                                )
+                                .await
+                            {
+                                attempt_idx -= 1;
+                                continue 'attempts;
+                            }
+                            let code = crate::craggemini_client::INVENTORY_UNAVAILABLE;
+                            Some(CanonicalStreamError {
+                                code: code.into(),
+                                message: format!("Gemini host inventory unavailable ({code})"),
+                                status: 503,
+                                retryable: true,
+                                is_context_length_exceeded: false,
+                            })
+                        } else {
+                            quota_guard_rejection(&sched_err)
+                        };
                         self.record_schedule_rejection(
                             &ctx,
                             &parsed_inbound,
@@ -1124,10 +1157,14 @@ impl FailoverRunner {
                             guard.as_ref(),
                         );
                         if let Some(canonical) = guard {
-                            return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
-                                inbound_proto,
-                                &canonical,
-                            )));
+                            let mut response = write_error_as(inbound_proto, &canonical);
+                            if withdrawn {
+                                response.headers.insert(
+                                    http::header::RETRY_AFTER,
+                                    HeaderValue::from_static("1"),
+                                );
+                            }
+                            return Ok(UnifiedExecutionOutcome::Immediate(response));
                         }
                         if input_audio
                             && sched_err.explain().is_some_and(|e| {
@@ -1156,6 +1193,7 @@ impl FailoverRunner {
             };
 
             let node = &acquired.selected_node;
+            tracing::debug!(target:"gateway_dispatch::lease_ready", request_id = %ctx.request_id);
             let turn_binding = node.gemini_binding.as_deref();
             let host_model_test = panel_diagnostics
                 && pinned_node_key.as_ref() == Some(&node.node_key)
@@ -1258,18 +1296,21 @@ impl FailoverRunner {
                     .as_ref()
                     .is_some_and(|(platform, _)| Some(*platform) == risk_platform);
             let mut attempt_intercept;
+            // One lease timer spans review, materialization and streaming.
+            // Inflight updates use the same synchronized metadata throughout.
+            let mut lease_heartbeat_guard = active_lease.as_ref().map(|(guard, _)| {
+                ActiveLeaseHeartbeatGuard::spawn(
+                    Arc::clone(self.engine()),
+                    guard.lease_id().clone(),
+                    Some(&inflight_guard),
+                )
+            });
+            tracing::debug!(target:"gateway_dispatch::review_ready", request_id = %ctx.request_id);
             if already_reviewed {
                 attempt_intercept = reviewed.as_ref().and_then(|(_, audit)| audit.clone());
             } else {
                 // A failover onto another platform is reviewed again without its own slot in the way.
                 drop(traffic_guard.take());
-                let review_heartbeat = active_lease.as_ref().map(|(guard, _)| {
-                    ActiveLeaseHeartbeatGuard::spawn(
-                        Arc::clone(self.engine()),
-                        guard.lease_id().clone(),
-                        None,
-                    )
-                });
                 let verdict = self
                     .review_selected_account(pre_dispatch::SelectedAccountReview {
                         pre_input: &pre_input,
@@ -1284,7 +1325,7 @@ impl FailoverRunner {
                         deadline,
                     })
                     .await;
-                drop(review_heartbeat);
+                tracing::debug!(target:"gateway_dispatch::review_done", request_id = %ctx.request_id);
                 if !matches!(
                     verdict,
                     Ok(pre_dispatch::SelectedAccountVerdict::Allow { .. })
@@ -1376,7 +1417,7 @@ impl FailoverRunner {
                     (None, None) => None,
                 };
 
-            distinct_nodes.insert(node.node_key.clone());
+            let first_visit = distinct_nodes.insert(node.node_key.clone());
             let has_backup_candidate = has_untried_backup_candidate(
                 self.engine().as_ref(),
                 &acquired,
@@ -1553,15 +1594,6 @@ impl FailoverRunner {
                 }
                 return Ok(previous_response_not_found(inbound_proto));
             }
-            // Transfer the heartbeat to the streaming task on commit. Its read loop can
-            // stall indefinitely behind a full downstream channel, including during drain.
-            let mut lease_heartbeat_guard = active_lease.as_ref().map(|(guard, _)| {
-                ActiveLeaseHeartbeatGuard::spawn(
-                    Arc::clone(self.engine()),
-                    guard.lease_id().clone(),
-                    Some(&inflight_guard),
-                )
-            });
             let attempt_prep::AssembledAttemptSlotContext {
                 sticky_switched,
                 session_purified,
@@ -1667,6 +1699,7 @@ impl FailoverRunner {
                 }
             }
             let shared_flat = Arc::clone(shared_flat_opt.as_ref().unwrap());
+            tracing::debug!(target:"gateway_dispatch::materialized", request_id = %ctx.request_id);
             let raw_previous = shared_flat.passthrough.previous_response_id.as_deref();
             // A text session may have borrowed another slot for this response.
             // Only an explicit pin or a single configured VM permits a cold raw ID.
@@ -2045,13 +2078,48 @@ impl FailoverRunner {
                         Err(GatewayError::Blocked {
                             http_status,
                             code,
-                            message,
+                            mut message,
                         }) => {
+                            let host_block = target_channel == TargetChannel::GeminiCrag
+                                && pinned_node_key.is_none()
+                                && http_status == 503
+                                && crate::craggemini_client::is_host_block(&code);
+                            if host_block {
+                                drop(lease_heartbeat_guard.take());
+                                if let Some((guard, _)) = active_lease.take() {
+                                    guard.release_aborted(Some(code.to_string()));
+                                }
+                                let generation =
+                                    turn_binding.and_then(|b| b.credential_generation.as_deref());
+                                if host_wait
+                                    .recovered(
+                                        self.gemini_client(),
+                                        self.engine(),
+                                        &code,
+                                        Some((&account_id, generation)),
+                                        deadline,
+                                    )
+                                    .await
+                                {
+                                    if first_visit {
+                                        distinct_nodes.remove(&node.node_key);
+                                    }
+                                    if let Some(count) = node_attempt_counts.get_mut(&node.node_key)
+                                    {
+                                        *count -= 1;
+                                    }
+                                    total_hops -= 1;
+                                    attempt_idx -= 1;
+                                    continue 'attempts;
+                                }
+                                message = format!("Gemini host unavailable ({code})");
+                            }
                             if let Some((error_class, hard_exclude_this_node)) =
                                 classify_retryable_gemini_turn_blocked(
                                     target_channel,
                                     http_status,
                                     code.as_str(),
+                                    pinned_node_key.is_some(),
                                 )
                             {
                                 let pending = PendingAttemptFailure {
@@ -2157,10 +2225,16 @@ impl FailoverRunner {
                                 code: code.clone(),
                                 message: message.clone(),
                                 status: http_status,
-                                retryable: false,
+                                retryable: host_block,
                                 is_context_length_exceeded: false,
                             };
-                            let rendered_err = write_error_as(inbound_proto, &err);
+                            let mut rendered_err = write_error_as(inbound_proto, &err);
+                            if host_block {
+                                rendered_err.headers.insert(
+                                    http::header::RETRY_AFTER,
+                                    HeaderValue::from_static("1"),
+                                );
+                            }
                             if !log_cfg.is_off() {
                                 let now_ms = self.engine().now_ms();
                                 let via_str = target_channel_via(target_channel);
@@ -4005,6 +4079,10 @@ impl FailoverRunner {
 
                     match collected_res {
                         Ok((collected, up_service_tier, extra_billing)) => {
+                            let (attempt_persona_hide, attempt_persona_mask) =
+                                response_stream::kernel_prompt_audit(&decoder)
+                                    .map(|(hide, mask)| (hide.cloned(), mask.cloned()))
+                                    .unwrap_or((attempt_persona_hide, attempt_persona_mask));
                             if let Some(read) = pending_read {
                                 read.finish(collected.usage);
                             }
@@ -5445,8 +5523,10 @@ impl FailoverRunner {
                     let selected_node_key = node.node_key.clone();
                     let resp_headers_for_debug = resp_headers.clone();
                     let stream_outbound_capture = attempt_outbound_capture;
-                    let generic_persona_mask = attempt_persona_mask;
-                    let generic_persona_hide = attempt_persona_hide;
+                    let (generic_persona_hide, generic_persona_mask) =
+                        response_stream::kernel_prompt_audit(&decoder)
+                            .map(|(hide, mask)| (hide.cloned(), mask.cloned()))
+                            .unwrap_or((attempt_persona_hide, attempt_persona_mask));
                     let risk_principal = RiskPrincipal::for_api_key(
                         &ctx.api_key,
                         effective_pre_session_id
@@ -5633,7 +5713,7 @@ impl FailoverRunner {
         });
         let exit_id = active_lease
             .as_ref()
-            .and_then(|(_, acq)| self.resolve_exit_id(&acq.selected_node));
+            .and_then(|(_, node)| self.resolve_exit_id(node));
         release_active_lease_with_failure(&mut active_lease, &final_failure, exit_id);
         let resp = render_pending_terminal_response(
             inbound_proto,

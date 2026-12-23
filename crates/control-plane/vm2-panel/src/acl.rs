@@ -604,6 +604,15 @@ mod tests {
     }
 
     #[test]
+    fn slot_maintenance_is_admin_only() {
+        let path = "/api/panel/vms/vm-a-01/maintain";
+        assert!(allowed("POST", path, "admin"));
+        for role in ["user", "super"] {
+            assert!(!allowed("POST", path, role), "{role}");
+        }
+    }
+
+    #[test]
     fn global_routing_stays_admin_only_and_every_role_sees_specs() {
         for m in ["GET", "PUT"] {
             assert!(allowed(m, "/api/panel/routing", "admin"));

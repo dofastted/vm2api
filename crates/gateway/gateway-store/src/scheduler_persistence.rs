@@ -2072,6 +2072,7 @@ impl SchedulerPersistenceStore {
             pools,
             nodes,
             gemini_turn_bindings: Default::default(),
+            gemini_inventory_unavailable: false,
             codex_grant_versions: Default::default(),
             codex_quota: Default::default(),
             anthropic_quota: None,
