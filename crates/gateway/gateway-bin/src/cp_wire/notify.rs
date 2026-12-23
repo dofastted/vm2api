@@ -982,9 +982,8 @@ fn round1(x: f64) -> f64 {
 /// uptimes. `heap_*` are the process RSS (no JS heap); `memory_pressure` is null.
 pub fn host_stats(started: std::time::Instant) -> Value {
     let n = vm2_notify::js::num;
-    let cpus = std::thread::available_parallelism().map_or(1, usize::from) as f64;
     let [l1, l5, l15] = loadavg();
-    let cpu_pct = round1((l1 / cpus * 100.0).clamp(0.0, 100.0));
+    let (cpus, cpu_pct) = super::p10live::host_cpu_stats(l1);
     let (total, avail) = meminfo().unwrap_or((0.0, 0.0));
     let used = (total - avail).max(0.0);
     let pct = if total > 0.0 {

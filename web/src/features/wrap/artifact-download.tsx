@@ -606,7 +606,7 @@ export function ArtifactDownload({
                 </strong>
                 （服务{snapshot?.service?.active ? '运行中' : '未启动'}）
                 {isDowngrade
-                  ? '；所选版本低于当前已安装版本，如需退回请前往「设置 → Gemini 维护」执行回滚。'
+                  ? '；所选版本低于当前已安装版本，如需退回请前往「设置 › Google › 宿主」执行回滚。'
                   : '。'}
               </span>
             </p>

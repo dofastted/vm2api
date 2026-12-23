@@ -1,6 +1,10 @@
 import type { Vm } from '@/types/panel-vm'
 import { credTypeOf } from '@/lib/cred-type'
-import { expiresAtToMs, resetCountdown } from '@/lib/fable-status'
+import {
+  expiresAtToMs,
+  fmtResetClock,
+  resetCountdown,
+} from '@/lib/fable-status'
 import { fmtAgo } from '@/lib/format'
 import {
   geminiAccountStatus,
@@ -33,6 +37,7 @@ import {
   type VmListState,
   type WindowReadout,
 } from './vm-rack-model'
+import { windowTiming } from './window-timing'
 
 /** 不可调度里需要换票的原因（其余走「恢复服务」）。 */
 const CREDENTIAL_DEATH =
@@ -169,6 +174,47 @@ export function shortWait(at: unknown, now: number): string | null {
 /** 剩余额度的色档：平时中性，≤20% 提醒，≤5% 告急。 */
 export function quotaLevel(left: number): 'out' | 'low' | undefined {
   return left <= 5 ? 'out' : left <= 20 ? 'low' : undefined
+}
+
+/** 额度条的色档，按实际用量分四段；后两段和数字的提醒色同一条线。 */
+export type UsageLevel = 'rich' | 'fair' | 'low' | 'out'
+export const USAGE_LEVELS: readonly [UsageLevel, string][] = [
+  ['rich', '已用不到 40%'],
+  ['fair', '40%–80%'],
+  ['low', '80%–95%'],
+  ['out', '95% 以上'],
+]
+
+export function usageLevel(left: number): UsageLevel {
+  return quotaLevel(left) ?? (left > 60 ? 'rich' : 'fair')
+}
+
+/** 7 天窗口还剩多少时间（百分比）；没有可信的重置时间时为 null。 */
+export function weekTimeLeft(reset: unknown, now: number): number | null {
+  const { elapsedPct } = windowTiming(
+    { key: '7d', label: '7D', pct: null, note: null, reset },
+    now
+  )
+  return elapsedPct == null ? null : 100 - elapsedPct
+}
+
+/** 额度条的悬停说明：剩余、已用、重置，7D 再说明用得比时间快还是慢。没有读数时不写。 */
+export function quotaTip(item: QuotaReading, now: number): string | undefined {
+  const { key, label, left, reset } = item
+  if (left == null) return undefined
+  const until = expiresAtToMs(reset)
+  const time = key === '7d' ? weekTimeLeft(reset, now) : null
+  return [
+    `${label} 剩余 ${Math.round(left)}%，已用 ${Math.round(100 - left)}%`,
+    until > now
+      ? `${fmtResetClock(reset)} 重置（还有 ${shortWait(reset, now)}）`
+      : null,
+    time == null
+      ? null
+      : `竖线是窗口剩余时间 ${Math.round(time)}%，${left < time ? '用得比时间快' : '用得比时间慢'}`,
+  ]
+    .filter(Boolean)
+    .join('\n')
 }
 
 // ---------- 状态原因 ----------

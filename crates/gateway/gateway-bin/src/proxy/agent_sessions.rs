@@ -60,7 +60,9 @@ async fn handle_agent_sessions_http_inner(
     };
 
     let started_at = Instant::now();
-    let routing = dp.fleet_store.routing();
+    let routing = dp
+        .fleet_store
+        .routing_for_vendor(dp.fleet_store.routing(), "anthropic");
     let body_limit =
         crate::config::resolve_inbound_body_limit_bytes(&routing.raw, state.max_body_bytes);
     let (mut parts, body) = req.into_parts();
@@ -348,6 +350,20 @@ async fn handle_agent_sessions_http_inner(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     let log_cfg = resolve_request_log(&routing, &parts.headers);
+    let mut body_json = body_json;
+    let redaction =
+        match crate::native_redaction::NativeRedaction::prepare_agent(&routing.raw, &mut body_json)
+        {
+            Ok(redaction) => redaction,
+            Err(()) => {
+                return localized_error_response(
+                    proto,
+                    503,
+                    "redaction_failed_closed",
+                    "Agent Session redaction failed",
+                );
+            }
+        };
     let mut outbound_body = body_json.clone();
     if let (Some(scoped_parent), Some(obj)) =
         (parent_session_id.as_ref(), outbound_body.as_object_mut())
@@ -877,6 +893,13 @@ async fn handle_agent_sessions_http_inner(
                     )
                     .await;
 
+                let body_bytes = if !is_err && redaction.has_redactions() {
+                    let mut response = non_stream.body;
+                    redaction.restore(&mut response);
+                    serde_json::to_vec(&response).unwrap_or(body_bytes)
+                } else {
+                    body_bytes
+                };
                 let mut builder = Response::builder()
                     .status(non_stream.status)
                     .header(header::CONTENT_TYPE, "application/json; charset=utf-8");
@@ -1089,7 +1112,7 @@ async fn handle_agent_sessions_http_inner(
                     builder = builder.header("x-claude-code-session-id", hv);
                 }
                 return builder
-                    .body(stream_body)
+                    .body(redaction.stream(stream_body))
                     .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
             }
             Err(dispatch_err) => {

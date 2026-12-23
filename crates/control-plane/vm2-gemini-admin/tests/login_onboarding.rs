@@ -824,7 +824,7 @@ async fn unavailable_proxy_defers_both_model_test_and_onboarding_until_retry() {
     let limited = step(
         HealthState::new(channel),
         Source::ModelTest,
-        now - 70_000,
+        now - 610_000,
         json!({
             "model":"gemini-3-flash", "http_status":429, "retry_at_ms":reset,
             "quota_scope":{"kind":"quota_group","id":"gemini"}
@@ -833,7 +833,7 @@ async fn unavailable_proxy_defers_both_model_test_and_onboarding_until_retry() {
     let fault = step(
         limited,
         Source::Refresh,
-        now - 60_000,
+        now - 600_000,
         json!({"error_code":"gemini_proxy_unavailable"}),
     );
     *sched.health.lock() = json!(verdict(&fault, now).gemini.unwrap());

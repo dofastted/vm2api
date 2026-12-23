@@ -1469,6 +1469,10 @@ static TITLE_BILLING_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
 static TITLE_ENV_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^# Environment\nYou have been invoked in the following environment: ?\n - Platform: (?:win32|darwin|linux)\n\n").unwrap()
 });
+// Keep the optional SDK summary line in sync with vm2-admission's title check (#4929).
+static CLI_TITLE_OPEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:<tools-used-before-summary>[^<\r\n\u{2028}\u{2029}]{0,4000}</tools-used-before-summary>\n)?<session>\n").unwrap()
+});
 
 fn strict_system_text_only(value: Option<&Value>) -> Option<String> {
     let val = value?;
@@ -1510,10 +1514,10 @@ fn is_recognized_session_title_side_call(body: &Value, user_parts: &[&str]) -> b
     if core_system.starts_with(CLI_SESSION_TITLE_SYSTEM_PREFIX)
         && core_system.contains("Return JSON with a single \"title\" field.")
     {
-        let Some(rest) = raw_text.strip_prefix("<session>\n") else {
+        let Some(open) = CLI_TITLE_OPEN_RE.find(raw_text) else {
             return false;
         };
-        let Some(inner) = rest.strip_suffix(CLI_SESSION_TITLE_SUFFIX) else {
+        let Some(inner) = raw_text[open.end()..].strip_suffix(CLI_SESSION_TITLE_SUFFIX) else {
             return false;
         };
         let inner_lower = inner.to_ascii_lowercase();

@@ -7,7 +7,7 @@
 import { spawnSync } from 'node:child_process'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { OS_CATALOG } from '../../legacy/node/src/lib/vm/os-catalog.mjs'
+import { OS_CATALOG } from '../../scripts/lib/os-catalog.mjs'
 
 const root = path.dirname(fileURLToPath(import.meta.url))
 const args = process.argv.slice(2)

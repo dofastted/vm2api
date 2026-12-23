@@ -234,6 +234,11 @@ pub struct GatewayCache {
     l2_skip_keys_until: DashMap<String, Instant>,
     l2_skip_all_until: Mutex<Option<Instant>>,
     cache_slot: Arc<RedisSlot>,
+    // Logical command counts stay separate even when the physical circuit is shared.
+    cache_commands: AtomicU64,
+    cache_command_errors: AtomicU64,
+    state_commands: AtomicU64,
+    state_command_errors: AtomicU64,
     /// `Some` only when a dedicated `redis_state_url` distinct from `redis_url` is configured.
     /// `None` aliases `cache_slot` (zero extra connections in single-Redis mode).
     state_slot: RwLock<Option<Arc<RedisSlot>>>,
@@ -300,6 +305,10 @@ impl GatewayCache {
             l2_skip_keys_until: DashMap::new(),
             l2_skip_all_until: Mutex::new(None),
             cache_slot,
+            cache_commands: AtomicU64::new(0),
+            cache_command_errors: AtomicU64::new(0),
+            state_commands: AtomicU64::new(0),
+            state_command_errors: AtomicU64::new(0),
             state_slot: RwLock::new(state_slot),
             listeners: RwLock::new(Vec::new()),
             remote_payload_listeners: RwLock::new(Vec::new()),
@@ -1015,6 +1024,16 @@ return seq
             "l2_redis": l2_redis,
             "invalidations": self.invalidation_count(),
             "dual_redis": separate.is_some(),
+            "redis_operations": {
+                "cache": {
+                    "attempts": self.cache_commands.load(Ordering::Relaxed),
+                    "errors": self.cache_command_errors.load(Ordering::Relaxed),
+                },
+                "state": {
+                    "attempts": self.state_commands.load(Ordering::Relaxed),
+                    "errors": self.state_command_errors.load(Ordering::Relaxed),
+                },
+            },
         });
         if let Some(state_slot) = separate {
             if let Some(map) = out.as_object_mut() {
@@ -1070,12 +1089,14 @@ return seq
     where
         Fut: Future<Output = Result<T, redis::RedisError>>,
     {
+        self.cache_commands.fetch_add(1, Ordering::Relaxed);
         match tokio::time::timeout(self.command_timeout, fut).await {
             Ok(Ok(val)) => {
                 self.record_l2_success();
                 Some(val)
             }
             Ok(Err(_)) | Err(_) => {
+                self.cache_command_errors.fetch_add(1, Ordering::Relaxed);
                 self.record_l2_error();
                 None
             }
@@ -1088,12 +1109,14 @@ return seq
     where
         Fut: Future<Output = Result<T, redis::RedisError>>,
     {
+        self.state_commands.fetch_add(1, Ordering::Relaxed);
         match tokio::time::timeout(self.command_timeout, fut).await {
             Ok(Ok(val)) => {
                 self.record_state_l2_success();
                 Some(val)
             }
             Ok(Err(_)) | Err(_) => {
+                self.state_command_errors.fetch_add(1, Ordering::Relaxed);
                 self.record_state_l2_error();
                 None
             }
@@ -2047,6 +2070,41 @@ return seq
     pub fn get_l1<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
         let raw = self.get_l1_raw(key)?;
         serde_json::from_str(&raw).ok()
+    }
+
+    /// Read-through for DB-backed domains. A late load may answer its original caller,
+    /// but cannot repopulate L1 across an invalidation or replace a newer same-key write.
+    pub async fn get_or_load_l1<T, E, F, Fut>(
+        &self,
+        key: String,
+        ttl: impl FnOnce() -> Duration,
+        load: F,
+    ) -> Result<T, E>
+    where
+        T: Serialize + DeserializeOwned,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+    {
+        let epoch = self.invalidate_epoch();
+        let (seq, generation) = match self.get_l1_or_snapshot_write_seq(&key) {
+            Ok(value) => return Ok(value),
+            Err(snapshot) => snapshot,
+        };
+        let value = load().await?;
+        if let Ok(raw) = serde_json::to_string(&value) {
+            let ttl = ttl();
+            let _guard = self.l1_invalidation_gate.write();
+            let unchanged = self.invalidate_epoch() == epoch
+                && !self.has_active_set(&key)
+                && self
+                    .l1_key_write_seq
+                    .lock()
+                    .is_unchanged(&key, seq, generation);
+            if unchanged {
+                self.set_l1_raw_locked(key, raw, ttl, None);
+            }
+        }
+        Ok(value)
     }
 
     fn next_l1_write_seq(&self) -> u64 {

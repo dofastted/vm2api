@@ -73,6 +73,47 @@ impl SchedulerEngine {
         }
     }
 
+    /// Turn the rows loaded at startup back into this session's sticky records.
+    /// They carry no caller, so the first authorized session with that ID takes
+    /// each row once. Child agents need a verified parent and stay on hints.
+    fn restore_session_sticks(&self, snap: &IndexedSnapshot, req: &AcquireRequest, now: u64) {
+        if self.route_hints.is_empty()
+            || req.is_ephemeral_probe
+            || req.session_id.is_empty()
+            || req
+                .parent_session_id
+                .as_deref()
+                .is_some_and(|p| !p.is_empty())
+        {
+            return;
+        }
+        for pool in &snap.raw.pools {
+            if !snap.request_pool(pool, req).session_sticky_enabled
+                || snap
+                    .resolve_authorized_pool(&pool.id, &req.api_key_scope)
+                    .is_err()
+            {
+                continue;
+            }
+            let hint = ScopedSessionKey::new(&pool.id, req.model_family, &req.session_id);
+            let Some((_, row)) = self.route_hints.remove(&hint) else {
+                continue;
+            };
+            if row.expires_at_ms <= now || !snap.is_enabled_member(&pool.id, &row.node_key) {
+                continue;
+            }
+            let key = ScopedSessionKey::for_api_key(
+                &pool.id,
+                req.model_family,
+                &req.api_key_scope.api_key_id,
+                &req.session_id,
+            );
+            self.session_sticks
+                .entry(key)
+                .or_insert_with(|| affinity::SessionStick::from_dto(&row));
+        }
+    }
+
     fn check_image_attempt(
         &self,
         req: &AcquireRequest,
@@ -263,7 +304,7 @@ impl SchedulerEngine {
             return (root.session_id != req.session_id).then(|| (root.clone(), path));
         }
         // A completed intermediate is only a link. Authority comes from the
-        // root's live leases (including descendants) or actual idle seat.
+        // root's live leases (including descendants) or its recently finished turn.
         let (root, path) = self
             .session_links
             .get(&key)
@@ -286,14 +327,11 @@ impl SchedulerEngine {
             pool.session_sticky_enabled
                 && config.is_enabled_member(&pool.id, serving)
                 && stick.is_primary
+                && stick.idle
                 && stick.expires_at_ms > now
+                && stick.last_seen_ms.saturating_add(pool.idle_window_ms()) > now
                 && self.nodes.get(serving).is_some_and(|node| {
-                    let st = node.inner.lock();
-                    !st.active_session_parents.contains_key(&root)
-                        && st
-                            .held_seats
-                            .get(&root)
-                            .is_some_and(|seat| seat.is_primary && seat.held_until_ms > now)
+                    !node.inner.lock().active_session_parents.contains_key(&root)
                 })
         });
         retained.then_some((root, path))
@@ -335,6 +373,7 @@ impl SchedulerEngine {
             _ => (origin_pool, false),
         };
 
+        let start_pool = snap.request_pool(start_pool, &req);
         // The gate is scoped to the entry pool. Preserve the declared ID for every
         // fallback, switch and queue handoff to verify in its own namespace.
         let gate_parent = self
@@ -740,6 +779,7 @@ impl SchedulerEngine {
             _ => (origin_pool, false),
         };
 
+        let start_pool = snap.request_pool(start_pool, &req.next_attempt);
         // Admin diagnostic `pin_node_key` must never fail over to another node during `switch()`.
         if let Some(pin_key) = req
             .next_attempt
@@ -1097,7 +1137,7 @@ impl SchedulerEngine {
         let mut no_gate: Option<GateHoldGuard> = None;
 
         let auth = self
-            .authorize_candidate(node, &rt, dry_run, &req.request_id)
+            .authorize_candidate(node, &rt, 0, dry_run, &req.request_id, None)
             .await
             .map_err(|_| ScheduleError::NodeBusy {
                 node_key: pin_key.to_owned(),
@@ -1192,8 +1232,12 @@ impl SchedulerEngine {
         let mut waited = Duration::ZERO;
         let mut queue_deadline = None;
         let mut refreshed = false;
+        let mut carried = None;
         loop {
-            let mut probes = SelectionProbeBudget::default();
+            let mut probes = SelectionProbeBudget {
+                carried: carried.take(),
+                ..Default::default()
+            };
             let round = self.plan_round(
                 snap,
                 start_pool,
@@ -1243,12 +1287,16 @@ impl SchedulerEngine {
                     .is_none_or(|d| tokio::time::Instant::now() < d)
             {
                 refreshed = true;
+                carried = probes.carried.take();
                 tracing::debug!(target: "gateway_execution::replan", request_id = %req.request_id);
                 continue;
             }
             let Some(rx) = events.as_mut() else {
                 return result;
             };
+            if probes.snapshot_changed {
+                return result;
+            }
             let failure = match result {
                 Ok(mut response) => {
                     if !waited.is_zero() {
@@ -1271,6 +1319,16 @@ impl SchedulerEngine {
                     tokio::time::Instant::now() + Duration::from_millis(start_pool.queue_wait_ms);
                 req_deadline.map_or(end, |d| d.min(end))
             });
+            // A replan can find only blocked nodes. Return the unbound slot
+            // before sleeping, within the same deadline as the next claim.
+            if probes.carried.is_some()
+                && !matches!(
+                    tokio::time::timeout_at(deadline, probes.release_carried()).await,
+                    Ok(Ok(()))
+                )
+            {
+                return Err(failure);
+            }
             if depth.is_none() {
                 let queue = self.pool_queues.get_or_create(&start_pool.id);
                 if !queue.try_acquire_depth_slot(start_pool.queue_max) {
@@ -1312,11 +1370,14 @@ impl SchedulerEngine {
                     }
                 };
                 match notice {
-                    Ok(Ok(key)) if !key.is_empty() && !probes.blocked.contains(&key) => {
+                    Ok(Ok(key)) if !key.is_empty() && !probes.is_blocked(&key) => {
                         unrelated += 1;
                     }
+                    // A returning session may fit where the waiter chosen for this
+                    // release cannot, so it does not wait for its turn.
                     Ok(Ok(key))
                         if !key.is_empty()
+                            && !probes.returning.contains(&key)
                             && waiter.as_ref().is_some_and(|w| !w.retry_ready(&key)) =>
                     {
                         deferred += 1;
@@ -1368,7 +1429,7 @@ impl SchedulerEngine {
             } else {
                 origin
             };
-            (current.as_ref(), pool)
+            (current.as_ref(), current.request_pool(pool, req))
         };
         let is_slot_switch = slot_switch.is_some();
         let mut explain = DecisionExplain::new(
@@ -1403,6 +1464,9 @@ impl SchedulerEngine {
             self.process_due_cooldown_wakeups();
         }
         let now = self.now_ms();
+        if !dry_run {
+            self.restore_session_sticks(snap, req, now);
+        }
         // The issuing slot can be in an authorized fallback pool even after the
         // parent's seat expires. Use the declared parent for routing only, and
         // keep the independently verified root for admission and queue counts.
@@ -1446,7 +1510,7 @@ impl SchedulerEngine {
                 else {
                     continue;
                 };
-                let mut pass = pool.clone();
+                let mut pass = snap.request_pool(pool, req).clone();
                 pass.members
                     .retain(|member| member.enabled && route.node_keys.contains(&member.node_key));
                 if !pass.members.is_empty() {
@@ -1645,10 +1709,11 @@ impl SchedulerEngine {
                 if !dry_run && self.execution.get().is_some() {
                     for c in &admitted {
                         if c.metrics.concurrency_saturated()
+                            && !(own_continuing_node.as_ref() == Some(&c.node_key)
+                                && c.node_cfg.capacity.sticky_overflow > 0)
                             && c.metrics.idle_copy().has_free_slot()
-                            && !probe_budget.blocked.contains(&c.node_key)
                         {
-                            probe_budget.blocked.push(c.node_key.clone());
+                            probe_budget.block(&c.node_key);
                         }
                     }
                 }
@@ -1836,6 +1901,13 @@ impl SchedulerEngine {
                                     let home_node_key = cand.node_key.clone();
                                     let (proceed_escape, pending_switch) =
                                         if !dry_run && !is_slot_switch {
+                                            probe_budget.release_carried().await.map_err(|_| {
+                                                probe_budget.clear_blocked();
+                                                ScheduleError::PoolExhausted {
+                                                    retry_after_sec: Some(1),
+                                                    explain: Box::new(explain.clone()),
+                                                }
+                                            })?;
                                             match self
                                                 .enter_slot_switch(
                                                     cur_pool,
@@ -2785,6 +2857,7 @@ impl SchedulerEngine {
                         explain.set_affinity(AffinityWhy::PoolFullQueueWake, &slot.node_key);
                         let latest_snap = self.config.load();
                         let target_pool = latest_snap.get_pool(&won.pool.id).unwrap_or(&won.pool);
+                        let target_pool = latest_snap.request_pool(target_pool, req);
                         let node_cfg = latest_snap
                             .get_node(&slot.node_key)
                             .or_else(|| snap.get_node(&slot.node_key));

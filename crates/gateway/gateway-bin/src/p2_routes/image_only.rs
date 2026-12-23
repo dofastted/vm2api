@@ -1,5 +1,5 @@
 //! Dedicated credentials terminate here for all four HTTP dialects.
-mod delivery;
+pub(super) mod delivery;
 mod settlement;
 
 use super::{
@@ -235,8 +235,11 @@ impl ImageRequest {
             normalize_gemini_image_outbound_body(&mut self.body, self.model.id)
                 .map_err(|_| invalid())?;
         }
-        let (redacted, map) =
-            prepare_redacted_action_body(&dp.fleet_store.routing().raw, &mut self.body)?;
+        let routing = dp.fleet_store.routing_for_vendor(
+            dp.fleet_store.routing(),
+            if google { "google" } else { "openai" },
+        );
+        let (redacted, map) = prepare_redacted_action_body(&routing.raw, &mut self.body)?;
         let pool = acquire.origin_pool_id.clone();
         let selected = dp
             .engine
@@ -385,7 +388,10 @@ impl ImageRequest {
                 "image_upstream_failed",
             ));
         }
-        let (data, boundaries) = if self.stream && !self.bridge {
+        let (data, boundaries) = if self.stream
+            && !self.bridge
+            && !delivery::media_type(&headers).eq_ignore_ascii_case("application/json")
+        {
             let reader = delivery::EventReader::new(body, &headers);
             if bill.quote.rates.is_none() {
                 return delivery::stream_fixed(reader, bill, connection, deadline, lease).await;
@@ -445,6 +451,8 @@ impl ImageRequest {
                 self.include_usage,
             )
             .map_err(|_| broken())?
+        } else if self.stream {
+            return delivery::render_json_stream(payload, self.kind);
         } else {
             ImageBridgeRendered::Json(payload)
         };

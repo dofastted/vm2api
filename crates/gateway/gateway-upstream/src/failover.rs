@@ -142,6 +142,15 @@ fn json_positive_u64(v: &serde_json::Value) -> Option<u64> {
 }
 
 impl FailoverConfig {
+    /// Before reading the model only the ingress ceiling is known. The selected
+    /// vendor's deadline includes time already spent reading and authenticating.
+    pub fn before_classification(&self, routing: &serde_json::Value) -> Self {
+        if routing.get("vendors").is_some() {
+            self.clone()
+        } else {
+            self.resolve_with_routing(routing)
+        }
+    }
     #[inline]
     pub fn effective_account_cap(&self) -> usize {
         self.max_accounts_per_request
@@ -185,7 +194,7 @@ impl FailoverConfig {
         }
         if let Some(n) = fo
             .get("same_account_retry_max_hop_ms")
-            .and_then(json_positive_u64)
+            .and_then(json_nonneg_u64)
         {
             out.same_account_retry_max_hop_ms = n;
         }
@@ -328,7 +337,19 @@ pub type CodexPerSlotRefreshHook = Arc<
         + Sync,
 >;
 
+pub type LiveProbe = dyn Fn(
+        &HeaderMap,
+        &serde_json::Value,
+        gateway_proto::health_probe::HealthProbeProtocol,
+        Option<bool>,
+        &str,
+    ) -> Result<Option<gateway_proto::health_probe::HealthProbeDecision>, ()>
+    + Send
+    + Sync;
+
 pub struct FailoverRunner {
+    pub(crate) tool_history: Arc<parking_lot::Mutex<crate::tool_history::History>>,
+    pub live_probe: std::sync::OnceLock<Arc<LiveProbe>>,
     engine: Arc<SchedulerEngine>,
     auth_store: Arc<dyn AuthStore>,
     fleet_store: Arc<dyn FleetSnapshotStore>,
@@ -362,6 +383,9 @@ pub struct FailoverRunner {
 }
 
 impl FailoverRunner {
+    pub fn configure_tool_history(&self, routing: &serde_json::Value) {
+        self.tool_history.lock().configure(routing);
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         engine: Arc<SchedulerEngine>,
@@ -411,6 +435,8 @@ impl FailoverRunner {
             Arc::clone(&api_direct_client),
         ));
         Self {
+            live_probe: std::sync::OnceLock::new(),
+            tool_history: Arc::default(),
             engine,
             auth_store,
             fleet_store,

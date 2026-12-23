@@ -891,7 +891,7 @@ export type Vm = {
   rate_limit_tier?: string | null
   /** Whether official usage lists a Fable window; not a subscription identifier. */
   usage_has_fable?: boolean | null
-  /** 开了 pool.fable_requires_max 且本槽不是 Max：Fable 不会派到这里。 */
+  /** 套餐限制生效时，只有 Max 和 Team Premium 可以调度 Fable。 */
   fable_requires_max?: boolean
   /** 上游回「Usage credits are required」后 Fable 暂停调度到此槽，`until` 前有效。 */
   fable_credits_required?: {
@@ -1086,6 +1086,14 @@ export type Vm = {
   /** 预调度会话占位簿：正在占用槽位的 client session 数。对话结束即释放，粘性 TTL 不占槽（Codex 为 null）。 */
   online_sessions?: number
   held_sessions?: number
+  /** 老会话回原账号时可超出上限的个数：配置值、现在实际可用、少于配置时的原因。 */
+  sticky_overflow?: number
+  sticky_overflow_usable?: number
+  sticky_overflow_limit?:
+    | 'kernel_capacity'
+    | 'kernel_not_reloaded'
+    | 'kernel_pressure'
+    | null
   seats_used?: number | null
   /** 会话占位上限（VM 覆盖 → 套餐默认值）。 */
   seats_max?: number | null

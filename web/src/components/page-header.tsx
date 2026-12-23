@@ -7,6 +7,7 @@ type PageHeaderProps = {
   children?: ReactNode
   extra?: ReactNode
   fluid?: boolean
+  className?: string
 }
 
 export function PageHeader({
@@ -15,6 +16,7 @@ export function PageHeader({
   children,
   extra,
   fluid,
+  className,
 }: PageHeaderProps) {
   useEffect(() => {
     if (typeof document !== 'undefined' && title) {
@@ -23,7 +25,7 @@ export function PageHeader({
   }, [title])
 
   return (
-    <Main fluid={fluid}>
+    <Main fluid={fluid} className={className}>
       <div className='mb-4 flex min-w-0 flex-wrap items-start justify-between gap-2 sm:items-end'>
         <div className='max-w-full min-w-0'>
           <h1 className='text-2xl font-bold tracking-tight text-balance break-words'>

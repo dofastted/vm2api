@@ -30,6 +30,7 @@ use super::{
 };
 
 pub(super) struct RawSseStreamTaskArgs {
+    pub(super) history: Option<crate::tool_history::Pending>,
     pub(super) stream_inflight: Option<Arc<dyn std::any::Any + Send + Sync>>,
     pub(super) inflight_guard: UnifiedInflightGuard,
     pub(super) log_engine: Arc<SchedulerEngine>,
@@ -96,6 +97,7 @@ pub(super) struct RawSseStreamTaskArgs {
 
 pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
     let RawSseStreamTaskArgs {
+        history,
         stream_inflight,
         inflight_guard,
         log_engine,
@@ -420,6 +422,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
     {
         read.finish(usage);
     }
+    let raw_history_usage = usage;
     if let Some(ref hide_cfg) = raw_persona_hide {
         apply_persona_hide_to_flat_usage(&mut usage, hide_cfg);
     }
@@ -497,6 +500,11 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         }
         // Report per-hop TTFT to scheduler quality stats so queue wait and earlier retries do not
         // penalize the node that served the stream.
+        if outcome.as_ref().is_some_and(|o| o.terminal_verified)
+            && let Some(ticket) = history
+        {
+            ticket.commit(raw_history_usage);
+        }
         let _ = lease_guard.release_ok(Some(raw_hop_first_byte_ms.max(0) as u64), None, quota_hdrs);
     }
 
@@ -623,6 +631,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
 }
 
 pub(super) struct DecodedStreamTaskArgs {
+    pub(super) history: Option<crate::tool_history::Pending>,
     pub(super) stream_inflight: Option<Arc<dyn std::any::Any + Send + Sync>>,
     pub(super) up_stream: UnifiedRawStream,
     pub(super) inflight_guard: UnifiedInflightGuard,
@@ -1002,6 +1011,7 @@ async fn drain_codex_on_cancel(ctx: CodexCancelDrainCtx<'_>, mut forward_to_down
 
 pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     let DecodedStreamTaskArgs {
+        history,
         stream_inflight,
         up_stream,
         inflight_guard,
@@ -1223,6 +1233,8 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             tap.push_bytes(&frozen);
         }
         if tx.send(frozen).await.is_err() {
+            // The slot is free as soon as the client is gone. Only the final usage is still awaited.
+            let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
             if !stream_already_eof && !limiter_triggered {
                 drain_codex_on_cancel(
                     CodexCancelDrainCtx {
@@ -1264,7 +1276,6 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                     &stream_continuation_call_ids,
                 );
             }
-            let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
             let cancel_up_tier = decoder
                 .responses_tier()
                 .or_else(|| decoder.upstream_service_tier())
@@ -1328,6 +1339,8 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 DecodedReadSignal::ClientCancelled | DecodedReadSignal::DownstreamClosed => {
                     let forward_to_downstream =
                         matches!(signal, DecodedReadSignal::ClientCancelled);
+                    // The slot is free as soon as the client is gone. Only the final usage is still awaited.
+                    let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
                     drain_codex_on_cancel(
                         CodexCancelDrainCtx {
                             up_stream: &mut up_stream,
@@ -1367,7 +1380,6 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                             &stream_continuation_call_ids,
                         );
                     }
-                    let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
                     let cancel_up_tier = decoder
                         .responses_tier()
                         .or_else(|| decoder.upstream_service_tier())
@@ -1493,6 +1505,8 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                             tap.push_bytes(&frozen);
                         }
                         if tx.send(frozen).await.is_err() {
+                            // The slot is free as soon as the client is gone. Only the final usage is still awaited.
+                            let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
                             if !truncated && !limiter_triggered {
                                 drain_codex_on_cancel(
                                     CodexCancelDrainCtx {
@@ -1535,7 +1549,6 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                                     &stream_continuation_call_ids,
                                 );
                             }
-                            let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
                             let mut cancel_usage = mask_state.raw_usage;
                             if limiter_triggered && usage.output_tokens.is_some() {
                                 cancel_usage.output_tokens = usage.output_tokens;
@@ -1725,6 +1738,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     {
         read.finish(mask_state.raw_usage);
     }
+    let raw_history_usage = mask_state.raw_usage;
     let mut billed_usage = mask_state.into_billed_usage();
     if limiter_triggered && usage.output_tokens.is_some() {
         billed_usage.output_tokens = usage.output_tokens;
@@ -1880,6 +1894,9 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 &outbound_epoch_str,
                 mid,
             );
+        }
+        if !limiter_triggered && let Some(ticket) = history {
+            ticket.commit(raw_history_usage);
         }
         let _ = lease_guard.release_ok(
             release_ttft_from_first_token(hop_first_token_ms),

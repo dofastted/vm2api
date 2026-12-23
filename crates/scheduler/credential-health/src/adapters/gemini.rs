@@ -46,9 +46,16 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
     if origin.source == Source::Refresh
         && http.error_code.as_deref() == Some("gemini_proxy_unavailable")
     {
-        return origin.observation(vec![
-            Signal::account(ProxyEgress).with_message(http.error_code.clone()),
-        ]);
+        // Avoid hammering the same unavailable proxy binding every 60s. Binding another proxy
+        // changes the credential generation, which drops this fault without waiting.
+        const GEMINI_PROXY_UNAVAILABLE_RETRY_MS: u64 = 600_000;
+        let mut signal = Signal::account(ProxyEgress).with_message(http.error_code.clone());
+        signal.until_ms = Some(
+            origin
+                .observed_at_ms
+                .saturating_add(GEMINI_PROXY_UNAVAILABLE_RETRY_MS),
+        );
+        return origin.observation(vec![signal]);
     }
     if origin.source == Source::Refresh
         && http.error_code.as_deref() == Some("gemini_proxy_restored")

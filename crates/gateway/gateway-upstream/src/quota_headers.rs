@@ -2211,10 +2211,45 @@ fn is_gemini_upstream_overload_503_text(text_lower: &str) -> bool {
         || text_lower.starts_with("unavailable:")
 }
 
-/// Gemini / Google-series SSOT upstream error classifier (aligns with `src/lib/gemini/error-policy.mjs`).
-/// Ensures account/quota/capacity/proxy/worker/upstream errors cool the failing account and switch
-/// accounts, while keeping refusals, context overflow, host configuration errors and invalid requests terminal.
+pub(crate) const IMAGE_GENERATION_BLOCKED: &str = "image_generation_blocked";
+
+/// Only for CRAGGemini. `/messages` requests Gemini-native ErrorInfo, while
+/// `/images/*` uses the raw envelope with a string `error` and top-level `code`.
+pub fn is_craggemini_image_blocked(status: u16, body: &serde_json::Value) -> bool {
+    status == 400
+        && (body["error"]["details"][0]["reason"] == IMAGE_GENERATION_BLOCKED
+            || (body["error"].is_string() && body["code"] == IMAGE_GENERATION_BLOCKED))
+}
+
+pub(crate) fn craggemini_image_error(
+    status: u16,
+    raw: Option<&str>,
+) -> Option<UpstreamHttpClassification> {
+    if status != 400 {
+        return None;
+    }
+    let body: serde_json::Value = serde_json::from_str(raw?).ok()?;
+    is_craggemini_image_blocked(status, &body).then(|| UpstreamHttpClassification {
+        error_class: ErrorClass::Client4xx,
+        reason: CompactString::const_new(IMAGE_GENERATION_BLOCKED),
+        ..Default::default()
+    })
+}
+
+/// Classify a CRAGGemini response. Direct providers cannot assert kernel reasons.
 pub fn classify_gemini_upstream_response(
+    status: StatusCode,
+    headers: &HeaderMap,
+    body_snippet: Option<&str>,
+    now_ms: u64,
+) -> UpstreamHttpClassification {
+    if let Some(class) = craggemini_image_error(status.as_u16(), body_snippet) {
+        return class;
+    }
+    classify_gemini_provider_response(status, headers, body_snippet, now_ms)
+}
+
+pub(crate) fn classify_gemini_provider_response(
     status: StatusCode,
     headers: &HeaderMap,
     body_snippet: Option<&str>,
@@ -2555,7 +2590,7 @@ pub fn classify_gemini_canonical_error_with_raw(
         (_, None) => base,
     };
     let mut class =
-        classify_gemini_upstream_response(http_status, &HeaderMap::new(), Some(&classify_text), 0);
+        classify_gemini_provider_response(http_status, &HeaderMap::new(), Some(&classify_text), 0);
     if let Some(raw) = raw_trimmed {
         let raw_lower = raw.to_ascii_lowercase();
         class.action_url = extract_google_action_url(raw).or(class.action_url);

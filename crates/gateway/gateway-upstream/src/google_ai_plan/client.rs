@@ -101,7 +101,9 @@ impl GoogleAiPlanClient {
 
     /// Reads the live `GoogleAiPlanConfig` from `routing.json` (`FleetSnapshotStore::routing()`).
     pub fn current_config(&self) -> GoogleAiPlanConfig {
-        let routing = self.fleet_store.routing();
+        let routing = self
+            .fleet_store
+            .routing_for_vendor(self.fleet_store.routing(), "google");
         GoogleAiPlanConfig::from_routing_json(&routing.raw)
     }
 

@@ -300,7 +300,8 @@ def test_a_umask_0077_dir_creation_onboarding_call_models_and_self_heal():
                 fake_agy.proxy_hash = b"0" * 32
                 fake_agy.egress_options = {}
                 fake_agy.launch_cli = lambda argv, size: None
-                fake_agy.start(PROXY, (80, 24))
+                with patch.object(host_mod, "_run_bounded_probe", return_value=(0, b"")):
+                    fake_agy.start(PROXY, (80, 24))
                 assert (env_dir.stat().st_mode & 0o7777) == 0o711
                 assert (profile_dir.stat().st_mode & 0o7777) == 0o711
     finally:
@@ -770,6 +771,7 @@ def test_d_bind_proxy_shard_egress_options_and_domain_proxy_safety():
         agy.launch_cli = lambda argv, size: None
         with (
             patch.object(host_mod, "_resolve_proxy_ipv4", return_value="198.51.100.42"),
+            patch.object(host_mod, "_run_bounded_probe", return_value=(0, b"")),
             patch.object(host_mod.os, "chown"),
             patch.object(host_mod.subprocess, "run"),
             patch.object(host_mod.subprocess, "Popen", return_value=Mock(poll=lambda: None)),

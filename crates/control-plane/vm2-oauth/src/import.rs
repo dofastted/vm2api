@@ -275,9 +275,12 @@ pub fn persist_oauth_to_vm(
         c.shift_remove("rate_limit_tier");
         c.shift_remove("subscription_profile");
     }
-    for k in ["subscription_type", "rate_limit_tier"] {
-        if truthy(n.get(k)) {
-            c.insert(k.into(), n[k].clone());
+    // Rotated credential files can still carry the plan from the original login.
+    if !truthy(c.get("subscription_type")) && !truthy(c.get("subscription_profile")) {
+        for k in ["subscription_type", "rate_limit_tier"] {
+            if truthy(n.get(k)) {
+                c.insert(k.into(), n[k].clone());
+            }
         }
     }
     if truthy(or(&[

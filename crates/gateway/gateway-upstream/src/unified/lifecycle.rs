@@ -397,6 +397,24 @@ impl From<UnifiedRequestContext> for UnifiedIngress {
 }
 
 impl UnifiedIngress {
+    pub fn routing_vendor(
+        &mut self,
+        fleet: &dyn gateway_store::FleetSnapshotStore,
+    ) -> Option<&'static str> {
+        let ctx = &self.ctx;
+        let parsed = self
+            .parsed
+            .get_or_insert_with(|| Self::parse(ctx))
+            .as_ref()
+            .ok()?;
+        Some(super::request_vendor(
+            &ctx.endpoint_kind,
+            &parsed.facts.requested_model,
+            &ctx.api_key,
+            fleet,
+        ))
+    }
+
     fn parse(ctx: &UnifiedRequestContext) -> Result<Arc<ParsedInbound>, super::WireError> {
         ParsedInbound::from_raw(
             ctx.endpoint_kind.clone(),

@@ -3,8 +3,8 @@ use gateway_bin::start_embedded_scheduler_uds_with_all_services;
 use gateway_bin::{
     ControlPlaneRuntime, DataplaneMode, GatewayConfig, GatewayHttpState, GatewayRateLimiter,
     GatewayRole, GatewayRuntimeMeta, GatewayStatsCollector, HandoverCoordinator, MUST_FINISH_WAIT,
-    NodeSupervisor, RouteOwnership, SpecReloadCoordinator, WiredGatewayRuntime,
-    build_gateway_router, cluster_ready, events,
+    RouteOwnership, SpecReloadCoordinator, WiredGatewayRuntime, build_gateway_router,
+    cluster_ready, events,
 };
 use gateway_proto::{SpecRegistry, global_spec_registry};
 use scheduler_core::SchedulerEngine;
@@ -32,6 +32,13 @@ fn active_vm_id(project_root: &Path) -> Option<String> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(code) = gateway_bin::cli_ops::maybe_run_from_args() {
         std::process::exit(code);
+    }
+
+    // There is no Node to fall back to: refuse before any port is bound, rather than serve
+    // something other than what the operator asked for.
+    if let Some(message) = gateway_bin::cli_ops::node_preflight::startup_refusal(std::env::vars()) {
+        eprintln!("{message}");
+        std::process::exit(gateway_bin::cli_ops::node_preflight::BLOCKED);
     }
 
     tracing_subscriber::fmt()
@@ -88,20 +95,6 @@ async fn run_schema_migrations(cfg: &GatewayConfig) -> Result<(), Box<dyn std::e
     Ok(())
 }
 
-// A hosted Node child only starts *after* the embedded scheduler reads its state.
-// Use the shared migration ledger and advisory lock before opening the store; Node
-// then sees an up-to-date schema. Leave external Node and pure proxy mode alone.
-async fn prepare_gateway_schema(
-    cfg: &GatewayConfig,
-    ownership: &RouteOwnership,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let hosted_dataplane = cfg.manage_node && cfg.dataplane_mode != DataplaneMode::Off;
-    if !ownership.needs_node() || ownership.any_control_plane_rust() || hosted_dataplane {
-        run_schema_migrations(cfg).await?;
-    }
-    Ok(())
-}
-
 async fn run_gateway(
     cfg: GatewayConfig,
     route_ownership: Arc<RouteOwnership>,
@@ -142,7 +135,7 @@ async fn run_gateway(
         }
     }
 
-    prepare_gateway_schema(&cfg, &route_ownership).await?;
+    run_schema_migrations(&cfg).await?;
 
     // 1. Wire concrete `gateway-{store,risk,proto,upstream}` runtime and background supervisors.
     let mut wired = match WiredGatewayRuntime::open_with_handover(
@@ -174,13 +167,12 @@ async fn run_gateway(
         .as_ref()
         .map(|w| w.background_task_names())
         .unwrap_or_default();
-    let (spec_registry, spec_reload) = match wired.as_ref() {
-        Some(w) => (Arc::clone(&w.spec_registry), w.spec_reload.clone()),
+    let spec_reload = match wired.as_ref() {
+        Some(w) => w.spec_reload.clone(),
         None => {
             let reg = Arc::new(SpecRegistry::new(cfg.project_root.clone()));
             global_spec_registry().store_loaded((*reg.current()).clone());
-            let coord = SpecReloadCoordinator::new(Arc::clone(&reg), None, None);
-            (reg, coord)
+            SpecReloadCoordinator::new(reg, None, None)
         }
     };
 
@@ -200,7 +192,7 @@ async fn run_gateway(
     #[cfg(unix)]
     let mut sigusr2 = signal(SignalKind::user_defined2())?;
 
-    // 2. Start in-process `scheduler-daemon` UDS server before spawning hosted Node child.
+    // 2. Start in-process `scheduler-daemon` UDS server before the HTTP listener binds.
     #[cfg(unix)]
     let scheduler_host = start_embedded_scheduler_uds_with_all_services(
         Arc::clone(&engine),
@@ -216,33 +208,6 @@ async fn run_gateway(
     )
     .await
     .map_err(std::io::Error::other)?;
-
-    // 3. Spawn hosted Node control-plane child on `127.0.0.1:<node_port>` (stripping FD=9)
-    //    and propagating file-backed `CRAG_PROTOCOL_SPEC_PATH` when present.
-    let spawn_node = cfg.manage_node && route_ownership.needs_node();
-    let node_supervisor = if spawn_node {
-        Some(NodeSupervisor::spawn_with_spec_registry(
-            cfg.clone(),
-            Some(Arc::clone(&spec_registry)),
-        ))
-    } else {
-        None
-    };
-
-    // Relay Node's `standby-warm` event when booting in blue-green standby mode.
-    if cfg.standby_start {
-        if let Some(sup) = node_supervisor.as_ref() {
-            let mut rx = sup.subscribe_events();
-            tokio::spawn(async move {
-                while let Ok(ev) = rx.recv().await {
-                    if ev.name == "standby-warm" {
-                        println!("{}", ev.raw);
-                        break;
-                    }
-                }
-            });
-        }
-    }
 
     // 3b. Mount in-process Rust control plane ONLY when at least one control-plane or `other`
     //     route group is assigned to `rust` (`KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_*`).
@@ -349,7 +314,7 @@ async fn run_gateway(
         rewrite: false,
         standby: cfg.standby_start,
     }));
-    if cfg.standby_start && !spawn_node {
+    if cfg.standby_start {
         let cp_warm = control_plane.clone();
         tokio::spawn(async move {
             let t0 = Instant::now();
@@ -400,7 +365,6 @@ async fn run_gateway(
                     let cp_demote = control_plane.clone();
                     handover
                         .handle_sigusr1_bluegreen(
-                            node_supervisor.as_ref(),
                             log_sink.as_ref(),
                             billing_auth.as_ref(),
                             Some(&engine),
@@ -466,7 +430,6 @@ async fn run_gateway(
                     };
                     let promoted = handover
                         .handle_sigusr2_bluegreen(
-                            node_supervisor.as_ref(),
                             Some(&engine),
                             scheduler_store.as_ref(),
                             &tasks,
@@ -495,7 +458,6 @@ async fn run_gateway(
                     let cp_excl = control_plane.clone();
                     handover
                         .handle_sighup_bluegreen(
-                            node_supervisor.as_ref(),
                             deferred,
                             async move {
                                 match cp_recycle {
@@ -531,7 +493,6 @@ async fn run_gateway(
                     }
                     handover
                         .finalize_sigterm_with_persistence(
-                            node_supervisor,
                             log_sink.as_ref(),
                             billing_auth.as_ref(),
                             Some(&engine),
@@ -560,7 +521,6 @@ async fn run_gateway(
                     }
                     handover
                         .finalize_sigterm_with_persistence(
-                            node_supervisor,
                             log_sink.as_ref(),
                             billing_auth.as_ref(),
                             Some(&engine),
@@ -589,7 +549,6 @@ async fn run_gateway(
         }
         handover
             .finalize_sigterm_with_persistence(
-                node_supervisor,
                 log_sink.as_ref(),
                 billing_auth.as_ref(),
                 Some(&engine),
@@ -601,32 +560,4 @@ async fn run_gateway(
 
     let _ = server_handle.await;
     Ok(())
-}
-
-#[cfg(test)]
-mod startup_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn hosted_node_cannot_skip_a_failed_schema_check_before_hydration() {
-        let ownership = RouteOwnership::embedded_default();
-        let mut cfg = GatewayConfig {
-            // Invalid locally: no DB, child process or network access required.
-            database_url: Some("postgresql://[invalid".into()),
-            manage_node: true,
-            ..Default::default()
-        };
-        for mode in [DataplaneMode::Anthropic, DataplaneMode::All] {
-            cfg.dataplane_mode = mode;
-            for standby in [false, true] {
-                cfg.standby_start = standby;
-                assert!(prepare_gateway_schema(&cfg, &ownership).await.is_err());
-            }
-        }
-        cfg.dataplane_mode = DataplaneMode::Off;
-        prepare_gateway_schema(&cfg, &ownership).await.unwrap();
-        cfg.dataplane_mode = DataplaneMode::All;
-        cfg.manage_node = false;
-        prepare_gateway_schema(&cfg, &ownership).await.unwrap();
-    }
 }

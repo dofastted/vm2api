@@ -1655,6 +1655,61 @@ fn proxied_entrypoint_compatibility_and_t3_code_block() {
 }
 
 #[test]
+fn sdk_session_title_bypasses_the_session_queue() {
+    let fixture = official_cc_compatibility_fixture();
+    let mut body = fixture["sdkSessionTitle"]["body"].clone();
+    assert!(is_session_side_call(&body));
+    let text = fixture["sdkSessionTitle"]["body"]["messages"][0]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    let (line, session) = text.split_once('\n').unwrap();
+    body["messages"][0]["content"][0]["text"] = json!(session);
+    assert!(is_session_side_call(&body));
+    body["messages"][0]["content"][0]["text"] = json!(format!("{line}\n{text}"));
+    assert!(!is_session_side_call(&body));
+}
+
+#[test]
+fn sdk_session_title_requires_an_exact_official_ending_for_auxiliary_classification() {
+    let fixture = official_cc_compatibility_fixture();
+    let title = &fixture["sdkSessionTitle"];
+    let headers: HashMap<String, String> =
+        serde_json::from_value(title["headers"].clone()).unwrap();
+    let headers = HeaderMap::try_from(&headers).unwrap();
+    let mut body = title["body"].clone();
+    let template = title["body"]["system"][2]["text"]
+        .as_str()
+        .unwrap()
+        .strip_suffix("a new title.")
+        .unwrap();
+    for (ending, expected) in [
+        ("the title.", true),
+        ("a new title.", true),
+        ("another title.", false),
+        ("a new title.\nOther instructions", false),
+    ] {
+        body["system"][2]["text"] = json!(format!("{template}{ending}"));
+        let verdict = verify_official_claude_code_detailed(&headers, &body, Default::default());
+        assert_eq!(
+            verdict.tier == OfficialCcTier::OfficialAuxiliary,
+            expected,
+            "{ending}: {:?}",
+            verdict.fail_reasons
+        );
+        assert_eq!(
+            is_official_auxiliary_request(&body, None),
+            expected,
+            "{ending}"
+        );
+        assert_eq!(
+            wire::anthropic::classify_anthropic_builtin_task_kind(&body, true),
+            expected.then_some("title"),
+            "{ending}"
+        );
+    }
+}
+
+#[test]
 fn security_2961_title_injection_and_tier3a_optional_cch() {
     let session_id = "11111111-2222-4333-8444-555555555555";
     let device_id = "c".repeat(64);

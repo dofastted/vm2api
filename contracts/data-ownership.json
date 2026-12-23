@@ -1,88 +1,74 @@
 {
  "schema": 1,
- "doc": "Which runtime writes each PostgreSQL table. Both write the same database, so the writer set is declared here and scripts/ci/check-data-ownership.mjs compares it with the code (INSERT INTO / UPDATE .. SET / DELETE FROM / TRUNCATE with a literal table name, non-test code only). Dual-write tables (node+rust) are tracked explicitly to converge to a single writer as each business surface moves to Rust.",
+ "doc": "Which tables the Rust services write. scripts/ci/check-data-ownership.mjs compares this list with the code (INSERT INTO / UPDATE .. SET / DELETE FROM / TRUNCATE with a literal table name, non-test code only).",
  "tables": {
   "account_allocations": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "account_lifetime_usage_archive": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "account_runtime": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "accounts": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "api_endpoint_keys": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "api_endpoint_models": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "api_endpoints": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "api_key_pool_bindings": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "api_keys": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "auth_cache_invalidation_outbox": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "backup_records": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "billing_applied_ops": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "cluster_node_direct_links": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "cluster_nodes": {
    "writers": [
-    "node",
     "rust"
    ]
   },
@@ -98,31 +84,31 @@
   },
   "codex_slot_runtime": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "crag_shop_orders": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "credential_lifecycle_events": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "credential_lifecycles": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "evidence_files": {
    "writers": [
-    "node",
+    "rust"
+   ]
+  },
+  "execution_board_epochs": {
+   "writers": [
     "rust"
    ]
   },
@@ -133,13 +119,11 @@
   },
   "gemini_environment_owners": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "groups": {
    "writers": [
-    "node",
     "rust"
    ]
   },
@@ -150,31 +134,26 @@
   },
   "jev_usage_events": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "jev_usage_totals": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "notify_deliveries": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "notify_incident_state": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "panel_sessions": {
    "writers": [
-    "node",
     "rust"
    ]
   },
@@ -200,49 +179,41 @@
   },
   "proxies": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "redeem_codes": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "refusal_device_blocks": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "refusal_evidence_logs": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "refusal_guards": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "refusal_session_blocks": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "request_attempts": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "request_log_debug": {
    "writers": [
-    "node",
     "rust"
    ]
   },
@@ -253,7 +224,6 @@
   },
   "risk_device_aliases": {
    "writers": [
-    "node",
     "rust"
    ]
   },
@@ -264,145 +234,121 @@
   },
   "scheduler_credential_health_states": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "scheduler_node_penalties": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "scheduler_outbox": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "scheduler_pool_members": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "scheduler_pools": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "scheduler_sticky_bindings": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "settings": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "slot_identities": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "sticky_sessions": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "thinking_signature_owners": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "usage_dashboard_aggregation_watermark": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "usage_dashboard_daily": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "usage_dashboard_daily_users": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "usage_dashboard_hourly": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "usage_dashboard_hourly_accounts": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "usage_dashboard_hourly_models": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "usage_dashboard_hourly_users": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "usage_logs": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "users": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "vm_daily_session_creations": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "vm_daily_session_reservations": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "vm_pool_members": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "vm_pools": {
    "writers": [
-    "node",
     "rust"
    ]
   },
   "vms": {
    "writers": [
-    "node",
     "rust"
    ]
   }

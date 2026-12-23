@@ -406,7 +406,9 @@ const VIRTUAL_POOL_IDS: [&str; 5] = [
 ];
 
 fn pool_config(routing: &Value) -> (Value, Value, f64) {
-    let pool = vm2_core::routing::normalize::normalize_pool_routing(routing.get("pool"));
+    let pool = vm2_core::routing::normalize::normalize_pool_routing(
+        vm2_core::routing::vendors::scheduler(routing, "anthropic"),
+    );
     let strategy = pool.get("strategy").cloned().unwrap_or(json!("balanced"));
     let fable =
         to_number(nn(routing.pointer("/concurrency/fable_max_per_account")).unwrap_or(&json!(4)));
@@ -511,11 +513,8 @@ fn build_seat_entry(node: &Value, rank: Option<&SeatRank>, default_main_pool: &s
     let sessions = live_seat_sessions(node);
     let in_flight = num0(node.get("in_flight"));
     let used = match nn(node.get("active_sessions")) {
-        _ if default_main_pool == "openai"
-            && nn(node.get("online_sessions")).is_some()
-            && nn(node.get("held_sessions")).is_some() =>
-        {
-            num0(node.get("online_sessions")) + num0(node.get("held_sessions"))
+        _ if default_main_pool == "openai" && nn(node.get("online_sessions")).is_some() => {
+            num0(node.get("online_sessions"))
         }
         Some(v) => num0(Some(v)),
         None => sessions.len() as f64,
@@ -566,7 +565,13 @@ fn build_seat_entry(node: &Value, rank: Option<&SeatRank>, default_main_pool: &s
     if let Some(rpm) = node.get("recent_rpm").and_then(Value::as_u64) {
         s.insert("rpm".into(), json!(rpm));
     }
-    for field in ["online_sessions", "held_sessions"] {
+    for field in [
+        "online_sessions",
+        "held_sessions",
+        "sticky_overflow",
+        "sticky_overflow_usable",
+        "sticky_overflow_limit",
+    ] {
         if let Some(value) = node.get(field) {
             s.insert(field.into(), value.clone());
         }
@@ -644,7 +649,13 @@ fn build_gemini_seat_entry(node: &Value, rank: Option<&SeatRank>) -> Value {
     if let Some(rpm) = node.get("recent_rpm").and_then(Value::as_u64) {
         s.insert("rpm".into(), json!(rpm));
     }
-    for field in ["online_sessions", "held_sessions"] {
+    for field in [
+        "online_sessions",
+        "held_sessions",
+        "sticky_overflow",
+        "sticky_overflow_usable",
+        "sticky_overflow_limit",
+    ] {
         if let Some(value) = node.get(field) {
             s.insert(field.into(), value.clone());
         }
@@ -1567,10 +1578,35 @@ fn round1(x: f64) -> f64 {
     vm2_store::jscompat_local::math_round(x * 10.0) / 10.0
 }
 
+pub(super) fn host_cpu_stats(load1: f64) -> (f64, f64) {
+    // /proc/loadavg covers the host, while available_parallelism respects the gateway's CPU quota.
+    #[cfg(unix)]
+    // SAFETY: sysconf takes a valid selector and no pointers.
+    let online = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+    #[cfg(not(unix))]
+    let online = -1;
+    cpu_stats_for_load(load1, online, || {
+        std::thread::available_parallelism().map_or(1, usize::from)
+    })
+}
+
+fn cpu_stats_for_load(
+    load1: f64,
+    online: libc::c_long,
+    fallback: impl FnOnce() -> usize,
+) -> (f64, f64) {
+    let cpus = if online > 0 {
+        online as f64
+    } else {
+        fallback() as f64
+    };
+    let cpu_pct = round1((load1 / cpus * 100.0).clamp(0.0, 100.0));
+    (cpus, cpu_pct)
+}
+
 pub fn host_stats(started: std::time::Instant, host_memory: Option<&HostMemoryPressure>) -> Value {
-    let cpus = std::thread::available_parallelism().map_or(1, usize::from) as f64;
     let [l1, l5, l15] = loadavg();
-    let cpu_pct = round1((l1 / cpus * 100.0).clamp(0.0, 100.0));
+    let (cpus, cpu_pct) = host_cpu_stats(l1);
     let (total, avail) = meminfo().unwrap_or((0.0, 0.0));
     let used = (total - avail).max(0.0);
     let pct = if total > 0.0 {
@@ -1754,6 +1790,13 @@ impl vm2_panel::p10::OauthWorker for ProcessOauthWorker {
         };
         vm2_panel::handlers::slots::credw::refresh::refresh_slot_for_admin(&cx, vm_id, &vm).await
     }
+}
+
+#[test]
+fn host_cpu_load_prefers_online_cpus_over_process_parallelism() {
+    let parallelism = || 2;
+    assert_eq!(cpu_stats_for_load(1.64, 8, parallelism), (8.0, 20.5));
+    assert_eq!(cpu_stats_for_load(1.64, -1, parallelism), (2.0, 82.0));
 }
 
 #[cfg(test)]

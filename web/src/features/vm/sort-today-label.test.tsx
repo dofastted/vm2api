@@ -2108,6 +2108,55 @@ describe('列表页的两种模式、平台和抽屉', () => {
     }
   })
 
+  it('按 T 换成方格树：筛选还在，拖出来的顺序、收起和主题当场就存', async () => {
+    const page = await mountList({ platform: 'gpt' })
+    const prefs = () => JSON.parse(page.browser.local.get('kin.vm.tree')!)
+    const tree = () => page.find((p) => 'tree' in p && 'onMove' in p)
+    const shown = () =>
+      (tree()!.tree as { groups: { vms: Slot[] }[] }[]).flatMap((branch) =>
+        branch.groups.flatMap((group) => group.vms.map((vm) => vm.id))
+      )
+    try {
+      page.act(() => expect(page.browser.press('t')).toBe(true))
+      expect(prefs().theme).toBe('tree')
+      expect(shown()).toEqual(['g-3', 'g-1', 'g-2'])
+      page.act(() =>
+        call(tree()!.onMove, {
+          kind: 'tile',
+          from: 'g-2',
+          to: 'g-1',
+          side: 'before',
+        })
+      )
+      expect(shown()).toEqual(['g-3', 'g-2', 'g-1'])
+      expect(prefs().manual).toBe(true)
+      // 没显示出来的 Claude 槽也在存下的顺序里。
+      expect(prefs().order).toContain('c-1')
+
+      page.act(() => call(tree()!.onCollapse, 'node:'))
+      expect(prefs().collapsed).toEqual(['node:'])
+      page.act(() => page.browser.press('t'))
+      expect(tree()).toBeNull()
+      expect(prefs().theme).toBe('list')
+    } finally {
+      page.unmount()
+    }
+  })
+
+  it('网址没写平台时回到上次选的；选回「全部」也记得住', async () => {
+    const page = await mountList({ platform: 'gpt' })
+    const { readListPlatform, rememberListPlatform } =
+      await import('./vm-platform')
+    try {
+      expect(readListPlatform()).toBe('gpt')
+      expect(page.onPlatformChange).not.toHaveBeenCalled()
+      rememberListPlatform(undefined)
+      expect(readListPlatform()).toBeUndefined()
+    } finally {
+      page.unmount()
+    }
+  })
+
   it('平台原地切换：点分段改网址，网址变了才换列表，并清空已选', async () => {
     const page = await mountList({})
     try {

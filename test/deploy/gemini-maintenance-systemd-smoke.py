@@ -87,24 +87,35 @@ export SYSTEMD_ENVIRONMENT_GENERATOR_PATH=/fixture/no-generators
 exec /lib/systemd/systemd --unit="$2" --log-target=console --show-status=no
 """
 
+# Stands in for the control plane: the same socket request, mapped to what the panel would report.
 GATEWAY = f"""import http from 'node:http'
-import {{ createGeminiMaintenanceHandler }} from './maintenance.mjs'
 
-const status = createGeminiMaintenanceHandler({{
-  json(res, code, data) {{
-    res.writeHead(code, {{ 'Content-Type': 'application/json' }})
-    res.end(JSON.stringify(data))
-  }},
-  readBody() {{ throw new Error('status fixture does not accept bodies') }},
-}})
-http.createServer((req, res) => {{
-  if (req.method === 'GET' && req.url === {json.dumps(STATUS)}) {{
-    void status(req, res, req.url)
-  }} else if (req.method === 'GET' && req.url === '/ready') {{
-    res.writeHead(204).end()
-  }} else {{
-    res.writeHead(404).end()
-  }}
+const unavailable = {json.dumps(UNAVAILABLE)}
+function status() {{
+  return new Promise((resolve) => {{
+    const request = http.request(
+      {{
+        socketPath: process.env.KIN_GEMINI_MAINTENANCE_SOCKET,
+        path: '/status',
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json', 'Content-Length': 2 }},
+        signal: AbortSignal.timeout(8000),
+      }},
+      async (response) => {{
+        const chunks = []
+        for await (const chunk of response) chunks.push(chunk)
+        resolve(response.statusCode === 200 ? JSON.parse(Buffer.concat(chunks)) : unavailable)
+      }},
+    )
+    request.on('error', () => resolve(unavailable))
+    request.end('{{}}')
+  }})
+}}
+http.createServer(async (req, res) => {{
+  if (req.url === '/ready') return res.writeHead(204).end()
+  if (req.url !== {json.dumps(STATUS)}) return res.writeHead(404).end()
+  res.writeHead(200, {{ 'Content-Type': 'application/json' }})
+  res.end(JSON.stringify({{ ok: true, data: await status() }}))
 }}).listen(8765, '127.0.0.1')
 """
 
@@ -301,8 +312,11 @@ class Fixture:
                 f"{BUNDLE}/scripts/gemini-maintenance.py": (
                     REPO / "scripts/gemini-maintenance.py"
                 ).read_bytes(),
-                f"{BUNDLE}/legacy/node/src/lib/gemini/payload.mjs": (
-                    REPO / "legacy/node/src/lib/gemini/payload.mjs"
+                f"{BUNDLE}/scripts/gemini_agy_patch.py": (
+                    REPO / "scripts/gemini_agy_patch.py"
+                ).read_bytes(),
+                f"{BUNDLE}/scripts/gemini_host_apparmor.py": (
+                    REPO / "scripts/gemini_host_apparmor.py"
                 ).read_bytes(),
                 f"{BUNDLE}/deploy/payload.json": descriptor,
                 f"{BUNDLE}/catalog.json": json.dumps(catalog),
@@ -336,12 +350,7 @@ class Fixture:
         copy_archive(
             gateway,
             directories=("/fixture",),
-            files={
-                "/fixture/gateway.mjs": GATEWAY,
-                "/fixture/maintenance.mjs": (
-                    REPO / "legacy/node/src/lib/gemini/maintenance.mjs"
-                ).read_bytes(),
-            },
+            files={"/fixture/gateway.mjs": GATEWAY},
         )
         docker("start", gateway)
         wait_for(f"{phase} gateway", lambda: self.http_get(gateway, "/ready"))

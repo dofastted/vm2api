@@ -17,7 +17,11 @@ for i = 1,#KEYS do
 end
 for i = 1,#KEYS do
   redis.call('ZADD', KEYS[i], 'XX', now, ARGV[1])
-  redis.call('EXPIRE', KEYS[i], ttl+60)
+  -- Admission and renewal share the container. Resetting this to ttl+60
+  -- on every heartbeat would also force the next admission to extend it.
+  if redis.call('TTL',KEYS[i]) < ttl+61 then
+    redis.call('EXPIRE', KEYS[i], ttl+90)
+  end
 end
 return 1
 "#;

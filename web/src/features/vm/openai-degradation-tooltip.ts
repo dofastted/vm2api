@@ -22,6 +22,27 @@ function sourceLabel(source?: string | null): string | null {
   }
 }
 
+/** 「模型降级」列的一行原因：对调度的影响、怎么测出来的、上游回了什么。没有异常返回 null。 */
+export function degradationReason(
+  deg: OpenAiDegradationState | null | undefined
+): string | null {
+  const key = degradationKey(deg ?? null)
+  if (!deg || key === 'normal') return null
+  if (key === 'unknown') {
+    return deg.last_error ? `检测未完成：${deg.last_error}` : null
+  }
+  if (key === 'restricted' && deg.consecutive_degraded === 0) {
+    return RESTRICTED_CLEARED_TEXT
+  }
+  return [
+    key === 'restricted' ? '常规密钥暂停调度' : '仍在接单',
+    sourceLabel(deg.detection_source),
+    deg.last_probe_detail,
+  ]
+    .filter(Boolean)
+    .join(' · ')
+}
+
 /** /vm 徽章 tooltip：状态、降智信号 x/阈值、受限与生图可用、下次定时检测。 */
 export function degradationTooltip(
   deg: OpenAiDegradationState | null | undefined,
