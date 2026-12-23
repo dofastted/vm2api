@@ -55,6 +55,11 @@ import { exportQuery } from './export-query'
 import { UsageLogsFilters } from './filters/usage-logs-filters'
 import type { LiveMergeMeta } from './live-merge'
 import { LiveStatusBadge } from './live-status-badge'
+import {
+  isNonModifierKey,
+  resolveRestoreFocusOnDetailClose,
+  type InputModality,
+} from './log-detail/focus-restore'
 import type { DetailState } from './log-detail/log-detail-dialog'
 import { LogsAppearancePopover } from './logs-appearance-popover'
 import {
@@ -455,12 +460,82 @@ export function LogsPage() {
     return () => document.removeEventListener('fullscreenchange', onChange)
   }, [isFullscreen])
 
+  const lastInputModalityRef = useRef<InputModality | null>(null)
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (isNonModifierKey(event.key)) {
+        lastInputModalityRef.current = 'keyboard'
+      }
+    }
+    const onPointerInput = () => {
+      lastInputModalityRef.current = 'pointer'
+    }
+    const onResetModality = () => {
+      lastInputModalityRef.current = null
+    }
+    const onVisibilityChange = () => {
+      if (
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'hidden'
+      ) {
+        lastInputModalityRef.current = null
+      }
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('keydown', onKeyDown, true)
+      document.addEventListener('pointerdown', onPointerInput, true)
+      document.addEventListener('mousedown', onPointerInput, true)
+      document.addEventListener('touchstart', onPointerInput, true)
+      document.addEventListener('visibilitychange', onVisibilityChange)
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('blur', onResetModality)
+    }
+    return () => {
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('keydown', onKeyDown, true)
+        document.removeEventListener('pointerdown', onPointerInput, true)
+        document.removeEventListener('mousedown', onPointerInput, true)
+        document.removeEventListener('touchstart', onPointerInput, true)
+        document.removeEventListener('visibilitychange', onVisibilityChange)
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('blur', onResetModality)
+      }
+    }
+  }, [])
+
   const openDetail: OpenDetail = useCallback((row, opts) => {
+    const activeEl =
+      typeof document !== 'undefined' &&
+      document.activeElement &&
+      typeof (document.activeElement as HTMLElement).focus === 'function'
+        ? (document.activeElement as HTMLElement)
+        : null
+    const triggerEl = opts?.triggerEl ?? activeEl
+    const restoreFocusOnClose = resolveRestoreFocusOnDetailClose({
+      event: opts?.event,
+      lastInputModality: lastInputModalityRef.current,
+      target: triggerEl,
+    })
+    const fallbackFocusEl =
+      (triggerEl?.closest?.(
+        '[data-logs-focus-anchor]'
+      ) as HTMLElement | null) ??
+      (activeScrollRef.current?.closest?.(
+        '[data-logs-focus-anchor]'
+      ) as HTMLElement | null) ??
+      null
     setDetail({
       row,
       tab: opts?.tab,
       chainIndex: opts?.chainIndex,
       scrollToRedirect: opts?.scrollToRedirect,
+      restoreFocusOnClose,
+      returnFocusEl: triggerEl,
+      secondaryReturnFocusEl: opts?.secondaryReturnFocusEl ?? null,
+      fallbackFocusEl,
     })
   }, [])
 
@@ -635,6 +710,7 @@ export function LogsPage() {
                     status={live.status}
                     bursting={live.bursting}
                     pendingCount={live.pendingCount}
+                    pauseReason={live.pauseReason}
                     isMobile={isMobile}
                     onTogglePause={toggleLivePause}
                   />
@@ -726,6 +802,7 @@ export function LogsPage() {
             onExit={exitFullscreen}
             liveStatus={live.status}
             liveBursting={live.bursting}
+            livePauseReason={live.pauseReason}
             liveActive={live.liveActive}
             livePollingFallback={live.pollingFallback}
             livePendingCount={live.pendingCount}

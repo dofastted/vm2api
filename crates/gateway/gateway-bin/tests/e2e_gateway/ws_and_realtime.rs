@@ -204,6 +204,7 @@ pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallb
         dataplane_mode: DataplaneMode::All,
         dataplane_platforms: DataplanePlatforms::all(),
         manage_node: false,
+        topology_owner: gateway_bin::TopologyOwner::Node,
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_key, "http://127.0.0.1:1").await;
@@ -314,8 +315,12 @@ pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallb
         Some(wired.dataplane.clone()),
     )
     .with_dataplane_platforms(DataplanePlatforms::all());
-    let (gw_task, mut tcp, warmup_resp_id) =
-        open_warmed_responses_ws(ws_state.clone(), raw_key).await;
+    let (gw_task, mut tcp, warmup_resp_id) = tokio::time::timeout(
+        Duration::from_secs(5),
+        open_warmed_responses_ws(ws_state.clone(), raw_key),
+    )
+    .await
+    .expect("timed out waiting for Responses warmup");
     assert_eq!(
         codex_turn_bodies.lock().unwrap().len(),
         0,
@@ -334,12 +339,19 @@ pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallb
     .to_string();
     rfc6455_write_masked_text(&mut tcp, &turn2_msg).await;
 
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut saw_delta = false;
     let mut saw_completed = false;
     while !saw_completed {
-        let frame_txt = rfc6455_read_server_text(&mut tcp).await;
+        let frame_txt = tokio::time::timeout_at(deadline, rfc6455_read_server_text(&mut tcp))
+            .await
+            .expect("timed out waiting for WS continuation");
         assert!(!frame_txt.contains("[DONE]"));
         let v: Value = serde_json::from_str(&frame_txt).unwrap();
+        assert!(
+            !matches!(v["type"].as_str(), Some("error" | "response.failed")),
+            "WS continuation failed: {v}"
+        );
         if v["type"] == "response.output_text.delta" && v["delta"] == "WS Turn 2 OK" {
             saw_delta = true;
         }

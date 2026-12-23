@@ -2351,12 +2351,9 @@ pub fn verify_official_claude_code_detailed(
     let count_tokens = opts.count_tokens;
     let detect_proxied = match opts.detect_proxied_official_cc {
         Some(v) => v,
-        None => opts.routing.is_some_and(|r| {
-            r.get("compatibility")
-                .and_then(|c| c.get("detect_proxied_official_cc"))
-                .and_then(Value::as_bool)
-                != Some(false)
-        }),
+        None => opts
+            .routing
+            .is_some_and(detect_proxied_official_cc_from_routing),
     };
 
     let blocks = extract_system_block_texts(body.get("system"));
@@ -2882,6 +2879,10 @@ pub fn verify_official_claude_code_detailed(
 }
 
 // --- Routing switches & Dual-gate checks ---
+
+pub fn detect_proxied_official_cc_from_routing(routing: &Value) -> bool {
+    routing["compatibility"]["detect_proxied_official_cc"] != false
+}
 
 pub fn claude_code_only_from_routing(routing: &Value) -> bool {
     routing

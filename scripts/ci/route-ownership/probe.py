@@ -3,14 +3,11 @@
 node-stub.py. A response carrying `x-served-by: node-stub` was forwarded to Node; anything else was
 answered by Rust. Compares the measured owner with the expected owner.
 
-  probe.py --mode default|all|node --key <raw api key> [--base http://127.0.0.1:18787] [--check | --update]
+  probe.py --mode default|all --key <raw api key> [--base http://127.0.0.1:18787] [--check | --update]
 
 default / all: the zero-Node gateway (no ownership env / KIN_RUST_DATAPLANE_MODE=all). Expected owners
 are the manifest's owner_default / owner_all columns (every route `rust`); unregistered paths get the
 zero-Node JSON 404 and are never forwarded.
-node: the escape hatch (KIN_CONTROL_PLANE=node). Inference stays on Rust, the control plane goes back
-to Node except what the gateway always answers itself (NODE_MODE_RUST_*); unregistered paths are
-forwarded to Node.
 """
 import argparse
 import collections
@@ -24,22 +21,10 @@ import urllib.parse
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 
 
-# Paths nobody registered: counted as unregistered on every mode, forwarded to Node only in node mode.
+# Paths nobody registered: counted as unregistered, never forwarded.
 UNREGISTERED_PROBES = [('POST', '/api/__unregistered_probe__'), ('DELETE', '/api/panel/__unregistered_probe__/x'), ('PUT', '/v1/__unregistered_probe__')]
 UNREGISTERED_WS_PROBE = '/api/__unregistered_ws_probe__'
 ZERO_NODE_404 = {'type': 'not_found_error', 'code': 'not_found', 'message': 'Route not found'}
-
-# With KIN_CONTROL_PLANE=node the gateway still answers these itself: the inference group (Rust
-# dataplane), its native Google AI Plan panel API and the health / meta / telemetry routes.
-NODE_MODE_RUST_PREFIXES = ('/api/panel/gemini/google-ai-plan',)
-NODE_MODE_RUST_ROUTES = {('GET', '/healthz'), ('GET', '/health'), ('GET', '/v1/meta'), ('POST', '/api/eval/probe1')}
-
-
-def node_mode_owner(route):
-    if route['group'] == 'inference' or route['path'].startswith(NODE_MODE_RUST_PREFIXES):
-        return 'rust'
-    return 'rust' if (route['method'], route['path']) in NODE_MODE_RUST_ROUTES else 'node'
-
 
 def substitute(path):
     path = path.replace('/**', '/assets/probe1.js').replace('{model}', 'gemini-2.5-pro')
@@ -89,10 +74,8 @@ def routes_snapshot(base, token):
     return json.loads(body)
 
 
-def unregistered_ok(mode, status, resp, body):
-    """node mode: forwarded to the stub. Zero-Node modes: the JSON 404, never forwarded."""
-    if mode == 'node':
-        return resp.getheader('x-served-by') == 'node-stub'
+def unregistered_ok(status, resp, body):
+    """The JSON 404, never forwarded."""
     if status != 404 or resp.getheader('x-served-by') == 'node-stub':
         return False
     try:
@@ -104,15 +87,13 @@ def unregistered_ok(mode, status, resp, body):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--manifest', type=pathlib.Path, help='probe a single manifest instead of the merged contracts')
-    ap.add_argument('--mode', required=True, choices=['default', 'all', 'node'])
+    ap.add_argument('--mode', required=True, choices=['default', 'all'])
     ap.add_argument('--key', required=True)
     ap.add_argument('--base', default='http://127.0.0.1:18787')
     ap.add_argument('--internal-token', help='x-kin-internal-token; enables the manifest-coverage check')
     ap.add_argument('--check', action='store_true')
     ap.add_argument('--update', action='store_true')
     args = ap.parse_args()
-    if args.update and args.mode == 'node':
-        ap.error('--update writes owner_default / owner_all; node mode has no manifest column')
     base = urllib.parse.urlparse(args.base)
     contracts = ROOT / 'contracts'
     paths = [args.manifest] if args.manifest else [contracts / 'routes.json']
@@ -121,8 +102,8 @@ def main():
                      if not p.name.endswith('.surfaces.json'))
     documents = {p: json.loads(p.read_text(encoding='utf-8')) for p in paths}
     routes = [row for doc in documents.values() for row in doc['routes']]
-    field = None if args.mode == 'node' else 'owner_' + args.mode
-    expected = [node_mode_owner(r) if field is None else r[field] for r in routes]
+    field = 'owner_' + args.mode
+    expected = [r[field] for r in routes]
     with cf.ThreadPoolExecutor(8) as ex:
         measured = list(ex.map(lambda r: route_owner(base, args.key, r), routes))
     by_group = collections.defaultdict(collections.Counter)
@@ -134,7 +115,7 @@ def main():
     for g, c in by_group.items():
         print(f'{g:13s}', dict(c))
     served = collections.Counter(measured)
-    print(f"routes={len(measured)} drift={len(drift)} expected={field or 'node-fallback rule'} node-stub={served['node']} rust={served['rust']}")
+    print(f"routes={len(measured)} drift={len(drift)} expected={field} node-stub={served['node']} rust={served['rust']}")
     for d in drift:
         print('  DRIFT', *d)
     coverage_ok = True
@@ -144,17 +125,17 @@ def main():
         if not args.manifest and first['manifest_routes'] != len(routes):
             raise SystemExit(f"manifest size mismatch: gateway={first['manifest_routes']} contracts={len(routes)}")
         before = first['forwarded']['unregistered']
-        needs_node_ok = first['needs_node'] is (args.mode == 'node')
-        print(f"needs_node={first['needs_node']} (expected {args.mode == 'node'}), owners={first['owners']}")
+        needs_node_ok = first['needs_node'] is False
+        print(f"needs_node={first['needs_node']} (expected False), owners={first['owners']}")
         # Zero-Node never forwards, so every manifest route above measures `rust` by construction; the
         # real proof that each one has a Rust handler is that none fell through to the 404 fallback.
-        registered_ok = args.mode == 'node' or first['forwarded']['registered'] == 0
+        registered_ok = first['forwarded']['registered'] == 0
         if not registered_ok:
             print(f"  COVERAGE FAIL {first['forwarded']['registered']} registered route(s) fell through to the zero-Node 404 fallback")
         bad_answers = []
         for method, path in UNREGISTERED_PROBES:
             status, resp, body = request(base, args.key, method, path)
-            if not unregistered_ok(args.mode, status, resp, body):
+            if not unregistered_ok(status, resp, body):
                 bad_answers.append(f'{method} {path} -> {status} served-by={resp.getheader("x-served-by")} {body[:160]!r}')
             print(f'unregistered {method} {path} -> {status} served-by={resp.getheader("x-served-by") or "rust"}')
         snap = routes_snapshot(base, args.internal_token)
@@ -168,7 +149,7 @@ def main():
             'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
         })
         print(f'unregistered WS {UNREGISTERED_WS_PROBE} -> {status} served-by={resp.getheader("x-served-by") or "rust"}')
-        if not unregistered_ok(args.mode, status, resp, body):
+        if not unregistered_ok(status, resp, body):
             bad_answers.append(f'WS {UNREGISTERED_WS_PROBE} -> {status} served-by={resp.getheader("x-served-by")} {body[:160]!r}')
         ws_snap = routes_snapshot(base, args.internal_token)
         ws_counted = ws_snap['forwarded']['unregistered'] == got + 1 and f'WS {UNREGISTERED_WS_PROBE}' in ws_snap['unregistered_samples']

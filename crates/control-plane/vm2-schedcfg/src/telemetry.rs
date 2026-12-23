@@ -340,7 +340,7 @@ pub fn claude_update_live(
     }
     m.insert(
         "quota_override".into(),
-        vm2_sched_helpers::panel::slots::quota::vm_quota_override_of(v).unwrap_or(Value::Null),
+        crate::claude::claude_quota_override(vm),
     );
     if quota.is_some() {
         if let Some(used) = live.daily_sessions_used {
@@ -547,9 +547,11 @@ pub fn build_telemetry_batch(input: &crate::TopologyInput, live: &BatchLive<'_>)
                         now,
                     );
                     m.insert("kernel_busy".into(), json!(kernel_busy));
-                    if let Some(rmc) = runtime_max_conc {
-                        m.insert("runtime_max_concurrency".into(), crate::js::n(rmc));
-                    }
+                    // `null` clears the last value: a host without this field was rolled back.
+                    m.insert(
+                        "runtime_max_concurrency".into(),
+                        runtime_max_conc.map_or(Value::Null, crate::js::n),
+                    );
                     m.insert(
                         "model_group_quotas".into(),
                         Value::Object(model_group_quotas),

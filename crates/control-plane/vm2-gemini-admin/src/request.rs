@@ -48,6 +48,8 @@ pub struct PanelRequest {
     pub identity: PanelIdentity,
     /// `req.apiKeyKind === 'master'` (master key or integration delegation).
     pub api_key_master: bool,
+    /// Integration readers must distinguish a failed refresh from ordinary SWR.
+    pub integration: bool,
     /// `sameOriginPost(req, publicBaseUrl)`, evaluated by the panel gate.
     pub same_origin: bool,
 }

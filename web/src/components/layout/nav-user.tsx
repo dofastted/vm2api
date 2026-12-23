@@ -95,7 +95,7 @@ export function NavUser({ user, views }: NavUserProps) {
                 {canSettings && (
                   <>
                     <DropdownMenuItem asChild>
-                      <Link to='/settings/$tab' params={{ tab: 'sticky' }}>
+                      <Link to='/settings'>
                         <Settings />
                         设置
                       </Link>

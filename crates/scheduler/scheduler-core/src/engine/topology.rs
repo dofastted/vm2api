@@ -413,6 +413,7 @@ impl SchedulerEngine {
                                     == b.capacity.max_primary_sessions
                                 && a.capacity.max_subagents_per_session
                                     == b.capacity.max_subagents_per_session
+                                && a.capacity.sticky_overflow == b.capacity.sticky_overflow
                         })
                 }
             };
@@ -661,6 +662,7 @@ impl SchedulerEngine {
 
     // 008 rows have no caller or lease identity. A replay must never publish
     // parents, seat indexes, recent activity, or overwrite live bindings.
+    // `restore_session_sticks` hands each row to its session when it returns.
     fn load_route_hints(&self, bindings: &[StickyBindingDto], now: u64) -> usize {
         let mut loaded = 0;
         for row in bindings.iter().filter(|row| row.expires_at_ms > now) {
@@ -686,7 +688,7 @@ impl SchedulerEngine {
     // Serialize topology writers through seat reconciliation.
     fn publish_and_reconcile(
         &self,
-        indexed: IndexedSnapshot,
+        mut indexed: IndexedSnapshot,
         bindings: &[StickyBindingDto],
         record_watermark: bool,
         now: u64,
@@ -725,6 +727,7 @@ impl SchedulerEngine {
                     .bind_codex_grant(grant);
             }
         }
+        indexed.inherit_node_generations(&self.config.load());
         let previous = self.config.swap(Arc::new(indexed));
         self.reconcile_session_seats(&previous, bindings, record_watermark, now)
     }
@@ -907,7 +910,7 @@ impl SchedulerEngine {
                         seat: &mut crate::node_state::HeldSeatEntry,
                         sticky: bool| {
                 let Some(deadline) = bounded_idle_deadline(
-                    config.get_pool(&key.pool_id),
+                    config.get_vendor_pool(&key.pool_id, key.model_family),
                     sticky,
                     seat.last_seen_ms,
                     seat.held_until_ms,
@@ -937,12 +940,8 @@ impl SchedulerEngine {
         };
         let mut st = rt.inner.lock();
         let mut evicted = false;
-        while (cap.max_sessions > 0 && st.occupied_seat_count_at(now) > cap.max_sessions)
-            || cap
-                .max_primary_sessions
-                .is_some_and(|max| st.occupied_primary_seat_count_at(now) > max)
-        {
-            if st.evict_oldest_idle_held_seat(now, true).is_none() {
+        while cap.max_sessions > 0 && st.occupied_seat_count_at(now) > cap.max_sessions {
+            if st.evict_oldest_idle_held_seat(now).is_none() {
                 break;
             }
             evicted = true;
@@ -1221,7 +1220,10 @@ impl SchedulerEngine {
                 }
             }
             let now_hard_unavail = {
-                let st = rt.inner.lock();
+                let mut st = rt.inner.lock();
+                if let Some(node) = node_cfg {
+                    st.log_overflow_limit(node);
+                }
                 admission::is_node_state_hard_unavailable(&st, node_cfg, now)
             };
             if now_hard_unavail

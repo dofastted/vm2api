@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use axum::extract::Path as UrlPath;
 use axum::http::StatusCode;
@@ -277,7 +278,17 @@ async fn offline_repairs_records_only() {
     assert_eq!(root.record("vm-a-01"), before);
 
     let cli = root.cli(&["--offline", "--apply"], &env);
-    let report = execute(&cli, &env).await.unwrap();
+    let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = stalled.local_addr().unwrap();
+    let local = SlotEnv::empty()
+        .with("HOST", &address.ip().to_string())
+        .with("PORT", &address.port().to_string());
+    let error = execute(&cli, &local).await.unwrap_err();
+    assert!(error.contains("timed out"), "{error}");
+    assert_eq!(root.record("vm-a-01"), before);
+    drop(stalled);
+
+    let report = execute(&cli, &local).await.unwrap();
     let item = &report["items"][0];
     assert_eq!(root.record("vm-a-01")["machine"]["disk_gb"], 10);
     assert!(root.record("vm-a-01")["machine"]["smbios"].is_object());
@@ -300,7 +311,7 @@ fn dotenv_only_fills_what_is_unset() {
     std::fs::create_dir_all(&root.0).unwrap();
     std::fs::write(
         root.0.join(".env"),
-        "# c\nPORT=9000\nVM2API_API_KEY=\"abc\"\n",
+        "# c\nHOST=127.0.0.2\nPORT=9000\nVM2API_API_KEY=\"abc\"\n",
     )
     .unwrap();
     let env = with_dotenv(
@@ -309,6 +320,28 @@ fn dotenv_only_fills_what_is_unset() {
     );
     assert_eq!(env.trimmed("PORT"), "8000");
     assert_eq!(env.trimmed("VM2API_API_KEY"), "abc");
+    assert_eq!(Gateway::new(&env).unwrap().base, "http://127.0.0.2:8000");
+}
+
+#[test]
+fn panel_address_follows_the_listener_unless_overridden() {
+    for (host, expected) in [
+        ("", "127.0.0.1"),
+        ("0.0.0.0", "127.0.0.1"),
+        ("::", "127.0.0.1"),
+        ("[::]", "127.0.0.1"),
+        ("127.0.0.2", "127.0.0.2"),
+        ("::1", "[::1]"),
+        ("[::1]", "[::1]"),
+    ] {
+        let env = cli_env(|key| (key == "HOST").then(|| host.to_owned()));
+        let gateway = Gateway::new(&env).unwrap();
+        assert_eq!(gateway.base, format!("http://{expected}:8787"));
+    }
+    let env = SlotEnv::empty()
+        .with("HOST", "127.0.0.2")
+        .with("KIN_AUTO_SYNC_BASE", "http://localhost:9001/");
+    assert_eq!(Gateway::new(&env).unwrap().base, "http://localhost:9001");
 }
 
 /// `SlotEnv::from_process` only snapshots slot keys: the key, port and timeouts of the CLI must

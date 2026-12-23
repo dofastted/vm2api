@@ -136,6 +136,7 @@ pub(crate) async fn mode_all_parity_master_panel_auth_rate_limit_count_tokens_re
         dataplane_mode: DataplaneMode::All,
         dataplane_platforms: DataplanePlatforms::all(),
         manage_node: false,
+        topology_owner: gateway_bin::TopologyOwner::Node,
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_managed_key, &format!("http://{ant_addr}")).await;
@@ -694,6 +695,7 @@ pub(crate) async fn closure_1_3_three_layer_pricing_override_and_multiplatform_e
         pg_pool_max: 4,
         dataplane_mode: DataplaneMode::Anthropic,
         manage_node: false,
+        topology_owner: gateway_bin::TopologyOwner::Node,
         ..Default::default()
     };
 
@@ -1137,7 +1139,6 @@ pub(crate) async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hyd
     let handover = HandoverCoordinator::new(GatewayRole::Leader, None);
     handover
         .finalize_sigterm_with_persistence(
-            None,
             Some(&wired1.dataplane.log_sink),
             Some(&wired1.store.auth),
             Some(&engine1),
@@ -1240,11 +1241,66 @@ pub(crate) async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fall
         let app = Router::new()
             .route(
                 "/internal/v1/agent/sessions",
-                post(|Json(body): Json<Value>| async move {
+                post(|wire: Bytes| async move {
+                    let body: Value = serde_json::from_slice(&wire).unwrap();
                     let kernel_sid = body["session_id"]
                         .as_str()
                         .unwrap_or("ks_unknown")
                         .to_owned();
+                    if let Some(text) = body["prompt"]
+                        .as_str()
+                        .and_then(|v| v.strip_prefix("fail:"))
+                    {
+                        let error = json!({
+                            "type":"result", "subtype":"error_during_execution",
+                            "result":text, "session_id":kernel_sid
+                        });
+                        return axum::response::Response::builder()
+                            .header(header::CONTENT_TYPE, "application/x-ndjson")
+                            .body(Body::from(format!("{error}\n")))
+                            .unwrap();
+                    }
+                    if let Some(text) = body["prompt"]
+                        .as_str()
+                        .and_then(|s| s.strip_prefix("echo:"))
+                    {
+                        let masked = text.contains("REDACT");
+                        if !masked {
+                            let expected = json!({
+                                "model":"claude-sonnet-4-6", "session_id":kernel_sid,
+                                "prompt":"echo:native-private", "stream":body["stream"],
+                                "request_id":body["request_id"]
+                            });
+                            assert_eq!(wire, serde_json::to_vec(&expected).unwrap());
+                        }
+                        let result = json!({
+                            "type":"result", "subtype":"success", "session_id":kernel_sid,
+                            "model":"claude-sonnet-4-6", "result":text, "masked":masked,
+                            "usage":{"input_tokens":1,"output_tokens":1}
+                        });
+                        if body["stream"] == false {
+                            return axum::response::Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .body(Body::from(result.to_string()))
+                                .unwrap();
+                        }
+                        let (first, second) = text.split_at(5);
+                        let mut frames = String::new();
+                        for part in [first, second, "["] {
+                            let frame = json!({"type":"stream_event","event":{
+                                "type":"content_block_delta", "index":0,
+                                "delta":{"type":"text_delta","text":part}
+                            }});
+                            frames.push_str(&format!("{frame}\n"));
+                        }
+                        frames.push_str(&format!("{result}\n"));
+                        return axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/x-ndjson")
+                            .body(Body::from(frames))
+                            .unwrap();
+                    }
                     let slow = body["prompt"].as_str() == Some("slow_disconnect");
                     if slow {
                         let slow_stream = stream::unfold(kernel_sid, |sid| async move {
@@ -1508,7 +1564,7 @@ pub(crate) async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fall
     wired
         .store
         .logs
-        .drain(Duration::from_secs(3))
+        .flush_pending(Duration::from_secs(3))
         .await
         .unwrap();
     wired
@@ -1538,6 +1594,7 @@ pub(crate) async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fall
 
     // 2. Client disconnect mid-stream triggers `/internal/v1/cancel` and releases lease!
     let slow_resp = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
@@ -1566,6 +1623,107 @@ pub(crate) async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fall
         "client disconnect must fire POST /internal/v1/cancel"
     );
     assert_eq!(engine.health().active_leases, 0);
+
+    // The same UDS kernel echoes whatever the authenticated proxy sent. The
+    // indicator comes from the kernel, before the gateway restores the reply.
+    for vendor in ["google", "openai", "anthropic", "unconfigured"] {
+        let mut policy = json!({"logging":{"mode":"debug"}});
+        vm2_core::routing::vendors::migrate(&mut policy).unwrap();
+        if vendor == "unconfigured" {
+            policy["vendors"]["anthropic"]["redaction"] =
+                json!({"enabled":true,"unconfigured":true});
+        } else {
+            policy["vendors"][vendor]["redaction"] =
+                json!({"enabled":true,"words":["native-private"]});
+        }
+        fs::write(&cfg.routing_file, policy.to_string()).unwrap();
+        wired.store.runtime_view.reload_routing_now();
+        for (stream, failure) in [(false, false), (true, false), (true, true)] {
+            if failure && vendor != "anthropic" {
+                continue;
+            }
+            let prompt = if failure {
+                "fail:native-private"
+            } else {
+                "echo:native-private"
+            };
+            let req = json!({
+                "model":"claude-sonnet-4-6", "session_id":"pub-echo",
+                "prompt":prompt, "stream":stream
+            });
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/v1/agent/sessions")
+                        .header("x-api-key", raw_key)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(req.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let ingress = response.headers()["x-kin-ingress-id"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            if vendor == "unconfigured" {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                assert!(text.contains("redaction_failed_closed"));
+                assert!(!text.contains("native-private"));
+                continue;
+            }
+            assert_eq!(status, StatusCode::OK, "{text}");
+            if vendor == "anthropic" {
+                wired
+                    .store
+                    .logs
+                    .flush_pending(Duration::from_secs(3))
+                    .await
+                    .unwrap();
+                let client = pg.pool.get().await.unwrap();
+                let row = client
+                    .query_one(
+                        "SELECT d.record_json, row_to_json(u)::text FROM request_log_debug d
+                         JOIN usage_logs u USING(request_id) WHERE d.request_id=$1",
+                        &[&ingress],
+                    )
+                    .await
+                    .unwrap();
+                let debug: String = row.get(0);
+                let usage: String = row.get(1);
+                assert!(debug.contains("REDACT"));
+                assert!(!debug.contains("native-private"));
+                assert!(!usage.contains("native-private"));
+            }
+            if failure {
+                assert!(text.contains("error_during_execution") && text.contains("REDACT"));
+                assert!(!text.contains("native-private"));
+                continue;
+            }
+            assert!(!text.contains("REDACT"));
+            let frames: Vec<Value> = text
+                .lines()
+                .map(|s| serde_json::from_str(s).unwrap())
+                .collect();
+            let last = frames.last().unwrap();
+            assert_eq!(last["masked"], vendor == "anthropic", "{text}");
+            assert_eq!(last["result"], "native-private");
+            if stream {
+                let joined: String = frames
+                    .iter()
+                    .filter_map(|v| v.pointer("/event/delta/text").and_then(Value::as_str))
+                    .collect();
+                assert_eq!(joined, "native-private[");
+            }
+        }
+    }
+    fs::write(&cfg.routing_file, "{}").unwrap();
+    wired.store.runtime_view.reload_routing_now();
 
     // 3. `DataplaneMode::Off` falls back cleanly to hosted Node
     let off_state = GatewayHttpState::new(
@@ -1673,6 +1831,7 @@ pub(crate) async fn closure_1_6_sideband_observability_evidence_and_atomic_windo
         pg_pool_max: 4,
         dataplane_mode: DataplaneMode::Anthropic,
         manage_node: false,
+        topology_owner: gateway_bin::TopologyOwner::Node,
         ..Default::default()
     };
 
@@ -2057,6 +2216,7 @@ pub(crate) async fn legacy_scope_admin_key_managed_proxy_vm_opus_and_503_observa
         dataplane_mode: DataplaneMode::All,
         dataplane_platforms: DataplanePlatforms::all(),
         manage_node: false,
+        topology_owner: gateway_bin::TopologyOwner::Node,
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_admin_key, "http://127.0.0.1:1").await;
@@ -2450,6 +2610,7 @@ pub(crate) async fn multi_tier_key_acl_parity_blocks_pool_hijack_cross_family_re
         pg_pool_max: 4,
         dataplane_mode: DataplaneMode::All,
         manage_node: false,
+        topology_owner: gateway_bin::TopologyOwner::Node,
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_api_key, &format!("http://{api_addr}")).await;
@@ -2885,6 +3046,7 @@ pub(crate) async fn e2e_daily_session_hydration_flush_and_sub_key_cooldown_persi
         pg_pool_max: 4,
         dataplane_mode: DataplaneMode::All,
         manage_node: false,
+        topology_owner: gateway_bin::TopologyOwner::Node,
         ..Default::default()
     };
     let raw_key = "sk-e2e-p1-hydration";

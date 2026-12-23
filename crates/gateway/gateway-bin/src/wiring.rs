@@ -1090,6 +1090,7 @@ impl PgTopologyReads {
 trait TopologyDataPort: Send + Sync {
     async fn hydrate_startup(&self, engine: &SchedulerEngine) -> Result<(), String>;
     fn routing_snapshot(&self) -> Arc<gateway_store::RoutingSnapshot>;
+    fn routing_applied(&self, _snapshot: Arc<gateway_store::RoutingSnapshot>) {}
     fn set_scope_accounts(&self, accounts: HashMap<String, Arc<Value>>);
     async fn load_pg(&self, day_key: &str) -> PgTopologyReads;
     async fn fetch_gemini(&self, timeout: Duration) -> GeminiHostListFetch;
@@ -1114,6 +1115,10 @@ impl TopologyDataPort for StoreTopologyDataPort {
 
     fn routing_snapshot(&self) -> Arc<gateway_store::RoutingSnapshot> {
         self.store.runtime_view.routing()
+    }
+
+    fn routing_applied(&self, snapshot: Arc<gateway_store::RoutingSnapshot>) {
+        self.store.runtime_view.record_scheduler_routing(snapshot);
     }
 
     async fn load_pg(&self, day_key: &str) -> PgTopologyReads {
@@ -1223,6 +1228,7 @@ impl GeminiHostInventory {
 }
 
 struct GatheredTopology {
+    routing_snapshot: Arc<gateway_store::RoutingSnapshot>,
     input: TopologyInput,
     records_fingerprint: u64,
     routing_version: u64,
@@ -1630,6 +1636,7 @@ fn restrict_stale_gemini(snap: &mut ConfigSnapshot, previous: &IndexedSnapshot) 
         let capacity = &mut node.capacity;
         capacity.max_concurrency = capacity.max_concurrency.min(old.capacity.max_concurrency);
         capacity.max_sessions = capacity.max_sessions.min(old.capacity.max_sessions);
+        capacity.sticky_overflow = capacity.sticky_overflow.min(old.capacity.sticky_overflow);
         let min_limit = |a: Option<u32>, b: Option<u32>| a.into_iter().chain(b).min();
         capacity.max_primary_sessions = min_limit(
             capacity.max_primary_sessions,
@@ -2061,6 +2068,7 @@ impl RustTopologyController {
         };
 
         Ok(GatheredTopology {
+            routing_snapshot: routing_snap,
             input,
             records_fingerprint: disk.records_fingerprint,
             routing_version,
@@ -2426,6 +2434,9 @@ impl RustTopologyController {
             config_snapshot: snap,
         });
         if res.ok && res.applied {
+            self.inner
+                .data_port
+                .routing_applied(gathered.routing_snapshot.clone());
             // Quota is omitted from regular telemetry. Seed only newly configured or
             // account-switched Codex slots so a failed initial sync, a later import,
             // or an account switch recovers persisted quota readings.
@@ -3981,6 +3992,16 @@ impl WiredGatewayRuntime {
                             _ = task_wake.notified() => {
                                 if *rx.borrow() {
                                     break;
+                                }
+                                // Coalesce rapid metadata invalidation bursts so topology sync
+                                // does not starve `gemini_host_list` or burn CPU rebuilding.
+                                tokio::select! {
+                                    _ = rx.changed() => {
+                                        if *rx.borrow() {
+                                            break;
+                                        }
+                                    }
+                                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
                                 }
                                 let _ = controller.sync_topology("metadata_wake").await;
                             }
@@ -6957,6 +6978,61 @@ mod tests {
         let pushed = ctrl.inner.pushed.lock().by_key["gemini_env:off"].clone();
         let update: NodeTelemetryUpdate = serde_json::from_str(&pushed).unwrap();
         assert_eq!(update.runtime_max_concurrency, Some(Some(u32::MAX)));
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// The kernel limit follows the Google host: gone with an older host, kept while the
+    /// list cannot be read.
+    #[tokio::test]
+    async fn extra_seats_follow_the_kernel_limit_the_google_host_reports() {
+        use scheduler_proto::ipc::StickyOverflowLimit as Limit;
+        let tmp = std::env::temp_dir().join(format!("topology-limit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+        let listed = |limit: Option<u32>| {
+            let mut env = make_test_gemini_env("g");
+            env["max_concurrency"] = Value::from(1);
+            if let Some(limit) = limit {
+                env["runtime_max_concurrency"] = Value::from(limit);
+            }
+            GeminiHostListFetch::Loaded(GeminiHostListView {
+                environments: vec![env],
+                payload_mode_subscription: false,
+                oauth_runtime_issue: false,
+            })
+        };
+        let port = Arc::new(MockTopologyPort {
+            state: Mutex::new(MockTopologyState::healthy_with(
+                vec![],
+                vec![("g".into(), "tenant".into())],
+                None,
+            )),
+        });
+        port.state.lock().gemini_fetch = listed(None);
+        let (ctrl, engine) = make_test_controller(&tmp, port.clone(), 20);
+        assert!(ctrl.sync_topology("startup").await);
+        let seats = || {
+            let live = engine.live_snapshot();
+            let node = &live.nodes[0];
+            (
+                node.effective_max_concurrency,
+                node.sticky_overflow_usable,
+                node.sticky_overflow_limit,
+            )
+        };
+        let old_host = (1, 0, Some(Limit::KernelNotReloaded));
+        assert_eq!(seats(), old_host);
+        for (fetch, want) in [
+            (listed(Some(2)), (1, 1, None)),
+            (GeminiHostListFetch::TransientError("timeout"), (1, 1, None)),
+            (listed(Some(2)), (1, 1, None)),
+            (listed(None), old_host),
+            (GeminiHostListFetch::TransientError("timeout"), old_host),
+            (listed(Some(2)), (1, 1, None)),
+        ] {
+            port.state.lock().gemini_fetch = fetch;
+            assert!(ctrl.sync_topology("resync_wake").await);
+            assert_eq!(seats(), want);
+        }
         std::fs::remove_dir_all(tmp).unwrap();
     }
 

@@ -1,6 +1,18 @@
 # PostgreSQL 一键安装、无缝迁移与多级缓存运维指南
 
-从 v2.0.0 起，业务运行时只支持 **PostgreSQL**。SQLite 用于旧库离线迁移及测试。默认 Rust 网关支持进程内缓存、可选 Redis 和跨进程失效，具体读写路径及降级限制见[存储归属与 legacy 分割](rust-pg-redis/storage-and-legacy.md)。
+从 v2.0.0 起，业务运行时只支持 **PostgreSQL**。
+
+> **还在用 SQLite 的部署要分两步升级。** v2.0.253 之后的版本不含 Node，不能迁移 SQLite：
+>
+> ```bash
+> # 1) 升到 v2.0.251 并完成迁移
+> curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version v2.0.251
+> # 2) 迁移完成后升到最新版
+> curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade
+> ```
+>
+> 直接升级会在停止控制面之前被拦下，原服务和 `.env` 不变。下文的迁移器、依赖检查和参数说明适用于第 1 步（v2.0.251）。
+默认 Rust 网关支持进程内缓存、可选 Redis 和跨进程失效，具体读写路径及降级限制见[存储归属与 legacy 分割](rust-pg-redis/storage-and-legacy.md)。
 
 ---
 
@@ -10,7 +22,7 @@
 | --- | --- |
 | `postgres:18-alpine` | 主库（显式 `PGDATA=/var/lib/postgresql/data`，仅监听 `127.0.0.1`）。迁移器通过 Advisory Lock、`SET LOCAL lock_timeout`、`55P03` 重试和 SHA-256 校验执行仓库根目录 `migrations/` 中的 SQL。默认端口 `5432` 被本机其他服务占用时自动顺延至空闲端口 |
 | `redis:8-alpine`（可选） | 默认 Compose 将缓存与状态分开。网关用 Redis 做 L2、失效分发、并发与 RPM 计数等。无 Redis 时可用 L1 与 PG 通知，部分限流回退到单进程，无法保证集群总上限 |
-| 控制面镜像（amd64 / arm64） | `Dockerfile` 与 `deploy/Dockerfile.arm64-control` 均预装 `postgresql-client`（`pg_dump` / `pg_restore` / `psql` / `pg_isready`）及 Node 生产依赖 `pg` + `ioredis` |
+| 控制面镜像（amd64 / arm64） | `Dockerfile` 与 `deploy/Dockerfile.arm64-control` 均预装 `postgresql-client`（`pg_dump` / `pg_restore` / `psql` / `pg_isready`）；不含 Node |
 | 一键脚本自动补装依赖 | `deploy/install-pg.sh`、`deploy/install.sh`、`deploy/replace-db-to-pg.sh` 自动检测包管理器（`apt` / `dnf` / `yum` / `apk`），在停服前补齐 `git`、`curl`、`python3`、`openssl`、`postgresql-client`、`docker` + Compose 插件；systemd 宿主机模式自动校验 Node >= 22.5 并补装 `pg` / `ioredis`（`npm ci --omit=dev`），无 Docker 时支持 `--pg-runtime native` 原生安装 `postgresql` + `redis-server` |
 
 ---
@@ -57,7 +69,7 @@ sudo bash /opt/vm2api/deploy/install.sh prepare-deps
 curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --keep-sqlite
 
 # 存量升级并走 Migrate-Before-Boot 无损迁移至 PG18 + Redis 8（--auto-migrate 等价）
-curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg
+curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version v2.0.251
 ```
 
 ---
@@ -92,7 +104,7 @@ sudo bash /opt/vm2api/deploy/replace-db-to-pg.sh \
 ```
 
 切换过程保证：
-1. **停服前完成全部前置校验**：依赖检查/自动补装（`postgresql-client`、`docker`/Compose、systemd 下 Node >= 22.5 + `pg`/`ioredis` + `legacy/scripts/migrate-sqlite-to-pg.mjs` 自动同步、Docker 镜像内 `migrate-sqlite-to-pg.mjs` + `pg`）、零停机 SQLite `--preflight`（表/列完整性、大小写重复用户名、外键孤儿行、目标库 `CREATE` 权限）、端口冲突检测与顺延、目标 PG `SELECT 1` 探针——任何条件不满足都在零停机下安全退出。
+1. **停服前完成全部前置校验**：依赖检查/自动补装（`postgresql-client`、`docker`/Compose、systemd 下 Node >= 22.5 + `pg`/`ioredis` + v2.0.251 的 `legacy/scripts/migrate-sqlite-to-pg.mjs` 自动同步、Docker 镜像内 `migrate-sqlite-to-pg.mjs` + `pg`）、零停机 SQLite `--preflight`（表/列完整性、大小写重复用户名、外键孤儿行、目标库 `CREATE` 权限）、端口冲突检测与顺延、目标 PG `SELECT 1` 探针——任何条件不满足都在零停机下安全退出。
 2. **绝不触碰运行中的 `kin-*` 槽容器、`vms/` 目录或设备授权**；仅短暂停机 `vm2api` 控制面（兼容普通 Compose、蓝绿与 systemd/overlay 部署，自动识别 `vm2api.service` 及 `strangler.conf` 等 drop-in 的真实 `PORT`/`KIN_API_KEY`/`KIN_DB_PATH`）。
 3. 停服后先对 `kin.db` 做 `WAL checkpoint(TRUNCATE)`；若检测到旧版 SQLite（低于最低基线 `084` / 80 迁移），自动先备份原始库至 `pre-catchup/` 并使用最终 SQLite 兼容版镜像离线追平至 `084` 后再将原 `kin.db`（含 WAL/SHM）、`.env`、`VERSION`、`docker-compose.yml` 与当前镜像标签快照备份至 `data/backups/pre-pg-migration-<时间戳>/`（ARM64 源码安装位于 `.local/arm64/data/backups/`），原 SQLite 永不删除。
 4. 流式分批迁移全部 48 张静态活跃业务表 + `thinking_signature_owners`（共 **49 张表**；历史废弃表 `*_legacy` 自动跳过；若发现未映射新表或缺失列立即中止防止静默丢数据），清理 PostgreSQL 禁止的 UTF-8 NUL 字节，协调 `groups`/`jev_usage_meta` 预置种子行，保留原 SQLite 建库时间至 `settings.usage_logs_db_created_at` 以保持 `logCoverageStart()` 连续，重置全部 `BIGSERIAL` 序列并运行 `ANALYZE`。
@@ -100,6 +112,8 @@ sudo bash /opt/vm2api/deploy/replace-db-to-pg.sh \
 6. systemd 模式将数据库/Redis 连接串写入 `0600` 权限的 `.env.postgres` 并通过 `20-postgres.conf` 的 `EnvironmentFile=` 加载（含 `[Unit] After=` 启动序约束）；Docker 模式使用 `--force-recreate` 启动控制面；随后核验真实端口 `/health` 与 `/api/panel/database/metrics` 返回 `engine: "postgres"` 且 `ok: true`；在 Linux amd64 且已部署 `vm2api-gemini.service` 的宿主机上自动初始化独立 `craggemini` schema 并同步 `/etc/vm2api/gemini-postgres.env`（与主库 `public` schema 隔离以免影响逻辑备份恢复）；停服后的失败通过 `EXIT` 触发恢复检查，仅在备份、原 SQLite 和 Git 状态核实通过后恢复 SQLite，不能核实时保留现场并报错。
 
 ### 3.3 仅执行纯数据迁移工具（开发/测试）
+
+下面的命令在 v2.0.251 的代码里执行（`git checkout v2.0.251` 或该版本的部署目录）：
 
 ```bash
 # 零停机预扫 SQLite 表结构与约束隐患

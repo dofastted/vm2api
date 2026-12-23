@@ -760,7 +760,7 @@ async fn codex_live_snapshot_retains_uncommitted_ok_release_and_non_sticky_sessi
     let live1 = engine.live_snapshot();
     let n1 = live1.nodes.iter().find(|n| n.node_key == key).unwrap();
     assert_eq!(n1.in_flight, 0);
-    assert_eq!(n1.active_sessions, 1);
+    assert_eq!(n1.active_sessions, 0);
     assert!(serde_json::to_value(n1).unwrap()["max_subagents_per_session"].is_null());
     assert_eq!(n1.sessions[0].session_id, "sess-uncommitted");
     assert_eq!(n1.sessions[0].inflight, 0);
@@ -1042,6 +1042,7 @@ fn seat_test_node(
         active_hours_window: None,
         account_session_key: None,
         capacity: NodeCapacityConfig {
+            sticky_overflow: 0,
             max_concurrency,
             max_sessions,
             max_primary_sessions: max_primary,
