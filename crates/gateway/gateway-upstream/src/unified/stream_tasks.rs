@@ -1223,6 +1223,8 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             tap.push_bytes(&frozen);
         }
         if tx.send(frozen).await.is_err() {
+            // The slot is free as soon as the client is gone. Only the final usage is still awaited.
+            let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
             if !stream_already_eof && !limiter_triggered {
                 drain_codex_on_cancel(
                     CodexCancelDrainCtx {
@@ -1264,7 +1266,6 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                     &stream_continuation_call_ids,
                 );
             }
-            let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
             let cancel_up_tier = decoder
                 .responses_tier()
                 .or_else(|| decoder.upstream_service_tier())
@@ -1328,6 +1329,8 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 DecodedReadSignal::ClientCancelled | DecodedReadSignal::DownstreamClosed => {
                     let forward_to_downstream =
                         matches!(signal, DecodedReadSignal::ClientCancelled);
+                    // The slot is free as soon as the client is gone. Only the final usage is still awaited.
+                    let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
                     drain_codex_on_cancel(
                         CodexCancelDrainCtx {
                             up_stream: &mut up_stream,
@@ -1367,7 +1370,6 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                             &stream_continuation_call_ids,
                         );
                     }
-                    let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
                     let cancel_up_tier = decoder
                         .responses_tier()
                         .or_else(|| decoder.upstream_service_tier())
@@ -1493,6 +1495,8 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                             tap.push_bytes(&frozen);
                         }
                         if tx.send(frozen).await.is_err() {
+                            // The slot is free as soon as the client is gone. Only the final usage is still awaited.
+                            let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
                             if !truncated && !limiter_triggered {
                                 drain_codex_on_cancel(
                                     CodexCancelDrainCtx {
@@ -1535,7 +1539,6 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                                     &stream_continuation_call_ids,
                                 );
                             }
-                            let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
                             let mut cancel_usage = mask_state.raw_usage;
                             if limiter_triggered && usage.output_tokens.is_some() {
                                 cancel_usage.output_tokens = usage.output_tokens;

@@ -1780,14 +1780,15 @@ impl CodexKernelSupervisor {
         let enabled = vm.get("enabled").and_then(Value::as_bool) != Some(false);
         let max_request_bytes = max_request_bytes_for_routing(routing);
         // The kernel answers 429 above this number, so it must hold everything the
-        // scheduler may admit. The default leaves room for requests outside it.
+        // scheduler may admit. The default leaves room for requests outside it, such as a
+        // cancelled turn that has given its slot back and still waits for its final usage.
         let limits = vm2_core::routing::capacity::Capacity::resolve(routing, vm, None, true);
         let max_concurrency = limits
             .max_concurrency()
             .as_f64()
             .map_or(0, |n| n as u32)
             .saturating_add(limits.sticky_overflow())
-            .max(DEFAULT_ACCOUNT_CONCURRENCY);
+            .saturating_add(DEFAULT_ACCOUNT_CONCURRENCY);
 
         let env_generation = vm
             .get("slot_epoch")
