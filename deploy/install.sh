@@ -1039,7 +1039,6 @@ gemini_node_supported() {
 prepare_gemini_dependencies() {
   local -a packages=()
   command -v python3 >/dev/null || packages+=(python3)
-  gemini_node_supported || packages+=(nodejs)
   command -v ip >/dev/null || packages+=(iproute2)
   command -v nft >/dev/null || packages+=(nftables)
   command -v setpriv >/dev/null || packages+=(util-linux)
@@ -1298,8 +1297,34 @@ prepare_gemini_apparmor() {
 
 GEMINI_DEFAULT_FETCH_FILES=(
   scripts/fetch-default-gemini.py
-  scripts/fetch-artifact-grant.mjs
 )
+
+# Releases before the Python port run Node helpers from their own Gemini scripts.
+# The fetched files of the target tag decide this, not its version number.
+gemini_target_needs_node_payload() {
+  ! grep -Fq 'install-payload' "$1/scripts/gemini_agy_patch.py"
+}
+
+gemini_target_needs_node_grant() {
+  grep -Fq 'fetch-artifact-grant.mjs' "$1/scripts/fetch-default-gemini.py"
+}
+
+GEMINI_NODE_PAYLOAD_FILES=(
+  legacy/scripts/install-gemini-payload.mjs
+  legacy/node/src/lib/gemini/payload.mjs
+)
+
+require_gemini_node() {
+  local may_install="$1"
+  gemini_node_supported && return 0
+  if [ "$may_install" = 1 ] && command -v apt-get >/dev/null; then
+    DEBIAN_FRONTEND=noninteractive apt-get update &&
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nodejs &&
+      gemini_node_supported && return 0
+  fi
+  err "目标版本的 Gemini 组件需要支持 parseArgs 的 Node.js（Ubuntu 24.04：apt-get install nodejs）"
+  return 1
+}
 
 # Resolve the artifact-grant helper path required by the target tag's
 # scripts/fetch-artifact-grant.mjs: current tags import legacy/node/src/lib/gemini/artifact-grant.mjs,
@@ -1367,8 +1392,9 @@ PY
   local -a files=(scripts/gemini-maintenance.py scripts/gemini_host_apparmor.py scripts/gemini_agy_patch.py deploy/gemini-maintenance.service.example
     config/capacity-defaults.json scripts/gemini-host.py scripts/gemini_host_account.py scripts/gemini_host_inference.py
     scripts/gemini_host_native.py scripts/gemini-host-egress.sh "${GEMINI_DEFAULT_FETCH_FILES[@]}"
-    legacy/scripts/install-gemini-payload.mjs legacy/node/src/lib/gemini/payload.mjs deploy/payload.json deploy/gemini-host.service.example)
-  for file in "${files[@]}"; do
+    deploy/payload.json deploy/gemini-host.service.example)
+  fetch_maintenance_file() {
+    local file="$1"
     if [ "$mode" = source ]; then
       python3 - "${INSTALL_DIR}/${file}" <<'PY' || return 1
 import stat, sys
@@ -1387,11 +1413,22 @@ PY
       return 1
     fi
     chmod 644 "${bundle}/${file}" || return 1
+  }
+  for file in "${files[@]}"; do
+    fetch_maintenance_file "$file" || return 1
   done
-  if ! fetch_gemini_artifact_grant_module "$tag" "$mode" "$bundle" 1; then
-    err "当前发行版不含完整 Gemini 维护组件: artifact-grant.mjs"
-    rm -rf -- "$bundle"
-    return 1
+  if gemini_target_needs_node_payload "$bundle"; then
+    for file in "${GEMINI_NODE_PAYLOAD_FILES[@]}"; do
+      fetch_maintenance_file "$file" || return 1
+    done
+  fi
+  if gemini_target_needs_node_grant "$bundle"; then
+    fetch_maintenance_file scripts/fetch-artifact-grant.mjs || return 1
+    if ! fetch_gemini_artifact_grant_module "$tag" "$mode" "$bundle" 1; then
+      err "当前发行版不含完整 Gemini 维护组件: artifact-grant.mjs"
+      rm -rf -- "$bundle"
+      return 1
+    fi
   fi
   python3 - "$bundle" "$INSTALL_DIR" <<'PY' || return 1
 import json, os, re, shutil, stat, subprocess, sys
@@ -1662,8 +1699,8 @@ prepare_gemini_host() (
   if [ "$use_default" = 1 ]; then
     prepare_gemini_dependencies || return 1
   fi
-  if ! command -v python3 >/dev/null || ! gemini_node_supported; then
-    err "Gemini 需要 python3 和支持 parseArgs 的 Node.js（Ubuntu 24.04：python3、nodejs）"
+  if ! command -v python3 >/dev/null; then
+    err "Gemini 需要 python3（Ubuntu 24.04：apt-get install python3）"
     return 1
   fi
   local use_apparmor=0
@@ -1674,13 +1711,23 @@ prepare_gemini_host() (
 
   local -a files=(deploy/gemini-host.service.example config/capacity-defaults.json scripts/gemini-host.py scripts/gemini_host_apparmor.py scripts/gemini_agy_patch.py
     scripts/fetch-default-gemini.py scripts/gemini_host_account.py scripts/gemini_host_inference.py scripts/gemini_host_native.py
-    scripts/gemini-host-egress.sh legacy/scripts/install-gemini-payload.mjs legacy/node/src/lib/gemini/payload.mjs)
+    scripts/gemini-host-egress.sh)
   for file in "${files[@]}"; do
     if ! fetch_gemini_host_file "$tag" "$mode" "$file" "${staging}/${file}"; then
       err "无法获取 ${tag} 的 Gemini 宿主服务文件: $file"
       return 1
     fi
   done
+  if gemini_target_needs_node_payload "$staging"; then
+    require_gemini_node "$use_default" || return 1
+    for file in "${GEMINI_NODE_PAYLOAD_FILES[@]}"; do
+      if ! fetch_gemini_host_file "$tag" "$mode" "$file" "${staging}/${file}"; then
+        err "无法获取 ${tag} 的 Gemini 宿主服务文件: $file"
+        return 1
+      fi
+      files+=("$file")
+    done
+  fi
 
   if [ ! -e "$host_dir" ] && [ ! -L "$host_dir" ]; then
     install -d -m 755 "$host_dir" || return 1
@@ -1698,9 +1745,13 @@ prepare_gemini_host() (
         return 1
       fi
     done
-    if ! fetch_gemini_artifact_grant_module "$tag" "$mode" "$staging" 0; then
-      err "${tag} 缺少 Gemini 默认载荷下载脚本或服务模板配置"
-      return 1
+    if gemini_target_needs_node_grant "$staging"; then
+      require_gemini_node "$use_default" || return 1
+      if ! fetch_gemini_host_file "$tag" "$mode" scripts/fetch-artifact-grant.mjs "${staging}/scripts/fetch-artifact-grant.mjs" ||
+        ! fetch_gemini_artifact_grant_module "$tag" "$mode" "$staging" 0; then
+        err "${tag} 缺少 Gemini 默认载荷下载脚本或服务模板配置"
+        return 1
+      fi
     fi
     if ! grep -Fq '@DEFAULT_PAYLOAD_ARGS@' "${staging}/${files[0]}"; then
       err "${tag} 缺少 Gemini 默认载荷下载脚本或服务模板配置"
@@ -1900,9 +1951,11 @@ PY
     local staged_payload
     staged_payload="$(mktemp -d "${INSTALL_DIR}/share/gemini/.prepare-payload.XXXXXX")" || return 1
     rmdir "$staged_payload" || return 1
-    local installer_script="${staging}/legacy/scripts/install-gemini-payload.mjs"
-    [ -f "$installer_script" ] || installer_script="${staging}/scripts/install-gemini-payload.mjs"
-    if ! node "$installer_script" \
+    local -a installer=(python3 -I "${staging}/scripts/gemini_agy_patch.py" install-payload)
+    if gemini_target_needs_node_payload "$staging"; then
+      installer=(node "${staging}/legacy/scripts/install-gemini-payload.mjs")
+    fi
+    if ! "${installer[@]}" \
       --source "$swap_source" --public-key "$swap_pubkey" --dest "$staged_payload"; then
       rm -rf -- "$staged_payload"
       err "新版本 CRAGGemini 签名载荷校验失败，已保留现有版本"
@@ -2008,15 +2061,18 @@ PY
       err "无法通过 Gemini 控制 socket 请求签名载荷初始化；请检查 journalctl -u vm2api-gemini.service"
       return 1
     }
-    status="$(printf '%s' "$result" | node -e '
-      const data = JSON.parse(require("node:fs").readFileSync(0, "utf8"))
-      if (typeof data.version === "string" && /^[0-9A-Za-z.-]+$/.test(data.version)) {
-        console.log(data.version, data.activation_required === true ? "awaiting_redemption" : "installed")
-      } else {
-        if (/^gemini_[a-z_]+$/.test(data.code ?? "")) console.error(data.code)
-        process.exitCode = 1
-      }
-    ')" || { err "Gemini 签名载荷未就绪，请检查安装源、公钥和 journalctl -u vm2api-gemini.service"; return 1; }
+    status="$(printf '%s' "$result" | python3 -I -c '
+import json, re, sys
+data = json.load(sys.stdin)
+version = data.get("version")
+if isinstance(version, str) and re.fullmatch(r"[0-9A-Za-z.-]+", version):
+    print(version, "awaiting_redemption" if data.get("activation_required") is True else "installed")
+else:
+    code = data.get("code")
+    if isinstance(code, str) and re.fullmatch(r"gemini_[a-z_]+", code):
+        print(code, file=sys.stderr)
+    sys.exit(1)
+')" || { err "Gemini 签名载荷未就绪，请检查安装源、公钥和 journalctl -u vm2api-gemini.service"; return 1; }
     read -r version activation <<< "$status"
     if [ -n "$manual_source" ]; then
       env_set VM2API_GEMINI_PAYLOAD_SOURCE "$manual_source" || return 1

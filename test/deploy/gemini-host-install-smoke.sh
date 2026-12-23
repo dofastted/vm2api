@@ -14,11 +14,9 @@ stop() {
     pid=''
 }
 trap 'stop; rm -rf -- "$fixture"' EXIT
-mkdir -m 755 -p "$fixture"/{config,scripts,legacy/scripts,legacy/node/src/lib/gemini,source,payload}
+mkdir -m 755 -p "$fixture"/{config,scripts,source,payload}
 install -m 644 "$root/config/capacity-defaults.json" "$fixture/config/"
 install -m 644 "$root"/scripts/{gemini-host.py,gemini-host-egress.sh,gemini_agy_patch.py,gemini_host_account.py,gemini_host_apparmor.py,gemini_host_inference.py,gemini_host_native.py} "$fixture/scripts/"
-install -m 644 "$root/legacy/scripts/install-gemini-payload.mjs" "$fixture/legacy/scripts/"
-install -m 644 "$root/legacy/node/src/lib/gemini/payload.mjs" "$fixture/legacy/node/src/lib/gemini/"
 install -m 644 "$public_key" "$fixture/public-key"
 for member in manifest.json manifest.sig agy craggemini libagy_bridge.so; do
     install -m 644 "$source/$member" "$fixture/source/$member"
@@ -62,18 +60,6 @@ start
 request list | python3 -c 'import json,sys; data=json.load(sys.stdin); assert (data["payload_state"], data["payload_issue"]) == ("not_configured", "gemini_public_key_missing")'
 mv "$fixture/held-key" "$fixture/public-key"
 request list | python3 -c 'import json,sys; data=json.load(sys.stdin); assert (data["payload_state"], data["payload_issue"], data["environments"]) == ("install_on_create", None, []) and data["oauth_runtime_issue"] in ("gemini_egress_unavailable", "gemini_oauth_tools_missing")'
-KIN_GEMINI_HOST_SOCKET="$socket" node --input-type=module - "$root/legacy/node/src/lib/gemini/routes.mjs" <<'JS'
-import assert from 'node:assert/strict'
-import { pathToFileURL } from 'node:url'
-
-const { createGeminiPanelHandler } = await import(pathToFileURL(process.argv[2]))
-const handler = createGeminiPanelHandler({ json: (_response, status, body) => ({ status, body }) })
-const result = await handler({ method: 'GET' }, { setHeader() {} }, '/api/panel/gemini')
-assert.equal(result.body.data.available, true)
-assert.equal(result.body.data.payload_state, 'install_on_create')
-assert.equal(result.body.data.payload_issue, null)
-assert.deepEqual(result.body.data.environments, [])
-JS
 [[ ! -e $fixture/payload/current ]]
 create='{"name":"Fixture","proxy_id":"fixture","proxy_url":"socks5h://192.0.2.1:1080"}'
 mv "$fixture/source" "$fixture/held-source"

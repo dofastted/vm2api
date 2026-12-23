@@ -133,18 +133,19 @@ def make_bundle(root, source, broker):
         target = bundle / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(REPO / relative, target)
-    verifier = bundle / "legacy/node/src/lib/gemini/payload.mjs"
+    verifier = bundle / broker.VERIFIER
     # Change only the fixture hash/version policy. Signatures, signed manifest
     # parsing, member verification, and staging are unmodified production code.
     code = verifier.read_text(encoding="utf-8")
-    code = re.sub(
-        r"AGY_SHA256 = '[0-9a-f]{64}'",
-        f"AGY_SHA256 = '{sha((source / 'agy').read_bytes())}'",
-        code,
-    )
-    code = code.replace(
-        "'0.3.0-rc.1', '0.3.0-rc.2'", "'0.3.0-rc.1', '0.3.0-rc.2', '0.4.0'"
-    )
+    for old, new in (
+        (
+            '(AGY_UNPATCHED_SHA256, AGY_PATCHED_SHA256))',
+            f'(AGY_UNPATCHED_SHA256, AGY_PATCHED_SHA256, "{sha((source / "agy").read_bytes())}"))',
+        ),
+        ('"0.3.0-rc.3", "0.3.0")', '"0.3.0-rc.3", "0.3.0", "0.4.0")'),
+    ):
+        assert code.count(old) == 1, old
+        code = code.replace(old, new)
     verifier.write_text(code, encoding="utf-8")
     fetcher = bundle / "scripts/fetch-default-gemini.py"
     fetcher.write_text(
@@ -675,7 +676,7 @@ def smoke(root, broker, *, direct=False):
         re.sub(rb"(?m)^ExecStart=.*$", line.encode(), fixture.unit.read_bytes())
     )
     manual_unit = fixture.unit.read_bytes()
-    verifier = fixture.runtime / "legacy/node/src/lib/gemini/payload.mjs"
+    verifier = fixture.runtime / fixture.broker.VERIFIER
     active_verifier = verifier.read_bytes()
     with fixture.serve(newer_daemon):
         fixture.job("diagnose")
