@@ -13,6 +13,7 @@ use parking_lot::Mutex;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const PANEL_TEST_RUN_TTL_MS: i64 = 10 * 60 * 1000;
 pub const PANEL_TEST_RUN_TIMEOUT_MS: u64 = 180 * 1000;
@@ -466,6 +467,7 @@ pub struct ModelTest {
 /// `panelTestRuns` + the run executor.
 pub struct TestRuns {
     runs: Mutex<HashMap<String, RunHandle>>,
+    leader: AtomicBool,
     clock: Clock,
 }
 
@@ -473,12 +475,36 @@ impl TestRuns {
     pub fn new(clock: Clock) -> Self {
         Self {
             runs: Mutex::new(HashMap::new()),
+            leader: AtomicBool::new(true),
             clock,
         }
     }
 
     fn now(&self) -> i64 {
         (self.clock)()
+    }
+
+    pub(crate) fn is_leader(&self) -> bool {
+        self.leader.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_leader(&self, leader: bool) -> Vec<(String, String)> {
+        // Serialize with start. Each run lock also covers publishing the verdict,
+        // so the old leader cannot write a result after the handover barrier.
+        let mut runs = self.runs.lock();
+        self.leader.store(leader, Ordering::Release);
+        let mut pending = Vec::new();
+        if !leader {
+            for (id, (run, task, _)) in runs.drain() {
+                let mut run = run.lock();
+                if !run.published && !run.cancelled {
+                    run.cancelled = true;
+                    task.abort();
+                    pending.push((id, run.model.clone()));
+                }
+            }
+        }
+        pending
     }
 
     /// `pruneExpiredPanelTestRuns()`.
@@ -506,6 +532,12 @@ impl TestRuns {
     ) -> Result<String, crate::error::PanelError> {
         self.prune();
         let mut runs = self.runs.lock();
+        if !self.is_leader() {
+            return Err(crate::error::PanelError::host(
+                "gemini_host_unavailable",
+                503,
+            ));
+        }
         if let Some((prev, _, _)) = runs.get(env_id) {
             let prev = prev.lock();
             if !prev.published {
@@ -515,7 +547,6 @@ impl TestRuns {
                 return Err(crate::error::PanelError::host("gemini_operation_busy", 409));
             }
         }
-        test.scheduler.test_started(env_id);
         let (done, completion) = tokio::sync::watch::channel(false);
         let run = Arc::new(Mutex::new(Run::new(
             run_id.clone(),
@@ -558,17 +589,23 @@ impl TestRuns {
                     body.clone(),
                 )
                 .await;
-                let unauthorized = {
+                let (unauthorized, worker_only) = {
                     let state = r.lock();
-                    state
-                        .evidence
-                        .as_ref()
-                        .or(state.sse_error.as_ref())
-                        .is_some_and(|e| {
-                            e["http_status"] == 401
-                                && e["upstream_reason"] != "invalid_grant"
-                                && e["error_code"] != "invalid_grant"
-                        })
+                    let evidence = state.evidence.as_ref().or(state.sse_error.as_ref());
+                    let unauthorized = evidence.is_some_and(|e| {
+                        e["http_status"] == 401
+                            && ![&e["upstream_reason"], &e["error_code"]]
+                                .iter()
+                                .filter_map(|code| code.as_str())
+                                .any(|code| {
+                                    code.eq_ignore_ascii_case("invalid_grant")
+                                        || code == "oauth_revoked"
+                                })
+                    });
+                    (
+                        unauthorized,
+                        evidence.is_some_and(|e| e["upstream_status_source"] == "worker_http"),
+                    )
                 };
                 if !unauthorized {
                     return;
@@ -591,17 +628,18 @@ impl TestRuns {
                         execute(r.clone(), post, url, headers, body).await;
                     }
                     Ok(res)
-                        if res["error_code"] == "invalid_grant" || res["http_status"] == 401 =>
+                        if matches!(
+                            res["error_code"].as_str(),
+                            Some("invalid_grant" | "oauth_revoked")
+                        ) =>
                     {
                         r.lock().evidence = Some(
-                            serde_json::json!({"http_status":401,"error_code":"oauth_refresh_failed", "upstream_reason":res["error_code"]}),
+                            serde_json::json!({"http_status":401,"error_code":res["error_code"]}),
                         );
                     }
-                    Ok(res) if res["ok"] == true && res["skipped"] != true => {
-                        r.lock().evidence = Some(
-                            serde_json::json!({"http_status":401,"error_code":"oauth_refresh_failed"}),
-                        );
-                    }
+                    // Listing models can succeed without exchanging a token. Keep the
+                    // original 401 eligible for another model test in that case.
+                    Ok(res) if !worker_only && res["ok"] == true => {}
                     _ => {
                         r.lock().evidence = Some(
                             serde_json::json!({"error_code":"transport_error","message":"oauth_refresh_failed"}),
@@ -629,7 +667,7 @@ impl TestRuns {
                 }
             }
             let mut result = r.lock();
-            if !result.cancelled {
+            if !result.cancelled && me.is_leader() {
                 let mut facts = result.evidence.clone().or_else(|| result.sse_error.clone()).unwrap_or_else(|| {
                     if result.state == "completed" {
                         serde_json::json!({"http_status":200})

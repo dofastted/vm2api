@@ -13,6 +13,40 @@ const RPM_KEY_PREFIX: &str = "rpm:";
 const WIN_SEC: u64 = 60;
 const MAX_LOCAL_RPM_ENTRIES: usize = 16_384;
 
+// Keep the first release independent of the retry budget, even during recovery.
+static SLOT_RELEASE_RETRIES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(512);
+
+pub(super) async fn release_redis_slot<F: Future<Output = redis::RedisResult<i32>>>(
+    cache: &GatewayCache,
+    release: impl Fn() -> F,
+) {
+    if cache.state_redis_op(release()).await == Some(1) {
+        return;
+    }
+    let Ok(_permit) = SLOT_RELEASE_RETRIES.try_acquire() else {
+        tracing::warn!("Redis slot release retry limit reached; falling back to slot TTL");
+        return;
+    };
+    // Only replay token-scoped removals. Counting every retry as a new failure
+    // would keep extending the shared Redis circuit breaker's cooldown.
+    let retry = async {
+        for delay_ms in [100, 300, 1_000, 2_000, 4_000, 6_000] {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            if let Ok(Ok(1)) = tokio::time::timeout(cache.command_timeout(), release()).await {
+                cache.record_state_l2_success();
+                return true;
+            }
+        }
+        false
+    };
+    if !matches!(
+        tokio::time::timeout(Duration::from_secs(15), retry).await,
+        Ok(true)
+    ) {
+        tracing::warn!("Redis slot release unconfirmed; falling back to slot TTL");
+    }
+}
+
 struct ScopeSlotGuard(Option<Box<dyn FnOnce() + Send>>);
 
 impl ScopeSlotGuard {
@@ -59,24 +93,23 @@ impl Drop for PendingRedisSlotGuard {
             return;
         };
         let cache = Arc::clone(&self.cache);
-        let mut conn = self.conn.clone();
+        let conn = self.conn.clone();
         let slot_key = std::mem::take(&mut self.slot_key);
         let active_key = std::mem::take(&mut self.active_key);
         let token = std::mem::take(&mut self.token);
         let scope = std::mem::take(&mut self.scope);
         rt.spawn(async move {
             let script = release_slot_script();
-            let _: Option<i32> = cache
-                .state_redis_op(async {
-                    script
-                        .key(&slot_key)
-                        .key(&active_key)
-                        .arg(&token)
-                        .arg(&scope)
-                        .invoke_async(&mut conn)
-                        .await
-                })
-                .await;
+            release_redis_slot(&cache, || async {
+                script
+                    .key(&slot_key)
+                    .key(&active_key)
+                    .arg(&token)
+                    .arg(&scope)
+                    .invoke_async(&mut conn.clone())
+                    .await
+            })
+            .await;
         });
     }
 }
@@ -164,34 +197,7 @@ impl GatewayAuthStore {
                 .await;
             match res {
                 Some(1) => {
-                    pending_guard.disarm();
-                    let release_cache = Arc::clone(&self.cache);
-                    let release_conn = conn.clone();
-                    let release_token = token.to_string();
-                    let release_scope = scope.to_string();
-                    let release_slot_key = slot_key.clone();
-                    let release_active_key = active_key.clone();
-                    let handle = tokio::runtime::Handle::try_current().ok();
-                    let on_drop: Box<dyn FnOnce() + Send> = Box::new(move || {
-                        if let Some(rt) = handle {
-                            rt.spawn(async move {
-                                let mut c = release_conn;
-                                let script = release_slot_script();
-                                let _: Option<i32> = release_cache
-                                    .state_redis_op(async {
-                                        script
-                                            .key(&release_slot_key)
-                                            .key(&release_active_key)
-                                            .arg(&release_token)
-                                            .arg(&release_scope)
-                                            .invoke_async(&mut c)
-                                            .await
-                                    })
-                                    .await;
-                            });
-                        }
-                    });
-                    return Ok(on_drop);
+                    return Ok(Box::new(move || drop(pending_guard)));
                 }
                 Some(_) => {
                     pending_guard.disarm();

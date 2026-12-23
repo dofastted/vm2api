@@ -34,6 +34,10 @@ fn is_leftover_billing_row(r: &Value) -> bool {
     !vm.is_empty() && (id == vm || vm_like) && billing_row_score(r) == 0.0
 }
 
+fn account_vm_key(account: &str, vm: &str) -> String {
+    format!("account-vm:{}", json!([account, vm]))
+}
+
 /// `indexBillingAccounts(billing)`.
 pub fn index_billing_accounts(billing: &Value) -> HashMap<String, Value> {
     let mut map: HashMap<String, Value> = HashMap::new();
@@ -58,6 +62,12 @@ pub fn index_billing_accounts(billing: &Value) -> HashMap<String, Value> {
         for row in rows {
             if truthy(row.get("account_id")) {
                 set(format!("id:{}", string(row.get("account_id"))), row);
+                if truthy(row.get("vm_id")) {
+                    set(
+                        account_vm_key(&string(row.get("account_id")), &string(row.get("vm_id"))),
+                        row,
+                    );
+                }
             }
             if truthy(row.get("vm_id")) {
                 set(format!("vm:{}", string(row.get("vm_id"))), row);
@@ -77,21 +87,57 @@ fn codex_org_uuid(v: &Value) -> Option<&Value> {
 pub fn lookup_billing<'a>(index: &'a HashMap<String, Value>, v: &Value) -> Option<&'a Value> {
     let k = |p: &str, f: &str| truthy(v.get(f)).then(|| format!("{p}{}", string(v.get(f))));
     let codex_org = codex_org_uuid(v).map(|u| format!("id:{}", string(Some(u))));
-    let keys = [
-        k("id:", "account_id"),
-        k("id:", "account_uuid"),
-        codex_org,
-        k("vm:", "vm_id"),
-        k("vm:", "id"),
-        k("id:", "id"),
-        k("vm:", "account_id"),
-        k("vm:", "account_uuid"),
-    ];
+    let accounts: Vec<String> = [
+        v.get("account_id"),
+        v.get("account_uuid"),
+        codex_org_uuid(v),
+    ]
+    .into_iter()
+    .filter(|a| truthy(*a))
+    .map(string)
+    .collect();
+    let vm = or(&[v.get("vm_id"), v.get("id")])
+        .filter(|id| truthy(Some(id)))
+        .map(|id| string(Some(id)));
+    // A Business organization can contain multiple independently used slots. Keep
+    // their (account, VM) rows separate before trying legacy single-key fallbacks.
+    let mut keys: Vec<String> = vm
+        .as_ref()
+        .into_iter()
+        .flat_map(|vm| accounts.iter().map(move |a| account_vm_key(a, vm)))
+        .collect();
+    keys.extend(
+        [
+            k("id:", "account_id"),
+            k("id:", "account_uuid"),
+            codex_org,
+            k("vm:", "vm_id"),
+            k("vm:", "id"),
+            k("id:", "id"),
+            k("vm:", "account_id"),
+            k("vm:", "account_uuid"),
+        ]
+        .into_iter()
+        .flatten(),
+    );
     let mut leftover = None;
-    for key in keys.into_iter().flatten() {
+    for key in keys {
         let Some(row) = index.get(&key) else {
             continue;
         };
+        if let Some(vm) = &vm {
+            // Do not borrow a sibling slot's row, even when our slot has no usage.
+            if truthy(row.get("vm_id")) && string(row.get("vm_id")) != *vm {
+                continue;
+            }
+            // A reused VM can also retain rows for its previous credential.
+            if !accounts.is_empty() && truthy(row.get("account_id")) {
+                let account = string(row.get("account_id"));
+                if account != *vm && !accounts.contains(&account) {
+                    continue;
+                }
+            }
+        }
         if is_leftover_billing_row(row) {
             leftover = leftover.or(Some(row));
             continue;
@@ -470,6 +516,104 @@ mod tests {
         view::ListInputs,
     };
     use crate::p10::dashboard::stamp_vm_billing_pub;
+
+    #[test]
+    fn shared_codex_organization_keeps_slot_list_detail_and_dashboard_costs_separate() {
+        let billing = json!({"accounts": [
+            {"account_id": "shared-business", "vm_id": "vm-28", "today_cost": 397.4, "today_requests": 2933, "requests": 2933},
+            {"account_id": "shared-business", "vm_id": "vm-29", "today_cost": 832.15, "today_requests": 8669, "requests": 8669},
+            {"account_id": "shared-business", "vm_id": "vm-30", "today_cost": 422.19, "today_requests": 2534, "requests": 2534},
+            {"account_id": "shared-business", "vm_id": "vm-31", "today_cost": 322.06, "today_requests": 2260, "requests": 2260}
+        ]});
+        let raw: Vec<Value> = ["vm-28", "vm-29", "vm-30", "vm-31"].into_iter().map(|id| json!({
+            "id": id, "platform": "openai", "codex": {"has_access": true, "chatgpt_account_id": "shared-business"}
+        })).collect();
+        let inputs = ListInputs {
+            account_snapshot: Some(json!({"accounts": [
+                {"account_id": "vm-28", "vm_id": "vm-28", "last_probe": {"ok": true}}
+            ]})),
+            billing: Some(billing.clone()),
+            ..Default::default()
+        };
+        let mut list: Vec<Value> = raw
+            .iter()
+            .map(|vm| super::super::summary::summarize_vm(vm, 0.0))
+            .collect();
+        let mut dashboard = list.clone();
+        stamp_vm_billing(&mut list, Some(&billing), 0.0);
+        stamp_vm_billing_pub(&mut dashboard, Some(&billing), &[], 0);
+        for (i, expected) in [397.4, 832.15, 422.19, 322.06].into_iter().enumerate() {
+            assert_eq!(
+                list[i]["today_cost"],
+                json!(expected),
+                "slot list {}",
+                raw[i]["id"]
+            );
+            assert_eq!(
+                dashboard[i]["today_cost"],
+                json!(expected),
+                "dashboard {}",
+                raw[i]["id"]
+            );
+            let detail = build_vm_detail(
+                raw[i]["id"].as_str().unwrap(),
+                Some(&raw[i]),
+                &raw,
+                &inputs,
+                &DetailFacts::default(),
+                "admin",
+                None,
+                false,
+                0.0,
+            )
+            .unwrap();
+            assert_eq!(
+                detail["data"]["billing"]["today_cost"],
+                json!(expected),
+                "detail {}",
+                raw[i]["id"]
+            );
+        }
+        let total: f64 = list.iter().map(|v| v["today_cost"].as_f64().unwrap()).sum();
+        assert!((total - 1973.8).abs() < 0.000001);
+    }
+
+    #[test]
+    fn unused_codex_slot_does_not_inherit_a_sibling_or_previous_account_cost() {
+        let billing = json!({"accounts": [
+            {"account_id": "shared-business", "vm_id": "vm-29", "today_cost": 832.15, "today_requests": 8669},
+            {"account_id": "previous-account", "vm_id": "vm-28", "today_cost": 100, "today_requests": 9000}
+        ]});
+        let mut list =
+            [json!({"id": "vm-28", "platform": "openai", "org_uuid": "shared-business"})];
+        let mut dashboard = list.clone();
+        stamp_vm_billing(&mut list, Some(&billing), 0.0);
+        stamp_vm_billing_pub(&mut dashboard, Some(&billing), &[], 0);
+        assert_eq!(list[0]["today_cost"], 0);
+        assert_eq!(dashboard[0]["today_cost"], 0);
+    }
+
+    #[test]
+    fn exact_account_and_slot_beats_a_busier_previous_account_on_the_same_slot() {
+        let billing = json!({"accounts": [
+            {"account_id": "shared-business", "vm_id": "vm-28", "today_cost": 3, "today_requests": 1},
+            {"account_id": "previous-account", "vm_id": "vm-28", "today_cost": 100, "today_requests": 9000},
+            {"account_id": "shared-business", "vm_id": "vm-29", "today_cost": 832.15, "today_requests": 8669}
+        ]});
+        let vm = json!({"id": "vm-28", "platform": "openai", "org_uuid": "shared-business"});
+        assert_eq!(
+            lookup_billing(&index_billing_accounts(&billing), &vm).unwrap()["today_cost"],
+            3
+        );
+        assert_eq!(
+            crate::p10::dashboard::lookup_billing(
+                &crate::p10::dashboard::index_billing(Some(&billing)),
+                &vm
+            )
+            .unwrap()["today_cost"],
+            3
+        );
+    }
 
     #[test]
     fn legacy_probe_and_live_header_keep_independent_clocks_and_billing_resets() {

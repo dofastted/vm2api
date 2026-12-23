@@ -1199,6 +1199,50 @@ mod tests {
 
     struct NoMaint;
 
+    #[test]
+    fn missing_test_model_rotates_through_visible_candidates_then_wraps() {
+        struct Groups;
+        #[async_trait]
+        impl SchedulerView for Groups {
+            fn quota_group(&self, model: &str) -> Option<String> {
+                Some(
+                    if model.starts_with("gemini-") {
+                        "gemini"
+                    } else {
+                        "3p"
+                    }
+                    .to_owned(),
+                )
+            }
+        }
+        let mut deps = GeminiPanelDeps::new(Arc::new(Host), Arc::new(NoMaint));
+        deps.scheduler = Arc::new(Groups);
+        let panel = GeminiPanel::new(deps);
+        let env =
+            json!({"models":["gemini-hydrogen", "gemini-4-neon", "gemini-helium", "gemini-image"]});
+        let next = |last: &str| panel.next_probe_model(&env, Some(last), &[], 10);
+        assert_eq!(next("gemini-4-neon").as_deref(), Some("gemini-helium"));
+        assert_eq!(next("gemini-helium").as_deref(), Some("gemini-hydrogen"));
+        assert_eq!(next("gemini-hydrogen").as_deref(), Some("gemini-4-neon"));
+        let groups = [json!({"scope":{"id":"gemini"},"recovery":{"next_probe_at_ms":304385802}})];
+        let mut inventory = json!({"models":["gemini-helium", "gemini-4-hydrogen", "gemini-3.1-flash-image", "gemini-nano-banana-3"]});
+        assert!(
+            panel
+                .next_probe_model(&inventory, None, &groups, 220002)
+                .is_none()
+        );
+        inventory["models"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("claude-sonnet"));
+        assert_eq!(
+            panel
+                .next_probe_model(&inventory, None, &groups, 220002)
+                .as_deref(),
+            Some("claude-sonnet")
+        );
+    }
+
     #[async_trait]
     impl crate::panel::MaintenanceApi for NoMaint {
         async fn call(

@@ -307,7 +307,38 @@ pub fn apply(mut state: HealthState, observation: Observation, now_ms: u64) -> T
         }
         accept(&mut state, signal, source, observed_at_ms, &mut events);
     }
+    if source == Source::ModelTest {
+        reconcile_gemini_limit(&mut state);
+    }
     Transition { state, events }
+}
+
+// A later scoped 429 replaces the account failure's retry deadline. It cannot
+// restore the validation that preceded that failure. Also reconcile old PG rows.
+fn reconcile_gemini_limit(state: &mut HealthState) {
+    let account = (Axis::Capacity, Scope::Account);
+    let Some(failure) = state.entries.get(&account) else {
+        return;
+    };
+    if !matches!(failure.current.code, Overloaded | RateLimited) {
+        return;
+    }
+    let failed_at = failure.current.observed_at_ms;
+    if !state.entries.iter().any(|((axis, scope), e)| {
+        *axis == Axis::Capacity
+            && *scope != Scope::Account
+            && e.current.code == RateLimited
+            && e.current.observed_at_ms > failed_at
+    }) {
+        return;
+    }
+    state.entries.remove(&account);
+    let credential = (Axis::Credential, Scope::Account);
+    if state.entries.get(&credential).is_some_and(|e| {
+        e.current.code == CredentialValidated && e.current.observed_at_ms <= failed_at
+    }) {
+        state.entries.remove(&credential);
+    }
 }
 
 /// Reset state for a newly imported/replaced credential, clearing prior credential faults and capacity windows.
@@ -808,7 +839,10 @@ pub fn hydrate_from_persisted(
             if slot.source != Source::ModelTest
                 && !(slot.source == Source::Refresh
                     && slot.code == Reauth
-                    && slot.message.as_deref() == Some("invalid_grant"))
+                    && matches!(
+                        slot.message.as_deref(),
+                        Some("invalid_grant" | "host_reauth_required")
+                    ))
             {
                 continue;
             }
@@ -875,6 +909,9 @@ pub fn hydrate_from_persisted(
                 },
             );
         }
+    }
+    if channel == Channel::GeminiHost {
+        reconcile_gemini_limit(&mut state);
     }
     state
 }
@@ -1032,28 +1069,37 @@ pub fn verdict(state: &HealthState, now_ms: u64) -> Verdict {
             .iter()
             .find(|f| f.scope == Scope::Account && f.axis == Axis::Capacity);
         let path = findings.iter().find(|f| f.axis == Axis::Path);
+        let initial_limit = findings
+            .iter()
+            .filter(|f| initializing && f.axis == Axis::Capacity && f.scope != Scope::Account)
+            .max_by_key(|f| f.since);
         let (status, reason) = if quarantined {
             ("reauth_required", Some("reauth_required".to_owned()))
-        } else if let Some(fault) = account {
+        } else if let Some(fault) = account.or(initial_limit) {
             ("restricted", fault.message.clone())
         } else if initializing {
             ("initializing", Some("model_test_pending".to_owned()))
         } else {
             ("available", None)
         };
-        let next_probe_at_ms = findings
-            .iter()
-            .filter_map(|f| match f.recovery {
-                Recovery::Probe { next_probe_at_ms } => Some(next_probe_at_ms),
-                _ => None,
-            })
-            .min();
+        let probe_at = |f: &Finding| match f.recovery {
+            Recovery::Probe { next_probe_at_ms } => Some(next_probe_at_ms),
+            _ => None,
+        };
+        // A group cannot be retested until both the account and the path permit it.
+        let next_probe_at_ms = account
+            .into_iter()
+            .chain(path)
+            .filter_map(probe_at)
+            .max()
+            .or_else(|| findings.iter().filter_map(probe_at).min());
         GeminiHealth {
             last_test: state.last_test.clone(),
             status,
+            initial_group_limit: account.is_none() && path.is_none() && initial_limit.is_some(),
             reason,
             next_probe_at_ms,
-            action_url: account.and_then(|f| f.action_url.clone()),
+            action_url: account.or(initial_limit).and_then(|f| f.action_url.clone()),
             runtime_fault: path.map(|f| {
                 f.message
                     .clone()

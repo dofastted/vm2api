@@ -2,8 +2,8 @@
 //! placement & 190 KB Turn-1 budget, RE2-safe custom replacement rules, and slash escaping.
 
 use super::agy_strip::{
-    draft_pool_preset_override, draft_supports_acp_admission_v1, mentions_system_prompt_tag,
-    retain_items_with_remap, system_prompt_block_re,
+    draft_supports_acp_admission_v1, draft_supports_acp_custom_agent_v1,
+    mentions_system_prompt_tag, retain_items_with_remap, system_prompt_block_re,
 };
 use super::config::{
     DEFAULT_MAX_ACP_PROMPT_TEXT_BYTES, DEFAULT_SYSTEM_PROMPT_TAG, DataUrlMode, GeminiWafConfig,
@@ -124,17 +124,17 @@ pub(super) fn compute_deconflict_system_host_tags(
     if ctx.channel == TargetChannel::GoogleAiPlan {
         return false;
     }
-    let effective_preset = ctx
-        .persona_preset
-        .as_deref()
-        .or(cfg.persona_preset.as_deref())
-        .or_else(|| draft_pool_preset_override(draft));
-    let supports_acp_admission_v1 = cfg.acp_admission_v1 || draft_supports_acp_admission_v1(draft);
-    supports_acp_admission_v1
-        || !matches!(
-            effective_preset,
-            Some("zero" | "0" | "replace" | "zero-inject" | "zero_inject" | "0-inject" | "0inject")
-        )
+    if super::resolve_effective_is_zero_preset(draft, ctx, cfg) {
+        let supports_acp_admission_v1 =
+            cfg.acp_admission_v1 || draft_supports_acp_admission_v1(draft);
+        let supports_acp_custom_agent_v1 =
+            cfg.acp_custom_agent_v1 || draft_supports_acp_custom_agent_v1(draft);
+        // Official `agy --agent` (Route 1 `custom_agent`) performs zero XML host-tag rewriting
+        // (`<caller_*>`). Only retain host-tag deconfliction when a legacy ACP worker lacks
+        // `acp_custom_agent_v1` and falls back to `official_full` (`gemini_native.rs`).
+        return supports_acp_admission_v1 && !supports_acp_custom_agent_v1;
+    }
+    true
 }
 
 fn preview_scrubbed_global_prompt(

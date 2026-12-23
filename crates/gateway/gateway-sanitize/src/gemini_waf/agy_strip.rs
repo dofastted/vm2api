@@ -415,21 +415,6 @@ pub(super) fn draft_supports_acp_custom_agent_v1(draft: &AttemptDraft) -> bool {
     false
 }
 
-pub(super) fn draft_pool_preset_override(draft: &AttemptDraft) -> Option<&'static str> {
-    match draft
-        .passthrough()
-        .extra_fields
-        .get("pool_prompt_mode")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("zero_inject" | "zero-inject" | "zero" | "override") => Some("zero"),
-        Some("official" | "official_full") => Some("official_full"),
-        _ => None,
-    }
-}
-
 static RE_AGY_IDENTITY_TAG_BLOCK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)<identity>\s*([\s\S]*?)\s*</identity>").unwrap());
 
