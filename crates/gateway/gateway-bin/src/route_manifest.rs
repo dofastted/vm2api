@@ -499,9 +499,8 @@ impl RouteOwnership {
         }
     }
 
-    /// Embedded manifest with every group pinned to Node ([`OwnerConfig::all_node`]): the library
-    /// default of `GatewayHttpState::new`, which forwards everything it does not answer to the Node
-    /// address it was given. The `kin-gateway` binary always installs [`Self::from_env`] instead.
+    /// Embedded manifest with every group on Rust: the library default of `GatewayHttpState::new`.
+    /// The `kin-gateway` binary always installs [`Self::from_env`] instead.
     pub fn embedded_default() -> Self {
         let manifest = RouteManifest::embedded();
         Self::new(manifest, OwnerConfig::default())
@@ -1142,7 +1141,7 @@ mod tests {
             "every route is rust-served, no Node child needed"
         );
 
-        assert!(RouteOwnership::embedded_default().needs_node());
+        assert!(!RouteOwnership::embedded_default().needs_node());
 
         let embedded = RouteManifest::embedded();
         let zero_node = RouteOwnership::new(
