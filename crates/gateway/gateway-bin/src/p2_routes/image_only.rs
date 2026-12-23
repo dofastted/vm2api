@@ -1,5 +1,5 @@
 //! Dedicated credentials terminate here for all four HTTP dialects.
-mod delivery;
+pub(super) mod delivery;
 mod settlement;
 
 use super::{
