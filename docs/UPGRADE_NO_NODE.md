@@ -50,3 +50,11 @@ chmod +x deploy/bluegreen/bg-deploy.sh
 ```
 
 本机改过这两个文件的，先备份并把改动合进新版。站点自己的挂载和环境放在 `bluegreen/override.yml`，不受影响。
+
+如果没换脚本就用 `--restart` 升级，而 `.env` 里还有第 1 节的设置，当前颜色会反复重启（`docker logs vm2api-blue` 或 `vm2api-green` 能看到原因），haproxy 后面没有可用实例。删掉那些设置，或把 `VM2API_IMAGE_TAG` 改回 `v2.0.253`，再执行 `bash deploy/bluegreen/bg-deploy.sh --restart` 即可恢复。
+
+另外两点：
+
+- 蓝绿部署执行 `deploy/install.sh upgrade` 时，它更新完文件和 `.env` 的镜像标签后，会在 CRAG 步骤报 `控制面容器 vm2api 未运行` 并以非零状态退出。这是已有行为，和本次改动无关；接着执行 `bg-deploy.sh` 切换即可。
+- `bg-deploy.sh` 发现新版本带有不能与旧版本并存的数据库迁移时，会拒绝蓝绿切换并提示改用 `--restart`，旧实例继续服务。从 v2.0.251 升级就属于这种情况。
+
