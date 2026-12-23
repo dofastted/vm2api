@@ -132,6 +132,17 @@ test('bg-deploy.sh wait_log finds a match followed by more than a pipe buffer of
   assert.equal(miss.stdout.trim(), 'missing', miss.stderr)
 })
 
+test('bg-deploy.sh waits for a handover event the gateway really emits', () => {
+  // A flush that outlasts the wait must still be seen as a started handover, so the old leader is restarted.
+  const script = fs.readFileSync(BG_DEPLOY, 'utf8')
+  assert.match(script, /log_has "\$\(cname "\$old"\)" "\$since" '"event":"handover-\(jobs-stopped\|released\)"'/)
+  const events = fs.readFileSync(
+    path.join(path.dirname(BG_DEPLOY), '../../crates/gateway/gateway-bin/src/events.rs'),
+    'utf8',
+  )
+  for (const name of ['handover-jobs-stopped', 'handover-released']) assert.ok(events.includes(`"${name}"`), name)
+})
+
 test('bg-deploy.sh keeps the running colour when the target refuses the old Node settings', (t) => {
   for (const args of [[], ['--restart']]) {
     const { state, project, env } = bgDeployStubs(t)

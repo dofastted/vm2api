@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "doc": "File-level business surface & runtime classification for the Node-to-Rust migration. Every file under legacy/node/src/ (excluding local-only gitignored secrets like legacy/node/src/lib/oauth/auth.js), every Rust crate under crates/<domain>/<crate>, every Go module, every script under scripts/ and legacy/scripts/, every web feature under web/src/features/, every route group in contracts/routes.json, and every written table in contracts/data-ownership.json is accounted for here. Exact file paths take precedence over directory prefixes; duplicate rules are forbidden. rust_crates lists only crates that exist under crates/; rust_planned_crates are target names that do not exist yet (the check fails if a planned crate appears on disk or a listed crate is missing). composition_roots are the only files allowed to import every surface (they wire the process together) and nothing may import them; node_shared_core is the leaf layer and must not import any surface. scripts/ci/check-surfaces.mjs enforces completeness and the per-surface freeze rule.",
+ "doc": "File-level business surface & runtime classification. Every Rust crate under crates/<domain>/<crate>, every Go module, every script under scripts/, every web feature under web/src/features/, every route group in contracts/routes.json, and every written table in contracts/data-ownership.json is accounted for here. Exact file paths take precedence over directory prefixes; duplicate rules are forbidden. rust_crates lists only crates that exist under crates/; rust_planned_crates are target names that do not exist yet (the check fails if a planned crate appears on disk or a listed crate is missing). scripts/ci/check-surfaces.mjs enforces completeness.",
  "states": [
   "node",
   "porting",
@@ -9,47 +9,12 @@
   "retired"
  ],
  "shared_runtime": {
-  "composition_roots": [
-   "legacy/node/src/server.mjs",
-   "legacy/node/src/lib/admin/panel-api.mjs",
-   "legacy/node/src/lib/admin/panel-routes.mjs"
-  ],
-  "node_shared_core": [
-   "legacy/node/src/lib/admin/panel-tenant.mjs",
-   "legacy/node/src/lib/admin/resource-owner.mjs",
-   "legacy/node/src/lib/cache/cache-client.mjs",
-   "legacy/node/src/lib/cache/entity-cache.mjs",
-   "legacy/node/src/lib/cache/index.mjs",
-   "legacy/node/src/lib/core/config.mjs",
-   "legacy/node/src/lib/core/errors.mjs",
-   "legacy/node/src/lib/core/handover.mjs",
-   "legacy/node/src/lib/core/map-pool.mjs",
-   "legacy/node/src/lib/core/security.mjs",
-   "legacy/node/src/lib/core/timezone.mjs",
-   "legacy/node/src/lib/db/database.mjs",
-   "legacy/node/src/lib/db/pg/config.mjs",
-   "legacy/node/src/lib/db/pg/pg-pool.mjs",
-   "legacy/node/src/lib/db/pg/pg-read-worker.mjs",
-   "legacy/node/src/lib/db/pg/pg-sync-db.mjs",
-   "legacy/node/src/lib/db/pg/pg-sync-worker.mjs",
-   "legacy/node/src/lib/db/pg/repo-helper.mjs",
-   "legacy/node/src/lib/db/pg/sql-compat.mjs",
-   "legacy/node/src/lib/db/secure.mjs",
-   "legacy/node/src/lib/db/sqlite-pool.mjs",
-   "legacy/node/src/lib/db/write-behind.mjs",
-   "legacy/node/src/lib/http/cors.mjs",
-   "legacy/node/src/lib/http/graceful-shutdown.mjs",
-   "legacy/node/src/lib/http/respond.mjs"
-  ],
   "shared_schema_and_config": [
    "config/",
-   "migrations/",
-   "legacy/node/src/lib/db/pg/migrations-runner.mjs"
+   "migrations/"
   ],
   "retained_go": [
-   "worker/",
-   "legacy/go/api-kernel/",
-   "legacy/go/redact/"
+   "worker/"
   ],
   "rust_infra_crates": [
    "proxy-core",
@@ -60,7 +25,6 @@
    "vm2-store"
   ],
   "retained_python_runtime": [
-   "scripts/claude-setup-token-pty.py",
    "scripts/codex-kernel-owner.py",
    "scripts/fetch-default-gemini.py",
    "scripts/gemini-host.py",
@@ -70,8 +34,8 @@
    "scripts/gemini_host_apparmor.py",
    "scripts/gemini_host_inference.py",
    "scripts/gemini_host_native.py",
-   "scripts/http_to_socks.py",
-   "scripts/official-cc-resident.py"
+   "scripts/official-cc-resident.py",
+   "scripts/codex-video-mcp.py"
   ],
   "retained_shell_and_ops": [
    "scripts/build-custom-debian13-kernel.sh",
@@ -84,13 +48,11 @@
   ],
   "repo_tooling_and_ci": [
    "scripts/bench-20k/",
-   "scripts/bench-gemini-turns.mjs",
    "scripts/check-gofmt.mjs",
    "scripts/check-slot.sh",
    "scripts/ci/",
-   "scripts/fetch-artifact-grant.mjs",
    "scripts/fetch-payload.mjs",
-      "scripts/lib/",
+   "scripts/lib/",
    "scripts/perf/pg-redis-inheritance/",
    "scripts/perf/replay-window/",
    "scripts/run-isolated-tests.mjs",
@@ -98,40 +60,8 @@
    "scripts/sync-agy-acp-spec.mjs",
    "scripts/sync-claude-code-spec.mjs",
    "scripts/test-budgets.mjs",
-   "scripts/verify-billing-deploy.py",
-   "scripts/verify-craggemini-sessions.mjs",
-   "scripts/verify-init-telemetry-sync.mjs",
-   "scripts/verify-oauth-egress.mjs",
    "scripts/verify-os-image-secrets.mjs",
    "scripts/wt-gc.mjs"
-  ],
-  "sqlite_migration_scripts": [
-   "legacy/scripts/migrate-sqlite-to-pg.mjs",
-   "legacy/scripts/seed-mock-sqlite.mjs",
-   "legacy/scripts/verify-pg-migration-e2e.mjs"
-  ],
-  "legacy_node_scripts": [
-   "legacy/scripts/align-remaining-slots.mjs",
-   "legacy/scripts/egress-maintenance.mjs",
-   "legacy/scripts/egress-switch-mode.mjs",
-   "legacy/scripts/fleet-roll.mjs",
-   "legacy/scripts/fleet-services.mjs",
-   "legacy/scripts/install-gemini-payload.mjs",
-   "legacy/scripts/intercept-load-replay.mjs",
-   "legacy/scripts/issue-gemini-release-code.mjs",
-   "legacy/scripts/jev-replay.mjs",
-   "legacy/scripts/migrate-legacy-cluster-slots.mjs",
-   "legacy/scripts/outbound-replay.mjs",
-   "legacy/scripts/outbound-shape.mjs",
-   "legacy/scripts/protocol-baseline/",
-   "legacy/scripts/redaction-replay.mjs",
-   "legacy/scripts/replay-schedule-state.mjs",
-   "legacy/scripts/seed-crag.mjs",
-   "legacy/scripts/seed-required-env.mjs",
-   "legacy/scripts/shot-vm-body.mjs",
-   "legacy/scripts/slot-inventory.mjs",
-   "legacy/scripts/update-crag.mjs",
-   "legacy/scripts/vm-maintain.mjs"
   ]
  },
  "surfaces": [
@@ -149,29 +79,6 @@
     "sticky_sessions",
     "thinking_signature_owners",
     "usage_logs"
-   ],
-   "node_paths": [
-    "legacy/node/src/lib/protocol/",
-    "legacy/node/src/lib/identity/",
-    "legacy/node/src/lib/redaction/",
-    "legacy/node/src/lib/pool/api-openai.mjs",
-    "legacy/node/src/lib/pool/api-protocol.mjs",
-    "legacy/node/src/lib/pool/thinking-owner.mjs",
-    "legacy/node/src/lib/transport/api-kernel-client.mjs",
-    "legacy/node/src/lib/transport/codex-kernel-client.mjs",
-    "legacy/node/src/lib/transport/crs-mock.mjs",
-    "legacy/node/src/lib/transport/go-worker-client.mjs",
-    "legacy/node/src/lib/transport/inference-codec-json.mjs",
-    "legacy/node/src/lib/transport/inference-codec-worker.mjs",
-    "legacy/node/src/lib/transport/inference-codec.mjs",
-    "legacy/node/src/lib/transport/kernel-router.mjs",
-    "legacy/node/src/lib/transport/rust-kernel-client.mjs",
-    "legacy/node/src/lib/cache/billing-cache.mjs",
-    "legacy/node/src/lib/cache/concurrency-cache.mjs",
-    "legacy/node/src/lib/db/pg/pg-log-writer.mjs",
-    "legacy/node/src/lib/db/repos/request-attempts-repo.mjs",
-    "legacy/node/src/lib/db/repos/sticky-repo.mjs",
-    "legacy/node/src/lib/db/repos/usage-logs-repo.mjs"
    ],
    "rust_crates": [
     "gateway-ir",
@@ -208,16 +115,6 @@
     "vm_daily_session_creations",
     "vm_daily_session_reservations"
    ],
-   "node_paths": [
-    "legacy/node/src/lib/scheduler/",
-    "legacy/node/src/lib/pool/",
-    "legacy/node/src/lib/transport/scheduler-client.mjs",
-    "legacy/node/src/lib/cache/scheduler-cache.mjs",
-    "legacy/node/src/lib/admin/pool-seat-stream.mjs",
-    "legacy/node/src/lib/admin/scheduler-pools-routes.mjs",
-    "legacy/node/src/lib/db/repos/daily-session-gate-repo.mjs",
-    "legacy/node/src/lib/db/repos/scheduler-pools-repo.mjs"
-   ],
    "rust_crates": [
     "scheduler-proto",
     "scheduler-core",
@@ -245,13 +142,6 @@
     "panel_sessions",
     "users"
    ],
-   "node_paths": [
-    "legacy/node/src/lib/admin/onboarding.mjs",
-    "legacy/node/src/lib/admin/panel-acl.mjs",
-    "legacy/node/src/lib/core/panel-2fa.mjs",
-    "legacy/node/src/lib/core/totp.mjs",
-    "legacy/node/src/lib/http/web-dist.mjs"
-   ],
    "rust_crates": [
     "vm2-panel"
    ],
@@ -275,14 +165,6 @@
     "plugin_slot_states",
     "plugins",
     "settings"
-   ],
-   "node_paths": [
-    "legacy/node/src/lib/admin/outbound-profile.mjs",
-    "legacy/node/src/lib/admin/routing-runtime.mjs",
-    "legacy/node/src/lib/admin/usage-profile.mjs",
-    "legacy/node/src/lib/core/distill-detect.mjs",
-    "legacy/node/src/lib/core/intercept.mjs",
-    "legacy/node/src/lib/db/repos/settings-repo.mjs"
    ],
    "rust_crates": [
     "vm2-catalog"
@@ -322,28 +204,6 @@
     "usage_dashboard_hourly_models",
     "usage_dashboard_hourly_users"
    ],
-   "node_paths": [
-    "legacy/node/src/lib/admin/cache-metrics.mjs",
-    "legacy/node/src/lib/admin/error-class.mjs",
-    "legacy/node/src/lib/admin/evidence-store.mjs",
-    "legacy/node/src/lib/admin/request-log.mjs",
-    "legacy/node/src/lib/admin/window-estimate.mjs",
-    "legacy/node/src/lib/core/device-id-trust.mjs",
-    "legacy/node/src/lib/core/refusal-guard.mjs",
-    "legacy/node/src/lib/core/refusal-similarity.mjs",
-    "legacy/node/src/lib/cache/dashboard-cache.mjs",
-    "legacy/node/src/lib/cache/live-log-cache.mjs",
-    "legacy/node/src/lib/db/pg/dashboard-aggregator.mjs",
-    "legacy/node/src/lib/db/repos/evidence-files-repo.mjs",
-    "legacy/node/src/lib/db/repos/jev-usage-repo.mjs",
-    "legacy/node/src/lib/db/repos/refusal-device-blocks-repo.mjs",
-    "legacy/node/src/lib/db/repos/refusal-evidence-logs-repo.mjs",
-    "legacy/node/src/lib/db/repos/refusal-guards-repo.mjs",
-    "legacy/node/src/lib/db/repos/refusal-session-blocks-repo.mjs",
-    "legacy/node/src/lib/db/repos/statistics-repo.mjs",
-    "legacy/node/src/lib/db/repos/usage-log-preds.mjs",
-    "legacy/node/src/lib/db/repos/usage-logs-view.mjs"
-   ],
    "rust_crates": [
     "gateway-store"
    ],
@@ -373,18 +233,6 @@
     "request_quota_holds",
     "users"
    ],
-   "node_paths": [
-    "legacy/node/src/lib/admin/api-keys.mjs",
-    "legacy/node/src/lib/admin/integration-routes.mjs",
-    "legacy/node/src/lib/admin/integration-tokens.mjs",
-    "legacy/node/src/lib/admin/key-models.mjs",
-    "legacy/node/src/lib/admin/key-scope.mjs",
-    "legacy/node/src/lib/admin/panel-users.mjs",
-    "legacy/node/src/lib/cache/api-key-cache.mjs",
-    "legacy/node/src/lib/db/repos/api-keys-repo.mjs",
-    "legacy/node/src/lib/db/repos/groups-repo.mjs",
-    "legacy/node/src/lib/db/repos/users-repo.mjs"
-   ],
    "rust_crates": [
     "gateway-store"
    ],
@@ -410,27 +258,6 @@
     "api_endpoints",
     "proxies"
    ],
-   "node_paths": [
-    "legacy/node/src/lib/admin/anthropic-console.mjs",
-    "legacy/node/src/lib/admin/api-endpoints.mjs",
-    "legacy/node/src/lib/admin/catalog-monitor.mjs",
-    "legacy/node/src/lib/admin/health-probe.mjs",
-    "legacy/node/src/lib/pool/api-presets.mjs",
-    "legacy/node/src/lib/pool/api-scheduler.mjs",
-    "legacy/node/src/lib/vm/local-proxy-nodes.mjs",
-    "legacy/node/src/lib/vm/proxy-agent.mjs",
-    "legacy/node/src/lib/vm/proxy-anthropic-probe.mjs",
-    "legacy/node/src/lib/vm/proxy-geo.mjs",
-    "legacy/node/src/lib/vm/proxy-policy-runtime.mjs",
-    "legacy/node/src/lib/vm/proxy-policy.mjs",
-    "legacy/node/src/lib/vm/proxy-pool.mjs",
-    "legacy/node/src/lib/vm/proxy-resolve.mjs",
-    "legacy/node/src/lib/vm/proxy-timezone.mjs",
-    "legacy/node/src/lib/db/repos/account-runtime-repo.mjs",
-    "legacy/node/src/lib/db/repos/accounts-repo.mjs",
-    "legacy/node/src/lib/db/repos/api-endpoints-repo.mjs",
-    "legacy/node/src/lib/db/repos/proxies-repo.mjs"
-   ],
    "rust_crates": [
     "vm2-monitors",
     "vm2-proxyprobe"
@@ -453,21 +280,6 @@
     "backup_records",
     "notify_deliveries",
     "notify_incident_state"
-   ],
-   "node_paths": [
-    "legacy/node/src/lib/admin/backup-core.mjs",
-    "legacy/node/src/lib/admin/backup-service.mjs",
-    "legacy/node/src/lib/admin/backup-worker.mjs",
-    "legacy/node/src/lib/admin/codex-kernel-maintenance.mjs",
-    "legacy/node/src/lib/admin/codex-kernel-updates.json",
-    "legacy/node/src/lib/admin/kernel-catalog.mjs",
-    "legacy/node/src/lib/admin/notify.mjs",
-    "legacy/node/src/lib/admin/notify/",
-    "legacy/node/src/lib/admin/release-kernel.mjs",
-    "legacy/node/src/lib/admin/release.mjs",
-    "legacy/node/src/lib/db/database-metrics.mjs",
-    "legacy/node/src/lib/db/repos/backup-repo.mjs",
-    "legacy/node/src/lib/db/repos/notify-audit-repo.mjs"
    ],
    "rust_crates": [
     "vm2-notify"
@@ -492,15 +304,6 @@
     "credential_lifecycle_events",
     "credential_lifecycles"
    ],
-   "node_paths": [
-    "legacy/node/src/lib/oauth/",
-    "legacy/node/src/lib/admin/panel-live-credentials.mjs",
-    "legacy/node/src/lib/pool/codex-runtime-store.mjs",
-    "legacy/node/src/lib/stats/credential-lifecycle-tracker.mjs",
-    "legacy/node/src/lib/transport/slot-oauth.mjs",
-    "legacy/node/src/lib/db/repos/codex-runtime-repo.mjs",
-    "legacy/node/src/lib/db/repos/credential-lifecycles-repo.mjs"
-   ],
    "rust_crates": [
     "vm2-oauth"
    ],
@@ -520,10 +323,6 @@
    "tables": [
     "gemini_environment_owners"
    ],
-   "node_paths": [
-    "legacy/node/src/lib/gemini/",
-    "legacy/node/src/lib/db/repos/gemini-owners-repo.mjs"
-   ],
    "rust_crates": [
     "gateway-bin",
     "vm2-gemini-admin"
@@ -541,20 +340,6 @@
    "tables": [
     "crag_shop_orders",
     "redeem_codes"
-   ],
-   "node_paths": [
-    "legacy/node/src/lib/admin/artifact-download.mjs",
-    "legacy/node/src/lib/admin/artifact-grant.mjs",
-    "legacy/node/src/lib/admin/artifact-routes.mjs",
-    "legacy/node/src/lib/admin/builtin-rates.mjs",
-    "legacy/node/src/lib/admin/crag-shop-receipt.mjs",
-    "legacy/node/src/lib/admin/crag-shop-supplier.mjs",
-    "legacy/node/src/lib/admin/crag-shop.mjs",
-    "legacy/node/src/lib/admin/crag-subscription-routes.mjs",
-    "legacy/node/src/lib/admin/price-catalog.mjs",
-    "legacy/node/src/lib/admin/pricing-view.mjs",
-    "legacy/node/src/lib/admin/pricing.mjs",
-    "legacy/node/src/lib/db/repos/redeem-codes-repo.mjs"
    ],
    "rust_crates": [
     "vm2-crag"
@@ -578,26 +363,6 @@
     "vm_pool_members",
     "vm_pools",
     "vms"
-   ],
-   "node_paths": [
-    "legacy/node/src/lib/vm/",
-    "legacy/node/src/lib/cluster/",
-    "legacy/node/src/lib/afo/",
-    "legacy/node/src/lib/admin/slot-inventory-runner.mjs",
-    "legacy/node/src/lib/admin/user-vm-directory.mjs",
-    "legacy/node/src/lib/admin/vm-connectivity.mjs",
-    "legacy/node/src/lib/admin/vm-pools.mjs",
-    "legacy/node/src/lib/admin/vm-test-chat.mjs",
-    "legacy/node/src/lib/admin/vm-test-preheat-window.mjs",
-    "legacy/node/src/lib/admin/vm-test-schedule.mjs",
-    "legacy/node/src/lib/transport/codex-kernel-selection.mjs",
-    "legacy/node/src/lib/transport/codex-kernel-supervisor.mjs",
-    "legacy/node/src/lib/transport/kernel-watchdog.mjs",
-    "legacy/node/src/lib/transport/rust-kernel-supervisor.mjs",
-    "legacy/node/src/lib/db/repos/cluster-nodes-repo.mjs",
-    "legacy/node/src/lib/db/repos/slot-identities-repo.mjs",
-    "legacy/node/src/lib/db/repos/vm-pools-repo.mjs",
-    "legacy/node/src/lib/db/repos/vms-repo.mjs"
    ],
    "rust_crates": [
     "vm2-slot",

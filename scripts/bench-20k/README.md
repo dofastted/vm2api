@@ -42,12 +42,11 @@ The gateway defaults to `KIN_EXECUTION_BOARD=local`. Opt-in `redis` uses the ded
 | `build-corpus.py` | Compiles byte-length-preserving redacted 100K-token (`350–450 KB/req`) multi-turn Anthropic request corpus (`corpus-100k.jsonl` + `manifest.json`). |
 | `docker-compose.bench.yml` | Isolated PostgreSQL 18 (`127.0.0.1:55432`) + Redis 8 (`127.0.0.1:56379`) under project `vm2api-bench`. |
 | `mock-upstream.mjs` | Multi-worker Anthropic SSE mock upstream with configurable TTFT, stream latency, fault injection, `x-mock-upstream-ms` / `x-mock-ttft-ms` headers, and `/__stats`. |
-| `sut-probe-preload.mjs` | Zero-invasive `NODE_OPTIONS=--import` preload exposing `/metrics` (`eventLoopDelayMs`, `atomicsWait`, `memory`, `cpuUsage`) and `POST /reset`. |
-| `bootstrap-sut.mjs` | Initializes isolated PG/Redis + mock upstream + 1..N SUT instances and writes `session.json`. |
 | `load-runner.mjs` | True open-loop constant-rate proxy load generator (pre-encoded `Buffer` replay, optional `worker_threads`, overhead stripping) + concurrent admin/tenant panel read/write pollers. |
 | `metrics-collector.mjs` | O(1) PG 18 catalog sampler, Redis 8 `INFO` + `commandstats` parser, SUT probe & `PgLogWriter` sampler, and `diffSnapshots()`. |
 | `verify-closed-loop.mjs` | Post-drain zero-loss & zero-drift verifier for PG `usage_logs`, `api_keys` billing reconciliation, `PgLogWriter` counters, and Redis evictions / `vm2api:live:inflight` orphans. |
-| `run-phase0.mjs` | One-click stepped RPM sweep orchestrator with automatic knee detection, bottleneck attribution, and Markdown + JSON baseline report generation. |
+
+The Phase 0 sweep that drove the Node server (`run-phase0.mjs`, `bootstrap-sut.mjs`, `sut-probe-preload.mjs`) lives on the `legacy-node` branch. The tools below that take `--session` read the file that sweep wrote.
 
 ## Quickstart
 
@@ -65,37 +64,7 @@ python3 scripts/bench-20k/build-corpus.py \
 docker compose -p vm2api-bench -f scripts/bench-20k/docker-compose.bench.yml up -d
 ```
 
-### 3. Run Stepped Phase 0 Baseline Sweep
-
-```bash
-# Baseline (origin/dev)
-node scripts/bench-20k/run-phase0.mjs \
-  --label baseline-dev \
-  --sut-dir /mnt/x/vm2api \
-  --instances 1 \
-  --corpus .local/bench-20k/corpus/corpus-100k.jsonl \
-  --steps 600,1500,3000,6000,10000,20000 \
-  --step-sec 20 \
-  --panel-pollers 20 \
-  --workers 4 \
-  --out-report .local/bench-20k/reports/baseline-dev.md
-
-# Optimized branch (feat/redis-pg-io-optimization)
-node scripts/bench-20k/run-phase0.mjs \
-  --label opt-redis-pg \
-  --sut-dir /mnt/x/vm2api-wt-redis-pg-opt \
-  --instances 1 \
-  --corpus .local/bench-20k/corpus/corpus-100k.jsonl \
-  --steps 600,1500,3000,6000,10000,20000 \
-  --step-sec 20 \
-  --panel-pollers 20 \
-  --workers 4 \
-  --out-report .local/bench-20k/reports/opt-redis-pg.md
-```
-
-Each `--out-report <path>.md` writes both `<path>.md` (human-readable baseline tables + bottleneck attribution) and `<path>.json` (full structured telemetry).
-
-### 4. Tear Down Bench Containers
+### 3. Tear Down Bench Containers
 
 ```bash
 docker compose -p vm2api-bench -f scripts/bench-20k/docker-compose.bench.yml down -v

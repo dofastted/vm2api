@@ -1,9 +1,8 @@
 #!/usr/bin/env node
 /**
- * Who writes which PostgreSQL table. Both runtimes write the same database, so the writer set of every
- * table is declared in contracts/data-ownership.json and this script compares it with what the code does.
- * It fails when a side starts (or stops) writing a table without the declaration changing, which is the
- * moment someone should decide who owns the table.
+ * Which PostgreSQL tables the services write. The list is declared in contracts/data-ownership.json and this
+ * script compares it with what the code does: it fails when the code starts (or stops) writing a table
+ * without the declaration changing.
  *
  *   node scripts/ci/check-data-ownership.mjs            check
  *   node scripts/ci/check-data-ownership.mjs --print    print the observed writers as JSON
@@ -11,8 +10,8 @@
  * Limits, by design: it reads source text, so it sees INSERT INTO / UPDATE .. SET / DELETE FROM / TRUNCATE
  * with a literal table name that exists in migrations/, and nothing assembled at run time, except
  * the call sites of Rust's build_unnest_insert_sql("<table>", ..) (see SIDE_WRITE_PATTERNS). Scanned:
- * src and crates. Not scanned: Node tests and scripts (tooling), Rust test code (tests.rs,
- * tests/, everything after the first #[cfg(test)] line, so SQL placed after a test module is invisible).
+ * crates. Not scanned: scripts (tooling), Rust test code (tests.rs, tests/, everything after the first
+ * #[cfg(test)] line, so SQL placed after a test module is invisible).
  */
 import fs from 'node:fs'
 import path from 'node:path'
@@ -20,7 +19,6 @@ import { fileURLToPath } from 'node:url'
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 const SIDES = {
-  node: { dir: 'legacy/node/src', ext: '.mjs' },
   rust: { dir: 'crates', ext: '.rs' },
 }
 const WRITE_PATTERNS = [
@@ -29,10 +27,9 @@ const WRITE_PATTERNS = [
   /\bdelete\s+from\s+(?:only\s+)?(?:\\?")?([a-z_][a-z0-9_]*)/gi,
   /\btruncate\s+(?:table\s+)?(?:only\s+)?(?:\\?")?([a-z_][a-z0-9_]*)/gi,
 ]
-// Per side. The one write path whose table name is assembled at run time and that we know of: gateway-store's
+// The one write path whose table name is assembled at run time and that we know of: gateway-store's
 // log sink builds `INSERT INTO {table} ... UNNEST(...)` and is called with a literal table name (usage_logs,
-// request_attempts, request_log_debug). The call site is where the table is named. Rust only: the same text
-// in a Node file is not that builder.
+// request_attempts, request_log_debug). The call site is where the table is named.
 const SIDE_WRITE_PATTERNS = {
   rust: [/\bbuild_unnest_insert_sql\(\s*"([a-z_][a-z0-9_]*)"/g],
 }
@@ -80,7 +77,7 @@ export function productionText(side, text) {
     .join('\n')
 }
 
-/** { table: Set<'node'|'rust'> } for every known table that one side writes. */
+/** { table: Set<side> } for every known table the code writes. */
 export function observedWriters(root = REPO_ROOT, known = tablesFromMigrations(root)) {
   const writers = new Map()
   for (const [side, { dir, ext }] of Object.entries(SIDES)) {
@@ -129,13 +126,12 @@ function main() {
   }
   const contract = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'contracts', 'data-ownership.json'), 'utf8'))
   const problems = compare(contract.tables, observed)
-  const dual = [...observed].filter(([, s]) => s.size > 1).length
   if (problems.length) {
     for (const p of problems) console.error(`[data-ownership] ${p}`)
     console.error('[data-ownership] decide who owns the table, then update contracts/data-ownership.json')
     return 1
   }
-  console.log(`[data-ownership] OK ${observed.size} written tables, ${dual} written by both sides`)
+  console.log(`[data-ownership] OK ${observed.size} written tables`)
   return 0
 }
 
