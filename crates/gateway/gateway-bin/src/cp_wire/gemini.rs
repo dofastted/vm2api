@@ -2366,7 +2366,7 @@ mod tests {
     /// pool phase and `diagnose` read the pool through `ProxyService::pool_copy`, which waits at
     /// most its bound for `ctl` (held by the prober / exit writes across their PostgreSQL save)
     /// and then answers the last copy, and the 1085 public views are built off the lock.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[tokio::test(start_paused = true)]
     async fn vms_pool_phase_reads_the_pool_without_queueing_behind_a_held_pool_lock() {
         let rows: Vec<JsObject> = (0..1_085)
             .map(|i| {
@@ -2395,48 +2395,37 @@ mod tests {
             host_memory: None,
         });
 
-        let t = std::time::Instant::now();
         let cold = facts.pool_snapshot_async().await.expect("pool snapshot");
-        let cold_ms = t.elapsed().as_millis();
         assert_eq!(cold["totals"]["total"], json!(1_085));
 
-        // The prober holds `ctl` across a slow PG save: 8 concurrent `/vms` pool phases and a
-        // diagnose config read each answer within the bound from the last copy.
-        let held = svc.ctl.lock().await;
-        let t = std::time::Instant::now();
-        let (phases, ipv6_cfg) = tokio::join!(
-            futures_util::future::join_all((0..8).map(|_| {
-                let f = facts.clone();
-                tokio::spawn(async move { f.pool_snapshot_async().await })
-            })),
-            svc.pool_copy(vm2_panel::handlers::proxies::POOL_READ_WAIT),
-        );
-        let busy_ms = t.elapsed().as_millis();
-        drop(held);
+        // Make the in-progress write distinguishable from the last published copy.
+        let wait = vm2_panel::handlers::proxies::POOL_READ_WAIT;
+        let previous = svc.pool_copy(wait).await;
+        let mut held = svc.ctl.lock().await;
+        held.pool.remove("px-0").expect("remove px-0");
+
+        // Tokio advances the lock timers together, excluding CPU time spent rendering
+        // 8 x 1085 public views in spawn_blocking. An unbounded lock wait must fail here.
+        let phases = futures_util::future::join_all((0..8).map(|_| {
+            let f = facts.clone();
+            tokio::spawn(async move { f.pool_snapshot_async().await })
+        }));
+        let (phases, ipv6_cfg) = tokio::time::timeout(wait * 2, async {
+            tokio::join!(phases, svc.pool_copy(wait))
+        })
+        .await
+        .expect("pool reads queued behind the held lock");
         for p in phases {
             let p = p.expect("join").expect("pool snapshot");
             assert_eq!(p["totals"]["total"], json!(1_085));
         }
         assert_eq!(ipv6_cfg.rows.len(), 1_085);
-        let bound = vm2_panel::handlers::proxies::POOL_READ_WAIT.as_millis();
-        assert!(
-            busy_ms < bound * 2,
-            "queued behind the held pool lock: {busy_ms} ms (bound {bound} ms)"
-        );
+        assert!(Arc::ptr_eq(&ipv6_cfg, &previous));
 
         // A write the reader did not see while the lock was held shows up on the next free read.
-        svc.ctl
-            .lock()
-            .await
-            .pool
-            .remove("px-0")
-            .expect("remove px-0");
+        drop(held);
         let after = facts.pool_snapshot_async().await.expect("pool snapshot");
         assert_eq!(after["totals"]["total"], json!(1_084));
-        eprintln!(
-            "BENCH /vms pool phase proxies=1085: cold={cold_ms}ms; ctl held -> 8 concurrent \
-             phases + diagnose config in {busy_ms}ms (bound {bound}ms per read)"
-        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
