@@ -556,9 +556,7 @@ impl SchedulerEngine {
                         || !st.active_hours_ok
                         || !st.proxy_ready
                         || !st.effective_crag_license_ok()
-                        || (node.node_type == NodeType::CodexVm
-                            && st.openai_degraded_restricted
-                            && !admission::openai_degraded_request_exempt(req, node))
+                        || admission::openai_degraded_blocks(node, &st, Some(req))
                         || st.transient_ban_blocks_dispatch(now)
                         || (st.host_memory_pressure && !continuing)
                         || (st.new_sessions_blocked && !continuing_known_session)

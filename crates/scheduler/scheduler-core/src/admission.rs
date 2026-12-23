@@ -1610,20 +1610,14 @@ pub fn classify_node_with_state(
     }
 
     // 2a2. OpenAI Codex degraded-model restriction (`openai-degraded` plugin).
-    // Regular API key traffic skips degraded-restricted Codex slots until manually recovered;
-    // admin diagnostic/probe requests and dedicated image-gen API keys remain exempt.
-    if node.node_type == NodeType::CodexVm && st_opt.is_some_and(|st| st.openai_degraded_restricted)
-    {
-        let exempt = req_opt.is_some_and(|req| openai_degraded_request_exempt(req, node));
-        if !exempt {
-            cls.push_restrict(RestrictReason::OpenaiDegraded);
-            cls.restricted_band = cls.restricted_band.max(2);
-            cls.dispatchable_now = false;
-            cls.probe_eligible_until_ms = None;
-            if cls.exclude_reason.is_none() {
-                cls.exclude_reason = Some(ExcludeReason::NotSchedulable);
-                cls.exclude_detail = Some("openai_degraded".to_owned());
-            }
+    if st_opt.is_some_and(|st| openai_degraded_blocks(node, st, req_opt)) {
+        cls.push_restrict(RestrictReason::OpenaiDegraded);
+        cls.restricted_band = cls.restricted_band.max(2);
+        cls.dispatchable_now = false;
+        cls.probe_eligible_until_ms = None;
+        if cls.exclude_reason.is_none() {
+            cls.exclude_reason = Some(ExcludeReason::NotSchedulable);
+            cls.exclude_detail = Some("openai_degraded".to_owned());
         }
     }
 
@@ -1978,33 +1972,16 @@ pub fn classify_node_with_state(
     (cls, metrics)
 }
 
-/// Returns `true` when `req` is explicitly exempt from `openai_degraded` scheduling restriction:
-/// - Admin diagnostic / test-chat / plugin probes (`is_admin_diagnostic`)
-/// - Dedicated image-generation API keys (`KeyMode::ImageOnly`, which carry `image_model_ids`)
-/// - Image requests (`protocol == "openai.images"`) whose key scope explicitly names this node
-///   in `allowed_node_keys`.
-pub(crate) fn openai_degraded_request_exempt(
-    req: &AcquireRequest,
+/// The gateway routes image-model bridges through `openai.images` too. Image inputs and
+/// tool declarations on ordinary conversations keep their original protocol.
+pub(crate) fn openai_degraded_blocks(
     node: &BackendNodeConfig,
+    st: &NodeMutable,
+    req: Option<&AcquireRequest>,
 ) -> bool {
-    if req.is_admin_diagnostic {
-        return true;
-    }
-    if req.api_key_scope.image_model_ids.is_some() {
-        return true;
-    }
-    if req.protocol == "openai.images"
-        && req.api_key_scope.resource_routes.is_empty()
-        && !req.api_key_scope.allowed_node_keys.is_empty()
-        && req
-            .api_key_scope
-            .allowed_node_keys
-            .iter()
-            .any(|k| *k == node.node_key)
-    {
-        return true;
-    }
-    false
+    node.node_type == NodeType::CodexVm
+        && st.openai_degraded_restricted
+        && !req.is_some_and(|r| r.is_admin_diagnostic || r.protocol == "openai.images")
 }
 
 /// Unified SSOT classifier using lock-free `AtomicNodeFast` fast path when cold inspection is unnecessary.
@@ -4243,24 +4220,25 @@ mod api_endpoint_protocol_tests {
                 && e.detail == "openai_degraded"
         }));
 
-        // 2b. Regular standard API key calling `/v1/images/generations` without explicit node pin is ALSO blocked.
+        // 2b. Images are eligible without a node pin. Resource scope still limits access.
         let mut regular_img_req = regular_req.clone();
         regular_img_req.protocol = CompactString::const_new("openai.images");
         regular_img_req.model = CompactString::const_new("gpt-image-1.5");
         let (adm_reg_img, _) =
             filter_members(&snap, &snap.raw.pools[0], &regular_img_req, &nodes, now);
-        assert!(
-            adm_reg_img.is_empty(),
-            "unpinned regular API key must not bypass openai_degraded even on image protocol"
-        );
+        assert_eq!(adm_reg_img.len(), 1);
         regular_img_req.api_key_scope.allowed_node_keys = vec![node.node_key.clone()];
-        assert!(openai_degraded_request_exempt(&regular_img_req, &node));
         regular_img_req.api_key_scope.resource_routes = vec![scheduler_proto::ResourceRoute {
             pool_id: pool.id.clone(),
             node_keys: vec![node.node_key.clone()],
             preferred: false,
         }];
-        assert!(!openai_degraded_request_exempt(&regular_img_req, &node));
+        let (scoped, _) = filter_members(&snap, &pool, &regular_img_req, &nodes, now);
+        assert_eq!(scoped.len(), 1);
+        regular_img_req.api_key_scope.allowed_node_keys = vec!["codex_vm:other".into()];
+        regular_img_req.api_key_scope.resource_routes[0].node_keys = vec!["codex_vm:other".into()];
+        let (outside, _) = filter_members(&snap, &pool, &regular_img_req, &nodes, now);
+        assert!(outside.is_empty());
 
         // 3. Admin diagnostic / test-chat request is exempt.
         let mut diag_req = regular_req.clone();
@@ -4287,6 +4265,9 @@ mod api_endpoint_protocol_tests {
             1,
             "dedicated image-gen key bound to degraded slot must be allowed, excl={excl_img_key:?}"
         );
+        image_only_req.protocol = "openai.responses".into();
+        let (non_image, _) = filter_members(&snap, &pool, &image_only_req, &nodes, now);
+        assert!(non_image.is_empty());
 
         // Clearing unrelated cooldowns must not recover the plugin's persisted restriction.
         let delta_ring = crate::delta::DirtyDeltaRing::new();
