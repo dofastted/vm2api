@@ -95,6 +95,13 @@ fn gemini_test_error(
     let retry_at = reset_ms
         .filter(|&t| t > now_ms)
         .or_else(|| retry_ms.map(|delay| now_ms.saturating_add(delay)));
+    let retry_at = if status == 429 {
+        crate::quota_headers::gemini_test_quota_reset_ms(&raw, now_ms)
+            .or(retry_at)
+            .map(|at| at.min(now_ms.saturating_add(30 * 86_400_000)))
+    } else {
+        retry_at
+    };
     let scoped = status == 429
         && (class.error_class == ErrorClass::QuotaExhausted
             || is_gemini_individual_quota_text(text)

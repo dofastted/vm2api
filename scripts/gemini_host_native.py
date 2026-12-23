@@ -481,6 +481,7 @@ class NativeFailure(Exception):
         failoverable=None,
         upstream_status=None,
         upstream_status_source=None,
+        quota_reset=None,
         validation_url=None,
         limit=None,
         actual=None,
@@ -498,6 +499,7 @@ class NativeFailure(Exception):
         self.upstream_status = upstream_status
         self.observed_status = upstream_status
         self.upstream_status_source = upstream_status_source
+        self.quota_reset = quota_reset
         self.validation_url = _safe_google_action_url(validation_url)
         if _is_safe_int(limit) and _is_safe_int(actual):
             self.limit = limit
@@ -1116,6 +1118,24 @@ def _extract_crag_error_fields(payload):
         raw_retry = nested.get("retry_after_ms")
     retry_after_ms = raw_retry if type(raw_retry) is int and 1 <= raw_retry <= 2_592_000_000 else None
 
+    # The worker caps retry_after_ms at an hour. Keep only the quota fields
+    # from the original Google error, never the full upstream payload.
+    quota_reset = []
+    for source in (obj, nested or {}):
+        if isinstance(source.get("quota_reset_at"), str):
+            quota_reset.append((source["quota_reset_at"], None))
+        for error in (source, source.get("upstream_error")):
+            if not isinstance(error, dict) or not isinstance(error.get("details"), list):
+                continue
+            for item in error["details"]:
+                meta = item.get("metadata") if isinstance(item, dict) else None
+                if not isinstance(meta, dict):
+                    continue
+                stamp = meta.get("quotaResetTimeStamp")
+                delay = meta.get("quotaResetDelay")
+                if isinstance(stamp, str) or isinstance(delay, str):
+                    quota_reset.append((stamp, delay))
+
     content_rejected = bool(
         obj.get("content_rejected") is True
         or (isinstance(nested, dict) and nested.get("content_rejected") is True)
@@ -1147,6 +1167,7 @@ def _extract_crag_error_fields(payload):
         "grpc_status": grpc_status,
         "error_type": error_type,
         "retry_after_ms": retry_after_ms,
+        "quota_reset": quota_reset,
         "content_rejected": content_rejected,
         "retryable": retryable,
         "failoverable": failoverable,
@@ -1347,6 +1368,7 @@ def _map_worker_error(http_status, payload):
             failoverable=eff_failoverable,
             upstream_status=eff_upstream,
             upstream_status_source=source,
+            quota_reset=extracted["quota_reset"] if status == 429 else None,
             validation_url=extracted.get("validation_url"),
             limit=limit,
             actual=actual,

@@ -1001,6 +1001,44 @@ pub(super) fn gemini_quota_and_model_group_resolution() {
     assert!(
         facts["group"] == "gemini" && facts["retry_at_ms"] == 46_000 && facts["http_status"] == 429
     );
+    let reset = 1_798_284_425_000_u64;
+    let now = reset - 84 * 3_600_000;
+    for (extra, expected) in [
+        (json!({"quota_reset_at":"2026-12-26T11:27:05Z"}), reset),
+        (json!({"quota_reset_at_ms":reset}), reset),
+        (
+            json!({"error": {
+                "quota_reset_at": "2026-12-26T11:27:05Z",
+                "upstream_error": {"details": [{"metadata": {"quotaResetDelay": "2h"}}]}
+            }}),
+            reset,
+        ),
+        (
+            json!({"upstream_error":{"details":[{"metadata":{"quotaResetDelay":"84h29m35.8s"}}]}}),
+            reset + 1_775_800,
+        ),
+        (
+            json!({"quota_reset_at":"2099-01-01T00:00:00Z"}),
+            now + 30 * 86_400_000,
+        ),
+        (json!({}), now + 3_600_000),
+        (
+            json!({"quota_reset_at":"2026-12-01T11:27:05Z"}),
+            now + 3_600_000,
+        ),
+    ] {
+        let mut body = extra;
+        body["retry_after_ms"] = json!(3_600_000);
+        body["upstream_reason"] = json!("QUOTA_EXHAUSTED");
+        let text = body.to_string();
+        let class = classify_gemini_upstream_response(status, &HeaderMap::new(), Some(&text), now);
+        let facts = gemini_test_error(status, &text, &class, Some("gemini"), now);
+        assert_eq!(facts["retry_at_ms"], expected, "{text}");
+        assert_eq!(
+            crate::quota_headers::parse_body_retry_and_reset_ms(Some(&text), now).0,
+            Some(3_600_000)
+        );
+    }
     assert_eq!(
         quota_group_for_model("models/claude-sonnet-4-6").as_deref(),
         Some("3p")
