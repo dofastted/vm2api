@@ -1096,7 +1096,7 @@
   .set-savebar-actions:has(> [data-close]:only-child) {
     width: auto;
   }
-  .set-savebar > :is(.set-results, p) {
+  .set-savebar:has([data-close]:only-child) > .set-results {
     flex-basis: 100%;
     order: 1;
   }
