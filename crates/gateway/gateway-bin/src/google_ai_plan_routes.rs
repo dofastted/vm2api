@@ -655,7 +655,9 @@ async fn handle_native_interactions_inner(
         );
     };
 
-    let routing_snap = dp.fleet_store.routing();
+    let routing_snap = dp
+        .fleet_store
+        .routing_for_vendor(dp.fleet_store.routing(), "google");
     let eff_cfg = dp.failover.config().resolve_with_routing(&routing_snap.raw);
     let eff_deadline_ms = eff_cfg.total_retry_deadline_ms.max(1);
     let req_deadline =

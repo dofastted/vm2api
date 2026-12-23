@@ -528,8 +528,20 @@ impl ControlPlaneRuntime {
         //    kernel persona/idle reload, tier concurrency/RPM/session-slots, monitors, usage
         //    probe, Codex cooldown revalidation, retention, and Gemini apply-policy).
         let routing_path = cfg.routing_file.clone();
-        let mut routing_doc =
-            vm2_core::routing::load_routing_config(&routing_path).unwrap_or_else(|_| json!({}));
+        let mut routing_doc = vm2_panel::routing::config::load_vendor_routing(&routing_path)
+            .unwrap_or_else(|err| {
+                tracing::error!(error=%err,"failed to load vendor routing");
+                wired.store.runtime_view.routing().raw.clone()
+            });
+        wired.store.runtime_view.refresh_files_now();
+        if is_leader
+            && let Err(err) = vm2_store
+                .scheduler_pools()
+                .freeze_mixed_defaults(&routing_doc["mixed_pool_defaults"])
+                .await
+        {
+            tracing::warn!(error=%err,"mixed pools still use the recorded migration defaults");
+        }
         apply_boot_routing_defaults(&mut routing_doc);
         let cooldown_revalidator = Arc::new(CodexCooldownRevalidator::new(Some(&routing_doc)));
         let notify_backend = ProcessNotify::new(&env_map);
@@ -1028,6 +1040,38 @@ impl ControlPlaneRuntime {
             .await,
         );
         let _ = p6_runtime.test_chat.set(monitors.shared.clone());
+        let health = Arc::downgrade(&monitors.health);
+        let _ = wired.dataplane.failover.live_probe.set(Arc::new(
+            move |headers, body, protocol, official, model| {
+                let Some(monitor) = health.upgrade() else {
+                    return Ok(None);
+                };
+                let decision = monitor.decide_protocol(headers, body, official, protocol, model);
+                if decision.action == "fail" {
+                    return Err(());
+                }
+                if decision.source != Some("snapshot") {
+                    return Ok(None);
+                }
+                let Some(snapshot) = decision.snapshot else {
+                    return Ok(None);
+                };
+                let Some(text) = snapshot["text"].as_str().filter(|s| !s.is_empty()) else {
+                    return Ok(None);
+                };
+                Ok(Some(gateway_proto::health_probe::HealthProbeDecision {
+                    platform: vm2_monitors::health_probe::health_platform(model),
+                    model: model.to_owned(),
+                    reply_text: text.to_owned(),
+                    input_tokens: snapshot["usage"]["input_tokens"]
+                        .as_u64()
+                        .unwrap_or_default(),
+                    output_tokens: snapshot["usage"]["output_tokens"]
+                        .as_u64()
+                        .unwrap_or_default(),
+                }))
+            },
+        ));
         let _ = p6_runtime.monitors.set(Arc::clone(&late_monitors));
         late_monitors.attach(Arc::new(PanelMonitors {
             monitors: Arc::clone(&monitors),

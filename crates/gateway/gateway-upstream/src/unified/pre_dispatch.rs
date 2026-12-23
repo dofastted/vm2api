@@ -107,6 +107,13 @@ impl FailoverRunner {
         }
 
         let routing_snap = self.fleet_store().routing();
+        let vendor = super::request_vendor(
+            &ctx.endpoint_kind,
+            &facts.requested_model,
+            &ctx.api_key,
+            self.fleet_store().as_ref(),
+        );
+        let routing_snap = self.fleet_store().routing_for_vendor(routing_snap, vendor);
         let hp_cfg = HealthProbeConfig::from_routing_json(&routing_snap.raw);
         let log_cfg = resolve_request_log(&routing_snap, &ctx.headers);
         cancel_state.log_cfg = log_cfg;
@@ -207,6 +214,23 @@ impl FailoverRunner {
             }
         };
 
+        let model_family =
+            super::request_prep::bound_api_family(&ctx.api_key, self.fleet_store().as_ref())
+                .unwrap_or(model_family);
+        if ctx.endpoint_kind == InboundEndpointKind::OpenAiResponsesWs
+            && routing_snap.raw.pointer("/websocket/enabled") == Some(&Value::Bool(false))
+        {
+            let err = CanonicalStreamError {
+                code: "websocket_disabled".into(),
+                message: "Responses WebSocket is disabled for this provider".into(),
+                status: 403,
+                retryable: false,
+                is_context_length_exceeded: false,
+            };
+            return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
+            ));
+        }
         let prefer_virtual_api_pool = has_virtual_api_pool
             && (key_cat == "api"
                 || (key_cat == "all"

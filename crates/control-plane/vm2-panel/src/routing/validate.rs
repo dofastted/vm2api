@@ -575,14 +575,6 @@ pub fn gemini(body: &Value) -> VResult {
             "gemini.failover",
             code,
         )?;
-        v_int(
-            fo,
-            "quota_cooldown_ms",
-            5_000.0,
-            3_600_000.0,
-            "gemini.failover",
-            code,
-        )?;
     }
     if let Some(s) = gem.get("shm") {
         let code = "invalid_gemini_shm";

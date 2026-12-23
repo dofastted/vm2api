@@ -1325,7 +1325,9 @@ fn strip_nulls_for_undefined(v: Value) -> Value {
 
 /// `slotDeniesFableForPlan({ vm, account, fableRequiresMax })`.
 pub fn slot_denies_fable_for_plan(vm: &Value, account: Option<&Value>, routing: &Value) -> bool {
-    let requires = path(Some(routing), &["pool", "fable_requires_max"]) == Some(&Value::Bool(true));
+    let requires = vm2_core::routing::vendors::scheduler(routing, "anthropic")
+        .and_then(|p| p.get("fable_requires_max"))
+        == Some(&Value::Bool(true));
     if !requires {
         return false;
     }

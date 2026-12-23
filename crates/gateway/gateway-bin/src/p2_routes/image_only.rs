@@ -235,8 +235,11 @@ impl ImageRequest {
             normalize_gemini_image_outbound_body(&mut self.body, self.model.id)
                 .map_err(|_| invalid())?;
         }
-        let (redacted, map) =
-            prepare_redacted_action_body(&dp.fleet_store.routing().raw, &mut self.body)?;
+        let routing = dp.fleet_store.routing_for_vendor(
+            dp.fleet_store.routing(),
+            if google { "google" } else { "openai" },
+        );
+        let (redacted, map) = prepare_redacted_action_body(&routing.raw, &mut self.body)?;
         let pool = acquire.origin_pool_id.clone();
         let selected = dp
             .engine

@@ -200,13 +200,9 @@ pub(crate) async fn handle_image_model_bridge(
         .and_then(Value::as_bool)
         == Some(true);
 
-    let routing = dp.fleet_store.routing();
-    let eff_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
-
     let outcome = execute_images_authorized(
         dp,
-        &routing,
-        &eff_cfg,
+        dp.fleet_store.routing(),
         turn.kind,
         req_id,
         parts,
@@ -290,7 +286,7 @@ async fn handle_images_inner(
 ) -> Response {
     let started_at = Instant::now();
     let routing = dp.fleet_store.routing();
-    let eff_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
+    let eff_cfg = dp.failover.config().before_classification(&routing.raw);
     let eff_deadline_ms = eff_cfg.total_retry_deadline_ms.max(1);
     let action_deadline = tokio::time::Instant::now() + Duration::from_millis(eff_deadline_ms);
     let (parts, plain_bytes) = match read_decompressed_request_parts(
@@ -447,8 +443,7 @@ async fn handle_images_inner(
     };
     match execute_images_authorized(
         dp,
-        &routing,
-        &eff_cfg,
+        routing,
         kind,
         req_id,
         parts,
@@ -488,8 +483,7 @@ async fn handle_images_inner(
 )]
 async fn execute_images_authorized(
     dp: &GatewayDataPlane,
-    routing: &gateway_store::RoutingSnapshot,
-    eff_cfg: &gateway_upstream::FailoverConfig,
+    routing: Arc<gateway_store::RoutingSnapshot>,
     kind: &'static str,
     req_id: CompactString,
     parts: http::request::Parts,
@@ -563,6 +557,21 @@ async fn execute_images_authorized(
     let wants_gemini_images = is_gemini_image_key
         || is_gemini_image_model
         || (raw_model.is_empty() && bound_pool_gemini_only);
+    let routing = dp.fleet_store.routing_for_vendor(
+        routing,
+        if wants_gemini_images {
+            "google"
+        } else {
+            "openai"
+        },
+    );
+    let eff_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
+    let action_deadline = if routing.raw.get("vendors").is_some() {
+        tokio::time::Instant::from_std(started_at)
+            + Duration::from_millis(eff_cfg.total_retry_deadline_ms)
+    } else {
+        action_deadline
+    };
     let mut conc = Some(conc_permit);
 
     if !api_key.is_master_session() && api_key.effective_category() == "api" && !has_pool_binding {

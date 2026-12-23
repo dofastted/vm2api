@@ -1,0 +1,183 @@
+use super::*;
+use gateway_store::{FleetSnapshotStore, RoutingSnapshot, RuntimeViewConfig, RuntimeViewStore};
+
+struct TestGateway(Arc<RuntimeViewStore>);
+
+#[async_trait]
+impl RoutingHooks for TestGateway {
+    fn scheduler_reload(&self, _: &Value, _: &Value) {
+        self.0.reload_routing_now();
+    }
+    async fn loaded_routing(&self, _: bool) -> Option<Arc<RoutingSnapshot>> {
+        Some(self.0.routing())
+    }
+    async fn gemini_apply(&self, _: &Value) -> Result<(f64, f64), String> {
+        Ok((1., 1.))
+    }
+}
+
+fn alternate(key: &str, value: &Value) -> Value {
+    match key {
+        "strategy" => json!("fill"),
+        "credential_health" => json!("shadow"),
+        "delivery_mode" => json!("verified"),
+        "outbound_session" => json!("passthrough"),
+        "session_overflow_policy" => json!("strict"),
+        "reject_foreign_session" => json!("observe"),
+        "foreign_session_retention_days" => json!(30),
+        "prompt_policy" => json!({"preset":"zero"}),
+        "acp_spec" => json!({"acp_admission_v1":true}),
+        "side_request_block_list" => json!(["/v1internal:example"]),
+        "rules" => json!([{"kind":"local","prefix":"abcd","regex":""}]),
+        "words" | "allow" | "prompts" | "cache_models" | "models" | "vm_ids" => json!(["sample"]),
+        "kinds" => json!({"home":true}),
+        "sticky_escape_error_rate" => json!(0.3),
+        "cancel_drain_timeout_ms" => json!(3000),
+        "outbound_mode" => json!("unofficial"),
+        _ if value.is_boolean() => json!(value == false),
+        _ if value.is_null() => json!(2),
+        _ if value.is_string() => json!("example"),
+        _ => json!(value.as_f64().unwrap() as u64 + 1),
+    }
+}
+
+fn leaves(value: &Value, prefix: &str, out: &mut Vec<String>) {
+    if let Some(obj) = value.as_object().filter(|_| {
+        !prefix.ends_with("/kinds")
+            && !prefix.ends_with("/acp_spec")
+            && !prefix.ends_with("/prompt_policy")
+    }) {
+        for (key, v) in obj {
+            leaves(v, &format!("{prefix}/{key}"), out);
+        }
+    } else {
+        out.push(prefix.into());
+    }
+}
+
+#[tokio::test]
+async fn every_vendor_field_round_trips_through_a_live_snapshot_in_isolation() {
+    let root = std::env::temp_dir().join(format!("vendor-routing-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("routing.json");
+    std::fs::write(&path, include_bytes!("../../../../../config/routing.json")).unwrap();
+    let gateway = Arc::new(TestGateway(
+        RuntimeViewStore::new(
+            RuntimeViewConfig {
+                project_root: root.clone(),
+                routing_file: path.clone(),
+                mtime_fallback_interval: std::time::Duration::ZERO,
+                enable_watcher: false,
+            },
+            None,
+            None,
+        )
+        .unwrap(),
+    ));
+    let rt = RoutingRuntime::load(path.clone(), gateway.clone()).unwrap();
+    gateway.0.reload_routing_now();
+    for vendor in vendors::NAMES {
+        for section in ["vendors", "health_probe"] {
+            let mut paths = Vec::new();
+            leaves(&rt.current()[section][vendor], "", &mut paths);
+            paths.sort_by_key(|path| path != "/redaction/words");
+            for path in paths {
+                let old = rt.view().await["data"].clone();
+                let previous = old[section][vendor].pointer(&path).unwrap();
+                let key = path.rsplit('/').next().unwrap();
+                let value = alternate(key, previous);
+                let mut patch = value.clone();
+                for field in path[1..].split('/').rev() {
+                    patch = json!({(field):patch});
+                }
+                let response = rt
+                    .put(json!({(section):{(vendor):patch}}))
+                    .await
+                    .unwrap_or_else(|e| panic!("{section}/{vendor}{path}: {e:?}"));
+                assert_eq!(response["applied"], true, "{section}/{vendor}{path}");
+                let current = response[section][vendor].pointer(&path).unwrap();
+                assert_ne!(current, previous, "{section}/{vendor}{path}");
+                for other in vendors::NAMES.into_iter().filter(|&other| other != vendor) {
+                    assert_eq!(
+                        response[section][other], old[section][other],
+                        "{section}/{vendor}{path} changed {other}"
+                    );
+                }
+            }
+        }
+        let presets = rt.view().await["data"]["capacity_presets"][vendor].clone();
+        let mut custom = presets["high_concurrency"].clone();
+        let plan = custom.as_object().unwrap().keys().next().unwrap().clone();
+        custom[&plan]["max_concurrency"] = json!(1);
+        for (expected, values) in [
+            ("high_concurrency", &presets["high_concurrency"]),
+            ("custom", &custom),
+            ("standard", &presets["standard"]),
+        ] {
+            let result=rt.put(json!({"capacity_action":"save","capacity_vendor":vendor,"capacity_defaults":values})).await.unwrap();
+            for other in vendors::NAMES {
+                assert_eq!(
+                    result["capacity_presets"][other]["current"],
+                    if vendor == other {
+                        expected
+                    } else {
+                        "standard"
+                    }
+                );
+            }
+        }
+    }
+    assert_eq!(
+        rt.put(json!({"health_probe":{"google":{"fail_closed":true}}}))
+            .await
+            .unwrap_err()
+            .status,
+        400
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn migration_freezes_legacy_inheritance_before_normalization_and_only_writes_once() {
+    let path = std::env::temp_dir().join(format!("vendor-migration-{}.json", std::process::id()));
+    let sample = json!({"pool":{"strategy":"cache_first","queue_max":17,"session_busy_wait_ms":0},"failover":{"total_retry_deadline_ms":155000,"same_account_retry_max_hop_ms":0},"codex":{"pool":{"strategy":"fill","queue_timeout_ms":3300},"quota":{"account_max_concurrency":7}},"sticky":{"enabled":false},"gemini":{"attach_native_side_requests":false,"pool":{"strategy":null,"max_queue":0},"sticky":{"enabled":true,"ttl_seconds":90}},"health_probe":{"realtime_probe":false,"match":{"max_tokens":20}}});
+    std::fs::write(&path, sample.to_string()).unwrap();
+    let doc = config::load_vendor_routing(&path).unwrap();
+    let first = std::fs::read(&path).unwrap();
+    assert_eq!(doc, config::load_vendor_routing(&path).unwrap());
+    assert_eq!(first, std::fs::read(&path).unwrap());
+    for (name, strategy, queue, sticky, deadline) in [
+        ("anthropic", "cache_first", 17, false, 60000),
+        ("openai", "fill", 17, false, 155000),
+        ("google", "cache_first", 0, true, 60000),
+    ] {
+        let policy = &doc["vendors"][name];
+        assert_eq!(policy["scheduler"]["strategy"], strategy);
+        assert_eq!(policy["scheduler"]["queue_max"], queue);
+        assert_eq!(policy["scheduler"]["same_account_retry_max_hop_ms"], 10000);
+        assert_eq!(policy["session"]["enabled"], sticky);
+        assert_eq!(policy["session"]["session_queue_timeout_ms"], deadline);
+        assert_eq!(
+            policy["session"]["session_overflow_policy"],
+            "spill_immediately"
+        );
+        assert_eq!(doc["health_probe"][name]["realtime_probe"], false);
+        assert_eq!(
+            doc["health_probe"][name]["match"]["max_tokens"].as_f64(),
+            Some(20.)
+        );
+    }
+    assert_eq!(
+        doc["vendors"]["openai"]["scheduler"]["account_max_concurrency"],
+        7
+    );
+    assert_eq!(
+        doc["vendors"]["openai"]["scheduler"]["queue_timeout_ms"],
+        3300
+    );
+    assert_eq!(
+        doc["vendors"]["google"]["scheduler"]["attach_native_side_requests"],
+        false
+    );
+    std::fs::remove_file(path).unwrap();
+}

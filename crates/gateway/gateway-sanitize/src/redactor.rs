@@ -164,6 +164,8 @@ pub struct RedactorConfig {
     /// Detect Emails, Mainland China & international phone numbers, CN 18-digit ID cards (mod-11), and Bank cards (Luhn).
     #[serde(default = "default_true")]
     pub personal: bool,
+    #[serde(default)]
+    pub kinds: std::collections::BTreeMap<String, bool>,
     /// Exact sensitive words to mask.
     #[serde(default)]
     pub words: Vec<String>,
@@ -203,6 +205,7 @@ impl Default for RedactorConfig {
         Self {
             secrets: true,
             personal: true,
+            kinds: Default::default(),
             words: Vec::new(),
             words_any_case: false,
             rules: Vec::new(),
@@ -240,6 +243,9 @@ pub struct NativeRedactor {
 }
 
 impl NativeRedactor {
+    pub fn is_ready(&self) -> bool {
+        self.initialized && self.init_error.is_none()
+    }
     /// Uninitialized redactor: fails closed if `ctx.redaction_enabled == true`.
     pub fn unconfigured() -> Self {
         Self {
@@ -263,6 +269,7 @@ impl NativeRedactor {
         Self::new(RedactorConfig {
             secrets: false,
             personal: false,
+            kinds: Default::default(),
             words: Vec::new(),
             words_any_case: false,
             rules: Vec::new(),
@@ -540,6 +547,7 @@ impl NativeRedactor {
         // 4. Built-in Personal / PII Detectors (CN ID Card mod-11, Bank Card Luhn, Email, Phone)
         if self.config.personal {
             collect_builtin_personal_matches(slice, &mut candidates);
+            collect_panel_personal_matches(slice, &self.config, &mut candidates);
         }
 
         if candidates.is_empty() {
@@ -994,6 +1002,9 @@ fn collect_builtin_secret_matches(slice: &str, out: &mut Vec<CandidateMatch>) {
         });
     }
 }
+
+mod personal;
+use personal::collect_panel_personal_matches;
 
 fn collect_builtin_personal_matches(slice: &str, out: &mut Vec<CandidateMatch>) {
     // 1. Emails (with false-positive guards for `git@`, `example.com`, `@2x.png`, URL authority)
