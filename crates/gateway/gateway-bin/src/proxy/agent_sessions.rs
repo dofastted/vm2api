@@ -352,7 +352,8 @@ async fn handle_agent_sessions_http_inner(
     let log_cfg = resolve_request_log(&routing, &parts.headers);
     let mut body_json = body_json;
     let redaction =
-        match crate::native_redaction::NativeRedaction::prepare(&routing.raw, &mut body_json) {
+        match crate::native_redaction::NativeRedaction::prepare_agent(&routing.raw, &mut body_json)
+        {
             Ok(redaction) => redaction,
             Err(()) => {
                 return localized_error_response(

@@ -15,12 +15,19 @@ pub(crate) struct NativeRedaction {
 }
 
 impl NativeRedaction {
-    pub(crate) fn prepare(routing: &Value, body: &mut Value) -> Result<Self, ()> {
-        let mut context = Self::default();
+    pub(crate) fn prepare_agent(routing: &Value, body: &mut Value) -> Result<Self, ()> {
         if routing["redaction"]["enabled"] != true {
-            return Ok(context);
+            return Ok(Self::default());
         }
         let (_, engine) = gateway_upstream::build_redactor_from_routing(routing);
+        // CRAG retains past turns. Only this request owns the inverse map, so a
+        // previous turn's token must never refer to a new value on this turn.
+        let nonce = uuid::Uuid::new_v4().as_u128();
+        Self::prepare_json(engine.with_request_nonce(nonce), body)
+    }
+
+    fn prepare_json(engine: NativeRedactor, body: &mut Value) -> Result<Self, ()> {
+        let mut context = Self::default();
         // Preserve the authorized model and transport identifiers even when a
         // custom literal also matches them. All other fields can carry content.
         let object = body.as_object_mut().ok_or(())?;
@@ -50,7 +57,8 @@ impl NativeRedaction {
             return Ok((Self::default(), bytes.into()));
         }
         let mut body = serde_json::from_slice(&bytes).map_err(|_| ())?;
-        let ctx = Self::prepare(routing, &mut body)?;
+        let (_, engine) = gateway_upstream::build_redactor_from_routing(routing);
+        let ctx = Self::prepare_json(engine, &mut body)?;
         if !ctx.ids.has_redactions() {
             return Ok((ctx, bytes.into()));
         }
@@ -234,4 +242,56 @@ fn tail_delta(stop: &Value, index: u64, channel: &str, tail: String) -> Value {
         frame["session_id"] = session.clone();
     }
     frame
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_restores_only_current_turn_in_text_and_tool_arguments() {
+        let secret = "second-\"value";
+        let routing = json!({"redaction":{"enabled":true,"words":["first-value",secret,"REDACT"]}});
+        let mut first = json!({"prompt":"first-value"});
+        let first_turn = NativeRedaction::prepare_agent(&routing, &mut first).unwrap();
+        let old = first["prompt"].as_str().unwrap();
+        assert!(old.starts_with("[[KIN_REDACT_"));
+        drop(first_turn);
+
+        let mut second =
+            json!({"prompt":secret, "initialize":{"systemPrompt":secret}, "history":old});
+        let mut current = NativeRedaction::prepare_agent(&routing, &mut second).unwrap();
+        let new = second["prompt"].as_str().unwrap();
+        assert_ne!(old, new);
+        assert_eq!(second["initialize"]["systemPrompt"], new);
+        assert_eq!(second["history"], old);
+        let mut reply = json!({"result":[old,new]});
+        current.restore(&mut reply);
+        assert_eq!(reply["result"], json!([old, secret]));
+
+        let args = json!({"prior":old, "current":new}).to_string();
+        let (left, right) = args.split_at(args.find(new).unwrap() + new.len() - 3);
+        let mut joined = String::new();
+        for part in [left, right] {
+            let event = json!({"type":"stream_event", "event":{
+                "type":"content_block_delta", "index":1,
+                "delta":{"type":"input_json_delta", "partial_json":part}
+            }});
+            for frame in current.frames(event.to_string().into()) {
+                let decoded: Value = serde_json::from_slice(&frame).unwrap();
+                joined.push_str(decoded["event"]["delta"]["partial_json"].as_str().unwrap());
+            }
+        }
+        assert_eq!(
+            serde_json::from_str::<Value>(&joined).unwrap(),
+            json!({"prior":old,"current":secret})
+        );
+
+        let mut clean = json!({"prompt":old});
+        let clean_turn = NativeRedaction::prepare_agent(&routing, &mut clean).unwrap();
+        assert!(!clean_turn.has_redactions());
+        let mut reply = json!({"result":old});
+        clean_turn.restore(&mut reply);
+        assert_eq!(reply["result"], old);
+    }
 }

@@ -72,6 +72,10 @@
 
 三家使用原 `redaction` 对象的相同字段与校验。`enabled=false`、`secrets=true`、`personal=true`、`wordsAnyCase=false` 为开关，`words=[]`、`allow=[]` 为字符串数组，`rules=[]` 为规则数组，`kinds={}` 为分类开关。读取方为 gateway-upstream 原生脱敏器，统一推理路径按目标厂牌选用。
 
+原生 Agent Sessions（`/v1/agent/sessions`）使用 `vendors.anthropic.redaction`，Google Interactions（`interactions:createPerUserQuota` 及其别名）使用 `vendors.google.redaction`。两者都支持请求脱敏和流式、非流式成功响应还原。
+
+Agent Sessions 每次请求使用独立的随机代号，同一次请求的重试和换号复用代号。网关只在本次请求内保留还原映射。模型引用前几轮的敏感值时，客户端会看到当时的代号。统一推理和 Google Interactions 每次仍从 1 开始编号，便于复用相同的提示词前缀。
+
 ## 套餐容量
 
 GET 和容量操作的回执包含 `data.capacity_presets.<厂牌>`，其中 `standard`、`high_concurrency` 各为本家套餐行组成的对象，可直接作为 `capacity_defaults` 保存。`current` 取 `standard`、`high_concurrency` 或 `custom`，按当前值逐项比较。标准取自 `config/capacity-defaults.json`，高并发仅将 `max_concurrency`、`session_slots`、`max_sessions`、`max_subagents_per_session` 乘二，按 `capacity::validate` 的字段上限截断，其他字段沿用标准值。套装选择只写具体数值。

@@ -803,10 +803,13 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
             }
             assert_eq!(status, StatusCode::OK, "{path} {text}");
             let wire = google_hits.lock().unwrap().last().unwrap().2.clone();
-            assert_eq!(
-                wire["input"].as_str().unwrap().contains("REDACT"),
-                vendor == "google"
-            );
+            if vendor == "google" {
+                let prefix = if failure { "fail" } else { "echo" };
+                assert_eq!(wire["input"], format!("{prefix}:[[KIN_REDACT_0001]]"));
+                assert_eq!(wire["system_instruction"], "[[KIN_REDACT_0002]]");
+            } else {
+                assert_eq!(wire["input"], input);
+            }
             assert!(!text.contains("SYN_PLAN_INJECTED_123"));
             assert_eq!(
                 wire["system_instruction"]
