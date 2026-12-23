@@ -11,6 +11,8 @@ import type { SchedulerPool } from '@/types/panel-pools'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/lib/api'
+import type { GeminiInventory } from '@/features/import/gemini-environments'
+import { geminiInventoryOptions } from '@/features/import/gemini-operations'
 import {
   listSchedulerPools,
   POOLS_BACKEND_NOT_READY,
@@ -690,6 +692,69 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
     expect(html).toContain('7D 7%')
     expect(html).not.toContain('5H 0.42%')
     expect(html).not.toContain('不可用（已隔离，不接流量）')
+  })
+
+  it('shows Google members with the machine-page account status while other members keep scheduler reasons', () => {
+    const qc = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false, staleTime: Number.POSITIVE_INFINITY },
+      },
+    })
+    const env = (id: string, health: Record<string, unknown>) => ({
+      id,
+      name: id,
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      models: [],
+      availability_state: 'unavailable',
+      unschedulable_reason: 'offline',
+      account_health: health,
+    })
+    qc.setQueryData(geminiInventoryOptions().queryKey, {
+      environments: [
+        env('g-quota', { status: 'restricted', reason: 'QUOTA_EXHAUSTED' }),
+        env('g-proxy', {
+          status: 'initializing',
+          runtime_fault: 'gemini_proxy_unavailable',
+        }),
+      ],
+    } as unknown as GeminiInventory)
+    const member = (node_type: string, node_id: string) => ({
+      node_type,
+      node_id,
+      node_key: `${node_type}:${node_id}`,
+      member_role: 'active',
+      enabled: true,
+      healthy: false,
+      availability_state: 'unavailable',
+      unavailable_reasons: ['offline'],
+      unschedulable_reason: 'offline',
+    })
+    const pool = {
+      id: 'pool-mixed',
+      slug: 'mixed',
+      name: 'Mixed',
+      enabled: true,
+      members: [
+        member('gemini_env', 'g-quota'),
+        member('gemini_env', 'g-proxy'),
+        member('claude_vm', 'vm-off'),
+      ],
+    } as unknown as SchedulerPool
+
+    const html = renderToStaticMarkup(
+      createElement(
+        QueryClientProvider,
+        { client: qc },
+        createElement(PoolMembersTab, { pool, allPools: [pool] })
+      )
+    )
+
+    expect(html).toContain('受限 · QUOTA_EXHAUSTED')
+    expect(html).toContain('运行故障 · 绑定代理不可用')
+    // 只有 Claude 成员还显示调度器的粗粒度原因。
+    expect(html.match(/不可用 · offline/g)).toHaveLength(1)
+    expect(html.match(/已离线/g)).toHaveLength(1)
   })
 
   it('preserves unsaved member edits across same-pool live refetches while resetting on pool switch', () => {

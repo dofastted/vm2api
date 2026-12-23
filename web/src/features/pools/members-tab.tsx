@@ -10,6 +10,7 @@ import type {
   SchedulerPoolMemberInput,
 } from '@/types/panel-pools'
 import type { Vm } from '@/types/panel-vm'
+import type { StatusTone } from '@/types/status'
 import {
   AlertTriangle,
   Ban,
@@ -21,6 +22,10 @@ import {
   Trash2,
 } from 'lucide-react'
 import { toast } from 'sonner'
+import {
+  geminiAccountStatus,
+  geminiHostBlocker,
+} from '@/lib/gemini-account-status'
 import { geminiPlanLabel } from '@/lib/gemini-plan'
 import { cn } from '@/lib/utils'
 import {
@@ -58,9 +63,13 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/confirm-dialog'
+import { StatusMark } from '@/components/status-mark'
 import { apiEndpointsQueryOptions } from '@/features/api-endpoints/queries'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
-import { geminiInventoryOptions } from '@/features/import/gemini-operations'
+import {
+  geminiInventoryOptions,
+  geminiPayloadIssue,
+} from '@/features/import/gemini-operations'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 import { replacePoolMembers, unrestSchedulerNode } from './api'
 import { WeightTierBadge } from './pool-badges'
@@ -281,6 +290,28 @@ export function PoolMembersTab({
     () => new Map(candidates.map((c) => [c.node_key, c])),
     [candidates]
   )
+  // Google 成员的状态与机器页同源：都由 geminiAccountStatus() 读 account_health 得出。
+  const geminiStatusMap = useMemo(() => {
+    const inventory = geminiQ.data
+    const payloadIssue = geminiPayloadIssue(inventory)
+    const out = new Map<string, { tone: StatusTone; reason: string | null }>()
+    for (const env of inventory?.environments || []) {
+      const status = geminiAccountStatus(
+        env,
+        geminiHostBlocker(env, inventory, payloadIssue)
+      )
+      // 运行故障的文案已带原因；可用、调度关不需要原因。
+      const reason =
+        status.tone.key === 'cool'
+          ? status.restrictReason
+          : status.tone.key === 'reauth_required' ||
+              status.tone.key === 'pending'
+            ? status.blocker
+            : null
+      out.set(env.id, { tone: status.tone, reason })
+    }
+    return out
+  }, [geminiQ.data])
 
   const [draft, setDraft] = useState<SchedulerPoolMember[]>(
     () => pool.members || []
@@ -627,6 +658,10 @@ export function PoolMembersTab({
                     isCooling || row.sinkSeq > 0 || !row.healthy || isRestricted
                   const rowLabel =
                     row.member.name || row.candidate?.name || row.member.node_id
+                  const geminiStatus =
+                    row.member.node_type === 'gemini_env'
+                      ? geminiStatusMap.get(row.member.node_id)
+                      : undefined
                   const subWeightId = `pool-member-subweight-${safeDomToken(row.key)}`
                   return (
                     <div
@@ -661,7 +696,7 @@ export function PoolMembersTab({
                               429 下沉 #{row.sinkSeq}
                             </Badge>
                           ) : null}
-                          {isCooling ? (
+                          {!geminiStatus && isCooling ? (
                             <Badge
                               variant='destructive'
                               className='text-[10px]'
@@ -670,7 +705,24 @@ export function PoolMembersTab({
                               冷却中
                             </Badge>
                           ) : null}
-                          {isRestricted && !isCooling ? (
+                          {geminiStatus ? (
+                            <span
+                              className='inline-block max-w-[260px] truncate align-middle'
+                              title={geminiStatus.reason ?? undefined}
+                            >
+                              <StatusMark
+                                tone={
+                                  geminiStatus.reason
+                                    ? {
+                                        ...geminiStatus.tone,
+                                        label: `${geminiStatus.tone.text} · ${geminiStatus.reason}`,
+                                      }
+                                    : geminiStatus.tone
+                                }
+                              />
+                            </span>
+                          ) : null}
+                          {!geminiStatus && isRestricted && !isCooling ? (
                             <Badge
                               variant='outline'
                               className='border-amber-500/50 bg-amber-500/15 text-[10px] text-amber-800 dark:text-amber-200'
@@ -679,7 +731,7 @@ export function PoolMembersTab({
                               受限 · {restrictReasonText}
                             </Badge>
                           ) : null}
-                          {isUnavailable ? (
+                          {!geminiStatus && isUnavailable ? (
                             <Badge
                               variant='destructive'
                               className='max-w-[260px] truncate text-[10px]'
