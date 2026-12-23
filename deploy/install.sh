@@ -655,13 +655,32 @@ guide_auth_error() {
   echo ""
 }
 
+# Compose's environment overrides HOST from env_file. Ask the running container.
+panel_base_url() {
+  local port="${1:-$DEFAULT_PORT}" container host
+  container="$(control_container)"
+  if [ "$container" = "$SERVICE_NAME" ]; then
+    container="${VM2API_CONTAINER_NAME:-$(env_get VM2API_CONTAINER_NAME)}"
+  fi
+  host="$(docker inspect --format '{{if .State.Running}}{{range .Config.Env}}{{if eq (index (split . "=") 0) "HOST"}}{{.}}{{end}}{{end}}{{end}}' \
+    "${container:-$SERVICE_NAME}" 2>/dev/null || true)"
+  host="${host#HOST=}"
+  host="${host#"${host%%[![:space:]]*}"}"
+  host="${host%"${host##*[![:space:]]}"}"
+  case "$host" in
+    ''|0.0.0.0|::|'[::]') host=127.0.0.1 ;;
+    '['*']') ;;
+    *:*) host="[$host]" ;;
+  esac
+  printf 'http://%s:%s\n' "$host" "$port"
+}
+
 print_login_banner() {
-  local port
-  port="$(env_get PORT)"
-  port="${port:-$DEFAULT_PORT}"
+  local base
+  base="$(panel_base_url "$(env_get PORT)")"
   echo ""
-  info "管理台登录: http://127.0.0.1:${port}/cc#/login"
-  info "探活:       curl -sS --noproxy '*' http://127.0.0.1:${port}/health"
+  info "管理台登录: ${base}/cc#/login"
+  info "探活:       curl -sS --noproxy '*' ${base}/health"
   info "管理台账号: ${DEFAULT_ADMIN_USER}"
   if [ "${WROTE_GENERATED_PASSWORD:-0}" = 1 ]; then
     info "本次已生成随机密码（未打印到终端或日志）"
@@ -819,15 +838,14 @@ ensure_env() {
 }
 
 wait_health() {
-  local port url i
-  port="$(grep -E '^PORT=' "${INSTALL_DIR}/.env" 2>/dev/null | tail -n1 | cut -d= -f2- || true)"
-  port="${port:-$DEFAULT_PORT}"
-  url="http://127.0.0.1:${port}/health"
+  local base url i
+  base="$(panel_base_url "$(env_get PORT)")"
+  url="${base}/health"
   info "等待控制面 ${url}"
   for i in $(seq 1 45); do
     if curl -fsS --noproxy '*' "$url" >/dev/null 2>&1; then
       ok "探活通过"
-      wait_panel_ready "$port"
+      wait_panel_ready "$base"
       return
     fi
     sleep 2
@@ -841,8 +859,7 @@ wait_health() {
 # (node_control_plane_unreachable) or 503 while it starts. Any other status, 401 included, means
 # the panel is serving, so the slot refresh and panel calls that follow do not race it (#4513).
 wait_panel_ready() {
-  local port="$1" url code i
-  url="http://127.0.0.1:${port}/api/panel/version"
+  local url="$1/api/panel/version" code i
   for i in $(seq 1 45); do
     code="$(curl -sS --noproxy '*' -m 3 -o /dev/null -w '%{http_code}' "$url" 2>/dev/null || true)"
     case "$code" in
@@ -865,9 +882,9 @@ read_env_key() {
 }
 
 pause_schedulable_slots() {
-  local key="$1" port="$2" response
+  local key="$1" base="$2" response
   info "暂停可调度槽，等待在途请求"
-  response="$(curl -fsS -X POST "http://127.0.0.1:${port}/api/panel/vms/schedule/hold" \
+  response="$(curl -fsS --noproxy '*' -X POST "${base}/api/panel/vms/schedule/hold" \
     -H "Authorization: Bearer ${key}" \
     -H "Content-Type: application/json" \
     -d '{"reason":"kernel_update"}')" || return 1
@@ -881,8 +898,8 @@ raise SystemExit(0 if d.get("ok") else 1)'
 }
 
 resume_schedulable_slots() {
-  local key="$1" port="$2" response
-  response="$(curl -fsS -X POST "http://127.0.0.1:${port}/api/panel/vms/schedule/resume" \
+  local key="$1" base="$2" response
+  response="$(curl -fsS --noproxy '*' -X POST "${base}/api/panel/vms/schedule/resume" \
     -H "Authorization: Bearer ${key}" \
     -H "Content-Type: application/json" \
     -d '{"reason":"kernel_update"}')" || return 1
@@ -895,18 +912,17 @@ raise SystemExit(0 if d.get("ok") else 1)'
 }
 
 sync_wrap_cli() {
-  local key port response probe
+  local key base response probe
   key="$(read_env_key VM2API_API_KEY || true)"
   key="${key:-$(read_env_key KIN_API_KEY || true)}"
-  port="$(read_env_key PORT)"
-  port="${port:-$DEFAULT_PORT}"
+  base="$(panel_base_url "$(read_env_key PORT)")"
   if [ -z "$key" ]; then
     warn "没有 VM2API_API_KEY，跳过 wrap-cli/sync。可稍后："
-    echo "  curl -sS -X POST http://127.0.0.1:${port}/api/panel/wrap-cli/sync -H \"Authorization: Bearer \$VM2API_API_KEY\" -H 'Content-Type: application/json' -d '{\"restart\":true}'"
+    echo "  curl -sS --noproxy '*' -X POST ${base}/api/panel/wrap-cli/sync -H \"Authorization: Bearer \$VM2API_API_KEY\" -H 'Content-Type: application/json' -d '{\"restart\":true}'"
     return 1
   fi
   info "检查本机槽和集群槽的 kernel、cli-node 是否变化"
-  response="$(curl -fsS -X POST "http://127.0.0.1:${port}/api/panel/wrap-cli/sync" \
+  response="$(curl -fsS --noproxy '*' -X POST "${base}/api/panel/wrap-cli/sync" \
     -H "Authorization: Bearer ${key}" \
     -H "Content-Type: application/json" \
     -d '{"restart":false}')" || return 1
@@ -924,13 +940,13 @@ print("1" if changed else "0")')" || return 1
     ok "槽内二进制未变化，跳过停调度和重启"
     return 0
   fi
-  pause_schedulable_slots "$key" "$port" || { resume_schedulable_slots "$key" "$port" || true; return 1; }
+  pause_schedulable_slots "$key" "$base" || { resume_schedulable_slots "$key" "$base" || true; return 1; }
   info "二进制已变化，更新本机槽并重建变化的集群槽镜像"
-  response="$(curl -fsS -X POST "http://127.0.0.1:${port}/api/panel/wrap-cli/sync" \
+  response="$(curl -fsS --noproxy '*' -X POST "${base}/api/panel/wrap-cli/sync" \
     -H "Authorization: Bearer ${key}" \
     -H "Content-Type: application/json" \
-    -d '{"restart":true}')" || { resume_schedulable_slots "$key" "$port" || true; return 1; }
-  resume_schedulable_slots "$key" "$port" || return 1
+    -d '{"restart":true}')" || { resume_schedulable_slots "$key" "$base" || true; return 1; }
+  resume_schedulable_slots "$key" "$base" || return 1
   printf '%s' "$response" | python3 -c 'import json, sys
 d = json.load(sys.stdin)
 r = d.get("data") or {}
@@ -2740,14 +2756,13 @@ wait_local_service_ready() {
 }
 
 verify_db_runtime() {
-  local key port metrics
+  local key base metrics
   key="$(env_get VM2API_API_KEY)"
   key="${key:-$(env_get KIN_API_KEY)}"
   [ -n "$key" ] || return 0
   command -v python3 >/dev/null 2>&1 || return 0
-  port="$(env_get PORT)"
-  port="${port:-$DEFAULT_PORT}"
-  metrics="$(curl -fsS --noproxy '*' -H "Authorization: Bearer ${key}" "http://127.0.0.1:${port}/api/panel/database/metrics" 2>/dev/null || true)"
+  base="$(panel_base_url "$(env_get PORT)")"
+  metrics="$(curl -fsS --noproxy '*' -H "Authorization: Bearer ${key}" "${base}/api/panel/database/metrics" 2>/dev/null || true)"
   [ -n "$metrics" ] || return 0
   printf '%s' "$metrics" | python3 -c 'import json, sys
 try:
@@ -3570,7 +3585,7 @@ cmd_changelog() {
 }
 
 cmd_status() {
-  local current port
+  local current base
   current="$(local_version)"
   echo "目录:    ${INSTALL_DIR}"
   echo "版本:    ${current}"
@@ -3592,10 +3607,9 @@ cmd_status() {
   if command -v docker >/dev/null 2>&1; then
     docker ps --filter "name=${SERVICE_NAME}" --format '容器:    {{.Names}}  {{.Status}}' || true
   fi
-  port="$(read_env_key PORT 2>/dev/null || true)"
-  port="${port:-$DEFAULT_PORT}"
-  if curl -fsS --noproxy '*' "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
-    echo "探活:    ok  http://127.0.0.1:${port}/health"
+  base="$(panel_base_url "$(env_get PORT)")"
+  if curl -fsS --noproxy '*' "${base}/health" >/dev/null 2>&1; then
+    echo "探活:    ok  ${base}/health"
   else
     echo "探活:    down"
   fi
