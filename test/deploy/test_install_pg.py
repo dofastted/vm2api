@@ -527,6 +527,109 @@ compose() {
         self.assertEqual(self.calls(), [])
 
 
+class ImageUpgradeAbortTests(unittest.TestCase):
+    """An image upgrade that stops before changing any container leaves the deployment as it was."""
+
+    OLD = {
+        "VERSION": "1.2.6\n",
+        "docker-compose.yml": "services:\n  vm2api: {} # old\n",
+        "deploy/install.sh": "old installer\n",
+        ".env": "VM2API_IMAGE_TAG=v1.2.6\nKEEP=operator\nVM2API_DB_DRIVER=postgres\n",
+    }
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="vm2api image upgrade ")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name) / "installed"
+        for name, content in self.OLD.items():
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / name).write_text(content)
+
+    def run_cli(self, body="cmd_upgrade", **env):
+        return run_defs(
+            """
+INSTALL_DIR="$TEST_INSTALL_DIR"
+TARGET_VERSION=v1.2.7
+need_root() { :; }
+require_cmds() { :; }
+resolve_host_arch() { HOST_ARCH=amd64; }
+print_banner() { :; }
+print_login_banner() { :; }
+latest_release_tag() { echo v1.2.7; }
+release_notes() { :; }
+print_changelog_slice() { :; }
+prepare_arm64_host() { :; }
+prepare_crag_host() { :; }
+prepare_docker_crag_apparmor() { :; }
+prepare_gemini_host() { :; }
+resolve_local_db_ports() { :; }
+need_local_pg() { return 1; }
+need_local_redis() { return 1; }
+need_local_redis_state() { return 1; }
+wait_health() { :; }
+verify_db_runtime() { :; }
+refresh_slot_services() { :; }
+run_upgrade_vm_maintain() { :; }
+SYNC_WRAP=0
+fetch_file() {
+  case "$2" in
+    VERSION) printf '1.2.7\\n' > "$3" ;;
+    docker-compose.yml) printf 'services:\\n  vm2api: {} # new\\n' > "$3" ;;
+    *) printf 'new %s\\n' "$2" > "$3" ;;
+  esac
+}
+node_preflight() { return "${TEST_PREFLIGHT:-0}"; }
+compose() {
+  case "$1" in
+    pull) return "${TEST_FAIL_PULL:-0}" ;;
+    up) return "${TEST_FAIL_UP:-0}" ;;
+  esac
+}
+""" + body,
+            {"TEST_INSTALL_DIR": str(self.root), **env},
+        )
+
+    def assert_untouched(self, res):
+        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+        for name, content in self.OLD.items():
+            self.assertEqual((self.root / name).read_text(), content, name)
+        self.assertFalse((self.root / "CHANGELOG.md").exists())
+        self.assertFalse((self.root / "docker-compose.yml.bak").exists())
+
+    def test_old_node_settings_leave_the_old_release_reported_and_upgradable(self):
+        self.assert_untouched(self.run_cli(TEST_PREFLIGHT="1"))
+        check = self.run_cli("cmd_check")
+        self.assertIn("当前: 1.2.6", check.stdout)
+        self.assertNotIn("已是最新", check.stdout + check.stderr)
+
+        res = self.run_cli()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual((self.root / "VERSION").read_text(), "1.2.7\n")
+        self.assertIn("VM2API_IMAGE_TAG=v1.2.7", (self.root / ".env").read_text())
+
+    def test_failed_image_pull_restores_the_deployment_files(self):
+        self.assert_untouched(self.run_cli(TEST_FAIL_PULL="1"))
+
+    def test_failed_host_preparation_restores_the_deployment_files(self):
+        self.assert_untouched(self.run_cli("prepare_crag_host() { return 1; }\ncmd_upgrade"))
+
+    def test_failed_recreation_keeps_the_target_release(self):
+        res = self.run_cli(TEST_FAIL_UP="1")
+        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual((self.root / "VERSION").read_text(), "1.2.7\n")
+        self.assertIn("VM2API_IMAGE_TAG=v1.2.7", (self.root / ".env").read_text())
+
+    def test_failed_migration_restores_the_release_and_leaves_env_to_the_migrator(self):
+        res = self.run_cli(
+            "has_unmigrated_sqlite() { return 0; }\nAUTO_MIGRATE=1\nTARGET_VERSION=v2.0.251\n"
+            'cmd_db_migrate() { env_set MIGRATOR_WROTE 1; return 1; }\ncmd_upgrade'
+        )
+        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+        for name in ("VERSION", "docker-compose.yml", "deploy/install.sh"):
+            self.assertEqual((self.root / name).read_text(), self.OLD[name], name)
+        self.assertIn("MIGRATOR_WROTE=1", (self.root / ".env").read_text())
+
+
 class InstallPgWrapperRoutingTests(unittest.TestCase):
     def run_wrapper(self, setup_dir: Path, extra_args: list[str]) -> list[str]:
         with tempfile.TemporaryDirectory() as wrapper_dir:
