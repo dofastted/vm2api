@@ -2947,15 +2947,13 @@ sync_crag_debian13_os() {
   if [ -n "${VM2API_PAYLOAD_BASE_URL:-}" ]; then
     docker_exec+=(-e "VM2API_PAYLOAD_BASE_URL=${VM2API_PAYLOAD_BASE_URL}")
   fi
-  local container
-  container="$(control_container)"
-  docker_exec+=("$container")
+  docker_exec+=("$SERVICE_NAME")
   local -a sync=()
   if command -v docker >/dev/null 2>&1 &&
-    [ "$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || true)" = true ]; then
-    if gateway_has_ops_cli "$container"; then
+    [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ]; then
+    if gateway_has_ops_cli "$SERVICE_NAME"; then
       sync=("$GATEWAY_CLI" crag-os-sync --dest=/opt/vm2api --manifest=/opt/vm2api/deploy/payload.json --if-pinned)
-    elif docker exec "$container" test -f /opt/vm2api/scripts/fetch-payload.mjs >/dev/null 2>&1; then
+    elif docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/fetch-payload.mjs >/dev/null 2>&1; then
       sync=(node /opt/vm2api/scripts/fetch-payload.mjs
         --dest /opt/vm2api --manifest /opt/vm2api/deploy/payload.json --crag-debian13 --if-pinned)
     fi
@@ -2982,7 +2980,7 @@ sync_crag_debian13_os() {
       --dest "${INSTALL_DIR}" --manifest "${INSTALL_DIR}/deploy/payload.json" --crag-debian13 --if-pinned
     return $?
   fi
-  err "控制面容器 ${container} 未运行（且本机缺少 Node 18.3+ 或 scripts/fetch-payload.mjs），无法同步 crag-debian13 OS 资产"
+  err "控制面容器 ${SERVICE_NAME} 未运行（且本机缺少 Node 18.3+ 或 scripts/fetch-payload.mjs），无法同步 crag-debian13 OS 资产"
   return 1
 }
 
@@ -3019,15 +3017,13 @@ except Exception:
 sync_crag_protocol_spec() {
   local src="" tmp_src="" dest="${INSTALL_DIR}/share/crag/kernels/v2/protocol-spec.json"
   local src_ver="" dst_ver="" tmp_dest=""
-  local container
-  container="$(control_container)"
   if [ -f "${INSTALL_DIR}/config/claude-code-spec.json" ]; then
     src="${INSTALL_DIR}/config/claude-code-spec.json"
   elif [ -f "${INSTALL_DIR}/src/config/claude-code-spec.json" ]; then
     src="${INSTALL_DIR}/src/config/claude-code-spec.json"
-  elif [ "$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || true)" = true ]; then
+  elif [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ]; then
     tmp_src="$(mktemp "${INSTALL_DIR}/.claude-code-spec.XXXXXX")" || return 0
-    if docker exec "$container" cat /opt/vm2api/image-config/claude-code-spec.json > "$tmp_src" 2>/dev/null \
+    if docker exec "$SERVICE_NAME" cat /opt/vm2api/image-config/claude-code-spec.json > "$tmp_src" 2>/dev/null \
       && [ -s "$tmp_src" ]; then
       src="$tmp_src"
     else
@@ -3071,15 +3067,13 @@ cmd_update_crag() {
     err "crag-update 需要更新槽内运行二进制，不能与 --no-start 一起使用"
     return 1
   fi
-  local container
-  container="$(control_container)"
-  if [ "$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || true)" = true ]; then
+  if [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ]; then
     local -a OPS
-    if ! ops_argv "$container" update-crag; then
-      err "控制面容器 ${container} 中没有 update-crag，请先升级控制面版本"
+    if ! ops_argv "$SERVICE_NAME" update-crag; then
+      err "控制面容器 ${SERVICE_NAME} 中没有 update-crag，请先升级控制面版本"
       return 1
     fi
-    docker exec "$container" "${OPS[@]}" /opt/vm2api "$CRAG_TARGET_VERSION" || return $?
+    docker exec "$SERVICE_NAME" "${OPS[@]}" /opt/vm2api "$CRAG_TARGET_VERSION" || return $?
     sync_crag_protocol_spec
     return
   fi
@@ -3118,15 +3112,13 @@ cmd_fleet_reconcile() {
   if [ "$RECONCILE_DRY_RUN" != 1 ]; then
     refresh_kvm_runner_images
   fi
-  local container
-  container="$(control_container)"
-  if [ "$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || true)" != true ]; then
-    err "控制面容器 ${container} 未运行，请先启动控制面后执行 fleet-reconcile"
+  if [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" != true ]; then
+    err "控制面容器 ${SERVICE_NAME} 未运行，请先启动控制面后执行 fleet-reconcile"
     return 1
   fi
   local -a OPS
-  if ! ops_argv "$container" fleet-services; then
-    err "控制面容器 ${container} 中没有 fleet-services，请先升级控制面版本"
+  if ! ops_argv "$SERVICE_NAME" fleet-services; then
+    err "控制面容器 ${SERVICE_NAME} 中没有 fleet-services，请先升级控制面版本"
     return 1
   fi
   local -a args=("${OPS[@]}" /opt/vm2api --reconcile)
@@ -3135,7 +3127,7 @@ cmd_fleet_reconcile() {
   [ "$RECONCILE_RECREATE_OUTDATED" = 1 ] && args+=(--recreate-outdated)
   [ -n "$CRAG_TARGET_VERSION" ] && args+=("--crag-tag=${CRAG_TARGET_VERSION}")
   [ -n "$RECONCILE_COMPONENTS" ] && args+=("--components=${RECONCILE_COMPONENTS}")
-  docker exec "$container" "${args[@]}"
+  docker exec "$SERVICE_NAME" "${args[@]}"
 }
 
 cmd_vm_maintain() {
