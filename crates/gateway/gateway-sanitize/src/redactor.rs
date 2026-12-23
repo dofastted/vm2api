@@ -28,8 +28,8 @@ use std::sync::LazyLock;
 /// Default per-slice byte limit (32 MiB, matching `bin/kin-redact` `DefaultMaxBodyBytes`).
 pub const DEFAULT_REDACT_MAX_SLICE_BYTES: usize = 32 * 1024 * 1024;
 
-/// Maximum bytes held across SSE chunks while waiting for a split placeholder suffix.
-const MAX_PLACEHOLDER_HOLD_BYTES: usize = 64;
+/// Include room for a 24-byte panel label, the counter and a UUID suffix.
+const MAX_PLACEHOLDER_HOLD_BYTES: usize = 96;
 
 /// Static literal secret rule for deterministic native redaction.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -164,6 +164,8 @@ pub struct RedactorConfig {
     /// Detect Emails, Mainland China & international phone numbers, CN 18-digit ID cards (mod-11), and Bank cards (Luhn).
     #[serde(default = "default_true")]
     pub personal: bool,
+    #[serde(default)]
+    pub kinds: std::collections::BTreeMap<String, bool>,
     /// Exact sensitive words to mask.
     #[serde(default)]
     pub words: Vec<String>,
@@ -203,6 +205,7 @@ impl Default for RedactorConfig {
         Self {
             secrets: true,
             personal: true,
+            kinds: Default::default(),
             words: Vec::new(),
             words_any_case: false,
             rules: Vec::new(),
@@ -234,18 +237,29 @@ pub struct NativeRedactor {
     initialized: bool,
     init_error: Option<String>,
     config: RedactorConfig,
+    request_nonce: Option<u128>,
     compiled_custom: Vec<CompiledCustomEntry>,
     allow_set: HashSet<String>,
     panel_allow: HashSet<String>,
 }
 
 impl NativeRedactor {
+    /// Scope placeholders to one request when the upstream retains masked history.
+    pub fn with_request_nonce(mut self, nonce: u128) -> Self {
+        self.request_nonce = Some(nonce);
+        self
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.initialized && self.init_error.is_none()
+    }
     /// Uninitialized redactor: fails closed if `ctx.redaction_enabled == true`.
     pub fn unconfigured() -> Self {
         Self {
             initialized: false,
             init_error: None,
             config: RedactorConfig::default(),
+            request_nonce: None,
             compiled_custom: Vec::new(),
             allow_set: HashSet::new(),
             panel_allow: HashSet::new(),
@@ -263,6 +277,7 @@ impl NativeRedactor {
         Self::new(RedactorConfig {
             secrets: false,
             personal: false,
+            kinds: Default::default(),
             words: Vec::new(),
             words_any_case: false,
             rules: Vec::new(),
@@ -283,6 +298,7 @@ impl NativeRedactor {
                 initialized: true,
                 init_error: Some("redactor max_slice_bytes must be > 0".to_owned()),
                 config,
+                request_nonce: None,
                 compiled_custom: Vec::new(),
                 allow_set: HashSet::new(),
                 panel_allow: HashSet::new(),
@@ -434,6 +450,7 @@ impl NativeRedactor {
             initialized: true,
             init_error,
             config,
+            request_nonce: None,
             compiled_custom,
             allow_set,
             panel_allow,
@@ -540,6 +557,7 @@ impl NativeRedactor {
         // 4. Built-in Personal / PII Detectors (CN ID Card mod-11, Bank Card Luhn, Email, Phone)
         if self.config.personal {
             collect_builtin_personal_matches(slice, &mut candidates);
+            collect_panel_personal_matches(slice, &self.config, &mut candidates);
         }
 
         if candidates.is_empty() {
@@ -742,9 +760,15 @@ impl NativeRedactor {
         loop {
             let n = *counter;
             *counter += 1;
-            let candidate = match self.config.placeholder_style {
-                PlaceholderStyle::KinDoubleBracket => format!("[[KIN_REDACT_{n:04}]]"),
-                PlaceholderStyle::BracketLabeled => format!("[REDACTED_{label}_{n}]"),
+            let candidate = match (self.config.placeholder_style, self.request_nonce) {
+                (PlaceholderStyle::KinDoubleBracket, None) => format!("[[KIN_REDACT_{n:04}]]"),
+                (PlaceholderStyle::BracketLabeled, None) => format!("[REDACTED_{label}_{n}]"),
+                (PlaceholderStyle::KinDoubleBracket, Some(nonce)) => {
+                    format!("[[KIN_REDACT_{n:04}_{nonce:032X}]]")
+                }
+                (PlaceholderStyle::BracketLabeled, Some(nonce)) => {
+                    format!("[REDACTED_{label}_{n}_{nonce:032X}]")
+                }
             };
             if id_map.secret_for_placeholder(&candidate).is_none() {
                 return candidate;
@@ -855,7 +879,11 @@ struct CandidateMatch {
 }
 
 static RE_EXISTING_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\[\[KIN_REDACT_[0-9]{1,8}\]\]|\[REDACTED_[A-Z0-9_]+_[0-9]{1,8}\]").unwrap()
+    Regex::new(concat!(
+        r"\[\[KIN_REDACT_[0-9]{1,8}(?:_[0-9A-F]{32})?\]\]|",
+        r"\[REDACTED_[A-Z0-9_]+_[0-9]{1,8}(?:_[0-9A-F]{32})?\]"
+    ))
+    .unwrap()
 });
 
 static RE_PEM_PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
@@ -994,6 +1022,9 @@ fn collect_builtin_secret_matches(slice: &str, out: &mut Vec<CandidateMatch>) {
         });
     }
 }
+
+mod personal;
+use personal::collect_panel_personal_matches;
 
 fn collect_builtin_personal_matches(slice: &str, out: &mut Vec<CandidateMatch>) {
     // 1. Emails (with false-positive guards for `git@`, `example.com`, `@2x.png`, URL authority)
@@ -1223,8 +1254,7 @@ enum StreamBufKey {
 /// Stateful cross-SSE-chunk prefix-buffering restorer for [`AttemptIdMap`] redaction placeholders.
 ///
 /// Handles arbitrary byte/token splits across SSE frames (e.g. `"[[KIN_RED"` + `"ACT_0001]]"` or
-/// `"[REDACTED_"` + `"APIKEY_1]"`), holding at most 64 bytes when a chunk ends mid-placeholder
-/// and flushing immediately on any non-placeholder byte or stream end.
+/// `"[REDACTED_"` + `"APIKEY_1]"`), buffering incomplete prefixes until the next chunk or stream end.
 #[derive(Clone, Debug, Default)]
 pub struct SseRedactionRestorer {
     pending: String,
@@ -1718,7 +1748,7 @@ fn is_incomplete_placeholder_prefix(tail: &str) -> bool {
         return false;
     }
 
-    // 1. Check `[[KIN_REDACT_<1..8 digits>]]`
+    // Both numbered and request-scoped tokens may split inside the closing `]]`.
     if tail.len() < KIN_PREFIX.len() && KIN_PREFIX.starts_with(tail) {
         return true;
     }
@@ -1729,28 +1759,27 @@ fn is_incomplete_placeholder_prefix(tail: &str) -> bool {
         let digits = after_kin.bytes().take_while(|b| b.is_ascii_digit()).count();
         if digits > 0 && digits <= 8 {
             let rem = &after_kin[digits..];
-            if rem.is_empty() || rem == "]" {
-                return true;
+            if let Some(suffix) = rem.strip_prefix('_') {
+                let hex = suffix.strip_suffix(']').unwrap_or(suffix);
+                return hex.len() <= 32
+                    && (hex.len() == suffix.len() || hex.len() == 32)
+                    && hex
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || matches!(b, b'A'..=b'F'));
             }
+            return rem.is_empty() || rem == "]";
         }
     }
 
-    // 2. Check `[REDACTED_<LABEL>_<1..8 digits>]`
+    // Labels, counters and optional uppercase hex suffixes share this alphabet.
     if tail.len() < BRACKET_PREFIX.len() && BRACKET_PREFIX.starts_with(tail) {
         return true;
     }
-    if let Some(after_red) = tail.strip_prefix(BRACKET_PREFIX) {
-        if !after_red.contains(']')
-            && after_red.len() <= 48
-            && after_red
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-        {
-            return true;
-        }
-    }
-
-    false
+    tail.strip_prefix(BRACKET_PREFIX).is_some_and(|after_red| {
+        after_red
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    })
 }
 
 #[cfg(test)]
@@ -1840,6 +1869,7 @@ mod tests {
             panic!("expected text");
         };
 
+        assert!(masked.starts_with("Email: [[KIN_REDACT_0001]], Phone: [[KIN_REDACT_0002]]"));
         assert!(!masked.contains("alice.dev@corp.io"));
         assert!(!masked.contains("13800138000\n"));
         assert!(!masked.contains("+86-13800138000"));
@@ -1866,6 +1896,51 @@ mod tests {
         assert!(restored.contains("Bearer super_secret_token_987654"));
         assert!(restored.contains("sk-proj-AbCdEfGhIjKlMnOpQrStUvWx12"));
         assert!(restored.contains(jwt));
+    }
+
+    #[test]
+    fn numbered_and_request_scoped_placeholders_survive_replay_and_every_split() {
+        let nonce = 0x0123456789abcdef0123456789abcdef;
+        let label = "CUSTOM_LONG_LABEL_123456";
+        for (style, numbered, scoped) in [
+            (
+                PlaceholderStyle::KinDoubleBracket,
+                "[[KIN_REDACT_0001]]",
+                "[[KIN_REDACT_0001_0123456789ABCDEF0123456789ABCDEF]]",
+            ),
+            (
+                PlaceholderStyle::BracketLabeled,
+                "[REDACTED_CUSTOM_LONG_LABEL_123456_1]",
+                "[REDACTED_CUSTOM_LONG_LABEL_123456_1_0123456789ABCDEF0123456789ABCDEF]",
+            ),
+        ] {
+            let engine = NativeRedactor::new(RedactorConfig {
+                placeholder_style: style,
+                words: vec!["REDACT".into()],
+                literal_rules: vec![LiteralRedactionRule {
+                    label: label.into(),
+                    secret: "test-value".into(),
+                }],
+                ..Default::default()
+            });
+            for (redactor, expected) in [
+                (engine.clone(), numbered),
+                (engine.with_request_nonce(nonce), scoped),
+            ] {
+                let mut input = serde_json::json!(["test-value", numbered, scoped]);
+                let mut ids = AttemptIdMap::new();
+                redactor.redact_json_value(&mut input, &mut ids).unwrap();
+                assert_eq!(input, serde_json::json!([expected, numbered, scoped]));
+                assert!(!is_incomplete_placeholder_prefix(expected));
+                for split in 1..expected.len() {
+                    let (start, end) = expected.split_at(split);
+                    assert!(is_incomplete_placeholder_prefix(start), "{start}");
+                    let mut restorer = SseRedactionRestorer::new();
+                    assert!(restorer.push_chunk(start, &ids).is_empty());
+                    assert_eq!(restorer.push_chunk(end, &ids), "test-value");
+                }
+            }
+        }
     }
 
     #[test]

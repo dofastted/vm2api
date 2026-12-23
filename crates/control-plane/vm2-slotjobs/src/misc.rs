@@ -188,11 +188,26 @@ pub enum ProbePlatform {
     Google,
 }
 
+impl ProbePlatform {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::OpenAi => "openai",
+            Self::Google => "google",
+        }
+    }
+}
+
 /// `normalizeHealthProbeConfig` (the fields the scheduler reads): `(enabled, interval_ms)` per platform
 /// and `realtime_probe`.
 pub fn health_probe_schedule(routing: &JsValue, p: ProbePlatform) -> Option<i64> {
     let hp = routing.get("health_probe");
-    if hp.and_then(|h| h.get("realtime_probe")) == Some(&JsValue::Bool(false)) {
+    if hp.and_then(|h| {
+        h.get(p.name())
+            .and_then(|pc| pc.get("realtime_probe"))
+            .or_else(|| h.get("realtime_probe"))
+    }) == Some(&JsValue::Bool(false))
+    {
         return None;
     }
     let (key, def, min) = match p {
@@ -232,7 +247,7 @@ pub trait HealthProbePort: Send + Sync {
         false
     }
     /// `config.run_on_start` of the live config (`None`: read routing.json).
-    fn run_on_start(&self) -> Option<bool> {
+    fn run_on_start(&self, _p: ProbePlatform) -> Option<bool> {
         None
     }
 }

@@ -312,7 +312,7 @@ pub use request_prep::{
     UnifiedRequestContext, apply_persona_hide_to_flat_usage, build_gemini_waf_config_from_routing,
     build_redactor_from_routing, classify_model_family_and_virtual_pool,
     classify_model_family_for_request, extract_pinned_vm_id, is_count_tokens_enabled,
-    is_panel_diagnostics_request, native_interactions_mask_enabled,
+    is_panel_diagnostics_request, native_interactions_mask_enabled, request_vendor,
     resolve_gemini_transport_override,
 };
 use request_prep::{
@@ -1721,8 +1721,20 @@ impl FailoverRunner {
                     || (codex_response_owner.is_none() && !single_slot)
                     || raw_previous.is_none()
                     || changed);
+            // Redaction placeholders are scoped to one attempt. Only expanded history
+            // can share the current turn's restoration map, even on the same account.
+            let missing_redaction_history = redaction_enabled
+                && raw_previous.is_some()
+                && matches!(
+                    target_channel,
+                    TargetChannel::CodexOAuth
+                        | TargetChannel::ApiDirect(
+                            WireProtocol::OpenAiResponses | WireProtocol::OpenAiChat
+                        )
+                );
             // Warmup IDs exist only in this process. History can expire during admission.
             if unsafe_raw
+                || missing_redaction_history
                 || raw_previous.is_some_and(|id| {
                     id.trim()
                         .starts_with(PreviousResponseStore::WS_WARMUP_PREFIX)
@@ -1935,6 +1947,7 @@ impl FailoverRunner {
                 };
 
                 let attempt_prep::PreparedAttemptDraft {
+                    mut history,
                     draft,
                     is_gemini_compact,
                     attempt_continuation_binding,
@@ -1949,6 +1962,29 @@ impl FailoverRunner {
                 } = match self
                     .prepare_attempt_draft(
                         attempt_prep::AttemptPrepInput {
+                            explicit_history_session: effective_pre_session_id
+                                .as_deref()
+                                .filter(|_| {
+                                    matches!(
+                                        effective_session_id_source.as_deref(),
+                                        Some("explicit" | "explicit_cache")
+                                    )
+                                })
+                                .or_else(|| {
+                                    if let Some(id) = ctx
+                                        .headers
+                                        .get("x-opencode-session")
+                                        .and_then(|v| v.to_str().ok())
+                                        .filter(|id| !id.trim().is_empty())
+                                    {
+                                        return Some(id);
+                                    }
+                                    let value =
+                                        ctx.headers.get("x-client-request-id")?.to_str().ok()?;
+                                    uuid::Uuid::parse_str(value.strip_prefix("session-")?)
+                                        .ok()
+                                        .map(|_| value)
+                                }),
                             ctx: &ctx,
                             parsed_inbound: &parsed_inbound,
                             inbound_proto,
@@ -2029,7 +2065,7 @@ impl FailoverRunner {
                         effective_pre_session_id.as_deref(),
                         acquired.stood_in,
                         stable_epoch_generation,
-                        log_cfg.capture_outbound,
+                        log_cfg.capture_outbound && !history.as_ref().is_some_and(|ticket|ticket.restored),
                         resolved_cache_ttl,
                         &acquired.prompt_policy,
                         turn_binding,
@@ -3910,6 +3946,9 @@ impl FailoverRunner {
                                     // request clock (queue wait + earlier attempts + the whole response).
                                     // Report no TTFT, so a long non-streaming job cannot look like a slow
                                     // node in the quality EWMA and trip the sticky escape.
+                                    if let Some(ticket) = history.take() {
+                                        ticket.commit(native.usage);
+                                    }
                                     let _ = guard.release_ok(None, None, quota_hdrs);
                                 }
                                 let rendered = self
@@ -4109,6 +4148,9 @@ impl FailoverRunner {
                                 // request clock (queue wait + earlier attempts + the whole response).
                                 // Report no TTFT, so a long non-streaming job cannot look like a slow
                                 // node in the quality EWMA and trip the sticky escape.
+                                if let Some(ticket) = history.take() {
+                                    ticket.commit(collected.usage);
+                                }
                                 let _ = guard.release_ok(None, None, quota_hdrs);
                             }
                             let rendered = self
@@ -4997,6 +5039,7 @@ impl FailoverRunner {
                         let raw_logged_usage_account_id = logged_usage_account_id.clone();
                         tokio::spawn(stream_tasks::run_raw_sse_stream_task(
                             stream_tasks::RawSseStreamTaskArgs {
+                                history,
                                 stream_inflight,
                                 inflight_guard,
                                 log_engine,
@@ -5563,6 +5606,7 @@ impl FailoverRunner {
                         });
                     tokio::spawn(stream_tasks::run_decoded_stream_task(
                         stream_tasks::DecodedStreamTaskArgs {
+                            history,
                             stream_inflight,
                             up_stream,
                             inflight_guard,

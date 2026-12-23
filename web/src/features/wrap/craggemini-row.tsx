@@ -591,7 +591,7 @@ export function CragGeminiKernelRow({
             </Link>
             <Link
               to='/settings/$tab'
-              params={{ tab: 'gemini' }}
+              params={{ tab: 'google-host' }}
               hash={GEMINI_MAINTENANCE_SECTION_ID}
               className='inline-flex text-sm text-primary underline underline-offset-4'
             >

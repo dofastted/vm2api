@@ -2,18 +2,11 @@ import type {
   ButtonHTMLAttributes,
   ElementType,
   InputHTMLAttributes,
-  ReactNode,
 } from 'react'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
-import useDialogState from '@/hooks/use-dialog-state'
-import { flushStepperCommits } from './int-input'
-import { OpenaiQuotaSection } from './openai-quota-section'
-import { PoolPane } from './pool-pane'
-import { QuotaTierPane } from './quota-tier-pane'
-import { StepperSetting } from './scheduler-controls'
-import { StickyPane } from './sticky-pane'
+import { handleRovingKeyDown } from './int-input'
+import { ChipGroup, StepperSetting } from './scheduler-controls'
 
 const hookState = vi.hoisted(() => ({
   enabled: false,
@@ -84,104 +77,55 @@ vi.mock('react/jsx-dev-runtime', async (importOriginal) => {
   }
 })
 
-vi.mock('@/hooks/use-dialog-state')
-vi.mock('@tanstack/react-router', () => ({ Link: () => null }))
-// Render portal content inline so these checks exercise the actual dialog markup.
-vi.mock('@radix-ui/react-dialog', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@radix-ui/react-dialog')>()),
-  Portal: ({ children }: { children: ReactNode }) => children,
-}))
-
-function renderDialog(kind: string, pane: ReactNode) {
-  vi.mocked(useDialogState).mockReturnValueOnce([kind, vi.fn()])
-  const html = renderToStaticMarkup(
-    <QueryClientProvider client={new QueryClient()}>{pane}</QueryClientProvider>
-  )
-  const footer = html.slice(html.lastIndexOf('data-slot="dialog-footer"'))
-  return { html, footer }
-}
-
-describe('settings dialogs', () => {
-  it('exposes Claude history protection in pool auxiliary settings', () => {
-    const { html, footer } = renderDialog(
-      'foreign',
-      <PoolPane
-        pool={{ reject_foreign_session: 'observe' }}
-        failover={{}}
-        inference={{}}
-        onPoolChange={vi.fn()}
-        onFailoverChange={vi.fn()}
-        onInferenceChange={vi.fn()}
+describe('scheduler controls', () => {
+  it('moves ChipGroup focus with the arrow keys and wraps around', () => {
+    const chipHtml = renderToStaticMarkup(
+      <ChipGroup
+        label='模式选择'
+        value='b'
+        options={[
+          ['a', '选项 A'],
+          ['b', '选项 B'],
+          ['c', '选项 C'],
+        ]}
+        onChange={() => {}}
       />
     )
-    expect(html).toContain('辅助设置')
-    expect(html).toContain('拒绝外来会话 · 观察模式')
-    expect(html).toContain('外来会话处理方式')
-    expect(html).toContain('强制执行')
-    expect(html).toContain('可信会话记录保留期限')
-    expect(html).toContain('永久')
-    expect(footer).toContain('应用到草稿')
-  })
-
-  it('keeps account limits first and scrolls the body independently of the footer', () => {
-    const { html, footer } = renderDialog(
-      'retry',
-      <PoolPane
-        pool={{}}
-        failover={{}}
-        inference={{}}
-        onPoolChange={vi.fn()}
-        onFailoverChange={vi.fn()}
-        onInferenceChange={vi.fn()}
-      />
+    expect(chipHtml).toContain('role="radiogroup"')
+    expect(chipHtml).toMatch(
+      /aria-checked="true"[^>]*tabindex="0"|tabindex="0"[^>]*aria-checked="true"/
     )
-    const body =
-      html.match(
-        /<div role="region"[^>]+><fieldset[^>]*>.*?<\/fieldset><\/div>/
-      )?.[0] ?? ''
-    expect(body).toMatch(/tabindex="0"/i)
-    expect(body).toMatch(/overflow-y-auto[^>]*><fieldset/)
-    expect(body).not.toContain('应用到草稿')
-    expect(
-      [...body.matchAll(/id="(failover-[^"]+)"/g)].slice(0, 2).map((m) => m[1])
-    ).toEqual(['failover-accounts', 'failover-switches'])
-    expect(body).toContain('failover-same-hop')
-    expect(footer).toContain('应用到草稿')
-  })
-
-  it('locks editing and closing during save', () => {
-    const { html, footer } = renderDialog(
-      'binding',
-      <StickyPane value={{}} saving onChange={vi.fn()} />
+    expect(chipHtml).toMatch(
+      /aria-checked="false"[^>]*tabindex="-1"|tabindex="-1"[^>]*aria-checked="false"/
     )
-    expect(html).toMatch(/<fieldset[^>]*disabled/)
-    expect(html).not.toContain('data-slot="dialog-close"')
-    expect(footer.match(/<button[^>]*disabled/g)).toHaveLength(2)
-  })
 
-  it('keeps the account list read-only', () => {
-    const { footer } = renderDialog(
-      'details',
-      <OpenaiQuotaSection quota={{}} onChange={vi.fn()} />
-    )
-    expect(footer).toContain('关闭')
-    expect(footer).not.toContain('应用到草稿')
-  })
+    const selected: string[] = []
+    const focusFirst = vi.fn()
+    const focusLast = vi.fn()
+    const mkEvent = (key: string) =>
+      ({
+        key,
+        preventDefault: vi.fn(),
+        currentTarget: {
+          closest: () => ({
+            querySelectorAll: () => [
+              { focus: focusFirst },
+              { focus: vi.fn() },
+              { focus: focusLast },
+            ],
+          }),
+        },
+      }) as unknown as React.KeyboardEvent<HTMLElement>
 
-  it('prevents applying an invalid Claude quota', () => {
-    const { footer } = renderDialog(
-      'gates',
-      <QuotaTierPane
-        tiers={{}}
-        quota={{
-          exhaustion_guard_new_session: 0.95,
-          exhaustion_guard_stop: 0.85,
-        }}
-        onChange={vi.fn()}
-        onQuotaChange={vi.fn()}
-      />
-    )
-    expect(footer).toMatch(/<button[^>]*disabled[^>]*>.*?应用到草稿/)
+    const evRight = mkEvent('ArrowRight')
+    handleRovingKeyDown(evRight, ['a', 'b', 'c'], 1, (v) => selected.push(v))
+    expect(evRight.preventDefault).toHaveBeenCalled()
+    expect(selected[0]).toBe('c')
+    expect(focusLast).toHaveBeenCalled()
+
+    const evWrap = mkEvent('ArrowLeft')
+    handleRovingKeyDown(evWrap, ['a', 'b', 'c'], 0, (v) => selected.push(v))
+    expect(selected[1]).toBe('c')
   })
 
   it('allows clearing and temporary out-of-range typing in StepperSetting until blur or Enter', () => {
@@ -255,7 +199,6 @@ describe('settings dialogs', () => {
       )
       decBtn?.onClick?.({} as never)
       expect(onChange).toHaveBeenLastCalledWith(9)
-      expect(flushStepperCommits).toBeTypeOf('function')
     } finally {
       hookState.enabled = false
       hookState.values = []

@@ -1,11 +1,70 @@
 //! Execution slots are the concurrent requests a node can accept. Session limits are independent.
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::sync::LazyLock;
 
 pub static STANDARD: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../../../../../config/capacity-defaults.json"))
         .expect("embedded capacity defaults")
 });
+
+fn bounds(plan: &str, field: &str) -> (u64, u64) {
+    match field {
+        "max_subagents_per_session" => (0, 20),
+        "sticky_overflow" => (0, 20),
+        "session_slots" => (1, 20),
+        "max_concurrency" if plan.starts_with("gemini_") => (1, 64),
+        _ => (1, 256),
+    }
+}
+
+pub fn prefix(vendor: &str) -> Option<&'static str> {
+    match vendor {
+        "anthropic" => Some("anthropic_"),
+        "openai" => Some("openai_"),
+        "google" => Some("gemini_"),
+        _ => None,
+    }
+}
+
+pub fn presets(table: &Value) -> Value {
+    let mut choices = json!({});
+    for vendor in super::vendors::NAMES {
+        let prefix = prefix(vendor).expect("known capacity vendor");
+        let mut standard = json!({});
+        let mut high = json!({});
+        let mut current = json!({});
+        for (plan, row) in STANDARD.as_object().expect("capacity table") {
+            if !plan.starts_with(prefix) {
+                continue;
+            }
+            standard[plan] = row.clone();
+            high[plan] = row.clone();
+            for (field, value) in row.as_object().expect("capacity row") {
+                if matches!(
+                    field.as_str(),
+                    "max_concurrency"
+                        | "session_slots"
+                        | "max_sessions"
+                        | "max_subagents_per_session"
+                ) {
+                    let max = bounds(plan, field).1;
+                    high[plan][field] =
+                        json!((value.as_u64().expect("capacity value") * 2).min(max));
+                }
+                current[plan][field] = json!(table[plan][field].as_f64().map(|n| n as u64));
+            }
+        }
+        let selected = if current == standard {
+            "standard"
+        } else if current == high {
+            "high_concurrency"
+        } else {
+            "custom"
+        };
+        choices[vendor] = json!({"current":selected,"standard":standard,"high_concurrency":high});
+    }
+    choices
+}
 
 pub fn validate(table: &Value) -> Result<(), String> {
     let rows = STANDARD.as_object().expect("capacity table");
@@ -18,15 +77,10 @@ pub fn validate(table: &Value) -> Result<(), String> {
             return Err(format!("{key} 参数不完整"));
         }
         for field in fields.keys() {
-            let (min, max) = match field.as_str() {
-                "max_subagents_per_session" => (0., 20.),
-                "session_slots" => (1., 20.),
-                "max_concurrency" if key.starts_with("gemini_") => (1., 64.),
-                _ => (1., 256.),
-            };
+            let (min, max) = bounds(key, field);
             if !table[key][field]
                 .as_f64()
-                .is_some_and(|v| v.fract() == 0. && (min..=max).contains(&v))
+                .is_some_and(|v| v.fract() == 0. && (min as f64..=max as f64).contains(&v))
             {
                 return Err(format!("{key} 的 {field} 应为 {min} 至 {max} 的整数"));
             }

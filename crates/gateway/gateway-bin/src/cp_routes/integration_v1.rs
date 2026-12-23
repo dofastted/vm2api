@@ -2350,6 +2350,8 @@ struct CachedListEntry {
     /// The build that produced it: a later build only replaces it with a higher `seq`.
     seq: u64,
     at_ms: i64,
+    /// The last rebuild saw panel SWR. Check its outcome before serving this copy again.
+    revalidate: bool,
     used: u64,
     status: StatusCode,
     body: Arc<Value>,
@@ -2542,6 +2544,7 @@ impl IntegrationReadCache {
             CachedListEntry {
                 seq,
                 at_ms,
+                revalidate: false,
                 used: self.clock,
                 status,
                 body,
@@ -2569,24 +2572,37 @@ impl Drop for BuildRegistration {
     }
 }
 
-/// `rebuild(key, load)`: join the key's build in flight, or start it. `forced` (`refresh=1`)
-/// joins only a build that was itself forced, so it never answers from a build registered
-/// before the refresh. Background work never queues behind a full panel.
+struct DelegatedResponse {
+    answer: (StatusCode, Value),
+    panel_swr: bool,
+}
+
+#[cfg(test)]
 fn rebuild_list(
     cache: &Arc<Mutex<IntegrationReadCache>>,
     key: &str,
     forced: bool,
     load: impl FnOnce() -> futures_util::future::BoxFuture<'static, (StatusCode, Value)>,
 ) -> Option<ListLoad> {
-    schedule_list(cache, key, forced, false, load)
+    schedule_list(cache, key, forced, false, || {
+        let fut = load();
+        Box::pin(async move {
+            DelegatedResponse {
+                answer: fut.await,
+                panel_swr: false,
+            }
+        })
+    })
 }
 
+/// `forced` (`refresh=1`) joins only a build that was itself forced, so it never answers from
+/// a build registered before the refresh. Background work never queues behind a full panel.
 fn schedule_list(
     cache: &Arc<Mutex<IntegrationReadCache>>,
     key: &str,
     forced: bool,
     foreground: bool,
-    load: impl FnOnce() -> futures_util::future::BoxFuture<'static, (StatusCode, Value)>,
+    load: impl FnOnce() -> futures_util::future::BoxFuture<'static, DelegatedResponse>,
 ) -> Option<ListLoad> {
     use futures_util::FutureExt as _;
     let mut g = cache.lock();
@@ -2599,6 +2615,7 @@ fn schedule_list(
     if foreground
         && !forced
         && let Some(entry) = g.entries.get(key)
+        && !entry.revalidate
         && now_ms().saturating_sub(entry.at_ms) < READ_CACHE_FRESH_MS
     {
         return Some(
@@ -2644,7 +2661,21 @@ fn schedule_list(
         };
         vm2_panel::swr::admitted_build(permit, async move {
             match tokio::time::timeout_at(deadline, fut).await {
-                Ok((status, body)) => {
+                Ok(DelegatedResponse {
+                    answer: (status, body),
+                    panel_swr,
+                }) => {
+                    // SWR is valid for this read only. Giving it a new integration TTL would
+                    // hide a failed background refresh and extend the panel's usable window.
+                    if panel_swr {
+                        let mut cache = c.lock();
+                        if cache.inflight.get(&k).is_some_and(|build| build.seq == seq)
+                            && let Some(entry) = cache.entries.get_mut(&k)
+                        {
+                            entry.revalidate = true;
+                        }
+                        return (status, Arc::new(body));
+                    }
                     let bytes = size_of::<CachedListEntry>()
                         + size_of::<Value>()
                         + k.len()
@@ -2809,7 +2840,7 @@ async fn run_delegated_on(
     body_bytes: Bytes,
     projector: Option<ResponseProjector>,
     unwrap_item: bool,
-) -> (StatusCode, Value) {
+) -> DelegatedResponse {
     let target_uri = match query.filter(|q| !q.is_empty()) {
         Some(q) => format!("{panel_path}?{q}"),
         None => panel_path.to_owned(),
@@ -2829,10 +2860,13 @@ async fn run_delegated_on(
         builder = builder.header(header::CONTENT_TYPE, "application/json");
     }
     let Ok(mut delegated_req) = builder.body(Body::from(body_bytes)) else {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({ "ok": false, "error": { "code": "request_failed", "message": "failed to build delegated request" } }),
-        );
+        return DelegatedResponse {
+            answer: (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "ok": false, "error": { "code": "request_failed", "message": "failed to build delegated request" } }),
+            ),
+            panel_swr: false,
+        };
     };
     delegated_req.extensions_mut().insert(IntegrationDelegated);
     let read_keys = permissions.read_keys && panel_path.starts_with("/api/panel/pools");
@@ -2846,11 +2880,12 @@ async fn run_delegated_on(
         Err(infallible) => match infallible {},
     };
     let status = resp.status();
-    let stale = resp
+    let snapshot = resp
         .headers()
         .get("x-snapshot-cache")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.starts_with("stale"));
+        .and_then(|v| v.to_str().ok());
+    let stale = snapshot.is_some_and(|s| s.starts_with("stale"));
+    let plain_stale = snapshot == Some("stale");
     let raw_bytes = match resp.into_body().collect().await {
         Ok(c) => c.to_bytes(),
         Err(_) => Bytes::new(),
@@ -2860,18 +2895,32 @@ async fn run_delegated_on(
             json!({ "ok": false, "error": { "code": "request_failed", "message": "Request failed" } })
         }
     });
+    let mut panel_swr = false;
     if *method == HttpMethod::GET && status.is_success() {
+        let inventory = matches!(panel_path, "/api/panel/vms" | "/api/panel/gemini");
         let data = payload.get("data").unwrap_or(&payload);
-        if stale
+        // Same-token replay always requests refresh=1. Only ordinary inventory reads can
+        // use a bounded SWR snapshot, never stale-error or other degraded responses.
+        panel_swr = plain_stale
+            && if_match.is_none()
+            && query_param(query, "refresh").as_deref() != Some("1")
+            && match panel_path {
+                "/api/panel/vms" => data["items"].is_array(),
+                "/api/panel/gemini" => data["environments"].is_array(),
+                _ => false,
+            };
+        let degraded = (stale && !panel_swr)
             || payload["ok"] == false
             || data["stale"] == true
-            || (panel_path == "/api/panel/gemini"
-                && (data["available"] == false || !data["host_error"].is_null()))
-        {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({"ok":false,"error":{"code":"snapshot_unavailable","message":"A fresh snapshot is unavailable"}}),
-            );
+            || (inventory && (data["available"] == false || !data["host_error"].is_null()));
+        if degraded {
+            return DelegatedResponse {
+                answer: (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"ok":false,"error":{"code":"snapshot_unavailable","message":"A fresh snapshot is unavailable"}}),
+                ),
+                panel_swr: false,
+            };
         }
     }
     redact_integration(
@@ -2884,7 +2933,10 @@ async fn run_delegated_on(
     if panel_path == "/api/panel/cluster/nodes" && status.is_success() {
         envelope["data"] = placement_nodes(&envelope["data"]);
     }
-    (status, envelope)
+    DelegatedResponse {
+        answer: (status, envelope),
+        panel_swr,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3215,6 +3267,7 @@ impl IntegrationRuntime {
         projector: Option<ResponseProjector>,
         unwrap_item: bool,
     ) -> (StatusCode, Value) {
+        use futures_util::FutureExt as _;
         let delegated = run_delegated_on(
             self.panel_router.clone(),
             &self.afo,
@@ -3228,7 +3281,8 @@ impl IntegrationRuntime {
             body_bytes,
             projector,
             unwrap_item,
-        );
+        )
+        .map(|response| response.answer);
         if *method != HttpMethod::GET {
             return delegated.await;
         }
@@ -3514,6 +3568,7 @@ impl IntegrationRuntime {
                     || req_headers.contains_key("x-owner-id");
                 if method == HttpMethod::GET
                     && !is_caller_scoped
+                    && !req_headers.contains_key(header::IF_MATCH)
                     && self.read_cache.lock().covers(&panel_path)
                 {
                     return self
@@ -3794,7 +3849,7 @@ impl IntegrationRuntime {
             let q = query.map(str::to_owned);
             let host = host_header.map(str::to_owned);
             let token = token_id.to_owned();
-            let fut: futures_util::future::BoxFuture<'static, (StatusCode, Value)> =
+            let fut: futures_util::future::BoxFuture<'static, DelegatedResponse> =
                 Box::pin(async move {
                     run_delegated_on(
                         panel_router,
@@ -3816,13 +3871,14 @@ impl IntegrationRuntime {
         };
         if let (Some(hit), Some(age)) = (&existing, age_ms)
             && !force
+            && !hit.revalidate
             && age < READ_CACHE_STALE_MS
         {
             let label = if age < READ_CACHE_FRESH_MS {
                 "hit"
             } else {
                 // Stale-while-revalidate: at most one background rebuild per key.
-                drop(rebuild_list(&self.read_cache, &key, false, load));
+                drop(schedule_list(&self.read_cache, &key, false, false, load));
                 "stale"
             };
             return self
@@ -3852,6 +3908,7 @@ impl IntegrationRuntime {
                     .unwrap_or_else(|| CachedListEntry {
                         seq: 0,
                         at_ms: now_ms(),
+                        revalidate: false,
                         used: 0,
                         status,
                         body,
@@ -4619,6 +4676,7 @@ mod tests {
         CachedListEntry {
             seq: 1,
             at_ms: 0,
+            revalidate: false,
             used: 0,
             status: StatusCode::OK,
             body: Arc::new(body),

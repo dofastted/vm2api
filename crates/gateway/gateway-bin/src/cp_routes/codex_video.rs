@@ -181,7 +181,9 @@ async fn handle_inner(
             "Codex video requires the Codex dataplane platform enabled",
         ));
     }
-    let routing = dp.fleet_store.routing();
+    let routing = dp
+        .fleet_store
+        .routing_for_vendor(dp.fleet_store.routing(), "openai");
     if routing.raw["codex"]["enabled"] == false {
         return Err(reject(400, "codex_disabled", "Codex routing is disabled"));
     }

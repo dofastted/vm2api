@@ -341,7 +341,10 @@ async fn handle_unified_http_inner(
     };
 
     let routing_snap = dp.fleet_store.routing();
-    let eff_cfg = dp.failover.config().resolve_with_routing(&routing_snap.raw);
+    let eff_cfg = dp
+        .failover
+        .config()
+        .before_classification(&routing_snap.raw);
     let ordinary_deadline_ms =
         gateway_upstream::effective_pre_commit_deadline_ms(eff_cfg.total_retry_deadline_ms, false);
     let diag_deadline_ms =
@@ -555,6 +558,11 @@ async fn handle_unified_http_inner(
         device_id: extract_device_id(&parts.headers, None),
         enabled_platforms: to_enabled_target_platforms(state.dataplane_platforms),
     });
+    let routing_snap = match ingress.routing_vendor(dp.fleet_store.as_ref()) {
+        Some(vendor) => dp.fleet_store.routing_for_vendor(routing_snap, vendor),
+        None => routing_snap,
+    };
+    let eff_cfg = dp.failover.config().resolve_with_routing(&routing_snap.raw);
     let keepalive_plan = ingress.keepalive(&routing_snap.raw, panel_diagnostics);
     // With pre-first-byte keepalive the client is never silent, so the 55s silent cap does not
     // apply; the runner narrows this outer bound per model family (Gemini first-byte budget).
