@@ -99,6 +99,7 @@ pub mod official_cc;
 pub mod owner;
 pub mod package;
 pub mod package_import;
+pub mod proxy_risk;
 pub mod pg_mirror;
 pub mod protocols;
 pub mod proxy_pool;

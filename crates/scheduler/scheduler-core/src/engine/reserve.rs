@@ -689,7 +689,7 @@ impl SchedulerEngine {
 
             // Concurrency & kernel-saturation limit (SSOT: `node.capacity` already resolves
             // inherited tier defaults vs. per-slot overrides, matching `admission` / `live_snapshot`).
-            let eff_max_concurrency = st.effective_max_concurrency(cap);
+            let eff_max_concurrency = st.effective_max_concurrency_at(cap, now);
             // A wrap kernel that reports `ready_slots == 0` has every resident process slot
             // taken: a NEW session would be refused by the kernel itself with its local
             // no-capacity 503. A session already resident on it (own sticky session continuing)

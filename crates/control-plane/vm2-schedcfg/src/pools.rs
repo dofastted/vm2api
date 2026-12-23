@@ -243,11 +243,11 @@ pub fn map_db_pool(p: &Value, pool_routing: Js<'_>, vcfg: &VirtualCfg) -> Value 
     );
     m.insert(
         "session_busy_wait_ms".into(),
-        ci("session_busy_wait_ms", 0.0, 30_000.0, 0.0),
+        ci("session_busy_wait_ms", 0.0, 30_000.0, 5_000.0),
     );
     m.insert(
         "session_overflow_policy".into(),
-        str_or("session_overflow_policy", "spill_immediately"),
+        str_or("session_overflow_policy", "wait_then_spill"),
     );
     if let Some(mode) = prop(pv, "reject_foreign_session").and_then(Value::as_str) {
         m.insert("reject_foreign_session".into(), s(mode));
@@ -474,7 +474,7 @@ impl VirtualCfg {
         } else if busy_wait_ms > 0.0 {
             "wait_then_spill".into()
         } else {
-            "spill_immediately".into()
+            "wait_then_spill".into()
         };
         let g_pool = match crate::js::path(r, &["gemini", "pool"]) {
             Some(v @ Value::Object(_)) => Some(v),

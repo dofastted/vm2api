@@ -550,6 +550,25 @@ function Tier2Section({
         <div className='h-40 animate-pulse bg-muted/40' aria-busy='true' />
       ) : (
         <div className='space-y-5 p-4'>
+          {(!draft.hard_rules_enabled ||
+            q.data?.similarity_enabled === false) && (
+            <div
+              role='alert'
+              className='rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive'
+            >
+              <p className='font-medium'>风控护栏降级告警</p>
+              {!draft.hard_rules_enabled && (
+                <p>
+                  前置硬规则总开关（risk_audit_policy.hard_rules_enabled）已关闭，蒸馏与违规硬规则拦截未生效。
+                </p>
+              )}
+              {q.data?.similarity_enabled === false && (
+                <p>
+                  相似拒答拦截（refusal_similarity_enabled）已关闭，重复/相似违规内容将直接打到上游并拉高封号风险。
+                </p>
+              )}
+            </div>
+          )}
           <ToggleList>
             <ToggleItem
               label='启用前置硬规则总开关'

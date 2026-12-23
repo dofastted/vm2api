@@ -366,9 +366,9 @@ impl IntraTierStrategy {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionOverflowPolicy {
-    /// Locked D2 default: spill immediately with zero wait and zero cooldown.
-    #[default]
     SpillImmediately,
+    /// Safe default: wait briefly for the sticky account before spilling to another account.
+    #[default]
     WaitThenSpill,
     Strict,
 }

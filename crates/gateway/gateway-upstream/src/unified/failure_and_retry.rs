@@ -528,6 +528,15 @@ pub(super) fn push_pre_commit_auth_dead_telemetry(
         .auth_dead_reason
         .clone()
         .unwrap_or_else(|| CompactString::const_new("auth_dead"));
+    let timing = engine.classify_node_auth_dead(node_key.as_str(), engine.now_ms());
+    tracing::warn!(
+        target: "auth_dead_guard",
+        node_key = %node_key,
+        reason = %reason,
+        idle_since_last_200_sec = ?timing.idle_since_last_200_sec,
+        ban_discovery_kind = timing.discovery_kind.as_str(),
+        "auth_dead observed"
+    );
     engine.update_telemetry_from(
         TelemetrySource::DataPlane,
         TelemetryBatchRequest {
