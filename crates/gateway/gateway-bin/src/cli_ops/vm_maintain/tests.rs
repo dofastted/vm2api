@@ -92,6 +92,13 @@ fn a_repaired_but_deferred_slot_still_shows_why() {
     );
     // Deferred is not a failure.
     assert_eq!(exit_code(&cli, &report), 0);
+
+    let old_runner = json!({ "planned_actions": ["grow_disk"],
+        "findings": [{ "code": "state_disk_runner_too_old", "severity": "warn", "detail": "old image" }] });
+    assert_eq!(
+        deferral(&old_runner),
+        ("state_disk_runner_too_old".into(), "old image".into())
+    );
 }
 
 #[test]

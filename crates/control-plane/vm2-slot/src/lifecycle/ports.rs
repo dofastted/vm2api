@@ -214,6 +214,12 @@ pub trait MaintainPort: Send + Sync {
         vm: &'a JsObject,
         target_gb: u64,
     ) -> BoxFut<'a, Result<(), String>>;
+    /// The image the next boot of this custom-erofs slot would use, when its `kin-kvm-entry`
+    /// cannot expand an existing state disk. `Ok(None)`: it can.
+    fn runner_without_boot_expand<'a>(
+        &'a self,
+        vm: &'a JsObject,
+    ) -> BoxFut<'a, Result<Option<String>, String>>;
     /// A wrap-dataplane slot whose CLI payload is missing or incomplete.
     fn wrap_cli_missing(&self, vm: &JsObject) -> bool;
     fn materialize_wrap_cli(&self, vm: &JsObject) -> Result<(), String>;
