@@ -1023,6 +1023,8 @@ pub struct ProcessPorts {
     pub crag_cache: parking_lot::Mutex<Option<(f64, Vec<Value>)>>,
     pub notify: Arc<ProcessNotify>,
     pub started: std::time::Instant,
+    /// The mounted data directory: its filesystem is the host disk the report shows.
+    pub data_dir: String,
 }
 
 fn qualify(pred: &str) -> String {
@@ -1392,7 +1394,8 @@ impl Ports for ProcessPorts {
             rpm: json!({ "total": vm2_core::jscompat_local::json::num(total), "by_platform": rb }),
             gemini_envs: self.gemini_envs(),
             host: Some(host_stats(self.started)),
-            local_disk: None,
+            local_disk: vm2_cluster::local_status::system_statfs(&self.data_dir)
+                .map(|st| vm2_cluster::local_status::local_disk(Some(st))),
             local_disks: None,
             cluster: None,
             api_keys: keys,
