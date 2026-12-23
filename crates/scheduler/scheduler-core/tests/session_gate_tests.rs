@@ -1241,12 +1241,14 @@ async fn daily_session_gate_survives_cross_day_restart_hydration_and_drains_delt
     let fork = eng2.acquire(label).await.unwrap();
     assert_eq!(fork.selected_node.node_key, a_cont.selected_node.node_key);
     assert_ne!(fork.lease_id, a_cont.lease_id);
+    assert_eq!(eng2.node_inflight("claude_vm:vm1"), 2);
     assert_eq!(eng2.node_active_sessions("claude_vm:vm1"), 1);
     eng2.release(ReleaseRequest {
         lease_id: fork.lease_id,
         outcome: ReleaseOutcome::Ok,
         ..Default::default()
     });
+    assert_eq!(eng2.node_inflight("claude_vm:vm1"), 1);
     assert_eq!(eng2.node_active_sessions("claude_vm:vm1"), 1);
 }
 

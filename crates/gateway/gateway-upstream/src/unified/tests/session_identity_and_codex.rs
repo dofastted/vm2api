@@ -103,6 +103,16 @@ Bad (branch name): "Analyzed adam/background-summary branch diff""#;
         "role":"system",
         "content":[{"type":"text","text":"<total_tokens>12 tokens left</total_tokens>"}]
     }));
+    let mut tool_history = transcript.clone();
+    tool_history["messages"][1]["content"] = json!([
+        {"type":"tool_use","id":"build","name":"Bash","input":{"command":"make"}}
+    ]);
+    tool_history["messages"][2]["content"] = json!([
+        {"type":"tool_result","tool_use_id":"build","content":"Build passed"},
+        {"type":"text","text":"<system-reminder>Check the date.</system-reminder>"},
+        {"type":"text","text":previous},
+        {"type":"text","text":"<total_tokens>12 tokens left</total_tokens>"}
+    ]);
     // With client restrictions off the legacy verifier can miss a beta-less
     // label. Use the parsed origin as-is, without injecting an admission tier.
     assert_eq!(
@@ -111,7 +121,7 @@ Bad (branch name): "Analyzed adam/background-summary branch diff""#;
             .as_deref(),
         Some("summary_fork")
     );
-    for body in [&label, &transcript, &reminder] {
+    for body in [&label, &transcript, &reminder, &tool_history] {
         let fork = resolve(body, true, "agent1", false);
         assert_eq!(fork.session_id_source.as_deref(), Some("summary_fork"));
         assert!(
@@ -152,12 +162,16 @@ Bad (branch name): "Analyzed adam/background-summary branch diff""#;
         assert_eq!(main.session_id_source.as_deref(), Some("subagent"));
     };
     ordinary(&with_tools);
+    tool_history["messages"][2]["content"][1]["text"] =
+        json!("<system-reminder>Check the date.</system-reminder>Continue editing.");
+    ordinary(&tool_history);
     reminder["messages"][3]["content"] = json!("unrelated reminder");
     ordinary(&reminder);
     for content in [
         json!("Run the build"),
         json!([{"type":"tool_result","content":prompt}]),
         json!([{"type":"text","text":prompt},{"type":"text","text":"Continue."}]),
+        json!([{"type":"text","text":"Continue editing the file."},{"type":"text","text":prompt}]),
         json!(prompt.replacen(
             "\n\n",
             "\nPrevious: first\nsecond — say something NEW.\n",

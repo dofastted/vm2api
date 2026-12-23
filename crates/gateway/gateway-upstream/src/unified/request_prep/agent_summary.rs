@@ -1,6 +1,7 @@
 //! Scheduler-only recognition of Claude Code's one-shot progress labels.
 //! Keep the transcript form in sync with legacy/node/src/lib/protocol/agent-summary.mjs.
 use super::{HeaderMap, Value};
+use gateway_proto::body_prep::{is_standalone_total_tokens_reminder, is_wrapped_system_reminder};
 
 const PREFIX: &str = "Describe your most recent action in 3-5 words using present tense (-ing). Name the file or function, not the branch. Do not use tools.";
 const EXAMPLES: &str = r#"Good: "Reading runAgent.ts"
@@ -28,6 +29,26 @@ fn budget_reminder(block: &Value) -> bool {
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+// Claude Code may coalesce tool results and reminders with the label. A second
+// instruction would exempt real work from the subagent's session queue.
+fn user_instruction(blocks: &[Value]) -> Option<&str> {
+    let mut instruction = None;
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+            continue;
+        }
+        let value = text(block)?;
+        if is_standalone_total_tokens_reminder(value) || is_wrapped_system_reminder(value) {
+            continue;
+        }
+        if instruction.is_some() {
+            return None;
+        }
+        instruction = Some(value);
+    }
+    instruction
+}
+
 fn current_instruction(messages: &[Value]) -> Option<&str> {
     for message in messages.iter().rev() {
         let content = message.get("content")?;
@@ -36,7 +57,7 @@ fn current_instruction(messages: &[Value]) -> Option<&str> {
             .map(Vec::as_slice)
             .unwrap_or_else(|| std::slice::from_ref(content));
         match message.get("role")?.as_str()? {
-            "user" => return text(blocks.last()?),
+            "user" => return user_instruction(blocks),
             "system" if !blocks.is_empty() && blocks.iter().all(budget_reminder) => continue,
             _ => return None,
         }
