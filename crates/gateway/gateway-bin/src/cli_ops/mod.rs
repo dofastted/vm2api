@@ -3,6 +3,7 @@
 //! Dispatched at the very top of `main()` before `tracing_subscriber` or `GatewayConfig::from_env()`
 //! so stdout remains pure JSON / CLI output with zero log noise.
 
+pub mod crag_os_sync;
 pub mod migration_guard;
 pub mod pull_os;
 pub mod seed_crag;
@@ -23,6 +24,7 @@ pub fn maybe_run_from_args() -> Option<i32> {
         "migration-guard" => migration_guard::run(&rest),
         "pull-os" => pull_os::run(&rest),
         "vm-maintain" => vm_maintain::run(&rest),
+        "crag-os-sync" => crag_os_sync::run(&rest),
         _ => return None,
     };
     let _ = std::io::stdout().flush();
