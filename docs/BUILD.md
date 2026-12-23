@@ -139,7 +139,7 @@ CI（[`.github/workflows/test.yml`](../.github/workflows/test.yml)）在 `dev` p
 
 ## 升级一台已部署的机
 
-生产环境推荐使用 `deploy/install.sh upgrade`（同时覆盖控制面、Gemini 宿主、CRAG 默认更新 `update-crag.mjs` 与 `wrap-cli` 同步）或面板一键更新（`scripts/panel-upgrade.sh` 重建控制面后调用无参 `scripts/fleet-services.mjs` 同步 `wrap-cli` 与 telemetry 并运行 `scripts/vm-maintain.mjs`；升级 CRAG 请通过面板 `/wrap` 或 `deploy/install.sh crag-update`）。详细步骤与注意事项见 [DEPLOY.md](DEPLOY.md)。
+生产环境推荐使用 `deploy/install.sh upgrade`（同时覆盖控制面、Gemini 宿主、CRAG 默认更新 `kin-gateway update-crag` 与 `wrap-cli` 同步）或面板一键更新（`scripts/panel-upgrade.sh` 重建控制面后调用无参 `kin-gateway fleet-services` 同步 `wrap-cli` 与 telemetry 并运行 `kin-gateway vm-maintain`；升级 CRAG 请通过面板 `/wrap` 或 `deploy/install.sh crag-update`）。详细步骤与注意事项见 [DEPLOY.md](DEPLOY.md)。
 
 **Compose（通用）**
 
