@@ -195,6 +195,7 @@
    "route_groups": [],
    "tables": [
     "codex_drain_order",
+    "execution_board_epochs",
     "execution_release_retries",
     "scheduler_credential_health_states",
     "scheduler_node_penalties",
