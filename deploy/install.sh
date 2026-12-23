@@ -28,6 +28,10 @@ NC='\033[0m'
 GITHUB_REPO="${VM2API_GITHUB_REPO:-dofastted/vm2api}"
 SQLITE_LAST_TAG="${VM2API_SQLITE_LAST_TAG:-v1.5.160}"
 PG_ONLY_MIN_VERSION="${VM2API_PG_ONLY_MIN_VERSION:-2.0.0}"
+# Releases after LAST_NODE_RELEASE ship no Node, so they cannot run the SQLite migrator: an
+# unmigrated host migrates at SQLITE_MIGRATE_TAG first, then upgrades.
+LAST_NODE_RELEASE="v2.0.253"
+SQLITE_MIGRATE_TAG="v2.0.251"
 INSTALL_DIR="${VM2API_DIR:-/opt/vm2api}"
 SERVICE_NAME="vm2api"
 DEFAULT_PORT="${PORT:-8787}"
@@ -801,7 +805,8 @@ ensure_env() {
   elif [ -n "$DB_DRIVER_ARG" ]; then
     if [ "$DB_DRIVER_ARG" = "postgres" ] && [ -f "$sqlite_db" ] && [ "$(env_get VM2API_DB_DRIVER)" != "postgres" ]; then
       env_set VM2API_DB_DRIVER "sqlite"
-      warn "检测到既有 SQLite (${sqlite_db})，暂保持 sqlite 防止误启空 PG 库；请加 --migrate-pg 或运行 replace-db-to-pg.sh 完成迁移"
+      warn "检测到既有 SQLite (${sqlite_db})，暂保持 sqlite 防止误启空 PG 库；请分两步迁移到 PostgreSQL："
+      sqlite_migrate_steps
     else
       env_set VM2API_DB_DRIVER "$DB_DRIVER_ARG"
     fi
@@ -809,8 +814,8 @@ ensure_env() {
     if [ -f "$sqlite_db" ] && [ -z "$(env_get DATABASE_URL)" ] && [ -z "$(env_get VM2API_DATABASE_URL)" ]; then
       env_set VM2API_DB_DRIVER "sqlite"
       warn "检测到已有 SQLite 数据库 (${sqlite_db})，暂保持 VM2API_DB_DRIVER=sqlite 以防数据切换丢失"
-      info "请运行以下命令平滑迁移并切换至 PostgreSQL："
-      info "  sudo bash ${INSTALL_DIR}/deploy/replace-db-to-pg.sh"
+      info "请分两步迁移到 PostgreSQL："
+      sqlite_migrate_steps
     else
       env_set VM2API_DB_DRIVER "postgres"
     fi
@@ -3310,6 +3315,18 @@ cmd_install() {
   info "以后更新: curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade"
 }
 
+sqlite_migrate_steps() {
+  info "     curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version ${SQLITE_MIGRATE_TAG}"
+  info "     完成后再执行: curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade"
+}
+
+# A target without Node cannot migrate. Stop before anything changes and print the two steps.
+reject_sqlite_migration_to() {
+  err "目标版本 $1 已不含 Node，不能直接迁移 SQLite（未做任何改动）。请分两步："
+  sqlite_migrate_steps
+  exit 1
+}
+
 resolve_sqlite_upgrade_choice() {
   local target_tag="$1" mode="$2"
   UPGRADE_RESOLVED_TAG="$target_tag"
@@ -3328,7 +3345,11 @@ resolve_sqlite_upgrade_choice() {
     exit 1
   fi
 
+  local bridge=0
+  semver_ge "$LAST_NODE_RELEASE" "$target_tag" || bridge=1
+
   if [ "$AUTO_MIGRATE" = 1 ]; then
+    [ "$bridge" = 0 ] || reject_sqlite_migration_to "$target_tag"
     UPGRADE_SQLITE_ACTION="migrate_pg"
     return 0
   fi
@@ -3353,13 +3374,18 @@ resolve_sqlite_upgrade_choice() {
       echo ""
       warn "检测到当前实例仍在使用 SQLite（$(resolve_host_data_dir "$mode")/kin.db），目标版本 ${target_tag} 仅支持 PostgreSQL 18 + Redis 8。"
       echo "请选择本次更新方式："
-      echo "  [1] 迁移到 PostgreSQL 18 + Redis 8 并升级到 ${target_tag}（推荐；不中断运行中的 kin-* 槽位，自动备份 kin.db）"
-      echo "  [2] 保持 SQLite（锁定在最终 SQLite 兼容版 ${SQLITE_LAST_TAG}，日后可随时通过 --migrate-pg 迁移升级）"
+      if [ "$bridge" = 1 ]; then
+        echo "  [1] 迁移到 PostgreSQL 18 + Redis 8（推荐；先升到 ${SQLITE_MIGRATE_TAG} 完成迁移，再升到 ${target_tag}，这里只给出命令）"
+      else
+        echo "  [1] 迁移到 PostgreSQL 18 + Redis 8 并升级到 ${target_tag}（推荐；不中断运行中的 kin-* 槽位，自动备份 kin.db）"
+      fi
+      echo "  [2] 保持 SQLite（锁定在最终 SQLite 兼容版 ${SQLITE_LAST_TAG}，日后可先升到 ${SQLITE_MIGRATE_TAG} 用 --migrate-pg 迁移）"
       local choice=""
       printf "请输入选项 [1/2]（默认 1）: " >/dev/tty
       read -r choice </dev/tty || choice=""
       case "$choice" in
         ""|1)
+          [ "$bridge" = 0 ] || reject_sqlite_migration_to "$target_tag"
           AUTO_MIGRATE=1
           UPGRADE_SQLITE_ACTION="migrate_pg"
           return 0
@@ -3380,14 +3406,14 @@ resolve_sqlite_upgrade_choice() {
       UPGRADE_RESOLVED_TAG="$SQLITE_LAST_TAG"
       UPGRADE_SQLITE_ACTION="keep_sqlite"
       warn "非交互模式沿用已保存的 SQLite 锁定策略（VM2API_LEGACY_SQLITE_PIN=${existing_pin} → ${SQLITE_LAST_TAG}）"
-      info "如需迁移至 PG18 + Redis 8 并升级到 ${target_tag}，请执行:"
-      info "  curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version ${target_tag}"
+      info "如需迁移至 PG18 + Redis 8 并升级到 ${target_tag}，请分两步执行:"
+      sqlite_migrate_steps
       return 0
     else
       err "检测到未迁移的 SQLite 数据库（$(resolve_host_data_dir "$mode")/kin.db），而目标版本 ${target_tag} 仅支持 PostgreSQL 18 + Redis 8。"
       err "当前为非交互模式，已安全中止（未做任何改动）。请明确选择其一："
-      info "  1) 迁移至 PG18 + Redis 8 并升级到 ${target_tag}:"
-      info "     curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version ${target_tag}"
+      info "  1) 迁移至 PG18 + Redis 8 并升级到 ${target_tag}（两步）:"
+      sqlite_migrate_steps
       info "  2) 保持 SQLite（锁定在最终 SQLite 兼容版 ${SQLITE_LAST_TAG}）:"
       info "     curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade --keep-sqlite"
       exit 1
@@ -3524,8 +3550,8 @@ cmd_upgrade() {
   fi
   run_upgrade_vm_maintain || exit 1
   if [ "$UPGRADE_SQLITE_ACTION" = "keep_sqlite" ]; then
-    info "提示：未来任何时候可执行以下命令一键迁移至 PG18 + Redis 8 并解锁后续版本："
-    info "  curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg"
+    info "提示：未来任何时候可分两步迁移至 PG18 + Redis 8 并解锁后续版本："
+    sqlite_migrate_steps
   fi
   ok "已更新到 $(local_version)"
   print_login_banner

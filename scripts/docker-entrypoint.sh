@@ -29,7 +29,7 @@ if [ "$MODE" = run ] && [ "${KIN_STANDBY:-}" != 1 ]; then
   done
 fi
 if [ "$MODE" = run ] && [ "$STANDBY" = 0 ]; then
-  # Match the Node startup lock before replacing any shared binaries or configuration.
+  # The gateway holds this lock for its life; take it before replacing shared binaries or configuration.
   exec 9<"$ROOT/data"
   flock -n -E 75 9 || {
     rc=$?
@@ -39,6 +39,12 @@ if [ "$MODE" = run ] && [ "$STANDBY" = 0 ]; then
     exit "$rc"
   }
 fi
+# 这个镜像不含 Node。仍要求走 Node 的设置在改动任何共享文件之前报错退出（判断与升级预检是同一段代码）。
+# Only the image's own kin-gateway: an older one in $ROOT/bin does not know the subcommand.
+if [ "$MODE" = run ] && [ -x "$IMAGE_BIN/kin-gateway" ]; then
+  "$IMAGE_BIN/kin-gateway" node-preflight --startup
+fi
+
 mkdir -p "$ROOT/vms" "$ROOT/bin"
 
 # 镜像安装没有仓库 checkout：把镜像内默认配置补进被 bind-mount 覆盖的 config（兼容旧宿主 src/config）。
@@ -143,43 +149,12 @@ ensure_bin() {
   mv -f "$tmp" "$dest"
 }
 
-env_lc() {
-  printf '%s' "${1:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]'
-}
-
-# True when any setting brings Node back (legacy pure Node, or kin-gateway hosting a Node child):
-# KIN_LEGACY_NODE=1, KIN_GATEWAY_ENABLED off (0/false/no), KIN_CONTROL_PLANE=node, any KIN_ROUTE_OWNER_<GROUP>=node,
-# KIN_SCHEDULER_TOPOLOGY_OWNER=node, or a narrowed dataplane (KIN_RUST_DATAPLANE_MODE other than
-# all, e.g. off, or KIN_RUST_DATAPLANE_PLATFORMS other than all), which hands inference to Node.
-node_fallback_requested() {
-  case "$(env_lc "${KIN_LEGACY_NODE:-}")" in 1|true|yes) return 0 ;; esac
-  case "$(env_lc "${KIN_GATEWAY_ENABLED:-}")" in 0|false|no) return 0 ;; esac
-  [ "$(env_lc "${KIN_CONTROL_PLANE:-}")" = node ] && return 0
-  [ "$(env_lc "${KIN_SCHEDULER_TOPOLOGY_OWNER:-}")" = node ] && return 0
-  if env | grep -Eq '^KIN_ROUTE_OWNER_[^=]+=[[:space:]]*[Nn][Oo][Dd][Ee][[:space:]]*$'; then
-    return 0
-  fi
-  dp_platforms="$(env_lc "${KIN_RUST_DATAPLANE_PLATFORMS:-}")"
-  if [ -n "$dp_platforms" ]; then
-    case "$dp_platforms" in all|'*') return 1 ;; esac
-    return 0
-  fi
-  case "$(env_lc "${KIN_RUST_DATAPLANE_MODE:-}")" in ''|all|'*') return 1 ;; esac
-  return 0
-}
-
 sync_shared() {
-  # Every image binary is refreshed, including the Node-only helpers, so a rollback to Node is a
-  # restart away without a rebuild. kin-kernel is always required; kin-api-kernel and kin-scheduler
-  # only when Node is back (the default pure-Rust kin-gateway runs no Node child and embeds the
-  # scheduler).
   ensure_bin kin-kernel
   ensure_bin kin-proxy
   ensure_bin kin-egress
   ensure_bin kin-slot-gate
   ensure_bin kin-worker
-  ensure_bin kin-api-kernel
-  ensure_bin kin-redact
   ensure_bin kin-scheduler
   ensure_bin kin-gateway
   ensure_bin kin-codex-kernel
@@ -189,18 +164,6 @@ sync_shared() {
   if [ ! -x "$KERNEL" ]; then
     echo "vm2api: $KERNEL missing or not executable after image-bin copy. Rebuild with docker compose build, or put linux amd64 Release files in $ROOT/bin." >&2
     exit 1
-  fi
-  if node_fallback_requested; then
-    API_KERNEL="${KIN_API_KERNEL_BIN:-$ROOT/bin/kin-api-kernel}"
-    if [ ! -x "$API_KERNEL" ]; then
-      echo "vm2api: $API_KERNEL missing or not executable after image-bin copy, and the Node fallback is enabled. Rebuild the control-plane image so kin-api-kernel is staged in image-bin, or unset the Node fallback settings for the default pure-Rust gateway." >&2
-      exit 1
-    fi
-    SCHEDULER="${KIN_SCHEDULER_BIN:-$ROOT/bin/kin-scheduler}"
-    if [ ! -x "$SCHEDULER" ]; then
-      echo "vm2api: $SCHEDULER missing or not executable after image-bin copy, and the Node fallback is enabled. Rebuild the control-plane image so kin-scheduler is staged in image-bin, or unset the Node fallback settings for the default pure-Rust gateway." >&2
-      exit 1
-    fi
   fi
   mkdir -p "$ROOT/share/wrap-cli"
   WRAP_CHANGED=0
@@ -273,9 +236,6 @@ else
   if [ -x "$GW_CLI" ]; then
     # 只拉预构建客体镜像；拉不到不阻塞启动，建槽时再兜底构建。
     "$GW_CLI" pull-os --pull-only ubuntu || true
-  elif [ -f /opt/vm2api/docker/kin-os/build.mjs ]; then
-    # 只拉预构建客体镜像；拉不到不阻塞启动，建槽时再兜底构建。
-    node /opt/vm2api/docker/kin-os/build.mjs --pull-only ubuntu || true
   fi
 fi
 
@@ -373,8 +333,9 @@ fi
 fail_sqlite_retired() {
   echo "vm2api: ERROR: $1" >&2
   echo "vm2api: SQLite runtime was removed in v2.0.0. Choose one of the following options:" >&2
-  echo "  1) Migrate to PostgreSQL 18 + Redis 8 (recommended):" >&2
-  echo "     curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg" >&2
+  echo "  1) Migrate to PostgreSQL 18 + Redis 8 (recommended), in two steps (this release ships no Node and cannot migrate):" >&2
+  echo "     curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version v2.0.251" >&2
+  echo "     then: curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade" >&2
   echo "  2) Stay pinned on the last SQLite release (SQLITE_LAST_TAG):" >&2
   echo "     curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --keep-sqlite" >&2
   exit 78
@@ -435,57 +396,22 @@ if [ -n "${DATABASE_URL:-}" ] || [ -n "${VM2API_DATABASE_URL:-}" ] || [ -n "${DA
   fi
 fi
 
-GATEWAY_ENABLED=0
-# PID 1 defaults to the Rust kin-gateway as a single pure-Rust process with no Node child: it
-# serves the whole inference dataplane (KIN_RUST_DATAPLANE_MODE / KIN_RUST_DATAPLANE_PLATFORMS
-# unset = all), every control-plane route (KIN_CONTROL_PLANE unset = rust) and owns the scheduler
-# topology; an unknown route gets a 404. Rollback is one restart: KIN_CONTROL_PLANE=node (or
-# KIN_ROUTE_OWNER_<GROUP>=node, or a narrowed dataplane) gives the whole control plane and other
-# to hosted Node. The legacy pure-Node escape hatch wins over every other setting: KIN_LEGACY_NODE=1 or
-# an explicit KIN_GATEWAY_ENABLED=0.
-LEGACY_NODE=0
-case "${KIN_LEGACY_NODE:-}" in
-  1|true|TRUE|yes|YES) LEGACY_NODE=1 ;;
-esac
-case "${KIN_GATEWAY_ENABLED:-}" in
-  0|false|FALSE|no|NO) LEGACY_NODE=1 ;;
-esac
-if [ "$LEGACY_NODE" = 0 ]; then
-  GATEWAY_ENABLED=1
-fi
-
+# PID 1 is kin-gateway: one Rust process serving the dataplane, the control plane and the scheduler.
 cd /opt/vm2api
-if [ "$GATEWAY_ENABLED" = 1 ]; then
-  if [ "$STANDBY" = 1 ] && [ -x "$IMAGE_BIN/kin-gateway" ] && [ "${KIN_GATEWAY_BIN:-$ROOT/bin/kin-gateway}" = "$ROOT/bin/kin-gateway" ]; then
+if [ "$STANDBY" = 1 ] && [ -x "$IMAGE_BIN/kin-gateway" ] && [ "${KIN_GATEWAY_BIN:-$ROOT/bin/kin-gateway}" = "$ROOT/bin/kin-gateway" ]; then
+  GATEWAY="$IMAGE_BIN/kin-gateway"
+else
+  GATEWAY="${KIN_GATEWAY_BIN:-$ROOT/bin/kin-gateway}"
+  if [ ! -x "$GATEWAY" ] && [ -x "$IMAGE_BIN/kin-gateway" ]; then
     GATEWAY="$IMAGE_BIN/kin-gateway"
-  else
-    GATEWAY="${KIN_GATEWAY_BIN:-$ROOT/bin/kin-gateway}"
-    if [ ! -x "$GATEWAY" ] && [ -x "$IMAGE_BIN/kin-gateway" ]; then
-      GATEWAY="$IMAGE_BIN/kin-gateway"
-    fi
   fi
-  if [ ! -x "$GATEWAY" ]; then
-    echo "vm2api: $GATEWAY missing or not executable (kin-gateway is the default PID 1). Rebuild the control-plane image so kin-gateway is staged in image-bin, or set KIN_LEGACY_NODE=1 to start the legacy pure-Node control plane." >&2
-    exit 1
-  fi
-  # In-process scheduling, billing and inventory projection contend on two glibc arenas.
-  # Keep a finite cap even on large hosts and respect an operator's explicit limit.
-  if node_fallback_requested; then
-    : "${MALLOC_ARENA_MAX:=2}"
-  else
-    : "${MALLOC_ARENA_MAX:=16}"
-  fi
-  export MALLOC_ARENA_MAX
-  exec "$GATEWAY"
 fi
-# Legacy pure Node: no gateway owns the scheduler topology, so an inherited
-# KIN_SCHEDULER_TOPOLOGY_OWNER=rust must not make Node back off.
-unset KIN_SCHEDULER_TOPOLOGY_OWNER
-echo "vm2api: legacy pure-Node control plane (KIN_LEGACY_NODE=1 or KIN_GATEWAY_ENABLED=0). \
-Panel endpoints for plugins, aggregated risk logs, live usage logs, computer specs, computer databases, \
-Gemini onboarding progress and retries, editing dynamic risk rules, manually blocking devices and sessions, \
-and API key scope previews return 404. Unblocking devices and sessions remains available. \
-Without the Rust dataplane, Google AI Plan status reports supported=false and other Google AI Plan panel endpoints return 404. \
-To restore full Rust, remove KIN_LEGACY_NODE, KIN_GATEWAY_ENABLED=0, KIN_CONTROL_PLANE=node and all KIN_ROUTE_OWNER_*=node settings, \
-unset KIN_RUST_DATAPLANE_MODE and KIN_RUST_DATAPLANE_PLATFORMS, then recreate the container to reload .env." >&2
-exec node legacy/node/src/server.mjs
+if [ ! -x "$GATEWAY" ]; then
+  echo "vm2api: $GATEWAY missing or not executable. Rebuild the control-plane image so kin-gateway is staged in image-bin." >&2
+  exit 1
+fi
+# In-process scheduling, billing and inventory projection contend on two glibc arenas.
+# Keep a finite cap even on large hosts and respect an operator's explicit limit.
+: "${MALLOC_ARENA_MAX:=16}"
+export MALLOC_ARENA_MAX
+exec "$GATEWAY"

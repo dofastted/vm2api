@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Self-contained route-ownership gate: throwaway PG18 + Redis, Node migrations + one probe key,
-# then probe contracts/routes.json against a real kin-gateway: default and all (the pure-Rust
-# zero-Node gateway: every route on Rust, unregistered paths 404, Node never dialed) and node (the
-# KIN_CONTROL_PLANE=node escape hatch forwards the control plane back to Node).
+# then probe contracts/routes.json against a real kin-gateway: default and all (every route on
+# Rust, unregistered paths 404, Node never dialed); node checks that KIN_CONTROL_PLANE=node is
+# refused at startup.
 #   GATEWAY_BIN=/path/to/kin-gateway bash scripts/ci/route-ownership/ci.sh
 # Needs docker, node (with dependencies installed) and python3.
 set -euo pipefail

@@ -16,7 +16,6 @@ pub mod google_ai_plan_routes;
 pub mod handover;
 pub mod image_transport;
 mod native_redaction;
-pub mod node_supervisor;
 pub mod p2_routes;
 pub mod proxy;
 pub mod route_manifest;
@@ -32,7 +31,6 @@ pub use control_plane::*;
 pub use decompress::*;
 pub use google_ai_plan_routes::*;
 pub use handover::*;
-pub use node_supervisor::*;
 pub use p2_routes::*;
 pub use proxy::*;
 pub use route_manifest::{OwnerConfig, RouteClass, RouteManifest, RouteOwnership};
@@ -1000,13 +998,6 @@ mod tests {
             Some(Arc::clone(&crag_client)),
         )
         .with_sync_global(false);
-
-        // Verify `resolve_effective_crag_spec_path` propagates file-backed path.
-        let cfg = GatewayConfig::default();
-        assert_eq!(
-            resolve_effective_crag_spec_path(&cfg, Some(&registry)),
-            Some(override_path.clone())
-        );
 
         let token = "gw_reload_secret_999".to_owned();
         let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
