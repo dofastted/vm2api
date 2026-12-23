@@ -47,7 +47,7 @@ import { SizePicker } from './size-picker'
 const IMAGES = ['debian:12', 'ubuntu:24.04', 'alpine:3', 'nginx', 'redis:8']
 
 const RESTART = [
-  { value: 'unless-stopped', label: '自动重启（手动关机后除外）' },
+  { value: 'unless-stopped', label: '自动重启（在页面上关机后除外）' },
   { value: 'always', label: '总是自动重启' },
   { value: 'on-failure', label: '出错时重启' },
   { value: 'no', label: '不自动重启' },

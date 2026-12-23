@@ -186,6 +186,7 @@ function MachineRow({
   // 反复重启的机器也要能关掉。
   const up = m.state === 'running' || m.state === 'restarting'
   const busy = job?.status === 'running'
+  const since = uptime(m.started_at)
   return (
     <li
       className={cn(
@@ -242,7 +243,7 @@ function MachineRow({
           </p>
         ) : m.state === 'running' ? (
           <p className='text-xs text-muted-foreground tabular-nums'>
-            已开机 {uptime(m.started_at)}
+            {since === '刚开机' ? since : `已开机 ${since}`}
           </p>
         ) : null}
       </div>

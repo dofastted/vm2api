@@ -30,7 +30,7 @@ import { machineLogsQueryOptions } from './queries'
 import { SizePicker } from './size-picker'
 
 const RESTART_TEXT: Record<string, string> = {
-  'unless-stopped': '自动重启（手动关机后除外）',
+  'unless-stopped': '自动重启（在页面上关机后除外）',
   always: '总是自动重启',
   'on-failure': '出错时重启',
   no: '不自动重启',

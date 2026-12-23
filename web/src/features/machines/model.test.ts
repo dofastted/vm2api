@@ -164,6 +164,16 @@ describe('分得清「没读到」和「没设上限」', () => {
     expect(list(unread)).toContain('上限读不到')
   })
 
+  it('刚开机不满一分钟时，不说「已开机 刚开机」', () => {
+    const ago = (min: number) =>
+      list(
+        row({ started_at: new Date(Date.now() - min * 60_000).toISOString() })
+      )
+    expect(ago(0)).toContain('刚开机')
+    expect(ago(0)).not.toContain('已开机')
+    expect(ago(5)).toContain('已开机 5 分钟')
+  })
+
   it('没读到时不能改大小', () => {
     expect(resize(unread)).toContain('读不到')
     expect(resize(unread)).not.toContain('<button')
