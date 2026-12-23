@@ -11,7 +11,10 @@ impl RoutingHooks for TestGateway {
     async fn loaded_routing(&self, _: bool) -> Option<Arc<RoutingSnapshot>> {
         Some(self.0.routing())
     }
-    async fn gemini_apply(&self, _: &Value) -> Result<(f64, f64), String> {
+    async fn gemini_apply(&self, policy: &Value) -> Result<(f64, f64), String> {
+        if self.0.routing().raw["vendors"]["google"]["scheduler"]["strategy"] == "cache_first" {
+            assert_eq!(policy["pool"]["strategy"], "balanced");
+        }
         Ok((1., 1.))
     }
 }
@@ -143,6 +146,19 @@ async fn every_vendor_field_round_trips_through_a_live_snapshot_in_isolation() {
             }
         }
     }
+    assert_eq!(
+        rt.current()["vendors"]["google"]["scheduler"]["strategy"],
+        "fill"
+    );
+    let receipt = rt
+        .put(json!({"vendors":{"google":{"scheduler":{"strategy":"cache_first"}}}}))
+        .await
+        .unwrap();
+    assert_eq!(receipt["gemini_sync"]["ok"], true);
+    assert_eq!(
+        receipt["vendors"]["google"]["scheduler"]["strategy"],
+        "cache_first"
+    );
     assert_eq!(
         rt.put(json!({"health_probe":{"google":{"fail_closed":true}}}))
             .await

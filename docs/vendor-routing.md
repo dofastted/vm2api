@@ -12,7 +12,7 @@
 
 |字段|厂牌|安装默认|范围|读取方|
 |---|---|---|---|---|
-|strategy|全部|balanced|balanced / fill / cache_first|vm2-schedcfg 默认池、继承策略的分组池|
+|strategy|全部|balanced|balanced / fill / cache_first|vm2-schedcfg 默认池、继承策略的分组池。Google 选 `cache_first` 时，网关按它选账号，宿主按 `balanced` 运行|
 |reset_priority|全部|true|开关|vm2-schedcfg 节点|
 |queue_max|全部|50，G 32|1–999，G 0–64|默认池、G 宿主|
 |queue_timeout_ms|全部|30000，G 20000|0–600000，G 100–600000|默认池、G 宿主|
