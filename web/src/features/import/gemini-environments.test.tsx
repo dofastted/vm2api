@@ -11,8 +11,10 @@ import * as apiModule from '@/lib/api'
 import { ApiError } from '@/lib/api'
 import { setSession } from '@/lib/session'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
-import { GOOGLE_AI_PLAN_STATUS_KEY } from '@/features/settings/google-ai-plan-section'
-import { patchGeminiConfig } from '@/features/settings/queries'
+import {
+  GOOGLE_AI_PLAN_STATUS_KEY,
+  patchGeminiConfig,
+} from '@/features/settings/queries'
 import { geminiSlot } from '@/features/vm/gemini-slot'
 import {
   GeminiBasicPrefs,
@@ -376,7 +378,7 @@ test('Gemini shows the socket failure without claiming the service is disabled',
     'admin'
   )
   expect(asAdmin).toContain('控制面无权访问 Gemini 控制 socket')
-  expect(asAdmin).toContain('设置 → Gemini 维护：诊断与维护')
+  expect(asAdmin).toContain('设置 › Google › 宿主')
   expect(asAdmin).not.toContain('创建 Gemini 环境')
   expect(asAdmin).not.toContain('启动 Google 授权终端并开始导入')
 
@@ -388,7 +390,7 @@ test('Gemini shows the socket failure without claiming the service is disabled',
     'user'
   )
   expect(asUser).toContain('控制面无权访问 Gemini 控制 socket')
-  expect(asUser).toContain('请联系管理员在「设置 → Gemini 维护」诊断与维护。')
+  expect(asUser).toContain('请管理员到「设置 › Google › 宿主」处理。')
   expect(asUser).not.toContain('创建 Gemini 环境')
   expect(asUser).not.toContain('启动 Google 授权终端并开始导入')
 })
@@ -734,7 +736,7 @@ test('GeminiOperationError renders remediation guidance and maintenance link for
     </QueryClientProvider>
   )
   expect(authLaunchHtml).toContain('未能拉起授权进程')
-  expect(authLaunchHtml).toContain('设置 → Gemini 维护：诊断与维护')
+  expect(authLaunchHtml).toContain('设置 › Google › 宿主')
 
   const apiKeyHtml = renderToStaticMarkup(
     <QueryClientProvider client={client}>
@@ -750,7 +752,7 @@ test('GeminiOperationError renders remediation guidance and maintenance link for
     </QueryClientProvider>
   )
   expect(apiKeyHtml).toContain('Google AI Studio 核对 API Key 有效性')
-  expect(apiKeyHtml).not.toContain('设置 → Gemini 维护：诊断与维护')
+  expect(apiKeyHtml).not.toContain('设置 › Google › 宿主')
 })
 
 test('geminiProxyOptionLabel displays IP/host, distinct exit IP, region, latency, and falls back safely', () => {

@@ -781,7 +781,14 @@ fn family_limits(
     v: &Value,
     routing: &Value,
 ) -> (Option<f64>, Option<f64>, f64, Option<f64>, Option<f64>) {
-    let pool = routing.get("pool");
+    let pool = vm2_core::routing::vendors::scheduler(
+        routing,
+        if super::summary::is_codex_vm_val(v) {
+            "openai"
+        } else {
+            "anthropic"
+        },
+    );
     let default_slots = path(Some(routing), &["inference", "session_slots"]);
     let jv = from_serde(v);
     let jr = from_serde(routing);
@@ -1596,8 +1603,12 @@ pub fn enrich_vm_with(
         !truthy(p.get("node_type"))
             || p.get("node_type").and_then(Value::as_str) == Some(expected_node_type)
     });
-    let reset_priority =
-        path(Some(routing), &["pool", "reset_priority"]) != Some(&Value::Bool(false));
+    let reset_priority = vm2_core::routing::vendors::scheduler(
+        routing,
+        if is_codex { "openai" } else { "anthropic" },
+    )
+    .and_then(|p| p.get("reset_priority"))
+        != Some(&Value::Bool(false));
     let manual_level_v = coalesce(&[
         v.get("schedule_level_manual"),
         path(Some(&v), &["policy", "priority"]),

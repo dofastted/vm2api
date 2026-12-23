@@ -2801,6 +2801,10 @@ start_stack() {
       restore_image_tag
       exit 1
     fi
+    if ! node_preflight; then
+      restore_image_tag
+      exit 1
+    fi
     if [ "$local_pg" = 1 ] && [ "$local_redis" = 1 ] && [ "$local_redis_state" = 1 ]; then
       if KIN_AUTO_SYNC_WRAP="$auto_sync_wrap" compose up -d; then
         wait_health || true
@@ -2834,6 +2838,7 @@ start_stack() {
   else
     build_source_images "$SERVICE_NAME" || { err "源码镜像构建失败，未重建控制面"; return 1; }
   fi
+  node_preflight || return 1
   # A successful build ends the reversible preparation phase. Any subsequent
   # failure may have already changed a container, so retain the selected code.
   source_upgrade_commit
@@ -2852,6 +2857,18 @@ start_stack() {
   fi
   err "docker compose 失败；已保留构建版本，请核查运行容器后重试"
   return 1
+}
+
+# A target image without Node carries node-free. Ask it, with this deployment's environment,
+# whether a setting still asks for Node, while the old control plane is still serving. Images
+# that ship Node are not asked, and only the refusal (78) stops the upgrade.
+NODE_PREFLIGHT='[ ! -f /opt/vm2api/image-bin/node-free ] || exec /opt/vm2api/image-bin/kin-gateway node-preflight'
+
+node_preflight() {
+  local rc=0
+  (cd "${INSTALL_DIR}" && compose run --rm --no-deps -T --entrypoint sh "$SERVICE_NAME" -c "$NODE_PREFLIGHT" </dev/null) || rc=$?
+  [ "$rc" != 78 ] || return 1
+  [ "$rc" = 0 ] || warn "无法在目标镜像里检查旧 Node 设置（退出码 ${rc}），继续升级"
 }
 
 # The ops subcommands of kin-gateway replace the .mjs helpers. An older binary boots a whole
@@ -3410,6 +3427,7 @@ cmd_upgrade() {
       prepare_arch_env "$mode"
       prepare_arm64_host
       build_source_images "$SERVICE_NAME"
+      node_preflight || exit 1
     else
       fetch_release_files "$tag"
       ensure_env "$mode"
@@ -3421,6 +3439,7 @@ cmd_upgrade() {
         err "拉取目标镜像 ${target_image_tag} 失败（原控制面未受影响）"
         exit 1
       fi
+      VM2API_IMAGE_TAG="$target_image_tag" node_preflight || exit 1
     fi
 
     local -a margs=(--auto-catchup --sqlite-last-tag "$SQLITE_LAST_TAG")

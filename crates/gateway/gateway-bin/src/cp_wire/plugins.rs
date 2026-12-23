@@ -784,7 +784,8 @@ impl GatewayPlugins {
     fn translation_redaction(&self) -> impl Fn(&str) -> bool + '_ {
         move |text: &str| {
             let routing = (self.routing)();
-            let (enabled, redactor) = gateway_upstream::build_redactor_from_routing(&routing);
+            let policy = routing.pointer("/vendors/anthropic").unwrap_or(&routing);
+            let (enabled, redactor) = gateway_upstream::build_redactor_from_routing(policy);
             enabled && redactor.would_redact(text)
         }
     }

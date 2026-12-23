@@ -89,6 +89,7 @@ resolve_local_db_ports() {{ :; }}
 wait_health() {{ :; }}
 verify_db_runtime() {{ :; }}
 refresh_slot_services() {{ :; }}
+node_preflight() {{ :; }}
 compose() {{ echo "$*" >> "{trace}"; return 0; }}
 ensure_env
 start_stack
@@ -114,6 +115,7 @@ resolve_local_db_ports() {{ :; }}
 wait_health() {{ :; }}
 verify_db_runtime() {{ :; }}
 refresh_slot_services() {{ :; }}
+node_preflight() {{ :; }}
 compose() {{ echo "$*" >> "{trace}"; return 0; }}
 ensure_env
 start_stack
@@ -142,6 +144,7 @@ wait_local_service_ready() {{ echo "wait:$1" >> "{trace}"; return 0; }}
 wait_health() {{ :; }}
 verify_db_runtime() {{ :; }}
 refresh_slot_services() {{ :; }}
+node_preflight() {{ :; }}
 compose() {{ echo "$*" >> "{trace}"; return 0; }}
 ensure_env
 start_stack
@@ -196,6 +199,7 @@ resolve_local_db_ports() {{ :; }}
 wait_health() {{ :; }}
 verify_db_runtime() {{ :; }}
 refresh_slot_services() {{ :; }}
+node_preflight() {{ :; }}
 compose() {{ echo "$*" >> "{trace}"; return 0; }}
 start_stack
 """
@@ -247,6 +251,7 @@ wait_local_service_ready() {{ echo "wait:$1" >> "{trace}"; return 0; }}
 wait_health() {{ :; }}
 verify_db_runtime() {{ :; }}
 refresh_slot_services() {{ :; }}
+node_preflight() {{ :; }}
 compose() {{ echo "$*" >> "{trace}"; return 0; }}
 ensure_env
 start_stack
@@ -351,6 +356,7 @@ wait_local_service_ready() { :; }
 wait_health() { :; }
 verify_db_runtime() { :; }
 refresh_slot_services() { :; }
+node_preflight() { :; }
 need_local_pg() { return "${TEST_LOCAL_PG:-1}"; }
 need_local_redis() { return "${TEST_LOCAL_REDIS:-1}"; }
 compose() {
@@ -416,6 +422,16 @@ compose() {
         self.assertEqual(self.calls(), ["build vm2api"])
         self.assertFalse((self.root / "Dockerfile.dockerignore").exists())
         self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_old_node_settings_restore_the_source_before_any_container_changes(self):
+        res = self.upgrade(
+            "checkout_tag v1.2.7\nenv_set KEEP prepared\nnode_preflight() { return 1; }\nstart_stack\n"
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self.git(self.root, "branch", "--show-current").strip(), "production")
+        self.assertEqual((self.root / "VERSION").read_text(), "1.2.6\n")
+        self.assertEqual((self.root / ".env").read_text(), "KEEP=operator\n")
+        self.assertEqual(self.calls(), ["build vm2api"])
 
     def release_changing_routing(self):
         """Publish v1.2.8, a release that also changes the panel-written routing.json."""
@@ -956,6 +972,8 @@ cmd_upgrade
             self.assertNotIn("FORBIDDEN_START_STACK", lines)
             self.assertEqual(lines[0], "fetch:v2.0.0")
             self.assertIn("compose:tag=v2.0.0:pull vm2api", lines)
+            check = next(i for i, l in enumerate(lines) if l.startswith("compose:tag=v2.0.0:run "))
+            self.assertLess(check, next(i for i, l in enumerate(lines) if l.startswith("migrate:")))
             self.assertIn("env_tag=v1.5.160", lines)
             mig_line = next(l for l in lines if l.startswith("migrate:"))
             self.assertIn("--auto-catchup", mig_line)

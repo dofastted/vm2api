@@ -373,6 +373,7 @@ impl SchedulerEngine {
             _ => (origin_pool, false),
         };
 
+        let start_pool = snap.request_pool(start_pool, &req);
         // The gate is scoped to the entry pool. Preserve the declared ID for every
         // fallback, switch and queue handoff to verify in its own namespace.
         let gate_parent = self
@@ -778,6 +779,7 @@ impl SchedulerEngine {
             _ => (origin_pool, false),
         };
 
+        let start_pool = snap.request_pool(start_pool, &req.next_attempt);
         // Admin diagnostic `pin_node_key` must never fail over to another node during `switch()`.
         if let Some(pin_key) = req
             .next_attempt
@@ -1427,7 +1429,7 @@ impl SchedulerEngine {
             } else {
                 origin
             };
-            (current.as_ref(), pool)
+            (current.as_ref(), current.request_pool(pool, req))
         };
         let is_slot_switch = slot_switch.is_some();
         let mut explain = DecisionExplain::new(
@@ -2855,6 +2857,7 @@ impl SchedulerEngine {
                         explain.set_affinity(AffinityWhy::PoolFullQueueWake, &slot.node_key);
                         let latest_snap = self.config.load();
                         let target_pool = latest_snap.get_pool(&won.pool.id).unwrap_or(&won.pool);
+                        let target_pool = latest_snap.request_pool(target_pool, req);
                         let node_cfg = latest_snap
                             .get_node(&slot.node_key)
                             .or_else(|| snap.get_node(&slot.node_key));

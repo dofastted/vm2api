@@ -369,10 +369,16 @@ async fn routing_modes_propagate_from_config_through_schedcfg_and_drive_schedule
     assert_eq!(repo_routing["pool"]["strategy"], json!("balanced"));
     assert_eq!(repo_routing["gemini"]["pool"]["strategy"], Value::Null);
 
-    let rt = RoutingRuntime::new(routing_path.clone(), repo_routing, Arc::new(NoRoutingHooks));
+    std::fs::write(&routing_path, repo_routing_text).unwrap();
+    let rt = RoutingRuntime::load(routing_path.clone(), Arc::new(NoRoutingHooks)).unwrap();
     let init_view = rt.view().await;
-    assert_eq!(init_view["data"]["pool"]["strategy"], json!("balanced"));
-    assert_eq!(init_view["data"]["gemini"]["pool"]["strategy"], Value::Null);
+    assert_eq!(init_view["data"]["applied"], false);
+    for name in ["anthropic", "openai", "google"] {
+        assert_eq!(
+            rt.current()["vendors"][name]["scheduler"]["strategy"],
+            "balanced"
+        );
+    }
 
     let db_pools = vec![
         db_pool_row(
@@ -408,7 +414,7 @@ async fn routing_modes_propagate_from_config_through_schedcfg_and_drive_schedule
     let t0 = now_ms();
     let engine = SchedulerEngine::new(EngineOptions::default());
 
-    // Phase A: global balanced, codex null (inherit), gemini null (inherit).
+    // Phase A: all three vendors start balanced.
     let input1 = build_input(1, (*rt.current()).clone(), db_pools.clone(), t0);
     let out1 = build_config_snapshot(&input1);
     assert_eq!(drift::detect(&out1, &input1, false), None);
@@ -489,10 +495,13 @@ async fn routing_modes_propagate_from_config_through_schedcfg_and_drive_schedule
     assert_eq!(gem_counts.get("gemini_env:gem-hi").copied().unwrap_or(0), 3);
     assert_eq!(gem_counts.get("gemini_env:gem-lo").copied().unwrap_or(0), 1);
 
-    // Phase B: PUT global=fill, codex=cache_first, gemini stays null (inherits fill).
+    // Phase B: change the three independent defaults.
     rt.put(json!({
-        "pool": { "strategy": "fill" },
-        "codex": { "pool": { "strategy": "cache_first" } },
+        "vendors": {
+            "anthropic": { "scheduler": { "strategy": "fill" } },
+            "openai": { "scheduler": { "strategy": "cache_first" } },
+            "google": { "scheduler": { "strategy": "fill" } }
+        }
     }))
     .await
     .expect("routing put Phase B");
@@ -535,7 +544,7 @@ async fn routing_modes_propagate_from_config_through_schedcfg_and_drive_schedule
     assert!(sync2.ok && sync2.applied);
     engine.update_telemetry_from(TelemetrySource::ControlPlane, phase_ab_telemetry());
 
-    // Under Fill, sequential sessions on Claude & inherited Gemini always pack *-hi (sub_weight 30).
+    // Under Fill, sequential sessions on Claude & Gemini always pack *-hi (sub_weight 30).
     for i in 0..4 {
         let (c_nk, c_exp) = acquire_commit_release(
             &engine,
@@ -635,12 +644,12 @@ async fn routing_modes_propagate_from_config_through_schedcfg_and_drive_schedule
             .ok
     );
 
-    // Phase C: PUT global=cache_first (idle window 300s), codex=null (inherits cache_first),
-    // gemini=balanced (explicit override).
+    // Phase C: OpenAI remains cache_first while the other two vendors change.
     rt.put(json!({
-        "pool": { "strategy": "cache_first", "unbound_idle_first_window_seconds": 300 },
-        "codex": { "pool": { "strategy": null } },
-        "gemini": { "pool": { "strategy": "balanced" } },
+        "vendors": {
+            "anthropic": { "scheduler": { "strategy": "cache_first" } },
+            "google": { "scheduler": { "strategy": "balanced" } }
+        }
     }))
     .await
     .expect("routing put Phase C");
@@ -716,7 +725,7 @@ async fn routing_modes_propagate_from_config_through_schedcfg_and_drive_schedule
         "unbound_exp={unbound_exp:?}"
     );
 
-    // Reverting Gemini from inherited Fill -> explicit Balanced override shares new sessions by
+    // Reverting Gemini from Fill -> explicit Balanced override shares new sessions by
     // sub_weight (30:10) despite the headroom gap. The idle sessions Fill left on gem-hi are no
     // load, so gem-lo has nothing to catch up on: six picks are hi, lo, hi, hi, hi, lo.
     let mut gem_c_counts: HashMap<String, usize> = HashMap::new();

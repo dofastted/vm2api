@@ -12,7 +12,7 @@ import { api } from '@/lib/api'
 import { databaseMetricsQueryOptions } from '@/features/database/queries'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { AboutPane } from './about-pane'
-import { BackupPane } from './backup-pane'
+import { BackupRecords } from './backup-records'
 import {
   backupActionDisabled,
   backupEngineOf,
@@ -20,7 +20,6 @@ import {
   backupRestoreDisabled,
   parseBackupFilename,
 } from './backup-utils'
-import { NotifyPane } from './notify-pane'
 import { NotifyAuditTable } from './notify/notify-audit-table'
 import { NotifyEfficiencyPanel } from './notify/notify-efficiency-panel'
 import {
@@ -31,7 +30,6 @@ import {
   shouldAutoFetchPreview,
   startPreviewRequest,
 } from './notify/notify-preview-card'
-import { OfficialCcSettingsPane } from './official-cc-pane'
 import {
   backupConfigQueryOptions,
   backupsQueryOptions,
@@ -42,8 +40,7 @@ import {
   notifyQueryOptions,
   routingQueryOptions,
 } from './queries'
-import { Socks5Pane } from './socks5-pane'
-import { TelemetryPane } from './telemetry-pane'
+import { TelemetryInstances } from './telemetry-instances'
 
 const {
   confirmDialogCalls,
@@ -164,112 +161,31 @@ function renderWithClient(
   }
 }
 
-describe('P3-03: OfficialCcSettingsPane copy and hello placeholder', () => {
-  it('adds placeholder="hello" and calibrates OAuth profile vs usage tier copy', () => {
-    const html = renderToStaticMarkup(
-      <OfficialCcSettingsPane config={{}} onChange={() => {}} />
-    )
-    expect(html).toContain('官方 Claude Code 初装')
-    expect(html).toContain('placeholder="hello"')
-    expect(html).toContain(
-      '优先取官方 OAuth profile 等级，缺失时按完整官方 usage 推断'
-    )
-    expect(html).not.toContain('账号等级以完整官方 usage 为准')
-    expect(html).not.toContain('首次对话后保持常驻')
-  })
-})
-
-describe('P2-11 & P3-05: TelemetryPane card separation, retroactive warning, and Socks5Pane copy', () => {
-  it('splits immediate slot switches from deferred global policy card and warns on retroactive opt-in', () => {
-    const html = renderWithClient(
-      <TelemetryPane
-        auditRetention={7}
-        onAuditRetentionChange={() => {}}
-        interval={600}
-        defaultEnabled={true}
-        disableNonessentialTraffic={false}
-        onIntervalChange={() => {}}
-        onDefaultEnabledChange={() => {}}
-        onDisableNonessentialTrafficChange={() => {}}
-      />,
-      (client) => {
-        client.setQueryData(routingQueryOptions().queryKey, {
-          telemetry: { default_enabled: false },
-        })
-        client.setQueryData(dashboardQueryOptions().queryKey, {
-          vms: [
-            {
-              id: 'vm-01',
-              name: 'Claude 1',
-              status: 'running',
-              seed_policy: { telemetry_disabled: true },
-            },
-          ],
-        } as never)
-      }
-    )
-
-    expect(html).toContain('实例遥测开关')
-    expect(html).toContain('即时生效')
-    expect(html).toContain('全局遥测策略')
-    expect(html).toContain('CRAG 上传回执保留时间')
-    expect(html).toContain('1 个月（30 天）')
-    expect(html).toContain('需底部保存')
-    expect(html).toContain('默认开启遥测（保存时同步现有 Claude 实例）')
-    expect(html).toContain('当前有 1 个现有 Claude 实例处于关闭状态')
-    expect(html).not.toContain('>新建槽默认开启<')
-  })
-
-  it('notes per-node bind_limit adjustment on /proxies in Socks5Pane', () => {
-    const html = renderWithClient(<Socks5Pane />)
-    expect(html).toContain('bind_limit')
-    expect(html).toContain('/proxies')
-    expect(html).toContain('默认上限 5 台')
-  })
-})
-
-describe('P2-12: NotifyPane console placeholder and email SMTP channel', () => {
-  it('renders /cc placeholder, 4th email status pill, and SMTP config card', () => {
-    const seed = (client: QueryClient) => {
-      client.setQueryData(notifyQueryOptions().queryKey, {
-        config: {} as never,
-        channels: {
-          email: true,
-          telegram: false,
-          wecom: false,
-          feishu: false,
-          dingtalk: true,
-          any: true,
-        },
+describe('TelemetryInstances', () => {
+  it('counts the instances that would change and says the buttons act at once', () => {
+    const html = renderWithClient(<TelemetryInstances />, (client) => {
+      client.setQueryData(routingQueryOptions().queryKey, {
+        telemetry: { default_enabled: false },
       })
-    }
-    const rulesHtml = renderWithClient(
-      <NotifyPane value={undefined} onChange={() => {}} defaultTab='rules' />,
-      seed
-    )
-    expect(rulesHtml).toContain('placeholder="https://panel.example.com/cc"')
-    expect(rulesHtml).toContain('邮件已就绪')
-    expect(rulesHtml).toContain('钉钉已就绪')
-
-    const channelsHtml = renderWithClient(
-      <NotifyPane
-        value={undefined}
-        onChange={() => {}}
-        defaultTab='channels'
-      />,
-      seed
-    )
-    expect(channelsHtml).toContain('钉钉群自定义机器人')
-    expect(channelsHtml).toContain('aria-label="钉钉 Webhook"')
-    expect(channelsHtml).toContain('aria-label="钉钉加签密钥"')
-    expect(channelsHtml).toContain('aria-label="钉钉 @所有人"')
-    expect(channelsHtml).toContain('邮件通知（SMTP）')
-    expect(channelsHtml).toContain('aria-label="SMTP 服务器"')
-    expect(channelsHtml).toContain('aria-label="SMTP 端口"')
-    expect(channelsHtml).toContain('aria-label="邮件收件人"')
+      client.setQueryData(dashboardQueryOptions().queryKey, {
+        vms: [
+          {
+            id: 'vm-01',
+            name: 'Claude 1',
+            status: 'running',
+            seed_policy: { telemetry_disabled: true },
+          },
+        ],
+      } as never)
+    })
+    expect(html).toContain('点了就直接执行，不用保存。')
+    expect(html).toMatch(/全部开启<span[^>]*>1<\/span>/)
+    expect(html).toMatch(/0 \/ 1 已开启/)
   })
+})
 
-  it('renders 4-column efficiency KPIs, 3-platform snapshot, Telegram preview, anti-noise rules, and audit log filters', () => {
+describe('notify details', () => {
+  it('renders efficiency numbers, platform snapshot, message preview and send records', () => {
     const seed = (client: QueryClient) => {
       client.setQueryData(notifyQueryOptions().queryKey, {
         config: { enabled: true } as never,
@@ -409,47 +325,29 @@ describe('P2-12: NotifyPane console placeholder and email SMTP channel', () => {
       )
     }
 
-    const overviewHtml = renderWithClient(
-      <NotifyPane value={undefined} onChange={() => {}} />,
-      seed
+    const client = new QueryClient()
+    seed(client)
+    const overviewHtml = renderToStaticMarkup(
+      <NotifyEfficiencyPanel
+        range='24h'
+        onRangeChange={() => {}}
+        efficiency={client.getQueryData(
+          notifyEfficiencyQueryOptions('24h').queryKey
+        )}
+        isLoading={false}
+        isError={false}
+        onRetry={() => {}}
+        snapshot={client.getQueryData(notifyQueryOptions().queryKey)?.snapshot}
+      />
     )
-    expect(overviewHtml).toContain('90.1%')
-    expect(overviewHtml).toContain('100.0%')
-    expect(overviewHtml).toContain('Anthropic')
-    expect(overviewHtml).toContain('OpenAI')
-    expect(overviewHtml).toContain('Google')
-    expect(overviewHtml).toContain('上游全量')
-    expect(overviewHtml).toContain('风控审计')
-    // Inactive sub-tabs are not mounted on initial render (no eager preview/deliveries queries).
-    expect(overviewHtml).not.toContain('Telegram 实时预览')
-    expect(overviewHtml).not.toContain('推送审计日志')
-
-    const reportsHtml = renderWithClient(
-      <NotifyPane value={undefined} onChange={() => {}} defaultTab='reports' />,
-      seed
-    )
-    expect(reportsHtml).toContain('Telegram 实时预览')
-    expect(reportsHtml).toContain('立即发送一次')
-
-    const rulesHtml = renderWithClient(
-      <NotifyPane value={undefined} onChange={() => {}} defaultTab='rules' />,
-      seed
-    )
-    expect(rulesHtml).toContain('aria-label="防抖持续时长（秒）"')
-    expect(rulesHtml).toContain('aria-label="Anthropic 400 阈值"')
-
-    const channelsHtml = renderWithClient(
-      <NotifyPane
-        value={undefined}
-        onChange={() => {}}
-        defaultTab='channels'
-      />,
-      seed
-    )
-    expect(channelsHtml).toContain('aria-label="Telegram 代理地址"')
-    expect(channelsHtml).toContain('aria-label="Telegram Topic Thread ID"')
-    expect(channelsHtml).toContain('推送审计日志')
-    expect(channelsHtml).toContain('等待防抖持续 60s')
+    client.clear()
+    expect(overviewHtml).toContain('为什么没有发')
+    expect(overviewHtml).toMatch(/共检查 <span[^>]*>142<\/span> 次/)
+    expect(overviewHtml).toContain('(35.2%)')
+    expect(overviewHtml).toContain('$142.86')
+    for (const label of ['Anthropic', 'OpenAI', 'Google']) {
+      expect(overviewHtml).toContain(`>${label}</td>`)
+    }
 
     expect(notifyEfficiencyQueryOptions('24h').placeholderData).toBe(
       keepPreviousData
@@ -655,13 +553,11 @@ describe('P2-12: NotifyPane console placeholder and email SMTP channel', () => {
       />,
       seed
     )
-    expect(auditWithSelectedHtml).toContain(
-      '审计详情 · Anthropic 上游 400 突增'
-    )
+    expect(auditWithSelectedHtml).toContain('详情 · Anthropic 上游 400 突增')
   })
 })
 
-describe('P2-14: BackupPane localized config form, item metadata, disabled actions, and filename parsing', () => {
+describe('P2-14: BackupRecords localized config form, item metadata, disabled actions, and filename parsing', () => {
   it('parses .tar.gz and .pgdump filenames from Content-Disposition and falls back to item file_name safely', () => {
     expect(
       parseBackupFilename(
@@ -769,7 +665,7 @@ describe('P2-14: BackupPane localized config form, item metadata, disabled actio
       backupActionDisabled({ id: 'b3', status: 'ok', file_exists: false })
     ).toBe(true)
 
-    const html = renderWithClient(<BackupPane />, (client) => {
+    const html = renderWithClient(<BackupRecords />, (client) => {
       client.setQueryData(backupConfigQueryOptions().queryKey, {
         ok: true,
         config: { enabled: true, interval_hours: 12, retention: 10 },
@@ -815,9 +711,6 @@ describe('P2-14: BackupPane localized config form, item metadata, disabled actio
       })
     })
 
-    expect(html).toContain('自动备份策略')
-    expect(html).toContain('备份间隔（小时）')
-    expect(html).toContain('保留份数')
     expect(html).toContain('下次自动备份')
     expect(html).not.toContain('"interval_hours":12')
     expect(html).toContain('当前数据库：PostgreSQL')
@@ -887,22 +780,22 @@ describe('P2-14: BackupPane localized config form, item metadata, disabled actio
 
     renderToStaticMarkup(
       <QueryClientProvider client={client}>
-        <BackupPane />
+        <BackupRecords />
       </QueryClientProvider>
     )
 
-    // BackupPane mounts restore & delete ConfirmDialogs; locate the delete dialog
+    // BackupRecords mounts restore & delete ConfirmDialogs; locate the delete dialog
     const deleteDialog = confirmDialogCalls.find(
-      (d) => d.title === '确认删除备份'
+      (d) => d.title === '删除这份备份？'
     )
     expect(deleteDialog).toBeDefined()
     expect(deleteDialog?.destructive).toBe(true)
-    expect(deleteDialog?.confirmText).toBe('确认删除')
+    expect(deleteDialog?.confirmText).toBe('删除备份')
     expect(deleteDialog?.cancelBtnText).toBe('取消')
     expect(deleteDialog?.isLoading).toBe(false)
 
-    // 4th useMutation in BackupPane is `remove` (saveConfig=0, create=1, restore=2, remove=3)
-    const removeMutation = recordedMutations[3]
+    // create=0, restore=1, remove=2
+    const removeMutation = recordedMutations[2]
     expect(removeMutation).toBeDefined()
     mockApi.mockResolvedValueOnce({ ok: true, deleted: 'bak_del_1' })
     await removeMutation.options.mutationFn?.('bak_del_1', {} as never)
@@ -927,18 +820,18 @@ describe('P2-14: BackupPane localized config form, item metadata, disabled actio
     // Re-render with delete mutation pending: ConfirmDialog locks with isLoading=true and blocks re-entry
     confirmDialogCalls.length = 0
     recordedMutations.length = 0
-    mutationPendingOverride.pendingIndex = 3
+    mutationPendingOverride.pendingIndex = 2
     renderToStaticMarkup(
       <QueryClientProvider client={client}>
-        <BackupPane />
+        <BackupRecords />
       </QueryClientProvider>
     )
     const pendingDeleteDialog = confirmDialogCalls.find(
-      (d) => d.title === '确认删除备份'
+      (d) => d.title === '删除这份备份？'
     )
     expect(pendingDeleteDialog?.isLoading).toBe(true)
     pendingDeleteDialog?.handleConfirm?.()
-    expect(recordedMutations[3].mutateSpy).not.toHaveBeenCalled()
+    expect(recordedMutations[2].mutateSpy).not.toHaveBeenCalled()
 
     client.clear()
   })
@@ -955,7 +848,7 @@ describe('P2-14: BackupPane localized config form, item metadata, disabled actio
     try {
       const html = renderToStaticMarkup(
         <QueryClientProvider client={client}>
-          <BackupPane />
+          <BackupRecords />
         </QueryClientProvider>
       )
       expect(html).toContain('role="alert"')
@@ -987,8 +880,6 @@ describe('NotifyEfficiencyPanel platform account status table', () => {
         isLoading={false}
         isError={false}
         onRetry={() => {}}
-        enabled={true}
-        onJumpToChannels={() => {}}
         snapshot={{
           at: '2026-12-08T12:00:00.000Z',
           platforms: {
@@ -1011,7 +902,7 @@ describe('NotifyEfficiencyPanel platform account status table', () => {
     )
     expect(html).toContain('role="status"')
     expect(html).toContain('aria-busy="true"')
-    expect(html).toContain('正在加载推送与降噪拦截趋势图表')
+    expect(html).toContain('正在加载发送趋势')
     expect(html).toContain('data-slot="skeleton"')
   })
 
@@ -1024,15 +915,13 @@ describe('NotifyEfficiencyPanel platform account status table', () => {
         isLoading={true}
         isError={false}
         onRetry={() => {}}
-        enabled={false}
-        onJumpToChannels={() => {}}
         snapshot={undefined}
       />
     )
     expect(html).toContain('role="status"')
     expect(html).toContain('aria-busy="true"')
-    expect(html).toContain('正在加载推送与降噪拦截趋势')
-    expect(html).toContain('正在加载拦截原因分布')
+    expect(html).toContain('正在加载发送趋势')
+    expect(html).toContain('正在加载未发送原因')
     expect(html).toContain('h-[252px]')
     expect(html).toContain('h-8')
     expect(html).toContain('data-slot="skeleton"')
@@ -1073,11 +962,9 @@ describe('Settings UX accessibility & destructive-outline conformance', () => {
         )
       }
     )
-    expect(html).toContain(
-      '<caption class="sr-only">推送审计日志列表</caption>'
-    )
+    expect(html).toContain('<caption class="sr-only">发送记录</caption>')
     expect(html).toContain('<th scope="col"')
-    expect(html).toContain('aria-label="刷新审计日志"')
+    expect(html).toContain('aria-label="刷新发送记录"')
     expect(html).toContain('aria-pressed="true"')
     expect(html).toContain('aria-expanded="false"')
     expect(html).toContain('>主池空告警</button>')
@@ -1103,13 +990,13 @@ describe('Settings UX accessibility & destructive-outline conformance', () => {
       />
     )
     expect(html).toContain('<figure')
-    expect(html).toContain('通知推送趋势图，共 1 个时段')
-    expect(html).toContain('查看趋势数据明细表（1 个时段）')
+    expect(html).toContain('发送趋势图，共 1 个时段')
+    expect(html).toContain('查看明细（1 个时段）')
     expect(html).toContain('<th scope="col"')
   })
 
-  it('renders BackupPane destructive-outline triggers with aria-labels and AboutPane fallback command', () => {
-    const backupHtml = renderWithClient(<BackupPane />, (client) => {
+  it('renders BackupRecords destructive-outline triggers with aria-labels and AboutPane fallback command', () => {
+    const backupHtml = renderWithClient(<BackupRecords />, (client) => {
       client.setQueryData(backupConfigQueryOptions().queryKey, {
         config: { enabled: true, interval_hours: 24, retention: 7 },
       })
@@ -1140,9 +1027,6 @@ describe('Settings UX accessibility & destructive-outline conformance', () => {
     expect(backupHtml).toContain('aria-label="恢复备份 bak-1"')
     expect(backupHtml).toContain('aria-label="删除备份 bak-1"')
     expect(backupHtml).toContain('border-destructive/45')
-
-    const socksHtml = renderWithClient(<Socks5Pane />)
-    expect(socksHtml).toContain('role="heading" aria-level="2"')
 
     const aboutHtml = renderWithClient(<AboutPane />)
     expect(aboutHtml).toContain('复制命令')

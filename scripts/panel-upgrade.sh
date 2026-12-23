@@ -75,6 +75,17 @@ has_ops_cli() {
   docker exec "$CONTAINER" sh -c "test -x $GATEWAY_CLI && LC_ALL=C grep -qaF KIN_UPDATE_CRAG_CORE_WAIT_MS $GATEWAY_CLI" >/dev/null 2>&1
 }
 
+# A target image without Node carries node-free. Ask it, with this deployment's environment,
+# whether a setting still asks for Node, before the running control plane is replaced. Images
+# that ship Node are not asked, and only the refusal (78) stops the upgrade.
+NODE_PREFLIGHT='[ ! -f /opt/vm2api/image-bin/node-free ] || exec /opt/vm2api/image-bin/kin-gateway node-preflight'
+node_preflight() {
+  rc=0
+  compose run --rm --no-deps -T --entrypoint sh vm2api -c "$NODE_PREFLIGHT" </dev/null || rc=$?
+  [ "$rc" != 78 ] || exit 78
+  [ "$rc" = 0 ] || echo "Could not check the target image for old Node settings (exit $rc); continuing" >&2
+}
+
 # The .mjs helper of an image that predates the subcommands.
 ops_script() {
   for script in "/opt/vm2api/legacy/scripts/$1.mjs" "/opt/vm2api/scripts/$1.mjs"; do
@@ -359,6 +370,7 @@ if [ -e .git ]; then
     fi
     compose build vm2api
   )
+  node_preflight
 else
   IMAGE_TAG=$TAG
   [ "$ARCH" != arm64 ] || IMAGE_TAG=$TAG-arm64
@@ -366,6 +378,7 @@ else
   # Stage the target for Compose without pinning a failed upgrade in .env.
   export VM2API_IMAGE_TAG="$IMAGE_TAG"
   compose pull vm2api
+  node_preflight
   # Image upgrades do not refresh Compose files. Add only the bind missing
   # from the effective configuration; leave operator files and mounts alone.
   CONFIG=$(compose config --format json vm2api)

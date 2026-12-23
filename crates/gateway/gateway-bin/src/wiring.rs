@@ -1090,6 +1090,7 @@ impl PgTopologyReads {
 trait TopologyDataPort: Send + Sync {
     async fn hydrate_startup(&self, engine: &SchedulerEngine) -> Result<(), String>;
     fn routing_snapshot(&self) -> Arc<gateway_store::RoutingSnapshot>;
+    fn routing_applied(&self, _snapshot: Arc<gateway_store::RoutingSnapshot>) {}
     fn set_scope_accounts(&self, accounts: HashMap<String, Arc<Value>>);
     async fn load_pg(&self, day_key: &str) -> PgTopologyReads;
     async fn fetch_gemini(&self, timeout: Duration) -> GeminiHostListFetch;
@@ -1114,6 +1115,10 @@ impl TopologyDataPort for StoreTopologyDataPort {
 
     fn routing_snapshot(&self) -> Arc<gateway_store::RoutingSnapshot> {
         self.store.runtime_view.routing()
+    }
+
+    fn routing_applied(&self, snapshot: Arc<gateway_store::RoutingSnapshot>) {
+        self.store.runtime_view.record_scheduler_routing(snapshot);
     }
 
     async fn load_pg(&self, day_key: &str) -> PgTopologyReads {
@@ -1223,6 +1228,7 @@ impl GeminiHostInventory {
 }
 
 struct GatheredTopology {
+    routing_snapshot: Arc<gateway_store::RoutingSnapshot>,
     input: TopologyInput,
     records_fingerprint: u64,
     routing_version: u64,
@@ -2062,6 +2068,7 @@ impl RustTopologyController {
         };
 
         Ok(GatheredTopology {
+            routing_snapshot: routing_snap,
             input,
             records_fingerprint: disk.records_fingerprint,
             routing_version,
@@ -2427,6 +2434,9 @@ impl RustTopologyController {
             config_snapshot: snap,
         });
         if res.ok && res.applied {
+            self.inner
+                .data_port
+                .routing_applied(gathered.routing_snapshot.clone());
             // Quota is omitted from regular telemetry. Seed only newly configured or
             // account-switched Codex slots so a failed initial sync, a later import,
             // or an account switch recovers persisted quota readings.

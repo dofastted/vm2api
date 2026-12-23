@@ -471,8 +471,8 @@ export function PoolStickyTab({
         <section className='space-y-2 rounded-xl border bg-card p-4'>
           <Label htmlFor='pool-foreign-session'>拒绝外来会话</Label>
           <p className='text-xs text-muted-foreground'>
-            仅对 Claude 订阅账号生效。全局模式和记录保留期限可在「设置 → 账号池
-            → 辅助设置」调整。
+            仅对 Claude 订阅账号生效。全局模式和记录保留期限可在「设置 ›
+            Anthropic › 会话」调整。
           </p>
           <Select
             value={foreignSession ?? 'inherit'}

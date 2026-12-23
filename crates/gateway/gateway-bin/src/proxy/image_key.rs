@@ -199,8 +199,10 @@ pub(super) async fn check_credentials(
         return Err(unavailable());
     };
     let selected = extract_api_key_token_with_uri(headers, Some(uri));
-    let routing = dp.fleet_store.routing();
-    let cfg = dp.failover.config().resolve_with_routing(&routing.raw);
+    let cfg = dp
+        .failover
+        .config()
+        .before_classification(&dp.fleet_store.routing().raw);
     let ms = gateway_upstream::effective_pre_commit_deadline_ms(cfg.total_retry_deadline_ms, false);
     let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
     let mut verified = None;
@@ -282,7 +284,7 @@ pub(super) async fn dispatch(
         KeyOperation::Bridge | KeyOperation::Images(_) => {}
     }
     let routing = dp.fleet_store.routing();
-    let cfg = dp.failover.config().resolve_with_routing(&routing.raw);
+    let cfg = dp.failover.config().before_classification(&routing.raw);
     let ms = gateway_upstream::effective_pre_commit_deadline_ms(cfg.total_retry_deadline_ms, false);
     let start = req
         .extensions()
@@ -330,6 +332,15 @@ pub(super) async fn dispatch(
             "Image model is outside the key allowlist",
         );
     }
+    let vendor = if model.provider == gateway_ir::ImageProvider::Google {
+        "google"
+    } else {
+        "openai"
+    };
+    let selected = dp.fleet_store.routing_for_vendor(routing, vendor);
+    let cfg = dp.failover.config().resolve_with_routing(&selected.raw);
+    let ms = gateway_upstream::effective_pre_commit_deadline_ms(cfg.total_retry_deadline_ms, false);
+    let deadline = start + Duration::from_millis(ms);
     body["model"] = json!(model.id);
     let request = match p2_routes::ImageRequest::parse(body, model, parts.uri.path()) {
         Ok(request) => request,

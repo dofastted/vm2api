@@ -84,7 +84,10 @@ async fn serve(panel: Arc<Panel>) -> String {
                 |State(p): State<Arc<Panel>>, Json(body): Json<Value>| async move {
                     p.note("reconcile", body);
                     Json(json!({ "data": { "ok": true, "summary": { "failed": 0 },
-                        "items": [{ "id": "vm-a", "deferred": true }] } }))
+                        "items": [
+                            { "id": "vm-a", "action": "needs_recreate", "deferred": true },
+                            { "id": "vm-b", "action": "skip", "deferred": true, "reason": "slot_status_unsupported" }
+                        ] } }))
                 },
             ),
         )

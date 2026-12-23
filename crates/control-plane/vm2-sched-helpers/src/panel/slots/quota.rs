@@ -1008,7 +1008,9 @@ pub fn fable_plan_eligible(vm: &Value) -> bool {
 }
 
 pub fn slot_denies_fable_for_plan(vm: &Value, _account: Option<&Value>, routing: &Value) -> bool {
-    routing.pointer("/pool/fable_requires_max") != Some(&Value::Bool(false))
+    vm2_core::routing::vendors::scheduler(routing, "anthropic")
+        .and_then(|policy| policy.get("fable_requires_max"))
+        != Some(&Value::Bool(false))
         && !fable_plan_eligible(vm)
 }
 
