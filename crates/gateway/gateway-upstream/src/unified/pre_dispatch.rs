@@ -1688,11 +1688,13 @@ impl FailoverRunner {
             panel_diagnostics,
             deadline,
         } = input;
-        let openai_flat_ir = if self.pre_dispatch().has_vm2_engine()
-            && matches!(
-                inbound_proto,
-                WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses
-            ) {
+        let openai_flat_ir = if matches!(
+            inbound_proto,
+            WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses
+        ) && self
+            .pre_dispatch()
+            .needs_openai_flat(inbound_body_json, ctx.raw_body.len())
+        {
             parsed_inbound.normalized(&ctx.headers).ok()
         } else {
             None

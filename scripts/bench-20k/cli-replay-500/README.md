@@ -1,5 +1,23 @@
 # 连续 500 RPM 的隔离回放
 
+## P1 连续调度出站窗口
+
+在下文的 Q 模板准备命令追加 `--windows`，校验原模板后生成模式为 `windows`、发送 5100 条的新副本。该命令只调整回放计划与校验工具，网关、迁移和观测补丁仍需来自同一测试版本。保留前 100 条 12 秒预热，随后连续 60 秒按 12 ms 间隔发送，期间不排空。每个 6 秒窗口 500 条，模拟上游持位 2 秒。用 `python3 -B verify_p15.py joint --require-window` 核对。不得将短持位结果代替长流验收。
+
+报告中 `windows` 的 handoff 和 upstream 包含前窗延后处理的请求，带 _same 后缀的列只看本窗发送，_pending 为窗末仍未到达相应阶段的累计请求数。每窗实际至少 500 次交接和收包对应 `every_window_at_rate`。严格同批同窗还要求每条都在所属窗口截止前收到，延后返回和结算按实际发送分钟单列。任一窗口出现迟发跨窗、缺失账本或多重授权都不能作为通过依据。
+
+同宿主的 Redis TIME 作为脚本开始附近的时钟样本，`to_script_us` 计客户端开始至该时刻，`from_script_us` 含脚本、AOF 同步、响应和任务重新获得调度的时间。跨宿主时钟不同步时不可据此归因。
+
+当合成回放没有专用 grant 事件时，仅对单次授权模式使用 `native_grants.py`。保留现场，在全新副本中排除 `out/grants.csv`，待生成 joined.csv 和 joint-owners.csv 后执行下列命令。只有原授权列全部为空或零，且原生成功申请、调度身份、AOF 持有者、端点、调度租约和交接逐条唯一吻合，才输出标注来源的派生文件。任一缺失、重复、未释放或混合证据均停止。绑定是交叉推导，不能当作独立的 grant 埋点。仍须执行原始闭环检查。
+
+```sh
+python3 -B native_grants.py "$COPY/joint/out" "$RAW/joint/out/grants.csv"
+python3 -B verify_p15.py "$COPY/joint" --baseline "$BASELINE" --require-window
+python3 -B pg_windows.py "$COPY/joint" > "$COPY/pg.csv"
+```
+
+`pg_windows.py` 仅支持完整的 windows 和 sustain 计划。按实际发送时间拆分网关内同键并发等待、连接池、事务准备、获取锁结果、写入、提交和返回。各阶段分位不可相加。lane_share_pct 为该批同键等待时长之和占该批 PG 预留时长之和的百分比。
+
 ## P0-15 快速定位与长流验收
 
 `replay-plan.cjs` 为发送端和持位端提供同一份计划。`burst` 先用 12 秒发 100 条，再用 6 秒发 500 条，每条持位 2 秒，适合定位瞬时入口积压。`sustain` 按下文的原始混合时长和 120 ms 间隔发 7500 条。发送使用绝对截止时间，同时等单调时钟和墙钟到期，以免提前跨分钟。发送中触发停发标志、超过 2048 条未完成或时钟明显跳变时停止新请求，等待已发请求。发送端和模拟上游均拒绝带非回环接口的环境。
@@ -94,6 +112,8 @@ python3 -Bu scripts/bench-20k/cli-replay-500/mirror.py send "$SOURCE/out" --seco
 ```
 
 普通文件每两秒追增量，每次接收写盘后同步。AOF 在关闭标记后传输。回执包含相对路径与 SHA-256，仍需用 `verify_match.py` 和 `flow_windows.py` 对账。这条管道没有替代数据库持久化，也不能恢复源端首次采集前已丢失的数据。详见[本轮实验记录](../../../docs/rust-pg-redis/p12-atomic.md)。
+
+断线后保留原目录，确认原镜像接收端已退出。在同一采集源重新执行只读发送命令，接收端改用 `mirror.py receive "$NEW_COPY/out" --previous "$INTERRUPTED/out"`。将文件完整传到新目录后，工具校验源端回执和旧文件的每个已保存字节，任一缺失或前缀变化都拒绝出具回执。原发压控制器不重启。接收端要求 Python 3.11 及以上。
 
 从 P0-12 起，使用 `verify_match.py "$ALIGN" --baseline "$SCALEUP" --require-monotonic` 同时核对墙钟与单调计时。缺少任一结束事件、重复、非有限数或哪怕提前不足一毫秒都会失败。该选项不降低原授权、窗口和计费条件。旧实验没有单调时钟字段，只能沿用原命令。
 

@@ -543,7 +543,7 @@ pub(super) fn push_pre_commit_auth_dead_telemetry(
 }
 
 pub(super) fn release_active_lease_with_failure(
-    active_lease: &mut Option<(LeaseGuard, scheduler_proto::AcquireResponse)>,
+    active_lease: &mut Option<(LeaseGuard, scheduler_proto::SelectedNodeInfo)>,
     pending: &PendingAttemptFailure,
     exit_id: Option<String>,
 ) {
@@ -1262,7 +1262,7 @@ pub(super) async fn resolve_unified_pre_commit_failure(
     deadline: Instant,
     eff_cfg: &FailoverConfig,
     home_same_account_retries: &mut usize,
-    active_lease: &mut Option<(LeaseGuard, scheduler_proto::AcquireResponse)>,
+    active_lease: &mut Option<(LeaseGuard, scheduler_proto::SelectedNodeInfo)>,
     exit_id: Option<String>,
     inbound_proto: WireProtocol,
     attempt_log: Option<&UnifiedAttemptLogCtx<'_>>,
@@ -1676,7 +1676,7 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
     deadline: Instant,
     eff_cfg: &FailoverConfig,
     home_same_account_retries: &mut usize,
-    active_lease: &mut Option<(LeaseGuard, scheduler_proto::AcquireResponse)>,
+    active_lease: &mut Option<(LeaseGuard, scheduler_proto::SelectedNodeInfo)>,
     exit_id: Option<String>,
     inbound_proto: WireProtocol,
 ) -> UnifiedAttemptFailureAction {

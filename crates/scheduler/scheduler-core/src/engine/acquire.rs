@@ -1099,7 +1099,7 @@ impl SchedulerEngine {
         let mut no_gate: Option<GateHoldGuard> = None;
 
         let auth = self
-            .authorize_candidate(node, &rt, dry_run, &req.request_id)
+            .authorize_candidate(node, &rt, dry_run, &req.request_id, None)
             .await
             .map_err(|_| ScheduleError::NodeBusy {
                 node_key: pin_key.to_owned(),
@@ -1194,8 +1194,12 @@ impl SchedulerEngine {
         let mut waited = Duration::ZERO;
         let mut queue_deadline = None;
         let mut refreshed = false;
+        let mut carried = None;
         loop {
-            let mut probes = SelectionProbeBudget::default();
+            let mut probes = SelectionProbeBudget {
+                carried: carried.take(),
+                ..Default::default()
+            };
             let round = self.plan_round(
                 snap,
                 start_pool,
@@ -1245,12 +1249,16 @@ impl SchedulerEngine {
                     .is_none_or(|d| tokio::time::Instant::now() < d)
             {
                 refreshed = true;
+                carried = probes.carried.take();
                 tracing::debug!(target: "gateway_execution::replan", request_id = %req.request_id);
                 continue;
             }
             let Some(rx) = events.as_mut() else {
                 return result;
             };
+            if probes.snapshot_changed {
+                return result;
+            }
             let failure = match result {
                 Ok(mut response) => {
                     if !waited.is_zero() {
@@ -1273,6 +1281,16 @@ impl SchedulerEngine {
                     tokio::time::Instant::now() + Duration::from_millis(start_pool.queue_wait_ms);
                 req_deadline.map_or(end, |d| d.min(end))
             });
+            // A replan can find only blocked nodes. Return the unbound slot
+            // before sleeping, within the same deadline as the next claim.
+            if probes.carried.is_some()
+                && !matches!(
+                    tokio::time::timeout_at(deadline, probes.release_carried()).await,
+                    Ok(Ok(()))
+                )
+            {
+                return Err(failure);
+            }
             if depth.is_none() {
                 let queue = self.pool_queues.get_or_create(&start_pool.id);
                 if !queue.try_acquire_depth_slot(start_pool.queue_max) {
@@ -1314,7 +1332,7 @@ impl SchedulerEngine {
                     }
                 };
                 match notice {
-                    Ok(Ok(key)) if !key.is_empty() && !probes.blocked.contains(&key) => {
+                    Ok(Ok(key)) if !key.is_empty() && !probes.is_blocked(&key) => {
                         unrelated += 1;
                     }
                     Ok(Ok(key))
@@ -1648,9 +1666,8 @@ impl SchedulerEngine {
                     for c in &admitted {
                         if c.metrics.concurrency_saturated()
                             && c.metrics.idle_copy().has_free_slot()
-                            && !probe_budget.blocked.contains(&c.node_key)
                         {
-                            probe_budget.blocked.push(c.node_key.clone());
+                            probe_budget.block(&c.node_key);
                         }
                     }
                 }
@@ -1838,6 +1855,13 @@ impl SchedulerEngine {
                                     let home_node_key = cand.node_key.clone();
                                     let (proceed_escape, pending_switch) =
                                         if !dry_run && !is_slot_switch {
+                                            probe_budget.release_carried().await.map_err(|_| {
+                                                probe_budget.clear_blocked();
+                                                ScheduleError::PoolExhausted {
+                                                    retry_after_sec: Some(1),
+                                                    explain: Box::new(explain.clone()),
+                                                }
+                                            })?;
                                             match self
                                                 .enter_slot_switch(
                                                     cur_pool,
