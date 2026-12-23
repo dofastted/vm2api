@@ -60,7 +60,9 @@ async fn every_vendor_field_round_trips_through_a_live_snapshot_in_isolation() {
     let root = std::env::temp_dir().join(format!("vendor-routing-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let path = root.join("routing.json");
-    std::fs::write(&path, include_bytes!("../../../../../config/routing.json")).unwrap();
+    let template =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../config/routing.json");
+    std::fs::copy(template, &path).unwrap();
     let gateway = Arc::new(TestGateway(
         RuntimeViewStore::new(
             RuntimeViewConfig {
