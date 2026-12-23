@@ -38,6 +38,8 @@ curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install
 curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade
 ```
 
+**面板 `HOST` 改成了具体 IP 的**（默认是 `0.0.0.0`，一般改在 `docker-compose.override.yml` 里）：两步升级前先把 `HOST` 改回 `0.0.0.0`，都完成后再改回来。这期间面板会监听所有网卡，先确认防火墙。
+
 如果已经用部署目录里的旧脚本执行了 `upgrade --auto-migrate`，结果取决于那份脚本的版本。两种情况都可以直接按上面两步恢复。
 
 | 旧脚本版本 | 现象 | 当前状态 |
@@ -80,7 +82,7 @@ chmod +x deploy/bluegreen/bg-deploy.sh
 
 ## 4. 有 Google 账号（Gemini 宿主）的机器
 
-这一节从 `<待定版本>` 开始适用。<!-- 版本号切版后填：去掉 Node 的版本的下一版。 -->
+这一节适用于升级到 v2.0.254 之后的版本。
 
 v2.0.252 及更早版本的 `install.sh` 会从目标版本下载旧 Node 文件（`legacy/scripts/install-gemini-payload.mjs`、`legacy/node/src/lib/gemini/payload.mjs`、`scripts/fetch-artifact-grant.mjs` 和它引用的 `artifact-grant.mjs`）。这些文件已经删除，所以旧脚本能升级控制面，但更新不了 Gemini 宿主：它会提示「Gemini 宿主服务未就绪」。下载失败发生在停止任何服务之前，原来的 Gemini 宿主照常运行，版本停在旧版。
 

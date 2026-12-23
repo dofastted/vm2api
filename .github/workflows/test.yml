@@ -82,6 +82,8 @@ jobs:
               - 'crates/**'
               - 'config/**'
               - 'migrations/**'
+              # vm2-crag tests the CRAG pin in this file against its catalogue.
+              - 'deploy/payload.json'
               - 'contracts/**'
               - 'scripts/ci/**'
               - '.github/workflows/test.yml'
