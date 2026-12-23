@@ -414,7 +414,7 @@ impl SlotLifecycle {
 
     /// Whether a slot stopped now would boot again: the refusals a boot gives before the runner
     /// starts. Read only (`exit.boot` itself marks the slot `proxy_required` when it refuses).
-    fn maintain_boot_check(&self, id: &str) -> Result<(), StepError> {
+    pub(super) fn maintain_boot_check(&self, id: &str) -> Result<(), StepError> {
         let vm = self
             .read(id)
             .ok_or_else(|| StepError::new(404, "vm_not_found", "vm not found"))?;

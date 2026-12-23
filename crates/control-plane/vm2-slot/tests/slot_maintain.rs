@@ -1,5 +1,4 @@
-//! `SlotCmd::Maintain`: what it writes, in which order it touches the runner and the disk, and
-//! what it must leave alone.
+//! Maintenance and watchdog reboots: record updates and the order of runner and disk operations.
 
 use std::fs;
 use std::path::PathBuf;
@@ -621,6 +620,41 @@ fn finding<'a>(item: &'a serde_json::Value, code: &str) -> Option<&'a str> {
         .iter()
         .find(|f| f["code"] == code)?["detail"]
         .as_str()
+}
+
+#[tokio::test]
+async fn watchdog_reboot_keeps_the_runner_up_when_boot_is_refused() {
+    let f = fixture(
+        "reboot-refused",
+        Setup {
+            exit_refuses: true,
+            ..Setup::default()
+        },
+    );
+    f.store
+        .patch(ID, |record| {
+            record.remove("schedule_off");
+            record.remove("schedule_off_reason");
+            record.set("schedulable", true);
+            Patch::Mutated
+        })
+        .unwrap();
+
+    let err = f.lc.execute(ID, SlotCmd::Reboot).await.unwrap_err();
+    assert_eq!(err.code, "proxy_required");
+    assert!(f.log().is_empty(), "{:?}", f.log());
+    let record = f.record();
+    assert_eq!(record["status"], "running");
+    assert_eq!(record["schedulable"], false);
+    assert_eq!(record["unschedulable"]["reason"], "runtime_start_failed");
+    assert_eq!(record["unschedulable"]["detail"]["code"], err.code);
+}
+
+#[tokio::test]
+async fn watchdog_reboot_stops_then_starts_when_boot_is_allowed() {
+    let f = fixture("reboot", Setup::default());
+    f.lc.execute(ID, SlotCmd::Reboot).await.unwrap();
+    assert_eq!(f.log(), ["stop", "start disk_gb=4 recreate=false"]);
 }
 
 #[tokio::test]
