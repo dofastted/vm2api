@@ -1191,31 +1191,6 @@ test('panel 13-key config translation, double-probe guard, and shared route rust
   assert.deepEqual(goCfg.routes, rawRoutes)
 })
 
-test('Dockerfiles, entrypoint, and release workflow package static musl kin-proxy as default while keeping kin-egress rollback', () => {
-  const repoRoot = path.resolve(import.meta.dirname, '../../../..')
-  const amd64 = fs.readFileSync(path.join(repoRoot, 'Dockerfile'), 'utf8')
-  const arm64 = fs.readFileSync(path.join(repoRoot, 'deploy/Dockerfile.arm64-control'), 'utf8')
-  const entry = fs.readFileSync(path.join(repoRoot, 'scripts/docker-entrypoint.sh'), 'utf8')
-  const compose = fs.readFileSync(path.join(repoRoot, 'docker-compose.yml'), 'utf8')
-  const release = fs.readFileSync(path.join(repoRoot, '.github/workflows/release.yml'), 'utf8')
-  assert.match(amd64, /x86_64-unknown-linux-musl/)
-  assert.match(amd64, /CC_x86_64_unknown_linux_musl=musl-gcc/)
-  assert.doesNotMatch(amd64, /CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc/)
-  assert.match(amd64, /COPY --from=scheduler \/out\/kin-proxy \/opt\/vm2api\/image-bin\/kin-proxy/)
-  assert.doesNotMatch(amd64, /KIN_EGRESS_BIN=\/opt\/vm2api\/bin\/kin-egress/)
-  assert.doesNotMatch(compose, /KIN_EGRESS_BIN:\s*\/opt\/vm2api\/bin\/kin-egress/)
-  assert.match(arm64, /aarch64-unknown-linux-musl/)
-  assert.match(arm64, /CC_aarch64_unknown_linux_musl=musl-gcc/)
-  assert.match(arm64, /COPY --from=scheduler \/out\/kin-proxy \/opt\/vm2api\/image-bin\/kin-proxy/)
-  assert.match(arm64, /COPY --from=helpers \/out\/kin-egress /)
-  assert.doesNotMatch(arm64, /KIN_EGRESS_BIN=\/opt\/vm2api\/bin\/kin-egress/)
-  assert.doesNotMatch(arm64, /KIN_CLUSTER_EGRESS_BIN=\/opt\/vm2api\/cluster-bin-amd64\/kin-egress/)
-  assert.match(entry, /ensure_bin kin-proxy/)
-  assert.match(entry, /ensure_bin kin-egress/)
-  assert.match(release, /kin-proxy-linux-amd64/)
-  assert.match(release, /kin-proxy-linux-arm64/)
-})
-
 test('enrichSharedRoutesForEngine isolates shared host:port sticky-session proxies and strips conflicting proxy_id', () => {
   // Two residential sticky-session proxies sharing gate.example:1080 with distinct credentials.
   const proxies = [

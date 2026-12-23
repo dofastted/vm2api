@@ -90,6 +90,39 @@ impl GeminiPanel {
         Ok(m)
     }
 
+    pub(crate) fn model_test_proxy(
+        &self,
+        id: &str,
+        raw: &Value,
+    ) -> Result<Map<String, Value>, PanelError> {
+        let owner = normalize_owner_id(self.env_owner_of(id).as_deref());
+        self.bound_proxy(
+            raw["proxy_id"].as_str().unwrap_or(""),
+            ProxyForOpts {
+                owner: owner.as_deref(),
+                ..ProxyForOpts::default()
+            },
+        )
+        .inspect_err(|error| {
+            if error.code() == "gemini_proxy_unavailable"
+                && self.test_runs.is_leader()
+                && raw["auth_state"] == "authorized"
+                && raw["oauth_imported"] != true
+                && self.deps.prefs.resolved(id)["schedulable"] != false
+            {
+                // No HTTP request or model result exists yet. Preserve the last real test.
+                self.deps.scheduler.model_result(
+                    id,
+                    "",
+                    &serde_json::json!({
+                        "error_code": error.code(),
+                        "credential_generation": raw["credential_generation"],
+                    }),
+                );
+            }
+        })
+    }
+
     /// `readEnvironment(callHost, id)` = `environmentView(await callHost('get', { id }), { id })`
     /// (bare options: only validation matters to the callers).
     async fn read_environment(&self, id: &str) -> Result<Value, PanelError> {
@@ -937,14 +970,7 @@ impl GeminiPanel {
             )
         };
         let env = crate::envview::environment_view(&raw, &bare)?;
-        let owner = self.env_owner_of(id);
-        let mut refresh = self.bound_proxy(
-            env["proxy_id"].as_str().unwrap_or(""),
-            ProxyForOpts {
-                owner: owner.as_deref(),
-                ..ProxyForOpts::default()
-            },
-        )?;
+        let mut refresh = self.model_test_proxy(id, &raw)?;
         let resolved = models
             .as_ref()
             .and_then(|m| m.resolve(model, requested.as_deref(), thinking_disabled, &raw, &env));

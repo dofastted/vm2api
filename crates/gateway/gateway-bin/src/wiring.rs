@@ -1522,23 +1522,12 @@ fn project_gemini_envs_from_host(
             .find(|(env_id, _)| env_id == id)
             .map(|(_, o)| o.clone())
     };
-    let prefs_fn = |id: &str| -> Value {
-        match gemini_prefs.get(id) {
-            Some(Value::Object(raw)) => {
-                let mut resolved = raw.clone();
-                if !resolved.contains_key("unschedulable_reason") {
-                    if let Some(reason) = raw
-                        .get("unschedulable")
-                        .and_then(|u| u.get("reason"))
-                        .cloned()
-                    {
-                        resolved.insert("unschedulable_reason".into(), reason);
-                    }
-                }
-                Value::Object(resolved)
-            }
-            _ => Value::Null,
-        }
+    let prefs_fn = |id: &str| {
+        gemini_prefs
+            .get(id)
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or(Value::Null)
     };
     let proxy_check = |pid: &str, _owner: Option<&str>| -> bool {
         is_proxy_usable_for_gemini(pid, proxy_rows, ipv6_enabled)
@@ -3710,7 +3699,9 @@ impl WiredGatewayRuntime {
         let store = Arc::new(GatewayStore::open(&cfg.to_store_config()).await?);
         match std::env::var("KIN_EXECUTION_BOARD").as_deref() {
             Ok("redis") => engine
-                .install_execution_board(crate::execution::connect(cfg).await?)
+                .install_execution_board(
+                    crate::execution::connect(cfg, store.db.pool().clone()).await?,
+                )
                 .map_err(|e| StoreError::Config(e.into()))?,
             Ok("local") | Err(std::env::VarError::NotPresent) => {}
             _ => {

@@ -6,6 +6,11 @@ use tokio::sync::broadcast;
 
 struct Grant(Arc<AtomicUsize>);
 impl ExecutionPermit for Grant {
+    fn release_unbound(self: Box<Self>) -> scheduler_core::execution::ReleaseAck {
+        self.release();
+        Box::pin(std::future::ready(Ok(())))
+    }
+
     fn release(self: Box<Self>) {
         self.0.fetch_add(1, Ordering::SeqCst);
     }

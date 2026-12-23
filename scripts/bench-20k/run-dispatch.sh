@@ -78,11 +78,56 @@ fi
 "$bin" request_quota:: --test-threads=1 --nocapture >"$out/quota.log" 2>&1
 test_path=e2e_gateway::request_quota::dispatch
 export DISPATCH_BURST=6 DISPATCH_COUNT=84
-if [[ ${1:-} == --dual || ${1:-} == --dual-compare ]]; then
+if [[ ${1:-} == --dual || ${1:-} == --dual-compare || ${1:-} == --dual-ingress || ${1:-} == --dual-policy || ${1:-} == --dual-match ]]; then
   arms=(split shared shared split shared split split shared)
   if [[ $1 == --dual-compare ]]; then
     test -x "${DISPATCH_BASELINE_BIN:?set the previous e2e_gateway_integration executable}"
     arms=(split previous shared shared previous split previous shared split split shared previous)
+  elif [[ $1 == --dual-policy || $1 == --dual-match ]]; then
+    arms=(previous shared shared previous shared previous previous shared)
+    if [[ ${DISPATCH_REVERSE:-0} == 1 ]]; then
+      arms=(shared previous previous shared previous shared shared previous)
+    fi
+    if [[ $1 == --dual-match ]]; then
+      # Freeze code and probes. Only the two children's board setting differs.
+      DISPATCH_BASELINE_BIN=$bin
+      sha256sum "$bin" >"$out/versions.log"
+      case ${DISPATCH_MATCH:-live} in
+        live|flex) overflow=live_overflow_before_eof ;;
+        last)
+          overflow=last_grant_before_eof
+          KIN_EXECUTION_MATCH=off timeout 60s "$bin" --exact "$test_path::dual::$overflow" --ignored --nocapture >"$out/$overflow-off.log" 2>&1
+          grep -q 'test result: ok. 1 passed' "$out/$overflow-off.log"
+          ;;
+        *) echo 'expected live, flex or last' >&2; exit 2 ;;
+      esac
+      export KIN_EXECUTION_MATCH=${DISPATCH_MATCH:-live}
+      for name in "$overflow" repeated_caller_id; do
+        timeout 60s "$bin" --exact "$test_path::dual::$name" --ignored --nocapture >"$out/$name.log" 2>&1
+        grep -q 'test result: ok. 1 passed' "$out/$name.log"
+      done
+    else
+      test -x "${DISPATCH_BASELINE_BIN:?set the previous e2e_gateway_integration executable}"
+      sha256sum "$DISPATCH_BASELINE_BIN" "$bin" >"$out/versions.log"
+      test "$(cut -d' ' -f1 "$out/versions.log" | sort -u | wc -l)" -eq 2
+    fi
+  elif [[ $1 == --dual-ingress ]]; then
+    test -x "${DISPATCH_BASELINE_BIN:?set the previous e2e_gateway_integration executable}"
+    test -x "${DISPATCH_RPM_BIN:?set the RPM-only executable}"
+    test -x "${DISPATCH_GUARD_BIN:?set the guard-only executable}"
+    # Four independent binaries. Balance position and first-order carry-over.
+    arms=(previous rpm shared guard  rpm guard previous shared
+          guard shared rpm previous  shared previous guard rpm)
+    if [[ ${DISPATCH_REVERSE:-0} == 1 ]]; then
+      arms=(rpm guard previous shared  previous rpm shared guard
+            shared previous guard rpm  guard shared rpm previous)
+    fi
+    sha256sum "$DISPATCH_BASELINE_BIN" "$DISPATCH_RPM_BIN" "$DISPATCH_GUARD_BIN" "$bin" >"$out/versions.log"
+    test "$(cut -d' ' -f1 "$out/versions.log" | sort -u | wc -l)" -eq 4
+    for exe in "$DISPATCH_BASELINE_BIN" "$DISPATCH_RPM_BIN" "$DISPATCH_GUARD_BIN" "$bin"; do
+      timeout 60s "$exe" --exact "$test_path::dual::repeated_caller_id" --ignored --nocapture >>"$out/repeat.log" 2>&1
+    done
+    test "$(grep -c 'test result: ok. 1 passed' "$out/repeat.log")" -eq 4
   fi
   KIN_EXECUTION_BOARD=redis "$bin" request_quota:: --test-threads=1 --nocapture >"$out/shared-quota.log" 2>&1
   timeout 60s "$bin" --exact "$test_path::dual::repeated_caller_id" --ignored --nocapture >"$out/repeat.log" 2>&1
@@ -106,9 +151,14 @@ if [[ ${1:-} == --dual || ${1:-} == --dual-compare ]]; then
       file="$out/dual$ms-$idx-$arm.out"
       mode=$arm
       exe=$bin
-      if [[ $arm == previous ]]; then
-        exe=$DISPATCH_BASELINE_BIN
-        mode=shared
+      case $arm in
+        previous) exe=$DISPATCH_BASELINE_BIN; mode=shared ;;
+        rpm) exe=$DISPATCH_RPM_BIN; mode=shared ;;
+        guard) exe=$DISPATCH_GUARD_BIN; mode=shared ;;
+      esac
+      if [[ $1 == --dual-match ]]; then
+        export KIN_EXECUTION_MATCH=${DISPATCH_MATCH:-live}
+        if [[ $arm == previous ]]; then export KIN_EXECUTION_MATCH=off; fi
       fi
       if [[ -r /proc/pressure/io ]]; then
         printf '%s %s %s %s\n' "$file" "$(cat /proc/loadavg)" "$(head -1 /proc/pressure/io)" "$(pgrep -xc rustc || true)" >>"$out/load.log"

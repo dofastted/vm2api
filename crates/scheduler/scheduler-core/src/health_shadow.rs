@@ -1039,6 +1039,10 @@ impl CredentialHealthTracker {
             if inherited && accepted > 0 {
                 self.inherited.remove(node_key);
             }
+            // Host path faults are transient. Renewing their probe deadline must not
+            // rewrite an earlier successful test or a held quota window.
+            let path_only =
+                channel == Channel::GeminiHost && tr.events.iter().all(|e| e.axis == Axis::Path);
             self.sync_persisted_slots(
                 node_type,
                 node_key,
@@ -1046,7 +1050,7 @@ impl CredentialHealthTracker {
                 &tr.state,
                 delta_ring,
                 now_ms,
-                accepted > 0,
+                accepted > 0 && !path_only,
                 |slot| {
                     !inherited
                         || (confirmed && slot.code == ReasonCode::CredentialRevoked)
@@ -1903,6 +1907,67 @@ mod tests {
             cnode.health_verdict.as_ref().unwrap()["capacity"][0]["scope"]["id"],
             "claude-fable-5"
         );
+    }
+
+    #[tokio::test]
+    async fn gemini_proxy_fault_preserves_last_test_and_recovers_on_200() {
+        let clock = Arc::new(ManualClock::new(10_000));
+        let node = test_node("host", NodeType::GeminiEnv, Provider::Google);
+        let engine = setup_engine(
+            clock.clone(),
+            CredentialHealthPolicy::default(),
+            vec![node.clone()],
+        );
+        for previously_valid in [false, true] {
+            let now = engine.now_ms();
+            let fault = HealthObserveRequest {
+                node_key: node.node_key.clone(),
+                source: "refresh".into(),
+                error_code: Some("gemini_proxy_unavailable".into()),
+                ..Default::default()
+            };
+            assert_eq!(engine.observe_health(fault.clone()).accepted, 1);
+            clock.advance_ms(10_000);
+            assert_eq!(engine.observe_health(fault).accepted, 0);
+            let snapshot = engine.live_snapshot();
+            let live = &snapshot.nodes[0];
+            let health = &live.health_verdict.as_ref().unwrap()["gemini"];
+            assert!(!live.schedulable);
+            assert_eq!(health["runtime_fault"], "gemini_proxy_unavailable");
+            assert_eq!(health["next_probe_at_ms"], now + 60_000);
+            assert_eq!(health["last_test"]["http_status"] == 200, previously_valid);
+            assert!(
+                engine
+                    .drain_persistence(DrainRequest::default())
+                    .unwrap()
+                    .credential_health_upserts
+                    .is_empty()
+            );
+            clock.advance_ms(50_000);
+            assert!(!engine.live_snapshot().nodes[0].schedulable);
+            engine.observe_health(HealthObserveRequest {
+                node_key: node.node_key.clone(),
+                source: "model_test".into(),
+                raw_json: Some(serde_json::json!({"model":"gemini-flash"})),
+                http_status: Some(200),
+                ..Default::default()
+            });
+            let snapshot = engine.live_snapshot();
+            let live = &snapshot.nodes[0];
+            let health = &live.health_verdict.as_ref().unwrap()["gemini"];
+            assert!(live.schedulable && health["runtime_fault"].is_null());
+            assert_eq!(health["status"], "available");
+            let saved = engine.drain_persistence(DrainRequest::default()).unwrap();
+            assert_eq!(saved.credential_health_upserts.len(), 1);
+            engine
+                .drain_persistence(DrainRequest {
+                    ack_batch_id: saved.batch_id,
+                    ack_only: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            clock.advance_ms(1);
+        }
     }
 
     #[tokio::test]

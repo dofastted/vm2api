@@ -1466,6 +1466,32 @@ describe('Anthropic daily session creation gate (Settings -> Quota)', () => {
     expect(listHtml).toContain('今日新会话：50/50')
   })
 
+  it('preserves disabled Gemini queue and keeps queue changes separate from session slots', () => {
+    const server = {
+      pool: { queue_max: 50, fallback_wait_timeout_ms: 30000 },
+      inference: { session_slots: 5 },
+      gemini: {
+        pool: {
+          max_concurrency_per_account: 3,
+          max_queue: 7,
+          queue_timeout_ms: 6000,
+        },
+      },
+    }
+    const draft = {
+      ...server,
+      pool: { queue_max: 23, fallback_wait_timeout_ms: 17000 },
+      gemini: { pool: { ...server.gemini.pool, max_queue: 0 } },
+    }
+    const pending = computePendingCards(draft, server)
+    expect(pending.pool.queue).toBe(true)
+    expect(pending.pool.seats).toBe(false)
+    const { body } = buildRoutingSavePayload(draft, server)
+    expect(body.pool).toEqual(draft.pool)
+    expect(body.gemini).toEqual(draft.gemini)
+    expect(body).not.toHaveProperty('inference')
+  })
+
   it('tracks inference.mode_b_builder_profile and mode_b_max_builders in pool.seats pending state, tab labels, and save payload', () => {
     const server = {
       inference: {

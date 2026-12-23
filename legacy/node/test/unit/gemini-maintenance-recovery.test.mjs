@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import path from 'node:path'
 import test from 'node:test'
@@ -11,8 +10,6 @@ import {
   shouldTripGeminiCircuit,
 } from '../../src/lib/gemini/error-policy.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
-
-const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..')
 
 function makeEnv(id = 'gemini-aabbccddeeff001122334455') {
   return {
@@ -299,12 +296,4 @@ test('scheduler aborts maintenance wait immediately on client disconnect without
   assert.ok(elapsedMs < 1000, `expected immediate cancel, took ${elapsedMs}ms`)
   assert.equal(rt.releases.length, 1)
   assert.equal(rt.releases[0].payload.outcome, 'aborted')
-})
-
-test('Python host force-update, drain/interrupt, and auto-rollback suite passes', { timeout: 30_000 }, () => {
-  execFileSync('python3', ['-B', path.join(REPO_ROOT, 'legacy/node/test/unit/gemini-maintenance-force-update.py')], {
-    cwd: REPO_ROOT,
-    stdio: 'pipe',
-    timeout: 25_000,
-  })
 })

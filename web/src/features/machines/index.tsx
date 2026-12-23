@@ -19,7 +19,14 @@ import { DetailDialog } from './detail-dialog'
 import { HostStrip } from './host-strip'
 import { MachineList, type Row } from './machine-list'
 import './machines.css'
-import { jobOf, localHost, nodeHost, usageOf, type Host } from './model'
+import {
+  jobOf,
+  localHost,
+  nodeHost,
+  usageOf,
+  type Host,
+  type Size,
+} from './model'
 import {
   deleteMachine,
   dismissJob,
@@ -30,7 +37,9 @@ import {
   resizeMachine,
 } from './queries'
 
-type Confirm = { action: 'stop' | 'restart' | 'delete'; row: Row }
+type Confirm =
+  | { action: 'stop' | 'restart' | 'delete'; row: Row }
+  | { action: 'resize'; row: Row; size: Size }
 
 const CONFIRM = {
   stop: {
@@ -41,6 +50,10 @@ const CONFIRM = {
   delete: {
     title: '删除',
     text: '机器和里面的数据会一起删除，无法恢复。',
+  },
+  resize: {
+    title: '改大小并重启',
+    text: '虚拟机会先关机，改完自动开机。里面正在跑的程序会中断，数据还在。',
   },
 } as const
 
@@ -76,6 +89,7 @@ export function MachinesPage() {
       machine,
       job: jobOf(lists[i].data?.jobs ?? [], machine),
       usage: usageOf(usages[i].data, !!usages[i].error, machine.id),
+      address: lists[i].data?.address || host.address,
       outdated:
         host.blocked ??
         (lists[i].error ? `列表刷新失败：${lists[i].error.message}` : null),
@@ -121,6 +135,9 @@ export function MachinesPage() {
         : powerMachine(host.id, machine.id, action)
     )
   }
+
+  const resize = (row: Row, size: Size) =>
+    void run(row.host.id, resizeMachine(row.host.id, row.machine, size))
 
   const nameOf = (row: Row) => row.machine.name || row.machine.id.slice(0, 12)
 
@@ -170,7 +187,7 @@ export function MachinesPage() {
             <EmptyState
               reason={
                 canCreate
-                  ? '还没有机器。选个镜像和大小，几秒就能建好一台。'
+                  ? '还没有机器。选好系统和大小，就能建一台。'
                   : '现在没有可用的宿主机，先按上面的提示处理。'
               }
               actionLabel={canCreate ? '新建机器' : undefined}
@@ -197,10 +214,9 @@ export function MachinesPage() {
               : setConfirm({ action, row: open })
           }
           onResize={(size) =>
-            void run(
-              open.host.id,
-              resizeMachine(open.host.id, open.machine, size)
-            )
+            open.machine.kind === 'kvm' && open.machine.state === 'running'
+              ? setConfirm({ action: 'resize', row: open, size })
+              : resize(open, size)
           }
           onDelete={() => setConfirm({ action: 'delete', row: open })}
           onDismiss={(id) =>
@@ -217,7 +233,8 @@ export function MachinesPage() {
           confirmText={CONFIRM[confirm.action].title}
           destructive={confirm.action === 'delete'}
           handleConfirm={() => {
-            act(confirm.row, confirm.action)
+            if (confirm.action === 'resize') resize(confirm.row, confirm.size)
+            else act(confirm.row, confirm.action)
             setConfirm(null)
           }}
         />
