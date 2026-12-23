@@ -3734,6 +3734,15 @@ def _session_egress_key(session):
     return key if isinstance(key, (bytes, bytearray)) else session.proxy_hash
 
 
+def _can_reuse_native_session(session, egress_key):
+    return (
+        session is not None
+        and secrets.compare_digest(_session_egress_key(session), egress_key)
+        and session.is_alive()
+        and not session.is_severely_unhealthy()
+    )
+
+
 def _host_resolv_conf():
     fallback = "nameserver 1.1.1.1\noptions timeout:2 attempts:2\n"
     try:
@@ -8120,6 +8129,15 @@ class Host:
             worker = self.native_sessions.get(identifier)
             if worker is None or not worker.is_alive():
                 return True
+        if not self._scale_worker(worker, identifier, desired):
+            return False
+        if worker is shard:
+            shard.members[identifier]["max_concurrency"] = desired
+        else:
+            worker.max_concurrency = desired
+        return True
+
+    def _scale_worker(self, worker, identifier, desired):
         status, _ = native_module().worker_json_request(
             worker.socket_path, worker.native_token, "POST",
             f"/internal/v1/accounts/{identifier}/scale",
@@ -8131,13 +8149,26 @@ class Host:
             },
             timeout=5.0,
         )
-        if status != 200:
-            return False
-        if worker is shard:
-            shard.members[identifier]["max_concurrency"] = desired
-        else:
-            worker.max_concurrency = desired
-        return True
+        return status == 200
+
+    def _sync_native_capacity(self, session, identifier, desired):
+        # Hold only the account lock during I/O. A fallback session can coexist
+        # with a shard, so scale the exact worker we are about to reuse.
+        if getattr(session, "max_concurrency", 1) == desired:
+            return
+        try:
+            scaled = self._scale_worker(session, identifier, desired)
+        except (OSError, HTTPException, Failure):
+            scaled = False
+        with self.lock:
+            if self.native_sessions.get(identifier) is not session:
+                raise Failure(409, "gemini_operation_busy")
+            if scaled:
+                session.max_concurrency = desired
+                return
+        # Direct socket turns are invisible to active_infers. Keep the last
+        # confirmed limit so the next acquire retries without killing a turn.
+        print(f"Gemini host op=scale id={identifier} reason=scale_failed", file=sys.stderr)
 
     def _apply_capacity(self, table, apply):
         if not isinstance(table, dict):
@@ -9584,11 +9615,8 @@ class Host:
         _, _, egress_key, _ = cached
         existing = self.native_sessions.get(identifier)
         if (
-            existing is not None
+            _can_reuse_native_session(existing, egress_key)
             and getattr(existing, "max_concurrency", 1) == env_concurrency(env, self.runtime_policy)
-            and secrets.compare_digest(_session_egress_key(existing), egress_key)
-            and existing.is_alive()
-            and not existing.is_severely_unhealthy()
         ):
             return False
         warming = getattr(self, "_warming", None)
@@ -9641,25 +9669,22 @@ class Host:
                     proxy_id, proxy_url, egress_key, egress_opts = cached
                     existing = self.native_sessions.get(identifier)
                     desired_concurrency = env_concurrency(env, self.runtime_policy)
-                    if (
-                        existing is not None
-                        and getattr(existing, "max_concurrency", 1) == desired_concurrency
-                        and secrets.compare_digest(_session_egress_key(existing), egress_key)
-                        and existing.is_alive()
-                        and not existing.is_severely_unhealthy()
-                    ):
-                        return
-                    uid = self.env_uid(env)
-                    profile = env.get("profile")
-                    auth = profile and profile_secrets(
-                        self.directory / identifier / profile, uid, include_raw=True
-                    )
-                    if not auth:
-                        return
-                    env_snapshot = dict(env)
-                    initial_model = self._initial_session_model(env_snapshot, model)
-                    if existing is not None and not self.active_infers.get(identifier):
-                        self.stop_native_session(identifier)
+                    reuse = _can_reuse_native_session(existing, egress_key)
+                    if not reuse:
+                        uid = self.env_uid(env)
+                        profile = env.get("profile")
+                        auth = profile and profile_secrets(
+                            self.directory / identifier / profile, uid, include_raw=True
+                        )
+                        if not auth:
+                            return
+                        env_snapshot = dict(env)
+                        initial_model = self._initial_session_model(env_snapshot, model)
+                        if existing is not None and not self.active_infers.get(identifier):
+                            self.stop_native_session(identifier)
+                if reuse:
+                    self._sync_native_capacity(existing, identifier, desired_concurrency)
+                    return
                 session = NativeSession(
                     self,
                     env_snapshot,
@@ -9778,17 +9803,17 @@ class Host:
         self._schedule_provision_locked(identifier, proxy_url, opts)
         egress_key = egress_fingerprint(proxy_url, opts)
         existing = self.native_sessions.get(identifier)
-        if existing is not None:
-            same_binding = (
-                getattr(existing, "max_concurrency", 1) == env_concurrency(env, self.runtime_policy)
-                and secrets.compare_digest(_session_egress_key(existing), egress_key)
-            )
-            if not same_binding and not self.active_infers.get(identifier):
-                self.stop_native_session(identifier)
-                existing = None
-            elif same_binding and existing.is_alive() and not existing.is_severely_unhealthy():
-                ready = bool(existing.is_ready(timeout=0.5))
-                return {"warmed": ready, "runtime_ready": ready, "warming": not ready}
+        if _can_reuse_native_session(existing, egress_key):
+            if getattr(existing, "max_concurrency", 1) != env_concurrency(env, self.runtime_policy):
+                self._schedule_warm_locked(identifier, model=model, force=True)
+            ready = bool(existing.is_ready(timeout=0.5))
+            return {"warmed": ready, "runtime_ready": ready, "warming": not ready}
+        if (
+            existing is not None
+            and not secrets.compare_digest(_session_egress_key(existing), egress_key)
+            and not self.active_infers.get(identifier)
+        ):
+            self.stop_native_session(identifier)
         scheduled = self._schedule_warm_locked(identifier, model=model, force=True)
         return {
             "warmed": False,
@@ -10566,14 +10591,11 @@ class Host:
         egress_key = egress_fingerprint(proxy_url, opts)
         desired_concurrency = env_concurrency(env, self.runtime_policy)
         existing = self.native_sessions.get(identifier)
-        if (
-            existing is not None
-            and getattr(existing, "max_concurrency", 1) == desired_concurrency
-            and secrets.compare_digest(_session_egress_key(existing), egress_key)
-            and existing.is_alive()
-            and not existing.is_severely_unhealthy()
-        ):
+        if _can_reuse_native_session(existing, egress_key):
             session = existing
+            if getattr(session, "max_concurrency", 1) != desired_concurrency:
+                # Panel requests hold the host lock. Let the warm worker scale outside it.
+                self._schedule_warm_locked(identifier, model=model, force=True)
         else:
             if existing is not None:
                 self.stop_native_session(identifier)
@@ -15278,22 +15300,20 @@ class Host:
         identifier = ctx["identifier"]
         egress_opts = normalize_egress_options(ctx.get("egress_options"))
         egress_key = egress_fingerprint(ctx["proxy_url"], egress_opts)
-        desired_concurrency = env_concurrency(ctx["env"], self.runtime_policy)
         with self._session_lock(identifier):
             with self.lock:
                 self._remember_runtime_proxy(ctx["env"], ctx["proxy_url"], egress_opts)
                 existing = self.native_sessions.get(identifier)
-                if (
-                    existing is not None
-                    and getattr(existing, "max_concurrency", 1) == desired_concurrency
-                    and secrets.compare_digest(_session_egress_key(existing), egress_key)
-                    and existing.is_alive()
-                    and not existing.is_severely_unhealthy()
-                ):
+                reuse = _can_reuse_native_session(existing, egress_key)
+                if reuse:
+                    env = self.environments.get(identifier, ctx["env"])
+                    desired_concurrency = env_concurrency(env, self.runtime_policy)
                     existing.last_used = time.monotonic()
-                    return existing
-                if existing is not None:
+                elif existing is not None:
                     self.stop_native_session(identifier)
+            if reuse:
+                self._sync_native_capacity(existing, identifier, desired_concurrency)
+                return existing
             session = NativeSession(
                 self,
                 ctx["env"],

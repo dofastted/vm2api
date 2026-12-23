@@ -249,6 +249,52 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
             assert healed is not None and healed is not first_session
             assert len(created_sessions) == 2
 
+        # Saving a plan without applying it must preserve in-flight turns on the next acquire.
+        env = {**host.environments[ENV_ID], "concurrency_override": False}
+        resident = make_fake_session(concurrency=3)
+        ctx = {**ctx_b, "env": dict(env)}
+        with (
+            patch.dict(host.environments, {ENV_ID: env}),
+            patch.dict(host.native_sessions, {ENV_ID: resident}),
+            patch.dict(host.active_infers, {ENV_ID: {"in-flight": {"cancel_event": threading.Event()}}}),
+            patch.object(host, "runtime_policy", {**host.runtime_policy, "accounts_per_daemon": 1}),
+            patch.object(impl, "NativeSession") as start,
+            patch.object(impl, "native_module") as native,
+        ):
+            assert not host._use_sharded_daemon()
+            scale = native.return_value.worker_json_request
+            scale.return_value = (200, {})
+            for desired in (4, 2):
+                table = {
+                    **impl.CAPACITY_DEFAULTS,
+                    "gemini_pro": {"max_concurrency": desired, "max_sessions": 4},
+                }
+                host._request("apply-policy", {"policy": {"capacity_defaults": table}, "apply_capacity": False})
+                scale.assert_not_called()
+                assert host._acquire_native_session(ctx) is resident
+                resident.close.assert_not_called()
+                start.assert_not_called()
+                scale.assert_called_once()
+                assert scale.call_args.args[2:4] == ("POST", f"/internal/v1/accounts/{ENV_ID}/scale")
+                body = scale.call_args.args[4]
+                assert body["runnable_slots"] == body["max_concurrency"] == resident.max_concurrency == desired
+                scale.reset_mock()
+
+            # Direct turns have no host entry. A failed scale leaves the worker available for retry.
+            host.active_infers.pop(ENV_ID)
+            resident.max_concurrency = 4
+            scale.side_effect = [(0, None), (200, {})]
+            assert host._acquire_native_session(ctx) is resident
+            assert resident.max_concurrency == 4
+            host._warm_worker(ENV_ID)
+            assert resident.max_concurrency == 2
+            resident.close.assert_not_called()
+            start.assert_not_called()
+
+            resident.proxy_hash = b"different egress"
+            assert host._acquire_native_session(ctx) is start.return_value
+            resident.close.assert_called_once()
+
         # 8. SlotNetworkLease refcounting: sharing vm2agy<slot> + host relay + kin-egress across NativeSession & Headless.
         assert (
             impl.rewrite_proxy_endpoint("socks5h://u%401:p%3A2@192.0.2.15:1080", "198.18.252.1", 41080)
