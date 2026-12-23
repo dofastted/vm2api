@@ -3,6 +3,17 @@ const { test } = require('node:test')
 const { plan, delayUntil } = require('./replay-plan.cjs')
 const { build, fixture } = require('./sender.cjs')
 
+test('ten dispatch windows have a single ramp and no drain gaps', () => {
+  const load = plan('windows')
+  assert.equal(load.count, 5100)
+  for (let i = 100; i < load.count; i++) {
+    assert.equal(load.offset(i), 12000 + (i - 100) * 12)
+    assert.equal(load.id(i), i)
+    assert.equal(load.hold(i), 2000)
+  }
+  assert.equal(load.offset(load.count), 72000)
+})
+
 test('immutable body slices match all five original payloads, headers and sessions', () => {
   for (const seed of [0, 95, 995, 5000, 7495]) {
     for (let i = seed; i < seed + 5; i++) {

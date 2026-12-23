@@ -357,6 +357,16 @@ impl ImageRequest {
         };
         let (status, headers, body) = upstream.map_err(|err| {
             bill.row.upstream_status = Some(i32::from(err.http_status()));
+            // Dedicated image grants cannot reselect after releasing this lease.
+            if let gateway_upstream::GatewayError::Blocked {
+                http_status: 503,
+                code,
+                ..
+            } = &err
+                && gateway_upstream::is_host_block(code)
+            {
+                return super::images::gemini_host_error(self.protocol, code);
+            }
             error(err.http_status(), "image_upstream_failed")
         })?;
         bill.row.upstream_status = Some(i32::from(status.as_u16()));

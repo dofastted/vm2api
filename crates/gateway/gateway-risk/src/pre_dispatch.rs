@@ -747,6 +747,10 @@ pub trait PreDispatchGate: Send + Sync {
         false
     }
 
+    fn needs_openai_flat(&self, _body: &serde_json::Value, _raw_len: usize) -> bool {
+        self.has_vm2_engine()
+    }
+
     /// Evaluate with optional full-body, raw-bytes, and `gateway-ir` context for multi-protocol
     /// review (`vm2-review`/`vm2-gate`), `replay400`, and `policy_device_cooldowns`.
     async fn evaluate_with_context(
@@ -2743,13 +2747,9 @@ fn truncate_utf8_bytes_safe(text: &str, max_bytes: usize) -> &str {
     if text.len() <= max_bytes {
         return text;
     }
-    let mut end = 0usize;
-    for (idx, ch) in text.char_indices() {
-        let next = idx + ch.len_utf8();
-        if next > max_bytes {
-            break;
-        }
-        end = next;
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
     }
     &text[..end]
 }
@@ -2873,8 +2873,13 @@ fn extract_tier2_hard_rules_text(
         return truncate_utf8_bytes_safe(&input.messages_tail_text, TIER2_HARD_RULES_MAX_BYTES)
             .to_owned();
     }
-    let joined = sections.join("\n\n");
-    truncate_utf8_bytes_safe(&joined, TIER2_HARD_RULES_MAX_BYTES).to_owned()
+    let mut joined = if sections.len() == 1 {
+        sections.remove(0)
+    } else {
+        sections.join("\n\n")
+    };
+    joined.truncate(truncate_utf8_bytes_safe(&joined, TIER2_HARD_RULES_MAX_BYTES).len());
+    joined
 }
 
 fn resolve_jev_borderline_downgrade(
@@ -3796,6 +3801,13 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
 
     fn has_vm2_engine(&self) -> bool {
         self.vm2_engine.is_some()
+    }
+
+    fn needs_openai_flat(&self, body: &serde_json::Value, raw_len: usize) -> bool {
+        // evaluate_inner deliberately drops the full IR for a clipped review.
+        // Use the same Unicode projection, never a byte-length approximation.
+        self.has_vm2_engine()
+            && (raw_len < review_prefix::LIMIT || !review_prefix::would_clip(body))
     }
 
     fn evaluate_admission(&self, input: &PreDispatchInput<'_>) -> Option<PreDispatchDecision> {

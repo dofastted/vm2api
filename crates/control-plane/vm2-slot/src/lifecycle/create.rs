@@ -2079,6 +2079,9 @@ pub(crate) mod codex_lifecycle_tests {
         ) -> Result<Option<ExitAudit>, ControlError> {
             Ok(None)
         }
+        fn check_boot(&self, _vm_id: &str, _owner: Option<&str>) -> Result<(), ControlError> {
+            Ok(())
+        }
         fn create_exit(
             &self,
             vm_id: &str,

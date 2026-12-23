@@ -102,10 +102,10 @@ export function inventedFableWindow(subject: FableSubject): boolean {
 /** Fable 无额度时的标签：上游要求 usage credits，Fable 已暂停调度到此槽。 */
 export const FABLE_NO_CREDITS_TEXT = '无额度'
 
-/** 开了「Fable 只派 Max」且本槽不是 Max。 */
-export const FABLE_MAX_ONLY_TEXT = '仅 Max'
+/** 当前槽位受 Fable 套餐限制。 */
+export const FABLE_PLAN_TEXT = '仅 Max 或 Team Premium'
 
-function fableMaxOnly(subject: FableSubject): boolean {
+function fablePlanRestricted(subject: FableSubject): boolean {
   return subject.fable_requires_max === true
 }
 
@@ -149,7 +149,7 @@ export function fableWeeklyFull(subject: FableSubject): boolean {
 /** 对齐 `fableProbeLabel`。 */
 export function fableProbeLabel(subject: FableSubject): string {
   const fb = subject.fable as Record<string, unknown> | undefined
-  if (fableMaxOnly(subject)) return FABLE_MAX_ONLY_TEXT
+  if (fablePlanRestricted(subject)) return FABLE_PLAN_TEXT
   if (fablePlanDenied(fb)) return '无 Fable 权限'
   if (fableCreditsRequired(subject)) return FABLE_NO_CREDITS_TEXT
   if (!fb) return '未探测'
@@ -173,10 +173,10 @@ export function fableState(subject: FableSubject): {
   const fb = subject.fable as Record<string, unknown> | undefined
   if (fb?.banned)
     return { usedPct: null, tone: { key: 'bad', cls: 'bad', text: '拒' } }
-  if (fableMaxOnly(subject)) {
+  if (fablePlanRestricted(subject)) {
     return {
       usedPct: null,
-      tone: { key: 'none', cls: 'none', text: FABLE_MAX_ONLY_TEXT },
+      tone: { key: 'none', cls: 'none', text: FABLE_PLAN_TEXT },
     }
   }
   if (fableCreditsRequired(subject)) {
@@ -349,17 +349,17 @@ export function fableCardInfo(subject: FableSubject): {
   if (fb?.banned) bits.unshift('账号拒')
   else if (fableWeeklyFull(subject)) bits.unshift('周额度满')
   if (reset) bits.push(fmtReset(reset))
-  const maxOnly = fableMaxOnly(subject)
+  const planRestricted = fablePlanRestricted(subject)
   const noCredits = fableCreditsRequired(subject)
-  if (maxOnly) bits.unshift('Fable 只派 Max 账号')
+  if (planRestricted) bits.unshift('Fable 只派给 Max 或 Team Premium 账号')
   else if (noCredits) bits.unshift('需 usage credits，已暂停 Fable 调度')
 
-  if (used != null && !noCredits && !maxOnly) {
+  if (used != null && !noCredits && !planRestricted) {
     return { usedPct: pct(used), reset, bits, badgeText: '', badgeCls: 'ok' }
   }
   const txt = fableProbeLabel(subject)
   let badgeCls: 'ok' | 'warn' | 'bad' | 'none' = 'none'
-  if (maxOnly) {
+  if (planRestricted) {
     badgeCls = 'none'
   } else if (noCredits) {
     badgeCls = 'bad'

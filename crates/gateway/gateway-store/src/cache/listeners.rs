@@ -352,24 +352,21 @@ async fn supervise_redis_role(
             break;
         }
 
-        let url_opt = if is_state {
-            if !cache.has_separate_state_redis() {
+        let slot = if is_state {
+            let Some(slot) = cache.separate_state_slot() else {
                 break;
-            }
-            cache.configured_state_redis_url()
+            };
+            slot
         } else {
-            cache.configured_redis_url()
+            cache.cache_slot.clone()
         };
-        let Some(url) = url_opt else {
+        let Some(url) = slot.configured_url() else {
             break;
         };
 
-        let healthy = if is_state {
-            cache.is_state_redis_raw_connected() && !cache.is_state_redis_circuit_open()
-        } else {
-            cache.is_redis_raw_connected() && !cache.is_redis_circuit_open()
-        };
-        if healthy {
+        // A metrics read or command may already have transitioned open -> half-open.
+        // Keep probing until a successful operation actually confirms recovery.
+        if slot.is_raw_connected() && !slot.recovery_pending() {
             backoff_ms = 500;
             if sleep_or_shutdown(Duration::from_secs(2), &mut shutdown).await {
                 break;

@@ -17,7 +17,9 @@ def rows(path):
 
 def capture(folder):
     out = folder / "out"
-    totals, = out.glob("*-totals.csv")
+    # macOS tar can add AppleDouble sidecars on Linux. Still reject two
+    # real captures instead of silently choosing one of their plans.
+    totals, = (p for p in out.glob("*-totals.csv") if not p.name.startswith("._"))
     run = totals.name.removesuffix("-totals.csv")
     with (out / f"{run}.jsonl").open() as f:
         start = json.loads(next(f))["t0"]

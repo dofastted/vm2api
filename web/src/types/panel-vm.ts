@@ -891,7 +891,7 @@ export type Vm = {
   rate_limit_tier?: string | null
   /** Whether official usage lists a Fable window; not a subscription identifier. */
   usage_has_fable?: boolean | null
-  /** 开了 pool.fable_requires_max 且本槽不是 Max：Fable 不会派到这里。 */
+  /** 套餐限制生效时，只有 Max 和 Team Premium 可以调度 Fable。 */
   fable_requires_max?: boolean
   /** 上游回「Usage credits are required」后 Fable 暂停调度到此槽，`until` 前有效。 */
   fable_credits_required?: {

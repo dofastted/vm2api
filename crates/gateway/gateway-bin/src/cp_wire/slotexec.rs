@@ -1151,6 +1151,10 @@ impl SlotRuntime for EngineSlotRuntime {
         })
     }
 
+    fn maintain(&self) -> Option<&dyn vm2_slot::lifecycle::ports::MaintainPort> {
+        self.local.get().map(|_| self as _)
+    }
+
     fn validate_machine(&self, vm: &JsObject) -> Result<(), StepError> {
         let js = JsValue::Object(vm.clone());
         if vm2_slot::kind::is_kvm_runtime(&js) || vm2_slot::kind::is_host_runtime(&js) {

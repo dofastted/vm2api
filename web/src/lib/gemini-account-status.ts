@@ -420,6 +420,21 @@ const INFERENCE_ERROR_LABELS: Readonly<Record<string, string>> = {
   license_payload_key_mismatch: 'CRAGGemini 许可与当前载荷版本不匹配',
   license_unconfigured: 'CRAGGemini 订阅未配置',
   gemini_subscription_sync_pending: 'CRAGGemini 宿主订阅同步中',
+  // Rust 健康状态管理原样写进 account_health.reason / runtime_fault 的代码：
+  // reauth_required、model_test_pending、transport_error 由 credential-health 写入；
+  // 大写代码是模型测试失败时的 upstream_reason（gateway quota_headers 提取）。
+  QUOTA_EXHAUSTED: '模型额度已用完',
+  RESOURCE_EXHAUSTED: '模型额度已用完',
+  MODEL_CAPACITY_EXHAUSTED: 'Google 模型容量不足（503）',
+  VALIDATION_REQUIRED: 'Google 账号需完成身份验证',
+  TOS_VIOLATION: 'Google 因违反服务条款已停用该账号',
+  ACCOUNT_SUSPENDED: 'Google 已停用或封禁该账号（403）',
+  UNSUPPORTED_REGION: 'Google 403：地区不受支持或账号受限',
+  UNSUPPORTED_CLIENT: 'Google 拒绝当前客户端版本（UNSUPPORTED_CLIENT）',
+  GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT: 'Google 拒绝当前客户端版本（服务条款）',
+  reauth_required: 'Google 登录状态无效，需要重新授权',
+  model_test_pending: '等待模型测试',
+  transport_error: '网络传输错误',
 }
 
 export const DEFAULT_GEMINI_TEST_PROMPT = 'hello'
@@ -1534,16 +1549,18 @@ export function geminiAccountStatus(
   const availability: PoolAvailabilityState =
     environment.availability_state ?? 'unavailable'
   const restricted = environment.restricted === true
-  const restrictReason = environment.restriction?.text ?? health?.reason ?? null
-  const fault = health?.runtime_fault
-  const runtimeFault =
-    fault && Object.prototype.hasOwnProperty.call(INFERENCE_ERROR_LABELS, fault)
-      ? INFERENCE_ERROR_LABELS[fault]
-      : (fault ?? null)
+  // 只翻译显示用的原因，判断仍读原始代码；查不到中文就显示原始代码。
+  const reasonLabel = (code?: string | null) =>
+    code && Object.prototype.hasOwnProperty.call(INFERENCE_ERROR_LABELS, code)
+      ? INFERENCE_ERROR_LABELS[code]
+      : (code ?? null)
+  const restrictReason =
+    environment.restriction?.text ?? reasonLabel(health?.reason)
+  const runtimeFault = reasonLabel(health?.runtime_fault)
   const blocker =
     runtimeFault ??
-    environment.unschedulable_reason ??
-    health?.reason ??
+    reasonLabel(environment.unschedulable_reason) ??
+    reasonLabel(health?.reason) ??
     hostBlocker ??
     null
   const inference = inferenceTone(environment)

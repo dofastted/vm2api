@@ -177,7 +177,7 @@ pub struct ParsedInbound {
     pub endpoint_kind: InboundEndpointKind,
     pub raw_body: Bytes,
     pub facts: RoutingFacts,
-    dom_cache: OnceLock<Option<Arc<Value>>>,
+    dom_cache: OnceLock<(Bytes, Option<Arc<Value>>)>,
     cch_verified: OnceLock<Option<bool>>,
     normalized: OnceLock<Arc<NormalizedFlatRequest>>,
 }
@@ -205,26 +205,26 @@ impl ParsedInbound {
         })
     }
 
+    fn dom(&self) -> &Option<Arc<Value>> {
+        &self
+            .dom_cache
+            .get_or_init(|| {
+                (
+                    self.raw_body.clone(),
+                    serde_json::from_slice(&self.raw_body).ok().map(Arc::new),
+                )
+            })
+            .1
+    }
+
     /// Parses the raw JSON body into an `Arc<Value>` at most once per request.
     pub fn raw_json_arc(&self) -> Option<Arc<Value>> {
-        self.dom_cache
-            .get_or_init(|| {
-                serde_json::from_slice::<Value>(&self.raw_body)
-                    .ok()
-                    .map(Arc::new)
-            })
-            .clone()
+        self.dom().clone()
     }
 
     /// Borrows the single cached `serde_json::Value` DOM, parsing it on first access.
     pub fn raw_json(&self) -> Option<&Value> {
-        self.dom_cache
-            .get_or_init(|| {
-                serde_json::from_slice::<Value>(&self.raw_body)
-                    .ok()
-                    .map(Arc::new)
-            })
-            .as_deref()
+        self.dom().as_deref()
     }
 
     /// Cached official CC CCH verification verdict (when applicable).
@@ -243,7 +243,8 @@ impl ParsedInbound {
         if let Some(existing) = self.normalized.get() {
             return Ok(Arc::clone(existing));
         }
-        let req = parse_inbound_normalized(&self.endpoint_kind, &self.raw_body, headers)?;
+        let mut req = self.parse_owned(headers)?;
+        req.after_parse();
         let arc = Arc::new(req);
         let _ = self.normalized.set(Arc::clone(&arc));
         Ok(arc)
@@ -258,14 +259,52 @@ impl ParsedInbound {
     ) -> Result<NormalizedFlatRequest, WireError> {
         match self.normalized.get() {
             Some(existing) => Ok(NormalizedFlatRequest::clone(existing)),
-            None => parse_inbound_normalized(&self.endpoint_kind, &self.raw_body, headers),
+            None => {
+                let mut req = self.parse_owned(headers)?;
+                req.after_parse();
+                Ok(req)
+            }
         }
     }
 
     /// Owned pre-`after_parse()` normalized request for callers that expand stateful history
     /// (such as `previous_response_id`) before enforcing `after_parse()` invariants.
     pub fn parse_owned(&self, headers: &HeaderMap) -> Result<NormalizedFlatRequest, WireError> {
-        parse_inbound(&self.endpoint_kind, &self.raw_body, headers)
+        // Reuse the routing DOM only for the exact original buffer. Keep the
+        // unnormalized representation for previous-response expansion.
+        let Some((raw, Some(body))) = self.dom_cache.get().filter(|(raw, _)| {
+            raw.as_ptr() == self.raw_body.as_ptr() && raw.len() == self.raw_body.len()
+        }) else {
+            return parse_inbound(&self.endpoint_kind, &self.raw_body, headers);
+        };
+        use crate::wire::{anthropic, gemini, openai_chat, openai_responses};
+        let mut req = match &self.endpoint_kind {
+            InboundEndpointKind::AnthropicMessages | InboundEndpointKind::AnthropicCountTokens => {
+                anthropic::parse_anthropic_dom(
+                    body,
+                    raw,
+                    headers,
+                    self.endpoint_kind.is_count_tokens(),
+                )?
+            }
+            InboundEndpointKind::OpenAiChatCompletions => {
+                openai_chat::parse_chat_dom(body, headers)?
+            }
+            InboundEndpointKind::Gemini { path_and_query } => {
+                let (parser, _, _) = parse_gemini_endpoint_path(path_and_query);
+                gemini::parse_gemini_dom(&parser, body, headers)?
+            }
+            InboundEndpointKind::OpenAiResponsesHttp
+            | InboundEndpointKind::OpenAiResponsesCompact
+            | InboundEndpointKind::OpenAiResponsesWs
+            | InboundEndpointKind::OpenAiResponsesInputTokens => {
+                openai_responses::parse_responses_dom(body.as_ref().clone(), headers)?
+            }
+        };
+        if self.endpoint_kind.is_count_tokens() {
+            req.semantics.is_count_tokens = true;
+        }
+        Ok(req)
     }
 }
 
@@ -495,6 +534,44 @@ mod tests {
     use super::*;
     use gateway_ir::{FlatRole, FlatStopReason};
     use serde_json::json;
+
+    #[test]
+    fn cached_dom_matches_wire_and_preserves_unexpanded_payload() {
+        use InboundEndpointKind::*;
+        let headers = HeaderMap::new();
+        let messages = json!({"model":"claude-sonnet-4-5","max_tokens":12,"messages":[{"role":"user","content":"你好"}]});
+        let responses = json!({"model":"gpt-5","input":"你好","previous_response_id":"resp_1"});
+        for (kind, payload) in [
+            (AnthropicMessages, messages.clone()),
+            (AnthropicCountTokens, messages.clone()),
+            (OpenAiChatCompletions, messages),
+            (OpenAiResponsesHttp, responses.clone()),
+            (OpenAiResponsesInputTokens, responses.clone()),
+            (
+                OpenAiResponsesWs,
+                json!({"type":"response.create","response":responses}),
+            ),
+            (
+                Gemini {
+                    path_and_query: "/v1beta/models/gemini-2.5-pro:generateContent".into(),
+                },
+                json!({"contents":[{"role":"user","parts":[{"text":"你好"}]}]}),
+            ),
+        ] {
+            let raw = Bytes::from(serde_json::to_vec(&payload).unwrap());
+            let expected = parse_inbound(&kind, &raw, &headers).unwrap();
+            let mut inbound = ParsedInbound::from_raw(kind, raw, &headers).unwrap();
+            assert_eq!(inbound.raw_json(), Some(&payload));
+            assert_eq!(inbound.parse_owned(&headers).unwrap(), expected);
+            let mut normalized = expected.clone();
+            normalized.after_parse();
+            assert_eq!(inbound.normalized_owned(&headers).unwrap(), normalized);
+            assert_eq!(inbound.normalized(&headers).unwrap().as_ref(), &normalized);
+            assert_eq!(inbound.parse_owned(&headers).unwrap(), expected);
+            inbound.raw_body = Bytes::from_static(b"{");
+            assert!(inbound.parse_owned(&headers).is_err());
+        }
+    }
 
     #[test]
     fn parsed_inbound_caches_single_dom_and_transcoder_restores_tool_names() {

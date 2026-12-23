@@ -16,7 +16,7 @@ use super::list::{service, unavailable};
 use super::summary::{normalize_owner, summarize_auto_stop, summarize_vm};
 use crate::acl::PanelRole;
 use crate::auth::AuthContext;
-use crate::body::read_json_body_or_empty;
+use crate::body::{read_json_body, read_json_body_or_empty};
 use crate::handlers::RequestMeta;
 use crate::response::json;
 use crate::state::PanelState;
@@ -909,6 +909,80 @@ pub async fn circuit_reset(
     )
 }
 
+/// Request body of [`maintain`]: switches only. Sizes are decided on the record inside the
+/// command, never taken from the caller's preview. Only an explicit `"dry_run": false` changes
+/// anything: the command stops slots and rewrites disks.
+fn maintain_options(body: &Value) -> Option<vm2_slot::maintain::Options> {
+    let body = body.as_object()?;
+    let flag = |k: &str| match body.get(k) {
+        None => Some(false),
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => None,
+    };
+    let components = match body.get("components") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(a)) => Some(
+            a.iter()
+                .map(|v| v.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()?,
+        ),
+        Some(_) => return None,
+    };
+    let disk_warn_pct = match body.get("disk_warn_pct") {
+        None | Some(Value::Null) => vm2_slot::maintain::DEFAULT_DISK_WARN_PCT,
+        Some(v) => v.as_f64().filter(|n| (50.0..=99.0).contains(n))?,
+    };
+    Some(vm2_slot::maintain::Options {
+        apply: match body.get("dry_run") {
+            None => false,
+            Some(Value::Bool(dry_run)) => !dry_run,
+            Some(_) => return None,
+        },
+        components: vm2_slot::maintain::normalize_components(components.as_deref())?,
+        disk_warn_pct,
+        no_resize: flag("no_resize")?,
+        recreate_outdated: flag("recreate_outdated")?,
+    })
+}
+
+/// `POST /api/panel/vms/:id/maintain`: the per-slot part of `vm-maintain`, run inside the
+/// gateway so that record writes and disk expansion are serialized with the slot's other work.
+pub async fn maintain(
+    State(state): State<PanelState>,
+    Extension(meta): Extension<RequestMeta>,
+    body: Body,
+) -> Response {
+    let (_svc, lc) = match ctx(&state) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let raw = seg4(&meta.path);
+    let id = crate::jscompat_local::decode_uri_component(&raw).unwrap_or(raw);
+    let body = match read_json_body(body, 8192).await {
+        Ok(v) => v,
+        Err(e) => return json(e.status, &e.body),
+    };
+    let Some(options) = maintain_options(&body) else {
+        return json(
+            StatusCode::BAD_REQUEST,
+            &json!({ "ok": false, "error": { "code": "maintain_invalid_request", "message": "maintain request is invalid" } }),
+        );
+    };
+    match lc
+        .execute(&id, vm2_slot::lifecycle::SlotCmd::Maintain { options })
+        .await
+    {
+        Ok(done) => {
+            let item = done.extra.get("item").map(to_serde).unwrap_or(Value::Null);
+            json(StatusCode::OK, &json!({ "ok": true, "data": item }))
+        }
+        Err(e) => json(
+            StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            &json!({ "ok": false, "error": { "code": e.code, "message": e.message } }),
+        ),
+    }
+}
+
 /// `GET /api/panel/vms/fleet-status`.
 pub async fn fleet_status(State(state): State<PanelState>) -> Response {
     let (_svc, lc) = match ctx(&state) {
@@ -945,6 +1019,37 @@ fn strip_vm_record_cooldown_fields(r: &mut vm2_slot::jscompat_local::json::JsObj
     r.remove("temp_unschedulable_until");
     r.remove("temp_unschedulable_reason");
     r.remove("codex_limited_until");
+}
+
+#[cfg(test)]
+mod maintain_request_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_explicit_dry_run_false_applies() {
+        for body in [
+            json!({}),
+            json!({ "dry_run": true }),
+            json!({ "components": ["disk"] }),
+        ] {
+            assert!(!maintain_options(&body).unwrap().apply, "{body}");
+        }
+        assert!(
+            maintain_options(&json!({ "dry_run": false }))
+                .unwrap()
+                .apply
+        );
+        for body in [
+            json!(null),
+            json!([]),
+            json!({ "dry_run": "false" }),
+            json!({ "dry_run": null }),
+            json!({ "dry_run": false, "components": ["nope"] }),
+            json!({ "dry_run": false, "disk_warn_pct": 10 }),
+        ] {
+            assert!(maintain_options(&body).is_none(), "{body}");
+        }
+    }
 }
 
 #[cfg(test)]

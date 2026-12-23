@@ -44,7 +44,15 @@ export type RecoverReport = {
   ok: boolean
   duration_ms: number
   steps: RecoverStep[]
-  diagnosis: Diagnosis
+  // Rust SlotRuntime may return only { ok } here. Detailed checks come from
+  // GET /diagnose and must not be replaced with this compact result.
+  diagnosis: Pick<Diagnosis, 'ok'> & Partial<Omit<Diagnosis, 'ok'>>
+}
+
+export function hasDiagnosisChecks(
+  diagnosis: RecoverReport['diagnosis'] | null | undefined
+): diagnosis is Diagnosis {
+  return !!diagnosis && Array.isArray(diagnosis.checks)
 }
 
 export function firstFailingCheck(diagnosis: Diagnosis): DiagnosisCheck | null {
@@ -62,7 +70,9 @@ export function firstRecoverFailure(report: RecoverReport): {
 } {
   const step = report.steps.find((s) => !s.ok)
   if (step) return { code: step.code, message: step.message }
-  const check = firstFailingCheck(report.diagnosis)
+  const check = hasDiagnosisChecks(report.diagnosis)
+    ? firstFailingCheck(report.diagnosis)
+    : null
   if (check) return { code: check.code, message: check.message }
   return { code: null, message: '恢复未完成' }
 }

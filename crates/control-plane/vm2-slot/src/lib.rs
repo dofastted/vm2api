@@ -93,6 +93,7 @@ pub mod kind;
 pub mod lifecycle;
 pub mod machine_profile;
 pub mod machine_spec;
+pub mod maintain;
 pub mod naming;
 pub mod official_cc;
 pub mod owner;

@@ -49,6 +49,12 @@ impl super::ExitPort for SharedExit {
             .expect("exit lock")
             .boot(vm_id, kind, owner, self.allow_platform_fallback)
     }
+    fn check_boot(&self, vm_id: &str, owner: Option<&str>) -> Result<(), ControlError> {
+        self.inner
+            .lock()
+            .expect("exit lock")
+            .check_boot(vm_id, owner, self.allow_platform_fallback)
+    }
     fn create_exit(
         &self,
         vm_id: &str,
