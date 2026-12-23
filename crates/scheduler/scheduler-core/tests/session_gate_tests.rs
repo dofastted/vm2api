@@ -639,10 +639,14 @@ async fn ephemeral_probe_bypasses_session_gate() {
     let engine = build_two_node_engine();
     let sid = "550e8400-e29b-41d4-a716-446655440033";
 
-    let r1 = engine
-        .acquire(make_req("req_r1", "pool_1", ModelFamily::Claude, sid))
-        .await
-        .unwrap();
+    // Pin only the main turn to vm2. Both nodes are eligible for the label.
+    let mut main = make_req("req_r1", "pool_1", ModelFamily::Claude, sid);
+    main.exclude_nodes.push("claude_vm:vm1".into());
+    let r1 = engine.acquire(main).await.unwrap();
+    assert_eq!(r1.selected_node.node_key, "claude_vm:vm2");
+    engine.commit(CommitRequest {
+        lease_id: r1.lease_id.clone(),
+    });
 
     let mut probe_req = make_req("req_probe", "pool_1", ModelFamily::Claude, sid);
     probe_req.is_ephemeral_probe = true;
@@ -672,6 +676,23 @@ async fn ephemeral_probe_bypasses_session_gate() {
         exit_id: None,
         ..Default::default()
     });
+
+    let mut label = make_req("req_label", "pool_1", ModelFamily::Claude, "fork-id");
+    label.session_id_source = Some("summary_fork".into());
+    label.parent_session_id = Some(sid.into());
+    label.is_ephemeral_probe = true;
+    label.skip_session_gate = true;
+    let fork = engine.acquire(label).await.unwrap();
+    assert_eq!(fork.selected_node.node_key, r1.selected_node.node_key);
+    assert_eq!(
+        fork.explain.affinity.why,
+        Some(AffinityWhy::EphemeralFollowSession)
+    );
+    assert_eq!(fork.session_gate_wait_ms, 0);
+    assert_eq!(engine.node_active_sessions("claude_vm:vm2"), 1);
+    assert_eq!(engine.node_active_sessions("claude_vm:vm1"), 0);
+    release_ok_lease(&engine, fork.lease_id);
+
     engine.release(ReleaseRequest {
         lease_id: r1.lease_id,
         outcome: ReleaseOutcome::Ok,
@@ -914,6 +935,17 @@ async fn engine_no_queue_serializes_same_session_and_skips_capacity_waits() {
         t0.elapsed() < Duration::from_millis(500),
         "no_queue must still skip pool capacity wait, took {:?}",
         t0.elapsed()
+    );
+
+    // A progress label skips the caller's FIFO, never the node's concurrency cap.
+    let mut fork = make_req("req_summary", "pool_1", ModelFamily::Claude, sid_b);
+    fork.session_id_source = Some("summary_fork".into());
+    fork.is_ephemeral_probe = true;
+    fork.skip_session_gate = true;
+    fork.no_queue = true;
+    assert_eq!(
+        engine.acquire(fork).await.unwrap_err().code(),
+        ErrorCode::PoolExhausted
     );
 
     // 3. Same-session turn 2 with no_queue=true MUST serialize via SessionGate FIFO (not 429 session_in_flight).
@@ -1219,6 +1251,26 @@ async fn daily_session_gate_survives_cross_day_restart_hydration_and_drains_delt
         .await
         .expect("cross-day hydrated continuation must bypass daily_session_limit");
     assert_eq!(a_cont.selected_node.node_key.as_str(), "claude_vm:vm1");
+
+    // With the main turn still running and the daily budget full, the label
+    // consumes a lease but does not create another active conversation.
+    let mut label = make_req("r_label", "pool_daily", ModelFamily::Claude, "fork-id");
+    label.session_id_source = Some("summary_fork".into());
+    label.is_ephemeral_probe = true;
+    label.skip_session_gate = true;
+    label.no_queue = true;
+    let fork = eng2.acquire(label).await.unwrap();
+    assert_eq!(fork.selected_node.node_key, a_cont.selected_node.node_key);
+    assert_ne!(fork.lease_id, a_cont.lease_id);
+    assert_eq!(eng2.node_inflight("claude_vm:vm1"), 2);
+    assert_eq!(eng2.node_active_sessions("claude_vm:vm1"), 1);
+    eng2.release(ReleaseRequest {
+        lease_id: fork.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        ..Default::default()
+    });
+    assert_eq!(eng2.node_inflight("claude_vm:vm1"), 1);
+    assert_eq!(eng2.node_active_sessions("claude_vm:vm1"), 1);
 }
 
 #[tokio::test]

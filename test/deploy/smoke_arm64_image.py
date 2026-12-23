@@ -26,7 +26,12 @@ import urllib.request
 root = Path('/opt/vm2api')
 expected = json.loads(sys.argv[1])
 assert (root / 'VERSION').read_text().strip() == expected['version']
-assert subprocess.check_output(['node', '-p', 'process.arch'], text=True).strip() == 'arm64'
+# No Node.js runtime: `node` is the shell shim for upgrade scripts that predate its removal.
+assert os.uname().machine == 'aarch64'
+assert Path('/usr/local/bin/node').read_bytes().startswith(b'#!/bin/sh')
+assert (root / 'image-bin' / 'node-free').is_file()
+for absent in (root / 'node_modules', root / 'legacy', Path('/usr/local/bin/npm'), Path('/usr/local/lib/node_modules')):
+    assert not absent.exists(), absent
 assert os.environ.get('DOCKER_DEFAULT_PLATFORM') != 'linux/amd64'
 
 def elf(path, machine, static=False):
@@ -54,7 +59,6 @@ if crag.exists():
 for name in ('kin-worker', 'kin-egress'):
     elf(root / 'image-bin' / name, 183, static=True)
     elf(root / 'cluster-bin-amd64' / name, 62, static=True)
-elf(root / 'image-bin' / 'kin-api-kernel', 183, static=True)
 elf(root / 'image-bin' / 'kin-proxy', 183, static=True)
 # Rust kin-scheduler / kin-gateway link dynamically against bookworm glibc (not static).
 elf(root / 'image-bin' / 'kin-scheduler', 183)
@@ -107,8 +111,7 @@ try:
         except (urllib.error.URLError, TimeoutError):
             assert time.monotonic() < deadline, 'health readiness timeout'
             time.sleep(0.5)
-    # kin-gateway (default PID 1) answers /health itself; /console and /api/panel are served by the
-    # hosted Node child, which can still be starting: wait for it within the same deadline.
+    # The console may become ready after /health; wait for it within the same deadline.
     while True:
         assert server.poll() is None, 'control plane exited before the console became ready'
         try:
@@ -132,32 +135,11 @@ try:
         assert db_info.get('engine') == 'postgres', f'expected postgres engine, got {db_info}'
         assert db_info.get('ok') is True, f'expected healthy postgres, got {db_info}'
         assert 'redis' in str(cache_info.get('mode') or '').lower(), f'expected redis cache mode, got {cache_info}'
-    for name in ('kin-worker', 'kin-egress', 'kin-proxy', 'kin-api-kernel'):
+    for name in ('kin-worker', 'kin-egress', 'kin-proxy'):
         elf(root / 'bin' / name, 183, static=True)
         assert (root / 'bin' / name).read_bytes() == (root / 'image-bin' / name).read_bytes()
     elf(root / 'bin' / 'kin-scheduler', 183)
     assert (root / 'bin' / 'kin-scheduler').read_bytes() == (root / 'image-bin' / 'kin-scheduler').read_bytes()
-    subprocess.run(['node', '--input-type=module', '-e', r"""
-import assert from 'node:assert/strict'
-import fs from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
-import { ensureSlotComputer } from './legacy/node/src/lib/identity/slot-computer.mjs'
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'computer-smoke-'))
-try {
-  for (const type of ['docker', 'kvm']) {
-    const vm = { id: `vm-smoke-${type}`, runtime: { type } }
-    const first = ensureSlotComputer(root, vm)
-    const second = ensureSlotComputer(root, vm)
-    assert.equal(first.created, true)
-    assert.equal(second.created, false)
-    assert.equal(second.hostname, first.hostname)
-    assert.equal(second.guest_machine_id, first.guest_machine_id)
-  }
-} finally {
-  fs.rmSync(root, { recursive: true, force: true })
-}
-"""], cwd=root, check=True, timeout=120)
 finally:
     server.terminate()
     try:
@@ -165,7 +147,7 @@ finally:
     except subprocess.TimeoutExpired:
         server.kill()
         server.wait(timeout=5)
-print('PASS: native control plane, amd64 cluster helpers, x86 payload deps, QEMU computer, stable Docker/KVM identities, entrypoint refresh, health and console')
+print('PASS: native control plane, amd64 cluster helpers, x86 payload deps, QEMU computer, no Node runtime, entrypoint refresh, health and console')
 '''
 
 

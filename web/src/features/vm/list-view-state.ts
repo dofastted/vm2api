@@ -17,8 +17,9 @@ export type VmTableSort = { key: string; dir: 1 | -1 }
  *
  * 平台由网址决定，这里的 `kind` 只用来判断页码和滚动位置还算不算数。
  *
- * 放 sessionStorage：跟着标签页走，关掉即清。键名带当前登录用户，换人登录读不到上一个人
- * 搜过的内容。
+ * 整份放 sessionStorage，跟着标签页走。筛选和排序另存一份到 localStorage，新开标签页时
+ * 沿用上次的选择；搜索词、页码和滚动位置不跨标签页。键名带当前登录用户，换人登录读不到
+ * 上一个人的内容。
  */
 export type ListViewFilters = {
   mode: VmListMode
@@ -113,7 +114,9 @@ export function readListViewState(
   mode: VmListMode
 ): ListViewState | null {
   try {
-    const saved = parseListViewState(window.sessionStorage.getItem(viewKey()))
+    const saved =
+      parseListViewState(window.sessionStorage.getItem(viewKey())) ??
+      parseListViewState(window.localStorage?.getItem(viewKey()) ?? null)
     return !saved || (saved.kind === kind && saved.mode === mode)
       ? saved
       : { ...saved, kind, mode, page: 1, scrollY: 0 }
@@ -128,6 +131,20 @@ function writeListViewState(view: ListViewState) {
     window.sessionStorage.setItem(viewKey(), JSON.stringify(view))
   } catch {
     // 写不进去只影响下次回到本页时的恢复
+  }
+}
+
+/** 每次改了筛选或排序就存，刷新和新开标签页都能接着用。 */
+export function rememberListView(view: ListViewFilters) {
+  writeListViewState({ ...view, scrollY: 0 })
+  const { filter, supplierFilter, sort, dir, tableSort } = view
+  try {
+    window.localStorage.setItem(
+      viewKey(),
+      JSON.stringify({ filter, supplierFilter, sort, dir, tableSort })
+    )
+  } catch {
+    // 写不进去时只在本标签页内记住
   }
 }
 
@@ -179,11 +196,11 @@ const TYPING =
 const OVERLAY =
   '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]'
 
-/** 列表页的单键快捷键：`/` 搜索，`V` 换模式。正在输入，或有弹窗、菜单、抽屉开着时不响应。 */
+/** 列表页的单键快捷键：`/` 搜索，`V` 换模式，`T` 换主题。正在输入，或有弹窗、菜单、抽屉开着时不响应。 */
 export function listShortcut(
   event: ShortcutEvent,
   root: Pick<Document, 'querySelector'>
-): 'search' | 'mode' | null {
+): 'search' | 'mode' | 'theme' | null {
   if (
     event.altKey ||
     event.ctrlKey ||
@@ -198,7 +215,9 @@ export function listShortcut(
       ? 'search'
       : event.key.toLowerCase() === 'v'
         ? 'mode'
-        : null
+        : event.key.toLowerCase() === 't'
+          ? 'theme'
+          : null
   if (!action) return null
   const target = event.target as Partial<Element> | null
   if (target?.closest?.(TYPING) || root.querySelector(OVERLAY)) return null

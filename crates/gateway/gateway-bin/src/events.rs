@@ -1,5 +1,5 @@
 //! stdout JSON event lines — the deploy protocol (`deploy/bluegreen/bg-deploy.sh`, kin-gateway
-//! node_supervisor). Names, fields and field order are Node's (`src/server.mjs` line refs on each
+//! the former Node supervisor). Names, fields and field order are Node's (`src/server.mjs` line refs on each
 //! builder); one line per event, written whole and flushed. Logs go to stderr, never stdout.
 
 use serde_json::{Map, Value, json};

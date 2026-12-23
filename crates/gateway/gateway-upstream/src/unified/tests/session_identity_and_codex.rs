@@ -8,6 +8,184 @@ use super::support::{
 use gateway_proto::convert::parse_inbound_normalized;
 
 #[test]
+fn claude_progress_labels_fork_only_the_current_verified_agent_instruction() {
+    const SID: &str = "11111111-2222-4333-8444-555555555555";
+    let resolve = |body: &Value, official: bool, agent: &str, count: bool| {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "user-agent",
+            HeaderValue::from_static("claude-cli/2.1.337 (external, cli)"),
+        );
+        headers.insert("x-claude-code-agent-id", agent.parse().unwrap());
+        for (key, value) in [
+            ("x-app", "cli"),
+            ("anthropic-version", "2023-06-01"),
+            ("x-stainless-lang", "js"),
+            ("x-stainless-runtime", "node"),
+            ("x-stainless-package-version", "0.128.0"),
+            ("x-claude-code-session-id", SID),
+        ] {
+            headers.insert(key, HeaderValue::from_static(value));
+        }
+        let ctx = UnifiedRequestContext {
+            request_id: "progress-test".into(),
+            endpoint_kind: if count {
+                InboundEndpointKind::AnthropicCountTokens
+            } else {
+                InboundEndpointKind::AnthropicMessages
+            },
+            method: "POST".into(),
+            path: "/v1/messages".into(),
+            headers,
+            raw_body: Bytes::from(serde_json::to_vec(body).unwrap()),
+            api_key: ApiKeyAuthRecord::default(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        };
+        let mut facts = parse_inbound_normalized(&ctx.endpoint_kind, &ctx.raw_body, &ctx.headers)
+            .unwrap()
+            .facts;
+        if official {
+            facts.client_origin = ClientOrigin::OfficialClaudeCode {
+                tier: OfficialCcOriginTier::OfficialDirect,
+                version: None,
+            };
+        }
+        resolve_unified_scheduler_identity(
+            &ctx,
+            &facts,
+            &PoolId::const_new("claude"),
+            None,
+            body,
+            Some(&SID.into()),
+            count,
+        )
+    };
+    let label = json!({
+        "model":"claude-haiku-4-5",
+        "max_tokens":48,
+        "metadata":{"user_id":format!("user_{}_account_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee_session_{SID}", "a".repeat(64))},
+        "system": [
+            {"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.337.abc; cc_entrypoint=cli;"},
+            {"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."},
+            {"type":"text","text":"You write a 3-5 word progress label for a background agent."}
+        ],
+        "messages":[{"role":"user","content":"<task>\nCheck the build</task>"}]
+    });
+    let prompt = r#"Describe your most recent action in 3-5 words using present tense (-ing). Name the file or function, not the branch. Do not use tools.
+
+Good: "Reading runAgent.ts"
+Good: "Fixing null check in validate.ts"
+Good: "Running auth module tests"
+Good: "Adding retry logic to fetchUser"
+
+Bad (past tense): "Analyzed the branch diff"
+Bad (too vague): "Investigating the issue"
+Bad (too long): "Reviewing full branch diff and AgentTool.tsx integration"
+Bad (branch name): "Analyzed adam/background-summary branch diff""#;
+    let mut transcript = json!({
+        "model":"claude-haiku-4-5",
+        "max_tokens":48,
+        "metadata":label["metadata"],
+        "tools":[{"name":"Bash","input_schema":{"type":"object"}}],
+        "messages":[{"role":"user","content":"Check the build"},{"role":"assistant","content":"Checking."},
+            {"role":"user","content":prompt}]
+    });
+    let mut reminder = transcript.clone();
+    let previous = prompt.replacen(
+        "\n\n",
+        "\nPrevious: Reading tests — say something NEW.\n",
+        1,
+    );
+    reminder["messages"][2]["content"] = json!([{"type":"text","text":previous}]);
+    reminder["messages"].as_array_mut().unwrap().push(json!({
+        "role":"system",
+        "content":[{"type":"text","text":"<total_tokens>12 tokens left</total_tokens>"}]
+    }));
+    let mut tool_history = transcript.clone();
+    tool_history["messages"][1]["content"] = json!([
+        {"type":"tool_use","id":"build","name":"Bash","input":{"command":"make"}}
+    ]);
+    tool_history["messages"][2]["content"] = json!([
+        {"type":"tool_result","tool_use_id":"build","content":"Build passed"},
+        {"type":"text","text":"<system-reminder>Check the date.</system-reminder>"},
+        {"type":"text","text":previous},
+        {"type":"text","text":"<total_tokens>12 tokens left</total_tokens>"}
+    ]);
+    // With client restrictions off the legacy verifier can miss a beta-less
+    // label. Use the parsed origin as-is, without injecting an admission tier.
+    let unverified = resolve(&label, false, "agent1", false);
+    assert_eq!(
+        unverified.session_id_source.as_deref(),
+        Some("summary_fork")
+    );
+    assert!(unverified.parent_session_id.is_none());
+    for body in [&label, &transcript, &reminder, &tool_history] {
+        let fork = resolve(body, true, "agent1", false);
+        assert_eq!(fork.session_id_source.as_deref(), Some("summary_fork"));
+        assert!(
+            fork.is_ephemeral_probe && fork.is_auxiliary_or_side_call && !fork.has_stable_session
+        );
+        assert_eq!(fork.parent_session_id.as_deref(), Some(SID));
+        assert!(fork.legacy_session_id.is_none());
+        assert_eq!(fork.audit_session_id.as_deref(), Some(SID));
+        assert_ne!(
+            fork.effective_pre_session_id,
+            resolve(body, true, "agent1", false).effective_pre_session_id
+        );
+        let mut invalid = body.clone();
+        invalid["metadata"] = Value::Null;
+        for other in [
+            resolve(&invalid, false, "agent1", false),
+            resolve(body, true, " ", false),
+            resolve(body, true, "agent1", true),
+        ] {
+            assert_ne!(other.session_id_source.as_deref(), Some("summary_fork"));
+        }
+    }
+    let mut extra = label.clone();
+    extra["messages"][0]["content"] = json!([
+        {"type":"text","text":"<task>\nCheck the build</task>"},
+        {"type":"text","text":"Continue editing the file."}
+    ]);
+    assert_ne!(
+        resolve(&extra, true, "agent1", false)
+            .session_id_source
+            .as_deref(),
+        Some("summary_fork")
+    );
+    let mut with_tools = label;
+    with_tools["tools"] = transcript["tools"].clone();
+    let ordinary = |body: &Value| {
+        let main = resolve(body, true, "agent1", false);
+        assert!(main.has_stable_session && !main.is_ephemeral_probe);
+        assert_eq!(main.session_id_source.as_deref(), Some("subagent"));
+    };
+    ordinary(&with_tools);
+    tool_history["messages"][2]["content"][1]["text"] =
+        json!("<system-reminder>Check the date.</system-reminder>Continue editing.");
+    ordinary(&tool_history);
+    reminder["messages"][3]["content"] = json!("unrelated reminder");
+    ordinary(&reminder);
+    for content in [
+        json!("Run the build"),
+        json!([{"type":"tool_result","content":prompt}]),
+        json!([{"type":"text","text":prompt},{"type":"text","text":"Continue."}]),
+        json!([{"type":"text","text":"Continue editing the file."},{"type":"text","text":prompt}]),
+        json!(prompt.replacen(
+            "\n\n",
+            "\nPrevious: first\nsecond — say something NEW.\n",
+            1
+        )),
+        json!(prompt.replace("Good:", "Bad:")),
+    ] {
+        transcript["messages"][2]["content"] = content;
+        ordinary(&transcript);
+    }
+}
+
+#[test]
 fn responses_parent_requires_codex_cli_identity() {
     for (ua, expected) in [
         ("example/1", None),
@@ -2102,6 +2280,23 @@ fn codex_two_slot_runner(
     clock: Arc<dyn scheduler_core::Clock>,
     keep_pin: bool,
 ) -> (FailoverRunner, ApiKeyAuthRecord, Arc<Mutex<Vec<String>>>) {
+    codex_two_slot_runner_with_routing(
+        url_a,
+        url_b,
+        clock,
+        json!({
+            "failover": { "max_account_switches": 3 },
+            "pool": { "keep_pin_on_model_gate": keep_pin, "session_affinity_first": true }
+        }),
+    )
+}
+
+fn codex_two_slot_runner_with_routing(
+    url_a: String,
+    url_b: String,
+    clock: Arc<dyn scheduler_core::Clock>,
+    routing: Value,
+) -> (FailoverRunner, ApiKeyAuthRecord, Arc<Mutex<Vec<String>>>) {
     use scheduler_core::{EngineOptions, SchedulerEngine};
     use scheduler_proto::{
         BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
@@ -2254,10 +2449,7 @@ fn codex_two_slot_runner(
         ..Default::default()
     });
     let fleet = Arc::new(VmFleetStore {
-        routing: json!({
-            "failover": { "max_account_switches": 3 },
-            "pool": { "keep_pin_on_model_gate": keep_pin, "session_affinity_first": true }
-        }),
+        routing,
         vms: vec![
             gateway_store::VmRuntimeRecord {
                 vm_id: CompactString::const_new("cvm-a"),
@@ -4609,10 +4801,7 @@ pub(super) fn codex_model_mappings_rewrites_aliases_and_protects_catalog_models(
     assert_eq!(err.code.as_str(), "codex_model_mapping_invalid");
 }
 
-/// Files uploaded to an API provider are unknown to the gateway. Only Codex accounts refuse
-/// them, so a request that ends up on an API endpoint must keep its reference untouched.
-#[tokio::test]
-async fn unknown_file_ids_still_reach_api_endpoints() {
+fn openai_api_runner(base_url: &str, protocol: &str, routing: Value) -> FailoverRunner {
     use scheduler_core::{EngineOptions, SchedulerEngine};
     use scheduler_proto::{BootstrapRequest, ConfigSnapshot, Role};
     struct AllowLicense;
@@ -4627,6 +4816,231 @@ async fn unknown_file_ids_still_reach_api_endpoints() {
         }
     }
 
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine.set_dataplane_owned_node_types(&[NodeType::ApiEndpoint]);
+    let snapshot: ConfigSnapshot = serde_json::from_value(json!({
+        "config_version": 1,
+        "nodes": [{
+            "node_key": "api_endpoint:oai", "node_type": "api_endpoint", "node_id": "oai",
+            "provider": "openai", "protocol": protocol, "weight_tier_mode": "manual",
+            "weight_tier": 1, "sub_weight": 10, "capacity": {"max_concurrency": 1}, "enabled": true
+        }],
+        "pools": [{
+            "id": "__virtual_api__", "queue_wait_ms": 5000,
+            "members": [{
+                "node_key": "api_endpoint:oai", "node_type": "api_endpoint", "node_id": "oai",
+                "enabled": true, "member_role": "active", "member_order": 1
+            }]
+        }]
+    }))
+    .unwrap();
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: "ep-file-api".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snapshot,
+        ..Default::default()
+    });
+    let fleet = Arc::new(QaTestFleetStore {
+        routing,
+        endpoints: vec![make_qa_endpoint("oai", base_url, protocol, true)],
+    });
+    FailoverRunner::new(
+        engine,
+        Arc::new(QaTestAuthStore),
+        fleet.clone(),
+        Arc::new(QaTestLogSink),
+        Arc::new(QaAllowAllGate),
+        Arc::new(crate::crag_uds::CragUdsClient::new(
+            std::path::PathBuf::from("/virtual"),
+            fleet,
+            Arc::new(AllowLicense),
+        )),
+        Arc::new(crate::api_direct::ApiDirectClient::new(
+            Duration::from_secs(5),
+        )),
+    )
+}
+
+fn history_turn(key: &ApiKeyAuthRecord, id: &str, previous: Option<&str>) -> UnifiedRequestContext {
+    let mut turn = codex_audio_request(key, id, "gpt-5.4", false);
+    let mut body = json!({"model":"gpt-5.4", "stream":true, "input":"Remember example-alpha"});
+    if let Some(previous) = previous {
+        body["previous_response_id"] = json!(previous);
+        body["input"] = json!("Compare with example-beta");
+    }
+    turn.raw_body = Bytes::from(body.to_string());
+    turn
+}
+
+async fn history_server(seen: Arc<Mutex<Vec<Value>>>) -> (String, tokio::task::JoinHandle<()>) {
+    spawn_qa_mock_server(move |req| {
+        let seen = seen.clone();
+        async move {
+            use http_body_util::BodyExt;
+            let raw = req.into_body().collect().await.unwrap().to_bytes();
+            let mut seen = seen.lock().unwrap();
+            seen.push(serde_json::from_slice(&raw).unwrap());
+            let id = format!("resp_history_{}", seen.len());
+            let created =
+                json!({"type":"response.created", "response":{"id":id,"model":"gpt-5.4"}});
+            let completed =
+                json!({"type":"response.completed", "response":{"id":id,"status":"completed"}});
+            let mut sse = format!("event: response.created\ndata: {created}\n\n");
+            if String::from_utf8_lossy(&raw).contains("[[KIN_REDACT_0002]]") {
+                let delta = json!({"type":"response.output_text.delta", "output_index":0,
+                    "delta":"[[KIN_REDACT_0001]] vs [[KIN_REDACT_0002]]"});
+                sse.push_str(&format!(
+                    "event: response.output_text.delta\ndata: {delta}\n\n"
+                ));
+            }
+            sse.push_str(&format!("event: response.completed\ndata: {completed}\n\n"));
+            http::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(http_body_util::Full::new(Bytes::from(sse)))
+                .unwrap()
+        }
+    })
+    .await
+}
+
+async fn history_success(outcome: UnifiedExecutionOutcome) -> String {
+    let UnifiedExecutionOutcome::Stream(mut response) = outcome else {
+        panic!("expected a stream, got {outcome:?}");
+    };
+    assert_eq!(response.status, StatusCode::OK);
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.body_rx.recv().await {
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).unwrap()
+}
+
+fn assert_history_missing(outcome: UnifiedExecutionOutcome, runner: &FailoverRunner) {
+    let UnifiedExecutionOutcome::Immediate(response) = outcome else {
+        panic!("missing history reached upstream: {outcome:?}");
+    };
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    let body: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(body["error"]["code"], "previous_response_not_found");
+    assert_eq!(runner.engine().health().active_leases, 0);
+}
+
+#[tokio::test]
+async fn openai_redaction_single_vm_requires_local_history() {
+    let seen = Arc::default();
+    let (url, server) = history_server(Arc::clone(&seen)).await;
+    for enabled in [false, true] {
+        let (runner, mut key, bans) = codex_two_slot_runner_with_routing(
+            url.clone(),
+            url.clone(),
+            Arc::new(scheduler_core::SystemClock),
+            json!({"vendors":{"openai":{"redaction":{"enabled":enabled}}}}),
+        );
+        key.allowed_vms = vec!["cvm-a".into()];
+        let turn = history_turn(&key, "cold", Some("resp_absent"));
+        let outcome = runner.execute_unified(turn).await.unwrap();
+        if !enabled {
+            history_success(outcome).await;
+            assert_eq!(
+                seen.lock().unwrap().remove(0)["previous_response_id"],
+                "resp_absent"
+            );
+            continue;
+        }
+        assert_history_missing(outcome, &runner);
+        assert!(seen.lock().unwrap().is_empty());
+
+        // Keep ownership but drop the oversized turn, as on a global WS replay fallback.
+        let store = runner.previous_responses();
+        store.inner.lock().unwrap().max_entry_bytes = 64;
+        history_success(
+            runner
+                .execute_unified(history_turn(&key, "first", None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let id = "resp_history_1";
+        assert!(store.has_codex_owner(id) && !store.contains_fresh(id));
+        let mut turn = history_turn(&key, "next", Some(id));
+        turn.endpoint_kind = InboundEndpointKind::OpenAiResponsesWs;
+        let body: Value = serde_json::from_slice(&turn.raw_body).unwrap();
+        turn.raw_body = Bytes::from(json!({"type":"response.create", "response":body}).to_string());
+        let outcome = runner
+            .execute_unified_with_replay(turn, None, None, None, None, store.metadata(id))
+            .await
+            .unwrap();
+        assert_history_missing(outcome, &runner);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(bans.lock().unwrap().is_empty());
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn openai_redaction_api_requires_local_history() {
+    use futures_util::FutureExt;
+    let seen = Arc::default();
+    let (url, server) = history_server(Arc::clone(&seen)).await;
+    let key = ApiKeyAuthRecord {
+        id: "history-api".into(),
+        status: "active".into(),
+        tier_policy: Some(json!({"category":"api"})),
+        allowed_pool_ids: vec!["__virtual_api__".into()],
+        ..Default::default()
+    };
+    let cold = || history_turn(&key, "cold", Some("resp_absent"));
+    let plain = openai_api_runner(&url, "openai_auto", json!({}));
+    history_success(plain.execute_unified(cold()).await.unwrap()).await;
+    assert_eq!(
+        seen.lock().unwrap().remove(0)["previous_response_id"],
+        "resp_absent"
+    );
+
+    let routing = json!({"vendors":{"openai":{
+        "redaction":{"enabled":true,"words":["example-alpha","example-beta"]}
+    }}});
+    let chat = openai_api_runner(&url, "openai", routing.clone());
+    assert_history_missing(chat.execute_unified(cold()).await.unwrap(), &chat);
+    let runner = openai_api_runner(&url, "openai_auto", routing);
+    assert_history_missing(runner.execute_unified(cold()).await.unwrap(), &runner);
+    assert!(seen.lock().unwrap().is_empty());
+    let run = |turn| runner.execute_unified(turn);
+    history_success(run(history_turn(&key, "first", None)).await.unwrap()).await;
+    let id = "resp_history_1";
+    let reply = history_success(run(history_turn(&key, "second", Some(id))).await.unwrap()).await;
+    assert!(reply.contains("example-alpha vs example-beta"), "{reply}");
+    let sent = seen.lock().unwrap()[1].clone();
+    assert!(sent.get("previous_response_id").is_none());
+    assert!(!sent.to_string().contains("example-"));
+
+    // Hold the only slot while the continuation queues with valid metadata.
+    let blocker = run(history_turn(&key, "blocker", None));
+    tokio::pin!(blocker);
+    assert!(blocker.as_mut().now_or_never().is_none());
+    assert_eq!(runner.engine().health().active_leases, 1);
+    let queued = run(history_turn(&key, "queued", Some(id)));
+    tokio::pin!(queued);
+    assert!(queued.as_mut().now_or_never().is_none());
+    assert_eq!(runner.engine().pool_queue_depth("__virtual_api__"), 1);
+    {
+        let store = runner.previous_responses();
+        let mut cache = store.inner.lock().unwrap();
+        let expired = Instant::now() - session_stores::PREV_RESPONSE_TTL;
+        cache.map.get_mut(id).unwrap().stored_at = expired;
+        cache.session_roots.get_mut(id).unwrap().1 = expired;
+    }
+    history_success(blocker.await.unwrap()).await;
+    assert_history_missing(queued.await.unwrap(), &runner);
+    assert_eq!(seen.lock().unwrap().len(), 3);
+    server.abort();
+}
+
+/// Files uploaded to an API provider are unknown to the gateway. Only Codex accounts refuse
+/// them, so a request that ends up on an API endpoint must keep its reference untouched.
+#[tokio::test]
+async fn unknown_file_ids_still_reach_api_endpoints() {
     let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
     let server_seen = Arc::clone(&seen);
     let (base_url, server) = spawn_qa_mock_server(move |req| {
@@ -4647,50 +5061,7 @@ async fn unknown_file_ids_still_reach_api_endpoints() {
         }
     })
     .await;
-    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    engine.set_dataplane_owned_node_types(&[NodeType::ApiEndpoint]);
-    let snapshot: ConfigSnapshot = serde_json::from_value(json!({
-        "config_version": 1,
-        "nodes": [{
-            "node_key": "api_endpoint:oai", "node_type": "api_endpoint", "node_id": "oai",
-            "provider": "openai", "protocol": "openai", "weight_tier_mode": "manual",
-            "weight_tier": 1, "sub_weight": 10, "capacity": {"max_concurrency": 4}, "enabled": true
-        }],
-        "pools": [{
-            "id": "__virtual_api__",
-            "members": [{
-                "node_key": "api_endpoint:oai", "node_type": "api_endpoint", "node_id": "oai",
-                "enabled": true, "member_role": "active", "member_order": 1
-            }]
-        }]
-    }))
-    .unwrap();
-    engine.bootstrap(BootstrapRequest {
-        controller_epoch: "ep-file-api".into(),
-        role: Role::Leader,
-        config_version: Some(1),
-        config_snapshot: snapshot,
-        ..Default::default()
-    });
-    let fleet = Arc::new(QaTestFleetStore {
-        routing: json!({}),
-        endpoints: vec![make_qa_endpoint("oai", &base_url, "openai", true)],
-    });
-    let runner = FailoverRunner::new(
-        engine,
-        Arc::new(QaTestAuthStore),
-        fleet.clone(),
-        Arc::new(QaTestLogSink),
-        Arc::new(QaAllowAllGate),
-        Arc::new(crate::crag_uds::CragUdsClient::new(
-            std::path::PathBuf::from("/virtual"),
-            fleet,
-            Arc::new(AllowLicense),
-        )),
-        Arc::new(crate::api_direct::ApiDirectClient::new(
-            Duration::from_secs(5),
-        )),
-    );
+    let runner = openai_api_runner(&base_url, "openai", json!({}));
     let body = json!({"model": "gpt-5.4", "stream": false, "messages": [{"role": "user", "content": [
         {"type": "text", "text": "Summarize the attached report."},
         {"type": "file", "file": {"file_id": "file-provider-1"}}

@@ -24,7 +24,6 @@ test('Dockerfiles, entrypoint, and CI workflow wire native kin-scheduler build a
 
   const entrypoint = fs.readFileSync(path.join(REPO_ROOT, 'scripts/docker-entrypoint.sh'), 'utf8')
   assert.match(entrypoint, /ensure_bin kin-scheduler/)
-  assert.match(entrypoint, /KIN_SCHEDULER_BIN/)
 
   const ciYml = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/test.yml'), 'utf8')
   assert.match(ciYml, /rust_scheduler:/)

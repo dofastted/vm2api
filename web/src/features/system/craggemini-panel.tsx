@@ -27,7 +27,6 @@ import {
   CRAGGEMINI_SYSTEM_PROMPT_MAX,
   CRAGGEMINI_SYSTEM_PROMPT_TAG_DEFAULT,
   CRAGGEMINI_SYSTEM_PROMPT_TAG_RE,
-  DEFAULT_GEMINI_WAF_CONFIG,
   GOOGLE_PREVIEW_CALLER_SYSTEM,
   applyCragGeminiPreviewRules,
   buildGoogleRawJsonPayload,
@@ -50,12 +49,7 @@ import {
   type CragGeminiPersona,
   type CragGeminiSystemPlacement,
   type CragGeminiSystemPromptRule,
-  type GeminiWafCatalog,
-  type GeminiWafPreviewRequest,
-  type GeminiWafPreviewResponse,
-  type GeminiWafSanitizerConfig,
 } from './google-prompt'
-import { GoogleWafSanitizerPanel } from './google-waf-panel'
 import { handleRovingKeyDown } from './prompt-presentation'
 import { RawJsonDisclosure } from './raw-json-panel'
 import {
@@ -501,20 +495,10 @@ export function CragGeminiPanel({
   compat,
   server,
   onChange,
-  wafConfig,
-  wafCatalog,
-  onWafConfigChange,
-  onPreviewWaf,
 }: {
   compat: Compat
   server?: Compat
   onChange: (next: Compat) => void
-  wafConfig?: GeminiWafSanitizerConfig
-  wafCatalog?: GeminiWafCatalog | null
-  onWafConfigChange?: (next: GeminiWafSanitizerConfig) => void
-  onPreviewWaf?: (
-    body: GeminiWafPreviewRequest
-  ) => Promise<GeminiWafPreviewResponse>
 }) {
   const active = cragGeminiPersonaFromCompat(compat)
   const maskEnabled = cragGeminiUsageMaskEnabled(compat, active)
@@ -1364,13 +1348,6 @@ export function CragGeminiPanel({
           />
         </section>
       </div>
-
-      <GoogleWafSanitizerPanel
-        config={wafConfig ?? DEFAULT_GEMINI_WAF_CONFIG}
-        catalog={wafCatalog}
-        onChange={onWafConfigChange ?? (() => {})}
-        onPreview={onPreviewWaf}
-      />
 
       {GOOGLE_MODE_OPTIONS.filter((opt) => opt.value !== active).map((opt) => (
         <div

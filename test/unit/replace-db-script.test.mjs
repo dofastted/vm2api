@@ -55,7 +55,7 @@ test('scripts/docker-entrypoint.sh fails closed with exit 78 for SQLite or unmig
   const entry = fs.readFileSync(path.join(ROOT, 'scripts/docker-entrypoint.sh'), 'utf8')
   assert.match(entry, /data\/kin\.db/)
   assert.match(entry, /exit 78/)
-  assert.match(entry, /upgrade --migrate-pg/)
+  assert.match(entry, /upgrade --migrate-pg --version v2\.0\.251/)
   assert.match(entry, /upgrade --keep-sqlite/)
   assert.match(entry, /pg_isready -d "\$pg_url"/)
 

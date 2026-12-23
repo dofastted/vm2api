@@ -14,8 +14,8 @@ const PREVIEW_TYPES: { key: NotifyPreviewType; label: string }[] = [
   { key: 'daily', label: '日报' },
   { key: 'weekly', label: '周报' },
   { key: 'monthly', label: '月报' },
-  { key: 'incident', label: '实时事故' },
-  { key: 'recovery', label: '恢复通知' },
+  { key: 'incident', label: '出问题时' },
+  { key: 'recovery', label: '恢复时' },
 ]
 
 export type NotifyPreviewEntry = {
@@ -195,11 +195,9 @@ export function NotifyPreviewCard({
       <CardHeader className='pb-3'>
         <div className='flex flex-wrap items-center justify-between gap-2'>
           <div>
-            <CardTitle className='text-sm font-medium'>
-              Telegram 实时预览
-            </CardTitle>
+            <CardTitle className='text-sm font-medium'>消息预览</CardTitle>
             <p className='mt-0.5 text-xs text-muted-foreground'>
-              由后端真实快照与 SSOT 模板渲染（不触发真实发送）
+              按现在的数据生成，不会真的发送。
             </p>
           </div>
           <Button
@@ -220,7 +218,7 @@ export function NotifyPreviewCard({
         <div
           className='mt-2 flex flex-wrap gap-1 rounded-md border bg-muted/40 p-1'
           role='tablist'
-          aria-label='Telegram 预览模板类型'
+          aria-label='消息类型'
         >
           {PREVIEW_TYPES.map((item, idx) => (
             <button
@@ -281,7 +279,7 @@ export function NotifyPreviewCard({
             </span>
             <span className='tabular-nums'>
               {data?.parse_mode || 'HTML'}
-              {data && data.chunks > 1 ? ` · 分 ${data.chunks} 片` : ''}
+              {data && data.chunks > 1 ? ` · 分 ${data.chunks} 条` : ''}
             </span>
           </div>
 
@@ -310,13 +308,13 @@ export function NotifyPreviewCard({
             </div>
           ) : (
             <pre className='max-h-[420px] overflow-auto font-mono text-xs leading-relaxed whitespace-pre-wrap text-foreground tabular-nums'>
-              {data?.text || '点击「刷新预览」查看当前真实数据渲染结果。'}
+              {data?.text || '点「刷新预览」生成。'}
             </pre>
           )}
         </div>
 
         <div className='flex items-center justify-between text-[11px] text-muted-foreground tabular-nums'>
-          <span>单条上限 4096 字符（超长自动按换行安全分片）</span>
+          <span>超过 4096 字会分成几条</span>
           <span
             style={nearLimit ? { color: 'var(--status-warn)' } : undefined}
             className='font-medium'

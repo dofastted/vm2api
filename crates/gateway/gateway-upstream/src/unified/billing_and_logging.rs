@@ -820,14 +820,47 @@ impl FailoverRunner {
             return None;
         }
         let raw_json = inbound.raw_json()?;
-        let decision = decide_health_probe_intercept(
-            &ctx.headers,
-            raw_json,
-            routing_raw,
-            hp_proto,
-            model_hint.as_deref(),
-            official_traffic,
-        )?;
+        let live = self.live_probe.get().and_then(|probe| {
+            let hp = &routing_raw["health_probe"];
+            if hp["intercept_unofficial"] == false
+                || !["anthropic", "openai", "google"]
+                    .iter()
+                    .any(|&p| hp[p]["enabled"] == true)
+            {
+                return None;
+            }
+            Some(probe(
+                &ctx.headers,
+                raw_json,
+                hp_proto,
+                official_traffic,
+                requested_or_hint,
+            ))
+        });
+        let decision = match live {
+            Some(Err(())) => {
+                let error = CanonicalStreamError {
+                    code: "no_schedulable_credential".into(),
+                    message: "No available account for this health probe".into(),
+                    status: 503,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                };
+                return Some(UnifiedExecutionOutcome::Immediate(write_error_as(
+                    ctx.endpoint_kind.wire_protocol(),
+                    &error,
+                )));
+            }
+            Some(Ok(Some(decision))) => decision,
+            _ => decide_health_probe_intercept(
+                &ctx.headers,
+                raw_json,
+                routing_raw,
+                hp_proto,
+                model_hint.as_deref(),
+                official_traffic,
+            )?,
+        };
         let rendered_http = if is_ws {
             None
         } else {

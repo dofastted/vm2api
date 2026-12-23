@@ -38,13 +38,16 @@ pub trait ExecutionWait: Send + Sync {
 
 pub trait ExecutionBoard: Send + Sync {
     fn claim<'a>(&'a self, node: &'a NodeKey, capacity: u32) -> Claim<'a>;
+    /// `overflow` lets this one request exceed `capacity`, which every gateway
+    /// must keep passing unchanged. Zero for all but returning sessions.
     fn claim_for_request<'a>(
         &'a self,
         node: &'a NodeKey,
         capacity: u32,
+        overflow: u32,
         _request_id: &'a str,
     ) -> Claim<'a> {
-        self.claim(node, capacity)
+        self.claim(node, capacity.saturating_add(overflow))
     }
     /// Advisory only. Never use a hint to issue a permit, or to skip the
     /// last candidate when there is no other compatible destination.

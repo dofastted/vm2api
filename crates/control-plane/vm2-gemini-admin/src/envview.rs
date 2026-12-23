@@ -1239,6 +1239,15 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     if let Some(c) = effective_max_conc {
         put(&mut m, "effective_max_concurrency", c);
     }
+    for key in [
+        "sticky_overflow",
+        "sticky_overflow_usable",
+        "sticky_overflow_limit",
+    ] {
+        if let Some(v) = live_node.get(key) {
+            put(&mut m, key, v.clone());
+        }
+    }
     if let Some(a) = safe_int(value.get("active_slots")).filter(|n| *n >= 0) {
         put(&mut m, "active_slots", a);
     }

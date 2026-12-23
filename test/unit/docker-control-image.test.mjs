@@ -12,20 +12,6 @@ import {
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 
-test('control-plane Dockerfiles build kin-api-kernel into image-bin', () => {
-  for (const rel of ['Dockerfile', 'deploy/Dockerfile.arm64-control']) {
-    const body = fs.readFileSync(path.join(root, rel), 'utf8')
-    assert.match(body, /kin-api-kernel/, rel)
-    assert.match(body, /api-kernel/, rel)
-  }
-})
-
-test('docker entrypoint refreshes kin-api-kernel before Node starts', () => {
-  const entry = fs.readFileSync(path.join(root, 'scripts/docker-entrypoint.sh'), 'utf8')
-  assert.match(entry, /ensure_bin kin-api-kernel/)
-  assert.match(entry, /KIN_API_KERNEL_BIN/)
-})
-
 test('docker entrypoint atomically overwrites claude-code-spec.json on upgrade while preserving operator configs and propagates WRAP_CHANGED on CRAG/CC upgrade', () => {
   const entry = fs.readFileSync(path.join(root, 'scripts/docker-entrypoint.sh'), 'utf8')
   assert.match(entry, /if \[ "\$base" = "claude-code-spec\.json" \]; then/)
@@ -76,32 +62,6 @@ test('control-plane images include the guest AppArmor helper used by remote KVM 
       `${rel} must ship ${helper} at its runtime path`,
     )
   }
-})
-
-test('docker entrypoint honors KIN_RUST_DATAPLANE_MODE=all and KIN_RUST_DATAPLANE_PLATFORMS', async () => {
-  const { execFileSync } = await import('node:child_process')
-  const entry = fs.readFileSync(path.join(root, 'scripts/docker-entrypoint.sh'), 'utf8')
-  const startIdx = entry.indexOf('GATEWAY_ENABLED=0')
-  const endIdx = entry.indexOf('cd /opt/vm2api', startIdx)
-  assert.ok(startIdx >= 0 && endIdx > startIdx, 'expected GATEWAY_ENABLED block in docker-entrypoint.sh')
-  const snippet = `${entry.slice(startIdx, endIdx)}\nprintf '%s' "$GATEWAY_ENABLED"\n`
-
-  const evalFlag = (envVars) =>
-    execFileSync('sh', ['-c', snippet], {
-      env: { PATH: process.env.PATH || '/usr/bin:/bin', ...envVars },
-      encoding: 'utf8',
-    })
-
-  assert.equal(evalFlag({}), '1')
-  assert.equal(evalFlag({ KIN_RUST_DATAPLANE_MODE: 'off' }), '1')
-  assert.equal(evalFlag({ KIN_RUST_DATAPLANE_MODE: 'all' }), '1')
-  assert.equal(evalFlag({ KIN_RUST_DATAPLANE_MODE: 'ALL' }), '1')
-  assert.equal(evalFlag({ KIN_RUST_DATAPLANE_PLATFORMS: '   ' }), '1')
-  for (const offVal of ['off', 'OFF', 'none', 'NONE', '0', 'false', 'FALSE']) {
-    assert.equal(evalFlag({ KIN_RUST_DATAPLANE_PLATFORMS: offVal }), '1', `expected ${offVal} to stay 1`)
-  }
-  assert.equal(evalFlag({ KIN_RUST_DATAPLANE_PLATFORMS: 'all' }), '1')
-  assert.equal(evalFlag({ KIN_RUST_DATAPLANE_PLATFORMS: 'anthropic,codex' }), '1')
 })
 
 test('control-plane Dockerfiles cover every cross-directory Rust include_str!/include_bytes!', () => {

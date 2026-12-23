@@ -24,6 +24,7 @@ use vm2_panel::handlers::release::{compare_semver, normalize_version};
 use vm2_slot::docker_engine::{DOCKER_SOCKET_PATH, Engine};
 use vm2_slot::engine::is_crag_v2;
 use vm2_slot::env::SlotEnv;
+use vm2_slot::fleet::crag_update_status_supported;
 use vm2_slot::jscompat_local::json::{self as jsjson, JsValue};
 use vm2_slot::kind::is_kvm_runtime;
 use vm2_slot::slot_exec::{SlotExecOpts, SlotRun, run_in_slot};
@@ -40,7 +41,8 @@ Run it inside the control-plane container.
 ";
 
 /// Read besides the slot keys.
-const ENV_KEYS: [&str; 13] = [
+const ENV_KEYS: [&str; 14] = [
+    "HOST",
     "PORT",
     "VM2API_API_KEY",
     "KIN_API_KEY",
@@ -274,6 +276,8 @@ enum Action {
     Sync,
     /// Another slot still holding a package copy: only the copy follows.
     Cache,
+    /// The installer would preserve this slot without installing the pinned package.
+    Defer,
     Skip,
 }
 
@@ -282,8 +286,12 @@ impl Action {
         match self {
             Self::Sync => "sync",
             Self::Cache => "cache",
-            Self::Skip => "skip",
+            Self::Defer | Self::Skip => "skip",
         }
+    }
+
+    fn needs_package(self) -> bool {
+        matches!(self, Self::Sync | Self::Cache)
     }
 }
 
@@ -468,36 +476,38 @@ impl Ctx {
             if format!("{id}.json") != name {
                 return Err("vm_record_invalid".into());
             }
-            records.push((id, vm));
+            let action = if !is_crag_v2(&js(&vm), routing) {
+                Action::Skip
+            } else if crag_update_status_supported(vm["status"].as_str()) {
+                Action::Sync
+            } else {
+                Action::Defer
+            };
+            records.push((id, vm, action));
         }
         let active: BTreeSet<String> = records
             .iter()
-            .filter(|(_, vm)| is_crag_v2(&js(vm), routing))
-            .map(|(_, vm)| self.env.slot_arch(vm))
+            .filter(|(_, _, action)| *action == Action::Sync)
+            .map(|(_, vm, _)| self.env.slot_arch(vm))
             .chain([self.target_arch.clone()])
             .filter(|arch| !arch.is_empty() && arch != "darwin")
             .collect();
         Ok(records
             .into_iter()
-            .map(|(id, vm)| {
+            .map(|(id, vm, mut action)| {
                 let installed = self
                     .root
                     .join("vms")
                     .join(&id)
                     .join("cli-home/.kin/crag-v2");
-                let record = js(&vm);
-                let local = !vm_is_remote(&vm);
-                let action = if is_crag_v2(&record, routing) {
-                    Action::Sync
-                } else if !vm2_slot::kind::is_codex_vm(&record)
-                    && local
+                if action == Action::Skip
+                    && !vm2_slot::kind::is_codex_vm(&js(&vm))
+                    && !vm_is_remote(&vm)
                     && active.contains(&self.env.slot_arch(&vm))
                     && installed.exists()
                 {
-                    Action::Cache
-                } else {
-                    Action::Skip
-                };
+                    action = Action::Cache;
+                }
                 Entry {
                     id,
                     vm,
@@ -665,7 +675,7 @@ async fn update(
     let mut packages = BTreeMap::new();
     let arches: BTreeSet<String> = inventory
         .iter()
-        .filter(|e| e.action != Action::Skip)
+        .filter(|e| e.action.needs_package())
         .map(|e| ctx.env.slot_arch(&e.vm))
         .chain([ctx.target_arch.clone()])
         .collect();
@@ -683,7 +693,7 @@ async fn update(
     // version request authorizes rolling those slots back.
     if cli.tag.is_empty() {
         for entry in &mut inventory {
-            if entry.action == Action::Skip {
+            if !entry.action.needs_package() {
                 continue;
             }
             let current = if vm_is_remote(&entry.vm) {
@@ -716,18 +726,11 @@ async fn update(
         if !vm_is_remote(&entry.vm)
             && ctx.matching_tree(&entry.installed, &entry.vm, package)
             && ctx.matching_store(&entry.vm, package)
+            // A running slot must have exactly one core, and it must be this one.
+            && (entry.status() == "stopped"
+                || slots.core_hashes(&entry.vm).await?.as_slice() == [package.core.clone()])
         {
-            let current = match entry.status() {
-                "stopped" => true,
-                // Exactly one core, and it is this one.
-                "running" => {
-                    slots.core_hashes(&entry.vm).await?.as_slice() == [package.core.clone()]
-                }
-                _ => false,
-            };
-            if current {
-                continue;
-            }
+            continue;
         }
         targets.push(entry.id.clone());
     }
@@ -753,12 +756,19 @@ async fn update(
             "node_id": entry.node_id(),
             "ok": true,
         });
-        if result.is_some_and(is_not_idle) {
+        let deferral = if entry.action == Action::Defer {
+            Some(("crag_slot_status_unsupported", "slot_status_unsupported"))
+        } else if result.is_some_and(is_not_idle) {
+            Some(("crag_slot_not_idle", "slot_not_idle"))
+        } else {
+            None
+        };
+        if let Some((code, reason)) = deferral {
             deferred.push(entry.id.clone());
             item["ok"] = json!(false);
             item["deferred"] = json!(true);
-            item["code"] = json!("crag_slot_not_idle");
-            item["reason"] = json!("slot_not_idle");
+            item["code"] = json!(code);
+            item["reason"] = json!(reason);
             items.push(item);
             continue;
         }
@@ -796,7 +806,7 @@ async fn update(
     let store = ctx.env.store_for_arch(&ctx.target_arch);
     let store_in_use = inventory
         .iter()
-        .any(|e| e.action == Action::Sync && ctx.uses_shared_store(&e.vm));
+        .any(|e| matches!(e.action, Action::Sync | Action::Defer) && ctx.uses_shared_store(&e.vm));
     if !store_in_use && !store.is_empty() && Path::new(&store).exists() {
         let store = PathBuf::from(store);
         let opts = ctx.verify_opts(&ctx.target_arch, None);

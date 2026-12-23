@@ -258,7 +258,7 @@ async fn independent_engines_recheck_shared_capacity_after_a_stale_wake() {
 #[tokio::test]
 async fn deferred_sticky_peer_does_not_contend_on_board_hints() {
     let engine = SchedulerEngine::new(EngineOptions::default());
-    let mut cfg = two_vms(false, true);
+    let mut cfg = two_vms(true, true);
     cfg.config_snapshot.pools[0].intra_tier_strategy = scheduler_proto::IntraTierStrategy::Fill;
     cfg.config_snapshot.pools[0].members[1].member_order = 2;
     for node in &mut cfg.config_snapshot.nodes {
@@ -268,13 +268,13 @@ async fn deferred_sticky_peer_does_not_contend_on_board_hints() {
     engine.bootstrap(cfg);
     let board = Arc::new(TestBoard::default());
     engine.install_execution_board(board.clone()).unwrap();
-    let old = turn(&engine, request("A", "old", None), ReleaseOutcome::Ok).await;
-    let peer = turn(&engine, request("A", "peer", None), ReleaseOutcome::Ok).await;
+    let old = turn(&engine, codex_request("old", None), ReleaseOutcome::Ok).await;
+    let peer = turn(&engine, codex_request("peer", None), ReleaseOutcome::Ok).await;
     assert_ne!(peer, old);
     // With both seats held, ranking cannot put a free seat first. Neither
     // deferral should read hints. Only the eviction pass checks its winner.
     board.hint_checks.lock().clear();
-    let winner = turn(&engine, request("A", "new", None), ReleaseOutcome::Ok).await;
+    let winner = turn(&engine, codex_request("new", None), ReleaseOutcome::Ok).await;
     assert_eq!(&*board.hint_checks.lock(), &[winner]);
     assert_eq!(board.grants.load(Ordering::Relaxed), 3);
 }
@@ -401,7 +401,7 @@ async fn idle_seat_needs_only_one_grant_for_replacement() {
             let mut req = request("A", sid, None);
             req.request_id = format!("turn-{i}").into();
             turn(&engine, req, ReleaseOutcome::Ok).await;
-            assert_eq!(engine.live_snapshot().nodes[0].held_sessions, Some(1));
+            assert_eq!(engine.live_snapshot().nodes[0].held_sessions, Some(0));
             assert_eq!(board.grants.load(Ordering::Relaxed), i + 1);
             assert_eq!(board.releases.load(Ordering::Relaxed), i + 1);
         }

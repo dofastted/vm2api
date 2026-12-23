@@ -37,10 +37,11 @@ const TELEMETRY_CONFIRMATION_CODES: [&str; 9] = [
     "telemetry_update_failed",
 ];
 
-const ENV_KEYS: [&str; 9] = [
+const ENV_KEYS: [&str; 10] = [
     "KIN_MAINTAIN_FLEET_TIMEOUT_MS",
     "KIN_PROJECT_ROOT",
     "KIN_AUTO_SYNC_BASE",
+    "HOST",
     "PORT",
     "VM2API_API_KEY",
     "KIN_API_KEY",
@@ -321,7 +322,7 @@ fn reconcile_outcome(report: Value) -> Done {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|i| i["deferred"] == true)
+        .filter(|i| i["deferred"] == true && i["action"] != "skip")
         .collect();
     let warnings = if deferred.is_empty() {
         Vec::new()

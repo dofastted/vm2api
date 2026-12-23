@@ -5,11 +5,10 @@ use super::fixtures::ws::{
     assert_responses_ws_close_reply, open_warmed_responses_ws, rfc6455_read_server_text,
     rfc6455_write_masked_text,
 };
-use axum::Json;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderValue, Method, Request, StatusCode, header};
-use axum::routing::{get, post};
+use axum::routing::post;
 use bytes::Bytes;
 use compact_str::CompactString;
 use futures_util::stream;
@@ -125,6 +124,8 @@ pub(crate) async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_c
         scheduler_token_file: data_dir.join("run").join("scheduler.token"),
         internal_token: token.clone(),
         manage_node: false,
+        // These tests push their own snapshots. The minimal schema cannot feed the Rust topology controller.
+        topology_owner: gateway_bin::TopologyOwner::Node,
         ..Default::default()
     };
 
@@ -387,21 +388,117 @@ pub(crate) async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_c
 }
 
 #[cfg(unix)]
-pub(crate) async fn real_kin_gateway_binary_mode_off_proxy_uds_and_bluegreen_signals() {
+async fn check_endpoint_protocols(base: &str, master: &str, pg: &TestPg) {
+    let client = reqwest::Client::new();
+    let endpoints = format!("{base}/api/panel/api-endpoints");
+    let send = async |method, url: &str, body: Value| {
+        let response = client
+            .request(method, url)
+            .bearer_auth(master)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        (response.status(), response.json::<Value>().await.unwrap())
+    };
+    let url = "http://127.0.0.1:1";
+    let (status, created) = send(
+        Method::POST,
+        &endpoints,
+        json!({"base_url": url, "protocol": "openai", "name": "original"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = created["item"]["id"].as_str().unwrap();
+    let endpoint = format!("{endpoints}/{id}");
+    let invalid = "openai_responses";
+    for (method, path) in [
+        (Method::POST, &endpoints),
+        (Method::PATCH, &endpoint),
+        (Method::POST, &format!("{endpoints}/fetch-models")),
+    ] {
+        let request = json!({"base_url": url, "protocol": invalid, "name": "changed"});
+        let (status, body) = send(method, path, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(body["error"]["code"], "invalid_protocol", "{path}");
+        let message = body["error"]["message"].as_str().unwrap();
+        for value in [invalid, "anthropic", "openai", "gemini"] {
+            assert!(message.contains(value), "{path}: {message}");
+        }
+    }
+    let db = pg.pool.get().await.unwrap();
+    let row = db
+        .query_one("SELECT name, protocol FROM api_endpoints", &[])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, &str>("name"), "original");
+    assert_eq!(row.get::<_, &str>("protocol"), "openai");
+
+    // A restored value must not block a patch that omits protocol.
+    db.execute(
+        "UPDATE api_endpoints SET protocol = 'legacy' WHERE id = $1",
+        &[&id],
+    )
+    .await
+    .unwrap();
+    for (patch, expected) in [
+        (json!({"base_url": url}), "anthropic"),
+        (json!({"protocol":"anthropic"}), "anthropic"),
+        (json!({"protocol":"gemini"}), "gemini"),
+        (json!({"protocol":"claude"}), "anthropic"),
+        (json!({"protocol":" Google "}), "gemini"),
+        (json!({"protocol":" "}), "anthropic"),
+        (json!({"kind":"openai", "protocol":invalid}), "openai"),
+    ] {
+        let (status, body) = send(Method::PATCH, &endpoint, patch).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["item"]["protocol"], expected);
+    }
+}
+
+#[cfg(unix)]
+pub(crate) async fn real_kin_gateway_binary_uds_and_bluegreen_signals() {
     let tmp = TempDir::new("real-bin");
     let data_dir = tmp.path.join("data");
     fs::create_dir_all(&data_dir).unwrap();
 
-    // 1. Mock hosted Node HTTP backend
-    let mock_node = Router::new().route(
-        "/api/panel/ping",
-        get(|| async { Json(json!({ "ok": true, "from": "mock_node" })) }),
+    // Explicit `VM2API_DB_DRIVER=sqlite` must fail closed with clear v2.0.0 removal error.
+    let sqlite_reject = Command::new(env!("CARGO_BIN_EXE_kin-gateway"))
+        .env("VM2API_DB_DRIVER", "sqlite")
+        .env("KIN_PROJECT_ROOT", &tmp.path)
+        .env("KIN_DATA_DIR", &data_dir)
+        .output()
+        .await
+        .expect("run kin-gateway with sqlite driver");
+    assert!(
+        !sqlite_reject.status.success(),
+        "kin-gateway must exit non-zero when VM2API_DB_DRIVER=sqlite"
     );
-    let node_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let node_port = node_listener.local_addr().unwrap().port();
-    let node_task = tokio::spawn(async move {
-        let _ = axum::serve(node_listener, mock_node).await;
-    });
+    let reject_stderr = String::from_utf8_lossy(&sqlite_reject.stderr);
+    assert!(
+        reject_stderr.contains("SQLite") && reject_stderr.contains("v2.0.0"),
+        "expected stderr to explain SQLite removal in v2.0.0, got: {reject_stderr}"
+    );
+
+    // A setting that asks for Node is refused before the port is bound.
+    let node_reject = Command::new(env!("CARGO_BIN_EXE_kin-gateway"))
+        .env("KIN_CONTROL_PLANE", "node")
+        .env("KIN_PROJECT_ROOT", &tmp.path)
+        .env("KIN_DATA_DIR", &data_dir)
+        .output()
+        .await
+        .expect("run kin-gateway with a Node setting");
+    assert_eq!(node_reject.status.code(), Some(78));
+    let reject_stderr = String::from_utf8_lossy(&node_reject.stderr);
+    assert!(
+        reject_stderr.contains("KIN_CONTROL_PLANE=node"),
+        "expected the setting to be named, got: {reject_stderr}"
+    );
+
+    // The signal walk-through below boots the whole gateway, which needs PostgreSQL.
+    let Some(pg) = TestPg::open("real_bin").await else {
+        return;
+    };
 
     // Reserve a free port for kin-gateway
     let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -411,16 +508,17 @@ pub(crate) async fn real_kin_gateway_binary_mode_off_proxy_uds_and_bluegreen_sig
     let sock_path = data_dir.join("run").join("scheduler.sock");
     let token = "tok_real_bin_123";
 
+    let master = uuid::Uuid::new_v4().to_string();
     let mut child = Command::new(env!("CARGO_BIN_EXE_kin-gateway"))
+        .kill_on_drop(true)
+        .env("VM2API_API_KEY", &master)
         .env("HOST", "127.0.0.1")
         .env("PORT", gw_port.to_string())
-        .env("KIN_NODE_INTERNAL_PORT", node_port.to_string())
         .env("KIN_PROJECT_ROOT", &tmp.path)
         .env("KIN_DATA_DIR", &data_dir)
+        .env("VM2API_DATABASE_URL", &pg.url)
         .env("KIN_SCHEDULER_SOCK", &sock_path)
         .env("KIN_SCHEDULER_TOKEN", token)
-        .env("KIN_RUST_DATAPLANE_MODE", "off")
-        .env("KIN_GATEWAY_MANAGE_NODE", "0")
         .env("KIN_STANDBY", "1")
         .env("KIN_SHUTDOWN_DRAIN_TIMEOUT_MS", "2000")
         .stdout(Stdio::piped())
@@ -494,16 +592,7 @@ pub(crate) async fn real_kin_gateway_binary_mode_off_proxy_uds_and_bluegreen_sig
     assert_eq!(h2["ok"], true);
     assert!(h2.get("role").is_none());
 
-    // Reverse proxy to mock Node works
-    let p_resp: Value = client
-        .get(format!("{base}/api/panel/ping"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(p_resp["from"], "mock_node");
+    check_endpoint_protocols(&base, &master, &pg).await;
 
     // Telemetry short-circuit works
     let t_resp: Value = client
@@ -583,27 +672,7 @@ pub(crate) async fn real_kin_gateway_binary_mode_off_proxy_uds_and_bluegreen_sig
         .unwrap();
     assert!(status.success(), "expected clean exit 0, got {status:?}");
 
-    // Explicit `VM2API_DB_DRIVER=sqlite` must fail closed with clear v2.0.0 removal error.
-    let sqlite_reject = Command::new(env!("CARGO_BIN_EXE_kin-gateway"))
-        .env("VM2API_DB_DRIVER", "sqlite")
-        .env("KIN_RUST_DATAPLANE_MODE", "off")
-        .env("KIN_GATEWAY_MANAGE_NODE", "0")
-        .env("KIN_PROJECT_ROOT", &tmp.path)
-        .env("KIN_DATA_DIR", &data_dir)
-        .output()
-        .await
-        .expect("run kin-gateway with sqlite driver");
-    assert!(
-        !sqlite_reject.status.success(),
-        "kin-gateway must exit non-zero when VM2API_DB_DRIVER=sqlite"
-    );
-    let reject_stderr = String::from_utf8_lossy(&sqlite_reject.stderr);
-    assert!(
-        reject_stderr.contains("SQLite") && reject_stderr.contains("v2.0.0"),
-        "expected stderr to explain SQLite removal in v2.0.0, got: {reject_stderr}"
-    );
-
-    node_task.abort();
+    pg.cleanup().await;
 }
 
 #[cfg(unix)]
@@ -660,6 +729,7 @@ pub(crate) async fn anthropic_dataplane_enforces_inbound_gates_quota_and_streami
         pg_pool_max: 4,
         dataplane_mode: DataplaneMode::Anthropic,
         manage_node: false,
+        topology_owner: gateway_bin::TopologyOwner::Node,
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_key, &format!("http://{up_addr}")).await;
@@ -983,6 +1053,7 @@ pub(crate) async fn wave4_usd_quota_sync_flush_pool_whitelist_allowed_models_and
         pg_pool_max: 4,
         dataplane_mode: DataplaneMode::Anthropic,
         manage_node: false,
+        topology_owner: gateway_bin::TopologyOwner::Node,
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_key, &format!("http://{up_addr}")).await;
@@ -1399,6 +1470,7 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
         dataplane_mode: DataplaneMode::All,
         dataplane_platforms: DataplanePlatforms::all(),
         manage_node: false,
+        topology_owner: gateway_bin::TopologyOwner::Node,
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_key, &format!("http://{ant_addr}")).await;
@@ -1586,6 +1658,7 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
         ..Default::default()
     });
 
+    super::fixtures::seed_gemini_model_test(&engine, "gemini_env:genv1", "gemini-2.5-pro");
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
     let state = GatewayHttpState::new(
         Arc::clone(&handover),

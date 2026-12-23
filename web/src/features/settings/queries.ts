@@ -7,7 +7,8 @@ import type {
   NotifyStatus,
 } from '@/types/panel-routing'
 import { api } from '@/lib/api'
-import type { RoutingSaveResult } from './routing-draft'
+import type { GoogleAiPlanStatusResponse } from './google-ai-plan-section'
+import type { RoutingReceipt } from './settings-model'
 
 export type ChangelogEntry = {
   version: string
@@ -69,7 +70,7 @@ export function routingQueryOptions() {
 }
 
 export function updatePanelRouting(body: Record<string, unknown>) {
-  return api<RoutingSaveResult>('/api/panel/routing', {
+  return api<RoutingReceipt>('/api/panel/routing', {
     method: 'PUT',
     body: JSON.stringify(body),
   })
@@ -327,4 +328,26 @@ export function patchGeminiConfig(telemetry_enabled: boolean) {
     method: 'PATCH',
     body: JSON.stringify({ telemetry_enabled }),
   })
+}
+
+export const GOOGLE_AI_PLAN_STATUS_KEY = [
+  'panel',
+  'gemini',
+  'google-ai-plan',
+  'status',
+] as const
+
+export function googleAiPlanStatusQueryOptions() {
+  return {
+    queryKey: GOOGLE_AI_PLAN_STATUS_KEY,
+    queryFn: ({ signal }: { signal: AbortSignal }) =>
+      api<GoogleAiPlanStatusResponse>(
+        '/api/panel/gemini/google-ai-plan/status',
+        {
+          signal,
+        }
+      ),
+    retry: false,
+    staleTime: 10_000,
+  }
 }

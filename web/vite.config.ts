@@ -87,7 +87,7 @@ export default defineConfig({
             },
             {
               name: 'lucide-4',
-              test: /[\\/]lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:archive|ban|bell-ring|bot|calendar-clock|clock-3|ellipsis|gauge|hard-drive|magnet|minus|package-check|play|plus|radio|radio-tower|save|signature|trash-2|upload|wrench)\.js$/,
+              test: /[\\/]lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:archive|ban|bell-ring|bot|calendar-clock|clock-3|ellipsis|forward|gauge|hard-drive|magnet|message-square|minus|package-check|play|plus|radio|radio-tower|save|signature|trash-2|upload|wrench)\.js$/,
               priority: 11,
             },
             {
@@ -119,6 +119,20 @@ export default defineConfig({
               test: /[\\/](?:src[\\/]hooks[\\/]virtual-layout\.ts|lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/]columns-3\.js)$/,
               includeDependenciesRecursively: false,
               priority: 12,
+            },
+            // 厂牌单色标共用的小文件固定放一起：多一页用到某个厂牌标，不影响别的
+            // 页面下载什么。
+            {
+              name: 'brand-marks',
+              test: /[\\/](?:@lobehub[\\/]icons[\\/]es[\\/](?:OpenAI[\\/](?:style|components[\\/]Mono)|hooks[\\/]useFillId)|es-toolkit[\\/]dist[\\/]string[\\/](?:kebabCase|words))\.mjs$/,
+              includeDependenciesRecursively: false,
+              priority: 5,
+            },
+            {
+              name: 'google-mark',
+              test: /[\\/]@lobehub[\\/]icons[\\/]es[\\/]Google[\\/](?:style|components[\\/](?:Mono|Color))\.mjs$/,
+              includeDependenciesRecursively: false,
+              priority: 5,
             },
             // 页面外框和页头几乎每页都要，固定放一起，免得各页多一次小请求。
             {
@@ -163,14 +177,14 @@ export default defineConfig({
             {
               // 单槽页、详细表和抽屉共用的小块。
               name: 'vm-detail-ui',
-              test: /[\\/]src[\\/]features[\\/]vm[\\/](?:probe-status|detail-cost-by-model|dataplane-contract|openai-plan-badge|scheduling-steps|vm-scheduling|vm-scheduling-model|vm-memory-block|delete-active-hint|use-vm-test-chat|health-status-badges)\.tsx?$/,
+              test: /[\\/]src[\\/]features[\\/]vm[\\/](?:probe-status|detail-cost-by-model|openai-plan-badge|scheduling-steps|vm-scheduling|vm-scheduling-model|vm-memory-block|delete-active-hint|use-vm-test-chat|health-status-badges)\.tsx?$/,
               includeDependenciesRecursively: false,
               priority: 5,
             },
             // 两种模式和抽屉共用的行内小件。
             {
               name: 'vm-list-ui',
-              test: /[\\/]src[\\/](?:lib[\\/](?:gemini-quota-groups|vm-health)|features[\\/]vm[\\/](?:vm-actions-context|subscription-expiry-badge|vm-owner-line|vm-account-identity|vm-action-menu|vm-table-columns|vm-brief-model|vm-brief-parts))\.tsx?$/,
+              test: /[\\/]src[\\/](?:lib[\\/](?:gemini-quota-groups|vm-health)|features[\\/]vm[\\/](?:vm-actions-context|subscription-expiry-badge|vm-owner-line|vm-account-identity|vm-action-menu|vm-table-columns|vm-brief-model|vm-brief-parts|dataplane-contract|window-timing))\.tsx?$/,
               includeDependenciesRecursively: false,
               priority: 5,
             },

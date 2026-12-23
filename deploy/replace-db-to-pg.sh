@@ -2281,6 +2281,29 @@ elif [ "$RESOLVED_PG_RUNTIME" = "native" ]; then
   ensure_native_pg_redis_deps
 fi
 
+# Releases after v2.0.253 ship no Node and cannot migrate SQLite. Every route into a migration
+# (install.sh, install-pg.sh, db-migrate, older installers that fetched this script) passes here,
+# before anything is stopped or changed. Nothing jumps to v2.0.251 on its own.
+refuse_node_free_target() {
+  local install="curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s --"
+  err "$1不含 Node，不能直接迁移 SQLite（控制面没有停止，数据库和镜像标签没有改动）。请分两步："
+  info "  1) $2"
+  info "  2) 迁移完成后: $install upgrade"
+  exit 1
+}
+
+if [ "$MODE" = "systemd" ]; then
+  if [ ! -f "$(resolve_host_pg_module config.mjs)" ]; then
+    refuse_node_free_target "${INSTALL_DIR} 里的代码" \
+      "把代码切到 v2.0.251，按该版本的 docs/POSTGRES_MIGRATION.md 完成迁移"
+  fi
+elif migrator_compose_cmd run --rm --no-deps -T --entrypoint sh "$SERVICE_NAME" -c \
+  '[ ! -f /opt/vm2api/image-bin/node-free ] || echo vm2api-node-free' 2>/dev/null </dev/null |
+  grep -qx vm2api-node-free; then
+  refuse_node_free_target "目标控制面镜像" \
+    "curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version v2.0.251"
+fi
+
 # Determine migrator runner (host Node vs Docker image) BEFORE stopping anything!
 MIGRATOR_RUNNER=""
 if [ "$MODE" = "systemd" ]; then
