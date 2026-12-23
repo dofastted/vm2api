@@ -9,6 +9,7 @@ pub mod migration_guard;
 mod panel_client;
 pub mod pull_os;
 pub mod seed_crag;
+pub mod update_crag;
 pub mod vm_maintain;
 
 use std::io::Write;
@@ -28,6 +29,7 @@ pub fn maybe_run_from_args() -> Option<i32> {
         "vm-maintain" => vm_maintain::run(&rest),
         "crag-os-sync" => crag_os_sync::run(&rest),
         "fleet-services" => fleet_services::run(&rest),
+        "update-crag" => update_crag::run(&rest),
         _ => return None,
     };
     let _ = std::io::stdout().flush();

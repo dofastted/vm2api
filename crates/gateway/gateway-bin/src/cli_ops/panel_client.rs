@@ -137,7 +137,8 @@ impl Gateway {
             .json()
             .await
             .map_err(|e| ApiError::Unanswered(format!("unreadable reply (HTTP {status}): {e}")))?;
-        if status == 200 && reply.get("data").is_some_and(Value::is_object) {
+        // Any 2xx, as Node's `response.ok`: a background job is receipted with 202.
+        if (200..300).contains(&status) && reply.get("data").is_some_and(Value::is_object) {
             return Ok(reply["data"].take());
         }
         let text = |k: &str| reply["error"][k].as_str().unwrap_or("").to_owned();
