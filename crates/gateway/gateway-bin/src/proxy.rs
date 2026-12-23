@@ -304,7 +304,7 @@ async fn handle_gateway_request(
         return handle_internal_gateway_stats(&state, req.headers());
     }
 
-    // 1b'. Internal route-ownership counters (token-protected): what was forwarded to Node and
+    // 1b'. Internal route-ownership counters (token-protected): what no handler answered and
     //      whether the route manifest knows it.
     if method == Method::GET && path == "/internal/v1/gateway/routes" {
         return handle_internal_gateway_routes(&state, req.headers());

@@ -116,9 +116,8 @@ pub(crate) fn body_read_error_response(
     }
 }
 
-/// Response extension set on anything streamed back from hosted Node: Node already owns that
-/// response's `x-request-id` header and `error.request_id`, so [`stamp_dataplane_response`] leaves
-/// it untouched (a Rust-generated id would disagree with Node's header).
+/// Response extension set on the fallback answer of [`proxy_http_streaming`]:
+/// [`stamp_dataplane_response`] adds neither `x-request-id` nor `error.request_id` to it.
 #[derive(Clone, Copy)]
 struct NodeProxiedResponse;
 
@@ -184,8 +183,8 @@ const STAMP_MAX_ERROR_BODY_BYTES: u64 = 65_536;
 /// and backfill `error.request_id` on non-Gemini 4xx/5xx JSON error envelopes (`src/lib/core/errors.mjs` SSOT).
 ///
 /// This is the single place the id is attached: handlers render errors without knowing the
-/// request id, and the entry wrappers call this once on the way out. Responses proxied from hosted
-/// Node ([`mark_node_proxied`]) are left as Node produced them. Only bodies whose size is known up
+/// request id, and the entry wrappers call this once on the way out. Fallback answers
+/// ([`mark_node_proxied`]) are left as they are. Only bodies whose size is known up
 /// front and `<= 64 KiB` are buffered; streamed or larger bodies keep the header but are never read.
 pub(crate) async fn stamp_dataplane_response(
     mut resp: Response,
@@ -310,8 +309,8 @@ async fn handle_unified_http_inner(
 
     // Fast pre-body check: if a Gemini wire endpoint arrives and none of `gemini`, `api`, or the
     // URL model's target family (`#70 B2`, e.g. `/v1beta/models/claude-sonnet-4-6:generateContent`)
-    // is enabled in `KIN_RUST_DATAPLANE_PLATFORMS`, stream-proxy straight to hosted Node!
-    // Standalone / explicitly Google AI Plan requests are strictly Rust-native and never fall back to Node.
+    // is enabled in `KIN_RUST_DATAPLANE_PLATFORMS`, answer 404 right away.
+    // Standalone / explicitly Google AI Plan requests never take this path.
     if !is_explicit_gap {
         if let InboundEndpointKind::Gemini { ref path_and_query } = endpoint_kind {
             let (parser, _, _) =
@@ -491,7 +490,7 @@ async fn handle_unified_http_inner(
         };
 
     tracing::debug!(target: "gateway_dispatch::decoded", request_id = %req_id);
-    // Quick pre-auth platform fallback check so disabled platforms cleanly proxy to hosted Node
+    // Quick pre-auth platform check so disabled platforms get the fallback 404
     // even before API-key/inbound-gate evaluation on non-owned families.
     if !is_explicit_gap && !state.dataplane_platforms.all_enabled() {
         let model_probe = gateway_proto::convert::extract_inbound_facts(

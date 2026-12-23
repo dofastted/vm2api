@@ -1307,7 +1307,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            // `gemini=false` falls back to Node, or returns 200 when enabled; either way 0 RPM burned.
+            // `gemini=false` answers 404, or returns 200 when enabled; either way 0 RPM burned.
             assert_ne!(r_gem_ct.status(), StatusCode::TOO_MANY_REQUESTS);
 
             let r_ct_default = app
@@ -2046,7 +2046,7 @@ mod tests {
         assert_eq!(rid(&r), Some("rid-8"));
         assert!(r.headers().get("content-length").is_none());
 
-        // Responses proxied from hosted Node are left untouched.
+        // Fallback answers are left untouched.
         let r = stamp_dataplane_response(mark_node_proxied(sized(500, &ok)), proto, "rid-9").await;
         assert_eq!(rid(&r), None);
         assert_eq!(body_json(r).await, ok);

@@ -332,8 +332,8 @@ async fn handle_images_inner(
         .to_owned();
     let is_gemini_image_model = !raw_model.is_empty() && is_gemini_routed_image_model(&raw_model);
 
-    // Preserve Node fallback when the target images backend platform is disabled (`KIN_RUST_DATAPLANE_PLATFORMS`),
-    // BEFORE `authenticate_and_check_quota` / `check_and_incr_rpm` so falling back to Node never double-counts RPM.
+    // A disabled images backend platform (`KIN_RUST_DATAPLANE_PLATFORMS`) is answered by the fallback 404
+    // BEFORE `authenticate_and_check_quota` / `check_and_incr_rpm`, so it burns no RPM.
     if !state.dataplane_platforms.gemini || !state.dataplane_platforms.codex {
         let mut is_gemini_image_key_peek = false;
         if raw_model.is_empty() {
