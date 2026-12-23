@@ -86,6 +86,7 @@ pub(super) fn classify_retryable_gemini_turn_blocked(
         "gemini_maintenance_draining" if pinned => Some((ErrorClass::KernelBusy, false)),
         "gemini_admission_unavailable" if pinned => Some((ErrorClass::KernelBusy, true)),
         "gemini_environment_conflict"
+        | crate::craggemini_client::GEMINI_ENV_COLD
         | "gemini_operation_busy"
         | "gemini_turn_state_unavailable" => Some((ErrorClass::KernelBusy, true)),
         "gemini_submission_uncertain"

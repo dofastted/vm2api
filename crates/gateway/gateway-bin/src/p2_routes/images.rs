@@ -45,7 +45,7 @@ use std::time::{Duration, Instant};
 pub(super) fn gemini_host_error(proto: WireProtocol, code: &str) -> Response {
     let error = gateway_ir::CanonicalStreamError {
         code: code.into(),
-        message: format!("Gemini host unavailable ({code})"),
+        message: format!("Gemini temporarily unavailable ({code})"),
         status: 503,
         retryable: true,
         is_context_length_exceeded: false,
@@ -848,6 +848,7 @@ async fn execute_images_authorized(
                             .recovered(
                                 dp.failover.gemini_client(),
                                 &dp.engine,
+                                INVENTORY_UNAVAILABLE,
                                 None,
                                 action_deadline.into_std(),
                             )
@@ -1104,6 +1105,22 @@ async fn execute_images_authorized(
                     http_status: 503,
                     code,
                     ..
+                }) if code == gateway_upstream::GEMINI_ENV_COLD => {
+                    if let Some(guard) = active_lease.take() {
+                        guard.release_aborted(Some(code.to_string()));
+                    }
+                    if attempt_idx == max_attempts {
+                        return ImagesAuthorizedOutcome::DirectResponse(gemini_host_error(
+                            error_proto,
+                            &code,
+                        ));
+                    }
+                    hard_exclude_nodes.push(node.node_key.clone());
+                }
+                Err(gateway_upstream::GatewayError::Blocked {
+                    http_status: 503,
+                    code,
+                    ..
                 }) if gateway_upstream::is_host_block(&code) => {
                     if let Some(guard) = active_lease.take() {
                         guard.release_aborted(Some(code.to_string()));
@@ -1116,6 +1133,7 @@ async fn execute_images_authorized(
                         .recovered(
                             dp.failover.gemini_client(),
                             &dp.engine,
+                            &code,
                             Some((&acct_id, generation)),
                             action_deadline.into_std(),
                         )

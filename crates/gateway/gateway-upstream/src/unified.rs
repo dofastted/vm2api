@@ -1120,7 +1120,13 @@ impl FailoverRunner {
                             );
                         let guard = if withdrawn {
                             if host_wait
-                                .recovered(self.gemini_client(), self.engine(), None, deadline)
+                                .recovered(
+                                    self.gemini_client(),
+                                    self.engine(),
+                                    crate::craggemini_client::INVENTORY_UNAVAILABLE,
+                                    None,
+                                    deadline,
+                                )
                                 .await
                             {
                                 attempt_idx -= 1;
@@ -2091,6 +2097,7 @@ impl FailoverRunner {
                                     .recovered(
                                         self.gemini_client(),
                                         self.engine(),
+                                        &code,
                                         Some((&account_id, generation)),
                                         deadline,
                                     )

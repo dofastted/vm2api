@@ -3647,6 +3647,75 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         assert!(String::from_utf8_lossy(&resp.body).contains(reason));
     }
 
+    // The control socket disappears before this client has seen a drain. The
+    // first live worker belongs to B, while the preferred A is still cold.
+    {
+        *slot_a_mode.lock().unwrap() = SlotAMode::Ok;
+        hits.lock().unwrap().clear();
+        let mut bindings = BTreeMap::new();
+        bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+        bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
+        let (runner, engine, _, _, attempts) = build_runner(bindings, true);
+        let control = tmp_dir.join("control.sock");
+        let client = CragGeminiClient::new(
+            tmp_dir.clone(),
+            Arc::clone(runner.fleet_store()),
+            Arc::new(crate::api_direct::ApiDirectClient::default()),
+        )
+        .with_host_socket(control.clone())
+        .with_maintenance_retry_window(Duration::from_millis(80))
+        .with_maintenance_retry_delays_ms(vec![20]);
+        let runner = runner.with_gemini_client(Arc::new(client));
+        let mut req = make_gem_req("cold", "sess-cold", false);
+        req.headers
+            .insert("x-kin-pin-vm", HeaderValue::from_static("gemini:genv-a"));
+        let request = runner.execute_unified(req);
+        tokio::pin!(request);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut request)
+                .await
+                .is_err()
+        );
+        assert!(
+            engine
+                .live_snapshot()
+                .nodes
+                .iter()
+                .all(|n| n.in_flight == 0)
+        );
+        assert!(attempts.lock().unwrap().is_empty());
+        let sibling = tmp_dir.join("d/b");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::hard_link(&sock_path, sibling.join("kernel.sock")).unwrap();
+        std::fs::write(
+            sibling.join("kernel.json"),
+            br#"{"accounts":[{"account_id":"genv-b@example.com"}]}"#,
+        )
+        .unwrap();
+        std::fs::hard_link(&sock_path, control).unwrap();
+        let out = tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .expect("cold account must yield to its ready sibling")
+            .unwrap();
+        assert!(
+            matches!(out, UnifiedExecutionOutcome::Immediate(resp) if resp.status == StatusCode::OK)
+        );
+        let first = &attempts.lock().unwrap()[0];
+        assert_eq!(first.vm_id.as_deref(), Some("genv-a"));
+        assert_eq!(
+            first.error_code.as_deref(),
+            Some("gemini_environment_warming")
+        );
+        assert_eq!(first.action.as_deref(), Some("switch"));
+        assert!(first.latency_ms.unwrap() >= 70);
+        assert!(
+            hits.lock()
+                .unwrap()
+                .iter()
+                .any(|path| path.starts_with("/internal/v1/accounts/genv-b"))
+        );
+    }
+
     // 3) Empty legacy binding resources do not disable session-only turn protection.
     {
         *slot_a_mode.lock().unwrap() = SlotAMode::Ok;
