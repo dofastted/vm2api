@@ -254,18 +254,17 @@ pub(crate) fn exit_ctl(
     if let Ok(g) = svc.ctl.try_lock() {
         return Some(g);
     }
-    match tokio::runtime::Handle::try_current() {
-        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| {
-                h.block_on(async {
-                    tokio::time::timeout(PROXY_VIEW_WAIT, svc.ctl.lock())
-                        .await
-                        .ok()
-                })
-            })
-        }
-        _ => None,
+    wait_for_controller(svc.ctl.lock())
+}
+
+fn wait_for_controller<T>(lock: impl std::future::Future<Output = T>) -> Option<T> {
+    let h = tokio::runtime::Handle::try_current().ok()?;
+    if h.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+        return None;
     }
+    tokio::task::block_in_place(|| {
+        h.block_on(async { tokio::time::timeout(PROXY_VIEW_WAIT, lock).await.ok() })
+    })
 }
 
 impl ServiceProxyView {
@@ -273,12 +272,14 @@ impl ServiceProxyView {
         exit_ctl(&self.svc)
     }
 
-    fn persist_if_changed(
-        &self,
-        ctl: &ExitCtlGuard<'_>,
-        before: &[vm2_slot::jscompat_local::json::JsObject],
-    ) {
-        if ctl.pool.rows() != before {
+    fn write(&self) -> Option<vm2_panel::handlers::proxies::PoolWrite<'_>> {
+        self.svc
+            .try_write_pool()
+            .or_else(|| wait_for_controller(self.svc.write_pool()))
+    }
+
+    fn persist_if_changed(&self, ctl: &vm2_panel::handlers::proxies::PoolWrite<'_>) {
+        if ctl.rows_changed() {
             let rows = ctl.pool.rows();
             let config = &ctl.pool.config;
             if let Some(Err(e)) = run_cp(self.svc.persistence.save(rows, config)) {
@@ -383,12 +384,11 @@ impl ProxyPoolView for ServiceProxyView {
         let Some(spec_obj) = proxy_spec_obj(spec) else {
             return Some(json!({ "ok": false, "error": "invalid_proxy" }));
         };
-        let mut ctl = self.ctl()?;
-        let before = ctl.pool.rows().to_vec();
+        let mut ctl = self.write()?;
         let owner_v = owner.map(vm2_slot::jscompat_local::json::JsValue::from);
         let out = match ctl.pool.ensure_socks(&spec_obj, owner_v.as_ref(), label) {
             Ok((created, row)) => {
-                self.persist_if_changed(&ctl, &before);
+                self.persist_if_changed(&ctl);
                 let mut proxy = vm2_slot::exit_control::with_auth(&row);
                 if let Some(bound) = row.get("bound_vm_ids").cloned() {
                     proxy.set("bound_vm_ids", bound);
@@ -411,24 +411,22 @@ impl ProxyPoolView for ServiceProxyView {
         let Some(patch_obj) = to_js_obj(patch) else {
             return false;
         };
-        let Some(mut ctl) = self.ctl() else {
+        let Some(mut ctl) = self.write() else {
             return false;
         };
-        let before = ctl.pool.rows().to_vec();
         if ctl.pool.update(id, &patch_obj).is_err() {
             return false;
         }
-        self.persist_if_changed(&ctl, &before);
+        self.persist_if_changed(&ctl);
         true
     }
 
     fn remove(&self, id: &str) {
-        let Some(mut ctl) = self.ctl() else {
+        let Some(mut ctl) = self.write() else {
             return;
         };
-        let before = ctl.pool.rows().to_vec();
         if ctl.pool.remove(id).is_ok() {
-            self.persist_if_changed(&ctl, &before);
+            self.persist_if_changed(&ctl);
         }
     }
 }
@@ -2249,6 +2247,59 @@ mod tests {
             "BENCH gemini pool snapshot proxies=1085: first copy={first_ms}ms, lock held -> \
              previous copy in {busy_ms}ms (bound 100ms)"
         );
+    }
+
+    #[tokio::test]
+    async fn p1_list_overlaps_save_and_never_reuses_a_revoked_owner() {
+        let rows = ["old", "new"].map(|id| {
+            make_proxy_row(
+                id,
+                "socks5",
+                "198.51.100.7",
+                1080.0,
+                None,
+                None,
+                None,
+                false,
+                false,
+                Some(id),
+                &[],
+            )
+        });
+        let (svc, _) = make_proxy_service(rows.to_vec());
+        let mut first = svc.write_pool().await;
+        first.pool.remove("old").unwrap();
+        assert!(first.rows_changed());
+        let read = || async {
+            tokio::time::timeout(Duration::from_secs(1), svc.list_copy())
+                .await
+                .expect("list queued behind persistence")
+        };
+        let (a, b) = tokio::join!(read(), read());
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(a.rows.len(), 2);
+        drop(first);
+
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let writer = tokio::spawn({
+            let svc = svc.clone();
+            async move {
+                let _guard = svc.write_pool().await;
+                ready.send(()).unwrap();
+                std::future::pending::<()>().await;
+            }
+        });
+        started.await.unwrap();
+        let during = read().await;
+        assert_eq!(during.rows.len(), 1);
+        assert_eq!(
+            during.rows[0].get("id").and_then(JsValue::as_str),
+            Some("new")
+        );
+        writer.abort();
+        assert!(writer.await.unwrap_err().is_cancelled());
+        svc.ctl.lock().await.pool.remove("new").unwrap();
+        assert!(read().await.rows.is_empty());
     }
 
     /// R25 P2-2: `last_copy` only moves forward. A reader that copied the pool, then lost the

@@ -553,6 +553,47 @@ fn release_db_error(err: impl std::fmt::Display) -> StoreError {
     StoreError::Database(format!("execution release recovery: {err}"))
 }
 
+// If both stores are unavailable, keep ownership of this bounded batch in
+// the existing writer. Never turn journal success into a Redis release ACK.
+// No detached retries per request: the bounded sender applies backpressure.
+async fn retain_failed_releases(
+    pool: &gateway_store::PgPool,
+    board: &str,
+    epoch: &str,
+    batch: &[Release],
+    cmd: &redis::Cmd,
+    writer: &mut ConnectionManager,
+    command_timeout: Duration,
+) -> bool {
+    let mut delay = Duration::from_millis(250);
+    loop {
+        if matches!(
+            timeout(
+                Duration::from_secs(2),
+                save_releases(pool, board, epoch, batch)
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
+            tracing::warn!(
+                batch = batch.len(),
+                "execution releases journaled for recovery"
+            );
+            return false;
+        }
+        tracing::error!(
+            batch = batch.len(),
+            "release journal unavailable, retaining fenced owners"
+        );
+        tokio::time::sleep(delay).await;
+        let response = timeout(command_timeout, cmd.query_async::<i32>(writer)).await;
+        if matches!(response, Ok(Ok(n)) if n >= 0 && n as usize <= batch.len()) {
+            return true;
+        }
+        delay = (delay * 2).min(Duration::from_secs(5));
+    }
+}
+
 async fn retry_releases(
     pool: &gateway_store::PgPool,
     conn: &mut ConnectionManager,
@@ -762,19 +803,16 @@ pub(crate) async fn connect(
                 }
             }
             if !released {
-                if !matches!(
-                    timeout(
-                        Duration::from_secs(2),
-                        save_releases(&pool, &prefix, &generation, &batch)
-                    )
-                    .await,
-                    Ok(Ok(()))
-                ) {
-                    tracing::error!("could not persist release retries");
-                }
-                for msg in &batch {
-                    tracing::error!(node=%msg.node,owner=%msg.owner,"shared execution needs reconciliation");
-                }
+                released = retain_failed_releases(
+                    &pool,
+                    &prefix,
+                    &generation,
+                    &batch,
+                    &cmd,
+                    &mut writer,
+                    command_timeout,
+                )
+                .await;
             }
             // An epoch-checked script returning zero also confirms absence:
             // a previous attempt may already have deleted this exact owner.
@@ -854,7 +892,19 @@ mod tests {
             queued: None,
             ack: None,
         }];
-        save_releases(&pool, &board, "e1", &batch).await.unwrap();
+        let cmd = release_command(&board, "e1", "test:available", &batch);
+        assert!(
+            !retain_failed_releases(
+                &pool,
+                &board,
+                "e1",
+                &batch,
+                &cmd,
+                &mut c,
+                Duration::from_secs(1)
+            )
+            .await
+        );
         save_releases(&pool, &board, "e1", &batch).await.unwrap();
         drop(pool);
         let _: () = c.set(&epoch, "e2").await.unwrap();
@@ -911,13 +961,30 @@ mod tests {
             queued: None,
             ack: None,
         }];
-        assert_eq!(
-            release_command(&board, "e1", &format!("{board}:available"), &second)
-                .query_async::<i32>(&mut c)
-                .await
-                .unwrap(),
-            1
+        // Lose both release routes, then restore Redis while PG is still
+        // unavailable. A stale epoch can never free the replacement owner.
+        let unavailable_pg = gateway_store::build_pg_pool(&pg, 1).unwrap();
+        unavailable_pg.close();
+        let _: () = c.set(&epoch, "e2").await.unwrap();
+        let cmd = release_command(&board, "e1", &format!("{board}:available"), &second);
+        let recovery = retain_failed_releases(
+            &unavailable_pg,
+            &board,
+            "e1",
+            &second,
+            &cmd,
+            &mut other,
+            Duration::from_secs(1),
         );
+        tokio::pin!(recovery);
+        assert!(
+            timeout(Duration::from_millis(400), &mut recovery)
+                .await
+                .is_err()
+        );
+        assert_eq!(c.hlen::<_, usize>(format!("{board}:B")).await.unwrap(), 2);
+        let _: () = c.set(&epoch, "e1").await.unwrap();
+        assert!(timeout(Duration::from_secs(3), recovery).await.unwrap());
         assert!(
             !c.exists::<_, bool>(format!("{board}:owners"))
                 .await

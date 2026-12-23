@@ -2376,6 +2376,133 @@ async fn ingress_adjacent_minute_charges_and_refunds_only_the_server_bucket() {
 
 #[tokio::test]
 #[ignore = "requires the isolated CLI Replay state Redis"]
+async fn ingress_coalesces_expiry_writes_and_repairs_short_ttls() {
+    let url = std::env::var("VM2API_TEST_REDIS_STATE_URL").unwrap();
+    assert!(url.starts_with("redis://127.0.0.1:"));
+    let (auth, cache) = rpm_test_store(&url, format!("ttl_{}:", uuid::Uuid::new_v4())).await;
+    let key = ApiKeyAuthRecord {
+        id: "ttl".into(),
+        rpm: 10,
+        max_concurrency: Some(3),
+        ..Default::default()
+    };
+    let mut conn = cache.state_redis_connection().unwrap();
+    let slot = cache.redis_key("conc:slot:key:ttl");
+    let mut holds = Vec::new();
+    let mut previous = 0;
+    for i in 0..3 {
+        if i == 2 {
+            redis::cmd("EXPIRE")
+                .arg(&slot)
+                .arg(10)
+                .query_async::<()>(&mut conn)
+                .await
+                .unwrap();
+        }
+        let (rpm, permit) = auth
+            .admit_ingress(&key, current_time_ms(), "ttl")
+            .await
+            .unwrap();
+        holds.push(permit.unwrap());
+        let bucket = rpm.reservation_for_rollback().unwrap().bucket;
+        let expiry: i64 = redis::cmd("PEXPIRETIME")
+            .arg(&slot)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        let ttl: i64 = redis::cmd("TTL")
+            .arg(&slot)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        let rpm_expiry: u64 = redis::cmd("EXPIRETIME")
+            .arg(cache.redis_key(&format!("rpm:key:ttl:{bucket}")))
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert!(ttl >= auth.slot_ttl_sec as i64 + 60);
+        assert!(rpm_expiry >= (bucket + 1) * 60 + 120);
+        if i == 1 {
+            assert_eq!(expiry, previous);
+        }
+        previous = expiry;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated CLI Replay state Redis"]
+async fn ingress_cached_script_charges_exactly_once_after_a_cache_miss() {
+    let url = std::env::var("VM2API_TEST_REDIS_STATE_URL").unwrap();
+    assert!(url.starts_with("redis://127.0.0.1:"));
+    let (auth, cache) = rpm_test_store(&url, format!("ingress_{}:", uuid::Uuid::new_v4())).await;
+    let key = ApiKeyAuthRecord {
+        id: "cold".into(),
+        rpm: 5,
+        max_concurrency: Some(2),
+        ..Default::default()
+    };
+    let (first, first_permit) = auth
+        .admit_ingress(&key, current_time_ms(), "first")
+        .await
+        .unwrap();
+    assert_eq!(first.current, 1);
+    let mut conn = cache.state_redis_connection().unwrap();
+    let exists: Vec<bool> = redis::cmd("SCRIPT")
+        .arg("EXISTS")
+        .arg(admission::ADMIT_SCRIPT.get_hash())
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(exists, [true]);
+    // Force a NOSCRIPT without flushing any other client's script cache.
+    let mut missed = false;
+    let reply = admission::admission_command(
+        &mut conn,
+        |cached| {
+            let mut cmd = redis::cmd(if cached { "EVALSHA" } else { "EVAL" });
+            cmd.arg(if cached {
+                "0000000000000000000000000000000000000000"
+            } else {
+                "return {1,2,3,4}"
+            })
+            .arg(0);
+            cmd
+        },
+        &mut missed,
+    )
+    .await
+    .unwrap();
+    assert!(missed);
+    assert_eq!(reply, (1, 2, 3, 4));
+    let failed = admission::admission_command(
+        &mut conn,
+        |cached| {
+            assert!(cached, "non-NOSCRIPT errors must never replay");
+            let mut cmd = redis::cmd("EVAL");
+            cmd.arg("return redis.error_reply('ERR rejection')").arg(0);
+            cmd
+        },
+        &mut missed,
+    )
+    .await;
+    assert!(failed.is_err());
+    let (second, second_permit) = auth
+        .admit_ingress(&key, current_time_ms(), "second")
+        .await
+        .unwrap();
+    assert_eq!(
+        second.current,
+        if first.reset_at_ms == second.reset_at_ms {
+            2
+        } else {
+            1
+        }
+    );
+    assert!(first_permit.is_some() && second_permit.is_some());
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated CLI Replay state Redis"]
 async fn ingress_pair_has_one_winner_no_half_slot_and_exact_rpm_rollback() {
     let url = std::env::var("VM2API_TEST_REDIS_STATE_URL").unwrap();
     assert!(url.starts_with("redis://127.0.0.1:"));

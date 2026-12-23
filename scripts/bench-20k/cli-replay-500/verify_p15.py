@@ -1,6 +1,8 @@
 """Audit the synthetic triple-header plan without treating send rate as dispatch rate."""
 import argparse
+from collections import Counter
 import json
+import math
 from pathlib import Path
 
 from flow_windows import quantiles, unique
@@ -18,6 +20,44 @@ def in_slot(send, start, burst):
     else:
         end = (due // 60000 + 1) * 60000
     return send["due"] <= send["t"] < start + end
+
+
+def dispatch_deadline(cohort, start, end):
+    """Select by send time first. A late receipt never counts for an earlier window."""
+    stages = ("entered", "pg_start", "pg_end", "matched", "handoff", "upstream")
+    delayed = Counter()
+    late = []
+    fastest = math.inf
+    last = None
+    for row in cohort:
+        at = {key: float(row[key]) for key in stages}
+        if not all(math.isfinite(v) and v > 0 for v in at.values()):
+            raise ValueError("missing dispatch evidence")
+        sent = float(row["sent"])
+        if not start <= sent < end or at["upstream"] < sent:
+            raise ValueError("invalid send window or receipt precedes send")
+        fastest = min(fastest, at["upstream"] - sent)
+        if at["upstream"] >= end:
+            pending = next(key for key in stages if at[key] >= end)
+            delayed[pending] += 1
+            late.append({
+                "id": row["id"], "remaining_ms": end - sent, "next_event": pending,
+                **{key + "_vs_end_ms": round(at[key] - end, 3) for key in stages},
+            })
+        last = at["upstream"] if last is None else max(last, at["upstream"])
+    if last is None:
+        raise ValueError("empty dispatch cohort")
+    # Compare only after observing the full cohort. Its minimum is descriptive,
+    # not a latency floor or a reason to exempt a miss from the deadline.
+    for entry in late:
+        entry["below_batch_min"] = entry["remaining_ms"] < fastest
+    return {
+        "min_send_to_receipt_ms": fastest,
+        "late_receipts": sorted(late, key=lambda entry: -entry["remaining_ms"]),
+        "pending_by_next_event": dict(delayed),
+        "upstream_backlog_at_end": sum(delayed.values()),
+        "last_upstream_relative_to_end_ms": round(last - end, 3),
+    }
 
 
 def report(folder, baseline):
@@ -58,14 +98,22 @@ def report(folder, baseline):
     stamps, _, _ = trace(out, table)
     phases = ("pg_start", "pg_connected", "pg_prepared", "pg_locked",
               "pg_written", "pg_committed", "pg_end")
+    if any("pg_checkout" in v for v in stamps.values()):
+        phases = ("pg_start", "pg_checkout", *phases[1:])
     for a, b in zip(phases, phases[1:]):
         formal["ms"][f"{a}_to_{b}"] = quantiles(
             (stamps[i][b] - stamps[i][a]).total_seconds() * 1000 for i in cohort)
     by_deadline = formal["same_cohort_in_window"]["handoff"]
     full_load = checks["actual_send_times"] and len(cohort) == (500 if burst else 5000)
     last = max(float(r["handoff"]) for r in cohort.values())
+    deadline = dispatch_deadline(cohort.values(), lo, hi) if full_load else {}
+    if full_load and formal["same_cohort_in_window"]["upstream"] != len(cohort) - deadline["upstream_backlog_at_end"]:
+        raise ValueError("cohort upstream count disagrees with receipt timestamps")
     return {
         "mode": mode, "checks": checks, "closure_ok": all(checks.values()),
+        **deadline,
+        "all_received_in_window": full_load and deadline["upstream_backlog_at_end"] == 0,
+        "window_upstream_rpm": formal["events"]["upstream"] * 60000 / (hi - lo) if full_load else None,
         "all_handed_off_in_window": full_load and by_deadline == len(cohort),
         "handoff_backlog_at_end": len(cohort) - by_deadline if full_load else None,
         "last_handoff_relative_to_end_ms": round(last - hi, 3) if full_load else None,
@@ -80,7 +128,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
     parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--require-window", action="store_true",
+                        help="also require every formal handoff and upstream receipt before the deadline")
     args = parser.parse_args()
     result = report(args.folder, args.baseline)
     print(json.dumps(result, indent=2))
-    raise SystemExit(0 if result["closure_ok"] else 1)
+    timely = result["all_handed_off_in_window"] and result["all_received_in_window"]
+    raise SystemExit(0 if result["closure_ok"] and (timely or not args.require_window) else 1)

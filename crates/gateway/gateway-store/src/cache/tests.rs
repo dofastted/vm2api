@@ -79,6 +79,63 @@ fn circuit_breaker_opens_on_threshold_and_closes_on_success() {
 }
 
 #[test]
+fn p1_recovery_invalidates_only_the_redis_slot_that_owns_l1() {
+    for dedicated in [false, true] {
+        let cache = GatewayCache::new(GatewayCacheConfig {
+            redis_url: Some("redis://localhost:6379/0".into()),
+            redis_state_url: dedicated.then(|| "redis://localhost:6379/1".into()),
+            circuit_failure_threshold: 1,
+            circuit_cooldowns_ms: vec![60_000],
+            ..GatewayCacheConfig::default()
+        });
+        cache.set_l1_raw("entity:user:a", "v1".into(), Duration::from_secs(60));
+        cache.set_neg_cached("absent", Duration::from_secs(60));
+        let before = cache.invalidate_epoch();
+        cache.record_state_l2_error();
+        assert!(cache.is_state_redis_circuit_open());
+        assert_eq!(cache.is_redis_circuit_open(), !dedicated);
+        cache.record_state_l2_success();
+        cache.record_state_l2_success();
+        let stats = cache.metrics_snapshot(false);
+        if dedicated {
+            assert_eq!(stats["l2_redis_state"]["recoveries"], 1);
+            assert_eq!(stats["l2_redis"]["recoveries"], 0);
+            assert_eq!(cache.invalidate_epoch(), before);
+            assert!(cache.get_l1_raw("entity:user:a").is_some());
+            assert!(cache.is_neg_cached("absent"));
+            cache.record_l2_error();
+            cache.record_l2_success();
+        }
+        assert_eq!(cache.metrics_snapshot(false)["l2_redis"]["recoveries"], 1);
+        assert!(cache.invalidate_epoch() > before);
+        assert!(cache.get_l1_raw("entity:user:a").is_none());
+        assert!(!cache.is_neg_cached("absent"));
+    }
+}
+
+#[tokio::test]
+async fn p1_logical_operations_are_distinct_even_with_a_shared_circuit() {
+    let cache = GatewayCache::new(GatewayCacheConfig::default());
+    assert_eq!(cache.metrics_snapshot(true)["mode"], "l1+pg_notify");
+    assert!(cache.redis_connection().is_none());
+    assert!(cache.state_redis_connection().is_none());
+    assert_eq!(cache.redis_op(async { Ok(5) }).await, Some(5));
+    let failure = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+    assert_eq!(
+        cache
+            .state_redis_op::<(), _>(async { Err(failure.into()) })
+            .await,
+        None
+    );
+    let stats = cache.metrics_snapshot(false);
+    assert_eq!(stats["mode"], "l1");
+    assert_eq!(stats["redis_operations"]["cache"]["attempts"], 1);
+    assert_eq!(stats["redis_operations"]["cache"]["errors"], 0);
+    assert_eq!(stats["redis_operations"]["state"]["attempts"], 1);
+    assert_eq!(stats["redis_operations"]["state"]["errors"], 1);
+}
+
+#[test]
 fn dual_redis_aliases_when_state_unset_or_equivalent_and_isolates_circuits_when_distinct() {
     // 1. Unset / empty / equivalent state URL -> zero separate slot, shared circuit breaker.
     let unset = GatewayCache::new(GatewayCacheConfig {
