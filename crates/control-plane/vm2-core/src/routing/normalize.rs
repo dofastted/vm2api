@@ -774,7 +774,7 @@ pub fn normalize_pool_routing(pool: Js<'_>) -> Value {
     set(&mut next, "max_subagents_per_session", msub);
     let saf = not_false(next.get("session_affinity_first"));
     set(&mut next, "session_affinity_first", Value::Bool(saf));
-    let frm = is_true(next.get("fable_requires_max"));
+    let frm = not_false(next.get("fable_requires_max"));
     set(&mut next, "fable_requires_max", Value::Bool(frm));
     let kp = is_true(next.get("keep_pin_on_model_gate"));
     set(&mut next, "keep_pin_on_model_gate", Value::Bool(kp));

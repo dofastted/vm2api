@@ -1289,9 +1289,9 @@ pub trait HealthWorld: Send + Sync {
     /// `listTargets()` (slot summaries with the account runtime overlay: `_account`,
     /// `cooldown_until`, `cooldown_reason`).
     fn list_targets(&self) -> Vec<Value>;
-    /// `routingConfig.pool.fable_requires_max === true`.
+    /// Only an explicit `false` disables the plan gate.
     fn fable_requires_max(&self) -> bool {
-        false
+        true
     }
     /// `runChat(vm, real)` → the test-chat result (`Err` = it threw, message).
     fn run_chat<'a>(&'a self, vm: &'a Value, real: &'a Value) -> BoxFut<'a, Result<Value, String>>;

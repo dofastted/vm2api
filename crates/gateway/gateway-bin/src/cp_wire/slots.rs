@@ -1253,7 +1253,7 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         events: Arc::new(TrackerSink(tracker.clone())),
         scheduler: Arc::new(EngineSchedulerPort {
             engine: i.sched,
-            on_resync: i.on_resync,
+            on_resync: i.on_resync.clone(),
             release_slot: super::p6r::registry_release(store.clone()),
         }),
         watchdog: watchdog_port.clone(),
@@ -1281,6 +1281,7 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         executor.bin = bin;
     }
     executor.publisher = Arc::new(crate::cp_wire::console::MirroringRefreshPublisher {
+        on_resync: i.on_resync,
         vm_store: vm_store.clone(),
         mirror: crate::cp_wire::console::RefreshMirror {
             lifecycle: tracker.clone(),

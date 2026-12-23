@@ -38,7 +38,8 @@
 |websocket_enabled|全部|true|开关|Responses WS 各请求，O 同时控制 Codex 上游|
 |eager_tool_streaming|A|true|开关|dispatch|
 |delivery_mode|A|realtime|realtime / verified|dispatch|
-|fable_requires_max、fable_7d_gate|A|false|开关|vm2-schedcfg Anthropic 配额|
+|fable_requires_max|A|true|开关|vm2-schedcfg Anthropic 配额、探测与账号可用性|
+|fable_7d_gate|A|false|开关|vm2-schedcfg Anthropic 配额|
 |account_max_concurrency|O|null|null 或 1–1024|vm2-schedcfg Codex 账号并发|
 |attach_native_side_requests、intercept_side_requests|G|true|开关|gemini-host.py|
 |side_request_block_list|G|["/v1internal:writeTrajectoryAcls"]|最多 64 条不重复路径，每条以 / 开头，最多 256 字符，禁空白、控制字符和 /internal 子树|gemini-host.py|

@@ -663,6 +663,7 @@ pub fn codex_quota(routing: &Value) -> Value {
 /// `buildAnthropicQuotaPolicy(routing, dailyGateOverride)` (:774).
 pub fn anthropic_quota_policy(routing: &Value, daily_gate_override: Option<&Value>) -> Value {
     let r = Some(routing);
+    let scheduler = vm2_core::routing::vendors::scheduler(routing, "anthropic");
     let raw_quota = match prop(r, "quota") {
         Some(v @ Value::Object(_)) => Some(v),
         _ => None,
@@ -722,10 +723,10 @@ pub fn anthropic_quota_policy(routing: &Value, daily_gate_override: Option<&Valu
             "guard_large_cold": not_false(prop(raw_quota, "guard_large_cold")),
             "critical_band": n(vm2_sched_helpers::panel::slots::quota::critical_band_of(raw_quota)),
             "large_cold_uncached_tokens": n(large_cold),
-            "fable_requires_max": is_true(crate::js::path(r, &["pool", "fable_requires_max"])),
+            "fable_requires_max": not_false(prop(scheduler, "fable_requires_max")),
             // #4492 shipped the Fable weekly gate in the scheduler policy but nothing projected
             // it, so `fable_7d_gate` could never be turned on from routing config.
-            "fable_7d_gate": is_true(crate::js::path(r, &["pool", "fable_7d_gate"])),
+            "fable_7d_gate": is_true(prop(scheduler, "fable_7d_gate")),
             "weekly_split": { "enabled": split_enabled, "fable_share": n(fable_share) },
             "daily_session_gate": {
                 "enabled": is_true(gate.get("enabled")),

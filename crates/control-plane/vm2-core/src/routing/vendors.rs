@@ -451,9 +451,8 @@ pub fn legacy_policy(doc: &Value, vendor: &str) -> Value {
                     .unwrap_or(true)
             );
             scheduler["signature_repair"] = json!(fail["signature_repair"] == true);
-            for key in ["fable_requires_max", "fable_7d_gate"] {
-                scheduler[key] = json!(pool[key] == true);
-            }
+            scheduler["fable_requires_max"] = json!(pool["fable_requires_max"] != false);
+            scheduler["fable_7d_gate"] = json!(pool["fable_7d_gate"] == true);
             session["reject_foreign_session"] =
                 json!(pool["reject_foreign_session"].as_str().unwrap_or("off"));
             session["foreign_session_retention_days"] = json!(
