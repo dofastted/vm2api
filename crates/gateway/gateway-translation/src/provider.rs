@@ -921,6 +921,8 @@ mod tests {
             assert_eq!(error.reason, reason);
             assert_eq!(transport.calls().len(), 1, "never retried: {reason}");
             assert_eq!(transport.calls()[0].key, "fixture-secret");
+            // The builtin configuration keeps its endpoint.
+            assert_eq!(transport.calls()[0].endpoint, Endpoint::builtin());
         }
     }
 

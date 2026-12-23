@@ -1089,7 +1089,7 @@ mod translation_tests {
     use gateway_translation::{
         config::{OnFailure, TranslationConfig},
         engine::Secret,
-        provider::{Answer, Body, Failure, Transport},
+        provider::{Answer, Body, Endpoint, Failure, Transport},
     };
 
     /// A provider that never answers.
@@ -1097,7 +1097,12 @@ mod translation_tests {
 
     #[async_trait::async_trait]
     impl Transport for Stalled {
-        async fn post(&self, _key: &str, _body: &Body) -> Result<Answer, Failure> {
+        async fn post(
+            &self,
+            _endpoint: &Endpoint,
+            _key: &str,
+            _body: &Body,
+        ) -> Result<Answer, Failure> {
             std::future::pending().await
         }
     }
@@ -1262,7 +1267,7 @@ mod translation_store_tests {
 
     use super::*;
     use gateway_translation::prompt::Validator;
-    use gateway_translation::provider::{Answer, Body, Failure, Transport};
+    use gateway_translation::provider::{Answer, Body, Endpoint, Failure, Transport};
     use parking_lot::Mutex;
     use std::collections::VecDeque;
     use vm2_jscompat::json;
@@ -1310,7 +1315,12 @@ mod translation_store_tests {
 
     #[async_trait::async_trait]
     impl Transport for Answering {
-        async fn post(&self, key: &str, _body: &Body) -> Result<Answer, Failure> {
+        async fn post(
+            &self,
+            _endpoint: &Endpoint,
+            key: &str,
+            _body: &Body,
+        ) -> Result<Answer, Failure> {
             self.keys.lock().push(key.to_owned());
             self.answers
                 .lock()
