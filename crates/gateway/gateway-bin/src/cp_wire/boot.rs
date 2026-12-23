@@ -616,7 +616,7 @@ impl LocalSlots {
         Ok(Vec::new())
     }
 
-    async fn resolve_host_facts(&self) -> Result<HostFacts, Value> {
+    pub(crate) async fn resolve_host_facts(&self) -> Result<HostFacts, Value> {
         let mut host = self.host.host_facts();
         if self.is_in_container() && !host.project_root.is_empty() {
             let host_root = self.host_root_env();

@@ -66,6 +66,7 @@ pub mod hot;
 pub mod inference;
 pub mod jobs;
 pub mod live_cred_cache;
+pub mod maintain;
 pub mod monitors;
 pub mod notify;
 pub mod p10live;
