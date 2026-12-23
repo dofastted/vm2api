@@ -760,7 +760,7 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
       )
     )
 
-    expect(html).toContain('受限 · QUOTA_EXHAUSTED')
+    expect(html).toContain('受限 · 模型额度已用完')
     expect(html).toContain('运行故障 · 绑定代理不可用')
     // 只有 Claude 成员还显示调度器的粗粒度原因。
     expect(html.match(/不可用 · offline/g)).toHaveLength(1)

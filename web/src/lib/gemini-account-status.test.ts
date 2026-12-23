@@ -129,6 +129,18 @@ describe('Gemini account presentation', () => {
     ).not.toContain('地区')
   })
 
+  it('shows the Chinese label for a reauth reason code and keeps unknown codes raw', () => {
+    const status = geminiAccountStatus({
+      ...candidate,
+      availability_state: 'unavailable',
+      unschedulable_reason: 'gemini_oauth_required',
+      account_health: { status: 'reauth_required', reason: 'NEW_CODE' },
+    })
+    expect(status.tone.text).toBe('需重新登录')
+    expect(status.blocker).toBe('Google 登录状态无效，需要重新授权')
+    expect(status.restrictReason).toBe('NEW_CODE')
+  })
+
   it('shows known host blockers without treating them as credential failures', () => {
     expect(
       geminiHostBlocker(candidate, {
@@ -592,7 +604,7 @@ describe('gemini_native_config_invalid status copy', () => {
       })
     ).toMatchObject({
       group: 'unavailable',
-      blocker: 'license_payload_key_mismatch',
+      blocker: 'CRAGGemini 许可与当前载荷版本不匹配',
     })
   })
 
