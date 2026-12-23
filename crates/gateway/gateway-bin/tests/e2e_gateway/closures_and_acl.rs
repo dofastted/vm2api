@@ -136,6 +136,7 @@ pub(crate) async fn mode_all_parity_master_panel_auth_rate_limit_count_tokens_re
         dataplane_mode: DataplaneMode::All,
         dataplane_platforms: DataplanePlatforms::all(),
         manage_node: false,
+        topology_owner: gateway_bin::TopologyOwner::Node,
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_managed_key, &format!("http://{ant_addr}")).await;
@@ -694,6 +695,7 @@ pub(crate) async fn closure_1_3_three_layer_pricing_override_and_multiplatform_e
         pg_pool_max: 4,
         dataplane_mode: DataplaneMode::Anthropic,
         manage_node: false,
+        topology_owner: gateway_bin::TopologyOwner::Node,
         ..Default::default()
     };
 
@@ -1830,6 +1832,7 @@ pub(crate) async fn closure_1_6_sideband_observability_evidence_and_atomic_windo
         pg_pool_max: 4,
         dataplane_mode: DataplaneMode::Anthropic,
         manage_node: false,
+        topology_owner: gateway_bin::TopologyOwner::Node,
         ..Default::default()
     };
 
@@ -2214,6 +2217,7 @@ pub(crate) async fn legacy_scope_admin_key_managed_proxy_vm_opus_and_503_observa
         dataplane_mode: DataplaneMode::All,
         dataplane_platforms: DataplanePlatforms::all(),
         manage_node: false,
+        topology_owner: gateway_bin::TopologyOwner::Node,
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_admin_key, "http://127.0.0.1:1").await;
@@ -2607,6 +2611,7 @@ pub(crate) async fn multi_tier_key_acl_parity_blocks_pool_hijack_cross_family_re
         pg_pool_max: 4,
         dataplane_mode: DataplaneMode::All,
         manage_node: false,
+        topology_owner: gateway_bin::TopologyOwner::Node,
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_api_key, &format!("http://{api_addr}")).await;
@@ -3042,6 +3047,7 @@ pub(crate) async fn e2e_daily_session_hydration_flush_and_sub_key_cooldown_persi
         pg_pool_max: 4,
         dataplane_mode: DataplaneMode::All,
         manage_node: false,
+        topology_owner: gateway_bin::TopologyOwner::Node,
         ..Default::default()
     };
     let raw_key = "sk-e2e-p1-hydration";
