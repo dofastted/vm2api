@@ -5,7 +5,6 @@ import {
   Copy,
   ExternalLink,
   KeyRound,
-  Link2,
   Plus,
   RefreshCw,
   Send,
@@ -16,22 +15,22 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, isApiError } from '@/lib/api'
+import { NO_AUTOFILL_INPUT_PROPS } from '@/lib/autofill'
 import { copyText } from '@/lib/clipboard'
 import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { cn } from '@/lib/utils'
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Skeleton } from '@/components/ui/skeleton'
-import { Switch } from '@/components/ui/switch'
-import { Textarea } from '@/components/ui/textarea'
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { SettingRow } from '@/components/setting-row'
 import { trackVmWrite } from '@/features/import/gemini-operations'
-import { flushStepperCommits } from './int-input'
-import { ChipGroup, DraftIntInput, PaneSection } from './scheduler-controls'
+import {
+  GOOGLE_AI_PLAN_STATUS_KEY,
+  googleAiPlanStatusQueryOptions,
+} from './queries'
+import { ChipGroup } from './scheduler-controls'
 
 export type GoogleAiPlanDefaultTransport =
   'craggemini' | 'google_ai_plan' | 'auto_fallback'
@@ -156,13 +155,6 @@ type ProbeResponse = {
   error?: string | null
 }
 
-export const GOOGLE_AI_PLAN_STATUS_KEY = [
-  'panel',
-  'gemini',
-  'google-ai-plan',
-  'status',
-] as const
-
 export const DEFAULT_GOOGLE_AI_PLAN_CONFIG: GoogleAiPlanConfigView = {
   enabled: false,
   default_transport: 'craggemini',
@@ -231,40 +223,12 @@ const TRANSPORT_LABELS: Record<GoogleAiPlanTransportMode, string> = {
   auto_fallback: '优先官方（失败自动回退 CRAGGemini）',
 }
 
-const DEFAULT_TRANSPORT_OPTIONS: [GoogleAiPlanDefaultTransport, string][] = [
-  ['craggemini', '原生 CRAGGemini'],
-  ['google_ai_plan', '官方 Google AI Plan'],
-  ['auto_fallback', '优先官方自动回退'],
-]
-
 const ACCOUNT_TRANSPORT_OPTIONS: [GoogleAiPlanTransportMode, string][] = [
   ['inherit', '继承全局'],
   ['craggemini', '原生 CRAGGemini'],
   ['google_ai_plan', '官方 Google AI Plan'],
   ['auto_fallback', '优先官方自动回退'],
 ]
-
-const SYSTEM_PROMPT_MODE_OPTIONS: [GoogleAiPlanSystemPromptMode, string][] = [
-  ['passthrough', '透传原样'],
-  ['prepend', '前置拼接'],
-  ['append', '末尾追加'],
-  ['override', '完全覆盖'],
-]
-
-export function googleAiPlanStatusQueryOptions() {
-  return {
-    queryKey: GOOGLE_AI_PLAN_STATUS_KEY,
-    queryFn: ({ signal }: { signal: AbortSignal }) =>
-      api<GoogleAiPlanStatusResponse>(
-        '/api/panel/gemini/google-ai-plan/status',
-        {
-          signal,
-        }
-      ),
-    retry: false,
-    staleTime: 10_000,
-  }
-}
 
 /** Node-only installs (kin-gateway disabled) answer `{ supported: false }`. */
 export function isGoogleAiPlanUnsupported(raw: unknown): boolean {
@@ -273,73 +237,6 @@ export function isGoogleAiPlanUnsupported(raw: unknown): boolean {
     typeof raw === 'object' &&
     (raw as { supported?: unknown }).supported === false
   )
-}
-
-export function formatGoogleAiPlanHeadersJson(
-  customHeaders: Record<string, string> | undefined
-): string {
-  return customHeaders && Object.keys(customHeaders).length > 0
-    ? JSON.stringify(customHeaders, null, 2)
-    : '{}'
-}
-
-export function mergeGoogleAiPlanDraft(
-  currentDraft: GoogleAiPlanConfigView,
-  prevServer: GoogleAiPlanConfigView,
-  nextServer: GoogleAiPlanConfigView,
-  acceptServer = false
-): GoogleAiPlanConfigView {
-  if (acceptServer) return nextServer
-  return {
-    enabled:
-      currentDraft.enabled === prevServer.enabled
-        ? nextServer.enabled
-        : currentDraft.enabled,
-    default_transport:
-      currentDraft.default_transport === prevServer.default_transport
-        ? nextServer.default_transport
-        : currentDraft.default_transport,
-    base_url:
-      currentDraft.base_url === prevServer.base_url
-        ? nextServer.base_url
-        : currentDraft.base_url,
-    oauth_client_id:
-      currentDraft.oauth_client_id === prevServer.oauth_client_id
-        ? nextServer.oauth_client_id
-        : currentDraft.oauth_client_id,
-    oauth_client_secret:
-      currentDraft.oauth_client_secret === prevServer.oauth_client_secret
-        ? nextServer.oauth_client_secret
-        : currentDraft.oauth_client_secret,
-    oauth_client_configured: nextServer.oauth_client_configured,
-    using_default_oauth_client: nextServer.using_default_oauth_client,
-    has_custom_oauth_secret: nextServer.has_custom_oauth_secret,
-    user_agent:
-      currentDraft.user_agent === prevServer.user_agent
-        ? nextServer.user_agent
-        : currentDraft.user_agent,
-    custom_headers: nextServer.custom_headers,
-    system_prompt_mode:
-      currentDraft.system_prompt_mode === prevServer.system_prompt_mode
-        ? nextServer.system_prompt_mode
-        : currentDraft.system_prompt_mode,
-    system_prompt_text:
-      currentDraft.system_prompt_text === prevServer.system_prompt_text
-        ? nextServer.system_prompt_text
-        : currentDraft.system_prompt_text,
-    header_timeout_ms:
-      currentDraft.header_timeout_ms === prevServer.header_timeout_ms
-        ? nextServer.header_timeout_ms
-        : currentDraft.header_timeout_ms,
-    stream_idle_timeout_ms:
-      currentDraft.stream_idle_timeout_ms === prevServer.stream_idle_timeout_ms
-        ? nextServer.stream_idle_timeout_ms
-        : currentDraft.stream_idle_timeout_ms,
-    oauth_timeout_ms:
-      currentDraft.oauth_timeout_ms === prevServer.oauth_timeout_ms
-        ? nextServer.oauth_timeout_ms
-        : currentDraft.oauth_timeout_ms,
-  }
 }
 
 export function isGoogleAiPlanOAuthConfigured(
@@ -505,36 +402,6 @@ const unbindConfirmTitle = (envId: string) =>
 
 const unbindConfirmDesc = (envId: string) =>
   `清除 ${envId} 本地 OAuth 凭证与 DPoP 密钥；解绑后官方转发不可用，需重新授权。`
-
-const GAP_TIMEOUT_FIELDS = [
-  [
-    'header_timeout_ms',
-    'gap-hdr-timeout',
-    '首响应头超时 (ms)',
-    '未单独设置时跟随 Gemini「首字节超时」（默认 180s）',
-    5000,
-    600000,
-    180_000,
-  ],
-  [
-    'stream_idle_timeout_ms',
-    'gap-idle-timeout',
-    '流式空闲超时 (ms)',
-    null,
-    10000,
-    3600000,
-    180_000,
-  ],
-  [
-    'oauth_timeout_ms',
-    'gap-oauth-timeout',
-    'OAuth 回调超时 (ms)',
-    null,
-    30000,
-    900000,
-    600_000,
-  ],
-] as const
 
 /**
  * Per-account Google AI Plan transport selector + OAuth PKCE/DPoP binding + proxy probe + test chat.
@@ -718,7 +585,7 @@ function GoogleAiPlanAccountCardBody({
   const refreshToken = async () => {
     if (oauthClientMissing) {
       toast.info(
-        'Google AI Plan OAuth 未配置，请先在「设置 → Gemini → 官方转发链路」配置 OAuth Client ID 与 Secret'
+        'Google AI Plan OAuth 未配置，请先在「设置 › Google › 官方转发」填写 OAuth Client ID 和 Secret'
       )
       return
     }
@@ -917,8 +784,8 @@ function GoogleAiPlanAccountCardBody({
             Google AI Plan OAuth 未配置（仅用于独立 Google AI Plan
             模式，不影响常规 Antigravity / craggemini 授权）。
             {standalone
-              ? '请先在上方填写并保存 OAuth Client ID / Client Secret，或通过环境变量 VM2API_GOOGLE_AI_PLAN_OAUTH_CLIENT_ID / VM2API_GOOGLE_AI_PLAN_OAUTH_CLIENT_SECRET 注入后再授权。'
-              : '常规 Antigravity / craggemini 账号请使用页面顶部或「账号与授权」中的「重新授权」入口；如需启用官方 Google AI Plan 模式，请先在「设置 → Gemini → 官方转发链路」或通过 VM2API_GOOGLE_AI_PLAN_OAUTH_CLIENT_ID / VM2API_GOOGLE_AI_PLAN_OAUTH_CLIENT_SECRET 配置。'}
+              ? '请先在本页「详细设置 › 连接」填写并保存 OAuth Client ID / Client Secret，或通过环境变量 VM2API_GOOGLE_AI_PLAN_OAUTH_CLIENT_ID / VM2API_GOOGLE_AI_PLAN_OAUTH_CLIENT_SECRET 注入后再授权。'
+              : '常规 Antigravity / craggemini 账号请使用页面顶部或「账号与授权」中的「重新授权」入口；如需启用官方 Google AI Plan 模式，请先在「设置 › Google › 官方转发」或通过 VM2API_GOOGLE_AI_PLAN_OAUTH_CLIENT_ID / VM2API_GOOGLE_AI_PLAN_OAUTH_CLIENT_SECRET 配置。'}
           </p>
           {!standalone && onRegularReauth ? (
             <Button
@@ -1176,822 +1043,225 @@ function GoogleAiPlanAccountCardBody({
   )
 }
 
-const GOOGLE_AI_PLAN_SECTION_TITLE = '官方转发链路（Google AI Plan / pi 协议）'
-const GOOGLE_AI_PLAN_SECTION_DESC =
-  '纯 Rust 网关实现 Google Interactions API (:createPerUserQuota) 与 PKCE + ES256 DPoP 授权，可作为独立接入点使用，也支持每个 Gemini 账号独立选择官方转发或原生 CRAGGemini。'
-
-function StaticSkeleton({
-  className,
-  ...props
-}: React.ComponentProps<typeof Skeleton>) {
-  return <Skeleton className={cn('animate-none', className)} {...props} />
+/** 读官方转发的状态；没读到时说明原因，不拿默认值顶上。 */
+function useForwardStatus() {
+  const query = useQuery(googleAiPlanStatusQueryOptions())
+  const status = normalizeGoogleAiPlanStatus(query.data)
+  const notice = status ? (
+    query.isError ? (
+      <p role='alert' className='set-error'>
+        刷新失败，下面是上次读到的内容。
+      </p>
+    ) : null
+  ) : query.isLoading ? (
+    <Skeleton className='h-16 w-full' />
+  ) : (
+    <div className='flex flex-wrap items-center justify-between gap-2'>
+      <p role='alert' className='set-error'>
+        {isGoogleAiPlanUnsupported(query.data)
+          ? '当前网关不支持官方转发。'
+          : `没有读到官方转发：${errorMessage(query.error, '请稍后重试')}`}
+      </p>
+      <Button
+        type='button'
+        size='sm'
+        variant='outline'
+        loading={query.isFetching}
+        onClick={() => void query.refetch()}
+      >
+        重试
+      </Button>
+    </div>
+  )
+  return { status, notice }
 }
 
-function GoogleAiPlanLoadingSkeleton() {
+export function ForwardEndpoints() {
+  const { status, notice } = useForwardStatus()
+  if (!status) return notice
+  const { endpoints } = status
   return (
-    <div
-      id='gemini-google-ai-plan'
-      role='status'
-      aria-busy='true'
-      aria-label='正在加载官方转发链路配置'
-    >
-      <PaneSection
-        icon={Link2}
-        title={GOOGLE_AI_PLAN_SECTION_TITLE}
-        desc={GOOGLE_AI_PLAN_SECTION_DESC}
-        aside={
-          <div className='flex items-center gap-1.5'>
-            <Badge variant='secondary'>Rust Native</Badge>
-            <StaticSkeleton className='h-5 w-16 rounded-full' />
-          </div>
-        }
-      >
-        <div className='space-y-4'>
-          <div className='space-y-2 rounded-lg border bg-background/60 p-3'>
-            <div className='flex flex-wrap items-center justify-between gap-2'>
-              <StaticSkeleton className='h-4 w-72 max-w-full' />
-              <StaticSkeleton className='h-4 w-56 max-w-full' />
-            </div>
-            <div className='grid gap-1.5'>
-              {Array.from({ length: 6 }).map((_, index) => (
-                <div
-                  key={`gap-endpoint-skeleton-${index}`}
-                  className='flex items-center justify-between gap-2 rounded-md border bg-muted/30 px-2.5 py-1.5'
-                >
-                  <StaticSkeleton className='h-4 w-64 max-w-full' />
-                  <StaticSkeleton className='h-6 w-12 shrink-0' />
-                </div>
-              ))}
-            </div>
-          </div>
-
-          <div className='flex flex-wrap items-center justify-between gap-x-6 gap-y-2 py-3'>
-            <div className='min-w-32 flex-1 space-y-1.5'>
-              <StaticSkeleton className='h-4 w-28' />
-              <StaticSkeleton className='h-4 w-96 max-w-full' />
-            </div>
-            <StaticSkeleton className='ms-auto h-5 w-9 shrink-0 rounded-full' />
-          </div>
-
-          <div className='flex flex-wrap items-center justify-between gap-x-6 gap-y-2 py-3'>
-            <div className='min-w-32 flex-1 space-y-1.5'>
-              <StaticSkeleton className='h-4 w-28' />
-              <StaticSkeleton className='h-4 w-72 max-w-full' />
-            </div>
-            <div className='ms-auto flex flex-wrap gap-1.5'>
-              <StaticSkeleton className='h-7 w-24' />
-              <StaticSkeleton className='h-7 w-24' />
-              <StaticSkeleton className='h-7 w-24' />
-            </div>
-          </div>
-
-          <div className='grid gap-3 md:grid-cols-2'>
-            {Array.from({ length: 4 }).map((_, index) => (
-              <div key={`gap-field-skeleton-${index}`} className='space-y-1.5'>
-                <StaticSkeleton className='h-4 w-44 max-w-full' />
-                <StaticSkeleton className='h-8 w-full' />
-              </div>
-            ))}
-          </div>
-
-          <div className='space-y-2'>
-            <StaticSkeleton className='h-4 w-36' />
-            <div className='flex flex-wrap gap-1.5'>
-              <StaticSkeleton className='h-7 w-20' />
-              <StaticSkeleton className='h-7 w-20' />
-              <StaticSkeleton className='h-7 w-20' />
-              <StaticSkeleton className='h-7 w-20' />
-            </div>
-          </div>
-
-          <div className='space-y-1.5'>
-            <StaticSkeleton className='h-4 w-64 max-w-full' />
-            <StaticSkeleton className='h-16 w-full' />
-          </div>
-
-          <div className='grid gap-3 md:grid-cols-3'>
-            <div className='space-y-1'>
-              <StaticSkeleton className='h-4 w-28' />
-              <StaticSkeleton className='h-3.5 w-48 max-w-full' />
-              <StaticSkeleton className='h-8 w-full' />
-            </div>
-            <div className='space-y-1'>
-              <StaticSkeleton className='h-4 w-28' />
-              <StaticSkeleton className='h-8 w-full' />
-            </div>
-            <div className='space-y-1'>
-              <StaticSkeleton className='h-4 w-28' />
-              <StaticSkeleton className='h-8 w-full' />
-            </div>
-          </div>
-
-          <div className='flex justify-end'>
-            <StaticSkeleton className='h-8 w-32' />
-          </div>
-
-          <div className='space-y-3 border-t pt-4'>
-            <div className='space-y-1.5'>
-              <StaticSkeleton className='h-5 w-72 max-w-full' />
-              <StaticSkeleton className='h-4 w-96 max-w-full' />
-              <StaticSkeleton className='h-14 w-full rounded-md' />
-            </div>
-            <div className='flex flex-wrap gap-2'>
-              <StaticSkeleton className='h-8 min-w-44 flex-1' />
-              <StaticSkeleton className='h-8 min-w-60 flex-1' />
-              <StaticSkeleton className='h-8 w-28' />
-            </div>
-          </div>
-        </div>
-      </PaneSection>
+    <div className='grid gap-1.5'>
+      {notice}
+      <p className='set-hint'>这些地址只走官方转发，不会改用本地宿主。</p>
+      <CopyableEndpoint label='基础地址' value={endpoints.base} />
+      <CopyableEndpoint label='Interactions' value={endpoints.interactions} />
+      <CopyableEndpoint
+        label='Anthropic Messages'
+        value={endpoints.anthropic_messages}
+      />
+      <CopyableEndpoint label='OpenAI Chat' value={endpoints.openai_chat} />
+      <CopyableEndpoint
+        label='OpenAI Responses'
+        value={endpoints.openai_responses}
+      />
+      <CopyableEndpoint label='模型列表' value={endpoints.models} />
     </div>
   )
 }
 
-/**
- * Settings pane section for Google AI Plan (`pi` protocol / Rust Interactions gateway):
- * - Displays standalone access point endpoints
- * - Configures global forwarding, UA, custom headers, OAuth client, system prompt rewrites, timeouts
- * - Manages standalone Google AI Plan accounts (usable with zero CRAGGemini host dependency)
- */
-export function GoogleAiPlanConfigSection() {
-  const statusQuery = useQuery(googleAiPlanStatusQueryOptions())
-  const hasCachedStatus = statusQuery.data !== undefined
-  if (statusQuery.isLoading && !hasCachedStatus) {
-    return <GoogleAiPlanLoadingSkeleton />
-  }
-  if (statusQuery.isError && !hasCachedStatus) {
-    return (
-      <div id='gemini-google-ai-plan'>
-        <PaneSection
-          icon={Link2}
-          title={GOOGLE_AI_PLAN_SECTION_TITLE}
-          desc={GOOGLE_AI_PLAN_SECTION_DESC}
-        >
-          <Alert variant='destructive'>
-            <AlertTitle>无法读取官方转发链路状态</AlertTitle>
-            <AlertDescription className='flex flex-wrap items-center justify-between gap-2'>
-              <span>
-                {errorMessage(statusQuery.error, '请检查控制面状态后重试')}
-              </span>
-              <Button
-                type='button'
-                size='sm'
-                variant='outline'
-                onClick={() => void statusQuery.refetch()}
-              >
-                重试
-              </Button>
-            </AlertDescription>
-          </Alert>
-        </PaneSection>
-      </div>
-    )
-  }
-  if (isGoogleAiPlanUnsupported(statusQuery.data)) return null
-  return (
-    <GoogleAiPlanConfigSectionBody
-      data={statusQuery.data}
-      dataUpdatedAt={statusQuery.dataUpdatedAt}
-      refreshError={statusQuery.isError ? statusQuery.error : null}
-      isRefreshing={statusQuery.isFetching}
-      onRetry={() => void statusQuery.refetch()}
-    />
-  )
-}
-
-function GoogleAiPlanConfigSectionBody({
-  data,
-  dataUpdatedAt,
-  refreshError,
-  isRefreshing,
-  onRetry,
-}: {
-  data: unknown
-  dataUpdatedAt: number
-  refreshError?: unknown
-  isRefreshing?: boolean
-  onRetry?: () => void
-}) {
+/** 只用于官方转发的账号：新建、授权、解绑、删除都直接执行。 */
+export function ForwardAccounts() {
   const queryClient = useQueryClient()
-  const status = normalizeGoogleAiPlanStatus(data)
-  const serverCfg = status?.config ?? DEFAULT_GOOGLE_AI_PLAN_CONFIG
-  const initialHeadersJson = formatGoogleAiPlanHeadersJson(
-    serverCfg.custom_headers
-  )
-
-  const [draft, setDraft] = useState<GoogleAiPlanConfigView>(serverCfg)
-  const [headersJson, setHeadersJson] = useState(initialHeadersJson)
-  const [headersError, setHeadersError] = useState<string | null>(null)
-  const [newEnvName, setNewEnvName] = useState('')
-  const [newEnvProxyUrl, setNewEnvProxyUrl] = useState('')
-  const [creatingEnv, setCreatingEnv] = useState(false)
-  const prevServerCfgRef = useRef<GoogleAiPlanConfigView>(serverCfg)
-  const prevHeadersJsonRef = useRef<string>(initialHeadersJson)
-  const headersJsonRef = useRef<string>(initialHeadersJson)
-  const pendingSubmitSnapshotRef = useRef<{
-    draft: GoogleAiPlanConfigView
-    headersJson: string
-  } | null>(null)
+  const { status, notice } = useForwardStatus()
+  const [name, setName] = useState('')
+  const [proxyUrl, setProxyUrl] = useState('')
   const [confirmTarget, setConfirmTarget] = useState<ConfirmTarget | null>(null)
   const [unbindPending, setUnbindPending] = useState(false)
   const [deleteInput, setDeleteInput] = useState('')
   const deleteInputId = useId()
   const deleteInputRef = useRef<HTMLInputElement | null>(null)
+  const refresh = () =>
+    queryClient.invalidateQueries({ queryKey: GOOGLE_AI_PLAN_STATUS_KEY })
 
-  useEffect(() => {
-    const nextStatus = normalizeGoogleAiPlanStatus(data)
-    if (!nextStatus) return
-    const nextCfg = nextStatus.config
-    const nextHeadersJson = formatGoogleAiPlanHeadersJson(
-      nextCfg.custom_headers
-    )
-    const pendingSnapshot = pendingSubmitSnapshotRef.current
-    pendingSubmitSnapshotRef.current = null
-    const prevCfg = pendingSnapshot?.draft ?? prevServerCfgRef.current
-    const prevHeaders =
-      pendingSnapshot?.headersJson ?? prevHeadersJsonRef.current
-
-    setDraft((current) => mergeGoogleAiPlanDraft(current, prevCfg, nextCfg))
-    if (headersJsonRef.current === prevHeaders) {
-      headersJsonRef.current = nextHeadersJson
-      setHeadersJson(nextHeadersJson)
-      setHeadersError(null)
-    }
-    prevServerCfgRef.current = nextCfg
-    prevHeadersJsonRef.current = nextHeadersJson
-  }, [data, dataUpdatedAt])
-
-  const saveMutation = useMutation({
-    mutationFn: async ({
-      payload,
-    }: {
-      payload: Record<string, unknown>
-      snapshot: { draft: GoogleAiPlanConfigView; headersJson: string }
-    }) =>
-      api<{ ok: boolean; config: GoogleAiPlanConfigView }>(
-        '/api/panel/gemini/google-ai-plan/config',
-        {
-          method: 'PUT',
-          body: JSON.stringify(payload),
-        }
-      ),
-    onSuccess: (res, { snapshot }) => {
-      toast.success('Google AI Plan 官方转发配置已保存（Rust 网关实时生效）')
-      if (res?.config) {
-        const mergedCfg = { ...DEFAULT_GOOGLE_AI_PLAN_CONFIG, ...res.config }
-        const mergedHeadersJson = formatGoogleAiPlanHeadersJson(
-          mergedCfg.custom_headers
-        )
-        pendingSubmitSnapshotRef.current = null
-        prevServerCfgRef.current = mergedCfg
-        prevHeadersJsonRef.current = mergedHeadersJson
-        setDraft((current) =>
-          mergeGoogleAiPlanDraft(current, snapshot.draft, mergedCfg)
-        )
-        if (headersJsonRef.current === snapshot.headersJson) {
-          headersJsonRef.current = mergedHeadersJson
-          setHeadersJson(mergedHeadersJson)
-          setHeadersError(null)
-        }
-      } else {
-        pendingSubmitSnapshotRef.current = snapshot
-      }
-      void queryClient.invalidateQueries({
-        queryKey: GOOGLE_AI_PLAN_STATUS_KEY,
-      })
-    },
-    onError: (err) => {
-      toast.error(errorMessage(err, '保存 Google AI Plan 配置失败'))
-    },
-  })
-
-  const handleSave = () => {
-    flushStepperCommits()
-    let parsedHeaders: Record<string, string> = {}
-    try {
-      const trimmed = headersJson.trim()
-      if (trimmed) {
-        const parsed = JSON.parse(trimmed)
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          setHeadersError(
-            'custom_headers 必须是 JSON 对象，例如 {"X-App": "demo"}'
-          )
-          return
-        }
-        parsedHeaders = parsed as Record<string, string>
-      }
-      setHeadersError(null)
-    } catch {
-      setHeadersError('custom_headers 不是合法的 JSON')
-      return
-    }
-
-    const confirmedServerCfg =
-      pendingSubmitSnapshotRef.current?.draft ?? prevServerCfgRef.current
-    saveMutation.mutate({
-      payload: {
-        enabled: draft.enabled,
-        default_transport: draft.default_transport,
-        base_url: draft.base_url.trim(),
-        oauth_client_id: draft.oauth_client_id.trim(),
-        oauth_client_secret: draft.oauth_client_secret.trim(),
-        user_agent: draft.user_agent.trim(),
-        custom_headers: parsedHeaders,
-        system_prompt_mode: draft.system_prompt_mode,
-        system_prompt_text: draft.system_prompt_text,
-        // Unchanged = keep following Gemini 首字节超时 (gemini.pool.first_byte_timeout_ms).
-        ...(Number(draft.header_timeout_ms) !==
-        confirmedServerCfg.header_timeout_ms
-          ? { header_timeout_ms: Number(draft.header_timeout_ms) || 180_000 }
-          : {}),
-        stream_idle_timeout_ms: Number(draft.stream_idle_timeout_ms) || 180_000,
-        oauth_timeout_ms: Number(draft.oauth_timeout_ms) || 600_000,
-      },
-      snapshot: { draft: { ...draft }, headersJson },
-    })
-  }
-
-  const handleCreateStandalone = async () => {
-    setCreatingEnv(true)
-    try {
-      await api('/api/panel/gemini/google-ai-plan/environments', {
+  const create = useMutation({
+    mutationFn: () =>
+      api('/api/panel/gemini/google-ai-plan/environments', {
         method: 'POST',
         body: JSON.stringify({
-          name: newEnvName.trim() || undefined,
-          proxy_url: newEnvProxyUrl.trim() || undefined,
+          name: name.trim() || undefined,
+          proxy_url: proxyUrl.trim() || undefined,
         }),
-      })
-      setNewEnvName('')
-      setNewEnvProxyUrl('')
-      toast.success('已创建独立 Google AI Plan 账号，请点击授权完成登录')
-      void queryClient.invalidateQueries({
-        queryKey: GOOGLE_AI_PLAN_STATUS_KEY,
-      })
-    } catch (err) {
-      toast.error(errorMessage(err, '创建独立账号失败'))
-    } finally {
-      setCreatingEnv(false)
-    }
-  }
-
-  const deleteStandaloneMutation = useMutation({
+      }),
+    onSuccess: async () => {
+      setName('')
+      setProxyUrl('')
+      toast.success('已新建转发账号，点「授权」完成登录')
+      await refresh()
+    },
+    onError: (err) => toast.error(errorMessage(err, '新建转发账号失败')),
+  })
+  const remove = useMutation({
     mutationFn: (id: string) =>
       api(
         `/api/panel/gemini/google-ai-plan/environments/${encodeURIComponent(id)}`,
         { method: 'DELETE' }
       ),
-    onSuccess: (_data, id) => {
-      toast.success(`已删除独立账号 ${id}`)
+    onSuccess: async (_data, id) => {
+      toast.success(`已删除转发账号 ${id}`)
       setConfirmTarget(null)
       setDeleteInput('')
-      void queryClient.invalidateQueries({
-        queryKey: GOOGLE_AI_PLAN_STATUS_KEY,
-      })
+      await refresh()
     },
-    onError: (err) => {
-      toast.error(errorMessage(err, '删除独立账号失败'))
-    },
+    onError: (err) => toast.error(errorMessage(err, '删除转发账号失败')),
   })
 
-  const endpoints = status?.endpoints ?? {
-    base: '/v1/google-ai-plan',
-    anthropic_messages: '/v1/google-ai-plan/v1/messages',
-    openai_chat: '/v1/google-ai-plan/v1/chat/completions',
-    openai_responses: '/v1/google-ai-plan/v1/responses',
-    gemini_v1beta:
-      '/v1/google-ai-plan/v1beta/models/{model}:streamGenerateContent',
-    interactions: '/v1/google-ai-plan/v1beta/interactions:createPerUserQuota',
-    interactions_root: '/v1beta/interactions:createPerUserQuota',
-    models: '/v1/google-ai-plan/v1/models',
-  }
+  if (!status) return notice
 
-  const standaloneEnvs = status?.standalone_environments ?? []
-  const openDeleteDialog = (id: string) => {
-    setConfirmTarget({ kind: 'delete_standalone', id })
-    setDeleteInput('')
-  }
-  const deleteTargetId =
-    confirmTarget?.kind === 'delete_standalone' ? confirmTarget.id : ''
-  const deleteIdMatched =
-    Boolean(deleteTargetId) && deleteInput.trim() === deleteTargetId
-  const deleteConfirm =
+  const deleting =
     confirmTarget?.kind === 'delete_standalone' ? confirmTarget : null
-  const unbindConfirm =
+  const unbinding =
     confirmTarget?.kind === 'unbind_oauth' ? confirmTarget : null
-  const confirmLoading = deleteConfirm
-    ? deleteStandaloneMutation.isPending
-    : unbindConfirm
-      ? unbindPending
-      : false
-  const submitConfirmTarget = () => {
-    if (confirmLoading) return
-    if (deleteConfirm) {
-      if (deleteIdMatched) deleteStandaloneMutation.mutate(deleteConfirm.id)
+  const deleteMatched = deleting !== null && deleteInput.trim() === deleting.id
+  const pending = deleting ? remove.isPending : unbindPending
+  const submit = () => {
+    if (pending) return
+    if (deleting) {
+      if (deleteMatched) remove.mutate(deleting.id)
       return
     }
-    if (!unbindConfirm) return
+    if (!unbinding) return
     setUnbindPending(true)
-    void unbindConfirm.perform().then((ok) => {
+    void unbinding.perform().then((ok) => {
       setUnbindPending(false)
       if (ok) setConfirmTarget(null)
     })
   }
 
   return (
-    <div id='gemini-google-ai-plan'>
-      <PaneSection
-        icon={Link2}
-        title={GOOGLE_AI_PLAN_SECTION_TITLE}
-        desc={GOOGLE_AI_PLAN_SECTION_DESC}
-        aside={
-          <div className='flex items-center gap-1.5'>
-            <Badge variant='secondary'>Rust Native</Badge>
-            <Badge
-              variant={status?.ready_account_count ? 'default' : 'outline'}
-            >
-              就绪账号 {status?.ready_account_count ?? 0}
-            </Badge>
-          </div>
-        }
-      >
-        <div className='space-y-4'>
-          {refreshError ? (
-            <Alert variant='destructive'>
-              <AlertTitle>刷新官方转发链路状态失败</AlertTitle>
-              <AlertDescription className='flex flex-wrap items-center justify-between gap-2'>
-                <span>
-                  {errorMessage(
-                    refreshError,
-                    '当前保留已加载数据与未保存输入，请检查控制面状态后重试'
-                  )}
-                </span>
-                {onRetry ? (
-                  <Button
-                    type='button'
-                    size='sm'
-                    variant='outline'
-                    disabled={isRefreshing}
-                    onClick={onRetry}
-                  >
-                    {isRefreshing ? '重试中…' : '重试'}
-                  </Button>
-                ) : null}
-              </AlertDescription>
-            </Alert>
-          ) : null}
-          {/* Standalone Access Point Endpoints */}
-          <div className='space-y-2 rounded-lg border bg-background/60 p-3'>
-            <div className='flex items-center justify-between gap-2'>
-              <span className='text-xs font-semibold'>
-                独立接入点地址（强制仅走官方 Google AI Plan，不回退 CRAGGemini）
-              </span>
-              <span className='text-[11px] text-muted-foreground'>
-                支持模型：gemini-helium / gemini-4-hydrogen / neon / carbon /
-                gemini-3.5-flash-lite
-              </span>
-            </div>
-            <div className='grid gap-1.5'>
-              <CopyableEndpoint label='独立基址' value={endpoints.base} />
-              <CopyableEndpoint
-                label='pi 原生 Interactions'
-                value={endpoints.interactions}
-              />
-              <CopyableEndpoint
-                label='Anthropic Messages'
-                value={endpoints.anthropic_messages}
-              />
-              <CopyableEndpoint
-                label='OpenAI Chat'
-                value={endpoints.openai_chat}
-              />
-              <CopyableEndpoint
-                label='OpenAI Responses'
-                value={endpoints.openai_responses}
-              />
-              <CopyableEndpoint label='模型列表' value={endpoints.models} />
-            </div>
-          </div>
-
-          {/* Global forwarding toggles & rewrite settings */}
-          <SettingRow
-            label='启用全局官方转发'
-            desc='开启后，链路设为「继承全局」的 Gemini 账号将按下方默认策略路由；独立接入点与单账号显式指定始终可用。'
-          >
-            <Switch
-              aria-label='启用全局官方转发'
-              checked={draft.enabled}
-              onCheckedChange={(checked) =>
-                setDraft((prev) => ({ ...prev, enabled: checked }))
-              }
-            />
-          </SettingRow>
-
-          <SettingRow
-            label='全局默认请求链路'
-            desc='控制「继承全局」账号在普通接入点上的默认路由方式。'
-          >
-            <ChipGroup
-              label='全局默认请求链路'
-              value={draft.default_transport}
-              options={DEFAULT_TRANSPORT_OPTIONS}
-              onChange={(val) =>
-                setDraft((prev) => ({
-                  ...prev,
-                  default_transport: val,
-                }))
-              }
-            />
-          </SettingRow>
-
-          <div className='grid gap-3 md:grid-cols-2'>
-            <div className='space-y-1.5'>
-              <Label htmlFor='gap-base-url' className='text-xs'>
-                Interactions API Base URL
-              </Label>
-              <Input
-                id='gap-base-url'
-                value={draft.base_url}
-                onChange={(e) =>
-                  setDraft((prev) => ({ ...prev, base_url: e.target.value }))
-                }
-                className='h-8 font-mono text-xs'
-              />
-            </div>
-            <div className='space-y-1.5'>
-              <Label htmlFor='gap-user-agent' className='text-xs'>
-                User-Agent（应用身份改写）
-              </Label>
-              <Input
-                id='gap-user-agent'
-                value={draft.user_agent}
-                onChange={(e) =>
-                  setDraft((prev) => ({ ...prev, user_agent: e.target.value }))
-                }
-                placeholder='pi/0.68.0'
-                className='h-8 font-mono text-xs'
-              />
-            </div>
-            <div className='space-y-1.5'>
-              <Label htmlFor='gap-client-id' className='text-xs'>
-                OAuth Client ID（面板配置或由
-                VM2API_GOOGLE_AI_PLAN_OAUTH_CLIENT_ID 注入）
-              </Label>
-              <Input
-                id='gap-client-id'
-                value={draft.oauth_client_id}
-                onChange={(e) =>
-                  setDraft((prev) => ({
-                    ...prev,
-                    oauth_client_id: e.target.value,
-                  }))
-                }
-                placeholder='xxx.apps.googleusercontent.com'
-                className='h-8 font-mono text-xs'
-              />
-            </div>
-            <div className='space-y-1.5'>
-              <Label htmlFor='gap-client-secret' className='text-xs'>
-                OAuth Client Secret（保持 ******** 则保留原密钥，或由
-                VM2API_GOOGLE_AI_PLAN_OAUTH_CLIENT_SECRET 注入）
-              </Label>
-              <Input
-                id='gap-client-secret'
-                type='password'
-                value={draft.oauth_client_secret}
-                onChange={(e) =>
-                  setDraft((prev) => ({
-                    ...prev,
-                    oauth_client_secret: e.target.value,
-                  }))
-                }
-                className='h-8 font-mono text-xs'
-              />
-            </div>
-          </div>
-
-          <div className='space-y-2'>
-            <Label className='text-xs'>System Prompt 改写模式</Label>
-            <ChipGroup
-              label='System Prompt 改写模式'
-              value={draft.system_prompt_mode}
-              options={SYSTEM_PROMPT_MODE_OPTIONS}
-              onChange={(val) =>
-                setDraft((prev) => ({
-                  ...prev,
-                  system_prompt_mode: val,
-                }))
-              }
-            />
-            {draft.system_prompt_mode !== 'passthrough' ? (
-              <Textarea
-                aria-label='System Prompt 改写内容'
-                value={draft.system_prompt_text}
-                onChange={(e) =>
-                  setDraft((prev) => ({
-                    ...prev,
-                    system_prompt_text: e.target.value,
-                  }))
-                }
-                rows={3}
-                placeholder='输入要前置、追加或覆盖的系统提示词内容…'
-                className='font-mono text-xs'
-              />
-            ) : null}
-          </div>
-
-          <div className='space-y-1.5'>
-            <Label htmlFor='gap-custom-headers' className='text-xs'>
-              自定义请求头（JSON 对象，禁止覆盖 Authorization / DPoP / Host）
-            </Label>
-            <Textarea
-              id='gap-custom-headers'
-              aria-invalid={Boolean(headersError)}
-              aria-describedby={
-                headersError ? 'gap-custom-headers-error' : undefined
-              }
-              value={headersJson}
-              onChange={(e) => {
-                headersJsonRef.current = e.target.value
-                setHeadersJson(e.target.value)
-                if (headersError) setHeadersError(null)
-              }}
-              rows={2}
-              className='font-mono text-xs'
-            />
-            {headersError ? (
-              <p
-                id='gap-custom-headers-error'
-                role='alert'
-                className='text-xs text-destructive'
-              >
-                {headersError}
-              </p>
-            ) : null}
-          </div>
-
-          <div className='grid gap-3 md:grid-cols-3'>
-            {GAP_TIMEOUT_FIELDS.map(
-              ([field, inputId, labelText, hint, min, max, fallback]) => (
-                <div key={inputId} className='space-y-1'>
-                  <Label htmlFor={inputId} className='text-xs'>
-                    {labelText}
-                  </Label>
-                  {hint ? (
-                    <p className='text-[11px] text-muted-foreground'>{hint}</p>
-                  ) : null}
-                  <DraftIntInput
-                    id={inputId}
-                    min={min}
-                    max={max}
-                    fallback={fallback}
-                    commitOnType
-                    value={draft[field]}
-                    onCommit={(val) =>
-                      setDraft((prev) => ({ ...prev, [field]: val }))
-                    }
-                    className='h-8 font-mono text-xs'
-                  />
-                </div>
-              )
-            )}
-          </div>
-
-          <div className='flex justify-end'>
-            <Button
-              type='button'
-              size='sm'
-              onClick={handleSave}
-              disabled={saveMutation.isPending}
-            >
-              {saveMutation.isPending ? '保存中…' : '保存官方转发配置'}
-            </Button>
-          </div>
-
-          {/* Standalone Google AI Plan Accounts */}
-          <div className='space-y-3 border-t pt-4'>
-            <div className='space-y-1'>
-              <h4 className='text-sm font-medium'>
-                独立 Google AI Plan 账号（无需启动 CRAGGemini 宿主即可使用）
-              </h4>
-              <p className='text-xs text-muted-foreground'>
-                已有 CRAGGemini
-                账号可在各自「账号详情」页直接绑定并切换链路；也可在此创建独立账号专供官方转发接入点。
-              </p>
-              <p className='rounded-md border bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground'>
-                调度范围提示：独立 Google AI Plan
-                账号目前仅参与内置虚拟池调度，暂不支持加入自建分组池；与{' '}
-                <code className='font-mono'>strict_pool</code> 密钥配合使用{' '}
-                <code className='font-mono'>/v1/google-ai-plan</code>{' '}
-                时，请为目标分组池内的 CRAGGemini 账号绑定 Google AI Plan
-                授权，或将密钥切回{' '}
-                <code className='font-mono'>legacy_scope</code>。
-              </p>
-            </div>
-            <div className='flex flex-wrap gap-2'>
-              <Input
-                aria-label='独立账号名称'
-                value={newEnvName}
-                onChange={(e) => setNewEnvName(e.target.value)}
-                placeholder='账号名称（如 Ultra-01）'
-                className='h-8 min-w-44 flex-1 text-xs'
-              />
-              <Input
-                aria-label='独立账号代理 URL'
-                value={newEnvProxyUrl}
-                onChange={(e) => setNewEnvProxyUrl(e.target.value)}
-                placeholder='可选代理 URL（socks5://user:pass@host:port）'
-                className='h-8 min-w-60 flex-1 font-mono text-xs'
-              />
-              <Button
-                type='button'
-                size='sm'
-                variant='outline'
-                className='h-8'
-                onClick={handleCreateStandalone}
-                disabled={creatingEnv}
-              >
-                <Plus className='mr-1 size-3.5' aria-hidden />
-                新增独立账号
-              </Button>
-            </div>
-            {standaloneEnvs.length > 0 ? (
-              <div className='space-y-2.5'>
-                {standaloneEnvs.map((env) => (
-                  <GoogleAiPlanAccountCard
-                    key={env.id}
-                    envId={env.id}
-                    standalone
-                    title={`${env.name} (${env.id})`}
-                    onDeleteStandalone={openDeleteDialog}
-                    onRequestUnbind={(request) =>
-                      setConfirmTarget({ kind: 'unbind_oauth', ...request })
-                    }
-                  />
-                ))}
-              </div>
-            ) : null}
-          </div>
-        </div>
-      </PaneSection>
+    <div className='space-y-3'>
+      {notice}
+      <p className='set-hint'>
+        {status.ready_account_count} 个可用。这里的账号不能加入分组池。
+      </p>
+      <div className='flex flex-wrap gap-2'>
+        <Input
+          {...NO_AUTOFILL_INPUT_PROPS}
+          aria-label='账号名称'
+          value={name}
+          onChange={(event) => setName(event.target.value)}
+          placeholder='账号名称'
+          className='min-w-40 flex-1'
+        />
+        <Input
+          {...NO_AUTOFILL_INPUT_PROPS}
+          aria-label='代理地址，可不填'
+          value={proxyUrl}
+          onChange={(event) => setProxyUrl(event.target.value)}
+          placeholder='代理地址，可不填'
+          className='min-w-52 flex-1'
+        />
+        <Button
+          type='button'
+          variant='outline'
+          loading={create.isPending}
+          onClick={() => create.mutate()}
+        >
+          <Plus aria-hidden />
+          新建账号
+        </Button>
+      </div>
+      {status.standalone_environments.length ? (
+        status.standalone_environments.map((env) => (
+          <GoogleAiPlanAccountCard
+            key={env.id}
+            envId={env.id}
+            standalone
+            title={env.name === env.id ? env.id : `${env.name}（${env.id}）`}
+            onDeleteStandalone={(id) => {
+              setConfirmTarget({ kind: 'delete_standalone', id })
+              setDeleteInput('')
+            }}
+            onRequestUnbind={(request) =>
+              setConfirmTarget({ kind: 'unbind_oauth', ...request })
+            }
+          />
+        ))
+      ) : (
+        <p className='set-hint'>还没有转发账号。</p>
+      )}
       <ConfirmDialog
         open={confirmTarget !== null}
         onOpenChange={(open) => {
-          if (!open && !confirmLoading) {
+          if (!open && !pending) {
             setConfirmTarget(null)
             setDeleteInput('')
           }
         }}
         title={
-          deleteConfirm
-            ? `删除独立账号 ${deleteConfirm.id}`
-            : unbindConfirm
-              ? unbindConfirmTitle(unbindConfirm.envId)
+          deleting
+            ? `删除转发账号 ${deleting.id}`
+            : unbinding
+              ? unbindConfirmTitle(unbinding.envId)
               : ''
         }
         desc={
-          deleteConfirm
-            ? `永久移除独立账号 ${deleteConfirm.id} 的本地 OAuth 凭证、DPoP 密钥与转发绑定，不可撤销。`
-            : unbindConfirm
-              ? unbindConfirmDesc(unbindConfirm.envId)
+          deleting
+            ? '授权和转发设置会一起删除，不能恢复。'
+            : unbinding
+              ? unbindConfirmDesc(unbinding.envId)
               : ''
         }
-        confirmText={deleteConfirm ? '删除账号' : '确认解绑 OAuth'}
+        confirmText={deleting ? '删除账号' : '解绑授权'}
         cancelBtnText='取消'
         destructive
-        disabled={deleteConfirm ? !deleteIdMatched : false}
-        isLoading={confirmLoading}
-        initialFocusRef={deleteConfirm ? deleteInputRef : undefined}
-        handleConfirm={submitConfirmTarget}
+        disabled={deleting ? !deleteMatched : false}
+        isLoading={pending}
+        initialFocusRef={deleting ? deleteInputRef : undefined}
+        handleConfirm={submit}
       >
-        {deleteConfirm ? (
+        {deleting ? (
           <div className='space-y-1.5'>
-            <Label
-              htmlFor={deleteInputId}
-              className='text-xs text-muted-foreground'
-            >
-              输入独立账号 ID{' '}
-              <code className='font-mono text-foreground'>
-                {deleteConfirm.id}
-              </code>{' '}
-              确认删除
-            </Label>
+            <Label htmlFor={deleteInputId}>输入 {deleting.id} 确认删除</Label>
             <Input
+              {...NO_AUTOFILL_INPUT_PROPS}
               ref={deleteInputRef}
               id={deleteInputId}
-              autoComplete='off'
-              spellCheck={false}
-              placeholder={deleteConfirm.id}
-              aria-label='确认 ID'
+              placeholder={deleting.id}
               value={deleteInput}
-              onChange={(e) => setDeleteInput(e.target.value)}
+              onChange={(event) => setDeleteInput(event.target.value)}
               onKeyDown={(event) => {
-                if (
-                  deleteIdMatched &&
-                  !confirmLoading &&
-                  consumeSubmitEnter(event)
-                ) {
-                  submitConfirmTarget()
-                }
+                if (consumeSubmitEnter(event)) submit()
               }}
             />
           </div>

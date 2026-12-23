@@ -121,6 +121,10 @@
      实心品牌块不随主题翻转，浅 / 深主题同值，只在这里定义一次。 */
   --brand-anthropic: oklch(0.68 0.13 41);
   --brand-anthropic-fg: oklch(0.16 0.03 41);
+  /* 厂牌图形色：只给图标、色条和图形用，不当文字色。 */
+  --vendor-anthropic: #d06c4b;
+  --vendor-openai: #0e9a78;
+  --vendor-google: #3e6fd9;
 
   /* 三级文字：用于「累计消耗」这类字段标签。比 muted-foreground 再退一档，
      但仍是正文尺寸，所以照样守 4.5:1（实测 4.95）。 */
@@ -213,6 +217,10 @@
   --red-3: oklch(0.72 0.18 27);
   --red-4: oklch(0.62 0.21 27);
   --red-5: oklch(0.84 0.15 27);
+
+  --vendor-anthropic: #d97757;
+  --vendor-openai: #1fae8a;
+  --vendor-google: #5b8aee;
 
   --status-ok: var(--ok-3);
   --status-caution: var(--caution-3);

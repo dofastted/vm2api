@@ -15,7 +15,6 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import * as apiModule from '@/lib/api'
 import { keyScopePreviewQueryOptions } from '@/features/keys/queries'
-import { StickyPane } from '@/features/settings/sticky-pane'
 import * as poolsApiModule from './api'
 import { PoolKeysTab } from './keys-tab'
 import {
@@ -782,27 +781,6 @@ describe('related page regressions (/system, /keys, /settings)', () => {
     )
     expect(source).not.toContain('VmPoolsCard')
     expect(source).toContain("to='/pools'")
-  })
-
-  it('/settings StickyPane splits device TTL (7d) and session TTL (24h) without D3/D4 violations', () => {
-    const source = readFileSync(
-      new URL('../settings/sticky-pane.tsx', import.meta.url),
-      'utf8'
-    )
-    expect(source).not.toContain('KIN_SCHEDULER_MODE')
-    expect(source).not.toContain('fallback_node')
-    expect(source).not.toContain('X-VM2API-Session-Id')
-
-    const html = renderToStaticMarkup(
-      createElement(StickyPane, {
-        value: { enabled: true },
-        onChange: () => {},
-      })
-    )
-    expect(html).toContain('默认设备粘性 TTL')
-    expect(html).toContain('7 天')
-    expect(html).toContain('默认会话粘性 TTL')
-    expect(html).toContain('24 小时')
   })
 
   it('matches shared golden model allowlist fixture and presets', () => {

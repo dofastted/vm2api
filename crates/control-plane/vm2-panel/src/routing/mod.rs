@@ -1261,18 +1261,23 @@ impl RoutingRuntime {
     }
 }
 
-/// Resolve effective Gemini scheduling strategy (`gemini.pool.strategy` -> global `pool.strategy` -> `"balanced"`).
+/// Strategy used for Google requests by the gateway scheduler.
 fn effective_gemini_strategy(r: &Value) -> &'static str {
     use vm2_core::routing::normalize::canonical_strategy_token;
     canonical_strategy_token(r.pointer("/vendors/google/scheduler/strategy")).unwrap_or("balanced")
 }
 
-/// Build the `gemini-host` `apply-policy` payload with inherited `pool.strategy` resolved.
+/// The host checks sticky bindings before balancing. Its strategy enum lacks
+/// `cache_first` and would silently retain the previous strategy if sent it.
 fn gemini_policy_with_effective_strategy(r: &Value, preset: &str, agent: &str) -> Value {
     let projected = vendors::project(r, "google");
     let mut m = spread(projected.get("gemini").filter(|v| is_objlike(Some(v))));
     let mut pool = spread(m.get("pool").filter(|v| is_objlike(Some(v))));
-    set(&mut pool, "strategy", s(effective_gemini_strategy(r)));
+    let host_strategy = match effective_gemini_strategy(r) {
+        "cache_first" => "balanced",
+        strategy => strategy,
+    };
+    set(&mut pool, "strategy", s(host_strategy));
     set(&mut m, "pool", Value::Object(pool));
     set(&mut m, "default_system_prompt_mode", s(preset));
     set(&mut m, "default_custom_agent_profile", s(agent));
