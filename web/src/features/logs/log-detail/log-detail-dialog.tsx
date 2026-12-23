@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import * as DialogPrimitive from '@radix-ui/react-dialog'
 import { useQuery } from '@tanstack/react-query'
 import type { UsageLogRow } from '@/types/panel-usage-logs'
@@ -23,6 +23,7 @@ import {
 } from '../log-display'
 import type { DetailTab } from '../virtualized-logs-table'
 import { hasCodexDegradation, type CodexSignalSnapshot } from './codex-signal'
+import { pickConnectedFocusTarget } from './focus-restore'
 import { LogicTraceTab } from './logic-trace-tab'
 import { PerformanceTab } from './performance-tab'
 import { RawDataTab } from './raw-data-tab'
@@ -33,6 +34,10 @@ export type DetailState = {
   tab?: DetailTab
   chainIndex?: number
   scrollToRedirect?: boolean
+  restoreFocusOnClose?: boolean
+  returnFocusEl?: HTMLElement | null
+  secondaryReturnFocusEl?: HTMLElement | null
+  fallbackFocusEl?: HTMLElement | null
 }
 
 const TAB_TRIGGER =
@@ -72,6 +77,39 @@ export function LogDetailDialog({
   onClose: () => void
 }) {
   const [tab, setTab] = useState<DetailTab>('summary')
+  const wasOpenRef = useRef(false)
+  const closeFocusPlanRef = useRef<{
+    restore: boolean
+    returnFocusEl: HTMLElement | null
+    secondaryReturnFocusEl: HTMLElement | null
+    fallbackFocusEl: HTMLElement | null
+  }>({
+    restore: true,
+    returnFocusEl: null,
+    secondaryReturnFocusEl: null,
+    fallbackFocusEl: null,
+  })
+  if (state) {
+    const activeFallback =
+      !wasOpenRef.current &&
+      typeof document !== 'undefined' &&
+      document.activeElement &&
+      typeof (document.activeElement as HTMLElement).focus === 'function'
+        ? (document.activeElement as HTMLElement)
+        : closeFocusPlanRef.current.returnFocusEl
+    closeFocusPlanRef.current = {
+      restore: state.restoreFocusOnClose ?? true,
+      returnFocusEl:
+        state.returnFocusEl !== undefined
+          ? state.returnFocusEl
+          : activeFallback,
+      secondaryReturnFocusEl: state.secondaryReturnFocusEl ?? null,
+      fallbackFocusEl: state.fallbackFocusEl ?? null,
+    }
+    wasOpenRef.current = true
+  } else {
+    wasOpenRef.current = false
+  }
   useEffect(() => {
     if (!state) return
     setTab(state.scrollToRedirect ? 'summary' : (state.tab ?? 'summary'))
@@ -86,7 +124,20 @@ export function LogDetailDialog({
       {/* z-[90]: must sit above the fullscreen log view (z-[70]/z-[80]). */}
       <DialogPortal>
         <DialogOverlay className='z-[90]' />
-        <DialogPrimitive.Content className='fixed top-1/2 left-1/2 z-[90] flex max-h-[92dvh] w-[calc(100vw-1rem)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-lg border bg-background pb-safe shadow-lg duration-200 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-95 data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95 sm:max-h-[90dvh] sm:w-[min(96vw,1100px)]'>
+        <DialogPrimitive.Content
+          onCloseAutoFocus={(event) => {
+            event.preventDefault()
+            const plan = closeFocusPlanRef.current
+            if (!plan.restore) return
+            const target = pickConnectedFocusTarget([
+              plan.returnFocusEl,
+              plan.secondaryReturnFocusEl,
+              plan.fallbackFocusEl,
+            ])
+            target?.focus({ preventScroll: true })
+          }}
+          className='fixed top-1/2 left-1/2 z-[90] flex max-h-[92dvh] w-[calc(100vw-1rem)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-lg border bg-background pb-safe shadow-lg duration-200 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-95 data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95 sm:max-h-[90dvh] sm:w-[min(96vw,1100px)]'
+        >
           <DialogPrimitive.Close className='absolute top-3 right-3 rounded-xs opacity-70 transition-opacity hover:opacity-100 focus:ring-2 focus:ring-ring focus:outline-hidden sm:top-4 sm:right-4 pointer-coarse:after:absolute pointer-coarse:after:-inset-2'>
             <XIcon className='size-4' />
             <span className='sr-only'>关闭</span>
