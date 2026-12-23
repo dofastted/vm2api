@@ -239,7 +239,7 @@ jobs:
           psql "${TEST_PG_URL:?}" -X -c 'SELECT version()'
           # Reuse the workspace feature set, limiting concurrent schema creation and teardown.
           cargo test --workspace --locked --no-fail-fast \
-            --test e2e_gateway_integration --test ws_quota_and_completions -- --test-threads=2
+            --test e2e_gateway_integration --test ws_quota_and_completions --test migration_guard_pg -- --test-threads=2
           psql "$TEST_PG_URL" -X -c "SELECT n_tup_ins AS schemas_created, n_tup_del AS schemas_dropped
             FROM pg_stat_sys_tables WHERE relname = 'pg_namespace'"
 
