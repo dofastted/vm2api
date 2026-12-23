@@ -106,10 +106,9 @@ pub(super) fn resolve_unified_scheduler_identity(
             facts.client_origin.is_verified_official_cc(),
         )
     {
-        // Non-stable sources get a fresh UUID and no legacy pin below. Preserve
-        // the caller's audit ID, but never attach the fork to the parent's seat.
+        // A fresh ephemeral ID keeps the label out of the parent's FIFO and
+        // off its seat. Keep the verified parent ID to follow its account.
         resolved.session_id_source = Some(CompactString::const_new("summary_fork"));
-        resolved.parent_session_id = None;
     }
     let has_auxiliary_class_header = facts.client_origin.is_verified_official_cc()
         && ctx

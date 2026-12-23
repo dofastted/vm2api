@@ -639,10 +639,14 @@ async fn ephemeral_probe_bypasses_session_gate() {
     let engine = build_two_node_engine();
     let sid = "550e8400-e29b-41d4-a716-446655440033";
 
-    let r1 = engine
-        .acquire(make_req("req_r1", "pool_1", ModelFamily::Claude, sid))
-        .await
-        .unwrap();
+    // Pin only the main turn to vm2. Both nodes are eligible for the label.
+    let mut main = make_req("req_r1", "pool_1", ModelFamily::Claude, sid);
+    main.exclude_nodes.push("claude_vm:vm1".into());
+    let r1 = engine.acquire(main).await.unwrap();
+    assert_eq!(r1.selected_node.node_key, "claude_vm:vm2");
+    engine.commit(CommitRequest {
+        lease_id: r1.lease_id.clone(),
+    });
 
     let mut probe_req = make_req("req_probe", "pool_1", ModelFamily::Claude, sid);
     probe_req.is_ephemeral_probe = true;
@@ -672,6 +676,23 @@ async fn ephemeral_probe_bypasses_session_gate() {
         exit_id: None,
         ..Default::default()
     });
+
+    let mut label = make_req("req_label", "pool_1", ModelFamily::Claude, "fork-id");
+    label.session_id_source = Some("summary_fork".into());
+    label.parent_session_id = Some(sid.into());
+    label.is_ephemeral_probe = true;
+    label.skip_session_gate = true;
+    let fork = engine.acquire(label).await.unwrap();
+    assert_eq!(fork.selected_node.node_key, r1.selected_node.node_key);
+    assert_eq!(
+        fork.explain.affinity.why,
+        Some(AffinityWhy::EphemeralFollowSession)
+    );
+    assert_eq!(fork.session_gate_wait_ms, 0);
+    assert_eq!(engine.node_active_sessions("claude_vm:vm2"), 1);
+    assert_eq!(engine.node_active_sessions("claude_vm:vm1"), 0);
+    release_ok_lease(&engine, fork.lease_id);
+
     engine.release(ReleaseRequest {
         lease_id: r1.lease_id,
         outcome: ReleaseOutcome::Ok,

@@ -115,19 +115,20 @@ Bad (branch name): "Analyzed adam/background-summary branch diff""#;
     ]);
     // With client restrictions off the legacy verifier can miss a beta-less
     // label. Use the parsed origin as-is, without injecting an admission tier.
+    let unverified = resolve(&label, false, "agent1", false);
     assert_eq!(
-        resolve(&label, false, "agent1", false)
-            .session_id_source
-            .as_deref(),
+        unverified.session_id_source.as_deref(),
         Some("summary_fork")
     );
+    assert!(unverified.parent_session_id.is_none());
     for body in [&label, &transcript, &reminder, &tool_history] {
         let fork = resolve(body, true, "agent1", false);
         assert_eq!(fork.session_id_source.as_deref(), Some("summary_fork"));
         assert!(
             fork.is_ephemeral_probe && fork.is_auxiliary_or_side_call && !fork.has_stable_session
         );
-        assert!(fork.parent_session_id.is_none() && fork.legacy_session_id.is_none());
+        assert_eq!(fork.parent_session_id.as_deref(), Some(SID));
+        assert!(fork.legacy_session_id.is_none());
         assert_eq!(fork.audit_session_id.as_deref(), Some(SID));
         assert_ne!(
             fork.effective_pre_session_id,
