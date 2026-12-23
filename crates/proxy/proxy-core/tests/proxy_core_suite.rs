@@ -7,11 +7,11 @@ use proxy_core::dns::{
 };
 use proxy_core::socket_opts::validate_original_dst;
 use proxy_core::{
-    BufferPool, Clock, Config, DnsCache, DomainTable, EngineOptions, ExitFsm, ExitHealthState,
-    FailureKind, FleetCircuitBreaker, FsmConfig, MAX_CONNECT_HEAD_BYTES, ManualClock,
-    OAUTH_BLOCK_BANNER, ProbeConfig, ProbeRequest, ProxyDialer, ProxyEngine, ProxyError, Route,
-    RouteDeltaRequest, RouteRemoveSelector, forward_tcp_direct, load_snapshot, run_probe_pass,
-    start_data_plane,
+    AdmissionPermit, BufferPool, Clock, Config, DnsCache, DomainTable, EngineOptions, ExitFsm,
+    ExitHealthState, FailureKind, FleetCircuitBreaker, FsmConfig, MAX_CONNECT_HEAD_BYTES,
+    ManualClock, OAUTH_BLOCK_BANNER, ProbeConfig, ProbeEligibility, ProbeRequest, ProxyDialer,
+    ProxyEngine, ProxyError, Route, RouteDeltaRequest, RouteRemoveSelector, forward_tcp_direct,
+    load_snapshot, run_probe_pass, start_data_plane,
 };
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -1599,6 +1599,8 @@ fn fsm_six_states_boot_grace_and_manually_disabled_never_resurrects() {
         quarantine_threshold: 4,
         cooldown_base_ms: 10_000,
         cooldown_max_ms: 60_000,
+        // Sticky quarantine for this walk-through; the timed recheck has its own test below.
+        quarantine_recheck_ms: 0,
         fleet_window_ms: 60_000,
         fleet_threshold_pct: 25,
         fleet_min_active: 4,
@@ -1687,6 +1689,121 @@ fn fsm_six_states_boot_grace_and_manually_disabled_never_resurrects() {
     ftls.record_success(7_000, false);
     ftls.set_policy_blocked(true);
     assert_eq!(ftls.check_admissible(8_000), Err("policy_blocked"));
+}
+
+#[test]
+fn fsm_network_quarantine_gets_timed_half_open_trial_auth_and_tls_stay_sticky() {
+    let cfg = FsmConfig {
+        boot_grace_ms: 0,
+        cooldown_threshold: 1,
+        quarantine_threshold: 2,
+        quarantine_recheck_ms: 60_000,
+        ..Default::default()
+    };
+    // Upstream outage: the exit trips into QUARANTINED.
+    let fsm = ExitFsm::new(0, cfg.clone(), false, false);
+    fsm.record_failure(1_000, FailureKind::Transport, "conn refused", false);
+    fsm.record_failure(2_000, FailureKind::Transport, "conn refused", false);
+    assert_eq!(
+        fsm.snapshot().health,
+        ExitHealthState::Quarantined {
+            reason: FailureKind::Transport
+        }
+    );
+
+    // Before the wait: traffic and the active prober are both turned away.
+    assert_eq!(fsm.check_admissible(61_999), Err("quarantined"));
+    assert_eq!(
+        fsm.try_claim_active_probe(61_999, 0),
+        ProbeEligibility::Skip("quarantined")
+    );
+
+    // After the wait: exactly one trial goes through as HALF_OPEN.
+    assert_eq!(
+        fsm.check_admissible(62_000),
+        Ok(AdmissionPermit {
+            acquired_half_open: true
+        })
+    );
+    assert_eq!(fsm.snapshot().health, ExitHealthState::HalfOpen);
+    assert_eq!(fsm.check_admissible(62_001), Err("half_open_busy"));
+
+    // Upstream still down: the trial fails, the exit is quarantined again and the wait restarts.
+    fsm.record_failure(62_500, FailureKind::Timeout, "still down", false);
+    assert_eq!(
+        fsm.snapshot().health,
+        ExitHealthState::Quarantined {
+            reason: FailureKind::Timeout
+        }
+    );
+    assert_eq!(fsm.check_admissible(122_499), Err("quarantined"));
+
+    // Upstream back: the next trial (here the active prober) passes and the exit is HEALTHY.
+    assert_eq!(
+        fsm.try_claim_active_probe(122_500, 0),
+        ProbeEligibility::Proceed {
+            acquired_half_open: true
+        }
+    );
+    fsm.record_success(123_000, false);
+    assert_eq!(fsm.snapshot().health, ExitHealthState::Healthy);
+    assert_eq!(fsm.snapshot().consecutive_failures, 0);
+    assert_eq!(
+        fsm.check_admissible(123_001),
+        Ok(AdmissionPermit {
+            acquired_half_open: false
+        })
+    );
+
+    // 407 and TLS-verify (suspected MITM) quarantines still need an operator.
+    for kind in [FailureKind::AuthFailed, FailureKind::TlsVerifyFailed] {
+        let f = ExitFsm::new(0, cfg.clone(), false, false);
+        f.record_failure(1_000, kind, "operator needed", false);
+        assert_eq!(f.check_admissible(10_000_000), Err("quarantined"));
+        assert_eq!(
+            f.try_claim_active_probe(10_000_000, 0),
+            ProbeEligibility::Skip("quarantined")
+        );
+    }
+
+    // quarantine_recheck_ms = 0 keeps the old sticky behaviour.
+    let sticky = ExitFsm::new(
+        0,
+        FsmConfig {
+            quarantine_recheck_ms: 0,
+            ..cfg
+        },
+        false,
+        false,
+    );
+    sticky.record_failure(1_000, FailureKind::Transport, "conn refused", false);
+    sticky.record_failure(2_000, FailureKind::Transport, "conn refused", false);
+    assert_eq!(sticky.check_admissible(10_000_000), Err("quarantined"));
+}
+
+#[test]
+fn late_network_failure_cannot_make_auth_or_tls_quarantine_retryable() {
+    let cfg = FsmConfig {
+        quarantine_threshold: 2,
+        ..Default::default()
+    };
+    for reason in [FailureKind::AuthFailed, FailureKind::TlsVerifyFailed] {
+        let fsm = ExitFsm::new(0, cfg.clone(), false, false);
+        // Both requests passed admission before the first one quarantined the exit.
+        fsm.check_admissible(1).unwrap();
+        fsm.check_admissible(2).unwrap();
+        fsm.record_failure(3, reason, "operator needed", false);
+        fsm.record_failure(4, FailureKind::Transport, "late dial error", false);
+        assert_eq!(fsm.check_admissible(600_000), Err("quarantined"));
+        assert_eq!(
+            fsm.snapshot().health,
+            ExitHealthState::Quarantined { reason }
+        );
+        assert_eq!(
+            fsm.try_claim_active_probe(600_000, 0),
+            ProbeEligibility::Skip("quarantined")
+        );
+    }
 }
 
 #[test]
@@ -1873,6 +1990,84 @@ async fn passive_first_and_tls_tiered_prober_respects_manually_disabled() {
             .health,
         ExitHealthState::ManuallyDisabled
     );
+}
+
+#[tokio::test]
+async fn quarantined_exit_resolves_dns_again_after_upstream_recovers_without_probes() {
+    // Production shape: no control port, active probing off. The exit's upstream went down
+    // long enough to quarantine it and is now back. Before the timed trial existed, every DNS
+    // query and connection kept failing with `exit_unavailable … quarantined` until restart.
+    let dns_hits = Arc::new(AtomicUsize::new(0));
+    let dns_srv = spawn_mock_dns_tcp(
+        Ipv4Addr::new(198, 51, 100, 45),
+        120,
+        Duration::ZERO,
+        Arc::clone(&dns_hits),
+    )
+    .await;
+    let socks = spawn_mock_socks5(None, Arc::new(AtomicUsize::new(0)), None, None).await;
+    let clock = Arc::new(ManualClock::new(100_000));
+    let engine = ProxyEngine::with_options(
+        Config {
+            listen_tcp: "127.0.0.1:0".to_owned(),
+            proxy_url: format!("socks5h://{socks}"),
+            dns_upstream: dns_srv.to_string(),
+            allow_loopback_targets: true,
+            fsm: FsmConfig {
+                boot_grace_ms: 0,
+                quarantine_threshold: 2,
+                quarantine_recheck_ms: 60_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        EngineOptions {
+            clock: Arc::clone(&clock) as Arc<dyn proxy_core::Clock>,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let exit = engine.snapshot().exits.values().next().unwrap().clone();
+    engine.record_exit_failure(&exit, FailureKind::Transport, "upstream down");
+    engine.record_exit_failure(&exit, FailureKind::Transport, "upstream down");
+    assert!(matches!(
+        exit.fsm.snapshot().health,
+        ExitHealthState::Quarantined { .. }
+    ));
+
+    let q = build_dns_query(
+        0x4242,
+        &[("platform.claude.com.", DNS_TYPE_A)],
+        false,
+        false,
+    );
+    match engine.resolve_dns(&q, None).await {
+        Err(ProxyError::ExitUnavailable { reason, .. }) => assert_eq!(reason, "quarantined"),
+        other => panic!("expected quarantined refusal, got {other:?}"),
+    }
+    assert_eq!(dns_hits.load(Ordering::Relaxed), 0);
+
+    clock.advance(Duration::from_secs(61));
+    let reply = engine
+        .resolve_dns(&q, None)
+        .await
+        .expect("trial query after quarantine_recheck_ms must go through");
+    let parsed = parse_dns_message(&reply).unwrap();
+    assert_eq!(parsed.header.id, 0x4242);
+    assert_eq!(parsed.answers.len(), 1);
+    assert_eq!(dns_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(exit.fsm.snapshot().health, ExitHealthState::Healthy);
+
+    // EDNS padding bypasses the cache and cold-miss singleflight path.
+    engine.record_exit_failure(&exit, FailureKind::Transport, "upstream down");
+    engine.record_exit_failure(&exit, FailureKind::Transport, "upstream down");
+    clock.advance(Duration::from_secs(61));
+    let mut padded = build_dns_query(0x4243, &[("example.com.", DNS_TYPE_A)], false, true);
+    padded.truncate(padded.len() - 2); // Replace empty OPT RDLENGTH.
+    padded.extend_from_slice(&[0, 5, 0, 12, 0, 1, 0]); // One byte of padding (option 12).
+    engine.resolve_dns(&padded, None).await.unwrap();
+    assert_eq!(dns_hits.load(Ordering::Relaxed), 2);
+    assert_eq!(exit.fsm.snapshot().health, ExitHealthState::Healthy);
 }
 
 // ---------- 7. Atomic 0600 snapshot recovery + offline_renew_only ----------
