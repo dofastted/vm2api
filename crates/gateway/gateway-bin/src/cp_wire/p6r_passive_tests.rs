@@ -383,7 +383,7 @@ fn engine_with_node_clock_and_quota(
                 provider: scheduler_proto::Provider::Anthropic,
                 protocol: None,
                 owner_id: None,
-                plan_tier: None,
+                plan_tier: Some(CompactString::const_new("max")),
                 weight_tier_mode: scheduler_proto::WeightTierMode::Manual,
                 weight_tier: 8,
                 auto_weight_tier: None,
