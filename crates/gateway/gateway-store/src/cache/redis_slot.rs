@@ -139,6 +139,7 @@ pub(super) struct RedisSlot {
     misses: AtomicU64,
     errors: AtomicU64,
     circuit_trips: AtomicU64,
+    recoveries: AtomicU64,
 }
 
 impl RedisSlot {
@@ -158,6 +159,7 @@ impl RedisSlot {
             misses: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             circuit_trips: AtomicU64::new(0),
+            recoveries: AtomicU64::new(0),
         }
     }
 
@@ -188,6 +190,11 @@ impl RedisSlot {
     pub(super) fn remaining_cooldown(&self) -> Option<Duration> {
         let cb = self.circuit.lock();
         cb.remaining_cooldown(Instant::now())
+    }
+
+    /// Cooldown expiry only permits a probe. A retained manager can still be offline.
+    pub(super) fn recovery_pending(&self) -> bool {
+        self.circuit.lock().had_disconnect
     }
 
     pub(super) fn connection(&self) -> Option<ConnectionManager> {
@@ -232,7 +239,8 @@ impl RedisSlot {
     pub(super) fn metrics_json(&self) -> serde_json::Value {
         let configured = self.is_configured();
         let circuit_open = self.is_circuit_open();
-        let connected = !circuit_open && self.is_raw_connected();
+        let recovery_pending = self.recovery_pending();
+        let connected = !circuit_open && !recovery_pending && self.is_raw_connected();
         let hits = self.hit_count();
         let misses = self.miss_count();
         let total = hits + misses;
@@ -246,6 +254,8 @@ impl RedisSlot {
             "connected": connected,
             "circuit_open": circuit_open,
             "circuit_trips": self.circuit_trip_count(),
+            "recoveries": self.recoveries.load(Ordering::Relaxed),
+            "recovery_pending": recovery_pending,
             "hits": hits,
             "misses": misses,
             "hit_rate": hit_rate,
@@ -254,14 +264,16 @@ impl RedisSlot {
     }
 
     pub(super) fn record_success(&self) -> bool {
-        let recovered = {
-            let mut cb = self.circuit.lock();
-            if cb.consecutive_failures == 0 && cb.open_until.is_none() && !cb.had_disconnect {
-                return false;
-            }
-            cb.record_success()
-        };
+        let mut cb = self.circuit.lock();
+        if cb.consecutive_failures == 0 && cb.open_until.is_none() && !cb.had_disconnect {
+            return false;
+        }
+        let recovered = cb.record_success();
+        // Publish the fast path under the same lock so a later trip cannot be lost.
         self.circuit_open_flag.store(false, Ordering::Release);
+        if recovered {
+            self.recoveries.fetch_add(1, Ordering::Relaxed);
+        }
         recovered
     }
 
@@ -269,11 +281,14 @@ impl RedisSlot {
         self.errors.fetch_add(1, Ordering::Relaxed);
         let tripped = {
             let mut cb = self.circuit.lock();
-            cb.record_failure(Instant::now())
+            let cooldown = cb.record_failure(Instant::now());
+            if cooldown.is_some() {
+                self.circuit_trips.fetch_add(1, Ordering::Relaxed);
+                self.circuit_open_flag.store(true, Ordering::Release);
+            }
+            cooldown
         };
         if let Some(cooldown) = tripped {
-            self.circuit_trips.fetch_add(1, Ordering::Relaxed);
-            self.circuit_open_flag.store(true, Ordering::Release);
             tracing::warn!(
                 redis_role = self.label,
                 cooldown_ms = cooldown.as_millis() as u64,
@@ -310,12 +325,7 @@ impl RedisSlot {
         match mgr_res {
             Ok(Ok(mgr)) => {
                 *self.conn.write() = Some(mgr);
-                let recovered = {
-                    let mut cb = self.circuit.lock();
-                    cb.record_success()
-                };
-                self.circuit_open_flag.store(false, Ordering::Release);
-                Ok(recovered)
+                Ok(self.record_success())
             }
             Ok(Err(e)) => {
                 {
@@ -339,4 +349,19 @@ impl RedisSlot {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn p1_cooldown_expiry_requires_confirmation_before_recovery() {
+    let slot = RedisSlot::new("cache", None, 1, &[10]);
+    slot.record_error();
+    slot.circuit.lock().open_until = Some(Instant::now());
+    assert!(!slot.is_circuit_open());
+    assert!(slot.recovery_pending());
+    assert_eq!(slot.metrics_json()["recoveries"], 0);
+    assert!(slot.record_success());
+    assert!(!slot.recovery_pending());
+    assert!(!slot.record_success());
+    assert_eq!(slot.metrics_json()["recoveries"], 1);
 }

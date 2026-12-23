@@ -387,7 +387,7 @@ impl ProbeLoop {
 
     /// `this.save()`.
     async fn save(&self) {
-        let ctl = self.svc.ctl.lock().await;
+        let ctl = self.svc.write_pool().await;
         if let Err(e) = self
             .svc
             .persistence

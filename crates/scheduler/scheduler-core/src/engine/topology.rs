@@ -688,7 +688,7 @@ impl SchedulerEngine {
     // Serialize topology writers through seat reconciliation.
     fn publish_and_reconcile(
         &self,
-        indexed: IndexedSnapshot,
+        mut indexed: IndexedSnapshot,
         bindings: &[StickyBindingDto],
         record_watermark: bool,
         now: u64,
@@ -727,6 +727,7 @@ impl SchedulerEngine {
                     .bind_codex_grant(grant);
             }
         }
+        indexed.inherit_node_generations(&self.config.load());
         let previous = self.config.swap(Arc::new(indexed));
         self.reconcile_session_seats(&previous, bindings, record_watermark, now)
     }

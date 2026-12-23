@@ -1145,7 +1145,7 @@ async fn wrap_cold_slot_rejected_fable_7d_oi_without_reset_recovers_after_retry_
                 provider: Provider::Anthropic,
                 protocol: None,
                 owner_id: None,
-                plan_tier: None,
+                plan_tier: Some(CompactString::const_new("max")),
                 weight_tier_mode: WeightTierMode::Manual,
                 weight_tier: 1,
                 auto_weight_tier: None,

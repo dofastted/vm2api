@@ -2697,7 +2697,7 @@ pub fn enrich_vm_with(
                 or_null(&[q.get("fable_credits_required")])
             },
         )
-        .set("fable_requires_max", slot_denies_fable_for_plan(&v, acc, routing))
+        .set("fable_requires_max", !is_codex && slot_denies_fable_for_plan(&v, acc, routing))
         .set("availability", availability.clone())
         .set("cred_status", cred_status_from_availability(&availability))
         .set("cooldown_until", if restriction_live { num(number(Some(&restriction_until))) } else { Value::Null })

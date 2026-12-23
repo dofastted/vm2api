@@ -187,6 +187,20 @@ impl KeyInflight for NoKeyInflight {
 impl PanelData {
     pub fn new(store: vm2_store::Store, slots: std::sync::Arc<dyn SlotDirectory>) -> Self {
         let clock_store = store.clone();
+        let key_list_cache = std::sync::Arc::new(crate::swr::PanelCache::new(std::sync::Arc::new(
+            move || clock_store.now_ms(),
+        )));
+        // A write on a peer bypasses this process's HTTP mutation middleware.
+        let weak = std::sync::Arc::downgrade(&key_list_cache);
+        store.cache().register_listener(move |prefixes, _| {
+            if prefixes
+                .iter()
+                .any(|p| matches!(p.as_str(), "dash:" | "dash:panel:"))
+                && let Some(cache) = weak.upgrade()
+            {
+                cache.invalidate_namespace("panel");
+            }
+        });
         Self {
             store,
             slots,
@@ -194,9 +208,7 @@ impl PanelData {
             default_key_concurrency: 20.0,
             live_default_key_concurrency: None,
             key_snapshot: None,
-            key_list_cache: std::sync::Arc::new(crate::swr::PanelCache::new(std::sync::Arc::new(
-                move || clock_store.now_ms(),
-            ))),
+            key_list_cache,
             facts: std::sync::Arc::new(NoOnboardingFacts),
             key_inflight: std::sync::Arc::new(NoKeyInflight),
         }

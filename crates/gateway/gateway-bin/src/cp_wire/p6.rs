@@ -446,7 +446,7 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
         match proxy_id.map(str::trim).filter(|s| !s.is_empty()) {
             Some(pid) => {
                 let (bound_id, bound_row, pool_config) = {
-                    let mut ctl = self.proxies.ctl.lock().await;
+                    let mut ctl = self.proxies.write_pool().await;
                     let out = ctl
                         .explicit_bind(pid, vm_id, "slot_patch")
                         .map_err(|e| e.to_string())?;
@@ -595,7 +595,7 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
             }
             None => {
                 let (to_stop, pool_config) = {
-                    let mut ctl = self.proxies.ctl.lock().await;
+                    let mut ctl = self.proxies.write_pool().await;
                     let pool_proxy_ids: Vec<String> = ctl
                         .pool
                         .rows()
