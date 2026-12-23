@@ -230,15 +230,22 @@ impl RoutingRuntime {
         let loaded = snapshot.as_ref().and_then(|s| s.raw.get("vendors"));
         let mut applied = loaded.is_some() && data["gemini_sync"]["ok"] != false;
         if let Some(snapshot) = snapshot.as_ref() {
-            // The scheduler may lag the file watcher. A PUT also checks the exact
-            // serialized draft in case the watcher could not load the new file.
+            // A failed file read leaves both runtime versions unchanged. Compare
+            // the persisted source too. GET's panel document contains boot-only
+            // defaults, so it cannot be compared directly to the raw snapshot.
             if let Some(version) = self.hooks.routing_version() {
                 applied &= snapshot.version == version;
             }
-            if wait {
-                applied &= vm2_core::routing::serialize_routing(&snapshot.raw)
-                    == vm2_core::routing::serialize_routing(doc);
-            }
+            applied &= if wait {
+                vm2_core::routing::serialize_routing(&snapshot.raw)
+                    == vm2_core::routing::serialize_routing(doc)
+            } else {
+                tokio::fs::read(&self.path)
+                    .await
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                    .is_some_and(|saved| saved == snapshot.raw)
+            };
             let mut probes = config::normalize_health_probe(snapshot.raw.get("health_probe"));
             if let Some(map) = probes.as_object_mut() {
                 map.retain(|k, _| vendors::NAMES.contains(&k.as_str()));

@@ -297,6 +297,7 @@ async fn quota_only_save_waiting_for_scheduler_is_not_applied() {
         .unwrap();
     assert_eq!(rt.current()["quota"]["exhaustion_guard"], true);
     assert_eq!(pending["applied"], false);
+    assert_eq!(rt.view().await["data"]["applied"], false);
     assert_eq!(pending["quota"]["exhaustion_guard"], false);
     std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
 }
