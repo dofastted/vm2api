@@ -1567,8 +1567,33 @@ async fn agent_session_billing_ctx_passes_extra_fields_and_writes_none_when_unpr
         .record_outcome(200, Some(&usage_unpriced), None, None, None, None)
         .await;
 
+    let mut capped = ctx_unpriced;
+    capped.api_key.quota_requests = 1;
+    capped.stream = true;
+    let before = auth.deltas.lock().unwrap().len();
+    capped
+        .record_outcome(502, None, None, Some("agent_stream_incomplete"), None, None)
+        .await;
+    assert_eq!(auth.deltas.lock().unwrap().len(), before);
+    capped
+        .record_outcome(
+            200,
+            Some(&AgentSessionTerminalUsage::default()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+    {
+        let deltas = auth.deltas.lock().unwrap();
+        assert_eq!(deltas.len(), before + 1);
+        assert_eq!(deltas.last().unwrap().requests, 1);
+    }
     let rows = sink.rows.lock().unwrap();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[2].status, Some(502));
+    assert_eq!(rows[3].status, Some(200));
 
     let r0 = &rows[0];
     assert_eq!(r0.cache_creation_1h_tokens, 1_000_000);

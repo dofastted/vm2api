@@ -257,6 +257,8 @@ struct IngressStart(std::time::Instant, tokio::time::Instant);
 struct CredentialTiming {
     checked_us: u64,
     lookup_us: u64,
+    presented: usize,
+    lookups: usize,
 }
 
 async fn handle_gateway_request(

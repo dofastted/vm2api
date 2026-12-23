@@ -716,6 +716,7 @@ pub(super) async fn commit_billing_ops_pg(
     // usage counters and money. A replay after release cannot debit the key.
     let mut reserved_ops = Vec::new();
     let mut reserved_keys = Vec::new();
+    let mut payloads = Vec::new();
     for (op, delta) in &deduped {
         if op.starts_with("req:") {
             if delta.requests != 1 || delta.quota_requests_used != 1 {
@@ -723,7 +724,38 @@ pub(super) async fn commit_billing_ops_pg(
             }
             reserved_ops.push(op.clone());
             reserved_keys.push(delta.key_id.clone());
+            payloads.push(
+                serde_json::to_string(delta)
+                    .map_err(|e| StoreError::Database(format!("encode terminal billing: {e}")))?,
+            );
         }
+    }
+    if !reserved_ops.is_empty() {
+        // Commit evidence separately: a failed accounting transaction must not
+        // erase its own replay source. Concurrent replays cannot replace it.
+        let journal = client
+            .transaction()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        journal
+            .batch_execute("SET LOCAL synchronous_commit=on; SET LOCAL statement_timeout='3s'")
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        journal
+            .execute(
+                "UPDATE request_quota_holds h SET terminal_delta=o.payload,
+                    recover_after=clock_timestamp()+interval '5 seconds'
+             FROM unnest($1::text[],$2::text[],$3::text[]) AS o(op_id,key_id,payload)
+             WHERE h.op_id=o.op_id AND h.api_key_id=o.key_id AND h.prepare_until IS NULL
+               AND h.terminal_delta IS NULL",
+                &[&reserved_ops, &reserved_keys, &payloads],
+            )
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        journal
+            .commit()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
     }
     let mut transaction = if strong_commit || !reserved_ops.is_empty() {
         let tx = client
@@ -744,15 +776,31 @@ pub(super) async fn commit_billing_ops_pg(
             .query(
                 "DELETE FROM request_quota_holds h
                  USING unnest($1::text[], $2::text[]) AS o(op_id,key_id)
-                 WHERE h.op_id=o.op_id AND h.api_key_id=o.key_id RETURNING h.op_id",
+                 WHERE h.op_id=o.op_id AND h.api_key_id=o.key_id AND h.terminal_delta IS NOT NULL
+                   AND EXISTS (SELECT 1 FROM api_keys k WHERE k.id=h.api_key_id AND k.deleted_at IS NULL)
+                 RETURNING h.op_id,h.terminal_delta",
                 &[&reserved_ops, &reserved_keys],
             )
             .await
             .map_err(|e| StoreError::Database(e.to_string()))?
-            .into_iter()
-            .map(|row| row.get::<_, String>(0))
-            .collect::<std::collections::HashSet<_>>();
-        deduped.retain(|op, _| !op.starts_with("req:") || consumed.contains(op));
+            .into_iter();
+        let mut accepted = std::collections::HashSet::new();
+        for row in consumed {
+            let op: String = row.get(0);
+            let durable: AccumulatedBillingDelta = serde_json::from_str(row.get(1))
+                .map_err(|_| StoreError::Database("invalid terminal billing journal".into()))?;
+            if durable.requests != 1
+                || durable.quota_requests_used != 1
+                || durable.key_id != deduped[&op].key_id
+            {
+                return Err(StoreError::Database(
+                    "terminal billing identity mismatch".into(),
+                ));
+            }
+            accepted.insert(op.clone());
+            deduped.insert(op, durable);
+        }
+        deduped.retain(|op, _| !op.starts_with("req:") || accepted.contains(op));
     }
 
     let n = deduped.len();

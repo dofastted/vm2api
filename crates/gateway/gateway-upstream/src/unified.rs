@@ -747,15 +747,17 @@ impl FailoverRunner {
         };
         // Reserve once per logical request, outside scheduler attempts and
         // transport retries. The stream task owns the last clone after handoff.
-        if ctx.api_key.effective_quota_requests() > 0
-            && ctx.api_key.key_mode == gateway_store::KeyMode::Standard
-            && !gateway_store::is_synthetic_auth_key_id(&ctx.api_key.id)
-        {
+        if scheduler_request_id != ctx.request_id {
+            tracing::debug!(target:"gateway_dispatch::identity",
+                request_id = %ctx.request_id, scheduler_id = %scheduler_request_id);
+        }
+        if self.auth_store().requires_request_reservation(&ctx.api_key) {
             let reservation = tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
-                self.auth_store().reserve_after_admission(
+                self.auth_store().reserve_for_dispatch(
                     &ctx.api_key.id,
                     &ctx.request_id,
+                    &scheduler_request_id,
                     quota_hint_clear,
                 ),
             )
@@ -778,7 +780,7 @@ impl FailoverRunner {
                             "Request quota temporarily unavailable",
                         )
                     };
-                    return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                    let rendered = write_error_as(
                         inbound_proto,
                         &CanonicalStreamError {
                             code: CompactString::const_new(code),
@@ -787,7 +789,24 @@ impl FailoverRunner {
                             retryable: !exhausted,
                             is_context_length_exceeded: false,
                         },
-                    )));
+                    );
+                    self.record_inbound_gate_log(
+                        &ctx,
+                        &facts,
+                        log_cfg,
+                        effective_device_id.as_deref(),
+                        started_at,
+                        inbound_body_json,
+                        &rendered,
+                        UsageLogRow {
+                            final_state: Some("blocked".to_owned()),
+                            error_code: Some(code.to_owned()),
+                            error_message: Some(message.to_owned()),
+                            attempt_count: Some(0),
+                            ..Default::default()
+                        },
+                    );
+                    return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                 }
             }
         }
@@ -1951,6 +1970,7 @@ impl FailoverRunner {
                 // Step 4: Strongly-typed PlatformBuilder::fill & Upstream Dispatch.
                 // Handoff is an attempt, before HTTP serialization, I/O and upstream headers.
                 tracing::debug!(target: "gateway_dispatch::handoff", request_id = %ctx.request_id,
+                    ingress_us = ingress_started_at.map(|start| start.elapsed().as_micros() as u64),
                     node = %node.node_key, lease = %acquired.lease_id);
                 let dispatched = match tokio::time::timeout_at(
                     tokio::time::Instant::from_std(deadline),
@@ -4824,8 +4844,8 @@ impl FailoverRunner {
                         let price_catalog = Arc::clone(self.price_catalog());
                         let observability = self.observability().cloned();
                         let log_engine = Arc::clone(self.engine());
-                        let ctx_clone = ctx.clone();
-                        let inbound_clone = Arc::clone(&parsed_inbound);
+                        let ctx_clone = ctx.committed_stream_context();
+                        let inbound_json = parsed_inbound.raw_json_arc();
                         let req_model_str = facts.requested_model.clone();
                         let up_model_str = upstream_model.clone();
                         let slot_id_str = node.node_id.to_string();
@@ -4939,7 +4959,7 @@ impl FailoverRunner {
                                 risk_platform: risk_platform.filter(|_| !is_auto_mode_classifier),
                                 pre_dispatch,
                                 risk_principal,
-                                inbound_clone,
+                                inbound_json,
                                 resume_session_key_clone,
                                 slot_id_str,
                                 outbound_epoch_str,
@@ -5376,8 +5396,8 @@ impl FailoverRunner {
                     let price_catalog = Arc::clone(self.price_catalog());
                     let observability = self.observability().cloned();
                     let log_engine = Arc::clone(self.engine());
-                    let ctx_clone = ctx.clone();
-                    let inbound_clone = Arc::clone(&parsed_inbound);
+                    let ctx_clone = ctx.committed_stream_context();
+                    let inbound_json = parsed_inbound.raw_json_arc();
                     let req_model_str = facts.requested_model.clone();
                     let up_model_str = upstream_model.clone();
                     let slot_id_str = node.node_id.to_string();
@@ -5525,7 +5545,7 @@ impl FailoverRunner {
                             risk_platform: risk_platform.filter(|_| !is_auto_mode_classifier),
                             pre_dispatch,
                             risk_principal,
-                            inbound_clone,
+                            inbound_json,
                             quota_hdrs,
                             resume_session_key_clone,
                             slot_id_str,

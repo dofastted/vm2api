@@ -1,0 +1,2 @@
+phase,begin,end,samples,mem_min_mib,max_gap_ms,wrong_lease,cargo,wrapper,compiler_or_build_script,probes,bad_lock,parked_samples,unconfirmed_samples,samples_by_name,observed_cpu_ticks
+total,2026-12-22T14:24:20.742+00:00,2026-12-22T14:26:13.299+00:00,226,13285,500,0,0,0,0,22,0,0,0,mbx=226,

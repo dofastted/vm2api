@@ -1,0 +1,86 @@
+--- a/joint/scripts/report.py
++++ b/joint/scripts/report.py
+@@ -2,2 +2,3 @@
+ from pathlib import Path
++from resource_samples import coverage, window
+ root=Path("out")
+@@ -135,5 +136,5 @@
+ put('summary.json',summary)
+-resources=jsonl('host.jsonl')
+-mem=read('memory.csv')
+-def nearest(t):return min(resources,key=lambda a:abs(a['t']-t))
++resources=jsonl('host.jsonl') if (root/'host.jsonl').exists() else []
++put('sample-coverage.json',coverage(resources))
++mem=read('memory.csv') if (root/'memory.csv').exists() else []
+ def before(x,t):return x!=None and x<t
+@@ -172,23 +173,3 @@
+  a['steady_completed']=sum(win(x['success'])==i for x in rows if x['send_window']<i)
+- a['observed_s']=round(min(60,max(0,(max(x['t']for x in resources)-lo)/1000)),1)
+- z=[x for x in resources if win(x['t'])==i and 'board' in x]
+- m=[x for x in mem if win(int(x['unix_ms']))==i]
+- a['sample_count']=len(z)
+- u,v=nearest(lo),nearest(hi)
+- tick=v['ticks']-u['ticks']
+- a['cpu_pct']=round(100*(v['busy']-u['busy'])/tick,1)if tick else None
+- a['io_wait_pct']=round(100*(v['iowait']-u['iowait'])/tick,1)if tick else None
+- a['pages_swapped_out']=v['pswpout']-u['pswpout']
+- a['avail_min_mib']=min((x['mem_mib']for x in z),default=None)
+- a['rustc_peak']=max((x['procs'].get('rustc',0)for x in z),default=None)
+- a['cpu_psi_peak']=max((x['cpu_psi']for x in z),default=None)
+- a['io_psi_peak']=max((x['io_psi']for x in z),default=None)
+- a['gateways_rss_max_mib']=max((round((int(x['gateway_a_kib'])+int(x['gateway_b_kib']))/1024) for x in m),default=None)
+- a['peak_redis_kib']=max((x['redis_kib']for x in z),default=None)
+- a['redis_seats_sample_peak']=max((x['board']['total']for x in z),default=None)
+- a['pg_holds_sample_peak']=max((x['pg'][0]for x in z),default=None)
+- a['pg_connections_peak']=max((x['pg'][4]for x in z),default=None)
+- a['redis_seats_near_end']=v.get('board',{}).get('total')
+- a['last_snapshot_offset_s']=round((v['t']-hi)/1000,2)
+- a['pg_applications_near_end']=v.get('pg',[None]*3)[2]
++ a.update(window(resources,mem,lo,hi))
+  events.append(a)
+--- a/joint/scripts/audit.py
++++ b/joint/scripts/audit.py
+@@ -15,3 +15,5 @@
+ def save(name, data):
++    if not data:
++        return
+     with (p / f'{name}.csv').open('w') as f:
+         w = csv.DictWriter(f, fieldnames=data[0].keys())
+@@ -114,5 +116,7 @@
+ results['at_start']=dict(Counter(state(x,begin)for x in r))
+ results['at_stop']=dict(Counter(state(x,stop)for x in r))
+-results['drain_s']=round((max(float(x['complete'])for x in r)-stop)/1000,3)
+-results['throughput']=results['measurement']['success']/10
++# Draining warm-up streams can cross the nominal start without any formal traffic.
++full_window=checks['closed'] and checks['clocked_full_15_minutes']
++results['drain_s']=round((max(float(x['complete'])for x in r)-stop)/1000,3) if full_window else None
++results['throughput']=results['measurement']['success']/10 if full_window else None
+ results['by_origin']={k:sum(begin<=float(x['success'])<stop for x in a if x['success']) for k,a in [('warm',r[:2500]),('main',main)]}
+@@ -121,4 +125,4 @@
+ results['host']={k:[min(vals),max(vals)]for k in ('cpu_pct','io_wait_pct','avail_min_mib','gateways_rss_max_mib','pg_connections_peak','cpu_psi_peak','io_psi_peak','rustc_peak') if (vals:=[float(x[k])for x in w[5:15] if x[k]])}
+-results['host']['swapped_out_pages']=sum(int(x['pages_swapped_out'])for x in w[5:15])
+-results['host']['samples_missing']=sum('board' not in x for x in jsonl('host'))
++results['host']['swapped_out_pages']=sum(int(x['pages_swapped_out'])for x in w[5:15]) if all(x['pages_swapped_out'] for x in w[5:15]) else None
++results['host']['samples_missing']=json.loads((p/'sample-coverage.json').read_text())['missing'].get('board.total',0) if (p/'host.jsonl').exists() else None
+ results['late_ms']=pct(float(x['late_ms'])for x in main)
+@@ -129,3 +133,5 @@
+ for i,y in enumerate(w[5:15],1):
+     b=[x for x in main if int(x['send_window'])==i+5]
++    if not b:
++        continue
+     v=subset(b)
+--- a/joint/scripts/reconcile.py
++++ b/joint/scripts/reconcile.py
+@@ -57,3 +57,3 @@
+ print('status',c.Counter((x['status'],x['pg_status'],x['pg_error'],x['path']) for x in a))
+-print('host samples',len(events('host.jsonl')),'missing',sum('pg' not in x for x in events('host.jsonl')))
++if (p/'host.jsonl').exists():print('host samples',len(events('host.jsonl')),'missing',sum('pg' not in x for x in events('host.jsonl')))
+ print('pg totals',tot,'holds',len(auth),len(retire),'first text',total('first_text'),'upstream',len(starts))
+--- a/scripts/warm-finish.sh
++++ b/scripts/warm-finish.sh
+@@ -7,4 +7,4 @@
+ if test -s out/full.aof; then aof=full.aof;else aof=held.aof;fi
++python3 -B scripts/board_audit.py "$aof" |tee out/board-check.log
+ python3 -B scripts/report.py |tee out/report.log
+-python3 -B scripts/board_audit.py "$aof" |tee out/board-check.log
+ python3 -B scripts/contention.py |tee out/contention.log

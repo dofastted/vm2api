@@ -90,13 +90,11 @@ pub fn slice_jev_state(text: &str, max_chars: usize) -> String {
     format!("{head}{STATE_OMIT_MARKER}{tail}")
 }
 
-fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() || h.len() < n.len() {
-        return None;
-    }
-    (0..=(h.len() - n.len())).find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
+fn find_reminder_tag(haystack: &str, needle: &str) -> Option<usize> {
+    debug_assert!(needle.starts_with('<'));
+    haystack
+        .match_indices('<')
+        .find_map(|(i, _)| starts_with_ignore_ascii_case(&haystack[i..], needle).then_some(i))
 }
 
 fn parse_reminder_open_tag(text: &str, open_idx: usize) -> Option<(usize, Option<&str>)> {
@@ -137,7 +135,7 @@ fn find_matching_id_reminder_close(after: &str, expected_hex_id: &str) -> Option
     let bytes = after.as_bytes();
     let id_len = expected_hex_id.len();
     let mut offset = 0usize;
-    while let Some(rel) = find_ascii_case_insensitive(&after[offset..], REMINDER_CLOSE_PREFIX) {
+    while let Some(rel) = find_reminder_tag(&after[offset..], REMINDER_CLOSE_PREFIX) {
         let pos = offset + rel;
         let mut i = pos + REMINDER_CLOSE_PREFIX.len();
         if i < bytes.len() && bytes[i].is_ascii_whitespace() {
@@ -164,14 +162,14 @@ fn find_matching_id_reminder_close(after: &str, expected_hex_id: &str) -> Option
 /// `<system-reminder id="<16..32hex>">...</system-reminder id="<same>">` blocks.
 /// Unclosed or mismatched-ID openers stay literal text. Matches `stripReminders` in `jev-prepare.mjs`.
 pub fn strip_reminders(text: &str) -> String {
-    if find_ascii_case_insensitive(text, REMINDER_OPEN_PREFIX).is_none() {
+    if find_reminder_tag(text, REMINDER_OPEN_PREFIX).is_none() {
         return text.to_owned();
     }
     let mut rest = text;
     let mut out = String::with_capacity(text.len());
     let mut saw_valid_open = false;
     loop {
-        let Some(open) = find_ascii_case_insensitive(rest, REMINDER_OPEN_PREFIX) else {
+        let Some(open) = find_reminder_tag(rest, REMINDER_OPEN_PREFIX) else {
             out.push_str(rest);
             break;
         };
@@ -193,7 +191,7 @@ pub fn strip_reminders(text: &str) -> String {
                 out.push_str(&rest[..open + open_len]);
                 rest = after;
             }
-        } else if let Some(close) = find_ascii_case_insensitive(after, REMINDER_CLOSE) {
+        } else if let Some(close) = find_reminder_tag(after, REMINDER_CLOSE) {
             out.push_str(&rest[..open]);
             rest = &after[close + REMINDER_CLOSE.len()..];
         } else {
@@ -1348,6 +1346,17 @@ mod tests {
     use super::*;
     use gateway_ir::{RoutingFacts, SystemDirective};
     use serde_json::json;
+
+    #[test]
+    fn long_reminder_search_preserves_unicode_and_mixed_case_offsets() {
+        let prefix = "普通 <文字> λ".repeat(1500);
+        let text = format!("{prefix}<SyStEm-ReMiNdEr>hidden</SYSTEM-REMINDER>后续");
+        let pos = find_reminder_tag(&text, REMINDER_OPEN_PREFIX).unwrap();
+        assert_eq!(pos, prefix.len());
+        assert_eq!(strip_reminders(&text), format!("{prefix}后续"));
+        let partial = format!("{prefix}<SyStEm-ReMiNdEr");
+        assert_eq!(strip_reminders(&partial), partial);
+    }
 
     #[test]
     fn truncate_first_tokens_utf8_handles_cjk_ascii_emoji_and_8000_cap_from_head_only() {
