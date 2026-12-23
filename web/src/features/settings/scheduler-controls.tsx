@@ -1,10 +1,8 @@
-import { useEffect, useRef, useState, type ComponentProps } from 'react'
-import { Minus, Plus, RotateCcw, type LucideIcon } from 'lucide-react'
-import { Slider as SliderPrimitive } from 'radix-ui'
+import { useState, type ComponentProps } from 'react'
+import { Minus, Plus, RotateCcw } from 'lucide-react'
 import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import {
@@ -12,163 +10,10 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
-import {
-  handleRovingKeyDown,
-  settleInt,
-  stepperCommitters,
-  typingInt,
-} from './int-input'
+import { handleRovingKeyDown, settleInt, typingInt } from './int-input'
 
-export const COARSE_HIT_CLASS =
+const COARSE_HIT_CLASS =
   'relative pointer-coarse:after:absolute pointer-coarse:after:-inset-2'
-
-export { handleRovingKeyDown }
-
-/** 设置页分组卡：图标 + 标题 + 一句话说明，内容区自由排布。 */
-export function PaneSection({
-  icon: Icon,
-  title,
-  desc,
-  aside,
-  children,
-  className,
-}: {
-  icon: LucideIcon
-  title: string
-  desc?: React.ReactNode
-  aside?: React.ReactNode
-  children: React.ReactNode
-  className?: string
-}) {
-  return (
-    <Card className={cn('gap-0 py-0', className)}>
-      <div className='flex items-start gap-3 border-b px-4 py-3'>
-        <span className='mt-0.5 grid size-7 shrink-0 place-items-center rounded-md bg-primary/10 text-primary'>
-          <Icon className='size-4' aria-hidden />
-        </span>
-        <div className='min-w-0 flex-1'>
-          <h3 className='text-sm leading-6 font-semibold'>{title}</h3>
-          {desc ? (
-            <p className='text-xs leading-5 text-muted-foreground'>{desc}</p>
-          ) : null}
-        </div>
-        {aside ? <div className='shrink-0'>{aside}</div> : null}
-      </div>
-      <CardContent className='space-y-5 px-4 py-4'>{children}</CardContent>
-    </Card>
-  )
-}
-
-/** 滑块 + 当前值 + 常用档位；`fallback` 与当前值不同时给出一键恢复默认。 */
-export function SliderSetting({
-  id,
-  label,
-  desc,
-  value,
-  min,
-  max,
-  step = 1,
-  format,
-  fallback,
-  presets,
-  onChange,
-  children,
-  sliderClassName,
-}: {
-  id: string
-  label: string
-  desc?: React.ReactNode
-  value: number
-  min: number
-  max: number
-  step?: number
-  format: (value: number) => string
-  fallback?: number
-  presets?: number[]
-  onChange: (value: number) => void
-  children?: React.ReactNode
-  /** 让滑块轨道与下方 0–100% 的可视化轴对齐（例如 min=30 时偏移 30%）。 */
-  sliderClassName?: string
-}) {
-  const thumbRef = useRef<HTMLSpanElement>(null)
-  const labelId = `${id}-label`
-  const effectiveMax = sliderClassName ? max : Math.max(max, value)
-  const fallbackText = fallback == null ? undefined : format(fallback)
-  return (
-    <div className='space-y-2'>
-      <div className='flex items-start justify-between gap-3'>
-        <div className='min-w-0 space-y-0.5'>
-          <Label
-            id={labelId}
-            htmlFor={id}
-            onClick={() => thumbRef.current?.focus()}
-          >
-            {label}
-          </Label>
-          {desc ? (
-            <p className='text-xs leading-5 text-muted-foreground'>{desc}</p>
-          ) : null}
-        </div>
-        <div className='flex shrink-0 items-center gap-1'>
-          {fallback != null && fallback !== value ? (
-            <Button
-              type='button'
-              size='sm'
-              variant='ghost'
-              className='h-6 cursor-pointer gap-1 px-1.5 text-[11px] text-muted-foreground'
-              onClick={() => onChange(fallback)}
-              aria-label={`恢复 ${label} 为默认 ${fallbackText}`}
-            >
-              <RotateCcw className='size-3' aria-hidden />
-              默认 {fallbackText}
-            </Button>
-          ) : null}
-          <span className='rounded-md bg-muted px-2 py-0.5 text-sm font-semibold tabular-nums'>
-            {format(value)}
-          </span>
-        </div>
-      </div>
-      <SliderPrimitive.Root
-        data-slot='slider'
-        className={cn(
-          'relative flex w-full touch-none items-center py-1.5 select-none data-[disabled]:opacity-50',
-          sliderClassName
-        )}
-        min={min}
-        max={effectiveMax}
-        step={step}
-        value={[Math.min(effectiveMax, Math.max(min, value))]}
-        onValueChange={([next]) => onChange(next)}
-      >
-        <SliderPrimitive.Track
-          data-slot='slider-track'
-          className='relative h-1.5 w-full grow overflow-hidden rounded-full bg-muted'
-        >
-          <SliderPrimitive.Range
-            data-slot='slider-range'
-            className='absolute h-full bg-primary'
-          />
-        </SliderPrimitive.Track>
-        <SliderPrimitive.Thumb
-          data-slot='slider-thumb'
-          ref={thumbRef}
-          id={id}
-          aria-labelledby={labelId}
-          className='block size-4 shrink-0 cursor-pointer rounded-full border-2 border-primary bg-background shadow-sm ring-ring/40 transition-[box-shadow] duration-150 hover:ring-4 focus-visible:ring-4 focus-visible:outline-hidden disabled:pointer-events-none'
-        />
-      </SliderPrimitive.Root>
-      {presets?.length ? (
-        <ChipGroup
-          label={`${label}常用值`}
-          value={value}
-          options={presets.map((p) => [p, format(p)])}
-          onChange={onChange}
-        />
-      ) : null}
-      {children}
-    </div>
-  )
-}
 
 /** 一排可选的小档位；当前值高亮。 */
 export function ChipGroup<T extends string | number>({
@@ -264,7 +109,7 @@ export function FamilyLimitSelect({
 }
 
 /** 允许临时清空或输入中间值的整数框，失焦或回车时按 [min, max] 收口。 */
-export function DraftIntInput({
+function DraftIntInput({
   value,
   min,
   max,
@@ -291,15 +136,6 @@ export function DraftIntInput({
     setText(null)
     if (settled !== value) onCommit(settled)
   }
-  const commitRef = useRef<(() => void) | null>(null)
-  commitRef.current = text === null ? null : () => commit(text)
-  useEffect(() => {
-    const flush = () => commitRef.current?.()
-    stepperCommitters.add(flush)
-    return () => {
-      stepperCommitters.delete(flush)
-    }
-  }, [])
   return (
     <Input
       {...props}

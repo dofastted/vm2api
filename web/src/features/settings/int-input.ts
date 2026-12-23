@@ -20,13 +20,6 @@ export function typingInt(raw: string): number | null {
   return Number.isFinite(n) ? n : null
 }
 
-export const stepperCommitters = new Set<() => void>()
-
-/** 显式保存（含 Ctrl/Cmd+S）前，统一解析并夹紧所有仍处于输入态的步进框。 */
-export function flushStepperCommits() {
-  for (const commit of stepperCommitters) commit()
-}
-
 /** WAI-ARIA roving-tabindex arrow-key handler for `role="radiogroup"` and `role="tablist"`. */
 export function handleRovingKeyDown<T>(
   event: KeyboardEvent<HTMLElement>,
