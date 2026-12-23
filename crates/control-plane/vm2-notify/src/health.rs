@@ -56,6 +56,19 @@ pub fn only_busy(reasons: Js<'_>) -> bool {
         })
 }
 
+/// Ban codes a slot record can hold. The two-state mapping knows only some of them and calls the
+/// rest a cooldown.
+const BAN_REASONS: [&str; 8] = [
+    "account_banned",
+    "account_deactivated",
+    "account_suspended",
+    "account_tos_disabled",
+    "gemini_account_suspended",
+    "organization_disabled",
+    "permanent_ban",
+    "workspace_deactivated",
+];
+
 fn action_label(action: Option<&str>) -> &'static str {
     match action {
         Some("reauth") => "需重新授权",
@@ -210,7 +223,8 @@ pub fn slot_health(v: &Value) -> Option<SlotHealth> {
     // The scheduler sorts its reasons into these two by keyword. When the enforced verdict does not
     // confirm a dead credential and the slot record has no reason either, it is only a fault.
     let confirmed = verdict.is_none() || !local_reason.is_empty();
-    if has("permanent_ban") && local_reason != "oauth_revoked" && confirmed {
+    let banned = has("permanent_ban") || BAN_REASONS.contains(&local_reason.as_str());
+    if banned && local_reason != "oauth_revoked" && confirmed {
         return of(SlotState::Banned, Some("账号封禁".into()), local_at);
     }
     if (has("auth_dead") || local_reason == "oauth_revoked") && confirmed {
@@ -400,6 +414,19 @@ mod tests {
         let audit = std::sync::Arc::new(crate::noise::MemoryAudit::default());
         let m = crate::monitor::Monitor::new(&cfg, fake.clone(), Some(audit), "");
         (fake, m)
+    }
+
+    /// Before the scheduler has hydrated, the view carries the slot record only, and maps
+    /// `account_banned` to a generic fault. Reading it as one would alert the ban again afterwards.
+    #[test]
+    fn a_recorded_ban_stays_a_ban_without_live_data() {
+        let mut v = dead(json!({ "kind": "banned" }), "account_banned");
+        v["health_verdict"] = Value::Null;
+        v["health_mode"] = Value::Null;
+        v["unavailable_reasons"] = json!(["hard_fault_cooldown"]);
+        v["unschedulable_reason"] = json!("account_banned");
+        let h = super::slot_health(&v).unwrap();
+        assert_eq!(h.state, super::SlotState::Banned);
     }
 
     #[tokio::test]
