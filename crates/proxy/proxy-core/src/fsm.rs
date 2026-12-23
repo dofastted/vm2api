@@ -30,6 +30,11 @@ impl FailureKind {
     pub fn is_immediate_quarantine(self) -> bool {
         matches!(self, Self::AuthFailed | Self::TlsVerifyFailed)
     }
+    /// Network-class quarantines (the exit was unreachable) get a timed `HALF_OPEN` trial;
+    /// auth and TLS-verify quarantines need an operator.
+    pub fn quarantine_rechecks(self) -> bool {
+        !self.is_immediate_quarantine()
+    }
     pub fn is_never_fleet_suppressed(self) -> bool {
         matches!(self, Self::TlsVerifyFailed)
     }
@@ -112,6 +117,28 @@ struct FsmInner {
 impl FsmInner {
     fn is_active(&self) -> bool {
         !self.policy_blocked && !matches!(self.state, ExitHealthState::ManuallyDisabled)
+    }
+
+    /// A network-class `QUARANTINED` exit that has waited `quarantine_recheck_ms` moves to
+    /// `HALF_OPEN` and the caller takes the single-flight trial ticket. Without this, an exit
+    /// quarantined during an upstream outage stays dead after the upstream comes back:
+    /// traffic is refused before it reaches the exit, the active prober skips it, and only a
+    /// manual probe or manual enable could clear it.
+    fn try_start_quarantine_trial(&mut self, now_ms: u64) -> bool {
+        let ExitHealthState::Quarantined { reason } = self.state else {
+            return false;
+        };
+        let wait = self.cfg.quarantine_recheck_ms;
+        if wait == 0
+            || !reason.quarantine_rechecks()
+            || now_ms.saturating_sub(self.changed_at_ms) < wait
+        {
+            return false;
+        }
+        self.state = ExitHealthState::HalfOpen;
+        self.half_open_probe_in_flight = true;
+        self.changed_at_ms = now_ms;
+        true
     }
 }
 
@@ -202,6 +229,7 @@ impl ExitFsm {
     /// Check whether this exit may accept new traffic at `now_ms`.
     /// Expired `COOLDOWN` automatically advances to `HALF_OPEN` with single-flight gating:
     /// only **one** trial request/probe proceeds while others receive `Err("half_open_busy")`.
+    /// A network-class `QUARANTINED` exit does the same once `quarantine_recheck_ms` has passed.
     pub fn check_admissible(&self, now_ms: u64) -> Result<AdmissionPermit, &'static str> {
         let mut inner = self.inner.lock();
         if inner.policy_blocked {
@@ -209,7 +237,15 @@ impl ExitFsm {
         }
         match inner.state {
             ExitHealthState::ManuallyDisabled => Err("manually_disabled"),
-            ExitHealthState::Quarantined { .. } => Err("quarantined"),
+            ExitHealthState::Quarantined { .. } => {
+                if inner.try_start_quarantine_trial(now_ms) {
+                    Ok(AdmissionPermit {
+                        acquired_half_open: true,
+                    })
+                } else {
+                    Err("quarantined")
+                }
+            }
             ExitHealthState::Cooldown { until_ms, .. } => {
                 if now_ms < until_ms {
                     Err("cooldown")
@@ -248,7 +284,14 @@ impl ExitFsm {
             ExitHealthState::ManuallyDisabled => {
                 return ProbeEligibility::Skip("manually_disabled");
             }
-            ExitHealthState::Quarantined { .. } => return ProbeEligibility::Skip("quarantined"),
+            ExitHealthState::Quarantined { .. } => {
+                if inner.try_start_quarantine_trial(now_ms) {
+                    return ProbeEligibility::Proceed {
+                        acquired_half_open: true,
+                    };
+                }
+                return ProbeEligibility::Skip("quarantined");
+            }
             ExitHealthState::Cooldown { until_ms, .. } => {
                 if now_ms < until_ms {
                     return ProbeEligibility::Skip("cooldown");
@@ -288,7 +331,8 @@ impl ExitFsm {
 
     /// Record a passive or active probe success.
     /// **Invariant**: `MANUALLY_DISABLED` is NEVER resurrected by automatic/passive success.
-    /// `QUARANTINED` is only cleared if `allow_quarantine_recovery` is explicitly true (manual probe).
+    /// `QUARANTINED` is only cleared here if `allow_quarantine_recovery` is explicitly true (manual probe);
+    /// automatic recovery goes through the timed `HALF_OPEN` trial (`quarantine_recheck_ms`).
     pub fn record_success(
         &self,
         now_ms: u64,
@@ -352,9 +396,11 @@ impl ExitFsm {
         let prev = inner.state;
         let was_active = inner.is_active();
         inner.half_open_probe_in_flight = false;
-        if matches!(prev, ExitHealthState::ManuallyDisabled) {
-            // Keep last_error = None on manually disabled exits.
-            inner.last_error = None;
+        // A late failure from another in-flight request must not make a 407 or
+        // TLS quarantine retryable. Preserve the original operator diagnostic.
+        if matches!(prev, ExitHealthState::ManuallyDisabled)
+            || matches!(prev, ExitHealthState::Quarantined { reason } if reason.is_immediate_quarantine())
+        {
             return TransitionOutcome {
                 prev,
                 next: prev,

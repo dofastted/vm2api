@@ -1,56 +1,35 @@
 import { useQuery } from '@tanstack/react-query'
 import type { PersonaPreset } from '@/types/panel-routing'
-import { Compass } from 'lucide-react'
 import { personaPresetLabel } from '@/lib/persona-template'
-import { Badge } from '@/components/ui/badge'
 import { outboundProfileQueryOptions } from './queries'
-import { PaneSection } from './scheduler-controls'
 
-function Row({ label, value }: { label: string; value: string }) {
-  return (
-    <div className='grid gap-1 py-2 sm:grid-cols-[11rem_minmax(0,1fr)] sm:gap-3'>
-      <dt className='text-xs text-muted-foreground'>{label}</dt>
-      <dd className='font-mono text-xs break-all'>{value}</dd>
-    </div>
-  )
-}
-
-/** 只读：已保存的全局提示词档实际发出的版本与请求头。槽位覆盖见槽位详情。 */
+/** 只读：按已保存的设置，实际发给 Anthropic 的版本和请求头。 */
 export function OutboundReference() {
   const query = useQuery(outboundProfileQueryOptions())
   const profile = query.data?.profile
-
+  if (query.error && !profile) {
+    return (
+      <p role='alert' className='set-error'>
+        没有读到：{query.error.message}
+      </p>
+    )
+  }
+  if (!profile) return <p className='set-hint'>正在读取…</p>
+  const rows: [string, string][] = [
+    ['提示词档', personaPresetLabel(profile.preset as PersonaPreset)],
+    ['Claude Code 版本', profile.cli_version],
+    ['User-Agent', profile.user_agent],
+    ['入口标识', profile.cc_entrypoint],
+    [`${profile.beta_sample_model} 的 beta 请求头`, profile.anthropic_beta],
+  ]
   return (
-    <PaneSection
-      icon={Compass}
-      title='当前出站参照'
-      desc='只读，按已保存的全局提示词档列出。结构规则见 system提示词页；缓存 TTL、CCH、thinking 显示以上面的开关为准。'
-      aside={profile ? <Badge>{profile.cli_version}</Badge> : null}
-    >
-      {query.isError ? (
-        <p role='alert' className='text-sm text-destructive'>
-          读取失败：{query.error.message}
-        </p>
-      ) : !profile ? (
-        <p className='text-sm text-muted-foreground'>读取中…</p>
-      ) : (
-        <dl className='divide-y'>
-          <Row
-            label='提示词档'
-            value={`${personaPresetLabel(profile.preset as PersonaPreset)}（${profile.preset}）`}
-          />
-          <Row label='User-Agent' value={profile.user_agent} />
-          <Row label='cc_entrypoint' value={profile.cc_entrypoint} />
-          <Row
-            label='billing'
-            value={`cc_version=${profile.cli_version}.<fingerprint>; cc_entrypoint=${profile.cc_entrypoint}`}
-          />
-          <Row
-            label={`anthropic-beta（OAuth · ${profile.beta_sample_model}）`}
-            value={profile.anthropic_beta}
-          />
-        </dl>
-      )}
-    </PaneSection>
+    <dl className='set-facts'>
+      {rows.map(([label, value]) => (
+        <div key={label}>
+          <dt>{label}</dt>
+          <dd>{value}</dd>
+        </div>
+      ))}
+    </dl>
   )
 }

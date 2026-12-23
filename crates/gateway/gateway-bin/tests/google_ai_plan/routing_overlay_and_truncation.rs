@@ -11,7 +11,7 @@ use gateway_bin::{
 };
 use gateway_platform::google_interactions::GoogleAiPlanTransportMode;
 use gateway_risk::NoopPreDispatchGate;
-use gateway_store::{RuntimeViewConfig, RuntimeViewStore};
+use gateway_store::{FleetSnapshotStore, RuntimeViewConfig, RuntimeViewStore};
 use gateway_upstream::{
     AgentSessionClient, ApiDirectClient, ClusterDirectDialer, CragGeminiClient, CragUdsClient,
     FailoverRunner, GoogleAiPlanClient, GoogleAiPlanStore, PriceCatalog,
@@ -724,6 +724,123 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
     assert_eq!(hdr_override.status(), StatusCode::OK);
 
     // ------------------------------------------------------------------------
+    // Verify the five aliases at the HTTP boundary, including a placeholder
+    // split between two SSE deltas. Non-Google policies must not mask input.
+    let saved = std::fs::read(&routing_path).unwrap();
+    for vendor in ["anthropic", "openai", "google", "unconfigured"] {
+        let mut policy: Value = serde_json::from_slice(&saved).unwrap();
+        vm2_core::routing::vendors::migrate(&mut policy).unwrap();
+        policy["compatibility"]["craggemini_persona_preset"] = "official_full".into();
+        policy["compatibility"]["craggemini_usage_passthrough_presets"]["official_full"] =
+            true.into();
+        policy["gemini"]["official_forward"]["system_prompt_mode"] = "append".into();
+        policy["gemini"]["official_forward"]["system_prompt_text"] = "SYN_PLAN_INJECTED_123".into();
+        if vendor == "unconfigured" {
+            policy["vendors"]["google"]["redaction"] = json!({"enabled":true,"unconfigured":true});
+        } else {
+            policy["vendors"][vendor]["redaction"] =
+                json!({"enabled":true,"words":["native-private", "SYN_PLAN_INJECTED_123"]});
+        }
+        std::fs::write(&routing_path, policy.to_string()).unwrap();
+        fleet.reload_routing_now();
+        for (path, stream, failure) in [
+            (
+                "/v1/google-ai-plan/v1beta/interactions:createPerUserQuota",
+                true,
+                false,
+            ),
+            (
+                "/v1/google-ai-plan/interactions:createPerUserQuota",
+                false,
+                false,
+            ),
+            (
+                "/google-ai-plan/v1beta/interactions:createPerUserQuota",
+                true,
+                false,
+            ),
+            (
+                "/google-ai-plan/interactions:createPerUserQuota",
+                false,
+                false,
+            ),
+            ("/v1beta/interactions:createPerUserQuota", true, false),
+            ("/v1beta/interactions:createPerUserQuota", true, true),
+        ] {
+            if failure && vendor != "google" {
+                continue;
+            }
+            let input = if failure {
+                "fail:native-private"
+            } else {
+                "echo:native-private"
+            };
+            let req = json!({"model":"gemini-4-carbon","stream":stream,"input":input});
+            let hits_before = interactions_hits.load(Ordering::SeqCst);
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(path)
+                        .header("authorization", "Bearer sk-user-all")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(req.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            if vendor == "unconfigured" {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                let error: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(error["error"]["status"], "UNAVAILABLE");
+                assert!(!text.contains("native-private"));
+                assert_eq!(hits_before, interactions_hits.load(Ordering::SeqCst));
+                continue;
+            }
+            assert_eq!(status, StatusCode::OK, "{path} {text}");
+            let wire = google_hits.lock().unwrap().last().unwrap().2.clone();
+            if vendor == "google" {
+                let prefix = if failure { "fail" } else { "echo" };
+                assert_eq!(wire["system_instruction"], "[[KIN_REDACT_0001]]");
+                assert_eq!(wire["input"], format!("{prefix}:[[KIN_REDACT_0002]]"));
+            } else {
+                assert_eq!(wire["input"], input);
+                assert_eq!(wire["system_instruction"], "SYN_PLAN_INJECTED_123");
+            }
+            assert!(!text.contains("SYN_PLAN_INJECTED_123"));
+            let logs = log_sink.usage.lock().unwrap();
+            let row = logs.last().unwrap();
+            assert_eq!(row.path.as_deref(), Some(path));
+            assert!(!format!("{row:?}").contains("native-private"));
+            if failure {
+                assert_eq!(row.final_state.as_deref(), Some("error"));
+                assert!(text.contains("REDACT") && !text.contains("native-private"));
+                continue;
+            }
+            assert!(!text.contains("REDACT"));
+            if stream {
+                let joined: String = text
+                    .lines()
+                    .filter_map(|line| {
+                        serde_json::from_str::<Value>(line.strip_prefix("data: ")?).ok()
+                    })
+                    .filter(|v| v["index"] == 0)
+                    .filter_map(|v| v["delta"]["text"].as_str().map(str::to_owned))
+                    .collect();
+                assert_eq!(joined, "native-private");
+            } else {
+                let body: Value = serde_json::from_str(text).unwrap();
+                assert_eq!(body["outputs"][0]["text"], "native-private");
+            }
+        }
+    }
+    std::fs::write(&routing_path, saved).unwrap();
+    fleet.reload_routing_now();
+
     // 6. Single-pass error classification & raw Google RPC `details` preservation
     // ------------------------------------------------------------------------
     // 6a. Native `:createPerUserQuota` preserves Retry-After + raw QuotaFailure details!

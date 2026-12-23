@@ -2092,6 +2092,69 @@ fn is_gemini_capacity_or_rate_limit_text(text_lower: &str) -> bool {
         || text_lower.contains("too many requests")
 }
 
+/// ACP process failures carry worker stderr, so auth words in them are not account evidence.
+/// An explicit 401/403 or verification demand from the upstream still is.
+fn is_acp_process_5xx_error(code: u16, raw: &str) -> bool {
+    if code < 500 {
+        return false;
+    }
+    let acp_codes = [
+        "acp_process_failed",
+        "acp_turn_failed",
+        "acp_executor_error",
+        "acp_spawn_failed",
+        "acp_stdio_error",
+        "gemini_inference_invalid_output",
+        // Startup failures append the worker's stderr to their message.
+        "slot_handshake_failed",
+        "agy_spawn_failed",
+        "acp_startup_failed",
+    ];
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
+        let error = &val["error"];
+        let upstream_rejected = [
+            &val["upstream_status"],
+            &error["upstream_status"],
+            &error["code"],
+        ]
+        .iter()
+        .any(|status| matches!(status.as_u64(), Some(401 | 403)))
+            || [&val["status"], &error["status"]].iter().any(|status| {
+                matches!(
+                    status.as_str(),
+                    Some("UNAUTHENTICATED" | "PERMISSION_DENIED")
+                )
+            })
+            || is_identity_verification_required(&raw.to_ascii_lowercase());
+        // The host keeps the ACP code in `worker_code`; a kernel stream frame keeps it in
+        // `error.details[].reason`.
+        let details = error["details"].as_array().into_iter().flatten();
+        return !upstream_rejected
+            && [&val["code"], &val["worker_code"], &error["code"]]
+                .into_iter()
+                .chain(details.map(|detail| &detail["reason"]))
+                .filter_map(serde_json::Value::as_str)
+                .any(|c| acp_codes.contains(&c.to_ascii_lowercase().as_str()));
+    }
+    let trimmed = raw.trim_start().to_ascii_lowercase();
+    acp_codes.iter().any(|c| {
+        trimmed.strip_prefix(c).is_some_and(|rest| {
+            rest.is_empty() || rest.starts_with(':') || rest.starts_with(char::is_whitespace)
+        })
+    })
+}
+
+/// The host rewrites an ACP 401 to 502 and keeps the upstream verdict only in `upstream_status`.
+fn is_acp_upstream_unauthorized(code: u16, raw: &str) -> bool {
+    code >= 500
+        && serde_json::from_str::<serde_json::Value>(raw).is_ok_and(|val| {
+            val["upstream_status"].as_u64() == Some(401)
+                && val["worker_code"]
+                    .as_str()
+                    .is_some_and(|worker| worker.starts_with("acp_"))
+        })
+}
+
 fn gemini_auth_reason(text_lower: &str) -> Option<(&'static str, Option<&'static str>)> {
     if is_identity_verification_required(text_lower)
         || text_lower.contains("account verification required")
@@ -2190,10 +2253,66 @@ fn is_gemini_upstream_switch_text(text_lower: &str) -> bool {
         || text_lower.contains("\"status\": \"internal\"")
 }
 
-/// Gemini / Google-series SSOT upstream error classifier (aligns with `src/lib/gemini/error-policy.mjs`).
-/// Ensures account/quota/capacity/proxy/worker/upstream errors cool the failing account and switch
-/// accounts, while keeping refusals, context overflow, host configuration errors and invalid requests terminal.
+fn is_gemini_upstream_overload_503_text(text_lower: &str) -> bool {
+    is_overloaded_text(text_lower)
+        || text_lower.contains("model_capacity_exhausted")
+        || text_lower.contains("no capacity available")
+        || text_lower.contains("\"status\":\"unavailable\"")
+        || text_lower.contains("\"status\": \"unavailable\"")
+        || text_lower.contains("\"upstream_reason\":\"unavailable\"")
+        || text_lower.contains("\"upstream_reason\": \"unavailable\"")
+        || text_lower.contains("gemini_upstream_unavailable")
+        || text_lower.contains("upstream_unavailable")
+        || text_lower.contains("upstream_overloaded")
+        || text_lower.contains("provider_overloaded")
+        || text_lower.contains("high demand")
+        || text_lower.contains("service is currently unavailable")
+        || text_lower.contains("service temporarily unavailable")
+        || text_lower.contains("temporarily unavailable")
+        || text_lower.contains("service unavailable")
+        || text_lower == "unavailable"
+        || text_lower.starts_with("unavailable:")
+}
+
+pub(crate) const IMAGE_GENERATION_BLOCKED: &str = "image_generation_blocked";
+
+/// Only for CRAGGemini. `/messages` requests Gemini-native ErrorInfo, while
+/// `/images/*` uses the raw envelope with a string `error` and top-level `code`.
+pub fn is_craggemini_image_blocked(status: u16, body: &serde_json::Value) -> bool {
+    status == 400
+        && (body["error"]["details"][0]["reason"] == IMAGE_GENERATION_BLOCKED
+            || (body["error"].is_string() && body["code"] == IMAGE_GENERATION_BLOCKED))
+}
+
+pub(crate) fn craggemini_image_error(
+    status: u16,
+    raw: Option<&str>,
+) -> Option<UpstreamHttpClassification> {
+    if status != 400 {
+        return None;
+    }
+    let body: serde_json::Value = serde_json::from_str(raw?).ok()?;
+    is_craggemini_image_blocked(status, &body).then(|| UpstreamHttpClassification {
+        error_class: ErrorClass::Client4xx,
+        reason: CompactString::const_new(IMAGE_GENERATION_BLOCKED),
+        ..Default::default()
+    })
+}
+
+/// Classify a CRAGGemini response. Direct providers cannot assert kernel reasons.
 pub fn classify_gemini_upstream_response(
+    status: StatusCode,
+    headers: &HeaderMap,
+    body_snippet: Option<&str>,
+    now_ms: u64,
+) -> UpstreamHttpClassification {
+    if let Some(class) = craggemini_image_error(status.as_u16(), body_snippet) {
+        return class;
+    }
+    classify_gemini_provider_response(status, headers, body_snippet, now_ms)
+}
+
+pub(crate) fn classify_gemini_provider_response(
     status: StatusCode,
     headers: &HeaderMap,
     body_snippet: Option<&str>,
@@ -2304,7 +2423,12 @@ pub fn classify_gemini_upstream_response(
         };
     }
 
-    if let Some((reason, upstream_reason)) = gemini_auth_reason(&text_lower) {
+    let auth = gemini_auth_reason(&text_lower)
+        .filter(|_| !is_acp_process_5xx_error(code, raw))
+        .or_else(|| {
+            is_acp_upstream_unauthorized(code, raw).then_some(("gemini_auth_failed", None))
+        });
+    if let Some((reason, upstream_reason)) = auth {
         return UpstreamHttpClassification {
             error_class: ErrorClass::AuthError,
             retryable: true,
@@ -2402,12 +2526,7 @@ pub fn classify_gemini_upstream_response(
         };
     }
 
-    if code == 503
-        && (text_lower.contains("model_capacity_exhausted")
-            || text_lower.contains("no capacity available")
-            || text_lower.contains("\"status\":\"unavailable\"")
-            || text_lower.contains("\"status\": \"unavailable\""))
-    {
+    if code == 503 && is_gemini_upstream_overload_503_text(&text_lower) {
         let is_model_cap = text_lower.contains("model_capacity_exhausted")
             || text_lower.contains("no capacity available");
         return UpstreamHttpClassification {
@@ -2429,8 +2548,9 @@ pub fn classify_gemini_upstream_response(
     }
 
     if code == 429
-        || is_gemini_account_quota_exhausted_text(&text_lower)
-        || is_gemini_capacity_or_rate_limit_text(&text_lower)
+        || (!matches!(code, 400 | 401 | 403)
+            && (is_gemini_account_quota_exhausted_text(&text_lower)
+                || is_gemini_capacity_or_rate_limit_text(&text_lower)))
     {
         let account_exhausted = is_gemini_account_quota_exhausted_text(&text_lower);
         return UpstreamHttpClassification {
@@ -2466,9 +2586,10 @@ pub fn classify_gemini_upstream_response(
         };
     }
 
-    if is_gemini_upstream_switch_text(&text_lower) {
+    if matches!(code, 500..=599) && is_gemini_upstream_switch_text(&text_lower) {
         let overloaded = code == 529
             || is_overloaded_text(&text_lower)
+            || (matches!(code, 502 | 503) && is_gemini_upstream_overload_503_text(&text_lower))
             || text_lower.contains("model_capacity_exhausted")
             || text_lower.contains("no capacity available")
             || text_lower.contains("\"status\":\"unavailable\"")
@@ -2530,9 +2651,22 @@ pub fn classify_gemini_canonical_error_with_raw(
     } else {
         format!("{code}: {message}")
     };
+    let raw_trimmed = raw_json.map(str::trim).filter(|s| !s.is_empty());
+    let classify_text = match (base.is_empty(), raw_trimmed) {
+        // An ACP 5xx is judged from its structured frame; a `code: message` prefix would hide it.
+        (_, Some(raw))
+            if is_acp_process_5xx_error(status, raw)
+                || is_acp_upstream_unauthorized(status, raw) =>
+        {
+            raw.to_owned()
+        }
+        (true, Some(raw)) => raw.to_owned(),
+        (false, Some(raw)) => format!("{base}\n{raw}"),
+        (_, None) => base,
+    };
     let mut class =
-        classify_gemini_upstream_response(http_status, &HeaderMap::new(), Some(&base), 0);
-    if let Some(raw) = raw_json.map(str::trim).filter(|s| !s.is_empty()) {
+        classify_gemini_provider_response(http_status, &HeaderMap::new(), Some(&classify_text), 0);
+    if let Some(raw) = raw_trimmed {
         let raw_lower = raw.to_ascii_lowercase();
         class.action_url = extract_google_action_url(raw).or(class.action_url);
         if class.upstream_reason.is_none() {
@@ -3769,6 +3903,139 @@ mod tests {
             assert_eq!(cls.reason.as_str(), expected_reason);
             assert_eq!(cls.upstream_reason.as_deref(), expected_upstream);
         }
+
+        // 4. gemini-host.py 503 envelopes and high-demand wording classify as Overloaded529.
+        for (body, expected_reason, expected_upstream) in [
+            (
+                r#"{"code":"gemini_upstream_unavailable","message":"The service is currently unavailable.","worker_code":"upstream_unavailable","upstream_status":503}"#,
+                "provider_overloaded",
+                None,
+            ),
+            (
+                r#"{"error":{"code":503,"message":"This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later."}}"#,
+                "provider_overloaded",
+                None,
+            ),
+            (
+                r#"{"code":"gemini_upstream_unavailable","message":"No capacity","upstream_reason":"MODEL_CAPACITY_EXHAUSTED","upstream_status":503}"#,
+                "model_capacity_exhausted",
+                Some("MODEL_CAPACITY_EXHAUSTED"),
+            ),
+        ] {
+            let cls = classify_gemini_upstream_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &empty,
+                Some(body),
+                0,
+            );
+            assert_eq!(
+                cls.error_class,
+                ErrorClass::Overloaded529,
+                "gemini-host 503 {body} must classify as Overloaded529"
+            );
+            assert!(cls.retryable);
+            assert!(!cls.retry_same_account);
+            assert_eq!(cls.reason.as_str(), expected_reason);
+            assert_eq!(cls.upstream_reason.as_deref(), expected_upstream);
+        }
+
+        // 5. SSE canonical error classification preserves raw_json UNAVAILABLE / MODEL_CAPACITY_EXHAUSTED / retryDelay.
+        let sse_unavail_raw = classify_gemini_canonical_error_with_raw(
+            503,
+            "UNAVAILABLE",
+            "The service is currently unavailable.",
+            Some(
+                r#"{"error":{"code":503,"status":"UNAVAILABLE","message":"The service is currently unavailable."}}"#,
+            ),
+        );
+        assert_eq!(sse_unavail_raw.error_class, ErrorClass::Overloaded529);
+        assert_eq!(sse_unavail_raw.reason.as_str(), "provider_overloaded");
+
+        let sse_unavail_no_raw = classify_gemini_canonical_error_with_raw(
+            503,
+            "UNAVAILABLE",
+            "generic backend failure",
+            None,
+        );
+        assert_eq!(sse_unavail_no_raw.error_class, ErrorClass::Overloaded529);
+        assert_eq!(sse_unavail_no_raw.reason.as_str(), "provider_overloaded");
+
+        let sse_cap_raw = classify_gemini_canonical_error_with_raw(
+            503,
+            "UNAVAILABLE",
+            "Temporary upstream issue",
+            Some(
+                r#"{"error":{"code":503,"status":"UNAVAILABLE","message":"Temporary upstream issue","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"7s"}]}}"#,
+            ),
+        );
+        assert_eq!(sse_cap_raw.error_class, ErrorClass::Overloaded529);
+        assert_eq!(sse_cap_raw.reason.as_str(), "model_capacity_exhausted");
+        assert_eq!(
+            sse_cap_raw.upstream_reason.as_deref(),
+            Some("MODEL_CAPACITY_EXHAUSTED")
+        );
+        assert_eq!(sse_cap_raw.retry_after_sec, Some(7));
+
+        // 6. Counterexamples stay Server5xx.
+        for (status, body) in [
+            (
+                StatusCode::BAD_GATEWAY,
+                r#"{"code":"gemini_inference_failed","message":"bad gateway"}"#,
+            ),
+            (
+                StatusCode::BAD_GATEWAY,
+                r#"{"error":{"code":"acp_models_uninitialized","message":"missing models"}}"#,
+            ),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                r#"{"error":{"code":500,"status":"INTERNAL","message":"internal error"}}"#,
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                r#"{"error":{"code":503,"message":"generic backend failure"}}"#,
+            ),
+        ] {
+            let cls = classify_gemini_upstream_response(status, &empty, Some(body), 0);
+            assert_eq!(
+                cls.error_class,
+                ErrorClass::Server5xx,
+                "counterexample {status} {body} must stay Server5xx"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_gemini_canonical_error_with_raw_respects_4xx_status_boundaries() {
+        let raw_400 = r#"{"error":{"code":400,"status":"UNAVAILABLE","details":[{"reason":"MODEL_CAPACITY_EXHAUSTED"},{"retryDelay":"7s"}]}}"#;
+        let c400 = classify_gemini_canonical_error_with_raw(
+            400,
+            "INVALID_ARGUMENT",
+            "bad request",
+            Some(raw_400),
+        );
+        assert_eq!(c400.error_class, ErrorClass::Client4xx);
+        assert!(!c400.retryable);
+
+        let raw_401 = r#"{"error":{"code":401,"status":"UNAVAILABLE","details":[{"reason":"MODEL_CAPACITY_EXHAUSTED"},{"retryDelay":"7s"}]}}"#;
+        let c401 = classify_gemini_canonical_error_with_raw(
+            401,
+            "UNAUTHENTICATED",
+            "invalid token",
+            Some(raw_401),
+        );
+        assert_eq!(c401.error_class, ErrorClass::AuthError);
+        assert!(c401.retryable);
+
+        let raw_403 = r#"{"error":{"code":403,"status":"UNAVAILABLE","details":[{"reason":"MODEL_CAPACITY_EXHAUSTED"},{"retryDelay":"7s"}]}}"#;
+        let c403 = classify_gemini_canonical_error_with_raw(
+            403,
+            "PERMISSION_DENIED",
+            "access denied",
+            Some(raw_403),
+        );
+        assert_eq!(c403.error_class, ErrorClass::AuthError);
+        assert_eq!(c403.reason.as_str(), "upstream_403");
+        assert!(!c403.auth_dead);
     }
 
     #[test]
@@ -3935,5 +4202,151 @@ mod tests {
         assert_eq!(cls.upstream_reason.as_deref(), Some("VALIDATION_REQUIRED"));
         assert_eq!(cls.action_url.as_deref(), Some(expected));
         assert!(cls.auth_dead);
+    }
+
+    #[test]
+    fn acp_process_502_with_unauthenticated_stderr_is_not_auth_dead() {
+        let raw_502 = r#"{"code":"acp_process_failed","message":"I1220 20:57:02.383360 40 server.go:238] ACP Request received: session/resume unauthenticated"}"#;
+        let cls_502 = classify_gemini_canonical_error_with_raw(
+            502,
+            "INTERNAL",
+            "acp_process_failed: unauthenticated",
+            Some(raw_502),
+        );
+        assert!(
+            !cls_502.auth_dead,
+            "502 acp_process_failed must not latch auth_dead: {cls_502:?}"
+        );
+        assert_ne!(cls_502.error_class, ErrorClass::AuthError);
+
+        let cls_401 = classify_gemini_canonical_error_with_raw(
+            401,
+            "UNAUTHENTICATED",
+            "Request had invalid authentication credentials.",
+            None,
+        );
+        assert!(cls_401.auth_dead);
+        assert_eq!(cls_401.error_class, ErrorClass::AuthError);
+    }
+
+    /// Body `gemini-host.py` sends after `_map_worker_error` rewrites an ACP process failure.
+    fn host_rewritten_acp_body(
+        code: &str,
+        worker_code: &str,
+        upstream_status: u16,
+        message: &str,
+    ) -> String {
+        serde_json::json!({
+            "code": code,
+            "message": message,
+            "worker_code": worker_code,
+            "upstream_status": upstream_status,
+            "retryable": true,
+            "failoverable": true,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn host_rewritten_acp_failures_keep_auth_evidence_rules() {
+        let stderr = "resident worker exited (stderr: session/resume unauthenticated)";
+        let classify = |status: u16, body: &str| {
+            classify_gemini_upstream_response(
+                StatusCode::from_u16(status).unwrap(),
+                &HeaderMap::new(),
+                Some(body),
+                0,
+            )
+        };
+        for (status, code, worker_code) in [
+            (502, "gemini_inference_invalid_output", "acp_process_failed"),
+            (503, "gemini_native_worker_unavailable", "acp_spawn_failed"),
+            (503, "gemini_native_worker_unavailable", "acp_stdio_error"),
+            (
+                503,
+                "gemini_native_worker_unavailable",
+                "slot_handshake_failed",
+            ),
+            (502, "gemini_inference_failed", "agy_spawn_failed"),
+            (502, "gemini_inference_failed", "acp_startup_failed"),
+        ] {
+            let body = host_rewritten_acp_body(code, worker_code, status, stderr);
+            let class = classify(status, &body);
+            assert!(!class.auth_dead, "{worker_code}: {class:?}");
+            assert_ne!(class.error_class, ErrorClass::AuthError, "{worker_code}");
+        }
+    }
+
+    #[test]
+    fn host_rewritten_acp_body_with_upstream_401_403_stays_auth_dead() {
+        // Messages the kernel really sends; neither host body carries a gRPC status.
+        for (upstream_status, message) in [
+            (401, "You are not logged into Antigravity"),
+            (403, "Verify your account to continue"),
+        ] {
+            let body = host_rewritten_acp_body(
+                "gemini_inference_invalid_output",
+                "acp_turn_failed",
+                upstream_status,
+                message,
+            );
+            let http = classify_gemini_upstream_response(
+                StatusCode::BAD_GATEWAY,
+                &HeaderMap::new(),
+                Some(&body),
+                0,
+            );
+            let decoded = classify_gemini_canonical_error_with_raw(
+                502,
+                "gemini_inference_invalid_output",
+                message,
+                Some(&body),
+            );
+            for class in [http, decoded] {
+                assert!(class.auth_dead, "upstream {upstream_status}: {class:?}");
+                assert_eq!(class.error_class, ErrorClass::AuthError);
+            }
+        }
+    }
+
+    #[test]
+    fn kernel_stream_error_frame_for_acp_failure_is_not_auth_dead() {
+        use gateway_platform::UpstreamEventDecoder;
+        use gateway_platform::gemini_native::GeminiUpstreamEventDecoder;
+        // CRAG kernel `format_gemini_error_body`: numeric `code`, ACP code in `details[].reason`.
+        let classify = |code: u16, status: &str| {
+            let frame = serde_json::json!({"error": {
+                "code": code,
+                "status": status,
+                "message": "resident worker exited (stderr: session/resume unauthenticated)",
+                "details": [{
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "acp_process_failed",
+                }],
+            }})
+            .to_string();
+            let mut decoder = GeminiUpstreamEventDecoder::new(None, "gemini-3-pro");
+            let mut out = Vec::new();
+            decoder.decode_chunk(None, &frame, &mut out).unwrap();
+            let err = out
+                .into_iter()
+                .find_map(|event| match event {
+                    gateway_ir::FlatStreamEvent::Error(err) => Some(err),
+                    _ => None,
+                })
+                .expect("error event");
+            classify_gemini_canonical_error_with_raw(
+                err.status,
+                err.code.as_str(),
+                &err.message,
+                decoder.last_error_json(),
+            )
+        };
+        let transient = classify(502, "UNKNOWN");
+        assert!(!transient.auth_dead, "{transient:?}");
+        assert_ne!(transient.error_class, ErrorClass::AuthError);
+        let rejected = classify(401, "UNAUTHENTICATED");
+        assert!(rejected.auth_dead, "{rejected:?}");
+        assert_eq!(rejected.error_class, ErrorClass::AuthError);
     }
 }

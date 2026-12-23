@@ -54,11 +54,11 @@ use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::Path;
 
-use crate::capacity::{effective_slot_count, resolve_native_multisession_capacity};
+use crate::capacity::{kernel_slot_counts, resolve_native_multisession_capacity};
 use crate::engine::{
-    CO_LOCATED_SHM_PROFILE, CragOpts, KERNEL_NATIVE_SLOT_COUNT, NATIVE_MULTISESSION_PROFILE,
-    is_headless_bridge_caps, js_number, js_round, resolve_crag_kernel_version,
-    resolve_kernel_dataplane, resolve_session_slots, resolve_slot_shm_profile, str_nullish,
+    CO_LOCATED_SHM_PROFILE, CragOpts, NATIVE_MULTISESSION_PROFILE, is_headless_bridge_caps,
+    js_number, js_round, resolve_crag_kernel_version, resolve_kernel_dataplane,
+    resolve_session_slots, resolve_slot_shm_profile, str_nullish,
 };
 use crate::env::SlotEnv;
 use crate::jscompat_local::json::{self as jsjson, JsObject, JsValue, js_trim};
@@ -183,6 +183,10 @@ pub fn cc_entrypoint_from_routing(routing: &JsValue) -> &'static str {
     } else {
         "cli"
     }
+}
+
+pub fn prewarm_enabled(routing: &JsValue) -> bool {
+    is_true(get(routing.get("inference"), "prewarm_enabled"))
 }
 
 /// `streamIdleTimeoutMs(routing)` with the default fallback
@@ -1123,13 +1127,15 @@ pub fn resolve_slot_claude(
     }
 }
 
-/// `requestedCragSessionSlots(vm, routing, fallback)`.
+/// `requestedCragSessionSlots(vm, routing, fallback)`, with the extra requests of
+/// returning sessions.
 pub fn requested_crag_session_slots(
     vm: &JsValue,
     routing: Option<&JsValue>,
     fallback: &JsValue,
 ) -> f64 {
-    resolve_session_slots(vm, routing.unwrap_or(fallback))
+    let routing = routing.unwrap_or(fallback);
+    resolve_session_slots(vm, routing) + crate::engine::sticky_overflow(vm, routing)
 }
 
 // ---------------------------------------------------------------------------
@@ -1148,6 +1154,9 @@ pub struct KernelPlan {
     /// for this target record.
     pub private_dirs: bool,
     pub accept_native_setup: Option<JsValue>,
+    /// A baked KVM node slot with no profile its kernel reads keeps the guest's own
+    /// identity: boot never turns its telemetry on, and neither may a live apply.
+    pub keeps_guest_identity: bool,
 }
 
 fn obj_or_empty(v: &JsValue) -> JsObject {
@@ -1239,6 +1248,10 @@ pub fn plan_kernel_config(
             opts.crag_version.as_ref().filter(|v| v.truthy()),
         );
     let emit_mp = active_mp.is_some() && supports_mp;
+    // A baked KVM node keeps the guest's own identity, except for a slot whose profile
+    // the kernel reads (the computer system it was created as must reach telemetry).
+    let keeps_guest_identity =
+        ctx.host.baked_kernel && runtime_kind(record) == RuntimeKind::Kvm && !emit_mp;
     let pick = |explicit: &Option<String>, key: &str| -> String {
         let explicit = explicit
             .as_ref()
@@ -1323,12 +1336,13 @@ pub fn plan_kernel_config(
         ),
     };
     let routing_or_empty = routing.cloned().unwrap_or_else(JsValue::object);
-    let slots_per_worker = KERNEL_NATIVE_SLOT_COUNT.min(1f64.max(effective_slot_count(
+    let (_, slots_per_worker) = kernel_slot_counts(
         vm,
         &routing_or_empty,
         &capacity_opts,
         env,
-    )));
+        dataplane == "crag",
+    );
     let persona = resolve_slot_persona_preset(vm, &routing_or_empty);
     let routing_for_telemetry: Option<&JsValue> = match routing {
         Some(r) if r.truthy() => Some(r),
@@ -1432,21 +1446,17 @@ pub fn plan_kernel_config(
                 accept_native_setup = Some(JsValue::Object(t));
             }
         }
-        // A baked KVM node keeps the guest's own identity, except for a slot whose profile
-        // the kernel reads (the computer system it was created as must reach telemetry).
-        let telemetry_identity = if telemetry.is_some()
-            && slot_telemetry_enabled(&target)
-            && (!ctx.host.baked_kernel || kind != RuntimeKind::Kvm || emit_mp)
-        {
-            match (&active_mp, emit_mp) {
-                (Some(mp), true) => {
-                    TelemetryIdentity::FromProfile(build_telemetry_identity_from_profile(mp))
+        let telemetry_identity =
+            if telemetry.is_some() && slot_telemetry_enabled(&target) && !keeps_guest_identity {
+                match (&active_mp, emit_mp) {
+                    (Some(mp), true) => {
+                        TelemetryIdentity::FromProfile(build_telemetry_identity_from_profile(mp))
+                    }
+                    _ => TelemetryIdentity::Workstation(workstation_identity(&target)),
                 }
-                _ => TelemetryIdentity::Workstation(workstation_identity(&target)),
-            }
-        } else {
-            TelemetryIdentity::Untouched
-        };
+            } else {
+                TelemetryIdentity::Untouched
+            };
         CragV2Block {
             audit_retention_days: JsValue::from(telemetry_audit_retention_days(audit_routing)),
             requested_session_slots: requested_crag_session_slots(
@@ -1454,7 +1464,7 @@ pub fn plan_kernel_config(
                 routing,
                 &kernel_routing,
             ),
-            prewarm_enabled: is_true(get(kernel_routing.get("inference"), "prewarm_enabled")),
+            prewarm_enabled: prewarm_enabled(&kernel_routing),
             shm: shm_block,
             mode_b_builder_profile: b_profile.to_string(),
             kernel_supports_mode_b_adaptive: supports_b,
@@ -1524,6 +1534,7 @@ pub fn plan_kernel_config(
         claude,
         private_dirs,
         accept_native_setup,
+        keeps_guest_identity,
     }
 }
 
@@ -2139,6 +2150,10 @@ mod tests {
     }
 
     fn plan_for(vm: &JsValue, baked_kernel: bool) -> JsObject {
+        kernel_plan_for(vm, baked_kernel).config
+    }
+
+    fn kernel_plan_for(vm: &JsValue, baked_kernel: bool) -> KernelPlan {
         let env = SlotEnv::default();
         let ctx = KernelCtx {
             project_root: "/nonexistent-vm2-kernel-config",
@@ -2162,7 +2177,7 @@ mod tests {
             routing: Some(JsValue::Object(JsObject::new())),
             ..KernelOpts::default()
         };
-        plan_kernel_config(&ctx, vm, vm, &JsObject::new(), "tok", &opts).config
+        plan_kernel_config(&ctx, vm, vm, &JsObject::new(), "tok", &opts)
     }
 
     fn slot(extra: &[(&str, JsValue)]) -> JsValue {
@@ -2233,5 +2248,11 @@ mod tests {
                 .and_then(|t| t.get("identity"))
                 .is_none()
         );
+
+        assert!(kernel_plan_for(&crag(&[]), true).keeps_guest_identity);
+        assert!(
+            !kernel_plan_for(&crag(&[("computer_os", "macos".into())]), true).keeps_guest_identity
+        );
+        assert!(!kernel_plan_for(&crag(&[]), false).keeps_guest_identity);
     }
 }

@@ -1,3 +1,4 @@
+import { memo } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { UsageLogFilters } from '@/types/panel-usage-logs'
 import { BarChart3 } from 'lucide-react'
@@ -41,7 +42,11 @@ function Tile({
  * 当前筛选下的聚合（hub `UsageLogsStatsPanel`）。屏蔽非 auth 类或钻取错误类时
  * 后端只聚合最近 5000 条命中行，所以文案不宣称「全部」。
  */
-export function UsageLogsStatsPanel({ filters }: { filters: UsageLogFilters }) {
+export const UsageLogsStatsPanel = memo(function UsageLogsStatsPanel({
+  filters,
+}: {
+  filters: UsageLogFilters
+}) {
   const { data, isLoading, error, isPlaceholderData } = useQuery(
     usageLogsSummaryQueryOptions(filters)
   )
@@ -125,4 +130,4 @@ export function UsageLogsStatsPanel({ filters }: { filters: UsageLogFilters }) {
       </div>
     </div>
   )
-}
+})

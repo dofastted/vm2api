@@ -106,7 +106,7 @@ fn wrap(id: &str) -> Value {
 struct Panel {
     root: PathBuf,
     /// Per slot: what the job reports instead of installing.
-    refusals: Mutex<BTreeMap<String, &'static str>>,
+    replies: Mutex<BTreeMap<String, Value>>,
     calls: Mutex<Vec<(String, Value)>>,
     items: Mutex<Vec<Value>>,
 }
@@ -115,7 +115,7 @@ struct Panel {
 async fn serve(fixture: &Fixture) -> (Arc<Panel>, SlotEnv) {
     let panel = Arc::new(Panel {
         root: fixture.0.clone(),
-        refusals: Mutex::default(),
+        replies: Mutex::default(),
         calls: Mutex::default(),
         items: Mutex::default(),
     });
@@ -137,8 +137,8 @@ async fn serve(fixture: &Fixture) -> (Arc<Panel>, SlotEnv) {
                     .iter()
                     .map(|target| {
                         let id = target["id"].as_str().unwrap();
-                        if let Some(code) = p.refusals.lock().get(id) {
-                            return json!({ "id": id, "ok": false, "code": code });
+                        if let Some(reply) = p.replies.lock().get(id) {
+                            return reply.clone();
                         }
                         let dir = p.root.join("vms").join(id).join("cli-home/.kin/crag-v2");
                         let _ = fs::remove_dir_all(&dir);
@@ -343,10 +343,10 @@ async fn newer_slots_are_kept_unless_a_version_is_asked_for() {
 async fn a_busy_slot_is_deferred_and_a_refused_one_fails_the_update() {
     let fixture = Fixture::new(&[crag("vm-busy", "running"), crag("vm-idle", "stopped")]);
     let (panel, env) = serve(&fixture).await;
-    panel
-        .refusals
-        .lock()
-        .insert("vm-busy".into(), "crag_slot_not_idle");
+    panel.replies.lock().insert(
+        "vm-busy".into(),
+        json!({ "id": "vm-busy", "ok": false, "code": "crag_slot_not_idle" }),
+    );
     let report = run_update(&fixture, &env, &[], &running(&[CORE]))
         .await
         .unwrap();
@@ -355,15 +355,64 @@ async fn a_busy_slot_is_deferred_and_a_refused_one_fails_the_update() {
     assert_eq!(item(&report, "vm-busy")["deferred"], true);
     assert_eq!(item(&report, "vm-idle")["ok"], true);
 
-    panel
-        .refusals
-        .lock()
-        .insert("vm-busy".into(), "node_not_ready");
+    panel.replies.lock().insert(
+        "vm-busy".into(),
+        json!({ "id": "vm-busy", "ok": false, "code": "node_not_ready" }),
+    );
     let error = run_update(&fixture, &env, &[], &running(&[CORE]))
         .await
         .unwrap_err();
     assert_eq!(error, "crag_install_failed:vm-busy:node_not_ready");
     assert!(!fixture.locked());
+}
+
+#[tokio::test]
+async fn an_error_slot_is_deferred_until_it_recovers() {
+    let fixture = Fixture::new(&[crag("vm-error", "error"), crag("vm-live", "running")]);
+    fixture.install("vm-error", "5.0.2");
+    let (panel, env) = serve(&fixture).await;
+    panel.replies.lock().insert(
+        "vm-error".into(),
+        json!({ "id": "vm-error", "ok": true, "skipped": true, "code": "slot_stopped_preserved" }),
+    );
+    let fake = running(&[CORE]);
+    let report = run_update(&fixture, &env, &[], &fake).await.unwrap();
+    assert_eq!(targets(&panel), ["vm-live"]);
+    assert_eq!(fixture.version("vm-live"), "5.0.3");
+    assert_eq!(fixture.version("vm-error"), "5.0.2");
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["partial"], true);
+    assert_eq!(report["deferred"], json!(["vm-error"]));
+    let row = item(&report, "vm-error");
+    assert_eq!(row["status"], "error");
+    assert_eq!(row["ok"], false);
+    assert_eq!(row["deferred"], true);
+    assert_eq!(row["reason"], "slot_status_unsupported");
+
+    fixture.record(&crag("vm-error", "stopped"));
+    panel.replies.lock().clear();
+    panel.calls.lock().clear();
+    run_update(&fixture, &env, &[], &fake).await.unwrap();
+    assert_eq!(targets(&panel), ["vm-error"]);
+    assert_eq!(fixture.version("vm-error"), "5.0.3");
+}
+
+#[tokio::test]
+async fn a_wrong_payload_tag_still_fails_with_a_paused_slot() {
+    let mut paused = crag("vm-paused", "paused");
+    paused["runtime"] = json!({ "arch": "arm64" });
+    paused["node_id"] = json!("node-one");
+    let fixture = Fixture::new(&[paused, crag("vm-live", "running")]);
+    let (panel, env) = serve(&fixture).await;
+    panel.replies.lock().insert(
+        "vm-live".into(),
+        json!({ "id": "vm-live", "ok": true, "payload_tag": "payload-2026.12.01-crag-5.0.0" }),
+    );
+    let fake = running(&[CORE]);
+    let error = run_update(&fixture, &env, &[], &fake).await.unwrap_err();
+    assert_eq!(error, "crag_install_failed:vm-live:crag_payload_changed");
+    assert!(fake.pulled.lock().is_empty());
+    assert_eq!(targets(&panel), ["vm-live"]);
 }
 
 #[tokio::test]

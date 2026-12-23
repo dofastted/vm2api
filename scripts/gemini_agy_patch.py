@@ -35,6 +35,7 @@ BAK = ".agybak"
 CHUNK_SIZE = 1 << 20
 
 # Official Linux amd64 Antigravity CLI 1.5.9 digests (unpatched & eligibility-patched).
+SIGNED_AGY_VERSION = "1.5.9"
 AGY_UNPATCHED_SHA256 = (
     "39816d49d5ab92229952987225c23ea3fed7580699dcb4a444e0388e0ac1ce43"
 )
@@ -113,6 +114,31 @@ def agy_version_ge(actual: str | None, minimum: str | None) -> bool | None:
     return cur >= req
 
 
+def _check_signed_agy_digest(digest):
+    # The signed releases bundle 1.5.9, which has no standalone download pin.
+    if not (isinstance(digest, str) and digest in (AGY_UNPATCHED_SHA256, AGY_PATCHED_SHA256)):
+        raise PayloadError("unsupported signed Gemini agy SHA-256; check the original payload")
+
+
+def signed_agy_member(manifest):
+    """Schema 1 ships its own agy. Encrypted CRAG manifests bind it dynamically."""
+    if not isinstance(manifest, dict) or manifest.get("schema") != 1:
+        return None
+    if manifest.get("family") == "crag" and manifest.get("encrypted") is True:
+        return None
+    files = manifest.get("files")
+    if not isinstance(files, list):
+        raise ValueError("signed Gemini manifest missing files[] for agy")
+    entries = [entry for entry in files if isinstance(entry, dict) and entry.get("name") == "agy"]
+    if len(entries) != 1:
+        raise ValueError("signed Gemini manifest must list exactly one agy")
+    member = entries[0]
+    _check_signed_agy_digest(member.get("sha256"))
+    if type(member.get("size")) is not int or not 0 < member["size"] <= _MEMBER_LIMIT:
+        raise ValueError("invalid signed Gemini agy size")
+    return {"name": "agy", "sha256": member["sha256"], "size": member["size"]}
+
+
 def resolve_payload_agy_requirement(
     manifest,
     *,
@@ -132,6 +158,10 @@ def resolve_payload_agy_requirement(
             if isinstance(raw_min, str) and parse_agy_semver(raw_min) is not None:
                 min_version = raw_min.strip()
                 break
+        if signed_agy_member(manifest) is not None:
+            if min_version and not agy_version_ge(SIGNED_AGY_VERSION, min_version):
+                raise ValueError(f"signed agy {SIGNED_AGY_VERSION} is below payload min_agy_version {min_version}")
+            return min_version, SIGNED_AGY_VERSION
         for raw_pref in (
             manifest.get("calibrated_agy_version"),
             proto_caps.get("calibrated_agy_version"),
@@ -1034,11 +1064,22 @@ def _read_signed_payload(source, public_key_pem):
             type(size) is not int
             or not 0 < size <= _MEMBER_LIMIT
             or not _is_hex64(entry.get("sha256"))
-            or (name == "agy" and entry["sha256"] not in (AGY_UNPATCHED_SHA256, AGY_PATCHED_SHA256))
         ):
             raise PayloadError("gemini_payload_invalid_manifest")
+        if name == "agy":
+            _check_signed_agy_digest(entry["sha256"])
         files.append({"name": name, "sha256": entry["sha256"], "size": size, "mode": mode})
     return manifest["version"], files, [("manifest.json", manifest_bytes), ("manifest.sig", signature)]
+
+
+def matches_payload_member(member, actual, total):
+    if member.get("size") is not None and total != member["size"]:
+        return False
+    return actual == member["sha256"] or (
+        member["name"] == "agy"
+        and member["sha256"] == AGY_UNPATCHED_SHA256
+        and actual == AGY_PATCHED_SHA256
+    )
 
 
 def _check_member(source, member, destination=None):
@@ -1062,15 +1103,7 @@ def _check_member(source, member, destination=None):
                 output.close()
     if member.get("dynamic"):
         return
-    actual = digest.hexdigest()
-    patched = (
-        member["name"] == "agy"
-        and member["sha256"] == AGY_UNPATCHED_SHA256
-        and actual == AGY_PATCHED_SHA256
-    )
-    if (member.get("size") is not None and total != member["size"]) or (
-        actual != member["sha256"] and not patched
-    ):
+    if not matches_payload_member(member, digest.hexdigest(), total):
         raise PayloadError("gemini_payload_member_mismatch")
 
 
@@ -1139,6 +1172,7 @@ def main(argv=None) -> int:
         "action", choices=("status", "patch", "restore", "verify-payload", "install-payload")
     )
     parser.add_argument("--path", type=Path, default=None, help="Full path to agy / agy.exe")
+    parser.add_argument("--payload-manifest", type=Path, help="Check the signed payload's bundled agy")
     parser.add_argument("--source", type=Path, help="Payload directory to verify or install")
     parser.add_argument("--dest", type=Path, help="Install destination (install-payload)")
     parser.add_argument("--public-key", type=Path, help="Payload signer PEM")
@@ -1161,6 +1195,21 @@ def main(argv=None) -> int:
 
     target = args.path if args.path is not None else _default_agy_path()
     if args.action == "status":
+        if args.payload_manifest is not None:
+            try:
+                member = signed_agy_member(json.loads(_read_member(args.payload_manifest, 65536)))
+                if member is not None:
+                    if target.name != "agy" or not os.access(target, os.X_OK):
+                        raise ValueError("expected executable bundled agy")
+                    _check_member(target.parent, member)
+                    if args.json:
+                        print(json.dumps({"state": "signed", "version": SIGNED_AGY_VERSION}))
+                    else:
+                        print(f"Verified bundled agy {SIGNED_AGY_VERSION}")
+                    return 0
+            except (OSError, ValueError, RecursionError) as exc:
+                print(f"Cannot verify bundled agy: {exc}", file=sys.stderr)
+                return 2
         info = inspect_agy_patch(target)
         if args.json:
             print(json.dumps(info, separators=(",", ":")))

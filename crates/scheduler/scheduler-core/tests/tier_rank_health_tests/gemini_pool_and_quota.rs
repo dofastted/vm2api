@@ -994,7 +994,7 @@ pub(super) async fn gemini_explicit_star_quota_exhausted_cools_entire_node_acros
 // ---------------------------------------------------------------------------------------------
 // Gemini scheduler alignment with Anthropic SSOT:
 // - 20-concurrency capacity survives 5 concurrent transient 503/429 faults with 15+ free seats
-// - held_seats (300s) + idle_first dispersion + continuing_node_keys("gemini")
+// - idle_first dispersion (300s) + continuing_node_keys("gemini")
 // - 20-concurrency multi-round mixed workload (zero leaks, zero pool deadlock)
 // - ControlPlane dynamic telemetry passthrough until DataPlane natively reports
 // ---------------------------------------------------------------------------------------------
@@ -1312,7 +1312,7 @@ pub(super) async fn gemini_20_capacity_5_concurrent_transient_errors_never_lock_
     assert_eq!(err_qe.code(), ErrorCode::PoolExhausted);
 }
 
-pub(super) async fn gemini_held_seats_idle_first_dispersion_and_continuing_node_keys() {
+pub(super) async fn gemini_idle_first_dispersion_and_continuing_node_keys() {
     let mut g1 = node_cfg("gemini_env:g1", "g1", 8, 10, 5, 16);
     g1.node_type = NodeType::GeminiEnv;
     g1.provider = Provider::Google;
@@ -1347,7 +1347,7 @@ pub(super) async fn gemini_held_seats_idle_first_dispersion_and_continuing_node_
         r
     };
 
-    // 1. Session S1 acquires, commits, and completes turn 1 -> holds seat for 300s on first node.
+    // 1. Session S1 acquires, commits, and completes turn 1 on the first node.
     let s1_t1 = eng.acquire(gem_req("s1_t1", "sess_gem_1")).await.unwrap();
     let home_node = s1_t1.selected_node.node_key.clone();
     eng.commit(CommitRequest {
@@ -1358,30 +1358,23 @@ pub(super) async fn gemini_held_seats_idle_first_dispersion_and_continuing_node_
     let live = eng.live_snapshot();
     let home_live = live.nodes.iter().find(|n| n.node_key == home_node).unwrap();
     assert_eq!(
-        home_live.active_sessions, 1,
-        "committed Gemini turn with 300s idle window must retain 1 held_seat"
+        home_live.active_sessions, 0,
+        "an idle session takes no seat"
     );
-    assert!(
-        home_live
-            .sessions
-            .iter()
-            .any(|s| s.session_id == "sess_gem_1" && s.held_until_ms.is_some()),
-        "held_seat entry must carry held_until_ms for sess_gem_1, got {:?}",
-        home_live.sessions
-    );
+    assert!(home_live.sessions.is_empty(), "{:?}", home_live.sessions);
 
     // 2. Unbound new Session S2 arrives within 300s -> idle_first disperses to the OTHER idle node!
     let s2_t1 = eng.acquire(gem_req("s2_t1", "sess_gem_2")).await.unwrap();
     assert_ne!(
         s2_t1.selected_node.node_key, home_node,
-        "idle_first must disperse new Gemini session to idle account instead of piling onto held_seat home"
+        "idle_first must disperse new Gemini session to idle account instead of piling onto the recent home"
     );
     eng.commit(CommitRequest {
         lease_id: s2_t1.lease_id.clone(),
     });
     release_ok(&eng, &s2_t1.lease_id);
 
-    // 3. Session S1 turn 2 sticks back to its original home node via held seat / sticky binding.
+    // 3. Session S1 turn 2 sticks back to its original home node via its sticky binding.
     let mut s1_t2_req = gem_req("s1_t2", "sess_gem_1");
     s1_t2_req.continuing_node_keys =
         eng.continuing_node_keys_for_session("sess_gem_1", Some("gemini"));

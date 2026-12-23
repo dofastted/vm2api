@@ -39,7 +39,7 @@ export function TooltipButton({
   contentClassName?: string
   buttonClassName?: string
   dataSlot?: string
-  onClick?: () => void
+  onClick?: (event: React.MouseEvent<HTMLButtonElement>) => void
   children: React.ReactNode
 }) {
   const btn = (
@@ -206,7 +206,7 @@ export function ModelDisplayWithRedirect({
   onRedirectClick,
 }: {
   row: UsageLogRow
-  onRedirectClick: () => void
+  onRedirectClick: (event: React.MouseEvent<HTMLButtonElement>) => void
 }) {
   const audit = resolveModelAuditDisplay(row)
   const model = audit.primaryBillingModel

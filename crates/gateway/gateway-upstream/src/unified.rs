@@ -156,7 +156,8 @@ use crate::pricing::{
     UnifiedPricingInput, advisor_usage_from_iterations_json, should_force_sync_flush_for_request,
 };
 use crate::quota_headers::{
-    apply_upstream_response_telemetry, classify_gemini_canonical_error_with_raw,
+    IMAGE_GENERATION_BLOCKED, apply_upstream_response_telemetry,
+    classify_gemini_canonical_error_with_raw, classify_gemini_provider_response,
     classify_gemini_upstream_response, classify_upstream_http_response, is_codex_token_expired_401,
     parse_retry_after_sec, should_failover_header_or_body, to_scheduler_quota_headers,
     to_scheduler_quota_headers_with_context,
@@ -312,7 +313,7 @@ pub use request_prep::{
     UnifiedRequestContext, apply_persona_hide_to_flat_usage, build_gemini_waf_config_from_routing,
     build_redactor_from_routing, classify_model_family_and_virtual_pool,
     classify_model_family_for_request, extract_pinned_vm_id, is_count_tokens_enabled,
-    is_panel_diagnostics_request, native_interactions_mask_enabled,
+    is_panel_diagnostics_request, native_interactions_mask_enabled, request_vendor,
     resolve_gemini_transport_override,
 };
 use request_prep::{
@@ -1721,8 +1722,20 @@ impl FailoverRunner {
                     || (codex_response_owner.is_none() && !single_slot)
                     || raw_previous.is_none()
                     || changed);
+            // Redaction placeholders are scoped to one attempt. Only expanded history
+            // can share the current turn's restoration map, even on the same account.
+            let missing_redaction_history = redaction_enabled
+                && raw_previous.is_some()
+                && matches!(
+                    target_channel,
+                    TargetChannel::CodexOAuth
+                        | TargetChannel::ApiDirect(
+                            WireProtocol::OpenAiResponses | WireProtocol::OpenAiChat
+                        )
+                );
             // Warmup IDs exist only in this process. History can expire during admission.
             if unsafe_raw
+                || missing_redaction_history
                 || raw_previous.is_some_and(|id| {
                     id.trim()
                         .starts_with(PreviousResponseStore::WS_WARMUP_PREFIX)
@@ -1935,6 +1948,7 @@ impl FailoverRunner {
                 };
 
                 let attempt_prep::PreparedAttemptDraft {
+                    mut history,
                     draft,
                     is_gemini_compact,
                     attempt_continuation_binding,
@@ -1949,6 +1963,29 @@ impl FailoverRunner {
                 } = match self
                     .prepare_attempt_draft(
                         attempt_prep::AttemptPrepInput {
+                            explicit_history_session: effective_pre_session_id
+                                .as_deref()
+                                .filter(|_| {
+                                    matches!(
+                                        effective_session_id_source.as_deref(),
+                                        Some("explicit" | "explicit_cache")
+                                    )
+                                })
+                                .or_else(|| {
+                                    if let Some(id) = ctx
+                                        .headers
+                                        .get("x-opencode-session")
+                                        .and_then(|v| v.to_str().ok())
+                                        .filter(|id| !id.trim().is_empty())
+                                    {
+                                        return Some(id);
+                                    }
+                                    let value =
+                                        ctx.headers.get("x-client-request-id")?.to_str().ok()?;
+                                    uuid::Uuid::parse_str(value.strip_prefix("session-")?)
+                                        .ok()
+                                        .map(|_| value)
+                                }),
                             ctx: &ctx,
                             parsed_inbound: &parsed_inbound,
                             inbound_proto,
@@ -2029,7 +2066,7 @@ impl FailoverRunner {
                         effective_pre_session_id.as_deref(),
                         acquired.stood_in,
                         stable_epoch_generation,
-                        log_cfg.capture_outbound,
+                        log_cfg.capture_outbound && !history.as_ref().is_some_and(|ticket|ticket.restored),
                         resolved_cache_ttl,
                         &acquired.prompt_policy,
                         turn_binding,
@@ -2816,6 +2853,20 @@ impl FailoverRunner {
                         }
                     }
                     let err_text = String::from_utf8_lossy(&err_bytes).into_owned();
+                    // Passive telemetry can lock an account before failover classification.
+                    // Keep model text out of both that path and the reactive 400 retries.
+                    let crag_class = (target_channel == TargetChannel::GeminiCrag).then(|| {
+                        classify_gemini_upstream_response(
+                            up_status,
+                            &up_headers,
+                            Some(&err_text),
+                            self.engine().now_ms(),
+                        )
+                    });
+                    let image_blocked = crag_class
+                        .as_ref()
+                        .is_some_and(|class| class.reason == IMAGE_GENERATION_BLOCKED);
+                    let diagnostic_body = (!image_blocked).then_some(err_text.as_str());
                     let codex_quota = if target_channel == TargetChannel::CodexOAuth {
                         self.apply_codex_response(
                             node.node_key.clone(),
@@ -2831,7 +2882,7 @@ impl FailoverRunner {
                             node.node_key.clone(),
                             up_status,
                             &up_headers,
-                            Some(&err_text),
+                            diagnostic_body,
                         );
                         None
                     };
@@ -3054,6 +3105,7 @@ impl FailoverRunner {
                     // deployed CRAGGemini binaries without kernel-level retry): progressively trim
                     // middle history + oversized texts and retry on the same slot up to 2 times.
                     if target_channel == TargetChannel::GeminiCrag
+                        && !image_blocked
                         && is_gemini_compact
                         && gemini_compact_trim_pass < 2
                         && matches!(
@@ -3078,6 +3130,7 @@ impl FailoverRunner {
                     // stale session state on `base_conv_id`). Never sends `x-craggemini-session-reset`
                     // and never clears sibling continuation bindings — isolates onto `cs_<branch>`.
                     if target_channel == TargetChannel::GeminiCrag
+                        && !image_blocked
                         && !is_gemini_compact
                         && !is_ephemeral_probe
                         && gemini_state_mismatch_retry_salt.is_none()
@@ -3109,11 +3162,12 @@ impl FailoverRunner {
                         continue;
                     }
 
-                    let is_ctx_overflow_precheck = is_context_length_exceeded_message(&err_text);
+                    let is_ctx_overflow =
+                        diagnostic_body.is_some_and(is_context_length_exceeded_message);
                     if target_channel == TargetChannel::GoogleAiPlan
                         && allow_fallback_to_crag
                         && !auto_fallback_to_crag_used
-                        && !is_ctx_overflow_precheck
+                        && !is_ctx_overflow
                     {
                         tracing::warn!(
                             request_id = %ctx.request_id,
@@ -3134,7 +3188,9 @@ impl FailoverRunner {
                     );
                     let mut gap_cooldown_scope: Option<CompactString> = None;
                     let mut gap_classified_message: Option<String> = None;
-                    let mut class = if target_channel == TargetChannel::GoogleAiPlan {
+                    let mut class = if let Some(class) = crag_class {
+                        class
+                    } else if target_channel == TargetChannel::GoogleAiPlan {
                         let classified = classify_google_interactions_error(
                             up_status.as_u16(),
                             &up_headers,
@@ -3185,7 +3241,7 @@ impl FailoverRunner {
                                 "google_ai_plan_ineligible",
                             ),
                             GoogleInteractionsErrorKind::Other => {
-                                let base = classify_gemini_upstream_response(
+                                let base = classify_gemini_provider_response(
                                     up_status,
                                     &up_headers,
                                     Some(&err_text),
@@ -3214,7 +3270,7 @@ impl FailoverRunner {
                             ..Default::default()
                         }
                     } else if is_gemini_channel {
-                        classify_gemini_upstream_response(
+                        classify_gemini_provider_response(
                             up_status,
                             &up_headers,
                             Some(&err_text),
@@ -3279,7 +3335,7 @@ impl FailoverRunner {
                     let exempt_gemini_429_attempt_err = target_channel == TargetChannel::GeminiCrag
                         && up_status == StatusCode::TOO_MANY_REQUESTS
                         && !gemini_ban_eligible_429;
-                    if !exempt_gemini_429_attempt_err {
+                    if !exempt_gemini_429_attempt_err && !image_blocked {
                         if let Some(obs) = self.observability() {
                             let prov = match target_channel {
                                 TargetChannel::CodexOAuth
@@ -3356,7 +3412,6 @@ impl FailoverRunner {
                             ));
                         }
                     }
-                    let is_ctx_overflow = is_context_length_exceeded_message(&err_text);
                     let sub_key_retryable = !is_ctx_overflow
                         && (class.retryable
                             || up_status == StatusCode::UNAUTHORIZED
@@ -3469,6 +3524,7 @@ impl FailoverRunner {
                         );
                     let mut replaced_with_400_copy = false;
                     if matches!(up_status.as_u16(), 400 | 403 | 422)
+                        && !image_blocked
                         && !is_ctx_overflow
                         && !canonical.retryable
                         && !audio_unsupported
@@ -3602,7 +3658,7 @@ impl FailoverRunner {
                     } else {
                         to_scheduler_quota_headers_with_context(
                             &up_headers,
-                            Some(&err_text),
+                            diagnostic_body,
                             self.engine().now_ms(),
                         )
                     };
@@ -3616,7 +3672,9 @@ impl FailoverRunner {
                             class.error_class
                         };
                     let pending = PendingAttemptFailure {
-                        scheduler_signature: if audio_unsupported {
+                        scheduler_signature: if image_blocked {
+                            Some(class.reason.clone())
+                        } else if audio_unsupported {
                             Some(CODEX_AUDIO_UNSUPPORTED_SIGNATURE.into())
                         } else {
                             account_model_unsupported.then(|| {
@@ -3910,6 +3968,9 @@ impl FailoverRunner {
                                     // request clock (queue wait + earlier attempts + the whole response).
                                     // Report no TTFT, so a long non-streaming job cannot look like a slow
                                     // node in the quality EWMA and trip the sticky escape.
+                                    if let Some(ticket) = history.take() {
+                                        ticket.commit(native.usage);
+                                    }
                                     let _ = guard.release_ok(None, None, quota_hdrs);
                                 }
                                 let rendered = self
@@ -4109,6 +4170,9 @@ impl FailoverRunner {
                                 // request clock (queue wait + earlier attempts + the whole response).
                                 // Report no TTFT, so a long non-streaming job cannot look like a slow
                                 // node in the quality EWMA and trip the sticky escape.
+                                if let Some(ticket) = history.take() {
+                                    ticket.commit(collected.usage);
+                                }
                                 let _ = guard.release_ok(None, None, quota_hdrs);
                             }
                             let rendered = self
@@ -4178,7 +4242,14 @@ impl FailoverRunner {
                         }
                         Err(err) => {
                             cancel_state.reset_attempt_observed_billing();
+                            let image_failure = PendingAttemptFailure::from_craggemini_image_error(
+                                target_channel,
+                                &err,
+                                decoder.gemini_last_error_json(),
+                                quota_hdrs.clone(),
+                            );
                             if target_channel == TargetChannel::GeminiCrag
+                                && image_failure.is_none()
                                 && !is_gemini_compact
                                 && !is_ephemeral_probe
                                 && gemini_state_mismatch_retry_salt.is_none()
@@ -4320,11 +4391,15 @@ impl FailoverRunner {
                                     )
                                 })
                                 .flatten();
-                            let mut pending = if matches!(
+                            let mut pending = if let Some(failure) = image_failure {
+                                failure
+                            } else if matches!(
                                 target_channel,
                                 TargetChannel::GeminiCrag
                                     | TargetChannel::ApiDirect(WireProtocol::Gemini)
-                            ) {
+                            ) || (target_channel == TargetChannel::GoogleAiPlan
+                                && err.status == 503)
+                            {
                                 PendingAttemptFailure::from_gemini_canonical(
                                     err,
                                     quota_hdrs.clone(),
@@ -4997,6 +5072,7 @@ impl FailoverRunner {
                         let raw_logged_usage_account_id = logged_usage_account_id.clone();
                         tokio::spawn(stream_tasks::run_raw_sse_stream_task(
                             stream_tasks::RawSseStreamTaskArgs {
+                                history,
                                 stream_inflight,
                                 inflight_guard,
                                 log_engine,
@@ -5093,7 +5169,14 @@ impl FailoverRunner {
                         Ok(v) => v,
                         Err(err) => {
                             cancel_state.reset_attempt_observed_billing();
+                            let image_failure = PendingAttemptFailure::from_craggemini_image_error(
+                                target_channel,
+                                &err,
+                                decoder.gemini_last_error_json(),
+                                quota_hdrs.clone(),
+                            );
                             if target_channel == TargetChannel::GeminiCrag
+                                && image_failure.is_none()
                                 && !is_gemini_compact
                                 && !is_ephemeral_probe
                                 && gemini_state_mismatch_retry_salt.is_none()
@@ -5258,11 +5341,15 @@ impl FailoverRunner {
                                     )));
                                 });
                             }
-                            let mut pending = if matches!(
+                            let mut pending = if let Some(failure) = image_failure {
+                                failure
+                            } else if matches!(
                                 target_channel,
                                 TargetChannel::GeminiCrag
                                     | TargetChannel::ApiDirect(WireProtocol::Gemini)
-                            ) {
+                            ) || (target_channel == TargetChannel::GoogleAiPlan
+                                && err.status == 503)
+                            {
                                 PendingAttemptFailure::from_gemini_canonical(
                                     err,
                                     quota_hdrs.clone(),
@@ -5563,6 +5650,7 @@ impl FailoverRunner {
                         });
                     tokio::spawn(stream_tasks::run_decoded_stream_task(
                         stream_tasks::DecodedStreamTaskArgs {
+                            history,
                             stream_inflight,
                             up_stream,
                             inflight_guard,

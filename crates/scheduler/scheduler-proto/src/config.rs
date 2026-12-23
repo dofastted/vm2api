@@ -860,6 +860,9 @@ pub struct NodeCapacityConfig {
     pub max_subagents_per_session: Option<u32>,
     #[serde(default)]
     pub max_rpm: Option<u32>,
+    /// Requests that sessions returning to this node may run above its limits.
+    #[serde(default)]
+    pub sticky_overflow: u32,
 }
 
 impl Default for NodeCapacityConfig {
@@ -870,6 +873,7 @@ impl Default for NodeCapacityConfig {
             max_primary_sessions: None,
             max_subagents_per_session: None,
             max_rpm: None,
+            sticky_overflow: 0,
         }
     }
 }

@@ -447,7 +447,7 @@ describe('Gemini account presentation', () => {
     )
     expect(
       geminiInferenceErrorAction('gemini_native_worker_unavailable')
-    ).toContain('Gemini 维护')
+    ).toContain('设置 › Google › 宿主')
     expect(
       geminiInferenceErrorAction('gemini_authorization_unavailable')
     ).toContain('授权进程')
@@ -485,7 +485,7 @@ describe('Gemini account presentation', () => {
       })
     ).toMatchObject({
       label: expect.stringContaining('UNSUPPORTED_CLIENT'),
-      action: expect.stringContaining('设置 → Gemini 维护'),
+      action: expect.stringContaining('设置 › Google › 宿主'),
       validationUrl: null,
       advisory: false,
     })

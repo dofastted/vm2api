@@ -24,15 +24,15 @@ if redis.call('GET',KEYS[1]) ~= ARGV[1] then return -1 end
 local limit=redis.call('HGET',KEYS[2],'limit')
 if limit and limit ~= ARGV[2] then return -2 end
 if redis.call('HEXISTS',KEYS[2],ARGV[3]) == 1 then return 1 end
-if redis.call('HLEN',KEYS[2]) > tonumber(ARGV[2]) then return 0 end
+if redis.call('HLEN',KEYS[2]) > tonumber(ARGV[2])+tonumber(ARGV[4] or 0) then return 0 end
 if #ARGV[3]==64 then
     local request=string.sub(ARGV[3],1,32)
     if redis.call('HSETNX',KEYS[3],request,ARGV[3]) == 0 then return -3 end
 end
 redis.call('HSET',KEYS[2],'limit',ARGV[2],ARGV[3],1)
-if ARGV[4] and redis.call('HLEN',KEYS[2]) == tonumber(ARGV[2])+1 then
-    if ARGV[4] == 'last' then return 2 end
-    redis.call('PUBLISH',ARGV[4],ARGV[2]..':'..ARGV[5])
+if ARGV[5] and redis.call('HLEN',KEYS[2]) == tonumber(ARGV[2])+1 then
+    if ARGV[5] == 'last' then return 2 end
+    redis.call('PUBLISH',ARGV[5],ARGV[2]..':'..ARGV[6])
 end
 return 1
 "#;
@@ -393,17 +393,21 @@ impl ExecutionBoard for Board {
     }
 
     fn claim<'a>(&'a self, node: &'a NodeKey, capacity: u32) -> Claim<'a> {
-        self.claim_for_request(node, capacity, "")
+        self.claim_for_request(node, capacity, 0, "")
     }
 
     fn claim_for_request<'a>(
         &'a self,
         node: &'a NodeKey,
         capacity: u32,
+        overflow: u32,
         request_id: &'a str,
     ) -> Claim<'a> {
         Box::pin(async move {
-            let version = {
+            // Hints only know the ordinary limit. A returning session always asks Redis.
+            let version = if overflow > 0 {
+                Some(0)
+            } else {
                 let mut hints = self.hints.lock();
                 let version = hints.begin(node, capacity);
                 if version.is_none() && hints.nodes.get(node).is_some_and(|h| h.saturated) {
@@ -451,7 +455,8 @@ impl ExecutionBoard for Board {
                 .arg(format!("{}:owners", self.namespace))
                 .arg(&self.epoch)
                 .arg(capacity)
-                .arg(&owner);
+                .arg(&owner)
+                .arg(overflow);
             if let Some(topic) = &self.full_topic {
                 cmd.arg(topic).arg(node.as_str());
             } else if self.last_grant {

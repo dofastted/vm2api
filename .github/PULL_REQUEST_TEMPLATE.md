@@ -26,7 +26,7 @@ with the dropdown above — there is no need to reopen the PR.
 <!--
 写实际跑过的命令和结果，例如：
 
-- 后端 `npm run test:ci`，加上本次改动涉及的测试文件
+- 后端 `npm run test:repo` 与本次改动涉及的 `cargo test`
 - 前端 `pnpm -C web test:ci`、TypeScript 检查与生产构建
 - 改动文件的格式检查（方法见 docs/FORMAT.md）
 

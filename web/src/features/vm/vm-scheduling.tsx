@@ -631,7 +631,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
               {codex ? null : (
                 <KnobRow
                   label='会话占位上限'
-                  desc='控制每台 VM 的会话占位数。已成功对话在空闲窗口内保持粘性占座，新会话优先分配到有空闲会话占位的实例，全池满座时按最久未活动（LRU）挤出空闲占座；主会话与子代理共享一个会话占位。'
+                  desc='控制每台 VM 的会话占位数。只有正在执行的会话占位，结束后立即释放；老会话回到原实例时可以超过上限，超出个数按套餐默认值。主会话与子代理共享一个会话占位。'
                   inheritedText={String(inherited?.session_slots ?? '—')}
                   own={draft.seats.own}
                   onOwnChange={(own) =>
@@ -748,7 +748,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
               {codex ? (
                 <KnobRow
                   label='活跃对话窗口上限'
-                  desc='每个 OpenAI 账号同时保留的活跃对话窗口；0 表示不限。'
+                  desc='每个 OpenAI 账号同时保留的活跃对话窗口；0 表示不限。窗口满了只拦新会话，老会话回来可以超出，个数和执行位相同。'
                   inheritedText={
                     inherited ? String(inherited.max_sessions || '不限') : '—'
                   }

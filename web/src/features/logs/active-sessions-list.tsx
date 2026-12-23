@@ -1,4 +1,4 @@
-import { type CSSProperties, useState } from 'react'
+import { type CSSProperties, memo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { ActiveSession } from '@/types/panel-usage-logs'
 import {
@@ -23,6 +23,8 @@ import { providerDotClass, slotCodeFromLog } from './log-display'
 import { activeSessionsQueryOptions } from './queries'
 
 const LS_OPEN = 'kin_logs_sessions_open'
+const EXPANDED_POLL_MS = 5000
+const COLLAPSED_POLL_MS = 30_000
 
 function readInitialOpen(defaultOpen?: boolean): boolean {
   if (defaultOpen !== undefined) return defaultOpen
@@ -206,7 +208,7 @@ function SessionListItem({
  * 近 5 分钟有请求（含进行中请求）的活跃会话列表。
  * 轮询行为严格尊重页面自动刷新开关；点击会话条目按该会话筛选日志。
  */
-export function ActiveSessionsList({
+export const ActiveSessionsList = memo(function ActiveSessionsList({
   maxHeight = '200px',
   autoRefreshEnabled = true,
   defaultOpen,
@@ -219,7 +221,10 @@ export function ActiveSessionsList({
 }) {
   const [open, setOpen] = useState(() => readInitialOpen(defaultOpen))
   const { data, isLoading, isError, error } = useQuery(
-    activeSessionsQueryOptions(autoRefreshEnabled)
+    activeSessionsQueryOptions(
+      autoRefreshEnabled,
+      open ? EXPANDED_POLL_MS : COLLAPSED_POLL_MS
+    )
   )
   const sessions = conversationsFirst(data?.sessions ?? [])
   const inProgressCount = sessions.reduce(
@@ -326,4 +331,4 @@ export function ActiveSessionsList({
       </CollapsibleContent>
     </Collapsible>
   )
-}
+})

@@ -356,9 +356,8 @@ export function vmSessionOccupancy(vm: Vm): VmSessionOccupancy | null {
   }
   if (isCodexVm(vm)) {
     const used =
-      vm.online_sessions != null && vm.held_sessions != null
-        ? vm.online_sessions + vm.held_sessions
-        : Number(vm.sessions?.active ?? vm.session_active ?? 0) || 0
+      vm.online_sessions ??
+      (Number(vm.sessions?.active ?? vm.session_active ?? 0) || 0)
     const rawMax =
       Number(vm.sessions?.max ?? vm.session_max ?? vm.max_sessions ?? 0) || 0
     const max = rawMax > 0 ? rawMax : null
@@ -1139,8 +1138,9 @@ export function openaiPlanLabel(planType: unknown): string {
       return 'Pro 200'
     case 'promax':
       return 'Pro 500'
-    case 'team':
     case 'self_serve_business_prolite':
+      return 'Business Premium'
+    case 'team':
     case 'self_serve_business_usage_based':
       return 'Business'
     case 'business':

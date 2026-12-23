@@ -409,8 +409,8 @@ async fn sticky_hits_never_refund_swrr_to_last_picked_and_spread_fresh_sessions(
 }
 
 #[tokio::test]
-async fn held_seats_prefer_free_accounts_enforce_tier_local_lru_and_report_live_snapshot() {
-    ranking_and_swrr::held_seats_prefer_free_accounts_enforce_tier_local_lru_and_report_live_snapshot().await;
+async fn idle_sessions_leave_accounts_free_and_keep_their_home() {
+    ranking_and_swrr::idle_sessions_leave_accounts_free_and_keep_their_home().await;
 }
 
 #[tokio::test]
@@ -562,8 +562,8 @@ async fn gemini_20_capacity_5_concurrent_transient_errors_never_lock_pool_and_re
 }
 
 #[tokio::test]
-async fn gemini_held_seats_idle_first_dispersion_and_continuing_node_keys() {
-    gemini_pool_and_quota::gemini_held_seats_idle_first_dispersion_and_continuing_node_keys().await;
+async fn gemini_idle_first_dispersion_and_continuing_node_keys() {
+    gemini_pool_and_quota::gemini_idle_first_dispersion_and_continuing_node_keys().await;
 }
 
 #[tokio::test]

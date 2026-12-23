@@ -1366,6 +1366,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "vm2-core",
  "vm2-schedcfg",
  "webpki-roots 1.0.12",
 ]
@@ -4481,6 +4482,8 @@ dependencies = [
  "flate2",
  "futures-util",
  "gateway-ir",
+ "gateway-platform",
+ "gateway-proto",
  "gateway-sanitize",
  "gateway-store",
  "getrandom 0.2.17",
@@ -4505,6 +4508,7 @@ dependencies = [
  "tower",
  "tracing",
  "url",
+ "vm2-admission",
  "vm2-cluster",
  "vm2-core",
  "vm2-crag",
@@ -4514,6 +4518,7 @@ dependencies = [
  "vm2-review",
  "vm2-risk",
  "vm2-sched-helpers",
+ "vm2-schedcfg",
  "vm2-slot",
  "vm2-store",
 ]

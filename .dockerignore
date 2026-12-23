@@ -15,16 +15,12 @@ data
 **/*.dek
 docs/images
 test
-legacy/node/test
-legacy/scripts/seed-mock-sqlite.mjs
-legacy/scripts/verify-pg-migration-e2e.mjs
 scripts/ci
 patches
 .local
 local-src
 skills
 src/lib/oauth/auth.js
-legacy/node/src/lib/oauth/auth.js
 worker/bin
 target
 *.md

@@ -162,8 +162,7 @@
       "ttl_seconds": 3600
     },
     "failover": {
-      "max_account_switches": 3,
-      "quota_cooldown_ms": 60000
+      "max_account_switches": 3
     },
     "shm": {
       "require_shm": true,

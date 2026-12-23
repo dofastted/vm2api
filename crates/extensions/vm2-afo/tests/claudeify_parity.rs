@@ -3,7 +3,7 @@
 //!   `kin-panel-pv.` stateless token, `/pool-share` `ps1.` HMAC parity with `settings['pool_share.secret']`.
 //! - Group B: `slot_archive` redaction, `slot_judge` classification + breaker, `slot_reconciler`
 //!   `A2_full: false` safety gate, `retired_for` proxy reservation & `lifecycle_locked`.
-//! - Group D: `reset_priority` defaults to `false` when omitted.
+//! - Group D: `reset_priority` defaults to `true` when omitted; only an explicit `false` turns it off.
 //! - Group E: `afo_key_meta` CRUD + archive + buyer fail-closed + `aggregate_catalog_with_endpoints`.
 
 use serde_json::{Value, json};
@@ -170,14 +170,14 @@ fn group_b_lifecycle_classification_reconcile_limits_and_retired_for() {
 }
 
 #[test]
-fn group_d_reset_priority_defaults_false_when_omitted() {
+fn group_d_reset_priority_defaults_true_when_omitted() {
     let norm = vm2_core::routing::normalize::normalize_pool_routing(Some(&json!({})));
-    assert_eq!(norm["reset_priority"], json!(false));
+    assert_eq!(norm["reset_priority"], json!(true));
 
-    let norm_on = vm2_core::routing::normalize::normalize_pool_routing(Some(
-        &json!({ "reset_priority": true }),
+    let norm_off = vm2_core::routing::normalize::normalize_pool_routing(Some(
+        &json!({ "reset_priority": false }),
     ));
-    assert_eq!(norm_on["reset_priority"], json!(true));
+    assert_eq!(norm_off["reset_priority"], json!(false));
 }
 
 #[tokio::test]

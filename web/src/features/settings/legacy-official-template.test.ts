@@ -4,31 +4,23 @@ import {
   parsePersonaTemplateLines,
   selectedPreviewBlocks,
 } from '@/lib/persona-template'
+// An official template saved before caller_system existed, and what it migrates to.
+import fixture from './legacy-official-template.fixture.json'
 import { seedPersonaDrafts } from './persona-drafts'
 
-// Load the actual backend catalog to detect drift in the browser's compatibility copy.
-const backend = await import(
-  new URL(
-    '../../../../legacy/node/src/lib/identity/persona-template.mjs',
-    import.meta.url
-  ).href
-)
-const legacy = backend.DEFAULT_PERSONA_TEMPLATES.official.filter(
-  (block: { id: string }) => block.id !== 'caller_system'
-)
+const { legacy, migrated } = fixture
 
 describe('saved official default compatibility', () => {
-  it('matches backend migration and exposes the restored caller block in the editor', () => {
+  it('migrates the saved default and exposes the restored caller block in the editor', () => {
     const before = structuredClone(legacy)
-    const expected = backend.migrateLegacyOfficialTemplate('official', legacy)
-    expect(migrateLegacyOfficialTemplate('official', legacy)).toEqual(expected)
+    expect(migrateLegacyOfficialTemplate('official', legacy)).toEqual(migrated)
     const drafts = seedPersonaDrafts({
       persona_templates: { official: legacy },
     })
-    expect(parsePersonaTemplateLines(drafts.official).blocks).toEqual(expected)
+    expect(parsePersonaTemplateLines(drafts.official).blocks).toEqual(migrated)
     expect(legacy).toEqual(before)
-    expect(migrateLegacyOfficialTemplate('official', expected)).toEqual(
-      expected
+    expect(migrateLegacyOfficialTemplate('official', migrated)).toEqual(
+      migrated
     )
   })
 
@@ -44,13 +36,10 @@ describe('saved official default compatibility', () => {
   })
 
   it('leaves edited templates and other presets unchanged', () => {
-    const edited = legacy.map((block: { id: string; text: string }) =>
+    const edited = legacy.map((block) =>
       block.id === 'harness' ? { ...block, text: 'Edited harness' } : block
     )
     expect(migrateLegacyOfficialTemplate('official', edited)).toEqual(edited)
-    expect(backend.migrateLegacyOfficialTemplate('official', edited)).toEqual(
-      edited
-    )
     expect(migrateLegacyOfficialTemplate('zero', legacy)).toEqual(legacy)
   })
 })
