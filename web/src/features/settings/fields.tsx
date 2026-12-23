@@ -503,7 +503,7 @@ function TableView({
       {capacity ? <PresetPicker vendor={vendor} /> : null}
       {capacity?.overflow ? (
         <p className='set-hint'>
-          上限只限制新会话。老会话回到原账号时，可以多出表里填的个数。
+          上限只限制新会话。老会话回到原账号时可多出表里填的个数，单独改过的账号也按套餐。
         </p>
       ) : null}
       <div className='set-scroll'>
