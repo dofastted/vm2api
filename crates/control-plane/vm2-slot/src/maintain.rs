@@ -382,6 +382,48 @@ pub struct ConfigCtx<'a> {
     pub random: &'a dyn MachineRandom,
 }
 
+/// The record side of one apply, decided on the record read inside its lock: the disk size
+/// (`config`: the drift rules, else the slot policy; raised ahead of a full guest disk) and the
+/// logical fixes. Returns the applied actions and the `disk_gb` the record now holds.
+pub fn fix_record(
+    record: &mut JsObject,
+    ctx: &ConfigCtx<'_>,
+    config: bool,
+    df: Option<&Df>,
+    warn_pct: f64,
+) -> (Vec<&'static str>, Option<f64>) {
+    let value = JsValue::Object(record.clone());
+    let target = is_kvm_runtime(&value).then(|| {
+        let (mut gb, allow_lower) = if config {
+            let t = disk_target(&value, ctx.routing, ctx.host, ctx.env);
+            (t.gb, t.allow_lower)
+        } else {
+            (slot_disk_gb(&value, ctx.routing), false)
+        };
+        if let (Some(df), Some(bytes)) = (df, ctx.host.bytes) {
+            gb = gb.max(proactive_disk_gb(gb, bytes, df, warn_pct));
+        }
+        (gb, allow_lower)
+    });
+    let applied = apply_record_fixes(record, ctx, target);
+    let stored = target.and_then(|_| {
+        record
+            .get("machine")
+            .and_then(|m| m.get("disk_gb"))
+            .and_then(JsValue::as_f64)
+    });
+    (applied, stored)
+}
+
+/// The command an operator runs on the Docker host to redo maintenance of some slots.
+pub fn rerun_command(env: &SlotEnv, components: &str, ids: &str) -> String {
+    let name = env.trimmed("VM2API_CONTAINER_NAME");
+    let name = if name.is_empty() { "vm2api" } else { &name };
+    format!(
+        "docker exec {name} /opt/vm2api/bin/kin-gateway vm-maintain --apply --components={components} --ids={ids}"
+    )
+}
+
 /// `inspectVmLogicalDrift` without the disk size (see [`disk_target`]): findings and the
 /// planned action of each.
 pub fn record_drift(vm: &JsObject, ctx: &ConfigCtx<'_>) -> Vec<(Finding, Option<&'static str>)> {

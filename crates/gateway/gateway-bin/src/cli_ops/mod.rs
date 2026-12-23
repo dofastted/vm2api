@@ -6,6 +6,7 @@
 pub mod migration_guard;
 pub mod pull_os;
 pub mod seed_crag;
+pub mod vm_maintain;
 
 use std::io::Write;
 
@@ -21,6 +22,7 @@ pub fn maybe_run_from_args() -> Option<i32> {
         "seed-crag" => seed_crag::run(&rest),
         "migration-guard" => migration_guard::run(&rest),
         "pull-os" => pull_os::run(&rest),
+        "vm-maintain" => vm_maintain::run(&rest),
         _ => return None,
     };
     let _ = std::io::stdout().flush();
