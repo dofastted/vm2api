@@ -206,6 +206,29 @@ fn parse(args: &[String], env: &SlotEnv) -> Result<Cli, String> {
     Ok(cli)
 }
 
+/// Keys the CLI reads beyond the slot layer's own ([`SlotEnv::from_process`] drops them).
+const CLI_ENV_KEYS: [&str; 10] = [
+    "KIN_PROJECT_ROOT",
+    "KIN_AUTO_SYNC_BASE",
+    "PORT",
+    "VM2API_API_KEY",
+    "KIN_API_KEY",
+    "VM2API_CONTAINER_NAME",
+    "KIN_FLEET_READY_WAIT_MS",
+    "KIN_FLEET_POLL_MS",
+    "KIN_MAINTAIN_SLOT_TIMEOUT_MS",
+    "KIN_MAINTAIN_FLEET_TIMEOUT_MS",
+];
+
+fn cli_env(read: impl Fn(&str) -> Option<String>) -> SlotEnv {
+    CLI_ENV_KEYS
+        .iter()
+        .fold(SlotEnv::from_process(), |env, key| match read(key) {
+            Some(value) => env.with(key, &value),
+            None => env,
+        })
+}
+
 /// `<root>/.env` fills what the process environment leaves unset.
 fn with_dotenv(mut env: SlotEnv, root: &str) -> SlotEnv {
     let Ok(text) = std::fs::read_to_string(Path::new(root).join(".env")) else {
@@ -905,7 +928,7 @@ async fn execute(cli: &Cli, env: &SlotEnv) -> Result<Value, String> {
 }
 
 pub fn run(args: &[String]) -> i32 {
-    let process = SlotEnv::from_process();
+    let process = cli_env(|key| std::env::var(key).ok());
     let cli = match parse(args, &process) {
         Ok(cli) => cli,
         Err(error) => {

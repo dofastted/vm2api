@@ -301,3 +301,24 @@ fn dotenv_only_fills_what_is_unset() {
     assert_eq!(env.trimmed("PORT"), "8000");
     assert_eq!(env.trimmed("VM2API_API_KEY"), "abc");
 }
+
+/// `SlotEnv::from_process` only snapshots slot keys: the key, port and timeouts of the CLI must
+/// come from the process environment all the same.
+#[test]
+fn the_process_environment_reaches_the_cli() {
+    let env = cli_env(|key| Some(format!("value-of-{key}")));
+    for key in CLI_ENV_KEYS {
+        assert_eq!(env.trimmed(key), format!("value-of-{key}"), "{key}");
+    }
+    // Every key the code reads through `env` is one `cli_env` or the slot layer captures.
+    let source = include_str!("../vm_maintain.rs");
+    for call in ["trimmed(\"", "get_or_empty(\"", "millis(env, \""] {
+        for tail in source.split(call).skip(1) {
+            let key = tail.split('"').next().unwrap();
+            assert!(
+                CLI_ENV_KEYS.contains(&key) || vm2_slot::env::SLOT_ENV_KEYS.contains(&key),
+                "{key} is read but never captured"
+            );
+        }
+    }
+}
