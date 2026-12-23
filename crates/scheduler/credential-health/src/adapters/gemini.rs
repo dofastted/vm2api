@@ -1,6 +1,9 @@
 use serde::Deserialize;
 
-use crate::{Channel, Observation, Platform, ReasonCode, ReasonCode::*, Scope, Signal, Source};
+use crate::{
+    CONSECUTIVE_403_STRIKE_THRESHOLD, CONSECUTIVE_403_STRIKE_WINDOW_MS, Channel, Observation,
+    Platform, ReasonCode, ReasonCode::*, Scope, Signal, Source,
+};
 
 use super::{HttpEvidence, Origin};
 
@@ -62,6 +65,48 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
     {
         return origin.observation(vec![Signal::account(PathRestored)]);
     }
+    let host_action_url = |code: ReasonCode| match code {
+        VerifyAccount => super::sanitize_google_validation_url(raw.validation_url.as_deref()),
+        AccountBanned | AccountIneligible | LocationUnsupported => {
+            super::sanitize_google_appeal_url(
+                raw.appeal_url.as_deref().or(raw.validation_url.as_deref()),
+            )
+        }
+        _ => None,
+    };
+    let deterministic_ab = || {
+        if revoked {
+            return Some(Reauth);
+        }
+        [
+            raw.upstream_reason.as_deref(),
+            http.error_code.as_deref(),
+            raw.eligibility.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(eligibility)
+    };
+    if origin.source == Source::Inference {
+        if http.path_failure().is_some() {
+            return origin.observation(vec![]);
+        }
+        if let Some(code) = deterministic_ab() {
+            let sig = http.decorate(Signal::account(code).with_action_url(host_action_url(code)));
+            return origin.observation(vec![sig]);
+        }
+        if is_non_edge_upstream_403(http, raw.upstream_reason.as_deref()) {
+            let sig = http.decorate(Signal::account(AuthRejected).with_strikes(
+                CONSECUTIVE_403_STRIKE_THRESHOLD,
+                CONSECUTIVE_403_STRIKE_WINDOW_MS,
+            ));
+            return origin.observation(vec![sig]);
+        }
+        if let Some(pos) = http.positive(origin.source) {
+            return origin.observation(vec![pos]);
+        }
+        return origin.observation(vec![]);
+    }
     if origin.source != Source::ModelTest {
         return origin.observation(vec![]);
     }
@@ -90,6 +135,12 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
         return origin.observation(vec![tested(
             Signal::account(Reauth).with_message(Some("invalid_grant".into())),
         )]);
+    }
+    if let Some(code) = deterministic_ab() {
+        let sig = tested(
+            http.decorate(Signal::account(code).with_action_url(host_action_url(code))),
+        );
+        return origin.observation(vec![Signal::account(PathRestored), sig]);
     }
     if let Some(path) = http.path_failure() {
         return origin.observation(vec![path]);
@@ -126,6 +177,21 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
         .with_message(Some(reason))
         .with_action_url(url);
     origin.observation(vec![Signal::account(PathRestored), tested(failure)])
+}
+
+fn is_non_edge_upstream_403(http: &HttpEvidence, upstream_reason: Option<&str>) -> bool {
+    if http.http_status != Some(403) || http.html_or_edge_403 || http.wording_only_ban {
+        return false;
+    }
+    [http.error_code.as_deref(), upstream_reason]
+        .into_iter()
+        .flatten()
+        .any(|code| {
+            matches!(
+                code.to_ascii_lowercase().as_str(),
+                "upstream_403" | "upstream_403_empty" | "permission_denied" | "permission_error"
+            )
+        })
 }
 
 // Standalone Google AI Plan credentials have no host model-test route.
@@ -224,6 +290,14 @@ fn observe_standalone(origin: Origin, raw: &Evidence) -> Observation {
     };
     let mut signals: Vec<_> = credential
         .map(|code| http.decorate(Signal::account(code).with_action_url(action_url)))
+        .or_else(|| {
+            is_non_edge_upstream_403(http, raw.upstream_reason.as_deref()).then(|| {
+                http.decorate(Signal::account(AuthRejected).with_strikes(
+                    CONSECUTIVE_403_STRIKE_THRESHOLD,
+                    CONSECUTIVE_403_STRIKE_WINDOW_MS,
+                ))
+            })
+        })
         .or_else(|| http.positive(origin.source))
         .into_iter()
         .collect();

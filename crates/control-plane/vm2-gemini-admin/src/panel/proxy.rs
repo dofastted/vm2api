@@ -40,7 +40,41 @@ pub fn normalize_explicit_geo(raw: Option<&Value>) -> Value {
 
 pub(super) use crate::envview::proxy_geo_of;
 
+/// Collect environment IDs actively holding a seat on `proxy_id`, excluding `disabled` envs.
+pub fn active_proxy_seat_holders(environments: &[Value], proxy_id: &str) -> Vec<String> {
+    environments
+        .iter()
+        .filter(|e| {
+            e.get("auth_state").and_then(Value::as_str).map(trim) != Some("disabled")
+                && e.get("proxy_id").and_then(Value::as_str).map(trim) == Some(proxy_id)
+        })
+        .map(|e| {
+            e.get("id")
+                .map(to_js_string)
+                .unwrap_or_else(|| "undefined".into())
+        })
+        .collect()
+}
+
 impl GeminiPanel {
+    /// Release the proxy seat for a disabled Gemini environment by disabling it and clearing
+    /// `proxy_id` on the Gemini host.
+    pub async fn release_proxy_seat_for_env(&self, id: &str) -> Result<Value, PanelError> {
+        let res = self
+            .deps
+            .host
+            .call(
+                "disable",
+                obj([
+                    ("id", Value::from(id)),
+                    ("clear_proxy_id", Value::Bool(true)),
+                ]),
+            )
+            .await?;
+        self.deps.scheduler.invalidate_catalog_cache();
+        Ok(res)
+    }
+
     /// `claimGeminiSeat(proxyId, envId)`: holds one seat on the row; the returned guard
     /// releases it. No limit configured -> no host call, nothing held.
     pub(crate) async fn claim_seat(
@@ -60,18 +94,7 @@ impl GeminiPanel {
         let holders: Vec<String> = listed
             .get("environments")
             .and_then(Value::as_array)
-            .map(|l| {
-                l.iter()
-                    .filter(|e| {
-                        e.get("proxy_id").and_then(Value::as_str).map(trim) == Some(proxy_id)
-                    })
-                    .map(|e| {
-                        e.get("id")
-                            .map(to_js_string)
-                            .unwrap_or_else(|| "undefined".into())
-                    })
-                    .collect()
-            })
+            .map(|l| active_proxy_seat_holders(l, proxy_id))
             .unwrap_or_default();
         if let Some(id) = env_id
             && holders.iter().any(|h| h == id)
@@ -460,5 +483,23 @@ impl Drop for SeatHold {
         } else {
             pending.remove(&self.proxy_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn active_proxy_seat_holders_excludes_disabled_envs() {
+        let envs = vec![
+            json!({"id": "env-active", "proxy_id": "px-1", "auth_state": "authorized"}),
+            json!({"id": "env-disabled", "proxy_id": "px-1", "auth_state": "disabled"}),
+            json!({"id": "env-reauth", "proxy_id": "px-1", "auth_state": "reauth_required"}),
+            json!({"id": "env-other", "proxy_id": "px-2", "auth_state": "authorized"}),
+        ];
+        let holders = active_proxy_seat_holders(&envs, "px-1");
+        assert_eq!(holders, vec!["env-active", "env-reauth"]);
     }
 }

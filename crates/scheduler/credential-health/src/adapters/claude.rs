@@ -1,6 +1,9 @@
 use serde::Deserialize;
 
-use crate::{Observation, Platform, ReasonCode::*, Scope, Signal, Source};
+use crate::{
+    CONSECUTIVE_403_STRIKE_THRESHOLD, CONSECUTIVE_403_STRIKE_WINDOW_MS, Observation, Platform,
+    ReasonCode::*, Scope, Signal, Source,
+};
 
 use super::{HttpEvidence, Origin};
 
@@ -66,6 +69,26 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
     };
     let mut signals: Vec<_> = code
         .map(|reason| http.decorate(Signal::account(reason)))
+        .or_else(|| {
+            let is_non_edge_403 = http.http_status == Some(403)
+                && !http.html_or_edge_403
+                && !http.wording_only_ban
+                && http.error_code.as_deref().is_some_and(|c| {
+                    matches!(
+                        c.to_ascii_lowercase().as_str(),
+                        "upstream_403"
+                            | "upstream_403_empty"
+                            | "permission_denied"
+                            | "permission_error"
+                    )
+                });
+            is_non_edge_403.then(|| {
+                http.decorate(Signal::account(AuthRejected).with_strikes(
+                    CONSECUTIVE_403_STRIKE_THRESHOLD,
+                    CONSECUTIVE_403_STRIKE_WINDOW_MS,
+                ))
+            })
+        })
         .or_else(|| http.positive(origin.source))
         .into_iter()
         .collect();

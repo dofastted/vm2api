@@ -255,6 +255,64 @@ impl SchedulerEngine {
         now: u64,
     ) -> FailureVerdict {
         if self.health_tracker.uses_gemini_model_test(&lease.node_key) {
+            let _guard = self.health_tracker.lock_codex(&lease.node_key);
+            let eff_class = health::infer_error_class(failure);
+            let (legacy_sched, legacy_reason) = self
+                .nodes
+                .get(&lease.node_key)
+                .map(|rt| {
+                    let st = rt.inner.lock();
+                    (st.effective_schedulable(), st.unschedulable_reason.clone())
+                })
+                .unwrap_or((true, None));
+            let outcome = self.health_tracker.observe_http_failure(
+                lease.node_type,
+                &lease.node_key,
+                lease.model.as_str(),
+                lease.quota_group.as_deref(),
+                failure,
+                eff_class,
+                &snap.raw,
+                &self.delta_ring,
+                now,
+                legacy_sched,
+                legacy_reason,
+            );
+            if let Some(ref v) = outcome.verdict
+                && matches!(
+                    v.credential,
+                    credential_health::CredentialState::Banned
+                        | credential_health::CredentialState::Revoked
+                        | credential_health::CredentialState::NeedsUserAction { .. }
+                )
+            {
+                self.apply_health_verdict_to_node(&lease.node_key, v);
+                if let Some(rt) = self.nodes.get(&lease.node_key) {
+                    let mut st = rt.inner.lock();
+                    st.gemini_recheck = None;
+                    if v.credential == credential_health::CredentialState::Banned {
+                        st.permanent_unschedulable = true;
+                        st.permanent_reason = Some(CompactString::const_new("account_banned"));
+                    }
+                    st.sync_fast(&rt.fast);
+                }
+                self.events.emit(
+                    SchedulerEventKind::NodeCooldown,
+                    Some(lease.resolved_pool_id.clone()),
+                    Some(lease.node_key.clone()),
+                    Some(lease.request_id.clone()),
+                    Some(format!("gemini_host_quarantined:{:?}", v.credential)),
+                );
+                return FailureVerdict::Recorded;
+            }
+            let is_c_class = health::is_c_class_soft_backoff_failure(lease.node_type, failure)
+                || matches!(
+                    eff_class,
+                    ErrorClass::RateLimit429 | ErrorClass::Overloaded529
+                );
+            if is_c_class && let Some(rt) = self.nodes.get(&lease.node_key) {
+                health::apply_c_class_stepped_backoff(lease, failure, &rt, &self.events, now);
+            }
             if failure.http_status != 400 && !lease.is_ephemeral_probe {
                 if let Some(rt) = self.nodes.get(&lease.node_key) {
                     let mut st = rt.inner.lock();
@@ -314,6 +372,7 @@ impl SchedulerEngine {
         let eff_class = health::infer_error_class(failure);
         if mode == CredentialHealthMode::Off
             || health::is_request_scoped_failure(lease.node_type, failure)
+            || health::is_c_class_soft_backoff_failure(lease.node_type, failure)
         {
             return health::apply_failure(
                 lease,

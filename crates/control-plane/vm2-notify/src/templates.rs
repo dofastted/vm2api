@@ -719,3 +719,272 @@ pub fn period_key_for(kind: &str, now: f64, tz: &str) -> String {
         _ => format!("{y:04}-{m:02}-{d:02}"),
     }
 }
+
+/// Structured account remediation item for Telegram alert & batch summary cards.
+#[derive(Clone, Debug, Default)]
+pub struct RemediationAlertItem {
+    pub platform: String,
+    pub pool: String,
+    pub node_id: String,
+    pub email_masked: String,
+    pub ownership_type: String,
+    pub supplier_name: Option<String>,
+    pub severity_class: String,
+    pub reason_code: String,
+    pub actions_taken: Vec<String>,
+    pub action_url: String,
+    pub pool_active: i64,
+    pub pool_total: i64,
+}
+
+fn format_remediation_platform(p: &str) -> &'static str {
+    match p.to_ascii_lowercase().as_str() {
+        "gemini" | "google" => "Gemini",
+        "claude" | "anthropic" => "Claude",
+        _ => "Account",
+    }
+}
+
+fn format_ownership_label(ownership_type: &str, supplier_name: Option<&str>) -> String {
+    if ownership_type.eq_ignore_ascii_case("supplier") {
+        let name = supplier_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("未命名供应商");
+        format!("供应商: {name}")
+    } else {
+        "自有".to_owned()
+    }
+}
+
+/// Render a single structured remediation alert message (HTML + stripped text).
+pub fn render_remediation_alert_message(
+    item: &RemediationAlertItem,
+    cfg: &Value,
+    base_url: &str,
+) -> Value {
+    let is_class_a = item.severity_class.eq_ignore_ascii_case("A");
+    let severity = if is_class_a { "p1" } else { "p2" };
+    let class_badge = if is_class_a {
+        "Class A 封禁/吊销"
+    } else {
+        "Class B 需人工处理"
+    };
+    let plat = format_remediation_platform(&item.platform);
+    let ownership = format_ownership_label(&item.ownership_type, item.supplier_name.as_deref());
+    let account_label = if item.email_masked.trim().is_empty() {
+        item.node_id.clone()
+    } else {
+        format!("{} ({})", item.email_masked.trim(), item.node_id)
+    };
+    let pool_label = if item.pool.trim().is_empty() {
+        "默认池".to_owned()
+    } else {
+        item.pool.trim().to_owned()
+    };
+    let title = format!("[账号处置 · {class_badge}] {plat} · {account_label}");
+    let mut lines = vec![
+        format!(
+            "{} <b>{}</b>",
+            if is_class_a { "🚨" } else { "⚠️" },
+            escape_html(&title)
+        ),
+        format!(
+            "• 平台 / 调度池：<b>{}</b> / <code>{}</code>",
+            escape_html(plat),
+            escape_html(&pool_label)
+        ),
+        format!("• 账号 / ID：<code>{}</code>", escape_html(&account_label)),
+        format!("• 归属：<b>{}</b>", escape_html(&ownership)),
+        format!("• 原因码：<code>{}</code>", escape_html(&item.reason_code)),
+    ];
+    if !item.actions_taken.is_empty() {
+        lines.push(format!(
+            "• 已执行处置：{}",
+            escape_html(&item.actions_taken.join("、"))
+        ));
+    }
+    if item.pool_total > 0 {
+        lines.push(format!(
+            "• 池水位：<code>{}/{}</code>",
+            item.pool_active, item.pool_total
+        ));
+    }
+    if is_http(item.action_url.trim()) {
+        lines.push(format!(
+            "• 处理链接：<a href=\"{}\">前往申诉 / 验证</a>",
+            escape_html(item.action_url.trim())
+        ));
+    }
+    let link = build_dashboard_link(cfg, base_url);
+    if is_http(&link) {
+        lines.push(format!(
+            "<a href=\"{}\">查看通知看板</a>",
+            escape_html(&link)
+        ));
+    }
+    let route = if item.ownership_type.eq_ignore_ascii_case("supplier") {
+        "supplier_notice"
+    } else {
+        "ops_alert"
+    };
+    let html = lines.join("\n");
+    json!({
+        "eventType": if is_class_a { "account_class_a_banned" } else { "account_class_b_action_required" },
+        "category": "incident",
+        "severity": severity,
+        "telegram_route": route,
+        "title": title,
+        "text": strip_html(&html),
+        "html": html,
+    })
+}
+
+/// Render a batch summary card for multiple account remediation actions.
+pub fn render_remediation_batch_summary(
+    items: &[RemediationAlertItem],
+    cfg: &Value,
+    base_url: &str,
+) -> Value {
+    let class_a = items
+        .iter()
+        .filter(|i| i.severity_class.eq_ignore_ascii_case("A"))
+        .count();
+    let class_b = items.len().saturating_sub(class_a);
+    let title = format!(
+        "[账号处置汇总] 本轮共处置 {} 个账号（Class A: {} / Class B: {}）",
+        items.len(),
+        class_a,
+        class_b
+    );
+    let mut lines = vec![format!("📋 <b>{}</b>", escape_html(&title)), String::new()];
+    for (idx, item) in items.iter().take(15).enumerate() {
+        let plat = format_remediation_platform(&item.platform);
+        let pool = if item.pool.trim().is_empty() {
+            "默认池"
+        } else {
+            item.pool.trim()
+        };
+        let acct = if item.email_masked.trim().is_empty() {
+            item.node_id.as_str()
+        } else {
+            item.email_masked.trim()
+        };
+        let ownership = format_ownership_label(&item.ownership_type, item.supplier_name.as_deref());
+        let actions = if item.actions_taken.is_empty() {
+            "已标记".to_owned()
+        } else {
+            item.actions_taken.join("、")
+        };
+        let wm = if item.pool_total > 0 {
+            format!(" · 水位 {}/{}", item.pool_active, item.pool_total)
+        } else {
+            String::new()
+        };
+        lines.push(format!(
+            "{}) [Class {}] <b>{}</b> / <code>{}</code> · <code>{}</code> · {} · <code>{}</code> · {}{}",
+            idx + 1,
+            escape_html(&item.severity_class),
+            escape_html(plat),
+            escape_html(pool),
+            escape_html(acct),
+            escape_html(&ownership),
+            escape_html(&item.reason_code),
+            escape_html(&actions),
+            escape_html(&wm),
+        ));
+        if is_http(item.action_url.trim()) {
+            lines.push(format!(
+                "   ↳ <a href=\"{}\">申诉 / 验证链接</a>",
+                escape_html(item.action_url.trim())
+            ));
+        }
+    }
+    if items.len() > 15 {
+        lines.push(format!(
+            "<i>另有 {} 个账号，详见通知看板</i>",
+            items.len() - 15
+        ));
+    }
+    let link = build_dashboard_link(cfg, base_url);
+    if is_http(&link) {
+        lines.push(String::new());
+        lines.push(format!(
+            "<a href=\"{}\">查看通知看板</a>",
+            escape_html(&link)
+        ));
+    }
+    let html = lines.join("\n");
+    json!({
+        "eventType": "account_remediation_summary",
+        "category": "summary",
+        "severity": if class_a > 0 { "p1" } else { "p2" },
+        "telegram_route": "ops_summary",
+        "title": title,
+        "text": strip_html(&html),
+        "html": html,
+    })
+}
+
+#[cfg(test)]
+mod remediation_template_tests {
+    use super::*;
+
+    #[test]
+    fn renders_single_and_batch_remediation_messages() {
+        let cfg = json!({ "console_url": "https://panel.example.com" });
+        let owned = RemediationAlertItem {
+            platform: "claude".into(),
+            pool: "claude-main".into(),
+            node_id: "acc-1".into(),
+            email_masked: "al***@example.com".into(),
+            ownership_type: "owned".into(),
+            supplier_name: None,
+            severity_class: "A".into(),
+            reason_code: "account_banned".into(),
+            actions_taken: vec!["status=disabled".into(), "schedulable=0".into()],
+            action_url: "https://claude.ai/appeal".into(),
+            pool_active: 12,
+            pool_total: 15,
+        };
+        let msg = render_remediation_alert_message(&owned, &cfg, "");
+        assert_eq!(msg["severity"], "p1");
+        assert_eq!(msg["telegram_route"], "ops_alert");
+        let html = msg["html"].as_str().unwrap();
+        assert!(html.contains("Claude"));
+        assert!(html.contains("claude-main"));
+        assert!(html.contains("al***@example.com"));
+        assert!(html.contains("自有"));
+        assert!(html.contains("account_banned"));
+        assert!(html.contains("12/15"));
+        assert!(html.contains("https://claude.ai/appeal"));
+
+        let supplier = RemediationAlertItem {
+            platform: "gemini".into(),
+            pool: "gemini-pro".into(),
+            node_id: "gem-9".into(),
+            email_masked: "bo***@gmail.com".into(),
+            ownership_type: "supplier".into(),
+            supplier_name: Some("AlphaSupply".into()),
+            severity_class: "B".into(),
+            reason_code: "verify_account".into(),
+            actions_taken: vec!["schedulable=0".into()],
+            action_url: "https://accounts.google.com/verify".into(),
+            pool_active: 8,
+            pool_total: 10,
+        };
+        let smsg = render_remediation_alert_message(&supplier, &cfg, "");
+        assert_eq!(smsg["severity"], "p2");
+        assert_eq!(smsg["telegram_route"], "supplier_notice");
+        assert!(smsg["html"].as_str().unwrap().contains("供应商: AlphaSupply"));
+
+        let batch = render_remediation_batch_summary(&[owned, supplier], &cfg, "");
+        assert_eq!(batch["telegram_route"], "ops_summary");
+        let bhtml = batch["html"].as_str().unwrap();
+        assert!(bhtml.contains("共处置 2 个账号"));
+        assert!(bhtml.contains("Class A: 1 / Class B: 1"));
+        assert!(bhtml.contains("AlphaSupply"));
+        assert!(bhtml.contains("12/15"));
+        assert!(bhtml.contains("8/10"));
+    }
+}

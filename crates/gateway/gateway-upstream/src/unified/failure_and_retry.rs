@@ -84,8 +84,8 @@ pub(super) fn classify_retryable_gemini_turn_blocked(
     match code {
         // Pinned diagnostics keep the existing terminal rendering and health accounting.
         "gemini_maintenance_draining" if pinned => Some((ErrorClass::KernelBusy, false)),
-        "gemini_admission_unavailable" if pinned => Some((ErrorClass::KernelBusy, true)),
-        "gemini_environment_conflict"
+        "gemini_admission_unavailable"
+        | "gemini_environment_conflict"
         | crate::craggemini_client::GEMINI_ENV_COLD
         | "gemini_operation_busy"
         | "gemini_turn_state_unavailable" => Some((ErrorClass::KernelBusy, true)),
@@ -1545,9 +1545,15 @@ pub(super) fn render_pending_terminal_response(
     let pool_rate_limited = client.code.as_str() == "pool_rate_limited";
     let mut rendered = write_error_as(inbound_proto, &client);
     // #3755: exhausted 429 / quota answers carry Retry-After so clients back off instead of
-    // hammering a cooling pool.
-    if pool_rate_limited && !rendered.headers.contains_key(http::header::RETRY_AFTER) {
-        let retry_sec = pending.retry_after_sec.unwrap_or(5).max(1);
+    // hammering a cooling pool. Terminal `gemini_admission_unavailable` also carries Retry-After: 1.
+    if (pool_rate_limited || pending.canonical.code.as_str() == "gemini_admission_unavailable")
+        && !rendered.headers.contains_key(http::header::RETRY_AFTER)
+    {
+        let retry_sec = if pending.canonical.code.as_str() == "gemini_admission_unavailable" {
+            pending.retry_after_sec.unwrap_or(1).max(1)
+        } else {
+            pending.retry_after_sec.unwrap_or(5).max(1)
+        };
         if let Ok(val) = HeaderValue::from_str(&retry_sec.to_string()) {
             rendered.headers.insert(http::header::RETRY_AFTER, val);
         }
@@ -1819,6 +1825,8 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
 
     if can_switch_next
         && !(is_codex_overload && !has_backup_candidate && *home_same_account_retries > 0)
+        && !(pending.canonical.code.as_str() == "gemini_admission_unavailable"
+            && !has_backup_candidate)
     {
         return UnifiedAttemptFailureAction::SwitchToNextNode;
     }
@@ -2564,5 +2572,27 @@ mod overload_retry_tests {
             );
             assert_eq!(retries, 0);
         }
+    }
+
+    #[test]
+    fn gemini_admission_unavailable_allows_failover_even_when_unpinned() {
+        assert_eq!(
+            classify_retryable_gemini_turn_blocked(
+                TargetChannel::GeminiCrag,
+                503,
+                "gemini_admission_unavailable",
+                false,
+            ),
+            Some((ErrorClass::KernelBusy, true))
+        );
+        assert_eq!(
+            classify_retryable_gemini_turn_blocked(
+                TargetChannel::GeminiCrag,
+                503,
+                "gemini_admission_unavailable",
+                true,
+            ),
+            Some((ErrorClass::KernelBusy, true))
+        );
     }
 }

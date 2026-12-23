@@ -956,6 +956,16 @@ impl ControlPlaneRuntime {
             .unwrap_or_default();
         let pg_notify_active = !database_url.is_empty();
 
+        let remediation_rt = crate::cp_wire::remediation::RemediationRuntime::new(
+            vm2_store.clone(),
+            Arc::clone(&engine),
+            Arc::clone(&gemini_plane),
+            Arc::clone(&notify_svc),
+            Arc::clone(&notify_backend),
+            Arc::clone(&on_resync),
+            public_base_url.clone(),
+        );
+
         let panel_parts = crate::cp_wire::panel::build(PanelInputs {
             extension: extensions.panel.take(),
             // A process can verify local route ownership, but only the operator can
@@ -1013,6 +1023,10 @@ impl ControlPlaneRuntime {
             sched_events: Arc::clone(&sched_hub),
             http_client: http_direct.clone(),
             pg_notify_active,
+            remediation_recovery: Some(
+                Arc::clone(&remediation_rt)
+                    as Arc<dyn vm2_panel::handlers::remediation::RemediationRecoveryHook>,
+            ),
         });
 
         // 9b. Build monitors (`WarmupMonitor`, `VmTestScheduleRunner`, `HealthProbeMonitor`,
@@ -1193,6 +1207,10 @@ impl ControlPlaneRuntime {
         // Built-in panel plugins (`plugin-openai-degraded`).
         crate::cp_wire::plugins::register_jobs(&jobs, Arc::clone(&gateway_plugins));
 
+        // Account remediation reconciler (30s), AFO sync outbox dispatcher (5s),
+        // and safe resource reaper (hourly) — all Leader-only.
+        crate::cp_wire::remediation::register_jobs(&jobs, Arc::clone(&remediation_rt));
+
         let all_job_names = jobs.names();
         jobs.start();
 
@@ -1218,6 +1236,11 @@ impl ControlPlaneRuntime {
             public_base_url.clone(),
         );
         extensions.attach_integration(&mut integration);
+        integration.extension = Some(Arc::new(
+            crate::cp_wire::remediation::RemediationIntegrationExt {
+                inner: integration.extension.take(),
+            },
+        ));
         let clear_lists = integration.read_cache_invalidator();
         gemini_plane
             .panel

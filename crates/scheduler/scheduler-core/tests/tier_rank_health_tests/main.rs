@@ -623,3 +623,9 @@ async fn anti_avalanche_downgrades_a_wanted_cooldown_for_the_first_three_sinks()
 async fn bounded_break_cooldown_is_recovery_waitable_not_pool_exhausted() {
     anti_avalanche::bounded_break_cooldown_is_recovery_waitable_not_pool_exhausted().await;
 }
+
+#[tokio::test]
+async fn gemini_host_c_class_stepped_backoff_and_ab_quarantine_skips_recheck() {
+    gemini_pool_and_quota::gemini_host_c_class_stepped_backoff_and_ab_quarantine_skips_recheck()
+        .await;
+}

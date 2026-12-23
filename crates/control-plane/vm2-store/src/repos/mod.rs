@@ -24,6 +24,7 @@ pub mod redeem_codes;
 pub mod refusal_device_blocks;
 pub mod refusal_guards;
 pub mod refusal_session_blocks;
+pub mod remediation;
 pub mod scheduler_pools;
 pub mod settings;
 pub mod similarity;

@@ -282,6 +282,9 @@ impl Store {
     pub fn evidence_files(&self) -> repos::evidence_files::EvidenceFilesRepo {
         repos::evidence_files::EvidenceFilesRepo::new(self.clone())
     }
+    pub fn remediation(&self) -> repos::remediation::RemediationRepo {
+        repos::remediation::RemediationRepo::new(self.clone())
+    }
     /// The scrolling usage-log view (`UsageLogsView`; `None` = default muted classes `['auth']`).
     pub fn usage_logs_view(&self, muted: Option<Vec<String>>) -> usage_logs_view::UsageLogsView {
         usage_logs_view::UsageLogsView::new(self.clone(), muted)

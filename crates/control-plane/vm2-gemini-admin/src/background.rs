@@ -51,6 +51,66 @@ fn obj(entries: Vec<(&str, Value)>) -> Value {
     Value::Object(m)
 }
 
+/// Whether a live node's `health_verdict` indicates a quarantined terminal/user-action state
+/// (`AccountBanned` / `CredentialRevoked` / `NeedsUserAction` / `reauth_required`).
+pub fn is_quarantined_health_verdict(verdict: &Value) -> bool {
+    if !verdict.is_object() {
+        return false;
+    }
+    if verdict.get("quarantined") == Some(&Value::Bool(true)) {
+        return true;
+    }
+    if verdict
+        .get("gemini")
+        .and_then(|g| g.get("status"))
+        .and_then(Value::as_str)
+        == Some("reauth_required")
+    {
+        return true;
+    }
+    if let Some(cred) = verdict.get("credential") {
+        if let Some(s) = cred.as_str() {
+            if matches!(
+                s,
+                "banned"
+                    | "revoked"
+                    | "needs_user_action"
+                    | "AccountBanned"
+                    | "CredentialRevoked"
+                    | "NeedsUserAction"
+            ) {
+                return true;
+            }
+        } else if let Some(obj) = cred.as_object() {
+            if obj.contains_key("needs_user_action") || obj.contains_key("NeedsUserAction") {
+                return true;
+            }
+        }
+    }
+    if let Some(findings) = verdict.get("findings").and_then(Value::as_array) {
+        for f in findings {
+            if let Some(code) = f.get("code").and_then(Value::as_str) {
+                if matches!(
+                    code,
+                    "account_banned"
+                        | "credential_revoked"
+                        | "needs_user_action"
+                        | "verify_account"
+                        | "reauth"
+                        | "location_unsupported"
+                        | "account_ineligible"
+                        | "AccountBanned"
+                        | "CredentialRevoked"
+                        | "NeedsUserAction"
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// The pieces of the panel world the background tasks share with the panel.
 #[derive(Clone)]
 pub struct Background {
@@ -511,18 +571,20 @@ impl Background {
             let Some(id) = env["id"].as_str().filter(|id| valid_id(id)) else {
                 continue;
             };
-            if env["oauth_imported"] == true
+            if env["auth_state"] == "disabled"
+                || env["oauth_imported"] == true
                 || self.panel.onboarding.is_running(id)
                 || prefs.resolved(id)["schedulable"] == false
             {
                 continue;
             }
-            let health = runtime
+            let verdict = runtime
                 .get(id)
-                .map_or(&Value::Null, |v| &v["liveNode"]["health_verdict"]["gemini"]);
-            if health["status"] == "reauth_required" {
+                .map_or(&Value::Null, |v| &v["liveNode"]["health_verdict"]);
+            if is_quarantined_health_verdict(verdict) {
                 continue;
             }
+            let health = &verdict["gemini"];
             if env["auth_state"] != "authorized" {
                 // A markerless refresh-only profile still has an agy recovery path.
                 // Only a bound host has a Gemini verdict to reconcile.
@@ -967,5 +1029,34 @@ impl Background {
     /// `geminiScheduler.listEnvironments().length` (0 when the scheduler knows none).
     fn scheduler_env_count(&self) -> usize {
         self.scheduler().known_environment_count()
+    }
+}
+
+#[cfg(test)]
+mod quarantine_tests {
+    use super::is_quarantined_health_verdict;
+    use serde_json::json;
+
+    #[test]
+    fn detects_quarantined_verdicts() {
+        assert!(!is_quarantined_health_verdict(&json!(null)));
+        assert!(!is_quarantined_health_verdict(&json!({
+            "quarantined": false,
+            "credential": "valid",
+            "gemini": { "status": "ok" }
+        })));
+        assert!(is_quarantined_health_verdict(&json!({ "quarantined": true })));
+        assert!(is_quarantined_health_verdict(&json!({ "credential": "banned" })));
+        assert!(is_quarantined_health_verdict(&json!({ "credential": "revoked" })));
+        assert!(is_quarantined_health_verdict(&json!({ "credential": "needs_user_action" })));
+        assert!(is_quarantined_health_verdict(&json!({
+            "credential": { "needs_user_action": { "action": "verify_account" } }
+        })));
+        assert!(is_quarantined_health_verdict(&json!({
+            "findings": [{ "code": "account_banned" }]
+        })));
+        assert!(is_quarantined_health_verdict(&json!({
+            "gemini": { "status": "reauth_required" }
+        })));
     }
 }
