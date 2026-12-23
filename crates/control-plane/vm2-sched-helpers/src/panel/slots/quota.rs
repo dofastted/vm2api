@@ -994,8 +994,14 @@ fn team_premium(seat: &str) -> bool {
             }))
 }
 
-/// The usage windows can also be present on Pro. Only subscription data establishes eligibility.
+/// API keys are metered separately. Subscription slots need a qualifying plan or seat.
 pub fn fable_plan_eligible(vm: &Value) -> bool {
+    let mode = vm
+        .pointer("/claude/mode")
+        .or_else(|| vm.get("credential_mode"));
+    if super::summary::credential_mode(mode) == "apikey" {
+        return true;
+    }
     let claude = vm.get("claude").unwrap_or(vm);
     let verified = vm
         .get("verified_subscription")

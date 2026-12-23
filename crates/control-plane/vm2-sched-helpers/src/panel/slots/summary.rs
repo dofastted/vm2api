@@ -483,7 +483,7 @@ fn normalize_subscription_account_key(v: Option<&Value>) -> Option<String> {
     })
 }
 
-fn credential_mode(raw: Option<&Value>) -> &'static str {
+pub(super) fn credential_mode(raw: Option<&Value>) -> &'static str {
     let s = trim(&string_or_empty(raw)).to_lowercase().replace('_', "-");
     match s.as_str() {
         "official-setup-token" | "office-setup-token" | "claude-setup-token" | "inference" => {

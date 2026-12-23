@@ -235,7 +235,9 @@ fn fable_plan_gate_uses_verified_seats_and_allows_explicit_promotion() {
     use scheduler_core::{admission::filter_members, snapshot::IndexedSnapshot};
     use vm2_panel::handlers::slots::quota::slot_denies_fable_for_plan;
 
-    let records = [
+    let mut vms = Vec::new();
+    let mut records = Vec::new();
+    for (id, plan, seat, eligible) in [
         ("max", "max", "", true),
         ("pro", "pro", "", false),
         ("standard", "team", "team_standard", false),
@@ -245,14 +247,26 @@ fn fable_plan_gate_uses_verified_seats_and_allows_explicit_promotion() {
         ("enterprise", "enterprise", "team_premium", false),
         ("free", "free", "", false),
         ("unknown", "", "", false),
-    ];
-    let vms = records.map(|(id, plan, seat, _)| {
-        json!({"id":id, "status":"running", "claude":{
+    ] {
+        vms.push(json!({"id":id, "status":"running", "claude":{
             "account_uuid":id, "org_uuid":"org", "subscription_type":plan,
             "subscription_profile":{"account_uuid":id, "org_uuid":"org",
                 "subscription_type":plan, "seat_tier":seat}
-        }})
-    });
+        }}));
+        records.push((id, eligible));
+    }
+    for (mode, eligible) in [
+        ("apikey", true),
+        ("api-key", true),
+        ("console", true),
+        ("console-key", true),
+        ("setup-token", false),
+        ("official-setup-token", false),
+        ("oauth", false),
+    ] {
+        vms.push(json!({"id":mode, "status":"running", "claude":{"mode":mode}}));
+        records.push((mode, eligible));
+    }
     for (pool, gated) in [
         (json!({}), true),
         (json!({"fable_requires_max":true}), true),
@@ -284,7 +298,7 @@ fn fable_plan_gate_uses_verified_seats_and_allows_explicit_promotion() {
             .find(|p| p.id == "__virtual_claude__")
             .unwrap();
         let nodes = dashmap::DashMap::new();
-        for (i, (id, _, _, eligible)) in records.into_iter().enumerate() {
+        for (i, &(id, eligible)) in records.iter().enumerate() {
             let summary = &input.vms[i];
             let update =
                 vm2_schedcfg::telemetry::claude_update(summary, None, 0., false, None, None)
@@ -293,11 +307,13 @@ fn fable_plan_gate_uses_verified_seats_and_allows_explicit_promotion() {
                 update["quota_override"]["fable_plan_eligible"], eligible,
                 "{id}"
             );
-            assert_eq!(
-                slot_denies_fable_for_plan(&vms[i], None, &routing),
-                gated && !eligible,
-                "{id}"
-            );
+            for vm in [&vms[i], summary] {
+                assert_eq!(
+                    slot_denies_fable_for_plan(vm, None, &routing),
+                    gated && !eligible,
+                    "{id}"
+                );
+            }
         }
         for model in [
             "claude-fable-5-2",
@@ -312,7 +328,7 @@ fn fable_plan_gate_uses_verified_seats_and_allows_explicit_promotion() {
                 ..Default::default()
             };
             let (admitted, excluded) = filter_members(&snap, pool, &req, &nodes, 1000);
-            for (id, _, _, eligible) in records {
+            for &(id, eligible) in &records {
                 let key = format!("claude_vm:{id}");
                 assert_eq!(
                     admitted.iter().any(|n| n.node_key == key),
@@ -332,6 +348,11 @@ fn fable_plan_gate_uses_verified_seats_and_allows_explicit_promotion() {
             premium.plan_tier.as_deref()
         ));
     }
+    let mut switched = json!({"id":"switched", "claude":{"mode":"apikey"}});
+    assert!(!slot_denies_fable_for_plan(&switched, None, &json!({})));
+    switched["claude"]["mode"] = json!("oauth");
+    switched["claude"]["subscription_type"] = json!("pro");
+    assert!(slot_denies_fable_for_plan(&switched, None, &json!({})));
 }
 
 #[tokio::test]
