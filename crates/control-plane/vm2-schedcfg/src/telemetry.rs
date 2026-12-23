@@ -340,7 +340,7 @@ pub fn claude_update_live(
     }
     m.insert(
         "quota_override".into(),
-        vm2_sched_helpers::panel::slots::quota::vm_quota_override_of(v).unwrap_or(Value::Null),
+        crate::claude::claude_quota_override(vm),
     );
     if quota.is_some() {
         if let Some(used) = live.daily_sessions_used {
