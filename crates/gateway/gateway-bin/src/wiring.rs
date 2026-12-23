@@ -6971,6 +6971,61 @@ mod tests {
         std::fs::remove_dir_all(tmp).unwrap();
     }
 
+    /// The kernel limit follows the Google host: gone with an older host, kept while the
+    /// list cannot be read.
+    #[tokio::test]
+    async fn extra_seats_follow_the_kernel_limit_the_google_host_reports() {
+        use scheduler_proto::ipc::StickyOverflowLimit as Limit;
+        let tmp = std::env::temp_dir().join(format!("topology-limit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+        let listed = |limit: Option<u32>| {
+            let mut env = make_test_gemini_env("g");
+            env["max_concurrency"] = Value::from(1);
+            if let Some(limit) = limit {
+                env["runtime_max_concurrency"] = Value::from(limit);
+            }
+            GeminiHostListFetch::Loaded(GeminiHostListView {
+                environments: vec![env],
+                payload_mode_subscription: false,
+                oauth_runtime_issue: false,
+            })
+        };
+        let port = Arc::new(MockTopologyPort {
+            state: Mutex::new(MockTopologyState::healthy_with(
+                vec![],
+                vec![("g".into(), "tenant".into())],
+                None,
+            )),
+        });
+        port.state.lock().gemini_fetch = listed(None);
+        let (ctrl, engine) = make_test_controller(&tmp, port.clone(), 20);
+        assert!(ctrl.sync_topology("startup").await);
+        let seats = || {
+            let live = engine.live_snapshot();
+            let node = &live.nodes[0];
+            (
+                node.effective_max_concurrency,
+                node.sticky_overflow_usable,
+                node.sticky_overflow_limit,
+            )
+        };
+        let old_host = (1, 0, Some(Limit::KernelNotReloaded));
+        assert_eq!(seats(), old_host);
+        for (fetch, want) in [
+            (listed(Some(2)), (1, 1, None)),
+            (GeminiHostListFetch::TransientError("timeout"), (1, 1, None)),
+            (listed(Some(2)), (1, 1, None)),
+            (listed(None), old_host),
+            (GeminiHostListFetch::TransientError("timeout"), old_host),
+            (listed(Some(2)), (1, 1, None)),
+        ] {
+            port.state.lock().gemini_fetch = fetch;
+            assert!(ctrl.sync_topology("resync_wake").await);
+            assert_eq!(seats(), want);
+        }
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
     #[tokio::test]
     async fn forced_list_timeout_removes_deleted_environment_without_reopening_disabled_slot() {
         let tmp = std::env::temp_dir().join(format!("topology-timeout-{}", uuid::Uuid::new_v4()));

@@ -23,6 +23,34 @@ fn windowed(kind: NodeType, spare: Option<u32>, limit: u32, overflow: u32) -> Bo
     cfg
 }
 
+/// The Google host reports the limit its kernel runs with.
+fn report_limit(engine: &SchedulerEngine, limit: Option<u32>) {
+    engine.update_telemetry_from(
+        TelemetrySource::ControlPlane,
+        TelemetryBatchRequest {
+            nodes: ["A", "B"]
+                .map(|id| scheduler_proto::NodeTelemetryUpdate {
+                    node_key: format!("gemini_env:{id}").into(),
+                    runtime_max_concurrency: Some(limit),
+                    ..Default::default()
+                })
+                .into(),
+            ..Default::default()
+        },
+    );
+}
+
+/// `bootstrap` with kernels that have room for the extra requests.
+fn boot(engine: &SchedulerEngine, cfg: BootstrapRequest) {
+    let node = &cfg.config_snapshot.nodes[0];
+    let limit = node.capacity.max_concurrency + node.capacity.sticky_overflow;
+    let google = node.node_type == NodeType::GeminiEnv;
+    engine.bootstrap(cfg);
+    if google {
+        report_limit(engine, Some(limit));
+    }
+}
+
 /// Two accounts with one seat each and `overflow` extra for returning sessions.
 /// B is only a fallback: a lower tier.
 fn accounts(kind: NodeType, limit: u32, overflow: u32) -> BootstrapRequest {
@@ -97,7 +125,7 @@ async fn start(engine: &SchedulerEngine, req: AcquireRequest) -> AcquireResponse
 async fn a_returning_session_may_exceed_the_limit_and_new_ones_never_do() {
     for (kind, window) in CASES {
         let engine = SchedulerEngine::new(EngineOptions::default());
-        engine.bootstrap(windowed(kind, window, 1, 1));
+        boot(&engine, windowed(kind, window, 1, 1));
         for sid in ["A", "D"] {
             let lease = start(&engine, ask(kind, sid, sid)).await;
             assert_eq!(lease.selected_node.node_id, "A");
@@ -133,7 +161,7 @@ async fn many_returning_sessions_stay_within_the_extra_seats() {
         let mut cfg = windowed(kind, window, 2, 1);
         cfg.config_snapshot.nodes.remove(1);
         cfg.config_snapshot.pools[0].members.remove(1);
-        engine.bootstrap(cfg);
+        boot(&engine, cfg);
         for i in 0..12 {
             turn(
                 &engine,
@@ -179,14 +207,14 @@ async fn restart_keeps_the_home_without_occupying_it() {
     for (kind, window) in CASES {
         let before = SchedulerEngine::new(EngineOptions::default());
         let mut cfg = windowed(kind, window, 1, 1);
-        before.bootstrap(cfg.clone());
+        boot(&before, cfg.clone());
         turn(&before, ask(kind, "old", "seed"), ReleaseOutcome::Ok).await;
         cfg.active_sticky_bindings = before
             .drain_persistence(DrainRequest::default())
             .unwrap()
             .sticky_upserts;
         let engine = SchedulerEngine::new(EngineOptions::default());
-        engine.bootstrap(cfg.clone());
+        boot(&engine, cfg.clone());
         assert_eq!(running(&engine), [0, 0]);
         let new = start(&engine, ask(kind, "new", "new")).await;
         assert_eq!(new.selected_node.node_id, "A");
@@ -197,7 +225,7 @@ async fn restart_keeps_the_home_without_occupying_it() {
         // A home that cannot serve still loses the session.
         let engine = SchedulerEngine::new(EngineOptions::default());
         cfg.config_snapshot.nodes[0].enabled = false;
-        engine.bootstrap(cfg);
+        boot(&engine, cfg);
         let moved = start(&engine, ask(kind, "old", "moved")).await;
         assert_eq!(moved.selected_node.node_id, "B", "{kind:?} {window:?}");
     }
@@ -213,7 +241,7 @@ async fn a_queued_returning_session_takes_a_freed_extra_seat_before_new_ones() {
         pool.members.remove(1);
         pool.queue_wait_ms = 5_000;
         pool.queue_max = 8;
-        engine.bootstrap(cfg);
+        boot(&engine, cfg);
         for sid in ["x", "y"] {
             turn(&engine, ask(kind, sid, sid), ReleaseOutcome::Ok).await;
         }
@@ -270,7 +298,7 @@ async fn a_mixed_pool_keeps_the_record_by_the_settings_of_the_request_vendor() {
             mixed.session_sticky_enabled = !enabled;
             mixed.session_ttl_seconds = 60;
             snap.pools.push(vendor);
-            engine.bootstrap(cfg);
+            boot(&engine, cfg);
             let ask = |session: &str, request: &str| {
                 let mut req = ask(kind, session, request);
                 req.origin_pool_id = "__virtual_all__".into();
@@ -330,6 +358,66 @@ async fn a_kernel_without_room_reports_the_usable_extra_seats_and_why() {
             (3, usable, limit)
         );
     }
+}
+
+/// An older Google host does not say which limit its kernels run with.
+#[tokio::test]
+async fn a_google_host_without_a_kernel_limit_only_loses_the_extra_seats() {
+    use scheduler_proto::StickyOverflowLimit as Limit;
+    let kind = NodeType::GeminiEnv;
+    let engine = SchedulerEngine::new(EngineOptions::default());
+    engine.bootstrap(accounts(kind, 2, 1));
+    let usable = || {
+        let live = engine.live_snapshot();
+        let node = live.nodes.iter().find(|n| n.node_id == "A").unwrap();
+        assert_eq!((node.max_concurrency, node.sticky_overflow), (2, 1));
+        (
+            node.effective_max_concurrency,
+            node.sticky_overflow_usable,
+            node.sticky_overflow_limit,
+        )
+    };
+    let old_host = (2, 0, Some(Limit::KernelNotReloaded));
+    assert_eq!(usable(), old_host);
+    turn(&engine, ask(kind, "A", "seed"), ReleaseOutcome::Ok).await;
+    // New sessions still fill the whole limit.
+    let mut busy = Vec::new();
+    for sid in ["B", "C"] {
+        busy.push(start(&engine, ask(kind, sid, sid)).await);
+    }
+    assert_eq!(running(&engine), [2, 0]);
+    let a = start(&engine, ask(kind, "A", "a2")).await;
+    assert_eq!(a.selected_node.node_id, "B");
+    finish(&engine, &a, ReleaseOutcome::Aborted);
+
+    // The updated host reports, without a restart here.
+    report_limit(&engine, Some(3));
+    assert_eq!(usable(), (2, 1, None));
+    let a = start(&engine, ask(kind, "A", "a3")).await;
+    assert_eq!(a.selected_node.node_id, "A");
+    assert_eq!(running(&engine), [3, 0]);
+    finish(&engine, &a, ReleaseOutcome::Aborted);
+
+    // The kernel still runs with less than the new plan limit.
+    report_limit(&engine, Some(1));
+    assert_eq!(usable(), (1, 0, Some(Limit::KernelNotReloaded)));
+    // The host was rolled back.
+    report_limit(&engine, None);
+    assert_eq!(usable(), old_host);
+}
+
+#[tokio::test]
+async fn a_google_limit_at_the_kernel_maximum_is_not_an_outdated_host() {
+    use scheduler_proto::StickyOverflowLimit as Limit;
+    let engine = SchedulerEngine::new(EngineOptions::default());
+    engine.bootstrap(accounts(NodeType::GeminiEnv, 62, 5));
+    report_limit(&engine, Some(64));
+    let live = engine.live_snapshot();
+    let node = live.nodes.iter().find(|n| n.node_id == "A").unwrap();
+    assert_eq!(
+        (node.sticky_overflow_usable, node.sticky_overflow_limit),
+        (2, Some(Limit::KernelCapacity))
+    );
 }
 
 /// The window fills before the execution limit. Both take the same extra number, once.

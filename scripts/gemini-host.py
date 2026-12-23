@@ -8174,6 +8174,10 @@ class Host:
         policy = {**self.runtime_policy, "capacity_defaults": table}
         private_json(self.policy_file, policy)
         self.runtime_policy = policy
+        # `sync_account` takes each limit from the shard's policy. Its lock may be held
+        # for a slow kernel call, so only swap the reference.
+        for shard in list(self.daemon_shards.values()):
+            shard.policy = policy
         updated = skipped = failed = 0
         for identifier, env in self.environments.items():
             if env.get("concurrency_override", env.get("max_concurrency") is not None) or env.get(
@@ -12577,6 +12581,15 @@ class Host:
         )
         call_models = env.get("call_models")
         has_call_models = isinstance(call_models, list) and len(call_models) > 0
+        # The limit the kernel has accepted, or will start with. The gateway takes a
+        # missing field for an older host, whose kernels leave no extra room.
+        member = shard.members.get(env["id"]) if shard is not None and shard.is_alive() else None
+        if member is not None:
+            kernel_limit = member["max_concurrency"]
+        elif session is not None and session.is_alive():
+            kernel_limit = session.max_concurrency
+        else:
+            kernel_limit = kernel_concurrency(env, self.runtime_policy)
         return {
             "id": env["id"],
             **({"slot": env["slot"]} if isinstance(env.get("slot"), int) else {}),
@@ -12588,6 +12601,7 @@ class Host:
             **({"oauth_imported": True} if env.get("oauth_imported") else {}),
             "runtime_ready": runtime_ready,
             "max_concurrency": env_concurrency(env, self.runtime_policy),
+            "runtime_max_concurrency": kernel_limit,
             "concurrency_override": env.get("concurrency_override", env.get("max_concurrency") is not None),
             "max_sessions": env_capacity(env, self.runtime_policy, "max_sessions"),
             "max_sessions_override": env.get("max_sessions_override", env.get("max_sessions") is not None),

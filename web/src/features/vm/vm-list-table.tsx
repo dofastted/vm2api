@@ -799,9 +799,12 @@ const OVERFLOW_LIMIT_TEXT = {
 
 function overflowShortfall(vm: Vm): string {
   const v = vm.gemini ?? vm
-  return v.sticky_overflow_limit
-    ? `；老会话可超出 ${v.sticky_overflow_usable ?? 0}/${v.sticky_overflow ?? 0}，${OVERFLOW_LIMIT_TEXT[v.sticky_overflow_limit]}`
-    : ''
+  if (!v.sticky_overflow_limit) return ''
+  const why =
+    vm.gemini && v.sticky_overflow_limit === 'kernel_not_reloaded'
+      ? '宿主未更新或上限未应用'
+      : OVERFLOW_LIMIT_TEXT[v.sticky_overflow_limit]
+  return `；老会话可超出 ${v.sticky_overflow_usable ?? 0}/${v.sticky_overflow ?? 0}，${why}`
 }
 
 const zero = (n: number) => (n ? fmtNum(n) : <span className='ve-3'>0</span>)

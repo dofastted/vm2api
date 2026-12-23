@@ -12,8 +12,8 @@ use parking_lot::Mutex;
 use scheduler_proto::codex_quota::{FutureClamp, QuotaOrigin, incoming_wins, quota_account};
 use scheduler_proto::{
     ActiveHoursWindow, BackendNodeConfig, LeaseId, ModelGroupQuotaTelemetry, NodeCapacityConfig,
-    NodeQuotaOverride, NodeTelemetryUpdate, RestrictReason, ScopedSessionKey, TelemetrySource,
-    TransientBanCause,
+    NodeQuotaOverride, NodeTelemetryUpdate, NodeType, RestrictReason, ScopedSessionKey,
+    TelemetrySource, TransientBanCause,
 };
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -35,6 +35,8 @@ pub const FLAG_SINK_RATE_LIMIT: u16 = 1 << 10;
 
 // Six default worker health intervals. PoolHealth supplies the configured window.
 const DEFAULT_KERNEL_HEALTH_WINDOW_MS: u64 = 6 * 5_000;
+/// The most requests a Gemini kernel runs for one account. The host cuts its limit to this.
+const GEMINI_KERNEL_LIMIT: u32 = 64;
 
 /// Effective `sink_seq` at `now_ms`.
 ///
@@ -1680,12 +1682,15 @@ impl NodeMutable {
     }
 
     /// `overflow` as far as the running kernel can serve it. A kernel that still
-    /// runs with the old limit would only queue the extra requests.
-    pub fn usable_overflow(&self, cap: &NodeCapacityConfig) -> u32 {
+    /// runs with the old limit would only queue the extra requests. A Gemini host that
+    /// reports no kernel limit is an older one, which gives its kernels no extra room.
+    pub fn usable_overflow(&self, node: &scheduler_proto::BackendNodeConfig) -> u32 {
+        let cap = &node.capacity;
         self.runtime_max_concurrency
             .into_iter()
             .chain(self.kernel_slots.map(|k| k.running))
             .min()
+            .or((node.node_type == NodeType::GeminiEnv).then_some(cap.max_concurrency))
             .map_or(cap.sticky_overflow, |rt| {
                 cap.sticky_overflow
                     .min(rt.saturating_sub(cap.max_concurrency))
@@ -1695,26 +1700,30 @@ impl NodeMutable {
     /// Why `usable_overflow` is below the configured number.
     pub fn overflow_limit(
         &self,
-        cap: &NodeCapacityConfig,
+        node: &scheduler_proto::BackendNodeConfig,
     ) -> Option<scheduler_proto::ipc::StickyOverflowLimit> {
         use scheduler_proto::ipc::StickyOverflowLimit as Limit;
-        if self.usable_overflow(cap) >= cap.sticky_overflow {
+        let cap = &node.capacity;
+        if self.usable_overflow(node) >= cap.sticky_overflow {
             return None;
         }
         let wanted = cap.max_concurrency.saturating_add(cap.sticky_overflow);
         Some(match self.kernel_slots {
             Some(k) if k.planned < wanted => Limit::KernelCapacity,
             Some(k) if k.running >= wanted => Limit::KernelPressure,
+            None if node.node_type == NodeType::GeminiEnv
+                && self.runtime_max_concurrency == Some(GEMINI_KERNEL_LIMIT) =>
+            {
+                Limit::KernelCapacity
+            }
             _ => Limit::KernelNotReloaded,
         })
     }
 
     /// Log a change of `overflow_limit` once.
     pub fn log_overflow_limit(&mut self, node: &scheduler_proto::BackendNodeConfig) {
-        let usable = self.usable_overflow(&node.capacity);
-        let state = self
-            .overflow_limit(&node.capacity)
-            .map(|limit| (usable, limit));
+        let usable = self.usable_overflow(node);
+        let state = self.overflow_limit(node).map(|limit| (usable, limit));
         if self.logged_overflow == state {
             return;
         }

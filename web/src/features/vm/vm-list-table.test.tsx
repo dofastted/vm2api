@@ -1191,6 +1191,21 @@ describe('VM list summary', () => {
         sticky_overflow_limit: 'kernel_capacity',
       })
     ).toContain('请求 2/2；老会话可超出 0/3，本机内核放不下')
+    const google = geminiSlot({
+      id: 'gem-1',
+      name: 'gem-1',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      models: [],
+      inflight: 2,
+      max_concurrency: 2,
+      sticky_overflow: 1,
+      sticky_overflow_usable: 0,
+      sticky_overflow_limit: 'kernel_not_reloaded',
+    } as unknown as Parameters<typeof geminiSlot>[0])
+    expect(html(<Table vms={[google]} />)).toContain(
+      '老会话可超出 0/1，宿主未更新或上限未应用'
+    )
   })
 })
 

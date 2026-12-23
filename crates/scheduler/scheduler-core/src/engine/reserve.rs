@@ -206,7 +206,7 @@ impl SchedulerEngine {
         if home.as_ref() != Some(&node.node_key) {
             return 0;
         }
-        rt.inner.lock().usable_overflow(&node.capacity)
+        rt.inner.lock().usable_overflow(node)
     }
 
     pub(super) async fn authorize_candidate(
@@ -637,7 +637,7 @@ impl SchedulerEngine {
         let (lease_id, daily_check_info, root_online) = {
             let mut st = rt.inner.lock();
             // The kernel limit may have changed since `overflow` was read.
-            let overflow = overflow.min(st.usable_overflow(cap));
+            let overflow = overflow.min(st.usable_overflow(node));
             // Read before this lease marks the root online itself.
             let root_online = DailySessionLedger::codex_child_root(req).is_some()
                 && parent_key
