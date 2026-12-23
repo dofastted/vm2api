@@ -17,8 +17,8 @@ use crate::json_bridge::from_serde;
 use crate::kind::{is_codex_vm, is_host_runtime, is_kvm_runtime, str_or_empty};
 use crate::machine_spec::SystemRandom;
 use crate::maintain::{
-    ConfigCtx, ContainerFacts, DiskKind, Finding, HostDisk, Item, Options, apply_record_fixes,
-    df_probes, disk_target, inspect_host_disk, parse_df, record_drift, remove_rollback_dirs,
+    ConfigCtx, ContainerFacts, DiskKind, Finding, HostDisk, Item, Options, df_probes, disk_target,
+    fix_record, inspect_host_disk, parse_df, record_drift, remove_rollback_dirs, rerun_command,
     runtime_drift,
 };
 use crate::vm_file::Patch;
@@ -304,32 +304,13 @@ impl SlotLifecycle {
         let mut stored_gb = None;
         let written = self
             .patch_record(id, |record| {
-                let value = JsValue::Object(record.clone());
-                let target = is_kvm_runtime(&value).then(|| {
-                    let (mut gb, allow_lower) = if config {
-                        let t = disk_target(&value, &plan.routing, &plan.host, env);
-                        (t.gb, t.allow_lower)
-                    } else {
-                        (crate::capacity::slot_disk_gb(&value, &plan.routing), false)
-                    };
-                    if let (Some(df), Some(bytes)) = (&measured, plan.host.bytes) {
-                        let grown = crate::maintain::proactive_disk_gb(
-                            gb,
-                            bytes,
-                            df,
-                            options.disk_warn_pct,
-                        );
-                        gb = gb.max(grown);
-                    }
-                    (gb, allow_lower)
-                });
-                applied = apply_record_fixes(record, &ctx, target);
-                stored_gb = target.and_then(|_| {
-                    record
-                        .get("machine")
-                        .and_then(|m| m.get("disk_gb"))
-                        .and_then(JsValue::as_f64)
-                });
+                (applied, stored_gb) = fix_record(
+                    record,
+                    &ctx,
+                    config,
+                    measured.as_ref(),
+                    options.disk_warn_pct,
+                );
                 if applied.is_empty() {
                     Patch::Skip
                 } else {
@@ -392,8 +373,9 @@ impl SlotLifecycle {
         };
         out.map_err(|mut e| {
             e.message = format!(
-                "{}; the state disk is not expanded yet, data is kept and the slot stays down until the expansion completes. Rerun: kin-gateway vm-maintain --apply --components=disk --ids={id}",
-                e.message
+                "{}; the state disk is not expanded yet, data is kept and the slot stays down until the expansion completes. Rerun: {}",
+                e.message,
+                rerun_command(&self.deps.env, "disk", id)
             );
             e
         })
