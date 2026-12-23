@@ -1249,6 +1249,9 @@ pub fn verdict(state: &HealthState, now_ms: u64) -> Verdict {
         let (status, reason) = if quarantined {
             match credential {
                 CredentialState::Banned => ("account_banned", Some("account_banned".to_owned())),
+                CredentialState::SuspectedBan { .. } => {
+                    ("ban_suspected", Some("ban_suspected".to_owned()))
+                }
                 CredentialState::Revoked => ("reauth_required", Some("oauth_revoked".to_owned())),
                 CredentialState::NeedsUserAction { action } => match action {
                     UserAction::Reauth | UserAction::NewCredential => {
@@ -1286,7 +1289,9 @@ pub fn verdict(state: &HealthState, now_ms: u64) -> Verdict {
         };
         // A group cannot be retested until both the account and the path permit it.
         // Quarantined A/B accounts (Banned/Revoked/NeedsUserAction) must not loop probes.
-        let next_probe_at_ms = if matches!(
+        let next_probe_at_ms = if let CredentialState::SuspectedBan { until_ms, .. } = credential {
+            Some(until_ms)
+        } else if matches!(
             credential,
             CredentialState::Banned
                 | CredentialState::Revoked

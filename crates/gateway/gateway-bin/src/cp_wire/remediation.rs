@@ -637,6 +637,9 @@ impl RemediationRuntime {
                     mutated_topology = true;
                     gem_active = (gem_active - 1).max(0);
                 }
+                if actions_taken.is_empty() {
+                    continue;
+                }
 
                 let raw_email = env_val
                     .pointer("/account/email")
@@ -1100,13 +1103,9 @@ impl RemediationRecoveryHook for RemediationRuntime {
                     )
                 })?;
 
-            // 2. Restore schedulable flag.
-            let _ = self.gemini_plane.prefs.patch(
-                node_id,
-                &Map::from_iter([("schedulable".to_owned(), Value::Bool(true))]),
-            );
-
-            // 3. Clear persisted health states & unrest in SchedulerEngine before optional recheck.
+            // 2. Clear persisted health states & unrest in SchedulerEngine before optional recheck.
+            //    Keep `schedulable = false` until after `retest()` passes so a failed recheck
+            //    never leaves an unhealthy environment schedulable.
             cleared_health = self
                 .store
                 .remediation()
@@ -1128,7 +1127,7 @@ impl RemediationRecoveryHook for RemediationRuntime {
                 model_scope: None,
             });
 
-            // 4. If trigger_recheck, run model retest and verify it succeeded and is not quarantined.
+            // 3. If trigger_recheck, run model retest and verify it succeeded and is not quarantined.
             if trigger_recheck {
                 let run = self
                     .gemini_plane
@@ -1136,6 +1135,10 @@ impl RemediationRecoveryHook for RemediationRuntime {
                     .retest(node_id, None, None)
                     .await
                     .map_err(|e| {
+                        let _ = self.gemini_plane.prefs.patch(
+                            node_id,
+                            &Map::from_iter([("schedulable".to_owned(), Value::Bool(false))]),
+                        );
                         (
                             StatusCode::BAD_GATEWAY,
                             "gemini_recheck_failed",
@@ -1150,6 +1153,10 @@ impl RemediationRecoveryHook for RemediationRuntime {
                     || run.cancelled
                     || still_quarantined
                 {
+                    let _ = self.gemini_plane.prefs.patch(
+                        node_id,
+                        &Map::from_iter([("schedulable".to_owned(), Value::Bool(false))]),
+                    );
                     return Err((
                         StatusCode::CONFLICT,
                         "gemini_recheck_failed",
@@ -1161,7 +1168,11 @@ impl RemediationRecoveryHook for RemediationRuntime {
                 }
             }
 
-            // 5. Only now resolve open remediation actions.
+            // 4. Only now restore schedulable flag and resolve open remediation actions.
+            let _ = self.gemini_plane.prefs.patch(
+                node_id,
+                &Map::from_iter([("schedulable".to_owned(), Value::Bool(true))]),
+            );
             resolved_actions = self
                 .store
                 .remediation()

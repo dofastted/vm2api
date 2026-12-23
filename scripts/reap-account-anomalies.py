@@ -877,6 +877,7 @@ def run_reaper(
     claude_candidates: List[Dict[str, Any]] = []
     orphan_health_rows: List[Dict[str, Any]] = []
 
+    pg_missing_in_apply = False
     if pg is not None and not config.skip_pg:
         if ok_24h_override is None:
             ok_24h_map = fetch_ok_24h_counts(pg)
@@ -886,6 +887,12 @@ def run_reaper(
         orphan_health_rows = fetch_orphan_health_rows(pg, known_gemini_ids)
     elif not config.skip_pg:
         warnings.append("PostgreSQL client not configured/detected; skipping DB-backed checks")
+        if not config.dry_run and ok_24h_override is None:
+            pg_missing_in_apply = True
+            errors.append(
+                "fail-closed: PostgreSQL unavailable in apply mode; refusing to mutate "
+                "dead_gemini_accounts without verifying ok_24h == 0 (pass --skip-pg to override)"
+            )
 
     # 1. Gemini orphan directories
     orphan_dirs_eligible, orphan_dirs_skipped = scan_gemini_orphan_dirs(
@@ -895,15 +902,18 @@ def run_reaper(
     )
 
     # 2. Confirmed A-class dead Gemini accounts
-    dead_gemini_eligible, dead_gemini_skipped = scan_dead_gemini_accounts(
-        config.gemini_dir,
-        environments,
-        pg_dead_gemini_signals,
-        ok_24h_map,
-        grace_hours=config.grace_hours,
-        delete_expired_dirs=config.delete_expired_dirs,
-        pid_finder=pid_finder,
-    )
+    if pg_missing_in_apply:
+        dead_gemini_eligible, dead_gemini_skipped = [], []
+    else:
+        dead_gemini_eligible, dead_gemini_skipped = scan_dead_gemini_accounts(
+            config.gemini_dir,
+            environments,
+            pg_dead_gemini_signals,
+            ok_24h_map,
+            grace_hours=config.grace_hours,
+            delete_expired_dirs=config.delete_expired_dirs,
+            pid_finder=pid_finder,
+        )
 
     # 3. Un-drained Claude dead accounts
     claude_eligible, claude_skipped = filter_undrained_claude_accounts(

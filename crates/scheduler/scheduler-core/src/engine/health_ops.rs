@@ -183,7 +183,7 @@ impl SchedulerEngine {
         }
         if (resp.mode == CredentialHealthMode::Enforce || host) && resp.accepted > 0 {
             if let Some(v) = self.health_tracker.verdict_for(req.node_key.as_str(), now) {
-                if !resp.breaker_tripped {
+                if !resp.breaker_tripped || (v.gemini.is_some() && !v.quarantined) {
                     self.apply_health_verdict_to_node(req.node_key.as_str(), &v);
                 }
             }
@@ -310,6 +310,27 @@ impl SchedulerEngine {
                         "gemini_host_fleet_breaker_transient dur_ms={}",
                         health::ANTI_AVALANCHE_BREAK_MS
                     )),
+                );
+                return FailureVerdict::Recorded;
+            }
+            if !outcome.breaker_tripped
+                && let Some(ref v) = outcome.verdict
+                && let credential_health::CredentialState::SuspectedBan { until_ms, .. } =
+                    v.credential
+            {
+                self.apply_health_verdict_to_node(&lease.node_key, v);
+                if let Some(rt) = self.nodes.get(&lease.node_key) {
+                    let mut st = rt.inner.lock();
+                    st.node_cooldown_until_ms = st.node_cooldown_until_ms.max(until_ms);
+                    st.node_cooldown_reason = Some(CompactString::const_new("ban_suspected"));
+                    st.sync_fast(&rt.fast);
+                }
+                self.events.emit(
+                    SchedulerEventKind::NodeCooldown,
+                    Some(lease.resolved_pool_id.clone()),
+                    Some(lease.node_key.clone()),
+                    Some(lease.request_id.clone()),
+                    Some(format!("gemini_host_ban_suspected until_ms={until_ms}")),
                 );
                 return FailureVerdict::Recorded;
             }
