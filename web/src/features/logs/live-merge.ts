@@ -24,9 +24,6 @@ export const BURST_THRESHOLD = 40
 /** 暂停/握手/活跃缓冲区默认上限。 */
 export const MAX_PAUSED_BUFFER = 300
 
-/** 鼠标离开表格后的暂停解除宽限期（毫秒）。 */
-export const HOVER_RELEASE_GRACE_MS = 1200
-
 /** 页签隐藏超过该时长后断开 SSE 连接，切回时带游标续传。 */
 export const HIDDEN_DISCONNECT_MS = 30_000
 

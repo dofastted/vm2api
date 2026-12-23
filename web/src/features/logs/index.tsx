@@ -317,6 +317,15 @@ export function LogsPage() {
     () => [...USAGE_LOGS_BATCH_QUERY_KEY, apiFilters] as const,
     [apiFilters]
   )
+  const filtersRef = useRef(filters)
+  filtersRef.current = filters
+  const mutedRef = useRef(muted)
+  mutedRef.current = muted
+  const errorClassRef = useRef(errorClass)
+  errorClassRef.current = errorClass
+  const roleRef = useRef(role)
+  roleRef.current = role
+
   const live = useLiveUsageLogs({
     filters: apiFilters,
     enabled: isAutoRefresh || isFullscreen,
@@ -330,15 +339,55 @@ export function LogsPage() {
     detailOpen: detail !== null,
     onRowsApplied: handleRowsApplied,
   })
+  const liveStatusRaw = live.status
+  const liveSetPaused = live.setPaused
   const toggleLivePause = useCallback(() => {
-    live.setPaused(live.status !== 'paused')
-  }, [live])
+    liveSetPaused(liveStatusRaw !== 'paused')
+  }, [liveStatusRaw, liveSetPaused])
 
   const applyFilters = useCallback(
     (next: LogsFilterState) => {
       void navigate({ search: filtersToSearch(next) })
     },
     [navigate]
+  )
+
+  const handleClearFilters = useCallback(() => {
+    void navigate({ search: {} })
+  }, [navigate])
+
+  const handleSelectSession = useCallback(
+    (sessionId: string) => {
+      applyFilters({ ...filtersRef.current, sessionId })
+      setIsFilterOpen(true)
+    },
+    [applyFilters]
+  )
+
+  const handleSelectErrorClass = useCallback(
+    (id: string) => {
+      applyFilters({
+        ...filtersRef.current,
+        errorClass: id === errorClassRef.current ? undefined : id,
+      })
+    },
+    [applyFilters]
+  )
+
+  const handleSelectVm = useCallback(
+    (vmId: string) => {
+      applyFilters({ ...filtersRef.current, vmId })
+      setIsFilterOpen(true)
+    },
+    [applyFilters]
+  )
+
+  const handleHiddenColumnsChange = useCallback(
+    (next: LogsTableColumn[]) => {
+      setHiddenColumns(next)
+      if (user) writeHiddenColumns(user, next)
+    },
+    [user]
   )
 
   const saveMuted = useMutation({
@@ -353,19 +402,27 @@ export function LogsPage() {
     },
     onError: (error: Error) => toast.error(error.message || '保存失败'),
   })
+  const saveMutedMutateRef = useRef(saveMuted.mutate)
+  saveMutedMutateRef.current = saveMuted.mutate
 
-  function handleToggleMute(id: string) {
-    const willMute = !muted.includes(id)
-    const next = willMute ? [...muted, id] : muted.filter((m) => m !== id)
-    setMutedOverride(next)
-    writeMutedClasses(next)
-    // 屏蔽当前正在下钻的类时，钻取会与屏蔽态自相矛盾 —— 退回全部类。
-    if (willMute && errorClass === id)
-      applyFilters({ ...filters, errorClass: undefined })
-    // 非 admin 只存本地，不触发 PUT（后端 ACL 只放行 GET）。
-    if (role === 'admin') saveMuted.mutate(next)
-    void refreshUsageLogsQueries(qc)
-  }
+  const handleToggleMute = useCallback(
+    (id: string) => {
+      const currentMuted = mutedRef.current
+      const willMute = !currentMuted.includes(id)
+      const next = willMute
+        ? [...currentMuted, id]
+        : currentMuted.filter((m) => m !== id)
+      setMutedOverride(next)
+      writeMutedClasses(next)
+      // 屏蔽当前正在下钻的类时，钻取会与屏蔽态自相矛盾 —— 退回全部类。
+      if (willMute && errorClassRef.current === id)
+        applyFilters({ ...filtersRef.current, errorClass: undefined })
+      // 非 admin 只存本地，不触发 PUT（后端 ACL 只放行 GET）。
+      if (roleRef.current === 'admin') saveMutedMutateRef.current(next)
+      void refreshUsageLogsQueries(qc)
+    },
+    [applyFilters, qc]
+  )
 
   async function handleRefresh() {
     setIsRefreshing(true)
@@ -549,10 +606,7 @@ export function LogsPage() {
         <ActiveSessionsList
           maxHeight='200px'
           autoRefreshEnabled={!isFullscreen && isAutoRefresh}
-          onSelectSession={(sessionId) => {
-            applyFilters({ ...filters, sessionId })
-            setIsFilterOpen(true)
-          }}
+          onSelectSession={handleSelectSession}
         />
         {stats.isError && !stats.data ? (
           <div
@@ -576,20 +630,8 @@ export function LogsPage() {
             muted={muted}
             activeClass={errorClass}
             onToggleMute={handleToggleMute}
-            onSelectClass={(id) =>
-              applyFilters({
-                ...filters,
-                errorClass: id === errorClass ? undefined : id,
-              })
-            }
-            onSelectVm={
-              isAdmin
-                ? (vmId) => {
-                    applyFilters({ ...filters, vmId })
-                    setIsFilterOpen(true)
-                  }
-                : undefined
-            }
+            onSelectClass={handleSelectErrorClass}
+            onSelectVm={isAdmin ? handleSelectVm : undefined}
           />
         ) : null}
         {filterCount > 0 ? <UsageLogsStatsPanel filters={apiFilters} /> : null}
@@ -633,10 +675,7 @@ export function LogsPage() {
               <div className='hidden md:inline-flex'>
                 <ColumnVisibilityDropdown
                   hidden={hiddenColumns}
-                  onChange={(next) => {
-                    setHiddenColumns(next)
-                    if (user) writeHiddenColumns(user, next)
-                  }}
+                  onChange={handleHiddenColumnsChange}
                 />
               </div>
               <LogsAppearancePopover
@@ -695,7 +734,7 @@ export function LogsPage() {
                   isAdmin={isAdmin}
                   filters={filters}
                   onApply={applyFilters}
-                  onReset={() => void navigate({ search: {} })}
+                  onReset={handleClearFilters}
                 />
               </div>
             ) : null}
@@ -725,7 +764,7 @@ export function LogsPage() {
             onSnapshotReadyChange={setMainSnapshotReady}
             onFetchingChange={setMainFetching}
             liveAnimationBus={liveAnimationBus}
-            onClearFilters={() => void navigate({ search: {} })}
+            onClearFilters={handleClearFilters}
           />
         </div>
       </div>

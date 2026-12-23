@@ -1090,7 +1090,19 @@ mod pre_first_frame_failure_exits {
         let (addr_503, srv_503) = spawn_static_upstream(
             StatusCode::OK,
             vec![("content-type", "text/event-stream")],
-            b"data: {\"error\":{\"code\":503,\"status\":\"UNAVAILABLE\",\"message\":\"generic backend failure\"}}\n\n",
+            b"data: {\"error\":{\"code\":503,\"message\":\"generic backend failure\"}}\n\n",
+        )
+        .await;
+        let (addr_503_unavail, srv_503_unavail) = spawn_static_upstream(
+            StatusCode::OK,
+            vec![("content-type", "text/event-stream")],
+            b"data: {\"error\":{\"code\":503,\"status\":\"UNAVAILABLE\",\"message\":\"The service is currently unavailable.\"}}\n\n",
+        )
+        .await;
+        let (addr_503_cap, srv_503_cap) = spawn_static_upstream(
+            StatusCode::OK,
+            vec![("content-type", "text/event-stream")],
+            b"data: {\"error\":{\"code\":503,\"status\":\"UNAVAILABLE\",\"message\":\"Temporary upstream issue\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":\"MODEL_CAPACITY_EXHAUSTED\"}]}}\n\n",
         )
         .await;
         let (addr_ban, srv_ban) = spawn_static_upstream(
@@ -1237,6 +1249,42 @@ mod pre_first_frame_failure_exits {
             Some(scheduler_proto::TransientBanCause::Server5xx),
             "generic SSE 503 counterexample must start the 30s Server5xx ban"
         );
+        let (eng_unavail, _, out_unavail, _) =
+            run_one_gemini_sse("genv_unavail", addr_503_unavail, true).await;
+        let UnifiedExecutionOutcome::Immediate(resp_unavail) = out_unavail else {
+            panic!("expected pre-commit Immediate 503 on SSE UNAVAILABLE frame");
+        };
+        assert_eq!(resp_unavail.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(eng_unavail.health().active_leases, 0);
+        let (cd_unavail, _, perm_unavail, _) =
+            eng_unavail.node_health_snapshot("gemini_env:genv_unavail");
+        assert_eq!(
+            cd_unavail, 0,
+            "SSE 503 UNAVAILABLE must map to Overloaded529 without whole-node cooldown"
+        );
+        assert!(!perm_unavail);
+        assert_eq!(
+            eng_unavail.transient_ban_snapshot("gemini_env:genv_unavail"),
+            (0, None, None),
+            "SSE 503 UNAVAILABLE must not start a 30s transient ban"
+        );
+        let (eng_cap, _, out_cap, _) = run_one_gemini_sse("genv_cap", addr_503_cap, true).await;
+        let UnifiedExecutionOutcome::Immediate(resp_cap) = out_cap else {
+            panic!("expected pre-commit Immediate 503 on SSE MODEL_CAPACITY_EXHAUSTED frame");
+        };
+        assert_eq!(resp_cap.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(eng_cap.health().active_leases, 0);
+        let (cd_cap, _, perm_cap, _) = eng_cap.node_health_snapshot("gemini_env:genv_cap");
+        assert_eq!(
+            cd_cap, 0,
+            "SSE 503 MODEL_CAPACITY_EXHAUSTED must not apply whole-node cooldown"
+        );
+        assert!(!perm_cap);
+        assert_eq!(
+            eng_cap.transient_ban_snapshot("gemini_env:genv_cap"),
+            (0, None, None),
+            "SSE 503 MODEL_CAPACITY_EXHAUSTED must not start a 30s transient ban"
+        );
 
         // D. Non-streaming `stream = false` SSE 403 TOS_VIOLATION -> `PermanentBan`
         let (eng_ban, _, _, _) = run_one_gemini_sse("genv_ban", addr_ban, false).await;
@@ -1249,6 +1297,8 @@ mod pre_first_frame_failure_exits {
         srv_to.abort();
         srv_kb.abort();
         srv_503.abort();
+        srv_503_unavail.abort();
+        srv_503_cap.abort();
         srv_ban.abort();
     }
 

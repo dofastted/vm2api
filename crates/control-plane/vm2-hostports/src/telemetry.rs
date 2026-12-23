@@ -37,6 +37,7 @@ use vm2_kernelops::health::{KernelExec, kernel_paths};
 use vm2_panel::handlers::slots::detail::{
     crag_telemetry_status, named_kernel, to_public_kernel_health,
 };
+use vm2_panel::handlers::slots::process_status::{APPLY_SCOPES, TELEMETRY_STAYS_OFF};
 use vm2_panel::routing::TelemetryChange;
 use vm2_slot::env::SlotEnv;
 use vm2_slot::identity::projection::{PresetOpts, sync_slot_identity_timezone_and_preset};
@@ -52,7 +53,6 @@ use vm2_slot::slot_exec::{SlotExecOpts, SlotRun, cli_view, slot_exec_container};
 pub const TELEMETRY_UPLOAD_INTERVAL_DEFAULT: i64 = 600;
 pub const TELEMETRY_UPLOAD_INTERVAL_MIN: i64 = 60;
 pub const TELEMETRY_UPLOAD_INTERVAL_MAX: i64 = 86_400;
-pub const TELEMETRY_AUDIT_RETENTION_DAYS: [i64; 3] = [1, 7, 30];
 
 const MAX_TELEMETRY_LOG_BYTES: usize = 65_536;
 const MAX_TELEMETRY_AUDIT_BYTES: usize = 512 * 1024;
@@ -145,23 +145,6 @@ fn int_exact(v: Option<&Value>) -> Option<i64> {
                 .map(|x| x as i64)
         }),
         _ => None,
-    }
-}
-
-/// `telemetryAuditRetentionDays(routing, projectRoot)`.
-pub fn telemetry_audit_retention_days(
-    routing: Option<&Value>,
-    project_root: Option<&Path>,
-    env: Option<&SlotEnv>,
-) -> i64 {
-    let resolved = routing_for(routing, project_root, env);
-    let days = resolved
-        .as_ref()
-        .and_then(|r| r.get("telemetry"))
-        .and_then(|t| t.get("audit_retention_days"));
-    match int_exact(days) {
-        Some(d) if TELEMETRY_AUDIT_RETENTION_DAYS.contains(&d) => d,
-        _ => 7,
     }
 }
 
@@ -928,37 +911,24 @@ pub async fn verify_crag_telemetry_policy(
     vm: &Value,
     enabled: bool,
     timeout_ms: u64,
-    audit_retention_days: Option<i64>,
     apply_fn: Option<&TelemetryApplyFn>,
 ) -> Value {
     let mut req_body = Map::new();
     req_body.insert("enabled".into(), Value::Bool(enabled));
-    if let Some(days) = audit_retention_days {
-        req_body.insert("audit_retention_days".into(), json!(days));
-    }
     let req_val = Value::Object(req_body);
     let (status, body) = match apply_fn {
         Some(f) => f(project_root.to_path_buf(), vm.clone(), req_val, timeout_ms).await,
         None => uds_telemetry_apply(project_root, vm, &req_val, timeout_ms).await,
     };
 
-    let scope_ok = matches!(
-        body.get("scope").and_then(Value::as_str),
-        Some(
-            "native_claude_launch"
-                | "headless_bridge"
-                | "native_tui"
-                | "native_cc"
-                | "companion_pty"
-        )
-    );
-    let audit_ok =
-        audit_retention_days.is_none_or(|d| int_exact(body.get("audit_retention_days")) == Some(d));
+    let scope_ok = body
+        .get("scope")
+        .and_then(Value::as_str)
+        .is_some_and(|s| APPLY_SCOPES.contains(&s));
     if status == 200
         && body.get("ok") == Some(&Value::Bool(true))
         && body.get("applied") == Some(&Value::Bool(true))
         && body.get("enabled") == Some(&Value::Bool(enabled))
-        && audit_ok
         && scope_ok
         && matches!(body.get("upload_confirmed"), Some(Value::Bool(_)))
     {
@@ -980,9 +950,6 @@ pub async fn verify_crag_telemetry_policy(
             body.get("scope").cloned().unwrap_or(Value::Null),
         );
         out.insert("upload_confirmed".into(), Value::Bool(upload_confirmed));
-        if let Some(days) = audit_retention_days {
-            out.insert("audit_retention_days".into(), json!(days));
-        }
         if let Some(ts) = last_upload_at {
             out.insert("last_upload_at".into(), Value::String(ts));
         }
@@ -1437,6 +1404,28 @@ pub fn sync_native_telemetry_config(
     }
 }
 
+/// What a running CRAG kernel is sent once the slot's settings are published. A slot boot
+/// holds off (`ExecDeps::telemetry_stays_off`) is only ever told to turn telemetry off.
+async fn apply_live_crag_policy(
+    project_root: &Path,
+    record: &Value,
+    enabled: bool,
+    stays_off: bool,
+    timeout_ms: u64,
+    apply_fn: Option<&TelemetryApplyFn>,
+) -> Value {
+    if enabled && stays_off {
+        return json!({
+            "ok": true,
+            "applied": false,
+            "enabled": false,
+            "code": "telemetry_held_off",
+            "error": TELEMETRY_STAYS_OFF,
+        });
+    }
+    verify_crag_telemetry_policy(project_root, record, enabled, timeout_ms, apply_fn).await
+}
+
 // ------------------------------------------------------------------ applyNativeTelemetry
 
 fn vm_kind_label(kind: VmKind) -> &'static str {
@@ -1578,7 +1567,6 @@ async fn restart_for_crag_telemetry(
                     &cur,
                     enabled,
                     timeout_ms,
-                    None,
                     hooks.apply_fn.as_ref(),
                 )
                 .await;
@@ -1671,7 +1659,6 @@ async fn restart_for_crag_telemetry(
                     &latest,
                     enabled,
                     timeout_ms,
-                    None,
                     hooks.apply_fn.as_ref(),
                 )
                 .await;
@@ -1993,22 +1980,12 @@ pub async fn apply_native_telemetry(
                 result.insert("error".into(), json!("运行中的 CRAG 不支持遥测生效路由"));
                 return Value::Object(result);
             }
-            let audit_days = health
-                .as_ref()
-                .is_some_and(supports_crag_telemetry_audit)
-                .then(|| {
-                    telemetry_audit_retention_days(
-                        Some(routing),
-                        Some(&deps.project_root),
-                        Some(&deps.env),
-                    )
-                });
-            let verified = verify_crag_telemetry_policy(
+            let verified = apply_live_crag_policy(
                 &deps.project_root,
                 &record,
                 enabled,
+                deps.telemetry_stays_off(&record, routing),
                 timeout_ms,
-                audit_days,
                 hooks.apply_fn.as_ref(),
             )
             .await;
@@ -2240,7 +2217,6 @@ pub async fn sync_telemetry_upload_interval(
             && !opt_in
             && !change.disable_nonessential_changed
             && res.get("applied") == Some(&Value::Bool(true))
-            && res.get("audit_retention_days").is_none()
         {
             skipped += 1;
             continue;
@@ -2411,6 +2387,59 @@ mod stage3_telemetry_tests {
         assert!(!supports_crag_native_tui_telemetry(&health_legacy));
     }
 
+    /// The 6.0.44 apply route: exactly `{enabled}`, anything else is a 400; scope `native_tui`.
+    fn strict_kernel(sent: Arc<std::sync::Mutex<Vec<Value>>>) -> TelemetryApplyFn {
+        Arc::new(move |_root, _vm, req, _timeout| {
+            sent.lock().unwrap().push(req.clone());
+            Box::pin(async move {
+                match req.as_object().filter(|o| o.len() == 1) {
+                    Some(o) if o.get("enabled").is_some_and(Value::is_boolean) => (
+                        200,
+                        json!({
+                            "ok": true,
+                            "applied": true,
+                            "enabled": o["enabled"],
+                            "scope": "native_tui",
+                            "upload_confirmed": o["enabled"],
+                        }),
+                    ),
+                    _ => (
+                        400,
+                        json!({ "error": {
+                            "type": "invalid_request_error",
+                            "message": "expected only a boolean enabled field",
+                        }}),
+                    ),
+                }
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn running_crag_kernel_accepts_the_published_telemetry_policy() {
+        for (stays_off, enabled) in [(false, true), (false, false), (true, true), (true, false)] {
+            let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let kernel = strict_kernel(sent.clone());
+            let res = apply_live_crag_policy(
+                Path::new("/tmp"),
+                &json!({ "id": "vm-strict-1" }),
+                enabled,
+                stays_off,
+                2000,
+                Some(&kernel),
+            )
+            .await;
+            assert_eq!(res["ok"], true, "{res}");
+            if stays_off && enabled {
+                assert_eq!(res["applied"], false, "{res}");
+                assert!(sent.lock().unwrap().is_empty());
+            } else {
+                assert_eq!(res["applied"], true, "{res}");
+                assert_eq!(*sent.lock().unwrap(), vec![json!({ "enabled": enabled })]);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn verify_crag_telemetry_policy_accepts_companion_pty_native_tui_scopes() {
         let vm = json!({ "id": "vm-pty-1" });
@@ -2431,21 +2460,14 @@ mod stage3_telemetry_tests {
                             "applied": true,
                             "enabled": req["enabled"],
                             "scope": s,
-                            "audit_retention_days": req["audit_retention_days"],
                             "upload_confirmed": req["enabled"],
                         }),
                     )
                 })
             });
-            let res = verify_crag_telemetry_policy(
-                Path::new("/tmp"),
-                &vm,
-                true,
-                2000,
-                Some(7),
-                Some(&mock_apply),
-            )
-            .await;
+            let res =
+                verify_crag_telemetry_policy(Path::new("/tmp"), &vm, true, 2000, Some(&mock_apply))
+                    .await;
             assert_eq!(res["ok"], true, "scope {scope} should succeed: {res}");
             assert_eq!(res["scope"], scope);
             assert_eq!(res["upload_confirmed"], true);
