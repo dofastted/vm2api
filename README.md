@@ -82,7 +82,7 @@
 - **API 直连**：在 `#/api` 为渠道「获取模型」，已保存且未改配置的渠道会立即写入模型列表，新建或修改的渠道需点「保存」。生成密钥时选择「API 直连」和具体渠道；此密钥的 `/v1/models` 和推理都只用所选渠道，不经 OAuth / Codex 槽位。已有未绑定密钥沿用原协议范围，可编辑后绑定。Anthropic 端点可单独开关「风控前置审查」。
 - **协议与计费**：官方 Claude Code 透传、缓存断点 TTL 与 `max_tokens` 默认值（如 Haiku 5.5 为 100K）与面板一致；GPT Image 模型可在 Chat / Responses 路径出图；第三方计费限制类上游错误返回 400 `third_party_client`（不写拒答缓存，真实上游 400 按 10 分钟会话封锁处理）。
 - **封控与配额**：决策模型支持多组 URL / Key；托管密钥可 `GET /v1/me/quota` 与 `GET /v1/me/usage`；租户可看用量统计，虚拟机只读（无代理与重新授权）。
-- **面板与运维**：按角色隐藏无权页面；槽位官方登录执行 `claude auth login`；平滑停机时 `/health` 返回 503 `shutting_down`；控制面升级由 `panel-upgrade.sh` 重建控制面并调用 `fleet-services.mjs`（同步 `wrap-cli` 与 telemetry）及 `vm-maintain.mjs`；升级 CRAG 请通过面板 `/wrap` 或 `deploy/install.sh crag-update`，勿覆盖 `routing.json`、`vms/`、`data/`、`.env`。
+- **面板与运维**：按角色隐藏无权页面；槽位官方登录执行 `claude auth login`；平滑停机时 `/health` 返回 503 `shutting_down`；控制面升级由 `panel-upgrade.sh` 重建控制面并调用 `kin-gateway fleet-services`（同步 `wrap-cli` 与 telemetry）及 `kin-gateway vm-maintain`；升级 CRAG 请通过面板 `/wrap` 或 `deploy/install.sh crag-update`，勿覆盖 `routing.json`、`vms/`、`data/`、`.env`。
 - **集群**：支持运行中 / 冷迁移 Linux KVM 槽与内存扩容，见 [槽位迁移说明](docs/slot-migration.md)。
 
 ---
@@ -303,7 +303,7 @@ Current v1.5 baseline (`VERSION=1.5.006`; see [CHANGELOG.md](CHANGELOG.md) for f
 - **Direct API**: Panel API config at `#/api`; `api` keys route to upstream by endpoint protocol, not OAuth/Codex slots. Anthropic endpoints can enable pre-hop risk review separately.
 - **Protocol & billing**: Official Claude Code passthrough, cache TTL, and default `max_tokens` align with the panel; GPT Image works via Chat/Responses; upstream third-party billing limits return 400 `third_party_client` (not added to the refusal cache; real upstream 400s apply a 10-minute session block).
 - **Gates & tenants**: Decision model supports multiple URL/key sets; keys expose `GET /v1/me/quota` and `GET /v1/me/usage`; tenant stats and read-only VM views.
-- **Panel & ops**: Role-based page access; slot login runs `claude auth login`; draining upgrades expose 503 on `/health`. Panel upgrades recreate the control plane and run `fleet-services.mjs` (`wrap-cli` + telemetry) and `vm-maintain.mjs`; upgrade CRAG via `/wrap` or `deploy/install.sh crag-update`, and never overwrite `routing.json`, `vms/`, `data/`, or `.env`.
+- **Panel & ops**: Role-based page access; slot login runs `claude auth login`; draining upgrades expose 503 on `/health`. Panel upgrades recreate the control plane and run `kin-gateway fleet-services` (`wrap-cli` + telemetry) and `kin-gateway vm-maintain`; upgrade CRAG via `/wrap` or `deploy/install.sh crag-update`, and never overwrite `routing.json`, `vms/`, `data/`, or `.env`.
 - **Cluster**: Live and cold KVM slot migration plus RAM resize—[docs/slot-migration.md](docs/slot-migration.md).
 
 Guide: [vm2api.fkcodex.com/zh](https://vm2api.fkcodex.com/zh/).
