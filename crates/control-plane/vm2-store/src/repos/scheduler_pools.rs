@@ -23,7 +23,8 @@ use tokio_postgres::types::ToSql;
 
 pub const DEFAULT_PROVIDER_SCOPE: &str = "mixed";
 pub const DEFAULT_INTRA_TIER_STRATEGY: &str = "inherit";
-pub const DEFAULT_SESSION_OVERFLOW_POLICY: &str = "spill_immediately";
+pub const DEFAULT_SESSION_BUSY_WAIT_MS: i64 = 5_000;
+pub const DEFAULT_SESSION_OVERFLOW_POLICY: &str = "wait_then_spill";
 pub const DEFAULT_SYSTEM_PROMPT_PRESET: &str = "official_full";
 pub const DEFAULT_CLIENT_SYSTEM_POLICY: &str = "prepend_pool";
 pub const DEFAULT_JEV_PROFILE: &str = "inherit_global";
@@ -868,7 +869,10 @@ impl SchedulerPoolsRepo {
             Box::new(to_i32(num("machine_ttl_seconds", 604800.0))?),
             Box::new(flag("session_sticky_enabled", true)),
             Box::new(to_i32(num("session_ttl_seconds", 86400.0))?),
-            Box::new(to_i32(num("session_busy_wait_ms", 0.0))?),
+            Box::new(to_i32(num(
+                "session_busy_wait_ms",
+                DEFAULT_SESSION_BUSY_WAIT_MS as f64,
+            ))?),
             Box::new(s(
                 "session_overflow_policy",
                 DEFAULT_SESSION_OVERFLOW_POLICY,

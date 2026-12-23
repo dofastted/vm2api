@@ -2046,7 +2046,8 @@ impl SchedulerPersistenceStore {
                 intra_tier_strategy: settings.intra_tier_strategy,
                 queue_max: settings.queue_max,
                 queue_wait_ms: settings.queue_wait_ms,
-                session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
+                session_busy_wait_ms: settings.session_busy_wait_ms,
+                session_overflow_policy: settings.session_overflow_policy,
                 reject_foreign_session: None,
                 unbound_idle_first_window_seconds: settings.unbound_idle_first_window_seconds,
                 system_prompt_mode: settings.system_prompt_mode,
@@ -2269,9 +2270,9 @@ fn resolve_db_pool_idle_first_window_seconds(
 
 fn parse_session_overflow_policy(raw: &str) -> SessionOverflowPolicy {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "wait_then_spill" => SessionOverflowPolicy::WaitThenSpill,
+        "spill_immediately" => SessionOverflowPolicy::SpillImmediately,
         "strict" => SessionOverflowPolicy::Strict,
-        _ => SessionOverflowPolicy::SpillImmediately,
+        _ => SessionOverflowPolicy::WaitThenSpill,
     }
 }
 

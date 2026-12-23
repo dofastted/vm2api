@@ -33,8 +33,8 @@ export const POOL_LOCKED_DEFAULTS = {
   machine_ttl_seconds: 604800, // 7 天
   session_sticky_enabled: true,
   session_ttl_seconds: 86400, // 24 小时
-  session_overflow_policy: 'spill_immediately' as SessionOverflowPolicy, // D2: 满了就换
-  session_busy_wait_ms: 0, // D2: 零干等
+  session_overflow_policy: 'wait_then_spill' as SessionOverflowPolicy, // 护栏默认: 先短等再溢出，防横向扩散
+  session_busy_wait_ms: 5000, // 护栏默认: 5000ms
   unbound_idle_first_window_seconds: null as number | null,
   system_prompt_mode: 'inherit_global' as SystemPromptMode,
   system_prompt_preset: 'official_full' as SystemPromptPreset,

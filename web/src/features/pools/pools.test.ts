@@ -245,9 +245,9 @@ describe('v4 locked defaults & provider prompt lock', () => {
   it('enforces all v4 locked default values on new pool drafts', () => {
     expect(POOL_LOCKED_DEFAULTS.exclusive_members).toBe(false)
     expect(POOL_LOCKED_DEFAULTS.session_overflow_policy).toBe(
-      'spill_immediately'
+      'wait_then_spill'
     )
-    expect(POOL_LOCKED_DEFAULTS.session_busy_wait_ms).toBe(0)
+    expect(POOL_LOCKED_DEFAULTS.session_busy_wait_ms).toBe(5000)
     expect(POOL_LOCKED_DEFAULTS.machine_ttl_seconds).toBe(604800)
     expect(POOL_LOCKED_DEFAULTS.session_ttl_seconds).toBe(86400)
     expect(POOL_LOCKED_DEFAULTS.session_queue_max).toBe(16)
@@ -258,8 +258,8 @@ describe('v4 locked defaults & provider prompt lock', () => {
     const draft = createDefaultPoolDraft()
     expect(draft.intra_tier_strategy).toBe('inherit')
     expect(draft.exclusive_members).toBe(false)
-    expect(draft.session_overflow_policy).toBe('spill_immediately')
-    expect(draft.session_busy_wait_ms).toBe(0)
+    expect(draft.session_overflow_policy).toBe('wait_then_spill')
+    expect(draft.session_busy_wait_ms).toBe(5000)
     expect(draft.machine_ttl_seconds).toBe(604800)
     expect(draft.session_ttl_seconds).toBe(86400)
     expect(draft.session_queue_max).toBe(16)

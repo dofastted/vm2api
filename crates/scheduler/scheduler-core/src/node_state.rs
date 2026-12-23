@@ -122,6 +122,7 @@ pub struct AtomicNodeFast {
     pub quota_reset_7d_at_ms: AtomicU64,
     pub daily_sessions_used: AtomicU32,
     pub last_recent_session_ms: AtomicU64,
+    pub last_success_at_ms: AtomicU64,
     pub soonest_reset_at_ms: AtomicU64,
     /// One atomic keeps the zero-capacity signal and its expiry inseparable for ranking.
     pub kernel_full_until_ms: AtomicU64,
@@ -150,6 +151,7 @@ impl Default for AtomicNodeFast {
             quota_reset_7d_at_ms: AtomicU64::new(0),
             daily_sessions_used: AtomicU32::new(0),
             last_recent_session_ms: AtomicU64::new(0),
+            last_success_at_ms: AtomicU64::new(0),
             soonest_reset_at_ms: AtomicU64::new(0),
             kernel_full_until_ms: AtomicU64::new(0),
         }
@@ -463,6 +465,11 @@ pub struct NodeMutable {
     pub model_group_cooldowns: HashMap<CompactString, ModelCooldownEntry>,
     pub probe_in_flight: bool,
     pub last_probe_at_ms: u64,
+    /// Last confirmed HTTP 200 success timestamp (epoch ms), used to separate realtime `auth_dead`
+    /// bans (<600s) from delayed discovery waves (>=3600s) and to arm cold-node canaries (>2h).
+    pub last_success_at_ms: u64,
+    /// While `now_ms < canary_until_ms`, effective concurrency is capped to 1 for safe wakeup.
+    pub canary_until_ms: u64,
 
     // R1/R2 transient ban (Timeout / Server5xx, design §12-1 / §13.2). In-memory only.
     /// End of the fixed ban window; `0` = not banned. Unavailable while `now < until`.
@@ -610,6 +617,8 @@ impl Default for NodeMutable {
             model_group_cooldowns: HashMap::new(),
             probe_in_flight: false,
             last_probe_at_ms: 0,
+            last_success_at_ms: 0,
+            canary_until_ms: 0,
             transient_ban_until_ms: 0,
             transient_ban_cause: None,
             transient_ban_hold: None,
@@ -879,6 +888,8 @@ impl NodeMutable {
             .store(self.daily_sessions_used, Ordering::Release);
         fast.kernel_full_until_ms
             .store(self.kernel_full_until_ms(), Ordering::Release);
+        fast.last_success_at_ms
+            .store(self.last_success_at_ms, Ordering::Release);
         let max_recent = self
             .recent_sessions
             .iter()
@@ -1672,6 +1683,17 @@ impl NodeMutable {
         match self.runtime_max_concurrency {
             Some(rt_max) => cap.max_concurrency.min(rt_max),
             None => cap.max_concurrency,
+        }
+    }
+
+    /// Same as `effective_max_concurrency`, additionally capping to `1` while a cold-node
+    /// canary wakeup window is active (`now_ms < canary_until_ms`).
+    pub fn effective_max_concurrency_at(&self, cap: &NodeCapacityConfig, now_ms: u64) -> u32 {
+        let base = self.effective_max_concurrency(cap);
+        if base > 1 && self.canary_until_ms > now_ms {
+            1
+        } else {
+            base
         }
     }
 

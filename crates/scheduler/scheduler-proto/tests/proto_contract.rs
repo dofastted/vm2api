@@ -9,10 +9,10 @@ fn pool_config_defaults_match_locked_v4_decisions() {
     assert!(!p.exclusive_members, "D1 default must be false");
     assert_eq!(
         p.session_overflow_policy,
-        SessionOverflowPolicy::SpillImmediately,
-        "D2 default must be spill_immediately"
+        SessionOverflowPolicy::WaitThenSpill,
+        "safe default must be wait_then_spill"
     );
-    assert_eq!(p.session_busy_wait_ms, 0, "D2 default must be 0ms");
+    assert_eq!(p.session_busy_wait_ms, 5_000, "safe default must be 5000ms");
     assert_eq!(p.machine_ttl_seconds, 604_800, "default 1 week TTL");
     assert_eq!(p.session_ttl_seconds, 86_400, "default 24h TTL");
     assert_eq!(p.session_queue_max, 16);
