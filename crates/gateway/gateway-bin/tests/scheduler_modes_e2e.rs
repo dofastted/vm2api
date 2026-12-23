@@ -689,6 +689,14 @@ async fn routing_modes_propagate_from_config_through_schedcfg_and_drive_schedule
         telemetry_with_headroom(5.0, 45.0, 50.0, 5.0, 50.0, 5.0),
     );
 
+    // Phases A and B left recent sessions on both accounts. Start clean, so that avoiding
+    // the one the foreign session uses is the only reason to pick claude-lo below.
+    for node in ["claude_vm:claude-hi", "claude_vm:claude-lo"] {
+        engine.delete_sticky(&scheduler_proto::StickyQuery {
+            node_key: Some(node.into()),
+            ..Default::default()
+        });
+    }
     // Foreign session binds claude-hi within the 300s idle-first window -> new machine prefers idle claude-lo.
     let (foreign, _) = acquire_commit_release(
         &engine,
@@ -717,9 +725,9 @@ async fn routing_modes_propagate_from_config_through_schedcfg_and_drive_schedule
         "unbound_exp={unbound_exp:?}"
     );
 
-    // Reverting Gemini from Fill (which packed gem-hi to 7 seats vs gem-lo 1) ->
-    // explicit Balanced override catches gem-lo up (2 picks) then rotates back to gem-hi (3 picks)
-    // and gem-lo (1 pick) via weighted seat-load + SWRR despite headroom gap (both < 16 max_sessions).
+    // Reverting Gemini from Fill -> explicit Balanced override shares new sessions by
+    // sub_weight (30:10) despite the headroom gap. The idle sessions Fill left on gem-hi are no
+    // load, so gem-lo has nothing to catch up on: six picks are hi, lo, hi, hi, hi, lo.
     let mut gem_c_counts: HashMap<String, usize> = HashMap::new();
     for i in 0..6 {
         let (nk, _) = acquire_commit_release(
@@ -736,11 +744,11 @@ async fn routing_modes_propagate_from_config_through_schedcfg_and_drive_schedule
     }
     assert_eq!(
         gem_c_counts.get("gemini_env:gem-hi").copied().unwrap_or(0),
-        3
+        4
     );
     assert_eq!(
         gem_c_counts.get("gemini_env:gem-lo").copied().unwrap_or(0),
-        3
+        2
     );
 
     let _ = std::fs::remove_dir_all(&dir);

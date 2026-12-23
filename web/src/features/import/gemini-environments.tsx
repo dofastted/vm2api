@@ -16,6 +16,7 @@ import type {
   CredentialLifecycleSummary,
   HealthVerdict,
   LiveModelCooldown,
+  Vm,
   VmCircuit,
   VmProxySnap,
 } from '@/types/panel-vm'
@@ -348,6 +349,9 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   max_sessions?: number
   max_sessions_override?: boolean
   effective_max_concurrency?: number
+  sticky_overflow?: number
+  sticky_overflow_usable?: number
+  sticky_overflow_limit?: Vm['sticky_overflow_limit']
   active_slots?: number
   active_sessions?: number
   inflight?: number

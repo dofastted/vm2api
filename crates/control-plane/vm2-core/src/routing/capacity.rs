@@ -1,11 +1,45 @@
 //! Execution slots are the concurrent requests a node can accept. Session limits are independent.
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 pub static STANDARD: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../../../../../config/capacity-defaults.json"))
         .expect("embedded capacity defaults")
 });
+
+/// Premium seats used to share these rows. A saved table keeps their limits.
+const SPLIT_ROWS: [(&str, &str); 3] = [
+    ("anthropic_team_premium", "anthropic_pro"),
+    ("openai_business_premium", "openai_plus"),
+    ("gemini_teams_premium", "gemini_starter"),
+];
+
+/// Add the rows and `sticky_overflow` that tables saved by older versions lack.
+/// Saved numbers never change, so loading twice gives the same table.
+pub fn upgrade(table: &mut Value) {
+    let Some(rows) = table.as_object_mut() else {
+        return;
+    };
+    for (added, shared) in SPLIT_ROWS {
+        if !rows.contains_key(added)
+            && let Some(mut row) = rows.get(shared).cloned()
+        {
+            if let Some(row) = row.as_object_mut() {
+                row.remove("sticky_overflow");
+            }
+            rows.insert(added.into(), row);
+        }
+    }
+    for (key, row) in rows {
+        if let Some(row) = row.as_object_mut()
+            && let Some(extra) = STANDARD[key.as_str()].get("sticky_overflow")
+        {
+            row.entry("sticky_overflow")
+                .or_insert_with(|| extra.clone());
+        }
+    }
+}
 
 fn bounds(plan: &str, field: &str) -> (u64, u64) {
     match field {
@@ -93,6 +127,30 @@ pub fn table(routing: &Value) -> &Value {
     routing.get("capacity_defaults").unwrap_or(&STANDARD)
 }
 
+/// One plan row of `routing`, see [`plan_row`].
+pub fn row<'a>(routing: &'a Value, key: &str) -> Cow<'a, Value> {
+    match table(routing).get(key) {
+        Some(row) if row.get("sticky_overflow").is_some() => Cow::Borrowed(row),
+        _ => Cow::Owned(plan_row(routing.get("capacity_defaults"), key)),
+    }
+}
+
+/// One plan row of a routing document that may not have been loaded through
+/// `normalize_routing`, with the fields older versions lack filled in.
+pub fn plan_row(table: Option<&Value>, key: &str) -> Value {
+    let mut table = table.cloned().unwrap_or(Value::Null);
+    upgrade(&mut table);
+    table
+        .get(key)
+        .cloned()
+        .unwrap_or_else(|| STANDARD[key].clone())
+}
+
+/// `sticky_overflow` of one plan row.
+pub fn overflow(row: &Value) -> u32 {
+    row["sticky_overflow"].as_f64().unwrap_or(0.) as u32
+}
+
 fn first(v: &Value, keys: &[&str]) -> String {
     keys.iter()
         .find_map(|k| {
@@ -104,6 +162,42 @@ fn first(v: &Value, keys: &[&str]) -> String {
         .unwrap_or_default()
         .to_ascii_lowercase()
         .replace(['-', ' '], "_")
+}
+
+/// A Premium seat of a Claude Team plan. Keep in sync with `teamSeat` in web/src/lib/vm-status.ts.
+pub fn premium_seat(seat: &str) -> bool {
+    let mut parts = seat.split('_');
+    seat == "team_tier_1"
+        || (parts.next() == Some("team")
+            && parts.next_back() == Some("premium")
+            && parts.all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            }))
+}
+
+/// A Team Premium seat on the verified profile of a raw record or a summary.
+fn team_premium(vm: &Value) -> bool {
+    let claude = &vm["claude"];
+    let verified = vm
+        .get("verified_subscription")
+        .filter(|p| p.is_object())
+        .or_else(|| {
+            let profile = claude.get("subscription_profile")?;
+            ["account_uuid", "org_uuid"]
+                .iter()
+                .all(|k| {
+                    profile[*k].as_str().is_some_and(|id| !id.is_empty())
+                        && profile[*k] == claude[*k]
+                })
+                .then_some(profile)
+        });
+    let Some(profile) = verified.filter(|p| p["subscription_type"] == "team") else {
+        return false;
+    };
+    profile["seat_tier"].as_str().is_some_and(premium_seat)
 }
 
 pub fn claude_key(vm: &Value, account: Option<&Value>) -> &'static str {
@@ -133,6 +227,10 @@ pub fn claude_key(vm: &Value, account: Option<&Value>) -> &'static str {
             return "anthropic_max";
         }
     }
+    // A seat that reports a Max rate tier keeps that tier's limits.
+    if team_premium(vm) {
+        return "anthropic_team_premium";
+    }
     "anthropic_pro"
 }
 
@@ -150,6 +248,7 @@ pub fn openai_key(vm: &Value) -> &'static str {
     )
     .as_str()
     {
+        "self_serve_business_prolite" => "openai_business_premium",
         "prolite" | "pro_lite" | "pro_100" => "openai_pro_lite",
         "pro" | "pro_200" => "openai_pro",
         "promax" | "pro_max" | "pro_ultra" | "proultra" | "pro_500" => "openai_pro_ultra",
@@ -164,6 +263,8 @@ pub fn gemini_key(env: &Value) -> &'static str {
         "g1_ultra_tier" | "ultra_200" => "gemini_ultra_200",
         "g1_ultra_lite_tier" | "ultra_100" => "gemini_ultra_100",
         "g1_pro_tier" | "pro" => "gemini_pro",
+        "ws_gemini_teams_premium_tier" => "gemini_teams_premium",
+        _ if plan == "gemini_teams_premium" => "gemini_teams_premium",
         _ if plan.contains("ultra") && (plan.contains("200") || plan.contains("20x")) => {
             "gemini_ultra_200"
         }
@@ -204,7 +305,7 @@ fn pinned<'a>(
 }
 
 pub struct Capacity<'a> {
-    pub defaults: &'a Value,
+    pub defaults: Cow<'a, Value>,
     pub concurrency: Option<&'a Value>,
     pub sessions: Option<&'a Value>,
     pub subagents: Option<&'a Value>,
@@ -264,7 +365,7 @@ impl<'a> Capacity<'a> {
                 .filter(|v| v.as_f64().is_some_and(|n| n > 0.))
         });
         Self {
-            defaults: &table(routing)[key],
+            defaults: row(routing, key),
             concurrency,
             sessions: if codex { None } else { claude_sessions(vm) },
             subagents: pinned(
@@ -275,6 +376,11 @@ impl<'a> Capacity<'a> {
                 "max_subagents_per_session_override",
             ),
         }
+    }
+
+    /// Requests that returning sessions may run above the node's own limit.
+    pub fn sticky_overflow(&self) -> u32 {
+        overflow(&self.defaults)
     }
 
     pub fn max_concurrency(&self) -> &Value {
@@ -333,5 +439,113 @@ mod tests {
         assert_eq!(view["session_slots"], 7);
         assert_eq!(view["max_subagents_per_session"], 0);
         assert_eq!(view["session_slots_override"], true);
+    }
+
+    #[test]
+    fn every_plan_has_its_limit_and_extra_seats() {
+        let claude = |rate: &str| json!({"claude":{"rate_limit_tier":rate}});
+        let seat = |tier: &str| json!({"verified_subscription":{"subscription_type":"team","seat_tier":tier}});
+        for (vm, limit, extra) in [
+            (json!({"claude":{"subscription_type":"pro"}}), 2, 1),
+            (claude("default_claude_max_5x"), 6, 3),
+            (json!({"claude":{"subscription_type":"max"}}), 6, 3),
+            (claude("default_claude_max_20x"), 12, 5),
+            (seat("team_tier_1"), 2, 3),
+            (seat("team_premium"), 2, 3),
+            (seat("team_annual_premium"), 2, 3),
+            // Not named by the rule: one extra seat.
+            (seat("team_standard"), 2, 1),
+            (json!({"claude":{"subscription_type":"enterprise"}}), 2, 1),
+            (json!({"claude":{"subscription_type":"new_plan"}}), 2, 1),
+            (json!({}), 2, 1),
+        ] {
+            let c = Capacity::resolve(&Value::Null, &vm, None, false);
+            assert_eq!(c.max_concurrency(), limit, "{vm}");
+            assert_eq!(c.sticky_overflow(), extra, "{vm}");
+        }
+        for (plan, limit, extra) in [
+            ("prolite", 15, 1),
+            ("pro", 30, 1),
+            ("promax", 60, 5),
+            ("self_serve_business_prolite", 3, 3),
+            ("plus", 3, 1),
+            ("team", 3, 1),
+            ("business", 3, 1),
+            ("enterprise", 3, 1),
+            ("new_plan", 3, 1),
+        ] {
+            let vm = json!({"plan_type":plan});
+            let c = Capacity::resolve(&Value::Null, &vm, None, true);
+            assert_eq!(c.max_concurrency(), limit, "{plan}");
+            assert_eq!(c.sticky_overflow(), extra, "{plan}");
+        }
+        for (id, limit, extra) in [
+            ("g1-pro-tier", 3, 1),
+            ("g1-ultra-lite-tier", 10, 5),
+            ("g1-ultra-tier", 20, 5),
+            ("ws-gemini-teams-premium-tier", 2, 3),
+            ("free-tier", 2, 1),
+            ("new-tier", 2, 1),
+        ] {
+            let row = row(&Value::Null, gemini_key(&json!({"account":{"plan_id":id}})));
+            assert_eq!(row["max_concurrency"], limit, "{id}");
+            assert_eq!(overflow(&row), extra, "{id}");
+        }
+        // An account's own limit keeps its plan's extra seats.
+        let own =
+            json!({"plan_type":"promax","policy":{"maxConcurrency":2,"concurrencyOverride":true}});
+        let c = Capacity::resolve(&Value::Null, &own, None, true);
+        assert_eq!((c.max_concurrency(), c.sticky_overflow()), (&json!(2), 5));
+    }
+
+    /// The table as saved before `sticky_overflow` and the Premium rows existed.
+    fn older_table() -> Value {
+        let mut table = STANDARD.clone();
+        let rows = table.as_object_mut().unwrap();
+        for (added, _) in SPLIT_ROWS {
+            rows.remove(added);
+        }
+        for row in rows.values_mut() {
+            row.as_object_mut().unwrap().remove("sticky_overflow");
+        }
+        table["anthropic_pro"]["session_slots"] = json!(5);
+        table["openai_plus"]["max_concurrency"] = json!(9);
+        table["gemini_ultra_100"]["max_sessions"] = json!(17);
+        table
+    }
+
+    #[test]
+    fn a_table_saved_by_an_older_version_loads_with_its_numbers() {
+        let old = older_table();
+        let mut doc = json!({"capacity_defaults":old,"pool":{"max_primary_sessions":4}});
+        crate::routing::normalize::normalize_routing(&mut doc).unwrap();
+        assert_eq!(doc["pool"]["max_primary_sessions"], 4);
+        let new = doc["capacity_defaults"].clone();
+        for (key, row) in old.as_object().unwrap() {
+            for (field, value) in row.as_object().unwrap() {
+                assert_eq!(&new[key][field], value, "{key}.{field}");
+            }
+        }
+        for (key, row) in STANDARD.as_object().unwrap() {
+            assert_eq!(new[key]["sticky_overflow"], row["sticky_overflow"], "{key}");
+        }
+        // A split row starts from the numbers its accounts already had.
+        assert_eq!(new["anthropic_team_premium"]["session_slots"], 5);
+        assert_eq!(new["openai_business_premium"]["max_concurrency"], 9);
+        let mut again = doc.clone();
+        crate::routing::normalize::normalize_routing(&mut again).unwrap();
+        assert_eq!(again, doc);
+
+        // Readers of the raw file see the same rows.
+        let raw = json!({"capacity_defaults":old});
+        for key in STANDARD.as_object().unwrap().keys() {
+            assert_eq!(*row(&raw, key), new[key], "{key}");
+        }
+        // 0 is a choice, not a missing field.
+        let mut table = new;
+        table["anthropic_pro"]["sticky_overflow"] = json!(0);
+        validate(&table).unwrap();
+        upgrade(&mut table);
+        assert_eq!(table["anthropic_pro"]["sticky_overflow"], 0);
     }
 }

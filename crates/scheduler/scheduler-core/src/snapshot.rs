@@ -272,17 +272,40 @@ impl IndexedSnapshot {
         pool: &'a PoolConfig,
         req: &scheduler_proto::AcquireRequest,
     ) -> &'a PoolConfig {
+        self.vendor_pool(pool, Self::settings_family(req))
+    }
+
+    /// The vendor whose settings a request follows inside a mixed pool.
+    pub(crate) fn settings_family(
+        req: &scheduler_proto::AcquireRequest,
+    ) -> scheduler_proto::ModelFamily {
         use scheduler_proto::ModelFamily;
-        let family = match req.model_family {
+        match req.model_family {
             ModelFamily::Other if req.protocol.starts_with("openai") => ModelFamily::Openai,
             ModelFamily::Other if req.protocol.starts_with("google") => ModelFamily::Gemini,
             ModelFamily::Other => ModelFamily::Claude,
             family => family,
-        };
+        }
+    }
+
+    fn vendor_pool<'a>(
+        &'a self,
+        pool: &'a PoolConfig,
+        family: scheduler_proto::ModelFamily,
+    ) -> &'a PoolConfig {
         self.vendor_pools
             .get(&pool.id)
             .and_then(|v| v.get(&family))
             .unwrap_or(pool)
+    }
+
+    /// `get_pool` with the settings of `family` when the pool is mixed.
+    pub(crate) fn get_vendor_pool(
+        &self,
+        pool_id: &str,
+        family: scheduler_proto::ModelFamily,
+    ) -> Option<&PoolConfig> {
+        self.get_pool(pool_id).map(|p| self.vendor_pool(p, family))
     }
 
     #[inline]

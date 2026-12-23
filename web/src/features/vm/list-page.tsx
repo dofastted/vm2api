@@ -707,7 +707,7 @@ export function VmListPage({
         <div className='live'>
           {vmsQ.dataUpdatedAt ? <SyncNote at={vmsQ.dataUpdatedAt} /> : null}
           {poolQueue ? (
-            <span title='还没落到任何 VM、在等空闲会话占位的 Claude 请求数 / 允许排队数量（上限按全部排队请求计，含各 VM 上的排队）'>
+            <span title='还没落到任何 VM、在等 VM 空出会话占位的 Claude 请求数 / 允许排队数量（上限按全部排队请求计，含各 VM 上的排队）'>
               全局排队{' '}
               <b
                 className={cn(

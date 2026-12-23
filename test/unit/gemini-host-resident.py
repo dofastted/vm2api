@@ -136,7 +136,8 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
         created_sessions = []
 
         def fake_native_session(h, env, purl, auth, model, **kwargs):
-            s = make_fake_session()
+            # One seat plus the extra one the plan gives returning sessions.
+            s = make_fake_session(concurrency=2)
             s.model = model
             created_sessions.append(s)
             warmed_evt.set()

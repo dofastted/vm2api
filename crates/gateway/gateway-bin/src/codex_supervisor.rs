@@ -1779,13 +1779,16 @@ impl CodexKernelSupervisor {
         let (proxy_url, proxy_required) = resolve_slot_proxy(vm);
         let enabled = vm.get("enabled").and_then(Value::as_bool) != Some(false);
         let max_request_bytes = max_request_bytes_for_routing(routing);
-        let max_concurrency = vm
-            .get("max_concurrency")
-            .or_else(|| vm.get("codex").and_then(|c| c.get("max_concurrency")))
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-            .filter(|&n| n >= 1)
-            .unwrap_or(DEFAULT_ACCOUNT_CONCURRENCY);
+        // The kernel answers 429 above this number, so it must hold everything the
+        // scheduler may admit. The default leaves room for requests outside it, such as a
+        // cancelled turn that has given its slot back and still waits for its final usage.
+        let limits = vm2_core::routing::capacity::Capacity::resolve(routing, vm, None, true);
+        let max_concurrency = limits
+            .max_concurrency()
+            .as_f64()
+            .map_or(0, |n| n as u32)
+            .saturating_add(limits.sticky_overflow())
+            .saturating_add(DEFAULT_ACCOUNT_CONCURRENCY);
 
         let env_generation = vm
             .get("slot_epoch")
@@ -1859,7 +1862,7 @@ impl CodexKernelSupervisor {
         Some((revision, state, gens))
     }
 
-    /// Refresh live ABI 2 registrations on a request-size change. A routing save must
+    /// Refresh live ABI 2 registrations on a request-size or capacity change. A save must
     /// neither start a kernel nor reconcile (and potentially remove) unrelated slots.
     pub(crate) async fn reload_shared_request_limit(&self, routing: &Value) {
         use futures_util::{StreamExt, stream};

@@ -980,20 +980,6 @@ pub fn resolve_credential_schedule_level(
 
 // -------------------------------------------------------------------------- slot-model-gate.mjs
 
-/// Keep in sync with `teamSeat` in web/src/lib/vm-status.ts.
-fn team_premium(seat: &str) -> bool {
-    let mut parts = seat.split('_');
-    seat == "team_tier_1"
-        || (parts.next() == Some("team")
-            && parts.next_back() == Some("premium")
-            && parts.all(|part| {
-                !part.is_empty()
-                    && part
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-            }))
-}
-
 /// API keys are metered separately. Subscription slots need a qualifying plan or seat.
 pub fn fable_plan_eligible(vm: &Value) -> bool {
     let mode = vm
@@ -1012,7 +998,7 @@ pub fn fable_plan_eligible(vm: &Value) -> bool {
         Some("team") => verified
             .and_then(|p| p.get("seat_tier"))
             .and_then(Value::as_str)
-            .is_some_and(team_premium),
+            .is_some_and(vm2_core::routing::capacity::premium_seat),
         Some("max") => true,
         Some(_) => false,
         None => scheduler_proto::AnthropicQuotaPolicy::is_max_plan(
