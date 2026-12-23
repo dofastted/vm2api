@@ -92,8 +92,11 @@ impl Endpoint {
     /// A custom base (already validated as scheme://host[:port]) joined with the protocol's
     /// path. Trailing slashes on the base are tolerated.
     pub fn custom(api_base: &str, protocol: Protocol) -> Self {
+        // Custom relays serve the protocol paths as the official APIs spell them: OpenAI
+        // (and OpenAI-compatible gateways) under `/v1`, Anthropic likewise. The built-in
+        // DeepSeek address keeps its own shorter path.
         let path = match protocol {
-            Protocol::Openai => "/chat/completions",
+            Protocol::Openai => "/v1/chat/completions",
             Protocol::Anthropic => "/v1/messages",
         };
         Self {
@@ -112,13 +115,17 @@ impl Endpoint {
     }
 }
 
+/// `deepseek-*`: the model family the built-in provider serves — and the only one that
+/// understands its `thinking` parameter.
+fn is_deepseek_model(model: &str) -> bool {
+    model.starts_with("deepseek-")
+}
+
 impl Body {
     /// The request as the endpoint's protocol expects it.
     pub fn to_json(&self, protocol: Protocol) -> Value {
         match protocol {
             Protocol::Openai => {
-                let mut thinking = Object::new();
-                thinking.set("type", Value::str("disabled"));
                 let mut system = Object::new();
                 system.set("role", Value::str("system"));
                 system.set("content", Value::String(self.instructions.clone()));
@@ -128,7 +135,13 @@ impl Body {
                 let mut body = Object::new();
                 body.set("model", Value::String(string::w(&self.model)));
                 body.set("stream", Value::Bool(false));
-                body.set("thinking", Value::Object(thinking));
+                // `thinking: {type: disabled}` is a DeepSeek parameter; every other
+                // OpenAI-compatible endpoint rejects what it does not know.
+                if is_deepseek_model(&self.model) {
+                    let mut thinking = Object::new();
+                    thinking.set("type", Value::str("disabled"));
+                    body.set("thinking", Value::Object(thinking));
+                }
                 body.set("max_tokens", Value::Number(MAX_TOKENS));
                 body.set(
                     "messages",
@@ -782,7 +795,7 @@ mod tests {
     #[test]
     fn a_custom_base_is_joined_with_the_protocol_path() {
         let openai = Endpoint::custom("http://192.168.99.110:3000/", Protocol::Openai);
-        assert_eq!(openai.url, "http://192.168.99.110:3000/chat/completions");
+        assert_eq!(openai.url, "http://192.168.99.110:3000/v1/chat/completions");
         assert_eq!(openai.protocol, Protocol::Openai);
         let anthropic = Endpoint::custom("https://relay.example.com", Protocol::Anthropic);
         assert_eq!(anthropic.url, "https://relay.example.com/v1/messages");
@@ -875,6 +888,19 @@ mod tests {
         assert_eq!(
             string::lossy(&json::stringify(&body.to_json(Protocol::Openai))),
             r#"{"model":"deepseek-flash","stream":false,"thinking":{"type":"disabled"},"max_tokens":8192,"messages":[{"role":"system","content":"system"},{"role":"user","content":"继续"}]}"#
+        );
+    }
+
+    #[test]
+    fn a_non_deepseek_model_omits_the_deepseek_only_thinking_parameter() {
+        let body = Body {
+            model: "gpt-4o-mini".to_owned(),
+            instructions: string::w("system"),
+            text: string::w("继续"),
+        };
+        assert_eq!(
+            string::lossy(&json::stringify(&body.to_json(Protocol::Openai))),
+            r#"{"model":"gpt-4o-mini","stream":false,"max_tokens":8192,"messages":[{"role":"system","content":"system"},{"role":"user","content":"继续"}]}"#
         );
     }
 

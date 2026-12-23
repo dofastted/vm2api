@@ -221,7 +221,7 @@ impl TranslationConfig {
         {
             cfg.on_failure = on_failure;
         }
-        if let Some(api_base) = text(obj, "api_base").map(str::trim) {
+        if let Some(api_base) = text(obj, "api_base").map(|b| b.trim().trim_end_matches('/')) {
             if api_base.is_empty() {
                 cfg.api_base = String::new();
             } else if API_BASE_SHAPE.is_match(&w(api_base)) {
@@ -340,9 +340,10 @@ pub fn apply_patch(previous: &StoredConfig, patch: &Value) -> Result<Patched, Tr
             .ok_or_else(bad_config)?;
     }
     if let Some(v) = obj.get("api_base") {
+        // A trailing slash is tolerated: it is the same root as without one.
         cfg.api_base = v
             .as_str()
-            .map(str::trim)
+            .map(|b| b.trim().trim_end_matches('/'))
             .filter(|b| b.is_empty() || API_BASE_SHAPE.is_match(&w(b)))
             .map(str::to_owned)
             .ok_or_else(bad_config)?;
@@ -478,6 +479,21 @@ mod tests {
         stored.public.api_base = "https://relay.example.com".to_owned();
         let patched = apply_patch(&stored, &serde_json::json!({"api_base": ""})).unwrap();
         assert_eq!(patched.stored.public.api_base, "");
+    }
+
+    #[test]
+    fn a_trailing_slash_is_tolerated_as_the_same_root() {
+        let patched = apply_patch(
+            &StoredConfig::default(),
+            &serde_json::json!({"api_base": "https://relay.example.com/"}),
+        )
+        .unwrap();
+        assert_eq!(patched.stored.public.api_base, "https://relay.example.com");
+        let stored = TranslationConfig::from_stored(Some(&serde_json::json!({
+            "enabled": true, "mode": "zh-en", "api_base": "https://relay.example.com//"
+        })));
+        assert_eq!(stored.api_base, "https://relay.example.com");
+        assert!(stored.enabled);
     }
 
     #[test]

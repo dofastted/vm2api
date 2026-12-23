@@ -244,7 +244,9 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
       const connect = body.action === 'connect'
       setResult(
         connect
-          ? 'DeepSeek 连接成功'
+          ? config.api_base
+            ? '自定义端点连接成功'
+            : 'DeepSeek 连接成功'
           : reply.skipped
             ? `无需翻译 · ${reply.text}`
             : reply.text
@@ -438,7 +440,7 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
               </p>
             ) : (
               <>
-                <p>本轮待译文本会发送至 DeepSeek 官方 API，可能产生费用。</p>
+                <p>{draft.api_base ? `本轮待译文本会发送至自定义端点（${draft.api_base}），可能产生费用。` : '本轮待译文本会发送至 DeepSeek 官方 API，可能产生费用。'}</p>
                 <div className='grid gap-4 sm:grid-cols-2'>
                   <div className='space-y-1.5'>
                     <Label htmlFor='claude-translation-model'>
@@ -473,7 +475,7 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
 
                 <div className='grid gap-4 sm:grid-cols-2'>
                   <div className='space-y-1.5'>
-                    <Label htmlFor='claude-translation-api-base'>
+                    <Label htmlFor='claude-translation-protocol'>
                       自定义端点 · 协议
                     </Label>
                     <select
@@ -488,7 +490,7 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
                         }))
                       }
                     >
-                      <option value='openai'>openai（/chat/completions）</option>
+                      <option value='openai'>openai（/v1/chat/completions）</option>
                       <option value='anthropic'>anthropic（/v1/messages）</option>
                     </select>
                   </div>
@@ -496,6 +498,9 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
                     <Label htmlFor='claude-translation-api-base'>
                       端点地址（留空 = DeepSeek 官方）
                     </Label>
+                    <p className='text-xs text-muted-foreground'>
+                      换端点时密钥留空，现有密钥（含环境变量 DEEPSEEK_API_KEY）会原样发给新端点。
+                    </p>
                     <Input
                       id='claude-translation-api-base'
                       placeholder='https://your-relay.example.com'
@@ -626,7 +631,10 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
               <p className='text-xs text-muted-foreground'>
                 {local
                   ? '测试只在本地运行。'
-                  : '测试会调用 DeepSeek，可能产生费用：用上面填写的密钥，留空则用当前生效的密钥。'}
+                  : (config.api_base
+                      ? `测试会调用自定义端点（${config.api_base}）`
+                      : '测试会调用 DeepSeek') +
+                    '，可能产生费用：用上面填写的密钥，留空则用当前生效的密钥。换端点后密钥留空，会把现有密钥（含环境变量 DEEPSEEK_API_KEY）发给新端点。'}
                 测试不保存设置。
               </p>
             </div>
