@@ -9,13 +9,17 @@ mod tests;
 use crate::config::resolve_dataplane;
 
 const USAGE: &str = "\
-Usage: kin-gateway node-preflight
+Usage: kin-gateway node-preflight [--startup]
 
-Exit 78 and list the settings when the environment still asks for Node.
+Exit 78 and list the settings when the environment still asks for Node. `--startup` is for the
+container entrypoint: it prints how to recover a controller that is already on this image.
 ";
 
 /// `EX_CONFIG`: the upgrade scripts stop only on this code.
-const BLOCKED: i32 = 78;
+pub const BLOCKED: i32 = 78;
+
+/// The last release that ships Node, for the way back printed at startup.
+pub const LAST_NODE_RELEASE: &str = "v2.0.253";
 
 /// The settings that ask for Node, as `NAME=value`. Values that mean the Rust default pass.
 pub fn node_settings<I: IntoIterator<Item = (String, String)>>(vars: I) -> Vec<String> {
@@ -57,9 +61,35 @@ pub fn node_settings<I: IntoIterator<Item = (String, String)>>(vars: I) -> Vec<S
     found
 }
 
+/// What the gateway prints instead of starting when the environment still asks for Node.
+pub fn startup_refusal<I: IntoIterator<Item = (String, String)>>(vars: I) -> Option<String> {
+    let found = node_settings(vars);
+    if found.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "vm2api: 这个版本已不含 Node，下面的设置仍要求走 Node，网关没有启动：
+  {}
+改法：从部署目录的 .env 和 compose 覆盖文件里删掉这些项，然后在部署目录重建控制面：
+  单容器：docker compose up -d --no-deps --force-recreate vm2api
+  蓝绿：  bash deploy/bluegreen/bg-deploy.sh --restart
+要先退回带 Node 的旧版：把 .env 的 VM2API_IMAGE_TAG 改为 {LAST_NODE_RELEASE}（ARM64 加 -arm64），再执行同一条重建命令。",
+        found.join("\n  ")
+    ))
+}
+
 pub fn run(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         None => {}
+        Some("--startup") => {
+            return match startup_refusal(std::env::vars()) {
+                Some(message) => {
+                    eprintln!("{message}");
+                    BLOCKED
+                }
+                None => 0,
+            };
+        }
         Some("-h" | "--help") => {
             print!("{USAGE}");
             return 0;

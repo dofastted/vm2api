@@ -337,6 +337,21 @@ jobs:
     if: *rust-required
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    services:
+      # Only the binary signal test below gets a database; the workspace run stays without one.
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: vm2api
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: vm2api
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U vm2api"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
     steps:
       - *rust-checkout
       - *rust-merge
@@ -344,6 +359,11 @@ jobs:
       - *rust-cache
       - run: cargo test --workspace --locked
         env: *rust-env
+      - name: kin-gateway binary startup and blue-green signals
+        env:
+          RUSTUP_TOOLCHAIN: '1.98.0'
+          VM2API_TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
+        run: cargo test --locked -p gateway-bin --test e2e_gateway_integration real_kin_gateway_binary
 
   rust-gateway:
     needs: changes

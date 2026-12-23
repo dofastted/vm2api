@@ -1137,7 +1137,6 @@ pub(crate) async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hyd
     let handover = HandoverCoordinator::new(GatewayRole::Leader, None);
     handover
         .finalize_sigterm_with_persistence(
-            None,
             Some(&wired1.dataplane.log_sink),
             Some(&wired1.store.auth),
             Some(&engine1),

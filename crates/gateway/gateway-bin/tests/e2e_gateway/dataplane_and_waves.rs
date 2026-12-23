@@ -5,11 +5,10 @@ use super::fixtures::ws::{
     assert_responses_ws_close_reply, open_warmed_responses_ws, rfc6455_read_server_text,
     rfc6455_write_masked_text,
 };
-use axum::Json;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderValue, Method, Request, StatusCode, header};
-use axum::routing::{get, post};
+use axum::routing::post;
 use bytes::Bytes;
 use compact_str::CompactString;
 use futures_util::stream;
@@ -387,21 +386,48 @@ pub(crate) async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_c
 }
 
 #[cfg(unix)]
-pub(crate) async fn real_kin_gateway_binary_mode_off_proxy_uds_and_bluegreen_signals() {
+pub(crate) async fn real_kin_gateway_binary_uds_and_bluegreen_signals() {
     let tmp = TempDir::new("real-bin");
     let data_dir = tmp.path.join("data");
     fs::create_dir_all(&data_dir).unwrap();
 
-    // 1. Mock hosted Node HTTP backend
-    let mock_node = Router::new().route(
-        "/api/panel/ping",
-        get(|| async { Json(json!({ "ok": true, "from": "mock_node" })) }),
+    // Explicit `VM2API_DB_DRIVER=sqlite` must fail closed with clear v2.0.0 removal error.
+    let sqlite_reject = Command::new(env!("CARGO_BIN_EXE_kin-gateway"))
+        .env("VM2API_DB_DRIVER", "sqlite")
+        .env("KIN_PROJECT_ROOT", &tmp.path)
+        .env("KIN_DATA_DIR", &data_dir)
+        .output()
+        .await
+        .expect("run kin-gateway with sqlite driver");
+    assert!(
+        !sqlite_reject.status.success(),
+        "kin-gateway must exit non-zero when VM2API_DB_DRIVER=sqlite"
     );
-    let node_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let node_port = node_listener.local_addr().unwrap().port();
-    let node_task = tokio::spawn(async move {
-        let _ = axum::serve(node_listener, mock_node).await;
-    });
+    let reject_stderr = String::from_utf8_lossy(&sqlite_reject.stderr);
+    assert!(
+        reject_stderr.contains("SQLite") && reject_stderr.contains("v2.0.0"),
+        "expected stderr to explain SQLite removal in v2.0.0, got: {reject_stderr}"
+    );
+
+    // A setting that asks for Node is refused before the port is bound.
+    let node_reject = Command::new(env!("CARGO_BIN_EXE_kin-gateway"))
+        .env("KIN_CONTROL_PLANE", "node")
+        .env("KIN_PROJECT_ROOT", &tmp.path)
+        .env("KIN_DATA_DIR", &data_dir)
+        .output()
+        .await
+        .expect("run kin-gateway with a Node setting");
+    assert_eq!(node_reject.status.code(), Some(78));
+    let reject_stderr = String::from_utf8_lossy(&node_reject.stderr);
+    assert!(
+        reject_stderr.contains("KIN_CONTROL_PLANE=node"),
+        "expected the setting to be named, got: {reject_stderr}"
+    );
+
+    // The signal walk-through below boots the whole gateway, which needs PostgreSQL.
+    let Some(pg) = TestPg::open("real_bin").await else {
+        return;
+    };
 
     // Reserve a free port for kin-gateway
     let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -414,13 +440,11 @@ pub(crate) async fn real_kin_gateway_binary_mode_off_proxy_uds_and_bluegreen_sig
     let mut child = Command::new(env!("CARGO_BIN_EXE_kin-gateway"))
         .env("HOST", "127.0.0.1")
         .env("PORT", gw_port.to_string())
-        .env("KIN_NODE_INTERNAL_PORT", node_port.to_string())
         .env("KIN_PROJECT_ROOT", &tmp.path)
         .env("KIN_DATA_DIR", &data_dir)
+        .env("VM2API_DATABASE_URL", &pg.url)
         .env("KIN_SCHEDULER_SOCK", &sock_path)
         .env("KIN_SCHEDULER_TOKEN", token)
-        .env("KIN_RUST_DATAPLANE_MODE", "off")
-        .env("KIN_GATEWAY_MANAGE_NODE", "0")
         .env("KIN_STANDBY", "1")
         .env("KIN_SHUTDOWN_DRAIN_TIMEOUT_MS", "2000")
         .stdout(Stdio::piped())
@@ -493,17 +517,6 @@ pub(crate) async fn real_kin_gateway_binary_mode_off_proxy_uds_and_bluegreen_sig
         .unwrap();
     assert_eq!(h2["ok"], true);
     assert!(h2.get("role").is_none());
-
-    // Reverse proxy to mock Node works
-    let p_resp: Value = client
-        .get(format!("{base}/api/panel/ping"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(p_resp["from"], "mock_node");
 
     // Telemetry short-circuit works
     let t_resp: Value = client
@@ -583,27 +596,7 @@ pub(crate) async fn real_kin_gateway_binary_mode_off_proxy_uds_and_bluegreen_sig
         .unwrap();
     assert!(status.success(), "expected clean exit 0, got {status:?}");
 
-    // Explicit `VM2API_DB_DRIVER=sqlite` must fail closed with clear v2.0.0 removal error.
-    let sqlite_reject = Command::new(env!("CARGO_BIN_EXE_kin-gateway"))
-        .env("VM2API_DB_DRIVER", "sqlite")
-        .env("KIN_RUST_DATAPLANE_MODE", "off")
-        .env("KIN_GATEWAY_MANAGE_NODE", "0")
-        .env("KIN_PROJECT_ROOT", &tmp.path)
-        .env("KIN_DATA_DIR", &data_dir)
-        .output()
-        .await
-        .expect("run kin-gateway with sqlite driver");
-    assert!(
-        !sqlite_reject.status.success(),
-        "kin-gateway must exit non-zero when VM2API_DB_DRIVER=sqlite"
-    );
-    let reject_stderr = String::from_utf8_lossy(&sqlite_reject.stderr);
-    assert!(
-        reject_stderr.contains("SQLite") && reject_stderr.contains("v2.0.0"),
-        "expected stderr to explain SQLite removal in v2.0.0, got: {reject_stderr}"
-    );
-
-    node_task.abort();
+    pg.cleanup().await;
 }
 
 #[cfg(unix)]
