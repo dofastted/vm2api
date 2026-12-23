@@ -43,8 +43,6 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
-    use axum::routing::{get, post};
-    use axum::{Json, Router};
     use bytes::Bytes;
     use compact_str::CompactString;
     use futures_util::stream;
@@ -103,8 +101,6 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
     use tower::ServiceExt;
 
     struct CountingInvalidator(AtomicUsize);
@@ -1120,8 +1116,6 @@ mod tests {
     {
         use crate::config::DataplanePlatforms;
         use async_trait::async_trait;
-        use axum::Router;
-        use axum::routing::post;
         use gateway_store::{
             ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit, RpmCheckResult,
             RpmReservation, StoreError,
@@ -1890,7 +1884,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         assert!(resp.headers().get("x-request-id").is_none());
         let json: Value =
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();

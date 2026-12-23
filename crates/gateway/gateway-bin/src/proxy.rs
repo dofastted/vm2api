@@ -4,7 +4,6 @@ use crate::handover::{GatewayRole, HandoverCoordinator};
 use crate::route_manifest::RouteOwnership;
 use crate::telemetry::{is_telemetry_path, telemetry_intercept_response};
 use crate::wiring::{GatewayStatsCollector, SpecReloadCoordinator};
-use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
