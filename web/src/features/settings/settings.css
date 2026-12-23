@@ -838,6 +838,7 @@
 }
 .set-savebar strong {
   font-weight: 600;
+  margin-right: 10px;
 }
 .set-savebar p {
   font-size: 13px;
@@ -1036,6 +1037,14 @@
     line-height: 44px;
     white-space: nowrap;
   }
+  /* 套餐名放不下就折行，和 44px 的输入框居中对齐 */
+  .set-table [data-kind='capacity'] tbody th {
+    height: 56px;
+    padding-block: 6px 20px;
+    line-height: 1.3;
+    white-space: normal;
+    vertical-align: middle;
+  }
   .set-table .set-num input {
     padding-left: 6px;
   }
@@ -1043,7 +1052,10 @@
     padding-right: 7px;
   }
   .set-table [data-kind='capacity'] thead th:first-child {
-    width: 70px;
+    width: 128px;
+  }
+  .set-table [data-kind='capacity'] thead:has(th:nth-child(4)) th:first-child {
+    width: 72px;
   }
   .set-table [data-kind='tiers'] thead th:first-child {
     width: 42px;
