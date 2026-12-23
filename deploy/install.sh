@@ -200,7 +200,7 @@ usage() {
   --disk-warn-pct N    vm-maintain guest 磁盘告警/扩容阈值百分比（50-99，默认 80）
   --no-resize          vm-maintain --apply 时跳过离线磁盘扩容
   --strict             vm-maintain --dry-run 检测到漂移或告警时返回退出码 2
-  --offline            vm-maintain 跳过控制面 HTTP API，纯本地离线执行
+  --offline            vm-maintain 不经控制面 API 只修槽记录（不改磁盘和容器；控制面运行中不能配 --apply）
   -h, --help           帮助
 EOF
 }
@@ -2854,6 +2854,43 @@ start_stack() {
   return 1
 }
 
+# The ops subcommands of kin-gateway replace the .mjs helpers. An older binary boots a whole
+# gateway on an unknown word, so look for a marker in it instead of trying one. Images without
+# the marker predate the removal of Node and legacy/, so their helpers are still there.
+GATEWAY_CLI=/opt/vm2api/image-bin/kin-gateway
+GATEWAY_CLI_PROBE="test -x ${GATEWAY_CLI} && LC_ALL=C grep -qaF KIN_UPDATE_CRAG_CORE_WAIT_MS ${GATEWAY_CLI}"
+
+gateway_has_ops_cli() {
+  docker exec "$1" sh -c "$GATEWAY_CLI_PROBE" >/dev/null 2>&1
+}
+
+# ops_argv <container> <name>: sets OPS to the command that runs the helper in that container.
+ops_argv() {
+  if gateway_has_ops_cli "$1"; then
+    OPS=("$GATEWAY_CLI" "$2")
+    return 0
+  fi
+  local script
+  for script in "/opt/vm2api/legacy/scripts/$2.mjs" "/opt/vm2api/scripts/$2.mjs"; do
+    if docker exec "$1" test -f "$script" >/dev/null 2>&1; then
+      OPS=(node "$script")
+      return 0
+    fi
+  done
+  return 1
+}
+
+# The control plane to exec into: the active colour of a blue/green install, else the service.
+control_container() {
+  local state="${BG_STATE_DIR:-${INSTALL_DIR}/bluegreen}" name
+  if [ -f "${state}/active" ]; then
+    name="$(cat "${state}/container" 2>/dev/null || true)"
+    printf '%s\n' "${name:-${SERVICE_NAME}-$(cat "${state}/active")}"
+  else
+    printf '%s\n' "$SERVICE_NAME"
+  fi
+}
+
 refresh_slot_services() {
   # The control-plane image carries the fresh slot payload. The running server
   # (the only process holding cluster links) syncs kernel/cli-node into local
@@ -2862,16 +2899,11 @@ refresh_slot_services() {
   # A stale kin-egress can keep the old binary and its listen port after this
   # refresh. Leaving that as a warning reports the upgrade done while the old
   # exit is still serving traffic.
-  local fleet_script=""
-  if docker exec "$SERVICE_NAME" test -f /opt/vm2api/legacy/scripts/fleet-services.mjs >/dev/null 2>&1; then
-    fleet_script=/opt/vm2api/legacy/scripts/fleet-services.mjs
-  elif docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/fleet-services.mjs >/dev/null 2>&1; then
-    fleet_script=/opt/vm2api/scripts/fleet-services.mjs
-  fi
-  if [ -z "$fleet_script" ]; then
+  local -a OPS
+  if ! ops_argv "$SERVICE_NAME" fleet-services; then
     err "控制面缺少槽刷新脚本，不能确认槽内二进制已换到当前版本"
     exit 1
-  elif ! docker exec "$SERVICE_NAME" node "$fleet_script"; then
+  elif ! docker exec "$SERVICE_NAME" "${OPS[@]}"; then
     err "槽内二进制刷新失败，见上方逐槽报告；失败的槽可能仍在跑旧的 cli-node / kin-egress"
     exit 1
   fi
@@ -2916,17 +2948,23 @@ sync_crag_debian13_os() {
     docker_exec+=(-e "VM2API_PAYLOAD_BASE_URL=${VM2API_PAYLOAD_BASE_URL}")
   fi
   docker_exec+=("$SERVICE_NAME")
+  local -a sync=()
   if command -v docker >/dev/null 2>&1 &&
-    [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ] &&
-    docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/fetch-payload.mjs >/dev/null 2>&1; then
-    if "${docker_exec[@]}" node /opt/vm2api/scripts/fetch-payload.mjs \
-      --dest /opt/vm2api --manifest /opt/vm2api/deploy/payload.json --check --crag-debian13 --if-pinned >/dev/null 2>&1; then
+    [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ]; then
+    if gateway_has_ops_cli "$SERVICE_NAME"; then
+      sync=("$GATEWAY_CLI" crag-os-sync --dest=/opt/vm2api --manifest=/opt/vm2api/deploy/payload.json --if-pinned)
+    elif docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/fetch-payload.mjs >/dev/null 2>&1; then
+      sync=(node /opt/vm2api/scripts/fetch-payload.mjs
+        --dest /opt/vm2api --manifest /opt/vm2api/deploy/payload.json --crag-debian13 --if-pinned)
+    fi
+  fi
+  if [ "${#sync[@]}" -gt 0 ]; then
+    if "${docker_exec[@]}" "${sync[@]}" --check >/dev/null 2>&1; then
       ok "crag-debian13 OS 资产已就绪"
       return 0
     fi
     info "下载并校验 crag-debian13 KVM OS 资产（share/os/crag-debian13）"
-    "${docker_exec[@]}" node /opt/vm2api/scripts/fetch-payload.mjs \
-      --dest /opt/vm2api --manifest /opt/vm2api/deploy/payload.json --crag-debian13 --if-pinned
+    "${docker_exec[@]}" "${sync[@]}"
     return $?
   fi
   if [ -f "${INSTALL_DIR}/scripts/fetch-payload.mjs" ] &&
@@ -3030,12 +3068,12 @@ cmd_update_crag() {
     return 1
   fi
   if [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ]; then
-    local update_script=/opt/vm2api/legacy/scripts/update-crag.mjs
-    if ! docker exec "$SERVICE_NAME" test -f "$update_script" >/dev/null 2>&1 &&
-      docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/update-crag.mjs >/dev/null 2>&1; then
-      update_script=/opt/vm2api/scripts/update-crag.mjs
+    local -a OPS
+    if ! ops_argv "$SERVICE_NAME" update-crag; then
+      err "控制面容器 ${SERVICE_NAME} 中没有 update-crag，请先升级控制面版本"
+      return 1
     fi
-    docker exec "$SERVICE_NAME" node "$update_script" /opt/vm2api "$CRAG_TARGET_VERSION" || return $?
+    docker exec "$SERVICE_NAME" "${OPS[@]}" /opt/vm2api "$CRAG_TARGET_VERSION" || return $?
     sync_crag_protocol_spec
     return
   fi
@@ -3078,18 +3116,18 @@ cmd_fleet_reconcile() {
     err "控制面容器 ${SERVICE_NAME} 未运行，请先启动控制面后执行 fleet-reconcile"
     return 1
   fi
-  local fleet_script=/opt/vm2api/legacy/scripts/fleet-services.mjs
-  if ! docker exec "$SERVICE_NAME" test -f "$fleet_script" >/dev/null 2>&1 &&
-    docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/fleet-services.mjs >/dev/null 2>&1; then
-    fleet_script=/opt/vm2api/scripts/fleet-services.mjs
+  local -a OPS
+  if ! ops_argv "$SERVICE_NAME" fleet-services; then
+    err "控制面容器 ${SERVICE_NAME} 中没有 fleet-services，请先升级控制面版本"
+    return 1
   fi
-  local -a args=("$fleet_script" /opt/vm2api --reconcile)
+  local -a args=("${OPS[@]}" /opt/vm2api --reconcile)
   [ "$RECONCILE_DRY_RUN" = 1 ] && args+=(--dry-run)
   [ "$RECONCILE_PULL_CRAG" = 1 ] && args+=(--pull-crag)
   [ "$RECONCILE_RECREATE_OUTDATED" = 1 ] && args+=(--recreate-outdated)
   [ -n "$CRAG_TARGET_VERSION" ] && args+=("--crag-tag=${CRAG_TARGET_VERSION}")
   [ -n "$RECONCILE_COMPONENTS" ] && args+=("--components=${RECONCILE_COMPONENTS}")
-  docker exec "$SERVICE_NAME" node "${args[@]}"
+  docker exec "$SERVICE_NAME" "${args[@]}"
 }
 
 cmd_vm_maintain() {
@@ -3110,6 +3148,21 @@ cmd_vm_maintain() {
 
   local mode="dry-run"
   [ "$MAINTAIN_APPLY" = 1 ] && mode="apply"
+  local rc=0 container running=0
+  local -a OPS
+  container="$(control_container)"
+  if [ "$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || true)" = true ]; then
+    running=1
+  fi
+  # Only --offline writes slot records without the control plane, and never beside a running one.
+  if [ "$MAINTAIN_OFFLINE" != 1 ] && [ "$running" != 1 ]; then
+    err "控制面容器 ${container} 未运行，未做任何修改。请启动控制面后重跑；只修复槽记录时显式加 --offline（不改磁盘和容器）"
+    return 1
+  fi
+  if [ "$MAINTAIN_OFFLINE" = 1 ] && [ "$running" = 1 ] && [ "$mode" = apply ]; then
+    err "控制面容器 ${container} 正在运行，--offline --apply 会和它同时写槽记录；请去掉 --offline"
+    return 1
+  fi
   if [ "$mode" = "apply" ] && [ "$MAINTAIN_OFFLINE" != 1 ]; then
     if [ "$MAINTAIN_JSON" = 1 ]; then
       refresh_kvm_runner_images >&2
@@ -3131,19 +3184,20 @@ cmd_vm_maintain() {
   [ "$MAINTAIN_STRICT" = 1 ] && args+=(--strict)
   [ "$MAINTAIN_OFFLINE" = 1 ] && args+=(--offline)
 
-  local rc=0
-  if [ "$MAINTAIN_OFFLINE" != 1 ] && [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ]; then
-    local maintain_script=""
-    if docker exec "$SERVICE_NAME" test -f /opt/vm2api/legacy/scripts/vm-maintain.mjs >/dev/null 2>&1; then
-      maintain_script=/opt/vm2api/legacy/scripts/vm-maintain.mjs
-    elif docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/vm-maintain.mjs >/dev/null 2>&1; then
-      maintain_script=/opt/vm2api/scripts/vm-maintain.mjs
-    fi
-    if [ -z "$maintain_script" ]; then
-      err "控制面容器 ${SERVICE_NAME} 中未找到 /opt/vm2api/legacy/scripts/vm-maintain.mjs，请先升级控制面版本"
+  if [ "$running" = 1 ]; then
+    if ! ops_argv "$container" vm-maintain; then
+      err "控制面容器 ${container} 中没有 vm-maintain，请先升级控制面版本"
       return 1
     fi
-    docker exec "$SERVICE_NAME" node "$maintain_script" /opt/vm2api "${args[@]}" || rc=$?
+    docker exec "$container" "${OPS[@]}" /opt/vm2api "${args[@]}" || rc=$?
+    return "$rc"
+  fi
+
+  # Offline with the control plane stopped: a throwaway container of the same service.
+  if [ -f "${INSTALL_DIR}/docker-compose.yml" ] &&
+    (cd "${INSTALL_DIR}" && compose run --rm --no-deps -T --entrypoint sh "$SERVICE_NAME" -c "$GATEWAY_CLI_PROBE") >/dev/null 2>&1; then
+    (cd "${INSTALL_DIR}" && compose run --rm --no-deps -T --entrypoint "$GATEWAY_CLI" "$SERVICE_NAME" \
+      vm-maintain /opt/vm2api "${args[@]}") || rc=$?
     return "$rc"
   fi
 
@@ -3154,19 +3208,11 @@ cmd_vm_maintain() {
     host_maintain_script="${INSTALL_DIR}/scripts/vm-maintain.mjs"
   fi
   if [ -n "$host_maintain_script" ] && command -v node >/dev/null 2>&1; then
-    if [ "$MAINTAIN_OFFLINE" != 1 ]; then
-      if [ "$MAINTAIN_JSON" = 1 ]; then
-        warn "控制面容器 ${SERVICE_NAME} 未运行，改用本地离线模式 (--offline) 执行 vm-maintain" >&2
-      else
-        warn "控制面容器 ${SERVICE_NAME} 未运行，改用本地离线模式 (--offline) 执行 vm-maintain"
-      fi
-      args+=(--offline)
-    fi
     node "$host_maintain_script" "${INSTALL_DIR}" "${args[@]}" || rc=$?
     return "$rc"
   fi
 
-  err "控制面容器 ${SERVICE_NAME} 未运行（且本机无 ${INSTALL_DIR}/legacy/scripts/vm-maintain.mjs），请先启动控制面后重试"
+  err "无法离线执行 vm-maintain：控制面镜像和 ${INSTALL_DIR} 里都没有可用的工具"
   return 1
 }
 
@@ -3183,21 +3229,16 @@ run_upgrade_vm_maintain() {
     err "控制面容器 ${SERVICE_NAME} 未运行，无法执行升级后 VM 统一巡检修复"
     return 1
   fi
-  local maintain_script=""
-  if docker exec "$SERVICE_NAME" test -f /opt/vm2api/legacy/scripts/vm-maintain.mjs >/dev/null 2>&1; then
-    maintain_script=/opt/vm2api/legacy/scripts/vm-maintain.mjs
-  elif docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/vm-maintain.mjs >/dev/null 2>&1; then
-    maintain_script=/opt/vm2api/scripts/vm-maintain.mjs
-  fi
-  if [ -z "$maintain_script" ]; then
-    warn "当前控制面镜像未包含 legacy/scripts/vm-maintain.mjs，跳过自动 VM 巡检修复"
+  local -a OPS
+  if ! ops_argv "$SERVICE_NAME" vm-maintain; then
+    warn "当前控制面镜像未包含 vm-maintain，跳过自动 VM 巡检修复"
     return 0
   fi
   if [ "$SYNC_WRAP" != 1 ]; then
     refresh_kvm_runner_images
   fi
   info "执行升级后 VM 状态/配置漂移/磁盘统一巡检修复..."
-  if ! docker exec "$SERVICE_NAME" node "$maintain_script" /opt/vm2api --apply --components=inventory,config,disk,runtime,circuit; then
+  if ! docker exec "$SERVICE_NAME" "${OPS[@]}" /opt/vm2api --apply --components=inventory,config,disk,runtime,circuit; then
     err "升级后 VM 统一巡检修复失败，请检查上方逐项报告或手动执行: bash ${INSTALL_DIR}/deploy/install.sh vm-maintain --apply"
     return 1
   fi
