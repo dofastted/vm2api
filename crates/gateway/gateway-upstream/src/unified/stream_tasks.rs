@@ -422,6 +422,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
     {
         read.finish(usage);
     }
+    let raw_history_usage = usage;
     if let Some(ref hide_cfg) = raw_persona_hide {
         apply_persona_hide_to_flat_usage(&mut usage, hide_cfg);
     }
@@ -502,7 +503,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         if outcome.as_ref().is_some_and(|o| o.terminal_verified)
             && let Some(ticket) = history
         {
-            ticket.commit();
+            ticket.commit(raw_history_usage);
         }
         let _ = lease_guard.release_ok(Some(raw_hop_first_byte_ms.max(0) as u64), None, quota_hdrs);
     }
@@ -1734,6 +1735,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     {
         read.finish(mask_state.raw_usage);
     }
+    let raw_history_usage = mask_state.raw_usage;
     let mut billed_usage = mask_state.into_billed_usage();
     if limiter_triggered && usage.output_tokens.is_some() {
         billed_usage.output_tokens = usage.output_tokens;
@@ -1889,7 +1891,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             );
         }
         if !limiter_triggered && let Some(ticket) = history {
-            ticket.commit();
+            ticket.commit(raw_history_usage);
         }
         let _ = lease_guard.release_ok(
             release_ttft_from_first_token(hop_first_token_ms),

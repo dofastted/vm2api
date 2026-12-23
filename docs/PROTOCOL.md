@@ -136,9 +136,9 @@ Claude 系统提示词统一由 `compatibility.persona_preset`（以及槽位 `v
 
 命中进行中的工具循环时清掉循环内 thinking 并关闭 thinking。结果记在 `hop_meta.thinking_owner_crag`（`mode` 为生效档位，`unknown_kept` 为 `foreign_only` 下保留的无记录块数）。面板在「协议 → thinking 显示」里三档可切。
 
-仅识别两种工具文本替换。DeepSeek Harness 保留前 4096 和后 1024 个 Unicode 码点，中间为 `\n\n[... tool result middle pruned ...]\n\n`。OpenCode 将整段换成 `[Old tool result content cleared]`。其他格式、修改过的历史、附件和无法确认上下文余量的请求沿用客户端内容。
+仅识别两种工具文本替换。DeepSeek Harness 保留前 4096 和后 1024 个 Unicode 码点，中间为 `\n\n[... tool result middle pruned ...]\n\n`。OpenCode 将整段换成 `[Old tool result content cleared]`。其他格式、修改过的历史和无法确认上下文余量的请求沿用客户端内容。OpenCode v1.0.0 仅在使用 `opencode` 提供方时自动带 `x-opencode-session`。直连网关需显式提供稳定的会话标识。
 
-网关按认证密钥和明确会话隔离，在同一模型、指令、工具定义及历史前缀内比对原始消息结构与还原后的内容，核对通过后整组还原，再执行脱敏。上下文检查预留原生输出上限和 16 KiB 额外空间，按序列化后的 UTF-8 字节数保守估算。只有成功完成的请求才建立下一轮基线。
+网关按认证密钥和明确会话隔离，在同一模型、指令、工具定义及历史前缀内比对原始消息结构与还原后的内容，核对通过后整组还原，再执行脱敏。比对忽略客户端每轮移动的缓存标记，出站沿用本轮标记。空结果、附件和过长结果仅参与历史校验。上下文检查使用上轮成功的输入、缓存读写和输出 token，加上新增文本的 UTF-8 字节数、本次请求的输出额度和 16384 token 余量。新追加图片或文档时跳过还原。
 
 缓存只在进程内保留，最多 128 个会话，每个会话 2 MiB，每段工具文本 256 KiB，保留 1 小时，待确认快照也计入预算。还原过的请求跳过出站正文采集。
 
@@ -148,7 +148,7 @@ Claude 系统提示词统一由 `compatibility.persona_preset`（以及槽位 `v
 
 ## thinking 与 max_tokens
 
-Anthropic 订阅和付费渠道共用 `compatibility.min_max_tokens`。默认 `enabled=true`、`mode=floor`、`value=128`。`floor` 将过小的 `max_tokens` 抬到 `value`，`preserve` 保留调用方给出的值。当 `max_tokens` 小于或等于启用的思考预算时，两种模式都将其补到预算加 `value`。`value` 为 1–4096 的整数。关闭时使用 Rust 原有的自动处理。官方原样转发跳过这项设置。
+`compatibility.min_max_tokens` 仅作用于 Anthropic 付费 API 直连。订阅账号始终沿用原生输出基线（Claude 5 系列为 128000），客户端输出限制由下游处理。默认 `enabled=true`、`mode=floor`、`value=128`。`floor` 将过小的 `max_tokens` 抬到 `value`，`preserve` 保留调用方给出的值。当 `max_tokens` 小于或等于启用的思考预算时，两种模式都将其补到预算加 `value`。`value` 为 1–4096 的整数。关闭时使用 Rust 原有的自动处理。官方原样转发跳过这项设置。
 
 | 模型 | thinking |
 |------|----------|

@@ -1961,6 +1961,14 @@ impl FailoverRunner {
                                     )
                                 })
                                 .or_else(|| {
+                                    if let Some(id) = ctx
+                                        .headers
+                                        .get("x-opencode-session")
+                                        .and_then(|v| v.to_str().ok())
+                                        .filter(|id| !id.trim().is_empty())
+                                    {
+                                        return Some(id);
+                                    }
                                     let value =
                                         ctx.headers.get("x-client-request-id")?.to_str().ok()?;
                                     uuid::Uuid::parse_str(value.strip_prefix("session-")?)
@@ -3929,7 +3937,7 @@ impl FailoverRunner {
                                     // Report no TTFT, so a long non-streaming job cannot look like a slow
                                     // node in the quality EWMA and trip the sticky escape.
                                     if let Some(ticket) = history.take() {
-                                        ticket.commit();
+                                        ticket.commit(native.usage);
                                     }
                                     let _ = guard.release_ok(None, None, quota_hdrs);
                                 }
@@ -4131,7 +4139,7 @@ impl FailoverRunner {
                                 // Report no TTFT, so a long non-streaming job cannot look like a slow
                                 // node in the quality EWMA and trip the sticky escape.
                                 if let Some(ticket) = history.take() {
-                                    ticket.commit();
+                                    ticket.commit(collected.usage);
                                 }
                                 let _ = guard.release_ok(None, None, quota_hdrs);
                             }

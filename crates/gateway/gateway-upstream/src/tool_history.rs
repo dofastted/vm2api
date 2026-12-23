@@ -1,6 +1,6 @@
 //! Only successful subscription turns establish a baseline. Pending turns live
 //! inside the same bounded store so resizing or disabling also evicts them.
-use gateway_ir::{AttemptDraft, FlatBlock, FlatItem, TargetChannel, ThinkingMode};
+use gateway_ir::{AttemptDraft, FlatBlock, FlatItem, FlatUsage, TargetChannel, ThinkingMode};
 use parking_lot::Mutex;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -36,9 +36,28 @@ fn pruned(current: &str, original: &str) -> bool {
         && original.chars().count() > 8192
 }
 
-// The flat representation drops provider-specific fields such as cache breakpoints.
-// Compare the original envelopes as well, blanking only the exact result texts
-// whose content and position are checked separately against the flat prefix.
+// Compare markers only at protocol-defined positions. In particular, a tool
+// argument named `cache_control` is user data and must still match exactly.
+fn remove_marker(block: &mut Value) {
+    if let Some(map) = block.as_object_mut() {
+        map.remove("cache_control");
+        map.remove("cache_ttl");
+    }
+}
+
+fn history_digest(items: &[FlatItem]) -> Option<Fingerprint> {
+    let mut hash = Sha256::new();
+    for item in items {
+        let mut item = item.clone();
+        item.cache_ttl = None;
+        item.cache_scope = None;
+        serde_json::to_writer(&mut hash, &item).ok()?;
+    }
+    Some(hash.finalize().into())
+}
+
+// Fingerprint the original message structure before restoration. The second
+// digest checks every normalized block, including the recovered tool text.
 fn envelope(
     raw: &Value,
     items: &[FlatItem],
@@ -55,28 +74,32 @@ fn envelope(
         _ => None,
     });
     let mut clear = |value: &mut Value| -> Option<()> {
+        let expected = outputs.next()?;
         let text = if value.is_array() {
             if value.as_array()?.len() != 1 || value[0]["type"] != "text" {
-                return None;
+                return Some(());
             }
             &mut value[0]["text"]
         } else {
             value
         };
-        if text.as_str()? != outputs.next()? {
-            return None;
+        if text.as_str() == Some(expected) {
+            *text = Value::Null;
         }
-        *text = Value::Null;
         Some(())
     };
     for msg in &mut prefix {
+        remove_marker(msg);
         if msg["role"] == "tool" {
             clear(msg.get_mut("content")?)?;
         } else if msg["type"] == "function_call_output" {
             clear(msg.get_mut("output")?)?;
         } else if let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) {
-            for block in blocks.iter_mut().filter(|v| v["type"] == "tool_result") {
-                clear(block.get_mut("content")?)?;
+            for block in blocks {
+                remove_marker(block);
+                if block["type"] == "tool_result" {
+                    clear(block.get_mut("content")?)?;
+                }
             }
         } else if let Some(parts) = msg.get_mut("parts").and_then(Value::as_array_mut) {
             for part in parts
@@ -90,8 +113,30 @@ fn envelope(
     if outputs.next().is_some() {
         return None;
     }
-    let bytes =
-        serde_json::to_vec(&(&raw["system"], &raw["instructions"], &raw["tools"], &prefix)).ok()?;
+    let mut header = serde_json::Map::new();
+    for (key, value) in raw.as_object()? {
+        if matches!(
+            key.as_str(),
+            "messages"
+                | "contents"
+                | "input"
+                | "max_tokens"
+                | "stream"
+                | "metadata"
+                | "cache_control"
+                | "cache_ttl"
+        ) {
+            continue;
+        }
+        let mut value = value.clone();
+        if matches!(key.as_str(), "tools" | "system")
+            && let Some(blocks) = value.as_array_mut()
+        {
+            blocks.iter_mut().for_each(remove_marker);
+        }
+        header.insert(key.clone(), value);
+    }
+    let bytes = serde_json::to_vec(&(header, &prefix)).ok()?;
     Some((prefix.len(), digest(&bytes)))
 }
 
@@ -100,12 +145,20 @@ struct Snapshot {
     envelope: (usize, Fingerprint),
     history: Fingerprint,
     length: usize,
-    results: Vec<(usize, Box<str>)>,
+    results: Vec<(usize, Arc<str>)>,
+    previous_tokens: u64,
+    shared_bytes: usize,
     bytes: usize,
 }
 
 impl Snapshot {
-    fn capture(header: Fingerprint, items: &[FlatItem], raw: &Value) -> Option<Self> {
+    fn capture(
+        header: Fingerprint,
+        items: &[FlatItem],
+        envelope: Option<(usize, Fingerprint)>,
+        previous: Option<&Self>,
+    ) -> Option<Self> {
+        let mut shared_bytes = 0;
         let mut results = Vec::new();
         let mut bytes = 512;
         for (index, item) in items.iter().enumerate() {
@@ -123,21 +176,34 @@ impl Snapshot {
                 || output_text == CLEARED
                 || output_text.contains(MIDDLE)
             {
-                return None;
+                continue;
             }
             bytes += output_text.len() + 96;
             if bytes > SESSION_LIMIT {
                 return None;
             }
-            results.push((index, output_text.as_str().into()));
+            let retained = previous.and_then(|old| {
+                let pos = old.results.binary_search_by_key(&index, |(i, _)| *i).ok()?;
+                let text = &old.results[pos].1;
+                (text.as_ref() == output_text).then(|| text.clone())
+            });
+            let text = if let Some(text) = retained {
+                shared_bytes += text.len();
+                text
+            } else {
+                Arc::from(output_text.as_str())
+            };
+            results.push((index, text));
         }
         if results.is_empty() {
             return None;
         }
-        let history = digest(&serde_json::to_vec(items).ok()?);
+        let history = history_digest(items)?;
         Some(Self {
             header,
-            envelope: envelope(raw, items, None)?,
+            envelope: envelope?,
+            previous_tokens: 0,
+            shared_bytes,
             history,
             length: items.len(),
             results,
@@ -152,7 +218,7 @@ impl Snapshot {
         window: usize,
         raw: &Value,
     ) -> bool {
-        if self.header != header || draft.items().len() < self.length || draft.facts().has_media {
+        if self.header != header || draft.items().len() < self.length {
             return false;
         }
         let mut restored = None;
@@ -172,23 +238,30 @@ impl Snapshot {
         {
             return false;
         }
-        if !serde_json::to_vec(&items[..self.length]).is_ok_and(|raw| digest(&raw) == self.history)
-        {
+        if history_digest(&items[..self.length]) != Some(self.history) {
             return false;
         }
-        // Serialized UTF-8 bytes conservatively bound text tokens. Reserve the
-        // native builder's output ceiling and room for kernel prompt framing.
-        let output = draft.params().max_tokens.unwrap_or(0).max(128000) as usize;
-        let Ok(encoded) = serde_json::to_vec(&(
-            draft.directives(),
-            draft.tools(),
-            &items,
-            draft.params(),
-            draft.passthrough(),
-        )) else {
+        // The last upstream usage already prices old images and documents.
+        // Only new expanded content has no safe text-byte upper bound.
+        let tail = &items[self.length..];
+        if tail.iter().any(|item| match &item.block {
+            FlatBlock::Media(_) | FlatBlock::InlineToolOp(_) => true,
+            FlatBlock::ToolResult { attachments, .. } => !attachments.is_empty(),
+            _ => false,
+        }) {
+            return false;
+        }
+        let Some(output) = draft.params().max_tokens.filter(|&n| n > 0) else {
             return false;
         };
-        if encoded.len() + output + 16384 > window {
+        let Ok(added) = serde_json::to_vec(tail) else {
+            return false;
+        };
+        let required = self
+            .previous_tokens
+            .saturating_add(added.len() as u64)
+            .saturating_add(u64::from(output) + 16_384);
+        if self.previous_tokens == 0 || required > window as u64 {
             return false;
         }
         *draft.items_mut() = items;
@@ -200,7 +273,7 @@ struct Entry {
     created: Instant,
     generation: u64,
     committed: Option<Arc<Snapshot>>,
-    pending: Option<Arc<Snapshot>>,
+    pending: Option<Snapshot>,
 }
 
 #[derive(Default)]
@@ -228,12 +301,11 @@ impl History {
         self.entries
             .retain(|_, entry| entry.created.elapsed() < TTL);
         let size = |entry: &Entry| {
-            entry
-                .committed
-                .iter()
-                .chain(entry.pending.iter())
-                .map(|s| s.bytes)
-                .sum::<usize>()
+            entry.committed.as_ref().map_or(0, |s| s.bytes)
+                + entry
+                    .pending
+                    .as_ref()
+                    .map_or(0, |s| s.bytes - s.shared_bytes)
         };
         let mut bytes = self.entries.values().map(size).sum::<usize>();
         while bytes > self.limit || self.entries.len() > 128 {
@@ -254,13 +326,26 @@ pub(crate) struct Pending {
 }
 
 impl Pending {
-    pub(crate) fn commit(self) {
+    pub(crate) fn commit(self, usage: FlatUsage) {
         let mut store = self.store.lock();
         if let Some(entry) = store.entries.get_mut(&self.key)
             && entry.generation == self.generation
             && entry.created.elapsed() < TTL
         {
-            entry.committed = entry.pending.take();
+            let input = usage
+                .input_tokens
+                .unwrap_or_default()
+                .saturating_add(usage.cache_read_input_tokens.unwrap_or_default())
+                .saturating_add(usage.cache_creation_input_tokens.unwrap_or_default());
+            entry.committed = entry
+                .pending
+                .take()
+                .filter(|_| input > 0)
+                .map(|mut snapshot| {
+                    snapshot.previous_tokens =
+                        input.saturating_add(usage.output_tokens.unwrap_or_default());
+                    Arc::new(snapshot)
+                });
             entry.created = Instant::now();
         }
     }
@@ -313,7 +398,6 @@ pub(crate) fn begin(
     ) || key_id.is_empty()
         || draft.semantics().is_count_tokens
         || draft.items().len() > 8192
-        || draft.facts().has_media
     {
         return None;
     }
@@ -323,8 +407,6 @@ pub(crate) fn begin(
     let header = digest(
         &serde_json::to_vec(&(
             draft.effective_model(),
-            draft.directives(),
-            draft.tools(),
             draft.tool_choice(),
             draft.facts().inbound_proto,
         ))
@@ -354,31 +436,40 @@ pub(crate) fn begin(
         generation,
         restored: false,
     };
+    let original_envelope = envelope(raw, draft.items(), None);
     ticket.restored = previous
         .as_ref()
         .is_some_and(|s| s.restore(header, draft, window, raw));
-    let snapshot = Snapshot::capture(header, draft.items(), raw);
-    if let Some(snapshot) = snapshot {
+    let snapshot = Snapshot::capture(
+        header,
+        draft.items(),
+        original_envelope,
+        previous.as_deref(),
+    );
+    if let Some(mut snapshot) = snapshot {
         let mut cache = store.lock();
         if let Some(entry) = cache.entries.get_mut(&key)
             && entry.generation == generation
         {
-            if snapshot.bytes + entry.committed.as_ref().map_or(0, |s| s.bytes) <= SESSION_LIMIT {
-                entry.pending = Some(Arc::new(snapshot));
+            if snapshot.bytes - snapshot.shared_bytes
+                + entry.committed.as_ref().map_or(0, |s| s.bytes)
+                > SESSION_LIMIT
+            {
+                entry.committed = None;
+                snapshot.shared_bytes = 0;
             }
+            entry.pending = Some(snapshot);
             cache.trim();
         }
     }
     Some(ticket)
 }
 
-/// Apply the configured floor before the native builder derives thinking.
+/// Only paid Anthropic endpoints allow the caller to set the upstream limit.
 pub(crate) fn apply_minimum(draft: &mut AttemptDraft, channel: TargetChannel, config: &Value) {
     if !matches!(
         channel,
-        TargetChannel::CcNativeCrag
-            | TargetChannel::CcNativeShm
-            | TargetChannel::ApiDirect(gateway_ir::WireProtocol::Anthropic)
+        TargetChannel::ApiDirect(gateway_ir::WireProtocol::Anthropic)
     ) || config["enabled"] == false
     {
         return;
@@ -386,7 +477,7 @@ pub(crate) fn apply_minimum(draft: &mut AttemptDraft, channel: TargetChannel, co
     let Some(mut limit) = draft.params().max_tokens else {
         return;
     };
-    let gap = config["value"].as_u64().unwrap_or(128).clamp(1, 4096) as u32;
+    let gap = config["value"].as_f64().unwrap_or(128.).clamp(1., 4096.) as u32;
     if config["mode"] != "preserve" {
         limit = limit.max(gap);
     }
@@ -477,7 +568,11 @@ mod tests {
         assert!(store.lock().entries.is_empty());
         begin(&store, &mut first, channel, "key", Some("s"))
             .unwrap()
-            .commit();
+            .commit(FlatUsage {
+                input_tokens: Some(2500),
+                output_tokens: Some(12),
+                ..Default::default()
+            });
         for text in [CLEARED, middle.as_str()] {
             let mut next = turn(text, true);
             let before = wire(&next);
@@ -523,20 +618,6 @@ mod tests {
             assert!(begin(&store, &mut turn(CLEARED, true), other, "key", Some("s")).is_none());
         }
         let mut changed = turn(CLEARED, true);
-        let mut changed_raw = body(CLEARED, true);
-        changed_raw["messages"][2]["content"][0]["cache_control"]["ttl"] = json!("1h");
-        assert!(
-            !super::begin(
-                &store,
-                &mut changed,
-                channel,
-                "key",
-                Some("s"),
-                &changed_raw
-            )
-            .unwrap()
-            .restored
-        );
         changed.items_mut()[0].block = FlatBlock::text("edited");
         assert!(
             !begin(&store, &mut changed, channel, "key", Some("s"))
@@ -565,7 +646,8 @@ mod tests {
             Snapshot::capture(
                 [0; 32],
                 turn(&"x".repeat(RESULT_LIMIT + 1), false).items(),
-                &Value::Null
+                Some((0, [0; 32])),
+                None
             )
             .is_none()
         );
@@ -577,7 +659,68 @@ mod tests {
             .take(27)
             .cloned()
             .collect::<Vec<_>>();
-        assert!(Snapshot::capture([0; 32], &oversized, &Value::Null).is_none());
+        assert!(Snapshot::capture([0; 32], &oversized, Some((0, [0; 32])), None).is_none());
+    }
+
+    #[test]
+    fn five_turns_keep_the_successful_prefix_with_moving_breakpoints_and_an_empty_result() {
+        let store = Arc::new(Mutex::new(History::default()));
+        store
+            .lock()
+            .configure(&json!({"compatibility":{"preserve_pruned_tool_results":true}}));
+        let mut request = body(&"a".repeat(10000), false);
+        request["model"] = json!("claude-haiku-5-5");
+        let mut prior = Vec::new();
+        for round in 1..=5 {
+            let messages = request["messages"].as_array_mut().unwrap();
+            for msg in messages.iter_mut() {
+                if let Some(block) = msg["content"].get_mut(0) {
+                    remove_marker(block);
+                }
+            }
+            if round == 2 {
+                messages.extend([
+                    json!({"role":"assistant","content":[{"type":"tool_use","id":"toolu_empty","name":"read","input":{}}]}),
+                    json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_empty","content":""}]}),
+                ]);
+            } else if round >= 3 {
+                messages[2]["content"][0]["content"] = json!(CLEARED);
+                messages.extend([
+                    json!({"role":"assistant","content":[{"type":"text","text":"OK"}]}),
+                    json!({"role":"user","content":[{"type":"text","text":format!("Next {round}")}]}),
+                ]);
+            }
+            for msg in messages.iter_mut().rev().take(2) {
+                msg["content"][0]["cache_control"] = json!({"type":"ephemeral","ttl":"1h"});
+            }
+            let flat = parse_inbound_normalized(
+                &InboundEndpointKind::AnthropicMessages,
+                &serde_json::to_vec(&request).unwrap(),
+                &http::HeaderMap::new(),
+            )
+            .unwrap();
+            let mut draft = AttemptDraft::from_shared(Arc::new(flat));
+            let ticket = super::begin(
+                &store,
+                &mut draft,
+                TargetChannel::CcNativeCrag,
+                "key",
+                Some("s"),
+                &request,
+            )
+            .unwrap();
+            assert_eq!(ticket.restored, round >= 3, "round {round}");
+            assert_eq!(
+                history_digest(&draft.items()[..prior.len()]),
+                history_digest(&prior)
+            );
+            prior = draft.items().to_vec();
+            ticket.commit(FlatUsage {
+                input_tokens: Some(3000),
+                output_tokens: Some(16),
+                ..Default::default()
+            });
+        }
     }
 
     #[test]
@@ -597,7 +740,11 @@ mod tests {
                 Some(&i.to_string()),
             )
             .unwrap()
-            .commit();
+            .commit(FlatUsage {
+                input_tokens: Some(2500),
+                output_tokens: Some(12),
+                ..Default::default()
+            });
         }
         assert_eq!(store.lock().entries.len(), 65);
         configure(16);
@@ -609,7 +756,7 @@ mod tests {
     #[test]
     fn anthropic_minimum_only_changes_anthropic_generation() {
         for (channel, expected) in [
-            (TargetChannel::CcNativeCrag, 128),
+            (TargetChannel::CcNativeCrag, 12),
             (
                 TargetChannel::ApiDirect(gateway_ir::WireProtocol::Anthropic),
                 128,
