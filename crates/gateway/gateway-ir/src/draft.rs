@@ -714,6 +714,16 @@ impl AttemptIdMap {
         !self.redaction_placeholder_to_secret.is_empty()
     }
 
+    /// Tool argument deltas are embedded JSON fragments. Restore replacements
+    /// escaped for that inner JSON string, before the event is serialized.
+    pub fn json_redactions(&self) -> Self {
+        let mut escaped = Self::new();
+        for (placeholder, secret) in &self.redaction_placeholder_to_secret {
+            escaped.record_redaction(placeholder, escape_json_string_fragment(secret));
+        }
+        escaped
+    }
+
     /// Restores all recorded redaction placeholders inside a completed text chunk.
     pub fn unmask_redacted_text(&self, text: &str) -> String {
         if self.redaction_placeholder_to_secret.is_empty() || text.is_empty() {
