@@ -1,0 +1,17 @@
+group,id,remaining_ms,below_batch_min,next_event,entered_vs_end_ms,pg_start_vs_end_ms,pg_end_vs_end_ms,matched_vs_end_ms,handoff_vs_end_ms,upstream_vs_end_ms,final_ok,settled
+B,syn_sustain_claude_575,299.0,False,handoff,-244.313,-118.258,-87.277,-69.679,1.929,18.0,1,True
+B,syn_sustain_claude_580,236.0,False,matched,-208.461,-91.377,-15.968,5.226,57.122,72.0,1,True
+B,syn_sustain_claude_585,179.0,False,handoff,-159.259,-53.673,-41.314,-30.416,40.134,61.0,1,True
+B,syn_sustain_codex_586,168.0,False,upstream,-130.524,-106.192,-72.894,-36.073,-22.023,4.0,1,True
+B,syn_sustain_pi_589,132.0,False,upstream,-99.573,-75.534,-55.16,-30.453,-10.738,13.0,1,True
+B,syn_sustain_claude_590,120.0,False,pg_start,-102.621,17.155,60.931,71.221,131.701,147.0,1,True
+B,syn_sustain_codex_591,107.0,False,handoff,-74.308,-56.819,-22.403,-7.615,13.465,51.0,1,True
+B,syn_sustain_agy_592,96.0,False,matched,-60.196,-39.0,-14.216,7.938,28.829,44.0,1,True
+B,syn_sustain_omp_593,84.0,False,matched,-62.034,-30.994,-9.518,22.034,39.305,74.0,1,True
+B,syn_sustain_pi_594,72.0,False,pg_end,-46.81,-6.085,13.202,33.303,41.228,55.0,1,True
+B,syn_sustain_claude_595,60.0,False,pg_start,-15.029,44.904,73.677,82.423,138.136,158.0,1,True
+B,syn_sustain_codex_596,46.0,False,pg_start,-13.645,27.305,59.007,69.712,78.236,102.0,1,True
+B,syn_sustain_agy_597,35.0,True,pg_start,-14.779,28.501,65.232,81.63,95.488,119.0,1,True
+B,syn_sustain_omp_598,23.0,True,entered,5.631,30.913,104.047,115.376,127.844,149.0,1,True
+B,syn_sustain_pi_599,11.0,True,pg_start,-0.301,24.412,34.056,52.896,69.68,95.0,1,True
+J,syn_sustain_pi_4999,119.0,False,matched,-114.446,-14.274,-9.514,12.78,55.026,66.0,1,True

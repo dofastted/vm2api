@@ -134,6 +134,7 @@ def report(folder):
                     decisions[rid].append({k: int(fields[k]) for k in (
                         "attempt", "elapsed_us", "wait_us", "runnable_us", "poll_us",
                         "status", "clear")})
+                    decisions[rid][-1]["script_miss"] = fields.get("script_miss") == "true"
                 else:
                     name = {"admission_task": "spawn_us", "admission_join": "join_us"}[event]
                     if name in times[rid]:
@@ -156,7 +157,8 @@ def report(folder):
             return {"n": 0}
         return {
             "n": len(ids),
-            "round_trips": sum(len(decisions[i]) for i in ids),
+            "round_trips": sum(1 + d["script_miss"] for i in ids for d in decisions[i]),
+            "script_misses": sum(d["script_miss"] for i in ids for d in decisions[i]),
             "status": dict(Counter(decisions[i][-1]["status"] for i in ids)),
             "clear": sum(decisions[i][-1]["clear"] == 1 for i in ids),
             "timing_us": {k: quantiles(times[i][k] for i in ids) for k in times[ids[0]]},
