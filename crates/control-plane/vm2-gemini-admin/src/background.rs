@@ -23,7 +23,7 @@ use crate::inventory::normalize_owner_id;
 use crate::jsv::{self, empty, to_js_string, truthy};
 use crate::panel::{GeminiPanel, valid_id};
 use crate::prefs::{SlotPrefs, merge_slot_prefs_into_envs};
-use crate::reconcile::{ReconcileCtx, gemini_slot_id, reconcile_account_check};
+use crate::reconcile::gemini_slot_id;
 use crate::usage_probe::{ProbeBackend, ProbeError, ProbePolicy, UsageProbeMonitor};
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -42,8 +42,6 @@ pub const STARTUP_RETRY_DELAYS_MS: [u64; 3] = [5_000, 10_000, 20_000];
 /// integration calls `JobRunner::trigger` for these from its activation hook. Prewarm and the
 /// usage-probe driver tick every second and detect activation themselves.
 pub const ACTIVATION_JOBS: &[&str] = &["gemini_subscription_maintain"];
-
-const ACCOUNT_ELIGIBILITIES: &[&str] = crate::view::ACCOUNT_ELIGIBILITIES;
 
 fn obj(entries: Vec<(&str, Value)>) -> Value {
     let mut m = Map::new();
@@ -82,10 +80,6 @@ impl Background {
 
     fn owner_of(&self, id: &str) -> Option<String> {
         normalize_owner_id(self.panel.env_owner_of(id).as_deref())
-    }
-
-    fn reconcile_ctx(&self) -> ReconcileCtx<'_> {
-        self.panel.reconcile_ctx()
     }
 
     /// `{ proxy_id, proxy_url, egress_options? }` for an environment's bound proxy.
@@ -146,7 +140,6 @@ impl Background {
             if env.get("auth_method").and_then(Value::as_str) == Some("api_key")
                 || env.get("oauth_imported") == Some(&Value::Bool(true))
                 || env.get("auth_state").and_then(Value::as_str) != Some("authorized")
-                || crate::onboarding::gate(env).is_some()
                 || (crag_mode
                     && env.get("crag_license").and_then(|l| l.get("valid"))
                         != Some(&Value::Bool(true)))
@@ -154,14 +147,8 @@ impl Background {
                 skipped += 1;
                 continue;
             }
-            let blocking = env
-                .get("account")
-                .and_then(|a| a.get("eligibility"))
-                .and_then(Value::as_str)
-                .is_some_and(|e| ACCOUNT_ELIGIBILITIES.contains(&e));
             if env.get("runtime_ready") == Some(&Value::Bool(true))
                 && env.get("models_discovered") == Some(&Value::Bool(true))
-                && !blocking
             {
                 warmed += 1;
                 continue;
@@ -284,7 +271,11 @@ impl Background {
             return report(0, 0, 0, 0, 0, 0);
         }
         let ts = self.panel.now() as f64;
-        let mut any_changed = false;
+        let ids: Vec<_> = envs
+            .iter()
+            .filter_map(|e| e["id"].as_str().map(str::to_owned))
+            .collect();
+        let runtime = self.scheduler().environment_restrictions(&ids);
         let mut token_attempted = 0;
         for env in &envs {
             let id = env
@@ -292,16 +283,15 @@ impl Background {
                 .and_then(Value::as_str)
                 .filter(|i| valid_id(i));
             let auth = env.get("auth_state").and_then(Value::as_str);
-            let grant_revoked = auth == Some("reauth_required")
-                && env
-                    .get("account")
-                    .and_then(|a| a.get("error_kind"))
-                    .and_then(Value::as_str)
-                    == Some("grant_revoked");
-            let Some(id) = id.filter(|_| {
-                matches!(auth, Some("authorized" | "reauth_required"))
-                    && !grant_revoked
-                    && crate::onboarding::gate(env).is_none()
+            let refresh_only = env["credential_state"]["state"] == "refreshable"
+                && env["credential_state"]["has_access"] == false
+                && env["credential_state"]["has_refresh"] == true
+                && env["onboarding"]["current_step"] != "token_exchange";
+            let Some(id) = id.filter(|id| {
+                (auth == Some("authorized") || (auth == Some("reauth_required") && refresh_only))
+                    && !runtime.get(*id).is_some_and(|v| {
+                        v["liveNode"]["health_verdict"]["gemini"]["status"] == "reauth_required"
+                    })
             }) else {
                 skipped += 1;
                 continue;
@@ -314,13 +304,12 @@ impl Background {
                 .and_then(jsv::date_parse);
             let needs_full = checked_at.is_none_or(|c| ts - c >= interval_ms);
             let owner = self.owner_of(id);
-            if !needs_full {
+            if !needs_full || refresh_only {
                 let cred = env
                     .get("credential_state")
                     .filter(|c| matches!(c, Value::Object(_) | Value::Array(_)));
                 let pref = self.prefs().resolved(id);
-                let blocked = pref.get("schedulable") == Some(&Value::Bool(false))
-                    || pref.get("unschedulable").is_some_and(truthy);
+                let blocked = pref.get("schedulable") == Some(&Value::Bool(false));
                 let method = match env.get("auth_method") {
                     Some(m) if truthy(m) => to_js_string(m),
                     _ => "oauth".to_owned(),
@@ -328,7 +317,6 @@ impl Background {
                 let cf = |k: &str| cred.and_then(|c| c.get(k));
                 let expires = jsv::finite(cf("expires_at"));
                 let needs_refresh = !blocked
-                    && auth == Some("authorized")
                     && method == "oauth"
                     && env.get("oauth_imported") != Some(&Value::Bool(true))
                     && cf("has_refresh") == Some(&Value::Bool(true))
@@ -364,30 +352,22 @@ impl Background {
                     .call("token-refresh", Value::Object(payload))
                     .await
                 {
-                    Ok(res) => {
+                    Ok(mut res) => {
                         let ok_refresh = res.get("ok") == Some(&Value::Bool(true));
                         self.refresh_event(id, ok_refresh);
                         if ok_refresh && res.get("refreshed") == Some(&Value::Bool(true)) {
                             token_refreshed += 1;
-                        } else if res.get("state").and_then(Value::as_str)
-                            == Some("reauth_required")
-                        {
-                            let snapshot = match res.get("environment") {
-                                Some(e @ (Value::Object(_) | Value::Array(_))) => e.clone(),
-                                _ => reauth_snapshot(env, &res),
-                            };
-                            if reconcile_account_check(
-                                &self.reconcile_ctx(),
-                                id,
-                                &snapshot,
-                                owner.as_deref(),
-                                false,
-                            ) {
-                                any_changed = true;
-                            }
+                            self.test_after_refresh(id, env, &res["environment"], refresh_only)
+                                .await;
+                        } else if res["error_code"] == "invalid_grant" {
+                            res["credential_generation"] = env["credential_generation"].clone();
+                            self.scheduler().model_result(id, "", &res);
                             token_refresh_errors += 1;
                         } else if !ok_refresh {
                             token_refresh_errors += 1;
+                            if res["error_code"] == "gemini_account_ineligible" {
+                                self.test_after_refresh(id, env, &res, false).await;
+                            }
                         }
                     }
                     Err(_) => {
@@ -413,22 +393,25 @@ impl Background {
                 payload.insert("egress_options".into(), e);
             }
             match self.host().call("refresh", Value::Object(payload)).await {
-                Ok(refreshed) => {
+                Ok(mut refreshed) => {
                     checked += 1;
-                    if reconcile_account_check(
-                        &self.reconcile_ctx(),
-                        id,
-                        &refreshed,
-                        owner.as_deref(),
-                        false,
-                    ) {
-                        any_changed = true;
+                    if refreshed["error_code"] == "gemini_account_ineligible"
+                        || refreshed["token_refreshed"] == true
+                    {
+                        self.test_after_refresh(id, env, &refreshed, false).await;
+                    } else if refreshed["error_code"] == "invalid_grant"
+                        || refreshed["account"]["error_code"] == "invalid_grant"
+                    {
+                        refreshed["credential_generation"] = env["credential_generation"].clone();
+                        refreshed["error_code"] = Value::from("invalid_grant");
+                        self.scheduler().model_result(id, "", &refreshed);
                     }
                     let ok_r = refreshed
                         .get("account")
                         .and_then(|a| a.get("state"))
                         .and_then(Value::as_str)
                         == Some("ok")
+                        && refreshed["token_refresh_failed"] != true
                         && refreshed.get("auth_state").and_then(Value::as_str)
                             == Some("authorized");
                     self.refresh_event(id, ok_r);
@@ -444,12 +427,6 @@ impl Background {
                 }
             }
         }
-        if any_changed {
-            self.scheduler().invalidate_catalog_cache();
-            self.scheduler()
-                .sync_config_now("gemini_account_check")
-                .await;
-        }
         report(
             checked,
             ok_n,
@@ -458,6 +435,229 @@ impl Background {
             token_refreshed,
             token_refresh_errors,
         )
+    }
+
+    async fn test_after_refresh(
+        &self,
+        id: &str,
+        before: &Value,
+        after: &Value,
+        refresh_only: bool,
+    ) {
+        let changed = after["credential_generation"].is_string()
+            && after["credential_generation"] != before["credential_generation"];
+        if changed || refresh_only {
+            self.scheduler()
+                .sync_config_now("gemini_token_recovered")
+                .await;
+        }
+        if crate::onboarding::resumable(&after["onboarding"]) {
+            return;
+        }
+        // check_models owns deadlines and group selection. Refreshing an access
+        // token alone does not invalidate the current credential's verdict.
+        let recovered =
+            before["auth_state"] == "reauth_required" && after["auth_state"] == "authorized";
+        if !changed && !recovered {
+            let runtime = self.scheduler().environment_restriction(id);
+            let health = &runtime["liveNode"]["health_verdict"]["gemini"];
+            // A successful usage probe can renew an authorized host despite a
+            // stale reauth verdict. Only the ensuing model test can admit it.
+            if health["status"] == "reauth_required" {
+                if after["auth_state"] != "authorized"
+                    || after["error_code"] == "gemini_account_ineligible"
+                {
+                    return;
+                }
+            } else if !health["next_probe_at_ms"].is_null() {
+                return;
+            }
+        }
+        self.run_model_test(id, None, None).await;
+    }
+
+    async fn run_model_test(&self, id: &str, model: Option<&str>, group: Option<&str>) {
+        if let Err(error) = self.panel.retest(id, model, group).await {
+            tracing::warn!(
+                env = id,
+                code = error.code(),
+                "Gemini model test could not start"
+            );
+        }
+    }
+
+    pub async fn check_models(&self) -> Result<(), PanelError> {
+        use futures_util::{StreamExt, stream};
+        enum Job {
+            Resume,
+            Test {
+                model: Option<String>,
+                group: Option<String>,
+            },
+        }
+        let view = self.host().call("list", empty()).await?;
+        let Some(envs) = view["environments"].as_array() else {
+            return Ok(());
+        };
+        let prefs = self.prefs().snapshot();
+        let ids: Vec<_> = envs
+            .iter()
+            .filter_map(|e| e["id"].as_str().map(str::to_owned))
+            .collect();
+        let runtime = self.scheduler().environment_restrictions(&ids);
+        let now = self.panel.now();
+        let mut jobs = Vec::new();
+        for env in envs {
+            let Some(id) = env["id"].as_str().filter(|id| valid_id(id)) else {
+                continue;
+            };
+            if env["oauth_imported"] == true
+                || self.panel.onboarding.is_running(id)
+                || prefs.resolved(id)["schedulable"] == false
+            {
+                continue;
+            }
+            let health = runtime
+                .get(id)
+                .map_or(&Value::Null, |v| &v["liveNode"]["health_verdict"]["gemini"]);
+            if health["status"] == "reauth_required" {
+                continue;
+            }
+            if env["auth_state"] != "authorized" {
+                // A markerless refresh-only profile still has an agy recovery path.
+                // Only a bound host has a Gemini verdict to reconcile.
+                if env["auth_state"] == "reauth_required"
+                    && health.is_object()
+                    && env["credential_state"]["state"] != "refreshable"
+                {
+                    self.scheduler().model_result(
+                        id,
+                        "",
+                        &serde_json::json!({
+                            "error_code":"host_reauth_required",
+                            "credential_generation":env["credential_generation"],
+                        }),
+                    );
+                }
+                continue;
+            }
+            let ob = &env["onboarding"];
+            if crate::onboarding::resumable(ob) {
+                if health["runtime_fault"] == "gemini_proxy_unavailable"
+                    && health["next_probe_at_ms"]
+                        .as_i64()
+                        .is_some_and(|at| at > now)
+                {
+                    continue;
+                }
+                let since = ob["updated_at"]
+                    .as_str()
+                    .and_then(jsv::date_parse)
+                    .map_or(now, |t| t as i64);
+                jobs.push((since, id.to_owned(), Job::Resume));
+                continue;
+            }
+            if !health.is_object()
+                || env["models_discovered"] != true
+                || matches!(ob["status"].as_str(), Some("pending" | "running"))
+            {
+                continue;
+            }
+            let due = health["next_probe_at_ms"]
+                .as_i64()
+                .is_some_and(|at| at <= now);
+            let initial_limit = health["initial_group_limit"] == true;
+            let groups = health["groups"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let missing = due && health["last_test"]["http_status"] == 404;
+            let proxy_retry =
+                due && health["runtime_fault"] == "gemini_proxy_unavailable" && !groups.is_empty();
+            let requested = if missing || (initial_limit && !due) || proxy_retry {
+                let after = health["last_test"]["model"].as_str().filter(|_| missing);
+                let Some(model) = self.panel.next_probe_model(env, after, groups, now) else {
+                    // All visible groups may still be waiting. Check the binding
+                    // locally without using a quota-limited model as a probe.
+                    if proxy_retry
+                        && self.panel.test_runs.is_leader()
+                        && self.panel.model_test_proxy(id, env).is_ok()
+                    {
+                        self.scheduler().model_result(
+                            id,
+                            "",
+                            &serde_json::json!({
+                                "error_code":"gemini_proxy_restored",
+                                "credential_generation":env["credential_generation"],
+                            }),
+                        );
+                    }
+                    continue;
+                };
+                Some(model)
+            } else if initial_limit {
+                None
+            } else {
+                self.scheduler().recheck_model(id)
+            };
+            if !due
+                && requested.is_none()
+                && !(health["status"] == "initializing" && health["next_probe_at_ms"].is_null())
+            {
+                continue;
+            }
+            let account_probe = (health["status"] == "restricted" && !initial_limit)
+                || !health["runtime_fault"].is_null();
+            if account_probe && !due {
+                continue;
+            }
+            let mut group = requested
+                .as_deref()
+                .filter(|_| initial_limit)
+                .and_then(|model| self.scheduler().quota_group(model));
+            if due && !account_probe && requested.is_none() {
+                group = groups
+                    .iter()
+                    .filter_map(|g| {
+                        let at = g["recovery"]["next_probe_at_ms"].as_i64()?;
+                        let scope = g["scope"]["id"].as_str()?;
+                        (at <= now
+                            && self
+                                .panel
+                                .test_model(env, None, None, |model| {
+                                    self.scheduler().quota_group(model).as_deref() == Some(scope)
+                                })
+                                .is_some())
+                        .then_some((at, scope))
+                    })
+                    .min_by_key(|(at, _)| *at)
+                    .map(|(_, scope)| scope.to_owned());
+                if group.is_none() && health["status"] != "initializing" {
+                    continue;
+                }
+            }
+            jobs.push((
+                health["next_probe_at_ms"].as_i64().unwrap_or(now).min(now),
+                id.to_owned(),
+                Job::Test {
+                    model: requested,
+                    group,
+                },
+            ));
+        }
+        jobs.sort_by_key(|(due, _, _)| *due);
+        stream::iter(jobs)
+            .for_each_concurrent(4, |(_, id, job)| async move {
+                match job {
+                    Job::Resume => self.panel.resume_onboarding(&id).await,
+                    Job::Test { model, group } => {
+                        self.run_model_test(&id, model.as_deref(), group.as_deref())
+                            .await
+                    }
+                }
+            })
+            .await;
+        Ok(())
     }
 
     fn refresh_event(&self, id: &str, ok: bool) {
@@ -470,30 +670,6 @@ impl Background {
     }
 }
 
-/// The synthetic `reauth_required` snapshot `checkGeminiAccounts` builds when the host's
-/// token-refresh answer carries no environment.
-fn reauth_snapshot(env: &Value, res: &Value) -> Value {
-    let mut account = Map::new();
-    if let Some(a) = env.get("account").filter(|a| truthy(a)) {
-        crate::panel::spread_into(&mut account, a);
-    }
-    account.insert("state".into(), Value::from("reauth_required"));
-    if let Some(c) = res.get("error_code").filter(|v| truthy(v)) {
-        account.insert("error_code".into(), c.clone());
-    }
-    if let Some(m) = res.get("error_message").filter(|v| truthy(v)) {
-        account.insert("error_message".into(), m.clone());
-    }
-    if let Some(s) = jsv::safe_int(res.get("http_status")) {
-        account.insert("http_status".into(), Value::from(s));
-    }
-    let mut m = Map::new();
-    crate::panel::spread_into(&mut m, env);
-    m.insert("auth_state".into(), Value::from("reauth_required"));
-    m.insert("account".into(), Value::Object(account));
-    Value::Object(m)
-}
-
 /// `createGeminiPanelUsageProbeMonitor`: the monitor backend over the panel's host client.
 pub struct PanelProbeBackend {
     pub bg: Background,
@@ -501,6 +677,11 @@ pub struct PanelProbeBackend {
 
 #[async_trait]
 impl ProbeBackend for PanelProbeBackend {
+    fn publish_usage(&self) {
+        self.bg.scheduler().invalidate_catalog_cache();
+        self.bg.panel.invalidate_inventory_cache(None);
+    }
+
     fn policy(&self) -> ProbePolicy {
         ProbePolicy::from_routing(&(self.bg.panel.deps.routing)())
     }
@@ -534,7 +715,7 @@ impl ProbeBackend for PanelProbeBackend {
         &self,
         env: &Value,
         timeout_ms: i64,
-        manual: bool,
+        _manual: bool,
     ) -> Result<Value, ProbeError> {
         let id = env.get("id").map(to_js_string).unwrap_or_default();
         let owner = self.bg.panel.env_owner_of(&id);
@@ -555,6 +736,11 @@ impl ProbeBackend for PanelProbeBackend {
             .call_with_timeout("usage-probe", payload, opts.timeout_ms)
             .await
             .map_err(probe_err)?;
+        if response["token_refreshed"] == true {
+            self.bg
+                .test_after_refresh(&id, env, &response["environment"], false)
+                .await;
+        }
         if response.get("ok") == Some(&Value::Bool(false)) {
             let code = response
                 .get("code")
@@ -592,11 +778,6 @@ impl ProbeBackend for PanelProbeBackend {
                 .await
                 .ok();
         }
-        if let Some(env) = latest.as_ref().filter(|e| truthy(e)) {
-            reconcile_account_check(&self.bg.reconcile_ctx(), &id, env, owner.as_deref(), manual);
-        }
-        self.bg.scheduler().invalidate_catalog_cache();
-        self.bg.panel.invalidate_inventory_cache(Some(&id));
         let source = response
             .get("source")
             .filter(|v| truthy(v))
@@ -667,6 +848,26 @@ pub fn register(
     }
     if crs_mock {
         return;
+    }
+    {
+        let bg = bg.clone();
+        runner.register(
+            // Each request has a deadline. A sweep-wide timeout repeatedly drops the tail.
+            JobSpec::leader("gemini_model_test", Duration::from_secs(10))
+                .initial_delay(Duration::ZERO),
+            move |_ctx: JobCtx| -> JobFuture {
+                let bg = bg.clone();
+                Box::pin(async move {
+                    if let Err(error) = bg.check_models().await {
+                        tracing::warn!(
+                            code = error.code(),
+                            "Gemini host inventory unavailable for model tests"
+                        );
+                    }
+                    Ok(JobOutcome::Done)
+                })
+            },
+        );
     }
     let startup = Arc::new(Mutex::new(StartupWarm::default()));
     {

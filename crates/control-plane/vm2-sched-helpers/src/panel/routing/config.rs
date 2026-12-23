@@ -12,8 +12,22 @@ const TIER_KEYS: [&str; 3] = ["default", "pro", "max"];
 fn tier_default(key: &str) -> (f64, f64, f64, f64) {
     // (max_concurrency, limit_5h, limit_7d, warn_ratio)
     match key {
-        "max" => (4.0, 0.95, 0.95, 0.85),
-        _ => (2.0, 0.85, 0.8, 0.75),
+        "max" => (
+            vm2_core::routing::capacity::STANDARD["anthropic_max"]["max_concurrency"]
+                .as_f64()
+                .expect("standard concurrency"),
+            0.95,
+            0.95,
+            0.85,
+        ),
+        _ => (
+            vm2_core::routing::capacity::STANDARD["anthropic_pro"]["max_concurrency"]
+                .as_f64()
+                .expect("standard concurrency"),
+            0.85,
+            0.8,
+            0.75,
+        ),
     }
 }
 

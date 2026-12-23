@@ -6,7 +6,7 @@ use gateway_store::StoreError;
 use parking_lot::Mutex;
 use redis::{AsyncCommands, Client, aio::ConnectionManager};
 use scheduler_core::execution::{
-    Claim, ExecutionBoard, ExecutionPermit, ExecutionUnavailable, ExecutionWait,
+    Claim, ExecutionBoard, ExecutionPermit, ExecutionUnavailable, ExecutionWait, ReleaseAck,
 };
 use scheduler_proto::NodeKey;
 use std::{
@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{broadcast, mpsc},
+    sync::{broadcast, mpsc, oneshot},
     time::timeout,
 };
 
@@ -25,15 +25,30 @@ local limit=redis.call('HGET',KEYS[2],'limit')
 if limit and limit ~= ARGV[2] then return -2 end
 if redis.call('HEXISTS',KEYS[2],ARGV[3]) == 1 then return 1 end
 if redis.call('HLEN',KEYS[2]) > tonumber(ARGV[2]) then return 0 end
+if #ARGV[3]==64 then
+    local request=string.sub(ARGV[3],1,32)
+    if redis.call('HSETNX',KEYS[3],request,ARGV[3]) == 0 then return -3 end
+end
 redis.call('HSET',KEYS[2],'limit',ARGV[2],ARGV[3],1)
+if ARGV[4] and redis.call('HLEN',KEYS[2]) == tonumber(ARGV[2])+1 then
+    if ARGV[4] == 'last' then return 2 end
+    redis.call('PUBLISH',ARGV[4],ARGV[2]..':'..ARGV[5])
+end
 return 1
 "#;
 const RELEASE: &str = r#"
 if redis.call('GET',KEYS[1]) ~= ARGV[1] then return -1 end
 local released = 0
-for i = 2,#KEYS do
+for i = 2,#KEYS-1 do
     local key = KEYS[i]
-    if redis.call('HDEL',key,ARGV[2*i-1]) == 1 then
+    local owner = ARGV[2*i-1]
+    if redis.call('HDEL',key,owner) == 1 then
+        if #owner==64 then
+            local request=string.sub(owner,1,32)
+            if redis.call('HGET',KEYS[#KEYS],request)==owner then
+                redis.call('HDEL',KEYS[#KEYS],request)
+            end
+        end
         if redis.call('HLEN',key) == 1 then redis.call('DEL',key) end
         redis.call('PUBLISH',ARGV[2],ARGV[2*i])
         released = released + 1
@@ -51,11 +66,14 @@ struct Hint {
     capacity: u32,
     probes: u32,
     version: u64,
+    saturated: bool,
 }
 
 #[derive(Default)]
 struct Hints {
     nodes: HashMap<NodeKey, Hint>,
+    // In flex mode leave the sole/last candidate's probe budget untouched.
+    full_for_flex: HashMap<NodeKey, u32>,
     version: u64,
     // Value is true when the last plan found just this one blocked candidate.
     waiters: HashMap<NodeKey, BTreeMap<u64, bool>>,
@@ -63,6 +81,15 @@ struct Hints {
 }
 
 impl Hints {
+    fn prefer_alternative(&self, node: &NodeKey, capacity: u32, flex: bool) -> bool {
+        // The board would suppress this probe anyway. A newer release or
+        // capacity change must immediately make the node eligible again.
+        self.nodes
+            .get(node)
+            .is_some_and(|h| h.capacity == capacity && h.probes == 0)
+            || (flex && self.full_for_flex.get(node) == Some(&capacity))
+    }
+
     fn ready(&self, node: &NodeKey, ticket: u64) -> bool {
         let Some(queue) = self.waiters.get(node) else {
             return false;
@@ -96,31 +123,66 @@ impl Hints {
             capacity,
             probes: capacity,
             version: self.version,
+            saturated: false,
         });
         if hint.capacity != capacity {
             *hint = Hint {
                 capacity,
                 probes: capacity,
                 version: self.version,
+                saturated: false,
             };
         }
         hint.probes = hint.probes.checked_sub(1)?;
         Some(hint.version)
     }
 
-    fn busy(&mut self, node: &NodeKey, version: u64) {
-        // A release may arrive before an older busy EVAL reply.
+    fn observe_full(&mut self, node: &NodeKey, version: u64) -> u32 {
+        // A release may arrive before either a busy or a last-grant reply.
         if let Some(hint) = self.nodes.get_mut(node)
             && hint.version == version
         {
-            hint.probes = 0;
+            return std::mem::take(&mut hint.probes);
+        }
+        0
+    }
+
+    // The last grant and each real release publish on the same Redis server.
+    // Process both on one subscription, in wire order. A full notice only
+    // suppresses probes. A release restores one chance to ask Redis.
+    fn saturated(&mut self, node: NodeKey, capacity: u32) {
+        if self.nodes.len() >= MAX_HINTS && !self.nodes.contains_key(&node) {
+            return;
+        }
+        self.version = self.version.wrapping_add(1);
+        self.nodes.insert(
+            node,
+            Hint {
+                capacity,
+                probes: 0,
+                version: self.version,
+                saturated: true,
+            },
+        );
+    }
+
+    fn mark_for_flex(&mut self, node: NodeKey, capacity: u32) {
+        if self.full_for_flex.len() < MAX_HINTS || self.full_for_flex.contains_key(&node) {
+            self.full_for_flex.insert(node, capacity);
         }
     }
 
+    fn reset(&mut self) {
+        self.nodes.clear();
+        self.full_for_flex.clear();
+    }
+
     fn released(&mut self, node: &NodeKey) {
+        self.full_for_flex.remove(node);
         if let Some(hint) = self.nodes.get_mut(node) {
             self.version = self.version.wrapping_add(1);
             hint.version = self.version;
+            hint.saturated = false;
             hint.probes = hint.probes.saturating_add(1).min(hint.capacity);
         }
     }
@@ -201,12 +263,17 @@ struct Board {
     events: broadcast::Sender<NodeKey>,
     hints: Arc<Mutex<Hints>>,
     listener: tokio::task::JoinHandle<()>,
+    recovery: tokio::task::JoinHandle<()>,
     command_timeout: Duration,
+    full_topic: Option<String>,
+    flex: bool,
+    last_grant: bool,
 }
 
 impl Drop for Board {
     fn drop(&mut self) {
         self.listener.abort();
+        self.recovery.abort();
     }
 }
 
@@ -214,17 +281,30 @@ struct Release {
     node: NodeKey,
     owner: String,
     queued: Option<Instant>,
+    ack: Option<oneshot::Sender<bool>>,
+}
+
+// Keep the existing opaque hash field and one fresh nonce per attempt. A
+// surviving owner can be joined to scheduler evidence after a gateway crash,
+// without copying arbitrary client text or another Redis command. The UUID
+// prefix alone is never a release token.
+fn execution_owner(request_id: &str) -> String {
+    let nonce = uuid::Uuid::new_v4().simple();
+    match uuid::Uuid::try_parse(request_id) {
+        Ok(id) => format!("{}{nonce}", id.simple()),
+        Err(_) => nonce.to_string(),
+    }
 }
 
 fn release_command(prefix: &str, epoch: &str, channel: &str, batch: &[Release]) -> redis::Cmd {
     let mut cmd = redis::cmd("EVAL");
     cmd.arg(RELEASE)
-        .arg(batch.len() + 1)
+        .arg(batch.len() + 2)
         .arg(format!("{prefix}:epoch"));
     for msg in batch {
         cmd.arg(format!("{prefix}:{}", msg.node));
     }
-    cmd.arg(epoch).arg(channel);
+    cmd.arg(format!("{prefix}:owners")).arg(epoch).arg(channel);
     for msg in batch {
         cmd.arg(&msg.owner).arg(msg.node.as_str());
     }
@@ -236,6 +316,7 @@ fn release_command(prefix: &str, epoch: &str, channel: &str, batch: &[Release]) 
 struct Grant {
     pending: Option<(mpsc::OwnedPermit<Release>, Release)>,
     authorized: bool,
+    command_timeout: Duration,
 }
 impl Grant {
     fn enqueue(&mut self) {
@@ -248,6 +329,26 @@ impl Grant {
 impl ExecutionPermit for Grant {
     fn release(mut self: Box<Self>) {
         self.enqueue();
+    }
+
+    fn release_unbound(mut self: Box<Self>) -> ReleaseAck {
+        let (tx, rx) = oneshot::channel();
+        if let Some((_, msg)) = &mut self.pending {
+            msg.ack = Some(tx);
+        }
+        self.enqueue();
+        // Allow the batch writer its four bounded attempts and backoff.
+        // Timing out never cancels the release or authorizes another claim.
+        let limit = self
+            .command_timeout
+            .saturating_mul(4)
+            .saturating_add(Duration::from_secs(2));
+        Box::pin(async move {
+            match timeout(limit, rx).await {
+                Ok(Ok(true)) => Ok(()),
+                _ => Err(unavailable()),
+            }
+        })
     }
 }
 impl Drop for Grant {
@@ -270,6 +371,12 @@ fn startup_error() -> StoreError {
 }
 
 impl ExecutionBoard for Board {
+    fn prefer_alternative(&self, node: &NodeKey, capacity: u32) -> bool {
+        self.hints
+            .lock()
+            .prefer_alternative(node, capacity, self.flex)
+    }
+
     fn listen(&self) -> broadcast::Receiver<NodeKey> {
         self.events.subscribe()
     }
@@ -286,9 +393,26 @@ impl ExecutionBoard for Board {
     }
 
     fn claim<'a>(&'a self, node: &'a NodeKey, capacity: u32) -> Claim<'a> {
+        self.claim_for_request(node, capacity, "")
+    }
+
+    fn claim_for_request<'a>(
+        &'a self,
+        node: &'a NodeKey,
+        capacity: u32,
+        request_id: &'a str,
+    ) -> Claim<'a> {
         Box::pin(async move {
-            let Some(version) = self.hints.lock().begin(node, capacity) else {
-                tracing::debug!(target:"gateway_execution::suppressed", %node);
+            let version = {
+                let mut hints = self.hints.lock();
+                let version = hints.begin(node, capacity);
+                if version.is_none() && hints.nodes.get(node).is_some_and(|h| h.saturated) {
+                    tracing::debug!(target:"gateway_execution::redirect", %node, %request_id);
+                }
+                version
+            };
+            let Some(version) = version else {
+                tracing::debug!(target:"gateway_execution::suppressed", %node, %request_id);
                 return Ok(None);
             };
             let mut probe = Probe {
@@ -301,15 +425,17 @@ impl ExecutionBoard for Board {
                 .clone()
                 .try_reserve_owned()
                 .map_err(|_| unavailable())?;
-            let owner = uuid::Uuid::new_v4().simple().to_string();
+            let owner = execution_owner(request_id);
             let mut grant = Grant {
                 authorized: false,
+                command_timeout: self.command_timeout,
                 pending: Some((
                     tx,
                     Release {
                         node: node.clone(),
                         owner: owner.clone(),
                         queued: None,
+                        ack: None,
                     },
                 )),
             };
@@ -317,22 +443,50 @@ impl ExecutionBoard for Board {
             let start = std::time::Instant::now();
             // EVAL sends exactly one command, including on a cold server. There
             // is no deferred EVALSHA retry after a cancelled command.
-            let outcome = timeout(
-                self.command_timeout,
-                redis::cmd("EVAL")
-                    .arg(CLAIM)
-                    .arg(2)
-                    .arg(format!("{}:epoch", self.namespace))
-                    .arg(format!("{}:{}", self.namespace, node))
-                    .arg(&self.epoch)
-                    .arg(capacity)
-                    .arg(&owner)
-                    .query_async::<i32>(&mut conn),
-            )
+            let mut cmd = redis::cmd("EVAL");
+            cmd.arg(CLAIM)
+                .arg(3)
+                .arg(format!("{}:epoch", self.namespace))
+                .arg(format!("{}:{}", self.namespace, node))
+                .arg(format!("{}:owners", self.namespace))
+                .arg(&self.epoch)
+                .arg(capacity)
+                .arg(&owner);
+            if let Some(topic) = &self.full_topic {
+                cmd.arg(topic).arg(node.as_str());
+            } else if self.last_grant {
+                cmd.arg("last");
+            }
+            // A prior attempt can still be waiting for a batched release on a
+            // different node. Subscribe before EVAL to avoid missing that event.
+            let mut changes = self.events.subscribe();
+            let reply = timeout(self.command_timeout, async {
+                loop {
+                    let result = cmd
+                        .query_async::<i32>(&mut conn)
+                        .await
+                        .map_err(|_| unavailable())?;
+                    if result != -3 {
+                        return Ok::<_, ExecutionUnavailable>(result);
+                    }
+                    if matches!(
+                        changes.recv().await,
+                        Err(broadcast::error::RecvError::Closed)
+                    ) {
+                        return Err(unavailable());
+                    }
+                }
+            })
             .await
-            .map_err(|_| unavailable())?
-            .map_err(|_| unavailable())?;
-            tracing::debug!(target:"gateway_execution",%node,capacity,outcome,claim_us=start.elapsed().as_micros() as u64);
+            .map_err(|_| unavailable())??;
+            // A peer may own the other slots. The last grant is still a
+            // success, but spare local probes would just hit a full board.
+            let (outcome, retired) = if self.last_grant && reply == 2 {
+                (1, self.hints.lock().observe_full(node, version))
+            } else {
+                (reply, 0)
+            };
+            tracing::debug!(target:"gateway_execution",%node,capacity,outcome,retired,claim_us=start.elapsed().as_micros() as u64,%request_id);
             match outcome {
                 1 => {
                     probe.completed = true;
@@ -340,7 +494,7 @@ impl ExecutionBoard for Board {
                     Ok(Some(Box::new(grant) as Box<dyn ExecutionPermit>))
                 }
                 0 => {
-                    self.hints.lock().busy(node, version);
+                    self.hints.lock().observe_full(node, version);
                     probe.completed = true;
                     grant.pending.take();
                     Ok(None)
@@ -355,17 +509,238 @@ impl ExecutionBoard for Board {
     }
 }
 
-async fn subscribe(client: &Client, channel: &str) -> redis::RedisResult<redis::aio::PubSub> {
+async fn subscribe(
+    client: &Client,
+    channel: &str,
+    full: Option<&str>,
+) -> redis::RedisResult<redis::aio::PubSub> {
     let mut sub = client.get_async_pubsub().await?;
     sub.subscribe(channel).await?;
+    if let Some(full) = full {
+        sub.subscribe(full).await?;
+    }
     Ok(sub)
 }
 
-pub(crate) async fn connect(cfg: &GatewayConfig) -> Result<Arc<dyn ExecutionBoard>, StoreError> {
+// Store only already requested releases. An absent heartbeat cannot prove
+// that an upstream stream ended. Replaying the exact epoch and nonce is safe
+// even if Redis executed the first release but the reply was lost.
+async fn save_releases(
+    pool: &gateway_store::PgPool,
+    board: &str,
+    epoch: &str,
+    batch: &[Release],
+) -> Result<(), StoreError> {
+    let owners: Vec<_> = batch.iter().map(|r| r.owner.as_str()).collect();
+    let nodes: Vec<_> = batch.iter().map(|r| r.node.as_str()).collect();
+    let mut db = pool.get().await.map_err(release_db_error)?;
+    let tx = db.transaction().await.map_err(release_db_error)?;
+    tx.batch_execute("SET LOCAL synchronous_commit=on")
+        .await
+        .map_err(release_db_error)?;
+    tx.execute(
+        "INSERT INTO execution_release_retries(board,epoch,owner_id,node_id)
+        SELECT $1,$2,t.owner,t.node FROM unnest($3::text[],$4::text[]) t(owner,node)
+        ON CONFLICT DO NOTHING",
+        &[&board, &epoch, &owners, &nodes],
+    )
+    .await
+    .map_err(release_db_error)?;
+    tx.commit().await.map_err(release_db_error)
+}
+
+fn release_db_error(err: impl std::fmt::Display) -> StoreError {
+    StoreError::Database(format!("execution release recovery: {err}"))
+}
+
+// If both stores are unavailable, keep ownership of this bounded batch in
+// the existing writer. Never turn journal success into a Redis release ACK.
+// No detached retries per request: the bounded sender applies backpressure.
+async fn retain_failed_releases(
+    pool: &gateway_store::PgPool,
+    board: &str,
+    epoch: &str,
+    batch: &[Release],
+    cmd: &redis::Cmd,
+    writer: &mut ConnectionManager,
+    command_timeout: Duration,
+) -> bool {
+    let mut delay = Duration::from_millis(250);
+    loop {
+        if matches!(
+            timeout(
+                Duration::from_secs(2),
+                save_releases(pool, board, epoch, batch)
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
+            tracing::warn!(
+                batch = batch.len(),
+                "execution releases journaled for recovery"
+            );
+            return false;
+        }
+        tracing::error!(
+            batch = batch.len(),
+            "release journal unavailable, retaining fenced owners"
+        );
+        tokio::time::sleep(delay).await;
+        let response = timeout(command_timeout, cmd.query_async::<i32>(writer)).await;
+        if matches!(response, Ok(Ok(n)) if n >= 0 && n as usize <= batch.len()) {
+            return true;
+        }
+        delay = (delay * 2).min(Duration::from_secs(5));
+    }
+}
+
+async fn retry_releases(
+    pool: &gateway_store::PgPool,
+    conn: &mut ConnectionManager,
+    board: &str,
+    epoch: &str,
+) -> Result<usize, StoreError> {
+    let db = pool.get().await.map_err(release_db_error)?;
+    let rows = db
+        .query(
+            "WITH due AS (
+        SELECT owner_id FROM execution_release_retries
+        WHERE board=$1 AND epoch=$2 AND retry_at<=statement_timestamp()
+        ORDER BY retry_at LIMIT $3 FOR UPDATE SKIP LOCKED
+    ) UPDATE execution_release_retries r SET retry_at=clock_timestamp()+interval '15 seconds'
+      FROM due WHERE r.board=$1 AND r.epoch=$2 AND r.owner_id=due.owner_id
+      RETURNING r.owner_id,r.node_id",
+            &[&board, &epoch, &(RELEASE_BATCH as i64)],
+        )
+        .await
+        .map_err(release_db_error)?;
+    drop(db);
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let batch: Vec<_> = rows
+        .iter()
+        .map(|row| Release {
+            owner: row.get(0),
+            node: NodeKey::from(row.get::<_, String>(1)),
+            queued: None,
+            ack: None,
+        })
+        .collect();
+    let n = release_command(board, epoch, &format!("{board}:available"), &batch)
+        .query_async::<i32>(conn)
+        .await
+        .map_err(|_| startup_error())?;
+    if n < 0 || n as usize > batch.len() {
+        return Err(StoreError::Redis("execution release epoch mismatch".into()));
+    }
+    let owners: Vec<_> = batch.iter().map(|r| r.owner.as_str()).collect();
+    let db = pool.get().await.map_err(release_db_error)?;
+    db.execute("DELETE FROM execution_release_retries WHERE board=$1 AND epoch=$2 AND owner_id=ANY($3::text[])",
+        &[&board,&epoch,&owners]).await.map_err(release_db_error)?;
+    Ok(batch.len())
+}
+
+fn spawn_release_recovery(
+    pool: gateway_store::PgPool,
+    mut conn: ConnectionManager,
+    board: String,
+    epoch: String,
+    limit: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(Duration::from_secs(5));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            timer.tick().await;
+            match timeout(
+                limit + Duration::from_secs(2),
+                retry_releases(&pool, &mut conn, &board, &epoch),
+            )
+            .await
+            {
+                Ok(Ok(_)) => (),
+                Ok(Err(err)) => tracing::warn!(%err,"release recovery deferred"),
+                Err(_) => tracing::warn!("release recovery timed out"),
+            }
+        }
+    })
+}
+
+// PG remembers the first Redis generation, including when both gateways
+// restart. Serialise initial registration, never restore a missing epoch
+// from PG: doing so would re-enable stale owners on an empty board.
+async fn pinned_epoch(
+    pool: &gateway_store::PgPool,
+    conn: &mut ConnectionManager,
+    ns: &str,
+) -> Result<String, StoreError> {
+    let mut db = pool.get().await.map_err(release_db_error)?;
+    let tx = db.transaction().await.map_err(release_db_error)?;
+    tx.batch_execute("SET LOCAL synchronous_commit=on; SET LOCAL lock_timeout='2s'")
+        .await
+        .map_err(release_db_error)?;
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        &[&ns],
+    )
+    .await
+    .map_err(release_db_error)?;
+    let saved = tx
+        .query_opt(
+            "SELECT epoch FROM execution_board_epochs WHERE board=$1",
+            &[&ns],
+        )
+        .await
+        .map_err(release_db_error)?;
+    let key = format!("{ns}:epoch");
+    if saved.is_none() {
+        let _: bool = conn
+            .set_nx(&key, uuid::Uuid::new_v4().simple().to_string())
+            .await
+            .map_err(|_| startup_error())?;
+    }
+    let epoch: Option<String> = conn.get(&key).await.map_err(|_| startup_error())?;
+    let mismatch = || {
+        StoreError::Redis("execution board generation missing or changed; reconcile outstanding owners before restart".into())
+    };
+    let epoch = epoch.filter(|v| !v.is_empty()).ok_or_else(mismatch)?;
+    if let Some(row) = saved {
+        if row.get::<_, String>(0) != epoch {
+            return Err(mismatch());
+        }
+    } else {
+        tx.execute(
+            "INSERT INTO execution_board_epochs(board,epoch) VALUES ($1,$2)",
+            &[&ns, &epoch],
+        )
+        .await
+        .map_err(release_db_error)?;
+    }
+    tx.commit().await.map_err(release_db_error)?;
+    Ok(epoch)
+}
+
+pub(crate) async fn connect(
+    cfg: &GatewayConfig,
+    pool: gateway_store::PgPool,
+) -> Result<Arc<dyn ExecutionBoard>, StoreError> {
     let url = cfg.redis_state_url.as_deref().ok_or_else(startup_error)?;
     let client = Client::open(url).map_err(|_| startup_error())?;
     let ns = format!("{}:{{execution}}:v1", cfg.redis_key_prefix);
     let channel = format!("{ns}:available");
+    // Keep the release protocol compatible with gateways running the
+    // original board. Silence on the extra channel means normal probing.
+    let (full_topic, flex, last_grant) = match std::env::var("KIN_EXECUTION_MATCH").as_deref() {
+        Ok(mode @ ("live" | "flex")) => (Some(format!("{ns}:full")), mode == "flex", false),
+        Ok("last") => (None, false, true),
+        Ok("off") | Err(std::env::VarError::NotPresent) => (None, false, false),
+        _ => {
+            return Err(StoreError::Redis(
+                "KIN_EXECUTION_MATCH must be off, last, live or flex".into(),
+            ));
+        }
+    };
     let command_timeout = Duration::from_millis(cfg.redis_command_timeout_ms.max(1));
     let connect_timeout = Duration::from_millis(cfg.redis_connect_timeout_ms.max(1));
     let (conn, epoch, mut subscriber) = timeout(connect_timeout, async {
@@ -390,13 +765,8 @@ pub(crate) async fn connect(cfg: &GatewayConfig) -> Result<Arc<dyn ExecutionBoar
                 return Err(startup_error());
             }
         }
-        let key = format!("{ns}:epoch");
-        let _: bool = conn
-            .set_nx(&key, uuid::Uuid::new_v4().simple().to_string())
-            .await
-            .map_err(|_| startup_error())?;
-        let epoch: String = conn.get(&key).await.map_err(|_| startup_error())?;
-        let sub = subscribe(&client, &channel)
+        let epoch = pinned_epoch(&pool, &mut conn, &ns).await?;
+        let sub = subscribe(&client, &channel, full_topic.as_deref())
             .await
             .map_err(|_| startup_error())?;
         Ok((conn, epoch, sub))
@@ -408,22 +778,44 @@ pub(crate) async fn connect(cfg: &GatewayConfig) -> Result<Arc<dyn ExecutionBoar
     let published = hints.clone();
     let wake = events.clone();
     let topic = channel.clone();
+    let full = full_topic.clone();
     let listener = tokio::spawn(async move {
         loop {
             while let Some(msg) = subscriber.on_message().next().await {
                 if let Ok(node) = msg.get_payload::<String>() {
+                    if Some(msg.get_channel_name()) == full.as_deref() {
+                        if let Some((limit, key)) = node.split_once(':')
+                            && let Ok(capacity) = limit.parse::<u32>()
+                            && capacity > 0
+                            && !key.is_empty()
+                        {
+                            if flex {
+                                published.lock().mark_for_flex(NodeKey::from(key), capacity);
+                            } else {
+                                published.lock().saturated(NodeKey::from(key), capacity);
+                            }
+                            tracing::debug!(target: "gateway_execution::full", node = %key);
+                        }
+                        continue;
+                    }
                     let node = NodeKey::from(node);
                     published.lock().released(&node);
+                    tracing::debug!(target: "gateway_execution::notice", %node);
                     let _ = wake.send(node);
                 }
             }
             // An interrupted subscription can miss releases. A single rescan
             // after SUBSCRIBE closes that window; there is no capacity timer.
+            if full.is_some() {
+                published.lock().reset();
+            }
             loop {
                 tokio::time::sleep(Duration::from_millis(250)).await;
-                if let Ok(Ok(s)) = timeout(connect_timeout, subscribe(&client, &topic)).await {
+                if let Ok(Ok(s)) =
+                    timeout(connect_timeout, subscribe(&client, &topic, full.as_deref())).await
+                {
                     subscriber = s;
-                    published.lock().nodes.clear();
+                    published.lock().reset();
                     let _ = wake.send(NodeKey::default());
                     break;
                 }
@@ -434,6 +826,13 @@ pub(crate) async fn connect(cfg: &GatewayConfig) -> Result<Arc<dyn ExecutionBoar
     let mut writer = conn.clone();
     let generation = epoch.clone();
     let prefix = ns.clone();
+    let recovery = spawn_release_recovery(
+        pool.clone(),
+        conn.clone(),
+        ns.clone(),
+        epoch.clone(),
+        command_timeout,
+    );
     tokio::spawn(async move {
         let mut batch = Vec::with_capacity(RELEASE_BATCH);
         // Drain only what is already queued. Never delay an isolated release
@@ -453,8 +852,22 @@ pub(crate) async fn connect(cfg: &GatewayConfig) -> Result<Arc<dyn ExecutionBoar
                 }
             }
             if !released {
-                for msg in &batch {
-                    tracing::error!(node=%msg.node,owner=%msg.owner,"shared execution needs reconciliation");
+                released = retain_failed_releases(
+                    &pool,
+                    &prefix,
+                    &generation,
+                    &batch,
+                    &cmd,
+                    &mut writer,
+                    command_timeout,
+                )
+                .await;
+            }
+            // An epoch-checked script returning zero also confirms absence:
+            // a previous attempt may already have deleted this exact owner.
+            for msg in &mut batch {
+                if let Some(ack) = msg.ack.take() {
+                    let _ = ack.send(released);
                 }
             }
             tracing::debug!(target: "gateway_execution::release",
@@ -471,13 +884,294 @@ pub(crate) async fn connect(cfg: &GatewayConfig) -> Result<Arc<dyn ExecutionBoar
         hints,
         events,
         listener,
+        recovery,
         command_timeout,
+        full_topic,
+        flex,
+        last_grant,
     }))
 }
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    #[ignore = "isolated migrated PG and state Redis on loopback"]
+    async fn cold_peers_share_epoch_and_reject_lost_or_replaced_board() {
+        let url = std::env::var("VM2API_TEST_REDIS_STATE_URL").unwrap();
+        let pg = std::env::var("VM2API_TEST_PG_URL").unwrap();
+        assert!(url.starts_with("redis://127.0.0.1:"));
+        assert!(pg.starts_with("postgres://postgres@127.0.0.1:"));
+        let pool = gateway_store::build_pg_pool(&pg, 2).unwrap();
+        let client = Client::open(url).unwrap();
+        let mut a = client.get_connection_manager().await.unwrap();
+        let mut b = client.get_connection_manager().await.unwrap();
+        let ns = format!("test:{}:{{execution}}:v1", uuid::Uuid::new_v4());
+        let key = format!("{ns}:epoch");
+        let (x, y) = tokio::join!(
+            pinned_epoch(&pool, &mut a, &ns),
+            pinned_epoch(&pool, &mut b, &ns)
+        );
+        let original = x.unwrap();
+        assert_eq!(original, y.unwrap());
+        let _: usize = a.del(&key).await.unwrap();
+        assert!(pinned_epoch(&pool, &mut b, &ns).await.is_err());
+        assert!(!a.exists::<_, bool>(&key).await.unwrap());
+        let _: () = a.set(&key, "other").await.unwrap();
+        assert!(pinned_epoch(&pool, &mut b, &ns).await.is_err());
+        let _: () = a.set(&key, &original).await.unwrap();
+        assert_eq!(pinned_epoch(&pool, &mut b, &ns).await.unwrap(), original);
+    }
+
+    #[tokio::test]
+    #[ignore = "isolated migrated PG and state Redis on loopback"]
+    async fn competing_nodes_and_persisted_release_recovery() {
+        let url = std::env::var("VM2API_TEST_REDIS_STATE_URL").unwrap();
+        let pg = std::env::var("VM2API_TEST_PG_URL").unwrap();
+        assert!(url.starts_with("redis://127.0.0.1:"));
+        assert!(pg.starts_with("postgres://postgres@127.0.0.1:"));
+        let pool = gateway_store::build_pg_pool(&pg, 2).unwrap();
+        let peer = gateway_store::build_pg_pool(&pg, 2).unwrap();
+        let client = Client::open(url).unwrap();
+        let mut c = client.get_connection_manager().await.unwrap();
+        let mut other = client.get_connection_manager().await.unwrap();
+        let board = format!("test:{}:{{execution}}:v1", uuid::Uuid::new_v4());
+        let epoch = format!("{board}:epoch");
+        let _: () = c.set(&epoch, "e1").await.unwrap();
+        let request = uuid::Uuid::new_v4().to_string();
+        let grant = |name: &str, owner: &str| {
+            let mut cmd = redis::cmd("EVAL");
+            cmd.arg(CLAIM)
+                .arg(3)
+                .arg(&epoch)
+                .arg(format!("{board}:{name}"))
+                .arg(format!("{board}:owners"))
+                .arg("e1")
+                .arg(2)
+                .arg(owner);
+            cmd
+        };
+        let a = execution_owner(&request);
+        let b = execution_owner(&request);
+        let left = grant("A", &a);
+        let right = grant("B", &b);
+        let (x, y) = tokio::join!(
+            left.query_async::<i32>(&mut c),
+            right.query_async::<i32>(&mut other)
+        );
+        let (node, owner) = match (x.unwrap(), y.unwrap()) {
+            (1, -3) => ("A", a),
+            (-3, 1) => ("B", b),
+            other => panic!("unexpected authorization {other:?}"),
+        };
+        let batch = [Release {
+            node: NodeKey::from(node),
+            owner,
+            queued: None,
+            ack: None,
+        }];
+        let cmd = release_command(&board, "e1", "test:available", &batch);
+        assert!(
+            !retain_failed_releases(
+                &pool,
+                &board,
+                "e1",
+                &batch,
+                &cmd,
+                &mut c,
+                Duration::from_secs(1)
+            )
+            .await
+        );
+        save_releases(&pool, &board, "e1", &batch).await.unwrap();
+        drop(pool);
+        let _: () = c.set(&epoch, "e2").await.unwrap();
+        assert!(
+            retry_releases(&peer, &mut other, &board, "e1")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            c.hlen::<_, usize>(format!("{board}:{node}")).await.unwrap(),
+            2
+        );
+        let _: () = c.set(&epoch, "e1").await.unwrap();
+        peer.get()
+            .await
+            .unwrap()
+            .execute(
+                "UPDATE execution_release_retries SET retry_at=now() WHERE board=$1",
+                &[&board],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            retry_releases(&peer, &mut other, &board, "e1")
+                .await
+                .unwrap(),
+            1
+        );
+        let replacement = execution_owner(&request);
+        assert_eq!(
+            grant("B", &replacement)
+                .query_async::<i32>(&mut c)
+                .await
+                .unwrap(),
+            1
+        );
+        save_releases(&peer, &board, "e1", &batch).await.unwrap();
+        assert_eq!(
+            retry_releases(&peer, &mut other, &board, "e1")
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            grant("A", &execution_owner(&request))
+                .query_async::<i32>(&mut c)
+                .await
+                .unwrap(),
+            -3
+        );
+        let second = [Release {
+            node: NodeKey::from("B"),
+            owner: replacement,
+            queued: None,
+            ack: None,
+        }];
+        // Lose both release routes, then restore Redis while PG is still
+        // unavailable. A stale epoch can never free the replacement owner.
+        let unavailable_pg = gateway_store::build_pg_pool(&pg, 1).unwrap();
+        unavailable_pg.close();
+        let _: () = c.set(&epoch, "e2").await.unwrap();
+        let cmd = release_command(&board, "e1", &format!("{board}:available"), &second);
+        let recovery = retain_failed_releases(
+            &unavailable_pg,
+            &board,
+            "e1",
+            &second,
+            &cmd,
+            &mut other,
+            Duration::from_secs(1),
+        );
+        tokio::pin!(recovery);
+        assert!(
+            timeout(Duration::from_millis(400), &mut recovery)
+                .await
+                .is_err()
+        );
+        assert_eq!(c.hlen::<_, usize>(format!("{board}:B")).await.unwrap(), 2);
+        let _: () = c.set(&epoch, "e1").await.unwrap();
+        assert!(timeout(Duration::from_secs(3), recovery).await.unwrap());
+        assert!(
+            !c.exists::<_, bool>(format!("{board}:owners"))
+                .await
+                .unwrap()
+        );
+    }
+
     use super::*;
+
+    #[test]
+    fn owner_correlates_without_reusing_authority_or_storing_client_text() {
+        let request = uuid::Uuid::new_v4();
+        let a = execution_owner(&request.to_string());
+        let b = execution_owner(&request.to_string());
+        assert_eq!(a.len(), 64);
+        assert!(a.starts_with(&request.simple().to_string()));
+        assert_ne!(a, b);
+        let opaque = execution_owner("arbitrary-client-value");
+        assert_eq!(opaque.len(), 32);
+        assert!(!opaque.contains("client"));
+    }
+
+    #[tokio::test]
+    async fn unbound_release_needs_positive_ack_and_survives_waiter_cancellation() {
+        for reply in [Some(true), Some(false), None] {
+            let (tx, mut rx) = mpsc::channel(1);
+            let grant = Box::new(Grant {
+                authorized: true,
+                command_timeout: Duration::from_millis(20),
+                pending: Some((
+                    tx.try_reserve_owned().unwrap(),
+                    Release {
+                        owner: "old".into(),
+                        node: NodeKey::from("node"),
+                        queued: None,
+                        ack: None,
+                    },
+                )),
+            });
+            let ack = grant.release_unbound();
+            if let Some(ok) = reply {
+                let msg = rx.try_recv().unwrap();
+                msg.ack.unwrap().send(ok).unwrap();
+                assert_eq!(ack.await.is_ok(), ok);
+            } else {
+                drop(ack);
+                assert_eq!(rx.try_recv().unwrap().owner, "old");
+            }
+        }
+    }
+
+    #[test]
+    fn last_grant_only_retires_unused_probes_of_the_same_generation() {
+        let mut hints = Hints::default();
+        let node = NodeKey::from("n");
+        let version = hints.begin(&node, 2).unwrap();
+        assert_eq!(hints.observe_full(&node, version), 1);
+        assert!(hints.begin(&node, 2).is_none());
+        hints.released(&node);
+        assert_eq!(hints.observe_full(&node, version), 0);
+        let next = hints.begin(&node, 2).unwrap();
+        assert!(hints.begin(&node, 2).is_none());
+        hints.reset();
+        assert!(hints.begin(&node, 2).is_some());
+        assert_eq!(hints.observe_full(&node, next), 0);
+        assert!(hints.begin(&node, 2).is_some());
+    }
+
+    #[test]
+    fn flex_hint_cannot_consume_the_last_candidates_probe() {
+        let mut hints = Hints::default();
+        let node = NodeKey::from("n");
+        hints.mark_for_flex(node.clone(), 2);
+        assert_eq!(hints.full_for_flex.get(&node), Some(&2));
+        assert!(hints.begin(&node, 2).is_some());
+        hints.released(&node);
+        assert!(!hints.full_for_flex.contains_key(&node));
+        hints.mark_for_flex(node.clone(), 2);
+        hints.reset();
+        assert!(hints.full_for_flex.is_empty());
+    }
+
+    #[test]
+    fn exhausted_local_probes_redirect_only_for_the_observed_capacity() {
+        let mut hints = Hints::default();
+        let node = NodeKey::from("a");
+        assert!(hints.begin(&node, 2).is_some());
+        assert!(!hints.prefer_alternative(&node, 2, false));
+        assert!(hints.begin(&node, 2).is_some());
+        assert!(hints.prefer_alternative(&node, 2, false));
+        assert!(!hints.prefer_alternative(&node, 3, false));
+        hints.released(&node);
+        assert!(!hints.prefer_alternative(&node, 2, false));
+    }
+
+    #[test]
+    fn saturation_deflects_until_release_and_cannot_override_new_capacity() {
+        let node = NodeKey::from("primary");
+        let mut hints = Hints::default();
+        let in_flight = hints.begin(&node, 2).unwrap();
+        hints.saturated(node.clone(), 2);
+        assert!(hints.begin(&node, 2).is_none());
+        assert!(hints.begin(&NodeKey::from("other"), 1).is_some());
+        hints.released(&node);
+        hints.observe_full(&node, in_flight);
+        assert!(hints.begin(&node, 2).is_some());
+        assert!(hints.begin(&node, 2).is_none());
+        hints.saturated(node.clone(), 2);
+        assert!(hints.begin(&node, 3).is_some());
+    }
 
     #[test]
     fn cancelled_head_relays_unused_node_without_another_publish() {
@@ -527,13 +1221,13 @@ mod tests {
         assert!(hints.begin(&node, 2).is_some());
         assert!(hints.begin(&node, 2).is_none());
         hints.released(&node);
-        hints.busy(&node, pending);
+        hints.observe_full(&node, pending);
         let next = hints.begin(&node, 2).unwrap();
         assert!(hints.begin(&node, 2).is_none());
-        hints.busy(&node, next);
+        hints.observe_full(&node, next);
         assert!(hints.begin(&node, 2).is_none());
         assert!(hints.begin(&node, 3).is_some());
-        hints.busy(&node, next);
+        hints.observe_full(&node, next);
         assert!(hints.begin(&node, 3).is_some());
     }
 
@@ -566,6 +1260,7 @@ mod tests {
                 node,
                 owner,
                 queued: None,
+                ack: None,
             });
         }
         let stale = release_command(&prefix, "stale", &channel, &batch);

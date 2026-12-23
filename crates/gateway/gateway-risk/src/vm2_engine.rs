@@ -98,6 +98,56 @@ pub struct PreDispatchBodyContext<'a> {
     pub normalized_flat: Option<&'a NormalizedFlatRequest>,
 }
 
+/// Immutable input for both refusal checks and the gate. Policy snapshots, identity
+/// bans and cooldowns must still be read at each check, even within one request.
+pub(crate) struct PreparedReview {
+    inbound: JsValue,
+    headers: JsValue,
+    raw_projection: bool,
+}
+
+impl PreparedReview {
+    pub(crate) fn new(
+        protocol: &str,
+        model: &str,
+        headers: &BTreeMap<String, String>,
+        device_trusted: bool,
+        fallback_tail_text: &str,
+        body_ctx: Option<&PreDispatchBodyContext<'_>>,
+    ) -> Self {
+        Self {
+            inbound: build_review_body_for_protocol(
+                protocol,
+                model,
+                body_ctx.and_then(|c| c.inbound_json),
+                body_ctx.and_then(|c| c.normalized_flat),
+                fallback_tail_text,
+            ),
+            headers: headers_map_to_js(headers, device_trusted),
+            raw_projection: body_ctx
+                .and_then(|ctx| ctx.inbound_json)
+                .is_some_and(JsonValue::is_object)
+                && !protocol.to_ascii_lowercase().contains("openai"),
+        }
+    }
+
+    fn user_document(
+        &self,
+        cfg: &GateConfig,
+        ctx: Option<&PreDispatchBodyContext<'_>>,
+    ) -> Vec<u16> {
+        // The native projection is already the raw JSON. OpenAI projections can
+        // differ and still need the original body for the user-only judge.
+        if self.raw_projection {
+            return vm2_review::document::jev_user_only_document(
+                Some(&self.inbound),
+                Some(&self.inbound),
+            );
+        }
+        build_user_only_jev_document(&self.inbound, cfg, ctx)
+    }
+}
+
 /// Input for inbound Claude client admission (`vm2-admission`).
 pub struct ClaudeAdmissionCheck<'a> {
     pub headers: &'a HeaderMap,
@@ -175,10 +225,56 @@ pub(crate) fn is_low_signal_text(text: &str) -> bool {
     vm2_review::refusal::is_low_signal_text(&vm2_jscompat::string::w(text))
 }
 
+// The JS guard inspects the last *distinct* ask. For plain text conversations
+// prove it is unique before skipping the full UTF-16 projection. Attachment,
+// mixed and ambiguous payloads still go through the original guard.
+fn plain_last_ask(body: &JsonValue) -> Option<&str> {
+    fn text(turn: &JsonValue) -> Option<&str> {
+        if turn.get("role")?.as_str()? != "user" || turn.get("type").is_some_and(|t| t != "message")
+        {
+            return None;
+        }
+        let s = match turn.get("content")? {
+            JsonValue::String(s) => s.as_str(),
+            JsonValue::Array(parts) if parts.len() == 1 && parts[0].get("type")? == "text" => {
+                parts[0].get("text")?.as_str()?
+            }
+            _ => return None,
+        };
+        s.is_ascii().then_some(s)
+    }
+    // Equal normalized ASCII asks must agree after removing *all* JS
+    // whitespace. A false positive here only sends us to the full guard.
+    fn significant(s: &str) -> impl Iterator<Item = u8> + '_ {
+        s.bytes()
+            .filter(|b| !b.is_ascii_whitespace() && *b != 11)
+            .map(|b| b.to_ascii_lowercase())
+    }
+    if body.get("contents").is_some() || body.get("request").is_some() {
+        return None;
+    }
+    let (last, history) = body.get("messages")?.as_array()?.split_last()?;
+    let ask = text(last)?;
+    significant(ask).next()?;
+    for turn in history {
+        if turn.get("role")?.as_str()? == "assistant" {
+            continue;
+        }
+        if significant(text(turn)?).eq(significant(ask)) {
+            return None;
+        }
+    }
+    Some(ask)
+}
+
 /// See [`vm2_review::refusal::is_low_signal_request`]; `fallback_text` stands in for a missing body.
 pub(crate) fn is_low_signal_inbound(inbound: Option<&JsonValue>, fallback_text: &str) -> bool {
     match inbound {
-        Some(body) => vm2_review::refusal::is_low_signal_request(Some(&to_js(body)), None),
+        Some(body) => plain_last_ask(body)
+            .map(is_low_signal_text)
+            .unwrap_or_else(|| {
+                vm2_review::refusal::is_low_signal_request(Some(&to_js(body)), None)
+            }),
         None => is_low_signal_text(fallback_text),
     }
 }
@@ -189,7 +285,25 @@ pub fn account_platform(account: Option<&JsonValue>) -> &'static str {
 }
 
 fn to_js(v: &JsonValue) -> JsValue {
-    js_parse(&v.to_string()).unwrap_or(JsValue::Null)
+    // The ingress parser has already validated JSON. Preserve JS numeric
+    // conversion and property ordering without rendering and parsing it again.
+    match v {
+        JsonValue::Null => JsValue::Null,
+        JsonValue::Bool(b) => JsValue::Bool(*b),
+        JsonValue::Number(n) => n
+            .as_f64()
+            .map(JsValue::Number)
+            .unwrap_or_else(|| js_parse(&n.to_string()).unwrap_or(JsValue::Null)),
+        JsonValue::String(s) => JsValue::str(s),
+        JsonValue::Array(a) => JsValue::Array(a.iter().map(to_js).collect()),
+        JsonValue::Object(fields) => {
+            let mut obj = JsObject::new();
+            for (key, value) in fields {
+                obj.set(key, to_js(value));
+            }
+            JsValue::Object(obj)
+        }
+    }
 }
 
 fn from_js(v: &JsValue) -> JsonValue {
@@ -1202,7 +1316,9 @@ impl Vm2RiskEngine {
         let key_id = api_key_id
             .map(str::trim)
             .filter(|k| !k.is_empty() && *k != "__master__")?;
-        if raw_body.is_empty() {
+        // An empty table is a definitive miss under its mutex. Never hold that
+        // mutex while digesting a large body, or cache a miss across requests.
+        if raw_body.is_empty() || self.replay400.is_empty() {
             return None;
         }
         let digest = request_body_digest(raw_body);
@@ -1338,20 +1454,29 @@ impl Vm2RiskEngine {
         is_auto_mode_classifier: bool,
         body_ctx: Option<&PreDispatchBodyContext<'_>>,
     ) -> Option<Decision> {
-        let cfg = self.current_gate_config();
-        tracing::debug!(target: "gateway_dispatch::risk_config_ready", %request_id);
-        let inbound_js = build_review_body_for_protocol(
+        let review = PreparedReview::new(
             protocol,
             model,
-            body_ctx.and_then(|c| c.inbound_json),
-            body_ctx.and_then(|c| c.normalized_flat),
+            headers,
+            device_trusted,
             fallback_tail_text,
+            body_ctx,
         );
-        let headers_js = headers_map_to_js(headers, device_trusted);
+        self.check_prepared_refusal(request_id, is_auto_mode_classifier, &review)
+    }
+
+    pub(crate) fn check_prepared_refusal(
+        &self,
+        request_id: &str,
+        is_auto_mode_classifier: bool,
+        review: &PreparedReview,
+    ) -> Option<Decision> {
+        let cfg = self.current_gate_config();
+        tracing::debug!(target: "gateway_dispatch::risk_config_ready", %request_id);
         let view = RequestView {
-            inbound: &inbound_js,
+            inbound: &review.inbound,
             body: None,
-            headers: Some(&headers_js),
+            headers: Some(&review.headers),
         };
         let now_ms = self.store.now_ms();
         let enforce_mode = cfg.mode != vm2_review::jev::strike::PolicyMode::Off;
@@ -1441,30 +1566,27 @@ impl Vm2RiskEngine {
 
     /// Run `vm2-gate::Gate::run` (S0–S10, V8 regex step budget → 529 `policy_judge_busy`,
     /// `policy_device_cooldowns`, `RiskIndex` refusal fingerprints/MinHash, `JevClient`).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_gate(
         &self,
         request_id: &str,
-        protocol: &str,
-        model: &str,
-        headers: &BTreeMap<String, String>,
-        device_trusted: bool,
-        fallback_tail_text: &str,
+        review: PreparedReview,
         is_auto_mode_classifier: bool,
         account: Option<&JsonValue>,
         body_ctx: Option<&PreDispatchBodyContext<'_>>,
     ) -> GateOutcome {
         let cfg = self.current_gate_config();
-        let inbound_js = build_review_body_for_protocol(
-            protocol,
-            model,
-            body_ctx.and_then(|c| c.inbound_json),
-            body_ctx.and_then(|c| c.normalized_flat),
-            fallback_tail_text,
-        );
-        let user_doc = build_user_only_jev_document(&inbound_js, &cfg, body_ctx);
-        let mut req = GateRequest::new(inbound_js, request_id);
-        req.headers = Some(headers_map_to_js(headers, device_trusted));
+        // Use the same policy snapshot as Gate::run. With JEV disabled the
+        // evaluator returns before the judge, but refusal and regex still run.
+        let _user_doc_guard = (cfg.jev.enabled && !request_id.is_empty()).then(|| {
+            let doc = review.user_document(&cfg, body_ctx);
+            self.user_jev_docs.insert(request_id.to_owned(), doc);
+            UserDocCleanupGuard {
+                map: &self.user_jev_docs,
+                key: request_id,
+            }
+        });
+        let mut req = GateRequest::new(review.inbound, request_id);
+        req.headers = Some(review.headers);
         req.official = body_ctx.is_some_and(|c| c.official_client);
         req.classifier = if is_auto_mode_classifier {
             ClassifierPurpose::AutoModeClassifier
@@ -1475,14 +1597,6 @@ impl Vm2RiskEngine {
         // The caller already settled trust; the gate sees only accounts under review.
         req.account = account.map(to_js);
         req.repo_present = true;
-
-        if !request_id.is_empty() {
-            self.user_jev_docs.insert(request_id.to_owned(), user_doc);
-        }
-        let _user_doc_guard = UserDocCleanupGuard {
-            map: &self.user_jev_docs,
-            key: request_id,
-        };
 
         let req = Arc::new(req);
         self.gate.run(&cfg, &req).await
@@ -1559,6 +1673,103 @@ pub(crate) fn account_in_scope(
 mod tests {
     use super::*;
     use vm2_review::distill::{DistillCtx, LEGACY_PROMPT_SCAN, detect_distill};
+
+    #[test]
+    fn plain_turn_low_signal_matches_legacy_and_falls_back_on_ambiguous_input() {
+        for last in [
+            "continue",
+            "long distinct request for analysis",
+            "  HELLO\tTHERE ",
+            "",
+            "\u{b}",
+        ] {
+            let body = json!({"messages":[
+                {"role":"user","content":[{"type":"text","text":"hello there"}]},
+                {"role":"assistant","content":"ignored"},
+                {"role":"user","content":last}
+            ]});
+            assert_eq!(
+                is_low_signal_inbound(Some(&body), ""),
+                vm2_review::refusal::is_low_signal_request(Some(&to_js(&body)), None)
+            );
+        }
+        let repeated = json!({"messages":[
+            {"role":"user","content":"cOntinue"},
+            {"role":"user","content":"long distinct request for analysis"},
+            {"role":"user","content":"   continue "}
+        ]});
+        assert_eq!(plain_last_ask(&repeated), None);
+        assert!(!is_low_signal_inbound(Some(&repeated), ""));
+        for part in [
+            json!({"type":"image"}),
+            json!({"type":"tool_result","content":"y"}),
+            json!({"type":"text","text":"世界"}),
+        ] {
+            let mixed = json!({"messages":[{"role":"user","content":[part]}, {"role":"user","content":"hi"}]});
+            assert_eq!(plain_last_ask(&mixed), None);
+            assert_eq!(
+                is_low_signal_inbound(Some(&mixed), ""),
+                vm2_review::refusal::is_low_signal_request(Some(&to_js(&mixed)), None)
+            );
+        }
+        let plain = json!({"messages":[{"role":"user","content":"question 1"},{"role":"user","content":[{"type":"text","text":"question 2"}]}]});
+        assert_eq!(plain_last_ask(&plain), Some("question 2"));
+    }
+
+    #[test]
+    fn projected_review_matches_js_parse_for_nested_unicode_and_numeric_keys() {
+        let body = json!({"10": "a", "2": "b", "role": ["😀\n界", null, false, true],
+            "nested": { "s": "\u{0000}", "n": [0.25, -0.0, u64::MAX, i64::MIN]}});
+        assert_eq!(to_js(&body), js_parse(&body.to_string()).unwrap());
+    }
+
+    #[test]
+    fn prepared_review_preserves_trust_boundary_and_protocol_projection() {
+        let headers =
+            BTreeMap::from([("x-kin-device-id".to_owned(), "device-0123456789".to_owned())]);
+        for protocol in [
+            "anthropic.messages",
+            "openai.chat",
+            "openai.responses",
+            "gemini",
+        ] {
+            let body = json!({"model":"sample","messages":[{"role":"user","content":"原文"}]});
+            let ctx = PreDispatchBodyContext {
+                inbound_json: Some(&body),
+                raw_body: None,
+                method: "POST",
+                path: "/",
+                official_client: false,
+                zero_inject: false,
+                panel_diagnostics: false,
+                routing_raw: None,
+                normalized_flat: None,
+            };
+            for trusted in [false, true] {
+                let review =
+                    PreparedReview::new(protocol, "sample", &headers, trusted, "", Some(&ctx));
+                let view = RequestView {
+                    inbound: &review.inbound,
+                    body: None,
+                    headers: Some(&review.headers),
+                };
+                assert_eq!(
+                    view.device_id(),
+                    if trusted { "device-0123456789" } else { "" }
+                );
+                assert_eq!(
+                    from_js(view.body()),
+                    from_js(&build_review_body_for_protocol(
+                        protocol,
+                        "sample",
+                        Some(&body),
+                        None,
+                        ""
+                    ))
+                );
+            }
+        }
+    }
 
     fn factory_host_403_rules() -> (JsValue, DistillRules) {
         // Mirrors claudeify's host-mounted config/distill-rules.json (skip_official=false, status=403).
@@ -1762,6 +1973,48 @@ mod tests {
             v_non_official.block,
             "non-official distill harvest marker must still be blocked"
         );
+    }
+
+    #[test]
+    fn prepared_user_document_preserves_protocol_and_attachment_projection() {
+        let builtins = JevBuiltins::fallback_graceful();
+        let (raw, factory) = factory_host_403_rules();
+        let cfg = build_gate_config_from_snapshot(
+            &RefusalPolicySnapshot::default(),
+            &builtins,
+            Some(&raw),
+            &factory,
+            None,
+        );
+        let body = json!({
+            "messages":[{"role":"user","content":"question 中文"}],
+            "input":[{"role":"user","content":"other"}],
+            "contents":[{"role":"user","parts":[{"text":"user content"}]}]
+        });
+        let ctx = PreDispatchBodyContext {
+            inbound_json: Some(&body),
+            raw_body: None,
+            method: "POST",
+            path: "/",
+            official_client: false,
+            zero_inject: false,
+            panel_diagnostics: false,
+            routing_raw: None,
+            normalized_flat: None,
+        };
+        for proto in [
+            "anthropic.messages",
+            "google.gemini",
+            "openai.chat",
+            "OpenAI.responses",
+        ] {
+            let review =
+                PreparedReview::new(proto, "model", &BTreeMap::new(), false, "", Some(&ctx));
+            assert_eq!(
+                review.user_document(&cfg, Some(&ctx)),
+                build_user_only_jev_document(&review.inbound, &cfg, Some(&ctx))
+            );
+        }
     }
 
     #[test]

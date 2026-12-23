@@ -419,19 +419,40 @@ pub struct ResolveOpts<'a> {
 }
 
 /// `resolveUpstreamModel(requestedId, availableRawModels, opts)`.
-#[allow(clippy::too_many_lines)]
 pub fn resolve_upstream_model(
     requested: &str,
     raw_models: &[String],
     idx: &CatalogIndex,
     o: &ResolveOpts<'_>,
 ) -> Option<Resolved> {
-    if js::trim(requested).is_empty()
-        || is_blocked_upstream_gemini_model(requested)
-        || raw_models.is_empty()
-    {
+    if raw_models.is_empty() || !valid_request(requested) {
         return None;
     }
+    resolve_candidate(requested, &index_candidates(raw_models, idx), o)
+}
+
+fn valid_request(requested: &str) -> bool {
+    !js::trim(requested).is_empty() && !is_blocked_upstream_gemini_model(requested)
+}
+
+/// All public models in one quota summary resolve against the same account catalog.
+pub(super) struct Candidates {
+    raw_by_lower: Vec<(String, Classified)>,
+    public_by_lower: Vec<(String, Classified)>,
+    google: Vec<(String, Bucket)>,
+    claude: Vec<(String, Bucket)>,
+}
+
+impl Candidates {
+    pub(super) fn resolve(&self, requested: &str, opts: &ResolveOpts<'_>) -> Option<Resolved> {
+        if !valid_request(requested) {
+            return None;
+        }
+        resolve_candidate(requested, self, opts)
+    }
+}
+
+pub(super) fn index_candidates(raw_models: &[String], idx: &CatalogIndex) -> Candidates {
     let mut raw_by_lower: Vec<(String, Classified)> = Vec::new();
     let mut public_by_lower: Vec<(String, Classified)> = Vec::new();
     let mut google: Vec<(String, Bucket)> = Vec::new();
@@ -513,6 +534,22 @@ pub fn resolve_upstream_model(
             }
         }
     }
+    Candidates {
+        raw_by_lower,
+        public_by_lower,
+        google,
+        claude,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn resolve_candidate(requested: &str, index: &Candidates, o: &ResolveOpts<'_>) -> Option<Resolved> {
+    let Candidates {
+        raw_by_lower,
+        public_by_lower,
+        google,
+        claude,
+    } = index;
     // parseInboundRequestModel(rawRequested, aliasMap)
     let raw_req = js::trim(requested).to_owned();
     let mut work = raw_req.clone();
@@ -681,7 +718,7 @@ pub fn resolve_upstream_model(
                     return Some(r);
                 }
             }
-            if let Some(c) = find(&public_by_lower, &lower) {
+            if let Some(c) = find(public_by_lower, &lower) {
                 return Some(non_tiered(&c));
             }
         }
@@ -690,14 +727,14 @@ pub fn resolve_upstream_model(
             if let Some(r) = try_google_fallback(stripped) {
                 return Some(r);
             }
-            if let Some(c) = find(&public_by_lower, &lower) {
+            if let Some(c) = find(public_by_lower, &lower) {
                 return Some(non_tiered(&c));
             }
-            if let Some(c) = find(&raw_by_lower, &stripped.to_lowercase()) {
+            if let Some(c) = find(raw_by_lower, &stripped.to_lowercase()) {
                 return Some(non_tiered(&c));
             }
         }
-        if let Some(c) = find(&public_by_lower, &lower).filter(|c| c.provider == "google") {
+        if let Some(c) = find(public_by_lower, &lower).filter(|c| c.provider == "google") {
             return Some(non_tiered(&c));
         }
         if o.allow_unprefixed_non_gemini {
@@ -706,7 +743,7 @@ pub fn resolve_upstream_model(
                     return Some(r);
                 }
             }
-            if let Some(c) = find(&raw_by_lower, &lower) {
+            if let Some(c) = find(raw_by_lower, &lower) {
                 return Some(non_tiered(&c));
             }
         }

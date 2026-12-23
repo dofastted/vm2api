@@ -78,17 +78,25 @@ pub fn build_gemini_persona_mask_audit(
     draft: &AttemptDraft,
     payload: GeminiPromptPayload<'_>,
 ) -> (Option<PersonaHideConfig>, Option<PersonaResponseMaskConfig>) {
-    if draft.gateway_injected_system_indices.is_empty() {
+    if draft.gateway_injected_system_indices.is_empty()
+        && matches!(payload, GeminiPromptPayload::Crag(_))
+    {
         return (None, None);
     }
-    // An override replaces the entire source, even if its replacement happens to contain
-    // a copy of the previous prompt. Prepend/append retain the original instruction.
+    prompt_sources(draft, payload).finish(&draft.id_map, None)
+}
+
+#[derive(Default)]
+struct PromptSources {
+    caller_texts: HashSet<String>,
+    caller_chars: usize,
+    injected: Vec<String>,
+    // Only leading system parts pass through the kernel's system rewriter.
+    parts: Vec<(String, bool)>,
+}
+
+fn prompt_sources(draft: &AttemptDraft, payload: GeminiPromptPayload<'_>) -> PromptSources {
     let mut crag_parts = match payload {
-        GeminiPromptPayload::Plan(cfg, _)
-            if cfg.system_prompt_mode == GoogleAiPlanSystemPromptMode::Override =>
-        {
-            return (None, None);
-        }
         GeminiPromptPayload::Plan(..) => None,
         GeminiPromptPayload::Crag(body) => Some(
             body.system_instruction
@@ -111,9 +119,20 @@ pub fn build_gemini_persona_mask_audit(
         })
         .collect();
     let mut injected_texts = Vec::new();
-    let mut injected_chars = 0;
+    let mut parts = Vec::new();
     let mut caller_chars = 0;
+    let mut replaced = false;
+    if let GeminiPromptPayload::Plan(cfg, body) = payload {
+        replaced = cfg.system_prompt_mode == GoogleAiPlanSystemPromptMode::Override;
+        if let Some(text) = plan_injection(cfg, body.system_instruction.as_deref()) {
+            injected_texts.push(text.to_owned());
+        }
+    }
     for (index, dir) in rendered_directives(draft, crag_parts.is_some()) {
+        // Override removes every leading source, even if the new text contains an old one.
+        if replaced && dir.position == DirectivePos::Leading {
+            continue;
+        }
         // ACP trimming rewrites parts in place. It can shorten multiple parts in one
         // pass, so consume one final part for every emitted leading directive.
         let wire = match (&mut crag_parts, dir.position) {
@@ -130,8 +149,10 @@ pub fn build_gemini_persona_mask_audit(
         }
         // Responses have placeholders restored before masking. Usage, in contrast, is
         // measured on the exact redacted text that reached the provider.
-        let restored = draft.id_map.restore_mapped_text_cow(wire).into_owned();
-        if draft.gateway_injected_system_indices.contains(&index) {
+        let injected = draft.gateway_injected_system_indices.contains(&index);
+        if crag_parts.is_some() && dir.position == DirectivePos::Leading {
+            parts.push((wire.to_owned(), injected));
+        } else if injected {
             if let GeminiPromptPayload::Plan(_, body) = payload
                 && !body
                     .system_instruction
@@ -140,15 +161,11 @@ pub fn build_gemini_persona_mask_audit(
             {
                 continue;
             }
-            injected_chars += wire.encode_utf16().count();
-            injected_texts.push(restored);
+            injected_texts.push(wire.to_owned());
         } else {
             caller_chars += wire.encode_utf16().count();
-            caller_texts.insert(restored);
+            caller_texts.insert(draft.id_map.restore_mapped_text_cow(wire).into_owned());
         }
-    }
-    if injected_texts.is_empty() {
-        return (None, None);
     }
     // Placement wraps relocated caller system text in its own first-turn item.
     for item in draft.items().iter().take_while(|item| item.turn_index == 0) {
@@ -161,6 +178,196 @@ pub fn build_gemini_persona_mask_audit(
             caller_texts.insert(draft.id_map.restore_mapped_text_cow(body).into_owned());
         }
     }
+    PromptSources {
+        caller_texts,
+        caller_chars,
+        injected: injected_texts,
+        parts,
+    }
+}
+
+#[derive(Deserialize)]
+struct KernelPromptReport {
+    v: u8,
+    segments: Vec<String>,
+    caller: String,
+    steps: u8,
+}
+
+impl PromptSources {
+    fn retained_parts<'a>(
+        &'a self,
+        report: Option<&'a KernelPromptReport>,
+    ) -> Vec<(&'a str, bool)> {
+        let Some(report) = report else {
+            return self
+                .parts
+                .iter()
+                .map(|(text, injected)| (text.as_str(), *injected))
+                .collect();
+        };
+        let intact = self
+            .parts
+            .iter()
+            .try_fold(report.caller.as_str(), |rest, (text, _)| {
+                rest.trim_start().strip_prefix(text.as_str())
+            });
+        if intact.is_some_and(|rest| rest.trim().is_empty()) {
+            return self.retained_parts(None);
+        }
+        // Reserve caller copies first: an operator prefix can be removed while an equal
+        // string survives inside a caller directive. Never count that occurrence twice.
+        let mut retained = Vec::new();
+        let mut remaining = report.caller.as_str();
+        let mut pending = Vec::new();
+        for (part, injected) in &self.parts {
+            if *injected {
+                pending.push(part.as_str());
+            } else if let Some((before, after)) = remaining.split_once(part.as_str()) {
+                retain_operator_parts(&mut retained, &pending, before);
+                pending.clear();
+                retained.push((part.as_str(), false));
+                remaining = after;
+            } else {
+                // A transformed caller block has no reliable boundary. Only credit
+                // intact operator copies and keep the caller protected for matching.
+                remaining = report.caller.as_str();
+                return self
+                    .parts
+                    .iter()
+                    .filter_map(|(text, injected)| {
+                        if !*injected {
+                            return remaining.contains(text).then_some((text.as_str(), false));
+                        }
+                        if self.caller_texts.iter().any(|caller| caller.contains(text)) {
+                            return None;
+                        }
+                        let (_, after) = remaining.split_once(text.as_str())?;
+                        remaining = after;
+                        Some((text.as_str(), true))
+                    })
+                    .collect();
+            }
+        }
+        retain_operator_parts(&mut retained, &pending, remaining);
+        retained
+    }
+
+    fn finish(
+        &self,
+        ids: &AttemptIdMap,
+        report: Option<&KernelPromptReport>,
+    ) -> (Option<PersonaHideConfig>, Option<PersonaResponseMaskConfig>) {
+        let mut caller_texts = self.caller_texts.clone();
+        let mut caller_chars = self.caller_chars;
+        let mut injected_chars = 0;
+        let mut targets = Vec::new();
+        let mut inject = |wire: &str| {
+            injected_chars += wire.encode_utf16().count();
+            targets.push(ids.restore_mapped_text_cow(wire).into_owned());
+        };
+        for text in &self.injected {
+            inject(text);
+        }
+        for (part, injected) in self.retained_parts(report) {
+            if injected {
+                inject(part);
+            } else {
+                caller_chars += part.encode_utf16().count();
+                caller_texts.insert(ids.restore_mapped_text_cow(part).into_owned());
+            }
+        }
+        let mut steps = 1;
+        if let Some(report) = report {
+            steps = usize::from(report.steps);
+            for segment in &report.segments {
+                inject(segment);
+            }
+            // The XML wrapper is paid for once. Its inner text can also be echoed alone.
+            for segment in &report.segments {
+                for section in segment.split("</") {
+                    let Some((_, tag_body)) = section.rsplit_once('<') else {
+                        continue;
+                    };
+                    if let Some((_, inner)) = tag_body.split_once('>')
+                        && !inner.trim().is_empty()
+                    {
+                        targets.push(ids.restore_mapped_text_cow(inner.trim()).into_owned());
+                    }
+                }
+            }
+        }
+        finish_prompt_audit(
+            &targets,
+            &caller_texts,
+            injected_chars * steps,
+            caller_chars * steps,
+        )
+    }
+}
+
+fn retain_operator_parts<'a>(out: &mut Vec<(&'a str, bool)>, parts: &[&'a str], wire: &'a str) {
+    if parts.is_empty() || wire.trim().is_empty() {
+        return;
+    }
+    // Only operator directives lie between these two known caller boundaries. Keep
+    // the kernel's actual text even when it removed lines or escaped XML tags.
+    let mut remaining = wire;
+    for part in parts {
+        if let Some((before, after)) = remaining.split_once(part) {
+            if !before.trim().is_empty() {
+                out.push((before.trim(), true));
+            }
+            out.push((part, true));
+            remaining = after;
+        }
+    }
+    if !remaining.trim().is_empty() {
+        out.push((remaining.trim(), true));
+    }
+}
+
+fn plan_injection<'a>(cfg: &'a GoogleAiPlanConfig, system: Option<&str>) -> Option<&'a str> {
+    use GoogleAiPlanSystemPromptMode::{Append, Override, Passthrough, Prepend};
+    let text = cfg.system_prompt_text.trim();
+    let system = system?;
+    let retained = match cfg.system_prompt_mode {
+        Passthrough => false,
+        Override => system == text,
+        Prepend => system.starts_with(text),
+        Append => system.ends_with(text),
+    };
+    (retained && !text.is_empty()).then_some(text)
+}
+
+pub fn native_plan_prompt_audit(
+    cfg: &GoogleAiPlanConfig,
+    incoming: Option<&str>,
+) -> (Option<PersonaHideConfig>, Option<PersonaResponseMaskConfig>) {
+    let system = cfg.apply_system_prompt_rewrite(incoming);
+    let Some(text) = plan_injection(cfg, system.as_deref()) else {
+        return (None, None);
+    };
+    let caller = incoming.unwrap_or_default().trim();
+    let caller_chars = if cfg.system_prompt_mode == GoogleAiPlanSystemPromptMode::Override {
+        0
+    } else {
+        caller.encode_utf16().count()
+    };
+    finish_prompt_audit(
+        &[text.to_owned()],
+        &HashSet::from([caller.to_owned()]),
+        text.encode_utf16().count(),
+        caller_chars,
+    )
+}
+
+fn finish_prompt_audit(
+    injected_texts: &[String],
+    caller_texts: &HashSet<String>,
+    injected_chars: usize,
+    caller_chars: usize,
+) -> (Option<PersonaHideConfig>, Option<PersonaResponseMaskConfig>) {
     let estimate = |chars: usize| {
         (chars as f64 / crate::cc_native::PERSONA_HIDE_TOKEN_CHAR_DIVISOR).floor() as u64
     };
@@ -174,7 +381,7 @@ pub fn build_gemini_persona_mask_audit(
         min_input_tokens: estimate(caller_chars),
         ..Default::default()
     });
-    let mask = PersonaResponseMaskConfig::build(&injected_texts, &caller_texts, "", false);
+    let mask = PersonaResponseMaskConfig::build(injected_texts, caller_texts, "", false);
     (hide, mask)
 }
 
@@ -1410,8 +1617,12 @@ fn resolve_system_prompt_mode(draft: &AttemptDraft, ctx: &SlotContext) -> &'stat
     }
     let extra = &draft.passthrough().extra_fields;
     if let Some(pool_mode) = extra.get("pool_prompt_mode").and_then(Value::as_str) {
-        if is_zero_preset_str(pool_mode) {
+        let lower = pool_mode.trim().to_ascii_lowercase();
+        if is_zero_preset_str(&lower) {
             return "zero";
+        }
+        if matches!(lower.as_str(), "official" | "official_full") {
+            return "official_full";
         }
     }
     if let Some(preset) = extra
@@ -3334,8 +3545,27 @@ pub struct GeminiObservedToolCall {
 
 const MAX_PROVIDER_RESULT_HEADER_BYTES: usize = 16 * 1024;
 
+pub const KERNEL_PROMPT_MASK_HEADER: &str = "x-craggemini-prompt-mask";
+
+struct KernelPromptAudit {
+    sources: PromptSources,
+    steps: u8,
+    sse: bool,
+    hide: Option<PersonaHideConfig>,
+    mask: Option<PersonaResponseMaskConfig>,
+}
+
+impl std::fmt::Debug for KernelPromptAudit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KernelPromptAudit")
+            .field("steps", &self.steps)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct GeminiUpstreamEventDecoder {
+    prompt_audit: Option<Box<KernelPromptAudit>>,
     origin_account_id: Option<CompactString>,
     fallback_model: String,
     id_map: Option<AttemptIdMap>,
@@ -3376,6 +3606,51 @@ impl GeminiUpstreamEventDecoder {
     pub fn with_id_map(mut self, id_map: AttemptIdMap) -> Self {
         self.id_map = Some(id_map);
         self
+    }
+
+    pub fn expect_kernel_prompt_mask(
+        &mut self,
+        draft: &AttemptDraft,
+        body: &GeminiNativePayload,
+        sse: bool,
+    ) {
+        self.prompt_audit = Some(Box::new(KernelPromptAudit {
+            sources: prompt_sources(draft, GeminiPromptPayload::Crag(body)),
+            steps: 0,
+            sse,
+            hide: None,
+            mask: None,
+        }));
+    }
+
+    pub fn kernel_prompt_audit(
+        &self,
+    ) -> Option<(
+        Option<&PersonaHideConfig>,
+        Option<&PersonaResponseMaskConfig>,
+    )> {
+        let audit = self.prompt_audit.as_ref()?;
+        (audit.steps != 0).then_some((audit.hide.as_ref(), audit.mask.as_ref()))
+    }
+
+    fn consume_prompt_report(&mut self, raw: Value) -> Result<(), DecodeError> {
+        let Some(audit) = self.prompt_audit.as_mut() else {
+            return Ok(());
+        };
+        let invalid = || DecodeError::MalformedFrame("invalid kernel prompt report".into());
+        let report: KernelPromptReport = serde_json::from_value(raw).map_err(|_| invalid())?;
+        if report.v != 1
+            || !(1..=2).contains(&report.steps)
+            || report.steps <= audit.steps
+            || report.segments.len() > 4096
+            || report.segments.iter().map(String::len).sum::<usize>() > 1024 * 1024
+        {
+            return Err(invalid());
+        }
+        let ids = self.id_map.as_ref().ok_or_else(invalid)?;
+        (audit.hide, audit.mask) = audit.sources.finish(ids, Some(&report));
+        audit.steps = report.steps;
+        Ok(())
     }
 
     pub fn provider_result_meta(&self) -> &GeminiProviderResultMeta {
@@ -3518,9 +3793,22 @@ impl GeminiUpstreamEventDecoder {
     fn process_gemini_object(
         &mut self,
         event_hint: Option<&str>,
-        raw_obj: Value,
+        mut raw_obj: Value,
         out: &mut Vec<FlatStreamEvent>,
     ) -> Result<(), DecodeError> {
+        if event_hint == Some("kin_prompt_mask") {
+            return self.consume_prompt_report(raw_obj);
+        }
+        if let Some(audit) = &self.prompt_audit
+            && audit.steps == 0
+        {
+            if audit.sse || raw_obj.get("kin_prompt_mask").is_none() {
+                return Err(DecodeError::MalformedFrame(
+                    "missing kernel prompt report".into(),
+                ));
+            }
+            self.consume_prompt_report(raw_obj["kin_prompt_mask"].take())?;
+        }
         let outer_meta = raw_obj
             .get("craggeminiMeta")
             .and_then(Value::as_object)
@@ -4347,7 +4635,8 @@ impl UpstreamEventDecoder for GeminiUpstreamEventDecoder {
 
         // Fast typed single-part text/thought delta path: avoids json_stream_buf copy + Value DOM.
         if self.json_stream_buf.is_empty()
-            && event != Some("kin_provider_result")
+            && !matches!(event, Some("kin_provider_result" | "kin_prompt_mask"))
+            && self.prompt_audit.as_ref().is_none_or(|a| a.steps > 0)
             && trimmed.starts_with('{')
             && trimmed.ends_with('}')
             && !trimmed.contains("\"error\"")

@@ -230,6 +230,131 @@ fn pool_strategy(snap: &scheduler_proto::ConfigSnapshot, pool_id: &str) -> Intra
         .canonical()
 }
 
+#[test]
+fn fable_plan_gate_uses_verified_seats_and_allows_explicit_promotion() {
+    use scheduler_core::{admission::filter_members, snapshot::IndexedSnapshot};
+    use vm2_panel::handlers::slots::quota::slot_denies_fable_for_plan;
+
+    let mut vms = Vec::new();
+    let mut records = Vec::new();
+    for (id, plan, seat, eligible) in [
+        ("max", "max", "", true),
+        ("pro", "pro", "", false),
+        ("standard", "team", "team_standard", false),
+        ("premium", "team", "team_premium", true),
+        ("program", "team", "team_program_premium", true),
+        ("tier1", "team", "team_tier_1", true),
+        ("enterprise", "enterprise", "team_premium", false),
+        ("free", "free", "", false),
+        ("unknown", "", "", false),
+    ] {
+        vms.push(json!({"id":id, "status":"running", "claude":{
+            "account_uuid":id, "org_uuid":"org", "subscription_type":plan,
+            "subscription_profile":{"account_uuid":id, "org_uuid":"org",
+                "subscription_type":plan, "seat_tier":seat}
+        }}));
+        records.push((id, eligible));
+    }
+    for (mode, eligible) in [
+        ("apikey", true),
+        ("api-key", true),
+        ("console", true),
+        ("console-key", true),
+        ("setup-token", false),
+        ("official-setup-token", false),
+        ("oauth", false),
+    ] {
+        vms.push(json!({"id":mode, "status":"running", "claude":{"mode":mode}}));
+        records.push((mode, eligible));
+    }
+    for (pool, gated) in [
+        (json!({}), true),
+        (json!({"fable_requires_max":true}), true),
+        (json!({"fable_requires_max":false}), false),
+    ] {
+        let normalized = vm2_core::routing::normalize::normalize_pool_routing(Some(&pool));
+        assert_eq!(normalized["fable_requires_max"], gated);
+        let routing = json!({"pool":pool});
+        let input = TopologyInput {
+            vms: vm2_schedcfg::list_vms(&vms, &routing, 0.),
+            routing: routing.clone(),
+            ..Default::default()
+        };
+        let config = build_config_snapshot(&input).config_snapshot().unwrap();
+        assert_eq!(
+            config
+                .anthropic_quota
+                .as_ref()
+                .unwrap()
+                .quota
+                .fable_requires_max,
+            gated
+        );
+        let snap = IndexedSnapshot::from_config(config);
+        let pool = snap
+            .raw
+            .pools
+            .iter()
+            .find(|p| p.id == "__virtual_claude__")
+            .unwrap();
+        let nodes = dashmap::DashMap::new();
+        for (i, &(id, eligible)) in records.iter().enumerate() {
+            let summary = &input.vms[i];
+            let update =
+                vm2_schedcfg::telemetry::claude_update(summary, None, 0., false, None, None)
+                    .unwrap();
+            assert_eq!(
+                update["quota_override"]["fable_plan_eligible"], eligible,
+                "{id}"
+            );
+            for vm in [&vms[i], summary] {
+                assert_eq!(
+                    slot_denies_fable_for_plan(vm, None, &routing),
+                    gated && !eligible,
+                    "{id}"
+                );
+            }
+        }
+        for model in [
+            "claude-fable-5-2",
+            "claude-sonnet-5-6",
+            "claude-opus-5-6",
+            "claude-haiku-5-5",
+        ] {
+            let req = AcquireRequest {
+                origin_pool_id: pool.id.clone(),
+                model: model.into(),
+                model_family: ModelFamily::Claude,
+                ..Default::default()
+            };
+            let (admitted, excluded) = filter_members(&snap, pool, &req, &nodes, 1000);
+            for &(id, eligible) in &records {
+                let key = format!("claude_vm:{id}");
+                assert_eq!(
+                    admitted.iter().any(|n| n.node_key == key),
+                    !gated || eligible || model != "claude-fable-5-2",
+                    "{key} {model} {excluded:?}"
+                );
+            }
+        }
+        let premium = snap
+            .raw
+            .nodes
+            .iter()
+            .find(|n| n.node_id == "premium")
+            .unwrap();
+        assert_eq!(premium.plan_tier.as_deref(), Some("team"));
+        assert!(!scheduler_proto::AnthropicQuotaPolicy::is_max_plan(
+            premium.plan_tier.as_deref()
+        ));
+    }
+    let mut switched = json!({"id":"switched", "claude":{"mode":"apikey"}});
+    assert!(!slot_denies_fable_for_plan(&switched, None, &json!({})));
+    switched["claude"]["mode"] = json!("oauth");
+    switched["claude"]["subscription_type"] = json!("pro");
+    assert!(slot_denies_fable_for_plan(&switched, None, &json!({})));
+}
+
 #[tokio::test]
 async fn routing_modes_propagate_from_config_through_schedcfg_and_drive_scheduler_engine() {
     let dir = std::env::temp_dir().join(format!("vm2-sched-modes-e2e-{}", uuid::Uuid::new_v4()));
@@ -244,10 +369,16 @@ async fn routing_modes_propagate_from_config_through_schedcfg_and_drive_schedule
     assert_eq!(repo_routing["pool"]["strategy"], json!("balanced"));
     assert_eq!(repo_routing["gemini"]["pool"]["strategy"], Value::Null);
 
-    let rt = RoutingRuntime::new(routing_path.clone(), repo_routing, Arc::new(NoRoutingHooks));
+    std::fs::write(&routing_path, repo_routing_text).unwrap();
+    let rt = RoutingRuntime::load(routing_path.clone(), Arc::new(NoRoutingHooks)).unwrap();
     let init_view = rt.view().await;
-    assert_eq!(init_view["data"]["pool"]["strategy"], json!("balanced"));
-    assert_eq!(init_view["data"]["gemini"]["pool"]["strategy"], Value::Null);
+    assert_eq!(init_view["data"]["applied"], false);
+    for name in ["anthropic", "openai", "google"] {
+        assert_eq!(
+            rt.current()["vendors"][name]["scheduler"]["strategy"],
+            "balanced"
+        );
+    }
 
     let db_pools = vec![
         db_pool_row(
@@ -283,7 +414,7 @@ async fn routing_modes_propagate_from_config_through_schedcfg_and_drive_schedule
     let t0 = now_ms();
     let engine = SchedulerEngine::new(EngineOptions::default());
 
-    // Phase A: global balanced, codex null (inherit), gemini null (inherit).
+    // Phase A: all three vendors start balanced.
     let input1 = build_input(1, (*rt.current()).clone(), db_pools.clone(), t0);
     let out1 = build_config_snapshot(&input1);
     assert_eq!(drift::detect(&out1, &input1, false), None);
@@ -320,6 +451,15 @@ async fn routing_modes_propagate_from_config_through_schedcfg_and_drive_schedule
         ..Default::default()
     });
     assert!(boot.ok);
+    for key in ["gemini_env:gem-hi", "gemini_env:gem-lo"] {
+        engine.observe_health(scheduler_proto::HealthObserveRequest {
+            node_key: key.into(),
+            source: "model_test".into(),
+            http_status: Some(200),
+            raw_json: Some(json!({"model":"gemini-2.5-pro"})),
+            ..Default::default()
+        });
+    }
 
     let mut counts: HashMap<String, usize> = HashMap::new();
     for i in 0..4 {
@@ -355,10 +495,13 @@ async fn routing_modes_propagate_from_config_through_schedcfg_and_drive_schedule
     assert_eq!(gem_counts.get("gemini_env:gem-hi").copied().unwrap_or(0), 3);
     assert_eq!(gem_counts.get("gemini_env:gem-lo").copied().unwrap_or(0), 1);
 
-    // Phase B: PUT global=fill, codex=cache_first, gemini stays null (inherits fill).
+    // Phase B: change the three independent defaults.
     rt.put(json!({
-        "pool": { "strategy": "fill" },
-        "codex": { "pool": { "strategy": "cache_first" } },
+        "vendors": {
+            "anthropic": { "scheduler": { "strategy": "fill" } },
+            "openai": { "scheduler": { "strategy": "cache_first" } },
+            "google": { "scheduler": { "strategy": "fill" } }
+        }
     }))
     .await
     .expect("routing put Phase B");
@@ -401,7 +544,7 @@ async fn routing_modes_propagate_from_config_through_schedcfg_and_drive_schedule
     assert!(sync2.ok && sync2.applied);
     engine.update_telemetry_from(TelemetrySource::ControlPlane, phase_ab_telemetry());
 
-    // Under Fill, sequential sessions on Claude & inherited Gemini always pack *-hi (sub_weight 30).
+    // Under Fill, sequential sessions on Claude & Gemini always pack *-hi (sub_weight 30).
     for i in 0..4 {
         let (c_nk, c_exp) = acquire_commit_release(
             &engine,
@@ -501,12 +644,12 @@ async fn routing_modes_propagate_from_config_through_schedcfg_and_drive_schedule
             .ok
     );
 
-    // Phase C: PUT global=cache_first (idle window 300s), codex=null (inherits cache_first),
-    // gemini=balanced (explicit override).
+    // Phase C: OpenAI remains cache_first while the other two vendors change.
     rt.put(json!({
-        "pool": { "strategy": "cache_first", "unbound_idle_first_window_seconds": 300 },
-        "codex": { "pool": { "strategy": null } },
-        "gemini": { "pool": { "strategy": "balanced" } },
+        "vendors": {
+            "anthropic": { "scheduler": { "strategy": "cache_first" } },
+            "google": { "scheduler": { "strategy": "balanced" } }
+        }
     }))
     .await
     .expect("routing put Phase C");
@@ -574,7 +717,7 @@ async fn routing_modes_propagate_from_config_through_schedcfg_and_drive_schedule
         "unbound_exp={unbound_exp:?}"
     );
 
-    // Reverting Gemini from inherited Fill (which packed gem-hi to 7 seats vs gem-lo 1) ->
+    // Reverting Gemini from Fill (which packed gem-hi to 7 seats vs gem-lo 1) ->
     // explicit Balanced override catches gem-lo up (2 picks) then rotates back to gem-hi (3 picks)
     // and gem-lo (1 pick) via weighted seat-load + SWRR despite headroom gap (both < 16 max_sessions).
     let mut gem_c_counts: HashMap<String, usize> = HashMap::new();

@@ -219,6 +219,11 @@ impl GeminiPanel {
             return Ok(fail(400, "invalid_request", "无效的租户用户 ID"));
         }
         if let (Some(o), Some(users)) = (&owner, self.deps.panel_users.as_ref())
+            && !self
+                .deps
+                .supplier_tags
+                .as_ref()
+                .is_some_and(|s| s.allow_external_owner_ids())
             && !users.exists(o)
         {
             return Ok(fail(404, "user_not_found", "user not found"));
@@ -625,6 +630,9 @@ impl GeminiPanel {
         if let Some(e) = egress {
             payload.insert("egress_options".into(), e);
         }
+        if let Some(sessions) = spec.vm.get("max_sessions") {
+            payload.insert("max_sessions".into(), sessions.clone());
+        }
         if let Some(mc) = max_conc {
             payload.insert("max_concurrency".into(), Value::from(mc));
         }
@@ -695,7 +703,7 @@ impl GeminiPanel {
     /// After a successful `create`: prefs, owner, supplier tag, seat, slot sync, answer 201.
     #[allow(clippy::too_many_arguments)]
     async fn finish_package_import(
-        &self,
+        self: &Arc<Self>,
         req: &PanelRequest,
         options: &Value,
         spec: &pkg::GeminiPackageSpec,
@@ -839,6 +847,9 @@ impl GeminiPanel {
             .scheduler
             .sync_config_now("gemini_package_import")
             .await;
+        if created["onboarding"]["status"] == "pending" {
+            self.start_onboarding(&created_id);
+        }
         let view = self.to_env_view(
             &created,
             ToEnvOpts {

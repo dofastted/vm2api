@@ -52,6 +52,7 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
         config_version: Some(1),
         config_snapshot: scheduler_proto::ConfigSnapshot {
             config_version: 1,
+            gemini_turn_bindings: [("gemini_env:gemini-1".into(), Default::default())].into(),
             nodes: vec![
                 make_test_node(
                     "claude_vm:vm-a-01",
@@ -420,10 +421,7 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
         },
     )
     .await;
-    assert_eq!(
-        log_sink.take_attempt_rows()[0].cooldown_until,
-        Some(until as i64)
-    );
+    assert_eq!(log_sink.take_attempt_rows()[0].cooldown_until, None);
     log_sink.take_usage_rows();
 
     // Pre-commit switch failure also emits a structured request_attempts row.
@@ -3336,18 +3334,18 @@ pub(super) async fn stage3_crag_guest_home_fingerprint_username_and_win32_sse_me
     srv_handle.abort();
 }
 
-struct CaptureBillingAuthStore {
+pub(super) struct CaptureBillingAuthStore {
     deltas: std::sync::Mutex<Vec<BillingDelta>>,
 }
 
 impl CaptureBillingAuthStore {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             deltas: std::sync::Mutex::new(Vec::new()),
         }
     }
 
-    fn take_deltas(&self) -> Vec<BillingDelta> {
+    pub(super) fn take_deltas(&self) -> Vec<BillingDelta> {
         std::mem::take(&mut *self.deltas.lock().unwrap())
     }
 }
@@ -4610,6 +4608,7 @@ pub(super) async fn craggemini_cancel_billing_stream_and_non_stream() {
         bindings.insert(
             NodeKey::from("gemini_env:genv-cancel"),
             GeminiTurnBinding {
+                credential_generation: None,
                 api_key: false,
                 resources: vec![crate::gemini_turn::digest("proxy:proxy-1")],
             },
@@ -4668,6 +4667,14 @@ pub(super) async fn craggemini_cancel_billing_stream_and_non_stream() {
             },
             ..Default::default()
         });
+        for node in engine.live_snapshot().nodes {
+            engine.observe_health(scheduler_proto::HealthObserveRequest {
+                node_key: node.node_key,
+                source: "model_test".into(),
+                http_status: Some(200),
+                ..Default::default()
+            });
+        }
         let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(GemCancelFleet {
             vm: gateway_store::VmRuntimeRecord {
                 vm_id: CompactString::const_new("genv-cancel"),

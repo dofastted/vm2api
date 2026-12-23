@@ -1102,7 +1102,9 @@ async fn handle_alpha_search_inner(
     inflight: InflightGuard,
 ) -> Response {
     let started_at = Instant::now();
-    let routing = dp.fleet_store.routing();
+    let routing = dp
+        .fleet_store
+        .routing_for_vendor(dp.fleet_store.routing(), "openai");
     let eff_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
     let eff_deadline_ms = eff_cfg.total_retry_deadline_ms.max(1);
     let action_deadline = tokio::time::Instant::now() + Duration::from_millis(eff_deadline_ms);
@@ -1270,6 +1272,30 @@ async fn handle_alpha_search_inner(
             Err(resp) => return resp,
         };
 
+    let dp = &match dp
+        .for_billable_dispatch(
+            &api_key,
+            &req_id,
+            WireProtocol::OpenAiResponses,
+            action_deadline,
+        )
+        .await
+    {
+        Ok(scoped) => scoped,
+        Err(resp) => {
+            if let Some(reservation) = rpm_reservation {
+                rollback_rpm_bounded(
+                    dp,
+                    &state.handover,
+                    &api_key.id,
+                    reservation,
+                    action_deadline,
+                )
+                .await;
+            }
+            return resp;
+        }
+    };
     let (mut status, mut up_headers, mut payload, vm_id, account_id, attempts) =
         match execute_codex_account_op_with_failover(
             dp,

@@ -114,11 +114,16 @@ fn agy_cli_origin_strips_host_identity_and_exempts_contents_system_waf() {
     };
     let mut req = NormalizedFlatRequest::new(facts);
     req.directives.push(SystemDirective::custom_leading(
-        "<identity>\nYou are Antigravity, designed by Google Deepmind.\n</identity>",
+        "<identity>\nYou are Antigravity, designed by Google Deepmind.\n</identity>\n<featured_plugins>\nCanva\n</featured_plugins>\nExtra leading system rule.",
     ));
     req.items.push(FlatItem::user_text(
         0,
         "<system-reminder>You are Claude Code, official CLI for Claude.</system-reminder>\n<system-reminder>You are Cursor, helper note.</system-reminder>\nHello",
+    ));
+    req.items.push(FlatItem::assistant_text(1, "Ack"));
+    req.items.push(FlatItem::user_text(
+        2,
+        "<system-reminder>You are Cursor, mid-turn note.</system-reminder>\nFollow-up",
     ));
     req.after_parse();
 
@@ -134,12 +139,17 @@ fn agy_cli_origin_strips_host_identity_and_exempts_contents_system_waf() {
         .sanitize(&mut draft, &slot)
         .unwrap();
         assert!(draft.directives().is_empty());
-        let FlatBlock::Text { text, .. } = &draft.items()[0].block else {
-            panic!("expected text");
+        let FlatBlock::Text { text: turn1, .. } = &draft.items()[0].block else {
+            panic!("expected turn 1 text");
         };
-        assert!(!text.contains("You are Claude Code"));
-        assert!(!text.contains("Antigravity"));
-        assert_eq!(text.contains("You are Cursor, helper note."), passthrough);
+        assert_eq!(turn1, "Hello");
+        let FlatBlock::Text { text: turn2, .. } = &draft.items()[2].block else {
+            panic!("expected turn 2 text");
+        };
+        assert_eq!(
+            turn2.contains("You are Cursor, mid-turn note."),
+            passthrough
+        );
     }
 }
 
@@ -793,7 +803,8 @@ fn acp_admission_v1_deconflicts_host_tags_even_in_zero_mode_and_respects_api_dir
         "<identity>Custom role</identity>\n<USER_REQUEST>Rules</USER_REQUEST>"
     );
 
-    // 2. `zero` + `acp_admission_v1 = true` via `target_protocol_capabilities`: MUST deconflict!
+    // 2. Legacy `zero` + `acp_admission_v1 = true` WITHOUT `acp_custom_agent_v1` (falls back to
+    //    `official_full` in `gemini_native.rs`): MUST still deconflict!
     let mut req_acp = make_req();
     req_acp.passthrough.extra_fields.insert(
         "target_protocol_capabilities".to_owned(),
@@ -808,6 +819,95 @@ fn acp_admission_v1_deconflicts_host_tags_even_in_zero_mode_and_respects_api_dir
     .unwrap();
     assert_eq!(
         draft_acp_zero.directives()[0].text,
+        "<caller_identity>Custom role</caller_identity>\n<caller_request>Rules</caller_request>"
+    );
+
+    // 2b. Route 1 `zero` + `acp_admission_v1 = true` + `acp_custom_agent_v1 = true`:
+    //     MUST preserve XML tags verbatim (NO `<caller_*>` rewriting) while STILL rewriting
+    //     third-party brands (`Claude Code` / `Anthropic`)!
+    let mut req_route1 = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Gemini,
+        "gemini-2.5-pro",
+        true,
+    ));
+    req_route1.directives.push(SystemDirective::custom_leading(
+        "<identity>Custom role</identity>\n<user_rules>Rules for Claude Code</user_rules>\n<USER_REQUEST>Keep tag</USER_REQUEST>",
+    ));
+    req_route1.items.push(FlatItem::user_text(0, "Hello"));
+    req_route1.passthrough.extra_fields.insert(
+        "target_protocol_capabilities".to_owned(),
+        json!({ "acp_admission_v1": true, "acp_custom_agent_v1": true }),
+    );
+    req_route1.after_parse();
+    let mut draft_route1 = AttemptDraft::from_shared(Arc::new(req_route1));
+    GeminiWafPreSanitizer::new(GeminiWafConfig {
+        system_placement: SystemPlacementMode::System,
+        ..GeminiWafConfig::default()
+    })
+    .sanitize(&mut draft_route1, &ctx_zero)
+    .unwrap();
+    let route1_sys = &draft_route1.directives()[0].text;
+    assert!(
+        route1_sys.contains("<identity>Custom role</identity>")
+            && route1_sys.contains("<user_rules>")
+            && route1_sys.contains("<USER_REQUEST>Keep tag</USER_REQUEST>"),
+        "Route 1 custom_agent zero mode must NOT rewrite XML tags to <caller_*>: {route1_sys}"
+    );
+    assert!(
+        !route1_sys.contains("<caller_"),
+        "Route 1 custom_agent zero mode must emit zero <caller_*> tags: {route1_sys}"
+    );
+    assert!(
+        !route1_sys.to_ascii_lowercase().contains("claude code"),
+        "Route 1 custom_agent zero mode must still enforce third-party brand rewriting: {route1_sys}"
+    );
+
+    // 2c. Precedence (`ctx > pool_prompt_mode > cfg.persona_preset`):
+    //     Pool `zero` overrides global routing `official_full` + `StrictPure`, while pool
+    //     `official` overrides global routing `zero`!
+    let mut req_pool_zero = make_req();
+    req_pool_zero
+        .passthrough
+        .extra_fields
+        .insert("pool_prompt_mode".to_owned(), json!("zero_inject"));
+    req_pool_zero.passthrough.extra_fields.insert(
+        "target_protocol_capabilities".to_owned(),
+        json!({ "acp_admission_v1": true, "acp_custom_agent_v1": true }),
+    );
+    let mut draft_pool_zero = AttemptDraft::from_shared(Arc::new(req_pool_zero));
+    GeminiWafPreSanitizer::new(GeminiWafConfig {
+        persona_preset: Some("official_full".to_owned()),
+        inbound_system_mode: InboundSystemMode::StrictPure,
+        system_placement: SystemPlacementMode::UserAttachment,
+        ..GeminiWafConfig::default()
+    })
+    .sanitize(&mut draft_pool_zero, &make_gemini_ctx())
+    .unwrap();
+    assert_eq!(
+        draft_pool_zero.directives().len(),
+        1,
+        "pool zero_inject must beat global official_full + StrictPure"
+    );
+    assert_eq!(
+        draft_pool_zero.directives()[0].text,
+        "<identity>Custom role</identity>\n<USER_REQUEST>Rules</USER_REQUEST>"
+    );
+
+    let mut req_pool_official = make_req();
+    req_pool_official
+        .passthrough
+        .extra_fields
+        .insert("pool_prompt_mode".to_owned(), json!("official"));
+    let mut draft_pool_official = AttemptDraft::from_shared(Arc::new(req_pool_official));
+    GeminiWafPreSanitizer::new(GeminiWafConfig {
+        persona_preset: Some("zero".to_owned()),
+        system_placement: SystemPlacementMode::System,
+        ..GeminiWafConfig::default()
+    })
+    .sanitize(&mut draft_pool_official, &make_gemini_ctx())
+    .unwrap();
+    assert_eq!(
+        draft_pool_official.directives()[0].text,
         "<caller_identity>Custom role</caller_identity>\n<caller_request>Rules</caller_request>"
     );
 
@@ -1318,15 +1418,16 @@ fn system_placement_config_parses_canonical_ssot_legacy_aliases_and_serializes_c
 
 #[test]
 fn comparative_pipeline_order_proves_security_and_accuracy_across_all_scenarios() {
-    // 1. `agy_cli`: (A) Classify -> Policy -> WAF -> Place strips `<identity>You are Antigravity...`
-    //    with zero `<system_prompt>` shell, whereas (C) Blind WAF -> Classify -> Place
-    //    mutates `<identity>` into `<caller_identity>You are a coding assistant.</caller_identity>` and leaks it.
+    // 1. `agy_cli` / official identity: (A) Classify -> Policy -> WAF -> Place strips
+    //    `<identity>You are Antigravity...` with zero `<system_prompt>` shell, whereas
+    //    (C) Blind WAF -> Classify -> Place on a text-classified request mutates `<identity>`
+    //    into `<caller_identity>You are a coding assistant.</caller_identity>` and leaks it.
     {
-        let mut facts = RoutingFacts::new(WireProtocol::Anthropic, "gemini-2.5-pro", true);
-        facts.client_origin = ClientOrigin::AgyCli {
-            version: Some(CompactString::const_new("1.5.9")),
-        };
-        let mut req = NormalizedFlatRequest::new(facts);
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "gemini-2.5-pro",
+            true,
+        ));
         req.directives.push(SystemDirective::custom_leading(
             "<identity>\nYou are Antigravity, designed by Google Deepmind.\n</identity>",
         ));
@@ -2122,16 +2223,6 @@ fn shared_golden_fixture_system_placement_vectors() {
             .collect();
         let turn1_joined = turn1_texts.join("\n");
         let all_joined = format!("{sys_joined}\n{turn1_joined}");
-
-        // Rust Step A (`apply_agy_cli_strip`) preserves custom trailing rules on mixed
-        // `<identity>You are Antigravity...</identity>\nFollow all workspace rules.` per
-        // `official_harness_directive_with_mixed_custom_text_resets_origin_and_preserves_custom_rule`.
-        if id == "agy_cli_detected_before_waf_contents" {
-            assert!(sys_joined.is_empty(), "{id}: system must be empty");
-            assert!(!all_joined.contains("Antigravity"), "{id}");
-            assert!(turn1_joined.contains("List files."), "{id}");
-            continue;
-        }
 
         if expected["system_must_be_absent"].as_bool() == Some(true) {
             assert!(
@@ -4504,4 +4595,176 @@ fn cursor_guard_parity_with_anthropic_brand_sanitizer_keywords() {
     assert!(!is_technical_cursor_term("Cursor IDE", "with ", "."));
     assert!(!is_technical_cursor_term("Cursor", "Open ", " and run"));
     assert!(!is_technical_cursor_term("Cline", "", ""));
+}
+
+#[test]
+fn agy_cli_official_crag_gemini_strips_all_leading_system_before_user_preserving_operator_prompts_and_code()
+ {
+    // 1. Official AgyCli -> GeminiCrag strips ALL caller leading directives (including new tags
+    //    like `<featured_plugins>`, unknown future tags, and free-form workspace rules) AND all
+    //    leading Turn-1 system items/preamble before `<USER_REQUEST>`, while preserving:
+    //    - operator `global_prompt` + operator pool prompt (with exact `gateway_injected_system_indices`)
+    //    - Turn-1 media attachments
+    //    - fenced code blocks and inline backticks inside `<USER_REQUEST>`
+    {
+        let mut facts = RoutingFacts::new(WireProtocol::Gemini, "gemini-2.5-pro", true);
+        facts.client_origin = ClientOrigin::AgyCli {
+            version: Some(CompactString::const_new("1.6.0")),
+        };
+        let mut req = NormalizedFlatRequest::new(facts);
+        req.directives.push(SystemDirective::custom_leading(concat!(
+            "<identity>\nYou are Antigravity, designed by Google Deepmind.\n</identity>\n",
+            "<featured_plugins>\nCanva & Figma\n</featured_plugins>\n",
+            "<future_agy_2_0_section>\nOpaque future system block.\n</future_agy_2_0_section>\n",
+            "Always follow arbitrary caller workspace rules."
+        )));
+        req.directives
+            .push(SystemDirective::custom_leading("Pool operator directive."));
+        req.items.push(FlatItem {
+            turn_index: 0,
+            role: FlatRole::User,
+            block: FlatBlock::Media(FlatMedia {
+                kind: MediaKind::Image,
+                media_type: CompactString::const_new("image/png"),
+                source: MediaSource::Base64 {
+                    data: "AAAA".to_owned(),
+                },
+                detail: None,
+                filename: None,
+                context: None,
+                citations: None,
+                video_metadata: None,
+                media_resolution: None,
+            }),
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        req.items.push(FlatItem::user_text(
+            0,
+            "Leading system part strictly before USER_REQUEST.",
+        ));
+        req.items.push(FlatItem::user_text(
+            0,
+            concat!(
+                "<featured_plugins>\nInline plugin list\n</featured_plugins>\n",
+                "<unknown_header>Pre-request metadata</unknown_header>\n",
+                "<ADDITIONAL_METADATA>\nCurrent time: 2026-12-22T17:19:59+08:00\n</ADDITIONAL_METADATA>\n",
+                "<USER_REQUEST>\n",
+                "Inspect this snippet:\n```xml\n<identity>user code example</identity>\n```\n",
+                "Keep inline `<USER_REQUEST>` literal.\n",
+                "</USER_REQUEST>\n",
+                "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n",
+                "<SYSTEM_MESSAGE>\n[Message] server restart notice\n</SYSTEM_MESSAGE>"
+            ),
+        ));
+        req.after_parse();
+
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        // Mark directive[1] as operator-injected pool prompt.
+        draft.gateway_injected_system_indices.push(1);
+        let mut slot = make_gemini_ctx();
+        slot.official_passthrough = true;
+        GeminiWafPreSanitizer::new(GeminiWafConfig {
+            global_prompt: Some("Operator global rule.".to_owned()),
+            system_placement: SystemPlacementMode::UserAttachment,
+            ..GeminiWafConfig::default()
+        })
+        .sanitize(&mut draft, &slot)
+        .unwrap();
+
+        assert_eq!(draft.directives().len(), 2);
+        assert_eq!(draft.directives()[0].text, "Operator global rule.");
+        assert_eq!(draft.directives()[1].text, "Pool operator directive.");
+        assert_eq!(draft.items().len(), 2);
+        assert!(matches!(draft.items()[0].block, FlatBlock::Media(_)));
+        let FlatBlock::Text { text: user0, .. } = &draft.items()[1].block else {
+            panic!("expected user text item");
+        };
+        assert!(!user0.contains("featured_plugins"));
+        assert!(!user0.contains("future_agy_2_0_section"));
+        assert!(!user0.contains("arbitrary caller workspace rules"));
+        assert!(!user0.contains("Leading system part"));
+        assert!(!user0.contains("unknown_header"));
+        assert!(!user0.contains("ADDITIONAL_METADATA"));
+        assert!(!user0.contains("SYSTEM_MESSAGE"));
+        assert!(!user0.contains("server restart notice"));
+        assert!(!user0.contains("<system_prompt>"));
+        assert!(user0.contains("```xml\n<identity>user code example</identity>\n```"));
+        assert!(user0.contains("Keep inline `<USER_REQUEST>` literal."));
+    }
+
+    // 2. Official AgyCli -> GeminiCrag without `<USER_REQUEST>` strips leading `is_system_context`
+    //    items and leading `<system-reminder>`/`<system_prompt>`/`[System Context]`/`<SYSTEM_MESSAGE>`
+    //    blocks before user prose while protecting fenced code blocks.
+    {
+        let mut facts = RoutingFacts::new(WireProtocol::Anthropic, "gemini-2.5-pro", true);
+        facts.client_origin = ClientOrigin::AgyCli {
+            version: Some(CompactString::const_new("1.6.0")),
+        };
+        let mut req = NormalizedFlatRequest::new(facts);
+        req.directives.push(SystemDirective::custom_leading(
+            "Caller system instructions.",
+        ));
+        req.items.push(FlatItem {
+            turn_index: 0,
+            role: FlatRole::User,
+            block: FlatBlock::text("<system-reminder>Split leading context</system-reminder>"),
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: true,
+            readonly_protected: false,
+        });
+        req.items.push(FlatItem::user_text(
+            0,
+            concat!(
+                "<system_prompt>\nNested prompt\n</system_prompt>\n",
+                "[System Context]Leading ctx[/System Context]\n",
+                "<featured_plugins>\nPlugin card\n</featured_plugins>\n",
+                "```xml\n<system-reminder>Code sample</system-reminder>\n```\n",
+                "Explain this."
+            ),
+        ));
+        req.after_parse();
+
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        GeminiWafPreSanitizer::new(GeminiWafConfig::default())
+            .sanitize(&mut draft, &make_gemini_ctx())
+            .unwrap();
+        assert!(draft.directives().is_empty());
+        assert_eq!(draft.items().len(), 1);
+        let FlatBlock::Text { text: user0, .. } = &draft.items()[0].block else {
+            panic!("expected text");
+        };
+        assert_eq!(
+            user0,
+            "```xml\n<system-reminder>Code sample</system-reminder>\n```\nExplain this."
+        );
+    }
+
+    // 3. Scoped strictly to `TargetChannel::GeminiCrag`: `TargetChannel::GoogleAiPlan` preserves
+    //    non-official caller custom rules even for `AgyCli` origin.
+    {
+        let mut facts = RoutingFacts::new(WireProtocol::Gemini, "gemini-2.5-pro", true);
+        facts.client_origin = ClientOrigin::AgyCli {
+            version: Some(CompactString::const_new("1.6.0")),
+        };
+        let mut req = NormalizedFlatRequest::new(facts);
+        req.directives.push(SystemDirective::custom_leading(
+            "<identity>\nYou are Antigravity, designed by Google Deepmind.\n</identity>\nKeep plan custom rule.",
+        ));
+        req.items.push(FlatItem::user_text(0, "Ping"));
+        req.after_parse();
+
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        let plan_ctx = SlotContext::new(TargetChannel::GoogleAiPlan, "plan-slot");
+        GeminiWafPreSanitizer::new(GeminiWafConfig::default())
+            .sanitize(&mut draft, &plan_ctx)
+            .unwrap();
+        assert_eq!(draft.directives().len(), 1);
+        assert_eq!(draft.directives()[0].text, "Keep plan custom rule.");
+    }
 }

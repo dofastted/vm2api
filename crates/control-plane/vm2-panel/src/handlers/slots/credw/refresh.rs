@@ -345,7 +345,7 @@ pub async fn refresh(
 }
 
 #[cfg(test)]
-mod admin_refresh_tests {
+pub(crate) mod admin_refresh_tests {
     use super::*;
     use crate::handlers::slots::credw::port::{
         CodexCredError, Grant, HelperError, ProfileEnsured, ProxyRefusal, ServiceOutcome,
@@ -639,6 +639,9 @@ mod admin_refresh_tests {
         ) -> Result<Option<ExitAudit>, ControlError> {
             Ok(None)
         }
+        fn check_boot(&self, _vm_id: &str, _owner: Option<&str>) -> Result<(), ControlError> {
+            Ok(())
+        }
         fn create_exit(
             &self,
             _vm_id: &str,
@@ -732,12 +735,12 @@ mod admin_refresh_tests {
         }
     }
 
-    fn make_ctx(dir: &std::path::Path, rt: Arc<StubCredRt>) -> CommitCtx {
+    pub(crate) fn test_lifecycle(dir: &std::path::Path) -> Arc<SlotLifecycle> {
         let root_str = dir.to_string_lossy().to_string();
         let clock = Arc::new(SystemClock);
         let store = Arc::new(VmStore::new(root_str.clone(), clock.clone()));
         let trash = Arc::new(SlotTrash::new(root_str.clone(), clock.clone()));
-        let lc = SlotLifecycle::new(Deps {
+        SlotLifecycle::new(Deps {
             project_root: root_str,
             store,
             trash,
@@ -754,7 +757,11 @@ mod admin_refresh_tests {
             env: SlotEnv::empty(),
             recover_settle_ms: 0,
             cluster: None,
-        });
+        })
+    }
+
+    fn make_ctx(dir: &std::path::Path, rt: Arc<StubCredRt>) -> CommitCtx {
+        let lc = test_lifecycle(dir);
         let oauth = Arc::new(RefreshCoordinator::new(
             dir,
             Arc::new(WorkerExecutor::new(dir)),

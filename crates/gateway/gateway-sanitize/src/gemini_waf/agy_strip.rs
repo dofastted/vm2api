@@ -10,7 +10,7 @@ use super::waf_v2::{
 };
 use gateway_ir::{
     AttemptDraft, DirectiveOrigin, DirectivePos, FenceProtectionMode, FlatBlock, FlatItem,
-    FlatRole, OfficialHarnessKind, transform_with_protection,
+    FlatRole, OfficialHarnessKind, ReminderWrapper, TargetChannel, transform_with_protection,
 };
 use regex::{Captures, Regex};
 use serde_json::Value;
@@ -20,16 +20,48 @@ use std::sync::LazyLock;
 pub(super) fn apply_agy_cli_strip_with_config(
     draft: &mut AttemptDraft,
     cfg: &GeminiWafConfig,
+    target_channel: TargetChannel,
 ) -> bool {
     let origin_is_agy = draft.facts().client_origin.is_agy_cli();
+    let strip_all_leading_system_for_crag_agy =
+        origin_is_agy && target_channel == TargetChannel::GeminiCrag;
     let strip_cc_codex =
         cfg.waf_enabled || cfg.inbound_system_mode == InboundSystemMode::StrictPure;
 
-    // 1. Strip official prompts from ALL directives (`Leading` AND `AfterItem`), preserving
-    //    mixed custom instructions and `turn_controls` metadata.
+    // 1. Strip official prompts from directives:
+    //    - For verified official Antigravity CLI requests targeting `TargetChannel::GeminiCrag`,
+    //      strip ALL inbound caller `DirectivePos::Leading` directives completely (preserving
+    //      operator-injected directives tracked by `gateway_injected_system_indices` and any
+    //      `turn_controls` metadata), because `craggemini` injects its own official Agy system
+    //      instruction and any residual inbound system text causes double-system leakage.
+    //    - For non-`AgyCli` requests, `GoogleAiPlan`, or mid-turn `AfterItem` directives,
+    //      strip official boilerplate tags while preserving mixed custom instructions.
+    let operator_indices = draft.gateway_injected_system_indices.clone();
     let mut dir_updates: Vec<Option<String>> = Vec::with_capacity(draft.directives().len());
     let mut any_dir_mutated = false;
-    for dir in draft.directives() {
+    for (dir_idx, dir) in draft.directives().iter().enumerate() {
+        let is_operator_leading =
+            dir.position == DirectivePos::Leading && operator_indices.contains(&dir_idx);
+        if strip_all_leading_system_for_crag_agy
+            && dir.position == DirectivePos::Leading
+            && !is_operator_leading
+        {
+            if !dir.text.is_empty() {
+                any_dir_mutated = true;
+                dir_updates.push(Some(String::new()));
+            } else {
+                // Ensure empty caller leading directives without `turn_controls` are pruned too.
+                if !dir
+                    .turn_controls
+                    .as_ref()
+                    .is_some_and(|tc| tc.has_any_control())
+                {
+                    any_dir_mutated = true;
+                }
+                dir_updates.push(None);
+            }
+            continue;
+        }
         let is_agy_origin =
             dir.origin == DirectiveOrigin::OfficialHarness(OfficialHarnessKind::AgyCliIdentity);
         let is_cc_origin = matches!(
@@ -61,8 +93,13 @@ pub(super) fn apply_agy_cli_strip_with_config(
     }
     if any_dir_mutated {
         let mut idx = 0usize;
+        let mut kept_idx = 0usize;
+        let mut next_operator_indices: Vec<usize> = Vec::with_capacity(operator_indices.len());
         draft.retain_directives_mut(|dir| {
-            if let Some(updated) = dir_updates[idx].take() {
+            let old_idx = idx;
+            idx += 1;
+            let is_operator = operator_indices.contains(&old_idx);
+            if let Some(updated) = dir_updates[old_idx].take() {
                 dir.text = updated;
                 // RC-3: When official boilerplate is peeled off an `OfficialHarness` directive
                 // and custom user instructions remain, downgrade `dir.origin` so downstream
@@ -76,46 +113,127 @@ pub(super) fn apply_agy_cli_strip_with_config(
                     };
                 }
             }
-            idx += 1;
-            !dir.text.trim().is_empty()
+            let keep = !dir.text.trim().is_empty()
                 || dir
                     .turn_controls
                     .as_ref()
-                    .is_some_and(|tc| tc.has_any_control())
+                    .is_some_and(|tc| tc.has_any_control());
+            if keep {
+                if is_operator {
+                    next_operator_indices.push(kept_idx);
+                }
+                kept_idx += 1;
+            }
+            keep
         });
+        draft.gateway_injected_system_indices = next_operator_indices;
     }
 
     // 2. Strip official prompts inside user-message `is_system_context` items and paired
     //    `<system-reminder>` / context envelopes across ALL turns (`..len()`), keeping fenced
-    //    code and benign custom prose intact. For verified `AgyCli` traffic, also unwrap
-    //    `<USER_REQUEST>`, strip `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>`, and strip
-    //    nested `Created At / Completed At` wrappers on inbound tool results so outer
-    //    `agy 1.5.20` never double-wraps them.
+    //    code and benign custom prose intact.
+    //    For verified `AgyCli` traffic targeting `TargetChannel::GeminiCrag`:
+    //    - Strip ALL leading system content before the user's actual request in Turn 1
+    //      (leading `is_system_context` items, leading `<system-reminder>`/`<system_prompt>`/
+    //      `[System Context]`/`[System Instructions]`/Agy XML blocks, and any text items or
+    //      preamble strictly before the first unprotected `<USER_REQUEST>`).
+    //    - Across all turns, unwrap `<USER_REQUEST>`, strip `<ADDITIONAL_METADATA>` /
+    //      `<USER_SETTINGS_CHANGE>` / `<SYSTEM_MESSAGE>`, and strip nested
+    //      `Created At / Completed At` wrappers on inbound tool results so `craggemini`
+    //      never double-wraps them.
+    let first_assistant = draft.first_assistant_index().unwrap_or(draft.items().len());
+    let turn1_user_request_idx = if strip_all_leading_system_for_crag_agy {
+        draft.items()[..first_assistant]
+            .iter()
+            .enumerate()
+            .find_map(|(idx, it)| {
+                if it.readonly_protected || it.role != FlatRole::User {
+                    return None;
+                }
+                if let FlatBlock::Text {
+                    text,
+                    signature: None,
+                    ..
+                } = &it.block
+                {
+                    if has_unprotected_paired_xml_tag(text, "USER_REQUEST") {
+                        return Some(idx);
+                    }
+                }
+                None
+            })
+    } else {
+        None
+    };
+
     let mut item_updates: Vec<(usize, String)> = Vec::new();
     let mut tool_result_updates: Vec<(usize, String)> = Vec::new();
+    let mut seen_turn1_real_user = false;
     for (idx, it) in draft.items().iter().enumerate() {
         if it.readonly_protected {
+            if idx < first_assistant
+                && it.role == FlatRole::User
+                && matches!(it.block, FlatBlock::Media(_))
+            {
+                seen_turn1_real_user = true;
+            }
             continue;
         }
         match &it.block {
+            FlatBlock::Media(_) if idx < first_assistant && it.role == FlatRole::User => {
+                seen_turn1_real_user = true;
+            }
             FlatBlock::Text {
                 text,
                 signature: None,
                 ..
             } if it.role == FlatRole::User => {
-                let item_has_agy_identity = is_agy_cli_system_text(text);
-                let mut cleaned = strip_inbound_official_from_user_item(
-                    text,
-                    it.is_system_context,
-                    strip_cc_codex,
-                    item_has_agy_identity,
-                    &cfg.system_prompt_tag,
-                );
-                if origin_is_agy || item_has_agy_identity {
-                    cleaned = strip_agy_cli_user_envelopes(&cleaned);
-                }
-                if cleaned != *text {
-                    item_updates.push((idx, cleaned));
+                if strip_all_leading_system_for_crag_agy && idx < first_assistant {
+                    let cleaned = if let Some(req_idx) = turn1_user_request_idx {
+                        if idx < req_idx {
+                            String::new()
+                        } else if idx == req_idx {
+                            let without_preamble =
+                                strip_prefix_before_first_unprotected_user_request(text);
+                            strip_agy_cli_user_envelopes(&without_preamble)
+                        } else {
+                            strip_agy_cli_user_envelopes(text)
+                        }
+                    } else if !seen_turn1_real_user {
+                        if it.is_system_context {
+                            String::new()
+                        } else {
+                            let peeled = strip_leading_system_blocks_before_user(
+                                text,
+                                &cfg.system_prompt_tag,
+                            );
+                            let unwrapped = strip_agy_cli_user_envelopes(&peeled);
+                            if !unwrapped.trim().is_empty() {
+                                seen_turn1_real_user = true;
+                            }
+                            unwrapped
+                        }
+                    } else {
+                        strip_agy_cli_user_envelopes(text)
+                    };
+                    if cleaned != *text {
+                        item_updates.push((idx, cleaned));
+                    }
+                } else {
+                    let item_has_agy_identity = is_agy_cli_system_text(text);
+                    let mut cleaned = strip_inbound_official_from_user_item(
+                        text,
+                        it.is_system_context,
+                        strip_cc_codex,
+                        origin_is_agy || item_has_agy_identity,
+                        &cfg.system_prompt_tag,
+                    );
+                    if origin_is_agy || item_has_agy_identity {
+                        cleaned = strip_agy_cli_user_envelopes(&cleaned);
+                    }
+                    if cleaned != *text {
+                        item_updates.push((idx, cleaned));
+                    }
                 }
             }
             FlatBlock::ToolResult { output_text, .. } if origin_is_agy => {
@@ -161,9 +279,9 @@ pub(super) fn apply_agy_cli_strip_with_config(
 
 static RE_AGY_CLI_IDENTITY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"(?is)<identity>\s*You\s+are\s+Antigravity\b",
-        r"|You\s+are\s+Antigravity\b[\s\S]{0,160}?\bGoogle\s+Deepmind\b",
-        r"|<user_information>[\s\S]{0,600}?\.gemini[/\\]antigravity-cli\b",
+        r"(?is)<identity\b[^>]*>\s*You\s+are\s+Antigravity\b",
+        r"|\bYou\s+are\s+Antigravity\b[\s\S]{0,200}?\b(?:Google\s+Deep[Mm]ind|agentic\s+AI)\b",
+        r"|<user_information\b[^>]*>[\s\S]{0,2000}?\.gemini[/\\]antigravity-cli\b",
         r"|\bantigravity-cli[/\\]builtin[/\\]skills\b"
     ))
     .unwrap()
@@ -295,21 +413,6 @@ pub(super) fn draft_supports_acp_custom_agent_v1(draft: &AttemptDraft) -> bool {
         }
     }
     false
-}
-
-pub(super) fn draft_pool_preset_override(draft: &AttemptDraft) -> Option<&'static str> {
-    match draft
-        .passthrough()
-        .extra_fields
-        .get("pool_prompt_mode")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("zero_inject" | "zero-inject" | "zero" | "override") => Some("zero"),
-        Some("official" | "official_full") => Some("official_full"),
-        _ => None,
-    }
 }
 
 static RE_AGY_IDENTITY_TAG_BLOCK: LazyLock<Regex> =
@@ -507,13 +610,58 @@ const AGY_OFFICIAL_SECTION_TAGS: &[&str] = &[
     "cli_overrides",
     "work_efficiently",
     "skills",
+    "featured_plugins",
     "user_information",
     "user_rules",
     "mcp_servers",
     "workflows",
 ];
 
-const AGY_USER_STRIP_ENVELOPE_TAGS: &[&str] = &["ADDITIONAL_METADATA", "USER_SETTINGS_CHANGE"];
+const AGY_USER_STRIP_ENVELOPE_TAGS: &[&str] = &[
+    "ADDITIONAL_METADATA",
+    "USER_SETTINGS_CHANGE",
+    "SYSTEM_MESSAGE",
+];
+
+const AGY_LEADING_SYSTEM_XML_TAGS: &[&str] = &[
+    "identity",
+    "terminal_sandbox",
+    "artifacts",
+    "conversation_transcript",
+    "guidelines",
+    "communication_style",
+    "slash_commands",
+    "messaging",
+    "subagents",
+    "cli_overrides",
+    "work_efficiently",
+    "skills",
+    "featured_plugins",
+    "user_information",
+    "user_rules",
+    "mcp_servers",
+    "workflows",
+    "ADDITIONAL_METADATA",
+    "USER_SETTINGS_CHANGE",
+    "SYSTEM_MESSAGE",
+    "local-command-caveat",
+    "system",
+    "system_instruction",
+    "instructions",
+    "user_instructions",
+    "agent_instructions",
+    "permissions instructions",
+];
+
+static RE_AGY_SYSTEM_MESSAGE_INTRO: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?im)^[ \t]*The following is a <SYSTEM_MESSAGE> not actually sent by the user\.[^\r\n]*(?:\r?\n|$)",
+    )
+    .unwrap()
+});
+
+static RE_LEADING_SYSTEM_CONTEXT_BLOCK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)^\[System Context\].*?\[/System Context\]").unwrap());
 
 static RE_AGY_TOOL_TIMESTAMP_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -673,19 +821,136 @@ fn unwrap_named_xml_blocks(text: &str, tag: &str) -> String {
     current
 }
 
+fn find_first_paired_xml_tag(text: &str, tag: &str) -> Option<(usize, usize)> {
+    let mut cursor = 0usize;
+    while let Some(rel) = text[cursor..].find('<') {
+        let lt = cursor + rel;
+        if let Some((open_end, is_self_closing)) = match_open_xml_tag(text, lt, tag) {
+            if is_self_closing {
+                return Some((lt, open_end));
+            }
+            if let Some((_, close_end)) = find_matching_close_xml_tag(text, open_end, tag) {
+                return Some((lt, close_end));
+            }
+        }
+        cursor = lt + 1;
+    }
+    None
+}
+
+fn has_unprotected_paired_xml_tag(text: &str, tag: &str) -> bool {
+    if !text.contains('<') {
+        return false;
+    }
+    let (protected, _) = protect_code_spans(text, true);
+    find_first_paired_xml_tag(&protected, tag).is_some()
+}
+
+fn strip_prefix_before_first_unprotected_user_request(text: &str) -> String {
+    if !text.contains('<') {
+        return text.to_owned();
+    }
+    let (protected, placeholders) = protect_code_spans(text, true);
+    let Some((start, _)) = find_first_paired_xml_tag(&protected, "USER_REQUEST") else {
+        return text.to_owned();
+    };
+    if start == 0 {
+        return text.to_owned();
+    }
+    restore_code_spans(&protected[start..], &placeholders)
+}
+
+fn strip_leading_system_blocks_before_user(text: &str, system_prompt_tag: &str) -> String {
+    let mut cursor = 0usize;
+    let bytes = text.as_bytes();
+    loop {
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        let rest = &text[cursor..];
+        if rest.is_empty() {
+            break;
+        }
+        if let Some(end) = ReminderWrapper::find_leading_balanced_reminder_end(rest) {
+            cursor += end;
+            continue;
+        }
+        if let Some(m) = RE_AGY_SYSTEM_MESSAGE_INTRO.find(rest) {
+            if m.start() == 0 {
+                cursor += m.end();
+                continue;
+            }
+        }
+        if let Some(m) = RE_LEADING_SYSTEM_CONTEXT_BLOCK.find(rest) {
+            cursor += m.end();
+            continue;
+        }
+        if rest.starts_with("[System Instructions]") && RE_SYSTEM_INSTRUCTIONS_HEADER.is_match(rest)
+        {
+            cursor = text.len();
+            break;
+        }
+        if let Some(m) = RE_OFFICIAL_BILLING_OR_BOUNDARY.find(rest) {
+            if m.start() == 0 {
+                cursor += m.end();
+                continue;
+            }
+        }
+        if rest.starts_with('<') {
+            let mut matched_end: Option<usize> = None;
+            for tag in AGY_LEADING_SYSTEM_XML_TAGS
+                .iter()
+                .copied()
+                .chain([system_prompt_tag, LEGACY_SYSTEM_PROMPT_TAG])
+            {
+                if let Some((open_end, is_self_closing)) = match_open_xml_tag(rest, 0, tag) {
+                    if is_self_closing {
+                        matched_end = Some(open_end);
+                        break;
+                    }
+                    if let Some((_, close_end)) = find_matching_close_xml_tag(rest, open_end, tag) {
+                        matched_end = Some(close_end);
+                        break;
+                    }
+                }
+            }
+            if let Some(end) = matched_end {
+                cursor += end;
+                continue;
+            }
+        }
+        if let Some(m) = RE_AGY_OPENING_SENTENCE.find(rest) {
+            if m.start() == 0 {
+                cursor += m.end();
+                continue;
+            }
+        }
+        break;
+    }
+    if cursor == 0 {
+        return text.to_owned();
+    }
+    text[cursor..].trim().to_owned()
+}
+
 fn strip_agy_cli_user_envelopes(text: &str) -> String {
     if !text.contains('<') {
         return text.to_owned();
     }
-    let transformed = transform_with_protection(text, FenceProtectionMode::FencedOnly, |seg| {
-        let stripped = strip_named_xml_blocks(seg, AGY_USER_STRIP_ENVELOPE_TAGS);
-        let unwrapped = unwrap_named_xml_blocks(&stripped, "USER_REQUEST");
-        Cow::Owned(unwrapped)
-    });
-    if transformed == text {
+    let (protected, placeholders) = protect_code_spans(text, true);
+    let without_intro =
+        if protected.contains("SYSTEM_MESSAGE") || protected.contains("system_message") {
+            RE_AGY_SYSTEM_MESSAGE_INTRO.replace_all(&protected, "")
+        } else {
+            Cow::Borrowed(protected.as_str())
+        };
+    let stripped = strip_named_xml_blocks(&without_intro, AGY_USER_STRIP_ENVELOPE_TAGS);
+    let unwrapped = unwrap_named_xml_blocks(&stripped, "USER_REQUEST");
+    if unwrapped == protected {
         return text.to_owned();
     }
-    let collapsed = RE_MULTI_NEWLINE.replace_all(transformed.as_ref(), "\n\n");
+    let restored = restore_code_spans(&unwrapped, &placeholders);
+    let collapsed = RE_MULTI_NEWLINE.replace_all(&restored, "\n\n");
     collapsed.trim().to_owned()
 }
 

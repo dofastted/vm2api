@@ -141,6 +141,7 @@ pub struct Built {
     pub value: Arc<Value>,
     pub body: bytes::Bytes,
     pub etag: String,
+    pub(super) refresh_failed: bool,
 }
 
 impl Built {
@@ -156,6 +157,7 @@ impl Built {
             value: Arc::new(value),
             body,
             etag,
+            refresh_failed: false,
         }
     }
 }
@@ -201,15 +203,22 @@ impl Drop for FlightCleanup {
         }
         let mut g = self.cache.inner.lock();
         if self.is_refresh {
-            if g.refreshing.get(&self.key) == Some(&self.token) {
-                g.refreshing.remove(&self.key);
+            if g.refreshing.get(&self.key) != Some(&self.token) {
+                return;
             }
-        } else if g
-            .inflight
-            .get(&self.key)
-            .is_some_and(|(t, _)| *t == self.token)
-        {
+            g.refreshing.remove(&self.key);
+        } else {
+            if g.inflight
+                .get(&self.key)
+                .is_none_or(|(t, _)| *t != self.token)
+            {
+                return;
+            }
             g.inflight.remove(&self.key);
+        }
+        // Failed or cancelled loads leave the panel copy usable only for display.
+        if let Some(entry) = g.map.get_mut(&self.key) {
+            entry.built.refresh_failed = true;
         }
     }
 }
@@ -261,7 +270,7 @@ impl ListCache {
         start_kgen: u64,
         token: u64,
         is_refresh: bool,
-        res: &Result<Built, String>,
+        built: &Built,
     ) {
         let now = (self.clock)();
         let mut g = self.inner.lock();
@@ -272,16 +281,18 @@ impl ListCache {
             } else {
                 g.inflight.get(key).is_some_and(|(t, _)| *t == token)
             };
-        if let Ok(built) = res
-            && still_current
-        {
-            g.map.insert(
-                key.to_owned(),
-                Stored {
-                    built: built.clone(),
-                    at: now,
-                },
-            );
+        if still_current {
+            if built.value["data"]["stale"] == true {
+                g.map.remove(key);
+            } else {
+                g.map.insert(
+                    key.to_owned(),
+                    Stored {
+                        built: built.clone(),
+                        at: now,
+                    },
+                );
+            }
         }
         if is_refresh {
             if g.refreshing.get(key) == Some(&token) {
@@ -380,7 +391,7 @@ impl ListCache {
                     let load = loader();
                     let this = self.clone();
                     let k = key.to_owned();
-                    tokio::spawn(async move {
+                    crate::swr::spawn_load(async move {
                         let mut guard = FlightCleanup {
                             cache: this.clone(),
                             key: k.clone(),
@@ -389,13 +400,15 @@ impl ListCache {
                             armed: true,
                         };
                         let res = match load.await {
-                            Ok(value) => tokio::task::spawn_blocking(move || Built::new(value))
+                            Ok(value) => crate::swr::spawn_blocking_load(move || Built::new(value))
                                 .await
                                 .map_err(|e| e.to_string()),
                             Err(e) => Err(e),
                         };
-                        this.finish_load(&k, start_gen, start_kgen, token, true, &res);
-                        guard.disarm();
+                        if let Ok(built) = res {
+                            this.finish_load(&k, start_gen, start_kgen, token, true, &built);
+                            guard.disarm();
+                        }
                     });
                 }
                 Ok((b, "stale"))
@@ -411,7 +424,7 @@ impl ListCache {
                 let load = loader();
                 let this = self.clone();
                 let k = key.to_owned();
-                tokio::spawn(async move {
+                crate::swr::spawn_load(async move {
                     let mut guard = FlightCleanup {
                         cache: this.clone(),
                         key: k.clone(),
@@ -420,13 +433,16 @@ impl ListCache {
                         armed: true,
                     };
                     let res = match load.await {
-                        Ok(value) => tokio::task::spawn_blocking(move || Built::new(value))
+                        Ok(value) => crate::swr::spawn_blocking_load(move || Built::new(value))
                             .await
                             .map_err(|e| e.to_string()),
                         Err(e) => Err(e),
                     };
-                    this.finish_load(&k, start_gen, start_kgen, token, false, &res);
-                    guard.disarm();
+                    if let Ok(built) = &res {
+                        this.finish_load(&k, start_gen, start_kgen, token, false, built);
+                        guard.disarm();
+                    }
+                    drop(guard);
                     let _ = tx.send(res);
                 });
                 let built = shared.await?;

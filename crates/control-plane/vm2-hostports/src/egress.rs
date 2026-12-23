@@ -105,6 +105,7 @@ pub fn network_view(doc: &JsValue) -> NetworkView {
         })
         .unwrap_or_default();
     NetworkView {
+        id: s(doc.get("Id")),
         name: s(doc.get("Name")),
         ipam,
         bridge: opt("com.docker.network.bridge.name"),
@@ -152,7 +153,31 @@ pub fn network_create_body(req: &NetworkCreate) -> Value {
 impl EgressDocker for EngineEgressDocker {
     async fn network_inspect(&self, name: &str) -> Result<Option<NetworkView>, DockerError> {
         match self.0.inspect_network(name).await {
-            Ok(Some(doc)) => Ok(Some(network_view(&doc))),
+            Ok(Some(doc)) => {
+                let driver = s(doc.get("Driver"));
+                let view = network_view(&doc);
+                if view.id.trim().is_empty()
+                    || view.name.trim().is_empty()
+                    || driver.trim().is_empty()
+                {
+                    return Err(DockerError::Api {
+                        status: 502,
+                        message: format!(
+                            "malformed network inspect for {name}: missing Id, Name, or Driver"
+                        ),
+                    });
+                }
+                if view.name != name && view.id != name {
+                    return Err(DockerError::Api {
+                        status: 502,
+                        message: format!(
+                            "mismatched network inspect for {name}: got Id={}, Name={}",
+                            view.id, view.name
+                        ),
+                    });
+                }
+                Ok(Some(view))
+            }
             Ok(None) => Ok(None),
             Err(e) => Err(docker_err(e, Missing::Network)),
         }
@@ -184,12 +209,28 @@ impl EgressDocker for EngineEgressDocker {
         Ok(out)
     }
     async fn network_names(&self) -> Result<Vec<String>, DockerError> {
+        let entries = self.network_entries().await?;
+        Ok(entries.into_iter().map(|(_, name)| name).collect())
+    }
+    async fn network_entries(&self) -> Result<Vec<(String, String)>, DockerError> {
         let rows = self
             .0
             .list_networks()
             .await
             .map_err(|e| docker_err(e, Missing::Network))?;
-        Ok(rows.iter().map(|n| s(n.get("Name"))).collect())
+        let mut out = Vec::with_capacity(rows.len());
+        for n in &rows {
+            let id = s(n.get("Id"));
+            let name = s(n.get("Name"));
+            if id.trim().is_empty() || name.trim().is_empty() {
+                return Err(DockerError::Api {
+                    status: 502,
+                    message: "malformed network list: entry missing non-empty Id or Name".into(),
+                });
+            }
+            out.push((id, name));
+        }
+        Ok(out)
     }
     async fn network_create(&self, req: &NetworkCreate) -> Result<bool, DockerError> {
         let body = from_serde(&network_create_body(req));
@@ -219,10 +260,19 @@ impl EgressDocker for EngineEgressDocker {
         }
     }
     async fn network_remove(&self, name: &str) -> Result<(), DockerError> {
-        self.0
-            .remove_network(name)
+        use vm2_slot::docker_engine::NetworkDeleteOutcome;
+        match self
+            .0
+            .remove_network_strict(name)
             .await
-            .map_err(|e| docker_err(e, Missing::Network))
+            .map_err(|e| docker_err(e, Missing::Network))?
+        {
+            NetworkDeleteOutcome::Removed | NetworkDeleteOutcome::NotFound => Ok(()),
+            NetworkDeleteOutcome::InUseOrForbidden(status) => Err(DockerError::Api {
+                status,
+                message: "network deletion refused".into(),
+            }),
+        }
     }
     async fn network_connect(&self, network: &str, container: &str) -> Result<(), DockerError> {
         self.0
@@ -255,14 +305,21 @@ impl EgressDocker for EngineEgressDocker {
             Err(e) => Err(docker_err(e, Missing::Container)),
         }
     }
-    async fn run_egress_container(&self, _argv: &[String]) -> Result<(), DockerError> {
-        // Control-plane helper containers are the `container` runtime only; vm2d runs helpers
-        // as processes (Node `egressRuntime()` returns 'process' unless KIN_EGRESS_RUNTIME says
-        // otherwise, and the fork pins it). Refused rather than half-implemented (H-13).
-        Err(DockerError::Api {
-            status: 501,
-            message: "egress container runtime is not supported by vm2d".into(),
-        })
+    async fn run_egress_container(&self, argv: &[String]) -> Result<(), DockerError> {
+        // Use the same daemon as inspect/remove, even when DOCKER_HOST points elsewhere.
+        let mut cmd = vec![
+            "docker".into(),
+            format!("--host=unix://{}", self.0.connector().path.display()),
+        ];
+        cmd.extend_from_slice(argv);
+        let result = sh(&[], None, &cmd, Duration::from_secs(30)).await;
+        if !result.ok {
+            return Err(DockerError::Api {
+                status: 502,
+                message: "egress container start failed".into(),
+            });
+        }
+        Ok(())
     }
     async fn kill(&self, name: &str, signal: &str) -> Result<(), DockerError> {
         self.0
@@ -644,6 +701,7 @@ pub struct EgressExec<D: EgressDocker + 'static, H: HostNet + 'static, P: HostPr
     pub host: H,
     pub procs: P,
     pub project_root: String,
+    pub container: Option<HelperContainer>,
     /// `resolveEgressBin({ projectRoot })`: (bin, Go kin-egress?).
     pub bin: PathBuf,
     pub engine_go: bool,
@@ -658,8 +716,18 @@ pub struct EgressExec<D: EgressDocker + 'static, H: HostNet + 'static, P: HostPr
 /// The production executor.
 pub type HostEgressExec = EgressExec<EngineEgressDocker, SystemHostNet, SystemHostProcs>;
 
-fn ident(p: &str) -> String {
-    p.to_owned()
+pub struct HelperContainer {
+    pub name: String,
+    pub platform: String,
+    pub host_root: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum HelperStatus {
+    Process(u32),
+    Container,
+    Pending,
+    Down,
 }
 
 impl<D: EgressDocker, H: HostNet, P: HostProcs> EgressExec<D, H, P> {
@@ -670,13 +738,17 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> EgressExec<D, H, P> {
             procs: &self.procs,
             project_root: &self.project_root,
             pool_config: cfg,
-            runtime: Runtime::Process,
+            runtime: if self.container.is_some() {
+                Runtime::Container
+            } else {
+                Runtime::Process
+            },
             bin,
             engine_go: self.engine_go,
             internal_probe_env: self.internal_probe_env,
-            host_path: &ident,
-            platform: "",
-            self_container: "",
+            host_root: self.container.as_ref().map_or("", |c| &c.host_root),
+            platform: self.container.as_ref().map_or("", |c| &c.platform),
+            self_container: self.container.as_ref().map_or("", |c| &c.name),
             poll: self.poll,
         }
     }
@@ -841,12 +913,20 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> EgressExec<D, H, P> {
         }))
     }
 
-    /// The bridge pass's `egressAlive(proxyId)` (slot-recovery.mjs:779): `inspectEgressProcessAsync`
-    /// → `ok || pending`; in the process runtime that is "the pid file names a live helper that
-    /// owns this exit's config" (`pending` only exists for helper containers).
-    pub fn helper_alive(&self, proxy_id: &str) -> bool {
+    pub async fn helper_status(&self, proxy_id: &str) -> HelperStatus {
+        if self.container.is_some() {
+            let name = vm2_slot::naming::egress_container_name(proxy_id);
+            return match self.docker.egress_container(&name).await {
+                Ok(Some(st)) if st.restarting => HelperStatus::Pending,
+                Ok(Some(st)) if st.running => HelperStatus::Container,
+                Ok(_) => HelperStatus::Down,
+                Err(_) => HelperStatus::Pending,
+            };
+        }
         let bin = self.bin.to_string_lossy().into_owned();
-        self.egress(None, &bin).helper_status(proxy_id).is_some()
+        self.egress(None, &bin)
+            .helper_status(proxy_id)
+            .map_or(HelperStatus::Down, |(pid, _)| HelperStatus::Process(pid))
     }
 
     /// `persistedEgressRoutes(projectRoot, sharedEgressId(nodeId)).length` (egress.mjs:2694): the
@@ -1023,8 +1103,11 @@ pub trait VmEgress: Send + Sync {
     ) -> BoxFut<'a, Value>;
     /// [`EgressExec::shared_routes`].
     fn shared_routes(&self, node_id: &str) -> usize;
-    /// [`EgressExec::helper_alive`].
-    fn helper_alive(&self, proxy_id: &str) -> bool;
+    fn helper_status<'a>(&'a self, proxy_id: &'a str) -> BoxFut<'a, HelperStatus>;
+    /// Bridge recovery must not replace a helper on an inconclusive Docker inspect.
+    fn helper_alive<'a>(&'a self, proxy_id: &'a str) -> BoxFut<'a, bool> {
+        Box::pin(async move { self.helper_status(proxy_id).await != HelperStatus::Down })
+    }
     /// [`EgressExec::repair_proxy`].
     fn repair_proxy<'a>(
         &'a self,
@@ -1032,6 +1115,24 @@ pub trait VmEgress: Send + Sync {
         should_start: &'a (dyn Fn() -> bool + Send + Sync),
         pool_config: Option<&'a JsObject>,
     ) -> BoxFut<'a, Result<Value, String>>;
+    /// Scan deleted-proxy egress residue (`A2_full`, `egress-residue.mjs scanResidue`).
+    fn scan_egress_residue<'a>(
+        &'a self,
+        live: &'a vm2_slot::egress::residue::LiveSet,
+    ) -> BoxFut<'a, vm2_slot::egress::residue::Scan> {
+        let _ = live;
+        Box::pin(async { vm2_slot::egress::residue::Scan::default() })
+    }
+    /// Clean a confirmed deleted-proxy egress residue item (`A2_full`) against a fresh scan.
+    fn clean_egress_residue_item<'a>(
+        &'a self,
+        live: &'a vm2_slot::egress::residue::LiveSet,
+        kind: &'a str,
+        name: &'a str,
+    ) -> BoxFut<'a, Result<bool, String>> {
+        let _ = (live, kind, name);
+        Box::pin(async { Err("egress_residue_cleanup_unwired".to_owned()) })
+    }
 }
 
 impl<D: EgressDocker, H: HostNet, P: HostProcs> VmEgress for EgressExec<D, H, P> {
@@ -1083,8 +1184,8 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> VmEgress for EgressExec<D, H, P>
     fn shared_routes(&self, node_id: &str) -> usize {
         EgressExec::shared_routes(self, node_id)
     }
-    fn helper_alive(&self, proxy_id: &str) -> bool {
-        EgressExec::helper_alive(self, proxy_id)
+    fn helper_status<'a>(&'a self, proxy_id: &'a str) -> BoxFut<'a, HelperStatus> {
+        Box::pin(EgressExec::helper_status(self, proxy_id))
     }
     fn repair_proxy<'a>(
         &'a self,
@@ -1098,5 +1199,322 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> VmEgress for EgressExec<D, H, P>
             should_start,
             pool_config,
         ))
+    }
+    fn scan_egress_residue<'a>(
+        &'a self,
+        live: &'a vm2_slot::egress::residue::LiveSet,
+    ) -> BoxFut<'a, vm2_slot::egress::residue::Scan> {
+        Box::pin(async move {
+            vm2_slot::egress::residue::scan_residue(
+                &self.project_root,
+                &self.docker,
+                &self.host,
+                live,
+            )
+            .await
+        })
+    }
+    fn clean_egress_residue_item<'a>(
+        &'a self,
+        live: &'a vm2_slot::egress::residue::LiveSet,
+        kind: &'a str,
+        name: &'a str,
+    ) -> BoxFut<'a, Result<bool, String>> {
+        Box::pin(async move {
+            if let Some(refusal) = vm2_slot::egress::residue::sweep_refusal(live, false) {
+                return Err(refusal);
+            }
+            let scan = vm2_slot::egress::residue::scan_residue(
+                &self.project_root,
+                &self.docker,
+                &self.host,
+                live,
+            )
+            .await;
+            // P1-B: Abort repair fail-closed whenever ANY dependent inventory source (especially
+            // Docker networks/containers) was unavailable so we NEVER delete live bridges/chains!
+            if !scan.unavailable.is_empty() {
+                return Err(format!(
+                    "egress_residue_scan_incomplete: unavailable={}",
+                    scan.unavailable.join(",")
+                ));
+            }
+            let plan = vm2_slot::egress::residue::cleanup_plan(&scan, true);
+            let Some(entry) = plan.into_iter().find(|e| e.kind == kind && e.name == name) else {
+                // Re-scan found it is no longer an orphan.
+                return Ok(false);
+            };
+            let mut errors = Vec::new();
+            for step in &entry.steps {
+                match entry.kind {
+                    "container" => {
+                        let cname = step.last().map(String::as_str).unwrap_or(name);
+                        if self.docker.remove(cname, true).await.is_err() {
+                            errors.push("docker_container_remove_failed");
+                        }
+                    }
+                    "network" => {
+                        let nname = step.last().map(String::as_str).unwrap_or(name);
+                        if let Err(e) = self.docker.network_remove(nname).await {
+                            errors.push(match e {
+                                DockerError::Api { status: 403, .. } => "docker_network_forbidden",
+                                DockerError::Api { status: 409, .. } => "docker_network_in_use",
+                                _ => "docker_network_remove_failed",
+                            });
+                        }
+                    }
+                    "iptables" => {
+                        let res = self.host.iptables(step).await;
+                        if !res.ok {
+                            errors.push("iptables_cleanup_failed");
+                        }
+                    }
+                    "bridge" => {
+                        let res = self.host.ip(step).await;
+                        if !res.ok {
+                            errors.push("bridge_cleanup_failed");
+                        }
+                    }
+                    "rundir" => {
+                        if let Some(dir) = step.first() {
+                            let p = std::path::Path::new(dir);
+                            // P1-A: Align with scanner's canonical root (`data/run/egress`,
+                            // `vm2-slot/src/egress/residue.rs:170`)!
+                            let allowed_root = std::path::Path::new(&self.project_root)
+                                .join("data")
+                                .join("run")
+                                .join("egress");
+                            let safe_child = p.parent() == Some(allowed_root.as_path())
+                                && p.file_name().is_some_and(|n| n != "." && n != "..");
+                            if safe_child {
+                                if let Err(e) = std::fs::remove_dir_all(p)
+                                    && e.kind() != std::io::ErrorKind::NotFound
+                                {
+                                    errors.push("egress_rundir_remove_failed");
+                                }
+                            } else {
+                                errors.push("egress_rundir_outside_root");
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !errors.is_empty() {
+                return Err(errors.join("; "));
+            }
+            Ok(true)
+        })
+    }
+}
+
+#[cfg(test)]
+mod p1_2_egress_scan_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+    use vm2_slot::egress::HostNet;
+    use vm2_slot::egress::residue::{LiveSet, cleanup_plan};
+
+    #[tokio::test]
+    async fn residue_network_removal_rejects_forbidden_and_in_use() {
+        let socket =
+            std::env::temp_dir().join(format!("egress-remove-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&socket).unwrap();
+        let docker = EngineEgressDocker(Arc::new(Engine::unix(&socket, "")));
+        for code in [204, 404, 403, 409] {
+            let respond = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 1024];
+                let n = stream.read(&mut buf).await.unwrap();
+                assert!(buf[..n].starts_with(b"DELETE /networks/"));
+                let reply = format!(
+                    "HTTP/1.1 {code} Response\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            };
+            let (result, ()) = tokio::join!(docker.network_remove("orphan"), respond);
+            if matches!(code, 403 | 409) {
+                assert!(matches!(result, Err(DockerError::Api { status, .. }) if status == code));
+            } else {
+                result.unwrap();
+            }
+        }
+        std::fs::remove_file(socket).unwrap();
+    }
+
+    struct FakeHostNet;
+    impl HostNet for FakeHostNet {
+        async fn iptables(&self, args: &[String]) -> vm2_slot::egress::CmdOut {
+            if args.iter().any(|a| a == "-S") {
+                return vm2_slot::egress::CmdOut {
+                    ok: true,
+                    stdout: "-N KEGlive123\n-A KEGlive123 -o keglive123 -j ACCEPT\n".into(),
+                    stderr: String::new(),
+                };
+            }
+            vm2_slot::egress::CmdOut {
+                ok: true,
+                stdout: String::new(),
+                stderr: String::new(),
+            }
+        }
+        async fn ip(&self, args: &[String]) -> vm2_slot::egress::CmdOut {
+            if args.iter().any(|a| a == "link") && args.iter().any(|a| a == "show") {
+                return vm2_slot::egress::CmdOut {
+                    ok: true,
+                    stdout: "7: keglive123: <BROADCAST,UP> mtu 1500\n".into(),
+                    stderr: String::new(),
+                };
+            }
+            vm2_slot::egress::CmdOut {
+                ok: true,
+                stdout: String::new(),
+                stderr: String::new(),
+            }
+        }
+    }
+
+    async fn spawn_fake_docker_socket(
+        sock_path: &std::path::Path,
+        list_body: String,
+        inspect_body: String,
+    ) -> tokio::task::JoinHandle<()> {
+        let _ = std::fs::remove_file(sock_path);
+        let listener = UnixListener::bind(sock_path).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let lb = list_body.clone();
+                let ib = inspect_body.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let body =
+                        if first.contains("/networks?") || first.starts_with("GET /networks ") {
+                            lb
+                        } else if first.contains("/networks/") {
+                            ib
+                        } else if first.contains("/containers/json") {
+                            "[]".to_owned()
+                        } else {
+                            "{}".to_owned()
+                        };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn p1_2_egress_exec_both_scans_reject_same_name_different_id_and_kin_slot_net_empty_bridge()
+     {
+        let tmp = std::env::temp_dir().join(format!(
+            "kin-p1-2-egress-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let live = LiveSet {
+            proxy_ids: vec!["px-live".into()],
+            vm_ids: vec!["vm-live".into()],
+            complete: true,
+            reason: String::new(),
+        };
+
+        // Case A: Same network Name (`kin-eg-px-live`) in list vs inspect, DIFFERENT immutable Id!
+        let sock_a = tmp.join("docker-a.sock");
+        let h_a = spawn_fake_docker_socket(
+            &sock_a,
+            r#"[{"Id":"net-id-listed-111","Name":"kin-eg-px-live","Driver":"bridge"}]"#.into(),
+            r#"{"Id":"net-id-inspected-999","Name":"kin-eg-px-live","Driver":"bridge","Options":{"com.docker.network.bridge.name":"keglive123"}}"#.into(),
+        )
+        .await;
+        let exec_a = EgressExec {
+            container: None,
+            docker: EngineEgressDocker(Arc::new(Engine::unix(&sock_a, ""))),
+            host: FakeHostNet,
+            procs: SystemHostProcs {
+                prefix: Vec::new(),
+                proc_root: PathBuf::from("/proc"),
+                tool_dir: None,
+            },
+            project_root: tmp.to_string_lossy().to_string(),
+            bin: PathBuf::new(),
+            engine_go: false,
+            internal_probe_env: false,
+            ops: NetOps::default(),
+            poll: Duration::from_millis(0),
+        };
+        let scan_a = exec_a.scan_egress_residue(&live).await;
+        assert!(
+            scan_a.unavailable.contains(&"network"),
+            "initial scan must reject same-name/different-Id network view: {scan_a:?}"
+        );
+        assert!(cleanup_plan(&scan_a, true).is_empty());
+        let err_a = exec_a
+            .clean_egress_residue_item(&live, "bridge", "keglive123")
+            .await
+            .unwrap_err();
+        assert!(
+            err_a.contains("egress_residue_scan_incomplete"),
+            "fresh pre-repair scan must also fail closed on ID mismatch: {err_a}"
+        );
+        h_a.abort();
+
+        // Case B: Owned per-slot network `kin-vm-live-net` returning empty bridge MUST mark
+        // `unavailable: ["network"]` on BOTH scans so `keglive123` is NOT classified as orphaned!
+        let sock_b = tmp.join("docker-b.sock");
+        let h_b = spawn_fake_docker_socket(
+            &sock_b,
+            r#"[{"Id":"net-id-slot-1","Name":"kin-vm-live-net","Driver":"bridge"}]"#.into(),
+            r#"{"Id":"net-id-slot-1","Name":"kin-vm-live-net","Driver":"bridge","Labels":{"kin.egress.vm":"vm-live"},"Options":{}}"#.into(),
+        )
+        .await;
+        let exec_b = EgressExec {
+            container: None,
+            docker: EngineEgressDocker(Arc::new(Engine::unix(&sock_b, ""))),
+            host: FakeHostNet,
+            procs: SystemHostProcs {
+                prefix: Vec::new(),
+                proc_root: PathBuf::from("/proc"),
+                tool_dir: None,
+            },
+            project_root: tmp.to_string_lossy().to_string(),
+            bin: PathBuf::new(),
+            engine_go: false,
+            internal_probe_env: false,
+            ops: NetOps::default(),
+            poll: Duration::from_millis(0),
+        };
+        let scan_b = exec_b.scan_egress_residue(&live).await;
+        assert!(
+            scan_b.unavailable.contains(&"network"),
+            "initial scan must reject owned kin-<id>-net with empty bridge: {scan_b:?}"
+        );
+        assert!(cleanup_plan(&scan_b, true).is_empty());
+        let err_b = exec_b
+            .clean_egress_residue_item(&live, "bridge", "keglive123")
+            .await
+            .unwrap_err();
+        assert!(
+            err_b.contains("egress_residue_scan_incomplete"),
+            "fresh pre-repair scan must fail closed on kin-<id>-net empty bridge: {err_b}"
+        );
+        h_b.abort();
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

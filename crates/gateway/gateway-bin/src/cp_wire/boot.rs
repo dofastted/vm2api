@@ -349,7 +349,10 @@ async fn image_label(engine: &Engine<UnixConnector>, image: &str, label: &str) -
 /// `BASE_ID_FILE` of a legacy KVM runner image (`docker/kin-kvm/kin-kvm-entry:1118`).
 pub const KVM_BASE_ID_PATH: &str = "/opt/kin-kvm/base.id";
 
-/// Name prefix of the throwaway container [`image_base_id`] reads an image through.
+/// Entry script of a KVM runner image (`docker/kin-kvm/Dockerfile`).
+pub(crate) const KVM_ENTRY_PATH: &str = "/usr/local/bin/kin-kvm-entry";
+
+/// Name prefix of the throwaway container [`image_file`] reads an image through.
 pub const BASE_PROBE_PREFIX: &str = "kin-vm2-base-probe-";
 
 /// The first regular file of a tar stream (`GET /containers/{id}/archive` of one file).
@@ -377,16 +380,28 @@ fn tar_first_file(buf: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// `/opt/kin-kvm/base.id` of `image` (BOOT overlay guard, vm2-slot D11 at cold boot).
+async fn image_base_id(
+    engine: &Engine<UnixConnector>,
+    image: &str,
+) -> Result<Option<String>, DockerError> {
+    Ok(image_file(engine, image, KVM_BASE_ID_PATH)
+        .await?
+        .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
+        .filter(|b| !b.is_empty()))
+}
+
+/// One file of `image`.
 ///
 /// The Engine API reads files only out of containers, so the file is copied out of a throwaway
 /// container that is created from the image but **never started** (no mounts, no network, labelled
 /// and named [`BASE_PROBE_PREFIX`]…) and removed again (with its anonymous volumes) whatever the
 /// outcome. `Ok(None)` when the image has no such file (a 404 that names the path); any other
-/// failure is an error, never "no base".
-async fn image_base_id(
+/// failure is an error, never "no file".
+pub(crate) async fn image_file(
     engine: &Engine<UnixConnector>,
     image: &str,
-) -> Result<Option<String>, DockerError> {
+    file: &str,
+) -> Result<Option<Vec<u8>>, DockerError> {
     let name = format!(
         "{BASE_PROBE_PREFIX}{}",
         &vm2_slot::lifecycle::power::uuid_v4().replace('-', "")[..12]
@@ -406,7 +421,7 @@ async fn image_base_id(
     let path = format!(
         "/containers/{}/archive?path={}",
         vm2_slot::docker_engine::encode_uri_component(&id),
-        vm2_slot::docker_engine::encode_uri_component(KVM_BASE_ID_PATH)
+        vm2_slot::docker_engine::encode_uri_component(file)
     );
     let read = engine
         .request("GET", &path, None, std::time::Duration::from_secs(15))
@@ -417,10 +432,8 @@ async fn image_base_id(
         return Err(e.into_docker(vm2_slot::docker_engine::Missing::Container));
     }
     match res.status {
-        200 => Ok(tar_first_file(&res.body)
-            .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
-            .filter(|b| !b.is_empty())),
-        404 if vm2_slot::docker_engine::docker_message(&res).contains(KVM_BASE_ID_PATH) => Ok(None),
+        200 => Ok(tar_first_file(&res.body)),
+        404 if vm2_slot::docker_engine::docker_message(&res).contains(file) => Ok(None),
         s => Err(DockerError::Api {
             status: s,
             message: vm2_slot::docker_engine::docker_message(&res),
@@ -616,7 +629,7 @@ impl LocalSlots {
         Ok(Vec::new())
     }
 
-    async fn resolve_host_facts(&self) -> Result<HostFacts, Value> {
+    pub(crate) async fn resolve_host_facts(&self) -> Result<HostFacts, Value> {
         let mut host = self.host.host_facts();
         if self.is_in_container() && !host.project_root.is_empty() {
             let host_root = self.host_root_env();
@@ -762,6 +775,7 @@ impl LocalSlots {
         routing: &Value,
         accel: Option<&str>,
         network_mode: Option<String>,
+        vhost_vsock_usable: bool,
     ) -> Result<Value, Value> {
         let root = self.root();
         let models = self
@@ -779,7 +793,7 @@ impl LocalSlots {
             model_policy_models: models.as_ref(),
             process_arch: self.host.process_arch(),
             dev_kvm: self.host.dev_kvm(),
-            vhost_vsock_usable: false,
+            vhost_vsock_usable: !truthy(vm.get("node_id")) && vhost_vsock_usable,
             crag_claude_version: vm2_hostports::slothost::DEFAULT_CRAG_CLAUDE_VERSION,
             host: vm2_slot::kernel_config::HostShape::default(),
             privilege: self.host.privilege(),
@@ -1361,7 +1375,13 @@ impl LocalSlots {
             }
         }
         // :2093 worker files.
-        let worker = match self.worker_files(vm, &routing, kvm.then_some(accel.as_str()), None) {
+        let worker = match self.worker_files(
+            vm,
+            &routing,
+            kvm.then_some(accel.as_str()),
+            None,
+            host.vhost_vsock_usable,
+        ) {
             Ok(w) => w,
             Err(r) => return r,
         };
@@ -1734,11 +1754,16 @@ impl LocalSlots {
         if eg.get("ok") != Some(&Value::Bool(true)) {
             return eg;
         }
-        let worker =
-            match self.worker_files(vm, &routing, None, ex.inspected.info.network_mode.clone()) {
-                Ok(w) => w,
-                Err(r) => return r,
-            };
+        let worker = match self.worker_files(
+            vm,
+            &routing,
+            None,
+            ex.inspected.info.network_mode.clone(),
+            host.vhost_vsock_usable,
+        ) {
+            Ok(w) => w,
+            Err(r) => return r,
+        };
         let mem = vm2_slot::capacity::slot_memory(&js, &rjs);
         self.runtime_patch(vm, Some(&ex.inspected.info), &mem, worker);
         json!({ "ok": true, "action": "reloaded", "runtime": vm["runtime"], "restart_kernel": true })
@@ -1843,6 +1868,7 @@ mod tests {
     struct TestBootHost {
         root: PathBuf,
         env: SlotEnv,
+        dev_kvm: std::sync::atomic::AtomicBool,
         layout_calls: AtomicUsize,
         sync_calls: StdMutex<Vec<SyncCall>>,
         fail_sync_for: StdMutex<Vec<PathBuf>>,
@@ -1855,6 +1881,7 @@ mod tests {
             Self {
                 root,
                 env,
+                dev_kvm: std::sync::atomic::AtomicBool::new(false),
                 layout_calls: AtomicUsize::new(0),
                 sync_calls: StdMutex::new(Vec::new()),
                 fail_sync_for: StdMutex::new(Vec::new()),
@@ -1997,7 +2024,7 @@ mod tests {
             crate::cp_wire::slotexec::host_facts(&self.root, &self.env)
         }
         fn dev_kvm(&self) -> bool {
-            false
+            self.dev_kvm.load(Ordering::SeqCst)
         }
         fn model_policy_models(&self) -> Option<Value> {
             None
@@ -3506,6 +3533,25 @@ mod tests {
             extract_docker_container_id_from_mountinfo("1 2 0:1 / / rw - tmpfs tmpfs rw\n"),
             None
         );
+    }
+
+    #[test]
+    fn worker_files_keep_vsock_port_for_local_kvm_start_and_reload() {
+        let root = uniq_temp_dir("worker-vsock");
+        let (slots, host) = build_local_slots(&root, SlotEnv::empty(), &root.join("d.sock"));
+        host.dev_kvm.store(true, Ordering::SeqCst);
+        let mut vm = crag_debian13_docker_vm("slot-vsock");
+        vm["runtime_type"] = json!("kvm");
+        vm["runtime"] = json!({ "type": "kvm", "accel": "kvm" });
+        let config = root.join("vms/slot-vsock/run/kernel.json");
+        for accel in [Some("kvm"), None] {
+            slots
+                .worker_files(&vm, &host.routing(), accel, None, true)
+                .unwrap();
+            let kernel: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+            assert_eq!(kernel["listen_vsock_port"], 7070);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

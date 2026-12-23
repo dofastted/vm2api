@@ -13,6 +13,7 @@ use parking_lot::Mutex;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const PANEL_TEST_RUN_TTL_MS: i64 = 10 * 60 * 1000;
 pub const PANEL_TEST_RUN_TIMEOUT_MS: u64 = 180 * 1000;
@@ -56,9 +57,6 @@ pub fn map_public_error(raw: &str, status: i64) -> &'static str {
     if code == "model_not_found" || status == 404 {
         return "gemini_model_unavailable";
     }
-    if status == 403 {
-        return "gemini_account_ineligible";
-    }
     "gemini_inference_failed"
 }
 
@@ -91,6 +89,7 @@ pub fn extract_loopback_error(status: i64, payload: Option<&Value>) -> Value {
         .unwrap_or_default();
     let mut out = Map::new();
     out.insert("code".into(), Value::from(map_public_error(&raw, status)));
+    out.insert("http_status".into(), Value::from(status));
     if let Some(m) = ts(err.and_then(|e| e.get("message"))) {
         out.insert("message".into(), Value::from(m));
     }
@@ -106,11 +105,15 @@ pub fn extract_loopback_error(status: i64, payload: Option<&Value>) -> Value {
 #[derive(Clone, Debug)]
 pub struct Run {
     pub id: String,
+    pub model: String,
     pub state: String,
     pub text: String,
     pub usage: Option<Value>,
     pub error: Option<Value>,
     pub sse_error: Option<Value>,
+    pub evidence: Option<Value>,
+    pub published: bool,
+    automatic: bool,
     pub saw_finish: bool,
     pub cancelled: bool,
     pub timed_out: bool,
@@ -118,14 +121,18 @@ pub struct Run {
 }
 
 impl Run {
-    fn new(id: String, deadline: i64) -> Self {
+    fn new(id: String, model: String, deadline: i64) -> Self {
         Self {
             id,
+            model,
             state: "running".into(),
             text: String::new(),
             usage: None,
             error: None,
             sse_error: None,
+            evidence: None,
+            published: false,
+            automatic: false,
             saw_finish: false,
             cancelled: false,
             timed_out: false,
@@ -136,6 +143,9 @@ impl Run {
     /// The object `runView` projects.
     pub fn result(&self) -> Value {
         let mut m = Map::new();
+        if !self.published && self.state != "running" {
+            return serde_json::json!({"state":"running","text":""});
+        }
         m.insert("state".into(), Value::from(self.state.as_str()));
         m.insert("text".into(), Value::from(self.text.as_str()));
         if let Some(u) = &self.usage {
@@ -331,6 +341,7 @@ impl SseState {
 
 /// The loopback response: status, content type, body chunks (as they arrive).
 pub struct LoopbackResponse {
+    pub evidence: Option<Value>,
     pub status: i64,
     pub content_type: String,
     pub chunks: tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
@@ -438,11 +449,25 @@ impl TestChatModels for PolicyTestChatModels {
 type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 /// A run in flight or finished, and the task executing it.
-type RunHandle = (Arc<Mutex<Run>>, tokio::task::AbortHandle);
+type RunHandle = (
+    Arc<Mutex<Run>>,
+    tokio::task::AbortHandle,
+    tokio::sync::watch::Receiver<bool>,
+);
+
+pub struct ModelTest {
+    pub credential_generation: Option<String>,
+    pub post: Arc<dyn LoopbackPost>,
+    pub host: Arc<dyn crate::host_api::HostApi>,
+    pub scheduler: Arc<dyn crate::collab::SchedulerView>,
+    pub refresh: Option<Value>,
+    pub automatic: bool,
+}
 
 /// `panelTestRuns` + the run executor.
 pub struct TestRuns {
     runs: Mutex<HashMap<String, RunHandle>>,
+    leader: AtomicBool,
     clock: Clock,
 }
 
@@ -450,6 +475,7 @@ impl TestRuns {
     pub fn new(clock: Clock) -> Self {
         Self {
             runs: Mutex::new(HashMap::new()),
+            leader: AtomicBool::new(true),
             clock,
         }
     }
@@ -458,10 +484,33 @@ impl TestRuns {
         (self.clock)()
     }
 
+    pub(crate) fn is_leader(&self) -> bool {
+        self.leader.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_leader(&self, leader: bool) -> Vec<(String, String)> {
+        // Serialize with start. Each run lock also covers publishing the verdict,
+        // so the old leader cannot write a result after the handover barrier.
+        let mut runs = self.runs.lock();
+        self.leader.store(leader, Ordering::Release);
+        let mut pending = Vec::new();
+        if !leader {
+            for (id, (run, task, _)) in runs.drain() {
+                let mut run = run.lock();
+                if !run.published && !run.cancelled {
+                    run.cancelled = true;
+                    task.abort();
+                    pending.push((id, run.model.clone()));
+                }
+            }
+        }
+        pending
+    }
+
     /// `pruneExpiredPanelTestRuns()`.
     pub fn prune(&self) {
         let now = self.now();
-        self.runs.lock().retain(|_, (r, h)| {
+        self.runs.lock().retain(|_, (r, h, _)| {
             if r.lock().deadline <= now {
                 h.abort();
                 false
@@ -478,18 +527,33 @@ impl TestRuns {
         model: &str,
         payload: Value,
         target: &LoopbackTarget,
-        post: Arc<dyn LoopbackPost>,
         run_id: String,
-    ) -> String {
+        test: ModelTest,
+    ) -> Result<String, crate::error::PanelError> {
         self.prune();
-        if let Some((prev, h)) = self.runs.lock().remove(env_id) {
-            prev.lock().cancelled = true;
-            h.abort();
+        let mut runs = self.runs.lock();
+        if !self.is_leader() {
+            return Err(crate::error::PanelError::host(
+                "gemini_host_unavailable",
+                503,
+            ));
         }
+        if let Some((prev, _, _)) = runs.get(env_id) {
+            let prev = prev.lock();
+            if !prev.published {
+                if prev.automatic && test.automatic && prev.model == model {
+                    return Ok(prev.id.clone());
+                }
+                return Err(crate::error::PanelError::host("gemini_operation_busy", 409));
+            }
+        }
+        let (done, completion) = tokio::sync::watch::channel(false);
         let run = Arc::new(Mutex::new(Run::new(
             run_id.clone(),
+            model.to_owned(),
             self.now() + PANEL_TEST_RUN_TTL_MS,
         )));
+        run.lock().automatic = test.automatic;
         let url = format!(
             "{}/v1beta/models/{}:streamGenerateContent?alt=sse",
             target.base_url,
@@ -512,8 +576,77 @@ impl TestRuns {
         let body = vm2_catalog::gemini_policy::js::stringify(&payload);
         let r = run.clone();
         let me = self.clone();
+        let id = env_id.to_owned();
+        let model = model.to_owned();
         let task = tokio::spawn(async move {
-            let exec = execute(r.clone(), post, url, headers, body);
+            let post = test.post;
+            let exec = async {
+                execute(
+                    r.clone(),
+                    post.clone(),
+                    url.clone(),
+                    headers.clone(),
+                    body.clone(),
+                )
+                .await;
+                let (unauthorized, worker_only) = {
+                    let state = r.lock();
+                    let evidence = state.evidence.as_ref().or(state.sse_error.as_ref());
+                    let unauthorized = evidence.is_some_and(|e| {
+                        e["http_status"] == 401
+                            && ![&e["upstream_reason"], &e["error_code"]]
+                                .iter()
+                                .filter_map(|code| code.as_str())
+                                .any(|code| {
+                                    code.eq_ignore_ascii_case("invalid_grant")
+                                        || code == "oauth_revoked"
+                                })
+                    });
+                    (
+                        unauthorized,
+                        evidence.is_some_and(|e| e["upstream_status_source"] == "worker_http"),
+                    )
+                };
+                if !unauthorized {
+                    return;
+                }
+                let Some(refresh) = test.refresh else {
+                    return;
+                };
+                match test.host.call("token-refresh", refresh).await {
+                    Ok(res) if res["refreshed"] == true => {
+                        {
+                            let mut state = r.lock();
+                            state.state = "running".into();
+                            state.evidence = None;
+                            state.error = None;
+                            state.sse_error = None;
+                            state.text.clear();
+                            state.saw_finish = false;
+                            state.usage = None;
+                        }
+                        execute(r.clone(), post, url, headers, body).await;
+                    }
+                    Ok(res)
+                        if matches!(
+                            res["error_code"].as_str(),
+                            Some("invalid_grant" | "oauth_revoked")
+                        ) =>
+                    {
+                        r.lock().evidence = Some(
+                            serde_json::json!({"http_status":401,"error_code":res["error_code"]}),
+                        );
+                    }
+                    // Listing models can succeed without exchanging a token. Keep the
+                    // original 401 eligible for another model test in that case.
+                    Ok(res) if !worker_only && res["ok"] == true => {}
+                    _ => {
+                        r.lock().evidence = Some(
+                            serde_json::json!({"error_code":"transport_error","message":"oauth_refresh_failed"}),
+                        );
+                    }
+                }
+            };
             if tokio::time::timeout(
                 std::time::Duration::from_millis(PANEL_TEST_RUN_TIMEOUT_MS),
                 exec,
@@ -523,6 +656,8 @@ impl TestRuns {
             {
                 let mut g = r.lock();
                 g.timed_out = true;
+                g.evidence = None;
+                g.sse_error = None;
                 if !g.cancelled {
                     g.state = "failed".into();
                     g.error = Some(crate::answer::obj([(
@@ -531,12 +666,27 @@ impl TestRuns {
                     )]));
                 }
             }
-            r.lock().deadline = me.now() + PANEL_TEST_RUN_TTL_MS;
+            let mut result = r.lock();
+            if !result.cancelled && me.is_leader() {
+                let mut facts = result.evidence.clone().or_else(|| result.sse_error.clone()).unwrap_or_else(|| {
+                    if result.state == "completed" {
+                        serde_json::json!({"http_status":200})
+                    } else {
+                        serde_json::json!({"error_code":"transport_error", "message":result.error.as_ref().and_then(|e|e.get("code"))})
+                    }
+                });
+                if let Some(generation) = test.credential_generation {
+                    facts["credential_generation"] = Value::String(generation);
+                }
+                test.scheduler.model_result(&id, &model, &facts);
+                result.evidence = Some(facts);
+                result.published = true;
+            }
+            result.deadline = me.now() + PANEL_TEST_RUN_TTL_MS;
+            done.send_replace(true);
         });
-        self.runs
-            .lock()
-            .insert(env_id.to_owned(), (run, task.abort_handle()));
-        run_id
+        runs.insert(env_id.to_owned(), (run, task.abort_handle(), completion));
+        Ok(run_id)
     }
 
     /// The run of an environment when its id matches.
@@ -545,19 +695,41 @@ impl TestRuns {
         self.runs
             .lock()
             .get(env_id)
-            .map(|(r, _)| r.lock().clone())
+            .map(|(r, _, _)| r.lock().clone())
             .filter(|r| r.id == run_id)
+    }
+
+    pub fn invalidate(&self, env_id: &str) {
+        if let Some((run, task, _)) = self.runs.lock().remove(env_id) {
+            run.lock().cancelled = true;
+            task.abort();
+        }
+    }
+
+    pub async fn wait(&self, id: &str, run_id: &str) -> Result<Run, crate::error::PanelError> {
+        let conflict = || crate::error::PanelError::host("gemini_environment_conflict", 409);
+        let (run, _, mut completion) = self.runs.lock().get(id).cloned().ok_or_else(conflict)?;
+        if run.lock().id != run_id {
+            return Err(conflict());
+        }
+        completion
+            .wait_for(|published| *published)
+            .await
+            .map_err(|_| conflict())?;
+        Ok(run.lock().clone())
     }
 
     /// Cancel and forget a matching run; false = no such run.
     pub fn cancel(&self, env_id: &str, run_id: &str) -> bool {
         self.prune();
         let mut runs = self.runs.lock();
-        let matches = runs.get(env_id).is_some_and(|(r, _)| r.lock().id == run_id);
+        let matches = runs
+            .get(env_id)
+            .is_some_and(|(r, _, _)| r.lock().id == run_id);
         if !matches {
             return false;
         }
-        if let Some((r, h)) = runs.remove(env_id) {
+        if let Some((r, h, _)) = runs.remove(env_id) {
             r.lock().cancelled = true;
             h.abort();
         }
@@ -596,13 +768,14 @@ async fn execute(
         }
     };
     let status = if res.status == 0 { 502 } else { res.status };
+    run.lock().evidence = res.evidence;
     let mut chunks = res.chunks;
     let mut collected = Vec::new();
     let sse = res
         .content_type
         .to_lowercase()
         .contains("text/event-stream");
-    if !(200..300).contains(&status) || !sse {
+    if status != 200 || !sse {
         while let Some(c) = chunks.recv().await {
             match c {
                 Ok(b) => collected.extend_from_slice(&b),
@@ -616,7 +789,7 @@ async fn execute(
             }
         }
         let text = String::from_utf8_lossy(&collected).into_owned();
-        if !(200..300).contains(&status) {
+        if status != 200 {
             let payload = if text.is_empty() {
                 None
             } else {

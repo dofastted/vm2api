@@ -235,8 +235,11 @@ impl ImageRequest {
             normalize_gemini_image_outbound_body(&mut self.body, self.model.id)
                 .map_err(|_| invalid())?;
         }
-        let (redacted, map) =
-            prepare_redacted_action_body(&dp.fleet_store.routing().raw, &mut self.body)?;
+        let routing = dp.fleet_store.routing_for_vendor(
+            dp.fleet_store.routing(),
+            if google { "google" } else { "openai" },
+        );
+        let (redacted, map) = prepare_redacted_action_body(&routing.raw, &mut self.body)?;
         let pool = acquire.origin_pool_id.clone();
         let selected = dp
             .engine
@@ -315,7 +318,15 @@ impl ImageRequest {
             );
             dp.failover
                 .gemini_client()
-                .dispatch_images(vm.as_deref(), self.kind, &self.body, &headers, first, idle)
+                .dispatch_images(
+                    vm.as_deref(),
+                    self.kind,
+                    &self.body,
+                    &headers,
+                    first,
+                    idle,
+                    node.gemini_binding.as_deref(),
+                )
                 .await
                 .map(|r| (r.status, r.headers, r.body))
         } else {
@@ -349,6 +360,16 @@ impl ImageRequest {
         };
         let (status, headers, body) = upstream.map_err(|err| {
             bill.row.upstream_status = Some(i32::from(err.http_status()));
+            // Dedicated image grants cannot reselect after releasing this lease.
+            if let gateway_upstream::GatewayError::Blocked {
+                http_status: 503,
+                code,
+                ..
+            } = &err
+                && gateway_upstream::is_host_block(code)
+            {
+                return super::images::gemini_host_error(self.protocol, code);
+            }
             error(err.http_status(), "image_upstream_failed")
         })?;
         bill.row.upstream_status = Some(i32::from(status.as_u16()));

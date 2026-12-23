@@ -23,7 +23,7 @@ export async function clearVmRestriction(
   if (vm.gemini) {
     await api(`${geminiResource(vm.id)}/recover`, {
       method: 'POST',
-      body,
+      body: JSON.stringify({}),
     })
     return
   }
@@ -61,4 +61,36 @@ export function restrictionTitle(vm: Vm): string | null {
     return '模型降级（受限，可手动恢复）'
   }
   return null
+}
+
+/** 单台「解除受限 / 清冷却」确认框与成功提示的文案；降智受限时讲清解除后果。 */
+export function recoverCopy(vm: Vm): {
+  title: string
+  desc: string
+  confirmText: string
+  done: string
+} {
+  if (vm.gemini) {
+    return {
+      title: '立即复测模型',
+      desc: '使用当前账号测试模型，测试通过后恢复调度。',
+      confirmText: '立即复测',
+      done: '模型复测完成',
+    }
+  }
+  if (vm.openai_degradation?.restricted === true) {
+    const also = vmCooldown(vm) || vmCircuit(vm)
+    return {
+      title: '解除受限',
+      desc: `${vm.id} 因降智受限，现在只接测试和图片请求。解除后会重新接普通请求；如果仍然降智，之后检测到会再次受限。${also ? '冷却 / 熔断也会一并清除。' : ''}`,
+      confirmText: '解除受限',
+      done: also ? '已解除受限，并清除冷却 / 熔断' : '已解除受限',
+    }
+  }
+  return {
+    title: '清除冷却 / 熔断',
+    desc: `清除 ${vm.id} 冷却或熔断限制并恢复调度。`,
+    confirmText: '确认清除',
+    done: '已清除冷却 / 熔断并刷新状态',
+  }
 }

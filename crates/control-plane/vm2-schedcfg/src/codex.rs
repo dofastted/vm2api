@@ -10,8 +10,7 @@
 
 use crate::claude::{
     SlotCtx, build_active_hours_window, build_vm_runtime_capabilities, format_node_key,
-    is_concurrency_pinned, is_soft_quota_temp_park_reason, normalize_model_allowlist,
-    temp_unschedulable_state,
+    is_soft_quota_temp_park_reason, normalize_model_allowlist, temp_unschedulable_state,
 };
 use crate::codex_quota_record::{self, FieldValue, newest_codex_reading};
 use crate::credential_weight::resolve_credential_schedule_level;
@@ -1564,19 +1563,11 @@ pub fn build_codex_node(
     let owner = owner_of(vm);
 
     let policy = prop(v, "policy");
-    let policy_conc_pinned = is_concurrency_pinned(policy)
-        || (prop(policy, "concurrencyOverride") != Some(&Value::Bool(false))
-            && positive_int_or_null(prop(policy, "max_concurrency")).is_some());
-    let explicit_max_conc = (if policy_conc_pinned {
-        positive_int_or_null(coalesce(&[
-            prop(policy, "max_concurrency"),
-            prop(policy, "maxConcurrency"),
-        ]))
-    } else {
-        None
-    })
-    .or_else(|| positive_int_or_null(prop(v, "max_concurrency")))
-    .or_else(|| positive_int_or_null(prop(acct, "max_concurrency")));
+    let limits = vm2_core::routing::capacity::Capacity::resolve(ctx.routing, vm, acct, true);
+    let max_conc = limits
+        .max_concurrency()
+        .as_f64()
+        .expect("validated concurrency");
     // Codex: `(vm?.policy?.sessionsOverride ?? vm?.max_sessions_override) !== false`.
     let policy_sess_pinned = coalesce(&[
         prop(policy, "sessionsOverride"),
@@ -1594,13 +1585,6 @@ pub fn build_codex_node(
     } else {
         None
     };
-    // No health capabilities and no v4 slot capacity for Codex: `fallbackVmConc = defaultVmConc`.
-    let max_conc = clamp_int(
-        explicit_max_conc.map(n).as_ref(),
-        1.0,
-        256.0,
-        ctx.default_vm_conc,
-    );
     // The panel resolves inherited limits onto the VM summary. Zero is unlimited.
     let session_limit = explicit_max_sessions.or_else(|| prop(v, "max_sessions"));
     let max_sessions = if session_limit.and_then(Value::as_f64) == Some(0.0) {
@@ -2102,7 +2086,6 @@ mod codex_credits_tests {
             health: None,
             now: 1_700_000_000_000.0,
             reset_priority: true,
-            default_vm_conc: 4.0,
             default_vm_rpm: None,
             default_primary_sessions: None,
             default_subagents: None,
@@ -2238,7 +2221,6 @@ mod codex_credits_tests {
             health: None,
             now,
             reset_priority: true,
-            default_vm_conc: 4.0,
             default_vm_rpm: None,
             default_primary_sessions: None,
             default_subagents: None,
@@ -2276,7 +2258,6 @@ mod codex_credits_tests {
             health: None,
             now: 1_700_000_000_000.0,
             reset_priority: true,
-            default_vm_conc: 4.0,
             default_vm_rpm: None,
             default_primary_sessions: None,
             default_subagents: None,
@@ -2342,7 +2323,6 @@ mod codex_credits_tests {
             health: None,
             now,
             reset_priority: true,
-            default_vm_conc: 4.0,
             default_vm_rpm: None,
             default_primary_sessions: None,
             default_subagents: None,
@@ -2385,7 +2365,6 @@ mod codex_credits_tests {
             health: None,
             now,
             reset_priority: true,
-            default_vm_conc: 4.0,
             default_vm_rpm: None,
             default_primary_sessions: None,
             default_subagents: None,
@@ -2501,7 +2480,6 @@ mod codex_credits_tests {
             health: None,
             now,
             reset_priority: true,
-            default_vm_conc: 4.0,
             default_vm_rpm: None,
             default_primary_sessions: Some(2.0),
             default_subagents: Some(3.0),

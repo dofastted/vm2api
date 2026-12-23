@@ -521,7 +521,11 @@ pub fn build_gemini_package(i: &GeminiPackageInput<'_>) -> Value {
     vm.insert("family".into(), Value::from("gemini"));
     vm.insert("runtime_type".into(), Value::from(RUNTIME_HOST));
     vm.insert("auth_method".into(), Value::from(method));
-    if int_in(max_conc, 1.0, GEMINI_MAX_CONCURRENCY as f64) {
+    if env["max_sessions_override"] == true {
+        vm.insert("max_sessions".into(), env["max_sessions"].clone());
+    }
+    if env["concurrency_override"] != false && int_in(max_conc, 1.0, GEMINI_MAX_CONCURRENCY as f64)
+    {
         vm.insert("max_concurrency".into(), crate::jsv::number(max_conc));
     }
     vm.insert(
@@ -1152,6 +1156,15 @@ pub fn parse_gemini_package(
     v.insert("runtime_type".into(), Value::from(RUNTIME_HOST));
     v.insert("auth_method".into(), Value::from(method));
     v.insert("max_concurrency".into(), max_conc);
+    if let Some(value) = vm.get("max_sessions").filter(|v| !v.is_null()) {
+        let Some(sessions) = integer_in(Some(value), 1, 256) else {
+            return fail(
+                "gemini_invalid_sessions",
+                "vm.max_sessions 必须为 1 到 256 的整数",
+            );
+        };
+        v.insert("max_sessions".into(), Value::from(sessions));
+    }
     v.insert(
         "schedulable".into(),
         Value::Bool(vm.get("schedulable") != Some(&Value::Bool(false))),

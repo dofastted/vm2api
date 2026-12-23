@@ -480,6 +480,8 @@ class NativeFailure(Exception):
         retryable=None,
         failoverable=None,
         upstream_status=None,
+        upstream_status_source=None,
+        quota_reset=None,
         validation_url=None,
         limit=None,
         actual=None,
@@ -495,6 +497,9 @@ class NativeFailure(Exception):
         self.retryable = retryable if isinstance(retryable, bool) else None
         self.failoverable = failoverable if isinstance(failoverable, bool) else None
         self.upstream_status = upstream_status
+        self.observed_status = upstream_status
+        self.upstream_status_source = upstream_status_source
+        self.quota_reset = quota_reset
         self.validation_url = _safe_google_action_url(validation_url)
         if _is_safe_int(limit) and _is_safe_int(actual):
             self.limit = limit
@@ -1085,15 +1090,18 @@ def _extract_crag_error_fields(payload):
     elif isinstance(obj.get("type"), str) and obj["type"].strip():
         error_type = obj["type"].strip().lower()
 
-    upstream_status = (
-        _valid_http_status(obj.get("upstream_status"))
-        or (isinstance(nested, dict) and _valid_http_status(nested.get("upstream_status")))
-        or (isinstance(nested, dict) and _valid_http_status(nested.get("code")))
-        or _valid_http_status(obj.get("status"))
-        or (_GRPC_STATUS_TO_HTTP.get(grpc_status) if grpc_status else None)
-        or (_ERROR_TYPE_TO_HTTP.get(error_type) if error_type else None)
-        or None
-    )
+    upstream_status = upstream_status_source = None
+    for source, candidate in (
+        ("upstream_status", obj.get("upstream_status")),
+        ("upstream_status", (nested or {}).get("upstream_status")),
+        ("error_code", (nested or {}).get("code")),
+        ("status", obj.get("status")),
+        ("grpc_status", _GRPC_STATUS_TO_HTTP.get(grpc_status)),
+        ("error_type", _ERROR_TYPE_TO_HTTP.get(error_type)),
+    ):
+        if _valid_http_status(candidate):
+            upstream_status, upstream_status_source = candidate, source
+            break
 
     upstream_reason = None
     if isinstance(obj.get("upstream_reason"), str) and obj["upstream_reason"].strip():
@@ -1109,6 +1117,24 @@ def _extract_crag_error_fields(payload):
     if raw_retry is None and isinstance(nested, dict):
         raw_retry = nested.get("retry_after_ms")
     retry_after_ms = raw_retry if type(raw_retry) is int and 1 <= raw_retry <= 2_592_000_000 else None
+
+    # The worker caps retry_after_ms at an hour. Keep only the quota fields
+    # from the original Google error, never the full upstream payload.
+    quota_reset = []
+    for source in (obj, nested or {}):
+        if isinstance(source.get("quota_reset_at"), str):
+            quota_reset.append((source["quota_reset_at"], None))
+        for error in (source, source.get("upstream_error")):
+            if not isinstance(error, dict) or not isinstance(error.get("details"), list):
+                continue
+            for item in error["details"]:
+                meta = item.get("metadata") if isinstance(item, dict) else None
+                if not isinstance(meta, dict):
+                    continue
+                stamp = meta.get("quotaResetTimeStamp")
+                delay = meta.get("quotaResetDelay")
+                if isinstance(stamp, str) or isinstance(delay, str):
+                    quota_reset.append((stamp, delay))
 
     content_rejected = bool(
         obj.get("content_rejected") is True
@@ -1135,11 +1161,13 @@ def _extract_crag_error_fields(payload):
         "code": code,
         "message": message,
         "upstream_status": upstream_status,
+        "upstream_status_source": upstream_status_source,
         "upstream_reason": upstream_reason,
         "detail_reasons": detail_reasons,
         "grpc_status": grpc_status,
         "error_type": error_type,
         "retry_after_ms": retry_after_ms,
+        "quota_reset": quota_reset,
         "content_rejected": content_rejected,
         "retryable": retryable,
         "failoverable": failoverable,
@@ -1201,8 +1229,6 @@ _CONTEXT_OVERFLOW_RE = re.compile(
     r"maxMessageTokens must be positive|serializing trajectory:.*(?:no messages fit|token budget|context length|context window|too many tokens)",
     re.I,
 )
-_TOS_DISABLED_TEXT_RE = re.compile(r"terms of service|service has been disabled in this account", re.IGNORECASE)
-_ACCOUNT_SUSPENDED_TEXT_RE = re.compile(r"\baccount\s+(?:has been\s+|is\s+)?(?:suspended|disabled|banned)\b", re.IGNORECASE)
 
 
 def _map_effective_403(payload, message, extracted=None, *, make_err=None):
@@ -1251,35 +1277,16 @@ def _map_effective_403(payload, message, extracted=None, *, make_err=None):
     if reason == "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT":
         # Terms the client cannot present, not a TOS violation: never read it as a ban.
         return _build("gemini_client_unsupported", 403, message, upstream_reason=reason)
-    is_tos_text = bool(_TOS_DISABLED_TEXT_RE.search(hay))
-    if (
-        code == "gemini_account_ineligible"
-        or reason in ("TOS_VIOLATION", "ACCOUNT_INELIGIBLE", "SUBSCRIPTION_REQUIRED", "INSUFFICIENT_TIER")
-        or is_tos_text
+    if code == "gemini_account_ineligible" or reason in (
+        "TOS_VIOLATION", "ACCOUNT_INELIGIBLE", "SUBSCRIPTION_REQUIRED", "INSUFFICIENT_TIER"
     ):
-        resolved_reason = (
-            "TOS_VIOLATION"
-            if (reason == "TOS_VIOLATION" or is_tos_text)
-            else (
-                reason
-                if reason in ("ACCOUNT_INELIGIBLE", "SUBSCRIPTION_REQUIRED", "INSUFFICIENT_TIER")
-                else "ACCOUNT_INELIGIBLE"
-            )
-        )
-        return _build(
-            "gemini_account_ineligible",
-            403,
-            message,
-            upstream_reason=resolved_reason,
-        )
+        return _build("gemini_account_ineligible", 403, message, upstream_reason=reason)
     if code == "gemini_account_verification_required" or reason == "VALIDATION_REQUIRED":
         return _build("gemini_account_verification_required", 403, message, upstream_reason=reason or "VALIDATION_REQUIRED")
     if code == "gemini_client_unsupported" or reason in ("UNSUPPORTED_CLIENT", "CLIENT_NOT_ALLOWED", "APP_VERSION_OUTDATED"):
         return _build("gemini_client_unsupported", 403, message, upstream_reason=reason or "UNSUPPORTED_CLIENT")
     if code == "gemini_location_unsupported" or reason in ("UNSUPPORTED_REGION", "LOCATION_NOT_SUPPORTED", "USER_LOCATION_UNSUPPORTED"):
         return _build("gemini_location_unsupported", 403, message, upstream_reason=reason or "UNSUPPORTED_REGION")
-    if _ACCOUNT_SUSPENDED_TEXT_RE.search(hay):
-        return _build("gemini_account_suspended", 403, message, upstream_reason=reason or "ACCOUNT_SUSPENDED")
     if _PROXY_EDGE_403_RE.search(hay):
         return _build(
             "gemini_proxy_error",
@@ -1288,18 +1295,23 @@ def _map_effective_403(payload, message, extracted=None, *, make_err=None):
             upstream_reason=reason or "PROXY_FORBIDDEN",
             proxy_edge=True,
         )
-    return _build("gemini_location_unsupported", 403, message, upstream_reason=reason or info["grpc_status"] or "PERMISSION_DENIED")
+    return _build("gemini_inference_failed", 403, message, upstream_reason=reason or info["grpc_status"] or "PERMISSION_DENIED")
 
 
 def _map_worker_error(http_status, payload):
     extracted = _extract_crag_error_fields(payload)
     code = extracted["code"]
     upstream = extracted["upstream_status"]
+    source = extracted["upstream_status_source"]
     message = extracted["message"]
     if not (isinstance(upstream, int) and 400 <= upstream <= 599) and http_status in (502, None) and message:
         embedded = _EMBEDDED_UPSTREAM_5XX_RE.search(message)
         if embedded:
             upstream = int(embedded.group(1))
+            source = "message"
+    if source is None and _valid_http_status(http_status):
+        source = "worker_http"
+    effective_status = upstream or http_status
 
     def _make_err(
         err_code,
@@ -1344,7 +1356,7 @@ def _map_worker_error(http_status, payload):
                 else default_failoverable
             )
         )
-        return NativeFailure(
+        failure = NativeFailure(
             err_code,
             status,
             err_msg,
@@ -1355,10 +1367,15 @@ def _map_worker_error(http_status, payload):
             retryable=eff_retryable,
             failoverable=eff_failoverable,
             upstream_status=eff_upstream,
+            upstream_status_source=source,
+            quota_reset=extracted["quota_reset"] if status == 429 else None,
             validation_url=extracted.get("validation_url"),
             limit=limit,
             actual=actual,
         )
+        # Some gateway mappings deliberately override upstream_status for retry policy.
+        failure.observed_status = _valid_http_status(effective_status)
+        return failure
 
     if isinstance(code, str) and code in LICENSE_ERROR_CODES:
         is_sync_pending = code == "gemini_subscription_sync_pending"
@@ -1369,10 +1386,6 @@ def _map_worker_error(http_status, payload):
             default_retryable=False,
             default_failoverable=not is_sync_pending,
         )
-
-    effective_status = (
-        upstream if isinstance(upstream, int) and 400 <= upstream <= 599 else http_status
-    )
 
     if (
         code == "context_length_exceeded"
@@ -1513,7 +1526,8 @@ def _map_worker_error(http_status, payload):
         )
     if effective_status == 401 or code in (
         "gemini_oauth_required",
-        "oauth_refresh_failed",
+        "oauth_reauth_required",
+        "credential_unavailable",
         "unauthorized",
     ):
         return _make_err(

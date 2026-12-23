@@ -79,6 +79,7 @@ pub(super) struct AcquireRequestBuildCtx<'a> {
 }
 
 pub(super) struct AttemptPrepInput<'a> {
+    pub(super) explicit_history_session: Option<&'a str>,
     pub(super) ctx: &'a UnifiedRequestContext,
     pub(super) parsed_inbound: &'a ParsedInbound,
     pub(super) inbound_proto: WireProtocol,
@@ -108,6 +109,7 @@ pub(super) struct AttemptPrepInput<'a> {
 }
 
 pub(super) struct PreparedAttemptDraft {
+    pub(super) history: Option<crate::tool_history::Pending>,
     pub(super) draft: AttemptDraft,
     pub(super) is_gemini_compact: bool,
     pub(super) attempt_continuation_binding: Option<GeminiToolContinuationEntry>,
@@ -129,6 +131,7 @@ impl FailoverRunner {
         pinned_anthropic_cache_ttl: &mut Option<ProtoCacheTtl>,
     ) -> Result<PreparedAttemptDraft, (&'static str, CanonicalStreamError)> {
         let AttemptPrepInput {
+            explicit_history_session,
             ctx,
             parsed_inbound,
             inbound_proto,
@@ -159,6 +162,34 @@ impl FailoverRunner {
         // Step 3: Fresh Copy-on-Write `AttemptDraft` + Pool Prompt Policy +
         // `#3106` `SanitizerPrefixCache` + Platform Pre-Sanitizer + Fail-Closed Redactor.
         let mut draft = AttemptDraft::from_shared(Arc::clone(shared_flat));
+        let compat = &routing_snap.raw["compatibility"];
+        let passthrough = slot_ctx.official_passthrough
+            || (facts.client_origin.is_verified_official_cc()
+                && compat["official_cc_passthrough"] == true);
+        if !passthrough {
+            crate::tool_history::apply_minimum(
+                &mut draft,
+                target_channel,
+                &compat["min_max_tokens"],
+            );
+        }
+        let history = if !passthrough
+            && !is_ephemeral_probe
+            && compat["preserve_pruned_tool_results"] == true
+        {
+            crate::tool_history::begin(
+                &self.tool_history,
+                &mut draft,
+                target_channel,
+                &ctx.api_key.id,
+                explicit_history_session,
+                parsed_inbound
+                    .raw_json()
+                    .unwrap_or(&serde_json::Value::Null),
+            )
+        } else {
+            None
+        };
         if let Some(ep) = ep_rec {
             if !ep.model_map.is_empty() {
                 draft.passthrough_mut().extra_fields.insert(
@@ -599,6 +630,7 @@ impl FailoverRunner {
             None
         };
         Ok(PreparedAttemptDraft {
+            history,
             draft,
             is_gemini_compact,
             attempt_continuation_binding,
@@ -647,6 +679,8 @@ pub(super) enum Step2NormalizeAbort {
     PreDeadline(CanonicalStreamError),
     MaterializeTimeout(CanonicalStreamError),
     MaterializeError(GatewayError),
+    /// The `claude-translation` plugin is configured to fail closed.
+    Translation(CanonicalStreamError),
 }
 
 impl FailoverRunner {
@@ -820,6 +854,7 @@ impl FailoverRunner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn normalize_and_materialize_request(
         &self,
         parsed_inbound: &ParsedInbound,
@@ -828,6 +863,9 @@ impl FailoverRunner {
         materialize_images_cfg: bool,
         deadline: Instant,
         eff_deadline_ms: u64,
+        claude_slot: bool,
+        native_redactor: &NativeRedactor,
+        redaction_enabled: bool,
     ) -> Result<Arc<NormalizedFlatRequest>, Step2NormalizeAbort> {
         let mut parsed = parsed_inbound
             .parse_owned(headers)
@@ -840,6 +878,31 @@ impl FailoverRunner {
         {
             parsed.after_parse();
         }
+        // Step 2b: the `claude-translation` plugin may rewrite the current user turn. It runs before
+        // the image fetch so neither waits on the other, and inside the gateway's own deadline.
+        // When the slot's native redaction is on, the redactor stays between the plugin and its
+        // provider: text it would mask never leaves the box (the plugin then follows its own
+        // failure policy).
+        let redaction_filter =
+            redaction_enabled.then_some(move |text: &str| native_redactor.would_redact(text));
+        crate::prompt_translation::translate_prompt(
+            self.prompt_translator(),
+            &mut parsed,
+            crate::prompt_translation::PromptTranslationScope {
+                claude_slot,
+                anthropic_inbound: parsed_inbound.endpoint_kind.wire_protocol()
+                    == WireProtocol::Anthropic,
+            },
+            crate::prompt_translation::PromptTranslationBudget {
+                deadline,
+                total_ms: eff_deadline_ms,
+            },
+            redaction_filter
+                .as_ref()
+                .map(|f| f as &(dyn Fn(&str) -> bool + Send + Sync)),
+        )
+        .await
+        .map_err(Step2NormalizeAbort::Translation)?;
         if parsed.facts.has_remote_images && materialize_images_cfg {
             let mat_rem = deadline.saturating_duration_since(Instant::now());
             if mat_rem.is_zero() {
@@ -916,7 +979,8 @@ impl FailoverRunner {
             .ctx
             .api_key
             .resolve_scheduler_pool_scope(acq.origin_pool_id);
-        let mut allowed_node_keys: Vec<NodeKey> = if acq.panel_diagnostics
+        let mut allowed_node_keys: Vec<NodeKey> = if acq.ctx.api_key.has_resource_scope()
+            || acq.panel_diagnostics
             || pool_binding_mode == PoolBindingMode::StrictPool
             || !allowed_pool_ids.is_empty()
         {
@@ -1069,6 +1133,7 @@ impl FailoverRunner {
             origin_pool_id: acq.origin_pool_id.clone(),
             jev_downgrade_pool_id: acq.jev_downgrade_pool_id.cloned(),
             api_key_scope: ApiKeyScope {
+                resource_routes: Vec::new(),
                 image_model_ids: None,
                 api_key_id: acq.ctx.api_key.id.clone(),
                 pool_binding_mode,
@@ -1095,7 +1160,12 @@ impl FailoverRunner {
             session_id_source: acq.effective_session_id_source.cloned(),
             raw_session_id: acq.raw_session_id.map(Into::into),
             parent_session_id: acq.effective_parent_session_id.cloned(),
-            is_ephemeral_probe: acq.is_ephemeral_probe,
+            is_ephemeral_probe: acq.is_ephemeral_probe
+                || acq.panel_diagnostics
+                    && acq
+                        .pinned_node_key
+                        .as_ref()
+                        .is_some_and(|key| self.engine().uses_gemini_model_test(key)),
             no_queue: disable_queue,
             is_admin_diagnostic: acq.panel_diagnostics,
             pin_node_key: acq.pinned_node_key.cloned(),
@@ -1125,6 +1195,44 @@ impl FailoverRunner {
                     .min(u64::MAX as u128) as u64,
             ),
         };
+        let overlay = self
+            .fleet_store()
+            .scope_overlay()
+            .and_then(|ext| ext.resolve(&acq.ctx.api_key, &self.engine().config_snapshot().raw));
+        if let Some(overlay) = overlay {
+            overlay.narrow(&mut req.api_key_scope);
+        }
+        if acq.ctx.api_key.has_resource_scope() {
+            let snapshot = self.engine().config_snapshot();
+            // A trusted account pool cannot move an existing file or Response to another slot.
+            if let (Some(pin), Some(pool)) = (
+                acq.codex_slot_pin,
+                acq.jev_downgrade_pool_id
+                    .and_then(|id| snapshot.get_pool(id)),
+            ) {
+                req.exclude_nodes.extend(
+                    pool.members
+                        .iter()
+                        .filter(|m| m.node_key != *pin)
+                        .map(|m| m.node_key.clone()),
+                );
+            }
+            let requested = acq
+                .ctx
+                .headers
+                .get("x-vm2api-pool")
+                .and_then(|v| v.to_str().ok());
+            let routes = acq.ctx.api_key.resource_routes(
+                &snapshot.raw,
+                requested,
+                Some(acq.model_family),
+                acq.gemini_transport_override == Some(GeminiTransportOverride::GoogleAiPlanOnly),
+            );
+            (req.origin_pool_id, req.api_key_scope) = acq
+                .ctx
+                .api_key
+                .resource_scheduler_scope(routes, req.api_key_scope);
+        }
         req.continuing_node_keys = resolve_continuing_node_keys_for_family(
             self.engine(),
             acq.has_stable_scheduler_session,

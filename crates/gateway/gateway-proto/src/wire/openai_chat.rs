@@ -581,6 +581,13 @@ fn extract_chat_facts_streaming(
 
 fn parse_chat_full(raw: &[u8], headers: &HeaderMap) -> Result<NormalizedFlatRequest, WireError> {
     let body: Value = serde_json::from_slice(raw)?;
+    parse_chat_dom(&body, headers)
+}
+
+pub(crate) fn parse_chat_dom(
+    body: &Value,
+    headers: &HeaderMap,
+) -> Result<NormalizedFlatRequest, WireError> {
     let raw_obj = body.as_object().ok_or_else(|| {
         WireError::InvalidRequest("OpenAI Chat body must be a JSON object".into())
     })?;
@@ -787,7 +794,7 @@ fn parse_chat_full(raw: &[u8], headers: &HeaderMap) -> Result<NormalizedFlatRequ
 
     preview.apply_to(&mut facts);
     facts.client_origin = detect_non_cc_client_origin(headers, &facts.system_preview);
-    if is_agy_cli_identity_text(&facts.system_preview) {
+    if !facts.client_origin.is_agy_cli() && is_agy_cli_identity_text(&facts.system_preview) {
         facts.client_origin = ClientOrigin::AgyCli { version: None };
     }
     facts.session_key = body_session.or_else(|| extract_header_session_key(headers));

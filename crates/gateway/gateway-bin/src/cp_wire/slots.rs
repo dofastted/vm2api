@@ -86,6 +86,8 @@ pub struct SlotPlane {
     pub probe: std::sync::OnceLock<Arc<vm2_proxyprobe::probe::ProbeLoop>>,
     /// MISC2 (A16): the kernel watchdog's fault table and restart budget for slot diagnosis.
     pub kernel_watch: std::sync::OnceLock<KernelWatchView>,
+    /// Shared watchdog port (`Holds` + attached `KernelWatchView`) for C2 reconciler parity.
+    pub watchdog_port: Arc<HoldsWatchdog>,
     /// `syncNodeLocalEgress` (activation task + `onNodesChanged`).
     pub local_egress: Arc<LocalEgressSync>,
     /// RFPUB: late-attached `HostCredentialsService::refresh_publisher()` (`ClusterRefreshPublisher`,
@@ -95,6 +97,7 @@ pub struct SlotPlane {
 }
 
 /// What `diagnoseSlotServices`' `watchdogCheck` reads (`kernelFaults`, `watchdog.restartsInWindow`).
+#[derive(Clone)]
 pub struct KernelWatchView {
     pub faults: Arc<vm2_slotjobs::common::KernelFaults>,
     pub watchdog: std::sync::Weak<vm2_slotjobs::watchdog::KernelWatchdog>,
@@ -141,10 +144,9 @@ impl ProxyExit {
         let run = move || {
             let handle = tokio::runtime::Handle::current();
             handle.block_on(async move {
-                let mut ctl = svc.ctl.lock().await;
-                let before = ctl.pool.rows().to_vec();
+                let mut ctl = svc.write_pool().await;
                 let out = f(&mut ctl);
-                if ctl.pool.rows() != before.as_slice() {
+                if ctl.rows_changed() {
                     if let Err(e) = svc
                         .persistence
                         .save(ctl.pool.rows(), &ctl.pool.config)
@@ -169,6 +171,10 @@ impl ExitPort for ProxyExit {
     ) -> Result<Option<ExitAudit>, ControlError> {
         let fb = self.allow_platform_fallback;
         self.with(|c| c.boot(vm_id, kind, owner, fb))
+    }
+    fn check_boot(&self, vm_id: &str, owner: Option<&str>) -> Result<(), ControlError> {
+        let fb = self.allow_platform_fallback;
+        self.with(|c| c.check_boot(vm_id, owner, fb))
     }
     fn create_exit(
         &self,
@@ -317,21 +323,65 @@ impl SchedulerPort for EngineSchedulerPort {
     fn reset_session_state(&self, _vm_id: &str, _account_id: Option<&str>, _epoch: Option<f64>) {}
 }
 
-/// The lifecycle's watchdog hooks on the S9 [`Holds`] the watchdog itself reads.
-pub struct HoldsWatchdog(pub Arc<Holds>);
+/// The lifecycle's watchdog hooks on the S9 [`Holds`] + live [`KernelWatchView`] (faults &
+/// watchdog restart/retry/probe state) so C2 scans and clears complete watchdog state (`P1-A`).
+pub struct HoldsWatchdog {
+    pub holds: Arc<Holds>,
+    pub watch: Arc<std::sync::OnceLock<KernelWatchView>>,
+}
+
+impl HoldsWatchdog {
+    pub fn new(holds: Arc<Holds>) -> Self {
+        Self {
+            holds,
+            watch: Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+}
 
 impl WatchdogPort for HoldsWatchdog {
     fn hold(&self, vm_id: &str, tag: &str) {
-        self.0.hold_now(vm_id, tag);
+        self.holds.hold_now(vm_id, tag);
     }
     fn release(&self, vm_id: &str, tag: &str) {
-        self.0.release(vm_id, tag);
+        self.holds.release(vm_id, tag);
     }
-    fn reset(&self, _vm_id: &str) -> bool {
+    fn reset(&self, vm_id: &str) -> bool {
+        if let Some(w) = self.watch.get() {
+            if let Some(wd) = w.watchdog.upgrade() {
+                return wd.reset(vm_id);
+            }
+            return w.faults.delete(vm_id);
+        }
         false
     }
     fn release_install_hold(&self, vm_id: &str) {
-        self.0.release(vm_id, "kernel_install");
+        self.holds.release(vm_id, "kernel_install");
+    }
+    fn tracked_ids(&self) -> Vec<String> {
+        let mut ids: std::collections::BTreeSet<String> =
+            self.holds.tracked_ids().into_iter().collect();
+        if let Some(w) = self.watch.get() {
+            ids.extend(w.faults.tracked_ids());
+            if let Some(wd) = w.watchdog.upgrade() {
+                ids.extend(wd.tracked_ids());
+            }
+        }
+        ids.into_iter().collect()
+    }
+    fn forget(&self, vm_id: &str) -> bool {
+        let mut changed = self.holds.forget(vm_id);
+        if let Some(w) = self.watch.get() {
+            if w.faults.delete(vm_id) {
+                changed = true;
+            }
+            if let Some(wd) = w.watchdog.upgrade()
+                && wd.forget(vm_id)
+            {
+                changed = true;
+            }
+        }
+        changed
     }
 }
 
@@ -371,6 +421,13 @@ impl PanelPort for HostPanelPort {
         if let Some(s) = self.schedule.read().as_ref() {
             s.remove(vm_id);
         }
+    }
+    fn test_schedule_vm_ids(&self) -> Vec<String> {
+        self.schedule
+            .read()
+            .as_ref()
+            .map(|s| s.saved_vm_ids())
+            .unwrap_or_default()
     }
     fn active_cleared(&self) {
         if let Some(cb) = self.on_active_cleared.get() {
@@ -759,6 +816,10 @@ impl vm2_cluster::manager::ManagerHooks for NodeSlots {
         self.role.is_leader()
     }
 
+    fn handover_overlap(&self) -> bool {
+        self.role.is_overlap()
+    }
+
     fn assert_node_editable(&self, node_id: &str) -> vm2_cluster::error::ClusterResult<()> {
         let slot_busy = self
             .lifecycle
@@ -804,6 +865,7 @@ pub fn slot_payload_source(
 pub struct ClusterFacts {
     pub images: Arc<vm2_cluster::node_images::SlotImageJobs>,
     pub allow_tcg: bool,
+    pub host_memory: Option<Arc<vm2_slotjobs::host_memory::HostMemoryPressure>>,
 }
 
 impl vm2_panel::handlers::cluster_manager::PreflightFacts for ClusterFacts {
@@ -819,9 +881,20 @@ impl vm2_panel::handlers::cluster_manager::PreflightFacts for ClusterFacts {
     fn allow_tcg(&self) -> bool {
         self.allow_tcg
     }
-    fn memory_pressure(&self, _node_id: &str) -> Value {
-        Value::Null
+    fn memory_pressure(&self, node_id: &str) -> Value {
+        host_memory_pressure_of(self.host_memory.as_deref(), node_id)
     }
+}
+
+/// `hostMemoryPressureOf(node.id)`: `{ level, ratio }` once the node was sampled, else null.
+fn host_memory_pressure_of(
+    hm: Option<&vm2_slotjobs::host_memory::HostMemoryPressure>,
+    node_id: &str,
+) -> Value {
+    hm.and_then(|hm| hm.pressure_of(node_id)).map_or(
+        Value::Null,
+        |(level, ratio)| serde_json::json!({ "level": level.as_str(), "ratio": ratio }),
+    )
 }
 
 /// vm2-slot's local KVM probe for the cluster's local status (`probeLocalKvm`, non-nested host
@@ -928,12 +1001,11 @@ pub async fn release_exits_of_binned_slots(trash: &SlotTrash, proxies: &ProxySer
     if gone.is_empty() {
         return;
     }
-    let mut ctl = proxies.ctl.lock().await;
-    let before = ctl.pool.rows().to_vec();
+    let mut ctl = proxies.write_pool().await;
     for id in &gone {
         ctl.pool.pool.unbind_vm(id);
     }
-    if ctl.pool.rows() == before.as_slice() {
+    if !ctl.rows_changed() {
         return;
     }
     tracing::warn!(ids = ?gone, "[slots] exit rows still listed deleted slots; released");
@@ -959,6 +1031,25 @@ pub struct SlotAssembleInputs<'a> {
     pub leader: bool,
 }
 
+fn pg_mirror(store: &Store, root: String, clock: Arc<dyn SlotClock>) -> PgVmMirror {
+    let pool = store.db().pool(vm2_store::pool::PoolRole::Write).clone();
+    let store = store.clone();
+    PgVmMirror::new(
+        pool,
+        root,
+        clock,
+        None,
+        Arc::new(move |id| {
+            let store = store.clone();
+            Box::pin(async move {
+                let change = store.vms().remove(&id).await.map_err(|e| e.to_string())?;
+                change.publish(store.cache().as_ref());
+                Ok(())
+            })
+        }),
+    )
+}
+
 /// Build the slot control plane (see module docs). `leader` runs the startup reconcile.
 pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
     let env = i.env;
@@ -974,12 +1065,7 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
             vm2_slot::identity::custom_spec::computer_specs_root(&root, &slot_env(env)),
         ),
     );
-    let mirror = Arc::new(PgVmMirror::new(
-        store.db().pool(vm2_store::pool::PoolRole::Write).clone(),
-        root.clone(),
-        clock.clone(),
-        None,
-    ));
+    let mirror = Arc::new(pg_mirror(store, root.clone(), clock.clone()));
     // H11: Node's `initVmDbSync` → `setVmWriteHook` (vm-db-sync.mjs:544-548): every slot-record
     // write is queued for the PG `vms` row, each flush ends with `notifyDbTablesMutated(['vms'])`
     // (the store's cache routing). Installed on the plane's store and as the process hook (stores
@@ -1151,6 +1237,7 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
     });
     let panel_port = Arc::new(HostPanelPort::default());
     let _ = panel_port.on_active_cleared.set(i.on_resync.clone());
+    let watchdog_port = Arc::new(HoldsWatchdog::new(holds.clone()));
     let lifecycle = SlotLifecycle::new(Deps {
         project_root: root.clone(),
         store: vm_store.clone(),
@@ -1164,10 +1251,10 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         events: Arc::new(TrackerSink(tracker.clone())),
         scheduler: Arc::new(EngineSchedulerPort {
             engine: i.sched,
-            on_resync: i.on_resync,
+            on_resync: i.on_resync.clone(),
             release_slot: super::p6r::registry_release(store.clone()),
         }),
-        watchdog: Arc::new(HoldsWatchdog(holds.clone())),
+        watchdog: watchdog_port.clone(),
         credentials: Arc::new(FileCredentials {
             project_root: project_root.clone(),
         }),
@@ -1192,6 +1279,7 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         executor.bin = bin;
     }
     executor.publisher = Arc::new(crate::cp_wire::console::MirroringRefreshPublisher {
+        on_resync: i.on_resync,
         vm_store: vm_store.clone(),
         mirror: crate::cp_wire::console::RefreshMirror {
             lifecycle: tracker.clone(),
@@ -1231,6 +1319,7 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         probe_net,
         probe: std::sync::OnceLock::new(),
         kernel_watch: std::sync::OnceLock::new(),
+        watchdog_port,
         local_egress,
         refresh_publisher,
     })
@@ -1272,6 +1361,142 @@ pub(crate) fn refresh_worker_bin<'a>(get: impl Fn(&str) -> Option<&'a str>) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pg_mirror_delete_and_retry_clear_slot_state_before_id_reuse() {
+        use vm2_slot::lifecycle::VmPgMirror;
+        let Ok(url) = std::env::var("TEST_PG_URL").or_else(|_| std::env::var("VM2API_TEST_PG_URL"))
+        else {
+            return;
+        };
+        let schema = format!("mirror_{}", uuid::Uuid::new_v4().simple());
+        let root = std::env::temp_dir().join(&schema);
+        let admin = gateway_store::build_pg_pool(&url, 1).unwrap();
+        let admin = admin.get().await.unwrap();
+        admin
+            .batch_execute(&format!("CREATE SCHEMA {schema}"))
+            .await
+            .unwrap();
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let url = format!("{url}{sep}options=-csearch_path%3D{schema}");
+        vm2_store::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(url.clone()),
+                ..Default::default()
+            },
+            &vm2_store::migrations::MigrateOptions {
+                source: vm2_store::migrations::MigrationSource::Embedded,
+                lock_scope: vm2_store::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let pool = gateway_store::build_pg_pool(&url, 2).unwrap();
+        let store = Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let mirror = pg_mirror(
+            &store,
+            root.to_string_lossy().into_owned(),
+            Arc::new(SlotSystemClock),
+        );
+        let db = pool.get().await.unwrap();
+        db.batch_execute("INSERT INTO vm_pools(id,name,created_at,updated_at) VALUES ('p','p','now','now');
+            INSERT INTO scheduler_pools(id,slug,name,config_version,created_at,updated_at) VALUES ('p','p','p',1,'now','now');").await.unwrap();
+        for version in 2..=3 {
+            db.batch_execute("INSERT INTO vms(id,vm_json) VALUES ('v','{}');
+                INSERT INTO vm_pool_members(pool_id,vm_id,created_at) VALUES ('p','v','now');
+                INSERT INTO account_runtime(account_id,vm_id,updated_at) VALUES ('a','v','now');
+                INSERT INTO sticky_sessions(key,vm_id) VALUES ('k','v');
+                INSERT INTO scheduler_pool_members(pool_id,node_type,node_id,created_at,updated_at) VALUES ('p','codex_vm','v','now','now');
+                INSERT INTO scheduler_node_penalties(node_type,node_id,reason,cooldown_until_ms,updated_at) VALUES ('codex_vm','v','quota',10,'now');
+                INSERT INTO scheduler_sticky_bindings(scope_kind,pool_id,model_family,identity_id,node_type,node_id,bound_at_ms,last_seen_ms,expires_at_ms) VALUES ('machine','p','m','i','codex_vm','v',1,1,10);
+                INSERT INTO codex_slot_runtime(vm_id,updated_at) VALUES ('v','now');").await.unwrap();
+            if version == 2 {
+                mirror.delete("v").await.unwrap();
+            } else {
+                db.batch_execute("ALTER TABLE sticky_sessions RENAME TO unavailable")
+                    .await
+                    .unwrap();
+                assert!(mirror.delete("v").await.is_err());
+                assert_eq!(mirror.pending_deletes(), ["v"]);
+                assert!(
+                    db.query_opt("SELECT 1 FROM codex_slot_runtime WHERE vm_id='v'", &[])
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+                db.batch_execute("ALTER TABLE unavailable RENAME TO sticky_sessions")
+                    .await
+                    .unwrap();
+                assert!(mirror.retry_pending().await.is_empty());
+            }
+            assert!(
+                store
+                    .vms()
+                    .list_d1_child_refs()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|(_, id, _)| id != "v")
+            );
+            assert!(db.query_opt("SELECT 1 FROM vms WHERE id='v' UNION SELECT 1 FROM codex_slot_runtime WHERE vm_id='v'", &[]).await.unwrap().is_none());
+            let row = db
+                .query_one(
+                    "SELECT config_version::int FROM scheduler_pools WHERE id='p'",
+                    &[],
+                )
+                .await
+                .unwrap();
+            assert_eq!(row.get::<_, i32>(0), version);
+        }
+        db.batch_execute("DROP TABLE codex_slot_runtime")
+            .await
+            .unwrap();
+        mirror.delete("v").await.unwrap();
+        admin
+            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// `GET /api/panel/cluster/nodes` field parity: Node's `_view` carries
+    /// `memory_pressure: hostMemoryPressureOf(node.id)` = `{ level, ratio }` of a sampled node
+    /// (null before the first sample); Rust always answered null.
+    #[test]
+    fn cluster_node_memory_pressure_reports_the_sampled_level_and_ratio() {
+        use vm2_slot::jscompat_local::json::JsValue;
+        struct NoNodes;
+        impl vm2_slotjobs::world::NodeHooks for NoNodes {}
+        let routing: Arc<JsValue> = Arc::new(vm2_slot::json_bridge::from_serde(&json!({
+            "host_memory_pressure": { "enabled": true }
+        })));
+        let hm = vm2_slotjobs::host_memory::HostMemoryPressure::new(
+            Arc::new(move || routing.clone()),
+            Arc::new(|| None),
+            Arc::new(NoNodes),
+            Arc::new(|| 1_800_000_000_000),
+        );
+        let cfg = hm.config();
+        hm.sample("node-a", 100.0, 5.0, 1_800_000_000_000, &cfg);
+        assert_eq!(
+            host_memory_pressure_of(Some(&hm), "node-a"),
+            json!({ "level": "critical", "ratio": 0.05 })
+        );
+        assert_eq!(
+            host_memory_pressure_of(Some(&hm), "node-unsampled"),
+            Value::Null
+        );
+        assert_eq!(host_memory_pressure_of(None, "node-a"), Value::Null);
+    }
 
     #[test]
     fn file_credentials_checks_codex_credentials_and_flags() {
@@ -1329,6 +1554,46 @@ mod tests {
         )
         .unwrap();
         assert!(fc.has_schedulable_credential(&claude_obj));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn node_slots_forwards_role_overlap_and_leader_state() {
+        use vm2_cluster::manager::ManagerHooks;
+        use vm2_core::role::Role as Vm2Role;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kin-slots-overlap-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let role = Arc::new(RoleCell::new(Vm2Role::Standby));
+        let hooks = NodeSlots {
+            vm_store: Arc::new(VmStore::new(
+                dir.to_string_lossy().into_owned(),
+                Arc::new(SlotSystemClock),
+            )),
+            role: Arc::clone(&role),
+            on_resync: Arc::new(|_| {}),
+            lifecycle: std::sync::OnceLock::new(),
+            images: std::sync::OnceLock::new(),
+            local_egress: std::sync::OnceLock::new(),
+        };
+
+        assert!(!hooks.is_leader());
+        assert!(!hooks.handover_overlap());
+
+        // SIGUSR2 enters overlap before promoting to Leader.
+        role.set_overlap(true);
+        role.set_role(Vm2Role::Leader);
+        assert!(hooks.is_leader());
+        assert!(hooks.handover_overlap());
+
+        // SIGHUP clears overlap once old peer has exited.
+        role.set_overlap(false);
+        assert!(hooks.is_leader());
+        assert!(!hooks.handover_overlap());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

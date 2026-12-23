@@ -407,6 +407,23 @@ export function slotDisplayTitle(
   return String(vm?.id || '').trim() || '未绑定账号'
 }
 
+/**
+ * 列表里看得见的名称：邮箱 → 自定义名 → 没有编号可用时的 ID → 「空槽 / 未绑定邮箱」。
+ * 编号由旁边的编号标签显示，这里不写，关掉「显示编号」后才真的看不到。
+ */
+export function slotListName(vm: Vm): string {
+  const own = slotRawEmail(vm) || slotCustomName(vm)
+  if (own) return own
+  if (!slotCodeOf(vm) && vm.id && !isAutoSlotName(vm.id)) return vm.id
+  return slotUnboundLabel(vm)
+}
+
+/** 名称的悬停提示：编号、邮箱、自定义名和 ID 都写全。 */
+export function slotListTip(vm: Vm): string {
+  const parts = [slotCodeOf(vm), slotRawEmail(vm), slotCustomName(vm), vm.id]
+  return Array.from(new Set(parts.filter(Boolean))).join(' · ')
+}
+
 /** 卡片 / 表格用：本地段优先，域名过长只留尾标。完整地址走 title。 */
 export function compactEmail(email: string, max = 22): string {
   const value = String(email || '').trim()

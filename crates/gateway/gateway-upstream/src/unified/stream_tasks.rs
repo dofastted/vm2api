@@ -13,13 +13,13 @@ use super::{
     GeminiLineageInflightGuard, GeminiSessionAcp, GeminiSessionPresetStore,
     GeminiToolContinuationEntry, GeminiToolContinuationStore, GeminiTurnLogAction,
     GenericStreamMaskState, HeaderMap, Instant, KeepaliveTarget, LeaseGuard, LogSink,
-    ParsedInbound, PersonaHideConfig, PersonaResponseMaskConfig, PreviousResponseStore,
-    PriceCatalog, ProtoCacheTtl, QuotaHeaders, RawAttemptTelemetry, ReleaseOutcome,
-    ResolvedRequestLog, RiskPrincipal, SchedulerEngine, SidebandObservabilitySink, SseMode,
-    SseRedactionRestorer, SseStreamProcessor, StreamKeepalive, StreamOutcome, SystemDirective,
-    TargetChannel, ToolContinuationRecord, UnifiedInflightGuard, UnifiedRawStream,
-    UnifiedRequestContext, UnifiedUsageLogMeta, UpstreamRefusalRememberInput, Utf8SseFrameDecoder,
-    Value, VmRuntimeRecord, advisor_usage_from_iterations_json, append_collected_blocks_to_items,
+    PersonaHideConfig, PersonaResponseMaskConfig, PreviousResponseStore, PriceCatalog,
+    ProtoCacheTtl, QuotaHeaders, RawAttemptTelemetry, ReleaseOutcome, ResolvedRequestLog,
+    RiskPrincipal, SchedulerEngine, SidebandObservabilitySink, SseMode, SseRedactionRestorer,
+    SseStreamProcessor, StreamKeepalive, StreamOutcome, SystemDirective, TargetChannel,
+    ToolContinuationRecord, UnifiedInflightGuard, UnifiedRawStream, UnifiedRequestContext,
+    UnifiedUsageLogMeta, UpstreamRefusalRememberInput, Utf8SseFrameDecoder, Value, VmRuntimeRecord,
+    advisor_usage_from_iterations_json, append_collected_blocks_to_items,
     apply_persona_hide_to_flat_usage, clear_gemini_continuation_ids,
     collect_response_custom_call_ids, collect_response_namespaced_tools,
     committed_stream_log_outcome, encode_stream_events, enqueue_client_cancelled_usage_log,
@@ -30,6 +30,7 @@ use super::{
 };
 
 pub(super) struct RawSseStreamTaskArgs {
+    pub(super) history: Option<crate::tool_history::Pending>,
     pub(super) stream_inflight: Option<Arc<dyn std::any::Any + Send + Sync>>,
     pub(super) inflight_guard: UnifiedInflightGuard,
     pub(super) log_engine: Arc<SchedulerEngine>,
@@ -78,7 +79,7 @@ pub(super) struct RawSseStreamTaskArgs {
     pub(super) risk_platform: Option<&'static str>,
     pub(super) pre_dispatch: Arc<dyn gateway_risk::PreDispatchGate>,
     pub(super) risk_principal: RiskPrincipal,
-    pub(super) inbound_clone: Arc<ParsedInbound>,
+    pub(super) inbound_json: Option<Arc<Value>>,
     pub(super) resume_session_key_clone: Option<String>,
     pub(super) slot_id_str: String,
     pub(super) outbound_epoch_str: String,
@@ -96,6 +97,7 @@ pub(super) struct RawSseStreamTaskArgs {
 
 pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
     let RawSseStreamTaskArgs {
+        history,
         stream_inflight,
         inflight_guard,
         log_engine,
@@ -143,7 +145,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         risk_platform,
         pre_dispatch,
         risk_principal,
-        inbound_clone,
+        inbound_json,
         resume_session_key_clone,
         slot_id_str,
         outbound_epoch_str,
@@ -231,7 +233,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                             Some(CancelledUsageBilling {
                                 auth_store: &auth_store,
                                 price_catalog: &price_catalog,
-                                inbound_json: inbound_clone.raw_json(),
+                                inbound_json: inbound_json.as_deref(),
                                 target_channel,
                                 observed_usage: Some(&telemetry.observed_usage),
                                 extra_billing: Some(&telemetry.observed_extra_billing),
@@ -280,7 +282,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                     Some(CancelledUsageBilling {
                         auth_store: &auth_store,
                         price_catalog: &price_catalog,
-                        inbound_json: inbound_clone.raw_json(),
+                        inbound_json: inbound_json.as_deref(),
                         target_channel,
                         observed_usage: Some(&telemetry.observed_usage),
                         extra_billing: Some(&telemetry.observed_extra_billing),
@@ -347,7 +349,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                         Some(CancelledUsageBilling {
                             auth_store: &auth_store,
                             price_catalog: &price_catalog,
-                            inbound_json: inbound_clone.raw_json(),
+                            inbound_json: inbound_json.as_deref(),
                             target_channel,
                             observed_usage: Some(&telemetry.observed_usage),
                             extra_billing: Some(&telemetry.observed_extra_billing),
@@ -420,6 +422,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
     {
         read.finish(usage);
     }
+    let raw_history_usage = usage;
     if let Some(ref hide_cfg) = raw_persona_hide {
         apply_persona_hide_to_flat_usage(&mut usage, hide_cfg);
     }
@@ -448,7 +451,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         {
             let allow_device_ban = refusal_marker != "refusal:reasoning_extraction"
                 || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
-            let refusal_body = inbound_clone.raw_json().unwrap_or(&Value::Null);
+            let refusal_body = inbound_json.as_deref().unwrap_or(&Value::Null);
             let refusal_hdrs = flatten_headers_lowercase(&ctx_clone.headers);
             let _ = pre_dispatch
                 .remember_upstream_refusal_body(&UpstreamRefusalRememberInput {
@@ -497,6 +500,11 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         }
         // Report per-hop TTFT to scheduler quality stats so queue wait and earlier retries do not
         // penalize the node that served the stream.
+        if outcome.as_ref().is_some_and(|o| o.terminal_verified)
+            && let Some(ticket) = history
+        {
+            ticket.commit(raw_history_usage);
+        }
         let _ = lease_guard.release_ok(Some(raw_hop_first_byte_ms.max(0) as u64), None, quota_hdrs);
     }
 
@@ -576,7 +584,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         &price_catalog,
         observability.as_ref(),
         &ctx_clone,
-        inbound_clone.raw_json(),
+        inbound_json.as_deref(),
         &req_model_str,
         &up_model_str,
         &slot_id_str,
@@ -623,6 +631,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
 }
 
 pub(super) struct DecodedStreamTaskArgs {
+    pub(super) history: Option<crate::tool_history::Pending>,
     pub(super) stream_inflight: Option<Arc<dyn std::any::Any + Send + Sync>>,
     pub(super) up_stream: UnifiedRawStream,
     pub(super) inflight_guard: UnifiedInflightGuard,
@@ -693,7 +702,7 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) risk_platform: Option<&'static str>,
     pub(super) pre_dispatch: Arc<dyn gateway_risk::PreDispatchGate>,
     pub(super) risk_principal: RiskPrincipal,
-    pub(super) inbound_clone: Arc<ParsedInbound>,
+    pub(super) inbound_json: Option<Arc<Value>>,
     pub(super) quota_hdrs: Option<QuotaHeaders>,
     pub(super) resume_session_key_clone: Option<String>,
     pub(super) slot_id_str: String,
@@ -1002,6 +1011,7 @@ async fn drain_codex_on_cancel(ctx: CodexCancelDrainCtx<'_>, mut forward_to_down
 
 pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     let DecodedStreamTaskArgs {
+        history,
         stream_inflight,
         up_stream,
         inflight_guard,
@@ -1071,7 +1081,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         risk_platform,
         pre_dispatch,
         risk_principal,
-        inbound_clone,
+        inbound_json,
         quota_hdrs,
         resume_session_key_clone,
         slot_id_str,
@@ -1141,7 +1151,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             Some(CancelledUsageBilling {
                 auth_store: &auth_store,
                 price_catalog: &price_catalog,
-                inbound_json: inbound_clone.raw_json(),
+                inbound_json: inbound_json.as_deref(),
                 target_channel,
                 observed_usage: Some(observed_usage),
                 extra_billing: Some(observed_extra),
@@ -1409,6 +1419,15 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                             {
                                 truncated = true;
                                 break;
+                            }
+                            // A search may publish its second billable step after thinking has
+                            // started. Keep pending cross-frame matches and replace the estimate.
+                            if ev_name.as_deref() == Some("kin_prompt_mask")
+                                && let Some((hide, mask)) =
+                                    super::response_stream::kernel_prompt_audit(&decoder)
+                            {
+                                mask_state.hide_cfg = hide.cloned();
+                                mask_state.mask_cfg = mask.cloned();
                             }
                         }
                     } else if decoder.is_gemini() {
@@ -1716,6 +1735,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     {
         read.finish(mask_state.raw_usage);
     }
+    let raw_history_usage = mask_state.raw_usage;
     let mut billed_usage = mask_state.into_billed_usage();
     if limiter_triggered && usage.output_tokens.is_some() {
         billed_usage.output_tokens = usage.output_tokens;
@@ -1808,7 +1828,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         {
             let allow_device_ban = refusal_marker != "refusal:reasoning_extraction"
                 || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
-            let refusal_body = inbound_clone.raw_json().unwrap_or(&Value::Null);
+            let refusal_body = inbound_json.as_deref().unwrap_or(&Value::Null);
             let refusal_hdrs = flatten_headers_lowercase(&ctx_clone.headers);
             let _ = pre_dispatch
                 .remember_upstream_refusal_body(&UpstreamRefusalRememberInput {
@@ -1869,6 +1889,9 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 &outbound_epoch_str,
                 mid,
             );
+        }
+        if !limiter_triggered && let Some(ticket) = history {
+            ticket.commit(raw_history_usage);
         }
         let _ = lease_guard.release_ok(
             release_ttft_from_first_token(hop_first_token_ms),
@@ -1951,7 +1974,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 &price_catalog,
                 observability.as_ref(),
                 &ctx_clone,
-                inbound_clone.raw_json(),
+                inbound_json.as_deref(),
                 &req_model_str,
                 &up_model_str,
                 &slot_id_str,

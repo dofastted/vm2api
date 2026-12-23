@@ -382,7 +382,7 @@ H1 删除已绑定槽时，控制面保留最小私有回收记录，只有严�
 
 ### OpenAI 传输与隐私
 
-设置页的「调度 → OpenAI」和「槽位 → OpenAI」进入同一个 `#/settings/openai` 页面。GPT 协议、客户端准入、目录版本及全局配额集中在这里；Claude 配置仍在原页。保存使用现有 `PUT /api/panel/routing`。
+OpenAI 的配置在「设置 → OpenAI」（`#/settings/openai-scheduler`）。GPT 协议、客户端准入、目录版本及全局配额集中在这里；Claude 配置在「设置 → Anthropic」。保存使用现有 `PUT /api/panel/routing`。
 
 | 字段 | 默认 | 生效范围 |
 |------|------|----------|
@@ -417,7 +417,7 @@ H1 删除已绑定槽时，控制面保留最小私有回收记录，只有严�
 
 `failover.stream_idle_timeout_ms`（毫秒，30 秒–60 分钟，默认 180 秒）：上游流连续无事件即判超时；网关流路径、各槽 `kernel.json` 的 `idle_timeout_seconds` 与 job 看门狗共用。优先级：面板该字段 → 启动时写入 `cfg.limits.stream_idle_timeout_ms` → 控制面 `.env` 的 `KIN_STREAM_IDLE_TIMEOUT` → 180 秒。保存后热写各槽 `kernel.json`；运行中 kernel 在无任务时自动重启以读取新看门狗值。
 
-Claude 号池的 `failover.max_accounts_per_request` 由 Web「号池 → 重试 → 单请求账号总数」设置，范围 `1–3`，默认 `3`，包含首号。单请求实际执行过的不同账号数达到上限后，不再申请新账号租约，保留最后一次错误；没执行的准入失败不计入。旧配置的 `0`、缺省或非法值按 `3` 执行，超过 `3` 的旧值也限制为 `3`；面板保存超范围值返回 HTTP 400 `invalid_failover_account_cap`。`max_account_switches` 同时作为严格的切号次数上限，未试账号不能绕过它；账号总数限制先到即停。同号重试仍受独立预算限制。上游 `refusal_guard` 拦截直接返回，不修复重试、不切号、不冷却账号。无配额、模型或重试时间证据的上游 429 不直接冷却账号或 Fable；同一请求在两个账号收到此类 429 时保留上游错误并停止调度。
+Claude 号池的 `failover.max_accounts_per_request` 由 Web「设置 → Anthropic → 调度 → 详细设置 → 重试 → 一次请求最多用几个账号」设置，范围 `1–16`，默认 `4`，包含首号。单请求实际执行过的不同账号数达到上限后，不再申请新账号租约，保留最后一次错误；没执行的准入失败不计入。旧配置的 `0`、缺省或非法值按 `max_account_switches` 加 1 执行（最多 `16`），两项都没有时为 `4`，超过 `16` 的旧值限制为 `16`；面板保存超范围值返回 HTTP 400 `invalid_vendor_config`。`max_account_switches` 同时作为严格的切号次数上限，未试账号不能绕过它；账号总数限制先到即停。同号重试仍受独立预算限制。上游 `refusal_guard` 拦截直接返回，不修复重试、不切号、不冷却账号。无配额、模型或重试时间证据的上游 429 不直接冷却账号或 Fable；同一请求在两个账号收到此类 429 时保留上游错误并停止调度。
 
 `compatibility.persona_preset`（`official` / `official_full` / `zero` / `custom`，缺省 `official_full`）是 Claude 系统提示词的唯一权威配置（SSOT），统一作用于 `cli-node`、CRAG V4 及直连路径，并按 `prompt_spec` v1 IR 编译投递给各内核。旧键 `compatibility.crag_persona_preset` 已废弃（仅保留读写兼容，保存 `persona_preset` 时自动清理旧键漂移）。`official`（官方提示词）默认仅注入计费头与官方身份句（核心提示词 `harness`、行为指引 `guidance`、环境注入 `env` 均默认关闭并可独立开关）；`official_full`（完整官方提示词）保持完整官方逻辑；`zero`（0注入）将官方身份句写入计费头（默认 `prompt=<You are Claude Code, Anthropic's official CLI for Claude.>`，支持通过 `compatibility.zero_billing_key` / `zero_billing_format`（`angle` / `bare`）/ `zero_billing_value` 或 `persona_templates.zero` 外部热配置并通过 `prompt_spec.identity.{billing_key,billing_format,text}` 下发至闭源内核，无需重编内核）、剔除 `system[]` 中的官方身份句并原样保留调用方业务 `system`。保存 `persona_preset` 和 `cache_ttl`（`5m` / `1h`）后投影到每个 Claude 槽的 `vms/<id>/run/kernel.json`：`persona_preset`、`system_layout`（`zero`→`zero`，其余→`identity`）、`default_cache_ttl`。响应 `kernel_persona.updated` 是本次字节有变化的槽数。`PATCH /vms/:id` 的 `timezone` / `timezone_follow_proxy` 另把 `timezone` 热写进该槽 `kernel.json`，`timezone_sync.kernel_hot` 表示文件有变化。容器 `TZ` 不在这次写入里。Codex 槽不写。
 
@@ -428,9 +428,9 @@ Claude 号池的 `failover.max_accounts_per_request` 由 Web「号池 → 重试
 `compatibility.cc_entrypoint`（`cli` / `sdk-cli`，缺省 `cli`）：OAuth 请求的 Node 协议清洗与 worker envelope 每次读取当前配置，UA 入口覆盖槽位身份中旧的 `sdk-cli` / `cli`，版本仍由槽位身份 / 代码 pin 提供。网关生成的 billing 使用同一入口，调用方已有 billing 不改写；Setup Token / API Key 的 inference-only UA 不变。保存同时投影到 Claude 槽的 `kernel.json.cc_entrypoint`，由支持该字段的 cli-node 在下次请求生成最终 UA；不需要为此次 Node 修复重建 CLI。
 
 
-`compatibility.cch_enabled`（布尔，默认 `true`，设置 → 协议）：开启时统一给出站 billing 补齐 `cch` 并计算真实五位摘要；关闭时仍补齐该参数，但固定为 `cch=00000;`，跳过摘要计算。native hop 仅保留占位，最终紧凑 SDK JSON 才计算真实摘要；HTTP hop 在最终 Node 请求体密封。CCH 是 billing system body 参数，不是 User-Agent header。
+`compatibility.cch_enabled`（布尔，默认 `true`，设置 → Anthropic → 接入 → 详细设置）：开启时统一给出站 billing 补齐 `cch` 并计算真实五位摘要；关闭时仍补齐该参数，但固定为 `cch=00000;`，跳过摘要计算。native hop 仅保留占位，最终紧凑 SDK JSON 才计算真实摘要；HTTP hop 在最终 Node 请求体密封。CCH 是 billing system body 参数，不是 User-Agent header。
 
-`inference.session_idle_ttl_seconds`（整数 `1`–`86400`，默认 `600`，设置 → 协议）：投影为 `kernel.json.session_idle_ttl_seconds`，与 CCH 设置集中在同一页，账号池不再重复显示。原生 CLI 槽从最后一次任务完成开始计算空闲时间；到期后由既有巡检释放 session / sticky pin，活动任务不回收。修改不会重置已有空闲计时，也不重启 kernel / CLI；缩短期限可在下一轮巡检释放已空闲足够久的槽。它不是 `sticky.ttl_seconds` 的账号绑定有效期，也不是流空闲超时。
+`inference.session_idle_ttl_seconds`（整数 `1`–`86400`，默认 `600`，设置 → Anthropic → 会话 → 详细设置）：投影为 `kernel.json.session_idle_ttl_seconds`。原生 CLI 槽从最后一次任务完成开始计算空闲时间；到期后由既有巡检释放 session / sticky pin，活动任务不回收。修改不会重置已有空闲计时，也不重启 kernel / CLI；缩短期限可在下一轮巡检释放已空闲足够久的槽。它不是 `sticky.ttl_seconds` 的账号绑定有效期，也不是流空闲超时。
 
 两个新键保存后沿既有本机 / 节点配置同步路径热写，不触发重启；首次加载支持这些字段的新 kernel / CLI ELF 仍需按正常升级流程排空并加载新产物。`/api/panel/routing` 由 Node 校验和持久化，Go `api-kernel` 只转发 API-key 上游请求，不另设面板字段 schema。
 
@@ -446,7 +446,7 @@ Claude 号池的 `failover.max_accounts_per_request` 由 Web「号池 → 重试
 
 ### Anthropic 前置厂牌与开源模型清洗（`anthropic.brand_sanitizer`）
 
-系统提示词页「Anthropic」栏通过 `GET/PUT /api/panel/routing` 读写 `anthropic.brand_sanitizer`，并读取随 `GET /api/panel/routing` 返回的只读目录 `anthropic_brand_catalog`（SSOT 源自 `src/lib/protocol/anthropic-brand-sanitizer.mjs`，不写入 `routing.json`、不在 `anthropic` 对象内回传）：
+「设置 → Anthropic → 脱敏」通过 `GET/PUT /api/panel/routing` 读写 `anthropic.brand_sanitizer`，并读取随 `GET /api/panel/routing` 返回的只读目录 `anthropic_brand_catalog`（SSOT 源自 `src/lib/protocol/anthropic-brand-sanitizer.mjs`，不写入 `routing.json`、不在 `anthropic` 对象内回传）：
 
 | 字段 | 默认 | 说明 |
 |------|------|------|
@@ -481,7 +481,7 @@ Claude 号池的 `failover.max_accounts_per_request` 由 Web「号池 → 重试
 
 ### Gemini WAF 429 前置净化（`gemini.waf_sanitizer`）
 
-系统提示词页「Google」栏通过 `GET/PUT /api/panel/routing` 读写 `gemini.waf_sanitizer`，并读取随 `GET /api/panel/routing` 返回的只读目录 `gemini_waf_catalog`（SSOT 源自 `src/lib/gemini/waf-prompt-sanitizer.mjs`，不写入 `routing.json`、不在 `gemini` 对象内回传）：
+「设置 → Google → 脱敏」通过 `GET/PUT /api/panel/routing` 读写 `gemini.waf_sanitizer`，并读取随 `GET /api/panel/routing` 返回的只读目录 `gemini_waf_catalog`（SSOT 源自 `src/lib/gemini/waf-prompt-sanitizer.mjs`，不写入 `routing.json`、不在 `gemini` 对象内回传）：
 
 | 字段 | 默认 | 说明 |
 |------|------|------|
@@ -817,6 +817,39 @@ sessionKey / 授权码导入必须走该槽 SOCKS5。
 - 可用性：控制面每 5 秒独立探测 gate，不依赖 SSH。`direct_link.state` 为 `ok`（近期探测成功）、`down`（探测失败，原因见 `error`）、`pending`（没有有效结果或未固定证书）；`gate_error` 记录部署失败原因。SSH 暂断时，已建立的 TLS 流不依赖 SSH，且新请求只有通过槽位内核健康检查才会继续走该 VM。SSH 认证或主机密钥错误不按暂断处理。Docker、终端和节点管理仍需要 SSH；gate 可达不代表出口可达。
 - 回退：gate 回复 `OK` 之前不转发业务字节，此阶段失败可回退到同一 VM 的 SSH。两个通道均不可用时，已有会话在原调度预算内等待，超时返回 `503 cluster_slot_reconnecting`（响应已进入 SSE 时发错误事件），保留会话绑定。已可能投递的请求不自动重放或换号，无法确认结果时返回 `502 cluster_delivery_unconfirmed`；已开始的流以错误事件结束，不补成功终止符，也不续传。
 - 本机 Docker 桥：每个节点在 `<data>/cluster/<id>/docker.sock`（0600）监听，`docker -H unix://…/docker.sock ps` 直接操作远端 daemon。数据目录所在文件系统不支持 unix socket（如 WSL `/mnt/*`）时设 `VM2API_CLUSTER_SOCKET_DIR`。
+
+## 机器（普通 Docker 机器和 KVM 虚拟机，仅 admin）
+
+和账号槽位无关的普通机器。`:host` 填 `local`（控制面所在主机）或已接入的 Linux 节点 ID。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/machines/:host` | `{ address, machines, jobs }`。只列出带 `vm2api.machine` 标签的机器。`address` 是外部访问这台主机用的地址，本机未设 `PUBLIC_HOST` 时为 `null` |
+| POST | `/machines/:host` | 创建，返回 202 和后台任务。Docker：`{ kind: "docker", image, cpus?, memory_mb?, name?, ports?, env?, restart?, cmd? }`。KVM：`{ kind: "kvm", os, cpus, memory_mb, disk_gb, ssh_key, name?, ports? }`，`os` 为 `debian-12` 或 `ubuntu-24.04` |
+| GET | `/machines/:host/kvm` | `{ ok, reason, disk_total }`：这台主机能不能建 KVM 虚拟机，不能时给出原因。第一次检测会拉取 `debian:13-slim` |
+| GET | `/machines/:host/usage` | `{ <容器 ID>: { cpu, memory } }`，只含运行中的机器。`cpu` 是正在使用的核数，`memory` 是占用宿主机的字节。KVM 另有 `free`（虚拟机内部可用内存）和 `ssh`（SSH 是否有响应），取不到时为 `null`。读不到的那一台为 `null`，不影响其他机器 |
+| POST | `/machines/:host/:id/{start,stop,restart}` | 开机、关机、重启，返回 202 |
+| POST | `/machines/:host/:id/resize` | Docker 为 `{ cpus, memory_mb, current: { cpus, memory } }`，立即生效。KVM 为 `{ cpus, memory_mb, disk_gb, current: { cpus, memory, disk_gb } }`，运行中的会先关机再开机。返回 202。`current` 必填，是改之前在列表里看到的值，没设上限填 `null`；和机器现在的大小不一致时返回 `409 size_changed`，不做修改。任务开始后会再核对一次，这时才发现不一致的，任务以同样的提示失败，也不关机、不做修改 |
+| GET | `/machines/:host/:id/logs?tail=` | `{ tty, lines: [{ stream, text }] }`，tail 1–5000。KVM 是串口输出 |
+| DELETE | `/machines/:host/:id` | 删除机器和其中的数据，返回 202 |
+| DELETE | `/machines/:host/jobs/:job` | 清掉一条已结束的记录 |
+
+- 所有针对单台机器的操作都先核对标签，不带 `vm2api.machine` 的容器返回 `403 not_a_machine`。删除 KVM 的磁盘卷之前也核对卷的标签，不是这台机器的卷同样返回 403，容器和卷都不动。
+- 创建、开关机、改大小和删除都是后台任务，进度和失败原因在列表的 `jobs` 里。`status` 为 `running`、`failed` 或 `done`。成功的任务直接消失，失败的（`error`）和成功但有提醒的（`notice`，例如改大小时 Docker 的警告）保留到清掉或对同一台机器再次操作。失败的任务也可能同时带 `notice`。同一台机器同时只能有一个任务，创建期间也算，否则返回 `409 machine_busy`。
+- `inspected` 为 `false` 表示这台机器的配置没读到，此时 `cpus`、`memory`、`ports` 的 `null` 不代表「没设上限」或「没开端口」。
+- 删除列表里没有容器的残留磁盘时，会先查这台机器的容器还在不在。还在就返回 `409 machine_exists`，什么都不删；任务开始后会再查一次。
+- 镜像或 KVM 磁盘没准备好、容器没建成，或 Docker 明确返回启动失败，才算创建失败，会删掉已经建出来的容器和磁盘。Docker 确认启动之后，或启动请求没有回应时，机器一律保留；启动后退出了、正在反复重启或没能确认状态的，在 `notice` 里说明。面板中途重启时留下的半成品仍会出现在列表里，可以删除；没建完的 KVM（`state` 为 `created`）不能开机。
+- Docker 不填 `cpus`、`memory_mb` 表示不设上限。大小必须是正数，且不超过宿主机总量，否则返回 `400 invalid_size`。
+- 只填系统镜像（`debian`、`ubuntu` 等）而没有启动命令时，会自动加上让它保持运行的命令。
+
+KVM 虚拟机：
+
+- 宿主机必须是 amd64，并且映射了 `/dev/kvm` 的容器能打开它，否则返回 `409 kvm_unavailable`。不退回软件模拟，也不改宿主机上的设备权限。
+- 每台虚拟机是一个运行 QEMU 的容器，只映射 `/dev/kvm`，不用特权模式，QEMU 以普通用户运行。运行镜像第一次用到时在目标主机上构建。硬件信息是 QEMU 默认值，没有设置序列号、UUID、MAC 的参数。
+- 系统只用官方云镜像，下载后按官方校验文件核对，不一致就删除并报错。同一台主机只保留一份，每台虚拟机的磁盘是独立的完整副本，放在命名卷 `vm2api-machine-<机器 ID>`。
+- 只能用 SSH 公钥登录，用户名是系统镜像默认的（`debian` / `ubuntu`）。SSH 映射到宿主机 12200–12999 之间的一个端口，建好后不变，见 `ssh_port`。机器删除后端口会给后来的机器用，登录命令带 `-o HostKeyAlias=<machine_id>`，ssh 就按机器核对主机密钥，不会和之前用过这个端口的机器混淆。
+- 关机先通知系统正常关机，最多等 90 秒再强制断电。关机、重启和改大小时强制断电的，任务的 `notice` 会说明，没写入磁盘的数据可能丢失。
+- 磁盘只能扩大。扩大磁盘没有得到明确结果时，任务失败，虚拟机保持关机；明确失败时照旧开机。容器内存上限比虚拟机内存多 256 MB，留给 QEMU。
 
 ## 账号生命周期与死亡槽自动关机
 

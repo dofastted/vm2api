@@ -32,6 +32,32 @@ pub const MAX_VMS_PER_PROXY: f64 = 5.0;
 pub const BIND_LIMIT_MIN: f64 = 1.0;
 pub const BIND_LIMIT_MAX: f64 = 32.0;
 
+/// Parse `proxies.retired_for` from a `JsValue` (JSON string, array, or single object).
+pub fn parse_retired_for_js(value: Option<&JsValue>) -> Option<Vec<JsValue>> {
+    let v = value?;
+    let parsed = match v {
+        JsValue::Null => return None,
+        JsValue::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return None;
+            }
+            jsjson::parse(t).ok()?
+        }
+        JsValue::Array(_) | JsValue::Object(_) => v.clone(),
+        _ => return None,
+    };
+    let list: Vec<JsValue> = match parsed {
+        JsValue::Array(arr) => arr
+            .into_iter()
+            .filter(|e| matches!(e, JsValue::Object(_)))
+            .collect(),
+        JsValue::Object(_) => vec![parsed],
+        _ => Vec::new(),
+    };
+    if list.is_empty() { None } else { Some(list) }
+}
+
 /// `clampBindLimit(value, fallback)`.
 pub fn clamp_bind_limit(value: &JsValue, fallback: f64) -> f64 {
     let n = match value {
@@ -159,7 +185,14 @@ pub struct PoolConfig {
 /// `vmNodeOf(vmId)`: the cluster node a slot runs on.
 pub type VmNodeOf = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
+pub trait ProxyEligibility: Send + Sync {
+    fn reserved(&self, _proxy: &JsObject, _owner: Option<&str>) -> bool {
+        false
+    }
+}
+
 pub struct ProxyPool {
+    pub eligibility: Option<std::sync::Arc<dyn ProxyEligibility>>,
     pub rows: Vec<JsObject>,
     pub config: PoolConfig,
     /// `vmNodeOf(vmId)` — the cluster node a slot runs on.
@@ -188,6 +221,7 @@ fn owner_of(row: &JsObject) -> Option<String> {
 impl ProxyPool {
     pub fn new(rows: Vec<JsObject>, config: PoolConfig) -> Self {
         Self {
+            eligibility: None,
             rows,
             config,
             vm_node_of: Box::new(|_| None),
@@ -402,6 +436,13 @@ impl ProxyPool {
             self.ensure_local_for_node(n.as_deref());
         }
         let eligible = |p: &JsObject| {
+            if self
+                .eligibility
+                .as_ref()
+                .is_some_and(|e| e.reserved(p, owner.as_deref()))
+            {
+                return false;
+            }
             if is_local_egress_proxy(Some(&row_value(p)))
                 && str_or_empty(p.get("id")) != local_target
             {
@@ -792,6 +833,26 @@ mod proxy_geo_tests {
             JsValue::Object(o) => o,
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn proxy_eligibility_only_filters_new_allocations_when_installed() {
+        struct Reserved;
+        impl ProxyEligibility for Reserved {
+            fn reserved(&self, proxy: &JsObject, _: Option<&str>) -> bool {
+                str_or_empty(proxy.get("id")) == "p1"
+            }
+        }
+        let mut pool = ProxyPool::new(
+            vec![obj(
+                r#"{"id":"p1","enabled":true,"status":"ok","host":"1.2.3.4"}"#,
+            )],
+            PoolConfig::default(),
+        );
+        assert!(pool.allocate_for_vm("vm-a", None, true).is_some());
+        pool.eligibility = Some(std::sync::Arc::new(Reserved));
+        assert!(pool.allocate_for_vm("vm-a", None, true).is_some());
+        assert!(pool.allocate_for_vm("vm-b", None, true).is_none());
     }
 
     #[test]

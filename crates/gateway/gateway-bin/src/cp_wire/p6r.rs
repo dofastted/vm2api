@@ -13,6 +13,7 @@
 
 use crate::cp_routes::codex_cred_runtime::{GatewaySlotCredRuntime, GptPolicyCache};
 use crate::cp_wire::host::HostPlane;
+use crate::cp_wire::plugins::DegradedUpdate;
 use crate::cp_wire::slots::{ResyncCallback, SlotPlane};
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -1446,15 +1447,9 @@ impl Accounts {
 
     fn default_max(&self) -> f64 {
         let r = (self.routing)();
-        let c = r.get("concurrency");
-        let n = c
-            .and_then(|c| c.get("default_max_per_account"))
-            .filter(|v| !v.is_null())
-            .or_else(|| c.and_then(|c| c.get("default_key_concurrency")))
-            .filter(|v| !v.is_null())
-            .map(|v| num(Some(v)))
-            .unwrap_or(2.0);
-        if n.is_finite() && n >= 0.0 { n } else { 2.0 }
+        vm2_core::routing::capacity::table(&r)["anthropic_pro"]["max_concurrency"]
+            .as_f64()
+            .expect("validated concurrency")
     }
 
     fn default_rpm(&self) -> f64 {
@@ -2168,6 +2163,7 @@ pub async fn lookup_recorded_proxy_geo(
 
 /// The five P6 / P6b runtimes wired into `SlotsService`.
 pub struct P6Runtime {
+    update_degraded: DegradedUpdate,
     pub slots: Arc<SlotPlane>,
     pub host: Arc<HostPlane>,
     pub engine: Arc<SchedulerEngine>,
@@ -2205,6 +2201,7 @@ pub struct P6Runtime {
 
 /// Inputs of [`P6Runtime::new`].
 pub struct P6Inputs {
+    pub(crate) update_degraded: DegradedUpdate,
     pub slots: Arc<SlotPlane>,
     pub host: Arc<HostPlane>,
     pub engine: Arc<SchedulerEngine>,
@@ -2319,6 +2316,7 @@ impl P6Runtime {
         };
         Arc::new(Self {
             proxies_view: PoolProxies(i.slots.proxies.clone()),
+            update_degraded: i.update_degraded,
             package_credentials,
             slots: i.slots,
             host,
@@ -2956,6 +2954,40 @@ impl P6Runtime {
 
 // ----------------------------------------------------------------------------- sched
 
+pub(crate) async fn recover_degraded_slot(
+    store: &vm2_store::Store,
+    vm_id: &str,
+    update: &DegradedUpdate,
+) -> Result<bool, http::StatusCode> {
+    let plugins = store.plugins();
+    let previous = match plugins
+        .get_slot_state(vm2_monitors::openai_degraded::PLUGIN_ID, vm_id)
+        .await
+    {
+        Ok(Some(record)) => record,
+        Ok(None) => return Ok(false),
+        Err(e) if matches!(e.sqlstate(), Some("42P01" | "42703")) => return Ok(false),
+        Err(_) => return Err(http::StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    if !previous.restricted && previous.consecutive_degraded == 0 && previous.status != "degraded" {
+        return Ok(false);
+    }
+    // The VM route already holds the slot lifecycle lock. Use the plugin's conditional
+    // write so a newer observation wins without taking the monitor lock in reverse order.
+    let mut record = previous.clone();
+    vm2_monitors::openai_degraded::apply_manual_recovery(&mut record, store.now_iso());
+    let committed = plugins
+        .save_probe_state(&record, Some(&previous))
+        .await
+        .map_err(|e| match e.code() {
+            Some("stale_plugin_probe") => http::StatusCode::CONFLICT,
+            _ => http::StatusCode::INTERNAL_SERVER_ERROR,
+        })?;
+    update(format!("codex_vm:{vm_id}").into(), false);
+    committed.publish(store.cache().as_ref());
+    Ok(true)
+}
+
 #[async_trait]
 impl SlotSchedRuntime for P6Runtime {
     fn owns_codex(&self, vm: &Value) -> bool {
@@ -3068,30 +3100,8 @@ impl SlotSchedRuntime for P6Runtime {
                 }
             }
         }
-        if codex {
-            if let Ok(Some(mut st_rec)) = self
-                .store
-                .plugins()
-                .get_slot_state(vm2_monitors::openai_degraded::PLUGIN_ID, &vm_id)
-                .await
-            {
-                if st_rec.restricted || st_rec.consecutive_degraded > 0 {
-                    st_rec.restricted = false;
-                    st_rec.restricted_at = None;
-                    st_rec.restricted_reason = None;
-                    st_rec.consecutive_degraded = 0;
-                    if st_rec.status == "degraded" {
-                        st_rec.status = "unknown".to_owned();
-                    }
-                    st_rec.detection_source = Some("manual_recover".to_owned());
-                    st_rec.last_action = Some("MANUAL_RECOVER".to_owned());
-                    st_rec.updated_at = self.store.now_iso();
-                    if let Ok(c) = self.store.plugins().upsert_slot_state(&st_rec).await {
-                        c.publish(self.store.cache().as_ref());
-                        rc += 1;
-                    }
-                }
-            }
+        if codex && recover_degraded_slot(&self.store, &vm_id, &self.update_degraded).await? {
+            rc += 1;
         }
         self.engine_delete_sticky(&vm_id);
         if !codex {
@@ -3696,6 +3706,15 @@ impl SlotOpsRuntime for P6Runtime {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    }
+    async fn api_endpoints(&self) -> Vec<Value> {
+        match self.store.api_endpoints().list_hydrated().await {
+            Ok(list) => list
+                .into_iter()
+                .map(|ep| json!({ "id": ep.id, "name": ep.name, "kind": ep.kind, "protocol": ep.protocol }))
+                .collect(),
             Err(_) => Vec::new(),
         }
     }

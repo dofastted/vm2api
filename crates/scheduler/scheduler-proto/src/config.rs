@@ -371,7 +371,7 @@ pub struct AnthropicQuotaRules {
     pub critical_band: f64,
     #[serde(default = "default_large_cold_uncached_tokens")]
     pub large_cold_uncached_tokens: u64,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub fable_requires_max: bool,
     /// Independent Fable weekly (7d_oi) gate: when true, a Fable window at its limit
     /// stops dispatching Fable requests ONLY (#4073) — the shared 5h/7d gates keep
@@ -397,7 +397,7 @@ impl Default for AnthropicQuotaRules {
             guard_large_cold: true,
             critical_band: default_critical_band(),
             large_cold_uncached_tokens: default_large_cold_uncached_tokens(),
-            fable_requires_max: false,
+            fable_requires_max: true,
             fable_7d_gate: false,
             weekly_split: AnthropicWeeklySplitPolicy::default(),
             daily_session_gate: AnthropicDailySessionGatePolicy::default(),
@@ -543,6 +543,9 @@ impl AnthropicQuotaPolicy {
 /// Per-node quota override layered over `AnthropicQuotaPolicy`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NodeQuotaOverride {
+    /// Derived from the Claude subscription and seat, independent of the quota tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fable_plan_eligible: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_5h: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -606,6 +609,8 @@ impl CredentialHealthPolicy {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GeminiTurnBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_generation: Option<String>,
     #[serde(default)]
     pub api_key: bool,
     #[serde(default)]
@@ -626,6 +631,9 @@ pub struct ConfigSnapshot {
     pub nodes: Vec<BackendNodeConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gemini_turn_bindings: BTreeMap<NodeKey, GeminiTurnBinding>,
+    /// Local topology owner could not obtain a usable host inventory. Never a grant.
+    #[serde(skip)]
+    pub gemini_inventory_unavailable: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub codex_grant_versions: BTreeMap<NodeKey, u64>,
     #[serde(default)]
@@ -979,8 +987,20 @@ impl BackendNodeConfig {
     }
 }
 
+/// A pass over an authorized pool. Mixed pools have separate account and channel passes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceRoute {
+    pub pool_id: PoolId,
+    pub node_keys: Vec<NodeKey>,
+    /// An administrator's preferred pool takes precedence over cross-pool affinity.
+    #[serde(default)]
+    pub preferred: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiKeyScope {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resource_routes: Vec<ResourceRoute>,
     #[serde(default)]
     pub api_key_id: CompactString,
     #[serde(default)]

@@ -465,6 +465,41 @@ fn parse_unix_timestamp_ms_val(v: &serde_json::Value) -> Option<u64> {
     v.as_str().and_then(parse_rfc3339_ms)
 }
 
+/// Model tests can wait for the full quota window. Keep this separate from the
+/// worker's short Retry-After used by live requests and their failover policy.
+pub(crate) fn gemini_test_quota_reset_ms(body: &serde_json::Value, now_ms: u64) -> Option<u64> {
+    let err = &body["error"];
+    let mut delay = None;
+    for source in [body, err, &err["upstream_error"], &body["upstream_error"]] {
+        if let Some(at) = source["quota_reset_at_ms"]
+            .as_u64()
+            .filter(|&at| at > now_ms)
+        {
+            return Some(at);
+        }
+        if let Some(at) = source["quota_reset_at"]
+            .as_str()
+            .and_then(parse_rfc3339_ms)
+            .filter(|&at| at > now_ms)
+        {
+            return Some(at);
+        }
+        for detail in source["details"].as_array().into_iter().flatten() {
+            let meta = &detail["metadata"];
+            if let Some(at) =
+                parse_unix_timestamp_ms_val(&meta["quotaResetTimeStamp"]).filter(|&at| at > now_ms)
+            {
+                return Some(at);
+            }
+            let duration = meta["quotaResetDelay"]
+                .as_str()
+                .and_then(parse_go_duration_ms);
+            delay = delay.max(duration);
+        }
+    }
+    delay.map(|ms| now_ms.saturating_add(ms))
+}
+
 /// Extract `(retry_after_ms, resets_at_ms, failoverable)` from Codex / CRAGGemini JSON error bodies.
 pub fn parse_body_retry_and_reset_ms(
     body_snippet: Option<&str>,
@@ -2638,7 +2673,9 @@ pub(crate) fn apply_response_at(
             .auth_dead_reason
             .unwrap_or_else(|| CompactString::const_new("auth_dead"))
     });
-    if status == StatusCode::FORBIDDEN && node_key.starts_with("gemini_env:") {
+    if suppress_wording_ban_lock || engine.uses_gemini_model_test(&node_key) {
+        auth_dead_reason = None;
+    } else if status == StatusCode::FORBIDDEN && node_key.starts_with("gemini_env:") {
         // Passive telemetry precedes the release report. Use the same specific
         // evidence here so that the first observation cannot install a reauth lock.
         let class = classify_gemini_upstream_response(status, headers, body_snippet, now_ms);
@@ -2654,9 +2691,6 @@ pub(crate) fn apply_response_at(
             "gemini_client_unsupported" => Some(CompactString::const_new("client_unsupported")),
             _ => auth_dead_reason,
         };
-    }
-    if suppress_wording_ban_lock {
-        auth_dead_reason = None;
     }
 
     let has_any = util_5h.is_some()

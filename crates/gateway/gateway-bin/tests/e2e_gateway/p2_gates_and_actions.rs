@@ -720,6 +720,7 @@ pub(crate) async fn p2_public_models_usage_self_quota_and_me_usage_e2e() {
     wired.stop_background_jobs();
 
     let raw_all = "sk-p2-ro-all";
+    let raw_scoped = "sk-p2-ro-scoped";
     let raw_oai = "sk-p2-ro-oai";
     let raw_exp = "sk-p2-ro-exp";
     let raw_dis = "sk-p2-ro-dis";
@@ -727,11 +728,22 @@ pub(crate) async fn p2_public_models_usage_self_quota_and_me_usage_e2e() {
 
     let secret = resolve_api_key_hash_secret(None);
     let h_oai = hmac_sha256_hex(secret.as_bytes(), raw_oai.as_bytes());
+    let scoped_digest = hmac_sha256_hex(secret.as_bytes(), raw_scoped.as_bytes());
     let h_exp = hmac_sha256_hex(secret.as_bytes(), raw_exp.as_bytes());
     let h_dis = hmac_sha256_hex(secret.as_bytes(), raw_dis.as_bytes());
 
     {
         let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute(concat!(
+                "CREATE TABLE IF NOT EXISTS scheduler_pool_members (pool_id TEXT, node_type TEXT, enabled INTEGER);",
+                include_str!("../../../../../migrations/042_api_keys_image_policy.sql"),
+                include_str!("../../../../../migrations/061_key_resource_scope.sql")
+            ))
+            .await
+            .unwrap();
+        client.execute("INSERT INTO api_keys(id,key,key_hash,access_mode,platforms,pool_binding_mode)
+            VALUES('scoped','hmac:' || $1, 'scope:' || $1, 'scoped', '[\"anthropic\"]','strict_pool')", &[&scoped_digest]).await.unwrap();
         client
             .batch_execute(
                 "CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, vm_id TEXT, extra TEXT, deleted_at TEXT);
@@ -965,6 +977,37 @@ pub(crate) async fn p2_public_models_usage_self_quota_and_me_usage_e2e() {
     assert_eq!(st_uok, StatusCode::OK);
     assert_eq!(v_uok["platform"], "anthropic");
     assert_eq!(v_uok["five_hour"]["utilization"], 25.0);
+
+    for path in ["/v1/models", "/v1/usage?platform=claude"] {
+        let request = || Request::get(path).header("x-api-key", raw_scoped);
+        let (status, _, body) = resp_json_and_status(
+            app.clone()
+                .oneshot(request().body(Body::empty()).unwrap())
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if path == "/v1/models" {
+            let models = body["data"].as_array().unwrap();
+            assert!(!models.is_empty());
+            assert!(models.iter().all(|model| model["id"] == "auto"
+                || model["id"].as_str().unwrap().starts_with("claude-")));
+        } else {
+            assert_eq!(body["platform"], "anthropic");
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                request()
+                    .header("x-vm2api-pool", "__virtual_claude__")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
 
     // 3) `GET /v1/me/quota` & `GET /v1/me/usage` (master -> 400; disabled -> 401; expired -> 200 blocked_by; pagination & tz)
     let (st_master, _, v_master) = resp_json_and_status(
@@ -3373,10 +3416,13 @@ pub(crate) async fn p2_alpha_search_slow_billing_releases_permit_tracks_inflight
         }
     }
 
+    #[derive(Clone)]
     struct SlowActionAuth {
-        keys: Mutex<HashMap<String, ApiKeyAuthRecord>>,
-        overlay_req_used: Mutex<HashMap<String, i64>>,
-        persisted_req_used: Mutex<HashMap<String, i64>>,
+        keys: Arc<Mutex<HashMap<String, ApiKeyAuthRecord>>>,
+        overlay_req_used: Arc<Mutex<HashMap<String, i64>>>,
+        persisted_req_used: Arc<Mutex<HashMap<String, i64>>>,
+        reserved_for: Option<String>,
+        reservations: Arc<AtomicUsize>,
         active_conc: Arc<AtomicUsize>,
         billing_done: Arc<AtomicUsize>,
         billing_entered_count: Arc<AtomicUsize>,
@@ -3387,6 +3433,24 @@ pub(crate) async fn p2_alpha_search_slow_billing_releases_permit_tracks_inflight
 
     #[async_trait]
     impl AuthStore for SlowActionAuth {
+        async fn reserve_request_quota(
+            &self,
+            key_id: &str,
+            request_id: &str,
+        ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+            assert!(!request_id.is_empty());
+            assert!(self.reserved_for.is_none());
+            self.reservations.fetch_add(1, Ordering::SeqCst);
+            match key_id {
+                "ak_held" => Ok(None),
+                "ak_unavailable" => Err(StoreError::Database("offline fixture".into())),
+                _ => Ok(Some(Arc::new(Self {
+                    reserved_for: Some(key_id.to_owned()),
+                    ..self.clone()
+                }))),
+            }
+        }
+
         async fn authenticate_api_key(
             &self,
             raw_key: &str,
@@ -3436,6 +3500,10 @@ pub(crate) async fn p2_alpha_search_slow_billing_releases_permit_tracks_inflight
             ))
         }
         fn stage_billing_overlay(&self, delta: &BillingDelta) -> bool {
+            assert_eq!(
+                self.reserved_for.as_deref(),
+                Some(delta.api_key_id.as_str())
+            );
             let mut map = self.overlay_req_used.lock().unwrap();
             *map.entry(delta.api_key_id.to_string()).or_insert(0) += delta.requests as i64;
             true
@@ -3609,10 +3677,18 @@ pub(crate) async fn p2_alpha_search_slow_billing_releases_permit_tracks_inflight
             ..Default::default()
         },
     );
+    for id in ["ak_held", "ak_unavailable"] {
+        let mut key = keys["sk-action-capped"].clone();
+        key.id = id.into();
+        keys.insert(format!("sk-{id}"), key);
+    }
+    let reservations = Arc::new(AtomicUsize::new(0));
     let auth: Arc<dyn AuthStore> = Arc::new(SlowActionAuth {
-        keys: Mutex::new(keys),
-        overlay_req_used: Mutex::new(HashMap::new()),
-        persisted_req_used: Mutex::new(HashMap::new()),
+        keys: Arc::new(Mutex::new(keys)),
+        overlay_req_used: Arc::default(),
+        persisted_req_used: Arc::default(),
+        reserved_for: None,
+        reservations: reservations.clone(),
         active_conc: Arc::clone(&active_conc),
         billing_done: Arc::clone(&billing_done),
         billing_entered_count: Arc::clone(&billing_entered_count),
@@ -3723,6 +3799,28 @@ pub(crate) async fn p2_alpha_search_slow_billing_releases_permit_tracks_inflight
         )
         .with_dataplane_platforms(DataplanePlatforms::all()),
     );
+
+    for (key, status) in [
+        ("sk-ak_held", StatusCode::TOO_MANY_REQUESTS),
+        ("sk-ak_unavailable", StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/alpha/search")
+                    .header("x-api-key", key)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"model":"gpt-5.4","query":"hello"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), status);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert_eq!(active_conc.load(Ordering::SeqCst), 0);
+        assert_eq!(billing_entered_count.load(Ordering::SeqCst), 0);
+    }
+    assert_eq!(reservations.load(Ordering::SeqCst), 2);
 
     // 1. Slow billing on `POST /v1/alpha/search` drops concurrency permit immediately,
     //    returns HTTP 200 within the bounded (~500ms) pre-commit wait, and keeps InflightGuard active.
@@ -3857,6 +3955,7 @@ pub(crate) async fn p2_alpha_search_slow_billing_releases_permit_tracks_inflight
     assert!(handover.wait_inflight_drain(Duration::from_secs(2)).await);
     assert_eq!(handover.in_flight_count(), 0);
     assert_eq!(billing_done.load(Ordering::SeqCst), 3);
+    assert_eq!(reservations.load(Ordering::SeqCst), 5);
 
     srv.abort();
 }

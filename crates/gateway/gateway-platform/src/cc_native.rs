@@ -36,6 +36,7 @@ mod session_envelope;
 mod system_prompt;
 
 pub use decoder::{CcUpstreamEventDecoder, ClaudeUpstreamEventDecoder};
+pub(crate) use headers::inline_tool_betas;
 pub use headers::{
     build_cc_2_1_337_wire_headers, build_ordered_anthropic_betas,
     build_ordered_anthropic_betas_full,
@@ -61,13 +62,14 @@ use cache::{apply_cc_2_1_337_rolling_cache_and_repair, extract_sanitized_top_lev
 use headers::{
     BETA_ADVANCED_TOOL_USE, BETA_CACHE_DIAGNOSIS, BETA_CACHING_SCOPE, BETA_COMPACT_20260112,
     BETA_COMPACT_20260904, BETA_CONTEXT_MGMT, BETA_DANGEROUS_TOOL_USE, BETA_EFFORT,
-    BETA_EXTENDED_CACHE_TTL, BETA_FALLBACK_CREDIT, BETA_INLINE_TOOLS, BETA_INTERLEAVED_THINKING,
+    BETA_EXTENDED_CACHE_TTL, BETA_FALLBACK_CREDIT, BETA_INTERLEAVED_THINKING,
     BETA_MID_CONV_CLEAR_AT, BETA_MID_CONV_TOOLS, BETA_PER_TURN_CONTROL, BETA_SERVER_SIDE_FALLBACK,
-    BETA_SERVER_SIDE_FALLBACK_DEFAULT, BETA_TASK_BUDGETS, BETA_THINKING_BINDING,
-    BETA_THINKING_DISPLAY_UPDATES, BETA_TOOL_PROVENANCE, build_cc_2_1_337_wire_headers_full,
-    collect_cc_tool_telemetry, count_human_prompt_turns, detect_cc_builtin_task_kind,
-    detect_required_compact_beta, draft_uses_advisor, has_non_empty_safeguards,
-    inbound_has_anthropic_beta, resolve_cc_subagent_telemetry, wire_headers_to_headermap,
+    BETA_SERVER_SIDE_FALLBACK_DEFAULT, BETA_STRUCTURED_OUTPUTS, BETA_TASK_BUDGETS,
+    BETA_THINKING_BINDING, BETA_THINKING_DISPLAY_UPDATES, BETA_TOOL_PROVENANCE,
+    build_cc_2_1_337_wire_headers_full, collect_cc_tool_telemetry, count_human_prompt_turns,
+    detect_cc_builtin_task_kind, detect_required_compact_beta, draft_uses_advisor,
+    has_non_empty_safeguards, inbound_has_anthropic_beta, resolve_cc_subagent_telemetry,
+    wire_headers_to_headermap,
 };
 use messages::{
     assemble_cc_messages, ends_with_non_directive_assistant,
@@ -99,6 +101,12 @@ use std::collections::HashSet;
 pub const CC_NATIVE_VERSION: &str = "2.1.354";
 pub const CC_MESSAGES_ENDPOINT_PATH: &str = "/v1/messages?beta=true";
 pub const CC_COUNT_TOKENS_ENDPOINT_PATH: &str = "/v1/messages/count_tokens?beta=true";
+
+/// Use the native builder's output reservation for clients without a token limit.
+pub fn native_output_baseline(draft: &AttemptDraft) -> u32 {
+    let (model, _) = strip_1m_model_suffix(draft.effective_model());
+    resolve_cc_max_tokens(&model.to_ascii_lowercase(), None, &draft.params().thinking)
+}
 
 /// Strongly-typed CC `2.1.337` request body locking the exact official interactive `cli`
 /// top-level field order (`model, messages, system, tools, metadata, max_tokens, thinking,
@@ -677,7 +685,6 @@ impl CcNativeBuilder {
         //    11-12 haiku-4-5 / 15 auto with `thinking-display-updates-2026-08-18`) plus conditional
         //    betas minus any `sticky_rejected_betas`. When `thinking_val` degrades to `None`,
         //    atomically strip all `thinking-*` and `interleaved-thinking-*` betas.
-        //    Under CC 2.1.337 zero-tool mode (`tools: []`), omit `advanced-tool-use-2025-11-20`.
         let mut active_betas = build_ordered_anthropic_betas_full(
             &model_lower,
             is_auto_model,
@@ -690,9 +697,6 @@ impl CcNativeBuilder {
             wants_1m_context,
             &rejected_betas,
         );
-        if !is_count_tokens && draft.tools().is_empty() {
-            active_betas.retain(|b| !b.eq_ignore_ascii_case(BETA_ADVANCED_TOOL_USE));
-        }
         let allow_inbound_beta_override = !is_crag_native_channel;
         // Native CC 2.1.337 compaction & server-side fallback beta parity:
         // - Compaction omits `extended-cache-ttl-2025-04-11`.
@@ -1307,17 +1311,28 @@ impl CcNativeBuilder {
         ) {
             messages = rectified;
         }
-        // Assembly may fold away tool changes, so gate the beta on the final wire blocks.
-        if !rejected_betas.contains(BETA_INLINE_TOOLS)
-            && messages
-                .iter()
-                .filter_map(|msg| msg.get("content").and_then(Value::as_array))
-                .flatten()
-                .any(|block| {
-                    block["type"] == "tool_addition" && block["tool"]["type"] == "tool_definition"
-                })
+        // Keep advanced-tool-use in its normal wire slot if only an inline tool requires it.
+        let inline_betas = inline_tool_betas(&messages, &spec);
+        if !is_count_tokens
+            && draft.tools().is_empty()
+            && !inline_betas.contains(&BETA_ADVANCED_TOOL_USE)
         {
-            active_betas.push(BETA_INLINE_TOOLS.to_owned());
+            active_betas.retain(|b| !b.eq_ignore_ascii_case(BETA_ADVANCED_TOOL_USE));
+        }
+        for beta in inline_betas {
+            if rejected_betas.contains(&beta.to_ascii_lowercase())
+                || active_betas.iter().any(|b| b.eq_ignore_ascii_case(beta))
+            {
+                continue;
+            }
+            let position = if beta == BETA_STRUCTURED_OUTPUTS {
+                active_betas
+                    .iter()
+                    .position(|b| matches!(b.as_str(), BETA_DANGEROUS_TOOL_USE | BETA_TASK_BUDGETS))
+            } else {
+                None
+            };
+            active_betas.insert(position.unwrap_or(active_betas.len()), beta.to_owned());
         }
         let payload = CcNativeMessagesPayload {
             model: wire_model.clone(),

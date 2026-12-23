@@ -347,6 +347,16 @@ impl Default for GatewayConfig {
 }
 
 impl GatewayConfig {
+    // The two host-network colors have distinct listen ports, even on installations
+    // predating KIN_BG_COLOR. A kernel child dies with its own container.
+    pub(crate) fn codex_run_dir(&self) -> Option<PathBuf> {
+        self.bluegreen_enabled.then(|| {
+            self.project_root
+                .join("vms/run")
+                .join(format!("bg-{}", self.listen_port))
+        })
+    }
+
     /// Zero-Node invariant: with no hosted Node child (`!needs_node`) nothing else can own the
     /// scheduler topology, so it is locked to `rust`. Returns `true` when a `node` owner was
     /// overridden (the caller logs it).
@@ -620,22 +630,7 @@ pub fn resolve_inbound_body_limit_bytes(
     routing: &serde_json::Value,
     ceiling_bytes: usize,
 ) -> usize {
-    let cap = if ceiling_bytes > 0 {
-        ceiling_bytes
-    } else {
-        DEFAULT_MAX_REQUEST_BYTES
-    };
-    let panel_bytes = routing
-        .get("failover")
-        .and_then(|f| f.get("max_request_mib"))
-        .and_then(|v| v.as_f64())
-        .filter(|&mib| mib.is_finite() && mib > 0.0)
-        .map(|mib| {
-            let clamped = (mib.round() as u64).clamp(MAX_REQUEST_MIB_MIN, MAX_REQUEST_MIB_MAX);
-            (clamped as usize).saturating_mul(1024 * 1024)
-        })
-        .unwrap_or(DEFAULT_MAX_REQUEST_BYTES);
-    cap.min(panel_bytes)
+    vm2_core::config::inbound_body_limit(Some(routing), ceiling_bytes as f64) as usize
 }
 
 fn generate_ephemeral_token() -> String {

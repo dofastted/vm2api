@@ -62,8 +62,12 @@ vm2-cluster.workspace = true
 # P10: the brand-sanitizer preview runs the data plane's sanitiser (workspace crate, no new
 # external dependency).
 gateway-ir.workspace = true
+gateway-platform.workspace = true
+gateway-proto.workspace = true
 gateway-sanitize.workspace = true
 gateway-store.workspace = true
+vm2-admission.workspace = true
+vm2-schedcfg.workspace = true
 vm2-sched-helpers.workspace = true
 # P10: `hasCredentialPresence` for the /usage credential mode (workspace crate).
 vm2-oauth.workspace = true

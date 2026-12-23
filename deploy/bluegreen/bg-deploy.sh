@@ -162,6 +162,16 @@ other() { if [[ $1 == blue ]]; then echo green; else echo blue; fi; }
 # 宿主上要 docker exec 控制面的脚本读这个文件找当前容器
 point_container() { cname "$1" >"$BG_STATE_DIR/container"; }
 
+# 目标镜像不含 Node 时带 node-free：停旧容器前让它按本部署的环境检查是否还有要求走 Node 的设置。
+# 带 Node 的镜像不检查；只有拒绝（78）会中止。
+NODE_PREFLIGHT='[ ! -f /opt/vm2api/image-bin/node-free ] || exec /opt/vm2api/image-bin/kin-gateway node-preflight'
+node_preflight() { # node_preflight <color>
+  local rc=0
+  dc "$1" run --rm --no-deps -T --entrypoint sh "$BG_SERVICE" -c "$NODE_PREFLIGHT" </dev/null || rc=$?
+  [[ $rc != 78 ]] || exit 78
+  [[ $rc == 0 ]] || log "could not check the target image for old Node settings (exit $rc); continuing"
+}
+
 # 6 旧实例退出后收尾（部署时在后台以 --finish 重新调用本脚本）
 finish() { # finish <old> <new>
   local old=$1 new=$2
@@ -221,6 +231,7 @@ case "$mode" in
   dc "$active" config -q || { echo "compose config for $active does not render" >&2; exit 1; }
   log "restart: $active in place (haproxy holds requests until it is back)"
   dc "$active" pull -q "$BG_SERVICE" || true
+  node_preflight "$active"
   # The colour's stop_grace_period is sized for a background drain; here clients are waiting, so cap it.
   docker stop -t "$BG_RESTART_GRACE" "$(cname "$active")" >/dev/null 2>&1 || true
   dc "$active" up -d --no-deps --force-recreate "$BG_SERVICE"
@@ -247,6 +258,7 @@ case "$mode" in
     exit 1
   }
   haproxy -c -q -f "$BG_HAPROXY_CFG" || { echo "$BG_HAPROXY_CFG does not validate" >&2; exit 1; }
+  node_preflight blue
   log "bootstrap: replacing the single $BG_NAME container with $(cname blue)"
   mkdir -p "$(dirname "$BG_HAPROXY_STATE")" data/run
   touch data/run/bg-active-blue
@@ -303,6 +315,7 @@ entry=$(awk '$1 == "source:" {src = $2} $1 == "target:" && $2 == "/usr/local/bin
 # 新表/小表建索引或 *_notx.sql CONCURRENTLY 索引，见 migration-guard.mjs）照常蓝绿；
 # 其余破坏性/阻塞性迁移或 BG_ADDITIVE_MIGRATIONS=0 时退回停机重启
 dc "$new" pull -q "$BG_SERVICE" || true
+node_preflight "$new"
 mig_old=$(docker exec "$(cname "$old")" sh -c 'ls /opt/vm2api/migrations 2>/dev/null || ls /opt/vm2api/src/lib/db/pg/pg-migrations 2>/dev/null' | sort)
 mig_new=$(dc "$new" run --rm --no-deps -T --entrypoint sh "$BG_SERVICE" -c 'ls /opt/vm2api/migrations 2>/dev/null || ls /opt/vm2api/src/lib/db/pg/pg-migrations 2>/dev/null' | sort)
 added=$(comm -13 <(echo "$mig_old") <(echo "$mig_new"))

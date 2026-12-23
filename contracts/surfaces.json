@@ -90,6 +90,7 @@
    "scripts/fetch-artifact-grant.mjs",
    "scripts/fetch-payload.mjs",
    "scripts/perf/pg-redis-inheritance/",
+   "scripts/perf/replay-window/",
    "scripts/run-isolated-tests.mjs",
    "scripts/rust-cache-gc.sh",
    "scripts/sync-agy-acp-spec.mjs",
@@ -177,6 +178,7 @@
     "gateway-platform",
     "gateway-risk",
     "gateway-upstream",
+    "gateway-translation",
     "gateway-bin",
     "vm2-admission",
     "vm2-review",
@@ -193,6 +195,8 @@
    "route_groups": [],
    "tables": [
     "codex_drain_order",
+    "execution_board_epochs",
+    "execution_release_retries",
     "scheduler_credential_health_states",
     "scheduler_node_penalties",
     "scheduler_outbox",
@@ -605,6 +609,7 @@
     "vm",
     "fleet",
     "cluster",
+    "machines",
     "afo"
    ]
   }

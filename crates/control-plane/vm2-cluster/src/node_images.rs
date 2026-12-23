@@ -11,7 +11,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::sync::watch;
-use vm2_slot::docker_engine::{Engine, encode_uri_component};
+use vm2_slot::docker_engine::{DockerConnector, Engine, encode_uri_component};
 use vm2_slot::env::SlotEnv;
 
 use crate::docker_ssh::SshDockerConnector;
@@ -35,7 +35,10 @@ fn engine_err(e: vm2_slot::docker_engine::EngineError) -> ClusterError {
 }
 
 /// `imagePresent(connect, ref)`.
-pub async fn image_present(docker: &NodeEngine, reference: &str) -> ClusterResult<bool> {
+pub async fn image_present<C: DockerConnector>(
+    docker: &Engine<C>,
+    reference: &str,
+) -> ClusterResult<bool> {
     let path = format!("/images/{}/json", encode_uri_component(reference));
     let res = docker
         .request("GET", &path, None, Duration::from_millis(15_000))
@@ -53,8 +56,8 @@ pub async fn image_present(docker: &NodeEngine, reference: &str) -> ClusterResul
 }
 
 /// `pullImage(connect, image, { onLog })`.
-pub async fn pull_image(
-    docker: &NodeEngine,
+pub async fn pull_image<C: DockerConnector>(
+    docker: &Engine<C>,
     image: &str,
     on_log: &mut (dyn FnMut(String) + Send),
 ) -> ClusterResult<()> {
@@ -87,8 +90,8 @@ pub async fn pull_image(
 }
 
 /// `ensureImage(connect, ref, { onLog })` → `present` / `pulled`.
-pub async fn ensure_image(
-    docker: &NodeEngine,
+pub async fn ensure_image<C: DockerConnector>(
+    docker: &Engine<C>,
     reference: &str,
     on_log: &mut (dyn FnMut(String) + Send),
 ) -> ClusterResult<&'static str> {
@@ -107,8 +110,8 @@ pub async fn ensure_image(
 }
 
 /// `buildImage(connect, { tag, context, onLog })`.
-pub async fn build_image(
-    docker: &NodeEngine,
+pub async fn build_image<C: DockerConnector>(
+    docker: &Engine<C>,
     tag: &str,
     context: tokio::sync::mpsc::Receiver<ClusterResult<Vec<u8>>>,
     on_log: &mut (dyn FnMut(String) + Send),

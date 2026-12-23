@@ -1819,8 +1819,14 @@ pub fn enrich_member(member: &Value, ctx: &LiveCtx, live: &dyn PoolLive) -> Valu
         })
     };
     let si = slot_ident.as_ref();
-    let reset_priority =
-        at(Some(&ctx.routing), &["pool", "reset_priority"]) != Some(&Value::Bool(false));
+    let provider = match t.as_str() {
+        "codex_vm" => "openai",
+        "gemini_env" => "google",
+        _ => "anthropic",
+    };
+    let reset_priority = vm2_core::routing::vendors::scheduler(&ctx.routing, provider)
+        .and_then(|p| p.get("reset_priority"))
+        != Some(&Value::Bool(false));
     let mut out = member.as_object().cloned().unwrap_or_default();
     let mut put = |k: &str, v: Value| {
         out.insert(k.into(), v);
@@ -2232,18 +2238,22 @@ pub fn enrich_member(member: &Value, ctx: &LiveCtx, live: &dyn PoolLive) -> Valu
             ),
             max_conc,
         );
-        let schedulable = env.is_none_or(|e| {
-            e.get("enabled") != Some(&Value::Bool(false))
-                && e.get("schedulable") != Some(&Value::Bool(false))
-                && e.get("healthy") != Some(&Value::Bool(false))
-        });
+        // Host inventories can outlive a binding. Only a live verdict can open a
+        // host slot. Standalone AI Plan members have no host inventory entry.
+        let has_verdict = lnv("health_verdict").is_some_and(|v| v["gemini"].is_object());
+        let schedulable = if has_verdict {
+            lnv("schedulable") == Some(&Value::Bool(true))
+                && lnv("availability_state").and_then(Value::as_str) == Some("available")
+        } else {
+            env.is_none()
+        };
         let unsched_reason = if schedulable {
             Value::Null
         } else {
-            ev("unschedulable_reason")
-                .filter(|v| truthy(v))
+            nn(lnv("unschedulable_reason"))
+                .or_else(|| lnv("unavailable_reasons")?.get(0))
                 .cloned()
-                .unwrap_or(json!("schedulable_false"))
+                .unwrap_or(json!("model_test_pending"))
         };
         let (state, restricted, rr, ur) = two_state(
             ln,
@@ -3510,6 +3520,16 @@ mod saturation_attribute_tests {
         assert_eq!(gem_m["weight_tier_mode"], json!("auto_7d_reset"));
         assert_eq!(gem_m["base_weight_tier"], json!(4));
         assert_eq!(gem_m["effective_weight_tier"], json!(4));
+        assert_eq!(gem_m["schedulable"], false);
+
+        ctx.live_nodes.insert(
+            "gemini_env:gem-1".into(),
+            json!({
+                "schedulable": false, "availability_state": "unavailable",
+                "unschedulable_reason": "reauth_required",
+                "health_verdict": {"gemini": {"status": "reauth_required"}}
+            }),
+        );
 
         // Manual override on Gemini stays manual.
         ctx.gemini_prefs =
@@ -3521,6 +3541,8 @@ mod saturation_attribute_tests {
         );
         assert_eq!(gem_man["weight_tier_mode"], json!("manual"));
         assert_eq!(gem_man["base_weight_tier"], json!(8));
+        assert_eq!(gem_man["schedulable"], false);
+        assert_eq!(gem_man["unschedulable_reason"], "reauth_required");
 
         // Genuine 6.5d weekly reset (P1) must NOT be clobbered by a stale live_node weight_tier.
         ctx.vm_by_id.insert(

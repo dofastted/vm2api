@@ -43,7 +43,10 @@ pub struct SharedCodexKernelPaths {
 
 impl SharedCodexKernelPaths {
     pub fn for_project(project_root: &Path) -> Self {
-        let run_dir = project_root.join("vms").join("run");
+        Self::in_dir(project_root.join("vms/run"))
+    }
+
+    pub(super) fn in_dir(run_dir: PathBuf) -> Self {
         Self {
             sock_path: run_dir.join("codex-shared-kernel.sock"),
             cfg_path: run_dir.join("codex-shared-kernel.json"),
@@ -243,16 +246,22 @@ pub(super) fn codex_upstream_transport(routing: &Value) -> &'static str {
         .filter(|v| v.is_object())
         .unwrap_or(routing);
     let ws_off = root
-        .get("websocket")
-        .and_then(|w| w.get("enabled"))
+        .pointer("/vendors/openai/scheduler/websocket_enabled")
         .and_then(Value::as_bool)
-        == Some(false);
-    let codex_ws_off = root
-        .get("codex")
-        .and_then(|c| c.get("websocket"))
-        .and_then(|w| w.get("enabled"))
-        .and_then(Value::as_bool)
-        == Some(false);
+        .map(|v| !v)
+        .unwrap_or_else(|| {
+            root.get("websocket")
+                .and_then(|w| w.get("enabled"))
+                .and_then(Value::as_bool)
+                == Some(false)
+        });
+    let codex_ws_off = root.get("vendors").is_none()
+        && root
+            .get("codex")
+            .and_then(|c| c.get("websocket"))
+            .and_then(|w| w.get("enabled"))
+            .and_then(Value::as_bool)
+            == Some(false);
     let explicit_http = root
         .get("codex")
         .and_then(|c| c.get("upstream_transport"))

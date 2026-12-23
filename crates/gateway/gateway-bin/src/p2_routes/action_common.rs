@@ -563,7 +563,7 @@ pub(crate) fn build_action_acquire_request(
         max_wait_ms,
     } = spec;
     let mut min_config_version = dp.failover.config().min_config_version;
-    let (origin_pool_id, api_key_scope) = match (api_key.key_mode, image_route) {
+    let (mut origin_pool_id, mut api_key_scope) = match (api_key.key_mode, image_route) {
         (gateway_store::KeyMode::Standard, None) => {
             standard_action_scope(dp, api_key, headers, default_pool, model_family)
         }
@@ -586,6 +586,7 @@ pub(crate) fn build_action_acquire_request(
                     default_pool_id: Some(pool.clone()),
                     allowed_pool_ids: vec![pool.clone()],
                     allowed_models: vec![model.into()],
+                    resource_routes: Vec::new(),
                     image_model_ids: Some(route.model_ids.clone()),
                     owner_id: Some(route.owner.clone()),
                     strict_tenant_only: true,
@@ -595,6 +596,19 @@ pub(crate) fn build_action_acquire_request(
         }
         _ => return Err(ImageRouteError::PolicyConflict),
     };
+    if let Some(overlay) = dp
+        .fleet_store
+        .scope_overlay()
+        .and_then(|ext| ext.resolve(api_key, &dp.engine.config_snapshot().raw))
+    {
+        overlay.narrow(&mut api_key_scope);
+        if api_key.has_resource_scope() {
+            (origin_pool_id, api_key_scope) = api_key.resource_scheduler_scope(
+                std::mem::take(&mut api_key_scope.resource_routes),
+                api_key_scope,
+            );
+        }
+    }
     let no_queue = force_no_queue
         || header_trimmed(headers, "x-no-queue")
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -660,6 +674,21 @@ fn standard_action_scope(
     let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
         api_key.resolve_scheduler_pool_scope(&default_pool_cs);
     let requested_hdr = header_trimmed(headers, "x-vm2api-pool");
+    if api_key.has_resource_scope() {
+        let routes = api_key.resource_routes(
+            &dp.engine.config_snapshot().raw,
+            requested_hdr.as_deref(),
+            Some(model_family),
+            true,
+        );
+        return api_key.resource_scheduler_scope(
+            routes,
+            ApiKeyScope {
+                allowed_models: api_key.allowed_models.clone(),
+                ..Default::default()
+            },
+        );
+    }
     let origin_pool_id = api_key
         .resolve_requested_pool_id(requested_hdr.as_deref())
         .unwrap_or(default_pool_cs);
@@ -720,6 +749,7 @@ fn standard_action_scope(
     (
         origin_pool_id,
         ApiKeyScope {
+            resource_routes: Vec::new(),
             image_model_ids: None,
             api_key_id: api_key.id.clone(),
             pool_binding_mode,
@@ -1240,7 +1270,11 @@ pub(super) async fn record_action_billing_and_log(
     };
 
     let actual_cost = cost.as_ref().map(|c| c.actual_cost).unwrap_or(0.0);
-    if status < 300 && (actual_cost > 0.0 || api_key.effective_quota_requests() > 0) {
+    if status < 300
+        && (actual_cost > 0.0
+            || api_key.effective_quota_requests() > 0
+            || dp.auth_store.has_request_reservation())
+    {
         let force_sync = should_force_sync_flush_for_request(api_key, actual_cost, 1, now_ms);
         let delta = BillingDelta {
             api_key_id: api_key.id.clone(),
@@ -1417,7 +1451,9 @@ pub(super) async fn record_action_billing_and_log(
 }
 
 pub(crate) fn action_timeouts_for_codex(dp: &GatewayDataPlane) -> (Duration, Duration, usize) {
-    let routing = dp.fleet_store.routing();
+    let routing = dp
+        .fleet_store
+        .routing_for_vendor(dp.fleet_store.routing(), "openai");
     let cfg = dp.failover.config().resolve_with_routing(&routing.raw);
     let max_attempts = cfg
         .max_account_switches

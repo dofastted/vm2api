@@ -44,6 +44,11 @@ export type VmActions = {
   isAdmin?: boolean
   isAfoMode?: boolean
   perms?: VmPerms
+  /**
+   * 只读视图：行菜单、调度开关、额度操作一律不渲染。可选，缺省可写；
+   * VmActionsProvider 按页面能力（`capabilitiesFor(me).readOnly`）显式给出 `true`。
+   */
+  readOnly?: boolean
 }
 
 export const VmActionsContext = createContext<VmActions | null>(null)

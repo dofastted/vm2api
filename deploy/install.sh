@@ -200,7 +200,7 @@ usage() {
   --disk-warn-pct N    vm-maintain guest 磁盘告警/扩容阈值百分比（50-99，默认 80）
   --no-resize          vm-maintain --apply 时跳过离线磁盘扩容
   --strict             vm-maintain --dry-run 检测到漂移或告警时返回退出码 2
-  --offline            vm-maintain 跳过控制面 HTTP API，纯本地离线执行
+  --offline            vm-maintain 不经控制面 API 只修槽记录（不改磁盘和容器；控制面运行中不能配 --apply）
   -h, --help           帮助
 EOF
 }
@@ -1039,7 +1039,6 @@ gemini_node_supported() {
 prepare_gemini_dependencies() {
   local -a packages=()
   command -v python3 >/dev/null || packages+=(python3)
-  gemini_node_supported || packages+=(nodejs)
   command -v ip >/dev/null || packages+=(iproute2)
   command -v nft >/dev/null || packages+=(nftables)
   command -v setpriv >/dev/null || packages+=(util-linux)
@@ -1298,8 +1297,34 @@ prepare_gemini_apparmor() {
 
 GEMINI_DEFAULT_FETCH_FILES=(
   scripts/fetch-default-gemini.py
-  scripts/fetch-artifact-grant.mjs
 )
+
+# Releases before the Python port run Node helpers from their own Gemini scripts.
+# The fetched files of the target tag decide this, not its version number.
+gemini_target_needs_node_payload() {
+  ! grep -Fq 'install-payload' "$1/scripts/gemini_agy_patch.py"
+}
+
+gemini_target_needs_node_grant() {
+  grep -Fq 'fetch-artifact-grant.mjs' "$1/scripts/fetch-default-gemini.py"
+}
+
+GEMINI_NODE_PAYLOAD_FILES=(
+  legacy/scripts/install-gemini-payload.mjs
+  legacy/node/src/lib/gemini/payload.mjs
+)
+
+require_gemini_node() {
+  local may_install="$1"
+  gemini_node_supported && return 0
+  if [ "$may_install" = 1 ] && command -v apt-get >/dev/null; then
+    DEBIAN_FRONTEND=noninteractive apt-get update &&
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nodejs &&
+      gemini_node_supported && return 0
+  fi
+  err "目标版本的 Gemini 组件需要支持 parseArgs 的 Node.js（Ubuntu 24.04：apt-get install nodejs）"
+  return 1
+}
 
 # Resolve the artifact-grant helper path required by the target tag's
 # scripts/fetch-artifact-grant.mjs: current tags import legacy/node/src/lib/gemini/artifact-grant.mjs,
@@ -1365,10 +1390,11 @@ PY
   fi
   bundle="$(mktemp -d "${root}/bundles/bundle-${tag}.XXXXXX")" || return 1
   local -a files=(scripts/gemini-maintenance.py scripts/gemini_host_apparmor.py scripts/gemini_agy_patch.py deploy/gemini-maintenance.service.example
-    scripts/gemini-host.py scripts/gemini_host_account.py scripts/gemini_host_inference.py
+    config/capacity-defaults.json scripts/gemini-host.py scripts/gemini_host_account.py scripts/gemini_host_inference.py
     scripts/gemini_host_native.py scripts/gemini-host-egress.sh "${GEMINI_DEFAULT_FETCH_FILES[@]}"
-    legacy/scripts/install-gemini-payload.mjs legacy/node/src/lib/gemini/payload.mjs deploy/payload.json deploy/gemini-host.service.example)
-  for file in "${files[@]}"; do
+    deploy/payload.json deploy/gemini-host.service.example)
+  fetch_maintenance_file() {
+    local file="$1"
     if [ "$mode" = source ]; then
       python3 - "${INSTALL_DIR}/${file}" <<'PY' || return 1
 import stat, sys
@@ -1387,11 +1413,22 @@ PY
       return 1
     fi
     chmod 644 "${bundle}/${file}" || return 1
+  }
+  for file in "${files[@]}"; do
+    fetch_maintenance_file "$file" || return 1
   done
-  if ! fetch_gemini_artifact_grant_module "$tag" "$mode" "$bundle" 1; then
-    err "当前发行版不含完整 Gemini 维护组件: artifact-grant.mjs"
-    rm -rf -- "$bundle"
-    return 1
+  if gemini_target_needs_node_payload "$bundle"; then
+    for file in "${GEMINI_NODE_PAYLOAD_FILES[@]}"; do
+      fetch_maintenance_file "$file" || return 1
+    done
+  fi
+  if gemini_target_needs_node_grant "$bundle"; then
+    fetch_maintenance_file scripts/fetch-artifact-grant.mjs || return 1
+    if ! fetch_gemini_artifact_grant_module "$tag" "$mode" "$bundle" 1; then
+      err "当前发行版不含完整 Gemini 维护组件: artifact-grant.mjs"
+      rm -rf -- "$bundle"
+      return 1
+    fi
   fi
   python3 - "$bundle" "$INSTALL_DIR" <<'PY' || return 1
 import json, os, re, shutil, stat, subprocess, sys
@@ -1662,8 +1699,8 @@ prepare_gemini_host() (
   if [ "$use_default" = 1 ]; then
     prepare_gemini_dependencies || return 1
   fi
-  if ! command -v python3 >/dev/null || ! gemini_node_supported; then
-    err "Gemini 需要 python3 和支持 parseArgs 的 Node.js（Ubuntu 24.04：python3、nodejs）"
+  if ! command -v python3 >/dev/null; then
+    err "Gemini 需要 python3（Ubuntu 24.04：apt-get install python3）"
     return 1
   fi
   local use_apparmor=0
@@ -1672,15 +1709,25 @@ prepare_gemini_host() (
     use_apparmor=1
   fi
 
-  local -a files=(deploy/gemini-host.service.example scripts/gemini-host.py scripts/gemini_host_apparmor.py scripts/gemini_agy_patch.py
+  local -a files=(deploy/gemini-host.service.example config/capacity-defaults.json scripts/gemini-host.py scripts/gemini_host_apparmor.py scripts/gemini_agy_patch.py
     scripts/fetch-default-gemini.py scripts/gemini_host_account.py scripts/gemini_host_inference.py scripts/gemini_host_native.py
-    scripts/gemini-host-egress.sh legacy/scripts/install-gemini-payload.mjs legacy/node/src/lib/gemini/payload.mjs)
+    scripts/gemini-host-egress.sh)
   for file in "${files[@]}"; do
     if ! fetch_gemini_host_file "$tag" "$mode" "$file" "${staging}/${file}"; then
       err "无法获取 ${tag} 的 Gemini 宿主服务文件: $file"
       return 1
     fi
   done
+  if gemini_target_needs_node_payload "$staging"; then
+    require_gemini_node "$use_default" || return 1
+    for file in "${GEMINI_NODE_PAYLOAD_FILES[@]}"; do
+      if ! fetch_gemini_host_file "$tag" "$mode" "$file" "${staging}/${file}"; then
+        err "无法获取 ${tag} 的 Gemini 宿主服务文件: $file"
+        return 1
+      fi
+      files+=("$file")
+    done
+  fi
 
   if [ ! -e "$host_dir" ] && [ ! -L "$host_dir" ]; then
     install -d -m 755 "$host_dir" || return 1
@@ -1698,9 +1745,13 @@ prepare_gemini_host() (
         return 1
       fi
     done
-    if ! fetch_gemini_artifact_grant_module "$tag" "$mode" "$staging" 0; then
-      err "${tag} 缺少 Gemini 默认载荷下载脚本或服务模板配置"
-      return 1
+    if gemini_target_needs_node_grant "$staging"; then
+      require_gemini_node "$use_default" || return 1
+      if ! fetch_gemini_host_file "$tag" "$mode" scripts/fetch-artifact-grant.mjs "${staging}/scripts/fetch-artifact-grant.mjs" ||
+        ! fetch_gemini_artifact_grant_module "$tag" "$mode" "$staging" 0; then
+        err "${tag} 缺少 Gemini 默认载荷下载脚本或服务模板配置"
+        return 1
+      fi
     fi
     if ! grep -Fq '@DEFAULT_PAYLOAD_ARGS@' "${staging}/${files[0]}"; then
       err "${tag} 缺少 Gemini 默认载荷下载脚本或服务模板配置"
@@ -1900,9 +1951,11 @@ PY
     local staged_payload
     staged_payload="$(mktemp -d "${INSTALL_DIR}/share/gemini/.prepare-payload.XXXXXX")" || return 1
     rmdir "$staged_payload" || return 1
-    local installer_script="${staging}/legacy/scripts/install-gemini-payload.mjs"
-    [ -f "$installer_script" ] || installer_script="${staging}/scripts/install-gemini-payload.mjs"
-    if ! node "$installer_script" \
+    local -a installer=(python3 -I "${staging}/scripts/gemini_agy_patch.py" install-payload)
+    if gemini_target_needs_node_payload "$staging"; then
+      installer=(node "${staging}/legacy/scripts/install-gemini-payload.mjs")
+    fi
+    if ! "${installer[@]}" \
       --source "$swap_source" --public-key "$swap_pubkey" --dest "$staged_payload"; then
       rm -rf -- "$staged_payload"
       err "新版本 CRAGGemini 签名载荷校验失败，已保留现有版本"
@@ -2008,15 +2061,18 @@ PY
       err "无法通过 Gemini 控制 socket 请求签名载荷初始化；请检查 journalctl -u vm2api-gemini.service"
       return 1
     }
-    status="$(printf '%s' "$result" | node -e '
-      const data = JSON.parse(require("node:fs").readFileSync(0, "utf8"))
-      if (typeof data.version === "string" && /^[0-9A-Za-z.-]+$/.test(data.version)) {
-        console.log(data.version, data.activation_required === true ? "awaiting_redemption" : "installed")
-      } else {
-        if (/^gemini_[a-z_]+$/.test(data.code ?? "")) console.error(data.code)
-        process.exitCode = 1
-      }
-    ')" || { err "Gemini 签名载荷未就绪，请检查安装源、公钥和 journalctl -u vm2api-gemini.service"; return 1; }
+    status="$(printf '%s' "$result" | python3 -I -c '
+import json, re, sys
+data = json.load(sys.stdin)
+version = data.get("version")
+if isinstance(version, str) and re.fullmatch(r"[0-9A-Za-z.-]+", version):
+    print(version, "awaiting_redemption" if data.get("activation_required") is True else "installed")
+else:
+    code = data.get("code")
+    if isinstance(code, str) and re.fullmatch(r"gemini_[a-z_]+", code):
+        print(code, file=sys.stderr)
+    sys.exit(1)
+')" || { err "Gemini 签名载荷未就绪，请检查安装源、公钥和 journalctl -u vm2api-gemini.service"; return 1; }
     read -r version activation <<< "$status"
     if [ -n "$manual_source" ]; then
       env_set VM2API_GEMINI_PAYLOAD_SOURCE "$manual_source" || return 1
@@ -2745,6 +2801,10 @@ start_stack() {
       restore_image_tag
       exit 1
     fi
+    if ! node_preflight; then
+      restore_image_tag
+      exit 1
+    fi
     if [ "$local_pg" = 1 ] && [ "$local_redis" = 1 ] && [ "$local_redis_state" = 1 ]; then
       if KIN_AUTO_SYNC_WRAP="$auto_sync_wrap" compose up -d; then
         wait_health || true
@@ -2778,6 +2838,7 @@ start_stack() {
   else
     build_source_images "$SERVICE_NAME" || { err "源码镜像构建失败，未重建控制面"; return 1; }
   fi
+  node_preflight || return 1
   # A successful build ends the reversible preparation phase. Any subsequent
   # failure may have already changed a container, so retain the selected code.
   source_upgrade_commit
@@ -2798,6 +2859,55 @@ start_stack() {
   return 1
 }
 
+# A target image without Node carries node-free. Ask it, with this deployment's environment,
+# whether a setting still asks for Node, while the old control plane is still serving. Images
+# that ship Node are not asked, and only the refusal (78) stops the upgrade.
+NODE_PREFLIGHT='[ ! -f /opt/vm2api/image-bin/node-free ] || exec /opt/vm2api/image-bin/kin-gateway node-preflight'
+
+node_preflight() {
+  local rc=0
+  (cd "${INSTALL_DIR}" && compose run --rm --no-deps -T --entrypoint sh "$SERVICE_NAME" -c "$NODE_PREFLIGHT" </dev/null) || rc=$?
+  [ "$rc" != 78 ] || return 1
+  [ "$rc" = 0 ] || warn "无法在目标镜像里检查旧 Node 设置（退出码 ${rc}），继续升级"
+}
+
+# The ops subcommands of kin-gateway replace the .mjs helpers. An older binary boots a whole
+# gateway on an unknown word, so look for a marker in it instead of trying one. Images without
+# the marker predate the removal of Node and legacy/, so their helpers are still there.
+GATEWAY_CLI=/opt/vm2api/image-bin/kin-gateway
+GATEWAY_CLI_PROBE="test -x ${GATEWAY_CLI} && LC_ALL=C grep -qaF KIN_UPDATE_CRAG_CORE_WAIT_MS ${GATEWAY_CLI}"
+
+gateway_has_ops_cli() {
+  docker exec "$1" sh -c "$GATEWAY_CLI_PROBE" >/dev/null 2>&1
+}
+
+# ops_argv <container> <name>: sets OPS to the command that runs the helper in that container.
+ops_argv() {
+  if gateway_has_ops_cli "$1"; then
+    OPS=("$GATEWAY_CLI" "$2")
+    return 0
+  fi
+  local script
+  for script in "/opt/vm2api/legacy/scripts/$2.mjs" "/opt/vm2api/scripts/$2.mjs"; do
+    if docker exec "$1" test -f "$script" >/dev/null 2>&1; then
+      OPS=(node "$script")
+      return 0
+    fi
+  done
+  return 1
+}
+
+# The control plane to exec into: the active colour of a blue/green install, else the service.
+control_container() {
+  local state="${BG_STATE_DIR:-${INSTALL_DIR}/bluegreen}" name
+  if [ -f "${state}/active" ]; then
+    name="$(cat "${state}/container" 2>/dev/null || true)"
+    printf '%s\n' "${name:-${SERVICE_NAME}-$(cat "${state}/active")}"
+  else
+    printf '%s\n' "$SERVICE_NAME"
+  fi
+}
+
 refresh_slot_services() {
   # The control-plane image carries the fresh slot payload. The running server
   # (the only process holding cluster links) syncs kernel/cli-node into local
@@ -2806,16 +2916,11 @@ refresh_slot_services() {
   # A stale kin-egress can keep the old binary and its listen port after this
   # refresh. Leaving that as a warning reports the upgrade done while the old
   # exit is still serving traffic.
-  local fleet_script=""
-  if docker exec "$SERVICE_NAME" test -f /opt/vm2api/legacy/scripts/fleet-services.mjs >/dev/null 2>&1; then
-    fleet_script=/opt/vm2api/legacy/scripts/fleet-services.mjs
-  elif docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/fleet-services.mjs >/dev/null 2>&1; then
-    fleet_script=/opt/vm2api/scripts/fleet-services.mjs
-  fi
-  if [ -z "$fleet_script" ]; then
+  local -a OPS
+  if ! ops_argv "$SERVICE_NAME" fleet-services; then
     err "控制面缺少槽刷新脚本，不能确认槽内二进制已换到当前版本"
     exit 1
-  elif ! docker exec "$SERVICE_NAME" node "$fleet_script"; then
+  elif ! docker exec "$SERVICE_NAME" "${OPS[@]}"; then
     err "槽内二进制刷新失败，见上方逐槽报告；失败的槽可能仍在跑旧的 cli-node / kin-egress"
     exit 1
   fi
@@ -2860,17 +2965,23 @@ sync_crag_debian13_os() {
     docker_exec+=(-e "VM2API_PAYLOAD_BASE_URL=${VM2API_PAYLOAD_BASE_URL}")
   fi
   docker_exec+=("$SERVICE_NAME")
+  local -a sync=()
   if command -v docker >/dev/null 2>&1 &&
-    [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ] &&
-    docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/fetch-payload.mjs >/dev/null 2>&1; then
-    if "${docker_exec[@]}" node /opt/vm2api/scripts/fetch-payload.mjs \
-      --dest /opt/vm2api --manifest /opt/vm2api/deploy/payload.json --check --crag-debian13 --if-pinned >/dev/null 2>&1; then
+    [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ]; then
+    if gateway_has_ops_cli "$SERVICE_NAME"; then
+      sync=("$GATEWAY_CLI" crag-os-sync --dest=/opt/vm2api --manifest=/opt/vm2api/deploy/payload.json --if-pinned)
+    elif docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/fetch-payload.mjs >/dev/null 2>&1; then
+      sync=(node /opt/vm2api/scripts/fetch-payload.mjs
+        --dest /opt/vm2api --manifest /opt/vm2api/deploy/payload.json --crag-debian13 --if-pinned)
+    fi
+  fi
+  if [ "${#sync[@]}" -gt 0 ]; then
+    if "${docker_exec[@]}" "${sync[@]}" --check >/dev/null 2>&1; then
       ok "crag-debian13 OS 资产已就绪"
       return 0
     fi
     info "下载并校验 crag-debian13 KVM OS 资产（share/os/crag-debian13）"
-    "${docker_exec[@]}" node /opt/vm2api/scripts/fetch-payload.mjs \
-      --dest /opt/vm2api --manifest /opt/vm2api/deploy/payload.json --crag-debian13 --if-pinned
+    "${docker_exec[@]}" "${sync[@]}"
     return $?
   fi
   if [ -f "${INSTALL_DIR}/scripts/fetch-payload.mjs" ] &&
@@ -2974,12 +3085,12 @@ cmd_update_crag() {
     return 1
   fi
   if [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ]; then
-    local update_script=/opt/vm2api/legacy/scripts/update-crag.mjs
-    if ! docker exec "$SERVICE_NAME" test -f "$update_script" >/dev/null 2>&1 &&
-      docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/update-crag.mjs >/dev/null 2>&1; then
-      update_script=/opt/vm2api/scripts/update-crag.mjs
+    local -a OPS
+    if ! ops_argv "$SERVICE_NAME" update-crag; then
+      err "控制面容器 ${SERVICE_NAME} 中没有 update-crag，请先升级控制面版本"
+      return 1
     fi
-    docker exec "$SERVICE_NAME" node "$update_script" /opt/vm2api "$CRAG_TARGET_VERSION" || return $?
+    docker exec "$SERVICE_NAME" "${OPS[@]}" /opt/vm2api "$CRAG_TARGET_VERSION" || return $?
     sync_crag_protocol_spec
     return
   fi
@@ -3022,18 +3133,18 @@ cmd_fleet_reconcile() {
     err "控制面容器 ${SERVICE_NAME} 未运行，请先启动控制面后执行 fleet-reconcile"
     return 1
   fi
-  local fleet_script=/opt/vm2api/legacy/scripts/fleet-services.mjs
-  if ! docker exec "$SERVICE_NAME" test -f "$fleet_script" >/dev/null 2>&1 &&
-    docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/fleet-services.mjs >/dev/null 2>&1; then
-    fleet_script=/opt/vm2api/scripts/fleet-services.mjs
+  local -a OPS
+  if ! ops_argv "$SERVICE_NAME" fleet-services; then
+    err "控制面容器 ${SERVICE_NAME} 中没有 fleet-services，请先升级控制面版本"
+    return 1
   fi
-  local -a args=("$fleet_script" /opt/vm2api --reconcile)
+  local -a args=("${OPS[@]}" /opt/vm2api --reconcile)
   [ "$RECONCILE_DRY_RUN" = 1 ] && args+=(--dry-run)
   [ "$RECONCILE_PULL_CRAG" = 1 ] && args+=(--pull-crag)
   [ "$RECONCILE_RECREATE_OUTDATED" = 1 ] && args+=(--recreate-outdated)
   [ -n "$CRAG_TARGET_VERSION" ] && args+=("--crag-tag=${CRAG_TARGET_VERSION}")
   [ -n "$RECONCILE_COMPONENTS" ] && args+=("--components=${RECONCILE_COMPONENTS}")
-  docker exec "$SERVICE_NAME" node "${args[@]}"
+  docker exec "$SERVICE_NAME" "${args[@]}"
 }
 
 cmd_vm_maintain() {
@@ -3054,6 +3165,21 @@ cmd_vm_maintain() {
 
   local mode="dry-run"
   [ "$MAINTAIN_APPLY" = 1 ] && mode="apply"
+  local rc=0 container running=0
+  local -a OPS
+  container="$(control_container)"
+  if [ "$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || true)" = true ]; then
+    running=1
+  fi
+  # Only --offline writes slot records without the control plane, and never beside a running one.
+  if [ "$MAINTAIN_OFFLINE" != 1 ] && [ "$running" != 1 ]; then
+    err "控制面容器 ${container} 未运行，未做任何修改。请启动控制面后重跑；只修复槽记录时显式加 --offline（不改磁盘和容器）"
+    return 1
+  fi
+  if [ "$MAINTAIN_OFFLINE" = 1 ] && [ "$running" = 1 ] && [ "$mode" = apply ]; then
+    err "控制面容器 ${container} 正在运行，--offline --apply 会和它同时写槽记录；请去掉 --offline"
+    return 1
+  fi
   if [ "$mode" = "apply" ] && [ "$MAINTAIN_OFFLINE" != 1 ]; then
     if [ "$MAINTAIN_JSON" = 1 ]; then
       refresh_kvm_runner_images >&2
@@ -3075,19 +3201,20 @@ cmd_vm_maintain() {
   [ "$MAINTAIN_STRICT" = 1 ] && args+=(--strict)
   [ "$MAINTAIN_OFFLINE" = 1 ] && args+=(--offline)
 
-  local rc=0
-  if [ "$MAINTAIN_OFFLINE" != 1 ] && [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ]; then
-    local maintain_script=""
-    if docker exec "$SERVICE_NAME" test -f /opt/vm2api/legacy/scripts/vm-maintain.mjs >/dev/null 2>&1; then
-      maintain_script=/opt/vm2api/legacy/scripts/vm-maintain.mjs
-    elif docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/vm-maintain.mjs >/dev/null 2>&1; then
-      maintain_script=/opt/vm2api/scripts/vm-maintain.mjs
-    fi
-    if [ -z "$maintain_script" ]; then
-      err "控制面容器 ${SERVICE_NAME} 中未找到 /opt/vm2api/legacy/scripts/vm-maintain.mjs，请先升级控制面版本"
+  if [ "$running" = 1 ]; then
+    if ! ops_argv "$container" vm-maintain; then
+      err "控制面容器 ${container} 中没有 vm-maintain，请先升级控制面版本"
       return 1
     fi
-    docker exec "$SERVICE_NAME" node "$maintain_script" /opt/vm2api "${args[@]}" || rc=$?
+    docker exec "$container" "${OPS[@]}" /opt/vm2api "${args[@]}" || rc=$?
+    return "$rc"
+  fi
+
+  # Offline with the control plane stopped: a throwaway container of the same service.
+  if [ -f "${INSTALL_DIR}/docker-compose.yml" ] &&
+    (cd "${INSTALL_DIR}" && compose run --rm --no-deps -T --entrypoint sh "$SERVICE_NAME" -c "$GATEWAY_CLI_PROBE") >/dev/null 2>&1; then
+    (cd "${INSTALL_DIR}" && compose run --rm --no-deps -T --entrypoint "$GATEWAY_CLI" "$SERVICE_NAME" \
+      vm-maintain /opt/vm2api "${args[@]}") || rc=$?
     return "$rc"
   fi
 
@@ -3098,19 +3225,11 @@ cmd_vm_maintain() {
     host_maintain_script="${INSTALL_DIR}/scripts/vm-maintain.mjs"
   fi
   if [ -n "$host_maintain_script" ] && command -v node >/dev/null 2>&1; then
-    if [ "$MAINTAIN_OFFLINE" != 1 ]; then
-      if [ "$MAINTAIN_JSON" = 1 ]; then
-        warn "控制面容器 ${SERVICE_NAME} 未运行，改用本地离线模式 (--offline) 执行 vm-maintain" >&2
-      else
-        warn "控制面容器 ${SERVICE_NAME} 未运行，改用本地离线模式 (--offline) 执行 vm-maintain"
-      fi
-      args+=(--offline)
-    fi
     node "$host_maintain_script" "${INSTALL_DIR}" "${args[@]}" || rc=$?
     return "$rc"
   fi
 
-  err "控制面容器 ${SERVICE_NAME} 未运行（且本机无 ${INSTALL_DIR}/legacy/scripts/vm-maintain.mjs），请先启动控制面后重试"
+  err "无法离线执行 vm-maintain：控制面镜像和 ${INSTALL_DIR} 里都没有可用的工具"
   return 1
 }
 
@@ -3127,21 +3246,16 @@ run_upgrade_vm_maintain() {
     err "控制面容器 ${SERVICE_NAME} 未运行，无法执行升级后 VM 统一巡检修复"
     return 1
   fi
-  local maintain_script=""
-  if docker exec "$SERVICE_NAME" test -f /opt/vm2api/legacy/scripts/vm-maintain.mjs >/dev/null 2>&1; then
-    maintain_script=/opt/vm2api/legacy/scripts/vm-maintain.mjs
-  elif docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/vm-maintain.mjs >/dev/null 2>&1; then
-    maintain_script=/opt/vm2api/scripts/vm-maintain.mjs
-  fi
-  if [ -z "$maintain_script" ]; then
-    warn "当前控制面镜像未包含 legacy/scripts/vm-maintain.mjs，跳过自动 VM 巡检修复"
+  local -a OPS
+  if ! ops_argv "$SERVICE_NAME" vm-maintain; then
+    warn "当前控制面镜像未包含 vm-maintain，跳过自动 VM 巡检修复"
     return 0
   fi
   if [ "$SYNC_WRAP" != 1 ]; then
     refresh_kvm_runner_images
   fi
   info "执行升级后 VM 状态/配置漂移/磁盘统一巡检修复..."
-  if ! docker exec "$SERVICE_NAME" node "$maintain_script" /opt/vm2api --apply --components=inventory,config,disk,runtime,circuit; then
+  if ! docker exec "$SERVICE_NAME" "${OPS[@]}" /opt/vm2api --apply --components=inventory,config,disk,runtime,circuit; then
     err "升级后 VM 统一巡检修复失败，请检查上方逐项报告或手动执行: bash ${INSTALL_DIR}/deploy/install.sh vm-maintain --apply"
     return 1
   fi
@@ -3313,6 +3427,7 @@ cmd_upgrade() {
       prepare_arch_env "$mode"
       prepare_arm64_host
       build_source_images "$SERVICE_NAME"
+      node_preflight || exit 1
     else
       fetch_release_files "$tag"
       ensure_env "$mode"
@@ -3324,6 +3439,7 @@ cmd_upgrade() {
         err "拉取目标镜像 ${target_image_tag} 失败（原控制面未受影响）"
         exit 1
       fi
+      VM2API_IMAGE_TAG="$target_image_tag" node_preflight || exit 1
     fi
 
     local -a margs=(--auto-catchup --sqlite-last-tag "$SQLITE_LAST_TAG")

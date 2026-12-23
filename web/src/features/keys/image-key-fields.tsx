@@ -119,7 +119,8 @@ type Props = {
   poolsLoading: boolean
   poolsError: boolean
   users?: PanelUser[]
-  onPolicy: (policy: ImagePolicy | null) => void
+  /** 字符串 = 还不能保存的原因。 */
+  onPolicy: (policy: ImagePolicy | string) => void
 }
 
 export default function ImageKeyFields({
@@ -269,7 +270,7 @@ export default function ImageKeyFields({
     group,
   ])
   useEffect(() => {
-    onPolicy(typeof result === 'string' ? null : result)
+    onPolicy(result)
   }, [result, onPolicy])
 
   function togglePool(id: string, on: boolean) {
@@ -546,11 +547,6 @@ export default function ImageKeyFields({
               移除失效模型 {id}
             </Button>
           ))}
-      <div role='status'>
-        {typeof result === 'string'
-          ? result
-          : `生图专属 · ${all ? '全部可用资源' : `${ids.length} 个池`} · ${selected.length} 个模型 · ${prices[mode]}`}
-      </div>
       {query.isError && (
         <Button
           type='button'

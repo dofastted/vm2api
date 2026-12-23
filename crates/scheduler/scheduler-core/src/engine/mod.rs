@@ -87,10 +87,43 @@ struct WaitablePoolPlan {
 struct SelectionProbeBudget {
     probed: SmallVec<[NodeKey; 8]>,
     blocked: SmallVec<[NodeKey; 8]>,
+    blocked_index: std::collections::HashSet<NodeKey>,
+    pending_roots: Vec<std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>>,
+    deferred_seats: usize,
+    snapshot_changed: bool,
+    carried: Option<reserve::ReplanPermit>,
+    has_alternative: bool,
     exhausted: bool,
 }
 
 impl SelectionProbeBudget {
+    // Preserve the ordered wake subscription, but avoid a quadratic scan when
+    // a busy tier has many more nodes than the inline list holds.
+    fn is_blocked(&self, key: &NodeKey) -> bool {
+        if self.blocked_index.is_empty() {
+            self.blocked.contains(key)
+        } else {
+            self.blocked_index.contains(key)
+        }
+    }
+
+    fn block(&mut self, key: &NodeKey) {
+        if self.is_blocked(key) {
+            return;
+        }
+        self.blocked.push(key.clone());
+        if !self.blocked_index.is_empty() {
+            self.blocked_index.insert(key.clone());
+        } else if self.blocked.spilled() {
+            self.blocked_index.extend(self.blocked.iter().cloned());
+        }
+    }
+
+    fn clear_blocked(&mut self) {
+        self.blocked.clear();
+        self.blocked_index.clear();
+    }
+
     /// `true` when `node_key` may be probed: it was already probed in this decision, or the
     /// budget still has room for one more distinct node.
     fn admit(&mut self, node_key: &NodeKey) -> bool {
@@ -236,6 +269,9 @@ pub struct SchedulerEngine {
     started_at: Instant,
     boot_nonce: u64,
     bootstrapped: AtomicBool,
+    // A gateway needs installed node/grant identities to restore persisted state.
+    // Config syncs and external overlays may bootstrap the graph during that read.
+    startup_hydration_pending: AtomicBool,
     control_plane_bootstrapped: AtomicBool,
     role: Mutex<Role>,
     topology_overlay: Mutex<TopologyOverlayState>,
@@ -304,6 +340,7 @@ impl SchedulerEngine {
             started_at: Instant::now(),
             boot_nonce,
             bootstrapped: AtomicBool::new(false),
+            startup_hydration_pending: AtomicBool::new(false),
             control_plane_bootstrapped: AtomicBool::new(false),
             role: Mutex::new(Role::Leader),
             topology_overlay: Mutex::new(TopologyOverlayState::default()),
@@ -494,11 +531,27 @@ impl SchedulerEngine {
             .clone()
     }
 
+    /// Close admission before installing the first topology, including external overlays.
+    pub fn begin_startup_hydration(&self) {
+        self.startup_hydration_pending
+            .store(true, Ordering::Release);
+    }
+
+    pub fn finish_startup_hydration(&self) {
+        self.startup_hydration_pending
+            .store(false, Ordering::Release);
+    }
+
+    fn ready_for_admission(&self) -> bool {
+        self.bootstrapped.load(Ordering::Acquire)
+            && !self.startup_hydration_pending.load(Ordering::Acquire)
+    }
+
     pub fn health(&self) -> HealthResponse {
         let snap = self.config.load();
         HealthResponse {
             ok: true,
-            bootstrapped: self.bootstrapped.load(Ordering::Acquire),
+            bootstrapped: self.ready_for_admission(),
             role: *self.role.lock(),
             config_version: snap.config_version(),
             epoch: self.events.current_epoch(),

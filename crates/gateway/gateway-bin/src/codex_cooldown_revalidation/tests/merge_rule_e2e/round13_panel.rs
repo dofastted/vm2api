@@ -84,6 +84,9 @@ impl ExitPort for NoopExit {
     ) -> Result<Option<ExitAudit>, ControlError> {
         Ok(None)
     }
+    fn check_boot(&self, _vm_id: &str, _owner: Option<&str>) -> Result<(), ControlError> {
+        Ok(())
+    }
     fn create_exit(
         &self,
         _vm_id: &str,
@@ -221,6 +224,7 @@ pub(super) fn state(
 
 pub(super) fn auth() -> axum::Extension<AuthContext> {
     axum::Extension(AuthContext {
+        scope: None,
         kind: AuthKind::Session,
         user: Some("fake-admin".into()),
         role: Some("admin".into()),

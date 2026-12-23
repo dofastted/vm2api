@@ -20,6 +20,7 @@ import { vmDiagnoseQueryOptions } from '@/features/vm/use-vm-recovery'
 import {
   firstFailingCheck,
   firstRecoverFailure,
+  hasDiagnosisChecks,
   type CheckStatus,
   type Diagnosis,
   type DiagnosisCheck,
@@ -133,13 +134,15 @@ export function VmRecoveryDialog({
       }),
     onSuccess: async (data) => {
       if (data.vm_id === vmId) setReport(data)
-      qc.setQueryData(
-        vmDiagnoseQueryOptions(data.vm_id).queryKey,
-        data.diagnosis
-      )
+      const diagnosisKey = vmDiagnoseQueryOptions(data.vm_id).queryKey
+      if (hasDiagnosisChecks(data.diagnosis)) {
+        qc.setQueryData(diagnosisKey, data.diagnosis)
+      }
       await Promise.all([
         qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
         qc.invalidateQueries({
+          // The detail prefix includes /diagnose: refetch full checks after
+          // recovery rather than publishing its compact runtime diagnosis.
           queryKey: vmQueryOptions(data.vm_id).queryKey,
         }),
         qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
@@ -158,7 +161,16 @@ export function VmRecoveryDialog({
     onError: (error: Error) => toastApiError(error),
   })
 
-  const diagnosis = report?.diagnosis ?? diagnose.data
+  const sample = report?.diagnosis ?? diagnose.data
+  const diagnosis = hasDiagnosisChecks(sample)
+    ? sample
+    : !diagnose.isFetching &&
+        !diagnose.isError &&
+        hasDiagnosisChecks(diagnose.data)
+      ? diagnose.data
+      : undefined
+  const incompleteDiagnosis =
+    !!sample && !hasDiagnosisChecks(sample) && !diagnosis
   const failing = diagnosis ? firstFailingCheck(diagnosis) : null
   const summary = !diagnosis
     ? null
@@ -207,6 +219,11 @@ export function VmRecoveryDialog({
           {diagnose.isError ? (
             <p className='text-sm text-[color:var(--status-bad)]'>
               {(diagnose.error as Error).message}
+            </p>
+          ) : null}
+          {incompleteDiagnosis && !diagnose.isFetching ? (
+            <p role='alert' className='text-sm text-[color:var(--status-warn)]'>
+              诊断结果不完整，请点击“重新检查”获取完整检查项。
             </p>
           ) : null}
           {diagnosis ? <DiagnosisList diagnosis={diagnosis} /> : null}

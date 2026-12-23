@@ -152,6 +152,8 @@ pub struct PanelData {
     pub default_key_concurrency: f64,
     /// Optional live reader overriding [`Self::default_key_concurrency`] when routing reloads.
     pub live_default_key_concurrency: Option<std::sync::Arc<dyn Fn() -> f64 + Send + Sync>>,
+    pub key_snapshot:
+        Option<std::sync::Arc<dyn Fn() -> scheduler_proto::ConfigSnapshot + Send + Sync>>,
     /// SWR cache of `GET /api/panel/api-keys` (`dash:panel:` namespace).
     pub key_list_cache: std::sync::Arc<crate::swr::PanelCache>,
     /// Proxy / request-log facts and the usage-profile writer for onboarding.
@@ -185,15 +187,28 @@ impl KeyInflight for NoKeyInflight {
 impl PanelData {
     pub fn new(store: vm2_store::Store, slots: std::sync::Arc<dyn SlotDirectory>) -> Self {
         let clock_store = store.clone();
+        let key_list_cache = std::sync::Arc::new(crate::swr::PanelCache::new(std::sync::Arc::new(
+            move || clock_store.now_ms(),
+        )));
+        // A write on a peer bypasses this process's HTTP mutation middleware.
+        let weak = std::sync::Arc::downgrade(&key_list_cache);
+        store.cache().register_listener(move |prefixes, _| {
+            if prefixes
+                .iter()
+                .any(|p| matches!(p.as_str(), "dash:" | "dash:panel:"))
+                && let Some(cache) = weak.upgrade()
+            {
+                cache.invalidate_namespace("panel");
+            }
+        });
         Self {
             store,
             slots,
             key_usage: std::sync::Arc::new(NoKeyUsage),
             default_key_concurrency: 20.0,
             live_default_key_concurrency: None,
-            key_list_cache: std::sync::Arc::new(crate::swr::PanelCache::new(std::sync::Arc::new(
-                move || clock_store.now_ms(),
-            ))),
+            key_snapshot: None,
+            key_list_cache,
             facts: std::sync::Arc::new(NoOnboardingFacts),
             key_inflight: std::sync::Arc::new(NoKeyInflight),
         }

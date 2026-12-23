@@ -382,8 +382,13 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
             top_level_cache_control.as_ref(),
         );
         let mut context_management = draft.passthrough().anthropic_context_management.clone();
-        let direct_betas =
-            build_anthropic_direct_betas(draft, ctx, context_management.as_ref(), has_1h_cache);
+        let direct_betas = build_anthropic_direct_betas(
+            draft,
+            ctx,
+            context_management.as_ref(),
+            has_1h_cache,
+            &messages,
+        );
         let direct_beta_lower: HashSet<String> = direct_betas
             .iter()
             .map(|b| b.to_ascii_lowercase())
@@ -443,6 +448,9 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
         if max_tokens == 0 {
             max_tokens = DEFAULT_ANTHROPIC_DIRECT_MAX_TOKENS;
         }
+        // Raising a small request before resolving thinking could suppress the
+        // existing 4096-token allowance. Apply the floor to the resolved value.
+        max_tokens = max_tokens.max(draft.anthropic_output_floor.unwrap_or_default());
 
         let output_config = build_anthropic_direct_output_config(draft);
 
@@ -660,6 +668,7 @@ fn build_anthropic_direct_betas(
     ctx: &SlotContext,
     context_management: Option<&Value>,
     has_1h_cache: bool,
+    messages: &[Value],
 ) -> Vec<String> {
     let rejected_lower: HashSet<String> = ctx
         .sticky_rejected_betas
@@ -784,6 +793,8 @@ fn build_anthropic_direct_betas(
         );
     }
 
+    let spec = gateway_proto::current_spec();
+    let inline_betas = crate::cc_native::inline_tool_betas(messages, &spec);
     let wants_structured_outputs = draft
         .params()
         .response_format
@@ -791,7 +802,7 @@ fn build_anthropic_direct_betas(
         .and_then(crate::cc_native::convert_response_format_to_anthropic)
         .is_some()
         || draft.tools().iter().any(|t| t.strict == Some(true));
-    if wants_structured_outputs {
+    if wants_structured_outputs || inline_betas.contains(&BETA_STRUCTURED_OUTPUTS) {
         push_beta_token(
             &mut betas,
             &mut seen_lower,
@@ -813,7 +824,7 @@ fn build_anthropic_direct_betas(
                         || m.get("input_examples").is_some_and(|v| !v.is_null())
                 })
     });
-    if wants_advanced_tool_use {
+    if wants_advanced_tool_use || inline_betas.contains(&BETA_ADVANCED_TOOL_USE) {
         push_beta_token(
             &mut betas,
             &mut seen_lower,
@@ -836,6 +847,9 @@ fn build_anthropic_direct_betas(
         );
     }
 
+    for beta in inline_betas {
+        push_beta_token(&mut betas, &mut seen_lower, &rejected_lower, beta);
+    }
     betas
 }
 

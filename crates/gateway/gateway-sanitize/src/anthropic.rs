@@ -2117,12 +2117,12 @@ fn replace_path_outside_urls(text: &str, from: &str, to: &str, is_json: bool) ->
 }
 
 fn before_starts_remote_url(before: &str) -> bool {
-    let token_start = before
-        .rfind(|c: char| {
+    let token = before
+        .rsplit_once(|c: char| {
             c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '(' | '[' | ',' | ';')
         })
-        .map_or(0, |i| i + 1);
-    let token_lower = before[token_start..].to_ascii_lowercase();
+        .map_or(before, |(_, token)| token);
+    let token_lower = token.to_ascii_lowercase();
     token_lower.starts_with("http://")
         || token_lower.starts_with("https://")
         || token_lower.starts_with("ws://")

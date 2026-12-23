@@ -406,7 +406,9 @@ const VIRTUAL_POOL_IDS: [&str; 5] = [
 ];
 
 fn pool_config(routing: &Value) -> (Value, Value, f64) {
-    let pool = vm2_core::routing::normalize::normalize_pool_routing(routing.get("pool"));
+    let pool = vm2_core::routing::normalize::normalize_pool_routing(
+        vm2_core::routing::vendors::scheduler(routing, "anthropic"),
+    );
     let strategy = pool.get("strategy").cloned().unwrap_or(json!("balanced"));
     let fable =
         to_number(nn(routing.pointer("/concurrency/fable_max_per_account")).unwrap_or(&json!(4)));
@@ -997,6 +999,9 @@ impl vm2_panel::p10::SchedulerView for ProcessSchedulerView {
 
 // ------------------------------------------------------------------------------ pool live
 
+/// How long the pools build waits for the Gemini host's environment list.
+const GEMINI_LIST_WAIT: std::time::Duration = std::time::Duration::from_millis(1_500);
+
 /// The pool views' live context (`assembleLiveContext`).
 pub struct ProcessPoolLive {
     pub engine: Arc<SchedulerEngine>,
@@ -1049,12 +1054,16 @@ impl vm2_panel::p10::PoolLive for ProcessPoolLive {
             }
         }
         let host = self.gemini_host.clone();
+        // Node reads the in-memory scheduler list here; the host round-trip is bounded so a busy
+        // Gemini host cannot hold the pools build (and its blocking thread) past the wait. On a
+        // timeout the previous list is kept, however old.
         let fetched = match tokio::runtime::Handle::try_current() {
             Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
                 tokio::task::block_in_place(|| {
                     h.block_on(async move {
-                        host.call("list", json!({}))
+                        tokio::time::timeout(GEMINI_LIST_WAIT, host.call("list", json!({})))
                             .await
+                            .ok()?
                             .ok()
                             .and_then(|v| v.get("environments").and_then(Value::as_array).cloned())
                     })
@@ -1127,7 +1136,7 @@ pub async fn live_credentials(
         Box::pin(async move {
             let id = vm.get("id").map(to_js_string).unwrap_or_default();
             let home = root.join("vms").join(&id).join("cli-home");
-            let file = tokio::task::spawn_blocking(move || {
+            let file = vm2_panel::swr::spawn_blocking_load(move || {
                 vm2_oauth::credfile::read_slot_credential_identity(&home)
             })
             .await
@@ -1293,15 +1302,19 @@ impl LiveListInputs {
             if !want_runtime {
                 return (None, timed(t));
             }
-            let m = self.store.account_runtime().list().await.ok().map(|rows| {
-                let mut m = HashMap::new();
-                for r in rows {
-                    if let (Some(id), Ok(v)) = (r.account_id.clone(), serde_json::to_value(&r)) {
-                        m.insert(id, v);
-                    }
+            let m = match self.store.account_runtime().list().await {
+                Ok(rows) => rows
+                    .into_iter()
+                    .map(|row| {
+                        let id = row.account_id.clone()?;
+                        Some((id, serde_json::to_value(row).ok()?))
+                    })
+                    .collect::<Option<HashMap<_, _>>>(),
+                Err(_) => {
+                    tracing::warn!("[panel] account_runtime list failed, snapshot is incomplete");
+                    None
                 }
-                m
-            });
+            };
             (m, timed(t))
         };
         let want_identities = i.slot_identities.is_none();
@@ -1414,7 +1427,8 @@ impl LiveListInputs {
             ));
         }
         i.phase_ms.push(("sched", sched_ms));
-        if runtime.is_some() {
+        if want_runtime {
+            i.runtime_unavailable = runtime.is_none();
             i.runtime_by_id = runtime;
         }
         i.phase_ms.push(("runtime", runtime_ms));
@@ -1445,44 +1459,61 @@ impl LiveListInputs {
 }
 
 impl ProcessDashboardFacts {
-    async fn pool_snapshot_async(&self) -> Option<Value> {
-        let vms = self.slots.list_views().await;
+    /// The pool rows + config for the views: one bounded read of `ProxyService.ctl` (the prober
+    /// and exit writes hold it across their PostgreSQL save), the previous copy when it stays busy.
+    /// The 1000+ public views are built from the copy off the lock, on a blocking thread: building
+    /// them under the lock made every `/vms` build, probe and Gemini inventory queue behind each
+    /// other (`pool=` 1.1-17.8 s in the 2.0.233 cutover).
+    async fn pool_rows(&self) -> Arc<vm2_panel::handlers::proxies::PoolRowsCopy> {
+        self.proxies
+            .pool_copy(vm2_panel::handlers::proxies::POOL_READ_WAIT)
+            .await
+    }
+
+    pub(crate) async fn pool_snapshot_async(&self) -> Option<Value> {
+        let (vms, pool) = tokio::join!(self.slots.list_views(), self.pool_rows());
         let nodes = self.cluster_nodes.nodes();
-        let ctl = self.proxies.ctl.lock().await;
-        let anthropic = |_p: &vm2_slot::jscompat_local::json::JsObject| -> Option<Value> { None };
-        let input = vm2_panel::handlers::proxy_view::SnapshotInput {
-            rows: ctl.pool.rows(),
-            config: &ctl.pool.config,
-            facts: vm2_panel::handlers::proxy_view::SlotFacts {
-                vms: &vms,
-                nodes: &nodes,
-            },
-            probing: false,
-            anthropic: &anthropic,
-        };
-        Some(Value::Object(
-            vm2_panel::handlers::proxy_view::pool_snapshot(&input),
-        ))
+        vm2_panel::swr::spawn_blocking_load(move || {
+            let anthropic =
+                |_p: &vm2_slot::jscompat_local::json::JsObject| -> Option<Value> { None };
+            let input = vm2_panel::handlers::proxy_view::SnapshotInput {
+                rows: &pool.rows,
+                config: &pool.config,
+                facts: vm2_panel::handlers::proxy_view::SlotFacts {
+                    vms: &vms,
+                    nodes: &nodes,
+                },
+                probing: false,
+                anthropic: &anthropic,
+            };
+            Value::Object(vm2_panel::handlers::proxy_view::pool_snapshot(&input))
+        })
+        .await
+        .ok()
     }
 
     async fn proxy_snapshot_async(&self) -> Option<Value> {
-        let vms = self.slots.list_views().await;
+        let (vms, pool) = tokio::join!(self.slots.list_views(), self.pool_rows());
         let nodes = self.cluster_nodes.nodes();
-        let ctl = self.proxies.ctl.lock().await;
-        let anthropic = |_p: &vm2_slot::jscompat_local::json::JsObject| -> Option<Value> { None };
-        let input = vm2_panel::handlers::proxy_view::SnapshotInput {
-            rows: ctl.pool.rows(),
-            config: &ctl.pool.config,
-            facts: vm2_panel::handlers::proxy_view::SlotFacts {
-                vms: &vms,
-                nodes: &nodes,
-            },
-            probing: false,
-            anthropic: &anthropic,
-        };
-        Some(Value::Object(
-            vm2_panel::handlers::proxy_view::panel_snapshot(&input, "admin", None),
-        ))
+        vm2_panel::swr::spawn_blocking_load(move || {
+            let anthropic =
+                |_p: &vm2_slot::jscompat_local::json::JsObject| -> Option<Value> { None };
+            let input = vm2_panel::handlers::proxy_view::SnapshotInput {
+                rows: &pool.rows,
+                config: &pool.config,
+                facts: vm2_panel::handlers::proxy_view::SlotFacts {
+                    vms: &vms,
+                    nodes: &nodes,
+                },
+                probing: false,
+                anthropic: &anthropic,
+            };
+            Value::Object(vm2_panel::handlers::proxy_view::panel_snapshot(
+                &input, "admin", None,
+            ))
+        })
+        .await
+        .ok()
     }
 }
 
@@ -1598,14 +1629,29 @@ impl vm2_panel::p10::dashboard::DashboardFacts for ProcessDashboardFacts {
         _active: Option<&str>,
         bypass: bool,
     ) -> Vec<Value> {
-        let records = self.slot_data.records().await;
+        self.vm_snapshot(listed, _active, bypass).await.0
+    }
+
+    async fn vm_snapshot(
+        &self,
+        listed: Vec<Value>,
+        _active: Option<&str>,
+        bypass: bool,
+    ) -> (Vec<Value>, bool) {
+        let (records, complete) = self.slot_data.records_snapshot().await;
         let inputs = self.slot_data.inputs(&records, bypass).await;
         let now = now_ms();
         let by_id: HashMap<String, &Value> = records
             .iter()
             .filter_map(|r| r.get("id").map(|id| (to_js_string(id), r)))
             .collect();
-        listed
+        let complete = complete
+            && !inputs.runtime_unavailable
+            && by_id.len() == listed.len()
+            && listed
+                .iter()
+                .all(|s| s["id"].as_str().is_some_and(|id| by_id.contains_key(id)));
+        let views = listed
             .into_iter()
             .map(|s| {
                 let id = s.get("id").map(to_js_string).unwrap_or_default();
@@ -1619,7 +1665,8 @@ impl vm2_panel::p10::dashboard::DashboardFacts for ProcessDashboardFacts {
                 };
                 vm2_panel::handlers::slots::view::enrich_vm(&summary, &inputs, "admin", now)
             })
-            .collect()
+            .collect();
+        (views, complete)
     }
 
     fn host_stats(&self) -> Value {

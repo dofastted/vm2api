@@ -85,11 +85,15 @@ const LOAD_API_KEY_PG_BY_HASH_SQL: &str = r#"SELECT
     k.last_used_at,
     COALESCE(to_jsonb(k) ->> 'device_id_trust', 'trusted'),
     CASE WHEN to_jsonb(k) ? 'key_mode' THEN to_jsonb(k) ->> 'key_mode' ELSE 'standard' END,
-    to_jsonb(k) ->> 'image_billing', k.xmin::text
+    to_jsonb(k) ->> 'image_billing', k.xmin::text,
+    to_jsonb(k) ->> 'access_mode', to_jsonb(k) ->> 'platforms',
+    to_regclass('api_key_pool_bindings') IS NOT NULL AS has_bindings,
+    EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('scheduler_pools')
+            AND attname = 'jev_profile' AND NOT attisdropped) AS has_jev_profile
  FROM api_keys k
  LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
  LEFT JOIN groups g ON g.id = COALESCE(k.group_id, 1) AND g.deleted_at IS NULL
- WHERE k.key_hash = $1 AND k.deleted_at IS NULL
+ WHERE k.key_hash IN ($1, 'scope:' || $1) AND k.deleted_at IS NULL
  LIMIT 1"#;
 
 const LOAD_API_KEY_PG_BY_ID_SQL: &str = r#"SELECT
@@ -137,7 +141,11 @@ const LOAD_API_KEY_PG_BY_ID_SQL: &str = r#"SELECT
     k.last_used_at,
     COALESCE(to_jsonb(k) ->> 'device_id_trust', 'trusted'),
     CASE WHEN to_jsonb(k) ? 'key_mode' THEN to_jsonb(k) ->> 'key_mode' ELSE 'standard' END,
-    to_jsonb(k) ->> 'image_billing', k.xmin::text
+    to_jsonb(k) ->> 'image_billing', k.xmin::text,
+    to_jsonb(k) ->> 'access_mode', to_jsonb(k) ->> 'platforms',
+    to_regclass('api_key_pool_bindings') IS NOT NULL AS has_bindings,
+    EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('scheduler_pools')
+            AND attname = 'jev_profile' AND NOT attisdropped) AS has_jev_profile
  FROM api_keys k
  LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
  LEFT JOIN groups g ON g.id = COALESCE(k.group_id, 1) AND g.deleted_at IS NULL
@@ -200,6 +208,23 @@ pub(super) async fn load_api_key_pg_with_client(
 
     let id: String = row.get(0);
     let key_hash: String = row.get(1);
+    let access_mode: Option<String> = row.get(46);
+    let platforms = row
+        .get::<_, Option<String>>(47)
+        .map(|raw| serde_json::from_str::<Vec<String>>(&raw).map_err(|_| invalid_policy()))
+        .transpose()?;
+    let scoped = access_mode.is_some();
+    let protected = key_hash.starts_with("scope:");
+    let key_hash = match (key_hash.strip_prefix("scope:"), scoped, platforms.is_some()) {
+        (Some(hash), true, true) if key_mode == KeyMode::Standard => hash.to_owned(),
+        (None, true, true)
+            if key_mode == KeyMode::Standard && access_mode.as_deref() == Some("all") =>
+        {
+            key_hash
+        }
+        (None, false, false) => key_hash,
+        _ => return Err(invalid_policy()),
+    };
     let status: String = row.get(3);
     let allowed_vms_raw: String = row.get(4);
     let vm_pool_id: Option<String> = row.get(5);
@@ -227,8 +252,15 @@ pub(super) async fn load_api_key_pg_with_client(
     let rate_multiplier: f64 = row.get(28);
     let key_owner_id: Option<String> = row
         .get::<_, Option<String>>(29)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(|s| crate::canonical_key_owner(&s).to_owned());
+    // An explicit malformed tenant must never become a platform key through trimming.
+    if key_owner_id
+        .as_deref()
+        .is_some_and(crate::is_reserved_key_owner)
+    {
+        return Err(invalid_policy());
+    }
     let raw_permission_tier: String = row.get(30);
     let permission_tier = if key_owner_id.is_some() && raw_permission_tier == "platform" {
         "tenant".to_owned()
@@ -293,23 +325,28 @@ pub(super) async fn load_api_key_pg_with_client(
     let mut default_binding_pool_id: Option<String> = None;
     // A concurrent key+bindings commit must never combine two policy generations.
     let bindings = async {
-        if key_mode == KeyMode::ImageOnly {
+        if key_mode == KeyMode::ImageOnly || scoped {
             let version: String = row.get(45);
             let sql = "SELECT b.pool_id, b.is_default::integer FROM api_key_pool_bindings b JOIN api_keys k ON k.id=b.api_key_id WHERE k.id=$1 AND k.xmin::text=$2 ORDER BY b.pool_id";
             let stmt = client.prepare_cached(sql).await?;
             return client.query(&stmt, &[&id, &version]).await;
         }
+        // A missing optional relation aborts the entire reconciliation transaction,
+        // even if Rust ignores the error and proceeds to read billing_applied_ops.
+        if !row.get::<_, bool>("has_bindings") {
+            return Ok(Vec::new());
+        }
         let stmt = client.prepare_cached(LOAD_API_KEY_POOLS_PG_SQL).await?;
         client.query(&stmt, &[&id]).await
     }.await;
     match bindings {
-        Err(_) if key_mode == KeyMode::ImageOnly => return Err(invalid_policy()),
-        Err(_) => {} // legacy schemas can predate the bindings table
+        Err(_) if key_mode == KeyMode::ImageOnly || scoped => return Err(invalid_policy()),
+        Err(e) => return Err(StoreError::Database(e.to_string())),
         Ok(pool_rows) => {
             for pr in pool_rows {
                 let pid: String = pr.try_get(0).map_err(|_| invalid_policy())?;
                 let is_def: i32 = pr.try_get(1).map_err(|_| invalid_policy())?;
-                if key_mode == KeyMode::ImageOnly
+                if (key_mode == KeyMode::ImageOnly || scoped)
                     && (pid.trim().is_empty()
                         || pid.starts_with("__virtual_")
                         || !matches!(is_def, 0 | 1)
@@ -326,6 +363,14 @@ pub(super) async fn load_api_key_pg_with_client(
             }
         }
     }
+    if scoped
+        && !protected
+        && (pool_binding_mode != "legacy_scope"
+            || db_default_pool_id.is_some()
+            || !allowed_pool_ids.is_empty())
+    {
+        return Err(invalid_policy());
+    }
     if key_mode == KeyMode::ImageOnly
         && ((db_default_pool_id.is_none()
             && pool_binding_mode != crate::models::IMAGE_ALL_RESOURCES)
@@ -333,22 +378,25 @@ pub(super) async fn load_api_key_pg_with_client(
     {
         return Err(invalid_policy());
     }
-    let effective_vm_pool_id =
-        if key_mode == KeyMode::ImageOnly || group_type.trim().eq_ignore_ascii_case("gemini") {
-            None
-        } else {
-            vm_pool_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        };
+    let effective_vm_pool_id = if scoped
+        || key_mode == KeyMode::ImageOnly
+        || group_type.trim().eq_ignore_ascii_case("gemini")
+    {
+        None
+    } else {
+        vm_pool_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
     if allowed_pool_ids.is_empty() {
         if let Some(pid) = &effective_vm_pool_id {
             allowed_pool_ids.push(CompactString::from(pid.as_str()));
         }
     }
     let default_pool_id = db_default_pool_id
+        .filter(|id| !scoped || allowed_pool_ids.iter().any(|p| p.as_str() == id))
         .or(default_binding_pool_id)
         .or(effective_vm_pool_id);
 
@@ -364,31 +412,32 @@ pub(super) async fn load_api_key_pg_with_client(
         }
     }
     let mut pool_jev_profiles = serde_json::Map::new();
-    if !candidate_pool_ids.is_empty() {
-        if let Ok(sp_stmt) = client
+    if !candidate_pool_ids.is_empty() && row.get::<_, bool>("has_jev_profile") {
+        let sp_stmt = client
             .prepare_cached(LOAD_SCHEDULER_POOL_JEV_PROFILES_PG_SQL)
             .await
-        {
-            if let Ok(sp_rows) = client.query(&sp_stmt, &[&candidate_pool_ids]).await {
-                for sr in sp_rows {
-                    let pid: String = sr.get(0);
-                    let prof: Option<String> = sr.get(1);
-                    let pid_trimmed = pid.trim();
-                    if let Some(norm) = prof
-                        .as_deref()
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .filter(|s| {
-                            matches!(
-                                s.as_str(),
-                                "inherit_global" | "enforce" | "downgrade_only" | "bypass_trusted"
-                            )
-                        })
-                    {
-                        if !pid_trimmed.is_empty() {
-                            pool_jev_profiles
-                                .insert(pid_trimmed.to_owned(), serde_json::Value::String(norm));
-                        }
-                    }
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let sp_rows = client
+            .query(&sp_stmt, &[&candidate_pool_ids])
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        for sr in sp_rows {
+            let pid: String = sr.get(0);
+            let prof: Option<String> = sr.get(1);
+            let pid_trimmed = pid.trim();
+            if let Some(norm) = prof
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| {
+                    matches!(
+                        s.as_str(),
+                        "inherit_global" | "enforce" | "downgrade_only" | "bypass_trusted"
+                    )
+                })
+            {
+                if !pid_trimmed.is_empty() {
+                    pool_jev_profiles
+                        .insert(pid_trimmed.to_owned(), serde_json::Value::String(norm));
                 }
             }
         }
@@ -400,6 +449,8 @@ pub(super) async fn load_api_key_pg_with_client(
         .map(str::to_owned);
 
     let tier_policy = serde_json::json!({
+        "access_mode": access_mode,
+        "platforms": platforms,
         "category": category,
         "group_type": group_type,
         "group_id": group_id,
@@ -665,6 +716,7 @@ pub(super) async fn commit_billing_ops_pg(
     // usage counters and money. A replay after release cannot debit the key.
     let mut reserved_ops = Vec::new();
     let mut reserved_keys = Vec::new();
+    let mut payloads = Vec::new();
     for (op, delta) in &deduped {
         if op.starts_with("req:") {
             if delta.requests != 1 || delta.quota_requests_used != 1 {
@@ -672,7 +724,38 @@ pub(super) async fn commit_billing_ops_pg(
             }
             reserved_ops.push(op.clone());
             reserved_keys.push(delta.key_id.clone());
+            payloads.push(
+                serde_json::to_string(delta)
+                    .map_err(|e| StoreError::Database(format!("encode terminal billing: {e}")))?,
+            );
         }
+    }
+    if !reserved_ops.is_empty() {
+        // Commit evidence separately: a failed accounting transaction must not
+        // erase its own replay source. Concurrent replays cannot replace it.
+        let journal = client
+            .transaction()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        journal
+            .batch_execute("SET LOCAL synchronous_commit=on; SET LOCAL statement_timeout='3s'")
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        journal
+            .execute(
+                "UPDATE request_quota_holds h SET terminal_delta=o.payload,
+                    recover_after=clock_timestamp()+interval '5 seconds'
+             FROM unnest($1::text[],$2::text[],$3::text[]) AS o(op_id,key_id,payload)
+             WHERE h.op_id=o.op_id AND h.api_key_id=o.key_id AND h.prepare_until IS NULL
+               AND h.terminal_delta IS NULL",
+                &[&reserved_ops, &reserved_keys, &payloads],
+            )
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        journal
+            .commit()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
     }
     let mut transaction = if strong_commit || !reserved_ops.is_empty() {
         let tx = client
@@ -693,15 +776,31 @@ pub(super) async fn commit_billing_ops_pg(
             .query(
                 "DELETE FROM request_quota_holds h
                  USING unnest($1::text[], $2::text[]) AS o(op_id,key_id)
-                 WHERE h.op_id=o.op_id AND h.api_key_id=o.key_id RETURNING h.op_id",
+                 WHERE h.op_id=o.op_id AND h.api_key_id=o.key_id AND h.terminal_delta IS NOT NULL
+                   AND EXISTS (SELECT 1 FROM api_keys k WHERE k.id=h.api_key_id AND k.deleted_at IS NULL)
+                 RETURNING h.op_id,h.terminal_delta",
                 &[&reserved_ops, &reserved_keys],
             )
             .await
             .map_err(|e| StoreError::Database(e.to_string()))?
-            .into_iter()
-            .map(|row| row.get::<_, String>(0))
-            .collect::<std::collections::HashSet<_>>();
-        deduped.retain(|op, _| !op.starts_with("req:") || consumed.contains(op));
+            .into_iter();
+        let mut accepted = std::collections::HashSet::new();
+        for row in consumed {
+            let op: String = row.get(0);
+            let durable: AccumulatedBillingDelta = serde_json::from_str(row.get(1))
+                .map_err(|_| StoreError::Database("invalid terminal billing journal".into()))?;
+            if durable.requests != 1
+                || durable.quota_requests_used != 1
+                || durable.key_id != deduped[&op].key_id
+            {
+                return Err(StoreError::Database(
+                    "terminal billing identity mismatch".into(),
+                ));
+            }
+            accepted.insert(op.clone());
+            deduped.insert(op, durable);
+        }
+        deduped.retain(|op, _| !op.starts_with("req:") || accepted.contains(op));
     }
 
     let n = deduped.len();

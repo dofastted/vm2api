@@ -22,7 +22,7 @@ use crate::db::StoreDatabase;
 use crate::error::StoreError;
 use crate::scheduler_persistence::SchedulerPersistenceStore;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 async fn query_json_rows(
     client: &deadpool_postgres::Client,
@@ -325,7 +325,13 @@ impl SchedulerPersistenceStore {
             {
                 return Ok(Vec::new());
             }
-            Err(e) => return Err(StoreError::Database(e.to_string())),
+            Err(e) => {
+                return Err(StoreError::Database(
+                    e.as_db_error()
+                        .map(|db| db.to_string())
+                        .unwrap_or_else(|| e.to_string()),
+                ));
+            }
         };
         let parse = |s: Option<String>| -> Option<Map<String, Value>> {
             match s.and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
@@ -529,12 +535,31 @@ impl SchedulerPersistenceStore {
         Ok(out)
     }
 
+    /// Registered cluster node IDs (`cluster_nodes.id`) for offline detection when live
+    /// `ClusterManager` state (`live_sources`) is not attached.
+    ///
+    /// Note: PG18 `cluster_nodes` stores static SSH node definitions only (no `status` column).
+    /// Live cluster node reachability (`Ssh` / `Direct` / `Offline`) is owned in-memory by
+    /// `vm2_cluster::manager::ClusterManager::slot_data_path` via `live_sources.cluster`.
+    pub async fn load_topology_cluster_node_ids(&self) -> Result<HashSet<String>, StoreError> {
+        let client = self.topology_client().await?;
+        let rows = query_json_rows(&client, "SELECT id FROM cluster_nodes").await?;
+        let mut out = HashSet::with_capacity(rows.len());
+        for r in rows {
+            let id = r.get("id").map(value_to_key).unwrap_or_default();
+            if !id.is_empty() {
+                out.insert(id);
+            }
+        }
+        Ok(out)
+    }
+
     /// Codex VM ids currently placed in `openai_degraded` scheduling restriction by the
     /// `openai-degraded` plugin (`plugin_slot_states.restricted = TRUE`).
     /// Tolerates pre-migration databases (`42P01` undefined_table / `42703` undefined_column).
     pub async fn load_topology_openai_degraded_restricted(
         &self,
-    ) -> Result<std::collections::HashSet<String>, StoreError> {
+    ) -> Result<Option<HashSet<String>>, StoreError> {
         let client = self.topology_client().await?;
         let rows = match client
             .query(
@@ -549,7 +574,8 @@ impl SchedulerPersistenceStore {
                 if e.as_db_error()
                     .is_some_and(|db| matches!(db.code().code(), "42P01" | "42703")) =>
             {
-                return Ok(std::collections::HashSet::new());
+                // An unavailable schema cannot confirm that a restriction was lifted.
+                return Ok(None);
             }
             Err(e) => {
                 return Err(StoreError::Database(
@@ -559,16 +585,17 @@ impl SchedulerPersistenceStore {
                 ));
             }
         };
-        let mut out = std::collections::HashSet::with_capacity(rows.len());
+        let mut out = HashSet::with_capacity(rows.len());
         for row in rows {
-            if let Ok(vm_id) = row.try_get::<_, String>(0) {
-                let id = vm_id.trim();
-                if !id.is_empty() {
-                    out.insert(id.to_owned());
-                }
+            let vm_id = row
+                .try_get::<_, &str>(0)
+                .map_err(|e| StoreError::Database(format!("plugin_slot_states.vm_id: {e}")))?;
+            let id = vm_id.trim();
+            if !id.is_empty() {
+                out.insert(id.to_owned());
             }
         }
-        Ok(out)
+        Ok(Some(out))
     }
 }
 

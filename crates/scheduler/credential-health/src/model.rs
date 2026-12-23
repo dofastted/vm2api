@@ -42,6 +42,7 @@ impl Channel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
+    ModelTest,
     Inference,
     Refresh,
     KernelHealth,
@@ -53,6 +54,7 @@ pub enum Source {
 impl Source {
     pub const fn strength(self) -> u8 {
         match self {
+            Self::ModelTest => 6,
             Self::Inference => 5,
             Self::Refresh => 4,
             Self::KernelHealth => 3,
@@ -214,6 +216,8 @@ impl ReasonCode {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Signal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub code: ReasonCode,
     #[serde(default)]
     pub scope: Scope,
@@ -234,6 +238,7 @@ pub struct Signal {
 impl Signal {
     pub fn account(code: ReasonCode) -> Self {
         Self {
+            model: None,
             code,
             scope: Scope::Account,
             until_ms: None,
@@ -247,6 +252,7 @@ impl Signal {
 
     pub fn scoped(code: ReasonCode, scope: Scope, until_ms: Option<u64>) -> Self {
         Self {
+            model: None,
             code,
             scope,
             until_ms,
@@ -410,6 +416,8 @@ pub enum Schedulability {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Verdict {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gemini: Option<GeminiHealth>,
     pub credential: CredentialState,
     pub quarantined: bool,
     pub capacity: Vec<CapacityState>,
@@ -419,9 +427,45 @@ pub struct Verdict {
     pub findings: Vec<Finding>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GeminiHealth {
+    pub last_test: Option<GeminiModelTest>,
+    pub status: &'static str,
+    /// The account still needs its first 200 and only specific groups are blocked.
+    pub initial_group_limit: bool,
+    pub reason: Option<String>,
+    pub next_probe_at_ms: Option<u64>,
+    pub action_url: Option<String>,
+    pub runtime_fault: Option<String>,
+    pub groups: Vec<Finding>,
+}
+
+impl GeminiHealth {
+    pub fn available(&self) -> bool {
+        self.status == "available" && self.runtime_fault.is_none()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeminiModelTest {
+    pub model: String,
+    pub observed_at_ms: u64,
+    pub http_status: u16,
+    pub reason: Option<String>,
+    pub action_url: Option<String>,
+}
+
 /// Long-lived health slot serialized to/from persistent storage (e.g. PostgreSQL).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedHealthSlot {
+    #[serde(default)]
+    pub last_test: Option<GeminiModelTest>,
+    #[serde(default)]
+    pub http_status: Option<u16>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub action_url: Option<String>,
     pub channel: Channel,
     pub axis: Axis,
     pub scope: Scope,

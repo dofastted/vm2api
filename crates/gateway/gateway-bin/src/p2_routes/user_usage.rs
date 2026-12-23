@@ -686,6 +686,7 @@ pub async fn handle_user_usage(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    let overlay = dp.fleet_store.key_scope(&api_key, &snap.raw);
     let run_explain = |family: ModelFamily, default_pool: &'static str, protocol: &'static str| {
         let origin_pool_id = resolve_usage_explain_pool_id(
             &api_key,
@@ -716,7 +717,8 @@ pub async fn handle_user_usage(
         } else {
             Vec::new()
         };
-        let scope = ApiKeyScope {
+        let mut scope = ApiKeyScope {
+            resource_routes: Vec::new(),
             image_model_ids: None,
             api_key_id: api_key.id.clone(),
             pool_binding_mode,
@@ -726,6 +728,16 @@ pub async fn handle_user_usage(
             owner_id: owner_id_opt.clone(),
             strict_tenant_only: owner_strict,
             allowed_node_keys,
+        };
+        if let Some(overlay) = &overlay {
+            overlay.narrow(&mut scope);
+        }
+        let (origin_pool_id, scope) = if api_key.has_resource_scope() {
+            let routes =
+                api_key.resource_routes(&snap.raw, requested_pool_hdr, Some(family), false);
+            api_key.resource_scheduler_scope(routes, scope)
+        } else {
+            (origin_pool_id, scope)
         };
         AcquireRequest {
             request_id: req_id,
@@ -768,11 +780,19 @@ pub async fn handle_user_usage(
     let mut last_err: Option<ScheduleError> = None;
 
     for (family, default_pool, protocol) in candidate_families {
-        match dp
-            .engine
-            .explain(run_explain(family, default_pool, protocol))
-            .await
-        {
+        let request = run_explain(family, default_pool, protocol);
+        if api_key.has_resource_scope() && request.origin_pool_id.is_empty() {
+            if wanted == UsagePlatformParam::Any {
+                continue;
+            }
+            return localized_error_response(
+                WireProtocol::OpenAiResponses,
+                403,
+                "pool_forbidden",
+                "No authorized resources for this platform",
+            );
+        }
+        match dp.engine.explain(request).await {
             Ok(exp) => {
                 if let Some(sel) = exp.selected_node {
                     return build_usage_response_for_selected_node(state, dp, &sel, now_ms).await;

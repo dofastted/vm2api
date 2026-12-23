@@ -18,6 +18,10 @@ import {
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { PlatformChip } from '@/components/platform-chip'
 import { StatusMark } from '@/components/status-mark'
+import {
+  capabilitiesFor,
+  PanelCapabilitiesContext,
+} from '@/features/auth/capabilities'
 import { meQueryOptions } from '@/features/auth/queries'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import {
@@ -31,7 +35,10 @@ import {
   unwrapGeminiEnvironment,
 } from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
-import { clearVmRestriction } from '@/features/vm/clear-restriction'
+import {
+  clearVmRestriction,
+  recoverCopy,
+} from '@/features/vm/clear-restriction'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
 import {
   SchedulableSwitch,
@@ -75,11 +82,6 @@ const VmAssignOwnerDialog = lazy(() =>
     default: m.VmAssignOwnerDialog,
   }))
 )
-const VmDetailCard = lazy(() =>
-  import('@/features/vm/vm-detail-card').then((m) => ({
-    default: m.VmDetailCard,
-  }))
-)
 const VmPackageDialog = lazy(() =>
   import('@/features/vm/vm-package-dialog').then((m) => ({
     default: m.VmPackageDialog,
@@ -114,8 +116,27 @@ export function OnceOpened({
   return opened ? <Suspense fallback={null}>{children}</Suspense> : null
 }
 
+// 只读布局不挂载弹窗，也不向行组件下发写请求或打开弹窗的回调。
+const ignoreAction = () => {}
+let readOnlyActionsCache: VmActions | undefined
+const readOnlyActions = (): VmActions =>
+  (readOnlyActionsCache ??= {
+    readOnly: true,
+    isAdmin: false,
+    perms: vmPermsFor(undefined),
+    openDetail: ignoreAction,
+    openTest: ignoreAction,
+    openStats: ignoreAction,
+    openReauth: ignoreAction,
+    openRecovery: ignoreAction,
+    refreshToken: ignoreAction,
+    recover: ignoreAction,
+    refreshingId: null,
+    recoveringId: null,
+  })
+
 /**
- * 持有详情卡与测试 / 统计 / 重新授权 / 恢复服务弹窗的开关，行与卡片只发「打开哪台」。
+ * 持有 Gemini 环境与测试 / 统计 / 重新授权 / 恢复服务弹窗的开关，行与抽屉只发「打开哪台」。
  * 弹窗内的 Vm 始终从列表缓存里按 id 取，轮询刷新后卡面数据同步更新。
  */
 export function VmActionsProvider({
@@ -133,6 +154,10 @@ export function VmActionsProvider({
 }) {
   const qc = useQueryClient()
   const me = useQuery(meQueryOptions())
+  // 与布局的 PanelCapabilitiesProvider 同源（同一份 `/me`）。路由守卫保证页面渲染前
+  // `/me` 已返回；返回前 perms 本身就全部关闭，这里不再额外收成只读。
+  const caps = me.data != null ? capabilitiesFor(me.data) : null
+  const readOnly = caps?.readOnly === true
   const isAdmin = me.data?.role === 'admin'
   const isAfoMode =
     me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
@@ -143,7 +168,6 @@ export function VmActionsProvider({
     enabled: !hasExternalSlots,
     subscribed: !hasExternalSlots,
   })
-  const [detailId, setDetailId] = useState<string | null>(null)
   const [geminiTarget, setGeminiTarget] = useState<{
     vm: Vm
     tab: 'account' | 'proxy' | 'test'
@@ -289,6 +313,7 @@ export function VmActionsProvider({
     isPending: enablePending,
     variables: enableVars,
   } = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (vm: Vm) => enableGeminiEnvironment(vm.id),
     onSuccess: async (data, vm) => {
       const updated = unwrapGeminiEnvironment(data)
@@ -298,7 +323,7 @@ export function VmActionsProvider({
         await qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
       }
       await invalidate(vm)
-      toast.success(`已启用 ${vm.name || vm.id}`)
+      toast.success(`已启用并复测 ${vm.name || vm.id}`)
     },
     onError: onToastError,
   })
@@ -310,7 +335,7 @@ export function VmActionsProvider({
     meta: { vmWrite: true },
     mutationFn: (vm: Vm) => clearVmRestriction(vm),
     onSuccess: async (_data, vm) => {
-      toast.success('已清除冷却 / 熔断并刷新状态')
+      toast.success(recoverCopy(vm).done)
       setRecoverTarget(null)
       await invalidate(vm)
     },
@@ -321,6 +346,7 @@ export function VmActionsProvider({
     isPending: activePending,
     variables: activeVars,
   } = useMutation({
+    meta: { vmWrite: true },
     mutationFn: ({ vm, active }: { vm: Vm; active: boolean }) =>
       api(
         `/api/panel/vms/${encodeURIComponent(vm.id)}/${active ? 'activate' : 'deactivate'}`,
@@ -359,14 +385,14 @@ export function VmActionsProvider({
   const disablingId = busyId(disablePending, disableVars)
   const enablingId = busyId(enablePending, enableVars)
   const recoveringId = busyId(recoverPending, recoverVars)
+  const recoverCopyFor = recoverTarget ? recoverCopy(recoverTarget) : null
   const activatingId = busyId(activePending, activeVars?.vm)
 
   const actions = useMemo<VmActions>(
     () => ({
-      openDetail: (vm) =>
-        vm.gemini
-          ? setGeminiTarget({ vm, tab: 'account' })
-          : setDetailId(vm.id),
+      openDetail: (vm) => {
+        if (vm.gemini) setGeminiTarget({ vm, tab: 'account' })
+      },
       openTest: (vm) =>
         vm.gemini ? setGeminiTarget({ vm, tab: 'test' }) : setTestId(vm.id),
       openProxy: (vm) => {
@@ -457,6 +483,17 @@ export function VmActionsProvider({
     ? (byId(geminiTarget.vm.id) ?? geminiTarget.vm)
     : null
 
+  if (readOnly) {
+    // 子树里读页面能力的共用组件（行展开明细、额度操作、调度开关）同样按只读渲染。
+    return (
+      <PanelCapabilitiesContext.Provider value={caps}>
+        <VmActionsContext.Provider value={readOnlyActions()}>
+          {children}
+        </VmActionsContext.Provider>
+      </PanelCapabilitiesContext.Provider>
+    )
+  }
+
   return (
     <VmActionsContext.Provider value={actions}>
       {children}
@@ -527,13 +564,6 @@ export function VmActionsProvider({
           </DialogContent>
         </Dialog>
       ) : null}
-      <OnceOpened open={detailId != null}>
-        <VmDetailCard
-          vm={byId(detailId)}
-          accounts={accounts}
-          onOpenChange={(open) => !open && setDetailId(null)}
-        />
-      </OnceOpened>
       <OnceOpened open={testId != null}>
         <VmTestDialog
           vm={byId(testId)}
@@ -590,13 +620,9 @@ export function VmActionsProvider({
       <ConfirmDialog
         open={recoverTarget != null}
         onOpenChange={(open) => !open && setRecoverTarget(null)}
-        title='清除冷却 / 熔断'
-        desc={
-          recoverTarget
-            ? `清除 ${recoverTarget.id} 冷却或熔断限制并恢复调度。`
-            : ''
-        }
-        confirmText='确认清除'
+        title={recoverCopyFor?.title ?? ''}
+        desc={recoverCopyFor?.desc ?? ''}
+        confirmText={recoverCopyFor?.confirmText}
         destructive
         isLoading={recoverPending}
         returnFocusRef={recoverReturnRef}

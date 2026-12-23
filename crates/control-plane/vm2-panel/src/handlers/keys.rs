@@ -34,11 +34,17 @@ use std::collections::{BTreeMap, HashMap};
 use vm2_store::repos::api_keys::{ApiKeyRecord, ImageWrite};
 
 pub mod image;
+mod resources;
 
 pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     vec![
         (Method::Get, "/api/panel/api-keys", get_route(list_keys)),
         (Method::Post, "/api/panel/api-keys", post(create_key)),
+        (
+            Method::Post,
+            crate::mutation::KEY_SCOPE_PREVIEW,
+            post(resources::preview),
+        ),
         (Method::Patch, "/api/panel/api-keys/:id", patch(update_key)),
         (
             Method::Delete,
@@ -261,6 +267,9 @@ fn public_key_view(rec: &Value, reveal: bool, data: &PanelData) -> Map<String, V
     };
     let policy = ks::key_tier_policy_from_record(Some(rec));
     let mut o = Map::new();
+    for field in ["access_mode", "platforms"] {
+        o.insert(field.into(), rec[field].clone());
+    }
     o.insert("id".into(), or_default(rec, "id", Value::Null));
     o.insert("name".into(), or_default(rec, "name", Value::Null));
     o.insert(
@@ -383,6 +392,17 @@ fn parse_device_id_trust_input(v: Option<&Value>) -> Result<&'static str, KeyErr
     }
 }
 
+fn index_bindings(
+    bindings: &[vm2_store::repos::scheduler_pools::KeyPoolBinding],
+) -> HashMap<&str, Vec<&vm2_store::repos::scheduler_pools::KeyPoolBinding>> {
+    let mut index = HashMap::<&str, Vec<_>>::new();
+    for binding in bindings {
+        // Preserve SQL order: legacy keys fall back to the first allowed pool.
+        index.entry(&binding.api_key_id).or_default().push(binding);
+    }
+    index
+}
+
 /// `enrichApiKeyViewsWithPools(db, keys, rawById)`.
 async fn enrich_with_pools(
     data: &PanelData,
@@ -397,11 +417,41 @@ async fn enrich_with_pools(
         return items;
     };
     let pool_name: HashMap<String, String> = pools.into_iter().map(|p| (p.id, p.name)).collect();
-    items
+    let snapshot = data.key_snapshot.as_ref().map(|read| read());
+    let roles = resources::owner_roles(data, raw_by_id).await;
+    let start = std::time::Instant::now();
+    let by_key = index_bindings(&bindings);
+    let projected: Vec<_> = items
         .into_iter()
         .map(|mut item| {
             let id = js_string(item.get("id"));
             let raw = raw_by_id.get(&id);
+            let mine = by_key.get(id.as_str()).map(Vec::as_slice).unwrap_or_default();
+            let mut allowed: Vec<String> = mine.iter().map(|b| b.pool_id.clone()).collect();
+            if let Some(record) = raw {
+                let role = record["user_id"]
+                    .as_str()
+                    .and_then(|id| roles.get(id))
+                    .map(String::as_str);
+                let mut summary = resources::summary(record, &allowed, role, snapshot.as_ref());
+                summary["pools"] = Value::Array(allowed.iter().map(|pool| {
+                    json!({"id":pool,"name":pool_name.get(pool),"is_default":record["default_pool_id"] == *pool})
+                }).collect());
+                item.insert("scope_summary".into(),summary);
+                if record["access_mode"].is_string() {
+                    let priority = record["default_pool_id"]
+                        .as_str()
+                        .filter(|p| allowed.iter().any(|id| id == p));
+                    item.insert("default_pool_id".into(), json!(priority));
+                    item.insert(
+                        "default_pool_name".into(),
+                        json!(priority.and_then(|id| pool_name.get(id))),
+                    );
+                    item.insert("allowed_pool_ids".into(), json!(allowed));
+                    item.insert("pool_binding_mode".into(), json!("strict_pool"));
+                    return item;
+                }
+            }
             if item
                 .get("key_mode")
                 .is_some_and(|mode| mode == "image_only")
@@ -413,8 +463,6 @@ async fn enrich_with_pools(
                 item.insert("default_pool_name".into(), json!(name));
                 return item;
             }
-            let mine: Vec<_> = bindings.iter().filter(|b| b.api_key_id == id).collect();
-            let mut allowed: Vec<String> = mine.iter().map(|b| b.pool_id.clone()).collect();
             let from_binding = mine
                 .iter()
                 .find(|b| b.is_default)
@@ -471,7 +519,16 @@ async fn enrich_with_pools(
             item.insert("vm_pool_name".into(), vm_pool_name);
             item
         })
-        .collect()
+        .collect();
+    tracing::debug!(
+        target: "panel_read",
+        operation = "key_pool_projection",
+        rows = projected.len(),
+        bindings = bindings.len(),
+        projection_us = start.elapsed().as_micros() as u64,
+        "panel read phases"
+    );
+    projected
 }
 
 // ------------------------------------------------------------------------------- helpers
@@ -547,13 +604,18 @@ fn is_delegated(auth: &AuthContext) -> bool {
 
 /// `panelOwnsKey(req, rec)`.
 fn panel_owns_key(auth: &AuthContext, rec: &Value) -> bool {
-    if rec["key_mode"] == "image_only" && !image::admin(auth) {
+    let owner = normalize_owner_id(get(rec, "user_id"));
+    panel_owns_row(auth, rec["key_mode"] == "image_only", owner.as_deref())
+}
+
+fn panel_owns_row(auth: &AuthContext, image_only: bool, owner: Option<&str>) -> bool {
+    if image_only && !image::admin(auth) {
         return false;
     }
     if is_delegated(auth) {
         return true;
     }
-    let owner = normalize_owner_id(get(rec, "user_id"));
+    let owner = owner.map(js_trim).filter(|s| !s.is_empty());
     if matches!(auth.kind, crate::auth::AuthKind::Master) {
         return owner.is_none();
     }
@@ -562,7 +624,7 @@ fn panel_owns_key(auth: &AuthContext, rec: &Value) -> bool {
         .as_deref()
         .map(js_trim)
         .filter(|s| !s.is_empty());
-    user.is_some() && owner.as_deref() == user
+    user.is_some() && owner == user
 }
 
 async fn load(data: &PanelData, id: &str) -> Result<Option<Value>, Box<Response>> {
@@ -594,6 +656,7 @@ fn vm_pool_http_status(code: Option<&str>) -> StatusCode {
             | "scheduler_pool_name_taken"
             | "scheduler_pool_slug_taken"
             | "scheduler_pool_in_use"
+            | "key_config_conflict"
             | "key_exists",
         ) => StatusCode::CONFLICT,
         _ => StatusCode::BAD_REQUEST,
@@ -621,9 +684,15 @@ fn key_failure(e: KeyError, default_code: Option<&str>) -> Response {
 }
 
 fn store_err(e: vm2_store::StoreError) -> KeyError {
+    if e.is_unique_violation() {
+        return KeyError::new("key_exists", "密钥已存在").with_status(409);
+    }
     match e {
         vm2_store::StoreError::Rejected {
-            code: code @ ("image_billing_inflight" | "image_key_binding_conflict"),
+            code:
+                code @ ("image_billing_inflight"
+                | "image_key_binding_conflict"
+                | "image_config_conflict"),
             message,
         } => KeyError::new(code, message).with_status(409),
         vm2_store::StoreError::Rejected { code, message } => KeyError::new(code, message),
@@ -957,7 +1026,7 @@ where
     let ident = auth.identity();
     let admin = ident.role.as_str() == "admin";
     let filter_owner = if admin {
-        normalize_owner_id(
+        ks::normalize_key_owner_id(
             search_param(&meta.search, "owner_id")
                 .map(Value::String)
                 .as_ref(),
@@ -1012,19 +1081,23 @@ async fn build_key_list(
         .await
         .map_err(|_| NoData)?;
     let mut legacy_names: Option<HashMap<String, String>> = None;
+    let started = std::time::Instant::now();
+    let mut legacy_wait = std::time::Duration::ZERO;
     let mut raw_by_id = HashMap::new();
     let mut mine = Vec::new();
     for (r, pools) in &rows {
-        let rec = rec_json(r);
-        if !panel_owns_key(auth, &rec) {
+        // Apply the detail endpoint's ownership rule before materializing the
+        // entire row, including the secrets of unrelated tenants, as JSON.
+        if !panel_owns_row(auth, r.key_mode == "image_only", r.user_id.as_deref()) {
             continue;
         }
+        let rec = rec_json(r);
         let mut view = public_key_view(&rec, false, data);
         if r.key_mode == "image_only" {
             image::add_policy(&mut view, r, pools);
         }
         if let Some(f) = filter_owner {
-            if normalize_owner_id(view.get("owner_id")).as_deref() != Some(f) {
+            if ks::normalize_key_owner_id(view.get("owner_id")).as_deref() != Some(f) {
                 continue;
             }
         }
@@ -1037,12 +1110,14 @@ async fn build_key_list(
         if let Some(pool) = view.get("vm_pool_id").filter(|v| truthy(Some(v))).cloned() {
             if legacy_names.is_none() {
                 let mut m = HashMap::new();
+                let lookup = std::time::Instant::now();
                 if let Ok(pools) = data.store.vm_pools().list().await {
                     for p in pools {
                         m.insert(p.id, p.name);
                     }
                 }
                 legacy_names = Some(m);
+                legacy_wait = lookup.elapsed();
             }
             let name = legacy_names
                 .as_ref()
@@ -1054,6 +1129,15 @@ async fn build_key_list(
         raw_by_id.insert(r.id.clone(), rec);
         mine.push(view);
     }
+    tracing::debug!(
+        target: "panel_read",
+        operation = "key_public_view",
+        rows = rows.len(),
+        matched = mine.len(),
+        legacy_lookup_us = legacy_wait.as_micros() as u64,
+        projection_us = started.elapsed().saturating_sub(legacy_wait).as_micros() as u64,
+        "panel read phases"
+    );
     let keys = enrich_with_pools(data, mine, &raw_by_id).await;
     let active = keys
         .iter()
@@ -1062,6 +1146,7 @@ async fn build_key_list(
     Ok(json!({
         "ok": true,
         "total": keys.len(),
+        "default_key_concurrency": data.effective_default_key_concurrency(),
         "active": active,
         "keys": keys.into_iter().map(Value::Object).collect::<Vec<_>>(),
     }))
@@ -1198,7 +1283,7 @@ async fn reset_quota(
         Ok(r) => r,
         Err(r) => return *r,
     };
-    match apply_update(data, &rec, &json!({ "reset_quota": true })).await {
+    match apply_update(data, &rec, &json!({ "reset_quota": true }), None).await {
         Ok(Some(updated)) => json(
             StatusCode::OK,
             &json!({ "ok": true, "item": Value::Object(public_key_view(&updated, false, data)) }),
@@ -1208,20 +1293,69 @@ async fn reset_quota(
     }
 }
 
+fn prepare_key_write(
+    state: &PanelState,
+    data: &PanelData,
+    auth: &AuthContext,
+    existing: Option<&Value>,
+    body: &mut Value,
+    deleting: bool,
+) -> Result<PanelData, KeyError> {
+    let mut prepared = data.clone();
+    if let Some(ext) = &state.extension
+        && let Some(hook) = ext.prepare_key(
+            crate::ext::KeyWriteContext {
+                auth,
+                existing,
+                deleting,
+            },
+            body,
+        )?
+    {
+        prepared.store = data.store.with_key_hook(hook);
+    }
+    Ok(prepared)
+}
+
 /// `DELETE /api/panel/api-keys/:id`.
 async fn delete_key(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
+    Extension(meta): Extension<RequestMeta>,
     Path(id): Path<String>,
 ) -> Response {
     let data = match data_of(&state) {
         Ok(d) => d,
         Err(e) => return e.into_response(),
     };
-    if let Err(r) = owned(data, &auth, &id).await {
-        return *r;
-    }
-    match data.store.api_keys().remove(&id).await {
+    let current = match owned(data, &auth, &id).await {
+        Ok(r) => r,
+        Err(r) => return *r,
+    };
+    let data = match prepare_key_write(&state, data, &auth, Some(&current), &mut Value::Null, true)
+    {
+        Ok(d) => d,
+        Err(e) => return key_failure(e, None),
+    };
+    let repo = data.store.api_keys();
+    let deleted = if is_delegated(&auth) && current["key_mode"] == "image_only" {
+        let (key, pools) = match repo.panel_keys(Some(&id)).await {
+            Ok(mut keys) => match keys.pop() {
+                Some(row) => row,
+                None => return not_found(),
+            },
+            Err(_) => return key_failure(image::unavailable(), None),
+        };
+        let version = key.image_config_version(&pools);
+        if let Err(e) = image::check_version(&state, &auth, &version, meta.headers.get("if-match"))
+        {
+            return key_failure(e, None);
+        }
+        repo.remove_with_version(&id, Some(&version)).await
+    } else {
+        repo.remove(&id).await
+    };
+    match deleted {
         Ok(true) => {}
         Ok(false) => return not_found(),
         Err(e @ vm2_store::StoreError::Rejected { .. }) => return key_failure(store_err(e), None),
@@ -1358,8 +1492,9 @@ async fn create_record(
     state: &PanelState,
     data: &PanelData,
     input: &Value,
+    binding: Option<&PoolBinding>,
 ) -> Result<(ApiKeyRecord, String), KeyError> {
-    let (rec_t, key) = build_record(state, data, input)?;
+    let (mut rec_t, key) = build_record(state, data, input)?;
     let key_hash = rec_t
         .key_hash
         .as_deref()
@@ -1369,8 +1504,9 @@ async fn create_record(
     if by_hash.map_err(store_err)?.is_some() || by_key.map_err(store_err)?.is_some() {
         return Err(KeyError::new("key_exists", "key already exists"));
     }
+    resources::apply(&mut rec_t, input, binding)?;
     let stored = repo
-        .insert(&rec_t)
+        .insert_with_bindings(&rec_t, binding.map(|b| b.allowed_pool_ids.as_slice()))
         .await
         .map_err(store_err)?
         .ok_or_else(|| KeyError::plain("insert returned no row"))?;
@@ -1419,16 +1555,24 @@ fn coerce_record(v: &Value) -> Result<ApiKeyRecord, KeyError> {
 async fn create_key(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
+    permissions: Option<Extension<crate::app::IntegrationPermissions>>,
     body: Body,
 ) -> Response {
     let data = match data_of(&state) {
         Ok(d) => d,
         Err(e) => return e.into_response(),
     };
-    let body = match image::read_body(body).await {
+    let scoped = scoped_data(data, permissions);
+    let data = scoped.as_ref().unwrap_or(data);
+    let mut body = match image::read_body(body).await {
         Ok(body) => body,
         Err(e) => return key_failure(e, None),
     };
+    let prepared = match prepare_key_write(&state, data, &auth, None, &mut body, false) {
+        Ok(d) => d,
+        Err(e) => return key_failure(e, None),
+    };
+    let data = &prepared;
     if body["key_mode"] == "image_only" {
         return image::save(&state, data, &auth, body, None)
             .await
@@ -1483,7 +1627,17 @@ async fn create_inner(
     let has_unified = has_own(body, "pool_binding_mode")
         || has_own(body, "default_pool_id")
         || has_own(body, "allowed_pool_ids");
-    let binding: Option<PoolBinding> = if admin && has_unified {
+    let mut prepared;
+    let body = if !body["access_mode"].is_null() || !body["platforms"].is_null() {
+        prepared = body.clone();
+        resources::normalize(&mut prepared, admin, &Value::Null, &[], &sched_ids, false)?;
+        &prepared
+    } else {
+        body
+    };
+    let binding: Option<PoolBinding> = if body["access_mode"].is_string() {
+        Some(resources::binding(body)?)
+    } else if admin && has_unified {
         ks::normalize_key_pool_binding_input(body, None, &[], false, &sched_exists)?
     } else {
         None
@@ -1527,10 +1681,11 @@ async fn create_inner(
     scope_in.insert("owner_id".into(), json!(tier.owner_id));
     if admin {
         if let Some(b) = &binding {
-            let pool = b
-                .default_pool_id
-                .clone()
-                .filter(|d| req_gt.as_deref() != Some("gemini") && ks::is_pool_id(d));
+            let pool = b.default_pool_id.clone().filter(|d| {
+                body["access_mode"].is_null()
+                    && req_gt.as_deref() != Some("gemini")
+                    && ks::is_pool_id(d)
+            });
             scope_in.insert("vm_pool_id".into(), json!(pool));
         } else if has_own(body, "vm_pool_id") {
             scope_in.insert(
@@ -1680,44 +1835,19 @@ async fn create_inner(
     if let Some(e) = expires {
         create_in.insert("expires_at".into(), e);
     }
-    let (stored, plain) = create_record(state, data, &Value::Object(create_in)).await?;
-    let pools = data.store.scheduler_pools();
-    if let (true, Some(b)) = (admin, &binding) {
-        pools
-            .set_key_bindings(
-                &stored.id,
-                &b.allowed_pool_ids,
-                b.default_pool_id.as_deref(),
-                Some(&b.pool_binding_mode),
-            )
-            .await
-            .map_err(store_err)?
-            .publish(data.store.cache().as_ref());
-    } else if admin {
-        if let Some(p) = scope
-            .vm_pool_id
-            .as_ref()
-            .filter(|p| scope.group_type != "gemini" && sched_exists(p))
-        {
-            pools
-                .set_key_bindings(
-                    &stored.id,
-                    std::slice::from_ref(p),
-                    Some(p),
-                    Some("legacy_scope"),
-                )
-                .await
-                .map_err(store_err)?
-                .publish(data.store.cache().as_ref());
-        }
+    if body["access_mode"].is_string() {
+        create_in.insert("access_mode".into(), body["access_mode"].clone());
+        create_in.insert("platforms".into(), body["platforms"].clone());
     }
-    let latest = data
-        .store
-        .api_keys()
-        .get_by_id(&stored.id)
-        .await
-        .map_err(store_err)?
-        .unwrap_or(stored);
+    let binding = binding.or_else(|| {
+        scope
+            .vm_pool_id
+            .filter(|p| admin && scope.group_type != "gemini" && sched_exists(p))
+            .map(|p| resources::legacy_binding(Some(p), "legacy_scope"))
+    });
+    let (latest, plain) =
+        create_record(state, data, &Value::Object(create_in), binding.as_ref()).await?;
+    data.key_list_cache.clear();
     let mut latest_json = rec_json(&latest);
     if let Some(o) = latest_json.as_object_mut() {
         o.insert("_plain_key".into(), json!(plain));
@@ -1755,8 +1885,8 @@ async fn apply_update(
     data: &PanelData,
     current: &Value,
     patch: &Value,
+    binding: Option<&PoolBinding>,
 ) -> Result<Option<Value>, KeyError> {
-    let id = js_string(get(current, "id"));
     let mut rec = current.as_object().cloned().unwrap_or_default();
     let p = |k: &str| get(patch, k);
     let set = |rec: &mut Map<String, Value>, k: &str, v: Value| {
@@ -1909,15 +2039,38 @@ async fn apply_update(
     }
     set(&mut rec, "updated_at", json!(data.store.now_iso()));
     let reset_quota = p("reset_quota") == Some(&Value::Bool(true));
-    let rec_t = coerce_record(&Value::Object(rec))?;
+    let mut rec_t = coerce_record(&Value::Object(rec))?;
+    if patch["access_mode"].is_string()
+        && !rec_t.key.starts_with(HASH_MARKER)
+        && rec_t.key_secret.is_none()
+    {
+        rec_t.key_secret = data.store.secret().maybe_encrypt(Some(&rec_t.key));
+    }
+    resources::apply(&mut rec_t, patch, binding)?;
+    let expected = coerce_record(current)?;
     let updated = data
         .store
         .api_keys()
-        .update_metadata(&rec_t, reset_quota)
+        .update_with_bindings(
+            &rec_t,
+            reset_quota,
+            binding.map(|b| b.allowed_pool_ids.as_slice()),
+            Some(&expected),
+        )
         .await
         .map_err(store_err)?;
-    let _ = id;
     Ok(updated.as_ref().map(rec_json))
+}
+
+fn scoped_data(
+    data: &PanelData,
+    permissions: Option<Extension<crate::app::IntegrationPermissions>>,
+) -> Option<PanelData> {
+    let guard = permissions?.0.key_scope_guard?;
+    Some(PanelData {
+        store: data.store.with_key_scope_guard(guard),
+        ..data.clone()
+    })
 }
 
 /// `PATCH /api/panel/api-keys/:id`.
@@ -1925,6 +2078,7 @@ async fn update_key(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
     Extension(meta): Extension<RequestMeta>,
+    permissions: Option<Extension<crate::app::IntegrationPermissions>>,
     Path(id): Path<String>,
     body: Body,
 ) -> Response {
@@ -1932,14 +2086,42 @@ async fn update_key(
         Ok(d) => d,
         Err(e) => return e.into_response(),
     };
-    let current = match owned(data, &auth, &id).await {
-        Ok(r) => r,
-        Err(r) => return *r,
+    let scoped = scoped_data(data, permissions);
+    let data = scoped.as_ref().unwrap_or(data);
+    // Derive the PATCH exclusively from one row + bindings snapshot. Bind both this read and
+    // the dispatcher's earlier approval to the locked preimage, including for global editors.
+    let mut snapshot_data;
+    let (data, current, bound) = if is_delegated(&auth) {
+        let (key, ids) = match data.store.api_keys().panel_keys(Some(&id)).await {
+            Ok(mut rows) => match rows.pop() {
+                Some(row) => row,
+                None => return not_found(),
+            },
+            Err(_) => return crate::response::internal_error(),
+        };
+        let current = rec_json(&key);
+        if !panel_owns_key(&auth, &current) {
+            return not_found();
+        }
+        snapshot_data = data.clone();
+        snapshot_data.store = data.store.with_key_edit_snapshot(key, ids.clone());
+        (&snapshot_data, current, Some(ids))
+    } else {
+        let current = match owned(data, &auth, &id).await {
+            Ok(r) => r,
+            Err(r) => return *r,
+        };
+        (data, current, None)
     };
-    let body = match image::read_body(body).await {
+    let mut body = match image::read_body(body).await {
         Ok(body) => body,
         Err(e) => return key_failure(e, None),
     };
+    let prepared = match prepare_key_write(&state, data, &auth, Some(&current), &mut body, false) {
+        Ok(d) => d,
+        Err(e) => return key_failure(e, None),
+    };
+    let data = &prepared;
     if body
         .get("key_mode")
         .is_some_and(|mode| mode != &current["key_mode"])
@@ -1952,11 +2134,12 @@ async fn update_key(
     }
     if current["key_mode"] == "image_only" {
         // PR3's legacy quota-only PATCH uses USD here. It cannot alter the model or price policy.
-        if body.as_object().is_some_and(|map| map.len() == 1)
+        if !is_delegated(&auth)
+            && body.as_object().is_some_and(|map| map.len() == 1)
             && body["quota"].as_f64().is_some_and(|v| v >= 0.)
             && meta.headers.get("if-match").is_none()
         {
-            return match apply_update(data, &current, &body).await {
+            return match apply_update(data, &current, &body, None).await {
                 Ok(Some(updated)) => {
                     data.key_list_cache.clear();
                     json(
@@ -2011,7 +2194,7 @@ async fn update_key(
     if !admin && (cat == "api" || cat == "all") {
         return forbidden("key_category_forbidden", "只有管理员可以创建 API 直连密钥");
     }
-    match update_inner(data, &auth, admin, &id, &current, &body).await {
+    match update_inner(data, &auth, admin, &id, &current, &body, bound.as_deref()).await {
         Ok(r) => r,
         Err(e) => key_failure(e, None),
     }
@@ -2024,6 +2207,7 @@ async fn update_inner(
     id: &str,
     current: &Value,
     body: &Value,
+    bound: Option<&[String]>,
 ) -> Result<Response, KeyError> {
     let (sched_ids, legacy_ids) = pool_exists_maps(data).await?;
     let sched_exists = |pid: &str| sched_ids.iter().any(|p| p == pid);
@@ -2031,25 +2215,61 @@ async fn update_inner(
     let touches_binding = has_own(body, "pool_binding_mode")
         || has_own(body, "default_pool_id")
         || has_own(body, "allowed_pool_ids");
-    let binding = if admin && touches_binding {
-        let cur_bindings: Vec<String> = pools
+    let mut prepared;
+    let resource_edit = !body["access_mode"].is_null()
+        || !body["platforms"].is_null()
+        || current["access_mode"].is_string();
+    let touches_scope = touches_binding
+        || [
+            "access_mode",
+            "platforms",
+            "group_type",
+            "allowed_vms",
+            "vm_pool_id",
+            "category",
+            "api_endpoint_id",
+            "owner_id",
+            "permission_tier",
+            "allowed_endpoints",
+            "allowed_gemini_envs",
+        ]
+        .iter()
+        .any(|key| has_own(body, key));
+    let read_bindings;
+    let ids: &[String] = if let Some(bound) = bound {
+        bound
+    } else if (resource_edit && touches_scope) || (admin && touches_binding) {
+        read_bindings = pools
             .list_bindings_by_key(id)
             .await
             .map_err(store_err)?
             .into_iter()
             .map(|b| b.pool_id)
-            .collect();
-        ks::normalize_key_pool_binding_input(
-            body,
-            Some(current),
-            &cur_bindings,
-            true,
-            &sched_exists,
-        )?
+            .collect::<Vec<_>>();
+        &read_bindings
+    } else {
+        &[]
+    };
+    let body = if resource_edit && touches_scope {
+        prepared = body.clone();
+        resources::normalize(&mut prepared, admin, current, ids, &sched_ids, false)?;
+        &prepared
+    } else {
+        body
+    };
+    let binding = if resource_edit {
+        (touches_binding || current["access_mode"].is_null())
+            .then(|| resources::binding(body))
+            .transpose()?
+    } else if admin && touches_binding {
+        ks::normalize_key_pool_binding_input(body, Some(current), ids, true, &sched_exists)?
     } else {
         None
     };
     let mut input = normalize_panel_api_key_input(body, auth, admin);
+    if resource_edit {
+        input["user_id"] = current["user_id"].clone();
+    }
     let tier = if admin {
         let mut t_in = body.as_object().cloned().unwrap_or_default();
         t_in.insert(
@@ -2124,10 +2344,11 @@ async fn update_inner(
     }
     if admin {
         if let Some(b) = &binding {
-            let pool = b
-                .default_pool_id
-                .clone()
-                .filter(|d| req_gt.as_deref() != Some("gemini") && ks::is_pool_id(d));
+            let pool = b.default_pool_id.clone().filter(|d| {
+                body["access_mode"].is_null()
+                    && req_gt.as_deref() != Some("gemini")
+                    && ks::is_pool_id(d)
+            });
             scope_in.insert("vm_pool_id".into(), json!(pool));
         } else if has_own(body, "vm_pool_id") {
             scope_in.insert(
@@ -2247,70 +2468,36 @@ async fn update_inner(
             )?;
         }
     }
-    let Some(rec) = apply_update(data, current, &input).await? else {
-        return Ok(not_found());
-    };
-    let rec_id = js_string(get(&rec, "id"));
-    if let (true, Some(b)) = (admin, &binding) {
-        pools
-            .set_key_bindings(
-                &rec_id,
-                &b.allowed_pool_ids,
-                b.default_pool_id.as_deref(),
-                Some(&b.pool_binding_mode),
-            )
-            .await
-            .map_err(store_err)?
-            .publish(data.store.cache().as_ref());
-    } else if admin && has_own(body, "vm_pool_id") {
-        let legacy = match &scope {
-            Some(sc) if sc.group_type != "gemini" => sc.vm_pool_id.clone(),
-            _ => None,
-        };
-        let cur_mode = get(current, "pool_binding_mode")
-            .filter(|v| truthy(Some(v)))
-            .map(|v| js_string(Some(v)))
-            .unwrap_or_else(|| "legacy_scope".into());
-        match legacy {
-            Some(l) if sched_exists(&l) => {
-                pools
-                    .set_key_bindings(&rec_id, std::slice::from_ref(&l), Some(&l), Some(&cur_mode))
-                    .await
-                    .map_err(store_err)?
-                    .publish(data.store.cache().as_ref());
-            }
-            Some(_) => {}
-            None => {
-                let mode = if cur_mode == "strict_pool" {
-                    "strict_pool"
-                } else {
-                    "legacy_scope"
-                };
-                pools
-                    .set_key_bindings(&rec_id, &[], None, Some(mode))
-                    .await
-                    .map_err(store_err)?
-                    .publish(data.store.cache().as_ref());
-            }
-        }
-    } else if admin {
-        let manual_scope_change = scope.as_ref().is_some_and(|sc| {
+    let binding = if resource_edit || !admin || binding.is_some() {
+        binding
+    } else if has_own(body, "vm_pool_id") {
+        let legacy = scope
+            .as_ref()
+            .filter(|sc| sc.group_type != "gemini")
+            .and_then(|sc| sc.vm_pool_id.clone());
+        let mode = current["pool_binding_mode"]
+            .as_str()
+            .unwrap_or("legacy_scope");
+        legacy
+            .as_ref()
+            .is_none_or(|id| sched_exists(id))
+            .then(|| resources::legacy_binding(legacy, mode))
+    } else {
+        let manual_change = scope.as_ref().is_some_and(|sc| {
             sc.vm_pool_id.is_none()
                 && ((has_own(body, "group_type") && sc.group_type != "all")
                     || (has_own(body, "allowed_vms") && !sc.allowed_vms.is_empty()))
         });
-        let had_pool_binding = get(current, "pool_binding_mode") == Some(&json!("strict_pool"))
+        let bound = current["pool_binding_mode"] == "strict_pool"
             || truthy(get(current, "default_pool_id"))
             || truthy(get(current, "vm_pool_id"));
-        if manual_scope_change && had_pool_binding {
-            pools
-                .set_key_bindings(&rec_id, &[], None, Some("legacy_scope"))
-                .await
-                .map_err(store_err)?
-                .publish(data.store.cache().as_ref());
-        }
-    }
-    let latest = load(data, &rec_id).await.ok().flatten().unwrap_or(rec);
+        (manual_change && bound).then(|| resources::legacy_binding(None, "legacy_scope"))
+    };
+    let Some(latest) = apply_update(data, current, &input, binding.as_ref()).await? else {
+        return Ok(not_found());
+    };
+    data.key_list_cache.clear();
+    let rec_id = id.to_owned();
     let view = public_key_view(&latest, false, data);
     let raw = HashMap::from([(rec_id, latest)]);
     let item = enrich_with_pools(data, vec![view], &raw)
@@ -2320,6 +2507,125 @@ async fn update_inner(
         .map(Value::Object)
         .unwrap_or(Value::Null);
     Ok(json(StatusCode::OK, &json!({ "ok": true, "item": item })))
+}
+
+#[cfg(test)]
+mod scope_equivalence_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_scope_is_equivalent_only_when_proven() {
+        let snapshot = |trusted: Value| -> scheduler_proto::ConfigSnapshot {
+            let vm = json!({"node_key":"codex_vm:a","node_id":"a","node_type":"codex_vm","provider":"openai"});
+            let api = json!({"node_key":"api_endpoint:p","node_id":"p","node_type":"api_endpoint","provider":"openai"});
+            serde_json::from_value(json!({"nodes":[vm,api],"trusted_downgrade_pool_ids":trusted,"pools":[
+                {"id":"__virtual_codex__","members":[vm]},{"id":"p1","members":[vm,api]},{"id":"p2","members":[vm]}
+            ]}))
+            .unwrap()
+        };
+        let (plain, risky) = (snapshot(json!([])), snapshot(json!(["p1"])));
+        let conversion = |raw: Value, ids: &[&str], role: Option<&str>, snap| {
+            let ids: Vec<String> = ids.iter().map(|s| (*s).to_owned()).collect();
+            resources::summary(&raw, &ids, role, Some(snap))["conversion"].clone()
+        };
+        let all = json!({"group_type":"all","category":"oauth"});
+        for (raw, ids, role) in [
+            (all.clone(), &[][..], None),
+            (json!({"group_type":"gemini"}), &[][..], None),
+            (
+                json!({"group_type":"all","pool_binding_mode":"strict_pool"}),
+                &["p1"][..],
+                None,
+            ),
+        ] {
+            let got = conversion(raw.clone(), ids, role, &plain);
+            assert_eq!(got["equivalent"], true, "{raw} {got}");
+            assert!(got["reason"].is_null());
+        }
+        for (raw, ids, role, snap, reason) in [
+            // Every current account pinned: no difference today, but new accounts are not included.
+            (
+                json!({"group_type":"openai","allowed_vms":["a"]}),
+                &[][..],
+                None,
+                &plain,
+                "pinned_resources",
+            ),
+            (
+                json!({"group_type":"all","permission_tier":"resource"}),
+                &[][..],
+                None,
+                &plain,
+                "pinned_resources",
+            ),
+            (
+                json!({"group_type":"all","category":"api"}),
+                &[][..],
+                None,
+                &plain,
+                "channel_only",
+            ),
+            (
+                json!({"group_type":"all","user_id":"u"}),
+                &[][..],
+                Some("user"),
+                &plain,
+                "google_included",
+            ),
+            (
+                json!({"group_type":"all","default_pool_id":"p1"}),
+                &["p1", "p2"][..],
+                None,
+                &plain,
+                "multiple_pools",
+            ),
+            (
+                json!({"group_type":"all","pool_binding_mode":"strict_pool"}),
+                &[][..],
+                None,
+                &plain,
+                "no_resources",
+            ),
+            (
+                json!({"group_type":"all"}),
+                &["gone"][..],
+                None,
+                &plain,
+                "pool_missing",
+            ),
+            (all.clone(), &[][..], None, &risky, "downgrade_channels"),
+            // Tenant tier without an owner is denied everything; saving it would open the platform.
+            (
+                json!({"group_type":"all","permission_tier":"tenant"}),
+                &[][..],
+                None,
+                &plain,
+                "no_resources",
+            ),
+            (
+                json!({"group_type":"all","permission_tier":"tenant","user_id":"u"}),
+                &[][..],
+                Some("admin"),
+                &plain,
+                "no_resources",
+            ),
+            (
+                json!({"group_type":"openai","permission_tier":"tenant","user_id":"u"}),
+                &[][..],
+                Some("admin"),
+                &plain,
+                "no_resources",
+            ),
+        ] {
+            let got = conversion(raw.clone(), ids, role, snap);
+            assert_eq!(got["equivalent"], false, "{raw} {got}");
+            assert_eq!(got["reason"], reason, "{raw} {got}");
+            if raw["permission_tier"] == "tenant" {
+                assert_eq!(got["accounts_added"], 1, "{raw} {got}");
+            }
+        }
+        assert!(resources::summary(&all, &[], None, None)["conversion"].is_null());
+    }
 }
 
 #[cfg(test)]
@@ -2334,6 +2640,63 @@ mod p0_keys_cache_tests {
     use std::time::Duration;
     use tokio::sync::Notify;
     use vm2_store::time::ManualClock;
+
+    #[test]
+    fn p1_list_owner_filter_matches_detail_for_each_scope() {
+        for (kind, role) in [
+            (AuthKind::Master, "admin"),
+            (AuthKind::Integration, "user"),
+            (AuthKind::Session, "user"),
+            (AuthKind::Session, "admin"),
+        ] {
+            let mut auth = session_auth("actor", role, "u1");
+            auth.kind = kind;
+            for owner in [None, Some(""), Some(" u1 "), Some("u2"), Some("\u{feff}")] {
+                for image_only in [false, true] {
+                    let rec = json!({"user_id":owner,"key_mode":if image_only {"image_only"} else {"standard"}});
+                    assert_eq!(
+                        panel_owns_key(&auth, &rec),
+                        panel_owns_row(&auth, image_only, owner)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn p1_bindings_keep_order_and_key_isolation() {
+        let binding = |key: &str, pool: &str| vm2_store::repos::scheduler_pools::KeyPoolBinding {
+            api_key_id: key.to_owned(),
+            pool_id: pool.to_owned(),
+            is_default: pool == "z",
+            created_at: String::new(),
+        };
+        let rows = [binding("k1", "z"), binding("k2", "b"), binding("k1", "a")];
+        let index = index_bindings(&rows);
+        assert_eq!(index["k1"], vec![&rows[0], &rows[2]]);
+        assert_eq!(index["k2"], vec![&rows[1]]);
+        assert!(!index.contains_key("missing"));
+    }
+
+    #[tokio::test]
+    async fn p1_peer_write_and_reconnect_invalidate_key_list() {
+        let data = make_panel_data(ManualClock::new(1_760_000_000_000));
+        let auth = session_auth("alice", "user", "u1");
+        let meta = meta_with("", None);
+        let read = || {
+            list_keys_with_loader(&data, &auth, &meta, |_, _, _| async {
+                Ok(key_payload("key"))
+            })
+        };
+        assert_eq!(read_res(read().await).await.1, "miss");
+        let hub = data.store.cache();
+        hub.apply_remote(r#"{"origin":"peer","prefixes":["dash:other:"]}"#);
+        assert_eq!(read_res(read().await).await.1, "hit");
+        hub.apply_remote(r#"{"origin":"peer","prefixes":["dash:panel:"]}"#);
+        assert_eq!(read_res(read().await).await.1, "miss");
+        hub.clear_all_local("redis_recovered");
+        assert_eq!(read_res(read().await).await.1, "miss");
+    }
 
     fn make_panel_data(clock: Arc<ManualClock>) -> PanelData {
         let pool = gateway_store::build_pg_pool("postgres://localhost/unused", 2).expect("pool");
@@ -2351,6 +2714,7 @@ mod p0_keys_cache_tests {
 
     fn session_auth(user: &str, role: &str, user_id: &str) -> AuthContext {
         AuthContext {
+            scope: None,
             kind: AuthKind::Session,
             user: Some(user.to_owned()),
             role: Some(role.to_owned()),
@@ -2865,15 +3229,26 @@ mod p0_keys_cache_tests {
             ("VM2API_ADMIN_USER", "admin"),
             ("VM2API_ADMIN_PASSWORD", "test-pass-123"),
         ]));
+        let mut panel = PanelData::new(store.clone(), Arc::new(OneOpenAiSlot));
+        panel.default_key_concurrency = 17.;
+        panel.key_snapshot = Some(Arc::new(|| {
+            let account = json!({"node_key":"codex_vm:vm-openai-1","node_id":"vm-openai-1","node_type":"codex_vm","provider":"openai"});
+            let channel = json!({"node_key":"api_endpoint:paid","node_id":"paid","node_type":"api_endpoint","provider":"openai"});
+            serde_json::from_value(json!({"nodes":[account,channel],"pools":[
+                {"id":"__virtual_codex__","members":[account]},
+                {"id":"pool-strict-1","members":[account,channel]}
+            ]}))
+            .unwrap()
+        }));
         let state = PanelStateBuilder::new(
             config,
             Arc::new(MemorySettings::new()),
             Arc::new(MemoryUsers::new()),
             Arc::new(MemorySessions::new()),
         )
-        .data(PanelData::new(store, Arc::new(OneOpenAiSlot)))
+        .data(panel)
         .build();
-        let app = crate::app::panel_app(state);
+        let app = crate::app::panel_app(state.clone());
 
         // 1. Cold GET primes key_list_cache with strict_pool binding.
         let get_req = || {
@@ -2934,6 +3309,585 @@ mod p0_keys_cache_tests {
         assert_eq!(b3["keys"][0]["pool_binding_mode"], "legacy_scope");
         assert!(b3["keys"][0]["default_pool_id"].is_null());
         assert_eq!(b3["keys"][0]["allowed_pool_ids"], json!([]));
+        assert_eq!(b3["keys"][0]["scope_summary"]["kind"], "legacy");
+        assert_eq!(
+            b3["keys"][0]["scope_summary"]["conversion"]["accounts_added"],
+            0
+        );
+
+        let send = |method: &str, path: &str, input: Value| {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("authorization", "Bearer sk-p0-keys-master")
+                .header("content-type", "application/json")
+                .body(Body::from(input.to_string()))
+                .unwrap();
+            let app = app.clone();
+            async move { read_res(app.oneshot(request).await.unwrap()).await }
+        };
+        let path = "/api/panel/api-keys";
+        let (status, _, _, _) =
+            send("POST", path, json!({"access_mode":"scoped","platforms":[]})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let payload = json!({
+            "access_mode":"scoped", "platforms":["google","openai"],
+            "allowed_pool_ids":["pool-strict-1"],
+            "rate_limit_5h":2, "rate_limit_1d":3, "rate_limit_7d":4
+        });
+        let (status, _, _, created) = send("POST", path, payload).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let key = &created["item"];
+        assert_eq!(key["access_mode"], "scoped");
+        assert_eq!(key["scope_summary"]["account_count"], 1);
+        assert_eq!(key["scope_summary"]["channel_count"], 1);
+        assert_eq!(key["max_concurrency"], 17);
+        assert_eq!(key["platforms"], json!(["google", "openai"]));
+        assert_eq!(key["allowed_pool_ids"], json!(["pool-strict-1"]));
+        assert!(key["default_pool_id"].is_null());
+        let id = key["id"].as_str().unwrap();
+        let token = key["key"].as_str().unwrap();
+        let digest = hash_key("sk-p0-keys-master", token);
+        let db = pool.get().await.unwrap();
+        // Exact rollback lookup from LOAD_API_KEY_PG_BY_HASH_SQL before migration 061.
+        assert!(
+            db.query_opt(
+                "SELECT id FROM api_keys k WHERE k.key_hash = $1 AND k.deleted_at IS NULL LIMIT 1",
+                &[&digest]
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        use gateway_store::{
+            AuthStore, AuthStoreConfig, GatewayAuthStore, GatewayCache, StoreDatabase,
+        };
+        let redis_url = std::env::var("VM2API_TEST_REDIS_URL")
+            .ok()
+            .filter(|s| !s.is_empty());
+        let cache = Arc::new(
+            GatewayCache::connect(gateway_store::GatewayCacheConfig {
+                key_prefix: format!("{schema}:"),
+                redis_url: redis_url.clone(),
+                ..Default::default()
+            })
+            .await,
+        );
+        store
+            .cache()
+            .bridge_gateway(cache.clone(), StoreDatabase::Postgres(pool.clone()));
+        let auth = GatewayAuthStore::new(
+            StoreDatabase::Postgres(pool.clone()),
+            cache.clone(),
+            AuthStoreConfig {
+                hash_secret: Some("sk-p0-keys-master".into()),
+                ..Default::default()
+            },
+        );
+        let loaded = auth.authenticate_api_key(token).await.unwrap().unwrap();
+        assert_eq!(loaded.policy_str("access_mode"), Some("scoped"));
+        assert_eq!(loaded.allowed_pool_ids, ["pool-strict-1"]);
+        let cache_key = format!("apikey:auth:v2:{digest}");
+        let cached = cache.get_l1_raw(&cache_key).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&cached).unwrap()["v"], 3);
+        assert_eq!(
+            auth.authenticate_api_key(token)
+                .await
+                .unwrap()
+                .unwrap()
+                .allowed_pool_ids,
+            loaded.allowed_pool_ids
+        );
+        assert!(Arc::ptr_eq(&cached, &cache.get_l1_raw(&cache_key).unwrap()));
+        if redis_url.is_some() {
+            assert!(cache.delete_l1(&cache_key));
+            let before = cache.l2_hit_count();
+            let hit = auth.authenticate_api_key(token).await.unwrap().unwrap();
+            assert_eq!(hit.allowed_pool_ids, loaded.allowed_pool_ids);
+            assert_eq!(cache.l2_hit_count(), before + 1);
+        }
+        let (_, _, _, default_created) = send("POST", path, json!({"access_mode":"all"})).await;
+        let default_id = default_created["item"]["id"].as_str().unwrap();
+        let default_token = default_created["item"]["key"].as_str().unwrap();
+        let default_url = format!("{path}/{default_id}");
+        let legacy_lookup = async |plain: &str| {
+            let digest = hash_key("sk-p0-keys-master", plain);
+            let row = db.query_opt("SELECT pool_binding_mode,category,group_type,default_pool_id FROM api_keys WHERE key_hash=$1 AND deleted_at IS NULL LIMIT 1", &[&digest]).await.unwrap()?;
+            assert_eq!(row.get::<_, String>(0), "legacy_scope");
+            assert_eq!(row.get::<_, String>(1), "oauth");
+            assert_eq!(row.get::<_, String>(2), "all");
+            assert!(row.get::<_, Option<String>>(3).is_none());
+            Some(())
+        };
+        assert!(legacy_lookup(default_token).await.is_some());
+        // Legacy JEV grants every member of a trusted downgrade pool, including channels.
+        db.batch_execute(r#"INSERT INTO settings(key,value) VALUES ('risk_audit_policy','{"downgrade_pool":"pool-strict-1"}')
+              ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value"#).await.unwrap();
+        assert!(legacy_lookup(default_token).await.is_some());
+        db.batch_execute(
+            "INSERT INTO scheduler_pool_members(pool_id,node_type,node_id,created_at,updated_at)
+            VALUES ('pool-strict-1','api_endpoint','paid','now','now')",
+        )
+        .await
+        .unwrap();
+        assert!(legacy_lookup(default_token).await.is_none());
+        assert_eq!(
+            auth.authenticate_api_key(default_token)
+                .await
+                .unwrap()
+                .unwrap()
+                .policy_str("access_mode"),
+            Some("all")
+        );
+        db.batch_execute("DELETE FROM settings WHERE key='risk_audit_policy'")
+            .await
+            .unwrap();
+        assert!(legacy_lookup(default_token).await.is_some());
+        let user_patch = |id: &str, patch: Value| {
+            update_key(
+                State(state.clone()),
+                Extension(session_auth("alice", "user", "u-a")),
+                Extension(meta_with("", None)),
+                None,
+                Path(id.to_owned()),
+                Body::from(patch.to_string()),
+            )
+        };
+        db.execute(
+            "UPDATE api_keys SET user_id='u-a' WHERE id IN ($1,$2)",
+            &[&id, &default_id],
+        )
+        .await
+        .unwrap();
+        let renamed = user_patch(id, json!({"name":"alice"})).await;
+        let (_, _, _, all) = read_res(user_patch(default_id, json!({"name":"all"})).await).await;
+        assert_eq!(renamed.status(), StatusCode::OK);
+        assert_eq!(all["item"]["access_mode"], "all");
+        assert_eq!(all["item"]["platforms"], json!([]));
+        let (_, _, _, renamed) = read_res(renamed).await;
+        assert_eq!(renamed["item"]["platforms"], key["platforms"]);
+        assert_eq!(renamed["item"]["allowed_pool_ids"], key["allowed_pool_ids"]);
+        assert_eq!(
+            user_patch(id, json!({"platforms":["openai"]}))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        db.execute(
+            "UPDATE api_keys SET user_id=NULL WHERE id IN ($1,$2)",
+            &[&id, &default_id],
+        )
+        .await
+        .unwrap();
+        let default_auth = async || {
+            auth.authenticate_api_key(default_token)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(default_auth().await.policy_str("access_mode"), Some("all"));
+        for (patch, rollback) in [
+            (
+                json!({"access_mode":"scoped","platforms":["openai"]}),
+                false,
+            ),
+            (json!({"access_mode":"all"}), true),
+            (json!({"allowed_pool_ids":["pool-strict-1"]}), false),
+            (json!({"allowed_pool_ids":[]}), true),
+        ] {
+            let (status, _, _, saved) = send("PATCH", &default_url, patch).await;
+            assert_eq!(status, StatusCode::OK, "{saved}");
+            assert_eq!(legacy_lookup(default_token).await.is_some(), rollback);
+            let fresh = default_auth().await;
+            assert_eq!(
+                json!(fresh.policy_str("access_mode")),
+                saved["item"]["access_mode"]
+            );
+            assert_eq!(
+                json!(fresh.allowed_pool_ids),
+                saved["item"]["allowed_pool_ids"]
+            );
+        }
+        for bind in [true, false, true] {
+            store
+                .scheduler_pools()
+                .change_resource_binding(default_id, "pool-strict-1", bind, true)
+                .await
+                .unwrap()
+                .publish(store.cache().as_ref());
+            assert_eq!(legacy_lookup(default_token).await.is_some(), !bind);
+            assert_eq!(
+                default_auth().await.allowed_pool_ids.len(),
+                usize::from(bind)
+            );
+        }
+        let url = format!("{path}/{id}");
+        let (status, _, _, saved) = send(
+            "PATCH",
+            &url,
+            json!({"name":"renamed","group_id":1,"expires_at":"2030-01-01T00:00:00Z"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert_eq!(saved["item"]["name"], "renamed");
+        assert_eq!(saved["item"]["platforms"], key["platforms"]);
+        assert_eq!(saved["item"]["rate_limit_7d"].as_f64(), Some(4.0));
+        let (status, _, _, _) =
+            send("PATCH", &url, json!({"platforms":[],"allowed_pool_ids":[]})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, _, _) = send("PATCH", &url, json!({"platforms":[]})).await;
+        assert_eq!(status, StatusCode::OK);
+        let pool_only = auth.authenticate_api_key(token).await.unwrap().unwrap();
+        assert_eq!(pool_only.allowed_pool_ids, ["pool-strict-1"]);
+        assert!(pool_only.policy_string_list("platforms").is_empty());
+        store
+            .scheduler_pools()
+            .change_resource_binding(id, "pool-strict-1", false, false)
+            .await
+            .unwrap()
+            .publish(store.cache().as_ref());
+        let empty = auth.authenticate_api_key(token).await.unwrap().unwrap();
+        assert!(empty.allowed_pool_ids.is_empty());
+        assert_eq!(empty.policy_str("access_mode"), Some("scoped"));
+        assert!(empty.policy_string_list("platforms").is_empty());
+        store
+            .scheduler_pools()
+            .change_resource_binding(id, "pool-strict-1", true, true)
+            .await
+            .unwrap()
+            .publish(store.cache().as_ref());
+        db.execute("INSERT INTO scheduler_pools(id,slug,name,created_at,updated_at) VALUES('target','target','target','now','now')", &[]).await.unwrap();
+        // Exercise a legacy key in the same migration as the two resource-scoped keys.
+        db.batch_execute(
+            "INSERT INTO api_keys(id,name,key,status,max_concurrency,created_at,updated_at,key_hash,key_prefix,key_suffix,group_type,vm_pool_id)
+             VALUES ('legacy-direct','legacy','legacy-test','active',1,'now','now','legacy-test','leg','test','all','pool-strict-1')",
+        ).await.unwrap();
+        let pools = store.scheduler_pools();
+        assert_eq!(pools.count_bound_keys("pool-strict-1").await.unwrap(), 3);
+        assert!(matches!(
+            pools.remove_with_options("pool-strict-1", false, None).await,
+            Err(e) if e.code() == Some("scheduler_pool_in_use")
+        ));
+        assert!(matches!(
+            pools.change_legacy_binding(id, "target", true, true, None).await,
+            Err(e) if e.code() == Some("key_config_conflict")
+        ));
+        store
+            .scheduler_pools()
+            .force_remove("pool-strict-1", Some("target"))
+            .await
+            .unwrap()
+            .publish(store.cache().as_ref());
+        let after_delete = auth.authenticate_api_key(token).await.unwrap().unwrap();
+        assert!(after_delete.allowed_pool_ids.is_empty());
+        assert!(after_delete.default_bound_pool_id().is_none());
+        assert!(legacy_lookup(token).await.is_none());
+        assert!(legacy_lookup(default_token).await.is_some());
+        assert!(default_auth().await.allowed_pool_ids.is_empty());
+        let migrated = pools.list_bindings_by_key("legacy-direct").await.unwrap();
+        assert_eq!(migrated.len(), 1);
+        assert_eq!(migrated[0].pool_id, "target");
+        assert!(migrated[0].is_default);
+        for bind in [false, true, false] {
+            let bindings = pools
+                .change_legacy_binding("legacy-direct", "target", bind, true, None)
+                .await
+                .unwrap()
+                .publish(store.cache().as_ref());
+            assert_eq!(bindings.len(), usize::from(bind));
+        }
+        let (status, _, _, rotated) =
+            send("POST", &format!("{default_url}/rotate"), json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{rotated}");
+        assert!(
+            legacy_lookup(rotated["item"]["key"].as_str().unwrap())
+                .await
+                .is_some()
+        );
+        assert!(
+            auth.authenticate_api_key(default_token)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let (status, _, _, converted) = send(
+            "PATCH",
+            "/api/panel/api-keys/k-strict-1",
+            json!({"access_mode":"all"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{converted}");
+        assert_eq!(converted["item"]["scope_summary"]["channel_count"], 0);
+        assert_eq!(converted["item"]["scope_summary"]["account_count"], 1);
+        // Scope preview: same numbers as the saved summary, owner-checked, no side effects.
+        let preview = "/api/panel/api-keys/scope-preview";
+        for selection in [
+            json!({"access_mode":"all"}),
+            json!({"access_mode":"scoped","platforms":["openai"]}),
+            json!({"access_mode":"scoped","platforms":["google"]}),
+            json!({"access_mode":"scoped","platforms":[],"allowed_pool_ids":["target"]}),
+        ] {
+            let mut query = selection.clone();
+            query["key_id"] = json!(id);
+            query["platforms"] = selection.get("platforms").cloned().unwrap_or(json!([]));
+            query["allowed_pool_ids"] = selection
+                .get("allowed_pool_ids")
+                .cloned()
+                .unwrap_or(json!([]));
+            let (status, _, _, seen) = send("POST", preview, query.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{seen}");
+            query.as_object_mut().unwrap().remove("key_id");
+            let (status, _, _, saved) = send("PATCH", &url, query).await;
+            assert_eq!(status, StatusCode::OK, "{saved}");
+            for field in ["account_count", "channel_count"] {
+                assert_eq!(
+                    seen[field], saved["item"]["scope_summary"][field],
+                    "{selection}"
+                );
+            }
+        }
+        let (status, _, _, empty) = send(
+            "POST",
+            preview,
+            json!({"access_mode":"scoped","platforms":[]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{empty}");
+        assert_eq!(empty["account_count"], 0);
+        assert_eq!(
+            empty["platforms"],
+            json!({"anthropic":0,"openai":1,"google":0})
+        );
+        let _ = read_res(app.clone().oneshot(get_req()).await.unwrap()).await;
+        send("POST", preview, json!({"access_mode":"all"})).await;
+        let (_, cache, _, _) = read_res(app.clone().oneshot(get_req()).await.unwrap()).await;
+        assert_eq!(cache, "hit", "a preview must not clear the key list cache");
+        let as_user = |input: Value| {
+            resources::preview(
+                State(state.clone()),
+                Extension(session_auth("alice", "user", "u-a")),
+                Body::from(input.to_string()),
+            )
+        };
+        assert_eq!(
+            as_user(json!({"key_id":id,"access_mode":"all"}))
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        let (status, _, _, own) =
+            read_res(as_user(json!({"access_mode":"all","owner_id":"u-b"})).await).await;
+        assert_eq!(status, StatusCode::OK, "{own}");
+        assert!(own["account_count"].is_null(), "unknown owner role: {own}");
+        assert_eq!(own["platforms"], json!({"anthropic":null,"openai":null}));
+        let reset = json!({"access_mode":"all","platforms":[],"allowed_pool_ids":[]});
+        assert_eq!(send("PATCH", &url, reset).await.0, StatusCode::OK);
+        // Fail after the key row has been written, inside the binding INSERT.
+        db.batch_execute("ALTER TABLE api_key_pool_bindings ADD CHECK (pool_id <> 'target')")
+            .await
+            .unwrap();
+        let fail =
+            json!({"name":"must roll back", "access_mode":"all", "allowed_pool_ids":["target"]});
+        assert!(!send("POST", path, fail.clone()).await.0.is_success());
+        assert!(!send("PATCH", &url, fail).await.0.is_success());
+        assert!(
+            db.query_opt("SELECT id FROM api_keys WHERE name='must roll back'", &[])
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .api_keys()
+                .get_by_id(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("renamed")
+        );
+
+        // The same panel handler with a request-scoped extension. The hook sees the
+        // updated row through its transaction; a rejection rolls back both changes.
+        use vm2_store::repos::api_keys::{KeyMutation, KeyWriteHook};
+        struct Hook {
+            reject: bool,
+            committed: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl KeyWriteHook for Hook {
+            fn before_in_tx<'a>(
+                &'a self,
+                tx: &'a tokio_postgres::Transaction<'_>,
+                op: KeyMutation,
+                key: &'a ApiKeyRecord,
+            ) -> vm2_store::repos::api_keys::KeyHookFuture<'a> {
+                Box::pin(async move {
+                    if op == KeyMutation::Update && self.reject {
+                        let old = tx
+                            .query_one("SELECT name FROM api_keys WHERE id=$1", &[&key.id])
+                            .await?
+                            .get::<_, String>(0);
+                        assert_eq!(old, "prepared");
+                    }
+                    Ok(())
+                })
+            }
+            fn in_tx<'a>(
+                &'a self,
+                tx: &'a tokio_postgres::Transaction<'_>,
+                op: KeyMutation,
+                key: &'a ApiKeyRecord,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = vm2_store::error::Result<()>> + Send + 'a>,
+            > {
+                Box::pin(async move {
+                    let n = tx
+                        .execute(
+                            "INSERT INTO ext_key_events SELECT id, name FROM api_keys WHERE id=$1",
+                            &[&key.id],
+                        )
+                        .await?;
+                    assert_eq!(n, 1);
+                    if self.reject {
+                        return Err(vm2_store::StoreError::rejected(
+                            "policy_rejected",
+                            "rejected",
+                        ));
+                    }
+                    assert!(matches!(
+                        op,
+                        KeyMutation::Create | KeyMutation::Update | KeyMutation::Delete
+                    ));
+                    Ok(())
+                })
+            }
+            fn after_commit(&self, _: &str, _: KeyMutation) {
+                self.committed
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        struct ExtensionProbe(Arc<std::sync::atomic::AtomicUsize>);
+        impl crate::ext::PanelExtension for ExtensionProbe {
+            fn key_view(&self, _: &AuthContext, meta: &RequestMeta) -> Option<crate::ext::KeyView> {
+                if meta.search != "?probe" {
+                    return None;
+                }
+                Some(Box::new(|row| {
+                    row["decorated"] = json!(true);
+                    row["name"] == "prepared"
+                }))
+            }
+            fn prepare_key(
+                &self,
+                _: crate::ext::KeyWriteContext<'_>,
+                body: &mut Value,
+            ) -> Result<Option<Arc<dyn KeyWriteHook>>, KeyError> {
+                let reject = body["name"] == "rollback";
+                if body["name"] == "prepare" {
+                    body["name"] = json!("prepared");
+                }
+                Ok(Some(Arc::new(Hook {
+                    reject,
+                    committed: self.0.clone(),
+                })))
+            }
+        }
+        db.batch_execute("CREATE TABLE ext_key_events(id text, name text)")
+            .await
+            .unwrap();
+        let commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let state = PanelStateBuilder::new(
+            PanelConfig::from_env(Env::from_pairs([("KIN_API_KEY", "sk-p0-keys-master")])),
+            Arc::new(MemorySettings::new()),
+            Arc::new(MemoryUsers::new()),
+            Arc::new(MemorySessions::new()),
+        )
+        .extension(Arc::new(ExtensionProbe(commits.clone())))
+        .data(PanelData::new(store.clone(), Arc::new(OneOpenAiSlot)))
+        .build();
+        let hooked = crate::app::panel_app(state);
+        let change = |method: &str, path: &str, body: Value| {
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("authorization", "Bearer sk-p0-keys-master")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let router = hooked.clone();
+            async move { read_res(router.oneshot(req).await.unwrap()).await }
+        };
+        let (status, _, _, created) = change(
+            "POST",
+            path,
+            json!({"name":"prepare","access_mode":"scoped","platforms":["openai"]}),
+        )
+        .await;
+        assert!(status.is_success(), "{}", created["error"]);
+        let hook_id = created["item"]["id"].as_str().unwrap();
+        let hook_path = format!("{path}/{hook_id}");
+        let (_, _, _, filtered) = change("GET", &format!("{path}?probe"), json!({})).await;
+        assert_eq!(filtered["total"], 1);
+        assert_eq!(filtered["keys"][0]["decorated"], true);
+        let (_, _, _, normal) = change("GET", path, json!({})).await;
+        assert!(
+            normal["keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|key| key.get("decorated").is_none())
+        );
+        assert!(
+            !change("PATCH", &hook_path, json!({"name":"rollback"}))
+                .await
+                .0
+                .is_success()
+        );
+        assert_eq!(
+            store
+                .api_keys()
+                .get_by_id(hook_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("prepared")
+        );
+        assert!(
+            change("PATCH", &hook_path, json!({"name":"updated"}))
+                .await
+                .0
+                .is_success()
+        );
+        db.execute(
+            "INSERT INTO request_quota_holds (op_id, api_key_id, request_id, dispatch_intent_at)
+             VALUES ('req:delete', $1, 'delete', clock_timestamp())",
+            &[&hook_id],
+        )
+        .await
+        .unwrap();
+        let (status, _, _, deleted) = change("DELETE", &hook_path, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{deleted}");
+        assert!(store.api_keys().get_by_id(hook_id).await.unwrap().is_none());
+        assert!(
+            db.query_opt(
+                "SELECT 1 FROM request_quota_holds WHERE api_key_id=$1",
+                &[&hook_id],
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(commits.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(
+            db.query_one("SELECT count(*) FROM ext_key_events", &[])
+                .await
+                .unwrap()
+                .get::<_, i64>(0),
+            3
+        );
 
         if let Ok(c) = admin.get().await {
             let _ = c

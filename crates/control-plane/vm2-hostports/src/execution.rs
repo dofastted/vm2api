@@ -164,7 +164,9 @@ impl ExecDeps {
                 "x64"
             },
             dev_kvm: std::path::Path::new(concat!("/dev", "/kvm")).exists(),
-            vhost_vsock_usable: false,
+            // Node slots are reached through their agent, not this host's vsock.
+            vhost_vsock_usable: node_id(vm).is_none()
+                && vm2_slot::kernel_config::host_vhost_vsock_usable(),
             crag_claude_version: crate::slothost::DEFAULT_CRAG_CLAUDE_VERSION,
             host: if node_id(vm).is_some() {
                 vm2_cluster::node_boot::node_host_shape()

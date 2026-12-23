@@ -324,6 +324,17 @@ pub struct UnifiedRequestContext {
     pub enabled_platforms: EnabledTargetPlatforms,
 }
 
+impl UnifiedRequestContext {
+    /// After commit, cancellation, refusals and billing read the shared JSON
+    /// document. Only the retry path needs the original wire bytes.
+    pub(super) fn committed_stream_context(&self) -> Self {
+        Self {
+            raw_body: Bytes::new(),
+            ..self.clone()
+        }
+    }
+}
+
 /// Outcome of `FailoverRunner::execute_unified`.
 #[derive(Debug)]
 pub enum UnifiedExecutionOutcome {
@@ -1135,6 +1146,40 @@ pub fn classify_model_family_for_request(
     classify_model_family_and_virtual_pool(endpoint_kind, model)
 }
 
+pub fn request_vendor(
+    endpoint: &InboundEndpointKind,
+    model: &str,
+    key: &ApiKeyAuthRecord,
+    fleet: &dyn FleetSnapshotStore,
+) -> &'static str {
+    let bound = bound_api_family(key, fleet);
+    let family = bound
+        .or_else(|| classify_model_family_and_virtual_pool(endpoint, model).map(|p| p.0))
+        .unwrap_or(ModelFamily::Other);
+    vendor_for_family(family, endpoint.wire_protocol())
+}
+
+pub(super) fn bound_api_family(
+    key: &ApiKeyAuthRecord,
+    fleet: &dyn FleetSnapshotStore,
+) -> Option<ModelFamily> {
+    if key.effective_category() != "api" {
+        return None;
+    }
+    let ids = key.constrained_endpoint_pins()?;
+    let [id] = ids.as_slice() else { return None };
+    let ep = fleet.get_api_endpoint(id.strip_prefix("api_endpoint:").unwrap_or(id))?;
+    api_endpoint_protocol_family(&ep.protocol)
+}
+
+pub(super) fn vendor_for_family(family: ModelFamily, protocol: WireProtocol) -> &'static str {
+    match effective_target_model_family(family, Some(protocol)) {
+        Some(ModelFamily::Gemini) => "google",
+        Some(ModelFamily::Openai) => "openai",
+        _ => "anthropic",
+    }
+}
+
 pub fn build_redactor_from_routing(routing: &Value) -> (bool, NativeRedactor) {
     let Some(red_obj) = routing.get("redaction").and_then(Value::as_object) else {
         return (false, NativeRedactor::default_configured());
@@ -1601,7 +1646,6 @@ fn prompt_mask_override(
 
 pub(super) fn resolve_effective_gemini_prompt_mask_enabled(
     slot: &SlotContext,
-    is_official_agy: bool,
     policy: &ResolvedPromptPolicy,
     vm: Option<&gateway_store::VmRuntimeRecord>,
     routing: &Value,
@@ -1609,18 +1653,44 @@ pub(super) fn resolve_effective_gemini_prompt_mask_enabled(
     if !matches!(
         slot.channel,
         TargetChannel::GeminiCrag | TargetChannel::GoogleAiPlan
-    ) || (is_official_agy && slot.official_passthrough)
-    {
+    ) {
         return false;
     }
     if let Some(enabled) = prompt_mask_override(policy, vm) {
         return enabled;
     }
+    gemini_prompt_mask_for_preset(slot.persona_preset.as_deref(), routing)
+}
+
+pub fn native_interactions_mask_enabled(
+    policy: &ResolvedPromptPolicy,
+    vm: Option<&gateway_store::VmRuntimeRecord>,
+    routing: &Value,
+) -> bool {
+    if let Some(enabled) = prompt_mask_override(policy, vm) {
+        return enabled;
+    }
+    let waf = build_gemini_waf_config_from_routing(routing);
+    let (preset, _, _) = resolve_slot_prompt_flags(
+        TargetChannel::GoogleAiPlan,
+        false,
+        false,
+        false,
+        false,
+        false,
+        None,
+        None,
+        waf.persona_preset.as_deref(),
+        policy,
+    );
+    gemini_prompt_mask_for_preset(preset.as_deref(), routing)
+}
+
+fn gemini_prompt_mask_for_preset(preset: Option<&str>, routing: &Value) -> bool {
     let compat = &routing["compatibility"];
     // Existing conversations may have a frozen preset; the switches themselves are live.
     let preset = normalize_frozen_gemini_preset(
-        slot.persona_preset
-            .as_deref()
+        preset
             .or_else(|| compat["craggemini_persona_preset"].as_str())
             .or_else(|| compat["persona_preset"].as_str())
             .or_else(|| compat["preset"].as_str()),
@@ -1629,10 +1699,7 @@ pub(super) fn resolve_effective_gemini_prompt_mask_enabled(
 }
 
 /// Apply `PersonaHideConfig` deductions in-place on `FlatUsage` for unified logging & billing.
-pub(super) fn apply_persona_hide_to_flat_usage(
-    usage: &mut FlatUsage,
-    cfg: &PersonaHideConfig,
-) -> bool {
+pub fn apply_persona_hide_to_flat_usage(usage: &mut FlatUsage, cfg: &PersonaHideConfig) -> bool {
     if !cfg.is_active() {
         return false;
     }
@@ -2075,12 +2142,14 @@ pub(super) fn gemini_attempt_is_zero_mode(
         return is_zero(preset);
     }
     let extra = &draft.passthrough().extra_fields;
-    if extra
-        .get("pool_prompt_mode")
-        .and_then(Value::as_str)
-        .is_some_and(is_zero)
-    {
-        return true;
+    if let Some(pool_mode) = extra.get("pool_prompt_mode").and_then(Value::as_str) {
+        let lower = pool_mode.trim().to_ascii_lowercase();
+        if is_zero(&lower) {
+            return true;
+        }
+        if matches!(lower.as_str(), "official" | "official_full") {
+            return false;
+        }
     }
     gemini_cfg.persona_preset.as_deref().is_some_and(is_zero)
 }

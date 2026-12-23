@@ -127,6 +127,7 @@ impl NetworkCreate {
 /// One network as `docker network inspect` shows it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NetworkView {
+    pub id: String,
     pub name: String,
     /// IPAM entries in order (`subnet`, `gateway`), IPv4 and IPv6 alike.
     pub ipam: Vec<(String, String)>,
@@ -175,6 +176,15 @@ pub trait EgressDocker: DockerApi {
     fn network_subnets(&self) -> impl Future<Output = Result<Vec<String>, DockerError>> + Send;
     /// Names of every network (`docker network ls`).
     fn network_names(&self) -> impl Future<Output = Result<Vec<String>, DockerError>> + Send;
+    /// Listed network identities `(id, name)` (`docker network ls`, `P1-2`).
+    fn network_entries(
+        &self,
+    ) -> impl Future<Output = Result<Vec<(String, String)>, DockerError>> + Send {
+        async move {
+            let names = self.network_names().await?;
+            Ok(names.into_iter().map(|n| (String::new(), n)).collect())
+        }
+    }
     /// `docker network create`; a 409 "already exists" is reported as `Ok(false)`.
     fn network_create(
         &self,

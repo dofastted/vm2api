@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+mod admission;
 mod billing;
 mod concurrency_rpm;
 mod images;
@@ -37,6 +38,7 @@ mod pg;
 mod quota;
 mod request_quota;
 mod self_usage;
+mod slot_lease;
 
 use billing::StagedOverlayOp;
 
@@ -74,7 +76,9 @@ const DEFAULT_API_KEY_L2_TTL_MS: u64 = 300_000;
 const DEFAULT_API_KEY_NEG_TTL_MS: u64 = 30_000;
 const DEFAULT_SLOT_TTL_SEC: u64 = 300;
 const DEFAULT_INFLIGHT_LEASE_MS: u64 = 30_000;
-const CACHE_SCHEMA_VERSION: u32 = 2;
+// Keep the shared invalidation namespace. Old gateways reject v3, and a v2
+// entry written during rollback lacks the policy even for an unbound all key.
+const CACHE_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct VersionedCacheEnvelope<T> {
@@ -122,6 +126,62 @@ impl Default for AuthStoreConfig {
     }
 }
 
+type PendingReads<T> = Mutex<HashMap<String, tokio::sync::broadcast::Sender<Option<T>>>>;
+type ReconciledRead = (ApiKeyAuthRecord, Option<AccumulatedBillingDelta>);
+
+// Only waiters that joined BEFORE the SELECT may observe its result. Closing
+// the channel on cancellation lets them make their own authoritative read.
+struct PendingCheckout<'a, T> {
+    reads: &'a PendingReads<T>,
+    hash: &'a str,
+}
+
+impl<T> Drop for PendingCheckout<'_, T> {
+    fn drop(&mut self) {
+        self.reads.lock().remove(self.hash);
+    }
+}
+
+enum Checkout<'a, T> {
+    Query(
+        Option<(
+            PendingCheckout<'a, T>,
+            tokio::sync::broadcast::Sender<Option<T>>,
+        )>,
+    ),
+    Shared(Option<T>),
+}
+
+async fn join_checkout<'a, T: Clone>(
+    pending: &'a PendingReads<T>,
+    hash: &'a str,
+) -> Checkout<'a, T> {
+    let mut rx = {
+        let mut reads = pending.lock();
+        if let Some(tx) = reads.get(hash) {
+            tx.subscribe()
+        } else {
+            if reads.len() >= 256 {
+                return Checkout::Query(None);
+            }
+            let (tx, _) = tokio::sync::broadcast::channel(1);
+            reads.insert(hash.to_owned(), tx.clone());
+            return Checkout::Query(Some((
+                PendingCheckout {
+                    reads: pending,
+                    hash,
+                },
+                tx,
+            )));
+        }
+    };
+    match rx.recv().await {
+        Ok(record) => Checkout::Shared(record),
+        // The original owner cancelled or encountered a database error.
+        Err(_) => Checkout::Query(None),
+    }
+}
+
 /// Concrete production `AuthStore` supporting L1 (`DashMap`) + L2 Redis + PG18,
 /// rolling 5h/1d/7d windows, distributed concurrency slots, two-phase Redis Lua billing
 /// write-behind (routed to `redis-state` when configured), and synchronous cap-hit
@@ -146,6 +206,9 @@ pub struct GatewayAuthStore {
     write_behind_enabled: bool,
     /// Latest known record per `key_id` (updated on auth + local billing overlays).
     key_snapshots: Arc<DashMap<String, ApiKeyAuthRecord>>,
+    pending_reads: Arc<PendingReads<ApiKeyAuthRecord>>,
+    pending_snapshots: Arc<PendingReads<ReconciledRead>>,
+    reservation_lanes: Arc<request_quota::ReservationLanes>,
     /// Unflushed per-op local billing delta overlay per `key_id -> op_id` (for instant read-your-writes).
     pending_overlay: Arc<DashMap<String, BTreeMap<String, StagedOverlayOp>>>,
     /// Keys that have at least one local overlay op already handed off to Redis (`key_id -> Option<key_hash>`).
@@ -168,7 +231,6 @@ pub struct GatewayAuthStore {
     l2_stale_until: Arc<DashMap<String, Instant>>,
     l2_all_stale_until: Arc<Mutex<Option<Instant>>>,
     billing_ops_table_ready: Arc<AtomicBool>,
-    slot_seq: Arc<AtomicU64>,
     quota_consistency_lock: Arc<tokio::sync::RwLock<()>>,
     post_commit_cache_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -202,6 +264,9 @@ impl GatewayAuthStore {
             inflight_lease_ms: config.inflight_lease_ms.max(100),
             write_behind_enabled: config.write_behind_enabled,
             key_snapshots: Arc::new(DashMap::new()),
+            pending_reads: Arc::default(),
+            pending_snapshots: Arc::default(),
+            reservation_lanes: Arc::default(),
             pending_overlay: Arc::new(DashMap::new()),
             handed_off_keys: Arc::new(DashMap::new()),
             local_dirty_queue: Arc::new(DashMap::new()),
@@ -216,7 +281,6 @@ impl GatewayAuthStore {
             l2_stale_until: Arc::new(DashMap::new()),
             l2_all_stale_until: Arc::new(Mutex::new(None)),
             billing_ops_table_ready: Arc::new(AtomicBool::new(false)),
-            slot_seq: Arc::new(AtomicU64::new(1)),
             quota_consistency_lock: Arc::new(tokio::sync::RwLock::new(())),
             post_commit_cache_lock: Arc::new(tokio::sync::Mutex::new(())),
         });
@@ -305,6 +369,9 @@ impl GatewayAuthStore {
             inflight_lease_ms: self.inflight_lease_ms,
             write_behind_enabled: self.write_behind_enabled,
             key_snapshots: Arc::clone(&self.key_snapshots),
+            pending_reads: Arc::clone(&self.pending_reads),
+            pending_snapshots: Arc::clone(&self.pending_snapshots),
+            reservation_lanes: Arc::clone(&self.reservation_lanes),
             pending_overlay: Arc::clone(&self.pending_overlay),
             handed_off_keys: Arc::clone(&self.handed_off_keys),
             local_dirty_queue: Arc::clone(&self.local_dirty_queue),
@@ -319,7 +386,6 @@ impl GatewayAuthStore {
             l2_stale_until: Arc::clone(&self.l2_stale_until),
             l2_all_stale_until: Arc::clone(&self.l2_all_stale_until),
             billing_ops_table_ready: Arc::clone(&self.billing_ops_table_ready),
-            slot_seq: Arc::clone(&self.slot_seq),
             quota_consistency_lock: Arc::clone(&self.quota_consistency_lock),
             post_commit_cache_lock: Arc::clone(&self.post_commit_cache_lock),
         }
@@ -369,14 +435,55 @@ impl GatewayAuthStore {
         cache_key: &str,
         now_ms: u64,
     ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+        // A regular lookup has no applied-op set. Never let its readers join
+        // this group, or let arrivals after the snapshot reuse its record.
+        let leader = match join_checkout(&self.pending_snapshots, hash).await {
+            Checkout::Query(group) => group,
+            Checkout::Shared(result) => {
+                tracing::debug!(target:"gateway_auth::mvcc", shared=true);
+                return Ok(result.map(|(rec, pending)| match pending {
+                    Some(delta) => Self::apply_accumulated_delta_to_record(rec, &delta, now_ms),
+                    None => rec,
+                }));
+            }
+        };
         let (effective, to_retire) = {
+            // A queued pool checkout owns no MVCC snapshot. Keeping a read
+            // guard there stalls overlay retirement, sending more requests
+            // through reconciliation while the pool is already busy.
+            let started = Instant::now();
+            let client = self
+                .db
+                .pool()
+                .get()
+                .await
+                .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+            ensure_billing_ops_table_pg(&client, &self.billing_ops_table_ready).await?;
+            // Protect the entire snapshot and overlay merge as before.
+            let connected = Instant::now();
             let _r = self.quota_consistency_lock.read().await;
-            let Some((rec, applied_op_ids)) = self.load_key_by_hash_with_applied_ops(hash).await?
+            let locked = Instant::now();
+            let tx = leader.map(|(pending, tx)| {
+                drop(pending);
+                tx
+            });
+            let epoch = self.cache.invalidate_epoch();
+            let Some((rec, applied_op_ids)) =
+                self.load_key_by_hash_with_applied_ops(client, hash).await?
             else {
-                self.cache.set_neg_cached(hash.to_string(), self.neg_ttl);
+                if self.cache.invalidate_epoch() == epoch {
+                    self.cache.set_neg_cached(hash.to_string(), self.neg_ttl);
+                }
+                if let Some(tx) = tx {
+                    let _ = tx.send(None);
+                }
                 return Ok(None);
             };
             self.cache.delete_neg_cached(hash);
+            tracing::debug!(target:"gateway_auth::mvcc",
+                checkout_ready_us=connected.duration_since(started).as_micros() as u64,
+                lock_us=locked.duration_since(connected).as_micros() as u64,
+                snapshot_us=locked.elapsed().as_micros() as u64);
             let applied_set: std::collections::HashSet<&str> =
                 applied_op_ids.iter().map(String::as_str).collect();
             let to_retire: Vec<(String, AccumulatedBillingDelta)> = self
@@ -409,7 +516,16 @@ impl GatewayAuthStore {
                         }
                     });
             }
-            let effective = self.apply_overlay_excluding(rec, &applied_set, now_ms);
+            let delta = self.pending_delta_excluding(rec.id.as_str(), &applied_set);
+            if let Some(tx) = tx.filter(|tx| tx.receiver_count() > 0) {
+                // Capture overlay exactly once under the retirement guard.
+                // Each caller still evaluates sliding windows at its own time.
+                let _ = tx.send(Some((rec.clone(), delta.clone())));
+            }
+            let effective = match delta {
+                Some(delta) => Self::apply_accumulated_delta_to_record(rec, &delta, now_ms),
+                None => rec,
+            };
             self.key_snapshots
                 .insert(effective.id.to_string(), effective.clone());
             (effective, to_retire)
@@ -423,62 +539,81 @@ impl GatewayAuthStore {
 
     async fn load_key_by_hash_with_applied_ops(
         &self,
+        mut client: deadpool_postgres::Client,
         key_hash: &str,
     ) -> Result<Option<(ApiKeyAuthRecord, Vec<String>)>, StoreError> {
-        match &self.db {
-            StoreDatabase::Postgres(pool) => {
-                let mut client = pool
-                    .get()
-                    .await
-                    .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
-                ensure_billing_ops_table_pg(&client, &self.billing_ops_table_ready).await?;
-                let tx = client
-                    .build_transaction()
-                    .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
-                    .read_only(true)
-                    .start()
-                    .await
-                    .map_err(|e| StoreError::Database(e.to_string()))?;
-                let Some(rec) = load_api_key_pg_with_client(&tx, key_hash, false).await? else {
-                    let _ = tx.commit().await;
-                    return Ok(None);
-                };
-                let pending_op_ids: Vec<String> = self
-                    .pending_overlay
-                    .get(rec.id.as_str())
-                    .map(|map| map.keys().cloned().collect())
-                    .unwrap_or_default();
-                let applied_op_ids: Vec<String> = if pending_op_ids.is_empty() {
-                    Vec::new()
-                } else {
-                    tx.query(
-                        "SELECT op_id FROM billing_applied_ops WHERE op_id = ANY($1::text[])",
-                        &[&pending_op_ids],
-                    )
-                    .await
-                    .map_err(|e| StoreError::Database(e.to_string()))?
-                    .into_iter()
-                    .map(|r| r.get::<_, String>(0))
-                    .collect()
-                };
-                tx.commit()
-                    .await
-                    .map_err(|e| StoreError::Database(e.to_string()))?;
-                Ok(Some((rec, applied_op_ids)))
-            }
-        }
+        let tx = client
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let Some(rec) = load_api_key_pg_with_client(&tx, key_hash, false).await? else {
+            let _ = tx.commit().await;
+            return Ok(None);
+        };
+        let pending_op_ids: Vec<String> = self
+            .pending_overlay
+            .get(rec.id.as_str())
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default();
+        let applied_op_ids: Vec<String> = if pending_op_ids.is_empty() {
+            Vec::new()
+        } else {
+            tx.query(
+                "SELECT op_id FROM billing_applied_ops WHERE op_id = ANY($1::text[])",
+                &[&pending_op_ids],
+            )
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?
+            .into_iter()
+            .map(|r| r.get::<_, String>(0))
+            .collect()
+        };
+        tx.commit()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        Ok(Some((rec, applied_op_ids)))
     }
 
     async fn load_key_by_hash_from_db(
         &self,
         key_hash: &str,
     ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
-        match &self.db {
-            StoreDatabase::Postgres(pool) => load_api_key_pg(pool, key_hash, false).await,
+        let pool = self.db.pool();
+        let started = Instant::now();
+        let leader = match join_checkout(&self.pending_reads, key_hash).await {
+            Checkout::Query(group) => group,
+            Checkout::Shared(record) => {
+                tracing::debug!(target:"gateway_auth::read", shared=true, wait_us=started.elapsed().as_micros() as u64);
+                return Ok(record);
+            }
+        };
+        let client = pool
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+        let tx = leader.map(|(pending, tx)| {
+            drop(pending);
+            tx
+        });
+        let checked_out = Instant::now();
+        let record = load_api_key_pg_with_client(&client, key_hash, false).await?;
+        drop(client);
+        if let Some(tx) = tx
+            && tx.receiver_count() != 0
+        {
+            // Receivers may have cancelled while PG was busy.
+            let _ = tx.send(record.clone());
         }
+        tracing::debug!(target:"gateway_auth::read", shared=false,
+            wait_us=checked_out.duration_since(started).as_micros() as u64,
+            query_us=checked_out.elapsed().as_micros() as u64);
+        Ok(record)
     }
 
-    async fn load_key_by_id_from_db(
+    pub async fn load_key_by_id_from_db(
         &self,
         key_id: &str,
     ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
@@ -535,12 +670,57 @@ impl AuthStore for GatewayAuthStore {
         Ok(())
     }
 
+    // Unlimited in a cached snapshot does not prove unlimited in PG. Holds
+    // also fence a change to a finite limit with requests already in flight.
+    fn requires_request_reservation(&self, key: &ApiKeyAuthRecord) -> bool {
+        key.key_mode == crate::KeyMode::Standard && !is_synthetic_auth_key_id(&key.id)
+    }
+
+    fn has_request_reservation(&self) -> bool {
+        self.request_hold.is_some()
+    }
+
+    async fn reserve_for_dispatch(
+        &self,
+        key_id: &str,
+        request_id: &str,
+        scheduler_id: &str,
+        hint_clear: bool,
+    ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+        let Some((store, db)) = self.prepare_request(key_id, request_id, hint_clear).await? else {
+            return Ok(None);
+        };
+        store.arm_request_impl(db, scheduler_id).await?;
+        tracing::debug!(target: "gateway_dispatch::dispatch_armed", %request_id);
+        Ok(Some(Arc::new(store)))
+    }
+
     async fn reserve_request_quota(
         &self,
         key_id: &str,
         request_id: &str,
     ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
-        self.reserve_request_quota_impl(key_id, request_id).await
+        self.reserve_for_dispatch(key_id, request_id, request_id, false)
+            .await
+    }
+
+    async fn reserve_after_admission(
+        &self,
+        key_id: &str,
+        request_id: &str,
+        hint_clear: bool,
+    ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+        self.reserve_for_dispatch(key_id, request_id, request_id, hint_clear)
+            .await
+    }
+
+    async fn admit_ingress(
+        &self,
+        key: &ApiKeyAuthRecord,
+        now_ms: u64,
+        request_id: &str,
+    ) -> Result<(RpmCheckResult, Option<ConcurrencyPermit>), StoreError> {
+        self.admit_ingress_impl(key, now_ms, request_id).await
     }
 
     fn image_billing_pool(&self) -> Option<&crate::PgPool> {
@@ -960,17 +1140,18 @@ fn decode_cached_api_key_value(val: &serde_json::Value) -> Option<ApiKeyAuthReco
 }
 
 #[test]
-fn auth_cache_requires_v2_and_explicit_consistent_mode() {
+fn auth_cache_requires_v3_and_explicit_consistent_mode() {
     use serde_json::json;
     let mut data = json!(ApiKeyAuthRecord::default());
-    assert!(decode_cached_api_key_value(&json!({"v":2,"data":data})).is_some());
+    assert!(decode_cached_api_key_value(&json!({"v":3,"data":data})).is_some());
+    assert!(decode_cached_api_key_value(&json!({"v":2,"data":data})).is_none());
     assert!(decode_cached_api_key_value(&json!({"v":1,"data":data})).is_none());
     assert!(decode_cached_api_key_value(&data).is_none());
     data.as_object_mut().unwrap().remove("key_mode");
-    assert!(decode_cached_api_key_value(&json!({"v":2,"data":data})).is_none());
+    assert!(decode_cached_api_key_value(&json!({"v":3,"data":data})).is_none());
     for mode in ["unknown", "image_only"] {
         data["key_mode"] = json!(mode);
-        assert!(decode_cached_api_key_value(&json!({"v":2,"data":data})).is_none());
+        assert!(decode_cached_api_key_value(&json!({"v":3,"data":data})).is_none());
     }
 }
 

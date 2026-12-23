@@ -20,6 +20,37 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use vm2_store::jscompat_local::number_to_string;
 
+tokio::task_local! {
+    static BUILD_PERMIT: Arc<tokio::sync::OwnedSemaphorePermit>;
+}
+
+/// Detached panel loaders must retain admission even when their HTTP waiter disconnects.
+pub fn admitted_build<T>(
+    permit: tokio::sync::OwnedSemaphorePermit,
+    build: impl Future<Output = T>,
+) -> impl Future<Output = T> {
+    BUILD_PERMIT.scope(Arc::new(permit), build)
+}
+
+pub fn spawn_load<T: Send + 'static>(
+    load: impl Future<Output = T> + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    match BUILD_PERMIT.try_with(Arc::clone) {
+        Ok(permit) => tokio::spawn(BUILD_PERMIT.scope(permit, load)),
+        Err(_) => tokio::spawn(load),
+    }
+}
+
+/// A submitted blocking job may outlive even the loader's own timeout.
+pub fn spawn_blocking_load<T: Send + 'static>(
+    load: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    match BUILD_PERMIT.try_with(Arc::clone) {
+        Ok(permit) => tokio::task::spawn_blocking(move || BUILD_PERMIT.sync_scope(permit, load)),
+        Err(_) => tokio::task::spawn_blocking(load),
+    }
+}
+
 /// Optional external cache metrics provider (e.g. `gateway-store`'s live L1 + dual-Redis L2 cache)
 /// injected by the host runtime so `GET /api/panel/database/metrics` reports real Redis L2 state
 /// (`mode`, `l2_redis`, optional `l2_redis_state`, `dual_redis`, and ping latency).
@@ -244,10 +275,12 @@ impl PanelCache {
             .invalidations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let prefix = format!("{ns}:");
+        let snapshot_prefix = format!("snap:{prefix}");
+        let keep = |key: &str| !key.starts_with(&prefix) && !key.starts_with(&snapshot_prefix);
         let mut g = self.inner.lock();
-        g.map.retain(|k, _| !k.starts_with(&prefix));
-        g.refreshing.retain(|k, _| !k.starts_with(&prefix));
-        g.key_epochs.retain(|k, _| !k.starts_with(&prefix));
+        g.map.retain(|k, _| keep(k));
+        g.refreshing.retain(|k, _| keep(k));
+        g.key_epochs.retain(|k, _| keep(k));
         g.generation = g.generation.wrapping_add(1);
     }
 
@@ -274,6 +307,10 @@ impl PanelCache {
             return;
         }
         if g.key_epochs.get(key).copied().unwrap_or(0) != key_epoch {
+            return;
+        }
+        if value["data"]["stale"] == true {
+            g.map.remove(key);
             return;
         }
         if g.map.len() >= self.max_entries {
@@ -332,6 +369,8 @@ impl PanelCache {
             };
             (generation, key_epoch)
         };
+        // Poll foreground loads in the caller's admission scope. Any detached child must
+        // inherit it through spawn_load or spawn_blocking_load, just like an SWR refresh.
         let value = Arc::new(loader().await?);
         let etag = compute_etag(&value);
         self.store(
@@ -423,7 +462,7 @@ impl PanelCache {
             let me = self.clone();
             let key = key.to_owned();
             let loader = loader.clone();
-            tokio::spawn(async move {
+            spawn_load(async move {
                 if let Ok(v) = loader().await {
                     let v = Arc::new(v);
                     let etag = compute_etag(&v);
@@ -480,6 +519,29 @@ impl PanelCache {
             cache_status: "hit",
         })
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn p1_snapshot_coalesces_and_invalidates_only_its_namespace() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let cache = Arc::new(PanelCache::new(Arc::new(|| 42)));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let loader: Loader = Arc::new(move || {
+        let count = calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            Ok(Value::from(count))
+        })
+    });
+    let read = |ns: &'static str| cache.snapshot(ns, &Value::Null, loader.clone(), 1000, false);
+    let (first, second) = tokio::join!(read("panel"), read("panel"));
+    assert_eq!(*first.unwrap().value, 0);
+    assert_eq!(*second.unwrap().value, 0);
+    assert_eq!(*read("panel-extra").await.unwrap().value, 1);
+    cache.invalidate_namespace("panel");
+    assert_eq!(*read("panel-extra").await.unwrap().value, 1);
+    assert_eq!(*read("panel").await.unwrap().value, 2);
 }
 
 /// `sendCachedJson(req, res, status, payload, { etag, cacheStatus })`.

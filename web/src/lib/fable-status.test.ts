@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  concInfo,
   fableCardInfo,
   fableState,
   fableUsedOf,
@@ -30,6 +31,32 @@ describe('Weekly split readings', () => {
 })
 
 describe('Fable quota readings', () => {
+  it.each([
+    {},
+    { fable_inflight: 0, fable_max: 4 },
+    { fable_inflight: 6, fable_max: 4 },
+  ])('ignores legacy Fable concurrency fields %j', (legacy) => {
+    const subject = {
+      ...legacy,
+      utilization_7d_oi: 0.25,
+      fable_cooldown_until: Date.now() + 60_000,
+    }
+    expect(fableCardInfo(subject)).toMatchObject({
+      usedPct: 25,
+      bits: ['冷却中'],
+    })
+  })
+
+  it('shows account concurrency even when the old Fable count exceeds its cap', () => {
+    const info = concInfo({
+      inflight: 7,
+      max_concurrency: 12,
+      fable_inflight: 6,
+      fable_max: 4,
+    })
+    expect(info).toMatchObject({ inf: 7, max: 12, title: '账号 7/12' })
+  })
+
   it('shows 无额度 instead of 未探测 while upstream wants usage credits', () => {
     const until = new Date(Date.now() + 60_000).toISOString()
     const subject = {
@@ -41,20 +68,20 @@ describe('Fable quota readings', () => {
       usedPct: null,
       tone: { cls: 'bad', text: '无额度' },
     })
-    expect(fableCardInfo(subject, 4)).toMatchObject({
+    expect(fableCardInfo(subject)).toMatchObject({
       usedPct: null,
       badgeText: '无额度',
       badgeCls: 'bad',
     })
   })
 
-  it('shows 仅 Max on a non-Max slot when Fable only goes to Max', () => {
+  it('shows both eligible plans when the Fable plan gate blocks a slot', () => {
     const subject = { account_tier: 'pro', fable_requires_max: true }
     expect(fableState(subject)).toMatchObject({
       usedPct: null,
-      tone: { text: '仅 Max' },
+      tone: { text: '仅 Max 或 Team Premium' },
     })
-    expect(fableCardInfo(subject, 4).badgeText).toBe('仅 Max')
+    expect(fableCardInfo(subject).badgeText).toBe('仅 Max 或 Team Premium')
   })
 
   it('drops the usage-credits mark once it has expired', () => {
@@ -71,7 +98,7 @@ describe('Fable quota readings', () => {
       const subject = { account_tier, utilization_7d_oi: 0.25 }
       expect(fableUsedOf(subject)).toBe(0.25)
       expect(fableState(subject).usedPct).toBe(25)
-      expect(fableCardInfo(subject, 4).usedPct).toBe(25)
+      expect(fableCardInfo(subject).usedPct).toBe(25)
     }
   })
 
@@ -89,7 +116,7 @@ describe('Fable quota readings', () => {
       const subject = { account_tier: 'pro', utilization_7d_oi }
       expect(fableUsedOf(subject)).toBeNull()
       expect(fableState(subject).tone.text).toBe('未探测')
-      expect(fableCardInfo(subject, 4)).toMatchObject({
+      expect(fableCardInfo(subject)).toMatchObject({
         usedPct: null,
         badgeText: '未探测',
         badgeCls: 'none',
@@ -105,7 +132,7 @@ describe('Fable quota readings', () => {
     }
     expect(fableUsedOf(subject)).toBeNull()
     expect(fableState(subject).tone.text).toBe('无 Fable 权限')
-    expect(fableCardInfo(subject, 4)).toMatchObject({
+    expect(fableCardInfo(subject)).toMatchObject({
       usedPct: null,
       badgeText: '无 Fable 权限',
       badgeCls: 'bad',
@@ -114,7 +141,7 @@ describe('Fable quota readings', () => {
 
   it('includes the returned reset time with a measured window', () => {
     const reset = new Date(Date.now() + 3600_000).toISOString()
-    const info = fableCardInfo({ utilization_7d_oi: 0, reset_7d_oi: reset }, 4)
+    const info = fableCardInfo({ utilization_7d_oi: 0, reset_7d_oi: reset })
     expect(info.reset).toBe(reset)
     expect(info.bits.some((bit) => bit.includes('后重置'))).toBe(true)
   })

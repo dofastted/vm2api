@@ -136,15 +136,13 @@ pub struct GeminiPanelDeps {
     /// `inventorySwrMs`: `None` = Node's default (2 s against the real host).
     pub inventory_swr_ms: Option<i64>,
     pub clock: Clock,
-    /// Optional container-side Cloud Code Assist validation URL probe config (None = production defaults).
-    pub validation_probe: Option<crate::validation_probe::ValidationProbeConfig>,
 }
 
 impl GeminiPanelDeps {
     pub fn new(host: Arc<dyn HostApi>, maintenance: Arc<dyn MaintenanceApi>) -> Self {
         let clock: Clock = Arc::new(now_ms);
         Self {
-            prefs: Arc::new(crate::prefs::SlotPrefs::in_memory(clock.clone())),
+            prefs: Arc::new(crate::prefs::SlotPrefs::in_memory()),
             host,
             maintenance,
             previews: None,
@@ -185,7 +183,6 @@ impl GeminiPanelDeps {
             control_plane_version: None,
             inventory_swr_ms: None,
             clock,
-            validation_probe: None,
         }
     }
 }
@@ -280,6 +277,9 @@ pub struct GeminiPanel {
     env_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Inventory SWR cache (`inventoryCache`, `inventoryInflight`, `inventoryEpoch`).
     pub(crate) inv: Mutex<envs::InvState>,
+    inventory_observer: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
+    /// Bound CPU work independently of the host RPCs and the gateway's Tokio workers.
+    inventory_cpu: Arc<tokio::sync::Semaphore>,
     /// `pendingGeminiSeats`: proxy id -> creates/moves in flight holding a seat.
     pub(crate) pending_seats: Mutex<HashMap<String, usize>>,
     /// `reservedAutoProxyIds` / `reservedAutoProxyIps` (automatic picks in flight).
@@ -290,12 +290,14 @@ pub struct GeminiPanel {
     pub(crate) usage_probe: Mutex<Option<Arc<crate::usage_probe::UsageProbeMonitor>>>,
     /// Post-login onboarding drivers in flight (one per environment).
     pub(crate) onboarding: Arc<crate::onboarding::OnboardingRuns>,
-    /// Recovered verification / appeal URLs per environment id (helps container-only upgrades).
-    pub(crate) resolved_action_urls:
-        Mutex<HashMap<String, crate::validation_probe::CachedActionUrls>>,
 }
 
 impl GeminiPanel {
+    /// Returns interrupted model tests for the incoming leader to reschedule.
+    pub fn set_model_test_leader(&self, leader: bool) -> Vec<(String, String)> {
+        self.test_runs.set_leader(leader)
+    }
+
     pub fn new(deps: GeminiPanelDeps) -> Self {
         let clock = deps.clock.clone();
         Self {
@@ -303,12 +305,13 @@ impl GeminiPanel {
             last_good: LastGoodInventory::new(),
             env_locks: Mutex::new(HashMap::new()),
             inv: Mutex::new(envs::InvState::default()),
+            inventory_observer: Default::default(),
+            inventory_cpu: Arc::new(tokio::sync::Semaphore::new(2)),
             usage_probe: Mutex::new(None),
             pending_seats: Mutex::new(HashMap::new()),
             auto_reservations: Mutex::new((Vec::new(), Vec::new())),
             test_runs: Arc::new(crate::testchat::TestRuns::new(clock)),
             onboarding: Arc::default(),
-            resolved_action_urls: Mutex::new(HashMap::new()),
         }
     }
 
@@ -346,14 +349,20 @@ impl GeminiPanel {
         &self.last_good
     }
 
-    /// `invalidateInventoryCache(envId)`.
     /// `publicBaseUrl` (for the adapter's `sameOriginPost`).
     pub fn public_base_url(&self) -> Option<&str> {
         self.deps.public_base_url.as_deref()
     }
 
+    pub fn on_inventory_invalidated(&self, observer: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.inventory_observer.set(observer);
+    }
+
     pub fn invalidate_inventory_cache(&self, _env_id: Option<&str>) {
         self.inv.lock().invalidate();
+        if let Some(observer) = self.inventory_observer.get() {
+            observer();
+        }
     }
 
     /// `handleGeminiPanel(req, res, pathname)`. `None`: the route is not ported yet (the panel

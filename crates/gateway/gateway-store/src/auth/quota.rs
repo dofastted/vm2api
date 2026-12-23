@@ -41,7 +41,7 @@ pub(super) fn is_record_quota_capped(rec: &ApiKeyAuthRecord, now_ms: u64) -> boo
     usd_hit || req_hit || win_hit
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AccumulatedBillingDelta {
     pub key_id: String,
     pub requests: i64,

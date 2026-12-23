@@ -145,6 +145,7 @@ fn virtual_topology(engine: &SchedulerEngine) {
             })
             .applied
     );
+    super::fixtures::seed_gemini_model_test(engine, "gemini_env:host-g", "gemini-3.1-flash-image");
 }
 
 #[test]
@@ -170,7 +171,16 @@ async fn seed(pg: &TestPg) {
         .await
         .unwrap();
     client.batch_execute(MIGRATION).await.unwrap();
-    client.batch_execute("ALTER TABLE usage_logs DROP COLUMN image_billing_snapshot; CREATE TABLE scheduler_pools(id text primary key,jev_profile text)").await.unwrap();
+    client
+        .batch_execute("ALTER TABLE usage_logs DROP COLUMN image_billing_snapshot")
+        .await
+        .unwrap();
+    client
+        .batch_execute(include_str!(
+            "../../../../../migrations/008_scheduler_center.sql"
+        ))
+        .await
+        .unwrap();
     client
         .batch_execute(include_str!(
             "../../../../../migrations/044_image_billing.sql"
@@ -307,6 +317,7 @@ async fn image_runtime(pg: &TestPg, tmp: &TempDir) -> WiredGatewayRuntime {
         redis_key_prefix: format!("{}:", pg.schema),
         dataplane_mode: DataplaneMode::Anthropic,
         manage_node: false,
+        topology_owner: gateway_bin::TopologyOwner::Node,
         ..Default::default()
     };
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
@@ -429,6 +440,7 @@ async fn image_key_pool_writes_require_an_atomic_editor_transaction() {
         proxies: None,
         cluster: None,
         cluster_cache: Default::default(),
+        machines: None,
     }))
     .data(vm2_panel::services::PanelData::new(
         store.clone(),

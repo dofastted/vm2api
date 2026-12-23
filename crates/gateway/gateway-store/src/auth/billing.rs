@@ -143,8 +143,18 @@ impl GatewayAuthStore {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + tick, tick);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut recovery = tokio::time::interval(Duration::from_secs(5));
+            recovery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
+                    _ = recovery.tick() => {
+                        if *shutdown.borrow() { break; }
+                        match tokio::time::timeout(Duration::from_secs(2),store.recover_requests()).await {
+                            Ok(Ok(_)) => (),
+                            Ok(Err(err)) => tracing::warn!(%err,"request recovery failed"),
+                            Err(_) => tracing::warn!("request recovery timed out"),
+                        }
+                    }
                     _ = ticker.tick() => {
                         if *shutdown.borrow() {
                             break;
@@ -163,7 +173,7 @@ impl GatewayAuthStore {
         })
     }
 
-    fn apply_accumulated_delta_to_record(
+    pub(super) fn apply_accumulated_delta_to_record(
         mut rec: ApiKeyAuthRecord,
         acc: &AccumulatedBillingDelta,
         now_ms: u64,
@@ -222,12 +232,18 @@ impl GatewayAuthStore {
         excluded_ops: &std::collections::HashSet<&str>,
         now_ms: u64,
     ) -> ApiKeyAuthRecord {
-        let Some(overlay_map) = self.pending_overlay.get(rec.id.as_str()) else {
-            return rec;
-        };
-        if overlay_map.is_empty() {
-            return rec;
+        match self.pending_delta_excluding(rec.id.as_str(), excluded_ops) {
+            Some(acc) => Self::apply_accumulated_delta_to_record(rec, &acc, now_ms),
+            None => rec,
         }
+    }
+
+    pub(super) fn pending_delta_excluding(
+        &self,
+        key: &str,
+        excluded_ops: &std::collections::HashSet<&str>,
+    ) -> Option<AccumulatedBillingDelta> {
+        let overlay_map = self.pending_overlay.get(key)?;
         let mut combined: Option<AccumulatedBillingDelta> = None;
         for (op_id, entry) in overlay_map.iter() {
             if excluded_ops.contains(op_id.as_str()) {
@@ -238,10 +254,7 @@ impl GatewayAuthStore {
                 None => combined = Some(entry.delta.clone()),
             }
         }
-        match combined {
-            Some(acc) => Self::apply_accumulated_delta_to_record(rec, &acc, now_ms),
-            None => rec,
-        }
+        combined
     }
 
     pub(super) fn has_handed_off_ops_for_hash(&self, hash: &str) -> bool {
@@ -1305,7 +1318,7 @@ impl GatewayAuthStore {
                     handed_off: false,
                 },
             );
-        // Synchronously enqueue into durable `local_dirty_queue` before HTTP response returns so
+        // Synchronously enqueue into the in-process queue before HTTP response returns so
         // shutdown `drain_billing_with_timeout` never loses the delta even if `wait_inflight_drain`
         // times out while `record_billing_delta_with_stage` is still blocked in cold DB lookup.
         self.accumulate_local_dirty_with_op(&op_id, &acc);

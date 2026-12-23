@@ -483,7 +483,7 @@ fn normalize_subscription_account_key(v: Option<&Value>) -> Option<String> {
     })
 }
 
-fn credential_mode(raw: Option<&Value>) -> &'static str {
+pub(super) fn credential_mode(raw: Option<&Value>) -> &'static str {
     let s = trim(&string_or_empty(raw)).to_lowercase().replace('_', "-");
     match s.as_str() {
         "official-setup-token" | "office-setup-token" | "claude-setup-token" | "inference" => {
@@ -706,7 +706,7 @@ pub fn normalize_openai_quota_policy(raw: Option<&Value>) -> Value {
     let mut result = json!({
         "limit_5h": num(ratio("limit_5h", 1.0)),
         "limit_7d": num(ratio("limit_7d", 1.0)),
-        "max_concurrency": num(int_clamp("max_concurrency", 1.0, 256.0, 2.0)),
+        "max_concurrency": num(int_clamp("max_concurrency", 1.0, 256.0, vm2_core::routing::capacity::STANDARD["openai_plus"]["max_concurrency"].as_f64().expect("standard concurrency"))),
         "max_rpm": num(int_clamp("max_rpm", 0.0, 1_000_000.0, 0.0)),
         "max_sessions": num(int_clamp("max_sessions", 0.0, 256.0, 0.0)),
     });
@@ -750,8 +750,7 @@ pub fn effective_openai_policy(vm: &Value, global_raw: Option<&Value>) -> Value 
     let max_concurrency = if own_conc != Some(&Value::Bool(false)) {
         match int_ge0(raw_conc) {
             Some(n) if n > 0.0 => n,
-            Some(_) => 2.0,
-            None => g_conc,
+            _ => g_conc,
         }
     } else {
         g_conc
@@ -784,7 +783,7 @@ pub fn effective_openai_policy(vm: &Value, global_raw: Option<&Value>) -> Value 
         || vm.get("max_concurrency_override") == Some(&Value::Bool(true))
         || vm.get("concurrency_override") == Some(&Value::Bool(true))
         || (at(policy, "concurrencyOverride").is_none_or(Value::is_null)
-            && int_ge0(at(policy, "maxConcurrency")).is_some_and(|n| n > 0.0 && n != g_conc));
+            && int_ge0(at(policy, "maxConcurrency")).is_some_and(|n| n > 0.0));
 
     let rpm_override = at(policy, "rpmOverride") == Some(&Value::Bool(true))
         || vm.get("max_rpm_override") == Some(&Value::Bool(true))
@@ -824,6 +823,15 @@ fn codex_quota_util(quota: Option<&Value>, key: &str, pct_key: &str) -> Value {
     Value::Null
 }
 
+pub(super) fn verified_claude_profile(claude: &Value) -> Option<&Value> {
+    let profile = claude.get("subscription_profile")?;
+    (truthy(profile.get("account_uuid"))
+        && truthy(profile.get("org_uuid"))
+        && profile.get("account_uuid") == claude.get("account_uuid")
+        && profile.get("org_uuid") == claude.get("org_uuid"))
+    .then_some(profile)
+}
+
 /// `summarizeVm(raw)` for Claude and Codex slots (vm-registry.mjs:180-373).
 pub fn summarize_vm(vm: &Value, now: f64) -> Value {
     summarize_vm_with_routing(vm, now, None)
@@ -835,17 +843,12 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
     let c = vm.get("claude");
     let cx = vm.get("codex");
     let (park_until, park_reason) = read_vm_temp_park(vm, now);
-    let profile = at(c, "subscription_profile");
-    let verified = if !is_codex
-        && truthy(at(profile, "account_uuid"))
-        && truthy(at(profile, "org_uuid"))
-        && at(profile, "account_uuid") == at(c, "account_uuid")
-        && at(profile, "org_uuid") == at(c, "org_uuid")
+    let verified = if let Some(profile) = c.filter(|_| !is_codex).and_then(verified_claude_profile)
     {
         json!({
-            "subscription_type": at(profile, "subscription_type").cloned(),
-            "rate_limit_tier": at(profile, "rate_limit_tier").cloned(),
-            "seat_tier": at(profile, "seat_tier").cloned(),
+            "subscription_type": profile.get("subscription_type"),
+            "rate_limit_tier": profile.get("rate_limit_tier"),
+            "seat_tier": profile.get("seat_tier"),
         })
     } else {
         Value::Null

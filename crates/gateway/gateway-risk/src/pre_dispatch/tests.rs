@@ -297,6 +297,62 @@ async fn stage1_blocks_model_client_and_hard_policy_before_later_stages() {
 }
 
 #[tokio::test]
+async fn long_request_checks_only_the_prefix_even_with_a_full_tail_fallback() {
+    let snap = RefusalPolicySnapshot {
+        distill_rules: vec![serde_json::json!({
+            "enabled": true, "patterns": ["lab_policy_marker"],
+            "hard_needles": [], "needles": [], "fingerprints": []
+        })],
+        jev_config: serde_json::json!({ "enabled": true }),
+        ..RefusalPolicySnapshot::default()
+    };
+    let gate = UnifiedPreDispatchGate::with_classifier(
+        Arc::new(MockRiskStore::new(snap)),
+        Arc::new(MockJevClassifier {
+            verdict: JevClassification::safe(Some(0.99), Some(0.49)),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+    );
+    let key = base_api_key();
+    for marker_first in [false, true] {
+        let marker = "lab_policy_marker";
+        let padding = "a".repeat(review_prefix::LIMIT);
+        let text = if marker_first {
+            format!("{marker} {padding}")
+        } else {
+            format!("{padding} {marker}")
+        };
+        let body = serde_json::json!({"messages":[{"role":"user","content":text}]});
+        let raw = serde_json::to_vec(&body).unwrap();
+        let ctx = PreDispatchBodyContext {
+            inbound_json: Some(&body),
+            raw_body: Some(&raw),
+            method: "POST",
+            path: "/v1/messages",
+            official_client: false,
+            zero_inject: false,
+            panel_diagnostics: false,
+            routing_raw: None,
+            normalized_flat: None,
+        };
+        let mut input = base_input(&key, marker);
+        input.refusal_text = Some(marker.into());
+        let result = gate
+            .evaluate_with_context(&input, Some(&ctx))
+            .await
+            .unwrap();
+        if marker_first {
+            assert!(
+                matches!(result, PreDispatchDecision::Block { code, .. } if code == "distill_blocked")
+            );
+        } else {
+            assert_eq!(result, PreDispatchDecision::Allow);
+        }
+        assert_eq!(serde_json::to_vec(&body).unwrap(), raw);
+    }
+}
+
+#[tokio::test]
 async fn stage2_distill_blocks_with_regex_cache_after_tier1_and_before_jev() {
     let snap = RefusalPolicySnapshot {
         distill_rules: vec![serde_json::json!({
@@ -1098,6 +1154,11 @@ async fn upstream_400_refusal_and_session_ban_writeback() {
             "previous response not found",
             "state_reference_invalid",
         ),
+        (
+            "invalid_request_error",
+            "messages.4.content.0: Tool reference 'mcp__search' not found in available tools",
+            "tool_reference_missing",
+        ),
         ("invalid_kernel_request", "bad envelope", "gateway_local"),
         (
             "invalid_request_error",
@@ -1267,6 +1328,90 @@ async fn upstream_400_refusal_and_session_ban_writeback() {
         .unwrap();
     assert!(not_opted_in.is_none());
     assert!(store.session_bans.read().unwrap().is_empty());
+
+    // With both guards enabled, correcting a required header must allow the same session/body.
+    let enabled_store = Arc::new(RecordingRiskStore {
+        snapshot: Arc::new(RefusalPolicySnapshot::default()),
+        violations: RwLock::new(Vec::new()),
+        session_bans: RwLock::new(HashMap::new()),
+    });
+    let enabled_gate = UnifiedPreDispatchGate::new(enabled_store.clone());
+    let replay = vm2_risk::replay400::Upstream400Replay::new(4);
+    let mixed = "Unexpected value(s) 'advanced-tool-use-2025-11-20' for the 'anthropic-beta' header. Missing required anthropic-beta header";
+    let verdict =
+        classify_upstream_400_error(400, Some("invalid_request_error"), mixed, None).unwrap();
+    assert_eq!(verdict.category, "beta_or_header_invalid");
+    assert!(verdict.block_session);
+    for (message, block) in [
+        (
+            "a `tool_definition` requires anthropic-beta: inline-tools-2026-09-15",
+            false,
+        ),
+        (
+            "tools.0.input_schema requires Anthropic-Beta: structured-outputs-2025-12-15",
+            false,
+        ),
+        (
+            r#"{"error":{"message":"Missing required \"anthropic-beta\" header"}}"#,
+            false,
+        ),
+        ("anthropic-beta: inline-tools-2026-09-15 is required", false),
+        ("anthropic-beta header is required", false),
+        (
+            r#"requires\nan anthropic-beta header: inline-tools-2026-09-15"#,
+            false,
+        ),
+        (
+            r#"requires the\r\nanthropic-beta: inline-tools-2026-09-15"#,
+            false,
+        ),
+        (mixed, true),
+        (
+            "Unexpected value(s) 'advanced-tool-use-2025-11-20' for the 'anthropic-beta' header.",
+            true,
+        ),
+        (
+            "Unsupported anthropic-beta: advanced-tool-use-2025-11-20",
+            true,
+        ),
+        ("Invalid anthropic-beta header", true),
+    ] {
+        let ban = enabled_gate
+            .record_upstream_400_refusal_or_session_ban(
+                &principal,
+                "req-beta",
+                400,
+                Some("invalid_request_error"),
+                message,
+                None,
+            )
+            .await
+            .unwrap();
+        let payload = serde_json::json!({"status": 400, "body": {"error": {"message": message}}});
+        let result = vm2_jscompat::json::parse(&payload.to_string()).unwrap();
+        replay.remember(
+            Some("same-body"),
+            &result,
+            None,
+            &[],
+            Some("req-beta"),
+            1000,
+        );
+        assert_eq!(
+            replay.find(Some("same-body"), 1001).map(|e| e.category),
+            block.then(|| "beta_or_header_invalid".to_owned()),
+            "{message}"
+        );
+        assert_eq!(ban.is_some(), block, "{message}");
+        assert_eq!(
+            matches!(
+                enabled_gate.evaluate(&inp).await.unwrap(),
+                PreDispatchDecision::Block { .. }
+            ),
+            block,
+            "{message}"
+        );
+    }
 
     // Real policy refusal writes both violation & session ban and clears ban_cache immediately.
     let written = gate

@@ -14,10 +14,9 @@ stop() {
     pid=''
 }
 trap 'stop; rm -rf -- "$fixture"' EXIT
-mkdir -m 755 -p "$fixture"/{scripts,legacy/scripts,legacy/node/src/lib/gemini,source,payload}
+mkdir -m 755 -p "$fixture"/{config,scripts,source,payload}
+install -m 644 "$root/config/capacity-defaults.json" "$fixture/config/"
 install -m 644 "$root"/scripts/{gemini-host.py,gemini-host-egress.sh,gemini_agy_patch.py,gemini_host_account.py,gemini_host_apparmor.py,gemini_host_inference.py,gemini_host_native.py} "$fixture/scripts/"
-install -m 644 "$root/legacy/scripts/install-gemini-payload.mjs" "$fixture/legacy/scripts/"
-install -m 644 "$root/legacy/node/src/lib/gemini/payload.mjs" "$fixture/legacy/node/src/lib/gemini/"
 install -m 644 "$public_key" "$fixture/public-key"
 for member in manifest.json manifest.sig agy craggemini libagy_bridge.so; do
     install -m 644 "$source/$member" "$fixture/source/$member"
@@ -61,18 +60,6 @@ start
 request list | python3 -c 'import json,sys; data=json.load(sys.stdin); assert (data["payload_state"], data["payload_issue"]) == ("not_configured", "gemini_public_key_missing")'
 mv "$fixture/held-key" "$fixture/public-key"
 request list | python3 -c 'import json,sys; data=json.load(sys.stdin); assert (data["payload_state"], data["payload_issue"], data["environments"]) == ("install_on_create", None, []) and data["oauth_runtime_issue"] in ("gemini_egress_unavailable", "gemini_oauth_tools_missing")'
-KIN_GEMINI_HOST_SOCKET="$socket" node --input-type=module - "$root/legacy/node/src/lib/gemini/routes.mjs" <<'JS'
-import assert from 'node:assert/strict'
-import { pathToFileURL } from 'node:url'
-
-const { createGeminiPanelHandler } = await import(pathToFileURL(process.argv[2]))
-const handler = createGeminiPanelHandler({ json: (_response, status, body) => ({ status, body }) })
-const result = await handler({ method: 'GET' }, { setHeader() {} }, '/api/panel/gemini')
-assert.equal(result.body.data.available, true)
-assert.equal(result.body.data.payload_state, 'install_on_create')
-assert.equal(result.body.data.payload_issue, null)
-assert.deepEqual(result.body.data.environments, [])
-JS
 [[ ! -e $fixture/payload/current ]]
 create='{"name":"Fixture","proxy_id":"fixture","proxy_url":"socks5h://192.0.2.1:1080"}'
 mv "$fixture/source" "$fixture/held-source"
@@ -190,7 +177,7 @@ from unittest.mock import patch
 
 root = Path(sys.argv[1])
 module = runpy.run_path(str(root / 'scripts/gemini-host.py'))
-Host, Agy, Failure = (module[name] for name in ('Host', 'Agy', 'Failure'))
+Host, Terminal, Failure = (module[name] for name in ('Host', 'Terminal', 'Failure'))
 host = Host(SimpleNamespace(
     state=root / 'terminal-regression', payload=root / 'payload/current',
     payload_source=None, public_key=root / 'public-key',
@@ -213,7 +200,16 @@ session = {'session_id': 'a' * 32}
 start = {**session, 'proxy_id': 'fixture', 'proxy_url': 'socks5h://192.0.2.1:1080', 'cols': 100, 'rows': 30}
 menu = (b'> 1. Google', b' \x1b[1mOAuth\x1b[0m\r\n')
 
-with patch.object(Host, 'oauth_runtime_issue', return_value=None), patch.object(Agy, 'alive', return_value=True):
+def accounts(raw):
+    # The host records which egress produced its evidence; every other field must not move.
+    data = json.loads(raw)
+    for entry in data.values():
+        entry.pop('business_evidence_egress_sha256', None)
+    return data
+
+# Patch Terminal only: the warm-up thread starts a NativeAgy, which also inherits Agy and
+# would otherwise share this PTY.
+with patch.object(Host, 'oauth_runtime_issue', return_value=None), patch.object(Terminal, 'alive', return_value=True):
     for initial in (b'Workspace ready\r\n', b''.join(menu)):
         master, slave = pty.openpty()
         tty.setraw(slave)
@@ -227,7 +223,7 @@ with patch.object(Host, 'oauth_runtime_issue', return_value=None), patch.object(
             return host.terminal_request('terminal-io', env, session)
 
         try:
-            with patch.object(Agy, 'start', launch_fixture):
+            with patch.object(Terminal, 'start', launch_fixture):
                 if initial == b''.join(menu):
                     try:
                         host.terminal_request('terminal-start', env, start)
@@ -247,11 +243,11 @@ with patch.object(Host, 'oauth_runtime_issue', return_value=None), patch.object(
                 assert response['closed'] is False
                 rendered += base64.b64decode(response['data'])
             assert rendered == b''.join(menu)
-            assert env['auth_state'] == 'authorized' and host.state_file.read_bytes() == authorized
+            assert env['auth_state'] == 'authorized' and accounts(host.state_file.read_bytes()) == accounts(authorized)
             os.write(slave, credential.encode())
             assert select.select([master], [], [], 1)[0]
             assert poll() == {'data': '', 'closed': True}
-            assert host.state_file.read_bytes() == authorized
+            assert accounts(host.state_file.read_bytes()) == accounts(authorized)
         finally:
             host.stop_terminal(env['id'])
             os.close(slave)
@@ -271,8 +267,15 @@ assert module["models"]({"models": [
     {"name": "models/gemini-3.1-pro"}, {"name": "gemini-bare"}, {"name": "other/gemini-invalid"},
 ]}, is_api_key=True) == ["gemini-3.1-pro", "gemini-bare"]
 
-def google(proxy_url, url, header, body=None):
+assist_metadata = {"ideName": "antigravity", "ideType": "ANTIGRAVITY", "ideVersion": module["ANTIGRAVITY_VERSION"],
+                   "platform": "LINUX_AMD64", "pluginType": "GEMINI"}
+
+def google(proxy_url, url, header, body=None, *, timeout=10):
     assert proxy_url == proxy
+    # Code Assist calls send a header list with the client identity; the others one string.
+    if isinstance(header, list):
+        assert header[1].startswith("User-Agent: antigravity/"), header
+        header = header[0]
     if url == module["GEMINI_MODELS"]:
         assert header == "x-goog-api-key: fixture"
         return 200, {"models": [
@@ -285,6 +288,7 @@ def google(proxy_url, url, header, body=None):
     if url == module["GOOGLE_USERINFO"]:
         return 200, {"email": "test@example.invalid", "access_token": "never expose"}
     if url.endswith("loadCodeAssist"):
+        assert body == {"metadata": assist_metadata}, body
         return 200, {"cloudaicompanionProject": "example", "paidTier": {
             "name": "Pro", "availableCredits": [{"creditType": "AI", "creditAmount": "0"}]}}
     assert body == {"project": "example"}
@@ -321,7 +325,7 @@ with patch.dict(probe.__globals__, {
     chat_catalog = module["probe_api_key"](proxy, "fixture", chat_only=True)
     assert chat_catalog["models"] == ["gemini-3.1-pro"]
 
-    def summary_unavailable(proxy_url, url, header, body=None):
+    def summary_unavailable(proxy_url, url, header, body=None, *, timeout=10):
         if url.endswith("retrieveUserQuotaSummary"):
             return 403, {}
         return google(proxy_url, url, header, body)

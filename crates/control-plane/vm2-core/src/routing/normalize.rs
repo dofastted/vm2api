@@ -40,6 +40,9 @@ fn clamp_int(raw: Js<'_>, min: f64, max: f64, fallback: f64) -> f64 {
 
 /// Loaded-document normalization. `Err` carries the inner message Node would throw.
 pub fn normalize_routing(doc: &mut Value) -> Result<(), String> {
+    if let Some(table) = doc.get("capacity_defaults") {
+        super::capacity::validate(table)?;
+    }
     let root = match doc {
         Value::Object(m) => m,
         Value::Null => return Err("Cannot read properties of null (reading 'failover')".to_owned()),
@@ -212,8 +215,21 @@ pub fn normalize_gemini_routing(raw: Js<'_>) -> Value {
 
     let raw_pool = prop(src, "pool").filter(|v| plain_object(Some(v)).is_some());
     let p = |k: &str| prop(raw_pool, k);
-    let max_conc = clamp_int(p("max_concurrency_per_account"), 1.0, 64.0, 10.0);
-    let max_sessions = clamp_int(p("max_sessions_per_account"), 1.0, 256.0, 10.0);
+    let base = &super::capacity::STANDARD["gemini_starter"];
+    let max_conc = clamp_int(
+        p("max_concurrency_per_account"),
+        1.0,
+        64.0,
+        base["max_concurrency"]
+            .as_f64()
+            .expect("standard concurrency"),
+    );
+    let max_sessions = clamp_int(
+        p("max_sessions_per_account"),
+        1.0,
+        256.0,
+        base["max_sessions"].as_f64().expect("standard sessions"),
+    );
     let min_warm = js_min(max_conc, clamp_int(p("min_warm_slots"), 0.0, 16.0, 1.0));
     let zero_or = |k: &str, min: f64, max: f64, def: f64| {
         if as_num(p(k)) == Some(0.0) {
@@ -223,7 +239,6 @@ pub fn normalize_gemini_routing(raw: Js<'_>) -> Value {
         }
     };
     let idle_ttl = zero_or("session_idle_ttl_secs", 10.0, 86_400.0, 1800.0);
-    let eligibility = zero_or("eligibility_probe_interval_secs", 30.0, 3_600.0, 180.0);
     let account_check = zero_or("account_check_interval_secs", 60.0, 3_600.0, 300.0);
     let usage_probe = zero_or("usage_probe_interval_secs", 15.0, 3_600.0, 60.0);
     let raw_idle = to_number(p("idle_timeout_ms"));
@@ -303,10 +318,6 @@ pub fn normalize_gemini_routing(raw: Js<'_>) -> Value {
             30_000.0,
         )),
     );
-    pool.insert(
-        "eligibility_probe_interval_secs".into(),
-        number(eligibility),
-    );
     pool.insert("account_check_interval_secs".into(), number(account_check));
     pool.insert("usage_probe_interval_secs".into(), number(usage_probe));
     pool.insert(
@@ -333,11 +344,8 @@ pub fn normalize_gemini_routing(raw: Js<'_>) -> Value {
         "ttl_seconds": number(clamp_int(prop(raw_sticky, "ttl_seconds"), 0.0, 604_800.0, 1800.0)),
     });
     let raw_failover = prop(src, "failover").filter(|v| plain_object(Some(v)).is_some());
-    let u502 = prop(raw_failover, "unschedulable_on_502");
     let failover = json!({
         "max_account_switches": number(clamp_int(prop(raw_failover, "max_account_switches"), 0.0, 20.0, 3.0)),
-        "quota_cooldown_ms": number(clamp_int(prop(raw_failover, "quota_cooldown_ms"), 5_000.0, 3_600_000.0, 60_000.0)),
-        "unschedulable_on_502": if u502.is_some() { not_false(u502) } else { false },
     });
     let raw_shm = prop(src, "shm").filter(|v| plain_object(Some(v)).is_some());
     let shm = json!({
@@ -357,6 +365,12 @@ pub fn normalize_gemini_routing(raw: Js<'_>) -> Value {
     );
     if is_true(prop(src, "gate_derived_sessions")) {
         out.insert("gate_derived_sessions".into(), Value::Bool(true));
+    }
+    if let Some(search) = prop(src, "default_google_search")
+        .or_else(|| prop(src, "defaultGoogleSearch"))
+        .and_then(Value::as_bool)
+    {
+        out.insert("default_google_search".into(), Value::Bool(search));
     }
     out.insert("protocols".into(), Value::Object(protocols));
     out.insert("pool".into(), Value::Object(pool));
@@ -766,7 +780,7 @@ pub fn normalize_pool_routing(pool: Js<'_>) -> Value {
     set(&mut next, "max_subagents_per_session", msub);
     let saf = not_false(next.get("session_affinity_first"));
     set(&mut next, "session_affinity_first", Value::Bool(saf));
-    let frm = is_true(next.get("fable_requires_max"));
+    let frm = not_false(next.get("fable_requires_max"));
     set(&mut next, "fable_requires_max", Value::Bool(frm));
     let kp = is_true(next.get("keep_pin_on_model_gate"));
     set(&mut next, "keep_pin_on_model_gate", Value::Bool(kp));

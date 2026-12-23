@@ -36,11 +36,14 @@ pub fn env_enabled(env: &Value) -> bool {
 /// `#geminiTurnBinding(env)` (scheduler-runtime.mjs:2865): `{ api_key: true, resources: [] }` for
 /// an API-key environment, else `{ resources: [] }`.
 pub fn gemini_turn_binding(env: &Value) -> Value {
+    let mut binding = json!({ "resources": [] });
     if env.get("auth_method").and_then(Value::as_str) == Some("api_key") {
-        json!({ "api_key": true, "resources": [] })
-    } else {
-        json!({ "resources": [] })
+        binding["api_key"] = Value::Bool(true);
     }
+    if let Some(generation) = env.get("credential_generation") {
+        binding["credential_generation"] = generation.clone();
+    }
+    binding
 }
 
 pub struct GeminiCtx<'a> {
@@ -48,8 +51,7 @@ pub struct GeminiCtx<'a> {
     pub owners: Option<&'a [(String, String)]>,
     pub now: f64,
     pub reset_priority: bool,
-    pub default_conc: f64,
-    pub default_sessions: f64,
+    pub routing: &'a Value,
     pub default_primary_sessions: Option<f64>,
     pub default_subagents: Option<f64>,
 }
@@ -99,18 +101,19 @@ pub fn build_gemini_node(
     };
     let owner =
         normalize_owner_id(owner_src).unwrap_or_else(|| crate::PLATFORM_OWNER_SENTINEL.to_owned());
-    let max_conc = clamp_int(
-        coalesce(&[prop(e, "max_concurrency"), prop(pref, "max_concurrency")]),
-        1.0,
-        256.0,
-        ctx.default_conc,
-    );
-    let max_sessions = clamp_int(
-        coalesce(&[prop(e, "max_sessions"), prop(pref, "max_sessions")]),
-        1.0,
-        256.0,
-        ctx.default_sessions,
-    );
+    let defaults = &vm2_core::routing::capacity::table(ctx.routing)
+        [vm2_core::routing::capacity::gemini_key(env)];
+    let limit = |key: &str, marker: &str, max| {
+        let own = prop(e, key).filter(|_| prop(e, marker) != Some(&Value::Bool(false)));
+        clamp_int(
+            own.or_else(|| prop(pref, key)),
+            1.0,
+            max,
+            defaults[key].as_f64().expect("validated capacity"),
+        )
+    };
+    let max_conc = limit("max_concurrency", "concurrency_override", 64.0);
+    let max_sessions = limit("max_sessions", "max_sessions_override", 256.0);
     let (level, auto) =
         gemini_schedule_level_at(e, pref, live_reset_7d_ms, ctx.now, ctx.reset_priority);
     let auto_reset = auto && ctx.reset_priority;

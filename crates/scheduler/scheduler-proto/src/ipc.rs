@@ -305,7 +305,7 @@ pub struct NodeTelemetryUpdate {
     pub codex_credits_balance: Option<Option<CompactString>>,
     /// Whether the `openai-degraded` plugin has placed this Codex slot into scheduling
     /// restriction (`RestrictReason::OpenaiDegraded`), blocking regular API key traffic while
-    /// exempting admin diagnostics/probes and dedicated image-gen API keys.
+    /// exempting admin diagnostics/probes and image requests regardless of key mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openai_degraded_restricted: Option<bool>,
 }
@@ -645,6 +645,9 @@ impl CodexGrant {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SelectedNodeInfo {
+    /// The exact binding at admission. A later snapshot may already name a new credential.
+    #[serde(skip)]
+    pub gemini_binding: Option<Box<GeminiTurnBinding>>,
     #[serde(skip)]
     pub codex_grant: CodexGrant,
     pub node_key: NodeKey,

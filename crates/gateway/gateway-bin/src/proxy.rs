@@ -257,6 +257,8 @@ struct IngressStart(std::time::Instant, tokio::time::Instant);
 struct CredentialTiming {
     checked_us: u64,
     lookup_us: u64,
+    presented: usize,
+    lookups: usize,
 }
 
 async fn handle_gateway_request(
@@ -517,9 +519,10 @@ async fn handle_gateway_request(
             let _inflight = inflight;
             return cp.dispatch_integration(req).await;
         }
-        if state
-            .route_ownership
-            .should_serve_control_plane_http_in_rust(method.as_str(), &path)
+        if cp.owns_extension_path(&path)
+            || state
+                .route_ownership
+                .should_serve_control_plane_http_in_rust(method.as_str(), &path)
             || state
                 .route_ownership
                 .should_serve_other_admin_in_rust(method.as_str(), &path)
@@ -610,6 +613,13 @@ async fn handle_gateway_request(
                         }
                         _ => WireProtocol::OpenAiChat,
                     };
+                    if wire_proto == WireProtocol::Gemini
+                        && dp.fleet_store.scope_overlay().is_some_and(|o| {
+                            o.delegate_to_node(scheduler_proto::ModelFamily::Gemini)
+                        })
+                    {
+                        return proxy_http_streaming(&state, req, inflight).await;
+                    }
                     let resp = crate::p2_routes::handle_models_route(
                         &state,
                         dp,

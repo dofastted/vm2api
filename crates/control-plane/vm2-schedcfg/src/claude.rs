@@ -2,8 +2,8 @@
 //! loop body of `buildConfigSnapshot` for a Claude slot summary.
 
 use crate::js::{
-    Js, clamp_int, coalesce, is_integer_number, is_nullish, n, opt_num, optional_positive_int,
-    path, positive_int_or_null, prop, to_js_string, truthy,
+    Js, clamp_int, coalesce, is_nullish, n, opt_num, optional_positive_int, path, prop,
+    to_js_string, truthy,
 };
 use crate::tier::{claude_schedule_level_at, resolve_claude_plan_tier};
 use serde_json::{Map, Value, json};
@@ -36,7 +36,6 @@ pub struct SlotCtx<'a> {
     pub health: Option<&'a Map<String, Value>>,
     pub now: f64,
     pub reset_priority: bool,
-    pub default_vm_conc: f64,
     pub default_vm_rpm: Option<f64>,
     pub default_primary_sessions: Option<f64>,
     pub default_subagents: Option<f64>,
@@ -93,15 +92,6 @@ pub fn find_account_for_vm<'a>(vm: &Value, accounts: &'a [Value]) -> Option<&'a 
         };
         !s.is_empty() && s == vm_id
     })
-}
-
-/// `isConcurrencyPinned(policy)` (pool/tier-limits.mjs:24).
-pub(crate) fn is_concurrency_pinned(policy: Js<'_>) -> bool {
-    match prop(policy, "concurrencyOverride") {
-        Some(Value::Bool(true)) => true,
-        Some(Value::Bool(false)) => false,
-        _ => !is_nullish(prop(policy, "maxConcurrency")),
-    }
 }
 
 /// CRAG accepts dispatch `cache_ttl: "none"` (zero synthetic breakpoints, caller markers only).
@@ -264,6 +254,14 @@ pub fn build_vm_runtime_capabilities(
     (!caps.is_empty()).then_some(Value::Object(caps))
 }
 
+/// Carry the seat decision in both the snapshot and live updates without changing plan_tier.
+pub(crate) fn claude_quota_override(vm: &Value) -> Value {
+    use vm2_sched_helpers::panel::slots::quota::{fable_plan_eligible, vm_quota_override_of};
+    let mut quota = vm_quota_override_of(Some(vm)).unwrap_or_else(|| json!({}));
+    quota["fable_plan_eligible"] = json!(fable_plan_eligible(vm));
+    quota
+}
+
 /// `normalizeModelAllowlist(vm)` (:747).
 pub fn normalize_model_allowlist(vm: &Value) -> Vec<String> {
     let raw = coalesce(&[
@@ -411,47 +409,16 @@ pub fn build_claude_node(
         }
     };
     let policy = prop(v, "policy");
-    let policy_conc_pinned = is_concurrency_pinned(policy)
-        || (prop(policy, "concurrencyOverride") != Some(&Value::Bool(false))
-            && positive_int_or_null(prop(policy, "max_concurrency")).is_some());
-    let explicit_max_conc = (if policy_conc_pinned {
-        positive_int_or_null(coalesce(&[
-            prop(policy, "max_concurrency"),
-            prop(policy, "maxConcurrency"),
-        ]))
-    } else {
-        None
-    })
-    .or_else(|| positive_int_or_null(prop(v, "max_concurrency")))
-    .or_else(|| positive_int_or_null(prop(acct, "max_concurrency")));
-    let has_explicit_override_flag = prop(policy, "sessionSlotsOverride").is_some()
-        || prop(v, "session_slots_override").is_some()
-        || prop(policy, "sessionsOverride").is_some()
-        || prop(v, "max_sessions_override").is_some();
-    let policy_sess_pinned = if has_explicit_override_flag {
-        [
-            prop(policy, "sessionSlotsOverride"),
-            prop(v, "session_slots_override"),
-            prop(policy, "sessionsOverride"),
-            prop(v, "max_sessions_override"),
-        ]
-        .iter()
-        .any(|x| *x == Some(&Value::Bool(true)))
-    } else {
-        true
-    };
-    let explicit_max_sessions = if policy_sess_pinned {
-        positive_int_or_null(coalesce(&[
-            prop(policy, "session_slots"),
-            prop(policy, "sessionSlots"),
-            prop(policy, "max_sessions"),
-            prop(policy, "maxSessions"),
-            prop(v, "session_slots"),
-            prop(v, "max_sessions"),
-        ]))
-    } else {
-        None
-    };
+    let limits = vm2_core::routing::capacity::Capacity::resolve(ctx.routing, vm, acct, false);
+    let max_conc = limits
+        .max_concurrency()
+        .as_f64()
+        .expect("validated concurrency");
+    let requested_sessions = limits
+        .sessions
+        .unwrap_or(&limits.defaults["session_slots"])
+        .as_f64()
+        .expect("validated sessions");
     let js_vm = from_serde(vm);
     let caps = collect_vm_health_capabilities(vm, ctx);
     let caps_js = JsValue::Array(caps.iter().map(|c| JsValue::String(c.clone())).collect());
@@ -473,29 +440,7 @@ pub fn build_claude_node(
             ctx.env,
         )
     });
-    let fallback_conc = v4_capacity.unwrap_or(ctx.default_vm_conc);
-    let max_conc = clamp_int(explicit_max_conc.map(n).as_ref(), 1.0, 256.0, fallback_conc);
-    let session_slots_default = vm2_sched_helpers::slot::engine::resolve_session_slots(
-        &JsValue::Object(Default::default()),
-        ctx.routing_js,
-    );
-    let fallback_max_sessions = match v4_capacity {
-        Some(cap) => session_slots_default.min(cap),
-        None => session_slots_default.min(max_conc.max(
-            vm2_sched_helpers::slot::capacity::effective_slot_count(
-                &js_vm,
-                ctx.routing_js,
-                &CragOpts::none(),
-                ctx.env,
-            ),
-        )),
-    };
-    let max_sessions = clamp_int(
-        explicit_max_sessions.map(n).as_ref(),
-        1.0,
-        256.0,
-        fallback_max_sessions,
-    );
+    let max_sessions = v4_capacity.map_or(requested_sessions, |cap| requested_sessions.min(cap));
     let primary_ov_off = coalesce(&[
         prop(policy, "maxPrimarySessionsOverride"),
         prop(v, "max_primary_sessions_override"),
@@ -510,24 +455,10 @@ pub fn build_claude_node(
         ]))
     }
     .or(ctx.default_primary_sessions);
-    let sub_ov_off = coalesce(&[
-        prop(policy, "maxSubagentsPerSessionOverride"),
-        prop(v, "max_subagents_per_session_override"),
-    ]) == Some(&Value::Bool(false));
-    let raw_sub = if sub_ov_off {
-        None
-    } else {
-        coalesce(&[
-            prop(policy, "max_subagents_per_session"),
-            prop(policy, "maxSubagentsPerSession"),
-            prop(v, "max_subagents_per_session"),
-        ])
-    };
-    let max_subagents = if !is_nullish(raw_sub) && is_integer_number(raw_sub) {
-        Some(crate::js::to_number(raw_sub).max(0.0))
-    } else {
-        ctx.default_subagents
-    };
+    let max_subagents = limits
+        .subagents
+        .unwrap_or(&limits.defaults["max_subagents_per_session"])
+        .as_f64();
     let rpm_src = coalesce(&[
         prop(policy, "max_rpm"),
         prop(policy, "maxRpm"),
@@ -553,7 +484,6 @@ pub fn build_claude_node(
     };
     let enabled = status_lower != "deleted" && status_lower != "disabled";
     let plan_tier = resolve_claude_plan_tier(vm, acct);
-    let quota_override = vm2_sched_helpers::panel::slots::quota::vm_quota_override_of(v);
     let allowlist = normalize_model_allowlist(vm);
     let active_hours = build_active_hours_window(vm, ctx.now);
     let account_session_key = resolve_account_session_key(vm);
@@ -586,9 +516,7 @@ pub fn build_claude_node(
     );
     node.insert("sub_weight".into(), n(sub_weight));
     node.insert("supported_models".into(), json!([]));
-    if let Some(q) = quota_override {
-        node.insert("quota_override".into(), q);
-    }
+    node.insert("quota_override".into(), claude_quota_override(vm));
     if !allowlist.is_empty() {
         node.insert("model_allowlist".into(), json!(allowlist));
     }
@@ -678,7 +606,7 @@ mod tests {
     }
 
     #[test]
-    fn session_seat_overrides_respect_override_flags_and_inherit_pool_defaults() {
+    fn session_seat_overrides_inherit_plan_subagents_and_pool_primary_limit() {
         let now = 1_797_523_200_000.0;
         let input = crate::TopologyInput::default();
         let routing_js = vm2_sched_helpers::slot::json_bridge::from_serde(&input.routing);
@@ -692,7 +620,6 @@ mod tests {
             health: None,
             now,
             reset_priority: true,
-            default_vm_conc: 4.0,
             default_vm_rpm: None,
             default_primary_sessions: Some(2.0),
             default_subagents: Some(3.0),
@@ -709,7 +636,19 @@ mod tests {
         });
         let out = build_claude_node(&vm_stale, 0, None, None, &ctx).expect("claude node");
         assert_eq!(out.node["capacity"]["max_primary_sessions"], json!(2));
-        assert_eq!(out.node["capacity"]["max_subagents_per_session"], json!(3));
+        assert_eq!(out.node["capacity"]["max_subagents_per_session"], json!(2));
+        let mut ultra = vm_stale.clone();
+        ultra["rate_limit_tier"] = json!("default_claude_max_20x");
+        ultra["max_concurrency_override"] = json!(false);
+        ultra["max_concurrency"] = json!(4);
+        let out = build_claude_node(&ultra, 0, None, None, &ctx).unwrap();
+        for key in [
+            "max_subagents_per_session",
+            "max_sessions",
+            "max_concurrency",
+        ] {
+            assert_eq!(out.node["capacity"][key], 12);
+        }
 
         let vm_ov = json!({
             "id": "vm-explicit-ov",

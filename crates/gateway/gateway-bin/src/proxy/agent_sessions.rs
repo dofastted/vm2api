@@ -60,7 +60,9 @@ async fn handle_agent_sessions_http_inner(
     };
 
     let started_at = Instant::now();
-    let routing = dp.fleet_store.routing();
+    let routing = dp
+        .fleet_store
+        .routing_for_vendor(dp.fleet_store.routing(), "anthropic");
     let body_limit =
         crate::config::resolve_inbound_body_limit_bytes(&routing.raw, state.max_body_bytes);
     let (mut parts, body) = req.into_parts();
@@ -229,6 +231,10 @@ async fn handle_agent_sessions_http_inner(
         .map(str::to_owned);
 
     // Filter eligible CRAG v2 slots (respecting api_key.allowed_vms when set).
+    let overlay = dp
+        .fleet_store
+        .scope_overlay()
+        .and_then(|ext| ext.resolve(&api_key, &dp.engine.config_snapshot().raw));
     let eligible_crag_nodes: Vec<NodeKey> = dp
         .fleet_store
         .list_vms()
@@ -237,7 +243,11 @@ async fn handle_agent_sessions_http_inner(
             let is_crag = vm.dataplane.eq_ignore_ascii_case("crag")
                 || vm.crag_kernel_version.is_some()
                 || vm.kernel_socket.is_some();
-            if !is_crag {
+            if !is_crag
+                || overlay
+                    .as_ref()
+                    .is_some_and(|o| !o.nodes.contains(&vm.node_key))
+            {
                 return false;
             }
             if api_key.has_pool_binding() {
@@ -272,6 +282,40 @@ async fn handle_agent_sessions_http_inner(
     };
     let lower_sched_model = sched_model.to_ascii_lowercase();
     let allowed_models = api_key.effective_scheduler_allowed_models(sched_model.as_str());
+    let scope = ApiKeyScope {
+        api_key_id: api_key.id.clone(),
+        pool_binding_mode,
+        default_pool_id,
+        allowed_pool_ids,
+        allowed_models,
+        owner_id: sched_owner_id,
+        strict_tenant_only,
+        allowed_node_keys: eligible_crag_nodes,
+        ..Default::default()
+    };
+    let (origin_pool_id, scope) = if api_key.has_resource_scope() {
+        let routes = api_key.resource_routes(
+            &dp.engine.config_snapshot().raw,
+            parts
+                .headers
+                .get("x-vm2api-pool")
+                .and_then(|v| v.to_str().ok()),
+            Some(ModelFamily::Claude),
+            true,
+        );
+        let (origin, scope) = api_key.resource_scheduler_scope(routes, scope);
+        if origin.is_empty() {
+            return localized_error_response(
+                proto,
+                403,
+                "agent_sessions_forbidden",
+                "No authorized Claude account",
+            );
+        }
+        (origin, scope)
+    } else {
+        (origin_pool_id, scope)
+    };
     let parent_session_id = body_json
         .get("parent_session_id")
         .and_then(|v| v.as_str())
@@ -306,6 +350,20 @@ async fn handle_agent_sessions_http_inner(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     let log_cfg = resolve_request_log(&routing, &parts.headers);
+    let mut body_json = body_json;
+    let redaction =
+        match crate::native_redaction::NativeRedaction::prepare_agent(&routing.raw, &mut body_json)
+        {
+            Ok(redaction) => redaction,
+            Err(()) => {
+                return localized_error_response(
+                    proto,
+                    503,
+                    "redaction_failed_closed",
+                    "Agent Session redaction failed",
+                );
+            }
+        };
     let mut outbound_body = body_json.clone();
     if let (Some(scoped_parent), Some(obj)) =
         (parent_session_id.as_ref(), outbound_body.as_object_mut())
@@ -316,6 +374,15 @@ async fn handle_agent_sessions_http_inner(
         );
     }
 
+    let deadline = tokio::time::Instant::from_std(started_at)
+        + std::time::Duration::from_millis(eff_failover_cfg.total_retry_deadline_ms.max(1));
+    let dp = match dp
+        .for_billable_dispatch(&api_key, &req_id, proto, deadline)
+        .await
+    {
+        Ok(scoped) => scoped,
+        Err(resp) => return resp,
+    };
     let mut hard_exclude_nodes: Vec<NodeKey> = Vec::new();
     let mut transient_tried_nodes: Vec<NodeKey> = Vec::new();
     let mut node_attempt_counts: std::collections::HashMap<NodeKey, usize> =
@@ -379,17 +446,7 @@ async fn handle_agent_sessions_http_inner(
             min_config_version: 0,
             origin_pool_id: origin_pool_id.clone(),
             jev_downgrade_pool_id: None,
-            api_key_scope: ApiKeyScope {
-                image_model_ids: None,
-                api_key_id: api_key.id.clone(),
-                pool_binding_mode,
-                default_pool_id: default_pool_id.clone(),
-                allowed_pool_ids: allowed_pool_ids.clone(),
-                allowed_models: allowed_models.clone(),
-                owner_id: sched_owner_id.clone(),
-                strict_tenant_only,
-                allowed_node_keys: eligible_crag_nodes.clone(),
-            },
+            api_key_scope: scope.clone(),
             model: sched_model.clone(),
             model_family: ModelFamily::Claude,
             protocol: CompactString::const_new("anthropic.agent_sessions"),
@@ -836,6 +893,13 @@ async fn handle_agent_sessions_http_inner(
                     )
                     .await;
 
+                let body_bytes = if !is_err && redaction.has_redactions() {
+                    let mut response = non_stream.body;
+                    redaction.restore(&mut response);
+                    serde_json::to_vec(&response).unwrap_or(body_bytes)
+                } else {
+                    body_bytes
+                };
                 let mut builder = Response::builder()
                     .status(non_stream.status)
                     .header(header::CONTENT_TYPE, "application/json; charset=utf-8");
@@ -1048,7 +1112,7 @@ async fn handle_agent_sessions_http_inner(
                     builder = builder.header("x-claude-code-session-id", hv);
                 }
                 return builder
-                    .body(stream_body)
+                    .body(redaction.stream(stream_body))
                     .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
             }
             Err(dispatch_err) => {

@@ -126,6 +126,16 @@
     "rust"
    ]
   },
+  "execution_board_epochs": {
+   "writers": [
+    "rust"
+   ]
+  },
+  "execution_release_retries": {
+   "writers": [
+    "rust"
+   ]
+  },
   "gemini_environment_owners": {
    "writers": [
     "node",

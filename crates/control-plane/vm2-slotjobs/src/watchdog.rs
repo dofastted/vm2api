@@ -228,9 +228,36 @@ impl KernelWatchdog {
         let mut st = self.st.lock();
         st.restarts.remove(vm_id);
         st.fault_retry_at.remove(vm_id);
+        st.node_probe_failures.remove(vm_id);
         drop(st);
         self.d.scheduler.timeout_reset(vm_id);
         faulted
+    }
+
+    /// `watchdog.trackedIds()` (`C2` reconciler): every slot ID with holds, faults, restart
+    /// budget, fault-retry schedule, or node-probe failure state.
+    pub fn tracked_ids(&self) -> Vec<String> {
+        let mut ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        ids.extend(self.d.holds.tracked_ids());
+        ids.extend(self.d.faults.tracked_ids());
+        let st = self.st.lock();
+        ids.extend(st.restarts.keys().cloned());
+        ids.extend(st.fault_retry_at.keys().cloned());
+        ids.extend(st.node_probe_failures.keys().cloned());
+        ids.into_iter().collect()
+    }
+
+    /// `watchdog.forget(id)` (`C2` reconciler repair): drop all in-process watchdog state for a
+    /// removed slot (holds, faults, restart budget, fault retry timers, node probe failures).
+    pub fn forget(&self, vm_id: &str) -> bool {
+        let h = self.d.holds.forget(vm_id);
+        let f = self.d.faults.delete(vm_id);
+        let mut st = self.st.lock();
+        let r = st.restarts.remove(vm_id).is_some();
+        let fr = st.fault_retry_at.remove(vm_id).is_some();
+        let np = st.node_probe_failures.remove(vm_id).is_some();
+        drop(st);
+        h || f || r || fr || np
     }
 
     /// `restartsInWindow(id)`.

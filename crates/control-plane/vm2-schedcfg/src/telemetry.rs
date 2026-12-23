@@ -2,14 +2,14 @@
 //!
 //! The snapshot only marks a node `enabled` by status `deleted` / `disabled`; whether a running
 //! slot may take work (stopped, `schedulable: false`, a hard temp park, an IPv6-blocked proxy, the
-//! Gemini host health) reaches the engine through telemetry. Node pushes the full batch every 2 s
+//! Gemini host prerequisites) reaches the engine through telemetry. Node pushes the full batch every 2 s
 //! (45 s heartbeat); vm2d pushes this batch right after every topology push and on its resync tick.
 //!
 //! Ported per Claude slot: `schedulable` / `unschedulable_reason` from `vm.unschedulable`,
 //! `schedulable === false` (not a leftover quota auto-off), hard-down status, hard temp park;
 //! `active_hours_ok` / `active_hours_window`; `proxy_ready` (blocked IPv6 proxy); `plan_tier`;
 //! `quota_override`; `model_allowlist`; the temp-park fields; `runtime_capabilities`.
-//! Per Gemini environment: `schedulable` / `unschedulable_reason` (`geminiUnschedulableReason`),
+//! Per Gemini environment: `schedulable` / `unschedulable_reason` from the host projection,
 //! `host_memory_pressure`, `proxy_ready`, `crag_license_ok`.
 //!
 //! TELEM ([`build_telemetry_batch`] / [`claude_update_live`]): the live part over [`SlotLive`] /
@@ -26,7 +26,6 @@ use crate::gemini::env_node_id;
 use crate::js::{is_nullish, prop, to_js_string, truthy};
 use crate::tier::resolve_claude_plan_tier;
 use serde_json::{Map, Value, json};
-use vm2_core::jscompat_local::string::js_trim;
 
 /// `isLeftoverQuotaScheduleOff(vm)` (pool/availability.mjs:560).
 fn is_leftover_quota_schedule_off(vm: &Value) -> bool {
@@ -341,7 +340,7 @@ pub fn claude_update_live(
     }
     m.insert(
         "quota_override".into(),
-        vm2_sched_helpers::panel::slots::quota::vm_quota_override_of(v).unwrap_or(Value::Null),
+        crate::claude::claude_quota_override(vm),
     );
     if quota.is_some() {
         if let Some(used) = live.daily_sessions_used {
@@ -384,117 +383,19 @@ pub fn claude_update_live(
     Some(Value::Object(m))
 }
 
-const GEMINI_HARD_DOWN: &[&str] = &["stopped", "dead", "error", "disabled"];
-
-/// `geminiUnschedulableReason(env)` (:836). `transient` = `isTransientUnschedulableReason`.
-pub fn gemini_unschedulable_reason(
-    env: &Value,
-    transient: &dyn Fn(&str) -> bool,
-) -> Option<String> {
-    let e = Some(env);
-    if prop(e, "enabled") == Some(&Value::Bool(false))
-        || prop(e, "disabled") == Some(&Value::Bool(true))
-        || prop(e, "auth_state").and_then(Value::as_str) == Some("disabled")
-    {
-        return Some("disabled".into());
-    }
-    if let Some(s) = prop(e, "status").and_then(Value::as_str) {
-        let st = js_trim(s).to_lowercase();
-        if GEMINI_HARD_DOWN.contains(&st.as_str()) {
-            return Some(format!("env_{st}"));
-        }
-    }
-    if prop(e, "oauth_imported") == Some(&Value::Bool(true)) {
-        return Some("oauth_imported".into());
-    }
-    let auth = prop(e, "auth_state");
-    if truthy(auth) && auth.and_then(Value::as_str) != Some("authorized") {
-        return Some(format!("auth_{}", to_js_string(auth)));
-    }
-    let account = prop(e, "account");
-    if let Some(Value::Object(_)) = account {
-        // `geminiAccountBlockingErrorReason(account)` (gemini/slot-prefs.mjs:133).
-        match prop(account, "state").and_then(Value::as_str) {
-            Some("reauth_required") => return Some("reauth_required".into()),
-            Some("error") => {
-                let code = prop(account, "error_code")
-                    .and_then(Value::as_str)
-                    .map(|s| js_trim(s).to_lowercase())
-                    .unwrap_or_default();
-                match code.as_str() {
-                    "gemini_oauth_client_mismatch" => {
-                        return Some("oauth_client_mismatch".into());
-                    }
-                    "gemini_oauth_required" | "gemini_auth_failed" => {
-                        return Some("reauth_required".into());
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-        let elig = prop(account, "eligibility")
-            .and_then(Value::as_str)
-            .map(|s| js_trim(s).to_lowercase())
-            .unwrap_or_default();
-        if elig == "verification_required" {
-            return Some("verification_required".into());
-        }
-        if elig == "location_unsupported" {
-            return Some("location_unsupported".into());
-        }
-        if elig == "ineligible" || prop(account, "ineligible") == Some(&Value::Bool(true)) {
-            return Some("account_ineligible".into());
-        }
-    }
-    if prop(e, "schedulable") == Some(&Value::Bool(false)) {
-        let r = prop(e, "unschedulable_reason");
-        let reason = if truthy(r) {
-            to_js_string(r)
-        } else {
-            "schedulable_false".into()
-        };
-        if transient(&reason) {
-            return None;
-        }
-        return Some(reason);
-    }
-    if prop(e, "healthy") == Some(&Value::Bool(false)) {
-        let r = [
-            prop(e, "health_reason"),
-            prop(e, "error"),
-            prop(e, "health_error"),
-        ]
-        .into_iter()
-        .find(|x| truthy(*x))
-        .flatten();
-        return Some(if truthy(r) {
-            to_js_string(r)
-        } else {
-            "unhealthy".into()
-        });
-    }
-    None
-}
-
 /// One Gemini environment's update (the record-derived fields). `allowlist` =
 /// `geminiEnvModelAllowlists(envs).get(id) || []` (v203 :3984, a control-plane fact that is never
 /// omitted: `[]` keeps the node a wildcard and clears a stale list).
-pub fn gemini_update(
-    env: &Value,
-    transient: &dyn Fn(&str) -> bool,
-    allowlist: Option<&[String]>,
-) -> Option<Value> {
+pub fn gemini_update(env: &Value, allowlist: Option<&[String]>) -> Option<Value> {
     let id = env_node_id(env);
     if id.is_empty() {
         return None;
     }
     let e = Some(env);
-    let reason = gemini_unschedulable_reason(env, transient);
     Some(json!({
         "node_key": format_node_key("gemini_env", &id),
-        "schedulable": reason.is_none(),
-        "unschedulable_reason": reason,
+        "schedulable": env["schedulable"],
+        "unschedulable_reason": env["unschedulable_reason"],
         "active_hours_ok": true,
         "host_memory_pressure": prop(e, "memory_pressure") == Some(&Value::Bool(true))
             || prop(e, "host_memory_pressure") == Some(&Value::Bool(true)),
@@ -502,16 +403,6 @@ pub fn gemini_update(
         "crag_license_ok": prop(e, "license_ok") != Some(&Value::Bool(false)),
         "model_allowlist": allowlist.unwrap_or(&[]),
     }))
-}
-
-/// `TRANSIENT_UNSCHEDULABLE_REASONS` (gemini/slot-prefs.mjs:110).
-pub const TRANSIENT_GEMINI_REASONS: &[&str] =
-    &["upstream_502", "proxy_502", "quota_exhausted_paused"];
-
-/// `isTransientUnschedulableReason(reason)` (gemini/slot-prefs.mjs:114).
-pub fn is_transient_gemini_reason(reason: &str) -> bool {
-    let r = js_trim(reason).to_lowercase();
-    TRANSIENT_GEMINI_REASONS.contains(&r.as_str())
 }
 
 /// The process-wide live inputs of one [`build_telemetry_batch`] call.
@@ -550,7 +441,6 @@ pub fn build_telemetry_batch(input: &crate::TopologyInput, live: &BatchLive<'_>)
         health: input.kernel_health.as_ref(),
         now,
         reset_priority: true,
-        default_vm_conc: 4.0,
         default_vm_rpm: None,
         default_primary_sessions: None,
         default_subagents: None,
@@ -610,7 +500,7 @@ pub fn build_telemetry_batch(input: &crate::TopologyInput, live: &BatchLive<'_>)
             .iter()
             .find(|(k, _)| *k == id)
             .map(|(_, v)| v.as_slice());
-        if let Some(mut u) = gemini_update(env, &is_transient_gemini_reason, allow) {
+        if let Some(mut u) = gemini_update(env, allow) {
             let key = u["node_key"].as_str().unwrap_or_default().to_owned();
             let ext = (live.gemini_external)(&key, &id);
             if let Value::Object(m) = &mut u {
@@ -631,7 +521,7 @@ pub fn build_telemetry_batch(input: &crate::TopologyInput, live: &BatchLive<'_>)
                         crate::tier::gemini_shared_quota_util_pcts(prop(e, "account"), now);
                     let runtime_max_conc = {
                         let x = crate::js::to_number(prop(e, "runtime_max_concurrency"));
-                        (x.is_finite() && x >= 1.0).then(|| x.floor())
+                        (x.is_finite() && x >= 1.0).then(|| x.floor().min(f64::from(u32::MAX)))
                     };
                     let kernel_busy = match prop(e, "kernel_busy") {
                         Some(Value::Bool(b)) => *b,

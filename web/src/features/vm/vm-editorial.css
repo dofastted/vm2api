@@ -1,0 +1,1613 @@
+/* 虚拟机列表页和运维抽屉的专属样式，只随 /vm 下载。
+   上半部分覆盖全局 token，共用控件放进来就跟着换色；抽屉挂在 body 上，要另加一次 .vm-ed。 */
+.vm-ed {
+  --radius: 0.625rem;
+  --background: #f5f4f0;
+  --foreground: #1c1b18;
+  --card: #fefdfb;
+  --card-foreground: #1c1b18;
+  --muted: #eceae3;
+  --muted-foreground: #57534a;
+  --secondary: #eceae3;
+  --secondary-foreground: #1c1b18;
+  --accent: #eceae3;
+  --accent-foreground: #1c1b18;
+  --text-tertiary: #6b665b;
+  --border: rgb(28 27 24 / 14%);
+  --input: rgb(28 27 24 / 22%);
+  --hairline: rgb(28 27 24 / 10%);
+  --track: rgb(28 27 24 / 10%);
+  --primary: #1c1b18;
+  --primary-foreground: #fbfaf6;
+  --ring: #2456a6;
+  --status-ok: #12675b;
+  --status-ok-solid: #1a9787;
+  --status-ok-bg: #e3f0ec;
+  --status-caution: #97420f;
+  --status-caution-solid: #d56f24;
+  --status-caution-bg: #f9eadd;
+  --status-warn: #97420f;
+  --status-warn-solid: #d56f24;
+  --status-warn-bg: #f9eadd;
+  --status-bad: #a11a4c;
+  --status-bad-solid: #a11a4c;
+  --status-bad-bg: #f7e4ea;
+  --ve-hover: #f7f5f0;
+  --ve-selected: #e9eef7;
+  --ve-bar: #4a4740;
+  --ve-ok-soft: #8ccbc2;
+  color: var(--foreground);
+  background: var(--background);
+  font-variant-numeric: tabular-nums;
+}
+.dark .vm-ed {
+  --background: #151412;
+  --foreground: #f2efe8;
+  --card: #1d1c19;
+  --card-foreground: #f2efe8;
+  --muted: #2a2824;
+  --muted-foreground: #bdb8ac;
+  --secondary: #2a2824;
+  --secondary-foreground: #f2efe8;
+  --accent: #2a2824;
+  --accent-foreground: #f2efe8;
+  --text-tertiary: #a09a8d;
+  --border: rgb(242 239 232 / 15%);
+  --input: rgb(242 239 232 / 26%);
+  --hairline: rgb(242 239 232 / 11%);
+  --track: rgb(242 239 232 / 14%);
+  --primary: #f2efe8;
+  --primary-foreground: #1c1b18;
+  --ring: #92b8f2;
+  --status-ok: #74cfbf;
+  --status-ok-solid: #40ae9c;
+  --status-ok-bg: #1c322d;
+  --status-caution: #f0a267;
+  --status-caution-solid: #dc8238;
+  --status-caution-bg: #3a2818;
+  --status-warn: #f0a267;
+  --status-warn-solid: #dc8238;
+  --status-warn-bg: #3a2818;
+  --status-bad: #f48aa8;
+  --status-bad-solid: #d2426f;
+  --status-bad-bg: #3d1c28;
+  --ve-hover: #23221e;
+  --ve-selected: #232b38;
+  --ve-bar: #c9c4b7;
+  --ve-ok-soft: #2f7468;
+}
+.vm-ed [data-slot='switch'][data-state='checked'] {
+  background: var(--status-ok-solid);
+}
+.ve-page {
+  container: vm-page / inline-size;
+}
+.ve-3 {
+  color: var(--text-tertiary);
+}
+.ve-ell {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 状态标记：颜色之外再用形状区分。正常圆点，受限菱形，不可用方块带横杠。 */
+.ve-mk {
+  display: inline-block;
+  flex: none;
+  width: 10px;
+  height: 10px;
+}
+.ve-mk.normal {
+  border-radius: 50%;
+  background: var(--status-ok-solid);
+}
+.ve-mk.restricted {
+  border-radius: 1px;
+  background: var(--status-warn-solid);
+  transform: rotate(45deg) scale(0.86);
+}
+.ve-mk.unavailable {
+  border-radius: 2px;
+  background:
+    linear-gradient(var(--card), var(--card)) center / 6px 2px no-repeat,
+    var(--status-bad-solid);
+}
+.ve-tier {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--muted);
+  color: var(--muted-foreground);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 17px;
+  white-space: nowrap;
+}
+.ve-tier[data-tone='max'] {
+  background: #efe8f8;
+  color: #6b3fa8;
+}
+.ve-tier[data-tone='pro'] {
+  background: #e5ecf7;
+  color: #2456a6;
+}
+.dark .ve-tier[data-tone='max'] {
+  background: #30273f;
+  color: #c3a3f0;
+}
+.dark .ve-tier[data-tone='pro'] {
+  background: #212d42;
+  color: #92b8f2;
+}
+.ve-fill.normal {
+  background: var(--status-ok-solid);
+}
+.ve-fill.restricted {
+  background: var(--status-warn-solid);
+}
+.ve-fill.unavailable {
+  background: var(--status-bad-solid);
+}
+
+/* 页头 */
+.ve-page kbd {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border: 1px solid var(--input);
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+.ve-head {
+  display: flex;
+  align-items: center;
+  gap: 8px 22px;
+  margin-bottom: 6px;
+}
+.ve-head h1 {
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+.ve-head .live {
+  display: flex;
+  align-items: center;
+  font-size: 13px;
+  white-space: nowrap;
+  color: var(--muted-foreground);
+}
+.ve-head .live > span + span {
+  margin-inline-start: 14px;
+  padding-inline-start: 14px;
+  border-inline-start: 1px solid var(--input);
+  line-height: 1;
+}
+.ve-head .live b {
+  font-weight: 600;
+}
+.ve-head .mode {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-inline-start: auto;
+}
+.ve-head .hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  white-space: nowrap;
+  color: var(--text-tertiary);
+}
+.ve-head .acts {
+  display: flex;
+  gap: 8px;
+}
+
+/* 工具栏 */
+.ve-tool {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 0;
+  border-top: 1px solid var(--hairline);
+}
+[data-vm-mode='detail'] .ve-tool {
+  padding-top: 0;
+  border-top: 0;
+}
+.ve-tool .find {
+  position: relative;
+  width: 268px;
+}
+.ve-tool .find > svg {
+  position: absolute;
+  top: 8px;
+  inset-inline-start: 10px;
+  width: 16px;
+  height: 16px;
+  color: var(--text-tertiary);
+}
+.ve-tool .find > input {
+  height: 32px;
+  padding-inline: 32px 30px;
+  background: var(--card);
+  font-size: 13px;
+}
+.ve-tool .find > kbd {
+  position: absolute;
+  top: 7px;
+  inset-inline-end: 8px;
+  pointer-events: none;
+}
+.ve-tool .find > input:focus ~ kbd {
+  display: none;
+}
+.ve-tool .opts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-inline-start: auto;
+}
+.ve-tool .pin {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-inline-end: 4px;
+  font-size: 13px;
+  white-space: nowrap;
+  color: var(--muted-foreground);
+  cursor: pointer;
+}
+.ve-tool button[aria-pressed='true'] {
+  border-color: var(--text-tertiary);
+  background: var(--muted);
+}
+.ve-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  height: 28px;
+  padding: 0 8px 0 11px;
+  border-radius: 14px;
+  background: var(--primary);
+  color: var(--primary-foreground);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+.ve-chip svg {
+  flex: none;
+  width: 13px;
+  height: 13px;
+}
+
+/* 批量条：换一组 token，里面的共用按钮跟着变成深底配色 */
+.ve-batch {
+  --background: transparent;
+  --foreground: #fbfaf6;
+  --card: #1c1b18;
+  --primary: #fbfaf6;
+  --muted-foreground: #c6c1b5;
+  --accent: rgb(251 250 246 / 16%);
+  --accent-foreground: #fbfaf6;
+  --border: rgb(251 250 246 / 30%);
+  --input: rgb(251 250 246 / 30%);
+  --destructive: #ffb3c4;
+  --ring: #92b8f2;
+  border-color: transparent;
+  border-radius: 12px;
+  color: var(--foreground);
+}
+.dark .ve-batch {
+  --card: #33302a;
+}
+
+/* 平台分段：底线就是这个平台的状态构成 */
+.ve-tabs {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 0 20px;
+}
+.ve-tab {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0 9px;
+  min-width: 0;
+  padding: 10px 2px 0;
+  color: var(--muted-foreground);
+  text-align: start;
+}
+.ve-tab .nm {
+  font-size: 15px;
+  font-weight: 500;
+}
+.ve-tab .ct {
+  font-size: 20px;
+  font-weight: 600;
+}
+.ve-tab .at {
+  display: flex;
+  grid-column: 2 / -1;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+.ve-cmp {
+  display: flex;
+  grid-column: 1 / -1;
+  gap: 2px;
+  height: 7px;
+  margin-top: 9px;
+}
+.ve-cmp i {
+  min-width: 3px;
+  opacity: 0.55;
+  transform: scaleY(0.29);
+  transform-origin: bottom;
+  transition:
+    transform 0.2s var(--ease-out-expo),
+    opacity 0.2s;
+}
+.ve-tab:hover,
+.ve-tab[aria-pressed='true'] {
+  color: var(--foreground);
+}
+.ve-tab:hover .ve-cmp i {
+  opacity: 0.8;
+  transform: scaleY(0.57);
+}
+.ve-tab[aria-pressed='true'] .nm {
+  font-weight: 600;
+}
+.ve-tab[aria-pressed='true'] .ve-cmp i {
+  opacity: 1;
+  transform: none;
+}
+[data-vm-mode='detail'] .ve-tab .at {
+  display: none;
+}
+[data-vm-mode='detail'] .ve-tab {
+  padding-top: 4px;
+}
+[data-vm-mode='detail'] .ve-tab .ct {
+  font-size: 16px;
+}
+[data-vm-mode='detail'] .ve-cmp {
+  margin-top: 6px;
+}
+
+/* 简明模式的三段态势 */
+.ve-pos {
+  display: grid;
+  grid-template-columns: 0.98fr 1.06fr 1.12fr;
+  padding: 24px 0 22px;
+}
+.ve-pos > section {
+  min-width: 0;
+  padding-inline: 24px;
+}
+.ve-pos > section:first-child {
+  padding-inline-start: 0;
+}
+.ve-pos > section:last-child {
+  padding-inline-end: 0;
+}
+.ve-pos > section + section {
+  border-inline-start: 1px solid var(--hairline);
+}
+.ve-say {
+  font-size: 24px;
+  font-weight: 500;
+  line-height: 1.4;
+  letter-spacing: -0.01em;
+}
+.ve-say > span {
+  white-space: nowrap;
+}
+.ve-say button {
+  border-radius: 4px;
+  text-decoration: underline 2px transparent;
+  text-underline-offset: 7px;
+}
+.ve-say button:hover {
+  text-decoration-color: var(--input);
+}
+.ve-say button[aria-pressed='true'] {
+  text-decoration-color: currentColor;
+}
+.ve-say b {
+  font-weight: 600;
+}
+.ve-say .normal b {
+  color: var(--status-ok);
+}
+.ve-say .restricted b {
+  color: var(--status-warn);
+}
+.ve-say .unavailable b {
+  color: var(--status-bad);
+}
+.ve-prop,
+.ve-dist {
+  display: flex;
+  gap: 2px;
+  overflow: hidden;
+  border-radius: 3px;
+}
+.ve-prop {
+  height: 10px;
+  margin: 14px 0;
+}
+.ve-prop i {
+  min-width: 5px;
+}
+.ve-prop[data-dim] i:not([data-on]) {
+  opacity: 0.28;
+}
+.ve-dist {
+  height: 9px;
+  margin: 2px 0 8px;
+}
+.ve-dist i {
+  min-width: 4px;
+}
+.ve-focus {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 5px 13px;
+  border-radius: 17px;
+  background: var(--status-warn-bg);
+  color: var(--status-warn);
+  font-size: 13px;
+  font-weight: 500;
+}
+.ve-focus svg {
+  width: 14px;
+  height: 14px;
+}
+button.ve-focus:hover {
+  box-shadow: inset 0 0 0 1px var(--status-warn-solid);
+}
+.ve-focus[aria-pressed='true'] {
+  background: var(--primary);
+  color: var(--primary-foreground);
+}
+.ve-focus[data-calm] {
+  background: var(--status-ok-bg);
+  color: var(--status-ok);
+}
+.ve-sh {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+.ve-sh h2,
+.ve-sh h3 {
+  font-size: 14px;
+  font-weight: 600;
+}
+.ve-sh > span {
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+.ve-sh > .ve-life {
+  margin-inline-end: auto;
+}
+.ve-lg {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 14px;
+  font-size: 12.5px;
+  color: var(--muted-foreground);
+}
+.ve-lg span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.ve-lg i {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+}
+.ve-lg b {
+  color: var(--foreground);
+}
+.ve-levels {
+  display: grid;
+  grid-template-columns: minmax(96px, auto) 58px 1fr 1fr;
+  align-items: center;
+  gap: 0 14px;
+  font-size: 13px;
+}
+.ve-levels > * {
+  padding: 7.5px 0;
+}
+.ve-levels > .hd {
+  padding: 0 0 2px;
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+.ve-levels > button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 500;
+}
+.ve-levels > button:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.ve-level {
+  display: grid;
+  grid-template-columns: 1fr 36px;
+  align-items: center;
+  gap: 9px;
+}
+.ve-level b {
+  text-align: end;
+}
+.ve-split {
+  margin-top: 12px;
+  padding-top: 11px;
+  border-top: 1px solid var(--hairline);
+}
+.ve-kv {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(84px, 1fr));
+  gap: 12px;
+}
+.ve-kv dt {
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+.ve-kv dd {
+  font-size: 17px;
+  font-weight: 600;
+}
+.ve-kv dd small {
+  font-size: 12.5px;
+  font-weight: 400;
+  color: var(--text-tertiary);
+}
+.ve-big {
+  font-size: 26px;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -0.015em;
+}
+.ve-big small {
+  margin-inline-start: 5px;
+  font-size: 13px;
+  font-weight: 400;
+  letter-spacing: 0;
+  color: var(--muted-foreground);
+}
+.ve-trend {
+  display: block;
+  width: 100%;
+  height: 48px;
+  margin: 6px 0 2px;
+  overflow: visible;
+}
+.ve-axis {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+}
+
+/* 剩余额度条。没有可信读数时只画虚线槽，不画填充。 */
+.ve-tr {
+  height: 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--track);
+}
+.ve-tr i {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--ve-bar);
+}
+.ve-tr i[data-level='low'] {
+  background: var(--status-warn-solid);
+}
+.ve-tr i[data-level='out'] {
+  background: var(--status-bad-solid);
+}
+b[data-level='low'] {
+  color: var(--status-warn);
+}
+b[data-level='out'] {
+  color: var(--status-bad);
+}
+.ve-tr[data-void] {
+  border-radius: 0;
+  background: linear-gradient(90deg, var(--input) 55%, transparent 0) 0 50% /
+    7px 1px repeat-x;
+}
+.ve-mt {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--text-tertiary);
+}
+.ve-mt .a {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px;
+  white-space: nowrap;
+}
+.ve-mt .a b {
+  font-size: 14.5px;
+  font-weight: 600;
+}
+.ve-mt .a b:not([data-level]) {
+  color: var(--foreground);
+}
+.ve-mt .ve-tr {
+  margin: 4px 0;
+}
+
+/* 详细模式的单行 KPI 带 */
+.ve-kpi {
+  display: flex;
+  align-items: center;
+  padding: 10px 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.ve-seg {
+  display: inline-flex;
+  flex: none;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--muted);
+}
+.ve-seg button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 7px;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  color: var(--muted-foreground);
+}
+.ve-seg button:hover {
+  color: var(--foreground);
+}
+.ve-seg button[aria-pressed='true'] {
+  background: var(--card);
+  color: var(--foreground);
+  box-shadow: 0 1px 2px rgb(48 42 30 / 16%);
+}
+.dark .ve-seg button[aria-pressed='true'] {
+  background: #413e38;
+}
+.ve-seg.solid button[aria-pressed='true'] {
+  background: var(--primary);
+  color: var(--primary-foreground);
+}
+.ve-kpi dl {
+  display: flex;
+  margin-inline-start: 8px;
+}
+.ve-kpi dl > div {
+  flex: none;
+  padding: 0 15px;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.ve-kpi dl > div + div {
+  border-inline-start: 1px solid var(--hairline);
+}
+.ve-kpi dt {
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+}
+.ve-kpi dd {
+  font-size: 15px;
+  font-weight: 600;
+}
+.ve-kpi dd small {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-tertiary);
+}
+
+/* 简明列表：一组一张纸，组头吸顶 */
+.ve-grid {
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr) 296px 164px 168px 206px;
+  column-gap: 24px;
+  align-items: center;
+  padding-inline: 20px 14px;
+}
+.ve-list[data-picking] .ve-grid {
+  grid-template-columns: 17px 10px minmax(0, 1fr) 290px 156px 164px 206px;
+  column-gap: 20px;
+}
+.ve-gh {
+  position: sticky;
+  top: var(--ve-top, var(--app-header-height));
+  z-index: 10;
+  height: 42px;
+  border: 1px solid var(--hairline);
+  border-radius: 14px 14px 0 0;
+  background: var(--card);
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+.ve-gh h2 {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 14.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--foreground);
+}
+.ve-gh h2 small {
+  font-size: 12.5px;
+  font-weight: 400;
+  color: var(--text-tertiary);
+}
+.ve-row {
+  position: relative;
+  min-height: 74px;
+  border: 1px solid var(--hairline);
+  border-top: 0;
+  background: var(--card);
+  cursor: pointer;
+}
+.ve-row[data-last] {
+  margin-bottom: 18px;
+  border-radius: 0 0 14px 14px;
+}
+.ve-row:hover {
+  background: var(--ve-hover);
+}
+.ve-row[data-selected],
+.ve-row[data-open] {
+  background: var(--ve-selected);
+}
+.ve-who {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  gap: 1px 11px;
+  align-items: center;
+  min-width: 0;
+  padding: 10px 0;
+}
+.ve-who .l1,
+.ve-who .l2 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.ve-who .l2 {
+  grid-column: 2;
+  font-size: 13px;
+  color: var(--text-tertiary);
+}
+.ve-who .l3 {
+  grid-column: 2;
+  margin-top: 4px;
+}
+/* 次要标签：放不下的整个换到下一行并被裁掉，不挤状态原因 */
+.ve-rest {
+  display: flex;
+  flex: 1 1 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  height: 20px;
+  min-width: 0;
+  overflow: hidden;
+}
+/* 首项不会自己换行，垫一个零宽的占位，放不下时才会整个落到下一行 */
+.ve-rest::before {
+  width: 0;
+  height: 20px;
+  margin-right: -6px;
+  content: '';
+}
+.ve-who .em {
+  font-size: 14.5px;
+  font-weight: 500;
+}
+/* 套餐名太长时先截套餐（悬停看全名），邮箱留全 */
+.ve-who .l1 > .ve-tier {
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ve-who .em:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.ve-reason {
+  font-weight: 500;
+}
+.ve-reason[data-state='normal'] {
+  color: var(--muted-foreground);
+}
+.ve-reason[data-state='restricted'] {
+  color: var(--status-warn);
+}
+.ve-reason[data-state='unavailable'] {
+  color: var(--status-bad);
+}
+.ve-reason[data-state='unavailable'][data-manual] {
+  color: var(--muted-foreground);
+}
+.ve-qs {
+  display: flex;
+  gap: 18px;
+  min-width: 0;
+}
+/* Google 有三个系列 */
+.ve-qs:has(> :nth-child(3)) {
+  gap: 12px;
+}
+.ve-note {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-tertiary);
+}
+.ve-note b {
+  display: block;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--foreground);
+}
+.ve-pulse {
+  display: block;
+  width: 100%;
+}
+.ve-pulse .ok {
+  fill: var(--ve-ok-soft);
+}
+.ve-pulse .slow {
+  fill: var(--status-warn-solid);
+}
+.ve-pulse .down {
+  fill: var(--status-bad-solid);
+}
+.ve-pulse .none {
+  fill: var(--track);
+}
+.ve-two {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  white-space: nowrap;
+  color: var(--text-tertiary);
+}
+.ve-two b {
+  font-weight: 600;
+  color: var(--foreground);
+}
+.ve-ops {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+.ve-ops > :first-child {
+  margin-inline-end: auto;
+}
+
+/* 详细运维：页面占满一屏，只有表格自己滚动 */
+/* 基准高度取 0：按内容算会把换行后的应用顶栏压扁，按钮盖住标题 */
+.ve-page[data-layout='fixed'] {
+  flex-basis: 0;
+  padding-bottom: 0;
+  overflow-y: auto;
+}
+.ve-page[data-layout='fixed'] > * {
+  flex: none;
+}
+.ve-page[data-layout='fixed'] > .ve-tw {
+  flex: 0 1 auto;
+}
+.ve-tw {
+  min-height: calc(39px + var(--ve-rows, 1) * 47px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+  background: var(--card);
+}
+.ve-dt {
+  --cell: var(--card);
+  display: grid;
+  width: max-content;
+  min-width: 100%;
+  font-size: 12.5px;
+  line-height: 1.35;
+}
+.ve-dt > * {
+  grid-column: 1 / -1;
+}
+.ve-dt [role='row'] {
+  display: grid;
+  grid-template-columns: subgrid;
+}
+.ve-dt [data-vm-row] {
+  height: 47px;
+  cursor: pointer;
+}
+.ve-dt [data-vm-row]:hover {
+  --cell: var(--ve-hover);
+}
+.ve-dt [data-vm-row][data-selected],
+.ve-dt [data-vm-row][data-open] {
+  --cell: var(--ve-selected);
+}
+.ve-dt [role='cell'],
+.ve-dt [role='columnheader'] {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 0 10px;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--cell);
+  white-space: nowrap;
+}
+.ve-dt [role='cell'] {
+  overflow: hidden;
+}
+/* 列宽拖条的层级只在自己的表头格里算，横向滚动时不会盖到固定列上 */
+.ve-dt [role='columnheader'] {
+  isolation: isolate;
+}
+/* 最后一列让出操作列左侧渐隐的宽度，滚到头能看全 */
+.ve-dt [role='row'] > :nth-last-child(2) {
+  padding-inline-end: 34px;
+}
+.ve-dt .num {
+  justify-content: flex-end;
+  text-align: end;
+}
+.ve-dt .hd {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  height: 37px;
+}
+.ve-dt .hd > * {
+  border-bottom-color: var(--input);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
+.ve-dt .hd > [aria-sort] {
+  color: var(--foreground);
+}
+.ve-dt .hd button:not([role]) {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  font-weight: 500;
+}
+.ve-dt .hd button:not([role]):hover {
+  color: var(--foreground);
+}
+.ve-dt .drop {
+  position: absolute;
+  inset-block: 4px;
+  width: 2px;
+  background: var(--ring);
+}
+.ve-dt .drop[data-side='before'] {
+  inset-inline-start: 0;
+}
+.ve-dt .drop[data-side='after'] {
+  inset-inline-end: 0;
+}
+.ve-dt .pick,
+.ve-dt .id,
+.ve-dt .ops {
+  position: sticky;
+  z-index: 2;
+}
+.ve-dt .pick {
+  inset-inline-start: 0;
+  padding: 0 0 0 13px;
+}
+.ve-dt .id {
+  inset-inline-start: 0;
+  gap: 9px;
+  box-shadow: 1px 0 0 var(--hairline);
+}
+.ve-dt[data-picking] .id {
+  inset-inline-start: 40px;
+}
+.ve-dt .ops {
+  inset-inline-end: 0;
+  justify-content: flex-end;
+  gap: 2px;
+  padding: 0 6px;
+  overflow: visible;
+}
+.ve-dt .ops::before {
+  content: '';
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: 100%;
+  width: 32px;
+  background: linear-gradient(to right, transparent, var(--cell));
+  pointer-events: none;
+}
+.ve-dt .em {
+  display: block;
+  max-width: 100%;
+  font-size: 13px;
+  font-weight: 500;
+}
+.ve-dt .em:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.ve-dt .sub,
+.ve-extra .sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+}
+.ve-dt .num .sub {
+  justify-content: flex-end;
+}
+.ve-dt small,
+.ve-extra small {
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+}
+.ve-dt .ve-mt,
+.ve-extra .ve-mt {
+  width: 112px;
+  flex: 1 1 112px;
+}
+.ve-dt .ve-mt .a b,
+.ve-extra .ve-mt .a b {
+  font-size: 13px;
+}
+.ve-dt .ve-mt .ve-tr,
+.ve-extra .ve-mt .ve-tr {
+  height: 3px;
+  margin: 3px 0 0;
+}
+.ve-pager {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 0 12px;
+  font-size: 12.5px;
+  color: var(--text-tertiary);
+}
+.ve-pager > span {
+  margin-inline-end: 6px;
+}
+.ve-pager button {
+  min-width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
+.ve-pager button:hover {
+  background: var(--muted);
+}
+.ve-pager button[aria-current] {
+  background: var(--primary);
+  color: var(--primary-foreground);
+}
+
+/* 手机上的详细运维：同一张卡往下展开 */
+.ve-extra {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px 20px;
+  padding-top: 12px;
+  border-top: 1px solid var(--hairline);
+  font-size: 13px;
+}
+.ve-extra dt {
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+.ve-extra dd {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* 抽屉 */
+.ve-drawer {
+  width: min(608px, 100vw);
+  max-width: none;
+  gap: 0;
+}
+.ve-drawer:focus {
+  outline: none;
+}
+/* 共用的关闭按钮和上一台、下一台对齐 */
+.ve-drawer > button {
+  top: calc(23px + env(safe-area-inset-top, 0px));
+}
+.ve-sched > div {
+  border-color: var(--hairline);
+  border-radius: 10px;
+  background: var(--card);
+}
+.ve-drawer > header {
+  padding: 16px 52px 14px 24px;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--card);
+}
+.ve-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 12px -28px 0 0;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: var(--status-ok-bg);
+  color: var(--status-ok);
+  font-size: 13.5px;
+  font-weight: 500;
+}
+.ve-banner[data-state='restricted'] {
+  background: var(--status-warn-bg);
+  color: var(--status-warn);
+}
+.ve-banner[data-state='unavailable'] {
+  background: var(--status-bad-bg);
+  color: var(--status-bad);
+}
+.ve-banner small {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+.ve-body {
+  flex: 1;
+  min-height: 0;
+  padding: 0 24px 24px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.ve-body > section {
+  padding: 18px 0;
+  border-bottom: 1px solid var(--hairline);
+}
+.ve-body > section:last-child {
+  border-bottom: 0;
+}
+.ve-body .ve-sh {
+  align-items: center;
+  min-height: 32px;
+}
+.ve-body .ve-sh h3 {
+  flex: none;
+  font-size: 15px;
+}
+.ve-seg.sm button {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 12.5px;
+}
+.ve-er {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 14px;
+  padding: 5px 0;
+  font-size: 12.5px;
+  color: var(--muted-foreground);
+}
+.ve-er + .ve-er {
+  border-top: 1px solid var(--hairline);
+}
+.ve-wd {
+  padding: 10px 0;
+}
+.ve-wd + .ve-wd {
+  border-top: 1px solid var(--hairline);
+}
+.ve-wd .a,
+.ve-wd .z {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--muted-foreground);
+}
+.ve-wd .a b {
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.ve-wd .a b:not([data-level]) {
+  color: var(--foreground);
+}
+.ve-wd .z {
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+.ve-wd .bar {
+  position: relative;
+  margin: 7px 0 6px;
+}
+.ve-wd .ve-tr {
+  height: 8px;
+  border-radius: 3px;
+}
+.ve-wd .bar em {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 2px;
+  background: var(--foreground);
+  box-shadow: 0 0 0 2px var(--background);
+}
+.ve-defs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 11px 22px;
+  font-size: 13px;
+}
+.ve-defs .wide {
+  grid-column: 1 / -1;
+}
+.ve-defs dt {
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+.ve-defs dd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 7px;
+  min-width: 0;
+  margin-top: 1px;
+  overflow-wrap: anywhere;
+}
+.ve-steps {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 3px;
+  width: 96px;
+}
+.ve-steps i {
+  height: 7px;
+  border-radius: 2px;
+  background: var(--track);
+}
+.ve-steps i[data-on] {
+  background: var(--status-warn-solid);
+}
+.ve-ct {
+  width: 100%;
+  font-size: 13px;
+  text-align: end;
+}
+.ve-ct th {
+  padding-bottom: 6px;
+  font-size: 12px;
+  font-weight: 400;
+  text-align: end;
+  color: var(--text-tertiary);
+}
+.ve-ct td {
+  padding: 7px 0;
+  border-top: 1px solid var(--hairline);
+}
+.ve-ct td:first-child,
+.ve-ct th:first-child {
+  text-align: start;
+}
+.ve-ct td:nth-child(3) {
+  color: var(--muted-foreground);
+}
+.ve-ct tr:last-child td {
+  font-weight: 600;
+}
+.ve-acts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.ve-acts + .ve-acts:not(:empty) {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px dashed var(--input);
+}
+.ve-acts > button {
+  justify-content: flex-start;
+  padding-inline: 11px;
+  font-size: 13px;
+}
+.ve-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 24px;
+  border-top: 1px solid var(--hairline);
+  background: var(--card);
+}
+
+/* 列宽先收窄，保证身份列放得下完整的状态原因 */
+@container vm-page (max-width: 1320px) {
+  .ve-grid {
+    grid-template-columns: 10px minmax(0, 1fr) 246px 118px 148px 186px;
+    column-gap: 16px;
+  }
+  .ve-list[data-picking] .ve-grid {
+    grid-template-columns: 17px 10px minmax(0, 1fr) 236px 104px 140px 186px;
+    column-gap: 14px;
+  }
+}
+@container vm-page (max-width: 1240px) {
+  .ve-say {
+    font-size: 21px;
+  }
+  .ve-pos > section {
+    padding-inline: 18px;
+  }
+  .ve-levels {
+    grid-template-columns: minmax(88px, auto) 48px 1fr 1fr;
+    column-gap: 10px;
+  }
+}
+@container vm-page (max-width: 1000px) {
+  .ve-pos {
+    grid-template-columns: 1fr 1fr;
+    row-gap: 18px;
+  }
+  .ve-pos > section:first-child {
+    grid-column: 1 / -1;
+    padding: 0;
+  }
+  .ve-pos > section:nth-child(2) {
+    padding-inline-start: 0;
+    border-inline-start: 0;
+  }
+  .ve-grid {
+    grid-template-columns: 10px minmax(0, 1fr) 240px 150px 186px;
+  }
+  .ve-list[data-picking] .ve-grid {
+    grid-template-columns: 17px 10px minmax(0, 1fr) 220px 140px 186px;
+  }
+  .ve-health {
+    display: none;
+  }
+}
+/* 放不下一行时每台一张卡，信息不减少 */
+@container vm-page (max-width: 880px) {
+  .ve-gh .col {
+    display: none;
+  }
+  .ve-gh.ve-grid,
+  .ve-list[data-picking] .ve-gh.ve-grid {
+    display: flex;
+    column-gap: 10px;
+  }
+  .ve-row.ve-grid,
+  .ve-list[data-picking] .ve-row.ve-grid {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 12px 20px;
+    padding: 12px 16px;
+  }
+  .ve-row > .mark {
+    position: absolute;
+    inset-inline-start: 20px;
+    top: 36px;
+  }
+  .ve-row > .pick {
+    position: absolute;
+    inset-inline-end: 16px;
+    top: 14px;
+  }
+  .ve-list[data-picking] .ve-who {
+    padding-inline-end: 32px;
+  }
+  .ve-row > .ve-who,
+  .ve-row > .quota,
+  .ve-row > .ve-ops,
+  .ve-row > .extra {
+    grid-column: 1 / -1;
+  }
+  .ve-who {
+    padding: 0;
+  }
+  .ve-who .l2 {
+    flex-wrap: wrap;
+    gap: 0 8px;
+  }
+  .ve-reason {
+    white-space: normal;
+  }
+  .ve-rest {
+    flex: 0 1 auto;
+    height: auto;
+  }
+  .ve-rest::before {
+    display: none;
+  }
+  .ve-health {
+    display: block;
+  }
+}
+@container vm-page (max-width: 760px) {
+  .ve-head {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 10px 12px;
+  }
+  .ve-head h1 {
+    font-size: 19px;
+  }
+  .ve-head .live {
+    font-size: 12px;
+  }
+  .ve-head .sync,
+  .ve-head .hint,
+  .ve-head .tx {
+    display: none;
+  }
+  .ve-head .live > span + span {
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+  .ve-head .acts {
+    grid-row: 1;
+    grid-column: 3;
+  }
+  .ve-head .acts > * {
+    width: 40px;
+    height: 40px;
+  }
+  .ve-head .mode {
+    grid-column: 1 / -1;
+    margin: 0;
+  }
+  .ve-head .mode > .ve-seg {
+    display: grid;
+    flex: 1;
+    grid-template-columns: 1fr 1fr;
+  }
+  .ve-head .mode button {
+    justify-content: center;
+    height: 40px;
+  }
+  .ve-tool .find,
+  .ve-tool .opts {
+    width: 100%;
+  }
+  .ve-tool .opts {
+    margin: 0;
+  }
+  .ve-tool .find > input {
+    height: 44px;
+  }
+  .ve-tool .find > svg {
+    top: 14px;
+  }
+  .ve-tool .find > kbd {
+    display: none;
+  }
+}
+@container vm-page (max-width: 640px) {
+  .ve-tabs {
+    gap: 0 12px;
+  }
+  .ve-tab {
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 2px 6px;
+  }
+  .ve-tab .nm {
+    grid-row: 2;
+    grid-column: 1 / -1;
+    font-size: 12.5px;
+  }
+  .ve-tab .ct {
+    grid-row: 1;
+    grid-column: 2;
+    font-size: 18px;
+    text-align: end;
+  }
+  .ve-tab .at {
+    display: none;
+  }
+  .ve-pos {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 16px 0;
+  }
+  .ve-pos > section + section {
+    padding: 14px 0 0;
+    border-inline-start: 0;
+    border-top: 1px solid var(--hairline);
+  }
+  .ve-focus {
+    justify-content: space-between;
+    width: 100%;
+    min-height: 44px;
+    border-radius: 12px;
+  }
+}
+@media (max-width: 640px) {
+  .ve-drawer > button {
+    top: calc(18px + env(safe-area-inset-top, 0px));
+  }
+  .ve-drawer > header {
+    padding: 12px 48px 12px 16px;
+  }
+  .ve-body {
+    padding-inline: 16px;
+  }
+  .ve-foot {
+    padding: 10px 16px;
+  }
+  .ve-foot > button {
+    height: 44px;
+  }
+  .ve-acts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ve-acts > button {
+    height: 44px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ve-cmp i {
+    transition: none;
+  }
+}
+@media (forced-colors: active) {
+  .ve-mk,
+  .ve-fill,
+  .ve-dist i,
+  .ve-tr i {
+    forced-color-adjust: none;
+  }
+}

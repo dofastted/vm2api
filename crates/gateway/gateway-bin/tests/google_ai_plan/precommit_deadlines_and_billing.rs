@@ -433,10 +433,12 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
     use http_body_util::StreamBody;
     use hyper::body::Frame;
 
+    #[derive(Clone)]
     struct SlowBillingAuthStore {
-        keys: Mutex<HashMap<String, ApiKeyAuthRecord>>,
-        overlay_req_used: Mutex<HashMap<String, i64>>,
-        persisted_req_used: Mutex<HashMap<String, i64>>,
+        keys: Arc<Mutex<HashMap<String, ApiKeyAuthRecord>>>,
+        overlay_req_used: Arc<Mutex<HashMap<String, i64>>>,
+        persisted_req_used: Arc<Mutex<HashMap<String, i64>>>,
+        reserved: bool,
         active_conc: Arc<AtomicUsize>,
         billing: Arc<Mutex<Vec<BillingDelta>>>,
         billing_done: Arc<AtomicUsize>,
@@ -488,6 +490,19 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
 
     #[async_trait]
     impl AuthStore for SlowBillingAuthStore {
+        async fn reserve_request_quota(
+            &self,
+            key_id: &str,
+            request_id: &str,
+        ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+            assert_eq!(key_id, "ak_capped_slow");
+            assert!(!self.reserved && !request_id.is_empty());
+            Ok(Some(Arc::new(Self {
+                reserved: true,
+                ..self.clone()
+            })))
+        }
+
         async fn authenticate_api_key(
             &self,
             raw_key: &str,
@@ -517,6 +532,7 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
             ))
         }
         fn stage_billing_overlay(&self, delta: &BillingDelta) -> bool {
+            assert_eq!(self.reserved, delta.api_key_id.as_str() == "ak_capped_slow");
             let mut map = self.overlay_req_used.lock().unwrap();
             *map.entry(delta.api_key_id.to_string()).or_insert(0) += delta.requests as i64;
             true
@@ -576,6 +592,7 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
                         hits.fetch_add(1, Ordering::SeqCst);
                         let bytes = req.into_body().collect().await.unwrap().to_bytes();
                         let body_s = String::from_utf8_lossy(&bytes);
+                        assert!(body_s.contains("SYN_PLAN_INJECTED_123"));
                         let sse = if body_s.contains("fast-failed-with-usage") {
                             concat!(
                                 "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i-fail\",\"status\":\"failed\",\"usage\":{\"total_input_tokens\":18,\"total_output_tokens\":4}}}\n\n",
@@ -583,7 +600,11 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
                             )
                         } else {
                             concat!(
-                                "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i-ok\",\"status\":\"completed\",\"outputs\":[{\"type\":\"text\",\"text\":\"ok\"}],\"usage\":{\"total_input_tokens\":40,\"total_output_tokens\":10}}}\n\n",
+                                "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought_summary\",\"content\":{\"text\":\"think SYN_PLAN_\"}}}\n\n",
+                                "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought_summary\",\"content\":{\"text\":\"INJECTED_123\"}}}\n\n",
+                                "data: {\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"text\",\"text\":\"SYN_PLAN_\"}}\n\n",
+                                "data: {\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"text\",\"text\":\"INJECTED_123 ok\"}}\n\n",
+                                "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i-ok\",\"status\":\"completed\",\"outputs\":[{\"type\":\"text\",\"text\":\"SYN_PLAN_INJECTED_123 ok\"}],\"usage\":{\"total_input_tokens\":40,\"total_cached_tokens\":12,\"total_output_tokens\":10,\"total_tokens\":50}}}\n\n",
                                 "data: [DONE]\n\n"
                             )
                         };
@@ -613,8 +634,14 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
                 "max_account_switches": 0,
                 "total_retry_deadline_ms": 350
             },
+            "compatibility": {
+                "craggemini_persona_preset":"official_full",
+                "craggemini_usage_passthrough_presets":{"official_full":true}
+            },
             "gemini": {
                 "official_forward": {
+                    "system_prompt_mode":"append",
+                    "system_prompt_text":"SYN_PLAN_INJECTED_123",
                     "enabled": true,
                     "base_url": format!("http://127.0.0.1:{port}/v1beta"),
                     "header_timeout_ms": 5000,
@@ -655,9 +682,10 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
         },
     );
     let auth_store: Arc<dyn AuthStore> = Arc::new(SlowBillingAuthStore {
-        keys: Mutex::new(keys),
-        overlay_req_used: Mutex::new(HashMap::new()),
-        persisted_req_used: Mutex::new(HashMap::new()),
+        keys: Arc::new(Mutex::new(keys)),
+        overlay_req_used: Arc::default(),
+        persisted_req_used: Arc::default(),
+        reserved: false,
         active_conc: Arc::clone(&active_conc),
         billing: Arc::clone(&billing),
         billing_done: Arc::clone(&billing_done),
@@ -755,6 +783,8 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
                 .method(Method::POST)
                 .uri("/v1/google-ai-plan/v1beta/interactions:createPerUserQuota")
                 .header("authorization", "Bearer sk-slow-billing")
+                .header("x-request-id", "reused-public-id")
+                .header("x-kin-ingress-id", "spoofed")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
@@ -787,6 +817,8 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
                 .method(Method::POST)
                 .uri("/v1/google-ai-plan/v1beta/interactions:createPerUserQuota")
                 .header("authorization", "Bearer sk-slow-billing")
+                .header("x-request-id", "reused-public-id")
+                .header("x-kin-ingress-id", "spoofed")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
@@ -816,10 +848,31 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
     assert_eq!(resp2.status(), StatusCode::OK);
     let resp1 = req1_fut.await.unwrap();
     assert_eq!(resp1.status(), StatusCode::OK);
+    for resp in [&resp1, &resp2] {
+        assert_eq!(resp.headers()["x-request-id"], "reused-public-id");
+        assert!(!resp.headers().contains_key("x-vm2api-request-id"));
+        assert_ne!(resp.headers()["x-kin-ingress-id"], "spoofed");
+        assert_ne!(resp.headers()["x-kin-ingress-id"], "reused-public-id");
+        assert!(
+            log_sink.usage.lock().unwrap().iter().any(|row| {
+                row.request_id == resp.headers()["x-kin-ingress-id"].to_str().unwrap()
+            })
+        );
+    }
+    assert_ne!(
+        resp1.headers()["x-kin-ingress-id"],
+        resp2.headers()["x-kin-ingress-id"]
+    );
     assert!(t1.elapsed() < std::time::Duration::from_millis(900));
     assert_eq!(active_conc.load(Ordering::SeqCst), 0);
     assert_eq!(engine.health().active_leases, 0);
     assert_eq!(log_sink.usage.lock().unwrap().len(), 2);
+    let body = resp1.into_body().collect().await.unwrap().to_bytes();
+    let answer: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(answer["usage"]["total_input_tokens"], 35);
+    assert_eq!(answer["usage"]["total_cached_tokens"], 7);
+    assert_eq!(answer["usage"]["total_tokens"], 45);
+    assert!(!answer.to_string().contains("SYN_PLAN_"));
 
     // Both detached billing tasks are still blocked and tracked by HandoverCoordinator::wait_inflight_drain!
     assert_eq!(handover.in_flight_count(), 2);
@@ -910,6 +963,7 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
                 .method(Method::POST)
                 .uri("/v1/google-ai-plan/v1beta/interactions:createPerUserQuota")
                 .header("authorization", "Bearer sk-slow-billing")
+                .header("x-request-id", "stream-public-id")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
@@ -924,13 +978,28 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
         .await
         .unwrap();
     assert_eq!(stream_resp.status(), StatusCode::OK);
+    assert_eq!(stream_resp.headers()["x-request-id"], "stream-public-id");
+    assert_eq!(
+        stream_resp.headers()["x-vm2api-request-id"],
+        "stream-public-id"
+    );
+    assert_ne!(
+        stream_resp.headers()["x-kin-ingress-id"],
+        "stream-public-id"
+    );
     let stream_bytes = stream_resp.into_body().collect().await.unwrap().to_bytes();
     assert!(
         t_stream.elapsed() < std::time::Duration::from_millis(300),
         "slow billing delayed streaming SSE EOF: {:?}",
         t_stream.elapsed()
     );
-    assert!(String::from_utf8_lossy(&stream_bytes).contains("interaction.completed"));
+    let visible = String::from_utf8_lossy(&stream_bytes);
+    assert!(visible.contains("interaction.completed") && visible.contains("think"));
+    assert!(
+        visible.contains("\"total_input_tokens\":35")
+            && visible.contains("\"total_cached_tokens\":7")
+    );
+    assert!(!visible.contains("SYN_PLAN_") && !visible.contains("INJECTED_123"));
     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
     assert_eq!(active_conc.load(Ordering::SeqCst), 0);
     assert_eq!(engine.health().active_leases, 0);
@@ -993,14 +1062,14 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
     assert_eq!(
         recorded
             .iter()
-            .filter(|d| d.tokens_in == 40 && d.tokens_out == 10)
+            .filter(|d| d.tokens_in == 28 && d.cache_read == 7 && d.tokens_out == 10)
             .count(),
         4
     );
     assert!(
         recorded
             .iter()
-            .any(|d| d.tokens_in == 18 && d.tokens_out == 4)
+            .any(|d| d.tokens_in == 13 && d.tokens_out == 4)
     );
     assert_eq!(
         recorded

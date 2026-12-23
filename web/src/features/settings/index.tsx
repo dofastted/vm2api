@@ -1,812 +1,435 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useParams } from '@tanstack/react-router'
-import { VIEW_TITLES } from '@/config/nav'
-import type { NotifyConfig } from '@/types/panel-routing'
-import type { QuotaTierPolicy } from '@/types/panel-vm'
-import { toast } from 'sonner'
-import { cn } from '@/lib/utils'
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react'
+import { useQuery } from '@tanstack/react-query'
+import { useBlocker, useParams } from '@tanstack/react-router'
+import { CircleCheck, ShieldOff, TriangleAlert } from 'lucide-react'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { PageHeader } from '@/components/page-header'
 import { QueryGate } from '@/components/query-gate'
-import { dashboardQueryOptions } from '@/features/overview/queries'
-import { flushStepperCommits } from '@/features/settings/int-input'
+import { proxiesQueryOptions } from '@/features/proxies/queries'
+import { CapacityApply } from './capacity-apply'
+import { GroupCard, GroupRows, MoreGroup } from './fields'
 import {
-  SETTINGS_TAB_LABELS,
-  settingsTabId,
-} from '@/features/settings/navigation'
-import {
+  backupConfigQueryOptions,
+  geminiConfigQueryOptions,
   geminiDaemonStatusQueryOptions,
-  healthProbeQueryOptions,
-  notifyQueryOptions,
-  outboundProfileQueryOptions,
+  googleAiPlanStatusQueryOptions,
   routingQueryOptions,
-  updatePanelRouting,
-} from '@/features/settings/queries'
+} from './queries'
 import {
-  buildRoutingSavePayload,
-  changedRoutingSections,
-  computePendingCards,
-  computeSettingsBlockedReason,
-  dirtySettingsTabLabels,
-  settingsSaveToast,
-} from '@/features/settings/routing-draft'
-import { SaveBar } from '@/features/settings/save-bar'
-import { SettingsNav } from '@/features/settings/settings-nav'
-import { SettingsSkeleton } from '@/features/settings/settings-skeleton'
-import { uploadIntervalOf } from '@/features/settings/telemetry-interval'
+  CAPACITY_ROOT,
+  SCOPES,
+  extraPaths,
+  findRow,
+  isRecord,
+  leafRows,
+  type ScopeId,
+  type SettingPage,
+  type SettingScope,
+  type VendorId,
+} from './registry'
+import { SettingsBar } from './settings-bar'
+import { SettingsContext, type SettingsStore } from './settings-context'
+import {
+  buildRequests,
+  crossFieldProblem,
+  currentValue,
+  getIn,
+  pruneDraft,
+  requestKind,
+  withChange,
+  withPreset,
+  withoutSaved,
+  type Draft,
+  type Invalid,
+  type Obj,
+  type OwnSource,
+  type ServerDocs,
+} from './settings-model'
+import {
+  PageNav,
+  ScopeMark,
+  VendorRow,
+  findSettingsPage,
+  settingsTab,
+} from './settings-shell'
+import { SettingsSkeleton } from './settings-skeleton'
+import './settings.css'
+import { SlotLoading } from './slots'
+import { useSettingsSave } from './use-settings-save'
 
-const AboutPane = lazy(() =>
-  import('@/features/settings/about-pane').then((m) => ({
-    default: m.AboutPane,
-  }))
+const ProbePanel = lazy(() =>
+  import('./pick-slots').then((m) => ({ default: m.ProbePanel }))
 )
-const BackupPane = lazy(() =>
-  import('@/features/settings/backup-pane').then((m) => ({
-    default: m.BackupPane,
-  }))
+const HostProcesses = lazy(() =>
+  import('./host-panel').then((m) => ({ default: m.HostProcesses }))
 )
-const GeminiConfigPane = lazy(() =>
-  import('@/features/settings/gemini-config-pane').then((m) => ({
-    default: m.GeminiConfigPane,
-  }))
-)
-const GeminiInstallPane = lazy(() =>
-  import('@/features/settings/gemini-install-pane').then((m) => ({
-    default: m.GeminiInstallPane,
-  }))
-)
-const HealthPane = lazy(() =>
-  import('@/features/settings/health-pane').then((m) => ({
-    default: m.HealthPane,
-  }))
-)
-const LogsPane = lazy(() =>
-  import('@/features/settings/logs-pane').then((m) => ({
-    default: m.LogsPane,
-  }))
-)
-const NotifyPane = lazy(() =>
-  import('@/features/settings/notify-pane').then((m) => ({
-    default: m.NotifyPane,
-  }))
-)
-const OfficialCcSettingsPane = lazy(() =>
-  import('@/features/settings/official-cc-pane').then((m) => ({
-    default: m.OfficialCcSettingsPane,
-  }))
-)
-const OpenaiPane = lazy(() =>
-  import('@/features/settings/openai-pane').then((m) => ({
-    default: m.OpenaiPane,
-  }))
-)
-const PoolPane = lazy(() =>
-  import('@/features/settings/pool-pane').then((m) => ({
-    default: m.PoolPane,
-  }))
-)
-const QuotaTierPane = lazy(() =>
-  import('@/features/settings/quota-tier-pane').then((m) => ({
-    default: m.QuotaTierPane,
-  }))
-)
-const RequestSizePane = lazy(() =>
-  import('@/features/settings/quota-tier-pane').then((m) => ({
-    default: m.RequestSizePane,
-  }))
-)
-const Socks5Pane = lazy(() =>
-  import('@/features/settings/socks5-pane').then((m) => ({
-    default: m.Socks5Pane,
-  }))
-)
-const StickyPane = lazy(() =>
-  import('@/features/settings/sticky-pane').then((m) => ({
-    default: m.StickyPane,
-  }))
-)
-const TelemetryPane = lazy(() =>
-  import('@/features/settings/telemetry-pane').then((m) => ({
-    default: m.TelemetryPane,
-  }))
-)
-const ProtocolPane = lazy(() =>
-  import('./protocol-pane').then((m) => ({ default: m.ProtocolPane }))
-)
-const RedactionPane = lazy(() =>
-  import('./redaction-pane').then((m) => ({ default: m.RedactionPane }))
-)
-const ThinkingSignaturesPane = lazy(() =>
-  import('./thinking-signatures-pane').then((m) => ({
-    default: m.ThinkingSignaturesPane,
-  }))
+const HostMaintenance = lazy(() =>
+  import('./host-panel').then((m) => ({ default: m.HostMaintenance }))
 )
 
-function StaticSettingsSkeleton() {
+const asDoc = (value: unknown): Obj | undefined =>
+  isRecord(value) ? value : undefined
+
+/** 有自己接口的设置，只在用到的页面读取。 */
+function useServerDocs(page: SettingPage) {
+  const sources = new Set(leafRows(page).map((row) => requestKind(row.path)))
+  const uses = (source: OwnSource) => ({ enabled: sources.has(source) })
+  const routing = useQuery(routingQueryOptions())
+  const own = {
+    gemini: useQuery({ ...geminiConfigQueryOptions(), ...uses('gemini') }),
+    forward: useQuery({
+      ...googleAiPlanStatusQueryOptions(),
+      ...uses('forward'),
+    }),
+    proxies: useQuery({ ...proxiesQueryOptions(), ...uses('proxies') }),
+    backup: useQuery({ ...backupConfigQueryOptions(), ...uses('backup') }),
+  }
+  const forward: unknown = own.forward.data
+  const unsupported = isRecord(forward) && forward.supported === false
+  const docs = useMemo<ServerDocs>(
+    () => ({
+      routing: routing.data,
+      gemini: asDoc(own.gemini.data),
+      forward: unsupported ? undefined : asDoc(getIn(forward, ['config'])),
+      proxies: asDoc(getIn(own.proxies.data, ['config'])),
+      backup: asDoc(getIn(own.backup.data, ['config'])),
+    }),
+    [
+      routing.data,
+      own.gemini.data,
+      forward,
+      unsupported,
+      own.proxies.data,
+      own.backup.data,
+    ]
+  )
+  const needed = [
+    routing,
+    ...(Object.keys(own) as OwnSource[])
+      .filter((source) => sources.has(source))
+      .map((source) => own[source]),
+  ]
+  const failed = needed.find((query) => query.error)
+  return {
+    docs,
+    loading: needed.some((query) => query.isPending),
+    error:
+      sources.has('forward') && unsupported
+        ? new Error('当前网关不支持官方转发')
+        : needed.find((query) => query.error && query.data === undefined)
+            ?.error,
+    staleError: failed?.error,
+    retry: () => needed.forEach((query) => void query.refetch()),
+  }
+}
+
+/** 改动或填错的内容在哪一页，提示里要能直接过去。套餐容量的格子由接口决定，在第一页。 */
+function pageOf(scope: SettingScope, path: string): SettingPage {
   return (
-    <div
-      role='status'
-      aria-busy='true'
-      aria-label='正在加载设置'
-      className="[&_[data-slot='skeleton']]:animate-none"
-    >
-      <SettingsSkeleton />
-    </div>
+    scope.pages.find((page) =>
+      leafRows(page).some(
+        (row) =>
+          row.path === path ||
+          (row.t === 'slot' &&
+            row.slot === 'notify-channels' &&
+            extraPaths(scope.id).has(path))
+      )
+    ) ?? scope.pages[0]
+  )
+}
+
+function RedactionStatus({
+  vendor,
+  docs,
+}: {
+  vendor: VendorId
+  docs: ServerDocs
+}) {
+  const live = getIn(docs.routing, ['redaction_runtime', vendor])
+  if (!isRecord(live)) return null
+  if (live.enabled !== true) {
+    return (
+      <span className='set-status'>
+        <ShieldOff aria-hidden />
+        内容脱敏未开启
+      </span>
+    )
+  }
+  return live.active === true ? (
+    <span className='set-status' data-tone='ok'>
+      <CircleCheck aria-hidden />
+      正在保护 {SCOPES.find((scope) => scope.id === vendor)?.label} 请求
+    </span>
+  ) : (
+    <span className='set-status' data-tone='warn'>
+      <TriangleAlert aria-hidden />
+      已开启，还没准备好
+    </span>
+  )
+}
+
+function HostStatus() {
+  const { data } = useQuery(geminiDaemonStatusQueryOptions())
+  if (!data) return null
+  const ready = data.shards.filter((shard) => shard.ready).length
+  return data.available && ready ? (
+    <span className='set-status' data-tone='ok'>
+      <CircleCheck aria-hidden />
+      {ready} 个进程运行中
+    </span>
+  ) : (
+    <span className='set-status' data-tone='warn'>
+      <TriangleAlert aria-hidden />
+      {data.available ? '没有运行中的进程' : '宿主没有连接'}
+    </span>
+  )
+}
+
+function PageBody({ page }: { page: SettingPage }) {
+  return (
+    <>
+      <div className='set-sheet'>
+        {page.basic.map((group) => (
+          <GroupCard key={group.title} title={group.title} note={group.note}>
+            <GroupRows group={group} />
+          </GroupCard>
+        ))}
+        {page.panel ? (
+          <Suspense fallback={<SlotLoading />}>
+            {page.panel === 'probe' ? <ProbePanel /> : <HostProcesses />}
+          </Suspense>
+        ) : null}
+      </div>
+      {page.more.length ? (
+        <section className='set-more'>
+          <h3>详细设置</h3>
+          {page.more.map((group) => (
+            <MoreGroup key={group.title} group={group} />
+          ))}
+        </section>
+      ) : null}
+      {page.panel === 'host' ? (
+        <div className='set-more'>
+          <Suspense fallback={<SlotLoading />}>
+            <HostMaintenance />
+          </Suspense>
+        </div>
+      ) : null}
+    </>
   )
 }
 
 export function SettingsPage() {
-  const { tab: raw } = useParams({ from: '/_authenticated/settings/$tab' })
-  const tab = settingsTabId(raw)
-  const routing = useQuery(routingQueryOptions())
-  const qc = useQueryClient()
-  const [draft, setDraftState] = useState<Record<string, unknown>>({})
-  const draftRef = useRef(draft)
-  draftRef.current = draft
-  const setDraft = useCallback(
-    (updater: React.SetStateAction<Record<string, unknown>>) => {
-      const next =
-        typeof updater === 'function' ? updater(draftRef.current) : updater
-      draftRef.current = next
-      setDraftState(next)
-    },
-    []
-  )
-  const [discardKey, setDiscardKey] = useState(0)
-  const hydrated = useRef(false)
-  const serverSnapshot = useRef<Record<string, unknown> | null>(null)
-  const acceptNextServer = useRef(false)
-  useEffect(() => {
-    if (!routing.data) return
-    const next = routing.data
-    const shouldAccept = acceptNextServer.current
-    acceptNextServer.current = false
-    const previousSnapshot = serverSnapshot.current
-    const wasHydrated = hydrated.current
-    setDraft((current) => {
-      const clean =
-        previousSnapshot === null ||
-        changedRoutingSections(current, previousSnapshot).size === 0
-      if (!wasHydrated || clean || shouldAccept) return next
-      return current
-    })
-    serverSnapshot.current = next
-    hydrated.current = true
-  }, [routing.data, setDraft])
-
-  const save = useMutation({
-    mutationFn: async () => {
-      const { body, changedSections, telemetryOptIn } = buildRoutingSavePayload(
-        draftRef.current,
-        routing.data
-      )
-      const saved = await updatePanelRouting(body)
-      return { saved, changedSections, telemetryOptIn }
-    },
-    onSuccess: async ({ saved, changedSections, telemetryOptIn }) => {
-      const notice = settingsSaveToast({
-        changedSections,
-        telemetryOptIn,
-        saved,
-      })
-      if (notice.level === 'warning') {
-        toast.warning(notice.message)
-      } else {
-        toast.success(notice.message)
-      }
-      acceptNextServer.current = true
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: routingQueryOptions().queryKey }),
-        qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
-        qc.invalidateQueries({
-          queryKey: outboundProfileQueryOptions().queryKey,
-        }),
-        ...(changedSections.has('notify')
-          ? [qc.invalidateQueries({ queryKey: notifyQueryOptions().queryKey })]
-          : []),
-        ...(changedSections.has('gemini')
-          ? [
-              qc.invalidateQueries({
-                queryKey: geminiDaemonStatusQueryOptions().queryKey,
-              }),
-            ]
-          : []),
-        ...(changedSections.has('health_probe')
-          ? [
-              qc.invalidateQueries({
-                queryKey: healthProbeQueryOptions().queryKey,
-              }),
-            ]
-          : []),
-      ])
-    },
-    onError: (error: Error) => toast.error(protocolFollowError(error.message)),
+  const params = useParams({ strict: false })
+  const { scope, page } = findSettingsPage(params.tab ?? '')
+  const { docs, loading, error, staleError, retry } = useServerDocs(page)
+  const [edits, setDraft] = useState<Draft>({})
+  const [invalid, setInvalid] = useState<Invalid>({})
+  const [applying, setApplying] = useState<VendorId | null>(null)
+  // 服务器的值变了以后，已经一致的不再算改动。
+  const draft = useMemo(() => pruneDraft(edits, docs), [edits, docs])
+  const saver = useSettingsSave({
+    onSaved: (id, saved) =>
+      setDraft((current) => withoutSaved(current, id, saved)),
+    onCapacitySaved: (id) => setApplying(id as VendorId),
   })
-  const sticky = (draft.sticky as Record<string, unknown> | undefined) || {}
-  const pool = (draft.pool as Record<string, unknown> | undefined) || {}
-  const failover = (draft.failover as Record<string, unknown> | undefined) || {}
-  const quota = (draft.quota as Record<string, unknown> | undefined) || {}
-  const logging = (draft.logging as Record<string, unknown> | undefined) || {}
-  const inference =
-    (draft.inference as Record<string, unknown> | undefined) || {}
-  const changedSections = changedRoutingSections(draft, routing.data)
-  const dirty =
-    routing.data != null &&
-    Object.keys(draft).length > 0 &&
-    changedSections.size > 0
-  const pendingCards = computePendingCards(draft, routing.data)
-  const saveBlockedReason = dirty
-    ? computeSettingsBlockedReason(draft, changedSections)
-    : undefined
-  const isNonRoutingTab =
-    tab === 'socks5' || tab === 'backup' || tab === 'about' || tab === 'gemini'
-  const dirtyLabels = dirty ? dirtySettingsTabLabels(draft, routing.data) : []
-  const saveBarSummary = dirty
-    ? isNonRoutingTab ||
-      dirtyLabels.length > 1 ||
-      (dirtyLabels.length === 1 && dirtyLabels[0] !== SETTINGS_TAB_LABELS[tab])
-      ? `有未保存的设置更改（${dirtyLabels.join('、')}）`
-      : '有未保存的更改'
-    : undefined
-  const showSaveBar = dirty
-  const maxBodyMib =
-    typeof routing.data?.max_body_mib === 'number'
-      ? routing.data.max_body_mib
-      : typeof routing.data?.max_body_bytes === 'number'
-        ? Math.floor(routing.data.max_body_bytes / (1024 * 1024))
-        : undefined
 
-  const discard = () => {
-    const next = routing.data ?? {}
-    setDraft(next)
-    serverSnapshot.current = next
-    hydrated.current = true
-    setDiscardKey((k) => k + 1)
+  const cross = crossFieldProblem(docs, draft, scope.id)
+  const pending = (id: ScopeId) => [
+    ...new Set([
+      ...Object.keys(draft[id] ?? {}),
+      ...Object.keys(invalid[id] ?? {}),
+    ]),
+  ]
+  const setProblem = (path: string, problem?: { message: string }) =>
+    setInvalid((all) => {
+      const { [path]: _old, ...rest } = all[scope.id] ?? {}
+      return {
+        ...all,
+        [scope.id]: problem ? { ...rest, [path]: problem } : rest,
+      }
+    })
+
+  const store: SettingsStore = {
+    scope: scope.id,
+    docs,
+    draft,
+    saving: saver.saving === scope.id,
+    result: saver.results[scope.id],
+    value: (path) => currentValue(docs, draft, scope.id, path),
+    isChanged: (path) => path in (draft[scope.id] ?? {}),
+    problem: (path) =>
+      invalid[scope.id]?.[path] ?? (cross?.path === path ? cross : undefined),
+    hasProblem: (prefix) =>
+      Object.keys(invalid[scope.id] ?? {}).some((path) =>
+        path.startsWith(prefix)
+      ),
+    change: (path, value, message) => {
+      saver.clear(scope.id)
+      setDraft((current) => withChange(current, docs, scope.id, path, value))
+      setProblem(path, message ? { message } : undefined)
+    },
+    reject: (path, problem) => {
+      saver.clear(scope.id)
+      setDraft((current) => {
+        const { [path]: _old, ...rest } = current[scope.id] ?? {}
+        return { ...current, [scope.id]: rest }
+      })
+      setProblem(path, problem)
+    },
+    applyPreset: (preset) => {
+      saver.clear(scope.id)
+      setDraft((current) =>
+        withPreset(current, docs, scope.id as VendorId, preset)
+      )
+      setInvalid((all) => ({
+        ...all,
+        [scope.id]: Object.fromEntries(
+          Object.entries(all[scope.id] ?? {}).filter(
+            ([path]) => !path.startsWith(`${CAPACITY_ROOT}.`)
+          )
+        ),
+      }))
+    },
   }
 
-  const { isPending: isSaving, mutate: saveMutate } = save
-  const triggerSave = useCallback(() => {
-    flushStepperCommits()
-    const currentDraft = draftRef.current
-    const nextChanged = changedRoutingSections(currentDraft, routing.data)
-    const nextDirty =
-      routing.data != null &&
-      Object.keys(currentDraft).length > 0 &&
-      nextChanged.size > 0
-    const nextBlocked = nextDirty
-      ? computeSettingsBlockedReason(currentDraft, nextChanged)
-      : undefined
-    if (!nextDirty || isSaving || !!nextBlocked) return
-    saveMutate()
-  }, [routing.data, isSaving, saveMutate])
-
-  const saveShortcutRef = useRef(triggerSave)
-  saveShortcutRef.current = triggerSave
-
-  // Ctrl/Cmd+S = 保存。设置页里浏览器的「保存网页」永远不是本意，直接拦。
+  const wrong = Object.keys(invalid[scope.id] ?? {})
+  const changes = draft[scope.id] ?? {}
+  const canSave =
+    !loading &&
+    !wrong.length &&
+    !cross &&
+    !saver.saving &&
+    Object.keys(changes).length > 0
+  const save = () => {
+    if (!canSave) return
+    void saver.save(scope.id, buildRequests(docs, draft, scope.id), changes)
+  }
+  const onShortcut = useRef(save)
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey) || e.key !== 's') return
-      e.preventDefault()
-      saveShortcutRef.current()
+    onShortcut.current = save
+  })
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey) || event.key !== 's') return
+      event.preventDefault()
+      onShortcut.current()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
+  const unsaved = SCOPES.filter((item) => pending(item.id).length)
+  const dirty = unsaved.length > 0
+  useEffect(() => {
+    if (!dirty) return
+    const onLeave = (event: BeforeUnloadEvent) => event.preventDefault()
+    window.addEventListener('beforeunload', onLeave)
+    return () => window.removeEventListener('beforeunload', onLeave)
+  }, [dirty])
+  // 在设置页内部换厂牌、换页时改动都留着，只拦离开设置页。
+  const blocker = useBlocker({
+    shouldBlockFn: ({ next }) =>
+      dirty && !/^\/settings(\/|$)/.test(next.pathname),
+    enableBeforeUnload: false,
+    withResolver: true,
+  })
+
+  const title =
+    scope.id === 'system' ? page.label : `${scope.label} ${page.label}`
   return (
-    <PageHeader
-      title={VIEW_TITLES.settings}
-      description={
-        tab === 'quota'
-          ? 'Claude 配额闸线、同时请求数、RPM 和每日新会话闸门。GPT 配额在 OpenAI 页，请求体上限在共享配置。个人自用引导会把闸关掉并拉到上限；这里仍可再改。'
-          : tab === 'openai'
-            ? 'GPT 传输、准入、配额与客户端画像。全局 WebSocket 只作用于推理，不影响终端或集群。'
-            : tab === 'gemini-config'
-              ? 'Gemini 入口准入、CRAGGemini 单进程分片接管、并发调度、性能配置与故障保护。宿主安装与升级在「Gemini 维护」页。'
-              : tab === 'logs'
-                ? '设置请求日志的记录模式、保留天数与 Debug 载荷上限。逐条记录在日志页查看。'
-                : undefined
-      }
-    >
-      <div className='@2xl/content:grid @2xl/content:grid-cols-[10.5rem_1fr] @2xl/content:gap-8'>
-        <SettingsNav active={tab} />
-        <div
-          className={cn(
-            'mt-4 min-w-0 @2xl/content:mt-0',
-            showSaveBar && 'pb-16'
-          )}
-        >
-          <QueryGate
-            loading={!isNonRoutingTab && routing.isLoading}
-            error={isNonRoutingTab ? null : routing.error}
-            skeleton={<StaticSettingsSkeleton />}
-          >
-            <Suspense fallback={<StaticSettingsSkeleton />}>
-              <div
-                key={`${tab}:${discardKey}`}
-                className='animate-settings-pane-in space-y-3'
-              >
-                {tab === 'sticky' ? (
-                  <StickyPane
-                    value={sticky}
-                    saving={save.isPending}
-                    pending={dirty}
-                    pendingCards={pendingCards.sticky}
-                    onChange={(patch) =>
-                      setDraft((current) => ({
-                        ...current,
-                        sticky: {
-                          ...((current.sticky as Record<string, unknown>) ||
-                            {}),
-                          ...patch,
-                        },
-                      }))
-                    }
-                  />
+    <PageHeader title='设置' className='set-ed set-page grow'>
+      <SettingsContext value={store}>
+        <div data-scope={scope.id}>
+          <VendorRow
+            current={scope.id}
+            pageId={page.id}
+            unsaved={(id) => pending(id).length > 0}
+          />
+          <div className='set-body'>
+            <PageNav scope={scope} pageId={page.id} />
+            <div className='min-w-0'>
+              <div className='set-title'>
+                <ScopeMark scope={scope.id} />
+                <h2>{title}</h2>
+                {page.status === 'redaction' && scope.id !== 'system' ? (
+                  <RedactionStatus vendor={scope.id} docs={docs} />
                 ) : null}
-                {tab === 'pool' ? (
-                  <div className='space-y-4'>
-                    <PoolPane
-                      pool={pool}
-                      failover={failover}
-                      inference={inference}
-                      saving={save.isPending}
-                      pending={dirty}
-                      pendingCards={pendingCards.pool}
-                      onPoolChange={(patch) =>
-                        setDraft((current) => ({
-                          ...current,
-                          pool: {
-                            ...((current.pool as Record<string, unknown>) ||
-                              {}),
-                            ...patch,
-                          },
-                        }))
-                      }
-                      onFailoverChange={(patch) =>
-                        setDraft((current) => ({
-                          ...current,
-                          failover: {
-                            ...((current.failover as Record<string, unknown>) ||
-                              {}),
-                            ...patch,
-                          },
-                        }))
-                      }
-                      onInferenceChange={(patch) =>
-                        setDraft((current) => ({
-                          ...current,
-                          inference: {
-                            ...((current.inference as Record<
-                              string,
-                              unknown
-                            >) || {}),
-                            ...patch,
-                          },
-                        }))
-                      }
-                    />
-                  </div>
-                ) : null}
-                {tab === 'quota' ? (
-                  <QuotaTierPane
-                    tiers={
-                      (draft.tiers as
-                        Record<string, QuotaTierPolicy> | undefined) || {}
-                    }
-                    quota={quota}
-                    onChange={(tier, next) =>
-                      setDraft((current) => {
-                        const currentTiers =
-                          (current.tiers as
-                            Record<string, QuotaTierPolicy> | undefined) || {}
-                        return {
-                          ...current,
-                          tiers: {
-                            ...currentTiers,
-                            [tier]: {
-                              ...(currentTiers[tier] || {}),
-                              ...next,
-                            },
-                          },
-                        }
-                      })
-                    }
-                    onQuotaChange={(patch) =>
-                      setDraft((current) => {
-                        const currentQuota =
-                          (current.quota as Record<string, unknown>) || {}
-                        const currentWeekly =
-                          (currentQuota.weekly_split as
-                            Record<string, unknown> | undefined) || {}
-                        const currentDaily =
-                          (currentQuota.daily_session_gate as
-                            Record<string, unknown> | undefined) || {}
-                        const patchDaily =
-                          patch.daily_session_gate &&
-                          typeof patch.daily_session_gate === 'object' &&
-                          !Array.isArray(patch.daily_session_gate)
-                            ? (patch.daily_session_gate as Record<
-                                string,
-                                unknown
-                              >)
-                            : null
-                        const currentDailyLimits =
-                          (currentDaily.tier_limits as
-                            Record<string, unknown> | undefined) || {}
-                        const patchDailyLimits =
-                          patchDaily?.tier_limits &&
-                          typeof patchDaily.tier_limits === 'object' &&
-                          !Array.isArray(patchDaily.tier_limits)
-                            ? (patchDaily.tier_limits as Record<
-                                string,
-                                unknown
-                              >)
-                            : null
-                        const currentHourlyLimits =
-                          (currentDaily.hourly_tier_limits as
-                            Record<string, unknown> | undefined) || {}
-                        const patchHourlyLimits =
-                          patchDaily?.hourly_tier_limits &&
-                          typeof patchDaily.hourly_tier_limits === 'object' &&
-                          !Array.isArray(patchDaily.hourly_tier_limits)
-                            ? (patchDaily.hourly_tier_limits as Record<
-                                string,
-                                unknown
-                              >)
-                            : null
-                        return {
-                          ...current,
-                          quota: {
-                            ...currentQuota,
-                            ...patch,
-                            ...(patch.weekly_split
-                              ? {
-                                  weekly_split: {
-                                    ...currentWeekly,
-                                    ...(patch.weekly_split as Record<
-                                      string,
-                                      unknown
-                                    >),
-                                  },
-                                }
-                              : {}),
-                            ...(patchDaily
-                              ? {
-                                  daily_session_gate: {
-                                    ...currentDaily,
-                                    ...patchDaily,
-                                    ...(patchDailyLimits
-                                      ? {
-                                          tier_limits: {
-                                            ...currentDailyLimits,
-                                            ...patchDailyLimits,
-                                          },
-                                        }
-                                      : {}),
-                                    ...(patchHourlyLimits
-                                      ? {
-                                          hourly_tier_limits: {
-                                            ...currentHourlyLimits,
-                                            ...patchHourlyLimits,
-                                          },
-                                        }
-                                      : {}),
-                                  },
-                                }
-                              : {}),
-                          },
-                        }
-                      })
-                    }
-                    saving={save.isPending}
-                    pending={dirty}
-                    pendingCards={pendingCards.quota}
-                  />
-                ) : null}
-                {tab === 'request-size' ? (
-                  <RequestSizePane
-                    failover={failover}
-                    maxBodyMib={maxBodyMib}
-                    onFailoverChange={(patch) =>
-                      setDraft((current) => ({
-                        ...current,
-                        failover: {
-                          ...((current.failover as Record<string, unknown>) ||
-                            {}),
-                          ...patch,
-                        },
-                      }))
-                    }
-                    saving={save.isPending}
-                  />
-                ) : null}
-                {tab === 'openai' ? (
-                  <OpenaiPane
-                    websocket={
-                      (draft.websocket as
-                        Record<string, unknown> | undefined) || {}
-                    }
-                    codex={
-                      (draft.codex as Record<string, unknown> | undefined) || {}
-                    }
-                    onWebsocketChange={(next) =>
-                      setDraft((current) => ({ ...current, websocket: next }))
-                    }
-                    onCodexChange={(next) =>
-                      setDraft((current) => ({ ...current, codex: next }))
-                    }
-                    saving={save.isPending}
-                    pending={dirty}
-                    pendingQuotaCards={pendingCards.openai}
-                  />
-                ) : null}
-                {tab === 'gemini-config' ? (
-                  <GeminiConfigPane
-                    value={
-                      (draft.gemini as Record<string, unknown> | undefined) ||
-                      {}
-                    }
-                    onChange={(next) =>
-                      setDraft((current) => ({ ...current, gemini: next }))
-                    }
-                    saving={save.isPending}
-                    pendingCards={pendingCards.gemini}
-                  />
-                ) : null}
-                {tab === 'logs' ? (
-                  <LogsPane
-                    value={logging}
-                    debugCharsFallback={
-                      typeof draft.debug_body_chars_fallback === 'number'
-                        ? draft.debug_body_chars_fallback
-                        : undefined
-                    }
-                    onChange={(next) => setDraft({ ...draft, logging: next })}
-                  />
-                ) : null}
-                {tab === 'init' ? (
-                  <OfficialCcSettingsPane
-                    config={
-                      (draft.official_cc as
-                        Record<string, unknown> | undefined) || {}
-                    }
-                    onChange={(next) =>
-                      setDraft({ ...draft, official_cc: next })
-                    }
-                  />
-                ) : null}
-                {tab === 'protocol' ? (
-                  <ProtocolPane
-                    compat={
-                      (draft.compatibility as
-                        Record<string, unknown> | undefined) || {}
-                    }
-                    inference={inference}
-                    oauth={
-                      (draft.oauth as Record<string, unknown> | undefined) || {}
-                    }
-                    onOauthChange={(next) =>
-                      setDraft((current) => ({ ...current, oauth: next }))
-                    }
-                    onCompatChange={(next) =>
-                      setDraft((current) => ({
-                        ...current,
-                        compatibility: next,
-                      }))
-                    }
-                    onInferenceChange={(patch) =>
-                      setDraft((current) => ({
-                        ...current,
-                        inference: {
-                          ...((current.inference as
-                            Record<string, unknown> | undefined) || {}),
-                          ...patch,
-                        },
-                      }))
-                    }
-                  />
-                ) : null}
-                {tab === 'thinking-signatures' ? (
-                  <ThinkingSignaturesPane
-                    compat={
-                      (draft.compatibility as
-                        Record<string, unknown> | undefined) || {}
-                    }
-                    failover={
-                      (draft.failover as Record<string, unknown> | undefined) ||
-                      {}
-                    }
-                    onChange={(next) =>
-                      setDraft((current) => ({
-                        ...current,
-                        compatibility: next,
-                      }))
-                    }
-                    onFailoverChange={(patch) =>
-                      setDraft((current) => ({
-                        ...current,
-                        failover: {
-                          ...((current.failover as
-                            Record<string, unknown> | undefined) || {}),
-                          ...patch,
-                        },
-                      }))
-                    }
-                  />
-                ) : null}
-                {tab === 'redaction' ? (
-                  <RedactionPane
-                    redaction={
-                      (draft.redaction as
-                        Record<string, unknown> | undefined) || {
-                        enabled: false,
-                        secrets: true,
-                        personal: true,
-                        words: [],
-                        wordsAnyCase: false,
-                        rules: [],
-                        kinds: {},
-                        allow: [],
-                      }
-                    }
-                    runtime={
-                      (draft.redaction_runtime as
-                        Record<string, unknown> | undefined) || {}
-                    }
-                    onChange={(next) =>
-                      setDraft((current) => ({ ...current, redaction: next }))
-                    }
-                  />
-                ) : null}
-                {tab === 'health' ? (
-                  <HealthPane
-                    title={SETTINGS_TAB_LABELS[tab]}
-                    healthProbe={
-                      draft.health_probe as Record<string, unknown> | undefined
-                    }
-                    compatibility={
-                      (draft.compatibility as
-                        Record<string, unknown> | undefined) || {}
-                    }
-                    onHealthProbeChange={(next) =>
-                      setDraft({ ...draft, health_probe: next })
-                    }
-                    onCompatibilityChange={(next) =>
-                      setDraft({ ...draft, compatibility: next })
-                    }
-                  />
-                ) : null}
-                {tab === 'notify' ? (
-                  <NotifyPane
-                    value={draft.notify as NotifyConfig | undefined}
-                    onChange={(next) => setDraft({ ...draft, notify: next })}
-                  />
-                ) : null}
-                {tab === 'telemetry' ? (
-                  <TelemetryPane
-                    auditRetention={Number(
-                      (draft.telemetry as Record<string, unknown> | undefined)
-                        ?.audit_retention_days ?? 7
-                    )}
-                    onAuditRetentionChange={(days) =>
-                      setDraft((current) => ({
-                        ...current,
-                        telemetry: {
-                          ...((current.telemetry as Record<string, unknown>) ||
-                            {}),
-                          audit_retention_days: days,
-                        },
-                      }))
-                    }
-                    interval={uploadIntervalOf(
-                      (draft.telemetry as Record<string, unknown> | undefined)
-                        ?.upload_interval_seconds
-                    )}
-                    defaultEnabled={
-                      (draft.telemetry as Record<string, unknown> | undefined)
-                        ?.default_enabled === true
-                    }
-                    disableNonessentialTraffic={
-                      (draft.telemetry as Record<string, unknown> | undefined)
-                        ?.disable_nonessential_traffic === true
-                    }
-                    onIntervalChange={(seconds) =>
-                      setDraft((current) => ({
-                        ...current,
-                        telemetry: {
-                          ...((current.telemetry as Record<string, unknown>) ||
-                            {}),
-                          upload_interval_seconds: seconds,
-                        },
-                      }))
-                    }
-                    onDefaultEnabledChange={(enabled) =>
-                      setDraft((current) => ({
-                        ...current,
-                        telemetry: {
-                          ...((current.telemetry as Record<string, unknown>) ||
-                            {}),
-                          default_enabled: enabled,
-                        },
-                      }))
-                    }
-                    onDisableNonessentialTrafficChange={(enabled) =>
-                      setDraft((current) => ({
-                        ...current,
-                        telemetry: {
-                          ...((current.telemetry as Record<string, unknown>) ||
-                            {}),
-                          disable_nonessential_traffic: enabled,
-                        },
-                      }))
-                    }
-                  />
-                ) : null}
-                {tab === 'socks5' ? <Socks5Pane /> : null}
-                {tab === 'backup' ? <BackupPane /> : null}
-                {tab === 'about' ? <AboutPane /> : null}
-                {tab === 'gemini' ? (
-                  <GeminiInstallPane
-                    onDefaultGoogleSearchSaved={(enabled) => {
-                      setDraft((current) => {
-                        const prevGemini =
-                          current.gemini &&
-                          typeof current.gemini === 'object' &&
-                          !Array.isArray(current.gemini)
-                            ? (current.gemini as Record<string, unknown>)
-                            : {}
-                        return {
-                          ...current,
-                          gemini: {
-                            ...prevGemini,
-                            default_google_search: enabled,
-                          },
-                        }
-                      })
-                      if (serverSnapshot.current) {
-                        const snapGemini =
-                          serverSnapshot.current.gemini &&
-                          typeof serverSnapshot.current.gemini === 'object' &&
-                          !Array.isArray(serverSnapshot.current.gemini)
-                            ? (serverSnapshot.current.gemini as Record<
-                                string,
-                                unknown
-                              >)
-                            : {}
-                        serverSnapshot.current = {
-                          ...serverSnapshot.current,
-                          gemini: {
-                            ...snapGemini,
-                            default_google_search: enabled,
-                          },
-                        }
-                      }
-                    }}
-                  />
-                ) : null}
+                {page.status === 'host' ? <HostStatus /> : null}
               </div>
-            </Suspense>
-          </QueryGate>
+              <QueryGate
+                loading={loading}
+                error={error}
+                staleError={staleError}
+                onRetry={retry}
+                skeleton={<SettingsSkeleton />}
+              >
+                <PageBody key={settingsTab(scope.id, page.id)} page={page} />
+              </QueryGate>
+              <SettingsBar
+                scope={scope.id}
+                docs={docs}
+                draft={draft}
+                wrongCount={wrong.length}
+                wrongPage={
+                  wrong.length ? pageOf(scope, wrong[0]).label : undefined
+                }
+                blocked={
+                  cross
+                    ? `「${findRow(scope.id, cross.path)?.label}」${cross.message}`
+                    : undefined
+                }
+                saving={saver.saving}
+                result={saver.results[scope.id]}
+                failure={saver.failures[scope.id]}
+                others={unsaved
+                  .filter((item) => item.id !== scope.id)
+                  .map((item) => ({
+                    scope: item.id,
+                    count: pending(item.id).length,
+                    tab: settingsTab(
+                      item.id,
+                      pageOf(item, pending(item.id)[0]).id
+                    ),
+                  }))}
+                onSave={save}
+                onDiscard={() => {
+                  setDraft((current) => ({ ...current, [scope.id]: {} }))
+                  setInvalid((all) => ({ ...all, [scope.id]: {} }))
+                  saver.clear(scope.id)
+                }}
+                onClose={() => saver.clear(scope.id)}
+                onRecheck={() => void saver.recheck(scope.id)}
+                onReload={retry}
+              />
+            </div>
+          </div>
         </div>
-      </div>
-      {showSaveBar ? (
-        <SaveBar
-          blockedReason={saveBlockedReason}
-          summary={saveBarSummary}
-          saving={save.isPending}
-          onSave={triggerSave}
-          onDiscard={discard}
-        />
-      ) : null}
+        {applying ? (
+          <CapacityApply
+            vendor={applying}
+            docs={docs}
+            preview={saver.results[applying]?.parts.find(
+              (part) => part.receipt.capacity_stats
+            )}
+            onClose={() => setApplying(null)}
+          />
+        ) : null}
+      </SettingsContext>
+      <ConfirmDialog
+        open={blocker.status === 'blocked'}
+        onOpenChange={(open) => !open && blocker.reset?.()}
+        className='set-ed'
+        title='离开设置？'
+        desc={`${unsaved
+          .map((item) => `${item.label} ${pending(item.id).length} 项`)
+          .join('、')}还没有保存，离开后会丢失。`}
+        cancelBtnText='留在这里'
+        confirmText='放弃改动并离开'
+        destructive
+        isLoading={false}
+        handleConfirm={() => blocker.proceed?.()}
+      />
     </PageHeader>
   )
-}
-
-function protocolFollowError(message: string) {
-  if (/config_missing|kernel_start_failed|wrap_cli_missing/i.test(message)) {
-    return '内核文件缺失，先到内核页拉取 wrap/crag 二进制再同步'
-  }
-  return message
 }

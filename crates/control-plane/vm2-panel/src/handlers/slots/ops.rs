@@ -78,6 +78,10 @@ pub trait SlotOpsRuntime: Send + Sync {
     fn supplier_tags(&self, kind: &str) -> Vec<(String, Value)>;
     /// `listGeminiEnvs()` (environments with `id` and an optional `supplier`).
     async fn gemini_envs(&self) -> Vec<Value>;
+    /// API endpoints (`id`, `name`, `kind`, `protocol`) for `GET /api/panel/suppliers`.
+    async fn api_endpoints(&self) -> Vec<Value> {
+        Vec::new()
+    }
     /// `supplierTagStore.applyFromBody('vm', id, body, opts)` → the stored tag or `null`.
     fn supplier_apply(
         &self,
@@ -421,12 +425,24 @@ pub async fn afo_mode_put(State(state): State<PanelState>, body: Body) -> Respon
     }
 }
 
-/// `supplierTagStore.aggregateCatalog({ vms, geminiEnvs })`.
+/// `supplierTagStore.aggregateCatalog({ vms, geminiEnvs, apiEndpoints })`.
 pub fn aggregate_catalog(
     vms: &[Value],
     vm_tags: &[(String, Value)],
     gemini_envs: &[Value],
     gemini_tags: &[(String, Value)],
+) -> Vec<Value> {
+    aggregate_catalog_with_endpoints(vms, vm_tags, gemini_envs, gemini_tags, &[], &[])
+}
+
+/// `supplierTagStore.aggregateCatalog({ vms, geminiEnvs, apiEndpoints })` including API endpoints.
+pub fn aggregate_catalog_with_endpoints(
+    vms: &[Value],
+    vm_tags: &[(String, Value)],
+    gemini_envs: &[Value],
+    gemini_tags: &[(String, Value)],
+    api_endpoints: &[Value],
+    endpoint_tags: &[(String, Value)],
 ) -> Vec<Value> {
     let mut rows: Vec<Map<String, Value>> = Vec::new();
     let lookup = |tags: &[(String, Value)], id: &str| -> Option<Value> {
@@ -483,6 +499,7 @@ pub fn aggregate_catalog(
             "vm_count",
             "gemini_count",
             "gemini_env_count",
+            "endpoint_count",
             "total_count",
         ] {
             row.insert(k.into(), json!(0));
@@ -522,6 +539,17 @@ pub fn aggregate_catalog(
             &["gemini_count", "gemini_env_count", "total_count"],
         );
     }
+    for ep in api_endpoints {
+        let Some(id) = ep.get("id").filter(|v| truthy(Some(v))) else {
+            continue;
+        };
+        let id = super::js::string(Some(id));
+        let tag = super::view::sanitize_stored_tag(ep.get("supplier"))
+            .or_else(|| lookup(endpoint_tags, &id));
+        let Some(tag) = tag else { continue };
+        let i = ensure(&tag, &mut rows);
+        bump(&mut rows[i], &["endpoint_count", "total_count"]);
+    }
     let label = |r: &Map<String, Value>| {
         let n = r.get("supplier_name").filter(|v| truthy(Some(v)));
         super::js::string(n.or(r.get("supplier_id")))
@@ -546,8 +574,25 @@ fn locale_compare(a: &str, b: &str) -> std::cmp::Ordering {
     la.cmp(&lb).then_with(|| b.cmp(a))
 }
 
+/// The endpoint tags can fill in fields on a VM supplier with the same ID. Authorize the
+/// source before polling either lookup, since a merged row no longer tracks field provenance.
+async fn supplier_endpoints(
+    delegated: bool,
+    permissions: Option<Extension<crate::app::IntegrationPermissions>>,
+    load: impl Future<Output = (Vec<Value>, Vec<(String, Value)>)>,
+) -> (Vec<Value>, Vec<(String, Value)>) {
+    if delegated && !permissions.is_some_and(|p| p.read_endpoints) {
+        return (Vec::new(), Vec::new());
+    }
+    load.await
+}
+
 /// `GET /api/panel/suppliers`.
-pub async fn suppliers(State(state): State<PanelState>) -> Response {
+pub async fn suppliers(
+    State(state): State<PanelState>,
+    delegated: Option<Extension<crate::app::IntegrationDelegated>>,
+    permissions: Option<Extension<crate::app::IntegrationPermissions>>,
+) -> Response {
     let rt = match runtime(&state) {
         Ok(v) => v,
         Err(r) => return r,
@@ -557,19 +602,23 @@ pub async fn suppliers(State(state): State<PanelState>) -> Response {
         None => return unavailable(),
     };
     let now = (svc.clock)() as f64;
-    let vms: Vec<Value> = svc
-        .data
-        .records()
-        .await
-        .iter()
-        .map(|r| summarize_vm(r, now))
-        .collect();
+    let (records, complete) = svc.data.records_snapshot().await;
+    if !complete && delegated.is_some() {
+        return unavailable();
+    }
+    let vms: Vec<Value> = records.iter().map(|r| summarize_vm(r, now)).collect();
     let envs = rt.gemini_envs().await;
-    let list = aggregate_catalog(
+    let (endpoints, endpoint_tags) = supplier_endpoints(delegated.is_some(), permissions, async {
+        (rt.api_endpoints().await, rt.supplier_tags("endpoint"))
+    })
+    .await;
+    let list = aggregate_catalog_with_endpoints(
         &vms,
         &rt.supplier_tags("vm"),
         &envs,
         &rt.supplier_tags("gemini"),
+        &endpoints,
+        &endpoint_tags,
     );
     let total = list.len();
     json(
@@ -2177,6 +2226,28 @@ pub async fn desktop_post(
 mod tests {
     use super::is_count_tokens_enabled;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn delegated_supplier_catalog_excludes_endpoint_only_and_overlapping_sources() {
+        let vms = [json!({"id":"vm","supplier":{"supplier_id":"shared"}})];
+        for allowed in [false, true] {
+            let permissions = crate::app::IntegrationPermissions {
+                read_endpoints: allowed,
+                ..Default::default()
+            };
+            let (endpoints, tags) = super::supplier_endpoints(true, Some(axum::Extension(permissions)), async {
+                assert!(allowed, "unauthorized endpoint source was polled");
+                (vec![json!({"id":"e"}),json!({"id":"other"})],vec![
+                    ("e".into(),json!({"supplier_id":"shared","supplier_email":"exclusive@example.org"})),
+                    ("other".into(),json!({"supplier_id":"exclusive"})),
+                ])
+            }).await;
+            let rows =
+                super::aggregate_catalog_with_endpoints(&vms, &[], &[], &[], &endpoints, &tags);
+            assert_eq!(rows.len(), 1 + usize::from(allowed));
+            assert_eq!(rows[0]["supplier_email"].is_string(), allowed);
+        }
+    }
 
     #[test]
     fn panel_count_tokens_switch_defaults_open_and_only_explicit_false_disables() {

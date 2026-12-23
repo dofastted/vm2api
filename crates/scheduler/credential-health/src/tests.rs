@@ -243,9 +243,9 @@ fn manual_unban_clears_banned_and_suspected_but_refuses_stale_and_revoked() {
     );
 
     let suspected = apply(
-        HealthState::new(Channel::GeminiHost),
+        HealthState::new(Channel::ClaudeNode),
         Observation {
-            channel: Channel::GeminiHost,
+            channel: Channel::ClaudeNode,
             source: Source::Inference,
             observed_at_ms: 2_000,
             signals: vec![Signal::account(BanSuspected)],
@@ -730,221 +730,204 @@ fn codex_401_402_403_strikes_and_transient_429_alignment() {
 }
 
 #[test]
-fn gemini_tier_recheck_never_launders_other_credential_faults_or_clears_capacity() {
+fn gemini_only_model_tests_admit_and_deadlines_never_auto_release() {
     let channel = Channel::GeminiHost;
-    let metadata = |at, raw| {
-        gemini::observe(
+    let step = |state, source, at, raw| {
+        let obs = gemini::observe(
             Origin {
                 channel,
-                source: Source::KernelHealth,
+                source,
                 observed_at_ms: at,
             },
             &serde_json::from_value(raw).unwrap(),
-        )
+        );
+        apply(state, obs, at).state
     };
-    let denied = metadata(2_000, json!({"http_status":403,"error_code":"ineligible"}));
-    let ok = metadata(3_000, json!({"http_status":200,"eligibility":"eligible"}));
-    let initial = |source, code| {
+    let test: Source = Source::ModelTest;
+    let initial = HealthState::new(channel);
+    assert_eq!(verdict(&initial, 0).schedulability, Schedulability::Blocked);
+    let logged_out = step(
+        initial.clone(),
+        Source::Refresh,
+        1,
+        json!({"error_code":"host_reauth_required"}),
+    );
+    let restored = hydrate_from_persisted(channel, &export_long_lived_slots(&logged_out, 2), 2);
+    assert_eq!(
+        verdict(&restored, 2).gemini.unwrap().status,
+        "reauth_required"
+    );
+    let login = reset_for_new_credential(channel, Source::Refresh, 3, 3).state;
+    assert!(
+        verdict(&login, 3).gemini.unwrap().status == "initializing"
+            && verdict(&step(login, test, 4, json!({"http_status":200})), 4)
+                .gemini
+                .unwrap()
+                .available()
+    );
+    let valid = step(initial, test, 1, json!({"http_status":200}));
+    assert_eq!(verdict(&valid, 1).schedulability, Schedulability::Eligible);
+    for status in [400, 401, 403, 429, 503] {
+        assert_eq!(
+            step(
+                valid.clone(),
+                Source::Inference,
+                2,
+                json!({"http_status":status})
+            ),
+            valid
+        );
+        let held = step(valid.clone(), test, 2, json!({"http_status":status}));
+        let v = verdict(&held, 9_000_000);
+        assert_eq!(v.schedulability, Schedulability::Blocked);
+        assert!(matches!(v.findings[0].recovery, Recovery::Probe { .. }));
+        let restored = step(held, test, 9_000_001, json!({"http_status":200}));
+        assert_eq!(
+            verdict(&restored, 9_000_001).schedulability,
+            Schedulability::Eligible
+        );
+    }
+    let local_failure = step(
+        valid.clone(),
+        test,
+        2,
+        json!({"http_status":401,"error_code":"oauth_refresh_failed"}),
+    );
+    assert!(matches!(
+        verdict(&local_failure, 2).findings[0].recovery,
+        Recovery::Probe { .. }
+    ));
+    let revoked = step(
+        valid,
+        Source::Refresh,
+        3,
+        json!({"error_code":"invalid_grant"}),
+    );
+    assert_eq!(
+        verdict(&revoked, 3).credential,
+        CredentialState::NeedsUserAction {
+            action: UserAction::Reauth
+        }
+    );
+}
+
+#[test]
+fn gemini_scoped_limit_and_verification_retain_upstream_facts() {
+    let channel = Channel::GeminiHost;
+    let test = |state, at, raw| {
+        let source = Source::ModelTest;
         apply(
-            HealthState::new(channel),
-            Observation {
-                channel,
-                source,
-                observed_at_ms: 1_000,
-                signals: vec![Signal::account(code)],
-            },
-            1_000,
+            state,
+            gemini::observe(
+                Origin {
+                    channel,
+                    source,
+                    observed_at_ms: at,
+                },
+                &serde_json::from_value(raw).unwrap(),
+            ),
+            at,
         )
         .state
     };
-
-    for (source, code) in [
-        (Source::Inference, AccountIneligible),
-        (Source::Inference, AccountBanned),
-        (Source::Refresh, CredentialRevoked),
-        (Source::KernelHealth, VerifyAccount),
-        (Source::KernelHealth, Reauth),
-        (Source::Inference, LocationUnsupported),
-        (Source::Inference, ClientUnsupported),
-    ] {
-        let state = initial(source, code);
-        assert_eq!(apply(state.clone(), ok.clone(), 3_000).state, state);
-        let repeated = apply(state.clone(), denied.clone(), 2_000);
-        assert_eq!(
-            apply(repeated.state, ok.clone(), 3_000).state,
-            state,
-            "{code:?}"
-        );
-    }
-
-    let state = apply(initial(Source::Inference, RateLimited), denied, 2_000).state;
-    // Legacy snapshots may have a stronger, unrecovered failure underneath
-    // a newer metadata diagnosis. Repeated checks must not evict that evidence.
-    let mut slots = export_long_lived_slots(&state, 2_000);
-    let slot = slots
-        .iter_mut()
-        .find(|s| s.axis == Axis::Credential)
-        .unwrap();
-    slot.history.insert(
-        0,
-        Evidence {
-            source: Source::Inference,
-            code: AccountIneligible,
-            observed_at_ms: 1_000,
-        },
+    let first_limit = test(
+        HealthState::new(channel),
+        1,
+        json!({
+            "model":"gemini-2.5-pro", "http_status":429, "upstream_reason":"QUOTA_EXHAUSTED",
+            "retry_at_ms":456, "quota_scope":{"kind":"quota_group","id":"pro"}
+        }),
     );
-    let mut mixed = hydrate_from_persisted(channel, &slots, 2_000);
-    for at in 2_001..2_005 {
-        mixed = apply(mixed, metadata(at, json!({"eligibility":"ineligible"})), at).state;
-    }
-    assert!(apply(mixed, ok.clone(), 3_000).events.is_empty());
-
-    for raw in [
-        json!({"http_status":200}),
-        json!({"http_status":200,"eligibility":"eligible","error_code":"unknown"}),
-        json!({"http_status":200,"eligibility":"eligible","validation_url":"pending"}),
-        json!({"http_status":403,"eligibility":"eligible"}),
-    ] {
-        assert_eq!(
-            apply(state.clone(), metadata(3_000, raw), 3_000).state,
-            state
+    // An account-level failure invalidates the older success. A subsequent
+    // quota group failure supplies the new retry deadline, not a new success.
+    for status in [404, 503] {
+        let mut blocked = test(
+            HealthState::new(channel),
+            1,
+            json!({"http_status":200,"model":"gemini-hydrogen"}),
         );
-    }
-    let recovered = verdict(&apply(state, ok, 3_000).state, 3_000);
-    assert_eq!(recovered.credential, CredentialState::Valid);
-    assert_eq!(recovered.findings.len(), 1);
-    assert_eq!(recovered.findings[0].code, RateLimited);
-}
-
-#[test]
-fn gemini_structured_location_reason_precedes_generic_403() {
-    for reason in [
-        "UNSUPPORTED_REGION",
-        "LOCATION_NOT_SUPPORTED",
-        "USER_LOCATION_UNSUPPORTED",
-    ] {
-        let obs = gemini::observe(
-            Origin {
-                channel: Channel::GeminiHost,
-                source: Source::Inference,
-                observed_at_ms: 1000,
-            },
-            &serde_json::from_value(serde_json::json!({
-                "http_status": 403, "error_code": "auth_dead", "upstream_reason": reason
-            }))
-            .unwrap(),
+        for at in [2, 70_002, 140_002] {
+            blocked = test(
+                blocked,
+                at,
+                json!({"http_status":status,"model":"gemini-4-neon"}),
+            );
+        }
+        let reset = 210_002 + 304_175_800;
+        let held = test(
+            blocked,
+            210_002,
+            json!({
+                "model":"gemini-helium", "http_status":429, "upstream_reason":"RESOURCE_EXHAUSTED",
+                "retry_at_ms":reset, "quota_scope":{"kind":"quota_group","id":"gemini"}
+            }),
         );
-        assert_eq!(obs.signals[0].code, LocationUnsupported, "{reason}");
-    }
-}
-
-#[test]
-fn gemini_health_auth_failures_require_reauthorization() {
-    for code in [
-        "auth_dead",
-        "gemini_auth_failed",
-        "reauth_required",
-        "crag_license_denied",
-        "license_invalid",
-    ] {
-        let obs = gemini::observe(
-            Origin {
-                channel: Channel::GeminiHost,
-                source: Source::Inference,
-                observed_at_ms: 1000,
-            },
-            &serde_json::from_value(serde_json::json!({"http_status":403,"error_code":code}))
-                .unwrap(),
+        let current = verdict(&held, 220_002).gemini.unwrap();
+        assert_eq!(current.next_probe_at_ms, Some(reset));
+        assert!(current.initial_group_limit && !current.available());
+        let other = test(
+            held,
+            220_002,
+            json!({"model":"claude-sonnet", "http_status":200, "quota_scope":{"kind":"quota_group","id":"3p"}}),
         );
-        assert_eq!(obs.signals.first().map(|s| s.code), Some(Reauth), "{code}");
+        let recovered = verdict(&other, 220_003).gemini.unwrap();
+        assert!(recovered.available() && recovered.next_probe_at_ms == Some(reset));
     }
-}
-
-#[test]
-fn gemini_generic_403_is_not_credential_evidence() {
-    let origin = Origin {
-        channel: Channel::GeminiHost,
-        source: Source::Inference,
-        observed_at_ms: 1000,
-    };
-    for code in ["upstream_403", "upstream_403_empty", "PERMISSION_DENIED"] {
-        let obs = gemini::observe(
-            origin,
-            &serde_json::from_value(json!({"http_status":403,"error_code":code})).unwrap(),
-        );
-        assert!(obs.signals.is_empty(), "{code}");
-    }
-    let unauthorized = gemini::observe(
-        origin,
-        &serde_json::from_value(json!({"http_status":401})).unwrap(),
+    let first = verdict(&first_limit, 2);
+    let health = first.gemini.unwrap();
+    assert_eq!(
+        (
+            first.schedulability,
+            health.status,
+            health.reason.as_deref(),
+            health.next_probe_at_ms,
+            health.initial_group_limit
+        ),
+        (
+            Schedulability::Blocked,
+            "restricted",
+            Some("QUOTA_EXHAUSTED"),
+            Some(456),
+            true
+        )
     );
-    assert_eq!(unauthorized.signals[0].code, Reauth);
-}
-
-#[test]
-fn gemini_503_model_capacity_exhausted_and_action_urls() {
-    let origin = Origin {
-        channel: Channel::GeminiHost,
-        source: Source::Inference,
-        observed_at_ms: 1_000,
-    };
-    let cap_503 = gemini::observe(
-        origin,
-        &gemini::Evidence {
-            http: adapters::HttpEvidence {
-                http_status: Some(503),
-                error_code: Some("model_capacity_exhausted".into()),
-                ..Default::default()
-            },
-            eligibility: None,
-            upstream_reason: Some("MODEL_CAPACITY_EXHAUSTED".into()),
-            validation_url: None,
-            appeal_url: None,
-        },
+    let state = test(
+        first_limit,
+        2,
+        json!({"http_status":200,"quota_scope":{"kind":"quota_group","id":"other"}}),
     );
-    assert!(cap_503.signals.is_empty());
-
-    let verify = gemini::observe(
-        origin,
-        &gemini::Evidence {
-            http: adapters::HttpEvidence {
-                http_status: Some(403),
-                message: Some("Please verify".into()),
-                ..Default::default()
-            },
-            eligibility: Some("VALIDATION_REQUIRED".into()),
-            upstream_reason: Some("VALIDATION_REQUIRED".into()),
-            validation_url: Some("https://accounts.google.com/signin/continue?sarp=1".into()),
-            appeal_url: None,
-        },
-    );
-    let vv = verdict(
-        &apply(HealthState::new(Channel::GeminiHost), verify, 1_000).state,
-        1_000,
+    let recovered = verdict(&state, 2).gemini.unwrap();
+    assert!(recovered.available() && !recovered.initial_group_limit && recovered.groups.len() == 1);
+    let state = test(HealthState::new(channel), 1, json!({"http_status":200}));
+    let state = test(
+        state,
+        2,
+        json!({"http_status":429,"retry_at_ms":456,"quota_scope":{"kind":"quota_group","id":"pro"}}),
     );
     assert_eq!(
-        vv.findings[0].action_url.as_deref(),
-        Some("https://accounts.google.com/signin/continue?sarp=1")
+        verdict(&state, 3).findings[0].recovery,
+        Recovery::Probe {
+            next_probe_at_ms: 456
+        }
     );
-
-    let unsafe_url = gemini::observe(
-        origin,
-        &gemini::Evidence {
-            http: adapters::HttpEvidence {
-                http_status: Some(403),
-                ..Default::default()
-            },
-            eligibility: None,
-            upstream_reason: Some("TOS_VIOLATION".into()),
-            validation_url: Some("https://forms.gle/bad?x=1".into()),
-            appeal_url: Some("https://forms.gle/bad?x=1".into()),
-        },
+    let state = test(
+        state,
+        4,
+        json!({"http_status":403,"upstream_reason":"VALIDATION_REQUIRED","validation_url":"https://accounts.google.com/check"}),
     );
-    let vu = verdict(
-        &apply(HealthState::new(Channel::GeminiHost), unsafe_url, 1_000).state,
-        1_000,
+    assert_eq!(
+        verdict(&state, 4).findings[0].action_url.as_deref(),
+        Some("https://accounts.google.com/check")
     );
-    assert_eq!(vu.findings[0].action_url, None);
+    assert_eq!(
+        verdict(&state, 457).gemini.unwrap().next_probe_at_ms,
+        Some(3_600_004)
+    );
+    let state = test(state, 5, json!({"http_status":200}));
+    assert!(matches!(
+        verdict(&state, 5).schedulability,
+        Schedulability::Restricted { .. }
+    ));
 }
 
 #[test]

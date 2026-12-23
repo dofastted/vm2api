@@ -1,6 +1,6 @@
 export const VM_SORTS = [
   ['slot', '编号顺序'],
-  ['status', '状态'],
+  ['status', '调度优先级'],
   ['name', '邮箱 / 名称'],
   ['expiry', '订阅到期'],
   ['remain', '5H 剩余'],

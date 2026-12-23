@@ -1150,18 +1150,32 @@ impl ProcessPorts {
         vm2_notify::snapshot::reduce_period_stats(since, label, &usage, ra.as_ref())
     }
 
-    /// `geminiScheduler.listEnvironments()` + `environmentRestriction(id)` (the restriction is the
-    /// env's own `restriction` field here).
+    /// Join the host inventory to one scheduler snapshot for the whole report.
     fn gemini_envs(&self) -> Vec<vm2_notify::snapshot::GeminiEnv> {
         let Some(d) = self.p10.as_ref() else {
             return Vec::new();
         };
-        d.pool_live
-            .gemini_envs()
-            .into_iter()
+        let envs = d.pool_live.gemini_envs();
+        if envs.is_empty() {
+            return Vec::new();
+        }
+        let mut snapshot = d.pool_live.live_snapshot().unwrap_or(Value::Null);
+        let mut nodes = std::collections::HashMap::new();
+        for node in snapshot["nodes"].as_array_mut().into_iter().flatten() {
+            if let Some(id) = node["node_key"]
+                .as_str()
+                .and_then(|k| k.strip_prefix("gemini_env:"))
+            {
+                nodes.insert(id.to_owned(), node.take());
+            }
+        }
+        envs.into_iter()
             .map(|env| vm2_notify::snapshot::GeminiEnv {
+                live_node: env["id"]
+                    .as_str()
+                    .and_then(|id| nodes.remove(id))
+                    .unwrap_or(Value::Null),
                 env,
-                restriction: None,
             })
             .collect()
     }

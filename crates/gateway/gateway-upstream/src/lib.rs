@@ -19,8 +19,10 @@ pub mod log_fields;
 pub mod media_materialize;
 pub mod output_limiter;
 pub mod pricing;
+pub mod prompt_translation;
 pub mod quota_headers;
 pub mod routing_gates;
+mod tool_history;
 pub mod unified;
 
 pub use agent_sessions::*;
@@ -40,6 +42,7 @@ pub use log_fields::*;
 pub use media_materialize::*;
 pub use output_limiter::*;
 pub use pricing::*;
+pub use prompt_translation::*;
 pub use quota_headers::*;
 pub use routing_gates::*;
 pub use unified::*;

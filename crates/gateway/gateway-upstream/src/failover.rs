@@ -142,6 +142,15 @@ fn json_positive_u64(v: &serde_json::Value) -> Option<u64> {
 }
 
 impl FailoverConfig {
+    /// Before reading the model only the ingress ceiling is known. The selected
+    /// vendor's deadline includes time already spent reading and authenticating.
+    pub fn before_classification(&self, routing: &serde_json::Value) -> Self {
+        if routing.get("vendors").is_some() {
+            self.clone()
+        } else {
+            self.resolve_with_routing(routing)
+        }
+    }
     #[inline]
     pub fn effective_account_cap(&self) -> usize {
         self.max_accounts_per_request
@@ -185,7 +194,7 @@ impl FailoverConfig {
         }
         if let Some(n) = fo
             .get("same_account_retry_max_hop_ms")
-            .and_then(json_positive_u64)
+            .and_then(json_nonneg_u64)
         {
             out.same_account_retry_max_hop_ms = n;
         }
@@ -328,7 +337,19 @@ pub type CodexPerSlotRefreshHook = Arc<
         + Sync,
 >;
 
+pub type LiveProbe = dyn Fn(
+        &HeaderMap,
+        &serde_json::Value,
+        gateway_proto::health_probe::HealthProbeProtocol,
+        Option<bool>,
+        &str,
+    ) -> Result<Option<gateway_proto::health_probe::HealthProbeDecision>, ()>
+    + Send
+    + Sync;
+
 pub struct FailoverRunner {
+    pub(crate) tool_history: Arc<parking_lot::Mutex<crate::tool_history::History>>,
+    pub live_probe: std::sync::OnceLock<Arc<LiveProbe>>,
     engine: Arc<SchedulerEngine>,
     auth_store: Arc<dyn AuthStore>,
     fleet_store: Arc<dyn FleetSnapshotStore>,
@@ -357,10 +378,14 @@ pub struct FailoverRunner {
     anthropic_quota_persist_hook: Option<AnthropicQuotaPersistHook>,
     codex_per_slot_refresh_hook: Option<CodexPerSlotRefreshHook>,
     codex_degraded_passive_hook: Option<crate::codex_degraded::CodexDegradedPassiveHook>,
+    prompt_translator: Option<Arc<dyn crate::prompt_translation::PromptTranslator>>,
     config: FailoverConfig,
 }
 
 impl FailoverRunner {
+    pub fn configure_tool_history(&self, routing: &serde_json::Value) {
+        self.tool_history.lock().configure(routing);
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         engine: Arc<SchedulerEngine>,
@@ -410,6 +435,8 @@ impl FailoverRunner {
             Arc::clone(&api_direct_client),
         ));
         Self {
+            live_probe: std::sync::OnceLock::new(),
+            tool_history: Arc::default(),
             engine,
             auth_store,
             fleet_store,
@@ -444,6 +471,7 @@ impl FailoverRunner {
             anthropic_quota_persist_hook: None,
             codex_per_slot_refresh_hook: None,
             codex_degraded_passive_hook: None,
+            prompt_translator: None,
             config,
         }
     }
@@ -525,6 +553,22 @@ impl FailoverRunner {
     ) -> Self {
         self.codex_degraded_passive_hook = Some(hook);
         self
+    }
+
+    /// Attach the `claude-translation` plugin: Step 2 lets it rewrite the current user turn of
+    /// requests bound for Claude Code slots.
+    pub fn with_prompt_translator(
+        mut self,
+        translator: Arc<dyn crate::prompt_translation::PromptTranslator>,
+    ) -> Self {
+        self.prompt_translator = Some(translator);
+        self
+    }
+
+    pub fn prompt_translator(
+        &self,
+    ) -> Option<&Arc<dyn crate::prompt_translation::PromptTranslator>> {
+        self.prompt_translator.as_ref()
     }
 
     pub fn codex_degraded_passive_hook(
@@ -1178,6 +1222,9 @@ pub(crate) fn extract_rejected_betas_from_error_body(
     body_text: &str,
     spec: &ClaudeCodeSpec,
 ) -> Vec<String> {
+    let Some(body_text) = gateway_risk::beta_rejection_text(body_text) else {
+        return Vec::new();
+    };
     let lower = body_text.to_ascii_lowercase();
     if !(lower.contains("anthropic-beta")
         || (lower.contains("beta")
@@ -1265,6 +1312,7 @@ mod keep_session_home_tests {
             lease_id: CompactString::const_new("lease-stub"),
             lease_ttl_ms: 120_000,
             selected_node: SelectedNodeInfo {
+                gemini_binding: None,
                 codex_grant: Default::default(),
                 node_key: NodeKey::from("claude_vm:vm1"),
                 node_type: NodeType::ClaudeVm,

@@ -38,3 +38,7 @@ vm2-slot.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+credential-health.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

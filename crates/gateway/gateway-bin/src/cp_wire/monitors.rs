@@ -213,29 +213,32 @@ impl Shared {
         out
     }
 
-    /// Minimal-audio Codex degradation probe reusing the in-process `run_vm_test_chat`
+    /// Audio and follow-up probes reuse the in-process `run_vm_test_chat`
     /// `/v1/responses` slot test interface with an isolated throwaway `x-session-id`.
-    pub async fn probe_codex_audio(
+    pub async fn probe_codex_degradation(
         &self,
         vm_id: &str,
         model: &str,
         session_id: &str,
         timeout_ms: u64,
+        question: Option<&str>,
     ) -> Value {
         let timeout_val = json!(timeout_ms);
-        let audio_blocks = [vm2_monitors::openai_degraded::audio_probe_content_block()];
+        let audio = question
+            .is_none()
+            .then(vm2_monitors::openai_degraded::audio_probe_content_block);
         let extra_hdrs = [("x-session-id", session_id), ("session-id", session_id)];
         self.test_chat(
             vm_id,
             TestArgs {
                 model,
-                prompt: vm2_monitors::openai_degraded::PROBE_PROMPT,
+                prompt: question.unwrap_or(vm2_monitors::openai_degraded::PROBE_PROMPT),
                 max_tokens: None,
                 reasoning_effort: Some(vm2_monitors::openai_degraded::PROBE_REASONING_EFFORT),
                 timeout_ms: Some(&timeout_val),
                 extra: &extra_hdrs,
                 require_codex_terminal: true,
-                extra_input_content: Some(&audio_blocks),
+                extra_input_content: audio.as_ref().map(std::slice::from_ref),
                 skip_model_policy_check: true,
             },
         )
@@ -1027,7 +1030,9 @@ impl vm2_monitors::health_probe::HealthWorld for HealthWorldImpl {
     }
 
     fn fable_requires_max(&self) -> bool {
-        (self.shared.routing)().pointer("/pool/fable_requires_max") == Some(&Value::Bool(true))
+        vm2_core::routing::vendors::scheduler(&(self.shared.routing)(), "anthropic")
+            .and_then(|policy| policy.get("fable_requires_max"))
+            != Some(&Value::Bool(false))
     }
 
     fn run_chat<'a>(&'a self, vm: &'a Value, real: &'a Value) -> BoxFut<'a, Result<Value, String>> {
