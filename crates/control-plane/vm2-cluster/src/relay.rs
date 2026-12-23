@@ -13,10 +13,12 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use parking_lot::Mutex;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Notify;
 
 use crate::error::{ClusterError, ClusterResult};
 use crate::ssh::bridge::{UnixOpts, connect_unix_socket};
@@ -158,8 +160,14 @@ impl SocketRelay {
         let this = self.clone();
         let task = tokio::spawn(async move {
             loop {
-                let Ok((local, _)) = listener.accept().await else {
-                    break;
+                let local = match listener.accept().await {
+                    Ok((local, _)) => local,
+                    Err(e) => {
+                        // fd 耗尽之类的错误会过去；退出循环则这个槽位要重启进程才能恢复。
+                        tracing::warn!(error = %e, "relay accept failed; retrying");
+                        tokio::time::sleep(ACCEPT_RETRY).await;
+                        continue;
+                    }
                 };
                 let me = this.clone();
                 tokio::spawn(async move { me.relay(local).await });
@@ -224,21 +232,103 @@ impl Drop for Count {
     }
 }
 
+/// Pause after a failed `accept` so a persistent error (EMFILE) does not spin.
+pub(crate) const ACCEPT_RETRY: Duration = Duration::from_millis(200);
+/// Once one side has closed, how long the other may stay silent before both are dropped.
+const HALF_CLOSE_IDLE: Duration = Duration::from_secs(600);
+
 /// Pipe both directions, forwarding each half-close (`docker exec` half-closes stdin, then reads).
+///
+/// A peer that never answers the half-close (kernel or SSH channel keeping it open) would hold the
+/// local fd forever, so after the first side ends the remaining one is bounded by an idle timeout.
+/// An EOF cannot be told apart from a full close without writing, hence idle time, not total time.
 pub async fn splice<A, B>(a: A, b: B)
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    let (mut ar, mut aw) = tokio::io::split(a);
-    let (mut br, mut bw) = tokio::io::split(b);
+    splice_with_idle(a, b, HALF_CLOSE_IDLE).await;
+}
+
+async fn splice_with_idle<A, B>(a: A, b: B, idle: Duration)
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let (ar, aw) = tokio::io::split(a);
+    let (br, bw) = tokio::io::split(b);
+    let moved = AtomicUsize::new(0);
+    let closed = Notify::new();
     let up = async {
-        let _ = tokio::io::copy(&mut ar, &mut bw).await;
-        let _ = tokio::io::AsyncWriteExt::shutdown(&mut bw).await;
+        pump(ar, bw, &moved).await;
+        closed.notify_one();
     };
     let down = async {
-        let _ = tokio::io::copy(&mut br, &mut aw).await;
-        let _ = tokio::io::AsyncWriteExt::shutdown(&mut aw).await;
+        pump(br, aw, &moved).await;
+        closed.notify_one();
     };
-    tokio::join!(up, down);
+    let idle_after_close = async {
+        closed.notified().await;
+        loop {
+            let before = moved.load(Ordering::Relaxed);
+            tokio::time::sleep(idle).await;
+            if moved.load(Ordering::Relaxed) == before {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        _ = async { tokio::join!(up, down) } => {}
+        _ = idle_after_close => {}
+    }
+}
+
+/// Copy `r` into `w` until EOF or an error, then half-close `w`.
+async fn pump<R, W>(mut r: R, mut w: W, moved: &AtomicUsize)
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; 8 * 1024];
+    while let Ok(n @ 1..) = r.read(&mut buf).await {
+        if w.write_all(&buf[..n]).await.is_err() || w.flush().await.is_err() {
+            break;
+        }
+        moved.fetch_add(n, Ordering::Relaxed);
+    }
+    let _ = w.shutdown().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn splice_drops_a_peer_that_ignores_the_half_close() {
+        let (client, a) = tokio::io::duplex(64);
+        let (b, _silent_remote) = tokio::io::duplex(64);
+        drop(client);
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            splice_with_idle(a, b, Duration::from_secs(5)),
+        )
+        .await
+        .expect("splice must end once the idle window passes");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn splice_keeps_streaming_after_a_half_close() {
+        let (mut client, a) = tokio::io::duplex(64);
+        let (b, mut remote) = tokio::io::duplex(64);
+        let task = tokio::spawn(splice_with_idle(a, b, Duration::from_secs(5)));
+        client.shutdown().await.unwrap();
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            remote.write_all(b"x").await.unwrap();
+            let mut got = [0u8; 1];
+            client.read_exact(&mut got).await.unwrap();
+        }
+        drop(remote);
+        task.await.unwrap();
+    }
 }
