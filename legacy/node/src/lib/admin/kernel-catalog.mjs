@@ -53,8 +53,15 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 export const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.12.24-crag-6.0.44',
+    label: '6.0.44（推荐）修复 Opus 5.6 和 Sonnet 5.6 的系统提示与工具定义（需网关 v2.0.243 或更高，绑定 CC 2.1.354）',
+    size: 175210140,
+    manifestSha256: '7fa1d3d209255f4d694fe9a4aa0c2d61530fdf63c0e5f8436765c2ac21c6cc2c',
+    sha256: 'b24216d137814bb763aa7cdd7d5cfd5bcd405198ee37b131464883f8328be3be',
+  },
+  {
     tag: 'payload-2026.12.22-crag-6.0.43',
-    label: '6.0.43（推荐）模拟 macOS 时保留客户端工作目录和 memory 目录（需网关 v2.0.243 或更高，绑定 CC 2.1.354）',
+    label: '6.0.43 模拟 macOS 时保留客户端工作目录和 memory 目录（需网关 v2.0.243 或更高，绑定 CC 2.1.354）',
     size: 174866490,
     manifestSha256: 'c4f58f7d31d3a4b41675022f402e8faea1b2dbe240176502cc7817b5a2fd3a0d',
     sha256: 'f661834307f91a7548ee21fbcbcd5ecd369790c9e4b4aa06aacdf473774ee92a',
