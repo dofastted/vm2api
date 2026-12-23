@@ -396,9 +396,11 @@ impl ExitFsm {
         let prev = inner.state;
         let was_active = inner.is_active();
         inner.half_open_probe_in_flight = false;
-        if matches!(prev, ExitHealthState::ManuallyDisabled) {
-            // Keep last_error = None on manually disabled exits.
-            inner.last_error = None;
+        // A late failure from another in-flight request must not make a 407 or
+        // TLS quarantine retryable. Preserve the original operator diagnostic.
+        if matches!(prev, ExitHealthState::ManuallyDisabled)
+            || matches!(prev, ExitHealthState::Quarantined { reason } if reason.is_immediate_quarantine())
+        {
             return TransitionOutcome {
                 prev,
                 next: prev,

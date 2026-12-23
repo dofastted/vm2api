@@ -1782,6 +1782,31 @@ fn fsm_network_quarantine_gets_timed_half_open_trial_auth_and_tls_stay_sticky() 
 }
 
 #[test]
+fn late_network_failure_cannot_make_auth_or_tls_quarantine_retryable() {
+    let cfg = FsmConfig {
+        quarantine_threshold: 2,
+        ..Default::default()
+    };
+    for reason in [FailureKind::AuthFailed, FailureKind::TlsVerifyFailed] {
+        let fsm = ExitFsm::new(0, cfg.clone(), false, false);
+        // Both requests passed admission before the first one quarantined the exit.
+        fsm.check_admissible(1).unwrap();
+        fsm.check_admissible(2).unwrap();
+        fsm.record_failure(3, reason, "operator needed", false);
+        fsm.record_failure(4, FailureKind::Transport, "late dial error", false);
+        assert_eq!(fsm.check_admissible(600_000), Err("quarantined"));
+        assert_eq!(
+            fsm.snapshot().health,
+            ExitHealthState::Quarantined { reason }
+        );
+        assert_eq!(
+            fsm.try_claim_active_probe(600_000, 0),
+            ProbeEligibility::Skip("quarantined")
+        );
+    }
+}
+
+#[test]
 fn fleet_circuit_breaker_freezes_automatic_quarantine() {
     let clock = Arc::new(ManualClock::new(100_000));
     let mut cfg = Config {
@@ -2031,6 +2056,17 @@ async fn quarantined_exit_resolves_dns_again_after_upstream_recovers_without_pro
     assert_eq!(parsed.header.id, 0x4242);
     assert_eq!(parsed.answers.len(), 1);
     assert_eq!(dns_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(exit.fsm.snapshot().health, ExitHealthState::Healthy);
+
+    // EDNS padding bypasses the cache and cold-miss singleflight path.
+    engine.record_exit_failure(&exit, FailureKind::Transport, "upstream down");
+    engine.record_exit_failure(&exit, FailureKind::Transport, "upstream down");
+    clock.advance(Duration::from_secs(61));
+    let mut padded = build_dns_query(0x4243, &[("example.com.", DNS_TYPE_A)], false, true);
+    padded.truncate(padded.len() - 2); // Replace empty OPT RDLENGTH.
+    padded.extend_from_slice(&[0, 5, 0, 12, 0, 1, 0]); // One byte of padding (option 12).
+    engine.resolve_dns(&padded, None).await.unwrap();
+    assert_eq!(dns_hits.load(Ordering::Relaxed), 2);
     assert_eq!(exit.fsm.snapshot().health, ExitHealthState::Healthy);
 }
 
