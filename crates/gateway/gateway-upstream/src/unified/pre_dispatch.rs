@@ -653,10 +653,14 @@ impl FailoverRunner {
             ));
         }
 
-        // Step 1c1d: When global `health_probe.cache_default` is enabled, short-circuit probes
+        // A disabled legacy converter must reject even a probe-shaped prompt.
+        let conversion_disabled = crate::routing_gates::is_codex_completion(ctx, model_family)
+            && routing_snap.raw["codex"]["convert"]["completions_to_codex"] == false;
+        // Step 1c1d: When the target vendor enables cached probes, short-circuit them
         // BEFORE client/protocol routing gates (`codex`, `gemini`, `client_blocked`, `claude_code_only`)
         // while preserving API key authz (`group_type`, `allowed_models`) and official-CC exclusions.
         if !panel_diagnostics
+            && !conversion_disabled
             && previous_metadata.is_none()
             && hp_cfg.cache_default.enabled
             && hp_cfg.intercept_unofficial
@@ -711,13 +715,11 @@ impl FailoverRunner {
         // `codex-restriction.mjs:11-44`, `gemini/routes.mjs:7054`).
         // Standalone Google AI Plan access point works even when CRAGGemini (`routing.gemini.enabled`) is off.
         if gemini_transport_override != Some(GeminiTransportOverride::GoogleAiPlanOnly) {
-            if let Err(err) = crate::routing_gates::evaluate_platform_routing_gates(
+            if let Err(err) = crate::routing_gates::request_gate(
+                ctx,
                 model_family,
-                &ctx.endpoint_kind,
                 origin_pool_id.as_str(),
                 panel_diagnostics,
-                &ctx.headers,
-                &ctx.raw_body,
                 &routing_snap.raw,
             ) {
                 return Ok(PreDispatchIngressOutcome::ShortCircuit(

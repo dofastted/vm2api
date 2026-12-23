@@ -48,6 +48,7 @@ pub fn block<T: Send>(f: impl std::future::Future<Output = T> + Send) -> Option<
 
 /// Late-bound dependencies attached once the control plane finishes assembly.
 pub struct HotDeps {
+    pub failover: std::sync::Weak<gateway_upstream::FailoverRunner>,
     pub slots: Arc<SlotPlane>,
     pub host: Arc<HostPlane>,
     pub p6r: Arc<P6Runtime>,
@@ -92,6 +93,9 @@ impl ProcessRoutingHooks {
     /// `runtime_view` file snapshot so the Rust dataplane sees the new config without lag.
     pub fn publish(&self, doc: &Value) {
         if let Some(d) = self.deps.get() {
+            if let Some(runner) = d.failover.upgrade() {
+                runner.configure_tool_history(doc);
+            }
             *d.host.kernel_routing.cur.write() =
                 vm2_core::routing::vendors::project(doc, "anthropic");
         }
@@ -256,7 +260,7 @@ impl RoutingHooks for ProcessRoutingHooks {
 
     fn scheduler_reload(&self, routing: &Value, _pool_scheduler_config: &Value) {
         self.publish(routing);
-        if self.gateway_store.runtime_view.routing().raw.get("vendors") != routing.get("vendors") {
+        if &self.gateway_store.runtime_view.routing().raw != routing {
             self.gateway_store.runtime_view.reload_routing_now();
         }
         (self.on_resync)("panel_routing_save");

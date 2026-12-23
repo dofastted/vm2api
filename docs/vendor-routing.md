@@ -108,7 +108,7 @@ GET 和容量操作的回执包含 `data.capacity_presets.<厂牌>`，其中 `st
 |---|---|---|---|
 |compatibility.preserve_pruned_tool_results|A|false，布尔|订阅请求在脱敏前核对同密钥、明确会话及历史，官方原样转发和付费渠道豁免|
 |compatibility.tool_result_prune_cache_mib|A|32，16 / 32 / 64 / 128 MiB|工具历史内存缓存，单会话 2 MiB，单段 256 KiB，保留 1 小时|
-|compatibility.min_max_tokens|A|`{"enabled":true,"value":128,"mode":"floor"}`，value 为 1–4096 整数 token，mode 为 floor / preserve|Anthropic 订阅和付费渠道。floor 抬高到下限，preserve 保留原值。开启时两种模式在不大于思考预算时补足 value，关闭沿用 Rust 自动处理，官方原样转发豁免。旧 no_raise、raise 仅迁移读取|
+|compatibility.min_max_tokens|A|`{"enabled":true,"value":128,"mode":"floor"}`，value 为 1–4096 整数 token，mode 为 floor / preserve|Anthropic 订阅和付费渠道。floor 抬高到下限，preserve 保留原值。开启时两种模式在不大于思考预算时补足 value，关闭沿用 Rust 自动处理，官方原样转发豁免。允许部分 PUT，省略的键保留原值。旧 no_raise、raise 仅迁移读取|
 |codex.convert.completions_to_codex|O|true，布尔|`/v1/completions` 转 Codex，关闭返回 400 `protocol_not_allowed`，独立于 Chat|
 
 以下沿用原路径、字段、范围、单位和安装默认。A 使用 `tiers`、`quota`、`inference.prewarm_enabled`、`inference.mode_b_*`、`inference.session_idle_ttl_seconds`、`anthropic.brand_sanitizer`、`compatibility.preserve_thinking_signatures`。签名修复移至 `vendors.anthropic.scheduler.signature_repair`，默认 false，failure_and_retry 在保留签名时读取。O 使用 `codex.quota` 其余字段及 `codex.upstream_transport`。G 使用 `gemini.pool` 其余宿主参数、`gemini.shm`、`gemini.waf_sanitizer`、`compatibility.craggemini_preserve_thought_signatures`。`ABV_TEXT_DATA_URL_MODE` 仅曾参与面板展示，实际以 `gemini.waf_sanitizer.text_data_url_mode` 为准。套餐表和单账号覆盖沿用原接口。

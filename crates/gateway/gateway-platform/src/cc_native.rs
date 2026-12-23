@@ -632,7 +632,7 @@ impl CcNativeBuilder {
             subagent_telemetry.code_request_class,
             "main" | "subagent" | "workflow" | "compaction"
         );
-        let max_tokens = resolve_cc_max_tokens(
+        let baseline = resolve_cc_max_tokens(
             &model_lower,
             draft.params().max_tokens,
             &draft.params().thinking,
@@ -648,11 +648,25 @@ impl CcNativeBuilder {
                 &model_lower,
                 &draft.params().thinking,
                 draft.params().effort.as_deref(),
-                max_tokens,
+                baseline,
                 is_official_cc_inbound,
                 has_unsigned_open_loop_assistant,
                 is_count_tokens,
             )
+        };
+        // Resolve inferred thinking (effort and legacy model conversions) before
+        // imposing a small caller limit. Anthropic requires budget < max_tokens.
+        let max_tokens = match (draft.anthropic_token_gap, draft.params().max_tokens) {
+            (Some(gap), Some(limit)) => {
+                let budget = thinking_val
+                    .as_ref()
+                    .and_then(|v| v["budget_tokens"].as_u64());
+                match budget {
+                    Some(n) if n >= u64::from(limit) => (n as u32).saturating_add(gap),
+                    _ => limit.min(baseline),
+                }
+            }
+            _ => baseline,
         };
         let thinking_display_updates = thinking_val
             .as_ref()

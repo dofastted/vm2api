@@ -76,7 +76,38 @@ async fn every_vendor_field_round_trips_through_a_live_snapshot_in_isolation() {
     ));
     let rt = RoutingRuntime::load(path.clone(), gateway.clone()).unwrap();
     gateway.0.reload_routing_now();
+    for invalid in [
+        json!({"enabled":1}),
+        json!({"value":0}),
+        json!({"value":4097}),
+        json!({"value":2.5}),
+        json!({"mode":"no_raise"}),
+        json!({"mode":"raise"}),
+        json!({"no_raise":true}),
+    ] {
+        assert_eq!(
+            rt.put(json!({"compatibility":{"min_max_tokens":invalid}}))
+                .await
+                .unwrap_err()
+                .status,
+            400
+        );
+    }
+    for patch in [
+        json!({"enabled":false}),
+        json!({"value":256}),
+        json!({"mode":"preserve"}),
+    ] {
+        rt.put(json!({"compatibility":{"min_max_tokens":patch}}))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        rt.current()["compatibility"]["min_max_tokens"],
+        json!({"enabled":false,"value":256,"mode":"preserve"})
+    );
     for vendor in vendors::NAMES {
+        assert_eq!(rt.put(json!({"vendors":{(vendor):{"scheduler":{"unbound_idle_first_window_seconds":120}}}})).await.unwrap_err().status, 400);
         for section in ["vendors", "health_probe"] {
             let mut paths = Vec::new();
             leaves(&rt.current()[section][vendor], "", &mut paths);
@@ -141,8 +172,25 @@ async fn every_vendor_field_round_trips_through_a_live_snapshot_in_isolation() {
 fn migration_freezes_legacy_inheritance_before_normalization_and_only_writes_once() {
     let path = std::env::temp_dir().join(format!("vendor-migration-{}.json", std::process::id()));
     let sample = json!({"pool":{"strategy":"cache_first","queue_max":17,"session_busy_wait_ms":0},"failover":{"total_retry_deadline_ms":155000,"same_account_retry_max_hop_ms":0},"codex":{"pool":{"strategy":"fill","queue_timeout_ms":3300},"quota":{"account_max_concurrency":7}},"sticky":{"enabled":false},"gemini":{"attach_native_side_requests":false,"pool":{"strategy":null,"max_queue":0},"sticky":{"enabled":true,"ttl_seconds":90}},"health_probe":{"realtime_probe":false,"match":{"max_tokens":20}}});
+    let mut sample = sample;
+    sample["compatibility"]["min_max_tokens"] = json!({"mode":"no_raise","enabled":false});
+    sample["pool"]["unbound_idle_first_window_seconds"] = json!(75);
     std::fs::write(&path, sample.to_string()).unwrap();
     let doc = config::load_vendor_routing(&path).unwrap();
+    assert_eq!(
+        doc["compatibility"]["min_max_tokens"],
+        json!({"mode":"preserve","enabled":false,"value":128})
+    );
+    assert_eq!(
+        config::min_max_tokens(Some(&json!({"mode":"raise"})))["mode"],
+        "floor"
+    );
+    assert_eq!(doc["pool"]["unbound_idle_first_window_seconds"], 75);
+    assert!(
+        doc["mixed_pool_defaults"]
+            .get("unbound_idle_first_window_seconds")
+            .is_none()
+    );
     let first = std::fs::read(&path).unwrap();
     assert_eq!(doc, config::load_vendor_routing(&path).unwrap());
     assert_eq!(first, std::fs::read(&path).unwrap());

@@ -348,6 +348,7 @@ pub type LiveProbe = dyn Fn(
     + Sync;
 
 pub struct FailoverRunner {
+    pub(crate) tool_history: Arc<parking_lot::Mutex<crate::tool_history::History>>,
     pub live_probe: std::sync::OnceLock<Arc<LiveProbe>>,
     engine: Arc<SchedulerEngine>,
     auth_store: Arc<dyn AuthStore>,
@@ -382,6 +383,9 @@ pub struct FailoverRunner {
 }
 
 impl FailoverRunner {
+    pub fn configure_tool_history(&self, routing: &serde_json::Value) {
+        self.tool_history.lock().configure(routing);
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         engine: Arc<SchedulerEngine>,
@@ -432,6 +436,7 @@ impl FailoverRunner {
         ));
         Self {
             live_probe: std::sync::OnceLock::new(),
+            tool_history: Arc::default(),
             engine,
             auth_store,
             fleet_store,

@@ -228,6 +228,14 @@ impl RoutingRuntime {
         let mut applied =
             loaded.is_some() && loaded == doc.get("vendors") && data["gemini_sync"]["ok"] != false;
         if let Some(snapshot) = snapshot.as_ref() {
+            for path in [
+                "/compatibility/min_max_tokens",
+                "/compatibility/preserve_pruned_tool_results",
+                "/compatibility/tool_result_prune_cache_mib",
+                "/codex/convert/completions_to_codex",
+            ] {
+                applied &= snapshot.raw.pointer(path) == doc.pointer(path);
+            }
             let mut probes = config::normalize_health_probe(snapshot.raw.get("health_probe"));
             let expected = config::normalize_health_probe(doc.get("health_probe"));
             for name in vendors::NAMES {
@@ -553,6 +561,15 @@ impl RoutingRuntime {
 
     /// Both callers hold `queue` from the snapshot through publication and hot-apply.
     async fn persist_locked(&self, body: &Value, cur: Arc<Value>) -> Result<Applied, Bad> {
+        if body
+            .pointer("/codex/convert/completions_to_codex")
+            .is_some_and(|v| !v.is_boolean())
+        {
+            return Err(validate::bad(
+                "invalid_codex_convert",
+                "codex.convert.completions_to_codex 必须是布尔值",
+            ));
+        }
         let b = Some(body);
         let bm = plain_object(b);
         let c = Some(cur.as_ref());
@@ -698,6 +715,14 @@ impl RoutingRuntime {
                 .filter(|v| truthy(Some(v)))
                 .cloned();
             let mut nc = merge2(prev_c.as_ref(), Some(cp));
+            if let Some(patch) = cpm.get("min_max_tokens") {
+                let limits = config::merge_min_max_tokens(
+                    cur.pointer("/compatibility/min_max_tokens"),
+                    patch,
+                )
+                .map_err(|msg| validate::bad("invalid_min_max_tokens", msg))?;
+                set(&mut nc, "min_max_tokens", limits);
+            }
             for key in ["blocked_clients", "craggemini_usage_passthrough_presets"] {
                 if let Some(patch) = cpm.get(key).filter(|v| v.is_object()) {
                     let base = prop(prev_c.as_ref(), key).filter(|v| v.is_object());
@@ -1337,6 +1362,8 @@ fn present_compatibility(compat: Js<'_>) -> Value {
     let p = is_true(out.get("preserve_pruned_tool_results"));
     set(&mut out, "preserve_pruned_tool_results", Value::Bool(p));
     let mib = config::normalize_prune_cache_mib(out.get("tool_result_prune_cache_mib"));
+    let limits = config::min_max_tokens(out.get("min_max_tokens"));
+    set(&mut out, "min_max_tokens", limits);
     set(&mut out, "tool_result_prune_cache_mib", mib);
     let pl = vm2_core::routing::normalize::normalize_craggemini_system_placement(
         out.get("craggemini_system_placement"),

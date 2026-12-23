@@ -950,12 +950,65 @@ fn text_or(v: Js<'_>, fb: &str, n: usize) -> String {
     if t.is_empty() { fb.to_owned() } else { t }
 }
 
+pub fn min_max_tokens(raw: Option<&Value>) -> Value {
+    let raw = raw.unwrap_or(&Value::Null);
+    let mode = match raw
+        .get("mode")
+        .or_else(|| raw.get("tier"))
+        .and_then(Value::as_str)
+    {
+        Some("preserve" | "不改" | "unchanged" | "no_raise") => "preserve",
+        Some("floor" | "default" | "raise") => "floor",
+        _ if raw["no_raise"] == true || raw["raise"] == false => "preserve",
+        _ => "floor",
+    };
+    let value = raw
+        .get("value")
+        .unwrap_or(raw)
+        .as_f64()
+        .map(f64::round)
+        .filter(|n| *n >= 1.)
+        .unwrap_or(128.)
+        .min(4096.) as u64;
+    json!({"enabled":raw!=false && raw["enabled"]!=false,"value":value,"mode":mode})
+}
+
+pub fn merge_min_max_tokens(previous: Option<&Value>, patch: &Value) -> Result<Value, String> {
+    let mut result = min_max_tokens(previous);
+    for (key, value) in patch
+        .as_object()
+        .ok_or("compatibility.min_max_tokens 必须是对象")?
+    {
+        let valid = match key.as_str() {
+            "enabled" => value.is_boolean(),
+            "value" => value
+                .as_f64()
+                .is_some_and(|n| n.fract() == 0. && (1.0..=4096.0).contains(&n)),
+            "mode" => matches!(value.as_str(), Some("floor" | "preserve")),
+            _ => false,
+        };
+        if !valid {
+            return Err(format!("compatibility.min_max_tokens.{key} 无效"));
+        }
+        result[key] = value.clone();
+    }
+    Ok(result)
+}
+
 /// Only the owner of routing.json writes the migration. Preserve the original
 /// sections before any panel allow-list can discard rollback-only keys.
 pub fn load_vendor_routing(path: &std::path::Path) -> Result<Value, String> {
     let mut doc: Value = serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     let mut changed = vm2_core::routing::vendors::migrate(&mut doc)?;
+    let limits = min_max_tokens(doc.pointer("/compatibility/min_max_tokens"));
+    if doc["compatibility"]["min_max_tokens"] != limits {
+        if !doc["compatibility"].is_null() && !doc["compatibility"].is_object() {
+            return Err("invalid compatibility".into());
+        }
+        doc["compatibility"]["min_max_tokens"] = limits;
+        changed = true;
+    }
     let hp = normalize_health_probe(doc.get("health_probe"));
     if !doc["health_probe"].is_object() {
         doc["health_probe"] = json!({});

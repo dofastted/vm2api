@@ -987,6 +987,7 @@ fn resolve_anthropic_direct_thinking_and_max_tokens(
         .max_tokens
         .unwrap_or(DEFAULT_ANTHROPIC_DIRECT_MAX_TOKENS)
         .max(1);
+    let gap = draft.anthropic_token_gap.unwrap_or(4_096);
     // Resolve after endpoint model mapping, so aliases receive the target's thinking policy.
     let mut mode = &draft.params().thinking;
     let adaptive;
@@ -1015,7 +1016,7 @@ fn resolve_anthropic_direct_thinking_and_max_tokens(
                     .unwrap_or(8_192)
                     .max(1_024);
                 if max_tokens <= budget {
-                    max_tokens = budget.saturating_add(4_096);
+                    max_tokens = budget.saturating_add(gap);
                 }
                 let mut obj = Map::new();
                 obj.insert("type".to_owned(), Value::String("enabled".to_owned()));
@@ -1042,7 +1043,7 @@ fn resolve_anthropic_direct_thinking_and_max_tokens(
             if let Some(b) = budget_tokens {
                 let budget = (*b).max(1_024);
                 if max_tokens <= budget {
-                    max_tokens = budget.saturating_add(4_096);
+                    max_tokens = budget.saturating_add(gap);
                 }
                 obj.insert("budget_tokens".to_owned(), json!(budget));
             }
@@ -1066,7 +1067,7 @@ fn resolve_anthropic_direct_thinking_and_max_tokens(
                 .unwrap_or(8_192)
                 .max(1_024);
             if max_tokens <= budget {
-                max_tokens = budget.saturating_add(4_096);
+                max_tokens = budget.saturating_add(gap);
             }
             let mut obj = Map::new();
             obj.insert("type".to_owned(), Value::String("enabled".to_owned()));
@@ -1083,7 +1084,7 @@ fn resolve_anthropic_direct_thinking_and_max_tokens(
             } else {
                 let budget = gateway_ir::effort_to_budget_tokens(&l).unwrap_or(8_192);
                 if max_tokens <= budget {
-                    max_tokens = budget.saturating_add(4_096);
+                    max_tokens = budget.saturating_add(gap);
                 }
                 Some(json!({
                     "type": "enabled",

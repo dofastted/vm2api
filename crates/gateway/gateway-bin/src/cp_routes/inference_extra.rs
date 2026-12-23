@@ -405,13 +405,8 @@ pub async fn handle_openai_completions_http(
     let chat_body = completions_body_to_chat_body(obj);
     let chat_bytes = serde_json::to_vec(&chat_body).unwrap_or_default();
 
-    let new_uri = match parts.uri.query() {
-        Some(q) if !q.is_empty() => format!("/v1/chat/completions?{q}"),
-        _ => "/v1/chat/completions".to_owned(),
-    };
-    if let Ok(parsed_uri) = new_uri.parse::<Uri>() {
-        parts.uri = parsed_uri;
-    }
+    // Keep the authenticated request path so protocol policy can distinguish
+    // legacy Completions while the wire parser consumes the converted Chat body.
     parts.headers.remove(header::CONTENT_LENGTH);
     parts.headers.insert(
         header::CONTENT_TYPE,

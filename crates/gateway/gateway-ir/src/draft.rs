@@ -1187,6 +1187,8 @@ pub struct AttemptDraft {
     semantics_override: Option<ProtocolSemantics>,
     passthrough_override: Option<PlatformPassthrough>,
     pub preserve_thinking_signatures: bool,
+    /// Minimum output room when Anthropic thinking consumes the requested limit.
+    pub anthropic_token_gap: Option<u32>,
     /// Validated caller working directory detected from the inbound request BEFORE `# Environment`
     /// or `system[]` is stripped by downstream builders.
     pub detected_caller_cwd: Option<String>,
@@ -1224,6 +1226,7 @@ impl AttemptDraft {
             semantics_override: None,
             passthrough_override: None,
             preserve_thinking_signatures: false,
+            anthropic_token_gap: None,
             detected_caller_cwd: None,
             outbound_caller_cwd: None,
             caller_cwd_resolved: false,
@@ -1250,6 +1253,7 @@ impl AttemptDraft {
             && self.semantics_override.is_none()
             && self.passthrough_override.is_none()
             && !self.preserve_thinking_signatures
+            && self.anthropic_token_gap.is_none()
             && self.id_map.is_empty()
     }
 

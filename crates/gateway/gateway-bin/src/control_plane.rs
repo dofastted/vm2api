@@ -543,6 +543,10 @@ impl ControlPlaneRuntime {
             tracing::warn!(error=%err,"mixed pools still use the recorded migration defaults");
         }
         apply_boot_routing_defaults(&mut routing_doc);
+        wired
+            .dataplane
+            .failover
+            .configure_tool_history(&routing_doc);
         let cooldown_revalidator = Arc::new(CodexCooldownRevalidator::new(Some(&routing_doc)));
         let notify_backend = ProcessNotify::new(&env_map);
         let notify_svc = Arc::new(
@@ -1081,6 +1085,7 @@ impl ControlPlaneRuntime {
         }));
         let _ = routing_hooks.monitors.set(Arc::clone(&late_monitors));
         let _ = routing_hooks.deps.set(HotDeps {
+            failover: Arc::downgrade(&wired.dataplane.failover),
             slots: Arc::clone(&slot_plane),
             host: Arc::clone(&host_plane),
             p6r: Arc::clone(&p6_runtime),
