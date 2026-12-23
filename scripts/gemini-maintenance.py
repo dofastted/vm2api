@@ -89,14 +89,13 @@ RUNTIME_FILES = (
     "scripts/gemini_host_inference.py",
     "scripts/gemini_host_native.py",
     "scripts/gemini-host-egress.sh",
-    "legacy/scripts/install-gemini-payload.mjs",
-    "legacy/node/src/lib/gemini/payload.mjs",
     "bin/kin-egress",
     "scripts/gemini_host_apparmor.py",
     "scripts/gemini_agy_patch.py",
     "config/capacity-defaults.json",
 )
-VERIFIER_FILES = RUNTIME_FILES[5:7]
+# The payload verifier: one file that is on every released runtime file list.
+VERIFIER = "scripts/gemini_agy_patch.py"
 MEMBERS = ("manifest.json", "manifest.sig", "agy", "craggemini", "libagy_bridge.so")
 ASSETS = (
     *[name for name in MEMBERS if name != "agy"],
@@ -862,6 +861,11 @@ def timestamp():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def has_payload_cli(path):
+    # Releases that verify payloads with Node ship this module without the CLI.
+    return b'"install-payload"' in read_root(path, 1 << 20)
+
+
 class Maintenance:
     def __init__(
         self,
@@ -916,16 +920,9 @@ class Maintenance:
         self.release, self.pins, self.egress_pin = self.read_bundle()
         # Optional display metadata for manually signed manifests that use the
         # same CLI binary. The signed verifier, not this pattern, checks hashes.
-        verifier_code = read_root(self.bundle / VERIFIER_FILES[1], 256 * 1024)
-        cli_pin = re.search(
-            rb"(?m)^export const AGY_SHA256 = '([0-9a-f]{64})'$", verifier_code
-        )
-        self.known_cli = cli_pin[1].decode("ascii") if cli_pin else None
-        self.known_cli_digests = (
-            {self.known_cli, AGY_PATCHED_SHA256}
-            if self.known_cli == AGY_UNPATCHED_SHA256
-            else ({self.known_cli} if self.known_cli else set())
-        )
+        require_root(self.bundle / VERIFIER, stat.S_ISREG)
+        self.known_cli = AGY_UNPATCHED_SHA256
+        self.known_cli_digests = {AGY_UNPATCHED_SHA256, AGY_PATCHED_SHA256}
         self.guard = threading.Lock()
         self.job = None
         self.verified = {}
@@ -1324,7 +1321,7 @@ class Maintenance:
         )
         tools = all(
             shutil.which(tool, path=SYSTEM_ENV["PATH"])
-            for tool in ("node", "ip", "nft", "setpriv", "bwrap", "curl", "openvt")
+            for tool in ("ip", "nft", "setpriv", "bwrap", "curl", "openvt")
         )
         check(
             "runtime_tools",
@@ -2025,21 +2022,20 @@ class Maintenance:
                 )
             )
         for root in (runtime, self.bundle):
-            for member in VERIFIER_FILES:
-                try:
-                    info = require_root(root / member, stat.S_ISREG)
-                    tuples.append(
-                        (
-                            info.st_dev,
-                            info.st_ino,
-                            info.st_mode,
-                            info.st_size,
-                            info.st_ctime_ns,
-                            info.st_mtime_ns,
-                        )
+            try:
+                info = require_root(root / VERIFIER, stat.S_ISREG)
+                tuples.append(
+                    (
+                        info.st_dev,
+                        info.st_ino,
+                        info.st_mode,
+                        info.st_size,
+                        info.st_ctime_ns,
+                        info.st_mtime_ns,
                     )
-                except (OSError, ValueError):
-                    tuples.append(None)
+                )
+            except (OSError, ValueError):
+                tuples.append(None)
         if payload == self.current and any(
             not os.access(payload / name, os.X_OK) for name in ("agy", "craggemini")
         ):
@@ -2053,17 +2049,18 @@ class Maintenance:
         members = CRAG_MEMBERS if self.is_crag_manifest(raw) else MEMBERS
         for name in members:
             require_root(payload / name, stat.S_ISREG)
-        for relative in VERIFIER_FILES:
-            require_root(verifier_root / relative, stat.S_ISREG)
+        require_root(verifier_root / VERIFIER, stat.S_ISREG)
         output = command(
             [
-                "/usr/bin/node",
-                str(verifier_root / VERIFIER_FILES[0]),
+                "/usr/bin/python3",
+                "-I",
+                str(verifier_root / VERIFIER),
+                "install-payload" if dest else "verify-payload",
                 "--source",
                 str(payload),
                 "--public-key",
                 str(key),
-                *(["--dest", str(dest)] if dest else ["--check"]),
+                *(["--dest", str(dest)] if dest else []),
             ],
             45,
             "payload_invalid",
@@ -2516,7 +2513,7 @@ class Maintenance:
         for entry in (
             fetcher,
             self.descriptor,
-            *(self.bundle / name for name in VERIFIER_FILES),
+            self.bundle / VERIFIER,
         ):
             require_root(entry, stat.S_ISREG)
         argv = [
@@ -2605,7 +2602,7 @@ class Maintenance:
         for entry in (
             fetcher,
             self.descriptor,
-            *(self.bundle / name for name in VERIFIER_FILES),
+            self.bundle / VERIFIER,
         ):
             require_root(entry, stat.S_ISREG)
         argv = [
@@ -2699,8 +2696,15 @@ class Maintenance:
             if rollback:
                 archived = self.backup / "before/runtime" / relative
                 source = archived if exists(archived) else self.bundle / relative
-            elif relative in VERIFIER_FILES and verifier_root is not None:
-                source = verifier_root / relative
+            elif relative == VERIFIER:
+                # Also the module gemini-host.py imports and runs, so it follows
+                # the host files. A kept host takes another copy only if that
+                # copy can install payloads and the kept host already relies on it.
+                source = self.bundle / relative
+                if keep_existing and exists(current):
+                    source = current
+                    if verifier_root is not None and has_payload_cli(current):
+                        source = verifier_root / relative
             else:
                 source = (
                     current
@@ -2734,7 +2738,7 @@ class Maintenance:
             raise fail("egress_pin_mismatch") from None
 
     def prepare_dependencies(self):
-        tools = ("node", "python3", "ip", "nft", "setpriv", "bwrap", "curl", "openvt")
+        tools = ("python3", "ip", "nft", "setpriv", "bwrap", "curl", "openvt")
         if all(shutil.which(tool, path=SYSTEM_ENV["PATH"]) for tool in tools):
             return
         if not Path("/usr/bin/apt-get").is_file():
@@ -2753,7 +2757,6 @@ class Maintenance:
                 "install",
                 "-y",
                 "--no-install-recommends",
-                "nodejs",
                 "python3",
                 "iproute2",
                 "nftables",

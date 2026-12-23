@@ -25,8 +25,6 @@ FILES = (
     "scripts/gemini_host_native.py",
     "scripts/gemini-host-egress.sh",
     "scripts/fetch-default-gemini.py",
-    "legacy/scripts/install-gemini-payload.mjs",
-    "legacy/node/src/lib/gemini/payload.mjs",
     "deploy/payload.json",
     "deploy/gemini-host.service.example",
 )
