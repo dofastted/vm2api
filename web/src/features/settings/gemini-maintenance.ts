@@ -325,8 +325,7 @@ cd ${dir}
 if [[ -e .git || -L .git ]]; then
   if ! version=$(git show HEAD:VERSION) || [[ "\${version#v}" != "${cleanVer}" ]] ||
      ! git diff --quiet HEAD -- VERSION deploy/install.sh deploy/payload.json "deploy/gemini*" \\
-       "scripts/*gemini*" scripts/fetch-artifact-grant.mjs "legacy/scripts/*gemini*" \\
-       legacy/node/src/lib/gemini src/lib/gemini src/lib/admin/artifact-grant.mjs; then
+       "scripts/*gemini*"; then
     echo "无法确认宿主源码与控制面一致，请先同步 v${cleanVer} 源码再重试。" >&2
     exit 1
   fi

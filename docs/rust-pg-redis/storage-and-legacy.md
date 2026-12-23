@@ -48,21 +48,23 @@ SELECT to_regclass('codex_slot_revision') AS slot_revision,
 
 [写入权检查器](../../scripts/ci/check-data-ownership.mjs) 扫描静态表名和部分已知写入构造器，无法覆盖所有动态 SQL、宿主工具和外部服务。8 张只登记 Rust 的表为 `codex_drain_order`、`codex_slot_revision`、`image_billing_holds`、`plugin_runs`、`plugin_slot_states`、`plugins`、`policy_device_cooldowns` 和 `risk_dynamic_rules`。旧库迁移的 49 张表是独立口径，无法用 67 减 49 计算迁移缺失数。
 
-## 本轮分割
+## 分割记录（历史）
+
+下表是删除 `legacy/` 之前那一轮的记录，里面的 `legacy/` 路径现在只在 `legacy-node` 分支上。
 
 | 对象 | 处理 | 验证和保留理由 |
 | --- | --- | --- |
-| SQLite 离线工具 | 将验收脚本从 `scripts/verify-pg-migration-e2e.mjs` 迁至 [legacy/scripts](../../legacy/scripts/verify-pg-migration-e2e.mjs)。连同迁移器、造数器单列为 `sqlite_migration_scripts`，外部直接调用者需更新路径 | [检查器](../../scripts/ci/check-surfaces.mjs) 拒绝在 `legacy/node/src`、`scripts` 和其余 `legacy/scripts` 的 JS 文件直接引入 SQLite 驱动。此检查只认字面量，测试夹具及部署脚本中的旧库保护仍保留 |
-| 死代码 | 删除 [出口检查](../../scripts/verify-oauth-egress.mjs) 中不会到达的 SQLite 查询。驱动解析只会返回 postgres 或抛错。删除一直返回空值的 `getDbPath` 及指标调用中无人读取的参数 | [指标采集](../../legacy/node/src/lib/db/database-metrics.mjs) 在 PG 上执行。保留显式拒绝 SQLite 和未迁移旧库的启动保护 |
-| 易误删的代码 | [sqlite-pool.mjs](../../legacy/node/src/lib/db/sqlite-pool.mjs) 实际使用 PG 线程池，去掉单一引擎的冗余模式标志并修正停止函数名。保留冻结模块使用的旧文件名 | [SQL 适配器](../../legacy/node/src/lib/db/pg/sql-compat.mjs) 把旧查询转换为 PG 语法，旧模块、回退及测试仍调用它。删除会破坏 PG 读取 |
+| SQLite 离线工具 | 将验收脚本从 `scripts/verify-pg-migration-e2e.mjs` 迁至 [legacy/scripts](https://github.com/dofastted/vm2api/blob/legacy-node/legacy/scripts/verify-pg-migration-e2e.mjs)。连同迁移器、造数器单列为 `sqlite_migration_scripts`，外部直接调用者需更新路径 | [检查器](../../scripts/ci/check-surfaces.mjs) 拒绝在 `legacy/node/src`、`scripts` 和其余 `legacy/scripts` 的 JS 文件直接引入 SQLite 驱动。此检查只认字面量，测试夹具及部署脚本中的旧库保护仍保留 |
+| 死代码 | 删除 [出口检查](https://github.com/dofastted/vm2api/blob/legacy-node/scripts/verify-oauth-egress.mjs) 中不会到达的 SQLite 查询。驱动解析只会返回 postgres 或抛错。删除一直返回空值的 `getDbPath` 及指标调用中无人读取的参数 | [指标采集](https://github.com/dofastted/vm2api/blob/legacy-node/legacy/node/src/lib/db/database-metrics.mjs) 在 PG 上执行。保留显式拒绝 SQLite 和未迁移旧库的启动保护 |
+| 易误删的代码 | [sqlite-pool.mjs](https://github.com/dofastted/vm2api/blob/legacy-node/legacy/node/src/lib/db/sqlite-pool.mjs) 实际使用 PG 线程池，去掉单一引擎的冗余模式标志并修正停止函数名。保留冻结模块使用的旧文件名 | [SQL 适配器](https://github.com/dofastted/vm2api/blob/legacy-node/legacy/node/src/lib/db/pg/sql-compat.mjs) 把旧查询转换为 PG 语法，旧模块、回退及测试仍调用它。删除会破坏 PG 读取 |
 | Rust 构建 | [网关](../../crates/gateway/gateway-bin/src/cp_routes/vm_codex.rs) 的随包清单及默认上游地址迁到 [config](../../config/codex-kernel-updates.json)。新地址在 main 发布前返回 404 时使用内嵌清单。Node 留下迁移时的冻结副本 | 两种架构的构建阶段只复制独立清单。[检查器](../../scripts/ci/check-contracts.mjs) 拒绝非测试 Rust 跨目录字面量 `include_str!`、`include_bytes!` 引用 `legacy/`。测试金样仍单独保留 |
 | 槽位资源 | 两种镜像直接复制 [vm2-slot 自带的两个 seccomp 文件](../../crates/control-plane/vm2-slot/data/slotdrv)，新布局优先用它们。旧布局下仍能找到原目录 | 两套 JSON 本轮逐字节相同。未改策略内容。运行中容器的历史布局兼容和实际创建仍需镜像测试 |
 
 [镜像构建上下文](../../.dockerignore) 已排除 SQLite 造数和端到端验收工具。升级脚本仍能在镜像中找到离线迁移器。
 
-## 剩余 Node 依赖和删除顺序
+## Node 删除进度
 
 1. **业务回退（已删除）**。网关不再启动 Node 子进程，要求走 Node 的旧设置在启动和升级前被拒绝，见[升级说明](../UPGRADE_NO_NODE.md)。网关里转发到 Node 端口的代码路径已不可达，待清理 Rust 时删除。
-2. **镜像与工具（运行镜像已完成）**。[amd64](../../Dockerfile) 和 [arm64](../../deploy/Dockerfile.arm64-control) 最终层不含 Node；`/usr/local/bin/node` 是给旧升级脚本用的 [shell 垫片](../../scripts/node-shim.sh)，停止支持从 v2.0.253 及更早版本直接升级后删除。构建阶段仍用 Node（Web 构建和 [fetch-payload](../../scripts/fetch-payload.mjs)，后者仍动态加载旧模块）。槽内 CLI 独立计数。
-3. **SQLite 升级**。新版镜像不带迁移器。[安装替换脚本](../../deploy/replace-db-to-pg.sh)发现目标不含 Node 时在停服前退出，主人定的路径是先升到 v2.0.251 完成 PostgreSQL 迁移再升级。`--keep-sqlite` 固定旧版本。
-4. **删旧写入**。逐域撤掉调用和动态入口，在 [合同](../../contracts/data-ownership.json) 同步收窄写者。用同一夹具验证 Rust 响应、写后读、重启恢复与账本一致后移除对应 Node 代码及无主测试。最终运行镜像应能在缺少 Node 解释器和 `legacy/node` 时启动、升级和处理请求。代码图谱零调用只产生候选，不能代替对路由注册、配置、脚本和打包的核对。
+2. **镜像与工具（已完成）**。[amd64](../../Dockerfile) 和 [arm64](../../deploy/Dockerfile.arm64-control) 最终层不含 Node；`/usr/local/bin/node` 是给旧升级脚本用的 [shell 垫片](../../scripts/node-shim.sh)，停止支持从 v2.0.253 及更早版本直接升级后删除。构建和 CI 阶段仍用 Node（Web 构建、[fetch-payload](../../scripts/fetch-payload.mjs) 和契约检查）。槽内 CLI 独立计数。
+3. **SQLite 升级（已完成）**。主线不带迁移器。[安装替换脚本](../../deploy/replace-db-to-pg.sh)发现目标不含 Node 时在停服前退出，主人定的路径是先升到 v2.0.251 完成 PostgreSQL 迁移再升级。`--keep-sqlite` 固定旧版本。
+4. **源码（已删除）**。`legacy/` 整个目录从 `dev` 删除，旧代码在 `legacy-node` 分支。[写入权合同](../../contracts/data-ownership.json)和[表面登记表](../../contracts/surfaces.json)只剩 Rust。

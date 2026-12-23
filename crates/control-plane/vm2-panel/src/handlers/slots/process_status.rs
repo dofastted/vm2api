@@ -22,7 +22,22 @@ pub trait ProcessProbe: Send + Sync {
     async fn health(&self) -> Result<Value, ()>;
     /// `callWorkerPost(exec, '/internal/v1/telemetry/apply', body, ...)` → `(status, body)`.
     async fn telemetry_apply(&self, body: Value) -> (u16, Value);
+    /// Boot leaves this slot's telemetry off whatever its policy says, so no apply may
+    /// turn it on.
+    fn telemetry_stays_off(&self) -> bool;
 }
+
+/// Shown for a slot `ProcessProbe::telemetry_stays_off` holds back.
+pub const TELEMETRY_STAYS_OFF: &str = "节点 KVM 槽没有内核可读的模拟机器档案，遥测保持关闭";
+
+/// `scope` values of an apply answer (CRAG 6.0.44 answers `native_tui`).
+pub const APPLY_SCOPES: [&str; 5] = [
+    "native_claude_launch",
+    "headless_bridge",
+    "native_tui",
+    "native_cc",
+    "companion_pty",
+];
 
 const UNCONFIRMED: &str = "未能核验 CRAG 启动策略";
 
@@ -59,10 +74,6 @@ fn supports_upload(h: &Value) -> bool {
 
 fn supports_log(h: &Value) -> bool {
     supports_apply(h) && is_true(h, "crag_telemetry_log_v1")
-}
-
-fn supports_audit(h: &Value) -> bool {
-    supports_upload(h) && is_true(h, "crag_telemetry_audit_v1")
 }
 
 /// `cragStatus({...})`'s inputs (destructuring defaults: absent = `null` / `false`).
@@ -233,26 +244,15 @@ fn crag_error_text(code: &str) -> Option<&'static str> {
 
 /// `verifyCragTelemetryPolicy(exec, enabled, timeoutMs, auditRetentionDays)` over the apply answer,
 /// shaped straight into `cragStatus({ ...verified, upload_supported })`.
-fn verified_status(
-    status: u16,
-    body: &Value,
-    enabled: bool,
-    audit_days: Option<f64>,
-    upload_supported: bool,
-) -> Value {
-    let scope_ok = matches!(
-        body.get("scope").and_then(Value::as_str),
-        Some("native_claude_launch" | "headless_bridge")
-    );
+fn verified_status(status: u16, body: &Value, enabled: bool, upload_supported: bool) -> Value {
+    let scope_ok = body
+        .get("scope")
+        .and_then(Value::as_str)
+        .is_some_and(|s| APPLY_SCOPES.contains(&s));
     if status == 200
         && is_true(body, "ok")
         && is_true(body, "applied")
         && body.get("enabled") == Some(&Value::Bool(enabled))
-        && audit_days.is_none_or(|d| {
-            body.get("audit_retention_days")
-                .and_then(Value::as_f64)
-                .is_some_and(|x| x == d)
-        })
         && scope_ok
         && matches!(body.get("upload_confirmed"), Some(Value::Bool(_)))
     {
@@ -366,7 +366,9 @@ pub async fn read_slot_process_status(
         };
         let opted_out = runtime.get("opted_out") == Some(&Value::Bool(true));
         let enabled = runtime.get("enabled") == Some(&Value::Bool(true));
-        let mismatch = if desired && opted_out {
+        let mismatch = if desired && !enabled && probe.telemetry_stays_off() {
+            json!(TELEMETRY_STAYS_OFF)
+        } else if desired && opted_out {
             json!("Claude Code 槽内设置或 OS 特征阻止开启遥测")
         } else if Some(&Value::Bool(desired)) != runtime.get("enabled") {
             json!("槽内设置与运行中的 CRAG 策略不一致；需排空并重启 CRAG 内核")
@@ -407,19 +409,121 @@ pub async fn read_slot_process_status(
     let Ok(enabled) = telemetry_enabled(vm) else {
         return unconfirmed();
     };
-    let audit_days =
-        supports_audit(&observed).then(|| crate::routing::telemetry_audit_retention_days(routing));
+    if enabled && probe.telemetry_stays_off() {
+        return crag_status(CragArgs {
+            enabled: json!(false),
+            error: json!(TELEMETRY_STAYS_OFF),
+            ..CragArgs::default()
+        });
+    }
     let mut body = Obj::new();
     body.set("enabled", enabled);
-    if let Some(d) = audit_days {
-        body.set("audit_retention_days", super::js::num(d));
-    }
     let (status, answer) = probe.telemetry_apply(body.build()).await;
-    verified_status(
-        status,
-        &answer,
-        enabled,
-        audit_days,
-        supports_upload(&observed),
-    )
+    verified_status(status, &answer, enabled, supports_upload(&observed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// The 6.0.44 apply route: exactly `{enabled}`, anything else is a 400; scope `native_tui`.
+    struct StrictKernel {
+        health: Value,
+        sent: Mutex<Vec<Value>>,
+        stays_off: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl ProcessProbe for StrictKernel {
+        fn telemetry_stays_off(&self) -> bool {
+            self.stays_off
+        }
+
+        async fn health(&self) -> Result<Value, ()> {
+            Ok(self.health.clone())
+        }
+
+        async fn telemetry_apply(&self, body: Value) -> (u16, Value) {
+            self.sent.lock().unwrap().push(body.clone());
+            match body.as_object().filter(|o| o.len() == 1) {
+                Some(o) if o.get("enabled").is_some_and(Value::is_boolean) => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "applied": true,
+                        "enabled": o["enabled"],
+                        "scope": "native_tui",
+                        "upload_confirmed": o["enabled"],
+                    }),
+                ),
+                _ => (400, json!({ "error": { "type": "invalid_request_error" } })),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn status_page_confirms_the_policy_a_running_crag_kernel_accepted() {
+        let probe = StrictKernel {
+            health: json!({
+                "ok": true,
+                "runtime_variant": "crag-v2",
+                "crag_telemetry_apply_v1": true,
+                "crag_telemetry_upload_v1": true,
+                "crag_telemetry_audit_v1": true,
+            }),
+            sent: Mutex::new(Vec::new()),
+            stays_off: false,
+        };
+        let vm = json!({
+            "id": "vm-strict-1",
+            "kernel_dataplane": "crag",
+            "seed_policy": { "telemetry_disabled": false },
+        });
+        let out = read_slot_process_status(&vm, &json!({}), false, &probe).await;
+        assert_eq!(out["telemetry"]["error"], Value::Null, "{out}");
+        assert_eq!(out["telemetry"]["enabled"], true);
+        assert_eq!(out["telemetry"]["upload_confirmed"], true);
+        assert_eq!(
+            *probe.sent.lock().unwrap(),
+            vec![json!({ "enabled": true })]
+        );
+    }
+
+    #[tokio::test]
+    async fn status_page_reports_a_held_slot_as_off_and_only_applies_off() {
+        for runtime in [false, true] {
+            for desired in [true, false] {
+                let mut health = json!({
+                    "ok": true,
+                    "runtime_variant": "crag-v2",
+                    "crag_telemetry_apply_v1": true,
+                });
+                if runtime {
+                    health["telemetry"] = json!({ "enabled": false, "upload_confirmed": false });
+                }
+                let probe = StrictKernel {
+                    health,
+                    sent: Mutex::new(Vec::new()),
+                    stays_off: true,
+                };
+                let vm = json!({
+                    "id": "vm-held-1",
+                    "kernel_dataplane": "crag",
+                    "seed_policy": { "telemetry_disabled": !desired },
+                });
+                let out = read_slot_process_status(&vm, &json!({}), false, &probe).await;
+                assert_eq!(out["telemetry"]["enabled"], false, "{out}");
+                assert_eq!(out["telemetry"]["upload_confirmed"], false, "{out}");
+                if desired {
+                    assert_eq!(out["telemetry"]["error"], TELEMETRY_STAYS_OFF, "{out}");
+                    assert!(probe.sent.lock().unwrap().is_empty());
+                } else {
+                    assert_eq!(out["telemetry"]["error"], Value::Null, "{out}");
+                    let sent = probe.sent.lock().unwrap().clone();
+                    assert_eq!(sent.is_empty(), runtime, "{sent:?}");
+                }
+            }
+        }
+    }
 }

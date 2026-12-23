@@ -143,6 +143,17 @@ SHARD_RESTART_BACKOFF_MIN = 2.0
 SHARD_RESTART_BACKOFF_MAX = 60.0
 SHARD_ID = re.compile(r"shard-[0-9]{1,4}\Z")
 LIFECYCLE_ACTIONS = frozenset({"pause", "resume", "recycle", "reset_circuit"})
+
+
+def _same_dir_inode(path_a, path_b):
+    if path_a is None or path_b is None:
+        return False
+    try:
+        a = os.stat(path_a)
+        b = os.stat(path_b)
+    except OSError:
+        return False
+    return a.st_dev == b.st_dev and a.st_ino == b.st_ino
 SCHEDULING_STRATEGIES = frozenset({"balanced", "fill", "round_robin"})
 AUTH_TTL = 300
 AUTH_MIN_SETTLE_SECONDS = 3.0
@@ -6501,14 +6512,15 @@ class CragDaemonShard:
         with self._lock:
             if env_id not in self.members:
                 return False
-            accounts_fd = _open_or_create_dir_fd(
-                self.accounts_root, mode=0o700, uid=self.uid
-            )
+            accounts_fd = None
             acc_fd = None
             home_fd = None
             gemini_fd = None
             cli_fd = None
             try:
+                accounts_fd = _open_or_create_dir_fd(
+                    self.accounts_root, mode=0o700, uid=self.uid
+                )
                 acc_fd = _open_or_create_child_dir_fd(
                     accounts_fd, env_id, mode=0o700, uid=self.uid
                 )
@@ -6523,6 +6535,8 @@ class CragDaemonShard:
                 )
                 _write_runtime_token(cli_fd, token_bytes, self.uid)
                 return True
+            except OSError:
+                return False
             finally:
                 for fd in (cli_fd, gemini_fd, home_fd, acc_fd, accounts_fd):
                     if fd is not None:
@@ -7955,13 +7969,13 @@ class Host:
         backoff[identifier] = (fails, time.monotonic() + delay)
         return fails, delay
 
-    def _sync_live_runtime_token(self, env):
+    def _sync_live_runtime_token_status(self, env, *, recycle=False):
         if (
             not isinstance(env, dict)
             or env.get("auth_method", "oauth") != "oauth"
             or env.get("oauth_imported")
         ):
-            return False
+            return False, False
         identifier = env.get("id")
         profile_name = env.get("profile")
         if (
@@ -7970,47 +7984,57 @@ class Host:
             or not isinstance(profile_name, str)
             or not profile_name
         ):
-            return False
+            return False, False
         try:
             _check_safe_component(profile_name)
         except ValueError:
-            return False
+            return False, False
         with self.lock:
             current = self.environments.get(identifier)
             if current is not None:
                 env = current
                 if env.get("profile") != profile_name or env.get("oauth_imported"):
-                    return False
+                    return False, False
             shard_id = getattr(self, "_account_shard_map", {}).get(identifier)
             shard = getattr(self, "daemon_shards", {}).get(shard_id) if shard_id else None
             session = getattr(self, "native_sessions", {}).get(identifier)
             src_uid = self.env_uid(env)
         if shard is None and session is None:
-            return False
+            return False, True
         profile_dir = self.directory / identifier / profile_name
         auth = profile_secrets(profile_dir, src_uid, include_raw=True)
         if not auth:
-            return False
+            return False, False
         _, token_bytes = auth
-        synced = False
+        synced_any = False
+        all_ok = True
         if shard is not None:
             try:
                 if shard.sync_account_token(env, token_bytes):
-                    synced = True
+                    synced_any = True
+                else:
+                    all_ok = False
             except (OSError, ValueError):
-                pass
+                all_ok = False
         if session is not None:
             # NativeAgy binds the profile directly. Its scratch directory is not a HOME.
             mounted = getattr(session, "profile", None)
-            if mounted is not None:
-                return synced or mounted == profile_dir
             session_dir = getattr(session, "directory", None)
             session_home = getattr(session, "home", None) or (
                 session_dir / "home" if session_dir is not None else None
             )
-            if session_home is not None:
-                if session_home == profile_dir / "home":
-                    return True
+            if mounted is not None:
+                if _same_dir_inode(mounted, profile_dir) or mounted == profile_dir:
+                    synced_any = True
+                else:
+                    all_ok = False
+            elif _same_dir_inode(session_home, profile_dir / "home") or (
+                session_home is not None and session_home == profile_dir / "home"
+            ):
+                synced_any = True
+            elif session_home is None:
+                all_ok = False
+            else:
                 try:
                     anchor_dir = (
                         session_dir
@@ -8027,10 +8051,41 @@ class Host:
                         _write_runtime_token(cli_fd, token_bytes, uid)
                     finally:
                         os.close(cli_fd)
-                    synced = True
+                    synced_any = True
                 except OSError:
-                    pass
-        return synced
+                    all_ok = False
+        if recycle and all_ok:
+            recycling = None
+            with self.lock:
+                can_recycle = (
+                    not self.active_infers.get(identifier)
+                    and identifier not in getattr(self, "_token_recycling", ())
+                )
+                if can_recycle:
+                    recycling = getattr(self, "_token_recycling", None)
+                    if recycling is None:
+                        recycling = set()
+                        self._token_recycling = recycling
+                    recycling.add(identifier)
+            if recycling is not None:
+                try:
+                    for target in (shard, session):
+                        if target is None:
+                            continue
+                        lifecycle = getattr(target, "account_lifecycle", None)
+                        if callable(lifecycle):
+                            try:
+                                lifecycle(identifier, "recycle")
+                            except Exception:
+                                pass
+                finally:
+                    with self.lock:
+                        recycling.discard(identifier)
+        return synced_any, all_ok
+
+    def _sync_live_runtime_token(self, env, *, recycle=False):
+        synced_any, _ = self._sync_live_runtime_token_status(env, recycle=recycle)
+        return synced_any
 
     def _load_runtime_policy(self):
         try:
@@ -10071,6 +10126,7 @@ class Host:
             run_active
             or infer_busy
             or identifier in self.terminals
+            or identifier in getattr(self, "_token_recycling", ())
         ):
             raise Failure(409, "gemini_operation_busy")
         uid = self.env_uid(env)
@@ -13282,6 +13338,7 @@ class Host:
         except (TypeError, ValueError):
             skew_seconds = TOKEN_REFRESH_SKEW_SECONDS
         force = bool(body.get("force"))
+        recycle = bool(body.get("recycle"))
 
         def _prepare():
             env = self.environments.get(identifier)
@@ -13391,9 +13448,14 @@ class Host:
             )
             with self.lock:
                 self._clear_token_refresh_backoff_locked(identifier)
+                sync_env = self.environments.get(identifier, env)
+            _, runtime_sync_ok = self._sync_live_runtime_token_status(
+                sync_env, recycle=(force and recycle)
+            )
             return {
                 "ok": True, "id": identifier, "state": "ok",
                 "refreshed": bool(view.get("token_refreshed")),
+                "runtime_synced": runtime_sync_ok,
                 "environment": view,
             }
         except Failure as error:

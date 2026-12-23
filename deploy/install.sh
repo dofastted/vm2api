@@ -988,10 +988,68 @@ fetch_file() {
   exit 1
 }
 
+# Everything fetch_release_files and the image upgrade path write before the first container
+# changes. An abort puts them back, so VERSION and `check` keep describing what is running.
+IMAGE_UPGRADE_FILES="VERSION CHANGELOG.md .env .env.example
+  docker-compose.yml docker-compose.yml.bak docker-compose.local.yml docker-compose.local.yml.upstream
+  deploy/install.sh deploy/install-pg.sh deploy/replace-db-to-pg.sh deploy/payload.json deploy/prepare-arm64.py
+  config/claude-code-spec.json scripts/fetch-payload.mjs
+  scripts/migrate-sqlite-to-pg.mjs legacy/scripts/migrate-sqlite-to-pg.mjs"
+
+image_upgrade_begin() {
+  local f
+  IMAGE_UPGRADE_SNAPSHOT="$(mktemp -d)" || return 1
+  chmod 700 "$IMAGE_UPGRADE_SNAPSHOT"
+  for f in $IMAGE_UPGRADE_FILES; do
+    [ -f "$INSTALL_DIR/$f" ] || continue
+    mkdir -p "$IMAGE_UPGRADE_SNAPSHOT/$(dirname "$f")" &&
+      cp -pL "$INSTALL_DIR/$f" "$IMAGE_UPGRADE_SNAPSHOT/$f" || { err "无法备份 $f"; return 1; }
+  done
+  trap image_upgrade_finish EXIT
+}
+
+image_upgrade_finish() {
+  local status=$? f saved restored=1
+  trap - EXIT
+  if [ "$status" != 0 ]; then
+    for f in $IMAGE_UPGRADE_FILES; do
+      [ "$f" != .env ] || [ "${IMAGE_UPGRADE_MIGRATING:-0}" != 1 ] || continue
+      saved="$IMAGE_UPGRADE_SNAPSHOT/$f"
+      if [ ! -f "$saved" ]; then
+        rm -f "$INSTALL_DIR/$f" || restored=0
+      elif ! cmp -s "$saved" "$INSTALL_DIR/$f"; then
+        if [ -L "$INSTALL_DIR/$f" ]; then
+          cp -p "$saved" "$INSTALL_DIR/$f" || restored=0
+        else
+          # Rename into place: this script may be the file being restored.
+          cp -p "$saved" "$INSTALL_DIR/$f.restore" && mv -f "$INSTALL_DIR/$f.restore" "$INSTALL_DIR/$f" || restored=0
+        fi
+      fi
+    done
+    if [ "$restored" = 1 ]; then
+      warn "升级已中止，部署文件已还原，当前版本仍是 $(local_version)"
+    else
+      err "升级已中止，部分部署文件未能还原；备份保留在 ${IMAGE_UPGRADE_SNAPSHOT}"
+      return "$status"
+    fi
+  fi
+  rm -rf "$IMAGE_UPGRADE_SNAPSHOT"
+  IMAGE_UPGRADE_SNAPSHOT=""
+  return "$status"
+}
+
+# Call once containers may have changed: from here on the target release stays in place.
+image_upgrade_commit() {
+  [ -n "${IMAGE_UPGRADE_SNAPSHOT:-}" ] || return 0
+  trap - EXIT
+  rm -rf "$IMAGE_UPGRADE_SNAPSHOT"
+  IMAGE_UPGRADE_SNAPSHOT=""
+}
+
 # 镜像安装：只落部署文件，不 clone 仓库，不在本机构建。
 fetch_release_files() {
   local tag="$1"
-  mkdir -p "${INSTALL_DIR}/deploy" "${INSTALL_DIR}/scripts" "${INSTALL_DIR}/legacy/scripts" "${INSTALL_DIR}/config"
+  mkdir -p "${INSTALL_DIR}/deploy" "${INSTALL_DIR}/scripts" "${INSTALL_DIR}/config"
   info "下载部署文件 ${tag} → ${INSTALL_DIR}"
   if [ -f "${INSTALL_DIR}/docker-compose.yml" ]; then
     fetch_file "$tag" docker-compose.yml "${INSTALL_DIR}/docker-compose.yml.upstream"
@@ -1017,9 +1075,14 @@ fetch_release_files() {
   fetch_file "$tag" deploy/install.sh "${INSTALL_DIR}/deploy/install.sh" 1
   fetch_file "$tag" deploy/install-pg.sh "${INSTALL_DIR}/deploy/install-pg.sh" 1
   fetch_file "$tag" deploy/replace-db-to-pg.sh "${INSTALL_DIR}/deploy/replace-db-to-pg.sh" 1
-  fetch_file "$tag" legacy/scripts/migrate-sqlite-to-pg.mjs "${INSTALL_DIR}/legacy/scripts/migrate-sqlite-to-pg.mjs" 1
-  if [ ! -f "${INSTALL_DIR}/legacy/scripts/migrate-sqlite-to-pg.mjs" ]; then
-    fetch_file "$tag" scripts/migrate-sqlite-to-pg.mjs "${INSTALL_DIR}/scripts/migrate-sqlite-to-pg.mjs" 1
+  # Delete with LAST_NODE_RELEASE and replace-db-to-pg.sh once SQLITE_MIGRATE_TAG is unsupported.
+  # Only releases with Node ship the SQLite migrator.
+  if semver_ge "$LAST_NODE_RELEASE" "$tag"; then
+    mkdir -p "${INSTALL_DIR}/legacy/scripts"
+    fetch_file "$tag" legacy/scripts/migrate-sqlite-to-pg.mjs "${INSTALL_DIR}/legacy/scripts/migrate-sqlite-to-pg.mjs" 1
+    if [ ! -f "${INSTALL_DIR}/legacy/scripts/migrate-sqlite-to-pg.mjs" ]; then
+      fetch_file "$tag" scripts/migrate-sqlite-to-pg.mjs "${INSTALL_DIR}/scripts/migrate-sqlite-to-pg.mjs" 1
+    fi
   fi
   fetch_file "$tag" deploy/payload.json "${INSTALL_DIR}/deploy/payload.json" 1
   fetch_file "$tag" config/claude-code-spec.json "${INSTALL_DIR}/config/claude-code-spec.json" 1
@@ -1330,6 +1393,7 @@ gemini_target_needs_node_grant() {
   grep -Fq 'fetch-artifact-grant.mjs' "$1/scripts/fetch-default-gemini.py"
 }
 
+# Delete together with the other legacy/ fallbacks (see the note above ops_argv).
 GEMINI_NODE_PAYLOAD_FILES=(
   legacy/scripts/install-gemini-payload.mjs
   legacy/node/src/lib/gemini/payload.mjs
@@ -1904,6 +1968,11 @@ PY
     render_gemini_unit_apparmor "${staging}/vm2api-gemini.service" || return 1
   fi
 
+  local -a agy_status_args=()
+  if grep -Fq -- '--payload-manifest' "${staging}/scripts/gemini_agy_patch.py"; then
+    agy_status_args=(--payload-manifest "${current}/manifest.json")
+  fi
+
   sync_gemini_agy_for_payload() {
     local target_dir="$1" stop_service="${2:-0}"
     local manifest_file="${target_dir}/manifest.json" agy_file="${target_dir}/agy"
@@ -1913,7 +1982,7 @@ PY
     if grep -Fq -- '--payload-manifest' "$fetcher_script"; then
       local check_rc=0
       python3 -I "$fetcher_script" --agy-only --check-only \
-        --payload-manifest "$manifest_file" --dest "$agy_file" >/dev/null 2>&1 || check_rc=$?
+        --payload-manifest "$manifest_file" --dest "$agy_file" >/dev/null || check_rc=$?
       if [ "$check_rc" -eq 0 ]; then
         return 0
       fi
@@ -2022,7 +2091,7 @@ PY
       ok "已按当前载荷清单自动对齐 Antigravity CLI (agy)"
     elif [ -f "${current}/agy" ] && [ ! -L "${current}/agy" ]; then
       local agy_patch_rc=0
-      python3 -I "${staging}/scripts/gemini_agy_patch.py" status --require-verified --path "${current}/agy" >/dev/null 2>&1 || agy_patch_rc=$?
+      python3 -I "${staging}/scripts/gemini_agy_patch.py" status --require-verified --path "${current}/agy" "${agy_status_args[@]}" >/dev/null 2>&1 || agy_patch_rc=$?
       if [ "$agy_patch_rc" -eq 1 ]; then
         local staged_agy
         staged_agy="$(mktemp "${current}/.agy-patch.XXXXXX")" || return 1
@@ -2118,7 +2187,7 @@ else:
     fi
     if [ -f "${current}/agy" ] && [ ! -L "${current}/agy" ]; then
       local agy_ok=1
-      if ! python3 -I "${host_dir}/scripts/gemini_agy_patch.py" status --require-verified --path "${current}/agy" >/dev/null 2>&1; then
+      if ! python3 -I "${host_dir}/scripts/gemini_agy_patch.py" status --require-verified --path "${current}/agy" "${agy_status_args[@]}" >/dev/null 2>&1; then
         agy_ok=0
       elif [ -f "${current}/manifest.json" ] && [ ! -L "${current}/manifest.json" ] &&
         [ -f "${host_dir}/scripts/fetch-default-gemini.py" ] &&
@@ -2825,6 +2894,7 @@ start_stack() {
       restore_image_tag
       exit 1
     fi
+    image_upgrade_commit
     if [ "$local_pg" = 1 ] && [ "$local_redis" = 1 ] && [ "$local_redis_state" = 1 ]; then
       if KIN_AUTO_SYNC_WRAP="$auto_sync_wrap" compose up -d; then
         wait_health || true
@@ -2891,6 +2961,9 @@ node_preflight() {
   [ "$rc" = 0 ] || warn "无法在目标镜像里检查旧 Node 设置（退出码 ${rc}），继续升级"
 }
 
+# Old-release compatibility: every legacy/ path left in this script is only used when the target
+# tag or the installed image still has Node (v2.0.253 and older). Delete those branches once
+# upgrades from and `--version` installs of those releases are no longer supported.
 # The ops subcommands of kin-gateway replace the .mjs helpers. An older binary boots a whole
 # gateway on an unknown word, so look for a marker in it instead of trying one. Images without
 # the marker predate the removal of Node and legacy/, so their helpers are still there.
@@ -3470,6 +3543,7 @@ cmd_upgrade() {
       build_source_images "$SERVICE_NAME"
       node_preflight || exit 1
     else
+      image_upgrade_begin || exit 1
       fetch_release_files "$tag"
       ensure_env "$mode"
       prepare_arch_env "$mode"
@@ -3496,7 +3570,9 @@ cmd_upgrade() {
     [ "$AUTO_INSTALL_DEPS" = 0 ] && margs+=(--no-install-deps)
     [ "$ASSUME_YES" = 1 ] && margs+=(--yes)
     source_upgrade_commit
+    IMAGE_UPGRADE_MIGRATING=1
     cmd_db_migrate "${margs[@]}"
+    image_upgrade_commit
     prepare_gemini_host "$tag" "$mode" || warn "Gemini 宿主服务未就绪；控制面继续升级，请修复后单独执行 prepare-gemini"
     if [ "$SYNC_WRAP" = 1 ]; then
       update_default_crag || { err "CRAG 二进制更新失败，升级未完成"; exit 1; }
@@ -3515,6 +3591,7 @@ cmd_upgrade() {
     ensure_git_safe
     ensure_env "$mode"
   else
+    image_upgrade_begin || exit 1
     fetch_release_files "$tag"
     ensure_env "$mode"
     set_image_tag "$tag"
@@ -3536,6 +3613,7 @@ cmd_upgrade() {
   fi
   prepare_arm64_host
   start_stack
+  image_upgrade_commit
   if [ "$NO_START" = 0 ]; then
     prepare_gemini_host "$tag" "$mode" || warn "Gemini 宿主服务未就绪；控制面继续升级，请修复后单独执行 prepare-gemini"
   fi

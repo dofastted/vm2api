@@ -4397,7 +4397,9 @@ impl FailoverRunner {
                                 target_channel,
                                 TargetChannel::GeminiCrag
                                     | TargetChannel::ApiDirect(WireProtocol::Gemini)
-                            ) {
+                            ) || (target_channel == TargetChannel::GoogleAiPlan
+                                && err.status == 503)
+                            {
                                 PendingAttemptFailure::from_gemini_canonical(
                                     err,
                                     quota_hdrs.clone(),
@@ -5345,7 +5347,9 @@ impl FailoverRunner {
                                 target_channel,
                                 TargetChannel::GeminiCrag
                                     | TargetChannel::ApiDirect(WireProtocol::Gemini)
-                            ) {
+                            ) || (target_channel == TargetChannel::GoogleAiPlan
+                                && err.status == 503)
+                            {
                                 PendingAttemptFailure::from_gemini_canonical(
                                     err,
                                     quota_hdrs.clone(),

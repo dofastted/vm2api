@@ -64,7 +64,7 @@ fn clean_label(value: &str) -> String {
     label
 }
 
-pub(super) fn media_type(headers: &HeaderMap) -> &str {
+pub(in crate::p2_routes) fn media_type(headers: &HeaderMap) -> &str {
     // Parameters can contain arbitrary strings (e.g. multipart boundaries).
     let mime = headers
         .get(header::CONTENT_TYPE)
@@ -137,7 +137,7 @@ impl From<&'static str> for Rejection {
     }
 }
 
-fn check_envelope(v: &Value, model: &str, allow_codex_label: bool) -> Result<(), &'static str> {
+fn check_result(v: &Value) -> Result<(), &'static str> {
     if v["type"].as_str().is_some_and(failure) {
         return Err("failure_event");
     }
@@ -159,6 +159,11 @@ fn check_envelope(v: &Value, model: &str, allow_codex_label: bool) -> Result<(),
     {
         return Err("invalid_envelope");
     }
+    Ok(())
+}
+
+fn check_envelope(v: &Value, model: &str, allow_codex_label: bool) -> Result<(), &'static str> {
+    check_result(v)?;
     if let Some(reported) = v.get("model") {
         let name = reported.as_str().ok_or("invalid_model_type")?;
         if allow_codex_label && name == "gpt-image-2-codex" {
@@ -273,7 +278,17 @@ pub(super) fn validate_json(payload: &mut Value, model: &str, n: u32) -> Result<
     Ok(())
 }
 
-pub(super) fn render_json_stream(
+pub(in crate::p2_routes) fn has_completed_images(payload: &Value) -> bool {
+    check_result(payload).is_ok()
+        && payload["data"].as_array().is_some_and(|rows| {
+            !rows.is_empty()
+                && rows
+                    .iter()
+                    .all(|row| check_result(row).is_ok() && product(row).is_some())
+        })
+}
+
+pub(in crate::p2_routes) fn render_json_stream(
     mut payload: Value,
     kind: &str,
 ) -> Result<(Vec<u8>, Vec<usize>), Response> {

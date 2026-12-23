@@ -1223,3 +1223,33 @@ pub fn public_product(id: &str, ready: bool, meta: &Value, code: Option<&str>) -
     }
     Value::Object(o)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A mistyped pin only surfaces when an operator pulls the kernel in production.
+    #[test]
+    fn payload_crag_pin_matches_the_catalogue() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../deploy/payload.json");
+        let payload: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let tag = payload["crag_release"].as_str().unwrap();
+        let pin = CRAG_PINNED_RELEASES
+            .iter()
+            .find(|entry| entry.tag == tag)
+            .unwrap_or_else(|| panic!("catalogue has no entry for {tag}"));
+        let file = |key: &str, value: &str| {
+            payload["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|file| file[key] == value)
+                .unwrap_or_else(|| panic!("payload.json has no file with {key} {value}"))
+        };
+        let tarball = file("asset", "crag-v2-licensed-amd64.tar.gz");
+        assert_eq!(tarball["size"].as_u64(), Some(pin.size));
+        assert_eq!(tarball["sha256"].as_str(), Some(pin.sha256));
+        let manifest = file("path", "share/crag/kernels/v2/amd64/manifest.json");
+        assert_eq!(manifest["sha256"].as_str(), Some(pin.manifest_sha256));
+    }
+}

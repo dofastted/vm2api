@@ -34,9 +34,11 @@ from gemini_agy_patch import (
     ed25519_public_bytes,
     ed25519_verify,
     file_sha256,
+    matches_payload_member,
     patch_agy as apply_agy_eligibility_patch,
     pin_requires_patch,
     resolve_payload_agy_requirement,
+    signed_agy_member,
     verify_gemini_payload,
 )
 
@@ -834,6 +836,11 @@ def _resolve_agy_plan(payload_manifest=None, explicit_version=None):
         supported=AGY_SUPPORTED,
         default_version=AGY_DEFAULT_VERSION,
     )
+    member = signed_agy_member(payload_manifest)
+    if member is not None:
+        if explicit_version is not None and explicit_version != target_version:
+            raise ValueError(f"signed Gemini payload requires its bundled agy {target_version}")
+        return min_version, target_version, target_version, member
     if explicit_version is not None:
         if explicit_version not in AGY_SUPPORTED:
             raise ValueError(f"unsupported agy version: {explicit_version!r}")
@@ -841,8 +848,8 @@ def _resolve_agy_plan(payload_manifest=None, explicit_version=None):
             raise ValueError(
                 f"requested agy version {explicit_version} is below payload min_agy_version {min_version}"
             )
-        return min_version, explicit_version, explicit_version
-    return min_version, None, target_version
+        return min_version, explicit_version, explicit_version, None
+    return min_version, None, target_version, None
 
 
 def ensure_agy_patched(agy_path):
@@ -865,7 +872,7 @@ def ensure_agy_patched(agy_path):
     return result
 
 
-def reuse_verified_agy(source_path, dest, *, expected_version=None, min_version=None):
+def reuse_verified_agy(source_path, dest, *, expected_version=None, min_version=None, signed_member=None):
     if source_path is None:
         return False
     try:
@@ -890,6 +897,10 @@ def reuse_verified_agy(source_path, dest, *, expected_version=None, min_version=
                     raise ValueError("agy exceeds size limit")
                 digest.update(chunk)
                 output.write(chunk)
+        if signed_member is not None:
+            if not matches_payload_member(signed_member, digest.hexdigest(), total):
+                raise ValueError("copied agy does not match signed manifest SHA-256 or size")
+            return True
         status = classify_agy(dest, sha256=digest.hexdigest())
         if (
             status["supported"]
@@ -949,7 +960,7 @@ def install_pinned_agy(dest, version=None, *, archive=None, opener=None, patch_a
 
 
 def _prepare_agy(dest, reuse_agy, version, archive, opener, patch_agy, *, payload_manifest=None):
-    min_version, expected_version, install_version = _resolve_agy_plan(
+    min_version, expected_version, install_version, signed_member = _resolve_agy_plan(
         payload_manifest, version
     )
     if reuse_verified_agy(
@@ -957,10 +968,14 @@ def _prepare_agy(dest, reuse_agy, version, archive, opener, patch_agy, *, payloa
         dest,
         expected_version=expected_version,
         min_version=min_version,
+        signed_member=signed_member,
     ):
-        reused = classify_agy(dest)
-        if reused["supported"] and pin_requires_patch(AGY_SUPPORTED[reused["version"]]):
-            patch_agy(dest)
+        if signed_member is None:
+            reused = classify_agy(dest)
+            if reused["supported"] and pin_requires_patch(AGY_SUPPORTED[reused["version"]]):
+                patch_agy(dest)
+    elif signed_member is not None:
+        raise ValueError("signed Gemini payload requires its bundled agy; check SHA-256 and size")
     else:
         install_pinned_agy(
             dest, install_version, archive=archive, opener=opener, patch_agy=patch_agy
@@ -990,7 +1005,7 @@ def _inspect_trusted_agy_candidate(path):
             fd = -1
             while chunk := stream.read(CHUNK_SIZE):
                 digest.update(chunk)
-        return classify_agy(path, sha256=digest.hexdigest())
+        return dict(classify_agy(path, sha256=digest.hexdigest()), size=info.st_size)
     except (OSError, ValueError):
         return None
     finally:
@@ -1020,9 +1035,13 @@ def sync_payload_agy(
         if payload_manifest is not None
         else None
     )
-    min_version, expected_version, install_version = _resolve_agy_plan(manifest, version)
+    min_version, expected_version, install_version, signed_member = _resolve_agy_plan(manifest, version)
     candidate = Path(reuse_agy) if reuse_agy is not None else dest
     status = _inspect_trusted_agy_candidate(candidate)
+    if signed_member is not None:
+        if not status or not matches_payload_member(signed_member, status["sha256"], status["size"]):
+            raise ValueError("agy does not match signed manifest SHA-256 or size; restore the bundled agy")
+        status.update(supported=True, version=install_version)
     present_version = status["version"] if status is not None else None
     acceptable = (
         status is not None
@@ -1031,8 +1050,11 @@ def sync_payload_agy(
         and (min_version is None or agy_version_ge(status["version"], min_version) is True)
     )
     if acceptable:
-        pin = AGY_SUPPORTED[status["version"]]
-        needs_patch = pin_requires_patch(pin) and not status["patched"]
+        needs_patch = (
+            signed_member is None
+            and pin_requires_patch(AGY_SUPPORTED[status["version"]])
+            and not status["patched"]
+        )
         if check_only:
             ok = not needs_patch and status["executable"]
             return {
@@ -1067,6 +1089,7 @@ def sync_payload_agy(
                     staged_agy,
                     expected_version=status["version"],
                     min_version=min_version,
+                    signed_member=signed_member,
                 ):
                     raise RuntimeError("candidate agy changed during copy")
                 os.chmod(staged_agy, 0o755)
@@ -1079,6 +1102,7 @@ def sync_payload_agy(
                 "target_version": install_version,
                 "min_version": min_version,
             }
+        pin = AGY_SUPPORTED[status["version"]]
         with tempfile.TemporaryDirectory(prefix=".agy-sync-", dir=dest.parent) as staging:
             staged_agy = Path(staging) / "agy"
             if not reuse_verified_agy(
@@ -1215,7 +1239,7 @@ def prepare(
             try:
                 check_cached(dest, assets)
                 cached_manifest = _read_payload_manifest(dest / "manifest.json", strict=False)
-                min_version, expected_version, install_version = _resolve_agy_plan(
+                min_version, expected_version, install_version, signed_member = _resolve_agy_plan(
                     cached_manifest, agy_version
                 )
                 cached_agy = dest / "agy"
@@ -1228,7 +1252,9 @@ def prepare(
                         or agy_version_ge(cached_status["version"], min_version) is True
                     )
                 )
-                if cached_ok:
+                if signed_member is not None:
+                    sync_payload_agy(cached_agy, payload_manifest=cached_manifest, version=agy_version)
+                elif cached_ok:
                     if pin_requires_patch(AGY_SUPPORTED[cached_status["version"]]):
                         patch_agy(cached_agy)
                         os.chmod(cached_agy, 0o700)

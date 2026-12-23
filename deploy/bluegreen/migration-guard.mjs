@@ -221,6 +221,8 @@ export function checkAdditive({
   return { additive: reasons.length === 0, engine, reasons, files: report }
 }
 
+// The legacy/ path only exists inside images up to v2.0.253, which bg-deploy.sh still compares
+// against. Delete it once upgrades from those releases are no longer supported.
 function resolvePgConfigModule(root) {
   const primary = path.join(root, 'legacy/node/src/lib/db/pg/config.mjs')
   if (fs.existsSync(primary)) return primary

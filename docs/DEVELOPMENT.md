@@ -61,8 +61,8 @@ git push origin --delete feat/<slug>             # 远端分支未被自动删�
 
 本地只跑改动涉及的检查：
 
-- Rust（`scheduler/`，主线优先）：`npm run test:rust`（启用 `mise` + `mr-boxington` 后自动按 `scheduler/mise.toml` 锁定 `1.86.0` 并复用共享缓存，勿设 `CARGO_TARGET_DIR`；未装 `mise` 时用 `cargo +1.86.0`）。
-- 后端（Node 控制面）：`npm run test:ci`（6 文件核心集）、`npm run test:contracts`（契约与归属门禁）、`npm run test:db`（PG18 + Redis 数据层），加上本次改动的测试文件（`npm run test:unit -- <名称>`）。
+- Rust（`crates/`，主线）：`npm run test:rust`，或只跑改动的包 `cargo test --locked -p <包名>`（用 `mise` 时自动复用共享缓存，勿设 `CARGO_TARGET_DIR`）。
+- 脚本、契约、镜像与 Python 宿主：`npm run test:repo`（跑 `test/unit/` 整个目录）和 `npm run test:contracts`（契约与归属门禁）；单个文件用 `node scripts/run-isolated-tests.mjs test/unit .test.mjs <名称>`。
 - 前端：`pnpm -C web test:ci`（5 文件核心集），加上改动的测试文件；改了类型或构建配置时跑 `pnpm -C web build`。
 - Go：只在改动的模块里跑 `go test ./...`。
 - 只改文档时不跑业务测试。格式化只处理改过的文件，见 [FORMAT.md](FORMAT.md)。

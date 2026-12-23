@@ -731,6 +731,8 @@ host_has_pg_npm_deps() {
   )
 }
 
+# The legacy/ paths in this script serve installs that still run v2.0.253 or older code. Delete
+# them together with the script once SQLite migration (SQLITE_MIGRATE_TAG) is unsupported.
 resolve_host_migrator_script() {
   if [ -f "${INSTALL_DIR}/legacy/scripts/migrate-sqlite-to-pg.mjs" ]; then
     printf '%s\n' "${INSTALL_DIR}/legacy/scripts/migrate-sqlite-to-pg.mjs"
@@ -778,10 +780,9 @@ ensure_host_migrator_script() {
         if ! curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 \
           "https://raw.githubusercontent.com/${GITHUB_REPO}/${ref}/scripts/migrate-sqlite-to-pg.mjs" -o "${target}.new"; then
           rm -f "${target}.new"
+          # Releases after the Node removal ship no migrator: fall back to the last tag that does.
           curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 \
-            "https://raw.githubusercontent.com/${GITHUB_REPO}/main/legacy/scripts/migrate-sqlite-to-pg.mjs" -o "${target}.new" || \
-            curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 \
-              "https://raw.githubusercontent.com/${GITHUB_REPO}/main/scripts/migrate-sqlite-to-pg.mjs" -o "${target}.new" || {
+            "https://raw.githubusercontent.com/${GITHUB_REPO}/v2.0.251/legacy/scripts/migrate-sqlite-to-pg.mjs" -o "${target}.new" || {
               rm -f "${target}.new"
               err "无法自动获取 ${target}，请手动同步最新 migrate-sqlite-to-pg.mjs 后重试（控制面尚未停止）"
               return 1
@@ -791,7 +792,7 @@ ensure_host_migrator_script() {
       mv -f "${target}.new" "$target"
       ok "已自动补齐迁移脚本: ${target}"
     else
-      err "缺少迁移脚本 ${target}（请先同步最新 legacy/scripts/migrate-sqlite-to-pg.mjs 或移除 --no-install-deps 自动获取；控制面尚未停止）"
+      err "缺少迁移脚本 ${target}（请先从 v2.0.251 同步 legacy/scripts/migrate-sqlite-to-pg.mjs 或移除 --no-install-deps 自动获取；控制面尚未停止）"
       return 1
     fi
   fi
