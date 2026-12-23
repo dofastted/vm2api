@@ -369,6 +369,12 @@ pub trait RiskDataStore: Send + Sync {
         Ok(())
     }
 
+    /// Delete a provisional `refusal_guards` record (e.g., after an LLM judge adjudicates an
+    /// upstream `stop_reason="refusal"` as a benign false positive).
+    async fn remove_refusal_guard(&self, _fingerprint: &str) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn remember_chunk_guard(
         &self,

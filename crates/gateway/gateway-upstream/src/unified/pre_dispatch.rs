@@ -1726,13 +1726,38 @@ impl FailoverRunner {
                 http_status,
                 code,
                 message,
-            } => SelectedAccountVerdict::Block {
-                rendered: render_risk_block(inbound_proto, http_status, &code, &message),
-                code,
-                message,
-                intercept: outcome.intercept,
-                labels: outcome.block_labels,
-            },
+            } => {
+                if code.as_str() == "refusal_guard" {
+                    let kind = classify_refusal_kind(&message);
+                    let loop_key = pre_input
+                        .session_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            (!pre_input.api_key.id.is_empty()).then_some(pre_input.api_key.id.as_str())
+                        });
+                    if let Some(key) = loop_key {
+                        let now_ms = chrono::Utc::now().timestamp_millis();
+                        if let Some(hits) = record_refusal_loop_hit(key, now_ms) {
+                            tracing::warn!(
+                                target: "vm2api::risk",
+                                loop_key = %key,
+                                api_key_id = %pre_input.api_key.id,
+                                refusal_kind = kind,
+                                hits_in_10m = hits,
+                                "client retry loop amplifying refusal_guard 400; treat x-should-retry=false / x-vm2-retryable=false as non-retryable"
+                            );
+                        }
+                    }
+                }
+                SelectedAccountVerdict::Block {
+                    rendered: render_risk_block(inbound_proto, http_status, &code, &message),
+                    code,
+                    message,
+                    intercept: outcome.intercept,
+                    labels: outcome.block_labels,
+                }
+            }
         })
     }
 
@@ -2121,6 +2146,16 @@ fn render_risk_block(
         "refusal_guard" | "duplicate_request_blocked" | "upstream_400_replay"
     ) {
         rendered = with_no_retry_header(rendered);
+        rendered.headers.insert(
+            http::header::HeaderName::from_static("x-vm2-retryable"),
+            http::HeaderValue::from_static("false"),
+        );
+    }
+    if code.as_str() == "refusal_guard" {
+        rendered.headers.insert(
+            http::header::HeaderName::from_static("x-vm2-refusal-kind"),
+            http::HeaderValue::from_static(classify_refusal_kind(message)),
+        );
     }
     if http_status == 429 {
         let retry_after = extract_429_retry_after_secs(code, message);
@@ -2217,6 +2252,59 @@ pub(super) struct UnifiedLoopPolicy<'a> {
     pub(super) turn_session: Option<String>,
 }
 
+const REFUSAL_LOOP_WINDOW_MS: i64 = 10 * 60 * 1000;
+const REFUSAL_LOOP_WARN_THRESHOLD: u32 = 10;
+const REFUSAL_LOOP_WARN_EVERY: u32 = 50;
+const REFUSAL_LOOP_MAX_ENTRIES: usize = 4096;
+
+static REFUSAL_LOOP_TRACKER: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, (i64, u32)>>,
+> = std::sync::OnceLock::new();
+
+pub(super) fn classify_refusal_kind(message: &str) -> &'static str {
+    if message.contains("相似") || message.contains("similar") {
+        "similar"
+    } else if message.contains("会话") || message.contains("session") {
+        "session"
+    } else if message.contains("设备") || message.contains("device") {
+        "device"
+    } else if message.contains("攻击片段") || message.contains("chunk") {
+        "chunk"
+    } else {
+        "exact"
+    }
+}
+
+/// Records a `refusal_guard` 400 hit for `key` in a 10-minute window.
+/// Returns `Some(hits)` when an operator loop-amplification warning should be emitted
+/// (at 10 hits, and every 50 hits thereafter).
+pub(super) fn record_refusal_loop_hit(key: &str, now_ms: i64) -> Option<u32> {
+    let mutex = REFUSAL_LOOP_TRACKER.get_or_init(|| {
+        std::sync::Mutex::new(std::collections::HashMap::new())
+    });
+    let mut map = mutex.lock().ok()?;
+    if map.len() >= REFUSAL_LOOP_MAX_ENTRIES {
+        map.retain(|_, (start_ms, _)| now_ms.saturating_sub(*start_ms) < REFUSAL_LOOP_WINDOW_MS);
+        if map.len() >= REFUSAL_LOOP_MAX_ENTRIES {
+            map.clear();
+        }
+    }
+    let entry = map.entry(key.to_owned()).or_insert((now_ms, 0));
+    if now_ms.saturating_sub(entry.0) >= REFUSAL_LOOP_WINDOW_MS {
+        entry.0 = now_ms;
+        entry.1 = 1;
+        return None;
+    }
+    entry.1 = entry.1.saturating_add(1);
+    if entry.1 == REFUSAL_LOOP_WARN_THRESHOLD
+        || (entry.1 > REFUSAL_LOOP_WARN_THRESHOLD && entry.1 % REFUSAL_LOOP_WARN_EVERY == 0)
+    {
+        Some(entry.1)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2259,5 +2347,34 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("false")
         );
+    }
+
+    #[test]
+    fn classify_refusal_kind_maps_known_variants() {
+        assert_eq!(
+            classify_refusal_kind("命中拒答防护：当前提示词与曾被拒答的内容相似（相似度 100%）。"),
+            "similar"
+        );
+        assert_eq!(classify_refusal_kind("此会话已封禁，请开启新会话。"), "session");
+        assert_eq!(classify_refusal_kind("该设备此前已被封禁。"), "device");
+        assert_eq!(
+            classify_refusal_kind("当前提示词包含曾被拒答的攻击片段，请修改后再试。"),
+            "chunk"
+        );
+        assert_eq!(
+            classify_refusal_kind("当前提示词与曾被拒答的内容完全一致。"),
+            "exact"
+        );
+    }
+
+    #[test]
+    fn record_refusal_loop_hit_warns_at_threshold() {
+        let key = "test-loop-session-p2";
+        let base = 1_700_000_000_000i64;
+        for i in 1..10 {
+            assert_eq!(record_refusal_loop_hit(key, base + i * 1000), None);
+        }
+        assert_eq!(record_refusal_loop_hit(key, base + 10_000), Some(10));
+        assert_eq!(record_refusal_loop_hit(key, base + 11_000), None);
     }
 }

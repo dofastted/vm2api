@@ -1493,6 +1493,30 @@ impl RiskDataStore for RiskSnapshotStore {
         Ok(n > 0)
     }
 
+    async fn remove_refusal_guard(&self, fingerprint: &str) -> Result<bool, StoreError> {
+        let fp = fingerprint.trim();
+        if fp.is_empty() {
+            return Ok(false);
+        }
+        let StoreDatabase::Postgres(pool) = &self.db;
+        let client = pool
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let n = client
+            .execute(
+                "DELETE FROM refusal_guards WHERE fingerprint = $1",
+                &[&fp],
+            )
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        drop(client);
+        if n > 0 {
+            self.notify_guards_changed().await;
+        }
+        Ok(n > 0)
+    }
+
     async fn trip_chunk_guard(&self, turn_sha256: &str) -> Result<(), StoreError> {
         let StoreDatabase::Postgres(pool) = &self.db;
         let client = pool
