@@ -39,6 +39,12 @@ struct Host {
     boot_expands: bool,
     /// An operator write landing while the slot is stopped for maintenance.
     during_stop: Mutex<Option<Arc<VmStore>>>,
+    /// In-flight requests never finish.
+    drain_stuck: bool,
+    /// The daemon stops answering inspects once the runner is down.
+    inspect_fails_when_stopped: bool,
+    /// The runner was created without its KVM machine identity: maintenance rebuilds it.
+    outdated: bool,
 }
 
 impl Host {
@@ -123,6 +129,13 @@ impl SlotRuntime for Host {
     fn wait_drained<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Result<(), StepError>> {
         Box::pin(async move {
             self.note("drain");
+            if self.drain_stuck {
+                return Err(StepError::new(
+                    409,
+                    "slot_drain_timeout",
+                    "slot still has requests in flight",
+                ));
+            }
             Ok(())
         })
     }
@@ -141,6 +154,9 @@ impl MaintainPort for Host {
     ) -> BoxFut<'a, Result<Option<ContainerFacts>, String>> {
         Box::pin(async move {
             let running = *self.running.lock().unwrap();
+            if self.inspect_fails_when_stopped && !running {
+                return Err("daemon unreachable".into());
+            }
             Ok(Some(ContainerFacts {
                 inspected: InspectedContainer {
                     info: InspectInfo {
@@ -160,7 +176,7 @@ impl MaintainPort for Host {
                         security_opts: JsValue::Null,
                         init: false,
                     },
-                    env: None,
+                    env: self.outdated.then(Vec::new),
                     mounts: None,
                 },
                 target_image_id: None,
@@ -196,7 +212,18 @@ impl MaintainPort for Host {
 }
 
 struct Nop;
-impl ExitPort for Nop {
+
+/// The exit door: `refuses` = the bound proxy is disabled.
+struct Exit {
+    refuses: bool,
+}
+impl ExitPort for Exit {
+    fn check_boot(&self, _vm_id: &str, _owner: Option<&str>) -> Result<(), ControlError> {
+        if self.refuses {
+            return Err(ControlError::ProxyRequired);
+        }
+        Ok(())
+    }
     fn boot(
         &self,
         _vm_id: &str,
@@ -297,6 +324,10 @@ struct Setup {
     start_ok: bool,
     resize_ok: bool,
     boot_expands: bool,
+    exit_refuses: bool,
+    drain_stuck: bool,
+    inspect_fails_when_stopped: bool,
+    outdated: bool,
 }
 
 impl Default for Setup {
@@ -307,6 +338,10 @@ impl Default for Setup {
             start_ok: true,
             resize_ok: true,
             boot_expands: true,
+            exit_refuses: false,
+            drain_stuck: false,
+            inspect_fails_when_stopped: false,
+            outdated: false,
         }
     }
 }
@@ -363,6 +398,9 @@ fn fixture(tag: &str, setup: Setup) -> Fixture {
         resize_ok: setup.resize_ok,
         boot_expands: setup.custom && setup.boot_expands,
         during_stop: Mutex::new(None),
+        drain_stuck: setup.drain_stuck,
+        inspect_fails_when_stopped: setup.inspect_fails_when_stopped,
+        outdated: setup.outdated,
     });
     let nop = Arc::new(Nop);
     let lc = SlotLifecycle::new(Deps {
@@ -370,7 +408,9 @@ fn fixture(tag: &str, setup: Setup) -> Fixture {
         store: store.clone(),
         trash: Arc::new(SlotTrash::new(text, clock.clone())),
         runtime: host.clone(),
-        exit: nop.clone(),
+        exit: Arc::new(Exit {
+            refuses: setup.exit_refuses,
+        }),
         mirror: nop.clone(),
         events: nop.clone(),
         scheduler: nop.clone(),
@@ -393,20 +433,20 @@ fn fixture(tag: &str, setup: Setup) -> Fixture {
 
 impl Fixture {
     async fn maintain(&self, apply: bool) -> serde_json::Value {
+        self.run(Options {
+            apply,
+            components: normalize_components(None).unwrap(),
+            disk_warn_pct: 80.0,
+            no_resize: false,
+            recreate_outdated: false,
+        })
+        .await
+    }
+
+    async fn run(&self, options: Options) -> serde_json::Value {
         let done = self
             .lc
-            .execute(
-                ID,
-                SlotCmd::Maintain {
-                    options: Options {
-                        apply,
-                        components: normalize_components(None).unwrap(),
-                        disk_warn_pct: 80.0,
-                        no_resize: false,
-                        recreate_outdated: false,
-                    },
-                },
-            )
+            .execute(ID, SlotCmd::Maintain { options })
             .await
             .unwrap();
         vm2_slot::json_bridge::to_serde(done.extra.get("item").unwrap())
@@ -573,4 +613,121 @@ async fn unconfirmed_expansion_is_reported_and_a_rerun_boots_the_slot_again() {
     f.host.log.lock().unwrap().clear();
     f.maintain(true).await;
     assert_eq!(f.log(), ["drain", "start disk_gb=2 recreate=false"]);
+}
+
+fn finding<'a>(item: &'a serde_json::Value, code: &str) -> Option<&'a str> {
+    item["findings"]
+        .as_array()?
+        .iter()
+        .find(|f| f["code"] == code)?["detail"]
+        .as_str()
+}
+
+#[tokio::test]
+async fn a_slot_that_could_not_boot_again_is_not_stopped() {
+    for custom in [false, true] {
+        let f = fixture(
+            if custom { "refused-ext4" } else { "refused" },
+            Setup {
+                custom,
+                exit_refuses: true,
+                ..Setup::default()
+            },
+        );
+        let item = f.maintain(true).await;
+        assert!(f.log().is_empty(), "{:?}", f.log());
+        assert_eq!(item["deferred"], true);
+        assert_eq!(item["ok"], true, "{item}");
+        let why = finding(&item, "maintain_boot_refused").unwrap();
+        assert!(why.starts_with("proxy_required"), "{why}");
+        assert_eq!(f.record()["unschedulable"], serde_json::Value::Null);
+        if !custom {
+            assert_eq!(f.overlay_size(), "4\n");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_rebuild_is_not_started_when_the_boot_would_be_refused() {
+    let options = || Options {
+        apply: true,
+        components: normalize_components(Some(&["runtime".to_string()])).unwrap(),
+        disk_warn_pct: 80.0,
+        no_resize: false,
+        recreate_outdated: true,
+    };
+    let setup = |exit_refuses| Setup {
+        outdated: true,
+        exit_refuses,
+        ..Setup::default()
+    };
+    let f = fixture("rebuild-refused", setup(true));
+    let item = f.run(options()).await;
+    assert!(f.log().is_empty(), "{:?}", f.log());
+    assert_eq!(item["deferred"], true, "{item}");
+
+    let f = fixture("rebuild", setup(false));
+    let item = f.run(options()).await;
+    assert_eq!(f.log(), ["drain", "stop", "start disk_gb=4 recreate=true"]);
+    assert!(applied(&item).contains(&"recreate_container"), "{item}");
+}
+
+#[tokio::test]
+async fn a_busy_slot_is_deferred_not_failed() {
+    let f = fixture(
+        "drain",
+        Setup {
+            drain_stuck: true,
+            ..Setup::default()
+        },
+    );
+    let schedule = f.schedule();
+    let item = f.maintain(true).await;
+    assert_eq!(f.log(), ["drain"]);
+    assert_eq!(item["ok"], true, "{item}");
+    assert_eq!(item["deferred"], true);
+    assert_eq!(item["error"], serde_json::Value::Null);
+    assert!(finding(&item, "slot_drain_timeout").is_some());
+    assert_eq!(f.record()["schedule_hold"], serde_json::Value::Null);
+    assert_eq!(f.schedule(), schedule);
+}
+
+#[tokio::test]
+async fn a_docker_error_after_the_stop_still_boots_the_slot_again() {
+    let f = fixture(
+        "inspect-fail",
+        Setup {
+            inspect_fails_when_stopped: true,
+            ..Setup::default()
+        },
+    );
+    let item = f.maintain(true).await;
+    assert_eq!(
+        f.log(),
+        ["drain", "stop", "start disk_gb=10 recreate=false"]
+    );
+    let error = item["error"].as_str().unwrap();
+    assert!(error.starts_with("docker_inspect_error"), "{error}");
+    assert_eq!(f.overlay_size(), "4\n");
+}
+
+#[tokio::test]
+async fn a_record_that_cannot_be_written_stops_everything_and_reports_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = fixture("readonly", Setup::default());
+    let vms = f.root.join("vms");
+    fs::set_permissions(&vms, fs::Permissions::from_mode(0o555)).unwrap();
+    // Permissions do not stop root: nothing to test then.
+    if fs::write(vms.join(".probe"), "x").is_ok() {
+        fs::set_permissions(&vms, fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let item = f.maintain(true).await;
+    fs::set_permissions(&vms, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(item["ok"], false, "{item}");
+    let error = item["error"].as_str().unwrap();
+    assert!(error.starts_with("vm record write failed"), "{error}");
+    assert!(applied(&item).is_empty(), "{item}");
+    assert!(f.log().is_empty(), "{:?}", f.log());
+    assert_eq!(f.overlay_size(), "4\n");
 }

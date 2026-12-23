@@ -1,8 +1,8 @@
 //! `SlotCmd::Maintain`: one slot of `vm-maintain`, executed on the slot's queue.
 //!
-//! Record changes go through [`SlotLifecycle::patch`] and are decided on the record read inside
-//! the record lock. A disk expansion or a rebuild runs under `with_maintenance` (hold, watchdog
-//! hold, drain) and never goes through the stop / restart routes: those record 关机 and would
+//! Record changes go through [`SlotLifecycle::patch_record`] and are decided on the record read
+//! inside the record lock. A disk expansion or a rebuild runs under `with_maintenance` (hold,
+//! watchdog hold, drain) and never goes through the stop / restart routes: those record 关机 and would
 //! turn scheduling back on at the next start.
 
 use std::fs;
@@ -10,14 +10,16 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::ports::MaintainPort;
+use super::power::exit_error;
 use super::{Done, SlotLifecycle, StartBy, StepError};
 use crate::jscompat_local::json::{JsObject, JsValue};
 use crate::json_bridge::from_serde;
 use crate::kind::{is_codex_vm, is_host_runtime, is_kvm_runtime, str_or_empty};
 use crate::machine_spec::SystemRandom;
 use crate::maintain::{
-    ConfigCtx, ContainerFacts, DiskKind, HostDisk, Item, Options, apply_record_fixes, df_probes,
-    disk_target, inspect_host_disk, parse_df, record_drift, remove_rollback_dirs, runtime_drift,
+    ConfigCtx, ContainerFacts, DiskKind, Finding, HostDisk, Item, Options, apply_record_fixes,
+    df_probes, disk_target, inspect_host_disk, parse_df, record_drift, remove_rollback_dirs,
+    runtime_drift,
 };
 use crate::vm_file::Patch;
 
@@ -137,7 +139,7 @@ impl SlotLifecycle {
             status = drift.status;
             if !is_codex_vm(&value) && port.wrap_cli_missing(vm) {
                 item.push(
-                    crate::maintain::Finding {
+                    Finding {
                         code: "wrap_cli_missing",
                         severity: "fixable",
                         detail: "wrap CLI payload missing or incomplete".into(),
@@ -180,6 +182,10 @@ impl SlotLifecycle {
                 .is_some_and(|t| t > item.config_gb.unwrap_or(0.0));
         if options.has("config") || grow {
             self.maintain_fix_record(id, options, item, plan).await;
+            // A record that was not written must not be followed by a disk or runner change.
+            if item.error.is_some() {
+                return;
+            }
         }
         if options.has("runtime") && item.planned.contains(&"materialize_wrap_cli") {
             match self.read(id).map(|vm| port.materialize_wrap_cli(&vm)) {
@@ -210,6 +216,12 @@ impl SlotLifecycle {
                 item.deferred = true;
                 return;
             }
+            if start_after {
+                if let Err(e) = self.maintain_boot_check(id) {
+                    defer_refused_boot(item, &e);
+                    return;
+                }
+            }
             let target = item.target_gb.map_or(0, |g| g as u64);
             let out = self
                 .with_maintenance(id, |_tag| {
@@ -227,34 +239,40 @@ impl SlotLifecycle {
                         item.done("recreate_container");
                     }
                 }
-                Err(e) => item.error = Some(format!("{}: {}", e.code, e.message)),
+                Err(e) => window_failed(item, e),
             }
         } else if options.has("runtime") && plan.needs_recreate && options.recreate_outdated {
             // A stopped slot stays stopped; its next start evaluates the same drift.
             if !running && !recorded_running {
                 item.deferred = true;
+            } else if let Err(e) = self.maintain_boot_check(id) {
+                defer_refused_boot(item, &e);
             } else {
                 match self
                     .with_maintenance(id, |_tag| self.maintain_rebuild(id))
                     .await
                 {
                     Ok(()) => item.done("recreate_container"),
-                    Err(e) => item.error = Some(format!("{}: {}", e.code, e.message)),
+                    Err(e) => window_failed(item, e),
                 }
             }
         }
         if let Some(status) = plan.status {
             if item.error.is_none() && !item.applied.contains(&"recreate_container") {
-                self.patch(id, |record| {
-                    record.set("status", status);
-                    Patch::Mutated
-                })
-                .await;
-                item.done(if status == "stopped" {
-                    "sync_stopped_status"
-                } else {
-                    "sync_running_status"
-                });
+                let written = self
+                    .patch_record(id, |record| {
+                        record.set("status", status);
+                        Patch::Mutated
+                    })
+                    .await;
+                match record_written(written) {
+                    Ok(()) => item.done(if status == "stopped" {
+                        "sync_stopped_status"
+                    } else {
+                        "sync_running_status"
+                    }),
+                    Err(e) => item.error = Some(e),
+                }
             }
         }
     }
@@ -284,36 +302,45 @@ impl SlotLifecycle {
         let measured = item.df.clone();
         let mut applied = Vec::new();
         let mut stored_gb = None;
-        self.patch(id, |record| {
-            let value = JsValue::Object(record.clone());
-            let target = is_kvm_runtime(&value).then(|| {
-                let (mut gb, allow_lower) = if config {
-                    let t = disk_target(&value, &plan.routing, &plan.host, env);
-                    (t.gb, t.allow_lower)
+        let written = self
+            .patch_record(id, |record| {
+                let value = JsValue::Object(record.clone());
+                let target = is_kvm_runtime(&value).then(|| {
+                    let (mut gb, allow_lower) = if config {
+                        let t = disk_target(&value, &plan.routing, &plan.host, env);
+                        (t.gb, t.allow_lower)
+                    } else {
+                        (crate::capacity::slot_disk_gb(&value, &plan.routing), false)
+                    };
+                    if let (Some(df), Some(bytes)) = (&measured, plan.host.bytes) {
+                        let grown = crate::maintain::proactive_disk_gb(
+                            gb,
+                            bytes,
+                            df,
+                            options.disk_warn_pct,
+                        );
+                        gb = gb.max(grown);
+                    }
+                    (gb, allow_lower)
+                });
+                applied = apply_record_fixes(record, &ctx, target);
+                stored_gb = target.and_then(|_| {
+                    record
+                        .get("machine")
+                        .and_then(|m| m.get("disk_gb"))
+                        .and_then(JsValue::as_f64)
+                });
+                if applied.is_empty() {
+                    Patch::Skip
                 } else {
-                    (crate::capacity::slot_disk_gb(&value, &plan.routing), false)
-                };
-                if let (Some(df), Some(bytes)) = (&measured, plan.host.bytes) {
-                    let grown =
-                        crate::maintain::proactive_disk_gb(gb, bytes, df, options.disk_warn_pct);
-                    gb = gb.max(grown);
+                    Patch::Mutated
                 }
-                (gb, allow_lower)
-            });
-            applied = apply_record_fixes(record, &ctx, target);
-            stored_gb = target.and_then(|_| {
-                record
-                    .get("machine")
-                    .and_then(|m| m.get("disk_gb"))
-                    .and_then(JsValue::as_f64)
-            });
-            if applied.is_empty() {
-                Patch::Skip
-            } else {
-                Patch::Mutated
-            }
-        })
-        .await;
+            })
+            .await;
+        if let Err(e) = record_written(written) {
+            item.error = Some(e);
+            return;
+        }
         for action in applied {
             item.done(action);
         }
@@ -336,38 +363,18 @@ impl SlotLifecycle {
             self.maintain_stop(id).await?;
         }
         if host.kind == DiskKind::Qcow2 {
-            let vm = self
-                .read(id)
-                .ok_or_else(|| StepError::new(404, "vm_not_found", "vm not found"))?;
-            // Never resize a disk a guest may still have open.
-            if port
-                .container(&vm)
-                .await
-                .map_err(|e| StepError::new(502, "docker_inspect_error", &e))?
-                .is_some_and(|c| c.inspected.info.running || c.inspected.info.restarting)
-            {
-                return Err(StepError::new(
-                    409,
-                    "slot_still_running",
-                    "slot is still running; disk left unchanged",
-                ));
-            }
-            let resized = match port.resize_overlay(&vm, target_gb).await {
-                Ok(()) => write_overlay_size(&host, target_gb),
-                Err(e) => Err(e),
-            };
-            if let Err(e) = resized {
-                // qemu-img leaves a readable image behind a refused resize: boot it again.
-                let mut message = e;
-                if start_after {
+            if let Err(mut e) = self.maintain_grow_overlay(port, id, &host, target_gb).await {
+                // The slot was stopped for this: whatever went wrong, boot it again (qemu-img
+                // leaves a readable image behind). Not while a guest still holds the disk.
+                if start_after && e.code != "slot_still_running" {
                     if let Err(again) = self.maintain_start(id, false).await {
-                        message = format!(
-                            "{message}; restart after failed resize also failed: {}",
-                            again.message
+                        e.message = format!(
+                            "{}; restart after failed resize also failed: {}",
+                            e.message, again.message
                         );
                     }
                 }
-                return Err(StepError::new(500, "disk_resize_failed", &message));
+                return Err(e);
             }
         }
         if !start_after {
@@ -390,6 +397,60 @@ impl SlotLifecycle {
             );
             e
         })
+    }
+
+    /// `qemu-img resize` of a stopped slot's overlay, then its recorded size.
+    async fn maintain_grow_overlay(
+        &self,
+        port: &dyn MaintainPort,
+        id: &str,
+        host: &HostDisk,
+        target_gb: u64,
+    ) -> Result<(), StepError> {
+        let vm = self
+            .read(id)
+            .ok_or_else(|| StepError::new(404, "vm_not_found", "vm not found"))?;
+        // Never resize a disk a guest may still have open.
+        if port
+            .container(&vm)
+            .await
+            .map_err(|e| StepError::new(502, "docker_inspect_error", &e))?
+            .is_some_and(|c| c.inspected.info.running || c.inspected.info.restarting)
+        {
+            return Err(StepError::new(
+                409,
+                "slot_still_running",
+                "slot is still running; disk left unchanged",
+            ));
+        }
+        match port.resize_overlay(&vm, target_gb).await {
+            Ok(()) => write_overlay_size(host, target_gb),
+            Err(e) => Err(e),
+        }
+        .map_err(|e| StepError::new(500, "disk_resize_failed", &e))
+    }
+
+    /// Whether a slot stopped now would boot again: the refusals a boot gives before the runner
+    /// starts. Read only (`exit.boot` itself marks the slot `proxy_required` when it refuses).
+    fn maintain_boot_check(&self, id: &str) -> Result<(), StepError> {
+        let vm = self
+            .read(id)
+            .ok_or_else(|| StepError::new(404, "vm_not_found", "vm not found"))?;
+        let value = JsValue::Object(vm.clone());
+        if !is_kvm_runtime(&value) && !is_host_runtime(&value) {
+            self.deps.runtime.validate_machine(&vm)?;
+        }
+        if !is_codex_vm(&value) {
+            self.deps.runtime.check_crag_license(&vm)?;
+        }
+        let owner = vm
+            .get("owner_user_id")
+            .filter(|v| v.truthy())
+            .map(JsValue::to_js_string);
+        self.deps
+            .exit
+            .check_boot(id, owner.as_deref())
+            .map_err(exit_error)
     }
 
     /// A started runner container does not mean the filesystem was expanded.
@@ -453,6 +514,42 @@ impl SlotLifecycle {
             self.power_on(id, StartBy::Auto, false).await?;
         }
         Ok(())
+    }
+}
+
+/// The slot would not come back: leave it and its disk alone, and say why.
+fn defer_refused_boot(item: &mut Item, e: &StepError) {
+    item.deferred = true;
+    item.findings.push(Finding {
+        code: "maintain_boot_refused",
+        severity: "warn",
+        detail: format!(
+            "{}: {}; nothing was stopped or resized, fix this and rerun",
+            e.code, e.message
+        ),
+    });
+}
+
+/// A maintenance window that could not be used. A drain timeout means nothing was touched:
+/// the next run does it.
+fn window_failed(item: &mut Item, e: StepError) {
+    if e.code == "slot_drain_timeout" {
+        item.deferred = true;
+        item.findings.push(Finding {
+            code: "slot_drain_timeout",
+            severity: "warn",
+            detail: format!("{}; nothing was stopped or resized, rerun later", e.message),
+        });
+    } else {
+        item.error = Some(format!("{}: {}", e.code, e.message));
+    }
+}
+
+fn record_written(out: Result<Option<JsObject>, String>) -> Result<(), String> {
+    match out {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err("vm not found".into()),
+        Err(e) => Err(format!("vm record write failed: {e}")),
     }
 }
 

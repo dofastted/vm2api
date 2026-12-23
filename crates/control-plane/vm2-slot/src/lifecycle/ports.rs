@@ -233,6 +233,8 @@ pub trait ExitPort: Send + Sync {
         kind: BootKind,
         owner: Option<&str>,
     ) -> Result<Option<ExitAudit>, ControlError>;
+    /// Whether [`Self::boot`] would accept the slot, without changing the record or the pool.
+    fn check_boot(&self, vm_id: &str, owner: Option<&str>) -> Result<(), ControlError>;
     /// Create: the new record gets its first exit.
     fn create_exit(
         &self,

@@ -352,23 +352,54 @@ impl<S: SlotRecords> ExitController<S> {
         allow_platform_fallback: bool,
     ) -> Result<Option<ExitAudit>, ControlError> {
         let vm = self.slots.get(vm_id).ok_or(ControlError::VmNotFound)?;
-        if !has_bound_exit(vm.get("proxy")) && Self::released(&vm) {
+        Self::require_exit(&vm)?;
+        let purpose = ExitPurpose::Boot {
+            owner_user_id: owner.map(str::to_string),
+            allow_platform_fallback,
+        };
+        self.resolve(vm_id, &purpose, "boot")
+    }
+
+    /// Whether [`Self::boot`] would accept this slot, changing nothing: no record write, no
+    /// `proxy_required` mark, no audit, pool rows as before. Asked before stopping a running
+    /// slot that has to come back.
+    pub fn check_boot(
+        &mut self,
+        vm_id: &str,
+        owner: Option<&str>,
+        allow_platform_fallback: bool,
+    ) -> Result<(), ControlError> {
+        let vm = self.slots.get(vm_id).ok_or(ControlError::VmNotFound)?;
+        Self::require_exit(&vm)?;
+        let purpose = ExitPurpose::Boot {
+            owner_user_id: owner.map(str::to_string),
+            allow_platform_fallback,
+        };
+        // `ensure_exit` may re-attach the slot to its row: undo, this is a question only.
+        let rows = self.pool.pool.rows.clone();
+        let decision =
+            crate::exit::ensure_exit(&mut self.pool.pool, &JsValue::Object(vm), &purpose);
+        self.pool.pool.rows = rows;
+        match decision? {
+            ExitDecision::NoneAvailable => Err(ControlError::ProxyRequired),
+            _ => Ok(()),
+        }
+    }
+
+    fn require_exit(vm: &JsObject) -> Result<(), ControlError> {
+        if has_bound_exit(vm.get("proxy")) {
+            return Ok(());
+        }
+        if Self::released(vm) {
             let detail = str_or_empty(vm.get("unschedulable").and_then(|u| u.get("detail")));
             return Err(ControlError::Exit(ExitError::ProxyUnavailable {
                 proxy_id: detail.trim_start_matches(EXIT_RELEASED_PREFIX).to_string(),
                 reason: "exit_released".into(),
             }));
         }
-        if !has_bound_exit(vm.get("proxy")) {
-            // Record and pool untouched (as Node's "nothing allocatable" answer); the callers
-            // that mark 不可调度 on this refusal (reset rebuild) keep doing so.
-            return Err(ControlError::ProxyRequired);
-        }
-        let purpose = ExitPurpose::Boot {
-            owner_user_id: owner.map(str::to_string),
-            allow_platform_fallback,
-        };
-        self.resolve(vm_id, &purpose, "boot")
+        // Record and pool untouched (as Node's "nothing allocatable" answer); the callers
+        // that mark 不可调度 on this refusal (reset rebuild) keep doing so.
+        Err(ControlError::ProxyRequired)
     }
 
     fn resolve(
@@ -835,6 +866,66 @@ pub fn reconcile_proxy_hold(
             }
             apply_clear_hold(vm, HOLD_PROXY, tag.as_ref(), now_ms);
             true
+        }
+    }
+}
+
+#[cfg(test)]
+mod check_boot_tests {
+    use super::*;
+    use crate::json_bridge::from_serde;
+    use serde_json::{Value, json};
+
+    fn object(v: Value) -> JsObject {
+        from_serde(&v).as_object().cloned().expect("object")
+    }
+
+    fn controller(proxy: Value, rows: Vec<Value>) -> ExitController<MemSlots> {
+        let rows: Vec<JsObject> = rows.into_iter().map(object).collect();
+        let mut slots = MemSlots::default();
+        slots.0.insert(
+            "vm-a-01".into(),
+            object(json!({ "id": "vm-a-01", "proxy": proxy })),
+        );
+        ExitController::new(Pool::load(&rows, None, 0), slots)
+    }
+
+    fn row(enabled: bool, bound: &[&str]) -> Value {
+        json!({ "id": "px-1", "scheme": "socks5", "host": "10.0.0.1", "port": 1080,
+                "enabled": enabled, "status": "ok", "bound_vm_ids": bound })
+    }
+
+    #[test]
+    fn answers_like_a_boot_and_changes_nothing() {
+        let bound = json!({ "id": "px-1", "host": "10.0.0.1", "port": 1080 });
+        let cases = [
+            // usable
+            (bound.clone(), vec![row(true, &["vm-a-01"])], None),
+            // usable, the row lost the slot: a boot re-attaches, the question must not
+            (bound.clone(), vec![row(true, &[])], None),
+            (
+                bound.clone(),
+                vec![row(false, &["vm-a-01"])],
+                Some("proxy_disabled"),
+            ),
+            (bound.clone(), vec![], Some("proxy_not_found")),
+            (Value::Null, vec![row(true, &[])], Some("ProxyRequired")),
+        ];
+        for (proxy, rows, refusal) in cases {
+            let mut c = controller(proxy.clone(), rows);
+            let rows_before = c.pool.pool.rows.clone();
+            let record_before = c.slots.0["vm-a-01"].clone();
+            let out = c.check_boot("vm-a-01", None, true);
+            match refusal {
+                None => assert!(out.is_ok(), "{proxy}: {out:?}"),
+                Some(want) => {
+                    let text = format!("{:?}", out.expect_err(want));
+                    assert!(text.contains(want), "{text}");
+                }
+            }
+            assert_eq!(c.pool.pool.rows, rows_before);
+            assert_eq!(c.slots.0["vm-a-01"], record_before);
+            assert!(c.audit.is_empty());
         }
     }
 }
