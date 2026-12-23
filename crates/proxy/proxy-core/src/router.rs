@@ -1298,6 +1298,10 @@ impl ProxyEngine {
                 half_open_guard.disarm();
             }
         })?;
+        if admission.acquired_half_open {
+            self.record_exit_success(&target.exit, false);
+            half_open_guard.disarm();
+        }
         if target.domain_forward {
             target
                 .exit
