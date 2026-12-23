@@ -2286,7 +2286,7 @@ fi
 # before anything is stopped or changed. Nothing jumps to v2.0.251 on its own.
 refuse_node_free_target() {
   local install="curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s --"
-  err "$1不含 Node，不能直接迁移 SQLite（控制面没有停止，配置没有改动）。请分两步："
+  err "$1不含 Node，不能直接迁移 SQLite（控制面没有停止，数据库和镜像标签没有改动）。请分两步："
   info "  1) $2"
   info "  2) 迁移完成后: $install upgrade"
   exit 1
