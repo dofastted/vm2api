@@ -361,9 +361,10 @@ fn failed_item(record: &JsObject, env: &SlotEnv, error: String) -> Value {
 }
 
 fn unanswered(env: &SlotEnv, cli: &Cli, id: &str, why: &str) -> String {
+    // A preview: it changes nothing and queues behind the job that may still be running.
     format!(
         "{why}; the gateway may still be working on it. Check later with: {}",
-        rerun_command(env, &cli.components.join(","), id)
+        rerun_command(env, &cli.components.join(","), id).replace(" --apply ", " --dry-run ")
     )
 }
 

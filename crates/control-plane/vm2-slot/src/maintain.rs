@@ -415,12 +415,14 @@ pub fn fix_record(
     (applied, stored)
 }
 
-/// The command an operator runs on the Docker host to redo maintenance of some slots.
+/// The command an operator runs on the Docker host to redo maintenance of some slots. It uses
+/// the image's binary: `bin/` is refreshed by the leader only, and an older gateway there would
+/// ignore the subcommand and start a second server.
 pub fn rerun_command(env: &SlotEnv, components: &str, ids: &str) -> String {
     let name = env.trimmed("VM2API_CONTAINER_NAME");
     let name = if name.is_empty() { "vm2api" } else { &name };
     format!(
-        "docker exec {name} /opt/vm2api/bin/kin-gateway vm-maintain --apply --components={components} --ids={ids}"
+        "docker exec {name} /opt/vm2api/image-bin/kin-gateway vm-maintain --apply --components={components} --ids={ids}"
     )
 }
 

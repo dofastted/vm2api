@@ -87,7 +87,7 @@ fn a_repaired_but_deferred_slot_still_shows_why() {
         lines,
         [
             "[vm-maintain] deferred vm-a-01: maintain_boot_refused: proxy_unavailable: proxy_disabled. \
-             Rerun: docker exec vm2api-blue /opt/vm2api/bin/kin-gateway vm-maintain --apply --components=disk --ids=vm-a-01"
+             Rerun: docker exec vm2api-blue /opt/vm2api/image-bin/kin-gateway vm-maintain --apply --components=disk --ids=vm-a-01"
         ]
     );
     // Deferred is not a failure.
@@ -236,7 +236,9 @@ async fn each_slot_is_reported_on_its_own() {
     assert_eq!(items[0]["error"], "HTTP 500 boom: m");
     let timeout = items[1]["error"].as_str().unwrap();
     assert!(
-        timeout.contains("may still be working") && timeout.contains("--ids=slow"),
+        timeout.contains("may still be working")
+            && timeout.contains("vm-maintain --dry-run")
+            && timeout.contains("--ids=slow"),
         "{timeout}"
     );
     assert_eq!(items[2]["ok"], true);
