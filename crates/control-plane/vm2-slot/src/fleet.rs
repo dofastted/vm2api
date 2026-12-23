@@ -530,6 +530,13 @@ fn up_to_date(vm: &JsObject, entry: Option<&JsObject>, pin: Option<&(&str, Strin
     }
 }
 
+/// Only these states support an explicit CRAG update through the kernel installer.
+pub fn crag_update_status_supported(status: Option<&str>) -> bool {
+    matches!(status, Some("running" | "stopped"))
+}
+
+const UNSUPPORTED_STATUS: &str = "slot_status_unsupported";
+
 /// `classifySlotCragAction(vm, …)` → `(action, reason)`.
 #[allow(clippy::too_many_arguments)]
 pub fn classify_crag_action(
@@ -551,6 +558,10 @@ pub fn classify_crag_action(
     if crate::engine::resolve_kernel_dataplane(&v, routing) != Some("crag") {
         return ("skip", "not_crag_dataplane".into());
     }
+    let status = vm.get("status").and_then(JsValue::as_str);
+    if !crag_update_status_supported(status) {
+        return ("skip", UNSUPPORTED_STATUS.into());
+    }
     if target_mismatch && !pending_pull_mismatch {
         let r = if pin.is_some_and(|p| p.0 == "expected_tag") {
             "kernel_release_changed"
@@ -559,8 +570,8 @@ pub fn classify_crag_action(
         };
         return ("blocked", r.into());
     }
-    let local_running = !vm.get("node_id").is_some_and(JsValue::truthy)
-        && vm.get("status").and_then(JsValue::as_str) == Some("running");
+    let local_running =
+        !vm.get("node_id").is_some_and(JsValue::truthy) && status == Some("running");
     let kvm = runtime_kind(&v) == RuntimeKind::Kvm;
     // `isLocalRunning ? inspectFn(containerName(vm.id)) : null` (asked only here, like Node).
     let container = if local_running { inspect() } else { None };
@@ -593,7 +604,7 @@ pub fn classify_crag_action(
     if !pending_pull_mismatch && up_to_date(vm, entry, pin) {
         return ("skip", "up_to_date".into());
     }
-    if vm.get("status").and_then(JsValue::as_str) == Some("stopped") {
+    if status == Some("stopped") {
         return ("update_stopped", "crag_update_available".into());
     }
     let custom = is_custom_kvm_mode(&v, &crate::kind::ModeOpts::default(), env);
@@ -712,7 +723,8 @@ pub async fn reconcile_fleet(
             } else {
                 ("skip", "crag_component_disabled".into())
             };
-            let deferred = action == "needs_recreate";
+            let deferred =
+                action == "needs_recreate" || (action == "skip" && reason == UNSUPPORTED_STATUS);
             let blocked = action == "blocked";
             let mut it = JsObject::new();
             it.set("id", vm.get("id").cloned().unwrap_or(JsValue::Null));
@@ -1233,5 +1245,34 @@ impl SlotLifecycle {
             Patch::Mutated
         })
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recreate_does_not_target_abnormal_crag_slots() {
+        let mut vm = JsObject::new();
+        vm.set("dataplane", "crag");
+        let mut entry = JsObject::new();
+        entry.set("ready", true);
+        for status in ["error", "paused"] {
+            vm.set("status", status);
+            let plan = classify_crag_action(
+                &vm,
+                &JsValue::Null,
+                Some(&entry),
+                None,
+                false,
+                false,
+                true,
+                &|| None,
+                &|| None,
+                &crate::env::SlotEnv::empty(),
+            );
+            assert_eq!(plan, ("skip", "slot_status_unsupported".into()));
+        }
     }
 }
