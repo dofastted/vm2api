@@ -114,7 +114,9 @@ export default function CapacityDialog({
           <DialogHeader>
             <DialogTitle>套餐默认值</DialogTitle>
             <DialogDescription>
-              OpenAI 和 Gemini 的可用执行位等于并发。单账号自定义项始终优先。
+              OpenAI 和 Gemini
+              都受并发上限约束。新会话还受会话数上限约束，OpenAI 设为 0
+              时不限会话数。单账号自定义项始终优先。
             </DialogDescription>
           </DialogHeader>
           <form

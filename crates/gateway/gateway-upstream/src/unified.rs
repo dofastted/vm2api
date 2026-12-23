@@ -932,6 +932,7 @@ impl FailoverRunner {
                 .as_ref()
                 .is_some_and(|sent| sent.load(std::sync::atomic::Ordering::Acquire))
         };
+        let mut host_wait = crate::craggemini_client::GeminiHostWait::default();
         let mut attempt_idx = 0;
         'attempts: while attempt_idx < max_attempts {
             attempt_idx += 1;
@@ -1008,7 +1009,7 @@ impl FailoverRunner {
                 }
                 let next_acq = build_acq_req(
                     &acq_req_ctx,
-                    attempt_idx as u32,
+                    host_wait.scheduler_attempt(attempt_idx as u32),
                     hard_exclude_nodes.clone(),
                     transient_tried_nodes.clone(),
                     &attempt_model_gated_nodes,
@@ -1073,7 +1074,7 @@ impl FailoverRunner {
             } else {
                 let acq_req = build_acq_req(
                     &acq_req_ctx,
-                    1,
+                    host_wait.scheduler_attempt(attempt_idx as u32),
                     hard_exclude_nodes.clone(),
                     transient_tried_nodes.clone(),
                     &attempt_model_gated_nodes,
@@ -1111,7 +1112,31 @@ impl FailoverRunner {
                         (acq, allowed_keys)
                     }
                     Err(sched_err) => {
-                        let guard = quota_guard_rejection(&sched_err);
+                        let withdrawn = model_family == ModelFamily::Gemini
+                            && pinned_node_key.is_none()
+                            && crate::craggemini_client::inventory_withdrawn(
+                                self.engine(),
+                                &sched_err,
+                            );
+                        let guard = if withdrawn {
+                            if host_wait
+                                .recovered(self.gemini_client(), self.engine(), None, deadline)
+                                .await
+                            {
+                                attempt_idx -= 1;
+                                continue 'attempts;
+                            }
+                            let code = crate::craggemini_client::INVENTORY_UNAVAILABLE;
+                            Some(CanonicalStreamError {
+                                code: code.into(),
+                                message: format!("Gemini host inventory unavailable ({code})"),
+                                status: 503,
+                                retryable: true,
+                                is_context_length_exceeded: false,
+                            })
+                        } else {
+                            quota_guard_rejection(&sched_err)
+                        };
                         self.record_schedule_rejection(
                             &ctx,
                             &parsed_inbound,
@@ -1124,10 +1149,14 @@ impl FailoverRunner {
                             guard.as_ref(),
                         );
                         if let Some(canonical) = guard {
-                            return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
-                                inbound_proto,
-                                &canonical,
-                            )));
+                            let mut response = write_error_as(inbound_proto, &canonical);
+                            if withdrawn {
+                                response.headers.insert(
+                                    http::header::RETRY_AFTER,
+                                    HeaderValue::from_static("1"),
+                                );
+                            }
+                            return Ok(UnifiedExecutionOutcome::Immediate(response));
                         }
                         if input_audio
                             && sched_err.explain().is_some_and(|e| {
@@ -1376,7 +1405,7 @@ impl FailoverRunner {
                     (None, None) => None,
                 };
 
-            distinct_nodes.insert(node.node_key.clone());
+            let first_visit = distinct_nodes.insert(node.node_key.clone());
             let has_backup_candidate = has_untried_backup_candidate(
                 self.engine().as_ref(),
                 &acquired,
@@ -2045,13 +2074,47 @@ impl FailoverRunner {
                         Err(GatewayError::Blocked {
                             http_status,
                             code,
-                            message,
+                            mut message,
                         }) => {
+                            let host_block = target_channel == TargetChannel::GeminiCrag
+                                && pinned_node_key.is_none()
+                                && http_status == 503
+                                && crate::craggemini_client::is_host_block(&code);
+                            if host_block {
+                                drop(lease_heartbeat_guard.take());
+                                if let Some((guard, _)) = active_lease.take() {
+                                    guard.release_aborted(Some(code.to_string()));
+                                }
+                                let generation =
+                                    turn_binding.and_then(|b| b.credential_generation.as_deref());
+                                if host_wait
+                                    .recovered(
+                                        self.gemini_client(),
+                                        self.engine(),
+                                        Some((&account_id, generation)),
+                                        deadline,
+                                    )
+                                    .await
+                                {
+                                    if first_visit {
+                                        distinct_nodes.remove(&node.node_key);
+                                    }
+                                    if let Some(count) = node_attempt_counts.get_mut(&node.node_key)
+                                    {
+                                        *count -= 1;
+                                    }
+                                    total_hops -= 1;
+                                    attempt_idx -= 1;
+                                    continue 'attempts;
+                                }
+                                message = format!("Gemini host unavailable ({code})");
+                            }
                             if let Some((error_class, hard_exclude_this_node)) =
                                 classify_retryable_gemini_turn_blocked(
                                     target_channel,
                                     http_status,
                                     code.as_str(),
+                                    pinned_node_key.is_some(),
                                 )
                             {
                                 let pending = PendingAttemptFailure {
@@ -2157,10 +2220,16 @@ impl FailoverRunner {
                                 code: code.clone(),
                                 message: message.clone(),
                                 status: http_status,
-                                retryable: false,
+                                retryable: host_block,
                                 is_context_length_exceeded: false,
                             };
-                            let rendered_err = write_error_as(inbound_proto, &err);
+                            let mut rendered_err = write_error_as(inbound_proto, &err);
+                            if host_block {
+                                rendered_err.headers.insert(
+                                    http::header::RETRY_AFTER,
+                                    HeaderValue::from_static("1"),
+                                );
+                            }
                             if !log_cfg.is_off() {
                                 let now_ms = self.engine().now_ms();
                                 let via_str = target_channel_via(target_channel);

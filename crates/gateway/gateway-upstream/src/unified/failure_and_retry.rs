@@ -53,7 +53,7 @@ pub(super) fn is_crag_local_validation(headers: &HeaderMap, body: &Value) -> boo
 /// Returns `Some((error_class, hard_exclude_node))`:
 /// - `gemini_environment_conflict`: the scheduler briefly excludes this stale environment
 ///   and unbinds the failed session without revoking the credential.
-/// - `gemini_operation_busy` / `gemini_turn_state_unavailable` / `gemini_admission_unavailable`:
+/// - `gemini_operation_busy` / `gemini_turn_state_unavailable`:
 ///   `ErrorClass::KernelBusy` (zero node health penalty; excludes this node for the remainder of
 ///   the request and switches to another eligible account).
 /// - `gemini_submission_uncertain` / `gemini_turn_binding_unavailable` /
@@ -67,6 +67,7 @@ pub(super) fn classify_retryable_gemini_turn_blocked(
     target_channel: TargetChannel,
     http_status: u16,
     code: &str,
+    pinned: bool,
 ) -> Option<(ErrorClass, bool)> {
     if target_channel == TargetChannel::GeminiCrag
         && http_status == 504
@@ -81,11 +82,12 @@ pub(super) fn classify_retryable_gemini_turn_blocked(
         return None;
     }
     match code {
-        "gemini_maintenance_draining" => Some((ErrorClass::KernelBusy, false)),
+        // Pinned diagnostics keep the existing terminal rendering and health accounting.
+        "gemini_maintenance_draining" if pinned => Some((ErrorClass::KernelBusy, false)),
+        "gemini_admission_unavailable" if pinned => Some((ErrorClass::KernelBusy, true)),
         "gemini_environment_conflict"
         | "gemini_operation_busy"
-        | "gemini_turn_state_unavailable"
-        | "gemini_admission_unavailable" => Some((ErrorClass::KernelBusy, true)),
+        | "gemini_turn_state_unavailable" => Some((ErrorClass::KernelBusy, true)),
         "gemini_submission_uncertain"
         | "gemini_turn_binding_unavailable"
         | "gemini_environment_required" => Some((ErrorClass::Server5xx, true)),

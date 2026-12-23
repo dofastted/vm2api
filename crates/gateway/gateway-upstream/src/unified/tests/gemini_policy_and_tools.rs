@@ -2769,6 +2769,7 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         Empty200Eof,
         CompactOverflowOver(usize),
         AdmissionUnavailable,
+        Draining,
         EnvironmentConflict,
         PermissionDenied {
             wire: DenialWire,
@@ -2818,7 +2819,9 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                             let admit_a: Value = serde_json::from_slice(&raw).unwrap_or_default();
                             if matches!(
                                 mode,
-                                SlotAMode::AdmissionUnavailable | SlotAMode::EnvironmentConflict
+                                SlotAMode::AdmissionUnavailable
+                                    | SlotAMode::Draining
+                                    | SlotAMode::EnvironmentConflict
                             ) && admit_a["id"]
                                 .as_str()
                                 .is_some_and(|id| id.starts_with("genv-a"))
@@ -2831,7 +2834,13 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                                         StatusCode::SERVICE_UNAVAILABLE
                                     })
                                     .header("content-type", "application/json")
-                                    .body(http_body_util::Full::new(Bytes::from_static(b"{}")))
+                                    .body(http_body_util::Full::new(Bytes::from_static(
+                                        if matches!(mode, SlotAMode::Draining) {
+                                            br#"{"code":"gemini_maintenance_draining"}"#
+                                        } else {
+                                            b"{}"
+                                        },
+                                    )))
                                     .unwrap());
                             }
                             return Ok(http::Response::new(http_body_util::Full::new(
@@ -2939,6 +2948,7 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                                 SlotAMode::CompactOverflowOver(_)
                                 | SlotAMode::Ok
                                 | SlotAMode::AdmissionUnavailable
+                                | SlotAMode::Draining
                                 | SlotAMode::EnvironmentConflict => {}
                             }
                         }
@@ -3515,54 +3525,71 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         );
     }
 
-    // 2d) A host that cannot answer the admission check is no verdict on the account: the
-    //     request moves on to genv-b (stream and non-stream) and genv-a stays healthy.
+    // A shared host outage must leave both seats free and consume no account failover.
     {
-        *slot_a_mode.lock().unwrap() = SlotAMode::AdmissionUnavailable;
         for (idx, stream_flag) in [true, false].into_iter().enumerate() {
+            *slot_a_mode.lock().unwrap() = if stream_flag {
+                SlotAMode::AdmissionUnavailable
+            } else {
+                SlotAMode::Draining
+            };
             hits.lock().unwrap().clear();
             let mut bindings = BTreeMap::new();
             bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
             bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
-            let (runner, engine, _gemini_client, _usage, attempts) = build_runner(bindings, true);
-            let out = runner
-                .execute_unified(make_gem_req(
-                    &format!("req-admit-{idx}"),
-                    &format!("sess-admit-{idx}"),
-                    stream_flag,
-                ))
+            let (runner, engine, _, _, _) = build_runner(bindings, true);
+            let request = runner.execute_unified(make_gem_req(
+                &format!("req-admit-{idx}"),
+                &format!("sess-admit-{idx}"),
+                stream_flag,
+            ));
+            tokio::pin!(request);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(150), &mut request)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                hits.lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| *p == "/infer-admit")
+                    .count(),
+                1
+            );
+            assert!(
+                engine
+                    .live_snapshot()
+                    .nodes
+                    .iter()
+                    .all(|n| n.in_flight == 0)
+            );
+            *slot_a_mode.lock().unwrap() = SlotAMode::Ok;
+            let out = tokio::time::timeout(Duration::from_secs(3), request)
                 .await
+                .unwrap()
                 .unwrap();
             let status = match out {
                 UnifiedExecutionOutcome::Immediate(resp) => resp.status,
-                UnifiedExecutionOutcome::Stream(resp) => resp.status,
+                UnifiedExecutionOutcome::Stream(mut resp) => {
+                    while resp.body_rx.recv().await.is_some() {}
+                    resp.status
+                }
                 UnifiedExecutionOutcome::FallbackToNode => panic!("unexpected Node fallback"),
             };
             let recorded = hits.lock().unwrap().clone();
             assert_eq!(status, StatusCode::OK, "stream={stream_flag}: {recorded:?}");
             assert!(
-                recorded.iter().any(|p| p == "/infer-admit"),
-                "genv-a must have been tried first: {recorded:?}"
+                recorded
+                    .iter()
+                    .any(|p| p.starts_with("/internal/v1/accounts/genv-a")),
+                "{recorded:?}"
             );
             assert!(
                 !recorded
                     .iter()
-                    .any(|p| p.starts_with("/internal/v1/accounts/genv-a")),
-                "an unadmitted turn must not reach genv-a: {recorded:?}"
-            );
-            assert!(
-                recorded
-                    .iter()
                     .any(|p| p.starts_with("/internal/v1/accounts/genv-b")),
                 "{recorded:?}"
-            );
-            assert!(
-                attempts
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|a| a.error_code.as_deref() == Some("gemini_admission_unavailable")),
-                "expected a gemini_admission_unavailable attempt row"
             );
             assert_eq!(
                 engine.node_health_snapshot("gemini_env:genv-a"),
@@ -3570,6 +3597,54 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                 "an unanswered admission check must not count against the account"
             );
         }
+    }
+
+    for reason in [
+        "gemini_admission_unavailable",
+        "gemini_maintenance_draining",
+        "gemini_inventory_unavailable",
+    ] {
+        *slot_a_mode.lock().unwrap() = if reason == "gemini_maintenance_draining" {
+            SlotAMode::Draining
+        } else {
+            SlotAMode::AdmissionUnavailable
+        };
+        let mut bindings = BTreeMap::new();
+        bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+        let (runner, engine, _, _, _) = build_runner(bindings, false);
+        if reason == "gemini_inventory_unavailable" {
+            let mut snap = engine.config_snapshot().raw.clone();
+            snap.config_version = 2;
+            snap.gemini_inventory_unavailable = true;
+            snap.nodes.clear();
+            snap.pools[0].members.clear();
+            snap.gemini_turn_bindings.clear();
+            assert!(
+                engine
+                    .sync_config(scheduler_proto::ConfigSyncRequest {
+                        config_version: 2,
+                        config_snapshot: snap
+                    })
+                    .applied
+            );
+        }
+        let started = Instant::now();
+        let out = runner
+            .execute_unified_with_deadline(
+                make_gem_req(reason, reason, false),
+                Some(started),
+                Some(started + Duration::from_millis(450)),
+                None,
+            )
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("expected terminal host error")
+        };
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert_eq!(resp.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers[http::header::RETRY_AFTER], "1");
+        assert!(String::from_utf8_lossy(&resp.body).contains(reason));
     }
 
     // 3) Empty legacy binding resources do not disable session-only turn protection.
