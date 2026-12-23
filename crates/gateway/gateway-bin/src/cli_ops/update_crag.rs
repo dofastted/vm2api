@@ -41,7 +41,8 @@ Run it inside the control-plane container.
 ";
 
 /// Read besides the slot keys.
-const ENV_KEYS: [&str; 13] = [
+const ENV_KEYS: [&str; 14] = [
+    "HOST",
     "PORT",
     "VM2API_API_KEY",
     "KIN_API_KEY",

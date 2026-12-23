@@ -115,6 +115,7 @@ async fn verify_waits_as_long_as_the_script_for_the_health_answer() {
 /// The script asked the local port only; another base would verify some other server.
 #[test]
 fn the_probe_only_asks_the_local_port() {
+    assert!(ENV_KEYS.contains(&"HOST"));
     assert!(!ENV_KEYS.contains(&"KIN_AUTO_SYNC_BASE"));
     assert!(!vm2_slot::env::SLOT_ENV_KEYS.contains(&"KIN_AUTO_SYNC_BASE"));
 }

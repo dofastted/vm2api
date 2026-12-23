@@ -23,7 +23,13 @@ Run it inside the control-plane container.
 
 /// Read besides the slot keys. `KIN_AUTO_SYNC_BASE` is left out on purpose: the probe must
 /// verify the container it runs in.
-const ENV_KEYS: [&str; 4] = ["PORT", "VM2API_API_KEY", "KIN_API_KEY", "KIN_RATE_REFILL"];
+const ENV_KEYS: [&str; 5] = [
+    "HOST",
+    "PORT",
+    "VM2API_API_KEY",
+    "KIN_API_KEY",
+    "KIN_RATE_REFILL",
+];
 
 const RETRY_LIMIT: Duration = Duration::from_secs(30);
 
