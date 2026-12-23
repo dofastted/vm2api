@@ -1934,7 +1934,7 @@ mod tests {
             let health = &live.health_verdict.as_ref().unwrap()["gemini"];
             assert!(!live.schedulable);
             assert_eq!(health["runtime_fault"], "gemini_proxy_unavailable");
-            assert_eq!(health["next_probe_at_ms"], now + 60_000);
+            assert_eq!(health["next_probe_at_ms"], now + 600_000);
             assert_eq!(health["last_test"]["http_status"] == 200, previously_valid);
             assert!(
                 engine
@@ -1943,7 +1943,7 @@ mod tests {
                     .credential_health_upserts
                     .is_empty()
             );
-            clock.advance_ms(50_000);
+            clock.advance_ms(590_000);
             assert!(!engine.live_snapshot().nodes[0].schedulable);
             engine.observe_health(HealthObserveRequest {
                 node_key: node.node_key.clone(),

@@ -88,6 +88,7 @@ pub async fn dispatch_buffered(
     preq.identity = identity_of(ctx);
     preq.api_key_master =
         ctx.is_some_and(|c| matches!(c.kind, AuthKind::Master | AuthKind::Integration));
+    preq.integration = ctx.is_some_and(|c| matches!(c.kind, AuthKind::Integration));
     preq.same_origin = meta.same_origin_post(panel.public_base_url());
     match panel.handle(&preq).await {
         Some(answer) => render(answer),
