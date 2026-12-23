@@ -48,6 +48,16 @@ fn is_leftover_quota_schedule_off(vm: &Value) -> bool {
     RE.is_match(&s)
 }
 
+/// Epoch ms of the slot's latest OAuth credential rotation (`vm.claude.refreshed_at`), or `None`
+/// when the record has no parsable timestamp. The scheduler uses it to recognise a 401 that
+/// only reports the token a rotation replaced (#4740).
+fn credential_rotated_at_ms(vm: &Value) -> Option<u64> {
+    let raw = crate::js::path(Some(vm), &["claude", "refreshed_at"])
+        .or_else(|| prop(Some(vm), "refreshed_at"))?;
+    let ms = vm2_core::jscompat_local::time::date_parse(&to_js_string(Some(raw)))?;
+    (ms.is_finite() && ms > 0.0).then_some(ms as u64)
+}
+
 /// The proxy pool as `vmProxyReady` sees it (`readinessById` / `readinessByVmId`).
 pub struct ProxyView<'a> {
     pub rows: &'a [vm2_sched_helpers::slot::jscompat_local::json::JsObject],
@@ -320,6 +330,9 @@ pub fn claude_update_live(
         "plan_tier".into(),
         json!(resolve_claude_plan_tier(vm, acct)),
     );
+    if let Some(rotated_at_ms) = credential_rotated_at_ms(vm) {
+        m.insert("credential_rotated_at_ms".into(), json!(rotated_at_ms));
+    }
     m.insert(
         "model_allowlist".into(),
         json!(normalize_model_allowlist(vm)),

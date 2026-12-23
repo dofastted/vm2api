@@ -548,6 +548,7 @@ pub(super) fn push_pre_commit_auth_dead_telemetry(
     engine: &SchedulerEngine,
     node_key: &NodeKey,
     pending: &PendingAttemptFailure,
+    attempt_started_at_ms: Option<u64>,
 ) {
     if !pending.auth_dead || engine.uses_gemini_model_test(node_key) {
         return;
@@ -564,6 +565,7 @@ pub(super) fn push_pre_commit_auth_dead_telemetry(
                 node_key: node_key.clone(),
                 schedulable: Some(false),
                 unschedulable_reason: Some(Some(reason)),
+                attempt_started_at_ms,
                 ..Default::default()
             }],
         },
