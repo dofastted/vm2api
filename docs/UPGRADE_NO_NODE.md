@@ -1,6 +1,6 @@
 # 升级到不含 Node 的版本
 
-v2.0.253 是最后一个带 Node 的版本。之后的控制面镜像只有 Rust 网关，没有 `node`、没有旧 Node 代码。升级前先看下面三件事。
+v2.0.253 是最后一个带 Node 的版本。之后的控制面镜像只有 Rust 网关，没有 `node`、没有旧 Node 代码。升级前先看下面几件事。
 
 ## 1. 删掉要求走 Node 的旧设置
 
@@ -29,7 +29,27 @@ bash deploy/bluegreen/bg-deploy.sh --restart              # 蓝绿
 
 ## 2. 还在用 SQLite
 
-分两步，见 [PostgreSQL 迁移指南](POSTGRES_MIGRATION.md)：先 `upgrade --migrate-pg --version v2.0.251`，完成后再 `upgrade`。
+分两步，见 [PostgreSQL 迁移指南](POSTGRES_MIGRATION.md)。用 curl 下载 `main` 上的 `install.sh` 来执行，**不要运行部署目录里的旧 `deploy/install.sh`**：
+
+```bash
+# 1) 升到 v2.0.251 并完成迁移
+curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version v2.0.251
+# 2) 迁移完成后升到最新版
+curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade
+```
+
+如果已经用部署目录里的旧脚本执行了 `upgrade --auto-migrate`，结果取决于那份脚本的版本。两种情况都可以直接按上面两步恢复。
+
+| 旧脚本版本 | 现象 | 当前状态 |
+| --- | --- | --- |
+| v1.5.160 | 先启动了新版控制面，新版发现库还没迁移就退出（退出码 78），容器反复重启 | 服务中断，数据库没有改动 |
+| v2.0.253 | 迁移开始前被拦下 | 原控制面照常运行；部署目录里的文件已换成目标版本 |
+
+**出厂面板密码：** 如果原来用的是出厂密码，旧脚本被拦下前可能已经在 `.env` 里写入了随机密码。账号的密码要到控制面容器下一次**重建**时才会改成它（`docker compose up -d`，或下一次成功的升级，旧版本也一样）；只执行 `docker restart` 不会重新读 `.env`。重建后用下面的命令查看：
+
+```bash
+grep '^VM2API_ADMIN_PASSWORD=' .env
+```
 
 ## 3. 蓝绿部署先更新脚本再升级
 
@@ -58,3 +78,26 @@ chmod +x deploy/bluegreen/bg-deploy.sh
 - 蓝绿部署执行 `deploy/install.sh upgrade` 时，它更新完文件和 `.env` 的镜像标签后，会在 CRAG 步骤报 `控制面容器 vm2api 未运行` 并以非零状态退出。这是已有行为，和本次改动无关；接着执行 `bg-deploy.sh` 切换即可。
 - `bg-deploy.sh` 发现新版本带有不能与旧版本并存的数据库迁移时，会拒绝蓝绿切换并提示改用 `--restart`，旧实例继续服务。从 v2.0.251 升级就属于这种情况。
 
+## 4. 有 Google 账号（Gemini 宿主）的机器
+
+这一节从 `<待定版本>` 开始适用。<!-- 版本号切版后填：去掉 Node 的版本的下一版。 -->
+
+v2.0.252 及更早版本的 `install.sh` 会从目标版本下载旧 Node 文件（`legacy/scripts/install-gemini-payload.mjs`、`legacy/node/src/lib/gemini/payload.mjs`、`scripts/fetch-artifact-grant.mjs` 和它引用的 `artifact-grant.mjs`）。这些文件已经删除，所以旧脚本能升级控制面，但更新不了 Gemini 宿主：它会提示「Gemini 宿主服务未就绪」。下载失败发生在停止任何服务之前，原来的 Gemini 宿主照常运行，版本停在旧版。
+
+有 Google 账号的机器，用 curl 下载 `main` 上的 `install.sh` 升级：
+
+```bash
+curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade
+```
+
+已经用旧脚本升完的，补跑一次 `prepare-gemini`。命令行升级会把部署目录的 `deploy/install.sh` 换成新版；面板在线升级也会尝试替换，日志里出现 `could not refresh deploy/install.sh` 时说明没换成。拿不准就同样用 curl 下载来执行：
+
+```bash
+curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- prepare-gemini --dir /opt/vm2api
+```
+
+`--dir` 换成实际的部署目录。
+
+## 5. 虚拟机磁盘扩容
+
+`vm-maintain --apply` 会扩容磁盘。其中 custom-erofs 虚拟机的整机扩容没有做过实测；需要扩容时先备份，扩完检查虚拟机能否启动、磁盘大小是否正确。

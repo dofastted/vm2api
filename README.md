@@ -75,10 +75,10 @@
 
 对照 **1.5.006**（`VERSION` 当前版本）。下列为 v1.5 基线已上线、调用方或管理员能直接感知的能力与组件摘要；完整逐版条目见 [CHANGELOG.md](CHANGELOG.md)，操作说明见 [入门文档](https://vm2api.fkcodex.com/zh/)。下文升级概述不能替代逐版说明，**具体以各版本 CHANGELOG 的升级注意为准**。
 
-- **v1.5 二进制与数据面基线**：`deploy/payload.json` 默认钉选 CRAG `5.0.0`（`payload-2026.12.01-crag-5.0.0`，密钥零轮换）、Codex `kin-codex-kernel` `0.4.10`（`payload-2026.11.29-codex-kernel-0.4.10`）及 `crag-debian13` `1.1.0`。Rust `scheduler/`（`kin-scheduler` 主调度，及实验性演进中的 `kin-gateway`）为核心主线；Go `worker/`（`kin-worker` OAuth Chrome TLS、`kin-egress` 透明出口、`kin-slot-gate` 集群直连门禁）为**长期保留的基础设施**（并非误合入代码）；Go `kin-api-kernel` 与默认关闭的 `kin-redact` 为过渡期自编辅助；早期实验 `protofront/`（`kin-proto-front`）与 `cc-node`、`kin-kernel-crag` 均已移除/退役。Node 侧旧调度残余、协议转换/整流链、旧风控前置及控制面本地缓存业务代码已归为 Legacy，计划在 **`1.5.15`（`v1.5.150` 系列）版本之后全面下线**，详见 [技术路线](docs/技术路线.md#5-和实现目录的对应)。
+- **v1.5 二进制与数据面基线**：`deploy/payload.json` 默认钉选 CRAG `5.0.0`（`payload-2026.12.01-crag-5.0.0`，密钥零轮换）、Codex `kin-codex-kernel` `0.4.10`（`payload-2026.11.29-codex-kernel-0.4.10`）及 `crag-debian13` `1.1.0`。Rust `scheduler/`（`kin-scheduler` 主调度，及实验性演进中的 `kin-gateway`）为核心主线；Go `worker/`（`kin-worker` OAuth Chrome TLS、`kin-egress` 透明出口、`kin-slot-gate` 集群直连门禁）为**长期保留的基础设施**（并非误合入代码）；早期实验 `protofront/`（`kin-proto-front`）与 `cc-node`、`kin-kernel-crag` 均已移除/退役。Node 控制面与过渡期 Go helper 已从主线删除，只保留在 `legacy-node` 分支，见 [技术路线](docs/技术路线.md#5-和实现目录的对应)。
 - **Gemini 宿主机与多协议网关**：Linux amd64 使用本地签名载荷启用 Gemini 宿主候选（CRAGGemini 常驻进程池 + 官方原版 Antigravity CLI `1.6.0` 新安装基线，按载荷 `manifest.json` 自动对齐/升级 `agy`，通过 `--gemini-payload-source DIR` 提供载荷），支持 `/v1/messages`、`/v1/chat/completions`、`/v1/responses`、`/v1beta`、`/v1/images/{generations,edits}` 与专用 Gemini 密钥、CRAGGemini 宿主兑换及维护面板，见 [Gemini 宿主机候选](docs/gemini-host.md)。
 - **PostgreSQL + Redis 多级缓存**：支持 `deploy/install-pg.sh` 一键安装或从存量 SQLite 无缝迁移至 PostgreSQL 18 + Redis 8 L2 缓存，见 [PostgreSQL 迁移指南](docs/POSTGRES_MIGRATION.md)。
-- **内容脱敏（可选）**：设置 → 对应厂牌 → 脱敏（例如 `/console/#/settings/anthropic-redaction`）可配置凭据、个人信息与自定义规则；默认关闭。启用需本机 `bin/kin-redact`，helper 未就绪时不能保存为开启，请求也不会回落明文。
+- **内容脱敏（可选）**：设置 → 对应厂牌 → 脱敏（例如 `/console/#/settings/anthropic-redaction`）可配置凭据、个人信息与自定义规则；默认关闭。脱敏由网关自身完成，不需要额外的本机组件。
 - **API 直连**：在 `#/api` 为渠道「获取模型」，已保存且未改配置的渠道会立即写入模型列表，新建或修改的渠道需点「保存」。生成密钥时选择「API 直连」和具体渠道；此密钥的 `/v1/models` 和推理都只用所选渠道，不经 OAuth / Codex 槽位。已有未绑定密钥沿用原协议范围，可编辑后绑定。Anthropic 端点可单独开关「风控前置审查」。
 - **协议与计费**：官方 Claude Code 透传、缓存断点 TTL 与 `max_tokens` 默认值（如 Haiku 5.5 为 100K）与面板一致；GPT Image 模型可在 Chat / Responses 路径出图；第三方计费限制类上游错误返回 400 `third_party_client`（不写拒答缓存，真实上游 400 按 10 分钟会话封锁处理）。
 - **封控与配额**：决策模型支持多组 URL / Key；托管密钥可 `GET /v1/me/quota` 与 `GET /v1/me/usage`；租户可看用量统计，虚拟机只读（无代理与重新授权）。
@@ -296,10 +296,10 @@ Traditional methods of converting AI subscriptions into API endpoints via simple
 
 Current v1.5 baseline (`VERSION=1.5.006`; see [CHANGELOG.md](CHANGELOG.md) for full release-by-release entries). The summary below does not replace per-release instructions—**follow each release’s upgrade section in the CHANGELOG**:
 
-- **v1.5 binary & payload baseline**: `deploy/payload.json` pins CRAG `5.0.0` (`payload-2026.12.01-crag-5.0.0`, zero key rotation), Codex `kin-codex-kernel` `0.4.10` (`payload-2026.11.29-codex-kernel-0.4.10`), and `crag-debian13` `1.1.0`. Rust `scheduler/` (`kin-scheduler`, plus experimental `kin-gateway`) is the active core; Go `worker/` (`kin-worker` OAuth Chrome TLS, `kin-egress`, `kin-slot-gate`) is **long-term retained infrastructure** (not mismerged code); Go `kin-api-kernel` and default-off `kin-redact` are transitional helpers; legacy `protofront/` (`kin-proto-front`), `cc-node`, and `kin-kernel-crag` have been removed/retired. Legacy Node scheduling remnants, protocol conversion/rectification, old pre-dispatch risk, and local cache business code are slated for full removal after **`1.5.15` (`v1.5.150` series)**—see [技术路线](docs/技术路线.md#5-和实现目录的对应).
+- **v1.5 binary & payload baseline**: `deploy/payload.json` pins CRAG `5.0.0` (`payload-2026.12.01-crag-5.0.0`, zero key rotation), Codex `kin-codex-kernel` `0.4.10` (`payload-2026.11.29-codex-kernel-0.4.10`), and `crag-debian13` `1.1.0`. Rust `scheduler/` (`kin-scheduler`, plus experimental `kin-gateway`) is the active core; Go `worker/` (`kin-worker` OAuth Chrome TLS, `kin-egress`, `kin-slot-gate`) is **long-term retained infrastructure** (not mismerged code); legacy `protofront/` (`kin-proto-front`), `cc-node`, and `kin-kernel-crag` have been removed/retired. The Node control plane and the transitional Go helpers have been removed from the main line and live only on the `legacy-node` branch—see [技术路线](docs/技术路线.md#5-和实现目录的对应).
 - **Gemini host & multi-protocol ingress**: Enabled on Linux amd64 with a local signed payload supplied via `--gemini-payload-source DIR` (CRAGGemini worker pool + stock unmodified Antigravity CLI `1.6.0` default with payload-manifest-driven automatic `agy` upgrades; payloads are no longer publicly distributed), supporting `/v1/messages`, `/v1/chat/completions`, `/v1/responses`, `/v1beta`, `/v1/images/{generations,edits}`, dedicated Gemini keys, host subscription redemption, and maintenance panel—see [docs/gemini-host.md](docs/gemini-host.md).
 - **PostgreSQL + Redis multi-tier cache**: One-line install or seamless SQLite migration to PostgreSQL 18 + optional Redis 8 L2 cache via `deploy/install-pg.sh`—see [docs/POSTGRES_MIGRATION.md](docs/POSTGRES_MIGRATION.md).
-- **Redaction (optional)**: Settings → vendor → 脱敏 (Redaction), e.g. `/console/#/settings/anthropic-redaction`. Off by default; requires local `bin/kin-redact`—no plaintext fallback when the helper is missing.
+- **Redaction (optional)**: Settings → vendor → 脱敏 (Redaction), e.g. `/console/#/settings/anthropic-redaction`. Off by default; redaction runs inside the gateway and needs no extra local helper.
 - **Direct API**: Panel API config at `#/api`; `api` keys route to upstream by endpoint protocol, not OAuth/Codex slots. Anthropic endpoints can enable pre-hop risk review separately.
 - **Protocol & billing**: Official Claude Code passthrough, cache TTL, and default `max_tokens` align with the panel; GPT Image works via Chat/Responses; upstream third-party billing limits return 400 `third_party_client` (not added to the refusal cache; real upstream 400s apply a 10-minute session block).
 - **Gates & tenants**: Decision model supports multiple URL/key sets; keys expose `GET /v1/me/quota` and `GET /v1/me/usage`; tenant stats and read-only VM views.
@@ -419,49 +419,46 @@ VM 页「总计」按当前账号累计本平台已记录的官方价费用和 t
 
 **提 PR 前先确认目标分支（base）是 `dev`。** 功能与修复 PR 一律指向 `dev`，分支从 `origin/dev` 切出；`main` 只接受 `dev → main` 的发版 PR 或 `hotfix/<slug>`，tag 只打在 `main` 上。base 选错不用重开 PR，在 PR 页面标题下方的 base 下拉框改成 `dev` 即可。分支、工作树与发版流程见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
 
-CI 配置以 [`.github/workflows/test.yml`](.github/workflows/test.yml) 为准，使用 Node.js 24、pnpm 10、Go 1.26 和 Rust 1.86.0。主线推理与调度已切换至 Rust（`scheduler/`），日常验证以 Rust 门禁 + 精简控制面核心集为主，按模块局部运行，完整回归按需触发。
+CI 配置以 [`.github/workflows/test.yml`](.github/workflows/test.yml) 为准，使用 Node.js 24、pnpm 10、Go 1.26 和 Rust 1.98.0。主线已全部切换至 Rust（`crates/`），日常验证按改动模块局部运行，完整回归按需触发。
 
 先按需安装依赖：后端 `npm ci`，前端 `pnpm -C web install --frozen-lockfile`。以下命令均在仓库根目录执行：
 
 | 目的                       | 命令                                                          |
 | -------------------------- | ------------------------------------------------------------- |
 | Rust 调度器 / 网关单测     | `npm run test:rust`（主线优先；推荐 `mise` + `mr-boxington` 共享缓存，见 [docs/BUILD.md](docs/BUILD.md#本机构建)） |
-| 后端核心集（6 个测试文件） | `npm run test:ci`                                             |
+| 后端单测（`test/unit/`）   | `npm run test:repo`                                           |
 | 契约与归属门禁             | `npm run test:contracts`                                      |
-| PG18 + Redis 数据层测试    | `npm run test:db`                                             |
 | 前端核心集（5 个测试文件） | `pnpm -C web test:ci`                                         |
-| 指定后端测试文件           | `npm run test:unit -- security`（也接受 `security.test.mjs`） |
+| 指定后端测试文件           | `node scripts/run-isolated-tests.mjs test/unit .test.mjs surfaces` |
 | 指定前端测试文件           | `pnpm -C web exec vitest run src/lib/api.test.ts`             |
-| 后端全量单测               | `npm run test:unit`                                           |
 | 前端全量单测               | `pnpm -C web test`                                            |
 | 前端类型检查与生产构建     | `pnpm -C web build`                                           |
 
 日常 CI 的业务结果统一为 `ci`，`changes` 负责识别改动目录：
 
-- 后端改动运行并行语法检查、契约门禁和精简核心集（6 文件），追加本次新增或修改的后端单测文件，不再无条件编 Rust 二进制；前端改动运行核心集（5 文件）、追加新增或修改及同名关联的前端测试文件，并执行类型检查与生产构建。本地 `test:ci` 命令只运行固定核心集。
-- `crates/` 或契约改动运行 Rust 门禁（`cargo fmt --check`、`cargo clippy`、`cargo test --workspace --locked`）、debug `kin-gateway` 构建与路由归属探测；`worker/`（保留基建）、`legacy/go/api-kernel/` 或 `legacy/go/redact/`（过渡辅助）改动运行对应 Go 测试；打包相关改动才下载和校验完整 pinned payload、执行 native CLI 打包单测。日常 CI 选中 `oauth-binary.test.mjs` 时，单独准备并校验其依赖的 `kin-oauth-auth`。
+- 后端改动运行脚本语法检查、契约门禁和 `test/unit/` 整个目录；前端改动运行核心集（5 文件）、追加新增或修改及同名关联的前端测试文件，并执行类型检查与生产构建。
+- `crates/` 或契约改动运行 Rust 门禁（`cargo fmt --check`、`cargo clippy`、`cargo test --workspace --locked`）、debug `kin-gateway` 构建与路由归属探测；`worker/`（保留基建）改动运行 Go 测试；打包相关改动才下载和校验完整 pinned payload、执行 native CLI 打包单测。
 - 纯文档或 `VERSION` 改动只做目录识别与状态收尾，不安装依赖、不运行业务测试。
 - 全仓格式检查与 ARM 镜像构建不作为日常 CI 的必过条件。格式工具和仅处理改动文件的方法见 [docs/FORMAT.md](docs/FORMAT.md)。
 
-需要更广的验证时，在 GitHub Actions 的 `ci` 工作流选择 **Run workflow**：`full=true` 运行后端、前端全量单测、三个 Go 模块测试、Rust `scheduler` 检查、payload/打包检查和全仓格式检查；`arm64=true` 独立启用原生 ARM 镜像构建及离线 smoke 测试，`full` 不会自动开启 ARM 检查。两项默认均为 `false`。
+需要更广的验证时，在 GitHub Actions 的 `ci` 工作流选择 **Run workflow**：`full=true` 运行后端、前端全量单测、`worker` Go 测试、Rust `scheduler` 检查、payload/打包检查和全仓格式检查；`arm64=true` 独立启用原生 ARM 镜像构建及离线 smoke 测试，`full` 不会自动开启 ARM 检查。两项默认均为 `false`。
 
-保留对象（脚本、契约、镜像、Python）的测试在 `test/unit/`，用 `npm run test:repo` 运行，日常 CI 整目录跑一遍。
 
-`test:repo`、`test:unit`、`test:ci` 和 `test:e2e` 逐个文件起独立进程组运行，单个文件超过 5 分钟或常驻内存超过 4096 MB（仅 Linux）即被 SIGKILL 并记为失败，避免卡在原生代码里的测试耗尽宿主内存。可用 `VM2API_TEST_FILE_TIMEOUT_MS`、`VM2API_TEST_FILE_MAX_RSS_MB` 调整，设为 `0` 关闭对应限制。
+`test:repo` 逐个文件起独立进程组运行，单个文件超过 5 分钟或常驻内存超过 4096 MB（仅 Linux）即被 SIGKILL 并记为失败，避免卡在原生代码里的测试耗尽宿主内存。可用 `VM2API_TEST_FILE_TIMEOUT_MS`、`VM2API_TEST_FILE_MAX_RSS_MB` 调整，设为 `0` 关闭对应限制。
 
-逐文件预算：`legacy/node/test/unit/budgets.json` 给每个文件定墙钟和内存上限，替代上面的 5 分钟 / 4096 MB 默认值：默认 120 秒、1024 MB，个别重文件单列。超出即被 SIGKILL 并点名预算文件，防止某个文件悄悄变慢一倍或开始卡死、拖长整轮。预算由 `node scripts/test-budgets.mjs legacy/node/test/unit [耗时记录]` 按一次安静机器上的全量耗时生成（墙钟 ×5、峰值内存 ×2，不超过原来的全局上限）；新增的慢文件或确有必要变慢时重新生成并在 PR 里说明。设了 `VM2API_TEST_FILE_TIMEOUT_MS` / `VM2API_TEST_FILE_MAX_RSS_MB` 时仍以环境变量为准。
+逐文件预算：`test/unit/budgets.json` 给每个文件定墙钟和内存上限，替代上面的 5 分钟 / 4096 MB 默认值：默认 120 秒、1024 MB，个别重文件单列。超出即被 SIGKILL 并点名预算文件，防止某个文件悄悄变慢一倍或开始卡死、拖长整轮。预算由 `node scripts/test-budgets.mjs test/unit [耗时记录]` 按一次安静机器上的全量耗时生成（墙钟 ×5、峰值内存 ×2，不超过原来的全局上限）；新增的慢文件或确有必要变慢时重新生成并在 PR 里说明。设了 `VM2API_TEST_FILE_TIMEOUT_MS` / `VM2API_TEST_FILE_MAX_RSS_MB` 时仍以环境变量为准。
 
-全机排队：一次跑 50 个以上文件（如全量单测）时，运行器先经 `scripts/check-slot.sh` 拿一个全机检查槽位（默认 2 个，`/tmp/heyroute-check-slots`，与同机其他仓库的检查共用），都占满就排队并每 15 秒报一次谁占着；指定少量文件的定向跑、设了 `CI` 的环境不排队，`HEYROUTE_CHECK_SLOTS=0` 关闭。
+全机排队：一次跑 50 个以上文件时，运行器先经 `scripts/check-slot.sh` 拿一个全机检查槽位（默认 2 个，`/tmp/heyroute-check-slots`，与同机其他仓库的检查共用），都占满就排队并每 15 秒报一次谁占着；指定少量文件的定向跑、设了 `CI` 的环境不排队，`HEYROUTE_CHECK_SLOTS=0` 关闭。
 
 临时文件和残留：运行器给每个文件一个独立的 `TMPDIR`（`<tmp>/vt-<随机>/<序号>`），文件结束即删，整轮结束删掉整个运行目录。运行器全程对运行目录里的 `.lock` 持 flock；被 `kill -9` 后锁随之释放，下一次运行杀掉它留下的测试进程并删掉目录。死活只看锁不看进程号，所以容器里（进程号是 1）和宿主机上同时跑也不会互删。文件结束后，凡是它起的进程还活着（按环境变量 `VM2API_TEST_FILE` 认，脱离进程组的守护进程也认得出），或者它绕过 `TMPDIR` 直接在 `/tmp`、`/dev/shm` 建了东西，该文件记为失败并在输出里点名，残留进程会被杀掉；绕过 `TMPDIR` 的东西只报告，只在设了 `CI` 时删除（共享的机器上可能有人正在单跑同一个测试、用着同名目录）；仍挂着本轮临时目录的容器在最后报出。所以别绕过运行器直接 `node --test` 跑整个目录：那样测试建的上千个临时目录都会留下。要在 Node 22 容器里复现 CI，带上本人 uid，不要以 root 跑，否则挂进来的 `/dev/shm` 会积下删不掉的 root 目录：
 
 ```bash
-docker run --rm --user "$(id -u):$(id -g)" -e TMPDIR=/dev/shm -v /dev/shm:/dev/shm -v "$PWD:$PWD" -w "$PWD" node:22-bookworm-slim node scripts/run-isolated-tests.mjs legacy/node/test/unit .test.mjs <名称…>
+docker run --rm --user "$(id -u):$(id -g)" -e TMPDIR=/dev/shm -v /dev/shm:/dev/shm -v "$PWD:$PWD" -w "$PWD" node:24-bookworm-slim node scripts/run-isolated-tests.mjs test/unit .test.mjs <名称…>
 ```
 
-`test:unit`、`test:ci` 本地默认并行（`test:e2e` 仍默认串行：每个文件都要冷启动整套 gateway，几十个同时起会超过测试等就绪的 8 秒）：并发数取 `min(CPU 数的一半, 当前可用内存的一半 / 512 MB)`（CPU 数取 `os.availableParallelism()`，已按 cgroup 配额如 `docker --cpus` 折算），可用内存低于 `min(4 GB, 内存总量的 10%)` 时暂停启动新文件；每个文件结束打印墙钟、CPU 时间（user+sys，含它等待过的子进程）、进程组峰值常驻内存和退出码，这些数字记到 `node_modules/.cache/vm2api/test-timings.json`，下次并行时最慢的文件先跑。设了 `CI` 环境变量时仍逐个串行（CI 全量显式用 4 个）。`VM2API_TEST_CONCURRENCY` 指定并发数（`1` 为串行，`auto` 为上面的默认），`VM2API_TEST_FILE_RSS_BUDGET_MB`、`VM2API_TEST_MEM_RESERVE_MB` 调整每个并发的内存预算和保留量，`VM2API_TEST_TIMINGS_FILE` 换耗时记录位置（`0` 不读写）。
+`test:repo` 本地默认并行：并发数取 `min(CPU 数的一半, 当前可用内存的一半 / 512 MB)`（CPU 数取 `os.availableParallelism()`，已按 cgroup 配额如 `docker --cpus` 折算），可用内存低于 `min(4 GB, 内存总量的 10%)` 时暂停启动新文件；每个文件结束打印墙钟、CPU 时间（user+sys，含它等待过的子进程）、进程组峰值常驻内存和退出码，这些数字记到 `node_modules/.cache/vm2api/test-timings.json`，下次并行时最慢的文件先跑。设了 `CI` 环境变量时仍逐个串行（CI 全量显式用 4 个）。`VM2API_TEST_CONCURRENCY` 指定并发数（`1` 为串行，`auto` 为上面的默认），`VM2API_TEST_FILE_RSS_BUDGET_MB`、`VM2API_TEST_MEM_RESERVE_MB` 调整每个并发的内存预算和保留量，`VM2API_TEST_TIMINGS_FILE` 换耗时记录位置（`0` 不读写）。
 
-`npm test` 执行 Rust 主线测试（`npm run test:rust`）与精简后端核心集（`npm run test:ci`）；`npm run test:all` 保留为后端单测和 `npm run test:go`（`worker`）。CI 绿灯只表示该次实际执行的检查通过；日常 CI 不代表全量、ARM 或生产验证已经完成。
+`npm test` 执行 Rust 主线测试（`npm run test:rust`）与 `npm run test:repo`；`npm run test:all` 执行 `test:repo` 和 `npm run test:go`（`worker`）。CI 绿灯只表示该次实际执行的检查通过；日常 CI 不代表全量、ARM 或生产验证已经完成。
 
 Open pull requests against `dev`, branched from `origin/dev`; `main` only takes release PRs from `dev` or `hotfix/<slug>`. If you opened one against `main`, switch the base with the dropdown — no need to reopen. Daily CI runs core tests plus added or modified test files for affected components. Full regression and formatting checks are available with `full=true`; native ARM packaging is enabled separately with `arm64=true`.
 
