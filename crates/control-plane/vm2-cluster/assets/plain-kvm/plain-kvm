@@ -19,8 +19,9 @@ prepare() {
   exec 9>"/images/$OS.lock"
   flock -n 9 || { step "等另一台机器把系统镜像准备好"; flock 9; }
 
+  # Without --retry-all-errors, curl gives up when a transfer is cut off half way.
   step "读取官方校验文件"
-  sums=$(curl -fsSL --retry 3 --connect-timeout 20 --max-time 90 "$SUMS_URL" 2>"$errors") \
+  sums=$(curl -fsSL --retry 3 --retry-all-errors --connect-timeout 20 --max-time 90 "$SUMS_URL" 2>"$errors") \
     || fail "下载不到官方校验文件：$(tail -n1 "$errors")"
   want=$(awk -v f="$name" '$2 == f || $2 == "*" f { print $1; exit }' <<<"$sums")
   [[ $want =~ ^[0-9a-f]{64,128}$ ]] || fail "官方校验文件里没有 $name"
@@ -34,7 +35,7 @@ prepare() {
   if [[ ! -f $base ]]; then
     rm -f "$part" "$headers"
     step "下载系统镜像"
-    curl -fsSL --retry 3 -C - --connect-timeout 20 --speed-limit 1024 --speed-time 60 \
+    curl -fsSL --retry 3 --retry-all-errors -C - --connect-timeout 20 --speed-limit 1024 --speed-time 60 \
       -D "$headers" -o "$part" "$IMAGE_URL" 2>"$errors" &
     pid=$!
     while kill -0 "$pid" 2>/dev/null; do

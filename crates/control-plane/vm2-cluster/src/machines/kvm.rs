@@ -707,8 +707,9 @@ impl Machines {
             "create",
             move |step| async move {
                 let made = async {
-                    ensure_runtime(&docker, &me.build, &step).await?;
+                    // First: building the runtime takes minutes.
                     own_cache(&docker).await?;
+                    ensure_runtime(&docker, &me.build, &step).await?;
                     step.set("创建机器");
                     // The container first: from here on a panel restart leaves something the list shows.
                     let mut cid = create_named(&docker, &spec, &step).await?;
