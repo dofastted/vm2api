@@ -234,6 +234,37 @@ def find_active_pids_for_dir(
     return sorted(pids)
 
 
+def is_gemini_host_running(
+    socket_path: Optional[Path] = None,
+    *,
+    proc_root: Path = Path("/proc"),
+) -> Tuple[bool, str]:
+    """Return (running, reason) if gemini-host.py daemon or its socket is detected."""
+    if socket_path is not None and socket_path.exists():
+        return True, f"socket exists: {socket_path}"
+    self_pid = os.getpid()
+    if proc_root.is_dir():
+        try:
+            with os.scandir(proc_root) as entries:
+                for entry in entries:
+                    if not entry.name.isdigit():
+                        continue
+                    pid = int(entry.name)
+                    if pid == self_pid:
+                        continue
+                    try:
+                        raw = (proc_root / entry.name / "cmdline").read_bytes()
+                        if raw:
+                            cmdline = raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore")
+                            if "gemini-host.py" in cmdline:
+                                return True, f"process pid={pid} running gemini-host.py"
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+    return False, ""
+
+
 def terminate_pids(pids: Sequence[int], timeout_sec: float = 3.0) -> None:
     live = [pid for pid in pids if isinstance(pid, int) and pid > 1 and pid != os.getpid()]
     if not live:
@@ -813,6 +844,7 @@ class ReaperConfig:
     delete_expired_dirs: bool = False
     snapshot_dir: Optional[Path] = None
     skip_pg: bool = False
+    allow_offline_file_edit: bool = False
 
     def effective_snapshot_dir(self) -> Path:
         if self.snapshot_dir is not None:
@@ -827,9 +859,12 @@ def run_reaper(
     rpc: Optional[GeminiHostRpcClient] = None,
     pid_finder: Callable[[str, Path], List[int]] = find_active_pids_for_dir,
     ok_24h_override: Optional[Dict[str, int]] = None,
+    daemon_detector: Optional[Callable[[Optional[Path]], Tuple[bool, str]]] = None,
 ) -> Dict[str, Any]:
     started_at = utc_now_iso()
     warnings: List[str] = []
+    errors: List[str] = []
+    detect_daemon = daemon_detector if daemon_detector is not None else is_gemini_host_running
 
     environments, state_file = load_environments_json(config.gemini_dir)
     environments_loaded = environments is not None
@@ -890,6 +925,7 @@ def run_reaper(
         "snapshot_dir": None,
         "snapshot_files": {},
         "warnings": warnings,
+        "errors": errors,
         "categories": {
             "gemini_orphan_dirs": {
                 "eligible": orphan_dirs_eligible,
@@ -964,75 +1000,215 @@ def run_reaper(
         atomic_write_text(rollback_sql_path, rollback_sql)
         result["snapshot_files"]["rollback_sql"] = str(rollback_sql_path)
 
+    rpc_client = rpc if rpc is not None else GeminiHostRpcClient(config.gemini_socket)
+    rpc_available = rpc_client.available()
+
     # Execute Category 1: Gemini orphan dirs
     cat1 = result["categories"]["gemini_orphan_dirs"]
-    for item in orphan_dirs_eligible:
-        item_path = Path(item["path"])
-        if item["id"] in environments:
-            cat1["skipped"].append({**item, "reason": "in_environments"})
-            continue
-        live_pids = pid_finder(item["id"], item_path)
-        if live_pids:
-            cat1["skipped"].append(
-                {**item, "has_active_process": True, "active_pids": live_pids, "reason": "active_process"}
-            )
-            continue
-        if item_path.exists():
-            shutil.rmtree(item_path)
-        cat1["applied"].append(item)
-        cat1["freed_bytes"] += int(item["size_bytes"])
+    if orphan_dirs_eligible:
+        cat1_handled_via_rpc = False
+        cat1_rpc_error: Optional[str] = None
+        if rpc_available:
+            try:
+                status_code, rpc_data = rpc_client.call(
+                    "reap_orphan_dirs",
+                    {"dry_run": False, "ids": [item["id"] for item in orphan_dirs_eligible]},
+                )
+                if 200 <= status_code < 300:
+                    cat1_handled_via_rpc = True
+                    if isinstance(rpc_data, dict) and "reaped" in rpc_data:
+                        for r_item in rpc_data.get("reaped", []):
+                            cat1["applied"].append({**r_item, "reaped_via": "host_rpc"})
+                        for s_item in rpc_data.get("skipped", []):
+                            cat1["skipped"].append(s_item)
+                        cat1["freed_bytes"] += int(
+                            rpc_data.get("freed_bytes")
+                            or sum(int(x.get("size_bytes") or 0) for x in rpc_data.get("reaped", []))
+                        )
+                    else:
+                        for item in orphan_dirs_eligible:
+                            cat1["applied"].append({**item, "reaped_via": "host_rpc"})
+                            cat1["freed_bytes"] += int(item["size_bytes"])
+                else:
+                    cat1_rpc_error = f"HTTP {status_code}: {rpc_data}"
+            except Exception as exc:
+                cat1_rpc_error = str(exc)
+
+        if not cat1_handled_via_rpc:
+            daemon_running, daemon_reason = detect_daemon(config.gemini_socket)
+            if (daemon_running or rpc_available) and not config.allow_offline_file_edit:
+                err_detail = (
+                    f"reap_orphan_dirs RPC failed ({cat1_rpc_error})"
+                    if cat1_rpc_error
+                    else f"gemini-host daemon appears running ({daemon_reason}) but RPC is unavailable"
+                )
+                errors.append(
+                    f"Refusing direct orphan dir deletion: {err_detail}. "
+                    "Pass --allow-offline-file-edit only during offline maintenance."
+                )
+                for item in orphan_dirs_eligible:
+                    cat1["skipped"].append({**item, "reason": "rpc_unavailable_daemon_running"})
+            else:
+                if cat1_rpc_error:
+                    warnings.append(
+                        f"Host RPC reap_orphan_dirs failed ({cat1_rpc_error}); falling back to local rmtree"
+                    )
+                for item in orphan_dirs_eligible:
+                    item_path = Path(item["path"])
+                    if item["id"] in environments:
+                        cat1["skipped"].append({**item, "reason": "in_environments"})
+                        continue
+                    live_pids = pid_finder(item["id"], item_path)
+                    if live_pids:
+                        cat1["skipped"].append(
+                            {
+                                **item,
+                                "has_active_process": True,
+                                "active_pids": live_pids,
+                                "reason": "active_process",
+                            }
+                        )
+                        continue
+                    if item_path.exists():
+                        shutil.rmtree(item_path)
+                    cat1["applied"].append({**item, "reaped_via": "local_fs"})
+                    cat1["freed_bytes"] += int(item["size_bytes"])
 
     # Execute Category 2: Confirmed A-class dead Gemini accounts
     cat2 = result["categories"]["dead_gemini_accounts"]
-    rpc_client = rpc if rpc is not None else GeminiHostRpcClient(config.gemini_socket)
     env_mutated = False
     now_iso = utc_now_iso()
 
-    for item in dead_gemini_eligible:
-        env_id = item["id"]
-        if int(item.get("ok_24h", 0)) > 0:
-            cat2["skipped"].append({**item, "reason": "ok_24h_nonzero"})
-            continue
+    if dead_gemini_eligible:
+        if rpc_available:
+            for item in dead_gemini_eligible:
+                env_id = item["id"]
+                if int(item.get("ok_24h", 0)) > 0:
+                    cat2["skipped"].append({**item, "reason": "ok_24h_nonzero"})
+                    continue
 
-        disabled_via = "environments_json"
-        if rpc_client.available():
-            try:
-                status_code, _ = rpc_client.call("disable", {"id": env_id})
-                if 200 <= status_code < 300:
-                    disabled_via = "host_rpc"
-                    # Reload environments.json after host RPC so we don't clobber host writes
-                    reloaded, _ = load_environments_json(config.gemini_dir)
-                    if reloaded is not None:
-                        environments = reloaded
-            except Exception as exc:
-                warnings.append(f"Host RPC disable failed for {env_id}: {exc}; falling back to local disable")
+                env_dir = config.gemini_dir / env_id
+                wants_delete = bool(
+                    item.get("will_delete_dir")
+                    and config.delete_expired_dirs
+                    and int(item.get("ok_24h", 0)) == 0
+                )
+                if wants_delete and env_dir.is_dir():
+                    live_pids = pid_finder(env_id, env_dir)
+                    if live_pids:
+                        warnings.append(
+                            f"Skipped deleting dir for {env_id}: active processes detected ({live_pids}); "
+                            "falling back to disable RPC"
+                        )
+                        wants_delete = False
 
-        env_dir = config.gemini_dir / env_id
-        if disabled_via != "host_rpc":
-            pids = pid_finder(env_id, env_dir) if env_dir.is_dir() else []
-            if pids:
-                terminate_pids(pids)
+                rpc_op = "delete" if wants_delete else "disable"
+                rpc_body = {"id": env_id} if wants_delete else {"id": env_id, "clear_proxy_id": True}
+                rpc_ok = False
+                rpc_err: Optional[str] = None
+                try:
+                    status_code, rpc_data = rpc_client.call(rpc_op, rpc_body)
+                    if 200 <= status_code < 300:
+                        rpc_ok = True
+                    else:
+                        rpc_err = f"HTTP {status_code}: {rpc_data}"
+                except Exception as exc:
+                    rpc_err = str(exc)
 
-        if env_id in environments and isinstance(environments[env_id], dict):
-            environments[env_id]["auth_state"] = "disabled"
-            environments[env_id]["proxy_id"] = None
-            environments[env_id]["updated_at"] = now_iso
-            env_mutated = True
+                if rpc_ok:
+                    deleted_dir = bool(wants_delete)
+                    if deleted_dir:
+                        cat2["deleted_dirs"].append(env_id)
+                        cat2["freed_bytes"] += int(item.get("dir_size_bytes") or 0)
+                    cat2["applied"].append(
+                        {
+                            **item,
+                            "disabled_via": "host_rpc",
+                            "rpc_operation": rpc_op,
+                            "deleted_dir": deleted_dir,
+                        }
+                    )
+                    continue
 
-        deleted_dir = False
-        if item.get("will_delete_dir") and config.delete_expired_dirs and env_dir.is_dir():
-            live_pids = pid_finder(env_id, env_dir)
-            if not live_pids and int(item.get("ok_24h", 0)) == 0:
-                shutil.rmtree(env_dir)
-                environments.pop(env_id, None)
-                env_mutated = True
-                deleted_dir = True
-                cat2["deleted_dirs"].append(env_id)
-                cat2["freed_bytes"] += int(item.get("dir_size_bytes") or 0)
+                # RPC failed while RPC was available (daemon live): fail-closed unless offline edit explicitly allowed
+                if not config.allow_offline_file_edit:
+                    errors.append(
+                        f"Refusing direct environments.json edit for {env_id}: host RPC {rpc_op} failed ({rpc_err}). "
+                        "Pass --allow-offline-file-edit only during offline maintenance."
+                    )
+                    cat2["skipped"].append({**item, "reason": "rpc_failed_daemon_running"})
+                    continue
+
+                warnings.append(
+                    f"Host RPC {rpc_op} failed for {env_id} ({rpc_err}); falling back to offline file edit"
+                )
+                pids = pid_finder(env_id, env_dir) if env_dir.is_dir() else []
+                if pids:
+                    terminate_pids(pids)
+                if env_id in environments and isinstance(environments[env_id], dict):
+                    environments[env_id]["auth_state"] = "disabled"
+                    environments[env_id]["proxy_id"] = None
+                    environments[env_id]["updated_at"] = now_iso
+                    env_mutated = True
+                deleted_dir = False
+                if wants_delete and env_dir.is_dir():
+                    live_pids = pid_finder(env_id, env_dir)
+                    if not live_pids and int(item.get("ok_24h", 0)) == 0:
+                        shutil.rmtree(env_dir)
+                        environments.pop(env_id, None)
+                        env_mutated = True
+                        deleted_dir = True
+                        cat2["deleted_dirs"].append(env_id)
+                        cat2["freed_bytes"] += int(item.get("dir_size_bytes") or 0)
+                cat2["applied"].append(
+                    {**item, "disabled_via": "environments_json", "deleted_dir": deleted_dir}
+                )
+        else:
+            daemon_running, daemon_reason = detect_daemon(config.gemini_socket)
+            if daemon_running and not config.allow_offline_file_edit:
+                errors.append(
+                    f"Refusing direct environments.json edit: gemini-host daemon appears running "
+                    f"({daemon_reason}) but RPC is unavailable. Fix RPC connectivity or pass "
+                    "--allow-offline-file-edit only during offline maintenance."
+                )
+                for item in dead_gemini_eligible:
+                    cat2["skipped"].append({**item, "reason": "rpc_unavailable_daemon_running"})
             else:
-                warnings.append(f"Skipped deleting dir for {env_id}: active processes detected ({live_pids})")
+                for item in dead_gemini_eligible:
+                    env_id = item["id"]
+                    if int(item.get("ok_24h", 0)) > 0:
+                        cat2["skipped"].append({**item, "reason": "ok_24h_nonzero"})
+                        continue
 
-        cat2["applied"].append({**item, "disabled_via": disabled_via, "deleted_dir": deleted_dir})
+                    env_dir = config.gemini_dir / env_id
+                    pids = pid_finder(env_id, env_dir) if env_dir.is_dir() else []
+                    if pids:
+                        terminate_pids(pids)
+
+                    if env_id in environments and isinstance(environments[env_id], dict):
+                        environments[env_id]["auth_state"] = "disabled"
+                        environments[env_id]["proxy_id"] = None
+                        environments[env_id]["updated_at"] = now_iso
+                        env_mutated = True
+
+                    deleted_dir = False
+                    if item.get("will_delete_dir") and config.delete_expired_dirs and env_dir.is_dir():
+                        live_pids = pid_finder(env_id, env_dir)
+                        if not live_pids and int(item.get("ok_24h", 0)) == 0:
+                            shutil.rmtree(env_dir)
+                            environments.pop(env_id, None)
+                            env_mutated = True
+                            deleted_dir = True
+                            cat2["deleted_dirs"].append(env_id)
+                            cat2["freed_bytes"] += int(item.get("dir_size_bytes") or 0)
+                        else:
+                            warnings.append(
+                                f"Skipped deleting dir for {env_id}: active processes detected ({live_pids})"
+                            )
+
+                    cat2["applied"].append(
+                        {**item, "disabled_via": "environments_json", "deleted_dir": deleted_dir}
+                    )
 
     if env_mutated and state_file is not None:
         atomic_write_json(state_file, environments, mode=0o600)
@@ -1073,6 +1249,11 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
         lines.append("## Warnings")
         for warn in report["warnings"]:
             lines.append(f"- {warn}")
+    if report.get("errors"):
+        lines.append("")
+        lines.append("## Errors")
+        for err in report["errors"]:
+            lines.append(f"- {err}")
 
     lines.extend(
         [
@@ -1226,6 +1407,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Also delete disk dirs of confirmed A-class dead Gemini accounts past --grace-hours.",
     )
     parser.add_argument(
+        "--allow-offline-file-edit",
+        action="store_true",
+        default=False,
+        help="Allow direct offline edits to environments.json when gemini-host.py RPC is unavailable.",
+    )
+    parser.add_argument(
         "--snapshot-dir",
         type=Path,
         default=None,
@@ -1270,6 +1457,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         delete_expired_dirs=args.delete_expired_dirs,
         snapshot_dir=args.snapshot_dir,
         skip_pg=args.skip_pg,
+        allow_offline_file_edit=args.allow_offline_file_edit,
     )
 
     pg_client: Optional[PgClient] = None
@@ -1291,7 +1479,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         atomic_write_text(args.output_md, md, mode=0o644)
 
     print(md)
-    return 0
+    return 1 if report.get("errors") else 0
 
 
 if __name__ == "__main__":

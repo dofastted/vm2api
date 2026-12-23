@@ -293,6 +293,12 @@ pub struct GeminiPanel {
 }
 
 impl GeminiPanel {
+    /// Returns whether the live scheduler health verdict for `id` is currently quarantined.
+    pub fn is_env_quarantined(&self, id: &str) -> bool {
+        let rt = self.deps.scheduler.environment_restriction(id);
+        crate::background::is_quarantined_health_verdict(&rt["liveNode"]["health_verdict"])
+    }
+
     /// Returns interrupted model tests for the incoming leader to reschedule.
     pub fn set_model_test_leader(&self, leader: bool) -> Vec<(String, String)> {
         self.test_runs.set_leader(leader)

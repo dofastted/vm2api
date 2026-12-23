@@ -145,6 +145,13 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
     if let Some(path) = http.path_failure() {
         return origin.observation(vec![path]);
     }
+    if is_non_edge_upstream_403(http, raw.upstream_reason.as_deref()) {
+        let sig = tested(http.decorate(Signal::account(AuthRejected).with_strikes(
+            CONSECUTIVE_403_STRIKE_THRESHOLD,
+            CONSECUTIVE_403_STRIKE_WINDOW_MS,
+        )));
+        return origin.observation(vec![Signal::account(PathRestored), sig]);
+    }
     let Some(status @ 400..=599) = status else {
         return origin.observation(vec![http.decorate(Signal::account(Transport))]);
     };
@@ -189,7 +196,7 @@ fn is_non_edge_upstream_403(http: &HttpEvidence, upstream_reason: Option<&str>) 
         .any(|code| {
             matches!(
                 code.to_ascii_lowercase().as_str(),
-                "upstream_403" | "upstream_403_empty" | "permission_denied" | "permission_error"
+                "upstream_403" | "permission_denied" | "permission_error"
             )
         })
 }

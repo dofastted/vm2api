@@ -76,10 +76,7 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
                 && http.error_code.as_deref().is_some_and(|c| {
                     matches!(
                         c.to_ascii_lowercase().as_str(),
-                        "upstream_403"
-                            | "upstream_403_empty"
-                            | "permission_denied"
-                            | "permission_error"
+                        "upstream_403" | "permission_denied" | "permission_error"
                     )
                 });
             is_non_edge_403.then(|| {

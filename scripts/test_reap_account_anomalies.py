@@ -6,10 +6,13 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 import sys
 import tempfile
+import threading
 import types
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List
@@ -411,6 +414,167 @@ class TestReapAccountAnomalies(unittest.TestCase):
         self.assertIn("DELETE FROM scheduler_credential_health_states", apply_sql)
         self.assertIn("COMMIT;", apply_sql)
 
+    def test_apply_with_working_rpc_never_overwrites_environments_json(self) -> None:
+        orphan_id = "gemini-111111111111111111111111"
+        dead_expired = "gemini-222222222222222222222222"
+        dead_recent = "gemini-333333333333333333333333"
+
+        p_orphan = _make_dir_with_file(self.gemini_dir, orphan_id, b"o" * 128)
+        p_expired = _make_dir_with_file(self.gemini_dir, dead_expired, b"e" * 256)
+        p_recent = _make_dir_with_file(self.gemini_dir, dead_recent, b"r" * 256)
+
+        old_ts = (datetime.now(timezone.utc) - timedelta(hours=120)).isoformat()
+        recent_ts = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+        envs_path = self._write_envs(
+            {
+                dead_expired: {
+                    "id": dead_expired,
+                    "name": "expired-dead",
+                    "auth_state": "authorized",
+                    "proxy_id": "p-1",
+                    "updated_at": old_ts,
+                    "account": {"error_code": "gemini_account_suspended"},
+                },
+                dead_recent: {
+                    "id": dead_recent,
+                    "name": "recent-dead",
+                    "auth_state": "authorized",
+                    "proxy_id": "p-2",
+                    "updated_at": recent_ts,
+                    "account": {"error_code": "TOS_VIOLATION"},
+                },
+            }
+        )
+        envs_before = envs_path.read_text(encoding="utf-8")
+
+        rpc = FakeRpcClient(available=True)
+        config = reaper.ReaperConfig(
+            dry_run=False,
+            gemini_dir=self.gemini_dir,
+            gemini_socket=self.root / "host.sock",
+            grace_hours=72.0,
+            delete_expired_dirs=True,
+            skip_pg=True,
+        )
+
+        orig_atomic_write_json = reaper.atomic_write_json
+        written_targets: List[Path] = []
+
+        def spy_atomic_write_json(target: Path, data: Any, mode: int = 0o600) -> None:
+            written_targets.append(Path(target))
+            orig_atomic_write_json(target, data, mode=mode)
+
+        with mock.patch.object(reaper, "atomic_write_json", side_effect=spy_atomic_write_json):
+            report = reaper.run_reaper(
+                config,
+                pg=None,
+                rpc=rpc,
+                pid_finder=lambda _id, _p: [],
+            )
+
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(
+            rpc.calls,
+            [
+                ("reap_orphan_dirs", {"dry_run": False, "ids": [orphan_id]}),
+                ("delete", {"id": dead_expired}),
+                ("disable", {"id": dead_recent, "clear_proxy_id": True}),
+            ],
+        )
+        # environments.json was NEVER overwritten directly by the reaper
+        self.assertNotIn(envs_path, written_targets)
+        self.assertEqual(envs_path.read_text(encoding="utf-8"), envs_before)
+        # Reaper did not run local shutil.rmtree behind the daemon's back
+        self.assertTrue(p_orphan.exists())
+        self.assertTrue(p_expired.exists())
+        self.assertTrue(p_recent.exists())
+
+        cat2 = report["categories"]["dead_gemini_accounts"]
+        self.assertEqual(cat2["deleted_dirs"], [dead_expired])
+        by_id = {x["id"]: x for x in cat2["applied"]}
+        self.assertEqual(by_id[dead_expired]["rpc_operation"], "delete")
+        self.assertEqual(by_id[dead_recent]["rpc_operation"], "disable")
+        self.assertEqual(by_id[dead_recent]["disabled_via"], "host_rpc")
+
+    def test_fail_closed_when_daemon_running_and_rpc_unavailable(self) -> None:
+        orphan_id = "gemini-444444444444444444444444"
+        dead_id = "gemini-555555555555555555555555"
+        p_orphan = _make_dir_with_file(self.gemini_dir, orphan_id, b"o" * 64)
+        _make_dir_with_file(self.gemini_dir, dead_id, b"d" * 64)
+
+        old_ts = (datetime.now(timezone.utc) - timedelta(hours=100)).isoformat()
+        envs_path = self._write_envs(
+            {
+                dead_id: {
+                    "id": dead_id,
+                    "name": "dead-live-daemon",
+                    "auth_state": "authorized",
+                    "proxy_id": "p-9",
+                    "updated_at": old_ts,
+                    "account": {"error_code": "TOS_VIOLATION"},
+                }
+            }
+        )
+        envs_before = envs_path.read_text(encoding="utf-8")
+
+        # Also verify is_gemini_host_running detects /proc/<pid>/cmdline
+        fake_proc = self.root / "proc"
+        p_daemon = fake_proc / "8888"
+        p_daemon.mkdir(parents=True)
+        (p_daemon / "cmdline").write_bytes(b"python3\x00/opt/vm2api/scripts/gemini-host.py\x00")
+        running, reason = reaper.is_gemini_host_running(None, proc_root=fake_proc)
+        self.assertTrue(running)
+        self.assertIn("8888", reason)
+
+        config = reaper.ReaperConfig(
+            dry_run=False,
+            gemini_dir=self.gemini_dir,
+            gemini_socket=self.root / "missing.sock",
+            skip_pg=True,
+            allow_offline_file_edit=False,
+        )
+        report = reaper.run_reaper(
+            config,
+            pg=None,
+            rpc=FakeRpcClient(available=False),
+            pid_finder=lambda _id, _p: [],
+            daemon_detector=lambda _sock: (True, "process pid=8888 running gemini-host.py"),
+        )
+
+        # Must fail-closed: errors populated, nothing mutated on disk
+        self.assertGreaterEqual(len(report["errors"]), 2)
+        self.assertEqual(envs_path.read_text(encoding="utf-8"), envs_before)
+        self.assertTrue(p_orphan.exists())
+        self.assertEqual(report["categories"]["gemini_orphan_dirs"]["applied"], [])
+        self.assertEqual(report["categories"]["dead_gemini_accounts"]["applied"], [])
+        self.assertEqual(
+            report["categories"]["dead_gemini_accounts"]["skipped"][0]["reason"],
+            "rpc_unavailable_daemon_running",
+        )
+        md = reaper.render_markdown_report(report)
+        self.assertIn("## Errors", md)
+
+        # Explicitly passing allow_offline_file_edit=True permits offline maintenance
+        config_offline = reaper.ReaperConfig(
+            dry_run=False,
+            gemini_dir=self.gemini_dir,
+            gemini_socket=self.root / "missing.sock",
+            skip_pg=True,
+            allow_offline_file_edit=True,
+        )
+        report_offline = reaper.run_reaper(
+            config_offline,
+            pg=None,
+            rpc=FakeRpcClient(available=False),
+            pid_finder=lambda _id, _p: [],
+            daemon_detector=lambda _sock: (True, "process pid=8888 running gemini-host.py"),
+        )
+        self.assertEqual(report_offline["errors"], [])
+        self.assertFalse(p_orphan.exists())
+        updated_envs = json.loads(envs_path.read_text(encoding="utf-8"))
+        self.assertEqual(updated_envs[dead_id]["auth_state"], "disabled")
+        self.assertIsNone(updated_envs[dead_id]["proxy_id"])
+
 
 class TestGeminiHostOrphanRpcs(unittest.TestCase):
     def setUp(self) -> None:
@@ -512,6 +676,105 @@ class TestGeminiHostOrphanRpcs(unittest.TestCase):
 
         self.assertNotIn(req_id, self.host.environments)
         self.assertFalse((self.root / req_id).exists())
+
+    def test_disable_rpc_honors_clear_proxy_id_and_persists(self) -> None:
+        env_id = "gemini-ffffffffffffffffffffffff"
+        env_dir = _make_dir_with_file(self.root, env_id, b"p" * 32)
+        self.host.environments[env_id] = {
+            "id": env_id,
+            "name": "disable-target",
+            "slot": 1,
+            "auth_state": "authorized",
+            "proxy_id": "proxy-abc",
+            "updated_at": "2026-01-01T00:00:00Z",
+        }
+        save_calls: List[Dict[str, Any]] = []
+        self.host.cancel_infer = lambda _id: False
+        self.host.stop_run = lambda _id: None
+        self.host.stop_native_session = lambda _id: None
+        self.host._remove_account_from_shard = lambda _id: None
+        self.host._clear_runtime_proxy = lambda _id: None
+        self.host.stop_terminal = lambda _id: None
+        self.host.recover_network = lambda _dir, _slot: None
+        self.host.touch_environment = lambda env: env.__setitem__("updated_at", "2026-12-23T00:00:00Z")
+        self.host.save = lambda: save_calls.append(dict(self.host.environments[env_id]))
+
+        # Without clear_proxy_id: proxy_id is preserved
+        res_keep = self.host._request("disable", {"id": env_id})
+        self.assertEqual(res_keep, {})
+        self.assertEqual(self.host.environments[env_id]["auth_state"], "disabled")
+        self.assertEqual(self.host.environments[env_id]["proxy_id"], "proxy-abc")
+        self.assertEqual(len(save_calls), 1)
+        self.assertEqual(save_calls[0]["proxy_id"], "proxy-abc")
+
+        # With clear_proxy_id=True: proxy_id is cleared to None and persisted
+        res_clear = self.host._request("disable", {"id": env_id, "clear_proxy_id": True})
+        self.assertEqual(res_clear, {"proxy_id_cleared": True})
+        self.assertEqual(self.host.environments[env_id]["auth_state"], "disabled")
+        self.assertIsNone(self.host.environments[env_id]["proxy_id"])
+        self.assertEqual(len(save_calls), 2)
+        self.assertIsNone(save_calls[1]["proxy_id"])
+        self.assertTrue(env_dir.exists())
+
+    def test_orphan_dir_rpcs_do_not_hold_host_lock_during_proc_scan_or_rmtree(self) -> None:
+        class TrackingLock:
+            def __init__(self) -> None:
+                self._lock = threading.RLock()
+                self._depth = 0
+                self.acquire_count = 0
+
+            def __enter__(self):
+                self._lock.acquire()
+                self._depth += 1
+                self.acquire_count += 1
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                self._depth -= 1
+                self._lock.release()
+                return False
+
+            @property
+            def is_held(self) -> bool:
+                return self._depth > 0
+
+        tracking_lock = TrackingLock()
+        self.host.lock = tracking_lock
+
+        orphan_id = "gemini-999999999999999999999999"
+        orphan_path = _make_dir_with_file(self.root, orphan_id, b"q" * 128)
+
+        proc_scan_lock_states: List[bool] = []
+        rmtree_lock_states: List[bool] = []
+        orig_scan = gemini_host.Host._scan_proc_active_pids
+        orig_rmtree = shutil.rmtree
+
+        def spy_scan(identifier: str, path: Path, proc_root: Path = Path("/proc")):
+            proc_scan_lock_states.append(tracking_lock.is_held)
+            return orig_scan(identifier, path, proc_root=proc_root)
+
+        def spy_rmtree(path: Any, *args: Any, **kwargs: Any):
+            rmtree_lock_states.append(tracking_lock.is_held)
+            return orig_rmtree(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(gemini_host.Host, "_scan_proc_active_pids", side_effect=spy_scan),
+            mock.patch.object(gemini_host.shutil, "rmtree", side_effect=spy_rmtree),
+        ):
+            listing = self.host.request("list-orphan-dirs", {})
+            self.assertEqual(listing["total_count"], 1)
+            self.assertGreater(len(proc_scan_lock_states), 0)
+            self.assertTrue(all(held is False for held in proc_scan_lock_states))
+
+            reap_res = self.host.request("reap-orphan-dirs", {"dry_run": False})
+            self.assertEqual([x["id"] for x in reap_res["reaped"]], [orphan_id])
+            self.assertFalse(orphan_path.exists())
+            self.assertEqual(len(rmtree_lock_states), 1)
+            self.assertFalse(rmtree_lock_states[0])
+            self.assertTrue(all(held is False for held in proc_scan_lock_states))
+            # Lock was acquired briefly for snapshots and pre-delete re-check, and is released
+            self.assertGreater(tracking_lock.acquire_count, 0)
+            self.assertFalse(tracking_lock.is_held)
 
 
 if __name__ == "__main__":

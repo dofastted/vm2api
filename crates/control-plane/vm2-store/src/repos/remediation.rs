@@ -247,6 +247,47 @@ impl RemediationRepo {
         Ok(rows.iter().map(RemediationActionRow::from_row).collect())
     }
 
+    /// Check if an open/reclaiming remediation action already exists for `(node_type, node_id, severity_class)`.
+    pub async fn has_open_action_for_node(
+        &self,
+        node_type: &str,
+        node_id: &str,
+        severity_class: &str,
+    ) -> Result<bool> {
+        let c = self.store.db().hot().await?;
+        let row = c
+            .query_opt(
+                "SELECT 1
+                 FROM account_remediation_actions
+                 WHERE node_type = $1 AND node_id = $2
+                   AND severity_class = $3
+                   AND remediation_state IN ('open', 'reclaiming')
+                 LIMIT 1",
+                &[&node_type, &node_id, &severity_class],
+            )
+            .await?;
+        Ok(row.is_some())
+    }
+
+    /// Resolve a Claude account's canonical `(account_id, vm_id)` from either `id` or `vm_id`.
+    pub async fn resolve_claude_account_ids(
+        &self,
+        id_or_vm_id: &str,
+    ) -> Result<Option<(String, Option<String>)>> {
+        let c = self.store.db().hot().await?;
+        let row = c
+            .query_opt(
+                "SELECT id, vm_id
+                 FROM accounts
+                 WHERE (id = $1 OR vm_id = $1)
+                   AND deleted_at IS NULL
+                 LIMIT 1",
+                &[&id_or_vm_id],
+            )
+            .await?;
+        Ok(row.map(|r| (r.get::<_, String>("id"), r.get::<_, Option<String>>("vm_id"))))
+    }
+
     /// Resolve all open/reclaiming remediation actions for a node.
     pub async fn resolve_open_for_node(&self, node_type: &str, node_id: &str) -> Result<u64> {
         let c = self.store.db().write().await?;
@@ -388,7 +429,8 @@ impl RemediationRepo {
         let c = self.store.db().hot().await?;
         let rows = c
             .query(
-                "SELECT a.id AS account_id,
+                "SELECT DISTINCT ON (a.id)
+                        a.id AS account_id,
                         a.vm_id,
                         a.email,
                         a.status,
@@ -413,14 +455,17 @@ impl RemediationRepo {
                    ON h.node_type IN ('account', 'claude_vm')
                   AND (h.node_id = a.id OR h.node_id = a.vm_id)
                  LEFT JOIN vms v ON v.id = a.vm_id
-                 WHERE COALESCE(a.platform, 'claude') IN ('claude', 'anthropic')
+                 WHERE a.deleted_at IS NULL
+                   AND COALESCE(a.platform, 'claude') IN ('claude', 'anthropic')
                    AND h.code = ANY($1)
                    AND (
                        (h.code = ANY($2) AND (a.status != 'disabled' OR a.schedulable != 0))
                        OR
                        (h.code = ANY($3) AND a.schedulable != 0)
                    )
-                 ORDER BY h.observed_at_ms DESC",
+                 ORDER BY a.id,
+                          CASE WHEN h.code IN ('account_banned', 'credential_revoked') THEN 0 ELSE 1 END,
+                          h.observed_at_ms DESC",
                 &[&ALL_TERMINAL_CODES, &CLASS_A_CODES, &CLASS_B_CODES],
             )
             .await?;
@@ -447,7 +492,8 @@ impl RemediationRepo {
         let c = self.store.db().hot().await?;
         let rows = c
             .query(
-                "SELECT h.node_id,
+                "SELECT DISTINCT ON (h.node_id)
+                        h.node_id,
                         h.code,
                         h.source,
                         h.observed_at_ms,
@@ -464,7 +510,9 @@ impl RemediationRepo {
                  FROM scheduler_credential_health_states h
                  WHERE h.node_type = 'gemini_env'
                    AND h.code = ANY($1)
-                 ORDER BY h.observed_at_ms DESC",
+                 ORDER BY h.node_id,
+                          CASE WHEN h.code IN ('account_banned', 'credential_revoked') THEN 0 ELSE 1 END,
+                          h.observed_at_ms DESC",
                 &[&ALL_TERMINAL_CODES],
             )
             .await?;
@@ -517,7 +565,7 @@ impl RemediationRepo {
             .execute(
                 "UPDATE accounts
                  SET status = 'active', schedulable = 1, updated_at = $2
-                 WHERE id = $1 OR vm_id = $1",
+                 WHERE (id = $1 OR vm_id = $1) AND deleted_at IS NULL",
                 &[&node_id, &now],
             )
             .await?;
@@ -558,7 +606,8 @@ impl RemediationRepo {
                  WHERE h.node_type IN ('account', 'claude_vm')
                    AND NOT EXISTS (
                        SELECT 1 FROM accounts a
-                       WHERE a.id = h.node_id OR a.vm_id = h.node_id
+                       WHERE (a.id = h.node_id OR a.vm_id = h.node_id)
+                         AND a.deleted_at IS NULL
                    )",
                 &[],
             )
@@ -603,7 +652,8 @@ impl RemediationRepo {
                  WHERE h.node_type IN ('account', 'claude_vm')
                    AND NOT EXISTS (
                        SELECT 1 FROM accounts a
-                       WHERE a.id = h.node_id OR a.vm_id = h.node_id
+                       WHERE (a.id = h.node_id OR a.vm_id = h.node_id)
+                         AND a.deleted_at IS NULL
                    )",
                 &[],
             )
@@ -631,7 +681,7 @@ impl RemediationRepo {
                  FROM usage_logs
                  WHERE created_at >= $2
                    AND status >= 200 AND status < 300
-                   AND (account_id = $1 OR vm_id = $1)",
+                   AND (COALESCE(final_account_id, account_id) = $1 OR account_id = $1 OR vm_id = $1)",
                 &[&node_id, &since],
             )
             .await?;
@@ -646,7 +696,8 @@ impl RemediationRepo {
                 "SELECT COUNT(*) FILTER (WHERE status = 'active' AND schedulable != 0)::bigint AS active,
                         COUNT(*)::bigint AS total
                  FROM accounts
-                 WHERE COALESCE(platform, 'claude') IN ('claude', 'anthropic')",
+                 WHERE deleted_at IS NULL
+                   AND COALESCE(platform, 'claude') IN ('claude', 'anthropic')",
                 &[],
             )
             .await?
@@ -660,7 +711,8 @@ impl RemediationRepo {
                   AND spm.node_type IN ('account', 'claude_vm')
                   AND (spm.node_id = a.id OR spm.node_id = a.vm_id)
                  JOIN scheduler_pools sp ON sp.id = spm.pool_id
-                 WHERE sp.name = $1",
+                 WHERE sp.name = $1
+                   AND a.deleted_at IS NULL",
                 &[&pool_name],
             )
             .await?

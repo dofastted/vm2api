@@ -23,6 +23,8 @@ pub struct RemediationRecoverRequest {
     pub node_id: String,
     #[serde(default)]
     pub trigger_recheck: bool,
+    #[serde(default)]
+    pub force_unban: Option<bool>,
 }
 
 /// Host-provided hook that performs full account/environment recovery (resolving remediation
@@ -35,6 +37,7 @@ pub trait RemediationRecoveryHook: Send + Sync {
         platform: &str,
         node_id: &str,
         trigger_recheck: bool,
+        force_unban: bool,
     ) -> Result<Value, (StatusCode, &'static str, String)>;
 }
 
@@ -121,7 +124,10 @@ async fn recover_handler(
             ),
         );
     }
-    match hook.recover(&platform, node_id, req.trigger_recheck).await {
+    match hook
+        .recover(&platform, node_id, req.trigger_recheck, req.force_unban.unwrap_or(false))
+        .await
+    {
         Ok(data) => json(StatusCode::OK, &json_val!({ "ok": true, "data": data })),
         Err((status, code, msg)) => json(status, &make_error_body("remediation_error", code, &msg)),
     }

@@ -64,7 +64,17 @@ pub fn is_quarantined_health_verdict(verdict: &Value) -> bool {
         .get("gemini")
         .and_then(|g| g.get("status"))
         .and_then(Value::as_str)
-        == Some("reauth_required")
+        .is_some_and(|s| {
+            matches!(
+                s,
+                "reauth_required"
+                    | "account_banned"
+                    | "verification_required"
+                    | "location_unsupported"
+                    | "account_ineligible"
+                    | "client_unsupported"
+            )
+        })
     {
         return true;
     }
@@ -188,6 +198,12 @@ impl Background {
         if self.pool().is_none() {
             return report(0, 0, 0);
         }
+        let ids: Vec<_> = envs
+            .iter()
+            .filter_map(|e| e.get("id").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        let runtime = self.scheduler().environment_restrictions(&ids);
+        let prefs = self.prefs().snapshot();
         for env in envs {
             let id = env
                 .get("id")
@@ -197,6 +213,16 @@ impl Background {
                 skipped += 1;
                 continue;
             };
+            let verdict = runtime
+                .get(id)
+                .map_or(&Value::Null, |v| &v["liveNode"]["health_verdict"]);
+            if prefs.resolved(id)["schedulable"] == false
+                || env.get("auth_state").and_then(Value::as_str) == Some("disabled")
+                || is_quarantined_health_verdict(verdict)
+            {
+                skipped += 1;
+                continue;
+            }
             if env.get("auth_method").and_then(Value::as_str) == Some("api_key")
                 || env.get("oauth_imported") == Some(&Value::Bool(true))
                 || env.get("auth_state").and_then(Value::as_str) != Some("authorized")
@@ -347,11 +373,14 @@ impl Background {
                 && env["credential_state"]["has_access"] == false
                 && env["credential_state"]["has_refresh"] == true
                 && env["onboarding"]["current_step"] != "token_exchange";
-            let Some(id) = id.filter(|id| {
-                (auth == Some("authorized") || (auth == Some("reauth_required") && refresh_only))
-                    && !runtime.get(*id).is_some_and(|v| {
-                        v["liveNode"]["health_verdict"]["gemini"]["status"] == "reauth_required"
-                    })
+            let verdict = id
+                .and_then(|id| runtime.get(id))
+                .map_or(&Value::Null, |v| &v["liveNode"]["health_verdict"]);
+            let Some(id) = id.filter(|_| {
+                auth != Some("disabled")
+                    && (auth == Some("authorized")
+                        || (auth == Some("reauth_required") && refresh_only))
+                    && !is_quarantined_health_verdict(verdict)
             }) else {
                 skipped += 1;
                 continue;
@@ -437,6 +466,12 @@ impl Background {
                 }
                 continue;
             }
+            let pref = self.prefs().resolved(id);
+            let blocked = pref.get("schedulable") == Some(&Value::Bool(false));
+            if blocked || is_quarantined_health_verdict(verdict) {
+                skipped += 1;
+                continue;
+            }
             let Ok((url, egress)) = self.target(env, owner.as_deref()) else {
                 skipped += 1;
                 continue;
@@ -504,6 +539,14 @@ impl Background {
         after: &Value,
         refresh_only: bool,
     ) {
+        if before["auth_state"] == "disabled" || after["auth_state"] == "disabled" {
+            return;
+        }
+        let runtime = self.scheduler().environment_restriction(id);
+        let verdict = &runtime["liveNode"]["health_verdict"];
+        if is_quarantined_health_verdict(verdict) {
+            return;
+        }
         let changed = after["credential_generation"].is_string()
             && after["credential_generation"] != before["credential_generation"];
         if changed || refresh_only {
@@ -519,17 +562,8 @@ impl Background {
         let recovered =
             before["auth_state"] == "reauth_required" && after["auth_state"] == "authorized";
         if !changed && !recovered {
-            let runtime = self.scheduler().environment_restriction(id);
-            let health = &runtime["liveNode"]["health_verdict"]["gemini"];
-            // A successful usage probe can renew an authorized host despite a
-            // stale reauth verdict. Only the ensuing model test can admit it.
-            if health["status"] == "reauth_required" {
-                if after["auth_state"] != "authorized"
-                    || after["error_code"] == "gemini_account_ineligible"
-                {
-                    return;
-                }
-            } else if !health["next_probe_at_ms"].is_null() {
+            let health = &verdict["gemini"];
+            if !health["next_probe_at_ms"].is_null() {
                 return;
             }
         }

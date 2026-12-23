@@ -34,7 +34,7 @@ const ANTI_AVALANCHE_LONG_RETRY_AFTER_SEC: u64 = 30;
 const ANTI_AVALANCHE_SOFT_SINK_BREAK_THRESHOLD: u32 = 3;
 /// Upper bound for the bounded anti-avalanche break. Kept below the default pool
 /// `recovery_wait_ms` (30s) so Pass 2 waits the break out instead of returning `pool_exhausted`.
-const ANTI_AVALANCHE_BREAK_MS: u64 = 15_000;
+pub(crate) const ANTI_AVALANCHE_BREAK_MS: u64 = 15_000;
 
 const MODEL_COOLDOWN_LADDER_MS: &[u64] = &[15_000, 30_000, 60_000, 120_000, 300_000];
 const RATE_LIMIT_429_LADDER_MS: &[u64] = &[8_000, 15_000, 30_000, 60_000];
@@ -44,7 +44,7 @@ pub const C_CLASS_BACKOFF_LADDER_MS: &[u64] = &[15_000, 30_000, 120_000, 600_000
 /// Returns `true` when `lease.node_key` has no other currently dispatchable same-type peer in
 /// `lease.resolved_pool_id`. Locks peer states one at a time and MUST be called without holding
 /// `lease.node_key`'s `NodeMutable` lock.
-fn is_last_dispatchable_node_in_pool(
+pub(crate) fn is_last_dispatchable_node_in_pool(
     lease: &ActiveLease,
     snap: Option<&IndexedSnapshot>,
     nodes: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
@@ -568,7 +568,16 @@ pub fn apply_failure(
     //      `gemini_environment_warming` from 1st hit) using `[15s, 30s, 120s, 600s]`.
     //      Resets on success, never bans the account, never unbinds sticky sessions.
     if is_c_class_soft_backoff_failure(lease.node_type, failure) {
-        apply_c_class_stepped_backoff(lease, failure, &node_rt, events, now_ms);
+        let is_last_dispatchable =
+            !lease.is_probe_one && is_last_dispatchable_node_in_pool(lease, snap, nodes, now_ms);
+        apply_c_class_stepped_backoff(
+            lease,
+            failure,
+            &node_rt,
+            events,
+            now_ms,
+            is_last_dispatchable,
+        );
         return FailureVerdict::Recorded;
     }
 
@@ -1807,6 +1816,7 @@ pub fn apply_c_class_stepped_backoff(
     node_rt: &NodeRuntimeState,
     events: &EventRingBuffer,
     now_ms: u64,
+    is_last_dispatchable_in_pool: bool,
 ) -> Option<u64> {
     let is_fb = is_first_byte_timeout(failure);
     let reason = if is_fb {
@@ -1832,8 +1842,10 @@ pub fn apply_c_class_stepped_backoff(
         {
             return None;
         }
-        let dur_ms = if is_fb {
-            st.first_byte_timeout_streak = st.first_byte_timeout_streak.saturating_add(1);
+        let raw_dur_ms = if is_fb {
+            if !lease.is_probe_one {
+                st.first_byte_timeout_streak = st.first_byte_timeout_streak.saturating_add(1);
+            }
             if st.first_byte_timeout_streak < 2 {
                 return None;
             }
@@ -1851,6 +1863,11 @@ pub fn apply_c_class_stepped_backoff(
             };
             C_CLASS_BACKOFF_LADDER_MS[(step as usize).min(C_CLASS_BACKOFF_LADDER_MS.len() - 1)]
         };
+        let dur_ms = if is_last_dispatchable_in_pool {
+            raw_dur_ms.min(ANTI_AVALANCHE_BREAK_MS)
+        } else {
+            raw_dur_ms
+        };
         let target_until = now_ms.saturating_add(dur_ms);
         if st.node_cooldown_until_ms <= now_ms || target_until >= st.node_cooldown_until_ms {
             st.node_cooldown_until_ms = target_until;
@@ -1866,6 +1883,90 @@ pub fn apply_c_class_stepped_backoff(
         Some(lease.node_key.clone()),
         Some(lease.request_id.clone()),
         Some(format!("c_class_backoff dur_ms={dur_ms} reason={reason}")),
+    );
+    Some(dur_ms)
+}
+
+/// Apply model/quota-group scoped cooldown for `GeminiHost` 429/529 failures so a rate limit
+/// on one model (e.g. `gemini-2.5-pro`) does not block sibling models (e.g. `gemini-2.5-flash`).
+pub fn apply_gemini_host_model_rate_limit_cooldown(
+    lease: &ActiveLease,
+    failure: &FailureReport,
+    effective_class: ErrorClass,
+    snap: Option<&IndexedSnapshot>,
+    nodes: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
+    events: &EventRingBuffer,
+    now_ms: u64,
+) -> Option<u64> {
+    let node_rt = nodes.get(&lease.node_key)?;
+    let is_last_dispatchable =
+        !lease.is_probe_one && is_last_dispatchable_node_in_pool(lease, snap, nodes, now_ms);
+    let raw_scope = resolve_cooldown_scope(lease, failure, true);
+    let scope = if raw_scope.as_str() == "*" {
+        lease.model.clone()
+    } else {
+        raw_scope
+    };
+    let reason = if effective_class == ErrorClass::Overloaded529 {
+        CompactString::const_new("overloaded_529")
+    } else {
+        CompactString::const_new("rate_limit_429")
+    };
+    let retry_ms = failure
+        .retry_after_sec
+        .filter(|&s| s > 0)
+        .map(|s| s.saturating_mul(1000));
+
+    let dur_ms = {
+        let mut st = node_rt.inner.lock();
+        let entry = st
+            .model_cooldowns
+            .entry(scope.clone())
+            .or_insert(ModelCooldownEntry {
+                until_ms: 0,
+                reason: reason.clone(),
+                ladder_step: 0,
+            });
+        let raw_dur_ms = match retry_ms {
+            Some(ms) => {
+                if !lease.is_probe_one {
+                    entry.ladder_step =
+                        (entry.ladder_step + 1).min(RATE_LIMIT_429_LADDER_MS.len() as u32 - 1);
+                }
+                ms
+            }
+            None => {
+                let step = if lease.is_probe_one {
+                    entry.ladder_step
+                } else {
+                    let s = entry.ladder_step;
+                    entry.ladder_step =
+                        (entry.ladder_step + 1).min(RATE_LIMIT_429_LADDER_MS.len() as u32 - 1);
+                    s
+                };
+                RATE_LIMIT_429_LADDER_MS[(step as usize).min(RATE_LIMIT_429_LADDER_MS.len() - 1)]
+            }
+        };
+        let dur_ms = if is_last_dispatchable {
+            raw_dur_ms.min(ANTI_AVALANCHE_BREAK_MS)
+        } else {
+            raw_dur_ms
+        };
+        let target_until = now_ms.saturating_add(dur_ms);
+        if entry.until_ms <= now_ms || target_until >= entry.until_ms {
+            entry.until_ms = target_until;
+            entry.reason = reason.clone();
+        }
+        st.sync_fast(&node_rt.fast);
+        dur_ms
+    };
+
+    events.emit(
+        SchedulerEventKind::NodeCooldown,
+        Some(lease.resolved_pool_id.clone()),
+        Some(lease.node_key.clone()),
+        Some(lease.request_id.clone()),
+        Some(format!("scope={scope} dur_ms={dur_ms} reason={reason}")),
     );
     Some(dur_ms)
 }

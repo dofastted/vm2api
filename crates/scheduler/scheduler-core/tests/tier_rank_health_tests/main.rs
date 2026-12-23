@@ -629,3 +629,27 @@ async fn gemini_host_c_class_stepped_backoff_and_ab_quarantine_skips_recheck() {
     gemini_pool_and_quota::gemini_host_c_class_stepped_backoff_and_ab_quarantine_skips_recheck()
         .await;
 }
+
+#[tokio::test]
+async fn gemini_host_fleet_breaker_suppresses_quarantine_and_applies_short_transient_cooldown() {
+    gemini_pool_and_quota::gemini_host_fleet_breaker_suppresses_quarantine_and_applies_short_transient_cooldown()
+        .await;
+}
+
+#[tokio::test]
+async fn gemini_host_unbrick_via_credential_replaced_unrest_and_generation_change() {
+    gemini_pool_and_quota::gemini_host_unbrick_via_credential_replaced_unrest_and_generation_change()
+        .await;
+}
+
+#[tokio::test]
+async fn gemini_host_429_529_model_scoped_and_c_class_anti_avalanche_and_no_recheck() {
+    gemini_pool_and_quota::gemini_host_429_529_model_scoped_and_c_class_anti_avalanche_and_no_recheck()
+        .await;
+}
+
+#[tokio::test]
+async fn c_class_soft_failure_skips_quality_penalty_and_probe_one_skips_fb_streak() {
+    gemini_pool_and_quota::c_class_soft_failure_skips_quality_penalty_and_probe_one_skips_fb_streak()
+        .await;
+}

@@ -24,7 +24,9 @@ use vm2_panel::ext::{BodySanitizer, IntegrationExt, IntegrationRoute, SanitizeEr
 use vm2_panel::handlers::remediation::RemediationRecoveryHook;
 use vm2_panel::notify::NotifyService;
 use vm2_store::Store as Vm2Store;
-use vm2_store::repos::remediation::{NewRemediationAction, classify_severity};
+use vm2_store::repos::remediation::{
+    NewRemediationAction, RemediationActionRow, classify_severity,
+};
 
 pub const AFO_WEBHOOK_SETTING_KEY: &str = "afo_remediation_webhook";
 pub const REAPER_CONFIG_SETTING_KEY: &str = "remediation_reaper_config";
@@ -191,6 +193,140 @@ pub fn outbox_backoff_secs(attempts: i32) -> i64 {
     (15i64.saturating_mul(1i64 << shift)).min(3600)
 }
 
+/// Enforce that a node with an open Class-A banned remediation action cannot be recovered
+/// unless `force_unban == true`.
+pub fn check_class_a_force_unban_guard(
+    open_actions: &[RemediationActionRow],
+    force_unban: bool,
+) -> Result<(), (StatusCode, &'static str, String)> {
+    if !force_unban && open_actions.iter().any(|a| a.severity_class == "A") {
+        return Err((
+            StatusCode::CONFLICT,
+            "class_a_banned_requires_force_unban",
+            "Node has an open Class-A banned remediation action; pass force_unban=true to override"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Build the AFO webhook JSON payload for `account.class_a_banned` / `account.class_b_action_required`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_remediation_event_payload(
+    event_id: &str,
+    event_type: &str,
+    platform: &str,
+    pool: &str,
+    node_type: &str,
+    node_id: &str,
+    vm_id: Option<&str>,
+    email_masked: &str,
+    ownership: &OwnershipInfo,
+    severity_class: &str,
+    reason_code: &str,
+    evidence_summary: &str,
+    action_url: &str,
+    actions_taken: &[String],
+    pool_active: i64,
+    pool_total: i64,
+) -> Value {
+    let external_id = if platform == "claude" {
+        vm_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(node_id)
+    } else {
+        node_id
+    };
+    let mut obj = Map::new();
+    obj.insert("event_id".into(), json!(event_id));
+    obj.insert("event_type".into(), json!(event_type));
+    obj.insert("platform".into(), json!(platform));
+    obj.insert("pool".into(), json!(pool));
+    obj.insert("node_type".into(), json!(node_type));
+    obj.insert("node_id".into(), json!(node_id));
+    obj.insert("external_id".into(), json!(external_id));
+    if platform == "claude" {
+        obj.insert("vm_id".into(), json!(vm_id));
+    }
+    obj.insert("email_masked".into(), json!(email_masked));
+    obj.insert("ownership_type".into(), json!(ownership.ownership_type));
+    obj.insert("supplier_id".into(), json!(ownership.supplier_id));
+    obj.insert("supplier_name".into(), json!(ownership.supplier_name));
+    obj.insert("supplier_user_id".into(), json!(ownership.supplier_id));
+    obj.insert("severity_class".into(), json!(severity_class));
+    obj.insert("reason_code".into(), json!(reason_code));
+    obj.insert("evidence_summary".into(), json!(evidence_summary));
+    obj.insert("action_url".into(), json!(action_url));
+    obj.insert("remediation_action".into(), json!(actions_taken.join(",")));
+    obj.insert("actions_taken".into(), json!(actions_taken));
+    obj.insert("pool_active".into(), json!(pool_active));
+    obj.insert("pool_total".into(), json!(pool_total));
+    obj.insert(
+        "pool_watermark".into(),
+        json!({ "active": pool_active, "total": pool_total }),
+    );
+    Value::Object(obj)
+}
+
+/// Build the AFO webhook JSON payload for `account.recovered`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_recovered_event_payload(
+    event_id: &str,
+    platform: &str,
+    pool: &str,
+    node_type: &str,
+    node_id: &str,
+    vm_id: Option<&str>,
+    supplier_id: Option<&str>,
+    supplier_name: Option<&str>,
+    evidence_summary: &str,
+    actions_taken: &[String],
+    pool_active: i64,
+    pool_total: i64,
+    resolved_actions: u64,
+    cleared_health_rows: u64,
+    trigger_recheck: bool,
+    recovered_at: i64,
+) -> Value {
+    let external_id = if platform == "claude" {
+        vm_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(node_id)
+    } else {
+        node_id
+    };
+    let mut obj = Map::new();
+    obj.insert("event_id".into(), json!(event_id));
+    obj.insert("event_type".into(), json!("account.recovered"));
+    obj.insert("platform".into(), json!(platform));
+    obj.insert("pool".into(), json!(pool));
+    obj.insert("node_type".into(), json!(node_type));
+    obj.insert("node_id".into(), json!(node_id));
+    obj.insert("external_id".into(), json!(external_id));
+    if platform == "claude" {
+        obj.insert("vm_id".into(), json!(vm_id));
+    }
+    obj.insert("supplier_id".into(), json!(supplier_id));
+    obj.insert("supplier_name".into(), json!(supplier_name));
+    obj.insert("supplier_user_id".into(), json!(supplier_id));
+    obj.insert("evidence_summary".into(), json!(evidence_summary));
+    obj.insert("remediation_action".into(), json!(actions_taken.join(",")));
+    obj.insert("actions_taken".into(), json!(actions_taken));
+    obj.insert("pool_active".into(), json!(pool_active));
+    obj.insert("pool_total".into(), json!(pool_total));
+    obj.insert(
+        "pool_watermark".into(),
+        json!({ "active": pool_active, "total": pool_total }),
+    );
+    obj.insert("resolved_actions".into(), json!(resolved_actions));
+    obj.insert("cleared_health_rows".into(), json!(cleared_health_rows));
+    obj.insert("trigger_recheck".into(), json!(trigger_recheck));
+    obj.insert("recovered_at".into(), json!(recovered_at));
+    Value::Object(obj)
+}
+
 fn default_action_url(platform: &str, reason_code: &str) -> &'static str {
     match (platform, reason_code) {
         ("gemini", "verify_account") => "https://accounts.google.com/ServiceLogin",
@@ -306,6 +442,14 @@ impl RemediationRuntime {
             if changed {
                 committed.publish(self.store.cache().as_ref());
                 mutated_topology = true;
+            } else if self
+                .store
+                .remediation()
+                .has_open_action_for_node("account", &cand.account_id, sev)
+                .await
+                .unwrap_or(false)
+            {
+                continue;
             }
             let actions_taken: Vec<String> = if sev == "A" {
                 vec!["status=disabled".into(), "schedulable=0".into()]
@@ -325,6 +469,7 @@ impl RemediationRuntime {
                 cand.account_id, cand.code, cand.observed_at_ms
             );
             let action_url = default_action_url("claude", &cand.code).to_owned();
+            let evidence_summary = format!("source={}", cand.source);
             let inserted = self
                 .store
                 .remediation()
@@ -340,7 +485,7 @@ impl RemediationRuntime {
                     supplier_name: ownership.supplier_name.clone(),
                     severity_class: sev.into(),
                     reason_code: cand.code.clone(),
-                    evidence_summary: format!("source={}", cand.source),
+                    evidence_summary: evidence_summary.clone(),
                     action_url: action_url.clone(),
                     trigger_source: "reconciler".into(),
                     actions_taken_json: json!(actions_taken),
@@ -365,24 +510,24 @@ impl RemediationRuntime {
                     "account.class_b_action_required"
                 };
                 let event_id = format!("rem_{action_id}_{}", cand.observed_at_ms);
-                let payload = json!({
-                    "event_id": event_id,
-                    "event_type": event_type,
-                    "platform": "claude",
-                    "pool": cand.pool_name,
-                    "node_type": "account",
-                    "node_id": cand.account_id,
-                    "vm_id": cand.vm_id,
-                    "email_masked": email_masked,
-                    "ownership_type": ownership.ownership_type,
-                    "supplier_id": ownership.supplier_id,
-                    "supplier_name": ownership.supplier_name,
-                    "severity_class": sev,
-                    "reason_code": cand.code,
-                    "action_url": action_url,
-                    "actions_taken": actions_taken,
-                    "pool_watermark": { "active": wm.active, "total": wm.total },
-                });
+                let payload = build_remediation_event_payload(
+                    &event_id,
+                    event_type,
+                    "claude",
+                    &cand.pool_name,
+                    "account",
+                    &cand.account_id,
+                    cand.vm_id.as_deref(),
+                    &email_masked,
+                    &ownership,
+                    sev,
+                    &cand.code,
+                    &evidence_summary,
+                    &action_url,
+                    &actions_taken,
+                    wm.active,
+                    wm.total,
+                );
                 let _ = self
                     .store
                     .remediation()
@@ -424,19 +569,18 @@ impl RemediationRuntime {
                 .as_ref()
                 .and_then(|v| v.get("environments"))
                 .and_then(Value::as_array);
-            let mut env_by_id: HashMap<String, &Value> = HashMap::new();
-            let mut gem_total: i64 = 0;
-            let mut gem_active: i64 = 0;
             if let Some(arr) = envs_arr {
-                gem_total = arr.len() as i64;
-                for e in arr {
-                    if let Some(id) = e.get("id").and_then(Value::as_str) {
-                        env_by_id.insert(id.to_owned(), e);
-                        let auth_ok = e.get("auth_state").and_then(Value::as_str) == Some("authorized");
-                        let sched_ok = self.gemini_plane.prefs.resolved(id)["schedulable"] != false;
-                        if auth_ok && sched_ok {
-                            gem_active += 1;
-                        }
+            let mut env_by_id: HashMap<String, &Value> = HashMap::new();
+            let gem_total: i64 = arr.len() as i64;
+            let mut gem_active: i64 = 0;
+            for e in arr {
+                if let Some(id) = e.get("id").and_then(Value::as_str) {
+                    env_by_id.insert(id.to_owned(), e);
+                    let auth_ok =
+                        e.get("auth_state").and_then(Value::as_str) == Some("authorized");
+                    let sched_ok = self.gemini_plane.prefs.resolved(id)["schedulable"] != false;
+                    if auth_ok && sched_ok {
+                        gem_active += 1;
                     }
                 }
             }
@@ -445,9 +589,12 @@ impl RemediationRuntime {
                 let Some(sev) = classify_severity(&cand.code) else {
                     continue;
                 };
-                let env_val = env_by_id.get(&cand.node_id).copied();
+                // Skip orphan health rows not present on the live Gemini host (reaper cleans them).
+                let Some(env_val) = env_by_id.get(&cand.node_id).copied() else {
+                    continue;
+                };
                 let current_auth = env_val
-                    .and_then(|e| e.get("auth_state"))
+                    .get("auth_state")
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let current_sched = self.gemini_plane.prefs.resolved(&cand.node_id)["schedulable"] != false;
@@ -492,7 +639,7 @@ impl RemediationRuntime {
                 }
 
                 let raw_email = env_val
-                    .and_then(|e| e.pointer("/account/email"))
+                    .pointer("/account/email")
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let email_masked = mask_email(raw_email);
@@ -508,6 +655,7 @@ impl RemediationRuntime {
                     cand.node_id, cand.code, cand.observed_at_ms
                 );
                 let action_url = default_action_url("gemini", &cand.code).to_owned();
+                let evidence_summary = format!("source={}", cand.source);
                 let inserted = self
                     .store
                     .remediation()
@@ -523,7 +671,7 @@ impl RemediationRuntime {
                         supplier_name: ownership.supplier_name.clone(),
                         severity_class: sev.into(),
                         reason_code: cand.code.clone(),
-                        evidence_summary: format!("source={}", cand.source),
+                        evidence_summary: evidence_summary.clone(),
                         action_url: action_url.clone(),
                         trigger_source: "reconciler".into(),
                         actions_taken_json: json!(actions_taken),
@@ -539,23 +687,24 @@ impl RemediationRuntime {
                         "account.class_b_action_required"
                     };
                     let event_id = format!("rem_{action_id}_{}", cand.observed_at_ms);
-                    let payload = json!({
-                        "event_id": event_id,
-                        "event_type": event_type,
-                        "platform": "gemini",
-                        "pool": cand.pool_name,
-                        "node_type": "gemini_env",
-                        "node_id": cand.node_id,
-                        "email_masked": email_masked,
-                        "ownership_type": ownership.ownership_type,
-                        "supplier_id": ownership.supplier_id,
-                        "supplier_name": ownership.supplier_name,
-                        "severity_class": sev,
-                        "reason_code": cand.code,
-                        "action_url": action_url,
-                        "actions_taken": actions_taken,
-                        "pool_watermark": { "active": gem_active, "total": gem_total },
-                    });
+                    let payload = build_remediation_event_payload(
+                        &event_id,
+                        event_type,
+                        "gemini",
+                        &cand.pool_name,
+                        "gemini_env",
+                        &cand.node_id,
+                        None,
+                        &email_masked,
+                        &ownership,
+                        sev,
+                        &cand.code,
+                        &evidence_summary,
+                        &action_url,
+                        &actions_taken,
+                        gem_active,
+                        gem_total,
+                    );
                     let _ = self
                         .store
                         .remediation()
@@ -576,6 +725,11 @@ impl RemediationRuntime {
                         pool_total: gem_total,
                     });
                 }
+            }
+            } else {
+                warn!(
+                    "[remediation] gemini host list unavailable; skipping gemini reconcile pass"
+                );
             }
         }
 
@@ -782,12 +936,23 @@ impl RemediationRuntime {
             .await
             .map_err(|e| format!("list_due_for_reclaim: {e}"))?;
         for action in due {
-            let ok_24h = self
+            let ok_24h = match self
                 .store
                 .remediation()
                 .count_ok_requests_24h(&action.node_id)
                 .await
-                .unwrap_or(0);
+            {
+                Ok(n) => n,
+                Err(e) => {
+                    warn!(
+                        action_id = action.id,
+                        node_id = %action.node_id,
+                        error = %e,
+                        "[remediation-reaper] skipping reclaim: failed to query 24h ok requests (fail-closed)"
+                    );
+                    continue;
+                }
+            };
             if ok_24h > 0 {
                 info!(
                     action_id = action.id,
@@ -830,43 +995,125 @@ impl RemediationRecoveryHook for RemediationRuntime {
         platform: &str,
         node_id: &str,
         trigger_recheck: bool,
+        force_unban: bool,
     ) -> Result<Value, (StatusCode, &'static str, String)> {
         let is_gemini = matches!(platform, "gemini" | "google");
         let norm_platform = if is_gemini { "gemini" } else { "claude" };
         let node_type = if is_gemini { "gemini_env" } else { "account" };
 
-        let resolved_actions = self
-            .store
-            .remediation()
-            .resolve_open_for_node(node_type, node_id)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
+        // Resolve canonical Claude `(account_id, vm_id)` when applicable.
+        let (canonical_node_id, resolved_vm_id): (String, Option<String>) = if is_gemini {
+            (node_id.to_owned(), None)
+        } else {
+            match self
+                .store
+                .remediation()
+                .resolve_claude_account_ids(node_id)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?
+            {
+                Some((acc_id, vm_id)) => (acc_id, vm_id.filter(|v| !v.is_empty())),
+                None => (node_id.to_owned(), None),
+            }
+        };
 
-        let mut cleared_health = self
+        // Gather open remediation actions (for Claude, check both account_id and vm_id).
+        let mut open_actions: Vec<RemediationActionRow> = self
             .store
             .remediation()
-            .clear_health_states_for_node(node_type, node_id)
+            .list_open_for_node(node_type, &canonical_node_id)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
         if !is_gemini {
-            cleared_health += self
-                .store
-                .remediation()
-                .clear_health_states_for_node("claude_vm", node_id)
-                .await
-                .unwrap_or(0);
+            let mut extra_ids: Vec<&str> = Vec::new();
+            if let Some(ref vm_id) = resolved_vm_id {
+                if vm_id != &canonical_node_id {
+                    extra_ids.push(vm_id.as_str());
+                }
+            }
+            if node_id != canonical_node_id
+                && resolved_vm_id.as_deref() != Some(node_id)
+            {
+                extra_ids.push(node_id);
+            }
+            for extra in extra_ids {
+                for nt in ["account", "claude_vm"] {
+                    if let Ok(rows) = self.store.remediation().list_open_for_node(nt, extra).await {
+                        for r in rows {
+                            if !open_actions.iter().any(|existing| existing.id == r.id) {
+                                open_actions.push(r);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
-        // Notify SchedulerEngine (`credential_replaced` + `unrest(clear_ban=true)`).
-        let node_keys: Vec<NodeKey> = if is_gemini {
-            vec![NodeKey::new(format!("gemini_env:{node_id}"))]
-        } else {
-            vec![
-                NodeKey::new(format!("claude_vm:{node_id}")),
-                NodeKey::new(format!("account:{node_id}")),
-            ]
-        };
-        for nk in node_keys {
+        // Reject Class-A recovery unless `force_unban=true`.
+        check_class_a_force_unban_guard(&open_actions, force_unban)?;
+
+        let supplier_tags = self
+            .store
+            .settings()
+            .get(AFO_SUPPLIER_TAGS_KEY)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| json!({}));
+        let fallback_ownership = resolve_ownership(
+            norm_platform,
+            &canonical_node_id,
+            resolved_vm_id.as_deref(),
+            None,
+            &supplier_tags,
+        );
+        let pool_name = open_actions
+            .first()
+            .map(|a| a.pool.clone())
+            .unwrap_or_default();
+        let supplier_id = open_actions
+            .first()
+            .and_then(|a| a.supplier_id.clone())
+            .or(fallback_ownership.supplier_id);
+        let supplier_name = open_actions
+            .first()
+            .and_then(|a| a.supplier_name.clone())
+            .or(fallback_ownership.supplier_name);
+
+        let mut cleared_health: u64 = 0;
+        let resolved_actions: u64;
+        let reenabled: bool;
+        let actions_taken: Vec<String>;
+        let (pool_active, pool_total): (i64, i64);
+
+        if is_gemini {
+            // 1. Enable on Gemini host first — propagate error if host enable fails.
+            self.gemini_plane
+                .host
+                .call("enable", json!({ "id": node_id }))
+                .await
+                .map_err(|e| {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        "gemini_enable_failed",
+                        format!("Failed to enable Gemini environment {node_id}: {}", e.code()),
+                    )
+                })?;
+
+            // 2. Restore schedulable flag.
+            let _ = self.gemini_plane.prefs.patch(
+                node_id,
+                &Map::from_iter([("schedulable".to_owned(), Value::Bool(true))]),
+            );
+
+            // 3. Clear persisted health states & unrest in SchedulerEngine before optional recheck.
+            cleared_health = self
+                .store
+                .remediation()
+                .clear_health_states_for_node("gemini_env", node_id)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
+            let nk = NodeKey::new(format!("gemini_env:{node_id}"));
             let _ = self
                 .engine
                 .credential_replaced(HealthCredentialReplacedRequest {
@@ -880,49 +1127,195 @@ impl RemediationRecoveryHook for RemediationRuntime {
                 credential_replaced: true,
                 model_scope: None,
             });
-        }
 
-        // Re-enable account / Gemini environment.
-        let mut reenabled = false;
-        if is_gemini {
-            let _ = self.gemini_plane.prefs.patch(
-                node_id,
-                &Map::from_iter([("schedulable".to_owned(), Value::Bool(true))]),
-            );
-            let _ = self
-                .gemini_plane
-                .host
-                .call("enable", json!({ "id": node_id }))
-                .await;
-            reenabled = true;
+            // 4. If trigger_recheck, run model retest and verify it succeeded and is not quarantined.
             if trigger_recheck {
-                let _ = self.gemini_plane.panel.retest(node_id, None, None).await;
+                let run = self
+                    .gemini_plane
+                    .panel
+                    .retest(node_id, None, None)
+                    .await
+                    .map_err(|e| {
+                        (
+                            StatusCode::BAD_GATEWAY,
+                            "gemini_recheck_failed",
+                            format!("Gemini recheck failed to start: {}", e.code()),
+                        )
+                    })?;
+                let still_quarantined = self.gemini_plane.panel.is_env_quarantined(node_id);
+                if run.state != "completed"
+                    || run.error.is_some()
+                    || run.sse_error.is_some()
+                    || run.timed_out
+                    || run.cancelled
+                    || still_quarantined
+                {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "gemini_recheck_failed",
+                        format!(
+                            "Gemini recheck did not pass (state={}, quarantined={}, error={:?})",
+                            run.state, still_quarantined, run.error
+                        ),
+                    ));
+                }
             }
+
+            // 5. Only now resolve open remediation actions.
+            resolved_actions = self
+                .store
+                .remediation()
+                .resolve_open_for_node("gemini_env", node_id)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
+            reenabled = true;
+            actions_taken = if trigger_recheck {
+                vec![
+                    "auth_state=enabled".into(),
+                    "schedulable=1".into(),
+                    "recheck_passed".into(),
+                ]
+            } else {
+                vec!["auth_state=enabled".into(), "schedulable=1".into()]
+            };
+
+            // Compute Gemini pool watermark (best-effort).
+            let (mut active, mut total) = (0i64, 0i64);
+            if let Ok(list_val) = self.gemini_plane.host.call("list", json!({})).await {
+                if let Some(arr) = list_val.get("environments").and_then(Value::as_array) {
+                    total = arr.len() as i64;
+                    for e in arr {
+                        if let Some(id) = e.get("id").and_then(Value::as_str) {
+                            let auth_ok =
+                                e.get("auth_state").and_then(Value::as_str) == Some("authorized");
+                            let sched_ok =
+                                self.gemini_plane.prefs.resolved(id)["schedulable"] != false;
+                            if auth_ok && sched_ok {
+                                active += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            pool_active = active;
+            pool_total = total;
         } else {
+            // Claude dual-key recovery (`account_id` + optional `vm_id`).
             let committed = self
                 .store
                 .remediation()
-                .recover_claude_account(node_id)
+                .recover_claude_account(&canonical_node_id)
                 .await
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
             reenabled = *committed.value();
             committed.publish(self.store.cache().as_ref());
+
+            // Clear `scheduler_credential_health_states` for both account_id and vm_id across both node_types.
+            let mut ids_to_clear: Vec<&str> = vec![canonical_node_id.as_str()];
+            if let Some(ref vm_id) = resolved_vm_id {
+                if vm_id != &canonical_node_id {
+                    ids_to_clear.push(vm_id.as_str());
+                }
+            }
+            if node_id != canonical_node_id
+                && resolved_vm_id.as_deref() != Some(node_id)
+            {
+                ids_to_clear.push(node_id);
+            }
+            for id in &ids_to_clear {
+                for nt in ["account", "claude_vm"] {
+                    cleared_health += self
+                        .store
+                        .remediation()
+                        .clear_health_states_for_node(nt, id)
+                        .await
+                        .map_err(|e| {
+                            (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string())
+                        })?;
+                }
+            }
+
+            // Notify SchedulerEngine for both `account:<account_id>` and `claude_vm:<vm_id>` (and cross-combinations).
+            let mut node_keys: Vec<NodeKey> = vec![
+                NodeKey::new(format!("account:{canonical_node_id}")),
+                NodeKey::new(format!("claude_vm:{canonical_node_id}")),
+            ];
+            if let Some(ref vm_id) = resolved_vm_id {
+                if vm_id != &canonical_node_id {
+                    node_keys.push(NodeKey::new(format!("account:{vm_id}")));
+                    node_keys.push(NodeKey::new(format!("claude_vm:{vm_id}")));
+                }
+            }
+            for nk in node_keys {
+                let _ = self
+                    .engine
+                    .credential_replaced(HealthCredentialReplacedRequest {
+                        node_key: nk.clone(),
+                        ..Default::default()
+                    });
+                let _ = self.engine.unrest(UnrestRequest {
+                    node_key: nk,
+                    clear_ban: true,
+                    permanent_only: false,
+                    credential_replaced: true,
+                    model_scope: None,
+                });
+            }
+
+            // Resolve open actions for both account_id and vm_id.
+            let mut total_resolved: u64 = 0;
+            for id in &ids_to_clear {
+                for nt in ["account", "claude_vm"] {
+                    total_resolved += self
+                        .store
+                        .remediation()
+                        .resolve_open_for_node(nt, id)
+                        .await
+                        .map_err(|e| {
+                            (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string())
+                        })?;
+                }
+            }
+            resolved_actions = total_resolved;
+            actions_taken = vec!["status=active".into(), "schedulable=1".into()];
+
+            let wm = self
+                .store
+                .remediation()
+                .claude_pool_watermark(&pool_name)
+                .await
+                .unwrap_or(vm2_store::repos::remediation::PoolWatermark {
+                    active: 0,
+                    total: 0,
+                });
+            pool_active = wm.active;
+            pool_total = wm.total;
         }
 
         // Enqueue `account.recovered` into `afo_sync_outbox`.
         let ts = now_unix_secs();
-        let event_id = format!("rec_{norm_platform}_{node_id}_{ts}");
-        let payload = json!({
-            "event_id": event_id,
-            "event_type": "account.recovered",
-            "platform": norm_platform,
-            "node_type": node_type,
-            "node_id": node_id,
-            "resolved_actions": resolved_actions,
-            "cleared_health_rows": cleared_health,
-            "trigger_recheck": trigger_recheck,
-            "recovered_at": ts,
-        });
+        let event_id = format!("rec_{norm_platform}_{canonical_node_id}_{ts}");
+        let evidence_summary = format!(
+            "operator_recovery; force_unban={force_unban}, trigger_recheck={trigger_recheck}"
+        );
+        let payload = build_recovered_event_payload(
+            &event_id,
+            norm_platform,
+            &pool_name,
+            node_type,
+            &canonical_node_id,
+            resolved_vm_id.as_deref(),
+            supplier_id.as_deref(),
+            supplier_name.as_deref(),
+            &evidence_summary,
+            &actions_taken,
+            pool_active,
+            pool_total,
+            resolved_actions,
+            cleared_health,
+            trigger_recheck,
+            ts,
+        );
         let _ = self
             .store
             .remediation()
@@ -933,7 +1326,8 @@ impl RemediationRecoveryHook for RemediationRuntime {
 
         Ok(json!({
             "platform": norm_platform,
-            "node_id": node_id,
+            "node_id": canonical_node_id,
+            "vm_id": resolved_vm_id,
             "resolved_actions": resolved_actions,
             "cleared_health_rows": cleared_health,
             "reenabled": reenabled,
@@ -1103,5 +1497,164 @@ mod tests {
         assert!(ext
             .match_route(&http::Method::GET, &["remediation", "recover"])
             .is_none());
+    }
+
+    #[test]
+    fn webhook_payloads_include_full_afo_contract_fields() {
+        let own = OwnershipInfo {
+            ownership_type: "supplier".into(),
+            supplier_id: Some("sup-42".into()),
+            supplier_name: Some("Acme".into()),
+        };
+        let actions = vec!["status=disabled".to_owned(), "schedulable=0".to_owned()];
+
+        // Claude with vm_id -> external_id = vm_id
+        let claude_p = build_remediation_event_payload(
+            "rem_1_100",
+            "account.class_a_banned",
+            "claude",
+            "pool-a",
+            "account",
+            "acc-1",
+            Some("vm-9"),
+            "al***@example.com",
+            &own,
+            "A",
+            "account_banned",
+            "source=runtime_403",
+            "https://claude.ai/",
+            &actions,
+            5,
+            10,
+        );
+        assert_eq!(claude_p["external_id"], "vm-9");
+        assert_eq!(claude_p["node_id"], "acc-1");
+        assert_eq!(claude_p["vm_id"], "vm-9");
+        assert_eq!(claude_p["evidence_summary"], "source=runtime_403");
+        assert_eq!(claude_p["remediation_action"], "status=disabled,schedulable=0");
+        assert_eq!(claude_p["actions_taken"], json!(actions));
+        assert_eq!(claude_p["pool_active"], 5);
+        assert_eq!(claude_p["pool_total"], 10);
+        assert_eq!(claude_p["pool_watermark"], json!({ "active": 5, "total": 10 }));
+        assert_eq!(claude_p["supplier_id"], "sup-42");
+        assert_eq!(claude_p["supplier_name"], "Acme");
+        assert_eq!(claude_p["supplier_user_id"], "sup-42");
+
+        // Claude without vm_id -> external_id falls back to account_id
+        let claude_no_vm = build_remediation_event_payload(
+            "rem_2_100",
+            "account.class_b_action_required",
+            "claude",
+            "pool-a",
+            "account",
+            "acc-2",
+            Some(""),
+            "bo***@example.com",
+            &own,
+            "B",
+            "reauth",
+            "source=probe",
+            "",
+            &["schedulable=0".to_owned()],
+            4,
+            10,
+        );
+        assert_eq!(claude_no_vm["external_id"], "acc-2");
+
+        // Gemini -> external_id = env_id
+        let gem_p = build_remediation_event_payload(
+            "rem_3_100",
+            "account.class_b_action_required",
+            "gemini",
+            "gem-pool",
+            "gemini_env",
+            "env-7",
+            None,
+            "ge***@gmail.com",
+            &own,
+            "B",
+            "verify_account",
+            "source=model_test",
+            "https://accounts.google.com/ServiceLogin",
+            &["schedulable=0".to_owned()],
+            3,
+            8,
+        );
+        assert_eq!(gem_p["external_id"], "env-7");
+        assert_eq!(gem_p["node_id"], "env-7");
+        assert_eq!(gem_p["evidence_summary"], "source=model_test");
+        assert_eq!(gem_p["remediation_action"], "schedulable=0");
+        assert_eq!(gem_p["pool_active"], 3);
+        assert_eq!(gem_p["pool_total"], 8);
+        assert_eq!(gem_p["supplier_user_id"], "sup-42");
+
+        // account.recovered payload
+        let rec_p = build_recovered_event_payload(
+            "rec_claude_acc-1_200",
+            "claude",
+            "pool-a",
+            "account",
+            "acc-1",
+            Some("vm-9"),
+            Some("sup-42"),
+            Some("Acme"),
+            "operator_recovery; force_unban=true, trigger_recheck=false",
+            &["status=active".to_owned(), "schedulable=1".to_owned()],
+            6,
+            10,
+            1,
+            2,
+            false,
+            200,
+        );
+        assert_eq!(rec_p["event_type"], "account.recovered");
+        assert_eq!(rec_p["external_id"], "vm-9");
+        assert_eq!(rec_p["node_id"], "acc-1");
+        assert_eq!(rec_p["vm_id"], "vm-9");
+        assert_eq!(rec_p["remediation_action"], "status=active,schedulable=1");
+        assert_eq!(rec_p["pool_active"], 6);
+        assert_eq!(rec_p["pool_total"], 10);
+        assert_eq!(rec_p["pool_watermark"], json!({ "active": 6, "total": 10 }));
+        assert_eq!(rec_p["supplier_id"], "sup-42");
+        assert_eq!(rec_p["supplier_name"], "Acme");
+        assert_eq!(rec_p["supplier_user_id"], "sup-42");
+        assert_eq!(
+            rec_p["evidence_summary"],
+            "operator_recovery; force_unban=true, trigger_recheck=false"
+        );
+    }
+
+    #[test]
+    fn class_a_force_unban_guard_blocks_without_flag_and_allows_override() {
+        let make_row = |sev: &str| RemediationActionRow {
+            id: 1,
+            idempotency_key: "k".into(),
+            platform: "claude".into(),
+            pool: "p".into(),
+            node_type: "account".into(),
+            node_id: "acc-1".into(),
+            email_masked: "a***@b.com".into(),
+            ownership_type: "owned".into(),
+            supplier_id: None,
+            supplier_name: None,
+            severity_class: sev.into(),
+            reason_code: "account_banned".into(),
+            evidence_summary: "src".into(),
+            action_url: String::new(),
+            trigger_source: "reconciler".into(),
+            remediation_state: "open".into(),
+            actions_taken_json: json!([]),
+        };
+
+        let class_a = vec![make_row("A")];
+        let err = check_class_a_force_unban_guard(&class_a, false).unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert_eq!(err.1, "class_a_banned_requires_force_unban");
+
+        assert!(check_class_a_force_unban_guard(&class_a, true).is_ok());
+
+        let class_b = vec![make_row("B")];
+        assert!(check_class_a_force_unban_guard(&class_b, false).is_ok());
+        assert!(check_class_a_force_unban_guard(&[], false).is_ok());
     }
 }

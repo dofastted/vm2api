@@ -824,7 +824,7 @@ async fn unavailable_proxy_defers_both_model_test_and_onboarding_until_retry() {
     let limited = step(
         HealthState::new(channel),
         Source::ModelTest,
-        now - 70_000,
+        now - 610_000,
         json!({
             "model":"gemini-3-flash", "http_status":429, "retry_at_ms":reset,
             "quota_scope":{"kind":"quota_group","id":"gemini"}
@@ -833,7 +833,7 @@ async fn unavailable_proxy_defers_both_model_test_and_onboarding_until_retry() {
     let fault = step(
         limited,
         Source::Refresh,
-        now - 60_000,
+        now - 600_000,
         json!({"error_code":"gemini_proxy_unavailable"}),
     );
     *sched.health.lock() = json!(verdict(&fault, now).gemini.unwrap());
@@ -895,7 +895,7 @@ async fn token_refresh_respects_probe_windows_until_the_generation_changes() {
             ("available", false, false),
             ("initializing", false, true),
             ("restricted", true, true),
-            ("reauth_required", false, true),
+            ("reauth_required", false, false),
         ] {
             if status == "reauth_required" && op != "usage-probe" {
                 continue;
@@ -1473,4 +1473,137 @@ async fn workspace_team_skips_usage_probe_and_grant_revoked_skips_periodic_check
     assert_eq!(rep["skipped"], json!(1));
     assert_eq!(rep["checked"], json!(0));
     assert_eq!(host.calls.lock().as_slice(), ["list"]);
+}
+
+#[tokio::test]
+async fn background_skips_quarantined_disabled_and_unschedulable_envs() {
+    use vm2_gemini_admin::background::{Background, PanelProbeBackend};
+    use vm2_gemini_admin::usage_probe::ProbeBackend;
+
+    // 1. check_accounts skips quarantined verdict (e.g. account_banned) on full refresh.
+    {
+        let mut env = base_env("authorized");
+        env["models"] = json!(["gemini-3-flash"]);
+        let host = FakeHost::new(env);
+        let sched = Arc::new(Sched::default());
+        *sched.health.lock() = json!({
+            "status": "reauth_required",
+            "credential": "banned"
+        });
+        let bg = Background {
+            panel: panel(host.clone(), sched.clone()),
+        };
+        let rep = bg.check_accounts(Duration::ZERO).await;
+        assert_eq!(rep["skipped"], json!(1));
+        assert_eq!(rep["checked"], json!(0));
+        assert!(host.payload_of("refresh").is_empty());
+        assert!(host.payload_of("token-refresh").is_empty());
+    }
+
+    // 2. check_accounts skips auth_state == "disabled" and schedulable == false on full refresh.
+    {
+        let mut env = base_env("disabled");
+        env["models"] = json!(["gemini-3-flash"]);
+        let host = FakeHost::new(env);
+        let sched = Arc::new(Sched::default());
+        let bg = Background {
+            panel: panel(host.clone(), sched.clone()),
+        };
+        let rep = bg.check_accounts(Duration::ZERO).await;
+        assert_eq!(rep["skipped"], json!(1));
+        assert_eq!(rep["checked"], json!(0));
+        assert!(host.payload_of("refresh").is_empty());
+    }
+    {
+        let mut env = base_env("authorized");
+        env["models"] = json!(["gemini-3-flash"]);
+        let host = FakeHost::new(env);
+        let sched = Arc::new(Sched::default());
+        let mut deps = GeminiPanelDeps::new(host.clone(), Arc::new(NoMaint));
+        deps.loopback_post = Some(host.clone());
+        deps.loopback = Some(LoopbackTarget {
+            base_url: "http://localhost".into(),
+            api_key: "test".into(),
+        });
+        deps.test_chat_models = Some(Arc::new(Models));
+        deps.proxy_pool = Some(Arc::new(Pool));
+        deps.scheduler = sched.clone();
+        let _ = deps.prefs.patch(
+            ENV,
+            &serde_json::Map::from_iter([("schedulable".to_owned(), json!(false))]),
+        );
+        let p = Arc::new(GeminiPanel::new(deps));
+        let bg = Background { panel: p };
+        let rep = bg.check_accounts(Duration::ZERO).await;
+        assert_eq!(rep["skipped"], json!(1));
+        assert_eq!(rep["checked"], json!(0));
+        assert!(host.payload_of("refresh").is_empty());
+    }
+
+    // 3. warm_environments skips schedulable == false, disabled, and quarantined envs.
+    for case in ["disabled", "unschedulable", "quarantined"] {
+        let mut env = base_env(if case == "disabled" {
+            "disabled"
+        } else {
+            "authorized"
+        });
+        env["runtime_ready"] = json!(false);
+        env["models_discovered"] = json!(false);
+        let host = FakeHost::new(env);
+        let sched = Arc::new(Sched::default());
+        if case == "quarantined" {
+            *sched.health.lock() = json!({ "status": "reauth_required" });
+        }
+        let mut deps = GeminiPanelDeps::new(host.clone(), Arc::new(NoMaint));
+        deps.loopback_post = Some(host.clone());
+        deps.loopback = Some(LoopbackTarget {
+            base_url: "http://localhost".into(),
+            api_key: "test".into(),
+        });
+        deps.test_chat_models = Some(Arc::new(Models));
+        deps.proxy_pool = Some(Arc::new(Pool));
+        deps.scheduler = sched.clone();
+        if case == "unschedulable" {
+            let _ = deps.prefs.patch(
+                ENV,
+                &serde_json::Map::from_iter([("schedulable".to_owned(), json!(false))]),
+            );
+        }
+        let p = Arc::new(GeminiPanel::new(deps));
+        let bg = Background { panel: p };
+        let rep = bg.warm_environments().await;
+        assert_eq!(rep["skipped"], json!(1), "case={case}");
+        assert_eq!(rep["warmed"], json!(0), "case={case}");
+        assert!(host.payload_of("warm").is_empty(), "case={case}");
+    }
+
+    // 4. test_after_refresh via usage-probe skips model test when quarantined or disabled,
+    //    even if next_probe_at_ms is null.
+    for case in ["quarantined", "disabled"] {
+        let mut env = base_env(if case == "disabled" {
+            "disabled"
+        } else {
+            "authorized"
+        });
+        env["models"] = json!(["gemini-3-flash"]);
+        let host = FakeHost::new(env.clone());
+        let mut after = env.clone();
+        after["token_refreshed"] = json!(true);
+        *host.refreshed.lock() = Some(after);
+        let sched = Arc::new(Sched::default());
+        if case == "quarantined" {
+            *sched.health.lock() = json!({ "status": "reauth_required" });
+        }
+        let bg = Background {
+            panel: panel(host.clone(), sched.clone()),
+        };
+        PanelProbeBackend { bg }
+            .probe_one(&env, 30_000, false)
+            .await
+            .unwrap();
+        assert!(
+            sched.results.lock().is_empty(),
+            "usage-probe must not trigger model test on {case} env"
+        );
+    }
 }

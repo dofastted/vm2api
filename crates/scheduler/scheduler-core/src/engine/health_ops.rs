@@ -183,7 +183,7 @@ impl SchedulerEngine {
         }
         if (resp.mode == CredentialHealthMode::Enforce || host) && resp.accepted > 0 {
             if let Some(v) = self.health_tracker.verdict_for(req.node_key.as_str(), now) {
-                if v.gemini.is_some() || !resp.breaker_tripped {
+                if !resp.breaker_tripped {
                     self.apply_health_verdict_to_node(req.node_key.as_str(), &v);
                 }
             }
@@ -201,6 +201,18 @@ impl SchedulerEngine {
             .health_tracker
             .credential_replaced_request(&req, &self.delta_ring, now);
         if self.health_tracker.uses_gemini_model_test(&req.node_key) {
+            if let Some(rt) = self.nodes.get(&req.node_key) {
+                let mut st = rt.inner.lock();
+                st.permanent_unschedulable = false;
+                st.permanent_reason = None;
+                st.dataplane_locked_unschedulable = false;
+                st.node_cooldown_until_ms = 0;
+                st.node_cooldown_reason = None;
+                st.c_class_backoff_step = 0;
+                st.first_byte_timeout_streak = 0;
+                st.gemini_recheck = None;
+                st.sync_fast(&rt.fast);
+            }
             if let Some(v) = self.health_tracker.verdict_for(&req.node_key, now) {
                 self.apply_health_verdict_to_node(&req.node_key, &v);
             }
@@ -278,7 +290,31 @@ impl SchedulerEngine {
                 legacy_sched,
                 legacy_reason,
             );
-            if let Some(ref v) = outcome.verdict
+            if outcome.quarantine_suppressed {
+                if let Some(rt) = self.nodes.get(&lease.node_key) {
+                    let mut st = rt.inner.lock();
+                    let until = now.saturating_add(health::ANTI_AVALANCHE_BREAK_MS);
+                    if st.node_cooldown_until_ms <= now || until >= st.node_cooldown_until_ms {
+                        st.node_cooldown_until_ms = until;
+                        st.node_cooldown_reason =
+                            Some(CompactString::const_new("fleet_breaker_transient"));
+                    }
+                    st.sync_fast(&rt.fast);
+                }
+                self.events.emit(
+                    SchedulerEventKind::NodeCooldown,
+                    Some(lease.resolved_pool_id.clone()),
+                    Some(lease.node_key.clone()),
+                    Some(lease.request_id.clone()),
+                    Some(format!(
+                        "gemini_host_fleet_breaker_transient dur_ms={}",
+                        health::ANTI_AVALANCHE_BREAK_MS
+                    )),
+                );
+                return FailureVerdict::Recorded;
+            }
+            if !outcome.breaker_tripped
+                && let Some(ref v) = outcome.verdict
                 && matches!(
                     v.credential,
                     credential_health::CredentialState::Banned
@@ -305,15 +341,38 @@ impl SchedulerEngine {
                 );
                 return FailureVerdict::Recorded;
             }
-            let is_c_class = health::is_c_class_soft_backoff_failure(lease.node_type, failure)
-                || matches!(
-                    eff_class,
-                    ErrorClass::RateLimit429 | ErrorClass::Overloaded529
-                );
+            let is_c_class = health::is_c_class_soft_backoff_failure(lease.node_type, failure);
             if is_c_class && let Some(rt) = self.nodes.get(&lease.node_key) {
-                health::apply_c_class_stepped_backoff(lease, failure, &rt, &self.events, now);
+                let is_last_dispatchable = !lease.is_probe_one
+                    && health::is_last_dispatchable_node_in_pool(
+                        lease,
+                        Some(snap),
+                        &self.nodes,
+                        now,
+                    );
+                health::apply_c_class_stepped_backoff(
+                    lease,
+                    failure,
+                    &rt,
+                    &self.events,
+                    now,
+                    is_last_dispatchable,
+                );
+            } else if matches!(
+                eff_class,
+                ErrorClass::RateLimit429 | ErrorClass::Overloaded529
+            ) {
+                health::apply_gemini_host_model_rate_limit_cooldown(
+                    lease,
+                    failure,
+                    eff_class,
+                    Some(snap),
+                    &self.nodes,
+                    &self.events,
+                    now,
+                );
             }
-            if failure.http_status != 400 && !lease.is_ephemeral_probe {
+            if !is_c_class && failure.http_status != 400 && !lease.is_ephemeral_probe {
                 if let Some(rt) = self.nodes.get(&lease.node_key) {
                     let mut st = rt.inner.lock();
                     if st.gemini_health.as_ref().is_some_and(|h| h.available()) {
@@ -854,13 +913,24 @@ impl SchedulerEngine {
             {
                 self.apply_health_verdict_to_node(&req.node_key, &v);
             }
-        } else if !self.health_tracker.uses_gemini_model_test(&req.node_key) {
+        } else {
+            let clear_ban = req.clear_ban || req.permanent_only;
             let _ = self.health_tracker.clear_recoverable_node(
                 &req.node_key,
-                req.clear_ban || req.permanent_only,
+                clear_ban,
                 &self.delta_ring,
                 now,
             );
+            if clear_ban {
+                let _ = self
+                    .health_tracker
+                    .manual_unban_node(&req.node_key, &self.delta_ring, now);
+            }
+            if self.health_tracker.uses_gemini_model_test(&req.node_key)
+                && let Some(v) = self.health_tracker.verdict_for(&req.node_key, now)
+            {
+                self.apply_health_verdict_to_node(&req.node_key, &v);
+            }
         }
         if resp.cleared_cooldowns > 0 {
             self.persistence_wake.notify_one();

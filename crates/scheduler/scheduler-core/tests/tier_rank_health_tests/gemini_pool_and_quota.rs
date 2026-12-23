@@ -12,14 +12,19 @@ pub(super) async fn gemini_first_byte_timeouts_never_ban_cool_or_unschedule_the_
     let mut g1 = node_cfg("gemini_env:g1", "g1", 9, 10, 64, 64);
     g1.node_type = NodeType::GeminiEnv;
     g1.provider = Provider::Google;
+    let mut g2 = node_cfg("gemini_env:g2", "g2", 5, 10, 64, 64);
+    g2.node_type = NodeType::GeminiEnv;
+    g2.provider = Provider::Google;
     let mut m1 = member("gemini_env:g1", "g1", MemberRole::Active, 1);
     m1.node_type = NodeType::GeminiEnv;
+    let mut m2 = member("gemini_env:g2", "g2", MemberRole::Active, 2);
+    m2.node_type = NodeType::GeminiEnv;
     let pool = PoolConfig {
         id: CompactString::const_new("p_gem_fb"),
         queue_wait_ms: 0,
         session_sticky_enabled: true,
         session_ttl_seconds: 3600,
-        members: vec![m1],
+        members: vec![m1, m2],
         ..Default::default()
     };
     let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
@@ -29,7 +34,7 @@ pub(super) async fn gemini_first_byte_timeouts_never_ban_cool_or_unschedule_the_
         config_version: Some(1),
         config_snapshot: ConfigSnapshot {
             config_version: 1,
-            nodes: vec![g1],
+            nodes: vec![g1, g2],
             pools: vec![pool],
             ..Default::default()
         },
@@ -638,7 +643,10 @@ pub(super) async fn gemini_business_403_requests_one_recheck_without_penalty() {
 
 pub(super) async fn gemini_health_explicit_403_survives_drain_and_hydration() {
     let eng = gemini_host();
-    model_result(&eng, 403, "PERMISSION_DENIED");
+    // 3 consecutive non-edge PERMISSION_DENIED 403s on ModelTest escalate to Reauth and persist.
+    for _ in 0..3 {
+        model_result(&eng, 403, "PERMISSION_DENIED");
+    }
     let batch = eng.drain_persistence(DrainRequest::default()).unwrap();
     assert_eq!(batch.credential_health_upserts.len(), 1);
     assert!(batch.penalty_upserts.is_empty());
@@ -652,7 +660,7 @@ pub(super) async fn gemini_health_explicit_403_survives_drain_and_hydration() {
     assert!(!live.nodes[0].schedulable);
     assert_eq!(
         live.nodes[0].unschedulable_reason.as_deref(),
-        Some("PERMISSION_DENIED")
+        Some("reauth_required")
     );
     let mut request = gemini_health_req("diagnostic");
     request.is_admin_diagnostic = true;
@@ -1975,10 +1983,15 @@ pub(super) async fn gemini_control_plane_shared_quota_and_reset_7d_applies_until
 
 pub(super) async fn gemini_host_c_class_stepped_backoff_and_ab_quarantine_skips_recheck() {
     let clock = Arc::new(ManualClock::new(BAN_T0));
-    let mut config = gemini_health_pool(&["a"]).config_snapshot().raw.clone();
+    let mut config = gemini_health_pool(&["a", "b"]).config_snapshot().raw.clone();
+    config.nodes[0].weight_tier = 9;
+    config.nodes[1].weight_tier = 5;
     config
         .gemini_turn_bindings
         .insert("gemini_env:a".into(), GeminiTurnBinding::default());
+    config
+        .gemini_turn_bindings
+        .insert("gemini_env:b".into(), GeminiTurnBinding::default());
     config.pools[0].session_sticky_enabled = true;
     config.pools[0].session_ttl_seconds = 3600;
     let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
@@ -1990,6 +2003,13 @@ pub(super) async fn gemini_host_c_class_stepped_backoff_and_ab_quarantine_skips_
         ..Default::default()
     });
     model_result(&eng, 200, "");
+    eng.observe_health(HealthObserveRequest {
+        node_key: "gemini_env:b".into(),
+        source: "model_test".into(),
+        http_status: Some(200),
+        raw_json: Some(serde_json::json!({"model":"gemini-2.5-pro"})),
+        ..Default::default()
+    });
 
     // Bind sticky session on gemini_env:a
     let mut prime_req = gemini_health_req("prime");
@@ -2064,4 +2084,395 @@ pub(super) async fn gemini_host_c_class_stepped_backoff_and_ab_quarantine_skips_
     let live = eng.live_snapshot();
     assert!(!live.nodes[0].schedulable);
     assert!(live.nodes[0].permanent_unschedulable);
+}
+
+pub(super) async fn gemini_host_fleet_breaker_suppresses_quarantine_and_applies_short_transient_cooldown() {
+    let clock = Arc::new(ManualClock::new(BAN_T0));
+    let ids = ["n1", "n2", "n3", "n4", "n5", "n6", "n7"];
+    let mut config = gemini_health_pool(&ids).config_snapshot().raw.clone();
+    for id in ids {
+        config.gemini_turn_bindings.insert(
+            CompactString::from(format!("gemini_env:{id}")),
+            GeminiTurnBinding::default(),
+        );
+    }
+    config.credential_health.gemini = CredentialHealthMode::Enforce;
+    let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: "breaker-gem".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: config,
+        ..Default::default()
+    });
+    for id in ids {
+        eng.observe_health(HealthObserveRequest {
+            node_key: format!("gemini_env:{id}").into(),
+            source: "model_test".into(),
+            http_status: Some(200),
+            raw_json: Some(serde_json::json!({"model":"gemini-2.5-pro"})),
+            ..Default::default()
+        });
+    }
+    clock.advance_ms(100);
+
+    // Trip Gemini FleetBreaker (> 5 distinct nodes entering quarantine via Reauth/Verify/Ban)
+    for id in ["n1", "n2", "n3", "n4", "n5", "n6"] {
+        let resp = eng.observe_health(HealthObserveRequest {
+            node_key: format!("gemini_env:{id}").into(),
+            source: "model_test".into(),
+            http_status: Some(403),
+            upstream_reason: Some("VALIDATION_REQUIRED".into()),
+            raw_json: Some(serde_json::json!({"model":"gemini-2.5-pro"})),
+            ..Default::default()
+        });
+        if id == "n6" {
+            assert!(resp.breaker_tripped, "6th quarantine incident must trip Gemini FleetBreaker");
+            assert_eq!(resp.accepted, 0, "tripping node must be protected from quarantine");
+        }
+    }
+
+    // 7th node gets TOS_VIOLATION on inference while breaker is tripped:
+    // MUST NOT quarantine or set permanent_unschedulable; MUST apply short 15s transient cooldown.
+    let mut r = gemini_health_req("n7_tos");
+    r.is_admin_diagnostic = true;
+    r.pin_node_key = Some("gemini_env:n7".into());
+    let lease = eng.acquire(r).await.unwrap();
+    assert_eq!(lease.selected_node.node_key, "gemini_env:n7");
+    let now = clock.now_ms();
+    eng.release(ReleaseRequest {
+        lease_id: lease.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(403),
+        error_class: Some(ErrorClass::PermanentBan),
+        error_signature: Some("gemini_account_suspended".to_owned()),
+        upstream_reason: Some("TOS_VIOLATION".into()),
+        ..Default::default()
+    });
+    let (cd_until, _, perm, _) = eng.node_health_snapshot("gemini_env:n7");
+    assert!(!perm, "FleetBreaker must prevent permanent_unschedulable on GeminiHost");
+    assert_eq!(
+        cd_until,
+        now + 15_000,
+        "FleetBreaker-suppressed quarantine must downgrade to 15s transient cooldown"
+    );
+    let n7 = eng
+        .live_snapshot()
+        .nodes
+        .into_iter()
+        .find(|n| n.node_key == "gemini_env:n7")
+        .unwrap();
+    assert!(!n7.permanent_unschedulable);
+    assert!(eng.gemini_recheck_model("gemini_env:n7").is_none());
+}
+
+pub(super) async fn gemini_host_unbrick_via_credential_replaced_unrest_and_generation_change() {
+    let clock = Arc::new(ManualClock::new(BAN_T0));
+    let mut config = gemini_health_pool(&["a"]).config_snapshot().raw.clone();
+    config.gemini_turn_bindings.insert(
+        "gemini_env:a".into(),
+        GeminiTurnBinding {
+            credential_generation: Some("gen-1".to_owned()),
+            ..Default::default()
+        },
+    );
+    let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: "unbrick".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: config.clone(),
+        ..Default::default()
+    });
+    let model_ok = |cred_gen: &str| {
+        eng.observe_health(HealthObserveRequest {
+            node_key: "gemini_env:a".into(),
+            source: "model_test".into(),
+            http_status: Some(200),
+            raw_json: Some(serde_json::json!({
+                "model": "gemini-2.5-pro",
+                "credential_generation": cred_gen
+            })),
+            ..Default::default()
+        });
+    };
+    model_ok("gen-1");
+    clock.advance_ms(100);
+
+    async fn ban_node(eng: &SchedulerEngine, clock: &ManualClock, rid: &str) {
+        let lease = eng.acquire(gemini_health_req(rid)).await.unwrap();
+        eng.release(ReleaseRequest {
+            lease_id: lease.lease_id,
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(403),
+            error_class: Some(ErrorClass::PermanentBan),
+            error_signature: Some("gemini_account_suspended".to_owned()),
+            upstream_reason: Some("TOS_VIOLATION".into()),
+            ..Default::default()
+        });
+        clock.advance_ms(100);
+        let live = eng.live_snapshot();
+        assert!(live.nodes[0].permanent_unschedulable);
+        assert!(!live.nodes[0].schedulable);
+    }
+
+    // Path 1: credential_replaced clears permanent_unschedulable and cooldowns
+    ban_node(&eng, &clock, "ban1").await;
+    eng.credential_replaced(HealthCredentialReplacedRequest {
+        node_key: "gemini_env:a".into(),
+        ..Default::default()
+    });
+    assert!(!eng.live_snapshot().nodes[0].permanent_unschedulable);
+    model_ok("gen-1");
+    clock.advance_ms(100);
+    assert!(eng.live_snapshot().nodes[0].schedulable);
+
+    // Path 2: unrest(clear_ban=true) clears permanent_unschedulable and syncs gemini_health
+    ban_node(&eng, &clock, "ban2").await;
+    eng.unrest(UnrestRequest {
+        node_key: "gemini_env:a".into(),
+        clear_ban: true,
+        ..Default::default()
+    });
+    clock.advance_ms(100);
+    let live2 = eng.live_snapshot();
+    assert!(!live2.nodes[0].permanent_unschedulable);
+    assert!(live2.nodes[0].schedulable, "unrest(clear_ban=true) must make GeminiHost schedulable again");
+
+    // Path 3: credential_generation change in topology reload clears permanent_unschedulable
+    ban_node(&eng, &clock, "ban3").await;
+    let mut config2 = config.clone();
+    config2.config_version = 2;
+    config2.gemini_turn_bindings.insert(
+        "gemini_env:a".into(),
+        GeminiTurnBinding {
+            credential_generation: Some("gen-2".to_owned()),
+            ..Default::default()
+        },
+    );
+    eng.sync_config(ConfigSyncRequest {
+        config_version: 2,
+        config_snapshot: config2,
+    });
+    assert!(
+        !eng.live_snapshot().nodes[0].permanent_unschedulable,
+        "credential_generation change must clear permanent_unschedulable"
+    );
+    model_ok("gen-2");
+    assert!(eng.live_snapshot().nodes[0].schedulable);
+}
+
+pub(super) async fn gemini_host_429_529_model_scoped_and_c_class_anti_avalanche_and_no_recheck() {
+    let clock = Arc::new(ManualClock::new(BAN_T0));
+    let mut config = gemini_health_pool(&["a", "b"]).config_snapshot().raw.clone();
+    config.nodes[0].weight_tier = 9;
+    config.nodes[1].weight_tier = 5;
+    config
+        .gemini_turn_bindings
+        .insert("gemini_env:a".into(), GeminiTurnBinding::default());
+    config
+        .gemini_turn_bindings
+        .insert("gemini_env:b".into(), GeminiTurnBinding::default());
+    let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: "gem-p1-2".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: config,
+        ..Default::default()
+    });
+    model_result(&eng, 200, "");
+    eng.observe_health(HealthObserveRequest {
+        node_key: "gemini_env:b".into(),
+        source: "model_test".into(),
+        http_status: Some(200),
+        raw_json: Some(serde_json::json!({"model":"gemini-2.5-pro"})),
+        ..Default::default()
+    });
+
+    // 1. 429 on gemini-2.5-pro on node a must apply model-scoped cooldown, NOT node cooldown,
+    //    so gemini-2.5-flash on node a remains immediately dispatchable!
+    let mut pro_req = gemini_health_req("pro_429");
+    pro_req.quota_group = None;
+    let lease_pro = eng.acquire(pro_req).await.unwrap();
+    assert_eq!(lease_pro.selected_node.node_key, "gemini_env:a");
+    eng.release(ReleaseRequest {
+        lease_id: lease_pro.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(ErrorClass::RateLimit429),
+        ..Default::default()
+    });
+    let (cd_until, _, _, _) = eng.node_health_snapshot("gemini_env:a");
+    assert_eq!(cd_until, 0, "429 on GeminiHost must NOT set node-wide cooldown");
+    let mut flash_req = gemini_health_req("flash_ok");
+    flash_req.model = CompactString::const_new("gemini-2.5-flash");
+    flash_req.quota_group = None;
+    let lease_flash = eng.acquire(flash_req).await.unwrap();
+    assert_eq!(
+        lease_flash.selected_node.node_key, "gemini_env:a",
+        "gemini-2.5-flash must still land on higher-tier node a"
+    );
+    release_ok(&eng, &lease_flash.lease_id);
+    model_result(&eng, 200, "");
+
+    // 2. C-class transient failures must NOT set gemini_recheck
+    for (sig, class, status) in [
+        ("first_byte_timeout", ErrorClass::Timeout, 504),
+        ("gemini_admission_unavailable", ErrorClass::KernelBusy, 503),
+        ("gemini_submission_uncertain", ErrorClass::Server5xx, 503),
+        ("gemini_environment_warming", ErrorClass::KernelBusy, 503),
+    ] {
+        let mut r = gemini_health_req(&format!("c_{sig}"));
+        r.is_admin_diagnostic = true;
+        r.pin_node_key = Some("gemini_env:a".into());
+        let lease = eng.acquire(r).await.unwrap();
+        eng.release(ReleaseRequest {
+            lease_id: lease.lease_id,
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(status),
+            error_class: Some(class),
+            error_signature: Some(sig.to_owned()),
+            ..Default::default()
+        });
+        assert!(
+            eng.gemini_recheck_model("gemini_env:a").is_none(),
+            "C-class failure {sig} must NOT set gemini_recheck"
+        );
+        clock.advance_ms(700_000);
+    }
+
+    // 3. Single-node pool (last dispatchable node): C-class backoff capped at 15s (ANTI_AVALANCHE_BREAK_MS)
+    let clock2 = Arc::new(ManualClock::new(BAN_T0));
+    let mut single_cfg = gemini_health_pool(&["a"]).config_snapshot().raw.clone();
+    single_cfg
+        .gemini_turn_bindings
+        .insert("gemini_env:a".into(), GeminiTurnBinding::default());
+    let eng_single = SchedulerEngine::with_clock(EngineOptions::default(), clock2.clone());
+    eng_single.bootstrap(BootstrapRequest {
+        controller_epoch: "single-c".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: single_cfg,
+        ..Default::default()
+    });
+    model_result(&eng_single, 200, "");
+    for i in 0..4 {
+        let lease = eng_single
+            .acquire(gemini_health_req(&format!("single_c_{i}")))
+            .await
+            .unwrap();
+        let now = clock2.now_ms();
+        eng_single.release(ReleaseRequest {
+            lease_id: lease.lease_id,
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(503),
+            error_class: Some(ErrorClass::KernelBusy),
+            error_signature: Some("gemini_admission_unavailable".to_owned()),
+            ..Default::default()
+        });
+        let (cd_until, _, _, _) = eng_single.node_health_snapshot("gemini_env:a");
+        assert_eq!(
+            cd_until,
+            now + 15_000,
+            "last dispatchable node C-class step {i} must cap at ANTI_AVALANCHE_BREAK_MS (15s)"
+        );
+        clock2.advance_ms(15_001);
+    }
+}
+
+pub(super) async fn c_class_soft_failure_skips_quality_penalty_and_probe_one_skips_fb_streak() {
+    let clock = Arc::new(ManualClock::new(BAN_T0));
+    let mut g1 = node_cfg("gemini_env:g1", "g1", 9, 10, 64, 64);
+    g1.node_type = NodeType::GeminiEnv;
+    g1.provider = Provider::Google;
+    let mut g2 = node_cfg("gemini_env:g2", "g2", 5, 10, 64, 64);
+    g2.node_type = NodeType::GeminiEnv;
+    g2.provider = Provider::Google;
+    let mut m1 = member("gemini_env:g1", "g1", MemberRole::Active, 1);
+    m1.node_type = NodeType::GeminiEnv;
+    let mut m2 = member("gemini_env:g2", "g2", MemberRole::Active, 2);
+    m2.node_type = NodeType::GeminiEnv;
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_p2_5"),
+        queue_wait_ms: 0,
+        members: vec![m1, m2],
+        ..Default::default()
+    };
+    let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![g1, g2],
+            pools: vec![pool],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    // Seed quality with 1 ok turn
+    let mut r = req("ok1", "p_p2_5", "gemini-2.5-pro", "s1");
+    r.model_family = ModelFamily::Gemini;
+    r.protocol = CompactString::const_new("gemini");
+    let l1 = eng.acquire(r.clone()).await.unwrap();
+    assert_eq!(l1.selected_node.node_key, "gemini_env:g1");
+    release_ok(&eng, &l1.lease_id);
+
+    // Release with C-class soft failure -> quality samples & error_rate_ewma must NOT change
+    r.request_id = "fb_q".into();
+    let l2 = eng.acquire(r.clone()).await.unwrap();
+    let q_before = l2.explain.quality.clone().expect("quality seeded by ok1");
+    assert_eq!(q_before.samples, 1);
+    eng.release(ReleaseRequest {
+        lease_id: l2.lease_id,
+        outcome: ReleaseOutcome::Timeout,
+        http_status: Some(504),
+        error_class: Some(ErrorClass::Timeout),
+        error_signature: Some("first_byte_timeout".to_owned()),
+        ..Default::default()
+    });
+
+    // Put both nodes in cooldown so next acquire is a probe_one lease on g1;
+    // first acquire on g1 also lets us inspect quality after the C-class soft failure.
+    r.request_id = "cool_g1".into();
+    let lg1 = eng.acquire(r.clone()).await.unwrap();
+    assert_eq!(lg1.selected_node.node_key, "gemini_env:g1");
+    let q_after = lg1.explain.quality.clone().expect("quality still present");
+    assert_eq!(
+        q_after.samples, q_before.samples,
+        "C-class soft failure must NOT record a quality failure sample"
+    );
+    assert_eq!(
+        q_after.error_rate_ewma, q_before.error_rate_ewma,
+        "C-class soft failure must NOT penalize node error_rate_ewma"
+    );
+    release_err(&eng, &lg1.lease_id, ErrorClass::RateLimit429, 429, Some(30));
+    r.request_id = "cool_g2".into();
+    let lg2 = eng.acquire(r.clone()).await.unwrap();
+    assert_eq!(lg2.selected_node.node_key, "gemini_env:g2");
+    release_err(&eng, &lg2.lease_id, ErrorClass::RateLimit429, 429, Some(60));
+    clock.advance_ms(2_000);
+
+    // Acquire probe_one on g1 (soonest expiring cooldown); failing probe_one with first_byte_timeout
+    // must NOT increment first_byte_timeout_streak (still < 2) or add node cooldown.
+    r.request_id = "probe_fb".into();
+    let lp = eng.acquire(r).await.unwrap();
+    assert_eq!(lp.selected_node.node_key, "gemini_env:g1");
+    let (cd_before, _, _, _) = eng.node_health_snapshot("gemini_env:g1");
+    eng.release(ReleaseRequest {
+        lease_id: lp.lease_id,
+        outcome: ReleaseOutcome::Timeout,
+        http_status: Some(504),
+        error_class: Some(ErrorClass::Timeout),
+        error_signature: Some("first_byte_timeout".to_owned()),
+        ..Default::default()
+    });
+    let (cd_after, _, _, _) = eng.node_health_snapshot("gemini_env:g1");
+    assert_eq!(
+        cd_after, cd_before,
+        "probe_one first_byte_timeout must NOT increment streak (still < 2) or add node cooldown"
+    );
 }

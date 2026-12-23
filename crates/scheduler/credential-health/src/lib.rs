@@ -264,9 +264,11 @@ pub fn apply(mut state: HealthState, observation: Observation, now_ms: u64) -> T
             code,
             AccountBanned
                 | CredentialRevoked
+                | BanSuspected
                 | VerifyAccount
                 | Reauth
                 | LocationUnsupported
+                | ClientUnsupported
                 | AccountIneligible
                 | AuthRejected
                 | InferenceSucceeded
@@ -445,7 +447,7 @@ pub fn reset_for_new_credential(
 /// Explicit operator unban clearing `AccountBanned` or `BanSuspected` (ordinary inference/refresh cannot).
 pub fn manual_unban(mut state: HealthState, observed_at_ms: u64, now_ms: u64) -> Transition {
     let mut events = Vec::new();
-    if state.channel == Channel::GeminiHost || observed_at_ms > now_ms || now_ms > MAX_WIRE_MS {
+    if observed_at_ms > now_ms || now_ms > MAX_WIRE_MS {
         return Transition { state, events };
     }
     let key = (Axis::Credential, Scope::Account);
@@ -504,7 +506,7 @@ pub fn clear_recoverable(
     now_ms: u64,
 ) -> Transition {
     let mut events = Vec::new();
-    if state.channel == Channel::GeminiHost || observed_at_ms > now_ms || now_ms > MAX_WIRE_MS {
+    if observed_at_ms > now_ms || now_ms > MAX_WIRE_MS {
         return Transition { state, events };
     }
     state
@@ -894,7 +896,14 @@ fn accept(
     entry.strike_timestamps_ms.clear();
     entry.strike_threshold = 0;
     entry.strike_window_ms = 0;
-    state.auth_403_strikes.clear();
+    if axis == Axis::Credential
+        || matches!(
+            signal.code,
+            InferenceSucceeded | CredentialValidated | CredentialReplaced
+        )
+    {
+        state.auth_403_strikes.clear();
+    }
     push_history(&mut entry.history, evidence);
     events.push(Accepted {
         axis,

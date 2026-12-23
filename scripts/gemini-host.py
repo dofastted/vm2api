@@ -2,6 +2,7 @@ import argparse
 import base64
 import codecs
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import errno
 import fcntl
 import grp
@@ -13844,6 +13845,10 @@ class Host:
             return self.usage_probe_request(body, locked=False)
         if operation == "token-refresh":
             return self.token_refresh_request(body, locked=False)
+        if operation in ("list-orphan-dirs", "list_orphan_dirs"):
+            return self.list_orphan_dirs(body)
+        if operation in ("reap-orphan-dirs", "reap_orphan_dirs"):
+            return self.reap_orphan_dirs(body)
         if operation == "onboarding-step":
             # Takes the lock only around its own state reads/writes (long network work), and
             # holds the shared maintenance lock like every mutating operation.
@@ -14077,80 +14082,138 @@ class Host:
                 continue
         return total
 
-    def _check_dir_active_processes(self, identifier, path):
-        path_str = os.fspath(path)
-        path_prefix = path_str.rstrip(os.sep) + os.sep
-        pids = set()
-        has_active = False
-
-        def _extract_pid(obj):
-            if obj is None:
-                return None
-            if isinstance(obj, int) and obj > 0:
-                return obj
-            proc = getattr(obj, "process", None)
-            if proc is not None:
-                poll = getattr(proc, "poll", None)
-                if callable(poll):
-                    try:
-                        if poll() is not None:
-                            return None
-                    except Exception:
-                        pass
-                pid = getattr(proc, "pid", None)
-                if isinstance(pid, int) and pid > 0:
-                    return pid
-            pid = getattr(obj, "pid", None)
-            if isinstance(pid, int) and pid > 0:
-                return pid
+    @staticmethod
+    def _extract_runtime_pid(obj):
+        if obj is None:
             return None
-
-        # 1. Internal Host runtime maps: runs, native_sessions, daemon_shards, terminals
-        run_entry = (getattr(self, "runs", None) or {}).get(identifier)
-        if isinstance(run_entry, dict) and run_entry.get("process") is not None:
-            proc = run_entry["process"]
+        if isinstance(obj, int) and obj > 0:
+            return obj
+        proc = getattr(obj, "process", None)
+        if proc is not None:
             poll = getattr(proc, "poll", None)
-            alive = True
             if callable(poll):
                 try:
-                    alive = poll() is None
+                    if poll() is not None:
+                        return None
                 except Exception:
+                    pass
+            pid = getattr(proc, "pid", None)
+            if isinstance(pid, int) and pid > 0:
+                return pid
+        pid = getattr(obj, "pid", None)
+        if isinstance(pid, int) and pid > 0:
+            return pid
+        return None
+
+    def _snapshot_orphan_guard_state(self):
+        lock = getattr(self, "lock", None)
+        ctx = lock if lock is not None else contextlib.nullcontext()
+        with ctx:
+            known_ids = set((getattr(self, "environments", None) or {}).keys())
+            internal_active = {}
+
+            for ident, run_entry in (getattr(self, "runs", None) or {}).items():
+                if isinstance(run_entry, dict) and run_entry.get("process") is not None:
+                    proc = run_entry["process"]
+                    poll = getattr(proc, "poll", None)
                     alive = True
-            if alive:
+                    if callable(poll):
+                        try:
+                            alive = poll() is None
+                        except Exception:
+                            alive = True
+                    if alive:
+                        pids = internal_active.setdefault(ident, set())
+                        pid = getattr(proc, "pid", None)
+                        if isinstance(pid, int) and pid > 0:
+                            pids.add(pid)
+
+            for ident, native_session in (getattr(self, "native_sessions", None) or {}).items():
+                if native_session is not None:
+                    pids = internal_active.setdefault(ident, set())
+                    pid = self._extract_runtime_pid(native_session)
+                    if pid is not None:
+                        pids.add(pid)
+
+            for ident, terminal in (getattr(self, "terminals", None) or {}).items():
+                if terminal is not None:
+                    pids = internal_active.setdefault(ident, set())
+                    pid = self._extract_runtime_pid(terminal)
+                    if pid is not None:
+                        pids.add(pid)
+
+            for shard in (getattr(self, "daemon_shards", None) or {}).values():
+                shard_pid = self._extract_runtime_pid(shard)
+                for attr in ("members", "accounts"):
+                    coll = getattr(shard, attr, None)
+                    if coll is None:
+                        continue
+                    for ident in coll:
+                        pids = internal_active.setdefault(ident, set())
+                        if shard_pid is not None:
+                            pids.add(shard_pid)
+
+            return known_ids, internal_active
+
+    def _recheck_orphan_candidate_locked(self, identifier):
+        lock = getattr(self, "lock", None)
+        ctx = lock if lock is not None else contextlib.nullcontext()
+        with ctx:
+            if identifier in (getattr(self, "environments", None) or {}):
+                return "in_environments", []
+            has_active = False
+            pids = set()
+
+            run_entry = (getattr(self, "runs", None) or {}).get(identifier)
+            if isinstance(run_entry, dict) and run_entry.get("process") is not None:
+                proc = run_entry["process"]
+                poll = getattr(proc, "poll", None)
+                alive = True
+                if callable(poll):
+                    try:
+                        alive = poll() is None
+                    except Exception:
+                        alive = True
+                if alive:
+                    has_active = True
+                    pid = getattr(proc, "pid", None)
+                    if isinstance(pid, int) and pid > 0:
+                        pids.add(pid)
+
+            native_session = (getattr(self, "native_sessions", None) or {}).get(identifier)
+            if native_session is not None:
                 has_active = True
-                pid = getattr(proc, "pid", None)
-                if isinstance(pid, int) and pid > 0:
-                    pids.add(pid)
-
-        native_session = (getattr(self, "native_sessions", None) or {}).get(identifier)
-        if native_session is not None:
-            has_active = True
-            pid = _extract_pid(native_session)
-            if pid is not None:
-                pids.add(pid)
-
-        terminal = (getattr(self, "terminals", None) or {}).get(identifier)
-        if terminal is not None:
-            has_active = True
-            pid = _extract_pid(terminal)
-            if pid is not None:
-                pids.add(pid)
-
-        for shard in (getattr(self, "daemon_shards", None) or {}).values():
-            members = getattr(shard, "members", None)
-            accounts = getattr(shard, "accounts", None)
-            in_shard = (
-                (members is not None and identifier in members)
-                or (accounts is not None and identifier in accounts)
-            )
-            if in_shard:
-                has_active = True
-                pid = _extract_pid(shard)
+                pid = self._extract_runtime_pid(native_session)
                 if pid is not None:
                     pids.add(pid)
 
-        # 2. Linux /proc scan for cmdline or cwd referencing the orphan dir
-        proc_root = Path("/proc")
+            terminal = (getattr(self, "terminals", None) or {}).get(identifier)
+            if terminal is not None:
+                has_active = True
+                pid = self._extract_runtime_pid(terminal)
+                if pid is not None:
+                    pids.add(pid)
+
+            for shard in (getattr(self, "daemon_shards", None) or {}).values():
+                members = getattr(shard, "members", None)
+                accounts = getattr(shard, "accounts", None)
+                if (members is not None and identifier in members) or (
+                    accounts is not None and identifier in accounts
+                ):
+                    has_active = True
+                    pid = self._extract_runtime_pid(shard)
+                    if pid is not None:
+                        pids.add(pid)
+
+            if has_active:
+                return "active_process", sorted(pids)
+            return None, []
+
+    @staticmethod
+    def _scan_proc_active_pids(identifier, path, proc_root=Path("/proc")):
+        path_str = os.fspath(path)
+        path_prefix = path_str.rstrip(os.sep) + os.sep
+        pids = set()
         self_pid = os.getpid()
         if proc_root.is_dir():
             try:
@@ -14182,12 +14245,17 @@ class Host:
                             except OSError:
                                 pass
                         if matched:
-                            has_active = True
                             pids.add(pid)
+        return sorted(pids)
 
-        return has_active, sorted(pids)
+    def _check_dir_active_processes(self, identifier, path):
+        reason, internal_pids = self._recheck_orphan_candidate_locked(identifier)
+        proc_pids = self._scan_proc_active_pids(identifier, path)
+        has_active = (reason == "active_process") or bool(proc_pids)
+        return has_active, sorted(set(internal_pids) | set(proc_pids))
 
     def list_orphan_dirs(self, params=None):
+        known_ids, internal_active = self._snapshot_orphan_guard_state()
         orphans = []
         base_dir = Path(self.directory)
         if base_dir.is_dir():
@@ -14198,7 +14266,7 @@ class Host:
             for entry in entries:
                 if not entry.name.startswith("gemini-"):
                     continue
-                if entry.name in self.environments:
+                if entry.name in known_ids:
                     continue
                 try:
                     if entry.is_symlink() or not entry.is_dir():
@@ -14206,7 +14274,10 @@ class Host:
                     st = entry.stat()
                 except OSError:
                     continue
-                has_active, active_pids = self._check_dir_active_processes(entry.name, entry)
+                internal_pids = internal_active.get(entry.name)
+                proc_pids = self._scan_proc_active_pids(entry.name, entry)
+                has_active = (internal_pids is not None) or bool(proc_pids)
+                active_pids = sorted((internal_pids or set()) | set(proc_pids))
                 orphans.append(
                     {
                         "id": entry.name,
@@ -14246,6 +14317,7 @@ class Host:
         else:
             snapshot_dir = Path(self.directory) / ".reaper-snapshots"
 
+        known_ids, _ = self._snapshot_orphan_guard_state()
         listing = self.list_orphan_dirs({})
         orphans = listing["orphans"]
         skipped = []
@@ -14253,7 +14325,7 @@ class Host:
 
         if requested_set is not None:
             for req_id in sorted(requested_set):
-                if req_id in self.environments:
+                if req_id in known_ids:
                     skipped.append(
                         {
                             "id": req_id,
@@ -14266,7 +14338,7 @@ class Host:
             item_id = item["id"]
             if requested_set is not None and item_id not in requested_set:
                 continue
-            if item_id in self.environments:
+            if item_id in known_ids:
                 skipped.append({**item, "reason": "in_environments"})
                 continue
             if item["has_active_process"]:
@@ -14297,7 +14369,7 @@ class Host:
                     "action": "reap_orphan_dirs",
                     "dry_run": False,
                     "directory": str(self.directory),
-                    "environments_count": len(self.environments),
+                    "environments_count": len(known_ids),
                     "candidates": eligible,
                     "skipped": skipped,
                 },
@@ -14306,16 +14378,18 @@ class Host:
             for item in eligible:
                 item_id = item["id"]
                 item_path = Path(item["path"])
-                if item_id in self.environments:
+                proc_pids = self._scan_proc_active_pids(item_id, item_path)
+                reason, internal_pids = self._recheck_orphan_candidate_locked(item_id)
+                if reason == "in_environments":
                     skipped.append({**item, "reason": "in_environments"})
                     continue
-                has_active, active_pids = self._check_dir_active_processes(item_id, item_path)
-                if has_active:
+                if reason == "active_process" or proc_pids:
+                    combined_pids = sorted(set(internal_pids) | set(proc_pids))
                     skipped.append(
                         {
                             **item,
                             "has_active_process": True,
-                            "active_pids": active_pids,
+                            "active_pids": combined_pids,
                             "reason": "active_process",
                         }
                     )
@@ -14886,6 +14960,10 @@ class Host:
             self.stop_terminal(identifier)
             self.recover_network(self.directory / identifier, env["slot"])
             env["auth_state"] = "disabled"
+            proxy_id_cleared = False
+            if operation == "disable" and bool(body.get("clear_proxy_id")):
+                env["proxy_id"] = None
+                proxy_id_cleared = True
             self.touch_environment(env)
             self.save()
             if operation == "delete":
@@ -14894,6 +14972,9 @@ class Host:
                 shutil.rmtree(self.directory / identifier)
                 del self.environments[identifier]
                 self.save()
+                return {}
+            if proxy_id_cleared:
+                return {"proxy_id_cleared": True}
             return {}
         if operation == "enable":
             return self.enable_environment(env)
