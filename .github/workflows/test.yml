@@ -236,6 +236,7 @@ jobs:
         run: |
           python3 -m unittest discover -s test/deploy -p test_native_cli.py -v
           python3 -m unittest discover -s test/deploy -p test_install_pg.py -v
+          python3 -m unittest discover -s test/deploy -p test_install_schedule.py -v
       - name: Codex local video MCP
         if: needs.changes.outputs.local_video == 'true'
         run: pipx run uv run --no-project --python 3.13 --with-requirements scripts/codex-video-mcp.py python -m unittest discover -s test -p test_codex_video_mcp.py -v
