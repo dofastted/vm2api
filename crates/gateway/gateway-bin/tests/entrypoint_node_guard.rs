@@ -49,10 +49,7 @@ fn entrypoint_refuses_a_node_setting_with_the_way_back() {
 fn entrypoint_boots_on_settings_that_mean_the_rust_default() {
     for envs in [
         vec![],
-        vec![(
-            "KIN_RUST_DATAPLANE_PLATFORMS",
-            "anthropic,codex,gemini,api",
-        )],
+        vec![("KIN_RUST_DATAPLANE_PLATFORMS", "anthropic,codex,gemini,api")],
         vec![("KIN_RUST_DATAPLANE_MODE", "all"), ("KIN_LEGACY_NODE", "0")],
     ] {
         let out = guard(&envs);
