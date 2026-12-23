@@ -50,6 +50,11 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
             Signal::account(ProxyEgress).with_message(http.error_code.clone()),
         ]);
     }
+    if origin.source == Source::Refresh
+        && http.error_code.as_deref() == Some("gemini_proxy_restored")
+    {
+        return origin.observation(vec![Signal::account(PathRestored)]);
+    }
     if origin.source != Source::ModelTest {
         return origin.observation(vec![]);
     }
