@@ -20,6 +20,8 @@ import {
   CheckSquare,
   Hash,
   Import,
+  LayoutList,
+  Network,
   Plus,
   Search,
   X,
@@ -89,6 +91,7 @@ import {
 } from '@/features/vm/vm-batch-selection'
 import { vmPermsFor } from '@/features/vm/vm-perms'
 import {
+  readListPlatform,
   rememberListPlatform,
   type VmPlatform,
 } from '@/features/vm/vm-platform'
@@ -103,6 +106,7 @@ import { useCloseGuard, VmWriteGuard } from '@/features/vm/vm-write-guard'
 import {
   listShortcut,
   readListViewState,
+  rememberListView,
   trackListViewScroll,
   type ListViewFilters,
   type VmListMode,
@@ -115,6 +119,17 @@ import './vm-editorial.css'
 import { VmKpiBand, VmPlatformTabs, VmPosture } from './vm-posture'
 import { VM_SORTS } from './vm-sort-options'
 import { colAllowed, colLabel, useTableColumns } from './vm-table-columns'
+import {
+  applyTreeMove,
+  buildTree,
+  TREE_GROUPS,
+  treeIds,
+  useTreePrefs,
+  VM_THEMES,
+  type TreeGroupBy,
+  type TreeMove,
+  type VmTheme,
+} from './vm-tree-model'
 
 const GeminiStartupStatus = lazy(() =>
   import('@/features/import/gemini-environments').then((m) => ({
@@ -125,6 +140,9 @@ const GeminiStartupStatus = lazy(() =>
 // 表格、抽屉和批量条用到时才下载，默认的简明巡检不等它们。
 const VmTable = lazy(() =>
   import('./vm-list-table').then((m) => ({ default: m.VmTable }))
+)
+const VmTree = lazy(() =>
+  import('./vm-tree').then((m) => ({ default: m.VmTree }))
 )
 const SlotExtra = lazy(() =>
   import('./vm-list-table').then((m) => ({ default: m.SlotExtra }))
@@ -166,6 +184,9 @@ const MODES: [VmListMode, string][] = [
   ['brief', '简明巡检'],
   ['detail', '详细运维'],
 ]
+
+/** 排序下拉里的「自定义顺序」：方格树里拖出来的。 */
+const MANUAL_SORT = 'manual'
 
 const renderExtra: SlotExtraRender = (vm, now) => (
   <Suspense fallback={null}>
@@ -278,7 +299,9 @@ export function VmListPage({
   const [savedView] = useState(() => readListViewState(platform ?? 'all', mode))
   // 窄屏的详细运维也用卡片，表格放不下。
   const isMobile = useIsMobile()
-  const cards = mode === 'brief' || isMobile
+  const [prefs, setPrefs] = useTreePrefs()
+  const isTree = prefs.theme === 'tree'
+  const cards = isTree || mode === 'brief' || isMobile
   const [q, setQ] = useState(savedView?.q ?? '')
   const [filter, setFilter] = useState<VmZoneFilter>(savedView?.filter ?? 'all')
   const [page, setPage] = useState(savedView?.page ?? 1)
@@ -289,7 +312,7 @@ export function VmListPage({
   const [tableSort, setTableSort] = useState(savedView?.tableSort ?? [])
   const [sort, setSort] = useState<VmSortKey>(savedView?.sort ?? 'slot')
   const [dir, setDir] = useState<'asc' | 'desc'>(savedView?.dir ?? 'asc')
-  // 卸载时整体写一次，而不是每改一项写一次；滚动位置由 trackListViewScroll 边滚边记。
+  // 滚动位置由 trackListViewScroll 边滚边记，卸载时连同这些一起写。
   const currentView: ListViewFilters = {
     mode,
     q,
@@ -304,10 +327,25 @@ export function VmListPage({
   const viewRef = useRef(currentView)
   viewRef.current = currentView
   useEffect(() => trackListViewScroll(() => viewRef.current), [])
+  // 刷新页面不会走卸载，所以选了什么当场就存。
+  useEffect(
+    () => rememberListView(viewRef.current),
+    [mode, q, filter, kind, supplierFilter, page, sort, dir, tableSort]
+  )
+  const platformRestored = useRef(false)
   useEffect(() => {
     if (googleDenied) {
       if (me.data) onPlatformChange?.(undefined, { replace: true })
       return
+    }
+    // 打开时网址没写平台，就回到上次选的那个。
+    if (!platformRestored.current) {
+      platformRestored.current = true
+      const saved = platform ? undefined : readListPlatform()
+      if (saved && onPlatformChange) {
+        onPlatformChange(saved, { replace: true })
+        return
+      }
     }
     rememberListPlatform(platform)
   }, [googleDenied, me.data, platform, onPlatformChange])
@@ -356,16 +394,26 @@ export function VmListPage({
     setRestoreY(0)
     window.scrollTo(0, 0)
   }
+  const changeTheme = (next: VmTheme) => {
+    if (next === prefs.theme) return
+    setPrefs({ theme: next })
+    setPage(1)
+    setRestoreY(0)
+    window.scrollTo(0, 0)
+  }
   const searchRef = useRef<HTMLInputElement>(null)
   const toggleModeRef = useRef(() => {})
   toggleModeRef.current = () =>
     changeMode(mode === 'brief' ? 'detail' : 'brief')
+  const toggleThemeRef = useRef(() => {})
+  toggleThemeRef.current = () => changeTheme(isTree ? 'list' : 'tree')
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const action = listShortcut(e, document)
       if (!action) return
       e.preventDefault()
       if (action === 'mode') return toggleModeRef.current()
+      if (action === 'theme') return toggleThemeRef.current()
       searchRef.current?.focus()
       searchRef.current?.select()
     }
@@ -591,14 +639,42 @@ export function VmListPage({
     return n
   }, [liveSelectedIds, visibleIdSet])
   const groups = useMemo(
-    () => (cards ? groupSlots(list, pinAttention) : []),
-    [cards, list, pinAttention]
+    () => (cards && !isTree ? groupSlots(list, pinAttention) : []),
+    [cards, isTree, list, pinAttention]
   )
+  // 看不到节点的账号只能按厂牌分。
+  const canGroupByNode =
+    me.data != null && capabilitiesFor(me.data).revealNode === true
+  const treeOptions = useMemo(
+    () => ({
+      groupBy: canGroupByNode ? prefs.groupBy : ('platform' as const),
+      manual: prefs.manual,
+      order: prefs.order,
+      branches: prefs.branches,
+    }),
+    [canGroupByNode, prefs]
+  )
+  const tree = useMemo(
+    () => (isTree ? buildTree(list, treeOptions, pinAttention) : []),
+    [isTree, list, treeOptions, pinAttention]
+  )
+  const moveInTree = (move: TreeMove) =>
+    setPrefs(
+      applyTreeMove(
+        buildTree(sortVms(slots, sort, dir), treeOptions, pinAttention),
+        prefs,
+        move
+      )
+    )
   /** 屏幕上从上到下的顺序：Shift 连选和抽屉的上一台、下一台都按它走。 */
   const orderedVisibleIds = useMemo(
     () =>
-      cards ? groups.flatMap((group) => group.vms.map((vm) => vm.id)) : pageIds,
-    [cards, groups, pageIds]
+      isTree
+        ? treeIds(tree, prefs.collapsed)
+        : cards
+          ? groups.flatMap((group) => group.vms.map((vm) => vm.id))
+          : pageIds,
+    [isTree, tree, prefs.collapsed, cards, groups, pageIds]
   )
   const orderedVisibleIdsRef = useRef(orderedVisibleIds)
   orderedVisibleIdsRef.current = orderedVisibleIds
@@ -691,6 +767,7 @@ export function VmListPage({
 
   const closeCreate = useCloseGuard(setCreateOpen)
   const isTable = !cards
+  const manualOrder = isTree && prefs.manual
   const summary = VmSummary ? (
     <VmSummary vms={scoped} list={vmsQ.data} />
   ) : undefined
@@ -722,8 +799,30 @@ export function VmListPage({
         </div>
         <div className='mode'>
           <span aria-hidden className='hint'>
-            <kbd>V</kbd> 切换
+            <kbd>T</kbd> 主题 <kbd>V</kbd> 视图
           </span>
+          <div
+            role='group'
+            aria-label='主题'
+            aria-keyshortcuts='T'
+            className='ve-seg'
+          >
+            {VM_THEMES.map(([key, label]) => {
+              const Icon = key === 'tree' ? Network : LayoutList
+              return (
+                <button
+                  key={key}
+                  type='button'
+                  data-vm-theme-option={key}
+                  aria-pressed={prefs.theme === key}
+                  onClick={() => changeTheme(key)}
+                >
+                  <Icon aria-hidden className='size-3.5' />
+                  {label}
+                </button>
+              )
+            })}
+          </div>
           <div
             role='group'
             aria-label='视图模式'
@@ -857,11 +956,32 @@ export function VmListPage({
               forceShow={isAfoMode}
             />
           )}
+          {isTree && canGroupByNode ? (
+            <Select
+              value={prefs.groupBy}
+              onValueChange={(next) =>
+                setPrefs({ groupBy: next as TreeGroupBy })
+              }
+            >
+              <SelectTrigger size='sm' className='h-8 w-28' aria-label='分支'>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {TREE_GROUPS.map(([key, label]) => (
+                  <SelectItem key={key} value={key}>
+                    {label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          ) : null}
           {cards ? (
             <div className='flex items-center gap-1'>
               <Select
-                value={sort}
+                value={manualOrder ? MANUAL_SORT : sort}
                 onValueChange={(next) => {
+                  if (next === MANUAL_SORT) return setPrefs({ manual: true })
+                  if (prefs.manual) setPrefs({ manual: false })
                   setSort(next as VmSortKey)
                   setDir(
                     next === 'slot' ||
@@ -882,6 +1002,9 @@ export function VmListPage({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
+                  {isTree && prefs.order.length ? (
+                    <SelectItem value={MANUAL_SORT}>自定义顺序</SelectItem>
+                  ) : null}
                   {VM_SORTS.map(([key, label]) => (
                     <SelectItem key={key} value={key}>
                       {label}
@@ -892,6 +1015,7 @@ export function VmListPage({
               <Button
                 size='sm'
                 variant='outline'
+                disabled={manualOrder}
                 title={dir === 'asc' ? '升序' : '降序'}
                 aria-label={
                   dir === 'asc' ? '当前升序，切到降序' : '当前降序，切到升序'
@@ -926,7 +1050,7 @@ export function VmListPage({
               {tableSort
                 .map(
                   ({ key, dir: by }) =>
-                    `${key === 'name' ? '账号' : colLabel(key, kind)}${by > 0 ? '升序' : '降序'}`
+                    `${key === 'name' ? '账号' : key === 'code' ? '编号' : colLabel(key, kind)}${by > 0 ? '升序' : '降序'}`
                 )
                 .join('、')}
             </ActiveChip>
@@ -1036,6 +1160,27 @@ export function VmListPage({
               }
               onCreate={openCreate}
             />
+          ) : isTree ? (
+            <Suspense fallback={<Skeleton className='h-96 w-full' />}>
+              <VmTree
+                tree={tree}
+                node={treeOptions.groupBy === 'node'}
+                detail={mode === 'detail'}
+                showSlotCode={showSlotCode}
+                collapsed={prefs.collapsed}
+                openId={openSlot?.id ?? null}
+                selection={batchSelection}
+                onOpen={handleOpen}
+                onCollapse={(key) =>
+                  setPrefs(({ collapsed }) => ({
+                    collapsed: collapsed.includes(key)
+                      ? collapsed.filter((item) => item !== key)
+                      : [...collapsed, key],
+                  }))
+                }
+                onMove={moveInTree}
+              />
+            </Suspense>
           ) : isTable ? (
             <Suspense fallback={<Skeleton className='h-96 w-full' />}>
               <VmTable

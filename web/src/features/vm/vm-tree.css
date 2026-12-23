@@ -1,0 +1,392 @@
+/* 方格树主题，切过去才下载。颜色都用 vm-editorial.css 里的 token。 */
+.ve-tree {
+  --wire: var(--input);
+  display: grid;
+  gap: 14px;
+  padding-bottom: 24px;
+}
+.ve-tree[data-moving] {
+  cursor: grabbing;
+  user-select: none;
+}
+.ve-tree .note {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 20px;
+  font-size: 12.5px;
+  color: var(--text-tertiary);
+}
+.ve-tree svg:not(.ve-pulse) {
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+.ve-tree .chev {
+  width: 14px;
+  height: 14px;
+  color: var(--text-tertiary);
+  transition: transform 0.15s;
+}
+.ve-tree [aria-expanded='true'] > .chev {
+  transform: rotate(90deg);
+}
+.ve-tree .grip {
+  display: inline-grid;
+  place-items: center;
+  color: var(--text-tertiary);
+  cursor: grab;
+  touch-action: none;
+}
+.ve-tree .grip svg {
+  width: 14px;
+  height: 14px;
+}
+
+/* 分支：一台机器或一个厂牌 */
+.ve-tree .branch {
+  position: relative;
+  min-width: 0;
+  border: 1px solid var(--hairline);
+  border-radius: 14px;
+  background: var(--card);
+}
+.ve-tree .head {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) minmax(160px, 300px) auto;
+  align-items: center;
+  gap: 8px 14px;
+  padding: 12px 18px 12px 8px;
+  cursor: grab;
+}
+.ve-tree .head h2 > button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  min-height: 28px;
+  border-radius: 6px;
+  font-size: 15px;
+  font-weight: 600;
+}
+.ve-tree .head small {
+  font-size: 12.5px;
+  font-weight: 400;
+  white-space: nowrap;
+  color: var(--text-tertiary);
+}
+.ve-tree .mix {
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+.ve-tree .mix .ve-prop {
+  height: 7px;
+  margin: 0 0 4px;
+}
+.ve-tree .head dl {
+  display: flex;
+  gap: 20px;
+}
+.ve-tree .head dt {
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+}
+.ve-tree .head dd {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.ve-tree .head dd .ve-tr {
+  width: 84px;
+  margin-top: 2px;
+}
+
+/* 状态是第二层，用竖线和横线接到分支上 */
+.ve-tree .limb {
+  position: relative;
+  padding: 2px 18px 10px 44px;
+}
+.ve-tree .limb:last-child {
+  padding-bottom: 24px;
+}
+.ve-tree .limb::before {
+  content: '';
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 22px;
+  border-inline-start: 1px solid var(--wire);
+}
+.ve-tree .limb:last-child::before {
+  height: 17px;
+}
+.ve-tree .limb::after {
+  content: '';
+  position: absolute;
+  top: 17px;
+  inset-inline-start: 22px;
+  width: 16px;
+  border-top: 1px solid var(--wire);
+}
+.ve-tree .lh {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+}
+.ve-tree .lh button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 500;
+}
+.ve-tree .tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(158px, 1fr));
+  gap: 8px;
+  padding-top: 4px;
+}
+.ve-tree[data-detail] .tiles {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 272px), 1fr));
+  gap: 10px;
+}
+
+/* 一台一格：底色是状态，条的颜色是用量 */
+.ve-tile {
+  --edge: var(--status-ok-solid);
+  --ve-notch: var(--tile, var(--card));
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  min-height: 142px;
+  padding: 10px 11px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--tile, var(--card));
+  box-shadow: inset 0 3px 0 -1px var(--edge);
+  font-size: 12px;
+  color: var(--muted-foreground);
+  cursor: pointer;
+  /* 屏幕外的方格不排版、不绘制，几百台也不卡 */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 142px;
+}
+.ve-tree[data-detail] .ve-tile {
+  contain-intrinsic-size: auto 236px;
+}
+.ve-tile[data-state='restricted'] {
+  --edge: var(--status-warn-solid);
+  --tile: var(--status-warn-bg);
+}
+.ve-tile[data-state='unavailable'] {
+  --edge: var(--status-bad-solid);
+  --tile: var(--status-bad-bg);
+}
+.ve-tile[data-manual] {
+  --edge: var(--text-tertiary);
+  --tile: var(--muted);
+}
+.ve-tile:hover {
+  border-color: var(--text-tertiary);
+}
+.ve-tile[data-open],
+.ve-tile[data-selected] {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+.ve-tile[data-dragging],
+.ve-tree .branch[data-dragging] {
+  opacity: 0.45;
+}
+.ve-tile[data-drop]::after,
+.ve-tree .branch[data-drop]::after {
+  content: '';
+  position: absolute;
+  z-index: 2;
+  background: var(--ring);
+}
+.ve-tile[data-drop]::after {
+  inset-block: 0;
+  width: 4px;
+}
+.ve-tile[data-drop='before']::after {
+  inset-inline-start: 0;
+}
+.ve-tile[data-drop='after']::after {
+  inset-inline-end: 0;
+}
+.ve-tree .branch[data-drop]::after {
+  inset-inline: 0;
+  height: 4px;
+}
+.ve-tree .branch[data-drop='before']::after {
+  top: -9px;
+}
+.ve-tree .branch[data-drop='after']::after {
+  bottom: -9px;
+}
+.ve-tile .top,
+.ve-tile .state,
+.ve-tile .end,
+.ve-tile .ops {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.ve-tile .end,
+.ve-tile .ops > :last-child {
+  margin-inline-start: auto;
+}
+.ve-tile .code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.ve-tile .name {
+  display: block;
+  width: 100%;
+  font-size: 13px;
+  font-weight: 500;
+  text-align: start;
+  color: var(--foreground);
+}
+.ve-tile .name:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.ve-tile .state strong {
+  font-size: 15px;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--status-ok);
+}
+.ve-tile[data-state='restricted'] .state strong {
+  color: var(--status-warn);
+}
+.ve-tile[data-state='unavailable'] .state strong {
+  color: var(--status-bad);
+}
+.ve-tile[data-manual] .state strong {
+  color: var(--muted-foreground);
+}
+.ve-tile .meters {
+  display: grid;
+  grid-template-columns: minmax(18px, auto) minmax(24px, 1fr) auto;
+  gap: 4px 7px;
+  margin-top: auto;
+  font-size: 11.5px;
+}
+.ve-tree[data-detail] .meters {
+  grid-template-columns: minmax(18px, auto) minmax(24px, 1fr) auto auto;
+}
+.ve-tile .meter {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: center;
+}
+.ve-tile .meter > :first-child {
+  max-width: 64px;
+}
+.ve-tile .meter > :nth-child(n + 3) {
+  text-align: end;
+  white-space: nowrap;
+}
+.ve-tile .meter b:not([data-level]) {
+  color: var(--foreground);
+}
+.ve-tile .ve-tr {
+  height: 6px;
+  border-radius: 3px;
+}
+.ve-tile .none {
+  margin-top: auto;
+}
+.ve-tile .pulse {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+}
+.ve-tile .facts {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  white-space: nowrap;
+}
+.ve-tile .facts b:not([class*='text-']) {
+  color: var(--foreground);
+}
+.ve-tile .ops {
+  padding-top: 6px;
+  border-top: 1px solid var(--hairline);
+}
+
+@container vm-page (max-width: 1000px) {
+  .ve-tree .head {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+  }
+  .ve-tree .mix {
+    grid-row: 2;
+    grid-column: 2 / -1;
+  }
+}
+@container vm-page (max-width: 640px) {
+  .ve-tree .head {
+    padding-inline-end: 12px;
+  }
+  .ve-tree .head dl {
+    grid-row: 3;
+    grid-column: 2 / -1;
+  }
+  .ve-tree .limb {
+    padding-inline: 26px 10px;
+  }
+  .ve-tree .limb::before,
+  .ve-tree .limb::after {
+    inset-inline-start: 13px;
+  }
+  .ve-tree .limb::after {
+    width: 9px;
+  }
+  .ve-tree .tiles {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ve-tree[data-detail] .tiles {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ve-tree .head h2 > button,
+  .ve-tree .lh,
+  .ve-tree .lh button {
+    min-height: 40px;
+  }
+  .ve-tree .limb:last-child::before {
+    height: 22px;
+  }
+  .ve-tree .limb::after {
+    top: 22px;
+  }
+  .ve-tree .grip {
+    min-width: 32px;
+    min-height: 32px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ve-tree .chev {
+    transition: none;
+  }
+}
+@media (forced-colors: active) {
+  .ve-tile {
+    border-color: CanvasText;
+  }
+  .ve-tr i,
+  .ve-lg i {
+    forced-color-adjust: none;
+  }
+}

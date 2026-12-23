@@ -177,14 +177,14 @@ export default defineConfig({
             {
               // 单槽页、详细表和抽屉共用的小块。
               name: 'vm-detail-ui',
-              test: /[\\/]src[\\/]features[\\/]vm[\\/](?:probe-status|detail-cost-by-model|dataplane-contract|openai-plan-badge|scheduling-steps|vm-scheduling|vm-scheduling-model|vm-memory-block|delete-active-hint|use-vm-test-chat|health-status-badges)\.tsx?$/,
+              test: /[\\/]src[\\/]features[\\/]vm[\\/](?:probe-status|detail-cost-by-model|openai-plan-badge|scheduling-steps|vm-scheduling|vm-scheduling-model|vm-memory-block|delete-active-hint|use-vm-test-chat|health-status-badges)\.tsx?$/,
               includeDependenciesRecursively: false,
               priority: 5,
             },
             // 两种模式和抽屉共用的行内小件。
             {
               name: 'vm-list-ui',
-              test: /[\\/]src[\\/](?:lib[\\/](?:gemini-quota-groups|vm-health)|features[\\/]vm[\\/](?:vm-actions-context|subscription-expiry-badge|vm-owner-line|vm-account-identity|vm-action-menu|vm-table-columns|vm-brief-model|vm-brief-parts))\.tsx?$/,
+              test: /[\\/]src[\\/](?:lib[\\/](?:gemini-quota-groups|vm-health)|features[\\/]vm[\\/](?:vm-actions-context|subscription-expiry-badge|vm-owner-line|vm-account-identity|vm-action-menu|vm-table-columns|vm-brief-model|vm-brief-parts|dataplane-contract|window-timing))\.tsx?$/,
               includeDependenciesRecursively: false,
               priority: 5,
             },
