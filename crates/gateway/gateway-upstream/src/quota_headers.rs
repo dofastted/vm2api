@@ -2092,6 +2092,40 @@ fn is_gemini_capacity_or_rate_limit_text(text_lower: &str) -> bool {
         || text_lower.contains("too many requests")
 }
 
+fn is_acp_process_5xx_error(code: u16, raw: &str) -> bool {
+    if code < 500 {
+        return false;
+    }
+    let acp_codes = [
+        "acp_process_failed",
+        "acp_turn_failed",
+        "acp_executor_error",
+        "acp_spawn_failed",
+        "acp_stdio_error",
+        "gemini_inference_invalid_output",
+    ];
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
+        let err_code = val
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                val.pointer("/error/code")
+                    .and_then(serde_json::Value::as_str)
+            });
+        if let Some(err_code) = err_code {
+            let lower = err_code.to_ascii_lowercase();
+            return acp_codes.contains(&lower.as_str());
+        }
+        return false;
+    }
+    let trimmed = raw.trim_start().to_ascii_lowercase();
+    acp_codes.iter().any(|c| {
+        trimmed.strip_prefix(c).is_some_and(|rest| {
+            rest.is_empty() || rest.starts_with(':') || rest.starts_with(char::is_whitespace)
+        })
+    })
+}
+
 fn gemini_auth_reason(text_lower: &str) -> Option<(&'static str, Option<&'static str>)> {
     if is_identity_verification_required(text_lower)
         || text_lower.contains("account verification required")
@@ -2304,7 +2338,9 @@ pub fn classify_gemini_upstream_response(
         };
     }
 
-    if let Some((reason, upstream_reason)) = gemini_auth_reason(&text_lower) {
+    if !is_acp_process_5xx_error(code, raw)
+        && let Some((reason, upstream_reason)) = gemini_auth_reason(&text_lower)
+    {
         return UpstreamHttpClassification {
             error_class: ErrorClass::AuthError,
             retryable: true,
@@ -2530,8 +2566,14 @@ pub fn classify_gemini_canonical_error_with_raw(
     } else {
         format!("{code}: {message}")
     };
+    let classify_input =
+        if status >= 500 && raw_json.is_some_and(|raw| is_acp_process_5xx_error(status, raw)) {
+            raw_json.unwrap_or(&base)
+        } else {
+            base.as_str()
+        };
     let mut class =
-        classify_gemini_upstream_response(http_status, &HeaderMap::new(), Some(&base), 0);
+        classify_gemini_upstream_response(http_status, &HeaderMap::new(), Some(classify_input), 0);
     if let Some(raw) = raw_json.map(str::trim).filter(|s| !s.is_empty()) {
         let raw_lower = raw.to_ascii_lowercase();
         class.action_url = extract_google_action_url(raw).or(class.action_url);
@@ -3935,5 +3977,30 @@ mod tests {
         assert_eq!(cls.upstream_reason.as_deref(), Some("VALIDATION_REQUIRED"));
         assert_eq!(cls.action_url.as_deref(), Some(expected));
         assert!(cls.auth_dead);
+    }
+
+    #[test]
+    fn acp_process_502_with_unauthenticated_stderr_is_not_auth_dead() {
+        let raw_502 = r#"{"code":"acp_process_failed","message":"I1220 20:57:02.383360 40 server.go:238] ACP Request received: session/resume unauthenticated"}"#;
+        let cls_502 = classify_gemini_canonical_error_with_raw(
+            502,
+            "INTERNAL",
+            "acp_process_failed: unauthenticated",
+            Some(raw_502),
+        );
+        assert!(
+            !cls_502.auth_dead,
+            "502 acp_process_failed must not latch auth_dead: {cls_502:?}"
+        );
+        assert_ne!(cls_502.error_class, ErrorClass::AuthError);
+
+        let cls_401 = classify_gemini_canonical_error_with_raw(
+            401,
+            "UNAUTHENTICATED",
+            "Request had invalid authentication credentials.",
+            None,
+        );
+        assert!(cls_401.auth_dead);
+        assert_eq!(cls_401.error_class, ErrorClass::AuthError);
     }
 }
