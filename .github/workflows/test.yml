@@ -229,9 +229,10 @@ jobs:
       - *rust-merge
       - uses: dtolnay/rust-toolchain@1.98.0
       - *rust-cache
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --no-fail-fast # temp
         env: *rust-env
       - name: Gateway integration tests with PostgreSQL 18
+        if: always() # temp
         env:
           RUSTUP_TOOLCHAIN: '1.98.0'
           TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api

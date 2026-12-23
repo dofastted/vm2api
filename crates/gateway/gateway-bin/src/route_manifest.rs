@@ -504,8 +504,7 @@ impl RouteOwnership {
     /// address it was given. The `kin-gateway` binary always installs [`Self::from_env`] instead.
     pub fn embedded_default() -> Self {
         let manifest = RouteManifest::embedded();
-        let owners = OwnerConfig::all_node(&manifest);
-        Self::new(manifest, owners)
+        Self::new(manifest, OwnerConfig::default())
     }
 
     /// Embedded manifest plus the operator's `KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_*` /
