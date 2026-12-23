@@ -210,6 +210,56 @@ pub fn check_class_a_force_unban_guard(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_afo_event_base(
+    event_id: &str,
+    event_type: &str,
+    platform: &str,
+    pool: &str,
+    node_type: &str,
+    node_id: &str,
+    vm_id: Option<&str>,
+    supplier_id: Option<&str>,
+    supplier_name: Option<&str>,
+    evidence_summary: &str,
+    actions_taken: &[String],
+    pool_active: i64,
+    pool_total: i64,
+) -> Map<String, Value> {
+    let external_id = if platform == "claude" {
+        vm_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(node_id)
+    } else {
+        node_id
+    };
+    let mut obj = Map::new();
+    obj.insert("event_id".into(), json!(event_id));
+    obj.insert("event_type".into(), json!(event_type));
+    obj.insert("platform".into(), json!(platform));
+    obj.insert("pool".into(), json!(pool));
+    obj.insert("node_type".into(), json!(node_type));
+    obj.insert("node_id".into(), json!(node_id));
+    obj.insert("external_id".into(), json!(external_id));
+    if platform == "claude" {
+        obj.insert("vm_id".into(), json!(vm_id));
+    }
+    obj.insert("supplier_id".into(), json!(supplier_id));
+    obj.insert("supplier_name".into(), json!(supplier_name));
+    obj.insert("supplier_user_id".into(), json!(supplier_id));
+    obj.insert("evidence_summary".into(), json!(evidence_summary));
+    obj.insert("remediation_action".into(), json!(actions_taken.join(",")));
+    obj.insert("actions_taken".into(), json!(actions_taken));
+    obj.insert("pool_active".into(), json!(pool_active));
+    obj.insert("pool_total".into(), json!(pool_total));
+    obj.insert(
+        "pool_watermark".into(),
+        json!({ "active": pool_active, "total": pool_total }),
+    );
+    obj
+}
+
 /// Build the AFO webhook JSON payload for `account.class_a_banned` / `account.class_b_action_required`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_remediation_event_payload(
@@ -230,42 +280,26 @@ pub fn build_remediation_event_payload(
     pool_active: i64,
     pool_total: i64,
 ) -> Value {
-    let external_id = if platform == "claude" {
-        vm_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(node_id)
-    } else {
-        node_id
-    };
-    let mut obj = Map::new();
-    obj.insert("event_id".into(), json!(event_id));
-    obj.insert("event_type".into(), json!(event_type));
-    obj.insert("platform".into(), json!(platform));
-    obj.insert("pool".into(), json!(pool));
-    obj.insert("node_type".into(), json!(node_type));
-    obj.insert("node_id".into(), json!(node_id));
-    obj.insert("external_id".into(), json!(external_id));
-    if platform == "claude" {
-        obj.insert("vm_id".into(), json!(vm_id));
-    }
+    let mut obj = build_afo_event_base(
+        event_id,
+        event_type,
+        platform,
+        pool,
+        node_type,
+        node_id,
+        vm_id,
+        ownership.supplier_id.as_deref(),
+        ownership.supplier_name.as_deref(),
+        evidence_summary,
+        actions_taken,
+        pool_active,
+        pool_total,
+    );
     obj.insert("email_masked".into(), json!(email_masked));
     obj.insert("ownership_type".into(), json!(ownership.ownership_type));
-    obj.insert("supplier_id".into(), json!(ownership.supplier_id));
-    obj.insert("supplier_name".into(), json!(ownership.supplier_name));
-    obj.insert("supplier_user_id".into(), json!(ownership.supplier_id));
     obj.insert("severity_class".into(), json!(severity_class));
     obj.insert("reason_code".into(), json!(reason_code));
-    obj.insert("evidence_summary".into(), json!(evidence_summary));
     obj.insert("action_url".into(), json!(action_url));
-    obj.insert("remediation_action".into(), json!(actions_taken.join(",")));
-    obj.insert("actions_taken".into(), json!(actions_taken));
-    obj.insert("pool_active".into(), json!(pool_active));
-    obj.insert("pool_total".into(), json!(pool_total));
-    obj.insert(
-        "pool_watermark".into(),
-        json!({ "active": pool_active, "total": pool_total }),
-    );
     Value::Object(obj)
 }
 
@@ -289,42 +323,37 @@ pub fn build_recovered_event_payload(
     trigger_recheck: bool,
     recovered_at: i64,
 ) -> Value {
-    let external_id = if platform == "claude" {
-        vm_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(node_id)
-    } else {
-        node_id
-    };
-    let mut obj = Map::new();
-    obj.insert("event_id".into(), json!(event_id));
-    obj.insert("event_type".into(), json!("account.recovered"));
-    obj.insert("platform".into(), json!(platform));
-    obj.insert("pool".into(), json!(pool));
-    obj.insert("node_type".into(), json!(node_type));
-    obj.insert("node_id".into(), json!(node_id));
-    obj.insert("external_id".into(), json!(external_id));
-    if platform == "claude" {
-        obj.insert("vm_id".into(), json!(vm_id));
-    }
-    obj.insert("supplier_id".into(), json!(supplier_id));
-    obj.insert("supplier_name".into(), json!(supplier_name));
-    obj.insert("supplier_user_id".into(), json!(supplier_id));
-    obj.insert("evidence_summary".into(), json!(evidence_summary));
-    obj.insert("remediation_action".into(), json!(actions_taken.join(",")));
-    obj.insert("actions_taken".into(), json!(actions_taken));
-    obj.insert("pool_active".into(), json!(pool_active));
-    obj.insert("pool_total".into(), json!(pool_total));
-    obj.insert(
-        "pool_watermark".into(),
-        json!({ "active": pool_active, "total": pool_total }),
+    let mut obj = build_afo_event_base(
+        event_id,
+        "account.recovered",
+        platform,
+        pool,
+        node_type,
+        node_id,
+        vm_id,
+        supplier_id,
+        supplier_name,
+        evidence_summary,
+        actions_taken,
+        pool_active,
+        pool_total,
     );
     obj.insert("resolved_actions".into(), json!(resolved_actions));
     obj.insert("cleared_health_rows".into(), json!(cleared_health_rows));
     obj.insert("trigger_recheck".into(), json!(trigger_recheck));
     obj.insert("recovered_at".into(), json!(recovered_at));
     Value::Object(obj)
+}
+
+fn claude_related_ids(canonical: &str, vm_id: Option<&str>, raw: &str) -> Vec<String> {
+    let mut ids = vec![canonical.to_owned()];
+    if let Some(vid) = vm_id.filter(|v| !v.is_empty() && *v != canonical) {
+        ids.push(vid.to_owned());
+    }
+    if !raw.is_empty() && !ids.iter().any(|id| id == raw) {
+        ids.push(raw.to_owned());
+    }
+    ids
 }
 
 fn default_action_url(platform: &str, reason_code: &str) -> &'static str {
@@ -402,6 +431,40 @@ impl RemediationRuntime {
             .flatten()
             .and_then(|v| serde_json::from_value::<ReaperConfig>(v).ok())
             .unwrap_or_default()
+    }
+
+    fn gemini_pool_watermark(&self, envs: &[Value]) -> (i64, i64) {
+        let total = envs.len() as i64;
+        let mut active = 0i64;
+        for e in envs {
+            if let Some(id) = e.get("id").and_then(Value::as_str) {
+                let auth_ok =
+                    e.get("auth_state").and_then(Value::as_str) == Some("authorized");
+                let sched_ok = self.gemini_plane.prefs.resolved(id)["schedulable"] != false;
+                if auth_ok && sched_ok {
+                    active += 1;
+                }
+            }
+        }
+        (active, total)
+    }
+
+    async fn record_outbox_delivery_failure(&self, item_id: i64, attempts: i32, err_msg: &str) {
+        let next_attempts = attempts + 1;
+        let dead = next_attempts >= MAX_OUTBOX_ATTEMPTS;
+        let backoff = outbox_backoff_secs(next_attempts);
+        warn!(
+            item_id,
+            attempts = next_attempts,
+            dead,
+            error = %err_msg,
+            "[afo-outbox] webhook delivery failed"
+        );
+        let _ = self
+            .store
+            .remediation()
+            .mark_outbox_failed(item_id, next_attempts, backoff, err_msg, dead)
+            .await;
     }
 
     /// Reconciler pass (every 30s, leader-only).
@@ -570,27 +633,18 @@ impl RemediationRuntime {
                 .and_then(|v| v.get("environments"))
                 .and_then(Value::as_array);
             if let Some(arr) = envs_arr {
-            let mut env_by_id: HashMap<String, &Value> = HashMap::new();
-            let gem_total: i64 = arr.len() as i64;
-            let mut gem_active: i64 = 0;
-            for e in arr {
-                if let Some(id) = e.get("id").and_then(Value::as_str) {
-                    env_by_id.insert(id.to_owned(), e);
-                    let auth_ok =
-                        e.get("auth_state").and_then(Value::as_str) == Some("authorized");
-                    let sched_ok = self.gemini_plane.prefs.resolved(id)["schedulable"] != false;
-                    if auth_ok && sched_ok {
-                        gem_active += 1;
-                    }
-                }
-            }
+            let (mut gem_active, gem_total) = self.gemini_pool_watermark(arr);
+            let env_by_id: HashMap<&str, &Value> = arr
+                .iter()
+                .filter_map(|e| e.get("id").and_then(Value::as_str).map(|id| (id, e)))
+                .collect();
 
             for cand in gemini_candidates {
                 let Some(sev) = classify_severity(&cand.code) else {
                     continue;
                 };
                 // Skip orphan health rows not present on the live Gemini host (reaper cleans them).
-                let Some(env_val) = env_by_id.get(&cand.node_id).copied() else {
+                let Some(env_val) = env_by_id.get(cand.node_id.as_str()).copied() else {
                     continue;
                 };
                 let current_auth = env_val
@@ -820,39 +874,12 @@ impl RemediationRuntime {
                         .await;
                 }
                 Ok(resp) => {
-                    let status = resp.status().as_u16();
-                    let err_text = format!("http_{status}");
-                    let next_attempts = row.attempts + 1;
-                    let dead = next_attempts >= MAX_OUTBOX_ATTEMPTS;
-                    let backoff = outbox_backoff_secs(next_attempts);
-                    warn!(
-                        event_id = %row.event_id,
-                        attempts = next_attempts,
-                        dead,
-                        status,
-                        "[afo-outbox] webhook delivery failed"
-                    );
-                    let _ = self
-                        .store
-                        .remediation()
-                        .mark_outbox_failed(row.id, next_attempts, backoff, &err_text, dead)
+                    let err_text = format!("http_{}", resp.status().as_u16());
+                    self.record_outbox_delivery_failure(row.id, row.attempts, &err_text)
                         .await;
                 }
                 Err(e) => {
-                    let next_attempts = row.attempts + 1;
-                    let dead = next_attempts >= MAX_OUTBOX_ATTEMPTS;
-                    let backoff = outbox_backoff_secs(next_attempts);
-                    warn!(
-                        event_id = %row.event_id,
-                        attempts = next_attempts,
-                        dead,
-                        error = %e,
-                        "[afo-outbox] webhook request error"
-                    );
-                    let _ = self
-                        .store
-                        .remediation()
-                        .mark_outbox_failed(row.id, next_attempts, backoff, &e.to_string(), dead)
+                    self.record_outbox_delivery_failure(row.id, row.attempts, &e.to_string())
                         .await;
                 }
             }
@@ -938,52 +965,55 @@ impl RemediationRuntime {
             .list_due_for_reclaim(100)
             .await
             .map_err(|e| format!("list_due_for_reclaim: {e}"))?;
-        for action in due {
-            let ok_24h = match self
+        if !due.is_empty() {
+            let due_node_ids: Vec<String> = due.iter().map(|a| a.node_id.clone()).collect();
+            let ok_24h_by_node = match self
                 .store
                 .remediation()
-                .count_ok_requests_24h(&action.node_id)
+                .count_ok_requests_24h_batch(&due_node_ids)
                 .await
             {
-                Ok(n) => n,
+                Ok(map) => map,
                 Err(e) => {
                     warn!(
+                        due_count = due.len(),
+                        error = %e,
+                        "[remediation-reaper] aborting Class-A reclaim loop: failed to query 24h ok requests (fail-closed)"
+                    );
+                    return Ok(());
+                }
+            };
+            for action in due {
+                let ok_24h = ok_24h_by_node.get(&action.node_id).copied().unwrap_or(0);
+                if ok_24h > 0 {
+                    info!(
                         action_id = action.id,
                         node_id = %action.node_id,
-                        error = %e,
-                        "[remediation-reaper] skipping reclaim: failed to query 24h ok requests (fail-closed)"
+                        ok_24h,
+                        "[remediation-reaper] skipping reclaim: node had recent 2xx traffic"
                     );
                     continue;
                 }
-            };
-            if ok_24h > 0 {
-                info!(
-                    action_id = action.id,
-                    node_id = %action.node_id,
-                    ok_24h,
-                    "[remediation-reaper] skipping reclaim: node had recent 2xx traffic"
-                );
-                continue;
-            }
-            if cfg.dry_run {
-                info!(
-                    action_id = action.id,
-                    platform = %action.platform,
-                    node_id = %action.node_id,
-                    "[remediation-reaper] dry_run: would mark Class-A remediation reclaimed"
-                );
-            } else {
-                let _ = self
-                    .store
-                    .remediation()
-                    .mark_reclaimed(action.id, "reclaimed_after_grace")
-                    .await;
-                info!(
-                    action_id = action.id,
-                    platform = %action.platform,
-                    node_id = %action.node_id,
-                    "[remediation-reaper] marked Class-A remediation reclaimed"
-                );
+                if cfg.dry_run {
+                    info!(
+                        action_id = action.id,
+                        platform = %action.platform,
+                        node_id = %action.node_id,
+                        "[remediation-reaper] dry_run: would mark Class-A remediation reclaimed"
+                    );
+                } else {
+                    let _ = self
+                        .store
+                        .remediation()
+                        .mark_reclaimed(action.id, "reclaimed_after_grace")
+                        .await;
+                    info!(
+                        action_id = action.id,
+                        platform = %action.platform,
+                        node_id = %action.node_id,
+                        "[remediation-reaper] marked Class-A remediation reclaimed"
+                    );
+                }
             }
         }
 
@@ -1021,31 +1051,23 @@ impl RemediationRecoveryHook for RemediationRuntime {
         };
 
         // Gather open remediation actions (for Claude, check both account_id and vm_id).
+        let related_claude_ids = if is_gemini {
+            Vec::new()
+        } else {
+            claude_related_ids(&canonical_node_id, resolved_vm_id.as_deref(), node_id)
+        };
         let mut open_actions: Vec<RemediationActionRow> = self
             .store
             .remediation()
             .list_open_for_node(node_type, &canonical_node_id)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
-        if !is_gemini {
-            let mut extra_ids: Vec<&str> = Vec::new();
-            if let Some(ref vm_id) = resolved_vm_id {
-                if vm_id != &canonical_node_id {
-                    extra_ids.push(vm_id.as_str());
-                }
-            }
-            if node_id != canonical_node_id
-                && resolved_vm_id.as_deref() != Some(node_id)
-            {
-                extra_ids.push(node_id);
-            }
-            for extra in extra_ids {
-                for nt in ["account", "claude_vm"] {
-                    if let Ok(rows) = self.store.remediation().list_open_for_node(nt, extra).await {
-                        for r in rows {
-                            if !open_actions.iter().any(|existing| existing.id == r.id) {
-                                open_actions.push(r);
-                            }
+        for extra in related_claude_ids.iter().skip(1) {
+            for nt in ["account", "claude_vm"] {
+                if let Ok(rows) = self.store.remediation().list_open_for_node(nt, extra).await {
+                    for r in rows {
+                        if !open_actions.iter().any(|existing| existing.id == r.id) {
+                            open_actions.push(r);
                         }
                     }
                 }
@@ -1191,23 +1213,19 @@ impl RemediationRecoveryHook for RemediationRuntime {
             };
 
             // Compute Gemini pool watermark (best-effort).
-            let (mut active, mut total) = (0i64, 0i64);
-            if let Ok(list_val) = self.gemini_plane.host.call("list", json!({})).await {
-                if let Some(arr) = list_val.get("environments").and_then(Value::as_array) {
-                    total = arr.len() as i64;
-                    for e in arr {
-                        if let Some(id) = e.get("id").and_then(Value::as_str) {
-                            let auth_ok =
-                                e.get("auth_state").and_then(Value::as_str) == Some("authorized");
-                            let sched_ok =
-                                self.gemini_plane.prefs.resolved(id)["schedulable"] != false;
-                            if auth_ok && sched_ok {
-                                active += 1;
-                            }
-                        }
-                    }
-                }
-            }
+            let (active, total) = self
+                .gemini_plane
+                .host
+                .call("list", json!({}))
+                .await
+                .ok()
+                .and_then(|list_val| {
+                    list_val
+                        .get("environments")
+                        .and_then(Value::as_array)
+                        .map(|arr| self.gemini_pool_watermark(arr))
+                })
+                .unwrap_or((0, 0));
             pool_active = active;
             pool_total = total;
         } else {
@@ -1221,19 +1239,8 @@ impl RemediationRecoveryHook for RemediationRuntime {
             reenabled = *committed.value();
             committed.publish(self.store.cache().as_ref());
 
-            // Clear `scheduler_credential_health_states` for both account_id and vm_id across both node_types.
-            let mut ids_to_clear: Vec<&str> = vec![canonical_node_id.as_str()];
-            if let Some(ref vm_id) = resolved_vm_id {
-                if vm_id != &canonical_node_id {
-                    ids_to_clear.push(vm_id.as_str());
-                }
-            }
-            if node_id != canonical_node_id
-                && resolved_vm_id.as_deref() != Some(node_id)
-            {
-                ids_to_clear.push(node_id);
-            }
-            for id in &ids_to_clear {
+            // Clear `scheduler_credential_health_states` for all related Claude ids across both node_types.
+            for id in &related_claude_ids {
                 for nt in ["account", "claude_vm"] {
                     cleared_health += self
                         .store
@@ -1246,36 +1253,31 @@ impl RemediationRecoveryHook for RemediationRuntime {
                 }
             }
 
-            // Notify SchedulerEngine for both `account:<account_id>` and `claude_vm:<vm_id>` (and cross-combinations).
-            let mut node_keys: Vec<NodeKey> = vec![
-                NodeKey::new(format!("account:{canonical_node_id}")),
-                NodeKey::new(format!("claude_vm:{canonical_node_id}")),
-            ];
-            if let Some(ref vm_id) = resolved_vm_id {
-                if vm_id != &canonical_node_id {
-                    node_keys.push(NodeKey::new(format!("account:{vm_id}")));
-                    node_keys.push(NodeKey::new(format!("claude_vm:{vm_id}")));
+            // Notify SchedulerEngine for both `account:<id>` and `claude_vm:<id>`.
+            for id in &related_claude_ids {
+                for nk in [
+                    NodeKey::new(format!("account:{id}")),
+                    NodeKey::new(format!("claude_vm:{id}")),
+                ] {
+                    let _ = self
+                        .engine
+                        .credential_replaced(HealthCredentialReplacedRequest {
+                            node_key: nk.clone(),
+                            ..Default::default()
+                        });
+                    let _ = self.engine.unrest(UnrestRequest {
+                        node_key: nk,
+                        clear_ban: true,
+                        permanent_only: false,
+                        credential_replaced: true,
+                        model_scope: None,
+                    });
                 }
             }
-            for nk in node_keys {
-                let _ = self
-                    .engine
-                    .credential_replaced(HealthCredentialReplacedRequest {
-                        node_key: nk.clone(),
-                        ..Default::default()
-                    });
-                let _ = self.engine.unrest(UnrestRequest {
-                    node_key: nk,
-                    clear_ban: true,
-                    permanent_only: false,
-                    credential_replaced: true,
-                    model_scope: None,
-                });
-            }
 
-            // Resolve open actions for both account_id and vm_id.
+            // Resolve open actions for all related Claude ids.
             let mut total_resolved: u64 = 0;
-            for id in &ids_to_clear {
+            for id in &related_claude_ids {
                 for nt in ["account", "claude_vm"] {
                     total_resolved += self
                         .store

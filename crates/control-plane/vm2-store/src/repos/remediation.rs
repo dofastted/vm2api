@@ -6,6 +6,7 @@ use crate::error::Result;
 use crate::jscompat_local::iso_from_ms;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use tokio_postgres::Row;
 
 /// Terminal reason codes handled by the remediation reconciler.
@@ -686,6 +687,54 @@ impl RemediationRepo {
             )
             .await?;
         Ok(row.get::<_, i64>(0))
+    }
+
+    /// Batch-count successful (2xx) requests in the last 24h for all given `node_ids` in a single query.
+    pub async fn count_ok_requests_24h_batch(
+        &self,
+        node_ids: &[String],
+    ) -> Result<HashMap<String, i64>> {
+        if node_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let c = self.store.db().hot().await?;
+        let since = iso_from_ms(self.store.now_ms() - 86_400_000);
+        let rows = c
+            .query(
+                "SELECT COALESCE(final_account_id, account_id) AS eff_account_id,
+                        account_id,
+                        vm_id,
+                        COUNT(*)::bigint AS cnt
+                 FROM usage_logs
+                 WHERE created_at >= $2
+                   AND status BETWEEN 200 AND 299
+                   AND (
+                       COALESCE(final_account_id, account_id) = ANY($1)
+                       OR account_id = ANY($1)
+                       OR vm_id = ANY($1)
+                   )
+                 GROUP BY 1, 2, 3",
+                &[&node_ids, &since],
+            )
+            .await?;
+        let wanted: HashSet<&str> = node_ids.iter().map(String::as_str).collect();
+        let mut counts: HashMap<String, i64> = HashMap::new();
+        for row in rows {
+            let eff: Option<String> = row.get("eff_account_id");
+            let acc: Option<String> = row.get("account_id");
+            let vm: Option<String> = row.get("vm_id");
+            let cnt: i64 = row.get("cnt");
+            let mut matched: HashSet<&str> = HashSet::new();
+            for candidate in [eff.as_deref(), acc.as_deref(), vm.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                if wanted.contains(candidate) && matched.insert(candidate) {
+                    *counts.entry(candidate.to_owned()).or_insert(0) += cnt;
+                }
+            }
+        }
+        Ok(counts)
     }
 
     /// Query pool watermark (`active / total`) for Claude accounts (scoped by pool name if non-empty).

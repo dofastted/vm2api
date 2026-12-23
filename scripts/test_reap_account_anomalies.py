@@ -575,6 +575,58 @@ class TestReapAccountAnomalies(unittest.TestCase):
         self.assertEqual(updated_envs[dead_id]["auth_state"], "disabled")
         self.assertIsNone(updated_envs[dead_id]["proxy_id"])
 
+    def test_fail_closed_when_pg_unavailable_in_apply_mode(self) -> None:
+        dead_id = "gemini-666666666666666666666666"
+        env_dir = _make_dir_with_file(self.gemini_dir, dead_id, b"d" * 64)
+        old_ts = (datetime.now(timezone.utc) - timedelta(hours=100)).isoformat()
+        envs_path = self._write_envs(
+            {
+                dead_id: {
+                    "id": dead_id,
+                    "name": "dead-no-pg",
+                    "auth_state": "authorized",
+                    "proxy_id": "p-10",
+                    "updated_at": old_ts,
+                    "account": {"error_code": "TOS_VIOLATION"},
+                }
+            }
+        )
+        envs_before = envs_path.read_text(encoding="utf-8")
+
+        config = reaper.ReaperConfig(
+            dry_run=False,
+            gemini_dir=self.gemini_dir,
+            skip_pg=False,
+        )
+        report = reaper.run_reaper(
+            config,
+            pg=None,
+            rpc=FakeRpcClient(available=False),
+            pid_finder=lambda _id, _p: [],
+        )
+
+        self.assertTrue(report["errors"], "errors must be non-empty when pg=None in apply mode")
+        self.assertTrue(any("fail-closed" in err for err in report["errors"]))
+        cat2 = report["categories"]["dead_gemini_accounts"]
+        self.assertEqual(cat2["eligible"], [])
+        self.assertEqual(cat2["applied"], [])
+        self.assertEqual(envs_path.read_text(encoding="utf-8"), envs_before)
+        self.assertTrue(env_dir.exists())
+
+        # Also verify CLI --apply --confirm with PgClient.detect returning None exits non-zero and leaves disk untouched
+        with mock.patch.object(reaper.PgClient, "detect", return_value=None):
+            rc = reaper.main(
+                [
+                    "--apply",
+                    "--confirm",
+                    "--gemini-dir",
+                    str(self.gemini_dir),
+                ]
+            )
+        self.assertEqual(rc, 1)
+        self.assertEqual(envs_path.read_text(encoding="utf-8"), envs_before)
+        self.assertTrue(env_dir.exists())
+
 
 class TestGeminiHostOrphanRpcs(unittest.TestCase):
     def setUp(self) -> None:

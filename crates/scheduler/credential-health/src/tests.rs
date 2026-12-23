@@ -1409,10 +1409,14 @@ fn gemini_host_accepts_ban_suspected_client_unsupported_and_model_test_403_strik
         1_000,
     )
     .state;
-    assert!(matches!(
-        verdict(&suspected, 1_000).credential,
-        CredentialState::SuspectedBan { .. }
-    ));
+    let v_susp = verdict(&suspected, 1_000);
+    let until_ms = match v_susp.credential {
+        CredentialState::SuspectedBan { until_ms, .. } => until_ms,
+        other => panic!("expected SuspectedBan, got {other:?}"),
+    };
+    let g_susp = v_susp.gemini.as_ref().expect("gemini view");
+    assert_eq!(g_susp.status, "ban_suspected");
+    assert_eq!(g_susp.next_probe_at_ms, Some(until_ms));
 
     // 2. ClientUnsupported accepted on GeminiHost Inference
     let client_unsup = apply(

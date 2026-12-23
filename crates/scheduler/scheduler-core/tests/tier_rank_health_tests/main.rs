@@ -653,3 +653,14 @@ async fn c_class_soft_failure_skips_quality_penalty_and_probe_one_skips_fb_strea
     gemini_pool_and_quota::c_class_soft_failure_skips_quality_penalty_and_probe_one_skips_fb_streak()
         .await;
 }
+
+#[tokio::test]
+async fn gemini_host_ban_suspected_cooldown_cleared_by_observe_health_200() {
+    gemini_pool_and_quota::gemini_host_ban_suspected_cooldown_cleared_by_observe_health_200().await;
+}
+
+#[tokio::test]
+async fn gemini_host_observe_health_200_recovers_while_fleet_breaker_tripped() {
+    gemini_pool_and_quota::gemini_host_observe_health_200_recovers_while_fleet_breaker_tripped()
+        .await;
+}

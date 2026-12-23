@@ -1607,3 +1607,96 @@ async fn background_skips_quarantined_disabled_and_unschedulable_envs() {
         );
     }
 }
+
+#[tokio::test]
+async fn check_models_holds_off_ban_suspected_until_next_probe_then_probes() {
+    use vm2_gemini_admin::background::Background;
+
+    struct BanSuspectedSched {
+        passed: Mutex<bool>,
+        next_probe_at_ms: Mutex<i64>,
+        results: Mutex<Vec<Value>>,
+    }
+
+    #[async_trait]
+    impl SchedulerView for BanSuspectedSched {
+        async fn sync_config_now(&self, _: &str) {}
+        fn model_result(&self, id: &str, _model: &str, result: &Value) {
+            assert_eq!(id, ENV);
+            self.results.lock().push(result.clone());
+            *self.passed.lock() = result["http_status"] == 200;
+        }
+        fn quota_group(&self, model: &str) -> Option<String> {
+            model.starts_with("gemini-").then(|| "gemini".into())
+        }
+        fn environment_restriction(&self, _: &str) -> Value {
+            let passed = *self.passed.lock();
+            if passed {
+                return json!({
+                    "liveNode": {
+                        "schedulable": true,
+                        "health_verdict": {
+                            "quarantined": false,
+                            "gemini": { "status": "available" }
+                        }
+                    }
+                });
+            }
+            json!({
+                "liveNode": {
+                    "schedulable": false,
+                    "health_verdict": {
+                        "quarantined": true,
+                        "credential": { "suspected_ban": { "until_ms": *self.next_probe_at_ms.lock() } },
+                        "gemini": {
+                            "status": "ban_suspected",
+                            "next_probe_at_ms": *self.next_probe_at_ms.lock()
+                        }
+                    }
+                }
+            })
+        }
+        async fn credential_replaced(&self, _: &str) {}
+    }
+
+    let mut env = base_env("authorized");
+    env["models_discovered"] = json!(true);
+    env["models"] = json!(["gemini-3-flash"]);
+    let host = FakeHost::new(env);
+    let sched = Arc::new(BanSuspectedSched {
+        passed: Mutex::new(false),
+        next_probe_at_ms: Mutex::new(i64::MAX),
+        results: Mutex::new(Vec::new()),
+    });
+    let mut deps = GeminiPanelDeps::new(host.clone(), Arc::new(NoMaint));
+    deps.loopback_post = Some(host.clone());
+    deps.loopback = Some(LoopbackTarget {
+        base_url: "http://localhost".into(),
+        api_key: "test".into(),
+    });
+    deps.test_chat_models = Some(Arc::new(Models));
+    deps.proxy_pool = Some(Arc::new(Pool));
+    deps.scheduler = sched.clone();
+    let bg = Background {
+        panel: Arc::new(GeminiPanel::new(deps)),
+    };
+
+    // Before next_probe_at_ms: must hold off and NOT probe.
+    *sched.next_probe_at_ms.lock() = bg.panel.now() + 60_000;
+    bg.check_models().await.unwrap();
+    assert!(
+        sched.results.lock().is_empty(),
+        "check_models must hold off ban_suspected before next_probe_at_ms"
+    );
+    assert!(!*sched.passed.lock());
+
+    // Once now >= next_probe_at_ms: must run a single recovery probe and pass.
+    *sched.next_probe_at_ms.lock() = bg.panel.now();
+    bg.check_models().await.unwrap();
+    assert_eq!(
+        sched.results.lock().len(),
+        1,
+        "check_models must trigger a recovery probe once due for ban_suspected"
+    );
+    assert!(*sched.passed.lock());
+}

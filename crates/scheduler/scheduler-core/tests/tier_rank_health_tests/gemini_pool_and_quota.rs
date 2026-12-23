@@ -2476,3 +2476,139 @@ pub(super) async fn c_class_soft_failure_skips_quality_penalty_and_probe_one_ski
         "probe_one first_byte_timeout must NOT increment streak (still < 2) or add node cooldown"
     );
 }
+
+pub(super) async fn gemini_host_ban_suspected_cooldown_cleared_by_observe_health_200() {
+    let clock = Arc::new(ManualClock::new(BAN_T0));
+    let mut config = gemini_health_pool(&["a"]).config_snapshot().raw.clone();
+    config
+        .gemini_turn_bindings
+        .insert("gemini_env:a".into(), GeminiTurnBinding::default());
+    config.credential_health.gemini = CredentialHealthMode::Enforce;
+    let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: "ban-susp-gem".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: config,
+        ..Default::default()
+    });
+    model_result(&eng, 200, "");
+    clock.advance_ms(100);
+
+    let lease = eng.acquire(gemini_health_req("r_susp")).await.unwrap();
+    let now = clock.now_ms();
+    eng.release(ReleaseRequest {
+        lease_id: lease.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(403),
+        error_class: Some(ErrorClass::AuthError),
+        error_signature: Some("ban_suspected".to_owned()),
+        ..Default::default()
+    });
+
+    let live_susp = eng.live_snapshot();
+    let node_susp = &live_susp.nodes[0];
+    assert_eq!(
+        node_susp.node_cooldown_reason.as_deref(),
+        Some("ban_suspected"),
+        "SuspectedBan on GeminiHost must set ban_suspected node cooldown"
+    );
+    assert!(
+        node_susp.node_cooldown_until_ms > now,
+        "ban_suspected cooldown must be active"
+    );
+    assert!(!node_susp.schedulable);
+
+    // Advance past the 5-minute BAN_SUSPECT_QUARANTINE_MS window before the recovery probe.
+    clock.advance_ms(300_001);
+    model_result(&eng, 200, "");
+
+    let live_ok = eng.live_snapshot();
+    let node_ok = &live_ok.nodes[0];
+    assert!(
+        node_ok.schedulable,
+        "observe_health 200 must restore GeminiHost schedulability"
+    );
+    assert_eq!(
+        node_ok.node_cooldown_until_ms, 0,
+        "observe_health 200 must clear ban_suspected node_cooldown_until_ms"
+    );
+    assert_eq!(
+        node_ok.node_cooldown_reason, None,
+        "observe_health 200 must clear ban_suspected node_cooldown_reason"
+    );
+}
+
+pub(super) async fn gemini_host_observe_health_200_recovers_while_fleet_breaker_tripped() {
+    let clock = Arc::new(ManualClock::new(BAN_T0));
+    let ids = ["n1", "n2", "n3", "n4", "n5", "n6", "n7"];
+    let mut config = gemini_health_pool(&ids).config_snapshot().raw.clone();
+    for id in ids {
+        config.gemini_turn_bindings.insert(
+            CompactString::from(format!("gemini_env:{id}")),
+            GeminiTurnBinding::default(),
+        );
+    }
+    config.credential_health.gemini = CredentialHealthMode::Enforce;
+    let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: "breaker-rec-gem".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: config,
+        ..Default::default()
+    });
+    for id in ids {
+        eng.observe_health(HealthObserveRequest {
+            node_key: format!("gemini_env:{id}").into(),
+            source: "model_test".into(),
+            http_status: Some(200),
+            raw_json: Some(serde_json::json!({"model":"gemini-2.5-pro"})),
+            ..Default::default()
+        });
+    }
+    clock.advance_ms(100);
+
+    // Trip Gemini FleetBreaker (> 5 distinct nodes entering quarantine)
+    for id in ["n1", "n2", "n3", "n4", "n5", "n6"] {
+        let resp = eng.observe_health(HealthObserveRequest {
+            node_key: format!("gemini_env:{id}").into(),
+            source: "model_test".into(),
+            http_status: Some(403),
+            upstream_reason: Some("VALIDATION_REQUIRED".into()),
+            raw_json: Some(serde_json::json!({"model":"gemini-2.5-pro"})),
+            ..Default::default()
+        });
+        if id == "n6" {
+            assert!(resp.breaker_tripped);
+        }
+    }
+    let n1_before = eng
+        .live_snapshot()
+        .nodes
+        .into_iter()
+        .find(|n| n.node_key == "gemini_env:n1")
+        .unwrap();
+    assert!(!n1_before.schedulable, "n1 must be quarantined before recovery");
+
+    // While FleetBreaker is still tripped, observe_health 200 on n1 must recover it!
+    clock.advance_ms(100);
+    let rec = eng.observe_health(HealthObserveRequest {
+        node_key: "gemini_env:n1".into(),
+        source: "model_test".into(),
+        http_status: Some(200),
+        raw_json: Some(serde_json::json!({"model":"gemini-2.5-pro"})),
+        ..Default::default()
+    });
+    assert!(rec.accepted > 0, "recovery 200 must be accepted");
+    let n1_after = eng
+        .live_snapshot()
+        .nodes
+        .into_iter()
+        .find(|n| n.node_key == "gemini_env:n1")
+        .unwrap();
+    assert!(
+        n1_after.schedulable,
+        "observe_health 200 must recover GeminiHost even while FleetBreaker is tripped"
+    );
+}

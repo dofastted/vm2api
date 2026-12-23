@@ -73,6 +73,10 @@ impl SchedulerEngine {
             if let Some(rt) = self.nodes.get(node_key) {
                 let mut st = rt.inner.lock();
                 st.gemini_health = Some(Arc::new(health.clone()));
+                if health.available() && st.node_cooldown_reason.as_deref() == Some("ban_suspected") {
+                    st.node_cooldown_until_ms = 0;
+                    st.node_cooldown_reason = None;
+                }
                 st.sync_fast(&rt.fast);
             }
             return (!health.available()).then_some(health.status);

@@ -615,7 +615,9 @@ impl Background {
             let verdict = runtime
                 .get(id)
                 .map_or(&Value::Null, |v| &v["liveNode"]["health_verdict"]);
-            if is_quarantined_health_verdict(verdict) {
+            if is_quarantined_health_verdict(verdict)
+                && verdict["gemini"]["status"] != "ban_suspected"
+            {
                 continue;
             }
             let health = &verdict["gemini"];
@@ -703,6 +705,7 @@ impl Background {
                 continue;
             }
             let account_probe = (health["status"] == "restricted" && !initial_limit)
+                || health["status"] == "ban_suspected"
                 || !health["runtime_fault"].is_null();
             if account_probe && !due {
                 continue;
