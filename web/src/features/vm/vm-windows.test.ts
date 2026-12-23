@@ -19,6 +19,7 @@ import {
   vmWindows,
   zoneOf,
 } from './vm-rack-model'
+import { sortVms } from './vm-table'
 import { windowTiming } from './window-timing'
 
 function vm(over: Partial<Vm> = {}): Vm {
@@ -715,5 +716,109 @@ describe('简明巡检的额度、原因与主按钮', () => {
       'unavailable',
       'normal',
     ])
+  })
+})
+
+describe('降智账号不算正常', () => {
+  const now = Date.parse('2026-12-20T12:00:00Z')
+  const codex = (deg: Vm['openai_degradation'], over: Partial<Vm> = {}): Vm =>
+    vm({
+      platform: 'openai',
+      availability_state: 'available',
+      openai_degradation: deg,
+      ...over,
+    })
+  const degraded = codex({ status: 'degraded', consecutive_degraded: 1 })
+  const restrictedDeg = codex(
+    { status: 'degraded', consecutive_degraded: 3, restricted: true },
+    { restricted: true, restrict_reasons: ['openai_degraded'] }
+  )
+  const restrictedProbeOk = codex({
+    status: 'normal',
+    consecutive_degraded: 0,
+    restricted: true,
+  })
+  const enforceRestricted = codex(
+    { status: 'degraded', consecutive_degraded: 3, restricted: true },
+    {
+      health_mode: 'enforce',
+      restrict_reasons: ['openai_degraded'],
+      health_verdict: {
+        credential: { kind: 'valid' },
+        capacity: [],
+        path: { kind: 'ok' },
+        schedulability: { kind: 'eligible' },
+        findings: [],
+      },
+    }
+  )
+  const manualOffDeg = codex(
+    { status: 'degraded', consecutive_degraded: 3, restricted: true },
+    {
+      schedulable: false,
+      schedule_state: 'off',
+      schedule_manual: true,
+      availability_state: 'unavailable',
+    }
+  )
+
+  it('降智和降智受限归「受限」并计入需关注，不可用优先', () => {
+    for (const slot of [
+      degraded,
+      restrictedDeg,
+      restrictedProbeOk,
+      enforceRestricted,
+    ]) {
+      expect(vmListState(slot)).toBe('restricted')
+      expect(needsAttention(slot)).toBe(true)
+      expect(matchesZone(slot, 'focus')).toBe(true)
+      expect(matchesZone(slot, 'normal')).toBe(false)
+    }
+    expect(vmListState(manualOffDeg)).toBe('unavailable')
+    expect(needsAttention(manualOffDeg)).toBe(false)
+  })
+
+  it('未探测、已解除和 Claude / Gemini 带降智字段时仍按原规则', () => {
+    const recovered = codex({ status: 'normal', consecutive_degraded: 0 })
+    const unknown = codex({ status: 'unknown', consecutive_degraded: 0 })
+    const claude = vm({
+      platform: 'anthropic',
+      openai_degradation: { status: 'degraded', consecutive_degraded: 3 },
+    })
+    for (const slot of [recovered, unknown, codex(null), claude]) {
+      expect(vmListState(slot)).toBe('normal')
+    }
+  })
+
+  it('原因写清是否仍在接单，主按钮能解除降智受限', () => {
+    expect(slotReason(degraded, now)).toBe('降级，仍在接单')
+    expect(degradationSaysItAll(degraded)).toBe(false)
+    expect(slotAction(degraded)).toEqual({ kind: 'switch' })
+    for (const slot of [restrictedDeg, restrictedProbeOk, enforceRestricted]) {
+      expect(slotReason(slot, now)).toBe('模型降级')
+      expect(degradationSaysItAll(slot)).toBe(true)
+      expect(slotAction(slot)).toEqual({ kind: 'recover', label: '解除受限' })
+    }
+  })
+
+  it('分组、计数和排序把降智账号放进受限', () => {
+    const ok = vm({ id: 'ok', platform: 'openai' })
+    const slots = [
+      { ...degraded, id: 'deg' },
+      { ...enforceRestricted, id: 'enf' },
+      ok,
+    ]
+    expect(fleetSummary(slots).counts).toEqual({
+      normal: 1,
+      restricted: 2,
+      unavailable: 0,
+    })
+    expect(
+      groupSlots(slots, false).map((g) => [g.state, g.vms.map((v) => v.id)])
+    ).toEqual([
+      ['normal', ['ok']],
+      ['restricted', ['deg', 'enf']],
+    ])
+    expect(sortVms(slots, 'slot', 'asc').map((v) => v.id)[0]).toBe('ok')
   })
 })
