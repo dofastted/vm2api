@@ -590,7 +590,7 @@ function scheduler(v: VendorId): SettingPage {
         G('用量保护', [
           S('5 小时上限生效', 'quota.block_on_5h'),
           S('每周上限生效', 'quota.block_on_7d'),
-          PCT('老会话可超出', 'quota.gate_overshoot', 0, 10),
+          PCT('老会话可超出用量上限', 'quota.gate_overshoot', 0, 10),
           S('不把额度用到底', 'quota.exhaustion_guard'),
           PCT('到此不接新会话', 'quota.exhaustion_guard_new_session', 50, 99, {
             needs: 'quota.exhaustion_guard',
@@ -598,10 +598,10 @@ function scheduler(v: VendorId): SettingPage {
           PCT('到此完全停用', 'quota.exhaustion_guard_stop', 50, 100, {
             needs: 'quota.exhaustion_guard',
           }),
-          S('快到上限时拦大请求', 'quota.guard_large_cold'),
           PCT('离上限多近算快到', 'quota.critical_band', 0, 15, {
-            needs: 'quota.guard_large_cold',
+            hint: '到这一段后，新会话优先给其他账号。',
           }),
+          S('快到上限时拦大请求', 'quota.guard_large_cold'),
           N(
             '多大算大请求',
             'quota.large_cold_uncached_tokens',
@@ -1519,7 +1519,7 @@ const SYSTEM: readonly SettingPage[] = [
       G('请求体', [
         N('单次请求最大', 'failover.max_request_mib', 'MiB', 8, 128, {
           maxAt: 'max_body_mib',
-          hint: '对 Anthropic 和 OpenAI 生效。',
+          hint: '三家共用。',
         }),
       ]),
     ],
