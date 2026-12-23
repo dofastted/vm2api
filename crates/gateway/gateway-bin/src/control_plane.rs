@@ -541,6 +541,28 @@ impl ControlPlaneRuntime {
                 Arc::clone(&notify_backend) as Arc<dyn vm2_panel::notify::NotifyBackend>,
             ),
         );
+        #[cfg(unix)]
+        if let Ok(limit) = crate::fd_limit::raise_nofile_limit() {
+            let svc = Arc::clone(&notify_svc);
+            crate::fd_limit::spawn_fd_monitor(limit, move |open, limit| {
+                let svc = Arc::clone(&svc);
+                tokio::spawn(async move {
+                    let cfg = svc.config();
+                    if cfg.get("enabled") != Some(&Value::Bool(true)) {
+                        return;
+                    }
+                    let message = vm2_panel::notify::NotifyMessage {
+                        kind: "fd_limit".into(),
+                        title: "网关打开文件数接近上限".into(),
+                        text: format!("当前 {open}，上限 {limit}。耗尽后会出现大面积失败。"),
+                    };
+                    let result = svc.dispatch(&cfg, &message).await;
+                    if result.get("ok") != Some(&Value::Bool(true)) {
+                        warn!(result = %result, "fd limit alert not delivered");
+                    }
+                });
+            });
+        }
         let routing_hooks = Arc::new(ProcessRoutingHooks::new(
             Arc::clone(&engine),
             Arc::clone(&wired.store),

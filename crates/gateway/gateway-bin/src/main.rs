@@ -48,6 +48,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_target(false)
         .init();
 
+    #[cfg(unix)]
+    match gateway_bin::fd_limit::raise_nofile_limit() {
+        Ok(limit) => info!(limit, "open file limit"),
+        Err(e) => warn!(error = %e, "could not raise the open file limit"),
+    }
+
     let cfg = GatewayConfig::from_env()?;
     // Refuse to start on a mistyped ownership setting or a route Rust cannot serve, before any
     // port is bound.
