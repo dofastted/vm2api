@@ -11,6 +11,7 @@ import {
 import { summarizeGeminiQuotaFamilies } from '@/lib/gemini-quota-groups'
 import { healthBuckets, type HealthBucket } from '@/lib/vm-health'
 import {
+  isRestrictedSchedule,
   poolStatus,
   restrictionBadgeText,
   restrictionUntilOf,
@@ -26,6 +27,7 @@ import {
   codexWindowMode,
   leftPct,
   needsAttention,
+  openAiDegradedState,
   vmListState,
   vmWindows,
   type VmListState,
@@ -196,18 +198,26 @@ function isOccupied(vm: Vm): boolean {
   return reasons.length > 0 && reasons.every((reason) => OCCUPIED.has(reason))
 }
 
-/** 现在的状态只由模型降级造成：降级徽章已经说清楚，不用再写一遍原因。 */
-export function degradationSaysItAll(vm: Vm): boolean {
-  const deg = vm.openai_degradation
-  const state = vmListState(vm)
-  if (state === 'normal') return !vm.warmup && deg?.status === 'degraded'
+/** 受限只因为模型降智：调度侧没有别的限制原因。 */
+function degradationOnly(vm: Vm): boolean {
+  if (!openAiDegradedState(vm)) return false
+  if (!isRestrictedSchedule(vm)) return true
   const reasons = vm.restrict_reasons ?? []
   return (
-    state === 'restricted' &&
-    !vm.warmup &&
-    deg?.restricted === true &&
     reasons.length > 0 &&
     reasons.every((reason) => reason === 'openai_degraded')
+  )
+}
+
+/**
+ * 现在的状态只由降智受限造成：受限徽章已经说清楚，不用再写一遍原因。
+ * 降智未受限仍要写「仍在接单」，不能藏。
+ */
+export function degradationSaysItAll(vm: Vm): boolean {
+  return (
+    !vm.warmup &&
+    openAiDegradedState(vm) === 'restricted' &&
+    degradationOnly(vm)
   )
 }
 
@@ -222,6 +232,11 @@ export function slotReason(vm: Vm, now: number): string {
 function stateReason(vm: Vm, now: number): string {
   const state = vmListState(vm)
   if (state === 'restricted') {
+    if (degradationOnly(vm)) {
+      return openAiDegradedState(vm) === 'restricted'
+        ? '模型降级'
+        : '降级，仍在接单'
+    }
     const text = restrictionBadgeText(vm) ?? '受限'
     if (isOccupied(vm)) {
       const occ = vmSessionOccupancy(vm)
@@ -261,7 +276,6 @@ function stateReason(vm: Vm, now: number): string {
     if (vmManuallyOff(vm)) return '已手动暂停调度'
     return vm.unschedulable_text || poolStatus(vm).text || '不可用'
   }
-  if (vm.openai_degradation?.status === 'degraded') return '降级，仍在接单'
   const quota = slotQuota(vm, now)
   if (
     quota.kind === 'readings' &&

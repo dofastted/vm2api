@@ -13,7 +13,6 @@ import {
 import {
   availabilityStateOf,
   claudeTier,
-  isRestrictedSchedule,
   vmCredDead,
   vmFailedAt,
 } from '@/lib/vm-status'
@@ -22,6 +21,7 @@ import {
   leftPct,
   vmWindows,
   matchesZone,
+  vmListState,
   type VmZoneFilter,
 } from '@/features/vm/vm-rack-model'
 import type { VmPlatform } from './vm-platform'
@@ -37,7 +37,7 @@ function statusRank(vm: Vm): number {
   if (availabilityStateOf(vm) === 'unavailable') {
     return vmCredDead(vm) ? 3 : 2
   }
-  const restrictedPenalty = isRestrictedSchedule(vm) ? 1 : 0
+  const restrictedPenalty = vmListState(vm) === 'restricted' ? 1 : 0
   const level = Number(vm.schedule_level)
   const tierOffset =
     Number.isInteger(level) && level >= 1 && level <= 10
@@ -103,8 +103,8 @@ export function sortVms(
       if (da !== db) return da ? 1 : -1
       if (da && db) return deadCmp(a, b)
     } else {
-      const ra = isRestrictedSchedule(a)
-      const rb = isRestrictedSchedule(b)
+      const ra = vmListState(a) === 'restricted'
+      const rb = vmListState(b) === 'restricted'
       if (ra !== rb) return ra ? 1 : -1
     }
     if (key === 'expiry') {

@@ -21,7 +21,6 @@ import {
   accountUsable,
   poolStatus,
   proxyNamedLabel,
-  isRestrictedSchedule,
   restrictionBadgeText,
   restrictionCopy,
   restrictionUntilOf,
@@ -55,9 +54,14 @@ import { OpenaiQuotaPanel } from '@/features/vm/openai-quota-panel'
 import { proxyHealthOf } from '@/features/vm/proxy-health'
 import { RuntimeChip } from '@/features/vm/runtime-chip'
 import { ClaudeQuotaObservations } from '@/features/vm/usage-windows'
+import { slotReason } from '@/features/vm/vm-brief-model'
 import { VmMemoryBlock } from '@/features/vm/vm-memory-block'
 import { useVmPerms } from '@/features/vm/vm-perms'
-import { codexWindowMode, vmWindows } from '@/features/vm/vm-rack-model'
+import {
+  codexWindowMode,
+  vmListState,
+  vmWindows,
+} from '@/features/vm/vm-rack-model'
 import { VmSchedulingBlock } from '@/features/vm/vm-scheduling'
 import { telemetryEnabled } from './telemetry-policy'
 import { telemetryStatusLabel } from './telemetry-status'
@@ -319,9 +323,9 @@ export function VmStatusBoard(props: Props) {
             <Field label='调度状态' compact>
               <span className='inline-flex flex-wrap items-center gap-1.5'>
                 <span>{scheduleStateLabel(vm)}</span>
-                {isRestrictedSchedule(vm) ? (
+                {vmListState(vm) === 'restricted' ? (
                   <span className='rounded bg-[color:var(--status-caution-bg)] px-1.5 py-0.5 text-[11px] font-medium text-[color:var(--status-caution)]'>
-                    受限 · {restrictionBadgeText(vm) || '受限'}
+                    受限 · {restrictionBadgeText(vm) ?? slotReason(vm, now)}
                   </span>
                 ) : null}
               </span>
