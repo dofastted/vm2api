@@ -694,7 +694,7 @@ describe('VM row interaction and health', () => {
       </QueryClientProvider>
     )
     expect(editor).toContain('控制每台 VM 的会话占位数')
-    expect(editor).toContain('已成功对话在空闲窗口内保持粘性占座')
+    expect(editor).toContain('只有正在执行的会话占位，结束后立即释放')
     expect(editor).toContain('跟随 · 6')
     expect(editor).toMatch(/<select[^>]*aria-label="每个主会话的子代理上限"/)
     expect(editor).toContain('<option value="20">20</option>')
