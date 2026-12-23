@@ -84,6 +84,26 @@ chmod +x deploy/bluegreen/bg-deploy.sh
 
 这一节适用于升级到 v2.0.255 之后的版本。
 
+**用自签名 Gemini 载荷的机器，先看这段。** 自签名载荷指清单用 `files[]` 列文件的载荷，它只接受 agy 1.5.9。目前 `install.sh` 准备 Gemini 宿主时会把 agy 换成 1.6.0，宿主随后报 `gemini_payload_invalid`。修复发布前：
+
+- 不要补跑 `prepare-gemini`。
+- 用新脚本执行 `upgrade` 也会走到同一步。升级会继续完成，只提示 Gemini 宿主未就绪；升完按下面的步骤换回 agy。
+- 已经碰到的，把载荷目录里自带的 agy 复制回去，再重启宿主。`/opt/vm2api` 换成实际的部署目录，`/path/to/payload` 换成安装时用的载荷目录：
+
+```bash
+sudo install -m 755 /path/to/payload/agy /opt/vm2api/share/gemini/current/agy
+sudo systemctl restart vm2api-gemini.service
+```
+
+换回的是载荷里的原样文件。宿主日志提示 `eligibility patch is NOT applied` 时，打上资格补丁再重启一次：
+
+```bash
+sudo python3 -I /usr/local/lib/vm2api-gemini/scripts/gemini_agy_patch.py patch --no-backup --path /opt/vm2api/share/gemini/current/agy
+sudo systemctl restart vm2api-gemini.service
+```
+
+CRAG 订阅载荷按代码不受影响（宿主不校验它的 agy 摘要），`prepare-gemini` 没有在这种载荷上实测过。
+
 v2.0.252 及更早版本的 `install.sh` 会从目标版本下载旧 Node 文件（`legacy/scripts/install-gemini-payload.mjs`、`legacy/node/src/lib/gemini/payload.mjs`、`scripts/fetch-artifact-grant.mjs` 和它引用的 `artifact-grant.mjs`）。这些文件已经删除，所以旧脚本能升级控制面，但更新不了 Gemini 宿主：它会提示「Gemini 宿主服务未就绪」。下载失败发生在停止任何服务之前，原来的 Gemini 宿主照常运行，版本停在旧版。
 
 有 Google 账号的机器，用 curl 下载 `main` 上的 `install.sh` 升级：
