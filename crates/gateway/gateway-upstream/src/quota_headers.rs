@@ -2190,6 +2190,27 @@ fn is_gemini_upstream_switch_text(text_lower: &str) -> bool {
         || text_lower.contains("\"status\": \"internal\"")
 }
 
+fn is_gemini_upstream_overload_503_text(text_lower: &str) -> bool {
+    is_overloaded_text(text_lower)
+        || text_lower.contains("model_capacity_exhausted")
+        || text_lower.contains("no capacity available")
+        || text_lower.contains("\"status\":\"unavailable\"")
+        || text_lower.contains("\"status\": \"unavailable\"")
+        || text_lower.contains("\"upstream_reason\":\"unavailable\"")
+        || text_lower.contains("\"upstream_reason\": \"unavailable\"")
+        || text_lower.contains("gemini_upstream_unavailable")
+        || text_lower.contains("upstream_unavailable")
+        || text_lower.contains("upstream_overloaded")
+        || text_lower.contains("provider_overloaded")
+        || text_lower.contains("high demand")
+        || text_lower.contains("service is currently unavailable")
+        || text_lower.contains("service temporarily unavailable")
+        || text_lower.contains("temporarily unavailable")
+        || text_lower.contains("service unavailable")
+        || text_lower == "unavailable"
+        || text_lower.starts_with("unavailable:")
+}
+
 /// Gemini / Google-series SSOT upstream error classifier (aligns with `src/lib/gemini/error-policy.mjs`).
 /// Ensures account/quota/capacity/proxy/worker/upstream errors cool the failing account and switch
 /// accounts, while keeping refusals, context overflow, host configuration errors and invalid requests terminal.
@@ -2402,12 +2423,7 @@ pub fn classify_gemini_upstream_response(
         };
     }
 
-    if code == 503
-        && (text_lower.contains("model_capacity_exhausted")
-            || text_lower.contains("no capacity available")
-            || text_lower.contains("\"status\":\"unavailable\"")
-            || text_lower.contains("\"status\": \"unavailable\""))
-    {
+    if code == 503 && is_gemini_upstream_overload_503_text(&text_lower) {
         let is_model_cap = text_lower.contains("model_capacity_exhausted")
             || text_lower.contains("no capacity available");
         return UpstreamHttpClassification {
@@ -2429,8 +2445,9 @@ pub fn classify_gemini_upstream_response(
     }
 
     if code == 429
-        || is_gemini_account_quota_exhausted_text(&text_lower)
-        || is_gemini_capacity_or_rate_limit_text(&text_lower)
+        || (!matches!(code, 400 | 401 | 403)
+            && (is_gemini_account_quota_exhausted_text(&text_lower)
+                || is_gemini_capacity_or_rate_limit_text(&text_lower)))
     {
         let account_exhausted = is_gemini_account_quota_exhausted_text(&text_lower);
         return UpstreamHttpClassification {
@@ -2466,9 +2483,10 @@ pub fn classify_gemini_upstream_response(
         };
     }
 
-    if is_gemini_upstream_switch_text(&text_lower) {
+    if matches!(code, 500..=599) && is_gemini_upstream_switch_text(&text_lower) {
         let overloaded = code == 529
             || is_overloaded_text(&text_lower)
+            || (matches!(code, 502 | 503) && is_gemini_upstream_overload_503_text(&text_lower))
             || text_lower.contains("model_capacity_exhausted")
             || text_lower.contains("no capacity available")
             || text_lower.contains("\"status\":\"unavailable\"")
@@ -2530,9 +2548,15 @@ pub fn classify_gemini_canonical_error_with_raw(
     } else {
         format!("{code}: {message}")
     };
+    let raw_trimmed = raw_json.map(str::trim).filter(|s| !s.is_empty());
+    let classify_text = match (base.is_empty(), raw_trimmed) {
+        (true, Some(raw)) => raw.to_owned(),
+        (false, Some(raw)) => format!("{base}\n{raw}"),
+        (_, None) => base,
+    };
     let mut class =
-        classify_gemini_upstream_response(http_status, &HeaderMap::new(), Some(&base), 0);
-    if let Some(raw) = raw_json.map(str::trim).filter(|s| !s.is_empty()) {
+        classify_gemini_upstream_response(http_status, &HeaderMap::new(), Some(&classify_text), 0);
+    if let Some(raw) = raw_trimmed {
         let raw_lower = raw.to_ascii_lowercase();
         class.action_url = extract_google_action_url(raw).or(class.action_url);
         if class.upstream_reason.is_none() {
@@ -3769,6 +3793,139 @@ mod tests {
             assert_eq!(cls.reason.as_str(), expected_reason);
             assert_eq!(cls.upstream_reason.as_deref(), expected_upstream);
         }
+
+        // 4. gemini-host.py 503 envelopes and high-demand wording classify as Overloaded529.
+        for (body, expected_reason, expected_upstream) in [
+            (
+                r#"{"code":"gemini_upstream_unavailable","message":"The service is currently unavailable.","worker_code":"upstream_unavailable","upstream_status":503}"#,
+                "provider_overloaded",
+                None,
+            ),
+            (
+                r#"{"error":{"code":503,"message":"This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later."}}"#,
+                "provider_overloaded",
+                None,
+            ),
+            (
+                r#"{"code":"gemini_upstream_unavailable","message":"No capacity","upstream_reason":"MODEL_CAPACITY_EXHAUSTED","upstream_status":503}"#,
+                "model_capacity_exhausted",
+                Some("MODEL_CAPACITY_EXHAUSTED"),
+            ),
+        ] {
+            let cls = classify_gemini_upstream_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &empty,
+                Some(body),
+                0,
+            );
+            assert_eq!(
+                cls.error_class,
+                ErrorClass::Overloaded529,
+                "gemini-host 503 {body} must classify as Overloaded529"
+            );
+            assert!(cls.retryable);
+            assert!(!cls.retry_same_account);
+            assert_eq!(cls.reason.as_str(), expected_reason);
+            assert_eq!(cls.upstream_reason.as_deref(), expected_upstream);
+        }
+
+        // 5. SSE canonical error classification preserves raw_json UNAVAILABLE / MODEL_CAPACITY_EXHAUSTED / retryDelay.
+        let sse_unavail_raw = classify_gemini_canonical_error_with_raw(
+            503,
+            "UNAVAILABLE",
+            "The service is currently unavailable.",
+            Some(
+                r#"{"error":{"code":503,"status":"UNAVAILABLE","message":"The service is currently unavailable."}}"#,
+            ),
+        );
+        assert_eq!(sse_unavail_raw.error_class, ErrorClass::Overloaded529);
+        assert_eq!(sse_unavail_raw.reason.as_str(), "provider_overloaded");
+
+        let sse_unavail_no_raw = classify_gemini_canonical_error_with_raw(
+            503,
+            "UNAVAILABLE",
+            "generic backend failure",
+            None,
+        );
+        assert_eq!(sse_unavail_no_raw.error_class, ErrorClass::Overloaded529);
+        assert_eq!(sse_unavail_no_raw.reason.as_str(), "provider_overloaded");
+
+        let sse_cap_raw = classify_gemini_canonical_error_with_raw(
+            503,
+            "UNAVAILABLE",
+            "Temporary upstream issue",
+            Some(
+                r#"{"error":{"code":503,"status":"UNAVAILABLE","message":"Temporary upstream issue","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"7s"}]}}"#,
+            ),
+        );
+        assert_eq!(sse_cap_raw.error_class, ErrorClass::Overloaded529);
+        assert_eq!(sse_cap_raw.reason.as_str(), "model_capacity_exhausted");
+        assert_eq!(
+            sse_cap_raw.upstream_reason.as_deref(),
+            Some("MODEL_CAPACITY_EXHAUSTED")
+        );
+        assert_eq!(sse_cap_raw.retry_after_sec, Some(7));
+
+        // 6. Counterexamples stay Server5xx.
+        for (status, body) in [
+            (
+                StatusCode::BAD_GATEWAY,
+                r#"{"code":"gemini_inference_failed","message":"bad gateway"}"#,
+            ),
+            (
+                StatusCode::BAD_GATEWAY,
+                r#"{"error":{"code":"acp_models_uninitialized","message":"missing models"}}"#,
+            ),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                r#"{"error":{"code":500,"status":"INTERNAL","message":"internal error"}}"#,
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                r#"{"error":{"code":503,"message":"generic backend failure"}}"#,
+            ),
+        ] {
+            let cls = classify_gemini_upstream_response(status, &empty, Some(body), 0);
+            assert_eq!(
+                cls.error_class,
+                ErrorClass::Server5xx,
+                "counterexample {status} {body} must stay Server5xx"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_gemini_canonical_error_with_raw_respects_4xx_status_boundaries() {
+        let raw_400 = r#"{"error":{"code":400,"status":"UNAVAILABLE","details":[{"reason":"MODEL_CAPACITY_EXHAUSTED"},{"retryDelay":"7s"}]}}"#;
+        let c400 = classify_gemini_canonical_error_with_raw(
+            400,
+            "INVALID_ARGUMENT",
+            "bad request",
+            Some(raw_400),
+        );
+        assert_eq!(c400.error_class, ErrorClass::Client4xx);
+        assert!(!c400.retryable);
+
+        let raw_401 = r#"{"error":{"code":401,"status":"UNAVAILABLE","details":[{"reason":"MODEL_CAPACITY_EXHAUSTED"},{"retryDelay":"7s"}]}}"#;
+        let c401 = classify_gemini_canonical_error_with_raw(
+            401,
+            "UNAUTHENTICATED",
+            "invalid token",
+            Some(raw_401),
+        );
+        assert_eq!(c401.error_class, ErrorClass::AuthError);
+        assert!(c401.retryable);
+
+        let raw_403 = r#"{"error":{"code":403,"status":"UNAVAILABLE","details":[{"reason":"MODEL_CAPACITY_EXHAUSTED"},{"retryDelay":"7s"}]}}"#;
+        let c403 = classify_gemini_canonical_error_with_raw(
+            403,
+            "PERMISSION_DENIED",
+            "access denied",
+            Some(raw_403),
+        );
+        assert_eq!(c403.error_class, ErrorClass::AuthError);
+        assert_eq!(c403.reason.as_str(), "upstream_403");
+        assert!(!c403.auth_dead);
     }
 
     #[test]

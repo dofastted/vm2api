@@ -1840,17 +1840,14 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     let stream_error_code = stream_error.as_ref().map(|error| error.code.clone());
     if truncated || saw_error_event {
         let exit_id = lease_guard.exit_id().map(str::to_owned);
-        // A late 401/403 still carries account or proxy evidence, even though
-        // downstream output has committed and the turn cannot be replayed.
-        let failure = if let Some(error) = stream_error.filter(|error| {
-            target_channel == TargetChannel::GeminiCrag && matches!(error.status, 401 | 403)
-        }) {
-            super::PendingAttemptFailure::from_gemini_canonical(
-                error,
-                quota_hdrs,
+        let failure = if is_committed_gemini_stream_channel(target_channel) {
+            classify_committed_gemini_stream_failure(
+                stream_error,
                 decoder.gemini_last_error_json(),
+                transport_error,
+                quota_hdrs,
+                exit_id,
             )
-            .to_failure_report(exit_id)
         } else {
             let mut report = decoded_stream_failure(
                 is_codex_responses_stream(
@@ -1865,7 +1862,12 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             report.exit_id = exit_id;
             report
         };
-        let _ = lease_guard.release_failure(ReleaseOutcome::Error, failure, None);
+        let outcome = if failure.error_class == ErrorClass::Timeout {
+            ReleaseOutcome::Timeout
+        } else {
+            ReleaseOutcome::Error
+        };
+        let _ = lease_guard.release_failure(outcome, failure, None);
     } else {
         if let (Some(sk), Some(mid)) = (
             resume_session_key_clone.as_deref(),
@@ -2051,6 +2053,40 @@ fn is_codex_responses_stream(
             .is_some_and(gateway_proto::should_use_codex_responses_keepalive)
 }
 
+fn is_committed_gemini_stream_channel(channel: TargetChannel) -> bool {
+    matches!(
+        channel,
+        TargetChannel::GeminiCrag
+            | TargetChannel::GoogleAiPlan
+            | TargetChannel::ApiDirect(super::WireProtocol::Gemini)
+    )
+}
+
+fn classify_committed_gemini_stream_failure(
+    stream_error: Option<gateway_ir::CanonicalStreamError>,
+    last_error_json: Option<&str>,
+    transport: Option<crate::error::UpstreamTransportKind>,
+    quota_headers: Option<QuotaHeaders>,
+    exit_id: Option<String>,
+) -> FailureReport {
+    match stream_error {
+        Some(error) if error.code.as_str() != "truncated_stream" => {
+            super::PendingAttemptFailure::from_gemini_canonical(
+                error,
+                quota_headers,
+                last_error_json,
+            )
+            .to_failure_report(exit_id)
+        }
+        _ => {
+            let mut report = decoded_stream_failure(true, transport, None);
+            report.quota_headers = quota_headers;
+            report.exit_id = exit_id;
+            report
+        }
+    }
+}
+
 // A committed Codex stream can end without a terminal frame. A lost stream
 // alone is not evidence that the entire account returned HTTP 502.
 fn decoded_stream_failure(
@@ -2180,6 +2216,125 @@ mod decoded_failure_tests {
             assert_eq!(report.retry_after_sec, None);
         }
         assert_eq!(decoded_stream_failure(false, None, None).http_status, 502);
+    }
+
+    #[test]
+    fn committed_gemini_stream_errors_and_truncations_avoid_spurious_502_bans() {
+        let late_503 = classify_committed_gemini_stream_failure(
+            Some(gateway_ir::CanonicalStreamError {
+                code: CompactString::const_new("UNAVAILABLE"),
+                message: "The service is currently unavailable.".to_owned(),
+                status: 503,
+                retryable: true,
+                is_context_length_exceeded: false,
+            }),
+            Some(
+                r#"{"error":{"code":503,"status":"UNAVAILABLE","message":"The service is currently unavailable."}}"#,
+            ),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(late_503.error_class, ErrorClass::Overloaded529);
+        assert_eq!(late_503.http_status, 503);
+
+        let late_403 = classify_committed_gemini_stream_failure(
+            Some(gateway_ir::CanonicalStreamError {
+                code: CompactString::const_new("PERMISSION_DENIED"),
+                message: "Verify your account to continue.".to_owned(),
+                status: 403,
+                retryable: false,
+                is_context_length_exceeded: false,
+            }),
+            Some(
+                r#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Verify your account to continue.","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED","metadata":{"validationUrl":"https://accounts.google.com/signin/continue?sarp=1"}}]}}"#,
+            ),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(late_403.error_class, ErrorClass::AuthError);
+        assert_eq!(
+            late_403.error_signature.as_deref(),
+            Some("gemini_account_verification_required")
+        );
+        assert_eq!(
+            late_403.action_url.as_deref(),
+            Some("https://accounts.google.com/signin/continue?sarp=1")
+        );
+
+        let idle_timeout =
+            classify_committed_gemini_stream_failure(None, None, Some(IdleTimeout), None, None);
+        assert_eq!(idle_timeout.error_class, ErrorClass::Timeout);
+
+        let reset =
+            classify_committed_gemini_stream_failure(None, None, Some(StreamReset), None, None);
+        assert_eq!(reset.error_class, ErrorClass::Transport);
+        assert_eq!(reset.retry_after_sec, Some(0));
+
+        let clean_eof = classify_committed_gemini_stream_failure(None, None, None, None, None);
+        assert_eq!(clean_eof.error_class, ErrorClass::RequestProtocol);
+
+        for channel in [
+            TargetChannel::GeminiCrag,
+            TargetChannel::ApiDirect(super::super::WireProtocol::Gemini),
+            TargetChannel::GoogleAiPlan,
+        ] {
+            assert!(is_committed_gemini_stream_channel(channel));
+        }
+        assert!(!is_committed_gemini_stream_channel(
+            TargetChannel::CcNativeCrag
+        ));
+
+        let truncated_stream_err = gateway_ir::CanonicalStreamError {
+            code: CompactString::const_new("truncated_stream"),
+            message: "Google stream ended before interaction.completed".to_owned(),
+            status: 502,
+            retryable: true,
+            is_context_length_exceeded: false,
+        };
+        let trunc_clean = classify_committed_gemini_stream_failure(
+            Some(truncated_stream_err.clone()),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(trunc_clean.error_class, ErrorClass::RequestProtocol);
+
+        let trunc_idle = classify_committed_gemini_stream_failure(
+            Some(truncated_stream_err.clone()),
+            None,
+            Some(IdleTimeout),
+            None,
+            None,
+        );
+        assert_eq!(trunc_idle.error_class, ErrorClass::Timeout);
+
+        let trunc_reset = classify_committed_gemini_stream_failure(
+            Some(truncated_stream_err),
+            None,
+            Some(StreamReset),
+            None,
+            None,
+        );
+        assert_eq!(trunc_reset.error_class, ErrorClass::Transport);
+        assert_eq!(trunc_reset.retry_after_sec, Some(0));
+
+        let late_502_generic = classify_committed_gemini_stream_failure(
+            Some(gateway_ir::CanonicalStreamError {
+                code: CompactString::const_new("internal_error"),
+                message: "Unexpected backend failure".to_owned(),
+                status: 502,
+                retryable: true,
+                is_context_length_exceeded: false,
+            }),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(late_502_generic.error_class, ErrorClass::Server5xx);
     }
 }
 
