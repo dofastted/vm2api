@@ -112,6 +112,12 @@ GET 和容量操作的回执包含 `data.capacity_presets.<厂牌>`，其中 `st
 |compatibility.min_max_tokens|A|`{"enabled":true,"value":128,"mode":"floor"}`，value 为 1–4096 整数 token，mode 为 floor / preserve|仅 Anthropic 付费 API 直连。订阅请求沿用官方输出基线。思考预算不足时始终补到预算加 4096，随后仅在开启且为 floor 时应用 value 下限。preserve 和关闭均保留原有自动补足。允许部分 PUT，省略的键保留原值。旧 no_raise、raise 仅迁移读取|
 |codex.convert.completions_to_codex|O|true，布尔|`/v1/completions` 转 Codex，关闭返回 400 `protocol_not_allowed`，独立于 Chat|
 
+GET 和 PUT 回执按运行时读取规则补齐省略的设置，缺省值仅用于返回。
+
+- `quota.exhaustion_guard` 默认 false，`quota.exhaustion_guard_new_session` 默认 0.85，取值不超过 `quota.exhaustion_guard_stop`（默认 0.95）。`inference.prewarm_enabled` 默认 false。
+- `codex.quota.daily_session_limit` 和 `codex.quota.new_session_ratio` 默认 0。`gemini.default_google_search` 默认 true。`failover.max_request_mib` 默认 32 MiB，受进程 `KIN_MAX_BODY` 字节上限约束。
+- `compatibility` 下 `detect_proxied_official_cc` 默认 true，`cc_entrypoint` 默认 `cli`，`official_cc_passthrough`、`blocked_clients.openclaw`、`blocked_clients.t3_code`、`claude_code_only` 默认 false。全局 `claude_client_policy` 有效且非 `off` 或 `claude_code_only` 开启时，回执显示 `claude_code_only=true`。单独保存开关时清除全局旧策略，分组池仍可覆盖。
+
 以下沿用原路径、字段、范围、单位和安装默认。A 使用 `tiers`、`quota`、`inference.prewarm_enabled`、`inference.mode_b_*`、`inference.session_idle_ttl_seconds`、`anthropic.brand_sanitizer`、`compatibility.preserve_thinking_signatures`。签名修复移至 `vendors.anthropic.scheduler.signature_repair`，默认 false，failure_and_retry 在保留签名时读取。O 使用 `codex.quota` 其余字段及 `codex.upstream_transport`。G 使用 `gemini.pool` 其余宿主参数、`gemini.shm`、`gemini.waf_sanitizer`、`compatibility.craggemini_preserve_thought_signatures`。`ABV_TEXT_DATA_URL_MODE` 仅曾参与面板展示，实际以 `gemini.waf_sanitizer.text_data_url_mode` 为准。套餐表和单账号覆盖沿用原接口。
 
 PUT 请省略旧 `pool` 中已移动键、`failover` 中已移动键、`sticky`、`redaction`、`credential_health`、`websocket`、`codex.pool`、`codex.websocket`、`codex.skip_session_gate`、`codex.gate_derived_sessions`、`codex.quota.account_max_concurrency`、`gemini.sticky`、`gemini.failover`、`gemini.pool.{strategy,max_queue,queue_timeout_ms,first_byte_timeout_ms,idle_timeout_ms}` 及已移动的 Google 侧请求和策略字段。`oauth_401_cooldown_ms` 和 `quota_cooldown_ms` 退役。

@@ -57,27 +57,10 @@ fn leaves(value: &Value, prefix: &str, out: &mut Vec<String>) {
 
 #[tokio::test]
 async fn every_vendor_field_round_trips_through_a_live_snapshot_in_isolation() {
-    let root = std::env::temp_dir().join(format!("vendor-routing-{}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
-    let path = root.join("routing.json");
     let template =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../config/routing.json");
-    std::fs::copy(template, &path).unwrap();
-    let gateway = Arc::new(TestGateway(
-        RuntimeViewStore::new(
-            RuntimeViewConfig {
-                project_root: root.clone(),
-                routing_file: path.clone(),
-                mtime_fallback_interval: std::time::Duration::ZERO,
-                enable_watcher: false,
-            },
-            None,
-            None,
-        )
-        .unwrap(),
-    ));
-    let rt = RoutingRuntime::load(path.clone(), gateway.clone()).unwrap();
-    gateway.0.reload_routing_now();
+    let doc = serde_json::from_slice(&std::fs::read(template).unwrap()).unwrap();
+    let (rt, _) = routing_fixture("routing", doc);
     for invalid in [
         json!({"enabled":1}),
         json!({"value":0}),
@@ -167,7 +150,7 @@ async fn every_vendor_field_round_trips_through_a_live_snapshot_in_isolation() {
             .status,
         400
     );
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
 }
 
 #[test]
@@ -230,4 +213,126 @@ fn migration_freezes_legacy_inheritance_before_normalization_and_only_writes_onc
         false
     );
     std::fs::remove_file(path).unwrap();
+}
+
+fn routing_fixture(name: &str, doc: Value) -> (RoutingRuntime, Arc<TestGateway>) {
+    let root = std::env::temp_dir().join(format!("vendor-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("routing.json");
+    std::fs::write(&path, doc.to_string()).unwrap();
+    let gateway = Arc::new(TestGateway(
+        RuntimeViewStore::new(
+            RuntimeViewConfig {
+                project_root: root,
+                routing_file: path.clone(),
+                mtime_fallback_interval: std::time::Duration::ZERO,
+                enable_watcher: false,
+            },
+            None,
+            None,
+        )
+        .unwrap(),
+    ));
+    let rt = RoutingRuntime::load(path, gateway.clone()).unwrap();
+    gateway.0.reload_routing_now();
+    (rt, gateway)
+}
+
+#[tokio::test]
+async fn omitted_settings_are_projected_in_both_receipts_without_persisting_them() {
+    let (rt, _) = routing_fixture("omitted", json!({}));
+    let get = rt.view().await;
+    let put = rt
+        .put(json!({"vendors":{"google":{"scheduler":{"queue_max":5}}}}))
+        .await
+        .unwrap();
+    let file: Value = serde_json::from_slice(&std::fs::read(&rt.path).unwrap()).unwrap();
+    for (key, expected) in [
+        ("/quota/exhaustion_guard", json!(false)),
+        ("/quota/exhaustion_guard_new_session", json!(0.85)),
+        ("/quota/exhaustion_guard_stop", json!(0.95)),
+        ("/inference/prewarm_enabled", json!(false)),
+        ("/codex/quota/daily_session_limit", json!(0)),
+        ("/codex/quota/new_session_ratio", json!(0.0)),
+        ("/gemini/default_google_search", json!(true)),
+        ("/failover/max_request_mib", json!(32)),
+        ("/compatibility/claude_code_only", json!(false)),
+        ("/compatibility/detect_proxied_official_cc", json!(true)),
+        ("/compatibility/blocked_clients/openclaw", json!(false)),
+        ("/compatibility/blocked_clients/t3_code", json!(false)),
+        ("/compatibility/official_cc_passthrough", json!(false)),
+        ("/compatibility/cc_entrypoint", json!("cli")),
+    ] {
+        for data in [&get["data"], &put] {
+            assert_eq!(data.pointer(key), Some(&expected), "{key}");
+        }
+        assert!(file.pointer(key).is_none(), "persisted {key}");
+    }
+    let changed = rt
+        .put(json!({"gemini":{"default_google_search":false}}))
+        .await
+        .unwrap();
+    assert_eq!(changed["gemini"]["default_google_search"], false);
+    assert_eq!(rt.current()["gemini"]["default_google_search"], false);
+    std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn quota_only_save_waiting_for_scheduler_is_not_applied() {
+    struct Stale(Arc<RoutingSnapshot>);
+    #[async_trait]
+    impl RoutingHooks for Stale {
+        async fn loaded_routing(&self, _: bool) -> Option<Arc<RoutingSnapshot>> {
+            Some(self.0.clone())
+        }
+    }
+    let (mut rt, gateway) = routing_fixture("stale", json!({}));
+    rt.put(json!({"quota":{"exhaustion_guard":false}}))
+        .await
+        .unwrap();
+    rt.hooks = Arc::new(Stale(gateway.0.routing()));
+    let pending = rt
+        .put(json!({"quota":{"exhaustion_guard":true}}))
+        .await
+        .unwrap();
+    assert_eq!(rt.current()["quota"]["exhaustion_guard"], true);
+    assert_eq!(pending["applied"], false);
+    assert_eq!(pending["quota"]["exhaustion_guard"], false);
+    std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn explicit_code_only_switch_replaces_the_global_client_policy() {
+    let (rt, gateway) = routing_fixture(
+        "policy",
+        json!({"compatibility":{"claude_client_policy":"claude_code_or_omp"}}),
+    );
+    assert_eq!(
+        rt.view().await["data"]["compatibility"]["claude_code_only"],
+        true
+    );
+    for enabled in [false, true] {
+        let result = rt
+            .put(json!({"compatibility":{"claude_code_only":enabled}}))
+            .await
+            .unwrap();
+        assert_eq!(result["compatibility"]["claude_code_only"], enabled);
+        let loaded = gateway.0.routing();
+        assert!(
+            loaded
+                .raw
+                .pointer("/compatibility/claude_client_policy")
+                .is_none()
+        );
+        let policy = vm2_admission::AdmissionRouting::from_routing(&loaded.raw);
+        let outcome = vm2_admission::admit_claude_client(
+            &vm2_admission::NodeHeaders::new(),
+            &json!({}),
+            &policy,
+            false,
+            || vm2_admission::RelayVerdict::Absent,
+        );
+        assert_eq!(outcome.allowed, !enabled);
+    }
+    std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
 }

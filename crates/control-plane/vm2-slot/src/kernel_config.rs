@@ -185,6 +185,10 @@ pub fn cc_entrypoint_from_routing(routing: &JsValue) -> &'static str {
     }
 }
 
+pub fn prewarm_enabled(routing: &JsValue) -> bool {
+    is_true(get(routing.get("inference"), "prewarm_enabled"))
+}
+
 /// `streamIdleTimeoutMs(routing)` with the default fallback
 /// `Number(process.env.KIN_STREAM_IDLE_TIMEOUT) || 180_000`.
 pub fn stream_idle_timeout_ms(routing: Option<&JsValue>, env: &SlotEnv) -> f64 {
@@ -1454,7 +1458,7 @@ pub fn plan_kernel_config(
                 routing,
                 &kernel_routing,
             ),
-            prewarm_enabled: is_true(get(kernel_routing.get("inference"), "prewarm_enabled")),
+            prewarm_enabled: prewarm_enabled(&kernel_routing),
             shm: shm_block,
             mode_b_builder_profile: b_profile.to_string(),
             kernel_supports_mode_b_adaptive: supports_b,

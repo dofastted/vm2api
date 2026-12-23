@@ -105,6 +105,10 @@ impl ProcessRoutingHooks {
 
 #[async_trait]
 impl RoutingHooks for ProcessRoutingHooks {
+    fn routing_version(&self) -> Option<u64> {
+        Some(self.gateway_store.runtime_view.routing().version)
+    }
+
     async fn loaded_routing(&self, wait: bool) -> Option<Arc<gateway_store::RoutingSnapshot>> {
         let runtime = &self.gateway_store.runtime_view;
         let version = runtime.routing().version;

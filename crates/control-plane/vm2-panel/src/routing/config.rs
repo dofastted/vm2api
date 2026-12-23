@@ -950,6 +950,50 @@ fn text_or(v: Js<'_>, fb: &str, n: usize) -> String {
     if t.is_empty() { fb.to_owned() } else { t }
 }
 
+/// GET, PUT and capacity receipts share these projections. They must never be
+/// merged into the persisted patch as that would pin omitted settings.
+pub(super) fn fill_effective_settings(data: &mut Value, routing: &Value, ceiling: f64) {
+    use vm2_slot::{json_bridge::from_serde, kernel_config};
+    let anthropic = vm2_schedcfg::pools::anthropic_quota_policy(routing, None);
+    for field in [
+        "exhaustion_guard",
+        "exhaustion_guard_new_session",
+        "exhaustion_guard_stop",
+    ] {
+        data["quota"][field] = anthropic["quota"][field].clone();
+    }
+    let codex = vm2_schedcfg::pools::codex_quota(routing);
+    let defaults = scheduler_proto::CodexQuotaPolicy::default();
+    data["codex"]["quota"]["daily_session_limit"] = codex
+        .get("daily_session_limit")
+        .cloned()
+        .unwrap_or_else(|| json!(defaults.daily_session_limit));
+    data["codex"]["quota"]["new_session_ratio"] = codex
+        .get("new_session_ratio")
+        .cloned()
+        .unwrap_or_else(|| json!(defaults.new_session_ratio));
+    data["gemini"]["default_google_search"] =
+        json!(gateway_platform::gemini_native::resolve_gemini_default_google_search(routing));
+    data["failover"]["max_request_mib"] =
+        num(vm2_core::config::inbound_body_limit(Some(routing), ceiling) / (1024. * 1024.));
+    let kernel = from_serde(routing);
+    data["inference"]["prewarm_enabled"] = json!(kernel_config::prewarm_enabled(&kernel));
+    let compat = &mut data["compatibility"];
+    compat["cc_entrypoint"] = json!(kernel_config::cc_entrypoint_from_routing(&kernel));
+    let admission = vm2_admission::AdmissionRouting::from_routing(routing);
+    compat["claude_code_only"] = json!(
+        admission.restricts_clients() || gateway_proto::claude_code_only_from_routing(routing)
+    );
+    compat["detect_proxied_official_cc"] = json!(
+        gateway_proto::detect_proxied_official_cc_from_routing(routing)
+    );
+    compat["official_cc_passthrough"] =
+        json!(gateway_proto::official_cc_passthrough_from_routing(routing));
+    for client in &vm2_admission::blocked::BLOCKABLE_CLIENTS {
+        compat["blocked_clients"][client.id] = json!(admission.blocked_clients.contains(&client));
+    }
+}
+
 pub fn min_max_tokens(raw: Option<&Value>) -> Value {
     let raw = raw.unwrap_or(&Value::Null);
     let mode = match raw

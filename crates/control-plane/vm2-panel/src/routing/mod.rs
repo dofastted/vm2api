@@ -114,6 +114,9 @@ pub trait RoutingHooks: Send + Sync {
     async fn ensure_redaction(&self, _redaction: &Value) -> Result<(), (String, String)> {
         Ok(())
     }
+    fn routing_version(&self) -> Option<u64> {
+        None
+    }
     async fn loaded_routing(&self, _wait: bool) -> Option<Arc<gateway_store::RoutingSnapshot>> {
         None
     }
@@ -225,29 +228,25 @@ impl RoutingRuntime {
             vm2_core::routing::capacity::presets(vm2_core::routing::capacity::table(doc));
         let snapshot = self.hooks.loaded_routing(wait).await;
         let loaded = snapshot.as_ref().and_then(|s| s.raw.get("vendors"));
-        let mut applied =
-            loaded.is_some() && loaded == doc.get("vendors") && data["gemini_sync"]["ok"] != false;
+        let mut applied = loaded.is_some() && data["gemini_sync"]["ok"] != false;
         if let Some(snapshot) = snapshot.as_ref() {
-            for path in [
-                "/compatibility/min_max_tokens",
-                "/compatibility/preserve_pruned_tool_results",
-                "/compatibility/tool_result_prune_cache_mib",
-                "/codex/convert/completions_to_codex",
-            ] {
-                applied &= snapshot.raw.pointer(path) == doc.pointer(path);
+            // The scheduler may lag the file watcher. A PUT also checks the exact
+            // serialized draft in case the watcher could not load the new file.
+            if let Some(version) = self.hooks.routing_version() {
+                applied &= snapshot.version == version;
+            }
+            if wait {
+                applied &= vm2_core::routing::serialize_routing(&snapshot.raw)
+                    == vm2_core::routing::serialize_routing(doc);
             }
             let mut probes = config::normalize_health_probe(snapshot.raw.get("health_probe"));
-            let expected = config::normalize_health_probe(doc.get("health_probe"));
-            for name in vendors::NAMES {
-                applied &= probes[name] == expected[name];
-            }
             if let Some(map) = probes.as_object_mut() {
                 map.retain(|k, _| vendors::NAMES.contains(&k.as_str()));
             }
             data["health_probe"] = probes;
-            applied &= vm2_core::routing::capacity::table(&snapshot.raw)
-                == vm2_core::routing::capacity::table(doc);
         }
+        let effective = snapshot.as_ref().map_or(doc, |s| &s.raw);
+        config::fill_effective_settings(data, effective, self.max_body_bytes);
         data["routing_version"] = json!(snapshot.as_ref().map(|s| s.version));
         data["vendors"] = loaded.cloned().unwrap_or(Value::Null);
         for name in vendors::NAMES {
@@ -703,10 +702,12 @@ impl RoutingRuntime {
         }
         if let Some(v) = prop(b, "inference").filter(|v| truthy(Some(v))) {
             let m = merge2(draft.get("inference").filter(|v| truthy(Some(v))), Some(v));
-            draft.insert(
-                "inference".into(),
-                config::normalize_inference(Some(&Value::Object(m))),
-            );
+            let supplied_prewarm = m.contains_key("prewarm_enabled");
+            let mut inference = config::normalize_inference(Some(&Value::Object(m)));
+            if !supplied_prewarm && let Some(map) = inference.as_object_mut() {
+                map.remove("prewarm_enabled");
+            }
+            draft.insert("inference".into(), inference);
         }
         if let Some(cp) = prop(b, "compatibility").filter(|v| truthy(Some(v))) {
             let cpm = plain_object(Some(cp)).cloned().unwrap_or_default();
@@ -715,6 +716,9 @@ impl RoutingRuntime {
                 .filter(|v| truthy(Some(v)))
                 .cloned();
             let mut nc = merge2(prev_c.as_ref(), Some(cp));
+            if cpm.contains_key("claude_code_only") && !cpm.contains_key("claude_client_policy") {
+                nc.remove("claude_client_policy");
+            }
             if let Some(patch) = cpm.get("min_max_tokens") {
                 let limits = config::merge_min_max_tokens(
                     cur.pointer("/compatibility/min_max_tokens"),

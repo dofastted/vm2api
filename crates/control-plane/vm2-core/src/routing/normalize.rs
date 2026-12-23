@@ -366,6 +366,12 @@ pub fn normalize_gemini_routing(raw: Js<'_>) -> Value {
     if is_true(prop(src, "gate_derived_sessions")) {
         out.insert("gate_derived_sessions".into(), Value::Bool(true));
     }
+    if let Some(search) = prop(src, "default_google_search")
+        .or_else(|| prop(src, "defaultGoogleSearch"))
+        .and_then(Value::as_bool)
+    {
+        out.insert("default_google_search".into(), Value::Bool(search));
+    }
     out.insert("protocols".into(), Value::Object(protocols));
     out.insert("pool".into(), Value::Object(pool));
     out.insert("sticky".into(), sticky);
