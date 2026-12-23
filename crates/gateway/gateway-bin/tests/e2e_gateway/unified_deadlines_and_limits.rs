@@ -324,13 +324,8 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
     };
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
     let app = build_gateway_router(
-        GatewayHttpState::new(
-            Arc::clone(&handover),
-            DataplaneMode::Anthropic,
-            "127.0.0.1:1",
-            Some(dp),
-        )
-        .with_dataplane_platforms(DataplanePlatforms::all()),
+        GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::Anthropic, Some(dp))
+            .with_dataplane_platforms(DataplanePlatforms::all()),
     );
 
     let msg_body = || {
@@ -919,13 +914,8 @@ pub(crate) async fn unified_native_anthropic_nonstream_stalled_billing_stages_ov
     };
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
     let app = build_gateway_router(
-        GatewayHttpState::new(
-            Arc::clone(&handover),
-            DataplaneMode::Anthropic,
-            "127.0.0.1:1",
-            Some(dp),
-        )
-        .with_dataplane_platforms(DataplanePlatforms::all()),
+        GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::Anthropic, Some(dp))
+            .with_dataplane_platforms(DataplanePlatforms::all()),
     );
 
     let req1 = Request::post("/v1/messages")
@@ -1183,7 +1173,6 @@ pub(crate) async fn unified_unauth_and_non_master_pin_header_capped_at_55s_while
         GatewayHttpState::new(
             Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
             DataplaneMode::Anthropic,
-            "127.0.0.1:1",
             Some(dp),
         )
         .with_dataplane_platforms(DataplanePlatforms::all()),
@@ -1589,13 +1578,8 @@ pub(crate) async fn unified_auth_rpm_timeout_rolls_back_late_commit_and_holds_ha
     };
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
     let app = build_gateway_router(
-        GatewayHttpState::new(
-            Arc::clone(&handover),
-            DataplaneMode::Anthropic,
-            "127.0.0.1:1",
-            Some(dp),
-        )
-        .with_dataplane_platforms(DataplanePlatforms::all()),
+        GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::Anthropic, Some(dp))
+            .with_dataplane_platforms(DataplanePlatforms::all()),
     );
 
     let t0 = Instant::now();
@@ -1845,13 +1829,8 @@ pub(crate) async fn unified_auth_rpm_handler_drop_rolls_back_late_commit_and_hol
     };
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
     let app = build_gateway_router(
-        GatewayHttpState::new(
-            Arc::clone(&handover),
-            DataplaneMode::Anthropic,
-            "127.0.0.1:1",
-            Some(dp),
-        )
-        .with_dataplane_platforms(DataplanePlatforms::all()),
+        GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::Anthropic, Some(dp))
+            .with_dataplane_platforms(DataplanePlatforms::all()),
     );
 
     let mut req_fut = Box::pin(app.oneshot(
@@ -2183,7 +2162,6 @@ pub(crate) async fn unified_conc_timeout_mid_user_slot_does_not_leak_key_concurr
         GatewayHttpState::new(
             Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
             DataplaneMode::Anthropic,
-            "127.0.0.1:1",
             Some(dp),
         )
         .with_dataplane_platforms(DataplanePlatforms::all()),

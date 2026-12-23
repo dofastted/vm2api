@@ -183,12 +183,7 @@ mod tests {
     #[tokio::test]
     async fn gateway_healthz_telemetry_and_unanswered_routes_work_end_to_end() {
         let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-        let state = GatewayHttpState::new(
-            Arc::clone(&handover),
-            DataplaneMode::Off,
-            "127.0.0.1:0",
-            None,
-        );
+        let state = GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::Off, None);
         let app = build_gateway_router(state);
 
         // 1. /healthz leader + HEAD
@@ -435,13 +430,8 @@ mod tests {
             worker_threads: 8,
             background_tasks: Arc::new(vec!["billing_flusher", "pg_notify_listener"]),
         };
-        let state = GatewayHttpState::new(
-            Arc::clone(&handover),
-            DataplaneMode::Anthropic,
-            "127.0.0.1:8788",
-            None,
-        )
-        .with_internal_stats("tok_stats_secret", collector);
+        let state = GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::Anthropic, None)
+            .with_internal_stats("tok_stats_secret", collector);
         let app = build_gateway_router(state);
 
         // Missing token -> 401
@@ -812,13 +802,8 @@ mod tests {
 
         let token = "gw_reload_secret_999".to_owned();
         let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-        let http_state = GatewayHttpState::new(
-            Arc::clone(&handover),
-            DataplaneMode::Off,
-            "127.0.0.1:8788",
-            None,
-        )
-        .with_spec_reload(token.clone(), coord.clone());
+        let http_state = GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::Off, None)
+            .with_spec_reload(token.clone(), coord.clone());
         let app = build_gateway_router(http_state);
 
         // 1. Unauthorized POST -> 401
@@ -1224,27 +1209,23 @@ mod tests {
 
         let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
         let app = build_gateway_router(
-            GatewayHttpState::new(
-                Arc::clone(&handover),
-                DataplaneMode::All,
-                "127.0.0.1:0",
-                Some(dp.clone()),
-            )
-            .with_dataplane_platforms(DataplanePlatforms {
-                anthropic: true,
-                codex: true,
-                gemini: false,
-                api: false,
-            }),
+            GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::All, Some(dp.clone()))
+                .with_dataplane_platforms(DataplanePlatforms {
+                    anthropic: true,
+                    codex: true,
+                    gemini: false,
+                    api: false,
+                }),
         );
         let app_codex_off = build_gateway_router(
-            GatewayHttpState::new(handover, DataplaneMode::All, "127.0.0.1:0", Some(dp))
-                .with_dataplane_platforms(DataplanePlatforms {
+            GatewayHttpState::new(handover, DataplaneMode::All, Some(dp)).with_dataplane_platforms(
+                DataplanePlatforms {
                     anthropic: true,
                     codex: false,
                     gemini: true,
                     api: false,
-                }),
+                },
+            ),
         );
 
         // 1. Repeated read-only & count_tokens calls must consume 0 RPM on an `rpm=1` key.
@@ -1568,7 +1549,6 @@ mod tests {
             GatewayHttpState::new(
                 Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
                 DataplaneMode::All,
-                "127.0.0.1:9",
                 Some(dp.clone()),
             )
             .with_dataplane_platforms(DataplanePlatforms {
@@ -1775,7 +1755,6 @@ mod tests {
             GatewayHttpState::new(
                 Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
                 DataplaneMode::All,
-                "127.0.0.1:0",
                 Some(dp.clone()),
             )
             .with_dataplane_platforms(DataplanePlatforms {
@@ -1832,7 +1811,6 @@ mod tests {
             GatewayHttpState::new(
                 Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
                 DataplaneMode::All,
-                "127.0.0.1:0",
                 Some(dp.clone()),
             )
             .with_dataplane_platforms(DataplanePlatforms {
@@ -1898,7 +1876,7 @@ mod tests {
 
     #[tokio::test]
     async fn stamp_dataplane_response_buffers_only_small_sized_json_errors() {
-        use crate::proxy::{mark_node_proxied, stamp_dataplane_response};
+        use crate::proxy::{mark_unstamped, stamp_dataplane_response};
         use axum::response::Response;
         use gateway_ir::WireProtocol;
         use std::pin::Pin;
@@ -2047,7 +2025,7 @@ mod tests {
         assert!(r.headers().get("content-length").is_none());
 
         // Fallback answers are left untouched.
-        let r = stamp_dataplane_response(mark_node_proxied(sized(500, &ok)), proto, "rid-9").await;
+        let r = stamp_dataplane_response(mark_unstamped(sized(500, &ok)), proto, "rid-9").await;
         assert_eq!(rid(&r), None);
         assert_eq!(body_json(r).await, ok);
     }

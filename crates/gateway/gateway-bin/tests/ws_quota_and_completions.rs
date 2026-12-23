@@ -622,8 +622,7 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_native_c
         pg_pool_max: 4,
         dataplane_mode: DataplaneMode::All,
         dataplane_platforms: DataplanePlatforms::all(),
-        manage_node: false,
-        topology_owner: gateway_bin::TopologyOwner::Node,
+        external_topology: true,
         ..Default::default()
     };
     // Seed key with tight $0.01 quota so Turn 1 ($0.10+) pushes it over quota!
@@ -696,7 +695,6 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_native_c
     let ws_state = GatewayHttpState::new(
         Arc::clone(&handover),
         DataplaneMode::All,
-        "127.0.0.1:1",
         Some(wired.dataplane.clone()),
     )
     .with_dataplane_platforms(DataplanePlatforms::all());

@@ -316,8 +316,7 @@ async fn image_runtime(pg: &TestPg, tmp: &TempDir) -> WiredGatewayRuntime {
         redis_url: std::env::var("TEST_REDIS_URL").ok(),
         redis_key_prefix: format!("{}:", pg.schema),
         dataplane_mode: DataplaneMode::Anthropic,
-        manage_node: false,
-        topology_owner: gateway_bin::TopologyOwner::Node,
+        external_topology: true,
         ..Default::default()
     };
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
@@ -802,7 +801,6 @@ async fn standard_image_stream_bills_json_only_when_an_image_is_delivered() {
         GatewayHttpState::new(
             Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
             DataplaneMode::All,
-            "127.0.0.1:1",
             Some(wired.dataplane.clone()),
         )
         .with_dataplane_platforms(gateway_bin::DataplanePlatforms::all()),
@@ -1045,7 +1043,6 @@ async fn panel_issue_and_call(
     let state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
         DataplaneMode::All,
-        "127.0.0.1:1",
         Some(wired.dataplane.clone()),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1633,7 +1630,6 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
     let state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
         DataplaneMode::All,
-        "127.0.0.1:1",
         Some(wired.dataplane.clone()),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2010,7 +2006,6 @@ async fn image_key_router_matrix_stops_before_rpm_leases_and_fallback() {
     let state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
         DataplaneMode::Anthropic,
-        "127.0.0.1:1",
         Some(wired.dataplane.clone()),
     );
     let ownership = state.route_ownership.clone();

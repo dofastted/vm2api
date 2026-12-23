@@ -154,7 +154,6 @@ pub(crate) async fn p2_key_gates_guards_and_warmup_intercept_e2e() {
         database_url: Some(pg.url.clone()),
         dataplane_mode: DataplaneMode::All,
         dataplane_platforms: DataplanePlatforms::all(),
-        manage_node: false,
         ..Default::default()
     };
     let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
@@ -348,7 +347,6 @@ pub(crate) async fn p2_key_gates_guards_and_warmup_intercept_e2e() {
     let state = GatewayHttpState::new(
         Arc::clone(&handover),
         DataplaneMode::All,
-        "127.0.0.1:1",
         Some(wired.dataplane.clone()),
     )
     .with_internal_token("p2-internal-secret")
@@ -711,7 +709,6 @@ pub(crate) async fn p2_public_models_usage_self_quota_and_me_usage_e2e() {
         database_url: Some(pg.url.clone()),
         dataplane_mode: DataplaneMode::All,
         dataplane_platforms: DataplanePlatforms::all(),
-        manage_node: false,
         ..Default::default()
     };
     let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
@@ -855,12 +852,7 @@ pub(crate) async fn p2_public_models_usage_self_quota_and_me_usage_e2e() {
             ..Default::default()
         },
     );
-    let state = GatewayHttpState::new(
-        Arc::clone(&handover),
-        DataplaneMode::All,
-        "127.0.0.1:1",
-        Some(dp),
-    );
+    let state = GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::All, Some(dp));
     let app = build_gateway_router(state);
 
     // 1) Models endpoints (`/v1/models`, `/v1beta/models`, single-model, filtering, 404)
@@ -1250,7 +1242,6 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
         database_url: Some(pg.url.clone()),
         dataplane_mode: DataplaneMode::All,
         dataplane_platforms: DataplanePlatforms::all(),
-        manage_node: false,
         ..Default::default()
     };
     let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
@@ -1502,7 +1493,6 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
         GatewayHttpState::new(
             Arc::clone(&handover),
             DataplaneMode::All,
-            "127.0.0.1:0",
             Some(wired.dataplane.clone()),
         )
         .with_dataplane_platforms(DataplanePlatforms {
@@ -1531,7 +1521,6 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
     let app = build_gateway_router(GatewayHttpState::new(
         Arc::clone(&handover),
         DataplaneMode::All,
-        "127.0.0.1:0",
         Some(wired.dataplane.clone()),
     ));
 
@@ -1764,7 +1753,6 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
         GatewayHttpState::new(
             Arc::clone(&handover),
             DataplaneMode::All,
-            "127.0.0.1:0",
             Some(wired.dataplane.clone()),
         )
         .with_dataplane_platforms(DataplanePlatforms {
@@ -2194,7 +2182,6 @@ pub(crate) async fn p2_codex_slow_env_generation_enforces_action_deadline_withou
         GatewayHttpState::new(
             Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
             DataplaneMode::All,
-            "127.0.0.1:1",
             Some(dp),
         )
         .with_dataplane_platforms(DataplanePlatforms::all()),
@@ -2697,7 +2684,6 @@ pub(crate) async fn p2_codex_and_gemini_actions_respect_max_account_switches_zer
         GatewayHttpState::new(
             Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
             DataplaneMode::All,
-            "127.0.0.1:1",
             Some(dp),
         )
         .with_dataplane_platforms(DataplanePlatforms::all()),
@@ -3192,7 +3178,6 @@ pub(crate) async fn p2_codex_and_gemini_actions_enforce_inner_timeout_and_drippi
         GatewayHttpState::new(
             Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
             DataplaneMode::All,
-            "127.0.0.1:1",
             Some(dp),
         )
         .with_dataplane_platforms(DataplanePlatforms::all()),
@@ -3768,13 +3753,8 @@ pub(crate) async fn p2_alpha_search_slow_billing_releases_permit_tracks_inflight
     };
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
     let app = build_gateway_router(
-        GatewayHttpState::new(
-            Arc::clone(&handover),
-            DataplaneMode::All,
-            "127.0.0.1:1",
-            Some(dp),
-        )
-        .with_dataplane_platforms(DataplanePlatforms::all()),
+        GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::All, Some(dp))
+            .with_dataplane_platforms(DataplanePlatforms::all()),
     );
 
     for (key, status) in [

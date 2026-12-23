@@ -25,37 +25,6 @@ pub const DEFAULT_SCHEDULER_CONFIG_BARRIER_TIMEOUT_MS: u64 = 2_000;
 /// `KIN_SCHEDULER_REAP_INTERVAL_MS` default (same as `scheduler-daemon`).
 pub const DEFAULT_SCHEDULER_REAP_INTERVAL_MS: u64 = 5_000;
 
-/// Who compiles and pushes the scheduler topology (`ConfigSnapshot`), the 2s control-plane
-/// telemetry and owns the `scheduler_*` persistence (`KIN_SCHEDULER_TOPOLOGY_OWNER`).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TopologyOwner {
-    /// Hosted Node `SchedulerRuntime` bootstraps / syncs the engine (legacy, opt-in via
-    /// `KIN_SCHEDULER_TOPOLOGY_OWNER=node`).
-    Node,
-    /// `kin-gateway` builds the snapshot with `vm2-schedcfg` and Node backs off (default).
-    #[default]
-    Rust,
-}
-
-impl TopologyOwner {
-    /// Only an explicit `node` falls back to the legacy Node owner; unset, blank or anything else
-    /// is `rust`.
-    pub fn parse_env(raw: Option<&str>) -> Self {
-        match raw.unwrap_or("").trim().to_ascii_lowercase().as_str() {
-            "node" => Self::Node,
-            _ => Self::Rust,
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Node => "node",
-            Self::Rust => "rust",
-        }
-    }
-}
-
 /// A positive integer env var, else `default` (unset, empty, `0` or garbage).
 fn positive_u64_env(name: &str, default: u64) -> u64 {
     std::env::var(name)
@@ -244,9 +213,6 @@ pub struct GatewayConfig {
     pub data_dir: PathBuf,
     pub listen_host: String,
     pub listen_port: u16,
-    pub node_host: String,
-    pub node_port: u16,
-    pub manage_node: bool,
     pub scheduler_socket: PathBuf,
     pub scheduler_cap_file: PathBuf,
     pub scheduler_token_file: PathBuf,
@@ -279,9 +245,9 @@ pub struct GatewayConfig {
     pub scheduler_config_barrier_timeout_ms: u64,
     /// Embedded scheduler lease reaper period (`KIN_SCHEDULER_REAP_INTERVAL_MS`).
     pub scheduler_reap_interval_ms: u64,
-    /// `KIN_SCHEDULER_TOPOLOGY_OWNER` (`node` | `rust`, default `rust`). Forced to `rust` when no
-    /// route needs the Node child (see [`GatewayConfig::enforce_zero_node_topology`]).
-    pub topology_owner: TopologyOwner,
+    /// The embedding caller pushes the scheduler topology itself, so no Rust topology controller
+    /// runs. Never set from the environment; the gateway binary always leaves it `false`.
+    pub external_topology: bool,
 }
 
 impl Default for GatewayConfig {
@@ -295,9 +261,6 @@ impl Default for GatewayConfig {
             data_dir,
             listen_host: "0.0.0.0".to_owned(),
             listen_port: 8787,
-            node_host: "127.0.0.1".to_owned(),
-            node_port: 8788,
-            manage_node: true,
             scheduler_socket: run_dir.join("scheduler.sock"),
             scheduler_cap_file: run_dir.join("scheduler.cap.json"),
             scheduler_token_file: run_dir.join("scheduler.token"),
@@ -326,7 +289,7 @@ impl Default for GatewayConfig {
             scheduler_lease_ttl_ms: DEFAULT_SCHEDULER_LEASE_TTL_MS,
             scheduler_config_barrier_timeout_ms: DEFAULT_SCHEDULER_CONFIG_BARRIER_TIMEOUT_MS,
             scheduler_reap_interval_ms: DEFAULT_SCHEDULER_REAP_INTERVAL_MS,
-            topology_owner: TopologyOwner::Rust,
+            external_topology: false,
         }
     }
 }
@@ -340,17 +303,6 @@ impl GatewayConfig {
                 .join("vms/run")
                 .join(format!("bg-{}", self.listen_port))
         })
-    }
-
-    /// Zero-Node invariant: with no hosted Node child (`!needs_node`) nothing else can own the
-    /// scheduler topology, so it is locked to `rust`. Returns `true` when a `node` owner was
-    /// overridden (the caller logs it).
-    pub fn enforce_zero_node_topology(&mut self, needs_node: bool) -> bool {
-        if needs_node || self.topology_owner == TopologyOwner::Rust {
-            return false;
-        }
-        self.topology_owner = TopologyOwner::Rust;
-        true
     }
 
     /// `EngineOptions` from `KIN_SCHEDULER_LEASE_TTL_MS` / `KIN_SCHEDULER_CONFIG_BARRIER_TIMEOUT_MS`,
@@ -379,14 +331,6 @@ impl GatewayConfig {
             .ok()
             .and_then(|v| v.parse::<u16>().ok())
             .unwrap_or(8787);
-        let node_port = std::env::var("KIN_NODE_INTERNAL_PORT")
-            .ok()
-            .and_then(|v| v.parse::<u16>().ok())
-            .unwrap_or(8788);
-        let manage_node = std::env::var("KIN_GATEWAY_MANAGE_NODE")
-            .ok()
-            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-            .unwrap_or(true);
 
         let scheduler_socket = std::env::var("KIN_SCHEDULER_SOCK")
             .or_else(|_| std::env::var("KIN_SCHEDULER_SOCKET"))
@@ -477,20 +421,12 @@ impl GatewayConfig {
             "KIN_SCHEDULER_REAP_INTERVAL_MS",
             DEFAULT_SCHEDULER_REAP_INTERVAL_MS,
         );
-        let topology_owner = TopologyOwner::parse_env(
-            std::env::var("KIN_SCHEDULER_TOPOLOGY_OWNER")
-                .ok()
-                .as_deref(),
-        );
 
         Ok(Self {
             project_root,
             data_dir,
             listen_host,
             listen_port,
-            node_host: "127.0.0.1".to_owned(),
-            node_port,
-            manage_node,
             scheduler_socket,
             scheduler_cap_file,
             scheduler_token_file,
@@ -520,7 +456,7 @@ impl GatewayConfig {
             scheduler_lease_ttl_ms,
             scheduler_config_barrier_timeout_ms,
             scheduler_reap_interval_ms,
-            topology_owner,
+            external_topology: false,
         })
     }
 

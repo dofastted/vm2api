@@ -19,9 +19,9 @@ use super::{
 };
 use crate::handover::InflightGuard;
 use crate::proxy::{
-    GatewayDataPlane, GatewayHttpState, authenticate_and_gate_quota_bounded,
+    GatewayDataPlane, GatewayHttpState, answer_unhandled, authenticate_and_gate_quota_bounded,
     extract_api_key_token_with_uri, is_model_allowed_by_key, localized_error_response,
-    proxy_http_streaming, rollback_rpm_bounded,
+    rollback_rpm_bounded,
 };
 use axum::Json;
 use axum::body::Body;
@@ -372,9 +372,7 @@ async fn handle_images_inner(
             || (!wants_gemini_images && !state.dataplane_platforms.codex)
         {
             let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
-            return crate::proxy::mark_node_proxied(
-                proxy_http_streaming(state, rebuilt, inflight).await,
-            );
+            return crate::proxy::mark_unstamped(answer_unhandled(state, rebuilt, inflight).await);
         }
     }
 

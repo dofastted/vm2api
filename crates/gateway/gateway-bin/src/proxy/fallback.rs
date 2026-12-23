@@ -22,9 +22,9 @@ fn route_not_found() -> Response {
         .into_response()
 }
 
-/// The fallback for an HTTP request no Rust handler answered: check the credentials, count the
+/// The fallback for an HTTP request no handler answered: check the credentials, count the
 /// request against the route manifest, then answer 404.
-pub(crate) async fn proxy_http_streaming(
+pub(crate) async fn answer_unhandled(
     state: &GatewayHttpState,
     req: Request,
     _inflight: InflightGuard,
@@ -46,8 +46,8 @@ pub(crate) async fn proxy_http_streaming(
     route_not_found()
 }
 
-/// Same as [`proxy_http_streaming`] for a WebSocket upgrade, counted as `WS <path>`.
-pub(super) async fn proxy_websocket_upgrade(
+/// Same as [`answer_unhandled`] for a WebSocket upgrade, counted as `WS <path>`.
+pub(super) async fn answer_unhandled_websocket(
     state: &GatewayHttpState,
     req: Request,
     _inflight: InflightGuard,
