@@ -3334,18 +3334,18 @@ pub(super) async fn stage3_crag_guest_home_fingerprint_username_and_win32_sse_me
     srv_handle.abort();
 }
 
-struct CaptureBillingAuthStore {
+pub(super) struct CaptureBillingAuthStore {
     deltas: std::sync::Mutex<Vec<BillingDelta>>,
 }
 
 impl CaptureBillingAuthStore {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             deltas: std::sync::Mutex::new(Vec::new()),
         }
     }
 
-    fn take_deltas(&self) -> Vec<BillingDelta> {
+    pub(super) fn take_deltas(&self) -> Vec<BillingDelta> {
         std::mem::take(&mut *self.deltas.lock().unwrap())
     }
 }

@@ -207,9 +207,10 @@ impl FailoverRunner {
             }
         };
         let gemini_prompt_audit = |payload| {
+            // Even official clients can receive operator instructions. The audit returns
+            // no mask or deduction for a payload with no retained gateway injection.
             if super::request_prep::resolve_effective_gemini_prompt_mask_enabled(
                 slot_ctx,
-                draft.facts().client_origin.is_agy_cli(),
                 prompt_policy,
                 vm_rec,
                 routing_raw,
