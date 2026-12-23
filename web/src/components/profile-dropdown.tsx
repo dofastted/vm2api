@@ -65,9 +65,7 @@ export function ProfileDropdown() {
           {canSettings && (
             <>
               <DropdownMenuItem asChild>
-                <Link to='/settings/$tab' params={{ tab: 'sticky' }}>
-                  设置
-                </Link>
+                <Link to='/settings'>设置</Link>
               </DropdownMenuItem>
               <DropdownMenuItem asChild>
                 <Link to='/settings/$tab' params={{ tab: 'about' }}>

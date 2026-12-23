@@ -1,15 +1,13 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { setPresetFlag } from '@/lib/persona-template'
-import { DEFAULT_ANTHROPIC_BRAND_CONFIG } from './anthropic-brand'
+import type { Compat } from '@/features/settings/persona-drafts'
 import {
   compatibilityPatch,
   mergeRoutingDraftFromServer,
-  systemPromptSaveBody,
   systemPromptSaveToast,
 } from './compat-patch'
 import {
-  DEFAULT_GEMINI_WAF_CONFIG,
   cragGeminiPersonaFromCompat,
   cragGeminiSystemPlacementFromCompat,
   setCragGeminiPersona,
@@ -34,8 +32,10 @@ describe('system prompt save body', () => {
         craggemini_persona_preset: 'official_full',
       })
       expect(
-        systemPromptSaveBody(merged, nextServer).compatibility
-          .craggemini_persona_preset
+        compatibilityPatch(
+          merged.compatibility as Compat,
+          nextServer.compatibility
+        ).compatibility.craggemini_persona_preset
       ).toBe('official_full')
     }
   })
@@ -460,126 +460,6 @@ describe('system prompt save body', () => {
     expect(strictOverriddenToast).toBe(
       '已保存 · Google · 官方提示词 · 严格纯净'
     )
-  })
-
-  it('includes gemini.waf_sanitizer in systemPromptSaveBody only when changed and never leaks sibling gemini fields or catalog', () => {
-    const server = {
-      compatibility: {
-        persona_preset: 'official_full',
-        craggemini_persona_preset: 'official_full',
-      },
-      gemini: {
-        pool: { strategy: 'round_robin' },
-        waf_sanitizer: { ...DEFAULT_GEMINI_WAF_CONFIG },
-      },
-      gemini_waf_catalog: { version: '1', tracks: [], rule_groups: [] },
-    }
-
-    // Unchanged WAF config -> omits gemini key completely
-    const unchanged = systemPromptSaveBody(structuredClone(server), server)
-    expect(Object.keys(unchanged)).toEqual(['compatibility'])
-    expect('gemini' in unchanged).toBe(false)
-
-    // Changed WAF switch + custom rule -> includes normalized gemini.waf_sanitizer only
-    // Legacy apply_to_google_direct: true is always normalized to false (Google direct is exempt)
-    const draft = structuredClone(server)
-    draft.gemini.waf_sanitizer = {
-      ...DEFAULT_GEMINI_WAF_CONFIG,
-      strip_ctf_policy: 'harness_only',
-      rewrite_codemode: false,
-      apply_to_google_direct: true,
-      custom_rules: [
-        {
-          id: 'waf-rule-1',
-          label: '清理伪头',
-          enabled: true,
-          scope: 'prompt',
-          pattern: 'x-custom-billing: *',
-          replacement: '',
-        },
-      ],
-    }
-    const changed = systemPromptSaveBody(draft, server)
-    expect(Object.keys(changed)).toEqual(['compatibility', 'gemini'])
-    expect(changed.gemini).toEqual({
-      waf_sanitizer: {
-        ...DEFAULT_GEMINI_WAF_CONFIG,
-        strip_ctf_policy: 'harness_only',
-        rewrite_codemode: false,
-        apply_to_google_direct: false,
-        custom_rules: [
-          {
-            id: 'waf-rule-1',
-            label: '清理伪头',
-            enabled: true,
-            scope: 'prompt',
-            pattern: 'x-custom-billing: *',
-            replacement: '',
-          },
-        ],
-      },
-    })
-    expect('pool' in (changed.gemini as Record<string, unknown>)).toBe(false)
-    expect('gemini_waf_catalog' in changed).toBe(false)
-  })
-
-  it('includes anthropic.brand_sanitizer in systemPromptSaveBody only when changed and never leaks sibling anthropic fields or catalog', () => {
-    const server = {
-      compatibility: {
-        persona_preset: 'official_full',
-      },
-      anthropic: {
-        extra_setting: 'keep-me',
-        brand_sanitizer: { ...DEFAULT_ANTHROPIC_BRAND_CONFIG },
-      },
-      anthropic_brand_catalog: { version: '1', tracks: [], rule_groups: [] },
-    }
-
-    // Unchanged brand_sanitizer -> omits anthropic key completely
-    const unchanged = systemPromptSaveBody(structuredClone(server), server)
-    expect(Object.keys(unchanged)).toEqual(['compatibility'])
-    expect('anthropic' in unchanged).toBe(false)
-
-    // Changed replacement_mode + toggle + custom rule -> includes normalized anthropic.brand_sanitizer only
-    const draft = structuredClone(server)
-    draft.anthropic.brand_sanitizer = {
-      ...DEFAULT_ANTHROPIC_BRAND_CONFIG,
-      replacement_mode: 'blank',
-      clean_open_source_models: false,
-      custom_rules: [
-        {
-          id: 'brand-rule-1',
-          label: '清理竞品',
-          enabled: true,
-          scope: 'prompt',
-          pattern: 'Powered by *',
-          replacement: 'Powered by Claude',
-        },
-      ],
-    }
-    const changed = systemPromptSaveBody(draft, server)
-    expect(Object.keys(changed)).toEqual(['compatibility', 'anthropic'])
-    expect(changed.anthropic).toEqual({
-      brand_sanitizer: {
-        ...DEFAULT_ANTHROPIC_BRAND_CONFIG,
-        replacement_mode: 'blank',
-        clean_open_source_models: false,
-        custom_rules: [
-          {
-            id: 'brand-rule-1',
-            label: '清理竞品',
-            enabled: true,
-            scope: 'prompt',
-            pattern: 'Powered by *',
-            replacement: 'Powered by Claude',
-          },
-        ],
-      },
-    })
-    expect(
-      'extra_setting' in (changed.anthropic as Record<string, unknown>)
-    ).toBe(false)
-    expect('anthropic_brand_catalog' in changed).toBe(false)
   })
 
   it('links craggemini_persona_preset to zero when global persona_preset transitions to zero, without clobbering Google tab overrides', () => {

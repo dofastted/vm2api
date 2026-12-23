@@ -9,9 +9,8 @@ import {
 } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { Check, Copy, Globe, RefreshCw } from 'lucide-react'
-import { toast } from 'sonner'
-import { api, isApiError } from '@/lib/api'
+import { Check, Copy, RefreshCw } from 'lucide-react'
+import { isApiError } from '@/lib/api'
 import { copyText } from '@/lib/clipboard'
 import { geminiAuthorizationLabel } from '@/lib/gemini-account-status'
 import { GEMINI_MAINTENANCE_SECTION_ID } from '@/lib/gemini-recovery'
@@ -38,7 +37,6 @@ import {
 } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
-import { SettingRow } from '@/components/setting-row'
 import {
   geminiInventoryOptions,
   useGeminiBusy,
@@ -64,7 +62,6 @@ import {
   maintenanceQueryOptions,
   startMaintenance,
 } from './gemini-maintenance'
-import { routingQueryOptions } from './queries'
 
 const LOCAL_COMMAND = GEMINI_LOCAL_PREPARE_COMMAND
 const REMOTE_COMMAND = GEMINI_INSTALL_COMMAND
@@ -594,144 +591,7 @@ function InferenceValidation({
   )
 }
 
-export function resolveGeminiDefaultGoogleSearch(
-  routing: Record<string, unknown> | undefined
-): boolean {
-  const gem = routing?.gemini
-  if (!gem || typeof gem !== 'object' || Array.isArray(gem)) return true
-  return (gem as Record<string, unknown>).default_google_search !== false
-}
-
-function GeminiDefaultSearchCard({
-  onSaved,
-}: {
-  onSaved?: (enabled: boolean) => void
-}) {
-  const qc = useQueryClient()
-  const routingQuery = useQuery(routingQueryOptions())
-  const hasSnapshot = routingQuery.data !== undefined
-  const enabled = hasSnapshot
-    ? resolveGeminiDefaultGoogleSearch(routingQuery.data)
-    : null
-  const toggleMutation = useMutation({
-    mutationFn: (default_google_search: boolean) =>
-      api<Record<string, unknown>>('/api/panel/routing', {
-        method: 'PUT',
-        body: JSON.stringify({ gemini: { default_google_search } }),
-      }),
-    onSuccess: async (data, requested) => {
-      const nextEnabled =
-        data && typeof data === 'object'
-          ? resolveGeminiDefaultGoogleSearch(data)
-          : requested
-      qc.setQueryData<Record<string, unknown>>(
-        routingQueryOptions().queryKey,
-        (prev) => {
-          if (data && typeof data === 'object' && 'gemini' in data) {
-            return { ...prev, ...data }
-          }
-          const prevGemini =
-            prev?.gemini &&
-            typeof prev.gemini === 'object' &&
-            !Array.isArray(prev.gemini)
-              ? (prev.gemini as Record<string, unknown>)
-              : {}
-          return {
-            ...prev,
-            gemini: { ...prevGemini, default_google_search: nextEnabled },
-          }
-        }
-      )
-      onSaved?.(nextEnabled)
-      toast.success(
-        nextEnabled
-          ? '已开启 CRAGGemini 默认 Google 搜索'
-          : '已关闭 CRAGGemini 默认 Google 搜索'
-      )
-      await qc.invalidateQueries({ queryKey: routingQueryOptions().queryKey })
-    },
-    onError: (err: Error) =>
-      toast.error(err.message || '更新 Gemini 默认搜索配置失败'),
-  })
-
-  const badgeVariant =
-    enabled === null ? 'outline' : enabled ? 'default' : 'secondary'
-  const badgeLabel =
-    enabled === null
-      ? routingQuery.isError
-        ? '状态未知'
-        : '读取中'
-      : enabled
-        ? '已开启'
-        : '已关闭'
-
-  return (
-    <Card className='min-w-0'>
-      <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-2 space-y-0'>
-        <CardTitle
-          role='heading'
-          aria-level={3}
-          className='flex items-center gap-2 text-base'
-        >
-          <Globe className='size-4 text-muted-foreground' aria-hidden='true' />
-          默认联网搜索（Google Search）
-        </CardTitle>
-        <Badge variant={badgeVariant}>{badgeLabel}</Badge>
-      </CardHeader>
-      <CardContent className='min-w-0 space-y-2 px-4 sm:px-6'>
-        <SettingRow
-          label='CRAGGemini 默认携带 Google 搜索'
-          desc='开启后，经由 CRAGGemini 通道的任意协议请求（含已携带客户端工具的请求）均默认追加 googleSearch（自动去重），激活原生 search_web 联网搜索；仅跳过 compact 压缩回合与 tool_choice: none / 指定单个强制工具的请求。变更即时保存并热生效。'
-        >
-          <Switch
-            id='gemini-default-google-search'
-            checked={enabled === true}
-            disabled={!hasSnapshot || toggleMutation.isPending}
-            onCheckedChange={(checked) => {
-              if (!hasSnapshot) return
-              toggleMutation.mutate(checked)
-            }}
-            aria-label='CRAGGemini 默认携带 Google 搜索'
-          />
-        </SettingRow>
-        {!hasSnapshot && routingQuery.isPending && !routingQuery.isError ? (
-          <p role='status' className='text-xs text-muted-foreground'>
-            正在读取当前路由配置，读取完成前暂不可修改。
-          </p>
-        ) : null}
-        {routingQuery.isError ? (
-          <Alert variant='destructive'>
-            <AlertTitle>
-              {hasSnapshot ? '刷新当前路由配置失败' : '无法读取当前路由配置'}
-            </AlertTitle>
-            <AlertDescription className='flex flex-wrap items-center justify-between gap-2'>
-              <span>
-                {hasSnapshot
-                  ? '当前显示上次已读取的状态，可继续操作或重试刷新。'
-                  : '当前状态未知，已禁止修改以免覆盖服务端配置，请重试读取。'}
-              </span>
-              <Button
-                type='button'
-                size='sm'
-                variant='outline'
-                disabled={routingQuery.isFetching}
-                onClick={() => void routingQuery.refetch()}
-              >
-                {routingQuery.isFetching ? '重试中…' : '重试'}
-              </Button>
-            </AlertDescription>
-          </Alert>
-        ) : null}
-      </CardContent>
-    </Card>
-  )
-}
-
-export function GeminiInstallPane({
-  onDefaultGoogleSearchSaved,
-}: {
-  onDefaultGoogleSearchSaved?: (enabled: boolean) => void
-} = {}) {
+export function GeminiInstallPane() {
   const id = useId()
   const client = useQueryClient()
   const returnFocus = useRef<HTMLButtonElement>(null)
@@ -840,17 +700,14 @@ export function GeminiInstallPane({
     >
       <div className='flex flex-wrap items-start justify-between gap-3'>
         <div className='space-y-1'>
-          <h2
+          <h3
             ref={heading}
             id={`${id}-title`}
             tabIndex={-1}
             className='text-base font-medium'
           >
-            Gemini 维护
-          </h2>
-          <p className='max-w-prose text-sm text-muted-foreground'>
-            检查宿主、修复运行环境，并管理受信签名版本。
-          </p>
+            维护
+          </h3>
         </div>
         <Button
           type='button'
@@ -869,8 +726,6 @@ export function GeminiInstallPane({
         showVersionPicker
         tag={release?.id}
       />
-
-      <GeminiDefaultSearchCard onSaved={onDefaultGoogleSearchSaved} />
 
       {status.isPending ? (
         <div
