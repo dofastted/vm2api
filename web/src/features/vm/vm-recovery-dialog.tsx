@@ -20,6 +20,7 @@ import { vmDiagnoseQueryOptions } from '@/features/vm/use-vm-recovery'
 import {
   firstFailingCheck,
   firstRecoverFailure,
+  hasDiagnosisChecks,
   type CheckStatus,
   type Diagnosis,
   type DiagnosisCheck,
@@ -67,9 +68,11 @@ function CheckRow({ check }: { check: DiagnosisCheck }) {
 }
 
 function DiagnosisList({ diagnosis }: { diagnosis: Diagnosis }) {
+  const checks = Array.isArray(diagnosis.checks) ? diagnosis.checks : []
+  if (checks.length === 0) return null
   return (
     <ul className='space-y-2'>
-      {diagnosis.checks.map((check) => (
+      {checks.map((check) => (
         <CheckRow key={check.id} check={check} />
       ))}
     </ul>
@@ -133,11 +136,15 @@ export function VmRecoveryDialog({
       }),
     onSuccess: async (data) => {
       if (data.vm_id === vmId) setReport(data)
-      qc.setQueryData(
-        vmDiagnoseQueryOptions(data.vm_id).queryKey,
-        data.diagnosis
-      )
+      const diagnoseKey = vmDiagnoseQueryOptions(data.vm_id).queryKey
+      const checksReady = hasDiagnosisChecks(data.diagnosis)
+      if (checksReady) {
+        qc.setQueryData(diagnoseKey, data.diagnosis)
+      }
       await Promise.all([
+        ...(checksReady
+          ? []
+          : [qc.invalidateQueries({ queryKey: diagnoseKey })]),
         qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
         qc.invalidateQueries({
           queryKey: vmQueryOptions(data.vm_id).queryKey,
@@ -158,7 +165,9 @@ export function VmRecoveryDialog({
     onError: (error: Error) => toastApiError(error),
   })
 
-  const diagnosis = report?.diagnosis ?? diagnose.data
+  const diagnosis = hasDiagnosisChecks(report?.diagnosis)
+    ? report.diagnosis
+    : (diagnose.data ?? report?.diagnosis)
   const failing = diagnosis ? firstFailingCheck(diagnosis) : null
   const summary = !diagnosis
     ? null
@@ -172,6 +181,7 @@ export function VmRecoveryDialog({
       : failing?.status === 'warn'
         ? 'var(--status-warn)'
         : 'var(--status-bad)'
+  const steps = Array.isArray(report?.steps) ? report.steps : []
   const pending = recover.isPending
   const busy = pending || diagnose.isFetching
 
@@ -219,7 +229,7 @@ export function VmRecoveryDialog({
                 </span>
               </p>
               <ul className='space-y-2'>
-                {report.steps.map((step) => (
+                {steps.map((step) => (
                   <StepRow key={step.id} step={step} />
                 ))}
               </ul>

@@ -291,13 +291,61 @@ pub async fn reload(
     }
 }
 
+fn diagnosis_has_checks(v: Option<&JsValue>) -> bool {
+    v.and_then(JsValue::as_object)
+        .and_then(|d| d.get("checks"))
+        .and_then(JsValue::as_array)
+        .is_some()
+}
+
+fn ensure_diagnosis_checks(r: &mut JsObject) {
+    if diagnosis_has_checks(r.get("diagnosis")) {
+        return;
+    }
+    let fallback_ok = r
+        .get("diagnosis")
+        .and_then(JsValue::as_object)
+        .and_then(|d| d.get("ok"))
+        .and_then(|v| match v {
+            JsValue::Bool(b) => Some(*b),
+            _ => None,
+        })
+        .or_else(|| match r.get("diagnosis_ok") {
+            Some(JsValue::Bool(b)) => Some(*b),
+            _ => None,
+        })
+        .or_else(|| match r.get("ok") {
+            Some(JsValue::Bool(b)) => Some(*b),
+            _ => None,
+        })
+        .unwrap_or(false);
+    let mut diag = r
+        .get("diagnosis")
+        .and_then(JsValue::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if diag.get("vm_id").is_none()
+        && let Some(vm_id) = r.get("vm_id").cloned()
+    {
+        diag.set("vm_id", vm_id);
+    }
+    if diag.get("ok").is_none() {
+        diag.set("ok", fallback_ok);
+    }
+    if diag.get("first_failure").is_none() {
+        diag.set("first_failure", JsValue::Null);
+    }
+    diag.set("checks", JsValue::Array(Vec::new()));
+    r.set("diagnosis", diag);
+}
+
 /// `POST /api/panel/vms/:id/recover` (panel-routes.mjs:9738-9779): the recovery report.
 pub async fn recover(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
     Extension(auth): Extension<AuthContext>,
 ) -> Response {
-    let Some((_svc, lc)) = lifecycle_of(&state) else {
+    let Some((svc, lc)) = lifecycle_of(&state) else {
         return if service(&state).is_none() {
             unavailable()
         } else {
@@ -310,8 +358,28 @@ pub async fn recover(
         Err(e) => step_fail(&e),
         Ok(done) => {
             // Node's report `{ vm_id, ok, duration_ms, steps, diagnosis }` (vm2-slot also carries
-            // `diagnosis_ok`, an internal field).
+            // `diagnosis_ok`, an internal field). `SlotRuntime::diagnose` may carry only a summary
+            // `{ ok }` in `raw`; enrich with `SlotOpsRuntime::diagnose` so `/recover` returns the
+            // same full `checks` list as `GET /vms/:id/diagnose`.
             let mut r = done.extra.clone();
+            if !diagnosis_has_checks(r.get("diagnosis")) {
+                if let Some(ops) = svc.ops_runtime.as_ref() {
+                    let vm = match done.vm.as_ref().map(obj_value) {
+                        Some(v) => Some(v),
+                        None => svc.data.record(&id).await,
+                    };
+                    if let Some(vm) = vm {
+                        let full = ops.diagnose(&vm, internal).await;
+                        if full.get("checks").is_some_and(Value::is_array) {
+                            let report_ok = r.get("ok") == Some(&JsValue::Bool(true));
+                            let diag_ok = full.get("ok") == Some(&Value::Bool(true));
+                            r.set("ok", report_ok && diag_ok);
+                            r.set("diagnosis", from_serde(&full));
+                        }
+                    }
+                }
+                ensure_diagnosis_checks(&mut r);
+            }
             r.remove("diagnosis_ok");
             let mut o = JsObject::new();
             for k in ["vm_id", "ok", "duration_ms", "steps", "diagnosis"] {
@@ -623,5 +691,587 @@ mod routing_summary_tests {
             json!(9)
         );
         assert_eq!(with_routing["quota_policy"]["max_sessions"], json!(9));
+    }
+}
+
+#[cfg(test)]
+mod recover_diagnosis_tests {
+    use super::*;
+    use crate::auth::{AuthContext, AuthKind};
+    use crate::config::{Env, PanelConfig};
+    use crate::handlers::slots::list::{SlotDataSource, SlotsService};
+    use crate::handlers::slots::ops::{Answer, OpsError, SlotOpsRuntime};
+    use crate::handlers::slots::view::ListInputs;
+    use crate::state::PanelStateBuilder;
+    use crate::store::{MemorySessions, MemorySettings, MemoryUsers};
+    use async_trait::async_trait;
+    use axum::body::to_bytes;
+    use std::path::Path;
+    use std::sync::Mutex;
+    use vm2_slot::env::SlotEnv;
+    use vm2_slot::exit_control::{BootKind, ControlError, ExitAudit};
+    use vm2_slot::lifecycle::remove::IdentitySource;
+    use vm2_slot::lifecycle::{
+        Boot, BoxFut, CredentialPort, Deps, Destroy, Diagnosis, ExitPort, Halt,
+        LifecycleSink as SlotLifecycleSink, PanelPort, Reloaded, SchedulerPort, SlotLifecycle,
+        SlotRuntime, StartOpts, VmPgMirror, WatchdogPort,
+    };
+    use vm2_slot::trash::SlotTrash;
+    use vm2_slot::util::SystemClock;
+    use vm2_slot::vm_file::VmStore;
+    use vm2_store::repos::credential_lifecycles::LifecycleScope;
+
+    struct EmptySlotData;
+
+    #[async_trait]
+    impl SlotDataSource for EmptySlotData {
+        async fn records(&self) -> Vec<Value> {
+            Vec::new()
+        }
+        async fn inputs(&self, _records: &[Value], _bypass: bool) -> ListInputs {
+            ListInputs::default()
+        }
+    }
+
+    struct SummaryOnlyRt {
+        raw: JsValue,
+    }
+
+    impl SlotRuntime for SummaryOnlyRt {
+        fn start_ready<'a>(&'a self, _vm: &'a JsObject, _opts: StartOpts) -> BoxFut<'a, Boot> {
+            Box::pin(async {
+                Boot {
+                    ok: true,
+                    ..Boot::default()
+                }
+            })
+        }
+        fn stop<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Halt> {
+            Box::pin(async {
+                Halt {
+                    ok: true,
+                    action: "stopped".into(),
+                    ..Halt::default()
+                }
+            })
+        }
+        fn reload<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Reloaded> {
+            Box::pin(async { Reloaded::default() })
+        }
+        fn destroy<'a>(&'a self, _vm: &'a JsObject, _reclaim: bool) -> BoxFut<'a, Destroy> {
+            Box::pin(async { Destroy::default() })
+        }
+        fn diagnose<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Diagnosis> {
+            let raw = self.raw.clone();
+            Box::pin(async move {
+                Diagnosis {
+                    ok: true,
+                    checks: vec![("kernel".into(), "ok".into(), None)],
+                    raw,
+                }
+            })
+        }
+        fn seed_fresh_home<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Result<(), StepError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn check_crag_license(&self, _vm: &JsObject) -> Result<(), StepError> {
+            Ok(())
+        }
+        fn fill_timezone<'a>(&'a self, _vm_id: &'a str) -> BoxFut<'a, ()> {
+            Box::pin(async {})
+        }
+        fn wait_drained<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Result<(), StepError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct StubExit;
+    impl ExitPort for StubExit {
+        fn boot(
+            &self,
+            _vm_id: &str,
+            _kind: BootKind,
+            _owner: Option<&str>,
+        ) -> Result<Option<ExitAudit>, ControlError> {
+            Ok(None)
+        }
+        fn create_exit(
+            &self,
+            _vm_id: &str,
+            _owner: Option<&str>,
+        ) -> Result<Option<ExitAudit>, ControlError> {
+            Ok(None)
+        }
+        fn slot_deleted(&self, _vm_id: &str) {}
+        fn release_create(&self, _vm_id: &str) {}
+    }
+
+    struct StubMirror;
+    impl VmPgMirror for StubMirror {
+        fn upsert<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn delete<'a>(&'a self, _vm_id: &'a str) -> BoxFut<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct StubEvents;
+    impl SlotLifecycleSink for StubEvents {
+        fn record_event(&self, _event: JsObject) {}
+        fn credential_state_change(&self, _event: JsObject) {}
+        fn credential_ended(&self, _event: JsObject) {}
+    }
+
+    struct StubSched;
+    impl SchedulerPort for StubSched {
+        fn unrest_codex(&self, _id: &str, _original: &JsObject) -> bool {
+            true
+        }
+        fn unrest_node(&self, _node_key: &str) {}
+        fn notify_capacity(&self, _key: &str) {}
+        fn delete_sticky(&self, _node_type: &str, _node_id: &str) {}
+        fn mark_slot_inactive(&self, _vm_id: &str, _provider: &str) {}
+        fn reset_session_state(
+            &self,
+            _vm_id: &str,
+            _account_id: Option<&str>,
+            _epoch: Option<f64>,
+        ) {
+        }
+    }
+
+    struct StubWd;
+    impl WatchdogPort for StubWd {
+        fn hold(&self, _vm_id: &str, _tag: &str) {}
+        fn release(&self, _vm_id: &str, _tag: &str) {}
+        fn reset(&self, _vm_id: &str) -> bool {
+            false
+        }
+        fn release_install_hold(&self, _vm_id: &str) {}
+    }
+
+    struct StubCred;
+    impl CredentialPort for StubCred {
+        fn has_schedulable_credential(&self, _vm: &JsObject) -> bool {
+            true
+        }
+        fn invalidate_live_cache(&self) {}
+    }
+
+    struct StubPanel;
+    impl PanelPort for StubPanel {
+        fn supplier_tag_remove(&self, _vm_id: &str) {}
+        fn test_schedule_remove(&self, _vm_id: &str) {}
+        fn active_cleared(&self) {}
+    }
+
+    struct StubIdentity;
+    impl IdentitySource for StubIdentity {
+        fn computer_pack(&self, _prev: &JsObject) -> Result<JsObject, StepError> {
+            Ok(JsObject::new())
+        }
+        fn regenerate_machine(&self, _machine: Option<&JsObject>) -> JsObject {
+            JsObject::new()
+        }
+        fn project_profile(&self, _p: &JsObject, fp: &JsObject) -> JsObject {
+            fp.clone()
+        }
+        fn rotate_machine_profile(
+            &self,
+            _prev: &JsObject,
+            _nonce: &str,
+            _tz: &JsValue,
+            _loc: Option<&JsValue>,
+        ) -> JsObject {
+            JsObject::new()
+        }
+        fn nonce_hex(&self) -> String {
+            "0123456789abcdef".into()
+        }
+    }
+
+    struct StubOps {
+        diagnosis: Value,
+        calls: Mutex<Vec<(String, bool)>>,
+    }
+
+    #[async_trait]
+    impl SlotOpsRuntime for StubOps {
+        fn routing(&self) -> Value {
+            json!({})
+        }
+        fn afo_view(&self) -> Value {
+            json!({})
+        }
+        fn afo_config(&self) -> Value {
+            json!({})
+        }
+        fn afo_update(&self, _body: &Value) -> Result<Value, OpsError> {
+            unreachable!()
+        }
+        fn supplier_tags(&self, _kind: &str) -> Vec<(String, Value)> {
+            Vec::new()
+        }
+        async fn gemini_envs(&self) -> Vec<Value> {
+            Vec::new()
+        }
+        fn supplier_apply(
+            &self,
+            _vm_id: &str,
+            _body: &Value,
+            _fallback_owner: Option<&str>,
+            _default_source: &str,
+        ) -> Result<Option<Value>, OpsError> {
+            unreachable!()
+        }
+        fn supplier_tag(&self, _vm_id: &str) -> Option<Value> {
+            None
+        }
+        fn user_exists(&self, _id: &str) -> bool {
+            false
+        }
+        fn success_count_since(&self, _vm_id: &str, _since: Option<&str>) -> f64 {
+            0.0
+        }
+        fn set_max_rpm_for_vm(&self, _vm_id: &str, _rpm: f64) {}
+        fn scheduler_config_changed(&self, _reason: &str) {}
+        fn account_limits(&self, _vm: &Value, _concurrency: bool, _rpm: bool) {}
+        fn test_schedule_get(&self, _vm_id: &str) -> Value {
+            Value::Null
+        }
+        fn test_schedule_save(&self, _vm_id: &str, _body: &Value) -> Result<Value, OpsError> {
+            unreachable!()
+        }
+        fn test_schedule_remove(&self, _vm_id: &str) {}
+        fn test_schedule_default(&self) -> Value {
+            Value::Null
+        }
+        fn test_schedule_save_default(&self, _schedule: &Value) -> Result<Value, OpsError> {
+            unreachable!()
+        }
+        fn test_schedule_clear_default(&self) {}
+        fn test_schedule_sync(&self, _body: &Value) -> Result<Value, OpsError> {
+            Ok(json!({}))
+        }
+        async fn lifecycle_slots(&self, _owner: &str) -> Option<(Vec<String>, Vec<String>)> {
+            None
+        }
+        async fn lifecycles(
+            &self,
+            _filters: &Value,
+            _scope: &LifecycleScope,
+            _with_summary: bool,
+        ) -> Option<Value> {
+            None
+        }
+        fn usage_history(&self) -> Option<Value> {
+            None
+        }
+        async fn lifecycle_events(
+            &self,
+            _filters: &Value,
+            _scope: &LifecycleScope,
+        ) -> Option<Value> {
+            None
+        }
+        fn health(
+            &self,
+            _vm_id: &str,
+            _now: i64,
+            _slots: u32,
+            _slot_min: u32,
+            _since: &str,
+        ) -> Option<(Value, Value)> {
+            None
+        }
+        async fn diagnose(&self, vm: &Value, internal: bool) -> Value {
+            let status = vm
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            self.calls.lock().unwrap().push((status, internal));
+            self.diagnosis.clone()
+        }
+        async fn exit_probe(&self, _vm: &Value) -> Value {
+            json!({})
+        }
+        async fn credentials_sync(&self, _vm: &Value) -> Result<(), Answer> {
+            Ok(())
+        }
+        async fn collect_identity(&self, _vm: &Value) -> Value {
+            json!({})
+        }
+        async fn usage_query(&self, _vm: Option<&Value>, _force_reconcile: bool) -> Answer {
+            Answer::ok(json!({}))
+        }
+        async fn probe_one(&self, _vm_id: &str) -> Answer {
+            Answer::ok(json!({}))
+        }
+        async fn probe_all(&self, _hop: &Value, _force: &Value) -> Value {
+            json!({})
+        }
+        async fn claude_reset_query(&self, _vm_id: &str) -> Answer {
+            Answer::ok(json!({}))
+        }
+        async fn claude_reset_redeem(
+            &self,
+            _vm_id: &str,
+            _idempotency_key: Option<&str>,
+            _card: &Value,
+        ) -> Answer {
+            Answer::ok(json!({}))
+        }
+        async fn test_models(&self, _vm_id: &str, _platform: &str, _refresh: bool) -> Value {
+            json!({})
+        }
+        fn health_monitor_config(&self) -> Option<Value> {
+            None
+        }
+        fn health_monitor_snapshot(&self) -> Option<Value> {
+            None
+        }
+        fn health_monitor_snapshots(&self) -> Option<Value> {
+            None
+        }
+        async fn health_monitor_run(&self, _platform: &str, _model: Option<&str>) -> Value {
+            json!({})
+        }
+        async fn platform_catalog(&self) -> Value {
+            json!({})
+        }
+        fn usage_monitor_config(&self) -> Option<Value> {
+            None
+        }
+        fn usage_monitor_snapshot(&self) -> Option<Value> {
+            None
+        }
+        async fn usage_monitor_run(&self) -> Value {
+            json!({})
+        }
+        fn inventory(&self) -> (Option<Value>, bool, Value) {
+            (None, false, Value::Null)
+        }
+        fn inventory_start(&self) {}
+        async fn reconcile_fingerprint(&self, _vm_id: &str) -> Value {
+            json!({})
+        }
+        async fn create_options(&self) -> Value {
+            json!({})
+        }
+        async fn test_chat(&self, _vm_id: &str, _args: &Value) -> Value {
+            json!({})
+        }
+        async fn count_tokens(&self, _vm_id: &str, _body: &Value, _timeout_ms: f64) -> Value {
+            json!({})
+        }
+        async fn desktop_status(&self, _vm: &Value) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        async fn desktop_set(&self, _vm_id: &str, _enabled: bool) -> Value {
+            json!({})
+        }
+    }
+
+    fn make_lifecycle(dir: &Path, raw: JsValue) -> Arc<SlotLifecycle> {
+        let root_str = dir.to_string_lossy().to_string();
+        let clock = Arc::new(SystemClock);
+        let store = Arc::new(VmStore::new(root_str.clone(), clock.clone()));
+        let trash = Arc::new(SlotTrash::new(root_str.clone(), clock.clone()));
+        SlotLifecycle::new(Deps {
+            project_root: root_str,
+            store,
+            trash,
+            runtime: Arc::new(SummaryOnlyRt { raw }),
+            exit: Arc::new(StubExit),
+            mirror: Arc::new(StubMirror),
+            events: Arc::new(StubEvents),
+            scheduler: Arc::new(StubSched),
+            watchdog: Arc::new(StubWd),
+            credentials: Arc::new(StubCred),
+            panel: Arc::new(StubPanel),
+            identity: Arc::new(StubIdentity),
+            clock,
+            env: SlotEnv::empty(),
+            recover_settle_ms: 0,
+            cluster: None,
+        })
+    }
+
+    fn make_state(svc: SlotsService) -> PanelState {
+        PanelStateBuilder::new(
+            PanelConfig::from_env(Env::from_pairs([
+                ("VM2API_API_KEY", "test-master-key"),
+                ("VM2API_ADMIN_USER", "admin"),
+                ("VM2API_ADMIN_PASSWORD", "test-admin-pass"),
+            ])),
+            Arc::new(MemorySettings::new()),
+            Arc::new(MemoryUsers::new()),
+            Arc::new(MemorySessions::new()),
+        )
+        .slots(Arc::new(svc))
+        .build()
+    }
+
+    async fn call_recover(state: PanelState, vm_id: &str, auth: AuthContext) -> Value {
+        let path = format!("/api/panel/vms/{vm_id}/recover");
+        let meta = RequestMeta {
+            method: "POST".into(),
+            raw_url: path.clone(),
+            path,
+            search: String::new(),
+            headers: crate::node_headers::NodeHeaders::default(),
+            remote_addr: None,
+            encrypted: false,
+        };
+        let resp = recover(State(state), Extension(meta), Extension(auth)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn recover_enriches_summary_only_runtime_diagnosis_with_ops_checks() {
+        let dir = std::env::temp_dir().join(format!(
+            "vm2-panel-recover-enrich-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("vms")).unwrap();
+        std::fs::write(
+            dir.join("vms/vm-01.json"),
+            r#"{"id":"vm-01","status":"running","platform":"openai","codex_kernel":true,"runtime":{"type":"host"}}"#,
+        )
+        .unwrap();
+
+        let ops = Arc::new(StubOps {
+            diagnosis: json!({
+                "vm_id": "vm-01",
+                "checked_at": "2026-12-23T00:00:00.000Z",
+                "ok": true,
+                "engine": "codex",
+                "placement": "local",
+                "first_failure": null,
+                "checks": [
+                    {
+                        "id": "record",
+                        "label": "槽位状态",
+                        "status": "ok",
+                        "code": null,
+                        "message": "记录为运行中"
+                    },
+                    {
+                        "id": "kernel",
+                        "label": "内核",
+                        "status": "ok",
+                        "code": null,
+                        "message": "内核在线"
+                    }
+                ]
+            }),
+            calls: Mutex::new(Vec::new()),
+        });
+        let svc = SlotsService::new(Arc::new(EmptySlotData), Arc::new(|| 1_700_000_000_000))
+            .with_lifecycle(make_lifecycle(&dir, from_serde(&json!({ "ok": true }))))
+            .with_ops_runtime(ops.clone());
+        let state = make_state(svc);
+
+        let admin_body = call_recover(state.clone(), "vm-01", AuthContext::master()).await;
+        assert_eq!(admin_body["ok"], json!(true));
+        assert_eq!(admin_body["data"]["ok"], json!(true));
+        assert_eq!(
+            admin_body["data"]["diagnosis"]["checks"]
+                .as_array()
+                .map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(
+            admin_body["data"]["diagnosis"]["checks"][1]["id"],
+            json!("kernel")
+        );
+
+        let user_auth = AuthContext {
+            scope: None,
+            kind: AuthKind::Session,
+            user: Some("u1".into()),
+            role: Some("user".into()),
+            user_id: Some("u1".into()),
+            vm_create_quota: None,
+            buyer_owner: None,
+            token: "tok".into(),
+        };
+        let _ = call_recover(state, "vm-01", user_auth).await;
+        let calls = ops.calls.lock().unwrap().clone();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            calls,
+            vec![("running".into(), true), ("running".into(), false)]
+        );
+    }
+
+    #[tokio::test]
+    async fn recover_propagates_failing_ops_diagnosis_and_normalizes_unwired_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "vm2-panel-recover-fallback-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("vms")).unwrap();
+        std::fs::write(
+            dir.join("vms/vm-02.json"),
+            r#"{"id":"vm-02","status":"running","platform":"openai","codex_kernel":true,"runtime":{"type":"host"}}"#,
+        )
+        .unwrap();
+
+        let failing_ops = Arc::new(StubOps {
+            diagnosis: json!({
+                "vm_id": "vm-02",
+                "checked_at": "2026-12-23T00:00:00.000Z",
+                "ok": false,
+                "engine": "codex",
+                "placement": "local",
+                "first_failure": "credential",
+                "checks": [
+                    {
+                        "id": "credential",
+                        "label": "凭证",
+                        "status": "error",
+                        "code": "no_credential",
+                        "message": "未导入可用凭证；请登录 / 导入凭证"
+                    }
+                ]
+            }),
+            calls: Mutex::new(Vec::new()),
+        });
+        let failing_state = make_state(
+            SlotsService::new(Arc::new(EmptySlotData), Arc::new(|| 1_700_000_000_000))
+                .with_lifecycle(make_lifecycle(&dir, from_serde(&json!({ "ok": true }))))
+                .with_ops_runtime(failing_ops),
+        );
+        let failed = call_recover(failing_state, "vm-02", AuthContext::master()).await;
+        assert_eq!(failed["data"]["ok"], json!(false));
+        assert_eq!(failed["data"]["diagnosis"]["ok"], json!(false));
+        assert_eq!(
+            failed["data"]["diagnosis"]["first_failure"],
+            json!("credential")
+        );
+        assert_eq!(
+            failed["data"]["diagnosis"]["checks"][0]["code"],
+            json!("no_credential")
+        );
+
+        let unwired_state = make_state(
+            SlotsService::new(Arc::new(EmptySlotData), Arc::new(|| 1_700_000_000_000))
+                .with_lifecycle(make_lifecycle(&dir, from_serde(&json!({ "ok": true })))),
+        );
+        let unwired = call_recover(unwired_state, "vm-02", AuthContext::master()).await;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(unwired["data"]["diagnosis"]["checks"], json!([]));
+        assert_eq!(unwired["data"]["diagnosis"]["ok"], json!(true));
     }
 }

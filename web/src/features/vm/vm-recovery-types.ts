@@ -6,6 +6,7 @@ export type CheckId =
   | 'node_link'
   | 'relay'
   | 'egress'
+  | 'identity'
   | 'container'
   | 'kernel'
   | 'watchdog'
@@ -47,11 +48,20 @@ export type RecoverReport = {
   diagnosis: Diagnosis
 }
 
-export function firstFailingCheck(diagnosis: Diagnosis): DiagnosisCheck | null {
-  if (diagnosis.ok) return null
+export function hasDiagnosisChecks(
+  diagnosis: Diagnosis | null | undefined
+): diagnosis is Diagnosis {
+  return Boolean(diagnosis && Array.isArray(diagnosis.checks))
+}
+
+export function firstFailingCheck(
+  diagnosis: Diagnosis | null | undefined
+): DiagnosisCheck | null {
+  if (!diagnosis || diagnosis.ok) return null
+  const checks = Array.isArray(diagnosis.checks) ? diagnosis.checks : []
   return (
-    diagnosis.checks.find((c) => c.id === diagnosis.first_failure) ??
-    diagnosis.checks.find((c) => c.status === 'error' || c.status === 'warn') ??
+    checks.find((c) => c.id === diagnosis.first_failure) ??
+    checks.find((c) => c.status === 'error' || c.status === 'warn') ??
     null
   )
 }
@@ -60,9 +70,13 @@ export function firstRecoverFailure(report: RecoverReport): {
   code: string | null
   message: string
 } {
-  const step = report.steps.find((s) => !s.ok)
+  const steps = Array.isArray(report.steps) ? report.steps : []
+  const step = steps.find((s) => !s.ok)
   if (step) return { code: step.code, message: step.message }
   const check = firstFailingCheck(report.diagnosis)
   if (check) return { code: check.code, message: check.message }
+  if (report.diagnosis?.first_failure) {
+    return { code: report.diagnosis.first_failure, message: '恢复未完成' }
+  }
   return { code: null, message: '恢复未完成' }
 }
