@@ -4,11 +4,11 @@ import { useState } from 'react'
 export const COL_ORDER_STORAGE_KEY = 'kin.vm.col-order'
 export const DEFAULT_COL_ORDER: readonly string[] = [
   'account',
-  'exit',
   'sched',
-  'health',
   '5h',
   '7d',
+  'health',
+  'exit',
   'fable',
   'today',
   'seats',
@@ -21,6 +21,15 @@ export const DEFAULT_COL_ORDER: readonly string[] = [
   'expiry',
   'supplier',
 ]
+/**
+ * OpenAI 的警告和原因都写在「模型降级」列，所以有 OpenAI 槽的两个范围把它提到调度列旁边，
+ * 不用横向滚动就能看到。
+ */
+export function defaultColOrder(scope: string): readonly string[] {
+  return scope === 'gpt' || scope === 'all'
+    ? moveCol([...DEFAULT_COL_ORDER], 'fable', 'sched', 'after')
+    : DEFAULT_COL_ORDER
+}
 /** 默认不显示的列，要在「列设置」里勾上。 */
 export const OPTIONAL_COLS: readonly string[] = [
   'account',
@@ -37,19 +46,25 @@ export function colAllowed(id: string, readOnly: boolean): boolean {
 }
 
 /** 丢弃未知项和重复项；新列按默认相对顺序补尾，兼容旧布局。 */
-export function sanitizeColOrder(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [...DEFAULT_COL_ORDER]
+export function sanitizeColOrder(
+  raw: unknown,
+  fallback: readonly string[] = DEFAULT_COL_ORDER
+): string[] {
+  if (!Array.isArray(raw)) return [...fallback]
   const order: string[] = []
   for (const id of raw) {
     if (DEFAULT_COL_ORDER.includes(id) && !order.includes(id)) order.push(id)
   }
-  return [...order, ...DEFAULT_COL_ORDER.filter((id) => !order.includes(id))]
+  return [...order, ...fallback.filter((id) => !order.includes(id))]
 }
 
-export function isDefaultColOrder(order: readonly string[]): boolean {
+export function isDefaultColOrder(
+  order: readonly string[],
+  fallback: readonly string[] = DEFAULT_COL_ORDER
+): boolean {
   return (
-    order.length === DEFAULT_COL_ORDER.length &&
-    order.every((id, i) => id === DEFAULT_COL_ORDER[i])
+    order.length === fallback.length &&
+    order.every((id, i) => id === fallback[i])
   )
 }
 
@@ -89,14 +104,15 @@ export function readColOrder(
   storage: Pick<Storage, 'getItem'> | undefined = typeof localStorage !==
   'undefined'
     ? localStorage
-    : undefined
+    : undefined,
+  fallback: readonly string[] = DEFAULT_COL_ORDER
 ): string[] {
-  if (!storage) return [...DEFAULT_COL_ORDER]
+  if (!storage) return [...fallback]
   try {
     const raw = storage.getItem(COL_ORDER_STORAGE_KEY)
-    return sanitizeColOrder(raw ? JSON.parse(raw) : undefined)
+    return sanitizeColOrder(raw ? JSON.parse(raw) : undefined, fallback)
   } catch {
-    return [...DEFAULT_COL_ORDER]
+    return [...fallback]
   }
 }
 
@@ -105,12 +121,16 @@ export function writeColOrder(
   order: readonly string[],
   storage:
     | Pick<Storage, 'setItem' | 'removeItem'>
-    | undefined = typeof localStorage !== 'undefined' ? localStorage : undefined
+    | undefined = typeof localStorage !== 'undefined'
+    ? localStorage
+    : undefined,
+  fallback: readonly string[] = DEFAULT_COL_ORDER
 ): void {
   if (!storage) return
   try {
-    const sanitized = sanitizeColOrder(order)
-    if (isDefaultColOrder(sanitized)) storage.removeItem(COL_ORDER_STORAGE_KEY)
+    const sanitized = sanitizeColOrder(order, fallback)
+    if (isDefaultColOrder(sanitized, fallback))
+      storage.removeItem(COL_ORDER_STORAGE_KEY)
     else storage.setItem(COL_ORDER_STORAGE_KEY, JSON.stringify(sanitized))
   } catch {
     /* 隐私模式下写不进去，仅在当前会话内生效 */
@@ -367,7 +387,7 @@ export function nextFirstColWidthForKey(
 const COL_TRACK_DEFAULTS: Readonly<Record<string, string>> = {
   account: 'minmax(140px,auto)',
   exit: 'minmax(142px,auto)',
-  sched: 'minmax(210px,auto)',
+  sched: 'minmax(190px,auto)',
   health: 'minmax(178px,auto)',
   '5h': 'minmax(130px,auto)',
   '7d': 'minmax(130px,auto)',
@@ -415,7 +435,7 @@ function readLayout(scope: string) {
   return {
     scope,
     storage,
-    order: readColOrder(storage),
+    order: readColOrder(storage, defaultColOrder(scope)),
     hidden: readHiddenCols(storage),
     firstWidth: readFirstColWidth(storage),
     widths: readDataColWidths(storage),
@@ -434,7 +454,7 @@ export function useTableColumns(scope: string) {
   const patch = (next: Partial<typeof layout>) =>
     setSaved((prev) => ({ ...prev, ...next }))
   const setOrder = (next: string[]) => {
-    writeColOrder(next, storage)
+    writeColOrder(next, storage, defaultColOrder(scope))
     patch({ order: next })
   }
   const setHidden = (next: string[]) => {
@@ -466,12 +486,12 @@ export function useTableColumns(scope: string) {
       saveWidths(out)
     },
     changed:
-      !isDefaultColOrder(order) ||
+      !isDefaultColOrder(order, defaultColOrder(scope)) ||
       !isDefaultHiddenCols(hidden) ||
       firstWidth != null ||
       Object.keys(widths).length > 0,
     reset: () => {
-      setOrder([...DEFAULT_COL_ORDER])
+      setOrder([...defaultColOrder(scope)])
       setHidden([...OPTIONAL_COLS])
       setFirstWidth(null)
       saveWidths({})
