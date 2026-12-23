@@ -45,6 +45,8 @@ pub(super) enum ApiError {
         status: u16,
         code: String,
         message: String,
+        /// Some refusals carry the report of what was done (a kernel sync with a failed slot).
+        data: Value,
     },
 }
 
@@ -150,10 +152,12 @@ impl Gateway {
             return Ok(reply["data"].take());
         }
         let text = |k: &str| reply["error"][k].as_str().unwrap_or("").to_owned();
+        let (code, message) = (text("code"), text("message"));
         Err(ApiError::Refused {
             status,
-            code: text("code"),
-            message: text("message"),
+            code,
+            message,
+            data: reply["data"].take(),
         })
     }
 }

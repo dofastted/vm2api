@@ -14,6 +14,8 @@ struct Panel {
     /// `GET /vms` answers 503 this many times first.
     starting: AtomicUsize,
     telemetry: Mutex<Value>,
+    /// The kernel sync reports a failed slot, which the server answers with 400.
+    sync_fails: std::sync::atomic::AtomicBool,
     calls: Mutex<Vec<(String, Value)>>,
 }
 
@@ -55,8 +57,15 @@ async fn serve(panel: Arc<Panel>) -> String {
             post(
                 |State(p): State<Arc<Panel>>, Json(body): Json<Value>| async move {
                     p.note("sync", body);
-                    Json(json!({ "data": { "ok": true, "total": 1, "ok_count": 1,
-                        "items": [{ "id": "vm-a", "ok": true, "kernel_changed": true }] } }))
+                    let ok = !p.sync_fails.load(Ordering::SeqCst);
+                    let status = if ok {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::BAD_REQUEST
+                    };
+                    let data = json!({ "ok": ok, "total": 1, "ok_count": u64::from(ok),
+                        "items": [{ "id": "vm-a", "ok": ok, "kernel_changed": ok }] });
+                    (status, Json(json!({ "ok": true, "data": data })))
                 },
             ),
         )
@@ -143,6 +152,20 @@ async fn refresh_waits_for_the_panel_then_syncs_kernels_and_telemetry() {
         calls[3].1,
         json!({ "action": "telemetry", "concurrency": 4 })
     );
+}
+
+#[tokio::test]
+async fn a_failed_kernel_sync_still_refreshes_telemetry_and_fails() {
+    let panel = Arc::new(Panel::default());
+    panel.sync_fails.store(true, Ordering::SeqCst);
+    *panel.telemetry.lock() = json!({ "items": [] });
+    let base = serve(panel.clone()).await;
+
+    let done = execute(&cli(&[]), &env(&base)).await.unwrap();
+
+    assert!(!done.ok);
+    assert_eq!(done.report["kernel_sync"]["ok"], false);
+    assert_eq!(panel.calls.lock().last().unwrap().0, "telemetry");
 }
 
 #[tokio::test]

@@ -282,6 +282,7 @@ async fn ask_slot(
                 status,
                 code,
                 message,
+                ..
             }) => break format!("HTTP {status} {code}: {message}"),
             Err(ApiError::Unanswered(why)) => break unanswered(env, cli, id, &why),
         }
@@ -392,6 +393,7 @@ async fn ask_reconcile(gateway: &Gateway, env: &SlotEnv, cli: &Cli) -> Value {
             status,
             code,
             message,
+            ..
         }) => (code, format!("HTTP {status}: {message}")),
         Err(ApiError::Unanswered(why)) => (
             "fleet_reconcile_unanswered".into(),

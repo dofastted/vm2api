@@ -148,18 +148,18 @@ async fn post(
     body: &Value,
     timeout: Duration,
 ) -> Result<Value, String> {
-    gateway
-        .post(path, body, timeout)
-        .await
-        .map_err(|e| match e {
-            ApiError::Unanswered(why) => {
-                format!("{path}: {why}; the gateway may still be working on it")
-            }
-            ApiError::Refused {
-                status, message, ..
-            } if message.is_empty() => format!("{path}: HTTP {status}"),
-            ApiError::Refused { message, .. } => format!("{path}: {message}"),
-        })
+    match gateway.post(path, body, timeout).await {
+        Ok(data) => Ok(data),
+        // As the script: a report in `data` is read whatever the status, and its `ok` decides.
+        Err(ApiError::Refused { data, .. }) if data.is_object() => Ok(data),
+        Err(ApiError::Unanswered(why)) => Err(format!(
+            "{path}: {why}; the gateway may still be working on it"
+        )),
+        Err(ApiError::Refused {
+            status, message, ..
+        }) if message.is_empty() => Err(format!("{path}: HTTP {status}")),
+        Err(ApiError::Refused { message, .. }) => Err(format!("{path}: {message}")),
+    }
 }
 
 /// Node ids of the slots, once the panel answers (503 while the gateway starts or hands over).
