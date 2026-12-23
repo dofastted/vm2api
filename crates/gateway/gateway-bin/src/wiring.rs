@@ -3945,6 +3945,16 @@ impl WiredGatewayRuntime {
                                 if *rx.borrow() {
                                     break;
                                 }
+                                // Coalesce rapid metadata invalidation bursts so topology sync
+                                // does not starve `gemini_host_list` or burn CPU rebuilding.
+                                tokio::select! {
+                                    _ = rx.changed() => {
+                                        if *rx.borrow() {
+                                            break;
+                                        }
+                                    }
+                                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                                }
                                 let _ = controller.sync_topology("metadata_wake").await;
                             }
                             _ = ticker.tick() => {
