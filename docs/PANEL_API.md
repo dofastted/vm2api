@@ -209,7 +209,7 @@
 
 `restrict_reasons` 取值包括 `seats_full`、`concurrency_full`、`sessions_full`、`rpm_full`、`kernel_busy`、`rate_limited_429`、`quota_gate_reached`、`new_sessions_blocked`、`active_hours_rest`。调度器按 `!has_free_slot()` 的各项条件逐条报因。`concurrency_full`（同时请求数已满，slot 级）表示在跑请求数达上限。`sessions_full`（对话窗口满，new_session 级）表示活跃会话达上限。`rpm_full`（每分钟请求数已满，slot 级）表示 RPM 触顶。`seats_full`（会话占位已满，new_session 级）表示主会话数达 `max_primary_sessions`。**多种饱和可同时上报**。
 
-`kernel_busy`（内核会话槽已满）在 wrap 内核仅因 `kernel_ready_slots=0` 满载时限制新会话，已驻留会话可续轮。内核整体忙、恢复中或同时命中其他整槽限制时，`restriction_scope` 为 `slot`。槽视图的 `kernel_ready_slots` 是探针报告的空闲进程槽数，未上报、撤销或过期时为 `null`。有效期沿用健康门的六倍 TTL，默认 30 秒。
+`kernel_busy`（内核会话槽已满）在 wrap 内核或 CRAG v2 仅因 `kernel_ready_slots=0` 满载时限制新会话，已驻留会话可续轮。内核整体忙、恢复中或同时命中其他整槽限制时，`restriction_scope` 为 `slot`。槽视图的 `kernel_ready_slots` 是探针报告的空闲进程槽数，未上报、撤销或过期时为 `null`。有效期沿用健康门的六倍 TTL，默认 30 秒。
 
 优先级：`off` > `unschedulable` > `restricted`（额度 → 熔断 → 冷却 → 临近闸线 → 会话占位已满）> `on`。调度关的槽若同时有不可调度原因，仍显示调度关，原因保留在 `unschedulable_*`。
 
