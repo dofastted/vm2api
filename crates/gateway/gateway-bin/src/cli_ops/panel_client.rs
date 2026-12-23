@@ -97,16 +97,24 @@ impl Gateway {
         }
     }
 
-    /// Status and body of a read, whatever the status.
-    pub(super) async fn get(&self, path: &str, timeout: Duration) -> Result<(u16, Value), String> {
-        let response = self
-            .http
+    /// A read whose caller looks at the status and headers itself.
+    pub(super) async fn read(
+        &self,
+        path: &str,
+        timeout: Duration,
+    ) -> Result<reqwest::Response, String> {
+        self.http
             .get(format!("{}{path}", self.base))
             .bearer_auth(&self.key)
             .timeout(timeout)
             .send()
             .await
-            .map_err(|e| format!("request failed: {e}"))?;
+            .map_err(|e| format!("request failed: {e}"))
+    }
+
+    /// Status and body of a read, whatever the status.
+    pub(super) async fn get(&self, path: &str, timeout: Duration) -> Result<(u16, Value), String> {
+        let response = self.read(path, timeout).await?;
         let status = response.status().as_u16();
         Ok((status, response.json().await.unwrap_or(Value::Null)))
     }
