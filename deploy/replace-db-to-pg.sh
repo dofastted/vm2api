@@ -731,6 +731,8 @@ host_has_pg_npm_deps() {
   )
 }
 
+# The legacy/ paths in this script serve installs that still run v2.0.253 or older code. Delete
+# them together with the script once SQLite migration (SQLITE_MIGRATE_TAG) is unsupported.
 resolve_host_migrator_script() {
   if [ -f "${INSTALL_DIR}/legacy/scripts/migrate-sqlite-to-pg.mjs" ]; then
     printf '%s\n' "${INSTALL_DIR}/legacy/scripts/migrate-sqlite-to-pg.mjs"

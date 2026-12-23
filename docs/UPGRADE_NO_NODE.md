@@ -45,7 +45,7 @@ curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install
 | v1.5.160 | 先启动了新版控制面，新版发现库还没迁移就退出（退出码 78），容器反复重启 | 服务中断，数据库没有改动 |
 | v2.0.253 | 迁移开始前被拦下 | 原控制面照常运行；部署目录里的文件已换成目标版本 |
 
-**出厂面板密码：** 如果原来用的是出厂密码，旧脚本被拦下前可能已经在 `.env` 里写入了随机密码。账号的密码要到控制面容器下一次**重建**时才会改成它（`docker compose up -d`，或下一次成功的升级，旧版本也一样）；只执行 `docker restart` 不会重新读 `.env`。重建后用下面的命令查看：
+**出厂面板密码：** 如果原来用的是出厂密码，旧脚本被拦下前可能已经在 `.env` 里写入了随机密码。账号密码这时还没有变：v1.5.x 的控制面只在账号不存在时读取 `.env` 的密码，重建或重启它都不会同步。先照常用原密码登录；上面第 1 步升到 v2.0.251 并启动后，面板启动时会把仍是出厂密码的账号改成 `.env` 里的值。之后用下面的命令查看新密码：
 
 ```bash
 grep '^VM2API_ADMIN_PASSWORD=' .env
@@ -100,4 +100,10 @@ curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install
 
 ## 5. 虚拟机磁盘扩容
 
-`vm-maintain --apply` 会扩容磁盘。其中 custom-erofs 虚拟机的整机扩容没有做过实测；需要扩容时先备份，扩完检查虚拟机能否启动、磁盘大小是否正确。
+升级时的自动扩容行为见 [CHANGELOG](../CHANGELOG.md) 2.0.253 的升级说明。其中 custom-erofs 虚拟机的整机扩容没有做过实测，建议升级前先停掉并备份 `vms/<虚拟机 ID>/kvm/slot-state.ext4`。
+
+原本在运行、扩容后没起来的虚拟机，在控制面起来后重跑扩盘（蓝绿部署把 `vm2api` 换成当前的容器名）：
+
+```bash
+docker exec vm2api /opt/vm2api/image-bin/kin-gateway vm-maintain --apply --components=disk --ids=<虚拟机 ID>
+```

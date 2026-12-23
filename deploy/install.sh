@@ -1017,6 +1017,7 @@ fetch_release_files() {
   fetch_file "$tag" deploy/install.sh "${INSTALL_DIR}/deploy/install.sh" 1
   fetch_file "$tag" deploy/install-pg.sh "${INSTALL_DIR}/deploy/install-pg.sh" 1
   fetch_file "$tag" deploy/replace-db-to-pg.sh "${INSTALL_DIR}/deploy/replace-db-to-pg.sh" 1
+  # Delete with LAST_NODE_RELEASE and replace-db-to-pg.sh once SQLITE_MIGRATE_TAG is unsupported.
   # Only releases with Node ship the SQLite migrator.
   if semver_ge "$LAST_NODE_RELEASE" "$tag"; then
     mkdir -p "${INSTALL_DIR}/legacy/scripts"
@@ -1334,6 +1335,7 @@ gemini_target_needs_node_grant() {
   grep -Fq 'fetch-artifact-grant.mjs' "$1/scripts/fetch-default-gemini.py"
 }
 
+# Delete together with the other legacy/ fallbacks (see the note above ops_argv).
 GEMINI_NODE_PAYLOAD_FILES=(
   legacy/scripts/install-gemini-payload.mjs
   legacy/node/src/lib/gemini/payload.mjs
@@ -2895,6 +2897,9 @@ node_preflight() {
   [ "$rc" = 0 ] || warn "无法在目标镜像里检查旧 Node 设置（退出码 ${rc}），继续升级"
 }
 
+# Old-release compatibility: every legacy/ path left in this script is only used when the target
+# tag or the installed image still has Node (v2.0.253 and older). Delete those branches once
+# upgrades from and `--version` installs of those releases are no longer supported.
 # The ops subcommands of kin-gateway replace the .mjs helpers. An older binary boots a whole
 # gateway on an unknown word, so look for a marker in it instead of trying one. Images without
 # the marker predate the removal of Node and legacy/, so their helpers are still there.
