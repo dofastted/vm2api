@@ -783,7 +783,9 @@ pub async fn load_tool_continuations(store: &Store, rows: &[Value]) -> HashMap<S
     const EXTRACT_SQL: &str = "SELECT request_id, \
         CASE WHEN pg_input_is_valid(record_json, 'jsonb') \
              THEN (record_json::jsonb #> '{hop_meta,tool_continuations}')::text \
-             ELSE NULL END AS continuations_json \
+             ELSE NULL END AS continuations_json, \
+        CASE WHEN NOT pg_input_is_valid(record_json, 'jsonb') \
+             THEN record_json END AS unparsed_record \
         FROM request_log_debug \
         WHERE request_id = ANY($1::text[]) \
           AND strpos(record_json, $2) > 0";
@@ -795,7 +797,11 @@ pub async fn load_tool_continuations(store: &Store, rows: &[Value]) -> HashMap<S
             for r in res {
                 let id: Option<String> = r.try_get("request_id").ok().flatten();
                 let cont: Option<String> = r.try_get("continuations_json").ok().flatten();
-                let list = parse_tool_continuations_array(cont.as_deref().unwrap_or(""));
+                // `jsonb` rejects `\u0000` and lone surrogates that serde_json accepts.
+                let list = match r.try_get::<_, Option<String>>("unparsed_record") {
+                    Ok(Some(rec)) => parse_tool_continuations(&rec),
+                    _ => parse_tool_continuations_array(cont.as_deref().unwrap_or("")),
+                };
                 if !list.is_empty() {
                     map.insert(id.unwrap_or_else(|| "null".into()), list);
                 }
