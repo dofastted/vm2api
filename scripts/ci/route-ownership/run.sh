@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Start node-stub + kin-gateway on loopback, probe contracts/routes.json, stop both.
 #   run.sh <default|all|node> [--update]
-# Needs: a built kin-gateway (GATEWAY_BIN), PG18 with the Node migrations applied, Redis, and one
-# active api_keys row whose key_hash = HMAC-SHA256(PROBE_SECRET, PROBE_KEY).
+# Needs: a built kin-gateway (GATEWAY_BIN), PG18, Redis, and node (with dependencies installed). The
+# gateway applies the migrations at startup; seed.mjs then adds the probe API key.
 set -euo pipefail
 MODE=${1:?default|all|node}; shift || true
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../../.." && pwd)
@@ -35,6 +35,7 @@ if [ "$MODE" = node ]; then
   echo "KIN_CONTROL_PLANE=node refused at startup (exit 78)"; exit 0
 fi
 for _ in $(seq 1 40); do curl -fs -o /dev/null --max-time 1 "http://127.0.0.1:$PORT/health" && break; kill -0 "$GW" 2>/dev/null || { cat "$WORK/gateway.log"; exit 1; }; sleep 1; done
+node "$HERE/seed.mjs" || { cat "$WORK/gateway.log"; exit 1; }
 rc=0
 python3 "$HERE/probe.py" --mode "$MODE" --key "$PROBE_KEY" --base "http://127.0.0.1:$PORT" --internal-token "$INTERNAL_TOKEN" --check "$@" || rc=1
 hits=$(cat "$HITS" 2>/dev/null || echo missing)

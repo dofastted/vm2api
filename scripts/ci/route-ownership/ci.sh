@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Self-contained route-ownership gate: throwaway PG18 + Redis, Node migrations + one probe key,
-# then probe contracts/routes.json against a real kin-gateway: default and all (every route on
-# Rust, unregistered paths 404, Node never dialed); node checks that KIN_CONTROL_PLANE=node is
-# refused at startup.
+# Self-contained route-ownership gate: throwaway PG18 + Redis, then probe contracts/routes.json
+# against a real kin-gateway: default and all (every route on Rust, unregistered paths 404, Node
+# never dialed); node checks that KIN_CONTROL_PLANE=node is refused at startup.
 #   GATEWAY_BIN=/path/to/kin-gateway bash scripts/ci/route-ownership/ci.sh
 # Needs docker, node (with dependencies installed) and python3.
 set -euo pipefail
@@ -23,7 +22,6 @@ for _ in $(seq 1 60); do
 done
 export DATABASE_URL="postgresql://probe:probe@127.0.0.1:$PG_PORT/probe" REDIS_URL="redis://127.0.0.1:$REDIS_PORT/0" GATEWAY_BIN
 export PROBE_KEY="sk-route-ownership-$$" PROBE_SECRET="route-ownership-secret"
-node "$HERE/seed.mjs"
 rc=0
 for mode in default all node; do
   echo "== route-ownership: $mode"

@@ -90,6 +90,7 @@
    "scripts/ci/",
    "scripts/fetch-artifact-grant.mjs",
    "scripts/fetch-payload.mjs",
+      "scripts/lib/",
    "scripts/perf/pg-redis-inheritance/",
    "scripts/perf/replay-window/",
    "scripts/run-isolated-tests.mjs",

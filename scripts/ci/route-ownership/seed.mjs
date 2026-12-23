@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 /**
- * Prepare a throwaway PostgreSQL database for scripts/ci/route-ownership: apply every migration with the
- * Node runner (the same one production uses), then insert one active API key whose hash the Rust gateway
- * will accept.
+ * Insert one active API key, whose hash the Rust gateway will accept, into the throwaway database of
+ * scripts/ci/route-ownership. The gateway has already applied the migrations when it answers /health.
  *
  *   DATABASE_URL=... PROBE_KEY=... PROBE_SECRET=... node scripts/ci/route-ownership/seed.mjs
  *
@@ -10,7 +9,6 @@
  */
 import crypto from 'node:crypto'
 import pg from 'pg'
-import { applyPgMigrations } from '../../../legacy/node/src/lib/db/pg/migrations-runner.mjs'
 
 const { DATABASE_URL, PROBE_KEY, PROBE_SECRET } = process.env
 if (!DATABASE_URL || !PROBE_KEY || !PROBE_SECRET) {
@@ -20,7 +18,6 @@ if (!DATABASE_URL || !PROBE_KEY || !PROBE_SECRET) {
 
 const pool = new pg.Pool({ connectionString: DATABASE_URL, max: 2 })
 try {
-  await applyPgMigrations(pool)
   const hash = crypto.createHmac('sha256', PROBE_SECRET).update(PROBE_KEY).digest('hex')
   const now = new Date().toISOString()
   await pool.query(
