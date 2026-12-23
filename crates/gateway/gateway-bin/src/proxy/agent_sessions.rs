@@ -358,6 +358,15 @@ async fn handle_agent_sessions_http_inner(
         );
     }
 
+    let deadline = tokio::time::Instant::from_std(started_at)
+        + std::time::Duration::from_millis(eff_failover_cfg.total_retry_deadline_ms.max(1));
+    let dp = match dp
+        .for_billable_dispatch(&api_key, &req_id, proto, deadline)
+        .await
+    {
+        Ok(scoped) => scoped,
+        Err(resp) => return resp,
+    };
     let mut hard_exclude_nodes: Vec<NodeKey> = Vec::new();
     let mut transient_tried_nodes: Vec<NodeKey> = Vec::new();
     let mut node_attempt_counts: std::collections::HashMap<NodeKey, usize> =

@@ -274,6 +274,52 @@ pub(crate) fn flatten_headers_lowercase(headers: &http::HeaderMap) -> BTreeMap<S
     out
 }
 
+impl GatewayDataPlane {
+    /// Bind the final billing handle before the first scheduler attempt. Retries and
+    /// streaming tails must clone this handle, never reserve another unit.
+    pub(crate) async fn for_billable_dispatch(
+        &self,
+        key: &ApiKeyAuthRecord,
+        request_id: &str,
+        proto: WireProtocol,
+        deadline: tokio::time::Instant,
+    ) -> Result<Self, Response> {
+        if !self.auth_store.requires_request_reservation(key) {
+            return Ok(self.clone());
+        }
+        let auth_store = match tokio::time::timeout_at(
+            deadline,
+            self.auth_store
+                .reserve_for_dispatch(&key.id, request_id, request_id, false),
+        )
+        .await
+        {
+            Ok(Ok(Some(store))) => store,
+            Ok(Ok(None)) => {
+                return Err(localized_error_response(
+                    proto,
+                    429,
+                    "api_key_quota_exhausted",
+                    "API key request quota exhausted",
+                ));
+            }
+            Ok(Err(_)) | Err(_) => {
+                warn!("request quota reservation unavailable before dispatch");
+                return Err(localized_error_response(
+                    proto,
+                    503,
+                    "quota_unavailable",
+                    "Request quota temporarily unavailable",
+                ));
+            }
+        };
+        Ok(Self {
+            auth_store,
+            ..self.clone()
+        })
+    }
+}
+
 pub(crate) async fn authenticate_and_check_quota(
     dp: &GatewayDataPlane,
     rate_limiter: Option<&GatewayRateLimiter>,

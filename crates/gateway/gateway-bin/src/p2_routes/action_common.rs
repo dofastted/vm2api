@@ -1270,7 +1270,11 @@ pub(super) async fn record_action_billing_and_log(
     };
 
     let actual_cost = cost.as_ref().map(|c| c.actual_cost).unwrap_or(0.0);
-    if status < 300 && (actual_cost > 0.0 || api_key.effective_quota_requests() > 0) {
+    if status < 300
+        && (actual_cost > 0.0
+            || api_key.effective_quota_requests() > 0
+            || dp.auth_store.has_request_reservation())
+    {
         let force_sync = should_force_sync_flush_for_request(api_key, actual_cost, 1, now_ms);
         let delta = BillingDelta {
             api_key_id: api_key.id.clone(),

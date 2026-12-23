@@ -7,8 +7,12 @@ use serde_json::Value;
 struct Sample {
     node: String,
     outcome: i64,
+    retired: u64,
     claim_us: u64,
     wait_us: u64,
+    blocked: u64,
+    unrelated: u64,
+    deferred: u64,
     batch: u64,
     release_us: u64,
     lag_us: u64,
@@ -28,7 +32,11 @@ impl Visit for Sample {
     fn record_u64(&mut self, f: &Field, value: u64) {
         match f.name() {
             "wait_us" => self.wait_us = value,
+            "blocked" => self.blocked = value,
+            "unrelated" => self.unrelated = value,
+            "deferred" => self.deferred = value,
             "claim_us" => self.claim_us = value,
+            "retired" => self.retired = value,
             "release_us" => self.release_us = value,
             "batch" => self.batch = value,
             "lag_us" => self.lag_us = value,
@@ -41,22 +49,37 @@ impl Visit for Sample {
 struct Attempts {
     authorized: String,
     wins: u64,
+    retired: u64,
     grant: u64,
     misses: u64,
     suppressed: u64,
     busy: u64,
     wakes: u64,
     sleep: u64,
+    first_wait: u64,
+    multi_wait: u64,
+    deferred: u64,
+    unrelated: u64,
+    after_wake_busy: u64,
+    last_signal: String,
+    last_notice_age: Option<u64>,
+    refreshed: u64,
+    redirects: u64,
 }
 
 #[derive(Default)]
 struct Counters {
     count: AtomicUsize,
+    suppressed: AtomicUsize,
+    full: AtomicUsize,
     // acquire_with_deadline is awaited inline by the measured HTTP/1 request.
     // Match the two markers on the same task, even across worker migrations.
     active: Mutex<HashMap<tokio::task::Id, Attempts>>,
     finished: Mutex<HashMap<String, Attempts>>,
     releases: Mutex<Vec<[u64; 3]>>,
+    // Only the two test endpoints publish here. Relays may reuse a previous
+    // notification, so this is the latest local notice age, not network RTT.
+    notices: Mutex<HashMap<String, Instant>>,
 }
 
 struct Claims(Arc<Counters>);
@@ -65,6 +88,11 @@ impl<S: Subscriber> Layer<S> for Claims {
     fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
         let target = event.metadata().target();
         let mut s = Sample::default();
+        if target == "gateway_execution::notice" {
+            event.record(&mut s);
+            self.0.notices.lock().insert(s.node, Instant::now());
+            return;
+        }
         if target == "gateway_execution::release" {
             event.record(&mut s);
             self.0
@@ -75,6 +103,9 @@ impl<S: Subscriber> Layer<S> for Claims {
         }
         let id = tokio::task::id();
         match target {
+            "gateway_execution::full" => {
+                self.0.full.fetch_add(1, Ordering::SeqCst);
+            }
             "gateway_dispatch::scheduler_start" => {
                 self.0.active.lock().insert(id, Attempts::default());
             }
@@ -94,14 +125,17 @@ impl<S: Subscriber> Layer<S> for Claims {
                     if s.outcome == 1 {
                         a.authorized = s.node;
                         a.wins += 1;
+                        a.retired += s.retired;
                         a.grant += s.claim_us;
                     } else {
                         a.misses += 1;
+                        a.after_wake_busy += u64::from(a.wakes > 0);
                         a.busy += s.claim_us;
                     }
                 }
             }
             "gateway_execution::suppressed" => {
+                self.0.suppressed.fetch_add(1, Ordering::SeqCst);
                 if let Some(a) = self.0.active.lock().get_mut(&id) {
                     a.suppressed += 1;
                 }
@@ -109,8 +143,29 @@ impl<S: Subscriber> Layer<S> for Claims {
             "gateway_execution::wake" => {
                 event.record(&mut s);
                 if let Some(a) = self.0.active.lock().get_mut(&id) {
+                    if a.wakes == 0 {
+                        a.first_wait = s.wait_us;
+                    }
+                    if s.blocked > 1 {
+                        a.multi_wait += s.wait_us;
+                    }
+                    a.unrelated += s.unrelated;
+                    a.deferred += s.deferred;
+                    a.refreshed += u64::from(s.node.is_empty());
+                    a.last_notice_age = self
+                        .0
+                        .notices
+                        .lock()
+                        .get(&s.node)
+                        .map(|at| at.elapsed().as_micros() as u64);
+                    a.last_signal = s.node;
                     a.wakes += 1;
                     a.sleep += s.wait_us;
+                }
+            }
+            "gateway_execution::redirect" => {
+                if let Some(a) = self.0.active.lock().get_mut(&id) {
+                    a.redirects += 1;
                 }
             }
             _ => {}
@@ -133,12 +188,15 @@ pub(in super::super) fn instrument(app: Router, engine: Arc<SchedulerEngine>) ->
         .with(
             probe.clone().with_filter(
                 tracing_subscriber::filter::Targets::new()
+                    .with_target("gateway_risk::ban_reload", tracing::Level::DEBUG)
                     .with_target("gateway_dispatch", tracing::Level::DEBUG),
             ),
         )
         .init();
     let timeline = claims.clone();
     let releases = claims.clone();
+    let full = claims.clone();
+    let probes = claims.clone();
     let timing = middleware::from_fn(move |req: Request<Body>, next: Next| {
         let start = Instant::now();
         let probe = probe.clone();
@@ -154,6 +212,14 @@ pub(in super::super) fn instrument(app: Router, engine: Arc<SchedulerEngine>) ->
             {
                 let m = &t.marks;
                 let a = counters.finished.lock().remove(id).expect("acquire timing");
+                let mut timing_queue = json!({
+                    "first_wait": a.first_wait, "repeat_wait": a.sleep - a.first_wait,
+                    "multi_wait": a.multi_wait, "after_wake_busy": a.after_wake_busy,
+                    "unrelated": a.unrelated, "deferred": a.deferred,
+                    "notice_age": a.last_notice_age, "refresh": a.refreshed,
+                    "other_grant": !a.last_signal.is_empty() && a.last_signal != a.authorized,
+                    "redirects":a.redirects, "retired":a.retired,
+                });
                 let mut times = json!({
                     "ingress_id": id,
                     "lease_id": t.matched.as_ref().expect("missing lease").1,
@@ -176,8 +242,28 @@ pub(in super::super) fn instrument(app: Router, engine: Arc<SchedulerEngine>) ->
                     "bridge":us(m["context_start"],m["conc_end"]),
                     "context":us(m["unified"],m["context_start"]),
                 });
+                times
+                    .as_object_mut()
+                    .unwrap()
+                    .append(timing_queue.as_object_mut().unwrap());
                 if m.contains_key("risk_start") {
+                    assert_eq!(m.contains_key("risk_ban_miss"), t.ban_reload.is_some());
+                    let lookup = m.get("risk_lookup").copied().unwrap_or(m["risk_refusal"]);
+                    let publish = m.get("risk_publish").copied().unwrap_or(lookup);
                     let gates = json!({
+                        "identity_cache":us(lookup,m["risk_identity"]),
+                        "identity_store":us(publish,lookup),
+                        "identity_finish":us(m["risk_refusal"],publish),
+                        "ban_miss":m.contains_key("risk_ban_miss"),
+                        "ban_reload":t.ban_reload == Some(true),
+                        "config_us":m.get("risk_config_ready").map(|at| us(*at,m["risk_refusal"])),
+                        "snapshot_scan":m.contains_key("risk_snapshot_scan"),
+                        "identity_cpu":t.worker_us("risk_identity","risk_refusal"),
+                        "refusal_cpu":t.worker_us("risk_refusal","risk_hard"),
+                        "refusal_native":us(m["risk_snapshot"],m["risk_refusal"]),
+                        "refusal_snapshot":us(m["risk_chunks"],m["risk_snapshot"]),
+                        "refusal_chunks":us(m["risk_replay"],m["risk_chunks"]),
+                        "refusal_replay":us(m["risk_hard"],m["risk_replay"]),
                         "gate_setup":us(m["risk_start"],m["parsed"]),
                         "gate_policy":us(m["risk_identity"],m["risk_start"]),
                         "gate_identity":us(m["risk_refusal"],m["risk_identity"]),
@@ -224,6 +310,17 @@ pub(in super::super) fn instrument(app: Router, engine: Arc<SchedulerEngine>) ->
         .route(
             "/test-active",
             axum::routing::get(move || async move { engine.health().active_leases.to_string() }),
+        )
+        .route(
+            "/test-full",
+            axum::routing::get(move || async move { full.full.load(Ordering::SeqCst).to_string() }),
+        )
+        .route(
+            "/test-probes",
+            axum::routing::get(move || async move {
+                (probes.count.load(Ordering::SeqCst) + probes.suppressed.load(Ordering::SeqCst))
+                    .to_string()
+            }),
         )
         .route(
             "/test-claims",
@@ -539,6 +636,8 @@ async fn two_gateways() {
             println!(
                 "DISPATCH {}",
                 json!({"mode":mode,"balanced":balanced,"interval_ms":interval,"pids":[a.id(),b.id()],
+                "live":matches!(env::var("KIN_EXECUTION_MATCH").as_deref(),Ok("live"|"flex"|"last")),
+                "match_mode":env::var("KIN_EXECUTION_MATCH").unwrap_or_else(|_| "off".to_string()),
                 "rows":rows,"drain":drain,"billing":billing(&pg).await,"releases":releases,
                 "holds":holds,"missing":missing})
             );
@@ -586,6 +685,108 @@ async fn held_streams() {
 #[ignore = "requires isolated PG and state Redis"]
 async fn repeated_caller_id() {
     held_case("shared", true).await;
+}
+
+// Keep both primary streams open. The third request must be dispatched
+// on the secondary before there is a release, timeout or retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "isolated PG and state Redis, KIN_EXECUTION_MATCH=live"]
+async fn live_overflow_before_eof() {
+    overflow_before_eof(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "isolated PG and state Redis, KIN_EXECUTION_MATCH=off or last"]
+async fn last_grant_before_eof() {
+    overflow_before_eof(false).await;
+}
+
+async fn overflow_before_eof(peer_notice: bool) {
+    let last = env::var("KIN_EXECUTION_MATCH").as_deref() == Ok("last");
+    let pg = TestPg::open("live").await.unwrap();
+    let (release, gate) = tokio::sync::watch::channel(false);
+    let (sent, mut paths) = tokio::sync::mpsc::channel(3);
+    let app = Router::new().route(
+        "/{*endpoint}",
+        post(move |uri: axum::http::Uri| {
+            sent.try_send(uri.path().to_owned()).unwrap();
+            let rx = gate.clone();
+            async move {
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    gated_sse_body(rx),
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    seed_e2e_pg(
+        &pg.pool,
+        KEY,
+        &format!("http://{}", listener.local_addr().unwrap()),
+    )
+    .await;
+    let up = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    endpoints(&pg).await;
+    let dirs = [TempDir::new("live-a"), TempDir::new("live-b")];
+    let ((mut a, x), (mut b, y)) = tokio::join!(
+        launch_with(&pg, &dirs[0], Some("shared")),
+        launch_with(&pg, &dirs[1], Some("shared"))
+    );
+    assert_ne!(a.id(), b.id());
+    let urls = [x, y];
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut held = Vec::new();
+    for (i, ep) in [1, 1, 2].into_iter().enumerate() {
+        if peer_notice && i == 2 {
+            // Isolate routing after delivery from pubsub network latency.
+            timeout(Duration::from_secs(2), async {
+                while metric(&http, &urls[0], "/test-full").await == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("peer's full notice");
+        }
+        // For the reply-only case, B wins the last slot while A is still
+        // serving. Send the third request to B without a notification barrier.
+        let gateway = if peer_notice { i % 2 } else { i.min(1) };
+        let response = request(&http, &urls[gateway], &format!("live-{i}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let row: Value =
+            serde_json::from_slice(response.headers()["x-test-times"].as_bytes()).unwrap();
+        assert_eq!(row["wins"], 1);
+        assert_eq!(row["redirects"], u64::from(peer_notice && i == 2));
+        assert_eq!(row["retired"], u64::from(last && i == 1));
+        assert_eq!(row["misses"], u64::from(!peer_notice && !last && i == 2));
+        if !peer_notice {
+            assert_eq!(row["suppressed"], u64::from(last && i == 2));
+            eprintln!(
+                "gateway={gateway} ep={ep} wins={} busy={} retired={} suppressed={} wakes={}",
+                row["wins"], row["misses"], row["retired"], row["suppressed"], row["wakes"]
+            );
+        }
+        assert_eq!(row["wakes"], 0);
+        assert_eq!(row["matched"], format!("api_endpoint:ep{ep}"));
+        assert_eq!(paths.try_recv().unwrap(), format!("/ep{ep}/v1/messages"));
+        held.push(response);
+    }
+    let primary = usize::from(!peer_notice);
+    assert_eq!(metric(&http, &urls[primary], "/test-active").await, 2);
+    assert_eq!(metric(&http, &urls[1 - primary], "/test-active").await, 1);
+    release.send_replace(true);
+    for response in held {
+        assert!(response.text().await.unwrap().contains("message_stop"));
+    }
+    reconcile(&pg, 3, None).await;
+    check_drained(&pg, &http, &urls).await;
+    a.kill().await.unwrap();
+    b.kill().await.unwrap();
+    up.abort();
+    pg.cleanup().await;
 }
 
 async fn held_case(mode: &str, repeat: bool) {
@@ -687,7 +888,7 @@ async fn held_case(mode: &str, repeat: bool) {
     let third = start(0, if repeat { "hold-1" } else { "hold-3" });
     if shared {
         timeout(Duration::from_secs(3), async {
-            while metric(&http, &urls[0], "/test-claims").await < 2 {
+            while metric(&http, &urls[0], "/test-probes").await < 2 {
                 assert_eq!(hits.load(Ordering::SeqCst), 2, "reused an active lease");
                 sleep(Duration::from_millis(10)).await;
             }
@@ -704,10 +905,16 @@ async fn held_case(mode: &str, repeat: bool) {
         assert_eq!(metric(&http, &urls[0], "/test-active").await, 1);
         sleep(Duration::from_millis(180)).await;
         assert_eq!(
-            metric(&http, &urls[0], "/test-claims").await,
+            metric(&http, &urls[0], "/test-probes").await,
             2,
             "polled while blocked"
         );
+        let claims = metric(&http, &urls[0], "/test-claims").await;
+        if env::var("KIN_EXECUTION_MATCH").as_deref() == Ok("live") {
+            assert!((1..=2).contains(&claims));
+        } else {
+            assert_eq!(claims, 2);
+        }
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         assert!(!third.is_finished());
     } else {
