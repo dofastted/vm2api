@@ -37,7 +37,9 @@ pub(crate) async fn standalone_access_point_panel_api_and_dual_transport_auto_fa
 
     let initial_routing = json!({
         "compatibility": {
-            "count_tokens": true
+            "count_tokens": true,
+            "craggemini_persona_preset": "zero",
+            "craggemini_usage_passthrough_presets": {"zero":true}
         },
         "gemini": {
             "enabled": true,
@@ -202,6 +204,16 @@ pub(crate) async fn standalone_access_point_panel_api_and_dual_transport_auto_fa
         .unwrap();
     assert_eq!(anth_resp.status(), StatusCode::OK);
     let anth_json = json_body(anth_resp).await;
+    assert!(!anth_json.to_string().contains("Official preamble"));
+    assert_eq!(anth_json["usage"]["cache_read_input_tokens"], 16);
+    {
+        let logs = log_sink.usage.lock().unwrap();
+        let billing = auth_store.billing.lock().unwrap();
+        assert_eq!((logs.len(), billing.len()), (1, 1));
+        assert_eq!((logs[0].input_tokens, logs[0].cache_read_tokens), (100, 16));
+        assert_eq!((billing[0].tokens_in, billing[0].cache_read), (100, 16));
+        assert_eq!(logs[0].actual_cost, Some(billing[0].cost_usd));
+    }
     assert_eq!(
         anth_json["content"]
             .as_array()

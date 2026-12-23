@@ -1477,6 +1477,21 @@ pub fn rewrite_native_interactions_request(
     raw_body: &[u8],
     config: &GoogleAiPlanConfig,
 ) -> Result<(Vec<u8>, &'static GoogleAiPlanModelSpec, bool), String> {
+    let request = prepare_native_interactions_request(raw_body, config)?;
+    Ok((request.body, request.spec, request.stream))
+}
+
+pub struct NativeInteractionsRequest {
+    pub body: Vec<u8>,
+    pub spec: &'static GoogleAiPlanModelSpec,
+    pub stream: bool,
+    pub caller_system: Option<String>,
+}
+
+pub fn prepare_native_interactions_request(
+    raw_body: &[u8],
+    config: &GoogleAiPlanConfig,
+) -> Result<NativeInteractionsRequest, String> {
     if raw_body.len() > MAX_INTERACTIONS_BODY_BYTES {
         return Err("request body exceeds Google AI Plan 100 MiB limit".to_owned());
     }
@@ -1561,7 +1576,12 @@ pub fn rewrite_native_interactions_request(
     if encoded.len() > MAX_INTERACTIONS_BODY_BYTES {
         return Err("rewritten request body exceeds Google AI Plan 100 MiB limit".to_owned());
     }
-    Ok((encoded, spec, client_stream))
+    Ok(NativeInteractionsRequest {
+        body: encoded,
+        spec,
+        stream: client_stream,
+        caller_system: incoming_sys,
+    })
 }
 
 fn count_interactions_images(input: Option<&Value>) -> usize {

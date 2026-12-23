@@ -1610,11 +1610,38 @@ pub(super) fn resolve_effective_gemini_prompt_mask_enabled(
     if let Some(enabled) = prompt_mask_override(policy, vm) {
         return enabled;
     }
+    gemini_prompt_mask_for_preset(slot.persona_preset.as_deref(), routing)
+}
+
+pub fn native_interactions_mask_enabled(
+    policy: &ResolvedPromptPolicy,
+    vm: Option<&gateway_store::VmRuntimeRecord>,
+    routing: &Value,
+) -> bool {
+    if let Some(enabled) = prompt_mask_override(policy, vm) {
+        return enabled;
+    }
+    let waf = build_gemini_waf_config_from_routing(routing);
+    let (preset, _, _) = resolve_slot_prompt_flags(
+        TargetChannel::GoogleAiPlan,
+        false,
+        false,
+        false,
+        false,
+        false,
+        None,
+        None,
+        waf.persona_preset.as_deref(),
+        policy,
+    );
+    gemini_prompt_mask_for_preset(preset.as_deref(), routing)
+}
+
+fn gemini_prompt_mask_for_preset(preset: Option<&str>, routing: &Value) -> bool {
     let compat = &routing["compatibility"];
     // Existing conversations may have a frozen preset; the switches themselves are live.
     let preset = normalize_frozen_gemini_preset(
-        slot.persona_preset
-            .as_deref()
+        preset
             .or_else(|| compat["craggemini_persona_preset"].as_str())
             .or_else(|| compat["persona_preset"].as_str())
             .or_else(|| compat["preset"].as_str()),
@@ -1623,10 +1650,7 @@ pub(super) fn resolve_effective_gemini_prompt_mask_enabled(
 }
 
 /// Apply `PersonaHideConfig` deductions in-place on `FlatUsage` for unified logging & billing.
-pub(super) fn apply_persona_hide_to_flat_usage(
-    usage: &mut FlatUsage,
-    cfg: &PersonaHideConfig,
-) -> bool {
+pub fn apply_persona_hide_to_flat_usage(usage: &mut FlatUsage, cfg: &PersonaHideConfig) -> bool {
     if !cfg.is_active() {
         return false;
     }
