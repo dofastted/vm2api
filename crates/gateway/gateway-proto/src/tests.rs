@@ -4224,9 +4224,7 @@ fn codex_responses_keepalive_is_scoped_to_protocol_and_user_agent() {
 
 #[test]
 fn cc_2_1_337_crag_6_0_17_golden_baseline_locks_mcp_ext_tool_wire_mapping() {
-    let raw_baseline = include_str!(
-        "../../../../legacy/scripts/protocol-baseline/golden/cc-2.1.337-crag-6.0.17-baseline.json"
-    );
+    let raw_baseline = include_str!("../tests/fixtures/cc-2.1.337-crag-6.0.17-baseline.json");
     let baseline: serde_json::Value =
         serde_json::from_str(raw_baseline).expect("valid baseline json");
     assert_eq!(baseline["claude_version"], "2.1.354");

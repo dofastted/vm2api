@@ -1,6 +1,7 @@
 //! Machines against a fake daemon on a Unix socket: what is refused, what a failure leaves behind,
 //! and that one stuck machine does not take the others with it.
 
+use super::kvm::*;
 use super::*;
 use crate::manager::{ManagerConfig, ManagerHooks};
 use crate::repo::MemoryRepo;
@@ -318,6 +319,7 @@ async fn a_sweep_deletes_only_containers_with_both_labels() {
                 200,
                 json!([
                     { "Id": "ours", "Labels": { LABEL_KIND: "docker", LABEL_ID: "me" } },
+                    { "Id": "helper", "Labels": { LABEL_KIND: "helper", LABEL_ID: "me" } },
                     { "Id": "unmarked", "Labels": { LABEL_ID: "me" } },
                     { "Id": "other", "Labels": { LABEL_KIND: "docker", LABEL_ID: "someone-else" } },
                 ]),
@@ -327,25 +329,36 @@ async fn a_sweep_deletes_only_containers_with_both_labels() {
     });
     let docker = d.machines.engine(LOCAL).await.unwrap();
     let swept = sweep(&docker, "me").await;
-    assert_eq!(d.writes(), ["DELETE /containers/ours?force=1&v=1"]);
+    let gone = ["ours", "helper"].map(|c| format!("DELETE /containers/{c}?force=1&v=1"));
+    assert_eq!(d.writes(), gone);
     assert_eq!(swept.unwrap_err().code, "not_a_machine");
 }
 
 #[tokio::test]
 async fn a_machine_docker_started_is_never_deleted() {
     const OK: u16 = 204;
-    let state = |running: bool, restarting: bool, code: i64| {
+    let state = |running: bool, restarting: bool, code: i64, restarts: i64| {
         let state = json!({ "Running": running, "Restarting": restarting, "ExitCode": code });
-        (200, json!({ "State": state, "RestartCount": 3 }))
+        (200, json!({ "State": state, "RestartCount": restarts }))
     };
     // (the answer to the start, 0 = none; what the look after it reads; what the operator is told)
     let cases = [
-        (OK, state(true, false, 0), None),
-        (OK, state(false, false, 3), Some("退出了（退出码 3）：boom")),
-        (OK, state(true, true, 1), Some("退出了（退出码 1）：boom")),
-        (OK, state(false, false, 0), Some("没有常驻程序")),
+        (OK, state(true, false, 0, 0), None),
+        // Between two crashes it runs for a moment, and the exit code is not the last one's.
+        (OK, state(true, false, 0, 3), Some("反复重启：boom")),
+        (
+            OK,
+            state(false, false, 3, 0),
+            Some("退出了（退出码 3）：boom"),
+        ),
+        (
+            OK,
+            state(true, true, 1, 3),
+            Some("退出了（退出码 1）：boom"),
+        ),
+        (OK, state(false, false, 0, 0), Some("没有常驻程序")),
         (OK, (500, json!({ "message": "?" })), Some("没能确认")),
-        (0, state(true, false, 0), Some("没能确认")),
+        (0, state(true, false, 0, 0), Some("没能确认")),
     ];
     for (started, look, told) in cases {
         let case = format!("start {started}, then {look:?}");
@@ -506,4 +519,525 @@ fn a_docker_machine_is_a_plain_container_with_limits() {
     );
     let nginx = docker_spec("abcdef", &json!({ "image": "ubuntu/nginx" }), &size).unwrap();
     assert_eq!(nginx.body.get("Cmd"), None);
+}
+
+// ---- KVM ----------------------------------------------------------------------------------------
+
+const KVM_HOST: KvmHost = KvmHost {
+    totals: HOST,
+    disk_bytes: 100.0 * 1024.0 * MIB,
+};
+
+/// A syntactically valid public key of `kind`.
+fn public_key(kind: &str) -> String {
+    use base64::Engine as _;
+    let mut raw = (kind.len() as u32).to_be_bytes().to_vec();
+    raw.extend_from_slice(kind.as_bytes());
+    raw.extend_from_slice(&[0, 0, 0, 32]);
+    raw.extend_from_slice(&[7; 32]);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(raw);
+    format!("ssh-ed25519 {b64} me@laptop")
+}
+
+#[test]
+fn kvm_sizes_are_whole_fit_the_host_and_never_shrink_the_disk() {
+    let size = |cpus: Value, mem: Value, disk: Value| json!({ "cpus": cpus, "memory_mb": mem, "disk_gb": disk });
+    let ok = kvm_size(
+        &size(json!(2), json!(2048), json!(20)),
+        &KVM_HOST,
+        Some(20.0),
+    )
+    .unwrap();
+    assert_eq!((ok.cpus, ok.memory_mb, ok.disk_gb), (2.0, 2048.0, 20.0));
+    // Each case breaks exactly one rule.
+    for (body, disk_now) in [
+        (size(json!(1.5), json!(2048), json!(20)), None),
+        (size(json!(5), json!(2048), json!(20)), None),
+        (size(json!(2), json!(256), json!(20)), None),
+        // Fits the host, but not together with QEMU itself.
+        (size(json!(2), json!(8192), json!(20)), None),
+        (size(json!(2), json!(2048), json!(2)), None),
+        (size(json!(2), json!(2048), json!(101)), None),
+        (size(json!(2), json!(2048), Value::Null), None),
+        (size(json!(2), json!(2048), json!(19)), Some(20.0)),
+    ] {
+        let e = kvm_size(&body, &KVM_HOST, disk_now).expect_err(&body.to_string());
+        assert_eq!((e.status, e.code.as_str()), (400, "invalid_size"), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn kvm_is_refused_unless_a_container_can_open_the_device() {
+    // (architecture, answer to the probe's start, its exit code)
+    let missing = json!({ "message": "error gathering device information while adding custom device \"/dev/kvm\": no such file or directory" });
+    let cases = [
+        ("aarch64", 204, Value::Null, 0),
+        ("x86_64", 500, missing, 0),
+        ("x86_64", 204, Value::Null, 1),
+    ];
+    for (arch, started, answer, exit) in cases {
+        let d = daemon(move |method, path, body| {
+            // Only the probe may be created: nothing that carries the machine label.
+            assert_eq!(body.pointer("/Labels/vm2api.machine"), None, "{path}");
+            Some(match (method, path) {
+                ("GET", "/version") => (200, json!({})),
+                ("GET", "/info") => (
+                    200,
+                    json!({ "NCPU": 4, "MemTotal": 8_589_934_592u64, "Architecture": arch }),
+                ),
+                ("GET", p) if p.starts_with("/images/") => (200, json!({})),
+                ("POST", p) if p.starts_with("/containers/create") => {
+                    (201, json!({ "Id": "probe" }))
+                }
+                ("POST", "/containers/probe/start") => (started, answer.clone()),
+                ("GET", "/containers/probe/json") => (
+                    200,
+                    json!({ "Id": "probe", "State": { "Running": false, "ExitCode": exit } }),
+                ),
+                ("GET", p) if p.starts_with("/containers/probe/logs") => (200, Value::Null),
+                ("DELETE", _) => (204, Value::Null),
+                _ => (404, json!({ "message": "?" })),
+            })
+        });
+        let body = json!({ "kind": "kvm", "os": "debian-12", "cpus": 1, "memory_mb": 1024, "disk_gb": 20,
+            "ssh_key": public_key("ssh-ed25519") });
+        let e = d.machines.create(LOCAL, &body).await.unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (409, "kvm_unavailable"));
+        assert!(d.machines.jobs.lock().is_empty());
+        let writes = d.writes();
+        let count = |m: &str| writes.iter().filter(|c| c.starts_with(m)).count();
+        assert_eq!(
+            count("POST /containers/create"),
+            count("DELETE /containers/probe")
+        );
+        assert_eq!(
+            count("POST /containers/create"),
+            usize::from(arch == "x86_64")
+        );
+    }
+}
+
+/// As if the host had just been asked whether it can run KVM.
+fn can_run_kvm(d: &Daemon) {
+    let known = (Instant::now(), KVM_HOST);
+    d.machines.kvm_hosts.lock().insert(LOCAL.into(), known);
+}
+
+#[tokio::test]
+async fn a_kvm_machine_docker_started_is_never_deleted() {
+    let d = daemon(|method, path, body| {
+        Some(match (method, path) {
+            ("GET", "/version") => (200, json!({})),
+            ("GET", p) if p.starts_with("/images/") => (200, json!({})),
+            ("GET", p) if p.starts_with("/containers/json") => (200, json!([])),
+            ("POST", p) if p.starts_with("/containers/create") => {
+                let kind = body["Labels"][LABEL_KIND].as_str().unwrap();
+                (201, json!({ "Id": kind }))
+            }
+            ("POST", "/containers/helper/start" | "/containers/kvm/start") => (204, Value::Null),
+            ("GET", "/containers/helper/json") => (
+                200,
+                json!({ "Id": "helper", "State": { "Running": false, "ExitCode": 0 } }),
+            ),
+            ("GET", "/containers/kvm/json") => (
+                200,
+                json!({ "Id": "kvm", "State": { "Running": false, "ExitCode": 1 } }),
+            ),
+            ("GET", p) if p.contains("/logs") => (200, Value::Null),
+            ("DELETE", _) => (204, Value::Null),
+            _ => (404, json!({ "message": "?" })),
+        })
+    });
+    can_run_kvm(&d);
+    let body = json!({ "kind": "kvm", "os": "debian-12", "cpus": 1, "memory_mb": 1024, "disk_gb": 20,
+        "ssh_key": public_key("ssh-ed25519") });
+    d.machines.create(LOCAL, &body).await.unwrap();
+    d.idle().await;
+    let mut writes = d.writes();
+    writes.retain(|c| c.starts_with("DELETE"));
+    // Only what prepared the disk.
+    assert_eq!(writes, ["DELETE /containers/helper?force=1&v=1"]);
+    let job = d.machines.jobs.lock()[0].lock().to_json();
+    assert_eq!(job["status"], "done", "{job}");
+    assert!(
+        job["notice"].as_str().unwrap().contains("退出码 1"),
+        "{job}"
+    );
+}
+
+/// A daemon with one KVM machine, `vm`: 1 core, 20 GB. `memory` = the container's limit each read
+/// of it finds; the last one stays.
+fn kvm_sized(state: &'static str, memory: Vec<u64>) -> Daemon {
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    let d = daemon(move |method, path, _| {
+        let labels = json!({ LABEL_KIND: "kvm", LABEL_ID: "me" });
+        Some(match (method, path) {
+            ("GET", "/version") => (200, json!({})),
+            ("GET", p) if p.starts_with("/containers/json") => (
+                200,
+                json!([{ "Id": "vm", "Names": ["/vm"], "State": state, "Labels": labels }]),
+            ),
+            ("GET", "/containers/vm/json") => {
+                let n = reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let now = memory[n.min(memory.len() - 1)];
+                (
+                    200,
+                    json!({ "Id": "vm", "Name": "/vm", "Config": { "Labels": labels },
+                        "State": { "Status": state, "Running": state == "running" },
+                        "HostConfig": { "NanoCpus": 1_000_000_000, "Memory": now } }),
+                )
+            }
+            // The note with the disk's size comes after a tar header of 512 bytes.
+            ("GET", p) if p.starts_with("/containers/vm/archive") => {
+                (200, json!(format!("{}20", "-".repeat(511))))
+            }
+            ("POST", "/containers/vm/update") => (200, json!({})),
+            _ => (404, json!({ "message": "?" })),
+        })
+    });
+    can_run_kvm(&d);
+    d
+}
+
+/// A guest with 1 GB: what its container has with QEMU's own share.
+const ONE_GB: u64 = 1_342_177_280;
+
+#[tokio::test]
+async fn a_kvm_resize_is_checked_again_before_the_guest_is_shut_down() {
+    let d = kvm_sized("running", vec![ONE_GB, 4 * ONE_GB]);
+    let size = json!({ "cpus": 2, "memory_mb": 1024, "disk_gb": 20,
+        "current": { "cpus": 1, "memory": 1_u64 << 30, "disk_gb": 20 } });
+    d.machines.resize(LOCAL, "vm", &size).await.unwrap();
+    d.idle().await;
+    assert_eq!(d.writes(), Vec::<String>::new());
+    let job = d.machines.jobs.lock()[0].lock().to_json();
+    assert_eq!(job["error"], "这台机器的大小已经变了，请刷新后再改");
+}
+
+#[tokio::test]
+async fn a_kvm_resize_starts_from_the_size_the_machine_has() {
+    let d = kvm_sized("exited", vec![ONE_GB]);
+    let shown = d.machines.list(LOCAL).await.unwrap()["machines"][0].clone();
+    let current =
+        |disk: Value| json!({ "cpus": shown["cpus"], "memory": shown["memory"], "disk_gb": disk });
+    let size =
+        |current: Value| json!({ "cpus": 2, "memory_mb": 1024, "disk_gb": 20, "current": current });
+    for (disk, status) in [(json!(10), 409), (Value::Null, 409)] {
+        let e = d.machines.resize(LOCAL, "vm", &size(current(disk))).await;
+        assert_eq!(e.unwrap_err().status, status);
+    }
+    let e = d.machines.resize(LOCAL, "vm", &size(Value::Null)).await;
+    assert_eq!(e.unwrap_err().status, 400);
+    assert_eq!(d.writes(), Vec::<String>::new());
+    let shown = current(shown["disk_gb"].clone());
+    d.machines.resize(LOCAL, "vm", &size(shown)).await.unwrap();
+    d.idle().await;
+    assert_eq!(d.writes(), ["POST /containers/vm/update"]);
+}
+
+/// A daemon with one running KVM machine, `vm`: 1 core, 1 GB, 20 GB. `exit` = the code it ends with
+/// when it is stopped; `helper` = what each read of a helper on its disk finds, the last one stays.
+fn kvm_running(exit: i64, helper: Vec<(u16, Value)>) -> Daemon {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    let (up, reads) = (AtomicBool::new(true), AtomicUsize::new(0));
+    let d = daemon(move |method, path, _| {
+        Some(match (method, path) {
+            ("GET", "/version") => (200, json!({})),
+            ("GET", "/containers/vm/json") => {
+                let up = up.load(Relaxed);
+                let (status, code) = if up { ("running", 0) } else { ("exited", exit) };
+                (
+                    200,
+                    json!({ "Id": "vm", "Name": "/vm",
+                        "Config": { "Labels": { LABEL_KIND: "kvm", LABEL_ID: "me" } },
+                        "State": { "Status": status, "Running": up, "ExitCode": code },
+                        "HostConfig": { "NanoCpus": 1_000_000_000, "Memory": ONE_GB } }),
+                )
+            }
+            ("GET", p) if p.starts_with("/containers/vm/archive") => {
+                (200, json!(format!("{}20", "-".repeat(511))))
+            }
+            ("POST", p) if p.starts_with("/containers/vm/stop") => {
+                up.store(false, Relaxed);
+                (204, Value::Null)
+            }
+            ("POST", "/containers/vm/start") => {
+                up.store(true, Relaxed);
+                (204, Value::Null)
+            }
+            ("POST", "/containers/vm/update") => (200, json!({})),
+            ("POST", p) if p.starts_with("/containers/create") => (201, json!({ "Id": "helper" })),
+            ("GET", "/containers/helper/json") => {
+                let n = reads.fetch_add(1, Relaxed);
+                helper[n.min(helper.len() - 1)].clone()
+            }
+            ("POST", "/containers/helper/start") | ("DELETE", _) => (204, Value::Null),
+            ("GET", p) if p.contains("/logs") => (200, Value::Null),
+            _ => (404, json!({ "message": "?" })),
+        })
+    });
+    can_run_kvm(&d);
+    d
+}
+
+/// A resize of that machine to 2 cores and `disk` GB.
+fn two_cores(disk: u32) -> Value {
+    json!({ "cpus": 2, "memory_mb": 1024, "disk_gb": disk,
+        "current": { "cpus": 1, "memory": 1_u64 << 30, "disk_gb": 20 } })
+}
+
+#[tokio::test]
+async fn a_guest_that_was_cut_off_is_told_apart_from_one_that_shut_down() {
+    for (exit, cut) in [(0, false), (137, true)] {
+        for action in ["stop", "restart", "resize"] {
+            let d = kvm_running(exit, Vec::new());
+            let job = match action {
+                "resize" => d.machines.resize(LOCAL, "vm", &two_cores(20)).await,
+                _ => d.machines.power(LOCAL, "vm", action).await,
+            };
+            job.unwrap();
+            d.idle().await;
+            let job = d.machines.jobs.lock().first().map(|j| j.lock().to_json());
+            assert_eq!(job.is_some(), cut, "{action}, exit code {exit}: {job:?}");
+            if let Some(job) = job {
+                assert_eq!(job["status"], "done", "{action}");
+                let notice = job["notice"].as_str().unwrap();
+                assert!(notice.contains("已强制断电"), "{action}: {notice}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_guest_is_not_started_on_a_disk_nobody_knows_the_state_of() {
+    let ended = |code: i64| {
+        let state = json!({ "Status": "exited", "Running": false, "ExitCode": code });
+        (200, json!({ "Id": "helper", "State": state }))
+    };
+    let unread = (500, json!({ "message": "?" }));
+    let gone = (404, json!({ "message": "No such container: helper" }));
+    // (what the reads of the helper find, whether the guest is started again, the error)
+    let cases = [
+        (vec![unread, ended(0)], true, None),
+        (vec![ended(1)], true, Some("没有说明原因")),
+        (vec![ended(137)], false, Some("没有自动开机")),
+        (vec![gone], false, Some("没有自动开机")),
+    ];
+    for (helper, started, error) in cases {
+        let case = format!("{helper:?}");
+        let d = kvm_running(0, helper);
+        let size = two_cores(30);
+        d.machines.resize(LOCAL, "vm", &size).await.unwrap();
+        d.idle().await;
+        let writes = d.writes();
+        let start = writes.iter().any(|c| c == "POST /containers/vm/start");
+        assert_eq!(start, started, "{case}: {writes:?}");
+        let job = d.machines.jobs.lock().first().map(|j| j.lock().to_json());
+        assert_eq!(job.is_some(), error.is_some(), "{case}: {job:?}");
+        if let (Some(job), Some(error)) = (job, error) {
+            let told = job["error"].as_str().unwrap();
+            assert!(told.contains(error), "{case}: {told}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_taken_ssh_port_is_skipped() {
+    // A program outside Docker has the port: Docker 29.8, then older wordings.
+    for taken in [
+        "failed to bind host port 0.0.0.0:12200/tcp: address already in use",
+        "failed to bind host port for 0.0.0.0:12200:172.17.0.2:22/tcp: address already in use",
+        "Error starting userland proxy: listen tcp4 0.0.0.0:12200: bind: address already in use",
+    ] {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let ports = asked.clone();
+        let d = daemon(move |method, path, body| {
+            Some(match (method, path) {
+                ("GET", "/version") => (200, json!({})),
+                ("GET", p) if p.starts_with("/images/") => (200, json!({})),
+                ("GET", p) if p.starts_with("/containers/json") => (200, json!([])),
+                ("POST", p) if p.starts_with("/containers/create") => {
+                    let kind = body["Labels"][LABEL_KIND].as_str().unwrap();
+                    if kind == "kvm" {
+                        ports.lock().push(ssh_port(body).unwrap());
+                    }
+                    (201, json!({ "Id": kind }))
+                }
+                ("POST", "/containers/kvm/start") if ports.lock().len() == 1 => {
+                    (500, json!({ "message": format!("driver failed: {taken}") }))
+                }
+                ("POST", _) | ("DELETE", _) => (204, Value::Null),
+                ("GET", "/containers/helper/json") => (
+                    200,
+                    json!({ "Id": "helper", "State": { "Running": false, "ExitCode": 0 } }),
+                ),
+                ("GET", "/containers/kvm/json") => {
+                    (200, json!({ "Id": "kvm", "State": { "Running": true } }))
+                }
+                ("GET", p) if p.contains("/logs") => (200, Value::Null),
+                _ => (404, json!({ "message": "?" })),
+            })
+        });
+        can_run_kvm(&d);
+        let body = json!({ "kind": "kvm", "os": "debian-12", "cpus": 1, "memory_mb": 1024, "disk_gb": 20,
+            "ssh_key": public_key("ssh-ed25519") });
+        d.machines.create(LOCAL, &body).await.unwrap();
+        d.idle().await;
+        assert_eq!(*asked.lock(), [12_200, 12_201], "{taken}");
+        assert!(d.machines.jobs.lock().is_empty(), "{taken}");
+    }
+}
+
+#[tokio::test]
+async fn a_disk_whose_machine_is_there_is_not_deleted_as_a_leftover() {
+    // What each look for the disk's containers finds; the last one stays.
+    let cases = [
+        // Refused right away, and refused by the job: the machine appeared in between.
+        (vec![vec!["helper", "kvm"]], false),
+        (vec![vec!["helper"], vec!["helper", "kvm"]], false),
+        (vec![vec!["helper"]], true),
+    ];
+    for (looks, deleted) in cases {
+        let case = format!("{looks:?}");
+        let n = std::sync::atomic::AtomicUsize::new(0);
+        let d = daemon(move |method, path, _| {
+            Some(match (method, path) {
+                ("GET", "/version") => (200, json!({})),
+                ("GET", "/volumes/vm2api-machine-me") => (
+                    200,
+                    json!({ "Labels": { LABEL_KIND: "kvm", LABEL_ID: "me" } }),
+                ),
+                ("GET", p) if p.starts_with("/containers/json") => {
+                    let n = n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let row = |kind: &&str| json!({ "Id": kind, "State": "running", "Labels": { LABEL_KIND: kind, LABEL_ID: "me" } });
+                    let rows: Vec<Value> = looks[n.min(looks.len() - 1)].iter().map(row).collect();
+                    (200, json!(rows))
+                }
+                ("DELETE", _) => (204, Value::Null),
+                _ => (404, json!({ "message": "?" })),
+            })
+        });
+        let asked = d.machines.remove(LOCAL, "vm2api-machine-me").await;
+        d.idle().await;
+        if deleted {
+            let gone = [
+                "DELETE /containers/helper?force=1&v=1",
+                "DELETE /volumes/vm2api-machine-me",
+            ];
+            assert_eq!(d.writes(), gone, "{case}");
+            continue;
+        }
+        assert_eq!(d.writes(), Vec::<String>::new(), "{case}");
+        let told = match asked {
+            Err(e) => {
+                assert_eq!((e.status, e.code.as_str()), (409, "machine_exists"));
+                e.message
+            }
+            Ok(_) => d.machines.jobs.lock()[0].lock().error.clone().unwrap(),
+        };
+        assert!(told.contains("请刷新"), "{case}: {told}");
+    }
+}
+
+#[tokio::test]
+async fn a_volume_that_is_not_this_machines_is_never_deleted() {
+    // No label at all, and another machine's label.
+    for labels in [
+        Value::Null,
+        json!({ LABEL_KIND: "kvm", LABEL_ID: "someone-else" }),
+    ] {
+        let d = daemon(move |method, path, _| {
+            assert_eq!(method, "GET", "nothing may be written: {method} {path}");
+            Some(match path {
+                "/containers/vm/json" => (
+                    200,
+                    json!({ "Id": "vm", "Name": "/vm", "State": { "Status": "running" },
+                        "Config": { "Labels": { LABEL_KIND: "kvm", LABEL_ID: "me" } },
+                        "Mounts": [{ "Type": "volume", "Name": "db-data", "Destination": "/vm" }] }),
+                ),
+                // The mounted volume, and a disk named directly in the request.
+                "/volumes/db-data" | "/volumes/vm2api-machine-db" => {
+                    (200, json!({ "Name": "x", "Labels": labels }))
+                }
+                _ => (404, json!({ "message": "no such volume" })),
+            })
+        });
+        for reference in ["vm", "vm2api-machine-db"] {
+            let e = d.machines.remove(LOCAL, reference).await.unwrap_err();
+            assert_eq!((e.status, e.code.as_str()), (403, "not_a_machine"));
+        }
+        assert_eq!(d.writes(), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn a_kvm_machine_has_no_identity_and_no_privilege() {
+    let body = json!({ "os": "debian-12", "name": "Web_1", "ports": ["8080:80", "53:53/udp"] });
+    let size = KvmSize {
+        cpus: 2.0,
+        memory_mb: 1024.0,
+        disk_gb: 20.0,
+    };
+    let spec = kvm_spec("abcdef012345", &body, &SYSTEMS[0], &size, 12_201).unwrap();
+    let labels = json!({ LABEL_KIND: "kvm", LABEL_ID: "abcdef012345", LABEL_OS: "debian-12", LABEL_NAME: "Web_1" });
+    let port = |p: u32| json!([{ "HostIp": "", "HostPort": p.to_string() }]);
+    assert_eq!(
+        spec.body,
+        json!({
+            "Image": spec.image, "Cmd": ["run"], "Labels": labels, "StopTimeout": 90,
+            "Env": ["FORWARDS=tcp:22 udp:53 tcp:80", "OVERHEAD_MB=256", "STOP_SECONDS=90"],
+            "ExposedPorts": { "22/tcp": {}, "53/udp": {}, "80/tcp": {} },
+            "HostConfig": {
+                "PortBindings": { "22/tcp": port(12_201), "53/udp": port(53), "80/tcp": port(8080) },
+                "RestartPolicy": { "Name": "unless-stopped" },
+                "Devices": [{ "PathOnHost": "/dev/kvm", "PathInContainer": "/dev/kvm", "CgroupPermissions": "rw" }],
+                "CapDrop": ["ALL"], "CapAdd": ["SETUID", "SETGID"], "SecurityOpt": ["no-new-privileges"],
+                "CgroupnsMode": "private",
+                "LogConfig": { "Type": "json-file", "Config": { "max-size": "10m", "max-file": "2" } },
+                "Mounts": [{ "Type": "volume", "Source": "vm2api-machine-abcdef012345", "Target": "/vm",
+                    "VolumeOptions": { "Labels": labels } }],
+                "NanoCpus": 2_000_000_000i64, "Memory": 1_342_177_280i64, "MemorySwap": 1_342_177_280i64,
+            },
+        })
+    );
+    for flag in ["-smbios", "-uuid", "tcg", "mac=", "/usr/sbin/sshd"] {
+        assert!(!SCRIPT.contains(flag), "{flag}");
+    }
+}
+
+#[test]
+fn only_one_public_key_is_accepted() {
+    let good = public_key("ssh-ed25519");
+    assert_eq!(
+        ssh_key(&json!({ "ssh_key": format!(" {good}\n") })).unwrap(),
+        good
+    );
+    for bad in [
+        String::new(),
+        "-----BEGIN OPENSSH PRIVATE KEY-----".into(),
+        "ssh-ed25519 not-base64!".into(),
+        // The key inside is of another kind than the line says.
+        public_key("ssh-rsa"),
+        format!("command=\"id\" {good}"),
+        format!("{good}\n{good}"),
+    ] {
+        let e = ssh_key(&json!({ "ssh_key": bad })).expect_err(&bad);
+        assert_eq!((e.status, e.code.as_str()), (400, "invalid_ssh_key"));
+    }
+}
+
+#[test]
+fn guest_memory_is_unknown_until_the_guest_reports_it() {
+    let read = |updated: u64, available: u64| {
+        let stats = json!({ "return": { "last-update": updated, "stats": { "stat-available-memory": available } } });
+        guest_status(&format!(
+            "{{\"ssh\":true,\"now\":1000}}\n{{\"QMP\":{{}}}}\n{{\"return\":{{}}}}\n{stats}\n"
+        ))
+    };
+    assert_eq!(read(995, 500), (Some(true), Some(500.0)));
+    // No balloon driver yet, a figure the guest does not have, and a guest that stopped answering.
+    assert_eq!(read(0, 500), (Some(true), None));
+    assert_eq!(read(995, u64::MAX), (Some(true), None));
+    assert_eq!(read(900, 500), (Some(true), None));
+    assert_eq!(guest_status(""), (None, None));
 }

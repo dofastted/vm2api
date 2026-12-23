@@ -15062,16 +15062,30 @@ class Host:
             total_ms += val * factor
         if pos != len(text) or total_ms <= 0:
             return None
-        return max(1, min(3_600_000, int(-(-total_ms // 1))))
+        return max(1, min(2_592_000_000, int(-(-total_ms // 1))))
+
+    @staticmethod
+    def _google_reset_timestamp_ms(raw, now_ms):
+        if not isinstance(raw, str) or len(raw) > 64:
+            return None
+        try:
+            dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                return None
+            at = int(dt.timestamp()) * 1000 + dt.microsecond // 1000
+        except (ValueError, OverflowError, OSError):
+            return None
+        return min(at, now_ms + 2_592_000_000) if at > now_ms else None
 
     @classmethod
-    def _parse_google_quota_error(cls, parsed_err):
+    def _parse_google_quota_error(cls, parsed_err, *, reset=None):
         if not isinstance(parsed_err, dict):
             return None, None, False
         err_obj = parsed_err.get("error") if isinstance(parsed_err.get("error"), dict) else parsed_err
         details = err_obj.get("details") if isinstance(err_obj, dict) else None
         retry_after_ms = None
         upstream_reason = None
+        now_ms = int(time.time() * 1000)
         if isinstance(details, list):
             for item in details:
                 if not isinstance(item, dict):
@@ -15087,17 +15101,11 @@ class Host:
                     qdelay = cls._parse_google_duration_ms(meta.get("quotaResetDelay"))
                     if qdelay is not None:
                         retry_after_ms = max(retry_after_ms or 0, qdelay)
-                    ts_raw = meta.get("quotaResetTimeStamp")
-                    if isinstance(ts_raw, str) and ts_raw.strip():
-                        try:
-                            dt = datetime.fromisoformat(ts_raw.strip().replace("Z", "+00:00"))
-                            delta_ms = int((dt.timestamp() - time.time()) * 1000)
-                            if delta_ms > 0:
-                                retry_after_ms = max(
-                                    retry_after_ms or 0, min(3_600_000, delta_ms)
-                                )
-                        except ValueError:
-                            pass
+                    at = cls._google_reset_timestamp_ms(meta.get("quotaResetTimeStamp"), now_ms)
+                    if at is not None:
+                        retry_after_ms = max(retry_after_ms or 0, at - now_ms)
+                    if reset is not None and (at is not None or qdelay is not None):
+                        reset.append((meta.get("quotaResetTimeStamp"), meta.get("quotaResetDelay")))
         content_rejected = (
             isinstance(err_obj, dict)
             and err_obj.get("status") == "RESOURCE_EXHAUSTED"
@@ -15114,6 +15122,7 @@ class Host:
         message=None,
         *,
         retry_after_ms=None,
+        quota_reset=None,
         upstream_reason=None,
         content_rejected=False,
         worker_code=None,
@@ -15128,6 +15137,18 @@ class Host:
         extra = {}
         if retry_after_ms is not None:
             extra["retry_after_ms"] = retry_after_ms
+        if status == 429 and quota_reset:
+            now_ms = int(time.time() * 1000)
+            delay_ms = 0
+            for stamp, delay in quota_reset:
+                at = Host._google_reset_timestamp_ms(stamp, now_ms)
+                if at is not None:
+                    extra["quota_reset_at_ms"] = at
+                    break
+                delay_ms = max(delay_ms, Host._parse_google_duration_ms(delay) or 0)
+            else:
+                if delay_ms:
+                    extra["quota_reset_at_ms"] = now_ms + delay_ms
         if isinstance(upstream_reason, str) and upstream_reason:
             extra["upstream_reason"] = upstream_reason
         if content_rejected:
@@ -15197,6 +15218,7 @@ class Host:
                 raw_err = proc.stdout.read(65536) if proc.stdout else b""
                 err_msg = None
                 retry_after_ms = None
+                quota_reset = []
                 upstream_reason = None
                 content_rejected = False
                 try:
@@ -15206,7 +15228,7 @@ class Host:
                         err_msg = err_obj["message"][:512]
                     if status == 429:
                         retry_after_ms, upstream_reason, content_rejected = (
-                            self._parse_google_quota_error(parsed_err)
+                            self._parse_google_quota_error(parsed_err, reset=quota_reset)
                         )
                 except ValueError:
                     pass
@@ -15224,7 +15246,9 @@ class Host:
                     http_status,
                     code,
                     err_msg,
-                    retry_after_ms=retry_after_ms,
+                    # Preserve the existing business Retry-After and cooldown.
+                    retry_after_ms=min(3_600_000, retry_after_ms) if retry_after_ms else None,
+                    quota_reset=quota_reset,
                     upstream_reason=upstream_reason,
                     content_rejected=content_rejected,
                 )
@@ -15402,6 +15426,7 @@ class Host:
                         error.code,
                         error.message,
                         retry_after_ms=error.retry_after_ms,
+                        quota_reset=getattr(error, "quota_reset", None),
                         upstream_reason=getattr(error, "upstream_reason", None),
                         content_rejected=getattr(error, "content_rejected", False),
                         worker_code=getattr(error, "worker_code", None),
@@ -15561,6 +15586,7 @@ class Host:
                 code,
                 message,
                 retry_after_ms=error.retry_after_ms,
+                quota_reset=getattr(error, "quota_reset", None),
                 upstream_reason=upstream_reason,
                 content_rejected=getattr(error, "content_rejected", False),
                 worker_code=getattr(error, "worker_code", None),
@@ -15638,6 +15664,7 @@ class ControlHandler(BaseHTTPRequestHandler):
         validation_url=None,
         limit=None,
         actual=None,
+        quota_reset_at_ms=None,
     ):
         if self._headers_sent:
             return
@@ -15669,6 +15696,8 @@ class ControlHandler(BaseHTTPRequestHandler):
             payload["limit"] = limit
             payload["actual"] = actual
         retry_after_sec = None
+        if quota_reset_at_ms is not None:
+            payload["quota_reset_at_ms"] = quota_reset_at_ms
         if type(retry_after_ms) is int and retry_after_ms > 0:
             payload["retry_after_ms"] = retry_after_ms
             retry_after_sec = max(1, (retry_after_ms + 999) // 1000)

@@ -427,6 +427,12 @@ pub(crate) async fn seed_e2e_pg(pool: &PgPool, raw_api_key: &str, upstream_base_
         .await
         .expect("seed request quota holds");
     client
+        .batch_execute(include_str!(
+            "../../../../../../migrations/063_request_recovery.sql"
+        ))
+        .await
+        .expect("seed request recovery");
+    client
         .execute(
             "INSERT INTO api_keys (id, name, key, key_hash, status, max_concurrency, group_id) VALUES ($1, 'e2e', $2, $3, 'active', 4, 1)",
             &[&"ak_e2e_1", &"sk-e2e-redacted", &key_hash],

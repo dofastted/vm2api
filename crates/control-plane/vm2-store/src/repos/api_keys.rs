@@ -1402,6 +1402,30 @@ impl ApiKeysRepo {
     pub async fn remove_with_version(&self, id: &str, version: Option<&str>) -> Result<bool> {
         let mut c = self.store.db().write().await?;
         let tx = c.transaction().await?;
+        // Serialize deletes before two callers can both try to upgrade KEY SHARE.
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('vm2api:key_delete'), hashtext(id))
+             FROM api_keys WHERE id=$1 AND key_mode='standard'",
+            &[&id],
+        )
+        .await?;
+        // KEY SHARE blocks reserve_pg's FOR UPDATE but lets billing finish its
+        // counter update while holding a reservation. Use a fresh snapshot after
+        // the lock wait to include any reservation that just committed.
+        if tx
+            .query_opt(
+                "SELECT 1 FROM api_keys WHERE id=$1 AND key_mode='standard' FOR KEY SHARE",
+                &[&id],
+            )
+            .await?
+            .is_some()
+        {
+            tx.execute(
+                "DELETE FROM request_quota_holds WHERE api_key_id=$1",
+                &[&id],
+            )
+            .await?;
+        }
         let Some(row) = tx
             .query_opt("SELECT * FROM api_keys WHERE id=$1 FOR UPDATE", &[&id])
             .await?

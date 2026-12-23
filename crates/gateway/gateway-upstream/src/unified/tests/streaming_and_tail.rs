@@ -80,6 +80,48 @@ fn ingress_deadline_uses_full_body_and_keeps_wire_errors() {
     assert!(bad.into_parts().1.is_err());
 }
 
+#[test]
+fn committed_stream_releases_wire_bytes_and_keeps_billing_input() {
+    // Static Bytes are never unique. Model the owned wire buffer from HTTP.
+    let raw_body = Bytes::copy_from_slice(
+        br#"{"model":"claude-sonnet-4-6","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+    );
+    let ctx = UnifiedRequestContext {
+        request_id: "stream-release".into(),
+        method: "POST".into(),
+        path: "/v1/messages".into(),
+        endpoint_kind: InboundEndpointKind::AnthropicMessages,
+        headers: HeaderMap::new(),
+        raw_body,
+        api_key: ApiKeyAuthRecord {
+            id: "stream-key".into(),
+            ..Default::default()
+        },
+        client_ip: None,
+        device_id: None,
+        enabled_platforms: EnabledTargetPlatforms::all(),
+    };
+    let parsed = ParsedInbound::from_raw(
+        ctx.endpoint_kind.clone(),
+        ctx.raw_body.clone(),
+        &ctx.headers,
+    )
+    .unwrap();
+    let flat = parsed.normalized(&ctx.headers).unwrap();
+    let weak = Arc::downgrade(&flat);
+    drop(flat);
+    let task = ctx.committed_stream_context();
+    let inbound = parsed.raw_json_arc().unwrap();
+    assert_eq!(task.api_key.id, ctx.api_key.id);
+    assert_eq!(task.request_id, ctx.request_id);
+    assert!(task.raw_body.is_empty());
+    assert!(!ctx.raw_body.is_unique());
+    drop(parsed);
+    assert!(weak.upgrade().is_none());
+    assert!(ctx.raw_body.is_unique());
+    assert_eq!(inbound["messages"][0]["content"], "hi");
+}
+
 pub(super) async fn responses_hosted_tools_commit_on_progress_before_any_flat_output() {
     // One frame, then EOF. Reading again would fail as a truncated stream.
     for frame in [

@@ -191,7 +191,7 @@ from unittest.mock import patch
 
 root = Path(sys.argv[1])
 module = runpy.run_path(str(root / 'scripts/gemini-host.py'))
-Host, Agy, Failure = (module[name] for name in ('Host', 'Agy', 'Failure'))
+Host, Terminal, Failure = (module[name] for name in ('Host', 'Terminal', 'Failure'))
 host = Host(SimpleNamespace(
     state=root / 'terminal-regression', payload=root / 'payload/current',
     payload_source=None, public_key=root / 'public-key',
@@ -214,7 +214,16 @@ session = {'session_id': 'a' * 32}
 start = {**session, 'proxy_id': 'fixture', 'proxy_url': 'socks5h://192.0.2.1:1080', 'cols': 100, 'rows': 30}
 menu = (b'> 1. Google', b' \x1b[1mOAuth\x1b[0m\r\n')
 
-with patch.object(Host, 'oauth_runtime_issue', return_value=None), patch.object(Agy, 'alive', return_value=True):
+def accounts(raw):
+    # The host records which egress produced its evidence; every other field must not move.
+    data = json.loads(raw)
+    for entry in data.values():
+        entry.pop('business_evidence_egress_sha256', None)
+    return data
+
+# Patch Terminal only: the warm-up thread starts a NativeAgy, which also inherits Agy and
+# would otherwise share this PTY.
+with patch.object(Host, 'oauth_runtime_issue', return_value=None), patch.object(Terminal, 'alive', return_value=True):
     for initial in (b'Workspace ready\r\n', b''.join(menu)):
         master, slave = pty.openpty()
         tty.setraw(slave)
@@ -228,7 +237,7 @@ with patch.object(Host, 'oauth_runtime_issue', return_value=None), patch.object(
             return host.terminal_request('terminal-io', env, session)
 
         try:
-            with patch.object(Agy, 'start', launch_fixture):
+            with patch.object(Terminal, 'start', launch_fixture):
                 if initial == b''.join(menu):
                     try:
                         host.terminal_request('terminal-start', env, start)
@@ -248,11 +257,11 @@ with patch.object(Host, 'oauth_runtime_issue', return_value=None), patch.object(
                 assert response['closed'] is False
                 rendered += base64.b64decode(response['data'])
             assert rendered == b''.join(menu)
-            assert env['auth_state'] == 'authorized' and host.state_file.read_bytes() == authorized
+            assert env['auth_state'] == 'authorized' and accounts(host.state_file.read_bytes()) == accounts(authorized)
             os.write(slave, credential.encode())
             assert select.select([master], [], [], 1)[0]
             assert poll() == {'data': '', 'closed': True}
-            assert host.state_file.read_bytes() == authorized
+            assert accounts(host.state_file.read_bytes()) == accounts(authorized)
         finally:
             host.stop_terminal(env['id'])
             os.close(slave)
@@ -272,8 +281,15 @@ assert module["models"]({"models": [
     {"name": "models/gemini-3.1-pro"}, {"name": "gemini-bare"}, {"name": "other/gemini-invalid"},
 ]}, is_api_key=True) == ["gemini-3.1-pro", "gemini-bare"]
 
-def google(proxy_url, url, header, body=None):
+assist_metadata = {"ideName": "antigravity", "ideType": "ANTIGRAVITY", "ideVersion": module["ANTIGRAVITY_VERSION"],
+                   "platform": "LINUX_AMD64", "pluginType": "GEMINI"}
+
+def google(proxy_url, url, header, body=None, *, timeout=10):
     assert proxy_url == proxy
+    # Code Assist calls send a header list with the client identity; the others one string.
+    if isinstance(header, list):
+        assert header[1].startswith("User-Agent: antigravity/"), header
+        header = header[0]
     if url == module["GEMINI_MODELS"]:
         assert header == "x-goog-api-key: fixture"
         return 200, {"models": [
@@ -286,6 +302,7 @@ def google(proxy_url, url, header, body=None):
     if url == module["GOOGLE_USERINFO"]:
         return 200, {"email": "test@example.invalid", "access_token": "never expose"}
     if url.endswith("loadCodeAssist"):
+        assert body == {"metadata": assist_metadata}, body
         return 200, {"cloudaicompanionProject": "example", "paidTier": {
             "name": "Pro", "availableCredits": [{"creditType": "AI", "creditAmount": "0"}]}}
     assert body == {"project": "example"}
@@ -322,7 +339,7 @@ with patch.dict(probe.__globals__, {
     chat_catalog = module["probe_api_key"](proxy, "fixture", chat_only=True)
     assert chat_catalog["models"] == ["gemini-3.1-pro"]
 
-    def summary_unavailable(proxy_url, url, header, body=None):
+    def summary_unavailable(proxy_url, url, header, body=None, *, timeout=10):
         if url.endswith("retrieveUserQuotaSummary"):
             return 403, {}
         return google(proxy_url, url, header, body)

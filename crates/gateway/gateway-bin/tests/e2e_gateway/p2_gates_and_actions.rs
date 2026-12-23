@@ -3416,10 +3416,13 @@ pub(crate) async fn p2_alpha_search_slow_billing_releases_permit_tracks_inflight
         }
     }
 
+    #[derive(Clone)]
     struct SlowActionAuth {
-        keys: Mutex<HashMap<String, ApiKeyAuthRecord>>,
-        overlay_req_used: Mutex<HashMap<String, i64>>,
-        persisted_req_used: Mutex<HashMap<String, i64>>,
+        keys: Arc<Mutex<HashMap<String, ApiKeyAuthRecord>>>,
+        overlay_req_used: Arc<Mutex<HashMap<String, i64>>>,
+        persisted_req_used: Arc<Mutex<HashMap<String, i64>>>,
+        reserved_for: Option<String>,
+        reservations: Arc<AtomicUsize>,
         active_conc: Arc<AtomicUsize>,
         billing_done: Arc<AtomicUsize>,
         billing_entered_count: Arc<AtomicUsize>,
@@ -3430,6 +3433,24 @@ pub(crate) async fn p2_alpha_search_slow_billing_releases_permit_tracks_inflight
 
     #[async_trait]
     impl AuthStore for SlowActionAuth {
+        async fn reserve_request_quota(
+            &self,
+            key_id: &str,
+            request_id: &str,
+        ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+            assert!(!request_id.is_empty());
+            assert!(self.reserved_for.is_none());
+            self.reservations.fetch_add(1, Ordering::SeqCst);
+            match key_id {
+                "ak_held" => Ok(None),
+                "ak_unavailable" => Err(StoreError::Database("offline fixture".into())),
+                _ => Ok(Some(Arc::new(Self {
+                    reserved_for: Some(key_id.to_owned()),
+                    ..self.clone()
+                }))),
+            }
+        }
+
         async fn authenticate_api_key(
             &self,
             raw_key: &str,
@@ -3479,6 +3500,10 @@ pub(crate) async fn p2_alpha_search_slow_billing_releases_permit_tracks_inflight
             ))
         }
         fn stage_billing_overlay(&self, delta: &BillingDelta) -> bool {
+            assert_eq!(
+                self.reserved_for.as_deref(),
+                Some(delta.api_key_id.as_str())
+            );
             let mut map = self.overlay_req_used.lock().unwrap();
             *map.entry(delta.api_key_id.to_string()).or_insert(0) += delta.requests as i64;
             true
@@ -3652,10 +3677,18 @@ pub(crate) async fn p2_alpha_search_slow_billing_releases_permit_tracks_inflight
             ..Default::default()
         },
     );
+    for id in ["ak_held", "ak_unavailable"] {
+        let mut key = keys["sk-action-capped"].clone();
+        key.id = id.into();
+        keys.insert(format!("sk-{id}"), key);
+    }
+    let reservations = Arc::new(AtomicUsize::new(0));
     let auth: Arc<dyn AuthStore> = Arc::new(SlowActionAuth {
-        keys: Mutex::new(keys),
-        overlay_req_used: Mutex::new(HashMap::new()),
-        persisted_req_used: Mutex::new(HashMap::new()),
+        keys: Arc::new(Mutex::new(keys)),
+        overlay_req_used: Arc::default(),
+        persisted_req_used: Arc::default(),
+        reserved_for: None,
+        reservations: reservations.clone(),
         active_conc: Arc::clone(&active_conc),
         billing_done: Arc::clone(&billing_done),
         billing_entered_count: Arc::clone(&billing_entered_count),
@@ -3766,6 +3799,28 @@ pub(crate) async fn p2_alpha_search_slow_billing_releases_permit_tracks_inflight
         )
         .with_dataplane_platforms(DataplanePlatforms::all()),
     );
+
+    for (key, status) in [
+        ("sk-ak_held", StatusCode::TOO_MANY_REQUESTS),
+        ("sk-ak_unavailable", StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/alpha/search")
+                    .header("x-api-key", key)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"model":"gpt-5.4","query":"hello"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), status);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert_eq!(active_conc.load(Ordering::SeqCst), 0);
+        assert_eq!(billing_entered_count.load(Ordering::SeqCst), 0);
+    }
+    assert_eq!(reservations.load(Ordering::SeqCst), 2);
 
     // 1. Slow billing on `POST /v1/alpha/search` drops concurrency permit immediately,
     //    returns HTTP 200 within the bounded (~500ms) pre-commit wait, and keeps InflightGuard active.
@@ -3900,6 +3955,7 @@ pub(crate) async fn p2_alpha_search_slow_billing_releases_permit_tracks_inflight
     assert!(handover.wait_inflight_drain(Duration::from_secs(2)).await);
     assert_eq!(handover.in_flight_count(), 0);
     assert_eq!(billing_done.load(Ordering::SeqCst), 3);
+    assert_eq!(reservations.load(Ordering::SeqCst), 5);
 
     srv.abort();
 }

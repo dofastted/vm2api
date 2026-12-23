@@ -13,10 +13,102 @@ use scheduler_proto::{
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+enum SeatProbe<'a> {
+    Proceed,
+    Defer,
+    Blocked,
+    Probing(&'a NodeRuntimeState),
+}
+
+impl Drop for SeatProbe<'_> {
+    fn drop(&mut self) {
+        if let Self::Probing(rt) = self {
+            rt.pending_new_roots.fetch_sub(1, Ordering::Release);
+            if let Some(wake) = rt.pending_root_wake.get() {
+                wake.notify_waiters();
+            }
+        }
+    }
+}
+
+// The ranked pass first tries free seats, then allows eviction in the same tier.
+// A Redis permit cannot make an idle sticky seat free in the first pass. Leave
+// the candidate in the second pass, where the live check still owns eviction.
+fn seat_probe<'a>(
+    cand: &AdmittedCandidate<'_>,
+    rt: &'a NodeRuntimeState,
+    session_key: &ScopedSessionKey,
+    now: u64,
+    allow_lru_evict: bool,
+    budget: &mut SelectionProbeBudget,
+) -> SeatProbe<'a> {
+    let cap = &cand.node_cfg.capacity;
+    // Ranking may have happened before another task committed a session.
+    // Never use the ranking snapshot as proof of a free local seat.
+    if cap.max_sessions == 0 && cap.max_primary_sessions.is_none() {
+        return SeatProbe::Proceed;
+    }
+    let st = rt.inner.lock();
+    // Resuming an idle sticky session still consumes an online root. Only a
+    // root that is already online can bypass the pending admission count.
+    if st.has_online_root(session_key) {
+        return SeatProbe::Proceed;
+    }
+    let online = st.online_root_count();
+    let full = |n| {
+        (cap.max_sessions > 0 && n >= cap.max_sessions)
+            || cap.max_primary_sessions.is_some_and(|limit| n >= limit)
+    };
+    // Even the eviction pass cannot evict an online root. Wait on the
+    // existing capacity queue before spending a Redis grant on the last seat.
+    let mut pending = rt.pending_new_roots.load(Ordering::Acquire);
+    if full(online) {
+        return SeatProbe::Blocked;
+    }
+    if full(online.saturating_add(pending)) {
+        let wake = rt.pending_root_wake.get_or_init(Default::default);
+        let changed = wake.clone().notified_owned();
+        // A probe may drop without taking the node lock. Subscribe first,
+        // then recheck so cancellation cannot strand the next request.
+        pending = rt.pending_new_roots.load(Ordering::Acquire);
+        if full(online.saturating_add(pending)) {
+            budget.pending_roots.push(Box::pin(changed));
+            return SeatProbe::Blocked;
+        }
+    }
+    // An LRU replacement can still be in flight when the idle seat expires.
+    // Make that probe visible to the free pass until the live check finishes.
+    // The online-root check above is still valid under the same node lock.
+    if !allow_lru_evict
+        && !st.has_held_seat_for(session_key, now)
+        && ((cap.max_sessions > 0
+            && st.occupied_seat_count_at(now).saturating_add(pending) >= cap.max_sessions)
+            || cap.max_primary_sessions.is_some_and(|limit| {
+                st.occupied_primary_seat_count_at(now)
+                    .saturating_add(pending)
+                    >= limit
+            }))
+    {
+        return SeatProbe::Defer;
+    }
+    rt.pending_new_roots.fetch_add(1, Ordering::Relaxed);
+    SeatProbe::Probing(rt)
+}
+
 pub(super) enum Authorization {
     Local,
     Busy,
     Shared(Box<dyn crate::execution::ExecutionPermit>),
+}
+
+fn available_capacity(node: &BackendNodeConfig, rt: &NodeRuntimeState) -> (u32, u32) {
+    let (local, external, effective, _) = rt.fast.load_packed();
+    let cap = node
+        .capacity
+        .max_concurrency
+        .min(u32::from(effective))
+        .saturating_sub(u32::from(external));
+    (u32::from(local), cap)
 }
 
 impl SchedulerEngine {
@@ -42,40 +134,43 @@ impl SchedulerEngine {
         node: &BackendNodeConfig,
         rt: &NodeRuntimeState,
         dry_run: bool,
+        request_id: &str,
     ) -> Result<Authorization, crate::execution::ExecutionUnavailable> {
         let Some(board) = self.execution.get().filter(|_| !dry_run) else {
             return Ok(Authorization::Local);
         };
-        let (local, external, effective, _) = rt.fast.load_packed();
-        let cap = node
-            .capacity
-            .max_concurrency
-            .min(u32::from(effective))
-            .saturating_sub(u32::from(external));
-        if u32::from(local) >= cap {
+        let (local, cap) = available_capacity(node, rt);
+        if local >= cap {
             return Ok(Authorization::Busy);
         }
-        Ok(match board.claim(&node.node_key, cap).await? {
-            Some(permit) => Authorization::Shared(permit),
-            None => Authorization::Busy,
-        })
+        Ok(
+            match board
+                .claim_for_request(&node.node_key, cap, request_id)
+                .await?
+            {
+                Some(permit) => Authorization::Shared(permit),
+                None => Authorization::Busy,
+            },
+        )
     }
 
-    pub(super) fn bind_execution(
+    pub(super) async fn bind_execution(
         &self,
         auth: Authorization,
         slot: Option<ReservedSlot>,
-    ) -> Option<ReservedSlot> {
+    ) -> Result<Option<ReservedSlot>, crate::execution::ExecutionUnavailable> {
         if let Authorization::Shared(permit) = auth {
             // Recheck live health and session gates after I/O. Never wait for
             // another slot while holding this grant.
             if let Some(s) = &slot {
                 self.execution_permits.insert(s.lease_id.clone(), permit);
             } else {
-                permit.release();
+                // A batch queued for release can still own its Redis slot.
+                // Do not probe the next candidate until Redis has acknowledged it.
+                permit.release_unbound().await?;
             }
         }
-        slot
+        Ok(slot)
     }
 
     pub(super) fn pool_last_probe_ts(&self, pool_id: &PoolId) -> Option<u64> {
@@ -152,15 +247,73 @@ impl SchedulerEngine {
         dry_run: bool,
         now: u64,
     ) -> Result<Option<ReservedSlot>, scheduler_proto::ScheduleError> {
-        let admitted = budget.admit(&cand.node_key);
-        explain.probe_budget_used = budget.used() as u32;
-        if !admitted || budget.blocked.contains(&cand.node_key) {
-            return Ok(None);
-        }
+        // Child sessions may share a verified root. Leave them to the full
+        // lineage check, and never take a node lock across board I/O.
         let rt = cand
             .node_rt
             .clone()
             .unwrap_or_else(|| self.get_or_ensure_node_state(&cand.node_key));
+        if budget.blocked.contains(&cand.node_key) {
+            return Ok(None);
+        }
+        // A known busy node needs neither a local seat probe nor one of the
+        // bounded Redis attempts. Still subscribe to releases if no peer wins.
+        if !dry_run
+            && budget.has_alternative
+            && let Some(board) = self.execution.get()
+        {
+            let (_, cap) = available_capacity(cand.node_cfg, &rt);
+            if board.prefer_alternative(&cand.node_key, cap) {
+                tracing::debug!(target:"gateway_execution::redirect", node = %cand.node_key, request_id = %req.request_id);
+                tracing::debug!(target:"gateway_execution::suppressed", node = %cand.node_key, request_id = %req.request_id);
+                budget.blocked.push(cand.node_key.clone());
+                return Ok(None);
+            }
+        }
+        let probe = if !dry_run
+            && !req.is_ephemeral_probe
+            && req.parent_session_id.is_none()
+            && self.execution.get().is_some()
+        {
+            seat_probe(
+                cand,
+                &rt,
+                session_key,
+                self.now_ms(),
+                allow_lru_evict,
+                budget,
+            )
+        } else {
+            SeatProbe::Proceed
+        };
+        if matches!(probe, SeatProbe::Blocked) {
+            budget.blocked.push(cand.node_key.clone());
+            return Ok(None);
+        }
+        if matches!(probe, SeatProbe::Defer) {
+            budget.deferred_seats += 1;
+            return Ok(None);
+        }
+        let admitted = budget.admit(&cand.node_key);
+        explain.probe_budget_used = budget.used() as u32;
+        if !admitted {
+            return Ok(None);
+        }
+        let auth = self
+            .authorize_candidate(cand.node_cfg, &rt, dry_run, &req.request_id)
+            .await
+            .map_err(|_| {
+                // Loss of authority must never wait on an unrelated busy node.
+                budget.blocked.clear();
+                scheduler_proto::ScheduleError::PoolExhausted {
+                    retry_after_sec: Some(1),
+                    explain: Box::new(explain.clone()),
+                }
+            })?;
+        if matches!(auth, Authorization::Busy) {
+            budget.blocked.push(cand.node_key.clone());
+            return Ok(None);
+        }
         let member = pool
             .members
             .iter()
@@ -177,21 +330,6 @@ impl SchedulerEngine {
                 prompt_mask_override: None,
                 member_order: cand.member_order,
             });
-        let auth = self
-            .authorize_candidate(cand.node_cfg, &rt, dry_run)
-            .await
-            .map_err(|_| {
-                // Loss of authority must never wait on an unrelated busy node.
-                budget.blocked.clear();
-                scheduler_proto::ScheduleError::PoolExhausted {
-                    retry_after_sec: Some(1),
-                    explain: Box::new(explain.clone()),
-                }
-            })?;
-        if matches!(auth, Authorization::Busy) {
-            budget.blocked.push(cand.node_key.clone());
-            return Ok(None);
-        }
         let slot = self.try_reserve_slot(
             snap,
             pool,
@@ -215,7 +353,26 @@ impl SchedulerEngine {
                 now
             },
         );
-        Ok(self.bind_execution(auth, slot))
+        drop(probe);
+        let shared = matches!(auth, Authorization::Shared(_));
+        let slot = self.bind_execution(auth, slot).await.map_err(|_| {
+            budget.blocked.clear();
+            scheduler_proto::ScheduleError::PoolExhausted {
+                retry_after_sec: Some(1),
+                explain: Box::new(explain.clone()),
+            }
+        })?;
+        if shared && slot.is_none() && self.config.load().config_version() != snap.config_version()
+        {
+            // A permit from a retired topology was released. Further candidates
+            // from that same snapshot cannot pass the version fence either.
+            budget.snapshot_changed = true;
+            return Err(scheduler_proto::ScheduleError::PoolExhausted {
+                retry_after_sec: Some(1),
+                explain: Box::new(explain.clone()),
+            });
+        }
+        Ok(slot)
     }
 
     /// Atomic CAS fast-path + live cold gate verification + atomic daily session gate reservation.

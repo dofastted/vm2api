@@ -103,6 +103,7 @@ pub struct PreDispatchBodyContext<'a> {
 pub(crate) struct PreparedReview {
     inbound: JsValue,
     headers: JsValue,
+    raw_projection: bool,
 }
 
 impl PreparedReview {
@@ -123,7 +124,27 @@ impl PreparedReview {
                 fallback_tail_text,
             ),
             headers: headers_map_to_js(headers, device_trusted),
+            raw_projection: body_ctx
+                .and_then(|ctx| ctx.inbound_json)
+                .is_some_and(JsonValue::is_object)
+                && !protocol.to_ascii_lowercase().contains("openai"),
         }
+    }
+
+    fn user_document(
+        &self,
+        cfg: &GateConfig,
+        ctx: Option<&PreDispatchBodyContext<'_>>,
+    ) -> Vec<u16> {
+        // The native projection is already the raw JSON. OpenAI projections can
+        // differ and still need the original body for the user-only judge.
+        if self.raw_projection {
+            return vm2_review::document::jev_user_only_document(
+                Some(&self.inbound),
+                Some(&self.inbound),
+            );
+        }
+        build_user_only_jev_document(&self.inbound, cfg, ctx)
     }
 }
 
@@ -202,7 +223,25 @@ pub fn account_platform(account: Option<&JsonValue>) -> &'static str {
 }
 
 fn to_js(v: &JsonValue) -> JsValue {
-    js_parse(&v.to_string()).unwrap_or(JsValue::Null)
+    // The ingress parser has already validated JSON. Preserve JS numeric
+    // conversion and property ordering without rendering and parsing it again.
+    match v {
+        JsonValue::Null => JsValue::Null,
+        JsonValue::Bool(b) => JsValue::Bool(*b),
+        JsonValue::Number(n) => n
+            .as_f64()
+            .map(JsValue::Number)
+            .unwrap_or_else(|| js_parse(&n.to_string()).unwrap_or(JsValue::Null)),
+        JsonValue::String(s) => JsValue::str(s),
+        JsonValue::Array(a) => JsValue::Array(a.iter().map(to_js).collect()),
+        JsonValue::Object(fields) => {
+            let mut obj = JsObject::new();
+            for (key, value) in fields {
+                obj.set(key, to_js(value));
+            }
+            JsValue::Object(obj)
+        }
+    }
 }
 
 fn from_js(v: &JsValue) -> JsonValue {
@@ -1474,7 +1513,16 @@ impl Vm2RiskEngine {
         body_ctx: Option<&PreDispatchBodyContext<'_>>,
     ) -> GateOutcome {
         let cfg = self.current_gate_config();
-        let user_doc = build_user_only_jev_document(&review.inbound, &cfg, body_ctx);
+        // Use the same policy snapshot as Gate::run. With JEV disabled the
+        // evaluator returns before the judge, but refusal and regex still run.
+        let _user_doc_guard = (cfg.jev.enabled && !request_id.is_empty()).then(|| {
+            let doc = review.user_document(&cfg, body_ctx);
+            self.user_jev_docs.insert(request_id.to_owned(), doc);
+            UserDocCleanupGuard {
+                map: &self.user_jev_docs,
+                key: request_id,
+            }
+        });
         let mut req = GateRequest::new(review.inbound, request_id);
         req.headers = Some(review.headers);
         req.official = body_ctx.is_some_and(|c| c.official_client);
@@ -1487,14 +1535,6 @@ impl Vm2RiskEngine {
         // The caller already settled trust; the gate sees only accounts under review.
         req.account = account.map(to_js);
         req.repo_present = true;
-
-        if !request_id.is_empty() {
-            self.user_jev_docs.insert(request_id.to_owned(), user_doc);
-        }
-        let _user_doc_guard = UserDocCleanupGuard {
-            map: &self.user_jev_docs,
-            key: request_id,
-        };
 
         let req = Arc::new(req);
         self.gate.run(&cfg, &req).await
@@ -1571,6 +1611,13 @@ pub(crate) fn account_in_scope(
 mod tests {
     use super::*;
     use vm2_review::distill::{DistillCtx, LEGACY_PROMPT_SCAN, detect_distill};
+
+    #[test]
+    fn projected_review_matches_js_parse_for_nested_unicode_and_numeric_keys() {
+        let body = json!({"10": "a", "2": "b", "role": ["😀\n界", null, false, true],
+            "nested": { "s": "\u{0000}", "n": [0.25, -0.0, u64::MAX, i64::MIN]}});
+        assert_eq!(to_js(&body), js_parse(&body.to_string()).unwrap());
+    }
 
     #[test]
     fn prepared_review_preserves_trust_boundary_and_protocol_projection() {
@@ -1822,6 +1869,48 @@ mod tests {
             v_non_official.block,
             "non-official distill harvest marker must still be blocked"
         );
+    }
+
+    #[test]
+    fn prepared_user_document_preserves_protocol_and_attachment_projection() {
+        let builtins = JevBuiltins::fallback_graceful();
+        let (raw, factory) = factory_host_403_rules();
+        let cfg = build_gate_config_from_snapshot(
+            &RefusalPolicySnapshot::default(),
+            &builtins,
+            Some(&raw),
+            &factory,
+            None,
+        );
+        let body = json!({
+            "messages":[{"role":"user","content":"question 中文"}],
+            "input":[{"role":"user","content":"other"}],
+            "contents":[{"role":"user","parts":[{"text":"user content"}]}]
+        });
+        let ctx = PreDispatchBodyContext {
+            inbound_json: Some(&body),
+            raw_body: None,
+            method: "POST",
+            path: "/",
+            official_client: false,
+            zero_inject: false,
+            panel_diagnostics: false,
+            routing_raw: None,
+            normalized_flat: None,
+        };
+        for proto in [
+            "anthropic.messages",
+            "google.gemini",
+            "openai.chat",
+            "OpenAI.responses",
+        ] {
+            let review =
+                PreparedReview::new(proto, "model", &BTreeMap::new(), false, "", Some(&ctx));
+            assert_eq!(
+                review.user_document(&cfg, Some(&ctx)),
+                build_user_only_jev_document(&review.inbound, &cfg, Some(&ctx))
+            );
+        }
     }
 
     #[test]

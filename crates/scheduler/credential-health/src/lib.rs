@@ -257,7 +257,11 @@ pub fn apply(mut state: HealthState, observation: Observation, now_ms: u64) -> T
     let source = observation.source;
     if state.channel == Channel::GeminiHost
         && source != Source::ModelTest
-        && !(source == Source::Refresh && observation.signals.iter().all(|s| s.code == Reauth))
+        && !(source == Source::Refresh
+            && observation
+                .signals
+                .iter()
+                .all(|s| matches!(s.code, Reauth | ProxyEgress | PathRestored)))
     {
         return Transition { state, events };
     }
@@ -271,6 +275,39 @@ pub fn apply(mut state: HealthState, observation: Observation, now_ms: u64) -> T
         return Transition { state, events };
     }
     for signal in observation.signals {
+        // A local binding check can only clear the missing binding it retried.
+        if state.channel == Channel::GeminiHost
+            && source == Source::Refresh
+            && signal.code == PathRestored
+            && !state
+                .entries
+                .get(&(Axis::Path, Scope::Account))
+                .is_some_and(|entry| {
+                    entry.current.source == Source::Refresh
+                        && entry.current.code == ProxyEgress
+                        && entry.until_ms <= observed_at_ms
+                })
+        {
+            continue;
+        }
+        if state.channel == Channel::GeminiHost
+            && source == Source::Refresh
+            && signal.code == ProxyEgress
+        {
+            // A manual retry or a concurrent onboarding step can hit the same
+            // missing binding. Keep the original deadline and any reauth verdict.
+            if state
+                .entries
+                .get(&(Axis::Credential, Scope::Account))
+                .is_some_and(|e| e.current.code == Reauth)
+                || state
+                    .entries
+                    .get(&(Axis::Path, Scope::Account))
+                    .is_some_and(|e| e.current.code == ProxyEgress && observed_at_ms < e.until_ms)
+            {
+                continue;
+            }
+        }
         if signal.code == InferenceSucceeded && source != Source::Inference
             || signal.code == CredentialReplaced
                 && !matches!(source, Source::Refresh | Source::Inference)
@@ -1077,6 +1114,8 @@ pub fn verdict(state: &HealthState, now_ms: u64) -> Verdict {
             ("reauth_required", Some("reauth_required".to_owned()))
         } else if let Some(fault) = account.or(initial_limit) {
             ("restricted", fault.message.clone())
+        } else if initializing && path.is_some_and(|p| p.code == ProxyEgress) {
+            ("initializing", None)
         } else if initializing {
             ("initializing", Some("model_test_pending".to_owned()))
         } else {

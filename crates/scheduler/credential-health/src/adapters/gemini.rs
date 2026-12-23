@@ -43,6 +43,18 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
             http.decorate(Signal::account(Reauth).with_message(Some(cause.into()))),
         ]);
     }
+    if origin.source == Source::Refresh
+        && http.error_code.as_deref() == Some("gemini_proxy_unavailable")
+    {
+        return origin.observation(vec![
+            Signal::account(ProxyEgress).with_message(http.error_code.clone()),
+        ]);
+    }
+    if origin.source == Source::Refresh
+        && http.error_code.as_deref() == Some("gemini_proxy_restored")
+    {
+        return origin.observation(vec![Signal::account(PathRestored)]);
+    }
     if origin.source != Source::ModelTest {
         return origin.observation(vec![]);
     }

@@ -390,10 +390,8 @@ pub(super) fn sys3_templates_pure_control_cascade_guard_neutral_os_and_pasted_co
 }
 
 pub(super) fn cc_2_1_337_guidance_deltas_model_catalog_1m_and_live_utc_date_match_node_ssot() {
-    // 1. Exact byte-for-byte parity with `src/lib/identity/official-cc-system-2.1.337.json`
-    let fixture_raw = include_str!(
-        "../../../../../../legacy/node/src/lib/identity/official-cc-system-2.1.337.json"
-    );
+    // 1. Exact byte-for-byte parity with `tests/fixtures/official-cc-system-2.1.337.json`
+    let fixture_raw = include_str!("../../../tests/fixtures/official-cc-system-2.1.337.json");
     let fixture: Value = serde_json::from_str(fixture_raw).unwrap();
     let guidance_base = fixture["guidance_base"].as_str().unwrap();
     let guidance_default = fixture["guidance"].as_str().unwrap();
