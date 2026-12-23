@@ -238,17 +238,6 @@ pub fn resolve_worker_threads_from_raw(raw: Option<&str>, host_cores: usize) -> 
         .unwrap_or(fallback)
 }
 
-/// Resolve a filesystem path override from a raw env value: a non-blank value wins
-/// verbatim (same blank handling as `KIN_ROUTING_FILE`), otherwise `default()` is used.
-pub fn resolve_path_override_from_raw(
-    raw: Option<&str>,
-    default: impl FnOnce() -> PathBuf,
-) -> PathBuf {
-    raw.filter(|v| !v.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(default)
-}
-
 #[derive(Clone, Debug)]
 pub struct GatewayConfig {
     pub project_root: PathBuf,
