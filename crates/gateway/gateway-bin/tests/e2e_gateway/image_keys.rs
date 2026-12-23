@@ -756,6 +756,155 @@ fn codex_image_response() -> Value {
     })
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn standard_image_stream_bills_json_only_when_an_image_is_delivered() {
+    use axum::{Json, routing::post};
+    use gateway_store::LogSink;
+    use http_body_util::BodyExt;
+    use std::time::Duration;
+
+    let Some(pg) = TestPg::open("standard_image_stream").await else {
+        return;
+    };
+    seed(&pg).await;
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute(
+        "DELETE FROM api_key_pool_bindings WHERE api_key_id='ak_e2e_1';
+        UPDATE api_keys SET allowed_models='[]' WHERE id='ak_e2e_1'",
+    )
+    .await
+    .unwrap();
+    let tmp = TempDir::new("standard-images");
+    let dir = tmp.path.join("data/run");
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = tokio::net::UnixListener::bind(dir.join("codex-kernel.sock")).unwrap();
+    // Standard token pricing requires both modalities when output details are present.
+    let mut expected = codex_image_response();
+    expected["usage"]["output_tokens_details"]["text_tokens"] = json!(0);
+    let fixture = expected.clone();
+    let mock = Router::new().route(
+        "/internal/v1/accounts/o/ops/{op}",
+        post(move |Json(v): Json<Value>| async move {
+            let mut response = fixture;
+            if v["body"]["prompt"] == "empty" {
+                response["data"] = json!([]);
+            }
+            ([("x-image-gen-primary-used-percent", "37")], Json(response))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(socket, mock).await.unwrap() });
+    let mut wired = image_runtime(&pg, &tmp).await;
+    wire_image_clients(&mut wired, &tmp);
+    let engine = &wired.dataplane.engine;
+    virtual_topology(engine);
+    let app = build_gateway_router(
+        GatewayHttpState::new(
+            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+            DataplaneMode::All,
+            "127.0.0.1:1",
+            Some(wired.dataplane.clone()),
+        )
+        .with_dataplane_platforms(gateway_bin::DataplanePlatforms::all()),
+    );
+
+    let mut baseline = None;
+    for (kind, stream, prompt) in [
+        ("generations", false, "draw"),
+        ("generations", true, "draw"),
+        ("edits", true, "edit"),
+        ("generations", true, "empty"),
+    ] {
+        let mut body = json!({"model":"gpt-image-2", "prompt":prompt, "stream":stream});
+        if kind == "edits" {
+            body["images"] = json!([{"image_url":format!("data:image/png;base64,{PNG}")}]);
+        }
+        let request = Request::post(format!("/v1/images/{kind}"))
+            .header("x-api-key", STANDARD)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let (parts, body) = app.clone().oneshot(request).await.unwrap().into_parts();
+        let bytes = body.collect().await.unwrap().to_bytes();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        let mime = parts.headers["content-type"].to_str().unwrap();
+        let id = parts.headers["x-request-id"].to_str().unwrap();
+        wired
+            .store
+            .logs
+            .flush_pending(Duration::from_secs(5))
+            .await
+            .unwrap();
+        let row = db
+            .query_one(
+                "SELECT status, error_code, image_usage, actual_cost FROM usage_logs WHERE request_id=$1",
+                &[&id],
+            )
+            .await
+            .unwrap();
+        let status = row.get::<_, i32>(0);
+        let error = row.get::<_, Option<String>>(1);
+        let usage = row
+            .get::<_, Option<String>>(2)
+            .map(|s| serde_json::from_str::<Value>(&s).unwrap());
+        let cost = row.get::<_, Option<f64>>(3);
+        let live = engine.live_snapshot();
+        let node = live
+            .nodes
+            .iter()
+            .find(|n| n.node_key == "codex_vm:o")
+            .unwrap();
+        assert_eq!(engine.health().active_leases, 0);
+        assert_eq!(parts.headers["x-image-gen-primary-used-percent"], "37");
+        if prompt == "empty" {
+            assert_eq!(parts.status, StatusCode::BAD_GATEWAY);
+            assert_eq!(status, 502);
+            assert_eq!(error.as_deref(), Some("invalid_image_response"));
+            assert!(usage.is_none() && cost.is_none());
+            assert_eq!(node.consecutive_failures, 1);
+            continue;
+        }
+        assert_eq!(parts.status, StatusCode::OK, "{text}");
+        if stream {
+            assert!(mime.starts_with("text/event-stream"));
+            let event = if kind == "edits" {
+                "image_edit.completed"
+            } else {
+                "image_generation.completed"
+            };
+            let data = text
+                .strip_prefix(&format!("event: {event}\ndata: "))
+                .unwrap();
+            let completed: Value = serde_json::from_str(data).unwrap();
+            assert_eq!(completed["b64_json"], PNG);
+            assert_eq!(completed["usage"], expected["usage"]);
+        } else {
+            assert_eq!(serde_json::from_str::<Value>(text).unwrap(), expected);
+            baseline = cost;
+        }
+        assert_eq!(node.consecutive_failures, 0);
+        assert_eq!(status, 200);
+        assert!(error.is_none());
+        assert_eq!(usage.unwrap(), expected["usage"]);
+        assert!(cost.unwrap() > 0.0);
+        assert_eq!(cost, baseline);
+    }
+    wired.store.auth.drain_billing().await.unwrap();
+    let key = db
+        .query_one(
+            "SELECT requests, quota_used FROM api_keys WHERE id='ak_e2e_1'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(key.get::<_, i64>(0), 3);
+    assert!((key.get::<_, f64>(1) - 3.0 * baseline.unwrap()).abs() < 1e-9);
+    server.abort();
+    wired.stop_background_jobs();
+    drop(db);
+    pg.cleanup().await;
+}
+
 async fn panel_issue_and_call(
     pg: &TestPg,
     app: &Router,
@@ -1159,20 +1308,40 @@ async fn panel_issue_and_call(
     }
     // Codex: VM-backed slot. Gemini: host-managed environment without a VM record.
     assert!(wired.dataplane.fleet_store.get_vm("host-g").is_none());
-    for (model, vm, account) in [
-        (gpt, "o", "account-o"),
-        ("nano-banana-2", "gemini:host-g", "host-g"),
+    for (model, vm, account, stream) in [
+        (gpt, "o", "account-o", false),
+        (gpt, "o", "account-o", true),
+        ("nano-banana-2", "gemini:host-g", "host-g", false),
     ] {
         let res = http
             .post(format!("http://{addr}/v1/images/generations"))
             .bearer_auth(&token)
-            .json(&json!({"model":model,"prompt":"draw"}))
+            .json(&json!({"model":model,"prompt":"draw","stream":stream}))
             .send()
             .await
             .unwrap();
         let id = res.headers()["x-request-id"].to_str().unwrap().to_owned();
-        assert_eq!(res.status(), 200, "{model}");
-        assert!(res.json::<Value>().await.unwrap()["data"][0]["b64_json"] == PNG);
+        assert_eq!(res.status(), 200, "{model} stream={stream}");
+        if stream {
+            assert_eq!(
+                res.headers()["content-type"],
+                "text/event-stream; charset=utf-8"
+            );
+            let text = res.text().await.unwrap();
+            assert!(!text.contains("gpt-image-2-codex"));
+            let data = text
+                .strip_prefix("event: image_generation.completed\ndata: ")
+                .unwrap()
+                .strip_suffix("\n\n")
+                .unwrap();
+            let event: Value = serde_json::from_str(data).unwrap();
+            assert_eq!(event["type"], "image_generation.completed");
+            assert_eq!(event["b64_json"], PNG);
+            assert_eq!(event["created_at"], 1);
+            assert_eq!(event["usage"], codex_image_response()["usage"]);
+        } else {
+            assert!(res.json::<Value>().await.unwrap()["data"][0]["b64_json"] == PNG);
+        }
         let row = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if let Some(row) = db
@@ -1404,7 +1573,7 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
         };
         assert_eq!(body["model"], expected_model);
         let usage = json!({"input_tokens":10,"output_tokens":100,"input_tokens_details":{"text_tokens":10,"image_tokens":0},"output_tokens_details":{"image_tokens":100}});
-        if body["stream"] == true {
+        if body["stream"] == true && prompt != "wrong model" {
             if prompt == "empty stream" {
                 return ([("content-type", "text/event-stream")], "data: [DONE]\n\n")
                     .into_response();
@@ -1538,6 +1707,12 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
         ),
         (image, json!({"model":gpt,"prompt":"wrong model"}), 502, 0),
         (
+            image,
+            json!({"model":gpt,"prompt":"wrong model","stream":true}),
+            502,
+            0,
+        ),
+        (
             "chat/completions",
             json!({"model":gpt,"messages":[{"role":"user","content":"draw"}]}),
             200,
@@ -1609,6 +1784,10 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
         let text = result.text().await.unwrap();
         assert_eq!(code, status, "{path} {}", body["model"]);
         let log = wait_log(&id).await;
+        if body["prompt"] == "wrong model" {
+            let error: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(error["error"]["code"], "invalid_image_response");
+        }
         if matches!(body["prompt"].as_str(), Some("codex base" | "codex flare")) {
             let result: Value = serde_json::from_str(&text).unwrap();
             assert!(result["data"][0]["b64_json"] == PNG);
