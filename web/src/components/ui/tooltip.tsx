@@ -4,8 +4,11 @@ import * as React from 'react'
 import * as TooltipPrimitive from '@radix-ui/react-tooltip'
 import { cn } from '@/lib/utils'
 
+const HasTooltipProviderContext = React.createContext(false)
+
 function TooltipProvider({
   delayDuration = 0,
+  children,
   ...props
 }: React.ComponentProps<typeof TooltipPrimitive.Provider>) {
   return (
@@ -13,13 +16,21 @@ function TooltipProvider({
       data-slot='tooltip-provider'
       delayDuration={delayDuration}
       {...props}
-    />
+    >
+      <HasTooltipProviderContext.Provider value={true}>
+        {children}
+      </HasTooltipProviderContext.Provider>
+    </TooltipPrimitive.Provider>
   )
 }
 
 function Tooltip({
   ...props
 }: React.ComponentProps<typeof TooltipPrimitive.Root>) {
+  const hasProvider = React.useContext(HasTooltipProviderContext)
+  if (hasProvider) {
+    return <TooltipPrimitive.Root data-slot='tooltip' {...props} />
+  }
   return (
     <TooltipProvider>
       <TooltipPrimitive.Root data-slot='tooltip' {...props} />

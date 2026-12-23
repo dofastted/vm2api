@@ -17,6 +17,7 @@ import { handleServerError } from '@/lib/handle-server-error'
 import { shouldNotifyQueryError } from '@/lib/query-error-policy'
 import { resetPanelQuerySession } from '@/lib/query-session'
 import { onPanelSessionChanged, onPanelSessionExpired } from '@/lib/session'
+import { TooltipProvider } from '@/components/ui/tooltip'
 import { DirectionProvider } from './context/direction-provider'
 import { FontProvider } from './context/font-provider'
 import { ThemeProvider } from './context/theme-provider'
@@ -85,7 +86,9 @@ if (!rootElement.innerHTML) {
         <ThemeProvider defaultTheme='dark'>
           <FontProvider>
             <DirectionProvider>
-              <RouterProvider router={router} />
+              <TooltipProvider delayDuration={0}>
+                <RouterProvider router={router} />
+              </TooltipProvider>
             </DirectionProvider>
           </FontProvider>
         </ThemeProvider>
