@@ -43,6 +43,29 @@ pub(crate) async fn translate_collected(
     reply: &dyn ReplyInjection,
     cancelled: bool,
 ) {
+    // `appendMessage`: the echo block leads the content (`reply.echo ? [{ type: 'text',
+    // text: reply.echo }] : []`), then every text block with its segment appended. The
+    // keyed positions (citations, reasoning ids, namespaces) shift with the insert.
+    let echo = reply.echo();
+    if !echo.is_empty() {
+        response.blocks.insert(0, FlatBlock::text(echo));
+        response.text_citations = std::mem::take(&mut response.text_citations)
+            .into_iter()
+            .map(|(k, v)| (k + 1, v))
+            .collect();
+        response.reasoning_item_ids = std::mem::take(&mut response.reasoning_item_ids)
+            .into_iter()
+            .map(|(k, v)| (k + 1, v))
+            .collect();
+        response.tool_namespaces = std::mem::take(&mut response.tool_namespaces)
+            .into_iter()
+            .map(|(k, v)| (k + 1, v))
+            .collect();
+        response.custom_tool_blocks = std::mem::take(&mut response.custom_tool_blocks)
+            .into_iter()
+            .map(|k| k + 1)
+            .collect();
+    }
     for (position, block) in response.blocks.iter_mut().enumerate() {
         let FlatBlock::Text {
             text, signature, ..
@@ -85,6 +108,9 @@ pub(crate) struct ReplyStream {
     /// The echo is still to be injected ahead of the first block-opening event.
     pending_echo: bool,
     open: Option<OpenText>,
+    /// Indexes that carried a signature or citations before their text: a citation can
+    /// arrive ahead of the deltas, so the block freezes the moment it opens.
+    frozen: std::collections::HashSet<u32>,
 }
 
 impl ReplyStream {
@@ -95,6 +121,7 @@ impl ReplyStream {
             cancelled: std::sync::atomic::AtomicBool::new(false),
             pending_echo,
             open: None,
+            frozen: std::collections::HashSet::new(),
         }
     }
 
@@ -142,12 +169,13 @@ impl ReplyStream {
                         open.text.push_str(&text);
                     }
                     Some(open) if open.index != index => {
+                        let frozen = self.frozen.contains(&index);
                         let closed = std::mem::replace(
                             open,
                             OpenText {
                                 index,
                                 text: text.clone(),
-                                frozen: false,
+                                frozen,
                             },
                         );
                         push_tail(&mut out, &*self.reply, &closed, self.is_cancelled()).await;
@@ -160,13 +188,14 @@ impl ReplyStream {
                         self.open = Some(OpenText {
                             index,
                             text: text.clone(),
-                            frozen: false,
+                            frozen: self.frozen.contains(&index),
                         });
                     }
                 }
                 out.push(FlatStreamEvent::TextDelta { index, text, phase });
             }
             FlatStreamEvent::TextSignature { index, signature } => {
+                self.frozen.insert(index);
                 if let Some(open) = &mut self.open {
                     if open.index == index {
                         open.frozen = true;
@@ -175,6 +204,7 @@ impl ReplyStream {
                 out.push(FlatStreamEvent::TextSignature { index, signature });
             }
             FlatStreamEvent::TextCitation { index, citation } => {
+                self.frozen.insert(index);
                 if let Some(open) = &mut self.open {
                     if open.index == index {
                         open.frozen = true;
@@ -187,11 +217,16 @@ impl ReplyStream {
             | FlatStreamEvent::SealedThinking { .. }
             | FlatStreamEvent::SearchResult { .. }
             | FlatStreamEvent::MediaOutput { .. }
-            | FlatStreamEvent::Stop { .. }
-            | FlatStreamEvent::Error(_) => {
+            | FlatStreamEvent::Stop { .. } => {
                 if let Some(open) = self.open.take() {
                     push_tail(&mut out, &*self.reply, &open, self.is_cancelled()).await;
                 }
+                out.push(event);
+            }
+            FlatStreamEvent::Error(_) => {
+                // The answer failed; a segment of a broken reply is meaningless. Drop the
+                // open block and let the error through untouched.
+                let _ = self.open.take();
                 out.push(event);
             }
             FlatStreamEvent::KeepAlive

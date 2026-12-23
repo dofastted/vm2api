@@ -38,6 +38,7 @@ impl TailOutput {
         flush_stream_tail(
             tx,
             events,
+            Vec::new(),
             &mut self.restorer,
             &mut no_limiter,
             &mut self.encoder,

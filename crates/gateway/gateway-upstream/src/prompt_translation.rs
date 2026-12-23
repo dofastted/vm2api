@@ -38,6 +38,11 @@ pub struct PromptTranslationBudget {
 /// third-party translation provider. `None` when the slot's redaction is off.
 pub type RedactionFilter<'a> = Option<&'a (dyn Fn(&str) -> bool + Send + Sync)>;
 
+/// The same boundary in the owned form the reply side needs: the stream task keeps its handle
+/// past the call, so the borrowed [`RedactionFilter`] cannot cross. Structurally identical to
+/// the plugin's own owned alias — the binary hands the same closure to both.
+pub type OwnedFilter = std::sync::Arc<dyn for<'a> Fn(&'a str) -> bool + Send + Sync>;
+
 /// What the plugin did with a request.
 #[derive(Clone)]
 pub enum PromptTranslation {
@@ -125,6 +130,9 @@ pub trait PromptTranslator: Send + Sync {
         scope: PromptTranslationScope<'_>,
         budget: PromptTranslationBudget,
         redaction: RedactionFilter<'_>,
+        // The same boundary in an owned form, for the reply side the outcome carries: the
+        // stream task outlives this call. `None` when the slot's redaction is off.
+        reply_filter: Option<OwnedFilter>,
     ) -> PromptTranslation;
 }
 
@@ -145,6 +153,7 @@ pub(crate) async fn translate_prompt(
     scope: PromptTranslationScope<'_>,
     budget: PromptTranslationBudget,
     redaction: RedactionFilter<'_>,
+    reply_filter: Option<OwnedFilter>,
 ) -> Result<PromptTranslation, CanonicalStreamError> {
     let (Some(translator), true) = (translator, scope.claude_slot) else {
         return Ok(PromptTranslation::Untouched);
@@ -153,7 +162,7 @@ pub(crate) async fn translate_prompt(
         return Ok(PromptTranslation::Untouched);
     }
     let outcome = translator
-        .translate(&mut parsed.items, scope, budget, redaction)
+        .translate(&mut parsed.items, scope, budget, redaction, reply_filter)
         .await;
     // The items changed under the repairs and facts `after_parse()` derived from them.
     if matches!(
@@ -204,6 +213,7 @@ mod tests {
             _scope: PromptTranslationScope<'_>,
             _budget: PromptTranslationBudget,
             redaction: RedactionFilter<'_>,
+            _reply_filter: Option<OwnedFilter>,
         ) -> PromptTranslation {
             self.calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -294,11 +304,11 @@ mod tests {
             account_id: Some("slot-1"),
         };
         // No plugin attached.
-        translate_prompt(None, &mut req, claude, budget(), None)
+        translate_prompt(None, &mut req, claude, budget(), None, None)
             .await
             .unwrap();
         // Plugin attached but switched off.
-        translate_prompt(Some(&translator), &mut req, claude, budget(), None)
+        translate_prompt(Some(&translator), &mut req, claude, budget(), None, None)
             .await
             .unwrap();
         // Switched on, but the request goes to a Codex slot.
@@ -317,6 +327,7 @@ mod tests {
                 account_id: Some("slot-1"),
             },
             budget(),
+            None,
             None,
         )
         .await
@@ -348,6 +359,7 @@ mod tests {
             claude,
             budget(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -357,6 +369,7 @@ mod tests {
             &mut req,
             claude,
             budget(),
+            None,
             None,
         )
         .await
@@ -373,6 +386,7 @@ mod tests {
             &mut req,
             claude,
             budget(),
+            None,
             None,
         )
         .await
@@ -401,7 +415,7 @@ mod tests {
         // The slot's redactor would mask something in the outbound text: nothing leaves, the
         // request continues in its original language.
         let blocks = |_: &str| true;
-        let error = translate_prompt(Some(&on), &mut req, claude, budget(), Some(&blocks))
+        let error = translate_prompt(Some(&on), &mut req, claude, budget(), Some(&blocks), None)
             .await
             .unwrap_err();
         assert_eq!(error.status, 503);

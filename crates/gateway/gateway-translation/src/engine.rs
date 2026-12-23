@@ -262,10 +262,19 @@ pub struct Request<'a> {
     /// original prompt and rejecting the request. Borrowed for the duration of the call,
     /// like `cancel`.
     pub outbound_filter: Option<OutboundFilter<'a>>,
+    /// The same boundary in an owned form, for the reply side: the response outlives this
+    /// call (the stream task keeps the handle), so the borrowed filter cannot cross.
+    /// `None` keeps the reply translation unbounded — same as a deployment whose
+    /// redaction is off.
+    pub reply_filter: Option<OwnedFilter>,
 }
 
 /// The redaction boundary a cloud provider request is shown to before it leaves.
 pub type OutboundFilter<'a> = &'a (dyn Fn(&str) -> bool + Send + Sync);
+
+/// The owned form of the same boundary for anything that outlives the call (the reply side's
+/// stream task keeps its handle). Shared by the prompt and the reply translation.
+pub type OwnedFilter = std::sync::Arc<dyn for<'x> Fn(&'x str) -> bool + Send + Sync>;
 
 /// A request after the plugin looked at it.
 #[derive(Debug)]
@@ -300,6 +309,10 @@ pub struct ReplyHandle {
     /// `remaining = 8`: attempts budgeted per request; the first failure stops the whole
     /// response-side translation.
     remaining: AtomicUsize,
+    /// The slot's data boundary for the reply direction too: a block the deployment's
+    /// redactor would mask is not sent to the provider (#4058 judges replies with the same
+    /// rule as prompts). The block then passes through untranslated.
+    redaction: Option<OwnedFilter>,
     /// Counters shared with the engine (`replies`, `reply_fallbacks`, token accounting).
     stats: Arc<ReplyStats>,
 }
@@ -343,13 +356,14 @@ impl ReplyHandle {
         let Some(translated) = self.translate(text, cancel).await else {
             return String::new();
         };
-        let trimmed = translated.trim();
-        if trimmed.is_empty() || trimmed == text {
+        // #4058's `suffix`: `trim` judges emptiness only — the segment carries the
+        // translation as it came back, not a trimmed copy.
+        if translated.trim().is_empty() || translated == text {
             return String::new();
         }
         string::lossy(&crate::annotation::segment(
             crate::annotation::SegmentKind::Zh,
-            &string::w(trimmed),
+            &string::w(&translated),
             &string::w(&crate::annotation::digest(&string::w(text))),
         ))
     }
@@ -362,6 +376,14 @@ impl ReplyHandle {
         if text.is_empty() || cancel.is_cancelled() {
             return None;
         }
+        // The slot's data boundary crosses into the provider call below (`prepare` checks
+        // the candidate through it, like the prompt side).
+        if let Some(blocks) = &self.redaction
+            && blocks(text)
+        {
+            self.stats.fallbacks.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
         self.remaining
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n > 0).then_some(n - 1)
@@ -369,6 +391,12 @@ impl ReplyHandle {
             .ok()?;
         match translate_reply_one(self, text, cancel).await {
             Ok(translated) => {
+                // A skipped block (nothing to translate) spends no attempt: the tool loop
+                // keeps its budget for the blocks that need it.
+                if translated == text {
+                    self.remaining.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
                 self.stats.replies.fetch_add(1, Ordering::Relaxed);
                 Some(translated)
             }
@@ -417,7 +445,7 @@ async fn translate_reply_one(
                 mode: Mode::EnZh,
                 answers: false,
                 split: false,
-                redaction: None,
+                redaction: handle.redaction.as_deref(),
             },
         );
         if let Ok(Current::Prompt(_)) = &fallback {
@@ -430,7 +458,7 @@ async fn translate_reply_one(
             mode,
             answers: false,
             split: false,
-            redaction: None,
+            redaction: handle.redaction.as_deref(),
         },
     )? {
         Current::Skip(_) => return Ok(text.to_owned()),
@@ -449,7 +477,7 @@ async fn translate_reply_one(
         ))
     } else {
         let key = settings.get_key()?.unwrap_or_default();
-        provider::request(
+        let translated = provider::request(
             &*handle.transport,
             provider::Call {
                 mode,
@@ -462,7 +490,21 @@ async fn translate_reply_one(
             None,
             cancel,
         )
-        .await?
+        .await?;
+        // #4058's `convert`: an `en-zh` reply (also the `english_fallback` path) gets the
+        // script conversion the settings ask for on top of the translation.
+        if handle.english_fallback {
+            string::w(&script::convert_script(
+                &string::lossy(&translated),
+                if config.mode == Mode::T2s {
+                    Script::Hant
+                } else {
+                    Script::Hans
+                },
+            ))
+        } else {
+            translated
+        }
     };
     let (restored, _numbers) = prepared.restore(&output, handle.validator)?;
     // A single-message body has exactly one slot; the restored text is the translation.
@@ -734,7 +776,9 @@ impl Engine {
         {
             self.stats.projected.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(segments, "[plugin:claude-translation] projected transcript");
-            // Projection rewrites block text in place; the item count never changes.
+            // Projection rewrites blocks in place (an echo block keeps its place as an
+            // empty text item), so the item count never changes; a mismatch would mean a
+            // bug, and dropping the projection there is still the safe side.
             if next.len() == items.len() {
                 for (item, rewritten) in items.iter_mut().zip(next) {
                     item.block = rewritten.block;
@@ -906,15 +950,32 @@ impl Engine {
         // in-flight response's direction. `echoText(before, after)` keys the echo block to
         // the slots the prompt translation changed.
         let mut outcome = outcome;
+        // #4058's `translate`: a skip (a tool-loop turn, or an already-English prompt) still
+        // keeps the reply side when the last human prompt was foreign — the human keeps
+        // reading Chinese through the tool loop. A skipped English prompt is a client-side
+        // translator at work: no reply translation for it.
+        let human_foreign =
+            config.mode == Mode::ZhEn && crate::annotation::last_prompt_foreign(&echo_before);
+        let keep_on_skip = |outcome: &Outcome| {
+            outcome.changed
+                || (human_foreign
+                    && matches!(
+                        outcome.meta.as_ref().map(|meta| meta.status),
+                        Some("no_input") | Some("tool_result") | Some("unchanged")
+                    ))
+        };
         if config.translate_replies
             && let Ok(outcome) = outcome.as_mut()
-            && outcome.changed
+            && keep_on_skip(outcome)
         {
             let echo = if config.mode == Mode::ZhEn {
                 string::lossy(&crate::annotation::echo_text(&echo_before, items))
             } else {
                 String::new()
             };
+            // The slot's data boundary the request was judged through, in its owned form:
+            // the reply direction honours it too, and the handle outlives this call.
+            let redaction = req.reply_filter.clone();
             outcome.reply = Some(Arc::new(ReplyHandle {
                 transport: Arc::clone(&self.transport),
                 validator: self.validator,
@@ -923,6 +984,7 @@ impl Engine {
                 english_fallback: config.english_fallback,
                 echo,
                 remaining: AtomicUsize::new(8),
+                redaction,
                 stats: Arc::clone(&self.reply_stats),
             }));
         }

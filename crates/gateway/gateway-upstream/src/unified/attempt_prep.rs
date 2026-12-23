@@ -867,6 +867,7 @@ impl FailoverRunner {
         native_redactor: &NativeRedactor,
         redaction_enabled: bool,
         reply_injection: &mut Option<std::sync::Arc<dyn crate::prompt_translation::ReplyInjection>>,
+        reply_filter: Option<crate::prompt_translation::OwnedFilter>,
     ) -> Result<Arc<NormalizedFlatRequest>, Step2NormalizeAbort> {
         let mut parsed = parsed_inbound
             .parse_owned(headers)
@@ -897,6 +898,7 @@ impl FailoverRunner {
             redaction_filter
                 .as_ref()
                 .map(|f| f as &(dyn Fn(&str) -> bool + Send + Sync)),
+            reply_filter,
         )
         .await
         .map_err(Step2NormalizeAbort::Translation)?;

@@ -459,16 +459,17 @@ pub(super) async fn encode_stream_events(
     mask_state: &mut GenericStreamMaskState,
 ) -> BytesMut {
     let mut out_bytes = BytesMut::new();
-    // The response side of `claude-translation` expands each event (a text block's closing
-    // segment, the echo block). The gateway's own view — usage facts, stop/error
-    // observations, the collected response for session stores — keeps seeing the original
-    // upstream events: the appended Chinese is display copy for the human, not part of the
-    // answer the gateway records. The client encoder alone sees the expanded slice.
-    // `None` keeps the prior single path.
-    let (recorded, encoded): (Vec<FlatStreamEvent>, Vec<FlatStreamEvent>) = match reply_stream {
+    // The response side of `claude-translation` expands each upstream event into a slice
+    // whose first item is the original and whose rest are the plugin's own (the Chinese
+    // segment of a closing text block, the echo block). Everything the gateway records —
+    // usage facts, stop/error observations, the collected response for session stores — and
+    // the output limiter see the original only, exactly as before the plugin: the appended
+    // Chinese is display copy for the human, never part of the recorded answer, and it must
+    // not eat into the client's output limit. The client encoder sees the whole slice.
+    // `None` keeps the prior single path untouched.
+    let expanded: Vec<Vec<FlatStreamEvent>> = match reply_stream {
         Some(stream) => {
-            let mut recorded = Vec::with_capacity(raw_events.len());
-            let mut encoded = Vec::with_capacity(raw_events.len());
+            let mut expanded = Vec::with_capacity(raw_events.len());
             for event in raw_events {
                 if limiter
                     .as_ref()
@@ -476,28 +477,13 @@ pub(super) async fn encode_stream_events(
                 {
                     break;
                 }
-                encoded.extend(stream.push(event.clone()).await);
-                recorded.push(event);
+                expanded.push(stream.push(event).await);
             }
-            (recorded, encoded)
+            expanded
         }
-        None => {
-            let mut recorded = Vec::with_capacity(raw_events.len());
-            for event in raw_events {
-                if limiter
-                    .as_ref()
-                    .is_some_and(ClientOutputLimiter::is_triggered)
-                {
-                    break;
-                }
-                recorded.push(event);
-            }
-            let same = recorded.clone();
-            (recorded, same)
-        }
+        None => raw_events.into_iter().map(|ev| vec![ev]).collect(),
     };
-    // The gateway's facts and collected response, from the original events.
-    for event in recorded {
+    let mut emit_one = |event: FlatStreamEvent| {
         if let FlatStreamEvent::Usage(ref event_usage) = event {
             usage.merge_from(event_usage);
         }
@@ -513,41 +499,56 @@ pub(super) async fn encode_stream_events(
             }
         }
         if let Some(collector) = collector.as_mut() {
-            collector.push(event);
+            collector.push(event.clone());
         }
-    }
-    let mut emit_one = |event: FlatStreamEvent| {
         let _ = encoder.encode(event, &mut out_bytes);
     };
 
-    for mut event in encoded {
+    for events in expanded {
         if limiter
             .as_ref()
             .is_some_and(ClientOutputLimiter::is_triggered)
         {
             break;
         }
-        let mut pre_flushed = Vec::new();
-        restorer.restore_stream_event(&mut event, id_map, &mut pre_flushed);
-        let mut masked = Vec::new();
-        for flushed in pre_flushed {
-            mask_state.process_event(flushed, &mut masked);
+        // The restoration and masking pipelines are stateful: every original runs them
+        // exactly once, together with the plugin's own events so their text keeps the same
+        // mappings. The first (original) masked result then feeds the limiter and the
+        // recording path; the whole masked slice feeds the encoder.
+        let mut masked_slice: Vec<Vec<FlatStreamEvent>> = Vec::with_capacity(events.len());
+        for mut event in events {
+            let mut pre_flushed = Vec::new();
+            restorer.restore_stream_event(&mut event, id_map, &mut pre_flushed);
+            let mut masked = Vec::new();
+            for flushed in pre_flushed {
+                mask_state.process_event(flushed, &mut masked);
+            }
+            mask_state.process_event(event, &mut masked);
+            masked_slice.push(masked);
         }
-        mask_state.process_event(event, &mut masked);
-        if let Some(lim) = limiter.as_mut() {
-            let mut filtered = Vec::new();
+        // The original's masked result: usage, stop facts and the limiter, as before.
+        if let Some(original_masked) = masked_slice.first() {
+            if let Some(lim) = limiter.as_mut() {
+                let mut filtered = Vec::new();
+                for ev in original_masked {
+                    lim.push_event(ev.clone(), &mut filtered);
+                }
+                for ev in filtered {
+                    emit_one(ev);
+                }
+                if lim.is_triggered() {
+                    break;
+                }
+            } else {
+                for ev in original_masked {
+                    emit_one(ev.clone());
+                }
+            }
+        }
+        // The encoder sees the whole slice; only the original went through the limiter.
+        for masked in masked_slice.iter().skip(1) {
             for ev in masked {
-                lim.push_event(ev, &mut filtered);
-            }
-            for ev in filtered {
-                emit_one(ev);
-            }
-            if lim.is_triggered() {
-                break;
-            }
-        } else {
-            for ev in masked {
-                emit_one(ev);
+                emit_one(ev.clone());
             }
         }
     }
@@ -561,6 +562,9 @@ pub(super) async fn encode_stream_events(
 pub(super) async fn flush_stream_tail(
     tx: &mpsc::Sender<Bytes>,
     tail_events: Vec<FlatStreamEvent>,
+    // The `claude-translation` tail (the last block's Chinese segment): display copy the
+    // encoder emits but the limiter, usage and the collected response never see.
+    reply_tail: Vec<FlatStreamEvent>,
     restorer: &mut SseRedactionRestorer,
     limiter: &mut Option<ClientOutputLimiter>,
     encoder: &mut dyn ClientStreamEncoder,
@@ -579,6 +583,8 @@ pub(super) async fn flush_stream_tail(
             .as_ref()
             .is_some_and(ClientOutputLimiter::is_triggered)
     {
+        // The upstream tail runs the plain path (no plugin expansion); the reply tail is
+        // display copy: encode-only, never limited or recorded.
         let tail_bytes = encode_stream_events(
             tail_events,
             None,
@@ -594,6 +600,26 @@ pub(super) async fn flush_stream_tail(
             mask_state,
         )
         .await;
+        let reply_bytes = if reply_tail.is_empty() {
+            BytesMut::new()
+        } else {
+            encode_stream_events(
+                reply_tail,
+                None,
+                restorer,
+                &mut None,
+                encoder,
+                &mut FlatUsage::default(),
+                &mut None,
+                &mut false,
+                &mut false,
+                &mut None,
+                id_map,
+                mask_state,
+            )
+            .await
+        };
+        let tail_bytes: BytesMut = tail_bytes.iter().copied().chain(reply_bytes).collect();
         if !tail_bytes.is_empty() {
             let frozen = tail_bytes.freeze();
             if let Some(tap) = debug_resp_tap.as_deref_mut() {
@@ -1366,6 +1392,9 @@ pub(super) struct RawSseFastPathInput<'a> {
     pub(super) native_handoff_v1: bool,
     pub(super) log_cfg: ResolvedRequestLog,
     pub(super) cc_identity: Option<&'a Arc<CcIdentity>>,
+    /// The `claude-translation` reply side is attached: the fast path cannot inject the
+    /// bilingual segments (it re-emits upstream bytes verbatim), so the IR path runs.
+    pub(super) reply_translation: bool,
 }
 
 pub(super) struct BuiltRawSseProcessor {
@@ -1396,6 +1425,7 @@ pub(super) fn try_build_raw_sse_processor(
         .unwrap_or(0);
     let raw_sse_eligible = input.inbound_proto == WireProtocol::Anthropic
         && input.upstream_is_sse
+        && !input.reply_translation
         && matches!(
             input.target_channel,
             TargetChannel::CcNativeCrag

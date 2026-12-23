@@ -203,22 +203,24 @@ fn untouched(text: &[u16]) -> Stripped {
 /// path; the value is JSON-encoded as the string it is (a `TypedAnswer`'s value is the
 /// answer text, like #4058's `typedAnswers` values).
 fn binding(path: &SlotPath, value: &[u16]) -> String {
+    // `JSON.stringify([slot.path, slot.value])` — built with a real serialiser so every
+    // quote, newline or control code in the value escapes exactly like the original.
     let value = string::lossy(value);
     let path_json = match path {
-        SlotPath::Text { index } => format!(r#"["text",{index}]"#),
+        SlotPath::Text { index } => serde_json::json!(["text", index]),
         // `['answer', a.index, content[a.index].tool_use_id, a.field === a.result, a.key]`
         SlotPath::Answer {
             index,
             tool_id,
             is_result,
             key,
-        } => format!(r#"["answer",{index},"{tool_id}",{is_result:?},"{key}"]"#),
+        } => serde_json::json!(["answer", index, tool_id, is_result, key]),
     };
-    digest(&w(&format!("[{path_json},\"{value}\"]")))
+    digest(&w(&serde_json::json!([path_json, value]).to_string()))
 }
 
 /// A slot of [`strip_assistant`]'s message: the text of one block, or a typed answer.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum SlotPath {
     Text {
         index: usize,
@@ -257,108 +259,32 @@ fn slots(items: &[FlatItem], start: usize, end: usize, prev: (usize, usize)) -> 
         }
     }
     // The typed answers of `typedAnswers({ messages: [previous, message] })`: #4058 looks
-    // at the last run of the two-message body, so the answer must sit in `message` with its
-    // `AskUserQuestion` call at the end of `previous`.
-    for a in typed_answer_slots(items, start, end, prev) {
-        list.push(a);
+    // at the last run of the two-message body. Reuse the prompt side's extractor — it
+    // pairs by `call_id`, matches the question definitions and never treats a chosen
+    // option as free text — over the two runs spliced together.
+    let (p_start, p_end) = prev;
+    let mut body: Vec<FlatItem> = items[p_start..p_end].to_vec();
+    body.extend_from_slice(&items[start..end]);
+    let offset = body.len() - (end - start);
+    for a in crate::prompt::typed_answers(&body) {
+        list.push(Slot {
+            path: SlotPath::Answer {
+                index: a.item.saturating_sub(offset),
+                tool_id: String::new(),
+                is_result: a.response,
+                key: string::lossy(&a.key),
+            },
+            value: a.value.clone(),
+            answer: Some(TypedAnswerRef {}),
+        });
     }
     list
 }
 
-/// The `answer` entries of [`slots`]: typed `AskUserQuestion` answers inside the run
-/// `[start, end)` whose call closed the previous run `prev`.
-fn typed_answer_slots(
-    items: &[FlatItem],
-    start: usize,
-    end: usize,
-    prev: (usize, usize),
-) -> Vec<Slot> {
-    // Mirror `typedAnswers`: the run must be a user turn preceded by an assistant turn
-    // whose trailing items are the `AskUserQuestion` call(s).
-    if start >= end || items[start].role != FlatRole::User {
-        return Vec::new();
-    }
-    let (p_start, p_end) = prev;
-    if p_start >= p_end || items[p_start].role != FlatRole::Assistant {
-        return Vec::new();
-    }
-    let ask_calls: Vec<(usize, &str)> = items[p_start..p_end]
-        .iter()
-        .enumerate()
-        .filter_map(|(i, it)| match &it.block {
-            FlatBlock::ToolCall { name, .. } => Some((i, name.as_str())),
-            _ => None,
-        })
-        .collect();
-    let mut out = Vec::new();
-    for (i, item) in items[start..end].iter().enumerate() {
-        let FlatBlock::ToolResult {
-            call_id,
-            output_text,
-            is_error,
-            ..
-        } = &item.block
-        else {
-            continue;
-        };
-        // #4058 only accepts an explicit JSON answer object with the call right before it.
-        if call_id.is_empty() || *is_error || !output_text.starts_with('{') {
-            continue;
-        }
-        let Some((key, value, is_result)) = answer_field(output_text) else {
-            continue;
-        };
-        // The call this result answers must be an `AskUserQuestion` (the JS pairs by
-        // tool_use_id against the call items of `previous`).
-        if !ask_calls.iter().any(|(_, name)| *name == ANSWER_TOOL) {
-            continue;
-        }
-        out.push(Slot {
-            path: SlotPath::Answer {
-                index: i,
-                tool_id: call_id.clone(),
-                is_result,
-                key,
-            },
-            value,
-            answer: Some(TypedAnswerRef { item: start + i }),
-        });
-    }
-    out
-}
-
-const ANSWER_TOOL: &str = "AskUserQuestion";
-
 /// Marks a slot as a typed answer inside [`slots`]; the rewritten `ToolResult` body is
-/// written back by [`replace_user`] without a separate reference.
+/// written back by [`replace_user`] from the slot's path alone.
 #[derive(Clone, Copy, Debug)]
-struct TypedAnswerRef {
-    #[allow(dead_code)]
-    item: usize,
-}
-
-/// `{ response }` / `{ answers: [{ label }] }`: the answer a human typed into the paired
-/// `AskUserQuestion` call, as (key, value, is_result). #4058's `typedAnswers` extracts the
-/// same fields; here the whole `output_text` is re-serialised after replacement.
-fn answer_field(output_text: &str) -> Option<(String, JsString, bool)> {
-    use vm2_jscompat::json;
-    let Ok(value) = json::parse(output_text) else {
-        return None;
-    };
-    // `response: '<label>'` — the single-choice answer.
-    if let Some(response) = value.get_str("response") {
-        return Some((String::from("response"), response.to_vec(), true));
-    }
-    // `answers: [{ label: '<label>' }]` — a multi-choice or typed answer.
-    if let Some(answers) = value.get_array("answers") {
-        for answer in answers {
-            if let Some(label) = answer.get_str("label") {
-                return Some((String::from("answers.label"), label.to_vec(), false));
-            }
-        }
-    }
-    None
-}
+struct TypedAnswerRef {}
 
 /// `stripAssistant(message)`: remove verified segments from a text-block run. Returns the
 /// rewritten run and any echoed English. The IR has no string `content`; string and array
@@ -406,13 +332,19 @@ fn strip_assistant(
         }
         found += r.found;
         echoes.extend(r.echoes);
-        // An injected echo block disappears entirely; a display segment leaves its original.
-        if !r.text.is_empty() {
-            content.push(FlatItem {
-                block: FlatBlock::text(string::lossy(&r.text)),
-                ..item.clone()
-            });
-        }
+        // An injected echo block disappears; the flat-item interface cannot shorten the
+        // array, so the block keeps its place as an empty text item (#4058 deletes it from
+        // the message content — on the wire an empty text block is the same silence). A
+        // display segment leaves the original text behind.
+        let text = if r.text.is_empty() {
+            JsString::new()
+        } else {
+            r.text.clone()
+        };
+        content.push(FlatItem {
+            block: FlatBlock::text(string::lossy(&text)),
+            ..item.clone()
+        });
     }
     if found == 0 || content.is_empty() {
         return None;
@@ -457,7 +389,8 @@ pub fn project(items: &[FlatItem]) -> Option<(Vec<FlatItem>, usize, usize)> {
             i = end;
             continue;
         };
-        // `replaceUser(prev, r.echoes, next[i-2])`
+        // `replaceUser(prev, r.echoes, next[i-2])`: the user turn keeps its length (only
+        // block text changes), so both rewrites are in-place and the indexes hold.
         if !r.echoes.is_empty() {
             let (p_start, p_end) = run_bounds(&next, start.saturating_sub(1));
             if p_start < p_end && next[p_start].role == FlatRole::User {
@@ -465,22 +398,25 @@ pub fn project(items: &[FlatItem]) -> Option<(Vec<FlatItem>, usize, usize)> {
                 if let Some((message, replaced)) =
                     replace_user(&next, p_start, p_end, (pp_start, pp_end), &r.echoes)
                 {
-                    let delta = message.len() as i64 - (p_end - p_start) as i64;
-                    next.splice(p_start..p_end, message);
-                    prompts += replaced;
-                    // The assistant run moved by the length delta of the user run.
-                    let (s, e) = (start as i64 + delta, end as i64 + delta);
-                    next.splice(s as usize..e as usize, content);
-                    segments += r.found;
-                    i = e as usize;
-                    continue;
+                    // The rewrite keeps the run's item count; write blocks in place.
+                    if message.len() == p_end - p_start {
+                        for (item, rewritten) in next[p_start..p_end].iter_mut().zip(message) {
+                            item.block = rewritten.block;
+                        }
+                        prompts += replaced;
+                    }
                 }
             }
         }
-        let len = content.len();
-        next.splice(start..end, content);
+        // The assistant run keeps its length too (an echo block stays as an empty text
+        // item), so this too is an in-place block swap.
+        if content.len() == end - start {
+            for (item, rewritten) in next[start..end].iter_mut().zip(content) {
+                item.block = rewritten.block;
+            }
+        }
         segments += r.found;
-        i = start + len;
+        i = end;
     }
     Some((next, segments, prompts))
 }
@@ -555,9 +491,20 @@ fn replace_user(
             continue;
         };
         if slot.answer.is_some() {
-            // `content[i] = { ...content[i], content: JSON.stringify(answer.result) }`
-            if let FlatBlock::ToolResult { output_text, .. } = &mut item.block {
-                *output_text = string::lossy(&text);
+            // `answer.field[answer.key] = text` then `JSON.stringify(answer.result)`: the
+            // answer slot replaces one field of the result object, never the whole body.
+            if let FlatBlock::ToolResult { output_text, .. } = &mut item.block
+                && let Ok(vm2_jscompat::json::Value::Object(mut result)) =
+                    vm2_jscompat::json::parse(output_text)
+            {
+                let key = match &slot.path {
+                    SlotPath::Answer { key, .. } => w(key),
+                    _ => JsString::new(),
+                };
+                result.set_units(key.clone(), vm2_jscompat::json::Value::String(text));
+                *output_text = string::lossy(&vm2_jscompat::json::stringify(
+                    &vm2_jscompat::json::Value::Object(result),
+                ));
             }
         } else {
             item.block = FlatBlock::text(string::lossy(&text));
@@ -593,11 +540,11 @@ pub fn echo_text(before: &[FlatItem], after: &[FlatItem]) -> JsString {
     }
     let mut out = JsString::new();
     for (slot, to_slot) in from.iter().zip(&to) {
-        let changed = slot.value != to_slot.value
-            && binding(&slot.path, &slot.value) == binding(&to_slot.path, &to_slot.value);
+        // #4058 compares the path only (`JSON.stringify(slot.path) === JSON.stringify(to[i].path)`)
+        // and requires the value to have changed; the echo is keyed by the binding of the
+        // *original* (Chinese) slot, so the next request finds the English by that address.
+        let changed = slot.value != to_slot.value && slot.path == to_slot.path;
         if changed {
-            // The echo is keyed by the binding of the *original* (Chinese) slot: the next
-            // request finds the English by that same address.
             out.extend_from_slice(&segment(
                 SegmentKind::En,
                 to_slot.value.as_slice(),
@@ -798,8 +745,10 @@ mod tests {
         assert_eq!(prompts, 1, "the user turn gets its English back");
         // The user turn now reads the English Claude worked in.
         assert_eq!(text_of(&next[0]), "Hello");
-        // The echo block disappeared from the assistant run; the answer stayed.
-        assert_eq!(text_of(&next[1]), "The answer.");
+        // The echo block keeps its place as an empty text item (the flat-item interface
+        // cannot shorten the array); the answer stayed.
+        assert_eq!(text_of(&next[1]), "");
+        assert_eq!(text_of(&next[2]), "The answer.");
     }
 
     #[test]
@@ -834,4 +783,29 @@ mod tests {
             _ => panic!("text block"),
         }
     }
+    #[test]
+    fn echo_text_keys_the_segment_by_the_original_binding() {
+        // The trailing user turn: Chinese before, English after. `echoText` produces one
+        // `en` segment keyed by the *original* slot's binding — the same address the next
+        // request's `replaceUser` looks the English up by.
+        let before = vec![FlatItem::user_text(0, "你好")];
+        let after = vec![FlatItem::user_text(0, "Hello")];
+        let echo = echo_text(&before, &after);
+        let echo = string::lossy(&echo);
+        assert!(echo.starts_with("\n\n〔vm2api:en:"), "an echo segment: {echo}");
+        // Round trip: the transcript the client would store (user Chinese, assistant echo)
+        // projects back to the English.
+        let binding = digest(&w("[[\"text\",0],\"你好\"]"));
+        let items = vec![
+            FlatItem::user_text(0, "你好"),
+            FlatItem::assistant_text(1, echo.clone()),
+        ];
+        let (next, segments, prompts) = project(&items).expect("the echo verifies");
+        assert_eq!(segments, 1);
+        assert_eq!(prompts, 1);
+        assert_eq!(text_of(&next[0]), "Hello");
+        assert_eq!(text_of(&next[1]), "");
+        let _ = binding;
+    }
+
 }

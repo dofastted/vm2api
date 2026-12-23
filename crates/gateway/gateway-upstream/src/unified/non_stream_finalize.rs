@@ -255,8 +255,36 @@ impl FailoverRunner {
         &self,
         mut native: gateway_proto::wire::anthropic::NativeAnthropicMessageResult,
         cancel_state: &mut ClientCancelDropState,
+        reply_injection: Option<&std::sync::Arc<dyn crate::prompt_translation::ReplyInjection>>,
         args: NativeAnthropicFinalizeArgs<'_>,
     ) -> RenderedClientResponse {
+        // The response side of `claude-translation`: the native passthrough keeps its raw
+        // Anthropic body, so the segments are appended to the content blocks directly —
+        // display copy only, never touching usage or the gateway's records.
+        if let Some(reply) = reply_injection
+            && let Ok(mut body) = serde_json::from_slice::<Value>(&native.body_bytes)
+            && let Some(Value::Array(content)) = body.get_mut("content")
+        {
+            for block in content.iter_mut() {
+                let Some(obj) = block.as_object_mut() else { continue };
+                if obj.get("type").and_then(Value::as_str) != Some("text") {
+                    continue;
+                }
+                let has_citations = obj
+                    .get("citations")
+                    .is_some_and(|c| c.as_array().is_some_and(|a| !a.is_empty()));
+                let empty = Value::String(String::new());
+                let text = obj.get("text").unwrap_or(&empty).as_str().unwrap_or("");
+                if has_citations || text.is_empty() {
+                    continue;
+                }
+                let tail = reply.suffix(text, false).await;
+                if !tail.is_empty() {
+                    obj.insert("text".to_owned(), Value::String(format!("{text}{tail}")));
+                }
+            }
+            native.body_bytes = Bytes::from(serde_json::to_vec(&body).unwrap_or_default());
+        }
         let NativeAnthropicFinalizeArgs {
             ctx,
             parsed_inbound,

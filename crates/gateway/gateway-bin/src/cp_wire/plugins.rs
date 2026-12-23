@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use gateway_translation::{
     cancel::Cancel,
     config::PLUGIN_ID as TRANSLATION_PLUGIN_ID,
-    engine::{Engine, OutboundFilter, Request},
+    engine::{Engine, OutboundFilter, OwnedFilter, Request},
     plugin::{
         Plugin as TranslationPlugin, PluginError as TranslationError, Stored,
         World as TranslationWorld,
@@ -728,6 +728,7 @@ impl PromptTranslator for GatewayPromptTranslator {
         scope: PromptTranslationScope<'_>,
         budget: PromptTranslationBudget,
         redaction: RedactionFilter<'_>,
+        reply_filter: Option<OwnedFilter>,
     ) -> PromptTranslation {
         // Nothing around Step 2 enforces the request's deadline, so the engine is given it and
         // stops there by itself; the token covers a cancellation of this future only.
@@ -754,6 +755,7 @@ impl PromptTranslator for GatewayPromptTranslator {
                     api_key_id: scope.api_key_id,
                     account_id: scope.account_id,
                     outbound_filter,
+                    reply_filter,
                 },
             )
             .await;
@@ -1216,7 +1218,7 @@ mod translation_tests {
         let mut items = [gateway_ir::FlatItem::user_text(0, "继续")];
         let began = tokio::time::Instant::now();
         let outcome = stalled(config.clone(), "fixture-key")
-            .translate(&mut items, scope, budget, None)
+            .translate(&mut items, scope, budget, None, None)
             .await;
         assert_eq!(outcome, PromptTranslation::Untouched);
         assert_eq!(text_of(&items[0]), "继续");
@@ -1232,7 +1234,7 @@ mod translation_tests {
             ..config
         };
         let outcome = stalled(strict, "fixture-key")
-            .translate(&mut items, scope, budget, None)
+            .translate(&mut items, scope, budget, None, None)
             .await;
         assert_eq!(
             outcome,
@@ -1262,7 +1264,9 @@ mod translation_tests {
         let translator = GatewayPromptTranslator(engine);
         assert!(!translator.enabled());
         let mut items = [gateway_ir::FlatItem::user_text(0, "继续")];
-        let outcome = translator.translate(&mut items, scope, budget, None).await;
+        let outcome = translator
+            .translate(&mut items, scope, budget, None, None)
+            .await;
         assert_eq!(outcome, PromptTranslation::Untouched);
         assert_eq!(text_of(&items[0]), "继续");
     }

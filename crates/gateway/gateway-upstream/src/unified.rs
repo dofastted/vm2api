@@ -1655,6 +1655,14 @@ impl FailoverRunner {
                 let mut reply_injection: Option<
                     std::sync::Arc<dyn crate::prompt_translation::ReplyInjection>,
                 > = None;
+                // The reply side of the plugin outlives this call (the stream task holds
+                // the handle), so the slot's data boundary crosses in an owned form: a
+                // cloned redactor behind an `Arc`.
+                let reply_filter = redaction_enabled.then(|| {
+                    let redactor = native_redactor.clone();
+                    std::sync::Arc::new(move |text: &str| redactor.would_redact(text))
+                        as std::sync::Arc<dyn for<'a> Fn(&'a str) -> bool + Send + Sync>
+                });
                 match self
                     .normalize_and_materialize_request(
                         &parsed_inbound,
@@ -1667,6 +1675,7 @@ impl FailoverRunner {
                         &native_redactor,
                         redaction_enabled,
                         &mut reply_injection,
+                        reply_filter,
                     )
                     .await
                 {

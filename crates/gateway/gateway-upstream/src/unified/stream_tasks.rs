@@ -1691,6 +1691,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         if flush_stream_tail(
             &tx,
             Vec::new(),
+            Vec::new(),
             &mut restorer,
             &mut client_output_limiter,
             encoder.as_mut(),
@@ -1774,15 +1775,16 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 col.set_usage_iterations(Some(owned));
             }
         }
-        // The reply side's last open block: its Chinese segment rides ahead of the tail.
-        // The segment is display copy for the human, so it stays out of the collected
-        // response (the English already went through the live path).
-        if let Some(stream) = reply_stream.as_mut() {
-            tail_evs.splice(0..0, stream.flush().await);
-        }
+        // The reply side's last open block: its Chinese segment rides ahead of the tail,
+        // as display copy the limiter and the collected response never see.
+        let reply_tail = match reply_stream.as_mut() {
+            Some(stream) => stream.flush().await,
+            None => Vec::new(),
+        };
         if flush_stream_tail(
             &tx,
             tail_evs,
+            reply_tail,
             &mut restorer,
             &mut client_output_limiter,
             encoder.as_mut(),
