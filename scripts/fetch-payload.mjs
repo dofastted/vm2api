@@ -179,8 +179,8 @@ function matches(buf, file) {
   return buf !== null && buf.length === file.size && sha256(buf) === file.sha256
 }
 
-// OS-only installs copy this script alone. Load the runtime's bounded tar reader
-// and signature/ELF verifier only for releases that actually contain CRAG.
+// OS-only installs copy this script alone. Load the bounded tar reader and
+// signature/ELF verifier only for releases that actually contain CRAG.
 async function verifyCragArchives(manifest, files, source) {
   const trees = new Map()
   for (const arch of ['amd64', 'arm64']) {
@@ -191,8 +191,7 @@ async function verifyCragArchives(manifest, files, source) {
     if (!flat.length && !archives.length) continue
     if (archives.length !== 1 || archives[0].asset !== archive || archives[0].size > 512 * 1024 * 1024)
       throw new Error(`Missing or invalid ${archive}`)
-    const { extractCragArchive } = await import('../legacy/node/src/lib/admin/kernel-catalog.mjs')
-    const { verifyCragV2Tree } = await import('../legacy/node/src/lib/vm/wrap-cli-runtime.mjs')
+    const { extractCragArchive, verifyCragV2Tree } = await import('./lib/crag-package.mjs')
     const stage = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-crag-'))
     try {
       await pipeline(fs.createReadStream(source(archives[0])), createGunzip(), ...extractCragArchive(stage, archive))
@@ -200,8 +199,7 @@ async function verifyCragArchives(manifest, files, source) {
       if (!SHA256_RE.test(auth?.issuer_public_key_id) || !SHA256_RE.test(auth?.payload_key_id))
         throw new Error('Missing CRAG issuer or payload key pin')
       const options = {
-        arch, allowUnbundledStore: false,
-        expectedIssuerPublicKeyId: auth.issuer_public_key_id, expectedPayloadKeyId: auth.payload_key_id,
+        arch, expectedIssuerPublicKeyId: auth.issuer_public_key_id, expectedPayloadKeyId: auth.payload_key_id,
       }
       const result = verifyCragV2Tree(stage, options)
       if (!result.ok) throw new Error(`${archive}: ${result.code}`)

@@ -106,6 +106,7 @@ jobs:
               - 'share/**'
               - 'scripts/docker-entrypoint.sh'
               - 'scripts/fetch-payload.mjs'
+              - 'scripts/lib/crag-package.mjs'
               - 'legacy/scripts/seed-crag.mjs'
               - 'test/deploy/**'
               - '.github/workflows/test.yml'

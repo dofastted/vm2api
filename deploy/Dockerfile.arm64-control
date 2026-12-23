@@ -57,13 +57,9 @@ RUN pnpm build && node scripts/compress-dist.mjs
 
 FROM --platform=linux/arm64 ${NODE_IMAGE} AS payload
 WORKDIR /src
-COPY package.json package-lock.json ./
-RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
-COPY legacy/node/src ./legacy/node/src
-COPY config ./config
 COPY deploy/payload.json deploy/payload.json
 COPY scripts/fetch-payload.mjs scripts/fetch-payload.mjs
-COPY scripts/panel-upgrade.sh scripts/panel-upgrade.sh
+COPY scripts/lib/crag-package.mjs scripts/lib/crag-package.mjs
 RUN node scripts/fetch-payload.mjs --dest /payload --skip-os --crag-arch all
 
 # Native CLI only for local ARM slots; the portable x86 payload stays untouched.
