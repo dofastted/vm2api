@@ -284,6 +284,12 @@ pub fn account_platform(account: Option<&JsonValue>) -> &'static str {
     vm2_review::jev::scope::scope_platform_of(account.map(to_js).as_ref())
 }
 
+/// Compute the exact `refusal_guards` fingerprint used by `vm2-risk::gate::remember_refusal`.
+pub(crate) fn compute_refusal_guard_fingerprint(inbound_json: &JsonValue) -> String {
+    let inbound_js = to_js(inbound_json);
+    vm2_review::refusal::refusal_fingerprint(None, Some(&inbound_js))
+}
+
 fn to_js(v: &JsonValue) -> JsValue {
     // The ingress parser has already validated JSON. Preserve JS numeric
     // conversion and property ordering without rendering and parsing it again.

@@ -652,6 +652,10 @@ pub struct RememberRefusalOutcome {
     pub disposition: Option<Disposition>,
 }
 
+/// Default provisional TTL (2h) for heuristic upstream `stop_reason="refusal"` hits so a single
+/// transient false positive does not permanently lock a prompt globally.
+pub const PROVISIONAL_REFUSAL_TTL_MS: i64 = 2 * 60 * 60 * 1000;
+
 /// handle-protocol.mjs:1284 `rememberRefusal(...)`.
 pub async fn remember_refusal(
     writer: &RiskWriter,
@@ -681,6 +685,12 @@ pub async fn remember_refusal(
         let n = js::number(js::path(Some(input.result), &["policy", "refusalTtlMs"]));
         if n.is_nan() { 0.0 } else { n }
     };
+    let is_stop_reason_refusal = js::as_str(get(Some(input.result), "stopReason"))
+        .or_else(|| js::as_str(get(input.log_bag, "stop_reason")))
+        .is_some_and(|sr| {
+            let s = rs(sr);
+            s.to_ascii_lowercase().starts_with("refusal")
+        });
     let now = writer.store().now_ms();
     let model = js::or(
         get(Some(req.body()), "model"),
@@ -690,6 +700,15 @@ pub async fn remember_refusal(
         get(input.log_bag, "error_message"),
         js::path(Some(input.result), &["body", "error", "message"]),
     );
+    let expires_at = Some(iso_from_ms(
+        now + if ttl > 0.0 {
+            ttl as i64
+        } else if content_refusal && is_stop_reason_refusal {
+            PROVISIONAL_REFUSAL_TTL_MS
+        } else {
+            REFUSAL_GUARD_TTL_MS
+        },
+    ));
     let remembered = writer
         .guard_remember(RememberInput {
             fingerprint: fingerprint.clone(),
@@ -700,13 +719,7 @@ pub async fn remember_refusal(
                 .map(str::to_string),
             error_message: js::truthy(error_message).then(|| rs(&js::string(error_message))),
             preview: Some(refusal_preview(req.body(), Some(req.inbound))).filter(|p| !p.is_empty()),
-            expires_at: Some(iso_from_ms(
-                now + if ttl > 0.0 {
-                    ttl as i64
-                } else {
-                    REFUSAL_GUARD_TTL_MS
-                },
-            )),
+            expires_at,
             signature: refusal_prompt_signature(req.inbound, req.body),
             chunk_signatures: None,
         })
