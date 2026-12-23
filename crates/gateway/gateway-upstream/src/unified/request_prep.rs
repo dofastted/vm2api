@@ -1,5 +1,7 @@
 //! Request preparation, scheduler identity, model/pool routing, prompt/cache policy, sanitizer prefix caching, and channel resolution.
 
+mod agent_summary;
+
 use super::{
     AnthropicSanitizerConfig, ApiEndpointRecord, ApiKeyAuthRecord, Arc, AttemptDraft, BTreeMap,
     BuildSegmentRecordInput, Bytes, CanonicalStreamError, ClientOrigin, ClientSystemPolicy,
@@ -96,6 +98,18 @@ pub(super) fn resolve_unified_scheduler_identity(
     // `SessionGate` FIFO serialization (matching Node `handle-protocol.mjs` / `sticky-router.mjs`)
     // so concurrent title/compaction/WebFetch/summary calls never time out behind a long main turn.
     let is_explicit_cache = resolved.session_id_source.as_deref() == Some("explicit_cache");
+    if ctx.endpoint_kind == InboundEndpointKind::AnthropicMessages
+        && !is_explicit_cache
+        && agent_summary::is_progress_label(
+            &ctx.headers,
+            inbound_body_json,
+            facts.client_origin.is_verified_official_cc(),
+        )
+    {
+        // A fresh ephemeral ID keeps the label out of the parent's FIFO and
+        // off its seat. Keep the verified parent ID to follow its account.
+        resolved.session_id_source = Some(CompactString::const_new("summary_fork"));
+    }
     let has_auxiliary_class_header = facts.client_origin.is_verified_official_cc()
         && ctx
             .headers

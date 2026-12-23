@@ -453,7 +453,7 @@ function scheduler(v: VendorId): SettingPage {
         N('排队上限', p('queue_max'), '个', g ? 0 : 1, g ? 64 : 999),
         SEC('最长等待', p('queue_timeout_ms'), g ? 100 : 0, 600000),
       ]),
-      G('套餐容量', [CAPACITY_TABLE], '单独改过的账号不受影响。'),
+      G('套餐容量', [CAPACITY_TABLE], '单独改过的账号保留自己的上限。'),
       a &&
         G(
           '用量上限',
@@ -590,7 +590,7 @@ function scheduler(v: VendorId): SettingPage {
         G('用量保护', [
           S('5 小时上限生效', 'quota.block_on_5h'),
           S('每周上限生效', 'quota.block_on_7d'),
-          PCT('老会话可超出用量上限', 'quota.gate_overshoot', 0, 10),
+          PCT('老会话用量可超出', 'quota.gate_overshoot', 0, 10),
           S('不把额度用到底', 'quota.exhaustion_guard'),
           PCT('到此不接新会话', 'quota.exhaustion_guard_new_session', 50, 99, {
             needs: 'quota.exhaustion_guard',

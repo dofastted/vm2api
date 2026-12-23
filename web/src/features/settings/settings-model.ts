@@ -286,6 +286,17 @@ export function displayValue(row: SettingRow, value: unknown): string {
 
 export type CapacityPresetId = 'standard' | 'high_concurrency'
 
+/** 老会话可超出几个和选哪一套无关：切换时不动它，比较时也不看它。 */
+const NOT_IN_PRESET = 'sticky_overflow'
+const presetPart = (table: CapacityTable | null) =>
+  table &&
+  Object.fromEntries(
+    Object.entries(table).map(([plan, { [NOT_IN_PRESET]: _, ...row }]) => [
+      plan,
+      row,
+    ])
+  )
+
 const isCapacity = (path: string) => path.startsWith(`${CAPACITY_ROOT}.`)
 
 /** 接口返回的整家数据，draft 有改动的格子换成新值。 */
@@ -323,9 +334,9 @@ export function currentPreset(
   draft: Draft,
   v: VendorId
 ): CapacityPresetId | 'custom' {
-  const now = capacityTable(docs, v, draft)
+  const now = presetPart(capacityTable(docs, v, draft))
   const hit = (['standard', 'high_concurrency'] as const).find((preset) =>
-    sameValue(presetTable(docs, v, preset), now)
+    sameValue(presetPart(presetTable(docs, v, preset)), now)
   )
   return hit ?? 'custom'
 }
@@ -338,7 +349,7 @@ export function withPreset(
 ): Draft {
   let next = draft
   for (const [plan, row] of Object.entries(
-    presetTable(docs, v, preset) ?? {}
+    presetPart(presetTable(docs, v, preset)) ?? {}
   )) {
     for (const [field, value] of Object.entries(row)) {
       const path = `${CAPACITY_ROOT}.${plan}.${field}`

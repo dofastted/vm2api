@@ -591,12 +591,35 @@ describe('plan capacity', () => {
     expect(currentPreset(docs, {}, 'google')).toBe('custom')
   })
 
+  it('leaves the overflow column alone when switching presets', () => {
+    const row = (n: number, sticky_overflow: number) => ({
+      openai_plus: plan(n, { sticky_overflow }),
+    })
+    const docs = docsOf({
+      capacity_defaults: row(3, 0),
+      capacity_presets: {
+        openai: { standard: row(3, 1), high_concurrency: row(6, 1) },
+      },
+    })
+    const overflow = 'capacity_defaults.openai_plus.sticky_overflow'
+    // 已保存的 0 不算自定义，切换后也还是 0。
+    expect(currentPreset(docs, {}, 'openai')).toBe('standard')
+    const high = withPreset({}, docs, 'openai', 'high_concurrency')
+    expect(currentPreset(docs, high, 'openai')).toBe('high_concurrency')
+    expect(
+      buildRequests(docs, high, 'openai').capacity?.capacity_defaults
+    ).toEqual(row(6, 0))
+    // 还没保存的改动也留着。
+    const edited = edit(docs, 'openai', { [overflow]: 4 })
+    expect(withPreset(edited, docs, 'openai', 'standard')).toEqual(edited)
+  })
+
   it('reports what applying to accounts really did', () => {
     expect(
       applySummary('openai', { updated: 3, skipped: 1, failed: 0 })
     ).toEqual({
       ok: true,
-      text: '更新了 3 个 OpenAI 账号，1 个单独改过的保持不变。',
+      text: '已同步 3 个 OpenAI 账号，1 个单独改过的保留自己的上限。',
     })
     expect(
       applySummary('google', {
@@ -607,7 +630,7 @@ describe('plan capacity', () => {
       })
     ).toEqual({
       ok: false,
-      text: '更新了 2 个 Google 账号，1 个没有更新，本地宿主还在用原来的容量。',
+      text: '已同步 2 个 Google 账号，1 个没有同步，本地宿主没有同步。',
     })
   })
 })

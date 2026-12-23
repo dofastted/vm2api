@@ -42,6 +42,22 @@ pub fn write_error_as(
     err: &CanonicalStreamError,
 ) -> RenderedClientResponse {
     let is_ctx = err.is_context_length_exceeded || is_context_length_exceeded_message(&err.message);
+    render_error(inbound_proto, err, is_ctx)
+}
+
+/// Preserve model-authored text even when it mentions a context limit.
+pub fn write_error_verbatim(
+    inbound_proto: WireProtocol,
+    err: &CanonicalStreamError,
+) -> RenderedClientResponse {
+    render_error(inbound_proto, err, false)
+}
+
+fn render_error(
+    inbound_proto: WireProtocol,
+    err: &CanonicalStreamError,
+    is_ctx: bool,
+) -> RenderedClientResponse {
     let raw_status = if is_ctx {
         StatusCode::BAD_REQUEST
     } else {

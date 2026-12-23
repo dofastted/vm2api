@@ -7,6 +7,22 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+// Host-managed Gemini nodes stay in initializing until their first successful model test.
+pub(crate) fn seed_gemini_model_test(
+    engine: &scheduler_core::SchedulerEngine,
+    node_key: &str,
+    model: &str,
+) {
+    let result = engine.observe_health(scheduler_proto::HealthObserveRequest {
+        node_key: node_key.into(),
+        source: "model_test".into(),
+        http_status: Some(200),
+        raw_json: Some(serde_json::json!({"model": model})),
+        ..Default::default()
+    });
+    assert!(result.ok, "Gemini model test for {node_key}: {result:?}");
+}
+
 pub(crate) struct TempDir {
     pub(crate) path: PathBuf,
 }
