@@ -110,8 +110,21 @@ fn first(v: &Value, keys: &[&str]) -> String {
         .replace(['-', ' '], "_")
 }
 
+/// A Premium seat of a Claude Team plan. Keep in sync with `teamSeat` in web/src/lib/vm-status.ts.
+pub fn premium_seat(seat: &str) -> bool {
+    let mut parts = seat.split('_');
+    seat == "team_tier_1"
+        || (parts.next() == Some("team")
+            && parts.next_back() == Some("premium")
+            && parts.all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            }))
+}
+
 /// A Team Premium seat on the verified profile of a raw record or a summary.
-/// Keep in sync with `teamSeat` in web/src/lib/vm-status.ts.
 fn team_premium(vm: &Value) -> bool {
     let claude = &vm["claude"];
     let verified = vm
@@ -130,8 +143,7 @@ fn team_premium(vm: &Value) -> bool {
     let Some(profile) = verified.filter(|p| p["subscription_type"] == "team") else {
         return false;
     };
-    let seat = profile["seat_tier"].as_str().unwrap_or_default();
-    seat == "team_tier_1" || (seat.starts_with("team_") && seat.ends_with("_premium"))
+    profile["seat_tier"].as_str().is_some_and(premium_seat)
 }
 
 pub fn claude_key(vm: &Value, account: Option<&Value>) -> &'static str {
