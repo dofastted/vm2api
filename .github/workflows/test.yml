@@ -337,13 +337,43 @@ jobs:
     if: *rust-required
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: vm2api
+          # Parallel fixtures create and drop entire schemas in one transaction.
+          POSTGRES_INITDB_ARGS: --set=max_locks_per_transaction=256
+        ports:
+          - 5432:5432
+        options: >-
+          --tmpfs /var/lib/postgresql
+          --health-cmd="pg_isready -U postgres -d vm2api"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
     steps:
       - *rust-checkout
       - *rust-merge
       - uses: dtolnay/rust-toolchain@1.98.0
       - *rust-cache
-      - run: cargo test --workspace --locked
-        env: *rust-env
+      - name: Rust workspace tests with PostgreSQL 18
+        env:
+          RUSTUP_TOOLCHAIN: '1.98.0'
+          # The process-exit quota fixture requires a postgres@127.0.0.1 URL.
+          TEST_PG_URL: postgres://postgres@127.0.0.1:5432/vm2api?password=testpass
+        run: |
+          export VM2API_TEST_PG_URL="${TEST_PG_URL:?}"
+          psql "$TEST_PG_URL" -X -c 'SELECT version()'
+          cargo test --workspace --locked
+          # These tests explicitly opt out even when a database is available.
+          cargo test --workspace --locked --lib -- --ignored \
+            cp_wire::panelwb::tests::price_pg_ \
+            auth::request_quota_tests::process_exit_leaves_unknown_held_and_terminal_recoverable
+          psql "$TEST_PG_URL" -X -c "SELECT n_tup_ins AS schemas_created, n_tup_del AS schemas_dropped
+            FROM pg_stat_sys_tables WHERE relname = 'pg_namespace'"
 
   rust-gateway:
     needs: changes
