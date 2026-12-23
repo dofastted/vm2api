@@ -266,7 +266,9 @@ impl FailoverRunner {
             && let Some(Value::Array(content)) = body.get_mut("content")
         {
             for block in content.iter_mut() {
-                let Some(obj) = block.as_object_mut() else { continue };
+                let Some(obj) = block.as_object_mut() else {
+                    continue;
+                };
                 if obj.get("type").and_then(Value::as_str) != Some("text") {
                     continue;
                 }

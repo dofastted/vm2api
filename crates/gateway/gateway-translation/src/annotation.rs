@@ -792,7 +792,10 @@ mod tests {
         let after = vec![FlatItem::user_text(0, "Hello")];
         let echo = echo_text(&before, &after);
         let echo = string::lossy(&echo);
-        assert!(echo.starts_with("\n\n〔vm2api:en:"), "an echo segment: {echo}");
+        assert!(
+            echo.starts_with("\n\n〔vm2api:en:"),
+            "an echo segment: {echo}"
+        );
         // Round trip: the transcript the client would store (user Chinese, assistant echo)
         // projects back to the English.
         let binding = digest(&w("[[\"text\",0],\"你好\"]"));
@@ -807,5 +810,4 @@ mod tests {
         assert_eq!(text_of(&next[1]), "");
         let _ = binding;
     }
-
 }
