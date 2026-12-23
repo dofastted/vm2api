@@ -50,7 +50,11 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
         // clears this immediately via `gemini_proxy_restored`.
         const GEMINI_PROXY_UNAVAILABLE_RETRY_MS: u64 = 600_000;
         let mut signal = Signal::account(ProxyEgress).with_message(http.error_code.clone());
-        signal.until_ms = Some(origin.observed_at_ms.saturating_add(GEMINI_PROXY_UNAVAILABLE_RETRY_MS));
+        signal.until_ms = Some(
+            origin
+                .observed_at_ms
+                .saturating_add(GEMINI_PROXY_UNAVAILABLE_RETRY_MS),
+        );
         return origin.observation(vec![signal]);
     }
     if origin.source == Source::Refresh
