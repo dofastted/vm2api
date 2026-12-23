@@ -92,6 +92,8 @@ type Draft = {
   account_rules: ClaudeTranslationRules
   adaptive_prompt: boolean
   split_prompt: boolean
+  translate_replies: boolean
+  english_fallback: boolean
 } & Record<NumberField | BudgetField, string>
 
 function toDraft(config: ClaudeTranslationConfig): Draft {
@@ -107,6 +109,8 @@ function toDraft(config: ClaudeTranslationConfig): Draft {
     account_rules: config.account_rules,
     adaptive_prompt: config.adaptive_prompt,
     split_prompt: config.split_prompt,
+    translate_replies: config.translate_replies,
+    english_fallback: config.english_fallback,
     timeout_ms: String(config.timeout_ms),
     max_retries: String(config.max_retries),
     input_price: String(config.input_price),
@@ -130,6 +134,8 @@ function toPatch(draft: Draft): ClaudeTranslationPatch {
     account_rules: draft.account_rules,
     adaptive_prompt: draft.adaptive_prompt,
     split_prompt: draft.split_prompt,
+    translate_replies: draft.translate_replies,
+    english_fallback: draft.english_fallback,
     timeout_ms: Number(draft.timeout_ms),
     max_retries: Number(draft.max_retries),
     input_price: Number(draft.input_price),
@@ -473,6 +479,17 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
         <CardContent className='space-y-3'>
           <div className='grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6'>
             <Stat label='已翻译' value={stats.translated} />
+            {stats.replies !== undefined ? (
+              <Stat
+                label='回复已翻译'
+                value={stats.replies}
+                hint={
+                  stats.reply_fallbacks
+                    ? `${stats.reply_fallbacks} 块按原文放行`
+                    : undefined
+                }
+              />
+            ) : null}
             <Stat label='翻译失败' value={stats.degraded} hint='按原文放行' />
             <Stat label='翻译失败' value={stats.failed} hint='拒绝了请求' />
             <Stat label='本轮无需翻译' value={skipped} />
@@ -819,6 +836,49 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
                 ) : null}
               </>
             )}
+
+                {draft.mode !== 'en-zh' ? (
+                  <div className='space-y-2'>
+                    <div className='flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5'>
+                      <div className='space-y-0.5'>
+                        <Label htmlFor='claude-translation-replies'>
+                          回复翻译（双语转录）
+                        </Label>
+                        <p className='text-xs text-muted-foreground'>
+                          Claude 的英文回复附一段可校验的中文；英文原文不动，客户端存的还是英文，下一轮请求自动剥段还原纯英文
+                        </p>
+                      </div>
+                      <Switch
+                        id='claude-translation-replies'
+                        checked={draft.translate_replies}
+                        onCheckedChange={(translate_replies) =>
+                          setDraft((d) => ({ ...d, translate_replies }))
+                        }
+                      />
+                    </div>
+                    {draft.mode !== 'zh-en' ? (
+                      <div className='flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5'>
+                        <div className='space-y-0.5'>
+                          <Label htmlFor='claude-translation-english-fallback'>
+                            简繁模式先译英文
+                          </Label>
+                          <p className='text-xs text-muted-foreground'>
+                            简繁转换前先把英文回复翻成简体中文
+                          </p>
+                        </div>
+                        <Switch
+                          id='claude-translation-english-fallback'
+                          disabled={!draft.translate_replies}
+                          checked={draft.english_fallback}
+                          onCheckedChange={(english_fallback) =>
+                            setDraft((d) => ({ ...d, english_fallback }))
+                          }
+                        />
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+
 
             <div className='space-y-1.5 border-t pt-4'>
               <Label htmlFor='claude-translation-text'>测试文本</Label>
