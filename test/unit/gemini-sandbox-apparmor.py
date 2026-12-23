@@ -66,7 +66,9 @@ class SandboxProbeTests(unittest.TestCase):
                 path.write_text(val + "\n", encoding="utf-8")
 
     def test_probe_command_is_bounded_and_unprivileged(self):
-        argv = self.mod._sandbox_probe_command(29000, true_bin="/usr/bin/true")
+        with patch.object(self.mod, "_run_bounded_probe", return_value=(0, b"")):
+            argv = self.mod._sandbox_probe_command(29000, true_bin="/usr/bin/true")
+            fallback = self.mod._sandbox_probe_command(29000, true_bin="/bin/true")
         self.assertEqual(argv[:10], [
             "setpriv",
             "--reuid", "29000",
@@ -89,8 +91,26 @@ class SandboxProbeTests(unittest.TestCase):
             self.assertIn(flag, argv)
         self.assertEqual(argv[-2:], ["--", "/usr/bin/true"])
 
-        fallback = self.mod._sandbox_probe_command(29000, true_bin="/bin/true")
         self.assertEqual(fallback[-2:], ["--", "/bin/true"])
+
+    def test_size_probe_errors_never_allow_an_unlimited_sandbox(self):
+        for error in (
+            FileNotFoundError(),
+            PermissionError(),
+            (None, b""),
+            (1, b"bwrap: Permission denied"),
+            (1, b"bwrap: Unknown option --tmpfs"),
+        ):
+            with (
+                self.subTest(error=error),
+                patch.object(self.mod.shutil, "which", return_value="/usr/bin/tool"),
+                patch.object(self.mod, "_run_bounded_probe", side_effect=[error, error]) as probe,
+            ):
+                with self.assertRaises(self.mod.Failure) as failure:
+                    self.mod._sandbox_probe_command(29000)
+                self.assertEqual(failure.exception.code, "gemini_sandbox_unavailable")
+                self.assertEqual(self.host.probe_sandbox(force=True), "gemini_sandbox_unavailable")
+                self.assertEqual(probe.call_count, 2)
 
     def test_apparmor_evidence_classification_requires_confirmed_evidence(self):
         # 1. Restricted + unconfined -> True
@@ -163,6 +183,7 @@ class SandboxProbeTests(unittest.TestCase):
 
         with (
             patch.object(self.mod.shutil, "which", return_value="/usr/bin/tool"),
+            patch.object(self.mod, "_sandbox_tmpfs_args", return_value=["--tmpfs", "/tmp"]),
             patch.object(
                 self.mod,
                 "_apparmor_sandbox_evidence",
@@ -576,8 +597,7 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, bound_paths)
 
-    def test_agy_and_shard_worker_bwrap_include_ca_cert_mounts(self):
-        expected_ca = self.mod._sandbox_ca_cert_mounts()
+    def _worker_commands(self):
         with tempfile.TemporaryDirectory(prefix="gemini-ca-mounts-") as tmpdir:
             root = Path(tmpdir)
             payload = root / "payload"
@@ -641,10 +661,6 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
                     size=(24, 80),
                 )
 
-            agy_argv = captured_agy["argv"]
-            ca_start = agy_argv.index("/etc/ssl/certs") - 1
-            self.assertEqual(agy_argv[ca_start : ca_start + len(expected_ca)], expected_ca)
-
             captured_shard = {}
 
             class FakeProc:
@@ -671,12 +687,36 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
                     [(env, "socks5h://u1:pass@192.0.2.15:1080", ((), b""), "gemini-3-flash")],
                 )
 
-            shard_argv = captured_shard["argv"]
-            shard_ca_start = shard_argv.index("/etc/ssl/certs") - 1
-            self.assertEqual(
-                shard_argv[shard_ca_start : shard_ca_start + len(expected_ca)],
-                expected_ca,
-            )
+            return captured_agy["argv"], captured_shard["argv"]
+
+    def test_agy_and_shard_worker_bwrap_include_ca_cert_mounts(self):
+        expected_ca = self.mod._sandbox_ca_cert_mounts()
+        with patch.object(self.mod, "_run_bounded_probe", return_value=(0, b"")):
+            for argv in self._worker_commands():
+                ca_start = argv.index("/etc/ssl/certs") - 1
+                self.assertEqual(argv[ca_start : ca_start + len(expected_ca)], expected_ca)
+
+    def test_tmpfs_limit_matches_selected_bwrap_for_workers_and_probe(self):
+        bwrap = "/opt/fixture/bwrap"
+        limited = ["--size", "134217728", "--tmpfs", "/tmp"]
+        warning = io.StringIO()
+        for result, expected in (
+            ((1, b"bwrap: Unknown option --size\n"), ["--tmpfs", "/tmp"]),
+            ((0, b""), limited),
+        ):
+            with (
+                self.subTest(result=result),
+                patch.object(self.mod, "resolve_bwrap_argv0", return_value=bwrap),
+                patch.object(self.mod, "_run_bounded_probe", return_value=result) as probe,
+                patch.object(self.mod.sys, "stderr", warning),
+            ):
+                for argv in (*self._worker_commands(), self.mod._sandbox_probe_command(29000)):
+                    self.assertIn(bwrap, argv)
+                    end = argv.index("--tmpfs") + 2
+                    self.assertEqual(argv[end - len(expected):end], expected)
+                    self.assertEqual(argv.count("--size"), expected.count("--size"))
+                self.assertEqual(probe.call_args.args[0][-6:], [bwrap, *limited, "--version"])
+        self.assertEqual(warning.getvalue().count("/tmp"), 1)
 
     def test_control_handler_rejects_retired_authorize_and_complete_with_404(self):
         from types import SimpleNamespace

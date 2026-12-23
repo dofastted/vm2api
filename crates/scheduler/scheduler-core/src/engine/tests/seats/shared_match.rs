@@ -2,6 +2,24 @@ use super::*;
 use crate::execution::{Claim, ExecutionBoard, ExecutionPermit};
 use std::sync::atomic::AtomicUsize;
 
+#[test]
+fn busy_tier_retains_unique_ordered_wake_targets_after_spill() {
+    let mut budget = crate::engine::SelectionProbeBudget::default();
+    let nodes: Vec<NodeKey> = (0..400)
+        .map(|i| format!("api_endpoint:{i}").into())
+        .collect();
+    for key in nodes.iter().chain(nodes.iter().rev()) {
+        budget.block(key);
+        assert!(budget.is_blocked(key));
+    }
+    assert_eq!(budget.blocked.as_slice(), nodes.as_slice());
+    assert_eq!(budget.used(), 0);
+    budget.clear_blocked();
+    assert!(nodes.iter().all(|k| !budget.is_blocked(k)));
+    budget.block(&nodes[0]);
+    assert_eq!(budget.blocked.as_slice(), &nodes[..1]);
+}
+
 struct Permit {
     releases: Arc<AtomicUsize>,
     ack: Option<Arc<tokio::sync::Notify>>,
@@ -32,6 +50,7 @@ struct TestBoard {
     events: Option<broadcast::Sender<NodeKey>>,
     one_slot: bool,
     grants: AtomicUsize,
+    hint_checks: parking_lot::Mutex<Vec<NodeKey>>,
     releases: Arc<AtomicUsize>,
     on_first: Option<Box<dyn Fn() + Send + Sync>>,
     hold_first_claim: Option<Arc<tokio::sync::Notify>>,
@@ -41,6 +60,11 @@ struct TestBoard {
 }
 
 impl ExecutionBoard for TestBoard {
+    fn prefer_alternative(&self, node: &NodeKey, _: u32) -> bool {
+        self.hint_checks.lock().push(node.clone());
+        false
+    }
+
     fn claim<'a>(&'a self, _: &'a NodeKey, _: u32) -> Claim<'a> {
         Box::pin(async move {
             let index = if self.one_slot {
@@ -232,6 +256,30 @@ async fn independent_engines_recheck_shared_capacity_after_a_stale_wake() {
 }
 
 #[tokio::test]
+async fn deferred_sticky_peer_does_not_contend_on_board_hints() {
+    let engine = SchedulerEngine::new(EngineOptions::default());
+    let mut cfg = two_vms(true, true);
+    cfg.config_snapshot.pools[0].intra_tier_strategy = scheduler_proto::IntraTierStrategy::Fill;
+    cfg.config_snapshot.pools[0].members[1].member_order = 2;
+    for node in &mut cfg.config_snapshot.nodes {
+        node.capacity.max_sessions = 1;
+        node.capacity.max_primary_sessions = Some(1);
+    }
+    engine.bootstrap(cfg);
+    let board = Arc::new(TestBoard::default());
+    engine.install_execution_board(board.clone()).unwrap();
+    let old = turn(&engine, codex_request("old", None), ReleaseOutcome::Ok).await;
+    let peer = turn(&engine, codex_request("peer", None), ReleaseOutcome::Ok).await;
+    assert_ne!(peer, old);
+    // With both seats held, ranking cannot put a free seat first. Neither
+    // deferral should read hints. Only the eviction pass checks its winner.
+    board.hint_checks.lock().clear();
+    let winner = turn(&engine, codex_request("new", None), ReleaseOutcome::Ok).await;
+    assert_eq!(&*board.hint_checks.lock(), &[winner]);
+    assert_eq!(board.grants.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test]
 async fn concurrent_new_roots_use_free_peers_before_another_grant() {
     for cancel in [false, true] {
         let engine = SchedulerEngine::new(EngineOptions::default());
@@ -353,7 +401,7 @@ async fn idle_seat_needs_only_one_grant_for_replacement() {
             let mut req = request("A", sid, None);
             req.request_id = format!("turn-{i}").into();
             turn(&engine, req, ReleaseOutcome::Ok).await;
-            assert_eq!(engine.live_snapshot().nodes[0].held_sessions, Some(1));
+            assert_eq!(engine.live_snapshot().nodes[0].held_sessions, Some(0));
             assert_eq!(board.grants.load(Ordering::Relaxed), i + 1);
             assert_eq!(board.releases.load(Ordering::Relaxed), i + 1);
         }
@@ -361,19 +409,119 @@ async fn idle_seat_needs_only_one_grant_for_replacement() {
 }
 
 #[tokio::test]
+async fn replan_fences_a_removed_and_recreated_node_even_with_identical_capacity() {
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let cfg = boot(1);
+    let original = cfg.config_snapshot.clone();
+    engine.bootstrap(cfg);
+    let weak = Arc::downgrade(&engine);
+    let board = Arc::new(TestBoard {
+        one_slot: true,
+        on_first: Some(Box::new(move || {
+            for version in [2, 3] {
+                let mut next = original.clone();
+                next.config_version = version;
+                if version == 2 {
+                    next.nodes.clear();
+                    next.pools[0].members.clear();
+                }
+                assert!(
+                    weak.upgrade()
+                        .unwrap()
+                        .sync_config(scheduler_proto::ConfigSyncRequest {
+                            config_version: version,
+                            config_snapshot: next,
+                        })
+                        .applied
+                );
+            }
+        })),
+        ..Default::default()
+    });
+    engine.install_execution_board(board.clone()).unwrap();
+    let mut req = request("A", "new", None);
+    req.no_queue = true;
+    assert!(engine.acquire(req).await.is_err());
+    assert_eq!(board.grants.load(Ordering::Relaxed), 1);
+    assert_eq!(board.releases.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn refresh_during_claim_reuses_only_a_still_authorized_seat() {
+    for revoked in [false, true] {
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        let mut cfg = two_vms(false, true);
+        cfg.config_snapshot.pools[0].members.truncate(1);
+        let mut next = cfg.config_snapshot.clone();
+        engine.bootstrap(cfg);
+        next.config_version = 2;
+        if revoked {
+            next.pools[0].members[0].enabled = false;
+        }
+        let weak = Arc::downgrade(&engine);
+        let board = Arc::new(TestBoard {
+            one_slot: true,
+            on_first: Some(Box::new(move || {
+                assert!(
+                    weak.upgrade()
+                        .unwrap()
+                        .sync_config(scheduler_proto::ConfigSyncRequest {
+                            config_version: 2,
+                            config_snapshot: next.clone(),
+                        })
+                        .applied
+                );
+            })),
+            ..Default::default()
+        });
+        engine.install_execution_board(board.clone()).unwrap();
+        let mut req = request("A", "new", None);
+        req.no_queue = true;
+        let result = engine.acquire(req).await;
+        if revoked {
+            assert!(result.is_err());
+        } else {
+            let acquired = result.unwrap();
+            assert_eq!(acquired.explain.config_version, 2);
+            assert_eq!(board.releases.load(Ordering::Relaxed), 0);
+            engine.release(ReleaseRequest {
+                lease_id: acquired.lease_id,
+                outcome: ReleaseOutcome::Ok,
+                ..Default::default()
+            });
+        }
+        assert_eq!(board.grants.load(Ordering::Relaxed), 1);
+        assert_eq!(board.releases.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[tokio::test]
 async fn config_change_during_claim_replans_before_waiting() {
-    check_replan(false).await;
+    check_replan(false, false).await;
+}
+
+#[tokio::test]
+async fn capacity_shrink_does_not_reuse_a_larger_authorization() {
+    check_replan(false, true).await;
 }
 
 #[tokio::test]
 async fn failed_release_cannot_retry_on_a_fresh_snapshot() {
-    check_replan(true).await;
+    check_replan(true, false).await;
+    check_replan(true, true).await;
 }
 
-async fn check_replan(fail: bool) {
+async fn check_replan(fail: bool, shrink: bool) {
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    let cfg = two_vms(false, true);
+    let mut cfg = two_vms(false, true);
     let mut next = cfg.config_snapshot.clone();
+    cfg.config_snapshot.pools[0].members.truncate(1);
+    if shrink {
+        cfg.config_snapshot.nodes[0].capacity.max_concurrency = 2;
+        next.pools[0].members.truncate(1);
+    } else {
+        next.pools[0].members.remove(0);
+    }
     engine.bootstrap(cfg);
     next.config_version = 2;
     let weak = Arc::downgrade(&engine);

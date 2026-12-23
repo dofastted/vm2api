@@ -427,6 +427,7 @@ pub fn gemini(body: &Value) -> VResult {
     };
     let code = "invalid_gemini_routing";
     v_bool(gem, "enabled", "gemini", code)?;
+    v_bool(gem, "default_google_search", "gemini", code)?;
     v_bool(gem, "official_passthrough", "gemini", code)?;
     if let Some(p) = gem.get("protocols") {
         let code = "invalid_gemini_protocols";
@@ -572,14 +573,6 @@ pub fn gemini(body: &Value) -> VResult {
             "max_account_switches",
             0.0,
             20.0,
-            "gemini.failover",
-            code,
-        )?;
-        v_int(
-            fo,
-            "quota_cooldown_ms",
-            5_000.0,
-            3_600_000.0,
             "gemini.failover",
             code,
         )?;

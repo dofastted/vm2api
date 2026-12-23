@@ -16,8 +16,10 @@ const OFFICIAL_TITLE_LONG_SHORT_RE_PAT: &str = r"^You are naming a coding sessio
 const OFFICIAL_TITLE_LONG_PREFIX: &str = "You are naming a coding session so the user can pick it out of a long list of sessions. The title is a name for what the session is about, not a sentence describing the task:";
 const OFFICIAL_TITLE_LONG_REQUIRED_MARKER: &str =
     "The session content is provided inside <session> tags.";
-const OFFICIAL_TITLE_LONG_SUFFIX: &str =
-    "Return JSON with a single \"title\" field. Capitalize the first letter of the title.";
+const OFFICIAL_TITLE_LONG_SUFFIXES: &[&str] = &[
+    "Return JSON with a single \"title\" field. Capitalize the first letter of the title.",
+    "Return JSON with a single \"title\" field. Capitalize the first letter of a new title.",
+];
 const OFFICIAL_TITLE_SHORT_MAX_CHARS: usize = 160;
 const OFFICIAL_TITLE_LONG_SHORT_MAX_CHARS: usize = 200;
 const OFFICIAL_TITLE_LONG_MAX_CHARS: usize = 3500;
@@ -226,7 +228,9 @@ pub fn is_official_title_block(text: &str) -> bool {
     char_len <= OFFICIAL_TITLE_LONG_MAX_CHARS
         && t.starts_with(OFFICIAL_TITLE_LONG_PREFIX)
         && t.contains(OFFICIAL_TITLE_LONG_REQUIRED_MARKER)
-        && t.ends_with(OFFICIAL_TITLE_LONG_SUFFIX)
+        && OFFICIAL_TITLE_LONG_SUFFIXES
+            .iter()
+            .any(|suffix| t.ends_with(suffix))
 }
 
 pub(super) fn is_anchored_official_prefix(

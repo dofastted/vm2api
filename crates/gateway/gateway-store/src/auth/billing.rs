@@ -173,7 +173,7 @@ impl GatewayAuthStore {
         })
     }
 
-    fn apply_accumulated_delta_to_record(
+    pub(super) fn apply_accumulated_delta_to_record(
         mut rec: ApiKeyAuthRecord,
         acc: &AccumulatedBillingDelta,
         now_ms: u64,
@@ -232,12 +232,18 @@ impl GatewayAuthStore {
         excluded_ops: &std::collections::HashSet<&str>,
         now_ms: u64,
     ) -> ApiKeyAuthRecord {
-        let Some(overlay_map) = self.pending_overlay.get(rec.id.as_str()) else {
-            return rec;
-        };
-        if overlay_map.is_empty() {
-            return rec;
+        match self.pending_delta_excluding(rec.id.as_str(), excluded_ops) {
+            Some(acc) => Self::apply_accumulated_delta_to_record(rec, &acc, now_ms),
+            None => rec,
         }
+    }
+
+    pub(super) fn pending_delta_excluding(
+        &self,
+        key: &str,
+        excluded_ops: &std::collections::HashSet<&str>,
+    ) -> Option<AccumulatedBillingDelta> {
+        let overlay_map = self.pending_overlay.get(key)?;
         let mut combined: Option<AccumulatedBillingDelta> = None;
         for (op_id, entry) in overlay_map.iter() {
             if excluded_ops.contains(op_id.as_str()) {
@@ -248,10 +254,7 @@ impl GatewayAuthStore {
                 None => combined = Some(entry.delta.clone()),
             }
         }
-        match combined {
-            Some(acc) => Self::apply_accumulated_delta_to_record(rec, &acc, now_ms),
-            None => rec,
-        }
+        combined
     }
 
     pub(super) fn has_handed_off_ops_for_hash(&self, hash: &str) -> bool {

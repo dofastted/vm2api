@@ -415,6 +415,14 @@ async fn check_shared_continuation(cases: &[(u16, &'static str, bool)]) {
     }
 }
 
+/// The slot is released before the final usage arrives, so billing has its own signal.
+async fn wait_for_usage_row(logs: &MockLogSink, timeout_ms: u64) {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    while logs.usage.lock().unwrap().is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 #[tokio::test]
 async fn codex_uds_http_sse_disconnect_interrupts_and_bills_terminal_usage() {
     let tmp_dir = std::env::temp_dir().join(format!("codex-cancel-http-{}", uuid::Uuid::new_v4()));
@@ -448,6 +456,7 @@ async fn codex_uds_http_sse_disconnect_interrupts_and_bills_terminal_usage() {
     // Simulate HTTP SSE client disconnect.
     drop(stream_resp);
     wait_until_zero_leases(&engine, 3000).await;
+    wait_for_usage_row(&logs, 3000).await;
 
     let calls = interrupts.lock().unwrap().clone();
     assert_eq!(
@@ -508,6 +517,12 @@ async fn codex_uds_http_sse_disconnect_timeout_falls_back_without_fabricating_us
     let started = Instant::now();
     drop(stream_resp);
     wait_until_zero_leases(&engine, 2000).await;
+    assert_eq!(engine.health().active_leases, 0);
+    assert!(
+        logs.usage.lock().unwrap().is_empty(),
+        "the slot must be free while the final usage is still awaited"
+    );
+    wait_for_usage_row(&logs, 2000).await;
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "drain must respect cancel_drain_timeout_ms"
@@ -563,6 +578,7 @@ async fn codex_uds_http_sse_disconnect_interrupt_unavailable_returns_fast() {
     let started = Instant::now();
     drop(stream_resp);
     wait_until_zero_leases(&engine, 1000).await;
+    wait_for_usage_row(&logs, 1000).await;
     assert!(
         started.elapsed() < Duration::from_millis(800),
         "unavailable interrupt must not wait for drain timeout"

@@ -55,9 +55,11 @@ pub struct PoolCompiledIndex {
 /// so the acquire & release hot paths never touch `DashMap::entry()`.
 #[derive(Debug, Default)]
 pub struct IndexedSnapshot {
+    vendor_pools: HashMap<PoolId, HashMap<scheduler_proto::ModelFamily, PoolConfig>>,
     pub raw: ConfigSnapshot,
     pools_by_id: HashMap<PoolId, usize>,
     nodes_by_key: HashMap<NodeKey, usize>,
+    node_generations: Vec<u64>,
     node_rts: Vec<Option<Arc<NodeRuntimeState>>>,
     pool_indices: Vec<PoolCompiledIndex>,
     node_pools: HashMap<NodeKey, SmallVec<[PoolId; 4]>>,
@@ -207,7 +209,51 @@ impl IndexedSnapshot {
             });
         }
 
+        // Preserve identity, authorization, membership and prompt policy of the
+        // mixed pool. Only admission and scheduling depend on the request vendor.
+        use scheduler_proto::ModelFamily;
+        let mut vendor_pools = HashMap::new();
+        for mixed in raw
+            .pools
+            .iter()
+            .filter(|p| matches!(p.id.as_str(), "__virtual_api__" | "__virtual_all__"))
+        {
+            let mut variants = HashMap::new();
+            for (family, id) in [
+                (ModelFamily::Claude, "__virtual_claude__"),
+                (ModelFamily::Openai, "__virtual_codex__"),
+                (ModelFamily::Gemini, "__virtual_gemini__"),
+            ] {
+                let Some(policy) = raw.pools.iter().find(|p| p.id == id) else {
+                    continue;
+                };
+                variants.insert(
+                    family,
+                    PoolConfig {
+                        intra_tier_strategy: policy.intra_tier_strategy,
+                        session_queue_max: policy.session_queue_max,
+                        session_queue_timeout_ms: policy.session_queue_timeout_ms,
+                        queue_wait_ms: policy.queue_wait_ms,
+                        queue_max: policy.queue_max,
+                        sticky_escape_enabled: policy.sticky_escape_enabled,
+                        sticky_escape_ttft_ms: policy.sticky_escape_ttft_ms,
+                        sticky_escape_error_rate: policy.sticky_escape_error_rate,
+                        sticky_escape_cooldown_ms: policy.sticky_escape_cooldown_ms,
+                        machine_sticky_enabled: policy.machine_sticky_enabled,
+                        machine_ttl_seconds: policy.machine_ttl_seconds,
+                        session_sticky_enabled: policy.session_sticky_enabled,
+                        session_ttl_seconds: policy.session_ttl_seconds,
+                        session_busy_wait_ms: policy.session_busy_wait_ms,
+                        session_overflow_policy: policy.session_overflow_policy,
+                        ..mixed.clone()
+                    },
+                );
+            }
+            vendor_pools.insert(mixed.id.clone(), variants);
+        }
         Self {
+            vendor_pools,
+            node_generations: vec![raw.config_version; raw.nodes.len()],
             raw,
             pools_by_id,
             nodes_by_key,
@@ -219,6 +265,47 @@ impl IndexedSnapshot {
             overlay_added_models,
             overlay_bypass_crag_license,
         }
+    }
+
+    pub(crate) fn request_pool<'a>(
+        &'a self,
+        pool: &'a PoolConfig,
+        req: &scheduler_proto::AcquireRequest,
+    ) -> &'a PoolConfig {
+        self.vendor_pool(pool, Self::settings_family(req))
+    }
+
+    /// The vendor whose settings a request follows inside a mixed pool.
+    pub(crate) fn settings_family(
+        req: &scheduler_proto::AcquireRequest,
+    ) -> scheduler_proto::ModelFamily {
+        use scheduler_proto::ModelFamily;
+        match req.model_family {
+            ModelFamily::Other if req.protocol.starts_with("openai") => ModelFamily::Openai,
+            ModelFamily::Other if req.protocol.starts_with("google") => ModelFamily::Gemini,
+            ModelFamily::Other => ModelFamily::Claude,
+            family => family,
+        }
+    }
+
+    fn vendor_pool<'a>(
+        &'a self,
+        pool: &'a PoolConfig,
+        family: scheduler_proto::ModelFamily,
+    ) -> &'a PoolConfig {
+        self.vendor_pools
+            .get(&pool.id)
+            .and_then(|v| v.get(&family))
+            .unwrap_or(pool)
+    }
+
+    /// `get_pool` with the settings of `family` when the pool is mixed.
+    pub(crate) fn get_vendor_pool(
+        &self,
+        pool_id: &str,
+        family: scheduler_proto::ModelFamily,
+    ) -> Option<&PoolConfig> {
+        self.get_pool(pool_id).map(|p| self.vendor_pool(p, family))
     }
 
     #[inline]
@@ -256,6 +343,38 @@ impl IndexedSnapshot {
         self.pools_by_id
             .get(pool_id)
             .and_then(|&idx| self.pool_indices.get(idx))
+    }
+
+    // A replan may skip several snapshots. A name that disappeared and
+    // returned must not inherit an unbound permit from the previous node.
+    pub(crate) fn inherit_node_generations(&mut self, previous: &Self) {
+        for (i, node) in self.raw.nodes.iter().enumerate() {
+            let key = node.node_key.as_str();
+            let binding = |snap: &Self| {
+                snap.raw
+                    .gemini_turn_bindings
+                    .get(key)
+                    .map(|b| (b.credential_generation.clone(), b.api_key))
+            };
+            if let Some(old) = previous.get_node(key)
+                && old.node_id == node.node_id
+                && old.node_type == node.node_type
+                && old.owner_id == node.owner_id
+                && old.provider == node.provider
+                && old.protocol == node.protocol
+                && old.account_session_key == node.account_session_key
+                && binding(previous) == binding(self)
+                && let Some(generation) = previous.node_generation(key)
+            {
+                self.node_generations[i] = generation;
+            }
+        }
+    }
+
+    pub(crate) fn node_generation(&self, key: &str) -> Option<u64> {
+        self.nodes_by_key
+            .get(key)
+            .map(|&i| self.node_generations[i])
     }
 
     pub fn get_node(&self, node_key: &str) -> Option<&BackendNodeConfig> {

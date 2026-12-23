@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
 use vm2_core::config::MAX_ACCOUNTS_PER_REQUEST;
+use vm2_core::routing::vendors;
 
 /// `{ ok: false, status, body }` of a rejected PUT.
 #[derive(Clone, Debug, PartialEq)]
@@ -31,9 +32,7 @@ pub struct Rejected {
 /// What the subsystems answered (`applied` in Node).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Applied {
-    pub concurrency: Value,
     pub rpm: Value,
-    pub session_slots: Value,
     pub kernel_persona: Value,
     pub kernel_reload: Value,
     pub telemetry_sync: Value,
@@ -55,7 +54,7 @@ pub struct TelemetryChange {
 /// "nothing to do" values.
 #[async_trait]
 pub trait RoutingHooks: Send + Sync {
-    async fn capacity_slots(&self, _routing: &Value, _apply: bool) -> Value {
+    async fn capacity_slots(&self, _routing: &Value, _vendor: &str, _apply: bool) -> Value {
         json!({"updated":0,"skipped":0,"failed":0})
     }
     /// `getHealth()?.setConfig(health_probe)` when the body had `health_probe`.
@@ -115,9 +114,11 @@ pub trait RoutingHooks: Send + Sync {
     async fn ensure_redaction(&self, _redaction: &Value) -> Result<(), (String, String)> {
         Ok(())
     }
-    /// `redactionStatus()`.
-    fn redaction_status(&self) -> Value {
-        json!({ "enabled": false, "ready": true, "error": null })
+    fn routing_version(&self) -> Option<u64> {
+        None
+    }
+    async fn loaded_routing(&self, _wait: bool) -> Option<Arc<gateway_store::RoutingSnapshot>> {
+        None
     }
     /// Scheduler sticky stats for `GET /routing` (`readStickyStatsAsync`).
     async fn sticky_stats(&self, routing: &Value) -> Value {
@@ -161,8 +162,11 @@ pub struct RoutingRuntime {
     log: Mutex<Vec<Value>>,
 }
 
-const GEMINI_WAF_ENV_NOTE: &str =
-    "若服务端已配置环境变量覆盖项，线上流量会优先使用环境变量；未配置时按面板当前选项生效。";
+fn redactor_ready(policy: &Value) -> bool {
+    use gateway_sanitize::redactor::NativeRedactor;
+    serde_json::from_value(policy.clone())
+        .is_ok_and(|config| NativeRedactor::new(config).is_ready())
+}
 
 fn catalogs() -> &'static Value {
     static C: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
@@ -187,7 +191,7 @@ impl RoutingRuntime {
 
     /// Load and normalize the file (`loadRoutingConfig`).
     pub fn load(path: PathBuf, hooks: Arc<dyn RoutingHooks>) -> Result<Self, String> {
-        let doc = vm2_core::routing::load_routing_config(&path).map_err(|e| e.to_string())?;
+        let doc = config::load_vendor_routing(&path)?;
         Ok(Self::new(path, doc, hooks))
     }
 
@@ -218,6 +222,51 @@ impl RoutingRuntime {
             .push(json!({ "subsystem": sub, "value": v }));
     }
 
+    async fn receipt(&self, data: &mut Value, doc: &Value, wait: bool) {
+        vendors::hide_legacy(data);
+        data["capacity_presets"] =
+            vm2_core::routing::capacity::presets(vm2_core::routing::capacity::table(doc));
+        let snapshot = self.hooks.loaded_routing(wait).await;
+        let loaded = snapshot.as_ref().and_then(|s| s.raw.get("vendors"));
+        let mut applied = loaded.is_some() && data["gemini_sync"]["ok"] != false;
+        if let Some(snapshot) = snapshot.as_ref() {
+            // A failed file read leaves both runtime versions unchanged. Compare
+            // the persisted source too. GET's panel document contains boot-only
+            // defaults, so it cannot be compared directly to the raw snapshot.
+            if let Some(version) = self.hooks.routing_version() {
+                applied &= snapshot.version == version;
+            }
+            applied &= if wait {
+                vm2_core::routing::serialize_routing(&snapshot.raw)
+                    == vm2_core::routing::serialize_routing(doc)
+            } else {
+                tokio::fs::read(&self.path)
+                    .await
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                    .is_some_and(|saved| saved == snapshot.raw)
+            };
+            let mut probes = config::normalize_health_probe(snapshot.raw.get("health_probe"));
+            if let Some(map) = probes.as_object_mut() {
+                map.retain(|k, _| vendors::NAMES.contains(&k.as_str()));
+            }
+            data["health_probe"] = probes;
+        }
+        let effective = snapshot.as_ref().map_or(doc, |s| &s.raw);
+        config::fill_effective_settings(data, effective, self.max_body_bytes);
+        data["routing_version"] = json!(snapshot.as_ref().map(|s| s.version));
+        data["vendors"] = loaded.cloned().unwrap_or(Value::Null);
+        for name in vendors::NAMES {
+            let policy = &data["vendors"][name]["redaction"];
+            let enabled = policy["enabled"] == true;
+            let ready = redactor_ready(policy);
+            applied &= !enabled || ready;
+            data["redaction_runtime"][name] =
+                json!({"enabled":enabled,"ready":ready,"active":enabled && ready});
+        }
+        data["applied"] = json!(applied);
+    }
+
     /// `GET /api/panel/routing` data (`buildRouting` + `max_body_bytes` / `max_body_mib`).
     pub async fn view(&self) -> Value {
         let doc = self.current();
@@ -245,16 +294,7 @@ impl RoutingRuntime {
             )),
         );
         let wc = catalogs().get("gemini_waf").cloned().unwrap_or(Value::Null);
-        let mut waf = spread(Some(&wc));
-        let env = std::env::var("ABV_TEXT_DATA_URL_MODE")
-            .ok()
-            .map(|v| trim(&v).to_owned())
-            .filter(|v| !v.is_empty());
-        set(
-            &mut waf,
-            "env_precedence",
-            json!({ "text_data_url_mode": GEMINI_WAF_ENV_NOTE, "text_data_url_env_active": env }),
-        );
+        let waf = spread(Some(&wc));
         // `slotCapacityConfig(routing).enabled`: an explicit boolean wins, else the module default
         // `FORK_SLOT_CAPACITY_DEFAULT_ENABLED` (KIN_SLOT_CAPACITY_DEFAULT_ENABLED; the production
         // image sets it to 0, routing.json has no key -> the panel shows `false`).
@@ -268,12 +308,6 @@ impl RoutingRuntime {
             "default_enabled": is_true(prop(g("telemetry"), "default_enabled")),
             "disable_nonessential_traffic": is_true(prop(g("telemetry"), "disable_nonessential_traffic")),
         });
-        let redaction = validate::redaction_strict(g("redaction"))
-            .or_else(|_| {
-                vm2_core::routing::normalize::normalize_redaction(g("redaction"))
-                    .map_err(|e| validate::bad("", e))
-            })
-            .unwrap_or(Value::Null);
         let sessions = self.hooks.sticky_stats(&r).await;
         let max = self.max_body_bytes;
         let mut data = json!({
@@ -304,8 +338,6 @@ impl RoutingRuntime {
             "vm": vm2_core::routing::normalize::normalize_vm_config(g("vm")),
             "slot_capacity": { "enabled": slot_cap_enabled },
             "telemetry": telemetry,
-            "redaction": redaction,
-            "redaction_runtime": self.hooks.redaction_status(),
             "sessions": sessions,
         });
         if let Some(o) = data.as_object_mut() {
@@ -344,6 +376,7 @@ impl RoutingRuntime {
         data["gemini"]["pool"]["max_sessions_per_account"] =
             table["gemini_starter"]["max_sessions"].clone();
         data["inference"]["session_slots"] = table["anthropic_pro"]["session_slots"].clone();
+        self.receipt(&mut data, &doc, false).await;
         json!({ "ok": true, "data": data })
     }
 
@@ -367,23 +400,35 @@ impl RoutingRuntime {
             body: json!({"ok":false,"error":{"code":code,"message":message}}),
         };
         let action = body["capacity_action"].as_str();
-        let next = match action {
+        let vendor = body["capacity_vendor"].as_str().unwrap_or_default();
+        let prefix = vm2_core::routing::capacity::prefix(vendor)
+            .ok_or_else(|| reject(400, "invalid_capacity_vendor", "请指定 capacity_vendor"))?;
+        let selected = match action {
             Some("reset") => &*STANDARD,
             Some("save") => &body["capacity_defaults"],
             Some("apply") => table(cur),
             _ => return Err(reject(400, "invalid_capacity_action", "无效的套餐操作")),
         };
-        if body
-            .get("expected_defaults")
-            .is_some_and(|v| v != table(cur))
+        let mut next = table(cur).clone();
+        for plan in STANDARD
+            .as_object()
+            .expect("capacity table")
+            .keys()
+            .filter(|k| k.starts_with(prefix))
         {
-            return Err(reject(
-                409,
-                "capacity_changed",
-                "套餐默认值已被修改，请刷新后重试",
-            ));
+            if body
+                .get("expected_defaults")
+                .is_some_and(|v| v[plan] != next[plan])
+            {
+                return Err(reject(
+                    409,
+                    "capacity_changed",
+                    "套餐默认值已被修改，请刷新后重试",
+                ));
+            }
+            next[plan] = selected[plan].clone();
         }
-        validate(next).map_err(|msg| reject(400, "invalid_capacity_defaults", &msg))?;
+        validate(&next).map_err(|msg| reject(400, "invalid_capacity_defaults", &msg))?;
         let apply = action == Some("apply");
         if !apply {
             let mut doc = cur.clone();
@@ -397,12 +442,15 @@ impl RoutingRuntime {
         let doc = self.current();
         self.hooks
             .scheduler_reload(&doc, &pool_scheduler_config(&doc));
-        let stats = self.hooks.capacity_slots(&doc, apply).await;
+        let stats = self.hooks.capacity_slots(&doc, vendor, apply).await;
         self.hooks.scheduler_telemetry();
-        Ok(json!({"capacity_defaults":next,"capacity_stats":stats}))
+        let mut data = json!({"capacity_defaults":next,"capacity_stats":stats});
+        self.receipt(&mut data, &doc, true).await;
+        Ok(data)
     }
 
     pub async fn put(&self, mut body: Value) -> Result<Value, Rejected> {
+        vendors::reject_legacy(&body).map_err(|message|Rejected{status:400,body:json!({"ok":false,"error":{"type":"invalid_request_error","code":"vendor_setting_moved","message":message}})})?;
         if let Some(c) = prop(Some(&body), "compatibility")
             .filter(|v| truthy(Some(v)))
             .cloned()
@@ -482,18 +530,13 @@ impl RoutingRuntime {
             .as_object()
             .cloned()
             .unwrap_or_default();
-        data.insert("redaction_runtime".into(), self.hooks.redaction_status());
-        data.insert("applied_concurrency".into(), applied.concurrency);
         data.insert("applied_rpm".into(), applied.rpm);
-        data.insert("applied_session_slots".into(), applied.session_slots);
         data.insert("kernel_persona".into(), applied.kernel_persona);
         data.insert("telemetry_sync".into(), applied.telemetry_sync);
         data.insert("gemini_sync".into(), applied.gemini_sync);
-        data.insert(
-            "inference_runtime".into(),
-            json!({ "ok": true, "changed": false, "items": [] }),
-        );
-        Ok(Value::Object(data))
+        let mut data = Value::Object(data);
+        self.receipt(&mut data, &doc, true).await;
+        Ok(data)
     }
 
     /// `requestLog.setConfig({ mode, retainDays, debugRetainDays, maxMb, mutedErrorClasses })`.
@@ -524,6 +567,15 @@ impl RoutingRuntime {
 
     /// Both callers hold `queue` from the snapshot through publication and hot-apply.
     async fn persist_locked(&self, body: &Value, cur: Arc<Value>) -> Result<Applied, Bad> {
+        if body
+            .pointer("/codex/convert/completions_to_codex")
+            .is_some_and(|v| !v.is_boolean())
+        {
+            return Err(validate::bad(
+                "invalid_codex_convert",
+                "codex.convert.completions_to_codex 必须是布尔值",
+            ));
+        }
         let b = Some(body);
         let bm = plain_object(b);
         let c = Some(cur.as_ref());
@@ -580,7 +632,10 @@ impl RoutingRuntime {
         let prev_notify = dv(&draft, "notify");
         let prev_tiers = dv(&draft, "tiers");
         let prev_gate = prop(draft.get("quota"), "daily_session_gate").cloned();
-        let prev_idle = vm2_core::config::stream_idle_timeout_ms(c, self.stream_idle_fallback_ms);
+        let prev_idle = vm2_core::config::stream_idle_timeout_ms(
+            Some(&vendors::project(&cur, "anthropic")),
+            self.stream_idle_fallback_ms,
+        );
         let prev_bytes = vm2_core::config::max_request_bytes(c, 32.0 * 1024.0 * 1024.0);
         let prev_interval = telemetry_upload_interval(&cur);
         let prev_audit = telemetry_audit_retention_days(&cur);
@@ -654,10 +709,12 @@ impl RoutingRuntime {
         }
         if let Some(v) = prop(b, "inference").filter(|v| truthy(Some(v))) {
             let m = merge2(draft.get("inference").filter(|v| truthy(Some(v))), Some(v));
-            draft.insert(
-                "inference".into(),
-                config::normalize_inference(Some(&Value::Object(m))),
-            );
+            let supplied_prewarm = m.contains_key("prewarm_enabled");
+            let mut inference = config::normalize_inference(Some(&Value::Object(m)));
+            if !supplied_prewarm && let Some(map) = inference.as_object_mut() {
+                map.remove("prewarm_enabled");
+            }
+            draft.insert("inference".into(), inference);
         }
         if let Some(cp) = prop(b, "compatibility").filter(|v| truthy(Some(v))) {
             let cpm = plain_object(Some(cp)).cloned().unwrap_or_default();
@@ -666,6 +723,17 @@ impl RoutingRuntime {
                 .filter(|v| truthy(Some(v)))
                 .cloned();
             let mut nc = merge2(prev_c.as_ref(), Some(cp));
+            if cpm.contains_key("claude_code_only") && !cpm.contains_key("claude_client_policy") {
+                nc.remove("claude_client_policy");
+            }
+            if let Some(patch) = cpm.get("min_max_tokens") {
+                let limits = config::merge_min_max_tokens(
+                    cur.pointer("/compatibility/min_max_tokens"),
+                    patch,
+                )
+                .map_err(|msg| validate::bad("invalid_min_max_tokens", msg))?;
+                set(&mut nc, "min_max_tokens", limits);
+            }
             for key in ["blocked_clients", "craggemini_usage_passthrough_presets"] {
                 if let Some(patch) = cpm.get(key).filter(|v| v.is_object()) {
                     let base = prop(prev_c.as_ref(), key).filter(|v| v.is_object());
@@ -826,7 +894,8 @@ impl RoutingRuntime {
             let m = config::merge_health_probe(
                 prop(b, "health_probe").unwrap_or(&Value::Null),
                 prev_health.as_ref(),
-            );
+            )
+            .map_err(|message| validate::bad("invalid_health_probe", message))?;
             draft.insert("health_probe".into(), m);
         }
         let shallow = |prev: &Option<Value>, k: &str| -> Option<Value> {
@@ -899,7 +968,22 @@ impl RoutingRuntime {
             }
         }
 
-        let next = Value::Object(draft);
+        let mut next = Value::Object(draft);
+        vendors::preserve_legacy(&cur, &mut next);
+        let invalid = |msg: String| validate::bad("invalid_vendor_config", msg);
+        vendors::migrate(&mut next).map_err(invalid)?;
+        if let Some(patch) = body.get("vendors") {
+            next["vendors"] = vendors::merge(&next["vendors"], patch).map_err(invalid)?;
+            for name in vendors::NAMES {
+                if patch[name].get("redaction").is_some() {
+                    let policy = &next["vendors"][name]["redaction"];
+                    validate::redaction_strict(Some(policy))?;
+                    if !redactor_ready(policy) {
+                        return Err(invalid(format!("vendors.{name}.redaction 无法初始化")));
+                    }
+                }
+            }
+        }
         // Atomic write (tmp + rename, 0600, `JSON.stringify(draft, null, 2)`), then publish.
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)
@@ -1011,9 +1095,11 @@ impl RoutingRuntime {
         let pool_cfg = pool_scheduler_config(r);
         h.scheduler_reload(r, &pool_cfg);
         self.record("scheduler_reload", pool_cfg);
-        let session_slots = json!({"updated":0,"skipped":0});
-        let idle_changed =
-            vm2_core::config::stream_idle_timeout_ms(rv, self.stream_idle_fallback_ms) != prev_idle;
+        let anthropic = vendors::project(r, "anthropic");
+        let idle_changed = vm2_core::config::stream_idle_timeout_ms(
+            Some(&anthropic),
+            self.stream_idle_fallback_ms,
+        ) != prev_idle;
         let bytes_changed =
             vm2_core::config::max_request_bytes(rv, 32.0 * 1024.0 * 1024.0) != prev_bytes;
         let audit_changed = telemetry_audit_retention_days(r) != prev_audit;
@@ -1042,7 +1128,7 @@ impl RoutingRuntime {
         });
         let kernel_persona =
             if compat_touches || inf_touches || idle_changed || bytes_changed || audit_changed {
-                let v = h.kernel_persona(r);
+                let v = h.kernel_persona(&anthropic);
                 self.record("kernel_persona", v.clone());
                 v
             } else {
@@ -1056,7 +1142,7 @@ impl RoutingRuntime {
         let idle_only = !bytes_changed;
         let mut kernel_reload = num(0.0);
         if reload_needed && !idle_only {
-            let n = h.kernel_reload(r, false).await;
+            let n = h.kernel_reload(&anthropic, false).await;
             self.record("kernel_reload", json!({ "idle_only": false }));
             kernel_reload = num(n);
         }
@@ -1089,7 +1175,7 @@ impl RoutingRuntime {
             self.record("failover", f);
         }
         if reload_needed && idle_only {
-            let n = h.kernel_reload(r, true).await;
+            let n = h.kernel_reload(&anthropic, true).await;
             self.record("kernel_reload", json!({ "idle_only": true }));
             kernel_reload = num(n);
         }
@@ -1111,11 +1197,29 @@ impl RoutingRuntime {
         let gem_touches = truthy(gem)
             && is_objlike(gem)
             && plain_object(gem).is_some_and(|m| m.keys().any(|k| k != "waf_sanitizer"));
-        let gemini_sync = if gem_touches {
+        let host_patch = body
+            .pointer("/vendors/google/scheduler")
+            .and_then(Value::as_object)
+            .is_some_and(|m| {
+                m.keys().any(|k| {
+                    matches!(
+                        k.as_str(),
+                        "strategy"
+                            | "queue_max"
+                            | "queue_timeout_ms"
+                            | "first_byte_timeout_ms"
+                            | "stream_idle_timeout_ms"
+                            | "attach_native_side_requests"
+                            | "intercept_side_requests"
+                            | "side_request_block_list"
+                    )
+                })
+            });
+        let gemini_sync = if gem_touches || host_patch {
             let res = h.gemini_apply(&gemini_policy_with_mode).await;
             let v = match res {
                 Ok((u, t)) => {
-                    json!({ "ok": true, "shards_updated": num(u), "shards_total": num(t) })
+                    json!({ "ok": u==t, "shards_updated": num(u), "shards_total": num(t) })
                 }
                 Err(code) => json!({ "ok": false, "code": code }),
             };
@@ -1145,13 +1249,10 @@ impl RoutingRuntime {
             Value::Null
         };
         // Materializing inherited capacity is an explicit, separately confirmed action.
-        let concurrency = json!({"updated":0,"skipped":0});
         let rpm = h.tier_rpm(&r["tiers"]);
         self.record("tier_rpm", r["tiers"].clone());
         Applied {
-            concurrency,
             rpm,
-            session_slots,
             kernel_persona,
             kernel_reload,
             telemetry_sync,
@@ -1160,19 +1261,23 @@ impl RoutingRuntime {
     }
 }
 
-/// Resolve effective Gemini scheduling strategy (`gemini.pool.strategy` -> global `pool.strategy` -> `"balanced"`).
+/// Strategy used for Google requests by the gateway scheduler.
 fn effective_gemini_strategy(r: &Value) -> &'static str {
     use vm2_core::routing::normalize::canonical_strategy_token;
-    canonical_strategy_token(r.pointer("/gemini/pool/strategy"))
-        .or_else(|| canonical_strategy_token(r.pointer("/pool/strategy")))
-        .unwrap_or("balanced")
+    canonical_strategy_token(r.pointer("/vendors/google/scheduler/strategy")).unwrap_or("balanced")
 }
 
-/// Build the `gemini-host` `apply-policy` payload with inherited `pool.strategy` resolved.
+/// The host checks sticky bindings before balancing. Its strategy enum lacks
+/// `cache_first` and would silently retain the previous strategy if sent it.
 fn gemini_policy_with_effective_strategy(r: &Value, preset: &str, agent: &str) -> Value {
-    let mut m = spread(r.get("gemini").filter(|v| is_objlike(Some(v))));
+    let projected = vendors::project(r, "google");
+    let mut m = spread(projected.get("gemini").filter(|v| is_objlike(Some(v))));
     let mut pool = spread(m.get("pool").filter(|v| is_objlike(Some(v))));
-    set(&mut pool, "strategy", s(effective_gemini_strategy(r)));
+    let host_strategy = match effective_gemini_strategy(r) {
+        "cache_first" => "balanced",
+        strategy => strategy,
+    };
+    set(&mut pool, "strategy", s(host_strategy));
     set(&mut m, "pool", Value::Object(pool));
     set(&mut m, "default_system_prompt_mode", s(preset));
     set(&mut m, "default_custom_agent_profile", s(agent));
@@ -1273,6 +1378,8 @@ fn present_compatibility(compat: Js<'_>) -> Value {
     let p = is_true(out.get("preserve_pruned_tool_results"));
     set(&mut out, "preserve_pruned_tool_results", Value::Bool(p));
     let mib = config::normalize_prune_cache_mib(out.get("tool_result_prune_cache_mib"));
+    let limits = config::min_max_tokens(out.get("min_max_tokens"));
+    set(&mut out, "min_max_tokens", limits);
     set(&mut out, "tool_result_prune_cache_mib", mib);
     let pl = vm2_core::routing::normalize::normalize_craggemini_system_placement(
         out.get("craggemini_system_placement"),
@@ -1297,6 +1404,9 @@ fn present_inference(inf: Js<'_>) -> Value {
 }
 
 #[cfg(test)]
+mod vendor_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
@@ -1308,29 +1418,31 @@ mod tests {
         let initial = rt.view().await["data"]["capacity_defaults"].clone();
         let mut custom = initial.clone();
         custom["openai_pro"]["max_concurrency"] = json!(37);
-        rt.put(json!({"capacity_action":"save", "capacity_defaults":custom}))
+        rt.put(json!({"capacity_action":"save","capacity_vendor":"openai", "capacity_defaults":custom}))
             .await
             .unwrap();
         let rt = RoutingRuntime::load(path.clone(), Arc::new(NoRoutingHooks)).unwrap();
         assert_eq!(rt.view().await["data"]["capacity_defaults"], custom);
         let stale = rt
-            .put(json!({"capacity_action":"apply", "expected_defaults":initial}))
+            .put(json!({"capacity_action":"apply","capacity_vendor":"openai", "expected_defaults":initial}))
             .await
             .unwrap_err();
         assert_eq!(stale.status, 409);
-        rt.put(json!({"capacity_action":"apply", "expected_defaults":custom}))
+        rt.put(json!({"capacity_action":"apply","capacity_vendor":"google", "expected_defaults":initial}))
             .await
             .unwrap();
         custom["gemini_pro"]["max_concurrency"] = json!(65);
         assert_eq!(
-            rt.put(json!({"capacity_action":"save", "capacity_defaults":custom}))
+            rt.put(json!({"capacity_action":"save","capacity_vendor":"google", "capacity_defaults":custom}))
                 .await
                 .unwrap_err()
                 .status,
             400
         );
         assert_eq!(
-            rt.put(json!({"capacity_action":"reset"})).await.unwrap()["capacity_defaults"],
+            rt.put(json!({"capacity_action":"reset","capacity_vendor":"openai"}))
+                .await
+                .unwrap()["capacity_defaults"],
             initial
         );
         std::fs::remove_file(path).unwrap();
@@ -1412,12 +1524,15 @@ mod tests {
         let mut defaults = rt.view().await["data"]["capacity_defaults"].clone();
         defaults["anthropic_pro"]["session_slots"] = json!(5);
         defaults["gemini_starter"]["max_concurrency"] = json!(3);
-        rt.put(json!({"capacity_action":"save", "capacity_defaults":defaults}))
+        rt.put(json!({"capacity_action":"save","capacity_vendor":"anthropic", "capacity_defaults":defaults}))
+            .await
+            .unwrap();
+        rt.put(json!({"capacity_action":"save","capacity_vendor":"google", "capacity_defaults":defaults}))
             .await
             .unwrap();
         rt.put(json!({
-            "pool": {"queue_max": 23, "fallback_wait_timeout_ms": 17000},
-            "gemini": {"pool": {"max_queue": 0, "queue_timeout_ms": 6000}}
+            "vendors":{"anthropic":{"scheduler": {"queue_max": 23, "queue_timeout_ms": 17000}},
+            "google": {"scheduler": {"queue_max": 0, "queue_timeout_ms": 6000}}}
         }))
         .await
         .unwrap();
@@ -1426,15 +1541,21 @@ mod tests {
         for (key, value) in [
             ("/capacity_defaults/anthropic_pro/session_slots", 5),
             ("/capacity_defaults/gemini_starter/max_concurrency", 3),
-            ("/pool/queue_max", 23),
-            ("/pool/fallback_wait_timeout_ms", 17000),
+            ("/vendors/anthropic/scheduler/queue_max", 23),
+            ("/vendors/anthropic/scheduler/queue_timeout_ms", 17000),
             ("/inference/session_slots", 5),
             ("/gemini/pool/max_concurrency_per_account", 3),
-            ("/gemini/pool/max_queue", 0),
-            ("/gemini/pool/queue_timeout_ms", 6000),
+            ("/vendors/google/scheduler/queue_max", 0),
+            ("/vendors/google/scheduler/queue_timeout_ms", 6000),
         ] {
             assert_eq!(
-                view["data"].pointer(key).and_then(Value::as_f64),
+                if key.starts_with("/vendors/") {
+                    reloaded.current().pointer(key).cloned()
+                } else {
+                    view["data"].pointer(key).cloned()
+                }
+                .as_ref()
+                .and_then(Value::as_f64),
                 Some(f64::from(value)),
                 "{key}"
             );
@@ -1449,12 +1570,12 @@ mod tests {
         let seed = json!({"failover":{"max_accounts_per_request":3,"max_account_switches":2}});
         let rt = RoutingRuntime::new(path.clone(), seed, Arc::new(NoRoutingHooks));
         for cap in [1, 3, 4, 5, 16] {
-            rt.put(json!({"failover":{"max_accounts_per_request":cap}}))
+            rt.put(json!({"vendors":{"anthropic":{"scheduler":{"max_accounts_per_request":cap}}}}))
                 .await
                 .unwrap();
             let reloaded = RoutingRuntime::load(path.clone(), Arc::new(NoRoutingHooks)).unwrap();
-            let response = reloaded.view().await;
-            let failover = &response["data"]["failover"];
+            let response = reloaded.current();
+            let failover = &response["vendors"]["anthropic"]["scheduler"];
             assert_eq!(
                 failover["max_accounts_per_request"].as_f64(),
                 Some(f64::from(cap))
@@ -1465,11 +1586,13 @@ mod tests {
         let stored = std::fs::read(&path).unwrap();
         for cap in [json!(0), json!(17), json!(3.5), json!("4"), json!(null)] {
             let err = rt
-                .put(json!({"failover":{"max_accounts_per_request":cap}}))
+                .put(
+                    json!({"vendors":{"anthropic":{"scheduler":{"max_accounts_per_request":cap}}}}),
+                )
                 .await
                 .unwrap_err();
             assert_eq!(err.status, 400);
-            assert_eq!(err.body["error"]["code"], "invalid_failover_account_cap");
+            assert_eq!(err.body["error"]["code"], "invalid_vendor_config");
             assert_eq!(std::fs::read(&path).unwrap(), stored);
         }
         std::fs::remove_file(path).unwrap();
@@ -1820,102 +1943,67 @@ mod tests {
         let rt = RoutingRuntime::new(path.clone(), json!({}), Arc::new(NoRoutingHooks));
         for mode in ["observe", "enforce", "off"] {
             rt.put(
-                json!({"pool":{"reject_foreign_session":mode,"foreign_session_retention_days":30}}),
+                json!({"vendors":{"anthropic":{"session":{"reject_foreign_session":mode,"foreign_session_retention_days":30}}}}),
             )
             .await
             .unwrap();
-            rt.put(json!({"pool":{"queue_max": 20}})).await.unwrap();
-            let view = rt.view().await;
-            assert_eq!(view["data"]["pool"]["reject_foreign_session"], mode);
-            assert_eq!(view["data"]["pool"]["foreign_session_retention_days"], 30);
+            rt.put(json!({"vendors":{"openai":{"scheduler":{"queue_max": 20}}}}))
+                .await
+                .unwrap();
+            let view = rt.current();
+            assert_eq!(
+                view["vendors"]["anthropic"]["session"]["reject_foreign_session"],
+                mode
+            );
+            assert_eq!(
+                view["vendors"]["anthropic"]["session"]["foreign_session_retention_days"],
+                30
+            );
         }
         for pool in [
             json!({"reject_foreign_session": "typo"}),
             json!({"foreign_session_retention_days":1}),
         ] {
-            assert_eq!(rt.put(json!({"pool":pool})).await.unwrap_err().status, 400);
+            assert_eq!(
+                rt.put(json!({"vendors":{"anthropic":{"session":pool}}}))
+                    .await
+                    .unwrap_err()
+                    .status,
+                400
+            );
         }
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
-    async fn global_pool_and_gemini_strategy_validation_override_and_reset_to_null() {
-        let dir = std::env::temp_dir().join(format!("vm2-pool-strat-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("routing.json");
+    async fn legacy_and_inheriting_strategies_are_rejected_without_writing() {
+        let path = std::env::temp_dir().join(format!("vm2-policy-{}.json", std::process::id()));
         let rt = RoutingRuntime::new(path.clone(), json!({}), Arc::new(NoRoutingHooks));
-
-        // Initial defaults: global pool.strategy is "balanced", gemini.pool.strategy is null (inherit).
-        let init_view = rt.view().await;
-        assert_eq!(init_view["data"]["pool"]["strategy"], json!("balanced"));
-        assert_eq!(init_view["data"]["gemini"]["pool"]["strategy"], Value::Null);
-
-        // Reject malformed routing.pool and unknown routing.pool.strategy with 400 invalid_pool.
-        for bad_body in [
-            json!({ "pool": "not-an-object" }),
-            json!({ "pool": null }),
-            json!({ "pool": { "strategy": "turbo" } }),
-            json!({ "pool": { "strategy": "inherit" } }),
-            json!({ "pool": { "strategy": 42 } }),
-            json!({ "pool": { "strategy": "   " } }),
+        for patch in [
+            json!({"pool":{"strategy":"fill"}}),
+            json!({"gemini":{"pool":{"strategy":null}}}),
+            json!({"codex":{"pool":{"strategy":"balanced"}}}),
         ] {
-            let err = rt.put(bad_body.clone()).await.unwrap_err();
-            assert_eq!(err.status, 400, "body={bad_body}");
-            assert_eq!(err.body["error"]["code"], "invalid_pool", "body={bad_body}");
-        }
-        assert_eq!(rt.current().get("pool"), None);
-
-        // Accept valid global strategies (including case-insensitive + aliases + null/empty reset).
-        for (sent, expected) in [
-            (json!("CACHE_FIRST"), json!("cache_first")),
-            (json!("fill"), json!("fill")),
-            (json!("round_robin"), json!("balanced")),
-            (json!("least_inflight_swrr"), json!("balanced")),
-            (json!(null), json!("balanced")),
-            (json!(""), json!("balanced")),
-        ] {
-            let res = rt
-                .put(json!({ "pool": { "strategy": sent } }))
-                .await
-                .expect("valid pool.strategy must save");
-            assert_eq!(res["pool"]["strategy"], expected, "sent={sent}");
-            assert_eq!(rt.current()["pool"]["strategy"], expected, "sent={sent}");
-        }
-
-        // Reject invalid gemini.pool.strategy with 400 invalid_gemini_pool without clobbering disk.
-        rt.put(json!({ "gemini": { "pool": { "strategy": "FILL" } } }))
-            .await
-            .expect("gemini FILL must succeed");
-        assert_eq!(rt.current()["gemini"]["pool"]["strategy"], json!("fill"));
-        let before = std::fs::read(&path).unwrap();
-        for bad_gem in [json!("bogus"), json!("inherit"), json!(123), json!("   ")] {
-            let err = rt
-                .put(json!({ "gemini": { "pool": { "strategy": bad_gem } } }))
-                .await
-                .unwrap_err();
-            assert_eq!(err.status, 400, "bad_gem={bad_gem}");
-            assert_eq!(
-                err.body["error"]["code"], "invalid_gemini_pool",
-                "bad_gem={bad_gem}"
+            let err = rt.put(patch).await.unwrap_err();
+            assert_eq!(err.status, 400);
+            assert!(
+                err.body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("scheduler.strategy")
             );
-            assert_eq!(std::fs::read(&path).unwrap(), before);
         }
-
-        // Clear gemini.pool.strategy back to null (inherit global).
-        let cleared = rt
-            .put(json!({ "gemini": { "pool": { "strategy": null } } }))
-            .await
-            .expect("clearing gemini.pool.strategy to null must succeed");
-        assert_eq!(cleared["gemini"]["pool"]["strategy"], Value::Null);
-        assert_eq!(rt.current()["gemini"]["pool"]["strategy"], Value::Null);
-        let view_after = rt.view().await;
-        assert_eq!(
-            view_after["data"]["gemini"]["pool"]["strategy"],
-            Value::Null
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
+        for strategy in [
+            json!(null),
+            json!("inherit"),
+            json!("ordered"),
+            json!(1),
+            json!(true),
+        ] {
+            let patch = json!({"vendors":{"google":{"scheduler":{"strategy":strategy}}}});
+            assert_eq!(rt.put(patch).await.unwrap_err().status, 400);
+        }
+        assert!(!path.exists());
     }
 
     struct GeminiPolicyCaptureHooks {
@@ -1936,7 +2024,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gemini_apply_and_global_inherit_resolve_effective_strategy_without_null() {
+    async fn gemini_apply_uses_google_strategy_and_ignores_other_vendors() {
         let dir = std::env::temp_dir().join(format!(
             "vm2-panel-gemini-apply-strat-{}",
             std::process::id()
@@ -1957,46 +2045,15 @@ mod tests {
             hooks.clone(),
         );
 
-        // 1. Explicit Gemini override sends "fill".
-        rt.put(json!({ "gemini": { "pool": { "strategy": "fill" } } }))
+        rt.put(json!({"vendors":{"google":{"scheduler":{"strategy":"fill","attach_native_side_requests":false}}}})).await.unwrap();
+        rt.put(json!({"vendors":{"anthropic":{"scheduler":{"strategy":"cache_first"}}}}))
             .await
             .unwrap();
-        assert_eq!(
-            hooks.applies.lock().unwrap().last().unwrap()["pool"]["strategy"],
-            json!("fill")
-        );
-
-        // 2. Reverting gemini.pool.strategy to null resolves global "balanced" (never null) for gemini-host.
-        rt.put(json!({ "gemini": { "pool": { "strategy": null } } }))
-            .await
-            .unwrap();
-        assert_eq!(rt.current()["gemini"]["pool"]["strategy"], Value::Null);
-        assert_eq!(
-            hooks.applies.lock().unwrap().last().unwrap()["pool"]["strategy"],
-            json!("balanced")
-        );
-
-        // 3. Updating global pool.strategy while gemini.pool.strategy is null broadcasts "cache_first".
-        rt.put(json!({ "pool": { "strategy": "cache_first" } }))
-            .await
-            .unwrap();
-        assert_eq!(
-            hooks.broadcasts.lock().unwrap().last().unwrap()["pool"]["strategy"],
-            json!("cache_first")
-        );
-
-        // 4. Reverting gemini.pool.strategy to null while global is "cache_first" resolves "cache_first".
-        rt.put(json!({ "gemini": { "pool": { "strategy": "balanced" } } }))
-            .await
-            .unwrap();
-        rt.put(json!({ "gemini": { "pool": { "strategy": null } } }))
-            .await
-            .unwrap();
-        assert_eq!(
-            hooks.applies.lock().unwrap().last().unwrap()["pool"]["strategy"],
-            json!("cache_first")
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
+        let applies = hooks.applies.lock().unwrap();
+        assert_eq!(applies.len(), 1);
+        assert_eq!(applies[0]["pool"]["strategy"], "fill");
+        assert_eq!(applies[0]["attach_native_side_requests"], false);
+        assert!(hooks.broadcasts.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

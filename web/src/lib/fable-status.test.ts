@@ -75,13 +75,13 @@ describe('Fable quota readings', () => {
     })
   })
 
-  it('shows 仅 Max on a non-Max slot when Fable only goes to Max', () => {
+  it('shows both eligible plans when the Fable plan gate blocks a slot', () => {
     const subject = { account_tier: 'pro', fable_requires_max: true }
     expect(fableState(subject)).toMatchObject({
       usedPct: null,
-      tone: { text: '仅 Max' },
+      tone: { text: '仅 Max 或 Team Premium' },
     })
-    expect(fableCardInfo(subject).badgeText).toBe('仅 Max')
+    expect(fableCardInfo(subject).badgeText).toBe('仅 Max 或 Team Premium')
   })
 
   it('drops the usage-credits mark once it has expired', () => {

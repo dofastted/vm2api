@@ -965,10 +965,10 @@ export function AnthropicConsolePage() {
                                     默认开启，已保存地址点击切换即保存（新地址随保存生效）。开启时直接转发调用方原始正文，保留自带的
                                     system、计费标记与工具身份；关闭时按
                                     <a
-                                      href='#/settings/protocol'
+                                      href='#/settings/anthropic-access'
                                       className='underline underline-offset-4'
                                     >
-                                      协议
+                                      设置 › Anthropic › 接入
                                     </a>
                                     里配置的人设与 system
                                     注入改写请求。只影响人设注入，不改变风控、配额、模型映射与预算下限。

@@ -54,16 +54,16 @@ vm2api 从自己的公开 payload Release 下载 `crag-v2-licensed-amd64.tar.gz`
 
 旧授权资产只作历史恢复：`payload-2026.11.16-crag-3.1.2-legacy` 使用不同载荷密钥，现行官方版本不接受该密钥的历史 `CRAGU1`、`CRAGL1` 或 `CRAGS1`。为仍有效的旧许可可通过明确完整标签保留兼容包；常规更新不会预先重签或撤销旧槽。`manifest.version` 的 `v2` 是协议族，实际下载发行版见指针的 `release.payload_tag`。
 
-amd64 默认通过 `deploy/install.sh` 一键安装/升级时会自动完成出厂包初始化并运行 `update-crag.mjs` 获取 CRAG，不需要先在面板手动拉取；注意面板一键更新（`scripts/panel-upgrade.sh`）重建控制面后只跑无参 `scripts/fleet-services.mjs`（同步 `wrap-cli` 与 telemetry）和 `scripts/vm-maintain.mjs`，**不会自动升级 CRAG**。需单独升级或指定版本时，请在面板「内核」页安装或直接在服务器执行：
+amd64 默认通过 `deploy/install.sh` 一键安装/升级时会自动完成出厂包初始化并运行 `kin-gateway update-crag` 获取 CRAG，不需要先在面板手动拉取；注意面板一键更新（`scripts/panel-upgrade.sh`）重建控制面后只跑无参 `kin-gateway fleet-services`（同步 `wrap-cli` 与 telemetry）和 `kin-gateway vm-maintain`，**不会自动升级 CRAG**。需单独升级或指定版本时，请在面板「内核」页安装或直接在服务器执行：
 
 ```bash
 sudo bash /opt/vm2api/deploy/install.sh crag-update --crag-version payload-2026.12.01-crag-5.0.0
 # 仅用于历史授权恢复；正常面板版本列表不提供这个版本
 sudo bash /opt/vm2api/deploy/install.sh crag-update --crag-version payload-2026.11.16-crag-3.1.2-legacy
-# 省略 --crag-version：按当前默认策略调用 update-crag.mjs（deploy/install.sh 本身不接受 --latest）
+# 省略 --crag-version：按当前默认策略调用 kin-gateway update-crag（deploy/install.sh 本身不接受 --latest）
 sudo bash /opt/vm2api/deploy/install.sh crag-update
-# 若需直接追 GitHub 最新 CRAG，须直接调用 update-crag.mjs
-node /opt/vm2api/scripts/update-crag.mjs /opt/vm2api --latest
+# 若需直接追 GitHub 最新 CRAG，须在控制面容器里直接调用（蓝绿部署把 vm2api 换成 bluegreen/container 里的名字）
+docker exec vm2api /opt/vm2api/image-bin/kin-gateway update-crag /opt/vm2api --latest
 ```
 
 需要包含 `scripts/seed-crag.mjs`、`scripts/update-crag.mjs` 的消费端源码/镜像；只下载一个新版 shell 到旧镜像不足以补齐 Node 更新器。支持已有 Docker 控制面和主机 Node 部署；读取进程环境或 `.env` 的 `VM2API_API_KEY` / `KIN_API_KEY`。无 `.env` 的主机 systemd 部署可由 root 从既有 `vm2api.service` 进程环境读取 key/port，不复制或打印完整环境；也可用进程环境 `PORT` 指定本地控制面端口。普通 amd64 `install` / `upgrade` 即使没有 CRAG 缓存也执行获取；`--no-start` / `--no-sync-wrap` 跳过，显式 `crag-update --no-start` 报错。当前 CRAG 发行包仅支持 amd64，ARM64 一键安装明确提示并跳过 CRAG 获取，不影响原有安装路径。缺少有效出厂包时，拉取只信任随官方 vm2api 交付的 `deploy/payload.json` 固定公钥摘要；未携带此摘要的部署仍需可信出厂包。

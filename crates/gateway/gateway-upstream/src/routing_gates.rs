@@ -177,13 +177,12 @@ fn evaluate_gemini_routing_gate(
 }
 
 fn evaluate_codex_routing_gate(
-    endpoint_kind: &InboundEndpointKind,
+    protocol: &str,
     headers: &HeaderMap,
     raw_body: &[u8],
     routing_root: &Value,
 ) -> Result<(), CanonicalStreamError> {
     let codex = routing_root.get("codex");
-    let protocol = endpoint_kind.log_protocol();
     let enabled = codex
         .and_then(|c| c.get("enabled"))
         .and_then(Value::as_bool)
@@ -203,7 +202,7 @@ fn evaluate_codex_routing_gate(
     // `openai.chat` honor `codex.protocols[protocol]` and `codex.convert` (`handle-codex.mjs:861,887`).
     let proto_allowed = match protocol {
         "anthropic.messages" => true,
-        "openai.responses" | "openai.chat" => {
+        "openai.responses" | "openai.chat" | "openai.completions" => {
             let entry = codex
                 .and_then(|c| c.get("protocols"))
                 .and_then(|p| p.get(protocol));
@@ -245,13 +244,18 @@ fn evaluate_codex_routing_gate(
         });
     }
 
-    if protocol == "openai.chat" {
-        let chat_to_codex = codex
+    if matches!(protocol, "openai.chat" | "openai.completions") {
+        let key = if protocol == "openai.chat" {
+            "chat_to_codex"
+        } else {
+            "completions_to_codex"
+        };
+        let conversion_enabled = codex
             .and_then(|c| c.get("convert"))
-            .and_then(|cv| cv.get("chat_to_codex"))
+            .and_then(|cv| cv.get(key))
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        if !chat_to_codex {
+        if !conversion_enabled {
             return Err(CanonicalStreamError {
                 code: CompactString::const_new("protocol_not_allowed"),
                 message: "request could not be converted to Codex Responses".to_owned(),
@@ -290,9 +294,41 @@ pub fn evaluate_platform_routing_gates(
     let root = unwrap_routing_root(routing_raw);
     match model_family {
         ModelFamily::Gemini => evaluate_gemini_routing_gate(endpoint_kind, root),
-        ModelFamily::Openai => evaluate_codex_routing_gate(endpoint_kind, headers, raw_body, root),
+        ModelFamily::Openai => {
+            evaluate_codex_routing_gate(endpoint_kind.log_protocol(), headers, raw_body, root)
+        }
         ModelFamily::Claude | ModelFamily::Other => Ok(()),
     }
+}
+
+pub(crate) fn is_codex_completion(ctx: &crate::UnifiedRequestContext, family: ModelFamily) -> bool {
+    family == ModelFamily::Openai && matches!(ctx.path.as_str(), "/completions" | "/v1/completions")
+}
+
+pub(crate) fn request_gate(
+    ctx: &crate::UnifiedRequestContext,
+    family: ModelFamily,
+    pool: &str,
+    diagnostic: bool,
+    routing: &Value,
+) -> Result<(), CanonicalStreamError> {
+    if is_codex_completion(ctx, family) {
+        return evaluate_codex_routing_gate(
+            "openai.completions",
+            &ctx.headers,
+            &ctx.raw_body,
+            unwrap_routing_root(routing),
+        );
+    }
+    evaluate_platform_routing_gates(
+        family,
+        &ctx.endpoint_kind,
+        pool,
+        diagnostic,
+        &ctx.headers,
+        &ctx.raw_body,
+        routing,
+    )
 }
 
 #[cfg(test)]
@@ -300,6 +336,36 @@ mod tests {
     use super::*;
     use http::HeaderValue;
     use serde_json::json;
+    #[test]
+    fn completions_and_chat_choose_independent_codex_converters() {
+        for enabled in [false, true] {
+            let routing = json!({"codex":{"convert":{"completions_to_codex":enabled,"chat_to_codex":!enabled}}});
+            for (protocol, allowed) in [("openai.completions", enabled), ("openai.chat", !enabled)]
+            {
+                let result =
+                    evaluate_codex_routing_gate(protocol, &HeaderMap::new(), b"{}", &routing);
+                assert_eq!(result.is_ok(), allowed);
+                if let Err(err) = result {
+                    assert_eq!(err.status, 400);
+                    assert_eq!(err.code, "protocol_not_allowed");
+                }
+            }
+            for family in [ModelFamily::Claude, ModelFamily::Gemini] {
+                assert!(
+                    evaluate_platform_routing_gates(
+                        family,
+                        &InboundEndpointKind::OpenAiChatCompletions,
+                        "test",
+                        false,
+                        &HeaderMap::new(),
+                        b"{}",
+                        &routing
+                    )
+                    .is_ok()
+                );
+            }
+        }
+    }
 
     #[test]
     fn codex_routing_gates_enforce_enabled_protocols_convert_and_client_restrictions() {

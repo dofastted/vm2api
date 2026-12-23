@@ -8,8 +8,8 @@ async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_cache_invali
 
 #[cfg(unix)]
 #[tokio::test]
-async fn real_kin_gateway_binary_mode_off_proxy_uds_and_bluegreen_signals() {
-    e2e_gateway::dataplane_and_waves::real_kin_gateway_binary_mode_off_proxy_uds_and_bluegreen_signals().await;
+async fn real_kin_gateway_binary_uds_and_bluegreen_signals() {
+    e2e_gateway::dataplane_and_waves::real_kin_gateway_binary_uds_and_bluegreen_signals().await;
 }
 
 #[cfg(unix)]

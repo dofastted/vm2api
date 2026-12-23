@@ -16,6 +16,7 @@ import type {
   CredentialLifecycleSummary,
   HealthVerdict,
   LiveModelCooldown,
+  Vm,
   VmCircuit,
   VmProxySnap,
 } from '@/types/panel-vm'
@@ -348,6 +349,9 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   max_sessions?: number
   max_sessions_override?: boolean
   effective_max_concurrency?: number
+  sticky_overflow?: number
+  sticky_overflow_usable?: number
+  sticky_overflow_limit?: Vm['sticky_overflow_limit']
   active_slots?: number
   active_sessions?: number
   inflight?: number
@@ -456,7 +460,7 @@ const OAUTH_ISSUES = {
   gemini_egress_unavailable: '宿主缺少可用的 kin-egress。',
   gemini_ipv4_forwarding_unavailable: '宿主 IPv4 转发未就绪。',
   gemini_sandbox_apparmor_restricted:
-    '宿主机 AppArmor 限制了非特权 user namespace，导致 Gemini 沙箱无法启动，请前往「设置 → Gemini 维护」修复或在宿主机运行 prepare-gemini。',
+    '宿主机 AppArmor 限制了非特权 user namespace，导致 Gemini 沙箱无法启动，请前往「设置 › Google › 宿主」修复或在宿主机运行 prepare-gemini。',
   gemini_sandbox_unavailable:
     '宿主机非特权沙箱（bwrap）不可用，无法启动 Gemini 隔离进程。',
 }
@@ -2572,12 +2576,11 @@ export function GeminiEnvironments({
             无需 CRAGGemini 宿主也可直接使用官方 Google AI Plan
             独立接入点与独立账号，请前往{' '}
             <Link
-              to='/settings'
-              search={{ tab: 'gemini-config' }}
-              hash='gemini-google-ai-plan'
+              to='/settings/$tab'
+              params={{ tab: 'google-forward' }}
               className='text-primary underline'
             >
-              设置 → Gemini → 官方转发链路
+              设置 › Google › 官方转发
             </Link>
             。
           </p>

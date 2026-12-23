@@ -1016,7 +1016,9 @@ fn evaluate_anthropic_gates(
         let is_fable = req.is_fable_model || req.model.to_ascii_lowercase().contains("fable");
         if is_fable
             && policy.quota.fable_requires_max
-            && !AnthropicQuotaPolicy::is_max_plan(effective_plan_tier)
+            && !effective_override
+                .and_then(|o| o.fable_plan_eligible)
+                .unwrap_or_else(|| AnthropicQuotaPolicy::is_max_plan(effective_plan_tier))
         {
             out.dispatchable_now = false;
             out.exclude_reason = Some(ExcludeReason::ModelUnsupported);
@@ -3261,7 +3263,7 @@ mod fable_7d_gate_tests {
             provider: Provider::Anthropic,
             protocol: None,
             owner_id: None,
-            plan_tier: None,
+            plan_tier: Some(CompactString::const_new("max")),
             weight_tier_mode: WeightTierMode::Manual,
             weight_tier: 5,
             auto_weight_tier: None,

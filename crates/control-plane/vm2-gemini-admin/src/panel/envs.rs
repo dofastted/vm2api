@@ -255,6 +255,7 @@ struct InvLoad {
 #[derive(Default)]
 pub(crate) struct InvState {
     cache: Option<Arc<InvEntry>>,
+    refresh_failed: bool,
     /// The one shared build in flight. Its task always clears this on exit (normal, error,
     /// timeout, cancellation and unwind) through [`InflightGuard`].
     inflight: Option<InvLoad>,
@@ -272,6 +273,7 @@ impl InvState {
     pub(crate) fn invalidate(&mut self) {
         self.epoch += 1;
         self.cache = None;
+        self.refresh_failed = false;
         self.inflight = None;
         self.last = None;
     }
@@ -290,6 +292,7 @@ impl InvState {
             return false;
         }
         self.published_seq = seq;
+        self.refresh_failed = false;
         self.last = Some(entry.clone());
         if cache {
             self.cache = Some(entry.clone());
@@ -308,6 +311,9 @@ impl Drop for InflightGuard {
     fn drop(&mut self) {
         let mut st = self.panel.inv.lock();
         if st.inflight.as_ref().is_some_and(|l| l.seq == self.seq) {
+            // Only the current registration can mark the retained snapshot as degraded.
+            // A successful load publishes before dropping its guard, including on bypass.
+            st.refresh_failed = self.seq > st.published_seq;
             st.inflight = None;
         }
     }
@@ -1029,15 +1035,18 @@ impl GeminiPanel {
                 let mut st = self.inv.lock();
                 let now = self.now();
                 let age = st.cache.as_ref().map(|c| (now - c.at).max(0));
+                let degraded = req.integration && st.refresh_failed;
                 match (st.cache.clone(), age) {
-                    (Some(c), Some(a)) if a <= swr => Plan::Use(c, "hit"),
+                    (Some(c), Some(a)) if a <= swr => {
+                        Plan::Use(c, if degraded { "stale-error" } else { "hit" })
+                    }
                     (Some(c), Some(a)) if a <= self.stale_ms() => {
                         // Stale-while-revalidate: the refresh is the same single registration a
                         // miss would share, and nobody waits on it here.
                         if st.inflight.is_none() {
                             drop(self.register_load(&mut st, false));
                         }
-                        Plan::Use(c, "stale")
+                        Plan::Use(c, if degraded { "stale-error" } else { "stale" })
                     }
                     _ => match &st.inflight {
                         Some(l) => Plan::Await(l.fut.clone(), "hit"),

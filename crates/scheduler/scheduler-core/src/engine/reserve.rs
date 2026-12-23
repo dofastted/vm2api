@@ -40,9 +40,11 @@ fn seat_probe<'a>(
     session_key: &ScopedSessionKey,
     now: u64,
     allow_lru_evict: bool,
+    overflow: u32,
     budget: &mut SelectionProbeBudget,
 ) -> SeatProbe<'a> {
     let cap = &cand.node_cfg.capacity;
+    let (max_sessions, max_primary) = seat_limits(cand.node_cfg, overflow);
     // Ranking may have happened before another task committed a session.
     // Never use the ranking snapshot as proof of a free local seat.
     if cap.max_sessions == 0 && cap.max_primary_sessions.is_none() {
@@ -55,10 +57,8 @@ fn seat_probe<'a>(
         return SeatProbe::Proceed;
     }
     let online = st.online_root_count();
-    let full = |n| {
-        (cap.max_sessions > 0 && n >= cap.max_sessions)
-            || cap.max_primary_sessions.is_some_and(|limit| n >= limit)
-    };
+    let full =
+        |n| (max_sessions > 0 && n >= max_sessions) || max_primary.is_some_and(|limit| n >= limit);
     // Even the eviction pass cannot evict an online root. Wait on the
     // existing capacity queue before spending a Redis grant on the last seat.
     let mut pending = rt.pending_new_roots.load(Ordering::Acquire);
@@ -80,14 +80,9 @@ fn seat_probe<'a>(
     // Make that probe visible to the free pass until the live check finishes.
     // The online-root check above is still valid under the same node lock.
     if !allow_lru_evict
+        && max_sessions > 0
+        && st.occupied_seat_count_at(now).saturating_add(pending) >= max_sessions
         && !st.has_held_seat_for(session_key, now)
-        && ((cap.max_sessions > 0
-            && st.occupied_seat_count_at(now).saturating_add(pending) >= cap.max_sessions)
-            || cap.max_primary_sessions.is_some_and(|limit| {
-                st.occupied_primary_seat_count_at(now)
-                    .saturating_add(pending)
-                    >= limit
-            }))
     {
         return SeatProbe::Defer;
     }
@@ -98,7 +93,54 @@ fn seat_probe<'a>(
 pub(super) enum Authorization {
     Local,
     Busy,
-    Shared(Box<dyn crate::execution::ExecutionPermit>),
+    Shared(Box<dyn crate::execution::ExecutionPermit>, u32),
+}
+
+/// Unbound capacity belongs only to this request's immediate replan. The
+/// next round still has to authorize the caller and select a live candidate.
+pub(super) struct ReplanPermit {
+    node: scheduler_proto::NodeKey,
+    generation: Option<u64>,
+    capacity: u32,
+    permit: Option<Box<dyn crate::execution::ExecutionPermit>>,
+}
+
+impl Drop for ReplanPermit {
+    fn drop(&mut self) {
+        // No upstream execution is possible before binding. Cancellation and
+        // policy errors must explicitly return even an already granted permit.
+        if let Some(permit) = self.permit.take() {
+            permit.release();
+        }
+    }
+}
+
+impl SelectionProbeBudget {
+    pub(super) async fn release_carried(
+        &mut self,
+    ) -> Result<(), crate::execution::ExecutionUnavailable> {
+        if let Some(mut held) = self.carried.take()
+            && let Some(permit) = held.permit.take()
+        {
+            permit.release_unbound().await?;
+        }
+        Ok(())
+    }
+}
+
+/// Session limits for one request. A returning session may exceed each of them,
+/// including the Codex conversation window, by the same `overflow`. 0 stays unlimited.
+fn seat_limits(node: &BackendNodeConfig, overflow: u32) -> (u32, Option<u32>) {
+    let cap = &node.capacity;
+    let max_sessions = if cap.max_sessions == 0 {
+        0
+    } else {
+        cap.max_sessions.saturating_add(overflow)
+    };
+    let max_primary = cap
+        .max_primary_sessions
+        .map(|limit| limit.saturating_add(overflow));
+    (max_sessions, max_primary)
 }
 
 fn available_capacity(node: &BackendNodeConfig, rt: &NodeRuntimeState) -> (u32, u32) {
@@ -129,26 +171,87 @@ impl SchedulerEngine {
             .map_err(|_| "execution board already installed")
     }
 
+    /// Requests this session may run above the limits of `node`: zero unless its
+    /// own live sticky record names the node.
+    /// Child agents follow the ordinary limits. Never call under a node lock.
+    pub(super) fn returning_overflow(
+        &self,
+        pool: &PoolConfig,
+        node: &BackendNodeConfig,
+        rt: &NodeRuntimeState,
+        req: &AcquireRequest,
+        session_key: &ScopedSessionKey,
+        now: u64,
+    ) -> u32 {
+        if node.capacity.sticky_overflow == 0
+            || !pool.session_sticky_enabled
+            || req.is_ephemeral_probe
+            || req
+                .parent_session_id
+                .as_deref()
+                .is_some_and(|parent| !parent.is_empty() && parent != req.session_id)
+        {
+            return 0;
+        }
+        let home = crate::affinity::get_live_session_stick_with_legacy(
+            &self.session_sticks,
+            &session_key.pool_id,
+            session_key.model_family,
+            &session_key.api_key_id,
+            &session_key.session_id,
+            req.legacy_session_id.as_ref(),
+            now,
+        )
+        .map(|(stick, _)| stick.pinned_node);
+        if home.as_ref() != Some(&node.node_key) {
+            return 0;
+        }
+        rt.inner.lock().usable_overflow(node)
+    }
+
     pub(super) async fn authorize_candidate(
         &self,
         node: &BackendNodeConfig,
         rt: &NodeRuntimeState,
+        overflow: u32,
         dry_run: bool,
         request_id: &str,
+        carried: Option<ReplanPermit>,
     ) -> Result<Authorization, crate::execution::ExecutionUnavailable> {
         let Some(board) = self.execution.get().filter(|_| !dry_run) else {
             return Ok(Authorization::Local);
         };
+        // The limit of this request, so a permit granted to a returning session
+        // is given back once the session has lost that status.
+        let limit = |cap: u32| {
+            if cap == 0 {
+                0
+            } else {
+                cap.saturating_add(overflow)
+            }
+        };
+        if let Some(mut held) = carried {
+            let (local, cap) = available_capacity(node, rt);
+            if let Some(permit) = held.permit.take() {
+                if held.node == node.node_key && held.capacity == limit(cap) && local < limit(cap) {
+                    tracing::debug!(target: "gateway_execution::reuse", %request_id, node = %node.node_key);
+                    return Ok(Authorization::Shared(permit, limit(cap)));
+                }
+                // A different destination or limit requires an acknowledged
+                // release before any further claim, including on a busy board.
+                permit.release_unbound().await?;
+            }
+        }
         let (local, cap) = available_capacity(node, rt);
-        if local >= cap {
+        if local >= limit(cap) {
             return Ok(Authorization::Busy);
         }
         Ok(
             match board
-                .claim_for_request(&node.node_key, cap, request_id)
+                .claim_for_request(&node.node_key, cap, overflow, request_id)
                 .await?
             {
-                Some(permit) => Authorization::Shared(permit),
+                Some(permit) => Authorization::Shared(permit, limit(cap)),
                 None => Authorization::Busy,
             },
         )
@@ -159,7 +262,7 @@ impl SchedulerEngine {
         auth: Authorization,
         slot: Option<ReservedSlot>,
     ) -> Result<Option<ReservedSlot>, crate::execution::ExecutionUnavailable> {
-        if let Authorization::Shared(permit) = auth {
+        if let Authorization::Shared(permit, _) = auth {
             // Recheck live health and session gates after I/O. Never wait for
             // another slot while holding this grant.
             if let Some(s) = &slot {
@@ -249,26 +352,32 @@ impl SchedulerEngine {
     ) -> Result<Option<ReservedSlot>, scheduler_proto::ScheduleError> {
         // Child sessions may share a verified root. Leave them to the full
         // lineage check, and never take a node lock across board I/O.
-        let rt = cand
-            .node_rt
-            .clone()
-            .unwrap_or_else(|| self.get_or_ensure_node_state(&cand.node_key));
-        if budget.blocked.contains(&cand.node_key) {
+        if budget.is_blocked(&cand.node_key) {
             return Ok(None);
         }
-        // A known busy node needs neither a local seat probe nor one of the
-        // bounded Redis attempts. Still subscribe to releases if no peer wins.
-        if !dry_run
-            && budget.has_alternative
-            && let Some(board) = self.execution.get()
+        if let Some(held) = &budget.carried
+            && held.node == cand.node_key
+            && (held.generation.is_none()
+                || held.generation != snap.node_generation(&cand.node_key))
         {
-            let (_, cap) = available_capacity(cand.node_cfg, &rt);
-            if board.prefer_alternative(&cand.node_key, cap) {
-                tracing::debug!(target:"gateway_execution::redirect", node = %cand.node_key, request_id = %req.request_id);
-                tracing::debug!(target:"gateway_execution::suppressed", node = %cand.node_key, request_id = %req.request_id);
-                budget.blocked.push(cand.node_key.clone());
-                return Ok(None);
+            // Never bind the retired generation or issue a duplicate claim.
+            budget.snapshot_changed = true;
+            return Err(scheduler_proto::ScheduleError::PoolExhausted {
+                retry_after_sec: Some(1),
+                explain: Box::new(explain.clone()),
+            });
+        }
+        let fallback;
+        let rt = match cand.node_rt.as_deref() {
+            Some(rt) => rt,
+            None => {
+                fallback = self.get_or_ensure_node_state(&cand.node_key);
+                &fallback
             }
+        };
+        let overflow = self.returning_overflow(pool, cand.node_cfg, rt, req, session_key, now);
+        if overflow > 0 && !budget.returning.contains(&cand.node_key) {
+            budget.returning.push(cand.node_key.clone());
         }
         let probe = if !dry_run
             && !req.is_ephemeral_probe
@@ -277,22 +386,54 @@ impl SchedulerEngine {
         {
             seat_probe(
                 cand,
-                &rt,
+                rt,
                 session_key,
                 self.now_ms(),
                 allow_lru_evict,
+                overflow,
                 budget,
             )
         } else {
             SeatProbe::Proceed
         };
         if matches!(probe, SeatProbe::Blocked) {
-            budget.blocked.push(cand.node_key.clone());
+            budget.block(&cand.node_key);
             return Ok(None);
         }
         if matches!(probe, SeatProbe::Defer) {
             budget.deferred_seats += 1;
             return Ok(None);
+        }
+        // Avoid contending on the shared hint map for every idle sticky seat
+        // in the free pass. Recheck hints only when this candidate can proceed.
+        if !dry_run
+            && overflow == 0
+            && budget.has_alternative
+            && budget
+                .carried
+                .as_ref()
+                .is_none_or(|held| held.node != cand.node_key)
+            && let Some(board) = self.execution.get()
+        {
+            let (_, cap) = available_capacity(cand.node_cfg, rt);
+            if board.prefer_alternative(&cand.node_key, cap) {
+                tracing::debug!(target:"gateway_execution::redirect", node = %cand.node_key, request_id = %req.request_id);
+                tracing::debug!(target:"gateway_execution::suppressed", node = %cand.node_key, request_id = %req.request_id);
+                budget.block(&cand.node_key);
+                return Ok(None);
+            }
+        }
+        // Ranking and seat scans can already have crossed a sync. If so,
+        // restart before spending a grant against a retired candidate.
+        if !dry_run
+            && self.execution.get().is_some()
+            && self.config.load().config_version() != snap.config_version()
+        {
+            budget.snapshot_changed = true;
+            return Err(scheduler_proto::ScheduleError::PoolExhausted {
+                retry_after_sec: Some(1),
+                explain: Box::new(explain.clone()),
+            });
         }
         let admitted = budget.admit(&cand.node_key);
         explain.probe_budget_used = budget.used() as u32;
@@ -300,18 +441,25 @@ impl SchedulerEngine {
             return Ok(None);
         }
         let auth = self
-            .authorize_candidate(cand.node_cfg, &rt, dry_run, &req.request_id)
+            .authorize_candidate(
+                cand.node_cfg,
+                rt,
+                overflow,
+                dry_run,
+                &req.request_id,
+                budget.carried.take(),
+            )
             .await
             .map_err(|_| {
                 // Loss of authority must never wait on an unrelated busy node.
-                budget.blocked.clear();
+                budget.clear_blocked();
                 scheduler_proto::ScheduleError::PoolExhausted {
                     retry_after_sec: Some(1),
                     explain: Box::new(explain.clone()),
                 }
             })?;
         if matches!(auth, Authorization::Busy) {
-            budget.blocked.push(cand.node_key.clone());
+            budget.block(&cand.node_key);
             return Ok(None);
         }
         let member = pool
@@ -335,7 +483,7 @@ impl SchedulerEngine {
             pool,
             &member,
             cand.node_cfg,
-            &rt,
+            rt,
             req,
             session_key,
             stood_in,
@@ -354,25 +502,31 @@ impl SchedulerEngine {
             },
         );
         drop(probe);
-        let slot = self.bind_execution(auth, slot).await.map_err(|_| {
-            budget.blocked.clear();
-            scheduler_proto::ScheduleError::PoolExhausted {
-                retry_after_sec: Some(1),
-                explain: Box::new(explain.clone()),
-            }
-        })?;
         if !dry_run
             && slot.is_none()
             && self.config.load().config_version() != snap.config_version()
         {
-            // No candidate from this snapshot can pass the version fence.
-            // Any shared permit must have been released successfully first.
+            if let Authorization::Shared(permit, capacity) = auth {
+                budget.carried = Some(ReplanPermit {
+                    node: cand.node_key.clone(),
+                    generation: snap.node_generation(&cand.node_key),
+                    capacity,
+                    permit: Some(permit),
+                });
+            }
             budget.snapshot_changed = true;
             return Err(scheduler_proto::ScheduleError::PoolExhausted {
                 retry_after_sec: Some(1),
                 explain: Box::new(explain.clone()),
             });
         }
+        let slot = self.bind_execution(auth, slot).await.map_err(|_| {
+            budget.clear_blocked();
+            scheduler_proto::ScheduleError::PoolExhausted {
+                retry_after_sec: Some(1),
+                explain: Box::new(explain.clone()),
+            }
+        })?;
         Ok(slot)
     }
 
@@ -408,12 +562,14 @@ impl SchedulerEngine {
         let is_admin_pin =
             req.is_admin_diagnostic && req.pin_node_key.as_deref().is_some_and(|k| !k.is_empty());
         let cap = &node.capacity;
+        let overflow = self.returning_overflow(pool, node, rt, req, session_key, now);
+        let (max_sessions, max_primary_sessions) = seat_limits(node, overflow);
 
         // 1. Lock-free single-word CAS reservation on `AtomicNodeFast::packed_cap` (zero lock if full/busy!).
         let mut cas_guard = if !dry_run {
             if !rt
                 .fast
-                .try_inc_inflight_cas(cap.max_concurrency, is_admin_pin)
+                .try_inc_inflight_cas(cap.max_concurrency, overflow, is_admin_pin)
             {
                 return None;
             }
@@ -427,6 +583,7 @@ impl SchedulerEngine {
                 let account_cap = snap.raw.codex_quota.account_max_concurrency;
                 if let Some(key) = AccountConcurrency::shared_key(node).filter(|_| account_cap > 0)
                 {
+                    let account_cap = account_cap.saturating_add(overflow);
                     if !self.account_caps.try_acquire(&key, account_cap) {
                         if let Some(ex) = explain {
                             ex.excluded.push(ExcludedEntry {
@@ -479,6 +636,8 @@ impl SchedulerEngine {
 
         let (lease_id, daily_check_info, root_online) = {
             let mut st = rt.inner.lock();
+            // The kernel limit may have changed since `overflow` was read.
+            let overflow = overflow.min(st.usable_overflow(node));
             // Read before this lease marks the root online itself.
             let root_online = DailySessionLedger::codex_child_root(req).is_some()
                 && parent_key
@@ -601,16 +760,14 @@ impl SchedulerEngine {
             // Concurrency & kernel-saturation limit (SSOT: `node.capacity` already resolves
             // inherited tier defaults vs. per-slot overrides, matching `admission` / `live_snapshot`).
             let eff_max_concurrency = st.effective_max_concurrency(cap);
-            // A wrap kernel that reports `ready_slots == 0` has every resident process slot
-            // taken: a NEW session would be refused by the kernel itself with its local
-            // no-capacity 503. A session already resident on it (own sticky session continuing)
-            // still gets served by its own live process.
+            // `ready_slots == 0` means every kernel slot ran a request when the kernel was
+            // sampled. The end of any request here discards that sample.
             let kernel_slots_full =
                 !is_admin_pin && !continuing_own_session && now < st.kernel_full_until_ms();
             if (!is_admin_pin && st.kernel_busy)
                 || kernel_slots_full
                 || eff_max_concurrency == 0
-                || st.effective_in_flight() >= eff_max_concurrency
+                || st.effective_in_flight() >= eff_max_concurrency.saturating_add(overflow)
             {
                 return None;
             }
@@ -621,7 +778,7 @@ impl SchedulerEngine {
                     st.sync_fast(&rt.fast);
                 }
 
-                let mut need_evict_any = false;
+                let mut need_evict = false;
                 let existing_turn = st.active_sessions.contains_key(session_key);
                 if existing_turn
                     && st.active_session_parents.get(session_key) != parent_key.as_ref()
@@ -636,36 +793,22 @@ impl SchedulerEngine {
                         .held_seats
                         .get(session_key)
                         .is_some_and(|h| h.held_until_ms > now);
-                if cap.max_sessions > 0 {
-                    if !already_active && st.online_root_count() >= cap.max_sessions {
+                if max_sessions > 0 {
+                    if !already_active && st.online_root_count() >= max_sessions {
                         return None;
                     }
                     let has_own_seat = merging_idle || st.has_seat_for(root, now);
-                    if !has_own_seat && st.occupied_seat_count_at(now) >= cap.max_sessions {
-                        if !allow_lru_evict || !st.has_evictable_idle_held_seat(now, false) {
+                    if !has_own_seat && st.occupied_seat_count_at(now) >= max_sessions {
+                        if !allow_lru_evict || !st.has_evictable_idle_held_seat(now) {
                             return None;
                         }
-                        need_evict_any = true;
+                        need_evict = true;
                     }
                 }
-
-                let mut need_evict_primary = false;
-                if let Some(max_primary) = cap.max_primary_sessions {
-                    if !already_active && st.online_root_count() >= max_primary {
-                        return None;
-                    }
-                    let has_own_primary = merging_idle
-                        || already_active
-                        || st
-                            .held_seats
-                            .get(root)
-                            .is_some_and(|h| h.is_primary && h.held_until_ms > now);
-                    if !has_own_primary && st.occupied_primary_seat_count_at(now) >= max_primary {
-                        if !allow_lru_evict || !st.has_evictable_idle_held_seat(now, true) {
-                            return None;
-                        }
-                        need_evict_primary = true;
-                    }
+                if !already_active
+                    && max_primary_sessions.is_some_and(|max| st.online_root_count() >= max)
+                {
+                    return None;
                 }
                 if let (Some(max_sub), Some(pk)) =
                     (cap.max_subagents_per_session, parent_key.as_ref())
@@ -684,16 +827,9 @@ impl SchedulerEngine {
                 }
 
                 // Perform LRU idle held-seat eviction only AFTER all admission checks (including RPM) passed.
-                if !dry_run && need_evict_primary {
-                    if let Some(max_primary) = cap.max_primary_sessions {
-                        while st.occupied_primary_seat_count_at(now) >= max_primary {
-                            st.evict_oldest_idle_held_seat(now, true)?;
-                        }
-                    }
-                }
-                if !dry_run && need_evict_any && cap.max_sessions > 0 {
-                    while st.occupied_seat_count_at(now) >= cap.max_sessions {
-                        st.evict_oldest_idle_held_seat(now, false)?;
+                if !dry_run && need_evict {
+                    while st.occupied_seat_count_at(now) >= max_sessions {
+                        st.evict_oldest_idle_held_seat(now)?;
                     }
                 }
             }
@@ -900,6 +1036,9 @@ impl SchedulerEngine {
             return;
         }
         st.in_flight = st.in_flight.saturating_sub(1);
+        if st.kernel_ready_slots == Some(0) {
+            st.kernel_ready_slots = None;
+        }
         rt.fast.dec_inflight();
         st.committed_leases.remove(lease_id);
         if is_probe_one {

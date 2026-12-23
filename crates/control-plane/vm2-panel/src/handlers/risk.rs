@@ -1780,10 +1780,12 @@ async fn aggregated_logs_get(
         .map(|s| s.trim().to_lowercase())
         .unwrap_or_default();
 
+    let start = std::time::Instant::now();
     let heavy = match d.store.db().heavy().await {
         Ok(c) => c,
         Err(e) => return store_failed(&e),
     };
+    let acquired = std::time::Instant::now();
     let pg_rows = match heavy
         .query(
             "SELECT request_id, created_at,
@@ -1816,7 +1818,9 @@ async fn aggregated_logs_get(
         Err(e) => return store_failed(&e),
     };
 
-    let raw_cap_hit = pg_rows.len() as i64 >= AGGREGATED_LOGS_ROW_CAP;
+    let fetched = std::time::Instant::now();
+    let row_count = pg_rows.len();
+    let raw_cap_hit = row_count as i64 >= AGGREGATED_LOGS_ROW_CAP;
     let mut candidates: Vec<(UsageRiskRow, ClassifiedRiskRow)> = Vec::new();
     let mut user_ids: HashSet<String> = HashSet::new();
     let mut key_ids: HashSet<String> = HashSet::new();
@@ -1842,7 +1846,18 @@ async fn aggregated_logs_get(
         candidates.push((row, classified));
     }
 
+    tracing::debug!(
+        target: "panel_read",
+        operation = "risk_usage_logs",
+        rows = row_count,
+        matched = candidates.len(),
+        pool_us = (acquired - start).as_micros() as u64,
+        query_us = (fetched - acquired).as_micros() as u64,
+        projection_us = fetched.elapsed().as_micros() as u64,
+        "panel read phases"
+    );
     if candidates.is_empty() {
+        drop(heavy);
         return json(
             StatusCode::OK,
             &ok(json!({
@@ -1854,6 +1869,7 @@ async fn aggregated_logs_get(
         );
     }
 
+    let enrichment_started = std::time::Instant::now();
     let mut user_names: HashMap<String, String> = HashMap::new();
     if !user_ids.is_empty() {
         let uids: Vec<String> = user_ids.into_iter().collect();
@@ -1931,6 +1947,7 @@ async fn aggregated_logs_get(
         Err(e) => return store_failed(&e),
     };
 
+    let projection_started = std::time::Instant::now();
     let mut device_ban_by_key = HashMap::new();
     let mut session_ban_by_key = HashMap::new();
     for rec in device_blocks {
@@ -2122,7 +2139,16 @@ async fn aggregated_logs_get(
         }
     }
 
+    let cluster_started = std::time::Instant::now();
     let (total_events, truncated, clusters) = aggregate_risk_clusters(enriched, limit, raw_cap_hit);
+    tracing::debug!(
+        target: "panel_read",
+        operation = "risk_clusters",
+        enrichment_us = (projection_started - enrichment_started).as_micros() as u64,
+        projection_us = (cluster_started - projection_started).as_micros() as u64,
+        cluster_us = cluster_started.elapsed().as_micros() as u64,
+        "panel read phases"
+    );
     json(
         StatusCode::OK,
         &ok(json!({

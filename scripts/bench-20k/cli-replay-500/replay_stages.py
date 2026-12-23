@@ -85,6 +85,9 @@ def report(folder):
 
     if mode == "burst":
         return {"ramp": window(0, 12000), "burst": window(12000, 18000)}
+    if mode == "windows":
+        return {"ramp": window(0, 12000), "formal": window(12000, 72000),
+                "windows": [window(lo, lo + 6000) for lo in range(12000, 72000, 6000)]}
     if mode != "sustain":
         raise ValueError("unrecognized mode")
     return {"formal": window(300000, 900000),

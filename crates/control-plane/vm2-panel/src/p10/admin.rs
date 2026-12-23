@@ -189,7 +189,8 @@ async fn routing_put(State(state): State<PanelState>, body: Body) -> Response {
             &json!({
                 "ok": true,
                 "routing": crate::routing::config::public_routing_config(&rt.current()),
-                "applied_concurrency": data.get("applied_concurrency").cloned().unwrap_or(Value::Null),
+                "applied": data["applied"],
+                "routing_version": data["routing_version"],
                 "applied_rpm": data.get("applied_rpm").cloned().unwrap_or(Value::Null),
             }),
         ),

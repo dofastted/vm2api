@@ -35,6 +35,7 @@
 
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
+import { networkInterfaces } from 'node:os'
 import { join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 
@@ -111,6 +112,10 @@ function parseArgs(argv) {
         break
       case '--pg-container':
         args.pgContainer = v
+        i += 1
+        break
+      case '--pg-loopback-port':
+        args.pgLoopbackPort = parsePositiveInt(v, k)
         i += 1
         break
       case '--pg-db':
@@ -199,6 +204,16 @@ function parseArgs(argv) {
         throw new Error(`Unknown argument: ${k}`)
     }
   }
+  // Keep the Docker socket out of a network-isolated benchmark container.
+  // The runner resets SQL statistics, so never infer this mode from the environment.
+  if (args.pgLoopbackPort) {
+    const interfaces = Object.values(networkInterfaces()).flat()
+    if (args.pgLoopbackPort > 65535 || argv.includes('--pg-container') ||
+        !argv.includes('--pg-db') || !args.pgAppUser || args.pgAppUser === args.pgUser ||
+        new URL(args.baseUrl).hostname !== '127.0.0.1' || interfaces.some((n) => !n.internal)) {
+      throw new Error('--pg-loopback-port requires an isolated loopback network, explicit DB and dedicated app role')
+    }
+  }
   if (!args.outDir) {
     args.outDir = `/tmp/vm2api-pg-redis-perf/${args.commit}/${args.label}`
   }
@@ -210,11 +225,11 @@ function sqlLiteral(value) {
 }
 
 function psql(args, sql) {
-  return execFileSync(
-    'docker',
-    ['exec', args.pgContainer, 'psql', '-U', args.pgUser, '-d', args.pgDb, '-At', '-F', '\t', '-c', sql],
-    { encoding: 'utf8' },
-  ).trim()
+  const flags = ['-X', '-U', args.pgUser, '-d', args.pgDb, '-At', '-F', '\t', '-c', sql]
+  const command = args.pgLoopbackPort
+    ? ['psql', '-h', '127.0.0.1', '-p', String(args.pgLoopbackPort), ...flags]
+    : ['docker', 'exec', args.pgContainer, 'psql', ...flags]
+  return execFileSync(command[0], command.slice(1), { encoding: 'utf8' }).trim()
 }
 
 function resetPgStats(args) {
@@ -672,6 +687,7 @@ async function main() {
     passed,
     config: {
       pgDb: args.pgDb,
+      pgLoopbackPort: args.pgLoopbackPort,
       pgUser: args.pgUser,
       pgAppUser: effectiveAppUser,
       pgAppName: allowedAppNames,

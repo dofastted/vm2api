@@ -6,11 +6,7 @@ import type {
   UsageLogsBatchResult,
 } from '@/types/panel-usage-logs'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import {
-  BURST_THRESHOLD,
-  HOVER_RELEASE_GRACE_MS,
-  MAX_PAUSED_BUFFER,
-} from './live-merge'
+import { BURST_THRESHOLD, MAX_PAUSED_BUFFER } from './live-merge'
 import {
   startUsageLogsStream,
   type LiveLogsStatus,
@@ -169,6 +165,7 @@ function createFakeDoc() {
   const listeners = new Map<string, Set<FakeListener>>()
   const doc = {
     visibilityState: 'visible' as DocumentVisibilityState,
+    activeElement: null as unknown,
     addEventListener(type: string, cb: FakeListener) {
       let set = listeners.get(type)
       if (!set) {
@@ -558,7 +555,7 @@ describe('useLiveUsageLogs', () => {
     hook.unmount()
   })
 
-  it('keeps hover pause active for a 1.2s grace period after pointerleave', () => {
+  it('does not pause on pointerenter/pointerleave over the scroll container', () => {
     makeFakeQueryClient()
     const { el } = createFakeScrollEl()
     const startStream = vi.fn((opts: StartUsageLogsStreamOptions) => {
@@ -576,15 +573,241 @@ describe('useLiveUsageLogs', () => {
       startStream,
     })
 
+    expect(hook.current.status).toBe('live')
+    expect(hook.current.pauseReason).toBeNull()
+
     el.dispatch('pointerenter')
-    expect(hook.current.status).toBe('paused')
+    expect(hook.current.status).toBe('live')
+    expect(hook.current.pauseReason).toBeNull()
 
     el.dispatch('pointerleave')
-    vi.advanceTimersByTime(HOVER_RELEASE_GRACE_MS - 1)
-    expect(hook.current.status).toBe('paused')
-
-    vi.advanceTimersByTime(1)
     expect(hook.current.status).toBe('live')
+    expect(hook.current.pauseReason).toBeNull()
+    hook.unmount()
+  })
+
+  it('pauses only on keyboard focus-visible inside table and clears on pointerdown, outside focus, or DOM removal', () => {
+    makeFakeQueryClient()
+    const { el, insideNode } = createFakeScrollEl()
+    const startStream = vi.fn((opts: StartUsageLogsStreamOptions) => {
+      opts.onStatus('live')
+      return () => {}
+    })
+
+    const mutationState: { cb: MutationCallback | null } = { cb: null }
+    const disconnect = vi.fn()
+    const observe = vi.fn()
+    class FakeNode {}
+    Object.setPrototypeOf(el, FakeNode.prototype)
+    vi.stubGlobal('Node', FakeNode)
+    vi.stubGlobal(
+      'MutationObserver',
+      class FakeMutationObserver {
+        constructor(cb: MutationCallback) {
+          mutationState.cb = cb
+        }
+        observe = observe
+        disconnect = disconnect
+      }
+    )
+
+    const hook = mountHook({
+      filters: {},
+      enabled: true,
+      snapshotReady: true,
+      queryKey: ['panel', 'usage-logs', 'batch', {}],
+      scrollRef: { current: el },
+      detailOpen: false,
+      startStream,
+    })
+
+    // Mouse focus (:focus-visible is false) must NOT pause
+    const mouseTarget = {
+      matches: (selector: string) => selector !== ':focus-visible',
+    }
+    el.dispatch('focusin', { target: mouseTarget })
+    expect(hook.current.status).toBe('live')
+    expect(hook.current.pauseReason).toBeNull()
+
+    // Keyboard focus (:focus-visible is true) MUST pause with reason 'focus'
+    const keyboardTarget = {
+      matches: (selector: string) => selector === ':focus-visible',
+    }
+    el.dispatch('focusin', { target: keyboardTarget })
+    expect(hook.current.status).toBe('paused')
+    expect(hook.current.pauseReason).toBe('focus')
+    expect(observe).toHaveBeenCalledWith(el, { childList: true, subtree: true })
+
+    // Document pointerdown clears keyboard focus pause
+    fakeDoc.dispatch('pointerdown')
+    expect(hook.current.status).toBe('live')
+    expect(hook.current.pauseReason).toBeNull()
+
+    // Document focusin outside el clears focus pause
+    el.dispatch('focusin', { target: keyboardTarget })
+    expect(hook.current.status).toBe('paused')
+    fakeDoc.dispatch('focusin', { target: { __outside: true } })
+    expect(hook.current.status).toBe('live')
+    expect(hook.current.pauseReason).toBeNull()
+
+    // Focused child unmounted without firing focusout clears focus pause via MutationObserver
+    el.dispatch('focusin', { target: insideNode })
+    expect(hook.current.status).toBe('paused')
+    fakeDoc.activeElement = null
+    mutationState.cb?.([], {} as MutationObserver)
+    expect(hook.current.status).toBe('live')
+    expect(hook.current.pauseReason).toBeNull()
+    expect(disconnect).toHaveBeenCalled()
+
+    hook.unmount()
+  })
+
+  it('setPaused(false) clears single-page scroll, focus, and selection blockers and flushes buffered rows', () => {
+    const qc = makeFakeQueryClient()
+    const { el, insideNode } = createFakeScrollEl()
+    let streamOpts!: StartUsageLogsStreamOptions
+    const startStream = vi.fn((opts: StartUsageLogsStreamOptions) => {
+      streamOpts = opts
+      opts.onStatus('live')
+      return () => {}
+    })
+
+    const hook = mountHook({
+      filters: {},
+      enabled: true,
+      snapshotReady: true,
+      queryKey: ['panel', 'usage-logs', 'batch', {}],
+      scrollRef: { current: el },
+      rowHeight: 36,
+      detailOpen: false,
+      startStream,
+    })
+
+    // Single-page scroll + focus + selection pause
+    el.scrollTop = 48
+    el.dispatch('scroll')
+    const blur = vi.fn()
+    fakeDoc.activeElement = Object.assign(insideNode, { blur })
+    el.dispatch('focusin', {
+      target: { matches: (sel: string) => sel === ':focus-visible' },
+    })
+    const removeAllRanges = vi.fn()
+    currentSelection = {
+      isCollapsed: false,
+      rangeCount: 1,
+      anchorNode: insideNode,
+      focusNode: insideNode,
+    }
+    vi.stubGlobal('window', {
+      getSelection: () => ({ ...currentSelection, removeAllRanges }),
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    })
+    fakeDoc.dispatch('selectionchange')
+
+    expect(hook.current.status).toBe('paused')
+    expect(hook.current.pauseReason).toBe('scrolled')
+
+    streamOpts.onRows(
+      [makeRow('log_resume_1', '2026-12-19T10:00:25.000Z')],
+      '1:1'
+    )
+    expect(hook.current.pendingCount).toBe(1)
+
+    // Resuming via badge clears all single-page auto-pause blockers and flushes
+    hook.current.setPaused(false)
+    flushRaf()
+
+    expect(el.scrollTop).toBe(0)
+    expect(blur).toHaveBeenCalledTimes(1)
+    expect(removeAllRanges).toHaveBeenCalledTimes(1)
+    expect(hook.current.status).toBe('live')
+    expect(hook.current.pauseReason).toBeNull()
+    expect(hook.current.pendingCount).toBe(0)
+    expect(qc.setQueryData).toHaveBeenCalledTimes(1)
+    hook.unmount()
+  })
+
+  it('reports accurate pauseReason for manual, multi-page, detail, scrolled, selection, and focus', () => {
+    const { el, insideNode } = createFakeScrollEl()
+    let cache: InfiniteData<UsageLogsBatchResult, UsageLogCursor | null> = {
+      pages: [
+        {
+          logs: [makeRow('log_base', '2026-12-19T10:00:00.000Z')],
+          nextCursor: null,
+          hasMore: false,
+        },
+      ],
+      pageParams: [null],
+    }
+    harnessState.queryClient = {
+      getQueryData: () => cache,
+      getQueryState: () => ({ fetchStatus: 'idle' }),
+      setQueryData: vi.fn(),
+      resetQueries: vi.fn(async () => {}),
+      invalidateQueries: vi.fn(async () => {}),
+    } as unknown as QueryClient
+    const startStream = vi.fn((opts: StartUsageLogsStreamOptions) => {
+      opts.onStatus('live')
+      return () => {}
+    })
+
+    const hook = mountHook({
+      filters: {},
+      enabled: true,
+      snapshotReady: true,
+      queryKey: ['panel', 'usage-logs', 'batch', {}],
+      scrollRef: { current: el },
+      rowHeight: 36,
+      detailOpen: false,
+      startStream,
+    })
+
+    expect(hook.current.pauseReason).toBeNull()
+
+    el.dispatch('focusin', { target: insideNode })
+    expect(hook.current.pauseReason).toBe('focus')
+
+    currentSelection = {
+      isCollapsed: false,
+      rangeCount: 1,
+      anchorNode: insideNode,
+      focusNode: insideNode,
+    }
+    fakeDoc.dispatch('selectionchange')
+    expect(hook.current.pauseReason).toBe('selection')
+
+    el.scrollTop = 30
+    el.dispatch('scroll')
+    expect(hook.current.pauseReason).toBe('scrolled')
+
+    hook.rerender({ detailOpen: true })
+    expect(hook.current.pauseReason).toBe('detail')
+
+    hook.current.setPaused(true)
+    expect(hook.current.pauseReason).toBe('manual')
+
+    hook.current.setPaused(false)
+    hook.rerender({ detailOpen: false })
+    expect(hook.current.pauseReason).toBeNull()
+
+    // Multi-page triggers exitedLive -> pauseReason 'multi-page'
+    cache = {
+      pages: [
+        ...cache.pages,
+        {
+          logs: [makeRow('log_p2', '2026-12-19T09:59:00.000Z')],
+          nextCursor: null,
+          hasMore: false,
+        },
+      ],
+      pageParams: [null, null],
+    }
+    hook.rerender({ isFetching: true })
+    hook.rerender({ isFetching: false })
+    expect(hook.current.status).toBe('paused')
+    expect(hook.current.pauseReason).toBe('multi-page')
+
     hook.unmount()
   })
 
@@ -1275,9 +1498,9 @@ describe('useLiveUsageLogs', () => {
     hook.unmount()
   })
 
-  it('resamples hover/focus/scroll state when scroll container rebinds so hover pause does not get stuck', () => {
+  it('resamples focus and scroll state when scroll container rebinds so pause does not get stuck', () => {
     makeFakeQueryClient()
-    const { el: el1 } = createFakeScrollEl()
+    const { el: el1, insideNode } = createFakeScrollEl()
     const { el: el2 } = createFakeScrollEl()
     const startStream = vi.fn((opts: StartUsageLogsStreamOptions) => {
       opts.onStatus('live')
@@ -1291,20 +1514,22 @@ describe('useLiveUsageLogs', () => {
       queryKey: ['panel', 'usage-logs', 'batch', {}],
       scrollRef: { current: el1 },
       scrollElement: el1,
+      rowHeight: 36,
       detailOpen: false,
       startStream,
     })
 
-    // Hover el1, leave (starts 1.2s grace timer), then switch container before grace expires
-    el1.dispatch('pointerenter')
-    expect(hook.current.status).toBe('paused')
-    el1.dispatch('pointerleave')
+    // Pause el1 via focusin and scroll, then switch container
+    el1.dispatch('focusin', { target: insideNode })
+    el1.scrollTop = 40
+    el1.dispatch('scroll')
     expect(hook.current.status).toBe('paused')
 
     hook.rerender({ scrollRef: { current: el2 }, scrollElement: el2 })
 
-    // Rebinding must resample hovered=false instead of staying stuck in paused
+    // Rebinding must resample focus/scroll=false instead of staying stuck in paused
     expect(hook.current.status).toBe('live')
+    expect(hook.current.pauseReason).toBeNull()
     hook.unmount()
   })
 })

@@ -474,7 +474,63 @@ impl LockedCtx {
                 journal::token_digest(&stamp),
             );
         }
+        if outcome.ok() && truthy(outcome.mapped.get("refreshed")) {
+            self.refresh_subscription(&slot, &outcome, &snapshot).await;
+        }
         outcome
+    }
+
+    // The grant is already sealed and published. Profile failures must never turn a successful
+    // rotation into a retry, and this read cannot recursively refresh the same slot.
+    async fn refresh_subscription(
+        &self,
+        slot: &SlotRef,
+        outcome: &EnsureOutcome,
+        snapshot: &Value,
+    ) {
+        let observed_at = (self.clock)();
+        let body = outcome
+            .raw
+            .as_ref()
+            .and_then(|r| r.get("body"))
+            .unwrap_or(&Value::Null);
+        let embedded = body
+            .get("subscription_profile")
+            .or_else(|| body.get("profile"))
+            .unwrap_or(body);
+        let mut profile =
+            crate::usage_probe::oauth_subscription_from_profile(embedded, observed_at);
+        if profile["subscription_type"].is_null() {
+            let res = self
+                .executor
+                .run_read_only(
+                    &slot.target(),
+                    WorkerOp::Profile,
+                    &WorkerCall {
+                        timeout_ms: Some(5_000),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            if !truthy(res.get("ok")) {
+                // Keep the previous verified subscription until the next periodic profile read.
+                return;
+            }
+            profile =
+                crate::usage_probe::oauth_subscription_from_profile(&res["body"], observed_at);
+        } else {
+            // Some refresh responses carry only the plan, without repeating the grant identity.
+            for field in ["account_uuid", "org_uuid"] {
+                if profile[field].is_null() {
+                    profile[field] = snapshot[field].clone();
+                }
+            }
+        }
+        if !profile["subscription_type"].is_null() {
+            self.executor
+                .publisher
+                .publish_subscription(&slot.vm_id, &profile);
+        }
     }
 
     async fn retry_pending_publish_locked(

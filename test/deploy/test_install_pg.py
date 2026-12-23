@@ -89,6 +89,7 @@ resolve_local_db_ports() {{ :; }}
 wait_health() {{ :; }}
 verify_db_runtime() {{ :; }}
 refresh_slot_services() {{ :; }}
+node_preflight() {{ :; }}
 compose() {{ echo "$*" >> "{trace}"; return 0; }}
 ensure_env
 start_stack
@@ -114,6 +115,7 @@ resolve_local_db_ports() {{ :; }}
 wait_health() {{ :; }}
 verify_db_runtime() {{ :; }}
 refresh_slot_services() {{ :; }}
+node_preflight() {{ :; }}
 compose() {{ echo "$*" >> "{trace}"; return 0; }}
 ensure_env
 start_stack
@@ -142,6 +144,7 @@ wait_local_service_ready() {{ echo "wait:$1" >> "{trace}"; return 0; }}
 wait_health() {{ :; }}
 verify_db_runtime() {{ :; }}
 refresh_slot_services() {{ :; }}
+node_preflight() {{ :; }}
 compose() {{ echo "$*" >> "{trace}"; return 0; }}
 ensure_env
 start_stack
@@ -196,6 +199,7 @@ resolve_local_db_ports() {{ :; }}
 wait_health() {{ :; }}
 verify_db_runtime() {{ :; }}
 refresh_slot_services() {{ :; }}
+node_preflight() {{ :; }}
 compose() {{ echo "$*" >> "{trace}"; return 0; }}
 start_stack
 """
@@ -247,6 +251,7 @@ wait_local_service_ready() {{ echo "wait:$1" >> "{trace}"; return 0; }}
 wait_health() {{ :; }}
 verify_db_runtime() {{ :; }}
 refresh_slot_services() {{ :; }}
+node_preflight() {{ :; }}
 compose() {{ echo "$*" >> "{trace}"; return 0; }}
 ensure_env
 start_stack
@@ -351,6 +356,7 @@ wait_local_service_ready() { :; }
 wait_health() { :; }
 verify_db_runtime() { :; }
 refresh_slot_services() { :; }
+node_preflight() { :; }
 need_local_pg() { return "${TEST_LOCAL_PG:-1}"; }
 need_local_redis() { return "${TEST_LOCAL_REDIS:-1}"; }
 compose() {
@@ -416,6 +422,16 @@ compose() {
         self.assertEqual(self.calls(), ["build vm2api"])
         self.assertFalse((self.root / "Dockerfile.dockerignore").exists())
         self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_old_node_settings_restore_the_source_before_any_container_changes(self):
+        res = self.upgrade(
+            "checkout_tag v1.2.7\nenv_set KEEP prepared\nnode_preflight() { return 1; }\nstart_stack\n"
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self.git(self.root, "branch", "--show-current").strip(), "production")
+        self.assertEqual((self.root / "VERSION").read_text(), "1.2.6\n")
+        self.assertEqual((self.root / ".env").read_text(), "KEEP=operator\n")
+        self.assertEqual(self.calls(), ["build vm2api"])
 
     def release_changing_routing(self):
         """Publish v1.2.8, a release that also changes the panel-written routing.json."""
@@ -509,6 +525,109 @@ compose() {
         self.assertEqual((self.root / ".env").read_text(), "old Gemini protocol\n")
         self.assertEqual(self.git(self.root, "branch", "--show-current").strip(), "production")
         self.assertEqual(self.calls(), [])
+
+
+class ImageUpgradeAbortTests(unittest.TestCase):
+    """An image upgrade that stops before changing any container leaves the deployment as it was."""
+
+    OLD = {
+        "VERSION": "1.2.6\n",
+        "docker-compose.yml": "services:\n  vm2api: {} # old\n",
+        "deploy/install.sh": "old installer\n",
+        ".env": "VM2API_IMAGE_TAG=v1.2.6\nKEEP=operator\nVM2API_DB_DRIVER=postgres\n",
+    }
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="vm2api image upgrade ")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name) / "installed"
+        for name, content in self.OLD.items():
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / name).write_text(content)
+
+    def run_cli(self, body="cmd_upgrade", **env):
+        return run_defs(
+            """
+INSTALL_DIR="$TEST_INSTALL_DIR"
+TARGET_VERSION=v1.2.7
+need_root() { :; }
+require_cmds() { :; }
+resolve_host_arch() { HOST_ARCH=amd64; }
+print_banner() { :; }
+print_login_banner() { :; }
+latest_release_tag() { echo v1.2.7; }
+release_notes() { :; }
+print_changelog_slice() { :; }
+prepare_arm64_host() { :; }
+prepare_crag_host() { :; }
+prepare_docker_crag_apparmor() { :; }
+prepare_gemini_host() { :; }
+resolve_local_db_ports() { :; }
+need_local_pg() { return 1; }
+need_local_redis() { return 1; }
+need_local_redis_state() { return 1; }
+wait_health() { :; }
+verify_db_runtime() { :; }
+refresh_slot_services() { :; }
+run_upgrade_vm_maintain() { :; }
+SYNC_WRAP=0
+fetch_file() {
+  case "$2" in
+    VERSION) printf '1.2.7\\n' > "$3" ;;
+    docker-compose.yml) printf 'services:\\n  vm2api: {} # new\\n' > "$3" ;;
+    *) printf 'new %s\\n' "$2" > "$3" ;;
+  esac
+}
+node_preflight() { return "${TEST_PREFLIGHT:-0}"; }
+compose() {
+  case "$1" in
+    pull) return "${TEST_FAIL_PULL:-0}" ;;
+    up) return "${TEST_FAIL_UP:-0}" ;;
+  esac
+}
+""" + body,
+            {"TEST_INSTALL_DIR": str(self.root), **env},
+        )
+
+    def assert_untouched(self, res):
+        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+        for name, content in self.OLD.items():
+            self.assertEqual((self.root / name).read_text(), content, name)
+        self.assertFalse((self.root / "CHANGELOG.md").exists())
+        self.assertFalse((self.root / "docker-compose.yml.bak").exists())
+
+    def test_old_node_settings_leave_the_old_release_reported_and_upgradable(self):
+        self.assert_untouched(self.run_cli(TEST_PREFLIGHT="1"))
+        check = self.run_cli("cmd_check")
+        self.assertIn("当前: 1.2.6", check.stdout)
+        self.assertNotIn("已是最新", check.stdout + check.stderr)
+
+        res = self.run_cli()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual((self.root / "VERSION").read_text(), "1.2.7\n")
+        self.assertIn("VM2API_IMAGE_TAG=v1.2.7", (self.root / ".env").read_text())
+
+    def test_failed_image_pull_restores_the_deployment_files(self):
+        self.assert_untouched(self.run_cli(TEST_FAIL_PULL="1"))
+
+    def test_failed_host_preparation_restores_the_deployment_files(self):
+        self.assert_untouched(self.run_cli("prepare_crag_host() { return 1; }\ncmd_upgrade"))
+
+    def test_failed_recreation_keeps_the_target_release(self):
+        res = self.run_cli(TEST_FAIL_UP="1")
+        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual((self.root / "VERSION").read_text(), "1.2.7\n")
+        self.assertIn("VM2API_IMAGE_TAG=v1.2.7", (self.root / ".env").read_text())
+
+    def test_failed_migration_restores_the_release_and_leaves_env_to_the_migrator(self):
+        res = self.run_cli(
+            "has_unmigrated_sqlite() { return 0; }\nAUTO_MIGRATE=1\nTARGET_VERSION=v2.0.251\n"
+            'cmd_db_migrate() { env_set MIGRATOR_WROTE 1; return 1; }\ncmd_upgrade'
+        )
+        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+        for name in ("VERSION", "docker-compose.yml", "deploy/install.sh"):
+            self.assertEqual((self.root / name).read_text(), self.OLD[name], name)
+        self.assertIn("MIGRATOR_WROTE=1", (self.root / ".env").read_text())
 
 
 class InstallPgWrapperRoutingTests(unittest.TestCase):
@@ -636,6 +755,8 @@ class ReplaceDbToPgPreflightTests(unittest.TestCase):
             (root / "data").mkdir(parents=True)
             (root / "data" / "kin.db").write_text("sqlite", encoding="utf-8")
             (root / "package.json").write_text('{"name":"vm2api","type":"module"}\n', encoding="utf-8")
+            (root / "scripts").mkdir()
+            (root / "scripts" / "migrate-sqlite-to-pg.mjs").write_text("export {}\n", encoding="utf-8")
             fake_bin.mkdir()
 
             stop_log = Path(tmp) / "systemctl.log"
@@ -918,6 +1039,67 @@ echo "ACTION=$UPGRADE_SQLITE_ACTION TAG=$UPGRADE_RESOLVED_TAG"
             self.assertIn("ACTION=migrate_pg", mig_res.stdout)
             self.assertIn("TAG=v2.0.0", mig_res.stdout)
 
+    def test_sqlite_upgrade_to_a_node_free_release_prints_two_steps_and_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "app"
+            (root / "data").mkdir(parents=True)
+            (root / "data" / "kin.db").write_text("sqlite", encoding="utf-8")
+            env_text = "VM2API_IMAGE_TAG=v1.5.160\nVM2API_DB_DRIVER=sqlite\n"
+            (root / ".env").write_text(env_text, encoding="utf-8")
+            for choice in ("AUTO_MIGRATE=1", "AUTO_MIGRATE=1\nNO_START=1", "is_interactive() { return 1; }"):
+                res = run_defs(
+                    f"""
+INSTALL_DIR="{root}"
+HOST_ARCH=amd64
+{choice}
+resolve_sqlite_upgrade_choice v2.0.254 image
+echo REACHED
+"""
+                )
+                out = res.stdout + res.stderr
+                self.assertNotEqual(res.returncode, 0, out)
+                self.assertNotIn("REACHED", out)
+                self.assertIn("upgrade --migrate-pg --version v2.0.251", out)
+                self.assertEqual((root / ".env").read_text(encoding="utf-8"), env_text)
+
+    def test_migration_script_refuses_a_node_free_image_before_stopping_anything(self):
+        for node_free in (True, False):
+            with self.subTest(node_free=node_free), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "app"
+                fake_bin = Path(tmp) / "bin"
+                (root / "data").mkdir(parents=True)
+                (root / "data" / "kin.db").write_text("sqlite", encoding="utf-8")
+                (root / "docker-compose.yml").write_text("services:\n  vm2api: {}\n", encoding="utf-8")
+                fake_bin.mkdir()
+                log = Path(tmp) / "docker.log"
+                marker = "echo vm2api-node-free" if node_free else ":"
+                make_exe(
+                    fake_bin / "docker",
+                    f"""#!/usr/bin/env bash
+echo "$*" >> "{log}"
+case "$*" in
+  *node-free*) {marker} ;;
+  *"--entrypoint node"*) exit 1 ;;
+esac
+exit 0
+""",
+                )
+                for tool in ("curl", "openssl", "python3", "psql", "pg_dump", "pg_isready"):
+                    make_exe(fake_bin / tool, "#!/usr/bin/env bash\nexit 0\n")
+                env = os.environ.copy()
+                env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+                res = subprocess.run(
+                    ["bash", str(REPLACE_PG), "--dir", str(root), "--mode", "docker",
+                     "--database-url", "postgresql://u:p@127.0.0.1:5432/vm2api",
+                     "--no-redis", "--no-install-deps", "--yes"],
+                    env=env, capture_output=True, text=True, timeout=30,
+                )
+                out = res.stdout + res.stderr
+                calls = log.read_text(encoding="utf-8").splitlines()
+                self.assertNotEqual(res.returncode, 0, out)
+                self.assertFalse([c for c in calls if " stop" in f" {c}" or " up " in f" {c} "], calls)
+                self.assertEqual("upgrade --migrate-pg --version v2.0.251" in out, node_free, out)
+
     def test_cmd_upgrade_v2_migrate_pg_uses_migrate_before_boot_without_starting_v2_on_sqlite(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "app"
@@ -956,6 +1138,8 @@ cmd_upgrade
             self.assertNotIn("FORBIDDEN_START_STACK", lines)
             self.assertEqual(lines[0], "fetch:v2.0.0")
             self.assertIn("compose:tag=v2.0.0:pull vm2api", lines)
+            check = next(i for i, l in enumerate(lines) if l.startswith("compose:tag=v2.0.0:run "))
+            self.assertLess(check, next(i for i, l in enumerate(lines) if l.startswith("migrate:")))
             self.assertIn("env_tag=v1.5.160", lines)
             mig_line = next(l for l in lines if l.startswith("migrate:"))
             self.assertIn("--auto-catchup", mig_line)
@@ -1344,16 +1528,25 @@ curl() {
 class ControlPlaneReadyTests(unittest.TestCase):
     """`/health` is kin-gateway liveness; panel calls must wait for hosted Node (#4513)."""
 
-    def wait(self, panel_codes, health_ok="1"):
+    def wait(self, panel_codes, health_ok="1", host=""):
         with tempfile.TemporaryDirectory() as tmp:
             trace = Path(tmp) / "trace"
             trace.write_text("")
             res = run_defs(
-                READY_CURL_MOCK + f'INSTALL_DIR="{tmp}"; if wait_health; then echo rc=0; else echo "rc=$?"; fi\n',
-                extra_env={"TRACE": str(trace), "PANEL_CODES": panel_codes, "HEALTH_OK": health_ok},
+                READY_CURL_MOCK + 'docker() { [ "$1" = inspect ] && [ -n "$TEST_HOST" ] && echo "HOST=$TEST_HOST"; }\n'
+                + f'INSTALL_DIR="{tmp}"; if wait_health; then echo rc=0; else echo "rc=$?"; fi\n',
+                extra_env={"TRACE": str(trace), "PANEL_CODES": panel_codes, "HEALTH_OK": health_ok, "TEST_HOST": host},
             )
             self.assertEqual(res.returncode, 0, res.stderr)
             return res, trace.read_text().splitlines()
+
+    def test_panel_address_uses_the_running_container_host(self):
+        for host, expected in (("0.0.0.0", "127.0.0.1"), ("::", "127.0.0.1"), ("[::]", "127.0.0.1"),
+                               ("127.0.0.2", "127.0.0.2"), (" ::1 ", "[::1]"), ("[::1]", "[::1]")):
+            with self.subTest(host=host):
+                _, calls = self.wait("200", host=host)
+                base = f"curl http://{expected}:8787"
+                self.assertEqual(calls, [base + "/health", base + "/api/panel/version"])
 
     def test_wait_health_holds_until_hosted_node_serves_the_panel(self):
         res, calls = self.wait("000 502 503 401")

@@ -3,6 +3,7 @@ import {
   listShortcut,
   parseListViewState,
   readListViewState,
+  rememberListView,
   trackListViewScroll,
   type ListViewFilters,
   type ListViewState,
@@ -258,6 +259,45 @@ describe('换平台后的视图状态', () => {
   })
 })
 
+describe('选择当场就存', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  /** 同一个浏览器里的一个标签页：localStorage 共用，sessionStorage 各有一份。 */
+  function openTab(shared: Session, name = 'alice') {
+    const win = mountWindow(sessionStorage())
+    Object.assign(win, { localStorage: shared })
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => (k === 'kin_console_user' ? name : null),
+    })
+  }
+
+  it('刷新后全部还在；新标签页沿用筛选和排序，不带搜索词和页码', () => {
+    const shared = sessionStorage()
+    openTab(shared)
+    rememberListView(FILTERS)
+    // 没有经过卸载，和刷新页面一样。
+    expect(readListViewState('gpt', 'detail')).toEqual({
+      ...FILTERS,
+      scrollY: 0,
+    })
+
+    openTab(shared)
+    expect(readListViewState('gpt', 'detail')).toEqual({
+      ...FILTERS,
+      q: '',
+      page: 1,
+      scrollY: 0,
+    })
+    openTab(shared, 'bob')
+    expect(readListViewState('gpt', 'detail')).toBeNull()
+  })
+
+  it('浏览器不让写时不报错', () => {
+    mountWindow(null)
+    expect(() => rememberListView(FILTERS)).not.toThrow()
+  })
+})
+
 describe('列表页快捷键', () => {
   const page = (overlay = false) =>
     ({ querySelector: () => (overlay ? {} : null) }) as unknown as Document
@@ -273,10 +313,11 @@ describe('列表页快捷键', () => {
     ...over,
   })
 
-  it('/ 搜索，V 换模式，其余按键不管', () => {
+  it('/ 搜索，V 换模式，T 换主题，其余按键不管', () => {
     expect(listShortcut(press('/'), page())).toBe('search')
     expect(listShortcut(press('v'), page())).toBe('mode')
     expect(listShortcut(press('V'), page())).toBe('mode')
+    expect(listShortcut(press('t'), page())).toBe('theme')
     expect(listShortcut(press('x'), page())).toBeNull()
   })
 

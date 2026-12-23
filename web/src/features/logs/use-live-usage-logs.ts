@@ -10,7 +10,6 @@ import {
   BATCH_WINDOW_MS,
   BURST_THRESHOLD,
   HIDDEN_DISCONNECT_MS,
-  HOVER_RELEASE_GRACE_MS,
   MAX_PAUSED_BUFFER,
   MOBILE_BATCH_WINDOW_MS,
   applyLiveLogBatchWithMeta,
@@ -23,12 +22,13 @@ import {
   computeReconnectBackoffMs,
   startUsageLogsStream,
   type LiveLogsStatus,
+  type LivePauseReason,
   type LiveStreamOp,
 } from './live-stream'
 import { logRowKey } from './log-display'
 import { fetchUsageLogsPage, refreshUsageLogsQueries } from './queries'
 
-export type { LiveLogsStatus } from './live-stream'
+export type { LiveLogsStatus, LivePauseReason } from './live-stream'
 
 const DEFAULT_ROW_HEIGHT = 36
 const MOBILE_SCROLL_IDLE_MS = 300
@@ -85,6 +85,8 @@ export type UseLiveUsageLogsResult = {
   stale: boolean
   /** 是否处于手动或自动暂停。 */
   paused: boolean
+  /** 当前处于 paused 状态时的具体原因，非 paused 时为 null。 */
+  pauseReason: LivePauseReason | null
   /** 是否已向下滚动超过半行。 */
   scrolledPastHalfRow: boolean
   /** 回顶 + flush 缓冲（若已退出实时则重取首页并无游标重握手）。 */
@@ -114,10 +116,12 @@ function isSelectionInside(container: Node | null): boolean {
   )
 }
 
-function isElementHovered(el: HTMLDivElement): boolean {
-  if (typeof el.matches !== 'function') return false
+function isKeyboardFocusTarget(target: EventTarget | null): boolean {
+  if (!target || typeof target !== 'object') return false
+  const node = target as { matches?: (selector: string) => boolean }
+  if (typeof node.matches !== 'function') return true
   try {
-    return el.matches(':hover')
+    return node.matches(':focus-visible')
   } catch {
     return false
   }
@@ -125,7 +129,10 @@ function isElementHovered(el: HTMLDivElement): boolean {
 
 function isElementFocusedWithin(el: HTMLDivElement): boolean {
   if (typeof document === 'undefined' || !document.activeElement) return false
-  return el.contains(document.activeElement)
+  return (
+    el.contains(document.activeElement) &&
+    isKeyboardFocusTarget(document.activeElement)
+  )
 }
 
 function resetScrollTop(el: HTMLDivElement | null): void {
@@ -193,7 +200,6 @@ export function useLiveUsageLogs(
   const [scrolledPastHalfRow, setScrolledPastHalfRow] = useState(false)
   const [mobileScrolling, setMobileScrolling] = useState(false)
   const [focusWithin, setFocusWithin] = useState(false)
-  const [hovered, setHovered] = useState(false)
   const [hasSelection, setHasSelection] = useState(false)
   const [hiddenDisconnected, setHiddenDisconnected] = useState(false)
   const [nonLiveFallback, setNonLiveFallback] = useState(false)
@@ -300,7 +306,6 @@ export function useLiveUsageLogs(
   const flushRafIdRef = useRef<number | null>(null)
   const batchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const burstCheckTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const hoverGraceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const mobileScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null
   )
@@ -310,7 +315,6 @@ export function useLiveUsageLogs(
     scrolledPastHalfRow ||
     mobileScrolling ||
     focusWithin ||
-    hovered ||
     hasSelection ||
     detailOpen
   const isPaused = manualPaused || autoPaused
@@ -1078,7 +1082,7 @@ export function useLiveUsageLogs(
     }
   }, [isPaused, commitBufferToCache, scheduleBurstCheck])
 
-  // 滚动、聚焦、悬停、文字选区监听。
+  // 滚动、聚焦、文字选区监听。
   const activeScrollElRef = useRef<HTMLDivElement | null>(null)
   useEffect(() => {
     const el = scrollElement ?? scrollRef.current
@@ -1088,7 +1092,6 @@ export function useLiveUsageLogs(
       setScrolledPastHalfRow(false)
       setMobileScrolling(false)
       setFocusWithin(false)
-      setHovered(false)
       setHasSelection(false)
       return
     }
@@ -1097,7 +1100,6 @@ export function useLiveUsageLogs(
     setScrolledPastHalfRow(el.scrollTop > halfRow)
     setMobileScrolling(false)
     setFocusWithin(isElementFocusedWithin(el))
-    setHovered(!isMobile && isElementHovered(el))
     setHasSelection(isSelectionInside(el))
 
     const onScroll = () => {
@@ -1113,38 +1115,21 @@ export function useLiveUsageLogs(
         }, MOBILE_SCROLL_IDLE_MS)
       }
     }
-    const onFocusIn = () => setFocusWithin(true)
+    const onFocusIn = (event: FocusEvent) => {
+      const target =
+        event.target ??
+        (typeof document !== 'undefined' ? document.activeElement : null)
+      setFocusWithin(isKeyboardFocusTarget(target))
+    }
     const onFocusOut = (event: FocusEvent) => {
       const nextTarget = event.relatedTarget as Node | null
       if (!nextTarget || !el.contains(nextTarget)) setFocusWithin(false)
-    }
-    const onPointerEnter = () => {
-      if (isMobile) return
-      if (hoverGraceTimerRef.current !== null) {
-        clearTimeout(hoverGraceTimerRef.current)
-        hoverGraceTimerRef.current = null
-      }
-      setHovered(true)
-    }
-    const onPointerLeave = () => {
-      if (isMobile) return
-      if (hoverGraceTimerRef.current !== null) {
-        clearTimeout(hoverGraceTimerRef.current)
-      }
-      hoverGraceTimerRef.current = setTimeout(() => {
-        hoverGraceTimerRef.current = null
-        setHovered(false)
-      }, HOVER_RELEASE_GRACE_MS)
     }
     const onSelectionChange = () => setHasSelection(isSelectionInside(el))
 
     el.addEventListener('scroll', onScroll, { passive: true })
     el.addEventListener('focusin', onFocusIn)
     el.addEventListener('focusout', onFocusOut)
-    if (!isMobile) {
-      el.addEventListener('pointerenter', onPointerEnter)
-      el.addEventListener('pointerleave', onPointerLeave)
-    }
     if (typeof document !== 'undefined') {
       document.addEventListener('selectionchange', onSelectionChange)
     }
@@ -1153,16 +1138,8 @@ export function useLiveUsageLogs(
       el.removeEventListener('scroll', onScroll)
       el.removeEventListener('focusin', onFocusIn)
       el.removeEventListener('focusout', onFocusOut)
-      if (!isMobile) {
-        el.removeEventListener('pointerenter', onPointerEnter)
-        el.removeEventListener('pointerleave', onPointerLeave)
-      }
       if (typeof document !== 'undefined') {
         document.removeEventListener('selectionchange', onSelectionChange)
-      }
-      if (hoverGraceTimerRef.current !== null) {
-        clearTimeout(hoverGraceTimerRef.current)
-        hoverGraceTimerRef.current = null
       }
       if (mobileScrollTimerRef.current !== null) {
         clearTimeout(mobileScrollTimerRef.current)
@@ -1171,6 +1148,53 @@ export function useLiveUsageLogs(
       if (activeScrollElRef.current === el) activeScrollElRef.current = null
     }
   }, [scrollRef, scrollElement, snapshotReady, rowHeight, isMobile])
+
+  // 焦点停留在表格内时监听 DOM 移除（卸载已获焦节点不触发 focusout）及外部聚焦/指针交互，防止 focusWithin 卡死。
+  useEffect(() => {
+    if (!focusWithin) return
+    const el = scrollElement ?? scrollRef.current
+    if (!el) {
+      setFocusWithin(false)
+      return
+    }
+    const syncFocus = () => {
+      if (!isElementFocusedWithin(el)) {
+        setFocusWithin(false)
+      }
+    }
+    const onDocumentFocusIn = (event: FocusEvent) => {
+      const target = event.target as Node | null
+      if (!target || !el.contains(target) || !isKeyboardFocusTarget(target)) {
+        setFocusWithin(false)
+      }
+    }
+    const onDocumentPointerDown = () => {
+      setFocusWithin(false)
+    }
+
+    let observer: MutationObserver | null = null
+    if (
+      typeof MutationObserver === 'function' &&
+      typeof Node !== 'undefined' &&
+      el instanceof Node
+    ) {
+      observer = new MutationObserver(syncFocus)
+      observer.observe(el, { childList: true, subtree: true })
+    }
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('focusin', onDocumentFocusIn)
+      document.addEventListener('pointerdown', onDocumentPointerDown, true)
+    }
+
+    return () => {
+      observer?.disconnect()
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('focusin', onDocumentFocusIn)
+        document.removeEventListener('pointerdown', onDocumentPointerDown, true)
+      }
+    }
+  }, [focusWithin, scrollElement, scrollRef])
 
   // 页签可见性：隐藏超 30s 断连（保留已应用游标并丢弃未提交缓冲），恢复可见时仅在未断连时 flush。
   useEffect(() => {
@@ -1382,10 +1406,6 @@ export function useLiveUsageLogs(
       clearOverflowTimerRef.current()
       invalidateGenerationRef.current()
       clearBuffersRef.current(false)
-      if (hoverGraceTimerRef.current !== null) {
-        clearTimeout(hoverGraceTimerRef.current)
-        hoverGraceTimerRef.current = null
-      }
       if (mobileScrollTimerRef.current !== null) {
         clearTimeout(mobileScrollTimerRef.current)
         mobileScrollTimerRef.current = null
@@ -1808,11 +1828,38 @@ export function useLiveUsageLogs(
     clearScheduledFlush,
   ])
 
+  const clearFocusAndSelectionInside = useCallback(
+    (el: HTMLDivElement | null) => {
+      if (
+        el &&
+        typeof document !== 'undefined' &&
+        document.activeElement &&
+        el.contains(document.activeElement)
+      ) {
+        const active = document.activeElement as { blur?: () => void }
+        active.blur?.()
+      }
+      setFocusWithin(false)
+      if (el && isSelectionInside(el)) {
+        try {
+          window.getSelection?.()?.removeAllRanges?.()
+        } catch {
+          // ignore
+        }
+      }
+      setHasSelection(false)
+    },
+    []
+  )
+
   const flush = useCallback(() => {
     if (unmountedRef.current) return
-    resetScrollTop(activeScrollElRef.current ?? scrollRef.current)
+    const el = activeScrollElRef.current ?? scrollRef.current
+    resetScrollTop(el)
     setScrolledPastHalfRow(false)
+    setMobileScrolling(false)
     setManualPaused(false)
+    clearFocusAndSelectionInside(el)
     burstingRef.current = false
     calmWindowsRef.current = 0
     setBursting(false)
@@ -1829,6 +1876,7 @@ export function useLiveUsageLogs(
       commitBufferToCache()
     })
   }, [
+    clearFocusAndSelectionInside,
     clearScheduledFlush,
     commitBufferToCache,
     getCacheEligibility,
@@ -1843,9 +1891,15 @@ export function useLiveUsageLogs(
         return
       }
       setManualPaused(false)
+      const el = activeScrollElRef.current ?? scrollRef.current
+      if (el && el.scrollTop > 0) {
+        resetScrollTop(el)
+      }
+      setScrolledPastHalfRow(false)
+      setMobileScrolling(false)
+      clearFocusAndSelectionInside(el)
       if (exitedLiveRef.current || !getCacheEligibility().eligible) {
-        resetScrollTop(activeScrollElRef.current ?? scrollRef.current)
-        setScrolledPastHalfRow(false)
+        resetScrollTop(el)
         burstingRef.current = false
         calmWindowsRef.current = 0
         setBursting(false)
@@ -1854,6 +1908,7 @@ export function useLiveUsageLogs(
       }
     },
     [
+      clearFocusAndSelectionInside,
       clearScheduledFlush,
       getCacheEligibility,
       requestRecoveryToSinglePage,
@@ -1904,12 +1959,30 @@ export function useLiveUsageLogs(
     status = 'live'
   }
 
+  let pauseReason: LivePauseReason | null = null
+  if (status === 'paused') {
+    if (manualPaused) {
+      pauseReason = 'manual'
+    } else if (exitedLive) {
+      pauseReason = 'multi-page'
+    } else if (detailOpen) {
+      pauseReason = 'detail'
+    } else if (scrolledPastHalfRow || mobileScrolling) {
+      pauseReason = 'scrolled'
+    } else if (hasSelection) {
+      pauseReason = 'selection'
+    } else if (focusWithin) {
+      pauseReason = 'focus'
+    }
+  }
+
   return {
     status,
     bursting: status === 'live' && bursting,
     pendingCount,
     stale,
     paused: isPaused,
+    pauseReason,
     scrolledPastHalfRow,
     flush,
     setPaused,
