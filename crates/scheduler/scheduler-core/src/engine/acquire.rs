@@ -1097,7 +1097,7 @@ impl SchedulerEngine {
         let mut no_gate: Option<GateHoldGuard> = None;
 
         let auth = self
-            .authorize_candidate(node, &rt, dry_run)
+            .authorize_candidate(node, &rt, dry_run, &req.request_id)
             .await
             .map_err(|_| ScheduleError::NodeBusy {
                 node_key: pin_key.to_owned(),
@@ -1128,7 +1128,14 @@ impl SchedulerEngine {
             Some(&mut explain),
             now,
         );
-        if let Some(slot) = self.bind_execution(auth, slot) {
+        let bound = self
+            .bind_execution(auth, slot)
+            .await
+            .map_err(|_| ScheduleError::NodeBusy {
+                node_key: pin_key.to_owned(),
+                explain: Box::new(explain.clone()),
+            })?;
+        if let Some(slot) = bound {
             explain.set_affinity(AffinityWhy::PinnedDiagnostic, &slot.node_key);
             Ok(self.finalize_reserved_slot(
                 slot,
@@ -1184,6 +1191,7 @@ impl SchedulerEngine {
         let mut waiter = None;
         let mut waited = Duration::ZERO;
         let mut queue_deadline = None;
+        let mut refreshed = false;
         loop {
             let mut probes = SelectionProbeBudget::default();
             let round = self.plan_round(
@@ -1222,6 +1230,18 @@ impl SchedulerEngine {
             let Some(rx) = events.as_mut() else {
                 return result;
             };
+            if probes.deferred_seats > 0 {
+                tracing::debug!(target: "gateway_execution::deferred_seats",
+                    request_id = %req.request_id, count = probes.deferred_seats);
+            }
+            // A configuration change need not be followed by a release event.
+            // Re-authorize once on the latest snapshot with the original deadline.
+            if probes.snapshot_changed && !refreshed && req.api_key_scope.image_model_ids.is_none()
+            {
+                refreshed = true;
+                tracing::debug!(target: "gateway_execution::replan", request_id = %req.request_id);
+                continue;
+            }
             let failure = match result {
                 Ok(mut response) => {
                     if !waited.is_zero() {
@@ -1261,27 +1281,49 @@ impl SchedulerEngine {
             // Subscribe before probing. A release between the last failed
             // command and recv remains queued. Lag requires one fresh scan.
             let began = Instant::now();
-            loop {
+            let (mut unrelated, mut deferred) = (0_u64, 0_u64);
+            let cause = loop {
                 if tokio::time::Instant::now() >= deadline {
                     return Err(failure);
                 }
                 use tokio::sync::broadcast::error::RecvError;
-                match tokio::time::timeout_at(deadline, rx.recv()).await {
-                    Ok(Ok(key))
-                        if key.is_empty()
-                            || (probes.blocked.contains(&key)
-                                && waiter.as_ref().is_none_or(|w| w.retry_ready(&key))) =>
-                    {
-                        break;
+                // Pending local probes have no Redis owner yet. Cancellation
+                // must wake only requests waiting on a relevant node, without
+                // consuming a second queue position or extending the deadline.
+                let notice = if probes.pending_roots.is_empty() {
+                    tokio::time::timeout_at(deadline, rx.recv()).await
+                } else {
+                    tokio::select! {
+                        notice = tokio::time::timeout_at(deadline, rx.recv()) => notice,
+                        _ = std::future::poll_fn(|cx| {
+                            if probes.pending_roots.iter_mut().any(|w| w.as_mut().poll(cx).is_ready()) {
+                                std::task::Poll::Ready(())
+                            } else {
+                                std::task::Poll::Pending
+                            }
+                        }) => break NodeKey::default(),
                     }
-                    Ok(Ok(_)) => continue,
-                    Ok(Err(RecvError::Lagged(_))) => break,
+                };
+                match notice {
+                    Ok(Ok(key)) if !key.is_empty() && !probes.blocked.contains(&key) => {
+                        unrelated += 1;
+                    }
+                    Ok(Ok(key))
+                        if !key.is_empty()
+                            && waiter.as_ref().is_some_and(|w| !w.retry_ready(&key)) =>
+                    {
+                        deferred += 1;
+                    }
+                    Ok(Ok(key)) => break key,
+                    Ok(Err(RecvError::Lagged(_))) => break NodeKey::default(),
                     Ok(Err(RecvError::Closed)) | Err(_) => return Err(failure),
                 }
-            }
+            };
             let elapsed = began.elapsed();
             waited += elapsed;
-            tracing::debug!(target: "gateway_execution::wake", wait_us = elapsed.as_micros() as u64);
+            tracing::debug!(target: "gateway_execution::wake", node = %cause,
+                wait_us = elapsed.as_micros() as u64, blocked = probes.blocked.len() as u64,
+                unrelated, deferred);
             *rx = rx.resubscribe();
         }
     }
@@ -2439,7 +2481,11 @@ impl SchedulerEngine {
                     tier_start = tier_end;
 
                     for allow_lru_evict in [false, true] {
-                        for cand in tier_slice {
+                        for (offset, cand) in tier_slice.iter().enumerate() {
+                            // Only the ranked pass knows whether there is a
+                            // later compatible candidate to try in this pool.
+                            probe_budget.has_alternative =
+                                tier_end < ranked.len() || offset + 1 < tier_slice.len();
                             let is_machine_home_hit = machine_home_node_key
                                 .as_ref()
                                 .is_some_and(|hk| *hk == cand.node_key)
@@ -2539,6 +2585,7 @@ impl SchedulerEngine {
                     }
                 }
 
+                probe_budget.has_alternative = false;
                 // A running request can finish before any excluded peer's reset.
                 // Remember this across fallback pools without changing queue eligibility.
                 waiting_on_in_flight |= admitted.iter().any(|c| {

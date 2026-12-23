@@ -1,0 +1,2 @@
+phase,begin,end,samples,mem_min_mib,max_gap_ms,wrong_lease,cargo,wrapper,compiler_or_build_script,probes,bad_lock,parked_samples,unconfirmed_samples,samples_by_name,observed_cpu_ticks
+total,2026-12-22T14:04:50.644+00:00,2026-12-22T14:10:16.199+00:00,652,9172,501,0,652,652,473,65,0,12,53,cargo=652 cargo-clippy=440 cc=1 cc1=1 clang=3 ld.mold=3 mbx=652 mbx-rustc=652 rustc=473,cargo=90 mbx=48 mbx-rustc=1163 rustc=31356

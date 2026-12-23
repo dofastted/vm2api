@@ -4251,6 +4251,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
+ "credential-health",
  "ed25519-dalek 2.2.0",
  "futures-util",
  "getrandom 0.2.17",

@@ -38,6 +38,8 @@ struct Sched {
     syncs: Mutex<Vec<String>>,
     cleared: Mutex<Vec<String>>,
     passed: Mutex<bool>,
+    health: Mutex<Value>,
+    results: Mutex<Vec<Value>>,
 }
 
 #[async_trait]
@@ -45,12 +47,28 @@ impl SchedulerView for Sched {
     async fn sync_config_now(&self, reason: &str) {
         self.syncs.lock().push(reason.to_owned());
     }
-    fn model_result(&self, id: &str, _: &str, result: &Value) {
+    fn model_result(&self, id: &str, model: &str, result: &Value) {
         assert_eq!(id, ENV);
+        self.results.lock().push(result.clone());
+        if result["error_code"] == "gemini_proxy_unavailable" {
+            assert!(model.is_empty() && result["http_status"].is_null());
+            assert_eq!(result["credential_generation"], "generation-1");
+            *self.health.lock() = json!({
+                "status":"initializing", "runtime_fault":"gemini_proxy_unavailable", "next_probe_at_ms":i64::MAX
+            });
+            return;
+        }
         *self.passed.lock() = result["http_status"] == 200;
+    }
+    fn quota_group(&self, model: &str) -> Option<String> {
+        model.starts_with("gemini-").then(|| "gemini".into())
     }
     fn environment_restriction(&self, _: &str) -> Value {
         let passed = *self.passed.lock();
+        let health = self.health.lock();
+        if health.is_object() && !passed {
+            return json!({"liveNode":{"health_verdict":{"gemini":*health}}});
+        }
         json!({"liveNode":{"schedulable":passed,"health_verdict":{"gemini":{"status":if passed {"available"} else {"initializing"}}}}})
     }
     async fn credential_replaced(&self, env_id: &str) {
@@ -64,6 +82,7 @@ type StepOutcome = (String, Result<Value, (String, Value)>);
 struct FakeHost {
     io_started: tokio::sync::Notify,
     env: Mutex<Value>,
+    refreshed: Mutex<Option<Value>>,
     calls: Mutex<Vec<(String, Value)>>,
     io: Mutex<VecDeque<Value>>,
     /// Per step: `Ok(summary)` or `Err((code, extra))`.
@@ -75,6 +94,7 @@ impl FakeHost {
         Arc::new(Self {
             io_started: tokio::sync::Notify::new(),
             env: Mutex::new(env),
+            refreshed: Mutex::default(),
             calls: Mutex::new(Vec::new()),
             io: Mutex::new(VecDeque::new()),
             outcomes: Mutex::new(VecDeque::new()),
@@ -134,6 +154,25 @@ impl HostApi for FakeHost {
     async fn call(&self, op: &str, payload: Value) -> Result<Value, PanelError> {
         self.calls.lock().push((op.to_owned(), payload.clone()));
         match op {
+            "list" => {
+                Ok(json!({"payload_state":"installed", "environments": [self.env.lock().clone()]}))
+            }
+            "token-refresh" | "refresh" | "usage-probe" => {
+                let after = self
+                    .refreshed
+                    .lock()
+                    .take()
+                    .expect("scripted token refresh");
+                if after["error_code"] == "gemini_account_ineligible" {
+                    return Ok(after);
+                }
+                *self.env.lock() = after.clone();
+                Ok(match op {
+                    "refresh" => after,
+                    "token-refresh" => json!({"ok":true,"refreshed":true,"environment":after}),
+                    _ => json!({"ok":true,"token_refreshed":true,"environment":after}),
+                })
+            }
             "get" => Ok(self.env.lock().clone()),
             "terminal-start" => Ok(json!({"ok": true})),
             "terminal-stop" => Ok(json!({})),
@@ -714,6 +753,201 @@ async fn login_completes(p: &Arc<GeminiPanel>, host: &Arc<FakeHost>) {
     let hook = p.login_complete_hook();
     let view = hook.on_login_complete(ENV, Some(env)).await.expect("view");
     assert_eq!(view["schedulable"], json!(false), "gated right after login");
+}
+
+#[tokio::test]
+async fn unavailable_proxy_defers_both_model_test_and_onboarding_until_retry() {
+    for resume in [false, true] {
+        let mut env = base_env("authorized");
+        env["credential_generation"] = json!("generation-1");
+        env["proxy_id"] = json!("px-missing");
+        env["models_discovered"] = json!(!resume);
+        env["models"] = json!(["gemini-3-flash"]);
+        let host = FakeHost::new(env);
+        if resume {
+            host.begin_onboarding();
+        }
+        let sched = Arc::new(Sched::default());
+        let bg = vm2_gemini_admin::background::Background {
+            panel: panel(host.clone(), sched.clone()),
+        };
+        bg.check_models().await.unwrap();
+        assert_eq!(
+            sched.health.lock()["runtime_fault"],
+            "gemini_proxy_unavailable"
+        );
+        assert!(!*sched.passed.lock());
+        host.calls.lock().clear();
+        bg.check_models().await.unwrap();
+        assert_eq!(host.ops(), ["list"]);
+        host.env.lock()["proxy_id"] = json!("px-1");
+        sched.health.lock()["next_probe_at_ms"] = json!(bg.panel.now());
+        bg.check_models().await.unwrap();
+        assert!(*sched.passed.lock());
+        if resume {
+            assert_eq!(host.onboarding()["status"], "completed");
+        }
+    }
+
+    // The only visible group is still waiting. Resolve the binding locally and
+    // pass the reported evidence through the real host health reducer.
+    use credential_health::{
+        Channel, HealthState, Source,
+        adapters::{Origin, gemini},
+        apply, verdict,
+    };
+    let mut env = base_env("authorized");
+    env["credential_generation"] = json!("generation-1");
+    env["models_discovered"] = json!(true);
+    env["models"] = json!(["gemini-3-flash"]);
+    let host = FakeHost::new(env);
+    let sched = Arc::new(Sched::default());
+    let bg = vm2_gemini_admin::background::Background {
+        panel: panel(host.clone(), sched.clone()),
+    };
+    let channel = Channel::GeminiHost;
+    let step = |state, source, observed_at_ms, raw| {
+        let origin = Origin {
+            channel,
+            source,
+            observed_at_ms,
+        };
+        apply(
+            state,
+            gemini::observe(origin, &serde_json::from_value(raw).unwrap()),
+            observed_at_ms,
+        )
+        .state
+    };
+    let now = bg.panel.now() as u64;
+    let reset = now + 3_600_000;
+    let limited = step(
+        HealthState::new(channel),
+        Source::ModelTest,
+        now - 70_000,
+        json!({
+            "model":"gemini-3-flash", "http_status":429, "retry_at_ms":reset,
+            "quota_scope":{"kind":"quota_group","id":"gemini"}
+        }),
+    );
+    let fault = step(
+        limited,
+        Source::Refresh,
+        now - 60_000,
+        json!({"error_code":"gemini_proxy_unavailable"}),
+    );
+    *sched.health.lock() = json!(verdict(&fault, now).gemini.unwrap());
+    bg.check_models().await.unwrap();
+    assert_eq!(host.ops(), ["list"]);
+    let results = sched.results.lock();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["credential_generation"], "generation-1");
+    let restored = step(fault, Source::Refresh, now, results[0].clone());
+    let health = verdict(&restored, now).gemini.unwrap();
+    assert!(health.runtime_fault.is_none() && !health.available());
+    assert_eq!(health.status, "restricted");
+    assert_eq!(health.next_probe_at_ms, Some(reset));
+    assert_eq!(health.last_test.unwrap().http_status, 429);
+}
+
+#[tokio::test]
+async fn ineligible_refresh_tests_only_when_no_probe_is_planned() {
+    for op in ["token-refresh", "refresh"] {
+        for waiting in [false, true] {
+            let mut env = base_env("authorized");
+            env["models"] = json!(["gemini-3-flash"]);
+            env["credential_generation"] = json!("old");
+            let mut failure = env.clone();
+            if op == "token-refresh" {
+                env["account"]["checked_at"] = json!("2099-01-01T00:00:00Z");
+                env["credential_state"] = json!({"state":"refresh_window","has_refresh":true});
+                failure = json!({"ok":false,"refreshed":false});
+            }
+            failure["error_code"] = json!("gemini_account_ineligible");
+            let host = FakeHost::new(env);
+            *host.refreshed.lock() = Some(failure);
+            let sched = Arc::new(Sched::default());
+            if waiting {
+                *sched.health.lock() = json!({"status":"restricted","next_probe_at_ms":i64::MAX});
+            }
+            let bg = vm2_gemini_admin::background::Background {
+                panel: panel(host.clone(), sched.clone()),
+            };
+            bg.check_accounts(Duration::ZERO).await;
+            assert_eq!(host.payload_of(op).len(), 1);
+            assert_eq!(
+                sched.results.lock().len(),
+                usize::from(!waiting),
+                "{op} waiting={waiting}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn token_refresh_respects_probe_windows_until_the_generation_changes() {
+    use vm2_gemini_admin::background::{Background, PanelProbeBackend};
+    use vm2_gemini_admin::usage_probe::ProbeBackend;
+
+    for op in ["token-refresh", "refresh", "usage-probe"] {
+        for (status, changed, expected) in [
+            ("restricted", false, false),
+            ("available", false, false),
+            ("initializing", false, true),
+            ("restricted", true, true),
+            ("reauth_required", false, true),
+        ] {
+            if status == "reauth_required" && op != "usage-probe" {
+                continue;
+            }
+            let mut env = base_env("authorized");
+            env["models"] = json!(["gemini-3-flash"]);
+            env["credential_generation"] = json!("old");
+            if op == "token-refresh" {
+                env["account"]["checked_at"] = json!("2099-01-01T00:00:00Z");
+                env["credential_state"] = json!({"state":"refresh_window","has_refresh":true});
+            }
+            let host = FakeHost::new(env.clone());
+            let mut after = env.clone();
+            after["token_refreshed"] = json!(true);
+            if changed {
+                after["credential_generation"] = json!("new");
+            }
+            *host.refreshed.lock() = Some(after);
+            let sched = Arc::new(Sched::default());
+            let mut health = json!({"status":status});
+            if matches!(status, "restricted" | "available") {
+                health["next_probe_at_ms"] = json!(i64::MAX);
+            }
+            if status == "available" {
+                health["groups"] =
+                    json!([{"scope":{"id":"gemini"},"recovery":{"next_probe_at_ms":i64::MAX}}]);
+            }
+            *sched.health.lock() = health.clone();
+            let bg = Background {
+                panel: panel(host.clone(), sched.clone()),
+            };
+            if op == "usage-probe" {
+                PanelProbeBackend { bg }
+                    .probe_one(&env, 30_000, false)
+                    .await
+                    .unwrap();
+            } else {
+                bg.check_accounts(Duration::ZERO).await;
+            }
+            assert_eq!(host.payload_of(op).len(), 1, "{op}");
+            assert_eq!(
+                sched.results.lock().len(),
+                usize::from(expected),
+                "{op} {status}"
+            );
+            assert_eq!(*sched.passed.lock(), expected, "{op} {status} {changed}");
+            if !expected {
+                assert!(host.payload_of("get").is_empty());
+                assert_eq!(*sched.health.lock(), health);
+            }
+        }
+    }
 }
 
 #[tokio::test]

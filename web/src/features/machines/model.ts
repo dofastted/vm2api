@@ -6,6 +6,7 @@ import {
   LOCAL_HOST,
   type Machine,
   type MachineJob,
+  type MachineKind,
   type MachineUsage,
 } from './queries'
 
@@ -123,9 +124,57 @@ const tone = (cls: string, text: string): StatusTone => ({
   label: text,
 })
 
-export function machineTone(m: Machine): StatusTone {
+/** KVM 可选的系统；`user` 是官方镜像自带的登录用户。 */
+export const SYSTEMS = [
+  { id: 'debian-12', name: 'Debian 12', user: 'debian' },
+  { id: 'ubuntu-24.04', name: 'Ubuntu 24.04', user: 'ubuntu' },
+]
+
+const systemOf = (m: Machine) => SYSTEMS.find((s) => s.id === m.os)
+
+/** 系统或镜像。 */
+export const sourceOf = (m: Machine) =>
+  m.kind === 'kvm' ? (systemOf(m)?.name ?? m.os ?? 'KVM') : m.image
+
+/**
+ * 登录命令。SSH 确认有响应之前为 null。删掉的机器的端口会给后来的机器用：主机密钥按机器记，
+ * 不按端口记，否则 ssh 会当成密钥被换掉而拒绝登录。
+ */
+export function sshCommand(
+  m: Machine,
+  usage: MachineUsage | null | undefined,
+  address: string
+): string | null {
+  const user = systemOf(m)?.user
+  return m.state === 'running' &&
+    usage?.ssh &&
+    m.ssh_port &&
+    m.machine_id &&
+    user
+    ? `ssh -p ${m.ssh_port} ${user}@${address} -o HostKeyAlias=${m.machine_id}`
+    : null
+}
+
+/** 没建完的虚拟机没有能用的磁盘，只能删除。 */
+export const isBroken = (m: Machine) =>
+  m.kind === 'kvm' && m.state === 'created'
+
+/** 开机这么久 SSH 还没响应，就不再当成正在启动。 */
+const BOOT_MS = 5 * 60_000
+
+export function machineTone(
+  m: Machine,
+  usage?: MachineUsage | null,
+  now = Date.now()
+): StatusTone {
   switch (m.state) {
     case 'running':
+      if (usage?.ssh) return tone('ok', '可登录')
+      if (usage?.ssh === false) {
+        return now - Date.parse(m.started_at ?? '') > BOOT_MS
+          ? tone('caution', 'SSH 没响应')
+          : tone('caution', '启动中')
+      }
       return tone('ok', '运行中')
     case 'exited':
       // 0 正常结束；137 / 143 是关机信号。其余是程序自己挂了。
@@ -182,7 +231,8 @@ export function splitCommand(text: string): string[] {
   )
 }
 
-export type Size = { cpus: number; memory_mb: number }
+/** `disk_gb` 只有 KVM 有。 */
+export type Size = { cpus: number; memory_mb: number; disk_gb?: number }
 
 /** 常用规格。 */
 export const SIZES: Size[] = [
@@ -191,7 +241,12 @@ export const SIZES: Size[] = [
   { cpus: 4, memory_mb: 8192 },
 ]
 
-export type SizeDraft = { preset: string; cpus: string; memoryGb: string }
+export type SizeDraft = {
+  preset: string
+  cpus: string
+  memoryGb: string
+  diskGb: string
+}
 
 export const sizeKey = (s: Size) => `${s.cpus}-${s.memory_mb}`
 
@@ -199,10 +254,13 @@ export const DEFAULT_SIZE: SizeDraft = {
   preset: sizeKey(SIZES[0]),
   cpus: '',
   memoryGb: '',
+  diskGb: '20',
 }
 
 /** 按现在的上限填；没设上限的不替用户选档位，免得一点就缩小。 */
-export function draftOf(m: Pick<Machine, 'cpus' | 'memory'>): SizeDraft {
+export function draftOf(
+  m: Pick<Machine, 'cpus' | 'memory' | 'disk_gb'>
+): SizeDraft {
   const memoryMb = m.memory && Math.round(m.memory / MiB)
   const preset = SIZES.find(
     (s) => s.cpus === m.cpus && s.memory_mb === memoryMb
@@ -211,24 +269,42 @@ export function draftOf(m: Pick<Machine, 'cpus' | 'memory'>): SizeDraft {
     preset: preset ? sizeKey(preset) : m.cpus || m.memory ? 'custom' : '',
     cpus: m.cpus ? String(m.cpus) : '',
     memoryGb: memoryMb ? String(memoryMb / 1024) : '',
+    diskGb: m.disk_gb ? String(m.disk_gb) : '',
   }
 }
 
 /** 选中的大小；自定义没填对时为 null。 */
-export function sizeOf(draft: SizeDraft): Size | null {
-  const preset = SIZES.find((s) => sizeKey(s) === draft.preset)
-  if (preset) return preset
+export function sizeOf(draft: SizeDraft, kind: MachineKind): Size | null {
   const cpus = Number(draft.cpus)
   const memory_mb = Math.round(Number(draft.memoryGb) * 1024)
-  return cpus > 0 && memory_mb > 0 ? { cpus, memory_mb } : null
+  const size =
+    SIZES.find((s) => sizeKey(s) === draft.preset) ??
+    (cpus > 0 && memory_mb > 0 ? { cpus, memory_mb } : null)
+  if (!size || kind === 'docker') return size
+  const disk_gb = Number(draft.diskGb)
+  return disk_gb > 0 ? { ...size, disk_gb } : null
 }
 
-/** 超过宿主机总量的原因；放得下为 null。总量读不到时交给后端判断。 */
-export function tooBig(size: Size, host: Host): string | null {
+/** QEMU 自己要占的内存，和后端一致。 */
+const KVM_OVERHEAD_MB = 256
+
+/** 这个大小不能用的原因；可以用为 null。总量读不到时交给后端判断。 */
+export function sizeProblem(size: Size, host: Host): string | null {
+  if (size.disk_gb != null) {
+    if (!Number.isInteger(size.cpus)) return 'KVM 的 CPU 要填整数'
+    if (size.memory_mb < 512) return 'KVM 的内存最少 0.5 GB'
+    if (!Number.isInteger(size.disk_gb) || size.disk_gb < 5) {
+      return '磁盘要填整数，最少 5 GB'
+    }
+    if (host.disk && size.disk_gb * GiB > host.disk.total) {
+      return `这台宿主机只有 ${bytes(host.disk.total)} 磁盘`
+    }
+  }
+  const memory = size.memory_mb + (size.disk_gb == null ? 0 : KVM_OVERHEAD_MB)
   if (host.cpu && size.cpus > host.cpu.total) {
     return `这台宿主机只有 ${cores(host.cpu.total)}`
   }
-  if (host.memory && size.memory_mb * MiB > host.memory.total) {
+  if (host.memory && memory * MiB > host.memory.total) {
     return `这台宿主机只有 ${bytes(host.memory.total)} 内存`
   }
   return null

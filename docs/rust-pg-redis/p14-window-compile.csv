@@ -1,0 +1,2 @@
+phase,begin,end,samples,mem_min_mib,max_gap_ms,wrong_lease,cargo,wrapper,compiler_or_build_script,probes,bad_lock,parked_samples,unconfirmed_samples,samples_by_name,observed_cpu_ticks
+total,2026-12-22T14:53:02.512+00:00,2026-12-22T14:58:28.570+00:00,653,12924,501,0,627,626,2,66,0,56,7,cargo=627 clang=1 mbx=653 mbx-rustc=626 rustc=1,cargo=94 mbx=82 mbx-rustc=3498

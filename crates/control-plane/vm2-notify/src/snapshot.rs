@@ -20,17 +20,6 @@ static PERMANENT_BAN_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("static regex")
 });
-static GEMINI_REVOKE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)revoke|ban|suspend|disabled").expect("static regex"));
-
-const GEMINI_RECOVERABLE_REASONS: [&str; 6] = [
-    "reauth_required",
-    "verification_required",
-    "location_unsupported",
-    "ineligible",
-    "in_cooldown",
-    "probe_in_flight",
-];
 
 fn label_of(v: &Value, key: &str) -> String {
     str_trim(v.get(key)).to_lowercase()
@@ -476,108 +465,53 @@ pub fn classify_vm_for_platform(v: &Value, day_start_ms: f64) -> VmClass {
     }
 }
 
-/// `classifyGeminiEnv(env, restrictionInfo, dayStartMs)`.
-pub fn classify_gemini_env(
-    env: &Value,
-    restriction_info: Option<&Value>,
-    day_start_ms: f64,
-) -> VmClass {
-    let acc = env
-        .get("account")
-        .filter(|a| truthy(Some(a)))
-        .unwrap_or(env);
-    let auth_state = {
-        let a = if truthy(env.get("auth_state")) {
-            to_js_string(env.get("auth_state"))
-        } else if truthy(acc.get("auth_state")) {
-            to_js_string(acc.get("auth_state"))
-        } else if env.get("enabled") == Some(&Value::Bool(false)) {
-            "disabled".into()
-        } else {
-            "authorized".into()
-        };
-        a.to_lowercase()
-    };
-    let restriction = restriction_info
-        .and_then(|r| r.get("restriction"))
-        .filter(|r| truthy(Some(r)))
-        .or_else(|| env.get("restriction").filter(|r| truthy(Some(r))));
-    let r_reason = {
-        let a = prop(restriction, "reason");
-        let b = prop(restriction, "kind");
-        let c = env.get("unschedulable_reason");
-        let s = if truthy(a) {
-            to_js_string(a)
-        } else if truthy(b) {
-            to_js_string(b)
-        } else {
-            to_js_string_or_empty(c)
-        };
-        s.to_lowercase()
-    };
-    let is_perm = truthy(prop(restriction, "permanent"))
-        || PERMANENT_BAN_RE.is_match(&r_reason)
-        || str_list_has(env.get("unavailable_reasons"), "permanent_ban");
-    let is_authorized = auth_state == "authorized"
-        || (env.get("enabled") != Some(&Value::Bool(false))
-            && env.get("healthy") != Some(&Value::Bool(false))
-            && auth_state.is_empty());
-    let quota_all = truthy(env.get("quota_exhausted"))
-        || to_js_string_or_empty(env.get("quota_status")).to_lowercase() == "exhausted"
-        || to_js_string_or_empty(prop(env.get("quota_status"), "state")).to_lowercase()
-            == "exhausted"
-        || (truthy(acc.get("quota_summary"))
-            && prop(acc.get("quota_summary"), "all_exhausted") == Some(&Value::Bool(true)));
-    let r_kind = prop(restriction, "kind").and_then(Value::as_str);
-    let in_cooldown = truthy(restriction)
-        && !is_perm
-        && (matches!(
-            r_reason.as_str(),
-            "in_cooldown" | "probe_in_flight" | "rate_limited_429" | "quota_gate_reached"
-        ) || r_kind == Some("cooldown")
-            || r_kind == Some("rate_limit"));
-    let state_s = env.get("availability_state").and_then(Value::as_str);
-    let two_avail = state_s == Some("available");
-    let two_unavail = state_s == Some("unavailable");
-    let two_restricted = two_avail
-        && (env.get("restricted") == Some(&Value::Bool(true))
-            || len_of(env.get("restrict_reasons")) > 0.0);
-    let unschedulable = (two_unavail
-        || (env.get("schedulable") == Some(&Value::Bool(false)) && !two_avail))
-        && !in_cooldown
-        && !quota_all;
-    let has_token = auth_state != "none" && auth_state != "unauthorized";
-    let state = if !is_authorized || is_perm || unschedulable {
-        "invalid"
-    } else if two_restricted || in_cooldown || quota_all {
-        "limited"
-    } else {
-        "valid"
-    };
-    let auto = state == "limited";
-    let reauth =
-        state == "invalid" && !is_perm && GEMINI_RECOVERABLE_REASONS.contains(&r_reason.as_str());
-    let is_revoked = state == "invalid" && (is_perm || GEMINI_REVOKE_RE.is_match(&r_reason));
-    let upd = if truthy(env.get("updated_at")) {
-        to_js_string(env.get("updated_at"))
-    } else {
-        to_js_string_or_empty(env.get("last_checked_at"))
-    };
-    let upd_ms = date_parse(&upd);
+/// The host list supplies identity. Eligibility comes from the same live node as the panel.
+pub fn classify_gemini_env(env: &Value, live: &Value) -> VmClass {
+    let health = &live["health_verdict"]["gemini"];
+    let reauth = health["status"] == "reauth_required";
+    let available = health.is_object()
+        && live["schedulable"] == true
+        && live["availability_state"] == "available";
+    // The digest has three buckets. A missing snapshot, initialization or an
+    // operator stop must never produce a credential failure alert.
+    let limited = !reauth && (!available || live["restricted"] == true);
+    let auto = limited && health["next_probe_at_ms"].is_number();
+    let auth = env
+        .get("auth_state")
+        .or_else(|| env.pointer("/account/auth_state"));
     VmClass {
         platform: "google",
-        plan: None,
-        has_token,
-        is_valid: state == "valid",
-        is_limited: state == "limited",
-        is_invalid: state == "invalid",
-        is_revoked,
+        has_token: !matches!(auth.and_then(Value::as_str), Some("none" | "unauthorized")),
+        is_valid: available && !limited && !reauth,
+        is_limited: limited,
+        is_invalid: reauth,
         is_recoverable: auto || reauth,
         is_auto_cooldown: auto,
         is_reauth_recoverable: reauth,
-        fallback_today_revoked: is_revoked && upd_ms.is_finite() && upd_ms >= day_start_ms,
-        issue_at: None,
+        ..Default::default()
     }
+}
+
+#[test]
+fn gemini_notifications_follow_live_admission_over_host_metadata() {
+    let env = json!({"auth_state":"authorized", "healthy":true});
+    let pending = classify_gemini_env(&env, &Value::Null);
+    assert!(!pending.is_valid && !pending.is_invalid && !pending.is_auto_cooldown);
+    let mut node = json!({
+        "schedulable":false, "availability_state":"unavailable",
+        "health_verdict":{"gemini":{"status":"reauth_required"}}
+    });
+    let class = classify_gemini_env(&env, &node);
+    assert!(class.is_invalid && class.is_reauth_recoverable);
+    assert!(!class.is_valid);
+    node["health_verdict"]["gemini"]["status"] = json!("restricted");
+    node["health_verdict"]["gemini"]["next_probe_at_ms"] = json!(1_800_000_000_000_i64);
+    let restricted = classify_gemini_env(&env, &node);
+    assert!(restricted.is_limited && restricted.is_auto_cooldown);
+    node["health_verdict"]["gemini"]["status"] = json!("available");
+    node["availability_state"] = json!("available");
+    node["schedulable"] = json!(true);
+    assert!(classify_gemini_env(&json!({"healthy":false, "quota_exhausted":true}), &node).is_valid);
 }
 
 fn empty_platform_counts() -> Map<String, Value> {
@@ -632,11 +566,11 @@ fn add_class(bucket: &mut Map<String, Value>, c: &VmClass) {
     }
 }
 
-/// A Gemini environment with its scheduler restriction (`geminiScheduler.environmentRestriction`).
+/// A host environment paired with the current scheduler snapshot.
 #[derive(Clone, Debug)]
 pub struct GeminiEnv {
     pub env: Value,
-    pub restriction: Option<Value>,
+    pub live_node: Value,
 }
 
 /// `classifyPlatformAccounts({ vms, geminiEnvs, geminiScheduler, todayRevokedByPlatform, now, timeZone })`.
@@ -661,7 +595,7 @@ pub fn classify_platform_accounts(
         add_class(&mut b.1, &c);
     }
     for e in envs {
-        let c = classify_gemini_env(&e.env, e.restriction.as_ref(), day_start);
+        let c = classify_gemini_env(&e.env, &e.live_node);
         add_class(&mut out[2].1, &c);
     }
     if let Some(Value::Object(tr)) = today_revoked {

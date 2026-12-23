@@ -1406,6 +1406,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn settings_capacity_and_disabled_gemini_queue_round_trip() {
+        let path = std::env::temp_dir().join(format!("vm2-queue-{}.json", std::process::id()));
+        let rt = RoutingRuntime::new(path.clone(), json!({}), Arc::new(NoRoutingHooks));
+        let mut defaults = rt.view().await["data"]["capacity_defaults"].clone();
+        defaults["anthropic_pro"]["session_slots"] = json!(5);
+        defaults["gemini_starter"]["max_concurrency"] = json!(3);
+        rt.put(json!({"capacity_action":"save", "capacity_defaults":defaults}))
+            .await
+            .unwrap();
+        rt.put(json!({
+            "pool": {"queue_max": 23, "fallback_wait_timeout_ms": 17000},
+            "gemini": {"pool": {"max_queue": 0, "queue_timeout_ms": 6000}}
+        }))
+        .await
+        .unwrap();
+        let reloaded = RoutingRuntime::load(path.clone(), Arc::new(NoRoutingHooks)).unwrap();
+        let view = reloaded.view().await;
+        for (key, value) in [
+            ("/capacity_defaults/anthropic_pro/session_slots", 5),
+            ("/capacity_defaults/gemini_starter/max_concurrency", 3),
+            ("/pool/queue_max", 23),
+            ("/pool/fallback_wait_timeout_ms", 17000),
+            ("/inference/session_slots", 5),
+            ("/gemini/pool/max_concurrency_per_account", 3),
+            ("/gemini/pool/max_queue", 0),
+            ("/gemini/pool/queue_timeout_ms", 6000),
+        ] {
+            assert_eq!(
+                view["data"].pointer(key).and_then(Value::as_f64),
+                Some(f64::from(value)),
+                "{key}"
+            );
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
     async fn account_cap_round_trips_and_invalid_updates_leave_routing_untouched() {
         let path =
             std::env::temp_dir().join(format!("vm2-account-cap-{}.json", std::process::id()));

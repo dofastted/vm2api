@@ -87,6 +87,10 @@ struct WaitablePoolPlan {
 struct SelectionProbeBudget {
     probed: SmallVec<[NodeKey; 8]>,
     blocked: SmallVec<[NodeKey; 8]>,
+    pending_roots: Vec<std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>>,
+    deferred_seats: usize,
+    snapshot_changed: bool,
+    has_alternative: bool,
     exhausted: bool,
 }
 

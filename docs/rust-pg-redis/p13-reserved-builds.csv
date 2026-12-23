@@ -1,0 +1,20 @@
+phase,begin,end,samples,mem_min_mib,max_gap_ms,wrong_lease,cargo,wrapper,compiler_or_build_script,probes,bad_lock,parked_samples,unconfirmed_samples,samples_by_name,observed_cpu_ticks
+total,2026-12-22T11:42:25.412+00:00,2026-12-22T12:03:22.413+00:00,2515,3621,513,0,2006,1818,1121,248,0,57,144,build-script-bu=35 cargo=2006 cc=29 cc1=25 clang=22 ld.mold=12 mbx=2515 mbx-rustc=1818 rustc=1108 rustdoc=8,build-script-bu=14 cargo=525 cc1=98 ld.mold=247 mbx=252 mbx-rustc=9637 rustc=101205 rustdoc=138
+pre,2026-12-22T11:42:25.412+00:00,2026-12-22T11:44:00.271+00:00,190,13572,500,0,0,0,0,16,0,0,0,mbx=190,
+warm1,2026-12-22T11:44:00.271+00:00,2026-12-22T11:45:00.271+00:00,120,10758,500,0,0,0,0,12,0,0,0,mbx=120,
+warm2,2026-12-22T11:45:00.271+00:00,2026-12-22T11:46:00.271+00:00,120,9254,501,0,0,0,0,12,0,0,0,mbx=120,
+warm3,2026-12-22T11:46:00.271+00:00,2026-12-22T11:47:00.271+00:00,120,8333,500,0,41,1,1,12,0,0,5,cargo=41 clang=1 mbx=120 mbx-rustc=1,cargo=4 mbx=42
+warm4,2026-12-22T11:47:00.271+00:00,2026-12-22T11:48:00.271+00:00,120,7771,501,0,120,0,0,12,0,0,12,cargo=120 mbx=120,
+warm5,2026-12-22T11:48:00.271+00:00,2026-12-22T11:49:00.271+00:00,120,7218,513,0,120,92,10,12,0,3,9,build-script-bu=1 cargo=120 clang=1 mbx=120 mbx-rustc=92 rustdoc=8,cargo=62 mbx=72 mbx-rustc=269 rustdoc=138
+formal1,2026-12-22T11:49:00.271+00:00,2026-12-22T11:50:00.271+00:00,120,7375,500,0,120,120,0,12,0,11,1,cargo=120 mbx=120 mbx-rustc=120,cargo=1 mbx-rustc=672
+formal2,2026-12-22T11:50:00.271+00:00,2026-12-22T11:51:00.271+00:00,120,7429,502,0,120,120,2,12,0,10,2,build-script-bu=1 cargo=120 clang=1 mbx=120 mbx-rustc=120,cargo=98 mbx=134 mbx-rustc=766
+formal3,2026-12-22T11:51:00.271+00:00,2026-12-22T11:52:00.271+00:00,120,7307,508,0,120,120,0,12,0,10,2,cargo=120 mbx=120 mbx-rustc=120,cargo=2 mbx-rustc=841
+formal4,2026-12-22T11:52:00.271+00:00,2026-12-22T11:53:00.271+00:00,120,7370,502,0,120,120,0,12,0,12,0,cargo=120 mbx=120 mbx-rustc=120,mbx-rustc=662
+formal5,2026-12-22T11:53:00.271+00:00,2026-12-22T11:54:00.271+00:00,120,5459,505,0,120,120,85,12,0,3,9,build-script-bu=12 cargo=120 cc=10 cc1=8 clang=3 mbx=120 mbx-rustc=120 rustc=85,build-script-bu=5 cargo=123 cc1=48 mbx-rustc=728 rustc=14493
+formal6,2026-12-22T11:54:00.271+00:00,2026-12-22T11:55:00.271+00:00,120,5259,502,0,120,120,120,12,0,0,12,cargo=120 mbx=120 mbx-rustc=120 rustc=120,cargo=2 mbx-rustc=677 rustc=7910
+formal7,2026-12-22T11:55:00.271+00:00,2026-12-22T11:56:00.271+00:00,120,4352,506,0,120,120,120,12,0,0,12,cargo=120 mbx=120 mbx-rustc=120 rustc=120,cargo=5 mbx-rustc=686 rustc=8151
+formal8,2026-12-22T11:56:00.271+00:00,2026-12-22T11:57:00.271+00:00,120,4813,500,0,120,120,120,12,0,0,12,cargo=120 mbx=120 mbx-rustc=120 rustc=120,cargo=2 mbx-rustc=666 rustc=5948
+formal9,2026-12-22T11:57:00.271+00:00,2026-12-22T11:58:00.271+00:00,120,4684,500,0,120,120,18,12,0,8,4,cargo=120 clang=2 ld.mold=2 mbx=120 mbx-rustc=120 rustc=18,cargo=31 ld.mold=243 mbx=4 mbx-rustc=671 rustc=1911
+formal10,2026-12-22T11:58:00.271+00:00,2026-12-22T11:59:00.271+00:00,120,5572,504,0,120,120,120,12,0,0,12,build-script-bu=8 cargo=120 cc=8 cc1=7 clang=1 ld.mold=1 mbx=120 mbx-rustc=120 rustc=120,build-script-bu=3 cargo=76 cc1=50 mbx-rustc=725 rustc=10597
+drain,2026-12-22T11:59:00.271+00:00,2026-12-22T12:03:00.970+00:00,482,3621,505,0,482,482,482,48,0,0,48,build-script-bu=13 cargo=482 cc=11 cc1=10 clang=13 ld.mold=9 mbx=482 mbx-rustc=482 rustc=482,build-script-bu=5 cargo=117 ld.mold=4 mbx-rustc=2139 rustc=49683
+capture,2026-12-22T12:03:00.970+00:00,2026-12-22T12:03:22.413+00:00,43,8220,500,0,43,43,43,4,0,0,4,cargo=43 mbx=43 mbx-rustc=43 rustc=43,cargo=1 mbx-rustc=55 rustc=2098

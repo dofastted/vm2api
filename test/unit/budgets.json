@@ -1,0 +1,11 @@
+{
+  "default": {
+    "ms": 120000,
+    "rssMb": 1024
+  },
+  "files": {
+    "panel-upgrade-script.test.mjs": {
+      "ms": 300000
+    }
+  }
+}

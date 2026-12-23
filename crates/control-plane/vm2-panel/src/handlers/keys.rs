@@ -3762,7 +3762,25 @@ mod p0_keys_cache_tests {
                 .0
                 .is_success()
         );
-        assert!(change("DELETE", &hook_path, json!({})).await.0.is_success());
+        db.execute(
+            "INSERT INTO request_quota_holds (op_id, api_key_id, request_id, dispatch_intent_at)
+             VALUES ('req:delete', $1, 'delete', clock_timestamp())",
+            &[&hook_id],
+        )
+        .await
+        .unwrap();
+        let (status, _, _, deleted) = change("DELETE", &hook_path, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{deleted}");
+        assert!(store.api_keys().get_by_id(hook_id).await.unwrap().is_none());
+        assert!(
+            db.query_opt(
+                "SELECT 1 FROM request_quota_holds WHERE api_key_id=$1",
+                &[&hook_id],
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
         assert_eq!(commits.load(std::sync::atomic::Ordering::SeqCst), 3);
         assert_eq!(
             db.query_one("SELECT count(*) FROM ext_key_events", &[])

@@ -494,7 +494,8 @@ impl VirtualCfg {
         };
         let gqm = prop(g_pool, "max_queue");
         let gemini_queue_max = if !is_nullish(gqm) && is_finite_number(gqm) {
-            clamp_int(gqm, 1.0, 999.0, queue_max)
+            // Gemini Settings allows zero to reject overflow without a queue ticket.
+            clamp_int(gqm, 0.0, 999.0, queue_max)
         } else {
             queue_max
         };
@@ -1114,6 +1115,32 @@ fn gemini_pools_and_virtual_gemini_default_unbound_idle_first_to_300_and_allow_o
         vg_zero.get("unbound_idle_first_window_seconds"),
         Some(&json!(0))
     );
+}
+
+#[test]
+fn settings_capacity_queue_preserves_zero_and_provider_overrides() {
+    for max_queue in [0, 7] {
+        let routing = json!({
+            "pool": {"queue_max": 23, "fallback_wait_timeout_ms": 17000, "queue_timeout_ms": 4000},
+            "codex": {"pool": {"queue_timeout_ms": 0}},
+            "gemini": {"pool": {"max_queue": max_queue, "queue_timeout_ms": 6000}},
+            "inference": {"session_slots": 5}
+        });
+        let pools =
+            VirtualCfg::from_routing(&routing).virtual_pools(vec![], vec![], vec![], vec![]);
+        for (id, depth, wait) in [
+            (VIRTUAL_GEMINI, max_queue, 6000),
+            (VIRTUAL_CODEX, 23, 0),
+            (VIRTUAL_API, 23, 17000),
+            (VIRTUAL_CLAUDE, 23, 17000),
+            (VIRTUAL_ALL, 23, 17000),
+        ] {
+            let raw = pools.iter().find(|p| p["id"] == id).unwrap();
+            let pool: scheduler_proto::PoolConfig = serde_json::from_value(raw.clone()).unwrap();
+            assert_eq!((pool.queue_max, pool.queue_wait_ms), (depth, wait), "{id}");
+            assert_eq!(pool.session_queue_max, 16);
+        }
+    }
 }
 
 #[test]

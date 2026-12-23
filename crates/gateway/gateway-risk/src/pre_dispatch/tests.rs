@@ -297,6 +297,62 @@ async fn stage1_blocks_model_client_and_hard_policy_before_later_stages() {
 }
 
 #[tokio::test]
+async fn long_request_checks_only_the_prefix_even_with_a_full_tail_fallback() {
+    let snap = RefusalPolicySnapshot {
+        distill_rules: vec![serde_json::json!({
+            "enabled": true, "patterns": ["lab_policy_marker"],
+            "hard_needles": [], "needles": [], "fingerprints": []
+        })],
+        jev_config: serde_json::json!({ "enabled": true }),
+        ..RefusalPolicySnapshot::default()
+    };
+    let gate = UnifiedPreDispatchGate::with_classifier(
+        Arc::new(MockRiskStore::new(snap)),
+        Arc::new(MockJevClassifier {
+            verdict: JevClassification::safe(Some(0.99), Some(0.49)),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+    );
+    let key = base_api_key();
+    for marker_first in [false, true] {
+        let marker = "lab_policy_marker";
+        let padding = "a".repeat(review_prefix::LIMIT);
+        let text = if marker_first {
+            format!("{marker} {padding}")
+        } else {
+            format!("{padding} {marker}")
+        };
+        let body = serde_json::json!({"messages":[{"role":"user","content":text}]});
+        let raw = serde_json::to_vec(&body).unwrap();
+        let ctx = PreDispatchBodyContext {
+            inbound_json: Some(&body),
+            raw_body: Some(&raw),
+            method: "POST",
+            path: "/v1/messages",
+            official_client: false,
+            zero_inject: false,
+            panel_diagnostics: false,
+            routing_raw: None,
+            normalized_flat: None,
+        };
+        let mut input = base_input(&key, marker);
+        input.refusal_text = Some(marker.into());
+        let result = gate
+            .evaluate_with_context(&input, Some(&ctx))
+            .await
+            .unwrap();
+        if marker_first {
+            assert!(
+                matches!(result, PreDispatchDecision::Block { code, .. } if code == "distill_blocked")
+            );
+        } else {
+            assert_eq!(result, PreDispatchDecision::Allow);
+        }
+        assert_eq!(serde_json::to_vec(&body).unwrap(), raw);
+    }
+}
+
+#[tokio::test]
 async fn stage2_distill_blocks_with_regex_cache_after_tier1_and_before_jev() {
     let snap = RefusalPolicySnapshot {
         distill_rules: vec![serde_json::json!({

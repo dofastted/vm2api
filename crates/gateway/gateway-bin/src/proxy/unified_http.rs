@@ -300,7 +300,8 @@ async fn handle_unified_http_inner(
             .copied()
             .unwrap_or_default();
         tracing::debug!(target: "gateway_dispatch::http", request_id = %req_id,
-            credentials_us = timing.checked_us, lookup_us = timing.lookup_us);
+            credentials_us = timing.checked_us, lookup_us = timing.lookup_us,
+            presented = timing.presented, lookups = timing.lookups);
     }
     let is_explicit_gap = crate::google_ai_plan_routes::is_explicit_google_ai_plan_request(
         req.uri().path(),

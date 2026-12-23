@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
-spec = spec_from_file_location("onboarding_fixture", ROOT / "legacy/node/test/unit/gemini-host-onboarding.py")
+spec = spec_from_file_location("onboarding_fixture", ROOT / "test/unit/gemini-host-onboarding.py")
 fixture = module_from_spec(spec)
 spec.loader.exec_module(fixture)
 host = fixture.host_mod

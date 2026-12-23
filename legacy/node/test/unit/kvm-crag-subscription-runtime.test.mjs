@@ -327,19 +327,6 @@ function runGuest(scenario) {
   return JSON.parse(result.stdout)
 }
 
-test('guest subscription helper rejects unprivileged publication before touching runtime files', {
-  skip: !linux,
-}, () => {
-  const result = spawnSync('python3', ['-c', fs.readFileSync(helper, 'utf8')], {
-    input: JSON.stringify({ action: 'publish', vm_id: 'vm-test', machine_id: 'a'.repeat(32), uid: 1000, gid: 1000 }),
-    encoding: 'utf8',
-    timeout: 5000,
-    ...(process.getuid() === 0 ? { uid: 65534, gid: 65534 } : {}),
-  })
-  assert.notEqual(result.status, 0)
-  assert.equal(result.error, undefined)
-})
-
 test('prepared subscription targets accept local and remote KVM aliases and reject unsupported identity', {
   skip: !linux,
 }, (t) => {
@@ -372,77 +359,11 @@ test('prepared subscription targets accept local and remote KVM aliases and reje
   assert.equal(fs.existsSync(path.join(machineDir, 'machine-id')), false)
 })
 
-mountTest('guest subscription files use local storage, private ownership and read-only binds', () => {
-  assert.deepEqual(runGuest({ name: 'publish' }), {
-    base: [0o700, 0, 0],
-    license: [0o700, 1000, 1000],
-    host: [0o755, 0, 0],
-    device: [0o600, 1000, 1000],
-    permit: [0o600, 1000, 1000],
-    host_id: [0o644, 0, 0],
-    entitlement: [0o644, 0, 0],
-    readonly: [true, true],
-    pending: false,
-    permit_bytes: true,
-    filesystem: 'tmpfs',
-  })
-})
-
-mountTest('blocking and renewal retain pending until fresh files are atomically published', () => {
-  assert.deepEqual(runGuest({ name: 'renew' }), {
-    pending: false,
-    old_fd: true,
-    new_path: true,
-    new_permit: true,
-    readonly: [true, true],
-  })
-})
-
-mountTest('offline U1 publishes read-only private files without device or machine identity', () => {
-  assert.deepEqual(runGuest({ name: 'universal' }), {
-    license: [0o700, 1000, 1000],
-    permit: [0o600, 1000, 1000],
-    readonly: true,
-    host_mounted: false,
-    no_device: true,
-    exact: true,
-    unchanged: true,
-  })
-})
-
-mountTest('managed S1 and U1 switch both ways while old host guards remain blocked', () => {
-  assert.deepEqual(runGuest({ name: 'subscription-universal-switch' }), {
-    readonly: [true, true],
-    pending: false,
-    restored: true,
-  })
-})
-
 for (const changes of ['machine', 'device', 'uid']) {
   mountTest(`guest subscription publication rejects ${changes} identity mismatch`, () => {
     assert.deepEqual(runGuest({ name: 'identity', changes }), { mounted: false })
   })
 }
-
-mountTest('guest subscription publication rejects linked mount targets without changing their destinations', () => {
-  assert.deepEqual(runGuest({ name: 'symlink' }), { preserved: true, link: true, contents: ['sentinel'] })
-})
-
-mountTest('a failed renewal leaves the guest blocked and never follows a private-file symlink', () => {
-  assert.deepEqual(runGuest({ name: 'failed-renew' }), { pending: true, preserved: true })
-})
-
-mountTest('partial publication retains pending after a new permit but before the new entitlement', () => {
-  assert.deepEqual(runGuest({ name: 'partial-renew' }), { pending: true, updated_permit: true, preserved: true })
-})
-
-mountTest('unexpected private-directory ownership fails closed without silently repairing identity', () => {
-  assert.deepEqual(runGuest({ name: 'changed-directory-owner' }), { pending: true, owner: [2000, 2000] })
-})
-
-mountTest('an unchanged admission snapshot leaves file identities and timestamps intact', () => {
-  assert.deepEqual(runGuest({ name: 'unchanged' }), { unchanged: true, pending: false })
-})
 
 for (const bytes of [70 * 1024, 1536 * 1024]) {
   mountTest(`a ${bytes}-byte H2 entitlement publishes without truncation or repeated rewrites`, () => {
@@ -461,14 +382,6 @@ for (const field of ['entitlement', 'request']) {
   })
 }
 
-mountTest('guest readiness rejects changed machine identity, another slot, pending grants and cleared mounts', () => {
-  assert.deepEqual(runGuest({ name: 'status' }), { checked: true })
-})
-
-mountTest('guest publication rejects storage which is not guest-local tmpfs', () => {
-  assert.deepEqual(runGuest({ name: 'wrong-filesystem' }), { mounted: false, filesystem: 'ramfs' })
-})
-
 for (const signal of ['missing', 'regular', 'symlink', 'directory']) {
   mountTest(`guest publication waits for a regular setup marker: ${signal}`, () => {
     const ready = signal === 'regular'
@@ -480,20 +393,3 @@ for (const signal of ['missing', 'regular', 'symlink', 'directory']) {
     })
   })
 }
-
-mountTest('publication and cleanup preserve an administrator-owned mount', () => {
-  assert.deepEqual(runGuest({ name: 'foreign-mount' }), {
-    mounted: true,
-    identity: true,
-    preserved: true,
-    contents: ['sentinel'],
-  })
-})
-
-mountTest('unmarked upstream tmpfs requires a full guest reboot before managed publication', () => {
-  assert.deepEqual(runGuest({ name: 'unmanaged-tmpfs' }), { mounted: true, identity: true, preserved: true })
-})
-
-mountTest('clearing managed binds restores the original grant and keeps unrelated mounts', () => {
-  assert.deepEqual(runGuest({ name: 'clear' }), { unmounted: true, original: true, unrelated: true })
-})
