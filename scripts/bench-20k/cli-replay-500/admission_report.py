@@ -134,6 +134,11 @@ def report(folder):
                     decisions[rid].append({k: int(fields[k]) for k in (
                         "attempt", "elapsed_us", "wait_us", "runnable_us", "poll_us",
                         "status", "clear")})
+                    decisions[rid][-1]["script_miss"] = fields.get("script_miss") == "true"
+                    if "to_script_us" in fields:
+                        before = int(fields["to_script_us"])
+                        decisions[rid][-1].update(to_script_us=before,
+                                                  from_script_us=int(fields["elapsed_us"])-before)
                 else:
                     name = {"admission_task": "spawn_us", "admission_join": "join_us"}[event]
                     if name in times[rid]:
@@ -148,15 +153,24 @@ def report(folder):
             raise ValueError("retry after a possibly mutating reply")
         for name in ("elapsed_us", "wait_us", "runnable_us", "poll_us"):
             times[rid][name] = sum(a[name] for a in records)
+        if all("to_script_us" in a for a in records):
+            for name in ("to_script_us", "from_script_us"):
+                times[rid][name] = sum(a[name] for a in records)
         times[rid]["task_gap_us"] = sum(times[rid][k] for k in (
             "spawn_us", "join_us", "runnable_us"))
+
+    if not all("to_script_us" in t for t in times.values()):
+        for sample in times.values():
+            sample.pop("to_script_us", None)
+            sample.pop("from_script_us", None)
 
     def summarize(ids):
         if not ids:
             return {"n": 0}
         return {
             "n": len(ids),
-            "round_trips": sum(len(decisions[i]) for i in ids),
+            "round_trips": sum(1 + d["script_miss"] for i in ids for d in decisions[i]),
+            "script_misses": sum(d["script_miss"] for i in ids for d in decisions[i]),
             "status": dict(Counter(decisions[i][-1]["status"] for i in ids)),
             "clear": sum(decisions[i][-1]["clear"] == 1 for i in ids),
             "timing_us": {k: quantiles(times[i][k] for i in ids) for k in times[ids[0]]},

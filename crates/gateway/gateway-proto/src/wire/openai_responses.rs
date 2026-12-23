@@ -726,6 +726,13 @@ fn parse_responses_full(
     headers: &HeaderMap,
 ) -> Result<NormalizedFlatRequest, WireError> {
     let root: Value = serde_json::from_slice(raw)?;
+    parse_responses_dom(root, headers)
+}
+
+pub(crate) fn parse_responses_dom(
+    root: Value,
+    headers: &HeaderMap,
+) -> Result<NormalizedFlatRequest, WireError> {
     let UnwrappedResponsesEnvelope {
         payload: mut raw_obj,
         is_ws: is_ws_envelope,

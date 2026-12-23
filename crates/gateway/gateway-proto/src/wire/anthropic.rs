@@ -767,6 +767,16 @@ fn parse_anthropic_full(
     count_tokens: bool,
 ) -> Result<NormalizedFlatRequest, WireError> {
     let body: Value = serde_json::from_slice(raw)?;
+    parse_anthropic_dom(&body, raw, headers, count_tokens)
+}
+
+pub(crate) fn parse_anthropic_dom(
+    body: &Value,
+    raw: &[u8],
+    headers: &HeaderMap,
+    count_tokens: bool,
+) -> Result<NormalizedFlatRequest, WireError> {
+    let count_tokens = count_tokens || is_count_tokens_header(headers);
     let raw_obj = body
         .as_object()
         .ok_or_else(|| WireError::InvalidRequest("Anthropic body must be a JSON object".into()))?;
@@ -788,7 +798,7 @@ fn parse_anthropic_full(
 
     let detailed = verify_official_claude_code_detailed(
         headers,
-        &body,
+        body,
         OfficialCcVerifyOptions {
             raw_body_bytes: Some(raw),
             routing: None,
@@ -981,7 +991,7 @@ fn parse_anthropic_full(
             .extra_fields
             .insert("inbound_cc_is_subagent".to_owned(), Value::Bool(true));
     }
-    if let Some(kind) = classify_anthropic_builtin_task_kind(&body, detailed.official) {
+    if let Some(kind) = classify_anthropic_builtin_task_kind(body, detailed.official) {
         req.passthrough.extra_fields.insert(
             "inbound_builtin_task_kind".to_owned(),
             Value::String(kind.to_owned()),

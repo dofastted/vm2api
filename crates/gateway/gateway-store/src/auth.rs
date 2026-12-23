@@ -126,19 +126,59 @@ impl Default for AuthStoreConfig {
     }
 }
 
-type PendingReads =
-    Mutex<HashMap<String, tokio::sync::broadcast::Sender<Option<ApiKeyAuthRecord>>>>;
+type PendingReads<T> = Mutex<HashMap<String, tokio::sync::broadcast::Sender<Option<T>>>>;
+type ReconciledRead = (ApiKeyAuthRecord, Option<AccumulatedBillingDelta>);
 
 // Only waiters that joined BEFORE the SELECT may observe its result. Closing
 // the channel on cancellation lets them make their own authoritative read.
-struct PendingCheckout<'a> {
-    reads: &'a PendingReads,
+struct PendingCheckout<'a, T> {
+    reads: &'a PendingReads<T>,
     hash: &'a str,
 }
 
-impl Drop for PendingCheckout<'_> {
+impl<T> Drop for PendingCheckout<'_, T> {
     fn drop(&mut self) {
         self.reads.lock().remove(self.hash);
+    }
+}
+
+enum Checkout<'a, T> {
+    Query(
+        Option<(
+            PendingCheckout<'a, T>,
+            tokio::sync::broadcast::Sender<Option<T>>,
+        )>,
+    ),
+    Shared(Option<T>),
+}
+
+async fn join_checkout<'a, T: Clone>(
+    pending: &'a PendingReads<T>,
+    hash: &'a str,
+) -> Checkout<'a, T> {
+    let mut rx = {
+        let mut reads = pending.lock();
+        if let Some(tx) = reads.get(hash) {
+            tx.subscribe()
+        } else {
+            if reads.len() >= 256 {
+                return Checkout::Query(None);
+            }
+            let (tx, _) = tokio::sync::broadcast::channel(1);
+            reads.insert(hash.to_owned(), tx.clone());
+            return Checkout::Query(Some((
+                PendingCheckout {
+                    reads: pending,
+                    hash,
+                },
+                tx,
+            )));
+        }
+    };
+    match rx.recv().await {
+        Ok(record) => Checkout::Shared(record),
+        // The original owner cancelled or encountered a database error.
+        Err(_) => Checkout::Query(None),
     }
 }
 
@@ -166,7 +206,9 @@ pub struct GatewayAuthStore {
     write_behind_enabled: bool,
     /// Latest known record per `key_id` (updated on auth + local billing overlays).
     key_snapshots: Arc<DashMap<String, ApiKeyAuthRecord>>,
-    pending_reads: Arc<PendingReads>,
+    pending_reads: Arc<PendingReads<ApiKeyAuthRecord>>,
+    pending_snapshots: Arc<PendingReads<ReconciledRead>>,
+    reservation_lanes: Arc<request_quota::ReservationLanes>,
     /// Unflushed per-op local billing delta overlay per `key_id -> op_id` (for instant read-your-writes).
     pending_overlay: Arc<DashMap<String, BTreeMap<String, StagedOverlayOp>>>,
     /// Keys that have at least one local overlay op already handed off to Redis (`key_id -> Option<key_hash>`).
@@ -223,6 +265,8 @@ impl GatewayAuthStore {
             write_behind_enabled: config.write_behind_enabled,
             key_snapshots: Arc::new(DashMap::new()),
             pending_reads: Arc::default(),
+            pending_snapshots: Arc::default(),
+            reservation_lanes: Arc::default(),
             pending_overlay: Arc::new(DashMap::new()),
             handed_off_keys: Arc::new(DashMap::new()),
             local_dirty_queue: Arc::new(DashMap::new()),
@@ -326,6 +370,8 @@ impl GatewayAuthStore {
             write_behind_enabled: self.write_behind_enabled,
             key_snapshots: Arc::clone(&self.key_snapshots),
             pending_reads: Arc::clone(&self.pending_reads),
+            pending_snapshots: Arc::clone(&self.pending_snapshots),
+            reservation_lanes: Arc::clone(&self.reservation_lanes),
             pending_overlay: Arc::clone(&self.pending_overlay),
             handed_off_keys: Arc::clone(&self.handed_off_keys),
             local_dirty_queue: Arc::clone(&self.local_dirty_queue),
@@ -389,6 +435,18 @@ impl GatewayAuthStore {
         cache_key: &str,
         now_ms: u64,
     ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+        // A regular lookup has no applied-op set. Never let its readers join
+        // this group, or let arrivals after the snapshot reuse its record.
+        let leader = match join_checkout(&self.pending_snapshots, hash).await {
+            Checkout::Query(group) => group,
+            Checkout::Shared(result) => {
+                tracing::debug!(target:"gateway_auth::mvcc", shared=true);
+                return Ok(result.map(|(rec, pending)| match pending {
+                    Some(delta) => Self::apply_accumulated_delta_to_record(rec, &delta, now_ms),
+                    None => rec,
+                }));
+            }
+        };
         let (effective, to_retire) = {
             // A queued pool checkout owns no MVCC snapshot. Keeping a read
             // guard there stalls overlay retirement, sending more requests
@@ -405,10 +463,20 @@ impl GatewayAuthStore {
             let connected = Instant::now();
             let _r = self.quota_consistency_lock.read().await;
             let locked = Instant::now();
+            let tx = leader.map(|(pending, tx)| {
+                drop(pending);
+                tx
+            });
+            let epoch = self.cache.invalidate_epoch();
             let Some((rec, applied_op_ids)) =
                 self.load_key_by_hash_with_applied_ops(client, hash).await?
             else {
-                self.cache.set_neg_cached(hash.to_string(), self.neg_ttl);
+                if self.cache.invalidate_epoch() == epoch {
+                    self.cache.set_neg_cached(hash.to_string(), self.neg_ttl);
+                }
+                if let Some(tx) = tx {
+                    let _ = tx.send(None);
+                }
                 return Ok(None);
             };
             self.cache.delete_neg_cached(hash);
@@ -448,7 +516,16 @@ impl GatewayAuthStore {
                         }
                     });
             }
-            let effective = self.apply_overlay_excluding(rec, &applied_set, now_ms);
+            let delta = self.pending_delta_excluding(rec.id.as_str(), &applied_set);
+            if let Some(tx) = tx.filter(|tx| tx.receiver_count() > 0) {
+                // Capture overlay exactly once under the retirement guard.
+                // Each caller still evaluates sliding windows at its own time.
+                let _ = tx.send(Some((rec.clone(), delta.clone())));
+            }
+            let effective = match delta {
+                Some(delta) => Self::apply_accumulated_delta_to_record(rec, &delta, now_ms),
+                None => rec,
+            };
             self.key_snapshots
                 .insert(effective.id.to_string(), effective.clone());
             (effective, to_retire)
@@ -506,33 +583,13 @@ impl GatewayAuthStore {
     ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
         let pool = self.db.pool();
         let started = Instant::now();
-        let mut leader = None;
-        let follower = {
-            let mut reads = self.pending_reads.lock();
-            if let Some(tx) = reads.get(key_hash) {
-                Some(tx.subscribe())
-            } else {
-                // Bound coordination state independently of untrusted key cardinality.
-                if reads.len() < 256 {
-                    let (tx, _) = tokio::sync::broadcast::channel(1);
-                    reads.insert(key_hash.to_owned(), tx.clone());
-                    leader = Some((
-                        PendingCheckout {
-                            reads: &self.pending_reads,
-                            hash: key_hash,
-                        },
-                        tx,
-                    ));
-                }
-                None
+        let leader = match join_checkout(&self.pending_reads, key_hash).await {
+            Checkout::Query(group) => group,
+            Checkout::Shared(record) => {
+                tracing::debug!(target:"gateway_auth::read", shared=true, wait_us=started.elapsed().as_micros() as u64);
+                return Ok(record);
             }
         };
-        if let Some(mut rx) = follower
-            && let Ok(record) = rx.recv().await
-        {
-            tracing::debug!(target:"gateway_auth::read", shared=true, wait_us=started.elapsed().as_micros() as u64);
-            return Ok(record);
-        }
         let client = pool
             .get()
             .await
@@ -630,10 +687,11 @@ impl AuthStore for GatewayAuthStore {
         scheduler_id: &str,
         hint_clear: bool,
     ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
-        let Some(store) = self.prepare_request(key_id, request_id, hint_clear).await? else {
+        let Some((store, db)) = self.prepare_request(key_id, request_id, hint_clear).await? else {
             return Ok(None);
         };
-        store.arm_request_impl(scheduler_id).await?;
+        store.arm_request_impl(db, scheduler_id).await?;
+        tracing::debug!(target: "gateway_dispatch::dispatch_armed", %request_id);
         Ok(Some(Arc::new(store)))
     }
 

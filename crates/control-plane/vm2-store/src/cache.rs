@@ -121,12 +121,12 @@ impl<V: Serialize + DeserializeOwned + Clone> TypedCache<V> {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<V, E>>,
     {
-        if let Some(v) = self.get(id) {
-            return Ok(v);
+        if !self.enabled {
+            return load().await;
         }
-        let v = load().await?;
-        self.put(id, &v);
-        Ok(v)
+        self.gw
+            .get_or_load_l1(self.key(id), || jittered(self.ttl_ms), load)
+            .await
     }
 
     pub fn remove(&self, id: &str) {
@@ -556,5 +556,42 @@ impl CacheHub {
     /// Stop publishing to peers (the listener is stopped through its watch channel).
     pub fn stop_publishing(&self) {
         *self.publish_to.write() = None;
+    }
+}
+
+#[cfg(test)]
+mod p1_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn p1_late_db_result_cannot_repopulate_after_remote_write_or_recovery() {
+        let hub = CacheHub::new(CacheConfig {
+            disabled: false,
+            ..CacheConfig::from_env()
+        });
+        let users = hub.domain::<String>(USER_ID_PREFIX, 60_000);
+        for action in ["remote", "reconnect", "newer"] {
+            users.remove("a");
+            let result = users
+                .get_or_load("a", || async {
+                    // Simulate a write while the SELECT holds its older MVCC snapshot.
+                    match action {
+                        "remote" => {
+                            hub.apply_remote(r#"{"origin":"peer","prefixes":["entity:user:"]}"#);
+                        }
+                        "reconnect" => {
+                            hub.clear_all_local("redis_recovered");
+                        }
+                        _ => users.put("a", &"new".to_owned()),
+                    }
+                    Ok::<_, ()>("old".to_owned())
+                })
+                .await;
+            assert_eq!(result.as_deref(), Ok("old"));
+            assert_eq!(
+                users.get("a").as_deref(),
+                (action == "newer").then_some("new")
+            );
+        }
     }
 }

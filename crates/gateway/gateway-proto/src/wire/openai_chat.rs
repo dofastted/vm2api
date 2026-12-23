@@ -581,6 +581,13 @@ fn extract_chat_facts_streaming(
 
 fn parse_chat_full(raw: &[u8], headers: &HeaderMap) -> Result<NormalizedFlatRequest, WireError> {
     let body: Value = serde_json::from_slice(raw)?;
+    parse_chat_dom(&body, headers)
+}
+
+pub(crate) fn parse_chat_dom(
+    body: &Value,
+    headers: &HeaderMap,
+) -> Result<NormalizedFlatRequest, WireError> {
     let raw_obj = body.as_object().ok_or_else(|| {
         WireError::InvalidRequest("OpenAI Chat body must be a JSON object".into())
     })?;
