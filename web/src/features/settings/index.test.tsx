@@ -367,8 +367,10 @@ describe('SettingsPage', () => {
       ],
     ])
     expect(dialog()).toMatchObject({
-      title: '应用到现有 3 个 OpenAI 账号？',
-      confirmText: '应用到现有账号',
+      title: '同步到现有 3 个 OpenAI 账号？',
+      desc: '跟随默认值的账号已改用新上限，同步只更新账号记录。单独改过的账号保留自己的上限。',
+      cancelBtnText: '先不同步',
+      confirmText: '立即同步',
     })
   })
 

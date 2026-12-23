@@ -12,18 +12,25 @@ import {
   type ServerDocs,
 } from './settings-model'
 
-/** 应用后账号的实际情况；有一项没做成就要说出来。 */
+/** 保存时账号已经改用新上限；这里说同步还会影响什么，各家不同。 */
+const SYNC_NOTE: Record<VendorId, string> = {
+  anthropic: '同步后内核配置也会更新，重载后生效',
+  openai: '同步只更新账号记录',
+  google: '同步后内核也会更新',
+}
+
+/** 同步后账号的实际情况；有一项没做成就要说出来。 */
 export function applySummary(
   vendor: VendorId,
   stats: CapacityStats
 ): { ok: boolean; text: string } {
   const problems = [
-    stats.failed > 0 && `${stats.failed} 个没有更新`,
-    stats.gemini_synced === false && '本地宿主还在用原来的容量',
+    stats.failed > 0 && `${stats.failed} 个没有同步`,
+    stats.gemini_synced === false && '本地宿主没有同步',
   ].filter(Boolean)
   const done = [
-    `更新了 ${stats.updated} 个 ${SCOPE_LABELS[vendor]} 账号`,
-    stats.skipped > 0 && `${stats.skipped} 个单独改过的保持不变`,
+    `已同步 ${stats.updated} 个 ${SCOPE_LABELS[vendor]} 账号`,
+    stats.skipped > 0 && `${stats.skipped} 个单独改过的保留自己的上限`,
     ...problems,
   ].filter(Boolean)
   return { ok: !problems.length, text: `${done.join('，')}。` }
@@ -59,7 +66,7 @@ export function CapacityApply({
         ...old,
         ...doc,
       }))
-      if (!stats) throw new Error('接口没有返回更新了多少账号')
+      if (!stats) throw new Error('接口没有返回同步了多少账号')
       const summary = applySummary(vendor, stats)
       if (!summary.ok) throw new Error(summary.text)
       return summary.text
@@ -87,12 +94,12 @@ export function CapacityApply({
       className='set-ed'
       title={
         count === undefined
-          ? `应用到现有 ${label} 账号？`
-          : `应用到现有 ${count} 个 ${label} 账号？`
+          ? `同步到现有 ${label} 账号？`
+          : `同步到现有 ${count} 个 ${label} 账号？`
       }
-      desc='新账号会直接使用新容量。单独改过的账号保持不变。'
-      cancelBtnText='只用于新账号'
-      confirmText={apply.error ? '重试' : '应用到现有账号'}
+      desc={`跟随默认值的账号已改用新上限，${SYNC_NOTE[vendor]}。单独改过的账号保留自己的上限。`}
+      cancelBtnText='先不同步'
+      confirmText={apply.error ? '重试' : '立即同步'}
       isLoading={apply.isPending}
       handleConfirm={() => apply.mutate()}
     >
