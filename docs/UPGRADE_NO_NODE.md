@@ -82,7 +82,7 @@ chmod +x deploy/bluegreen/bg-deploy.sh
 
 ## 4. 有 Google 账号（Gemini 宿主）的机器
 
-这一节适用于升级到 v2.0.254 之后的版本。
+这一节适用于升级到 v2.0.255 之后的版本。
 
 v2.0.252 及更早版本的 `install.sh` 会从目标版本下载旧 Node 文件（`legacy/scripts/install-gemini-payload.mjs`、`legacy/node/src/lib/gemini/payload.mjs`、`scripts/fetch-artifact-grant.mjs` 和它引用的 `artifact-grant.mjs`）。这些文件已经删除，所以旧脚本能升级控制面，但更新不了 Gemini 宿主：它会提示「Gemini 宿主服务未就绪」。下载失败发生在停止任何服务之前，原来的 Gemini 宿主照常运行，版本停在旧版。
 
