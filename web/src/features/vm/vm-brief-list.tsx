@@ -45,6 +45,7 @@ import {
 } from './vm-brief-model'
 import {
   HealthPulse,
+  KernelTag,
   QuotaSummary,
   RATE_FG,
   SlotActionButton,
@@ -165,6 +166,7 @@ const BriefRow = memo(function BriefRow({
             {slotListName(vm)}
           </button>
           <TierBadge vm={vm} />
+          <KernelTag vm={vm} />
           <ActiveVmBadge vm={vm} />
         </div>
         <div className='l2'>

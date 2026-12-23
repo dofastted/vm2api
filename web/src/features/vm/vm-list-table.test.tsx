@@ -44,6 +44,7 @@ import {
   DATA_COL_MIN_WIDTH,
   DATA_COL_WIDTHS_STORAGE_KEY,
   DEFAULT_COL_ORDER,
+  defaultColOrder,
   FIRST_COL_MAX_WIDTH,
   FIRST_COL_MIN_WIDTH,
   FIRST_COL_STORAGE_KEY,
@@ -472,14 +473,29 @@ describe('VM table column layout', () => {
             render()
           )
         )
-      ).toEqual(DEFAULT_COL_ORDER)
+      ).toEqual(defaultColOrder('all'))
     }
   })
 
   it('默认收起四列，平台专属列的表头跟着平台走', () => {
-    expect(headersOf(render())).toEqual(
-      DEFAULT_COL_ORDER.filter((id) => !OPTIONAL_COLS.includes(id))
-    )
+    for (const scope of ['all', 'claude', 'gpt', 'gemini']) {
+      expect(headersOf(render({}, { scope }))).toEqual(
+        defaultColOrder(scope).filter((id) => !OPTIONAL_COLS.includes(id))
+      )
+    }
+    // OpenAI 的警告都在「模型降级」列，紧跟调度列，不用横向滚动。
+    expect(headersOf(render({}, { scope: 'gpt' })).slice(0, 4)).toEqual([
+      'sched',
+      'fable',
+      '5h',
+      '7d',
+    ])
+    expect(headersOf(render({}, { scope: 'claude' })).slice(0, 4)).toEqual([
+      'sched',
+      '5h',
+      '7d',
+      'health',
+    ])
     const label = (scope: string) =>
       render({}, { scope }).match(
         /data-col-id="fable"[^>]*><button[^>]*>([^<]+)</
@@ -1023,7 +1039,9 @@ describe('VM account column kernel label', () => {
     expect(identity).toContain('>account@example.com</button>')
     expect(identity).toContain('data-slot-code="vm-01"')
     expect(identity).toContain('Max')
-    expect(identity).toContain('>OAuth</span>')
+    // Claude 的 OAuth 授权实际按 Console 形式调用，界面写 Console。
+    expect(identity).toContain('>Console</span>')
+    expect(identity).not.toContain('OAuth')
     const instance = cellOf(markup, 'account')
     expect(instance).toContain('kvm')
     expect(instance).toContain('测试集群')
@@ -1035,8 +1053,13 @@ describe('VM account column kernel label', () => {
         render({ ...vm, credential_mode: 'setup-token', oauth_registration }),
         'id'
       )
-    expect(enrollment('oauth')).toContain('>OAuth</span>')
-    expect(enrollment('console')).toContain('>Console</span>')
+    for (const registration of ['oauth', 'console'] as const) {
+      expect(enrollment(registration)).toContain('>Console</span>')
+      expect(enrollment(registration)).not.toContain('OAuth')
+    }
+    expect(textOf(html(<Drawer vm={{ id: 'vm-01', ...vm }} />))).not.toContain(
+      'OAuth'
+    )
     const openai = withStorage(ALL_COLS, () =>
       render({ platform: 'openai', has_token: true })
     )
@@ -3497,7 +3520,7 @@ describe('状态、额度与占位', () => {
     expect(normalTip).not.toContain('生图')
   })
 
-  it('降级徽章在调度列里，不用横向滚动就能看到，手动关掉的也不变淡', () => {
+  it('OpenAI 的降级徽章和原因都在「模型降级」列，调度列不再出现，手动关掉的也不变淡', () => {
     const vm: Vm = {
       id: 'vm-cx-sched',
       platform: 'openai',
@@ -3508,11 +3531,21 @@ describe('状态、额度与占位', () => {
         status: 'degraded',
         consecutive_degraded: 1,
         degraded_threshold: 3,
+        detection_source: 'audio_probe',
+        last_probe_detail: '400/AUDIO_REJECT (120ms)',
       },
     }
-    const cell = cellOf(html(<Table vms={[vm]} />), 'sched', vm.id)
-    expect(cell).toContain('role="switch"')
+    const table = html(<Table vms={[vm]} scope='gpt' />)
+    const sched = cellOf(table, 'sched', vm.id)
+    expect(sched).toContain('role="switch"')
+    expect(sched).toContain('data-slot-kernel="Codex Rust"')
+    expect(sched).not.toContain('data-openai-degradation')
+    expect(sched).not.toContain('data-secondary-status')
+    const cell = cellOf(table, 'fable', vm.id)
     expect(cell).toContain('data-openai-degradation="degraded"')
+    expect(textOf(cell)).toContain(
+      '仍在接单 · 音频探针 · 400/AUDIO_REJECT (120ms)'
+    )
     expect(html(<Brief vms={[vm]} />)).toContain(
       'data-openai-degradation="degraded"'
     )
@@ -3531,13 +3564,35 @@ describe('状态、额度与占位', () => {
       },
     }
     for (const view of [
-      cellOf(html(<Table vms={[off]} />), 'sched', off.id),
+      cellOf(html(<Table vms={[off]} />), 'fable', off.id),
       html(<Brief vms={[off]} />),
     ]) {
       expect(view).toContain('data-openai-degradation="restricted"')
       expect(view).toContain('生图可用')
       expect(view).not.toMatch(/class="[^"]*(?:^| )opacity-50/)
     }
+    // 和降级无关的停用、冷却原因也在这一列。
+    expect(
+      textOf(cellOf(html(<Table vms={[off]} />), 'fable', off.id))
+    ).toContain('已手动暂停调度')
+    const cooling: Vm = {
+      id: 'vm-cx-429',
+      platform: 'openai',
+      has_token: true,
+      schedulable: true,
+      availability_state: 'available',
+      restricted: true,
+      schedule_state: 'restricted',
+      restriction_reason: 'rate_limit',
+      restriction_text: '上游限流 429',
+      openai_degradation: { status: 'normal', consecutive_degraded: 0 },
+    }
+    const cooled = html(<Table vms={[cooling]} scope='gpt' />)
+    const why = cellOf(cooled, 'fable', cooling.id).match(
+      /<span data-secondary-status=""[^>]*>([^<]+)</
+    )?.[1]
+    expect(why).toBeTruthy()
+    expect(textOf(cellOf(cooled, 'sched', cooling.id))).not.toContain(why!)
     // 抽屉里写全信号数和生图密钥。
     const drawer = textOf(html(<Drawer vm={off} />))
     expect(drawer).toContain('3/3')
