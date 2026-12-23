@@ -791,6 +791,19 @@ function SupplierCell({ vm }: { vm: Vm }) {
   )
 }
 
+const OVERFLOW_LIMIT_TEXT = {
+  kernel_capacity: '本机内核放不下',
+  kernel_not_reloaded: '内核重载后生效',
+  kernel_pressure: '内核内存紧张，暂时减少',
+}
+
+function overflowShortfall(vm: Vm): string {
+  const v = vm.gemini ?? vm
+  return v.sticky_overflow_limit
+    ? `；老会话可超出 ${v.sticky_overflow_usable ?? 0}/${v.sticky_overflow ?? 0}，${OVERFLOW_LIMIT_TEXT[v.sticky_overflow_limit]}`
+    : ''
+}
+
 const zero = (n: number) => (n ? fmtNum(n) : <span className='ve-3'>0</span>)
 
 type Col = {
@@ -855,7 +868,7 @@ const COLS: Record<string, Col> = {
         NONE
       ) : (
         <span
-          title={`当前执行中请求 ${r.inflight}/${Number(r.vm.max_concurrency) || '不限'}`}
+          title={`当前执行中请求 ${r.inflight}/${Number(r.vm.max_concurrency) || '不限'}${overflowShortfall(r.vm)}`}
         >
           {zero(r.inflight)}
         </span>

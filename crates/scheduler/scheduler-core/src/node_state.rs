@@ -420,6 +420,9 @@ pub struct NodeMutable {
     pub worker_capability_overrides_until_ms: u64,
     pub runtime_max_concurrency: Option<u32>,
     pub dataplane_reported_runtime_max_concurrency: bool,
+    pub kernel_slots: Option<scheduler_proto::ipc::KernelSlots>,
+    /// The last shortfall of `usable_overflow` written to the log.
+    pub logged_overflow: Option<(u32, scheduler_proto::ipc::StickyOverflowLimit)>,
     pub cached_cfg_max_concurrency: Option<u32>,
     pub kernel_busy: bool,
     pub dataplane_reported_kernel_busy: bool,
@@ -584,6 +587,8 @@ impl Default for NodeMutable {
             worker_capability_overrides_until_ms: 0,
             runtime_max_concurrency: None,
             dataplane_reported_runtime_max_concurrency: false,
+            kernel_slots: None,
+            logged_overflow: None,
             cached_cfg_max_concurrency: None,
             kernel_busy: false,
             dataplane_reported_kernel_busy: false,
@@ -1445,6 +1450,12 @@ impl NodeMutable {
                 }
             }
         }
+        if let Some(slots) = upd.kernel_slots {
+            became_freer |= self
+                .kernel_slots
+                .is_some_and(|old| slots.running > old.running);
+            self.kernel_slots = Some(slots);
+        }
         if let Some(v) = upd.kernel_busy {
             if source == TelemetrySource::DataPlane {
                 self.dataplane_reported_kernel_busy = true;
@@ -1672,10 +1683,56 @@ impl NodeMutable {
     /// runs with the old limit would only queue the extra requests.
     pub fn usable_overflow(&self, cap: &NodeCapacityConfig) -> u32 {
         self.runtime_max_concurrency
+            .into_iter()
+            .chain(self.kernel_slots.map(|k| k.running))
+            .min()
             .map_or(cap.sticky_overflow, |rt| {
                 cap.sticky_overflow
                     .min(rt.saturating_sub(cap.max_concurrency))
             })
+    }
+
+    /// Why `usable_overflow` is below the configured number.
+    pub fn overflow_limit(
+        &self,
+        cap: &NodeCapacityConfig,
+    ) -> Option<scheduler_proto::ipc::StickyOverflowLimit> {
+        use scheduler_proto::ipc::StickyOverflowLimit as Limit;
+        if self.usable_overflow(cap) >= cap.sticky_overflow {
+            return None;
+        }
+        let wanted = cap.max_concurrency.saturating_add(cap.sticky_overflow);
+        Some(match self.kernel_slots {
+            Some(k) if k.planned < wanted => Limit::KernelCapacity,
+            Some(k) if k.running >= wanted => Limit::KernelPressure,
+            _ => Limit::KernelNotReloaded,
+        })
+    }
+
+    /// Log a change of `overflow_limit` once.
+    pub fn log_overflow_limit(&mut self, node: &scheduler_proto::BackendNodeConfig) {
+        let usable = self.usable_overflow(&node.capacity);
+        let state = self
+            .overflow_limit(&node.capacity)
+            .map(|limit| (usable, limit));
+        if self.logged_overflow == state {
+            return;
+        }
+        self.logged_overflow = state;
+        let configured = node.capacity.sticky_overflow;
+        match state {
+            Some((_, reason)) => tracing::warn!(
+                node = %node.node_key, configured, usable, ?reason,
+                max_concurrency = node.capacity.max_concurrency,
+                kernel_slots = ?self.kernel_slots,
+                kernel_max = ?self.runtime_max_concurrency,
+                "returning sessions get fewer extra requests than configured"
+            ),
+            None => tracing::info!(
+                node = %node.node_key, configured,
+                "returning sessions can use every configured extra request"
+            ),
+        }
     }
 
     pub fn effective_quota_5h_reset_at_ms(&self) -> Option<u64> {

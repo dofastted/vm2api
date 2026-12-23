@@ -270,3 +270,41 @@ async fn a_mixed_pool_keeps_the_record_by_the_settings_of_the_request_vendor() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_kernel_without_room_reports_the_usable_extra_seats_and_why() {
+    use scheduler_proto::{KernelSlots, NodeTelemetryUpdate, StickyOverflowLimit as Limit};
+    let engine = SchedulerEngine::new(EngineOptions::default());
+    engine.bootstrap(accounts(NodeType::ClaudeVm, 2, 3));
+    // Kernel slots now, after a reload, the kernel's own live limit.
+    for (running, planned, live, usable, limit) in [
+        (5, 5, 5, 3, None),
+        (2, 2, 2, 0, Some(Limit::KernelCapacity)),
+        (2, 5, 2, 0, Some(Limit::KernelNotReloaded)),
+        (4, 4, 4, 2, Some(Limit::KernelCapacity)),
+        (5, 5, 3, 1, Some(Limit::KernelPressure)),
+    ] {
+        engine.update_telemetry_from(
+            TelemetrySource::DataPlane,
+            TelemetryBatchRequest {
+                nodes: vec![NodeTelemetryUpdate {
+                    node_key: "claude_vm:A".into(),
+                    runtime_max_concurrency: Some(Some(live)),
+                    kernel_slots: Some(KernelSlots { running, planned }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let snap = engine.live_snapshot();
+        let node = snap.nodes.iter().find(|n| n.node_id == "A").unwrap();
+        assert_eq!(
+            (
+                node.sticky_overflow,
+                node.sticky_overflow_usable,
+                node.sticky_overflow_limit
+            ),
+            (3, usable, limit)
+        );
+    }
+}

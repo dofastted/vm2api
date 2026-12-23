@@ -1220,7 +1220,10 @@ impl SchedulerEngine {
                 }
             }
             let now_hard_unavail = {
-                let st = rt.inner.lock();
+                let mut st = rt.inner.lock();
+                if let Some(node) = node_cfg {
+                    st.log_overflow_limit(node);
+                }
                 admission::is_node_state_hard_unavailable(&st, node_cfg, now)
             };
             if now_hard_unavail

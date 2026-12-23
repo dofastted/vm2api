@@ -207,9 +207,15 @@
 - `restriction_scope: "new_session"`：只拦新会话，已入座会话照常（`seats_full` 会话占位已满、`sessions_full` GPT 窗口已满、`gate_5h_draining` / `gate_7d_draining` 临近闸线、`daily_session_limit` 今日新会话上限）。
 - `restriction_soft: true`：全池没有 `on` 的槽时新会话仍可落上来（只有临近闸线）。
 
-`restrict_reasons` 取值包括 `seats_full`、`concurrency_full`、`sessions_full`、`rpm_full`、`kernel_busy`、`rate_limited_429`、`quota_gate_reached`、`new_sessions_blocked`、`active_hours_rest`。调度器按 `!has_free_slot()` 的各项条件逐条报因。`concurrency_full`（同时请求数已满，slot 级）表示在跑请求数达上限。`sessions_full`（对话窗口满，new_session 级）表示活跃会话达上限。`rpm_full`（每分钟请求数已满，slot 级）表示 RPM 触顶。`seats_full`（会话占位已满，new_session 级）表示主会话数达 `max_primary_sessions`。**多种饱和可同时上报**。
+`restrict_reasons` 取值包括 `seats_full`、`concurrency_full`、`sessions_full`、`rpm_full`、`kernel_busy`、`rate_limited_429`、`quota_gate_reached`、`new_sessions_blocked`、`active_hours_rest`。调度器按 `!has_free_slot()` 的各项条件逐条报因。`concurrency_full`（同时请求数已满，slot 级）表示在跑请求数达上限。`sessions_full`（对话窗口满，new_session 级）表示活跃会话达上限。`rpm_full`（每分钟请求数已满，slot 级）表示 RPM 触顶。`seats_full`（会话占位已满，new_session 级）表示正在执行的主会话数达 `max_primary_sessions`。**多种饱和可同时上报**。
 
 `kernel_busy`（内核会话槽已满）在 wrap 内核或 CRAG v2 仅因 `kernel_ready_slots=0` 满载时限制新会话，已驻留会话可续轮。内核整体忙、恢复中或同时命中其他整槽限制时，`restriction_scope` 为 `slot`。槽视图的 `kernel_ready_slots` 是探针报告的空闲进程槽数，未上报、撤销或过期时为 `null`。有效期沿用健康门的六倍 TTL，默认 30 秒。
+
+槽视图和 Gemini 环境视图用三个字段说明老会话回到原账号时可以超出上限几个：`sticky_overflow` 是套餐配置的个数，`sticky_overflow_usable` 是现在实际可用的个数，少于配置时 `sticky_overflow_limit` 给出原因，变化时网关日志也会记录一次。`concurrency_full` 和 `seats_full` 时，老会话仍可使用这些名额。
+
+- `kernel_capacity`：槽的内存、进程数、会话占位上限或内核类型放不下，重载也不会增加。cli-node 槽通常是这种情况，换成 CRAG 即可。
+- `kernel_not_reloaded`：运行中的内核还是旧上限，重载后生效。
+- `kernel_pressure`：内核因内存压力临时降低了并发，压力下降后恢复。
 
 优先级：`off` > `unschedulable` > `restricted`（额度 → 熔断 → 冷却 → 临近闸线 → 会话占位已满）> `on`。调度关的槽若同时有不可调度原因，仍显示调度关，原因保留在 `unschedulable_*`。
 
@@ -221,7 +227,7 @@
 
 Claude 的 `PATCH /api/panel/vms/:id` 接受 `max_primary_sessions` (1-20) 和 `max_subagents_per_session` (0-20). 每项单独传 `null` 恢复继承, 非法值返回 400 `invalid_scheduling_value`. 全局默认由 `PUT /api/panel/routing` 的 `pool` 对象设置. 两项均默认 `null`, 前者跟随本 VM 物理会话占位上限, 后者关闭家族模式. 列表和详情返回两项生效值、对应的 `_override` 标记及 `scheduling_inherited` 中的继承值.
 
-家族模式下, `seats_used` 统计本 VM 占用的根会话占位, `seats_max` 为生效的主会话上限 n. 每个 `seat_sessions` 成员及 SSE 对应的 `sessions` 成员另带 `subagents_running` (含已放行请求), `subagents_queued` 和 `subagents_max`. 根迁移后, 当前根席位保留到整个家族的在跑和排队请求结束, 旧 VM 在本地最后一份预约结束时交还会话占位. 热更新的 n 和 m 用于新进调度的请求. 所有执行预约 (含旧票和免席位探测) 在放行时按 VM 当时的家族模式检查物理位. 关闭模式的快照显示最近观察到的物理容量.
+家族模式下, `seats_used` 统计本 VM 占用的根会话占位, `seats_max` 为生效的主会话上限 n. 每个 `seat_sessions` 成员及 SSE 对应的 `sessions` 成员另带 `subagents_running` (含已放行请求), `subagents_queued` 和 `subagents_max`. 根迁移后, 当前 VM 的根会话占位保留到整个家族正在执行的请求结束, 旧 VM 在本地最后一个请求结束时交还会话占位. 排队的请求不占位. 热更新的 n 和 m 用于新进调度的请求. 所有执行预约 (含旧票和免席位探测) 在放行时按 VM 当时的家族模式检查物理位. 关闭模式的快照显示最近观察到的物理容量.
 
 `max_concurrency` / `max_rpm` 传数字钉住本槽，传 `null` 清除覆盖并立即使用本平台全局值。Claude 跟随 `tiers`；OpenAI 跟随 `codex.quota`，不受 Claude 分档保存影响。
 
@@ -519,8 +525,8 @@ Claude `routing.quota` 的 5h/7d 闸分三段（`critical_band` 默认 0.05，`g
 | 用量 `u`（相对档位/VM 覆盖的闸线 `limit`） | 状态 | 行为 |
 |------|------|------|
 | `u < limit − critical_band` | 正常 | 照常调度 |
-| `limit − critical_band ≤ u < limit + gate_overshoot` | 临近闸线（`availability.key = drain`） | 已入座会话留在本 VM 继续（此区不额外限制同账号并发）；新会话优先开到其他正常 VM，没有时才开在这里；用量已过闸线时不再开新会话占位 |
-| `u ≥ limit + gate_overshoot` | 闸上（`quota_5h_safety` / `quota_7d_safety`，受限） | 让出会话占位换 VM |
+| `limit − critical_band ≤ u < limit + gate_overshoot` | 临近闸线（`availability.key = drain`） | 已入座会话留在本 VM 继续（此区不额外限制同账号并发）；新会话优先开到其他正常 VM，没有时才开在这里；用量已过闸线时不再接新会话 |
+| `u ≥ limit + gate_overshoot` | 闸上（`quota_5h_safety` / `quota_7d_safety`，受限） | 老会话也换到其他 VM |
 
 上游 rejected / 100% / 429 冷却永远先于上表。闸线 0.95 + 默认超出量 0.05 = 1.0 时，闸上与上游满额重合。
 

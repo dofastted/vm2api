@@ -2912,6 +2912,15 @@ pub fn enrich_vm_with(
     .opt("session_active", is_codex.then(|| num(codex_active)))
     .opt("session_max", is_codex.then(|| num(codex_session_cap)))
     .set("kernel_ready_slots", json!(kernel_ready_slots))
+    .opt("sticky_overflow", at(live_node, "sticky_overflow").cloned())
+    .opt(
+        "sticky_overflow_usable",
+        at(live_node, "sticky_overflow_usable").cloned(),
+    )
+    .opt(
+        "sticky_overflow_limit",
+        at(live_node, "sticky_overflow_limit").cloned(),
+    )
     .set(
         "seat_sessions",
         if is_codex {

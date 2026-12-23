@@ -159,16 +159,20 @@ fn is_integer(x: f64) -> bool {
     x.is_finite() && x.fract() == 0.0
 }
 
+/// The slot count of the running kernel.
+pub fn running_kernel_slots(health: &Value) -> Option<f64> {
+    let live = vm2_slotjobs::health::num(match health.get("capacity") {
+        None | Some(Value::Null) => health.pointer("/memory/native_host/slots"),
+        some => some,
+    });
+    (is_integer(live) && live > 0.0 && vm2_kernelops::health::process_up(health)).then_some(live)
+}
+
 /// `kernelSlotsDiffer(configPath, health, expected)`. `own` leaves out the extra
 /// requests of returning sessions: a kernel started without them is not reloaded,
 /// the scheduler just sends it none until its next start.
 pub fn kernel_slots_differ(config: &JsValue, health: &Value, own: f64, expected: f64) -> bool {
-    let live_v = match health.get("capacity") {
-        None | Some(Value::Null) => health.pointer("/memory/native_host/slots"),
-        some => some,
-    };
-    let live = vm2_slotjobs::health::num(live_v);
-    if is_integer(live) && live > 0.0 && vm2_kernelops::health::process_up(health) {
+    if let Some(live) = running_kernel_slots(health) {
         return live != own && live != expected;
     }
     let n = js_num(config.get("slots_per_worker"));

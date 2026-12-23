@@ -1182,6 +1182,15 @@ describe('VM list summary', () => {
     expect(cell({ inflight: 0, max_concurrency: 1 })).toContain('请求 0/1')
     expect(cell({ inflight: 2 })).toContain('请求 2/不限')
     expect(cell({ inflight: 3, max_concurrency: 2 })).toMatch(/请求 3\/2">3</)
+    expect(
+      cell({
+        inflight: 2,
+        max_concurrency: 2,
+        sticky_overflow: 3,
+        sticky_overflow_usable: 0,
+        sticky_overflow_limit: 'kernel_capacity',
+      })
+    ).toContain('请求 2/2；老会话可超出 0/3，本机内核放不下')
   })
 })
 

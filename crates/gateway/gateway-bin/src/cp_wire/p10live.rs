@@ -565,7 +565,13 @@ fn build_seat_entry(node: &Value, rank: Option<&SeatRank>, default_main_pool: &s
     if let Some(rpm) = node.get("recent_rpm").and_then(Value::as_u64) {
         s.insert("rpm".into(), json!(rpm));
     }
-    for field in ["online_sessions", "held_sessions"] {
+    for field in [
+        "online_sessions",
+        "held_sessions",
+        "sticky_overflow",
+        "sticky_overflow_usable",
+        "sticky_overflow_limit",
+    ] {
         if let Some(value) = node.get(field) {
             s.insert(field.into(), value.clone());
         }
@@ -643,7 +649,13 @@ fn build_gemini_seat_entry(node: &Value, rank: Option<&SeatRank>) -> Value {
     if let Some(rpm) = node.get("recent_rpm").and_then(Value::as_u64) {
         s.insert("rpm".into(), json!(rpm));
     }
-    for field in ["online_sessions", "held_sessions"] {
+    for field in [
+        "online_sessions",
+        "held_sessions",
+        "sticky_overflow",
+        "sticky_overflow_usable",
+        "sticky_overflow_limit",
+    ] {
         if let Some(value) = node.get(field) {
             s.insert(field.into(), value.clone());
         }
