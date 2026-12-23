@@ -346,7 +346,6 @@ pub fn normalize_gemini_routing(raw: Js<'_>) -> Value {
     let raw_failover = prop(src, "failover").filter(|v| plain_object(Some(v)).is_some());
     let failover = json!({
         "max_account_switches": number(clamp_int(prop(raw_failover, "max_account_switches"), 0.0, 20.0, 3.0)),
-        "quota_cooldown_ms": number(clamp_int(prop(raw_failover, "quota_cooldown_ms"), 5_000.0, 3_600_000.0, 60_000.0)),
     });
     let raw_shm = prop(src, "shm").filter(|v| plain_object(Some(v)).is_some());
     let shm = json!({
