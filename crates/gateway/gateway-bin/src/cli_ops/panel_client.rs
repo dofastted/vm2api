@@ -6,6 +6,8 @@ use std::time::Duration;
 use serde_json::Value;
 use vm2_slot::env::SlotEnv;
 
+use crate::cp_wire::gemini_loopback::self_loopback_base_url;
+
 /// `<root>/.env` fills what the process environment leaves unset.
 pub(super) fn with_dotenv(mut env: SlotEnv, root: &str) -> SlotEnv {
     let Ok(text) = std::fs::read_to_string(Path::new(root).join(".env")) else {
@@ -54,9 +56,8 @@ impl Gateway {
     pub(super) fn new(env: &SlotEnv) -> Result<Self, String> {
         let base = env.trimmed("KIN_AUTO_SYNC_BASE");
         let base = if base.is_empty() {
-            let port = env.trimmed("PORT");
-            let port = if port.is_empty() { "8787" } else { &port };
-            format!("http://127.0.0.1:{port}")
+            let port = env.trimmed("PORT").parse().unwrap_or(8787);
+            self_loopback_base_url(&env.trimmed("HOST"), port)
         } else {
             base.trim_end_matches('/').to_owned()
         };
@@ -70,6 +71,39 @@ impl Gateway {
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Self { http, base, key })
+    }
+
+    /// A redirect is already an answer, even if its destination refuses connections.
+    pub(super) async fn ensure_offline(&self) -> Result<(), String> {
+        let result = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| e.to_string())?
+            .get(format!("{}/health", self.base))
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await;
+        let Err(error) = result else {
+            return Err("a control plane is answering; run without --offline so that only it writes slot records".into());
+        };
+        if error.is_timeout() {
+            return Err("control plane health check timed out; refusing offline writes".into());
+        }
+        let cause = std::iter::successors(std::error::Error::source(&error), |e| e.source())
+            .find_map(|e| e.downcast_ref::<std::io::Error>());
+        if error.is_connect()
+            && cause.is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+        {
+            return Ok(());
+        }
+        let reason = match cause {
+            Some(io) => io.to_string(),
+            None => error.without_url().to_string(),
+        };
+        Err(format!(
+            "cannot confirm control plane is offline ({reason}); refusing offline writes"
+        ))
     }
 
     /// `/health`: `Ok(status)` when something answered.

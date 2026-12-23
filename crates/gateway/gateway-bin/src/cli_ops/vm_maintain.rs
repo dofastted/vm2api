@@ -212,9 +212,10 @@ fn parse(args: &[String], env: &SlotEnv) -> Result<Cli, String> {
 }
 
 /// Keys the CLI reads beyond the slot layer's own ([`SlotEnv::from_process`] drops them).
-const CLI_ENV_KEYS: [&str; 10] = [
+const CLI_ENV_KEYS: [&str; 11] = [
     "KIN_PROJECT_ROOT",
     "KIN_AUTO_SYNC_BASE",
+    "HOST",
     "PORT",
     "VM2API_API_KEY",
     "KIN_API_KEY",
@@ -740,16 +741,8 @@ async fn execute(cli: &Cli, env: &SlotEnv) -> Result<Value, String> {
     let mut reconcile = Value::Null;
 
     let mut items: Vec<Value> = if cli.offline {
-        if cli.apply
-            && gateway
-                .health(std::time::Duration::from_secs(2))
-                .await
-                .is_ok()
-        {
-            return Err(format!(
-                "a control plane is answering at {}; run without --offline so that only it writes slot records",
-                gateway.base
-            ));
+        if cli.apply {
+            gateway.ensure_offline().await?;
         }
         for component in ["runtime", "crag", "telemetry"] {
             skip(component, "needs the running control plane (--offline)");
