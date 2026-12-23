@@ -205,7 +205,7 @@ test('warns and displays version-pinned prepare-gemini command when host bundle 
       ],
     })
   )
-  expect(html).toContain('宿主机 Gemini 维护组件版本落后')
+  expect(html).toContain('宿主组件需要更新')
   expect(html).toContain('v1.5.094')
   expect(html).toContain('v1.5.114')
   expect(html).toContain(

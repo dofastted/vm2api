@@ -80,7 +80,7 @@ const jobStates = {
 const phaseLabels = geminiPhaseLabels
 
 const restartCopy =
-  '此操作可能启动或重启 Gemini 服务，使该服务短暂不可用；不会重启控制面。宿主仍有授权、终端或推理任务时，会拒绝变更，不会强制停止任务。'
+  'Google 账号会短暂不可用。还有任务在运行时不会执行，也不会中断它们。'
 
 type Confirmation = {
   request: MaintenanceRequest
@@ -125,20 +125,19 @@ function BootstrapNotice({ endpointMissing }: { endpointMissing: boolean }) {
   return (
     <div className='min-w-0 space-y-3'>
       <Alert>
-        <AlertTitle>需要宿主机初始化</AlertTitle>
+        <AlertTitle>宿主还没有初始化</AlertTitle>
         <AlertDescription>
           {endpointMissing
-            ? '控制面没有 Gemini 维护接口。请先升级控制面；若宿主的维护服务尚未初始化，再运行下方命令。'
-            : '控制面无法连接 Gemini 维护服务，面板不能代为初始化。请在 Linux amd64 宿主机运行以下命令之一，完成后刷新状态。'}
+            ? '当前版本不支持在这里维护宿主，请先升级 vm2api。'
+            : '在宿主机（Linux amd64）运行下面任意一条命令，完成后点「刷新状态」。'}
         </AlertDescription>
       </Alert>
       <p className='text-sm text-muted-foreground'>
-        如果安装目录不是 <code>/opt/vm2api</code>，请先替换为宿主机现有 vm2api
-        安装目录的绝对路径。
+        安装目录不是 <code>/opt/vm2api</code> 时，把命令里的路径换成实际目录。
       </p>
       <div className='space-y-2'>
         <p className='text-xs font-medium text-foreground'>
-          方式一：使用宿主机已有安装脚本（推荐，无需重新下载）
+          用已有的安装脚本（推荐）
         </p>
         <pre className='rounded-md border bg-muted/40 p-3 text-xs [overflow-wrap:anywhere] whitespace-pre-wrap'>
           {LOCAL_COMMAND}
@@ -154,9 +153,7 @@ function BootstrapNotice({ endpointMissing }: { endpointMissing: boolean }) {
         </Button>
       </div>
       <div className='space-y-2'>
-        <p className='text-xs font-medium text-foreground'>
-          方式二：远程下载引导脚本
-        </p>
+        <p className='text-xs font-medium text-foreground'>重新下载安装脚本</p>
         <pre className='rounded-md border bg-muted/40 p-3 text-xs [overflow-wrap:anywhere] whitespace-pre-wrap'>
           {REMOTE_COMMAND}
         </pre>
@@ -215,18 +212,13 @@ function HostBundleDriftNotice({
   return (
     <div className='space-y-2'>
       <Alert>
-        <AlertTitle>宿主机 Gemini 维护组件版本落后</AlertTitle>
+        <AlertTitle>宿主组件需要更新</AlertTitle>
         <AlertDescription className='space-y-1'>
           <p>
-            当前宿主机维护组件为 <code>{hostVerLabel}</code>，控制面为{' '}
-            <code>{controlVerLabel}</code>
-            。面板一键升级仅更新控制面容器；同步宿主组件前，安装、修复和更新
-            CRAGGemini 会被拒绝，避免旧组件换上与 Antigravity CLI 不配套的内核。
+            宿主组件是 <code>{hostVerLabel}</code>，vm2api 是{' '}
+            <code>{controlVerLabel}</code>。更新前不能安装或修复 CRAGGemini。
           </p>
-          <p>
-            请在宿主机单独执行以下命令同步宿主组件（仅更新 Gemini
-            宿主服务与脚本，不会重启控制面或其他 Claude/Codex 槽位）：
-          </p>
+          <p>在宿主机运行下面的命令，只更新 Google 宿主，不影响其他厂牌。</p>
         </AlertDescription>
       </Alert>
       <pre className='rounded-md border bg-muted/40 p-3 text-xs [overflow-wrap:anywhere] whitespace-pre-wrap'>
@@ -274,7 +266,7 @@ function HostStatus({ snapshot }: { snapshot: MaintenanceSnapshot }) {
           </dd>
         </div>
         <div>
-          <dt className='text-muted-foreground'>签名载荷</dt>
+          <dt className='text-muted-foreground'>安装包</dt>
           <dd className='mt-1 break-all'>
             {payloadLabels[payload.state] ?? payload.state}
             {payload.issue ? (
@@ -306,7 +298,7 @@ function HostStatus({ snapshot }: { snapshot: MaintenanceSnapshot }) {
               </span>
               {snapshot.control_plane_version ? (
                 <span className='text-xs text-muted-foreground'>
-                  （控制面 v{snapshot.control_plane_version}）
+                  （vm2api v{snapshot.control_plane_version}）
                 </span>
               ) : null}
               {bundleOutdated ? (
@@ -490,11 +482,10 @@ function InferenceValidation({
       <div className='flex flex-wrap items-start justify-between gap-3'>
         <div className='min-w-0 space-y-1'>
           <h3 id={`${id}-title`} className='text-base font-medium'>
-            Google 链路连通性测试
+            测试 Google 账号
           </h3>
           <p className='max-w-prose text-sm text-muted-foreground'>
-            宿主机修复或更新完成仅表示本地环境就绪，不代表 Google
-            账号已授权或可正常调用。选择下方已有环境后，可手动拉取模型并发送真实测试对话验证（会消耗少量账号配额，不会自动触发）。
+            选一个账号，发一条真实消息看能否正常回复，会用掉少量额度。
           </p>
         </div>
         <Button asChild size='sm' variant='outline'>
@@ -696,7 +687,7 @@ export function GeminiInstallPane() {
     <section
       id={GEMINI_MAINTENANCE_SECTION_ID}
       aria-labelledby={`${id}-title`}
-      className='max-w-3xl min-w-0 space-y-4'
+      className='min-w-0 space-y-4'
     >
       <div className='flex flex-wrap items-start justify-between gap-3'>
         <div className='space-y-1'>
@@ -836,19 +827,16 @@ export function GeminiInstallPane() {
                 {maintenanceActionLabels.recover}
               </Button>
             </div>
-            <p className='max-w-prose text-sm text-muted-foreground'>
-              安装沿用宿主机已配置的来源；首次安装使用随维护服务提供的受信版本。
-            </p>
             {geminiBusy && !maintenanceBusy ? (
               <p role='status' className='text-sm text-muted-foreground'>
                 请等待当前 Gemini 操作结束后再维护宿主。
               </p>
             ) : null}
             <div className='min-w-0 space-y-3 border-t pt-4'>
-              <h3 className='text-sm font-medium'>签名版本管理</h3>
+              <h3 className='text-sm font-medium'>版本</h3>
               {releases.length ? (
                 <div className='min-w-0 space-y-2'>
-                  <Label htmlFor={`${id}-release`}>更新目标版本</Label>
+                  <Label htmlFor={`${id}-release`}>更新到</Label>
                   <Select
                     value={release?.id ?? ''}
                     onValueChange={setReleaseId}
@@ -859,7 +847,7 @@ export function GeminiInstallPane() {
                       aria-describedby={`${id}-compatibility`}
                       className='w-full max-w-full'
                     >
-                      <SelectValue placeholder='选择签名版本' />
+                      <SelectValue placeholder='选择版本' />
                     </SelectTrigger>
                     <SelectContent className='max-w-(--radix-select-content-available-width)'>
                       {releases.map((item) => (
@@ -878,14 +866,12 @@ export function GeminiInstallPane() {
                 className='max-w-prose text-sm text-muted-foreground'
               >
                 {!releases.length
-                  ? '受信版本目录为空，不能从目录更新。'
+                  ? '没有可更新的版本。'
                   : !compatibleReleases.length
-                    ? '目录没有与此宿主兼容的版本。'
+                    ? '没有适合这台宿主的版本。'
                     : !release?.compatible
-                      ? '请选择兼容版本后再更新。'
-                      : '已选择兼容版本。'}{' '}
-                仅更新 CLI
-                需要已安装的原生组件。宿主会验证它们与目标签名清单一致后才执行变更。
+                      ? '这个版本不适合这台宿主，请换一个。'
+                      : null}
               </p>
               <div className='flex flex-wrap gap-2'>
                 <Button
@@ -938,9 +924,8 @@ export function GeminiInstallPane() {
               </div>
               <p className='text-sm [overflow-wrap:anywhere] text-muted-foreground'>
                 {snapshot.rollback.available
-                  ? `可回滚版本：${snapshot.rollback.version ?? '宿主未报告版本号'}。`
-                  : '没有可回滚的上一版本。'}{' '}
-                签名清单变更后可能需要重新兑换激活；回滚会恢复上一版本保存的激活记录。
+                  ? `可回滚版本：${snapshot.rollback.version ?? '版本未知'}。`
+                  : '没有可回滚的版本。'}
               </p>
             </div>
             <MaintenanceActivity snapshot={snapshot} />
@@ -976,7 +961,7 @@ export function GeminiInstallPane() {
                 {confirm?.target ? <p>目标：{confirm.target}</p> : null}
                 <p>{restartCopy}</p>
                 {confirm?.request.release_id ? (
-                  <p>如果签名清单变更，可能需要重新兑换激活。</p>
+                  <p>更新后可能需要重新兑换订阅。</p>
                 ) : null}
               </div>
             </AlertDialogDescription>
@@ -989,11 +974,11 @@ export function GeminiInstallPane() {
                     htmlFor={`${id}-force-update`}
                     className='text-sm font-medium text-foreground'
                   >
-                    强制更新（5–10s 排空后中断在途请求并无损恢复）
+                    不等任务结束，直接更新
                   </Label>
                   <p className='text-xs text-muted-foreground'>
-                    先在后台零中断完成下载、验签与暂存；切换前排空 5–10
-                    秒，超时强制中断剩余在途请求并重启服务。未输出首字节的请求将在维护窗内自动等待重试，重启探活失败将自动原子回滚。
+                    最多等 10
+                    秒，之后中断还在处理的请求。更新失败会自动恢复原版本。
                   </p>
                 </div>
                 <Switch
@@ -1004,7 +989,7 @@ export function GeminiInstallPane() {
                       prev ? { ...prev, force: checked } : prev
                     )
                   }
-                  aria-label='强制更新（5–10s 排空后中断在途请求并无损恢复）'
+                  aria-label='不等任务结束，直接更新'
                 />
               </div>
             </div>
