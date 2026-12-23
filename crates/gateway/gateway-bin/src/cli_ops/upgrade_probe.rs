@@ -21,14 +21,9 @@ verify fails unless the panel reports <tag> and every slot of <baseline> is stil
 Run it inside the control-plane container.
 ";
 
-/// Read besides the slot keys.
-const ENV_KEYS: [&str; 5] = [
-    "PORT",
-    "VM2API_API_KEY",
-    "KIN_API_KEY",
-    "KIN_AUTO_SYNC_BASE",
-    "KIN_RATE_REFILL",
-];
+/// Read besides the slot keys. `KIN_AUTO_SYNC_BASE` is left out on purpose: the probe must
+/// verify the container it runs in.
+const ENV_KEYS: [&str; 4] = ["PORT", "VM2API_API_KEY", "KIN_API_KEY", "KIN_RATE_REFILL"];
 
 const RETRY_LIMIT: Duration = Duration::from_secs(30);
 
@@ -189,7 +184,7 @@ async fn probe(env: &SlotEnv, mode: Mode<'_>) -> Result<Option<Vec<String>>, Str
             Ok(Some(healthy))
         }
         Mode::Verify { tag, baseline } => {
-            match reader.gateway.health().await {
+            match reader.gateway.health(Duration::from_secs(4)).await {
                 Ok(200..=299) => {}
                 Ok(status) => return Err(format!("Backend health: HTTP {status}")),
                 Err(e) => return Err(format!("Backend health: {e}")),

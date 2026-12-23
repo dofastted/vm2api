@@ -740,7 +740,12 @@ async fn execute(cli: &Cli, env: &SlotEnv) -> Result<Value, String> {
     let mut reconcile = Value::Null;
 
     let mut items: Vec<Value> = if cli.offline {
-        if cli.apply && gateway.health().await.is_ok() {
+        if cli.apply
+            && gateway
+                .health(std::time::Duration::from_secs(2))
+                .await
+                .is_ok()
+        {
             return Err(format!(
                 "a control plane is answering at {}; run without --offline so that only it writes slot records",
                 gateway.base

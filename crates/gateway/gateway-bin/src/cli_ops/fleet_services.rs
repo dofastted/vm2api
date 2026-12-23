@@ -343,7 +343,7 @@ async fn execute(cli: &Cli, env: &SlotEnv) -> Result<Done, String> {
     let gateway = Gateway::new(env)?;
     let poll = millis(env, "KIN_FLEET_POLL_MS", POLL_MS);
     for _ in 0..90 {
-        if gateway.health().await == Ok(200) {
+        if gateway.health(Duration::from_secs(2)).await == Ok(200) {
             break;
         }
         tokio::time::sleep(poll).await;

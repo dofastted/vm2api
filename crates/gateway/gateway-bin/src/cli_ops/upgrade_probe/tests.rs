@@ -14,11 +14,19 @@ use super::*;
 struct Panel {
     /// `GET /vms` answers 429 this many times first.
     limited: AtomicUsize,
+    /// `/health` takes this long, as a gateway still warming up after the swap.
+    health_delay: Duration,
 }
 
 async fn serve(panel: Arc<Panel>) -> SlotEnv {
     let app = Router::new()
-        .route("/health", get(|| async { "ok" }))
+        .route(
+            "/health",
+            get(|State(p): State<Arc<Panel>>| async move {
+                tokio::time::sleep(p.health_delay).await;
+                "ok"
+            }),
+        )
         .route(
             "/api/panel/version",
             get(|| async { Json(json!({ "ok": true, "data": { "current_tag": "v9.0.0" } })) }),
@@ -58,10 +66,7 @@ async fn serve(panel: Arc<Panel>) -> SlotEnv {
         .with_state(panel);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let env = SlotEnv::empty()
-        .with(
-            "KIN_AUTO_SYNC_BASE",
-            &format!("http://{}", listener.local_addr().unwrap()),
-        )
+        .with("PORT", &listener.local_addr().unwrap().port().to_string())
         .with("KIN_RATE_REFILL", "1000");
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     env
@@ -91,6 +96,27 @@ async fn verify_needs_the_target_version_and_the_baseline_slots() {
             .unwrap_err(),
         "Previously healthy slot vm-down failed kernel verification"
     );
+}
+
+#[tokio::test]
+async fn verify_waits_as_long_as_the_script_for_the_health_answer() {
+    let env = serve(Arc::new(Panel {
+        health_delay: Duration::from_millis(2500),
+        ..Panel::default()
+    }))
+    .await;
+    let mode = Mode::Verify {
+        tag: "v9.0.0",
+        baseline: "[]",
+    };
+    assert_eq!(probe(&env, mode).await, Ok(None));
+}
+
+/// The script asked the local port only; another base would verify some other server.
+#[test]
+fn the_probe_only_asks_the_local_port() {
+    assert!(!ENV_KEYS.contains(&"KIN_AUTO_SYNC_BASE"));
+    assert!(!vm2_slot::env::SLOT_ENV_KEYS.contains(&"KIN_AUTO_SYNC_BASE"));
 }
 
 #[test]

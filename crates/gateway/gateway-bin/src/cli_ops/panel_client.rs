@@ -73,10 +73,10 @@ impl Gateway {
     }
 
     /// `/health`: `Ok(status)` when something answered.
-    pub(super) async fn health(&self) -> Result<u16, String> {
+    pub(super) async fn health(&self, timeout: Duration) -> Result<u16, String> {
         self.http
             .get(format!("{}/health", self.base))
-            .timeout(Duration::from_secs(2))
+            .timeout(timeout)
             .send()
             .await
             .map(|r| r.status().as_u16())
@@ -87,7 +87,7 @@ impl Gateway {
     pub(super) async fn wait_ready(&self, wait: Duration, poll: Duration) -> Result<(), String> {
         let deadline = tokio::time::Instant::now() + wait;
         loop {
-            let reason = match self.health().await {
+            let reason = match self.health(Duration::from_secs(2)).await {
                 Ok(200) => return Ok(()),
                 Ok(status) => format!("HTTP {status}"),
                 Err(e) => e,
