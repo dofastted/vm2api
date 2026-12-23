@@ -57,7 +57,8 @@ SQLITE_LAST_TAG="${VM2API_SQLITE_LAST_TAG:-v1.5.160}"
 if [ -f "$DATA_DIR/kin.db" ] && ! env_has_pg_config && semver_ge "$TAG" "$PG_ONLY_MIN_VERSION"; then
   echo "Refusing in-panel upgrade to $TAG on unmigrated SQLite ($DATA_DIR/kin.db)." >&2
   echo "Target $TAG requires PostgreSQL 18 + Redis 8. Run on the host instead:" >&2
-  echo "  Migrate to PG18 + Redis 8: curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version $TAG" >&2
+  echo "  Migrate to PG18 + Redis 8, step 1: curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version v2.0.251" >&2
+  echo "  step 2: curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade" >&2
   echo "  Keep SQLite ($SQLITE_LAST_TAG): curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --keep-sqlite" >&2
   exit 78
 fi

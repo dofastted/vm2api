@@ -934,6 +934,67 @@ echo "ACTION=$UPGRADE_SQLITE_ACTION TAG=$UPGRADE_RESOLVED_TAG"
             self.assertIn("ACTION=migrate_pg", mig_res.stdout)
             self.assertIn("TAG=v2.0.0", mig_res.stdout)
 
+    def test_sqlite_upgrade_to_a_node_free_release_prints_two_steps_and_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "app"
+            (root / "data").mkdir(parents=True)
+            (root / "data" / "kin.db").write_text("sqlite", encoding="utf-8")
+            env_text = "VM2API_IMAGE_TAG=v1.5.160\nVM2API_DB_DRIVER=sqlite\n"
+            (root / ".env").write_text(env_text, encoding="utf-8")
+            for choice in ("AUTO_MIGRATE=1", "AUTO_MIGRATE=1\nNO_START=1", "is_interactive() { return 1; }"):
+                res = run_defs(
+                    f"""
+INSTALL_DIR="{root}"
+HOST_ARCH=amd64
+{choice}
+resolve_sqlite_upgrade_choice v2.0.254 image
+echo REACHED
+"""
+                )
+                out = res.stdout + res.stderr
+                self.assertNotEqual(res.returncode, 0, out)
+                self.assertNotIn("REACHED", out)
+                self.assertIn("upgrade --migrate-pg --version v2.0.251", out)
+                self.assertEqual((root / ".env").read_text(encoding="utf-8"), env_text)
+
+    def test_migration_script_refuses_a_node_free_image_before_stopping_anything(self):
+        for node_free in (True, False):
+            with self.subTest(node_free=node_free), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "app"
+                fake_bin = Path(tmp) / "bin"
+                (root / "data").mkdir(parents=True)
+                (root / "data" / "kin.db").write_text("sqlite", encoding="utf-8")
+                (root / "docker-compose.yml").write_text("services:\n  vm2api: {}\n", encoding="utf-8")
+                fake_bin.mkdir()
+                log = Path(tmp) / "docker.log"
+                marker = "echo vm2api-node-free" if node_free else ":"
+                make_exe(
+                    fake_bin / "docker",
+                    f"""#!/usr/bin/env bash
+echo "$*" >> "{log}"
+case "$*" in
+  *node-free*) {marker} ;;
+  *"--entrypoint node"*) exit 1 ;;
+esac
+exit 0
+""",
+                )
+                for tool in ("curl", "openssl", "python3", "psql", "pg_dump", "pg_isready"):
+                    make_exe(fake_bin / tool, "#!/usr/bin/env bash\nexit 0\n")
+                env = os.environ.copy()
+                env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+                res = subprocess.run(
+                    ["bash", str(REPLACE_PG), "--dir", str(root), "--mode", "docker",
+                     "--database-url", "postgresql://u:p@127.0.0.1:5432/vm2api",
+                     "--no-redis", "--no-install-deps", "--yes"],
+                    env=env, capture_output=True, text=True, timeout=30,
+                )
+                out = res.stdout + res.stderr
+                calls = log.read_text(encoding="utf-8").splitlines()
+                self.assertNotEqual(res.returncode, 0, out)
+                self.assertFalse([c for c in calls if " stop" in f" {c}" or " up " in f" {c} "], calls)
+                self.assertEqual("upgrade --migrate-pg --version v2.0.251" in out, node_free, out)
+
     def test_cmd_upgrade_v2_migrate_pg_uses_migrate_before_boot_without_starting_v2_on_sqlite(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "app"
