@@ -347,7 +347,7 @@ async fn handle_gateway_request(
     }
 
     // 1e. CORS preflight `OPTIONS *` (`src/server.mjs:2759`, before Standby/Draining guards)
-    if method == Method::OPTIONS && state.route_ownership.other_owned_by_rust() {
+    if method == Method::OPTIONS {
         return crate::cp_routes::other_routes::handle_options_preflight(
             req.headers(),
             state.runtime_meta.base_url.as_deref(),
@@ -431,7 +431,7 @@ async fn handle_gateway_request(
     if method == Method::GET && path == "/health" {
         return handle_leader_health(&state);
     }
-    if method == Method::GET && path == "/" && state.route_ownership.other_owned_by_rust() {
+    if method == Method::GET && path == "/" {
         return handle_leader_health(&state);
     }
     if method == Method::GET && path == "/v1/meta" {

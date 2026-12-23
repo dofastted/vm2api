@@ -379,38 +379,14 @@ impl RouteOwnership {
         Err(msg)
     }
 
-    /// Always `false`: there is no Node child.
-    pub fn needs_node(&self) -> bool {
-        false
-    }
-
-    /// All control-plane groups share the same owner.
-    pub fn any_control_plane_rust(&self) -> bool {
-        !self.needs_node()
-    }
-
-    /// Mount `ControlPlaneRuntime` only in zero-Node mode.
-    pub fn any_rust_mounted(&self) -> bool {
-        self.any_control_plane_rust()
-    }
-
-    pub fn other_owned_by_rust(&self) -> bool {
-        self.any_control_plane_rust()
-    }
-
     /// True when `POST /admin/models/refresh` (in the `other` group) should be handled by Rust.
     pub fn should_serve_other_admin_in_rust(&self, method: &str, path: &str) -> bool {
-        self.other_owned_by_rust()
-            && method.eq_ignore_ascii_case("POST")
-            && path == "/admin/models/refresh"
+        method.eq_ignore_ascii_case("POST") && path == "/admin/models/refresh"
     }
 
     /// True when a catch-all `GET`/`HEAD` request (`GET /**`) that did not match any static file
     /// or API/inference route should receive Rust's 404 instead of forwarding to Node.
     pub fn should_serve_catchall_in_rust(&self, method: &str, path: &str) -> bool {
-        if !self.other_owned_by_rust() {
-            return false;
-        }
         if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") {
             return false;
         }
@@ -423,9 +399,6 @@ impl RouteOwnership {
     /// True when an HTTP `(method, path)` belongs to a control-plane group assigned to `rust`
     /// and its manifest status is `ported`.
     pub fn should_serve_control_plane_http_in_rust(&self, method: &str, path: &str) -> bool {
-        if !self.any_control_plane_rust() {
-            return false;
-        }
         match self.manifest.classify(method, path) {
             RouteClass::Registered(idx) => {
                 let entry = &self.manifest.entries()[idx];
@@ -439,9 +412,6 @@ impl RouteOwnership {
     /// True when a WebSocket upgrade `path` belongs to a control-plane group assigned to `rust`
     /// and its manifest `WS` entry is `ported`.
     pub fn should_serve_control_plane_ws_in_rust(&self, path: &str) -> bool {
-        if !self.any_control_plane_rust() {
-            return false;
-        }
         match self.manifest.classify("WS", path) {
             RouteClass::Registered(idx) => {
                 let entry = &self.manifest.entries()[idx];
@@ -456,9 +426,6 @@ impl RouteOwnership {
     /// `/cc`/`/console` entries directly (`other=rust`, `panel=rust`, or Node disabled).
     pub fn should_serve_static_console_in_rust(&self, method: &str, path: &str) -> bool {
         if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") {
-            return false;
-        }
-        if !self.other_owned_by_rust() {
             return false;
         }
         !crate::cp_routes::other_routes::should_skip_web_dist_path(path)
@@ -501,7 +468,8 @@ impl RouteOwnership {
             .collect();
         json!({
             "manifest_routes": self.manifest.entries().len(),
-            "needs_node": self.needs_node(),
+            // Constant; `scripts/ci/route-ownership/probe.py` reads it.
+            "needs_node": false,
             "owners": groups,
             "forwarded": {
                 "registered": self.registered.load(Ordering::Relaxed),

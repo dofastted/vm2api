@@ -49,17 +49,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let mut cfg = GatewayConfig::from_env()?;
-    // Refuse to start on an owner request the code cannot honour (e.g. KIN_CONTROL_PLANE=rust while
-    // control-plane routes are still Node-only), before any port is bound or child spawned.
+    // Refuse to start on a mistyped ownership setting or a route Rust cannot serve, before any
+    // port is bound.
     let route_ownership = Arc::new(RouteOwnership::from_env().map_err(std::io::Error::other)?);
-    // Zero-Node invariant: without a hosted Node child nothing else can own the scheduler topology.
-    // Must run before `WiredGatewayRuntime` opens (it reads `topology_owner`).
-    if cfg.enforce_zero_node_topology(route_ownership.needs_node()) {
-        warn!(
-            "KIN_SCHEDULER_TOPOLOGY_OWNER=node ignored: no route needs the hosted Node child \
-             (zero-Node mode), so the scheduler topology owner is forced to rust"
-        );
-    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(cfg.worker_threads)
@@ -142,7 +134,6 @@ async fn run_gateway(
         &cfg,
         Arc::clone(&engine),
         Some(Arc::clone(&handover)),
-        route_ownership.any_rust_mounted(),
     )
     .await
     {
@@ -209,26 +200,21 @@ async fn run_gateway(
     .await
     .map_err(std::io::Error::other)?;
 
-    // 3b. Mount in-process Rust control plane ONLY when at least one control-plane or `other`
-    //     route group is assigned to `rust` (`KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_*`).
-    let control_plane = if route_ownership.any_rust_mounted() {
-        if let Some(w) = wired.as_ref() {
-            Some(
-                ControlPlaneRuntime::start(
-                    &cfg,
-                    Arc::clone(&engine),
-                    w,
-                    Arc::clone(&handover),
-                    Arc::clone(&route_ownership),
-                    Arc::clone(&restoring_flag),
-                )
-                .await,
+    // 3b. Mount the in-process control plane.
+    let control_plane = if let Some(w) = wired.as_ref() {
+        Some(
+            ControlPlaneRuntime::start(
+                &cfg,
+                Arc::clone(&engine),
+                w,
+                Arc::clone(&handover),
+                Arc::clone(&route_ownership),
+                Arc::clone(&restoring_flag),
             )
-        } else {
-            warn!("control-plane route group assigned to rust but gateway-store is unavailable");
-            None
-        }
+            .await,
+        )
     } else {
+        warn!("gateway-store is unavailable; the control plane is not mounted");
         None
     };
 

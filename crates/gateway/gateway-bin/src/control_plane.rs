@@ -4,8 +4,7 @@
 //! inside `kin-gateway` behind `RouteOwnership` and blue-green `HandoverCoordinator`.
 //!
 //! Architectural invariants:
-//! - Instantiated **only** when `route_ownership.any_rust_mounted()` is `true` (default
-//!   deployments keep 0 control-plane overhead and 100% unchanged behavior).
+//! - Instantiated whenever `gateway-store` is available.
 //! - Shares the **single `Arc<SchedulerEngine>`**, the **single `GatewayStore` PostgreSQL pool**
 //!   via `vm2_store::Store::from_gateway(&wired.store)`, the **single `PriceCatalog`**, the
 //!   **single `SpecRegistry`**, and the **single `Vm2RiskEngine`** (`RiskWriter` + `RiskIndex`).
@@ -969,7 +968,6 @@ impl ControlPlaneRuntime {
             // A process can verify local route ownership, but only the operator can
             // attest that legacy ingress has been drained across the entire fleet.
             image_keys: (env_map.get("KIN_IMAGE_KEY_FLEET_VERSION") == Some("1")
-                && !route_ownership.needs_node()
                 && cfg.topology_owner == crate::config::TopologyOwner::Rust
                 && cfg.dataplane_platforms.codex
                 && cfg.dataplane_platforms.gemini)
