@@ -3339,4 +3339,34 @@ mod tests {
         assert!(node.inner.lock().schedulable);
         assert_eq!(node.inner.lock().unschedulable_reason, None);
     }
+
+    #[test]
+    fn infer_error_class_503_keeps_generic_non_gemini_messages_as_server_5xx() {
+        let gem_sig = infer_error_class(&FailureReport {
+            http_status: 503,
+            error_class: ErrorClass::Unknown,
+            error_signature: Some("gemini_upstream_unavailable".to_owned()),
+            error_message: Some("upstream unavailable".to_owned()),
+            ..Default::default()
+        });
+        assert_eq!(gem_sig, ErrorClass::Overloaded529);
+
+        for msg in [
+            "Service temporarily unavailable",
+            "This service is experiencing high demand",
+        ] {
+            let generic = infer_error_class(&FailureReport {
+                http_status: 503,
+                error_class: ErrorClass::Unknown,
+                error_signature: None,
+                error_message: Some(msg.to_owned()),
+                ..Default::default()
+            });
+            assert_eq!(
+                generic,
+                ErrorClass::Server5xx,
+                "non-Gemini 503 message {msg:?} must stay Server5xx"
+            );
+        }
+    }
 }
