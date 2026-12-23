@@ -619,7 +619,7 @@ describe('plan capacity', () => {
       applySummary('openai', { updated: 3, skipped: 1, failed: 0 })
     ).toEqual({
       ok: true,
-      text: '更新了 3 个 OpenAI 账号，1 个单独改过的保持不变。',
+      text: '已同步 3 个 OpenAI 账号，1 个单独改过的保留自己的上限。',
     })
     expect(
       applySummary('google', {
@@ -630,7 +630,7 @@ describe('plan capacity', () => {
       })
     ).toEqual({
       ok: false,
-      text: '更新了 2 个 Google 账号，1 个没有更新，本地宿主还在用原来的容量。',
+      text: '已同步 2 个 Google 账号，1 个没有同步，本地宿主没有同步。',
     })
   })
 })
