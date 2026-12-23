@@ -592,6 +592,173 @@ async fn endpoint_rename_preserves_omitted_email_and_masks_errors() {
 }
 
 #[tokio::test]
+async fn inventory_lists_serve_panel_swr_during_integration_rebuild() {
+    use std::sync::atomic::{AtomicBool, AtomicI64};
+    use vm2_gemini_admin::gemini_host::maintenance::MaintenanceClient;
+    use vm2_gemini_admin::{GeminiPanel, GeminiPanelDeps, HostApi, PanelError};
+    use vm2_panel::handlers::slots::{ListInputs, SlotDataSource, SlotsService};
+
+    struct Inventory(AtomicBool);
+    #[async_trait::async_trait]
+    impl HostApi for Inventory {
+        async fn call(&self, op: &str, _: Value) -> Result<Value, PanelError> {
+            assert_eq!(op, "list");
+            if self.0.load(Ordering::Relaxed) {
+                return Err(PanelError::host("gemini_host_timeout", 504));
+            }
+            Ok(json!({"environments":[{"id":"g","proxy_id":"px","auth_state":"authorized"}]}))
+        }
+    }
+    #[async_trait::async_trait]
+    impl SlotDataSource for Inventory {
+        async fn records(&self) -> Vec<Value> {
+            vec![json!({"id":"a"})]
+        }
+        async fn inputs(&self, _: &[Value], _: bool) -> ListInputs {
+            ListInputs {
+                runtime_unavailable: self.0.load(Ordering::Relaxed),
+                ..Default::default()
+            }
+        }
+    }
+
+    let Some(url) = test_pg_url() else { return };
+    let (store, _pool, cleanup) = dispatch_store(&url, "inventory_swr").await;
+    let now = Arc::new(AtomicI64::new(now_ms()));
+    let clock = now.clone();
+    let source = Arc::new(Inventory(AtomicBool::new(false)));
+    let mut deps = GeminiPanelDeps::new(source.clone(), Arc::new(MaintenanceClient::new("")));
+    deps.clock = Arc::new(move || clock.load(Ordering::Relaxed));
+    let slots = SlotsService::new(source.clone(), deps.clock.clone());
+    let gemini = Arc::new(GeminiPanel::new(deps));
+    let state = PanelStateBuilder::new(
+        vm2_panel::config::PanelConfig::from_env(PanelEnv::from_process()),
+        Arc::new(MemorySettings::new()),
+        Arc::new(MemoryUsers::new()),
+        Arc::new(MemorySessions::new()),
+    )
+    .slots(Arc::new(slots))
+    .build();
+    let panel =
+        vm2_panel::app::panel_app_with(state, vm2_gemini_admin::axum_routes::handlers(), |r| {
+            r.layer(axum::Extension(gemini))
+        });
+    let rt = runtime(store, panel);
+    for path in ["gemini/environments", "vms"] {
+        let (status, body) = send(&rt, "GET", path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+    }
+    // A cold integration reader shares the panel's still-usable 6-second-old snapshots.
+    rt.invalidate_read_cache();
+    now.fetch_add(6_000, Ordering::Relaxed);
+    let (gemini_status, envs) = send(&rt, "GET", "gemini/environments", Value::Null).await;
+    let (vm_status, vms) = send(&rt, "GET", "vms", Value::Null).await;
+    assert_eq!(
+        (gemini_status, vm_status),
+        (StatusCode::OK, StatusCode::OK),
+        "{envs} {vms}"
+    );
+    assert_eq!(envs["data"]["environments"][0]["id"], "g");
+    assert_eq!(vms["data"]["items"][0]["id"], "a");
+    assert!(rt.read_cache.lock().entries.is_empty());
+
+    // Detached panel builds retain their permits until completion. Fail the next refresh
+    // and check both the still-in-window read and the hard-expired read.
+    let permits = rt.read_cache.lock().permits.clone();
+    let drain = || async {
+        drop(
+            permits
+                .acquire_many(READ_CACHE_MAX_INFLIGHT as u32)
+                .await
+                .unwrap(),
+        );
+    };
+    drain().await;
+    source.0.store(true, Ordering::Relaxed);
+    now.fetch_add(6_000, Ordering::Relaxed);
+    for path in ["gemini/environments", "vms"] {
+        assert_eq!(send(&rt, "GET", path, Value::Null).await.0, StatusCode::OK);
+    }
+    drain().await;
+    for advance in [0, 16_000] {
+        now.fetch_add(advance, Ordering::Relaxed);
+        for path in ["gemini/environments", "vms"] {
+            let (status, body) = send(&rt, "GET", path, Value::Null).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
+            assert_eq!(body["error"]["code"], "snapshot_unavailable");
+        }
+        drain().await;
+    }
+    cleanup.await;
+}
+
+#[tokio::test]
+async fn panel_swr_preserves_retained_lists_but_cannot_validate_writes() {
+    let Some(url) = test_pg_url() else { return };
+    let (store, _pool, cleanup) = dispatch_store(&url, "swr_replay").await;
+    let panel = Router::new().fallback(|req: Request<Body>| async move {
+        assert_eq!(
+            req.method(),
+            HttpMethod::GET,
+            "failed comparison must not write"
+        );
+        let row = json!({"id":"g","weight":2});
+        let data = match req.uri().path() {
+            "/api/panel/gemini" => json!({"environments":[row]}),
+            "/api/panel/vms" => json!({"items":[row]}),
+            _ => unreachable!(),
+        };
+        (
+            [("x-snapshot-cache", "stale")],
+            axum::Json(json!({"ok":true,"data":data})),
+        )
+    });
+    let rt = runtime(store, panel);
+    for (path, key) in [
+        ("vms", "/api/panel/vms"),
+        ("gemini/environments", "/api/panel/gemini"),
+    ] {
+        rebuild_list(&rt.read_cache, key, false, || {
+            Box::pin(async { (StatusCode::OK, json!({"ok":true,"data":{"items":[]}})) })
+        })
+        .unwrap()
+        .await;
+        let original = now_ms() - READ_CACHE_FRESH_MS;
+        rt.read_cache.lock().entries.get_mut(key).unwrap().at_ms = original;
+        assert_eq!(send(&rt, "GET", path, Value::Null).await.0, StatusCode::OK);
+        let pending = rt
+            .read_cache
+            .lock()
+            .inflight
+            .get(key)
+            .map(|b| b.fut.clone());
+        if let Some(build) = pending {
+            assert_eq!(build.await.0, StatusCode::OK);
+        }
+        assert_eq!(rt.read_cache.lock().entries[key].at_ms, original);
+        assert_eq!(
+            send(&rt, "GET", &format!("{path}?owner_user_id=o"), Value::Null)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        for (method, target) in [
+            ("GET", path.to_owned()),
+            ("GET", format!("{path}?refresh=1")),
+            ("PATCH", format!("{path}/g")),
+        ] {
+            let version = (target == path).then_some("\"v1\"");
+            let (status, body) =
+                send_with_version(&rt, method, &target, json!({"id":"g","weight":2}), version)
+                    .await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{target}: {body}");
+            assert_eq!(body["error"]["code"], "snapshot_unavailable");
+        }
+    }
+    cleanup.await;
+}
+
+#[tokio::test]
 async fn incomplete_vm_file_scan_is_never_cached_or_replayed() {
     use crate::cp_wire::panel::FileSlotData;
     use vm2_panel::handlers::slots::SlotsService;
