@@ -1419,6 +1419,7 @@ mod tests {
                 INSERT INTO scheduler_pool_members(pool_id,node_type,node_id,created_at,updated_at) VALUES ('p','codex_vm','v','now','now');
                 INSERT INTO scheduler_node_penalties(node_type,node_id,reason,cooldown_until_ms,updated_at) VALUES ('codex_vm','v','quota',10,'now');
                 INSERT INTO scheduler_sticky_bindings(scope_kind,pool_id,model_family,identity_id,node_type,node_id,bound_at_ms,last_seen_ms,expires_at_ms) VALUES ('machine','p','m','i','codex_vm','v',1,1,10);
+                INSERT INTO plugin_slot_states(plugin_id,vm_id,status,consecutive_degraded,restricted,restricted_reason,updated_at) VALUES ('openai-degraded','v','degraded',3,TRUE,'openai_degraded','now');
                 INSERT INTO codex_slot_runtime(vm_id,updated_at) VALUES ('v','now');").await.unwrap();
             if version == 2 {
                 mirror.delete("v").await.unwrap();
@@ -1430,6 +1431,12 @@ mod tests {
                 assert_eq!(mirror.pending_deletes(), ["v"]);
                 assert!(
                     db.query_opt("SELECT 1 FROM codex_slot_runtime WHERE vm_id='v'", &[])
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+                assert!(
+                    db.query_opt("SELECT 1 FROM plugin_slot_states WHERE vm_id='v'", &[])
                         .await
                         .unwrap()
                         .is_some()
@@ -1448,7 +1455,17 @@ mod tests {
                     .iter()
                     .all(|(_, id, _)| id != "v")
             );
-            assert!(db.query_opt("SELECT 1 FROM vms WHERE id='v' UNION SELECT 1 FROM codex_slot_runtime WHERE vm_id='v'", &[]).await.unwrap().is_none());
+            assert!(
+                db.query_opt(
+                    "SELECT 1 FROM vms WHERE id='v' \
+                     UNION SELECT 1 FROM plugin_slot_states WHERE vm_id='v' \
+                     UNION SELECT 1 FROM codex_slot_runtime WHERE vm_id='v'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
             let row = db
                 .query_one(
                     "SELECT config_version::int FROM scheduler_pools WHERE id='p'",
@@ -1458,6 +1475,38 @@ mod tests {
                 .unwrap();
             assert_eq!(row.get::<_, i32>(0), version);
         }
+        // Orphan reconciliation (`list_d1_child_refs` + `remove_orphan_child_rows`) also clears
+        // leftover `plugin_slot_states` when `vms` has no row for the deleted slot id.
+        db.batch_execute(
+            "INSERT INTO plugin_slot_states(plugin_id,vm_id,status,consecutive_degraded,restricted,restricted_reason,updated_at) \
+             VALUES ('openai-degraded','v-orphan','degraded',3,TRUE,'openai_degraded','now');",
+        )
+        .await
+        .unwrap();
+        assert!(
+            store
+                .vms()
+                .list_d1_child_refs()
+                .await
+                .unwrap()
+                .iter()
+                .any(|(tbl, id, _)| tbl == "plugin_slot_states" && id == "v-orphan")
+        );
+        let removed = store
+            .vms()
+            .remove_orphan_child_rows("v-orphan")
+            .await
+            .unwrap();
+        assert_eq!(*removed.value(), 1);
+        assert!(
+            db.query_opt(
+                "SELECT 1 FROM plugin_slot_states WHERE vm_id='v-orphan'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
         db.batch_execute("DROP TABLE codex_slot_runtime")
             .await
             .unwrap();
