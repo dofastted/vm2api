@@ -2875,6 +2875,17 @@
   },
   {
    "method": "POST",
+   "path": "/api/panel/vms/:id/maintain",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "rust-only (crates/control-plane/vm2-panel/src/handlers/slots/sched.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
    "path": "/api/panel/vms/:id/activate",
    "aliases": [],
    "group": "vm_cluster",

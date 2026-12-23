@@ -1657,6 +1657,13 @@ mod codex_lifecycle {
         {
             Ok(None)
         }
+        fn check_boot(
+            &self,
+            _vm_id: &str,
+            _owner: Option<&str>,
+        ) -> Result<(), vm2_slot::exit_control::ControlError> {
+            Ok(())
+        }
         fn create_exit(
             &self,
             vm_id: &str,

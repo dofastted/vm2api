@@ -173,6 +173,10 @@ impl ExitPort for ProxyExit {
         let fb = self.allow_platform_fallback;
         self.with(|c| c.boot(vm_id, kind, owner, fb))
     }
+    fn check_boot(&self, vm_id: &str, owner: Option<&str>) -> Result<(), ControlError> {
+        let fb = self.allow_platform_fallback;
+        self.with(|c| c.check_boot(vm_id, owner, fb))
+    }
     fn create_exit(
         &self,
         vm_id: &str,
