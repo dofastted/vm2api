@@ -21,7 +21,6 @@ import {
   accountUsable,
   poolStatus,
   proxyNamedLabel,
-  isRestrictedSchedule,
   restrictionBadgeText,
   restrictionCopy,
   restrictionUntilOf,
@@ -55,9 +54,14 @@ import { OpenaiQuotaPanel } from '@/features/vm/openai-quota-panel'
 import { proxyHealthOf } from '@/features/vm/proxy-health'
 import { RuntimeChip } from '@/features/vm/runtime-chip'
 import { ClaudeQuotaObservations } from '@/features/vm/usage-windows'
+import { slotReason } from '@/features/vm/vm-brief-model'
 import { VmMemoryBlock } from '@/features/vm/vm-memory-block'
 import { useVmPerms } from '@/features/vm/vm-perms'
-import { codexWindowMode, vmWindows } from '@/features/vm/vm-rack-model'
+import {
+  codexWindowMode,
+  vmListState,
+  vmWindows,
+} from '@/features/vm/vm-rack-model'
 import { VmSchedulingBlock } from '@/features/vm/vm-scheduling'
 import { telemetryEnabled } from './telemetry-policy'
 import { telemetryStatusLabel } from './telemetry-status'
@@ -111,7 +115,8 @@ type Verdict = {
 function slotVerdict(
   vm: Vm,
   kernel: VmKernelSnapshot | null | undefined,
-  proxy: VmProxySnap
+  proxy: VmProxySnap,
+  now: number
 ): Verdict {
   const acc = accountStatus(vm)
   const proxyH = proxyHealthOf(vm, proxy)
@@ -155,6 +160,9 @@ function slotVerdict(
     }
   }
   if (acc.cls === 'warn' || acc.cls === 'caution') notes.push(acc.text)
+  // 降智账号调度侧可能没有受限标记，原因和色调跟列表保持一致。
+  const degraded = !notes.length && vmListState(vm) === 'restricted'
+  if (degraded) notes.push(slotReason(vm, now))
   if (hop && kernelProcessUp(hop) && !kernelHopReady(hop)) {
     notes.push('CLI 未就绪')
   }
@@ -162,7 +170,7 @@ function slotVerdict(
     tone: {
       key: 'ok',
       text: accountUsable(vm) ? '可服务' : acc.text,
-      cls: acc.cls === 'ok' ? 'ok' : acc.cls,
+      cls: degraded ? 'warn' : acc.cls,
       label: notes.join(' · ') || '凭证有效',
     },
     notes,
@@ -203,7 +211,7 @@ export function VmStatusBoard(props: Props) {
     today,
     billing,
   } = props
-  const verdict = slotVerdict(vm, kernel, proxy)
+  const verdict = slotVerdict(vm, kernel, proxy, now)
   const proxyH = proxyHealthOf(vm, proxy)
   const fable = fableCardInfo(vm)
   const windows = vmWindows(vm, now)
@@ -319,9 +327,9 @@ export function VmStatusBoard(props: Props) {
             <Field label='调度状态' compact>
               <span className='inline-flex flex-wrap items-center gap-1.5'>
                 <span>{scheduleStateLabel(vm)}</span>
-                {isRestrictedSchedule(vm) ? (
+                {vmListState(vm) === 'restricted' ? (
                   <span className='rounded bg-[color:var(--status-caution-bg)] px-1.5 py-0.5 text-[11px] font-medium text-[color:var(--status-caution)]'>
-                    受限 · {restrictionBadgeText(vm) || '受限'}
+                    受限 · {restrictionBadgeText(vm) ?? slotReason(vm, now)}
                   </span>
                 ) : null}
               </span>

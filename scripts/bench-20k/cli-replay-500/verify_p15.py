@@ -1,6 +1,8 @@
 """Audit the synthetic triple-header plan without treating send rate as dispatch rate."""
 import argparse
+from collections import Counter
 import json
+import math
 from pathlib import Path
 
 from flow_windows import quantiles, unique
@@ -20,6 +22,44 @@ def in_slot(send, start, burst, windows=False):
     else:
         end = (due // 60000 + 1) * 60000
     return send["due"] <= send["t"] < start + end
+
+
+def dispatch_deadline(cohort, start, end):
+    """Select by send time first. A late receipt never counts for an earlier window."""
+    stages = ("entered", "pg_start", "pg_end", "matched", "handoff", "upstream")
+    delayed = Counter()
+    late = []
+    fastest = math.inf
+    last = None
+    for row in cohort:
+        at = {key: float(row[key]) for key in stages}
+        if not all(math.isfinite(v) and v > 0 for v in at.values()):
+            raise ValueError("missing dispatch evidence")
+        sent = float(row["sent"])
+        if not start <= sent < end or at["upstream"] < sent:
+            raise ValueError("invalid send window or receipt precedes send")
+        fastest = min(fastest, at["upstream"] - sent)
+        if at["upstream"] >= end:
+            pending = next(key for key in stages if at[key] >= end)
+            delayed[pending] += 1
+            late.append({
+                "id": row["id"], "remaining_ms": end - sent, "next_event": pending,
+                **{key + "_vs_end_ms": round(at[key] - end, 3) for key in stages},
+            })
+        last = at["upstream"] if last is None else max(last, at["upstream"])
+    if last is None:
+        raise ValueError("empty dispatch cohort")
+    # Compare only after observing the full cohort. Its minimum is descriptive,
+    # not a latency floor or a reason to exempt a miss from the deadline.
+    for entry in late:
+        entry["below_batch_min"] = entry["remaining_ms"] < fastest
+    return {
+        "min_send_to_receipt_ms": fastest,
+        "late_receipts": sorted(late, key=lambda entry: -entry["remaining_ms"]),
+        "pending_by_next_event": dict(delayed),
+        "upstream_backlog_at_end": sum(delayed.values()),
+        "last_upstream_relative_to_end_ms": round(last - end, 3),
+    }
 
 
 def window_counts(table, lo, hi):
@@ -80,13 +120,15 @@ def report(folder, baseline):
     stamps, _, _ = trace(out, table)
     phases = ("pg_start", "pg_connected", "pg_prepared", "pg_locked",
               "pg_written", "pg_committed", "pg_end")
+    if any("pg_checkout" in v for v in stamps.values()):
+        phases = ("pg_start", "pg_checkout", *phases[1:])
     for a, b in zip(phases, phases[1:]):
         formal["ms"][f"{a}_to_{b}"] = quantiles(
             (stamps[i][b] - stamps[i][a]).total_seconds() * 1000 for i in cohort)
     by_deadline = formal["same_cohort_in_window"]["handoff"]
     full_load = checks["actual_send_times"] and len(cohort) == (500 if burst else 5000)
     last = max(float(r["handoff"]) for r in cohort.values())
-    deadline = {}
+    deadline = dispatch_deadline(cohort.values(), lo, hi) if full_load else {}
     if windows:
         intervals = window_counts(table.values(), lo, hi)
         for counts, group in zip(intervals, data["windows"], strict=True):
@@ -100,10 +142,12 @@ def report(folder, baseline):
             for x in intervals)
         deadline["every_cohort_in_window"] = full_load and all(
             x["sent"] == x["handoff_same"] == x["upstream_same"] == 500 for x in intervals)
+    if full_load and formal["same_cohort_in_window"]["upstream"] != len(cohort) - deadline["upstream_backlog_at_end"]:
+        raise ValueError("cohort upstream count disagrees with receipt timestamps")
     return {
         "mode": mode, "checks": checks, "closure_ok": all(checks.values()),
         **deadline,
-        "all_received_in_window": full_load and formal["same_cohort_in_window"]["upstream"] == len(cohort),
+        "all_received_in_window": full_load and deadline["upstream_backlog_at_end"] == 0,
         "window_upstream_rpm": formal["events"]["upstream"] * 60000 / (hi - lo) if full_load else None,
         "all_handed_off_in_window": full_load and by_deadline == len(cohort),
         "handoff_backlog_at_end": len(cohort) - by_deadline if full_load else None,

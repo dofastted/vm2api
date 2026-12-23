@@ -7,7 +7,10 @@ use super::{
 use crate::models::RpmChargeBackend;
 use std::{
     future::{Future, poll_fn},
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, LazyLock, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Wake, Waker},
     time::{Duration, Instant},
 };
@@ -38,15 +41,48 @@ local last_slot = #KEYS - 3
 local room = available(2) and (last_slot == 2 or available(3))
 local clear = 1 - redis.call('EXISTS', KEYS[#KEYS-1])
 local count = redis.call('INCR', rpm_key)
-redis.call('EXPIRE', rpm_key, 120)
+-- All writers share a server-minute bucket. Keep at least 120 seconds
+-- after its last possible charge without journalling an expiry per request.
+if redis.call('TTL',rpm_key) < 120 then
+  redis.call('EXPIRE',rpm_key,180 - now % 60)
+end
 if not room then return reply(2,count,0) end
 for i = 2,last_slot do
   redis.call('ZADD', KEYS[i], now, ARGV[6])
-  redis.call('EXPIRE', KEYS[i], ttl+90)
+  -- ZSET scores, not container TTLs, fence individual leases. Coalesce
+  -- expiry writes without shortening the existing ttl+60 safety margin.
+  if redis.call('TTL',KEYS[i]) < ttl+61 then
+    redis.call('EXPIRE', KEYS[i], ttl+90)
+  end
 end
 redis.call('SADD', KEYS[#KEYS-2], unpack(ARGV,7))
 return reply(1,count,clear)
 "#;
+
+// The first EVAL primes Redis without a separate SCRIPT LOAD. This flag
+// is only a transport hint: a replacement server may have an empty cache.
+pub(super) static ADMIT_SCRIPT: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(ADMIT));
+static ADMIT_WARM: AtomicBool = AtomicBool::new(false);
+type AdmissionReply = (i32, u32, u64, i32, u64);
+
+pub(super) async fn admission_command(
+    conn: &mut redis::aio::ConnectionManager,
+    build: impl Fn(bool) -> redis::Cmd,
+    missed: &mut bool,
+) -> redis::RedisResult<AdmissionReply> {
+    if ADMIT_WARM.load(Ordering::Relaxed) {
+        match build(true).query_async(conn).await {
+            // NOSCRIPT proves no Lua code ran. Never repeat an ambiguous
+            // timeout, connection failure, or an error from inside the script.
+            Err(e) if e.kind() == redis::ErrorKind::NoScriptError => *missed = true,
+            result => return result,
+        }
+    }
+    let decision = build(false).query_async(conn).await?;
+    ADMIT_WARM.store(true, Ordering::Relaxed);
+    Ok(decision)
+}
 
 // This measures wake-to-repoll on the requesting task. The Redis driver runs
 // separately, so the interval before wake is not pure server CPU or wire time.
@@ -170,8 +206,13 @@ impl GatewayAuthStore {
         let marker = request_quota::hint(&self.cache, &key.id);
         let mut bucket = now_ms / 60000;
         for attempt in 0..3 {
-            let mut cmd = redis::cmd("EVAL");
-            cmd.arg(ADMIT)
+            let build = |cached| {
+                let mut cmd = redis::cmd(if cached { "EVALSHA" } else { "EVAL" });
+                cmd.arg(if cached {
+                    ADMIT_SCRIPT.get_hash()
+                } else {
+                    ADMIT
+                })
                 .arg(N + 4)
                 .arg(
                     self.cache
@@ -191,9 +232,12 @@ impl GatewayAuthStore {
                 .arg(limits[1])
                 .arg(&token)
                 .arg(&guard.scopes[..]);
+                cmd
+            };
+            let mut missed = false;
             let op = self
                 .cache
-                .state_redis_op(cmd.query_async::<(i32, u32, u64, i32, u64)>(&mut conn));
+                .state_redis_op(admission_command(&mut conn, build, &mut missed));
             // Redis TIME can be frozen during a script. Sample server-side
             // commandstats outside the client request for isolated diagnostics.
             let response = if tracing::enabled!(target:"gateway_dispatch::admission",tracing::Level::DEBUG)
@@ -208,7 +252,7 @@ impl GatewayAuthStore {
                 let to_script_us = res
                     .zip(wall)
                     .map(|(r, t)| (r.2 * 1_000_000 + r.4) as i64 - t.as_micros() as i64);
-                tracing::debug!(target:"gateway_dispatch::admission",%request_id,attempt,
+                tracing::debug!(target:"gateway_dispatch::admission",%request_id,attempt,script_miss=missed,
                     to_script_us,
                     elapsed_us=start.elapsed().as_micros() as u64,
                     wait_us=wait.as_micros() as u64,runnable_us=runnable.as_micros() as u64,

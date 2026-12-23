@@ -3528,6 +3528,28 @@ describe('状态、额度与占位', () => {
     ).not.toContain('data-openai-degradation')
   })
 
+  it('只因降智受限时抽屉不再补一行冷却原因', () => {
+    const vm: Vm = {
+      id: 'vm-cx-enf',
+      platform: 'openai',
+      has_token: true,
+      schedulable: true,
+      availability_state: 'available',
+      restricted: true,
+      schedule_state: 'restricted',
+      restrict_reasons: ['openai_degraded'],
+      openai_degradation: {
+        status: 'degraded',
+        consecutive_degraded: 3,
+        degraded_threshold: 3,
+        restricted: true,
+      },
+    }
+    const banner = textOf(html(<Drawer vm={vm} />))
+    expect(banner).toContain('受限：模型降级')
+    expect(banner).not.toContain('额度限制')
+  })
+
   it('displays OpenAI session occupancy separately from live inflight request count across the table, the list, the drawer and the scheduling panel', () => {
     const cappedCodex: Vm = {
       id: 'vm-cx-occ-1',

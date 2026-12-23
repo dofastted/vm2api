@@ -5,7 +5,7 @@
 //!
 //! The journal is what makes an install survive a control-plane restart: it
 //! is written (with a maintenance hold tagged by the operation id) before the
-//! slot is stopped, and only cleared when the new kernel runs. After a
+//! slot is stopped, and cleared on success even for an offline update. After a
 //! restart every `phase: pending` journal is either re-run (same operation
 //! id) or parked as `failed` with a reason an operator must look at — never
 //! replayed blindly when the slot's running intent is unknown, a rollback
@@ -61,7 +61,14 @@ pub fn resume_decision(vm: &JsObject, node_ready: impl Fn(&str) -> bool) -> Resu
         }
     }
     let was_running = pending.get("was_running") == Some(&JsValue::Bool(true));
-    let unknown_running = str_or_empty(vm.get("status")) != "running" && !was_running;
+    let status = vm.get("status").and_then(JsValue::as_str);
+    let keep_stopped = pending.get("keep_stopped") == Some(&JsValue::Bool(true));
+    // Only an explicit offline CRAG update can finish without any intent to start.
+    let update_stopped = status == Some("stopped")
+        && pending.get("kernel").and_then(JsValue::as_str) == Some("crag")
+        && pending.get("update_existing") == Some(&JsValue::Bool(true))
+        && keep_stopped;
+    let unknown_running = status != Some("running") && !was_running && !update_stopped;
     let attempts = crate::engine::js_number(pending.get("recovery_attempts"));
     let off_now = vm.get("schedule_off") == Some(&JsValue::Bool(true));
     let off_then = pending.get("schedule_off").is_some_and(JsValue::truthy);
@@ -89,7 +96,7 @@ pub fn resume_decision(vm: &JsObject, node_ready: impl Fn(&str) -> bool) -> Resu
             expected_tag: s("expected_tag"),
             payload_tag: s("payload_tag"),
             update_existing: pending.get("update_existing").is_some_and(JsValue::truthy),
-            keep_stopped: pending.get("keep_stopped") == Some(&JsValue::Bool(true)),
+            keep_stopped,
         },
     }
 }

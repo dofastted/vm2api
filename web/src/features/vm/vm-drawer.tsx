@@ -96,6 +96,7 @@ import { slotMenuGroups } from './vm-action-menu'
 import { useVmActions } from './vm-actions-context'
 import {
   allowedAction,
+  degradationOnly,
   quotaLevel,
   quotaReading,
   shortWait,
@@ -1180,7 +1181,9 @@ export function VmDrawerHead({
   const canRecover = !readOnly && (perms.power || perms.admin)
   const code = slotCodeOf(vm)
   const detail =
-    state === 'normal' || vm.gemini ? '' : restrictionCopy(vm).trim()
+    state === 'normal' || vm.gemini || degradationOnly(vm)
+      ? ''
+      : restrictionCopy(vm).trim()
   return (
     <>
       <div className='mt-1.5 flex flex-wrap items-center gap-1.5 text-[12.5px] text-muted-foreground'>

@@ -16,7 +16,7 @@ from verify_match import audit
 def trace(out, ids):
     stamps = defaultdict(dict)
     ingress = {}
-    events = {"pg_start", "pg_connected", "pg_prepared", "pg_locked", "pg_written",
+    events = {"pg_start", "pg_checkout", "pg_connected", "pg_prepared", "pg_locked", "pg_written",
               "pg_committed", "pg_end", "handoff"}
     warnings = 0
     for log in sorted((out / "gw").glob("gw-*.log")):
@@ -38,6 +38,10 @@ def trace(out, ids):
                     ingress[rid] = int(fields["ingress_us"]) / 1000
     if stamps.keys() != ids.keys():
         raise ValueError("incomplete request coverage")
+    if any("pg_checkout" in v for v in stamps.values()) and not all(
+            "pg_checkout" in v and v["pg_start"] <= v["pg_checkout"] <= v["pg_connected"]
+            for v in stamps.values()):
+        raise ValueError("missing or out-of-order PG checkout")
     return stamps, ingress, warnings
 
 
@@ -67,6 +71,9 @@ def report(folder, baseline):
     phases = {"pool": ("pg_start", "pg_connected"), "lock_query": ("pg_prepared", "pg_locked"),
               "insert": ("pg_locked", "pg_written"), "commit": ("pg_written", "pg_committed"),
               "post_commit": ("pg_committed", "pg_end")}
+    if any("pg_checkout" in v for v in stamps.values()):
+        phases["key_wait"] = ("pg_start", "pg_checkout")
+        phases["pool"] = ("pg_checkout", "pg_connected")
     # Legacy captures lack these fields. Do not approximate them with the
     # later unified handler timestamp or the detached task's join timestamp.
     coverage = len(ingress) == n and all("pg_committed" in v for v in stamps.values())

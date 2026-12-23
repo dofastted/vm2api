@@ -2,7 +2,7 @@
 
 ## 版本与范围
 
-[阶段 PR #4997](https://github.com/dofastted/vm2api/pull/4997) 的单一提交 `90ab6a63b` 基于 `d64a88dc8`，#4956 已合入 dev。解决三处冲突时保留 dev 的旧版记账兼容和无共享盘时的本地重选。阶段 [CI 成功](https://github.com/dofastted/vm2api/actions/runs/51272533782)。实测使用含 #4997 的集成分支。独立 PR 从 dev 分离，沿用 dev 的 EVAL、分开借池和释放后重选接口，未重复提交 #4997。下列实测和借池分段仅适用于集成版本。
+[阶段 PR #4997](https://github.com/dofastted/vm2api/pull/4997) 的单一提交 `90ab6a63b` 基于 `d64a88dc8`，#4956 已合入 dev。解决三处冲突时保留 dev 的旧版记账兼容和无共享盘时的本地重选。阶段 [CI 成功](https://github.com/dofastted/vm2api/actions/runs/51272533782)。实测使用含 #4997 的集成分支。#5001 已同步包含 #4997 的 dev，沿用准入脚本的 EVALSHA/EVAL 切换、预留与派发共用连接及重选时的许可复用。下列实测和借池分段仅适用于集成版本。
 
 测试树 `cc700d021823d746a7d206cc12efbbffc41d25e5` 与回放树 `f5802a14a28d2e868918b36e880e80cb93c561dc` 的 Rust 差异限于查证后显式归还连接和迁移注释。回放专用容量和观测补丁沿用原环境。
 

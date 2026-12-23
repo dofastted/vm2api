@@ -3,7 +3,11 @@ import type { Vm } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { api } from '@/lib/api'
-import { clearVmRestriction, restrictionTitle } from './clear-restriction'
+import {
+  clearVmRestriction,
+  recoverCopy,
+  restrictionTitle,
+} from './clear-restriction'
 import { VmBatchBar } from './vm-batch-bar'
 import { batchActionPermissions } from './vm-batch-selection'
 import { VmBriefList } from './vm-brief-list'
@@ -251,5 +255,62 @@ describe('VM batch UI components', () => {
         restriction_text: '代理受限中',
       })
     ).toBe('代理受限中')
+  })
+
+  it('says 解除受限 for degradation-restricted accounts and keeps the cooldown copy otherwise', () => {
+    const degraded: Vm['openai_degradation'] = {
+      status: 'degraded',
+      consecutive_degraded: 3,
+      restricted: true,
+    }
+    const only = recoverCopy({ id: 'codex-1', openai_degradation: degraded })
+    expect(only.title).toBe('解除受限')
+    expect(only.confirmText).toBe('解除受限')
+    expect(only.done).toBe('已解除受限')
+    expect(only.desc).toContain('重新接普通请求')
+    expect(only.desc).toContain('再次受限')
+    expect(only.desc).not.toContain('冷却')
+
+    const withCooldown = recoverCopy({
+      id: 'codex-2',
+      openai_degradation: degraded,
+      cooldown_until: Date.now() + 60_000,
+    })
+    expect(withCooldown.title).toBe('解除受限')
+    expect(withCooldown.desc).toContain('冷却 / 熔断也会一并清除')
+    expect(withCooldown.done).toBe('已解除受限，并清除冷却 / 熔断')
+
+    const withCircuit = recoverCopy({
+      id: 'codex-3',
+      openai_degradation: degraded,
+      circuit: {
+        state: 'open',
+        failures: 3,
+        threshold: 3,
+        open_until: Date.now() + 60_000,
+        open_ms: 60_000,
+      },
+    })
+    expect(withCircuit.desc).toContain('冷却 / 熔断也会一并清除')
+
+    const cooled = recoverCopy({
+      id: 'codex-4',
+      cooldown_until: Date.now() + 60_000,
+      openai_degradation: { ...degraded, restricted: false },
+    })
+    expect(cooled).toEqual({
+      title: '清除冷却 / 熔断',
+      desc: '清除 codex-4 冷却或熔断限制并恢复调度。',
+      confirmText: '确认清除',
+      done: '已清除冷却 / 熔断并刷新状态',
+    })
+
+    expect(
+      recoverCopy({
+        id: 'gem-1',
+        gemini: {} as NonNullable<Vm['gemini']>,
+        openai_degradation: degraded,
+      })
+    ).toMatchObject({ title: '立即复测模型', confirmText: '立即复测' })
   })
 })

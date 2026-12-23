@@ -1325,6 +1325,7 @@ impl FailoverRunner {
                         deadline,
                     })
                     .await;
+                tracing::debug!(target:"gateway_dispatch::review_done", request_id = %ctx.request_id);
                 if !matches!(
                     verdict,
                     Ok(pre_dispatch::SelectedAccountVerdict::Allow { .. })
@@ -1698,6 +1699,7 @@ impl FailoverRunner {
                 }
             }
             let shared_flat = Arc::clone(shared_flat_opt.as_ref().unwrap());
+            tracing::debug!(target:"gateway_dispatch::materialized", request_id = %ctx.request_id);
             let raw_previous = shared_flat.passthrough.previous_response_id.as_deref();
             // A text session may have borrowed another slot for this response.
             // Only an explicit pin or a single configured VM permits a cold raw ID.

@@ -144,10 +144,9 @@ impl ProxyExit {
         let run = move || {
             let handle = tokio::runtime::Handle::current();
             handle.block_on(async move {
-                let mut ctl = svc.ctl.lock().await;
-                let before = ctl.pool.rows().to_vec();
+                let mut ctl = svc.write_pool().await;
                 let out = f(&mut ctl);
-                if ctl.pool.rows() != before.as_slice() {
+                if ctl.rows_changed() {
                     if let Err(e) = svc
                         .persistence
                         .save(ctl.pool.rows(), &ctl.pool.config)
@@ -1002,12 +1001,11 @@ pub async fn release_exits_of_binned_slots(trash: &SlotTrash, proxies: &ProxySer
     if gone.is_empty() {
         return;
     }
-    let mut ctl = proxies.ctl.lock().await;
-    let before = ctl.pool.rows().to_vec();
+    let mut ctl = proxies.write_pool().await;
     for id in &gone {
         ctl.pool.pool.unbind_vm(id);
     }
-    if ctl.pool.rows() == before.as_slice() {
+    if !ctl.rows_changed() {
         return;
     }
     tracing::warn!(ids = ?gone, "[slots] exit rows still listed deleted slots; released");
@@ -1253,7 +1251,7 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         events: Arc::new(TrackerSink(tracker.clone())),
         scheduler: Arc::new(EngineSchedulerPort {
             engine: i.sched,
-            on_resync: i.on_resync,
+            on_resync: i.on_resync.clone(),
             release_slot: super::p6r::registry_release(store.clone()),
         }),
         watchdog: watchdog_port.clone(),
@@ -1281,6 +1279,7 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         executor.bin = bin;
     }
     executor.publisher = Arc::new(crate::cp_wire::console::MirroringRefreshPublisher {
+        on_resync: i.on_resync,
         vm_store: vm_store.clone(),
         mirror: crate::cp_wire::console::RefreshMirror {
             lifecycle: tracker.clone(),

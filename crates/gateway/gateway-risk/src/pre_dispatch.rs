@@ -747,6 +747,10 @@ pub trait PreDispatchGate: Send + Sync {
         false
     }
 
+    fn needs_openai_flat(&self, _body: &serde_json::Value, _raw_len: usize) -> bool {
+        self.has_vm2_engine()
+    }
+
     /// Evaluate with optional full-body, raw-bytes, and `gateway-ir` context for multi-protocol
     /// review (`vm2-review`/`vm2-gate`), `replay400`, and `policy_device_cooldowns`.
     async fn evaluate_with_context(
@@ -3797,6 +3801,13 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
 
     fn has_vm2_engine(&self) -> bool {
         self.vm2_engine.is_some()
+    }
+
+    fn needs_openai_flat(&self, body: &serde_json::Value, raw_len: usize) -> bool {
+        // evaluate_inner deliberately drops the full IR for a clipped review.
+        // Use the same Unicode projection, never a byte-length approximation.
+        self.has_vm2_engine()
+            && (raw_len < review_prefix::LIMIT || !review_prefix::would_clip(body))
     }
 
     fn evaluate_admission(&self, input: &PreDispatchInput<'_>) -> Option<PreDispatchDecision> {
