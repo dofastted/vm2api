@@ -720,7 +720,9 @@ impl ControlPlaneRuntime {
             )
             .with_codex_per_slot_refresher(Arc::clone(&wired.codex_per_slot_refresher)),
         );
+        let update_degraded = wired.degraded_update_callback();
         let p6_runtime = P6Runtime::new(P6Inputs {
+            update_degraded: Arc::clone(&update_degraded),
             slots: Arc::clone(&slot_plane),
             host: Arc::clone(&host_plane),
             engine: Arc::clone(&engine),
@@ -1068,7 +1070,7 @@ impl ControlPlaneRuntime {
 
         let plugin_world = Arc::new(GatewayOpenAiDegradedWorld {
             slots: Arc::clone(&slot_plane),
-            update_degraded: wired.degraded_update_callback(),
+            update_degraded,
             monitors_shared: monitors.shared.clone(),
             patch_runtime: panel_parts
                 .state

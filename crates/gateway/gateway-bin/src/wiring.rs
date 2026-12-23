@@ -7709,6 +7709,31 @@ mod tests {
                         .collect::<Vec<_>>()
                 ));
             }
+            // The VM page must publish a committed recovery before the next topology read.
+            let store = vm2_store::Store::from_gateway(&gw);
+            let record = vm2_store::repos::plugins::PluginSlotStateRecord {
+                plugin_id: vm2_monitors::openai_degraded::PLUGIN_ID.into(),
+                vm_id: "vm-codex-pg18".into(),
+                restricted: true,
+                status: "degraded".into(),
+                ..Default::default()
+            };
+            store.plugins().upsert_slot_state(&record).await.map_err(|e| e.to_string())?
+                .publish(store.cache().as_ref());
+            let published = Arc::new(OnceLock::new());
+            let seen = Arc::clone(&published);
+            let update: crate::cp_wire::plugins::DegradedUpdate = Arc::new(move |node, value| {
+                seen.set((node, value)).unwrap();
+            });
+            crate::cp_wire::p6r::recover_degraded_slot(&store, &record.vm_id, &update)
+                .await.map_err(|e| e.to_string())?;
+            if published.get() != Some(&("codex_vm:vm-codex-pg18".into(), false))
+                || gw.scheduler_store.load_topology_openai_degraded_restricted().await
+                    .map_err(|e| e.to_string())? != Some(HashSet::new())
+            {
+                return Err("VM cooldown clear must commit and push recovery immediately".into());
+            }
+
             // A pre-045 database cannot authorize recovery of previously restricted slots.
             admin.get().await.map_err(|e| e.to_string())?
                 .batch_execute(&format!("ALTER TABLE \"{schema}\".plugin_slot_states DROP COLUMN restricted"))
