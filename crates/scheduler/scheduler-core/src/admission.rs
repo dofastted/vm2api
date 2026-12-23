@@ -4288,13 +4288,21 @@ mod api_endpoint_protocol_tests {
             "dedicated image-gen key bound to degraded slot must be allowed, excl={excl_img_key:?}"
         );
 
-        // 5. Manual recovery via `health::unrest_node` clears restriction and restores regular scheduling.
+        // Clearing unrelated cooldowns must not recover the plugin's persisted restriction.
         let delta_ring = crate::delta::DirtyDeltaRing::new();
         let events = crate::events::EventRingBuffer::new("ep-1");
         let unrest =
             crate::health::unrest_node(&nodes, &delta_ring, &events, &node.node_key, None, false);
         assert!(unrest.ok);
-        assert!(unrest.cleared_cooldowns >= 1);
+        assert_eq!(unrest.cleared_cooldowns, 0);
+        let (after_unrest, _) =
+            filter_members(&snap, &snap.raw.pools[0], &regular_req, &nodes, now);
+        assert!(after_unrest.is_empty());
+        rt.apply_telemetry_synced(&scheduler_proto::NodeTelemetryUpdate {
+            node_key: node.node_key.clone(),
+            openai_degraded_restricted: Some(false),
+            ..Default::default()
+        });
         let (adm_recovered, _) =
             filter_members(&snap, &snap.raw.pools[0], &regular_req, &nodes, now);
         assert_eq!(
@@ -4568,7 +4576,7 @@ mod api_endpoint_protocol_tests {
                 .contains(&RestrictReason::OpenaiDegraded)
         );
 
-        // 5. Manual unrest clears restriction in engine and restores regular dispatch.
+        // 5. A credential/cooldown reset followed by partial telemetry cannot release the slot.
         engine.unrest(UnrestRequest {
             node_key: deg_node.node_key.clone(),
             model_scope: None,
@@ -4576,12 +4584,33 @@ mod api_endpoint_protocol_tests {
             clear_ban: true,
             credential_replaced: false,
         });
+        let push_restriction = |restricted| {
+            engine.update_telemetry(TelemetryBatchRequest {
+                source: TelemetrySource::ControlPlane,
+                nodes: vec![scheduler_proto::NodeTelemetryUpdate {
+                    node_key: deg_node.node_key.clone(),
+                    openai_degraded_restricted: restricted,
+                    ..Default::default()
+                }],
+            });
+        };
+        push_restriction(None);
+        reg.exclude_nodes = vec![ok_node.node_key.clone()];
+        reg.no_queue = true;
+        reg.request_id = "req-only-restricted".into();
+        assert!(engine.acquire(reg.clone()).await.is_err());
+
+        push_restriction(Some(false));
+        reg.request_id = "req-after-recovery".into();
+        let recovered = engine.acquire(reg).await.expect("plugin recovered");
+        assert_eq!(recovered.selected_node.node_key, deg_node.node_key);
+        release_ok(recovered.lease_id);
         let live_after = engine.live_snapshot();
         let live_deg_after = live_after
             .nodes
             .iter()
             .find(|n| n.node_key == deg_node.node_key)
-            .expect("deg node after unrest");
+            .expect("deg node after plugin recovery");
         assert!(!live_deg_after.restricted);
         assert!(
             !live_deg_after
