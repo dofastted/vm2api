@@ -444,8 +444,9 @@ impl GenericStreamMaskState {
     clippy::too_many_arguments,
     reason = "Events update the active stream's encoding, restoration, masking, limiter, and observation state"
 )]
-pub(super) fn encode_stream_events(
+pub(super) async fn encode_stream_events(
     raw_events: Vec<FlatStreamEvent>,
+    reply_stream: Option<&mut crate::reply_injection::ReplyStream>,
     restorer: &mut SseRedactionRestorer,
     limiter: &mut Option<ClientOutputLimiter>,
     encoder: &mut dyn ClientStreamEncoder,
@@ -458,7 +459,45 @@ pub(super) fn encode_stream_events(
     mask_state: &mut GenericStreamMaskState,
 ) -> BytesMut {
     let mut out_bytes = BytesMut::new();
-    let mut emit_one = |event: FlatStreamEvent| {
+    // The response side of `claude-translation` expands each event (a text block's closing
+    // segment, the echo block). The gateway's own view — usage facts, stop/error
+    // observations, the collected response for session stores — keeps seeing the original
+    // upstream events: the appended Chinese is display copy for the human, not part of the
+    // answer the gateway records. The client encoder alone sees the expanded slice.
+    // `None` keeps the prior single path.
+    let (recorded, encoded): (Vec<FlatStreamEvent>, Vec<FlatStreamEvent>) = match reply_stream {
+        Some(stream) => {
+            let mut recorded = Vec::with_capacity(raw_events.len());
+            let mut encoded = Vec::with_capacity(raw_events.len());
+            for event in raw_events {
+                if limiter
+                    .as_ref()
+                    .is_some_and(ClientOutputLimiter::is_triggered)
+                {
+                    break;
+                }
+                encoded.extend(stream.push(event.clone()).await);
+                recorded.push(event);
+            }
+            (recorded, encoded)
+        }
+        None => {
+            let mut recorded = Vec::with_capacity(raw_events.len());
+            for event in raw_events {
+                if limiter
+                    .as_ref()
+                    .is_some_and(ClientOutputLimiter::is_triggered)
+                {
+                    break;
+                }
+                recorded.push(event);
+            }
+            let same = recorded.clone();
+            (recorded, same)
+        }
+    };
+    // The gateway's facts and collected response, from the original events.
+    for event in recorded {
         if let FlatStreamEvent::Usage(ref event_usage) = event {
             usage.merge_from(event_usage);
         }
@@ -474,12 +513,14 @@ pub(super) fn encode_stream_events(
             }
         }
         if let Some(collector) = collector.as_mut() {
-            collector.push(event.clone());
+            collector.push(event);
         }
+    }
+    let mut emit_one = |event: FlatStreamEvent| {
         let _ = encoder.encode(event, &mut out_bytes);
     };
 
-    for mut event in raw_events {
+    for mut event in encoded {
         if limiter
             .as_ref()
             .is_some_and(ClientOutputLimiter::is_triggered)
@@ -540,6 +581,7 @@ pub(super) async fn flush_stream_tail(
     {
         let tail_bytes = encode_stream_events(
             tail_events,
+            None,
             restorer,
             limiter,
             encoder,
@@ -550,7 +592,8 @@ pub(super) async fn flush_stream_tail(
             observed_stop_reason,
             id_map,
             mask_state,
-        );
+        )
+        .await;
         if !tail_bytes.is_empty() {
             let frozen = tail_bytes.freeze();
             if let Some(tap) = debug_resp_tap.as_deref_mut() {

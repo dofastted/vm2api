@@ -43,9 +43,9 @@ fn committed_stream_log_distinguishes_timeouts_from_other_truncation() {
     streaming_and_tail::committed_stream_log_distinguishes_timeouts_from_other_truncation();
 }
 
-#[test]
-fn streaming_encode_entry_emits_text_tail_before_tool_use_block() {
-    streaming_and_tail::streaming_encode_entry_emits_text_tail_before_tool_use_block();
+#[tokio::test]
+async fn streaming_encode_entry_emits_text_tail_before_tool_use_block() {
+    streaming_and_tail::streaming_encode_entry_emits_text_tail_before_tool_use_block().await;
 }
 
 #[test]

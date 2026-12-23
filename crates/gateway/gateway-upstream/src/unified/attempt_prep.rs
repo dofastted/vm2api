@@ -866,6 +866,7 @@ impl FailoverRunner {
         translation_scope: crate::prompt_translation::PromptTranslationScope<'_>,
         native_redactor: &NativeRedactor,
         redaction_enabled: bool,
+        reply_injection: &mut Option<std::sync::Arc<dyn crate::prompt_translation::ReplyInjection>>,
     ) -> Result<Arc<NormalizedFlatRequest>, Step2NormalizeAbort> {
         let mut parsed = parsed_inbound
             .parse_owned(headers)
@@ -885,7 +886,7 @@ impl FailoverRunner {
         // failure policy).
         let redaction_filter =
             redaction_enabled.then_some(move |text: &str| native_redactor.would_redact(text));
-        crate::prompt_translation::translate_prompt(
+        let outcome = crate::prompt_translation::translate_prompt(
             self.prompt_translator(),
             &mut parsed,
             translation_scope,
@@ -899,6 +900,13 @@ impl FailoverRunner {
         )
         .await
         .map_err(Step2NormalizeAbort::Translation)?;
+        // The response side of the plugin rides the outcome: the stream task and the
+        // non-streaming finaliser ask it to append each block's Chinese segment.
+        if let crate::prompt_translation::PromptTranslation::ChangedWithReply { translator } =
+            outcome
+        {
+            *reply_injection = Some(translator);
+        }
         if parsed.facts.has_remote_images && materialize_images_cfg {
             let mat_rem = deadline.saturating_duration_since(Instant::now());
             if mat_rem.is_zero() {

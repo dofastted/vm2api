@@ -482,6 +482,7 @@ impl FailoverRunner {
         rendered
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn finalize_collected_non_stream_response(
         &self,
         mut collected: CollectedFlatResponse,
@@ -489,6 +490,7 @@ impl FailoverRunner {
         extra_billing: ExtraBillingUsage,
         decoder: &mut AnyUpstreamDecoder,
         cancel_state: &mut ClientCancelDropState,
+        reply_injection: Option<&std::sync::Arc<dyn crate::prompt_translation::ReplyInjection>>,
         args: CollectedNonStreamFinalizeArgs<'_>,
     ) -> Result<RenderedClientResponse, GatewayError> {
         let CollectedNonStreamFinalizeArgs {
@@ -671,6 +673,14 @@ impl FailoverRunner {
         }
         if let Some(hide_cfg) = attempt_persona_hide {
             apply_persona_hide_to_flat_usage(&mut collected.usage, hide_cfg);
+        }
+        // The response side of `claude-translation`: the answer is committed; each text
+        // block gets its Chinese segment appended before the renderer sees it.
+        if let Some(reply) = reply_injection {
+            // The non-streaming answer is already committed; the client's own cancellation
+            // is the request's, and the reply translation bounds itself by its timeout.
+            crate::reply_injection::translate_collected(&mut collected, reply.as_ref(), false)
+                .await;
         }
         let mut rendered = build_client_response_renderer(
             &ctx.endpoint_kind,

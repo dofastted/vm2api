@@ -684,6 +684,28 @@ impl gateway_translation::memory::SentStore for GatewaySentStore {
 /// The `claude-translation` engine as Step 2 of the data plane sees it.
 pub struct GatewayPromptTranslator(pub Arc<Engine>);
 
+/// The engine's reply handle as the gateway's response path sees it: the segment shape
+/// (annotation + translation) stays in the plugin crate, the injection points stay in the
+/// gateway, and this newtype is the only seam between them (the orphan rule makes a direct
+/// impl impossible: the trait and the type live in different crates than this one).
+pub struct GatewayReplyInjection(pub std::sync::Arc<gateway_translation::engine::ReplyHandle>);
+
+#[async_trait::async_trait]
+impl gateway_upstream::prompt_translation::ReplyInjection for GatewayReplyInjection {
+    fn echo(&self) -> String {
+        self.0.echo().to_owned()
+    }
+
+    async fn suffix(&self, text: &str, cancelled: bool) -> String {
+        if cancelled {
+            return String::new();
+        }
+        // The handle bounds itself: its own timeout, its per-request attempt budget, and a
+        // passthrough (empty) on failure — the gateway's answer never waits on the provider.
+        let cancel = gateway_translation::cancel::Cancel::new();
+        self.0.suffix_segment(text, &cancel).await
+    }
+}
 #[async_trait::async_trait]
 impl PromptTranslator for GatewayPromptTranslator {
     fn enabled(&self) -> bool {
@@ -741,7 +763,13 @@ impl PromptTranslator for GatewayPromptTranslator {
                     status = outcome.meta.as_ref().map(|meta| meta.status),
                     "[plugin:claude-translation] prompt"
                 );
-                if outcome.changed {
+                if outcome.changed
+                    && let Some(reply) = outcome.reply
+                {
+                    PromptTranslation::ChangedWithReply {
+                        translator: std::sync::Arc::new(GatewayReplyInjection(reply)),
+                    }
+                } else if outcome.changed {
                     PromptTranslation::Changed
                 } else {
                     PromptTranslation::Untouched

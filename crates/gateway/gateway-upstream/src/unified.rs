@@ -821,6 +821,12 @@ impl FailoverRunner {
         let mut sched_model = sched_model_owned.as_ref();
         let mut shared_flat_opt: Option<Arc<NormalizedFlatRequest>> = None;
         let mut shared_flat_direction: Option<&'static str> = None;
+        // The response side of `claude-translation`, set when the rewritten request promised
+        // a bilingual transcript: the stream task and the non-streaming finaliser append each
+        // block's Chinese segment through it.
+        let mut reply_translation: Option<
+            std::sync::Arc<dyn crate::prompt_translation::ReplyInjection>,
+        > = None;
         let can_switch_next = |distinct_count: usize| -> bool {
             pinned_node_key.is_none()
                 && codex_slot_pin.is_none()
@@ -1646,6 +1652,9 @@ impl FailoverRunner {
                 shared_flat_direction = direction;
             }
             if shared_flat_opt.is_none() {
+                let mut reply_injection: Option<
+                    std::sync::Arc<dyn crate::prompt_translation::ReplyInjection>,
+                > = None;
                 match self
                     .normalize_and_materialize_request(
                         &parsed_inbound,
@@ -1657,10 +1666,14 @@ impl FailoverRunner {
                         translation_scope,
                         &native_redactor,
                         redaction_enabled,
+                        &mut reply_injection,
                     )
                     .await
                 {
-                    Ok(parsed) => shared_flat_opt = Some(parsed),
+                    Ok(parsed) => {
+                        shared_flat_opt = Some(parsed);
+                        reply_translation = reply_injection;
+                    }
                     Err(attempt_prep::Step2NormalizeAbort::ParseError(e)) => {
                         return Ok(UnifiedExecutionOutcome::Immediate(
                             render_wire_error_response(inbound_proto, &e),
@@ -3919,6 +3932,7 @@ impl FailoverRunner {
                     // without lossy round-tripping through `FlatResultCollector`.
                     let native_anthropic_nonstream_eligible = inbound_proto
                         == WireProtocol::Anthropic
+                        && reply_translation.is_none()
                         && matches!(
                             target_channel,
                             TargetChannel::CcNativeCrag
@@ -3995,6 +4009,7 @@ impl FailoverRunner {
                                     .finalize_native_anthropic_non_stream_response(
                                         native,
                                         cancel_state,
+                                        reply_translation.as_ref(),
                                         non_stream_finalize::NativeAnthropicFinalizeArgs {
                                             ctx: &ctx,
                                             parsed_inbound: &parsed_inbound,
@@ -4201,6 +4216,7 @@ impl FailoverRunner {
                                     extra_billing,
                                     &mut decoder,
                                     cancel_state,
+                                    reply_translation.as_ref(),
                                     non_stream_finalize::CollectedNonStreamFinalizeArgs {
                                         ctx: &ctx,
                                         response_metadata: response_metadata(target_channel),
@@ -4551,6 +4567,7 @@ impl FailoverRunner {
                         processor,
                     }) = response_stream::try_build_raw_sse_processor(
                         response_stream::RawSseFastPathInput {
+                            reply_translation: reply_translation.is_some(),
                             inbound_proto,
                             upstream_is_sse,
                             target_channel,
@@ -5673,6 +5690,7 @@ impl FailoverRunner {
                     tokio::spawn(stream_tasks::run_decoded_stream_task(
                         stream_tasks::DecodedStreamTaskArgs {
                             history,
+                            reply_injection: reply_translation.take(),
                             stream_inflight,
                             up_stream,
                             inflight_guard,

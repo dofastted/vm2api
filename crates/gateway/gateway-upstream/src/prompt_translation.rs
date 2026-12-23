@@ -39,17 +39,73 @@ pub struct PromptTranslationBudget {
 pub type RedactionFilter<'a> = Option<&'a (dyn Fn(&str) -> bool + Send + Sync)>;
 
 /// What the plugin did with a request.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum PromptTranslation {
     /// The plugin is off, or the current turn needed no translation.
     Untouched,
     /// Items were rewritten; the request's derived facts are stale until `after_parse()` runs.
     Changed,
+    /// The request was rewritten and its response is to carry a bilingual transcript: the
+    /// append-translator of #4058's reply side. The gateway runs it over the answer's text
+    /// blocks (streaming and non-streaming) after the answer is committed; the first byte
+    /// of the English answer never waits on it.
+    ChangedWithReply {
+        /// Feeds one text block; returns the appended segment (see the trait below).
+        translator: Arc<dyn ReplyInjection>,
+    },
     /// The plugin is configured to fail closed: the request must not be forwarded.
     Rejected {
         code: &'static str,
         reason: &'static str,
     },
+}
+
+impl std::fmt::Debug for PromptTranslation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Untouched => f.write_str("Untouched"),
+            Self::Changed => f.write_str("Changed"),
+            Self::ChangedWithReply { .. } => f.write_str("ChangedWithReply"),
+            Self::Rejected { code, reason } => f
+                .debug_struct("Rejected")
+                .field("code", code)
+                .field("reason", reason)
+                .finish(),
+        }
+    }
+}
+
+impl PartialEq for PromptTranslation {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Untouched, Self::Untouched) => true,
+            (Self::Changed, Self::Changed) => true,
+            // Two translators are the same request's only if they are the same object.
+            (
+                Self::ChangedWithReply { translator: a },
+                Self::ChangedWithReply { translator: b },
+            ) => Arc::ptr_eq(a, b),
+            (Self::Rejected { code: a, .. }, Self::Rejected { code: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for PromptTranslation {}
+
+/// The response side of the `claude-translation` plugin, as the gateway sees it. The
+/// implementation (the plugin crate) owns the provider, the per-request attempt budget and
+/// the echo block; the gateway owns where in the answer the injection runs.
+#[async_trait]
+pub trait ReplyInjection: Send + Sync {
+    /// The echo block to inject ahead of the first upstream block; empty when there is
+    /// none. Asked once, before the stream starts.
+    fn echo(&self) -> String;
+    /// The verified Chinese segment to append to one English text block (#4058's
+    /// annotation format, implementation-defined), or an empty string when the block
+    /// passes through unchanged. Never blocks the answer: the implementation bounds
+    /// itself and returns empty on failure, timeout or cancellation.
+    async fn suffix(&self, text: &str, cancelled: bool) -> String;
 }
 
 /// The `claude-translation` plugin, as the gateway sees it.
@@ -89,31 +145,33 @@ pub(crate) async fn translate_prompt(
     scope: PromptTranslationScope<'_>,
     budget: PromptTranslationBudget,
     redaction: RedactionFilter<'_>,
-) -> Result<(), CanonicalStreamError> {
+) -> Result<PromptTranslation, CanonicalStreamError> {
     let (Some(translator), true) = (translator, scope.claude_slot) else {
-        return Ok(());
+        return Ok(PromptTranslation::Untouched);
     };
     if !translator.enabled() {
-        return Ok(());
+        return Ok(PromptTranslation::Untouched);
     }
-    match translator
+    let outcome = translator
         .translate(&mut parsed.items, scope, budget, redaction)
-        .await
-    {
-        PromptTranslation::Untouched => Ok(()),
-        // The items changed under the repairs and facts `after_parse()` derived from them.
-        PromptTranslation::Changed => {
-            parsed.after_parse();
-            Ok(())
-        }
-        PromptTranslation::Rejected { code, reason } => Err(CanonicalStreamError {
-            code: CompactString::from(code),
+        .await;
+    // The items changed under the repairs and facts `after_parse()` derived from them.
+    if matches!(
+        outcome,
+        PromptTranslation::Changed | PromptTranslation::ChangedWithReply { .. }
+    ) {
+        parsed.after_parse();
+    }
+    if let PromptTranslation::Rejected { code, reason } = &outcome {
+        return Err(CanonicalStreamError {
+            code: CompactString::from(*code),
             message: format!("claude-translation plugin rejected the request: {code} ({reason})"),
             status: 503,
             retryable: false,
             is_context_length_exceeded: false,
-        }),
+        });
     }
+    Ok(outcome)
 }
 
 #[cfg(test)]

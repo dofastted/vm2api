@@ -296,7 +296,7 @@ pub(super) fn committed_stream_log_distinguishes_timeouts_from_other_truncation(
     );
 }
 
-pub(super) fn streaming_encode_entry_emits_text_tail_before_tool_use_block() {
+pub(super) async fn streaming_encode_entry_emits_text_tail_before_tool_use_block() {
     let mut id_map = AttemptIdMap::default();
     id_map.record_path_mapping("/Users/alice/project", "/home/slot/workspace");
 
@@ -310,6 +310,7 @@ pub(super) fn streaming_encode_entry_emits_text_tail_before_tool_use_block() {
 
     let bytes = encode_stream_events(
         sse_tail_before_tool_use_events(),
+        None,
         &mut restorer,
         &mut limiter,
         &mut encoder,
@@ -320,7 +321,8 @@ pub(super) fn streaming_encode_entry_emits_text_tail_before_tool_use_block() {
         &mut stop_reason,
         &id_map,
         &mut mask_state,
-    );
+    )
+    .await;
     let wire = String::from_utf8(bytes.to_vec()).unwrap();
 
     // The client path must be restored, and the sentence-ending `.` must stay with it.
