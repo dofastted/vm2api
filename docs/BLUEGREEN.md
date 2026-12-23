@@ -37,7 +37,7 @@ deploy/bluegreen/bg-deploy.sh --restart  # 普通重启当前颜色：带需要�
 
 - **锁**：只有 leader 持有数据目录锁；draining 实例的面板/管理接口返回 503 `controller_draining`。`SIGUSR1` 只对蓝绿实例（`KIN_STANDBY=1`）生效。
 - **容量**：draining 实例把在途请求占用的槽、账号、席位（含已离开原槽、子代理还在跑的 family 席位）和托管 key 的并发写进 `data/run/handover-load.json`，新 leader 调度时算进去，不会把一个槽超发到两倍。文件超过 15 秒没刷新时保留最后一份快照（日志 `handover-load-stale`，恢复时 `handover-load-fresh`），旧实例退出、文件被删或 60 秒无刷新才撤掉。
-- **共享资源**：每个颜色有自己的 api-kernel socket；draining 实例关停时不删节点 relay socket；出口容器、gate、内核重启、备份都等旧实例退出后再做。
+- **共享资源**：draining 实例关停时不删节点 relay socket；出口容器、gate、内核重启、备份都等旧实例退出后再做。
 - **CRAG 授权文件**：新控制面先比对节点上已发布的订阅文件，相同就不重写；确实要更新时整组一次换上。
 - **数据库**：PostgreSQL 18 + Redis 8（或 SQLite WAL）支持双实例并发读写；新颜色启动时执行的迁移只允许只加不改（PostgreSQL 迁移执行器带 `SET LOCAL lock_timeout` + `55P03` 重试），其余由迁移护栏挡住。
 
