@@ -694,7 +694,7 @@ describe('VM row interaction and health', () => {
       </QueryClientProvider>
     )
     expect(editor).toContain('控制每台 VM 的会话占位数')
-    expect(editor).toContain('已成功对话在空闲窗口内保持粘性占座')
+    expect(editor).toContain('只有正在执行的会话占位，结束后立即释放')
     expect(editor).toContain('跟随 · 6')
     expect(editor).toMatch(/<select[^>]*aria-label="每个主会话的子代理上限"/)
     expect(editor).toContain('<option value="20">20</option>')
@@ -1182,6 +1182,30 @@ describe('VM list summary', () => {
     expect(cell({ inflight: 0, max_concurrency: 1 })).toContain('请求 0/1')
     expect(cell({ inflight: 2 })).toContain('请求 2/不限')
     expect(cell({ inflight: 3, max_concurrency: 2 })).toMatch(/请求 3\/2">3</)
+    expect(
+      cell({
+        inflight: 2,
+        max_concurrency: 2,
+        sticky_overflow: 3,
+        sticky_overflow_usable: 0,
+        sticky_overflow_limit: 'kernel_capacity',
+      })
+    ).toContain('请求 2/2；老会话可超出 0/3，本机内核放不下')
+    const google = geminiSlot({
+      id: 'gem-1',
+      name: 'gem-1',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      models: [],
+      inflight: 2,
+      max_concurrency: 2,
+      sticky_overflow: 1,
+      sticky_overflow_usable: 0,
+      sticky_overflow_limit: 'kernel_not_reloaded',
+    } as unknown as Parameters<typeof geminiSlot>[0])
+    expect(html(<Table vms={[google]} />)).toContain(
+      '老会话可超出 0/1，宿主未更新或上限未应用'
+    )
   })
 })
 
@@ -3610,8 +3634,8 @@ describe('状态、额度与占位', () => {
     const both = [cappedCodex, uncappedCodex]
     const table = html(<Table vms={both} />)
     const seats = (id: string) => cellOf(table, 'seats', id)
-    expect(seats('vm-cx-occ-1')).toContain('>2/6<')
-    expect(seats('vm-cx-occ-1')).toContain('会话占用 2/6 · 请求中 1/4')
+    expect(seats('vm-cx-occ-1')).toContain('>1/6<')
+    expect(seats('vm-cx-occ-1')).toContain('会话占用 1/6 · 请求中 1/4')
     expect(seats('vm-cx-occ-2')).toContain('>2/不限<')
     expect(cellOf(table, 'inflight', 'vm-cx-occ-2')).toContain(
       '当前执行中请求 3/4'
@@ -3619,7 +3643,7 @@ describe('状态、额度与占位', () => {
 
     const schedHtml = html(<VmSchedulingBlock vm={cappedCodex} />)
     expect(schedHtml).toContain('会话占用')
-    expect(schedHtml).toContain('2/6')
+    expect(schedHtml).toContain('1/6')
     expect(schedHtml).toContain('sess-cod…0001')
     expect(schedHtml).toContain('sess-cod…0002')
     expect(schedHtml).toContain('在线 1 · 保留中 1')
@@ -3627,12 +3651,12 @@ describe('状态、额度与占位', () => {
     expect(schedHtml).toContain('每个主会话的子代理上限')
 
     const list = textOf(html(<Brief vms={both} />))
-    expect(list).toMatch(/会话占用\s+2\/6/)
+    expect(list).toMatch(/会话占用\s+1\/6/)
     expect(list).toMatch(/会话占用\s+2\/不限/)
     expect(list).toMatch(/排队\s+1/)
 
     expect(html(<Drawer vm={cappedCodex} />)).toContain(
-      '会话占用 2/6 · 请求中 1 · 排队 1'
+      '会话占用 1/6 · 请求中 1 · 排队 1'
     )
   })
 

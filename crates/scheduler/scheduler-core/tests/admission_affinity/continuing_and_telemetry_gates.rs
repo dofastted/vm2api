@@ -729,17 +729,16 @@ pub(crate) async fn session_affinity_first_false_preserves_pin_after_stood_in_sp
     // 1b. session_affinity_first = true (default): a transient busy spill is still only a stand-in,
     //     so the home pin stays on vm1 and the next turn goes back there. A fresh session is used so
     //     no stand-in node is remembered from step 1.
-    let r1b = eng
-        .acquire(base_req(
-            "r1b",
-            "pool_1",
-            "claude-opus-4-6",
-            ModelFamily::Claude,
-            "s-home-2",
-            None,
-        ))
-        .await
-        .unwrap();
+    let mut home2_req = base_req(
+        "r1b",
+        "pool_1",
+        "claude-opus-4-6",
+        ModelFamily::Claude,
+        "s-home-2",
+        None,
+    );
+    home2_req.exclude_nodes = vec![CompactString::const_new("claude_vm:vm2")];
+    let r1b = eng.acquire(home2_req).await.unwrap();
     assert_eq!(r1b.selected_node.node_key, "claude_vm:vm1");
     eng.commit(CommitRequest {
         lease_id: r1b.lease_id.clone(),

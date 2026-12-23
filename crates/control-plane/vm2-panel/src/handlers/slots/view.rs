@@ -812,8 +812,8 @@ fn family_limits(
     let inherited_sub = if super::summary::is_codex_vm_val(v) {
         session_limit(at(pool, "max_subagents_per_session"), 0.0)
     } else {
-        vm2_core::routing::capacity::table(routing)
-            [vm2_core::routing::capacity::claude_key(v, None)]["max_subagents_per_session"]
+        vm2_core::routing::capacity::row(routing, vm2_core::routing::capacity::claude_key(v, None))
+            ["max_subagents_per_session"]
             .as_f64()
     };
     let primary = if truthy(primary_ov) {
@@ -1531,8 +1531,10 @@ pub fn enrich_vm_with(
     let is_codex = super::summary::is_codex_vm_val(&v);
     let mut open_ai_global =
         super::summary::normalize_openai_quota_policy(path(Some(routing), &["codex", "quota"]));
-    open_ai_global["max_concurrency"] = vm2_core::routing::capacity::table(routing)
-        [vm2_core::routing::capacity::openai_key(&v)]["max_concurrency"]
+    open_ai_global["max_concurrency"] = vm2_core::routing::capacity::row(
+        routing,
+        vm2_core::routing::capacity::openai_key(&v),
+    )["max_concurrency"]
         .clone();
     let open_ai_eff = if is_codex {
         Some(super::summary::effective_openai_policy(
@@ -1921,6 +1923,7 @@ pub fn enrich_vm_with(
     } else {
         0.0
     };
+    let codex_window = codex_session_cap;
     let codex_limit = (codex_session_cap > 0.0).then_some(codex_session_cap);
     let codex_session_cap = [codex_limit, lim_primary]
         .into_iter()
@@ -1936,11 +1939,18 @@ pub fn enrich_vm_with(
         ))
     });
     let codex_active = match split {
-        Some((online, held)) => online as f64 + held as f64,
+        Some((online, _)) => online as f64,
         None => number_or0(coalesce(&[
             at(codex_seat_row, "seats_used"),
             at(live_node, "active_sessions"),
         ])),
+    };
+    // Idle conversations count only against the conversation window (`max_sessions`).
+    let codex_open = split.map_or(codex_active, |(online, held)| (online + held) as f64);
+    let codex_full = if codex_window > 0.0 && codex_open >= codex_window {
+        (codex_open, codex_window)
+    } else {
+        (codex_active, codex_session_cap)
     };
     let mut codex_session_items: Vec<Value> = if is_codex {
         if let Some(Value::Array(arr)) = at(codex_seat_row, "sessions") {
@@ -2041,11 +2051,7 @@ pub fn enrich_vm_with(
         kernel_faulted: kernel_fault.is_some(),
         circuit: if is_codex { None } else { Some(&circuit) },
         seats: seats_used.zip(seats_max),
-        sessions: if is_codex {
-            Some((codex_active, codex_session_cap))
-        } else {
-            None
-        },
+        sessions: if is_codex { Some(codex_full) } else { None },
         daily_sessions: Some(&daily_sessions),
         now,
     });
@@ -2906,6 +2912,15 @@ pub fn enrich_vm_with(
     .opt("session_active", is_codex.then(|| num(codex_active)))
     .opt("session_max", is_codex.then(|| num(codex_session_cap)))
     .set("kernel_ready_slots", json!(kernel_ready_slots))
+    .opt("sticky_overflow", at(live_node, "sticky_overflow").cloned())
+    .opt(
+        "sticky_overflow_usable",
+        at(live_node, "sticky_overflow_usable").cloned(),
+    )
+    .opt(
+        "sticky_overflow_limit",
+        at(live_node, "sticky_overflow_limit").cloned(),
+    )
     .set(
         "seat_sessions",
         if is_codex {
@@ -3419,8 +3434,9 @@ mod codex_computer_profile_tests {
         assert_eq!(out["warmup"], Value::Null);
         assert_eq!(out["rpm"], json!(19));
         assert_eq!(out["inflight"], json!(1));
-        assert_eq!(out["session_active"], json!(2));
-        assert_eq!(out["sessions"]["active"], json!(2));
+        // The idle session is listed but takes no seat.
+        assert_eq!(out["session_active"], json!(1));
+        assert_eq!(out["sessions"]["active"], json!(1));
         // The pool's two primary seats bind before the six total seats.
         assert_eq!(out["sessions"]["max"], json!(2));
         assert_eq!(out["sessions"]["items"].as_array().unwrap().len(), 2);

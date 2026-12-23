@@ -1477,7 +1477,15 @@ async fn handle_native_interactions_inner(
                     let mut downstream_closed = false;
 
                     'stream: loop {
-                        let chunk = up_resp.body.next_chunk().await;
+                        // A silent upstream must not keep the lease of a client that left.
+                        let chunk = tokio::select! {
+                            biased;
+                            () = tx.closed() => {
+                                downstream_closed = true;
+                                break;
+                            }
+                            chunk = up_resp.body.next_chunk() => chunk,
+                        };
                         let eof = chunk.is_none();
                         let batch = match chunk {
                             Some(Ok(bytes)) => frames.push(&bytes),

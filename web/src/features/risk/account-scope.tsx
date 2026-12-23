@@ -200,7 +200,7 @@ export function AccountScopeSettings({
 
         <Group
           title='平台 · 套餐'
-          hint='数字是当前槽位数。同一套餐的不同写法合成一档，例如 Team 和 Business Premium 都是 Business。'
+          hint='数字是当前槽位数。同一套餐的不同写法合成一档，例如 Team 和按量计费的 Business 都是 Business。'
           action={
             draft.account_platform_plans.length ? (
               <ResetButton

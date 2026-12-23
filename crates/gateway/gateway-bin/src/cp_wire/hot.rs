@@ -222,6 +222,12 @@ impl RoutingHooks for ProcessRoutingHooks {
                 updated += 1;
             }
         }
+        if vendor == "openai" {
+            d.host
+                .codex_supervisor
+                .reload_shared_request_limit(routing)
+                .await;
+        }
         if vendor != "google" {
             return json!({"updated":updated,"skipped":skipped,"failed":failed});
         }
