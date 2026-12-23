@@ -643,7 +643,7 @@ async fn inventory_lists_serve_panel_swr_during_integration_rebuild() {
         vm2_panel::app::panel_app_with(state, vm2_gemini_admin::axum_routes::handlers(), |r| {
             r.layer(axum::Extension(gemini))
         });
-    let rt = runtime(store, panel);
+    let rt = runtime(store, panel.clone());
     for path in ["gemini/environments", "vms"] {
         let (status, body) = send(&rt, "GET", path, Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{path}: {body}");
@@ -708,6 +708,22 @@ async fn inventory_lists_serve_panel_swr_during_integration_rebuild() {
         }
         drain().await;
     }
+    // At hard expiry both panels return HTTP 200 with explicit degradation metadata.
+    for key in ["/api/panel/gemini", "/api/panel/vms"] {
+        let request = Request::builder()
+            .uri(key)
+            .extension(IntegrationDelegated)
+            .body(Body::empty())
+            .unwrap();
+        let response = panel.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["data"]["stale"], true);
+        if key == "/api/panel/gemini" {
+            assert_eq!(body["data"]["host_error"], "gemini_host_timeout");
+        }
+    }
     cleanup.await;
 }
 
@@ -771,6 +787,100 @@ async fn panel_swr_preserves_retained_lists_but_cannot_validate_writes() {
                 send_with_version(&rt, method, &target, json!({"id":"g","weight":2}), version)
                     .await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{target}: {body}");
+            assert_eq!(body["error"]["code"], "snapshot_unavailable");
+        }
+    }
+    cleanup.await;
+}
+
+#[tokio::test]
+async fn inventory_http_errors_keep_the_last_copy_only_for_list_reads() {
+    let Some(url) = test_pg_url() else { return };
+    let (store, _pool, cleanup) = dispatch_store(&url, "inventory_http").await;
+    let reply = Arc::new(Mutex::new((StatusCode::OK, "miss", Value::Null)));
+    let response = reply.clone();
+    let panel = Router::new().fallback(move |req: Request<Body>| {
+        let (status, cache, body) = response.lock().clone();
+        async move {
+            assert_eq!(
+                req.method(),
+                HttpMethod::GET,
+                "failed comparison must not write"
+            );
+            (status, [("x-snapshot-cache", cache)], axum::Json(body))
+        }
+    });
+    let rt = runtime(store, panel);
+    for (path, key, rows) in [
+        ("vms", "/api/panel/vms", "items"),
+        ("gemini/environments", "/api/panel/gemini", "environments"),
+    ] {
+        let healthy = json!({"ok":true,"data":{rows:[{"id":"g","weight":2}]}});
+        *reply.lock() = (StatusCode::OK, "miss", healthy.clone());
+        let (status, original) = send(&rt, "GET", path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        let at = now_ms() - 60_000;
+        rt.read_cache.lock().entries.get_mut(key).unwrap().at_ms = at;
+        for query in ["?refresh=1", ""] {
+            if query.is_empty() {
+                *reply.lock() = (StatusCode::OK, "stale", healthy.clone());
+                assert_eq!(send(&rt, "GET", path, Value::Null).await.0, StatusCode::OK);
+                let pending = rt
+                    .read_cache
+                    .lock()
+                    .inflight
+                    .get(key)
+                    .map(|b| b.fut.clone());
+                if let Some(build) = pending {
+                    build.await;
+                }
+                assert!(rt.read_cache.lock().entries[key].revalidate);
+            }
+            *reply.lock() = (
+                StatusCode::BAD_GATEWAY,
+                "miss",
+                json!({"ok":false,"error":{"code":"host_unavailable"}}),
+            );
+            let request = Request::builder()
+                .uri(format!("{INTEGRATION_PREFIX}/{path}{query}"))
+                .header("x-integration-token", DISPATCH_TOKEN)
+                .body(Body::empty())
+                .unwrap();
+            let response = rt.dispatch(request).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["x-integration-cache"], "stale-error");
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), original);
+            assert_eq!(rt.read_cache.lock().entries[key].at_ms, at);
+        }
+        for (method, target) in [("GET", path.to_owned()), ("PATCH", format!("{path}/g"))] {
+            let (status, body) = send_with_version(
+                &rt,
+                method,
+                &target,
+                json!({"id":"g","weight":2}),
+                Some("\"v1\""),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+            assert_eq!(body["error"]["code"], "host_unavailable");
+        }
+        rt.read_cache.lock().entries.get_mut(key).unwrap().at_ms = now_ms() - READ_CACHE_STALE_MS;
+        let (status, body) = send(&rt, "GET", path, Value::Null).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(body["error"]["code"], "host_unavailable");
+        assert!(!rt.read_cache.lock().entries.contains_key(key));
+        for (label, flags) in [
+            ("stale-error", json!({})),
+            ("stale", json!({"stale":true})),
+            ("stale", json!({"available":false})),
+            ("stale", json!({"host_error":"timeout"})),
+        ] {
+            let mut data = flags;
+            data[rows] = json!([]);
+            *reply.lock() = (StatusCode::OK, label, json!({"ok":true,"data":data}));
+            let (status, body) = send(&rt, "GET", path, Value::Null).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(body["error"]["code"], "snapshot_unavailable");
         }
     }

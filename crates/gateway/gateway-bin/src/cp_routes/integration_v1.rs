@@ -2896,13 +2896,12 @@ async fn run_delegated_on(
         }
     });
     let mut panel_swr = false;
-    if *method == HttpMethod::GET {
+    if *method == HttpMethod::GET && status.is_success() {
         let inventory = matches!(panel_path, "/api/panel/vms" | "/api/panel/gemini");
         let data = payload.get("data").unwrap_or(&payload);
         // Same-token replay always requests refresh=1. Only ordinary inventory reads can
         // use a bounded SWR snapshot, never stale-error or other degraded responses.
         panel_swr = plain_stale
-            && status.is_success()
             && if_match.is_none()
             && query_param(query, "refresh").as_deref() != Some("1")
             && match panel_path {
@@ -2914,7 +2913,7 @@ async fn run_delegated_on(
             || payload["ok"] == false
             || data["stale"] == true
             || (inventory && (data["available"] == false || !data["host_error"].is_null()));
-        if (status.is_success() && degraded) || (inventory && status.is_server_error()) {
+        if degraded {
             return DelegatedResponse {
                 answer: (
                     StatusCode::SERVICE_UNAVAILABLE,
