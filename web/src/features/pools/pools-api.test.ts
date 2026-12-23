@@ -700,20 +700,30 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
         queries: { retry: false, staleTime: Number.POSITIVE_INFINITY },
       },
     })
-    const env = (id: string, health: Record<string, unknown>) => ({
+    // 与后端 envview 一致：unschedulable_reason 取 account_health 的原因或运行故障。
+    const env = (
+      id: string,
+      reason: string,
+      health: Record<string, unknown>
+    ) => ({
       id,
       name: id,
       auth_state: 'authorized',
       auth_method: 'oauth',
-      models: [],
+      models: ['gemini-2.5-pro'],
+      models_discovered: true,
       availability_state: 'unavailable',
-      unschedulable_reason: 'offline',
+      schedule_state: 'unschedulable',
+      unschedulable_reason: reason,
       account_health: health,
     })
     qc.setQueryData(geminiInventoryOptions().queryKey, {
       environments: [
-        env('g-quota', { status: 'restricted', reason: 'QUOTA_EXHAUSTED' }),
-        env('g-proxy', {
+        env('g-quota', 'QUOTA_EXHAUSTED', {
+          status: 'restricted',
+          reason: 'QUOTA_EXHAUSTED',
+        }),
+        env('g-proxy', 'gemini_proxy_unavailable', {
           status: 'initializing',
           runtime_fault: 'gemini_proxy_unavailable',
         }),

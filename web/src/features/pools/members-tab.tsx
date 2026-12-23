@@ -22,10 +22,6 @@ import {
   Trash2,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import {
-  geminiAccountStatus,
-  geminiHostBlocker,
-} from '@/lib/gemini-account-status'
 import { geminiPlanLabel } from '@/lib/gemini-plan'
 import { cn } from '@/lib/utils'
 import {
@@ -34,7 +30,11 @@ import {
   slotDisplayTitle,
   slotRawEmail,
 } from '@/lib/vm-kind'
-import { restrictReasonLabel, unavailableReasonLabel } from '@/lib/vm-status'
+import {
+  poolStatus,
+  restrictReasonLabel,
+  unavailableReasonLabel,
+} from '@/lib/vm-status'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -66,11 +66,10 @@ import { ConfirmDialog } from '@/components/confirm-dialog'
 import { StatusMark } from '@/components/status-mark'
 import { apiEndpointsQueryOptions } from '@/features/api-endpoints/queries'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
-import {
-  geminiInventoryOptions,
-  geminiPayloadIssue,
-} from '@/features/import/gemini-operations'
+import { geminiInventoryOptions } from '@/features/import/gemini-operations'
+import { geminiSlot } from '@/features/vm/gemini-slot'
 import { vmsListQueryOptions } from '@/features/vm/queries'
+import { slotReason } from '@/features/vm/vm-brief-model'
 import { replacePoolMembers, unrestSchedulerNode } from './api'
 import { WeightTierBadge } from './pool-badges'
 import {
@@ -290,25 +289,19 @@ export function PoolMembersTab({
     () => new Map(candidates.map((c) => [c.node_key, c])),
     [candidates]
   )
-  // Google 成员的状态与机器页同源：都由 geminiAccountStatus() 读 account_health 得出。
+  // Google 成员的状态和原因直接用机器页列表的同一套计算，两处说法一致。
   const geminiStatusMap = useMemo(() => {
     const inventory = geminiQ.data
-    const payloadIssue = geminiPayloadIssue(inventory)
+    const now = Date.now()
     const out = new Map<string, { tone: StatusTone; reason: string | null }>()
     for (const env of inventory?.environments || []) {
-      const status = geminiAccountStatus(
-        env,
-        geminiHostBlocker(env, inventory, payloadIssue)
-      )
-      // 运行故障的文案已带原因；可用、调度关不需要原因。
-      const reason =
-        status.tone.key === 'cool'
-          ? status.restrictReason
-          : status.tone.key === 'reauth_required' ||
-              status.tone.key === 'pending'
-            ? status.blocker
-            : null
-      out.set(env.id, { tone: status.tone, reason })
+      const slot = geminiSlot(env, inventory)
+      const tone = poolStatus(slot)
+      const reason = slotReason(slot, now)
+      out.set(env.id, {
+        tone,
+        reason: reason === '正常' || tone.text.includes(reason) ? null : reason,
+      })
     }
     return out
   }, [geminiQ.data])
