@@ -349,7 +349,10 @@ async fn image_label(engine: &Engine<UnixConnector>, image: &str, label: &str) -
 /// `BASE_ID_FILE` of a legacy KVM runner image (`docker/kin-kvm/kin-kvm-entry:1118`).
 pub const KVM_BASE_ID_PATH: &str = "/opt/kin-kvm/base.id";
 
-/// Name prefix of the throwaway container [`image_base_id`] reads an image through.
+/// Entry script of a KVM runner image (`docker/kin-kvm/Dockerfile`).
+pub(crate) const KVM_ENTRY_PATH: &str = "/usr/local/bin/kin-kvm-entry";
+
+/// Name prefix of the throwaway container [`image_file`] reads an image through.
 pub const BASE_PROBE_PREFIX: &str = "kin-vm2-base-probe-";
 
 /// The first regular file of a tar stream (`GET /containers/{id}/archive` of one file).
@@ -377,16 +380,28 @@ fn tar_first_file(buf: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// `/opt/kin-kvm/base.id` of `image` (BOOT overlay guard, vm2-slot D11 at cold boot).
+async fn image_base_id(
+    engine: &Engine<UnixConnector>,
+    image: &str,
+) -> Result<Option<String>, DockerError> {
+    Ok(image_file(engine, image, KVM_BASE_ID_PATH)
+        .await?
+        .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
+        .filter(|b| !b.is_empty()))
+}
+
+/// One file of `image`.
 ///
 /// The Engine API reads files only out of containers, so the file is copied out of a throwaway
 /// container that is created from the image but **never started** (no mounts, no network, labelled
 /// and named [`BASE_PROBE_PREFIX`]…) and removed again (with its anonymous volumes) whatever the
 /// outcome. `Ok(None)` when the image has no such file (a 404 that names the path); any other
-/// failure is an error, never "no base".
-async fn image_base_id(
+/// failure is an error, never "no file".
+pub(crate) async fn image_file(
     engine: &Engine<UnixConnector>,
     image: &str,
-) -> Result<Option<String>, DockerError> {
+    file: &str,
+) -> Result<Option<Vec<u8>>, DockerError> {
     let name = format!(
         "{BASE_PROBE_PREFIX}{}",
         &vm2_slot::lifecycle::power::uuid_v4().replace('-', "")[..12]
@@ -406,7 +421,7 @@ async fn image_base_id(
     let path = format!(
         "/containers/{}/archive?path={}",
         vm2_slot::docker_engine::encode_uri_component(&id),
-        vm2_slot::docker_engine::encode_uri_component(KVM_BASE_ID_PATH)
+        vm2_slot::docker_engine::encode_uri_component(file)
     );
     let read = engine
         .request("GET", &path, None, std::time::Duration::from_secs(15))
@@ -417,10 +432,8 @@ async fn image_base_id(
         return Err(e.into_docker(vm2_slot::docker_engine::Missing::Container));
     }
     match res.status {
-        200 => Ok(tar_first_file(&res.body)
-            .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
-            .filter(|b| !b.is_empty())),
-        404 if vm2_slot::docker_engine::docker_message(&res).contains(KVM_BASE_ID_PATH) => Ok(None),
+        200 => Ok(tar_first_file(&res.body)),
+        404 if vm2_slot::docker_engine::docker_message(&res).contains(file) => Ok(None),
         s => Err(DockerError::Api {
             status: s,
             message: vm2_slot::docker_engine::docker_message(&res),

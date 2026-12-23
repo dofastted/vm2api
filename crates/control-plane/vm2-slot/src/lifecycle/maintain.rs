@@ -216,6 +216,9 @@ impl SlotLifecycle {
                 item.deferred = true;
                 return;
             }
+            if plan.host.kind == DiskKind::StateExt4 && !self.runner_expands(port, id, item).await {
+                return;
+            }
             if start_after {
                 if let Err(e) = self.maintain_boot_check(id) {
                     defer_refused_boot(item, &e);
@@ -373,7 +376,7 @@ impl SlotLifecycle {
         };
         out.map_err(|mut e| {
             e.message = format!(
-                "{}; the state disk is not expanded yet, data is kept and the slot stays down until the expansion completes. Rerun: {}",
+                "{}; the state disk is not expanded yet and data is kept. Rerun: {}",
                 e.message,
                 rerun_command(&self.deps.env, "disk", id)
             );
@@ -433,6 +436,33 @@ impl SlotLifecycle {
             .exit
             .check_boot(id, owner.as_deref())
             .map_err(exit_error)
+    }
+
+    /// Whether the boot would expand the state disk. Runners built before `kin-kvm-entry` learned
+    /// to expand keep the old size however often they are restarted, so such a slot is left alone.
+    async fn runner_expands(&self, port: &dyn MaintainPort, id: &str, item: &mut Item) -> bool {
+        let Some(vm) = self.read(id) else {
+            item.error = Some("vm not found".into());
+            return false;
+        };
+        match port.runner_without_boot_expand(&vm).await {
+            Ok(None) => true,
+            Ok(Some(image)) => {
+                item.deferred = true;
+                item.findings.push(Finding {
+                    code: "state_disk_runner_too_old",
+                    severity: "warn",
+                    detail: format!(
+                        "运行镜像 {image} 太旧，不支持开机扩容；槽没有停机，状态盘保持原大小"
+                    ),
+                });
+                false
+            }
+            Err(e) => {
+                item.error = Some(format!("runner image check failed: {e}"));
+                false
+            }
+        }
     }
 
     /// A started runner container does not mean the filesystem was expanded.

@@ -45,6 +45,8 @@ struct Host {
     inspect_fails_when_stopped: bool,
     /// The runner was created without its KVM machine identity: maintenance rebuilds it.
     outdated: bool,
+    /// What the check of the image the next boot would use answers.
+    runner_check: Result<Option<String>, String>,
 }
 
 impl Host {
@@ -182,6 +184,12 @@ impl MaintainPort for Host {
                 target_image_id: None,
             }))
         })
+    }
+    fn runner_without_boot_expand<'a>(
+        &'a self,
+        _vm: &'a JsObject,
+    ) -> BoxFut<'a, Result<Option<String>, String>> {
+        Box::pin(async move { self.runner_check.clone() })
     }
     fn guest_df<'a>(&'a self, _vm: &'a JsObject, _path: &'a str) -> BoxFut<'a, Option<String>> {
         Box::pin(async { None })
@@ -328,6 +336,7 @@ struct Setup {
     drain_stuck: bool,
     inspect_fails_when_stopped: bool,
     outdated: bool,
+    runner_check: Result<Option<String>, String>,
 }
 
 impl Default for Setup {
@@ -342,6 +351,7 @@ impl Default for Setup {
             drain_stuck: false,
             inspect_fails_when_stopped: false,
             outdated: false,
+            runner_check: Ok(None),
         }
     }
 }
@@ -398,6 +408,7 @@ fn fixture(tag: &str, setup: Setup) -> Fixture {
         resize_ok: setup.resize_ok,
         boot_expands: setup.custom && setup.boot_expands,
         during_stop: Mutex::new(None),
+        runner_check: setup.runner_check,
         drain_stuck: setup.drain_stuck,
         inspect_fails_when_stopped: setup.inspect_fails_when_stopped,
         outdated: setup.outdated,
@@ -730,4 +741,43 @@ async fn a_record_that_cannot_be_written_stops_everything_and_reports_it() {
     assert!(applied(&item).is_empty(), "{item}");
     assert!(f.log().is_empty(), "{:?}", f.log());
     assert_eq!(f.overlay_size(), "4\n");
+}
+
+#[tokio::test]
+async fn a_custom_slot_on_a_runner_that_cannot_expand_is_left_running() {
+    let f = fixture(
+        "old-runner",
+        Setup {
+            custom: true,
+            runner_check: Ok(Some("sha256:old".into())),
+            ..Setup::default()
+        },
+    );
+    let item = f.maintain(true).await;
+    assert_eq!(item["ok"], true, "{item}");
+    assert_eq!(item["deferred"], true, "{item}");
+    let detail = finding(&item, "state_disk_runner_too_old").unwrap();
+    assert!(detail.contains("sha256:old"), "{detail}");
+    assert!(f.log().is_empty(), "{:?}", f.log());
+}
+
+#[tokio::test]
+async fn an_unreadable_runner_image_fails_without_stopping_the_slot() {
+    let f = fixture(
+        "runner-unknown",
+        Setup {
+            custom: true,
+            runner_check: Err("daemon unreachable".into()),
+            ..Setup::default()
+        },
+    );
+    let item = f.maintain(true).await;
+    assert_eq!(item["ok"], false, "{item}");
+    assert!(
+        item["error"]
+            .as_str()
+            .unwrap()
+            .contains("daemon unreachable")
+    );
+    assert!(f.log().is_empty(), "{:?}", f.log());
 }

@@ -28,7 +28,11 @@ const FLEET_TIMEOUT_MS: u64 = 30 * 60_000;
 const READY_WAIT_MS: u64 = 120_000;
 const POLL_MS: u64 = 2_000;
 /// Deferral reasons the lifecycle records as findings.
-const DEFER_CODES: [&str; 2] = ["maintain_boot_refused", "slot_drain_timeout"];
+const DEFER_CODES: [&str; 3] = [
+    "maintain_boot_refused",
+    "slot_drain_timeout",
+    "state_disk_runner_too_old",
+];
 
 const USAGE: &str = "Usage: kin-gateway vm-maintain [root] [options]
 

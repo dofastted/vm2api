@@ -10,6 +10,7 @@ use vm2_slot::lifecycle::ports::{BoxFut, MaintainPort};
 use vm2_slot::maintain::ContainerFacts;
 use vm2_slot::slot_exec::{SlotExecOpts, SlotRun, run_in_slot};
 
+use crate::cp_wire::boot::{KVM_ENTRY_PATH, image_file};
 use crate::cp_wire::slotexec::EngineSlotRuntime;
 
 const DF_TIMEOUT: Duration = Duration::from_secs(8);
@@ -85,6 +86,11 @@ impl EngineSlotRuntime {
     }
 }
 
+/// `ensure_state_ext4` of an entry script that expands an existing state disk runs `resize2fs`.
+fn entry_expands_state_disk(entry: &[u8]) -> bool {
+    String::from_utf8_lossy(entry).contains("resize2fs")
+}
+
 impl MaintainPort for EngineSlotRuntime {
     fn routing(&self) -> JsValue {
         from_serde(&self.host.get().map_or(Value::Null, |h| (h.routing)()))
@@ -131,6 +137,33 @@ impl MaintainPort for EngineSlotRuntime {
             };
             let out = run_in_slot(&self.engine, &value, &run).await.ok()?;
             (out.exit_code == 0).then(|| out.stdout_text().to_string())
+        })
+    }
+
+    fn runner_without_boot_expand<'a>(
+        &'a self,
+        vm: &'a JsObject,
+    ) -> BoxFut<'a, Result<Option<String>, String>> {
+        Box::pin(async move {
+            let value = JsValue::Object(vm.clone());
+            let id = vm2_slot::kind::str_or_empty(vm.get("id"));
+            let old = match self
+                .engine
+                .inspect(&vm2_slot::naming::container_name(&id))
+                .await
+            {
+                Ok(d) => Some(d.inspected.info),
+                Err(DockerError::NotFound) => None,
+                Err(e) => return Err(e.to_string()),
+            };
+            // The image the boot would pick, not the catalog tag: an unpinned runner keeps its own.
+            let image =
+                vm2_slot::recreate::replacement_image(&value, &self.env, old.as_ref(), None).image;
+            let entry = image_file(&self.engine, &image, KVM_ENTRY_PATH)
+                .await
+                .map_err(|e| e.to_string())?;
+            let expands = entry.is_some_and(|b| entry_expands_state_disk(&b));
+            Ok((!expands).then_some(image))
         })
     }
 
@@ -194,5 +227,17 @@ impl MaintainPort for EngineSlotRuntime {
                 .unwrap_or("wrap_cli_materialize_failed")
                 .to_owned())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_shipped_entry_script_expands_the_state_disk() {
+        let entry = include_bytes!("../../../../../docker/kin-kvm/kin-kvm-entry");
+        assert!(super::entry_expands_state_disk(entry));
+        assert!(!super::entry_expands_state_disk(
+            b"ensure_state_ext4() {\n  if [ -f \"$state_img\" ]; then\n    return 0\n  fi\n}\n"
+        ));
     }
 }
