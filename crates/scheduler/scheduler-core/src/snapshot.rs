@@ -244,7 +244,6 @@ impl IndexedSnapshot {
                         session_ttl_seconds: policy.session_ttl_seconds,
                         session_busy_wait_ms: policy.session_busy_wait_ms,
                         session_overflow_policy: policy.session_overflow_policy,
-                        unbound_idle_first_window_seconds: policy.unbound_idle_first_window_seconds,
                         ..mixed.clone()
                     },
                 );

@@ -14,7 +14,6 @@
 |---|---|---|---|---|
 |strategy|全部|balanced|balanced / fill / cache_first|vm2-schedcfg 默认池、继承策略的分组池|
 |reset_priority|全部|true|开关|vm2-schedcfg 节点|
-|unbound_idle_first_window_seconds|全部|300|0–86400|vm2-schedcfg 池|
 |queue_max|全部|50，G 32|1–999，G 0–64|默认池、G 宿主|
 |queue_timeout_ms|全部|30000，G 20000|0–600000，G 100–600000|默认池、G 宿主|
 |queue_keepalive_delay_ms|全部|50000|0–90000|gateway-proto 排队保活|
@@ -74,7 +73,9 @@
 
 ## 套餐容量
 
-GET 和容量操作的回执包含 `data.capacity_presets.<厂牌>`，其中 `standard`、`high_concurrency` 各为本家套餐行组成的对象，可直接作为 `capacity_defaults` 保存。`current` 取 `standard`、`high_concurrency` 或 `custom`，按当前值逐项比较。标准取自 `config/capacity-defaults.json`，高并发为标准值乘二，按 `capacity::validate` 的字段上限截断。套装选择只写具体数值。
+GET 和容量操作的回执包含 `data.capacity_presets.<厂牌>`，其中 `standard`、`high_concurrency` 各为本家套餐行组成的对象，可直接作为 `capacity_defaults` 保存。`current` 取 `standard`、`high_concurrency` 或 `custom`，按当前值逐项比较。标准取自 `config/capacity-defaults.json`，高并发仅将 `max_concurrency`、`session_slots`、`max_sessions`、`max_subagents_per_session` 乘二，按 `capacity::validate` 的字段上限截断，其他字段沿用标准值。套装选择只写具体数值。
+
+`sticky_overflow` 的范围为 0–20，两套默认值用同一个数，不参与翻倍。
 
 `PUT /api/panel/routing` 的 `capacity_action`（`save` / `reset` / `apply`）必须带 `capacity_vendor`（`anthropic` / `openai` / `google`）。`save` 的 `capacity_defaults` 提交所选厂牌全部套餐行，键名前缀分别为 `anthropic_`、`openai_`、`gemini_`。也接受整表，仅使用所选行。`expected_defaults` 同理，只对该厂牌做并发检查，冲突返回 409。响应仍返回完整 `capacity_defaults` 和仅本厂牌的 `capacity_stats`。`apply` 仅处理该厂牌继承默认值的账号。各套餐默认值和范围见 `config/capacity-defaults.json` 和 vm2-core `capacity::validate`。
 

@@ -1937,10 +1937,7 @@ impl SchedulerPersistenceStore {
             let members = members_by_pool.remove(&id).unwrap_or_default();
             let unbound_idle_first_window_seconds = resolve_db_pool_idle_first_window_seconds(
                 raw_idle_first,
-                defaults.scheduler(&raw_scope)["unbound_idle_first_window_seconds"]
-                    .as_f64()
-                    .map(|n| n as u64)
-                    .unwrap_or(routing_strategies.idle_first_window_seconds),
+                routing_strategies.idle_first_window_seconds,
             );
             let pool_id = PoolId::from(id.as_str());
             if enabled && pool_role == PoolRole::Downgrade {
@@ -2197,6 +2194,12 @@ fn parse_main_pool_strategy(raw: Option<&Value>) -> Option<IntraTierStrategy> {
 }
 
 fn resolve_routing_strategies(routing: &Value) -> ResolvedRoutingStrategies {
+    let idle_first_window_seconds = routing
+        .pointer("/pool/unbound_idle_first_window_seconds")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .map(|v| v.round().clamp(0.0, 86_400.0) as u64)
+        .unwrap_or(300);
     if routing.get("vendors").is_some() {
         let defaults = vm2_schedcfg::pools::VirtualCfg::from_routing(routing);
         let strategy = |scope| parse_intra_tier_strategy(defaults.strategy_for_scope(scope));
@@ -2205,10 +2208,7 @@ fn resolve_routing_strategies(routing: &Value) -> ResolvedRoutingStrategies {
             codex: strategy("openai"),
             gemini: strategy("google"),
             mixed: strategy("mixed"),
-            idle_first_window_seconds:
-                defaults.scheduler("mixed")["unbound_idle_first_window_seconds"]
-                    .as_f64()
-                    .unwrap_or(300.0) as u64,
+            idle_first_window_seconds,
         };
     }
     let global = parse_main_pool_strategy(routing.pointer("/pool/strategy"))
@@ -2216,12 +2216,6 @@ fn resolve_routing_strategies(routing: &Value) -> ResolvedRoutingStrategies {
     let codex = parse_main_pool_strategy(routing.pointer("/codex/pool/strategy")).unwrap_or(global);
     let gemini =
         parse_main_pool_strategy(routing.pointer("/gemini/pool/strategy")).unwrap_or(global);
-    let idle_first_window_seconds = routing
-        .pointer("/pool/unbound_idle_first_window_seconds")
-        .and_then(Value::as_f64)
-        .filter(|v| v.is_finite())
-        .map(|v| v.round().clamp(0.0, 86_400.0) as u64)
-        .unwrap_or(300);
     ResolvedRoutingStrategies {
         mixed: global,
         global,

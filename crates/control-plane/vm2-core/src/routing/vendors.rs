@@ -44,7 +44,6 @@ const SECTIONS: &[(&str, &str, &[&str])] = &[
         &[
             "strategy",
             "reset_priority",
-            "unbound_idle_first_window_seconds",
             "queue_max",
             "max_primary_sessions",
             "max_subagents_per_session",
@@ -390,7 +389,6 @@ pub fn legacy_policy(doc: &Value, vendor: &str) -> Value {
         .to_ascii_lowercase();
     let mut scheduler = json!({
         "strategy": strategy, "reset_priority": pool["reset_priority"] != false,
-        "unbound_idle_first_window_seconds": number(&pool["unbound_idle_first_window_seconds"]).unwrap_or(300).min(86400),
         "queue_timeout_ms":queue_wait.clamp(if google {100} else {0},600000),
         "queue_max":queue_max,
         "max_primary_sessions": number(&pool["max_primary_sessions"]).filter(|n| (1..=20).contains(n)),
@@ -520,7 +518,19 @@ pub fn legacy_policy(doc: &Value, vendor: &str) -> Value {
 
 pub fn migrate(doc: &mut Value) -> Result<bool, String> {
     if doc.get("vendors").is_some() {
-        return Ok(false);
+        // Earlier previews copied this pool setting into each policy.
+        let mut changed = false;
+        for path in [
+            "/vendors/anthropic/scheduler",
+            "/vendors/openai/scheduler",
+            "/vendors/google/scheduler",
+            "/mixed_pool_defaults",
+        ] {
+            if let Some(fields) = doc.pointer_mut(path).and_then(Value::as_object_mut) {
+                changed |= fields.remove("unbound_idle_first_window_seconds").is_some();
+            }
+        }
+        return Ok(changed);
     }
     if !doc.is_object() {
         return Err("routing must be an object".into());
@@ -532,7 +542,7 @@ pub fn migrate(doc: &mut Value) -> Result<bool, String> {
         policies[name]["redaction"] = redaction.clone();
     }
     let base = &policies["anthropic"]["scheduler"];
-    doc["mixed_pool_defaults"] = json!({"strategy":base["strategy"],"unbound_idle_first_window_seconds":base["unbound_idle_first_window_seconds"]});
+    doc["mixed_pool_defaults"] = json!({"strategy":base["strategy"]});
     doc["vendors"] = policies;
     Ok(true)
 }
@@ -557,7 +567,6 @@ fn valid_field(vendor: &str, key: &str, value: &Value) -> bool {
         "foreign_session_retention_days" => {
             integer(0, 180) && matches!(number(value), Some(0 | 7 | 30 | 90 | 180))
         }
-        "unbound_idle_first_window_seconds" => integer(0, 86400),
         "queue_max" if google => integer(0, 64),
         "queue_max" => integer(1, 999),
         "queue_timeout_ms" => integer(if google { 100 } else { 0 }, 600000),
@@ -629,9 +638,10 @@ pub fn merge(current: &Value, patch: &Value) -> Result<Value, String> {
                 .as_object()
                 .ok_or_else(|| format!("invalid {path}"))?
             {
-                if target.get(key).is_none()
-                    || (block != "redaction" && !valid_field(vendor, key, value))
-                {
+                if target.get(key).is_none() {
+                    return Err(format!("unknown {path}.{key}"));
+                }
+                if block != "redaction" && !valid_field(vendor, key, value) {
                     return Err(format!("invalid {path}.{key}"));
                 }
                 target[key] = value.clone();

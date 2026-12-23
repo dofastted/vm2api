@@ -10,6 +10,7 @@ pub static STANDARD: LazyLock<Value> = LazyLock::new(|| {
 fn bounds(plan: &str, field: &str) -> (u64, u64) {
     match field {
         "max_subagents_per_session" => (0, 20),
+        "sticky_overflow" => (0, 20),
         "session_slots" => (1, 20),
         "max_concurrency" if plan.starts_with("gemini_") => (1, 64),
         _ => (1, 256),
@@ -37,9 +38,19 @@ pub fn presets(table: &Value) -> Value {
                 continue;
             }
             standard[plan] = row.clone();
+            high[plan] = row.clone();
             for (field, value) in row.as_object().expect("capacity row") {
-                let max = bounds(plan, field).1;
-                high[plan][field] = json!((value.as_u64().expect("capacity value") * 2).min(max));
+                if matches!(
+                    field.as_str(),
+                    "max_concurrency"
+                        | "session_slots"
+                        | "max_sessions"
+                        | "max_subagents_per_session"
+                ) {
+                    let max = bounds(plan, field).1;
+                    high[plan][field] =
+                        json!((value.as_u64().expect("capacity value") * 2).min(max));
+                }
                 current[plan][field] = json!(table[plan][field].as_f64().map(|n| n as u64));
             }
         }

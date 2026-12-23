@@ -743,19 +743,14 @@ impl SchedulerPoolsRepo {
     /// An inherited value on a mixed pool has no single owner after migration.
     /// A conditional update keeps explicit edits, including concurrent ones.
     pub async fn freeze_mixed_defaults(&self, defaults: &Value) -> Result<u64> {
-        let (Some(strategy), Some(idle)) = (
-            defaults["strategy"].as_str(),
-            defaults["unbound_idle_first_window_seconds"].as_f64(),
-        ) else {
+        let Some(strategy) = defaults["strategy"].as_str() else {
             return Ok(0);
         };
         let c = self.store.db().write().await?;
-        let count=c.execute("UPDATE scheduler_pools SET
-            intra_tier_strategy=CASE WHEN COALESCE(lower(trim(intra_tier_strategy)), '') IN ('', 'inherit') THEN $1 ELSE intra_tier_strategy END,
-            unbound_idle_first_window_seconds=COALESCE(unbound_idle_first_window_seconds,$2),
-            config_version=config_version+1, updated_at=$3
-            WHERE provider_scope IN ('mixed','api') AND (COALESCE(lower(trim(intra_tier_strategy)), '') IN ('', 'inherit') OR unbound_idle_first_window_seconds IS NULL)",
-            &[&strategy,&(idle as i32),&self.store.now_iso()]).await?;
+        let count = c.execute("UPDATE scheduler_pools SET
+            intra_tier_strategy=$1, config_version=config_version+1, updated_at=$2
+            WHERE provider_scope IN ('mixed','api') AND COALESCE(lower(trim(intra_tier_strategy)), '') IN ('', 'inherit')",
+            &[&strategy, &self.store.now_iso()]).await?;
         Ok(count)
     }
 

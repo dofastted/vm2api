@@ -100,7 +100,7 @@ fn bool_of(v: Js<'_>) -> bool {
 }
 
 /// One DB pool (`p` = a `rowToPool` object with `members`) → pool config JSON.
-pub fn map_db_pool(p: &Value, _pool_routing: Js<'_>, vcfg: &VirtualCfg) -> Value {
+pub fn map_db_pool(p: &Value, pool_routing: Js<'_>, vcfg: &VirtualCfg) -> Value {
     let pv = Some(p);
     let members: Vec<Value> = match prop(pv, "members") {
         Some(Value::Array(ms)) => ms
@@ -145,8 +145,7 @@ pub fn map_db_pool(p: &Value, _pool_routing: Js<'_>, vcfg: &VirtualCfg) -> Value
     let main_pool = main_pool_for_provider_scope(&provider_scope);
     let raw_idle = coalesce(&[
         prop(pv, "unbound_idle_first_window_seconds").filter(|value| value.as_str() != Some("")),
-        vcfg.scheduler(&provider_scope)
-            .get("unbound_idle_first_window_seconds"),
+        prop(pool_routing, "unbound_idle_first_window_seconds"),
     ]);
     let has_idle = !is_nullish(raw_idle)
         && raw_idle.and_then(Value::as_str) != Some("")
@@ -335,6 +334,7 @@ pub fn map_db_pool(p: &Value, _pool_routing: Js<'_>, vcfg: &VirtualCfg) -> Value
 pub struct VirtualCfg {
     policies: Value,
     mixed: Value,
+    idle_first: f64,
 }
 
 impl VirtualCfg {
@@ -352,7 +352,20 @@ impl VirtualCfg {
             .get("mixed_pool_defaults")
             .unwrap_or(&policies["anthropic"]["scheduler"])
             .clone();
-        Self { policies, mixed }
+        let raw_idle = routing.pointer("/pool/unbound_idle_first_window_seconds");
+        let idle_first = if !is_nullish(raw_idle)
+            && raw_idle.and_then(Value::as_str) != Some("")
+            && is_finite_number(raw_idle)
+        {
+            clamp_int(raw_idle, 0.0, 86_400.0, 300.0)
+        } else {
+            300.0
+        };
+        Self {
+            policies,
+            mixed,
+            idle_first,
+        }
     }
 
     pub fn scheduler(&self, scope: &str) -> &Value {
@@ -407,7 +420,7 @@ impl VirtualCfg {
         m.insert("queue_max".into(), scheduler["queue_max"].clone());
         m.insert(
             "unbound_idle_first_window_seconds".into(),
-            self.scheduler(scope)["unbound_idle_first_window_seconds"].clone(),
+            n(self.idle_first),
         );
         m.insert(
             "machine_sticky_enabled".into(),
