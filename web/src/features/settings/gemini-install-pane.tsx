@@ -125,7 +125,7 @@ function BootstrapNotice({ endpointMissing }: { endpointMissing: boolean }) {
   return (
     <div className='min-w-0 space-y-3'>
       <Alert>
-        <AlertTitle>宿主还没有初始化</AlertTitle>
+        <AlertTitle>维护服务没有连接</AlertTitle>
         <AlertDescription>
           {endpointMissing
             ? '当前版本不支持在这里维护宿主，请先升级 vm2api。'
