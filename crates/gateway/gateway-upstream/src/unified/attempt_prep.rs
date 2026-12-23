@@ -1162,6 +1162,7 @@ impl FailoverRunner {
                     .as_millis()
                     .min(u64::MAX as u128) as u64,
             ),
+            requested_image_count: 0,
         };
         let overlay = self
             .fleet_store()

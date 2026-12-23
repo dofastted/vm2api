@@ -545,7 +545,26 @@ pub(super) async fn execute_codex_account_op_with_failover(
                 if !can_failover || attempt_idx == max_attempts {
                     if let Some(guard) = active_lease.take() {
                         if resp.status.is_success() || !is_failoverable_action_status(resp.status) {
-                            guard.commit();
+                            if protocol == "openai.images" {
+                                if resp.status.is_success() {
+                                    let actual = parsed
+                                        .get("data")
+                                        .and_then(Value::as_array)
+                                        .map(|arr| arr.len() as u32)
+                                        .filter(|&n| n > 0);
+                                    if let Some(n) = actual {
+                                        guard.commit_images(n);
+                                    } else {
+                                        guard.commit();
+                                    }
+                                } else {
+                                    // Non-failoverable 4xx (e.g. prompt policy 400) proves the
+                                    // slot is healthy without generating any images.
+                                    guard.commit_images(0);
+                                }
+                            } else {
+                                guard.commit();
+                            }
                             guard.release_ok(None, None, None);
                         } else {
                             let ra = parse_retry_after_header(&resp.headers);

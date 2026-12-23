@@ -830,6 +830,12 @@ pub fn codex_quota(routing: &Value) -> Value {
     {
         result["daily_session_limit"] = n(value);
     }
+    if let Some(value) = prop(src, "daily_image_limit")
+        .and_then(Value::as_f64)
+        .filter(|v| v.fract() == 0.0 && (1.0..=100000.0).contains(v))
+    {
+        result["daily_image_limit"] = n(value);
+    }
     // Optional cap on the in-flight sum across every Codex slot sharing one upstream account.
     // Absent / invalid = off, which keeps the snapshot byte-identical to before.
     if let Some(value) = prop(src, "account_max_concurrency")
@@ -1018,6 +1024,39 @@ fn codex_daily_session_limit_survives_panel_normalization_and_snapshot_projectio
         let snapshot = codex_quota(&json!({"codex":{"quota":quota}}));
         assert_eq!(snapshot.get("daily_session_limit"), expected.as_ref());
     }
+}
+
+#[test]
+fn codex_daily_image_limit_survives_panel_normalization_and_snapshot_projection() {
+    use vm2_sched_helpers::panel::slots::summary::{
+        codex_window_override, normalize_openai_quota_policy,
+    };
+    for (input, expected) in [
+        (json!(20), Some(json!(20))),
+        (json!(0), None),
+        (json!(0.5), None),
+        (json!(-1), None),
+        (json!("1"), None),
+    ] {
+        let quota = normalize_openai_quota_policy(Some(&json!({"daily_image_limit":input})));
+        let snapshot = codex_quota(&json!({"codex":{"quota":quota}}));
+        assert_eq!(snapshot.get("daily_image_limit"), expected.as_ref());
+    }
+    // Per-slot 3-way override: 0 (unlimited) and positive integer both project; invalid is dropped.
+    assert_eq!(
+        codex_window_override(&json!({"quota_override": {"daily_image_limit": 0}})),
+        Some(json!({"daily_image_limit": 0}))
+    );
+    assert_eq!(
+        codex_window_override(
+            &json!({"policy": {"quota": {"limit_5h": 0.9, "daily_image_limit": 15}}})
+        ),
+        Some(json!({"limit_5h": 0.9, "daily_image_limit": 15}))
+    );
+    assert_eq!(
+        codex_window_override(&json!({"quota_override": {"daily_image_limit": -3}})),
+        None
+    );
 }
 
 #[test]

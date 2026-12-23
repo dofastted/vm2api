@@ -1,0 +1,389 @@
+use compact_str::CompactString;
+use scheduler_core::{EngineOptions, ManualClock, SchedulerEngine};
+use scheduler_proto::*;
+use std::sync::Arc;
+
+fn codex_node(
+    id: &str,
+    account_key: Option<&str>,
+    limit_override: Option<u32>,
+) -> BackendNodeConfig {
+    let nk = CompactString::from(format!("codex_vm:{id}"));
+    BackendNodeConfig {
+        node_key: nk,
+        node_type: NodeType::CodexVm,
+        node_id: CompactString::from(id),
+        provider: Provider::Openai,
+        protocol: Some(CompactString::const_new("openai")),
+        owner_id: None,
+        plan_tier: Some(CompactString::const_new("plus")),
+        weight_tier_mode: WeightTierMode::Manual,
+        weight_tier: 5,
+        auto_weight_tier: None,
+        sub_weight: 10,
+        supported_models: vec![],
+        capacity: NodeCapacityConfig {
+            max_concurrency: 8,
+            max_sessions: 0,
+            max_primary_sessions: None,
+            max_subagents_per_session: None,
+            max_rpm: None,
+        },
+        enabled: true,
+        temp_unschedulable_until_ms: None,
+        temp_unschedulable_reason: None,
+        quota_override: limit_override.map(|lim| NodeQuotaOverride {
+            daily_image_limit: Some(lim),
+            ..Default::default()
+        }),
+        model_allowlist: vec![],
+        active_hours_window: None,
+        account_session_key: account_key.map(CompactString::from),
+        has_spendable_credits: None,
+        codex_credits_expires_at_ms: None,
+        codex_credits_balance: None,
+    }
+}
+
+fn pool_for(nodes: &[BackendNodeConfig]) -> PoolConfig {
+    PoolConfig {
+        id: CompactString::const_new("__virtual_codex__"),
+        provider_scope: ProviderScope::Openai,
+        enabled: true,
+        session_sticky_enabled: false,
+        machine_sticky_enabled: false,
+        queue_wait_ms: 0,
+        recovery_wait_ms: 0,
+        session_busy_wait_ms: 0,
+        members: nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| PoolMemberConfig {
+                node_key: n.node_key.clone(),
+                node_type: n.node_type,
+                node_id: n.node_id.clone(),
+                enabled: true,
+                member_role: MemberRole::Active,
+                weight_tier_override: None,
+                sub_weight_override: None,
+                prompt_mask_override: None,
+                member_order: i as i32,
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+fn boot_engine(
+    clock: Arc<ManualClock>,
+    daily_image_limit: u32,
+    nodes: Vec<BackendNodeConfig>,
+    initial_telemetry: Vec<NodeTelemetryUpdate>,
+) -> Arc<SchedulerEngine> {
+    let eng = Arc::new(SchedulerEngine::with_clock(EngineOptions::default(), clock));
+    let pool = pool_for(&nodes);
+    let snap = ConfigSnapshot {
+        config_version: 1,
+        codex_quota: CodexQuotaPolicy {
+            daily_image_limit,
+            ..Default::default()
+        },
+        pools: vec![pool],
+        nodes,
+        ..Default::default()
+    };
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snap,
+        initial_telemetry,
+        active_sticky_bindings: vec![],
+        sticky_reset_watermarks: vec![],
+        active_penalties: vec![],
+        daily_session_creations: vec![],
+        credential_health_states: vec![],
+        ..Default::default()
+    });
+    eng
+}
+
+fn test_scope() -> ApiKeyScope {
+    ApiKeyScope {
+        api_key_id: CompactString::const_new("k-test"),
+        pool_binding_mode: PoolBindingMode::StrictPool,
+        default_pool_id: Some(CompactString::const_new("__virtual_codex__")),
+        allowed_pool_ids: vec![CompactString::const_new("__virtual_codex__")],
+        ..Default::default()
+    }
+}
+
+fn image_req(id: &str, count: u32) -> AcquireRequest {
+    AcquireRequest {
+        request_id: CompactString::from(id),
+        origin_pool_id: CompactString::const_new("__virtual_codex__"),
+        api_key_scope: test_scope(),
+        model: CompactString::const_new("gpt-image-2.6-flare"),
+        model_family: ModelFamily::Openai,
+        protocol: CompactString::const_new("openai.images"),
+        session_id: CompactString::from(format!("sess-{id}")),
+        no_queue: true,
+        requested_image_count: count,
+        ..Default::default()
+    }
+}
+
+fn text_req(id: &str) -> AcquireRequest {
+    AcquireRequest {
+        request_id: CompactString::from(id),
+        origin_pool_id: CompactString::const_new("__virtual_codex__"),
+        api_key_scope: test_scope(),
+        model: CompactString::const_new("gpt-6.3-astra"),
+        model_family: ModelFamily::Openai,
+        protocol: CompactString::const_new("openai.responses"),
+        session_id: CompactString::from(format!("sess-{id}")),
+        no_queue: true,
+        requested_image_count: 0,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn global_daily_image_limit_caps_images_spills_to_peer_and_never_blocks_text() {
+    let now = 1_770_000_000_000u64;
+    let clock = Arc::new(ManualClock::new(now));
+    let n1 = codex_node("v1", Some("openai:acct1"), None);
+    let n2 = codex_node("v2", Some("openai:acct2"), None);
+    let eng = boot_engine(clock.clone(), 2, vec![n1, n2], vec![]);
+
+    // 4 single-image requests fill both accounts (2 + 2 = 4).
+    let mut picked_v1 = 0u32;
+    let mut picked_v2 = 0u32;
+    for i in 0..4 {
+        let resp = eng
+            .acquire(image_req(&format!("img-{i}"), 1))
+            .await
+            .expect("image within 2+2 total budget must succeed");
+        if resp.selected_node.node_id == "v1" {
+            picked_v1 += 1;
+        } else {
+            picked_v2 += 1;
+        }
+        eng.commit(CommitRequest {
+            lease_id: resp.lease_id.clone(),
+        });
+        eng.release(ReleaseRequest {
+            lease_id: resp.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+    }
+    assert_eq!(picked_v1, 2);
+    assert_eq!(picked_v2, 2);
+
+    // 5th image request is rejected with daily_image_limit details on both nodes.
+    let err = eng
+        .acquire(image_req("img-5", 1))
+        .await
+        .expect_err("5th image must be rejected once both accounts hit 2/2");
+    match err {
+        ScheduleError::PoolExhausted { explain, .. } => {
+            assert_eq!(explain.excluded.len(), 2);
+            assert!(
+                explain
+                    .excluded
+                    .iter()
+                    .all(|e| e.reason == ExcludeReason::QuotaExhausted
+                        && e.detail.contains("daily_image_limit=2/2")),
+                "expected daily_image_limit=2/2 exclusions, got {:?}",
+                explain.excluded
+            );
+        }
+        other => panic!("expected NoCandidate, got {other:?}"),
+    }
+
+    // Normal text/coding traffic on the same accounts MUST remain completely unaffected!
+    let text_ok = eng
+        .acquire(text_req("txt-1"))
+        .await
+        .expect("text request must bypass daily_image_limit even when image quota is full");
+    eng.commit(CommitRequest {
+        lease_id: text_ok.lease_id.clone(),
+    });
+    eng.release(ReleaseRequest {
+        lease_id: text_ok.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        ..Default::default()
+    });
+
+    // Next UTC day resets budget and allows images again.
+    clock.advance_ms(86_400_000);
+    let next_day_ok = eng
+        .acquire(image_req("img-next-day", 1))
+        .await
+        .expect("next day rollover must reset daily image budget");
+    eng.commit(CommitRequest {
+        lease_id: next_day_ok.lease_id.clone(),
+    });
+    eng.release(ReleaseRequest {
+        lease_id: next_day_ok.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        ..Default::default()
+    });
+}
+
+#[tokio::test]
+async fn shared_account_slots_aggregate_and_per_slot_three_way_override_works() {
+    let now = 1_770_000_000_000u64;
+    let clock = Arc::new(ManualClock::new(now));
+
+    // v1 and v2 share `openai:shared` and inherit global limit = 2.
+    // v3 has explicit override `0` (unlimited) even though global limit = 2.
+    let n1 = codex_node("v1", Some("openai:shared"), None);
+    let n2 = codex_node("v2", Some("openai:shared"), None);
+    let n3 = codex_node("v3", Some("openai:vip"), Some(0));
+    let eng = boot_engine(clock, 2, vec![n1, n2, n3], vec![]);
+
+    // Exclude v3 first to verify v1+v2 share a single 2-image account budget.
+    for i in 0..2 {
+        let mut req = image_req(&format!("shared-{i}"), 1);
+        req.exclude_nodes.push(NodeKey::from("codex_vm:v3"));
+        let resp = eng
+            .acquire(req)
+            .await
+            .expect("first 2 images across shared account must succeed");
+        eng.commit(CommitRequest {
+            lease_id: resp.lease_id.clone(),
+        });
+        eng.release(ReleaseRequest {
+            lease_id: resp.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+    }
+    let mut third_shared = image_req("shared-3", 1);
+    third_shared
+        .exclude_nodes
+        .push(NodeKey::from("codex_vm:v3"));
+    assert!(
+        eng.acquire(third_shared).await.is_err(),
+        "3rd image across shared-account slots v1+v2 must be blocked at 2/2"
+    );
+
+    // Without excluding v3, unlimited override `Some(0)` keeps admitting images.
+    for i in 0..5 {
+        let resp = eng
+            .acquire(image_req(&format!("vip-{i}"), 1))
+            .await
+            .expect("v3 with daily_image_limit=0 override must be unlimited");
+        assert_eq!(resp.selected_node.node_id, "v3");
+        eng.commit(CommitRequest {
+            lease_id: resp.lease_id.clone(),
+        });
+        eng.release(ReleaseRequest {
+            lease_id: resp.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+    }
+}
+
+#[tokio::test]
+async fn atomic_concurrency_rollback_zero_commit_and_restart_hydration() {
+    let now = 1_770_000_000_000u64;
+    let clock = Arc::new(ManualClock::new(now));
+
+    // Global off (0), per-slot override = 5, hydrated from DB telemetry at 3 images already used.
+    let n1 = codex_node("v1", Some("openai:acct1"), Some(5));
+    let init_telem = vec![NodeTelemetryUpdate {
+        node_key: NodeKey::from("codex_vm:v1"),
+        daily_images_used: Some(3),
+        ..Default::default()
+    }];
+    let eng = boot_engine(clock, 0, vec![n1], init_telem);
+
+    // Multi-image request asking for 3 images exceeds remaining 2 (3 + 3 > 5).
+    assert!(
+        eng.acquire(image_req("too-big", 3)).await.is_err(),
+        "n=3 must not fit when 3/5 already used"
+    );
+
+    // Failed attempt (released without commit) must roll back and NOT burn quota.
+    let failed = eng
+        .acquire(image_req("will-fail", 2))
+        .await
+        .expect("n=2 fits in remaining 2");
+    eng.release(ReleaseRequest {
+        lease_id: failed.lease_id,
+        outcome: ReleaseOutcome::Aborted,
+        ..Default::default()
+    });
+    assert_eq!(
+        eng.daily_image_counts("openai:acct1", "codex_vm:v1", "UTC", now),
+        (3, 0)
+    );
+
+    // Non-failoverable 400 committed with actual=0 must NOT burn quota either.
+    let rejected_400 = eng
+        .acquire(image_req("bad-prompt", 1))
+        .await
+        .expect("n=1 fits after rollback");
+    eng.commit_with_images(rejected_400.lease_id.clone(), Some(0));
+    eng.release(ReleaseRequest {
+        lease_id: rejected_400.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        ..Default::default()
+    });
+    assert_eq!(
+        eng.daily_image_counts("openai:acct1", "codex_vm:v1", "UTC", now),
+        (3, 0)
+    );
+
+    // Concurrent race: 8 tasks race for 1 image each when only 2 remain -> EXACTLY 2 admitted!
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let e = Arc::clone(&eng);
+        handles.push(tokio::spawn(async move {
+            e.acquire(image_req(&format!("race-{i}"), 1)).await
+        }));
+    }
+    let mut winners = Vec::new();
+    for h in handles {
+        if let Ok(Ok(resp)) = h.await {
+            winners.push(resp);
+        }
+    }
+    assert_eq!(
+        winners.len(),
+        2,
+        "atomic daily_image_limit must admit EXACTLY 2 of 8 racing image requests"
+    );
+    for w in winners {
+        eng.commit(CommitRequest {
+            lease_id: w.lease_id.clone(),
+        });
+        eng.release(ReleaseRequest {
+            lease_id: w.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+    }
+    assert_eq!(
+        eng.daily_image_counts("openai:acct1", "codex_vm:v1", "UTC", now),
+        (5, 0)
+    );
+
+    // Admin diagnostic pin bypasses daily_image_limit.
+    let mut admin = image_req("admin-diag", 1);
+    admin.is_admin_diagnostic = true;
+    admin.pin_node_key = Some(NodeKey::from("codex_vm:v1"));
+    let admin_ok = eng
+        .acquire(admin)
+        .await
+        .expect("admin diagnostic pin must bypass daily_image_limit");
+    eng.release(ReleaseRequest {
+        lease_id: admin_ok.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        ..Default::default()
+    });
+}

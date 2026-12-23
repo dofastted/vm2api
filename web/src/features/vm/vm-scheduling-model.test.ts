@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import type { Vm } from '@/types/panel-vm'
-import { draftOf, patchOf } from './vm-scheduling-model'
+import { draftOf, fmtQuota, patchOf } from './vm-scheduling-model'
 
 it('edits only supported Codex windows and clears the final override', () => {
   const vm = {
@@ -17,4 +17,25 @@ it('edits only supported Codex windows and clears the final override', () => {
   vm.quota_override = { limit_7d: 0.8 }
   draft.quota.limit_7d.own = false
   expect(patchOf(vm, draft).quota_override).toBeNull()
+})
+
+it('handles 3-way Codex daily_image_limit override (inherit vs 0 unlimited vs cap)', () => {
+  expect(fmtQuota('daily_image_limit', 0)).toBe('不限')
+  expect(fmtQuota('daily_image_limit', 15)).toBe('15 张/天')
+  const vm = {
+    id: 'slot-img',
+    platform: 'openai',
+    family: 'codex',
+    openai_quota_inherited: {
+      limit_5h: 0.95,
+      limit_7d: 0.95,
+      daily_image_limit: 20,
+    },
+  } as Vm
+  const draft = draftOf(vm)
+  expect(draft.quota.daily_image_limit).toEqual({ own: false, value: 20 })
+  draft.quota.daily_image_limit = { own: true, value: 0 }
+  expect(patchOf(vm, draft).quota_override).toEqual({ daily_image_limit: 0 })
+  draft.quota.daily_image_limit = { own: true, value: 12 }
+  expect(patchOf(vm, draft).quota_override).toEqual({ daily_image_limit: 12 })
 })

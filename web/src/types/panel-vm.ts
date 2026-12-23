@@ -956,7 +956,10 @@ export type Vm = {
   quota_policy?: VmQuotaView | null
   /** 不含覆盖、按全局分档算出的配额，供「跟随全局」展示。 */
   quota_inherited?: VmQuotaView | null
-  openai_quota_inherited?: Pick<VmQuotaView, 'limit_5h' | 'limit_7d'>
+  openai_quota_inherited?: Pick<
+    VmQuotaView,
+    'limit_5h' | 'limit_7d' | 'daily_image_limit'
+  >
   /** 单账号每日新建主会话闸门实时状态（仅 Claude 槽；Codex 为 null）。 */
   daily_sessions?: VmDailySessionsView | null
   /** OpenAI 的生效额度与限制原因；不包含 Claude 分档/weekly split。 */
@@ -1436,14 +1439,18 @@ export type VmQuotaView = {
   weekly_split: boolean
   /** 每日新建主会话上限；0 = 不限。 */
   daily_session_limit?: number
+  /** OpenAI 槽每日最多生成图片张数；0 = 不限。 */
+  daily_image_limit?: number
 }
 
 export type VmQuotaOverride = Omit<
   Partial<VmQuotaView>,
-  'daily_session_limit'
+  'daily_session_limit' | 'daily_image_limit'
 > & {
   /** null / 缺省 = 跟随全局分档；0 = 本槽覆盖不限；正整数 = 本槽每日上限。 */
   daily_session_limit?: number | null
+  /** null / 缺省 = 跟随全局；0 = 本槽覆盖不限；正整数 = 本槽每日生图上限。 */
+  daily_image_limit?: number | null
 }
 
 /** 单槽工作时段（`vm.policy.active_hours`）。start 晚于 end = 跨夜班次。 */
@@ -1473,6 +1480,7 @@ export type VmSchedulingInherited = {
 export type OpenAIQuotaPolicy = {
   new_session_ratio?: number
   daily_session_limit?: number
+  daily_image_limit?: number
   limit_5h: number
   limit_7d: number
   max_concurrency: number

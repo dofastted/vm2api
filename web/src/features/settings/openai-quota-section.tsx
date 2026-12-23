@@ -91,6 +91,17 @@ function OpenAIGates({
         fallback={0}
         onChange={(daily_session_limit) => onChange({ daily_session_limit })}
       />
+      <StepperSetting
+        id='openai-daily-image-limit'
+        label='每日生图上限'
+        desc='按账号统计每日最多生成图片张数，跨槽共享；达上限后仅跳过生图请求，不影响正常文本对话。0 关闭；支持单槽覆盖。'
+        value={policy.daily_image_limit ?? 0}
+        min={0}
+        max={100000}
+        unit='张/天'
+        fallback={0}
+        onChange={(daily_image_limit) => onChange({ daily_image_limit })}
+      />
       <p className='rounded-md border bg-muted/30 px-3 py-2 text-xs leading-5 text-muted-foreground'>
         本地闸线只提前停止普通准入，不能解除上游硬限制；缺少或过期的用量数据显示为未知。
       </p>
@@ -199,6 +210,9 @@ export function OpenaiQuotaSection({
         ...(draft.daily_session_limit != null
           ? { daily_session_limit: draft.daily_session_limit }
           : {}),
+        ...(draft.daily_image_limit != null
+          ? { daily_image_limit: draft.daily_image_limit }
+          : {}),
       })
     } else if (dialog === 'rpm') {
       onChange({ max_rpm: draft.max_rpm })
@@ -231,7 +245,9 @@ export function OpenaiQuotaSection({
             title='配额闸线'
             value={`${Math.round(effective.limit_5h * 100)}% / ${Math.round(effective.limit_7d * 100)}%`}
             desc={
-              effective.new_session_ratio || effective.daily_session_limit
+              effective.new_session_ratio ||
+              effective.daily_session_limit ||
+              effective.daily_image_limit
                 ? [
                     '5h / 7d 停用',
                     effective.new_session_ratio
@@ -240,6 +256,9 @@ export function OpenaiQuotaSection({
                       : '',
                     effective.daily_session_limit
                       ? '每日新会话 ' + effective.daily_session_limit + ' 个'
+                      : '',
+                    effective.daily_image_limit
+                      ? '每日生图 ' + effective.daily_image_limit + ' 张'
                       : '',
                   ]
                     .filter(Boolean)

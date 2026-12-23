@@ -535,6 +535,74 @@ impl SchedulerPersistenceStore {
         Ok(out)
     }
 
+    /// Today's successful Codex image generation counts per `vm_id` from `usage_logs`
+    /// starting at `day_start_iso` (UTC RFC3339 start of the gate's reset-timezone day).
+    pub async fn load_topology_codex_daily_images_used(
+        &self,
+        day_start_iso: &str,
+    ) -> Result<HashMap<String, u32>, StoreError> {
+        let trimmed = day_start_iso.trim();
+        if trimmed.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let client = self.topology_client().await?;
+        let rows = match client
+            .query(TOPOLOGY_CODEX_DAILY_IMAGES_USED_SQL, &[&trimmed])
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e)
+                if e.as_db_error()
+                    .is_some_and(|db| db.code().code() == "42P01") =>
+            {
+                return Ok(HashMap::new());
+            }
+            Err(e)
+                if e.as_db_error()
+                    .is_some_and(|db| db.code().code() == "42703") =>
+            {
+                // Older schema without `image_billing_snapshot`: fall back to row count.
+                match client
+                    .query(TOPOLOGY_CODEX_DAILY_IMAGES_USED_FALLBACK_SQL, &[&trimmed])
+                    .await
+                {
+                    Ok(rows) => rows,
+                    Err(e2)
+                        if e2
+                            .as_db_error()
+                            .is_some_and(|db| matches!(db.code().code(), "42P01" | "42703")) =>
+                    {
+                        return Ok(HashMap::new());
+                    }
+                    Err(e2) => {
+                        return Err(StoreError::Database(
+                            e2.as_db_error()
+                                .map(|db| db.to_string())
+                                .unwrap_or_else(|| e2.to_string()),
+                        ));
+                    }
+                }
+            }
+            Err(e) => {
+                return Err(StoreError::Database(
+                    e.as_db_error()
+                        .map(|db| db.to_string())
+                        .unwrap_or_else(|| e.to_string()),
+                ));
+            }
+        };
+        let mut out = HashMap::with_capacity(rows.len());
+        for row in rows {
+            if let (Ok(vm_id), Ok(used)) = (row.try_get::<_, String>(0), row.try_get::<_, i64>(1)) {
+                let k = vm_id.trim();
+                if !k.is_empty() && used > 0 {
+                    out.insert(k.to_owned(), (used as u64).min(u32::MAX as u64) as u32);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Registered cluster node IDs (`cluster_nodes.id`) for offline detection when live
     /// `ClusterManager` state (`live_sources`) is not attached.
     ///
@@ -822,6 +890,33 @@ const TOPOLOGY_DAILY_SESSIONS_USED_SQL: &str =
      WHERE platform IN ('anthropic', 'openai') AND day_key = $1
      GROUP BY account_key";
 
+const TOPOLOGY_CODEX_DAILY_IMAGES_USED_SQL: &str = "SELECT vm_id,
+            SUM(
+                CASE
+                    WHEN image_billing_snapshot IS NOT NULL
+                     AND (image_billing_snapshot->>'count') ~ '^[0-9]+$'
+                     AND (image_billing_snapshot->>'count')::int > 0
+                    THEN (image_billing_snapshot->>'count')::bigint
+                    ELSE 1
+                END
+            )::bigint AS used
+     FROM usage_logs
+     WHERE protocol = 'openai.images'
+       AND status >= 200 AND status < 300
+       AND via LIKE 'codex%'
+       AND vm_id IS NOT NULL AND vm_id <> ''
+       AND created_at >= $1
+     GROUP BY vm_id";
+
+const TOPOLOGY_CODEX_DAILY_IMAGES_USED_FALLBACK_SQL: &str = "SELECT vm_id, COUNT(*)::bigint AS used
+     FROM usage_logs
+     WHERE protocol = 'openai.images'
+       AND status >= 200 AND status < 300
+       AND via LIKE 'codex%'
+       AND vm_id IS NOT NULL AND vm_id <> ''
+       AND created_at >= $1
+     GROUP BY vm_id";
+
 #[cfg(test)]
 mod daily_sessions_sql_tests {
     use super::TOPOLOGY_DAILY_SESSIONS_USED_SQL;
@@ -840,5 +935,13 @@ mod daily_sessions_sql_tests {
         assert!(TOPOLOGY_DAILY_SESSIONS_USED_SQL.contains("'anthropic'"));
         assert!(TOPOLOGY_DAILY_SESSIONS_USED_SQL.contains("'openai'"));
         assert!(!TOPOLOGY_DAILY_SESSIONS_USED_SQL.contains("platform = 'anthropic'"));
+    }
+
+    #[test]
+    fn topology_codex_daily_images_sql_scopes_successful_codex_image_rows() {
+        assert!(super::TOPOLOGY_CODEX_DAILY_IMAGES_USED_SQL.contains("protocol = 'openai.images'"));
+        assert!(super::TOPOLOGY_CODEX_DAILY_IMAGES_USED_SQL.contains("via LIKE 'codex%'"));
+        assert!(super::TOPOLOGY_CODEX_DAILY_IMAGES_USED_SQL.contains("status >= 200"));
+        assert!(super::TOPOLOGY_CODEX_DAILY_IMAGES_USED_FALLBACK_SQL.contains("COUNT(*)"));
     }
 }

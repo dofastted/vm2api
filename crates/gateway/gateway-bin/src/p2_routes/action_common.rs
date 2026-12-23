@@ -540,6 +540,16 @@ pub(super) fn resolve_action_session_identity(
     (session_id, is_ephemeral_probe)
 }
 
+pub(super) fn requested_image_count_for_action(protocol: &str, body: Option<&Value>) -> u32 {
+    if protocol != "openai.images" {
+        return 0;
+    }
+    body.and_then(|b| b.get("n"))
+        .and_then(Value::as_u64)
+        .map(|n| n.clamp(1, 100) as u32)
+        .unwrap_or(1)
+}
+
 pub(crate) fn build_action_acquire_request(
     dp: &GatewayDataPlane,
     api_key: &ApiKeyAuthRecord,
@@ -658,6 +668,7 @@ pub(crate) fn build_action_acquire_request(
         model_group: None,
         bypass_model_group_quota: false,
         max_wait_ms,
+        requested_image_count: requested_image_count_for_action(protocol, codex_body),
         ..Default::default()
     })
 }

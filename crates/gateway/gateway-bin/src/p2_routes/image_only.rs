@@ -397,7 +397,7 @@ impl ImageRequest {
             self.render(payload, count)?
         };
         bill.check_budget(boundaries.len() as u32)?;
-        lease.commit();
+        lease.commit_images(boundaries.len() as u32);
         lease.release_ok(None, None, None);
         let bytes = bill.track(&connection, data, boundaries, deadline);
         let mut response = Response::new(Body::from(bytes));

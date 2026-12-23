@@ -2,6 +2,7 @@ use super::{InflightCasGuard, SchedulerEngine, SelectionProbeBudget};
 use crate::account_cap::AccountConcurrency;
 use crate::admission::{self, AdmittedCandidate};
 use crate::daily_gate::{DailySessionLedger, SessionGateLimits};
+use crate::daily_image_gate::DailyImageLedger;
 use crate::node_state::NodeRuntimeState;
 use crate::pool_queue::ReservedSlot;
 use crate::snapshot::IndexedSnapshot;
@@ -576,6 +577,7 @@ impl SchedulerEngine {
                         continuing_known_session,
                         continuing_own_session,
                         None, // Daily ledger verified right after releasing `st` lock (no nesting!)
+                        None, // Daily image ledger verified right after releasing `st` lock (no nesting!)
                         Some(&self.account_caps),
                         now,
                     );
@@ -717,6 +719,12 @@ impl SchedulerEngine {
                 }
             };
             let node_daily_used = st.daily_sessions_used;
+            let daily_image_limit = DailyImageLedger::resolve_limit(
+                &snap.raw.codex_quota,
+                node,
+                effective_override.as_ref(),
+            );
+            let node_daily_images_used = st.daily_images_used;
 
             let lease_id = if dry_run {
                 CompactString::const_new("dry_run")
@@ -759,7 +767,16 @@ impl SchedulerEngine {
                 st.sync_fast(&rt.fast);
                 id
             };
-            (lease_id, (daily_limit, node_daily_used), root_online)
+            (
+                lease_id,
+                (
+                    daily_limit,
+                    node_daily_used,
+                    daily_image_limit,
+                    node_daily_images_used,
+                ),
+                root_online,
+            )
         }; // `NodeMutable` lock released!
 
         // Disarm the raw CAS guard now that `st` and `rt.fast` are in lockstep;
@@ -775,7 +792,8 @@ impl SchedulerEngine {
         }
 
         // 2. Atomic daily session creation gate check/reservation (outside `NodeMutable` lock!)
-        let (daily_limit, node_daily_used) = daily_check_info;
+        let (daily_limit, node_daily_used, daily_image_limit, node_daily_images_used) =
+            daily_check_info;
         let mut reserved_daily_account: Option<CompactString> = None;
         if !daily_limit.is_off() {
             let tz = snap
@@ -854,6 +872,63 @@ impl SchedulerEngine {
             }
         }
 
+        // 2b. Atomic daily image generation quota gate (Codex only, outside `NodeMutable` lock!)
+        let mut reserved_daily_image_account: Option<CompactString> = None;
+        if daily_image_limit > 0 && req.requested_image_count > 0 {
+            let tz = snap
+                .raw
+                .anthropic_quota
+                .as_ref()
+                .map(|p| p.quota.daily_session_gate.reset_timezone.as_str())
+                .unwrap_or("UTC");
+            let acc_key = DailyImageLedger::account_key(node);
+            let exempt = is_admin_pin || req.is_admin_diagnostic;
+            let ok = if dry_run {
+                self.daily_image_ledger.is_available(
+                    &acc_key,
+                    daily_image_limit,
+                    node_daily_images_used,
+                    req.requested_image_count,
+                    exempt,
+                    tz,
+                    now,
+                )
+            } else {
+                let res = self.daily_image_ledger.try_reserve(
+                    &acc_key,
+                    daily_image_limit,
+                    node_daily_images_used,
+                    &lease_id,
+                    req.requested_image_count,
+                    exempt,
+                    tz,
+                    now,
+                );
+                if res && !exempt {
+                    reserved_daily_image_account = Some(acc_key);
+                }
+                res
+            };
+            if !ok {
+                if !dry_run {
+                    if let Some(daily_acc) = reserved_daily_account.as_deref() {
+                        self.daily_ledger.rollback(daily_acc, &lease_id);
+                    }
+                    self.rollback_node_slot_raw(
+                        rt,
+                        &lease_id,
+                        session_key,
+                        parent_key.as_ref(),
+                        req.is_ephemeral_probe,
+                        is_probe_one,
+                        reserved_account_key.as_ref(),
+                    );
+                    Self::undo_ban_probe_claim(rt, &lease_id);
+                }
+                return None;
+            }
+        }
+
         if let Some(mut claim) = pool_probe_claim.take() {
             claim.disarm();
         }
@@ -875,6 +950,7 @@ impl SchedulerEngine {
             parent_session_key: parent_key,
             ancestors,
             daily_account_key: reserved_daily_account,
+            daily_image_account_key: reserved_daily_image_account,
             account_key: reserved_account_key,
             reserved_at_ms: now,
         })
@@ -957,6 +1033,9 @@ impl SchedulerEngine {
     pub(super) fn rollback_reserved_slot(&self, slot: &ReservedSlot) {
         if let Some(acc_key) = slot.daily_account_key.as_deref() {
             self.daily_ledger.rollback(acc_key, &slot.lease_id);
+        }
+        if let Some(acc_key) = slot.daily_image_account_key.as_deref() {
+            self.daily_image_ledger.rollback(acc_key, &slot.lease_id);
         }
         if let Some(rt) = self.nodes.get(&slot.node_key) {
             self.rollback_node_slot_raw(

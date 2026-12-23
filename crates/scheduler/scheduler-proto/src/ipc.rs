@@ -204,6 +204,8 @@ pub struct NodeTelemetryUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daily_sessions_used: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_images_used: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_ready: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crag_license_ok: Option<bool>,
@@ -539,6 +541,15 @@ pub struct AcquireRequest {
     /// enqueue buffer, and pool/recovery queue waits so scheduling never outlives the caller).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_wait_ms: Option<u64>,
+    /// Number of generated images requested by this call (`0` for non-image requests).
+    /// When `> 0`, Codex nodes with an active `daily_image_limit` check and reserve this count
+    /// atomically against their per-account daily image ledger without affecting text requests.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub requested_image_count: u32,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 impl Default for AcquireRequest {
@@ -583,6 +594,7 @@ impl Default for AcquireRequest {
             model_group: None,
             bypass_model_group_quota: false,
             max_wait_ms: None,
+            requested_image_count: 0,
         }
     }
 }
