@@ -1,0 +1,576 @@
+//! `SlotCmd::Maintain`: what it writes, in which order it touches the runner and the disk, and
+//! what it must leave alone.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use vm2_slot::env::SlotEnv;
+use vm2_slot::exit_control::{BootKind, ControlError, ExitAudit};
+use vm2_slot::jscompat_local::json::{self as jsjson, JsObject, JsValue};
+use vm2_slot::json_bridge::from_serde;
+use vm2_slot::lifecycle::ports::MaintainPort;
+use vm2_slot::lifecycle::remove::IdentitySource;
+use vm2_slot::lifecycle::{
+    Boot, BoxFut, CredentialPort, Deps, Destroy, Diagnosis, ExitPort, Halt, LifecycleSink,
+    PanelPort, Reloaded, SchedulerPort, SlotCmd, SlotLifecycle, SlotRuntime, StartOpts, StepError,
+    VmPgMirror, WatchdogPort,
+};
+use vm2_slot::maintain::{ContainerFacts, Options, normalize_components};
+use vm2_slot::naming::InspectInfo;
+use vm2_slot::recreate::InspectedContainer;
+use vm2_slot::trash::SlotTrash;
+use vm2_slot::util::{Clock, FixedClock};
+use vm2_slot::vm_file::{Patch, VmStore};
+
+const GIB: u64 = 1 << 30;
+const ID: &str = "vm-a-01";
+
+/// What the fake host did, in order.
+type Log = Arc<Mutex<Vec<String>>>;
+
+struct Host {
+    log: Log,
+    root: PathBuf,
+    running: Mutex<bool>,
+    start_ok: bool,
+    resize_ok: bool,
+    /// The runner expands `slot-state.ext4` while booting (as `kin-kvm-entry` does).
+    boot_expands: bool,
+    /// An operator write landing while the slot is stopped for maintenance.
+    during_stop: Mutex<Option<Arc<VmStore>>>,
+}
+
+impl Host {
+    fn note(&self, what: impl Into<String>) {
+        self.log.lock().unwrap().push(what.into());
+    }
+
+    fn kvm(&self, file: &str) -> PathBuf {
+        self.root.join("vms").join(ID).join("kvm").join(file)
+    }
+}
+
+impl SlotRuntime for Host {
+    fn start_ready<'a>(&'a self, vm: &'a JsObject, opts: StartOpts) -> BoxFut<'a, Boot> {
+        Box::pin(async move {
+            let disk = vm
+                .get("machine")
+                .and_then(|m| m.get("disk_gb"))
+                .and_then(JsValue::as_f64)
+                .unwrap_or(0.0) as u64;
+            self.note(format!("start disk_gb={disk} recreate={}", opts.recreate));
+            if self.boot_expands && self.start_ok {
+                let img = fs::File::options()
+                    .write(true)
+                    .open(self.kvm("slot-state.ext4"))
+                    .unwrap();
+                img.set_len(disk * GIB).unwrap();
+            }
+            *self.running.lock().unwrap() = self.start_ok;
+            Boot {
+                ok: self.start_ok,
+                error: (!self.start_ok).then(|| "boot refused".into()),
+                ..Boot::default()
+            }
+        })
+    }
+
+    fn stop<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Halt> {
+        Box::pin(async move {
+            self.note("stop");
+            *self.running.lock().unwrap() = false;
+            if let Some(store) = self.during_stop.lock().unwrap().take() {
+                store
+                    .patch(ID, |r| {
+                        r.set("name", "renamed during maintenance");
+                        Patch::Mutated
+                    })
+                    .unwrap();
+            }
+            Halt {
+                ok: true,
+                action: "stopped".into(),
+                ..Halt::default()
+            }
+        })
+    }
+
+    fn reload<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Reloaded> {
+        Box::pin(async { Reloaded::default() })
+    }
+    fn destroy<'a>(&'a self, _vm: &'a JsObject, _reclaim: bool) -> BoxFut<'a, Destroy> {
+        Box::pin(async { Destroy::default() })
+    }
+    fn diagnose<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Diagnosis> {
+        Box::pin(async {
+            Diagnosis {
+                ok: true,
+                checks: vec![],
+                raw: JsValue::Null,
+            }
+        })
+    }
+    fn seed_fresh_home<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Result<(), StepError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn check_crag_license(&self, _vm: &JsObject) -> Result<(), StepError> {
+        Ok(())
+    }
+    fn fill_timezone<'a>(&'a self, _vm_id: &'a str) -> BoxFut<'a, ()> {
+        Box::pin(async {})
+    }
+    fn wait_drained<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Result<(), StepError>> {
+        Box::pin(async move {
+            self.note("drain");
+            Ok(())
+        })
+    }
+    fn maintain(&self) -> Option<&dyn MaintainPort> {
+        Some(self)
+    }
+}
+
+impl MaintainPort for Host {
+    fn routing(&self) -> JsValue {
+        from_serde(&serde_json::json!({ "vm": { "disk_gb": 1 } }))
+    }
+    fn container<'a>(
+        &'a self,
+        _vm: &'a JsObject,
+    ) -> BoxFut<'a, Result<Option<ContainerFacts>, String>> {
+        Box::pin(async move {
+            let running = *self.running.lock().unwrap();
+            Ok(Some(ContainerFacts {
+                inspected: InspectedContainer {
+                    info: InspectInfo {
+                        name: ID.into(),
+                        running,
+                        restarting: false,
+                        pid: 0.0,
+                        ip: None,
+                        network_mode: None,
+                        started_at: None,
+                        image: Some("runner".into()),
+                        image_id: None,
+                        hostname: None,
+                        runtime: Some("kvm".into()),
+                        role: None,
+                        restart_policy: None,
+                        security_opts: JsValue::Null,
+                        init: false,
+                    },
+                    env: None,
+                    mounts: None,
+                },
+                target_image_id: None,
+            }))
+        })
+    }
+    fn guest_df<'a>(&'a self, _vm: &'a JsObject, _path: &'a str) -> BoxFut<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+    fn resize_overlay<'a>(
+        &'a self,
+        _vm: &'a JsObject,
+        target_gb: u64,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.note(format!("resize {target_gb}G"));
+            if self.resize_ok {
+                Ok(())
+            } else {
+                Err("qemu-img resize failed (exit=1)".into())
+            }
+        })
+    }
+    fn wrap_cli_missing(&self, _vm: &JsObject) -> bool {
+        false
+    }
+    fn materialize_wrap_cli(&self, _vm: &JsObject) -> Result<(), String> {
+        Ok(())
+    }
+    fn expand_wait(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+}
+
+struct Nop;
+impl ExitPort for Nop {
+    fn boot(
+        &self,
+        _vm_id: &str,
+        _kind: BootKind,
+        _owner: Option<&str>,
+    ) -> Result<Option<ExitAudit>, ControlError> {
+        Ok(None)
+    }
+    fn create_exit(
+        &self,
+        _vm_id: &str,
+        _owner: Option<&str>,
+    ) -> Result<Option<ExitAudit>, ControlError> {
+        Ok(None)
+    }
+    fn slot_deleted(&self, _vm_id: &str) {}
+    fn release_create(&self, _vm_id: &str) {}
+}
+impl VmPgMirror for Nop {
+    fn upsert<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn delete<'a>(&'a self, _vm_id: &'a str) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+impl LifecycleSink for Nop {
+    fn record_event(&self, _event: JsObject) {}
+    fn credential_state_change(&self, _event: JsObject) {}
+    fn credential_ended(&self, _event: JsObject) {}
+}
+impl SchedulerPort for Nop {
+    fn unrest_node(&self, _node_key: &str) {}
+    fn notify_capacity(&self, _key: &str) {}
+    fn delete_sticky(&self, _node_type: &str, _node_id: &str) {}
+    fn mark_slot_inactive(&self, _vm_id: &str, _provider: &str) {}
+    fn reset_session_state(&self, _vm_id: &str, _account_id: Option<&str>, _epoch: Option<f64>) {}
+}
+impl WatchdogPort for Nop {
+    fn hold(&self, _vm_id: &str, _tag: &str) {}
+    fn release(&self, _vm_id: &str, _tag: &str) {}
+    fn reset(&self, _vm_id: &str) -> bool {
+        false
+    }
+    fn release_install_hold(&self, _vm_id: &str) {}
+}
+impl CredentialPort for Nop {
+    fn has_schedulable_credential(&self, _vm: &JsObject) -> bool {
+        true
+    }
+    fn invalidate_live_cache(&self) {}
+}
+impl PanelPort for Nop {
+    fn supplier_tag_remove(&self, _vm_id: &str) {}
+    fn test_schedule_remove(&self, _vm_id: &str) {}
+    fn active_cleared(&self) {}
+}
+impl IdentitySource for Nop {
+    fn computer_pack(&self, _prev: &JsObject) -> Result<JsObject, StepError> {
+        Ok(JsObject::new())
+    }
+    fn regenerate_machine(&self, _machine: Option<&JsObject>) -> JsObject {
+        JsObject::new()
+    }
+    fn project_profile(&self, _profile: &JsObject, fingerprint: &JsObject) -> JsObject {
+        fingerprint.clone()
+    }
+    fn rotate_machine_profile(
+        &self,
+        _prev: &JsObject,
+        _reseed_nonce: &str,
+        _timezone: &JsValue,
+        _locale: Option<&JsValue>,
+    ) -> JsObject {
+        JsObject::new()
+    }
+    fn nonce_hex(&self) -> String {
+        "0123456789abcdef".into()
+    }
+}
+
+struct Fixture {
+    root: PathBuf,
+    store: Arc<VmStore>,
+    host: Arc<Host>,
+    lc: Arc<SlotLifecycle>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+struct Setup {
+    custom: bool,
+    running: bool,
+    start_ok: bool,
+    resize_ok: bool,
+    boot_expands: bool,
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        Self {
+            custom: false,
+            running: true,
+            start_ok: true,
+            resize_ok: true,
+            boot_expands: true,
+        }
+    }
+}
+
+/// A legacy KVM slot with a 4G overlay (floor 10G), or a custom-erofs one with a 1G state
+/// disk and `disk_gb` 2.
+fn fixture(tag: &str, setup: Setup) -> Fixture {
+    let root = std::env::temp_dir().join(format!("vm2-maintain-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let kvm = root.join("vms").join(ID).join("kvm");
+    fs::create_dir_all(&kvm).unwrap();
+    let mut record = serde_json::json!({
+        "id": ID,
+        "status": if setup.running { "running" } else { "stopped" },
+        "runtime": { "type": "kvm" },
+        "proxy_cli_enabled": false,
+        "schedule_off": true,
+        "schedule_off_reason": "manual",
+        "schedulable": false,
+        "auto_stop": { "at": "2030-01-01T00:00:00.000Z" },
+        "machine": {
+            "mac": "52:54:00:00:00:01",
+            "disk_serial": "serial-0001",
+            "smbios": { "manufacturer": "m", "product": "p", "family": "f" },
+        },
+    });
+    if setup.custom {
+        record["kernel"] = "crag-debian13".into();
+        record["machine"]["disk_gb"] = 2.into();
+        let img = fs::File::create(kvm.join("slot-state.ext4")).unwrap();
+        img.set_len(GIB).unwrap();
+    } else {
+        record["kernel"] = "debian-12".into();
+        record["machine"]["disk_gb"] = 4.into();
+        let mut header = vec![0u8; 72];
+        header[..4].copy_from_slice(b"QFI\xfb");
+        header[24..32].copy_from_slice(&(4 * GIB).to_be_bytes());
+        fs::write(kvm.join("disk.qcow2"), header).unwrap();
+        fs::write(kvm.join("overlay.size"), "4\n").unwrap();
+    }
+    fs::write(
+        root.join("vms").join(format!("{ID}.json")),
+        jsjson::stringify_pretty(&from_serde(&record)),
+    )
+    .unwrap();
+    let text = root.to_string_lossy().to_string();
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock(1_770_000_000_000));
+    let store = Arc::new(VmStore::new(text.clone(), clock.clone()));
+    let host = Arc::new(Host {
+        log: Log::default(),
+        root: root.clone(),
+        running: Mutex::new(setup.running),
+        start_ok: setup.start_ok,
+        resize_ok: setup.resize_ok,
+        boot_expands: setup.custom && setup.boot_expands,
+        during_stop: Mutex::new(None),
+    });
+    let nop = Arc::new(Nop);
+    let lc = SlotLifecycle::new(Deps {
+        project_root: text.clone(),
+        store: store.clone(),
+        trash: Arc::new(SlotTrash::new(text, clock.clone())),
+        runtime: host.clone(),
+        exit: nop.clone(),
+        mirror: nop.clone(),
+        events: nop.clone(),
+        scheduler: nop.clone(),
+        watchdog: nop.clone(),
+        credentials: nop.clone(),
+        panel: nop.clone(),
+        identity: nop,
+        clock,
+        env: SlotEnv::empty(),
+        recover_settle_ms: 0,
+        cluster: None,
+    });
+    Fixture {
+        root,
+        store,
+        host,
+        lc,
+    }
+}
+
+impl Fixture {
+    async fn maintain(&self, apply: bool) -> serde_json::Value {
+        let done = self
+            .lc
+            .execute(
+                ID,
+                SlotCmd::Maintain {
+                    options: Options {
+                        apply,
+                        components: normalize_components(None).unwrap(),
+                        disk_warn_pct: 80.0,
+                        no_resize: false,
+                        recreate_outdated: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        vm2_slot::json_bridge::to_serde(done.extra.get("item").unwrap())
+    }
+
+    fn record(&self) -> serde_json::Value {
+        vm2_slot::json_bridge::to_serde(&JsValue::Object(self.store.read(ID).unwrap().unwrap()))
+    }
+
+    fn log(&self) -> Vec<String> {
+        self.host.log.lock().unwrap().clone()
+    }
+
+    fn overlay_size(&self) -> String {
+        fs::read_to_string(self.host.kvm("overlay.size")).unwrap()
+    }
+
+    fn schedule(&self) -> serde_json::Value {
+        let r = self.record();
+        serde_json::json!([r["schedule_off"], r["schedule_off_reason"], r["auto_stop"]])
+    }
+}
+
+fn applied(item: &serde_json::Value) -> Vec<&str> {
+    item["applied_actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn preview_changes_neither_the_record_nor_the_runner() {
+    let f = fixture("preview", Setup::default());
+    let before = f.record();
+    let item = f.maintain(false).await;
+    assert_eq!(f.record(), before);
+    assert!(f.log().is_empty());
+    assert_eq!(item["disk"]["target_gb"], 10);
+    assert_eq!(
+        item["planned_actions"],
+        serde_json::json!(["fix_disk_gb_config", "resize_qcow2"])
+    );
+}
+
+#[tokio::test]
+async fn legacy_resize_keeps_schedule_switches_and_concurrent_writes() {
+    let f = fixture("qcow2", Setup::default());
+    let schedule = f.schedule();
+    *f.host.during_stop.lock().unwrap() = Some(f.store.clone());
+    let item = f.maintain(true).await;
+    assert_eq!(item["ok"], true, "{item}");
+    assert_eq!(
+        f.log(),
+        [
+            "drain",
+            "stop",
+            "resize 10G",
+            "start disk_gb=10 recreate=false"
+        ]
+    );
+    assert_eq!(f.overlay_size(), "10\n");
+    assert_eq!(f.schedule(), schedule);
+    let record = f.record();
+    assert_eq!(record["machine"]["disk_gb"], 10);
+    assert_eq!(record["name"], "renamed during maintenance");
+    assert_eq!(record["schedule_hold"], serde_json::Value::Null);
+    assert!(applied(&item).contains(&"resize_qcow2"));
+}
+
+#[tokio::test]
+async fn failed_qcow2_resize_keeps_overlay_size_and_boots_the_slot_again() {
+    let f = fixture(
+        "qcow2-fail",
+        Setup {
+            resize_ok: false,
+            ..Setup::default()
+        },
+    );
+    let item = f.maintain(true).await;
+    assert_eq!(item["ok"], false);
+    assert_eq!(f.overlay_size(), "4\n");
+    assert_eq!(
+        f.log(),
+        [
+            "drain",
+            "stop",
+            "resize 10G",
+            "start disk_gb=10 recreate=false"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn stopped_legacy_slot_is_resized_and_stays_stopped() {
+    let f = fixture(
+        "qcow2-stopped",
+        Setup {
+            running: false,
+            ..Setup::default()
+        },
+    );
+    let item = f.maintain(true).await;
+    assert_eq!(f.log(), ["drain", "resize 10G"]);
+    assert_eq!(f.overlay_size(), "10\n");
+    assert_eq!(f.record()["status"], "stopped");
+    assert!(applied(&item).contains(&"resize_qcow2"));
+}
+
+#[tokio::test]
+async fn custom_resize_writes_disk_gb_before_the_boot() {
+    let f = fixture(
+        "ext4",
+        Setup {
+            custom: true,
+            ..Setup::default()
+        },
+    );
+    let schedule = f.schedule();
+    let item = f.maintain(true).await;
+    assert_eq!(item["ok"], true, "{item}");
+    assert_eq!(f.log(), ["drain", "stop", "start disk_gb=2 recreate=false"]);
+    assert_eq!(f.schedule(), schedule);
+    assert!(applied(&item).contains(&"resize_state_ext4"));
+}
+
+#[tokio::test]
+async fn stopped_custom_slot_is_deferred_to_its_next_start() {
+    let f = fixture(
+        "ext4-stopped",
+        Setup {
+            custom: true,
+            running: false,
+            ..Setup::default()
+        },
+    );
+    let item = f.maintain(true).await;
+    assert!(f.log().is_empty());
+    assert_eq!(item["deferred"], true);
+}
+
+#[tokio::test]
+async fn unconfirmed_expansion_is_reported_and_a_rerun_boots_the_slot_again() {
+    let f = fixture(
+        "ext4-pending",
+        Setup {
+            custom: true,
+            boot_expands: false,
+            ..Setup::default()
+        },
+    );
+    fs::write(f.host.kvm("slot-state.ext4.resize-pending"), "x").unwrap();
+    let item = f.maintain(true).await;
+    assert_eq!(item["ok"], false);
+    let error = item["error"].as_str().unwrap();
+    assert!(
+        error.contains("data is kept") && error.contains("--ids=vm-a-01"),
+        "{error}"
+    );
+
+    // The runner died: the record still says running, so the rerun boots it again.
+    *f.host.running.lock().unwrap() = false;
+    f.host.log.lock().unwrap().clear();
+    f.maintain(true).await;
+    assert_eq!(f.log(), ["drain", "start disk_gb=2 recreate=false"]);
+}

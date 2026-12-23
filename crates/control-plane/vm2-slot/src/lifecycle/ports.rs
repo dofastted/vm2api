@@ -18,6 +18,7 @@ use std::pin::Pin;
 
 use crate::exit_control::{BootKind, ControlError, ExitAudit};
 use crate::jscompat_local::json::{JsObject, JsValue};
+use crate::maintain::ContainerFacts;
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -185,10 +186,40 @@ pub trait SlotRuntime: Send + Sync {
     fn fill_timezone<'a>(&'a self, vm_id: &'a str) -> BoxFut<'a, ()>;
     /// `waitForSlotDrain` + `checkNativeSlotDrained` under the maintenance hold.
     fn wait_drained<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Result<(), StepError>>;
+    /// Probes and disk operations of slot maintenance (`None`: maintenance answers 503).
+    fn maintain(&self) -> Option<&dyn MaintainPort> {
+        None
+    }
     /// `slotDockerCpus(vm)` validation for a Docker slot (400 `invalid_machine`).
     fn validate_machine(&self, vm: &JsObject) -> Result<(), StepError> {
         let _ = vm;
         Ok(())
+    }
+}
+
+/// Daemon and guest access of [`crate::maintain`].
+pub trait MaintainPort: Send + Sync {
+    /// The routing document (disk defaults, data plane).
+    fn routing(&self) -> JsValue;
+    /// The slot container; `Ok(None)` = absent, `Err` = the daemon could not answer.
+    fn container<'a>(
+        &'a self,
+        vm: &'a JsObject,
+    ) -> BoxFut<'a, Result<Option<ContainerFacts>, String>>;
+    /// stdout of `df -kP <path>` inside the running slot.
+    fn guest_df<'a>(&'a self, vm: &'a JsObject, path: &'a str) -> BoxFut<'a, Option<String>>;
+    /// `qemu-img resize kvm/disk.qcow2 <gb>G` in a one-shot runner. The slot is stopped.
+    fn resize_overlay<'a>(
+        &'a self,
+        vm: &'a JsObject,
+        target_gb: u64,
+    ) -> BoxFut<'a, Result<(), String>>;
+    /// A wrap-dataplane slot whose CLI payload is missing or incomplete.
+    fn wrap_cli_missing(&self, vm: &JsObject) -> bool;
+    fn materialize_wrap_cli(&self, vm: &JsObject) -> Result<(), String>;
+    /// How long a booting runner may take to finish expanding its state disk.
+    fn expand_wait(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(180)
     }
 }
 

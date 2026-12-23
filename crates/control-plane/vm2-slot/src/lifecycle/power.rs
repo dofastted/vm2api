@@ -134,8 +134,17 @@ impl SlotLifecycle {
         bind_subscription: bool,
         pinned_image_id: Option<String>,
     ) -> Result<PoweredOn, StepError> {
-        self.power_on_checked(id, by, bind_subscription, pinned_image_id, None)
+        self.power_on_checked(id, by, bind_subscription, pinned_image_id, None, false)
             .await
+    }
+
+    /// [`Self::power_on`] with a forced container rebuild (slot maintenance).
+    pub(crate) async fn power_on_rebuilt(
+        &self,
+        id: &str,
+        by: StartBy,
+    ) -> Result<PoweredOn, StepError> {
+        self.power_on_checked(id, by, false, None, None, true).await
     }
 
     async fn power_on_checked(
@@ -145,6 +154,7 @@ impl SlotLifecycle {
         bind_subscription: bool,
         pinned_image_id: Option<String>,
         recovery: Option<&JsObject>,
+        recreate: bool,
     ) -> Result<PoweredOn, StepError> {
         let vm = self
             .read(id)
@@ -191,7 +201,7 @@ impl SlotLifecycle {
             .start_ready(
                 &vm,
                 StartOpts {
-                    recreate: false,
+                    recreate,
                     bind_subscription,
                     by: "power_on",
                     pinned_image_id,
@@ -902,7 +912,7 @@ impl SlotLifecycle {
         );
         if proceed {
             let r = match self
-                .power_on_checked(id, StartBy::Auto, false, None, recovery)
+                .power_on_checked(id, StartBy::Auto, false, None, recovery, false)
                 .await
             {
                 Err(e) if e.code == "account_changed" => return Err(e),
