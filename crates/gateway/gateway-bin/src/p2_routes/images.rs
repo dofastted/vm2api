@@ -34,10 +34,30 @@ use gateway_ir::WireProtocol;
 use gateway_sanitize::redactor::NativeRedactor;
 use gateway_store::{ApiKeyAuthRecord, VmRuntimeRecord};
 use gateway_upstream::LeaseGuard;
+use gateway_upstream::craggemini_client::{
+    GeminiHostWait, INVENTORY_UNAVAILABLE, inventory_withdrawn,
+};
 use scheduler_proto::{ModelFamily, NodeKey, NodeType};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+pub(super) fn gemini_host_error(proto: WireProtocol, code: &str) -> Response {
+    let error = gateway_ir::CanonicalStreamError {
+        code: code.into(),
+        message: format!("Gemini temporarily unavailable ({code})"),
+        status: 503,
+        retryable: true,
+        is_context_length_exceeded: false,
+    };
+    let mut response = crate::proxy::rendered_to_axum_response(
+        gateway_proto::wire::error_localize::write_error_as(proto, &error),
+    );
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    response
+}
 
 /// Plan an authenticated Images or restricted Chat/Responses bridge request before admission.
 pub async fn prepare_image_acquire(
@@ -83,7 +103,15 @@ pub async fn prepare_image_acquire(
         .map_err(|_| ImageRouteError::PolicyUnavailable.into_response())?
         .map_err(IntoResponse::into_response)?;
     let route = eligible_image_routes(key, spec, operation, &snapshot)
-        .map_err(IntoResponse::into_response)?
+        .map_err(|err| match err {
+            ImageRouteError::Unavailable
+                if spec.provider == gateway_ir::ImageProvider::Google
+                    && dp.engine.config_snapshot().raw.gemini_inventory_unavailable =>
+            {
+                gemini_host_error(WireProtocol::OpenAiResponses, INVENTORY_UNAVAILABLE)
+            }
+            _ => err.into_response(),
+        })?
         .into_iter()
         .next()
         .ok_or_else(|| ImageRouteError::Unavailable.into_response())?;
@@ -705,6 +733,7 @@ async fn execute_images_authorized(
         )> = None;
         let mut attempts_done: u32 = 0;
 
+        let mut host_wait = GeminiHostWait::default();
         let mut attempt_idx = 0;
         while attempt_idx < max_attempts {
             attempt_idx += 1;
@@ -719,7 +748,7 @@ async fn execute_images_authorized(
                     image_route: None,
                     request_id: risk.scheduler_request_id(),
                     codex_body: None,
-                    attempt_no: attempt_idx as u32,
+                    attempt_no: host_wait.scheduler_attempt(attempt_idx as u32),
                     model_family: ModelFamily::Gemini,
                     protocol: "openai.images",
                     model: &effective_model,
@@ -813,6 +842,25 @@ async fn execute_images_authorized(
                             acq.selected_node.node_key.clone(),
                         ));
                         acq
+                    }
+                    Err(sched_err) if inventory_withdrawn(&dp.engine, &sched_err) => {
+                        if host_wait
+                            .recovered(
+                                dp.failover.gemini_client(),
+                                &dp.engine,
+                                INVENTORY_UNAVAILABLE,
+                                None,
+                                action_deadline.into_std(),
+                            )
+                            .await
+                        {
+                            attempt_idx -= 1;
+                            continue;
+                        }
+                        return ImagesAuthorizedOutcome::DirectResponse(gemini_host_error(
+                            error_proto,
+                            INVENTORY_UNAVAILABLE,
+                        ));
                     }
                     Err(sched_err) => {
                         return ImagesAuthorizedOutcome::DirectResponse(
@@ -1052,6 +1100,55 @@ async fn execute_images_authorized(
                         &mut transient_tried_nodes,
                     );
                     last_outcome = Some((resp.status, resp.headers, parsed, vm_id, acct_id, qh));
+                }
+                Err(gateway_upstream::GatewayError::Blocked {
+                    http_status: 503,
+                    code,
+                    ..
+                }) if code == gateway_upstream::GEMINI_ENV_COLD => {
+                    if let Some(guard) = active_lease.take() {
+                        guard.release_aborted(Some(code.to_string()));
+                    }
+                    if attempt_idx == max_attempts {
+                        return ImagesAuthorizedOutcome::DirectResponse(gemini_host_error(
+                            error_proto,
+                            &code,
+                        ));
+                    }
+                    hard_exclude_nodes.push(node.node_key.clone());
+                }
+                Err(gateway_upstream::GatewayError::Blocked {
+                    http_status: 503,
+                    code,
+                    ..
+                }) if gateway_upstream::is_host_block(&code) => {
+                    if let Some(guard) = active_lease.take() {
+                        guard.release_aborted(Some(code.to_string()));
+                    }
+                    let generation = node
+                        .gemini_binding
+                        .as_ref()
+                        .and_then(|b| b.credential_generation.as_deref());
+                    if host_wait
+                        .recovered(
+                            dp.failover.gemini_client(),
+                            &dp.engine,
+                            &code,
+                            Some((&acct_id, generation)),
+                            action_deadline.into_std(),
+                        )
+                        .await
+                    {
+                        if let Some(count) = node_attempt_counts.get_mut(&node.node_key) {
+                            *count -= 1;
+                        }
+                        attempt_idx -= 1;
+                        continue;
+                    }
+                    return ImagesAuthorizedOutcome::DirectResponse(gemini_host_error(
+                        error_proto,
+                        &code,
+                    ));
                 }
                 Err(e) => {
                     let is_to = e.is_timeout();

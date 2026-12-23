@@ -149,6 +149,18 @@ pub(super) fn decode_upstream_json_events(
 
 const MAX_PENDING_SIGNATURES: usize = 64;
 
+pub(super) fn kernel_prompt_audit(
+    decoder: &AnyUpstreamDecoder,
+) -> Option<(
+    Option<&PersonaHideConfig>,
+    Option<&PersonaResponseMaskConfig>,
+)> {
+    match decoder {
+        AnyUpstreamDecoder::Gemini(dec) => dec.kernel_prompt_audit(),
+        _ => None,
+    }
+}
+
 /// A Gemini part signature may occur inside a still-open text or thinking block.
 struct SignedBlockMasker {
     text: PersonaTextStreamMasker,
@@ -665,6 +677,9 @@ pub(super) async fn hold_until_first_stream_commit_with_cancel(
          extra: &ExtraBillingUsage,
          cancel_state: &mut Option<&mut ClientCancelDropState>| {
             if let Some(cs) = cancel_state.as_deref_mut() {
+                if let Some((hide, _)) = kernel_prompt_audit(decoder) {
+                    cs.persona_hide = hide.cloned();
+                }
                 for ev in events {
                     if let FlatStreamEvent::Usage(u) = ev {
                         cs.observe_usage(u);
@@ -1168,6 +1183,9 @@ pub(super) async fn collect_full_response_from_upstream(
                 }
             }
             cancel_state.observe_service_tier(decoder.upstream_service_tier().as_deref());
+            if let Some((hide, _)) = kernel_prompt_audit(decoder) {
+                cancel_state.persona_hide = hide.cloned();
+            }
             push_batch(
                 evs,
                 &mut restorer,
@@ -1214,6 +1232,9 @@ pub(super) async fn collect_full_response_from_upstream(
                     is_context_length_exceeded: false,
                 })?;
             cancel_state.observe_service_tier(decoder.upstream_service_tier().as_deref());
+            if let Some((hide, _)) = kernel_prompt_audit(decoder) {
+                cancel_state.persona_hide = hide.cloned();
+            }
             push_batch(
                 tail_evs,
                 &mut restorer,

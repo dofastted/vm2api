@@ -1,4 +1,4 @@
-"""Validate the 100 + 500 synthetic replay only. Never certifies sustained performance."""
+"""Validate short holds with a single ramp. Never certifies long streams."""
 import argparse
 from collections import Counter
 import json
@@ -14,6 +14,11 @@ from verify_p13 import trace
 
 def check(folder):
     out, run, start, events, sends, _ = capture(folder)
+    with (out / f"{run}.jsonl").open() as stream:
+        mode = json.loads(next(stream))["mode"]
+    if mode not in ("burst", "windows"):
+        raise ValueError("expected short holds")
+    expected = 5100 if mode == "windows" else 600
     summary = audit(folder, None, burst=True, require_monotonic=True)
     table = unique(rows(out / "joined.csv"))
     grants = unique(rows(out / "grants.csv"))
@@ -33,7 +38,7 @@ def check(folder):
                     waits[rid] = waits.get(rid, 0) + int(fields["wait_us"])
     checks = {
         **summary["issued_checks"],
-        "plan": len(sends) == 600 and all(
+        "plan": len(sends) == expected and all(
             r["i"] == i and r["port"] == 13970 + i % 2 and r["profile"] == PROFILES[i % 5]
             and r["turn"] == 100 and r["stream"] is True
             and r["due"] == start + (120*i if i < 100 else 12000 + 12*(i-100))
@@ -54,7 +59,7 @@ def check(folder):
     }
     groups = {}
     for name, group, lo, hi in [("ramp", sends[:100], start, start+12000),
-                                ("burst", sends[100:], start+12000, start+18000)]:
+                                (mode, sends[100:], start+12000, start+12000+12*(expected-100))]:
         ids = {r["id"] for r in group}
         cohort = [x for x in table.values() if x["id"] in ids]
         if not cohort:

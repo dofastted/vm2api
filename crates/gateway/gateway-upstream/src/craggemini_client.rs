@@ -133,6 +133,7 @@ struct UdsDispatchPlan {
 enum InferTargetOutcome {
     Resolved(ResolvedDirectTarget),
     MaintenanceDraining,
+    Warming,
     Unavailable,
 }
 
@@ -250,8 +251,7 @@ impl AdmissionBackoff {
         if self.generation != generation || self.blocked_until.is_some_and(|until| until > now) {
             return;
         }
-        // One timeout must still permit switching environments. The consecutive
-        // failure window allows a second full admission budget plus scheduling.
+        // Allow a second full admission budget plus scheduling before suppressing checks.
         let repeated = self
             .last_failure
             .is_some_and(|last| now.duration_since(last) < Duration::from_secs(3));
@@ -274,6 +274,102 @@ impl AdmissionBackoff {
     }
 }
 
+pub const INVENTORY_UNAVAILABLE: &str = "gemini_inventory_unavailable";
+pub const GEMINI_ENV_COLD: &str = "gemini_environment_warming";
+
+pub fn is_host_block(code: &str) -> bool {
+    matches!(
+        code,
+        "gemini_admission_unavailable" | "gemini_maintenance_draining"
+    )
+}
+
+pub fn inventory_withdrawn(
+    engine: &scheduler_core::SchedulerEngine,
+    err: &scheduler_proto::ScheduleError,
+) -> bool {
+    matches!(err, scheduler_proto::ScheduleError::PoolExhausted { explain, .. }
+        if explain.order.is_empty() && explain.excluded.is_empty())
+        && engine.config_snapshot().raw.gemini_inventory_unavailable
+}
+
+/// One budget across inventory loss, maintenance and admission retries. Leave
+/// time to render the actual 503 before the outer ingress timeout fires.
+#[derive(Default)]
+pub struct GeminiHostWait {
+    until: Option<Instant>,
+    reselections: u32,
+}
+
+impl GeminiHostWait {
+    // A released lease cannot be reused under its old scheduler idempotency key.
+    pub fn scheduler_attempt(&self, account_attempt: u32) -> u32 {
+        account_attempt + self.reselections
+    }
+
+    pub async fn recovered(
+        &mut self,
+        client: &CragGeminiClient,
+        engine: &scheduler_core::SchedulerEngine,
+        reason: &str,
+        admission: Option<(&str, Option<&str>)>,
+        deadline: Instant,
+    ) -> bool {
+        let started = Instant::now();
+        let until = *self.until.get_or_insert_with(|| {
+            let remaining = deadline.saturating_duration_since(started);
+            started
+                + remaining
+                    .saturating_sub(Duration::from_millis(100))
+                    .min(Duration::from_secs(55))
+        });
+        let mut attempt = self.reselections as usize;
+        let wait = async {
+            let mut last_probe = client.host_recovery.lock().await;
+            loop {
+                let delay = DEFAULT_MAINTENANCE_RETRY_DELAYS_MS
+                    [attempt.min(DEFAULT_MAINTENANCE_RETRY_DELAYS_MS.len() - 1)];
+                if engine.config_snapshot().raw.gemini_inventory_unavailable {
+                    // Only the topology owner may republish authorized members.
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    attempt += 1;
+                    continue;
+                }
+                let Some((id, generation)) = admission else {
+                    break;
+                };
+                if last_probe.is_some_and(|at| at >= started) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                attempt += 1;
+                let probe = client.host_admission(Some(id), generation).await;
+                if probe.is_err_and(is_host_block) {
+                    continue;
+                }
+                // Even an account refusal proves the host answered. The next
+                // scheduled dispatch must still perform its own admission check.
+                *last_probe = Some(Instant::now());
+                break;
+            }
+            // Pace the backlog instead of waking all waiters against one socket.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let recovered =
+            started < until && tokio::time::timeout_at(until.into(), wait).await.is_ok();
+        tracing::info!(
+            reason,
+            wait_ms = started.elapsed().as_millis() as u64,
+            outcome = if recovered { "recovered" } else { "timeout" },
+            "Gemini host wait finished"
+        );
+        if recovered {
+            self.reselections += 1;
+        }
+        recovered
+    }
+}
+
 pub struct CragGeminiClient {
     project_root: PathBuf,
     fleet_store: Arc<dyn FleetSnapshotStore>,
@@ -288,6 +384,9 @@ pub struct CragGeminiClient {
     maintenance_retry_delays_ms: Option<Vec<u64>>,
     maintenance_observed_until: Mutex<Option<Instant>>,
     admission_backoff: Mutex<AdmissionBackoff>,
+    // One FIFO of request-owned probes per control socket. Dropping the waiting
+    // request also drops its probe and immediately lets the next waiter lead.
+    host_recovery: tokio::sync::Mutex<Option<Instant>>,
     turns: TurnPool,
 }
 
@@ -311,6 +410,7 @@ impl CragGeminiClient {
             maintenance_retry_delays_ms: None,
             maintenance_observed_until: Mutex::new(None),
             admission_backoff: Mutex::default(),
+            host_recovery: Default::default(),
             turns: TurnPool::default(),
         }
     }
@@ -436,7 +536,7 @@ impl CragGeminiClient {
         }
 
         let plan = self
-            .resolve_uds_dispatch_plan(vm, endpoint_path, model, &HeaderMap::new(), false)
+            .resolve_uds_dispatch_plan(vm, endpoint_path, model, &HeaderMap::new(), false, false)
             .await;
         if plan.maintenance_draining {
             return None;
@@ -534,6 +634,29 @@ impl CragGeminiClient {
         binding: Option<&scheduler_proto::GeminiTurnBinding>,
         session: Option<&str>,
     ) -> Result<CragGeminiResponse<GeminiBody>, GatewayError> {
+        self.dispatch_turn_with_maintenance(
+            vm,
+            outbound,
+            first_byte_timeout,
+            stream_idle_timeout,
+            binding,
+            session,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn dispatch_turn_with_maintenance(
+        &self,
+        vm: Option<&VmRuntimeRecord>,
+        outbound: &mut OutboundRequest<GeminiNativePayload>,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+        binding: Option<&scheduler_proto::GeminiTurnBinding>,
+        session: Option<&str>,
+        defer_maintenance: bool,
+    ) -> Result<CragGeminiResponse<GeminiBody>, GatewayError> {
         let mut turn = if binding.is_some_and(|entry| entry.api_key) {
             None
         } else {
@@ -568,7 +691,8 @@ impl CragGeminiClient {
             first_byte_timeout,
             stream_idle_timeout,
             target.as_ref(),
-            binding.and_then(|b| b.credential_generation.as_deref()),
+            binding,
+            defer_maintenance,
         );
         let result = match turn.as_mut() {
             Some(guard) => tokio::select! {
@@ -644,6 +768,7 @@ impl CragGeminiClient {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_inner(
         &self,
         vm: Option<&VmRuntimeRecord>,
@@ -651,7 +776,8 @@ impl CragGeminiClient {
         first_byte_timeout: Duration,
         stream_idle_timeout: Duration,
         target: Option<&(TurnTarget, &str)>,
-        credential_generation: Option<&str>,
+        binding: Option<&scheduler_proto::GeminiTurnBinding>,
+        defer_maintenance: bool,
     ) -> Result<CragGeminiResponse, GatewayError> {
         let model = outbound
             .payload
@@ -689,7 +815,7 @@ impl CragGeminiClient {
                 if let Some((submission, _)) = target {
                     submission.arm(async { false })?;
                 }
-                let resp = self
+                let mut resp = self
                     .http_bridge
                     .dispatch_typed_http(
                         &ep,
@@ -702,6 +828,9 @@ impl CragGeminiClient {
                         stream_idle_timeout,
                     )
                     .await?;
+                // The raw Google mock never receives an authenticated kernel request.
+                resp.headers
+                    .remove(gateway_platform::gemini_native::KERNEL_PROMPT_MASK_HEADER);
                 return Ok(CragGeminiResponse {
                     status: resp.status,
                     headers: resp.headers,
@@ -729,7 +858,8 @@ impl CragGeminiClient {
             first_byte_timeout,
             stream_idle_timeout,
             target,
-            credential_generation,
+            binding,
+            defer_maintenance,
         )
         .await
     }
@@ -778,7 +908,8 @@ impl CragGeminiClient {
             first_byte_timeout,
             stream_idle_timeout,
             None,
-            binding.and_then(|b| b.credential_generation.as_deref()),
+            binding,
+            true,
         )
         .await
     }
@@ -794,7 +925,8 @@ impl CragGeminiClient {
         first_byte_timeout: Duration,
         stream_idle_timeout: Duration,
         target: Option<&(TurnTarget, &str)>,
-        credential_generation: Option<&str>,
+        binding: Option<&scheduler_proto::GeminiTurnBinding>,
+        defer_maintenance: bool,
     ) -> Result<CragGeminiResponse, GatewayError> {
         let internal_token = vm
             .and_then(|v| v.worker_token_file.as_deref())
@@ -895,7 +1027,16 @@ impl CragGeminiClient {
         //    Node SSOT `KIN_GEMINI_HOST_SOCKET` / `/run/vm2api-gemini/control.sock` +
         //    `/run/vm2api-gemini/d/<slot>/kernel.sock` + `POST /infer-target`, and legacy
         //    `data/run/craggemini.sock` fallback), with bounded pre-TTFB maintenance wait-and-retry.
-        let maintenance_window = self.effective_maintenance_retry_window();
+        // The caller waits for host recovery without a lease. Keep the observation
+        // window and the shorter single-worker warmup independent of that handoff.
+        let credential_generation = binding.and_then(|b| b.credential_generation.as_deref());
+        let scheduled_host = defer_maintenance && binding.is_some();
+        let observation_window = self.effective_maintenance_retry_window();
+        let maintenance_window = if defer_maintenance {
+            Duration::ZERO
+        } else {
+            observation_window
+        };
         let mut maintenance_deadline: Option<Instant> = None;
         let mut maintenance_attempts: usize = 0;
         let mut saw_maintenance = false;
@@ -903,15 +1044,35 @@ impl CragGeminiClient {
 
         loop {
             let mut plan = self
-                .resolve_uds_dispatch_plan(vm, endpoint_path, model, extra_headers, bypass_cache)
+                .resolve_uds_dispatch_plan(
+                    vm,
+                    endpoint_path,
+                    model,
+                    extra_headers,
+                    bypass_cache,
+                    scheduled_host,
+                )
                 .await;
 
             if plan.maintenance_draining {
-                saw_maintenance = true;
                 let effective_window = if plan.single_env_cold {
-                    maintenance_window.min(SINGLE_ENV_COLD_RETRY_WINDOW)
+                    // A sibling socket can survive a host restart. Verify the control
+                    // plane before attributing the missing worker to this account.
+                    if scheduled_host
+                        && maintenance_attempts == 0
+                        && let Err(code) = self
+                            .host_admission(plan.account_id.as_deref(), credential_generation)
+                            .await
+                    {
+                        if is_host_block(code) {
+                            self.note_maintenance_observed(observation_window);
+                        }
+                        return Err(blocked(code));
+                    }
+                    observation_window.min(SINGLE_ENV_COLD_RETRY_WINDOW)
                 } else {
-                    self.note_maintenance_observed(maintenance_window);
+                    saw_maintenance = true;
+                    self.note_maintenance_observed(observation_window);
                     maintenance_window
                 };
                 if let Some((submission, _)) = target {
@@ -930,7 +1091,11 @@ impl CragGeminiClient {
                     bypass_cache = true;
                     continue;
                 }
-                return Err(blocked("gemini_maintenance_draining"));
+                return Err(blocked(if plan.single_env_cold && defer_maintenance {
+                    GEMINI_ENV_COLD
+                } else {
+                    "gemini_maintenance_draining"
+                }));
             }
 
             let mut attempt = self
@@ -966,29 +1131,19 @@ impl CragGeminiClient {
                         .remove(&(root.clone(), eid.clone()));
                 }
                 let refreshed = self
-                    .resolve_uds_dispatch_plan(vm, endpoint_path, model, extra_headers, true)
+                    .resolve_uds_dispatch_plan(
+                        vm,
+                        endpoint_path,
+                        model,
+                        extra_headers,
+                        true,
+                        scheduled_host,
+                    )
                     .await;
                 if refreshed.maintenance_draining {
-                    saw_maintenance = true;
-                    let effective_window = if refreshed.single_env_cold {
-                        maintenance_window.min(SINGLE_ENV_COLD_RETRY_WINDOW)
-                    } else {
-                        self.note_maintenance_observed(maintenance_window);
-                        maintenance_window
-                    };
-                    if let Some(wait) = self.next_maintenance_wait(
-                        effective_window,
-                        first_byte_timeout,
-                        &mut maintenance_deadline,
-                        &mut maintenance_attempts,
-                    ) {
-                        if !wait.is_zero() {
-                            tokio::time::sleep(wait).await;
-                        }
-                        bypass_cache = true;
-                        continue;
-                    }
-                    return Err(blocked("gemini_maintenance_draining"));
+                    // Re-enter the same cold-account / host decision without the stale target.
+                    bypass_cache = true;
+                    continue;
                 }
                 let target_changed = refreshed.sock_path != plan.sock_path
                     || refreshed.token.as_deref() != plan.token.as_deref()
@@ -1022,7 +1177,7 @@ impl CragGeminiClient {
                             let body_text = String::from_utf8_lossy(&bytes);
                             if is_maintenance_draining_body(&body_text) {
                                 saw_maintenance = true;
-                                self.note_maintenance_observed(maintenance_window);
+                                self.note_maintenance_observed(observation_window);
                                 if let Some((submission, _)) = target {
                                     submission.rejected();
                                 }
@@ -1047,6 +1202,22 @@ impl CragGeminiClient {
                     return Ok(resp);
                 }
                 Err((err, pre_connect_failed)) => {
+                    // A stale worker socket can still be discoverable during a restart.
+                    // Only probe before submission, never on an ambiguous send/reset.
+                    if scheduled_host && plan.from_host_daemon && pre_connect_failed {
+                        self.invalidate_target_cache(plan.account_id.as_deref());
+                        let id = extract_target_env_id(vm, endpoint_path, extra_headers);
+                        if let Err(code) = self
+                            .host_admission(id.as_deref(), credential_generation)
+                            .await
+                        {
+                            if is_host_block(code) {
+                                self.note_maintenance_observed(observation_window);
+                            }
+                            return Err(blocked(code));
+                        }
+                        return Err(blocked(GEMINI_ENV_COLD));
+                    }
                     let is_connect_or_reset = matches!(&err, GatewayError::Upstream(_));
                     let in_maint = saw_maintenance || self.in_observed_maintenance_window();
                     if is_connect_or_reset && in_maint && !maintenance_window.is_zero() {
@@ -1079,7 +1250,7 @@ impl CragGeminiClient {
                         if code == "gemini_maintenance_draining")
                     {
                         saw_maintenance = true;
-                        self.note_maintenance_observed(maintenance_window);
+                        self.note_maintenance_observed(observation_window);
                         if let Some(wait) = self.next_maintenance_wait(
                             maintenance_window,
                             first_byte_timeout,
@@ -1333,6 +1504,7 @@ impl CragGeminiClient {
         model: &str,
         extra_headers: &HeaderMap,
         bypass_cache: bool,
+        scheduled_host: bool,
     ) -> UdsDispatchPlan {
         let host_socket_env = std::env::var("KIN_GEMINI_HOST_SOCKET").ok();
         let craggemini_socket_env = std::env::var("KIN_CRAGGEMINI_SOCKET").ok();
@@ -1342,6 +1514,7 @@ impl CragGeminiClient {
             model,
             extra_headers,
             bypass_cache,
+            scheduled_host,
             host_socket_env.as_deref(),
             craggemini_socket_env.as_deref(),
         )
@@ -1356,6 +1529,7 @@ impl CragGeminiClient {
         model: &str,
         extra_headers: &HeaderMap,
         bypass_cache: bool,
+        scheduled_host: bool,
         host_socket_env: Option<&str>,
         craggemini_socket_env: Option<&str>,
     ) -> UdsDispatchPlan {
@@ -1472,10 +1646,15 @@ impl CragGeminiClient {
                 );
             }
 
+            let remote = resolved.is_none()
+                && vm
+                    .zip(self.direct_dialer.as_ref())
+                    .is_some_and(|(vm, dialer)| {
+                        dialer.resolve_vm_node_id(&self.project_root, vm).is_some()
+                    });
             let mut host_draining = false;
-            let mut single_env_cold = false;
-            let mut attempted_infer_target = false;
-            if resolved.is_none() {
+            let mut warming = false;
+            if resolved.is_none() && !remote {
                 if let (Some(eid), Some(proxy_id), Some(proxy_url)) = (
                     target_env_id.as_deref(),
                     vm.and_then(|v| v.proxy_id.as_deref())
@@ -1486,7 +1665,6 @@ impl CragGeminiClient {
                         .filter(|s| !s.is_empty() && !v_is_http_dataplane(vm, s)),
                 ) {
                     if is_existing_uds_socket(&host_socket) {
-                        attempted_infer_target = true;
                         match self
                             .request_infer_target_via_host_socket(
                                 &host_socket,
@@ -1499,35 +1677,32 @@ impl CragGeminiClient {
                         {
                             InferTargetOutcome::Resolved(t) => resolved = Some(t),
                             InferTargetOutcome::MaintenanceDraining => host_draining = true,
+                            InferTargetOutcome::Warming => warming = true,
                             InferTargetOutcome::Unavailable => {}
                         }
-                    } else if self.in_observed_maintenance_window() {
-                        host_draining = true;
                     }
                 } else if is_existing_uds_socket(&host_socket)
                     && !legacy_exists
                     && target_env_id.is_some()
                 {
-                    // Host-managed `gemini_env` nodes are not stored in `vms` (`vm == None`), so
-                    // when `vm2api-gemini` restarts and `d/*/kernel.sock` is still warming while
-                    // `data/run/craggemini.sock` does not exist, enter bounded maintenance wait
-                    // instead of dialing a non-existent legacy socket and poisoning `error_rate`.
-                    // If sibling workers are ALREADY live under `d/`, cap this single cold env's
-                    // wait to `SINGLE_ENV_COLD_RETRY_WINDOW` so failover to a healthy sibling
-                    // happens quickly instead of blocking the full 18s daemon restart window.
-                    host_draining = true;
-                    single_env_cold = has_any_direct_worker_socket(root)
-                        || (!is_explicit_host
-                            && has_any_direct_worker_socket(Path::new(NATIVE_RUNTIME_ROOT)));
-                } else if self.in_observed_maintenance_window()
-                    && !is_existing_uds_socket(&host_socket)
-                {
-                    host_draining = true;
+                    warming = true;
+                }
+                // A scheduled host binding survives the control socket during a restart.
+                // Do not require a prior drain observation or infer ownership from a path.
+                if resolved.is_none() && !legacy_exists && target_env_id.is_some() {
+                    let bound =
+                        scheduled_host && vm.is_none_or(|v| v.node_key.starts_with("gemini_env:"));
+                    host_draining |= bound
+                        || (!is_existing_uds_socket(&host_socket)
+                            && self.in_observed_maintenance_window());
                 }
             }
-            let _ = attempted_infer_target;
 
-            if host_draining {
+            if host_draining || warming {
+                let single_env_cold = warming
+                    && (has_any_direct_worker_socket(root)
+                        || (!is_explicit_host
+                            && has_any_direct_worker_socket(Path::new(NATIVE_RUNTIME_ROOT))));
                 return UdsDispatchPlan {
                     sock_path: host_socket,
                     endpoint_path: endpoint_path.to_owned(),
@@ -1864,10 +2039,11 @@ impl CragGeminiClient {
             StatusCode::SERVICE_UNAVAILABLE | StatusCode::CONFLICT
         ) {
             let text = String::from_utf8_lossy(&collected);
-            if is_maintenance_draining_body(&text)
-                || text.to_ascii_lowercase().contains("gemini_operation_busy")
-            {
+            if is_maintenance_draining_body(&text) {
                 return InferTargetOutcome::MaintenanceDraining;
+            }
+            if text.to_ascii_lowercase().contains("gemini_operation_busy") {
+                return InferTargetOutcome::Warming;
             }
             return InferTargetOutcome::Unavailable;
         }
@@ -1877,13 +2053,12 @@ impl CragGeminiClient {
         let Ok(raw) = serde_json::from_slice::<InferTargetResponse>(&collected) else {
             return InferTargetOutcome::Unavailable;
         };
-        if !raw.direct
-            && matches!(
-                raw.reason.as_deref().map(str::trim),
-                Some("warming" | "starting" | "draining")
-            )
-        {
-            return InferTargetOutcome::MaintenanceDraining;
+        if !raw.direct {
+            return match raw.reason.as_deref().map(str::trim) {
+                Some("warming" | "starting") => InferTargetOutcome::Warming,
+                Some("draining") => InferTargetOutcome::MaintenanceDraining,
+                _ => InferTargetOutcome::Unavailable,
+            };
         }
         match parse_valid_infer_target(raw) {
             Some(target) => InferTargetOutcome::Resolved(target),
@@ -3631,6 +3806,31 @@ mod tests {
             Ok(())
         );
 
+        // Cancelling the leader must release the queue without a detached probe.
+        // Concurrent followers share one successful host check.
+        admits.store(0, Ordering::SeqCst);
+        let engine = scheduler_core::SchedulerEngine::new(Default::default());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let wait = async |id| {
+            GeminiHostWait::default()
+                .recovered(
+                    &client,
+                    &engine,
+                    "gemini_admission_unavailable",
+                    Some((id, None)),
+                    deadline,
+                )
+                .await
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), wait("cancel"))
+                .await
+                .is_err()
+        );
+        assert!(client.host_recovery.try_lock().is_ok());
+        assert_eq!(tokio::join!(wait("a"), wait("b")), (true, true));
+        assert_eq!(admits.load(Ordering::SeqCst), 1);
+
         // Only the host's own refusal is `gemini_environment_conflict`; a draining, failing or
         // stalled host is not a verdict on the account.
         let cases = [
@@ -3949,6 +4149,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gemini_host_gap_before_observing_drain_defers_scheduled_turn() {
+        let tmp = TestTempDir::new("gem-gap");
+        let control = tmp.path.join("control.sock");
+        let binding = scheduler_proto::GeminiTurnBinding::default();
+        let limit = Duration::from_secs(2);
+        for refused in [false, true] {
+            if refused {
+                drop(tokio::net::UnixListener::bind(&control).unwrap());
+            }
+            let client = CragGeminiClient::new(
+                tmp.path.clone(),
+                Arc::new(DummyFleet),
+                Arc::new(ApiDirectClient::default()),
+            )
+            .with_host_socket(control.clone());
+            let mut outbound = sample_gemini_outbound("/internal/v1/accounts/env-gap/messages");
+            let err = client
+                .dispatch_turn_with_maintenance(
+                    None,
+                    &mut outbound,
+                    limit,
+                    limit,
+                    Some(&binding),
+                    None,
+                    true,
+                )
+                .await
+                .err()
+                .expect("no worker is running");
+            assert!(
+                matches!(&err, GatewayError::Blocked { http_status: 503, code, .. } if is_host_block(code)),
+                "{err:?}"
+            );
+            assert!(client.in_observed_maintenance_window());
+        }
+    }
+
+    #[tokio::test]
     async fn single_cold_env_marks_single_env_cold_when_sibling_worker_exists() {
         let tmp = TestTempDir::new("craggemini-single-cold");
         let host_sock = tmp.path.join("control.sock");
@@ -3978,6 +4216,7 @@ mod tests {
                 "/internal/v1/accounts/env-cold-other/messages",
                 "gemini-4-neon",
                 &HeaderMap::new(),
+                true,
                 true,
             )
             .await;

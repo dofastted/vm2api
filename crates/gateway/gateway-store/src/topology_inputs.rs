@@ -559,7 +559,7 @@ impl SchedulerPersistenceStore {
     /// Tolerates pre-migration databases (`42P01` undefined_table / `42703` undefined_column).
     pub async fn load_topology_openai_degraded_restricted(
         &self,
-    ) -> Result<std::collections::HashSet<String>, StoreError> {
+    ) -> Result<Option<HashSet<String>>, StoreError> {
         let client = self.topology_client().await?;
         let rows = match client
             .query(
@@ -574,7 +574,8 @@ impl SchedulerPersistenceStore {
                 if e.as_db_error()
                     .is_some_and(|db| matches!(db.code().code(), "42P01" | "42703")) =>
             {
-                return Ok(std::collections::HashSet::new());
+                // An unavailable schema cannot confirm that a restriction was lifted.
+                return Ok(None);
             }
             Err(e) => {
                 return Err(StoreError::Database(
@@ -584,16 +585,17 @@ impl SchedulerPersistenceStore {
                 ));
             }
         };
-        let mut out = std::collections::HashSet::with_capacity(rows.len());
+        let mut out = HashSet::with_capacity(rows.len());
         for row in rows {
-            if let Ok(vm_id) = row.try_get::<_, String>(0) {
-                let id = vm_id.trim();
-                if !id.is_empty() {
-                    out.insert(id.to_owned());
-                }
+            let vm_id = row
+                .try_get::<_, &str>(0)
+                .map_err(|e| StoreError::Database(format!("plugin_slot_states.vm_id: {e}")))?;
+            let id = vm_id.trim();
+            if !id.is_empty() {
+                out.insert(id.to_owned());
             }
         }
-        Ok(out)
+        Ok(Some(out))
     }
 }
 

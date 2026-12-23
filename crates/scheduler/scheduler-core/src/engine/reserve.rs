@@ -80,7 +80,6 @@ fn seat_probe<'a>(
     // Make that probe visible to the free pass until the live check finishes.
     // The online-root check above is still valid under the same node lock.
     if !allow_lru_evict
-        && !st.has_held_seat_for(session_key, now)
         && ((cap.max_sessions > 0
             && st.occupied_seat_count_at(now).saturating_add(pending) >= cap.max_sessions)
             || cap.max_primary_sessions.is_some_and(|limit| {
@@ -88,6 +87,7 @@ fn seat_probe<'a>(
                     .saturating_add(pending)
                     >= limit
             }))
+        && !st.has_held_seat_for(session_key, now)
     {
         return SeatProbe::Defer;
     }
@@ -98,7 +98,39 @@ fn seat_probe<'a>(
 pub(super) enum Authorization {
     Local,
     Busy,
-    Shared(Box<dyn crate::execution::ExecutionPermit>),
+    Shared(Box<dyn crate::execution::ExecutionPermit>, u32),
+}
+
+/// Unbound capacity belongs only to this request's immediate replan. The
+/// next round still has to authorize the caller and select a live candidate.
+pub(super) struct ReplanPermit {
+    node: scheduler_proto::NodeKey,
+    generation: Option<u64>,
+    capacity: u32,
+    permit: Option<Box<dyn crate::execution::ExecutionPermit>>,
+}
+
+impl Drop for ReplanPermit {
+    fn drop(&mut self) {
+        // No upstream execution is possible before binding. Cancellation and
+        // policy errors must explicitly return even an already granted permit.
+        if let Some(permit) = self.permit.take() {
+            permit.release();
+        }
+    }
+}
+
+impl SelectionProbeBudget {
+    pub(super) async fn release_carried(
+        &mut self,
+    ) -> Result<(), crate::execution::ExecutionUnavailable> {
+        if let Some(mut held) = self.carried.take()
+            && let Some(permit) = held.permit.take()
+        {
+            permit.release_unbound().await?;
+        }
+        Ok(())
+    }
 }
 
 fn available_capacity(node: &BackendNodeConfig, rt: &NodeRuntimeState) -> (u32, u32) {
@@ -135,10 +167,23 @@ impl SchedulerEngine {
         rt: &NodeRuntimeState,
         dry_run: bool,
         request_id: &str,
+        carried: Option<ReplanPermit>,
     ) -> Result<Authorization, crate::execution::ExecutionUnavailable> {
         let Some(board) = self.execution.get().filter(|_| !dry_run) else {
             return Ok(Authorization::Local);
         };
+        if let Some(mut held) = carried {
+            let (local, cap) = available_capacity(node, rt);
+            if let Some(permit) = held.permit.take() {
+                if held.node == node.node_key && held.capacity == cap && local < cap {
+                    tracing::debug!(target: "gateway_execution::reuse", %request_id, node = %node.node_key);
+                    return Ok(Authorization::Shared(permit, cap));
+                }
+                // A different destination or limit requires an acknowledged
+                // release before any further claim, including on a busy board.
+                permit.release_unbound().await?;
+            }
+        }
         let (local, cap) = available_capacity(node, rt);
         if local >= cap {
             return Ok(Authorization::Busy);
@@ -148,7 +193,7 @@ impl SchedulerEngine {
                 .claim_for_request(&node.node_key, cap, request_id)
                 .await?
             {
-                Some(permit) => Authorization::Shared(permit),
+                Some(permit) => Authorization::Shared(permit, cap),
                 None => Authorization::Busy,
             },
         )
@@ -159,7 +204,7 @@ impl SchedulerEngine {
         auth: Authorization,
         slot: Option<ReservedSlot>,
     ) -> Result<Option<ReservedSlot>, crate::execution::ExecutionUnavailable> {
-        if let Authorization::Shared(permit) = auth {
+        if let Authorization::Shared(permit, _) = auth {
             // Recheck live health and session gates after I/O. Never wait for
             // another slot while holding this grant.
             if let Some(s) = &slot {
@@ -249,27 +294,29 @@ impl SchedulerEngine {
     ) -> Result<Option<ReservedSlot>, scheduler_proto::ScheduleError> {
         // Child sessions may share a verified root. Leave them to the full
         // lineage check, and never take a node lock across board I/O.
-        let rt = cand
-            .node_rt
-            .clone()
-            .unwrap_or_else(|| self.get_or_ensure_node_state(&cand.node_key));
-        if budget.blocked.contains(&cand.node_key) {
+        if budget.is_blocked(&cand.node_key) {
             return Ok(None);
         }
-        // A known busy node needs neither a local seat probe nor one of the
-        // bounded Redis attempts. Still subscribe to releases if no peer wins.
-        if !dry_run
-            && budget.has_alternative
-            && let Some(board) = self.execution.get()
+        if let Some(held) = &budget.carried
+            && held.node == cand.node_key
+            && (held.generation.is_none()
+                || held.generation != snap.node_generation(&cand.node_key))
         {
-            let (_, cap) = available_capacity(cand.node_cfg, &rt);
-            if board.prefer_alternative(&cand.node_key, cap) {
-                tracing::debug!(target:"gateway_execution::redirect", node = %cand.node_key, request_id = %req.request_id);
-                tracing::debug!(target:"gateway_execution::suppressed", node = %cand.node_key, request_id = %req.request_id);
-                budget.blocked.push(cand.node_key.clone());
-                return Ok(None);
-            }
+            // Never bind the retired generation or issue a duplicate claim.
+            budget.snapshot_changed = true;
+            return Err(scheduler_proto::ScheduleError::PoolExhausted {
+                retry_after_sec: Some(1),
+                explain: Box::new(explain.clone()),
+            });
         }
+        let fallback;
+        let rt = match cand.node_rt.as_deref() {
+            Some(rt) => rt,
+            None => {
+                fallback = self.get_or_ensure_node_state(&cand.node_key);
+                &fallback
+            }
+        };
         let probe = if !dry_run
             && !req.is_ephemeral_probe
             && req.parent_session_id.is_none()
@@ -277,7 +324,7 @@ impl SchedulerEngine {
         {
             seat_probe(
                 cand,
-                &rt,
+                rt,
                 session_key,
                 self.now_ms(),
                 allow_lru_evict,
@@ -287,12 +334,42 @@ impl SchedulerEngine {
             SeatProbe::Proceed
         };
         if matches!(probe, SeatProbe::Blocked) {
-            budget.blocked.push(cand.node_key.clone());
+            budget.block(&cand.node_key);
             return Ok(None);
         }
         if matches!(probe, SeatProbe::Defer) {
             budget.deferred_seats += 1;
             return Ok(None);
+        }
+        // Avoid contending on the shared hint map for every idle sticky seat
+        // in the free pass. Recheck hints only when this candidate can proceed.
+        if !dry_run
+            && budget.has_alternative
+            && budget
+                .carried
+                .as_ref()
+                .is_none_or(|held| held.node != cand.node_key)
+            && let Some(board) = self.execution.get()
+        {
+            let (_, cap) = available_capacity(cand.node_cfg, rt);
+            if board.prefer_alternative(&cand.node_key, cap) {
+                tracing::debug!(target:"gateway_execution::redirect", node = %cand.node_key, request_id = %req.request_id);
+                tracing::debug!(target:"gateway_execution::suppressed", node = %cand.node_key, request_id = %req.request_id);
+                budget.block(&cand.node_key);
+                return Ok(None);
+            }
+        }
+        // Ranking and seat scans can already have crossed a sync. If so,
+        // restart before spending a grant against a retired candidate.
+        if !dry_run
+            && self.execution.get().is_some()
+            && self.config.load().config_version() != snap.config_version()
+        {
+            budget.snapshot_changed = true;
+            return Err(scheduler_proto::ScheduleError::PoolExhausted {
+                retry_after_sec: Some(1),
+                explain: Box::new(explain.clone()),
+            });
         }
         let admitted = budget.admit(&cand.node_key);
         explain.probe_budget_used = budget.used() as u32;
@@ -300,18 +377,24 @@ impl SchedulerEngine {
             return Ok(None);
         }
         let auth = self
-            .authorize_candidate(cand.node_cfg, &rt, dry_run, &req.request_id)
+            .authorize_candidate(
+                cand.node_cfg,
+                rt,
+                dry_run,
+                &req.request_id,
+                budget.carried.take(),
+            )
             .await
             .map_err(|_| {
                 // Loss of authority must never wait on an unrelated busy node.
-                budget.blocked.clear();
+                budget.clear_blocked();
                 scheduler_proto::ScheduleError::PoolExhausted {
                     retry_after_sec: Some(1),
                     explain: Box::new(explain.clone()),
                 }
             })?;
         if matches!(auth, Authorization::Busy) {
-            budget.blocked.push(cand.node_key.clone());
+            budget.block(&cand.node_key);
             return Ok(None);
         }
         let member = pool
@@ -335,7 +418,7 @@ impl SchedulerEngine {
             pool,
             &member,
             cand.node_cfg,
-            &rt,
+            rt,
             req,
             session_key,
             stood_in,
@@ -354,24 +437,31 @@ impl SchedulerEngine {
             },
         );
         drop(probe);
-        let shared = matches!(auth, Authorization::Shared(_));
-        let slot = self.bind_execution(auth, slot).await.map_err(|_| {
-            budget.blocked.clear();
-            scheduler_proto::ScheduleError::PoolExhausted {
-                retry_after_sec: Some(1),
-                explain: Box::new(explain.clone()),
-            }
-        })?;
-        if shared && slot.is_none() && self.config.load().config_version() != snap.config_version()
+        if !dry_run
+            && slot.is_none()
+            && self.config.load().config_version() != snap.config_version()
         {
-            // A permit from a retired topology was released. Further candidates
-            // from that same snapshot cannot pass the version fence either.
+            if let Authorization::Shared(permit, capacity) = auth {
+                budget.carried = Some(ReplanPermit {
+                    node: cand.node_key.clone(),
+                    generation: snap.node_generation(&cand.node_key),
+                    capacity,
+                    permit: Some(permit),
+                });
+            }
             budget.snapshot_changed = true;
             return Err(scheduler_proto::ScheduleError::PoolExhausted {
                 retry_after_sec: Some(1),
                 explain: Box::new(explain.clone()),
             });
         }
+        let slot = self.bind_execution(auth, slot).await.map_err(|_| {
+            budget.clear_blocked();
+            scheduler_proto::ScheduleError::PoolExhausted {
+                retry_after_sec: Some(1),
+                explain: Box::new(explain.clone()),
+            }
+        })?;
         Ok(slot)
     }
 
@@ -555,9 +645,7 @@ impl SchedulerEngine {
                         || !st.active_hours_ok
                         || !st.proxy_ready
                         || !st.effective_crag_license_ok()
-                        || (node.node_type == NodeType::CodexVm
-                            && st.openai_degraded_restricted
-                            && !admission::openai_degraded_request_exempt(req, node))
+                        || admission::openai_degraded_blocks(node, &st, Some(req))
                         || st.transient_ban_blocks_dispatch(now)
                         || (st.host_memory_pressure && !continuing)
                         || (st.new_sessions_blocked && !continuing_known_session)

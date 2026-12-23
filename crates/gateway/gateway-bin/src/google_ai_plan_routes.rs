@@ -18,6 +18,8 @@
 //!    - `GET|DELETE /api/panel/gemini/google-ai-plan/environments/:id/oauth{/status,}`
 //!    - `POST /api/panel/gemini/google-ai-plan/environments/:id/{probe,test-chat}`
 
+mod prompt_mask;
+
 use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
 use crate::handover::InflightGuard;
 use crate::proxy::{
@@ -38,8 +40,8 @@ use futures_util::stream;
 use gateway_ir::WireProtocol;
 use gateway_platform::google_interactions::{
     GOOGLE_AI_PLAN_MODELS, GoogleAiPlanConfig, GoogleAiPlanTransportMode,
-    GoogleInteractionsErrorKind, classify_google_interactions_error, resolve_google_ai_plan_model,
-    rewrite_native_interactions_request,
+    GoogleInteractionsErrorKind, NativeInteractionsRequest, classify_google_interactions_error,
+    prepare_native_interactions_request, resolve_google_ai_plan_model,
 };
 use gateway_store::{ApiKeyAuthRecord, BillingDelta, NO_ELIGIBLE_NODE_SENTINEL, UsageLogRow};
 use gateway_upstream::{
@@ -745,23 +747,27 @@ async fn handle_native_interactions_inner(
     };
 
     let cfg = gap_client.current_config();
-    let (rewritten_bytes, spec, client_stream) =
-        match rewrite_native_interactions_request(&plain_bytes, &cfg) {
-            Ok(v) => v,
-            Err(msg) => {
-                if let Some(reservation) = rpm_reservation {
-                    rollback_rpm_bounded(
-                        dp,
-                        &state.handover,
-                        api_key.id.as_str(),
-                        reservation,
-                        req_deadline,
-                    )
-                    .await;
-                }
-                return localized_error_response(WireProtocol::Gemini, 400, "invalid_request", msg);
+    let NativeInteractionsRequest {
+        body: rewritten_bytes,
+        spec,
+        stream: client_stream,
+        caller_system,
+    } = match prepare_native_interactions_request(&plain_bytes, &cfg) {
+        Ok(v) => v,
+        Err(msg) => {
+            if let Some(reservation) = rpm_reservation {
+                rollback_rpm_bounded(
+                    dp,
+                    &state.handover,
+                    api_key.id.as_str(),
+                    reservation,
+                    req_deadline,
+                )
+                .await;
             }
-        };
+            return localized_error_response(WireProtocol::Gemini, 400, "invalid_request", msg);
+        }
+    };
     let rewritten_body = Bytes::from(rewritten_bytes);
 
     if !api_key.allows_model(spec.id) {
@@ -1012,6 +1018,11 @@ async fn handle_native_interactions_inner(
         };
 
         let env_id = acquired.selected_node.node_id.to_string();
+        let mask_enabled = gateway_upstream::native_interactions_mask_enabled(
+            &acquired.prompt_policy,
+            dp.fleet_store.get_vm(&env_id).as_deref(),
+            &routing_snap.raw,
+        );
         if !exclude_nodes.contains(&acquired.selected_node.node_key) {
             exclude_nodes.push(acquired.selected_node.node_key.clone());
         }
@@ -1061,6 +1072,11 @@ async fn handle_native_interactions_inner(
 
         match dispatched {
             Ok(mut up_resp) => {
+                let mut prompt_mask = prompt_mask::NativePromptMask::new(
+                    mask_enabled,
+                    &cfg,
+                    caller_system.as_deref(),
+                );
                 if !up_resp.status.is_success() {
                     let mut err_buf = Vec::new();
                     while let Ok(Some(Ok(chunk))) =
@@ -1081,7 +1097,8 @@ async fn handle_native_interactions_inner(
                         )
                     });
                     last_err_status = up_resp.status;
-                    last_err_msg = classified.message.clone();
+                    last_err_msg = prompt_mask.error_message(&classified.message);
+                    prompt_mask.error_body(&mut err_buf);
                     last_raw_err = Some((up_resp.status, up_resp.headers.clone(), err_buf.clone()));
 
                     let (error_class, cooldown_scope, retry_next_account) = match classified.kind {
@@ -1114,7 +1131,7 @@ async fn handle_native_interactions_inner(
                     let fail_report = FailureReport {
                         http_status: up_resp.status.as_u16(),
                         error_class,
-                        error_message: Some(classified.message.clone()),
+                        error_message: Some(last_err_msg.clone()),
                         retry_after_sec: classified.retry_after_secs,
                         cooldown_scope,
                         ..FailureReport::default()
@@ -1150,7 +1167,7 @@ async fn handle_native_interactions_inner(
 
                 // Success! If caller asked for non-streaming JSON (`stream: false`), aggregate cleanly
                 // under the request-level pre-commit deadline and 32 MiB size limit; otherwise stream
-                // SSE frames verbatim while preserving independent `stream_idle_timeout_ms`.
+                // SSE frames with an independent `stream_idle_timeout_ms`.
                 let lease_guard = active_lease.take().map(|(g, _)| g);
                 let dp_clone = dp.clone();
                 let api_key_clone = api_key.clone();
@@ -1163,28 +1180,31 @@ async fn handle_native_interactions_inner(
 
                 if !client_stream {
                     const MAX_NATIVE_GAP_NON_STREAM_BYTES: usize = 32 * 1024 * 1024;
-                    let mut line_buf = String::new();
+                    let mut frames =
+                        gateway_proto::Utf8SseFrameDecoder::new(MAX_NATIVE_GAP_NON_STREAM_BYTES);
                     let mut usage_tuple = (0u64, 0u64, 0u64);
                     let mut final_interaction: Option<Value> = None;
                     let mut stream_err: Option<(u16, String)> = None;
                     let mut total_bytes: usize = 0;
 
-                    let process_line =
-                        |line: &str,
+                    let process_frame =
+                        |frame: &Bytes,
                          usage_tuple: &mut (u64, u64, u64),
                          final_interaction: &mut Option<Value>,
                          stream_err: &mut Option<(u16, String)>| {
-                            let Some(data) = line.strip_prefix("data:") else {
+                            let Some((_, data)) = gateway_proto::parse_sse_frame_event(frame)
+                            else {
                                 return;
                             };
                             let trimmed = data.trim();
                             if trimmed.is_empty() || trimmed == "[DONE]" {
                                 return;
                             }
-                            if let Ok(ev) = serde_json::from_str::<Value>(trimmed) {
+                            if let Ok(mut ev) = serde_json::from_str::<Value>(trimmed) {
                                 match ev.get("event_type").and_then(Value::as_str) {
                                     Some("interaction.completed") => {
-                                        if let Some(inter) = ev.get("interaction") {
+                                        if let Some(inter) = ev.get_mut("interaction") {
+                                            prompt_mask.interaction(inter);
                                             *usage_tuple = extract_interactions_usage(inter);
                                             *final_interaction = Some(inter.clone());
                                         }
@@ -1206,7 +1226,7 @@ async fn handle_native_interactions_inner(
                                             "too_many_requests" => 429,
                                             _ => 502,
                                         };
-                                        *stream_err = Some((st, msg));
+                                        *stream_err = Some((st, prompt_mask.error_message(&msg)));
                                     }
                                     _ => {}
                                 }
@@ -1227,12 +1247,16 @@ async fn handle_native_interactions_inner(
                                     ));
                                     break;
                                 }
-                                line_buf.push_str(&String::from_utf8_lossy(&chunk));
-                                while let Some(nl) = line_buf.find('\n') {
-                                    let line = line_buf[..nl].trim_end_matches('\r').to_owned();
-                                    line_buf.drain(..=nl);
-                                    process_line(
-                                        &line,
+                                let Ok(batch) = frames.push(&chunk) else {
+                                    stream_err = Some((
+                                        502,
+                                        "Interactions frame exceeds response limit".into(),
+                                    ));
+                                    break;
+                                };
+                                for frame in batch {
+                                    process_frame(
+                                        &frame,
                                         &mut usage_tuple,
                                         &mut final_interaction,
                                         &mut stream_err,
@@ -1264,9 +1288,11 @@ async fn handle_native_interactions_inner(
                             }
                         }
                     }
-                    if stream_err.is_none() && !line_buf.trim().is_empty() {
-                        process_line(
-                            line_buf.trim_end_matches('\r'),
+                    if stream_err.is_none()
+                        && let Some(frame) = frames.finish()
+                    {
+                        process_frame(
+                            &frame,
                             &mut usage_tuple,
                             &mut final_interaction,
                             &mut stream_err,
@@ -1408,87 +1434,67 @@ async fn handle_native_interactions_inner(
                     return resp;
                 }
 
-                // Streaming SSE pass-through with background usage/completion tap + RAII retention.
+                // Tap the same transformed completion sent to the client, exactly once.
                 let (tx, rx) = mpsc::channel::<Bytes>(64);
                 tokio::spawn(async move {
                     let _conc_permit = conc_permit;
                     let _inflight = inflight;
-                    let mut line_buf = String::new();
+                    let mut frames =
+                        gateway_proto::Utf8SseFrameDecoder::new(gateway_proto::MAX_BUFFER_BYTES);
                     let mut usage_tuple = (0u64, 0u64, 0u64);
                     let mut saw_completed_ok = false;
                     let mut saw_stream_error = false;
                     let mut upstream_chunk_err = false;
                     let mut downstream_closed = false;
 
-                    let tap_line =
-                        |line: &str,
-                         usage_tuple: &mut (u64, u64, u64),
-                         saw_completed_ok: &mut bool,
-                         saw_stream_error: &mut bool| {
-                            let Some(data) = line.strip_prefix("data:") else {
-                                return;
-                            };
-                            let trimmed = data.trim();
-                            if trimmed.is_empty() || trimmed == "[DONE]" {
-                                return;
+                    'stream: loop {
+                        let chunk = up_resp.body.next_chunk().await;
+                        let eof = chunk.is_none();
+                        let batch = match chunk {
+                            Some(Ok(bytes)) => frames.push(&bytes),
+                            None => Ok(frames.finish().into_iter().collect()),
+                            Some(Err(_)) => {
+                                upstream_chunk_err = true;
+                                break;
                             }
-                            if let Ok(ev) = serde_json::from_str::<Value>(trimmed) {
+                        };
+                        let Ok(batch) = batch else {
+                            upstream_chunk_err = true;
+                            break;
+                        };
+                        for frame in batch {
+                            let Ok(bytes) = prompt_mask.frame(frame, |ev| {
                                 match ev.get("event_type").and_then(Value::as_str) {
                                     Some("interaction.completed") => {
                                         if let Some(inter) = ev.get("interaction") {
-                                            *usage_tuple = extract_interactions_usage(inter);
+                                            usage_tuple = extract_interactions_usage(inter);
                                             if matches!(
                                                 inter.get("status").and_then(Value::as_str),
                                                 Some(
                                                     "completed" | "requires_action" | "incomplete"
                                                 )
                                             ) {
-                                                *saw_completed_ok = true;
+                                                saw_completed_ok = true;
                                             } else {
-                                                *saw_stream_error = true;
+                                                saw_stream_error = true;
                                             }
                                         }
                                     }
-                                    Some("error") => {
-                                        *saw_stream_error = true;
-                                    }
+                                    Some("error") => saw_stream_error = true,
                                     _ => {}
                                 }
-                            }
-                        };
-
-                    while let Some(chunk_res) = up_resp.body.next_chunk().await {
-                        match chunk_res {
-                            Ok(chunk) => {
-                                line_buf.push_str(&String::from_utf8_lossy(&chunk));
-                                while let Some(nl) = line_buf.find('\n') {
-                                    let line = line_buf[..nl].trim_end_matches('\r').to_owned();
-                                    line_buf.drain(..=nl);
-                                    tap_line(
-                                        &line,
-                                        &mut usage_tuple,
-                                        &mut saw_completed_ok,
-                                        &mut saw_stream_error,
-                                    );
-                                }
-                                if tx.send(chunk).await.is_err() {
-                                    downstream_closed = true;
-                                    break;
-                                }
-                            }
-                            Err(_) => {
+                            }) else {
                                 upstream_chunk_err = true;
-                                break;
+                                break 'stream;
+                            };
+                            if tx.send(bytes).await.is_err() {
+                                downstream_closed = true;
+                                break 'stream;
                             }
                         }
-                    }
-                    if !line_buf.trim().is_empty() {
-                        tap_line(
-                            line_buf.trim_end_matches('\r'),
-                            &mut usage_tuple,
-                            &mut saw_completed_ok,
-                            &mut saw_stream_error,
-                        );
+                        if eof {
+                            break;
+                        }
                     }
 
                     let stream_verified = saw_completed_ok

@@ -60,6 +60,8 @@ type Draft = {
   mode: ClaudeTranslationMode
   on_failure: ClaudeTranslationConfig['on_failure']
   model: string
+  api_base: string
+  protocol: ClaudeTranslationConfig['protocol']
   adaptive_prompt: boolean
   split_prompt: boolean
 } & Record<NumberField | BudgetField, string>
@@ -69,6 +71,8 @@ function toDraft(config: ClaudeTranslationConfig): Draft {
     mode: config.mode,
     on_failure: config.on_failure,
     model: config.model,
+    api_base: config.api_base,
+    protocol: config.protocol,
     adaptive_prompt: config.adaptive_prompt,
     split_prompt: config.split_prompt,
     timeout_ms: String(config.timeout_ms),
@@ -86,6 +90,8 @@ function toPatch(draft: Draft): ClaudeTranslationPatch {
     mode: draft.mode,
     on_failure: draft.on_failure,
     model: draft.model.trim(),
+    api_base: draft.api_base.trim(),
+    protocol: draft.protocol,
     adaptive_prompt: draft.adaptive_prompt,
     split_prompt: draft.split_prompt,
     timeout_ms: Number(draft.timeout_ms),
@@ -238,7 +244,9 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
       const connect = body.action === 'connect'
       setResult(
         connect
-          ? 'DeepSeek 连接成功'
+          ? body.api_base
+            ? `自定义端点连接成功`
+            : 'DeepSeek 连接成功'
           : reply.skipped
             ? `无需翻译 · ${reply.text}`
             : reply.text
@@ -432,7 +440,11 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
               </p>
             ) : (
               <>
-                <p>本轮待译文本会发送至 DeepSeek 官方 API，可能产生费用。</p>
+                <p>
+                  {draft.api_base
+                    ? `本轮待译文本会发送至自定义端点（${draft.api_base}），可能产生费用。`
+                    : '本轮待译文本会发送至 DeepSeek 官方 API，可能产生费用。'}
+                </p>
                 <div className='grid gap-4 sm:grid-cols-2'>
                   <div className='space-y-1.5'>
                     <Label htmlFor='claude-translation-model'>
@@ -461,6 +473,53 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
                       disabled={clearKey || !canStore}
                       value={key}
                       onChange={(e) => setKey(e.target.value.trim())}
+                    />
+                  </div>
+                </div>
+
+                <div className='grid gap-4 sm:grid-cols-2'>
+                  <div className='space-y-1.5'>
+                    <Label htmlFor='claude-translation-protocol'>
+                      自定义端点 · 协议
+                    </Label>
+                    <select
+                      id='claude-translation-protocol'
+                      className='h-9 w-full rounded-md border border-input bg-transparent px-3 text-sm'
+                      value={draft.protocol}
+                      onChange={(e) =>
+                        setDraft((d) => ({
+                          ...d,
+                          protocol: e.target
+                            .value as ClaudeTranslationConfig['protocol'],
+                        }))
+                      }
+                    >
+                      <option value='openai'>
+                        openai（/v1/chat/completions）
+                      </option>
+                      <option value='anthropic'>
+                        anthropic（/v1/messages）
+                      </option>
+                    </select>
+                  </div>
+                  <div className='space-y-1.5'>
+                    <Label htmlFor='claude-translation-api-base'>
+                      端点地址（留空 = DeepSeek 官方）
+                    </Label>
+                    <p className='text-xs text-muted-foreground'>
+                      换端点时密钥留空，现有密钥（含环境变量
+                      DEEPSEEK_API_KEY）会原样发给新端点。
+                    </p>
+                    <Input
+                      id='claude-translation-api-base'
+                      placeholder='https://your-relay.example.com'
+                      value={draft.api_base}
+                      onChange={(e) =>
+                        setDraft((d) => ({
+                          ...d,
+                          api_base: e.target.value.trim(),
+                        }))
+                      }
                     />
                   </div>
                 </div>
@@ -581,7 +640,10 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
               <p className='text-xs text-muted-foreground'>
                 {local
                   ? '测试只在本地运行。'
-                  : '测试会调用 DeepSeek，可能产生费用：用上面填写的密钥，留空则用当前生效的密钥。'}
+                  : (draft.api_base
+                      ? `测试会调用自定义端点（${draft.api_base}）`
+                      : '测试会调用 DeepSeek') +
+                    '，可能产生费用：用上面填写的密钥，留空则用当前生效的密钥。换端点后密钥留空，会把现有密钥（含环境变量 DEEPSEEK_API_KEY）发给新端点。'}
                 测试不保存设置。
               </p>
             </div>

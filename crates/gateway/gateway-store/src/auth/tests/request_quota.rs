@@ -1,6 +1,9 @@
 use super::*;
 use crate::{GatewayCacheConfig, db::test_pg::IsolatedPgSchema};
 
+#[path = "quota_topology.rs"]
+mod topology;
+
 async fn fixture() -> Option<IsolatedPgSchema> {
     let pg = IsolatedPgSchema::open("req_hold", 8).await?;
     let db = pg.pool.get().await.unwrap();
@@ -53,7 +56,7 @@ async fn expired_prepare_is_fenced_but_dispatch_and_legacy_are_not_refunded() {
     let a = store(&pg);
     let b = store(&pg);
     let db = pg.pool.get().await.unwrap();
-    let stale = a
+    let (stale, checkout) = a
         .prepare_request("k", "aborted", false)
         .await
         .unwrap()
@@ -72,7 +75,7 @@ async fn expired_prepare_is_fenced_but_dispatch_and_legacy_are_not_refunded() {
         .await
         .unwrap()
         .unwrap();
-    assert!(stale.arm_request_impl("late").await.is_err());
+    assert!(stale.arm_request_impl(checkout, "late").await.is_err());
     drop(stale);
     db.batch_execute("UPDATE request_quota_holds SET reserved_at=now()-interval '2 days'")
         .await
@@ -95,6 +98,160 @@ async fn expired_prepare_is_fenced_but_dispatch_and_legacy_are_not_refunded() {
     assert_eq!(row.get::<_, &str>(1), "scheduler");
     drop(fresh);
     released(&pg).await;
+    drop(db);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn lost_commit_confirmation_requires_exact_live_operation_and_stage() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let (held, db) = auth
+        .prepare_request("k", "receipt", true)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(db);
+    assert!(
+        held.confirm_request_commit(Some("scheduler"))
+            .await
+            .is_err()
+    );
+    let db = held.confirm_request_commit(None).await.unwrap();
+    held.arm_request_impl(db, "scheduler").await.unwrap();
+    assert!(held.confirm_request_commit(None).await.is_err());
+    assert!(held.confirm_request_commit(Some("other")).await.is_err());
+    let db = held
+        .confirm_request_commit(Some("scheduler"))
+        .await
+        .unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE request_quota_holds SET owner_id='peer' WHERE api_key_id='k'",
+            &[]
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    assert!(
+        held.confirm_request_commit(Some("scheduler"))
+            .await
+            .is_err()
+    );
+    let op = live_op(&pg).await.unwrap();
+    super::request_quota::release(&pg.pool, "k", &op, &held.instance_id)
+        .await
+        .unwrap();
+    assert_eq!(live_op(&pg).await, Some(op));
+    drop(db);
+    drop(held);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn dispatch_arms_with_one_checkout_and_returns_it_before_scheduling() {
+    let Some(pg) = fixture().await else { return };
+    let a = store(&pg);
+    let (store, checkout) = a.prepare_request("k", "one", false).await.unwrap().unwrap();
+    let mut busy = Vec::new();
+    for _ in 1..pg.pool.status().max_size {
+        busy.push(pg.pool.get().await.unwrap());
+    }
+    assert_eq!(pg.pool.status().available, 0);
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        store.arm_request_impl(checkout, "scheduler"),
+    )
+    .await
+    .expect("arming must not queue for a second connection")
+    .unwrap();
+    assert_eq!(pg.pool.status().available, 1);
+    let row = busy[0]
+        .query_one(
+            "SELECT prepare_until IS NULL AND dispatch_intent_at IS NOT NULL, scheduler_request_id
+         FROM request_quota_holds WHERE api_key_id='k'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(row.get::<_, bool>(0));
+    assert_eq!(row.get::<_, &str>(1), "scheduler");
+    drop(busy);
+    drop(store);
+    released(&pg).await;
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn pipelined_hold_observes_prior_writer_and_rejects_unlocked_keys() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let mut db = pg.pool.get().await.unwrap();
+    db.batch_execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS key_mode text")
+        .await
+        .unwrap();
+    let tx = db.transaction().await.unwrap();
+    tx.query_one("SELECT 1 FROM api_keys WHERE id='k' FOR UPDATE", &[])
+        .await
+        .unwrap();
+    let pending = auth.prepare_request("k", "waiting", true);
+    tokio::pin!(pending);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            tokio::select! {
+                _ = &mut pending => panic!("reservation bypassed the row lock"),
+                // pg_stat_activity may retain the pre-checkout backend list
+                // throughout this transaction. Inspect the live wait instead.
+                blocked = tx.query_one(
+                    "SELECT EXISTS (SELECT FROM pg_locks
+                      WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))", &[]
+                ) => if blocked.unwrap().get::<_, bool>(0) { break; },
+            }
+        }
+    })
+    .await
+    .expect("reservation never reached PG");
+    tx.execute(
+        "INSERT INTO request_quota_holds(op_id,api_key_id,request_id)
+                VALUES ('req:prior','k','first')",
+        &[],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert!(pending.await.unwrap().is_none());
+    db.batch_execute("UPDATE api_keys SET key_mode='other' WHERE id='other'")
+        .await
+        .unwrap();
+    assert!(
+        auth.prepare_request("other", "unlocked", true)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    db.batch_execute("UPDATE api_keys SET key_mode='standard',status='disabled' WHERE id='other'")
+        .await
+        .unwrap();
+    assert!(
+        auth.prepare_request("other", "disabled", true)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        auth.prepare_request("missing", "absent", true)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        db.query_one("SELECT count(*) FROM request_quota_holds", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        1
+    );
     drop(db);
     pg.cleanup().await;
 }
@@ -279,7 +436,12 @@ async fn process_exit_leaves_unknown_held_and_terminal_recoverable() {
         )
         .await
         .unwrap();
-    let child = std::process::Command::new(std::env::current_exe().unwrap())
+    // An explicitly supplied older gateway-store test executable writes the same
+    // fixture for the rolling-upgrade case. The recovering process is always new.
+    let origin = std::env::var_os("VM2API_TEST_QUOTA_ORIGIN_BIN")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::current_exe().unwrap());
+    let child = std::process::Command::new(origin)
         .env(CHILD, &pg.url)
         .args([
             "--ignored",
@@ -389,6 +551,30 @@ async fn queued_hash_reads_share_only_the_checkout_and_cancel_safely() {
         assert_eq!(record.unwrap().unwrap().id.as_str(), "k");
     }
     assert!(auth.pending_reads.lock().is_empty());
+    // The MVCC snapshot includes the local overlay. Neither the ordinary
+    // checkout group nor a later request may reuse that snapshot.
+    let mut busy = Vec::new();
+    for _ in 0..pg.pool.status().max_size {
+        busy.push(pg.pool.get().await.unwrap());
+    }
+    let mut first = Box::pin(auth.authenticate_with_mvcc_reconcile("shared", "a", 1));
+    let mut second = Box::pin(auth.authenticate_with_mvcc_reconcile("shared", "b", 2));
+    let mut ordinary = Box::pin(auth.load_key_by_hash_from_db("shared"));
+    {
+        use std::future::Future;
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(pg.pool.status().waiting, 1);
+        assert!(ordinary.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(pg.pool.status().waiting, 2);
+    }
+    drop(busy);
+    let (a, b, c) = tokio::join!(first, second, ordinary);
+    for record in [a, b, c] {
+        assert_eq!(record.unwrap().unwrap().id.as_str(), "k");
+    }
+    assert!(auth.pending_snapshots.lock().is_empty());
     pg.pool
         .get()
         .await
@@ -398,6 +584,12 @@ async fn queued_hash_reads_share_only_the_checkout_and_cancel_safely() {
         .unwrap();
     assert!(
         auth.load_key_by_hash_from_db("shared")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        auth.authenticate_with_mvcc_reconcile("shared", "b", 3)
             .await
             .unwrap()
             .is_none()
@@ -550,6 +742,47 @@ async fn parallel_last_unit_refund_late_replay_and_exactly_one_charge() {
     assert_eq!(row.get::<_, f64>(4), 0.25);
     assert_eq!(row.get::<_, &str>(5), "quota_exhausted");
     assert_eq!(row.get::<_, i64>(6), 1);
+    drop(db);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn hot_key_waiters_leave_pool_room_and_cancel_without_charging() {
+    let Some(pg) = fixture().await else { return };
+    let a = store(&pg);
+    let mut db = pg.pool.get().await.unwrap();
+    let tx = db.transaction().await.unwrap();
+    tx.query_one("SELECT id FROM api_keys WHERE id='k' FOR UPDATE", &[])
+        .await
+        .unwrap();
+    let mut hot = tokio::task::JoinSet::new();
+    for _ in 0..12 {
+        let a = a.clone();
+        hot.spawn(async move { a.reserve_request_quota("k", "hot").await });
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while pg.pool.status().size < 3 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let other = tokio::time::timeout(
+        Duration::from_secs(1),
+        a.reserve_request_quota("other", "cold"),
+    )
+    .await
+    .expect("unrelated key must not wait behind the hot row")
+    .unwrap()
+    .unwrap();
+    assert!(pg.pool.status().size <= 4);
+    hot.shutdown().await;
+    drop(other);
+    tx.commit().await.unwrap();
+    db.query_one("SELECT id FROM api_keys WHERE id='k' FOR UPDATE", &[])
+        .await
+        .unwrap();
+    released(&pg).await;
     drop(db);
     pg.cleanup().await;
 }

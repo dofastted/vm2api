@@ -13,6 +13,8 @@ const defaults: ClaudeTranslationConfig = {
   mode: 'zh-en',
   on_failure: 'forward',
   model: 'deepseek-flash',
+  api_base: '',
+  protocol: 'openai',
   timeout_ms: 8000,
   adaptive_prompt: false,
   split_prompt: false,

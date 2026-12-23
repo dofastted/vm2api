@@ -58,6 +58,7 @@ pub struct IndexedSnapshot {
     pub raw: ConfigSnapshot,
     pools_by_id: HashMap<PoolId, usize>,
     nodes_by_key: HashMap<NodeKey, usize>,
+    node_generations: Vec<u64>,
     node_rts: Vec<Option<Arc<NodeRuntimeState>>>,
     pool_indices: Vec<PoolCompiledIndex>,
     node_pools: HashMap<NodeKey, SmallVec<[PoolId; 4]>>,
@@ -208,6 +209,7 @@ impl IndexedSnapshot {
         }
 
         Self {
+            node_generations: vec![raw.config_version; raw.nodes.len()],
             raw,
             pools_by_id,
             nodes_by_key,
@@ -256,6 +258,38 @@ impl IndexedSnapshot {
         self.pools_by_id
             .get(pool_id)
             .and_then(|&idx| self.pool_indices.get(idx))
+    }
+
+    // A replan may skip several snapshots. A name that disappeared and
+    // returned must not inherit an unbound permit from the previous node.
+    pub(crate) fn inherit_node_generations(&mut self, previous: &Self) {
+        for (i, node) in self.raw.nodes.iter().enumerate() {
+            let key = node.node_key.as_str();
+            let binding = |snap: &Self| {
+                snap.raw
+                    .gemini_turn_bindings
+                    .get(key)
+                    .map(|b| (b.credential_generation.clone(), b.api_key))
+            };
+            if let Some(old) = previous.get_node(key)
+                && old.node_id == node.node_id
+                && old.node_type == node.node_type
+                && old.owner_id == node.owner_id
+                && old.provider == node.provider
+                && old.protocol == node.protocol
+                && old.account_session_key == node.account_session_key
+                && binding(previous) == binding(self)
+                && let Some(generation) = previous.node_generation(key)
+            {
+                self.node_generations[i] = generation;
+            }
+        }
+    }
+
+    pub(crate) fn node_generation(&self, key: &str) -> Option<u64> {
+        self.nodes_by_key
+            .get(key)
+            .map(|&i| self.node_generations[i])
     }
 
     pub fn get_node(&self, node_key: &str) -> Option<&BackendNodeConfig> {

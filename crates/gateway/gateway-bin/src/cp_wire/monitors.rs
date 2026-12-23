@@ -1030,7 +1030,7 @@ impl vm2_monitors::health_probe::HealthWorld for HealthWorldImpl {
     }
 
     fn fable_requires_max(&self) -> bool {
-        (self.shared.routing)().pointer("/pool/fable_requires_max") == Some(&Value::Bool(true))
+        (self.shared.routing)().pointer("/pool/fable_requires_max") != Some(&Value::Bool(false))
     }
 
     fn run_chat<'a>(&'a self, vm: &'a Value, real: &'a Value) -> BoxFut<'a, Result<Value, String>> {

@@ -21,7 +21,7 @@
 //! | `POST /vms/:id/restart` | done (vm2-slot `SlotCmd::Restart`) |
 //! | `PATCH /vms/:id` | done (id → 400 `slot_id_immutable`; all other fields, panel-routes.mjs:6443) |
 //! | `POST /vms/create` | done (create.rs over S6b `SlotLifecycle::create`) |
-//! | `POST /vms/:id/schedulable`, `/vms/schedule/{hold,resume}`, `/vms/:id/auto-stop/cancel`, `PATCH /vms/:id/owner`, `/vms/:id/{activate,deactivate}`, `/vms/:id/cooldown/clear`, `/vms/:id/circuit/reset`, `GET /vms/fleet-status` | done (sched.rs) |
+//! | `POST /vms/:id/schedulable`, `/vms/schedule/{hold,resume}`, `/vms/:id/auto-stop/cancel`, `PATCH /vms/:id/owner`, `/vms/:id/{activate,deactivate}`, `/vms/:id/cooldown/clear`, `/vms/:id/circuit/reset`, `/vms/:id/maintain`, `GET /vms/fleet-status` | done (sched.rs) |
 //! | `GET/PUT /vms/:id/package`, `POST /vms/package`, `POST /vms/fleet-update`, `POST /fleet/reconcile`, `POST /vms/slot-policy`, `POST /vms/reconcile-fingerprints` | done (fleet.rs over S6b) |
 //! | `GET/PUT/PATCH /afo/mode`, `GET /suppliers`, `PUT/PATCH /vms/:id/supplier`, `POST /vms/:id/{warmup,warmup/graduate}`, `GET/PUT/DELETE /vms/:id/test-schedule`, `GET/PUT /test-schedule/default`, `POST /test-schedule/sync`, `GET /credentials/lifecycles(/events)`, `GET /vms/:id/{health,diagnose,desktop}`, `POST /vms/:id/{exit-probe,credentials/sync,collect-identity,usage/query,probe,claude-reset/query,claude-reset/redeem,reconcile-fingerprint,test-chat,count-tokens,desktop}`, `POST /probe`, `GET /test-models`, `GET/POST /health-probe`, `GET/POST /usage-probe`, `GET /lifecycle/reconcile`, `POST /vms/pool-policy`, `GET /vms/create-options` | done (ops.rs over `SlotOpsRuntime`) |
 //! | `POST /vms/:id/update-claude-code` | done (fixed 410, panel-routes.mjs:7480) |
@@ -145,6 +145,11 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
             Method::Post,
             "/api/panel/vms/:id/circuit/reset",
             post(sched::circuit_reset),
+        ),
+        (
+            Method::Post,
+            "/api/panel/vms/:id/maintain",
+            post(sched::maintain),
         ),
         (
             Method::Get,

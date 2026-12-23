@@ -492,7 +492,7 @@ fetch_gemini_host_file() {
       printf '%s\\n' '{"geminiDefaultLinuxAmd64":{"tag":"payload-2026.12.06-gemini-0.6.15","assets":{"manifest.json":{"sha256":"'"$(printf 'a%.0s' {1..64})"'"},"crag-license-public.pem":{"sha256":"'"$(printf 'b%.0s' {1..64})"'"}}}}' > "$4"
       ;;
     scripts/fetch-default-gemini.py)
-      printf '%s\\n' '# --reuse-agy --subscription-dir' > "$4"
+      printf '%s\\n' '# --reuse-agy --subscription-dir' '# runs fetch-artifact-grant.mjs' > "$4"
       ;;
     *)
       : > "$4"
@@ -502,6 +502,7 @@ fetch_gemini_host_file() {
 python3() {
   if [ "$1" = "-I" ] && [[ "$2" == */scripts/fetch-default-gemini.py ]]; then
     local staging_root="\${2%/scripts/fetch-default-gemini.py}"
+    [ -f "$staging_root/legacy/scripts/install-gemini-payload.mjs" ] || { echo "missing install-gemini-payload.mjs" >&2; return 1; }
     [ -f "$staging_root/scripts/fetch-artifact-grant.mjs" ] || { echo "missing fetch-artifact-grant.mjs" >&2; return 1; }
     [ -f "$staging_root/legacy/node/src/lib/gemini/artifact-grant.mjs" ] || { echo "missing gemini/artifact-grant.mjs" >&2; return 1; }
     printf '%s\\n' "\${@:3}" > "$ARGS_LOG"
@@ -586,7 +587,7 @@ fetch_gemini_host_file() {
       printf '%s\\n' '{"geminiDefaultLinuxAmd64":{"tag":"payload-2026.12.06-gemini-0.6.15","assets":{"manifest.json":{"sha256":"'"$(printf 'a%.0s' {1..64})"'"},"crag-license-public.pem":{"sha256":"'"$(printf 'b%.0s' {1..64})"'"}}}}' > "$4"
       ;;
     scripts/fetch-default-gemini.py)
-      printf '%s\\n' '# --reuse-agy --subscription-dir' > "$4"
+      printf '%s\\n' '# --reuse-agy --subscription-dir' '# runs fetch-artifact-grant.mjs' > "$4"
       ;;
     scripts/fetch-artifact-grant.mjs)
       printf '%s\\n' "import { validateArtifactGrantResponse } from '../src/lib/admin/artifact-grant.mjs'" > "$4"
@@ -617,4 +618,71 @@ prepare_gemini_host v2.0.139 image required
   assert.ok(legacyFetched.includes('src/lib/admin/artifact-grant.mjs'), legacyFetched)
   assert.ok(!legacyFetched.includes('legacy/node/src/lib/gemini/artifact-grant.mjs'), legacyFetched)
   assert.ok(!legacyFetched.includes('src/lib/gemini/artifact-grant.mjs'), legacyFetched)
+})
+
+test('prepare_gemini_host for the current release fetches no Node files and never asks for node', (t) => {
+  const script = fs.readFileSync(path.join(root, 'deploy/install.sh'), 'utf8')
+  const defs = script.split('\nCOMMAND="install"\n')[0]
+  const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-no-node-install-'))
+  t.after(() => fs.rmSync(dest, { recursive: true, force: true }))
+  const hostDir = path.join(dest, 'host')
+  fs.mkdirSync(hostDir, { mode: 0o700 })
+  fs.mkdirSync(path.join(dest, 'data/crag-gemini-subscription'), { recursive: true })
+  const fetchedLog = path.join(dest, 'fetched.log')
+  const argsLog = path.join(dest, 'fetch_args.log')
+  const harness = `
+${defs.replace('local host_dir=/usr/local/lib/vm2api-gemini', 'local host_dir="$TEST_HOST_DIR"')}
+INSTALL_DIR="$1"
+TEST_HOST_DIR="$2"
+FETCHED_LOG="$3"
+ARGS_LOG="$4"
+REPO="$5"
+NO_START=0
+HOST_ARCH=amd64
+GEMINI_PAYLOAD_SOURCE=
+VM2API_GEMINI_PAYLOAD_SOURCE=
+env_get() { :; }
+prepare_gemini_maintenance() { :; }
+prepare_gemini_dependencies() { :; }
+require_gemini_node() { echo "node must not be required" >&2; exit 3; }
+gemini_apparmor_userns_restricted() { return 1; }
+info() { :; }
+err() { echo "$*" >&2; }
+systemctl() {
+  if [ "$1" = show ]; then echo 255; return 0; fi
+  return 1
+}
+uname() { echo Linux; }
+fetch_gemini_host_file() {
+  echo "$3" >> "$FETCHED_LOG"
+  mkdir -p "$(dirname "$4")"
+  if [ "$3" = deploy/payload.json ]; then
+    printf '%s\\n' '{"geminiDefaultLinuxAmd64":{"tag":"payload-2026.12.06-gemini-0.6.15","assets":{"manifest.json":{"sha256":"'"$(printf 'a%.0s' {1..64})"'"},"crag-license-public.pem":{"sha256":"'"$(printf 'b%.0s' {1..64})"'"}}}}' > "$4"
+  else
+    cp "$REPO/$3" "$4"
+  fi
+}
+python3() {
+  if [ "$1" = "-I" ] && [[ "$2" == */scripts/fetch-default-gemini.py ]]; then
+    printf '%s\\n' "\${@:3}" > "$ARGS_LOG"
+    return 42
+  fi
+  command python3 "$@"
+}
+prepare_gemini_host v9.9.9 image required
+`
+  const harnessPath = path.join(dest, 'harness.sh')
+  fs.writeFileSync(harnessPath, harness, 'utf8')
+  const result = spawnSync('bash', [harnessPath, dest, hostDir, fetchedLog, argsLog, root], {
+    encoding: 'utf8',
+    timeout: 10_000,
+  })
+  assert.equal(result.status, 1, result.stderr)
+  const fetched = fs.readFileSync(fetchedLog, 'utf8').trim().split('\n')
+  assert.ok(fetched.includes('scripts/fetch-default-gemini.py'), fetched)
+  assert.deepEqual(
+    fetched.filter((file) => file.endsWith('.mjs')),
+    [],
+  )
+  assert.ok(fs.readFileSync(argsLog, 'utf8').split('\n').includes('--subscription-dir'))
 })

@@ -768,18 +768,37 @@ impl ApiKeysRepo {
 
     /// Include bindings for image lists and for single-key scope checks in one MVCC snapshot.
     pub async fn panel_keys(&self, id: Option<&str>) -> Result<Vec<(ApiKeyRecord, Vec<String>)>> {
+        let start = std::time::Instant::now();
         let c = self.store.db().hot().await?;
-        c.query(
+        let acquired = std::time::Instant::now();
+        let rows = c.query(
             "SELECT k.*, ARRAY(SELECT b.pool_id FROM api_key_pool_bindings b
                     WHERE (k.key_mode='image_only' OR $1::text IS NOT NULL) AND b.api_key_id=k.id ORDER BY b.pool_id)
                     AS image_pools FROM api_keys k WHERE k.deleted_at IS NULL
                     AND ($1::text IS NULL OR k.id=$1) ORDER BY k.created_at",
             &[&id],
         )
-        .await?
-        .iter()
-        .map(|r| Ok((ApiKeyRecord::from_row(r)?, r.try_get("image_pools")?)))
-        .collect()
+        .await?;
+        let fetched = std::time::Instant::now();
+        // Buffered rows own their data. Return the hot connection before decoding the list.
+        drop(c);
+        let projection = std::time::Instant::now();
+        let result: Result<Vec<_>> = rows
+            .iter()
+            .map(|r| Ok((ApiKeyRecord::from_row(r)?, r.try_get("image_pools")?)))
+            .collect();
+        tracing::debug!(
+            target: "panel_read",
+            operation = "panel_keys",
+            single = id.is_some(),
+            rows = rows.len(),
+            pool_us = (acquired - start).as_micros() as u64,
+            query_us = (fetched - acquired).as_micros() as u64,
+            projection_us = projection.elapsed().as_micros() as u64,
+            projection_ok = result.is_ok(),
+            "panel read phases"
+        );
+        result
     }
 
     pub async fn disable_image_key(&self, id: &str) -> Result<Option<ApiKeyRecord>> {

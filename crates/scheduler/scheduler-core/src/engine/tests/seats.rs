@@ -1511,6 +1511,58 @@ fn two_vms(codex: bool, sticky: bool) -> BootstrapRequest {
     cfg
 }
 
+#[tokio::test]
+async fn local_config_change_during_selection_replans_on_current_members() {
+    #[derive(Debug, Default)]
+    struct SyncClock {
+        engine: std::sync::OnceLock<std::sync::Weak<SchedulerEngine>>,
+        synced: std::sync::atomic::AtomicBool,
+    }
+    impl crate::Clock for SyncClock {
+        fn now_ms(&self) -> u64 {
+            // The first clock read under the session gate is inside plan_round,
+            // after it has chosen its snapshot but before the first reservation.
+            if let Some(engine) = self.engine.get().and_then(std::sync::Weak::upgrade)
+                && !self.synced.load(Ordering::SeqCst)
+                && engine
+                    .session_gates
+                    .peek(&ScopedSessionKey::for_api_key(
+                        "p",
+                        ModelFamily::Claude,
+                        "A",
+                        "new",
+                    ))
+                    .0
+                && !self.synced.swap(true, Ordering::SeqCst)
+            {
+                let mut next = two_vms(false, true).config_snapshot;
+                next.config_version = 2;
+                next.pools[0].members.remove(0);
+                assert!(
+                    engine
+                        .sync_config(scheduler_proto::ConfigSyncRequest {
+                            config_version: 2,
+                            config_snapshot: next,
+                        })
+                        .applied
+                );
+            }
+            1_800_000_000_000
+        }
+    }
+    let clock = Arc::new(SyncClock::default());
+    let engine = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        clock.clone(),
+    ));
+    engine.bootstrap(two_vms(false, true));
+    clock.engine.set(Arc::downgrade(&engine)).unwrap();
+    let lease = engine.acquire(request("A", "new", None)).await.unwrap();
+    assert_eq!(lease.explain.config_version, 2);
+    assert_eq!(lease.selected_node.node_key, "claude_vm:B");
+    assert_eq!(engine.leases.len(), 1);
+}
+
 async fn committed(engine: &SchedulerEngine, req: AcquireRequest) -> scheduler_proto::LeaseId {
     let lease_id = engine.acquire(req).await.unwrap().lease_id;
     assert!(

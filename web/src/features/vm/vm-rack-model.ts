@@ -9,6 +9,7 @@ import {
   vmManuallyOff,
 } from '@/lib/vm-status'
 import { fableRow } from '@/features/vm/usage-meter'
+import { degradationKey } from './openai-degradation-state'
 
 /**
  * 顶层二态分区（可用 / 不可用）：
@@ -30,9 +31,22 @@ export function zoneOf(vm: Vm): VmZone {
   return availabilityStateOf(vm)
 }
 
+/**
+ * Codex 账号被 openai-degraded 插件判为降智（未到阈值仍在接单）或受限（解除前即使探测已正常也算）。
+ * 只影响列表分档，不改 `isRestrictedSchedule`：未受限的降智账号实际仍可调度。
+ */
+export function openAiDegradedState(vm: Vm): 'restricted' | 'degraded' | null {
+  if (!isCodexVm(vm)) return null
+  const key = degradationKey(vm.openai_degradation ?? null)
+  return key === 'restricted' || key === 'degraded' ? key : null
+}
+
+/** 「正常」只给没降智、完全可用的账号；不可用优先于降智。 */
 export function vmListState(vm: Vm): VmListState {
   if (zoneOf(vm) === 'unavailable') return 'unavailable'
-  return isRestrictedSchedule(vm) ? 'restricted' : 'normal'
+  return isRestrictedSchedule(vm) || openAiDegradedState(vm)
+    ? 'restricted'
+    : 'normal'
 }
 
 /** 需关注：受限，或者不可用且要人处理。运维自己关掉的不算。 */

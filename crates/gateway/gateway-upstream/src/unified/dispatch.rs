@@ -207,16 +207,21 @@ impl FailoverRunner {
             }
         };
         let gemini_prompt_audit = |payload| {
+            // Even official clients can receive operator instructions. The audit returns
+            // no mask or deduction for a payload with no retained gateway injection.
             if super::request_prep::resolve_effective_gemini_prompt_mask_enabled(
                 slot_ctx,
-                draft.facts().client_origin.is_agy_cli(),
                 prompt_policy,
                 vm_rec,
                 routing_raw,
             ) {
-                gateway_platform::gemini_native::build_gemini_persona_mask_audit(draft, payload)
+                Some(
+                    gateway_platform::gemini_native::build_gemini_persona_mask_audit(
+                        draft, payload,
+                    ),
+                )
             } else {
-                (None, None)
+                None
             }
         };
         let inbound_val = if slot_ctx.channel == TargetChannel::GeminiCrag {
@@ -954,6 +959,7 @@ impl FailoverRunner {
                 ))
             }
             TargetChannel::GeminiCrag => {
+                use gateway_platform::gemini_native::KERNEL_PROMPT_MASK_HEADER;
                 let default_google_search = resolve_gemini_default_google_search(routing_raw);
                 let mut outbound = GeminiNativeBuilder::default()
                     .with_default_google_search(default_google_search)
@@ -964,8 +970,11 @@ impl FailoverRunner {
                             e.to_string(),
                         ))
                     })?;
-                let (persona_hide, persona_mask) =
+                let gateway_audit =
                     gemini_prompt_audit(GeminiPromptPayload::Crag(&outbound.payload));
+                let request_report =
+                    !turn_binding.is_some_and(|binding| binding.api_key) && gateway_audit.is_some();
+                let (persona_hide, persona_mask) = gateway_audit.unwrap_or_default();
                 // Internal per-request kernel policy from the live `routing.gemini.pool` (the
                 // inbound `gateway_policy` key is stripped at parse time, so it is never the
                 // caller's). The kernel's first-byte deadline sits just below ours, so the kernel
@@ -1012,15 +1021,24 @@ impl FailoverRunner {
                     headers: Some(flatten_headers_lowercase(&outbound.headers)),
                     cli_final_headers: None,
                 });
+                let defer_maintenance =
+                    !super::is_panel_diagnostics_request(&ctx.api_key, &ctx.headers);
+                if request_report {
+                    outbound.headers.insert(
+                        KERNEL_PROMPT_MASK_HEADER,
+                        http::HeaderValue::from_static("1"),
+                    );
+                }
                 let response = self
                     .gemini_client()
-                    .dispatch_turn(
+                    .dispatch_turn_with_maintenance(
                         vm_rec,
                         &mut outbound,
                         fb_timeout,
                         idle_timeout,
                         turn_binding,
                         turn_session,
+                        defer_maintenance,
                     )
                     .await;
                 *hop_request_id = outbound
@@ -1036,11 +1054,10 @@ impl FailoverRunner {
                     // Rolling-upgrade fallback for older craggemini kernels lacking `/responses/compact`:
                     // `outbound` already carries `x-craggemini-compact: 1`, `x-craggemini-session-ephemeral: 1`,
                     // cleared tools, and the default compaction prompt.
-                    let mut fallback = outbound;
-                    let prefix = fallback
+                    let prefix = outbound
                         .endpoint_path
                         .trim_end_matches("/responses/compact");
-                    fallback.endpoint_path = CompactString::new(format!("{prefix}/messages"));
+                    outbound.endpoint_path = CompactString::new(format!("{prefix}/messages"));
                     let compact_fb_timeout = if let Some(d) = pre_commit_deadline {
                         let rem_ms = d
                             .saturating_duration_since(Instant::now())
@@ -1060,16 +1077,17 @@ impl FailoverRunner {
                     };
                     let response = self
                         .gemini_client()
-                        .dispatch_turn(
+                        .dispatch_turn_with_maintenance(
                             vm_rec,
-                            &mut fallback,
+                            &mut outbound,
                             compact_fb_timeout,
                             idle_timeout,
                             turn_binding,
                             turn_session,
+                            defer_maintenance,
                         )
                         .await;
-                    *hop_request_id = fallback
+                    *hop_request_id = outbound
                         .transport_envelope
                         .as_ref()
                         .and_then(|e| e.get("request_id"))
@@ -1082,6 +1100,18 @@ impl FailoverRunner {
                     upstream_model.clone(),
                 )
                 .with_id_map(draft.id_map.clone());
+                let acknowledged = resp.headers.remove(KERNEL_PROMPT_MASK_HEADER);
+                if request_report
+                    && resp.status.is_success()
+                    && acknowledged.is_some_and(|v| v == "1")
+                {
+                    let sse = resp
+                        .headers
+                        .get(http::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| v.starts_with("text/event-stream"));
+                    dec.expect_kernel_prompt_mask(draft, &outbound.payload, sse);
+                }
                 dec.observe_response_headers(&resp.headers);
                 let outbound_session_id = dec
                     .provider_result_meta()
@@ -1165,7 +1195,8 @@ impl FailoverRunner {
                 let dec = GoogleInteractionsUpstreamEventDecoder::new(upstream_model.clone())
                     .with_account_id(slot_ctx.account_id.clone());
                 let (persona_hide, persona_mask) =
-                    gemini_prompt_audit(GeminiPromptPayload::Plan(&gap_cfg, &outbound.payload));
+                    gemini_prompt_audit(GeminiPromptPayload::Plan(&gap_cfg, &outbound.payload))
+                        .unwrap_or_default();
                 let attempt_meta = DispatchedAttemptMeta {
                     upstream_model,
                     outbound_session_id,

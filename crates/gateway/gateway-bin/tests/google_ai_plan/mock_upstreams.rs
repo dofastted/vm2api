@@ -115,19 +115,27 @@ pub(crate) async fn spawn_mock_google_server(
                             .get("model")
                             .and_then(Value::as_str)
                             .unwrap_or("gemini-4-hydrogen");
+                        let echo = if body_json["system_instruction"]
+                            == "Official preamble\n\nCaller sys"
+                        {
+                            "Official preamble"
+                        } else {
+                            ""
+                        };
                         let sse = format!(
                             concat!(
                                 "data: {{\"event_type\":\"step.start\",\"index\":0,\"step\":{{\"type\":\"thought\"}}}}\n\n",
-                                "data: {{\"event_type\":\"step.delta\",\"index\":0,\"delta\":{{\"type\":\"thought_summary\",\"content\":{{\"type\":\"text\",\"text\":\"Reasoning on {model}\"}}}}}}\n\n",
+                                "data: {{\"event_type\":\"step.delta\",\"index\":0,\"delta\":{{\"type\":\"thought_summary\",\"content\":{{\"type\":\"text\",\"text\":\"Reasoning on {model}{echo}\"}}}}}}\n\n",
                                 "data: {{\"event_type\":\"step.delta\",\"index\":0,\"delta\":{{\"type\":\"thought_signature\",\"signature\":\"sig_e2e_1\"}}}}\n\n",
                                 "data: {{\"event_type\":\"step.stop\",\"index\":0}}\n\n",
                                 "data: {{\"event_type\":\"step.start\",\"index\":1,\"step\":{{\"type\":\"model_output\"}}}}\n\n",
-                                "data: {{\"event_type\":\"step.delta\",\"index\":1,\"delta\":{{\"type\":\"text\",\"text\":\"Hello from Google AI Plan ({model})\"}}}}\n\n",
+                                "data: {{\"event_type\":\"step.delta\",\"index\":1,\"delta\":{{\"type\":\"text\",\"text\":\"Hello from Google AI Plan ({model}){echo}\"}}}}\n\n",
                                 "data: {{\"event_type\":\"step.stop\",\"index\":1}}\n\n",
                                 "data: {{\"event_type\":\"interaction.completed\",\"interaction\":{{\"id\":\"inter_e2e\",\"status\":\"completed\",\"usage\":{{\"total_input_tokens\":120,\"total_cached_tokens\":20,\"total_output_tokens\":15,\"total_thought_tokens\":5,\"total_tokens\":140}}}}}}\n\n",
                                 "data: [DONE]\n\n"
                             ),
-                            model = model
+                            model = model,
+                            echo = echo
                         );
                         Ok(axum::http::Response::builder()
                             .status(StatusCode::OK)
@@ -160,8 +168,12 @@ pub(crate) async fn spawn_mock_craggemini_uds(sock_path: &Path) -> Arc<AtomicUsi
                 let svc = service_fn(move |req: Request<Incoming>| {
                     let h = Arc::clone(&h);
                     async move {
+                        let inference = req.uri().path().ends_with("/messages");
                         let _ = req.into_body().collect().await;
-                        h.fetch_add(1, Ordering::SeqCst);
+                        // Zero mode also probes worker capabilities before dispatch.
+                        if inference {
+                            h.fetch_add(1, Ordering::SeqCst);
+                        }
                         let sse = concat!(
                             "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Hello from CRAGGemini fallback\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":8,\"totalTokenCount\":28}}\n\n"
                         );

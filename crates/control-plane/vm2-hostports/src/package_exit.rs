@@ -69,10 +69,9 @@ impl ControllerPackageExit {
         let svc = self.svc.clone();
         let run = move || {
             tokio::runtime::Handle::current().block_on(async move {
-                let mut ctl = svc.ctl.lock().await;
-                let before = ctl.pool.rows().to_vec();
+                let mut ctl = svc.write_pool().await;
                 let out = f(&mut ctl);
-                if ctl.pool.rows() != before.as_slice() {
+                if ctl.rows_changed() {
                     if let Err(e) = svc
                         .persistence
                         .save(ctl.pool.rows(), &ctl.pool.config)

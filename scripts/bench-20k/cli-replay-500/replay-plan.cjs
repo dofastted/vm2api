@@ -11,10 +11,11 @@ function plan(mode) {
       hold: i => i % 500 < 5 ? 300000 : i % 500 < 10 ? 240000 : 180000,
     };
   }
-  if (mode === "burst") {
-    // One short ramp, then 500 requests at 12 ms intervals. No steady-state claim.
+  if (mode === "burst" || mode === "windows") {
+    // One ramp only. Never pause to drain between adjacent six-second windows.
     return {
-      count: 600, id: i => i, offset: i => i < 100 ? i * 120 : 12000 + (i - 100) * 12,
+      count: mode === "windows" ? 5100 : 600,
+      id: i => i, offset: i => i < 100 ? i * 120 : 12000 + (i - 100) * 12,
       hold: () => 2000,
     };
   }
