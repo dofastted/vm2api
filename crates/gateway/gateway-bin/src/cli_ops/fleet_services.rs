@@ -321,7 +321,7 @@ fn reconcile_outcome(report: Value) -> Done {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|i| i["deferred"] == true)
+        .filter(|i| i["deferred"] == true && i["action"] != "skip")
         .collect();
     let warnings = if deferred.is_empty() {
         Vec::new()
