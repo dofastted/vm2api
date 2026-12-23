@@ -3622,6 +3622,7 @@ mod tests {
                     cluster_cache: Arc::new(
                         vm2_panel::handlers::cluster::ClusterCache::default(),
                     ),
+                    machines: None,
                 }))
                 .build();
                 let router = vm2_panel::app::panel_app(ps.clone());

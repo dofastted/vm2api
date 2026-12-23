@@ -1315,7 +1315,7 @@ mod p1_3_and_p2_2_archive_http_tests {
         )
         .slots(Arc::new(svc))
         .extension(Arc::new(Routes(Arc::new(crate::state::Context::new(
-            settings,
+            settings.clone(),
             Some(bundle),
         )))))
         .build();
