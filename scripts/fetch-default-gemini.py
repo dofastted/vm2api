@@ -389,7 +389,10 @@ def request_subscription_grant(manifest, subscription_dir, *, broker_url=None):
         raise RuntimeError("artifact download grant acquisition failed") from None
     if len(body) > 16 * 1024:
         raise RuntimeError("invalid artifact download grant")
-    result = json.loads(body)
+    try:
+        result = json.loads(body)
+    except ValueError:
+        raise RuntimeError("invalid artifact download grant") from None
     if not isinstance(result, dict) or result.get("ok") is not True:
         raise RuntimeError("invalid artifact download grant")
     token = _checked_grant(
