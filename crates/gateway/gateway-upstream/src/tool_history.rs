@@ -1,6 +1,6 @@
 //! Only successful subscription turns establish a baseline. Pending turns live
 //! inside the same bounded store so resizing or disabling also evicts them.
-use gateway_ir::{AttemptDraft, FlatBlock, FlatItem, FlatUsage, TargetChannel, ThinkingMode};
+use gateway_ir::{AttemptDraft, FlatBlock, FlatItem, FlatUsage, TargetChannel};
 use parking_lot::Mutex;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -251,9 +251,11 @@ impl Snapshot {
         }) {
             return false;
         }
-        let Some(output) = draft.params().max_tokens.filter(|&n| n > 0) else {
-            return false;
-        };
+        let output = draft
+            .params()
+            .max_tokens
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| gateway_platform::cc_native::native_output_baseline(draft));
         let Ok(added) = serde_json::to_vec(tail) else {
             return false;
         };
@@ -474,25 +476,10 @@ pub(crate) fn apply_minimum(draft: &mut AttemptDraft, channel: TargetChannel, co
     {
         return;
     }
-    let Some(mut limit) = draft.params().max_tokens else {
-        return;
-    };
-    let gap = config["value"].as_f64().unwrap_or(128.).clamp(1., 4096.) as u32;
-    if config["mode"] != "preserve" {
-        limit = limit.max(gap);
+    if config["mode"] != "preserve" && draft.params().max_tokens.is_some() {
+        draft.anthropic_output_floor =
+            Some(config["value"].as_f64().unwrap_or(128.).clamp(1., 4096.) as u32);
     }
-    if let ThinkingMode::Enabled {
-        budget_tokens: Some(budget),
-        ..
-    } = draft.params().thinking
-    {
-        let budget = budget.max(1024);
-        if limit <= budget {
-            limit = budget.saturating_add(gap);
-        }
-    }
-    draft.params_mut().max_tokens = Some(limit);
-    draft.anthropic_token_gap = Some(gap);
 }
 
 #[cfg(test)]
@@ -621,6 +608,13 @@ mod tests {
         changed.items_mut()[0].block = FlatBlock::text("edited");
         assert!(
             !begin(&store, &mut changed, channel, "key", Some("s"))
+                .unwrap()
+                .restored
+        );
+        let mut missing = turn(CLEARED, true);
+        missing.params_mut().max_tokens = None;
+        assert!(
+            begin(&store, &mut missing, channel, "key", Some("s"))
                 .unwrap()
                 .restored
         );
@@ -754,32 +748,54 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_minimum_only_changes_anthropic_generation() {
-        for (channel, expected) in [
-            (TargetChannel::CcNativeCrag, 12),
-            (
-                TargetChannel::ApiDirect(gateway_ir::WireProtocol::Anthropic),
-                128,
-            ),
-            (TargetChannel::CodexOAuth, 12),
-            (TargetChannel::GeminiCrag, 12),
+    fn anthropic_minimum_only_changes_paid_anthropic_generation() {
+        use gateway_ir::{ThinkingMode, WireProtocol};
+        use gateway_platform::{PlatformBuilder, api_direct::AnthropicApiDirectBuilder};
+        let paid = TargetChannel::ApiDirect(WireProtocol::Anthropic);
+        let output = |limit, thinking, config: Value| {
+            let mut request = body("result", false);
+            request["model"] = json!("claude-sonnet-4-6");
+            request["messages"] = json!([{"role":"user","content":"Hello"}]);
+            let flat = parse_inbound_normalized(
+                &InboundEndpointKind::AnthropicMessages,
+                &serde_json::to_vec(&request).unwrap(),
+                &http::HeaderMap::new(),
+            )
+            .unwrap();
+            let mut draft = AttemptDraft::from_shared(Arc::new(flat));
+            draft.params_mut().max_tokens = Some(limit);
+            if thinking {
+                draft.params_mut().thinking = ThinkingMode::Enabled {
+                    budget_tokens: Some(8192),
+                    display: None,
+                };
+            }
+            apply_minimum(&mut draft, paid, &config);
+            AnthropicApiDirectBuilder::default()
+                .fill(&draft, &SlotContext::new(paid, "fixture"))
+                .unwrap()
+                .payload
+                .max_tokens
+        };
+        assert_eq!(output(12, false, json!({"enabled":false})), 12);
+        assert_eq!(output(12, false, json!({"mode":"preserve"})), 12);
+        assert_eq!(output(12, false, json!({"mode":"floor"})), 128);
+        let disabled = output(4096, true, json!({"enabled":false}));
+        assert_eq!(disabled, 12288);
+        for mode in ["floor", "preserve"] {
+            assert!(output(4096, true, json!({"mode":mode})) >= disabled);
+            assert_eq!(output(512, true, json!({"mode":mode,"value":4096})), 12288);
+        }
+        for channel in [
+            TargetChannel::CcNativeCrag,
+            TargetChannel::CcNativeShm,
+            TargetChannel::CodexOAuth,
+            TargetChannel::GeminiCrag,
         ] {
             let mut draft = turn("result", false);
-            apply_minimum(&mut draft, channel, &json!({"enabled":false}));
-            assert_eq!(draft.params().max_tokens, Some(12));
-            apply_minimum(&mut draft, channel, &json!({"mode":"preserve"}));
-            assert_eq!(draft.params().max_tokens, Some(12));
             apply_minimum(&mut draft, channel, &json!({"mode":"floor"}));
-            assert_eq!(draft.params().max_tokens, Some(expected));
-            draft.params_mut().thinking = ThinkingMode::Enabled {
-                budget_tokens: Some(2048),
-                display: None,
-            };
-            apply_minimum(&mut draft, channel, &json!({"mode":"preserve","value":200}));
-            assert_eq!(
-                draft.params().max_tokens,
-                Some(if expected == 128 { 2248 } else { 12 })
-            );
+            assert!(draft.anthropic_output_floor.is_none());
+            assert_eq!(draft.params().max_tokens, Some(12));
         }
     }
 }

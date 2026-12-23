@@ -148,7 +148,7 @@ Claude 系统提示词统一由 `compatibility.persona_preset`（以及槽位 `v
 
 ## thinking 与 max_tokens
 
-`compatibility.min_max_tokens` 仅作用于 Anthropic 付费 API 直连。订阅账号始终沿用原生输出基线（Claude 5 系列为 128000），客户端输出限制由下游处理。默认 `enabled=true`、`mode=floor`、`value=128`。`floor` 将过小的 `max_tokens` 抬到 `value`，`preserve` 保留调用方给出的值。当 `max_tokens` 小于或等于启用的思考预算时，两种模式都将其补到预算加 `value`。`value` 为 1–4096 的整数。关闭时使用 Rust 原有的自动处理。官方原样转发跳过这项设置。
+`compatibility.min_max_tokens` 仅作用于 Anthropic 付费 API 直连。订阅账号始终沿用原生输出基线（Claude 5 系列为 128000），客户端输出限制由下游处理。默认 `enabled=true`、`mode=floor`、`value=128`。当 `max_tokens` 小于或等于启用的思考预算时，先自动补到预算加 4096。随后，仅在开启且为 `floor` 时将过小的 `max_tokens` 抬到 `value`。`value` 为 1–4096 的整数。`preserve` 和关闭均保留原有的自动补足。官方原样转发跳过这项设置。
 
 | 模型 | thinking |
 |------|----------|

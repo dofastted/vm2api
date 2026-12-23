@@ -448,6 +448,9 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
         if max_tokens == 0 {
             max_tokens = DEFAULT_ANTHROPIC_DIRECT_MAX_TOKENS;
         }
+        // Raising a small request before resolving thinking could suppress the
+        // existing 4096-token allowance. Apply the floor to the resolved value.
+        max_tokens = max_tokens.max(draft.anthropic_output_floor.unwrap_or_default());
 
         let output_config = build_anthropic_direct_output_config(draft);
 
@@ -987,7 +990,6 @@ fn resolve_anthropic_direct_thinking_and_max_tokens(
         .max_tokens
         .unwrap_or(DEFAULT_ANTHROPIC_DIRECT_MAX_TOKENS)
         .max(1);
-    let gap = draft.anthropic_token_gap.unwrap_or(4_096);
     // Resolve after endpoint model mapping, so aliases receive the target's thinking policy.
     let mut mode = &draft.params().thinking;
     let adaptive;
@@ -1016,7 +1018,7 @@ fn resolve_anthropic_direct_thinking_and_max_tokens(
                     .unwrap_or(8_192)
                     .max(1_024);
                 if max_tokens <= budget {
-                    max_tokens = budget.saturating_add(gap);
+                    max_tokens = budget.saturating_add(4_096);
                 }
                 let mut obj = Map::new();
                 obj.insert("type".to_owned(), Value::String("enabled".to_owned()));
@@ -1043,7 +1045,7 @@ fn resolve_anthropic_direct_thinking_and_max_tokens(
             if let Some(b) = budget_tokens {
                 let budget = (*b).max(1_024);
                 if max_tokens <= budget {
-                    max_tokens = budget.saturating_add(gap);
+                    max_tokens = budget.saturating_add(4_096);
                 }
                 obj.insert("budget_tokens".to_owned(), json!(budget));
             }
@@ -1067,7 +1069,7 @@ fn resolve_anthropic_direct_thinking_and_max_tokens(
                 .unwrap_or(8_192)
                 .max(1_024);
             if max_tokens <= budget {
-                max_tokens = budget.saturating_add(gap);
+                max_tokens = budget.saturating_add(4_096);
             }
             let mut obj = Map::new();
             obj.insert("type".to_owned(), Value::String("enabled".to_owned()));
@@ -1084,7 +1086,7 @@ fn resolve_anthropic_direct_thinking_and_max_tokens(
             } else {
                 let budget = gateway_ir::effort_to_budget_tokens(&l).unwrap_or(8_192);
                 if max_tokens <= budget {
-                    max_tokens = budget.saturating_add(gap);
+                    max_tokens = budget.saturating_add(4_096);
                 }
                 Some(json!({
                     "type": "enabled",
