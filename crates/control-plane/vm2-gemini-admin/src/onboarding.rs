@@ -2,7 +2,6 @@
 //! same pinned gateway request as the panel and scheduled model tests.
 
 use crate::answer::{PanelAnswer, fail, obj, ok};
-use crate::envview::ProxyForOpts;
 use crate::error::PanelError;
 use crate::panel::GeminiPanel;
 use crate::panel::envs::ToEnvOpts;
@@ -297,19 +296,7 @@ impl GeminiPanel {
     /// The bound proxy of an environment with the digest the host verifies (fail-closed: no
     /// proxy -> `gemini_proxy_unavailable`, never a direct connection).
     fn onboarding_target(&self, raw: &Value, id: &str) -> Result<Map<String, Value>, PanelError> {
-        let proxy_id = raw
-            .get("proxy_id")
-            .and_then(Value::as_str)
-            .filter(|p| crate::panel::valid_id(p))
-            .ok_or_else(|| PanelError::host("gemini_proxy_unavailable", 409))?;
-        let owner = crate::inventory::normalize_owner_id(self.env_owner_of(id).as_deref());
-        let mut target = self.bound_proxy(
-            proxy_id,
-            ProxyForOpts {
-                owner: owner.as_deref(),
-                ..ProxyForOpts::default()
-            },
-        )?;
+        let mut target = self.model_test_proxy(id, raw)?;
         let url = target
             .get("proxy_url")
             .and_then(Value::as_str)
@@ -435,6 +422,8 @@ impl GeminiPanel {
                         "appeal_url":run.evidence.as_ref().and_then(|e| crate::prefs::safe_google_appeal_url(e.get("action_url"))),
                         "model":run.model,
                     }),
+                    // The binding may disappear between preparing the step and starting the test.
+                    Err(e) if e.code() == "gemini_proxy_unavailable" => return Err(e),
                     Err(e) => serde_json::json!({"ok":false,"error_code":e.code()}),
                 };
                 payload.insert("model_test".into(), outcome);
