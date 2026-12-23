@@ -12,10 +12,12 @@ from verify_burst import check as check_burst
 from verify_p13 import report as check_long, trace
 
 
-def in_slot(send, start, burst):
+def in_slot(send, start, burst, windows=False):
     # A minute with 500 sends can still hide IDs that crossed a boundary.
     due = send["due"] - start
-    if burst:
+    if windows:
+        end = 12000 if due < 12000 else 12000 + ((due - 12000) // 6000 + 1) * 6000
+    elif burst:
         end = 12000 if due < 12000 else 18000
     else:
         end = (due // 60000 + 1) * 60000
@@ -60,15 +62,32 @@ def dispatch_deadline(cohort, start, end):
     }
 
 
+def window_counts(table, lo, hi):
+    # Include carry-in in event throughput, but never in same-cohort success.
+    rows = list(table)
+    result = []
+    for start in range(lo, hi, 6000):
+        end = start + 6000
+        cohort = [r for r in rows if start <= float(r["sent"]) < end]
+        counts = {"window": len(result)+1, "sent": len(cohort)}
+        for event in ("handoff", "upstream"):
+            counts[event] = sum(start <= float(r[event]) < end for r in rows)
+            counts[event+"_same"] = sum(start <= float(r[event]) < end for r in cohort)
+            counts[event+"_pending"] = sum(float(r["sent"]) < end <= float(r[event]) for r in rows)
+        result.append(counts)
+    return result
+
+
 def report(folder, baseline):
     out, run, start, _, sends, _ = capture(folder)
     with (out / f"{run}.jsonl").open() as f:
         mode = json.loads(next(f))["mode"]
     burst = mode == "burst"
-    if burst:
+    windows = mode == "windows"
+    if burst or windows:
         audit = check_burst(folder)
         valid = audit["issued_ok"]
-        lo, hi = start + 12000, start + 18000
+        lo, hi = start + 12000, start + (72000 if windows else 18000)
     elif mode == "sustain" and baseline:
         audit = check_long(folder, baseline)
         valid = audit["passed"]
@@ -77,7 +96,10 @@ def report(folder, baseline):
         raise ValueError("expected burst or sustain with --baseline")
 
     data = stages(folder)
-    groups = (data["ramp"], data["burst"]) if burst else data["minutes"]
+    if windows:
+        groups = [data["ramp"], *data["windows"]]
+    else:
+        groups = (data["ramp"], data["burst"]) if burst else data["minutes"]
     issued = [g for g in groups if g["sent"]]
     formal = data["burst" if burst else "formal"]
     table = unique(rows(out / "joined.csv"))
@@ -85,7 +107,7 @@ def report(folder, baseline):
     checks = {
         "original": valid,
         "actual_send_times": len(by_id) == len(sends) and all(
-            in_slot(s, start, burst) for s in sends) and all(
+            in_slot(s, start, burst, windows) for s in sends) and all(
             float(r["sent"]) == by_id[r["id"]]["t"] for r in table.values()),
         "credentials": bool(issued) and all(
             g["credential_counts"] == {"3->1": g["sent"]} for g in issued),
@@ -107,6 +129,19 @@ def report(folder, baseline):
     full_load = checks["actual_send_times"] and len(cohort) == (500 if burst else 5000)
     last = max(float(r["handoff"]) for r in cohort.values())
     deadline = dispatch_deadline(cohort.values(), lo, hi) if full_load else {}
+    if windows:
+        intervals = window_counts(table.values(), lo, hi)
+        for counts, group in zip(intervals, data["windows"], strict=True):
+            counts["final_ok"] = group.get("final_ok", 0)
+            counts["final_settled"] = group.get("final_settled", 0)
+            counts["events"] = group["events"]
+            counts["ms"] = group.get("ms")
+        deadline["windows"] = intervals
+        deadline["every_window_at_rate"] = full_load and all(
+            x["sent"] == 500 and x["handoff"] >= 500 and x["upstream"] >= 500
+            for x in intervals)
+        deadline["every_cohort_in_window"] = full_load and all(
+            x["sent"] == x["handoff_same"] == x["upstream_same"] == 500 for x in intervals)
     if full_load and formal["same_cohort_in_window"]["upstream"] != len(cohort) - deadline["upstream_backlog_at_end"]:
         raise ValueError("cohort upstream count disagrees with receipt timestamps")
     return {
@@ -133,5 +168,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     result = report(args.folder, args.baseline)
     print(json.dumps(result, indent=2))
-    timely = result["all_handed_off_in_window"] and result["all_received_in_window"]
+    timely = (result["all_handed_off_in_window"] and result["all_received_in_window"]
+              and result.get("every_cohort_in_window", True))
     raise SystemExit(0 if result["closure_ok"] and (timely or not args.require_window) else 1)

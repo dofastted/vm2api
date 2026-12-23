@@ -135,6 +135,10 @@ def report(folder):
                         "attempt", "elapsed_us", "wait_us", "runnable_us", "poll_us",
                         "status", "clear")})
                     decisions[rid][-1]["script_miss"] = fields.get("script_miss") == "true"
+                    if "to_script_us" in fields:
+                        before = int(fields["to_script_us"])
+                        decisions[rid][-1].update(to_script_us=before,
+                                                  from_script_us=int(fields["elapsed_us"])-before)
                 else:
                     name = {"admission_task": "spawn_us", "admission_join": "join_us"}[event]
                     if name in times[rid]:
@@ -149,8 +153,16 @@ def report(folder):
             raise ValueError("retry after a possibly mutating reply")
         for name in ("elapsed_us", "wait_us", "runnable_us", "poll_us"):
             times[rid][name] = sum(a[name] for a in records)
+        if all("to_script_us" in a for a in records):
+            for name in ("to_script_us", "from_script_us"):
+                times[rid][name] = sum(a[name] for a in records)
         times[rid]["task_gap_us"] = sum(times[rid][k] for k in (
             "spawn_us", "join_us", "runnable_us"))
+
+    if not all("to_script_us" in t for t in times.values()):
+        for sample in times.values():
+            sample.pop("to_script_us", None)
+            sample.pop("from_script_us", None)
 
     def summarize(ids):
         if not ids:

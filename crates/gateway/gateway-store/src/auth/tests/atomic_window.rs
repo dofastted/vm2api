@@ -2174,6 +2174,12 @@ async fn ingress_lease_renews_live_pairs_but_never_restores_expired_or_replaced_
         );
     }
     let stale_key = format!("{prefix}conc:slot:key:stale");
+    let live_scope = format!("{prefix}conc:slot:key:live");
+    let before_renewal: u64 = redis::cmd("PEXPIRETIME")
+        .arg(&live_scope)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
     let stale_user = format!("{prefix}conc:slot:user:stale");
     let gone_user = format!("{prefix}conc:slot:user:gone");
     let score = |key: &str, idx: usize| {
@@ -2203,6 +2209,12 @@ async fn ingress_lease_renews_live_pairs_but_never_restores_expired_or_replaced_
         .unwrap();
     // An expired second scope must prevent even the first score being refreshed.
     tokio::time::sleep(Duration::from_secs(11)).await;
+    let after_renewal: u64 = redis::cmd("PEXPIRETIME")
+        .arg(&live_scope)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(before_renewal, after_renewal);
     assert_eq!(
         score(&stale_key, 1)
             .query_async::<i64>(&mut conn)
@@ -2463,7 +2475,7 @@ async fn ingress_cached_script_charges_exactly_once_after_a_cache_miss() {
             cmd.arg(if cached {
                 "0000000000000000000000000000000000000000"
             } else {
-                "return {1,2,3,4}"
+                "return {1,2,3,4,5}"
             })
             .arg(0);
             cmd
@@ -2473,7 +2485,7 @@ async fn ingress_cached_script_charges_exactly_once_after_a_cache_miss() {
     .await
     .unwrap();
     assert!(missed);
-    assert_eq!(reply, (1, 2, 3, 4));
+    assert_eq!(reply, (1, 2, 3, 4, 5));
     let failed = admission::admission_command(
         &mut conn,
         |cached| {

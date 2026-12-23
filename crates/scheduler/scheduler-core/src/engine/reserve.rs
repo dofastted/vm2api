@@ -105,6 +105,7 @@ pub(super) enum Authorization {
 /// next round still has to authorize the caller and select a live candidate.
 pub(super) struct ReplanPermit {
     node: scheduler_proto::NodeKey,
+    generation: Option<u64>,
     capacity: u32,
     permit: Option<Box<dyn crate::execution::ExecutionPermit>>,
 }
@@ -296,6 +297,18 @@ impl SchedulerEngine {
         if budget.is_blocked(&cand.node_key) {
             return Ok(None);
         }
+        if let Some(held) = &budget.carried
+            && held.node == cand.node_key
+            && (held.generation.is_none()
+                || held.generation != snap.node_generation(&cand.node_key))
+        {
+            // Never bind the retired generation or issue a duplicate claim.
+            budget.snapshot_changed = true;
+            return Err(scheduler_proto::ScheduleError::PoolExhausted {
+                retry_after_sec: Some(1),
+                explain: Box::new(explain.clone()),
+            });
+        }
         let fallback;
         let rt = match cand.node_rt.as_deref() {
             Some(rt) => rt,
@@ -431,6 +444,7 @@ impl SchedulerEngine {
             if let Authorization::Shared(permit, capacity) = auth {
                 budget.carried = Some(ReplanPermit {
                     node: cand.node_key.clone(),
+                    generation: snap.node_generation(&cand.node_key),
                     capacity,
                     permit: Some(permit),
                 });

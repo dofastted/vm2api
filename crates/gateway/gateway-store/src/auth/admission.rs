@@ -19,9 +19,10 @@ use std::{
 // Status 2 spends RPM once, leaving the existing bounded slot wait and refund
 // logic responsible for a busy key or owner. Neither scope is partially held.
 const ADMIT: &str = r#"
-local now = tonumber(redis.call('TIME')[1])
+local clock = redis.call('TIME')
+local now = tonumber(clock[1])
 local function reply(status, count, clear)
-  return {status, count, now, clear}
+  return {status, count, now, clear, tonumber(clock[2])}
 end
 -- A queued command can cross a minute. Both possible keys are declared
 -- by the caller. Larger clock skew still returns before any writes.
@@ -63,7 +64,7 @@ return reply(1,count,clear)
 pub(super) static ADMIT_SCRIPT: LazyLock<redis::Script> =
     LazyLock::new(|| redis::Script::new(ADMIT));
 static ADMIT_WARM: AtomicBool = AtomicBool::new(false);
-type AdmissionReply = (i32, u32, u64, i32);
+type AdmissionReply = (i32, u32, u64, i32, u64);
 
 pub(super) async fn admission_command(
     conn: &mut redis::aio::ConnectionManager,
@@ -242,8 +243,17 @@ impl GatewayAuthStore {
             let response = if tracing::enabled!(target:"gateway_dispatch::admission",tracing::Level::DEBUG)
             {
                 let start = Instant::now();
+                let wall = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok();
                 let (res, wait, runnable, polling) = measured(op).await;
+                // Only meaningful on a shared clock. Preserve signed skew so
+                // off-host observations cannot silently look like zero latency.
+                let to_script_us = res
+                    .zip(wall)
+                    .map(|(r, t)| (r.2 * 1_000_000 + r.4) as i64 - t.as_micros() as i64);
                 tracing::debug!(target:"gateway_dispatch::admission",%request_id,attempt,script_miss=missed,
+                    to_script_us,
                     elapsed_us=start.elapsed().as_micros() as u64,
                     wait_us=wait.as_micros() as u64,runnable_us=runnable.as_micros() as u64,
                     poll_us=polling.as_micros() as u64,
@@ -252,7 +262,7 @@ impl GatewayAuthStore {
             } else {
                 op.await
             };
-            let Some((status, count, now, clear)) = response else {
+            let Some((status, count, now, clear, _)) = response else {
                 // Redis may have charged RPM and acquired both slots. Keep SlotLease
                 // armed and count locally without replaying or refunding the Redis charge.
                 return Ok((self.check_and_incr_local_rpm(&key.id, limit, now_ms), None));

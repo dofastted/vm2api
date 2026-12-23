@@ -42,6 +42,7 @@ impl ReservationLanes {
 
 pub(super) struct RequestHold {
     pub(super) op_id: String,
+    owner: String,
     key_id: String,
     pool: PgPool,
     cache: Arc<GatewayCache>,
@@ -58,11 +59,16 @@ pub(super) fn hint(cache: &GatewayCache, key: &str) -> String {
     cache.redis_key(&format!("quota:requests:full:{key}"))
 }
 
-async fn release(pool: &PgPool, key: &str, op: &str) -> Result<(), StoreError> {
+pub(super) async fn release(
+    pool: &PgPool,
+    key: &str,
+    op: &str,
+    owner: &str,
+) -> Result<(), StoreError> {
     let db = pool.get().await.map_err(db_error)?;
     db.execute(
-        "DELETE FROM request_quota_holds WHERE api_key_id=$1 AND op_id=$2 AND terminal_delta IS NULL",
-        &[&key, &op],
+        "DELETE FROM request_quota_holds WHERE api_key_id=$1 AND op_id=$2 AND owner_id=$3 AND terminal_delta IS NULL",
+        &[&key, &op, &owner],
     )
     .await
     .map_err(db_error)?;
@@ -79,11 +85,12 @@ impl Drop for RequestHold {
             tracing::error!("request hold retained at runtime shutdown");
             return;
         };
-        let (pool, cache, key, op) = (
+        let (pool, cache, key, op, owner) = (
             self.pool.clone(),
             self.cache.clone(),
             self.key_id.clone(),
             self.op_id.clone(),
+            self.owner.clone(),
         );
         rt.spawn(async move {
             for backoff in [0, 50, 250] {
@@ -91,7 +98,8 @@ impl Drop for RequestHold {
                     tokio::time::sleep(Duration::from_millis(backoff)).await;
                 }
                 if matches!(
-                    tokio::time::timeout(Duration::from_secs(3), release(&pool, &key, &op)).await,
+                    tokio::time::timeout(Duration::from_secs(3), release(&pool, &key, &op, &owner))
+                        .await,
                     Ok(Ok(()))
                 ) {
                     if let Some(mut conn) = cache.state_redis_connection() {
@@ -117,6 +125,40 @@ fn db_error(err: impl std::fmt::Display) -> StoreError {
 }
 
 impl GatewayAuthStore {
+    // Only the original caller, before it gives a handle to the scheduler,
+    // may resolve a lost COMMIT response. Never re-issue INSERT or dispatch
+    // on behalf of a different worker. The caller must release its old client.
+    pub(super) async fn confirm_request_commit(
+        &self,
+        scheduler_id: Option<&str>,
+    ) -> Result<deadpool_postgres::Client, StoreError> {
+        let hold = self
+            .request_hold
+            .as_ref()
+            .ok_or_else(|| db_error("missing operation"))?;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let db = self.db.pool().get().await.map_err(db_error)?;
+            let confirmed = db
+                .query_opt(
+                    "SELECT 1 FROM request_quota_holds
+                 WHERE op_id=$1 AND api_key_id=$2 AND owner_id=$3 AND terminal_delta IS NULL
+                   AND (($4::text IS NULL AND prepare_until > clock_timestamp()
+                         AND dispatch_intent_at IS NULL AND scheduler_request_id IS NULL)
+                     OR ($4 IS NOT NULL AND scheduler_request_id=$4
+                         AND dispatch_intent_at IS NOT NULL AND prepare_until IS NULL))",
+                    &[&hold.op_id, &hold.key_id, &self.instance_id, &scheduler_id],
+                )
+                .await
+                .map_err(db_error)?;
+            if confirmed.is_none() {
+                return Err(db_error("request commit could not be confirmed"));
+            }
+            Ok(db)
+        })
+        .await
+        .map_err(|_| db_error("request commit confirmation timed out"))?
+    }
+
     pub(super) async fn prepare_request(
         &self,
         key_id: &str,
@@ -228,6 +270,7 @@ impl GatewayAuthStore {
         if admitted {
             self.request_hold = Some(RequestHold {
                 op_id: op,
+                owner: self.instance_id.clone(),
                 key_id: key,
                 pool: self.db.pool().clone(),
                 cache: self.cache.clone(),
@@ -235,8 +278,16 @@ impl GatewayAuthStore {
             });
         }
         tracing::debug!(target: "gateway_dispatch::pg_written", request_id = %request);
-        tx.commit().await.map_err(db_error)?;
+        let committed = tx.commit().await;
         drop(turn);
+        if let Err(err) = committed {
+            if !admitted || err.as_db_error().is_some() {
+                return Err(db_error(err));
+            }
+            drop(db);
+            db = self.confirm_request_commit(None).await?;
+            tracing::warn!(request_id = %request, "confirmed reservation after lost commit response");
+        }
         tracing::debug!(target: "gateway_dispatch::pg_committed", request_id = %request);
         if admitted {
             // Return the checkout with the committed hold. The caller must still
@@ -294,7 +345,16 @@ impl GatewayAuthStore {
         if updated != 1 {
             return Err(db_error("expired or superseded request reservation"));
         }
-        tx.commit().await.map_err(db_error)
+        match tx.commit().await {
+            Ok(()) => Ok(()),
+            Err(err) if err.as_db_error().is_some() => Err(db_error(err)),
+            Err(_) => {
+                drop(db);
+                drop(self.confirm_request_commit(Some(scheduler_id)).await?);
+                tracing::warn!(op_id = %hold.op_id, "confirmed dispatch intent after lost commit response");
+                Ok(())
+            }
+        }
     }
 
     // A second process can finish accounting, never resend the upstream request.

@@ -409,6 +409,44 @@ async fn idle_seat_needs_only_one_grant_for_replacement() {
 }
 
 #[tokio::test]
+async fn replan_fences_a_removed_and_recreated_node_even_with_identical_capacity() {
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let cfg = boot(1);
+    let original = cfg.config_snapshot.clone();
+    engine.bootstrap(cfg);
+    let weak = Arc::downgrade(&engine);
+    let board = Arc::new(TestBoard {
+        one_slot: true,
+        on_first: Some(Box::new(move || {
+            for version in [2, 3] {
+                let mut next = original.clone();
+                next.config_version = version;
+                if version == 2 {
+                    next.nodes.clear();
+                    next.pools[0].members.clear();
+                }
+                assert!(
+                    weak.upgrade()
+                        .unwrap()
+                        .sync_config(scheduler_proto::ConfigSyncRequest {
+                            config_version: version,
+                            config_snapshot: next,
+                        })
+                        .applied
+                );
+            }
+        })),
+        ..Default::default()
+    });
+    engine.install_execution_board(board.clone()).unwrap();
+    let mut req = request("A", "new", None);
+    req.no_queue = true;
+    assert!(engine.acquire(req).await.is_err());
+    assert_eq!(board.grants.load(Ordering::Relaxed), 1);
+    assert_eq!(board.releases.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
 async fn refresh_during_claim_reuses_only_a_still_authorized_seat() {
     for revoked in [false, true] {
         let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
