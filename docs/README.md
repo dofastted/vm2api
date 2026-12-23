@@ -46,7 +46,7 @@
 ## Gemini 宿主机与维护
 
 - [Gemini 宿主机候选](gemini-host.md) — Linux amd64 CRAGGemini 本地签名载荷安装、导入、多协议调度与账号状态
-- [Gemini 维护与版本管理](gemini-maintenance.md) — 设置 → Gemini 维护（`vm2api-gemini-maintenance.service`）操作与回滚
+- [Gemini 维护与版本管理](gemini-maintenance.md) — 设置 → Google → 宿主（`vm2api-gemini-maintenance.service`）操作与回滚
 - [Gemini 面板状态与调度](gemini-panel-status.md) — 账号状态优先级与完成态证据投影
 - [Gemini 账号配额准入](gemini-quota-admission.md) — 5h / weekly 窗口准入与 M3 调度交集门控
 

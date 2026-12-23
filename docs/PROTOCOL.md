@@ -97,7 +97,7 @@ native cli-hop 优先完整保留 Node 已组装、带 billing 的 wire system�
 
 遗留 `persona_inject=rewrite|overwrite|append|none` 仍可用，但不是仓库配置默认值。`rewrite` 使用 KIN 短 agent + env；`overwrite` 使用完整 agent_prompt + continuation + Environment。system提示词页保存时三档写回 `official_prompt` / `official_full` / `zero`；自定义才保留旧 inject。
 
-权威开关是 `routing.json` 的 `compatibility.persona_preset`（system提示词）与 `cache_ttl`（设置 → 协议 → 提示词缓存 → 默认缓存写入 TTL，可选 `5m` / `1h`，缺省 `1h`，点击「保存」生效）。该值仅是默认值，不覆盖请求头、请求显式 TTL、已有会话锁定值或 system 模板显式 TTL；官方透传的调用方 marker 及缺失 TTL 保持原样。`vms/<id>/run/kernel.json` 不是第二套面板：面板保存、槽位「跟随全局」、外部改写 `routing.json`，或虚拟机环境保存时区之后，才把解析结果投影进去（`persona_preset`、`system_layout`、`default_cache_ttl`、`timezone`）。`system_layout` 只有 `zero` 与 `identity`（`official` / `official_full` / `custom` 都是 `identity`）。字节没变不重写。kernel 热读该文件，不必重启槽。Codex 槽不写。手改 `kernel.json` 会在下一次投影时被盖掉。
+权威开关是 `routing.json` 的 `compatibility.persona_preset`（system提示词）与 `cache_ttl`（设置 → Anthropic → 会话 → 提示词缓存时长，可选 `5m` / `1h`，缺省 `1h`，点击「保存」生效）。该值仅是默认值，不覆盖请求头、请求显式 TTL、已有会话锁定值或 system 模板显式 TTL；官方透传的调用方 marker 及缺失 TTL 保持原样。`vms/<id>/run/kernel.json` 不是第二套面板：面板保存、槽位「跟随全局」、外部改写 `routing.json`，或虚拟机环境保存时区之后，才把解析结果投影进去（`persona_preset`、`system_layout`、`default_cache_ttl`、`timezone`）。`system_layout` 只有 `zero` 与 `identity`（`official` / `official_full` / `custom` 都是 `identity`）。字节没变不重写。kernel 热读该文件，不必重启槽。Codex 槽不写。手改 `kernel.json` 会在下一次投影时被盖掉。
 
 ### 统一系统提示词（`prompt_spec` v1，跨 `cli-node` 与 CRAG）
 
@@ -233,14 +233,14 @@ native CLI 对已有缓存 marker 的 wire system 直接保留块边界、显式
 
 ### Rust 网关：思考签名设置
 
-「设置 → 思考签名」分别控制 Rust 网关的 Anthropic 和 Google 历史签名，两项默认关闭。保存后从下一次请求生效，既有会话的前缀缓存也按保留策略隔离。开关不改变模型新返回的签名。
+「设置 → Anthropic → 会话」和「设置 → Google → 会话」的「思考签名」分别控制 Rust 网关的 Anthropic 和 Google 历史签名，两项默认关闭。保存后从下一次请求生效，既有会话的前缀缓存也按保留策略隔离。开关不改变模型新返回的签名。
 
 - `routing.compatibility.preserve_thinking_signatures`：Anthropic 账号与 API 直连。关闭时剥离历史 `thinking.signature` 和 `redacted_thinking`，包括同账号签发的内容；不发送无签名的思考块。开启时保留 Anthropic 原签名和 `redacted_thinking`，切槽及后续轮次也不按账号归属过滤。不同厂商的签名不能混用。
 - `routing.compatibility.craggemini_preserve_thought_signatures`：Google 账号清洗链路，详见下文「Google 思考签名」。
 
-`routing.failover.signature_repair`（设置 → 账号池 → 重试与切号）是独立的错误恢复开关，默认关闭。开启后，保留签名的 Anthropic 请求遇到上游 `400 Invalid signature in thinking` 时，在同一槽位剥离历史签名重试一次，最终结果取决于重试。已剥离的请求不会重复修复。`cli-node` 自身行为不受该面板开关改变。
+`routing.failover.signature_repair`（设置 → Anthropic → 会话 → 签名报错时自动修复）是独立的错误恢复开关，默认关闭。开启后，保留签名的 Anthropic 请求遇到上游 `400 Invalid signature in thinking` 时，在同一槽位剥离历史签名重试一次，最终结果取决于重试。已剥离的请求不会重复修复。`cli-node` 自身行为不受该面板开关改变。
 
-`routing.compatibility.thinking_display` 默认 `summarized`（设置 → 协议 → thinking 显示；缺省即开，显式 `passthrough` 关闭）。只改已经打开的 thinking（`adaptive` / `enabled`）：`omitted`、`updates`，以及 Opus 4.7+、5 系列、Haiku 5.5、Fable、Mythos 上没写 display 的请求，出站改成 `summarized`。其它值、`disabled`、没开 thinking 不动。改写在 beta 计算之前，所以被改掉的 `updates` 不再带 `thinking-display-updates-2026-08-18`。`passthrough` 时 `updates` 仍只在出站 beta 声明该 token 时保留，否则降成 `omitted`。分类器请求不经过这条出站改写。
+`routing.compatibility.thinking_display` 默认 `summarized`（设置 → Anthropic → 接入 → 隐藏的思考过程；缺省即开，显式 `passthrough` 关闭）。只改已经打开的 thinking（`adaptive` / `enabled`）：`omitted`、`updates`，以及 Opus 4.7+、5 系列、Haiku 5.5、Fable、Mythos 上没写 display 的请求，出站改成 `summarized`。其它值、`disabled`、没开 thinking 不动。改写在 beta 计算之前，所以被改掉的 `updates` 不再带 `thinking-display-updates-2026-08-18`。`passthrough` 时 `updates` 仍只在出站 beta 声明该 token 时保留，否则降成 `omitted`。分类器请求不经过这条出站改写。
 
 ## Codex 模型与运行环境
 
@@ -267,7 +267,7 @@ GPT 模型以账号返回的 `/backend-api/codex/models` 为准，新增 ID 不�
 - **探针匹配与自适应默认回复（`match` + `cache_default`）**：默认短词含 `hi` / `hello` / `ping` / `pong` / `test` / `ok` / `check` / `alive` / `ready` / `status` / `health` / `健康` / `你好` / `测试` / `在吗`（`max_tokens <= 48`、`max_prompt_chars <= 80`，OpenAI/Gemini 缺省 token 上限也匹配），开启 `instructional_probes: true` 时进一步识别无系统词、无工具、单轮纯文本的指令式探活（如 `Reply with pong`、`Reply with exactly one word, pong.`、`请回复 pong`）；`ping` 及要求回复 `pong` 的探针默认回 `cache_default.pong_text`（`"pong"`），其余回 `cache_default.text`（`"ok"`），有效实时快照存在且 `prefer_live_snapshot: true` 时优先回放实时快照（明确要求回复 `pong` 时强制应答 `pong`）
 - `cache_ttl_sec` 默认 900（Google 默认 5400）；`cache_models` 空=拦全部入站模型；官方 Claude Code、`x-kin-health-real: 1` 及包含系统提示词/工具/多轮/多模态附件的正常对话绝不命中
 - 仅开启实时缓存且未开启 `cache_default.enabled` 时，若全池无可用凭证且 `fail_closed: true` 才回 503
-- 设置页「探测」可热改所有开关、默认回复文本与探针关键词；`GET/POST /api/panel/health-probe`
+- 「设置 → 对应厂牌 → 探测」可热改所有开关、默认回复文本与探针关键词；`GET/POST /api/panel/health-probe`
 
 ## 身份出站
 
@@ -337,7 +337,7 @@ Node 兼容入口收到上一轮带显式 ID 的多工具调用结果时，要�
 
 ### Google 思考签名
 
-「设置 → 思考签名 → 保留 Google 思考签名」和「系统提示词 → Google → 保留思考签名（thoughtSignature）」共用 `routing.compatibility.craggemini_preserve_thought_signatures`，默认关闭。Rust 网关的 Google 账号清洗链路在入站、切槽重试和切槽后续轮次使用同一策略：关闭时移除历史思考、文本和函数调用上的 Gemini 签名；开启时保留真实签名，不按槽位归属过滤。兼容 `thought_signature`，不生成占位签名，不改工具参数中的同名业务字段。
+「设置 → Google → 会话 → 保留历史思考签名」对应 `routing.compatibility.craggemini_preserve_thought_signatures`，默认关闭。Rust 网关的 Google 账号清洗链路在入站、切槽重试和切槽后续轮次使用同一策略：关闭时移除历史思考、文本和函数调用上的 Gemini 签名；开启时保留真实签名，不按槽位归属过滤。兼容 `thought_signature`，不生成占位签名，不改工具参数中的同名业务字段。
 
 该开关独立于 WAF，不影响切槽时的会话重置、Google API Key 直连、Google AI Plan、Anthropic 签名或返回给客户端的新签名。
 
