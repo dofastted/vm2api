@@ -218,6 +218,8 @@ pub struct NodeTelemetryUpdate {
         with = "crate::serde_patch::double_option"
     )]
     pub runtime_max_concurrency: Option<Option<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_slots: Option<KernelSlots>,
     /// Kernel-wide busy or CLI recovery blocks dispatch including sticky turns.
     /// Pure process-slot exhaustion travels separately in `kernel_ready_slots`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1027,6 +1029,27 @@ pub struct LiveModelCooldownEntry {
     pub cooldown_left_ms: u64,
 }
 
+/// Requests a slot's kernel can run at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KernelSlots {
+    /// In the running kernel.
+    pub running: u32,
+    /// After its next reload, with the memory and pids the slot has.
+    pub planned: u32,
+}
+
+/// Why returning sessions get fewer extra requests than `sticky_overflow`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StickyOverflowLimit {
+    /// The slot's memory, pids or kernel type leave no room. A reload does not help.
+    KernelCapacity,
+    /// The running kernel still has its old limit.
+    KernelNotReloaded,
+    /// The kernel lowered its own limit for now (memory pressure).
+    KernelPressure,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LiveNodeSnapshot {
     pub node_key: NodeKey,
@@ -1041,6 +1064,13 @@ pub struct LiveNodeSnapshot {
     pub max_concurrency: u32,
     #[serde(default)]
     pub effective_max_concurrency: u32,
+    /// Extra requests of returning sessions: configured, usable now, and why fewer.
+    #[serde(default)]
+    pub sticky_overflow: u32,
+    #[serde(default)]
+    pub sticky_overflow_usable: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticky_overflow_limit: Option<StickyOverflowLimit>,
     #[serde(default)]
     pub kernel_busy: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

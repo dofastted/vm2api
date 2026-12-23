@@ -1031,6 +1031,7 @@
   .set-table thead th {
     line-height: 1.35;
     vertical-align: bottom;
+    text-wrap: balance;
   }
   .set-table tbody th {
     font-size: 13px;

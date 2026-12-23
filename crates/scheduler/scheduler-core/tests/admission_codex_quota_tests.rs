@@ -2106,6 +2106,7 @@ async fn per_slot_concurrency_and_rpm_exceed_tier_defaults_without_clamping() {
         sub_weight: 10,
         supported_models: vec![],
         capacity: NodeCapacityConfig {
+            sticky_overflow: 0,
             max_concurrency: 3,
             max_sessions: 10,
             max_primary_sessions: None,
@@ -2399,6 +2400,7 @@ async fn anthropic_exhaustion_guard_applies_even_when_block_on_5h_and_7d_are_dis
         sub_weight: 10,
         supported_models: vec![],
         capacity: NodeCapacityConfig {
+            sticky_overflow: 0,
             max_concurrency: 4,
             max_sessions: 4,
             max_primary_sessions: None,
@@ -2554,6 +2556,7 @@ async fn claude_family_never_admits_gemini_env_even_in_google_only_pool() {
         sub_weight: 10,
         supported_models: vec![],
         capacity: NodeCapacityConfig {
+            sticky_overflow: 0,
             max_concurrency: 4,
             max_sessions: 4,
             max_primary_sessions: None,

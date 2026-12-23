@@ -1039,22 +1039,6 @@ async fn execute_images_authorized(
                         }
                     };
                     let raw_text = String::from_utf8_lossy(&raw).into_owned();
-                    let qh = if !resp.status.is_success() {
-                        let _ = gateway_upstream::quota_headers::apply_upstream_response_telemetry(
-                            &dp.engine,
-                            node.node_key.clone(),
-                            resp.status,
-                            &resp.headers,
-                            Some(&raw_text),
-                        );
-                        gateway_upstream::quota_headers::to_scheduler_quota_headers_with_context(
-                            &resp.headers,
-                            Some(&raw_text),
-                            dp.engine.now_ms(),
-                        )
-                    } else {
-                        None
-                    };
                     let parsed: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| {
                         json!({
                             "error": {
@@ -1064,6 +1048,28 @@ async fn execute_images_authorized(
                             }
                         })
                     });
+                    let qh = if !resp.status.is_success() {
+                        let image_blocked =
+                            gateway_upstream::quota_headers::is_craggemini_image_blocked(
+                                resp.status.as_u16(),
+                                &parsed,
+                            );
+                        let diagnostic_body = (!image_blocked).then_some(raw_text.as_str());
+                        let _ = gateway_upstream::quota_headers::apply_upstream_response_telemetry(
+                            &dp.engine,
+                            node.node_key.clone(),
+                            resp.status,
+                            &resp.headers,
+                            diagnostic_body,
+                        );
+                        gateway_upstream::quota_headers::to_scheduler_quota_headers_with_context(
+                            &resp.headers,
+                            diagnostic_body,
+                            dp.engine.now_ms(),
+                        )
+                    } else {
+                        None
+                    };
                     let can_failover = is_failoverable_gemini_image_response(
                         resp.status,
                         &resp.headers,

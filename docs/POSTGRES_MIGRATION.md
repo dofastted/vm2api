@@ -1,6 +1,18 @@
 # PostgreSQL 一键安装、无缝迁移与多级缓存运维指南
 
-从 v2.0.0 起，业务运行时只支持 **PostgreSQL**。SQLite 用于旧库离线迁移及测试。默认 Rust 网关支持进程内缓存、可选 Redis 和跨进程失效，具体读写路径及降级限制见[存储归属与 legacy 分割](rust-pg-redis/storage-and-legacy.md)。
+从 v2.0.0 起，业务运行时只支持 **PostgreSQL**。
+
+> **还在用 SQLite 的部署要分两步升级。** v2.0.253 之后的版本不含 Node，不能迁移 SQLite：
+>
+> ```bash
+> # 1) 升到 v2.0.251 并完成迁移
+> curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version v2.0.251
+> # 2) 迁移完成后升到最新版
+> curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade
+> ```
+>
+> 直接升级会在停止控制面之前被拦下，原服务和 `.env` 不变。下文的迁移器、依赖检查和参数说明适用于第 1 步（v2.0.251）。
+默认 Rust 网关支持进程内缓存、可选 Redis 和跨进程失效，具体读写路径及降级限制见[存储归属与 legacy 分割](rust-pg-redis/storage-and-legacy.md)。
 
 ---
 
@@ -10,7 +22,7 @@
 | --- | --- |
 | `postgres:18-alpine` | 主库（显式 `PGDATA=/var/lib/postgresql/data`，仅监听 `127.0.0.1`）。迁移器通过 Advisory Lock、`SET LOCAL lock_timeout`、`55P03` 重试和 SHA-256 校验执行仓库根目录 `migrations/` 中的 SQL。默认端口 `5432` 被本机其他服务占用时自动顺延至空闲端口 |
 | `redis:8-alpine`（可选） | 默认 Compose 将缓存与状态分开。网关用 Redis 做 L2、失效分发、并发与 RPM 计数等。无 Redis 时可用 L1 与 PG 通知，部分限流回退到单进程，无法保证集群总上限 |
-| 控制面镜像（amd64 / arm64） | `Dockerfile` 与 `deploy/Dockerfile.arm64-control` 均预装 `postgresql-client`（`pg_dump` / `pg_restore` / `psql` / `pg_isready`）及 Node 生产依赖 `pg` + `ioredis` |
+| 控制面镜像（amd64 / arm64） | `Dockerfile` 与 `deploy/Dockerfile.arm64-control` 均预装 `postgresql-client`（`pg_dump` / `pg_restore` / `psql` / `pg_isready`）；不含 Node |
 | 一键脚本自动补装依赖 | `deploy/install-pg.sh`、`deploy/install.sh`、`deploy/replace-db-to-pg.sh` 自动检测包管理器（`apt` / `dnf` / `yum` / `apk`），在停服前补齐 `git`、`curl`、`python3`、`openssl`、`postgresql-client`、`docker` + Compose 插件；systemd 宿主机模式自动校验 Node >= 22.5 并补装 `pg` / `ioredis`（`npm ci --omit=dev`），无 Docker 时支持 `--pg-runtime native` 原生安装 `postgresql` + `redis-server` |
 
 ---
@@ -57,7 +69,7 @@ sudo bash /opt/vm2api/deploy/install.sh prepare-deps
 curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --keep-sqlite
 
 # 存量升级并走 Migrate-Before-Boot 无损迁移至 PG18 + Redis 8（--auto-migrate 等价）
-curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg
+curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version v2.0.251
 ```
 
 ---

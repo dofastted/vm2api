@@ -136,7 +136,8 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
         created_sessions = []
 
         def fake_native_session(h, env, purl, auth, model, **kwargs):
-            s = make_fake_session()
+            # One seat plus the extra one the plan gives returning sessions.
+            s = make_fake_session(concurrency=2)
             s.model = model
             created_sessions.append(s)
             warmed_evt.set()
@@ -267,7 +268,7 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
             for desired in (4, 2):
                 table = {
                     **impl.CAPACITY_DEFAULTS,
-                    "gemini_pro": {"max_concurrency": desired, "max_sessions": 4},
+                    "gemini_pro": {"max_concurrency": desired, "max_sessions": 4, "sticky_overflow": 0},
                 }
                 host._request("apply-policy", {"policy": {"capacity_defaults": table}, "apply_capacity": False})
                 scale.assert_not_called()
@@ -280,14 +281,24 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
                 assert body["runnable_slots"] == body["max_concurrency"] == resident.max_concurrency == desired
                 scale.reset_mock()
 
+            # Returning sessions can use one extra seat without raising the plan limit.
+            sticky = {**table, "gemini_pro": {**table["gemini_pro"], "sticky_overflow": 1}}
+            host._request("apply-policy", {"policy": {"capacity_defaults": sticky}, "apply_capacity": False})
+            assert host._acquire_native_session(ctx) is resident
+            scale.assert_called_once()
+            body = scale.call_args.args[4]
+            assert body["runnable_slots"] == body["max_concurrency"] == 3
+            view = host.view(env)
+            assert view["max_concurrency"] == 2 and view["runtime_max_concurrency"] == 3
+
             # Direct turns have no host entry. A failed scale leaves the worker available for retry.
             host.active_infers.pop(ENV_ID)
-            resident.max_concurrency = 4
+            host._request("apply-policy", {"policy": {"capacity_defaults": table}, "apply_capacity": False})
             scale.side_effect = [(0, None), (200, {})]
             assert host._acquire_native_session(ctx) is resident
-            assert resident.max_concurrency == 4
+            assert host.view(env)["runtime_max_concurrency"] == 3
             host._warm_worker(ENV_ID)
-            assert resident.max_concurrency == 2
+            assert host.view(env)["runtime_max_concurrency"] == 2
             resident.close.assert_not_called()
             start.assert_not_called()
 

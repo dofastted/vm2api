@@ -77,6 +77,7 @@
    "scripts/build-custom-debian13-kernel.sh",
    "scripts/build-custom-debian13-os.sh",
    "scripts/docker-entrypoint.sh",
+   "scripts/node-shim.sh",
    "scripts/docker-host-net.sh",
    "scripts/gemini-host-egress.sh",
    "scripts/panel-upgrade.sh"
@@ -89,6 +90,7 @@
    "scripts/ci/",
    "scripts/fetch-artifact-grant.mjs",
    "scripts/fetch-payload.mjs",
+      "scripts/lib/",
    "scripts/perf/pg-redis-inheritance/",
    "scripts/perf/replay-window/",
    "scripts/run-isolated-tests.mjs",

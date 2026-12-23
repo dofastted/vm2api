@@ -353,3 +353,91 @@ async fn explicit_code_only_switch_replaces_the_global_client_policy() {
     }
     std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
 }
+
+/// Tables saved before `sticky_overflow` existed, with and without the vendor policies.
+#[tokio::test]
+async fn an_older_capacity_table_loads_in_both_file_formats_and_saves_one_vendor() {
+    use vm2_core::routing::capacity::STANDARD;
+    let template =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../config/routing.json");
+    let mut older: Value = serde_json::from_slice(&std::fs::read(template).unwrap()).unwrap();
+    older.as_object_mut().unwrap().remove("vendors");
+    older["pool"]["max_primary_sessions"] = json!(4);
+    let mut table = STANDARD.clone();
+    let rows = table.as_object_mut().unwrap();
+    rows.retain(|key, _| !key.contains("premium"));
+    for row in rows.values_mut() {
+        row.as_object_mut().unwrap().remove("sticky_overflow");
+    }
+    rows["anthropic_pro"]["session_slots"] = json!(5);
+    rows["openai_plus"]["max_concurrency"] = json!(9);
+    rows["gemini_starter"]["max_sessions"] = json!(17);
+    older["capacity_defaults"] = table.clone();
+    let mut split = older.clone();
+    vendors::migrate(&mut split).unwrap();
+
+    for (name, saved) in [("older", older), ("split", split)] {
+        let (rt, gateway) = routing_fixture(name, saved);
+        let doc = rt.current();
+        let loaded = &doc["capacity_defaults"];
+        for (key, row) in table.as_object().unwrap() {
+            for (field, value) in row.as_object().unwrap() {
+                assert_eq!(&loaded[key][field], value, "{name} {key}.{field}");
+            }
+        }
+        for (key, row) in STANDARD.as_object().unwrap() {
+            assert_eq!(
+                loaded[key]["sticky_overflow"], row["sticky_overflow"],
+                "{name} {key}"
+            );
+        }
+        assert_eq!(loaded["anthropic_team_premium"]["session_slots"], 5);
+        assert_eq!(loaded["openai_business_premium"]["max_concurrency"], 9);
+        for vendor in vendors::NAMES {
+            assert_eq!(
+                doc["vendors"][vendor]["scheduler"]["max_primary_sessions"],
+                4
+            );
+        }
+        let bytes = std::fs::read(&rt.path).unwrap();
+        assert_eq!(*doc, config::load_vendor_routing(&rt.path).unwrap());
+        assert_eq!(bytes, std::fs::read(&rt.path).unwrap(), "{name}");
+
+        for (vendor, plan) in [
+            ("anthropic", "anthropic_team_premium"),
+            ("openai", "openai_pro_ultra"),
+            ("google", "gemini_teams_premium"),
+        ] {
+            let before = rt.current()["capacity_defaults"].clone();
+            let mut next = before.clone();
+            for row in next.as_object_mut().unwrap().values_mut() {
+                row["sticky_overflow"] = json!(0);
+            }
+            next[plan]["sticky_overflow"] = json!(20);
+            rt.put(
+                json!({"capacity_action":"save","capacity_vendor":vendor,"capacity_defaults":next}),
+            )
+            .await
+            .unwrap();
+            let live = gateway.0.routing().raw["capacity_defaults"].clone();
+            let prefix = vm2_core::routing::capacity::prefix(vendor).unwrap();
+            for key in STANDARD.as_object().unwrap().keys() {
+                let from = if key.starts_with(prefix) {
+                    &next
+                } else {
+                    &before
+                };
+                assert_eq!(live[key], from[key], "{name} {vendor} {key}");
+            }
+            next[plan]["sticky_overflow"] = json!(21);
+            assert_eq!(
+                rt.put(json!({"capacity_action":"save","capacity_vendor":vendor,"capacity_defaults":next}))
+                    .await
+                    .unwrap_err()
+                    .status,
+                400
+            );
+        }
+        std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
+    }
+}

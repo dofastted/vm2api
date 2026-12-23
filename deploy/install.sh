@@ -28,6 +28,10 @@ NC='\033[0m'
 GITHUB_REPO="${VM2API_GITHUB_REPO:-dofastted/vm2api}"
 SQLITE_LAST_TAG="${VM2API_SQLITE_LAST_TAG:-v1.5.160}"
 PG_ONLY_MIN_VERSION="${VM2API_PG_ONLY_MIN_VERSION:-2.0.0}"
+# Releases after LAST_NODE_RELEASE ship no Node, so they cannot run the SQLite migrator: an
+# unmigrated host migrates at SQLITE_MIGRATE_TAG first, then upgrades.
+LAST_NODE_RELEASE="v2.0.253"
+SQLITE_MIGRATE_TAG="v2.0.251"
 INSTALL_DIR="${VM2API_DIR:-/opt/vm2api}"
 SERVICE_NAME="vm2api"
 DEFAULT_PORT="${PORT:-8787}"
@@ -655,13 +659,32 @@ guide_auth_error() {
   echo ""
 }
 
+# Compose's environment overrides HOST from env_file. Ask the running container.
+panel_base_url() {
+  local port="${1:-$DEFAULT_PORT}" container host
+  container="$(control_container)"
+  if [ "$container" = "$SERVICE_NAME" ]; then
+    container="${VM2API_CONTAINER_NAME:-$(env_get VM2API_CONTAINER_NAME)}"
+  fi
+  host="$(docker inspect --format '{{if .State.Running}}{{range .Config.Env}}{{if eq (index (split . "=") 0) "HOST"}}{{.}}{{end}}{{end}}{{end}}' \
+    "${container:-$SERVICE_NAME}" 2>/dev/null || true)"
+  host="${host#HOST=}"
+  host="${host#"${host%%[![:space:]]*}"}"
+  host="${host%"${host##*[![:space:]]}"}"
+  case "$host" in
+    ''|0.0.0.0|::|'[::]') host=127.0.0.1 ;;
+    '['*']') ;;
+    *:*) host="[$host]" ;;
+  esac
+  printf 'http://%s:%s\n' "$host" "$port"
+}
+
 print_login_banner() {
-  local port
-  port="$(env_get PORT)"
-  port="${port:-$DEFAULT_PORT}"
+  local base
+  base="$(panel_base_url "$(env_get PORT)")"
   echo ""
-  info "管理台登录: http://127.0.0.1:${port}/cc#/login"
-  info "探活:       curl -sS --noproxy '*' http://127.0.0.1:${port}/health"
+  info "管理台登录: ${base}/cc#/login"
+  info "探活:       curl -sS --noproxy '*' ${base}/health"
   info "管理台账号: ${DEFAULT_ADMIN_USER}"
   if [ "${WROTE_GENERATED_PASSWORD:-0}" = 1 ]; then
     info "本次已生成随机密码（未打印到终端或日志）"
@@ -801,7 +824,8 @@ ensure_env() {
   elif [ -n "$DB_DRIVER_ARG" ]; then
     if [ "$DB_DRIVER_ARG" = "postgres" ] && [ -f "$sqlite_db" ] && [ "$(env_get VM2API_DB_DRIVER)" != "postgres" ]; then
       env_set VM2API_DB_DRIVER "sqlite"
-      warn "检测到既有 SQLite (${sqlite_db})，暂保持 sqlite 防止误启空 PG 库；请加 --migrate-pg 或运行 replace-db-to-pg.sh 完成迁移"
+      warn "检测到既有 SQLite (${sqlite_db})，暂保持 sqlite 防止误启空 PG 库；请分两步迁移到 PostgreSQL："
+      sqlite_migrate_steps
     else
       env_set VM2API_DB_DRIVER "$DB_DRIVER_ARG"
     fi
@@ -809,8 +833,8 @@ ensure_env() {
     if [ -f "$sqlite_db" ] && [ -z "$(env_get DATABASE_URL)" ] && [ -z "$(env_get VM2API_DATABASE_URL)" ]; then
       env_set VM2API_DB_DRIVER "sqlite"
       warn "检测到已有 SQLite 数据库 (${sqlite_db})，暂保持 VM2API_DB_DRIVER=sqlite 以防数据切换丢失"
-      info "请运行以下命令平滑迁移并切换至 PostgreSQL："
-      info "  sudo bash ${INSTALL_DIR}/deploy/replace-db-to-pg.sh"
+      info "请分两步迁移到 PostgreSQL："
+      sqlite_migrate_steps
     else
       env_set VM2API_DB_DRIVER "postgres"
     fi
@@ -819,15 +843,14 @@ ensure_env() {
 }
 
 wait_health() {
-  local port url i
-  port="$(grep -E '^PORT=' "${INSTALL_DIR}/.env" 2>/dev/null | tail -n1 | cut -d= -f2- || true)"
-  port="${port:-$DEFAULT_PORT}"
-  url="http://127.0.0.1:${port}/health"
+  local base url i
+  base="$(panel_base_url "$(env_get PORT)")"
+  url="${base}/health"
   info "等待控制面 ${url}"
   for i in $(seq 1 45); do
     if curl -fsS --noproxy '*' "$url" >/dev/null 2>&1; then
       ok "探活通过"
-      wait_panel_ready "$port"
+      wait_panel_ready "$base"
       return
     fi
     sleep 2
@@ -841,8 +864,7 @@ wait_health() {
 # (node_control_plane_unreachable) or 503 while it starts. Any other status, 401 included, means
 # the panel is serving, so the slot refresh and panel calls that follow do not race it (#4513).
 wait_panel_ready() {
-  local port="$1" url code i
-  url="http://127.0.0.1:${port}/api/panel/version"
+  local url="$1/api/panel/version" code i
   for i in $(seq 1 45); do
     code="$(curl -sS --noproxy '*' -m 3 -o /dev/null -w '%{http_code}' "$url" 2>/dev/null || true)"
     case "$code" in
@@ -865,9 +887,9 @@ read_env_key() {
 }
 
 pause_schedulable_slots() {
-  local key="$1" port="$2" response
+  local key="$1" base="$2" response
   info "暂停可调度槽，等待在途请求"
-  response="$(curl -fsS -X POST "http://127.0.0.1:${port}/api/panel/vms/schedule/hold" \
+  response="$(curl -fsS --noproxy '*' -X POST "${base}/api/panel/vms/schedule/hold" \
     -H "Authorization: Bearer ${key}" \
     -H "Content-Type: application/json" \
     -d '{"reason":"kernel_update"}')" || return 1
@@ -881,8 +903,8 @@ raise SystemExit(0 if d.get("ok") else 1)'
 }
 
 resume_schedulable_slots() {
-  local key="$1" port="$2" response
-  response="$(curl -fsS -X POST "http://127.0.0.1:${port}/api/panel/vms/schedule/resume" \
+  local key="$1" base="$2" response
+  response="$(curl -fsS --noproxy '*' -X POST "${base}/api/panel/vms/schedule/resume" \
     -H "Authorization: Bearer ${key}" \
     -H "Content-Type: application/json" \
     -d '{"reason":"kernel_update"}')" || return 1
@@ -895,18 +917,17 @@ raise SystemExit(0 if d.get("ok") else 1)'
 }
 
 sync_wrap_cli() {
-  local key port response probe
+  local key base response probe
   key="$(read_env_key VM2API_API_KEY || true)"
   key="${key:-$(read_env_key KIN_API_KEY || true)}"
-  port="$(read_env_key PORT)"
-  port="${port:-$DEFAULT_PORT}"
+  base="$(panel_base_url "$(read_env_key PORT)")"
   if [ -z "$key" ]; then
     warn "没有 VM2API_API_KEY，跳过 wrap-cli/sync。可稍后："
-    echo "  curl -sS -X POST http://127.0.0.1:${port}/api/panel/wrap-cli/sync -H \"Authorization: Bearer \$VM2API_API_KEY\" -H 'Content-Type: application/json' -d '{\"restart\":true}'"
+    echo "  curl -sS --noproxy '*' -X POST ${base}/api/panel/wrap-cli/sync -H \"Authorization: Bearer \$VM2API_API_KEY\" -H 'Content-Type: application/json' -d '{\"restart\":true}'"
     return 1
   fi
   info "检查本机槽和集群槽的 kernel、cli-node 是否变化"
-  response="$(curl -fsS -X POST "http://127.0.0.1:${port}/api/panel/wrap-cli/sync" \
+  response="$(curl -fsS --noproxy '*' -X POST "${base}/api/panel/wrap-cli/sync" \
     -H "Authorization: Bearer ${key}" \
     -H "Content-Type: application/json" \
     -d '{"restart":false}')" || return 1
@@ -924,13 +945,13 @@ print("1" if changed else "0")')" || return 1
     ok "槽内二进制未变化，跳过停调度和重启"
     return 0
   fi
-  pause_schedulable_slots "$key" "$port" || { resume_schedulable_slots "$key" "$port" || true; return 1; }
+  pause_schedulable_slots "$key" "$base" || { resume_schedulable_slots "$key" "$base" || true; return 1; }
   info "二进制已变化，更新本机槽并重建变化的集群槽镜像"
-  response="$(curl -fsS -X POST "http://127.0.0.1:${port}/api/panel/wrap-cli/sync" \
+  response="$(curl -fsS --noproxy '*' -X POST "${base}/api/panel/wrap-cli/sync" \
     -H "Authorization: Bearer ${key}" \
     -H "Content-Type: application/json" \
-    -d '{"restart":true}')" || { resume_schedulable_slots "$key" "$port" || true; return 1; }
-  resume_schedulable_slots "$key" "$port" || return 1
+    -d '{"restart":true}')" || { resume_schedulable_slots "$key" "$base" || true; return 1; }
+  resume_schedulable_slots "$key" "$base" || return 1
   printf '%s' "$response" | python3 -c 'import json, sys
 d = json.load(sys.stdin)
 r = d.get("data") or {}
@@ -2740,14 +2761,13 @@ wait_local_service_ready() {
 }
 
 verify_db_runtime() {
-  local key port metrics
+  local key base metrics
   key="$(env_get VM2API_API_KEY)"
   key="${key:-$(env_get KIN_API_KEY)}"
   [ -n "$key" ] || return 0
   command -v python3 >/dev/null 2>&1 || return 0
-  port="$(env_get PORT)"
-  port="${port:-$DEFAULT_PORT}"
-  metrics="$(curl -fsS --noproxy '*' -H "Authorization: Bearer ${key}" "http://127.0.0.1:${port}/api/panel/database/metrics" 2>/dev/null || true)"
+  base="$(panel_base_url "$(env_get PORT)")"
+  metrics="$(curl -fsS --noproxy '*' -H "Authorization: Bearer ${key}" "${base}/api/panel/database/metrics" 2>/dev/null || true)"
   [ -n "$metrics" ] || return 0
   printf '%s' "$metrics" | python3 -c 'import json, sys
 try:
@@ -3310,6 +3330,18 @@ cmd_install() {
   info "以后更新: curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade"
 }
 
+sqlite_migrate_steps() {
+  info "     curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version ${SQLITE_MIGRATE_TAG}"
+  info "     完成后再执行: curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade"
+}
+
+# A target without Node cannot migrate. Stop before anything changes and print the two steps.
+reject_sqlite_migration_to() {
+  err "目标版本 $1 已不含 Node，不能直接迁移 SQLite（未做任何改动）。请分两步："
+  sqlite_migrate_steps
+  exit 1
+}
+
 resolve_sqlite_upgrade_choice() {
   local target_tag="$1" mode="$2"
   UPGRADE_RESOLVED_TAG="$target_tag"
@@ -3328,7 +3360,11 @@ resolve_sqlite_upgrade_choice() {
     exit 1
   fi
 
+  local bridge=0
+  semver_ge "$LAST_NODE_RELEASE" "$target_tag" || bridge=1
+
   if [ "$AUTO_MIGRATE" = 1 ]; then
+    [ "$bridge" = 0 ] || reject_sqlite_migration_to "$target_tag"
     UPGRADE_SQLITE_ACTION="migrate_pg"
     return 0
   fi
@@ -3353,13 +3389,18 @@ resolve_sqlite_upgrade_choice() {
       echo ""
       warn "检测到当前实例仍在使用 SQLite（$(resolve_host_data_dir "$mode")/kin.db），目标版本 ${target_tag} 仅支持 PostgreSQL 18 + Redis 8。"
       echo "请选择本次更新方式："
-      echo "  [1] 迁移到 PostgreSQL 18 + Redis 8 并升级到 ${target_tag}（推荐；不中断运行中的 kin-* 槽位，自动备份 kin.db）"
-      echo "  [2] 保持 SQLite（锁定在最终 SQLite 兼容版 ${SQLITE_LAST_TAG}，日后可随时通过 --migrate-pg 迁移升级）"
+      if [ "$bridge" = 1 ]; then
+        echo "  [1] 迁移到 PostgreSQL 18 + Redis 8（推荐；先升到 ${SQLITE_MIGRATE_TAG} 完成迁移，再升到 ${target_tag}，这里只给出命令）"
+      else
+        echo "  [1] 迁移到 PostgreSQL 18 + Redis 8 并升级到 ${target_tag}（推荐；不中断运行中的 kin-* 槽位，自动备份 kin.db）"
+      fi
+      echo "  [2] 保持 SQLite（锁定在最终 SQLite 兼容版 ${SQLITE_LAST_TAG}，日后可先升到 ${SQLITE_MIGRATE_TAG} 用 --migrate-pg 迁移）"
       local choice=""
       printf "请输入选项 [1/2]（默认 1）: " >/dev/tty
       read -r choice </dev/tty || choice=""
       case "$choice" in
         ""|1)
+          [ "$bridge" = 0 ] || reject_sqlite_migration_to "$target_tag"
           AUTO_MIGRATE=1
           UPGRADE_SQLITE_ACTION="migrate_pg"
           return 0
@@ -3380,14 +3421,14 @@ resolve_sqlite_upgrade_choice() {
       UPGRADE_RESOLVED_TAG="$SQLITE_LAST_TAG"
       UPGRADE_SQLITE_ACTION="keep_sqlite"
       warn "非交互模式沿用已保存的 SQLite 锁定策略（VM2API_LEGACY_SQLITE_PIN=${existing_pin} → ${SQLITE_LAST_TAG}）"
-      info "如需迁移至 PG18 + Redis 8 并升级到 ${target_tag}，请执行:"
-      info "  curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version ${target_tag}"
+      info "如需迁移至 PG18 + Redis 8 并升级到 ${target_tag}，请分两步执行:"
+      sqlite_migrate_steps
       return 0
     else
       err "检测到未迁移的 SQLite 数据库（$(resolve_host_data_dir "$mode")/kin.db），而目标版本 ${target_tag} 仅支持 PostgreSQL 18 + Redis 8。"
       err "当前为非交互模式，已安全中止（未做任何改动）。请明确选择其一："
-      info "  1) 迁移至 PG18 + Redis 8 并升级到 ${target_tag}:"
-      info "     curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version ${target_tag}"
+      info "  1) 迁移至 PG18 + Redis 8 并升级到 ${target_tag}（两步）:"
+      sqlite_migrate_steps
       info "  2) 保持 SQLite（锁定在最终 SQLite 兼容版 ${SQLITE_LAST_TAG}）:"
       info "     curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade --keep-sqlite"
       exit 1
@@ -3524,8 +3565,8 @@ cmd_upgrade() {
   fi
   run_upgrade_vm_maintain || exit 1
   if [ "$UPGRADE_SQLITE_ACTION" = "keep_sqlite" ]; then
-    info "提示：未来任何时候可执行以下命令一键迁移至 PG18 + Redis 8 并解锁后续版本："
-    info "  curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg"
+    info "提示：未来任何时候可分两步迁移至 PG18 + Redis 8 并解锁后续版本："
+    sqlite_migrate_steps
   fi
   ok "已更新到 $(local_version)"
   print_login_banner
@@ -3570,7 +3611,7 @@ cmd_changelog() {
 }
 
 cmd_status() {
-  local current port
+  local current base
   current="$(local_version)"
   echo "目录:    ${INSTALL_DIR}"
   echo "版本:    ${current}"
@@ -3592,10 +3633,9 @@ cmd_status() {
   if command -v docker >/dev/null 2>&1; then
     docker ps --filter "name=${SERVICE_NAME}" --format '容器:    {{.Names}}  {{.Status}}' || true
   fi
-  port="$(read_env_key PORT 2>/dev/null || true)"
-  port="${port:-$DEFAULT_PORT}"
-  if curl -fsS --noproxy '*' "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
-    echo "探活:    ok  http://127.0.0.1:${port}/health"
+  base="$(panel_base_url "$(env_get PORT)")"
+  if curl -fsS --noproxy '*' "${base}/health" >/dev/null 2>&1; then
+    echo "探活:    ok  ${base}/health"
   else
     echo "探活:    down"
   fi

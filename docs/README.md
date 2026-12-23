@@ -8,6 +8,7 @@
 - [BUILD.md](BUILD.md) — 版本、payload 钉选（CRAG `5.0.0` / Codex `0.4.10` / `crag-debian13` `1.1.0`）、Go/Rust 自编二进制与本机验证
 - [ARM64.md](ARM64.md) — 实验性 Linux ARM64 控制平面部署与 Native CLI overlay
 - [MACOS_NODE.md](MACOS_NODE.md) — 实验性 Apple Silicon macOS 原生节点接入
+- [UPGRADE_NO_NODE.md](UPGRADE_NO_NODE.md) — 升级到不含 Node 的版本前要做的三件事
 - [BLUEGREEN.md](BLUEGREEN.md) — 单机不停服蓝绿部署（`bg-deploy.sh`）
 - [POSTGRES_MIGRATION.md](POSTGRES_MIGRATION.md) — PostgreSQL 18 + Redis 8 多级缓存一键安装与存量 SQLite 无缝迁移
 - [Rust、PostgreSQL 与 Redis 迁移跟踪](rust-pg-redis/README.md) — 读路径基准、写入归属、请求原子性与 legacy 退出条件

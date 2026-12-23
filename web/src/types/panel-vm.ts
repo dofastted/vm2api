@@ -1086,6 +1086,14 @@ export type Vm = {
   /** 预调度会话占位簿：正在占用槽位的 client session 数。对话结束即释放，粘性 TTL 不占槽（Codex 为 null）。 */
   online_sessions?: number
   held_sessions?: number
+  /** 老会话回原账号时可超出上限的个数：配置值、现在实际可用、少于配置时的原因。 */
+  sticky_overflow?: number
+  sticky_overflow_usable?: number
+  sticky_overflow_limit?:
+    | 'kernel_capacity'
+    | 'kernel_not_reloaded'
+    | 'kernel_pressure'
+    | null
   seats_used?: number | null
   /** 会话占位上限（VM 覆盖 → 套餐默认值）。 */
   seats_max?: number | null

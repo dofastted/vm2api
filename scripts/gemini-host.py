@@ -2904,9 +2904,7 @@ def _sandbox_ca_cert_mounts():
     return mounts
 
 
-def _sandbox_probe_command(uid, *, true_bin=None):
-    if true_bin is None:
-        true_bin = "/usr/bin/true" if os.path.exists("/usr/bin/true") else "/bin/true"
+def _sandbox_setpriv_args(uid):
     return [
         "setpriv",
         "--reuid",
@@ -2918,7 +2916,45 @@ def _sandbox_probe_command(uid, *, true_bin=None):
         "--inh-caps=-all",
         "--ambient-caps=-all",
         "--bounding-set=-all",
-        resolve_bwrap_argv0(host_root=active_host_root()),
+    ]
+
+
+_tmpfs_warning_lock = threading.Lock()
+_tmpfs_warning_logged = False
+
+
+def _sandbox_tmpfs_args(bwrap_bin, uid):
+    global _tmpfs_warning_logged
+    mount = ["--tmpfs", "/tmp"]
+    limited = ["--size", str(SANDBOX_TMPFS_MAX_BYTES), *mount]
+    # A trailing --version parses the mount options without creating a namespace.
+    try:
+        rc, stderr = _run_bounded_probe(
+            [*_sandbox_setpriv_args(uid), bwrap_bin, *limited, "--version"]
+        )
+    except OSError as err:
+        raise Failure(503, "gemini_sandbox_unavailable", stage="cli_launch") from err
+    if rc == 0:
+        return limited
+    if rc != 1 or stderr.strip() != b"bwrap: Unknown option --size":
+        raise Failure(503, "gemini_sandbox_unavailable", stage="cli_launch")
+    with _tmpfs_warning_lock:
+        if not _tmpfs_warning_logged:
+            print(
+                "WARNING: bwrap lacks --size. Gemini sandbox /tmp has no explicit size limit.",
+                file=sys.stderr,
+            )
+            _tmpfs_warning_logged = True
+    return mount
+
+
+def _sandbox_probe_command(uid, *, true_bin=None):
+    if true_bin is None:
+        true_bin = "/usr/bin/true" if os.path.exists("/usr/bin/true") else "/bin/true"
+    bwrap_bin = resolve_bwrap_argv0(host_root=active_host_root())
+    return [
+        *_sandbox_setpriv_args(uid),
+        bwrap_bin,
         "--unshare-pid",
         "--unshare-ipc",
         "--unshare-uts",
@@ -2941,8 +2977,7 @@ def _sandbox_probe_command(uid, *, true_bin=None):
         "/proc",
         "--dev",
         "/dev",
-        "--tmpfs",
-        "/tmp",
+        *_sandbox_tmpfs_args(bwrap_bin, uid),
         "--",
         true_bin,
     ]
@@ -3048,6 +3083,8 @@ def capacity_tier(env):
         return "gemini_ultra_100"
     if plan_id in ("g1-pro-tier", "pro"):
         return "gemini_pro"
+    if plan_id == "ws-gemini-teams-premium-tier" or plan == "gemini_teams_premium":
+        return "gemini_teams_premium"
     if "ultra" in plan:
         return "gemini_ultra_200" if "200" in plan or "20x" in plan else "gemini_ultra_100"
     if "pro" in re.split(r"[-_ ]", plan):
@@ -3062,11 +3099,26 @@ def env_capacity(env, policy, field):
     value = env.get(field)
     if env.get(marker, value is not None) and type(value) is int and value > 0:
         return value
-    return policy.get("capacity_defaults", CAPACITY_DEFAULTS)[capacity_tier(env)][field]
+    return capacity_row(env, policy)[field]
+
+
+def capacity_row(env, policy):
+    # A policy saved by an older version lacks this row and `sticky_overflow`.
+    tier = capacity_tier(env)
+    table = policy.get("capacity_defaults", CAPACITY_DEFAULTS)
+    row = table.get(tier) or table["gemini_starter"]
+    return {"sticky_overflow": CAPACITY_DEFAULTS[tier]["sticky_overflow"], **row}
 
 
 def env_concurrency(env, policy=None):
     return env_capacity(env, policy or {}, "max_concurrency")
+
+
+def kernel_concurrency(env, policy=None):
+    """The limit given to the kernel: requests of returning sessions may exceed the account's own."""
+    policy = policy or {}
+    extra = capacity_row(env, policy)["sticky_overflow"]
+    return min(MAX_CONCURRENCY, env_concurrency(env, policy) + extra)
 
 
 def env_hostname(env):
@@ -4532,10 +4584,7 @@ class Agy:
             "/dev",
             "--proc",
             "/proc",
-            "--size",
-            str(SANDBOX_TMPFS_MAX_BYTES),
-            "--tmpfs",
-            "/tmp",
+            *_sandbox_tmpfs_args(bwrap_bin, self.uid),
             "--chdir",
             "/work",
             "--setenv",
@@ -4654,22 +4703,7 @@ class Agy:
         raise Failure(503)
 
     def launch_args(self, uid):
-        return [
-            "ip",
-            "netns",
-            "exec",
-            self.namespace,
-            "setpriv",
-            "--reuid",
-            str(uid),
-            "--regid",
-            str(uid),
-            "--clear-groups",
-            "--no-new-privs",
-            "--inh-caps=-all",
-            "--ambient-caps=-all",
-            "--bounding-set=-all",
-        ]
+        return ["ip", "netns", "exec", self.namespace, *_sandbox_setpriv_args(uid)]
 
     def alive(self):
         relay = getattr(self, "egress_relay", None)
@@ -5616,7 +5650,7 @@ class NativeAgy(Agy):
     def __init__(self, host, environment, proxy_url, auth, model, prompt, *, egress_options=None):
         self.credentials, _ = auth
         self.model, self.prompt = model, prompt
-        self.max_concurrency = env_concurrency(environment, host.runtime_policy)
+        self.max_concurrency = kernel_concurrency(environment, host.runtime_policy)
         # Unify ALL resident NativeSessions (max_concurrency >= 1) onto managed CRAGGemini pool mode:
         # eliminates openvt VT exhaustion, decouples craggemini from single agy crashes, and enables
         # resident min_warm_slots + live /model switching.
@@ -6215,7 +6249,7 @@ class NativeSession(NativeAgy):
         if getattr(self, "pool_mode", False):
             env_id = self.environment["id"]
             conc = max(
-                int(getattr(self, "max_concurrency", env_concurrency(self.environment)) or 1),
+                int(getattr(self, "max_concurrency", kernel_concurrency(self.environment)) or 1),
                 1,
             )
             scale_status, _ = native_module().worker_json_request(
@@ -6497,7 +6531,7 @@ class CragDaemonShard:
     def _account_binding_payload(self, env, proxy_url, model, *, capabilities=None):
         env_id = env["id"]
         pol = getattr(self, "policy", None) or DEFAULT_RUNTIME_POLICY
-        conc = max(env_concurrency(env, self.policy), 1)
+        conc = max(kernel_concurrency(env, self.policy), 1)
         min_warm = min(conc, pol["min_warm_slots"])
         caps = (
             normalize_capabilities_set(capabilities)
@@ -6595,7 +6629,7 @@ class CragDaemonShard:
                 "proxy_hash": hashlib.sha256(proxy_url.encode()).digest(),
                 "egress_key": egress_key,
                 "egress_options": egress_opts,
-                "max_concurrency": env_concurrency(env, self.policy),
+                "max_concurrency": kernel_concurrency(env, self.policy),
                 "model": effective_model,
                 "identity_sig": env_identity_signature(env),
             }
@@ -6770,16 +6804,7 @@ class CragDaemonShard:
 
         bwrap_bin = resolve_bwrap_argv0(host_root=active_host_root())
         argv = [
-            "setpriv",
-            "--reuid",
-            str(self.uid),
-            "--regid",
-            str(self.uid),
-            "--clear-groups",
-            "--no-new-privs",
-            "--inh-caps=-all",
-            "--ambient-caps=-all",
-            "--bounding-set=-all",
+            *_sandbox_setpriv_args(self.uid),
             bwrap_bin,
             "--unshare-pid",
             "--unshare-ipc",
@@ -6823,10 +6848,7 @@ class CragDaemonShard:
             "/dev",
             "--proc",
             "/proc",
-            "--size",
-            str(SANDBOX_TMPFS_MAX_BYTES),
-            "--tmpfs",
-            "/tmp",
+            *_sandbox_tmpfs_args(bwrap_bin, self.uid),
             "--dir",
             "/tmp/craggemini",
             "--bind",
@@ -6958,7 +6980,7 @@ class CragDaemonShard:
             proxy_hash = hashlib.sha256(proxy_url.encode()).digest()
             egress_opts = normalize_egress_options(egress_options)
             egress_key = egress_fingerprint(proxy_url, egress_opts)
-            desired_conc = env_concurrency(env, self.policy)
+            desired_conc = kernel_concurrency(env, self.policy)
             effective_model = model or self.host._initial_session_model(env)
             self._stage_account_files(env, auth)
             existing = self.members.get(env_id)
@@ -8182,9 +8204,16 @@ class Host:
                 for k, limit in (("max_concurrency", MAX_CONCURRENCY), ("max_sessions", 256))
             ):
                 raise Failure(400, "gemini_invalid_concurrency")
+            extra = row.get("sticky_overflow", 0)
+            if type(extra) is not int or not 0 <= extra <= 20:
+                raise Failure(400, "gemini_invalid_concurrency")
         policy = {**self.runtime_policy, "capacity_defaults": table}
         private_json(self.policy_file, policy)
         self.runtime_policy = policy
+        # `sync_account` takes each limit from the shard's policy. Its lock may be held
+        # for a slow kernel call, so only swap the reference.
+        for shard in list(self.daemon_shards.values()):
+            shard.policy = policy
         updated = skipped = failed = 0
         for identifier, env in self.environments.items():
             if env.get("concurrency_override", env.get("max_concurrency") is not None) or env.get(
@@ -8193,7 +8222,7 @@ class Host:
                 skipped += 1
                 continue
             try:
-                if apply and not self._scale_capacity(identifier, env_concurrency(env, policy)):
+                if apply and not self._scale_capacity(identifier, kernel_concurrency(env, policy)):
                     failed += 1
                 else:
                     updated += 1
@@ -8887,9 +8916,11 @@ class Host:
             host_root=host_root
         ):
             return "gemini_sandbox_apparmor_restricted"
-        argv = _sandbox_probe_command(self.uid_base)
         try:
+            argv = _sandbox_probe_command(self.uid_base)
             rc, stderr_bytes = _run_bounded_probe(argv)
+        except Failure as err:
+            return err.code
         except OSError:
             return "gemini_sandbox_unavailable"
         if rc == 0:
@@ -9616,7 +9647,7 @@ class Host:
         existing = self.native_sessions.get(identifier)
         if (
             _can_reuse_native_session(existing, egress_key)
-            and getattr(existing, "max_concurrency", 1) == env_concurrency(env, self.runtime_policy)
+            and getattr(existing, "max_concurrency", 1) == kernel_concurrency(env, self.runtime_policy)
         ):
             return False
         warming = getattr(self, "_warming", None)
@@ -9668,7 +9699,7 @@ class Host:
                         return
                     proxy_id, proxy_url, egress_key, egress_opts = cached
                     existing = self.native_sessions.get(identifier)
-                    desired_concurrency = env_concurrency(env, self.runtime_policy)
+                    desired_concurrency = kernel_concurrency(env, self.runtime_policy)
                     reuse = _can_reuse_native_session(existing, egress_key)
                     if not reuse:
                         uid = self.env_uid(env)
@@ -9707,7 +9738,7 @@ class Host:
                             and current_env["proxy_id"] == proxy_id
                             and current_cached is not None
                             and secrets.compare_digest(current_cached[2], egress_key)
-                            and env_concurrency(current_env, self.runtime_policy) == desired_concurrency
+                            and kernel_concurrency(current_env, self.runtime_policy) == desired_concurrency
                             and (already is None or not already.is_alive())
                         ):
                             if already is not None:
@@ -9804,7 +9835,7 @@ class Host:
         egress_key = egress_fingerprint(proxy_url, opts)
         existing = self.native_sessions.get(identifier)
         if _can_reuse_native_session(existing, egress_key):
-            if getattr(existing, "max_concurrency", 1) != env_concurrency(env, self.runtime_policy):
+            if getattr(existing, "max_concurrency", 1) != kernel_concurrency(env, self.runtime_policy):
                 self._schedule_warm_locked(identifier, model=model, force=True)
             ready = bool(existing.is_ready(timeout=0.5))
             return {"warmed": ready, "runtime_ready": ready, "warming": not ready}
@@ -10032,7 +10063,7 @@ class Host:
         run_active = bool(run_entry and run_entry["process"] is not None)
         active_slots = len(self.active_infers.get(identifier, {}))
         infer_busy = (
-            active_slots >= env_concurrency(env, self.runtime_policy)
+            active_slots >= kernel_concurrency(env, self.runtime_policy)
             if allow_concurrent_infer
             else active_slots > 0
         )
@@ -10589,7 +10620,7 @@ class Host:
         identifier = env["id"]
         opts = normalize_egress_options(egress_options)
         egress_key = egress_fingerprint(proxy_url, opts)
-        desired_concurrency = env_concurrency(env, self.runtime_policy)
+        desired_concurrency = kernel_concurrency(env, self.runtime_policy)
         existing = self.native_sessions.get(identifier)
         if _can_reuse_native_session(existing, egress_key):
             session = existing
@@ -12579,6 +12610,15 @@ class Host:
         )
         call_models = env.get("call_models")
         has_call_models = isinstance(call_models, list) and len(call_models) > 0
+        # The limit the kernel has accepted, or will start with. The gateway takes a
+        # missing field for an older host, whose kernels leave no extra room.
+        member = shard.members.get(env["id"]) if shard is not None and shard.is_alive() else None
+        if member is not None:
+            kernel_limit = member["max_concurrency"]
+        elif session is not None and session.is_alive():
+            kernel_limit = session.max_concurrency
+        else:
+            kernel_limit = kernel_concurrency(env, self.runtime_policy)
         return {
             "id": env["id"],
             **({"slot": env["slot"]} if isinstance(env.get("slot"), int) else {}),
@@ -12590,6 +12630,7 @@ class Host:
             **({"oauth_imported": True} if env.get("oauth_imported") else {}),
             "runtime_ready": runtime_ready,
             "max_concurrency": env_concurrency(env, self.runtime_policy),
+            "runtime_max_concurrency": kernel_limit,
             "concurrency_override": env.get("concurrency_override", env.get("max_concurrency") is not None),
             "max_sessions": env_capacity(env, self.runtime_policy, "max_sessions"),
             "max_sessions_override": env.get("max_sessions_override", env.get("max_sessions") is not None),
@@ -14565,8 +14606,8 @@ class Host:
             ):
                 raise Failure(409, "gemini_operation_busy")
             updated = {**env, **changes, "updated_at": now()}
-            previous = env_concurrency(env, self.runtime_policy)
-            desired = env_concurrency(updated, self.runtime_policy)
+            previous = kernel_concurrency(env, self.runtime_policy)
+            desired = kernel_concurrency(updated, self.runtime_policy)
             if previous != desired and not self._scale_capacity(identifier, desired):
                 raise Failure(409, "gemini_operation_busy")
             try:
@@ -15307,7 +15348,7 @@ class Host:
                 reuse = _can_reuse_native_session(existing, egress_key)
                 if reuse:
                     env = self.environments.get(identifier, ctx["env"])
-                    desired_concurrency = env_concurrency(env, self.runtime_policy)
+                    desired_concurrency = kernel_concurrency(env, self.runtime_policy)
                     existing.last_used = time.monotonic()
                 elif existing is not None:
                     self.stop_native_session(identifier)

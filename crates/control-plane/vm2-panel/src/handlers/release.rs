@@ -49,6 +49,7 @@ pub const INSTALL_SCRIPT_URL: &str =
     "https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh";
 pub const PG_ONLY_MIN_VERSION: &str = "2.0.0";
 pub const SQLITE_LAST_TAG: &str = "v1.5.160";
+const SQLITE_MIGRATE_TAG: &str = "v2.0.251";
 
 /// `fetchLatestRelease()` result (`{ release, error }`); `release` = `publicRelease(payload)`.
 #[derive(Clone, Debug, Default)]
@@ -355,14 +356,12 @@ fn upgrade_command(target: &str) -> String {
     format!("curl -sSL {INSTALL_SCRIPT_URL} | sudo bash -s -- upgrade{flag}")
 }
 
-fn migrate_pg_command(target: &str) -> String {
-    let tag = normalize_tag(target);
-    let flag = if tag.is_empty() {
-        String::new()
-    } else {
-        format!(" --version {tag}")
-    };
-    format!("curl -sSL {INSTALL_SCRIPT_URL} | sudo bash -s -- upgrade --migrate-pg{flag}")
+/// Step one for an unmigrated SQLite host: later releases ship no Node and cannot migrate, so
+/// migrate at [`SQLITE_MIGRATE_TAG`] and upgrade again from there.
+fn migrate_pg_command() -> String {
+    format!(
+        "curl -sSL {INSTALL_SCRIPT_URL} | sudo bash -s -- upgrade --migrate-pg --version {SQLITE_MIGRATE_TAG}"
+    )
 }
 
 /// `buildUpdateStatus({ projectRoot, currentVersion, upgrade, cacheMs })` with `dbEngine = 'postgres'`.
@@ -461,7 +460,7 @@ pub async fn build_update_status(
     put("pg_only_min_version", json!(r.pg_only_min_version));
     put("sqlite_last_tag", json!(r.sqlite_last_tag));
     put("upgrade_command", json!(upgrade_command(&target)));
-    put("migrate_pg_command", json!(migrate_pg_command(&target)));
+    put("migrate_pg_command", json!(migrate_pg_command()));
     put(
         "keep_sqlite_command",
         json!(format!(

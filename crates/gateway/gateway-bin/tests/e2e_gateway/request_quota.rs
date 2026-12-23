@@ -82,6 +82,7 @@ async fn wired_app(
         pg_pool_max: 4,
         dataplane_mode: DataplaneMode::Anthropic,
         manage_node: false,
+        topology_owner: gateway_bin::TopologyOwner::Node,
         ..Default::default()
     };
     let wired = WiredGatewayRuntime::open(&cfg, engine.clone())

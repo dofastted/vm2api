@@ -1,5 +1,6 @@
 use super::*;
 
+mod returning;
 mod shared_match;
 
 #[derive(Debug)]
@@ -221,7 +222,7 @@ async fn race_parent_handoff(rounds: usize, controlled: bool) {
                     acquire.join().unwrap()
                 });
                 let expected = if limit == 0 {
-                    (0, 1, 0, 0)
+                    (0, u32::from(codex), 0, 0)
                 } else {
                     (1, 0, 1, 0)
                 };
@@ -382,7 +383,7 @@ async fn external_capacity_changes_match_config_sync() {
                 ReleaseOutcome::Ok,
             )
             .await;
-            assert_eq!(seat_counts(&engine), (0, 1, 0, 0));
+            assert_eq!(seat_counts(&engine), (0, u32::from(codex), 0, 0));
             snapshot.nodes[0].capacity.max_subagents_per_session = Some(0);
             apply(&snapshot, 3);
             assert!(
@@ -391,10 +392,11 @@ async fn external_capacity_changes_match_config_sync() {
                     .await
                     .is_err()
             );
-            assert_eq!(seat_counts(&engine), (0, 1, 0, 0));
+            assert_eq!(seat_counts(&engine), (0, u32::from(codex), 0, 0));
             snapshot.nodes[0].capacity.max_primary_sessions = Some(0);
             apply(&snapshot, 4);
-            assert_eq!(seat_counts(&engine), (0, 0, 0, 0));
+            // An idle Codex window does not count against the primary limit.
+            assert_eq!(seat_counts(&engine), (0, u32::from(codex), 0, 0));
         }
     }
 }
@@ -420,7 +422,7 @@ async fn repeated_db_hydration_shrinks_idle_window_like_sync() {
                 };
                 assert!(engine.hydrate_topology_from_db(snap.clone()));
                 turn(&engine, input("P", None), ReleaseOutcome::Ok).await;
-                assert_eq!(seat_counts(&engine), (0, 1, 0, 0));
+                assert_eq!(seat_counts(&engine), (0, u32::from(codex), 0, 0));
                 snap.pools[0].unbound_idle_first_window_seconds = window;
                 if db {
                     assert!(engine.hydrate_topology_from_db(snap));
@@ -770,7 +772,8 @@ async fn overloaded_turn_unbinds_only_its_caller() {
     for (caller, sid) in [("A", "Q"), ("A", "P"), ("B", "P")] {
         turn(&engine, request(caller, sid, None), ReleaseOutcome::Ok).await;
     }
-    assert_eq!(engine.live_snapshot().nodes[0].held_sessions.unwrap(), 3);
+    let sticks = || engine.query_sticky(&StickyQuery::default()).total;
+    assert_eq!(sticks(), 3);
     let mut req = request("B", "P", None);
     req.request_id = "overload".into();
     let lease = engine.acquire(req).await.unwrap();
@@ -781,7 +784,7 @@ async fn overloaded_turn_unbinds_only_its_caller() {
         error_class: Some(scheduler_proto::ErrorClass::Overloaded529),
         ..Default::default()
     });
-    assert_eq!(engine.live_snapshot().nodes[0].held_sessions.unwrap(), 2);
+    assert_eq!(sticks(), 2);
 }
 
 #[tokio::test]
@@ -976,21 +979,18 @@ fn holds(engine: &SchedulerEngine) -> [u32; 2] {
 #[tokio::test]
 async fn home_return_clears_stand_in() {
     let engine = SchedulerEngine::new(EngineOptions::default());
-    engine.bootstrap(pair());
-    let mut first = request("A", "P", None);
-    first.exclude_nodes.push("claude_vm:B".into());
-    assert_eq!(
-        turn(&engine, first, ReleaseOutcome::Ok).await,
-        "claude_vm:A"
-    );
-    let mut other = request("A", "other", None);
-    other.exclude_nodes.push("claude_vm:B".into());
+    engine.bootstrap(two_vms(true, true));
+    let mut first = codex_request("P", None);
+    first.exclude_nodes.push("codex_vm:B".into());
+    assert_eq!(turn(&engine, first, ReleaseOutcome::Ok).await, "codex_vm:A");
+    let mut other = codex_request("other", None);
+    other.exclude_nodes.push("codex_vm:B".into());
     let busy = engine.acquire(other).await.unwrap();
-    let mut second = request("A", "P", None);
+    let mut second = codex_request("P", None);
     second.request_id = "borrow".into();
     assert_eq!(
         turn(&engine, second, ReleaseOutcome::Ok).await,
-        "claude_vm:B"
+        "codex_vm:B"
     );
     engine.release(ReleaseRequest {
         lease_id: busy.lease_id,
@@ -998,12 +998,9 @@ async fn home_return_clears_stand_in() {
         ..Default::default()
     });
     assert_eq!(holds(&engine), [0, 1]);
-    let mut third = request("A", "P", None);
+    let mut third = codex_request("P", None);
     third.request_id = "return".into();
-    assert_eq!(
-        turn(&engine, third, ReleaseOutcome::Ok).await,
-        "claude_vm:A"
-    );
+    assert_eq!(turn(&engine, third, ReleaseOutcome::Ok).await, "codex_vm:A");
     assert_eq!(holds(&engine), [1, 0]);
 }
 
@@ -1012,10 +1009,10 @@ async fn heartbeat_keeps_long_stream_and_idle_ttl_starts_at_success() {
     for (ttl, elapsed) in [(60, 61_000), (2, 1_450)] {
         let clock = Arc::new(crate::ManualClock::new(1_800_000_000_000));
         let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
-        let mut cfg = boot(1);
+        let mut cfg = codex_boot(1);
         cfg.config_snapshot.pools[0].session_ttl_seconds = ttl;
         engine.bootstrap(cfg.clone());
-        let lease = engine.acquire(request("A", "P", None)).await.unwrap();
+        let lease = engine.acquire(codex_request("P", None)).await.unwrap();
         engine.commit(scheduler_proto::CommitRequest {
             lease_id: lease.lease_id.clone(),
         });
@@ -1075,8 +1072,8 @@ async fn release_waits_for_commit_to_publish_sticky() {
     use std::sync::mpsc;
     use std::time::Duration;
     let engine = SchedulerEngine::new(EngineOptions::default());
-    engine.bootstrap(boot(1));
-    let lease = engine.acquire(request("A", "P", None)).await.unwrap();
+    engine.bootstrap(codex_boot(1));
+    let lease = engine.acquire(codex_request("P", None)).await.unwrap();
     let (paused, ready) = mpsc::channel();
     let (resume, wait) = mpsc::channel();
     let (done, released) = mpsc::channel();
@@ -1136,7 +1133,7 @@ async fn repeated_bootstrap_during_a_peer_5xx_keeps_the_successful_parent() {
             .released
     );
     assert!(engine.transient_ban_snapshot("claude_vm:A").0 > 0);
-    assert_eq!(seat_counts(&engine), (0, 1, 0, 0));
+    assert_eq!(seat_counts(&engine), (0, 0, 0, 0));
     cfg.active_sticky_bindings = engine
         .drain_persistence(DrainRequest::default())
         .unwrap()
@@ -1154,7 +1151,7 @@ async fn repeated_bootstrap_during_a_peer_5xx_keeps_the_successful_parent() {
         .map_or_else(|e| e.http_status_code(), |_| 200);
     assert_eq!(
         (before, status, seat_counts(scheduler)),
-        ((0, 1, 0, 0), 503, (0, 1, 0, 0))
+        ((0, 0, 0, 0), 503, (0, 0, 0, 0))
     );
 }
 
@@ -1383,7 +1380,7 @@ async fn reset_before_first_commit_allows_the_new_turn_to_publish() {
         outcome: ReleaseOutcome::Ok,
         ..Default::default()
     });
-    assert_eq!(seat_counts(&engine), (0, 1, 0, 0));
+    assert_eq!(seat_counts(&engine), (0, 0, 0, 0));
     let rows = engine.query_sticky(&StickyQuery::default());
     assert_eq!(rows.bindings[0].generation, 2);
 }
@@ -1448,7 +1445,7 @@ async fn verified_child_consumes_its_old_root_only_on_successful_reservation() {
         let mut next = platform_request(codex, "C", Some("P"));
         next.request_id = "denied".into();
         assert!(engine.acquire(next.clone()).await.is_err());
-        assert_eq!(seat_counts(&engine), (1, 1, 0, 0));
+        assert_eq!(seat_counts(&engine), (1, u32::from(codex), 0, 0));
         cfg.config_snapshot.nodes[0]
             .capacity
             .max_subagents_per_session = Some(1);
@@ -1459,7 +1456,12 @@ async fn verified_child_consumes_its_old_root_only_on_successful_reservation() {
         let node = &snap.raw.nodes[0];
         let key = ScopedSessionKey::for_api_key(&pool.id, next.model_family, "A", &next.session_id);
         let runtime = engine.get_or_ensure_node_state(&node.node_key);
-        let deadline = runtime.inner.lock().held_seats[&key].held_until_ms;
+        let held_until = || {
+            let st = runtime.inner.lock();
+            st.held_seats.get(&key).map(|seat| seat.held_until_ms)
+        };
+        let deadline = held_until();
+        assert_eq!(deadline.is_some(), codex);
         let slot = engine
             .try_reserve_slot(
                 &snap,
@@ -1483,11 +1485,8 @@ async fn verified_child_consumes_its_old_root_only_on_successful_reservation() {
             .unwrap();
         assert_eq!(seat_counts(&engine), (1, 0, 1, 0));
         engine.rollback_reserved_slot(&slot);
-        assert_eq!(seat_counts(&engine), (1, 1, 0, 0));
-        assert_eq!(
-            runtime.inner.lock().held_seats[&key].held_until_ms,
-            deadline
-        );
+        assert_eq!(seat_counts(&engine), (1, u32::from(codex), 0, 0));
+        assert_eq!(held_until(), deadline);
         next.request_id = "joined".into();
         engine.acquire(next).await.unwrap();
         assert_eq!(seat_counts(&engine), (1, 0, 1, 0));
@@ -1885,7 +1884,10 @@ async fn online_shrink_trims_each_successful_release() {
                 })
                 .applied
         );
-        for (lease_id, expected) in leases.into_iter().zip([(2, 0), (1, 0), (0, 1)]) {
+        for (lease_id, expected) in leases
+            .into_iter()
+            .zip([(2, 0), (1, 0), (0, u32::from(codex))])
+        {
             engine.release(ReleaseRequest {
                 lease_id,
                 outcome: ReleaseOutcome::Ok,
@@ -1910,7 +1912,7 @@ async fn codex_recent_history_never_reserves_a_seat() {
         turn(&engine, codex_request(id, None), ReleaseOutcome::Ok).await;
     }
     let recent = &engine.live_snapshot().nodes[0];
-    assert_eq!(recent.active_sessions, 2);
+    assert_eq!((recent.active_sessions, recent.sessions.len()), (0, 2));
     assert_eq!(
         recent
             .sessions
@@ -1925,7 +1927,7 @@ async fn codex_recent_history_never_reserves_a_seat() {
     );
     engine.acquire(codex_request("R", None)).await.unwrap();
     let active = &engine.live_snapshot().nodes[0];
-    assert_eq!(active.active_sessions, 3);
+    assert_eq!((active.active_sessions, active.sessions.len()), (1, 3));
     assert_eq!(
         (active.online_sessions, active.held_sessions),
         (Some(1), Some(0))
