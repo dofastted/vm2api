@@ -367,7 +367,10 @@ impl SchedulerEngine {
         {
             // No candidate from this snapshot can pass the version fence.
             // Any shared permit must have been released successfully first.
-            budget.snapshot_changed = true;
+            // A removed and recreated target is not the node we authorized.
+            // Do not immediately claim again for a different generation.
+            budget.snapshot_changed = self.config.load().node_generation(&cand.node_key)
+                == snap.node_generation(&cand.node_key);
             return Err(scheduler_proto::ScheduleError::PoolExhausted {
                 retry_after_sec: Some(1),
                 explain: Box::new(explain.clone()),

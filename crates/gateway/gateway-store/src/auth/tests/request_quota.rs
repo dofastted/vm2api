@@ -645,3 +645,49 @@ async fn state_redis_only_rejects_and_pg_still_guards_after_expiry() {
     released(&pg).await;
     pg.cleanup().await;
 }
+
+#[tokio::test]
+async fn lost_commit_confirmation_requires_exact_live_operation_and_stage() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let held = auth
+        .prepare_request("k", "receipt", true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        held.confirm_request_commit(Some("scheduler"))
+            .await
+            .is_err()
+    );
+    drop(held.confirm_request_commit(None).await.unwrap());
+    held.arm_request_impl("scheduler").await.unwrap();
+    assert!(held.confirm_request_commit(None).await.is_err());
+    assert!(held.confirm_request_commit(Some("other")).await.is_err());
+    let db = held
+        .confirm_request_commit(Some("scheduler"))
+        .await
+        .unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE request_quota_holds SET owner_id='peer' WHERE api_key_id='k'",
+            &[]
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    assert!(
+        held.confirm_request_commit(Some("scheduler"))
+            .await
+            .is_err()
+    );
+    let op = live_op(&pg).await.unwrap();
+    super::request_quota::release(&pg.pool, "k", &op, &held.instance_id)
+        .await
+        .unwrap();
+    assert_eq!(live_op(&pg).await, Some(op));
+    drop(db);
+    drop(held);
+    pg.cleanup().await;
+}
