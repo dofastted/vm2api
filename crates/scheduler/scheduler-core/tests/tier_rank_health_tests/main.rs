@@ -679,3 +679,29 @@ fn a_withheld_auth_dead_never_lifts_an_installed_lock() {
 fn auth_dead_on_the_current_credential_locks_while_a_stale_attempt_is_in_flight() {
     oauth_rotation::auth_dead_on_the_current_credential_locks_while_a_stale_attempt_is_in_flight();
 }
+
+#[tokio::test]
+async fn release_401_from_a_lease_started_before_rotation_does_not_ban() {
+    oauth_rotation::release_401_from_a_lease_started_before_rotation_does_not_ban().await;
+}
+
+#[tokio::test]
+async fn release_401_from_a_lease_started_at_or_after_rotation_bans() {
+    oauth_rotation::release_401_from_a_lease_started_at_or_after_rotation_bans().await;
+}
+
+#[tokio::test]
+async fn release_401_without_a_reported_rotation_bans() {
+    oauth_rotation::release_401_without_a_reported_rotation_bans().await;
+}
+
+#[tokio::test]
+async fn release_401_on_the_current_credential_bans_while_a_stale_lease_is_in_flight() {
+    oauth_rotation::release_401_on_the_current_credential_bans_while_a_stale_lease_is_in_flight()
+        .await;
+}
+
+#[tokio::test]
+async fn release_403_from_a_stale_lease_still_bans() {
+    oauth_rotation::release_403_from_a_stale_lease_still_bans().await;
+}

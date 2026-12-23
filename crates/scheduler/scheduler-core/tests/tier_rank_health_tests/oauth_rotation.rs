@@ -3,7 +3,7 @@
 //! The scheduler must not install the hard lock for it, and must keep installing it for every
 //! other observation.
 
-use super::fixtures::{member, node_cfg};
+use super::fixtures::{member, node_cfg, req};
 use compact_str::CompactString;
 use scheduler_core::{EngineOptions, ManualClock, SchedulerEngine};
 use scheduler_proto::*;
@@ -283,4 +283,107 @@ pub(super) fn auth_dead_on_the_current_credential_locks_while_a_stale_attempt_is
         Some(ROTATED_AT + 1),
     );
     assert_eq!(node_state(&eng), (LOCKED.0, LOCKED.1.map(str::to_owned)));
+}
+
+/// What the gateway reports when a lease's attempt ends with a 401 whose body says the access
+/// token was revoked: the same text the incident carried, which classifies as a permanent ban.
+fn release_revoked_401(eng: &SchedulerEngine, lease_id: &str) {
+    eng.release(ReleaseRequest {
+        lease_id: CompactString::from(lease_id),
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(401),
+        error_class: Some(ErrorClass::PermanentBan),
+        error_signature: Some("auth_dead".to_owned()),
+        error_message: Some("OAuth access token has been revoked.".to_owned()),
+        ..Default::default()
+    });
+}
+
+fn permanently_banned(eng: &SchedulerEngine) -> bool {
+    eng.node_health_snapshot(NODE).2
+        || eng
+            .drain_persistence(DrainRequest::default())
+            .unwrap()
+            .penalty_upserts
+            .iter()
+            .any(|p| p.permanent)
+}
+
+/// The release path of the incident: the lease began before the rotation, so its 401 must not
+/// ban the node.
+pub(super) async fn release_401_from_a_lease_started_before_rotation_does_not_ban() {
+    let clock = Arc::new(ManualClock::new(T0));
+    let eng = engine(clock.clone());
+    let lease = eng.acquire(req("r1", "p1", "m", "s1")).await.unwrap();
+
+    clock.set(ROTATED_AT);
+    rotation(&eng, TelemetrySource::ControlPlane, ROTATED_AT);
+    clock.set(ROTATED_AT + 1_000);
+    release_revoked_401(&eng, &lease.lease_id);
+
+    assert!(!permanently_banned(&eng));
+    assert_eq!(node_state(&eng), (OPEN.0, OPEN.1.map(str::to_owned)));
+}
+
+/// A lease that began at or after the rotation carries the current credential: it bans.
+pub(super) async fn release_401_from_a_lease_started_at_or_after_rotation_bans() {
+    let clock = Arc::new(ManualClock::new(T0));
+    let eng = engine(clock.clone());
+    clock.set(ROTATED_AT);
+    rotation(&eng, TelemetrySource::ControlPlane, ROTATED_AT);
+    clock.set(ROTATED_AT + 500);
+    let lease = eng.acquire(req("r1", "p1", "m", "s1")).await.unwrap();
+    clock.set(ROTATED_AT + 1_000);
+    release_revoked_401(&eng, &lease.lease_id);
+
+    assert!(permanently_banned(&eng));
+}
+
+/// Without a reported rotation there is nothing to compare against: the 401 bans.
+pub(super) async fn release_401_without_a_reported_rotation_bans() {
+    let clock = Arc::new(ManualClock::new(T0));
+    let eng = engine(clock.clone());
+    let lease = eng.acquire(req("r1", "p1", "m", "s1")).await.unwrap();
+    clock.set(ROTATED_AT + 1_000);
+    release_revoked_401(&eng, &lease.lease_id);
+
+    assert!(permanently_banned(&eng));
+}
+
+/// A stale lease in flight never shields the current credential: each 401 is judged by its own
+/// lease, so the later lease's 401 bans the node.
+pub(super) async fn release_401_on_the_current_credential_bans_while_a_stale_lease_is_in_flight() {
+    let clock = Arc::new(ManualClock::new(T0));
+    let eng = engine(clock.clone());
+    let stale = eng.acquire(req("r1", "p1", "m", "s1")).await.unwrap();
+    clock.set(ROTATED_AT);
+    rotation(&eng, TelemetrySource::ControlPlane, ROTATED_AT);
+    clock.set(ROTATED_AT + 500);
+    let current = eng.acquire(req("r2", "p1", "m", "s2")).await.unwrap();
+    clock.set(ROTATED_AT + 1_000);
+
+    release_revoked_401(&eng, &stale.lease_id);
+    assert!(!permanently_banned(&eng));
+    release_revoked_401(&eng, &current.lease_id);
+    assert!(permanently_banned(&eng));
+}
+
+/// Only a 401 is about the access token. A 403 account ban from a stale lease still bans.
+pub(super) async fn release_403_from_a_stale_lease_still_bans() {
+    let clock = Arc::new(ManualClock::new(T0));
+    let eng = engine(clock.clone());
+    let lease = eng.acquire(req("r1", "p1", "m", "s1")).await.unwrap();
+    clock.set(ROTATED_AT);
+    rotation(&eng, TelemetrySource::ControlPlane, ROTATED_AT);
+    clock.set(ROTATED_AT + 1_000);
+    eng.release(ReleaseRequest {
+        lease_id: CompactString::from(lease.lease_id.as_str()),
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(403),
+        error_class: Some(ErrorClass::PermanentBan),
+        error_message: Some("This account has been suspended".to_owned()),
+        ..Default::default()
+    });
+
+    assert!(permanently_banned(&eng));
 }

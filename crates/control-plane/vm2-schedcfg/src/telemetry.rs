@@ -590,3 +590,59 @@ pub fn build_telemetry_batch(input: &crate::TopologyInput, live: &BatchLive<'_>)
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn update(vm: Value) -> Value {
+        claude_update_live(
+            &vm,
+            None,
+            0.,
+            false,
+            None,
+            None,
+            &SlotLive::default(),
+            &LiveCtx::default(),
+        )
+        .expect("claude update")
+    }
+
+    /// `list_vms` summaries carry the Claude refresh time at the top level.
+    #[test]
+    fn credential_rotation_time_reaches_telemetry_from_the_slot_summary() {
+        let u = update(json!({
+            "id": "vm-1",
+            "status": "running",
+            "refreshed_at": "2026-12-23T17:01:06.581Z"
+        }));
+        assert_eq!(u["credential_rotated_at_ms"], json!(1_798_045_266_581u64));
+    }
+
+    /// A raw slot record keeps it under `claude`.
+    #[test]
+    fn credential_rotation_time_reads_the_raw_record_shape_too() {
+        let u = update(json!({
+            "id": "vm-1",
+            "status": "running",
+            "claude": {"refreshed_at": "2026-12-23T17:01:06.581Z"}
+        }));
+        assert_eq!(u["credential_rotated_at_ms"], json!(1_798_045_266_581u64));
+    }
+
+    #[test]
+    fn credential_rotation_time_is_omitted_when_absent_or_unparsable() {
+        for vm in [
+            json!({"id": "vm-1", "status": "running"}),
+            json!({"id": "vm-1", "status": "running", "refreshed_at": null}),
+            json!({"id": "vm-1", "status": "running", "refreshed_at": "not a date"}),
+        ] {
+            let u = update(vm.clone());
+            assert!(
+                u.get("credential_rotated_at_ms").is_none(),
+                "must omit for {vm}"
+            );
+        }
+    }
+}
