@@ -102,6 +102,20 @@ pub fn exit_error(e: ControlError) -> StepError {
     }
 }
 
+fn manual_boot_error(mut error: StepError, internal: bool) -> StepError {
+    let reason = match error.code.as_str() {
+        "proxy_unavailable" => "绑定的代理不可用，请检查或重新绑定代理",
+        "proxy_required" => "缺少可用的代理，请先绑定代理",
+        _ => return error,
+    };
+    error.message = if internal {
+        format!("{reason}（{}）", error.message)
+    } else {
+        format!("{reason}，详情请联系管理员查看")
+    };
+    error
+}
+
 /// Keys of the runtime object that changed between two snapshots
 /// (`isDeepStrictEqual` per key, insertion order of `new Set([...a, ...b])`).
 fn runtime_keys(a: &JsObject, b: &JsObject) -> Vec<String> {
@@ -412,6 +426,34 @@ impl SlotLifecycle {
         })
     }
 
+    fn check_boot_exit(&self, id: &str, vm: &JsObject) -> Result<(), StepError> {
+        let owner = vm
+            .get("owner_user_id")
+            .filter(|v| v.truthy())
+            .map(JsValue::to_js_string);
+        self.deps
+            .exit
+            .check_boot(id, owner.as_deref())
+            .map_err(exit_error)
+    }
+
+    pub(super) fn check_boot_before_stop(
+        &self,
+        id: &str,
+        vm: &JsObject,
+        bind_subscription: bool,
+    ) -> Result<(), StepError> {
+        let value = JsValue::Object(vm.clone());
+        if !is_kvm_runtime(&value) && !is_host_runtime(&value) {
+            self.deps.runtime.validate_machine(vm)?;
+        }
+        // Runtime admission can bind a missing CRAG license during an authorized restart.
+        if !bind_subscription && !is_codex_vm(&value) {
+            self.deps.runtime.check_crag_license(vm)?;
+        }
+        self.check_boot_exit(id, vm)
+    }
+
     /// `POST /vms/:id/restart` (afo/integration-ext.mjs:610-690): stop, record 关机
     /// (`status: stopped`, runtime stopped, `schedule_off` reason `stopped` unless already
     /// manually off), then `powerOnSlot({ by: 'restart' })` and release the kernel-install safety
@@ -424,6 +466,8 @@ impl SlotLifecycle {
         let existing = self
             .read(id)
             .ok_or_else(|| StepError::new(404, "vm_not_found", "vm not found"))?;
+        self.check_boot_before_stop(id, &existing, bind_subscription)
+            .map_err(|e| manual_boot_error(e, false))?;
         let halt = self.deps.runtime.stop(&existing).await;
         if !halt.ok {
             return Err(StepError::new(
@@ -650,6 +694,8 @@ impl SlotLifecycle {
                 return Err(e);
             }
         }
+        self.check_boot_exit(id, &vm)
+            .map_err(|e| manual_boot_error(e, internal))?;
         let hooks = RecoverHooks {
             keep_unschedulable,
             before_stop,

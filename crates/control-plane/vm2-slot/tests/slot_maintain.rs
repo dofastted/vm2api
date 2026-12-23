@@ -1,10 +1,11 @@
-//! Maintenance and watchdog reboots: record updates and the order of runner and disk operations.
+//! Maintenance and power cycles: record updates and the order of runner and disk operations.
 
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use vm2_slot::env::SlotEnv;
+use vm2_slot::exit::ExitError;
 use vm2_slot::exit_control::{BootKind, ControlError, ExitAudit};
 use vm2_slot::jscompat_local::json::{self as jsjson, JsObject, JsValue};
 use vm2_slot::json_bridge::from_serde;
@@ -33,6 +34,7 @@ struct Host {
     root: PathBuf,
     running: Mutex<bool>,
     start_ok: bool,
+    needs_binding: bool,
     resize_ok: bool,
     /// The runner expands `slot-state.ext4` while booting (as `kin-kvm-entry` does).
     boot_expands: bool,
@@ -61,6 +63,9 @@ impl Host {
 impl SlotRuntime for Host {
     fn start_ready<'a>(&'a self, vm: &'a JsObject, opts: StartOpts) -> BoxFut<'a, Boot> {
         Box::pin(async move {
+            if self.needs_binding {
+                assert!(opts.bind_subscription);
+            }
             let disk = vm
                 .get("machine")
                 .and_then(|m| m.get("disk_gb"))
@@ -122,6 +127,9 @@ impl SlotRuntime for Host {
         Box::pin(async { Ok(()) })
     }
     fn check_crag_license(&self, _vm: &JsObject) -> Result<(), StepError> {
+        if self.needs_binding {
+            return Err(StepError::new(409, "license_required", "not bound"));
+        }
         Ok(())
     }
     fn fill_timezone<'a>(&'a self, _vm_id: &'a str) -> BoxFut<'a, ()> {
@@ -220,14 +228,13 @@ impl MaintainPort for Host {
 
 struct Nop;
 
-/// The exit door: `refuses` = the bound proxy is disabled.
 struct Exit {
-    refuses: bool,
+    error: Option<ControlError>,
 }
 impl ExitPort for Exit {
     fn check_boot(&self, _vm_id: &str, _owner: Option<&str>) -> Result<(), ControlError> {
-        if self.refuses {
-            return Err(ControlError::ProxyRequired);
+        if let Some(error) = &self.error {
+            return Err(error.clone());
         }
         Ok(())
     }
@@ -331,7 +338,8 @@ struct Setup {
     start_ok: bool,
     resize_ok: bool,
     boot_expands: bool,
-    exit_refuses: bool,
+    exit_error: Option<ControlError>,
+    needs_binding: bool,
     drain_stuck: bool,
     inspect_fails_when_stopped: bool,
     outdated: bool,
@@ -346,7 +354,8 @@ impl Default for Setup {
             start_ok: true,
             resize_ok: true,
             boot_expands: true,
-            exit_refuses: false,
+            exit_error: None,
+            needs_binding: false,
             drain_stuck: false,
             inspect_fails_when_stopped: false,
             outdated: false,
@@ -404,6 +413,7 @@ fn fixture(tag: &str, setup: Setup) -> Fixture {
         root: root.clone(),
         running: Mutex::new(setup.running),
         start_ok: setup.start_ok,
+        needs_binding: setup.needs_binding,
         resize_ok: setup.resize_ok,
         boot_expands: setup.custom && setup.boot_expands,
         during_stop: Mutex::new(None),
@@ -419,7 +429,7 @@ fn fixture(tag: &str, setup: Setup) -> Fixture {
         trash: Arc::new(SlotTrash::new(text, clock.clone())),
         runtime: host.clone(),
         exit: Arc::new(Exit {
-            refuses: setup.exit_refuses,
+            error: setup.exit_error,
         }),
         mirror: nop.clone(),
         events: nop.clone(),
@@ -633,12 +643,79 @@ fn finding<'a>(item: &'a serde_json::Value, code: &str) -> Option<&'a str> {
         .as_str()
 }
 
+fn disabled_proxy() -> Setup {
+    Setup {
+        exit_error: Some(ControlError::Exit(ExitError::ProxyUnavailable {
+            proxy_id: "private-proxy-id".into(),
+            reason: "disabled".into(),
+        })),
+        ..Setup::default()
+    }
+}
+
+#[tokio::test]
+async fn manual_restart_refuses_before_stop_even_when_binding() {
+    for bind_subscription in [false, true] {
+        let f = fixture("restart-refused", disabled_proxy());
+        let before = f.record();
+        let err =
+            f.lc.execute(ID, SlotCmd::Restart { bind_subscription })
+                .await
+                .unwrap_err();
+        assert_eq!(err.status, 409);
+        assert_eq!(err.code, "proxy_unavailable");
+        assert!(!err.message.contains("private-proxy-id"));
+        assert!(f.log().is_empty(), "{:?}", f.log());
+        assert_eq!(f.record(), before);
+    }
+}
+
+#[tokio::test]
+async fn manual_recover_refuses_before_maintenance_and_hides_proxy_details() {
+    let f = fixture("recover-refused", disabled_proxy());
+    let before = f.record();
+    for internal in [false, true] {
+        let err =
+            f.lc.execute(ID, SlotCmd::Recover { internal })
+                .await
+                .unwrap_err();
+        assert_eq!(err.status, 409);
+        assert_eq!(err.code, "proxy_unavailable");
+        assert_eq!(err.message.contains("private-proxy-id"), internal);
+        if !internal {
+            assert!(err.message.contains("详情请联系管理员查看"));
+        }
+        assert!(f.log().is_empty(), "{:?}", f.log());
+        assert_eq!(f.record(), before);
+    }
+}
+
+#[tokio::test]
+async fn manual_restart_can_bind_a_missing_subscription_during_start() {
+    let f = fixture(
+        "restart-bind",
+        Setup {
+            needs_binding: true,
+            ..Setup::default()
+        },
+    );
+    f.lc.execute(
+        ID,
+        SlotCmd::Restart {
+            bind_subscription: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(f.log(), ["stop", "start disk_gb=4 recreate=false"]);
+}
+
 #[tokio::test]
 async fn watchdog_reboot_keeps_the_runner_up_when_boot_is_refused() {
     let f = fixture(
         "reboot-refused",
         Setup {
-            exit_refuses: true,
+            exit_error: Some(ControlError::ProxyRequired),
             ..Setup::default()
         },
     );
@@ -675,7 +752,7 @@ async fn a_slot_that_could_not_boot_again_is_not_stopped() {
             if custom { "refused-ext4" } else { "refused" },
             Setup {
                 custom,
-                exit_refuses: true,
+                exit_error: Some(ControlError::ProxyRequired),
                 ..Setup::default()
             },
         );
@@ -701,9 +778,9 @@ async fn a_rebuild_is_not_started_when_the_boot_would_be_refused() {
         no_resize: false,
         recreate_outdated: true,
     };
-    let setup = |exit_refuses| Setup {
+    let setup = |exit_refuses: bool| Setup {
         outdated: true,
-        exit_refuses,
+        exit_error: exit_refuses.then_some(ControlError::ProxyRequired),
         ..Setup::default()
     };
     let f = fixture("rebuild-refused", setup(true));
