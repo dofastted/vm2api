@@ -207,6 +207,7 @@ unixTest('KVM seed cap is generated only for explicit opt-in', (context) => {
           KIN_KVM_SHARES: 'home,run',
           TZ: 'UTC',
           LANG: 'C.UTF-8',
+          LC_ALL: 'C.UTF-8',
         },
         encoding: 'utf8',
       },
