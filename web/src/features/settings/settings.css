@@ -1088,6 +1088,18 @@
     flex: 1;
     height: 44px;
   }
+  /* 只有关闭按钮时放在右上角，不单独占一行 */
+  .set-savebar-actions [data-close] {
+    flex: none;
+    width: 44px;
+  }
+  .set-savebar-actions:has(> [data-close]:only-child) {
+    width: auto;
+  }
+  .set-savebar > :is(.set-results, p) {
+    flex-basis: 100%;
+    order: 1;
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   .set-vendors a::after,

@@ -240,6 +240,7 @@ export function SettingsBar({
           <Button
             variant='outline'
             size='icon'
+            data-close
             aria-label='关闭保存结果'
             onClick={onClose}
           >
