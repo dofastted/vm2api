@@ -6,7 +6,6 @@
 //! slot records directly and leaves disks and runners to the gateway.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use serde_json::{Value, json};
@@ -19,6 +18,8 @@ use vm2_slot::maintain::{
     inspect_host_disk, normalize_components, record_drift, remove_rollback_dirs, rerun_command,
 };
 use vm2_slot::vm_file::{Patch, VmStore, is_valid_vm_id, scan_vm_records};
+
+use super::panel_client::{ApiError, Gateway, millis, with_dotenv};
 
 /// One slot request: drain (120 s) + state disk expansion (180 s) + stop + boot, plus whatever
 /// is ahead of it on the slot's queue.
@@ -233,130 +234,6 @@ fn cli_env(read: impl Fn(&str) -> Option<String>) -> SlotEnv {
         })
 }
 
-/// `<root>/.env` fills what the process environment leaves unset.
-fn with_dotenv(mut env: SlotEnv, root: &str) -> SlotEnv {
-    let Ok(text) = std::fs::read_to_string(Path::new(root).join(".env")) else {
-        return env;
-    };
-    for line in text.lines().map(str::trim) {
-        if line.starts_with('#') {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        let value = value.strip_prefix(['"', '\'']).unwrap_or(value);
-        let value = value.strip_suffix(['"', '\'']).unwrap_or(value).trim();
-        if !key.is_empty() && env.get_or_empty(key).is_empty() {
-            env = env.with(key, value);
-        }
-    }
-    env
-}
-
-fn millis(env: &SlotEnv, key: &str, default: u64) -> Duration {
-    Duration::from_millis(env.trimmed(key).parse().unwrap_or(default))
-}
-
-struct Gateway {
-    http: reqwest::Client,
-    base: String,
-    key: String,
-}
-
-enum ApiError {
-    /// No answer: the gateway may or may not have done the work.
-    Unanswered(String),
-    Refused {
-        status: u16,
-        code: String,
-        message: String,
-    },
-}
-
-impl Gateway {
-    fn new(env: &SlotEnv) -> Result<Self, String> {
-        let base = env.trimmed("KIN_AUTO_SYNC_BASE");
-        let base = if base.is_empty() {
-            let port = env.trimmed("PORT");
-            let port = if port.is_empty() { "8787" } else { &port };
-            format!("http://127.0.0.1:{port}")
-        } else {
-            base.trim_end_matches('/').to_owned()
-        };
-        let key = [env.trimmed("VM2API_API_KEY"), env.trimmed("KIN_API_KEY")]
-            .into_iter()
-            .find(|s| !s.is_empty())
-            .unwrap_or_default();
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|e| e.to_string())?;
-        Ok(Self { http, base, key })
-    }
-
-    /// `/health`: `Ok(status)` when something answered.
-    async fn health(&self) -> Result<u16, String> {
-        self.http
-            .get(format!("{}/health", self.base))
-            .timeout(Duration::from_secs(2))
-            .send()
-            .await
-            .map(|r| r.status().as_u16())
-            .map_err(|e| e.to_string())
-    }
-
-    /// 200 only: a draining or starting gateway answers 503.
-    async fn wait_ready(&self, wait: Duration, poll: Duration) -> Result<(), String> {
-        let deadline = tokio::time::Instant::now() + wait;
-        loop {
-            let reason = match self.health().await {
-                Ok(200) => return Ok(()),
-                Ok(status) => format!("HTTP {status}"),
-                Err(e) => e,
-            };
-            if tokio::time::Instant::now() >= deadline {
-                return Err(reason);
-            }
-            tokio::time::sleep(poll).await;
-        }
-    }
-
-    async fn post(&self, path: &str, body: &Value, timeout: Duration) -> Result<Value, ApiError> {
-        let response = self
-            .http
-            .post(format!("{}{path}", self.base))
-            .bearer_auth(&self.key)
-            .timeout(timeout)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| {
-                ApiError::Unanswered(if e.is_timeout() {
-                    format!("no answer after {} s", timeout.as_secs())
-                } else {
-                    format!("request failed: {e}")
-                })
-            })?;
-        let status = response.status().as_u16();
-        let mut reply: Value = response
-            .json()
-            .await
-            .map_err(|e| ApiError::Unanswered(format!("unreadable reply (HTTP {status}): {e}")))?;
-        if status == 200 && reply.get("data").is_some_and(Value::is_object) {
-            return Ok(reply["data"].take());
-        }
-        let text = |k: &str| reply["error"][k].as_str().unwrap_or("").to_owned();
-        Err(ApiError::Refused {
-            status,
-            code: text("code"),
-            message: text("message"),
-        })
-    }
-}
-
 /// The report row of a slot the gateway did not report on.
 fn failed_item(record: &JsObject, env: &SlotEnv, error: String) -> Value {
     let mut item = Item::of(&JsValue::Object(record.clone()), env);
@@ -405,6 +282,7 @@ async fn ask_slot(
                 status,
                 code,
                 message,
+                ..
             }) => break format!("HTTP {status} {code}: {message}"),
             Err(ApiError::Unanswered(why)) => break unanswered(env, cli, id, &why),
         }
@@ -515,6 +393,7 @@ async fn ask_reconcile(gateway: &Gateway, env: &SlotEnv, cli: &Cli) -> Value {
             status,
             code,
             message,
+            ..
         }) => (code, format!("HTTP {status}: {message}")),
         Err(ApiError::Unanswered(why)) => (
             "fleet_reconcile_unanswered".into(),
@@ -861,7 +740,12 @@ async fn execute(cli: &Cli, env: &SlotEnv) -> Result<Value, String> {
     let mut reconcile = Value::Null;
 
     let mut items: Vec<Value> = if cli.offline {
-        if cli.apply && gateway.health().await.is_ok() {
+        if cli.apply
+            && gateway
+                .health(std::time::Duration::from_secs(2))
+                .await
+                .is_ok()
+        {
             return Err(format!(
                 "a control plane is answering at {}; run without --offline so that only it writes slot records",
                 gateway.base
