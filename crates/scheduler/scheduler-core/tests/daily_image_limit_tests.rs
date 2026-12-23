@@ -103,7 +103,6 @@ fn boot_engine(
         active_penalties: vec![],
         daily_session_creations: vec![],
         credential_health_states: vec![],
-        ..Default::default()
     });
     eng
 }
