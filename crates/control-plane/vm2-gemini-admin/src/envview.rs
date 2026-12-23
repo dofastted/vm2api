@@ -237,6 +237,50 @@ mod tests {
     }
 
     #[test]
+    fn gemini_envview_preserves_banned_and_verify_from_health_verdict_credential() {
+        let env = json!({
+            "id": "gemini-ban-1",
+            "proxy_id": "proxy-01",
+            "auth_state": "authorized",
+            "auth_method": "oauth",
+            "models_discovered": true,
+            "models": ["gemini-2.5-pro"]
+        });
+        let mut opts = EnvViewInput::bare(&ViewDefaults, &ViewDefaults, 1_765_944_000_000);
+        opts.live_node = json!({
+            "schedulable": false,
+            "availability_state": "unavailable",
+            "unschedulable_reason": "permanent_ban",
+            "health_verdict": {
+                "credential": { "kind": "banned" },
+                "gemini": { "status": "reauth_required", "reason": "reauth_required" }
+            }
+        });
+        let view = environment_view(&env, &opts).unwrap();
+        assert_eq!(view["google_account_status"], "banned");
+        assert_eq!(view["status"], "banned");
+        assert_eq!(view["unschedulable_reason"], "permanent_ban");
+        assert_eq!(view["schedule_disabled_reason"], "permanent_ban");
+        assert_eq!(view["unavailable_reasons"], json!(["permanent_ban"]));
+        assert_eq!(view["schedulable"], false);
+
+        opts.live_node = json!({
+            "schedulable": false,
+            "availability_state": "unavailable",
+            "unschedulable_reason": "verification_required",
+            "health_verdict": {
+                "credential": { "kind": "needs_user_action", "action": "verify_account" },
+                "gemini": { "status": "reauth_required", "reason": "reauth_required" }
+            }
+        });
+        let verify_view = environment_view(&env, &opts).unwrap();
+        assert_eq!(verify_view["google_account_status"], "verification_required");
+        assert_eq!(verify_view["status"], "verification_required");
+        assert_eq!(verify_view["unschedulable_reason"], "verification_required");
+        assert_eq!(verify_view["unavailable_reasons"], json!(["verification_required"]));
+    }
+
+    #[test]
     fn gemini_envview_auto_schedule_level_reads_live_weight_tier_and_falls_back_to_weekly_reset() {
         let now: i64 = 1_800_000_000_000;
         let iso = |delta_ms: f64| -> String { crate::jsv::iso(now as f64 + delta_ms).unwrap() };
@@ -989,7 +1033,15 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     let effective_max_conc = resolve_effective_max_concurrency(value, live_node);
     let operator_off =
         f(pref, "schedulable") == Some(&Value::Bool(false)) || auth_state == "disabled";
-    let google_status = health["status"].as_str().unwrap_or("initializing");
+    let cred = &live_node["health_verdict"]["credential"];
+    let cred_kind = cred["kind"].as_str();
+    let cred_action = cred["action"].as_str();
+    let raw_google_status = health["status"].as_str().unwrap_or("initializing");
+    let google_status = match (cred_kind, cred_action) {
+        (Some("banned"), _) => "banned",
+        (Some("needs_user_action"), Some("verify_account")) => "verification_required",
+        _ => raw_google_status,
+    };
     let available = !operator_off
         && !retired
         && live_node["schedulable"] == true
@@ -1030,6 +1082,13 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     };
     let reason = retired
         .then_some("api_key_retired")
+        .or_else(|| match (cred_kind, cred_action) {
+            (Some("banned"), _) => Some("permanent_ban"),
+            (Some("needs_user_action"), Some("verify_account")) => Some("verification_required"),
+            (Some("needs_user_action"), Some("change_location")) => Some("location_unsupported"),
+            (Some("suspected_ban"), _) => Some("ban_suspected"),
+            _ => None,
+        })
         .or_else(|| health["reason"].as_str())
         .or_else(|| health["runtime_fault"].as_str())
         .or_else(|| live_node["unschedulable_reason"].as_str())
