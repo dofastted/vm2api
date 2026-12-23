@@ -10,7 +10,6 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::ports::MaintainPort;
-use super::power::exit_error;
 use super::{Done, SlotLifecycle, StartBy, StepError};
 use crate::jscompat_local::json::{JsObject, JsValue};
 use crate::json_bridge::from_serde;
@@ -421,21 +420,7 @@ impl SlotLifecycle {
         let vm = self
             .read(id)
             .ok_or_else(|| StepError::new(404, "vm_not_found", "vm not found"))?;
-        let value = JsValue::Object(vm.clone());
-        if !is_kvm_runtime(&value) && !is_host_runtime(&value) {
-            self.deps.runtime.validate_machine(&vm)?;
-        }
-        if !is_codex_vm(&value) {
-            self.deps.runtime.check_crag_license(&vm)?;
-        }
-        let owner = vm
-            .get("owner_user_id")
-            .filter(|v| v.truthy())
-            .map(JsValue::to_js_string);
-        self.deps
-            .exit
-            .check_boot(id, owner.as_deref())
-            .map_err(exit_error)
+        self.check_boot_before_stop(id, &vm, false)
     }
 
     /// Whether the boot would expand the state disk. Runners built before `kin-kvm-entry` learned
