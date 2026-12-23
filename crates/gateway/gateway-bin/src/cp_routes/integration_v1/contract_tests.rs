@@ -666,6 +666,16 @@ async fn inventory_lists_serve_panel_swr_during_integration_rebuild() {
     // and check both the still-in-window read and the hard-expired read.
     let permits = rt.read_cache.lock().permits.clone();
     let drain = || async {
+        let pending: Vec<_> = rt
+            .read_cache
+            .lock()
+            .inflight
+            .values()
+            .map(|b| b.fut.clone())
+            .collect();
+        for build in pending {
+            build.await;
+        }
         drop(
             permits
                 .acquire_many(READ_CACHE_MAX_INFLIGHT as u32)
@@ -674,12 +684,21 @@ async fn inventory_lists_serve_panel_swr_during_integration_rebuild() {
         );
     };
     drain().await;
+    // Rebuild over existing integration entries this time. The next reader must see
+    // the outcome of the panel refresh even though the original copies are retained.
+    for path in ["gemini/environments", "vms"] {
+        assert_eq!(send(&rt, "GET", path, Value::Null).await.0, StatusCode::OK);
+    }
+    for entry in rt.read_cache.lock().entries.values_mut() {
+        entry.at_ms -= READ_CACHE_FRESH_MS;
+    }
     source.0.store(true, Ordering::Relaxed);
     now.fetch_add(6_000, Ordering::Relaxed);
     for path in ["gemini/environments", "vms"] {
         assert_eq!(send(&rt, "GET", path, Value::Null).await.0, StatusCode::OK);
     }
     drain().await;
+    assert_eq!(rt.read_cache.lock().entries.len(), 2);
     for advance in [0, 16_000] {
         now.fetch_add(advance, Ordering::Relaxed);
         for path in ["gemini/environments", "vms"] {
