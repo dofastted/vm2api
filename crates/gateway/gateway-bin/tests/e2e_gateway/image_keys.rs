@@ -1159,20 +1159,40 @@ async fn panel_issue_and_call(
     }
     // Codex: VM-backed slot. Gemini: host-managed environment without a VM record.
     assert!(wired.dataplane.fleet_store.get_vm("host-g").is_none());
-    for (model, vm, account) in [
-        (gpt, "o", "account-o"),
-        ("nano-banana-2", "gemini:host-g", "host-g"),
+    for (model, vm, account, stream) in [
+        (gpt, "o", "account-o", false),
+        (gpt, "o", "account-o", true),
+        ("nano-banana-2", "gemini:host-g", "host-g", false),
     ] {
         let res = http
             .post(format!("http://{addr}/v1/images/generations"))
             .bearer_auth(&token)
-            .json(&json!({"model":model,"prompt":"draw"}))
+            .json(&json!({"model":model,"prompt":"draw","stream":stream}))
             .send()
             .await
             .unwrap();
         let id = res.headers()["x-request-id"].to_str().unwrap().to_owned();
-        assert_eq!(res.status(), 200, "{model}");
-        assert!(res.json::<Value>().await.unwrap()["data"][0]["b64_json"] == PNG);
+        assert_eq!(res.status(), 200, "{model} stream={stream}");
+        if stream {
+            assert_eq!(
+                res.headers()["content-type"],
+                "text/event-stream; charset=utf-8"
+            );
+            let text = res.text().await.unwrap();
+            assert!(!text.contains("gpt-image-2-codex"));
+            let data = text
+                .strip_prefix("event: image_generation.completed\ndata: ")
+                .unwrap()
+                .strip_suffix("\n\n")
+                .unwrap();
+            let event: Value = serde_json::from_str(data).unwrap();
+            assert_eq!(event["type"], "image_generation.completed");
+            assert_eq!(event["b64_json"], PNG);
+            assert_eq!(event["created_at"], 1);
+            assert_eq!(event["usage"], codex_image_response()["usage"]);
+        } else {
+            assert!(res.json::<Value>().await.unwrap()["data"][0]["b64_json"] == PNG);
+        }
         let row = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if let Some(row) = db
@@ -1404,7 +1424,7 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
         };
         assert_eq!(body["model"], expected_model);
         let usage = json!({"input_tokens":10,"output_tokens":100,"input_tokens_details":{"text_tokens":10,"image_tokens":0},"output_tokens_details":{"image_tokens":100}});
-        if body["stream"] == true {
+        if body["stream"] == true && prompt != "wrong model" {
             if prompt == "empty stream" {
                 return ([("content-type", "text/event-stream")], "data: [DONE]\n\n")
                     .into_response();
@@ -1538,6 +1558,12 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
         ),
         (image, json!({"model":gpt,"prompt":"wrong model"}), 502, 0),
         (
+            image,
+            json!({"model":gpt,"prompt":"wrong model","stream":true}),
+            502,
+            0,
+        ),
+        (
             "chat/completions",
             json!({"model":gpt,"messages":[{"role":"user","content":"draw"}]}),
             200,
@@ -1609,6 +1635,10 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
         let text = result.text().await.unwrap();
         assert_eq!(code, status, "{path} {}", body["model"]);
         let log = wait_log(&id).await;
+        if body["prompt"] == "wrong model" {
+            let error: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(error["error"]["code"], "invalid_image_response");
+        }
         if matches!(body["prompt"].as_str(), Some("codex base" | "codex flare")) {
             let result: Value = serde_json::from_str(&text).unwrap();
             assert!(result["data"][0]["b64_json"] == PNG);
