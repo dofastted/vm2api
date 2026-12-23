@@ -551,7 +551,7 @@ impl SchedulerEngine {
 
             if let Some(slot) = self.try_reserve_slot(
                 snap,
-                pool,
+                snap.request_pool(pool, &ticket.req),
                 member,
                 node,
                 rt,

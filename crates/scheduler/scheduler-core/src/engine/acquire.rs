@@ -88,7 +88,7 @@ impl SchedulerEngine {
             return;
         }
         for pool in &snap.raw.pools {
-            if !pool.session_sticky_enabled
+            if !snap.request_pool(pool, req).session_sticky_enabled
                 || snap
                     .resolve_authorized_pool(&pool.id, &req.api_key_scope)
                     .is_err()
@@ -1510,7 +1510,7 @@ impl SchedulerEngine {
                 else {
                     continue;
                 };
-                let mut pass = pool.clone();
+                let mut pass = snap.request_pool(pool, req).clone();
                 pass.members
                     .retain(|member| member.enabled && route.node_keys.contains(&member.node_key));
                 if !pass.members.is_empty() {

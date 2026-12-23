@@ -910,7 +910,7 @@ impl SchedulerEngine {
                         seat: &mut crate::node_state::HeldSeatEntry,
                         sticky: bool| {
                 let Some(deadline) = bounded_idle_deadline(
-                    config.get_pool(&key.pool_id),
+                    config.get_vendor_pool(&key.pool_id, key.model_family),
                     sticky,
                     seat.last_seen_ms,
                     seat.held_until_ms,

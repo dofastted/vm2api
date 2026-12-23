@@ -151,6 +151,7 @@ impl SchedulerEngine {
                 .map(CompactString::from),
             quota_group: req.quota_group.clone(),
             model_family: req.model_family,
+            settings_family: crate::snapshot::IndexedSnapshot::settings_family(req),
             provider: slot.provider,
             node_key: slot.node_key.clone(),
             node_type: slot.node_type,
@@ -396,7 +397,10 @@ impl SchedulerEngine {
         }
 
         if !lease_snapshot.is_ephemeral_probe
-            && let Some(pool) = snap.get_pool(&lease_snapshot.resolved_pool_id)
+            && let Some(pool) = snap.get_vendor_pool(
+                &lease_snapshot.resolved_pool_id,
+                lease_snapshot.settings_family,
+            )
             && snap.is_enabled_member(&pool.id, &lease_snapshot.node_key)
         {
             let sess_ttl_ms = pool.session_ttl_seconds.saturating_mul(1000);
@@ -966,10 +970,13 @@ impl SchedulerEngine {
     ) {
         if let Some(root) = &lease.parent_session_key {
             let config = self.config.load();
-            let Some(pool) = config.get_pool(&lease.resolved_pool_id).filter(|pool| {
-                published != SessionPublication::None
-                    && config.is_enabled_member(&pool.id, &lease.node_key)
-            }) else {
+            let Some(pool) = config
+                .get_vendor_pool(&lease.resolved_pool_id, lease.settings_family)
+                .filter(|pool| {
+                    published != SessionPublication::None
+                        && config.is_enabled_member(&pool.id, &lease.node_key)
+                })
+            else {
                 return;
             };
             // A heartbeat can keep the stream alive past its commit-time TTL.
@@ -1032,7 +1039,7 @@ impl SchedulerEngine {
         // Sync publishes its snapshot before trimming under this lock. Either it
         // observes our seat or we observe its new window, including zero.
         let snap = self.config.load();
-        let pool = snap.get_pool(&lease.resolved_pool_id);
+        let pool = snap.get_vendor_pool(&lease.resolved_pool_id, lease.settings_family);
         let Some(pool) = pool
             .filter(|p| p.idle_window_ms() > 0 && snap.is_enabled_member(&p.id, &lease.node_key))
         else {

@@ -224,3 +224,49 @@ async fn a_queued_returning_session_takes_a_freed_extra_seat_before_new_ones() {
         assert_eq!(engine.live_snapshot().nodes[0].in_flight, 1);
     }
 }
+
+/// The built-in mixed pool carries Anthropic's settings. A request there follows its own vendor.
+#[tokio::test]
+async fn a_mixed_pool_keeps_the_record_by_the_settings_of_the_request_vendor() {
+    for (kind, own, ttl) in [
+        (NodeType::CodexVm, "__virtual_codex__", 7_200),
+        (NodeType::GeminiEnv, "__virtual_gemini__", 3_600),
+    ] {
+        for enabled in [true, false] {
+            let engine = SchedulerEngine::new(EngineOptions::default());
+            let mut cfg = accounts(kind, 1, 1);
+            let snap = &mut cfg.config_snapshot;
+            let mut vendor = snap.pools[0].clone();
+            vendor.id = own.into();
+            vendor.session_sticky_enabled = enabled;
+            vendor.session_ttl_seconds = ttl;
+            let mixed = &mut snap.pools[0];
+            mixed.id = "__virtual_all__".into();
+            mixed.provider_scope = ProviderScope::Mixed;
+            mixed.main_pool = None;
+            mixed.session_sticky_enabled = !enabled;
+            mixed.session_ttl_seconds = 60;
+            snap.pools.push(vendor);
+            engine.bootstrap(cfg);
+            let ask = |session: &str, request: &str| {
+                let mut req = ask(kind, session, request);
+                req.origin_pool_id = "__virtual_all__".into();
+                req.api_key_scope.allowed_pool_ids = vec!["__virtual_all__".into()];
+                req
+            };
+            turn(&engine, ask("A", "a"), ReleaseOutcome::Ok).await;
+            let kept: Vec<_> = engine
+                .session_sticks
+                .iter()
+                .map(|stick| (stick.expires_at_ms - stick.last_seen_ms).div_ceil(1000))
+                .collect();
+            let expected = if enabled { vec![ttl] } else { vec![] };
+            assert_eq!(kept, expected, "{kind:?}");
+            let b = start(&engine, ask("B", "b")).await;
+            assert_eq!(b.selected_node.node_id, "A");
+            let a = start(&engine, ask("A", "a2")).await;
+            let home = if enabled { "A" } else { "B" };
+            assert_eq!(a.selected_node.node_id, home, "{kind:?}");
+        }
+    }
+}
