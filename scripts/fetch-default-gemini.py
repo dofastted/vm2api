@@ -328,8 +328,11 @@ def _checked_grant(data, *, host_id, public_key, broker_url, now):
     parts = data["grant"].split(".")
     if len(parts) != 3 or parts[0] != "CRAGD1":
         raise invalid
-    raw = b64url_decode_strict(parts[1])
-    signature = b64url_decode_strict(parts[2])
+    try:
+        raw = b64url_decode_strict(parts[1])
+        signature = b64url_decode_strict(parts[2])
+    except PayloadError:
+        raise invalid from None
     if not ed25519_verify(public_key, _GRANT_DOMAIN + raw, signature):
         raise invalid
     claims = json.loads(raw.decode("utf-8"))
