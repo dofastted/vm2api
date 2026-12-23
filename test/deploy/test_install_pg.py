@@ -1423,16 +1423,25 @@ curl() {
 class ControlPlaneReadyTests(unittest.TestCase):
     """`/health` is kin-gateway liveness; panel calls must wait for hosted Node (#4513)."""
 
-    def wait(self, panel_codes, health_ok="1"):
+    def wait(self, panel_codes, health_ok="1", host=""):
         with tempfile.TemporaryDirectory() as tmp:
             trace = Path(tmp) / "trace"
             trace.write_text("")
             res = run_defs(
-                READY_CURL_MOCK + f'INSTALL_DIR="{tmp}"; if wait_health; then echo rc=0; else echo "rc=$?"; fi\n',
-                extra_env={"TRACE": str(trace), "PANEL_CODES": panel_codes, "HEALTH_OK": health_ok},
+                READY_CURL_MOCK + 'docker() { [ "$1" = inspect ] && [ -n "$TEST_HOST" ] && echo "HOST=$TEST_HOST"; }\n'
+                + f'INSTALL_DIR="{tmp}"; if wait_health; then echo rc=0; else echo "rc=$?"; fi\n',
+                extra_env={"TRACE": str(trace), "PANEL_CODES": panel_codes, "HEALTH_OK": health_ok, "TEST_HOST": host},
             )
             self.assertEqual(res.returncode, 0, res.stderr)
             return res, trace.read_text().splitlines()
+
+    def test_panel_address_uses_the_running_container_host(self):
+        for host, expected in (("0.0.0.0", "127.0.0.1"), ("::", "127.0.0.1"), ("[::]", "127.0.0.1"),
+                               ("127.0.0.2", "127.0.0.2"), (" ::1 ", "[::1]"), ("[::1]", "[::1]")):
+            with self.subTest(host=host):
+                _, calls = self.wait("200", host=host)
+                base = f"curl http://{expected}:8787"
+                self.assertEqual(calls, [base + "/health", base + "/api/panel/version"])
 
     def test_wait_health_holds_until_hosted_node_serves_the_panel(self):
         res, calls = self.wait("000 502 503 401")

@@ -124,7 +124,7 @@ node() { echo 'CRAG supplier download failed' >&2; return 22; }
             for ok in (True, False):
                 with self.subTest(function=function, data=data, ok=ok):
                     result = run_installer(
-                        function + " test-key 16801", {"ok": ok, "data": data}
+                        function + " test-key http://127.0.0.1:16801", {"ok": ok, "data": data}
                     )
                     self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
                     self.assertIn(message, result.stdout)
@@ -133,7 +133,7 @@ node() { echo 'CRAG supplier download failed' >&2; return 22; }
         for function in ("pause_schedulable_slots", "resume_schedulable_slots"):
             with self.subTest(function=function):
                 result = run_installer(
-                    function + " test-key 16801", mock="curl() { return 22; }"
+                    function + " test-key http://127.0.0.1:16801", mock="curl() { return 22; }"
                 )
                 self.assertEqual(result.returncode, 1, result.stderr)
 
