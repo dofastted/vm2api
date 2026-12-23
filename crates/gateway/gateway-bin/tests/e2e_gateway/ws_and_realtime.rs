@@ -48,7 +48,6 @@ pub(crate) async fn responses_ws_echoes_close_after_warmup_without_postgres() {
         // The runtime needs a pool config, but local auth and warmup need no database.
         database_url: Some("postgresql://test@127.0.0.1:1/test?sslmode=disable".to_owned()),
         pg_connect_timeout_ms: 500,
-        manage_node: false,
         ..Default::default()
     };
     fs::create_dir_all(&cfg.data_dir).unwrap();
@@ -68,7 +67,6 @@ pub(crate) async fn responses_ws_echoes_close_after_warmup_without_postgres() {
     let state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
         DataplaneMode::All,
-        "127.0.0.1:1",
         Some(dp),
     );
     let (gw_task, tcp, _) = tokio::time::timeout(
@@ -184,8 +182,7 @@ pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallb
         pg_pool_max: 4,
         dataplane_mode: DataplaneMode::All,
         dataplane_platforms: DataplanePlatforms::all(),
-        manage_node: false,
-        topology_owner: gateway_bin::TopologyOwner::Node,
+        external_topology: true,
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_key, "http://127.0.0.1:1").await;
@@ -292,7 +289,6 @@ pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallb
     let ws_state = GatewayHttpState::new(
         Arc::clone(&handover),
         DataplaneMode::All,
-        "127.0.0.1:0",
         Some(wired.dataplane.clone()),
     )
     .with_dataplane_platforms(DataplanePlatforms::all());
@@ -397,7 +393,6 @@ pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallb
     let partial_state = GatewayHttpState::new(
         Arc::clone(&handover),
         DataplaneMode::Anthropic,
-        "127.0.0.1:0",
         Some(wired.dataplane.clone()),
     )
     .with_dataplane_platforms(anthropic_only);
@@ -1056,7 +1051,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         GatewayHttpState::new(
             Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
             DataplaneMode::All,
-            "127.0.0.1:1",
             Some(dp),
         )
         .with_dataplane_platforms(DataplanePlatforms::all()),
@@ -1958,7 +1952,6 @@ pub(crate) async fn responses_ws_contract_binary_1003_queue_32_interrupt_and_rep
         routing_file: routing_path,
         database_url: Some("postgresql://test@127.0.0.1:1/test?sslmode=disable".to_owned()),
         pg_connect_timeout_ms: 500,
-        manage_node: false,
         ..Default::default()
     };
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
@@ -2031,7 +2024,6 @@ pub(crate) async fn responses_ws_contract_binary_1003_queue_32_interrupt_and_rep
     let ws_state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
         DataplaneMode::All,
-        "127.0.0.1:1",
         Some(dp),
     )
     .with_dataplane_platforms(DataplanePlatforms::all());
@@ -2552,7 +2544,6 @@ pub(crate) async fn ws_responses_cancel_forwards_upstream_terminal_usage_and_bil
     let ws_state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
         DataplaneMode::All,
-        "127.0.0.1:1",
         Some(dp),
     )
     .with_dataplane_platforms(DataplanePlatforms::all());

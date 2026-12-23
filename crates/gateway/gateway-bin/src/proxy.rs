@@ -123,8 +123,6 @@ pub struct GatewayHttpState {
     pub handover: Arc<HandoverCoordinator>,
     pub dataplane_mode: DataplaneMode,
     pub dataplane_platforms: DataplanePlatforms,
-    /// The configured `KIN_NODE_INTERNAL_PORT` address. Nothing dials it.
-    pub node_addr: Arc<String>,
     pub dataplane: Option<GatewayDataPlane>,
     pub internal_token: Option<Arc<String>>,
     pub stats: Option<GatewayStatsCollector>,
@@ -144,7 +142,6 @@ impl GatewayHttpState {
     pub fn new(
         handover: Arc<HandoverCoordinator>,
         dataplane_mode: DataplaneMode,
-        node_addr: impl Into<String>,
         dataplane: Option<GatewayDataPlane>,
     ) -> Self {
         let restoring_env = std::env::var("KIN_GATEWAY_RESTORING")
@@ -154,7 +151,6 @@ impl GatewayHttpState {
             handover,
             dataplane_mode,
             dataplane_platforms: DataplanePlatforms::from_mode(dataplane_mode),
-            node_addr: Arc::new(node_addr.into()),
             dataplane,
             internal_token: None,
             stats: None,

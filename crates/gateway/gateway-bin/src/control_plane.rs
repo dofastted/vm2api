@@ -412,11 +412,9 @@ impl ControlPlaneRuntime {
         // Internal dataplane-only Axum router for in-process loopback (Claude test-chat,
         // count-tokens, health-probe, and Gemini test-chat). Keeps `control_plane: None` to
         // eliminate any circular `Arc` reference while executing the full Rust dataplane stack.
-        let node_addr = format!("{}:{}", cfg.node_host, cfg.node_port);
         let loopback_state = GatewayHttpState::new(
             Arc::clone(&handover),
             cfg.dataplane_mode,
-            node_addr,
             Some(wired.dataplane.clone()),
         )
         .with_dataplane_platforms(cfg.dataplane_platforms)
@@ -968,7 +966,7 @@ impl ControlPlaneRuntime {
             // A process can verify local route ownership, but only the operator can
             // attest that legacy ingress has been drained across the entire fleet.
             image_keys: (env_map.get("KIN_IMAGE_KEY_FLEET_VERSION") == Some("1")
-                && cfg.topology_owner == crate::config::TopologyOwner::Rust
+                && !cfg.external_topology
                 && cfg.dataplane_platforms.codex
                 && cfg.dataplane_platforms.gemini)
                 .then(|| wired.dataplane.clone()),

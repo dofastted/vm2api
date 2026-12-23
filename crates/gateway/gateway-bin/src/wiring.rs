@@ -1,5 +1,5 @@
 use crate::cache_bridge::StoreCacheInvalidationSink;
-use crate::config::{DataplaneMode, DataplanePlatforms, GatewayConfig, TopologyOwner};
+use crate::config::{DataplaneMode, DataplanePlatforms, GatewayConfig};
 #[cfg(test)]
 use crate::cp_routes::vm_codex::write_codex_accounts;
 use crate::cp_routes::vm_codex::{
@@ -3762,7 +3762,7 @@ impl WiredGatewayRuntime {
         let price_catalog = Arc::new(PriceCatalog::new());
         let direct_dialer = Arc::new(ClusterDirectDialer::new());
 
-        let rust_topology_owner = cfg.topology_owner == TopologyOwner::Rust;
+        let rust_topology_owner = !cfg.external_topology;
 
         let google_ai_plan_store = match GoogleAiPlanStore::new(
             cfg.data_dir.clone(),

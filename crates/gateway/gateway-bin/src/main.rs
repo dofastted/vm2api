@@ -236,25 +236,20 @@ async fn run_gateway(
     }
 
     // 4. Bind external `:8787` (`PORT`) HTTP/WS gateway listener.
-    let node_addr = format!("{}:{}", cfg.node_host, cfg.node_port);
-    let mut http_state = GatewayHttpState::new(
-        Arc::clone(&handover),
-        cfg.dataplane_mode,
-        node_addr,
-        dataplane,
-    )
-    .with_dataplane_platforms(cfg.dataplane_platforms)
-    .with_rate_limiter(GatewayRateLimiter::new(
-        cfg.rate_capacity,
-        cfg.rate_refill_per_sec,
-        cfg.rate_capacity_explicit,
-    ))
-    .with_max_body_bytes(cfg.max_body_bytes)
-    .with_internal_stats(cfg.internal_token.clone(), stats_collector)
-    .with_spec_reload(cfg.internal_token.clone(), spec_reload)
-    .with_restoring(restoring_flag)
-    .with_runtime_meta(runtime_meta)
-    .with_route_ownership(Arc::clone(&route_ownership));
+    let mut http_state =
+        GatewayHttpState::new(Arc::clone(&handover), cfg.dataplane_mode, dataplane)
+            .with_dataplane_platforms(cfg.dataplane_platforms)
+            .with_rate_limiter(GatewayRateLimiter::new(
+                cfg.rate_capacity,
+                cfg.rate_refill_per_sec,
+                cfg.rate_capacity_explicit,
+            ))
+            .with_max_body_bytes(cfg.max_body_bytes)
+            .with_internal_stats(cfg.internal_token.clone(), stats_collector)
+            .with_spec_reload(cfg.internal_token.clone(), spec_reload)
+            .with_restoring(restoring_flag)
+            .with_runtime_meta(runtime_meta)
+            .with_route_ownership(Arc::clone(&route_ownership));
     if let Some(cp) = control_plane.as_ref() {
         http_state = http_state.with_control_plane(Arc::clone(cp));
     }
@@ -264,9 +259,7 @@ async fn run_gateway(
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!(
         listen = %addr,
-        node_port = cfg.node_port,
         dataplane_mode = cfg.dataplane_mode.as_str(),
-        topology_owner = cfg.topology_owner.as_str(),
         lease_ttl_ms = cfg.scheduler_lease_ttl_ms,
         config_barrier_timeout_ms = cfg.scheduler_config_barrier_timeout_ms,
         reap_interval_ms = cfg.scheduler_reap_interval_ms,

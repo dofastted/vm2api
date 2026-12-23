@@ -320,7 +320,6 @@ pub(crate) async fn native_gap_interactions_enforces_precommit_deadline_on_non_s
         GatewayHttpState::new(
             Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
             DataplaneMode::Anthropic,
-            "127.0.0.1:1",
             Some(dp),
         )
         .with_dataplane_platforms(DataplanePlatforms::all())
@@ -803,19 +802,14 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
     };
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
     let app = build_gateway_router(
-        GatewayHttpState::new(
-            Arc::clone(&handover),
-            DataplaneMode::Anthropic,
-            "127.0.0.1:1",
-            Some(dp),
-        )
-        .with_dataplane_platforms(DataplanePlatforms::all())
-        .with_runtime_meta(GatewayRuntimeMeta {
-            project_root: Some(dir.clone()),
-            data_dir: Some(data_dir),
-            base_url: Some("https://gw.example.test".to_owned()),
-            rewrite_enabled: false,
-        }),
+        GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::Anthropic, Some(dp))
+            .with_dataplane_platforms(DataplanePlatforms::all())
+            .with_runtime_meta(GatewayRuntimeMeta {
+                project_root: Some(dir.clone()),
+                data_dir: Some(data_dir),
+                base_url: Some("https://gw.example.test".to_owned()),
+                rewrite_enabled: false,
+            }),
     );
 
     // Subcase A: Concurrency permit (max_concurrency=1) is released BEFORE bounded billing wait ends,
@@ -1311,7 +1305,7 @@ pub(crate) async fn native_gap_pre_commit_deadline_bounds_slow_auth_and_slow_con
     };
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
     let app = build_gateway_router(
-        GatewayHttpState::new(handover, DataplaneMode::Anthropic, "127.0.0.1:1", Some(dp))
+        GatewayHttpState::new(handover, DataplaneMode::Anthropic, Some(dp))
             .with_dataplane_platforms(DataplanePlatforms::all())
             .with_runtime_meta(GatewayRuntimeMeta {
                 project_root: Some(dir.clone()),

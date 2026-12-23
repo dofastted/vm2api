@@ -391,7 +391,6 @@ pub(crate) async fn agent_session_never_blindly_replays_post_send_or_post_2xx_er
             GatewayHttpState::new(
                 Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
                 DataplaneMode::Anthropic,
-                "127.0.0.1:1",
                 Some(dp),
             )
             .with_dataplane_platforms(DataplanePlatforms::all()),
@@ -515,7 +514,6 @@ pub(crate) async fn agent_session_never_blindly_replays_post_send_or_post_2xx_er
             GatewayHttpState::new(
                 Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
                 DataplaneMode::Anthropic,
-                "127.0.0.1:1",
                 Some(dp),
             )
             .with_dataplane_platforms(DataplanePlatforms::all()),
@@ -625,7 +623,6 @@ pub(crate) async fn agent_session_never_blindly_replays_post_send_or_post_2xx_er
             GatewayHttpState::new(
                 Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
                 DataplaneMode::Anthropic,
-                "127.0.0.1:1",
                 Some(dp),
             )
             .with_dataplane_platforms(DataplanePlatforms::all()),
@@ -756,7 +753,6 @@ pub(crate) async fn agent_session_never_blindly_replays_post_send_or_post_2xx_er
             GatewayHttpState::new(
                 Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
                 DataplaneMode::Anthropic,
-                "127.0.0.1:1",
                 Some(dp),
             )
             .with_dataplane_platforms(DataplanePlatforms::all()),
@@ -876,7 +872,6 @@ pub(crate) async fn agent_session_never_blindly_replays_post_send_or_post_2xx_er
             GatewayHttpState::new(
                 Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
                 DataplaneMode::Anthropic,
-                "127.0.0.1:1",
                 Some(dp),
             )
             .with_dataplane_platforms(DataplanePlatforms::all()),
@@ -1337,7 +1332,6 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         let mut http_state = GatewayHttpState::new(
             Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
             DataplaneMode::Anthropic,
-            "127.0.0.1:1",
             Some(dp),
         )
         .with_dataplane_platforms(DataplanePlatforms::all())
@@ -2434,7 +2428,6 @@ pub(crate) async fn e2e_gemini_images_failoverable_404_switches_account_and_non_
         GatewayHttpState::new(
             Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
             DataplaneMode::All,
-            "127.0.0.1:1".to_owned(),
             Some(dp),
         )
         .with_dataplane_platforms(DataplanePlatforms::all()),
@@ -2563,7 +2556,6 @@ pub(crate) async fn image_model_bridge_chat_and_responses_json_sse_and_quota_hea
         routing_file: routing_path,
         database_url: Some("postgresql://test@127.0.0.1:1/test?sslmode=disable".to_owned()),
         pg_connect_timeout_ms: 500,
-        manage_node: false,
         ..Default::default()
     };
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
@@ -2636,7 +2628,6 @@ pub(crate) async fn image_model_bridge_chat_and_responses_json_sse_and_quota_hea
     let state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
         DataplaneMode::All,
-        "127.0.0.1:1",
         Some(dp),
     )
     .with_dataplane_platforms(DataplanePlatforms::all());
@@ -2835,7 +2826,6 @@ pub(crate) async fn gpt_image_model_policy_blocks_disabled_models_across_images_
         routing_file: routing_path,
         database_url: Some("postgresql://test@127.0.0.1:1/test?sslmode=disable".to_owned()),
         pg_connect_timeout_ms: 500,
-        manage_node: false,
         ..Default::default()
     };
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
@@ -2917,7 +2907,6 @@ pub(crate) async fn gpt_image_model_policy_blocks_disabled_models_across_images_
     let state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
         DataplaneMode::All,
-        "127.0.0.1:1",
         Some(dp),
     )
     .with_dataplane_platforms(DataplanePlatforms::all());
