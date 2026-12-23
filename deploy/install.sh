@@ -1904,6 +1904,11 @@ PY
     render_gemini_unit_apparmor "${staging}/vm2api-gemini.service" || return 1
   fi
 
+  local -a agy_status_args=()
+  if grep -Fq -- '--payload-manifest' "${staging}/scripts/gemini_agy_patch.py"; then
+    agy_status_args=(--payload-manifest "${current}/manifest.json")
+  fi
+
   sync_gemini_agy_for_payload() {
     local target_dir="$1" stop_service="${2:-0}"
     local manifest_file="${target_dir}/manifest.json" agy_file="${target_dir}/agy"
@@ -1913,7 +1918,7 @@ PY
     if grep -Fq -- '--payload-manifest' "$fetcher_script"; then
       local check_rc=0
       python3 -I "$fetcher_script" --agy-only --check-only \
-        --payload-manifest "$manifest_file" --dest "$agy_file" >/dev/null 2>&1 || check_rc=$?
+        --payload-manifest "$manifest_file" --dest "$agy_file" >/dev/null || check_rc=$?
       if [ "$check_rc" -eq 0 ]; then
         return 0
       fi
@@ -2022,7 +2027,7 @@ PY
       ok "已按当前载荷清单自动对齐 Antigravity CLI (agy)"
     elif [ -f "${current}/agy" ] && [ ! -L "${current}/agy" ]; then
       local agy_patch_rc=0
-      python3 -I "${staging}/scripts/gemini_agy_patch.py" status --require-verified --path "${current}/agy" >/dev/null 2>&1 || agy_patch_rc=$?
+      python3 -I "${staging}/scripts/gemini_agy_patch.py" status --require-verified --path "${current}/agy" "${agy_status_args[@]}" >/dev/null 2>&1 || agy_patch_rc=$?
       if [ "$agy_patch_rc" -eq 1 ]; then
         local staged_agy
         staged_agy="$(mktemp "${current}/.agy-patch.XXXXXX")" || return 1
@@ -2118,7 +2123,7 @@ else:
     fi
     if [ -f "${current}/agy" ] && [ ! -L "${current}/agy" ]; then
       local agy_ok=1
-      if ! python3 -I "${host_dir}/scripts/gemini_agy_patch.py" status --require-verified --path "${current}/agy" >/dev/null 2>&1; then
+      if ! python3 -I "${host_dir}/scripts/gemini_agy_patch.py" status --require-verified --path "${current}/agy" "${agy_status_args[@]}" >/dev/null 2>&1; then
         agy_ok=0
       elif [ -f "${current}/manifest.json" ] && [ ! -L "${current}/manifest.json" ] &&
         [ -f "${host_dir}/scripts/fetch-default-gemini.py" ] &&
