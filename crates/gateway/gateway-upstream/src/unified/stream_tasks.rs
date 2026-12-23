@@ -2280,6 +2280,27 @@ mod decoded_failure_tests {
             Some("https://accounts.google.com/signin/continue?sarp=1")
         );
 
+        let late_401 = classify_committed_gemini_stream_failure(
+            Some(gateway_ir::CanonicalStreamError {
+                code: CompactString::const_new("UNAUTHENTICATED"),
+                message: "Request had invalid authentication credentials.".to_owned(),
+                status: 401,
+                retryable: false,
+                is_context_length_exceeded: false,
+            }),
+            Some(
+                r#"{"error":{"code":401,"status":"UNAUTHENTICATED","message":"Request had invalid authentication credentials."}}"#,
+            ),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(late_401.error_class, ErrorClass::AuthError);
+        assert_eq!(
+            late_401.error_signature.as_deref(),
+            Some("gemini_auth_failed")
+        );
+
         let idle_timeout =
             classify_committed_gemini_stream_failure(None, None, Some(IdleTimeout), None, None);
         assert_eq!(idle_timeout.error_class, ErrorClass::Timeout);
