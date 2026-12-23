@@ -60,7 +60,9 @@ async fn handle_agent_sessions_http_inner(
     };
 
     let started_at = Instant::now();
-    let routing = dp.fleet_store.routing();
+    let routing = dp
+        .fleet_store
+        .routing_for_vendor(dp.fleet_store.routing(), "anthropic");
     let body_limit =
         crate::config::resolve_inbound_body_limit_bytes(&routing.raw, state.max_body_bytes);
     let (mut parts, body) = req.into_parts();

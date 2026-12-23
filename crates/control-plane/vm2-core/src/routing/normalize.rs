@@ -346,7 +346,6 @@ pub fn normalize_gemini_routing(raw: Js<'_>) -> Value {
     let raw_failover = prop(src, "failover").filter(|v| plain_object(Some(v)).is_some());
     let failover = json!({
         "max_account_switches": number(clamp_int(prop(raw_failover, "max_account_switches"), 0.0, 20.0, 3.0)),
-        "quota_cooldown_ms": number(clamp_int(prop(raw_failover, "quota_cooldown_ms"), 5_000.0, 3_600_000.0, 60_000.0)),
     });
     let raw_shm = prop(src, "shm").filter(|v| plain_object(Some(v)).is_some());
     let shm = json!({
@@ -366,6 +365,12 @@ pub fn normalize_gemini_routing(raw: Js<'_>) -> Value {
     );
     if is_true(prop(src, "gate_derived_sessions")) {
         out.insert("gate_derived_sessions".into(), Value::Bool(true));
+    }
+    if let Some(search) = prop(src, "default_google_search")
+        .or_else(|| prop(src, "defaultGoogleSearch"))
+        .and_then(Value::as_bool)
+    {
+        out.insert("default_google_search".into(), Value::Bool(search));
     }
     out.insert("protocols".into(), Value::Object(protocols));
     out.insert("pool".into(), Value::Object(pool));

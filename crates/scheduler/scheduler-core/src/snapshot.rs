@@ -55,6 +55,7 @@ pub struct PoolCompiledIndex {
 /// so the acquire & release hot paths never touch `DashMap::entry()`.
 #[derive(Debug, Default)]
 pub struct IndexedSnapshot {
+    vendor_pools: HashMap<PoolId, HashMap<scheduler_proto::ModelFamily, PoolConfig>>,
     pub raw: ConfigSnapshot,
     pools_by_id: HashMap<PoolId, usize>,
     nodes_by_key: HashMap<NodeKey, usize>,
@@ -208,7 +209,50 @@ impl IndexedSnapshot {
             });
         }
 
+        // Preserve identity, authorization, membership and prompt policy of the
+        // mixed pool. Only admission and scheduling depend on the request vendor.
+        use scheduler_proto::ModelFamily;
+        let mut vendor_pools = HashMap::new();
+        for mixed in raw
+            .pools
+            .iter()
+            .filter(|p| matches!(p.id.as_str(), "__virtual_api__" | "__virtual_all__"))
+        {
+            let mut variants = HashMap::new();
+            for (family, id) in [
+                (ModelFamily::Claude, "__virtual_claude__"),
+                (ModelFamily::Openai, "__virtual_codex__"),
+                (ModelFamily::Gemini, "__virtual_gemini__"),
+            ] {
+                let Some(policy) = raw.pools.iter().find(|p| p.id == id) else {
+                    continue;
+                };
+                variants.insert(
+                    family,
+                    PoolConfig {
+                        intra_tier_strategy: policy.intra_tier_strategy,
+                        session_queue_max: policy.session_queue_max,
+                        session_queue_timeout_ms: policy.session_queue_timeout_ms,
+                        queue_wait_ms: policy.queue_wait_ms,
+                        queue_max: policy.queue_max,
+                        sticky_escape_enabled: policy.sticky_escape_enabled,
+                        sticky_escape_ttft_ms: policy.sticky_escape_ttft_ms,
+                        sticky_escape_error_rate: policy.sticky_escape_error_rate,
+                        sticky_escape_cooldown_ms: policy.sticky_escape_cooldown_ms,
+                        machine_sticky_enabled: policy.machine_sticky_enabled,
+                        machine_ttl_seconds: policy.machine_ttl_seconds,
+                        session_sticky_enabled: policy.session_sticky_enabled,
+                        session_ttl_seconds: policy.session_ttl_seconds,
+                        session_busy_wait_ms: policy.session_busy_wait_ms,
+                        session_overflow_policy: policy.session_overflow_policy,
+                        ..mixed.clone()
+                    },
+                );
+            }
+            vendor_pools.insert(mixed.id.clone(), variants);
+        }
         Self {
+            vendor_pools,
             node_generations: vec![raw.config_version; raw.nodes.len()],
             raw,
             pools_by_id,
@@ -221,6 +265,24 @@ impl IndexedSnapshot {
             overlay_added_models,
             overlay_bypass_crag_license,
         }
+    }
+
+    pub(crate) fn request_pool<'a>(
+        &'a self,
+        pool: &'a PoolConfig,
+        req: &scheduler_proto::AcquireRequest,
+    ) -> &'a PoolConfig {
+        use scheduler_proto::ModelFamily;
+        let family = match req.model_family {
+            ModelFamily::Other if req.protocol.starts_with("openai") => ModelFamily::Openai,
+            ModelFamily::Other if req.protocol.starts_with("google") => ModelFamily::Gemini,
+            ModelFamily::Other => ModelFamily::Claude,
+            family => family,
+        };
+        self.vendor_pools
+            .get(&pool.id)
+            .and_then(|v| v.get(&family))
+            .unwrap_or(pool)
     }
 
     #[inline]

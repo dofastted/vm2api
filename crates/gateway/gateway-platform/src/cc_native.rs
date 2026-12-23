@@ -102,6 +102,12 @@ pub const CC_NATIVE_VERSION: &str = "2.1.354";
 pub const CC_MESSAGES_ENDPOINT_PATH: &str = "/v1/messages?beta=true";
 pub const CC_COUNT_TOKENS_ENDPOINT_PATH: &str = "/v1/messages/count_tokens?beta=true";
 
+/// Use the native builder's output reservation for clients without a token limit.
+pub fn native_output_baseline(draft: &AttemptDraft) -> u32 {
+    let (model, _) = strip_1m_model_suffix(draft.effective_model());
+    resolve_cc_max_tokens(&model.to_ascii_lowercase(), None, &draft.params().thinking)
+}
+
 /// Strongly-typed CC `2.1.337` request body locking the exact official interactive `cli`
 /// top-level field order (`model, messages, system, tools, metadata, max_tokens, thinking,
 /// context_management, (safeguards), output_config, (speed), (thread), diagnostics, stream`)

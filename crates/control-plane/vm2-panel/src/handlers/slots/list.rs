@@ -337,7 +337,8 @@ pub fn build_vm_list(
     let queue_max = match pq.and_then(|p| p.get("queue_max")) {
         Some(v) if !v.is_null() => v.clone(),
         _ => {
-            let raw = inputs.routing.get("pool").and_then(|p| p.get("queue_max"));
+            let raw = vm2_core::routing::vendors::scheduler(&inputs.routing, "anthropic")
+                .and_then(|p| p.get("queue_max"));
             let n = number(raw);
             if raw.is_none_or(|r| r.is_null() || r.as_str() == Some("")) || !n.is_finite() {
                 json!(50)

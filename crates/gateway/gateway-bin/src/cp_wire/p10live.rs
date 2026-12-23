@@ -406,7 +406,9 @@ const VIRTUAL_POOL_IDS: [&str; 5] = [
 ];
 
 fn pool_config(routing: &Value) -> (Value, Value, f64) {
-    let pool = vm2_core::routing::normalize::normalize_pool_routing(routing.get("pool"));
+    let pool = vm2_core::routing::normalize::normalize_pool_routing(
+        vm2_core::routing::vendors::scheduler(routing, "anthropic"),
+    );
     let strategy = pool.get("strategy").cloned().unwrap_or(json!("balanced"));
     let fable =
         to_number(nn(routing.pointer("/concurrency/fable_max_per_account")).unwrap_or(&json!(4)));

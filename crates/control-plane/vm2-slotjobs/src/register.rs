@@ -370,12 +370,12 @@ pub fn register_all(runner: &Arc<JobRunner>, s: SlotJobs) -> Vec<Registered> {
             ("health-probe:google", ProbePlatform::Google),
         ] {
             // `run_on_start` (default true): first probe at activation, else after one interval.
-            let run_on_start = hp.run_on_start().unwrap_or_else(|| {
-                records
-                    .routing()
-                    .get("health_probe")
-                    .and_then(|h| h.get("run_on_start"))
-                    != Some(&vm2_slot::jscompat_local::json::JsValue::Bool(false))
+            let run_on_start = hp.run_on_start(p).unwrap_or_else(|| {
+                records.routing().get("health_probe").and_then(|h| {
+                    h.get(p.name())
+                        .and_then(|pc| pc.get("run_on_start"))
+                        .or_else(|| h.get("run_on_start"))
+                }) != Some(&vm2_slot::jscompat_local::json::JsValue::Bool(false))
             });
             let gate = Arc::new(Gate::new(if run_on_start {
                 First::Immediate

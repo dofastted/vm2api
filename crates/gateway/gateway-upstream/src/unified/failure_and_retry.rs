@@ -1737,6 +1737,7 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
         }
         let can_same_account = pending.retry_same_account
             && *home_same_account_retries < eff_cfg.max_same_account_retries
+            && eff_cfg.same_account_retry_max_hop_ms > 0
             && hop_ms <= eff_cfg.same_account_retry_max_hop_ms
             && total_hops < max_attempts
             && now < deadline;
@@ -1801,6 +1802,7 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
         && pending.retry_same_account
         && !is_zero_execution_slot_busy(pending.error_class, Some(pending.canonical.code.as_str()))
         && *home_same_account_retries < eff_cfg.max_same_account_retries.min(2)
+        && eff_cfg.same_account_retry_max_hop_ms > 0
         && hop_ms <= eff_cfg.same_account_retry_max_hop_ms
         && total_hops < max_attempts
         && now < deadline;

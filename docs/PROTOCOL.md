@@ -124,9 +124,9 @@ Claude 系统提示词统一由 `compatibility.persona_preset`（以及槽位 `v
 
 全部非官方协议（Messages / Chat / Completions / Responses）回包 usage 按「没有被网关改写的 system、没有注入 tools」显示：藏网关注入的 persona system 块与 server tools，保留用户 prompt 与用户自己的 tools，抹掉因 persona 产生的官方 cache。官方 CC 不遮罩。
 
-## DSH 工具结果裁剪与缓存
+## Anthropic 工具结果裁剪与缓存
 
-`routing.compatibility.preserve_pruned_tool_results: true` 可为槽位推理开启 DSH 工具结果裁剪保护；缺省关闭，API 直连端点不启用。`routing.compatibility.tool_result_prune_cache_mib` 配置进程内缓存总上限（支持 `16` / `32` / `64` / `128` MiB，缺省 `32`），保存后热生效；面板在「设置 → 协议 → 工具调用历史」里可配。它不会修改客户端配置或路由粘性。
+`routing.compatibility.preserve_pruned_tool_results` 默认关闭。开启后，Anthropic 订阅请求只要有客户端明确给出的会话标识即可参与。官方 Claude Code 原样转发和付费 API 直连跳过此步骤。`routing.compatibility.tool_result_prune_cache_mib` 支持 16 / 32 / 64 / 128 MiB，默认 32 MiB，调低上限即时淘汰，关闭时清空。
 
 旧版 Node 链路的 `routing.compatibility.crag_drop_foreign_thinking` 让 CRAG print 在发出前丢掉不是本账号签发的 thinking 块，三态（不控制 Rust 网关的「思考签名」）：
 
@@ -136,15 +136,19 @@ Claude 系统提示词统一由 `compatibility.persona_preset`（以及槽位 `v
 
 命中进行中的工具循环时清掉循环内 thinking 并关闭 thinking。结果记在 `hop_meta.thinking_owner_crag`（`mode` 为生效档位，`unknown_kept` 为 `foreign_only` 下保留的无记录块数）。面板在「协议 → thinking 显示」里三档可切。
 
-DSH 在压缩压力下会把旧工具结果改为前4096码点、固定middle-pruned标记和后1024码点。开启后，网关在同一认证密钥、严格的DSH `session-UUID`、模型和完整历史前缀内，仅恢复精确等于该裁剪结果的旧文本。必须有此前完整verified且未重试的请求作为原文基线；仅收到keepalive、取消、失败或不完整流不会提交原文。真正的历史编辑、删消息、工具参数变化及摘要替换不还原。
+仅识别两种工具文本替换。DeepSeek Harness 保留前 4096 和后 1024 个 Unicode 码点，中间为 `\n\n[... tool result middle pruned ...]\n\n`。OpenCode 将整段换成 `[Old tool result content cleared]`。其他格式、修改过的历史和无法确认上下文余量的请求沿用客户端内容。OpenCode v1.0.0 仅在使用 `opencode` 提供方时自动带 `x-opencode-session`。直连网关需显式提供稳定的会话标识。
 
-原文只在进程内保存：TTL 1小时、总量默认 32 MiB（支持 16 / 32 / 64 / 128 MiB 可配）、最多128会话、每会话2MiB、单工具文本256KiB，待确认快照也计入总预算。凭据和会话仅用于进程HMAC隔离，日志只记录 `hop_meta.tool_result_prune` 的恢复数量和原因，不增加正文日志。并发同会话、快照缺失、超预算或无法确认上下文空间时，整组保持调用方较短的原请求；不做部分还原。重启后从自然成功请求重新建立基线。
+网关按认证密钥和明确会话隔离，在同一模型、指令、工具定义及历史前缀内比对原始消息结构与还原后的内容，核对通过后整组还原，再执行脱敏。比对忽略客户端每轮移动的缓存标记，出站沿用本轮标记。空结果、附件和过长结果仅参与历史校验。上下文检查使用上轮成功的输入、缓存读写和输出 token，加上新增文本的 UTF-8 字节数、本次请求的输出额度和 16384 token 余量。新追加图片或文档时跳过还原。
 
-恢复在persona重渲染、额度风险估算和传输前完成。上下文检查使用上一次真实输入/输出、追加消息的UTF-8字节上界、输出预留和16K余量；新增图片、文档或其它无法可靠估价的内容时不恢复。该保护不能让真实摘要或新摘要后的上下文免于冷写，也不能保证上游缓存永不淘汰。
+缓存只在进程内保留，最多 128 个会话，每个会话 2 MiB，每段工具文本 256 KiB，保留 1 小时，待确认快照也计入预算。还原过的请求跳过出站正文采集。
+
+## OpenAI Completions 转换
+
+`routing.codex.convert.completions_to_codex` 默认开启。关闭后，OpenAI 模型的 `/v1/completions` 返回 HTTP 400 `protocol_not_allowed`。`/v1/chat/completions` 单独读取 `chat_to_codex`。
 
 ## thinking 与 max_tokens
 
-`max_tokens` **就是** thinking 预算（thinking + 可见输出共享）。前置协议清洗时缺失值用该模型目录的 `max_tokens_default`，目录没有时用 4096。调用方有值且低于 `compatibility.min_max_tokens` 时默认抬到该值，模式「不改」则不抬；超过模型 `max_tokens_cap` 时下调。CRAG print 绕过普通出站准备，因此协议清洗阶段也必须应用模型上限。
+`compatibility.min_max_tokens` 仅作用于 Anthropic 付费 API 直连。订阅账号始终沿用原生输出基线（Claude 5 系列为 128000），客户端输出限制由下游处理。默认 `enabled=true`、`mode=floor`、`value=128`。当 `max_tokens` 小于或等于启用的思考预算时，先自动补到预算加 4096。随后，仅在开启且为 `floor` 时将过小的 `max_tokens` 抬到 `value`。`value` 为 1–4096 的整数。`preserve` 和关闭均保留原有的自动补足。官方原样转发跳过这项设置。
 
 | 模型 | thinking |
 |------|----------|

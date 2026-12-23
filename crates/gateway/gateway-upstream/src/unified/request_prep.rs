@@ -1131,6 +1131,40 @@ pub fn classify_model_family_for_request(
     classify_model_family_and_virtual_pool(endpoint_kind, model)
 }
 
+pub fn request_vendor(
+    endpoint: &InboundEndpointKind,
+    model: &str,
+    key: &ApiKeyAuthRecord,
+    fleet: &dyn FleetSnapshotStore,
+) -> &'static str {
+    let bound = bound_api_family(key, fleet);
+    let family = bound
+        .or_else(|| classify_model_family_and_virtual_pool(endpoint, model).map(|p| p.0))
+        .unwrap_or(ModelFamily::Other);
+    vendor_for_family(family, endpoint.wire_protocol())
+}
+
+pub(super) fn bound_api_family(
+    key: &ApiKeyAuthRecord,
+    fleet: &dyn FleetSnapshotStore,
+) -> Option<ModelFamily> {
+    if key.effective_category() != "api" {
+        return None;
+    }
+    let ids = key.constrained_endpoint_pins()?;
+    let [id] = ids.as_slice() else { return None };
+    let ep = fleet.get_api_endpoint(id.strip_prefix("api_endpoint:").unwrap_or(id))?;
+    api_endpoint_protocol_family(&ep.protocol)
+}
+
+pub(super) fn vendor_for_family(family: ModelFamily, protocol: WireProtocol) -> &'static str {
+    match effective_target_model_family(family, Some(protocol)) {
+        Some(ModelFamily::Gemini) => "google",
+        Some(ModelFamily::Openai) => "openai",
+        _ => "anthropic",
+    }
+}
+
 pub fn build_redactor_from_routing(routing: &Value) -> (bool, NativeRedactor) {
     let Some(red_obj) = routing.get("redaction").and_then(Value::as_object) else {
         return (false, NativeRedactor::default_configured());
