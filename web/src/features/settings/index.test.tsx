@@ -290,6 +290,23 @@ describe('SettingsPage', () => {
     expect(html).not.toContain('已生效')
   })
 
+  it('still says so after a reload, but not for a vendor whose own sync failed', async () => {
+    const key = routingQueryOptions().queryKey
+    client.setQueryData(key, { ...structuredClone(SERVER), applied: false })
+    const reloaded = render('openai-scheduler')
+    expect(reloaded).toContain('最近保存的设置还没有生效')
+    expect(reloaded).toContain('重新检查')
+
+    // Google 宿主没同步是 Google 自己的事，不能写进三家共用的读取结果。
+    client.setQueryData(key, structuredClone(SERVER))
+    reply({ applied: false, gemini_sync: { ok: false } })
+    render('google-scheduler')
+    button('填充').run()
+    render()
+    await press('保存 Google')
+    expect(render('openai-scheduler')).not.toContain('还没有生效')
+  })
+
   it('says Google only partly took effect and offers to sync again', async () => {
     reply({
       applied: false,

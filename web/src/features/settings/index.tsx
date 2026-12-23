@@ -400,6 +400,7 @@ export function SettingsPage() {
                 }}
                 onClose={() => saver.clear(scope.id)}
                 onRecheck={() => void saver.recheck(scope.id)}
+                onReload={retry}
               />
             </div>
           </div>

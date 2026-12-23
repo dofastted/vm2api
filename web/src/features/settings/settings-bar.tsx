@@ -161,6 +161,7 @@ export function SettingsBar({
   onDiscard,
   onClose,
   onRecheck,
+  onReload,
 }: {
   scope: ScopeId
   docs: ServerDocs
@@ -178,6 +179,7 @@ export function SettingsBar({
   onDiscard: () => void
   onClose: () => void
   onRecheck: () => void
+  onReload: () => void
 }) {
   const [open, setOpen] = useState(false)
   const label = SCOPE_LABELS[scope]
@@ -299,6 +301,26 @@ export function SettingsBar({
             changes={changes}
           />
         ) : null}
+        {elsewhere}
+      </div>
+    )
+  } else if (docs.routing?.applied === false) {
+    // 刷新页面后没有保存结果，靠读取接口判断；这时显示的是网关在用的旧值。
+    bar = (
+      <div className='set-savebar' data-tone='warn' role='alert'>
+        <div className='set-savebar-text'>
+          <TriangleAlert aria-hidden />
+          <div>
+            <strong>最近保存的设置还没有生效</strong>
+            <p>页面显示的是网关正在使用的设置。</p>
+          </div>
+        </div>
+        <div className='set-savebar-actions'>
+          <Button variant='outline' onClick={onReload}>
+            <RefreshCw aria-hidden />
+            重新检查
+          </Button>
+        </div>
         {elsewhere}
       </div>
     )

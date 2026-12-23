@@ -123,6 +123,8 @@ export function useSettingsSave({
     // 正在路上的旧读取不能盖掉刚保存的值。
     await qc.cancelQueries({ queryKey })
     const {
+      // 回执的 applied 含这一家的宿主同步结果，不代表其他厂牌。
+      applied: _applied,
       gemini_sync: _sync,
       kernel_persona: _persona,
       telemetry_sync: _telemetry,
