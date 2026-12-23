@@ -341,6 +341,7 @@ pub struct SlotDetailKernel {
 struct DetailProbe<'a> {
     k: &'a SlotDetailKernel,
     vm: &'a Value,
+    routing: &'a Value,
     timeout_ms: u64,
 }
 
@@ -357,6 +358,13 @@ impl vm2_panel::handlers::slots::process_status::ProcessProbe for DetailProbe<'_
 
     async fn telemetry_apply(&self, body: Value) -> (u16, Value) {
         kernel_telemetry_apply(&self.k.project_root, self.vm, &body, self.timeout_ms).await
+    }
+
+    fn telemetry_stays_off(&self) -> bool {
+        self.k
+            .host
+            .exec_deps
+            .telemetry_stays_off(self.vm, self.routing)
     }
 }
 
@@ -435,6 +443,7 @@ impl SlotDetailKernel {
         let probe = DetailProbe {
             k: self,
             vm,
+            routing,
             timeout_ms: 2500,
         };
         vm2_panel::handlers::slots::process_status::read_slot_process_status(
