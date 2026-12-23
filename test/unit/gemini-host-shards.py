@@ -941,6 +941,7 @@ with tempfile.TemporaryDirectory(prefix="gemini-cap-gate-4paths-") as cap_tmp:
         patch.object(impl, "read_root_file", side_effect=lambda p, limit: Path(p).read_bytes()),
         patch.object(impl.os, "chown"),
         patch.object(impl, "resolve_bwrap_argv0", return_value="/usr/bin/bwrap"),
+        patch.object(impl, "_run_bounded_probe", return_value=(0, b"")),
     ):
         cap_host = impl.Host.__new__(impl.Host)
         cap_host.directory = cap_root
@@ -1460,7 +1461,8 @@ with tempfile.TemporaryDirectory() as td_id:
     fake_agy.proxy_hash = b"0" * 32
     fake_agy.egress_options = {}
     fake_agy.launch_cli = lambda argv, _size: captured_bwrap_argv.extend(argv)
-    fake_agy.start(PROXY, (80, 24))
+    with patch.object(impl, "_run_bounded_probe", return_value=(0, b"")):
+        fake_agy.start(PROXY, (80, 24))
 
     ro_binds = {}
     idx = 0
@@ -1953,7 +1955,7 @@ with tempfile.TemporaryDirectory(prefix="cg-pg18-") as pg_tmp:
             sh_pg.accounts_root = sh_pg.directory / "accounts"
             sh_pg.members = {}
             sh_pg._stage_account_files = lambda *_a, **_kw: None
-            with patch.object(
+            with patch.object(impl, "_run_bounded_probe", return_value=(0, b"")), patch.object(
                 impl.subprocess,
                 "Popen",
                 side_effect=lambda argv, **_kw: (

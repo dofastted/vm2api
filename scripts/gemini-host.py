@@ -2904,9 +2904,7 @@ def _sandbox_ca_cert_mounts():
     return mounts
 
 
-def _sandbox_probe_command(uid, *, true_bin=None):
-    if true_bin is None:
-        true_bin = "/usr/bin/true" if os.path.exists("/usr/bin/true") else "/bin/true"
+def _sandbox_setpriv_args(uid):
     return [
         "setpriv",
         "--reuid",
@@ -2918,7 +2916,45 @@ def _sandbox_probe_command(uid, *, true_bin=None):
         "--inh-caps=-all",
         "--ambient-caps=-all",
         "--bounding-set=-all",
-        resolve_bwrap_argv0(host_root=active_host_root()),
+    ]
+
+
+_tmpfs_warning_lock = threading.Lock()
+_tmpfs_warning_logged = False
+
+
+def _sandbox_tmpfs_args(bwrap_bin, uid):
+    global _tmpfs_warning_logged
+    mount = ["--tmpfs", "/tmp"]
+    limited = ["--size", str(SANDBOX_TMPFS_MAX_BYTES), *mount]
+    # A trailing --version parses the mount options without creating a namespace.
+    try:
+        rc, stderr = _run_bounded_probe(
+            [*_sandbox_setpriv_args(uid), bwrap_bin, *limited, "--version"]
+        )
+    except OSError as err:
+        raise Failure(503, "gemini_sandbox_unavailable", stage="cli_launch") from err
+    if rc == 0:
+        return limited
+    if rc != 1 or stderr.strip() != b"bwrap: Unknown option --size":
+        raise Failure(503, "gemini_sandbox_unavailable", stage="cli_launch")
+    with _tmpfs_warning_lock:
+        if not _tmpfs_warning_logged:
+            print(
+                "WARNING: bwrap lacks --size. Gemini sandbox /tmp has no explicit size limit.",
+                file=sys.stderr,
+            )
+            _tmpfs_warning_logged = True
+    return mount
+
+
+def _sandbox_probe_command(uid, *, true_bin=None):
+    if true_bin is None:
+        true_bin = "/usr/bin/true" if os.path.exists("/usr/bin/true") else "/bin/true"
+    bwrap_bin = resolve_bwrap_argv0(host_root=active_host_root())
+    return [
+        *_sandbox_setpriv_args(uid),
+        bwrap_bin,
         "--unshare-pid",
         "--unshare-ipc",
         "--unshare-uts",
@@ -2941,8 +2977,7 @@ def _sandbox_probe_command(uid, *, true_bin=None):
         "/proc",
         "--dev",
         "/dev",
-        "--tmpfs",
-        "/tmp",
+        *_sandbox_tmpfs_args(bwrap_bin, uid),
         "--",
         true_bin,
     ]
@@ -4523,10 +4558,7 @@ class Agy:
             "/dev",
             "--proc",
             "/proc",
-            "--size",
-            str(SANDBOX_TMPFS_MAX_BYTES),
-            "--tmpfs",
-            "/tmp",
+            *_sandbox_tmpfs_args(bwrap_bin, self.uid),
             "--chdir",
             "/work",
             "--setenv",
@@ -4645,22 +4677,7 @@ class Agy:
         raise Failure(503)
 
     def launch_args(self, uid):
-        return [
-            "ip",
-            "netns",
-            "exec",
-            self.namespace,
-            "setpriv",
-            "--reuid",
-            str(uid),
-            "--regid",
-            str(uid),
-            "--clear-groups",
-            "--no-new-privs",
-            "--inh-caps=-all",
-            "--ambient-caps=-all",
-            "--bounding-set=-all",
-        ]
+        return ["ip", "netns", "exec", self.namespace, *_sandbox_setpriv_args(uid)]
 
     def alive(self):
         relay = getattr(self, "egress_relay", None)
@@ -6761,16 +6778,7 @@ class CragDaemonShard:
 
         bwrap_bin = resolve_bwrap_argv0(host_root=active_host_root())
         argv = [
-            "setpriv",
-            "--reuid",
-            str(self.uid),
-            "--regid",
-            str(self.uid),
-            "--clear-groups",
-            "--no-new-privs",
-            "--inh-caps=-all",
-            "--ambient-caps=-all",
-            "--bounding-set=-all",
+            *_sandbox_setpriv_args(self.uid),
             bwrap_bin,
             "--unshare-pid",
             "--unshare-ipc",
@@ -6814,10 +6822,7 @@ class CragDaemonShard:
             "/dev",
             "--proc",
             "/proc",
-            "--size",
-            str(SANDBOX_TMPFS_MAX_BYTES),
-            "--tmpfs",
-            "/tmp",
+            *_sandbox_tmpfs_args(bwrap_bin, self.uid),
             "--dir",
             "/tmp/craggemini",
             "--bind",
@@ -8856,9 +8861,11 @@ class Host:
             host_root=host_root
         ):
             return "gemini_sandbox_apparmor_restricted"
-        argv = _sandbox_probe_command(self.uid_base)
         try:
+            argv = _sandbox_probe_command(self.uid_base)
             rc, stderr_bytes = _run_bounded_probe(argv)
+        except Failure as err:
+            return err.code
         except OSError:
             return "gemini_sandbox_unavailable"
         if rc == 0:
