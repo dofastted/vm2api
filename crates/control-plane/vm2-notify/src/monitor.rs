@@ -140,7 +140,7 @@ pub fn build_operational_snapshot(
         );
     }
     for e in &inp.gemini_envs {
-        let c = classify_gemini_env(&e.env, e.restriction.as_ref(), day_start_ms);
+        let c = classify_gemini_env(&e.env, &e.live_node);
         let mut with_p = e.env.as_object().cloned().unwrap_or_default();
         with_p.insert("platform".into(), json!("google"));
         let plan = resolve_account_plan_label(&Value::Object(with_p));
@@ -151,16 +151,7 @@ pub fn build_operational_snapshot(
             .map(|x| to_js_string(Some(x)).trim().to_owned())
             .filter(|s| !s.is_empty());
         let issue_at = if c.is_invalid || c.is_revoked {
-            let mut m = e.env.as_object().cloned().unwrap_or_default();
-            m.insert(
-                "restriction".into(),
-                e.restriction
-                    .as_ref()
-                    .and_then(|r| r.get("restriction"))
-                    .cloned()
-                    .unwrap_or(Value::Null),
-            );
-            resolve_account_issue_at(&Value::Object(m))
+            resolve_account_issue_at(&e.env)
         } else {
             None
         };

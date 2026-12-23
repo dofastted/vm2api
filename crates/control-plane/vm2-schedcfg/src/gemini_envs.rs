@@ -4,9 +4,7 @@
 //! prefs. Only the fields those two readers (and the drift check) use are produced, in Node's
 //! order, plus the identity fields; a slot-registry identity is not consulted (no registry in
 //! vm2d's Gemini path yet, see DIFFERENCES.md TOPO-05). `turn_egress_digest` (:4059, sha256 of the
-//! bound egress IP) is not produced: no scheduler-runtime reader. A JS `undefined` property
-//! (`proxy_id`, a deterministic pref fault without `unschedulable_reason`) is an absent key, the
-//! way `JSON.stringify` drops it.
+//! bound egress IP) is not produced: no scheduler-runtime reader.
 
 use crate::js::{Js, coalesce, is_nullish, or, prop, to_js_string, truthy};
 use serde_json::{Map, Value, json};
@@ -26,7 +24,7 @@ const MAX_CONCURRENCY: f64 = 64.0;
 const DEFAULT_GEMINI_WEIGHT: i64 = 10;
 /// `GEMINI_HARD_DOWN_STATUSES` (:3916).
 const HARD_DOWN: &[&str] = &["stopped", "dead", "error", "disabled"];
-/// `GEMINI_BLOCKING_ACCOUNT_ERROR_CODES` (gemini/slot-prefs.mjs:122).
+
 fn normalize_concurrency(v: Js<'_>, fallback: Option<f64>, max: f64) -> f64 {
     let ok = |x: f64| x.fract() == 0.0 && (1.0..=max).contains(&x) && x.abs() < 9.0e15;
     if let Some(x) = v.and_then(Value::as_f64).filter(|x| ok(*x)) {
@@ -250,37 +248,29 @@ pub fn list_environments(raw_envs: &[Value], ctx: &ProjectCtx<'_>) -> Vec<Value>
             .map(|s| js_trim(s).to_lowercase())
             .unwrap_or_default();
         let disabled = !crate::gemini::env_enabled(env);
-        let hard_down = disabled || HARD_DOWN.contains(&status.as_str());
-        let oauth_issue = auth_method == "oauth" && ctx.oauth_runtime_issue;
-        let healthy = !hard_down
-            && !oauth_issue
-            && env.get("auth_state").and_then(Value::as_str) == Some("authorized")
-            && env.get("oauth_imported") != Some(&Value::Bool(true))
-            && env.get("models_discovered") == Some(&Value::Bool(true))
-            && !models.is_empty();
+        // Only operator and host prerequisites belong here. An empty model list
+        // would otherwise be a wildcard. The engine applies credential health.
         let auth_state = env.get("auth_state");
-        let health_reason: Value = if disabled {
+        let reason = if disabled {
             json!("disabled")
-        } else if hard_down {
+        } else if HARD_DOWN.contains(&status.as_str()) {
             json!(format!("env_{status}"))
-        } else if oauth_issue {
-            json!("oauth_runtime_issue")
-        } else if healthy {
-            Value::Null
-        } else if truthy(auth_state) && auth_state.and_then(Value::as_str) != Some("authorized") {
-            json!(format!("auth_{}", to_js_string(auth_state)))
         } else if env.get("oauth_imported") == Some(&Value::Bool(true)) {
             json!("oauth_imported")
-        } else {
-            json!("env_not_ready")
-        };
-        let pref_off = prop(pref_ref, "schedulable") == Some(&Value::Bool(false));
-        let schedulable = healthy && !pref_off;
-        let reason = Some(if pref_off {
+        } else if truthy(auth_state) && auth_state.and_then(Value::as_str) != Some("authorized") {
+            json!(format!("auth_{}", to_js_string(auth_state)))
+        } else if prop(pref_ref, "schedulable") == Some(&Value::Bool(false)) {
             json!("manual_off")
+        } else if auth_method == "oauth" && ctx.oauth_runtime_issue {
+            json!("oauth_runtime_issue")
+        } else if !truthy(auth_state)
+            || env.get("models_discovered") != Some(&Value::Bool(true))
+            || models.is_empty()
+        {
+            json!("env_not_ready")
         } else {
-            health_reason.clone()
-        });
+            Value::Null
+        };
         let first = |a: &[Js<'_>]| -> Value {
             a.iter()
                 .find(|v| truthy(**v))
@@ -405,13 +395,8 @@ pub fn list_environments(raw_envs: &[Value], ctx: &ProjectCtx<'_>) -> Vec<Value>
             project_gemini_quota_account(env.get("account")),
         );
         m.insert("enabled".into(), json!(!disabled));
-        m.insert("healthy".into(), json!(healthy));
-        m.insert("health_reason".into(), health_reason);
-        m.insert("runtime_unschedulable_reason".into(), Value::Null);
-        m.insert("schedulable".into(), json!(schedulable));
-        if let Some(r) = reason {
-            m.insert("unschedulable_reason".into(), r);
-        }
+        m.insert("schedulable".into(), json!(reason.is_null()));
+        m.insert("unschedulable_reason".into(), reason);
         m.insert("proxy_ready".into(), json!(proxy_ready));
         m.insert("license_ok".into(), json!(lic));
         for k in ["kernel_busy", "memory_pressure", "circuit_open"] {
@@ -470,24 +455,27 @@ mod gemini_env_tests {
 
     #[test]
     fn legacy_authorized_environment_without_onboarding_stays_schedulable() {
-        let out = project(&[env("gemini-legacy", None)]);
-        assert_eq!(out[0]["healthy"], json!(true));
+        let mut unverified = env("gemini-unverified", None);
+        unverified["auth_state"] = json!("unverified");
+        let out = project(&[env("gemini-legacy", None), unverified]);
+        assert!(out[0].get("healthy").is_none());
         assert_eq!(out[0]["schedulable"], json!(true));
+        let telemetry = crate::telemetry::gemini_update(&out[1], None).unwrap();
+        assert_eq!(telemetry["schedulable"], false);
+        assert_eq!(telemetry["unschedulable_reason"], "auth_unverified");
     }
 
     #[test]
     fn onboarding_and_account_metadata_are_not_admission_verdicts() {
         let mut env = env("g1", Some(json!({"status":"failed"})));
         env["account"] = json!({"state":"reauth_required","eligibility":"ineligible"});
-        let projected = project(&[env]);
+        let mut projected = project(&[env]);
         assert_eq!(projected[0]["schedulable"], true);
-        let telemetry = crate::telemetry::gemini_update(
-            &projected[0],
-            &crate::telemetry::is_transient_gemini_reason,
-            None,
-        )
-        .unwrap();
+        projected[0]["healthy"] = json!(false);
+        projected[0]["health_reason"] = json!("account_ineligible");
+        let telemetry = crate::telemetry::gemini_update(&projected[0], None).unwrap();
         assert_eq!(telemetry["schedulable"], true);
+        assert!(telemetry["unschedulable_reason"].is_null());
     }
 
     #[test]
