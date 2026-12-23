@@ -1760,7 +1760,8 @@ impl FailoverRunner {
                         .as_deref()
                         .filter(|s| !s.is_empty())
                         .or_else(|| {
-                            (!pre_input.api_key.id.is_empty()).then_some(pre_input.api_key.id.as_str())
+                            (!pre_input.api_key.id.is_empty())
+                                .then_some(pre_input.api_key.id.as_str())
                         });
                     if let Some(key) = loop_key {
                         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -2305,9 +2306,8 @@ pub(super) fn classify_refusal_kind(message: &str) -> &'static str {
 /// Returns `Some(hits)` when an operator loop-amplification warning should be emitted
 /// (at 10 hits, and every 50 hits thereafter).
 pub(super) fn record_refusal_loop_hit(key: &str, now_ms: i64) -> Option<u32> {
-    let mutex = REFUSAL_LOOP_TRACKER.get_or_init(|| {
-        std::sync::Mutex::new(std::collections::HashMap::new())
-    });
+    let mutex = REFUSAL_LOOP_TRACKER
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut map = mutex.lock().ok()?;
     if map.len() >= REFUSAL_LOOP_MAX_ENTRIES {
         map.retain(|_, (start_ms, _)| now_ms.saturating_sub(*start_ms) < REFUSAL_LOOP_WINDOW_MS);
@@ -2381,7 +2381,10 @@ mod tests {
             classify_refusal_kind("命中拒答防护：当前提示词与曾被拒答的内容相似（相似度 100%）。"),
             "similar"
         );
-        assert_eq!(classify_refusal_kind("此会话已封禁，请开启新会话。"), "session");
+        assert_eq!(
+            classify_refusal_kind("此会话已封禁，请开启新会话。"),
+            "session"
+        );
         assert_eq!(classify_refusal_kind("该设备此前已被封禁。"), "device");
         assert_eq!(
             classify_refusal_kind("当前提示词包含曾被拒答的攻击片段，请修改后再试。"),

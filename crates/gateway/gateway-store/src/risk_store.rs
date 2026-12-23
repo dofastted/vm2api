@@ -1504,10 +1504,7 @@ impl RiskDataStore for RiskSnapshotStore {
             .await
             .map_err(|e| StoreError::Database(e.to_string()))?;
         let n = client
-            .execute(
-                "DELETE FROM refusal_guards WHERE fingerprint = $1",
-                &[&fp],
-            )
+            .execute("DELETE FROM refusal_guards WHERE fingerprint = $1", &[&fp])
             .await
             .map_err(|e| StoreError::Database(e.to_string()))?;
         drop(client);

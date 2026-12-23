@@ -1327,8 +1327,9 @@ impl UnifiedPreDispatchGate {
             input.error_message.to_owned()
         };
 
-        let guard_fingerprint =
-            Some(crate::vm2_engine::compute_refusal_guard_fingerprint(input.inbound_json));
+        let guard_fingerprint = Some(crate::vm2_engine::compute_refusal_guard_fingerprint(
+            input.inbound_json,
+        ));
         let now_ms = Utc::now().timestamp_millis().max(0) as u64;
         self.auto_backfill.submit_learn_event(RefusalLearnEvent {
             request_id: input.request_id.to_owned(),
