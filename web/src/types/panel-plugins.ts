@@ -120,6 +120,10 @@ export type ClaudeTranslationConfig = {
   /** `forward`: send the original text when the translation fails; `reject`: fail the request. */
   on_failure: 'forward' | 'reject'
   model: string
+  /** Root of a custom translation endpoint (empty = the built-in DeepSeek one). */
+  api_base: string
+  /** Wire protocol of the endpoint: `openai` (`/chat/completions`) or `anthropic` (`/v1/messages`). */
+  protocol: 'openai' | 'anthropic'
   timeout_ms: number
   adaptive_prompt: boolean
   split_prompt: boolean

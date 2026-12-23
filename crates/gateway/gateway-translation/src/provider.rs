@@ -18,12 +18,13 @@ use vm2_jscompat::string::{self, JsString};
 
 use crate::budget::{Budget, Piece, remaining_ms};
 use crate::cancel::{Cancel, now_ms};
-use crate::config::{Mode, TranslationConfig};
+use crate::config::{Mode, Protocol, TranslationConfig};
 use crate::engine::Meta;
 use crate::error::TranslationError;
 use crate::prompt::{EN_PROHIBITION, Validator, ZH_PROHIBITION};
 use crate::protect;
 
+/// The built-in provider: DeepSeek's OpenAI-compatible chat completions.
 pub const ENDPOINT: &str = "https://api.deepseek.com/chat/completions";
 /// `max_tokens` of every request.
 const MAX_TOKENS: f64 = 8192.0;
@@ -71,27 +72,83 @@ pub struct Body {
     pub text: JsString,
 }
 
+/// Where and how the request is served: the URL plus the wire protocol that shapes both the
+/// body and the response. [`Endpoint::builtin`] keeps the built-in DeepSeek call byte-for-byte.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Endpoint {
+    pub url: String,
+    pub protocol: Protocol,
+}
+
+impl Endpoint {
+    /// The built-in DeepSeek endpoint.
+    pub fn builtin() -> Self {
+        Self {
+            url: ENDPOINT.to_owned(),
+            protocol: Protocol::Openai,
+        }
+    }
+
+    /// A custom base (already validated as scheme://host[:port]) joined with the protocol's
+    /// path. Trailing slashes on the base are tolerated.
+    pub fn custom(api_base: &str, protocol: Protocol) -> Self {
+        let path = match protocol {
+            Protocol::Openai => "/chat/completions",
+            Protocol::Anthropic => "/v1/messages",
+        };
+        Self {
+            url: format!("{}{}", api_base.trim_end_matches('/'), path),
+            protocol,
+        }
+    }
+
+    /// The endpoint of a configuration: the built-in one while `api_base` is empty.
+    pub fn of(config: &TranslationConfig) -> Self {
+        if config.api_base.is_empty() {
+            Endpoint::builtin()
+        } else {
+            Endpoint::custom(&config.api_base, config.protocol)
+        }
+    }
+}
+
 impl Body {
-    /// The request as the provider API expects it.
-    pub fn to_json(&self) -> Value {
-        let mut thinking = Object::new();
-        thinking.set("type", Value::str("disabled"));
-        let mut system = Object::new();
-        system.set("role", Value::str("system"));
-        system.set("content", Value::String(self.instructions.clone()));
-        let mut user = Object::new();
-        user.set("role", Value::str("user"));
-        user.set("content", Value::String(self.text.clone()));
-        let mut body = Object::new();
-        body.set("model", Value::String(string::w(&self.model)));
-        body.set("stream", Value::Bool(false));
-        body.set("thinking", Value::Object(thinking));
-        body.set("max_tokens", Value::Number(MAX_TOKENS));
-        body.set(
-            "messages",
-            Value::Array(vec![Value::Object(system), Value::Object(user)]),
-        );
-        Value::Object(body)
+    /// The request as the endpoint's protocol expects it.
+    pub fn to_json(&self, protocol: Protocol) -> Value {
+        match protocol {
+            Protocol::Openai => {
+                let mut thinking = Object::new();
+                thinking.set("type", Value::str("disabled"));
+                let mut system = Object::new();
+                system.set("role", Value::str("system"));
+                system.set("content", Value::String(self.instructions.clone()));
+                let mut user = Object::new();
+                user.set("role", Value::str("user"));
+                user.set("content", Value::String(self.text.clone()));
+                let mut body = Object::new();
+                body.set("model", Value::String(string::w(&self.model)));
+                body.set("stream", Value::Bool(false));
+                body.set("thinking", Value::Object(thinking));
+                body.set("max_tokens", Value::Number(MAX_TOKENS));
+                body.set(
+                    "messages",
+                    Value::Array(vec![Value::Object(system), Value::Object(user)]),
+                );
+                Value::Object(body)
+            }
+            Protocol::Anthropic => {
+                let mut body = Object::new();
+                body.set("model", Value::String(string::w(&self.model)));
+                body.set("stream", Value::Bool(false));
+                body.set("system", Value::String(self.instructions.clone()));
+                body.set("max_tokens", Value::Number(MAX_TOKENS));
+                let mut user = Object::new();
+                user.set("role", Value::str("user"));
+                user.set("content", Value::String(self.text.clone()));
+                body.set("messages", Value::Array(vec![Value::Object(user)]));
+                Value::Object(body)
+            }
+        }
     }
 }
 
@@ -111,11 +168,11 @@ pub struct Failure {
     pub timed_out: bool,
 }
 
-/// `fetchImpl(ENDPOINT, { method: 'POST', redirect: 'error', … })`. The caller owns the timeout and
+/// `fetchImpl(endpoint, { method: 'POST', redirect: 'error', … })`. The caller owns the timeout and
 /// the cancellation: it drops the future when either fires.
 #[async_trait]
 pub trait Transport: Send + Sync {
-    async fn post(&self, key: &str, body: &Body) -> Result<Answer, Failure>;
+    async fn post(&self, endpoint: &Endpoint, key: &str, body: &Body) -> Result<Answer, Failure>;
 }
 
 /// The production transport over `reqwest`. A redirect is never followed.
@@ -135,17 +192,26 @@ impl HttpTransport {
 
 #[async_trait]
 impl Transport for HttpTransport {
-    async fn post(&self, key: &str, body: &Body) -> Result<Answer, Failure> {
+    async fn post(&self, endpoint: &Endpoint, key: &str, body: &Body) -> Result<Answer, Failure> {
         let transport_failure = || Failure { timed_out: false };
-        let res = self
+        let mut request = self
             .client
-            .post(ENDPOINT)
+            .post(&endpoint.url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header(reqwest::header::AUTHORIZATION, format!("Bearer {key}"))
-            .body(string::utf8(&json::stringify(&body.to_json())))
-            .send()
-            .await
-            .map_err(|_| transport_failure())?;
+            .body(string::utf8(&json::stringify(
+                &body.to_json(endpoint.protocol),
+            )));
+        // The wire protocol decides the auth headers: OpenAI relays take a bearer token,
+        // Anthropic-compatible ones the `x-api-key` pair.
+        request = match endpoint.protocol {
+            Protocol::Openai => {
+                request.header(reqwest::header::AUTHORIZATION, format!("Bearer {key}"))
+            }
+            Protocol::Anthropic => request
+                .header("x-api-key", key)
+                .header("anthropic-version", "2023-06-01"),
+        };
+        let res = request.send().await.map_err(|_| transport_failure())?;
         let status = res.status().as_u16();
         let retry_after = res
             .headers()
@@ -172,7 +238,12 @@ pub struct Offline;
 
 #[async_trait]
 impl Transport for Offline {
-    async fn post(&self, _key: &str, _body: &Body) -> Result<Answer, Failure> {
+    async fn post(
+        &self,
+        _endpoint: &Endpoint,
+        _key: &str,
+        _body: &Body,
+    ) -> Result<Answer, Failure> {
         Err(Failure { timed_out: false })
     }
 }
@@ -204,6 +275,7 @@ pub async fn request(
     if call.key.is_empty() {
         return Err(TranslationError::new("translation_key_missing"));
     }
+    let endpoint = Endpoint::of(config);
     let body = Body {
         model: config.model.clone(),
         instructions: instructions(call.mode, meta.validator),
@@ -230,7 +302,7 @@ pub async fn request(
             _ = cancel.cancelled() => return Err(cancelled()),
             answer = tokio::time::timeout(
                 Duration::from_millis(timeout),
-                transport.post(call.key, &body),
+                transport.post(&endpoint, call.key, &body),
             ) => match answer {
                 Err(_elapsed) => Err(Failure { timed_out: true }),
                 Ok(Err(failure)) => Err(failure),
@@ -259,24 +331,21 @@ pub async fn request(
                 .take()
                 .ok_or_else(|| invalid("translation_response_parse"))?;
             add_tokens(meta, &data);
-            let choice = data
-                .get("choices")
-                .and_then(Value::as_array)
-                .and_then(|choices| choices.first());
-            let finish = choice.and_then(|c| c.get_str("finish_reason"));
-            if finish.is_some_and(|f| string::eq_str(f, "length")) {
-                return Err(invalid("translation_response_truncated"));
-            }
-            if !finish.is_some_and(|f| string::eq_str(f, "stop")) {
-                return Err(invalid("translation_response_parse"));
-            }
-            let content = choice
-                .and_then(|c| c.get("message"))
-                .and_then(|message| message.get("content"))
-                .and_then(Value::as_str)
-                .filter(|content| !string::is_blank(content))
-                .ok_or_else(|| invalid("translation_response_empty"))?;
-            return Ok(string::trim(content).to_vec());
+            // The wire protocol decides where the translation lives in the payload and which
+            // finish marker means it completed.
+            return match read_content(&data, endpoint.protocol) {
+                Answered::Truncated => Err(invalid("translation_response_truncated")),
+                Answered::Unrecognised => Err(invalid("translation_response_parse")),
+                Answered::Empty => Err(invalid("translation_response_empty")),
+                Answered::Text(content) => {
+                    let trimmed = string::trim(&content);
+                    if string::is_blank(trimmed) {
+                        Err(invalid("translation_response_empty"))
+                    } else {
+                        Ok(trimmed.to_vec())
+                    }
+                }
+            };
         }
         if answer.status == 401 || answer.status == 403 {
             return Err(TranslationError::new("translation_auth"));
@@ -293,12 +362,17 @@ pub async fn request(
     }
 }
 
-/// `Number(data?.usage?.prompt_tokens) || 0`, summed over every attempt.
+/// `Number(data?.usage?.prompt_tokens) || 0`, summed over every attempt. Anthropic names its
+/// usage fields `input_tokens`/`output_tokens` where OpenAI says `prompt_tokens`/
+/// `completion_tokens`; a custom endpoint may report either shape, so both are read and
+/// whichever is present wins.
 fn add_tokens(meta: &Meta, data: &Value) {
-    let tokens = |field: &str| {
-        let n = data.get("usage").map_or(f64::NAN, |usage| {
-            json::to_number(usage.get(field).unwrap_or(&Value::Null))
-        });
+    let field = |anthropic: &str, openai: &str| {
+        let n = data
+            .get("usage")
+            .and_then(|usage| usage.get(anthropic).or_else(|| usage.get(openai)))
+            .map(json::to_number)
+            .unwrap_or(f64::NAN);
         if n.is_finite() && n > 0.0 {
             n as u64
         } else {
@@ -306,9 +380,82 @@ fn add_tokens(meta: &Meta, data: &Value) {
         }
     };
     meta.input_tokens
-        .fetch_add(tokens("prompt_tokens"), Ordering::Relaxed);
-    meta.output_tokens
-        .fetch_add(tokens("completion_tokens"), Ordering::Relaxed);
+        .fetch_add(field("input_tokens", "prompt_tokens"), Ordering::Relaxed);
+    meta.output_tokens.fetch_add(
+        field("output_tokens", "completion_tokens"),
+        Ordering::Relaxed,
+    );
+}
+
+/// What a successful response carries, protocol-shaped.
+#[derive(Clone, Debug, PartialEq)]
+enum Answered {
+    /// The provider reports the answer was cut short: never use a partial translation.
+    Truncated,
+    /// A well-formed answer with no usable text.
+    Empty,
+    /// The payload is not the shape the protocol promises.
+    Unrecognised,
+    /// The translation.
+    Text(JsString),
+}
+
+/// The translated text of a successful response, protocol-shaped.
+fn read_content(data: &Value, protocol: Protocol) -> Answered {
+    match protocol {
+        Protocol::Openai => {
+            let choice = data
+                .get("choices")
+                .and_then(Value::as_array)
+                .and_then(|choices| choices.first());
+            let finish = choice.and_then(|c| c.get_str("finish_reason"));
+            if finish.is_some_and(|f| string::eq_str(f, "length")) {
+                return Answered::Truncated;
+            }
+            if !finish.is_some_and(|f| string::eq_str(f, "stop")) {
+                // A finish marker the protocol does not promise: the payload is unrecognised.
+                return Answered::Unrecognised;
+            }
+            let content = choice
+                .and_then(|c| c.get("message"))
+                .and_then(|message| message.get("content"))
+                .and_then(Value::as_str);
+            match content {
+                Some(content) if !string::is_blank(content) => Answered::Text(content.to_vec()),
+                // Blank or missing: a well-formed answer with nothing usable.
+                _ => Answered::Empty,
+            }
+        }
+        Protocol::Anthropic => {
+            // A truncated Messages response reports `stop_reason: "max_tokens"`.
+            if data
+                .get_str("stop_reason")
+                .is_some_and(|r| string::eq_str(r, "max_tokens"))
+            {
+                return Answered::Truncated;
+            }
+            if !data
+                .get_str("stop_reason")
+                .is_some_and(|r| string::eq_str(r, "end_turn"))
+            {
+                return Answered::Unrecognised;
+            }
+            let blocks = data.get("content").and_then(Value::as_array);
+            let mut text: JsString = Vec::new();
+            if let Some(blocks) = blocks {
+                for block in blocks {
+                    if let Some(part) = block.get("text").and_then(Value::as_str) {
+                        text.extend_from_slice(part);
+                    }
+                }
+            }
+            if string::is_blank(&text) {
+                Answered::Empty
+            } else {
+                Answered::Text(text)
+            }
+        }
+    }
 }
 
 /// `retry-after` in milliseconds: a number of seconds, or an HTTP date relative to now. `0` when
@@ -489,6 +636,8 @@ pub(crate) mod mock {
 
     #[derive(Clone, Debug)]
     pub(crate) struct Recorded {
+        /// The endpoint the request went to.
+        pub endpoint: Endpoint,
         /// The bearer token of the request.
         pub key: String,
         pub body: Body,
@@ -530,10 +679,16 @@ pub(crate) mod mock {
 
     #[async_trait]
     impl Transport for Mock {
-        async fn post(&self, key: &str, body: &Body) -> Result<Answer, Failure> {
+        async fn post(
+            &self,
+            endpoint: &Endpoint,
+            key: &str,
+            body: &Body,
+        ) -> Result<Answer, Failure> {
             let call = self.calls.lock().len();
             let step = (self.handler.lock())(call, body);
             self.calls.lock().push(Recorded {
+                endpoint: endpoint.clone(),
                 key: key.to_owned(),
                 body: body.clone(),
             });
@@ -625,6 +780,92 @@ mod tests {
     }
 
     #[test]
+    fn a_custom_base_is_joined_with_the_protocol_path() {
+        let openai = Endpoint::custom("http://192.168.99.110:3000/", Protocol::Openai);
+        assert_eq!(openai.url, "http://192.168.99.110:3000/chat/completions");
+        assert_eq!(openai.protocol, Protocol::Openai);
+        let anthropic = Endpoint::custom("https://relay.example.com", Protocol::Anthropic);
+        assert_eq!(anthropic.url, "https://relay.example.com/v1/messages");
+        assert_eq!(anthropic.protocol, Protocol::Anthropic);
+    }
+
+    #[test]
+    fn an_empty_base_keeps_the_builtin_endpoint() {
+        let mut config = TranslationConfig::default();
+        assert_eq!(Endpoint::of(&config).url, ENDPOINT);
+        config.api_base = "https://relay.example.com".to_owned();
+        config.protocol = Protocol::Anthropic;
+        assert_eq!(
+            Endpoint::of(&config).url,
+            "https://relay.example.com/v1/messages"
+        );
+    }
+
+    #[test]
+    fn the_anthropic_request_body_is_what_the_protocol_expects() {
+        let body = Body {
+            model: "claude-haiku-5-5".to_owned(),
+            instructions: string::w("system"),
+            text: string::w("继续"),
+        };
+        assert_eq!(
+            string::lossy(&json::stringify(&body.to_json(Protocol::Anthropic))),
+            r#"{"model":"claude-haiku-5-5","stream":false,"system":"system","max_tokens":8192,"messages":[{"role":"user","content":"继续"}]}"#
+        );
+    }
+
+    /// The translation of an `Answered`, for assertions.
+    fn answered_text(answered: Answered) -> Option<JsString> {
+        match answered {
+            Answered::Text(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// An Anthropic Messages response for `read_content` fixtures.
+    fn messages_answer(stop_reason: &str, texts: &[&str]) -> Value {
+        let mut answer = Object::new();
+        answer.set("stop_reason", Value::str(stop_reason));
+        let blocks: Vec<Value> = texts
+            .iter()
+            .map(|text| {
+                let mut block = Object::new();
+                block.set("type", Value::str("text"));
+                block.set("text", Value::String(string::w(text)));
+                Value::Object(block)
+            })
+            .collect();
+        answer.set("content", Value::Array(blocks));
+        Value::Object(answer)
+    }
+
+    #[test]
+    fn an_anthropic_answer_is_read_from_its_content_blocks() {
+        // end_turn + text blocks: the translation; max_tokens: truncated; other stop reasons
+        // and blank payloads follow the OpenAI semantics.
+        let ok = messages_answer("end_turn", &["Continue ", "working"]);
+        assert_eq!(
+            string::lossy(&answered_text(read_content(&ok, Protocol::Anthropic)).unwrap()),
+            "Continue working"
+        );
+        assert_eq!(
+            read_content(
+                &messages_answer("max_tokens", &["Half"]),
+                Protocol::Anthropic
+            ),
+            Answered::Truncated
+        );
+        assert_eq!(
+            read_content(&messages_answer("refusal", &["No"]), Protocol::Anthropic),
+            Answered::Unrecognised
+        );
+        assert_eq!(
+            read_content(&messages_answer("end_turn", &[" \n "]), Protocol::Anthropic),
+            Answered::Empty
+        );
+    }
+
+    #[test]
     fn the_request_body_is_what_the_provider_expects() {
         let body = Body {
             model: "deepseek-flash".to_owned(),
@@ -632,7 +873,7 @@ mod tests {
             text: string::w("继续"),
         };
         assert_eq!(
-            string::lossy(&json::stringify(&body.to_json())),
+            string::lossy(&json::stringify(&body.to_json(Protocol::Openai))),
             r#"{"model":"deepseek-flash","stream":false,"thinking":{"type":"disabled"},"max_tokens":8192,"messages":[{"role":"system","content":"system"},{"role":"user","content":"继续"}]}"#
         );
     }
