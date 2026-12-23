@@ -320,6 +320,7 @@ pub(super) fn streaming_encode_entry_emits_text_tail_before_tool_use_block() {
         &mut stop_reason,
         &id_map,
         &mut mask_state,
+        None,
     );
     let wire = String::from_utf8(bytes.to_vec()).unwrap();
 

@@ -360,6 +360,55 @@ pub(super) async fn record_usage_and_billing_standalone(
     .await;
 }
 
+fn is_notable_gemini_lineage_telemetry(tel: &Value) -> bool {
+    let Some(obj) = tel.as_object() else {
+        return false;
+    };
+    obj.get("retry_salt").is_some_and(|v| !v.is_null())
+        || obj
+            .get("trailing_tool_ids_isolated")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0)
+        || obj
+            .get("continuation_source")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s == "partial_mismatch")
+        || obj
+            .get("lineage_branched")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || obj
+            .get("fresh_branch_cold_seed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || obj
+            .get("slot_switched")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || obj
+            .get("hop1_state_mismatch_error")
+            .is_some_and(|v| !v.is_null())
+}
+
+fn merge_notable_gemini_lineage_telemetry(
+    existing: Option<String>,
+    diagnostics: &AttemptDiagnostics,
+) -> Option<String> {
+    let Some(tel) = diagnostics.error_details.get("gemini_lineage_telemetry") else {
+        return existing;
+    };
+    if !is_notable_gemini_lineage_telemetry(tel) {
+        return existing;
+    }
+    let mut obj = existing
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    obj.insert("gemini_lineage_telemetry".to_owned(), tel.clone());
+    serde_json::to_string(&Value::Object(obj)).ok()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn record_usage_and_billing_impl(
     engine: Option<&scheduler_core::SchedulerEngine>,
@@ -589,10 +638,12 @@ pub(super) async fn record_usage_and_billing_impl(
                 upstream_type: None,
                 final_state: Some(final_state.to_owned()),
                 error_code: meta.error_code,
-                error_details: meta
-                    .codex_degradation
-                    .as_ref()
-                    .and_then(|obs| obs.merge_into_error_details_json(None)),
+                error_details: merge_notable_gemini_lineage_telemetry(
+                    meta.codex_degradation
+                        .as_ref()
+                        .and_then(|obs| obs.merge_into_error_details_json(None)),
+                    &meta.diagnostics,
+                ),
                 input_tokens: in_tok as i64,
                 output_tokens: out_tok as i64,
                 cache_read_tokens: cache_read as i64,
@@ -1667,6 +1718,13 @@ impl FailoverRunner {
                 "ban_session_id".to_owned(),
                 serde_json::json!(principal.session_id.as_deref()),
             );
+            if let Some(val) = log_ctx
+                .diagnostics
+                .error_details
+                .get("gemini_lineage_telemetry")
+            {
+                details_map.insert("gemini_lineage_telemetry".to_owned(), val.clone());
+            }
             insert_gemini_429_flavour_details(
                 &mut details_map,
                 http_status,

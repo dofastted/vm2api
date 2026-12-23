@@ -436,6 +436,13 @@ export function SummaryTab({
       !isRiskAuditDetailKey(key) &&
       !isCodexDegradedDetailKey(key) &&
       !(
+        key === 'gemini_lineage_telemetry' &&
+        success &&
+        !row.errorMessage &&
+        !row.errorCode &&
+        !row.upstreamType
+      ) &&
+      !(
         key === 'upstream_type' &&
         (row.upstreamType === row.errorDetails?.upstream_type ||
           row.errorCode === row.errorDetails?.upstream_type)

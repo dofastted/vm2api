@@ -22,12 +22,31 @@ use super::{
     advisor_usage_from_iterations_json, append_collected_blocks_to_items,
     apply_persona_hide_to_flat_usage, clear_gemini_continuation_ids,
     collect_response_custom_call_ids, collect_response_namespaced_tools,
-    committed_stream_log_outcome, encode_stream_events, enqueue_client_cancelled_usage_log,
-    finalize_gemini_tool_continuation, flatten_headers_lowercase, flush_stream_tail,
-    is_valid_gemini_conversation_id, json, mpsc, observe_stream_events_for_log, quota_reads,
+    commit_gemini_tool_continuation, committed_stream_log_outcome, encode_stream_events,
+    enqueue_client_cancelled_usage_log, evaluate_gemini_tool_continuation,
+    flatten_headers_lowercase, flush_stream_tail_content, is_valid_gemini_conversation_id, json,
+    mpsc, observe_stream_events_for_log, prepare_stream_terminal_frame, quota_reads,
     record_session_last_message_id, record_usage_and_billing_standalone, session_id_for_log,
     target_channel_via, valid_utf8_prefix_len,
 };
+
+fn mark_gemini_stream_conv_conflicted(
+    record_gemini_lineage: bool,
+    gemini_lineage_store: &GeminiConversationLineageStore,
+    account_id: &str,
+    base_conv_id: Option<&str>,
+    active_conv_id: Option<&str>,
+) {
+    if !record_gemini_lineage {
+        return;
+    }
+    if let (Some(base_cid), Some(active_cid)) = (
+        base_conv_id,
+        active_conv_id.filter(|s| is_valid_gemini_conversation_id(s)),
+    ) {
+        gemini_lineage_store.mark_conv_conflicted(account_id, base_cid, active_cid);
+    }
+}
 
 pub(super) struct RawSseStreamTaskArgs {
     pub(super) stream_inflight: Option<Arc<dyn std::any::Any + Send + Sync>>,
@@ -917,6 +936,7 @@ async fn drain_codex_on_cancel(ctx: CodexCancelDrainCtx<'_>, mut forward_to_down
                     ctx.observed_stop_reason,
                     ctx.id_map,
                     ctx.mask_state,
+                    None,
                 );
                 if forward_to_downstream && !out_bytes.is_empty() {
                     let frozen = out_bytes.freeze();
@@ -973,6 +993,7 @@ async fn drain_codex_on_cancel(ctx: CodexCancelDrainCtx<'_>, mut forward_to_down
                             ctx.observed_stop_reason,
                             ctx.id_map,
                             ctx.mask_state,
+                            None,
                         );
                         if forward_to_downstream && !out_bytes.is_empty() {
                             let frozen = out_bytes.freeze();
@@ -1098,7 +1119,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         codex_degraded_cell,
     } = args;
     let _stream_inflight = stream_inflight;
-    let stream_gemini_lineage_lease = stream_gemini_lineage_lease;
+    let mut stream_gemini_lineage_lease = stream_gemini_lineage_lease;
     let mut up_stream = Some(up_stream);
     let mut inflight_guard = inflight_guard;
     let emit_conv_cancelled = |stream_diagnostics: &AttemptDiagnostics,
@@ -1188,6 +1209,9 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             col.set_usage_iterations(Some(owned));
         }
     }
+    let defer_gemini_terminal_stop =
+        target_channel == TargetChannel::GeminiCrag && !is_gemini_compact;
+    let mut deferred_stop: Option<FlatStreamEvent> = None;
     let first_bytes = encode_stream_events(
         initial_events,
         &mut restorer,
@@ -1200,6 +1224,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         &mut observed_stop_reason,
         &id_map,
         &mut mask_state,
+        defer_gemini_terminal_stop.then_some(&mut deferred_stop),
     );
     let mut limiter_triggered = client_output_limiter
         .as_ref()
@@ -1255,13 +1280,21 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 .await;
             }
             if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
+                let meta_cid = decoder
+                    .gemini_provider_result_meta()
+                    .and_then(|m| m.conversation_id.as_deref());
                 clear_gemini_continuation_ids(
                     &gemini_cont_store,
-                    decoder
-                        .gemini_provider_result_meta()
-                        .and_then(|m| m.conversation_id.as_deref()),
+                    meta_cid,
                     outbound_session_clone.as_deref(),
                     &stream_continuation_call_ids,
+                );
+                mark_gemini_stream_conv_conflicted(
+                    record_gemini_lineage,
+                    &gemini_lineage_store,
+                    &acct_id_str,
+                    stream_base_gemini_conv_id.as_deref(),
+                    meta_cid.or(outbound_session_clone.as_deref()),
                 );
             }
             let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
@@ -1358,13 +1391,21 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                     )
                     .await;
                     if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
+                        let meta_cid = decoder
+                            .gemini_provider_result_meta()
+                            .and_then(|m| m.conversation_id.as_deref());
                         clear_gemini_continuation_ids(
                             &gemini_cont_store,
-                            decoder
-                                .gemini_provider_result_meta()
-                                .and_then(|m| m.conversation_id.as_deref()),
+                            meta_cid,
                             outbound_session_clone.as_deref(),
                             &stream_continuation_call_ids,
+                        );
+                        mark_gemini_stream_conv_conflicted(
+                            record_gemini_lineage,
+                            &gemini_lineage_store,
+                            &acct_id_str,
+                            stream_base_gemini_conv_id.as_deref(),
+                            meta_cid.or(outbound_session_clone.as_deref()),
                         );
                     }
                     let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
@@ -1470,6 +1511,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         &mut observed_stop_reason,
                         &id_map,
                         &mut mask_state,
+                        defer_gemini_terminal_stop.then_some(&mut deferred_stop),
                     );
                     limiter_triggered = client_output_limiter
                         .as_ref()
@@ -1526,13 +1568,21 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                             }
                             up_stream.take();
                             if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
+                                let meta_cid = decoder
+                                    .gemini_provider_result_meta()
+                                    .and_then(|m| m.conversation_id.as_deref());
                                 clear_gemini_continuation_ids(
                                     &gemini_cont_store,
-                                    decoder
-                                        .gemini_provider_result_meta()
-                                        .and_then(|m| m.conversation_id.as_deref()),
+                                    meta_cid,
                                     outbound_session_clone.as_deref(),
                                     &stream_continuation_call_ids,
+                                );
+                                mark_gemini_stream_conv_conflicted(
+                                    record_gemini_lineage,
+                                    &gemini_lineage_store,
+                                    &acct_id_str,
+                                    stream_base_gemini_conv_id.as_deref(),
+                                    meta_cid.or(outbound_session_clone.as_deref()),
                                 );
                             }
                             let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
@@ -1582,7 +1632,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     }
 
     if limiter_triggered {
-        if flush_stream_tail(
+        if flush_stream_tail_content(
             &tx,
             Vec::new(),
             &mut restorer,
@@ -1594,13 +1644,31 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             &mut saw_refusal,
             &mut observed_stop_reason,
             &id_map,
-            false,
             debug_resp_tap.as_mut(),
             &mut mask_state,
+            defer_gemini_terminal_stop.then_some(&mut deferred_stop),
         )
         .await
         .is_err()
         {
+            if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
+                let meta_cid = decoder
+                    .gemini_provider_result_meta()
+                    .and_then(|m| m.conversation_id.as_deref());
+                clear_gemini_continuation_ids(
+                    &gemini_cont_store,
+                    meta_cid,
+                    outbound_session_clone.as_deref(),
+                    &stream_continuation_call_ids,
+                );
+                mark_gemini_stream_conv_conflicted(
+                    record_gemini_lineage,
+                    &gemini_lineage_store,
+                    &acct_id_str,
+                    stream_base_gemini_conv_id.as_deref(),
+                    meta_cid.or(outbound_session_clone.as_deref()),
+                );
+            }
             let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
             let mut cancel_usage = mask_state.raw_usage;
             if usage.output_tokens.is_some() {
@@ -1675,7 +1743,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             &mut observed_stop_reason,
             &mut stream_error,
         );
-        if flush_stream_tail(
+        if flush_stream_tail_content(
             &tx,
             tail_evs,
             &mut restorer,
@@ -1687,13 +1755,31 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             &mut saw_refusal,
             &mut observed_stop_reason,
             &id_map,
-            truncated,
             debug_resp_tap.as_mut(),
             &mut mask_state,
+            defer_gemini_terminal_stop.then_some(&mut deferred_stop),
         )
         .await
         .is_err()
         {
+            if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
+                let meta_cid = decoder
+                    .gemini_provider_result_meta()
+                    .and_then(|m| m.conversation_id.as_deref());
+                clear_gemini_continuation_ids(
+                    &gemini_cont_store,
+                    meta_cid,
+                    outbound_session_clone.as_deref(),
+                    &stream_continuation_call_ids,
+                );
+                mark_gemini_stream_conv_conflicted(
+                    record_gemini_lineage,
+                    &gemini_lineage_store,
+                    &acct_id_str,
+                    stream_base_gemini_conv_id.as_deref(),
+                    meta_cid.or(outbound_session_clone.as_deref()),
+                );
+            }
             let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
             let cancel_up_tier = decoder
                 .upstream_service_tier()
@@ -1736,54 +1822,161 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         .and_then(|m| m.conversation_id.as_deref())
         .and_then(|s| session_id_for_log(Some(s)))
         .or(outbound_session_clone);
-    if !truncated && !saw_error_event && !limiter_triggered {
-        if let Some(col) = collector {
-            if let Ok(collected) = col.finish() {
-                if record_gemini_lineage {
-                    if let (Some(base_cid), Some(active_cid)) = (
-                        stream_base_gemini_conv_id.as_deref(),
-                        effective_outbound_session
-                            .as_deref()
-                            .filter(|s| is_valid_gemini_conversation_id(s)),
-                    ) {
-                        gemini_lineage_store.record_settled_turn(
-                            &acct_id_str,
-                            base_cid,
-                            active_cid,
-                            &base_items,
-                            &collected.blocks,
-                            decoder.gemini_observed_tool_calls(),
+    let collected_opt = if !truncated && !saw_error_event && !limiter_triggered {
+        collector.take().and_then(|col| col.finish().ok())
+    } else {
+        None
+    };
+    let gemini_log_action = if truncated || saw_error_event {
+        if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
+            clear_gemini_continuation_ids(
+                &gemini_cont_store,
+                decoder
+                    .gemini_provider_result_meta()
+                    .and_then(|m| m.conversation_id.as_deref()),
+                effective_outbound_session.as_deref(),
+                &stream_continuation_call_ids,
+            );
+            mark_gemini_stream_conv_conflicted(
+                record_gemini_lineage,
+                &gemini_lineage_store,
+                &acct_id_str,
+                stream_base_gemini_conv_id.as_deref(),
+                effective_outbound_session.as_deref(),
+            );
+        }
+        stream_gemini_lineage_lease.take();
+        GeminiTurnLogAction::Normal
+    } else {
+        let plan = evaluate_gemini_tool_continuation(
+            &gemini_cont_store,
+            target_channel,
+            is_gemini_compact,
+            &acct_id_str,
+            ctx_clone.request_id.as_str(),
+            Some(stream_session_id_for_cont.as_str()),
+            effective_outbound_session.as_deref(),
+            stream_continuation_binding.as_ref(),
+            &stream_continuation_call_ids,
+            stream_trailing_tool_result_count,
+            stream_has_trailing_tool_results,
+            decoder.gemini_provider_result_meta(),
+            decoder.gemini_observed_tool_calls(),
+            &usage,
+        );
+        // Reserve downstream channel capacity BEFORE committing continuation or lineage state.
+        // While awaiting capacity, `stream_gemini_lineage_lease` stays held and neither store
+        // exposes uncommitted state; once reserved, commit + lease release + terminal send run
+        // synchronously with no `.await` in between, eliminating both settlement races.
+        let terminal_frame = prepare_stream_terminal_frame(
+            deferred_stop.take(),
+            encoder.as_mut(),
+            truncated,
+            saw_error_event,
+        );
+        let terminal_permit = if terminal_frame.is_some() {
+            match tx.reserve().await {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
+                        clear_gemini_continuation_ids(
+                            &gemini_cont_store,
                             decoder
                                 .gemini_provider_result_meta()
-                                .is_some_and(|m| m.awaiting_tool_results),
+                                .and_then(|m| m.conversation_id.as_deref()),
+                            effective_outbound_session.as_deref(),
+                            &stream_continuation_call_ids,
                         );
                     }
-                }
-                if record_prev {
-                    let mut full_items = base_items;
-                    append_collected_blocks_to_items(&mut full_items, &collected.blocks);
-                    let full_custom_ids = collect_response_custom_call_ids(
-                        &base_custom_call_ids,
-                        &stream_custom_tool_names,
-                        &collected,
+                    mark_gemini_stream_conv_conflicted(
+                        record_gemini_lineage,
+                        &gemini_lineage_store,
+                        &acct_id_str,
+                        stream_base_gemini_conv_id.as_deref(),
+                        effective_outbound_session.as_deref(),
                     );
-                    let full_namespaced_tools =
-                        collect_response_namespaced_tools(&stream_namespaced_tools, &collected);
-                    prev_store.record_turn_with_metadata(
-                        gateway_proto::wire::openai_responses::responses_wire_id(
-                            &collected.message_id,
-                        ),
-                        base_dirs,
-                        full_items,
-                        base_tools,
-                        full_custom_ids,
-                        stream_custom_tool_names,
-                        full_namespaced_tools,
-                        response_metadata,
-                        history_complete,
-                    );
+                    stream_gemini_lineage_lease.take();
+                    let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
+                    return;
                 }
             }
+        } else if tx.is_closed() {
+            if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
+                clear_gemini_continuation_ids(
+                    &gemini_cont_store,
+                    decoder
+                        .gemini_provider_result_meta()
+                        .and_then(|m| m.conversation_id.as_deref()),
+                    effective_outbound_session.as_deref(),
+                    &stream_continuation_call_ids,
+                );
+            }
+            mark_gemini_stream_conv_conflicted(
+                record_gemini_lineage,
+                &gemini_lineage_store,
+                &acct_id_str,
+                stream_base_gemini_conv_id.as_deref(),
+                effective_outbound_session.as_deref(),
+            );
+            stream_gemini_lineage_lease.take();
+            let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
+            return;
+        } else {
+            None
+        };
+        commit_gemini_tool_continuation(&gemini_cont_store, plan.store_update);
+        if record_gemini_lineage {
+            if let (Some(collected), Some(base_cid), Some(active_cid)) = (
+                collected_opt.as_ref(),
+                stream_base_gemini_conv_id.as_deref(),
+                effective_outbound_session
+                    .as_deref()
+                    .filter(|s| is_valid_gemini_conversation_id(s)),
+            ) {
+                gemini_lineage_store.record_settled_turn(
+                    &acct_id_str,
+                    base_cid,
+                    active_cid,
+                    &base_items,
+                    &collected.blocks,
+                    decoder.gemini_observed_tool_calls(),
+                    decoder
+                        .gemini_provider_result_meta()
+                        .is_some_and(|m| m.awaiting_tool_results),
+                );
+            }
+        }
+        stream_gemini_lineage_lease.take();
+        if let (Some(permit), Some(frozen)) = (terminal_permit, terminal_frame) {
+            if let Some(tap) = debug_resp_tap.as_mut() {
+                tap.push_bytes(&frozen);
+            }
+            permit.send(frozen);
+        }
+        plan.action
+    };
+    if record_prev {
+        if let Some(collected) = collected_opt {
+            let mut full_items = base_items;
+            append_collected_blocks_to_items(&mut full_items, &collected.blocks);
+            let full_custom_ids = collect_response_custom_call_ids(
+                &base_custom_call_ids,
+                &stream_custom_tool_names,
+                &collected,
+            );
+            let full_namespaced_tools =
+                collect_response_namespaced_tools(&stream_namespaced_tools, &collected);
+            prev_store.record_turn_with_metadata(
+                gateway_proto::wire::openai_responses::responses_wire_id(&collected.message_id),
+                base_dirs,
+                full_items,
+                base_tools,
+                full_custom_ids,
+                stream_custom_tool_names,
+                full_namespaced_tools,
+                response_metadata,
+                history_complete,
+            );
         }
     }
     drop(stream_gemini_lineage_lease);
@@ -1899,36 +2092,6 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         transport_error,
         stream_error_code.as_deref(),
     );
-    let gemini_log_action = if truncated || saw_error_event {
-        if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
-            clear_gemini_continuation_ids(
-                &gemini_cont_store,
-                decoder
-                    .gemini_provider_result_meta()
-                    .and_then(|m| m.conversation_id.as_deref()),
-                effective_outbound_session.as_deref(),
-                &stream_continuation_call_ids,
-            );
-        }
-        GeminiTurnLogAction::Normal
-    } else {
-        finalize_gemini_tool_continuation(
-            &gemini_cont_store,
-            target_channel,
-            is_gemini_compact,
-            &acct_id_str,
-            ctx_clone.request_id.as_str(),
-            Some(stream_session_id_for_cont.as_str()),
-            effective_outbound_session.as_deref(),
-            stream_continuation_binding.as_ref(),
-            &stream_continuation_call_ids,
-            stream_trailing_tool_result_count,
-            stream_has_trailing_tool_results,
-            decoder.gemini_provider_result_meta(),
-            decoder.gemini_observed_tool_calls(),
-            &usage,
-        )
-    };
     if target_channel == TargetChannel::GeminiCrag
         && !stream_is_ephemeral_probe
         && !is_gemini_compact
