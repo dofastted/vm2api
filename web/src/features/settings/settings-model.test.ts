@@ -591,6 +591,29 @@ describe('plan capacity', () => {
     expect(currentPreset(docs, {}, 'google')).toBe('custom')
   })
 
+  it('leaves the overflow column alone when switching presets', () => {
+    const row = (n: number, sticky_overflow: number) => ({
+      openai_plus: plan(n, { sticky_overflow }),
+    })
+    const docs = docsOf({
+      capacity_defaults: row(3, 0),
+      capacity_presets: {
+        openai: { standard: row(3, 1), high_concurrency: row(6, 1) },
+      },
+    })
+    const overflow = 'capacity_defaults.openai_plus.sticky_overflow'
+    // 已保存的 0 不算自定义，切换后也还是 0。
+    expect(currentPreset(docs, {}, 'openai')).toBe('standard')
+    const high = withPreset({}, docs, 'openai', 'high_concurrency')
+    expect(currentPreset(docs, high, 'openai')).toBe('high_concurrency')
+    expect(
+      buildRequests(docs, high, 'openai').capacity?.capacity_defaults
+    ).toEqual(row(6, 0))
+    // 还没保存的改动也留着。
+    const edited = edit(docs, 'openai', { [overflow]: 4 })
+    expect(withPreset(edited, docs, 'openai', 'standard')).toEqual(edited)
+  })
+
   it('reports what applying to accounts really did', () => {
     expect(
       applySummary('openai', { updated: 3, skipped: 1, failed: 0 })
