@@ -137,8 +137,7 @@ pub struct GatewayHttpState {
     pub runtime_meta: Arc<GatewayRuntimeMeta>,
     /// Route ownership manifest: classifies every request that reaches the fallback (observe only).
     pub route_ownership: Arc<RouteOwnership>,
-    /// Optional in-process Rust control plane (mounted only when at least one control-plane
-    /// route group is assigned to `rust` via `KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_*`).
+    /// Optional in-process Rust control plane.
     pub control_plane: Option<Arc<ControlPlaneRuntime>>,
 }
 
@@ -441,7 +440,7 @@ async fn handle_gateway_request(
     }
 
     // 4. WebSocket Upgrade: native Rust `/v1/responses` when Codex/API dataplane is enabled,
-    //    native Rust control-plane terminal/desktop/shell WS when its route group is `rust`,
+    //    native Rust control-plane terminal/desktop/shell WS,
     //    otherwise a 404.
     if is_websocket_upgrade(req.headers()) {
         if (path == "/v1/responses" || path == "/responses")
@@ -503,9 +502,7 @@ async fn handle_gateway_request(
     //      `web/dist`) dispatched strictly according to `RouteOwnership`
     //      (`KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_<GROUP>`).
     if let Some(cp) = state.control_plane.as_ref() {
-        if (path == "/api/integration" || path.starts_with("/api/integration/"))
-            && state.route_ownership.owner_of("integration") == crate::route_manifest::Owner::Rust
-        {
+        if path == "/api/integration" || path.starts_with("/api/integration/") {
             let _inflight = inflight;
             return cp.dispatch_integration(req).await;
         }
