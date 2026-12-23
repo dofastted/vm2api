@@ -1020,12 +1020,25 @@ export function VirtualizedLogsTable({
   const pollingFallbackRef = useRef(pollingFallback)
   pollingFallbackRef.current = pollingFallback
   const [resizingCol, setResizingCol] = useState<LogsColumnId | null>(null)
+  const [draftColumnWidths, setDraftColumnWidths] =
+    useState<LogsColumnWidths | null>(null)
   const resizeCleanupRef = useRef<(() => void) | null>(null)
+  const liveShiftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const clearLiveShifting = useCallback(() => {
+    if (liveShiftTimerRef.current !== null) {
+      clearTimeout(liveShiftTimerRef.current)
+      liveShiftTimerRef.current = null
+    }
+    if (tableRootRef.current) {
+      delete tableRootRef.current.dataset.liveShifting
+    }
+  }, [])
   useEffect(() => {
     return () => {
       resizeCleanupRef.current?.()
+      clearLiveShifting()
     }
-  }, [])
+  }, [clearLiveShifting])
   const [timeMode, setTimeMode] = useState<'relative' | 'absolute'>(
     readTimeMode
   )
@@ -1176,9 +1189,14 @@ export function VirtualizedLogsTable({
     },
     [parentRef, onScrollElementChange]
   )
+  const handleTableScroll = useCallback(() => {
+    clearLiveShifting()
+    handleScroll()
+  }, [clearLiveShifting, handleScroll])
   const virtualizerRef = useRef(rowVirtualizer)
   virtualizerRef.current = rowVirtualizer
   useEffect(() => {
+    clearLiveShifting()
     const rootEl = tableRootRef.current
     if (rootEl) rootEl.dataset.remeasuring = 'true'
     virtualizerRef.current.measure?.()
@@ -1193,7 +1211,7 @@ export function VirtualizedLogsTable({
       cancelAnimationFrame(frame)
       if (rootEl) delete rootEl.dataset.remeasuring
     }
-  }, [isMobile, rowHeight])
+  }, [isMobile, rowHeight, clearLiveShifting])
 
   // 实时新行/终态转换动效通过 DOM 属性直接写入，不走 React state，避免整表重渲。
   useEffect(() => {
@@ -1201,6 +1219,20 @@ export function VirtualizedLogsTable({
     const activeCleanups = new Map<HTMLElement, () => void>()
     const pendingFrames = new Set<number>()
     const unsubscribe = liveAnimationBus.subscribe((meta) => {
+      if (meta.enteredKeys.length > 0) {
+        if (tableRootRef.current) {
+          tableRootRef.current.dataset.liveShifting = 'true'
+        }
+        if (liveShiftTimerRef.current !== null) {
+          clearTimeout(liveShiftTimerRef.current)
+        }
+        liveShiftTimerRef.current = setTimeout(() => {
+          liveShiftTimerRef.current = null
+          if (tableRootRef.current) {
+            delete tableRootRef.current.dataset.liveShifting
+          }
+        }, 220)
+      }
       const container = parentRef.current
       if (!container || typeof requestAnimationFrame === 'undefined') return
       const kindByKey = new Map<string, string>()
@@ -1252,8 +1284,9 @@ export function VirtualizedLogsTable({
       pendingFrames.clear()
       for (const cleanup of [...activeCleanups.values()]) cleanup()
       activeCleanups.clear()
+      clearLiveShifting()
     }
-  }, [liveAnimationBus, parentRef])
+  }, [liveAnimationBus, parentRef, clearLiveShifting])
 
   // 屏幕阅读器播报「N 条新日志」计数，节流到 >=5s 一次。
   const [liveAnnouncement, setLiveAnnouncement] = useState('')
@@ -1391,18 +1424,20 @@ export function VirtualizedLogsTable({
     [isHidden]
   )
 
+  const effectiveColumnWidths = draftColumnWidths ?? columnWidths
+
   const tableMinWidth = useMemo(
-    () => computeTableMinWidth(visibleCols, columnWidths),
-    [visibleCols, columnWidths]
+    () => computeTableMinWidth(visibleCols, effectiveColumnWidths),
+    [visibleCols, effectiveColumnWidths]
   )
 
   const columnStyles = useMemo(() => {
     const styles = {} as Record<LogsColumnId, CSSProperties>
     for (const col of LOGS_COLUMN_ORDER) {
-      styles[col] = getColumnLayoutStyle(col, columnWidths)
+      styles[col] = getColumnLayoutStyle(col, effectiveColumnWidths)
     }
     return styles
-  }, [columnWidths])
+  }, [effectiveColumnWidths])
 
   const handleResizePointerDown = useCallback(
     (col: LogsColumnId, event: ReactPointerEvent<HTMLDivElement>) => {
@@ -1418,6 +1453,9 @@ export function VirtualizedLogsTable({
         LOGS_COLUMN_SPECS[col].defaultWidth
       const startX = event.clientX
       const pointerId = event.pointerId
+      const baseWidths: LogsColumnWidths = { ...(columnWidths ?? {}) }
+      let latestWidth: number | null = null
+      let rafId: number | null = null
 
       try {
         target.setPointerCapture?.(pointerId)
@@ -1426,18 +1464,34 @@ export function VirtualizedLogsTable({
       }
       setResizingCol(col)
 
+      const flushDraftWidth = () => {
+        rafId = null
+        if (latestWidth === null) return
+        setDraftColumnWidths({ ...baseWidths, [col]: latestWidth })
+      }
+
       const onPointerMove = (moveEvent: PointerEvent) => {
-        const nextWidth = clampColumnWidth(
+        latestWidth = clampColumnWidth(
           col,
           startWidth + (moveEvent.clientX - startX)
         )
-        onColumnWidthChange?.(col, nextWidth)
+        if (typeof requestAnimationFrame === 'undefined') {
+          flushDraftWidth()
+          return
+        }
+        if (rafId === null) {
+          rafId = requestAnimationFrame(flushDraftWidth)
+        }
       }
 
       const cleanup = () => {
         window.removeEventListener('pointermove', onPointerMove)
         window.removeEventListener('pointerup', cleanup)
         window.removeEventListener('pointercancel', cleanup)
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId)
+          rafId = null
+        }
         try {
           if (target.hasPointerCapture?.(pointerId)) {
             target.releasePointerCapture?.(pointerId)
@@ -1445,8 +1499,12 @@ export function VirtualizedLogsTable({
         } catch {
           // ignore
         }
+        setDraftColumnWidths(null)
         setResizingCol(null)
         resizeCleanupRef.current = null
+        if (latestWidth !== null) {
+          onColumnWidthChange?.(col, latestWidth)
+        }
       }
 
       resizeCleanupRef.current = cleanup
@@ -1928,7 +1986,7 @@ export function VirtualizedLogsTable({
                 : 'h-[min(65dvh,600px)] scroll-pb-14 [scrollbar-gutter:stable] overflow-auto overscroll-y-auto sm:h-[600px]',
               bodyClassName
             )}
-            onScroll={handleScroll}
+            onScroll={handleTableScroll}
           >
             {showStickyPendingBanner ? (
               <div className='pointer-events-none sticky top-0 z-20 flex justify-center py-1.5'>
@@ -2009,7 +2067,7 @@ export function VirtualizedLogsTable({
                       isFatalError ? '5xx' : isWarnError ? 'warn' : undefined
                     }
                     className={cn(
-                      'logs-text-body flex cursor-pointer items-center border-b transition-colors outline-none focus-within:bg-accent/50',
+                      'logs-text-body flex cursor-pointer items-center border-b outline-none focus-within:bg-accent/50',
                       inFlight && 'bg-sky-50/40 dark:bg-sky-950/20',
                       isFatalError && 'bg-[color:var(--status-bad-bg)]/35',
                       isWarnError && 'bg-[color:var(--status-warn-bg)]/35',

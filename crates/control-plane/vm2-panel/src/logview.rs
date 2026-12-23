@@ -20,7 +20,7 @@ pub const DEFAULT_VIA: &str = "go-worker-pool";
 pub const THIRD_PARTY_CLIENT_SESSION_ID: &str = "第三方";
 const SESSION_ID_MAX: usize = 200;
 const ATTEMPT_CLOCK_SLACK_MS: f64 = 1000.0;
-const TOOL_CONTINUATIONS_LIKE: &str = "%\"tool_continuations\"%";
+const TOOL_CONTINUATIONS_LIKE: &str = "\"tool_continuations\"";
 
 // ------------------------------------------------------------------------------ JS helpers
 
@@ -702,21 +702,7 @@ pub fn parse_error_details(v: Option<&Value>) -> Value {
     }
 }
 
-/// `parseToolContinuations(recordJson)`.
-pub fn parse_tool_continuations(record_json: &str) -> Vec<Value> {
-    if record_json.is_empty() {
-        return Vec::new();
-    }
-    let Ok(rec) = serde_json::from_str::<Value>(record_json) else {
-        return Vec::new();
-    };
-    let Some(raw) = rec
-        .get("hop_meta")
-        .and_then(|h| h.get("tool_continuations"))
-        .and_then(Value::as_array)
-    else {
-        return Vec::new();
-    };
+fn normalize_tool_continuations_items(raw: &[Value]) -> Vec<Value> {
     let trimmed_str = |v: Option<&Value>| -> Value {
         match v.and_then(Value::as_str).map(js_trim) {
             Some(t) if !t.is_empty() => json!(t),
@@ -748,6 +734,35 @@ pub fn parse_tool_continuations(record_json: &str) -> Vec<Value> {
     out
 }
 
+/// Parse a pre-extracted JSON array string of `hop_meta.tool_continuations`.
+pub fn parse_tool_continuations_array(continuations_json: &str) -> Vec<Value> {
+    if continuations_json.is_empty() {
+        return Vec::new();
+    }
+    let Ok(Value::Array(raw)) = serde_json::from_str::<Value>(continuations_json) else {
+        return Vec::new();
+    };
+    normalize_tool_continuations_items(&raw)
+}
+
+/// `parseToolContinuations(recordJson)`.
+pub fn parse_tool_continuations(record_json: &str) -> Vec<Value> {
+    if record_json.is_empty() {
+        return Vec::new();
+    }
+    let Ok(rec) = serde_json::from_str::<Value>(record_json) else {
+        return Vec::new();
+    };
+    let Some(raw) = rec
+        .get("hop_meta")
+        .and_then(|h| h.get("tool_continuations"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    normalize_tool_continuations_items(raw)
+}
+
 /// `loadToolContinuationsAsync(db, rows)`: only `craggemini` rows; query errors give an empty map.
 pub async fn load_tool_continuations(store: &Store, rows: &[Value]) -> HashMap<String, Vec<Value>> {
     let mut map = HashMap::new();
@@ -765,9 +780,36 @@ pub async fn load_tool_continuations(store: &Store, rows: &[Value]) -> HashMap<S
     let Ok(c) = store.db().heavy().await else {
         return map;
     };
+    const EXTRACT_SQL: &str = "SELECT request_id, \
+        CASE WHEN pg_input_is_valid(record_json, 'jsonb') \
+             THEN (record_json::jsonb #> '{hop_meta,tool_continuations}')::text \
+             ELSE NULL END AS continuations_json \
+        FROM request_log_debug \
+        WHERE request_id = ANY($1::text[]) \
+          AND strpos(record_json, $2) > 0";
+    match c
+        .query(EXTRACT_SQL, &[&ids, &TOOL_CONTINUATIONS_LIKE])
+        .await
+    {
+        Ok(res) => {
+            for r in res {
+                let id: Option<String> = r.try_get("request_id").ok().flatten();
+                let cont: Option<String> = r.try_get("continuations_json").ok().flatten();
+                let list = parse_tool_continuations_array(cont.as_deref().unwrap_or(""));
+                if !list.is_empty() {
+                    map.insert(id.unwrap_or_else(|| "null".into()), list);
+                }
+            }
+            return map;
+        }
+        Err(err) if err.code() == Some(&tokio_postgres::error::SqlState::UNDEFINED_FUNCTION) => {
+            // PostgreSQL < 16 lacks `pg_input_is_valid`; fall back to client-side JSON parsing.
+        }
+        Err(_) => return map,
+    }
     let Ok(res) = c
         .query(
-            "SELECT request_id, record_json FROM request_log_debug WHERE request_id = ANY($1::text[]) AND record_json LIKE $2",
+            "SELECT request_id, record_json FROM request_log_debug WHERE request_id = ANY($1::text[]) AND strpos(record_json, $2) > 0",
             &[&ids, &TOOL_CONTINUATIONS_LIKE],
         )
         .await
@@ -1202,5 +1244,47 @@ mod tests {
                 .any(|s| s["key"] == "codex_degraded" && s["label"] == "模型降级"),
             "specialSettings must include codex_degraded badge: {settings:?}"
         );
+    }
+
+    #[test]
+    fn parse_tool_continuations_array_matches_record_json_and_handles_invalid_inputs() {
+        let array_val = json!([
+            {
+                "request_id": "  req-1  ",
+                "ts": "2026-12-22T00:00:00Z",
+                "duration_ms": 120,
+                "conversation_id": " conv-1 ",
+                "tools": [" read_file ", "", "  ", "bash"]
+            },
+            "not-an-object",
+            {
+                "request_id": "",
+                "ts": null,
+                "duration_ms": null,
+                "conversation_id": "",
+                "tools": "invalid"
+            }
+        ]);
+        let record_val = json!({
+            "hop_meta": {
+                "tool_continuations": array_val
+            },
+            "giant_blob": "x".repeat(4096)
+        });
+        let from_record = parse_tool_continuations(&record_val.to_string());
+        let from_array = parse_tool_continuations_array(&array_val.to_string());
+        assert_eq!(from_array, from_record);
+        assert_eq!(from_array.len(), 2);
+        assert_eq!(from_array[0]["requestId"], "req-1");
+        assert_eq!(from_array[0]["conversationId"], "conv-1");
+        assert_eq!(from_array[0]["durationMs"], 120);
+        assert_eq!(from_array[0]["tools"], json!(["read_file", "bash"]));
+        assert_eq!(from_array[1]["requestId"], Value::Null);
+        assert_eq!(from_array[1]["tools"], json!([]));
+
+        assert!(parse_tool_continuations_array("").is_empty());
+        assert!(parse_tool_continuations_array("{not-json").is_empty());
+        assert!(parse_tool_continuations_array("{\"a\":1}").is_empty());
+        assert!(parse_tool_continuations_array("null").is_empty());
     }
 }
