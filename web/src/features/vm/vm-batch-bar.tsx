@@ -128,7 +128,7 @@ export function VmBatchBar({
           variant='ghost'
           className='h-7 px-2 text-xs'
           disabled={restrictedIds.length === 0}
-          title='勾选当前列表中所有冷却或熔断受限的槽位'
+          title='勾选当前列表中所有冷却、熔断或降智受限的槽位'
           onClick={() => onSelectIds(restrictedIds, 'replace')}
         >
           勾选受限 ({restrictedIds.length})
@@ -168,7 +168,7 @@ export function VmBatchBar({
             title={
               recoverCount === 0
                 ? '已选槽位当前没有冷却或熔断'
-                : `清除 ${recoverCount} 台槽位的冷却与熔断状态`
+                : `解除 ${recoverCount} 台槽位的冷却、熔断或降智受限`
             }
             onClick={() => onTrigger('recover')}
           >
