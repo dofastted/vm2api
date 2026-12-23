@@ -2092,6 +2092,69 @@ fn is_gemini_capacity_or_rate_limit_text(text_lower: &str) -> bool {
         || text_lower.contains("too many requests")
 }
 
+/// ACP process failures carry worker stderr, so auth words in them are not account evidence.
+/// An explicit 401/403 or verification demand from the upstream still is.
+fn is_acp_process_5xx_error(code: u16, raw: &str) -> bool {
+    if code < 500 {
+        return false;
+    }
+    let acp_codes = [
+        "acp_process_failed",
+        "acp_turn_failed",
+        "acp_executor_error",
+        "acp_spawn_failed",
+        "acp_stdio_error",
+        "gemini_inference_invalid_output",
+        // Startup failures append the worker's stderr to their message.
+        "slot_handshake_failed",
+        "agy_spawn_failed",
+        "acp_startup_failed",
+    ];
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
+        let error = &val["error"];
+        let upstream_rejected = [
+            &val["upstream_status"],
+            &error["upstream_status"],
+            &error["code"],
+        ]
+        .iter()
+        .any(|status| matches!(status.as_u64(), Some(401 | 403)))
+            || [&val["status"], &error["status"]].iter().any(|status| {
+                matches!(
+                    status.as_str(),
+                    Some("UNAUTHENTICATED" | "PERMISSION_DENIED")
+                )
+            })
+            || is_identity_verification_required(&raw.to_ascii_lowercase());
+        // The host keeps the ACP code in `worker_code`; a kernel stream frame keeps it in
+        // `error.details[].reason`.
+        let details = error["details"].as_array().into_iter().flatten();
+        return !upstream_rejected
+            && [&val["code"], &val["worker_code"], &error["code"]]
+                .into_iter()
+                .chain(details.map(|detail| &detail["reason"]))
+                .filter_map(serde_json::Value::as_str)
+                .any(|c| acp_codes.contains(&c.to_ascii_lowercase().as_str()));
+    }
+    let trimmed = raw.trim_start().to_ascii_lowercase();
+    acp_codes.iter().any(|c| {
+        trimmed.strip_prefix(c).is_some_and(|rest| {
+            rest.is_empty() || rest.starts_with(':') || rest.starts_with(char::is_whitespace)
+        })
+    })
+}
+
+/// The host rewrites an ACP 401 to 502 and keeps the upstream verdict only in `upstream_status`.
+fn is_acp_upstream_unauthorized(code: u16, raw: &str) -> bool {
+    code >= 500
+        && serde_json::from_str::<serde_json::Value>(raw).is_ok_and(|val| {
+            val["upstream_status"].as_u64() == Some(401)
+                && val["worker_code"]
+                    .as_str()
+                    .is_some_and(|worker| worker.starts_with("acp_"))
+        })
+}
+
 fn gemini_auth_reason(text_lower: &str) -> Option<(&'static str, Option<&'static str>)> {
     if is_identity_verification_required(text_lower)
         || text_lower.contains("account verification required")
@@ -2360,7 +2423,12 @@ pub(crate) fn classify_gemini_provider_response(
         };
     }
 
-    if let Some((reason, upstream_reason)) = gemini_auth_reason(&text_lower) {
+    let auth = gemini_auth_reason(&text_lower)
+        .filter(|_| !is_acp_process_5xx_error(code, raw))
+        .or_else(|| {
+            is_acp_upstream_unauthorized(code, raw).then_some(("gemini_auth_failed", None))
+        });
+    if let Some((reason, upstream_reason)) = auth {
         return UpstreamHttpClassification {
             error_class: ErrorClass::AuthError,
             retryable: true,
@@ -2585,6 +2653,13 @@ pub fn classify_gemini_canonical_error_with_raw(
     };
     let raw_trimmed = raw_json.map(str::trim).filter(|s| !s.is_empty());
     let classify_text = match (base.is_empty(), raw_trimmed) {
+        // An ACP 5xx is judged from its structured frame; a `code: message` prefix would hide it.
+        (_, Some(raw))
+            if is_acp_process_5xx_error(status, raw)
+                || is_acp_upstream_unauthorized(status, raw) =>
+        {
+            raw.to_owned()
+        }
         (true, Some(raw)) => raw.to_owned(),
         (false, Some(raw)) => format!("{base}\n{raw}"),
         (_, None) => base,
@@ -4127,5 +4202,151 @@ mod tests {
         assert_eq!(cls.upstream_reason.as_deref(), Some("VALIDATION_REQUIRED"));
         assert_eq!(cls.action_url.as_deref(), Some(expected));
         assert!(cls.auth_dead);
+    }
+
+    #[test]
+    fn acp_process_502_with_unauthenticated_stderr_is_not_auth_dead() {
+        let raw_502 = r#"{"code":"acp_process_failed","message":"I1220 20:57:02.383360 40 server.go:238] ACP Request received: session/resume unauthenticated"}"#;
+        let cls_502 = classify_gemini_canonical_error_with_raw(
+            502,
+            "INTERNAL",
+            "acp_process_failed: unauthenticated",
+            Some(raw_502),
+        );
+        assert!(
+            !cls_502.auth_dead,
+            "502 acp_process_failed must not latch auth_dead: {cls_502:?}"
+        );
+        assert_ne!(cls_502.error_class, ErrorClass::AuthError);
+
+        let cls_401 = classify_gemini_canonical_error_with_raw(
+            401,
+            "UNAUTHENTICATED",
+            "Request had invalid authentication credentials.",
+            None,
+        );
+        assert!(cls_401.auth_dead);
+        assert_eq!(cls_401.error_class, ErrorClass::AuthError);
+    }
+
+    /// Body `gemini-host.py` sends after `_map_worker_error` rewrites an ACP process failure.
+    fn host_rewritten_acp_body(
+        code: &str,
+        worker_code: &str,
+        upstream_status: u16,
+        message: &str,
+    ) -> String {
+        serde_json::json!({
+            "code": code,
+            "message": message,
+            "worker_code": worker_code,
+            "upstream_status": upstream_status,
+            "retryable": true,
+            "failoverable": true,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn host_rewritten_acp_failures_keep_auth_evidence_rules() {
+        let stderr = "resident worker exited (stderr: session/resume unauthenticated)";
+        let classify = |status: u16, body: &str| {
+            classify_gemini_upstream_response(
+                StatusCode::from_u16(status).unwrap(),
+                &HeaderMap::new(),
+                Some(body),
+                0,
+            )
+        };
+        for (status, code, worker_code) in [
+            (502, "gemini_inference_invalid_output", "acp_process_failed"),
+            (503, "gemini_native_worker_unavailable", "acp_spawn_failed"),
+            (503, "gemini_native_worker_unavailable", "acp_stdio_error"),
+            (
+                503,
+                "gemini_native_worker_unavailable",
+                "slot_handshake_failed",
+            ),
+            (502, "gemini_inference_failed", "agy_spawn_failed"),
+            (502, "gemini_inference_failed", "acp_startup_failed"),
+        ] {
+            let body = host_rewritten_acp_body(code, worker_code, status, stderr);
+            let class = classify(status, &body);
+            assert!(!class.auth_dead, "{worker_code}: {class:?}");
+            assert_ne!(class.error_class, ErrorClass::AuthError, "{worker_code}");
+        }
+    }
+
+    #[test]
+    fn host_rewritten_acp_body_with_upstream_401_403_stays_auth_dead() {
+        // Messages the kernel really sends; neither host body carries a gRPC status.
+        for (upstream_status, message) in [
+            (401, "You are not logged into Antigravity"),
+            (403, "Verify your account to continue"),
+        ] {
+            let body = host_rewritten_acp_body(
+                "gemini_inference_invalid_output",
+                "acp_turn_failed",
+                upstream_status,
+                message,
+            );
+            let http = classify_gemini_upstream_response(
+                StatusCode::BAD_GATEWAY,
+                &HeaderMap::new(),
+                Some(&body),
+                0,
+            );
+            let decoded = classify_gemini_canonical_error_with_raw(
+                502,
+                "gemini_inference_invalid_output",
+                message,
+                Some(&body),
+            );
+            for class in [http, decoded] {
+                assert!(class.auth_dead, "upstream {upstream_status}: {class:?}");
+                assert_eq!(class.error_class, ErrorClass::AuthError);
+            }
+        }
+    }
+
+    #[test]
+    fn kernel_stream_error_frame_for_acp_failure_is_not_auth_dead() {
+        use gateway_platform::UpstreamEventDecoder;
+        use gateway_platform::gemini_native::GeminiUpstreamEventDecoder;
+        // CRAG kernel `format_gemini_error_body`: numeric `code`, ACP code in `details[].reason`.
+        let classify = |code: u16, status: &str| {
+            let frame = serde_json::json!({"error": {
+                "code": code,
+                "status": status,
+                "message": "resident worker exited (stderr: session/resume unauthenticated)",
+                "details": [{
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "acp_process_failed",
+                }],
+            }})
+            .to_string();
+            let mut decoder = GeminiUpstreamEventDecoder::new(None, "gemini-3-pro");
+            let mut out = Vec::new();
+            decoder.decode_chunk(None, &frame, &mut out).unwrap();
+            let err = out
+                .into_iter()
+                .find_map(|event| match event {
+                    gateway_ir::FlatStreamEvent::Error(err) => Some(err),
+                    _ => None,
+                })
+                .expect("error event");
+            classify_gemini_canonical_error_with_raw(
+                err.status,
+                err.code.as_str(),
+                &err.message,
+                decoder.last_error_json(),
+            )
+        };
+        let transient = classify(502, "UNKNOWN");
+        assert!(!transient.auth_dead, "{transient:?}");
+        assert_ne!(transient.error_class, ErrorClass::AuthError);
+        let rejected = classify(401, "UNAUTHENTICATED");
+        assert!(rejected.auth_dead, "{rejected:?}");
+        assert_eq!(rejected.error_class, ErrorClass::AuthError);
     }
 }
