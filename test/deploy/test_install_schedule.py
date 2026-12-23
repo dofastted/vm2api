@@ -54,15 +54,19 @@ TARGET_VERSION=v1.0.0
 
     def test_empty_install_and_upgrade_fail_if_default_crag_download_fails(self):
         for command in ("cmd_install", "cmd_upgrade"):
-            for container in (False, True):
-                with self.subTest(command=command, container=container), tempfile.TemporaryDirectory() as tmp:
+            # "node": a running image with the .mjs helper; "cli": one with the subcommands.
+            for container, has_cli in ((False, "0"), (True, "0"), (True, "1")):
+                with self.subTest(command=command, container=container, has_cli=has_cli), tempfile.TemporaryDirectory() as tmp:
                     (Path(tmp) / "docker-compose.yml").write_text("services: {}\n")
                     mock = self.install_mock + r'''
 docker() {
   if [ "$1" = inspect ]; then echo "$CONTAINER"; return; fi
-  if [ "$1" = exec ] && [ "$3" = node ]; then
-    echo 'CRAG supplier download failed' >&2
-    return 22
+  if [ "$1" = exec ]; then
+    case "$3" in
+      sh) [ "$HAS_CLI" = 1 ]; return ;;
+      test) [[ "$5" == */update-crag.mjs ]]; return ;;
+      node|*/kin-gateway) echo 'CRAG supplier download failed' >&2; return 22 ;;
+    esac
   fi
   return 1
 }
@@ -71,7 +75,7 @@ node() { echo 'CRAG supplier download failed' >&2; return 22; }
                     result = run_installer(
                         'INSTALL_DIR="$TEST_ROOT"; ' + command,
                         mock=mock,
-                        extra_env={"TEST_ROOT": tmp, "CONTAINER": str(container).lower()},
+                        extra_env={"TEST_ROOT": tmp, "CONTAINER": str(container).lower(), "HAS_CLI": has_cli},
                     )
                     self.assertEqual(result.returncode, 1, result.stderr)
                     self.assertIn("CRAG supplier download failed", result.stderr)
@@ -260,6 +264,14 @@ docker() {
             self.assertEqual(trace.read_text().splitlines(), ["pull ghcr.io/dofastted/kin-kvm-debian:13"])
 
     def test_fleet_reconcile_subcommand_forwards_flags_and_guards_dry_run_pull(self):
+        for has_cli, command in (
+            ("0", "node /opt/vm2api/legacy/scripts/fleet-services.mjs"),
+            ("1", "/opt/vm2api/image-bin/kin-gateway fleet-services"),
+        ):
+            with self.subTest(has_cli=has_cli):
+                self.check_fleet_reconcile(has_cli, command)
+
+    def check_fleet_reconcile(self, has_cli, command):
         with tempfile.TemporaryDirectory() as tmp:
             trace = Path(tmp) / "exec-trace"
             mock = r'''
@@ -278,6 +290,7 @@ docker() {
     pull) printf 'pull %s\n' "$2" >> "$TRACE" ;;
     exec)
       shift
+      if [ "$2" = sh ]; then [ "$HAS_CLI" = 1 ]; return; fi
       if [ "$2" = "test" ] && [ "$3" = "-f" ]; then return 0; fi
       printf 'exec %s\n' "$*" >> "$TRACE"
       ;;
@@ -287,28 +300,38 @@ docker() {
             res_dry = run_installer(
                 "RECONCILE_DRY_RUN=1; cmd_fleet_reconcile",
                 mock=mock,
-                extra_env={"TRACE": str(trace)},
+                extra_env={"TRACE": str(trace), "HAS_CLI": has_cli},
             )
             self.assertEqual(res_dry.returncode, 0, res_dry.stderr)
             self.assertEqual(
                 trace.read_text().splitlines(),
-                ["exec vm2api node /opt/vm2api/legacy/scripts/fleet-services.mjs /opt/vm2api --reconcile --dry-run"],
+                [f"exec vm2api {command} /opt/vm2api --reconcile --dry-run"],
             )
 
             trace.unlink()
             res_apply = run_installer(
                 'RECONCILE_DRY_RUN=0; RECONCILE_PULL_CRAG=1; RECONCILE_RECREATE_OUTDATED=1; CRAG_TARGET_VERSION=payload-2026.11.28-crag-3.1.31; RECONCILE_COMPONENTS=crag; cmd_fleet_reconcile',
                 mock=mock,
-                extra_env={"TRACE": str(trace)},
+                extra_env={"TRACE": str(trace), "HAS_CLI": has_cli},
             )
             self.assertEqual(res_apply.returncode, 0, res_apply.stderr)
             self.assertEqual(
                 trace.read_text().splitlines(),
                 [
                     "pull ghcr.io/dofastted/kin-kvm-debian:13",
-                    "exec vm2api node /opt/vm2api/legacy/scripts/fleet-services.mjs /opt/vm2api --reconcile --pull-crag --recreate-outdated --crag-tag=payload-2026.11.28-crag-3.1.31 --components=crag",
+                    f"exec vm2api {command} /opt/vm2api --reconcile --pull-crag --recreate-outdated --crag-tag=payload-2026.11.28-crag-3.1.31 --components=crag",
                 ],
             )
+
+
+class GatewayCliMarkerTests(unittest.TestCase):
+    def test_scripts_probe_for_a_string_the_gateway_reads(self):
+        repo = INSTALLER.parents[1]
+        source = (repo / "crates/gateway/gateway-bin/src/cli_ops/update_crag.rs").read_text()
+        for script in ("deploy/install.sh", "scripts/panel-upgrade.sh"):
+            with self.subTest(script=script):
+                marker = re.search(r"grep -qaF (\w+)", (repo / script).read_text()).group(1)
+                self.assertIn(f'"{marker}"', source)
 
 
 class VmMaintainTests(unittest.TestCase):
@@ -326,6 +349,14 @@ class VmMaintainTests(unittest.TestCase):
         )
 
     def test_vm_maintain_cli_dispatch_defaults_dry_run_and_forwards_all_flags(self):
+        for has_cli, command in (
+            ("0", "node /opt/vm2api/legacy/scripts/vm-maintain.mjs"),
+            ("1", "/opt/vm2api/image-bin/kin-gateway vm-maintain"),
+        ):
+            with self.subTest(has_cli=has_cli):
+                self.check_vm_maintain_dispatch(has_cli, command)
+
+    def check_vm_maintain_dispatch(self, has_cli, command):
         with tempfile.TemporaryDirectory() as tmp:
             trace = Path(tmp) / "exec-trace"
             mock = r'''
@@ -344,6 +375,7 @@ docker() {
     pull) printf 'pull %s\n' "$2" >> "$TRACE" ;;
     exec)
       shift
+      if [ "$2" = sh ]; then [ "$HAS_CLI" = 1 ]; return; fi
       if [ "$2" = "test" ] && [ "$3" = "-f" ]; then
         return 0
       fi
@@ -371,14 +403,14 @@ docker() {
                     "--json",
                 ],
                 mock=mock,
-                extra_env={"TRACE": str(trace)},
+                extra_env={"TRACE": str(trace), "HAS_CLI": has_cli},
             )
             self.assertEqual(res_dry.returncode, 0, res_dry.stderr)
             self.assertEqual(json.loads(res_dry.stdout), {"ok": True, "mode": "dry-run"})
             self.assertEqual(
                 trace.read_text().splitlines(),
                 [
-                    "exec vm2api node /opt/vm2api/legacy/scripts/vm-maintain.mjs /opt/vm2api --dry-run --json --ids=vm-01,vm-02 --components=disk,config --concurrency=3 --disk-warn-pct=85 --no-resize --recreate-outdated --pull-crag --crag-tag=payload-2026.11.30-crag-4.0.1 --strict",
+                    f"exec vm2api {command} /opt/vm2api --dry-run --json --ids=vm-01,vm-02 --components=disk,config --concurrency=3 --disk-warn-pct=85 --no-resize --recreate-outdated --pull-crag --crag-tag=payload-2026.11.30-crag-4.0.1 --strict",
                 ],
             )
 
@@ -386,14 +418,14 @@ docker() {
             res_apply = self.run_cli(
                 ["maintain", "--apply", "--concurrency=4"],
                 mock=mock,
-                extra_env={"TRACE": str(trace)},
+                extra_env={"TRACE": str(trace), "HAS_CLI": has_cli},
             )
             self.assertEqual(res_apply.returncode, 0, res_apply.stderr)
             self.assertEqual(
                 trace.read_text().splitlines(),
                 [
                     "pull ghcr.io/dofastted/kin-kvm-debian:13",
-                    "exec vm2api node /opt/vm2api/legacy/scripts/vm-maintain.mjs /opt/vm2api --apply --concurrency=4",
+                    f"exec vm2api {command} /opt/vm2api --apply --concurrency=4",
                 ],
             )
 
@@ -424,37 +456,104 @@ docker() {
                 res_bad = self.run_cli(bad_args, mock=mock)
                 self.assertEqual(res_bad.returncode, 64, res_bad.stderr)
 
-    def test_vm_maintain_offline_and_stopped_container_fallback(self):
+    # inspect answers "running" per container name; only CLI_HOLDER carries the subcommands.
+    stopped_mock = r'''
+need_root() { :; }
+resolve_host_arch() { HOST_ARCH=amd64; }
+refresh_kvm_runner_images() { echo refresh >> "$TRACE"; }
+compose() {
+  printf 'compose %s\n' "$*" >> "$TRACE"
+  case "$*" in
+    *"--entrypoint sh "*) [ "$HAS_CLI" = 1 ] ;;
+  esac
+}
+docker() {
+  case "$1" in
+    inspect) if [ "${@: -1}" = "$RUNNING" ]; then echo true; else echo false; fi ;;
+    exec)
+      shift
+      if [ "$2" = sh ]; then [ "$HAS_CLI" = 1 ]; return; fi
+      if [ "$2" = test ]; then return 0; fi
+      printf 'exec %s\n' "$*" >> "$TRACE"
+      ;;
+    *) exit 99 ;;
+  esac
+}
+node() { printf 'node %s\n' "$*" >> "$TRACE"; }
+'''
+
+    def run_stopped(self, root, args, **env):
+        trace = root / "trace"
+        trace.unlink(missing_ok=True)
+        base = {"TRACE": str(trace), "HAS_CLI": "1", "RUNNING": "none"}
+        base.update(env)
+        result = self.run_cli(
+            ["vm-maintain", "--dir", str(root), *args], mock=self.stopped_mock, extra_env=base
+        )
+        return result, trace.read_text().splitlines() if trace.exists() else []
+
+    def test_vm_maintain_never_goes_offline_by_itself(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "app"
             (root / "scripts").mkdir(parents=True)
             (root / "scripts" / "vm-maintain.mjs").write_text("// stub\n")
-            trace = Path(tmp) / "node-trace"
-            mock = r'''
-need_root() { :; }
-resolve_host_arch() { HOST_ARCH=amd64; }
-docker() {
-  if [ "$1" = "inspect" ]; then printf 'false\n'; return 0; fi
-  exit 99
-}
-node() { printf 'node %s\n' "$*" >> "$TRACE"; }
-'''
-            res_fallback = self.run_cli(
-                ["vm-maintain", "--dir", str(root), "--json"],
-                mock=mock,
-                extra_env={"TRACE": str(trace)},
-            )
-            self.assertEqual(res_fallback.returncode, 0, res_fallback.stderr)
-            self.assertEqual(res_fallback.stdout.strip(), "")
-            self.assertIn("--offline", res_fallback.stderr)
+            (root / "docker-compose.yml").write_text("services: {}\n")
+            for args in ([], ["--apply"]):
+                with self.subTest(args=args):
+                    result, calls = self.run_stopped(root, args)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn("--offline", result.stderr)
+                    self.assertEqual(calls, [])
+
+    def test_vm_maintain_explicit_offline_with_stopped_control_plane(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "app"
+            (root / "scripts").mkdir(parents=True)
+            (root / "scripts" / "vm-maintain.mjs").write_text("// stub\n")
+            (root / "docker-compose.yml").write_text("services: {}\n")
+
+            result, calls = self.run_stopped(root, ["--offline"])
+            self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(
-                trace.read_text().splitlines(),
-                [f"node {root}/scripts/vm-maintain.mjs {root} --dry-run --json --offline"],
+                calls[-1],
+                "compose run --rm --no-deps -T --entrypoint /opt/vm2api/image-bin/kin-gateway"
+                " vm2api vm-maintain /opt/vm2api --dry-run --offline",
+            )
+
+            # An image without the subcommand leaves the host Node helper.
+            result, calls = self.run_stopped(root, ["--offline"], HAS_CLI="0")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                calls[-1], f"node {root}/scripts/vm-maintain.mjs {root} --dry-run --offline"
             )
 
             (root / "scripts" / "vm-maintain.mjs").unlink()
-            res_missing = self.run_cli(["vm-maintain", "--dir", str(root)], mock=mock)
-            self.assertEqual(res_missing.returncode, 1)
+            result, _ = self.run_stopped(root, ["--offline"], HAS_CLI="0")
+            self.assertEqual(result.returncode, 1, result.stderr)
+
+    def test_vm_maintain_uses_the_active_blue_green_container(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "app"
+            (root / "bluegreen").mkdir(parents=True)
+            (root / "bluegreen" / "active").write_text("green\n")
+            (root / "bluegreen" / "container").write_text("vm2api-green\n")
+
+            for args in ([], ["--apply"]):
+                with self.subTest(args=args):
+                    result, calls = self.run_stopped(root, args, RUNNING="vm2api-green")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    mode = "--apply" if args else "--dry-run"
+                    self.assertEqual(
+                        calls[-1],
+                        "exec vm2api-green /opt/vm2api/image-bin/kin-gateway"
+                        f" vm-maintain /opt/vm2api {mode}",
+                    )
+
+            result, calls = self.run_stopped(
+                root, ["--offline", "--apply"], RUNNING="vm2api-green"
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(calls, [])
 
     def test_upgrade_runs_vm_maintain_and_respects_guards(self):
         base_mock = r'''
@@ -519,6 +618,7 @@ docker() {
     pull) echo "pull $2" >> "$TRACE" ;;
     exec)
       shift
+      if [ "$2" = sh ]; then [ "${HAS_CLI:-0}" = 1 ]; return; fi
       if [ "$2" = "test" ] && [ "$3" = "-f" ]; then
         [ "${HAS_HELPER:-1}" = 1 ] && return 0 || return 1
       fi
@@ -546,6 +646,20 @@ docker() {
                 ],
             )
             self.assertIn("VM2API_DB_DRIVER=sqlite", (root / ".env").read_text())
+
+            # 3b. An image with the subcommand is asked to run it instead of Node
+            trace.write_text("")
+            res_cli = run_installer(
+                f'INSTALL_DIR="{root}"; SYNC_WRAP=0; cmd_upgrade',
+                mock=base_mock + docker_mock,
+                extra_env={"TRACE": str(trace), "HAS_CLI": "1"},
+            )
+            self.assertEqual(res_cli.returncode, 0, res_cli.stderr)
+            self.assertEqual(
+                trace.read_text().splitlines()[-1],
+                "exec vm2api /opt/vm2api/image-bin/kin-gateway vm-maintain /opt/vm2api"
+                " --apply --components=inventory,config,disk,runtime,circuit",
+            )
 
             # 4. Older container without vm-maintain.mjs skips gracefully
             trace.write_text("")
