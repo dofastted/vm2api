@@ -56,6 +56,12 @@ pattern!(
     r"^x-anthropic-billing-header: cc_version=([0-9]+\.[0-9]+\.[0-9]+)\.[0-9a-f]+; cc_entrypoint=[a-z0-9-]+;(?: (?:cch|cc_(?:workload|is_subagent|prev_req|prompt_id|turn_origin|prompt_index|turn_index|gateway|project|project_src|prev_msg|prev_prompt_index|prev_turn_index|dispatch_entrypoint))=[^;{WS}]+;){0,16}$"
 );
 
+// Agent SDK title calls may prepend one tool summary to the session (#4929).
+pattern!(
+    SDK_TITLE_WITH_TOOL_SUMMARY,
+    r"^<tools-used-before-summary>[^<{LT}]{0,4000}</tools-used-before-summary>\n<session>"
+);
+
 // claude-code-only.mjs:62-64,268 Desktop Electron UA
 pattern!(MOZILLA_PREFIX, r"^Mozilla/5\.0 ");
 pattern!(

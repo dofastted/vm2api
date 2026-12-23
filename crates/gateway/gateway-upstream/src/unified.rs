@@ -156,7 +156,8 @@ use crate::pricing::{
     UnifiedPricingInput, advisor_usage_from_iterations_json, should_force_sync_flush_for_request,
 };
 use crate::quota_headers::{
-    apply_upstream_response_telemetry, classify_gemini_canonical_error_with_raw,
+    IMAGE_GENERATION_BLOCKED, apply_upstream_response_telemetry,
+    classify_gemini_canonical_error_with_raw, classify_gemini_provider_response,
     classify_gemini_upstream_response, classify_upstream_http_response, is_codex_token_expired_401,
     parse_retry_after_sec, should_failover_header_or_body, to_scheduler_quota_headers,
     to_scheduler_quota_headers_with_context,
@@ -2852,6 +2853,20 @@ impl FailoverRunner {
                         }
                     }
                     let err_text = String::from_utf8_lossy(&err_bytes).into_owned();
+                    // Passive telemetry can lock an account before failover classification.
+                    // Keep model text out of both that path and the reactive 400 retries.
+                    let crag_class = (target_channel == TargetChannel::GeminiCrag).then(|| {
+                        classify_gemini_upstream_response(
+                            up_status,
+                            &up_headers,
+                            Some(&err_text),
+                            self.engine().now_ms(),
+                        )
+                    });
+                    let image_blocked = crag_class
+                        .as_ref()
+                        .is_some_and(|class| class.reason == IMAGE_GENERATION_BLOCKED);
+                    let diagnostic_body = (!image_blocked).then_some(err_text.as_str());
                     let codex_quota = if target_channel == TargetChannel::CodexOAuth {
                         self.apply_codex_response(
                             node.node_key.clone(),
@@ -2867,7 +2882,7 @@ impl FailoverRunner {
                             node.node_key.clone(),
                             up_status,
                             &up_headers,
-                            Some(&err_text),
+                            diagnostic_body,
                         );
                         None
                     };
@@ -3090,6 +3105,7 @@ impl FailoverRunner {
                     // deployed CRAGGemini binaries without kernel-level retry): progressively trim
                     // middle history + oversized texts and retry on the same slot up to 2 times.
                     if target_channel == TargetChannel::GeminiCrag
+                        && !image_blocked
                         && is_gemini_compact
                         && gemini_compact_trim_pass < 2
                         && matches!(
@@ -3114,6 +3130,7 @@ impl FailoverRunner {
                     // stale session state on `base_conv_id`). Never sends `x-craggemini-session-reset`
                     // and never clears sibling continuation bindings — isolates onto `cs_<branch>`.
                     if target_channel == TargetChannel::GeminiCrag
+                        && !image_blocked
                         && !is_gemini_compact
                         && !is_ephemeral_probe
                         && gemini_state_mismatch_retry_salt.is_none()
@@ -3145,11 +3162,12 @@ impl FailoverRunner {
                         continue;
                     }
 
-                    let is_ctx_overflow_precheck = is_context_length_exceeded_message(&err_text);
+                    let is_ctx_overflow =
+                        diagnostic_body.is_some_and(is_context_length_exceeded_message);
                     if target_channel == TargetChannel::GoogleAiPlan
                         && allow_fallback_to_crag
                         && !auto_fallback_to_crag_used
-                        && !is_ctx_overflow_precheck
+                        && !is_ctx_overflow
                     {
                         tracing::warn!(
                             request_id = %ctx.request_id,
@@ -3170,7 +3188,9 @@ impl FailoverRunner {
                     );
                     let mut gap_cooldown_scope: Option<CompactString> = None;
                     let mut gap_classified_message: Option<String> = None;
-                    let mut class = if target_channel == TargetChannel::GoogleAiPlan {
+                    let mut class = if let Some(class) = crag_class {
+                        class
+                    } else if target_channel == TargetChannel::GoogleAiPlan {
                         let classified = classify_google_interactions_error(
                             up_status.as_u16(),
                             &up_headers,
@@ -3221,7 +3241,7 @@ impl FailoverRunner {
                                 "google_ai_plan_ineligible",
                             ),
                             GoogleInteractionsErrorKind::Other => {
-                                let base = classify_gemini_upstream_response(
+                                let base = classify_gemini_provider_response(
                                     up_status,
                                     &up_headers,
                                     Some(&err_text),
@@ -3250,7 +3270,7 @@ impl FailoverRunner {
                             ..Default::default()
                         }
                     } else if is_gemini_channel {
-                        classify_gemini_upstream_response(
+                        classify_gemini_provider_response(
                             up_status,
                             &up_headers,
                             Some(&err_text),
@@ -3315,7 +3335,7 @@ impl FailoverRunner {
                     let exempt_gemini_429_attempt_err = target_channel == TargetChannel::GeminiCrag
                         && up_status == StatusCode::TOO_MANY_REQUESTS
                         && !gemini_ban_eligible_429;
-                    if !exempt_gemini_429_attempt_err {
+                    if !exempt_gemini_429_attempt_err && !image_blocked {
                         if let Some(obs) = self.observability() {
                             let prov = match target_channel {
                                 TargetChannel::CodexOAuth
@@ -3392,7 +3412,6 @@ impl FailoverRunner {
                             ));
                         }
                     }
-                    let is_ctx_overflow = is_context_length_exceeded_message(&err_text);
                     let sub_key_retryable = !is_ctx_overflow
                         && (class.retryable
                             || up_status == StatusCode::UNAUTHORIZED
@@ -3505,6 +3524,7 @@ impl FailoverRunner {
                         );
                     let mut replaced_with_400_copy = false;
                     if matches!(up_status.as_u16(), 400 | 403 | 422)
+                        && !image_blocked
                         && !is_ctx_overflow
                         && !canonical.retryable
                         && !audio_unsupported
@@ -3638,7 +3658,7 @@ impl FailoverRunner {
                     } else {
                         to_scheduler_quota_headers_with_context(
                             &up_headers,
-                            Some(&err_text),
+                            diagnostic_body,
                             self.engine().now_ms(),
                         )
                     };
@@ -3652,7 +3672,9 @@ impl FailoverRunner {
                             class.error_class
                         };
                     let pending = PendingAttemptFailure {
-                        scheduler_signature: if audio_unsupported {
+                        scheduler_signature: if image_blocked {
+                            Some(class.reason.clone())
+                        } else if audio_unsupported {
                             Some(CODEX_AUDIO_UNSUPPORTED_SIGNATURE.into())
                         } else {
                             account_model_unsupported.then(|| {
@@ -4220,7 +4242,14 @@ impl FailoverRunner {
                         }
                         Err(err) => {
                             cancel_state.reset_attempt_observed_billing();
+                            let image_failure = PendingAttemptFailure::from_craggemini_image_error(
+                                target_channel,
+                                &err,
+                                decoder.gemini_last_error_json(),
+                                quota_hdrs.clone(),
+                            );
                             if target_channel == TargetChannel::GeminiCrag
+                                && image_failure.is_none()
                                 && !is_gemini_compact
                                 && !is_ephemeral_probe
                                 && gemini_state_mismatch_retry_salt.is_none()
@@ -4362,7 +4391,9 @@ impl FailoverRunner {
                                     )
                                 })
                                 .flatten();
-                            let mut pending = if matches!(
+                            let mut pending = if let Some(failure) = image_failure {
+                                failure
+                            } else if matches!(
                                 target_channel,
                                 TargetChannel::GeminiCrag
                                     | TargetChannel::ApiDirect(WireProtocol::Gemini)
@@ -5136,7 +5167,14 @@ impl FailoverRunner {
                         Ok(v) => v,
                         Err(err) => {
                             cancel_state.reset_attempt_observed_billing();
+                            let image_failure = PendingAttemptFailure::from_craggemini_image_error(
+                                target_channel,
+                                &err,
+                                decoder.gemini_last_error_json(),
+                                quota_hdrs.clone(),
+                            );
                             if target_channel == TargetChannel::GeminiCrag
+                                && image_failure.is_none()
                                 && !is_gemini_compact
                                 && !is_ephemeral_probe
                                 && gemini_state_mismatch_retry_salt.is_none()
@@ -5301,7 +5339,9 @@ impl FailoverRunner {
                                     )));
                                 });
                             }
-                            let mut pending = if matches!(
+                            let mut pending = if let Some(failure) = image_failure {
+                                failure
+                            } else if matches!(
                                 target_channel,
                                 TargetChannel::GeminiCrag
                                     | TargetChannel::ApiDirect(WireProtocol::Gemini)
