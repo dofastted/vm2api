@@ -445,7 +445,9 @@ CI 配置以 [`.github/workflows/test.yml`](.github/workflows/test.yml) 为准�
 
 需要更广的验证时，在 GitHub Actions 的 `ci` 工作流选择 **Run workflow**：`full=true` 运行后端、前端全量单测、三个 Go 模块测试、Rust `scheduler` 检查、payload/打包检查和全仓格式检查；`arm64=true` 独立启用原生 ARM 镜像构建及离线 smoke 测试，`full` 不会自动开启 ARM 检查。两项默认均为 `false`。
 
-`test:unit`、`test:ci` 和 `test:e2e` 逐个文件起独立进程组运行，单个文件超过 5 分钟或常驻内存超过 4096 MB（仅 Linux）即被 SIGKILL 并记为失败，避免卡在原生代码里的测试耗尽宿主内存。可用 `VM2API_TEST_FILE_TIMEOUT_MS`、`VM2API_TEST_FILE_MAX_RSS_MB` 调整，设为 `0` 关闭对应限制。
+保留对象（脚本、契约、镜像、Python）的测试在 `test/unit/`，用 `npm run test:repo` 运行，日常 CI 整目录跑一遍。
+
+`test:repo`、`test:unit`、`test:ci` 和 `test:e2e` 逐个文件起独立进程组运行，单个文件超过 5 分钟或常驻内存超过 4096 MB（仅 Linux）即被 SIGKILL 并记为失败，避免卡在原生代码里的测试耗尽宿主内存。可用 `VM2API_TEST_FILE_TIMEOUT_MS`、`VM2API_TEST_FILE_MAX_RSS_MB` 调整，设为 `0` 关闭对应限制。
 
 逐文件预算：`legacy/node/test/unit/budgets.json` 给每个文件定墙钟和内存上限，替代上面的 5 分钟 / 4096 MB 默认值：默认 120 秒、1024 MB，个别重文件单列。超出即被 SIGKILL 并点名预算文件，防止某个文件悄悄变慢一倍或开始卡死、拖长整轮。预算由 `node scripts/test-budgets.mjs legacy/node/test/unit [耗时记录]` 按一次安静机器上的全量耗时生成（墙钟 ×5、峰值内存 ×2，不超过原来的全局上限）；新增的慢文件或确有必要变慢时重新生成并在 PR 里说明。设了 `VM2API_TEST_FILE_TIMEOUT_MS` / `VM2API_TEST_FILE_MAX_RSS_MB` 时仍以环境变量为准。
 
