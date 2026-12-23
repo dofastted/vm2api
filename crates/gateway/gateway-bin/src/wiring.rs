@@ -888,6 +888,9 @@ enum GeminiRefresh {
 struct GeminiHostCache {
     refresh: GeminiRefresh,
     inventory: GeminiHostInventory,
+    // Only remember whether this host served environments. Socket removal
+    // still revokes every grant, and an authoritative empty list clears this.
+    had_environments: bool,
     last_loaded_at: Option<tokio::time::Instant>,
     next_retry_at_ms: u64,
     backoff_ms: u64,
@@ -957,6 +960,7 @@ impl GeminiHostCache {
     ) -> GeminiHostCacheUpdate {
         match fetch {
             GeminiHostListFetch::Loaded(view) => {
+                self.had_environments = !view.environments.is_empty();
                 let view = self.inventory.resolve(Some(view), now_instant);
                 self.last_loaded_at = Some(now_instant);
                 self.next_retry_at_ms = 0;
@@ -1223,6 +1227,7 @@ struct GatheredTopology {
     codex_daily_gate_enabled: bool,
     cluster_node_ids: HashSet<String>,
     gemini_retry: Option<(u64, u64)>,
+    gemini_inventory_unavailable: bool,
     /// Whether `input.codex_runtime` was read (an empty map then means no rows).
     codex_runtime_read: crate::codex_cooldown_revalidation::RuntimeRows,
 }
@@ -1849,7 +1854,7 @@ impl RustTopologyController {
 
         // Resolve Gemini host snapshot FIRST so any `/list` probe result (success or transient
         // error) updates cache freshness and backoff even when PG metadata fails in the same cycle.
-        let (gemini_host_opt, gemini_retry, awaiting_inventory) = {
+        let (gemini_host_opt, gemini_retry, awaiting_inventory, gemini_inventory_unavailable) = {
             let mut cache = self.inner.gemini_host.lock();
             let resolved = match gemini_fetch_opt {
                 Some(fetch) => {
@@ -1883,10 +1888,13 @@ impl RustTopologyController {
                     now_u64,
                 });
             }
+            let unavailable =
+                resolved.0.is_none() && (resolved.1.is_some() || cache.had_environments);
             (
                 resolved.0,
                 resolved.1,
                 cache.refresh == GeminiRefresh::AwaitingInventory,
+                unavailable,
             )
         };
 
@@ -2056,6 +2064,7 @@ impl RustTopologyController {
             codex_daily_gate_enabled,
             cluster_node_ids,
             gemini_retry,
+            gemini_inventory_unavailable,
             codex_runtime_read: crate::codex_cooldown_revalidation::RuntimeRows::Loaded,
         })
     }
@@ -2366,7 +2375,9 @@ impl RustTopologyController {
         if reason == "gemini_host_retry" && !config_dirty && gathered.gemini_retry.is_some() {
             let prev = self.inner.last.lock().clone();
             if let Some(prev) = prev {
-                let drifted = drift::detect(&prev.out, &gathered.input, false).is_some()
+                let drifted = previous.raw.gemini_inventory_unavailable
+                    != gathered.gemini_inventory_unavailable
+                    || drift::detect(&prev.out, &gathered.input, false).is_some()
                     || gathered.records_fingerprint != prev.records_fingerprint
                     || gathered.routing_version != prev.routing_version;
                 if !drifted {
@@ -2385,6 +2396,7 @@ impl RustTopologyController {
                 return false;
             }
         };
+        snap.gemini_inventory_unavailable = gathered.gemini_inventory_unavailable;
         if gathered.gemini_retry.is_some() {
             restrict_stale_gemini(&mut snap, &previous);
         }
@@ -2522,6 +2534,16 @@ impl RustTopologyController {
         }
         let drift_reason = match drift::detect(&last.out, &gathered.input, auto_tier_due) {
             Some(r) => Some(r.as_str()),
+            None if self
+                .inner
+                .engine
+                .config_snapshot()
+                .raw
+                .gemini_inventory_unavailable
+                != gathered.gemini_inventory_unavailable =>
+            {
+                Some("gemini_inventory_availability")
+            }
             None if gathered.records_fingerprint != last.records_fingerprint => {
                 Some("vm_records_changed")
             }
@@ -6589,6 +6611,7 @@ mod tests {
             .0 -= GEMINI_HOST_LIST_MAX_AGE;
         ctrl.tick().await;
         assert!(engine.config_snapshot().raw.nodes.is_empty());
+        assert!(engine.config_snapshot().raw.gemini_inventory_unavailable);
         assert!(engine.acquire(gemini_request("new")).await.is_err());
         port.state.lock().gemini_fetch = GeminiHostListFetch::Loaded(GeminiHostListView {
             environments: vec![make_test_gemini_env("move"), make_test_gemini_env("off")],
@@ -6597,9 +6620,23 @@ mod tests {
         });
         ctrl.inner.gemini_host.lock().next_retry_at_ms = 1;
         ctrl.tick().await;
+        assert!(!engine.config_snapshot().raw.gemini_inventory_unavailable);
         assert!(engine.acquire(gemini_request("old")).await.is_err());
         assert!(engine.acquire(gemini_request("new")).await.is_ok());
         assert!(engine.acquire(gemini_request("other")).await.is_err());
+        port.state.lock().gemini_fetch = GeminiHostListFetch::SocketAbsent;
+        for _ in 0..2 {
+            ctrl.tick().await;
+            assert!(engine.config_snapshot().raw.nodes.is_empty());
+            assert!(engine.config_snapshot().raw.gemini_inventory_unavailable);
+        }
+        port.state.lock().gemini_fetch = GeminiHostListFetch::Loaded(GeminiHostListView {
+            environments: vec![],
+            payload_mode_subscription: false,
+            oauth_runtime_issue: false,
+        });
+        ctrl.tick().await;
+        assert!(!engine.config_snapshot().raw.gemini_inventory_unavailable);
         std::fs::remove_dir_all(tmp).unwrap();
     }
 

@@ -354,7 +354,6 @@ impl SchedulerEngine {
             },
         );
         drop(probe);
-        let shared = matches!(auth, Authorization::Shared(_));
         let slot = self.bind_execution(auth, slot).await.map_err(|_| {
             budget.blocked.clear();
             scheduler_proto::ScheduleError::PoolExhausted {
@@ -362,10 +361,12 @@ impl SchedulerEngine {
                 explain: Box::new(explain.clone()),
             }
         })?;
-        if shared && slot.is_none() && self.config.load().config_version() != snap.config_version()
+        if !dry_run
+            && slot.is_none()
+            && self.config.load().config_version() != snap.config_version()
         {
-            // A permit from a retired topology was released. Further candidates
-            // from that same snapshot cannot pass the version fence either.
+            // No candidate from this snapshot can pass the version fence.
+            // Any shared permit must have been released successfully first.
             budget.snapshot_changed = true;
             return Err(scheduler_proto::ScheduleError::PoolExhausted {
                 retry_after_sec: Some(1),

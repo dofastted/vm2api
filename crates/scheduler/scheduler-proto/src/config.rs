@@ -628,6 +628,9 @@ pub struct ConfigSnapshot {
     pub nodes: Vec<BackendNodeConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gemini_turn_bindings: BTreeMap<NodeKey, GeminiTurnBinding>,
+    /// Local topology owner could not obtain a usable host inventory. Never a grant.
+    #[serde(skip)]
+    pub gemini_inventory_unavailable: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub codex_grant_versions: BTreeMap<NodeKey, u64>,
     #[serde(default)]

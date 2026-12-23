@@ -1209,26 +1209,25 @@ impl SchedulerEngine {
                 req_deadline,
                 &mut probes,
             );
-            let result = match (board, queue_deadline.or(req_deadline)) {
-                (Some(_), Some(deadline)) => tokio::time::timeout_at(deadline, round)
-                    .await
-                    .map_err(|_| ScheduleError::PoolExhausted {
-                        retry_after_sec: Some(1),
-                        explain: Box::new(DecisionExplain::new(
-                            &req.request_id,
-                            snap.config_version(),
-                            &req.origin_pool_id,
-                            &start_pool.id,
-                            &req.model,
-                            is_downgraded,
-                            req.machine_id.is_some(),
-                            req.session_id_source.clone(),
-                        )),
-                    })?,
+            let result = match queue_deadline.or(req_deadline) {
+                Some(deadline) if board.is_some() || refreshed => {
+                    tokio::time::timeout_at(deadline, round)
+                        .await
+                        .map_err(|_| ScheduleError::PoolExhausted {
+                            retry_after_sec: Some(1),
+                            explain: Box::new(DecisionExplain::new(
+                                &req.request_id,
+                                snap.config_version(),
+                                &req.origin_pool_id,
+                                &start_pool.id,
+                                &req.model,
+                                is_downgraded,
+                                req.machine_id.is_some(),
+                                req.session_id_source.clone(),
+                            )),
+                        })?
+                }
                 _ => round.await,
-            };
-            let Some(rx) = events.as_mut() else {
-                return result;
             };
             if probes.deferred_seats > 0 {
                 tracing::debug!(target: "gateway_execution::deferred_seats",
@@ -1236,12 +1235,20 @@ impl SchedulerEngine {
             }
             // A configuration change need not be followed by a release event.
             // Re-authorize once on the latest snapshot with the original deadline.
-            if probes.snapshot_changed && !refreshed && req.api_key_scope.image_model_ids.is_none()
+            if probes.snapshot_changed
+                && !refreshed
+                && req.api_key_scope.image_model_ids.is_none()
+                && queue_deadline
+                    .or(req_deadline)
+                    .is_none_or(|d| tokio::time::Instant::now() < d)
             {
                 refreshed = true;
                 tracing::debug!(target: "gateway_execution::replan", request_id = %req.request_id);
                 continue;
             }
+            let Some(rx) = events.as_mut() else {
+                return result;
+            };
             let failure = match result {
                 Ok(mut response) => {
                     if !waited.is_zero() {

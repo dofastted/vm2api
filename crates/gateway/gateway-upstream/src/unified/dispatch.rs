@@ -1012,15 +1012,18 @@ impl FailoverRunner {
                     headers: Some(flatten_headers_lowercase(&outbound.headers)),
                     cli_final_headers: None,
                 });
+                let defer_maintenance =
+                    !super::is_panel_diagnostics_request(&ctx.api_key, &ctx.headers);
                 let response = self
                     .gemini_client()
-                    .dispatch_turn(
+                    .dispatch_turn_with_maintenance(
                         vm_rec,
                         &mut outbound,
                         fb_timeout,
                         idle_timeout,
                         turn_binding,
                         turn_session,
+                        defer_maintenance,
                     )
                     .await;
                 *hop_request_id = outbound
@@ -1060,13 +1063,14 @@ impl FailoverRunner {
                     };
                     let response = self
                         .gemini_client()
-                        .dispatch_turn(
+                        .dispatch_turn_with_maintenance(
                             vm_rec,
                             &mut fallback,
                             compact_fb_timeout,
                             idle_timeout,
                             turn_binding,
                             turn_session,
+                            defer_maintenance,
                         )
                         .await;
                     *hop_request_id = fallback
