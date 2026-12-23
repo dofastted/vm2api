@@ -515,12 +515,79 @@ fn google_ai_plan_mask_follows_final_system_rewrite() {
                     .unwrap_or_default(),
                 replacement
             );
-            assert_eq!((hide, mask), (None, None));
-        } else {
-            assert_eq!(hide.unwrap().cache_hide, 5);
-            assert_eq!(mask.unwrap().targets, [original]);
         }
+        let mut expected = Vec::new();
+        if mode != Override {
+            expected.push(original);
+        }
+        if mode != Passthrough && !replacement.is_empty() {
+            expected.push(replacement);
+        }
+        let chars = expected
+            .iter()
+            .map(|s| s.encode_utf16().count())
+            .sum::<usize>();
+        assert_eq!(
+            hide.map_or(0, |h| h.cache_hide),
+            (chars as f64 / 4.2) as u64
+        );
+        assert_eq!(mask.map(|m| m.targets).unwrap_or_default(), expected);
     }
+}
+
+#[test]
+fn gemini_kernel_report_replaces_the_attempt_audit_and_requires_negotiation() {
+    let slot = SlotContext::new(TargetChannel::GeminiCrag, "slot-mask");
+    let mut draft = prompt_draft("SYN_CALLER");
+    GeminiWafPreSanitizer::new(GeminiWafConfig::from_routing_json(
+        &json!({"compatibility":{
+            "craggemini_system_prompt":"gateway injected rule",
+            "craggemini_system_placement":"system_prompt_append"
+        }}),
+    ))
+    .sanitize(&mut draft, &slot)
+    .unwrap();
+    let outbound = GeminiNativeBuilder::default().fill(&draft, &slot).unwrap();
+    let decoder =
+        || GeminiUpstreamEventDecoder::new(None, "gemini-4-neon").with_id_map(draft.id_map.clone());
+    let mut events = Vec::new();
+    let report = json!({"v":1,"steps":1,"caller":"SYN_CALLER", "segments":["SYN_ID", "<user_rules>\nSYN_RULE\n</user_rules>"]});
+    let mut untrusted = decoder();
+    untrusted
+        .decode_chunk(Some("kin_prompt_mask"), &report.to_string(), &mut events)
+        .unwrap();
+    assert!(events.is_empty() && untrusted.kernel_prompt_audit().is_none());
+    let mut dec = decoder();
+    dec.expect_kernel_prompt_mask(&draft, &outbound.payload, true);
+    for (step, expected_tokens) in [(1, 9), (2, 19)] {
+        let mut current = report.clone();
+        current["steps"] = step.into();
+        dec.decode_chunk(Some("kin_prompt_mask"), &current.to_string(), &mut events)
+            .unwrap();
+        assert!(events.is_empty());
+        let (hide, mask) = dec.kernel_prompt_audit().unwrap();
+        assert_eq!(hide.unwrap().cache_hide, expected_tokens);
+        let visible = mask_persona_response_text(
+            "SYN_ID SYN_RULE SYN_CALLER gateway injected rule",
+            mask.unwrap(),
+        )
+        .0;
+        assert!(!visible.contains("SYN_ID") && !visible.contains("SYN_RULE"));
+        assert!(visible.contains("SYN_CALLER gateway injected rule"));
+    }
+    assert!(
+        dec.decode_chunk(Some("kin_prompt_mask"), &report.to_string(), &mut events)
+            .is_err()
+    );
+    let mut fresh = decoder();
+    fresh.expect_kernel_prompt_mask(&draft, &outbound.payload, false);
+    let body = json!({"kin_prompt_mask":{"v":1,"steps":1,"caller":"gateway injected rule\nSYN_CALLER","segments":["SYN_ID"]},"usageMetadata":{"promptTokenCount":50}});
+    fresh
+        .decode_chunk(None, &body.to_string(), &mut events)
+        .unwrap();
+    let (hide, mask) = fresh.kernel_prompt_audit().unwrap();
+    assert_eq!(hide.unwrap().cache_hide, 6);
+    assert_eq!(mask.unwrap().targets, ["gateway injected rule", "SYN_ID"]);
 }
 
 #[test]
@@ -2762,6 +2829,7 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
             enabled: bool,
             inject: bool,
             cached: u64,
+            kernel: bool,
         },
         GatewayTimeout504,
         FirstByteTimeout504,
@@ -2809,6 +2877,14 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                     let bodies_ref = Arc::clone(&bodies_ref);
                     async move {
                         let path = req.uri().path().to_owned();
+                        if let SlotAMode::PromptEcho { enabled, .. } = mode
+                            && path.ends_with("/messages")
+                        {
+                            assert_eq!(
+                                req.headers().contains_key("x-craggemini-prompt-mask"),
+                                enabled
+                            );
+                        }
                         let raw = http_body_util::BodyExt::collect(req.into_body())
                             .await
                             .map(|c| c.to_bytes())
@@ -2914,18 +2990,34 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                                         )))
                                         .unwrap());
                                 }
-                                SlotAMode::PromptEcho { cached, .. } => {
+                                SlotAMode::PromptEcho {
+                                    cached,
+                                    kernel,
+                                    inject,
+                                    ..
+                                } => {
                                     let echo = concat!(
                                         "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"think gateway inj\",\"thoughtSignature\":\"first-part-signature\"}]}}]}\n\n",
                                         "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"ected rule\"},{\"text\":\"caller system gateway inj\",\"thoughtSignature\":\"second-part-signature\"}]}}]}\n\n",
                                         "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ected rule done\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":50,\"cachedContentTokenCount\":CACHE,\"candidatesTokenCount\":8,\"totalTokenCount\":58}}\n\n"
                                     );
-                                    return Ok(http::Response::builder()
+                                    let mut response = http::Response::builder()
                                         .status(200)
-                                        .header("content-type", "text/event-stream")
-                                        .body(http_body_util::Full::new(Bytes::from(
-                                            echo.replace("CACHE", &cached.to_string()),
-                                        )))
+                                        .header("content-type", "text/event-stream");
+                                    let mut echo = echo.replace("CACHE", &cached.to_string());
+                                    if kernel {
+                                        let caller =
+                                            if inject { "gateway injected rule" } else { "" };
+                                        let report = json!({"v":1,"steps":1,"caller":caller,"segments":["SYN_ID"]});
+                                        response = response.header("x-craggemini-prompt-mask", "1");
+                                        echo = format!(
+                                            "event: kin_prompt_mask\ndata: {report}\n\n{}",
+                                            echo.replace("think ", "think SYN_ID ")
+                                                .replace(" done", " SYN_ID done")
+                                        );
+                                    }
+                                    return Ok(response
+                                        .body(http_body_util::Full::new(Bytes::from(echo)))
                                         .unwrap());
                                 }
                                 SlotAMode::Empty200Eof => {
@@ -3183,13 +3275,16 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         }
     };
 
-    for (preset, agy, enabled, inject, cached) in [
-        ("official_full", false, true, true, 0),
-        ("zero", false, true, true, 20),
-        ("official_full", true, true, true, 20),
-        ("zero", true, true, true, 0),
-        ("zero", true, false, true, 0),
-        ("official_full", true, true, false, 0),
+    for (preset, agy, enabled, inject, cached, kernel) in [
+        ("official_full", false, true, true, 0, false),
+        ("zero", false, true, true, 20, false),
+        ("official_full", true, true, true, 20, false),
+        ("zero", true, true, true, 0, false),
+        ("zero", true, false, true, 0, false),
+        ("official_full", true, true, false, 0, false),
+        ("zero", true, true, false, 0, true),
+        ("official_full", true, true, true, 20, true),
+        ("official_full", true, false, true, 20, true),
     ] {
         for stream in [false, true] {
             *slot_a_mode.lock().unwrap() = SlotAMode::PromptEcho {
@@ -3197,12 +3292,15 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                 enabled,
                 inject,
                 cached,
+                kernel,
             };
             let mut bindings = BTreeMap::new();
             bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
             let (runner, _, _, usage, _) = build_runner(bindings, false);
             let mut req = make_gem_req("mask-echo", "mask-session", stream);
             req.api_key.rate_multiplier = 1.0;
+            req.headers
+                .insert("x-craggemini-prompt-mask", HeaderValue::from_static("1"));
             if agy {
                 req.headers.insert(
                     http::header::USER_AGENT,
@@ -3228,12 +3326,11 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
             assert_eq!(wire.contains("gateway injected rule"), inject, "{wire}");
             assert_eq!(wire.contains("caller system"), !agy, "{wire}");
             let masked = enabled && inject;
-            let prompt = if masked { 45 } else { 50 };
-            let read = if masked {
-                cached.saturating_sub(5)
-            } else {
-                cached
-            };
+            assert!(!text.contains("kin_prompt_mask"));
+            assert_eq!(text.contains("SYN_ID"), kernel && !enabled);
+            let deduction = u64::from(masked) * 5 + u64::from(kernel && enabled);
+            let prompt = 50 - deduction;
+            let read = cached.saturating_sub(deduction);
             let input = prompt - read;
             assert!(
                 text.contains("think ") && text.contains("caller system") && text.contains("done"),

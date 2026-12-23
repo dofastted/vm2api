@@ -815,7 +815,7 @@ impl CragGeminiClient {
                 if let Some((submission, _)) = target {
                     submission.arm(async { false })?;
                 }
-                let resp = self
+                let mut resp = self
                     .http_bridge
                     .dispatch_typed_http(
                         &ep,
@@ -828,6 +828,9 @@ impl CragGeminiClient {
                         stream_idle_timeout,
                     )
                     .await?;
+                // The raw Google mock never receives an authenticated kernel request.
+                resp.headers
+                    .remove(gateway_platform::gemini_native::KERNEL_PROMPT_MASK_HEADER);
                 return Ok(CragGeminiResponse {
                     status: resp.status,
                     headers: resp.headers,
