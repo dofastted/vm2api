@@ -818,27 +818,38 @@ sessionKey / 授权码导入必须走该槽 SOCKS5。
 - 回退：gate 回复 `OK` 之前不转发业务字节，此阶段失败可回退到同一 VM 的 SSH。两个通道均不可用时，已有会话在原调度预算内等待，超时返回 `503 cluster_slot_reconnecting`（响应已进入 SSE 时发错误事件），保留会话绑定。已可能投递的请求不自动重放或换号，无法确认结果时返回 `502 cluster_delivery_unconfirmed`；已开始的流以错误事件结束，不补成功终止符，也不续传。
 - 本机 Docker 桥：每个节点在 `<data>/cluster/<id>/docker.sock`（0600）监听，`docker -H unix://…/docker.sock ps` 直接操作远端 daemon。数据目录所在文件系统不支持 unix socket（如 WSL `/mnt/*`）时设 `VM2API_CLUSTER_SOCKET_DIR`。
 
-## 机器（普通 Docker 机器，仅 admin）
+## 机器（普通 Docker 机器和 KVM 虚拟机，仅 admin）
 
 和账号槽位无关的普通机器。`:host` 填 `local`（控制面所在主机）或已接入的 Linux 节点 ID。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/machines/:host` | `{ address, machines, jobs }`。只列出带 `vm2api.machine` 标签的容器。`address` 是外部访问这台主机用的地址，本机未设 `PUBLIC_HOST` 时为 `null` |
-| POST | `/machines/:host` | 创建 `{ kind: "docker", image, cpus?, memory_mb?, name?, ports?, env?, restart?, cmd? }`，返回 202 和后台任务 |
-| GET | `/machines/:host/usage` | `{ <容器 ID>: { cpu, memory } }`，只含运行中的机器。`cpu` 是正在使用的核数，`memory` 是字节。读不到的那一台为 `null`，不影响其他机器 |
+| GET | `/machines/:host` | `{ address, machines, jobs }`。只列出带 `vm2api.machine` 标签的机器。`address` 是外部访问这台主机用的地址，本机未设 `PUBLIC_HOST` 时为 `null` |
+| POST | `/machines/:host` | 创建，返回 202 和后台任务。Docker：`{ kind: "docker", image, cpus?, memory_mb?, name?, ports?, env?, restart?, cmd? }`。KVM：`{ kind: "kvm", os, cpus, memory_mb, disk_gb, ssh_key, name?, ports? }`，`os` 为 `debian-12` 或 `ubuntu-24.04` |
+| GET | `/machines/:host/kvm` | `{ ok, reason, disk_total }`：这台主机能不能建 KVM 虚拟机，不能时给出原因。第一次检测会拉取 `debian:13-slim` |
+| GET | `/machines/:host/usage` | `{ <容器 ID>: { cpu, memory } }`，只含运行中的机器。`cpu` 是正在使用的核数，`memory` 是占用宿主机的字节。KVM 另有 `free`（虚拟机内部可用内存）和 `ssh`（SSH 是否有响应），取不到时为 `null`。读不到的那一台为 `null`，不影响其他机器 |
 | POST | `/machines/:host/:id/{start,stop,restart}` | 开机、关机、重启，返回 202 |
-| POST | `/machines/:host/:id/resize` | `{ cpus, memory_mb, current: { cpus, memory } }`，返回 202。`current` 必填，是改之前在列表里看到的值，没设上限填 `null`；和机器现在的大小不一致时返回 `409 size_changed`，不做修改。任务开始后会再核对一次，这时才发现不一致的，任务以同样的提示失败，也不做修改 |
-| GET | `/machines/:host/:id/logs?tail=` | `{ tty, lines: [{ stream, text }] }`，tail 1–5000 |
+| POST | `/machines/:host/:id/resize` | Docker 为 `{ cpus, memory_mb, current: { cpus, memory } }`，立即生效。KVM 为 `{ cpus, memory_mb, disk_gb, current: { cpus, memory, disk_gb } }`，运行中的会先关机再开机。返回 202。`current` 必填，是改之前在列表里看到的值，没设上限填 `null`；和机器现在的大小不一致时返回 `409 size_changed`，不做修改。任务开始后会再核对一次，这时才发现不一致的，任务以同样的提示失败，也不关机、不做修改 |
+| GET | `/machines/:host/:id/logs?tail=` | `{ tty, lines: [{ stream, text }] }`，tail 1–5000。KVM 是串口输出 |
 | DELETE | `/machines/:host/:id` | 删除机器和其中的数据，返回 202 |
 | DELETE | `/machines/:host/jobs/:job` | 清掉一条已结束的记录 |
 
-- 所有针对单台机器的操作都先核对标签，不带 `vm2api.machine` 的容器返回 `403 not_a_machine`。
-- 创建、开关机、改大小和删除都是后台任务，进度和失败原因在列表的 `jobs` 里。`status` 为 `running`、`failed` 或 `done`。成功的任务直接消失，失败的（`error`）和成功但有提醒的（`notice`，例如改大小时 Docker 的警告）保留到清掉或对同一台机器再次操作。同一台机器同时只能有一个任务，创建期间也算，否则返回 `409 machine_busy`。
+- 所有针对单台机器的操作都先核对标签，不带 `vm2api.machine` 的容器返回 `403 not_a_machine`。删除 KVM 的磁盘卷之前也核对卷的标签，不是这台机器的卷同样返回 403，容器和卷都不动。
+- 创建、开关机、改大小和删除都是后台任务，进度和失败原因在列表的 `jobs` 里。`status` 为 `running`、`failed` 或 `done`。成功的任务直接消失，失败的（`error`）和成功但有提醒的（`notice`，例如改大小时 Docker 的警告）保留到清掉或对同一台机器再次操作。失败的任务也可能同时带 `notice`。同一台机器同时只能有一个任务，创建期间也算，否则返回 `409 machine_busy`。
 - `inspected` 为 `false` 表示这台机器的配置没读到，此时 `cpus`、`memory`、`ports` 的 `null` 不代表「没设上限」或「没开端口」。
-- 镜像没准备好、容器没建成，或 Docker 明确返回启动失败，才算创建失败，会删掉已经建出来的容器。Docker 确认启动之后，或启动请求没有回应时，机器一律保留；启动后退出了、正在反复重启或没能确认状态的，在 `notice` 里说明。面板中途重启时留下的容器仍带标签，会出现在列表里，可以删除。
-- 不填 `cpus`、`memory_mb` 表示不设上限。填了就必须是正数，且不超过宿主机总量，否则返回 `400 invalid_size`。
+- 删除列表里没有容器的残留磁盘时，会先查这台机器的容器还在不在。还在就返回 `409 machine_exists`，什么都不删；任务开始后会再查一次。
+- 镜像或 KVM 磁盘没准备好、容器没建成，或 Docker 明确返回启动失败，才算创建失败，会删掉已经建出来的容器和磁盘。Docker 确认启动之后，或启动请求没有回应时，机器一律保留；启动后退出了、正在反复重启或没能确认状态的，在 `notice` 里说明。面板中途重启时留下的半成品仍会出现在列表里，可以删除；没建完的 KVM（`state` 为 `created`）不能开机。
+- Docker 不填 `cpus`、`memory_mb` 表示不设上限。大小必须是正数，且不超过宿主机总量，否则返回 `400 invalid_size`。
 - 只填系统镜像（`debian`、`ubuntu` 等）而没有启动命令时，会自动加上让它保持运行的命令。
+
+KVM 虚拟机：
+
+- 宿主机必须是 amd64，并且映射了 `/dev/kvm` 的容器能打开它，否则返回 `409 kvm_unavailable`。不退回软件模拟，也不改宿主机上的设备权限。
+- 每台虚拟机是一个运行 QEMU 的容器，只映射 `/dev/kvm`，不用特权模式，QEMU 以普通用户运行。运行镜像第一次用到时在目标主机上构建。硬件信息是 QEMU 默认值，没有设置序列号、UUID、MAC 的参数。
+- 系统只用官方云镜像，下载后按官方校验文件核对，不一致就删除并报错。同一台主机只保留一份，每台虚拟机的磁盘是独立的完整副本，放在命名卷 `vm2api-machine-<机器 ID>`。
+- 只能用 SSH 公钥登录，用户名是系统镜像默认的（`debian` / `ubuntu`）。SSH 映射到宿主机 12200–12999 之间的一个端口，建好后不变，见 `ssh_port`。机器删除后端口会给后来的机器用，登录命令带 `-o HostKeyAlias=<machine_id>`，ssh 就按机器核对主机密钥，不会和之前用过这个端口的机器混淆。
+- 关机先通知系统正常关机，最多等 90 秒再强制断电。关机、重启和改大小时强制断电的，任务的 `notice` 会说明，没写入磁盘的数据可能丢失。
+- 磁盘只能扩大。扩大磁盘没有得到明确结果时，任务失败，虚拟机保持关机；明确失败时照旧开机。容器内存上限比虚拟机内存多 256 MB，留给 QEMU。
 
 ## 账号生命周期与死亡槽自动关机
 

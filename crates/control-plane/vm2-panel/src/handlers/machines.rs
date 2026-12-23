@@ -1,4 +1,4 @@
-//! 机器 (`/api/panel/machines/*`, admin only by the ACL's default): plain Docker machines over
+//! 机器 (`/api/panel/machines/*`, admin only by the ACL's default): plain Docker and KVM machines over
 //! [`vm2_cluster::machines::Machines`]. Slow operations answer 202 with their background job; the
 //! list reports its progress. Failures use the cluster routes' envelope (never the session-expiry
 //! status).
@@ -25,6 +25,7 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
         (Method::Get, "/api/panel/machines/:host", get(list)),
         (Method::Post, "/api/panel/machines/:host", post(create)),
         (Method::Get, "/api/panel/machines/:host/usage", get(usage)),
+        (Method::Get, "/api/panel/machines/:host/kvm", get(kvm)),
         (
             Method::Delete,
             "/api/panel/machines/:host/jobs/:job",
@@ -89,6 +90,11 @@ async fn list(State(state): State<PanelState>, Path(host): Path<String>) -> Resp
 async fn usage(State(state): State<PanelState>, Path(host): Path<String>) -> Response {
     let m = or_return!(machines(&state));
     answer(StatusCode::OK, m.usage(&host).await)
+}
+
+async fn kvm(State(state): State<PanelState>, Path(host): Path<String>) -> Response {
+    let m = or_return!(machines(&state));
+    answer(StatusCode::OK, m.kvm(&host).await)
 }
 
 async fn create(State(state): State<PanelState>, Path(host): Path<String>, b: Body) -> Response {

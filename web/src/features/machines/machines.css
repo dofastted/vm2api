@@ -9,6 +9,8 @@
   --m-disk: oklch(0.58 0.16 302);
   --m-docker-bg: oklch(0.945 0.03 245);
   --m-docker-fg: oklch(0.43 0.13 250);
+  --m-kvm-bg: oklch(0.945 0.03 300);
+  --m-kvm-fg: oklch(0.44 0.14 300);
 }
 .dark .machines {
   --m-host: oklch(0.205 0.02 270);
@@ -19,4 +21,6 @@
   --m-disk: oklch(0.74 0.135 305);
   --m-docker-bg: oklch(0.29 0.055 250);
   --m-docker-fg: oklch(0.84 0.08 245);
+  --m-kvm-bg: oklch(0.29 0.06 300);
+  --m-kvm-fg: oklch(0.85 0.08 302);
 }
