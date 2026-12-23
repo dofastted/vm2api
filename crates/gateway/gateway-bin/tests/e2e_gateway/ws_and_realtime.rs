@@ -171,25 +171,6 @@ pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallb
         }
     });
 
-    // 3. Mock hosted Node `:8788` verifying smooth fallback when a platform is disabled
-    let node_fallback_hits = Arc::new(AtomicUsize::new(0));
-    let nf_hits_srv = Arc::clone(&node_fallback_hits);
-    let mock_node = Router::new().fallback(move |req: Request<Body>| {
-        let hits = Arc::clone(&nf_hits_srv);
-        async move {
-            hits.fetch_add(1, Ordering::SeqCst);
-            Json(json!({
-                "fallback": "hosted_node",
-                "path": req.uri().path(),
-            }))
-        }
-    });
-    let node_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let node_addr = node_listener.local_addr().unwrap();
-    let node_task = tokio::spawn(async move {
-        let _ = axum::serve(node_listener, mock_node).await;
-    });
-
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
     engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
 
@@ -311,7 +292,7 @@ pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallb
     let ws_state = GatewayHttpState::new(
         Arc::clone(&handover),
         DataplaneMode::All,
-        node_addr.to_string(),
+        "127.0.0.1:0",
         Some(wired.dataplane.clone()),
     )
     .with_dataplane_platforms(DataplanePlatforms::all());
@@ -411,12 +392,12 @@ pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallb
         "JEV-blocked request must never reach upstream slot"
     );
 
-    // C) Smooth per-platform fallback (`KIN_RUST_DATAPLANE_PLATFORMS=anthropic`) proxies Codex & Gemini to Node!
+    // C) Smooth per-platform fallback (`KIN_RUST_DATAPLANE_PLATFORMS=anthropic`) answers Codex & Gemini with 404
     let anthropic_only = DataplanePlatforms::parse_env(Some("anthropic"), DataplaneMode::Off);
     let partial_state = GatewayHttpState::new(
         Arc::clone(&handover),
         DataplaneMode::Anthropic,
-        node_addr.to_string(),
+        "127.0.0.1:0",
         Some(wired.dataplane.clone()),
     )
     .with_dataplane_platforms(anthropic_only);
@@ -441,19 +422,17 @@ pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallb
             )
             .await
             .unwrap();
-        assert_eq!(fb_resp.status(), StatusCode::OK);
+        assert_eq!(fb_resp.status(), StatusCode::NOT_FOUND);
         let fb_json: Value =
             serde_json::from_slice(&fb_resp.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
-        assert_eq!(fb_json["fallback"], "hosted_node");
+        assert_eq!(fb_json["error"]["code"], "not_found");
     }
-    assert_eq!(node_fallback_hits.load(Ordering::SeqCst), 2);
 
     wired.stop_background_jobs();
     gw_task.abort();
     codex_task.abort();
     jev_task.abort();
-    node_task.abort();
     drop(wired);
     pg.cleanup().await;
 }

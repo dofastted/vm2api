@@ -150,7 +150,7 @@ async fn run_gateway(
         Err(e) if cfg.dataplane_mode == DataplaneMode::Off => {
             warn!(
                 error = %e,
-                "gateway-store unavailable in mode=off; continuing with pure reverse proxy"
+                "gateway-store unavailable in mode=off; continuing without the dataplane"
             );
             None
         }

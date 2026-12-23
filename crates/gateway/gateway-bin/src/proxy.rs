@@ -4,7 +4,6 @@ use crate::handover::{GatewayRole, HandoverCoordinator};
 use crate::route_manifest::RouteOwnership;
 use crate::telemetry::{is_telemetry_path, telemetry_intercept_response};
 use crate::wiring::{GatewayStatsCollector, SpecReloadCoordinator};
-use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
@@ -16,9 +15,6 @@ use gateway_upstream::{
     AgentSessionClient, ClusterDirectDialer, EnabledTargetPlatforms, FailoverRunner,
     InboundEndpointKind, PriceCatalog,
 };
-use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
 use scheduler_core::SchedulerEngine;
 use serde_json::json;
 use std::path::PathBuf;
@@ -127,9 +123,8 @@ pub struct GatewayHttpState {
     pub handover: Arc<HandoverCoordinator>,
     pub dataplane_mode: DataplaneMode,
     pub dataplane_platforms: DataplanePlatforms,
-    /// Loopback host:port of the hosted Node control-plane child (e.g. `"127.0.0.1:8788"`).
+    /// The configured `KIN_NODE_INTERNAL_PORT` address. Nothing dials it.
     pub node_addr: Arc<String>,
-    pub http_client: Client<HttpConnector, Body>,
     pub dataplane: Option<GatewayDataPlane>,
     pub internal_token: Option<Arc<String>>,
     pub stats: Option<GatewayStatsCollector>,
@@ -139,10 +134,9 @@ pub struct GatewayHttpState {
     pub max_body_bytes: usize,
     pub restoring: Arc<AtomicBool>,
     pub runtime_meta: Arc<GatewayRuntimeMeta>,
-    /// Route ownership manifest: classifies every request forwarded to Node (observe only).
+    /// Route ownership manifest: classifies every request that reaches the fallback (observe only).
     pub route_ownership: Arc<RouteOwnership>,
-    /// Optional in-process Rust control plane (mounted only when at least one control-plane
-    /// route group is assigned to `rust` via `KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_*`).
+    /// Optional in-process Rust control plane.
     pub control_plane: Option<Arc<ControlPlaneRuntime>>,
 }
 
@@ -153,11 +147,6 @@ impl GatewayHttpState {
         node_addr: impl Into<String>,
         dataplane: Option<GatewayDataPlane>,
     ) -> Self {
-        let mut connector = HttpConnector::new();
-        connector.set_nodelay(true);
-        let http_client = Client::builder(TokioExecutor::new())
-            .pool_max_idle_per_host(128)
-            .build(connector);
         let restoring_env = std::env::var("KIN_GATEWAY_RESTORING")
             .ok()
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
@@ -166,7 +155,6 @@ impl GatewayHttpState {
             dataplane_mode,
             dataplane_platforms: DataplanePlatforms::from_mode(dataplane_mode),
             node_addr: Arc::new(node_addr.into()),
-            http_client,
             dataplane,
             internal_token: None,
             stats: None,
@@ -316,7 +304,7 @@ async fn handle_gateway_request(
         return handle_internal_gateway_stats(&state, req.headers());
     }
 
-    // 1b'. Internal route-ownership counters (token-protected): what was forwarded to Node and
+    // 1b'. Internal route-ownership counters (token-protected): what no handler answered and
     //      whether the route manifest knows it.
     if method == Method::GET && path == "/internal/v1/gateway/routes" {
         return handle_internal_gateway_routes(&state, req.headers());
@@ -451,8 +439,8 @@ async fn handle_gateway_request(
     }
 
     // 4. WebSocket Upgrade: native Rust `/v1/responses` when Codex/API dataplane is enabled,
-    //    native Rust control-plane terminal/desktop/shell WS when its route group is `rust`,
-    //    otherwise transparent tunnel to hosted Node.
+    //    native Rust control-plane terminal/desktop/shell WS,
+    //    otherwise a 404.
     if is_websocket_upgrade(req.headers()) {
         if (path == "/v1/responses" || path == "/responses")
             && state.dataplane.is_some()
@@ -513,9 +501,7 @@ async fn handle_gateway_request(
     //      `web/dist`) dispatched strictly according to `RouteOwnership`
     //      (`KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_<GROUP>`).
     if let Some(cp) = state.control_plane.as_ref() {
-        if (path == "/api/integration" || path.starts_with("/api/integration/"))
-            && state.route_ownership.owner_of("integration") == crate::route_manifest::Owner::Rust
-        {
+        if path == "/api/integration" || path.starts_with("/api/integration/") {
             let _inflight = inflight;
             return cp.dispatch_integration(req).await;
         }
@@ -636,7 +622,7 @@ async fn handle_gateway_request(
     }
 
     // 5b. CRAG V5.1 `POST /v1/agent/sessions` (native Rust multisession streaming when Anthropic
-    //     dataplane is enabled; falls back to hosted Node `:8788` otherwise).
+    //     dataplane is enabled; 404 otherwise).
     //     Uses WHATWG URL path normalization matching Node so dot-segments cannot bypass Rust.
     if is_agent_sessions {
         if state.dataplane_platforms.anthropic && state.dataplane.is_some() {
@@ -646,7 +632,7 @@ async fn handle_gateway_request(
     }
 
     // 5c. P2 Native Action Routes:
-    //     - `POST /v1/alpha/search` | `/alpha/search` (Codex search; falls back to Node when codex=false)
+    //     - `POST /v1/alpha/search` | `/alpha/search` (Codex search; 404 when codex=false)
     //     - `POST /v1/images/generations` | `/images/generations` & `edits` (Gemini & Codex images)
     if method == Method::POST && (path == "/v1/alpha/search" || path == "/alpha/search") {
         if state.dataplane_platforms.codex {
@@ -754,8 +740,8 @@ async fn handle_gateway_request(
     }
 
     // 7. Catch-all `GET /**` 404 when `other` is owned by Rust (after static disk lookup and
-    //    every API/panel/inference route had its turn), otherwise transparently stream-proxy to
-    //    hosted Node `127.0.0.1:8788` (a JSON 404 in zero-Node mode, see `proxy_http_streaming`).
+    //    every API/panel/inference route had its turn), otherwise the JSON 404 of
+    //    `proxy_http_streaming`.
     if state
         .route_ownership
         .should_serve_catchall_in_rust(method.as_str(), &path)

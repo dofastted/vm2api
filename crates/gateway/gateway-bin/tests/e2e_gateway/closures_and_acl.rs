@@ -1400,17 +1400,6 @@ pub(crate) async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fall
     )
     .unwrap();
 
-    // Mock Node fallback server for `DataplaneMode::Off` check
-    let node_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let node_addr = node_listener.local_addr().unwrap();
-    let node_task = tokio::spawn(async move {
-        let app = Router::new().route(
-            "/v1/agent/sessions",
-            post(|| async move { Json(json!({ "fallback": "node_agent_sessions" })) }),
-        );
-        let _ = axum::serve(node_listener, app).await;
-    });
-
     let raw_key = "sk-e2e-agent-1-5";
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
     let cfg = GatewayConfig {
@@ -1507,7 +1496,7 @@ pub(crate) async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fall
     let state = GatewayHttpState::new(
         Arc::clone(&handover),
         DataplaneMode::Anthropic,
-        node_addr.to_string(),
+        "127.0.0.1:0",
         Some(dp.clone()),
     )
     .with_dataplane_platforms(DataplanePlatforms::all());
@@ -1725,13 +1714,8 @@ pub(crate) async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fall
     fs::write(&cfg.routing_file, "{}").unwrap();
     wired.store.runtime_view.reload_routing_now();
 
-    // 3. `DataplaneMode::Off` falls back cleanly to hosted Node
-    let off_state = GatewayHttpState::new(
-        handover,
-        DataplaneMode::Off,
-        node_addr.to_string(),
-        Some(dp),
-    );
+    // 3. `DataplaneMode::Off` does not serve agent sessions: 404
+    let off_state = GatewayHttpState::new(handover, DataplaneMode::Off, "127.0.0.1:0", Some(dp));
     let off_resp = build_gateway_router(off_state)
         .oneshot(
             Request::builder()
@@ -1743,14 +1727,13 @@ pub(crate) async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fall
         )
         .await
         .unwrap();
-    assert_eq!(off_resp.status(), StatusCode::OK);
+    assert_eq!(off_resp.status(), StatusCode::NOT_FOUND);
     let off_json: Value =
         serde_json::from_slice(&off_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(off_json["fallback"], "node_agent_sessions");
+    assert_eq!(off_json["error"]["code"], "not_found");
 
     wired.stop_background_jobs();
     uds_task.abort();
-    node_task.abort();
     drop(wired);
     pg.cleanup().await;
 }
