@@ -244,8 +244,8 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
       const connect = body.action === 'connect'
       setResult(
         connect
-          ? config.api_base
-            ? '自定义端点连接成功'
+          ? body.api_base
+            ? `自定义端点连接成功`
             : 'DeepSeek 连接成功'
           : reply.skipped
             ? `无需翻译 · ${reply.text}`
@@ -631,8 +631,8 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
               <p className='text-xs text-muted-foreground'>
                 {local
                   ? '测试只在本地运行。'
-                  : (config.api_base
-                      ? `测试会调用自定义端点（${config.api_base}）`
+                  : (draft.api_base
+                      ? `测试会调用自定义端点（${draft.api_base}）`
                       : '测试会调用 DeepSeek') +
                     '，可能产生费用：用上面填写的密钥，留空则用当前生效的密钥。换端点后密钥留空，会把现有密钥（含环境变量 DEEPSEEK_API_KEY）发给新端点。'}
                 测试不保存设置。
