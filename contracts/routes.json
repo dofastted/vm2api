@@ -6514,6 +6514,39 @@
   },
   {
    "method": "GET",
+   "path": "/api/panel/plugins/:id/audio",
+   "aliases": [],
+   "group": "panel",
+   "node_impl": "rust-only (crates/control-plane/vm2-panel/src/handlers/plugins.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "PUT",
+   "path": "/api/panel/plugins/:id/audio",
+   "aliases": [],
+   "group": "panel",
+   "node_impl": "rust-only (crates/control-plane/vm2-panel/src/handlers/plugins.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/panel/plugins/:id/audio",
+   "aliases": [],
+   "group": "panel",
+   "node_impl": "rust-only (crates/control-plane/vm2-panel/src/handlers/plugins.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "GET",
    "path": "/api/panel/machines/:host",
    "aliases": [],
    "group": "vm_cluster",

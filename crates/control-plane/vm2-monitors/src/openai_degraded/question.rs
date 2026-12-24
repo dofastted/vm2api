@@ -92,7 +92,8 @@ fn candy_answer(text: &str) -> bool {
     )
 }
 
-pub(super) fn grade(question: Option<&CustomQuestion>, reply: &Value) -> ProbeOutcome {
+/// `audio` is the passing audio probe's detail, kept so the result still says what was heard.
+pub(super) fn grade(question: Option<&CustomQuestion>, reply: &Value, audio: &str) -> ProbeOutcome {
     let name = question.map_or("糖果题", |q| q.name.as_str());
     let detail = format!("音频通过 · {name}");
     let status = reply["status"].as_u64().unwrap_or_default();
@@ -115,11 +116,11 @@ pub(super) fn grade(question: Option<&CustomQuestion>, reply: &Value) -> ProbeOu
     };
     if correct {
         ProbeOutcome::Normal {
-            detail: format!("{detail}通过"),
+            detail: format!("{detail}通过 · {audio}"),
         }
     } else {
         ProbeOutcome::Degraded {
-            detail: format!("{detail}答错"),
+            detail: format!("{detail}答错 · {audio}"),
         }
     }
 }

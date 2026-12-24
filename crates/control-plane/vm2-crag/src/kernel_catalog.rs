@@ -27,10 +27,17 @@ pub struct PinnedRelease {
 /// `CRAG_PINNED_RELEASES` (admin/kernel-catalog.mjs:72-446), generated from the Node array.
 pub const CRAG_PINNED_RELEASES: &[PinnedRelease] = &[
     PinnedRelease {
-        tag: "payload-2026.12.24-crag-6.0.45",
+        tag: "payload-2026.12.25-crag-6.0.46",
         label: Some(
-            "6.0.45（推荐）请求体上限跟随网页设置，最高 128M（需配套升级网关，绑定 CC 2.1.354）",
+            "6.0.46（推荐）续接对话少写盘，损坏的续接记录自动隔离（需网关 v2.0.243 或更高，绑定 CC 2.1.354）",
         ),
+        size: 175210283,
+        manifest_sha256: "7df2f8514fe2d001ad6fd2c571c98bd2251513392bc16ae32738638d44c96cad",
+        sha256: "7134fdc625ed5c05f9c5d7b013b0015c603ebe27825db32e901fec97a67a1de4",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.24-crag-6.0.45",
+        label: Some("6.0.45 请求体上限跟随网页设置，最高 128M（需配套升级网关，绑定 CC 2.1.354）"),
         size: 175210361,
         manifest_sha256: "49a34263b3169a135dedd9e4a36286575b702d48c680c7559a37238712873719",
         sha256: "7cfff92b8ba30c40774d8b34c38da5d7f42afbd85d3e0f0d43ef1f5fe7b75a1c",
