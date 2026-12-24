@@ -16,6 +16,7 @@ mod links;
 mod live_snapshot;
 mod queue_handoff;
 mod reserve;
+mod risk_ops;
 mod sticky;
 mod topology;
 
@@ -311,6 +312,8 @@ pub struct SchedulerEngine {
     quality: QualityStats,
     /// R7 (#4280): per-session escape cooldown deadlines (`cooldown_until_ms`), Leader-only memory.
     session_escape_cooldowns: DashMap<ScopedSessionKey, u64>,
+    /// Per-node 10m sliding-window tracker for protective cooldown on 2+ real upstream refusals.
+    refusal_cooldowns: Mutex<crate::risk_guards::NodeRefusalCooldownTracker>,
     daily_ledger: DailySessionLedger,
     /// Live per-account in-flight counters behind `codex.quota.account_max_concurrency`.
     account_caps: AccountConcurrency,
@@ -370,6 +373,7 @@ impl SchedulerEngine {
             pool_last_probe_at_ms: DashMap::new(),
             quality: QualityStats::new(),
             session_escape_cooldowns: DashMap::new(),
+            refusal_cooldowns: Mutex::new(crate::risk_guards::NodeRefusalCooldownTracker::default()),
             daily_ledger: DailySessionLedger::new(),
             account_caps: AccountConcurrency::default(),
             health_tracker: CredentialHealthTracker::new(),

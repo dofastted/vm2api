@@ -759,7 +759,7 @@ impl SchedulerEngine {
 
             // Concurrency & kernel-saturation limit (SSOT: `node.capacity` already resolves
             // inherited tier defaults vs. per-slot overrides, matching `admission` / `live_snapshot`).
-            let eff_max_concurrency = st.effective_max_concurrency(cap);
+            let eff_max_concurrency = st.effective_max_concurrency_at(cap, now);
             // `ready_slots == 0` means every kernel slot ran a request when the kernel was
             // sampled. The end of any request here discards that sample.
             let kernel_slots_full =

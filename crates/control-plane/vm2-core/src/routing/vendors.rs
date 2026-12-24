@@ -357,8 +357,7 @@ pub fn legacy_policy(doc: &Value, vendor: &str) -> Value {
         .min(30000);
     let overflow = match pool["session_overflow_policy"].as_str() {
         Some(v @ ("wait_then_spill" | "spill_immediately" | "strict")) => v,
-        _ if busy > 0 => "wait_then_spill",
-        _ => "spill_immediately",
+        _ => "wait_then_spill",
     };
     let enabled = sticky["enabled"] != false;
     let machine = sticky["machine_enabled"].as_bool().unwrap_or(enabled);

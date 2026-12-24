@@ -218,7 +218,8 @@ fn default_of(k: &str) -> Value {
         "exclusive_members" | "allow_cross_prompt_fallback" => json!(false),
         "provider_scope" => json!("mixed"),
         "pool_role" => json!("standard"),
-        "sort_order" | "session_busy_wait_ms" => json!(0),
+        "sort_order" => json!(0),
+        "session_busy_wait_ms" => json!(5000),
         "intra_tier_strategy" => json!("inherit"),
         "session_queue_max" => json!(16),
         "session_queue_timeout_ms" => json!(60000),
@@ -226,7 +227,7 @@ fn default_of(k: &str) -> Value {
         "queue_max" => json!(50),
         "machine_ttl_seconds" => json!(604800),
         "session_ttl_seconds" => json!(86400),
-        "session_overflow_policy" => json!("spill_immediately"),
+        "session_overflow_policy" => json!("wait_then_spill"),
         "system_prompt_preset" => json!("official_full"),
         "client_system_policy" => json!("prepend_pool"),
         "jev_profile" => json!("inherit_global"),
@@ -1129,6 +1130,139 @@ pub fn evaluate_member_conflicts(
             }
         }
     }
+    Ok(warnings)
+}
+
+/// Enforce proxy `/24` exclusivity, zero-inject datacenter ISP restriction, and legacy
+/// `official_full` -> `zero_inject` account switch guard across active Claude VM members.
+async fn evaluate_pool_risk_guards(
+    store: &vm2_store::Store,
+    target: &Value,
+    members: &[Value],
+    vm_by_id: &HashMap<String, Value>,
+    routing: &Value,
+    now_ms: i64,
+    confirm_legacy_persona_switch: bool,
+) -> Result<Vec<Value>, PoolErr> {
+    let str_of = |p: &Value, k: &str| p.get(k).map(to_js_string).unwrap_or_default();
+    let not_false = |v: Option<&Value>| v != Some(&Value::Bool(false));
+    let mut warnings = Vec::new();
+    let pool_id = str_of(target, "id");
+    let pool_name = str_of(target, "name");
+    let target_is_zero = str_of(target, "system_prompt_mode")
+        .eq_ignore_ascii_case("zero_inject");
+
+    if target_is_zero
+        && str_of(target, "session_overflow_policy").eq_ignore_ascii_case("spill_immediately")
+    {
+        warnings.push(json!({
+            "code": "zero_inject_spill_immediately",
+            "message": "风险提示：零注入池建议将 session_overflow_policy 设为 wait_then_spill 且 session_busy_wait_ms >= 5000，避免高并发会话瞬间横向扩散。"
+        }));
+    }
+
+    let claude_ids: Vec<String> = members
+        .iter()
+        .filter(|m| not_false(m.get("enabled")) && str_of(m, "node_type") == "claude_vm")
+        .map(|m| str_of(m, "node_id"))
+        .filter(|id| !id.is_empty())
+        .collect();
+    if claude_ids.is_empty() {
+        return Ok(warnings);
+    }
+
+    if target_is_zero {
+        let routing_js = vm2_slot::json_bridge::from_serde(routing);
+        for vm_id in &claude_ids {
+            let Some(vm) = vm_by_id.get(vm_id) else {
+                continue;
+            };
+            let prev_persona = vm2_slot::kernel_config::resolve_slot_persona_preset(
+                &vm2_slot::json_bridge::from_serde(vm),
+                &routing_js,
+            );
+            let created_ms = vm2_slot::proxy_risk::parse_timestamp_ms(vm.get("created_at"));
+            if let Some(check) = vm2_slot::proxy_risk::check_legacy_persona_zero_switch(
+                vm_id,
+                created_ms,
+                now_ms,
+                prev_persona,
+                true,
+                confirm_legacy_persona_switch,
+            ) {
+                if check.blocked {
+                    return Err(PoolErr {
+                        status: Some(StatusCode::CONFLICT.as_u16()),
+                        code: "legacy_persona_switch_blocked".into(),
+                        message: check.message,
+                        conflicting_pools: None,
+                    });
+                }
+                warnings.push(json!({
+                    "code": "legacy_persona_switch_confirmed",
+                    "node_id": vm_id,
+                    "age_days": check.age_days,
+                    "message": check.message,
+                }));
+            }
+        }
+    }
+
+    if let Ok(rows) = store.proxies().load_all().await {
+        let mut vm_subnets: HashMap<String, (Option<String>, String)> = HashMap::new();
+        let mut vm_dc_isp: HashMap<String, (Option<String>, &'static str)> = HashMap::new();
+        for row in rows {
+            let rv = Value::Object(row);
+            let pid = rv.get("id").and_then(Value::as_str).map(str::to_owned);
+            let subnet = vm2_slot::proxy_risk::proxy_slash24(&rv);
+            let (tier, matched_isp) = vm2_slot::proxy_risk::classify_proxy_value(&rv);
+            let bound = vm2_slot::exit::parse_bound_vm_ids(
+                rv.get("bound_vm_id")
+                    .map(|v| vm2_slot::json_bridge::from_serde(v))
+                    .as_ref(),
+            );
+            for vm_id in bound {
+                if let Some(ref s) = subnet {
+                    vm_subnets.insert(vm_id.clone(), (pid.clone(), s.clone()));
+                }
+                if tier == vm2_slot::proxy_risk::ProxyIspTier::DatacenterHighRisk {
+                    vm_dc_isp.insert(vm_id, (pid.clone(), matched_isp.unwrap_or("datacenter")));
+                }
+            }
+        }
+        let conflicts = vm2_slot::proxy_risk::audit_pool_member_subnets(
+            &pool_id,
+            &pool_name,
+            &vm_subnets,
+            &claude_ids,
+        );
+        if let Some(first) = conflicts.first() {
+            return Err(PoolErr {
+                status: Some(StatusCode::CONFLICT.as_u16()),
+                code: "proxy_subnet_conflict".into(),
+                message: format!(
+                    "同池 /24 子网互斥：活跃账号 {} 与 {} 共用 {}，禁止同池绑定以免连坐封号。",
+                    first.vm_id, first.peer_vm_id, first.subnet
+                ),
+                conflicting_pools: None,
+            });
+        }
+        if target_is_zero {
+            for vm_id in &claude_ids {
+                if let Some((_pid, isp)) = vm_dc_isp.get(vm_id) {
+                    return Err(PoolErr {
+                        status: Some(StatusCode::CONFLICT.as_u16()),
+                        code: "proxy_datacenter_isp_forbidden".into(),
+                        message: format!(
+                            "零注入池禁止加入使用高危机房代理（{isp}）的账号 {vm_id}，请先换绑家宽 ISP 代理。"
+                        ),
+                        conflicting_pools: None,
+                    });
+                }
+            }
+        }
+    }
+
     Ok(warnings)
 }
 
@@ -3069,6 +3203,8 @@ async fn pool_create(State(state): State<PanelState>, body: Body) -> Response {
         }
         let ctx = build_live_ctx(&d, &p7.store, now).await?;
         let mut members = None;
+        let confirm_legacy =
+            body.get("confirm_legacy_persona_switch") == Some(&Value::Bool(true));
         if body.as_object().is_some_and(|o| o.contains_key("members")) {
             let list = normalize_member_list(body.get("members"), &ctx.vm_by_id, &ctx.ep_by_id)?;
             let mut target = norm_v.clone();
@@ -3080,6 +3216,18 @@ async fn pool_create(State(state): State<PanelState>, body: Body) -> Response {
                 &ctx.vm_by_id,
                 &ctx.routing,
             )?);
+            warnings.extend(
+                evaluate_pool_risk_guards(
+                    &p7.store,
+                    &target,
+                    &list,
+                    &ctx.vm_by_id,
+                    &ctx.routing,
+                    now,
+                    confirm_legacy,
+                )
+                .await?,
+            );
             members = Some(list);
         }
         let repo = p7.store.scheduler_pools();
@@ -3156,10 +3304,13 @@ async fn pool_patch(
             )?);
         }
         let ctx = build_live_ctx(&d, &p7.store, now).await?;
+        let confirm_legacy =
+            body.get("confirm_legacy_persona_switch") == Some(&Value::Bool(true));
         if changed("exclusive_members")
             || changed("system_prompt_mode")
             || changed("provider_scope")
             || changed("enabled")
+            || changed("session_overflow_policy")
         {
             let mut target = next_v.clone();
             target["id"] = json!(id);
@@ -3175,6 +3326,18 @@ async fn pool_patch(
                 &ctx.vm_by_id,
                 &ctx.routing,
             )?);
+            warnings.extend(
+                evaluate_pool_risk_guards(
+                    &p7.store,
+                    &target,
+                    &members,
+                    &ctx.vm_by_id,
+                    &ctx.routing,
+                    now,
+                    confirm_legacy,
+                )
+                .await?,
+            );
         }
         let updated = repo
             .update(&id, &next)
@@ -3243,8 +3406,22 @@ async fn pool_members(
         };
         let members = normalize_member_list(raw, &ctx.vm_by_id, &ctx.ep_by_id)?;
         let all = all_pools(&p7.store).await?;
-        let warnings =
+        let confirm_legacy =
+            body.get("confirm_legacy_persona_switch") == Some(&Value::Bool(true));
+        let mut warnings =
             evaluate_member_conflicts(&existing, &members, &all, &ctx.vm_by_id, &ctx.routing)?;
+        warnings.extend(
+            evaluate_pool_risk_guards(
+                &p7.store,
+                &existing,
+                &members,
+                &ctx.vm_by_id,
+                &ctx.routing,
+                now,
+                confirm_legacy,
+            )
+            .await?,
+        );
         let maps: Vec<Map<String, Value>> = members
             .iter()
             .filter_map(|m| m.as_object().cloned())

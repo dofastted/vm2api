@@ -553,13 +553,26 @@ impl<S: SlotRecords> ExitController<S> {
         vm_id: &str,
         actor: &str,
     ) -> Result<ExplicitOutcome, ControlError> {
+        let empty = std::collections::HashSet::new();
+        self.explicit_allocate_with_filter(vm_id, actor, &empty, false)
+    }
+
+    /// `POST /vms/:id/allocate-proxy` enforcing same-pool `/24` exclusivity and optional
+    /// zero-inject datacenter ISP exclusion.
+    pub fn explicit_allocate_with_filter(
+        &mut self,
+        vm_id: &str,
+        actor: &str,
+        forbidden_subnets: &std::collections::HashSet<String>,
+        forbid_datacenter: bool,
+    ) -> Result<ExplicitOutcome, ControlError> {
         if self.slots.get(vm_id).is_none() {
             return Err(ControlError::VmNotFound);
         }
         let row = self
             .pool
             .pool
-            .allocate_for_vm(vm_id, None, false)
+            .allocate_for_vm_with_filter(vm_id, None, false, forbidden_subnets, forbid_datacenter)
             .ok_or_else(|| ControlError::Pool("no_free_proxy".into()))?;
         let audit =
             self.explicit_rewrite(vm_id, Some(&with_auth(&row)), "explicit_allocate", actor)?;

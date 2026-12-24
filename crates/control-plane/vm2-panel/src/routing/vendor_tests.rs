@@ -208,7 +208,7 @@ fn migration_freezes_legacy_inheritance_before_normalization_and_only_writes_onc
         assert_eq!(policy["session"]["session_queue_timeout_ms"], deadline);
         assert_eq!(
             policy["session"]["session_overflow_policy"],
-            "spill_immediately"
+            "wait_then_spill"
         );
         assert_eq!(doc["health_probe"][name]["realtime_probe"], false);
         assert_eq!(

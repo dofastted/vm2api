@@ -3590,6 +3590,22 @@ impl FailoverRunner {
                             None,
                         ) {
                             if verdict.is_policy_refusal {
+                                if !is_auto_mode_classifier {
+                                    if let Some(until_ms) = self
+                                        .engine()
+                                        .record_node_upstream_refusal(
+                                            node.node_key.as_str(),
+                                            self.engine().now_ms(),
+                                        )
+                                    {
+                                        tracing::warn!(
+                                            node_key = %node.node_key,
+                                            cooldown_until_ms = until_ms,
+                                            reason = %verdict.reason,
+                                            "node entered protective cooldown after repeated upstream refusals"
+                                        );
+                                    }
+                                }
                                 let allow_device_ban = verdict.reason
                                     != "upstream:reasoning_extraction"
                                     || recorded_ban.ban().is_some_and(|b| b.scope == "device");
@@ -3647,6 +3663,11 @@ impl FailoverRunner {
                                         &facts.requested_model,
                                     );
                                     canonical.status = 400;
+                                    if verdict.is_policy_refusal {
+                                        // Never failover/retry a policy refusal (incl. Reasoning Extraction)
+                                        // onto another account.
+                                        canonical.retryable = false;
+                                    }
                                     replaced_with_400_copy = true;
                                 }
                             }

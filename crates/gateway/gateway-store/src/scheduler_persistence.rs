@@ -2263,9 +2263,9 @@ fn resolve_db_pool_idle_first_window_seconds(
 
 fn parse_session_overflow_policy(raw: &str) -> SessionOverflowPolicy {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "wait_then_spill" => SessionOverflowPolicy::WaitThenSpill,
+        "spill_immediately" => SessionOverflowPolicy::SpillImmediately,
         "strict" => SessionOverflowPolicy::Strict,
-        _ => SessionOverflowPolicy::SpillImmediately,
+        _ => SessionOverflowPolicy::WaitThenSpill,
     }
 }
 

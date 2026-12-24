@@ -330,6 +330,23 @@ impl FailoverRunner {
             } else {
                 "refusal"
             };
+            if matches!(
+                target_channel,
+                TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+            ) {
+                let nk = format!("claude_vm:{node_id}");
+                if let Some(until_ms) = self
+                    .engine()
+                    .record_node_upstream_refusal(&nk, self.engine().now_ms())
+                {
+                    tracing::warn!(
+                        node_key = %nk,
+                        cooldown_until_ms = until_ms,
+                        refusal_marker,
+                        "node entered protective cooldown after repeated upstream refusals"
+                    );
+                }
+            }
             let recorded_ban = self
                 .record_upstream_refusal_bounded(
                     risk_principal,
@@ -607,6 +624,23 @@ impl FailoverRunner {
             } else {
                 "refusal"
             };
+            if matches!(
+                target_channel,
+                TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+            ) {
+                let nk = format!("claude_vm:{node_id}");
+                if let Some(until_ms) = self
+                    .engine()
+                    .record_node_upstream_refusal(&nk, self.engine().now_ms())
+                {
+                    tracing::warn!(
+                        node_key = %nk,
+                        cooldown_until_ms = until_ms,
+                        refusal_marker,
+                        "node entered protective cooldown after repeated upstream refusals"
+                    );
+                }
+            }
             let recorded_ban = self
                 .record_upstream_refusal_bounded(
                     risk_principal,

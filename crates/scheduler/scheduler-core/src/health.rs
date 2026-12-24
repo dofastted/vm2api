@@ -1906,6 +1906,9 @@ pub fn record_healthy_recovery(
             None => grant.clone(),
         };
         // Q1 = B: the half-open probe succeeded -> the transient ban is released.
+        if st.last_success_at_ms < now_ms {
+            st.last_success_at_ms = now_ms;
+        }
         if let Some(lid) = success_lease_id {
             if st.release_transient_ban_on_probe_success(lid) {
                 cleared_active_cooldown = true;

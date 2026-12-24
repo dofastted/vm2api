@@ -620,6 +620,7 @@ impl SchedulerEngine {
             self.unbind_sticks_matching_with_watermark(None, nk, *scope, false, now);
         }
 
+        let canary_armed = self.arm_cold_node_canaries(now, 0, 0);
         self.bootstrapped.store(true, Ordering::Release);
         self.config_notify.notify_waiters();
         self.try_handoff_all_waiting_pools();
@@ -630,7 +631,7 @@ impl SchedulerEngine {
             None,
             None,
             Some(format!(
-                "config_version={config_version},orphans_reaped={orphans_reaped}"
+                "config_version={config_version},orphans_reaped={orphans_reaped},canary_armed={canary_armed}"
             )),
         );
 
