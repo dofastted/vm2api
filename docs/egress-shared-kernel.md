@@ -6,7 +6,7 @@
 
 控制面通过单一真源 helper `resolveEgressBin()` 选择出口二进制（优先级从高到低）：
 
-1. **`KIN_EGRESS_BIN`**（集群节点分发优先 **`KIN_CLUSTER_EGRESS_BIN`**）：显式指定绝对路径时始终优先。
+1. **`KIN_EGRESS_BIN`**（集群节点分发优先 **`KIN_CLUSTER_EGRESS_BIN`**）：显式指定绝对路径时优先。例外：`KIN_EGRESS_BIN` 指向旧默认位置的 `kin-egress`（`/opt/vm2api/bin/`、`<项目目录>/bin/`、`/opt/kin-gateway/bin/`）且没有设置 `KIN_EGRESS_ENGINE=go` 时，按未设置处理，使用 `kin-proxy`（v2.0.64 及更早的 compose 写死了这个值，面板升级不会改它）。
 2. **`KIN_EGRESS_ENGINE=go`**：强制切回 Go `bin/kin-egress`（**一行秒回滚**，无需改 `egress.json` 路径；二进制指纹变化会自动重建 helper）。
 3. **`KIN_EGRESS_ENGINE=rust`**：强制使用 Rust `bin/kin-proxy`；若缺失二进制则 **fail-closed 报错拒绝**（`egress_rust_binary_missing`），不静默回退。
 4. **未设置（默认 `rust`）**：打包镜像默认含静态 `musl` 版 `bin/kin-proxy`（100% 默认走 Rust）；未编 Rust 的本地开发树若缺失 `bin/kin-proxy` 且存在 `bin/kin-egress`，会打印一次告警并平滑回退 `bin/kin-egress`。
