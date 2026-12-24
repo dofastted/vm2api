@@ -89,6 +89,10 @@ export const PASS_REASONS: Record<string, { label: string; hint: string }> = {
   },
   regex: { label: '正则未命中', hint: '决策模型关闭或跳过' },
   'fail-open': { label: '模型故障放行', hint: '打分失败，按失败放行出站' },
+  'user-empty': {
+    label: '无用户输入豁免',
+    hint: '本轮无新增用户文本（如纯工具结果续写），跳过模型打分',
+  },
   classifier: {
     label: '内置分类器豁免',
     hint: '自动模式分类器侧请求，跳过内容规则与模型审核',
