@@ -492,8 +492,8 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
           <p className='text-xs leading-relaxed text-muted-foreground'>
             网关进程启动以来 · 英文跳过 {stats.english} · 工具续接{' '}
             {stats.tool_result} · 沿用已发译文 {stats.recalled} · 无需翻译{' '}
-            {stats.unchanged} · 无新增文本{' '}
-            {stats.no_input} · 重试 {stats.retries}
+            {stats.unchanged} · 无新增文本 {stats.no_input} · 重试{' '}
+            {stats.retries}
             {Object.entries(stats.errors).map(
               ([code, count]) => ` · ${code} × ${count}`
             )}
