@@ -141,6 +141,16 @@ class RestoreEgressTests(unittest.TestCase):
         self.assertEqual(self.host_state(fixture), before)
         self.assertFalse(fixture.pending.exists())
 
+    def test_upgraded_daemon_finishes_a_job_cut_short_on_the_old_pin(self):
+        fixture, bundle = self.installed(GO, GO)
+        before = self.host_state(fixture)
+        self.crash_after_apply(fixture, bundle)
+        upgraded, _ = self.bundle("upgraded", RUST)
+        fixture.egress.write_bytes(RUST)
+        fixture.daemon(upgraded).finish_transaction()
+        self.assertEqual(self.host_state(fixture), before)
+        self.assertFalse(fixture.pending.exists())
+
     def test_altered_backup_is_not_installed(self):
         fixture, bundle = self.installed(GO, RUST)
         self.crash_after_apply(fixture, bundle)
@@ -158,7 +168,6 @@ class RestoreEgressTests(unittest.TestCase):
         self.crash_after_apply(fixture, bundle)
         daemon = fixture.daemon(bundle)
         self.assertTrue((daemon.transaction / "before/runtime/bin/kin-egress").is_file())
-        self.assertFalse((daemon.transaction / "before/egress.json").exists())
         daemon.finish_transaction()
         self.assertEqual(self.host_state(fixture), before)
 
