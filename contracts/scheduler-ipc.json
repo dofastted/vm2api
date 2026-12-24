@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "doc": "The internal HTTP API between the Node control plane and the Rust scheduler / gateway. served_on: scheduler_uds = the Unix socket of kin-scheduler (and of the scheduler embedded in kin-gateway), scheduler_uds_embedded = additionally mounted on that socket only when it is embedded in kin-gateway, gateway_http = the gateway's TCP port. Every request carries x-kin-internal-token. `request`/`response` name the Rust types in scheduler-proto (scheduler_uds endpoints) or describe the body. node_client says whether the Node tree calls it (scheduler-client.mjs, cache/index.mjs). Both sides assert this table: the daemon probes its real router, the gateway scans its route literals, the Node test scans its client.",
+ "doc": "The internal HTTP API between the Node control plane and the Rust scheduler / gateway. served_on: scheduler_uds = the Unix socket of the scheduler embedded in kin-gateway, scheduler_uds_embedded = mounted on that socket by kin-gateway rather than by the scheduler library router, gateway_http = the gateway's TCP port. Every request carries x-kin-internal-token. `request`/`response` name the Rust types in scheduler-proto (scheduler_uds endpoints) or describe the body. node_client says whether the Node tree calls it (scheduler-client.mjs, cache/index.mjs). Both sides assert this table: the daemon probes its real router, the gateway scans its route literals, the Node test scans its client.",
  "endpoints": [
   {
    "name": "health",

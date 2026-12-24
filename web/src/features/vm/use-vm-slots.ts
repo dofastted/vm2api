@@ -124,7 +124,9 @@ export function useVmSlots({ live = true }: { live?: boolean } = {}) {
       }
     >()
     const geminiSlots = geminiInventory.environments.map((environment) => {
-      const proxy = proxyById.get(environment.proxy_id)
+      const proxy = environment.proxy_id
+        ? proxyById.get(environment.proxy_id)
+        : undefined
       const expiryEpoch = geminiSlotExpiryEpoch(environment, geminiClockNow)
       const cached = prevCache.get(environment.id)
       if (

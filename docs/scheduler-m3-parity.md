@@ -22,7 +22,7 @@ Claude 遥测使用 `listQuotaFromHeaders` 的有效被动窗口，不以保留�
 
 `claudeQuotaGate` 按现有 AccountQuota 语义计算全局和 VM 的 `block_on_5h/7d`、档位阈值及 `gate_overshoot`，通过已有 `schedulable` / `unschedulable_reason` 传给 Rust。Rust 不再为 Claude 叠加固定 95% 门禁。Codex 阈值、exhaustion guard、失败冷却、管理员诊断 pin、租户及 Key 范围不变，无 schema / IPC 变更。
 
-控制面 JavaScript 与 `kin-scheduler` 必须一起更新：Docker 构建会重编 scheduler；本机 Node/systemd 部署需先执行 `npm run build:scheduler`，再重启控制面。只替换其中一端不能完成修复。回归入口为 `scheduler-claude-quota`、`scheduler-claude-quota-native` 和 Rust `admission_codex_quota_tests`。
+当时控制面 JavaScript 与独立调度器必须一起更新，只替换其中一端不能完成修复；现在调度器内嵌在 `kin-gateway` 里，随镜像一起更新。回归入口为 `scheduler-claude-quota`、`scheduler-claude-quota-native` 和 Rust `admission_codex_quota_tests`。
 
 | 规则 | 238 位置 | 243 去向 | 本分支 | 线上影响（修复前） |
 |---|---|---|---|---|
@@ -278,7 +278,6 @@ cargo +1.86.0 clippy --workspace --all-targets -- -D warnings
 cargo +1.86.0 test --workspace --locked
 cargo +1.86.0 test --release --locked --test http_uds_integration -- --nocapture
 cd ..
-npm run build:scheduler
 
 # 2. 离线本地 4 阶段确定性回放（含 Stage 0 守卫自检 + 黄金快照导出）
 node scripts/replay-scheduler.mjs --check-guard

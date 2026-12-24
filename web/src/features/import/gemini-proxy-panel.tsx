@@ -142,7 +142,9 @@ export function GeminiProxyPanel({
             variant='outline'
             loading={probe.isPending}
             disabled={busy || !boundId}
-            onClick={() => probe.mutate(boundId)}
+            onClick={() => {
+              if (boundId) probe.mutate(boundId)
+            }}
           >
             测通
           </Button>

@@ -23,7 +23,8 @@ use crate::cluster_direct::{
     GateDialError, GateSocketKind,
 };
 use crate::crag_uds::{
-    CragUdsClient, HEADER_INTERNAL_TOKEN, HEADER_KIN_INTERNAL_TOKEN, HEADER_TENANT_ID,
+    CragUdsClient, HEADER_INTERNAL_TOKEN, HEADER_KIN_INTERNAL_TOKEN, HEADER_MAX_REQUEST_BYTES,
+    HEADER_TENANT_ID,
 };
 use crate::error::{GatewayError, UpstreamStreamError, UpstreamTransportKind};
 use bytes::Bytes;
@@ -576,6 +577,9 @@ impl AgentSessionClient {
             .header(HOST, "localhost")
             .header(CONTENT_TYPE, "application/json")
             .header(CONTENT_LENGTH, payload_vec.len());
+        if req.max_request_bytes > 0 {
+            builder = builder.header(HEADER_MAX_REQUEST_BYTES, req.max_request_bytes);
+        }
 
         if let Ok(sid_hv) = HeaderValue::from_str(&kernel_sid) {
             builder = builder.header(
