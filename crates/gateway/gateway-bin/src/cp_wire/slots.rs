@@ -534,25 +534,21 @@ impl EgressRunner for HostEgress {
         ) else {
             return json!({ "ok": false, "error": SLOT_RUNTIME_UNWIRED, "items": [] });
         };
-        let (rows, cfg) = {
+        let ids: Vec<String> = {
             let ctl = svc.ctl.lock().await;
-            let rows: Vec<(String, JsValue)> = ctl
-                .pool
+            ctl.pool
                 .rows()
                 .iter()
                 .filter_map(|r| {
                     let id = r.get("id")?.to_js_string();
                     let row = JsValue::Object(r.clone());
-                    (!vm2_slot::naming::is_local_egress_proxy(Some(&row))).then_some((id, row))
+                    (!vm2_slot::naming::is_local_egress_proxy(Some(&row))).then_some(id)
                 })
-                .collect();
-            (rows, ctl.pool.config.clone())
+                .collect()
         };
-        let ids: Vec<String> = rows.iter().map(|(id, _)| id.clone()).collect();
         let helpers = vm2_hostports::egress::replace::ExitHelpers {
             exec: exec.as_ref(),
-            rows: &rows,
-            pool_config: Some(&cfg),
+            current: &|id| Box::pin(self.row_and_config(id)),
         };
         vm2_hostports::egress::replace::replace_go_helpers(&helpers, &ids).await
     }
