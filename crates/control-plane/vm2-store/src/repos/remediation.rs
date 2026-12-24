@@ -15,6 +15,7 @@ pub const CLASS_B_CODES: &[&str] = &[
     "verify_account",
     "reauth",
     "location_unsupported",
+    "client_unsupported",
     "account_ineligible",
 ];
 const ALL_TERMINAL_CODES: &[&str] = &[
@@ -23,6 +24,7 @@ const ALL_TERMINAL_CODES: &[&str] = &[
     "verify_account",
     "reauth",
     "location_unsupported",
+    "client_unsupported",
     "account_ineligible",
 ];
 
@@ -784,6 +786,7 @@ mod tests {
         assert_eq!(classify_severity("verify_account"), Some("B"));
         assert_eq!(classify_severity("reauth"), Some("B"));
         assert_eq!(classify_severity("location_unsupported"), Some("B"));
+        assert_eq!(classify_severity("client_unsupported"), Some("B"));
         assert_eq!(classify_severity("account_ineligible"), Some("B"));
         assert_eq!(classify_severity("rate_limited"), None);
         assert_eq!(classify_severity("unknown"), None);

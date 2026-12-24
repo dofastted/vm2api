@@ -22,6 +22,10 @@
 - 脚本：`/opt/vm2api/bin/jev-health-watch.sh`
 - systemd 单元：`vm2api-jev-health-watch.service` + `vm2api-jev-health-watch.timer`
 
-## 3. Gemini `verbosity` 配置
+## 3. `verify-remediation-live.sh`
+
+发布后/巡检用只读校验脚本：向 `POST /api/panel/remediation/recover` 发送空体 `{}` 确认自动处置模块已接线（正常返回 `HTTP 400`，若返回 `404`/`503` 说明误上了不含自动处置的上游镜像），并检查近 15 分钟是否存在 Gemini 401 死循环或超 5 分钟未处置的 Claude Class-A 封号。
+
+## 4. Gemini `verbosity` 配置
 
 `scripts/gemini-host.py` 已原生支持 `runtime-policy.json` 中的 `verbosity`（`low` / `medium` / `high`，默认 `high`），新版本上线后无需再依赖宿主机启动前热改脚本。

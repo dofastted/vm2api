@@ -793,10 +793,12 @@ fn gemini_only_model_tests_admit_and_deadlines_never_auto_release() {
         2,
         json!({"http_status":401,"error_code":"oauth_refresh_failed"}),
     );
-    assert!(matches!(
+    assert_eq!(
         verdict(&local_failure, 2).findings[0].recovery,
-        Recovery::Probe { .. }
-    ));
+        Recovery::Probe {
+            next_probe_at_ms: 2 + 300_000
+        }
+    );
     let revoked = step(
         valid.clone(),
         Source::Refresh,
@@ -809,12 +811,19 @@ fn gemini_only_model_tests_admit_and_deadlines_never_auto_release() {
             action: UserAction::Reauth
         }
     );
-    // Regression: OAuth refresh HTTP 401 returning `oauth_reauth_required` / `gemini_auth_failed`
-    // during model_test must transition to `reauth_required` instead of spinning in 60s Overloaded.
+    // Regression: OAuth refresh HTTP 401 returning `oauth_reauth_required` / `gemini_auth_failed` /
+    // `UNAUTHENTICATED` / `upstream_auth` / `token_revoked` / `reauth_required` / `auth_dead`
+    // during model_test must transition to `reauth_required` instead of spinning in Overloaded.
     for payload in [
         json!({"http_status":401,"error_code":"gemini_auth_failed","upstream_reason":"oauth_reauth_required","model":"gemini-4-neon"}),
         json!({"http_status":401,"error_code":"gemini_oauth_required","model":"gemini-4-neon"}),
         json!({"http_status":401,"error_code":"gemini_auth_failed","model":"gemini-4-neon"}),
+        json!({"http_status":401,"upstream_reason":"UNAUTHENTICATED","model":"gemini-4-neon"}),
+        json!({"http_status":401,"error_code":"upstream_auth","model":"gemini-4-neon"}),
+        json!({"http_status":401,"error_code":"token_revoked","model":"gemini-4-neon"}),
+        json!({"http_status":401,"error_code":"reauth_required","model":"gemini-4-neon"}),
+        json!({"http_status":401,"error_code":"gemini_account_reauth_required","model":"gemini-4-neon"}),
+        json!({"http_status":401,"error_code":"auth_dead","model":"gemini-4-neon"}),
     ] {
         let reauth = step(valid.clone(), test, 4, payload);
         let v = verdict(&reauth, 4);
@@ -833,14 +842,26 @@ fn gemini_only_model_tests_admit_and_deadlines_never_auto_release() {
             "reauth_required"
         );
     }
-    let refresh_reauth = step(
-        valid,
-        Source::Refresh,
-        4,
+    for refresh_payload in [
         json!({"http_status":401,"error_code":"oauth_reauth_required"}),
+        json!({"http_status":401,"error_code":"gemini_auth_failed"}),
+        json!({"http_status":401,"upstream_reason":"UNAUTHENTICATED"}),
+        json!({"http_status":401,"error_code":"token_revoked"}),
+    ] {
+        let refresh_reauth = step(valid.clone(), Source::Refresh, 4, refresh_payload);
+        assert_eq!(
+            verdict(&refresh_reauth, 4).gemini.unwrap().status,
+            "reauth_required"
+        );
+    }
+    let inf_unauth = step(
+        valid,
+        Source::Inference,
+        4,
+        json!({"http_status":401,"upstream_reason":"UNAUTHENTICATED"}),
     );
     assert_eq!(
-        verdict(&refresh_reauth, 4).gemini.unwrap().status,
+        verdict(&inf_unauth, 4).gemini.unwrap().status,
         "reauth_required"
     );
 }

@@ -155,6 +155,7 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
         return origin.observation(vec![http.decorate(Signal::account(Transport))]);
     };
     let delay = match status {
+        401 => 300_000,
         403 => 3_600_000,
         503 | 529 => 30_000,
         _ => 60_000,
@@ -191,6 +192,8 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
 fn revoked_auth_cause(code: &str) -> Option<&'static str> {
     if code.eq_ignore_ascii_case("invalid_grant") || code == "oauth_revoked" {
         Some("invalid_grant")
+    } else if code.eq_ignore_ascii_case("unauthenticated") {
+        Some("unauthenticated")
     } else if code == "oauth_reauth_required" {
         Some("oauth_reauth_required")
     } else if code == "gemini_oauth_required" {
@@ -199,6 +202,14 @@ fn revoked_auth_cause(code: &str) -> Option<&'static str> {
         Some("gemini_auth_failed")
     } else if code == "host_reauth_required" {
         Some("host_reauth_required")
+    } else if code == "upstream_auth" {
+        Some("upstream_auth")
+    } else if code == "token_revoked" {
+        Some("token_revoked")
+    } else if code == "reauth_required" || code == "gemini_account_reauth_required" {
+        Some("reauth_required")
+    } else if code == "auth_dead" {
+        Some("auth_dead")
     } else {
         None
     }
