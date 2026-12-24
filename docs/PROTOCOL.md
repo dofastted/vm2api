@@ -72,18 +72,18 @@
 
 **official / official_full 模板**统一采用 2.1.303 OAuth 抓包中的 harness + guidance；顶层 `system` 只装提示词与调用方 `caller_system`。Environment 放入 `messages[].role=system`，不打缓存点，不混入顶层提示词。身份和 billing 入口跟随 `cc_entrypoint`。所有档位均使用 2.1.303，不再提供单独的 `official_303` 选项；旧值读写时归一为 `official_full`，旧开关和模板迁移到完整版，已有明确的完整版配置优先。
 
-**official_full 环境扩展**额外提供抓包中的工具 / agent / MCP / skills 长说明（`{{env_instructions_303}}`），默认不加载，可按档开启。抓包样本仅为文字，不会创建对应工具能力，启用前须按实际客户端修改。个人目录、实时日期与剩余 token 不固化到该长说明。模型附加句也写入环境区域。时区和语言独立控制，缺省值见下文「按档开关」。
+**环境扩展**：长环境说明与模型附加句两个按档键网关仍会下发，但当前 CRAG 内核不使用，控制台不显示。时区和语言独立控制，缺省值见下文「按档开关」。
 
-**自定义模板不进请求**：`compatibility.persona_templates` 在控制台可编辑、可预览、可保存，但网关不把任何一档的模板正文（含 `role: "system"` 元数据块）拼进出站请求。四档的实际出站内容见下文「统一系统提示词」。读取它的只有两处：0注入从 `persona_templates.zero` 的 billing 块解析计费字段；`official` / `official_full` 档存了非空模板时，入站的固定官方判定返回否。
+**自定义模板不进请求**：`compatibility.persona_templates` 仍可通过 `PUT /api/panel/routing` 保存（控制台不提供编辑和预览入口，已存的值原样保留），但网关不把任何一档的模板正文（含 `role: "system"` 元数据块）拼进出站请求。四档的实际出站内容见下文「统一系统提示词」。读取它的只有两处：0注入从 `persona_templates.zero` 的 billing 块解析计费字段；`official` / `official_full` 档存了非空模板时，入站的固定官方判定返回否。
 
-**agent prompt 常驻约束不进请求**：`compatibility.agent_standing` 与 `agent_standing_presets` 可以保存，控制台预览也会渲染 `{{agent_standing}}`，但网关出站不读取这两个键，任何档位都不会把常驻约束发给上游。
+**agent prompt 常驻约束不进请求**：`compatibility.agent_standing` 与 `agent_standing_presets` 可以保存（控制台不显示），但网关出站不读取这两个键，任何档位都不会把常驻约束发给上游。
 
 **按档开关**（`{official,official_full,zero,custom}: boolean`）：
 - `agent_standing_presets` / `agent_standing_hide_presets` / `persona_hide_presets`：只保存和校验，网关不读取，不影响出站内容，也不影响 usage 扣除。是否遮罩和扣除依次看：官方 Claude Code 与直通请求不遮罩；调度池成员 / 调度池设置；虚拟机设置；下面的 `usage_passthrough_presets`。
 - `persona_env_presets`：Environment 总开关。缺 map/key 时 `official_full` 视为开，`official` 视为关。关闭后内核收到 `sections.environment.enabled=false`；调用方环境的处理见下文。
 - `persona_harness_presets` / `persona_guidance_presets`（或 `persona_block_presets[档].harness` / `.guidance`，后者优先）：核心提示词与行为指引。缺省 `official_full` 开、`official` 关。调度池显式设为 `official` 时用该档缺省值，不看这些开关。
-- `persona_env_instructions_presets` / `model_env_extra_presets`：完整版长环境说明、模型附加句，缺 map/key 视为关。
-- `persona_timezone_presets` / `persona_locale_presets`：槽位时区 / locale。CRAG / SHM 的 `official` / `official_full` 档上，缺 map/key 视为开（环境总开关开启时），而控制台开关缺省显示为关。`persona_env_presets=false` 同时停用这两项。
+- `persona_env_instructions_presets` / `model_env_extra_presets`：长环境说明、模型附加句，缺 map/key 视为关。网关会下发，但当前 CRAG 内核不使用，控制台不显示；已存的值原样保留。网关判断环境段是否发送时仍看这两个键：任一为真，即使 Environment 段开关关着也照常发送，需关 `persona_env_presets` 才停。
+- `persona_timezone_presets` / `persona_locale_presets`：槽位时区 / locale。CRAG / SHM 的 `official` / `official_full` 档上，缺 map/key 视为开（环境段会发送时），控制台开关按同样的缺省值显示。`persona_env_presets=false` 同时停用这两项。
 - `usage_passthrough_presets`：面板开关「打开隐藏system提示词回传,同时扣除计费」。缺 map/key 默认关闭，此时无动作：不遮罩回包里的系统提示词，对外 `usage` 与计费也包含网关注入的 token。开启后遮罩回包中泄露的注入系统提示词，并从对外 `usage`、用户计费与 `usage_logs` 扣除系统注入 token（调用方自带的 system 保持原样，原始 usage 仍留在 `request_attempts` 供对账），适合经 NewAPI 等下游面向客户计费。按档及槽位生效档分别设置。
 
 native cli-hop 优先完整保留控制面已组装、带 billing 的 wire system，不在后面重加槽内 Environment。控制面关闭当前档 Environment 时，CLI 预处理保留调用方环境原文，HTTP 出站也跳过槽位时区刷新；没有调用方环境就不发送 Environment 块。启用时沿用原有槽位环境规则。调用方真正的 `You are an agent for Claude Code...` 和 `Notes:` 不会被当作自产内容删除。无控制面 billed wire system 的独立 CLI fallback 仍沿用自己的布局，不在本次修改范围；槽位必须使用支持 wire-system 保留的 CLI 产物，旧 ELF 不会因修改控制面配置而自动更新。
@@ -114,7 +114,7 @@ native cli-hop 优先完整保留控制面已组装、带 billing 的 wire syste
 官方 Claude Code 的 `agent_summary` 旁路只按当前完整摘要指令识别，使用独立执行会话, stickyKey 为空. 默认独占席位. 家族模式下, 有效根登记使摘要共享根席位并计入 m, 可与父请求并行执行. 根 VM 不可用时, 已验证的摘要用独立摘要 ID 在其他 VM 申请普通席位, 包括外形与短探测相同的单轮 Haiku 摘要. CRAG 的工具续接按工具 ID 认领，换 session ID 不会隔离继承的 `tool_result`：print 入核前，仅将已识别摘要的末条 user 消息中的工具结果展开为只读标签和原始内容块，保留正文、图片、错误标记、缓存断点及尾随 system 提示。历史工具调用/结果对与正常主请求保持原样；不靠匹配工具输出里的 `tool_result replayed` 文本触发清洗，不吞真实重放错误、不重发已消费结果。
 
 
-控制台预览按模板渲染，包含常驻约束和自定义模板正文，这两项实际请求里没有。更新 CLI 二进制后需要替换槽内副本并重启相应 kernel / CLI。
+控制台预览按当前开关列出会发送的段，文本是控制面内置样本，与内核实际渲染的版本可能有出入。更新 CLI 二进制后需要替换槽内副本并重启相应 kernel / CLI。
 
 槽位 JSON 透传（经 Rust 内核，不需因人设重建槽内二进制）。
 

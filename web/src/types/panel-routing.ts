@@ -8,24 +8,6 @@ export type CragGeminiUsageMaskPresets = Partial<
   Record<'official_full' | 'zero', boolean>
 >
 
-/**
- * persona / overlay 模板的一个 system 块。
- * `id` / `note` / `drop_if_empty` / `hide` 是 meta，渲染时被剥离；
- * 只有 `type` / `text` / `cache_control` 会到达 Anthropic。
- */
-export type PersonaBlock = {
-  id?: string
-  note?: string
-  /** persona 只能是 'text'（或缺省）；overlay 必须是 'wrapper' 或 'body'。 */
-  type?: 'text' | 'wrapper' | 'body'
-  text: string
-  /** 任一块为 true → 对调用方遮罩这部分 usage。 */
-  hide?: boolean
-  /** 渲染后 text.trim() 为空则整块丢弃。 */
-  drop_if_empty?: boolean
-  cache_control?: { type?: string; ttl?: string; [key: string]: unknown }
-  [key: string]: unknown
-}
 export type BackupDbEngine = 'postgres' | 'sqlite'
 
 export type BackupIncludes = {
