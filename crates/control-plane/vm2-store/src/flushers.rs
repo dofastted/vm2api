@@ -4,7 +4,6 @@
 //!
 //! | writer | Node origin | interval | batch |
 //! |---|---|---|---|
-//! | [`BillingFlusher`] | `ApiKeyStore` usage dirty set → `_applyUsageBatchToPg` (admin/api-keys.mjs) | 1.5 s (Node default) | 200 keys |
 //! | [`QuotaFlusher`] | `AccountQuota.flushQuota` → `_applyQuotaBatchToPg` (pool/account-quota.mjs:497-790) | 1 s | accounts/windows by id, ≤500 allocs, 16 rounds |
 //! | [`JevUsageAccumulator`] | `JevUsageRepo.record` (5 round trips per call) | 1 s | events + summed totals |
 //! | [`LifecycleFlusher`] | `credential-lifecycle-tracker.mjs` flush (structural / deltas / events) | 2.5 s | everything pending |

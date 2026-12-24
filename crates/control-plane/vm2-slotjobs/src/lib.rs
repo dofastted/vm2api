@@ -3,7 +3,7 @@
 //! Node ran these on its one main thread (`setInterval` + running flags); its saturation is why vm2d
 //! exists, so every loop here is a [`vm2_jobs::JobRunner`] task that works on in-memory snapshots of the
 //! slot records, talks to the slot world only through the traits in [`world`], and never blocks a
-//! runtime thread. The full list of the 61 Node jobs and who owns each is [`catalog::CATALOG`].
+//! runtime thread.
 //!
 //! Hard rules (tested in `tests/skip_rules.rs`):
 //! * revive, the watchdog and the reaper skip slots that are migrating, `needs_attention`, held by the

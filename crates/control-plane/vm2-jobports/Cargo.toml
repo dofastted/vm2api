@@ -17,7 +17,6 @@ publish.workspace = true
 # - vm2-kernelops (S6c): `installKernelTargets` for the kernel-install resume (the journal owner).
 # - reqwest: the models.dev pull (catalog-monitor), same client the gateway crates use.
 [dependencies]
-parking_lot.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
