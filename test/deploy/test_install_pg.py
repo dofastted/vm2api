@@ -1625,5 +1625,138 @@ class ReplaceDbPanelReadyTests(unittest.TestCase):
         self.assertIn("面板就绪超时", res.stderr)
 
 
+ENTRYPOINT_TEXT = (REPO_ROOT / "scripts" / "docker-entrypoint.sh").read_text(encoding="utf-8")
+
+
+class CustomSqlitePathGuardTests(unittest.TestCase):
+    """Installs whose SQLite file is not data/kin.db must not be pointed at an empty PostgreSQL."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name) / "app"
+        (self.root / "data").mkdir(parents=True)
+
+    def install(self, env_text: str, body: str) -> subprocess.CompletedProcess:
+        (self.root / ".env").write_text(env_text, encoding="utf-8")
+        return run_defs(f'INSTALL_DIR="{self.root}"\nHOST_ARCH=amd64\nis_interactive() {{ return 1; }}\n{body}\n')
+
+    def test_upgrade_refuses_a_custom_kin_db_path_before_changing_anything(self):
+        (self.root / "data" / "custom.db").write_text("sqlite", encoding="utf-8")
+        for path in ("/opt/vm2api/data/custom.db", "./data/custom.db", str(self.root / "data" / "custom.db")):
+            for driver in ("", "VM2API_DB_DRIVER=sqlite\n"):
+                with self.subTest(path=path, driver=driver):
+                    env_text = f"KIN_DB_PATH={path}\n{driver}"
+                    res = self.install(env_text, "resolve_sqlite_upgrade_choice v2.0.254 image\necho REACHED")
+                    out = res.stdout + res.stderr
+                    self.assertNotEqual(res.returncode, 0, out)
+                    self.assertNotIn("REACHED", out)
+                    self.assertIn("data/custom.db", out)
+                    self.assertIn("KIN_DB_PATH", out)
+                    self.assertEqual((self.root / ".env").read_text(encoding="utf-8"), env_text)
+
+    def test_env_keeps_sqlite_for_a_custom_kin_db_path(self):
+        (self.root / "data" / "custom.db").write_text("sqlite", encoding="utf-8")
+        for migrate in ("", "AUTO_MIGRATE=1\n"):
+            with self.subTest(migrate=migrate):
+                res = self.install("KIN_DB_PATH=/opt/vm2api/data/custom.db\n", f"{migrate}ensure_env image")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                env_text = (self.root / ".env").read_text(encoding="utf-8")
+                self.assertIn("VM2API_DB_DRIVER=sqlite", env_text)
+                self.assertNotIn("DATABASE_URL=", env_text)
+
+    def test_arm64_maps_the_container_path_to_its_data_directory(self):
+        data = self.root / ".local" / "arm64" / "data"
+        data.mkdir(parents=True)
+        (data / "custom.db").write_text("sqlite", encoding="utf-8")
+        res = self.install(
+            "KIN_DB_PATH=/opt/vm2api/data/custom.db\nCOMPOSE_FILE=docker-compose.yml:docker-compose.arm64.yml\n",
+            "has_unmigrated_sqlite image && echo FOUND",
+        )
+        self.assertIn("FOUND", res.stdout, res.stderr)
+
+    def test_migrated_and_stale_settings_still_upgrade(self):
+        (self.root / "data" / "custom.db").write_text("sqlite", encoding="utf-8")
+        for env_text in (
+            # What replace-db-to-pg.sh leaves behind: it keeps the SQLite file and KIN_DB_PATH.
+            "KIN_DB_PATH=/opt/vm2api/data/custom.db\nVM2API_DB_DRIVER=postgres\nDATABASE_URL=postgresql://u:p@127.0.0.1:5432/v\n",
+            "KIN_DB_PATH=/opt/vm2api/data/custom.db\nVM2API_DB_DRIVER=postgres\n",
+            "KIN_DB_PATH=/opt/vm2api/data/absent.db\n",
+        ):
+            with self.subTest(env_text=env_text):
+                res = self.install(env_text, "resolve_sqlite_upgrade_choice v2.0.254 image\necho REACHED")
+                self.assertIn("REACHED", res.stdout, res.stderr)
+
+    def test_explicit_sqlite_with_a_kin_db_path_the_host_cannot_see_is_refused(self):
+        env_text = "KIN_DB_PATH=/var/lib/elsewhere/kin.db\nVM2API_DB_DRIVER=sqlite\n"
+        res = self.install(env_text, "resolve_sqlite_upgrade_choice v2.0.254 image\necho REACHED")
+        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn("REACHED", res.stdout)
+
+    def test_migrate_pg_migrates_before_boot_for_a_custom_kin_db_path(self):
+        (self.root / "data" / "custom.db").write_text("sqlite", encoding="utf-8")
+        (self.root / "docker-compose.yml").write_text("services:\n  vm2api: {}\n", encoding="utf-8")
+        res = self.install(
+            "KIN_DB_PATH=/opt/vm2api/data/custom.db\n",
+            """AUTO_MIGRATE=1
+SYNC_WRAP=0
+TARGET_VERSION=v2.0.251
+need_root() { :; }
+require_cmds() { :; }
+resolve_host_arch() { HOST_ARCH=amd64; }
+fetch_release_files() { :; }
+prepare_arch_env() { :; }
+prepare_arm64_host() { :; }
+compose() { :; }
+start_stack() { echo FORBIDDEN_START_STACK; return 99; }
+image_upgrade_begin() { :; }
+cmd_db_migrate() { echo "MIGRATE driver=$(env_get VM2API_DB_DRIVER)"; }
+prepare_gemini_host() { :; }
+run_upgrade_vm_maintain() { :; }
+cmd_upgrade""",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("MIGRATE driver=sqlite", res.stdout)
+        self.assertNotIn("FORBIDDEN_START_STACK", res.stdout)
+
+    def boot(self, **env: str) -> subprocess.CompletedProcess:
+        """Run the entrypoint's SQLite guard the way a container from the current compose file sees it."""
+        helper_start = ENTRYPOINT_TEXT.index("env_get_file() {")
+        helper = ENTRYPOINT_TEXT[helper_start : ENTRYPOINT_TEXT.index("env_upsert_if_empty() {")]
+        start = ENTRYPOINT_TEXT.index('ENV_DB_DRIVER="$(env_get_file')
+        guard = ENTRYPOINT_TEXT[start : ENTRYPOINT_TEXT.index("# Wait briefly for PostgreSQL", start)]
+        script = f'set -eu\nROOT="{self.root}"\nENVF="$ROOT/.env"\n{helper}{guard}echo reached\n'
+        base = {"PATH": os.environ["PATH"], "VM2API_DB_DRIVER": "postgres", "DATABASE_URL": ""}
+        base["KIN_DATA_DIR"] = str(self.root / "data")
+        return subprocess.run(["sh", "-c", script], env={**base, **env}, capture_output=True, text=True, timeout=10)
+
+    def test_entrypoint_refuses_sqlite_outside_the_default_path(self):
+        custom_dir = self.root / "store" / "db"
+        custom_dir.mkdir(parents=True)
+        (custom_dir / "kin.db").write_text("sqlite", encoding="utf-8")
+        (self.root / "data" / "custom.db").write_text("sqlite", encoding="utf-8")
+        for env in (
+            {"KIN_DB_PATH": str(self.root / "data" / "custom.db")},
+            {"KIN_DB_PATH": "./data/custom.db"},
+            # Only a docker-compose.override.yml can move KIN_DATA_DIR; .env cannot.
+            {"KIN_DATA_DIR": str(custom_dir)},
+        ):
+            with self.subTest(env=env):
+                res = self.boot(**env)
+                self.assertEqual(res.returncode, 78, res.stdout + res.stderr)
+                self.assertNotIn("reached", res.stdout)
+
+    def test_entrypoint_boots_migrated_and_stale_settings(self):
+        (self.root / "data" / "custom.db").write_text("sqlite", encoding="utf-8")
+        for env in (
+            {"KIN_DB_PATH": str(self.root / "data" / "custom.db"), "DATABASE_URL": "postgresql://u:p@127.0.0.1/v"},
+            {"KIN_DB_PATH": str(self.root / "data" / "absent.db")},
+        ):
+            with self.subTest(env=env):
+                res = self.boot(**env)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("reached", res.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
