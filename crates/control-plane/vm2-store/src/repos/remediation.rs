@@ -170,6 +170,19 @@ pub struct GeminiHealthCandidate {
     pub pool_name: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct CodexHealthCandidate {
+    pub vm_id: String,
+    pub email: Option<String>,
+    pub status: String,
+    pub schedulable: bool,
+    pub vm_origin: Option<String>,
+    pub pool_name: String,
+    pub code: String,
+    pub source: String,
+    pub observed_at_ms: i64,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct OrphanHealthRow {
     pub node_type: String,
@@ -545,6 +558,145 @@ impl RemediationRepo {
                 pool_name: r.get("pool_name"),
             })
             .collect())
+    }
+
+    /// Query active/schedulable Codex VMs that have Class-A or Class-B terminal health states.
+    pub async fn list_codex_terminal_candidates(&self) -> Result<Vec<CodexHealthCandidate>> {
+        let c = self.store.db().hot().await?;
+        let rows = c
+            .query(
+                "SELECT DISTINCT ON (v.id)
+                        v.id AS vm_id,
+                        v.email,
+                        COALESCE(v.status, '') AS status,
+                        COALESCE(v.schedulable, 1) AS schedulable,
+                        v.origin AS vm_origin,
+                        COALESCE((
+                            SELECT sp.name
+                            FROM scheduler_pool_members spm
+                            JOIN scheduler_pools sp ON sp.id = spm.pool_id
+                            WHERE spm.enabled != 0
+                              AND spm.node_type = 'codex_vm'
+                              AND spm.node_id = v.id
+                            ORDER BY sp.sort_order ASC
+                            LIMIT 1
+                        ), '') AS pool_name,
+                        h.code,
+                        h.source,
+                        h.observed_at_ms
+                 FROM scheduler_credential_health_states h
+                 JOIN vms v
+                   ON h.node_type = 'codex_vm'
+                  AND h.node_id = v.id
+                 WHERE h.code = ANY($1)
+                   AND (
+                       (h.code = ANY($2) AND (COALESCE(v.status, '') != 'disabled' OR COALESCE(v.schedulable, 1) != 0))
+                       OR
+                       (h.code = ANY($3) AND COALESCE(v.schedulable, 1) != 0)
+                   )
+                 ORDER BY v.id,
+                          CASE WHEN h.code IN ('account_banned', 'credential_revoked') THEN 0 ELSE 1 END,
+                          h.observed_at_ms DESC",
+                &[&ALL_TERMINAL_CODES, &CLASS_A_CODES, &CLASS_B_CODES],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| CodexHealthCandidate {
+                vm_id: r.get("vm_id"),
+                email: r.get("email"),
+                status: r.get("status"),
+                schedulable: r.get::<_, i32>("schedulable") != 0,
+                vm_origin: r.get("vm_origin"),
+                pool_name: r.get("pool_name"),
+                code: r.get("code"),
+                source: r.get("source"),
+                observed_at_ms: r.get("observed_at_ms"),
+            })
+            .collect())
+    }
+
+    /// Reconcile a Codex `vms` row for Class A (`status='disabled', schedulable=0`)
+    /// or Class B (`schedulable=0`, preserving credentials and status).
+    pub async fn apply_codex_vm_remediation(
+        &self,
+        vm_id: &str,
+        severity_class: &str,
+    ) -> Result<Committed<bool>> {
+        let c = self.store.db().write().await?;
+        let now = self.store.now_iso();
+        let n = if severity_class == "A" {
+            c.execute(
+                "UPDATE vms
+                 SET status = 'disabled', schedulable = 0, updated_at = $2
+                 WHERE id = $1 AND (COALESCE(status, '') != 'disabled' OR COALESCE(schedulable, 1) != 0)",
+                &[&vm_id, &now],
+            )
+            .await?
+        } else {
+            c.execute(
+                "UPDATE vms
+                 SET schedulable = 0, updated_at = $2
+                 WHERE id = $1 AND COALESCE(schedulable, 1) != 0",
+                &[&vm_id, &now],
+            )
+            .await?
+        };
+        Ok(committed_if(n > 0, n > 0, &["vms"]))
+    }
+
+    /// Re-enable a Codex VM (`status='running', schedulable=1`).
+    pub async fn recover_codex_vm(&self, vm_id: &str) -> Result<Committed<bool>> {
+        let c = self.store.db().write().await?;
+        let now = self.store.now_iso();
+        let n = c
+            .execute(
+                "UPDATE vms
+                 SET status = CASE WHEN status = 'disabled' OR COALESCE(status, '') = '' THEN 'running' ELSE status END,
+                     schedulable = 1,
+                     updated_at = $2
+                 WHERE id = $1",
+                &[&vm_id, &now],
+            )
+            .await?;
+        Ok(committed_if(n > 0, n > 0, &["vms"]))
+    }
+
+    /// Query pool watermark (`active / total`) for Codex VMs (scoped by pool name if non-empty).
+    pub async fn codex_pool_watermark(&self, pool_name: &str) -> Result<PoolWatermark> {
+        let c = self.store.db().hot().await?;
+        let row = if pool_name.trim().is_empty() {
+            c.query_one(
+                "SELECT COUNT(*) FILTER (WHERE COALESCE(v.status, '') != 'disabled' AND COALESCE(v.schedulable, 1) != 0)::bigint AS active,
+                        COUNT(*)::bigint AS total
+                 FROM vms v
+                 WHERE EXISTS (SELECT 1 FROM codex_slot_runtime csr WHERE csr.slot_id = v.id)
+                    OR EXISTS (
+                        SELECT 1 FROM scheduler_pool_members spm
+                        WHERE spm.node_type = 'codex_vm' AND spm.node_id = v.id
+                    )",
+                &[],
+            )
+            .await?
+        } else {
+            c.query_one(
+                "SELECT COUNT(DISTINCT v.id) FILTER (WHERE COALESCE(v.status, '') != 'disabled' AND COALESCE(v.schedulable, 1) != 0)::bigint AS active,
+                        COUNT(DISTINCT v.id)::bigint AS total
+                 FROM vms v
+                 JOIN scheduler_pool_members spm
+                   ON spm.enabled != 0
+                  AND spm.node_type = 'codex_vm'
+                  AND spm.node_id = v.id
+                 JOIN scheduler_pools sp ON sp.id = spm.pool_id
+                 WHERE sp.name = $1",
+                &[&pool_name],
+            )
+            .await?
+        };
+        Ok(PoolWatermark {
+            active: row.get("active"),
+            total: row.get("total"),
+        })
     }
 
     /// Reconcile a Claude `accounts` row (and its linked `vms` row, if any) for

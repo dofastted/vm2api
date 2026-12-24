@@ -194,6 +194,104 @@ fn derive_codex_credential_key(
     format!("openai:slot:{vm_id}")
 }
 
+/// Post-commit bookkeeping shared by `POST /vms/import` and `POST /vms/:id/oauth/exchange-code`
+/// for Codex slots: ensures slot code/seq, syncs slot metadata, emits `CredentialLoaded`,
+/// clears auth cooldowns, invalidates live credentials, and attaches supplier tag.
+pub(super) fn finalize_codex_credential_commit(
+    cx: &super::commit::CommitCtx,
+    vm_id: &str,
+    existing: &Value,
+    body: &Value,
+    proxy_url: &str,
+    actor: String,
+    load_source: String,
+    data: &mut Value,
+) {
+    let mut latest_vm = read_existing(cx, vm_id).unwrap_or_else(|| existing.clone());
+    let email = opt_nonempty(path(Some(&latest_vm), &["codex", "email"])).or_else(|| {
+        data.get("vm")
+            .and_then(|v| opt_nonempty(path(Some(v), &["codex", "email"])))
+            .or_else(|| data.get("vm").and_then(|v| opt_nonempty(v.get("email"))))
+    });
+    let chatgpt_account_id = opt_nonempty(path(
+        Some(&latest_vm),
+        &["codex", "chatgpt_account_id"],
+    ))
+    .or_else(|| {
+        data.get("vm")
+            .and_then(|v| opt_nonempty(path(Some(v), &["codex", "chatgpt_account_id"])))
+    });
+    let display_name = opt_nonempty(latest_vm.get("name"));
+    let ensured_slot = cx
+        .rt
+        .ensure_slot(vm_id, email.as_deref(), display_name.as_deref());
+    let ensured_code = ensured_slot
+        .as_ref()
+        .and_then(|s| opt_nonempty(s.get("slot_code")));
+    let ensured_seq = ensured_slot
+        .as_ref()
+        .and_then(|s| s.get("slot_seq"))
+        .filter(|v| !v.is_null())
+        .cloned();
+    if let Some(ref code) = ensured_code {
+        let cur_code = opt_nonempty(latest_vm.get("slot_code"));
+        let cur_seq = latest_vm.get("slot_seq");
+        let seq_changed = ensured_seq.as_ref().is_some_and(|s| cur_seq != Some(s));
+        if cur_code.as_deref() != Some(code.as_str()) || seq_changed {
+            if let Some(m) = latest_vm.as_object_mut() {
+                m.insert("slot_code".into(), json!(code));
+                if let Some(ref seq) = ensured_seq {
+                    m.insert("slot_seq".into(), seq.clone());
+                }
+            }
+            let _ = cx.write(vm_id, &latest_vm);
+            if let Some(vm_obj) = data.get_mut("vm").and_then(Value::as_object_mut) {
+                vm_obj.insert("slot_code".into(), json!(code));
+                if let Some(ref seq) = ensured_seq {
+                    vm_obj.insert("slot_seq".into(), seq.clone());
+                }
+            }
+        }
+    }
+    cx.rt
+        .sync_slot_metadata(vm_id, email.as_deref(), email.is_none());
+    let cred_key = derive_codex_credential_key(
+        vm_id,
+        chatgpt_account_id.as_deref(),
+        email.as_deref(),
+        body,
+    );
+    cx.rt
+        .lifecycle(TrackerCall::CredentialLoaded(CredentialLoaded {
+            slot_id: vm_id.to_owned(),
+            provider: "openai".into(),
+            credential_key: cred_key,
+            auth_method: "oauth".into(),
+            external_account_id: chatgpt_account_id.clone(),
+            email: email.clone(),
+            owner_user_id: opt_nonempty(latest_vm.get("owner_user_id")),
+            load_source: Some(load_source),
+            actor: Some(actor),
+            slot_code: ensured_code.or_else(|| opt_nonempty(latest_vm.get("slot_code"))),
+            healthy: latest_vm.get("schedulable") != Some(&json!(false)),
+        }));
+    let acct_for_cd = chatgpt_account_id.unwrap_or_else(|| vm_id.to_owned());
+    cx.rt.clear_auth_cooldowns(vm_id, &acct_for_cd);
+    cx.rt.invalidate_live_credentials();
+
+    let tag = cx.rt.supplier_tag(vm_id);
+    if let Some(vm_v) = data.get("vm").cloned() {
+        if let Some(m) = data.as_object_mut() {
+            m.insert(
+                "vm".into(),
+                super::super::lifecycle::attach_supplier(vm_v, tag.as_ref()),
+            );
+            m.entry("proxy_used".to_owned())
+                .or_insert_with(|| json!(!proxy_url.is_empty()));
+        }
+    }
+}
+
 /// `POST /api/panel/vms/import`.
 pub async fn import(
     State(state): State<PanelState>,
@@ -261,97 +359,22 @@ pub async fn import(
             .await
         {
             Ok(mut data) => {
-                let mut latest_vm = read_existing(&cx, &vm_id).unwrap_or_else(|| existing.clone());
-                let email =
-                    opt_nonempty(path(Some(&latest_vm), &["codex", "email"])).or_else(|| {
-                        data.get("vm")
-                            .and_then(|v| opt_nonempty(path(Some(v), &["codex", "email"])))
-                            .or_else(|| data.get("vm").and_then(|v| opt_nonempty(v.get("email"))))
-                    });
-                let chatgpt_account_id = opt_nonempty(path(
-                    Some(&latest_vm),
-                    &["codex", "chatgpt_account_id"],
-                ))
-                .or_else(|| {
-                    data.get("vm")
-                        .and_then(|v| opt_nonempty(path(Some(v), &["codex", "chatgpt_account_id"])))
-                });
-                let display_name = opt_nonempty(latest_vm.get("name"));
-                let ensured_slot =
-                    cx.rt
-                        .ensure_slot(&vm_id, email.as_deref(), display_name.as_deref());
-                let ensured_code = ensured_slot
-                    .as_ref()
-                    .and_then(|s| opt_nonempty(s.get("slot_code")));
-                let ensured_seq = ensured_slot
-                    .as_ref()
-                    .and_then(|s| s.get("slot_seq"))
-                    .filter(|v| !v.is_null())
-                    .cloned();
-                if let Some(ref code) = ensured_code {
-                    let cur_code = opt_nonempty(latest_vm.get("slot_code"));
-                    let cur_seq = latest_vm.get("slot_seq");
-                    let seq_changed = ensured_seq.as_ref().is_some_and(|s| cur_seq != Some(s));
-                    if cur_code.as_deref() != Some(code.as_str()) || seq_changed {
-                        if let Some(m) = latest_vm.as_object_mut() {
-                            m.insert("slot_code".into(), json!(code));
-                            if let Some(ref seq) = ensured_seq {
-                                m.insert("slot_seq".into(), seq.clone());
-                            }
-                        }
-                        let _ = cx.write(&vm_id, &latest_vm);
-                        if let Some(vm_obj) = data.get_mut("vm").and_then(Value::as_object_mut) {
-                            vm_obj.insert("slot_code".into(), json!(code));
-                            if let Some(ref seq) = ensured_seq {
-                                vm_obj.insert("slot_seq".into(), seq.clone());
-                            }
-                        }
-                    }
-                }
-                cx.rt
-                    .sync_slot_metadata(&vm_id, email.as_deref(), email.is_none());
-                let cred_key = derive_codex_credential_key(
-                    &vm_id,
-                    chatgpt_account_id.as_deref(),
-                    email.as_deref(),
-                    &body,
-                );
                 let load_source = first_str(&body, &["mode", "import_mode"]);
                 let load_source = if load_source.trim().is_empty() {
                     "codex_import".to_owned()
                 } else {
                     load_source.trim().to_owned()
                 };
-                cx.rt
-                    .lifecycle(TrackerCall::CredentialLoaded(CredentialLoaded {
-                        slot_id: vm_id.clone(),
-                        provider: "openai".into(),
-                        credential_key: cred_key,
-                        auth_method: "oauth".into(),
-                        external_account_id: chatgpt_account_id.clone(),
-                        email: email.clone(),
-                        owner_user_id: opt_nonempty(latest_vm.get("owner_user_id")),
-                        load_source: Some(load_source),
-                        actor: Some(actor),
-                        slot_code: ensured_code
-                            .or_else(|| opt_nonempty(latest_vm.get("slot_code"))),
-                        healthy: latest_vm.get("schedulable") != Some(&json!(false)),
-                    }));
-                let acct_for_cd = chatgpt_account_id.unwrap_or_else(|| vm_id.clone());
-                cx.rt.clear_auth_cooldowns(&vm_id, &acct_for_cd);
-                cx.rt.invalidate_live_credentials();
-
-                let tag = cx.rt.supplier_tag(&vm_id);
-                if let Some(vm_v) = data.get("vm").cloned() {
-                    if let Some(m) = data.as_object_mut() {
-                        m.insert(
-                            "vm".into(),
-                            super::super::lifecycle::attach_supplier(vm_v, tag.as_ref()),
-                        );
-                        m.entry("proxy_used".to_owned())
-                            .or_insert_with(|| json!(!proxy_url.is_empty()));
-                    }
-                }
+                finalize_codex_credential_commit(
+                    &cx,
+                    &vm_id,
+                    &existing,
+                    &body,
+                    &proxy_url,
+                    actor,
+                    load_source,
+                    &mut data,
+                );
                 ok(data)
             }
             Err(e) => {

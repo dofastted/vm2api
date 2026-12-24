@@ -346,10 +346,33 @@ impl SeriesPoint {
 struct ResourceInfo {
     resource_id: String,
     kind: &'static str,
+    platform: &'static str,
     name: Value,
     owner_user_id: Option<String>,
     supplier_id: Option<String>,
     supplier_name: Option<String>,
+}
+
+fn vm_platform(vm: &Value) -> &'static str {
+    let is_codex = |s: &str| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "openai" | "codex" | "codex_vm" | "openai_oauth" | "gpt" | "chatgpt"
+        )
+    };
+    for key in ["platform", "family", "kind", "credential_kind", "node_type"] {
+        if let Some(s) = vm.get(key).and_then(Value::as_str) {
+            if is_codex(s) {
+                return "openai";
+            }
+        }
+    }
+    if vm.get("codex_kernel") == Some(&Value::Bool(true))
+        || (vm.get("codex").is_some_and(Value::is_object) && !vm.get("claude").is_some_and(Value::is_object))
+    {
+        return "openai";
+    }
+    "anthropic"
 }
 
 /// One raw `usage_logs` row of the recent-logs statements.
@@ -485,6 +508,7 @@ pub async fn query_afo_usage(
     let mut resource_info: IndexMap<String, ResourceInfo> = IndexMap::new();
     let add = |id: String,
                kind: &'static str,
+               platform: &'static str,
                name: Option<&Value>,
                owner_raw: Option<&Value>,
                tag: Option<&Value>,
@@ -512,6 +536,7 @@ pub async fn query_afo_usage(
             ResourceInfo {
                 resource_id: id,
                 kind,
+                platform,
                 name,
                 owner_user_id: owner,
                 supplier_id,
@@ -528,6 +553,7 @@ pub async fn query_afo_usage(
         add(
             id,
             "vm",
+            vm_platform(vm),
             vm.get("name"),
             vm.get("owner_user_id"),
             tag,
@@ -551,6 +577,7 @@ pub async fn query_afo_usage(
         add(
             id,
             "gemini",
+            "google",
             env.get("name"),
             env.get("owner_user_id"),
             tag,
@@ -566,6 +593,7 @@ pub async fn query_afo_usage(
         add(
             id,
             "endpoint",
+            "api",
             ep.get("name"),
             ep.get("owner_user_id"),
             tag,
@@ -698,6 +726,7 @@ pub async fn query_afo_usage(
             let info = resource_info.get(rid).cloned().unwrap_or(ResourceInfo {
                 resource_id: rid.clone(),
                 kind: "vm",
+                platform: "",
                 name: Value::String(rid.clone()),
                 owner_user_id: None,
                 supplier_id: None,
@@ -837,6 +866,7 @@ pub async fn query_afo_usage(
                     json!({
                         "resource_id": info.resource_id,
                         "kind": info.kind,
+                        "platform": info.platform,
                         "name": info.name,
                         "owner_user_id": opt_str(info.owner_user_id.clone()),
                         "supplier_id": opt_str(info.supplier_id.clone()),
@@ -1528,6 +1558,7 @@ mod tests {
             vec![
                 "resource_id",
                 "kind",
+                "platform",
                 "name",
                 "owner_user_id",
                 "supplier_id",
@@ -1537,6 +1568,16 @@ mod tests {
                 "total"
             ]
         );
+        assert_eq!(u["by_resource"][0]["platform"], json!("anthropic"));
+    }
+
+    #[test]
+    fn vm_platform_classifies_codex_and_claude() {
+        assert_eq!(vm_platform(&json!({ "id": "v1", "platform": "openai" })), "openai");
+        assert_eq!(vm_platform(&json!({ "id": "v2", "family": "codex" })), "openai");
+        assert_eq!(vm_platform(&json!({ "id": "v3", "codex_kernel": true })), "openai");
+        assert_eq!(vm_platform(&json!({ "id": "v4", "platform": "anthropic" })), "anthropic");
+        assert_eq!(vm_platform(&json!({ "id": "v5" })), "anthropic");
     }
 
     #[tokio::test]

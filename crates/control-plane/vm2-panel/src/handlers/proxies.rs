@@ -1940,6 +1940,17 @@ fn bind_error(
                 .row(proxy_id)
                 .map(vm2_slot::exit::bound_vm_ids_of)
                 .unwrap_or_default();
+            let vm_kind = ctl
+                .slots
+                .get(vm_id)
+                .map(|vm| {
+                    if vm2_slot::kind::is_codex_vm(&JsValue::Object(vm)) {
+                        "codex"
+                    } else {
+                        "claude"
+                    }
+                })
+                .unwrap_or("claude");
             details.insert("max".into(), json!(limit as u32));
             details.insert("kind".into(), json!(kind_label));
             details.insert("bound_vm_ids".into(), json!(bound));

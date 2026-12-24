@@ -441,6 +441,9 @@ fn default_action_url(platform: &str, reason_code: &str) -> &'static str {
         ("gemini", "verify_account") => "https://accounts.google.com/ServiceLogin",
         ("gemini", "account_banned") => "https://support.google.com/accounts/contact/disabled2",
         ("claude", "account_banned") => "https://claude.ai/",
+        ("openai" | "codex", "account_banned" | "credential_revoked" | "reauth" | "verify_account") => {
+            "https://chatgpt.com/"
+        }
         _ => "",
     }
 }
@@ -899,6 +902,136 @@ impl RemediationRuntime {
             }
         }
 
+        // 2b. Reconcile Codex VMs with terminal health states.
+        let codex_candidates = self
+            .store
+            .remediation()
+            .list_codex_terminal_candidates()
+            .await
+            .map_err(|e| format!("list_codex_terminal_candidates: {e}"))?;
+
+        for cand in codex_candidates {
+            let Some(sev) = classify_severity(&cand.code) else {
+                continue;
+            };
+            let committed = self
+                .store
+                .remediation()
+                .apply_codex_vm_remediation(&cand.vm_id, sev)
+                .await
+                .map_err(|e| format!("apply_codex_vm_remediation: {e}"))?;
+            let changed = *committed.value();
+            if changed {
+                committed.publish(self.store.cache().as_ref());
+                mutated_topology = true;
+            } else if self
+                .store
+                .remediation()
+                .has_open_action_for_node("codex_vm", &cand.vm_id, sev)
+                .await
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let actions_taken: Vec<String> = if sev == "A" {
+                vec!["status=disabled".into(), "schedulable=0".into()]
+            } else {
+                vec!["schedulable=0".into()]
+            };
+            let email_masked = mask_email(cand.email.as_deref().unwrap_or(""));
+            let ownership = resolve_ownership(
+                "openai",
+                &cand.vm_id,
+                Some(&cand.vm_id),
+                cand.vm_origin.as_deref(),
+                &supplier_tags,
+            );
+            let idempotency_key = format!(
+                "openai:{}:{}:{}",
+                cand.vm_id, cand.code, cand.observed_at_ms
+            );
+            let action_url = default_action_url("openai", &cand.code).to_owned();
+            let evidence_summary = format!("source={}", cand.source);
+            let inserted = self
+                .store
+                .remediation()
+                .insert_action_idempotent(&NewRemediationAction {
+                    idempotency_key,
+                    platform: "openai".into(),
+                    pool: cand.pool_name.clone(),
+                    node_type: "codex_vm".into(),
+                    node_id: cand.vm_id.clone(),
+                    email_masked: email_masked.clone(),
+                    ownership_type: ownership.ownership_type.clone(),
+                    supplier_id: ownership.supplier_id.clone(),
+                    supplier_name: ownership.supplier_name.clone(),
+                    severity_class: sev.into(),
+                    reason_code: cand.code.clone(),
+                    evidence_summary: evidence_summary.clone(),
+                    action_url: action_url.clone(),
+                    trigger_source: "reconciler".into(),
+                    actions_taken_json: json!(actions_taken),
+                    reclaim_after_hours: (sev == "A").then_some(grace_hours),
+                })
+                .await
+                .map_err(|e| format!("insert_action_idempotent(openai): {e}"))?;
+
+            if let Some(action_id) = inserted {
+                let wm = self
+                    .store
+                    .remediation()
+                    .codex_pool_watermark(&cand.pool_name)
+                    .await
+                    .unwrap_or(vm2_store::repos::remediation::PoolWatermark {
+                        active: 0,
+                        total: 0,
+                    });
+                let event_type = if sev == "A" {
+                    "account.class_a_banned"
+                } else {
+                    "account.class_b_action_required"
+                };
+                let event_id = format!("rem_{action_id}_{}", cand.observed_at_ms);
+                let payload = build_remediation_event_payload(
+                    &event_id,
+                    event_type,
+                    "openai",
+                    &cand.pool_name,
+                    "codex_vm",
+                    &cand.vm_id,
+                    Some(&cand.vm_id),
+                    &email_masked,
+                    &ownership,
+                    sev,
+                    &cand.code,
+                    &evidence_summary,
+                    &action_url,
+                    &actions_taken,
+                    wm.active,
+                    wm.total,
+                );
+                let _ = self
+                    .store
+                    .remediation()
+                    .enqueue_outbox(&event_id, event_type, &payload)
+                    .await;
+                alerts.push(RemediationAlertItem {
+                    platform: "openai".into(),
+                    pool: cand.pool_name,
+                    node_id: cand.vm_id,
+                    email_masked,
+                    ownership_type: ownership.ownership_type,
+                    supplier_name: ownership.supplier_name,
+                    severity_class: sev.into(),
+                    reason_code: cand.code,
+                    actions_taken,
+                    action_url,
+                    pool_active: wm.active,
+                    pool_total: wm.total,
+                });
+            }
+        }
+
         if mutated_topology {
             (self.on_resync)("account_remediation");
         }
@@ -1146,12 +1279,27 @@ impl RemediationRecoveryHook for RemediationRuntime {
         force_unban: bool,
     ) -> Result<Value, (StatusCode, &'static str, String)> {
         let is_gemini = matches!(platform, "gemini" | "google");
-        let norm_platform = if is_gemini { "gemini" } else { "claude" };
-        let node_type = if is_gemini { "gemini_env" } else { "account" };
+        let is_codex = matches!(platform, "openai" | "codex" | "codex_vm" | "gpt" | "chatgpt");
+        let norm_platform = if is_gemini {
+            "gemini"
+        } else if is_codex {
+            "openai"
+        } else {
+            "claude"
+        };
+        let node_type = if is_gemini {
+            "gemini_env"
+        } else if is_codex {
+            "codex_vm"
+        } else {
+            "account"
+        };
 
-        // Resolve canonical Claude `(account_id, vm_id)` when applicable.
+        // Resolve canonical `(node_id, vm_id)` when applicable.
         let (canonical_node_id, resolved_vm_id): (String, Option<String>) = if is_gemini {
             (node_id.to_owned(), None)
+        } else if is_codex {
+            (node_id.to_owned(), Some(node_id.to_owned()))
         } else {
             match self
                 .store
@@ -1166,7 +1314,7 @@ impl RemediationRecoveryHook for RemediationRuntime {
         };
 
         // Gather open remediation actions (for Claude, check both account_id and vm_id).
-        let related_claude_ids = if is_gemini {
+        let related_claude_ids = if is_gemini || is_codex {
             Vec::new()
         } else {
             claude_related_ids(&canonical_node_id, resolved_vm_id.as_deref(), node_id)
@@ -1343,6 +1491,58 @@ impl RemediationRecoveryHook for RemediationRuntime {
                 .unwrap_or((0, 0));
             pool_active = active;
             pool_total = total;
+        } else if is_codex {
+            // Codex VM recovery (`codex_vm:<vm_id>`).
+            let committed = self
+                .store
+                .remediation()
+                .recover_codex_vm(&canonical_node_id)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
+            reenabled = *committed.value();
+            committed.publish(self.store.cache().as_ref());
+
+            cleared_health = self
+                .store
+                .remediation()
+                .clear_health_states_for_node("codex_vm", &canonical_node_id)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
+
+            let nk = NodeKey::new(format!("codex_vm:{canonical_node_id}"));
+            let _ = self
+                .engine
+                .credential_replaced(HealthCredentialReplacedRequest {
+                    node_key: nk.clone(),
+                    ..Default::default()
+                });
+            let _ = self.engine.unrest(UnrestRequest {
+                node_key: nk,
+                clear_ban: true,
+                permanent_only: false,
+                credential_replaced: true,
+                model_scope: None,
+            });
+
+            resolved_actions = self
+                .store
+                .remediation()
+                .resolve_open_for_node("codex_vm", &canonical_node_id)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
+            actions_taken = vec!["status=running".into(), "schedulable=1".into()];
+
+            let wm = self
+                .store
+                .remediation()
+                .codex_pool_watermark(&pool_name)
+                .await
+                .unwrap_or(vm2_store::repos::remediation::PoolWatermark {
+                    active: 0,
+                    total: 0,
+                });
+            pool_active = wm.active;
+            pool_total = wm.total;
         } else {
             // Claude dual-key recovery (`account_id` + optional `vm_id`).
             let committed = self
@@ -1866,10 +2066,31 @@ mod tests {
         assert_eq!(rec_p["supplier_id"], "sup-42");
         assert_eq!(rec_p["supplier_name"], "Acme");
         assert_eq!(rec_p["supplier_user_id"], "sup-42");
-        assert_eq!(
-            rec_p["evidence_summary"],
-            "operator_recovery; force_unban=true, trigger_recheck=false"
+        assert_eq!(rec_p["evidence_summary"], "operator_recovery; force_unban=true, trigger_recheck=false");
+
+        // Codex -> external_id = vm_id, platform = openai, node_type = codex_vm
+        let codex_p = build_remediation_event_payload(
+            "rem_4_100",
+            "account.class_a_banned",
+            "openai",
+            "codex-pool",
+            "codex_vm",
+            "vm-codex-1",
+            Some("vm-codex-1"),
+            "cx***@example.com",
+            &own,
+            "A",
+            "account_banned",
+            "source=runtime_403",
+            default_action_url("openai", "account_banned"),
+            &actions,
+            2,
+            5,
         );
+        assert_eq!(codex_p["platform"], "openai");
+        assert_eq!(codex_p["node_type"], "codex_vm");
+        assert_eq!(codex_p["external_id"], "vm-codex-1");
+        assert_eq!(codex_p["action_url"], "https://chatgpt.com/");
     }
 
     #[test]
