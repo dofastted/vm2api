@@ -822,7 +822,7 @@ function HostOverview({
 
       {status ? (
         <div className='space-y-2 border-t pt-2.5'>
-          <dl className='grid grid-cols-2 gap-x-4 gap-y-2 text-xs tabular-nums sm:grid-cols-3 lg:grid-cols-6 [&_dd]:font-medium [&_dd]:wrap-anywhere [&_dt]:text-[11px] [&_dt]:text-muted-foreground'>
+          <dl className='grid grid-cols-2 gap-x-4 gap-y-2 text-xs tabular-nums sm:grid-cols-3 lg:grid-cols-6 [&_dd]:font-medium [&_dd]:wrap-anywhere [&_dt]:text-[11px] [&_dt]:text-muted-foreground max-md:[&_dt]:text-xs'>
             <div>
               <dt>套餐编号 / 每期时长</dt>
               <dd>
@@ -1290,7 +1290,7 @@ function GeminiHostOverview({
       <HostNotice notice={notice} />
 
       {status ? (
-        <dl className='grid grid-cols-2 gap-x-4 gap-y-2 border-t pt-2.5 text-xs tabular-nums sm:grid-cols-4 [&_dd]:font-medium [&_dd]:wrap-anywhere [&_dt]:text-[11px] [&_dt]:text-muted-foreground'>
+        <dl className='grid grid-cols-2 gap-x-4 gap-y-2 border-t pt-2.5 text-xs tabular-nums sm:grid-cols-4 [&_dd]:font-medium [&_dd]:wrap-anywhere [&_dt]:text-[11px] [&_dt]:text-muted-foreground max-md:[&_dt]:text-xs'>
           <div>
             <dt>加密载荷状态</dt>
             <dd>{status.configured ? '已就绪' : '未安装或校验失败'}</dd>
