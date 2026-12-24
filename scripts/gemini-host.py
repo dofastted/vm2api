@@ -9066,12 +9066,9 @@ class Host:
             private_json(self.state_file, snapshot)
             self._flushed_save_seq = seq
 
-    def save(self, environments=None):
+    def save(self):
         # Synchronous writers hold host.lock and share the refresh write order.
-        self._flush_saved_state(
-            self._next_save_seq_locked(),
-            self.environments if environments is None else environments,
-        )
+        self._flush_saved_state(self._next_save_seq_locked(), self.environments)
 
     def network(self, action, network, lock):
         argv = ["bash", str(ROOT / "scripts/gemini-host-egress.sh"), action, *network]
@@ -10835,7 +10832,9 @@ class Host:
             updated
         ):
             updated = {**updated, "business_evidence_generation": secrets.token_hex(16)}
-        self.save({**self.environments, env["id"]: updated})
+        self._flush_saved_state(
+            self._next_save_seq_locked(), {**self.environments, env["id"]: updated}
+        )
         self.last_inference.pop(env["id"], None)
         # Keep the object identity used by live workers. Admission must see
         # either version, never the empty mapping between these two operations.
