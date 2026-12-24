@@ -66,6 +66,7 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
     };
     let mut signals: Vec<_> = code
         .map(|reason| http.decorate(Signal::account(reason)))
+        .or_else(|| http.auth_403_strike(origin.source, None))
         .or_else(|| http.positive(origin.source))
         .into_iter()
         .collect();

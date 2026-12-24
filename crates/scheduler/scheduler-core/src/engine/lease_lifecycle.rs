@@ -837,8 +837,10 @@ impl SchedulerEngine {
                     .credential_health
                     .mode_for_node_type(lease.node_type);
                 let _guard = self.health_tracker.lock_codex(&lease.node_key);
-                if mode != CredentialHealthMode::Off
-                    && !self.uses_gemini_model_test(&lease.node_key)
+                if self.uses_gemini_model_test(&lease.node_key) {
+                    self.health_tracker
+                        .reset_host_403_strikes(&lease.node_key, now);
+                } else if mode != CredentialHealthMode::Off
                     && self
                         .health_tracker
                         .accepts(&lease.node_key, &lease.codex_grant)

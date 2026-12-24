@@ -93,13 +93,16 @@ def make_host():
 
 
 def test_refresh_account_probes_without_lock_and_applies_under_lock():
-    """Network I/O runs lock-free; every state change and the save happen under host.lock."""
+    """State changes and their snapshot require host.lock; network and disk I/O run outside it."""
     with make_host() as host:
         env = host.environments[ENV_ID]
         probing = threading.Event()
         release_probe = threading.Event()
-        saved_under_lock = []
-        real_save = host.save
+        save_steps = []
+        initial_seq = host._save_seq
+        real_next_seq = host._next_save_seq_locked
+        real_snapshot = host._snapshot_for_save_locked
+        real_write = impl.private_json
 
         def slow_read_account(uid, proxy_url, mode, **kwargs):
             assert not host.lock._is_owned(), "read_account ran under host.lock"
@@ -107,15 +110,26 @@ def test_refresh_account_probes_without_lock_and_applies_under_lock():
             assert release_probe.wait(timeout=5.0)
             return {"state": "ok", "checked_at": "2030-01-02T00:00:00+00:00"}
 
-        def checked_save():
-            saved_under_lock.append(host.lock._is_owned())
-            real_save()
+        def checked_next_seq():
+            save_steps.append(("sequence", host.lock._is_owned()))
+            return real_next_seq()
+
+        def checked_snapshot():
+            save_steps.append(("snapshot", host.lock._is_owned()))
+            return real_snapshot()
+
+        def checked_write(path, data):
+            if path == host.state_file:
+                save_steps.append(("write", host.lock._is_owned()))
+            real_write(path, data)
 
         worker = threading.Thread(target=host.refresh_account, args=(env, PROXY), kwargs={"auto_pull_models": False})
         with (
             patch.object(impl, "read_account", side_effect=slow_read_account),
             patch.object(host, "_profile_token_state", return_value=(False, False)),
-            patch.object(host, "save", side_effect=checked_save),
+            patch.object(host, "_next_save_seq_locked", side_effect=checked_next_seq),
+            patch.object(host, "_snapshot_for_save_locked", side_effect=checked_snapshot),
+            patch.object(impl, "private_json", side_effect=checked_write),
         ):
             worker.start()
             assert probing.wait(timeout=3.0)
@@ -126,8 +140,11 @@ def test_refresh_account_probes_without_lock_and_applies_under_lock():
             worker.join(timeout=3.0)
             assert not worker.is_alive()
 
-        assert saved_under_lock == [True]
-        assert env["account"]["checked_at"] == "2030-01-02T00:00:00+00:00"
+        assert save_steps == [("snapshot", True), ("sequence", True), ("write", False)]
+        assert host._flushed_save_seq == host._save_seq == initial_seq + 1
+        stored = json.loads(host.state_file.read_bytes())[ENV_ID]
+        assert stored == env
+        assert stored["account"]["checked_at"] == "2030-01-02T00:00:00+00:00"
         assert env["auth_state"] == "authorized"
 
 
@@ -144,11 +161,15 @@ def test_refresh_account_skips_apply_when_environment_was_removed_during_probe()
         with (
             patch.object(impl, "read_account", side_effect=read_then_delete),
             patch.object(host, "_profile_token_state", return_value=(False, False)),
-            patch.object(host, "save") as save,
+            patch.object(host, "_snapshot_for_save_locked") as snapshot,
+            patch.object(host, "_next_save_seq_locked") as next_seq,
+            patch.object(impl, "private_json") as write,
         ):
             host.refresh_account(env, PROXY, auto_pull_models=False)
 
-        save.assert_not_called()
+        snapshot.assert_not_called()
+        next_seq.assert_not_called()
+        write.assert_not_called()
         assert env["auth_state"] == "authorized"
         assert ENV_ID not in host.environments
 

@@ -25,6 +25,12 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
     if origin.channel.platform() != Platform::Gemini {
         return origin.observation(vec![]);
     }
+    if origin.source == Source::Inference {
+        let signal = http
+            .auth_403_strike(origin.source, raw.upstream_reason.as_deref())
+            .or_else(|| http.positive(origin.source));
+        return origin.observation(signal.into_iter().collect());
+    }
     let reason = raw
         .upstream_reason
         .as_deref()
@@ -224,6 +230,7 @@ fn observe_standalone(origin: Origin, raw: &Evidence) -> Observation {
     };
     let mut signals: Vec<_> = credential
         .map(|code| http.decorate(Signal::account(code).with_action_url(action_url)))
+        .or_else(|| http.auth_403_strike(origin.source, raw.upstream_reason.as_deref()))
         .or_else(|| http.positive(origin.source))
         .into_iter()
         .collect();

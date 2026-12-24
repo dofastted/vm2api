@@ -1365,6 +1365,161 @@ def test_usage_timeout_persists_rotation_before_home_cleanup():
         host.close()
 
 
+def test_late_refresh_cannot_undo_another_environment_update():
+    with tempfile.TemporaryDirectory() as tmp, patch.object(host_mod, "check_root_owned"):
+        host = make_host(Path(tmp), {
+            ENV_ID: env_record(ENV_ID, 0), LEGACY_ID: env_record(LEGACY_ID, 1),
+        })
+        with host.lock:
+            host.environments[ENV_ID]["account"] = {"state": "ok"}
+            pending = host._snapshot_for_save_locked()
+            other = host.environments[LEGACY_ID]
+            host.save_environment(other, dict(other, max_concurrency=7))
+        host._flush_saved_state(*pending)
+        assert json.loads(host.state_file.read_bytes()) == host.environments
+        host.close()
+
+
+def test_close_drains_pending_refresh_once():
+    with tempfile.TemporaryDirectory() as tmp, patch.object(host_mod, "check_root_owned"):
+        host = make_host(Path(tmp), {ENV_ID: env_record(ENV_ID, 0)})
+        with host.lock:
+            host.environments[ENV_ID]["account"] = {"state": "ok"}
+            pending = host._snapshot_for_save_locked()
+        with patch.object(host_mod, "private_json", wraps=host_mod.private_json) as write:
+            host.close()
+            assert json.loads(host.state_file.read_bytes()) == host.environments
+            host._flush_saved_state(*pending)
+            write.assert_called_once()
+
+
+def test_over_budget_health_probes_wait_for_next_unlocked_slice():
+    with tempfile.TemporaryDirectory() as tmp, patch.object(host_mod, "check_root_owned"):
+        host = make_host(Path(tmp), {})
+        session = Mock(_last_health_at=0.0)
+        shard = Mock(_last_health_at=0.0, members=[])
+        host.native_sessions[ENV_ID] = session
+        host.daemon_shards[0] = shard
+        host._probe_due_workers_unlocked(deadline=0)
+        with host.lock:
+            host._cleanup_locked(probe_live=False)
+        for worker in (session, shard):
+            worker.health.assert_not_called()
+            worker.is_severely_unhealthy.return_value = False
+        host._probe_due_workers_unlocked()
+        for worker in (session, shard):
+            worker.health.assert_called_once()
+        host.close()
+
+
+def test_probe_due_workers_unlocked_does_not_hold_host_lock():
+    with tempfile.TemporaryDirectory() as tmp, patch.object(host_mod, "check_root_owned"):
+        host = make_host(Path(tmp), {ENV_ID: env_record(ENV_ID, 0)})
+        entered, release = threading.Event(), threading.Event()
+        lock_held_during_probe = []
+
+        class SlowSession:
+            def __init__(self):
+                self._last_health_at = 0.0
+                self._ever_ready = True
+                self.closed = False
+
+            def is_alive(self):
+                return True
+
+            def is_severely_unhealthy(self):
+                return False
+
+            def health(self, timeout=0.5):
+                entered.set()
+                # Host lock must NOT be held while health RPC I/O is in flight.
+                t = threading.Thread(
+                    target=lambda: lock_held_during_probe.append(
+                        not host.lock.acquire(timeout=0.05)
+                        or (host.lock.release() or False)
+                    )
+                )
+                t.start()
+                t.join(1)
+                release.wait(2)
+                self._last_health_at = time.monotonic()
+                return {"ready": True}
+
+            def close(self):
+                self.closed = True
+
+        host.native_sessions[ENV_ID] = SlowSession()
+        worker = threading.Thread(target=host._probe_due_workers_unlocked)
+        worker.start()
+        try:
+            assert entered.wait(1), "health probe did not start"
+            acquired = host.lock.acquire(timeout=0.2)
+            assert acquired, "host.lock was held during worker health probe"
+            host.lock.release()
+        finally:
+            release.set()
+            worker.join(3)
+        assert lock_held_during_probe == [False], lock_held_during_probe
+        host.close()
+
+
+def test_list_builds_views_outside_host_lock():
+    with tempfile.TemporaryDirectory() as tmp, patch.object(host_mod, "check_root_owned"):
+        host = make_host(Path(tmp), {ENV_ID: env_record(ENV_ID, 0)})
+        entered, release = threading.Event(), threading.Event()
+
+        def slow_cred_health(_env):
+            entered.set()
+            release.wait(2)
+            return {"present": True, "state": "fresh", "has_access": True, "has_refresh": True, "needs_refresh": False, "expires_at": None}
+
+        with patch.object(host, "_profile_credential_health", side_effect=slow_cred_health):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fut = pool.submit(host.request, "list", {})
+                assert entered.wait(1), "list did not call _profile_credential_health"
+                acquired = host.lock.acquire(timeout=0.2)
+                assert acquired, "host.lock was held while list ran _profile_credential_health"
+                host.lock.release()
+                release.set()
+                res = fut.result(timeout=2)
+                assert len(res["environments"]) == 1
+                assert res["environments"][0]["id"] == ENV_ID
+        host.close()
+
+
+def test_refresh_account_flushes_save_outside_host_lock():
+    with tempfile.TemporaryDirectory() as tmp, patch.object(host_mod, "check_root_owned"):
+        host = make_host(Path(tmp), {ENV_ID: env_record(ENV_ID, 0)})
+        entered, release = threading.Event(), threading.Event()
+        real_private_json = host_mod.private_json
+
+        def slow_private_json(target, contents):
+            if target == host.state_file:
+                entered.set()
+                release.wait(2)
+            return real_private_json(target, contents)
+
+        with (
+            patch.object(host_mod, "private_json", side_effect=slow_private_json),
+            patch.object(
+                host_mod,
+                "read_account",
+                return_value={"state": "ok", "checked_at": host_mod.now(), "models": []},
+            ),
+            patch.object(host, "_profile_token_state", return_value=(False, False)),
+        ):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fut = pool.submit(host.refresh_account, host.environments[ENV_ID], PROXY)
+                assert entered.wait(1), "refresh_account did not flush state_file"
+                acquired = host.lock.acquire(timeout=0.2)
+                assert acquired, "host.lock was held during private_json fsync in refresh_account"
+                host.lock.release()
+                release.set()
+                view = fut.result(timeout=2)
+                assert view["id"] == ENV_ID
+        host.close()
+
+
 if __name__ == "__main__":
     test_usage_timeout_persists_rotation_before_home_cleanup()
     test_periodic_refresh_keeps_inventory_live_and_discards_stale_results()
@@ -1372,6 +1527,12 @@ if __name__ == "__main__":
     test_admission_during_environment_save()
     test_cleanup_resumes_oldest_first_and_rechecks_sessions()
     test_admission_during_slow_cleanup()
+    test_late_refresh_cannot_undo_another_environment_update()
+    test_close_drains_pending_refresh_once()
+    test_over_budget_health_probes_wait_for_next_unlocked_slice()
+    test_probe_due_workers_unlocked_does_not_hold_host_lock()
+    test_list_builds_views_outside_host_lock()
+    test_refresh_account_flushes_save_outside_host_lock()
     test_live_gate_contract_and_attempt_exclusion()
     test_secret_vectors_at_rest_and_on_wire()
     test_login_flow_gates_then_runs_three_steps_and_releases()

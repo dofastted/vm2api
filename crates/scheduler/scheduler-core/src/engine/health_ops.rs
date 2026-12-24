@@ -290,6 +290,31 @@ impl SchedulerEngine {
             // Order penalty writes with model-test recovery for this credential.
             let _guard = self.health_tracker.lock_codex(&lease.node_key);
             let eff_class = health::infer_error_class(failure);
+            if failure.http_status == 403 && !lease.is_ephemeral_probe {
+                if health::is_request_scoped_failure(lease.node_type, failure) {
+                    return FailureVerdict::Recorded;
+                }
+                if health::is_permission_403(lease.node_type, failure) {
+                    let out = self.health_tracker.observe_http_failure(
+                        lease.node_type,
+                        &lease.node_key,
+                        &lease.model,
+                        lease.quota_group.as_deref(),
+                        failure,
+                        eff_class,
+                        &snap.raw,
+                        &self.delta_ring,
+                        now,
+                        true,
+                        None,
+                    );
+                    if out.accepted > 0
+                        && let Some(v) = out.verdict
+                    {
+                        self.apply_health_verdict_to_node(&lease.node_key, &v);
+                    }
+                }
+            }
             if matches!(
                 eff_class,
                 ErrorClass::QuotaExhausted | ErrorClass::RateLimit429 | ErrorClass::Overloaded529
@@ -479,6 +504,18 @@ impl SchedulerEngine {
             legacy_sched,
             legacy_reason,
         );
+
+        if health::is_permission_403(lease.node_type, failure) {
+            if outcome.breaker_tripped {
+                return FailureVerdict::Recorded;
+            }
+            if let Some(v) = &outcome.verdict
+                && v.quarantined
+            {
+                self.apply_health_verdict_to_node(&lease.node_key, v);
+                return FailureVerdict::Recorded;
+            }
+        }
 
         if eff_class == ErrorClass::PermanentBan && outcome.breaker_tripped {
             // Fleet breaker tripped: a ban-class signal is downgraded to a transient fault with
@@ -878,13 +915,15 @@ impl SchedulerEngine {
             {
                 self.apply_health_verdict_to_node(&req.node_key, &v);
             }
-        } else if !self.health_tracker.uses_gemini_model_test(&req.node_key) {
-            let _ = self.health_tracker.clear_recoverable_node(
-                &req.node_key,
-                req.clear_ban || req.permanent_only,
-                &self.delta_ring,
-                now,
-            );
+        } else if self.health_tracker.clear_recoverable_node(
+            &req.node_key,
+            req.clear_ban || req.permanent_only,
+            &self.delta_ring,
+            now,
+        ) && self.uses_gemini_model_test(&req.node_key)
+            && let Some(v) = self.health_tracker.verdict_for(&req.node_key, now)
+        {
+            self.apply_health_verdict_to_node(&req.node_key, &v);
         }
         if resp.cleared_cooldowns > 0 {
             self.persistence_wake.notify_one();
