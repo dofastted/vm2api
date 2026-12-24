@@ -355,10 +355,10 @@ pub fn legacy_policy(doc: &Value, vendor: &str) -> Value {
         .or_else(|| number(&pool["sticky_wait_timeout_ms"]))
         .unwrap_or(5000)
         .min(30000);
-    let overflow = match pool["session_overflow_policy"].as_str() {
-        Some(v @ ("wait_then_spill" | "spill_immediately" | "strict")) => v,
-        _ => "wait_then_spill",
-    };
+    let overflow = pool["session_overflow_policy"]
+        .as_str()
+        .filter(|v| matches!(*v, "wait_then_spill" | "spill_immediately" | "strict"))
+        .unwrap_or("wait_then_spill");
     let enabled = sticky["enabled"] != false;
     let machine = sticky["machine_enabled"].as_bool().unwrap_or(enabled);
     let session_ttl = number(&sticky["session_ttl_seconds"])
