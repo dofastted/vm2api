@@ -35,7 +35,7 @@ fn settings_that_ask_for_node_are_listed() {
     }
 }
 
-const RUST_DEFAULTS: [(&str, &str); 14] = [
+const RUST_DEFAULTS: [(&str, &str); 15] = [
     ("KIN_LEGACY_NODE", "0"),
     ("KIN_LEGACY_NODE", ""),
     ("KIN_GATEWAY_ENABLED", "1"),
@@ -49,6 +49,10 @@ const RUST_DEFAULTS: [(&str, &str); 14] = [
     ("KIN_RUST_DATAPLANE_MODE", " "),
     ("KIN_RUST_DATAPLANE_PLATFORMS", "all"),
     ("KIN_RUST_DATAPLANE_PLATFORMS", "anthropic,codex,gemini,api"),
+    (
+        "KIN_RUST_DATAPLANE_PLATFORMS",
+        " Claude, openai,google,direct ",
+    ),
     ("KIN_NODE_INTERNAL_PORT", "8788"),
 ];
 
