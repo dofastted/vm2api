@@ -823,35 +823,33 @@ pub struct EvidenceLimits {
     pub max_total_bytes: i64,
 }
 
-/// Read the limits of a routing document. An absent block or key takes the panel default; a value
-/// the panel would have to clamp or replace is rejected (`Err(key)`), because deleting by a number
-/// the operator did not write cannot be undone. There is no "unlimited" value: defaults and ranges
-/// are those of `EvidenceStore::normalize_evidence_config`.
+/// Read the limits of a routing document with the panel's own normalizer, so both use the same
+/// defaults and ranges (none of them means "unlimited"). An absent block or key takes the default;
+/// a value the panel would have to clamp or replace is rejected (`Err(key)`), because deleting by
+/// a number the operator did not write cannot be undone.
 pub fn evidence_limits(routing: &Value) -> Result<EvidenceLimits, &'static str> {
-    let empty = Map::new();
     let block = match routing.get("evidence") {
-        None => &empty,
-        Some(Value::Object(m)) => m,
+        None => json!({}),
+        Some(v @ Value::Object(_)) => v.clone(),
         Some(_) => return Err("evidence"),
     };
-    let read = |key: &'static str, default: i64, min: i64, max: i64| {
-        let n = match block.get(key) {
-            None => return Ok(default),
+    let panel = vm2_panel::p5::EvidenceStore::normalize_evidence_config(&block, None);
+    let read = |key: &'static str| {
+        let used = panel[key].as_i64().ok_or(key)?;
+        let as_written = match block.get(key) {
+            None => true,
             Some(v @ (Value::Number(_) | Value::String(_))) => {
-                vm2_core::jscompat_local::value::to_number(Some(v))
+                let n = vm2_core::jscompat_local::value::to_number(Some(v));
+                n.is_finite() && n.trunc() == used as f64
             }
-            Some(_) => return Err(key),
+            Some(_) => false,
         };
-        if n.is_finite() && (min..=max).contains(&(n.trunc() as i64)) {
-            Ok(n.trunc() as i64)
-        } else {
-            Err(key)
-        }
+        if as_written { Ok(used) } else { Err(key) }
     };
     Ok(EvidenceLimits {
-        refusal_retain_days: read("refusal_retain_days", 30, 1, 365)?,
-        snapshot_retain_days: read("snapshot_retain_days", 7, 1, 30)?,
-        max_total_bytes: read("max_total_mb", 10_240, 64, 1_048_576)? * 1024 * 1024,
+        refusal_retain_days: read("refusal_retain_days")?,
+        snapshot_retain_days: read("snapshot_retain_days")?,
+        max_total_bytes: read("max_total_mb")? * 1024 * 1024,
     })
 }
 
@@ -861,7 +859,7 @@ fn evidence_target(root: &Path, stored: &str) -> std::io::Result<Option<PathBuf>
     use std::io::{Error, ErrorKind};
     let refuse = |why: &str| Error::new(ErrorKind::InvalidInput, why.to_owned());
     let rel = Path::new(stored);
-    if stored.is_empty() || !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+    if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
         return Err(refuse("path escapes the evidence directory"));
     }
     let gone = |e: Error| {
@@ -1277,6 +1275,31 @@ mod tests {
         );
     }
 
+    /// Each path breaks exactly one rule of `evidence_target`.
+    #[test]
+    fn evidence_target_refuses_each_unsafe_path() {
+        let dir = std::env::temp_dir().join(format!("evidence_target_{}", std::process::id()));
+        let root = dir.join("evidence");
+        std::fs::create_dir_all(root.join("day")).unwrap();
+        std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+        std::fs::write(root.join("day/a"), b"x").unwrap();
+        std::fs::write(dir.join("elsewhere/a"), b"x").unwrap();
+        std::os::unix::fs::symlink(root.join("day/a"), root.join("day/link")).unwrap();
+        std::os::unix::fs::symlink(dir.join("elsewhere"), root.join("linked")).unwrap();
+
+        let absolute = root.join("day/a").to_string_lossy().into_owned();
+        for bad in ["", "day/../day/a", &absolute, "day/link", "linked/a"] {
+            assert!(evidence_target(&root, bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            evidence_target(&root, "day/a").unwrap(),
+            Some(root.join("day/a"))
+        );
+        assert_eq!(evidence_target(&root, "day/gone").unwrap(), None);
+        assert_eq!(evidence_target(&root, "gone/gone").unwrap(), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     struct EvidenceFixture {
         store: vm2_store::Store,
         dir: PathBuf,
@@ -1507,6 +1530,17 @@ mod tests {
             .await
             .unwrap()
         };
+        // Expired rows still waiting after the batch limit: the budget phase must not start.
+        let zero = EvidenceLimits {
+            max_total_bytes: 0,
+            ..limits
+        };
+        let root = fx.dir.join("evidence");
+        let first = run_evidence_cleanup(&fx.store, &root, &zero, fx.now_ms, 2, 1)
+            .await
+            .unwrap();
+        assert_eq!((first.expired, first.over_budget, first.failed), (0, 0, 2));
+
         assert_eq!(
             run().await,
             EvidenceReport {
