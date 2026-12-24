@@ -2534,6 +2534,10 @@ impl P6Runtime {
             }
         }
 
+        let mut stats = stats.clone();
+        if stats.get("account_tier_source") == Some(&json!("profile")) {
+            vm2_oauth::probe_one::adopt_verified_plan(probe_host, vm_id, &mut stats);
+        }
         let latest_vm = self.record(vm_id);
         let account_id = initial_uuid
             .or_else(|| {
@@ -2606,9 +2610,14 @@ impl P6Runtime {
                 let row = self.accounts.ensure(&account_id, Some(vm_id), email);
                 self.accounts.quota.load(row);
             }
-            probe_host.set_account_tier(&account_id, tier, source);
-            probe_host.persist_account_tier(vm_id, tier, source).await;
-            if let Some(vm_now) = self.record(vm_id) {
+            let accepted = if source == "profile" {
+                vm2_oauth::probe_one::apply_profile_tier(probe_host, vm_id, &account_id, tier).await
+            } else {
+                probe_host.set_account_tier(&account_id, tier, source);
+                probe_host.persist_account_tier(vm_id, tier, source).await;
+                true
+            };
+            if accepted && let Some(vm_now) = self.record(vm_id) {
                 let _ = probe_host.sync_tier_concurrency(&vm_now, vm_id, tier);
             }
         } else {

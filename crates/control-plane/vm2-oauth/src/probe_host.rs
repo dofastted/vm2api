@@ -18,6 +18,17 @@ fn claude_mut(vm: &mut Value) -> &mut serde_json::Map<String, Value> {
     vm["claude"].as_object_mut().expect("claude object")
 }
 
+/// The plan of the saved official profile, when that profile is of the bound account and organization.
+pub fn verified_plan(vm: &Value) -> Option<&'static str> {
+    let claude = &vm["claude"];
+    let saved = &claude["subscription_profile"];
+    ["account_uuid", "org_uuid"]
+        .iter()
+        .all(|key| truthy(claude.get(*key)) && saved.get(*key) == claude.get(*key))
+        .then(|| normalize_subscription_type(saved.get("subscription_type")))
+        .flatten()
+}
+
 /// `persistVmSubscription(project, id, profile, { accountUuid, orgUuid })` on the record →
 /// `(matched, changed)`.
 pub fn subscription_update(
@@ -58,6 +69,7 @@ fn subscription_update_inner(
     {
         return (true, false);
     }
+    let verified = verified_plan(vm).is_some();
     let c = claude_mut(vm);
     for (key, expected, incoming) in [
         ("account_uuid", account_uuid, id.account_uuid.as_deref()),
@@ -74,12 +86,6 @@ fn subscription_update_inner(
         }
     }
     let mut changed = false;
-    let verified = c.get("subscription_profile").is_some_and(|saved| {
-        ["account_uuid", "org_uuid"]
-            .iter()
-            .all(|key| truthy(c.get(*key)) && saved.get(*key) == c.get(*key))
-            && normalize_subscription_type(saved.get("subscription_type")).is_some()
-    });
     if !verified && let Some(t) = id.subscription_type {
         c.insert("subscription_type".into(), json!(t));
         c.insert(
@@ -223,6 +229,10 @@ fn recover_organization(vm: &mut Value, observed: i64) {
 pub fn account_tier_update(vm: &mut Value, tier: &str, source: &str, home: &Path) -> bool {
     let key = tier.to_lowercase();
     if key != "pro" && key != "max" {
+        return false;
+    }
+    // A profile read before the saved one, or one without its organization, does not outrank it.
+    if source == "profile" && verified_plan(vm).is_some_and(|plan| plan != key) {
         return false;
     }
     let c = vm.get("claude").cloned().unwrap_or(json!({}));
