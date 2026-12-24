@@ -34,6 +34,42 @@ function renderLogs(
   )
 }
 
+describe('只看进行中', () => {
+  const only = (logs: Array<Record<string, unknown>>) => {
+    queryState.current = {
+      data: { pages: [{ logs }] },
+      error: null,
+      isLoading: false,
+      hasNextPage: true,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+    }
+    return renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{}}
+        autoRefreshEnabled={false}
+        onOpenDetail={() => {}}
+        inFlightOnly
+      />
+    )
+  }
+
+  it('leaves finished rows out and does not page further back', () => {
+    const html = only([
+      { id: 'live', in_flight: true },
+      { id: 'done', in_flight: false, statusCode: 200 },
+    ])
+    expect(html).toContain('已加载 1 条记录')
+    expect(html).not.toContain('向下滚动以继续查找')
+  })
+
+  it('says so when nothing is running', () => {
+    expect(only([{ id: 'done', in_flight: false, statusCode: 200 }])).toContain(
+      '现在没有进行中的请求'
+    )
+  })
+})
+
 describe('loaded log status wording', () => {
   it('asks to scroll when another page cursor remains', () => {
     const html = renderLogs(true)

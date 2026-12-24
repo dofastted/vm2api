@@ -138,7 +138,7 @@ export function LogDetailDialog({
           }}
           className='fixed top-1/2 left-1/2 z-[90] flex max-h-[92dvh] w-[calc(100vw-1rem)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-lg border bg-background pb-safe shadow-lg duration-200 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-95 data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95 sm:max-h-[90dvh] sm:w-[min(96vw,1100px)]'
         >
-          <DialogPrimitive.Close className='absolute top-3 right-3 rounded-xs opacity-70 transition-opacity hover:opacity-100 focus:ring-2 focus:ring-ring focus:outline-hidden sm:top-4 sm:right-4 pointer-coarse:after:absolute pointer-coarse:after:-inset-2'>
+          <DialogPrimitive.Close className='absolute top-3 right-3 rounded-xs opacity-70 transition-opacity hover:opacity-100 focus:ring-2 focus:ring-ring focus:outline-hidden max-md:top-3.5 max-md:right-3.5 sm:top-4 sm:right-4 pointer-coarse:after:absolute pointer-coarse:after:-inset-2'>
             <XIcon className='size-4' />
             <span className='sr-only'>关闭</span>
           </DialogPrimitive.Close>

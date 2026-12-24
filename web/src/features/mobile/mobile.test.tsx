@@ -1,0 +1,214 @@
+import { QueryClient } from '@tanstack/react-query'
+import type { MeResponse } from '@/types/panel-auth'
+import type { Vm } from '@/types/panel-vm'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { toast } from 'sonner'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { LS_TOKEN, LS_USER } from '@/lib/session'
+import { guardPanelRoute } from '@/features/auth/route-guard'
+import { LogsAppearanceControls } from '@/features/logs/logs-appearance-popover'
+import { DEFAULT_LOGS_APPEARANCE } from '@/features/logs/logs-display-prefs'
+import { parseTreePrefs } from '@/features/vm/vm-tree-model'
+import {
+  MOBILE_VM_DEFAULTS,
+  parseMobileVmPrefs,
+  readMobileVmPrefs,
+  writeMobileVmPrefs,
+} from './mobile-prefs'
+import { activeTab, badgeText, mobileTabs } from './mobile-tabs'
+import { todoLists } from './todo-model'
+
+const tabs = (role: string | null, views: string[] | null) =>
+  mobileTabs(role == null ? null : { role, views }).map((tab) => tab.to)
+
+describe('bottom navigation', () => {
+  it('shows only what the account can open', () => {
+    expect(tabs('admin', null)).toEqual([
+      '/todo',
+      '/vm',
+      '/logs',
+      '/keys',
+      '/more',
+    ])
+    expect(tabs('user', ['vm', 'logs', 'keys'])).toEqual([
+      '/todo',
+      '/vm',
+      '/logs',
+      '/keys',
+      '/more',
+    ])
+    expect(tabs('super', ['overview', 'logs', 'vm'])).toEqual([
+      '/todo',
+      '/vm',
+      '/logs',
+      '/more',
+    ])
+    expect(tabs('user', ['keys'])).toEqual(['/keys', '/more'])
+  })
+
+  it('shows nothing before /me and only 更多 for an unknown role', () => {
+    expect(tabs(null, null)).toEqual([])
+    expect(tabs('guest', ['vm', 'logs'])).toEqual(['/more'])
+  })
+
+  it('marks the tab a page belongs to', () => {
+    expect(activeTab('/todo')).toBe('/todo')
+    expect(activeTab('/vm/vm-a-01')).toBe('/vm')
+    expect(activeTab('/VM/')).toBe('/vm')
+    expect(activeTab('/statistics')).toBe('/more')
+    expect(activeTab('/vmx')).toBe('/more')
+  })
+
+  it('keeps the badge short', () => {
+    expect(badgeText(0)).toBeNull()
+    expect(badgeText(7)).toBe('7')
+    expect(badgeText(312)).toBe('99+')
+  })
+})
+
+const slot = (id: string, over: Partial<Vm> = {}): Vm =>
+  ({
+    id,
+    has_token: true,
+    availability_state: 'available',
+    schedule_state: 'schedulable',
+    schedulable: true,
+    ...over,
+  }) as Vm
+
+describe('待办', () => {
+  const dead = slot('dead', {
+    availability_state: 'unavailable',
+    schedule_state: 'unschedulable',
+    unschedulable_reason: 'oauth_revoked',
+    schedulable: false,
+  })
+  const off = slot('off', {
+    availability_state: 'unavailable',
+    schedule_state: 'off',
+    schedulable: false,
+  })
+  const cooling = slot('cooling', {
+    restricted: true,
+    schedule_state: 'restricted',
+    restriction_reason: 'cooldown',
+  } as Partial<Vm>)
+
+  it('counts only slots that need a person, not the ones switched off by hand', () => {
+    const lists = todoLists([slot('ok'), dead, off, cooling])
+    expect(lists.todo.map((vm) => vm.id)).toEqual(['dead'])
+    expect(lists.waiting.map((vm) => vm.id)).toEqual(['cooling'])
+    expect(lists.manual).toBe(1)
+    expect(lists.normal).toBe(1)
+  })
+
+  it('is empty when everything runs or was switched off by hand', () => {
+    expect(todoLists([slot('ok'), off]).todo).toEqual([])
+  })
+})
+
+describe('phone view preferences', () => {
+  let storage: Map<string, string>
+  beforeEach(() => {
+    storage = new Map([[LS_USER, 'ops']])
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+      removeItem: (key: string) => storage.delete(key),
+    })
+  })
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('survives a reload and leaves every desktop preference alone', () => {
+    const desktop = {
+      'kin.vm.tree:ops': '{"theme":"tree","manual":true,"order":["b","a"]}',
+      'kin.vm.list-view-state:ops': '{"filter":"restricted","sort":"today"}',
+      'kin.vm.list-platform:ops': 'gpt',
+      'kin.vm.detail-mode': '1',
+      'kin.vm.pin-attention': '0',
+      'kin.vm.show-slot-code': '0',
+    }
+    for (const [key, value] of Object.entries(desktop)) storage.set(key, value)
+    const next = {
+      ...MOBILE_VM_DEFAULTS,
+      view: 'board',
+      metric: '7d',
+      filter: 'unavailable',
+      platform: 'claude',
+    } as const
+    writeMobileVmPrefs(next)
+    expect(readMobileVmPrefs()).toEqual(next)
+    for (const [key, value] of Object.entries(desktop))
+      expect(storage.get(key)).toBe(value)
+    expect(parseTreePrefs(storage.get('kin.vm.tree:ops') ?? null).theme).toBe(
+      'tree'
+    )
+  })
+
+  it('keeps accounts apart', () => {
+    writeMobileVmPrefs({ ...MOBILE_VM_DEFAULTS, metric: 'cost' })
+    storage.set(LS_USER, 'other')
+    expect(readMobileVmPrefs().metric).toBe(MOBILE_VM_DEFAULTS.metric)
+  })
+
+  it('falls back field by field on unreadable values', () => {
+    expect(parseMobileVmPrefs('nope')).toEqual(MOBILE_VM_DEFAULTS)
+    expect(
+      parseMobileVmPrefs('{"view":"board","metric":"9h","sort":3}')
+    ).toEqual({ ...MOBILE_VM_DEFAULTS, view: 'board' })
+  })
+})
+
+describe('log appearance on a phone', () => {
+  it('leaves out the desktop column widths', () => {
+    const render = (onResetWidths?: () => void) =>
+      renderToStaticMarkup(
+        <LogsAppearanceControls
+          appearance={DEFAULT_LOGS_APPEARANCE}
+          onAppearanceChange={() => {}}
+          hasCustomWidths
+          onResetWidths={onResetWidths}
+        />
+      )
+    expect(render()).toContain('字体大小')
+    expect(render()).not.toContain('重置列宽')
+    expect(render(() => {})).toContain('重置列宽')
+  })
+})
+
+describe('phone landing page', () => {
+  const open = (views: string[], pathname: string) => {
+    const me: MeResponse = { user: 'ops', role: 'super', views }
+    const queryClient = new QueryClient()
+    queryClient.setQueryData(['panel', 'me'], me)
+    return guardPanelRoute({
+      queryClient,
+      location: { pathname, href: pathname },
+      preload: false,
+    }).then(
+      () => 'opened',
+      (error: { options?: { to?: string } }) => error.options?.to
+    )
+  }
+  const warn = vi.spyOn(toast, 'error')
+
+  beforeEach(() => {
+    warn.mockClear()
+    vi.stubGlobal('window', { matchMedia: () => ({ matches: true }) })
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => (key === LS_TOKEN ? 'panel-token' : null),
+    })
+  })
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('sends an account without 总览 to 待办 and keeps /overview for the rest', async () => {
+    expect(await open(['vm', 'logs'], '/overview')).toBe('/todo')
+    expect(await open(['overview', 'vm'], '/overview')).toBe('opened')
+    expect(warn).not.toHaveBeenCalled()
+  })
+
+  it('quietly leaves 待办 when the account cannot see 虚拟机', async () => {
+    expect(await open(['overview', 'logs'], '/todo')).toBe('/overview')
+    expect(warn).not.toHaveBeenCalled()
+  })
+})

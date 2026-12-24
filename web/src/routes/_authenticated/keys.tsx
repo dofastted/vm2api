@@ -1,8 +1,27 @@
+import { lazy, Suspense } from 'react'
 import { createFileRoute } from '@tanstack/react-router'
 import { canOpenPath } from '@/config/nav'
 import { hasSession, sessionEpoch } from '@/lib/session'
+import { useIsMobile } from '@/hooks/use-mobile'
+import { TableSkeleton } from '@/components/page-skeletons'
 import { meQueryOptions } from '@/features/auth/queries'
 import { KeysPage } from '@/features/keys'
+
+const MobileKeys = lazy(() =>
+  import('@/features/mobile/keys-page').then((m) => ({
+    default: m.MobileKeys,
+  }))
+)
+
+function KeysRoute() {
+  return useIsMobile() ? (
+    <Suspense fallback={<TableSkeleton rows={8} columns={1} />}>
+      <KeysPage view={MobileKeys} />
+    </Suspense>
+  ) : (
+    <KeysPage />
+  )
+}
 
 export const Route = createFileRoute('/_authenticated/keys')({
   loader: ({ context }) => {
@@ -34,5 +53,5 @@ export const Route = createFileRoute('/_authenticated/keys')({
       .then((me) => prefetch(me))
       .catch(() => undefined)
   },
-  component: KeysPage,
+  component: KeysRoute,
 })
