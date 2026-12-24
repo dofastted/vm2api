@@ -1022,7 +1022,11 @@ IMAGE_UPGRADE_FILES="VERSION CHANGELOG.md .env .env.example
   docker-compose.yml docker-compose.yml.bak docker-compose.local.yml docker-compose.local.yml.upstream
   deploy/install.sh deploy/install-pg.sh deploy/replace-db-to-pg.sh deploy/payload.json deploy/prepare-arm64.py
   config/claude-code-spec.json
-  scripts/migrate-sqlite-to-pg.mjs legacy/scripts/migrate-sqlite-to-pg.mjs"
+  scripts/migrate-sqlite-to-pg.mjs legacy/scripts/migrate-sqlite-to-pg.mjs
+  deploy/bluegreen/bg-deploy.sh deploy/bluegreen/bg-deploy.sh.bak
+  deploy/bluegreen/compose.bluegreen.yml deploy/bluegreen/compose.bluegreen.yml.bak
+  deploy/bluegreen/migration-guard.mjs deploy/bluegreen/migration-guard.mjs.bak
+  deploy/bluegreen/haproxy.cfg.example"
 
 image_upgrade_begin() {
   local f
@@ -1074,6 +1078,29 @@ image_upgrade_commit() {
   IMAGE_UPGRADE_SNAPSHOT=""
 }
 
+# Blue/green scripts belong to the release: the overlay has to match the image bg-deploy.sh
+# starts. Operator settings live in bluegreen/ and /etc/haproxy and are never written here.
+fetch_bluegreen_kit() {
+  local tag="$1" dir="${INSTALL_DIR}/deploy/bluegreen" name file
+  [ -d "$dir" ] || [ -f "${INSTALL_DIR}/bluegreen/active" ] || return 0
+  # Older releases ship only part of the kit or none of it; leave what is there.
+  semver_ge "$tag" v1.4.203 || return 0
+  mkdir -p "$dir"
+  for name in bg-deploy.sh compose.bluegreen.yml migration-guard.mjs; do
+    file="${dir}/${name}"
+    fetch_file "$tag" "deploy/bluegreen/${name}" "${file}.upstream"
+    if [ -f "$file" ] && ! cmp -s "$file" "${file}.upstream"; then
+      cp -p "$file" "${file}.bak"
+      warn "deploy/bluegreen/${name} 已换成 ${tag} 的版本（原文件备份为 ${name}.bak）"
+    fi
+    mv -f "${file}.upstream" "$file"
+    [ "$name" != bg-deploy.sh ] || chmod +x "$file"
+  done
+  # A template the operator may have edited in place: only supply it when missing.
+  [ -f "${dir}/haproxy.cfg.example" ] ||
+    fetch_file "$tag" deploy/bluegreen/haproxy.cfg.example "${dir}/haproxy.cfg.example"
+}
+
 # 镜像安装：只落部署文件，不 clone 仓库，不在本机构建。
 fetch_release_files() {
   local tag="$1"
@@ -1122,6 +1149,7 @@ fetch_release_files() {
       exit 1
     fi
   fi
+  fetch_bluegreen_kit "$tag"
   mkdir -p "${INSTALL_DIR}/vms" "${INSTALL_DIR}/data" "${INSTALL_DIR}/bin" \
     "${INSTALL_DIR}/share" "${INSTALL_DIR}/store" "${INSTALL_DIR}/config"
 }

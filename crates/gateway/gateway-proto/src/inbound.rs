@@ -29,12 +29,13 @@ pub use clone_classifier::{
 };
 pub use system_classifier::{
     has_foreign_official_system, is_cli_naming_block, is_foreign_official_system_block,
-    is_official_environment_block, is_official_title_block,
+    is_hook_evaluator_block, is_official_environment_block, is_official_title_block,
 };
 
 use clone_classifier::detect_clone_harness_map;
 use system_classifier::{
     has_substantial_official_harness, is_anchored_official_prefix, is_direct_title_system_blocks,
+    is_hook_evaluator_system_blocks,
 };
 
 pub const FINGERPRINT_SALT: &str = "59cf53e54c78";
@@ -2471,6 +2472,8 @@ pub fn verify_official_claude_code_detailed(
         && blocks.len() == 3
         && is_anchored_official_prefix(&blocks[1], false, false)
         && is_cli_naming_block(&blocks[2]);
+    let is_hook_evaluator =
+        zero_tools && billing.present && is_hook_evaluator_system_blocks(&blocks, 1);
 
     // --- Direct CC Path ---
     if ua_starts_with_claude_cli {
@@ -2556,6 +2559,7 @@ pub fn verify_official_claude_code_detailed(
             && is_anchored_official_prefix(anchor_block, true, zero_tools);
 
         if is_cli_naming
+            || is_hook_evaluator
             || (!header_check.has_code_beta
                 && (is_explicit_aux_class || (zero_tools && is_child_or_title_only)))
         {
@@ -2671,6 +2675,7 @@ pub fn verify_official_claude_code_detailed(
         .contains(&proxied_request_class.as_str())
         && is_anchored_official_prefix(proxied_anchor_block, true, zero_tools);
     let is_proxied_aux = is_cli_naming
+        || is_hook_evaluator
         || is_security_monitor
         || is_side_query_body(body, &billing, &blocks, Some(ua))
         || is_proxied_explicit_aux
@@ -3034,6 +3039,7 @@ pub fn is_official_auxiliary_request(
         .iter()
         .any(|p| anchor_trimmed.starts_with(p))
         || is_direct_title_system_blocks(&blocks, anchor_idx)
+        || is_hook_evaluator_system_blocks(&blocks, anchor_idx)
 }
 
 /// Clean `#3057` fixed-official mode predicate (without the 3 Node pitfalls):
