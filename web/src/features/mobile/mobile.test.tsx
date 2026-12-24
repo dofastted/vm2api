@@ -1,10 +1,13 @@
 import { QueryClient } from '@tanstack/react-query'
 import type { MeResponse } from '@/types/panel-auth'
 import type { Vm } from '@/types/panel-vm'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { toast } from 'sonner'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { LS_TOKEN, LS_USER } from '@/lib/session'
 import { guardPanelRoute } from '@/features/auth/route-guard'
+import { LogsAppearanceControls } from '@/features/logs/logs-appearance-popover'
+import { DEFAULT_LOGS_APPEARANCE } from '@/features/logs/logs-display-prefs'
 import { parseTreePrefs } from '@/features/vm/vm-tree-model'
 import {
   MOBILE_VM_DEFAULTS,
@@ -153,6 +156,23 @@ describe('phone view preferences', () => {
     expect(
       parseMobileVmPrefs('{"view":"board","metric":"9h","sort":3}')
     ).toEqual({ ...MOBILE_VM_DEFAULTS, view: 'board' })
+  })
+})
+
+describe('log appearance on a phone', () => {
+  it('leaves out the desktop column widths', () => {
+    const render = (onResetWidths?: () => void) =>
+      renderToStaticMarkup(
+        <LogsAppearanceControls
+          appearance={DEFAULT_LOGS_APPEARANCE}
+          onAppearanceChange={() => {}}
+          hasCustomWidths
+          onResetWidths={onResetWidths}
+        />
+      )
+    expect(render()).toContain('字体大小')
+    expect(render()).not.toContain('重置列宽')
+    expect(render(() => {})).toContain('重置列宽')
   })
 })
 

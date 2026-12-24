@@ -761,7 +761,6 @@ export function LogsPage() {
               appearance={appearance}
               onAppearanceChange={handleAppearanceChange}
               hasCustomWidths={hasCustomWidths}
-              onResetWidths={handleResetAllColumnWidths}
             />
           }
           renderTable={renderTable}
