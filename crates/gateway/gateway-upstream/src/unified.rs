@@ -347,8 +347,8 @@ pub(crate) use session_stores::compute_gemini_items_lineage_digest;
 pub(crate) use session_stores::restore_gemini_idless_continuation_call_ids;
 pub use session_stores::{
     CodexResponseOwner, GeminiConversationLineageStore, GeminiSessionAcp, GeminiSessionPresetStore,
-    GeminiToolContinuationEntry, GeminiToolContinuationStore, PreviousResponseStore,
-    ResponseMetadata,
+    GeminiSystemPrefixAffinityStore, GeminiToolContinuationEntry, GeminiToolContinuationStore,
+    PreviousResponseStore, ResponseMetadata,
 };
 pub(crate) use session_stores::{
     DraftToolHistoryValidation, GeminiLineageInflightGuard,
@@ -588,6 +588,7 @@ impl FailoverRunner {
             gemini_owner_scope_str,
             gemini_ban_model,
             gemini_ban_session_id,
+            gemini_system_prefix_key,
         } = match self
             .run_pre_dispatch_ingress(
                 &ctx,
@@ -4234,6 +4235,14 @@ impl FailoverRunner {
                                 }
                                 let _ = guard.release_ok(None, None, quota_hdrs);
                             }
+                            if let Some((ref canon_model, ref sys_fp)) = gemini_system_prefix_key {
+                                self.gemini_system_prefix_affinity().record(
+                                    ctx.api_key.id.as_str(),
+                                    canon_model.as_str(),
+                                    sys_fp.as_str(),
+                                    session_id.as_str(),
+                                );
+                            }
                             let rendered = self
                                 .finalize_collected_non_stream_response(
                                     collected,
@@ -5058,6 +5067,14 @@ impl FailoverRunner {
                             ticket.commit(self.auth_store().as_ref()).await;
                         }
                         let _ = lease_guard.commit();
+                        if let Some((ref canon_model, ref sys_fp)) = gemini_system_prefix_key {
+                            self.gemini_system_prefix_affinity().record(
+                                ctx.api_key.id.as_str(),
+                                canon_model.as_str(),
+                                sys_fp.as_str(),
+                                session_id.as_str(),
+                            );
+                        }
                         let raw_first_byte_ms = started_at.elapsed().as_millis() as i64;
                         let raw_hop_first_byte_ms = hop_started_at.elapsed().as_millis() as i64;
                         inflight_guard.update_phase(|m| {
@@ -5560,6 +5577,14 @@ impl FailoverRunner {
                         ticket.commit(self.auth_store().as_ref()).await;
                     }
                     let _ = lease_guard.commit();
+                    if let Some((ref canon_model, ref sys_fp)) = gemini_system_prefix_key {
+                        self.gemini_system_prefix_affinity().record(
+                            ctx.api_key.id.as_str(),
+                            canon_model.as_str(),
+                            sys_fp.as_str(),
+                            session_id.as_str(),
+                        );
+                    }
                     let generic_first_byte_ms = started_at.elapsed().as_millis() as i64;
                     inflight_guard.update_phase(|m| {
                         m.phase = CompactString::const_new("streaming");

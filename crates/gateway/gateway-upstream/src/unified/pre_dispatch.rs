@@ -68,6 +68,7 @@ pub(super) struct PreDispatchIngressState {
     pub(super) gemini_owner_scope_str: Option<String>,
     pub(super) gemini_ban_model: String,
     pub(super) gemini_ban_session_id: Option<CompactString>,
+    pub(super) gemini_system_prefix_key: Option<(CompactString, CompactString)>,
 }
 
 pub(super) enum PreDispatchIngressOutcome {
@@ -1303,7 +1304,7 @@ impl FailoverRunner {
             is_anthropic_count_tokens,
         );
         let mut effective_pre_session_id = sched_identity.effective_pre_session_id;
-        let effective_legacy_session_id = sched_identity.legacy_session_id;
+        let mut effective_legacy_session_id = sched_identity.legacy_session_id;
         let effective_client_session_id: Option<String> = sched_identity
             .audit_session_id
             .as_ref()
@@ -1373,6 +1374,43 @@ impl FailoverRunner {
                 }
             }
             is_ephemeral_probe = false;
+        }
+
+        // Secondary warm-account affinity for Gemini rolling-window / varied-first-user calls that
+        // omit an explicit session ID but share a long static systemInstruction (>= 2048 chars).
+        // Keeping each call's own derived `session_id` avoids SessionGate FIFO contention while
+        // feeding the most recently committed session ID for the same `(api_key, model, sys_fp)`
+        // into `legacy_session_id` so the scheduler prefers the warm account when available.
+        let gemini_system_prefix_key: Option<(CompactString, CompactString)> = if model_family
+            == ModelFamily::Gemini
+            && !is_ephemeral_probe
+            && !is_pre_gemini_compact
+            && direct_continuation_binding.is_none()
+            && matches!(
+                effective_session_id_source.as_deref(),
+                Some("derived_first_turn" | "derived_multi_turn")
+            ) {
+            gateway_proto::session_identity::static_system_prefix_affinity_key(eff_body).map(
+                |sys_fp| {
+                    let canon_model = gateway_proto::session_identity::canonical_model_for_session(
+                        facts.requested_model.as_str(),
+                    );
+                    (canon_model, sys_fp)
+                },
+            )
+        } else {
+            None
+        };
+        if let Some((ref canon_model, ref sys_fp)) = gemini_system_prefix_key {
+            if let Some(hot_sid) = self.gemini_system_prefix_affinity().lookup(
+                ctx.api_key.id.as_str(),
+                canon_model.as_str(),
+                sys_fp.as_str(),
+            ) {
+                if effective_pre_session_id.as_ref() != Some(&hot_sid) {
+                    effective_legacy_session_id = Some(hot_sid);
+                }
+            }
         }
 
         let gemini_prefix_seed = if model_family == ModelFamily::Gemini {
@@ -1460,6 +1498,7 @@ impl FailoverRunner {
                 gemini_owner_scope_str,
                 gemini_ban_model,
                 gemini_ban_session_id,
+                gemini_system_prefix_key,
             },
         )))
     }

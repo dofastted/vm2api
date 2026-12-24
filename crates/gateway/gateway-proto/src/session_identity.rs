@@ -1234,6 +1234,10 @@ pub fn normalize_static_system_text(body: &Value) -> String {
     MULTI_WS_RE.replace_all(&s, " ").trim().to_owned()
 }
 
+/// Minimum normalized static system prompt length (in Unicode scalar values) required before
+/// a request participates in cross-session system-prefix sticky affinity fallback.
+pub const SYSTEM_PREFIX_AFFINITY_MIN_CHARS: usize = 2048;
+
 /// Compute a stable 128-bit lowercase hex fingerprint of the static `system` prompt.
 /// Returns an empty `CompactString` when no static `system` content exists.
 pub fn static_system_fingerprint(body: &Value) -> CompactString {
@@ -1248,6 +1252,24 @@ pub fn static_system_fingerprint(body: &Value) -> CompactString {
         let _ = write!(&mut hex, "{b:02x}");
     }
     CompactString::from(hex)
+}
+
+/// Compute a 128-bit lowercase hex affinity key for long static `system` / `systemInstruction`
+/// prompts (>= [`SYSTEM_PREFIX_AFFINITY_MIN_CHARS`] chars after stripping dynamic noise).
+/// Returns `None` when the static system prompt is absent or shorter than the threshold so
+/// generic short system prompts never collapse unrelated sessions onto one account.
+pub fn static_system_prefix_affinity_key(body: &Value) -> Option<CompactString> {
+    let normalized = normalize_static_system_text(body);
+    if normalized.chars().count() < SYSTEM_PREFIX_AFFINITY_MIN_CHARS {
+        return None;
+    }
+    let digest = sha256(normalized.as_bytes());
+    let mut hex = String::with_capacity(32);
+    for b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Some(CompactString::from(hex))
 }
 
 fn responses_input_has_additional_tools(eff: &Value) -> bool {
@@ -4034,5 +4056,29 @@ mod tests {
                 "distinct_session_pairs collided: {a} vs {b}"
             );
         }
+    }
+
+    #[test]
+    fn static_system_prefix_affinity_key_requires_threshold_and_ignores_dynamic_dates() {
+        let short_body = json!({
+            "systemInstruction": {"parts": [{"text": "You are a helpful assistant."}]},
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}]
+        });
+        assert_eq!(static_system_prefix_affinity_key(&short_body), None);
+
+        let base_sys = "Static system prompt instructions. ".repeat(80);
+        assert!(base_sys.chars().count() >= SYSTEM_PREFIX_AFFINITY_MIN_CHARS);
+        let body_a = json!({
+            "systemInstruction": {"parts": [{"text": format!("{base_sys}\n2026-12-24T07:15:00Z")}]},
+            "contents": [{"role": "user", "parts": [{"text": "rolling turn 1"}]}]
+        });
+        let body_b = json!({
+            "systemInstruction": {"parts": [{"text": format!("{base_sys}\n2026-12-24T08:45:00Z")}]},
+            "contents": [{"role": "user", "parts": [{"text": "rolling turn 2"}]}]
+        });
+        let key_a = static_system_prefix_affinity_key(&body_a);
+        let key_b = static_system_prefix_affinity_key(&body_b);
+        assert!(key_a.is_some());
+        assert_eq!(key_a, key_b);
     }
 }
