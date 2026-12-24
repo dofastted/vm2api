@@ -444,11 +444,11 @@ Claude 号池的 `failover.max_accounts_per_request` 由 Web「设置 → Anthro
 
 `compatibility.agent_standing`（字符串，≤2000）与按档布尔 map `agent_standing_presets` / `agent_standing_hide_presets` / `persona_hide_presets` 目前只保存和校验：网关出站不读取，常驻约束不会发给上游，两个遮罩键也不影响实际 usage 扣除。按档 map `persona_env_presets` 控制 Environment 段开关。是否遮罩和扣除依次看调用类型（官方 Claude Code 与直通不遮罩）、调度池成员 / 调度池设置、虚拟机设置、`usage_passthrough_presets`。这些键不投影到 `kernel.json`。`GET /api/panel/persona/preview-vars?timezone=<IANA>` 返回 system提示词页预览用的模板常量（身份句、官方 agent 全文、按该时区渲染的 Environment），不含 billing；时区非法或缺省按 UTC。
 
-控制台对缺省值的显示：`agent_standing_presets` 关，`agent_standing_hide_presets` 开，`persona_hide_presets` 仅 `zero` 开。这些缺省只作用于控制台预览。
+控制台不显示 `agent_standing`、这三个 map 和 `persona_templates`，保存页面时不改它们。
 
 `persona_env_presets[当前档]=false` 时网关向内核下发 `sections.environment.enabled=false`，缺省时 `official_full` 开、`official` 关。CRAG / SHM 槽的 `official` / `official_full` / `custom` 档上，调用方 Environment 里的时区 / 语言行仍会被剥掉。
 
-所有提示词档统一为 2.1.303；`official_303` 不再是可选档，兼容读写时归一到 `official_full`。`persona_templates` 目前只用于控制台编辑与预览（块可带 `role: "system"` 元数据）；模板正文不进入出站请求。完整版新增 `env_instructions_303` 长环境说明宏；按档开关 `persona_env_instructions_presets`、`persona_timezone_presets`、`persona_locale_presets` 分别加载长说明、时区、语言：长说明缺省关闭；时区和语言在 CRAG / SHM 槽的 `official` / `official_full` 档上缺省按开处理（环境总开关开启时），控制台开关缺省显示为关。环境总开关关闭时，这些选项及模型附加句均不生成；已有调用方环境不删除。预览区明确区分两个注入区域，并不等同于最终 CLI wire 抓包。
+所有提示词档统一为 2.1.303；`official_303` 不再是可选档，兼容读写时归一到 `official_full`。`persona_templates` 只保存和校验，控制台不提供编辑和预览（块可带 `role: "system"` 元数据）；模板正文不进入出站请求。完整版新增 `env_instructions_303` 长环境说明宏；按档开关 `persona_env_instructions_presets`、`persona_timezone_presets`、`persona_locale_presets` 分别对应长说明、时区、语言：长说明缺省关闭，当前 CRAG 内核不使用，控制台不显示；时区和语言在 CRAG / SHM 槽的 `official` / `official_full` 档上缺省按开处理（环境总开关开启时），控制台开关按同样的缺省值显示。环境总开关关闭时，这些选项及模型附加句均不生成；已有调用方环境不删除。预览区明确区分两个注入区域，并不等同于最终 CLI wire 抓包。
 
 ### Anthropic 前置厂牌与开源模型清洗（`anthropic.brand_sanitizer`）
 
