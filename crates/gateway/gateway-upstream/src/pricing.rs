@@ -16,7 +16,6 @@ pub const BUILTIN_PRICE_SOURCE: &str = "builtin";
 pub const BUILTIN_PRICE_VERSION: &str = "builtin-2026-12-22";
 mod image_billing;
 pub use image_billing::*;
-pub const PRICING_CURRENCY: &str = "USD";
 pub const UNPRICED_MODEL: &str = "unpriced";
 pub const SETTINGS_KEY_MODELS_DEV: &str = "price_catalog_modelsdev";
 pub const SETTINGS_KEY_OVERRIDES: &str = "model_price_overrides";
@@ -326,25 +325,6 @@ pub struct AnthropicPricingInput {
     pub cache_creation_1h_tokens: u64,
     pub cache_ttl: Option<CacheTtl>,
     pub fast_mode: bool,
-}
-
-impl AnthropicPricingInput {
-    pub fn from_token_usage(
-        usage: &TokenUsage,
-        cache_ttl: Option<CacheTtl>,
-        fast_mode: bool,
-    ) -> Self {
-        Self {
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-            cache_read_tokens: usage.cache_read_input_tokens,
-            cache_creation_tokens: usage.cache_creation_input_tokens,
-            cache_creation_5m_tokens: 0,
-            cache_creation_1h_tokens: 0,
-            cache_ttl,
-            fast_mode,
-        }
-    }
 }
 
 /// Computed USD breakdown for one Anthropic request, aligned with `UsageLogRow` and `BillingDelta`.

@@ -162,23 +162,6 @@ pub fn map_long_or_invalid_tool_name(
     candidate
 }
 
-pub fn derive_account_tool_id_key(account_key: &str, pepper: Option<&str>) -> Option<[u8; 32]> {
-    let acct = account_key.trim();
-    if acct.is_empty() {
-        return None;
-    }
-    let secret = pepper
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("kin-tool-id-default-pepper-v1");
-    let info = format!("acct:{acct}");
-    Some(hkdf_sha256_32(
-        secret.as_bytes(),
-        b"kin-tool-id-seed-hkdf-v1",
-        info.as_bytes(),
-    ))
-}
-
 /// Derive a 64-char hex seed string for a slot (matches `resolveSlotToolIdSeed`).
 pub fn resolve_slot_tool_id_seed(
     profile_seed: Option<&str>,
@@ -564,10 +547,6 @@ pub fn is_tool_use_block_type(block_type: &str) -> bool {
     USE_BLOCK_TYPES.contains(&block_type)
 }
 
-pub fn is_result_block_type(block_type: &str) -> bool {
-    RESULT_BLOCK_TYPES.contains(&block_type)
-}
-
 fn rewrite_id_array_in_place(arr: &mut [Value], key: &[u8; 32], encrypt: bool) -> bool {
     let mut changed = false;
     for item in arr.iter_mut() {
@@ -714,37 +693,6 @@ fn rewrite_content_blocks_in_place(blocks: &mut [Value], key: &[u8; 32], encrypt
     changed
 }
 
-/// Mutate an Anthropic request body in-place to map all tool IDs into `seed`'s Feistel space.
-/// Never touches `thinking` or `redacted_thinking` blocks.
-pub fn rewrite_request_tool_ids_in_place(body: &mut Value, seed: &str) -> bool {
-    let Some(key) = seed_to_key(seed) else {
-        return false;
-    };
-    let Some(obj) = body.as_object_mut() else {
-        return false;
-    };
-    let mut changed = false;
-    if let Some(messages) = obj.get_mut("messages").and_then(Value::as_array_mut) {
-        for msg in messages.iter_mut() {
-            let Some(mobj) = msg.as_object_mut() else {
-                continue;
-            };
-            if let Some(puid) = mobj.get("parent_tool_use_id").and_then(Value::as_str) {
-                let mapped = transform_tool_use_id(&key, puid, true);
-                if mapped != puid {
-                    mobj.insert("parent_tool_use_id".to_owned(), Value::String(mapped));
-                    changed = true;
-                }
-            }
-            if let Some(blocks) = mobj.get_mut("content").and_then(Value::as_array_mut) {
-                changed |= rewrite_content_blocks_in_place(blocks, &key, true);
-            }
-        }
-    }
-    changed |= rewrite_safeguard_tool_ids_in_place(obj, &key, true);
-    changed
-}
-
 /// Reverse-map tool IDs inside a single parsed SSE event JSON object in-place
 /// (supports both Feistel seed decryption and explicit `id_map` overrides).
 pub fn restore_tool_ids_in_event(
@@ -875,58 +823,4 @@ fn restore_blocks_slice(
         }
     }
     changed
-}
-
-/// Bounded LRU tracker recording which upstream account minted each public `toolu_*` ID.
-#[derive(Debug)]
-pub struct ToolIdOwnerTracker {
-    max_entries: usize,
-    owners: HashMap<String, String>,
-    order: VecDeque<String>,
-}
-
-impl Default for ToolIdOwnerTracker {
-    fn default() -> Self {
-        Self::new(8192)
-    }
-}
-
-impl ToolIdOwnerTracker {
-    pub fn new(max_entries: usize) -> Self {
-        Self {
-            max_entries: max_entries.max(1),
-            owners: HashMap::new(),
-            order: VecDeque::new(),
-        }
-    }
-
-    pub fn record_id(&mut self, id: &str, account_id: &str) {
-        if id.is_empty() || account_id.is_empty() || !is_permutable_tool_id(id) {
-            return;
-        }
-        if self.owners.contains_key(id) {
-            self.order.retain(|k| k != id);
-        }
-        self.owners.insert(id.to_owned(), account_id.to_owned());
-        self.order.push_back(id.to_owned());
-        while self.owners.len() > self.max_entries {
-            if let Some(oldest) = self.order.pop_front() {
-                self.owners.remove(&oldest);
-            } else {
-                break;
-            }
-        }
-    }
-
-    pub fn owner_of(&self, id: &str) -> Option<&str> {
-        self.owners.get(id).map(String::as_str)
-    }
-
-    pub fn len(&self) -> usize {
-        self.owners.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.owners.is_empty()
-    }
 }

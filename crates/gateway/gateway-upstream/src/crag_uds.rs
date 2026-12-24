@@ -401,16 +401,6 @@ impl CragPromptSpec {
         }
     }
 
-    pub fn with_native_tools_mode(mut self, mode: impl Into<String>) -> Self {
-        self.native_tools_mode = sanitize_native_tools_mode(&mode.into());
-        self
-    }
-
-    pub fn with_builtin_task_kind(mut self, kind: Option<&str>) -> Self {
-        self.builtin_task_kind = sanitize_builtin_task_kind(kind);
-        self
-    }
-
     pub fn sanitized(&self) -> Self {
         let id_text = clean_short_spec_str(Some(self.identity.text.as_str()), 512)
             .unwrap_or_else(|| CRAG_CLI_IDENTITY.to_owned());

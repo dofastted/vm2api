@@ -16,8 +16,6 @@ pub const MIN_WORKER_THREADS: usize = 1;
 pub const MAX_WORKER_THREADS: usize = 256;
 pub const DEFAULT_MAX_BODY_CEILING_BYTES: usize = 128 * 1024 * 1024;
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
-pub const MAX_REQUEST_MIB_MIN: u64 = 8;
-pub const MAX_REQUEST_MIB_MAX: u64 = 128;
 /// `KIN_SCHEDULER_LEASE_TTL_MS` default (same as `scheduler-daemon`).
 pub const DEFAULT_SCHEDULER_LEASE_TTL_MS: u64 = 120_000;
 /// `KIN_SCHEDULER_CONFIG_BARRIER_TIMEOUT_MS` default (`EngineOptions::default()`).
@@ -165,15 +163,6 @@ impl DataplanePlatforms {
         self.anthropic && self.codex && self.gemini && self.api
     }
 
-    pub fn is_node_type_enabled(&self, node_type: NodeType) -> bool {
-        match node_type {
-            NodeType::ClaudeVm => self.anthropic,
-            NodeType::CodexVm => self.codex,
-            NodeType::GeminiEnv => self.gemini,
-            NodeType::ApiEndpoint => self.api,
-        }
-    }
-
     pub fn owned_node_types(&self) -> Vec<NodeType> {
         let mut out = Vec::with_capacity(4);
         if self.anthropic {
@@ -234,7 +223,6 @@ pub struct GatewayConfig {
     pub shutdown_drain_timeout_ms: u64,
     pub bluegreen_enabled: bool,
     pub standby_start: bool,
-    pub crag_protocol_spec_path: Option<PathBuf>,
     pub rate_capacity: f64,
     pub rate_refill_per_sec: f64,
     pub rate_capacity_explicit: bool,
@@ -281,7 +269,6 @@ impl Default for GatewayConfig {
             shutdown_drain_timeout_ms: 30_000,
             bluegreen_enabled: false,
             standby_start: false,
-            crag_protocol_spec_path: None,
             rate_capacity: 60.0,
             rate_refill_per_sec: 1.0,
             rate_capacity_explicit: false,
@@ -401,11 +388,6 @@ impl GatewayConfig {
             .filter(|v| !v.trim().is_empty())
             .is_some_and(|p| PathBuf::from(p).exists());
         let standby_start = bluegreen_enabled && !active_marker_present;
-        let crag_protocol_spec_path = std::env::var("CRAG_PROTOCOL_SPEC_PATH")
-            .ok()
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
         let (rate_capacity, rate_refill_per_sec, rate_capacity_explicit) = parse_rate_limit_env(
             std::env::var("KIN_RATE_CAP").ok().as_deref(),
             std::env::var("KIN_RATE_REFILL").ok().as_deref(),
@@ -448,7 +430,6 @@ impl GatewayConfig {
             shutdown_drain_timeout_ms,
             bluegreen_enabled,
             standby_start,
-            crag_protocol_spec_path,
             rate_capacity,
             rate_refill_per_sec,
             rate_capacity_explicit,

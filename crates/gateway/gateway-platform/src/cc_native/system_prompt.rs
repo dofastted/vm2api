@@ -46,9 +46,6 @@ const CC_2_1_337_SYS3_MYTHOS_5_HEAD: &str = "# Communicating with the user\n\nYo
 
 const CC_2_1_337_SYS3_MYTHOS_5_TAIL: &str = "\n\nYou are operating autonomously. The user is not watching in real time and cannot answer questions mid-task, so asking 'Want me to…?' or 'Shall I…?' will block the work. For reversible actions that follow from the original request, proceed without asking. Stop only for destructive actions or genuine scope changes the user must decide. Offering follow-ups after the task is done is fine; asking permission before doing the work is not.\n\nException: when the user is describing a problem, asking a question, or thinking out loud rather than requesting a change, the deliverable is your assessment. Report your findings and stop. Don't apply a fix until they ask for one.\n\nBefore ending your turn, check your last paragraph. If it is a plan, an analysis, a question, a list of next steps, or a promise about work you have not done ('I'll…', 'let me know when…'), do that work now with tool calls. That includes retrying after errors and gathering missing information yourself. Do not stop because the context or session is long. End your turn only when the task is complete or you are blocked on input only the user can provide.\n\nBefore running a command that changes system state (such as restarts, deletes, or config edits), check that the evidence actually supports that specific action. A signal that pattern-matches to a known failure may have a different cause.\n\n<total_tokens>15000000 tokens left</total_tokens>";
 
-/// Neutral non-WSL Linux kernel version used when synthesizing `# Environment` for third-party inbound.
-pub const DEFAULT_CC_ENV_OS_VERSION: &str = "Linux 6.12.25-amd64";
-
 pub(super) const CONTINUE_FALLBACK_TEXT: &str = "Continue.";
 
 // ============================================================================
@@ -122,29 +119,6 @@ pub(super) fn build_custom_or_zero_system_blocks(
         ));
     }
     (!blocks.is_empty()).then_some(blocks)
-}
-
-/// Builds the 4 fixed CC `2.1.337` top-level `system[0..3]` blocks:
-/// - `[0]` billing header `cc_version=2.1.337.<fp3>; cc_entrypoint=cli; cch=00000;` (+ `cc_is_subagent=true;` if subagent)
-/// - `[1]` official CLI identity sentence (`CC_CLI_IDENTITY`)
-/// - `[2]` 2,025B `# Harness` block (`1h` + `scope: "global"` when `allow_caching_scope`)
-/// - `[3]` model-specific session guidance & privacy block (`1h`, no `scope`)
-pub fn build_cc_2_1_337_fixed_system_blocks(
-    fp3: &str,
-    model_lower: &str,
-    slot_cwd: &str,
-    allow_caching_scope: bool,
-    ttl: CacheTtl,
-) -> Vec<Value> {
-    build_cc_2_1_337_fixed_system_blocks_with_options(
-        fp3,
-        model_lower,
-        Some(slot_cwd),
-        allow_caching_scope,
-        ttl,
-        "cli",
-        false,
-    )
 }
 
 pub(super) fn build_cc_2_1_337_fixed_system_blocks_with_options(

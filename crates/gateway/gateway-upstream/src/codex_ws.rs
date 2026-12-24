@@ -208,12 +208,6 @@ impl CodexSessionTransportRecovery {
         })
     }
 
-    pub fn disable_websocket(&self, key: &str) {
-        self.update_at(key, Instant::now(), |session| {
-            session.state = TransportState::Http;
-        });
-    }
-
     pub fn websocket_succeeded(&self, key: &str) {
         self.update_at(key, Instant::now(), |session| {
             if let TransportState::WebSocket { failures } = &mut session.state {

@@ -696,30 +696,8 @@ impl HostEgress {
     }
 }
 
-/// The pre-PROBE answer of the proxy network routes.
-pub struct UnwiredProxyNet;
-
 fn unwired_net() -> Value {
     json!({ "ok": false, "error": "proxy_probe_unwired" })
-}
-
-#[async_trait::async_trait]
-impl ProxyNet for UnwiredProxyNet {
-    async fn probe(&self, _svc: &ProxyService, _id: &str) -> Value {
-        unwired_net()
-    }
-    async fn probe_all(&self, _svc: &ProxyService) -> Value {
-        unwired_net()
-    }
-    async fn anthropic(&self, _svc: &ProxyService, _id: &str) -> Value {
-        unwired_net()
-    }
-    async fn geo(&self, _svc: &ProxyService, _id: &str, _force: bool) -> Value {
-        unwired_net()
-    }
-    async fn geo_all(&self, _svc: &ProxyService, _only_enabled: bool, _force: bool) -> Value {
-        unwired_net()
-    }
 }
 
 /// Cluster nodes for the proxy views, from the manager's repository snapshot.

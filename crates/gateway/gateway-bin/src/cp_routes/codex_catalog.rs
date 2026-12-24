@@ -1327,10 +1327,6 @@ pub async fn build_gateway_model_catalog(cp: &CpRoutesState) -> Value {
     )
 }
 
-pub async fn read_catalog_sync_public(cp: &CpRoutesState) -> Value {
-    read_catalog_sync(cp).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

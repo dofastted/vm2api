@@ -244,15 +244,6 @@ impl EnabledTargetPlatforms {
         oauth_ok || (has_api_candidate && self.api)
     }
 
-    pub fn allows_node_type(&self, nt: NodeType) -> bool {
-        match nt {
-            NodeType::ClaudeVm => self.anthropic,
-            NodeType::CodexVm => self.codex,
-            NodeType::GeminiEnv => self.gemini,
-            NodeType::ApiEndpoint => self.api,
-        }
-    }
-
     /// Evaluates whether the concrete target channel is enabled in `KIN_RUST_DATAPLANE_PLATFORMS`.
     /// Enabling `anthropic` automatically covers `ApiDirect(Anthropic)`, `codex` covers
     /// `ApiDirect(OpenAiChat | OpenAiResponses)`, `gemini` covers `ApiDirect(Gemini)`, and

@@ -899,39 +899,6 @@ pub(super) fn build_cc_2_1_337_wire_headers_full(
     headers
 }
 
-/// Builds the exact CC `2.1.337` ordered application wire headers.
-pub fn build_cc_2_1_337_wire_headers(
-    active_betas: &[String],
-    session_id: &str,
-    prompt_id: &str,
-    client_request_id: &str,
-    attempt: u32,
-    prev_tool_executions: &[(String, u32)],
-    bearer_token: Option<&str>,
-) -> Vec<(String, String)> {
-    let default_tel = CcSubagentTelemetry {
-        first_party_request_class: DEFAULT_CC_REQUEST_CLASS,
-        code_request_class: DEFAULT_CC_REQUEST_CLASS,
-        ..CcSubagentTelemetry::default()
-    };
-    let plover: Vec<String> = prev_tool_executions
-        .iter()
-        .map(|(n, _)| n.clone())
-        .collect();
-    build_cc_2_1_337_wire_headers_full(
-        active_betas,
-        session_id,
-        prompt_id,
-        client_request_id,
-        attempt,
-        prev_tool_executions,
-        &plover,
-        bearer_token,
-        "cli",
-        &default_tel,
-    )
-}
-
 pub(super) fn wire_headers_to_headermap(
     ordered: &[(String, String)],
 ) -> Result<HeaderMap, BuildError> {

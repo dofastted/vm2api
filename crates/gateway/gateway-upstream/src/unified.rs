@@ -304,8 +304,7 @@ use lifecycle::{
 pub(crate) use lifecycle::{KeepaliveTarget, StreamKeepalive};
 pub use lifecycle::{
     PreCommitKeepalivePlan, UnifiedIngress, effective_pre_commit_deadline_ms,
-    encode_pre_commit_stream_error, gemini_first_byte_budget_ms, keepalive_pre_commit_deadline_ms,
-    plan_pre_commit_keepalive,
+    encode_pre_commit_stream_error, keepalive_pre_commit_deadline_ms, plan_pre_commit_keepalive,
 };
 pub use pre_dispatch::selected_scope_account;
 pub use request_prep::{

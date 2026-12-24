@@ -62,10 +62,6 @@ pub const CODEX_KERNEL_HEADER_ALLOWLIST: [&str; 21] = [
     "x-responsesapi-include-timing-metrics",
 ];
 
-/// Supported active Codex reasoning effort levels (`src/lib/protocol/codex-convert.mjs`).
-pub const CODEX_ACTIVE_REASONING_EFFORTS: [&str; 6] =
-    ["low", "medium", "high", "xhigh", "max", "ultra"];
-
 /// Default Codex reasoning effort when caller omits or supplies an unknown non-disabled effort.
 pub const DEFAULT_CODEX_REASONING_EFFORT: &str = "medium";
 
@@ -1259,15 +1255,6 @@ pub fn mark_unsatisfiable_tools_for_draft(
     marked
 }
 
-/// Matches the upstream 400 `invalid_json_schema` / `Unsatisfiable schema` error returned by
-/// Codex Responses when an implicit strict function schema cannot be satisfied (`handle-codex.mjs:1658`).
-pub fn is_unsatisfiable_schema_error(status: u16, code: &str, message: &str) -> bool {
-    status == 400
-        && code.trim() == "invalid_json_schema"
-        && message.starts_with("Invalid schema for 'tools[")
-        && message.contains("Unsatisfiable schema:")
-}
-
 /// Normalizes a Codex reasoning effort string:
 /// - `Some("none" | "off")` -> `None` (caller explicitly disabled reasoning)
 /// - `Some("low" | "medium" | "high" | "xhigh" | "max" | "ultra")` -> `Some(level)`
@@ -1287,17 +1274,6 @@ pub fn normalize_codex_reasoning_effort(raw: Option<&str>) -> Option<&'static st
         "ultra" => Some("ultra"),
         _ => Some(DEFAULT_CODEX_REASONING_EFFORT),
     }
-}
-
-/// Builds the allowlisted `kin-codex-kernel` headers map (`13` allowlisted headers + `session-id` +
-/// `x-codex-routing-hint`).
-pub fn build_codex_kernel_headers(
-    inbound_headers: &HeaderMap,
-    extra_fields: &BTreeMap<String, Value>,
-    payload: &CodexOAuthPayload,
-    session: &CodexKernelSession,
-) -> BTreeMap<String, String> {
-    build_codex_kernel_headers_for_slot(inbound_headers, extra_fields, payload, session, None)
 }
 
 fn sanitize_turn_metadata_on_switch(raw: &str) -> Option<String> {
@@ -3843,7 +3819,7 @@ fn sealed_thinking_to_responses_item_for_slot(
 }
 
 mod decoder;
-pub use decoder::{CodexUpstreamEventDecoder, ResponsesUpstreamEventDecoder};
+pub use decoder::ResponsesUpstreamEventDecoder;
 
 #[cfg(test)]
 mod tests;

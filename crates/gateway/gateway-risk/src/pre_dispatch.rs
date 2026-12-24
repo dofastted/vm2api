@@ -70,7 +70,6 @@ const DEFAULT_MODEL_MARGIN: f64 = 0.05;
 const TIER2_HARD_RULES_MAX_BYTES: usize = 256 * 1024;
 pub const DEFAULT_SESSION_BLOCK_MINUTES: u64 = 10;
 pub const MAX_SESSION_BLOCK_MINUTES: u64 = 525_600;
-pub const UPSTREAM_400_SESSION_BLOCK_MS: u64 = DEFAULT_SESSION_BLOCK_MINUTES * 60_000;
 pub const UPSTREAM_400_BLOCK_SETTING: &str = "refusal_upstream_400_block_enabled";
 pub const UPSTREAM_400_SESSION_REASON: &str = "upstream_400";
 const DEFAULT_COMMERCIAL_400_PRESET: &str = "commercial_warn";
@@ -1747,7 +1746,6 @@ fn build_risk_principal(input: &PreDispatchInput<'_>) -> RiskPrincipal {
 
 pub const GEMINI_429_REFUSAL_REASON: &str = "upstream:gemini_429_refusal";
 pub const GEMINI_429_SESSION_REASON: &str = "upstream:gemini_429_session";
-pub const GEMINI_429_SESSION_BLOCK_MS: u64 = 10 * 60_000;
 pub const GEMINI_429_BLOCK_MESSAGE: &str =
     "此会话不符合google规范,请更换更为标准的请求格式.封禁10分钟";
 

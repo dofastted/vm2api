@@ -68,28 +68,6 @@ pub fn clip_head_tail(text: &str, max_chars: usize) -> String {
     format!("{head}\n{tail}")
 }
 
-/// Preserve both initial task intent (head ~30%) and latest user turn (tail ~70%)
-/// when a long document exceeds `max_chars` (>= 1024). Matches `sliceJevState`.
-pub fn slice_jev_state(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return text.to_owned();
-    }
-    let total = text.chars().count();
-    if total <= max_chars {
-        return text.to_owned();
-    }
-    if max_chars < 1024 {
-        return text.chars().skip(total - max_chars).collect();
-    }
-    let marker_len = STATE_OMIT_MARKER.chars().count();
-    let budget = max_chars.saturating_sub(marker_len);
-    let head_len = ((budget as f64) * 0.3).floor() as usize;
-    let tail_len = budget.saturating_sub(head_len);
-    let head: String = text.chars().take(head_len).collect();
-    let tail: String = text.chars().skip(total - tail_len).collect();
-    format!("{head}{STATE_OMIT_MARKER}{tail}")
-}
-
 fn find_reminder_tag(haystack: &str, needle: &str) -> Option<usize> {
     debug_assert!(needle.starts_with('<'));
     haystack

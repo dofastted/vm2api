@@ -339,12 +339,6 @@ impl IndexedSnapshot {
             .and_then(|&idx| self.raw.pools.get(idx))
     }
 
-    pub fn get_pool_compiled(&self, pool_id: &str) -> Option<&PoolCompiledIndex> {
-        self.pools_by_id
-            .get(pool_id)
-            .and_then(|&idx| self.pool_indices.get(idx))
-    }
-
     // A replan may skip several snapshots. A name that disappeared and
     // returned must not inherit an unbound permit from the previous node.
     pub(crate) fn inherit_node_generations(&mut self, previous: &Self) {

@@ -431,11 +431,6 @@ impl HandoverCoordinator {
         self.load_reader.lock().as_ref().map(LoadReader::snapshot)
     }
 
-    /// Attach a custom `LoadSink` folded by `LoadReader` during blue/green overlap.
-    pub fn set_load_sink(&self, sink: Arc<dyn LoadSink>) {
-        *self.load_sink.lock() = sink;
-    }
-
     /// Non-blocking exclusive `flock(2)` on `data_dir` for a blue/green leader booted without an
     /// inherited `VM2API_BOOTSTRAP_LOCK_FD`. Returns `Ok(false)` when another leader holds it.
     #[cfg(unix)]
@@ -725,23 +720,6 @@ impl HandoverCoordinator {
     pub fn lock_bootstrap_fd_exclusive(&self) -> std::io::Result<()> {
         let fd = self.ensure_lock_fd()?;
         Self::flock_retry_eintr(fd, libc::LOCK_EX)
-    }
-
-    /// Blue-green Step 2 (`SIGUSR1`):
-    /// 1. Emit `handover-jobs-stopped`;
-    /// 2. Bounded in-flight settle barrier (never exceeds `bg-deploy.sh`'s 20s handover window);
-    /// 3. Drain Rust billing write-behind deltas, flush (not close) `LogSink` (incl. Redis `live:inflight`) +
-    ///    sideband observability (`credential_lifecycles`, `evidence_files`, `live:recent`);
-    /// 4. Durably flush & persist `DirtyDeltaRing` (`scheduler_sticky_bindings` / penalties / watermarks);
-    /// 5. Switch role to `Draining`, release `FD=9` `flock`, emit exact `handover-released` JSON.
-    pub async fn handle_sigusr1(
-        &self,
-        log_sink: Option<&Arc<dyn LogSink>>,
-        billing_auth: Option<&Arc<GatewayAuthStore>>,
-        engine: Option<&Arc<SchedulerEngine>>,
-    ) -> bool {
-        self.handle_sigusr1_with_persistence(log_sink, billing_auth, engine, None, None)
-            .await
     }
 
     pub async fn handle_sigusr1_with_persistence(
@@ -1133,18 +1111,6 @@ impl HandoverCoordinator {
         ));
     }
 
-    /// Blue-green Step 6 (`SIGHUP`): run the
-    /// exclusive pass (`entrypoint_sync` + Codex stale kernel recycle + deferred tasks) and emit
-    /// `handover-exclusive`.
-    pub async fn handle_sighup(&self) {
-        self.handle_sighup_bluegreen(
-            Vec::new(),
-            async { events::empty_codex_recycled() },
-            async { Vec::new() },
-        )
-        .await;
-    }
-
     pub async fn handle_sighup_bluegreen<CFut, MFut>(
         &self,
         deferred_keys: Vec<String>,
@@ -1204,25 +1170,6 @@ impl HandoverCoordinator {
         if let Err(e) = self.unlock_bootstrap_fd() {
             warn!(error = %e, "unlock_bootstrap_fd failed during SIGTERM");
         }
-    }
-
-    /// Blue-green Step 5 / Shutdown (`SIGTERM`): drain in-flight Rust streams -> drain Billing &
-    /// `LogSink` -> flush `DirtyDeltaRing` -> unlock `FD=9`.
-    pub async fn handle_sigterm(
-        &self,
-        log_sink: Option<&Arc<dyn LogSink>>,
-        billing_auth: Option<&Arc<GatewayAuthStore>>,
-    ) {
-        self.set_shutting_down(true);
-        let drained = self
-            .wait_inflight_drain(self.shutdown_drain_timeout())
-            .await;
-        info!(
-            drained,
-            remaining = self.in_flight_count(),
-            "gateway in-flight drain complete"
-        );
-        self.finalize_sigterm(log_sink, billing_auth, None).await;
     }
 }
 

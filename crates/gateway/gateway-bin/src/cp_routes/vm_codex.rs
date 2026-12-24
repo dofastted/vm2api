@@ -567,21 +567,6 @@ pub struct RefreshOutcome {
     pub expires_at: i64,
 }
 
-pub async fn refresh_codex_access_token(
-    cp: &CpRoutesState,
-    refresh_token: &str,
-    proxy_url: Option<&str>,
-    user_agent: Option<&str>,
-) -> Result<RefreshOutcome, (String, u16)> {
-    refresh_codex_access_token_at(
-        cp.codex_per_slot_refresher.token_url(),
-        refresh_token,
-        proxy_url,
-        user_agent,
-    )
-    .await
-}
-
 async fn refresh_codex_access_token_at(
     token_url: &str,
     refresh_token: &str,

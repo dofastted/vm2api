@@ -823,10 +823,6 @@ pub fn has_verified_desktop_headers_map(h: &BTreeMap<String, String>) -> bool {
     SEMVER_RE.is_match(header_str(h, "anthropic-client-version"))
 }
 
-pub fn has_verified_desktop_headers(headers: &HeaderMap) -> bool {
-    has_verified_desktop_headers_map(&normalize_headers(headers))
-}
-
 struct DirectHeaderCheck {
     ok: bool,
     session_id: String,
