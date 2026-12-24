@@ -437,7 +437,7 @@ impl HostClient {
     pub fn map_response(&self, op: &str, status: u16, data: &Value) -> Result<(), GeminiError> {
         match self.flavor {
             HostFlavor::Panel => map_panel_response(op, status, data),
-            HostFlavor::Standalone => map_standalone_response(op, status, data),
+            HostFlavor::Standalone => map_standalone_response(status, data),
         }
     }
 
@@ -562,7 +562,7 @@ pub fn sanitize_gemini_code(v: Option<&Value>) -> Option<&str> {
 }
 
 /// host-client.mjs:159-182 — answer mapping of the standalone client.
-pub fn map_standalone_response(op: &str, status: u16, data: &Value) -> Result<(), GeminiError> {
+pub fn map_standalone_response(status: u16, data: &Value) -> Result<(), GeminiError> {
     if status == 200 {
         return Ok(());
     }
