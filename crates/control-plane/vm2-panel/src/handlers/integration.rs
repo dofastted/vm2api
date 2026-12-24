@@ -70,6 +70,7 @@ const ENV_TOKEN_ID: &str = "itok_env_default";
 
 pub const INTEGRATION_SCOPES: &[&str] = &[
     "overview:read",
+    "analytics:read",
     "vms:read",
     "vms:write",
     "proxies:read",
