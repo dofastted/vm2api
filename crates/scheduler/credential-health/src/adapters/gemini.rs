@@ -72,9 +72,6 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
         _ => None,
     };
     let deterministic_ab = || {
-        if revoked {
-            return Some(Reauth);
-        }
         [
             raw.upstream_reason.as_deref(),
             http.error_code.as_deref(),
@@ -87,6 +84,11 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
     if origin.source == Source::Inference {
         if http.path_failure().is_some() {
             return origin.observation(vec![]);
+        }
+        if let Some(cause) = revoked_cause {
+            return origin.observation(vec![
+                http.decorate(Signal::account(Reauth).with_message(Some(cause.into()))),
+            ]);
         }
         if let Some(code) = deterministic_ab() {
             let sig = http.decorate(Signal::account(code).with_action_url(host_action_url(code)));

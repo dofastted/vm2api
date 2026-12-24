@@ -982,11 +982,6 @@ impl SchedulerEngine {
                 &self.delta_ring,
                 now,
             );
-            if clear_ban {
-                let _ = self
-                    .health_tracker
-                    .manual_unban_node(&req.node_key, &self.delta_ring, now);
-            }
             if self.health_tracker.uses_gemini_model_test(&req.node_key)
                 && let Some(v) = self.health_tracker.verdict_for(&req.node_key, now)
             {
