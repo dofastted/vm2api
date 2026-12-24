@@ -38,7 +38,10 @@ export default function StatisticsChartTable({
         <tbody className='divide-y'>
           {rows.map((row) => (
             <tr key={String(row.date)}>
-              <td data-m='full' className='font-medium whitespace-nowrap'>
+              <td
+                data-m='full'
+                className='whitespace-nowrap max-md:font-medium'
+              >
                 {formatTime(String(row.date))}
               </td>
               {dataKeys.map((key, i) => (
