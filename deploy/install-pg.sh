@@ -7,17 +7,26 @@ set -euo pipefail
 
 dir="${VM2API_DIR:-/opt/vm2api}"
 unit="${VM2API_SYSTEMD_UNIT:-vm2api.service}"
-cmd="" prev=""
+cmd="" prev="" rehearsal=0 needs_script=0
 for arg in "$@"; do
   [ "$prev" != --dir ] || dir="$arg"
   prev="$arg"
   case "$arg" in
     --rollback) cmd=db-rollback ;;
     --status) cmd=db-status ;;
-    --dry-run|--check-deps|--preflight|--pg-runtime|--sqlite|--truncate|--skip-debug|--skip-disk-check|--mode|--auto-pull)
-      cmd=db-migrate ;;
+    --dry-run|--check-deps|--preflight) rehearsal=1 ;;
+    --pg-runtime|--sqlite|--truncate|--skip-debug|--skip-disk-check|--mode|--auto-pull) needs_script=1 ;;
   esac
 done
+
+if [ "$cmd" = db-rollback ] && [ "$rehearsal" = 1 ]; then
+  echo "--rollback 没有预演模式，去掉 --dry-run / --check-deps / --preflight 后再执行（未做任何改动）" >&2
+  exit 1
+fi
+# db-rollback / db-status 只接受 --dir；带 --sqlite / --mode 时交给 db-migrate 原样传给脚本。
+if [ "$rehearsal" = 1 ] || [ "$needs_script" = 1 ]; then
+  [ "$cmd" = db-status ] || cmd=db-migrate
+fi
 
 dropin="${VM2API_SYSTEMD_DROPIN_DIR:-/etc/systemd/system/${unit}.d}/20-postgres.conf"
 on_pg() {

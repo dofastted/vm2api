@@ -165,7 +165,7 @@ usage() {
   check                对比当前版本与最新 Release，打印 changelog
   changelog            打印本地 CHANGELOG.md
   status               当前版本、容器、数据库引擎、探活
-  db-migrate           将现有 SQLite 数据库平滑迁移替换为 PostgreSQL（调用 replace-db-to-pg.sh）
+  db-migrate           本版不能迁移 SQLite，只打印两步升级命令（调用 replace-db-to-pg.sh）
   db-status            查看当前数据库引擎、PG/Redis 容器与迁移状态
   db-rollback          一键回滚回原 SQLite 配置并重启控制面
   uninstall            停控制面（默认保留 .env / vms / data）

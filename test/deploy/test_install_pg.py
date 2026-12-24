@@ -688,6 +688,28 @@ class InstallPgWrapperRoutingTests(unittest.TestCase):
                 ["db-migrate", "--dir", str(d), "--preflight"],
             )
 
+    def test_a_rehearsal_flag_never_turns_into_a_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shutil.copy2(INSTALL_PG, Path(tmp) / "install-pg.sh")
+            make_exe(Path(tmp) / "install.sh", f'#!/usr/bin/env bash\ntouch "{tmp}/invoked"\n')
+            for flags in (["--rollback", "--dry-run"], ["--preflight", "--rollback"]):
+                with self.subTest(flags=flags):
+                    res = subprocess.run(
+                        ["bash", str(Path(tmp) / "install-pg.sh"), "--dir", tmp, *flags],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertNotEqual(res.returncode, 0, res.stdout)
+                    self.assertFalse((Path(tmp) / "invoked").exists())
+
+    def test_rollback_with_an_explicit_database_path_reaches_the_script(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(
+                self.run_wrapper(Path(tmp), ["--rollback", "--sqlite", "/data/kin.db"]),
+                ["db-migrate", "--dir", tmp, "--rollback", "--sqlite", "/data/kin.db"],
+            )
+
     def test_routes_systemd_host_with_leftover_docker_compose_to_db_migrate(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp) / "app"
