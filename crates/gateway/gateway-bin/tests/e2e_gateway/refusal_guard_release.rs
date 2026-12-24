@@ -221,8 +221,13 @@ async fn upstream_refuses(gate: &UnifiedPreDispatchGate, inbound: &Value, reques
     .expect("remember refusal");
 }
 
-/// What the gate tells `caller` sending `inbound`; `None` when the request goes through.
-async fn blocked(gate: &UnifiedPreDispatchGate, inbound: &Value, caller: &str) -> Option<String> {
+/// What the gate tells `caller` sending `inbound` and the kind of stored match behind it; `None`
+/// when the request goes through.
+async fn blocked(
+    gate: &UnifiedPreDispatchGate,
+    inbound: &Value,
+    caller: &str,
+) -> Option<(String, Option<&'static str>)> {
     let api_key = ApiKeyAuthRecord {
         id: CompactString::new(format!("key-{caller}")),
         role: CompactString::const_new("user"),
@@ -256,13 +261,12 @@ async fn blocked(gate: &UnifiedPreDispatchGate, inbound: &Value, caller: &str) -
         routing_raw: None,
         normalized_flat: None,
     };
-    match gate
+    let outcome = gate
         .evaluate_for_selection(&input, &ctx)
         .await
-        .expect("evaluate")
-        .decision
-    {
-        PreDispatchDecision::Block { message, .. } => Some(message),
+        .expect("evaluate");
+    match outcome.decision {
+        PreDispatchDecision::Block { message, .. } => Some((message, outcome.refusal_kind)),
         _ => None,
     }
 }
@@ -336,7 +340,10 @@ pub(crate) async fn legitimate_verdict_lets_every_caller_send_the_prompt_again()
     h.jev_off().await;
     assert_eq!(prompt_guards(&h.pg.pool).await.len(), 1);
     assert_eq!(chunk_rows(&h.pg.pool).await.len(), 1);
-    assert!(blocked(&gate, &inbound, "author").await.is_some());
+    // The engine's exact-match wording mentions 会话 (session); the kind must not come from it.
+    let (message, kind) = blocked(&gate, &inbound, "author").await.expect("blocked");
+    assert!(message.contains("会话"), "{message}");
+    assert_eq!(kind, Some("exact"), "{message}");
     assert!(chunk_hit(&gate, &inbound), "blocked until the verdict");
 
     h.answer();
