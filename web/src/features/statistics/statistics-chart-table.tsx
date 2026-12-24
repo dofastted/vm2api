@@ -20,10 +20,10 @@ export default function StatisticsChartTable({
       tabIndex={0}
       role='region'
       aria-label='使用统计数据表'
-      className='overflow-auto rounded-md border'
+      className='overflow-auto rounded-md border max-md:max-h-[60dvh]!'
       style={{ maxHeight }}
     >
-      <table className='w-full text-xs tabular-nums [&_td]:px-3 [&_td]:py-1.5 [&_th]:px-3 [&_th]:py-2 [&_th]:font-medium'>
+      <table className='m-cards w-full text-xs tabular-nums [&_td]:px-3 [&_td]:py-1.5 [&_th]:px-3 [&_th]:py-2 [&_th]:font-medium'>
         <caption className='sr-only'>{caption}</caption>
         <thead className='sticky top-0 bg-muted/90 text-left backdrop-blur-sm'>
           <tr>
@@ -38,11 +38,15 @@ export default function StatisticsChartTable({
         <tbody className='divide-y'>
           {rows.map((row) => (
             <tr key={String(row.date)}>
-              <td className='whitespace-nowrap'>
+              <td data-m='full' className='font-medium whitespace-nowrap'>
                 {formatTime(String(row.date))}
               </td>
-              {dataKeys.map((key) => (
-                <td key={key} className='text-right font-mono'>
+              {dataKeys.map((key, i) => (
+                <td
+                  key={key}
+                  data-label={columns[i]}
+                  className='text-right font-mono'
+                >
                   {formatValue(Number(row[key] ?? 0))}
                 </td>
               ))}
