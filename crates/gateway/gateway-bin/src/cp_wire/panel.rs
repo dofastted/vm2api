@@ -360,11 +360,8 @@ impl vm2_panel::handlers::slots::process_status::ProcessProbe for DetailProbe<'_
         kernel_telemetry_apply(&self.k.project_root, self.vm, &body, self.timeout_ms).await
     }
 
-    fn telemetry_stays_off(&self) -> bool {
-        self.k
-            .host
-            .exec_deps
-            .telemetry_stays_off(self.vm, self.routing)
+    fn guest_identity(&self) -> vm2_slot::kernel_config::GuestIdentity {
+        self.k.host.exec_deps.guest_identity(self.vm, self.routing)
     }
 }
 
