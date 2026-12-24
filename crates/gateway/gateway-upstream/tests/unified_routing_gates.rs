@@ -1875,6 +1875,78 @@ mod pre_first_frame_failure_exits {
     );
     const COMPLETED: &[u8] =
         sse_chunk!(r#"{"type":"response.completed","response":{"status":"completed"}}"#);
+    const UNSUPPORTED_FILE: &[u8] = sse_chunk!(
+        r#"{"type":"response.failed","response":{"status":"failed","error":{"message":"The file type you uploaded is not supported. Supported extensions: pdf"}}}"#
+    );
+
+    #[tokio::test]
+    async fn codex_response_failed_only_bans_the_slot_for_server_faults() {
+        const TEXT: &[u8] =
+            sse_chunk!(r#"{"type":"response.output_text.delta","delta":"partial"}"#);
+        const SERVER: &[u8] = sse_chunk!(
+            r#"{"type":"response.failed","response":{"error":{"code":"server_error","message":"The file type you uploaded is not supported. Supported extensions: pdf"}}}"#
+        );
+        const INVALID: &[u8] = sse_chunk!(
+            r#"{"type":"response.failed","response":{"error":{"type":"invalid_request_error","code":"bad_field","message":"Bad input"}}}"#
+        );
+        const STATUS: &[u8] =
+            sse_chunk!(r#"{"type":"error","status":422,"error":{"message":"Invalid content"}}"#);
+        const CODE: &[u8] = sse_chunk!(
+            r#"{"type":"response.failed","response":{"error":{"code":"invalid_value","message":"Bad file"}}}"#
+        );
+        for (failure, streaming, message) in [
+            // Same text as the message-only case. Explicit server faults take priority.
+            (SERVER, true, "Supported extensions: pdf"),
+            (INVALID, true, "Bad input"),
+            (CODE, true, "Bad file"),
+            (STATUS, true, "Invalid content"),
+            (UNSUPPORTED_FILE, true, "Supported extensions: pdf"),
+            (UNSUPPORTED_FILE, false, "Supported extensions: pdf"),
+        ] {
+            let (addr, server) = spawn_chunked_upstream(
+                StatusCode::OK,
+                vec![("content-type", "text/event-stream")],
+                [TEXT, failure],
+            )
+            .await;
+            let mut fleet = TestFleet::default();
+            fleet.add_codex_vm("cvm-1", "acct-test", addr);
+            let sink = Arc::new(RecordingLogSink::default());
+            let (engine, runner) = build_runner_with_log_sink(Arc::new(fleet), sink.clone());
+            let mut request = codex_request(streaming);
+            if failure == CODE {
+                request.endpoint_kind = InboundEndpointKind::OpenAiResponsesWs;
+                request.raw_body = Bytes::from_static(
+                    br#"{"type":"response.create","model":"gpt-5.4","input":"hello"}"#,
+                );
+            }
+            let (status, body) = run_codex_request(&runner, request).await;
+            server.abort();
+            if streaming {
+                assert_eq!(status, StatusCode::OK);
+                assert!(body.contains("response.failed"), "{body}");
+            } else {
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+            }
+            assert!(body.contains(message), "{body}");
+            assert_eq!(sink.attempts.lock().unwrap().len(), 1);
+            assert_eq!(engine.health().active_leases, 0);
+            let node = "codex_vm:cvm-1";
+            if failure == SERVER {
+                assert_eq!(
+                    engine.transient_ban_snapshot(node).1,
+                    Some(scheduler_proto::TransientBanCause::Server5xx)
+                );
+            } else {
+                assert_eq!(
+                    engine.transient_ban_snapshot(node),
+                    (0, None, None),
+                    "{body}"
+                );
+                assert_eq!(engine.node_health_snapshot(node), (0, 0, false, 0));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn codex_overload_tags_the_actual_http_or_stream_attempt_once() {
@@ -2024,8 +2096,20 @@ mod pre_first_frame_failure_exits {
         });
         assert!(sync.applied);
 
-        let outcome = runner.execute_unified(codex_request(true)).await.unwrap();
-        let (status, body) = match outcome {
+        let (status, body) = run_codex_request(&runner, codex_request(true)).await;
+        first_server.abort();
+        second_server.abort();
+        assert_eq!(engine.health().active_leases, 0);
+        let attempts = std::mem::take(&mut *sink.attempts.lock().unwrap());
+        (status, body, attempts)
+    }
+
+    async fn run_codex_request(
+        runner: &FailoverRunner,
+        request: UnifiedRequestContext,
+    ) -> (StatusCode, String) {
+        let outcome = runner.execute_unified(request).await.unwrap();
+        match outcome {
             UnifiedExecutionOutcome::Stream(mut response) => {
                 let mut bytes = Vec::new();
                 while let Some(chunk) = response.body_rx.recv().await {
@@ -2038,12 +2122,7 @@ mod pre_first_frame_failure_exits {
                 String::from_utf8(response.body.to_vec()).unwrap(),
             ),
             other => panic!("expected Rust dispatch, got {other:?}"),
-        };
-        first_server.abort();
-        second_server.abort();
-        assert_eq!(engine.health().active_leases, 0);
-        let attempts = std::mem::take(&mut *sink.attempts.lock().unwrap());
-        (status, body, attempts)
+        }
     }
 
     #[tokio::test]
@@ -2435,6 +2514,12 @@ mod pre_first_frame_failure_exits {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].error_code.as_deref(), Some("invalid_request"));
         assert_eq!(rows[0].downstream_committed, Some(0));
+        assert_eq!(rows[0].action.as_deref(), Some("stop"));
+
+        let (status, body, rows) = run_codex_with_backup([CREATED, UNSUPPORTED_FILE]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("Supported extensions: pdf"), "{body}");
+        assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].action.as_deref(), Some("stop"));
 
         let (status, body, rows) = run_codex_with_backup([CREATED, COMPLETED]).await;

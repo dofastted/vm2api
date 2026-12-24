@@ -910,10 +910,9 @@ impl FailoverRunner {
                     resp.status,
                     resp.headers,
                     UnifiedRawStream::CodexOrGemini(resp.body),
-                    AnyUpstreamDecoder::Responses(
-                        ResponsesUpstreamEventDecoder::default()
-                            .with_account_id(slot_ctx.account_id.clone()),
-                    ),
+                    AnyUpstreamDecoder::Responses(ResponsesUpstreamEventDecoder::for_codex(
+                        slot_ctx.account_id.clone(),
+                    )),
                     attempt_meta,
                 ))
             }

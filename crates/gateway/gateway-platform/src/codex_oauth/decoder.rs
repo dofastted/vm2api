@@ -60,6 +60,7 @@ pub struct ResponsesUpstreamEventDecoder {
     ids: ResponseIds,
     pub(crate) response_tier: Option<CompactString>,
     origin_account_id: Option<CompactString>,
+    codex_oauth: bool,
     message_started: bool,
     saw_stream_activity: bool,
     output_started: bool,
@@ -87,6 +88,13 @@ pub struct ResponsesUpstreamEventDecoder {
 impl ResponsesUpstreamEventDecoder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn for_codex(account_id: impl Into<CompactString>) -> Self {
+        Self {
+            codex_oauth: true,
+            ..Self::new().with_account_id(account_id)
+        }
     }
 
     pub fn with_account_id(mut self, account_id: impl Into<CompactString>) -> Self {
@@ -1305,7 +1313,7 @@ impl ResponsesUpstreamEventDecoder {
                 if let Some(open_idx) = self.open_tool_slot {
                     self.close_tool_slot(open_idx, out);
                 }
-                let err = extract_responses_stream_error(val);
+                let err = extract_responses_stream_error(val, self.codex_oauth);
                 self.terminated = true;
                 out.push(FlatStreamEvent::Error(err));
                 return Ok(());
@@ -1317,7 +1325,7 @@ impl ResponsesUpstreamEventDecoder {
                     if let Some(open_idx) = self.open_tool_slot {
                         self.close_tool_slot(open_idx, out);
                     }
-                    let err = extract_responses_stream_error(val);
+                    let err = extract_responses_stream_error(val, self.codex_oauth);
                     self.terminated = true;
                     out.push(FlatStreamEvent::Error(err));
                     return Ok(());
@@ -1512,7 +1520,7 @@ fn resolve_responses_stop_reason(
     }
 }
 
-fn extract_responses_stream_error(val: &Value) -> CanonicalStreamError {
+fn extract_responses_stream_error(val: &Value, codex_oauth: bool) -> CanonicalStreamError {
     let err_obj = val.get("error").and_then(Value::as_object).or_else(|| {
         val.get("response")
             .and_then(|r| r.get("error"))
@@ -1543,19 +1551,15 @@ fn extract_responses_stream_error(val: &Value) -> CanonicalStreamError {
 
     let is_ctx =
         raw_code == "context_length_exceeded" || is_context_length_exceeded_message(&message);
-    let status = if is_ctx || err_type == "invalid_request_error" || raw_code == "invalid_request" {
-        400
-    } else if raw_code == "authentication_error" || raw_code == "authentication" {
-        401
-    } else if matches!(
-        raw_code,
-        "permission_denied" | "permission_error" | "permission"
-    ) {
-        403
-    } else if matches!(raw_code, "rate_limit_exceeded" | "rate_limit") {
-        429
-    } else {
-        502
+    let invalid_request =
+        is_ctx || err_type == "invalid_request_error" || raw_code == "invalid_request";
+    let status = match raw_code {
+        _ if !codex_oauth && invalid_request => 400,
+        "authentication_error" | "authentication" => 401,
+        "permission_denied" | "permission_error" | "permission" => 403,
+        "rate_limit_exceeded" | "rate_limit" => 429,
+        _ if !codex_oauth => 502,
+        _ => codex_stream_error_status(val, raw_code, err_type, invalid_request, &message),
     };
     let retryable = matches!(status, 429 | 502 | 503 | 504) && !is_ctx;
 
@@ -1566,4 +1570,68 @@ fn extract_responses_stream_error(val: &Value) -> CanonicalStreamError {
         retryable,
         is_context_length_exceeded: is_ctx,
     }
+}
+
+fn codex_stream_error_status(
+    frame: &Value,
+    code: &str,
+    kind: &str,
+    invalid_request: bool,
+    message: &str,
+) -> u16 {
+    // Explicit upstream faults take precedence over a generic 400 or invalid_request_error.
+    if [code, kind].into_iter().any(|field| {
+        matches!(
+            field,
+            "server_error"
+                | "server_is_overloaded"
+                | "overloaded_error"
+                | "stream_timeout"
+                | "stream_reset"
+                | "stream_disconnected"
+                | "upstream_stream_error"
+                | "authentication_error"
+                | "permission_error"
+                | "rate_limit_error"
+                | "usage_limit_reached"
+                | "insufficient_quota"
+        )
+    }) {
+        return 502;
+    }
+    // `response.status` is normally the lifecycle string "failed", not an HTTP status.
+    let wire_status = [
+        frame,
+        &frame["error"],
+        &frame["response"]["error"],
+        &frame["response"],
+    ]
+    .into_iter()
+    .flat_map(|obj| [&obj["status"], &obj["status_code"]])
+    .filter_map(Value::as_u64)
+    .find(|s| (400..600).contains(s));
+    match wire_status {
+        Some(status @ (400 | 413 | 415 | 422)) => return status as u16,
+        Some(_) => return 502,
+        None => {}
+    }
+    if invalid_request
+        || matches!(
+            code,
+            "invalid_request_error" | "invalid_value" | "invalid_image" | "image_too_large"
+        )
+    {
+        return 400;
+    }
+    // A message-only frame gives no other evidence. Generic "not supported" errors
+    // can describe the account's model access, so require the upload diagnostic.
+    if code == "upstream_error"
+        && kind.is_empty()
+        && message
+            .trim_start()
+            .starts_with("The file type you uploaded is not supported.")
+    {
+        return 400;
+    }
+    502
 }
