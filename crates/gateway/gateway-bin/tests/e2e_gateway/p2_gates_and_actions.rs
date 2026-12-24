@@ -154,7 +154,6 @@ pub(crate) async fn p2_key_gates_guards_and_warmup_intercept_e2e() {
         database_url: Some(pg.url.clone()),
         dataplane_mode: DataplaneMode::All,
         dataplane_platforms: DataplanePlatforms::all(),
-        manage_node: false,
         ..Default::default()
     };
     let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
@@ -348,7 +347,6 @@ pub(crate) async fn p2_key_gates_guards_and_warmup_intercept_e2e() {
     let state = GatewayHttpState::new(
         Arc::clone(&handover),
         DataplaneMode::All,
-        "127.0.0.1:1",
         Some(wired.dataplane.clone()),
     )
     .with_internal_token("p2-internal-secret")
@@ -711,7 +709,6 @@ pub(crate) async fn p2_public_models_usage_self_quota_and_me_usage_e2e() {
         database_url: Some(pg.url.clone()),
         dataplane_mode: DataplaneMode::All,
         dataplane_platforms: DataplanePlatforms::all(),
-        manage_node: false,
         ..Default::default()
     };
     let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
@@ -855,12 +852,7 @@ pub(crate) async fn p2_public_models_usage_self_quota_and_me_usage_e2e() {
             ..Default::default()
         },
     );
-    let state = GatewayHttpState::new(
-        Arc::clone(&handover),
-        DataplaneMode::All,
-        "127.0.0.1:1",
-        Some(dp),
-    );
+    let state = GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::All, Some(dp));
     let app = build_gateway_router(state);
 
     // 1) Models endpoints (`/v1/models`, `/v1beta/models`, single-model, filtering, 404)
@@ -1132,27 +1124,6 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
     )
     .unwrap();
 
-    // 1) Mock Node `:8788` for platform-disabled fallback assertion (`codex=false` / `gemini=false`)
-    let mock_node = Router::new()
-        .route(
-            "/v1/alpha/search",
-            post(|| async { (StatusCode::OK, Json(json!({ "via": "node-fallback" }))) }),
-        )
-        .route(
-            "/v1/images/generations",
-            post(|| async {
-                (
-                    StatusCode::OK,
-                    Json(json!({ "via": "node-images-fallback" })),
-                )
-            }),
-        );
-    let node_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let node_addr = node_listener.local_addr().unwrap();
-    let node_srv = tokio::spawn(async move {
-        let _ = axum::serve(node_listener, mock_node).await;
-    });
-
     // 2) Mock `codex-kernel.sock` handling `cvm_fail` (429 failover) & `cvm_ok` (200 search / images)
     let codex_sock = run_dir.join("codex-kernel.sock");
     let codex_captured = Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
@@ -1257,7 +1228,6 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
     });
 
     let Some(pg) = TestPg::open("p2_actions").await else {
-        node_srv.abort();
         codex_srv.abort();
         gem_srv.abort();
         return;
@@ -1272,7 +1242,6 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
         database_url: Some(pg.url.clone()),
         dataplane_mode: DataplaneMode::All,
         dataplane_platforms: DataplanePlatforms::all(),
-        manage_node: false,
         ..Default::default()
     };
     let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
@@ -1524,7 +1493,6 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
         GatewayHttpState::new(
             Arc::clone(&handover),
             DataplaneMode::All,
-            node_addr.to_string(),
             Some(wired.dataplane.clone()),
         )
         .with_dataplane_platforms(DataplanePlatforms {
@@ -1547,13 +1515,12 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
             .unwrap(),
     )
     .await;
-    assert_eq!(st_fb, StatusCode::OK);
-    assert_eq!(v_fb["via"], "node-fallback");
+    assert_eq!(st_fb, StatusCode::NOT_FOUND);
+    assert_eq!(v_fb["error"]["code"], "not_found");
 
     let app = build_gateway_router(GatewayHttpState::new(
         Arc::clone(&handover),
         DataplaneMode::All,
-        node_addr.to_string(),
         Some(wired.dataplane.clone()),
     ));
 
@@ -1780,13 +1747,12 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
         );
     }
 
-    // E) Mixed-platform fallback (`gemini=false, codex=true`) on `/v1/images/generations` must proxy to Node
+    // E) Mixed-platform fallback (`gemini=false, codex=true`) on `/v1/images/generations` must answer 404
     // BEFORE `check_and_incr_rpm`, so an `rpm=1` key still has its full 1 RPM slot for Rust Codex afterward.
     let app_gem_off = build_gateway_router(
         GatewayHttpState::new(
             Arc::clone(&handover),
             DataplaneMode::All,
-            node_addr.to_string(),
             Some(wired.dataplane.clone()),
         )
         .with_dataplane_platforms(DataplanePlatforms {
@@ -1829,8 +1795,8 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
             .unwrap(),
     )
     .await;
-    assert_eq!(st_gem_fb, StatusCode::OK);
-    assert_eq!(v_gem_fb["via"], "node-images-fallback");
+    assert_eq!(st_gem_fb, StatusCode::NOT_FOUND);
+    assert_eq!(v_gem_fb["error"]["code"], "not_found");
     let (st_rpm1_ok, _, _) = resp_json_and_status(
         app_gem_off
             .clone()
@@ -1948,7 +1914,6 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
     assert!(vias.iter().any(|v| v == "codex-images"), "vias={vias:?}");
     assert!(vias.iter().any(|v| v == "gemini-images"), "vias={vias:?}");
 
-    node_srv.abort();
     codex_srv.abort();
     gem_srv.abort();
     pg.cleanup().await;
@@ -2217,7 +2182,6 @@ pub(crate) async fn p2_codex_slow_env_generation_enforces_action_deadline_withou
         GatewayHttpState::new(
             Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
             DataplaneMode::All,
-            "127.0.0.1:1",
             Some(dp),
         )
         .with_dataplane_platforms(DataplanePlatforms::all()),
@@ -2720,7 +2684,6 @@ pub(crate) async fn p2_codex_and_gemini_actions_respect_max_account_switches_zer
         GatewayHttpState::new(
             Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
             DataplaneMode::All,
-            "127.0.0.1:1",
             Some(dp),
         )
         .with_dataplane_platforms(DataplanePlatforms::all()),
@@ -3215,7 +3178,6 @@ pub(crate) async fn p2_codex_and_gemini_actions_enforce_inner_timeout_and_drippi
         GatewayHttpState::new(
             Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
             DataplaneMode::All,
-            "127.0.0.1:1",
             Some(dp),
         )
         .with_dataplane_platforms(DataplanePlatforms::all()),
@@ -3791,13 +3753,8 @@ pub(crate) async fn p2_alpha_search_slow_billing_releases_permit_tracks_inflight
     };
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
     let app = build_gateway_router(
-        GatewayHttpState::new(
-            Arc::clone(&handover),
-            DataplaneMode::All,
-            "127.0.0.1:1",
-            Some(dp),
-        )
-        .with_dataplane_platforms(DataplanePlatforms::all()),
+        GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::All, Some(dp))
+            .with_dataplane_platforms(DataplanePlatforms::all()),
     );
 
     for (key, status) in [

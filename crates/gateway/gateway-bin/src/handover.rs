@@ -380,7 +380,7 @@ impl HandoverCoordinator {
         let fd = bootstrap_lock_fd.unwrap_or(-1);
         #[cfg(unix)]
         if fd >= 0 {
-            // Ensure hosted Node child processes NEVER inherit PID 1's exclusive FD=9 lock.
+            // Ensure child processes NEVER inherit PID 1's exclusive FD=9 lock.
             unsafe {
                 let flags = libc::fcntl(fd, libc::F_GETFD);
                 if flags >= 0 {

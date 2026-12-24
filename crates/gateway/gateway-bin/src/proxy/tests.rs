@@ -13,6 +13,7 @@ use super::ws_codec::{
 };
 use super::ws_session::{remember_ws_turn_replay, resolve_ws_turn_replay};
 use super::*;
+use axum::body::Body;
 use bytes::Bytes;
 use compact_str::CompactString;
 use gateway_ir::CanonicalStreamError;

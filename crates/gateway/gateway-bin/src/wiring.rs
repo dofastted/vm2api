@@ -1,5 +1,5 @@
 use crate::cache_bridge::StoreCacheInvalidationSink;
-use crate::config::{DataplaneMode, DataplanePlatforms, GatewayConfig, TopologyOwner};
+use crate::config::{DataplaneMode, DataplanePlatforms, GatewayConfig};
 #[cfg(test)]
 use crate::cp_routes::vm_codex::write_codex_accounts;
 use crate::cp_routes::vm_codex::{
@@ -559,11 +559,10 @@ pub async fn refresh_cluster_direct_links_from_db(
 /// `SchedulerEngine` using `TelemetrySource::ControlPlane` so Rust dataplane-owned
 /// quota/busy/auth_dead telemetry is never clobbered.
 ///
-/// Once `SchedulerEngine` is bootstrapped by hosted Node (`engine.is_control_plane_bootstrapped()`),
-/// hosted Node's `SchedulerRuntime` (`claudeNodeGate`, `proxyBlockedReason`, `account-quota.json`)
+/// Once a control-plane bootstrap has been applied (`engine.is_control_plane_bootstrapped()`), it
 /// owns live `schedulable=true` and `plan_tier` evaluation: disk sync only enforces explicit
 /// hard-down states (`!vm.schedulable`, stopped/error/dead/disabled/creating, or explicit
-/// `proxy_ready=false`) and never resurrects a Node-gated unschedulable VM or clobbers
+/// `proxy_ready=false`) and never resurrects a gated unschedulable VM or clobbers
 /// `proxy_ready=true` on VMs using managed `proxy_id` egress.
 pub fn sync_runtime_vm_telemetry(
     fleet: &dyn FleetSnapshotStore,
@@ -629,8 +628,8 @@ pub fn sync_runtime_vm_telemetry(
 }
 
 /// Hydrate or refresh [`SchedulerEngine`] topology directly from PG18 (`scheduler_pools`,
-/// `scheduler_pool_members`, `proxies`) + [`FleetSnapshotStore`] before hosted Node pushes
-/// `/internal/v1/bootstrap`. Returns `false` immediately once `is_control_plane_bootstrapped()`.
+/// `scheduler_pool_members`, `proxies`) + [`FleetSnapshotStore`] while no control-plane bootstrap
+/// (`/internal/v1/bootstrap`) has been applied. Returns `false` immediately once `is_control_plane_bootstrapped()`.
 pub async fn refresh_topology_from_db(
     store: &SchedulerPersistenceStore,
     fleet: &dyn FleetSnapshotStore,
@@ -689,7 +688,7 @@ pub(crate) fn should_wake_metadata_sync(prefixes: &[String]) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Authoritative Rust scheduler topology owner (`KIN_SCHEDULER_TOPOLOGY_OWNER=rust`)
+// Authoritative scheduler topology controller
 // ---------------------------------------------------------------------------
 
 const RUST_TOPOLOGY_TICK_INTERVAL: Duration = Duration::from_secs(2);
@@ -1708,7 +1707,7 @@ struct RustTopologyInner {
     manifest_fs: ManifestFsHandle,
     engine: Arc<SchedulerEngine>,
     data_port: Arc<dyn TopologyDataPort>,
-    hosted_node_dialer: Option<Arc<ClusterDirectDialer>>,
+    fallback_dialer: Option<Arc<ClusterDirectDialer>>,
     google_ai_plan_store: Option<Arc<GoogleAiPlanStore>>,
     live_sources: OnceLock<Arc<LiveSources>>,
     version: AtomicU64,
@@ -1729,7 +1728,6 @@ impl RustTopologyController {
         dataplane_platforms: DataplanePlatforms,
         engine: Arc<SchedulerEngine>,
         store: Arc<GatewayStore>,
-        hosted_node_dialer: Option<Arc<ClusterDirectDialer>>,
         google_ai_plan_store: Option<Arc<GoogleAiPlanStore>>,
     ) -> Self {
         Self::with_data_port(
@@ -1738,7 +1736,7 @@ impl RustTopologyController {
             dataplane_platforms,
             engine,
             Arc::new(StoreTopologyDataPort { store }),
-            hosted_node_dialer,
+            None,
             google_ai_plan_store,
             CONFIG_SYNC_RETRY_MIN_MS,
         )
@@ -1751,7 +1749,7 @@ impl RustTopologyController {
         dataplane_platforms: DataplanePlatforms,
         engine: Arc<SchedulerEngine>,
         data_port: Arc<dyn TopologyDataPort>,
-        hosted_node_dialer: Option<Arc<ClusterDirectDialer>>,
+        fallback_dialer: Option<Arc<ClusterDirectDialer>>,
         google_ai_plan_store: Option<Arc<GoogleAiPlanStore>>,
         config_retry_min_ms: u64,
     ) -> Self {
@@ -1773,7 +1771,7 @@ impl RustTopologyController {
                 manifest_fs: ManifestFsHandle(Arc::new(StdManifestFs)),
                 engine,
                 data_port,
-                hosted_node_dialer,
+                fallback_dialer,
                 google_ai_plan_store,
                 live_sources: OnceLock::new(),
                 version: AtomicU64::new(initial_ver),
@@ -2099,7 +2097,7 @@ impl RustTopologyController {
     fn data_path_for(
         vm: &Value,
         cluster: Option<&vm2_cluster::manager::ClusterManager>,
-        hosted_node_dialer: Option<&ClusterDirectDialer>,
+        fallback_dialer: Option<&ClusterDirectDialer>,
         registered_nodes: &HashSet<String>,
     ) -> DataPath {
         // Reachability is per slot. A stored direct-link target cannot override a failed
@@ -2115,9 +2113,9 @@ impl RustTopologyController {
         else {
             return DataPath::Local;
         };
-        // Only the legacy Node control plane owns relays outside this process. During
-        // Rust startup wait for attach_live_sources before admitting remote slots.
-        let Some(dialer) = hosted_node_dialer else {
+        // The gateway has no dialer here: at startup remote slots wait for attach_live_sources.
+        // Only a caller of `with_data_port` can supply one.
+        let Some(dialer) = fallback_dialer else {
             return DataPath::Offline;
         };
         if !registered_nodes.contains(node_id) {
@@ -2241,7 +2239,7 @@ impl RustTopologyController {
                             data_path: Self::data_path_for(
                                 raw,
                                 live_sources.map(|ls| ls.cluster.as_ref()),
-                                self.inner.hosted_node_dialer.as_deref(),
+                                self.inner.fallback_dialer.as_deref(),
                                 &gathered.cluster_node_ids,
                             ),
                         },
@@ -2606,7 +2604,7 @@ pub type CodexRuntimeTopologyTrigger = Arc<dyn Fn(&[&str]) + Send + Sync>;
 pub type CodexRuntimeListCacheInvalidator = Arc<dyn Fn() + Send + Sync>;
 
 /// Control-plane consumer of passive Anthropic unified quota snapshots (#4016), attached once the
-/// in-process Rust control plane exists. Without it (Node control plane, or none) the snapshots
+/// in-process Rust control plane exists. Without it the snapshots
 /// only feed the scheduler engine, as before.
 pub type AnthropicQuotaSink = Arc<dyn Fn(AnthropicQuotaPersistEvent) + Send + Sync>;
 
@@ -3735,14 +3733,13 @@ impl WiredGatewayRuntime {
         cfg: &GatewayConfig,
         engine: Arc<SchedulerEngine>,
     ) -> Result<Self, StoreError> {
-        Self::open_with_handover(cfg, engine, None, true).await
+        Self::open_with_handover(cfg, engine, None).await
     }
 
     pub async fn open_with_handover(
         cfg: &GatewayConfig,
         engine: Arc<SchedulerEngine>,
         handover: Option<Arc<HandoverCoordinator>>,
-        rust_control_plane: bool,
     ) -> Result<Self, StoreError> {
         let store = Arc::new(GatewayStore::open(&cfg.to_store_config()).await?);
         match std::env::var("KIN_EXECUTION_BOARD").as_deref() {
@@ -3764,7 +3761,7 @@ impl WiredGatewayRuntime {
         let price_catalog = Arc::new(PriceCatalog::new());
         let direct_dialer = Arc::new(ClusterDirectDialer::new());
 
-        let rust_topology_owner = cfg.topology_owner == TopologyOwner::Rust;
+        let runs_topology_controller = !cfg.external_topology;
 
         let google_ai_plan_store = match GoogleAiPlanStore::new(
             cfg.data_dir.clone(),
@@ -3788,14 +3785,13 @@ impl WiredGatewayRuntime {
         // so credential locks, routing hints, and daily reset timezones apply immediately on restart.
         let _ = refresh_price_catalog_from_db(&store.scheduler_store, &price_catalog).await;
         let _ = refresh_cluster_direct_links_from_db(&store.scheduler_store, &direct_dialer).await;
-        let rust_topology_controller: Option<RustTopologyController> = if rust_topology_owner {
+        let rust_topology_controller: Option<RustTopologyController> = if runs_topology_controller {
             let controller = RustTopologyController::new(
                 cfg.project_root.clone(),
                 cfg.data_dir.clone(),
                 cfg.dataplane_platforms,
                 Arc::clone(&engine),
                 Arc::clone(&store),
-                (!rust_control_plane).then(|| Arc::clone(&direct_dialer)),
                 google_ai_plan_store.clone(),
             );
             controller.sync_topology("startup").await;
@@ -3851,7 +3847,7 @@ impl WiredGatewayRuntime {
                 store.runtime_view.clone(),
                 Arc::clone(&api_direct_client),
             )
-            .with_shared_run_dir(rust_control_plane.then(|| cfg.codex_run_dir()).flatten())
+            .with_shared_run_dir(cfg.codex_run_dir())
             .with_shared_takeover_check({
                 let coordinator = handover.as_ref().map(Arc::downgrade);
                 move || {
@@ -3968,9 +3964,9 @@ impl WiredGatewayRuntime {
             "runtime_view_watcher",
         ];
 
-        // 0. When `KIN_SCHEDULER_TOPOLOGY_OWNER=rust`, supervise the 2s diff telemetry +
-        //    45s heartbeat + drift::detect loop (initial startup snapshot already synced before
-        //    5-table hydration; never yields to Node bootstrap).
+        // 0. With a topology controller, supervise the 2s diff telemetry + 45s heartbeat +
+        //    drift::detect loop (the initial startup snapshot is already synced before 5-table
+        //    hydration).
         let topology_resync_wake: Option<Arc<Notify>> =
             if let Some(controller) = rust_topology_controller.clone() {
                 let wake = Arc::new(Notify::new());
@@ -4330,14 +4326,14 @@ impl WiredGatewayRuntime {
                             }
                             let _ = refresh_price_catalog_from_db(&sched_store, &catalog).await;
                             let _ = refresh_cluster_direct_links_from_db(&sched_store, &dialer).await;
-                            if !rust_topology_owner && !eng.is_control_plane_bootstrapped() {
+                            if !runs_topology_controller && !eng.is_control_plane_bootstrapped() {
                                 let _ = refresh_topology_from_db(&sched_store, fleet.as_ref(), &eng).await;
                             }
                             if let Some(ref gs) = gap_store_sync {
                                 let _ = gs.refresh_slot_prefs_from_storage().await;
                                 gs.sync_standalone_envs_to_scheduler(&eng);
                             }
-                            if !rust_topology_owner {
+                            if !runs_topology_controller {
                                 let _ = sync_runtime_vm_telemetry(fleet.as_ref(), &eng);
                             }
                         }
@@ -4348,14 +4344,14 @@ impl WiredGatewayRuntime {
                             tick_count = tick_count.wrapping_add(1);
                             let _ = refresh_price_catalog_from_db(&sched_store, &catalog).await;
                             let _ = refresh_cluster_direct_links_from_db(&sched_store, &dialer).await;
-                            if !rust_topology_owner && !eng.is_control_plane_bootstrapped() {
+                            if !runs_topology_controller && !eng.is_control_plane_bootstrapped() {
                                 let _ = refresh_topology_from_db(&sched_store, fleet.as_ref(), &eng).await;
                             }
                             if let Some(ref gs) = gap_store_sync {
                                 let _ = gs.refresh_slot_prefs_from_storage().await;
                                 gs.sync_standalone_envs_to_scheduler(&eng);
                             }
-                            if !rust_topology_owner {
+                            if !runs_topology_controller {
                                 let _ = sync_runtime_vm_telemetry(fleet.as_ref(), &eng);
                             }
                             #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -4507,7 +4503,7 @@ impl WiredGatewayRuntime {
             .await
             && !self.engine.is_control_plane_bootstrapped()
         {
-            return Err("standby Node topology unavailable before scheduler hydration");
+            return Err("standby topology unavailable before scheduler hydration");
         }
         Ok(())
     }
@@ -5319,7 +5315,7 @@ mod tests {
             ..Default::default()
         });
 
-        // Simulate hosted Node bootstrap -> control_plane_bootstrapped = true and refresh_topology_from_db becomes no-op.
+        // Simulate a pushed bootstrap -> control_plane_bootstrapped = true and refresh_topology_from_db becomes no-op.
         engine.bootstrap(BootstrapRequest {
             controller_epoch: CompactString::const_new("ep-node"),
             role: Role::Leader,
