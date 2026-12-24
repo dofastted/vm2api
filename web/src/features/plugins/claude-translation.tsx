@@ -23,6 +23,7 @@ import { Switch } from '@/components/ui/switch'
 import { maskApiKeyItem } from '@/features/keys/key-format'
 import { apiKeysQueryOptions } from '@/features/keys/queries'
 import { vmsListQueryOptions } from '@/features/vm/queries'
+import { translationModeLabels } from './claude-translation-modes'
 import {
   type ClaudeTranslationPatch,
   type ClaudeTranslationPreview,
@@ -33,13 +34,16 @@ import {
 
 /** A direction, its name and the sample the test box starts from. */
 const directions = {
-  'zh-en': ['中文 → 英文', '继续优化登录接口，不要修改数据库。'],
+  'zh-en': [
+    translationModeLabels['zh-en'],
+    '继续优化登录接口，不要修改数据库。',
+  ],
   'en-zh': [
-    '英文 → 简体中文',
+    translationModeLabels['en-zh'],
     'Improve the login API without changing the database.',
   ],
-  s2t: ['简体中文 → 繁體中文（臺灣）', '检查软件的运行时错误和内存使用情况。'],
-  t2s: ['繁體中文（臺灣） → 简体中文', '檢查軟體的執行階段錯誤與記憶體用量。'],
+  s2t: [translationModeLabels.s2t, '检查软件的运行时错误和内存使用情况。'],
+  t2s: [translationModeLabels.t2s, '檢查軟體的執行階段錯誤與記憶體用量。'],
 } as const satisfies Record<ClaudeTranslationMode, readonly [string, string]>
 
 const isLocal = (mode: ClaudeTranslationMode) =>
