@@ -3665,7 +3665,8 @@ async fn acquire_shared_socket_flock_bounded(
 /// Serializes `UnixListener::drop()` + `connect()` probes in `handover_tests` (write lock)
 /// against subprocess `fork()`/`execve()` in `cli_contract_tests` (read lock) so a sibling
 /// child between `fork()` and `execve()` never transiently keeps the dropped listener FD open.
-pub(crate) static TEST_FORK_LISTENER_GATE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+pub(crate) static TEST_FORK_LISTENER_GATE: tokio::sync::RwLock<()> =
+    tokio::sync::RwLock::const_new(());
 
 #[cfg(test)]
 mod handover_tests {
