@@ -1056,7 +1056,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(r_usage.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(r_usage.status(), StatusCode::TOO_MANY_REQUESTS);
 
             let r_input_tok = app
                 .clone()

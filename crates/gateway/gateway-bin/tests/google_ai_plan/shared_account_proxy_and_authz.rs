@@ -612,7 +612,7 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
         .unwrap();
     assert_eq!(
         blocked_by_live_allowlist.status(),
-        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::TOO_MANY_REQUESTS,
         "overlay sync MUST NOT wipe live model_allowlist telemetry on base nodes"
     );
 
@@ -660,10 +660,10 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
             google_hits.lock().unwrap().len() > google_hits_before,
             "auto_fallback test must hit mock Google AI Plan upstream (not scheduler-only 503)"
         );
-        assert!(
-            no_fb_resp.status().is_server_error(),
-            "auto_fallback on overlay-only model should fail when Google AI Plan returns 503, got {}",
-            no_fb_resp.status()
+        assert_eq!(
+            no_fb_resp.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "auto_fallback on overlay-only model should fail when Google AI Plan returns 503"
         );
         assert_eq!(
             audit_craggemini_hits.load(Ordering::SeqCst),
@@ -949,7 +949,7 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
         .unwrap();
     assert_eq!(
         empty_inter.status(),
-        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::TOO_MANY_REQUESTS,
         "resource-tier key with empty allowed_gemini_envs MUST fail closed on native interactions"
     );
 
@@ -999,7 +999,7 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
         .unwrap();
     assert_eq!(
         pin_inter_after.status(),
-        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::TOO_MANY_REQUESTS,
         "pinned key MUST NOT fall back to unpinned accounts when its pinned env is unready"
     );
 
@@ -1049,7 +1049,7 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
         .unwrap();
     assert_eq!(
         blocked_by_vm_sched.status(),
-        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::TOO_MANY_REQUESTS,
         "manual schedulable=false on VmRuntimeRecord MUST block Google AI Plan scheduling"
     );
 
@@ -1102,7 +1102,7 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
         .unwrap();
     assert_eq!(
         blocked_by_telemetry_sched.status(),
-        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::TOO_MANY_REQUESTS,
         "manual schedulable=false telemetry MUST block Google AI Plan scheduling"
     );
 

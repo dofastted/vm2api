@@ -1252,9 +1252,10 @@ mod pre_first_frame_failure_exits {
         let (eng_unavail, _, out_unavail, _) =
             run_one_gemini_sse("genv_unavail", addr_503_unavail, true).await;
         let UnifiedExecutionOutcome::Immediate(resp_unavail) = out_unavail else {
-            panic!("expected pre-commit Immediate 503 on SSE UNAVAILABLE frame");
+            panic!("expected pre-commit Immediate 429 on SSE UNAVAILABLE frame");
         };
-        assert_eq!(resp_unavail.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp_unavail.status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(String::from_utf8_lossy(&resp_unavail.body).contains("号池负载过高，稍后再试"));
         assert_eq!(eng_unavail.health().active_leases, 0);
         let (cd_unavail, _, perm_unavail, _) =
             eng_unavail.node_health_snapshot("gemini_env:genv_unavail");
@@ -1270,9 +1271,9 @@ mod pre_first_frame_failure_exits {
         );
         let (eng_cap, _, out_cap, _) = run_one_gemini_sse("genv_cap", addr_503_cap, true).await;
         let UnifiedExecutionOutcome::Immediate(resp_cap) = out_cap else {
-            panic!("expected pre-commit Immediate 503 on SSE MODEL_CAPACITY_EXHAUSTED frame");
+            panic!("expected pre-commit Immediate 429 on SSE MODEL_CAPACITY_EXHAUSTED frame");
         };
-        assert_eq!(resp_cap.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp_cap.status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(eng_cap.health().active_leases, 0);
         let (cd_cap, _, perm_cap, _) = eng_cap.node_health_snapshot("gemini_env:genv_cap");
         assert_eq!(
@@ -2248,9 +2249,10 @@ mod pre_first_frame_failure_exits {
             let (engine, runner) = build_runner_with_log_sink(Arc::new(fleet), sink.clone());
             let outcome = runner.execute_unified(codex_request(true)).await.unwrap();
             let UnifiedExecutionOutcome::Immediate(resp) = outcome else {
-                panic!("expected persistent single-slot overload to terminate with 503");
+                panic!("expected persistent single-slot overload to terminate with 429");
             };
-            assert_eq!(resp.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(resp.status, StatusCode::TOO_MANY_REQUESTS);
+            assert!(String::from_utf8_lossy(&resp.body).contains("号池负载过高，稍后再试"));
             assert_eq!(hits.load(Ordering::SeqCst), 3);
             let rows = sink.attempts.lock().unwrap();
             assert_eq!(rows.len(), 3, "{rows:?}");

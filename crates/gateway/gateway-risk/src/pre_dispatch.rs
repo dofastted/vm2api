@@ -2320,6 +2320,7 @@ pub fn is_gemini_non_ban_429_code(error_code: Option<&str>) -> bool {
                 | "gemini_pool_overloaded"
                 | "gemini_no_account"
                 | "pool_exhausted"
+                | "pool_overloaded"
                 | "session_queue_timeout"
         )
     })
