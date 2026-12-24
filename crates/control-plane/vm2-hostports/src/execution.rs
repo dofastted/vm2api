@@ -30,6 +30,7 @@ use vm2_slot::json_bridge::{from_serde, to_serde};
 use vm2_slot::lifecycle::kernel_switch::{
     KernelRestart, KernelSwitchRuntime, LayoutFailure, ReleaseOutcome,
 };
+use vm2_slot::naming::container_name;
 
 fn obj(v: &Value) -> JsObject {
     match from_serde(v) {
@@ -1175,7 +1176,7 @@ pub fn format_memory_limit(n: f64) -> Option<String> {
 }
 
 /// `stopHostPidFile(pidFile)`: TERM the recorded pid when alive, remove the file.
-fn stop_host_pid_file(p: &std::path::Path) {
+fn stop_host_pid_file(p: &std::path::Path, _script: &str, _container: &str) {
     let pid = std::fs::read_to_string(p)
         .ok()
         .and_then(|t| t.trim().parse::<f64>().ok())
@@ -1308,6 +1309,8 @@ impl vm2_slot::official_cc::OfficialCcExec for HostOfficialCc {
                         .join(&id)
                         .join("run")
                         .join(format!("official-cc-{name}.pid")),
+                    &format!("official-cc-{name}.py"),
+                    &container_name(&id),
                 );
             }
             // `stopOfficialCcLeftovers(vmId)` — Node passes only the id here (`{ id }`).
@@ -1706,5 +1709,50 @@ impl KernelExecution for HostKernelExecution {
                 _ => node.refresh_payload(&rec, true).await,
             }
         })
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::stop_host_pid_file;
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::{Child, Command, Stdio};
+
+    /// A process blocked on stdin whose argv[0] slot and environment are chosen by the caller.
+    fn process(argv0: &str, container: &str) -> Child {
+        Command::new("sh")
+            .args(["-c", "read line", argv0])
+            .env("KIN_CONTAINER", container)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn stale_pid_file_only_stops_the_slot_own_helper() {
+        let dir = std::env::temp_dir().join(format!("kin-pidfile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("official-cc-resident.pid");
+        let script = "official-cc-resident.py";
+        let stop = |child: &Child| {
+            std::fs::write(&file, child.id().to_string()).unwrap();
+            stop_host_pid_file(&file, script, "kin-a");
+            assert!(!file.exists());
+        };
+
+        for (argv0, container) in [("unrelated", "kin-a"), (script, "kin-b")] {
+            let mut other = process(argv0, container);
+            stop(&other);
+            // SIGKILL reports 9; a TERM from the call above would have won and reported 15.
+            other.kill().unwrap();
+            let signal = other.wait().unwrap().signal();
+            assert_eq!(signal, Some(libc::SIGKILL), "{argv0} {container}");
+        }
+
+        let mut own = process(script, "kin-a");
+        stop(&own);
+        own.kill().unwrap();
+        assert_eq!(own.wait().unwrap().signal(), Some(libc::SIGTERM));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

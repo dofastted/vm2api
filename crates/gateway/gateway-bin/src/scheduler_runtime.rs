@@ -24,6 +24,8 @@ pub fn spawn_lease_reaper(
     })
 }
 
+pub fn remove_stale_scheduler_files(_run_dir: &Path, _color: Option<&str>, _bluegreen: bool) {}
+
 #[cfg(unix)]
 fn set_mode_0600(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
@@ -69,6 +71,35 @@ mod tests {
         let mode = fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_scheduler_files_of_the_other_colour_and_tokens_are_kept() {
+        let names = ["scheduler", "scheduler-blue", "scheduler-green"]
+            .iter()
+            .flat_map(|stem| ["sock", "cap.json", "token"].map(|ext| format!("{stem}.{ext}")))
+            .collect::<Vec<_>>();
+        let cases: [(Option<&str>, bool, &[&str]); 4] = [
+            (Some("blue"), true, &["scheduler", "scheduler-blue"]),
+            (Some("green"), true, &["scheduler", "scheduler-green"]),
+            (None, false, &["scheduler"]),
+            // Both colours of a blue/green install without KIN_BG_COLOR share the bare names.
+            (None, true, &[]),
+        ];
+        for (case, (color, bluegreen, cleaned)) in cases.into_iter().enumerate() {
+            let dir = std::env::temp_dir().join(format!("kin-stale-{}-{case}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            for name in &names {
+                fs::write(dir.join(name), "placeholder").unwrap();
+            }
+            remove_stale_scheduler_files(&dir, color, bluegreen);
+            for name in &names {
+                let (stem, ext) = name.split_once('.').unwrap();
+                let removed = ext != "token" && cleaned.contains(&stem);
+                assert_eq!(dir.join(name).exists(), !removed, "case {case}: {name}");
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[tokio::test]
