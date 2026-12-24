@@ -24,7 +24,7 @@ pub fn spawn_lease_reaper(
     })
 }
 
-pub fn remove_stale_scheduler_files(_run_dir: &Path, _color: Option<&str>, _bluegreen: bool) {}
+pub fn remove_stale_scheduler_files(_run_dir: &Path, _color: Option<&str>) {}
 
 #[cfg(unix)]
 fn set_mode_0600(path: &Path) -> Result<(), String> {
@@ -73,33 +73,48 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn stale_scheduler_files_of_the_other_colour_and_tokens_are_kept() {
+    fn run_dir_with_scheduler_files(case: &str) -> (std::path::PathBuf, Vec<String>) {
+        let dir = std::env::temp_dir().join(format!("kin-stale-{}-{case}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
         let names = ["scheduler", "scheduler-blue", "scheduler-green"]
             .iter()
             .flat_map(|stem| ["sock", "cap.json", "token"].map(|ext| format!("{stem}.{ext}")))
             .collect::<Vec<_>>();
-        let cases: [(Option<&str>, bool, &[&str]); 4] = [
-            (Some("blue"), true, &["scheduler", "scheduler-blue"]),
-            (Some("green"), true, &["scheduler", "scheduler-green"]),
-            (None, false, &["scheduler"]),
-            // Both colours of a blue/green install without KIN_BG_COLOR share the bare names.
-            (None, true, &[]),
+        for name in &names {
+            fs::write(dir.join(name), "placeholder").unwrap();
+        }
+        (dir, names)
+    }
+
+    #[test]
+    fn stale_scheduler_files_of_the_other_colour_and_tokens_are_kept() {
+        let cases: [(Option<&str>, &[&str]); 3] = [
+            (Some("blue"), &["scheduler", "scheduler-blue"]),
+            (Some("green"), &["scheduler", "scheduler-green"]),
+            (None, &["scheduler"]),
         ];
-        for (case, (color, bluegreen, cleaned)) in cases.into_iter().enumerate() {
-            let dir = std::env::temp_dir().join(format!("kin-stale-{}-{case}", std::process::id()));
-            fs::create_dir_all(&dir).unwrap();
-            for name in &names {
-                fs::write(dir.join(name), "placeholder").unwrap();
-            }
-            remove_stale_scheduler_files(&dir, color, bluegreen);
+        for (color, cleaned) in cases {
+            let (dir, names) = run_dir_with_scheduler_files(color.unwrap_or("none"));
+            remove_stale_scheduler_files(&dir, color);
             for name in &names {
                 let (stem, ext) = name.split_once('.').unwrap();
                 let removed = ext != "token" && cleaned.contains(&stem);
-                assert_eq!(dir.join(name).exists(), !removed, "case {case}: {name}");
+                assert_eq!(dir.join(name).exists(), !removed, "{color:?}: {name}");
             }
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    /// Blue/green installs older than `KIN_BG_COLOR` share the bare name across colours.
+    #[test]
+    fn scheduler_socket_with_a_listener_is_kept_with_its_capability_file() {
+        let (dir, _) = run_dir_with_scheduler_files("live");
+        let sock = dir.join("scheduler.sock");
+        fs::remove_file(&sock).unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        remove_stale_scheduler_files(&dir, Some("blue"));
+        assert!(sock.exists() && dir.join("scheduler.cap.json").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

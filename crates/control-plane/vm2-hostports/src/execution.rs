@@ -1715,17 +1715,28 @@ impl KernelExecution for HostKernelExecution {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::stop_host_pid_file;
+    use std::io::Read as _;
     use std::os::unix::process::ExitStatusExt as _;
     use std::process::{Child, Command, Stdio};
 
     /// A process blocked on stdin whose argv[0] slot and environment are chosen by the caller.
+    /// Returns once it has printed, so `/proc` already describes the new program.
     fn process(argv0: &str, container: &str) -> Child {
-        Command::new("sh")
-            .args(["-c", "read line", argv0])
+        let mut child = Command::new("sh")
+            .args(["-c", "echo; read line", argv0])
             .env("KIN_CONTAINER", container)
             .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .spawn()
+            .unwrap();
+        let mut ready = [0];
+        child
+            .stdout
+            .as_mut()
             .unwrap()
+            .read_exact(&mut ready)
+            .unwrap();
+        child
     }
 
     #[test]
