@@ -13,7 +13,7 @@ export type VmBatchPermissions = {
   delete: boolean
 }
 
-/** 对齐后端 panel-acl.mjs：admin 全权；super / user 仅可清冷却/熔断与启停调度。 */
+/** 对齐后端 `vm2-panel/src/acl.rs`：admin 全权；super / user 仅可清冷却/熔断与启停调度。 */
 export function batchActionPermissions(
   role: PanelRole | string | null | undefined
 ): VmBatchPermissions {

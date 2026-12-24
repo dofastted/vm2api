@@ -393,6 +393,8 @@ export function VmListPage({
     () => sortVms(filterVms(supplierScoped, q, filter, kind), sort, dir),
     [supplierScoped, q, filter, kind, sort, dir]
   )
+  // Google 清单独立加载。全部页已有可见账号时，也可以先显示这一批。
+  const showGoogleFirst = kind === 'all' && list.some((vm) => vm.gemini)
   const slotById = useMemo(
     () => new Map(slots.map((vm) => [vm.id, vm])),
     [slots]
@@ -561,8 +563,14 @@ export function VmListPage({
         ) : null}
       </header>
       <QueryGate
-        loading={vmsQ.isLoading}
-        error={vmsQ.error}
+        loading={
+          kind === 'gemini'
+            ? gemini.isLoading
+            : vmsQ.isLoading && !showGoogleFirst
+        }
+        error={kind === 'gemini' || showGoogleFirst ? null : vmsQ.error}
+        staleError={showGoogleFirst ? vmsQ.error : null}
+        isPlaceholderData={showGoogleFirst && vmsQ.isLoading}
         onRetry={() => void vmsQ.refetch()}
         skeleton={<VmListSkeleton />}
       >

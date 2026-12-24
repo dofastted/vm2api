@@ -8,7 +8,7 @@
 
 升级到包含维护组件的 vm2api 版本后，安装器会准备独立的 `vm2api-gemini-maintenance.service`。已有部署可在宿主执行当前版本的 `sudo bash /opt/vm2api/deploy/install.sh prepare-gemini --dir /opt/vm2api --gemini-payload-source DIR`；请替换成实际已有安装目录。服务缺失时，非 root 的面板不能凭空取得 root 权限，页面会明确显示 bootstrap 前置条件和宿主命令，不会报告假安装任务。
 
-Docker 部署需使用更新后的 Compose 配置，将 `/run/vm2api-gemini-maintenance` 只读挂载到控制面；只读目录挂载仍允许连接其中的 Unix socket。独立 Node 服务需具备 `vm2api` 组权限。宿主无 systemd、平台非 Linux amd64 或发行包缺少维护组件时，按错误提示处理，不回退为任意 root 执行。
+Docker 部署需使用更新后的 Compose 配置，将 `/run/vm2api-gemini-maintenance` 只读挂载到控制面；只读目录挂载仍允许连接其中的 Unix socket。不用 Docker 直接运行的控制面进程需具备 `vm2api` 组权限。宿主无 systemd、平台非 Linux amd64 或发行包缺少维护组件时，按错误提示处理，不回退为任意 root 执行。
 
 维护 unit 使用 `RuntimeDirectoryPreserve=yes`，使 broker 停止、启动或重启时保留 `/run/vm2api-gemini-maintenance` 的目录 inode。Compose 挂载的是该目录而不是 socket 文件，因此不必为 broker 重启重新创建网关容器。不要改成仅在 restart 时保留目录。若旧配置已删除并重建目录、现有网关已挂在旧 inode 上，则需要重新绑定挂载（例如一次性重新创建网关容器）；只恢复 broker 无法修复已经陈旧的挂载。
 

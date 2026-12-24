@@ -475,11 +475,6 @@ export function cacheReadTokenStyle(
   return CACHE_READ_TOKEN_STYLES[cacheReadTokenTier(tokens)]
 }
 
-/** 返回缓存读取 token 对应的 Tailwind 颜色样式类。 */
-export function cacheReadTokenClass(tokens: number | null | undefined): string {
-  return cacheReadTokenStyle(tokens).className
-}
-
 /**
  * 面板展示用「实际输入 Token」：包含未缓存输入、缓存写入、缓存读取，
  * 以及后端从上游原始 usage 还原的注入提示词 token（仅展示，不动计费）。
@@ -1004,13 +999,6 @@ export function chainTimings(chain: readonly ProviderChainItem[]) {
     queueWaitMs: sum('queueWaitMs'),
     schedulingMs: sum('schedulingMs'),
   }
-}
-
-/** Actual queue residence across retries; missing measurements stay unknown. */
-export function queueWaitMs(
-  chain: readonly ProviderChainItem[]
-): number | null {
-  return chainTimings(chain).queueWaitMs
 }
 
 // ---------- 延迟分解 ----------

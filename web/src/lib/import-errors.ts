@@ -19,16 +19,6 @@ const HINTS: Record<string, string> = {
   session_expired: '授权会话已过期：请重新生成授权链接。',
   session_vm_mismatch: '授权会话与当前实例不匹配：请重新生成授权链接。',
   code_required: '请填写回调 code。',
-  // 槽内 CLI 喂码超时。gateway 明确要求「不要重新生成」，
-  // 而是再打开当前链接取新授权码 —— 别把用户引到「重新生成」按钮上。
-  setup_token_timeout:
-    '实例内 CLI 等待授权码超时：请再打开当前这条链接取新授权码（须含 # 后半段），不要重新生成。',
-  setup_token_invalid_code:
-    '授权码不完整或已被用过：请再打开当前链接复制完整授权码，含 # 后半段。',
-  cli_node_missing: '当前实例缺少 cli-node：请先在「内核」页同步 wrap-cli。',
-  setup_token_url_timeout:
-    '实例内 CLI 45 秒内未返回授权链接：请确认容器在线且 SOCKS5 代理可用后重试。',
-  bridge_failed: '实例本地 SOCKS5 代理桥接启动失败：请检查该实例代理后重试。',
   worker_credential_import_failed:
     '凭证已获取，但实例凭证服务写入失败：请检查该实例内核与容器状态后重试。',
   placement_forbidden: '只有管理员可以指定目标节点。',

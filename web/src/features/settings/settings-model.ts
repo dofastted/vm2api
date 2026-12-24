@@ -161,10 +161,6 @@ export function withoutSaved(
   }
 }
 
-export function dirtyPaths(draft: Draft, scope: ScopeId): string[] {
-  return Object.keys(draft[scope] ?? {})
-}
-
 export function isOn(row: SwitchRow, value: unknown): boolean {
   return row.onValue === undefined ? value === true : value === row.onValue
 }

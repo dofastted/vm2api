@@ -117,10 +117,6 @@ const HOST_PREFIXES = new Set([
   'coding',
 ])
 
-export function isHostPrefix(prefix: string): boolean {
-  return HOST_PREFIXES.has(prefix.toLowerCase())
-}
-
 /**
  * 模型名关键词 -> vendor(全串子串匹配,按数组序 first-match;更"具体/发布方"的规则在前)。
  * 蒸馏/衍生名(deepseek-r1-distill-qwen、nemotron-llama)归发布方,故 deepseek/nvidia 早于 qwen/llama。
@@ -313,93 +309,4 @@ export function inferVendorFromModelName(modelName: string): string {
   if (byPrefix) return byPrefix
 
   return lobehubBrandScan(lower) ?? UNKNOWN_VENDOR
-}
-
-/**
- * 合成 vendor(无对应源 provider 条目)的兜底显示名。
- * 云端价格表 providers 字典有同名条目时以云端为准。
- */
-export const VENDOR_DISPLAY_NAMES: Record<string, string> = {
-  other: 'Other',
-  anthropic: 'Anthropic',
-  openai: 'OpenAI',
-  google: 'Google',
-  meta: 'Meta',
-  deepseek: 'DeepSeek',
-  alibaba: 'Alibaba',
-  mistral: 'Mistral',
-  xai: 'xAI',
-  cohere: 'Cohere',
-  ai21: 'AI21',
-  moonshotai: 'Moonshot AI',
-  zhipuai: 'Zhipu AI',
-  minimax: 'MiniMax',
-  perplexity: 'Perplexity',
-  stepfun: 'StepFun',
-  baidu: 'Baidu',
-  tencent: 'Tencent',
-  bytedance: 'ByteDance',
-  xiaomi: 'Xiaomi',
-  '01-ai': '01.AI',
-  reka: 'Reka',
-  nvidia: 'NVIDIA',
-  ibm: 'IBM',
-  liquid: 'Liquid AI',
-  amazon: 'Amazon',
-  inception: 'Inception',
-  morph: 'Morph',
-  '360': '360',
-  microsoft: 'Microsoft',
-  iflytek: 'iFlytek',
-  tii: 'TII',
-  deepgram: 'Deepgram',
-  jina: 'Jina AI',
-  voyage: 'Voyage AI',
-  baai: 'BAAI',
-  bfl: 'Black Forest Labs',
-  kling: 'Kling',
-  recraft: 'Recraft',
-  longcat: 'LongCat',
-  alephalpha: 'Aleph Alpha',
-  antgroup: 'Ant Group',
-  arcee: 'Arcee AI',
-  assemblyai: 'AssemblyAI',
-  baichuan: 'Baichuan',
-  briaai: 'Bria AI',
-  coqui: 'Coqui',
-  databricks: 'Databricks',
-  elevenlabs: 'ElevenLabs',
-  essentialai: 'Essential AI',
-  fishaudio: 'Fish Audio',
-  haiper: 'Haiper',
-  hedra: 'Hedra',
-  ideogram: 'Ideogram',
-  inflection: 'Inflection AI',
-  internlm: 'InternLM',
-  kwaipilot: 'Kwaipilot',
-  llava: 'LLaVA',
-  luma: 'Luma AI',
-  midjourney: 'Midjourney',
-  myshell: 'MyShell',
-  nousresearch: 'Nous Research',
-  novelai: 'NovelAI',
-  openchat: 'OpenChat',
-  pika: 'Pika',
-  pixverse: 'PixVerse',
-  reve: 'Reve',
-  runway: 'Runway',
-  rwkv: 'RWKV',
-  sensenova: 'SenseNova',
-  skywork: 'Skywork',
-  stability: 'Stability AI',
-  suno: 'Suno',
-  tripo: 'Tripo',
-  upstage: 'Upstage',
-  vidu: 'Vidu',
-  xuanyuan: 'XuanYuan',
-  yandex: 'Yandex',
-}
-
-export function vendorDisplayName(vendorSlug: string): string {
-  return VENDOR_DISPLAY_NAMES[vendorSlug] ?? vendorSlug
 }

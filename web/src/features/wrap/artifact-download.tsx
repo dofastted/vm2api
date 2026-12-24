@@ -40,14 +40,6 @@ export const CRAG_ASSETS = [
   'manifest.json',
 ] as const
 
-export const CRAGGEMINI_ASSETS = [
-  'craggemini',
-  'craggemini.payload.enc',
-  'libagy_bridge.so',
-  'crag-license-public.pem',
-  'manifest.json',
-] as const
-
 type Access = {
   crag_asset?: string
   products: Record<

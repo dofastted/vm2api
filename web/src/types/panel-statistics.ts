@@ -2,7 +2,7 @@
  * 统计页（`/statistics`）的前后端契约。
  *
  * 形状对齐 claude-code-hub 的 `UserStatisticsData` / `ChartDataItem` 与排行榜，
- * 数据由 vm2api 的 `usage_logs` 聚合（`src/lib/db/repos/statistics-repo.mjs`，
+ * 数据由 vm2api 的 `usage_logs` 聚合（`vm2-panel/src/handlers/statistics.rs`，
  * 路由 `/api/panel/statistics*`）。所有接口带 `tz`（IANA，浏览器时区），
  * 分桶与「今天 / 本月」边界按该时区计算。
  */
