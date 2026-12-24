@@ -943,10 +943,14 @@ pub fn after_judge(
         } else {
             category.clone()
         };
-        let mut d = block_base("jev", "jev", "policy_blocked");
+        let from_fallback = reason_is("fallback")
+            || reason_is("fallback_replay")
+            || matches!(verdict.fields.get("fallback"), Some(Value::Bool(true)));
+        let block_by = if from_fallback { "jev_fallback" } else { "jev" };
+        let mut d = block_base("jev", block_by, "policy_blocked");
         d.error = Some(error);
         d.error_message = Some(error_message);
-        d.intercept = Some(gate_verdict(false, "jev", &keyword, &[]));
+        d.intercept = Some(gate_verdict(false, block_by, &keyword, &[]));
         d.category = Some(if unavailable {
             "unavailable".into()
         } else {
@@ -985,7 +989,12 @@ pub fn after_judge(
         }
         return d;
     }
-    let by = if reason_is("safe") || reason_is("replay") {
+    let by = if reason_is("fallback_safe")
+        || reason_is("fallback_replay")
+        || (reason_is("replay") && matches!(verdict.fields.get("fallback"), Some(Value::Bool(true))))
+    {
+        "jev_fallback"
+    } else if reason_is("safe") || reason_is("replay") {
         "jev"
     } else if reason_is("user_empty") {
         "user-empty"
@@ -1004,7 +1013,7 @@ pub fn after_judge(
     };
     let mut d = Decision::pass(by, &keyword);
     d.document_hash = Some(doc_hash);
-    if by == "jev" {
+    if by == "jev" || by == "jev_fallback" {
         d.strike = Some(step.strike.clone());
         d.jev_margin = jev_margin;
     }

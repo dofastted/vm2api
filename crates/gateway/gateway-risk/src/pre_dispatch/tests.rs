@@ -3042,10 +3042,13 @@ async fn jev_uses_pure_user_first_8000_tokens_and_routes_pool_and_model() {
         CompactString::const_new("claude-haiku-4-5"),
     ];
 
-    // Build >9,500-token user payload + forbidden SYSTEM_PROMPT_SECRET
-    let first_chunk = "alpha ".repeat(1800);
-    let tail_chunk = "omega ".repeat(7600);
-    let huge_user = format!("{first_chunk} TOKEN_2000_SENTINEL {tail_chunk} TOKEN_9500_SENTINEL");
+    // Build >13,000-token user payload + forbidden SYSTEM_PROMPT_SECRET to verify Head 2K + Tail 6K window
+    let head_chunk = "alpha ".repeat(300);
+    let mid_chunk = "middle ".repeat(3000);
+    let tail_chunk = "omega ".repeat(4500);
+    let huge_user = format!(
+        "{head_chunk} TOKEN_HEAD_SENTINEL {mid_chunk} TOKEN_MID_SENTINEL {tail_chunk} TOKEN_TAIL_SENTINEL"
+    );
     let inbound_json = serde_json::json!({
         "model": "claude-sonnet-4-6",
         "system": "TOP_SECRET_SYSTEM_PROMPT_NEVER_SENT_TO_JEV",
@@ -3097,12 +3100,16 @@ async fn jev_uses_pure_user_first_8000_tokens_and_routes_pool_and_model() {
         "JEV doc must not contain assistant history"
     );
     assert!(
-        doc.contains("TOKEN_2000_SENTINEL"),
-        "JEV doc must retain token at ~2000"
+        doc.contains("TOKEN_HEAD_SENTINEL"),
+        "JEV doc must retain opening head window"
     );
     assert!(
-        !doc.contains("TOKEN_9500_SENTINEL"),
-        "JEV doc must truncate beyond 8000 tokens"
+        !doc.contains("TOKEN_MID_SENTINEL"),
+        "JEV doc must elide middle beyond Head 2K + Tail 6K budget"
+    );
+    assert!(
+        doc.contains("TOKEN_TAIL_SENTINEL"),
+        "JEV doc must retain latest tail window"
     );
 }
 

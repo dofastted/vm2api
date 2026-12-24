@@ -13,24 +13,31 @@ fi
 
 ROW=$(docker exec vm2api-postgres psql -U vm2api -d vm2api -t -A -F "|" -c "
 SELECT
-  count(*) AS total,
-  count(*) FILTER (WHERE http_status IN (401, 402)) AS err_auth,
-  count(*) FILTER (WHERE http_status = 429) AS err_429,
-  count(*) FILTER (WHERE outcome ILIKE '%timeout%' OR http_status IS NULL OR http_status = 0) AS err_timeout,
-  count(*) FILTER (WHERE http_status IS DISTINCT FROM 200) AS err_non200,
-  coalesce(round(percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)::numeric, 1), 0) AS p95_ms
+  count(*) FILTER (WHERE provider <> 'deepseek_fallback') AS total,
+  count(*) FILTER (WHERE provider <> 'deepseek_fallback' AND http_status IN (401, 402)) AS err_auth,
+  count(*) FILTER (WHERE provider <> 'deepseek_fallback' AND http_status = 429) AS err_429,
+  count(*) FILTER (WHERE provider <> 'deepseek_fallback' AND (outcome ILIKE '%timeout%' OR http_status IS NULL OR http_status = 0)) AS err_timeout,
+  count(*) FILTER (WHERE provider <> 'deepseek_fallback' AND http_status IS DISTINCT FROM 200) AS err_non200,
+  coalesce(round((percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE provider <> 'deepseek_fallback'))::numeric, 1), 0) AS p95_ms,
+  count(*) FILTER (WHERE provider = 'deepseek_fallback') AS fb_total,
+  count(*) FILTER (WHERE provider = 'deepseek_fallback' AND outcome = 'success') AS fb_ok
 FROM jev_usage_events
 WHERE created_at::timestamptz >= now() - interval '5 minutes';
 ")
 
-IFS="|" read -r TOTAL ERR_AUTH ERR_429 ERR_TIMEOUT ERR_NON200 P95_MS <<< "$ROW"
+IFS="|" read -r TOTAL ERR_AUTH ERR_429 ERR_TIMEOUT ERR_NON200 P95_MS FB_TOTAL FB_OK <<< "$ROW"
 NOW_ISO=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 LEVEL="OK"
 REASONS=()
 
 if (( ERR_AUTH > 0 )); then
   LEVEL="CRITICAL"
-  REASONS+=("401/402=${ERR_AUTH} (TypeSafe余额不足或Key失效, fail_open存在静默放行风险)")
+  REASONS+=("401/402=${ERR_AUTH} (TypeSafe余额不足或Key失效, 已启用fallback=${FB_OK}/${FB_TOTAL})")
+fi
+
+if (( FB_TOTAL > 0 )); then
+  [[ "$LEVEL" != "CRITICAL" ]] && LEVEL="WARNING"
+  REASONS+=("已触发DeepSeek备份降级=${FB_OK}/${FB_TOTAL}")
 fi
 
 if (( TOTAL >= 5 )); then
@@ -47,7 +54,7 @@ if (( P95_INT > 1000 )); then
   REASONS+=("P95延迟=${P95_MS}ms (>1000ms)")
 fi
 
-MSG="[${NOW_ISO}] level=${LEVEL} total_5m=${TOTAL} err_401_402=${ERR_AUTH} err_429=${ERR_429} err_timeout=${ERR_TIMEOUT} p95_ms=${P95_MS}"
+MSG="[${NOW_ISO}] level=${LEVEL} total_5m=${TOTAL} err_401_402=${ERR_AUTH} err_429=${ERR_429} err_timeout=${ERR_TIMEOUT} p95_ms=${P95_MS} fb_5m=${FB_OK}/${FB_TOTAL}"
 if (( ${#REASONS[@]} > 0 )); then
   MSG="${MSG} reasons=\"$(IFS="; "; echo "${REASONS[*]}")\""
 fi

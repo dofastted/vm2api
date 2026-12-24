@@ -52,6 +52,31 @@ pub(super) struct ExtraBillingUsage {
     pub(super) stop_details_category: Option<String>,
 }
 
+/// Enrich the `usage_logs.intercept` JSON string with upstream `stop_details.category`
+/// (e.g. `frontier_llm`, `cyber`, `bio`, `reasoning_extraction`) when present so monitoring
+/// can separate benign probabilistic `frontier_llm` refusals from true policy refusals.
+pub(super) fn enrich_intercept_stop_category(
+    intercept: Option<String>,
+    stop_category: Option<&str>,
+) -> Option<String> {
+    let cat = stop_category.map(str::trim).filter(|s| !s.is_empty());
+    let Some(cat) = cat else {
+        return intercept;
+    };
+    match intercept {
+        Some(raw) if !raw.trim().is_empty() => {
+            if let Ok(mut val) = serde_json::from_str::<Value>(&raw)
+                && let Some(obj) = val.as_object_mut()
+            {
+                obj.insert("stop_category".to_owned(), Value::String(cat.to_owned()));
+                return serde_json::to_string(&val).ok().or(Some(raw));
+            }
+            Some(raw)
+        }
+        _ => Some(serde_json::json!({ "stop_category": cat }).to_string()),
+    }
+}
+
 impl ExtraBillingUsage {
     pub(super) fn has_billable(&self) -> bool {
         self.web_search_requests > 0 || !self.advisor_usage.is_empty() || self.image.is_some()
@@ -652,7 +677,10 @@ pub(super) async fn record_usage_and_billing_impl(
                 ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
                 user_agent,
                 jev_state: jev_state.map(str::to_owned),
-                intercept: meta.intercept,
+                intercept: enrich_intercept_stop_category(
+                    meta.intercept,
+                    extra_billing.stop_details_category.as_deref(),
+                ),
                 ..UsageLogRow::default()
             };
             let inbound_val = if meta.log_cfg.is_debug() || observability.is_some() {
@@ -1858,5 +1886,37 @@ impl FailoverRunner {
             Some((deadline, inflight_token)),
         )
         .await;
+    }
+}
+
+#[cfg(test)]
+mod stop_category_tests {
+    use super::enrich_intercept_stop_category;
+
+    #[test]
+    fn enriches_existing_and_missing_intercept_with_stop_category() {
+        assert_eq!(
+            enrich_intercept_stop_category(None, None),
+            None,
+            "absent stop_category keeps None"
+        );
+        assert_eq!(
+            enrich_intercept_stop_category(Some(r#"{"by":"jev"}"#.to_owned()), None),
+            Some(r#"{"by":"jev"}"#.to_owned()),
+            "absent stop_category keeps existing intercept untouched"
+        );
+        let merged = enrich_intercept_stop_category(
+            Some(r#"{"by":"jev","outcome":"pass"}"#.to_owned()),
+            Some("frontier_llm"),
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(parsed["by"], "jev");
+        assert_eq!(parsed["outcome"], "pass");
+        assert_eq!(parsed["stop_category"], "frontier_llm");
+
+        let fresh = enrich_intercept_stop_category(None, Some("cyber")).unwrap();
+        let parsed_fresh: serde_json::Value = serde_json::from_str(&fresh).unwrap();
+        assert_eq!(parsed_fresh["stop_category"], "cyber");
     }
 }

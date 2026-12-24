@@ -15,7 +15,7 @@ use crate::rules::{
 };
 use crate::text_prepare::{
     JEV_MAX_READING_TOKENS, PrepareOptions, extract_jev_user_and_attachment_text,
-    prepare_intercept_text, truncate_first_tokens_utf8,
+    prepare_intercept_text, truncate_head_tail_tokens_utf8,
 };
 use crate::traffic_guard::{HardRulesPolicy, PreflightConcurrencyGuard, TrafficGuard};
 use crate::vm2_engine::{
@@ -3698,12 +3698,11 @@ impl UnifiedPreDispatchGate {
             *out_concurrency_guard = local_conc_guard;
             return Ok(PreDispatchDecision::Allow);
         }
-        let (doc_head, _) = truncate_first_tokens_utf8(&prepared, JEV_MAX_READING_TOKENS);
-        if doc_head.trim().is_empty() {
+        let (doc, _) = truncate_head_tail_tokens_utf8(&prepared, JEV_MAX_READING_TOKENS);
+        if doc.trim().is_empty() {
             *out_concurrency_guard = local_conc_guard;
             return Ok(PreDispatchDecision::Allow);
         }
-        let doc = doc_head.to_owned();
 
         let fail_open = snapshot
             .jev_config
