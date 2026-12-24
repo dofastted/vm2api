@@ -19,8 +19,9 @@ use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 /// says nothing: the Rust program may ship as `kin-egress`.
 const GO_MARKER: &[u8] = b"Go buildinf:";
 
-/// How long one forwarding check may take (the upstream resolver runs through the bound exit).
-pub const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one forwarding check may take. The helper gives each DNS upstream 4 s before trying
+/// the next, so this covers a working exit whose first upstreams are blackholed.
+pub const FORWARD_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn reader_is_go(reader: impl Read) -> io::Result<bool> {
     let mut reader = BufReader::new(reader);
@@ -97,9 +98,10 @@ pub trait Helpers: Send + Sync {
     fn rebuild<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<(), String>>;
 }
 
-/// `{ ok, items: [{ proxy_id, result, ms?, error? }] }`. Results:
+/// `{ ok, items: [{ proxy_id, result, ms?, running?, error? }] }`. Results:
 /// `replaced` (`ms` = from the rebuild to the first forwarded query), `failed`, `not_attempted`
-/// (after a failure), `not_forwarding` (already broken before the switch, left alone),
+/// (after a failure; `failed` also says what is `running` now: `go`, `rust`, `none` or
+/// `unknown`), `not_forwarding` (already broken before the switch, left alone),
 /// `unknown` (could not tell what is running, left alone), `kept_go` (the configured engine is
 /// Go). Exits that already run Rust or run nothing are not listed. Only a failed switch makes
 /// `ok` false: an exit that was broken beforehand must not fail every upgrade.
@@ -148,7 +150,15 @@ pub async fn replace_go_helpers(helpers: &dyn Helpers, ids: &[String]) -> Value 
             })),
             Err(error) => {
                 ok = false;
-                items.push(left("failed", error));
+                let running = match helpers.running_is_go(id).await {
+                    Ok(Some(true)) => "go",
+                    Ok(Some(false)) => "rust",
+                    Ok(None) => "none",
+                    Err(_) => "unknown",
+                };
+                let mut item = left("failed", error);
+                item["running"] = json!(running);
+                items.push(item);
             }
         }
     }

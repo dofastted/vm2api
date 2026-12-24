@@ -323,14 +323,18 @@ fn refresh_outcome(mut report: Value, kernels: Value) -> Done {
 fn egress_outcome(mut done: Done, egress: Value) -> Done {
     if let Some(error) = egress["error"].as_str() {
         done.warnings
-            .push(format!("exit helpers were not switched from Go: {error}"));
+            .push(format!("exit helper switch did not complete: {error}"));
     }
     for item in egress["items"].as_array().into_iter().flatten() {
         let id = item["proxy_id"].as_str().unwrap_or("-");
         let why = item["error"].as_str().unwrap_or("");
         done.warnings.push(match item["result"].as_str() {
             Some("replaced") => continue,
-            Some("failed") => format!("exit helper {id} FAILED to switch from Go: {why}"),
+            Some("failed") => format!(
+                "exit helper {id} FAILED the switch from Go (now running: {}): {why}; check this \
+                 proxy, restarting its kin-cp-egress container clears a stuck helper",
+                item["running"].as_str().unwrap_or("unknown")
+            ),
             Some("not_attempted") => {
                 format!("exit helper {id} still runs Go: not attempted after the failure")
             }
@@ -423,13 +427,15 @@ async fn execute(cli: &Cli, env: &SlotEnv) -> Result<Done, String> {
     )
     .await?;
     // Last: the slots have their new files, and each switch cuts that exit's connections once.
+    // A lost answer must not lose the reports above.
     let egress = post(
         &gateway,
         "/api/panel/proxies/replace-go",
         &json!({}),
         timeout,
     )
-    .await?;
+    .await
+    .unwrap_or_else(|error| json!({ "ok": false, "error": error, "items": [] }));
     Ok(egress_outcome(
         refresh_outcome(report, kernel_summary(&kernels)),
         egress,
