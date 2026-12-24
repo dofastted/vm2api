@@ -83,6 +83,30 @@ impl LastGoodInventory {
         self.map.lock().get(key).cloned()
     }
 
+    /// A timeout immediately after a successful delete or disable must not resurrect a
+    /// credential in any filter. Keep the original expiry of the other rows.
+    pub(crate) fn revoke(&self, id: &str, deleted: bool) {
+        for (_, inventory) in self.map.lock().values_mut() {
+            let Some(rows) = inventory
+                .get_mut("environments")
+                .and_then(Value::as_array_mut)
+            else {
+                continue;
+            };
+            if deleted {
+                rows.retain(|row| row["id"] != id);
+            } else if let Some(row) = rows.iter_mut().find(|row| row["id"] == id) {
+                row["status"] = "disabled".into();
+                row["auth_state"] = "disabled".into();
+                row["operator_disabled"] = true.into();
+                row["runtime_ready"] = false.into();
+                row["schedulable"] = false.into();
+                row["schedule_state"] = "off".into();
+                row["availability_state"] = "unavailable".into();
+            }
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.map.lock().len()
     }
@@ -126,6 +150,26 @@ impl LastGoodInventory {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn timeout_after_revocation_keeps_other_rows_and_original_age() {
+        let lg = LastGoodInventory::new();
+        let timeout = PanelError::host("gemini_host_timeout", 504);
+        let data = json!({"available":true,"environments":[{"id":"a"},{"id":"b"},{"id":"c"}]});
+        for key in ["", "owner"] {
+            lg.remember(key.into(), 10, data.clone());
+        }
+        lg.revoke("a", true);
+        lg.revoke("b", false);
+        for key in ["", "owner"] {
+            let body = lg.failure_answer(key, &timeout, 100).body.unwrap();
+            let rows = &body["data"]["environments"];
+            assert_eq!(rows[0]["auth_state"], "disabled");
+            assert_eq!(rows[0]["schedulable"], false);
+            assert_eq!(rows[1], json!({"id":"c"}));
+            assert_eq!(body["data"]["stale_age_ms"], 90);
+        }
+    }
 
     /// Round 25 P1-3: the last-good map stays bounded under arbitrary filters and drops entries
     /// that can no longer be served.
