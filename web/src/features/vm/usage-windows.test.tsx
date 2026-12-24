@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { GeminiQuotaActions } from './gemini-quota-actions'
 import { ClaudeQuotaObservations, hideEmptyFiveHourCost } from './usage-windows'
+import { slotMenuGroups } from './vm-action-menu'
 import { QuotaSummary } from './vm-brief-parts'
 
 function render(five: number | null, seven: number | null) {
@@ -237,11 +238,29 @@ describe('GeminiQuotaActions', () => {
       expect(oauthHtml).toContain('拉取模型')
       expect(oauthHtml).toContain('通过 agy /usage 探测当前账号最新可用额度')
 
-      const apiKeyHtml = renderActions('api_key', 'authorized')
-      expect(apiKeyHtml).toContain('探测额度')
-      expect(apiKeyHtml).toContain(
-        '仅已授权且代理就绪的 OAuth 账号支持 agy /usage 探测'
-      )
+      expect(renderActions('api_key', 'authorized')).toBe('')
+
+      const menuKeys = (auth_method: 'oauth' | 'api_key') =>
+        slotMenuGroups(
+          {
+            id: 'gem-1',
+            gemini: { auth_method, auth_state: 'disabled' },
+          } as Vm,
+          {
+            pullModels: () => {},
+            enableGemini: () => {},
+            remove: () => {},
+            openPackage: () => {},
+          } as unknown as Parameters<typeof slotMenuGroups>[1],
+          { admin: true } as Parameters<typeof slotMenuGroups>[2]
+        )
+          .flat()
+          .map((item) => item.key)
+      const live = ['test', 'refresh', 'models', 'enable']
+      expect(menuKeys('oauth')).toEqual(expect.arrayContaining(live))
+      const retired = menuKeys('api_key')
+      expect(retired).toEqual(expect.arrayContaining(['package', 'remove']))
+      for (const key of live) expect(retired).not.toContain(key)
     } finally {
       client.clear()
     }

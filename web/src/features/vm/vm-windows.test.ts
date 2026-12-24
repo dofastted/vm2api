@@ -688,9 +688,9 @@ describe('简明巡检的额度、原因与主按钮', () => {
     expect(broken('proxy_not_ready')).toBe('service')
     expect(broken('auth_dead')).toBe('reauth')
     expect(slotAction(gemini(reauth)).kind).toBe('reauth')
-    expect(slotAction(gemini({ ...reauth, auth_method: 'api_key' })).kind).toBe(
-      'detail'
-    )
+    const retired = gemini({ ...reauth, auth_method: 'api_key' })
+    expect(slotAction(retired)).toEqual({ kind: 'detail', label: '管理环境' })
+    expect(slotReason(retired, now)).toBe('已停用，请改用 API 渠道')
     expect(slotAction(gemini({ auth_state: 'disabled' })).kind).toBe('enable')
   })
 

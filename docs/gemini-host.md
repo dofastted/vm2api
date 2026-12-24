@@ -29,11 +29,11 @@ Linux amd64 的 vm2api 支持使用运营者自行保管的本地签名载荷准
 - 在面板为环境选平台所有的可用 IPv4 SOCKS5 节点。宿主服务使用独立 UID、文件系统隔离和独立网络命名空间；`agy` 无直连规则，只有 `kin-egress` 可向选定 SOCKS5 的地址和端口建立出站连接。首版不接直连、HTTP 代理或域名型代理端点。
 - **Google OAuth**：打开 CLI 生成的官方链接，回填授权码或完整回调链接。完整链接的 `state` 必须匹配当前授权尝试。CLI 持有凭据；不在面板填写 Google 密码、访问令牌或刷新令牌。尝试最多 5 分钟；停用或删除可取消等待中的授权。
 - **启动 Gemini**：从已完成 Google 授权的账号详情打开 `agy` 终端，沿用该账号的隔离 HOME 和 SOCKS5 代理。终端仅在启动阶段把 CLI 的 Google OAuth 菜单视为需要重新授权；会话中的同名文本正常显示，不改变账号授权状态。终端使用计划模式启动，关闭终端即结束进程；不创建 VM，不启用公共推理或计费。反代须为该终端透传 WebSocket，见 [nginx 终端配置](nginx-shell.md)。
-- **账号文件导入（Antigravity Tools / CPA / sub2api）**：在「导入 → Gemini」选择 Antigravity Tools、CLIProxyAPI（CPA，`antigravity` / `gemini` 认证文件）或 sub2api（单账号或批量导出 JSON，多账号时可选择单个）导出的账号 JSON 文件、填写环境名称并绑定平台代理。OAuth 凭据仅发送访问令牌及其 Unix 秒过期时间，不上传刷新令牌、账号名或配额快照；宿主经该代理向 Google 验证账号身份和 Code Assist 权限，成功后才保存凭据并显示账号、模型与额度，过期后重新进行 Google 授权（此方式不启用 OAuth 推理）。若 sub2api 导出项为 Gemini API Key，则直接按 API Key 模式验证并导入。
-- **Gemini API Key**：经绑定代理调用 Google 模型列表验证凭据，再以仅宿主服务可读的权限保存。模型列表不是推理验收；该凭据通道不返回账号邮箱、订阅或按模型使用配额。
+- **账号文件导入（Antigravity Tools / CPA / sub2api）**：在「导入 → Gemini」选择 Antigravity Tools、CLIProxyAPI（CPA，`antigravity` / `gemini` 认证文件）或 sub2api（单账号或批量导出 JSON，多账号时可选择单个）导出的账号 JSON 文件、填写环境名称并绑定平台代理。OAuth 凭据仅发送访问令牌及其 Unix 秒过期时间，不上传刷新令牌、账号名或配额快照；宿主经该代理向 Google 验证账号身份和 Code Assist 权限，成功后才保存凭据并显示账号、模型与额度，过期后重新进行 Google 授权（此方式不启用 OAuth 推理）。导出文件里的 Gemini API Key 账号会被跳过，其他账号照常导入。
+- **Gemini API Key 环境已下线**：面板新建、更换凭据、导入账号文件和导入环境包都拒绝 API Key（错误码 `gemini_api_key_retired`）。要用 Gemini API Key，请在「API 渠道」新建渠道，协议选 Gemini。此前建立的 API Key 环境保留环境和密钥，列表显示“已停用，请改用 API 渠道”，不参与调度和测试，仍可查看、导出和删除；导出的环境包含 API Key，但不能再导回 Gemini 环境。
 - **虚拟机 → Gemini → 详情 → 代理**：可查看、测通或换绑 IPv4 SOCKS5。测通请求只检查能否经绑定代理连接 Google，不发送账号凭据。换绑会清除已有模型和账号数据快照，不删除登录；授权、CLI 终端或测试运行时不得换绑。
-- **详情 → 测试**：先拉取模型，再选择模型发送单条纯文本测试。OAuth 使用隔离的官方 `agy models` 发现模型；推理时复用或自动预热该环境的 CRAGGemini 常驻进程池（同一私有 HOME 与绑定代理命名空间内的 `craggemini --pool-size` 及各槽位 `agy` 实例），经 `LD_PRELOAD` 原生输入桥接收请求并返回 Gemini SSE。API Key 只把目录中声明支持 `generateContent` 的模型加入测试列表，并直接调用 Google `generateContent`。请求只用当前账号及绑定代理，不切换账号、不回落直连。测试不计入 vm2api 密钥扣费，但可能消耗 Google 侧用量。
-- 各种导入方式都在 VM 页显示环境、代理绑定、授权状态、载荷版本和可读取的数据。「刷新数据」经绑定代理读取 Google 响应：OAuth 按可用权限读取账号、项目、订阅、模型、配额及 Credits，API Key 读取模型。展开 OAuth 账号可看共享额度的 5 小时和每周窗口、使用比例、剩余比例和重置时间；共享窗口未返回仍可看逐模型额度。两类读数不叠加，未返回比例不显示为零，旧数据标明读取失败后的快照时间。额度和 Credits 不代表本地调用量或费用。持有 `refresh_token` 的官方 OAuth 环境在过期前支持经绑定代理自动续票；仅含短期 `access_token` 的导入文件或刷新被上游拒绝时仍需重新授权。宿主服务的状态目录不纳入 VM 包或面板备份。
+- **详情 → 测试**：先拉取模型，再选择模型发送单条纯文本测试。OAuth 使用隔离的官方 `agy models` 发现模型；推理时复用或自动预热该环境的 CRAGGemini 常驻进程池（同一私有 HOME 与绑定代理命名空间内的 `craggemini --pool-size` 及各槽位 `agy` 实例），经 `LD_PRELOAD` 原生输入桥接收请求并返回 Gemini SSE。请求只用当前账号及绑定代理，不切换账号、不回落直连。测试不计入 vm2api 密钥扣费，但可能消耗 Google 侧用量。
+- 各种导入方式都在 VM 页显示环境、代理绑定、授权状态、载荷版本和可读取的数据。「刷新数据」经绑定代理读取 Google 响应：OAuth 按可用权限读取账号、项目、订阅、模型、配额及 Credits。展开 OAuth 账号可看共享额度的 5 小时和每周窗口、使用比例、剩余比例和重置时间；共享窗口未返回仍可看逐模型额度。两类读数不叠加，未返回比例不显示为零，旧数据标明读取失败后的快照时间。额度和 Credits 不代表本地调用量或费用。持有 `refresh_token` 的官方 OAuth 环境在过期前支持经绑定代理自动续票；仅含短期 `access_token` 的导入文件或刷新被上游拒绝时仍需重新授权。宿主服务的状态目录不纳入 VM 包或面板备份。
 - OAuth 授权、拉取模型和推理是不同检查。Google 若拒绝当前账号的地区或资格，测试与网关会按上游诊断返回 `gemini_location_unsupported`、`gemini_account_verification_required` 或 `gemini_account_ineligible`，不会触发自动换号或换代理；不要把有模型列表当作推理就绪。
 - 可使用非 root 账号运行 `bash test/deploy/gemini-host-egress-smoke.sh /absolute/path/kin-egress`，在一次性 Linux 命名空间用 `iptables` 模拟 Docker 的默认转发丢弃策略，检查选定 SOCKS5 的透明转发、转发器退出后失败和网络清理。该测试不访问 Google 或主机代理池。
 - 有签名产物时，可在带 Python 的一次性 Linux amd64 容器内以 root 运行 `bash test/deploy/gemini-host-install-smoke.sh /path/to/signed-payload /path/to/public-key`。断网烟测覆盖验签、传统手工安装、默认预装后锁定、拒绝无效兑换码和激活重启持久化。
@@ -41,7 +41,7 @@ Linux amd64 的 vm2api 支持使用运营者自行保管的本地签名载荷准
 
 ## 使用专用密钥调度
 
-激活内核后，用 Gemini API Key 或通过官方 CLI 完成 Google OAuth，再在账号「详情 → 测试」拉取模型并试聊。用账号文件导入的短期凭据只能查看已验证的账号数据，不能调度推理；需完成官方 CLI OAuth 后再拉取模型。
+激活内核后，通过官方 CLI 完成 Google OAuth，再在账号「详情 → 测试」拉取模型并试聊。用账号文件导入的短期凭据只能查看已验证的账号数据，不能调度推理；需完成官方 CLI OAuth 后再拉取模型。
 
 管理员创建的 Gemini 专用密钥可以通过 `GET /v1/models` 与 `GET /v1beta/models` 查询模型，并使用已授权且已拉取该模型的 Google OAuth 环境。协议入口包括 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages、Google `generateContent` / `streamGenerateContent`，以及兼容旧客户端的 `/v1/gemini/sessions/:id`。其中 Google Gemini 在策略与公开目录中统一抽象为基础模型 ID（不公开 `-(minimal|low|medium|high|xhigh)` 分档后缀；第三方 Antigravity 发现模型如 `ag-*` 仍保留原名独立分组），`/v1/models` 同步附带 Anthropic 对齐的 `capabilities.thinking` / `capabilities.effort` / `supported_efforts` 与上限字段，缺省思考等级为 `medium`（若模型无 `medium` 档则取其支持的最低档，档位为空时回落 `medium`；图像等非思考模型为关闭）。调用方直接传基础模型 ID 与 `thinkingLevel` / `reasoning_effort` / `output_config.effort`（旧分档 ID 仍做兼容解析）。
 
@@ -85,7 +85,7 @@ OAuth 环境仍由 Gemini host 管理 token、HOME 和代理绑定；请求进�
 
 ## 协议适配与原生边界
 
-Antigravity 每个环境同一时间只允许一个活跃回合。使用共享 Redis 的网关还会协调共用资源的回合；已配置的 Redis 不可用时不会回退到进程内互斥。客户端断开后，只有确认取消成功才立即释放资源，未确认时等待租约过期。Google Direct API Key 仍使用配置的并发上限。
+Antigravity 每个环境同一时间只允许一个活跃回合。使用共享 Redis 的网关还会协调共用资源的回合；已配置的 Redis 不可用时不会回退到进程内互斥。客户端断开后，只有确认取消成功才立即释放资源，未确认时等待租约过期。
 
 | 设计项     | vm2api 行为                                                                                                          |
 | ---------- | -------------------------------------------------------------------------------------------------------------------- |
@@ -124,7 +124,7 @@ Antigravity 每个环境同一时间只允许一个活跃回合。使用共享 R
 
 账号状态不再把「已保存授权」或「已发现模型」等同于实测可用。卡片、机架、表格、汇总与筛选使用同一口径：
 
-- **授权**：区分未授权、等待授权、官方 Google 授权、已导入 OAuth 凭据、已配置 API Key、需重新授权和停用。导入凭据不等于该环境完成了官方 CLI 授权；对应的原生终端和模型/试聊动作需先完成官方授权。
+- **授权**：区分未授权、等待授权、官方 Google 授权、已导入 OAuth 凭据、需重新授权和停用；旧的 API Key 环境只显示“已停用，请改用 API 渠道”。导入凭据不等于该环境完成了官方 CLI 授权；对应的原生终端和模型/试聊动作需先完成官方授权。
 - **模型与候选条件**：单列模型是否已拉取、是否有可调用模型，以及代理、载荷、激活和宿主工具等已知阻断。候选条件通过不等于已经得到真实回答。
 - **最近宿主推理**：只根据已执行回合记录展示未验证、进行中、最近成功、最近失败或已取消，附模型和时间。失败按已知错误区分宿主、代理、地区资格、额度、授权等；未知原因不猜测，也不直接把凭据判为失效。
 - **公共 API**：宿主回合成功不等于公共 API 的鉴权、模型映射、调度和协议适配已通过端到端验收。Gemini 的待验证、宿主成功、宿主失败分别分组，不混入普通槽位的「在池/可用」计数。

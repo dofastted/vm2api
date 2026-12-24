@@ -179,7 +179,7 @@ export function slotMenuGroups(
     const authorized = env.auth_state === 'authorized'
     groups = [
       [
-        test,
+        oauth ? test : null,
         stats,
         {
           key: 'detail',
@@ -208,7 +208,7 @@ export function slotMenuGroups(
             }
           : null,
         pack,
-        actions.probeGeminiUsage
+        oauth && actions.probeGeminiUsage
           ? {
               key: 'usage',
               label: '探测额度 (agy /usage)',
@@ -221,17 +221,19 @@ export function slotMenuGroups(
               run: () => actions.probeGeminiUsage?.(vm),
             }
           : null,
-        {
-          key: 'refresh',
-          label: '刷新数据',
-          icon: RefreshCw,
-          disabled:
-            !(authorized || env.auth_state === 'reauth_required') ||
-            !proxyReady ||
-            actions.refreshingId === vm.id,
-          run: () => actions.refreshToken(vm),
-        },
-        actions.pullModels
+        oauth
+          ? {
+              key: 'refresh',
+              label: '刷新数据',
+              icon: RefreshCw,
+              disabled:
+                !(authorized || env.auth_state === 'reauth_required') ||
+                !proxyReady ||
+                actions.refreshingId === vm.id,
+              run: () => actions.refreshToken(vm),
+            }
+          : null,
+        oauth && actions.pullModels
           ? {
               key: 'models',
               label: '拉取模型',
@@ -244,7 +246,7 @@ export function slotMenuGroups(
         ...ownerItems(vm, actions, admin),
       ],
       [
-        actions.enableGemini && env.auth_state === 'disabled'
+        oauth && actions.enableGemini && env.auth_state === 'disabled'
           ? {
               key: 'enable',
               label: '启用',

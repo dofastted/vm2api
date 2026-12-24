@@ -493,9 +493,13 @@ test('VM details separate official pool utilization, absent values and unavailab
   expect(html).toContain('本地逐回合用量尚不可用')
 })
 
-test('Gemini API key does not claim to expose Antigravity subscription quota', () => {
-  const html = showGemini(true, 'vm', 'api_key')
-  expect(html).toContain('Gemini API Key 不提供 Antigravity 订阅额度')
+test('retired Gemini API key environment can only be inspected, exported and deleted', () => {
+  const html = showGemini(true, 'vm', 'api_key', {}, 'admin')
+  expect(html).toContain('已停用，请改用 API 渠道')
+  expect(html).toContain('导出完整包')
+  expect(html).toContain('删除')
+  expect(html).not.toContain('刷新数据')
+  expect(html).not.toContain('下载原始 JSON')
   expect(html).not.toContain('已用 0%')
 })
 
