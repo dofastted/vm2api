@@ -13,6 +13,7 @@ import {
   clusterLocalQueryOptions,
   clusterNodesQueryOptions,
 } from '@/features/cluster/queries'
+import { JumpBar } from '@/features/mobile/jump-bar'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { CreateDialog } from './create-dialog'
 import { DetailDialog } from './detail-dialog'
@@ -153,12 +154,22 @@ export function MachinesPage() {
       }
     >
       <div className='machines space-y-5'>
-        <HostStrip
-          hosts={hosts}
-          counts={Object.fromEntries(
-            hosts.map((h, i) => [h.id, lists[i].data?.machines.length ?? 0])
-          )}
-        />
+        {rows.length ? (
+          <JumpBar
+            items={[
+              { id: 'jump-hosts', label: '宿主机' },
+              { id: 'jump-machines', label: `机器 ${rows.length}` },
+            ]}
+          />
+        ) : null}
+        <div id='jump-hosts'>
+          <HostStrip
+            hosts={hosts}
+            counts={Object.fromEntries(
+              hosts.map((h, i) => [h.id, lists[i].data?.machines.length ?? 0])
+            )}
+          />
+        </div>
         {errors.map(({ host, message }) => (
           <Alert key={host.id} variant='destructive'>
             <AlertTitle>读不到{host.name}上的机器</AlertTitle>
@@ -168,15 +179,19 @@ export function MachinesPage() {
           </Alert>
         ))}
         {rows.length || createJobs.length ? (
-          <MachineList
-            rows={rows}
-            creating={createJobs}
-            showHost={hosts.length > 1}
-            onOpen={(row) => setOpenId(row.machine.id)}
-            onStart={(row) => act(row, 'start')}
-            onStop={(row) => setConfirm({ action: 'stop', row })}
-            onDismiss={(host, job) => void run(host, dismissJob(host, job.id))}
-          />
+          <div id='jump-machines'>
+            <MachineList
+              rows={rows}
+              creating={createJobs}
+              showHost={hosts.length > 1}
+              onOpen={(row) => setOpenId(row.machine.id)}
+              onStart={(row) => act(row, 'start')}
+              onStop={(row) => setConfirm({ action: 'stop', row })}
+              onDismiss={(host, job) =>
+                void run(host, dismissJob(host, job.id))
+              }
+            />
+          </div>
         ) : loading ? (
           <div className='space-y-2' aria-busy='true'>
             <Skeleton className='h-16 w-full' />
