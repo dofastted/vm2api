@@ -76,7 +76,7 @@ export function VmResetDialog({
         target ? (
           <>
             <SlotTargetHead target={target} showSlotCode={showSlotCode} />
-            <p className='mt-2'>换用当前 kernel、cli-node 与 Go 遥测容器。</p>
+            <p className='mt-2'>换用当前 kernel 与 cli-node 重建容器。</p>
           </>
         ) : (
           ''

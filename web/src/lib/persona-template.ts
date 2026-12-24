@@ -1,9 +1,9 @@
 /**
- * JSONL persona / overlay 模板 —— 逐条镜像 gateway
- * `src/lib/identity/persona-template.mjs`。
+ * JSONL persona / overlay 模板 —— 与后端的校验规则
+ * （`vm2-panel/src/routing/validate.rs`）逐条对应。
  *
  * 这里的默认模板、上限常量、占位符白名单、校验文案都是**契约副本**：
- * 抄错不会报错，只会静默产生错误的出站身份。改动前先比对 gateway 源码。
+ * 抄错不会报错，只会静默产生错误的出站身份。改动前先比对后端源码。
  *
  * 出站渲染逻辑（previewSystemBlocks / renderOverlayTemplate）在前端只用于
  * 「仅预览」，不参与任何请求。

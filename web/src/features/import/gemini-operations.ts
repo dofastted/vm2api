@@ -109,7 +109,7 @@ export function isGeminiProxy(
     .toLowerCase()
   const targetOwner = options?.ownerUserId?.trim() || null
   const proxyOwner = proxy.owner_user_id?.trim() || null
-  // Mirror `src/lib/gemini/routes.mjs` (`proxyFor`):
+  // Mirror `vm2-gemini-admin/src/envview.rs` (`proxy_for`):
   // - Platform Gemini environments (`targetOwner == null`) may only use platform proxies.
   // - Tenant-owned Gemini environments may use platform proxies OR their own tenant proxies.
   const ownerAllowed = targetOwner
