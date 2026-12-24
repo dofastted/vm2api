@@ -1168,6 +1168,65 @@ cmd_upgrade
             self.assertRegex(env_text, r"REDIS_PASSWORD=[0-9a-f]{48}\n")
 
 
+class MigrateScriptVersionTests(unittest.TestCase):
+    """Releases up to v2.0.253 migrate with their own script; the current one cannot."""
+
+    def run_ensure(self, target: str, installed: str | None) -> tuple[subprocess.CompletedProcess, str, str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "app"
+            (root / "deploy").mkdir(parents=True)
+            # A newer installer run from a local file, with the script of its own release beside it.
+            local = Path(tmp) / "local" / "deploy"
+            local.mkdir(parents=True)
+            (local / "replace-db-to-pg.sh").write_text("# beside the installer\n", encoding="utf-8")
+            script = root / "deploy" / "replace-db-to-pg.sh"
+            if installed is not None:
+                script.write_text(installed, encoding="utf-8")
+            log = Path(tmp) / "fetch.log"
+            (local / "harness.sh").write_text(
+                DEFINITIONS
+                + f"""
+INSTALL_DIR="{root}"
+TARGET_VERSION="{target}"
+fetch_file() {{ echo "$1 $2" >> "{log}"; echo "# fetched $1" > "$3"; }}
+ensure_migrate_script
+""",
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                ["bash", str(local / "harness.sh")], capture_output=True, text=True, timeout=15
+            )
+            return (
+                res,
+                script.read_text(encoding="utf-8") if script.exists() else "",
+                log.read_text(encoding="utf-8") if log.exists() else "",
+            )
+
+    def test_old_target_keeps_the_target_releases_script(self):
+        own = "verify_pg_migrator_ready() { :; }\n"
+        for target in ("v2.0.251", "v2.0.253"):
+            with self.subTest(target=target):
+                res, script, fetched = self.run_ensure(target, own)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(script, own)
+                self.assertEqual(fetched, "")
+
+    def test_old_target_downloads_its_script_over_one_that_cannot_migrate(self):
+        for installed in (None, "# current release, cannot migrate\n"):
+            with self.subTest(installed=installed):
+                res, script, fetched = self.run_ensure("v2.0.251", installed)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(fetched, "v2.0.251 deploy/replace-db-to-pg.sh\n")
+                self.assertEqual(script, "# fetched v2.0.251\n")
+
+    def test_current_and_unversioned_runs_take_the_script_beside_the_installer(self):
+        for target in ("", "v2.0.254"):
+            with self.subTest(target=target):
+                res, script, _ = self.run_ensure(target, "verify_pg_migrator_ready() { :; }\n")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(script, "# beside the installer\n")
+
+
 ROLLBACK_DEFINITIONS = REPLACE_PG.read_text().split('\nif [ "$DO_STATUS" = 1 ]; then\n')[0]
 ROLLBACK_STUBS = """
 ORIGINAL_STOP="$(declare -f stop_control_plane)"
