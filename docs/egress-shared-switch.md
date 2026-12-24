@@ -106,7 +106,7 @@ node scripts/egress-switch-mode.mjs to-per-vm --vm=vm-01 --root=/opt/vm2api --ap
 
 ## 已知边界
 
-- **amd64 的 `kin-egress` 不是从源码编出来的**：`release.yml` 只在 ARM64 分支编 `worker/`；amd64 的 Go helper 来自 `deploy/payload.json` pin 的产物（`node scripts/fetch-payload.mjs`）。所以改了 `worker/internal/egress/` 的代码**并不会进 amd64 二进制**——必须另编产物、发 payload 组件 release、`fetch-payload.mjs --pin <TAG>` 重算清单，才会随下一次发版落到主机。2026-11-20 第一次实机折叠就是栽在这里：源码正确、helper 却报 `unsupported proxy scheme ""`。判断方法：
+- **amd64 的 `kin-egress` 不随版本编译**：它来自 `deploy/payload.json` pin 的产物（`node scripts/fetch-payload.mjs`），现在装的是某个版本的 Rust `kin-proxy`。改了出口代理代码后，Google 宿主和从安装包取这份文件的节点不会自动跟上——要发新的 payload 组件 release，用 `fetch-payload.mjs --pin <TAG>` 重算清单，才会随下一次发版落到主机。2026-11-20 第一次实机折叠就是栽在旧产物上：源码正确、helper 却报 `unsupported proxy scheme ""`。判断方法：
   ```bash
   strings -a /opt/vm2api/bin/kin-egress | grep -c 'no route for source'   # 0 = 旧产物
   ```
