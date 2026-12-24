@@ -1,6 +1,6 @@
-use super::fixtures::TempDir;
 use super::fixtures::http::resp_json_and_status;
 use super::fixtures::pg::{TestPg, seed_e2e_pg};
+use super::fixtures::{TempDir, wait_for_fresh_rpm_window};
 use axum::Json;
 use axum::Router;
 use axum::body::Body;
@@ -584,6 +584,7 @@ pub(crate) async fn p2_key_gates_guards_and_warmup_intercept_e2e() {
     assert_eq!(v_q2["error"]["code"], "api_key_quota_exhausted");
 
     // 5) `rpm = 2` sliding/window gate: 1st & 2nd OK, 3rd 429 `api_key_rate_limit` + `Retry-After`
+    wait_for_fresh_rpm_window().await;
     for i in 0..3 {
         let (st_r, ra_r, v_r) = resp_json_and_status(
             app.clone()
@@ -1709,6 +1710,7 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
         Some(wired.dataplane.clone()),
     ));
     // Read-only `/v1/models` and `/v1/usage` must peek RPM without burning `raw_rpm1`'s 1/min slot.
+    wait_for_fresh_rpm_window().await;
     for uri in ["/v1/models", "/v1/usage?platform=openai"] {
         let (st_ro, _, _) = resp_json_and_status(
             app_rpm
