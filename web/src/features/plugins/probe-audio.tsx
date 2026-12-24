@@ -4,16 +4,6 @@ import type { PluginDetail, ProbeAudioKind } from '@/types/panel-plugins'
 import { Play, Save, Trash2, Upload } from 'lucide-react'
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -27,6 +17,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import { Textarea } from '@/components/ui/textarea'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import {
   deletePluginAudio,
   pluginAudioQueryOptions,
@@ -149,6 +140,7 @@ export function ProbeAudioPanel({ plugin }: { plugin: PluginDetail }) {
   const deleteMutation = useMutation({
     mutationFn: () => deletePluginAudio(plugin.id),
     onSuccess: (updated) => {
+      setConfirmDelete(false)
       apply(updated)
       clearForm()
       setPicked(null)
@@ -329,37 +321,33 @@ export function ProbeAudioPanel({ plugin }: { plugin: PluginDetail }) {
             {custom ? (
               <Button
                 size='sm'
-                variant='outline'
+                variant='destructive-outline'
                 className='h-11 xl:h-8'
                 loading={deleteMutation.isPending}
                 onClick={() => setConfirmDelete(true)}
               >
                 <Trash2 className='size-3.5' />
-                删除
+                删除音频
               </Button>
             ) : null}
           </div>
         </fieldset>
       </CardContent>
 
-      <AlertDialog open={confirmDelete} onOpenChange={setConfirmDelete}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>删除自定义音频？</AlertDialogTitle>
-            <AlertDialogDescription>
-              {saved === 'custom'
-                ? '它正在使用中。删除后检测改回「数字」。'
-                : '删除后需要重新上传才能使用。'}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>取消</AlertDialogCancel>
-            <AlertDialogAction onClick={() => deleteMutation.mutate()}>
-              删除
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmDialog
+        open={confirmDelete}
+        onOpenChange={setConfirmDelete}
+        title='删除自定义音频？'
+        desc={
+          saved === 'custom'
+            ? '它正在使用中。删除后检测改回「数字」。'
+            : '删除后需要重新上传才能使用。'
+        }
+        confirmText='删除音频'
+        destructive
+        isLoading={deleteMutation.isPending}
+        handleConfirm={() => deleteMutation.mutate()}
+      />
     </Card>
   )
 }
