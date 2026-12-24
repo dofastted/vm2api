@@ -23,14 +23,14 @@ use vm2_jscompat::string::{self, JsString};
 use crate::config::Mode;
 use crate::error::TranslationError;
 use crate::protect;
-use crate::quantities::compare_quantities;
+use crate::quantities::{compare_quantities, digits_accounted_for};
 
 /// Every candidate together.
 const MAX_INPUT: usize = 256_000;
 /// One provider request when the caller does not split.
 const MAX_UNSPLIT: usize = 64_000;
 /// A tool result body longer than this is not inspected as an answer.
-const MAX_ANSWER: usize = 32_000;
+pub(crate) const MAX_ANSWER: usize = 32_000;
 const ANSWER_TOOL: &str = "AskUserQuestion";
 const OPEN: u16 = 0x27E6; // ⟦
 const CLOSE: u16 = 0x27E7; // ⟧
@@ -256,7 +256,7 @@ fn fresh_id() -> JsString {
 /// A text block the gateway may rewrite: no signature, no read-only asset, no system context.
 /// `<system-reminder>` blocks (with or without an id) are machine envelopes, not user input —
 /// their text never goes to the provider.
-fn is_text_slot(item: &FlatItem) -> bool {
+pub(crate) fn is_text_slot(item: &FlatItem) -> bool {
     matches!(
         item.block,
         FlatBlock::Text {
@@ -396,6 +396,15 @@ fn saved_marker(saved: &[JsString], text: &[u16], m: &Match) -> Option<JsString>
 
 /// `preparePrompt`: mask what must survive and select the translatable parts of the current turn.
 pub fn prepare(items: &[FlatItem], opts: &Options) -> Result<Current, TranslationError> {
+    prepare_except(items, opts, &[])
+}
+
+/// [`prepare`], leaving out the items in `done`: they already carry their translation.
+pub fn prepare_except(
+    items: &[FlatItem],
+    opts: &Options,
+    done: &[usize],
+) -> Result<Current, TranslationError> {
     let turn = last_run(items);
     let texts: Vec<(usize, JsString)> = match turn {
         Some(t) if t.role == FlatRole::User => items[t.start..t.end]
@@ -403,14 +412,16 @@ pub fn prepare(items: &[FlatItem], opts: &Options) -> Result<Current, Translatio
             .enumerate()
             .filter(|(_, it)| is_text_slot(it))
             .map(|(offset, it)| (t.start + offset, string::w(text_of(it))))
+            .filter(|(item, _)| !done.contains(item))
             .collect(),
         _ => Vec::new(),
     };
-    let typed = if opts.answers {
+    let mut typed = if opts.answers {
         typed_answers(items)
     } else {
         Vec::new()
     };
+    typed.retain(|answer| !done.contains(&answer.item));
     if texts.is_empty() && typed.is_empty() {
         let continues_tool = turn.is_some_and(|t| {
             items[t.start..t.end]
@@ -584,6 +595,7 @@ impl Prepared {
             legacy_block: None,
         };
         let mut restored = Restored::default();
+        let mut accounted = true;
         for (i, part) in parts.iter().enumerate() {
             let before = self.inputs[i].as_slice();
             let plain = self.marker.replace(part, &[]);
@@ -611,8 +623,9 @@ impl Prepared {
             if negation_dropped {
                 return Err(TranslationError::invalid("translation_negation"));
             }
-            let legacy =
-                protect::digits(&plain) == protect::digits(&self.marker.replace(before, &[]));
+            let source = self.marker.replace(before, &[]);
+            let legacy = protect::digits(&plain) == protect::digits(&source);
+            accounted &= legacy || digits_accounted_for(&source, &plain);
             numbers.legacy &= legacy;
             if compare {
                 let source = self.spans(before);
@@ -668,7 +681,8 @@ impl Prepared {
                 numbers.reason.unwrap_or("translation_unknown"),
             ));
         }
-        if validator != Validator::V2 && !numbers.legacy {
+        // `三` may come back as `3`: a digit the source spells out is not a changed number.
+        if validator != Validator::V2 && !accounted {
             return Err(TranslationError::invalid(
                 numbers.reason.unwrap_or("translation_number_format"),
             ));
@@ -1151,6 +1165,37 @@ mod tests {
             panic!("the prose must translate");
         };
         assert!(!sent.contains("内部"));
+    }
+
+    #[test]
+    fn a_number_word_may_return_as_a_digit_but_never_as_another_number() {
+        let check = |source: &str, answer: &str| {
+            let items = conversation(vec![FlatItem::user_text(2, source)]);
+            run(&items, Mode::ZhEn, |_| answer.to_owned()).is_ok()
+        };
+        for (source, answer) in [
+            ("看看这三个文件", "Look at these 3 files"),
+            ("比较第2步和第十步", "Compare step 2 and step 10"),
+            (
+                "做两件事：先查 1，再查 2",
+                "Do 2 things: check 1, then check 2",
+            ),
+            ("导出三万行", "Export 30,000 rows"),
+            ("二〇二六年的数据", "Data of 2026"),
+            ("导出两百零五行", "Export 205 rows"),
+        ] {
+            assert!(check(source, answer), "{source} / {answer}");
+        }
+        for (source, answer) in [
+            ("看看这三个文件", "Look at these 5 files"),
+            ("重试 3 次", "Retry 5 times"),
+            ("重试 3 次，等 5 秒", "Wait 5 seconds, retry 3 times"),
+            ("重试 3 次", "Retry"),
+            ("看看文件", "Look at 2 files"),
+            ("看看这三个文件", "Look at these 3 files and 3 more"),
+        ] {
+            assert!(!check(source, answer), "{source} / {answer}");
+        }
     }
 
     #[test]

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Offline native CLI regression. Run in a disposable --network none container."""
+import argparse
 import concurrent.futures
 import http.client
 import http.server
@@ -16,6 +17,10 @@ import time
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--amd64', action='store_true',
+                        help='exercise a single 30 MB request on the x86 wrap template without the ARM overlay')
+    args = parser.parse_args()
     cancelled_upstream = threading.Event()
 
     class Mock(http.server.BaseHTTPRequestHandler):
@@ -54,8 +59,9 @@ def main():
         home = root / 'home'
         kin = home / '.kin'
         shutil.copytree(template, kin)
-        shutil.copy2(native / 'cli-node', kin / 'cli-node')
-        shutil.copytree(native / 'glibc239/arm64', kin / 'glibc239/arm64')
+        if not args.amd64:
+            shutil.copy2(native / 'cli-node', kin / 'cli-node')
+            shutil.copytree(native / 'glibc239/arm64', kin / 'glibc239/arm64')
         (home / '.claude').mkdir()
         credentials = root / 'credentials.json'
         credentials.write_text(json.dumps({'anthropicApiKey': {'apiKey': 'offline-fixture-key'}}))
@@ -123,9 +129,11 @@ def main():
                     break
                 time.sleep(1)
             assert ready, 'kernel did not become ready'
-            results = [send('single-'+str(size), size) for size in (1024, 15*1024*1024, 32*1024*1024)]
-            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-                results += list(pool.map(lambda i: send('parallel-'+str(i), 15*1024*1024), range(4)))
+            sizes = (1024, 30_000_000) if args.amd64 else (1024, 15*1024*1024, 32*1024*1024)
+            results = [send('single-'+str(size), size) for size in sizes]
+            if not args.amd64:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                    results += list(pool.map(lambda i: send('parallel-'+str(i), 15*1024*1024), range(4)))
             assert all(r['status'] == 200 and r['complete'] and not r['kernel_unavailable'] for r in results), results
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
                 pending = pool.submit(send, 'cancel-probe', 11, 'cancel-test')
