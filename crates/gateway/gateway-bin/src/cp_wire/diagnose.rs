@@ -26,6 +26,8 @@ pub struct Facts {
     /// The exit's helper (`egressListening(projectRoot, proxy.id)`: `{ ok, reason, pending }`), or
     /// the local row's masquerade network (`localEgressStatus(proxy)`: `{ ok }` / null).
     pub egress: Value,
+    /// File name of the resolved exit helper program (`kin-proxy`, or Go `kin-egress`).
+    pub egress_bin: String,
     /// `inspectSlotContainer(vm)` (`{ exists, running, restarting, restart_count, status,
     /// exit_code, oom_killed, error, finished_at, log_tail }`).
     pub container: Value,
@@ -437,7 +439,7 @@ pub fn egress_check(vm: &Value, f: &Facts, ipv6_enabled: bool) -> Value {
             LABEL,
             "ok",
             None,
-            format!("出口桥 kin-egress 运行中（{pid}）"),
+            format!("出口桥 {} 运行中（{pid}）", f.egress_bin),
             None,
         );
     }
@@ -454,7 +456,7 @@ pub fn egress_check(vm: &Value, f: &Facts, ipv6_enabled: bool) -> Value {
         LABEL,
         "error",
         Some("egress_down"),
-        format!("本机出口桥 kin-egress {why}（{pid}）"),
+        format!("本机出口桥 {} {why}（{pid}）", f.egress_bin),
         Some(d),
     )
 }
@@ -1127,6 +1129,12 @@ pub async fn diagnose_slot(
     let host_codex = vm2_slot::kind::uses_host_codex_runtime(&js_vm, &host.env);
     let mut f = Facts {
         engine: engine.to_owned(),
+        egress_bin: host
+            .egress
+            .bin
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
         has_credential: vm_has_schedulable_credential(&slots.project_root, vm, now),
         refresh_failed: vm_credential_refresh_failed(vm, now),
         internal,
@@ -1390,6 +1398,24 @@ mod tests {
             false,
         );
         assert_eq!(c["status"], "skip");
+    }
+
+    #[test]
+    fn egress_check_names_the_resolved_helper() {
+        let vm = json!({ "id": "vm-example", "proxy": { "id": "px-example", "url": "socks5://203.0.113.7:1080" } });
+        for egress in [
+            json!({ "ok": true }),
+            json!({ "ok": false, "reason": "not_running" }),
+        ] {
+            let f = Facts {
+                egress,
+                egress_bin: "kin-proxy".into(),
+                ..Default::default()
+            };
+            let c = egress_check(&vm, &f, false);
+            let message = c["message"].as_str().unwrap();
+            assert!(message.contains("出口桥 kin-proxy "), "{message}");
+        }
     }
 
     /// The full document: a per-slot fallback is not the first failure (#4550 repro).
