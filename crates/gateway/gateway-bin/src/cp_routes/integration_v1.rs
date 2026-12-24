@@ -1330,6 +1330,30 @@ enum MatchedRoute {
     },
 }
 
+/// The routes the dispatcher serves: the core table, then those an extension adds under it.
+fn match_route(
+    method: &HttpMethod,
+    path: &str,
+    extension: Option<&dyn IntegrationExt>,
+) -> Option<MatchedRoute> {
+    match_integration_route(method, path).or_else(|| {
+        let rest = path.strip_prefix("/api/integration/v1/")?;
+        let segs = rest.split('/').collect::<Vec<_>>();
+        let route = extension?.match_route(method, &segs)?;
+        if !route.panel_path.starts_with("/api/panel/") || route.scopes.is_empty() {
+            return None;
+        }
+        Some(MatchedRoute::Delegate {
+            scopes: route.scopes,
+            panel_path: route.panel_path,
+            require_proxy_write_when_inline: false,
+            unwrap_item: false,
+            sanitizer: route.sanitizer,
+            projector: None,
+        })
+    })
+}
+
 fn match_integration_route(method: &HttpMethod, pathname: &str) -> Option<MatchedRoute> {
     let sub = pathname.strip_prefix(INTEGRATION_PREFIX)?;
     let sub = if sub.is_empty() { "/" } else { sub };
@@ -3417,22 +3441,7 @@ impl IntegrationRuntime {
     /// Dispatch an `/api/integration/*` request end-to-end.
     pub async fn dispatch(&self, req: Request<Body>) -> Response {
         let budget = ListBudget::new(&WIRE_POOL);
-        let route = match_integration_route(req.method(), req.uri().path()).or_else(|| {
-            let rest = req.uri().path().strip_prefix("/api/integration/v1/")?;
-            let segs = rest.split('/').collect::<Vec<_>>();
-            let route = self.extension.as_ref()?.match_route(req.method(), &segs)?;
-            if !route.panel_path.starts_with("/api/panel/") || route.scopes.is_empty() {
-                return None;
-            }
-            Some(MatchedRoute::Delegate {
-                scopes: route.scopes,
-                panel_path: route.panel_path,
-                require_proxy_write_when_inline: false,
-                unwrap_item: false,
-                sanitizer: route.sanitizer,
-                projector: None,
-            })
-        });
+        let route = match_route(req.method(), req.uri().path(), self.extension.as_deref());
         if req.method() == HttpMethod::GET
             && matches!(&route, Some(MatchedRoute::Delegate {panel_path, ..}) if CACHED_LIST_PATHS.contains(&panel_path.as_str()))
         {
