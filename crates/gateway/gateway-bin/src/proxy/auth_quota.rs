@@ -841,7 +841,7 @@ pub(crate) async fn acquire_key_and_user_conc_or_429(
                 i64::from(base_max),
                 None,
                 None,
-                current_time_ms() as u64,
+                current_time_ms(),
             )
             .map(|c| c.clamp(1, u32::MAX as i64) as u32)
             .unwrap_or(base_max)
