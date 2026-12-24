@@ -2307,10 +2307,12 @@ pub(super) fn is_advisor_tool_result_unprocessable_400(
 }
 
 pub(super) fn is_invalid_thinking_signature_400(status: StatusCode, body_text: &str) -> bool {
+    // Anthropic backticks `signature` and `thinking`. A thinking block bound to a different
+    // conversation opens with the same sentence and is not this fault.
+    let lower = body_text.to_ascii_lowercase().replace('`', "");
     status == StatusCode::BAD_REQUEST
-        && body_text
-            .to_ascii_lowercase()
-            .contains("invalid signature in thinking")
+        && lower.contains("invalid signature in thinking")
+        && !lower.contains("bound to a different conversation")
 }
 
 #[cfg(test)]
