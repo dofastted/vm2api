@@ -78,6 +78,7 @@ function Listen({
     <Button
       size='sm'
       variant='outline'
+      className='h-11 xl:h-8'
       aria-label={clip.isError ? undefined : label}
       loading={wanted && clip.isFetching}
       onClick={() => {
@@ -220,13 +221,16 @@ export function ProbeAudioPanel({ plugin }: { plugin: PluginDetail }) {
                     'border-select-border bg-select-surface'
                 )}
               >
-                <div className='flex items-center gap-2'>
+                <div className='flex min-h-11 items-center gap-2 xl:min-h-0'>
                   <RadioGroupItem
                     id={id}
                     value={o.value}
                     disabled={unavailable}
                   />
-                  <Label htmlFor={id} className='flex-1 cursor-pointer'>
+                  <Label
+                    htmlFor={id}
+                    className='flex-1 cursor-pointer self-stretch'
+                  >
                     {o.title}
                   </Label>
                   {saved === o.value ? <Badge>使用中</Badge> : null}
@@ -258,6 +262,7 @@ export function ProbeAudioPanel({ plugin }: { plugin: PluginDetail }) {
 
         <Button
           size='sm'
+          className='h-11 xl:h-8'
           disabled={selected === saved}
           loading={selectMutation.isPending}
           onClick={() => selectMutation.mutate(selected)}
@@ -278,6 +283,7 @@ export function ProbeAudioPanel({ plugin }: { plugin: PluginDetail }) {
                 id='probe-audio-file'
                 type='file'
                 accept='.wav,audio/wav'
+                className='h-11 xl:h-9'
                 onChange={(e) => setFile(e.target.files?.[0] ?? null)}
               />
               <p className='text-[11px] text-muted-foreground'>
@@ -288,6 +294,7 @@ export function ProbeAudioPanel({ plugin }: { plugin: PluginDetail }) {
               <Label htmlFor='probe-audio-answer'>正确答案</Label>
               <Input
                 id='probe-audio-answer'
+                className='h-11 xl:h-9'
                 maxLength={500}
                 value={answer}
                 onChange={(e) => setAnswerDraft(e.target.value)}
@@ -311,6 +318,7 @@ export function ProbeAudioPanel({ plugin }: { plugin: PluginDetail }) {
             <Button
               size='sm'
               variant='outline'
+              className='h-11 xl:h-8'
               loading={uploadMutation.isPending}
               disabled={!file && answerDraft === null && promptDraft === null}
               onClick={submitUpload}
@@ -322,6 +330,7 @@ export function ProbeAudioPanel({ plugin }: { plugin: PluginDetail }) {
               <Button
                 size='sm'
                 variant='outline'
+                className='h-11 xl:h-8'
                 loading={deleteMutation.isPending}
                 onClick={() => setConfirmDelete(true)}
               >
