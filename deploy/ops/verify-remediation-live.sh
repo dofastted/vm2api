@@ -17,7 +17,7 @@ PG_DB="${VM2API_PG_DB:-vm2api}"
 if [[ -z "$API_KEY" ]]; then
   for c in vm2api-blue vm2api-green vm2api; do
     if docker ps --format '{{.Names}}' | grep -qx "$c"; then
-      API_KEY=$(docker exec "$c" printenv API_KEY 2>/dev/null || true)
+      API_KEY=$(docker exec "$c" printenv VM2API_API_KEY 2>/dev/null || docker exec "$c" printenv API_KEY 2>/dev/null || true)
       [[ -n "$API_KEY" ]] && break
     fi
   done
