@@ -33,6 +33,13 @@ pub(super) struct UnifiedSchedulerIdentityResolution {
     pub(super) is_auxiliary_or_side_call: bool,
 }
 
+/// Background prompt a verified Claude Code sends by itself; its refusal must not be written back.
+pub(super) fn is_verified_client_background(body: &Value, verified: bool) -> bool {
+    verified
+        && (agent_summary::is_action_summary(body)
+            || gateway_risk::vm2_engine::client_background_template_of_json(body).is_some())
+}
+
 pub(super) fn resolve_unified_scheduler_identity(
     ctx: &UnifiedRequestContext,
     facts: &gateway_ir::RoutingFacts,

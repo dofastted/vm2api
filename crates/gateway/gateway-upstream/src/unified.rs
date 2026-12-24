@@ -320,12 +320,13 @@ use request_prep::{
     apply_pool_prompt_policy_to_draft, build_health_probe_target, draft_has_video,
     eager_tool_streaming_enabled, effective_api_direct_cache_ttl, effective_target_model_family,
     estimate_anthropic_large_cold, estimate_value_tokens, extract_inbound_parent_session_id,
-    gemini_attempt_is_zero_mode, inbound_body_has_tools, pool_chain_supports_model_family,
-    populate_acp_extra_fields, proto_to_ir_cache_ttl, resolve_continuing_node_keys_for_family,
-    resolve_effective_prompt_mask_enabled, resolve_gemini_target_channel_plan,
-    resolve_pinned_node_key, resolve_proto_cache_ttl, resolve_risk_session_id,
-    resolve_slot_prompt_flags, resolve_target_channel, resolve_unified_scheduler_identity,
-    run_sanitizer_with_prefix_cache, third_party_request_has_zero_cache_signals,
+    gemini_attempt_is_zero_mode, inbound_body_has_tools, is_verified_client_background,
+    pool_chain_supports_model_family, populate_acp_extra_fields, proto_to_ir_cache_ttl,
+    resolve_continuing_node_keys_for_family, resolve_effective_prompt_mask_enabled,
+    resolve_gemini_target_channel_plan, resolve_pinned_node_key, resolve_proto_cache_ttl,
+    resolve_risk_session_id, resolve_slot_prompt_flags, resolve_target_channel,
+    resolve_unified_scheduler_identity, run_sanitizer_with_prefix_cache,
+    third_party_request_has_zero_cache_signals,
 };
 pub(crate) use request_prep::{
     codex_kernel_options_from_routing, collect_model_gated_nodes_for_request,
@@ -676,10 +677,11 @@ impl FailoverRunner {
             pre_dispatch::PreDispatchGateOutcome::ShortCircuit(outcome) => return Ok(outcome),
             pre_dispatch::PreDispatchGateOutcome::Continue(ready) => *ready,
         };
-        let is_client_background = facts.client_origin.is_verified_official_cc()
-            && gateway_risk::vm2_engine::client_background_template_of_json(inbound_body_json)
-                .is_some();
-        let exempt_refusal_writeback = is_auto_mode_classifier || is_client_background;
+        let exempt_refusal_writeback = is_auto_mode_classifier
+            || is_verified_client_background(
+                inbound_body_json,
+                facts.client_origin.is_verified_official_cc(),
+            );
         tracing::debug!(target: "gateway_dispatch::gated", request_id = %ctx.request_id);
 
         // Lives until this function returns; streaming tasks keep it through `inflight_token`.

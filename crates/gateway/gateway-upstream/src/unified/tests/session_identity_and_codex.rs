@@ -113,6 +113,11 @@ Bad (branch name): "Analyzed adam/background-summary branch diff""#;
         {"type":"text","text":previous},
         {"type":"text","text":"<total_tokens>12 tokens left</total_tokens>"}
     ]);
+    // The same complete template is what exempts a refusal from being written back.
+    for body in [&transcript, &reminder, &tool_history] {
+        assert!(request_prep::is_verified_client_background(body, true));
+        assert!(!request_prep::is_verified_client_background(body, false));
+    }
     // With client restrictions off the legacy verifier can miss a beta-less
     // label. Use the parsed origin as-is, without injecting an admission tier.
     let unverified = resolve(&label, false, "agent1", false);
@@ -182,6 +187,10 @@ Bad (branch name): "Analyzed adam/background-summary branch diff""#;
     ] {
         transcript["messages"][2]["content"] = content;
         ordinary(&transcript);
+        assert!(!request_prep::is_verified_client_background(
+            &transcript,
+            true
+        ));
     }
 }
 

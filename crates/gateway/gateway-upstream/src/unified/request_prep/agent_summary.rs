@@ -81,6 +81,14 @@ fn is_summary(text: &str) -> bool {
             .is_some_and(|s| !s.is_empty() && !s.contains(['\r', '\n']))
 }
 
+/// The current instruction is the whole action-summary template and nothing else.
+pub(super) fn is_action_summary(body: &Value) -> bool {
+    body.get("messages")
+        .and_then(Value::as_array)
+        .and_then(|messages| current_instruction(messages))
+        .is_some_and(is_summary)
+}
+
 pub(super) fn is_progress_label(headers: &HeaderMap, body: &Value, verified: bool) -> bool {
     if headers
         .get("x-claude-code-agent-id")
@@ -102,5 +110,5 @@ pub(super) fn is_progress_label(headers: &HeaderMap, body: &Value, verified: boo
     {
         return true;
     }
-    verified && current_instruction(messages).is_some_and(is_summary)
+    verified && is_action_summary(body)
 }

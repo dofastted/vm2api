@@ -4054,3 +4054,70 @@ async fn client_background_templates_skip_refusal_cache_and_auto_backfill_while_
         if code == "refusal_guard"
     ));
 }
+
+/// A client template opening must not carry previously refused content past the chunk guard: this
+/// layer does not know whether the caller is a verified Claude Code.
+#[tokio::test]
+async fn client_template_opening_does_not_bypass_refused_chunks() {
+    let body = |text: &str| {
+        serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{ "role": "user", "content": text }]
+        })
+    };
+    let refused = (0..30)
+        .map(|i| format!("segment {i:02} body"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let gate = UnifiedPreDispatchGate::new(Arc::new(MockRiskStore::new(
+        RefusalPolicySnapshot::default(),
+    )));
+    gate.remember_upstream_refusal_body(&UpstreamRefusalRememberInput {
+        platform: "claude",
+        inbound_json: &body(&refused),
+        headers: &BTreeMap::new(),
+        request_id: "req-refused",
+        http_status: 400,
+        error_code: Some("usage_policy"),
+        error_message: "Your request violates our usage policy.",
+        stop_reason: None,
+        device_trusted: true,
+        is_auto_mode_classifier: false,
+    })
+    .await
+    .unwrap();
+
+    // Pad the opening to one chunk stride (256) so the refused text fills the second window.
+    let opening =
+        "[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.] ";
+    let smuggled = format!("{opening:x<255} {refused}");
+    let smuggled_body = body(&smuggled);
+    assert_eq!(
+        crate::vm2_engine::client_background_template_of_json(&smuggled_body),
+        Some("suggestion_mode")
+    );
+    let ctx = PreDispatchBodyContext {
+        inbound_json: Some(&smuggled_body),
+        raw_body: None,
+        method: "POST",
+        path: "/v1/messages",
+        official_client: false,
+        zero_inject: false,
+        panel_diagnostics: false,
+        routing_raw: None,
+        normalized_flat: None,
+    };
+    let key = base_api_key();
+    let decision = gate
+        .evaluate_with_context(&base_input(&key, &smuggled), Some(&ctx))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            decision,
+            PreDispatchDecision::Block { http_status: 400, ref code, .. }
+            if code == "refusal_guard"
+        ),
+        "{decision:?}"
+    );
+}

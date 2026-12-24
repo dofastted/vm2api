@@ -239,7 +239,7 @@ pub fn client_background_template_of_json(inbound: &JsonValue) -> Option<&'stati
         let trimmed = s.trim_start();
         trimmed.len() >= 18
             && (trimmed
-                .get(..18)
+                .get(..17)
                 .is_some_and(|h| h.eq_ignore_ascii_case("[suggestion mode:"))
                 || trimmed
                     .get(..25)
@@ -1446,9 +1446,7 @@ impl Vm2RiskEngine {
         &self,
         input: &UpstreamRefusalRememberInput<'_>,
     ) -> Option<String> {
-        if input.is_auto_mode_classifier
-            || client_background_template_of_json(input.inbound_json).is_some()
-        {
+        if input.is_auto_mode_classifier {
             return None;
         }
         let cfg = self.current_gate_config();
