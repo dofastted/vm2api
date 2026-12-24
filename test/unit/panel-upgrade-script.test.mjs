@@ -859,7 +859,9 @@ test('panel-upgrade.sh checks and syncs crag-debian13 OS assets on amd64 when mi
 
 const CLI = '/opt/vm2api/image-bin/kin-gateway'
 const cliCalls = (result) =>
-  result.calls.filter((args) => args[0] === 'exec' && args[2] === CLI).map((args) => args.slice(3, args.indexOf('--compose-file-env')))
+  result.calls
+    .filter((args) => args[0] === 'exec' && args[2] === CLI)
+    .map((args) => args.slice(3, args.indexOf('--compose-file-env')))
 const mjsCalls = (result) =>
   result.calls.filter((args) => args[0] === 'exec' && args[2] === 'node' && String(args[3]).endsWith('.mjs'))
 
@@ -896,5 +898,8 @@ test('downgrading to an image without the subcommands verifies it with Node agai
   assert.equal(result.code, 0, result.stderr)
   assert.deepEqual(cliCalls(result), [['upgrade-probe', 'snapshot', 'v1.2.7']])
   assert.ok(result.calls.some((args) => args[2] === 'node' && args.includes('verify') && args.includes('["vm-01"]')))
-  assert.equal(mjsCalls(result).filter((args) => args.includes('/opt/vm2api/legacy/scripts/fleet-services.mjs')).length, 1)
+  assert.equal(
+    mjsCalls(result).filter((args) => args.includes('/opt/vm2api/legacy/scripts/fleet-services.mjs')).length,
+    1,
+  )
 })

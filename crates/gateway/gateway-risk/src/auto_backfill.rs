@@ -756,10 +756,6 @@ impl CompiledDynamicRules {
         self.rules.iter().filter(|r| r.status == "active").count()
     }
 
-    pub fn shadow_count(&self) -> usize {
-        self.rules.iter().filter(|r| r.status == "shadow").count()
-    }
-
     /// Single-pass `O(N)` scan verifying `AllOf` phrase co-occurrence per rule.
     pub fn scan(&self, text: &str) -> DynamicRuleScanResult {
         let Some(ref ac) = self.ac else {
@@ -995,11 +991,6 @@ impl AutoBackfillEngine {
         drop(breaker);
         self.dynamic_rules
             .store(Arc::new(CompiledDynamicRules::compile(&snap.dynamic_rules)));
-    }
-
-    pub fn dynamic_rules_counts(&self) -> (usize, usize) {
-        let c = self.dynamic_rules.load();
-        (c.active_count(), c.shadow_count())
     }
 
     /// Tier-1 multi-granularity chunk lookup (Turn SHA-256 + 64-bit SimHash + Top-8 high-entropy

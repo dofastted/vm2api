@@ -296,7 +296,7 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   slot_seq?: number | null
   email?: string | null
   name: string
-  proxy_id: string
+  proxy_id: string | null
   telemetry_enabled?: boolean | null
   effective_telemetry_enabled?: boolean
   computer_profile?: GeminiComputerProfile | null
@@ -517,8 +517,7 @@ export function GeminiStartupStatus({
         ) : (
           <p role='status'>
             CRAGGemini 宿主订阅未激活：OAuth
-            环境需先兑换订阅码并绑定授权名额后方可调度与测试（纯 API Key
-            模式无需授权名额）。
+            环境需先兑换订阅码并绑定授权名额后方可调度与测试。
           </p>
         )
       ) : null}
@@ -1056,8 +1055,12 @@ function EnvironmentData({
       <div>
         <dt className='text-muted-foreground'>绑定代理</dt>
         <dd>
-          {proxy ? geminiProxyOptionLabel(proxy) : environment.proxy_id}
-          {environment.proxy_ready === false ? ' · 不可用' : null}
+          {proxy
+            ? geminiProxyOptionLabel(proxy)
+            : (environment.proxy_id ?? '未绑定')}
+          {environment.proxy_id && environment.proxy_ready === false
+            ? ' · 不可用'
+            : null}
         </dd>
       </div>
       <div>
@@ -1539,7 +1542,9 @@ function GeminiDetails({
       <TabsList aria-label='Gemini 环境详情'>
         <TabsTrigger value='account'>账号</TabsTrigger>
         <TabsTrigger value='proxy'>代理</TabsTrigger>
-        <TabsTrigger value='test'>测试</TabsTrigger>
+        {environment.auth_method !== 'api_key' ? (
+          <TabsTrigger value='test'>测试</TabsTrigger>
+        ) : null}
       </TabsList>
       {/* Keep the terminal and the active test attached when inspecting another tab. */}
       <TabsContent
@@ -2121,29 +2126,6 @@ export function GeminiReauthPanel({
   )
 }
 
-type OAuthImportAccount = Extract<
-  ParsedGeminiImportResult['accounts'][number],
-  { kind: 'oauth' }
->
-
-type OAuthImportResult = Omit<ParsedGeminiImportResult, 'accounts'> & {
-  accounts: OAuthImportAccount[]
-}
-
-function extractOAuthImportResult(
-  result: ParsedGeminiImportResult
-): OAuthImportResult {
-  const accounts = result.accounts.filter(
-    (item): item is OAuthImportAccount => item.kind === 'oauth'
-  )
-  if (!accounts.length) {
-    throw new Error(
-      '未解析到有效的 OAuth 账号 JSON 或 Refresh Token（1//...）。'
-    )
-  }
-  return { ...result, accounts }
-}
-
 export function GeminiEnvironments({
   environmentId,
   initialTab,
@@ -2189,9 +2171,8 @@ export function GeminiEnvironments({
   const [authMethod, setAuthMethod] = useState<'oauth' | 'oauth_file'>('oauth')
   const [accountFile, setAccountFile] = useState<File | null>(null)
   const [accountText, setAccountText] = useState('')
-  const [accountImport, setAccountImport] = useState<OAuthImportResult | null>(
-    null
-  )
+  const [accountImport, setAccountImport] =
+    useState<ParsedGeminiImportResult | null>(null)
   const [accountImportIndex, setAccountImportIndex] = useState(0)
   const [batchImport, setBatchImport] = useState(false)
   const [batchImportSummary, setBatchImportSummary] = useState<string | null>(
@@ -2308,7 +2289,7 @@ export function GeminiEnvironments({
     void readGeminiAccountImportFile(file)
       .then((parsed) => {
         if (accountParseSeq.current !== seq) return
-        setAccountImport(extractOAuthImportResult(parsed))
+        setAccountImport(parsed)
         setAccountImportIndex(0)
         setAccountImportParsedAt(Date.now())
       })
@@ -2332,9 +2313,7 @@ export function GeminiEnvironments({
     setAccountImportParsedAt(0)
     if (!rawText.trim()) return
     try {
-      const parsed = extractOAuthImportResult(
-        parseGeminiAccountImportText(rawText)
-      )
+      const parsed = parseGeminiAccountImportText(rawText)
       setAccountImport(parsed)
       setAccountImportIndex(0)
       setAccountImportParsedAt(Date.now())
@@ -2403,7 +2382,7 @@ export function GeminiEnvironments({
             : accountText.trim()
               ? parseGeminiAccountImportText(accountText)
               : null
-          parsedResult = rawParsed ? extractOAuthImportResult(rawParsed) : null
+          parsedResult = rawParsed
         }
         if (batchImport && parsedResult && parsedResult.accounts.length > 1) {
           const created: GeminiEnvironment[] = []
@@ -2753,8 +2732,9 @@ export function GeminiEnvironments({
               探测额度 (agy /usage)
             </Button>
           ) : null}
-          {environment.auth_state === 'authorized' ||
-          environment.auth_state === 'reauth_required' ? (
+          {environment.auth_method !== 'api_key' &&
+          (environment.auth_state === 'authorized' ||
+            environment.auth_state === 'reauth_required') ? (
             <Button
               type='button'
               size='sm'
@@ -2837,7 +2817,8 @@ export function GeminiEnvironments({
               </Button>
             </>
           ) : null}
-          {environment.auth_state === 'disabled' ? (
+          {environment.auth_method !== 'api_key' &&
+          environment.auth_state === 'disabled' ? (
             <Button
               type='button'
               size='sm'
@@ -3043,7 +3024,7 @@ export function GeminiEnvironments({
                   <dd>
                     {boundProxy
                       ? geminiProxyOptionLabel(boundProxy)
-                      : environment.proxy_id}
+                      : (environment.proxy_id ?? '未绑定')}
                   </dd>
                 </div>
               </dl>
@@ -3372,6 +3353,9 @@ export function GeminiEnvironments({
                             : ''}
                           {accountImport.skippedNonGemini > 0
                             ? `（已忽略 ${accountImport.skippedNonGemini} 个非 Gemini/Antigravity 账号）`
+                            : ''}
+                          {accountImport.skippedApiKey > 0
+                            ? `（已跳过 ${accountImport.skippedApiKey} 个 API Key 账号，请改用 API 渠道）`
                             : ''}
                         </p>
                         {!selectedImportAccount.hasRefreshToken &&

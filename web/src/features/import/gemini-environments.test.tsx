@@ -29,8 +29,6 @@ import {
   classifyGeoSource,
   formatGeminiGeoLocation,
   formatGeminiPlatform,
-  resolveEffectiveTelemetry,
-  resolveTelemetryOverride,
   shortFingerprintValue,
 } from './gemini-identity-section'
 import {
@@ -48,10 +46,8 @@ import {
   importGeminiProxyText,
   isGeminiProxy,
   parseGeminiProxyHint,
-  patchGeminiEnvironmentTelemetry,
   probeGeminiEnvironmentUsage,
   reauthorizeGeminiWithRt,
-  resetGeminiEnvironmentFingerprint,
   unwrapGeminiEnvironment,
 } from './gemini-operations'
 import { GeminiProxyPanel } from './gemini-proxy-panel'
@@ -493,9 +489,13 @@ test('VM details separate official pool utilization, absent values and unavailab
   expect(html).toContain('本地逐回合用量尚不可用')
 })
 
-test('Gemini API key does not claim to expose Antigravity subscription quota', () => {
-  const html = showGemini(true, 'vm', 'api_key')
-  expect(html).toContain('Gemini API Key 不提供 Antigravity 订阅额度')
+test('retired Gemini API key environment can only be inspected, exported and deleted', () => {
+  const html = showGemini(true, 'vm', 'api_key', {}, 'admin')
+  expect(html).toContain('已停用，请改用 API 渠道')
+  expect(html).toContain('导出完整包')
+  expect(html).toContain('删除')
+  expect(html).not.toContain('刷新数据')
+  expect(html).not.toContain('下载原始 JSON')
   expect(html).not.toContain('已用 0%')
 })
 
@@ -1121,24 +1121,6 @@ test('Gemini identity formatters handle platform, geo source badges, deduplicate
   expect(shortFingerprintValue('short-id')).toBe('short-id')
   expect(shortFingerprintValue('')).toBe('—')
 
-  expect(resolveTelemetryOverride(undefined)).toBeNull()
-  expect(resolveTelemetryOverride(null)).toBeNull()
-  expect(resolveTelemetryOverride(true)).toBe(true)
-  expect(resolveTelemetryOverride(false)).toBe(false)
-
-  expect(resolveEffectiveTelemetry({ telemetry_enabled: null }, false)).toBe(
-    false
-  )
-  expect(
-    resolveEffectiveTelemetry(
-      { telemetry_enabled: null, effective_telemetry_enabled: true },
-      false
-    )
-  ).toBe(true)
-  expect(resolveEffectiveTelemetry({ telemetry_enabled: false }, true)).toBe(
-    false
-  )
-
   const envStub = { id: 'gemini-a' } as GeminiEnvironment
   expect(unwrapGeminiEnvironment(envStub)).toBe(envStub)
   expect(unwrapGeminiEnvironment({ ok: true, environment: envStub })).toBe(
@@ -1171,7 +1153,7 @@ test('Gemini identity formatters handle platform, geo source badges, deduplicate
   expect(unwrapGeminiEnvironment({ ok: true })).toBeNull()
 })
 
-test('Gemini telemetry & fingerprint API helpers match frozen backend routes and payloads', async () => {
+test('Gemini config and usage API helpers match frozen backend routes and payloads', async () => {
   const storage = new Map<string, string>()
   vi.stubGlobal('location', { hostname: 'console.example', protocol: 'https:' })
   vi.stubGlobal('document', { cookie: '' })
@@ -1196,23 +1178,6 @@ test('Gemini telemetry & fingerprint API helpers match frozen backend routes and
       expect.objectContaining({
         method: 'PATCH',
         body: JSON.stringify({ telemetry_enabled: false }),
-      })
-    )
-
-    await patchGeminiEnvironmentTelemetry('gemini-1', null)
-    expect(fetchSpy).toHaveBeenLastCalledWith(
-      '/api/panel/gemini/environments/gemini-1',
-      expect.objectContaining({
-        method: 'PATCH',
-        body: JSON.stringify({ telemetry_enabled: null }),
-      })
-    )
-
-    await resetGeminiEnvironmentFingerprint('gemini-1')
-    expect(fetchSpy).toHaveBeenLastCalledWith(
-      '/api/panel/gemini/environments/gemini-1/fingerprint/reset',
-      expect.objectContaining({
-        method: 'POST',
       })
     )
 

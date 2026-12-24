@@ -75,9 +75,9 @@
 
 对照 **1.5.006**（`VERSION` 当前版本）。下列为 v1.5 基线已上线、调用方或管理员能直接感知的能力与组件摘要；完整逐版条目见 [CHANGELOG.md](CHANGELOG.md)，操作说明见 [入门文档](https://vm2api.fkcodex.com/zh/)。下文升级概述不能替代逐版说明，**具体以各版本 CHANGELOG 的升级注意为准**。
 
-- **v1.5 二进制与数据面基线**：`deploy/payload.json` 默认钉选 CRAG `5.0.0`（`payload-2026.12.01-crag-5.0.0`，密钥零轮换）、Codex `kin-codex-kernel` `0.4.10`（`payload-2026.11.29-codex-kernel-0.4.10`）及 `crag-debian13` `1.1.0`。Rust `scheduler/`（`kin-scheduler` 主调度，及实验性演进中的 `kin-gateway`）为核心主线；Go `worker/`（`kin-worker` OAuth Chrome TLS、`kin-egress` 透明出口、`kin-slot-gate` 集群直连门禁）为**长期保留的基础设施**（并非误合入代码）；早期实验 `protofront/`（`kin-proto-front`）与 `cc-node`、`kin-kernel-crag` 均已移除/退役。Node 控制面与过渡期 Go helper 已从主线删除，只保留在 `legacy-node` 分支，见 [技术路线](docs/技术路线.md#5-和实现目录的对应)。
+- **二进制与数据面**：预编译组件的版本与校验值以 [`deploy/payload.json`](deploy/payload.json) 为准。控制面是单个 Rust 进程 `kin-gateway`（源码在 [`crates/`](crates/)），调度器内嵌在进程里。虚拟机代理默认用 Rust `kin-proxy`，设 `KIN_EGRESS_ENGINE=go` 可换回 Go `kin-egress`；v2.0.64 及更早安装、只用面板升级过的部署，旧 `docker-compose.yml` 写死了 `KIN_EGRESS_BIN`，仍在用 Go 代理。Google 宿主和 ARM64 控制面下发给集群节点的代理目前也是 Go。Go `worker/`（`kin-worker`、`kin-egress`、`kin-slot-gate`）仍在使用。Node 控制面已从主线删除，只保留在 `legacy-node` 分支，见 [技术路线](docs/技术路线.md#5-和实现目录的对应)。
 - **Gemini 宿主机与多协议网关**：Linux amd64 使用本地签名载荷启用 Gemini 宿主候选（CRAGGemini 常驻进程池 + 官方原版 Antigravity CLI `1.6.0` 新安装基线，按载荷 `manifest.json` 自动对齐/升级 `agy`，通过 `--gemini-payload-source DIR` 提供载荷），支持 `/v1/messages`、`/v1/chat/completions`、`/v1/responses`、`/v1beta`、`/v1/images/{generations,edits}` 与专用 Gemini 密钥、CRAGGemini 宿主兑换及维护面板，见 [Gemini 宿主机候选](docs/gemini-host.md)。
-- **PostgreSQL + Redis 多级缓存**：支持 `deploy/install-pg.sh` 一键安装或从存量 SQLite 无缝迁移至 PostgreSQL 18 + Redis 8 L2 缓存，见 [PostgreSQL 迁移指南](docs/POSTGRES_MIGRATION.md)。
+- **PostgreSQL + Redis 多级缓存**：`deploy/install-pg.sh` 一键安装 PostgreSQL 18 + Redis 8 L2 缓存。**新版不能直接从 SQLite 迁移**：还在用 SQLite 的部署要先升到 v2.0.251 完成迁移，再升到最新版，步骤见 [PostgreSQL 迁移指南](docs/POSTGRES_MIGRATION.md)。
 - **内容脱敏（可选）**：设置 → 对应厂牌 → 脱敏（例如 `/console/#/settings/anthropic-redaction`）可配置凭据、个人信息与自定义规则；默认关闭。脱敏由网关自身完成，不需要额外的本机组件。
 - **API 直连**：在 `#/api` 为渠道「获取模型」，已保存且未改配置的渠道会立即写入模型列表，新建或修改的渠道需点「保存」。生成密钥时选择「API 直连」和具体渠道；此密钥的 `/v1/models` 和推理都只用所选渠道，不经 OAuth / Codex 槽位。已有未绑定密钥沿用原协议范围，可编辑后绑定。Anthropic 端点可单独开关「风控前置审查」。
 - **协议与计费**：官方 Claude Code 透传、缓存断点 TTL 与 `max_tokens` 默认值（如 Haiku 5.5 为 100K）与面板一致；GPT Image 模型可在 Chat / Responses 路径出图；第三方计费限制类上游错误返回 400 `third_party_client`（不写拒答缓存，真实上游 400 按 10 分钟会话封锁处理）。
@@ -220,7 +220,7 @@ docker compose pull && docker compose up -d
 - **服务健康探活**：`GET http://<您的IP>:8787/health`（升级排空期间可能返回 503 `shutting_down`）
 - **Anthropic 协议调用**：`POST http://<您的IP>:8787/v1/messages`
 - **OpenAI 兼容协议**：`POST http://<您的IP>:8787/v1/chat/completions`
-- **[Codex 本地视频 MCP](docs/API.md#在-codex-启用本地视频-mcp)**：拖入 MP4 / WebM 或粘贴路径，原片从本机直传 OpenAI，按时间段提取画面和声音。
+- **[Codex 本地视频 MCP](docs/codex-video-mcp.md)**：拖入 MP4 / WebM 或粘贴路径，原片从本机直传 OpenAI，按时间段提取画面和声音。
 
 生产环境升级与面板一键更新见 [docs/DEPLOY.md](docs/DEPLOY.md) 或 `curl …/deploy/install.sh | sudo bash -s -- upgrade`。
 
@@ -296,9 +296,9 @@ Traditional methods of converting AI subscriptions into API endpoints via simple
 
 Current v1.5 baseline (`VERSION=1.5.006`; see [CHANGELOG.md](CHANGELOG.md) for full release-by-release entries). The summary below does not replace per-release instructions—**follow each release’s upgrade section in the CHANGELOG**:
 
-- **v1.5 binary & payload baseline**: `deploy/payload.json` pins CRAG `5.0.0` (`payload-2026.12.01-crag-5.0.0`, zero key rotation), Codex `kin-codex-kernel` `0.4.10` (`payload-2026.11.29-codex-kernel-0.4.10`), and `crag-debian13` `1.1.0`. Rust `scheduler/` (`kin-scheduler`, plus experimental `kin-gateway`) is the active core; Go `worker/` (`kin-worker` OAuth Chrome TLS, `kin-egress`, `kin-slot-gate`) is **long-term retained infrastructure** (not mismerged code); legacy `protofront/` (`kin-proto-front`), `cc-node`, and `kin-kernel-crag` have been removed/retired. The Node control plane and the transitional Go helpers have been removed from the main line and live only on the `legacy-node` branch—see [技术路线](docs/技术路线.md#5-和实现目录的对应).
+- **Binaries and data plane**: prebuilt component versions and checksums are pinned in [`deploy/payload.json`](deploy/payload.json). The control plane is a single Rust process, `kin-gateway` (sources in [`crates/`](crates/)), with the scheduler embedded. Slot egress defaults to the Rust `kin-proxy`; set `KIN_EGRESS_ENGINE=go` to fall back to the Go `kin-egress`. Installs from v2.0.64 or earlier that were only upgraded from the panel still run the Go egress, because their old `docker-compose.yml` hard-codes `KIN_EGRESS_BIN`. The Gemini host, and the egress that an ARM64 control plane ships to cluster nodes, are also still Go. The Go `worker/` module (`kin-worker`, `kin-egress`, `kin-slot-gate`) remains in use. The Node control plane has been removed from the main line and lives only on the `legacy-node` branch—see [技术路线](docs/技术路线.md#5-和实现目录的对应).
 - **Gemini host & multi-protocol ingress**: Enabled on Linux amd64 with a local signed payload supplied via `--gemini-payload-source DIR` (CRAGGemini worker pool + stock unmodified Antigravity CLI `1.6.0` default with payload-manifest-driven automatic `agy` upgrades; payloads are no longer publicly distributed), supporting `/v1/messages`, `/v1/chat/completions`, `/v1/responses`, `/v1beta`, `/v1/images/{generations,edits}`, dedicated Gemini keys, host subscription redemption, and maintenance panel—see [docs/gemini-host.md](docs/gemini-host.md).
-- **PostgreSQL + Redis multi-tier cache**: One-line install or seamless SQLite migration to PostgreSQL 18 + optional Redis 8 L2 cache via `deploy/install-pg.sh`—see [docs/POSTGRES_MIGRATION.md](docs/POSTGRES_MIGRATION.md).
+- **PostgreSQL + Redis multi-tier cache**: one-line install of PostgreSQL 18 + optional Redis 8 L2 cache via `deploy/install-pg.sh`. **Current releases cannot migrate from SQLite directly**: upgrade a SQLite install to v2.0.251 first, finish the migration there, then upgrade to the latest release—see [docs/POSTGRES_MIGRATION.md](docs/POSTGRES_MIGRATION.md).
 - **Redaction (optional)**: Settings → vendor → 脱敏 (Redaction), e.g. `/console/#/settings/anthropic-redaction`. Off by default; redaction runs inside the gateway and needs no extra local helper.
 - **Direct API**: Panel API config at `#/api`; `api` keys route to upstream by endpoint protocol, not OAuth/Codex slots. Anthropic endpoints can enable pre-hop risk review separately.
 - **Protocol & billing**: Official Claude Code passthrough, cache TTL, and default `max_tokens` align with the panel; GPT Image works via Chat/Responses; upstream third-party billing limits return 400 `third_party_client` (not added to the refusal cache; real upstream 400s apply a 10-minute session block).
@@ -437,11 +437,11 @@ CI 配置以 [`.github/workflows/test.yml`](.github/workflows/test.yml) 为准�
 日常 CI 的业务结果统一为 `ci`，`changes` 负责识别改动目录：
 
 - 后端改动运行脚本语法检查、契约门禁和 `test/unit/` 整个目录；前端改动运行核心集（5 文件）、追加新增或修改及同名关联的前端测试文件，并执行类型检查与生产构建。
-- `crates/` 或契约改动运行 Rust 门禁（`cargo fmt --check`、`cargo clippy`、`cargo test --workspace --locked`）、debug `kin-gateway` 构建与路由归属探测；`worker/`（保留基建）改动运行 Go 测试；打包相关改动才下载和校验完整 pinned payload、执行 native CLI 打包单测。
+- `crates/` 或契约改动运行 Rust 门禁（`cargo fmt --check`、`cargo clippy`、`cargo test --workspace --locked`）、debug `kin-gateway` 构建与路由归属探测；`worker/`（保留基建）改动运行 Go 测试；打包相关改动才下载和校验完整 pinned payload、执行 `test/deploy` 单测。
 - 纯文档或 `VERSION` 改动只做目录识别与状态收尾，不安装依赖、不运行业务测试。
 - 全仓格式检查与 ARM 镜像构建不作为日常 CI 的必过条件。格式工具和仅处理改动文件的方法见 [docs/FORMAT.md](docs/FORMAT.md)。
 
-需要更广的验证时，在 GitHub Actions 的 `ci` 工作流选择 **Run workflow**：`full=true` 运行后端、前端全量单测、`worker` Go 测试、Rust `scheduler` 检查、payload/打包检查和全仓格式检查；`arm64=true` 独立启用原生 ARM 镜像构建及离线 smoke 测试，`full` 不会自动开启 ARM 检查。两项默认均为 `false`。
+需要更广的验证时，在 GitHub Actions 的 `ci` 工作流选择 **Run workflow**：`full=true` 运行后端、前端全量单测、`worker` Go 测试、Rust workspace 检查（fmt、clippy、测试、构建）、payload/打包检查和全仓格式检查；`arm64=true` 独立启用原生 ARM 镜像构建及离线 smoke 测试，`full` 不会自动开启 ARM 检查。两项默认均为 `false`。
 
 
 `test:repo` 逐个文件起独立进程组运行，单个文件超过 5 分钟或常驻内存超过 4096 MB（仅 Linux）即被 SIGKILL 并记为失败，避免卡在原生代码里的测试耗尽宿主内存。可用 `VM2API_TEST_FILE_TIMEOUT_MS`、`VM2API_TEST_FILE_MAX_RSS_MB` 调整，设为 `0` 关闭对应限制。

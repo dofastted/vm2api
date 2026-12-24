@@ -1,4 +1,4 @@
-# Control plane. Only source is in git: the console, kin-scheduler and kin-gateway build here;
+# Control plane. Only source is in git: the console, kin-gateway and kin-proxy build here;
 # the slot payloads come from deploy/payload.json. Node is used to build, never at runtime.
 # Multi-arch OCI index digest (linux/amd64 + linux/arm64), verified against Docker Hub.
 ARG RUNTIME_IMAGE=debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
@@ -25,13 +25,12 @@ COPY config/capacity-defaults.json ./config/capacity-defaults.json
 COPY config/claude-code-spec.json ./config/claude-code-spec.json
 COPY migrations/ ./migrations/
 COPY config/codex-kernel-updates.json ./config/codex-kernel-updates.json
-RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-scheduler --bin kin-gateway \
+RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-gateway \
   && CC_x86_64_unknown_linux_musl=musl-gcc \
      RUSTFLAGS="-C target-feature=+crt-static" \
      RUSTUP_TOOLCHAIN="${RUST_VERSION}" \
      cargo build --release --locked --target x86_64-unknown-linux-musl --bin kin-proxy \
   && mkdir -p /out \
-  && cp target/release/kin-scheduler /out/kin-scheduler \
   && cp target/release/kin-gateway /out/kin-gateway \
   && cp target/x86_64-unknown-linux-musl/release/kin-proxy /out/kin-proxy
 
@@ -59,7 +58,6 @@ COPY docker/kin-os ./docker/kin-os
 COPY docker/kin-kvm ./docker/kin-kvm
 COPY --from=web /src/web/dist ./web/dist
 COPY --from=payload /payload/bin/ /opt/vm2api/image-bin/
-COPY --from=scheduler /out/kin-scheduler /opt/vm2api/image-bin/kin-scheduler
 COPY --from=scheduler /out/kin-gateway /opt/vm2api/image-bin/kin-gateway
 COPY --from=scheduler /out/kin-proxy /opt/vm2api/image-bin/kin-proxy
 COPY share/wrap-cli /opt/vm2api/image-wrap-cli
@@ -87,7 +85,6 @@ ENV HOST=0.0.0.0 \
     KIN_CODEX_KERNEL_BIN=/opt/vm2api/bin/kin-codex-kernel \
     KIN_OAUTH_AUTH_BIN=/opt/vm2api/bin/kin-oauth-auth \
     KIN_COMPUTER_BIN=/opt/vm2api/bin/kin-computer \
-    KIN_SCHEDULER_BIN=/opt/vm2api/bin/kin-scheduler \
     KIN_GATEWAY_BIN=/opt/vm2api/bin/kin-gateway
 EXPOSE 8787
 ENTRYPOINT ["/usr/local/bin/vm2api-entrypoint"]

@@ -1,4 +1,5 @@
 import { createFileRoute, redirect } from '@tanstack/react-router'
+import { consoleEntry } from '@/config/nav'
 import { hasSession } from '@/lib/session'
 import { onboardingQueryOptions } from '@/features/welcome/queries'
 
@@ -14,8 +15,8 @@ export const Route = createFileRoute('/_authenticated/')({
       )
       needsWelcome = Boolean(data.needs_welcome)
     } catch {
-      throw redirect({ to: '/overview' })
+      throw redirect({ to: consoleEntry() })
     }
-    throw redirect({ to: needsWelcome ? '/welcome' : '/overview' })
+    throw redirect({ to: needsWelcome ? '/welcome' : consoleEntry() })
   },
 })

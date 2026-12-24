@@ -460,7 +460,7 @@ impl ProbeHostImpl {
         exec.exec
             .run(id, move || async move {
                 let mut out = None;
-                let _ = lc.deps.store.patch(&id2, |r| {
+                let written = lc.deps.store.patch(&id2, |r| {
                     let mut v = vm2_slot::json_bridge::to_serde(
                         &vm2_slot::jscompat_local::json::JsValue::Object(r.clone()),
                     );
@@ -475,6 +475,10 @@ impl ProbeHostImpl {
                     out = Some(v);
                     vm2_slot::vm_file::Patch::Mutated
                 });
+                if written.is_err() {
+                    tracing::warn!(vm = %id2, "could not persist usage probe state");
+                    return None;
+                }
                 out
             })
             .await
@@ -688,14 +692,27 @@ impl ProbeHost for ProbeHostImpl {
         vm2_panel::handlers::slots::availability::cred_status_from_availability(availability)
     }
 
-    async fn mark_org_disabled(&self, id: &str, detail: Value) {
+    async fn mark_org_disabled(
+        &self,
+        id: &str,
+        original: &Value,
+        result: &Value,
+        detail: Value,
+    ) -> bool {
         let reap = vm2_oauth::revocation::normalize_dead_slot_reap_config(
             (self.rt.host.routing)().get("dead_slot_reap"),
         );
         let id2 = id.to_owned();
         let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let c2 = calls.clone();
+        let (original, result) = (original.clone(), result.clone());
+        let applies = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let a2 = applies.clone();
         self.patch_record(id, move |vm| {
+            if !vm2_oauth::probe_one::failure_applies(vm, &original, &result) {
+                a2.store(false, std::sync::atomic::Ordering::SeqCst);
+                return false;
+            }
             let (changed, lc) = vm2_oauth::revocation::mark_unschedulable_record(
                 vm,
                 &id2,
@@ -713,6 +730,7 @@ impl ProbeHost for ProbeHostImpl {
         for c in drained {
             vm2_oauth::lifecycle::LifecycleSink::call(&*self.rt.slots.tracker, c);
         }
+        applies.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     async fn force_refresh(&self, vm: &Value) -> Value {
@@ -735,16 +753,29 @@ impl ProbeHost for ProbeHostImpl {
             .mapped
     }
 
-    async fn mark_refresh_error(&self, id: &str, result: Value) {
+    async fn mark_refresh_error(
+        &self,
+        id: &str,
+        original: &Value,
+        result: &Value,
+        error: Value,
+    ) -> bool {
         let reap = vm2_oauth::revocation::normalize_dead_slot_reap_config(
             (self.rt.host.routing)().get("dead_slot_reap"),
         );
         let id2 = id.to_owned();
         let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let c2 = calls.clone();
+        let (original, result) = (original.clone(), result.clone());
+        let applies = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let a2 = applies.clone();
         self.patch_record(id, move |vm| {
+            if !vm2_oauth::probe_one::failure_applies(vm, &original, &result) {
+                a2.store(false, std::sync::atomic::Ordering::SeqCst);
+                return false;
+            }
             let mark =
-                vm2_oauth::revocation::mark_vm_refresh_error(vm, &id2, &result, &reap, now_ms());
+                vm2_oauth::revocation::mark_vm_refresh_error(vm, &id2, &error, &reap, now_ms());
             c2.lock().extend(mark.lifecycle);
             true
         })
@@ -752,21 +783,36 @@ impl ProbeHost for ProbeHostImpl {
         for c in calls.lock().drain(..) {
             vm2_oauth::lifecycle::LifecycleSink::call(&*self.rt.slots.tracker, c);
         }
+        applies.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    async fn persist_subscription_profile(&self, id: &str, profile: &Value) -> Option<Value> {
+    async fn persist_subscription_profile(
+        &self,
+        id: &str,
+        profile: &Value,
+        verified_usage: bool,
+    ) -> Option<Value> {
         let p = profile.clone();
         let saved = Arc::new(parking_lot::Mutex::new(None));
         let s2 = saved.clone();
         self.patch_record(id, move |vm| {
-            let Some(next) = vm2_oauth::probe_host::subscription_profile_update(vm, &p) else {
+            let changed = vm["claude"]["subscription_type"] != p["subscription_type"]
+                || vm["claude"]["rate_limit_tier"] != p["rate_limit_tier"];
+            let parked = !vm["unschedulable"].is_null();
+            let Some(next) =
+                vm2_oauth::probe_host::subscription_profile_update(vm, &p, verified_usage)
+            else {
                 return false;
             };
-            *s2.lock() = Some(next);
+            *s2.lock() = Some((next, changed || (parked && vm["unschedulable"].is_null())));
             true
         })
-        .await;
-        saved.lock().take()
+        .await?;
+        let (next, resync) = saved.lock().take()?;
+        if resync {
+            (self.rt.on_resync)("oauth_subscription");
+        }
+        Some(next)
     }
 
     async fn persist_subscription(

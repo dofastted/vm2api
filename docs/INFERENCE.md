@@ -2,9 +2,9 @@
 
 > **产品主路线**见 [技术路线.md](技术路线.md)：Setup Token → Console API、Claude Code 原生 subagent、TCP → Console endpoint、0 提示词注入。
 > 本文只记当前进程怎么挂。公开仓 **只走 rust cli-hop**。Go hop 服务端已删除。
-> **Legacy 与 Go 模块边界**：Node 侧协议整流、旧调度残余、旧风控前置及控制面本地缓存业务代码已归为 Legacy，计划在 **`1.5.15`（`v1.5.150` 系列）版本之后全面下线**；Go `worker/`（`kin-worker` OAuth Chrome TLS、`kin-egress` 透明出口、`kin-slot-gate` 集群直连门禁）为**长期保留的基础设施**（非误合入）；`api-kernel`（`/internal/forward`）与默认关闭的 `redact` 为过渡辅助；早期 Legacy `protofront` 已从仓库移除。
+> **Go 模块边界**：Go `worker/`（`kin-worker` OAuth Chrome TLS、`kin-egress` 回退代理、`kin-slot-gate` 集群直连门禁）仍在使用；`kin-api-kernel`、`kin-redact` 与 `protofront` 已从主线删除。
 
-Node 只做控制面（鉴权、协议、人设、调度、面板）。**不直连** `api.anthropic.com`。无直连回落，也无 Go hop 回落。
+控制面与数据面是同一个 Rust 进程 `kin-gateway`（鉴权、协议、人设、调度、面板、推理转发）。Claude 订阅推理经槽内内核发出，控制面**不直连** `api.anthropic.com`，无直连回落，也无 Go hop 回落。
 
 ## 唯一推理路
 
@@ -13,7 +13,7 @@ Node 只做控制面（鉴权、协议、人设、调度、面板）。**不直�
 `dataplane=crag` 的原生 CRAG（v1.5 默认 `5.0.0`，支持 V5.1 `native_shm` 与 V4 Headless Bridge）走同一 rust cli-hop 和 Unix socket，按需启动或复用独立的官方 Claude Code 进程，不使用 wrap 预开的 native slot。
 
 ```
-client ──nginx──► Node :8787
+client ──nginx──► kin-gateway :8787
                      │ fingerprint / persona / pool
                      └─ rust cli-hop
                            envelope → Claude kernel
@@ -21,19 +21,15 @@ client ──nginx──► Node :8787
                            CLI TLS → CONNECT → 槽 SOCKS5 → 上游
 ```
 
-代码钉死：
+约束：
 
-- `resolveHopEngine` 永远返回 rust；缺二进制 / 不健康时 **blocked**，不切 Go。
-- `resolveOfficialCcInference`：engine=rust 时 **强制** `cli-hop`。
-- `writeKernelConfig`：`provider: local_cli`。
-- 历史 `go` / `fallback_to_go` 写入一律收成 rust / false。
+- `writeKernelConfig` 写入 `provider: local_cli`（`vm2-slot/src/runfiles.rs`）。
 - Go hop 服务端已删除。`kin-worker` 仅保留 OAuth 换票/刷新与探测等非推理子命令（槽内遥测由 Rust `kin-kernel` 监督的 `cli-node` 承担）。
 
 ## 面板最终输入契约
 
-公共协议先转换成 Anthropic Messages，再按本次目标槽的实际健康身份选择
-`prepareCliNodeRequest` 或 `prepareCragRequest`，不是按全局默认内核猜测。
-两路在 `prepareWorkerPayload` 收口；预构造的 Messages envelope 也经过同一输入边界。
+公共协议先转换成统一中间表示（`gateway-ir`），再按本次目标槽的实际健康身份由
+`gateway-platform` 组装 cli-node 或 CRAG 请求，不是按全局默认内核猜测。
 Codex `/internal/v1/codex/responses` 不套用 Messages 校验。
 
 发往 `/internal/v1/messages` 的 JSON 结构如下；可选字段仅在符合能力和认证条件时出现：
@@ -92,7 +88,7 @@ Codex `/internal/v1/codex/responses` 不套用 Messages 校验。
 仅当受管 CRAG 的认证 health 在 `capabilities` 中声明 `native_handoff_v1`，面板才在内部
 `gateway_policy` 中设置布尔值 `native_handoff_v1: true`。分类器继续使用独立的
 `request_context` 契约，不冒充普通推理。该能力自 CRAG `2.8.17` 起引入（当前 v1.5 默认钉选 CRAG `5.0.0`，同样保留该能力），但仍不能仅凭版本号推断支持；
-CRAG `2.8.16` 及更早版本没有该能力，旧槽保留 legacy 路径，不能将只更新 Node 宣称为两项故障已修复。
+CRAG `2.8.16` 及更早版本没有该能力，旧槽保留 legacy 路径，不能将只更新控制面宣称为两项故障已修复。
 
 职责分工：
 
@@ -126,23 +122,16 @@ CRAG `2.8.16` 及更早版本没有该能力，旧槽保留 legacy 路径，不�
 `stop_reason=max_tokens` 成功收尾。真实 `max_tokens` 原样完成，真实 refusal 不触发客户端工具；
 既有 409/410 保留真实失败，不能从 410 反推拒绝原因或靠删除历史复活续接。
 
-回归入口：面板 `test/unit/native-handoff.test.mjs`；供应仓 `kernel/tests/native_handoff.test.mjs`
-与 `native_v2` 中的 `real_claude_native_handoff_*`。联合回归使用真实 Node 传输、编译后的签名/授权
-测试内核、官方 Claude 2.1.321 和 loopback 上游，覆盖 print/TUI、4096 adaptive 截断、拒绝、
-连续两批工具及真实错误。公开 RFC 8032 测试向量只用于隔离测试，不是生产发行授权。
+回归入口：`crates/gateway/gateway-proto/src/native_handoff.rs` 的单测；供应仓 `kernel/tests/native_handoff.test.mjs`
+与 `native_v2` 中的 `real_claude_native_handoff_*`。公开 RFC 8032 测试向量只用于隔离测试，不是生产发行授权。
 
 上线必须分别更新面板及具备新能力的受信签名内核包，按现有流程排空请求和工具续接、安装后核对
 运行中 core 摘要与能力。源码、测试通过、下载包和正在运行的槽不是同一证据；本轮没有切换运行槽。
 
-## 面板到槽的 CPU 并行
+## 面板到槽的并发
 
-- `PoolScheduler` 仍只有一个权威实例。每次执行先原子取得许可；粘性绑定、会话占位和执行许可独立。见 [调度准入](performance/scheduler-admission.md)。不要复制 `src/server.mjs` 进程来扩展编解码。
-- 大推理请求的 JSON 编码、缓冲 JSON 回包及缓冲的非 2xx SSE 错误可由最多两个按需启动的 Node worker 处理。编码以估算大小、解码以实际字节判断 256 KiB 门槛；超过预算或 worker 繁忙走原线程，不排无界队列。worker 故障只回退本地编解码，不重放 HTTP。
-- HTTP I/O、成功 SSE 的分帧和回调、可见提交及取消仍由原线程处理。既有 413、回包上限和提交后不重试的规则不变。客户端模块保留历史 `go-worker-client` 名称，不代表恢复 Go 推理。
-
-本机 Unix socket 合成回环（2 路并发，预热 1.2 秒，每组约 3 秒；不计 fixture CPU）：请求、回包各约 1.79 MB 时，吞吐 65.0 → 89.8 req/s，请求 p95 47.28 → 29.84 ms，面板事件循环 p95 16.40 → 3.02 ms；面板总 CPU 时间 3.01 → 6.53 秒。203 B 请求、137 B 回包未启动 worker，请求 p95 均为 0.68 ms。收益是大包响应性，不是 CPU 效率或真实上游吞吐。
-
-槽内 Claude `kin-kernel` 的 Tokio 线程预算和生效边界见 [Docker CPU 限制](docker-cpu-limits.md)，与账号并发、CLI 子进程和上游模型计算分开。
+- `PoolScheduler` 只有一个权威实例。每次执行先原子取得许可；粘性绑定、会话占位和执行许可独立。见 [调度准入](performance/scheduler-admission.md)。
+- 槽内 Claude `kin-kernel` 的 Tokio 线程预算和生效边界见 [Docker CPU 限制](docker-cpu-limits.md)，与账号并发、CLI 子进程和上游模型计算分开。
 
 ## 不要和这两件事搞混
 
@@ -155,8 +144,8 @@ CRAG `2.8.16` 及更早版本没有该能力，旧槽保留 legacy 路径，不�
 ## 槽位约束
 
 - 强制槽 SOCKS5（`proxy_required=true`）。
-- wrap 预开 20 native slot；面板「并行」只改 Node inflight，不重启 kernel。
-- Extra 5h 以 Messages **headers** 为准。wrap 必须把 `anthropic-ratelimit-unified-5h-*` 从 CLI → kernel trailer → Node `ingestHeaders`。
+- wrap 预开 20 native slot；面板「并行」只改控制面的 inflight 上限，不重启 kernel。
+- Extra 5h 以 Messages **headers** 为准。wrap 必须把 `anthropic-ratelimit-unified-5h-*` 从 CLI → kernel trailer → 控制面。
 
 ## vm2api 托管原生 CRAG（v1.5: 5.0.0）
 
@@ -191,25 +180,27 @@ OpenAI/Codex 槽位默认采用 `runtime_type: "host"`，直接由控制面宿�
 
 ABI 2 共享模式下的关键运行契约：
 
-- **凭据单写者**：OAuth 导入、手动刷新与 401 自动轮换全部委托共享 Rust 内核执行（`PUT /internal/v1/accounts/:ref/credential`、`POST /internal/v1/accounts/:ref/credential/refresh`）；Node 控制面不直接改写 `codex-credentials.json` 或在进程内并发刷新 RT。
+- **凭据单写者**：OAuth 导入、手动刷新与 401 自动轮换全部委托共享 Rust 内核执行（`PUT /internal/v1/accounts/:ref/credential`、`POST /internal/v1/accounts/:ref/credential/refresh`）；控制面不直接改写 `codex-credentials.json` 或在进程内并发刷新 RT。
 - **确定性失效与防重放**：上游返回 `401 reauth_required` 时标记授权失效并摘出可调度池，不重写凭据；`409 account_generation_mismatch` 且 `x-kin-upstream-sent: 0` 时强制同步一次账号配置后重试；`x-kin-upstream-sent: unknown` 严禁同槽重试或跨槽 failover。
 - **观测与健康**：`GET /api/panel/vms/:id` 的 `codex_kernel` 暴露 `mode`、`abi`、`registry_state`、`accounts` 与单账号 `account_health`；`GET /api/panel/database/metrics` 另附 `codex_kernel_shared` 守护快照。
 
 ## Rust 统一平铺归一化网关（`kin-gateway`）
 
-`scheduler/` 工作区提供四协议入站到四类目标渠道的 Rust 统一平铺归一化数据面（协议细节见 [PROTOCOL.md](PROTOCOL.md)，调度准入见 [调度准入](performance/scheduler-admission.md)）：
+`crates/` 工作区提供四协议入站到四类目标渠道的 Rust 统一平铺归一化数据面（协议细节见 [PROTOCOL.md](PROTOCOL.md)，调度准入见 [调度准入](performance/scheduler-admission.md)）：
 
 | Crate | 职责边界 |
 |---|---|
-| `scheduler/crates/gateway-proto`（`wire/`） | 入站线协议解析（Anthropic `/v1/messages`、OpenAI `/v1/responses` HTTP+WebSocket、OpenAI `/v1/chat/completions`、Gemini `:generateContent` / `:streamGenerateContent` 及三类 Token 计数端点）与客户端流式/非流式对称编码 |
-| `scheduler/crates/gateway-ir` | 零 IO 平铺中间表示（`NormalizedFlatRequest`、`after_parse` 五条不变量、`AttemptDraft` 写时复制与 `AttemptIdMap` 跨槽重试零污染逆映射、`FlatStreamEvent`） |
-| `scheduler/crates/gateway-sanitize` | 按目标槽位前置净化（Anthropic 三轨品牌净化与会话切槽净化、Codex 异源密封块过滤、Gemini WAF v2 净化、`NativeRedactor` 双向脱敏还原） |
-| `scheduler/crates/gateway-platform` | 原生与 API 直连载荷填充及上游事件解码（`CcNativeBuilder`、`CodexOAuthBuilder`、`GeminiNativeBuilder` 与物理隔离的三类 `ApiDirectBuilder`） |
-| `scheduler/crates/gateway-upstream` & `gateway-bin` | 有界 `zstd`/`gzip`/`deflate`/`br` 入站解压、风控前置（含实时 JEV 降级号池）、远端图片 SSRF 防护物化、UDS/HTTP 执行器与蓝绿平滑移交 |
+| `crates/gateway/gateway-proto`（`wire/`） | 入站线协议解析（Anthropic `/v1/messages`、OpenAI `/v1/responses` HTTP+WebSocket、OpenAI `/v1/chat/completions`、Gemini `:generateContent` / `:streamGenerateContent` 及三类 Token 计数端点）与客户端流式/非流式对称编码 |
+| `crates/gateway/gateway-ir` | 零 IO 平铺中间表示（`NormalizedFlatRequest`、`after_parse` 五条不变量、`AttemptDraft` 写时复制与 `AttemptIdMap` 跨槽重试零污染逆映射、`FlatStreamEvent`） |
+| `crates/gateway/gateway-sanitize` | 按目标槽位前置净化（Anthropic 三轨品牌净化与会话切槽净化、Codex 异源密封块过滤、Gemini WAF v2 净化、`NativeRedactor` 双向脱敏还原） |
+| `crates/gateway/gateway-platform` | 原生与 API 直连载荷填充及上游事件解码（`CcNativeBuilder`、`CodexOAuthBuilder`、`GeminiNativeBuilder` 与物理隔离的三类 `ApiDirectBuilder`） |
+| `crates/gateway/gateway-upstream` & `gateway-bin` | 有界 `zstd`/`gzip`/`deflate`/`br` 入站解压、风控前置（含实时 JEV 降级号池）、远端图片 SSRF 防护物化、UDS/HTTP 执行器与蓝绿平滑移交 |
 
-切流开关缺省均为 **`off`**（未显式开启时全部流量保持走托管 Node `:8788`）：
+两个环境变量控制哪些平台走统一数据面。两者都不设置时默认 `all`，新装和升级后的部署不需要配置。
 
-| 环境变量 | 缺省值 | 行为 |
-|---|---|---|
-| `KIN_RUST_DATAPLANE_MODE` | `off` | 全局数据面模式：`off`（透传至 Node）、`shadow`（旁路比对）、`anthropic`（启用 Claude 槽位与 API 直连）、`all`（启用全平台） |
-| `KIN_RUST_DATAPLANE_PLATFORMS` | 继承 `KIN_RUST_DATAPLANE_MODE`（缺省 `off`） | 按平台细粒度切流：`off`、`all` 或逗号分隔的 `anthropic,codex,gemini,api`；未纳入集合的目标节点类型在选池后自动无损回退至托管 Node |
+| 环境变量 | 说明 |
+|---|---|
+| `KIN_RUST_DATAPLANE_MODE` | `off`、`shadow`、`anthropic`、`all` |
+| `KIN_RUST_DATAPLANE_PLATFORMS` | 按平台细分：`off`、`all` 或逗号分隔的 `anthropic,codex,gemini,api` |
+
+主线已没有 Node 数据面可以回落。`.env` 里残留的 `off`、`shadow`、`anthropic` 等取值会在启动预检时报错，处理方法见 [UPGRADE_NO_NODE.md](UPGRADE_NO_NODE.md)。

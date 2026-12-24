@@ -28,7 +28,7 @@ use std::sync::Arc;
 use vm2_core::EnvMap;
 use vm2_core::role::RoleCell;
 use vm2_panel::handlers::proxies::{
-    EgressRunner, NodeList, PgProxyPersistence, ProxyNet, ProxyService, SharedSlots,
+    EgressRunner, NodeList, PgProxyPersistence, ProxyService, SharedSlots,
 };
 use vm2_slot::docker_engine::{Engine, UnixConnector};
 use vm2_slot::exit_control::{BootKind, ControlError, ExitAudit, SlotRecords};
@@ -62,6 +62,7 @@ pub struct SlotPlane {
     pub proxies: Arc<ProxyService>,
     pub lifecycle: Arc<SlotLifecycle>,
     pub cluster: Arc<vm2_cluster::manager::ClusterManager>,
+    _node_egress: Option<Arc<super::refresh_record::NodeEgress>>,
     /// The one node-image job table (also answers node edit's `build_running`).
     pub images: Arc<vm2_cluster::node_images::SlotImageJobs>,
     /// `manager.localStatus` for the cluster routes.
@@ -696,32 +697,6 @@ impl HostEgress {
     }
 }
 
-/// The pre-PROBE answer of the proxy network routes.
-pub struct UnwiredProxyNet;
-
-fn unwired_net() -> Value {
-    json!({ "ok": false, "error": "proxy_probe_unwired" })
-}
-
-#[async_trait::async_trait]
-impl ProxyNet for UnwiredProxyNet {
-    async fn probe(&self, _svc: &ProxyService, _id: &str) -> Value {
-        unwired_net()
-    }
-    async fn probe_all(&self, _svc: &ProxyService) -> Value {
-        unwired_net()
-    }
-    async fn anthropic(&self, _svc: &ProxyService, _id: &str) -> Value {
-        unwired_net()
-    }
-    async fn geo(&self, _svc: &ProxyService, _id: &str, _force: bool) -> Value {
-        unwired_net()
-    }
-    async fn geo_all(&self, _svc: &ProxyService, _only_enabled: bool, _force: bool) -> Value {
-        unwired_net()
-    }
-}
-
 /// Cluster nodes for the proxy views, from the manager's repository snapshot.
 pub struct ClusterNodes(pub parking_lot::RwLock<Vec<Value>>);
 
@@ -1296,6 +1271,18 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
     let _ = runtime.refresh.set(refresh.clone());
     let _ = i.lifecycle_flusher;
     let _ = node_hooks.lifecycle.set(lifecycle.clone());
+    let node_egress = match super::refresh_record::NodeEgress::start(
+        &cluster,
+        env.get("KIN_NODE_EGRESS_SOCKS_MAX_CONNECTIONS"),
+    )
+    .await
+    {
+        Ok(egress) => Some(egress),
+        Err(e) => {
+            tracing::warn!(error = %e, "[slots] node credential SOCKS unavailable");
+            None
+        }
+    };
     Ok(SlotPlane {
         project_root,
         vm_store,
@@ -1305,6 +1292,7 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         proxies,
         lifecycle,
         cluster,
+        _node_egress: node_egress,
         images,
         local_status,
         allow_tcg,

@@ -107,6 +107,9 @@ export function ProxyChip({
   }
   const name = vm.proxy?.label?.trim()
   const label = bound ? name || host : tone === 'danger' ? '缺代理' : '直连'
+  if (vm.gemini?.proxy_id === null) {
+    return <span className='text-xs text-muted-foreground'>未绑定</span>
+  }
   const title = blocked
     ? `${named} · IPv6 已关闭（设置 → SOCKS5 开启）`
     : nodeLocal

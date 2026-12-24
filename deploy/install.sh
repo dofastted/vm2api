@@ -663,11 +663,8 @@ guide_auth_error() {
 panel_base_url() {
   local port="${1:-$DEFAULT_PORT}" container host
   container="$(control_container)"
-  if [ "$container" = "$SERVICE_NAME" ]; then
-    container="${VM2API_CONTAINER_NAME:-$(env_get VM2API_CONTAINER_NAME)}"
-  fi
   host="$(docker inspect --format '{{if .State.Running}}{{range .Config.Env}}{{if eq (index (split . "=") 0) "HOST"}}{{.}}{{end}}{{end}}{{end}}' \
-    "${container:-$SERVICE_NAME}" 2>/dev/null || true)"
+    "$container" 2>/dev/null || true)"
   host="${host#HOST=}"
   host="${host#"${host%%[![:space:]]*}"}"
   host="${host%"${host##*[![:space:]]}"}"
@@ -855,7 +852,7 @@ wait_health() {
     fi
     sleep 2
   done
-  warn "探活超时。看日志: docker logs ${SERVICE_NAME}"
+  warn "探活超时。看日志: docker logs $(control_container)"
   return 1
 }
 
@@ -877,7 +874,7 @@ wait_panel_ready() {
     [ "$i" = 1 ] && info "等待面板就绪 ${url}"
     sleep 2
   done
-  warn "面板就绪超时（最后状态 ${code:-000}）。看日志: docker logs ${SERVICE_NAME}"
+  warn "面板就绪超时（最后状态 ${code:-000}）。看日志: docker logs $(control_container)"
   return 1
 }
 
@@ -993,7 +990,7 @@ fetch_file() {
 IMAGE_UPGRADE_FILES="VERSION CHANGELOG.md .env .env.example
   docker-compose.yml docker-compose.yml.bak docker-compose.local.yml docker-compose.local.yml.upstream
   deploy/install.sh deploy/install-pg.sh deploy/replace-db-to-pg.sh deploy/payload.json deploy/prepare-arm64.py
-  config/claude-code-spec.json scripts/fetch-payload.mjs
+  config/claude-code-spec.json
   scripts/migrate-sqlite-to-pg.mjs legacy/scripts/migrate-sqlite-to-pg.mjs"
 
 image_upgrade_begin() {
@@ -1086,7 +1083,6 @@ fetch_release_files() {
   fi
   fetch_file "$tag" deploy/payload.json "${INSTALL_DIR}/deploy/payload.json" 1
   fetch_file "$tag" config/claude-code-spec.json "${INSTALL_DIR}/config/claude-code-spec.json" 1
-  fetch_file "$tag" scripts/fetch-payload.mjs "${INSTALL_DIR}/scripts/fetch-payload.mjs" 1
   chmod +x "${INSTALL_DIR}/deploy/install.sh" "${INSTALL_DIR}/deploy/install-pg.sh" "${INSTALL_DIR}/deploy/replace-db-to-pg.sh" 2>/dev/null || true
   if [ "$HOST_ARCH" = arm64 ]; then
     fetch_file "$tag" deploy/prepare-arm64.py "${INSTALL_DIR}/deploy/prepare-arm64.py" 1
@@ -2919,7 +2915,7 @@ start_stack() {
         return
       fi
     fi
-    err "docker compose 失败。日志: docker logs ${SERVICE_NAME}"
+    err "docker compose 失败。日志: docker logs $(control_container)"
     exit 1
   fi
   info "先构建源码镜像，成功后重建控制面"
@@ -2990,14 +2986,17 @@ ops_argv() {
   return 1
 }
 
-# The control plane to exec into: the active colour of a blue/green install, else the service.
+# The control plane to exec into: the active colour of a blue/green install, else the container
+# Compose was told to name (VM2API_CONTAINER_NAME), else the service name. `compose` commands
+# take the service name and must keep using SERVICE_NAME.
 control_container() {
   local state="${BG_STATE_DIR:-${INSTALL_DIR}/bluegreen}" name
   if [ -f "${state}/active" ]; then
     name="$(cat "${state}/container" 2>/dev/null || true)"
     printf '%s\n' "${name:-${SERVICE_NAME}-$(cat "${state}/active")}"
   else
-    printf '%s\n' "$SERVICE_NAME"
+    name="${VM2API_CONTAINER_NAME:-$(env_get VM2API_CONTAINER_NAME)}"
+    printf '%s\n' "${name:-$SERVICE_NAME}"
   fi
 }
 
@@ -3010,10 +3009,12 @@ refresh_slot_services() {
   # refresh. Leaving that as a warning reports the upgrade done while the old
   # exit is still serving traffic.
   local -a OPS
-  if ! ops_argv "$SERVICE_NAME" fleet-services; then
+  local container
+  container="$(control_container)"
+  if ! ops_argv "$container" fleet-services; then
     err "控制面缺少槽刷新脚本，不能确认槽内二进制已换到当前版本"
     exit 1
-  elif ! docker exec "$SERVICE_NAME" "${OPS[@]}"; then
+  elif ! docker exec "$container" "${OPS[@]}"; then
     err "槽内二进制刷新失败，见上方逐槽报告；失败的槽可能仍在跑旧的 cli-node / kin-egress"
     exit 1
   fi
@@ -3047,51 +3048,53 @@ refresh_kvm_runner_images() {
   done
 }
 
+# crag-os-sync without a running control plane: a throwaway container of the same service.
+# stdin is closed because `compose run` would read it, and under `curl | bash` that is this script.
+compose_run_crag_os() {
+  local -a opts=(run --rm --no-deps -T)
+  [ -z "${VM2API_PAYLOAD_BASE_URL:-}" ] || opts+=(-e "VM2API_PAYLOAD_BASE_URL=${VM2API_PAYLOAD_BASE_URL}")
+  (cd "${INSTALL_DIR}" && compose "${opts[@]}" --entrypoint "$1" "$SERVICE_NAME" "${@:2}" </dev/null)
+}
+
+# Deliberately not control_container: during a blue/green upgrade the running colour is still the
+# old release. When no `vm2api` container runs, the compose run below uses the target image.
 sync_crag_debian13_os() {
   [ -n "$HOST_ARCH" ] || resolve_host_arch
   if [ "$HOST_ARCH" != amd64 ]; then
     warn "crag-debian13 OS 资产当前仅支持 amd64，已跳过 ${HOST_ARCH}"
     return 0
   fi
-  local -a docker_exec=(docker exec)
+  local -a runner=(docker exec)
   if [ -n "${VM2API_PAYLOAD_BASE_URL:-}" ]; then
-    docker_exec+=(-e "VM2API_PAYLOAD_BASE_URL=${VM2API_PAYLOAD_BASE_URL}")
+    runner+=(-e "VM2API_PAYLOAD_BASE_URL=${VM2API_PAYLOAD_BASE_URL}")
   fi
-  docker_exec+=("$SERVICE_NAME")
+  runner+=("$SERVICE_NAME")
+  local -a cli=("$GATEWAY_CLI" crag-os-sync --dest=/opt/vm2api --manifest=/opt/vm2api/deploy/payload.json --if-pinned)
   local -a sync=()
   if command -v docker >/dev/null 2>&1 &&
     [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ]; then
     if gateway_has_ops_cli "$SERVICE_NAME"; then
-      sync=("$GATEWAY_CLI" crag-os-sync --dest=/opt/vm2api --manifest=/opt/vm2api/deploy/payload.json --if-pinned)
+      sync=("${cli[@]}")
     elif docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/fetch-payload.mjs >/dev/null 2>&1; then
       sync=(node /opt/vm2api/scripts/fetch-payload.mjs
         --dest /opt/vm2api --manifest /opt/vm2api/deploy/payload.json --crag-debian13 --if-pinned)
     fi
   fi
-  if [ "${#sync[@]}" -gt 0 ]; then
-    if "${docker_exec[@]}" "${sync[@]}" --check >/dev/null 2>&1; then
-      ok "crag-debian13 OS 资产已就绪"
-      return 0
-    fi
-    info "下载并校验 crag-debian13 KVM OS 资产（share/os/crag-debian13）"
-    "${docker_exec[@]}" "${sync[@]}"
-    return $?
+  if [ "${#sync[@]}" -eq 0 ] && [ -f "${INSTALL_DIR}/docker-compose.yml" ] &&
+    (cd "${INSTALL_DIR}" && compose run --rm --no-deps -T --entrypoint sh "$SERVICE_NAME" -c "$GATEWAY_CLI_PROBE" </dev/null) >/dev/null 2>&1; then
+    runner=(compose_run_crag_os)
+    sync=("${cli[@]}")
   fi
-  if [ -f "${INSTALL_DIR}/scripts/fetch-payload.mjs" ] &&
-    [ -f "${INSTALL_DIR}/deploy/payload.json" ] &&
-    gemini_node_supported; then
-    if node "${INSTALL_DIR}/scripts/fetch-payload.mjs" \
-      --dest "${INSTALL_DIR}" --manifest "${INSTALL_DIR}/deploy/payload.json" --check --crag-debian13 --if-pinned >/dev/null 2>&1; then
-      ok "crag-debian13 OS 资产已就绪"
-      return 0
-    fi
-    info "下载并校验 crag-debian13 KVM OS 资产（share/os/crag-debian13）"
-    node "${INSTALL_DIR}/scripts/fetch-payload.mjs" \
-      --dest "${INSTALL_DIR}" --manifest "${INSTALL_DIR}/deploy/payload.json" --crag-debian13 --if-pinned
-    return $?
+  if [ "${#sync[@]}" -eq 0 ]; then
+    err "控制面容器 ${SERVICE_NAME} 未运行，且无法用控制面镜像执行 crag-os-sync（镜像过旧或 docker compose run 失败）。请启动控制面后重试"
+    return 1
   fi
-  err "控制面容器 ${SERVICE_NAME} 未运行（且本机缺少 Node 18.3+ 或 scripts/fetch-payload.mjs），无法同步 crag-debian13 OS 资产"
-  return 1
+  if "${runner[@]}" "${sync[@]}" --check >/dev/null 2>&1; then
+    ok "crag-debian13 OS 资产已就绪"
+    return 0
+  fi
+  info "下载并校验 crag-debian13 KVM OS 资产（share/os/crag-debian13）"
+  "${runner[@]}" "${sync[@]}"
 }
 
 cmd_sync_crag_os() {
@@ -3126,14 +3129,15 @@ except Exception:
 # 2.1.348 -> 2.1.354, while preserving any strictly newer cloud-pushed spec).
 sync_crag_protocol_spec() {
   local src="" tmp_src="" dest="${INSTALL_DIR}/share/crag/kernels/v2/protocol-spec.json"
-  local src_ver="" dst_ver="" tmp_dest=""
+  local src_ver="" dst_ver="" tmp_dest="" container=""
+  container="$(control_container)"
   if [ -f "${INSTALL_DIR}/config/claude-code-spec.json" ]; then
     src="${INSTALL_DIR}/config/claude-code-spec.json"
   elif [ -f "${INSTALL_DIR}/src/config/claude-code-spec.json" ]; then
     src="${INSTALL_DIR}/src/config/claude-code-spec.json"
-  elif [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ]; then
+  elif [ "$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || true)" = true ]; then
     tmp_src="$(mktemp "${INSTALL_DIR}/.claude-code-spec.XXXXXX")" || return 0
-    if docker exec "$SERVICE_NAME" cat /opt/vm2api/image-config/claude-code-spec.json > "$tmp_src" 2>/dev/null \
+    if docker exec "$container" cat /opt/vm2api/image-config/claude-code-spec.json > "$tmp_src" 2>/dev/null \
       && [ -s "$tmp_src" ]; then
       src="$tmp_src"
     else
@@ -3177,19 +3181,18 @@ cmd_update_crag() {
     err "crag-update 需要更新槽内运行二进制，不能与 --no-start 一起使用"
     return 1
   fi
-  if [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ]; then
-    local -a OPS
-    if ! ops_argv "$SERVICE_NAME" update-crag; then
-      err "控制面容器 ${SERVICE_NAME} 中没有 update-crag，请先升级控制面版本"
-      return 1
-    fi
-    docker exec "$SERVICE_NAME" "${OPS[@]}" /opt/vm2api "$CRAG_TARGET_VERSION" || return $?
-    sync_crag_protocol_spec
-    return
+  local container
+  container="$(control_container)"
+  if [ "$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || true)" != true ]; then
+    err "控制面容器 ${container} 未运行，crag-update 无法离线执行。请启动控制面后重试"
+    return 1
   fi
-  local host_update_script="${INSTALL_DIR}/legacy/scripts/update-crag.mjs"
-  [ -f "$host_update_script" ] || host_update_script="${INSTALL_DIR}/scripts/update-crag.mjs"
-  node "$host_update_script" "$INSTALL_DIR" "$CRAG_TARGET_VERSION" || return $?
+  local -a OPS
+  if ! ops_argv "$container" update-crag; then
+    err "控制面容器 ${container} 中没有 update-crag，请先升级控制面版本"
+    return 1
+  fi
+  docker exec "$container" "${OPS[@]}" /opt/vm2api "$CRAG_TARGET_VERSION" || return $?
   sync_crag_protocol_spec
 }
 
@@ -3222,13 +3225,15 @@ cmd_fleet_reconcile() {
   if [ "$RECONCILE_DRY_RUN" != 1 ]; then
     refresh_kvm_runner_images
   fi
-  if [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" != true ]; then
-    err "控制面容器 ${SERVICE_NAME} 未运行，请先启动控制面后执行 fleet-reconcile"
+  local container
+  container="$(control_container)"
+  if [ "$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || true)" != true ]; then
+    err "控制面容器 ${container} 未运行，请先启动控制面后执行 fleet-reconcile"
     return 1
   fi
   local -a OPS
-  if ! ops_argv "$SERVICE_NAME" fleet-services; then
-    err "控制面容器 ${SERVICE_NAME} 中没有 fleet-services，请先升级控制面版本"
+  if ! ops_argv "$container" fleet-services; then
+    err "控制面容器 ${container} 中没有 fleet-services，请先升级控制面版本"
     return 1
   fi
   local -a args=("${OPS[@]}" /opt/vm2api --reconcile)
@@ -3237,7 +3242,7 @@ cmd_fleet_reconcile() {
   [ "$RECONCILE_RECREATE_OUTDATED" = 1 ] && args+=(--recreate-outdated)
   [ -n "$CRAG_TARGET_VERSION" ] && args+=("--crag-tag=${CRAG_TARGET_VERSION}")
   [ -n "$RECONCILE_COMPONENTS" ] && args+=("--components=${RECONCILE_COMPONENTS}")
-  docker exec "$SERVICE_NAME" "${args[@]}"
+  docker exec "$container" "${args[@]}"
 }
 
 cmd_vm_maintain() {
@@ -3311,18 +3316,7 @@ cmd_vm_maintain() {
     return "$rc"
   fi
 
-  local host_maintain_script=""
-  if [ -f "${INSTALL_DIR}/legacy/scripts/vm-maintain.mjs" ]; then
-    host_maintain_script="${INSTALL_DIR}/legacy/scripts/vm-maintain.mjs"
-  elif [ -f "${INSTALL_DIR}/scripts/vm-maintain.mjs" ]; then
-    host_maintain_script="${INSTALL_DIR}/scripts/vm-maintain.mjs"
-  fi
-  if [ -n "$host_maintain_script" ] && command -v node >/dev/null 2>&1; then
-    node "$host_maintain_script" "${INSTALL_DIR}" "${args[@]}" || rc=$?
-    return "$rc"
-  fi
-
-  err "无法离线执行 vm-maintain：控制面镜像和 ${INSTALL_DIR} 里都没有可用的工具"
+  err "无法离线执行 vm-maintain：控制面镜像里没有可用的工具（镜像过旧或 docker compose run 失败）"
   return 1
 }
 
@@ -3335,12 +3329,14 @@ run_upgrade_vm_maintain() {
     warn "蓝绿部署（bluegreen/active=$(cat "${INSTALL_DIR}/bluegreen/active")）：尚未切换运行容器，跳过自动 VM 巡检修复；切换后可执行 vm-maintain --apply"
     return 0
   fi
-  if [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" != true ]; then
-    err "控制面容器 ${SERVICE_NAME} 未运行，无法执行升级后 VM 统一巡检修复"
+  local container
+  container="$(control_container)"
+  if [ "$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || true)" != true ]; then
+    err "控制面容器 ${container} 未运行，无法执行升级后 VM 统一巡检修复"
     return 1
   fi
   local -a OPS
-  if ! ops_argv "$SERVICE_NAME" vm-maintain; then
+  if ! ops_argv "$container" vm-maintain; then
     warn "当前控制面镜像未包含 vm-maintain，跳过自动 VM 巡检修复"
     return 0
   fi
@@ -3348,7 +3344,7 @@ run_upgrade_vm_maintain() {
     refresh_kvm_runner_images
   fi
   info "执行升级后 VM 状态/配置漂移/磁盘统一巡检修复..."
-  if ! docker exec "$SERVICE_NAME" "${OPS[@]}" /opt/vm2api --apply --components=inventory,config,disk,runtime,circuit; then
+  if ! docker exec "$container" "${OPS[@]}" /opt/vm2api --apply --components=inventory,config,disk,runtime,circuit; then
     err "升级后 VM 统一巡检修复失败，请检查上方逐项报告或手动执行: bash ${INSTALL_DIR}/deploy/install.sh vm-maintain --apply"
     return 1
   fi

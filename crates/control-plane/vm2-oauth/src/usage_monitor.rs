@@ -110,6 +110,25 @@ fn has_refresh_presence(claude: Option<&Value>) -> bool {
     ]))
 }
 
+fn restarted_organization_at(vm: &Value) -> Option<f64> {
+    if vm["status"] == "running"
+        && vm["auto_stop"]["state"] == "completed"
+        && vm["auto_stop"]["reason"] == "organization_disabled"
+        && (vm["unschedulable"].is_null()
+            || vm["unschedulable"]["reason"] == "organization_disabled")
+        && !truthy(vm.get("schedule_off"))
+        && !truthy(vm.get("schedule_hold"))
+        && vm["claude"]["account_uuid"].is_string()
+        && vm["claude"]["org_uuid"].is_string()
+        && !vm2_sched_helpers::slot::kind::is_codex_vm(
+            &vm2_sched_helpers::slot::json_bridge::from_serde(vm),
+        )
+    {
+        return parse_date(vm["auto_stop"].get("stopped_at"));
+    }
+    None
+}
+
 /// `isUsageProbeTarget(vm)` (`ipv6_enabled` is `proxyBlockedReason`'s IPv6 egress switch).
 pub fn is_usage_probe_target(vm: &Value, ipv6_enabled: bool) -> bool {
     static GRANT: OnceLock<Regex> = OnceLock::new();
@@ -145,7 +164,9 @@ pub fn is_usage_probe_target(vm: &Value, ipv6_enabled: bool) -> bool {
     {
         return false;
     }
-    if js::get(vm.get("unschedulable"), "reason") == Some(&json!("organization_disabled")) {
+    if js::get(vm.get("unschedulable"), "reason") == Some(&json!("organization_disabled"))
+        && restarted_organization_at(vm).is_none()
+    {
         return false;
     }
     let status = js::str_or_empty(vm.get("status")).to_lowercase();
@@ -391,6 +412,12 @@ pub fn is_usage_probe_due(
         }
         parse_date(js::or(&v))
     };
+    if let Some(stopped) = vm.and_then(restarted_organization_at)
+        && last_probe_at(false)
+            .is_none_or(|at| at < stopped || now - at >= STALE_USAGE_PROBE_GAP_MS)
+    {
+        return (true, "organization_recheck");
+    }
     if unconfirmed && should_probe_fable(fable, unified, None, now) {
         match last_probe_at(true) {
             None => return (true, "unconfirmed_tier"),

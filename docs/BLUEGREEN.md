@@ -25,7 +25,7 @@ deploy/bluegreen/bg-deploy.sh --restart  # 普通重启当前颜色：带需要�
 | 步骤 | 做什么 |
 |---|---|
 | 1 预检 | compose 能渲染；挂进来的项目内文件都在；挂载的入口脚本可执行 |
-| 2 迁移护栏 | 新镜像带新数据库迁移时，用 `migration-guard.mjs` 检查：SQLite 与 PostgreSQL 上只加不改的迁移照常蓝绿；其余情况 `exit 2`，改用 `--restart`（见下文「新迁移」） |
+| 2 迁移护栏 | 新镜像带新数据库迁移时，用 `kin-gateway migration-guard` 检查：只加不改的 PostgreSQL 迁移照常蓝绿；其余情况 `exit 2`，改用 `--restart`（见下文「新迁移」） |
 | 3 standby | 新颜色以 `KIN_STANDBY=1` 启动：不拿锁、不跑后台任务、不改共享文件；预先连好节点链路、算好槽镜像摘要后报 `standby-warm` |
 | 4 让权 | 旧实例收到 `SIGUSR1`：停后台任务（报 `handover-jobs-stopped`）、落盘、结束面板实时流、释放锁；监听不关 |
 | 5 激活 | 新实例收到 `SIGUSR2`：拿锁、跑后台任务。重叠期间会破坏旧实例在途请求的维护先推迟（重建出口容器/远端 gate、重启槽内核、备份） |
@@ -39,7 +39,7 @@ deploy/bluegreen/bg-deploy.sh --restart  # 普通重启当前颜色：带需要�
 - **容量**：draining 实例把在途请求占用的槽、账号、席位（含已离开原槽、子代理还在跑的 family 席位）和托管 key 的并发写进 `data/run/handover-load.json`，新 leader 调度时算进去，不会把一个槽超发到两倍。文件超过 15 秒没刷新时保留最后一份快照（日志 `handover-load-stale`，恢复时 `handover-load-fresh`），旧实例退出、文件被删或 60 秒无刷新才撤掉。
 - **共享资源**：draining 实例关停时不删节点 relay socket；出口容器、gate、内核重启、备份都等旧实例退出后再做。
 - **CRAG 授权文件**：新控制面先比对节点上已发布的订阅文件，相同就不重写；确实要更新时整组一次换上。
-- **数据库**：PostgreSQL 18 + Redis 8（或 SQLite WAL）支持双实例并发读写；新颜色启动时执行的迁移只允许只加不改（PostgreSQL 迁移执行器带 `SET LOCAL lock_timeout` + `55P03` 重试），其余由迁移护栏挡住。
+- **数据库**：PostgreSQL 18 + Redis 8 支持双实例并发读写；新颜色启动时执行的迁移只允许只加不改（迁移执行器带 `SET LOCAL lock_timeout` + `55P03` 重试），其余由迁移护栏挡住。
 
 ## 安装（一次性）
 
@@ -126,19 +126,18 @@ docker compose up -d
 
 ## 新迁移
 
-新颜色以 standby 启动时就会执行迁移，此时旧颜色还在用同一个库服务。`bg-deploy.sh` 发现新镜像多了迁移文件时，在新镜像的一次性容器里运行 `deploy/bluegreen/migration-guard.mjs`（同一份 compose 配置），逐条检查本部署会执行的迁移：
+新颜色以 standby 启动时就会执行迁移，此时旧颜色还在用同一个库服务。`bg-deploy.sh` 发现新镜像多了迁移文件时，在新镜像的一次性容器里运行 `kin-gateway migration-guard`（同一份 compose 配置；目标镜像里的网关还没有这个子命令时，回退到 `deploy/bluegreen/migration-guard.mjs`），逐条检查本部署会执行的迁移：
 
 | 语句 | 蓝绿 |
 |---|---|
 | `CREATE TABLE`（不是 `AS SELECT`） | 可以 |
 | `ALTER TABLE … ADD COLUMN`，默认值是常量；`NOT NULL` 带默认值；不带 `PRIMARY KEY`、`UNIQUE`、`CHECK`、`REFERENCES`、`GENERATED`、`COLLATE` | 可以 |
-| `CREATE INDEX CONCURRENTLY`（非唯一，且位于 PostgreSQL `*_notx.sql` 文件中） | 可以 |
+| `CREATE INDEX CONCURRENTLY`（非唯一，且位于 `*_notx.sql` 文件中） | 可以 |
 | `CREATE INDEX`（普通）建在本批新建的表上，或建在行数不超过 `BG_MIGRATION_INDEX_MAX_ROWS` 的已有表上 | 可以 |
 | `CREATE UNIQUE INDEX` 建在已有表上 | 不可以 |
 | 其他语句：`DROP`、`RENAME`、改列、易失默认值（如 `now()`）、多动作 `ALTER TABLE`、`UPDATE`/`INSERT`/`DELETE` 回填、触发器、视图、`PRAGMA` 等 | 不可以 |
 
-- 只加不改时旧代码不受影响：SQLite 与 PostgreSQL 11+ 的常量默认值 `ADD COLUMN` 只改元数据、不重写表；PostgreSQL 迁移执行器默认启用 `SET LOCAL lock_timeout = '3000ms'` + `55P03` 有界重试，避免 `ACCESS EXCLUSIVE` 锁排在长查询后阻塞旧颜色请求；大表新增索引请放进 `*_notx.sql` 并使用 `CREATE INDEX CONCURRENTLY`。
-- 仅新增另一种引擎的迁移文件时，当前引擎不会执行，照常蓝绿。
+- 只加不改时旧代码不受影响：PostgreSQL 11+ 的常量默认值 `ADD COLUMN` 只改元数据、不重写表；PostgreSQL 迁移执行器默认启用 `SET LOCAL lock_timeout = '3000ms'` + `55P03` 有界重试，避免 `ACCESS EXCLUSIVE` 锁排在长查询后阻塞旧颜色请求；大表新增索引请放进 `*_notx.sql` 并使用 `CREATE INDEX CONCURRENTLY`。
 - 检查本身出错（检查容器起不来、读不了库）时按「需要停机」处理。
 - 回滚：旧版本只按自己的迁移文件执行，多出来的列、表和 `schema_migrations` 记录不影响它。
 

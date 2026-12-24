@@ -315,7 +315,7 @@ impl NotifyAuditRepo {
             .get("id")
             .filter(|v| crate::jscompat_local::truthy(v))
             .map(crate::jscompat_local::to_js_string)
-            .unwrap_or_else(crate::log_writer::new_uuid);
+            .unwrap_or_else(crate::uuid::new_uuid);
         let created = e
             .get("created_at")
             .filter(|v| crate::jscompat_local::truthy(v))

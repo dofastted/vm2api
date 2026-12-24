@@ -6,8 +6,7 @@
 //!   (single shared catalog with the data plane; zero `vm2-dataplane` dependency);
 //! - [`OutboundProfile`]: backed by `gateway_proto::spec::SpecRegistry`;
 //! - [`PersonaPreviewVars`]: backed by `vm2_sched_helpers::dataplane::persona_preview`;
-//! - [`evidence_store`]: wired to `gateway_store.observability` live capture counters;
-//! - [`slot_engine`]: Codex-aware (`"codex"` for Codex slots, `"rust"` otherwise).
+//! - [`evidence_store`]: wired to `gateway_store.observability` live capture counters.
 
 use gateway_proto::spec::SpecRegistry;
 use gateway_store::GatewayStore;
@@ -856,15 +855,6 @@ impl vm2_panel::p7::RoutingView for OutboundProfile {
             "anthropic_beta": betas,
             "beta_sample_model": SAMPLE_MODEL,
         })
-    }
-}
-
-/// `slotEngine(vm, routing)`: Codex slots answer `"codex"`, Claude slots answer `"rust"`.
-pub fn slot_engine(vm: &Value, _routing: &Value) -> &'static str {
-    if vm2_schedcfg::codex::is_codex_vm(vm) {
-        "codex"
-    } else {
-        "rust"
     }
 }
 

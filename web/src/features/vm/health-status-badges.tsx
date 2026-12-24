@@ -15,7 +15,11 @@ import {
   vmScopePills,
 } from '@/lib/health-verdict'
 import { cn } from '@/lib/utils'
-import { accountStatus, isRestrictedSchedule } from '@/lib/vm-status'
+import {
+  accountStatus,
+  codexWeeklyRestriction,
+  isRestrictedSchedule,
+} from '@/lib/vm-status'
 import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import {
@@ -210,11 +214,13 @@ export function HealthEvidenceDialog({
   }, [open])
 
   const verdict = vm.health_verdict ?? null
-  const primary = vm.gemini
-    ? { tone: accountStatus(vm) }
-    : verdict
-      ? verdictPrimaryView(verdict, now)
-      : null
+  const weekly = codexWeeklyRestriction(vm)
+  const primary =
+    vm.gemini || weekly
+      ? { tone: accountStatus(vm) }
+      : verdict
+        ? verdictPrimaryView(verdict, now)
+        : null
   const pills = vmScopePills(vm, now)
   const findings = verdict?.findings ?? []
 
@@ -270,6 +276,7 @@ export function HealthEvidenceDialog({
   })()
 
   const capAxisSummary = (() => {
+    if (weekly) return weekly
     if (pills.length > 0) {
       return {
         key: 'warn',

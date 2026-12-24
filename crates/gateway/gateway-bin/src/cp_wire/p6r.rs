@@ -2460,7 +2460,11 @@ impl P6Runtime {
 
         let sub_profile = stats.get("subscription_profile").filter(|v| v.is_object());
         let saved_subscription = match sub_profile {
-            Some(p) => probe_host.persist_subscription_profile(vm_id, p).await,
+            Some(p) => {
+                probe_host
+                    .persist_subscription_profile(vm_id, p, false)
+                    .await
+            }
             None => None,
         };
 
@@ -2478,7 +2482,9 @@ impl P6Runtime {
                 });
                 if has_both {
                     if let Some(p) = sub_profile {
-                        let _ = probe_host.persist_subscription_profile(vm_id, p).await;
+                        let _ = probe_host
+                            .persist_subscription_profile(vm_id, p, false)
+                            .await;
                     }
                 }
             }
@@ -2528,6 +2534,10 @@ impl P6Runtime {
             }
         }
 
+        let mut stats = stats.clone();
+        if stats.get("account_tier_source") == Some(&json!("profile")) {
+            vm2_oauth::probe_one::adopt_verified_plan(probe_host, vm_id, &mut stats);
+        }
         let latest_vm = self.record(vm_id);
         let account_id = initial_uuid
             .or_else(|| {
@@ -2600,9 +2610,14 @@ impl P6Runtime {
                 let row = self.accounts.ensure(&account_id, Some(vm_id), email);
                 self.accounts.quota.load(row);
             }
-            probe_host.set_account_tier(&account_id, tier, source);
-            probe_host.persist_account_tier(vm_id, tier, source).await;
-            if let Some(vm_now) = self.record(vm_id) {
+            let accepted = if source == "profile" {
+                vm2_oauth::probe_one::apply_profile_tier(probe_host, vm_id, &account_id, tier).await
+            } else {
+                probe_host.set_account_tier(&account_id, tier, source);
+                probe_host.persist_account_tier(vm_id, tier, source).await;
+                true
+            };
+            if accepted && let Some(vm_now) = self.record(vm_id) {
                 let _ = probe_host.sync_tier_concurrency(&vm_now, vm_id, tier);
             }
         } else {
@@ -2922,10 +2937,7 @@ impl P6Runtime {
             )
             || local(px.map(from_serde).as_ref())
         {
-            if vm2_hostports::host::node_id(vm).is_some() {
-                return Err("proxy_unavailable".into());
-            }
-            return Ok(String::new());
+            return super::refresh_record::local_egress_url(vm).map_err(str::to_owned);
         }
         if let Some(a) = &allocated {
             let url = vm2_slot::exit_control::with_auth(a)
@@ -4245,13 +4257,18 @@ impl SlotCredRuntime for P6Runtime {
             .filter(|s| !s.is_empty());
         match self.resolve_import_proxy(vm, over) {
             Ok(u) => Ok(u),
-            Err(_) if self.crs_mock && body.get("require_proxy") == Some(&Value::Bool(false)) => {
+            Err(reason)
+                if reason != "node_egress_unavailable"
+                    && self.crs_mock
+                    && body.get("require_proxy") == Some(&Value::Bool(false)) =>
+            {
                 Ok(String::new())
             }
             Err(reason) => Err(ProxyRefusal {
                 status: 400,
                 message: match reason.as_str() {
                     "ipv6_disabled" => "IPv6 已关闭，请在设置 → SOCKS5 开启 IPv6 代理出口",
+                    "node_egress_unavailable" => "节点 SOCKS5 出口不可用，请检查节点连接",
                     "proxy_unavailable" => "虚拟机 SOCKS5 不可用，请先更换或探测代理再转换凭证",
                     _ => "虚拟机未绑定 SOCKS5，请先分配代理再转换凭证",
                 }
@@ -4278,11 +4295,9 @@ impl SlotCredRuntime for P6Runtime {
             return EgressView::Blocked(r.to_owned());
         }
         if vm2_slot::naming::is_local_egress_proxy(pj.as_ref()) {
-            return EgressView::Local(if vm2_hostports::host::node_id(vm).is_some() {
-                Err("node exit forwarder is not wired".into())
-            } else {
-                Ok(String::new())
-            });
+            return EgressView::Local(
+                super::refresh_record::local_egress_url(vm).map_err(str::to_owned),
+            );
         }
         match vm2_slot::socks::bound_proxy_url(pj.as_ref(), ipv6) {
             Ok(u) if !u.is_empty() => EgressView::Bound(u),

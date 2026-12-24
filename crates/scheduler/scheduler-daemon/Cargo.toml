@@ -9,10 +9,6 @@ publish.workspace = true
 [lints]
 workspace = true
 
-[[bin]]
-name = "kin-scheduler"
-path = "src/main.rs"
-
 [dependencies]
 axum.workspace = true
 bytes.workspace = true
@@ -26,7 +22,6 @@ serde_json.workspace = true
 subtle.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true

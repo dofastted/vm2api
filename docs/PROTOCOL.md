@@ -1,8 +1,6 @@
 # 协议行为
 
-对齐 `src/lib/protocol/*`、`src/lib/identity/crs-persona.mjs`、`src/server.mjs` 的 `handleProtocol`。v1.5 基线（CRAG `5.0.0`，`VERSION=1.5.006`）。
-
-> **Legacy 迁移说明**：当前 Node 侧协议转换与整流链（`src/lib/protocol/*`、`src/lib/gemini/*` 整流等）已归为 Legacy，计划在 **`1.5.15`（`v1.5.150` 系列）版本之后全面下线**（逐步由 Rust 统一数据面承接）；早期 Legacy 实验组件 `protofront/`（`kin-proto-front`）已从仓库移除。
+本文按 Rust 网关 `crates/gateway/` 的实现描述：线协议解析与编码在 `gateway-proto`，清洗在 `gateway-sanitize`，各上游的出站构造在 `gateway-platform`，重试与会话在 `gateway-upstream`。
 
 进槽前的封控拦截不在本文，见 [RISK.md](RISK.md)。
 
@@ -26,7 +24,7 @@
 
 - **`vm2api` 负责（网关控制面与 CRAG 入口整流）**：
   - 负责协议转译（OpenAI/Gemini → Anthropic）、第三方 `system` / `messages[].role=system|developer` 纯文本搬迁、工具名重写与响应/SSE 反向还原、模型策略、封控、限流、多租户计费、账号池调度与故障转移。
-  - **CRAG 最终出口 `2.1.321` 结构整流（SSOT：`src/lib/protocol/crag-321-rectifier.mjs`）**：在 `kernel-request.mjs::prepareCragRequest`（`/v1/messages`，覆盖 `strictPassthrough: true` 与非严格双分支）统一执行（`/v1/messages/count_tokens` 等全部计数入口现已在网关前置门禁后统一本地估算短路，不再转发至 CRAG 或上游）：
+  - **CRAG 出口结构整流**：在 `gateway-platform/src/cc_native/` 组装 `messages[]` 时处理（`/v1/messages/count_tokens` 等全部计数入口在网关前置门禁后统一本地估算，不转发至 CRAG 或上游）：
     - **合法零修改快路径**：已满足 Claude Code `2.1.321` 结构与 `cache_control` 不变量的请求原引用返回（0 分配、0 改动，保留官方缓存前缀、续传哈希、未来官方扩展字段与 `scope`/`evict_on_complete`）。
     - **非法/版本漂移载荷就地修复为合法 `2.1.321` 结构**（即使开启 `crag_strict_passthrough: true` 也强制检查，应对入站官方客户端版本与槽内 `2.1.321` 不一致的场景）：
       1. `messages[0]` 携带非指令 `role: "system"`：`tool_addition(tool_definition)` 提升至顶层 `tools[]`（按 `name` 去重，重名覆盖项延后至首条 `user` 后）；无 `clear_at` 前导文本提升至顶层 `system[]`；`tool_removal` / `tool_reference` / `clear_at` 延后至首条 `user` 后。
@@ -61,62 +59,62 @@
 
 ## 非官方人设
 
-每次请求热读 `routing.compatibility`（改盘无需重启 Node）。仓库配置为：
+网关监视 `routing.json`，面板保存或改盘后无需重启控制面。常用键：
 
 | 键 | 值 | 含义 |
 |----|----|------|
 | `persona_preset` | `official_full` | 使用独立的完整官方模板；`official` 保留原有官方提示词 |
-| `overlay_preset` | `off` | 不向首条 user 注入 overlay |
-| `persona_park` | `false` | 与 `overlay_preset=off` 对齐 |
+| `overlay_preset` | `off` | 只保存和校验，网关出站不读取 |
+| `persona_park` | `false` | 控制台和网关都不读取 |
 | `cache_ttl` | `1h` | 非透传请求缺失 TTL 与平台新增 marker 的缺省 TTL；`x-kin-cache-ttl` 参与首次会话选择。调用方显式 `1h`、`5m`、`1h → 5m` 保留；官方透传保留调用方缺失 TTL |
 
 **第三方零缓存信号（#4129）**：`cache_ttl` 只决定 TTL，不算调用方的缓存意图。第三方 Anthropic `/v1/messages`（非官方 Claude Code、非 `count_tokens`）若没有 `x-kin-cache-ttl` 请求头，`tools` / `system` / `messages` / 内容块 / 顶层都没有任何 `cache_control`，且目标 CRAG 槽位在能力里声明了 `request_cache_ttl_none`，网关向 CRAG 发送 `cache_ttl: "none"`（`preserve_cache_breakpoints: true`），自身也不再补滚动断点和固定 system 断点，最终上游 POST 不含任何缓存断点。未声明该能力的旧 CRAG 槽位、带任意调用方 marker 或 TTL 请求头的请求、官方 Claude Code 流量都保持原行为。`"none"` 不能通过请求头或 `compatibility.cache_ttl` 选择。
 
 **official / official_full 模板**统一采用 2.1.303 OAuth 抓包中的 harness + guidance；顶层 `system` 只装提示词与调用方 `caller_system`。Environment 放入 `messages[].role=system`，不打缓存点，不混入顶层提示词。身份和 billing 入口跟随 `cc_entrypoint`。所有档位均使用 2.1.303，不再提供单独的 `official_303` 选项；旧值读写时归一为 `official_full`，旧开关和模板迁移到完整版，已有明确的完整版配置优先。
 
-**official_full 环境扩展**额外提供抓包中的工具 / agent / MCP / skills 长说明（`{{env_instructions_303}}`），默认不加载，可开启、改写或整块移除。抓包样本仅为文字，不会创建对应工具能力，启用前须按实际客户端修改。个人目录、实时日期与剩余 token 不固化到该长说明。模型附加句也写入环境区域。时区和语言通过 `{{env_timezone}}` / `{{env_locale}}` 独立按需加载，默认关闭。
+**环境扩展**：长环境说明与模型附加句两个按档键网关仍会下发，但当前 CRAG 内核不使用，控制台不显示。时区和语言独立控制，缺省值见下文「按档开关」。
 
-**zero 模板**仅保留 billing，不自动追加环境。自定义档空模板回落 official；已保存的自定义模板不被默认模板覆盖。模板块可用元数据 `role: "system"` 指定环境区域，未指定时进入顶层 `system`；该元数据不会出站。
+**自定义模板不进请求**：`compatibility.persona_templates` 仍可通过 `PUT /api/panel/routing` 保存（控制台不提供编辑和预览入口，已存的值原样保留），但网关不把任何一档的模板正文（含 `role: "system"` 元数据块）拼进出站请求。四档的实际出站内容见下文「统一系统提示词」。读取它的只有两处：0注入从 `persona_templates.zero` 的 billing 块解析计费字段；`official` / `official_full` 档存了非空模板时，入站的固定官方判定返回否。
 
-**agent prompt 常驻约束**：默认不启用。`compatibility.agent_standing` 仍保留内置 distillation / 思维链 / NSFW 四行文本（显式空串 = 不加，上限 2000 字符），只有当前档的 `agent_standing_presets` 显式为 `true` 才经 `{{agent_standing}}` 写成 agent 块第一段：official / 0注入 在 `caller_agent` 之前，official_full 在 `agent_official` 之前（同一块）。关掉后 0注入 无调用方 agent 时回到零宽占位；已有显式开启的配置不被覆盖。
+**agent prompt 常驻约束不进请求**：`compatibility.agent_standing` 与 `agent_standing_presets` 可以保存（控制台不显示），但网关出站不读取这两个键，任何档位都不会把常驻约束发给上游。
 
 **按档开关**（`{official,official_full,zero,custom}: boolean`）：
-- `agent_standing_presets`：是否写常驻约束，缺 map 或缺 key 视为关。控制台开关、预览与 Node 出站使用同一缺省语义。
-- `agent_standing_hide_presets`：常驻约束是否从客户端 usage 中扣除，缺 map/key 视为开，独立于整档遮罩；未启用约束时不扣约束 token。cli-hop 0注入 同样生效。
-- `persona_env_presets`：是否写生成的 `{{env}}` / `{{env_timezone_only}}` / `{{env_official}}` 及槽位 `{{timezone}}`，缺 map/key 视为开。关闭时删除生成的整个环境块（含官方完整档 continuation 环境块），不留下带 cache 的零宽环境占位；调用方或自定义模板字面写入的 Environment / 时区保留，不用槽位时区覆盖。控制台预览与最终出站一致，各档独立。
-- `persona_env_instructions_presets`：完整版长环境说明，缺 map/key 视为关。
-- `persona_timezone_presets` / `persona_locale_presets`：独立加载槽位时区 / locale，缺 map/key 视为关。`persona_env_presets=false` 同时停用所有生成的环境消息，包括模型附加句；调用方已有 `role=system` 原文保留。
-- `persona_hide_presets`：整档 usage 遮罩（billing / identity / agent / Environment 等 `hide:true` 块）。缺 key 时依次回落旧全局 `persona_hides`、该档模板的 `hide` 标记（默认 zero 开、其余关）。槽位单独指定人设时读该槽位档的开关；cli-hop 0注入 关掉后 CLI billing + Environment 计入 usage。
+- `agent_standing_presets` / `agent_standing_hide_presets` / `persona_hide_presets`：只保存和校验，网关不读取，不影响出站内容，也不影响 usage 扣除。是否遮罩和扣除依次看：官方 Claude Code 与直通请求不遮罩；调度池成员 / 调度池设置；虚拟机设置；下面的 `usage_passthrough_presets`。
+- `persona_env_presets`：Environment 总开关。缺 map/key 时 `official_full` 视为开，`official` 视为关。关闭后内核收到 `sections.environment.enabled=false`；调用方环境的处理见下文。
+- `persona_harness_presets` / `persona_guidance_presets`（或 `persona_block_presets[档].harness` / `.guidance`，后者优先）：核心提示词与行为指引。缺省 `official_full` 开、`official` 关。调度池显式设为 `official` 时用该档缺省值，不看这些开关。
+- `persona_env_instructions_presets` / `model_env_extra_presets`：长环境说明、模型附加句，缺 map/key 视为关。网关会下发，但当前 CRAG 内核不使用，控制台不显示；已存的值原样保留。网关判断环境段是否发送时仍看这两个键：任一为真，即使 Environment 段开关关着也照常发送，需关 `persona_env_presets` 才停。
+- `persona_timezone_presets` / `persona_locale_presets`：槽位时区 / locale。CRAG / SHM 的 `official` / `official_full` 档上，缺 map/key 视为开（环境段会发送时），控制台开关按同样的缺省值显示。`persona_env_presets=false` 同时停用这两项。
 - `usage_passthrough_presets`：面板开关「打开隐藏system提示词回传,同时扣除计费」。缺 map/key 默认关闭，此时无动作：不遮罩回包里的系统提示词，对外 `usage` 与计费也包含网关注入的 token。开启后遮罩回包中泄露的注入系统提示词，并从对外 `usage`、用户计费与 `usage_logs` 扣除系统注入 token（调用方自带的 system 保持原样，原始 usage 仍留在 `request_attempts` 供对账），适合经 NewAPI 等下游面向客户计费。按档及槽位生效档分别设置。
 
-native cli-hop 优先完整保留 Node 已组装、带 billing 的 wire system，不在后面重加槽内 Environment。Node 关闭当前档 Environment 时，CLI 预处理保留调用方环境原文，HTTP 出站也跳过槽位时区刷新；没有调用方环境就不发送 Environment 块。启用时沿用原有槽位环境规则。调用方真正的 `You are an agent for Claude Code...` 和 `Notes:` 不会被当作自产内容删除。无 Node billed wire system 的独立 CLI fallback 仍沿用自己的布局，不在本次修改范围；槽位必须使用支持 wire-system 保留的 CLI 产物，旧 ELF 不会因修改控制面配置而自动更新。
+native cli-hop 优先完整保留控制面已组装、带 billing 的 wire system，不在后面重加槽内 Environment。控制面关闭当前档 Environment 时，CLI 预处理保留调用方环境原文，HTTP 出站也跳过槽位时区刷新；没有调用方环境就不发送 Environment 块。启用时沿用原有槽位环境规则。调用方真正的 `You are an agent for Claude Code...` 和 `Notes:` 不会被当作自产内容删除。无控制面 billed wire system 的独立 CLI fallback 仍沿用自己的布局，不在本次修改范围；槽位必须使用支持 wire-system 保留的 CLI 产物，旧 ELF 不会因修改控制面配置而自动更新。
 
-调用方 `messages[].role=system` 和 tools / `tool_choice` 保留；`overlay_preset=off` 不挂 prompt-leak / identity / no-tools reminder。
+本段是槽内 CLI 的行为，实现不在本仓库。网关侧另外会在 CRAG / SHM 槽的 `official` / `official_full` / `custom` 档剥掉调用方 Environment 里的时区 / 语言行（内置压缩、标题等任务除外），不受环境开关影响。
+
+调用方 `messages[].role=system` 和 tools / `tool_choice` 保留。
 
 四闸通过的官方 Claude Code 原生请求在 persona 入口直接返回：不 rewrite、不重复追加已有官方 system、不 park、不藏 usage。只有 UA 而没有官方 system 的请求不通过四闸，仍按第三方完整模板处理。
 
-遗留 `persona_inject=rewrite|overwrite|append|none` 仍可用，但不是仓库配置默认值。`rewrite` 使用 KIN 短 agent + env；`overwrite` 使用完整 agent_prompt + continuation + Environment。system提示词页保存时三档写回 `official_prompt` / `official_full` / `zero`；自定义才保留旧 inject。
+遗留 `persona_inject` 只在没有 `persona_preset` 时参与选档。控制台保存时会按所选档位一并写回。
 
 权威开关是 `routing.json` 的 `compatibility.persona_preset`（system提示词）与 `cache_ttl`（设置 → Anthropic → 会话 → 提示词缓存时长，可选 `5m` / `1h`，缺省 `1h`，点击「保存」生效）。该值仅是默认值，不覆盖请求头、请求显式 TTL、已有会话锁定值或 system 模板显式 TTL；官方透传的调用方 marker 及缺失 TTL 保持原样。`vms/<id>/run/kernel.json` 不是第二套面板：面板保存、槽位「跟随全局」、外部改写 `routing.json`，或虚拟机环境保存时区之后，才把解析结果投影进去（`persona_preset`、`system_layout`、`default_cache_ttl`、`timezone`）。`system_layout` 只有 `zero` 与 `identity`（`official` / `official_full` / `custom` 都是 `identity`）。字节没变不重写。kernel 热读该文件，不必重启槽。Codex 槽不写。手改 `kernel.json` 会在下一次投影时被盖掉。
 
 ### 统一系统提示词（`prompt_spec` v1，跨 `cli-node` 与 CRAG）
 
-Claude 系统提示词统一由 `compatibility.persona_preset`（以及槽位 `vm.persona_preset`、池级策略 `M1b`）作为唯一真值源，解析为抽象 IR `prompt_spec` v1 后按目标内核编译投递：
+档位由池策略、槽位 `vm.persona_preset`、全局 `compatibility.persona_preset` 依次决定。网关不下发模板正文，发给上游或内核的内容如下：
 
-- **`cli-node`（免费内核）**：通过内部请求 envelope 顶层 `prompt_spec` 透传给 `kin-kernel` / `cli-node`（绝不混入发往 Anthropic 上游的 `envelope.body`），同时投影 `persona_preset` / `system_layout` 到 `kernel.json`。0注入下第三方 `messages[].role="system"` 默认继续折叠并记录 `hop_meta.cli_zero_role_system="folded"`；在目标内核支持 `zero_role_system_passthrough_v1` 能力或显式开启 `compatibility.cli_node_preserve_zero_role_system: true` 后按 0注入口径原样透传（设为 `false` 可随时强制回退折叠）。
-- **CRAG V4**：能力包含 `prompt_spec_v1` 时通过 `body.crag_prompt_spec` 下发完整 IR，并附带对齐的 `crag_persona_preset`（`official` / `official_full` / `zero` / `custom`）、`crag_prompt_version`、`crag_env`；对未升级旧版 CRAG（V3，无 `prompt_spec_v1`）自动回退到 `crag_prompt` replace/append 协议（保持 64 KiB 字节上限与 `prompt_replace_empty` fail-closed 能力校验边界）。遗留 `compatibility.crag_persona_preset` 仅在 `persona_preset` 缺省时作为兼容回退读取。
+- **CRAG / SHM 槽**：网关在内核 envelope 里带 `crag_prompt_spec` v1（档位 `mode`、身份句位置、段落开关 `core_prompt` / `behavior_guidance` / `environment`、调用方 system 处理方式 `replace` / `preserve`）和 `crag_persona_preset`。两个官方档的固定 `system` 由内核按这些开关生成，内核版本不支持 `count_tokens` 的 `prompt_spec` 时由网关写固定官方块。遗留 `compatibility.crag_persona_preset` 仅在 `persona_preset` 缺省时作为兼容回退读取。
 
 | 档位 | 默认行为 |
 |------|----------|
-| `official`（官方提示词） | 仅保留计费头与官方身份句（`You are Claude Code, Anthropic's official CLI for Claude.`）；核心提示词（`harness`）、行为指引（`guidance`）、环境注入（`env` 及子项）均默认关闭并可独立开关。 |
-| `official_full`（完整官方提示词） | 保持现有完整官方 CC 提示词逻辑（默认开启核心提示词与环境注入；行为指引及环境子项独立可控）。 |
-| `zero`（0注入） | 剔除全部官方系统提示词与官方身份句，将官方身份句写入计费头（默认 `prompt=<...>`，可通过面板 `compatibility.zero_billing_key` / `zero_billing_format` / `zero_billing_value` 热配置并随 `prompt_spec.identity` 实时下发到 `cli-node` / CRAG，无需重编内核）；原样保留调用方业务 `system[]` 与缓存断点，不注入任何环境段；官方流量不向 `messages[0]` 迁移。CRAG V4 headless bridge 上的第三方流量（无自定义 zero 模板）因上游会对 system 里的第三方 agent 提示词回 400，改为沿用其它档位的搬迁闸门，把 `system[]` 搬到首条 user 消息开头（`cache_control` 随块保留、`system` 清空）；自定义 zero 模板、旧 TUI worker、池显式 `zero_inject` / `override` / `passthrough` 不搬迁。 |
-| `custom`（自定义） | 由 `vm2api` 编译用户自定义模板块并统一下发到 `cli-node` 或 CRAG。 |
+| `official`（官方提示词） | 默认只有计费头与官方身份句（`You are Claude Code, Anthropic's official CLI for Claude.`）；核心提示词、行为指引、环境注入默认关闭，可按档打开。 |
+| `official_full`（完整官方提示词） | 默认开启核心提示词、行为指引与环境注入。 |
+| `zero`（0注入） | 不带官方系统提示词与环境段；身份句写进计费头（默认 `prompt=<...>`，可用 `compatibility.zero_billing_key` / `zero_billing_format` / `zero_billing_value` 或 `persona_templates.zero` 的 billing 块改写）；调用方业务 `system[]` 与缓存断点原样保留。 |
+| `custom`（自定义） | 只保留调用方自己的 `system[]`，不带官方提示词、不带环境段。控制台里的自定义模板正文不会发送。 |
 
 官方 Claude Code 的 `agent_summary` 旁路只按当前完整摘要指令识别，使用独立执行会话, stickyKey 为空. 默认独占席位. 家族模式下, 有效根登记使摘要共享根席位并计入 m, 可与父请求并行执行. 根 VM 不可用时, 已验证的摘要用独立摘要 ID 在其他 VM 申请普通席位, 包括外形与短探测相同的单轮 Haiku 摘要. CRAG 的工具续接按工具 ID 认领，换 session ID 不会隔离继承的 `tool_result`：print 入核前，仅将已识别摘要的末条 user 消息中的工具结果展开为只读标签和原始内容块，保留正文、图片、错误标记、缓存断点及尾随 system 提示。历史工具调用/结果对与正常主请求保持原样；不靠匹配工具输出里的 `tool_result replayed` 文本触发清洗，不吞真实重放错误、不重发已消费结果。
 
 
-面板预览表达 Node 给出的模板内容；cli-hop 最终线序以上述 CLI-owned 前缀为准，不把 Node 对象预览当成最终 wire 抓包。更新 CLI 二进制后需要替换槽内副本并重启相应 kernel/CLI；配置热读不能让旧进程自动加载新 ELF。删除旧环境文本后首次前缀会冷写，后续 cache_read 数值须实测，不能保证必然不低于旧值。0注入 + 常驻约束关闭 + 无调用方 agent 的真实模型可见输出须单独验收。
+控制台预览按当前开关列出会发送的段，文本是控制面内置样本，与内核实际渲染的版本可能有出入。更新 CLI 二进制后需要替换槽内副本并重启相应 kernel / CLI。
 
 槽位 JSON 透传（经 Rust 内核，不需因人设重建槽内二进制）。
 
@@ -127,14 +125,6 @@ Claude 系统提示词统一由 `compatibility.persona_preset`（以及槽位 `v
 ## Anthropic 工具结果裁剪与缓存
 
 `routing.compatibility.preserve_pruned_tool_results` 默认关闭。开启后，Anthropic 订阅请求只要有客户端明确给出的会话标识即可参与。官方 Claude Code 原样转发和付费 API 直连跳过此步骤。`routing.compatibility.tool_result_prune_cache_mib` 支持 16 / 32 / 64 / 128 MiB，默认 32 MiB，调低上限即时淘汰，关闭时清空。
-
-旧版 Node 链路的 `routing.compatibility.crag_drop_foreign_thinking` 让 CRAG print 在发出前丢掉不是本账号签发的 thinking 块，三态（不控制 Rust 网关的「思考签名」）：
-
-- `false`（缺省）：不丢，原样重放调用方历史，等上游回 thinking 签名 400 再修。
-- `'foreign_only'`：只丢 `thinking_signature_owners` 里**记在别账号**上的块；没有记录的保留。换槽后不必先撞一次签名 400，也不会因签名记录不完整（清库、记录开始前的老会话）误丢本账号的 thinking。
-- `true`：记在别账号上的、以及**没有记录**的块一并丢。记录不完整时会误丢本账号的 thinking 并让提示缓存失效。
-
-命中进行中的工具循环时清掉循环内 thinking 并关闭 thinking。结果记在 `hop_meta.thinking_owner_crag`（`mode` 为生效档位，`unknown_kept` 为 `foreign_only` 下保留的无记录块数）。
 
 仅识别两种工具文本替换。DeepSeek Harness 保留前 4096 和后 1024 个 Unicode 码点，中间为 `\n\n[... tool result middle pruned ...]\n\n`。OpenCode 将整段换成 `[Old tool result content cleared]`。其他格式、修改过的历史和无法确认上下文余量的请求沿用客户端内容。OpenCode v1.0.0 仅在使用 `opencode` 提供方时自动带 `x-opencode-session`。直连网关需显式提供稳定的会话标识。
 
@@ -164,16 +154,16 @@ Claude 系统提示词统一由 `compatibility.persona_preset`（以及槽位 `v
 
 显式携带既有 `x-kin-health-real` 标记的真实健康请求，在同样的 Haiku 4.5、1–64 token、单 user、无 system/tools/显式 thinking 条件下补 disabled，不以诊断标记的正文长度排除；没有此标记的普通长正文保持原行为。
 
-CRAG 需配套原生 helper 将显式 disabled 送到官方 Claude 的最终 fetch 边界；旧签名内核可能忽略该字段。修改 Node 或只热写配置不等于已更新运行中的 CRAG；新内核需要按现有签名交付与排空安装流程生效，不能用全局 `CLAUDE_CODE_MAX_OUTPUT_TOKENS` 覆盖所有模型来替代。
+CRAG 需配套原生 helper 将显式 disabled 送到官方 Claude 的最终 fetch 边界；旧签名内核可能忽略该字段。修改控制面或只热写配置不等于已更新运行中的 CRAG；新内核需要按现有签名交付与排空安装流程生效，不能用全局 `CLAUDE_CODE_MAX_OUTPUT_TOKENS` 覆盖所有模型来替代。
 
 
 ## beta 与 1M
 
 - 存盘的 `kin-cc-headers.json` **只**留 `anthropic-version` / `anthropic-beta`。UA、stainless、session、accept-language 只出槽位指纹 + 代码 pin。
-- Node 协议清洗和 worker envelope 的 UA 入口统一读取 `routing.compatibility.cc_entrypoint`（缺省 `cli`，可显式选择 `sdk-cli`），覆盖槽位身份中的旧入口，不采用调用方 UA；版本号仍取槽位身份 / 代码 pin。Setup Token / API Key 的 inference-only UA 不变。原生 cli-node 的最终 UA 由 CLI 读取 `kernel.json.cc_entrypoint` 生成，不把 envelope 当作最终抓包。Stainless 是 `js` / `Linux` / `x64` / `node` / `v26.3.0` / `0.128.0`，`retry-count=0`；CLI 把配置的毫秒 timeout 转为秒写入头（缺省 `600`）。CCH 是 billing body 参数，不属于 UA。
+- 协议清洗和 worker envelope 的 UA 入口统一读取 `routing.compatibility.cc_entrypoint`（缺省 `cli`，可显式选择 `sdk-cli`），覆盖槽位身份中的旧入口，不采用调用方 UA；版本号仍取槽位身份 / 代码 pin。Setup Token / API Key 的 inference-only UA 不变。原生 cli-node 的最终 UA 由 CLI 读取 `kernel.json.cc_entrypoint` 生成，不把 envelope 当作最终抓包。Stainless 是 `js` / `Linux` / `x64` / `node` / `v26.3.0` / `0.128.0`，`retry-count=0`；CLI 把配置的毫秒 timeout 转为秒写入头（缺省 `600`）。CCH 是 billing body 参数，不属于 UA。
 - cli-node SDK 请求显式带 `Accept: application/json, text/event-stream`、`Accept-Encoding: gzip, br`。`Content-Length` 在 CCH 密封和最终序列化之后按 UTF-8 字节数设置；不是响应长度，不能拿它填写 SSE 响应。该补齐构建尚未进 payload，不能据代码或 envelope 推断运行中的 CLI 已发送这些头。
 - 新 CLI 在最终 `fetch` 调用前，经任务隔离的内部事件回传请求头。debug 日志的 `outbound_headers_source=cli_final` 时，`outbound_headers` 才是此处采集的实际值；凭证及未列入公开清单的自定义头值在离开 CLI 前脱敏。此值不含底层 HTTP 实现后加的 Host / HTTP/2 伪头，不是 TLS 抓包。内部事件不下发调用方、不计作首 token 或启动上游 idle 计时；重试记录最后一次采集结果。
-- Node → worker 的头另存 `worker_envelope_headers`。旧 CLI 无回传或该次尝试尚未发送时，最终头为 null、source 为 `unavailable`，不回退成 envelope。旧日志缺少 source，保留原值但不标为最终值。`outbound_body` 仍是 worker envelope 的请求体，未改为 CLI 最终序列化字节；需同时升级 Node / web / cli-node，kernel 已有的通道无需修改。
+- 控制面 → worker 的头另存 `worker_envelope_headers`。旧 CLI 无回传或该次尝试尚未发送时，最终头为 null、source 为 `unavailable`，不回退成 envelope。旧日志缺少 source，保留原值但不标为最终值。`outbound_body` 仍是 worker envelope 的请求体，未改为 CLI 最终序列化字节；需同时升级控制面 / web / cli-node，kernel 已有的通道无需修改。
 - 非官方裸模型 **不注入、不重放** `context-1m-2025-08-07`。入站末尾 `[1m]`（如 `claude-sonnet-5[1m]`）在矩阵允许时注入该 beta（官方/非官方都算）。
 - 官方 CC：矩阵 `betas.pass_context_1m` 决定透传/剥离；未入库时回退 `defaults.context_1m_whitelist`（seed：`sonnet-5*`）。同一 `[1m]` 后缀在允许时也会注入。
 - 出站 `model` 去掉 `[1m]` 后缀。
@@ -206,34 +196,13 @@ CRAG 声明 `provider_managed_tools_v1` 且支持对应工具时使用独立的 
 - OpenAI `response_format` → `output_config`；`refusal` → `content_filter`
 - 空 refusal 记 `content_filter_refusal`
 
-## 搜索历史重放
+## 搜索历史与缓存标记报错
 
-旧 `server_tool_use` / `web_search_tool_result` / 加密 `search_result` 被当前上游拒绝时，`search_repairable` 仍只在该请求内做一次纯文本修复重试；这不是 `slot_busy`，每个执行 lease 都在 hop 的 `finally` 释放，不清除原会话 pin。
-
-若同一 VM / 账号 / 模型 / 凭据代际的修复跳确认成功，`FailoverRunner` 在进程内记录该入站会话的精确搜索历史和工具契约指纹。后续回合仅追加普通消息、指纹不变时，首跳直接复用既有修复，不再重复发送已知失败的历史。首次遇到、内容改变、新增搜索、不同会话或执行上下文均原样尝试；修复失败不记录。已知修复后来仍被拒绝时，返回真实错误并丢弃记录，不重发同一份展开体。
-
-记录只保留指纹，不保存历史正文；最多 512 项，空闲 1 小时失效，与 Anthropic cache TTL 无关。Node 重启后重新学习，因此首个携带旧历史的请求仍可能经历一次 400 → 修复 → 200。无需数据库迁移，不修改生产 persona、凭据、容器或 kernel/CLI。
+上游返回与 `cache_control`、`search_result`、`web_search_result` 或 `encrypted_content` 有关的 400 时，错误归类为 `search_or_cache_invalid`（`vm2-risk/src/upstream.rs`）。网关不在进程内记录搜索历史指纹，也不做纯文本修复重试。
 
 ## thinking 历史与签名
 
-旧版 Node 链路在出站前用 `stripInvalidThinkingBlocks` 保留可回放的历史思维块（Rust 网关的独立开关见下文）：
-
-1. `thinking` 即使文本为空，只要有完整签名也保留；这是 `display: omitted` 的正常响应形态。
-2. Opus / Sonnet / Haiku 5.5：非空且非 dummy 的签名都算有效，不看长度；`redacted_thinking` 有 `data` 就留，没有 `data` 时再看签名。历史里只要有一块无效，整段 thinking / `redacted_thinking` 都拆掉，只留正文；拆完没有内容的轮删掉。全部有效时不拆。
-3. 更早的型号仍逐块过滤：签名短于 24、空签名、dummy 签名删掉，合法签名块留下。`redacted_thinking` 不看 `data`，只在签名达到 24 字符时留。
-4. 保留路径（cli-hop 首跳，以及默认 HTTP hop）不走上面的拆链，只在 `stripInvalidThinkingBlocks` 的这一支里处理：`redacted_thinking` 不看 `data` 和签名，原样留。`thinking` 只有签名可用（非空、不少于 24、非 dummy）才留，空正文也留；缺失、空、短于 24、dummy 的删掉，不再补 `signature: ""`。不走保留路径时，`redacted_thinking` 仍按上面第 2、3 条删。当前没有按账号归属过滤签名的步骤。
-
-HTTP hop 与 cli-hop（`prepareCliHopBody`）共用内容预过滤，但缓存职责不同。cli-hop 首跳保留签名可用的 thinking 指纹，没有可用签名的删掉；签名修复重试才清除其余块。官方家族开启 `official_cc_passthrough` 时，合法的 caller marker、显式 TTL、缺失 TTL 和位置原样保留；若出现超过四点、thinking marker、嵌套 `tool_result.content` 断点、非法 TTL 或 `5m`（含缺失）后出现 `1h`，由统一缓存整流（`repairCacheBreakpoints`）自动纠错而不直接返回 `400 invalid_cache_control`。若 CRAG 内核在调度前因原生历史锚点或系统块不匹配拒绝（`CRAG_CACHE_CONTROL`），策略层触发 `cache_control_repairable` 单次同账号修复重试：剥离调用方 `cache_control`、保留 thinking 块，由 CRAG 按会话 TTL 重新打点。
-
-关闭透传或非官方请求仍按所选人设组装。调用方显式 TTL 保留：显式 `1h` 保留 `1h`，显式 `5m` 保留 `5m`，合法的 `1h → 5m` 各自保留；省略 `ttl` 的缺省 marker 在渲染与入核前按 Web `compatibility.cache_ttl`（会话 pin 值）补齐（前面已有显式 `5m` 时补 `5m`，避免 `5m → 1h` 逆序）。HTTP hop 的 `preserve_client=true` 保留已有 message marker 位置并补齐缺失 TTL；无 message marker 时，才按配置补最后消息及 `messages.length>=4` 时倒数第二 user 的点。
-
-平台新增的缺省 marker 使用入站会话 pin 值（菜单选 `5m` 且请求没有另选时，新增点使用 `5m`），不覆盖 caller 或模板显式 TTL。按 `tools → system → messages → 顶层自动缓存` 检查顺序；Node 整流将缺失或非法 TTL 补为本次缺省值，并把 `5m` 之后非法出现的 `1h` 降为 `5m`，此前合法显式 marker 不动。模板自产点仍遵守剩余预算；非法模板返回 request-scoped 400，零上游执行，不换号、不冷却。
-
-识别为官方 Claude Code 家族但未开 `official_cc_passthrough` 时，请求与第三方一样先剥离成标准 Anthropic 结构，再按槽位档重写 system；识别本身不再保留入站 system。凡经重写的入站（官方家族与第三方客户端一样），不写 `ttl` 的 marker 都表示未选择，渲染前按会话 pin 值（Web `compatibility.cache_ttl`）补齐，CRAG V3 同时发送 `preserve_cache_breakpoints: false` 与 `cache_ttl`，cli-hop、CRAG、HTTP hop 与 API 直连一致。当生效档位为固定 `official` / `official_full`（非显式自定义 `persona_templates`、非池级 `passthrough`/`zero_inject`/`override`、非 API `body_policy=caller`、非 `auto_mode_classifier` 分类器请求）时，无论 `official_cc_passthrough` / `crag_strict_passthrough` 开关状态如何，均强制剥离入站计费头与全版本官方 CC 前缀、将附带非官方/辅助任务及第三方系统提示词幂等包裹 `<system-reminder>` 迁入首条 `user` 消息（保留 `cache_control`），顶层 `system` 固定替换为 2.1.321 官方提示词或完整官方提示词（CRAG V4 / `cli-hop` 下发 `caller_system.policy: "replace"`）；仅在非固定档位打开透传（或 API 端点显式启用 `body_policy=caller`），才跳过补齐并按 `official_cc_passthrough` 保留调用方缺失 TTL。入站请求头不能跳过剥离。
-
-native CLI 对已有缓存 marker 的 wire system 直接保留块边界、显式 TTL 和省略 TTL，wire tools / messages 同样保留。仅对 CLI 自有 marker 补 TTL，优先请求显式 TTL（混合时 5m）→ slot `kernel.json.default_cache_ttl` → 1h，并按保留内容占用后的剩余预算裁剪。Rust kernel 不增删 marker、不重打 last、不自动降级 TTL。HTTP hop 与 native envelope 的日志/计费保留上游真实 5m/1h 分桶；仅缺少分桶的用量或 message_delta 超过既有分桶的增量使用缺省 TTL 归类。Node 对象不等于最终 wire，源码验证也不等于已发布或部署新 CLI 二进制。
-
-长度够的签名原样转发，由 Anthropic 验。5.5 的非 dummy 签名在非保留路径原样转发，不按 24 字符预过滤；保留路径仍要求不少于 24。签名是 opaque 加密内容，当前模型 / 账户 / 会话前缀不匹配时可能被丢弃或返回 400 `Invalid \`signature\` in \`thinking\` block`。网关不伪造真实签名，也不给缺签名的块补空字段。切换账号时不改写已有签名；`cli-node` 仍按现有登录 / fallback 逻辑清理签名块。
+历史签名是否保留由下面的开关决定。调用方的缓存断点与 TTL 在 `gateway-ir` / `gateway-platform` 里按出站约束整理；缺省 TTL 取 `routing.compatibility.cache_ttl`（会话 pin 值），调用方显式的 `1h` / `5m` 保留。
 
 ### Rust 网关：思考签名设置
 
@@ -260,7 +229,7 @@ GPT 模型以账号返回的 `/backend-api/codex/models` 为准，新增 ID 不�
 
 ## 健康探测缓存
 
-`routing.health_probe`（Node 网关与 Rust `kin-gateway` 共用契约，`test/fixtures/health-probe-contract.json`）：
+`routing.health_probe`（契约见 `test/fixtures/health-probe-contract.json`）：
 
 - **出厂默认全关（`enabled` / `cache_default.enabled` 与各平台 `enabled` 均为 `false`）**：未启用时既不做定时主动探测，也不拦截入站探活
 - **正交开关**：
@@ -288,7 +257,7 @@ GPT 模型以账号返回的 `/backend-api/codex/models` 为准，新增 ID 不�
 |----|------|
 | `x-kin-delivery: verified` | 缓冲到终态 |
 | `x-kin-queue: off` | Claude 号池不排队等席位：能立刻拿到席位与内核槽位就照常接，全池没有可用席位时即回 529 `pool_overloaded`，不进全池等待队列。会话的原号被别的会话占满时按号池 `session_overflow_policy` 处理，且不做原号等待：默认 `spill_immediately` 换到别的号，`strict` 不换号、回 429 `session_node_busy`。同一会话的多轮仍按会话队列依次执行（`session_queue_timeout_ms`，默认 60 秒），不受此头影响。开启 `failover.keep_session_home` 时，原号内核没有空槽即回 529 `pool_overloaded`（`reason: session_home_slot_busy`），不等待 |
-| `x-kin-cache-ttl: 1h` | Node 重写模式的首次会话 TTL 选择；不覆盖 native 透传 caller / 模板显式 TTL |
+| `x-kin-cache-ttl: 1h` | 重写模式的首次会话 TTL 选择；不覆盖 native 透传 caller / 模板显式 TTL |
 | `x-kin-vm` | 仅 master：钉槽（虚拟机测试 loopback） |
 | `x-session-id` 等 | sticky 键，见 `routing.sticky` |
 | `x-kin-debug` / `x-kin-log` | 单请求日志模式覆盖 |
@@ -296,20 +265,18 @@ GPT 模型以账号返回的 `/backend-api/codex/models` 为准，新增 ID 不�
 
 槽内 kernel/worker 通道通过 trailer `X-Kin-Usage` / `X-Kin-Model` / `X-Kin-Stop-Reason` 回传合并 usage（控制面传输客户端沿用 `go-worker-client` 历史模块命名，实际推理走 Rust `cli-hop`；仓库 `worker/` 目录中的 Go 模块仅保留为 `kin-worker` OAuth Chrome TLS、`kin-egress` 与 `kin-slot-gate` 基础设施），与非流同一终态记账。
 
-## Antigravity / Gemini 路由统一预准入与会话边界（V2）
+## Google 通道的出站与会话
 
-Node 兼容入口收到上一轮带显式 ID 的多工具调用结果时，要求每个调用 ID 唯一且恰有一个结果。允许结果乱序并保留原始 ID；缺失、重复或未知 ID 返回 HTTP 400 `unmatched_tool_result`。仅有名称的旧格式仍走原有配对逻辑。一次响应能否下发整批调用取决于所用 Gemini 内核，入口校验不会把历史的多轮响应拼接成一轮。
+以下是 `gateway-platform/src/gemini_native.rs` 对 Google 通道的处理：
 
-面向 `target = 'antigravity'` 的四协议入口（Anthropic `/v1/messages`、OpenAI `/v1/chat/completions`、OpenAI `/v1/responses`、Gemini `/v1beta/models/*:(stream)generateContent`）在进入直连透传或 `/infer` 回退前统一经过幂等预准入（SSOT：`src/lib/gemini/prompt-normalizer.mjs::canonicalizeInboundForAntigravity` 与 `src/lib/protocol/gemini-convert.mjs::validateAntigravityTargetAdmission`）：
-
-- **统一清洗与前缀稳定**：剥离上游计费头（`cch=`）、CLI 自报身份与双用途工作区标签、C0/ANSI 控制符与全层级 `cache_control`；8 类保留宿主标签（含孤立开/闭标签）无条件改名避让，TypeScript 泛型不受影响；对话中段 `system`/`developer` 就地折叠为相邻 `user` 轮的 `<system-reminder>`，不改动 `system_sha256` 与历史前缀摘要；内联 `text/*` 文档块就地展开为纯文本；工具 `toolSummary` 参数自动改写为 `_client_toolSummary` 并在回包还原。
-- **Fail-Closed 400 准入**：单轮合并 `user` 文本上限 `190,000` UTF-8 字节（超限返回 `400 gemini_invalid_request`，`reason: "prompt_part_too_long"`）；仅允许内联 base64 图片（`image/png`、`image/jpeg`、`image/webp`、`image/gif`），PDF、音视频、BMP、外链 URL、`fileData`/`file_id`、`resource_link`、`item_reference`、孤立工具结果、非图片生成模型的 `candidateCount > 1` / `n > 1`、`logprobs`、`logit_bias`、`prediction`、`background: true`、顶层 `prompt` 与不支持的服务端工具均在选号前返回 `400`，不产生上游 hop 或账号熔断。未知顶层扩展字段按 7 天观测窗口剥离并记入 `hop_meta.acp_calibration.unknown_top_fields_observed`。
-  仅 `/v1/responses` 的流式请求在尚未输出时，若 `400 gemini_invalid_request` 的 `details.reason = "prompt_part_too_long"` 且 `limit`、`actual` 均为安全整数、`actual > limit`，（本地预准入与 CRAGGemini 的 `prompt_part_too_long` 信封里的顶层 `limit` / `actual` 都映射成这组 `details`；缺少或非整数则保持原 HTTP 400）改以 HTTP 200 SSE 返回唯一的 `response.failed`（`response.error.code = "context_length_exceeded"`），供客户端压缩历史后重试；不返回 `response.completed` 或 `[DONE]`，仍记失败且不生成用量、不计费。
-- **会话与回包一致性**：无显式会话种子、无客户端工具且非状态化 `/v1/responses`（`store: false` 或非 Responses 协议）的单轮请求附带 `X-Craggemini-Session-Ephemeral: 1`，不污染常驻会话池；`/v1/responses` 携带 `previous_response_id` 且仅提交增量输入时，若映射缺失/过期或跨账号无完整历史，立即返回 `404 conversation_not_found`（`retryable: false`），不静默丢失前序上下文。直连透传与回退双路径统一强制 `stopSequences`、`maxOutputTokens`、`thinking.display = "omitted"`、`disableParallelTools` 与 `stream_options.include_usage` 口径，绝不向客户端暴露底层原生会话 ID。
+- 前置 `system` 指令进入 `systemInstruction.parts[]`；对话中段的指令在原轮次内改写为 `<system-reminder>` 块；`contents[]` 严格按 `user` / `model` 交替。
+- CRAGGemini 通道按 ACP 提示词字节数守护，默认上限 `190,000`（`config/agy-acp-spec.json`）。默认策略 `truncate` 交给 CRAGGemini 分层裁剪，只在超过 4 MiB 时拒绝；`reject` 策略超过上限即拒绝。
+- CRAGGemini 不接受 `fileData`（外链引用）。
+- 续接请求带 `x-craggemini-conversation-id`；无工具的单轮短探测带 `x-craggemini-session-ephemeral: 1`，不进常驻会话池。
 
 ### Rust 网关：音视频多模态
 
-本节只描述 Rust 网关（`crates/gateway/`）。上文 Node 兼容入口的 `antigravity` 预准入仍拒绝音视频。
+本节只描述 Rust 网关（`crates/gateway/`）。
 
 - **入站识别**：
   - OpenAI Chat：`input_audio`（别名 `audio`，裸 base64 或 `data:` URL）、`audio_url`、`video_url`。

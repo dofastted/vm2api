@@ -45,10 +45,9 @@ use self::config::{
 #[cfg(test)]
 use self::config::{local_egress_proxy_url_from, looks_like_uuid};
 pub use self::selection::{
-    CODEX_KERNEL_ARCH, CODEX_KERNEL_BIN, CODEX_KERNEL_PLATFORM, CodexKernelSelectionState,
-    bundled_codex_kernel_path, codex_kernel_bin_path, codex_maintenance_dir,
-    codex_maintenance_supported, codex_selection_path, installed_codex_path, is_codex_digest,
-    selected_codex_kernel_state, write_codex_selection,
+    CODEX_KERNEL_BIN, CodexKernelSelectionState, bundled_codex_kernel_path, codex_kernel_bin_path,
+    codex_maintenance_dir, codex_maintenance_supported, codex_selection_path, installed_codex_path,
+    is_codex_digest, selected_codex_kernel_state, write_codex_selection,
 };
 
 // ============================================================================
@@ -70,6 +69,16 @@ const DEFAULT_SHARED_MAX_ACCOUNTS: usize = 1024;
 const DEFAULT_BREAKER_COOLDOWN_MS: u64 = 30_000;
 const DEFAULT_ACCOUNT_CONCURRENCY: u32 = 8;
 const DEFAULT_MAX_REQUEST_BYTES: u64 = 32 * 1024 * 1024;
+
+pub(crate) const NODE_EGRESS_MESSAGE: &str = "节点 SOCKS5 出口不可用，请检查节点连接";
+
+fn account_upsert_error(error: String) -> CodexKernelOpError {
+    // The credential importer treats a generic upsert failure as permission to write locally.
+    if error == "node_egress_unavailable" {
+        return CodexKernelOpError::new(503, error, NODE_EGRESS_MESSAGE);
+    }
+    CodexKernelOpError::new(502, "codex_account_upsert_failed", error)
+}
 
 // ============================================================================
 // File & Process Utilities
@@ -844,12 +853,6 @@ impl CodexKernelSupervisor {
         None
     }
 
-    /// True when this supervisor tracks either a live per-slot child or a shared registration for
-    /// `vm_id`.
-    pub fn is_slot_tracked(&self, vm_id: &str) -> bool {
-        self.slot_owner(vm_id).is_some()
-    }
-
     /// Diagnosis probe (#4550): which kernel actually serves `vm_id`, and its health. In shared
     /// mode an account the shared daemon does not know (`404`) may still be served by a per-slot
     /// kernel ([`Self::ensure_codex_kernel`] falls back to ABI 1); a live one is probed and
@@ -1043,7 +1046,7 @@ impl CodexKernelSupervisor {
         }
         self.upsert_shared_codex_account(vm, routing)
             .await
-            .map_err(|e| CodexKernelOpError::new(502, "codex_account_upsert_failed", e))
+            .map_err(account_upsert_error)
     }
 
     /// `credential_generation` of the account's credential file as the kernel sees it
@@ -1217,7 +1220,7 @@ impl CodexKernelSupervisor {
                 env_generation = self
                     .upsert_shared_codex_account(vm, routing)
                     .await
-                    .map_err(|e| CodexKernelOpError::new(502, "codex_account_upsert_failed", e))?;
+                    .map_err(account_upsert_error)?;
                 last = Some(err);
                 continue;
             }
@@ -1247,11 +1250,26 @@ impl CodexKernelSupervisor {
             .unwrap_or("")
             .trim()
             .to_owned();
+        // A live registration may predate the control plane's current loopback listener.
+        let node_local = vm2_hostports::host::node_id(vm).is_some()
+            && crate::cp_routes::vm_codex::is_local_egress_proxy(vm.get("proxy"));
+        let node_generation = if node_local {
+            Some(
+                self.upsert_shared_codex_account(vm, routing)
+                    .await
+                    .map_err(account_upsert_error)?,
+            )
+        } else {
+            None
+        };
         let handle = self
             .ensure_shared_codex_kernel()
             .await
             .map_err(|e| CodexKernelOpError::new(503, "codex_kernel_unavailable", e))?;
-        let mut env_generation = self.registered_generation(vm, routing).await?;
+        let mut env_generation = match node_generation {
+            Some(generation) => generation,
+            None => self.registered_generation(vm, routing).await?,
+        };
         let path = format!(
             "/internal/v1/accounts/{}/ops/refresh",
             encode_path_segment(&vm_id)
@@ -1279,7 +1297,11 @@ impl CodexKernelSupervisor {
                 });
             }
             let err = CodexKernelOpError::from_resp(&resp, "refresh_failed");
-            if attempt == 0 && resp.status == 409 && err.code == "account_generation_mismatch" {
+            if !node_local
+                && attempt == 0
+                && resp.status == 409
+                && err.code == "account_generation_mismatch"
+            {
                 if let Some(g) = self.live_shared_generation(&vm_id).await {
                     env_generation = g;
                     continue;
@@ -1289,7 +1311,7 @@ impl CodexKernelSupervisor {
                 env_generation = self
                     .upsert_shared_codex_account(vm, routing)
                     .await
-                    .map_err(|e| CodexKernelOpError::new(502, "codex_account_upsert_failed", e))?;
+                    .map_err(account_upsert_error)?;
                 continue;
             }
             return Err(err);
@@ -1766,7 +1788,16 @@ impl CodexKernelSupervisor {
     }
 
     /// Build the shared ABI 2 `AccountEnv` payload for a Codex VM (`buildSharedAccountEnv`).
-    pub fn build_shared_account_spec(&self, vm: &Value, routing: &Value) -> Value {
+    pub fn build_shared_account_spec(
+        &self,
+        vm: &Value,
+        routing: &Value,
+    ) -> Result<Value, &'static str> {
+        let (proxy_url, proxy_required) =
+            match crate::cp_routes::vm_codex::node_credential_proxy(vm)? {
+                Some(url) => (url, true),
+                None => resolve_slot_proxy(vm),
+            };
         let vm_id = vm
             .get("id")
             .and_then(Value::as_str)
@@ -1776,7 +1807,6 @@ impl CodexKernelSupervisor {
         let ps = self.per_slot_paths(&vm_id);
         let identity = resolve_codex_identity(&self.project_root, vm, &ps.installation_id_path);
         let device_id = identity.device_id;
-        let (proxy_url, proxy_required) = resolve_slot_proxy(vm);
         let enabled = vm.get("enabled").and_then(Value::as_bool) != Some(false);
         let max_request_bytes = max_request_bytes_for_routing(routing);
         // The kernel answers 429 above this number, so it must hold everything the
@@ -1814,7 +1844,7 @@ impl CodexKernelSupervisor {
         spec.insert("proxy_required".into(), json!(proxy_required));
         spec.insert("max_request_bytes".into(), json!(max_request_bytes));
         spec.insert("max_concurrency".into(), json!(max_concurrency));
-        Value::Object(spec)
+        Ok(Value::Object(spec))
     }
 
     async fn fetch_shared_registry_snapshot(
@@ -1905,7 +1935,13 @@ impl CodexKernelSupervisor {
                     let Some(next) = generation.checked_add(1) else {
                         return;
                     };
-                    let mut spec = self.build_shared_account_spec(&vm, routing);
+                    let mut spec = match self.build_shared_account_spec(&vm, routing) {
+                        Ok(spec) => spec,
+                        Err(code) => {
+                            warn!(vm_id = %id, code, "shared Codex request limit reload failed");
+                            return;
+                        }
+                    };
                     spec["expected_env_generation"] = json!(generation);
                     spec["env_generation"] = json!(next);
                     // Single CAS only: unlike a start, don't retry past a concurrent
@@ -1966,9 +2002,9 @@ impl CodexKernelSupervisor {
         if vm_id.is_empty() {
             return Err("vm_id required".to_owned());
         }
+        let mut spec = self.build_shared_account_spec(vm, routing)?;
         self.ensure_per_slot_stopped_before_shared(&vm_id).await?;
         let handle = self.ensure_shared_codex_kernel().await?;
-        let mut spec = self.build_shared_account_spec(vm, routing);
         let floor = self.generation_floors.lock().get(&vm_id).copied();
         if let Some(obj) = spec.as_object_mut() {
             let base = obj
@@ -2164,8 +2200,16 @@ impl CodexKernelSupervisor {
                 }
                 continue;
             }
-            expected_refs.push(id.to_owned());
-            specs.push(self.build_shared_account_spec(vm, routing));
+            match self.build_shared_account_spec(vm, routing) {
+                Ok(spec) => {
+                    expected_refs.push(id.to_owned());
+                    specs.push(spec);
+                }
+                Err(code) => {
+                    blocked_refs.push(id.to_owned());
+                    blocked_error = Some(code.to_owned());
+                }
+            }
         }
 
         let total_attempted = expected_refs.len() + blocked_refs.len();

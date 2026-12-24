@@ -392,13 +392,6 @@ impl RuntimeViewStore {
         self.inner.poll_mtime_fallback();
     }
 
-    /// Manually upsert an `ApiEndpointRecord` into the in-memory view.
-    pub fn upsert_api_endpoint(&self, record: ApiEndpointRecord) {
-        self.inner
-            .api_endpoints
-            .insert(record.id.clone(), Arc::new(record));
-    }
-
     /// Load hydrated `api_endpoints` + `api_endpoint_keys` + `api_endpoint_models` asynchronously from DB.
     pub async fn refresh_api_endpoints_from_db(&self) -> Result<usize, StoreError> {
         let Some(ref db) = self.db else {
@@ -543,10 +536,6 @@ impl Drop for RuntimeViewStore {
 }
 
 impl RuntimeViewStore {
-    pub fn has_scope_accounts(&self) -> bool {
-        !self.inner.scope_accounts.load().is_empty()
-    }
-
     /// Publish the risk scope view of every slot account, keyed by node key.
     pub fn set_scope_accounts(&self, accounts: HashMap<String, Arc<serde_json::Value>>) {
         self.inner.scope_accounts.store(Arc::new(accounts));

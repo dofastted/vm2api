@@ -70,7 +70,8 @@ docker() {
   fi
   return 1
 }
-node() { echo 'CRAG supplier download failed' >&2; return 22; }
+compose() { return 1; }
+node() { echo 'host node must not run' >&2; }
 '''
                     result = run_installer(
                         'INSTALL_DIR="$TEST_ROOT"; ' + command,
@@ -78,7 +79,11 @@ node() { echo 'CRAG supplier download failed' >&2; return 22; }
                         extra_env={"TEST_ROOT": tmp, "CONTAINER": str(container).lower(), "HAS_CLI": has_cli},
                     )
                     self.assertEqual(result.returncode, 1, result.stderr)
-                    self.assertIn("CRAG supplier download failed", result.stderr)
+                    # A stopped control plane cannot update CRAG; the host has no fallback.
+                    self.assertIn(
+                        "CRAG supplier download failed" if container else "crag-update 无法离线执行", result.stderr
+                    )
+                    self.assertNotIn("host node must not run", result.stderr)
                     self.assertNotIn("安装完成", result.stdout)
                     self.assertNotIn("已更新到", result.stdout)
                     self.assertFalse((Path(tmp) / "share").exists())
@@ -227,6 +232,8 @@ fetch_file() {
                 self.assertEqual(res.returncode, 0, res.stderr)
                 requested = (Path(tmp) / "requested").read_text().split()
                 self.assertIn("deploy/install.sh", requested)
+                # Nothing on the host runs Node, so the .mjs downloader is not shipped to it.
+                self.assertNotIn("scripts/fetch-payload.mjs", requested)
                 self.assertEqual([], [rel for rel in requested if not (repo / rel).is_file()])
 
     def test_fetch_release_files_backs_up_changed_compose_and_skips_unchanged(self):
@@ -419,6 +426,125 @@ compose() {
         self.assertIn(f'"{subcommand}" =>', dispatch)
 
 
+class ControlContainerTests(unittest.TestCase):
+    """Blue/green (`vm2api-<color>`) or VM2API_CONTAINER_NAME: no container is called `vm2api`."""
+
+    mock = r'''
+need_root() { :; }
+resolve_host_arch() { HOST_ARCH=amd64; }
+refresh_kvm_runner_images() { :; }
+docker() {
+  local cmd="$1"; shift
+  case "$cmd" in
+    inspect)
+      [ "${@: -1}" = "$TARGET" ] || return 1
+      echo true ;;
+    exec)
+      while [ "$1" = -e ]; do shift 2; done
+      [ "$1" = "$TARGET" ] || { echo "No such container: $1" >&2; return 1; }
+      [ "$2" != sh ] || return 0
+      printf '%s\n' "$*" >> "$TRACE"
+      [ "$2" != cat ] || printf '{"claude_version":"9.9.9"}\n' ;;
+  esac
+}
+'''
+
+    def test_every_control_plane_exec_targets_the_running_container(self):
+        green = {"bluegreen/active": "green\n", "bluegreen/container": "vm2api-green\n"}
+        custom = {".env": "VM2API_CONTAINER_NAME=vm2api-main\n"}
+        for target, files in (("vm2api-green", green), ("vm2api-main", custom)):
+            cli = f"{target} /opt/vm2api/image-bin/kin-gateway"
+            for function, expected in (
+                ("cmd_update_crag", f"{cli} update-crag /opt/vm2api "),
+                ("refresh_slot_services", f"{cli} fleet-services"),
+                ("cmd_fleet_reconcile", f"{cli} fleet-services /opt/vm2api --reconcile"),
+                ("sync_crag_protocol_spec", f"{target} cat /opt/vm2api/image-config/claude-code-spec.json"),
+            ):
+                with self.subTest(target=target, function=function), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    for name, text in files.items():
+                        (root / name).parent.mkdir(exist_ok=True)
+                        (root / name).write_text(text)
+                    trace = root / "trace"
+                    result = run_installer(
+                        f'INSTALL_DIR="$TEST_ROOT"; HOST_ARCH=amd64; {function}',
+                        mock=self.mock,
+                        extra_env={"TEST_ROOT": tmp, "TRACE": str(trace), "TARGET": target,
+                                   "BG_STATE_DIR": "", "VM2API_CONTAINER_NAME": ""},
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    calls = trace.read_text().splitlines()
+                    self.assertTrue(any(c.startswith(expected) for c in calls), calls)
+
+
+class StoppedControlPlaneTests(unittest.TestCase):
+    """No host Node: with the control plane stopped, only the image can do the work."""
+
+    # The real `compose run` attaches stdin, which under `curl | bash` is the script itself.
+    mock = r'''
+need_root() { :; }
+resolve_host_arch() { HOST_ARCH=amd64; }
+compose() {
+  cat >/dev/null
+  printf 'compose %s\n' "$*" >> "$TRACE"
+  case "$*" in
+    *"--entrypoint sh "*) [ "$HAS_CLI" = 1 ] ;;
+    *--check) return 1 ;;
+  esac
+}
+docker() {
+  if [ "$1" = inspect ]; then echo false; return; fi
+  exit 99
+}
+node() { printf 'node %s\n' "$*" >> "$TRACE"; }
+'''
+
+    def run_stopped(self, command, **env):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "scripts").mkdir()
+            (root / "deploy").mkdir()
+            # Left over from an older release; must not be run.
+            (root / "scripts" / "fetch-payload.mjs").write_text("// stub\n")
+            (root / "scripts" / "update-crag.mjs").write_text("// stub\n")
+            (root / "deploy" / "payload.json").write_text("{}\n")
+            (root / "docker-compose.yml").write_text("services: {}\n")
+            trace = root / "trace"
+            result = run_installer(
+                f'INSTALL_DIR="$TEST_ROOT"; HOST_ARCH=amd64; {command}\necho script-still-running\n',
+                mock=self.mock,
+                extra_env={"TEST_ROOT": tmp, "TRACE": str(trace), "HAS_CLI": "1", **env},
+            )
+            return result, trace.read_text().splitlines() if trace.exists() else []
+
+    def test_crag_os_sync_runs_the_image_subcommand(self):
+        result, calls = self.run_stopped(
+            "cmd_sync_crag_os", VM2API_PAYLOAD_BASE_URL="http://mirror.test"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("script-still-running", result.stdout)
+        sync = (
+            "compose run --rm --no-deps -T -e VM2API_PAYLOAD_BASE_URL=http://mirror.test"
+            " --entrypoint /opt/vm2api/image-bin/kin-gateway vm2api crag-os-sync"
+            " --dest=/opt/vm2api --manifest=/opt/vm2api/deploy/payload.json --if-pinned"
+        )
+        self.assertTrue(calls[0].startswith("compose run --rm --no-deps -T --entrypoint sh vm2api -c "), calls)
+        self.assertEqual([c for c in calls if " crag-os-sync " in c], [f"{sync} --check", sync])
+        self.assertEqual([c for c in calls if c.startswith("node ")], [])
+
+    def test_crag_os_sync_fails_when_the_image_cannot_do_it(self):
+        result, calls = self.run_stopped("cmd_sync_crag_os", HAS_CLI="0")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("crag-os-sync", result.stderr)
+        self.assertEqual([c for c in calls if c.startswith("node ")], [])
+
+    def test_crag_update_needs_a_running_control_plane(self):
+        result, calls = self.run_stopped("cmd_update_crag")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("控制面容器 vm2api 未运行", result.stderr)
+        self.assertEqual(calls, [])
+
+
 class VmMaintainTests(unittest.TestCase):
     def run_cli(self, cli_args, *, mock="", extra_env=None):
         env = os.environ.copy()
@@ -605,16 +731,10 @@ node() { printf 'node %s\n' "$*" >> "$TRACE"; }
                 " vm2api vm-maintain /opt/vm2api --dry-run --offline",
             )
 
-            # An image without the subcommand leaves the host Node helper.
+            # An image without the subcommand has no offline tool: the host never runs Node.
             result, calls = self.run_stopped(root, ["--offline"], HAS_CLI="0")
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(
-                calls[-1], f"node {root}/scripts/vm-maintain.mjs {root} --dry-run --offline"
-            )
-
-            (root / "scripts" / "vm-maintain.mjs").unlink()
-            result, _ = self.run_stopped(root, ["--offline"], HAS_CLI="0")
             self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual([c for c in calls if c.startswith("node ")], [])
 
     def test_vm_maintain_uses_the_active_blue_green_container(self):
         with tempfile.TemporaryDirectory() as tmp:

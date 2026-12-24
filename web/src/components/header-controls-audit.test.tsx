@@ -3,6 +3,7 @@ import {
   isValidElement,
   type ReactElement,
   type ReactNode,
+  createElement,
 } from 'react'
 import type { MeResponse } from '@/types/panel-auth'
 import { readdirSync, readFileSync } from 'node:fs'
@@ -329,6 +330,7 @@ vi.mock('@/context/theme-provider', () => ({
   }),
 }))
 
+const viewport = vi.hoisted(() => ({ mobile: false, resetLayout: vi.fn() }))
 vi.mock('@/context/layout-provider', () => ({
   useLayout: () => ({
     defaultVariant: 'inset',
@@ -337,7 +339,7 @@ vi.mock('@/context/layout-provider', () => ({
     defaultCollapsible: 'icon',
     collapsible: 'icon',
     setCollapsible: vi.fn(),
-    resetLayout: vi.fn(),
+    resetLayout: viewport.resetLayout,
   }),
 }))
 
@@ -370,6 +372,7 @@ afterEach(() => {
   mockAlertDialogState.tabIndex = undefined
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
+  viewport.mobile = false
 })
 
 function findElement(
@@ -450,6 +453,30 @@ describe('P2-02: ProfileDropdown and CommandMenu RBAC filtering', () => {
     expect(html).not.toContain('Type a command or search')
     expect(html).not.toContain('No results found')
     expect(html).not.toContain('>Theme<')
+  })
+})
+
+vi.mock('@/hooks/use-mobile', () => ({ useIsMobile: () => viewport.mobile }))
+
+describe('ConfigDrawer on a phone', () => {
+  it('offers nothing that would rewrite the desktop sidebar and layout', () => {
+    viewport.mobile = true
+    const html = renderToStaticMarkup(<ConfigDrawer />)
+    const reset = () =>
+      findElement(
+        ConfigDrawer(),
+        (el) =>
+          (el.props as { 'aria-label'?: string })['aria-label'] ===
+          '恢复当前浏览器的默认外观偏好'
+      ) as { props: { onClick: () => void } } | null
+    renderToStaticMarkup(createElement(() => (reset()?.props.onClick(), null)))
+    expect(viewport.resetLayout).not.toHaveBeenCalled()
+    viewport.mobile = false
+    renderToStaticMarkup(createElement(() => (reset()?.props.onClick(), null)))
+    expect(viewport.resetLayout).toHaveBeenCalledTimes(1)
+    expect(html).toContain('排版方向')
+    expect(html).not.toContain('侧栏样式')
+    expect(html).not.toContain('布局方式')
   })
 })
 

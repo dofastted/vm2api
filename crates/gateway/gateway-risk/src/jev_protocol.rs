@@ -23,9 +23,6 @@ use vm2_review::jev::http::{
     LONG_CONTEXT_HEADER, MAX_TOKENS_EXCEEDED, http_error_outcome, is_typesafe_systemone,
 };
 
-/// Convenience alias aligning with architecture docs (`JevResult` == [`JevClassification`]).
-pub type JevResult = JevClassification;
-
 /// Default noul safety threshold (`0.5`).
 pub const POLICY_NOUL_DEFAULT: f64 = 0.5;
 
@@ -36,8 +33,6 @@ pub const POLICY_NOUL_BAND: f64 = 0.08;
 /// Default System One timeout. Opted-in TypeSafe reviews allow up to 30 seconds.
 pub const JEV_TIMEOUT_DEFAULT_MS: u64 = 4_000;
 pub const JEV_TIMEOUT_MIN_MS: u64 = 200;
-pub const JEV_TIMEOUT_MAX_MS: u64 = 8_000;
-
 /// Default prescreen `/v1/chat/completions` timeout (`5000ms`), clamped to `200ms..=30000ms`.
 pub const PRESCREEN_TIMEOUT_DEFAULT_MS: u64 = 5_000;
 pub const PRESCREEN_TIMEOUT_MAX_MS: u64 = 30_000;
@@ -337,11 +332,6 @@ impl VerdictCache {
             },
         );
     }
-
-    fn clear(&mut self) {
-        self.map.clear();
-        self.order.clear();
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -395,20 +385,6 @@ impl<T: JevHttpTransport> RemoteHttpJevClassifier<T> {
 
     pub fn transport(&self) -> &T {
         &self.transport
-    }
-
-    /// Manually resumes all paused/cooling JEV API keys (including 401 auth-paused keys).
-    pub fn resume_all_paused_keys(&self) {
-        if let Ok(mut guard) = self.paused_keys.write() {
-            guard.clear();
-        }
-    }
-
-    /// Clears the in-memory SHA-256 verdict deduplication cache.
-    pub fn clear_verdict_cache(&self) {
-        if let Ok(mut guard) = self.verdict_cache.write() {
-            guard.clear();
-        }
     }
 
     fn is_key_paused(&self, id: &str, now: Instant) -> bool {
