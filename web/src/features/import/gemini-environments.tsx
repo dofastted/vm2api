@@ -1011,7 +1011,7 @@ export function GeminiBasicPrefs({
           </div>
           <Link
             to='/pools'
-            className='text-primary underline underline-offset-4'
+            className='m-tap text-primary underline underline-offset-4'
           >
             管理分组池 →
           </Link>
