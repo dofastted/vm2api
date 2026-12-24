@@ -1217,7 +1217,7 @@ async fn evaluate_pool_risk_guards(
             let (tier, matched_isp) = vm2_slot::proxy_risk::classify_proxy_value(&rv);
             let bound = vm2_slot::exit::parse_bound_vm_ids(
                 rv.get("bound_vm_id")
-                    .map(|v| vm2_slot::json_bridge::from_serde(v))
+                    .map(vm2_slot::json_bridge::from_serde)
                     .as_ref(),
             );
             for vm_id in bound {

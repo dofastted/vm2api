@@ -1379,17 +1379,16 @@ async fn set_enabled(state: PanelState, meta: RequestMeta, on: bool) -> Response
     json(StatusCode::OK, &ok(proxy))
 }
 
+/// `(pool_id, pool_name, peer_vm_id, peer_proxy_id, peer_subnet)`
+type PeerEntry = (String, String, String, Option<String>, String);
+
 /// Collect same-pool `/24` peer subnets and zero-inject status for `vm_id` without holding any
 /// async lock across DB I/O (`pools` must be loaded before locking `ctl`).
 fn proxy_risk_context_for_vm(
     pools: &[vm2_store::repos::scheduler_pools::SchedulerPool],
     ctl: &ExitController<SharedSlots>,
     vm_id: &str,
-) -> (
-    std::collections::HashSet<String>,
-    Vec<(String, String, String, Option<String>, String)>, // (pool_id, pool_name, peer_vm_id, peer_proxy_id, peer_subnet)
-    bool,
-) {
+) -> (std::collections::HashSet<String>, Vec<PeerEntry>, bool) {
     let mut forbidden = std::collections::HashSet::new();
     let mut peer_entries = Vec::new();
     let mut forbid_dc = ctl.slots.get(vm_id).is_some_and(|vm| {
