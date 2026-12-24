@@ -1431,6 +1431,8 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "vm2-jscompat",
+ "vm2-risk",
  "vm2-sched-helpers",
  "zeroize",
 ]

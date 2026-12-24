@@ -1627,7 +1627,8 @@ impl FailoverRunner {
             message,
         }) = self.pre_dispatch().evaluate_admission(&pre_input)
         {
-            let rendered = render_risk_block(inbound_proto, http_status, &code, &message);
+            // Admission only rejects models and clients, never a stored refusal.
+            let rendered = render_risk_block(inbound_proto, http_status, &code, &message, None);
             self.record_pre_dispatch_block_log(
                 ctx,
                 facts,
@@ -1754,7 +1755,7 @@ impl FailoverRunner {
                 message,
             } => {
                 if code.as_str() == "refusal_guard" {
-                    let kind = classify_refusal_kind(&message);
+                    let kind = outcome.refusal_kind.unwrap_or("unknown");
                     let loop_key = pre_input
                         .session_id
                         .as_deref()
@@ -1778,7 +1779,13 @@ impl FailoverRunner {
                     }
                 }
                 SelectedAccountVerdict::Block {
-                    rendered: render_risk_block(inbound_proto, http_status, &code, &message),
+                    rendered: render_risk_block(
+                        inbound_proto,
+                        http_status,
+                        &code,
+                        &message,
+                        outcome.refusal_kind,
+                    ),
                     code,
                     message,
                     intercept: outcome.intercept,
@@ -2157,6 +2164,7 @@ fn render_risk_block(
     http_status: u16,
     code: &CompactString,
     message: &str,
+    refusal_kind: Option<&'static str>,
 ) -> RenderedClientResponse {
     let mut rendered = write_error_as(
         proto,
@@ -2178,10 +2186,12 @@ fn render_risk_block(
             http::HeaderValue::from_static("false"),
         );
     }
-    if code.as_str() == "refusal_guard" {
+    if code.as_str() == "refusal_guard"
+        && let Some(kind) = refusal_kind
+    {
         rendered.headers.insert(
             http::header::HeaderName::from_static("x-vm2-refusal-kind"),
-            http::HeaderValue::from_static(classify_refusal_kind(message)),
+            http::HeaderValue::from_static(kind),
         );
     }
     if http_status == 429 {
@@ -2288,20 +2298,6 @@ static REFUSAL_LOOP_TRACKER: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<String, (i64, u32)>>,
 > = std::sync::OnceLock::new();
 
-pub(super) fn classify_refusal_kind(message: &str) -> &'static str {
-    if message.contains("相似") || message.contains("similar") {
-        "similar"
-    } else if message.contains("会话") || message.contains("session") {
-        "session"
-    } else if message.contains("设备") || message.contains("device") {
-        "device"
-    } else if message.contains("攻击片段") || message.contains("chunk") {
-        "chunk"
-    } else {
-        "exact"
-    }
-}
-
 /// Records a `refusal_guard` 400 hit for `key` in a 10-minute window.
 /// Returns `Some(hits)` when an operator loop-amplification warning should be emitted
 /// (at 10 hits, and every 50 hits thereafter).
@@ -2375,25 +2371,47 @@ mod tests {
         );
     }
 
+    /// Every wording of a stored-match kind, including the standalone ones: the header carries the
+    /// kind the gate matched and never one guessed from the text.
     #[test]
-    fn classify_refusal_kind_maps_known_variants() {
-        assert_eq!(
-            classify_refusal_kind("命中拒答防护：当前提示词与曾被拒答的内容相似（相似度 100%）。"),
-            "similar"
-        );
-        assert_eq!(
-            classify_refusal_kind("此会话已封禁，请开启新会话。"),
-            "session"
-        );
-        assert_eq!(classify_refusal_kind("该设备此前已被封禁。"), "device");
-        assert_eq!(
-            classify_refusal_kind("当前提示词包含曾被拒答的攻击片段，请修改后再试。"),
-            "chunk"
-        );
-        assert_eq!(
-            classify_refusal_kind("当前提示词与曾被拒答的内容完全一致。"),
-            "exact"
-        );
+    fn refusal_kind_header_follows_the_match_not_the_wording() {
+        use serde_json::json;
+        use vm2_risk::copy::{RefusalMatch, refusal_guard_error};
+
+        let row =
+            |v: serde_json::Value| vm2_jscompat::json::parse(&v.to_string()).expect("row json");
+        let cases = [
+            ("exact", None, None),
+            ("similar", Some(0.97), None),
+            ("session", None, None),
+            ("session", None, Some(json!({ "reason": "jev:abuse" }))),
+            ("device", None, None),
+            (
+                "device",
+                None,
+                Some(json!({ "subject_kind": "session", "reason": "jev:abuse" })),
+            ),
+            ("cooldown", None, None),
+        ];
+        for (kind, score, fields) in cases {
+            let hit = RefusalMatch {
+                kind: kind.into(),
+                device_id: "dev-1".into(),
+                fingerprint: None,
+                score,
+                row: fields.map(row),
+            };
+            let error = refusal_guard_error(None, &hit);
+            let message = error.message();
+            let rendered = render_risk_block(
+                WireProtocol::Anthropic,
+                error.status,
+                &CompactString::const_new("refusal_guard"),
+                &message,
+                Some(kind),
+            );
+            assert_eq!(rendered.headers["x-vm2-refusal-kind"], kind, "{message}");
+        }
     }
 
     #[test]

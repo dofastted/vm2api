@@ -675,6 +675,21 @@ pub struct PreDispatchSelectionOutcome {
     pub intercept: Option<String>,
     /// Labels of a block the fused engine already labelled for the request log.
     pub block_labels: Option<BlockLabels>,
+    /// What a `refusal_guard` block matched (`x-vm2-refusal-kind`): `device`, `exact`,
+    /// `similar`, `session`, `cooldown` or `chunk`.
+    pub refusal_kind: Option<&'static str>,
+}
+
+/// The stored-match kind of a fused-engine refusal block.
+fn engine_refusal_kind(decision: &vm2_gate::decision::Decision) -> Option<&'static str> {
+    match decision.kind.as_deref()? {
+        "device" => Some("device"),
+        "exact" => Some("exact"),
+        "similar" => Some("similar"),
+        "session" => Some("session"),
+        "cooldown" | "policy_cooldown" => Some("cooldown"),
+        _ => None,
+    }
 }
 
 fn pass_intercept_json(by: &str) -> String {
@@ -770,6 +785,7 @@ pub trait PreDispatchGate: Send + Sync {
             decision: self.evaluate_with_context(input, Some(context)).await?,
             intercept: None,
             block_labels: None,
+            refusal_kind: None,
         })
     }
 
@@ -2997,6 +3013,7 @@ impl UnifiedPreDispatchGate {
         labels_out: &mut Option<BlockLabels>,
         intercept_out: &mut Option<String>,
         out_concurrency_guard: &mut Option<PreflightConcurrencyGuard>,
+        refusal_kind_out: &mut Option<&'static str>,
     ) -> Result<PreDispatchDecision, RiskError> {
         tracing::debug!(target: "gateway_dispatch::risk_start", request_id = %input.request_id);
         let refusal_guard_message = match input.protocol.as_str() {
@@ -3095,6 +3112,7 @@ impl UnifiedPreDispatchGate {
 
         if is_gemini_scope && session_block_enabled && gemini_429_block_enabled {
             if let Some(_gem_ban) = self.lookup_gemini_429_session_ban(&principal, now_ms) {
+                *refusal_kind_out = Some("session");
                 return Ok(PreDispatchDecision::Block {
                     http_status: 400,
                     code: CompactString::const_new("refusal_guard"),
@@ -3213,6 +3231,11 @@ impl UnifiedPreDispatchGate {
                             ban.reason
                         )
                     };
+                    *refusal_kind_out = Some(if ban.scope == "session" {
+                        "session"
+                    } else {
+                        "device"
+                    });
                     return Ok(PreDispatchDecision::Block {
                         http_status: status,
                         code: CompactString::const_new("refusal_guard"),
@@ -3241,6 +3264,7 @@ impl UnifiedPreDispatchGate {
                 review,
             ) {
                 let (http_status, code, message) = Vm2RiskEngine::extract_block_parts(&decision);
+                *refusal_kind_out = engine_refusal_kind(&decision);
                 return Ok(PreDispatchDecision::Block {
                     http_status,
                     code,
@@ -3278,6 +3302,10 @@ impl UnifiedPreDispatchGate {
                 .map_err(|e| RiskError::Internal(format!("refusal guard join error: {e}")))?;
 
                 if let Some(matched) = guard_match {
+                    *refusal_kind_out = Some(match matched {
+                        RefusalGuardMatch::Exact { .. } => "exact",
+                        RefusalGuardMatch::Similar { .. } => "similar",
+                    });
                     let message = match matched {
                         RefusalGuardMatch::Exact { .. } => {
                             format!("{refusal_guard_message} 当前提示词与曾被拒答的内容完全一致。")
@@ -3312,6 +3340,7 @@ impl UnifiedPreDispatchGate {
                 &principal_hash,
                 account_platform,
             ) {
+                *refusal_kind_out = Some("chunk");
                 return Ok(PreDispatchDecision::Block {
                     http_status: 400,
                     code: CompactString::const_new("refusal_guard"),
@@ -3572,6 +3601,7 @@ impl UnifiedPreDispatchGate {
                 let (dec, intercept) =
                     resolve_vm2_gate_decision(&outcome.decision, JevProfile::Enforce, risk_audit);
                 *intercept_out = intercept;
+                *refusal_kind_out = engine_refusal_kind(&outcome.decision);
                 *labels_out = Some((
                     outcome.decision.via.clone(),
                     outcome.decision.final_state.clone(),
@@ -3589,6 +3619,7 @@ impl UnifiedPreDispatchGate {
             let (dec, intercept) =
                 resolve_vm2_gate_decision(&outcome.decision, jev_profile, risk_audit);
             *intercept_out = intercept;
+            *refusal_kind_out = engine_refusal_kind(&outcome.decision);
             *out_concurrency_guard = local_conc_guard;
             return Ok(dec);
         }
@@ -3800,8 +3831,15 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         input: &PreDispatchInput<'_>,
     ) -> Result<PreDispatchDecision, RiskError> {
         let mut conc_guard = None;
-        self.evaluate_inner(input, None, &mut None, &mut None, &mut conc_guard)
-            .await
+        self.evaluate_inner(
+            input,
+            None,
+            &mut None,
+            &mut None,
+            &mut conc_guard,
+            &mut None,
+        )
+        .await
     }
 
     fn has_vm2_engine(&self) -> bool {
@@ -3852,8 +3890,15 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         context: Option<&PreDispatchBodyContext<'_>>,
     ) -> Result<PreDispatchDecision, RiskError> {
         let mut conc_guard = None;
-        self.evaluate_inner(input, context, &mut None, &mut None, &mut conc_guard)
-            .await
+        self.evaluate_inner(
+            input,
+            context,
+            &mut None,
+            &mut None,
+            &mut conc_guard,
+            &mut None,
+        )
+        .await
     }
 
     async fn evaluate_for_selection(
@@ -3864,6 +3909,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         let mut labels = None;
         let mut intercept = None;
         let mut conc_guard = None;
+        let mut refusal_kind = None;
         let decision = self
             .evaluate_inner(
                 input,
@@ -3871,12 +3917,14 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
                 &mut labels,
                 &mut intercept,
                 &mut conc_guard,
+                &mut refusal_kind,
             )
             .await?;
         Ok(PreDispatchSelectionOutcome {
             decision,
             intercept,
             block_labels: labels,
+            refusal_kind,
         })
     }
 
@@ -3894,6 +3942,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         let mut labels = None;
         let mut intercept = None;
         let mut conc_guard = None;
+        let mut refusal_kind = None;
         let decision = self
             .evaluate_inner(
                 input,
@@ -3901,6 +3950,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
                 &mut labels,
                 &mut intercept,
                 &mut conc_guard,
+                &mut refusal_kind,
             )
             .await?;
         Ok((
@@ -3908,6 +3958,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
                 decision,
                 intercept,
                 block_labels: labels,
+                refusal_kind,
             },
             conc_guard,
         ))
