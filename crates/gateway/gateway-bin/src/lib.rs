@@ -20,6 +20,7 @@ pub mod p2_routes;
 pub mod proxy;
 pub mod route_manifest;
 pub mod scheduler_host;
+pub mod scheduler_runtime;
 pub mod telemetry;
 pub mod wiring;
 
@@ -35,6 +36,7 @@ pub use p2_routes::*;
 pub use proxy::*;
 pub use route_manifest::{OwnerConfig, RouteClass, RouteManifest, RouteOwnership};
 pub use scheduler_host::*;
+pub use scheduler_runtime::*;
 pub use telemetry::*;
 pub use wiring::*;
 

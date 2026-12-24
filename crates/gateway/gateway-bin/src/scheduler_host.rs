@@ -1,3 +1,4 @@
+use crate::scheduler_runtime::{set_mode_0600, spawn_lease_reaper, write_secret_file};
 use crate::wiring::{GatewayStatsCollector, SpecReloadCoordinator, parse_spec_reload_request_body};
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -14,9 +15,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 use tokio::sync::oneshot;
-use tracing::{info, warn};
+use tracing::info;
 
 pub struct EmbeddedSchedulerHost {
     pub socket_path: PathBuf,
@@ -207,22 +207,7 @@ pub async fn start_embedded_scheduler_uds_with_all_services(
     }
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let (reap_stop_tx, mut reap_stop_rx) = oneshot::channel::<()>();
-
-    let reaper_engine = Arc::clone(&engine);
-    let reap_interval = Duration::from_millis(reap_interval_ms.max(250));
-    let reaper_handle = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(reap_interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = ticker.tick() => {
-                    let _ = reaper_engine.reap_expired();
-                }
-                _ = &mut reap_stop_rx => break,
-            }
-        }
-    });
+    let reaper_handle = spawn_lease_reaper(Arc::clone(&engine), reap_interval_ms);
 
     info!(socket = %socket_path.display(), "embedded scheduler UDS listening");
     let cleanup_path = socket_path.clone();
@@ -233,7 +218,7 @@ pub async fn start_embedded_scheduler_uds_with_all_services(
             })
             .await
             .map_err(|e| format!("embedded scheduler UDS error: {e}"));
-        let _ = reap_stop_tx.send(());
+        reaper_handle.abort();
         let _ = reaper_handle.await;
         let _ = fs::remove_file(&cleanup_path);
         res
@@ -310,34 +295,6 @@ async fn handle_uds_gateway_restoring(
         Json(json!({ "ok": true, "restoring": next })),
     )
         .into_response()
-}
-
-#[cfg(unix)]
-fn set_mode_0600(path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    let perms = fs::Permissions::from_mode(0o600);
-    fs::set_permissions(path, perms)
-        .map_err(|e| format!("failed to chmod 0600 '{}': {e}", path.display()))
-}
-
-#[cfg(unix)]
-fn write_secret_file(path: &Path, content: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create dir '{}': {e}", parent.display()))?;
-    }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, content.as_bytes())
-        .map_err(|e| format!("failed to write '{}': {e}", tmp.display()))?;
-    set_mode_0600(&tmp)?;
-    if let Err(e) = fs::rename(&tmp, path) {
-        warn!(error = %e, "atomic secret rename failed; writing directly");
-        fs::write(path, content.as_bytes())
-            .map_err(|e2| format!("failed to write '{}': {e2}", path.display()))?;
-        set_mode_0600(path)?;
-        let _ = fs::remove_file(&tmp);
-    }
-    Ok(())
 }
 
 #[cfg(unix)]
