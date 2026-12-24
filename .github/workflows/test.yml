@@ -296,7 +296,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: .
-      - run: cargo build --release --locked --bin kin-scheduler --bin kin-gateway --bin kin-proxy
+      - run: cargo build --release --locked --bin kin-gateway --bin kin-proxy
 
   go:
     needs: changes

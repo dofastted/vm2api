@@ -13,11 +13,6 @@ pub struct DaemonConfig {
 }
 
 impl DaemonConfig {
-    pub fn parse_from_args_and_env() -> Result<Self, String> {
-        let args: Vec<String> = env::args().skip(1).collect();
-        Self::parse_from(&args)
-    }
-
     pub fn parse_from(args: &[String]) -> Result<Self, String> {
         Self::parse_with_env(args, |k| env::var(k).ok())
     }

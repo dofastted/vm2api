@@ -2,7 +2,7 @@
 
 git 里只有源码。`bin/`、`web/dist`、`share/crag`、`share/os` 与 `share/wrap-cli` 里的 ELF / glibc / 客体系统资产都不进 git：
 
-- `web/dist`、Rust 二进制（控制面 `kin-gateway`、出口代理 `kin-proxy`、独立调度器 `kin-scheduler`，Rust 1.98.0）由源码编译（镜像构建内或本机），不随 `deploy/payload.json` 分发。Go 组件 `worker/`（`kin-worker`、`kin-egress`、`kin-slot-gate`）在 amd64 由 `deploy/payload.json` 分发，ARM64 控制面镜像另从源码编译 ARM64/amd64 `kin-worker`、`kin-egress` 与 amd64 `kin-slot-gate`。
+- `web/dist`、Rust 二进制（控制面 `kin-gateway`、出口代理 `kin-proxy`，Rust 1.98.0）由源码编译（镜像构建内或本机），不随 `deploy/payload.json` 分发。Go 组件 `worker/`（`kin-worker`、`kin-egress`、`kin-slot-gate`）在 amd64 由 `deploy/payload.json` 分发，ARM64 控制面镜像另从源码编译 ARM64/amd64 `kin-worker`、`kin-egress` 与 amd64 `kin-slot-gate`。
 - 来源可核验的 linux amd64 kernel / helper、`cli-node`、完整签名加密 CRAG 包（`5.0.0`）、glibc shim 与 `crag-debian13`（`1.1.0`）客体资产由 [`deploy/payload.json`](../deploy/payload.json) 按大小和 SHA-256 钉住。清单的 `release` 指向已公开、不可变的 payload Release（可为独立 prerelease），不是必须自指应用版本；`npm run fetch:payload`（默认含 OS 资产，传 `--skip-os` 可跳过 409 MiB `share/os/crag-debian13`，传 `--crag-debian13` 仅拉取 OS 资产）与镜像构建使用同一份清单，校验失败即停止。来源与完整性校验不等于生产运行验收。CRAGGemini 载荷不再公开分发，仅通过 `--gemini-payload-source DIR` 使用本地签名载荷；`deploy/payload.json` 仅保留其验签公钥摘要 `geminiPublicKeyPin`。
 
 ## 完整应用交付
@@ -65,11 +65,11 @@ git push origin v1.5.006
 | `cli-node` | 槽内标准 wrap CLI（payload） |
 | `kin-kernel-crag` / `cc-node` | **已退役**（v1.5 标准安装/升级流程不再使用；仅作历史兼容保留） |
 
-> Rust 二进制 `kin-gateway` / `kin-scheduler` / `kin-proxy` 随仓库源码在 Docker 多阶段构建或本机编译，**不进** `deploy/payload.json`。控制面只启动 `kin-gateway`（调度器内嵌在进程里）。
+> Rust 二进制 `kin-gateway` / `kin-proxy` 随仓库源码在 Docker 多阶段构建或本机编译，**不进** `deploy/payload.json`。控制面只启动 `kin-gateway`（调度器内嵌在进程里）。
 
 没有 tag、只点 workflow_dispatch 时，产物进 artifact，不会建 Release。
 
-控制面镜像（amd64 `Dockerfile` 与 `deploy/Dockerfile.arm64-control`）是多阶段构建：在镜像里编 `web/dist` 与 Rust 二进制（`kin-gateway` / `kin-scheduler` / `kin-proxy`，Rust 1.98.0），amd64 payload（含 `worker/` 三件套）按清单下载（传入 `--skip-os` 跳过 `share/os/crag-debian13`）；ARM64 镜像的 `kin-worker`/`kin-egress`/`kin-slot-gate` 也在镜像内从源码编译（含 ARM64 控制面自用与 amd64 集群用）。artifact 保留 7 天，正式 Release assets 不受此期限影响。
+控制面镜像（amd64 `Dockerfile` 与 `deploy/Dockerfile.arm64-control`）是多阶段构建：在镜像里编 `web/dist` 与 Rust 二进制（`kin-gateway` / `kin-proxy`，Rust 1.98.0），amd64 payload（含 `worker/` 三件套）按清单下载（传入 `--skip-os` 跳过 `share/os/crag-debian13`）；ARM64 镜像的 `kin-worker`/`kin-egress`/`kin-slot-gate` 也在镜像内从源码编译（含 ARM64 控制面自用与 amd64 集群用）。artifact 保留 7 天，正式 Release assets 不受此期限影响。
 
 槽位 OS 镜像由 `.github/workflows/guest-images.yml` 独立发布：main 上 `docker/kin-os/`、`docker/kin-kvm/` 或该 workflow 有变化时触发，也可手动运行。四种系统并行构建，各用独立缓存；普通应用发版不再重复构建槽位 OS / KVM runner 镜像。
 
