@@ -1305,6 +1305,9 @@ impl UnifiedPreDispatchGate {
         &self,
         input: &UpstreamRefusalRememberInput<'_>,
         guard_fingerprint: Option<String>,
+        cooldown: Option<
+            gateway_store::vm2_risk_repo::policy_device_cooldowns::UpstreamMarkerReceipt,
+        >,
         chunk_is_new: bool,
     ) {
         if input.is_auto_mode_classifier {
@@ -1369,6 +1372,7 @@ impl UnifiedPreDispatchGate {
             stop_reason: input.stop_reason.map(str::to_owned),
             fingerprint,
             guard_fingerprint,
+            cooldown,
             slices,
             jev_config: snapshot.jev_config.clone(),
             occurred_at_ms: now_ms,
@@ -4062,10 +4066,10 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
             Some(vm2) => vm2.remember_upstream_refusal(input).await,
             None => None,
         };
-        let (guard_fingerprint, disposition) = outcome
-            .map(|o| (o.guard_fingerprint, o.disposition))
+        let (guard_fingerprint, disposition, cooldown) = outcome
+            .map(|o| (o.guard_fingerprint, o.disposition, o.cooldown))
             .unwrap_or_default();
-        self.maybe_submit_auto_backfill(input, guard_fingerprint, chunk_is_new);
+        self.maybe_submit_auto_backfill(input, guard_fingerprint, cooldown, chunk_is_new);
         Ok(disposition.and_then(|d| d.expires_at))
     }
 

@@ -334,6 +334,16 @@ pub trait RiskDataStore: Send + Sync {
         event: ViolationEvent,
     ) -> Result<Option<BanRecord>, StoreError>;
 
+    /// Take back what the refusal of `request_id` cost its sender, once it is judged a false
+    /// positive: the identity bans and the device cooldown `cooldown` stands for.
+    async fn lift_refusal_penalties(
+        &self,
+        _request_id: &str,
+        _cooldown: Option<&crate::vm2_risk_repo::policy_device_cooldowns::UpstreamMarkerReceipt>,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
     async fn record_session_ban(
         &self,
         _principal: &RiskPrincipal,

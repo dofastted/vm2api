@@ -4068,6 +4068,7 @@ async fn refusal_blocks_report_the_kind_they_matched() {
             stop_reason: None,
             fingerprint: "chunk-fp".to_owned(),
             guard_fingerprint: None,
+            cooldown: None,
             slices: crate::auto_backfill::extract_refusal_learning_slices(
                 Some(&serde_json::json!({ "messages": [{ "role": "user", "content": attack }] })),
                 None,

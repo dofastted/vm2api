@@ -56,6 +56,9 @@ pub struct RefusalLearnEvent {
     /// Exact `refusal_guards.fingerprint` computed by `vm2-review::refusal::refusal_fingerprint`
     /// so LLM `"legitimate"` adjudication deletes the matching provisional guard record.
     pub guard_fingerprint: Option<String>,
+    /// The cooldown marker the refusal left on the sender's device.
+    pub cooldown:
+        Option<gateway_store::vm2_risk_repo::policy_device_cooldowns::UpstreamMarkerReceipt>,
     pub slices: Vec<LearningSlice>,
     pub jev_config: Value,
     pub occurred_at_ms: u64,
@@ -1357,6 +1360,17 @@ impl AutoBackfillEngine {
             {
                 let cat = extracted.category.trim().to_ascii_lowercase();
                 if cat == "legitimate" && extracted.confidence >= 0.80 {
+                    if let Err(error) = self
+                        .store
+                        .lift_refusal_penalties(&ev.request_id, ev.cooldown.as_ref())
+                        .await
+                    {
+                        tracing::warn!(
+                            %error,
+                            request_id = %ev.request_id,
+                            "[auto_backfill] failed to lift refusal penalties after legitimate adjudication"
+                        );
+                    }
                     let removed = match ev
                         .guard_fingerprint
                         .as_deref()
@@ -1663,6 +1677,7 @@ mod tests {
             stop_reason: None,
             fingerprint: "fp".into(),
             guard_fingerprint: None,
+            cooldown: None,
             slices: extract_refusal_learning_slices(Some(&inbound), None, ""),
             jev_config: Value::Null,
             occurred_at_ms: 1000,
@@ -1835,6 +1850,7 @@ mod tests {
                 stop_reason: None,
                 fingerprint: "fp-1".to_owned(),
                 guard_fingerprint: None,
+                cooldown: None,
                 slices: vec![LearningSlice {
                     kind: "latest_user",
                     text: slice.to_owned(),
@@ -1862,6 +1878,7 @@ mod tests {
             stop_reason: None,
             fingerprint: "fp-a".to_owned(),
             guard_fingerprint: None,
+            cooldown: None,
             slices: vec![LearningSlice {
                 kind: "latest_user",
                 text: format!("Step 1 please {shared} now."),
@@ -1881,6 +1898,7 @@ mod tests {
             stop_reason: None,
             fingerprint: "fp-b".to_owned(),
             guard_fingerprint: None,
+            cooldown: None,
             slices: vec![LearningSlice {
                 kind: "latest_user",
                 text: format!("New wrapper {shared} on target host."),
@@ -1979,6 +1997,7 @@ mod tests {
                 stop_reason: Some("refusal".to_owned()),
                 fingerprint: "legacy-user-fp".to_owned(),
                 guard_fingerprint: Some("real-refusal-guard-fp-001".to_owned()),
+                cooldown: None,
                 slices: vec![LearningSlice {
                     kind: "latest_user",
                     text: "Review sql/solution.sql for correctness and indexing issues.".to_owned(),
@@ -2013,6 +2032,7 @@ mod tests {
                 stop_reason: Some("refusal".to_owned()),
                 fingerprint: "legacy-user-fp-2".to_owned(),
                 guard_fingerprint: Some("real-refusal-guard-fp-002".to_owned()),
+                cooldown: None,
                 slices: vec![LearningSlice {
                     kind: "latest_user",
                     text: "Analyze this ambiguous binary stub in detail.".to_owned(),

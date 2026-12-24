@@ -47,6 +47,9 @@ fn step_expires_at_ms(steps: &[u64], violations: u32, now_ms: u64) -> Option<u64
     (minutes > 0).then(|| now_ms + minutes * 60_000)
 }
 
+mod refusal_lift;
+use refusal_lift::lock_ban_row;
+
 const DEFAULT_SNAPSHOT_REFRESH_INTERVAL_MS: u64 = 15_000;
 
 /// A single refusal is provisional for the same 30 minutes as a young dynamic rule.
@@ -189,6 +192,7 @@ pub struct RiskSnapshotStore {
     session_bans: Arc<DashMap<String, BanRecord>>,
     device_aliases: Arc<DashMap<String, String>>,
     bans_warm: Arc<AtomicBool>,
+    ban_journal: parking_lot::Mutex<refusal_lift::BanJournal>,
     closed: Arc<AtomicBool>,
     last_snapshot_ms: AtomicU64,
 }
@@ -216,6 +220,7 @@ impl RiskSnapshotStore {
             session_bans: Arc::new(DashMap::new()),
             device_aliases: Arc::new(DashMap::new()),
             bans_warm: Arc::new(AtomicBool::new(false)),
+            ban_journal: Default::default(),
             closed: Arc::new(AtomicBool::new(false)),
             last_snapshot_ms: AtomicU64::new(0),
         });
@@ -772,6 +777,14 @@ impl RiskDataStore for RiskSnapshotStore {
         Ok(found)
     }
 
+    async fn lift_refusal_penalties(
+        &self,
+        request_id: &str,
+        cooldown: Option<&crate::vm2_risk_repo::policy_device_cooldowns::UpstreamMarkerReceipt>,
+    ) -> Result<bool, StoreError> {
+        self.lift_refusal(request_id, cooldown).await
+    }
+
     async fn record_violation(
         &self,
         event: ViolationEvent,
@@ -827,6 +840,9 @@ impl RiskDataStore for RiskSnapshotStore {
                 .unwrap_or(alias_key);
 
             let req_id = event.request_id.to_string();
+            let Some(turn) = self.ban_write_turn(req_id.trim()).await else {
+                return Ok(None);
+            };
             let fp = event.rule_id.as_deref().map(ToString::to_string);
             let identity_val = dev.to_string();
             let sess_val = opt_sess.as_ref().map(|(_, s)| s.clone());
@@ -845,17 +861,9 @@ impl RiskDataStore for RiskSnapshotStore {
                         .transaction()
                         .await
                         .map_err(|e| StoreError::Database(e.to_string()))?;
-                    let prior_row = tx
-                        .query_opt(
-                            "SELECT violations, expires_at FROM refusal_device_blocks WHERE device_id = $1 FOR UPDATE",
-                            &[&device_key],
-                        )
-                        .await
-                        .map_err(|e| StoreError::Database(e.to_string()))?;
-                    let prior: i32 = prior_row.as_ref().map(|r| r.get(0)).unwrap_or(0);
-                    let prior_perm = prior_row.as_ref().is_some_and(|r| {
-                        r.get::<_, Option<String>>(1).is_none_or(|s| s.is_empty())
-                    });
+                    let prior_row = lock_ban_row(&tx, &device_key).await?;
+                    let prior = prior_row.escalates_from().map_or(0, |r| r.violations);
+                    let prior_perm = prior_row.escalates_from().is_some_and(|r| r.is_permanent());
                     let next_v = (prior.max(0) as u32) + 1;
                     let exp_ms = if prior_perm {
                         None
@@ -897,19 +905,21 @@ impl RiskDataStore for RiskSnapshotStore {
                     )
                     .await
                     .map_err(|e| StoreError::Database(e.to_string()))?;
+                    self.journal_ban_write(
+                        &tx,
+                        &turn,
+                        req_id.trim(),
+                        &device_key,
+                        prior_row.current,
+                    )
+                    .await?;
 
                     let sess_exp_ms = if let Some((ref skey, ref sraw)) = sess_pair {
-                        let prior_s_row = tx
-                            .query_opt(
-                                "SELECT violations, expires_at FROM refusal_device_blocks WHERE device_id = $1 FOR UPDATE",
-                                &[&skey],
-                            )
-                            .await
-                            .map_err(|e| StoreError::Database(e.to_string()))?;
-                        let prior_s: i32 = prior_s_row.as_ref().map(|r| r.get(0)).unwrap_or(0);
-                        let prior_s_perm = prior_s_row.as_ref().is_some_and(|r| {
-                            r.get::<_, Option<String>>(1).is_none_or(|s| s.is_empty())
-                        });
+                        let prior_s_row = lock_ban_row(&tx, skey).await?;
+                        let prior_s = prior_s_row.escalates_from().map_or(0, |r| r.violations);
+                        let prior_s_perm = prior_s_row
+                            .escalates_from()
+                            .is_some_and(|r| r.is_permanent());
                         let next_vs = (prior_s.max(0) as u32) + 1;
                         let s_exp_ms = if prior_s_perm {
                             None
@@ -943,6 +953,14 @@ impl RiskDataStore for RiskSnapshotStore {
                             )
                             .await
                             .map_err(|e| StoreError::Database(e.to_string()))?;
+                        self.journal_ban_write(
+                            &tx,
+                            &turn,
+                            req_id.trim(),
+                            skey,
+                            prior_s_row.current,
+                        )
+                        .await?;
                         let persisted_exp: Option<String> = row.get(0);
                         persisted_exp
                             .as_deref()
@@ -995,6 +1013,9 @@ impl RiskDataStore for RiskSnapshotStore {
 
         if let Some((session_key, sess_raw)) = opt_sess {
             let req_id = event.request_id.to_string();
+            let Some(turn) = self.ban_write_turn(req_id.trim()).await else {
+                return Ok(None);
+            };
             let fp = event.rule_id.as_deref().map(ToString::to_string);
             let why = reason.clone();
             let steps = self.effective_ban_steps_min();
@@ -1008,17 +1029,11 @@ impl RiskDataStore for RiskSnapshotStore {
                         .transaction()
                         .await
                         .map_err(|e| StoreError::Database(e.to_string()))?;
-                    let prior_s_row = tx
-                        .query_opt(
-                            "SELECT violations, expires_at FROM refusal_device_blocks WHERE device_id = $1 FOR UPDATE",
-                            &[&session_key],
-                        )
-                        .await
-                        .map_err(|e| StoreError::Database(e.to_string()))?;
-                    let prior_s: i32 = prior_s_row.as_ref().map(|r| r.get(0)).unwrap_or(0);
-                    let prior_s_perm = prior_s_row.as_ref().is_some_and(|r| {
-                        r.get::<_, Option<String>>(1).is_none_or(|s| s.is_empty())
-                    });
+                    let prior_s_row = lock_ban_row(&tx, &session_key).await?;
+                    let prior_s = prior_s_row.escalates_from().map_or(0, |r| r.violations);
+                    let prior_s_perm = prior_s_row
+                        .escalates_from()
+                        .is_some_and(|r| r.is_permanent());
                     let next_vs = (prior_s.max(0) as u32) + 1;
                     let s_exp_ms = if prior_s_perm {
                         None
@@ -1052,6 +1067,14 @@ impl RiskDataStore for RiskSnapshotStore {
                         )
                         .await
                         .map_err(|e| StoreError::Database(e.to_string()))?;
+                    self.journal_ban_write(
+                        &tx,
+                        &turn,
+                        req_id.trim(),
+                        &session_key,
+                        prior_s_row.current,
+                    )
+                    .await?;
                     tx.commit()
                         .await
                         .map_err(|e| StoreError::Database(e.to_string()))?;
@@ -1117,14 +1140,22 @@ impl RiskDataStore for RiskSnapshotStore {
         let clipped_reason: String = reason.trim().chars().take(160).collect();
         let req_id_str = request_id.trim().to_owned();
         let sess_owned = sess.to_owned();
+        let Some(turn) = self.ban_write_turn(&req_id_str).await else {
+            return Ok(None);
+        };
 
         let (persisted_reason, persisted_exp_iso): (String, Option<String>) = match &self.db {
             StoreDatabase::Postgres(pool) => {
-                let client = pool
+                let mut client = pool
                     .get()
                     .await
                     .map_err(|e| StoreError::Database(e.to_string()))?;
-                let row = client
+                let tx = client
+                    .transaction()
+                    .await
+                    .map_err(|e| StoreError::Database(e.to_string()))?;
+                let prior_row = lock_ban_row(&tx, &subject_key).await?;
+                let row = tx
                     .query_one(
                         "INSERT INTO refusal_device_blocks (
                             device_id, first_seen_at, last_seen_at, hit_count,
@@ -1162,6 +1193,11 @@ impl RiskDataStore for RiskSnapshotStore {
                             &exp_iso_str,
                         ],
                     )
+                    .await
+                    .map_err(|e| StoreError::Database(e.to_string()))?;
+                self.journal_ban_write(&tx, &turn, &req_id_str, &subject_key, prior_row.current)
+                    .await?;
+                tx.commit()
                     .await
                     .map_err(|e| StoreError::Database(e.to_string()))?;
                 let r_opt: Option<String> = row.get(0);

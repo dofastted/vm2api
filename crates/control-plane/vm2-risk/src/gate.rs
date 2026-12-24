@@ -28,6 +28,7 @@ use crate::upstream::is_upstream_refusal;
 use crate::writer::RiskWriter;
 use gateway_store::REFUSAL_GUARD_TTL_MS;
 use gateway_store::vm2_risk_repo::js_compat::iso_from_ms;
+use gateway_store::vm2_risk_repo::policy_device_cooldowns::UpstreamMarkerReceipt;
 use gateway_store::vm2_risk_repo::policy_device_cooldowns::{
     CooldownRecord, ViolationInput as CooldownViolation,
 };
@@ -653,6 +654,8 @@ pub struct RememberRefusalOutcome {
     /// The `refusal_guards` key this call wrote, so a later false-positive verdict removes the
     /// same row (`None` when nothing was written).
     pub guard_fingerprint: Option<String>,
+    /// The cooldown marker this call wrote, so the same verdict can take it back.
+    pub cooldown: Option<UpstreamMarkerReceipt>,
 }
 
 /// Default provisional TTL (2h) for heuristic upstream `stop_reason="refusal"` hits so a single
@@ -669,6 +672,7 @@ pub async fn remember_refusal(
         upstream_refusal: content_refusal,
         disposition: None,
         guard_fingerprint: None,
+        cooldown: None,
     };
     if !input.refusal_enabled {
         return none;
@@ -731,15 +735,17 @@ pub async fn remember_refusal(
     if remembered.is_err() {
         return none;
     }
-    let disposition = if content_refusal && input.device_block_enabled {
+    let cooled = if content_refusal && input.device_block_enabled {
         cool_upstream_refusal_device(writer, &req.device_id(), Some(fingerprint.clone())).await
     } else {
         None
     };
+    let (disposition, cooldown) = cooled.map_or((None, None), |(d, receipt)| (Some(d), receipt));
     RememberRefusalOutcome {
         upstream_refusal: content_refusal,
         disposition,
         guard_fingerprint: Some(fingerprint),
+        cooldown,
     }
 }
 
@@ -748,7 +754,7 @@ pub async fn cool_upstream_refusal_device(
     writer: &RiskWriter,
     device_id: &str,
     fingerprint: Option<String>,
-) -> Option<Disposition> {
+) -> Option<(Disposition, Option<UpstreamMarkerReceipt>)> {
     if device_id.is_empty() {
         return None;
     }
@@ -757,14 +763,15 @@ pub async fn cool_upstream_refusal_device(
         .await
         .ok()??;
     let record = cooled.record?;
-    Some(disp(DispositionInput {
+    let disposition = disp(DispositionInput {
         action: Some("cooldown".into()),
         is_new: cooled.started,
         device_id: Some(device_id.to_string()),
         expires_at: Some(record.cooldown_expires_at),
         basis: Some("upstream".into()),
         ..Default::default()
-    }))
+    });
+    Some((disposition, cooled.receipt))
 }
 
 /// `{ kind, deviceId, fingerprint?, score?, row }` as the Node match object (tests / logs).
