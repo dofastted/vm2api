@@ -130,7 +130,8 @@ pub trait Helpers: Send + Sync {
 /// earlier Rust helper that did not forward before and still does not), `skipped` (deleted,
 /// disabled or blocked, not rebuilt), `failed` (also says what is `running` now: `current`, `go`,
 /// `rust`, `none` or `unknown`), `not_attempted` (after a failure), `not_forwarding` (a Go helper
-/// that was already broken, left alone), `unknown` (could not tell what is running, left alone),
+/// that was already broken, left alone), `unknown` (could not tell what is running, or what a
+/// Rust one should run; left alone),
 /// `kept_go` (the configured engine is Go). Exits that run the current program or nothing are not
 /// listed. Only a failed switch makes `ok` false: an exit that was broken beforehand must not fail
 /// every upgrade.
@@ -151,16 +152,20 @@ pub async fn refresh_helpers(helpers: &dyn Helpers, ids: &[String]) -> Value {
                 continue;
             }
         };
-        if wanted.is_none() {
-            match helpers.wanted() {
-                Ok(v) => wanted = Some(v),
-                Err(error) => return json!({ "ok": false, "error": error, "items": items }),
-            }
-        }
-        let Some(wanted) = wanted.as_ref() else {
-            continue;
-        };
         let was = if running.go { "go" } else { "rust" };
+        let wanted = match wanted.get_or_insert_with(|| helpers.wanted()) {
+            Ok(wanted) => &*wanted,
+            // Staying on Go fails the upgrade; a Rust helper is only left as it is.
+            Err(error) if running.go => {
+                return json!({ "ok": false, "error": error, "items": items });
+            }
+            Err(error) => {
+                items.push(
+                    json!({ "proxy_id": id, "result": "unknown", "was": was, "error": error }),
+                );
+                continue;
+            }
+        };
         let item = |result: &str| json!({ "proxy_id": id, "result": result, "was": was });
         let because = |result: &str, error: String| {
             let mut item = item(result);
