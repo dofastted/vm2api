@@ -1334,6 +1334,14 @@ mod tests {
             Some(Self { store, dir, now_ms })
         }
 
+        async fn drop_schema(&self) {
+            let schema = self.dir.file_name().unwrap().to_string_lossy();
+            let c = self.store.db().write().await.unwrap();
+            c.batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
+                .await
+                .unwrap();
+        }
+
         fn file(&self, id: &str) -> PathBuf {
             self.dir.join(format!("evidence/day/{id}.json.gz"))
         }
@@ -1442,6 +1450,7 @@ mod tests {
         fx.cleanup(r#"{"evidence":{"max_total_mb":64}}"#).await;
         fx.expect(&["held_snapshot", "big_older"], false).await;
         fx.expect(&["old_pinned", "big_newer", "fresh"], true).await;
+        fx.drop_schema().await;
     }
 
     #[tokio::test]
@@ -1513,5 +1522,6 @@ mod tests {
             assert!(fx.has_row(id).await, "{id} row");
         }
         assert!(outside.exists() && elsewhere.join("secret").exists());
+        fx.drop_schema().await;
     }
 }
