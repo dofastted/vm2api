@@ -11,25 +11,6 @@ import { Skeleton } from '@/components/ui/skeleton'
  * 各页应传入与自身结构近似的骨架。
  */
 
-export function LoadingState({
-  label = '加载中',
-  className,
-}: {
-  label?: string
-  className?: string
-}) {
-  return (
-    <div
-      role='status'
-      aria-live='polite'
-      aria-busy='true'
-      className={cn('text-xs text-muted-foreground', className)}
-    >
-      {label}
-    </div>
-  )
-}
-
 export function PageHeaderSkeleton({
   titleWidth = 'w-48',
   descriptionWidth = 'w-72',
@@ -161,47 +142,6 @@ export function CardGridSkeleton({
           <Skeleton className='h-8 w-20' />
           <Skeleton className='h-3 w-16' />
         </div>
-      ))}
-    </div>
-  )
-}
-
-export function ListSkeleton({
-  rows = 5,
-  className,
-}: {
-  rows?: number
-  className?: string
-}) {
-  return (
-    <div className={cn('space-y-2', className)}>
-      {Array.from({ length: rows }).map((_, index) => (
-        <Skeleton key={`list-row-${index}`} className='h-5 w-full' />
-      ))}
-    </div>
-  )
-}
-
-/** 表格工具栏占位：右对齐的实际按钮数 × h-9（§4.2 ①）。 */
-export function TableToolbarSkeleton({
-  buttons = 2,
-  buttonWidths,
-  className,
-}: {
-  buttons?: number
-  buttonWidths?: string[]
-  className?: string
-}) {
-  const widths =
-    buttonWidths && buttonWidths.length > 0
-      ? buttonWidths
-      : Array.from({ length: buttons }, () => 'w-24')
-  return (
-    <div
-      className={cn('flex flex-wrap items-center justify-end gap-2', className)}
-    >
-      {widths.map((width, index) => (
-        <Skeleton key={`toolbar-btn-${index}`} className={cn('h-9', width)} />
       ))}
     </div>
   )

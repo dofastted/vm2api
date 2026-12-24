@@ -6,8 +6,6 @@ import {
   normalizeInferenceEngine,
 } from './engine-contract'
 
-export type KernelDataplane = 'wrap' | 'cc' | 'crag'
-
 export function kernelRouteLabel(
   dataplane: unknown,
   cragVersion?: unknown
