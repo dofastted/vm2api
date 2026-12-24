@@ -1467,6 +1467,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inventory_keeps_disabled_environments_without_a_proxy() {
+        let f = fixture();
+        let list = json!({"environments": [
+            {"id":env_id(0), "auth_state":"authorized", "proxy_id":"px-0"},
+            {"id":env_id(1), "auth_state":"disabled", "proxy_id":null},
+            {"id":env_id(2), "auth_state":"disabled"}
+        ]});
+        f.panel
+            .observe_host_list(Instant::now(), serde_json::to_vec(&list).unwrap());
+
+        let answer = get(&f.panel).await;
+        let data = &answer.body.as_ref().unwrap()["data"];
+        assert_eq!(data["available"], true);
+        let rows = data["environments"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["auth_state"], "authorized");
+        assert_eq!(rows[0]["proxy_id"], "px-0");
+        assert_eq!(rows[0]["proxy_ready"], true);
+        for row in &rows[1..] {
+            assert_eq!(row["auth_state"], "disabled");
+            assert_eq!(row["status"], "disabled");
+            assert_eq!(row["schedulable"], false);
+            assert_eq!(row.get("proxy_id"), Some(&Value::Null));
+            assert_eq!(row["proxy_ready"], false);
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_observer_sees_the_new_generation_after_invalidation() {
         let f = fixture();
         get(&f.panel).await;

@@ -440,7 +440,11 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
               </p>
             ) : (
               <>
-                <p>{draft.api_base ? `本轮待译文本会发送至自定义端点（${draft.api_base}），可能产生费用。` : '本轮待译文本会发送至 DeepSeek 官方 API，可能产生费用。'}</p>
+                <p>
+                  {draft.api_base
+                    ? `本轮待译文本会发送至自定义端点（${draft.api_base}），可能产生费用。`
+                    : '本轮待译文本会发送至 DeepSeek 官方 API，可能产生费用。'}
+                </p>
                 <div className='grid gap-4 sm:grid-cols-2'>
                   <div className='space-y-1.5'>
                     <Label htmlFor='claude-translation-model'>
@@ -490,8 +494,12 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
                         }))
                       }
                     >
-                      <option value='openai'>openai（/v1/chat/completions）</option>
-                      <option value='anthropic'>anthropic（/v1/messages）</option>
+                      <option value='openai'>
+                        openai（/v1/chat/completions）
+                      </option>
+                      <option value='anthropic'>
+                        anthropic（/v1/messages）
+                      </option>
                     </select>
                   </div>
                   <div className='space-y-1.5'>
@@ -499,7 +507,8 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
                       端点地址（留空 = DeepSeek 官方）
                     </Label>
                     <p className='text-xs text-muted-foreground'>
-                      换端点时密钥留空，现有密钥（含环境变量 DEEPSEEK_API_KEY）会原样发给新端点。
+                      换端点时密钥留空，现有密钥（含环境变量
+                      DEEPSEEK_API_KEY）会原样发给新端点。
                     </p>
                     <Input
                       id='claude-translation-api-base'

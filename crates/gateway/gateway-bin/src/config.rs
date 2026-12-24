@@ -293,7 +293,7 @@ impl GatewayConfig {
     }
 
     /// `EngineOptions` from `KIN_SCHEDULER_LEASE_TTL_MS` / `KIN_SCHEDULER_CONFIG_BARRIER_TIMEOUT_MS`,
-    /// both fields explicit (the same knobs `kin-scheduler` honours).
+    /// both fields explicit.
     pub fn engine_options(&self) -> scheduler_core::EngineOptions {
         scheduler_core::EngineOptions {
             lease_ttl_ms: self.scheduler_lease_ttl_ms,

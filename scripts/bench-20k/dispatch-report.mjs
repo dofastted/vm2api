@@ -117,10 +117,19 @@ function riskDetails(rows) {
     stream.filter((r) => r.ban_miss).length,
     stream.filter((r) => r.snapshot_scan).length,
     stream.every((r) => r.ban_reload != null) ? stream.filter((r) => r.ban_reload).length : '',
-    stats(stream.filter((r) => r.ban_reload), 'identity_store'),
-    stats(stream.filter((r) => r.ban_miss && r.ban_reload === false), 'identity_store'),
+    stats(
+      stream.filter((r) => r.ban_reload),
+      'identity_store',
+    ),
+    stats(
+      stream.filter((r) => r.ban_miss && r.ban_reload === false),
+      'identity_store',
+    ),
     stats(config, 'config_us'),
-    stats(config.map((r) => ({ rest: r.refusal_native - r.config_us })), 'rest'),
+    stats(
+      config.map((r) => ({ rest: r.refusal_native - r.config_us })),
+      'rest',
+    ),
     ...gateSteps.map((k) => stats(stream, k)),
     ...cpuFields.flatMap((k) => {
       const key = 'gate_' + k
@@ -235,20 +244,50 @@ function limitedDiagnostics(rows, run) {
   ]
 }
 const waitTimes = ['sleep', 'first_wait', 'repeat_wait', 'multi_wait', 'notice_age']
-const waitCounters = ['wakes', 'requeues', 'misses', 'after_wake_busy', 'deferred', 'unrelated', 'redirects', 'other_grant', 'refresh']
+const waitCounters = [
+  'wakes',
+  'requeues',
+  'misses',
+  'after_wake_busy',
+  'deferred',
+  'unrelated',
+  'redirects',
+  'other_grant',
+  'refresh',
+]
 const waitColumns = [
-  'board_live', 'sse_queued_count', 'sse_repeat_count', 'sse_notice_count',
+  'board_live',
+  'sse_queued_count',
+  'sse_repeat_count',
+  'sse_notice_count',
   ...waitTimes.map((k) => 'sse_' + k),
   ...waitCounters.map((k) => 'sse_mean_' + k),
-  ...['handoff', 'first_wait', 'repeat_wait', 'multi_wait', 'grant', 'busy', 'pre_pg', 'pg', 'net_sched', ...waitCounters].map((k) => 'queue_tail_' + k),
-  'dispatch_tail_first_wait', 'dispatch_tail_repeat_wait', 'dispatch_tail_multi_wait',
-  'sse_flexible_wait', 'sse_restricted_wait',
+  ...[
+    'handoff',
+    'first_wait',
+    'repeat_wait',
+    'multi_wait',
+    'grant',
+    'busy',
+    'pre_pg',
+    'pg',
+    'net_sched',
+    ...waitCounters,
+  ].map((k) => 'queue_tail_' + k),
+  'dispatch_tail_first_wait',
+  'dispatch_tail_repeat_wait',
+  'dispatch_tail_multi_wait',
+  'sse_flexible_wait',
+  'sse_restricted_wait',
 ]
 function queueBreakdown(rows, runs) {
   if (rows[0].first_wait == null) return Array(waitColumns.length).fill('')
   const mode = (r) => r.match_mode ?? (r.live ? 'live' : 'off')
   const variant = mode(runs[0])
-  assert.ok(runs.every((r) => mode(r) === variant && r.live === (variant !== 'off')), 'mixed board modes')
+  assert.ok(
+    runs.every((r) => mode(r) === variant && r.live === (variant !== 'off')),
+    'mixed board modes',
+  )
   for (const r of rows) {
     assert.equal(r.first_wait + r.repeat_wait, r.sleep)
     assert.ok(r.multi_wait <= r.sleep && r.after_wake_busy <= r.misses)
@@ -259,22 +298,35 @@ function queueBreakdown(rows, runs) {
       if (variant === 'flex') assert.equal(r.redirects, 0, 'sole candidate was skipped')
     }
   }
-  const stream = rows.filter((r) => r.stream).map((r) => ({
-    ...r, other_grant: Number(r.other_grant), requeues: Math.max(0, r.wakes - 1), net_sched: r.sched - r.sleep,
-  }))
+  const stream = rows
+    .filter((r) => r.stream)
+    .map((r) => ({
+      ...r,
+      other_grant: Number(r.other_grant),
+      requeues: Math.max(0, r.wakes - 1),
+      net_sched: r.sched - r.sleep,
+    }))
   const worst = (k) => [...stream].sort((a, b) => b[k] - a[k]).slice(0, Math.ceil(stream.length * 0.05))
   const queue = worst('sleep')
   const dispatch = worst('handoff')
   const limited = (r) => Number(r.id.slice(6)) % 3 === 0
   return [
-    Number(runs[0].live), stream.filter((r) => r.wakes > 0).length, stream.filter((r) => r.wakes > 1).length,
+    Number(runs[0].live),
+    stream.filter((r) => r.wakes > 0).length,
+    stream.filter((r) => r.wakes > 1).length,
     stream.filter((r) => Number.isFinite(r.notice_age)).length,
     ...waitTimes.map((k) => stats(stream, k)),
     ...waitCounters.map((k) => mean(stream, k)),
-    ...['handoff', 'first_wait', 'repeat_wait', 'multi_wait', 'grant', 'busy', 'pre_pg', 'pg', 'net_sched'].map((k) => mean(queue, k, 1000)),
+    ...['handoff', 'first_wait', 'repeat_wait', 'multi_wait', 'grant', 'busy', 'pre_pg', 'pg', 'net_sched'].map((k) =>
+      mean(queue, k, 1000),
+    ),
     ...waitCounters.map((k) => mean(queue, k)),
     ...['first_wait', 'repeat_wait', 'multi_wait'].map((k) => mean(dispatch, k, 1000)),
-    stats(stream.filter((r) => !limited(r)), 'sleep'), stats(stream.filter(limited), 'sleep'),
+    stats(
+      stream.filter((r) => !limited(r)),
+      'sleep',
+    ),
+    stats(stream.filter(limited), 'sleep'),
   ]
 }
 function report(label, runs) {

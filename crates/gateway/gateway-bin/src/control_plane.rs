@@ -575,7 +575,12 @@ impl ControlPlaneRuntime {
             Arc::new(move || (*routing_for_live.current()).clone());
 
         // 4b. Request-log retention & lifetime account usage archive (`cp_wire::retention`).
-        let retention = Arc::new(Retention::new(&env_map, vm2_store.clone(), &cfg.data_dir));
+        let retention = Arc::new(Retention::new(
+            &env_map,
+            vm2_store.clone(),
+            &cfg.data_dir,
+            cfg.routing_file.clone(),
+        ));
         retention.set_config(&RetentionConfig::logging_patch(routing_doc.get("logging")));
         {
             let runtime = Arc::clone(&wired.store.runtime_view);
