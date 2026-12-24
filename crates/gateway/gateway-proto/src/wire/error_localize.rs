@@ -69,6 +69,7 @@ pub fn write_error_as(
 /// Renders a [`CanonicalStreamError`] with optional structured `error.details`.
 /// For `refusal_guard` errors without explicit details, attaches
 /// `{"blocked_by": "<device|session|similar|exact|upstream>", "retryable": false}`.
+/// Gemini wraps the details object in a single-element array.
 pub fn write_error_as_with_details(
     inbound_proto: WireProtocol,
     err: &CanonicalStreamError,
@@ -287,6 +288,11 @@ fn render_error(
         })
     });
     if let Some(details) = resolved_details {
+        // Google's error format defines `details` as an array.
+        let details = match inbound_proto {
+            WireProtocol::Gemini => json!([details]),
+            _ => details,
+        };
         if let Some(err_obj) = body_val.get_mut("error").and_then(|v| v.as_object_mut()) {
             err_obj.insert("details".to_owned(), details);
         }
@@ -410,11 +416,12 @@ mod tests {
             ] {
                 let (st, v) = parse_body(write_error_as(proto, &err));
                 assert_eq!(st, StatusCode::BAD_REQUEST);
-                assert_eq!(
-                    v["error"]["details"]["blocked_by"], expected,
-                    "proto={proto:?} msg={msg}"
-                );
-                assert_eq!(v["error"]["details"]["retryable"], false);
+                let object = json!({ "blocked_by": expected, "retryable": false });
+                let details = match proto {
+                    WireProtocol::Gemini => json!([object]),
+                    _ => object,
+                };
+                assert_eq!(v["error"]["details"], details, "proto={proto:?} msg={msg}");
             }
         }
 
