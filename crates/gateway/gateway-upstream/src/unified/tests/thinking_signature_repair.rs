@@ -200,7 +200,6 @@ async fn run(repair: bool, reject_always: bool) -> (u16, Vec<String>) {
             },
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await;
     server.abort();
