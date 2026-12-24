@@ -1206,21 +1206,37 @@ fn stop_host_pid_file(p: &std::path::Path, script: &str, container: &str) {
 /// `officialCcMarkedPidsScript('kill "${d#/proc/}" 2>/dev/null')` (marker `KIN_OFFICIAL_CC=1`).
 pub const OFFICIAL_CC_KILL_LEFTOVERS: &str = r#"for d in /proc/[0-9]*; do tr '\0' '\n' < "$d/environ" 2>/dev/null | grep -qx 'KIN_OFFICIAL_CC=1' || continue; kill "${d#/proc/}" 2>/dev/null; done; exit 0"#;
 
+/// The exec that kills marked official-CC processes in a slot.
+fn official_cc_leftover_spec(
+    vm: &Value,
+    env: &vm2_slot::env::SlotEnv,
+) -> vm2_slot::docker_engine::ExecSpec {
+    let argv = vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        OFFICIAL_CC_KILL_LEFTOVERS.to_owned(),
+    ];
+    let js = from_serde(vm);
+    // Docker slots run with `cap_drop: ALL`, so their root cannot read or signal the CLI
+    // user's processes; a KVM guest's root can.
+    let user = if vm2_slot::kind::is_kvm_runtime(&js) {
+        "0".to_owned()
+    } else {
+        crate::official_cc::official_cc_exec_user(vm, env)
+    };
+    let opts = vm2_slot::slot_exec::SlotExecOpts {
+        user: Some(user),
+        ..Default::default()
+    };
+    vm2_slot::slot_exec::slot_exec_spec(&js, &argv, &opts)
+}
+
 impl HostOfficialCc {
-    /// `stopOfficialCcLeftovers(vmId, vm)`: `docker exec -u 0 <slot> sh -c <kill marked pids>`
+    /// `stopOfficialCcLeftovers(vmId, vm)`: `docker exec <slot> sh -c <kill marked pids>`
     /// (10 s, result ignored like Node's callers).
     async fn stop_leftovers(&self, vm: &Value) {
         let js = from_serde(vm);
-        let argv = vec![
-            "sh".to_owned(),
-            "-c".to_owned(),
-            OFFICIAL_CC_KILL_LEFTOVERS.to_owned(),
-        ];
-        let opts = vm2_slot::slot_exec::SlotExecOpts {
-            user: Some("0".into()),
-            ..Default::default()
-        };
-        let spec = vm2_slot::slot_exec::slot_exec_spec(&js, &argv, &opts);
+        let spec = official_cc_leftover_spec(vm, &self.deps.env);
         let container = vm2_slot::slot_exec::slot_exec_container(&js);
         if let Ok(d) = self.deps.docker.docker_for(vm).await {
             let _ = d
@@ -1776,5 +1792,31 @@ mod tests {
         own.kill().unwrap();
         assert_eq!(own.wait().unwrap().signal(), Some(libc::SIGTERM));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod leftover_tests {
+    use super::*;
+
+    // Slot containers drop every capability: in-container root can neither read the CLI
+    // user's `environ` nor signal it, so the cleanup has to run as that user.
+    #[test]
+    fn docker_slot_cleanup_runs_as_the_cli_user() {
+        let env = vm2_slot::env::SlotEnv::default();
+        let spec = official_cc_leftover_spec(&json!({ "id": "vm-07" }), &env);
+        assert_eq!(spec.user, "10007:987");
+    }
+
+    #[test]
+    fn kvm_slot_cleanup_stays_guest_root() {
+        let env = vm2_slot::env::SlotEnv::default();
+        let vm = json!({ "id": "vm-07", "runtime": { "type": "kvm" } });
+        let spec = official_cc_leftover_spec(&vm, &env);
+        assert!(
+            spec.cmd.windows(2).any(|w| w == ["-u", "0"]),
+            "{:?}",
+            spec.cmd
+        );
     }
 }
