@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
+use vm2_schedcfg::api::{DEFAULT_MAX_CONCURRENCY, MAX_MAX_CONCURRENCY};
 
 pub const PERMANENT_PENALTY_THRESHOLD_MS: u64 = 8_000_000_000_000_000;
 pub const RESET_WATERMARKS_SETTING_KEY: &str = "scheduler_sticky_reset_watermarks";
@@ -1824,6 +1825,11 @@ impl SchedulerPersistenceStore {
                 models_set.into_iter().map(CompactString::from).collect();
             supported_models.sort();
 
+            let max_concurrency = ep
+                .max_concurrency
+                .unwrap_or(DEFAULT_MAX_CONCURRENCY)
+                .clamp(1, MAX_MAX_CONCURRENCY);
+
             nodes.push(BackendNodeConfig {
                 node_key: node_key.clone(),
                 node_type: NodeType::ApiEndpoint,
@@ -1838,8 +1844,8 @@ impl SchedulerPersistenceStore {
                 sub_weight: 10,
                 supported_models,
                 capacity: NodeCapacityConfig {
-                    max_concurrency: 20,
-                    max_sessions: 20,
+                    max_concurrency,
+                    max_sessions: max_concurrency,
                     ..Default::default()
                 },
                 enabled: ep.enabled,
