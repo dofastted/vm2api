@@ -69,7 +69,7 @@ pub(super) struct Response {
 pub(super) struct TransportError {
     pub submitted: bool,
     pub code: &'static str,
-    status: u16,
+    pub status: u16,
 }
 
 impl Client {

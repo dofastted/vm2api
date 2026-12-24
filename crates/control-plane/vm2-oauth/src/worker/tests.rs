@@ -279,6 +279,29 @@ async fn journal_atomic_replace_stale_cleanup_bad_journal_and_rename_failure() {
 }
 
 #[tokio::test]
+async fn truncated_503_retries_then_success_clears_journal() {
+    let fx = Fixture::new().await;
+    let server = async {
+        let (mut stream, _) = fx.accept().await;
+        stream
+            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 99\r\n\r\n{")
+            .await
+            .unwrap();
+        drop(stream);
+        fx.reply(
+            200,
+            r#"{"access_token":"fixture-new","refresh_token":"fixture-next"}"#,
+        )
+        .await;
+    };
+    let (out, ()) = tokio::join!(fx.refresh(), server);
+    assert_eq!(out["ok"], true);
+    assert_eq!(out["body"]["refreshed"], true);
+    assert_eq!(Credential::load(&fx.file).unwrap().refresh, "fixture-next");
+    assert!(!journal::journal_path(&fx.file).exists());
+}
+
+#[tokio::test]
 async fn truncated_success_invalid_json_or_missing_access_never_replayed() {
     for body in ["", "{", "{}"] {
         let fx = Fixture::new().await;

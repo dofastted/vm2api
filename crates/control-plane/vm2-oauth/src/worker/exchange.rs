@@ -102,7 +102,10 @@ async fn request(client: &Client, token: &str, deadline: Instant) -> Result<Rota
                     .ok_or_else(|| Failure::new(UNKNOWN));
             }
             Ok(response) => Failure::upstream(response),
-            Err(e) if e.submitted => return Err(Failure::new(UNKNOWN)),
+            // A non-2xx response rules out rotation even if reading its body failed.
+            Err(e) if e.submitted && (e.status == 0 || (200..300).contains(&e.status)) => {
+                return Err(Failure::new(UNKNOWN));
+            }
             Err(e) => Failure {
                 retry: e.code != "worker_timeout",
                 ..Failure::new(e.code)
