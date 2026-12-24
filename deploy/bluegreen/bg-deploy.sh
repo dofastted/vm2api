@@ -181,7 +181,7 @@ finish() { # finish <old> <new>
   hap_save
   docker kill --signal=HUP "$(cname "$new")" >/dev/null
   log "$old exited; $new exclusive pass started"
-  # 新实例此时把仍跑 Go 的出口代理逐个换成当前程序，结果记进部署日志。没有这一步的旧镜像不等。
+  # 新实例此时把仍跑旧程序的出口代理逐个换成当前程序，结果记进部署日志。没有这一步的旧镜像不等。
   [[ $(docker exec "$(cname "$new")" sh -c "grep -qaF '$switched' /opt/vm2api/image-bin/kin-gateway && echo yes" 2>/dev/null) == yes ]] || return 0
   # 查整份日志：新容器是本次部署起的，而且旧实例一走它就可能已经换完（handover-peer-gone 早于这里）。
   if wait_log "$(cname "$new")" 1970-01-01T00:00:00 "$switched" 300; then
