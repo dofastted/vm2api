@@ -839,6 +839,27 @@ impl FailoverRunner {
         let mut queue_recovered = false;
         let mut gemini_model_capacity_nodes: HashSet<NodeKey> = HashSet::new();
         let mut gemini_truncated_nodes_hit: HashSet<NodeKey> = HashSet::new();
+        // The streaming collector distinguishes socket loss from EOF without a terminal frame.
+        // The buffered collector reports both as upstream_truncated.
+        let mut stop_on_gemini_truncation =
+            |channel, code: &str, key: &NodeKey, diagnostics: &mut AttemptDiagnostics| {
+                if channel != TargetChannel::GeminiCrag
+                    || !matches!(
+                        code,
+                        "upstream_truncated"
+                            | "upstream_truncated_empty"
+                            | "upstream_precommit_disconnect"
+                    )
+                {
+                    return false;
+                }
+                gemini_truncated_nodes_hit.insert(key.clone());
+                diagnostics.error_details.insert(
+                    "truncated_nodes_hit".to_owned(),
+                    Value::from(gemini_truncated_nodes_hit.len()),
+                );
+                gemini_truncated_nodes_hit.len() >= 2
+            };
         // Retry only needs the prior destination. Do not duplicate the entire
         // ranked candidate list and exclusion diagnostics on every grant.
         let mut active_lease: Option<(LeaseGuard, scheduler_proto::SelectedNodeInfo)> = None;
@@ -1807,6 +1828,24 @@ impl FailoverRunner {
                         m.attempt_count = total_hops as u32;
                     });
                 }
+                let retry_budget_exhausted = || {
+                    target_channel == TargetChannel::GeminiCrag
+                        && crate::gemini_timeout_scope::gemini_retry_budget_insufficient(
+                            started_at.elapsed().as_millis() as u64,
+                            deadline
+                                .saturating_duration_since(Instant::now())
+                                .as_millis() as u64,
+                        )
+                };
+                // Resolve the real failure as terminal before logging a switch or taking
+                // another lease. This deadline only governs retries, never the first dispatch.
+                let retry_deadline = || {
+                    if retry_budget_exhausted() {
+                        Instant::now()
+                    } else {
+                        deadline
+                    }
+                };
                 let mut diagnostics = selection.clone();
                 let mut make_attempt_log = |diagnostics: &AttemptDiagnostics,
                                             upstream_status: Option<i32>,
@@ -1924,7 +1963,7 @@ impl FailoverRunner {
                                 has_backup_candidate,
                                 &mut account_model_unsupported_nodes,
                                 started_at,
-                                deadline,
+                                retry_deadline(),
                                 &eff_cfg,
                                 &mut home_same_account_retries,
                                 &mut active_lease,
@@ -2061,66 +2100,69 @@ impl FailoverRunner {
                     }
                     break 'attempts;
                 }
+                // A switch or prompt preparation can consume the remaining budget. Abort
+                // the unused lease without reporting a transport failure against this node.
+                if total_hops > 1 && retry_budget_exhausted() {
+                    if let Some((guard, _)) = active_lease.take() {
+                        let _ = guard.release_aborted(Some("gemini_retry_budget_exhausted".into()));
+                    }
+                    if hop_in_slot == 1 && last_attempt_failure.is_some() {
+                        break 'attempts;
+                    }
+                    return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                        inbound_proto,
+                        &CanonicalStreamError {
+                            code: CompactString::const_new("gateway_timeout"),
+                            message: format!(
+                                "upstream pre-commit deadline ({eff_deadline_ms}ms) insufficient for Gemini retry"
+                            ),
+                            status: 504,
+                            retryable: false,
+                            is_context_length_exceeded: false,
+                        },
+                    )));
+                }
                 // Step 4: Strongly-typed PlatformBuilder::fill & Upstream Dispatch.
                 // Handoff is an attempt, before HTTP serialization, I/O and upstream headers.
                 tracing::debug!(target: "gateway_dispatch::handoff", request_id = %ctx.request_id,
                     ingress_us = ingress_started_at.map(|start| start.elapsed().as_micros() as u64),
                     node = %node.node_key, lease = %acquired.lease_id);
-                let retry_budget_exhausted = target_channel == TargetChannel::GeminiCrag
-                    && total_hops > 1
-                    && crate::gemini_timeout_scope::gemini_retry_budget_insufficient(
-                        started_at.elapsed().as_millis().min(u64::MAX as u128) as u64,
-                        deadline
-                            .saturating_duration_since(Instant::now())
-                            .as_millis()
-                            .min(u64::MAX as u128) as u64,
-                    );
-                let dispatched = if retry_budget_exhausted {
-                    Err(UpstreamStreamError::new(
+                let dispatched = match tokio::time::timeout_at(
+                    tokio::time::Instant::from_std(deadline),
+                    self.dispatch_built_attempt_with_sub_key(
+                        &mut diagnostics.hop_request_id,
+                        &ctx,
+                        &parsed_inbound,
+                        &draft,
+                        &slot_ctx,
+                        vm_rec.as_deref(),
+                        codex_response_owner,
+                        ep_rec.as_deref(),
+                        chosen_sub_key.as_ref(),
+                        &eff_cfg,
+                        &routing_snap.raw,
+                        effective_pre_session_id.as_deref(),
+                        acquired.stood_in,
+                        stable_epoch_generation,
+                        log_cfg.capture_outbound && !history.as_ref().is_some_and(|ticket|ticket.restored),
+                        resolved_cache_ttl,
+                        &acquired.prompt_policy,
+                        turn_binding,
+                        turn_session.as_deref(),
+                        Some(deadline),
+                        Some(&mut inflight_guard),
+                    ),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(UpstreamStreamError::new(
                         crate::error::UpstreamTransportKind::Timeout,
                         format!(
-                            "upstream pre-commit deadline ({eff_deadline_ms}ms) insufficient for Gemini retry"
+                            "upstream pre-commit deadline ({eff_deadline_ms}ms) exceeded during dispatch"
                         ),
                     )
-                    .into())
-                } else {
-                    match tokio::time::timeout_at(
-                        tokio::time::Instant::from_std(deadline),
-                        self.dispatch_built_attempt_with_sub_key(
-                            &mut diagnostics.hop_request_id,
-                            &ctx,
-                            &parsed_inbound,
-                            &draft,
-                            &slot_ctx,
-                            vm_rec.as_deref(),
-                            codex_response_owner,
-                            ep_rec.as_deref(),
-                            chosen_sub_key.as_ref(),
-                            &eff_cfg,
-                            &routing_snap.raw,
-                            effective_pre_session_id.as_deref(),
-                            acquired.stood_in,
-                            stable_epoch_generation,
-                            log_cfg.capture_outbound && !history.as_ref().is_some_and(|ticket|ticket.restored),
-                            resolved_cache_ttl,
-                            &acquired.prompt_policy,
-                            turn_binding,
-                            turn_session.as_deref(),
-                            Some(deadline),
-                            Some(&mut inflight_guard),
-                        ),
-                    )
-                    .await
-                    {
-                        Ok(res) => res,
-                        Err(_) => Err(UpstreamStreamError::new(
-                            crate::error::UpstreamTransportKind::Timeout,
-                            format!(
-                                "upstream pre-commit deadline ({eff_deadline_ms}ms) exceeded during dispatch"
-                            ),
-                        )
-                        .into()),
-                    }
+                    .into()),
                 };
 
                 let (up_status, up_headers, mut up_stream, mut decoder, attempt_meta) =
@@ -2239,7 +2281,7 @@ impl FailoverRunner {
                                     has_backup_candidate,
                                     &mut account_model_unsupported_nodes,
                                     started_at,
-                                    deadline,
+                                    retry_deadline(),
                                     &eff_cfg,
                                     &mut home_same_account_retries,
                                     &mut active_lease,
@@ -2531,7 +2573,7 @@ impl FailoverRunner {
                                 has_backup_candidate,
                                 &mut account_model_unsupported_nodes,
                                 started_at,
-                                deadline,
+                                retry_deadline(),
                                 &eff_cfg,
                                 &mut home_same_account_retries,
                                 &mut active_lease,
@@ -3792,7 +3834,7 @@ impl FailoverRunner {
                         has_backup_candidate,
                         &mut account_model_unsupported_nodes,
                         started_at,
-                        deadline,
+                        retry_deadline(),
                         &eff_cfg,
                         &mut home_same_account_retries,
                         &mut active_lease,
@@ -4124,7 +4166,7 @@ impl FailoverRunner {
                                     has_backup_candidate,
                                     &mut account_model_unsupported_nodes,
                                     started_at,
-                                    deadline,
+                                    retry_deadline(),
                                     &eff_cfg,
                                     &mut home_same_account_retries,
                                     &mut active_lease,
@@ -4410,23 +4452,12 @@ impl FailoverRunner {
                                     ));
                                 }
                             }
-                            let mut force_non_retryable = false;
-                            if target_channel == TargetChannel::GeminiCrag
-                                && err.code.as_str() == "upstream_truncated"
-                            {
-                                gemini_truncated_nodes_hit.insert(node.node_key.clone());
-                                diagnostics.error_details.insert(
-                                    "truncated_message".to_owned(),
-                                    Value::String(truncate_utf8(&err.message, 512)),
-                                );
-                                diagnostics.error_details.insert(
-                                    "truncated_nodes_hit".to_owned(),
-                                    Value::from(gemini_truncated_nodes_hit.len() as u64),
-                                );
-                                if gemini_truncated_nodes_hit.len() >= 2 {
-                                    force_non_retryable = true;
-                                }
-                            }
+                            let mut force_non_retryable = stop_on_gemini_truncation(
+                                target_channel,
+                                err.code.as_str(),
+                                &node.node_key,
+                                &mut diagnostics,
+                            );
                             if target_channel == TargetChannel::GeminiCrag
                                 && matches!(err.status, 429 | 503)
                                 && is_gemini_model_capacity_exhausted(
@@ -4530,7 +4561,7 @@ impl FailoverRunner {
                                 has_backup_candidate,
                                 &mut account_model_unsupported_nodes,
                                 started_at,
-                                deadline,
+                                retry_deadline(),
                                 &eff_cfg,
                                 &mut home_same_account_retries,
                                 &mut active_lease,
@@ -4903,7 +4934,7 @@ impl FailoverRunner {
                                 has_backup_candidate,
                                 &mut account_model_unsupported_nodes,
                                 started_at,
-                                deadline,
+                                retry_deadline(),
                                 &eff_cfg,
                                 &mut home_same_account_retries,
                                 &mut active_lease,
@@ -4992,7 +5023,7 @@ impl FailoverRunner {
                                 has_backup_candidate,
                                 &mut account_model_unsupported_nodes,
                                 started_at,
-                                deadline,
+                                retry_deadline(),
                                 &eff_cfg,
                                 &mut home_same_account_retries,
                                 &mut active_lease,
@@ -5355,23 +5386,12 @@ impl FailoverRunner {
                                     ));
                                 }
                             }
-                            let mut force_non_retryable = false;
-                            if target_channel == TargetChannel::GeminiCrag
-                                && err.code.as_str() == "upstream_truncated"
-                            {
-                                gemini_truncated_nodes_hit.insert(node.node_key.clone());
-                                diagnostics.error_details.insert(
-                                    "truncated_message".to_owned(),
-                                    Value::String(truncate_utf8(&err.message, 512)),
-                                );
-                                diagnostics.error_details.insert(
-                                    "truncated_nodes_hit".to_owned(),
-                                    Value::from(gemini_truncated_nodes_hit.len() as u64),
-                                );
-                                if gemini_truncated_nodes_hit.len() >= 2 {
-                                    force_non_retryable = true;
-                                }
-                            }
+                            let mut force_non_retryable = stop_on_gemini_truncation(
+                                target_channel,
+                                err.code.as_str(),
+                                &node.node_key,
+                                &mut diagnostics,
+                            );
                             if target_channel == TargetChannel::GeminiCrag
                                 && matches!(err.status, 429 | 503)
                                 && is_gemini_model_capacity_exhausted(
@@ -5498,7 +5518,7 @@ impl FailoverRunner {
                                 has_backup_candidate,
                                 &mut account_model_unsupported_nodes,
                                 started_at,
-                                deadline,
+                                retry_deadline(),
                                 &eff_cfg,
                                 &mut home_same_account_retries,
                                 &mut active_lease,

@@ -1775,11 +1775,11 @@ pub fn apply_gemini_host_scoped_cooldown(
     events: &EventRingBuffer,
     now_ms: u64,
 ) -> Option<u64> {
-    let node_rt = nodes.get(&lease.node_key)?;
     let is_quota = effective_class == ErrorClass::QuotaExhausted;
     let is_last_dispatchable = !is_quota
         && !lease.is_probe_one
         && is_last_dispatchable_node_in_pool(lease, snap, nodes, now_ms);
+    let node_rt = nodes.get(&lease.node_key)?;
     let raw_scope = resolve_cooldown_scope(lease, failure, true);
     let scope = if raw_scope.as_str() == "*" {
         lease.model.clone()
@@ -1846,15 +1846,15 @@ pub fn apply_gemini_host_scoped_cooldown(
             raw_dur_ms
         };
         let target_until = now_ms.saturating_add(dur_ms);
-        let keep_quota_reason =
-            !is_quota && entry.until_ms > now_ms && entry.reason.as_str() == "quota_exhausted";
-        if entry.until_ms <= now_ms || target_until >= entry.until_ms {
-            entry.until_ms = target_until;
-            if !keep_quota_reason {
-                entry.reason = reason.clone();
-            }
+        // A shorter quota rejection still forbids probeOne during a transient cooldown.
+        let active_quota = entry.until_ms > now_ms && entry.reason == "quota_exhausted";
+        if is_quota || (!active_quota && target_until >= entry.until_ms) {
+            entry.reason = reason.clone();
         }
-        if is_quota && dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
+        entry.until_ms = entry.until_ms.max(target_until);
+        if (is_quota || active_quota)
+            && entry.until_ms.saturating_sub(now_ms) > LONG_COOLDOWN_PERSIST_THRESHOLD_MS
+        {
             penalty_to_persist = Some(NodePenaltyDto {
                 codex_grant: lease.codex_grant.clone(),
                 node_key: lease.node_key.clone(),

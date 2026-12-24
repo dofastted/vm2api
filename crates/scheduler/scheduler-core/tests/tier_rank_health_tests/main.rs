@@ -346,7 +346,7 @@ async fn gemini_health_queue_wakes_and_measures_both_modes() {
 
 #[tokio::test]
 async fn gemini_host_quota_exhausted_cools_immediately_persists_and_populates_attempt_cooldown_until()
-{
+ {
     gemini_pool_and_quota::gemini_host_quota_exhausted_cools_immediately_persists_and_populates_attempt_cooldown_until().await;
 }
 

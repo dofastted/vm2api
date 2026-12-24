@@ -746,28 +746,19 @@ impl CragGeminiClient {
                     .as_ref()
                     .is_ok_and(|response| matches!(response.status.as_u16(), 408 | 502 | 504))
             {
-                let env_id = extract_target_env_id(vm, &outbound.endpoint_path, &outbound.headers)
-                    .unwrap_or_else(|| "unknown".to_owned());
-                match &result {
-                    Ok(resp) => {
-                        tracing::warn!(
-                            target: "gemini_submission_uncertain",
-                            request_id = %request_id,
-                            env_id = %env_id,
-                            upstream_status = resp.status.as_u16(),
-                            "craggemini returned ambiguous status after submit; aborting turn for failover"
-                        );
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            target: "gemini_submission_uncertain",
-                            request_id = %request_id,
-                            env_id = %env_id,
-                            error = %err,
-                            "craggemini transport error after submit; aborting turn for failover"
-                        );
-                    }
-                }
+                // Legacy account IDs can be email addresses. Transport errors may include URLs.
+                let env_hash =
+                    extract_target_env_id(vm, &outbound.endpoint_path, &outbound.headers)
+                        .as_deref()
+                        .map(digest);
+                tracing::warn!(
+                    target: "gemini_submission_uncertain",
+                    request_id = %request_id,
+                    env_hash = ?env_hash,
+                    upstream_status = result.as_ref().ok().map(|resp| resp.status.as_u16()),
+                    transport_error = result.is_err(),
+                    "craggemini submission uncertain; aborting turn for failover"
+                );
                 if let Some(guard) = turn.take() {
                     guard.abort_for_failover().await;
                 }
