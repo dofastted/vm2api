@@ -676,8 +676,8 @@ impl FailoverRunner {
             pre_dispatch::PreDispatchGateOutcome::ShortCircuit(outcome) => return Ok(outcome),
             pre_dispatch::PreDispatchGateOutcome::Continue(ready) => *ready,
         };
-        let is_client_background =
-            gateway_risk::vm2_engine::client_background_template_of_json(inbound_body_json)
+        let is_client_background = facts.client_origin.is_verified_official_cc()
+            && gateway_risk::vm2_engine::client_background_template_of_json(inbound_body_json)
                 .is_some();
         let exempt_refusal_writeback = is_auto_mode_classifier || is_client_background;
         tracing::debug!(target: "gateway_dispatch::gated", request_id = %ctx.request_id);
