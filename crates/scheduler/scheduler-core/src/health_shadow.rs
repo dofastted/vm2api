@@ -347,6 +347,14 @@ impl CredentialHealthTracker {
         Value::Object(map)
     }
 
+    pub fn is_breaker_tripped(&self, platform: Platform, now_ms: u64) -> bool {
+        self.breaker
+            .lock()
+            .snapshot(now_ms)
+            .get(&platform)
+            .is_some_and(|s| s.tripped)
+    }
+
     pub fn shadow_report(
         &self,
         policy: &CredentialHealthPolicy,
@@ -480,6 +488,7 @@ impl CredentialHealthTracker {
                         | "invalid_grant"
                         | "account_banned"
                         | "organization_disabled"
+                        | "account_on_hold"
                         | "tos_violation"
                         | "account_suspended"
                         | "gemini_account_suspended",

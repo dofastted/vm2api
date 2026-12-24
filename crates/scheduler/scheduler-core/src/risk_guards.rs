@@ -31,6 +31,62 @@ pub const COLD_NODE_IDLE_THRESHOLD_MS: u64 = 2 * 60 * 60 * 1_000;
 /// Canary wakeup window length (3 minutes, concurrency capped at 1).
 pub const COLD_NODE_CANARY_DURATION_MS: u64 = 3 * 60 * 1_000;
 
+/// Sliding window for counting distinct A-class banned accounts per `/24` subnet (24 hours).
+pub const SUBNET_CASCADE_WINDOW_MS: u64 = 24 * 60 * 60 * 1_000;
+/// Default minimum distinct banned accounts within 24h on the same `/24` to pause surviving peers.
+pub const SUBNET_CASCADE_MIN_BANS_24H: usize = 2;
+/// Default protective pause duration applied to surviving same-`/24` peers (30 minutes).
+pub const SUBNET_CASCADE_PAUSE_COOLDOWN_MS: u64 = 30 * 60 * 1_000;
+/// Bounded map capacity for tracked subnets.
+const SUBNET_CASCADE_MAX_SUBNETS: usize = 2_048;
+
+/// Bounded 24-hour sliding-window tracker of distinct A-class banned accounts per `/24` subnet.
+#[derive(Default)]
+pub struct SubnetCascadeTracker {
+    subnets: HashMap<CompactString, HashMap<CompactString, u64>>,
+}
+
+impl SubnetCascadeTracker {
+    /// Record an A-class ban/auth_dead for `node_key` on `subnet` at `now_ms`.
+    /// Returns the number of distinct banned nodes on `subnet` within the last 24h.
+    pub fn record_ban(&mut self, subnet: &str, node_key: &str, now_ms: u64) -> usize {
+        let sub = subnet.trim();
+        let node = node_key.trim();
+        if sub.is_empty() || node.is_empty() {
+            return 0;
+        }
+        let cutoff = now_ms.saturating_sub(SUBNET_CASCADE_WINDOW_MS);
+        if !self.subnets.contains_key(sub) && self.subnets.len() >= SUBNET_CASCADE_MAX_SUBNETS {
+            self.subnets.retain(|_, entries| {
+                entries.retain(|_, ts| *ts > cutoff);
+                !entries.is_empty()
+            });
+            if self.subnets.len() >= SUBNET_CASCADE_MAX_SUBNETS {
+                if let Some(oldest) = self
+                    .subnets
+                    .iter()
+                    .min_by_key(|(_, entries)| entries.values().copied().max().unwrap_or(0))
+                    .map(|(k, _)| k.clone())
+                {
+                    self.subnets.remove(&oldest);
+                }
+            }
+        }
+        let entries = self.subnets.entry(CompactString::from(sub)).or_default();
+        entries.retain(|_, ts| *ts > cutoff);
+        entries.insert(CompactString::from(node), now_ms);
+        entries.len()
+    }
+
+    pub fn distinct_bans_24h(&self, subnet: &str, now_ms: u64) -> usize {
+        let cutoff = now_ms.saturating_sub(SUBNET_CASCADE_WINDOW_MS);
+        self.subnets
+            .get(subnet.trim())
+            .map(|entries| entries.values().filter(|&&ts| ts > cutoff).count())
+            .unwrap_or(0)
+    }
+}
+
 /// Default dynamic watermark thresholds when protecting Anthropic pools from death spirals.
 pub const DEFAULT_SAFE_CONCURRENCY_PER_ACCOUNT: usize = 3;
 pub const DEFAULT_MIN_ACTIVE_NODES_THRESHOLD: usize = 4;
@@ -273,6 +329,32 @@ mod tests {
         assert_eq!(
             compute_dynamic_key_concurrency_cap(128, 8, 6, 18, 3, 4),
             Some(18)
+        );
+    }
+
+    #[test]
+    fn subnet_cascade_tracker_counts_distinct_bans_in_24h_window() {
+        let mut tracker = SubnetCascadeTracker::default();
+        let t0 = 100_000_000_u64;
+        assert_eq!(tracker.record_ban("192.0.2.0/24", "claude_vm:vm1", t0), 1);
+        // Same VM repeated does not double-count.
+        assert_eq!(
+            tracker.record_ban("192.0.2.0/24", "claude_vm:vm1", t0 + 1_000),
+            1
+        );
+        // Second distinct VM within 24h reaches threshold 2.
+        assert_eq!(
+            tracker.record_ban("192.0.2.0/24", "claude_vm:vm2", t0 + 60_000),
+            2
+        );
+        // After 24h passes from both timestamps, count resets to 1 on a fresh ban.
+        assert_eq!(
+            tracker.record_ban(
+                "192.0.2.0/24",
+                "claude_vm:vm3",
+                t0 + SUBNET_CASCADE_WINDOW_MS + 120_000
+            ),
+            1
         );
     }
 }

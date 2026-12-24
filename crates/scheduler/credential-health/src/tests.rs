@@ -1634,3 +1634,87 @@ fn auth_403_strikes_preserved_across_capacity_and_path_signals() {
         );
     }
 }
+
+#[test]
+fn claude_account_on_hold_maps_to_banned_and_403_forbidden_uses_three_strikes() {
+    // 1. Explicit `account_on_hold` error_code on 400/401/403 -> immediate AccountBanned.
+    for status in [400u16, 401, 403] {
+        let st = HealthState::new(Channel::ClaudeNode);
+        let obs = claude::observe(
+            Origin {
+                channel: Channel::ClaudeNode,
+                source: Source::Inference,
+                observed_at_ms: 1_000,
+            },
+            &claude::Evidence {
+                http: adapters::HttpEvidence {
+                    http_status: Some(status),
+                    error_code: Some("account_on_hold".into()),
+                    ..Default::default()
+                },
+                quota_headers: vec![],
+            },
+        );
+        let next = apply(st, obs, 1_000).state;
+        let v = verdict(&next, 1_000);
+        assert!(v.quarantined, "status={status} account_on_hold must quarantine");
+        assert_eq!(v.credential, CredentialState::Banned);
+    }
+
+    // 2. Prose-only "account is on hold" in message on 403 -> immediate AccountBanned.
+    let st_msg = HealthState::new(Channel::ClaudeNode);
+    let obs_msg = claude::observe(
+        Origin {
+            channel: Channel::ClaudeNode,
+            source: Source::Inference,
+            observed_at_ms: 2_000,
+        },
+        &claude::Evidence {
+            http: adapters::HttpEvidence {
+                http_status: Some(403),
+                error_code: Some("permission_error".into()),
+                message: Some("Your account is on hold due to a policy review.".into()),
+                ..Default::default()
+            },
+            quota_headers: vec![],
+        },
+    );
+    let next_msg = apply(st_msg, obs_msg, 2_000).state;
+    assert_eq!(verdict(&next_msg, 2_000).credential, CredentialState::Banned);
+
+    // 3. Non-edge 403 with `forbidden` / `access_denied` escalates on 3rd strike.
+    let mut st_403 = HealthState::new(Channel::ClaudeNode);
+    for (i, code) in ["forbidden", "access_denied", "forbidden"]
+        .into_iter()
+        .enumerate()
+    {
+        let at = 10_000 + (i as u64) * 1_000;
+        let obs = claude::observe(
+            Origin {
+                channel: Channel::ClaudeNode,
+                source: Source::Inference,
+                observed_at_ms: at,
+            },
+            &claude::Evidence {
+                http: adapters::HttpEvidence {
+                    http_status: Some(403),
+                    error_code: Some(code.into()),
+                    ..Default::default()
+                },
+                quota_headers: vec![],
+            },
+        );
+        st_403 = apply(st_403, obs, at).state;
+        if i < 2 {
+            assert!(!verdict(&st_403, at).quarantined);
+        } else {
+            assert!(verdict(&st_403, at).quarantined);
+            assert_eq!(
+                verdict(&st_403, at).credential,
+                CredentialState::NeedsUserAction {
+                    action: UserAction::Reauth
+                }
+            );
+        }
+    }
+}

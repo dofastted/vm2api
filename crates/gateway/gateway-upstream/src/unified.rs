@@ -283,7 +283,8 @@ use failure_and_retry::{
     is_advisor_tool_result_unprocessable_400, is_codex_account_model_unsupported,
     is_gemini_model_capacity_exhausted, is_invalid_encrypted_content_400,
     is_unsatisfiable_schema_400, observe_sse_billing_frame, pending_from_pre_commit_sse_error,
-    push_pre_commit_auth_dead_telemetry, quota_guard_rejection, release_active_lease_with_failure,
+    push_pre_commit_auth_dead_telemetry_with_hook, quota_guard_rejection,
+    release_active_lease_with_failure,
     render_pending_terminal_response, render_wire_error_response,
     resolve_unified_pre_commit_failure, scheduler_attempt_timings, scheduler_wait_ms,
     selection_notes, should_repair_thinking_signature, truncate_utf8, with_no_retry_header,
@@ -295,7 +296,7 @@ pub use failure_and_retry::{
 #[cfg(test)]
 use failure_and_retry::{
     emit_unified_pre_commit_attempt, is_invalid_thinking_signature_400,
-    resolve_unified_pre_commit_failure_inner,
+    push_pre_commit_auth_dead_telemetry, resolve_unified_pre_commit_failure_inner,
 };
 use lifecycle::{
     ActiveLeaseHeartbeatGuard, CancelledUsageBilling, ClientCancelDropGuard, ClientCancelDropState,
@@ -4113,11 +4114,12 @@ impl FailoverRunner {
                                         .as_ref(),
                                     parse_retry_after_sec(&up_headers, self.engine().now_ms()),
                                 );
-                                push_pre_commit_auth_dead_telemetry(
+                                push_pre_commit_auth_dead_telemetry_with_hook(
                                     self.engine(),
                                     &node.node_key,
                                     &pending,
                                     Some(hop_started_ms),
+                                    self.claude_auth_dead_hook.get(),
                                 );
                                 let attempt_log = make_attempt_log(
                                     &diagnostics,
@@ -4525,11 +4527,12 @@ impl FailoverRunner {
                                 pending.canonical.retryable = false;
                                 pending.retry_same_account = false;
                             }
-                            push_pre_commit_auth_dead_telemetry(
+                            push_pre_commit_auth_dead_telemetry_with_hook(
                                 self.engine(),
                                 &node.node_key,
                                 &pending,
                                 Some(hop_started_ms),
+                                self.claude_auth_dead_hook.get(),
                             );
                             let mut attempt_log = make_attempt_log(
                                 &diagnostics,
@@ -4902,11 +4905,12 @@ impl FailoverRunner {
                                             .as_ref(),
                                         parse_retry_after_sec(&up_headers, self.engine().now_ms()),
                                     );
-                            push_pre_commit_auth_dead_telemetry(
+                            push_pre_commit_auth_dead_telemetry_with_hook(
                                 self.engine(),
                                 &node.node_key,
                                 &pending,
                                 Some(hop_started_ms),
+                                self.claude_auth_dead_hook.get(),
                             );
                             let attempt_log = make_attempt_log(
                                 &diagnostics,
@@ -5509,11 +5513,12 @@ impl FailoverRunner {
                                 pending.canonical.retryable = false;
                                 pending.retry_same_account = false;
                             }
-                            push_pre_commit_auth_dead_telemetry(
+                            push_pre_commit_auth_dead_telemetry_with_hook(
                                 self.engine(),
                                 &node.node_key,
                                 &pending,
                                 Some(hop_started_ms),
+                                self.claude_auth_dead_hook.get(),
                             );
                             let mut attempt_log = make_attempt_log(
                                 &diagnostics,

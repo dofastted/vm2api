@@ -581,11 +581,28 @@ impl PendingAttemptFailure {
     }
 }
 
+#[cfg(test)]
 pub(super) fn push_pre_commit_auth_dead_telemetry(
     engine: &SchedulerEngine,
     node_key: &NodeKey,
     pending: &PendingAttemptFailure,
     attempt_started_at_ms: Option<u64>,
+) {
+    push_pre_commit_auth_dead_telemetry_with_hook(
+        engine,
+        node_key,
+        pending,
+        attempt_started_at_ms,
+        None,
+    );
+}
+
+pub(super) fn push_pre_commit_auth_dead_telemetry_with_hook(
+    engine: &SchedulerEngine,
+    node_key: &NodeKey,
+    pending: &PendingAttemptFailure,
+    attempt_started_at_ms: Option<u64>,
+    claude_auth_dead_hook: Option<&crate::failover::ClaudeAuthDeadHook>,
 ) {
     if !pending.auth_dead || engine.uses_gemini_model_test(node_key) {
         return;
@@ -610,12 +627,17 @@ pub(super) fn push_pre_commit_auth_dead_telemetry(
             nodes: vec![NodeTelemetryUpdate {
                 node_key: node_key.clone(),
                 schedulable: Some(false),
-                unschedulable_reason: Some(Some(reason)),
+                unschedulable_reason: Some(Some(reason.clone())),
                 attempt_started_at_ms,
                 ..Default::default()
             }],
         },
     );
+    if node_key.as_str().starts_with("claude_vm:")
+        && let Some(hook) = claude_auth_dead_hook
+    {
+        hook(node_key, reason.as_str());
+    }
 }
 
 pub(super) fn release_active_lease_with_failure(

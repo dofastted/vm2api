@@ -25,6 +25,23 @@ pub struct QuotaWindow {
     pub recovered: bool,
 }
 
+fn is_account_on_hold(http: &HttpEvidence) -> bool {
+    if http
+        .error_code
+        .as_deref()
+        .is_some_and(|c| c.trim().eq_ignore_ascii_case("account_on_hold"))
+    {
+        return true;
+    }
+    http.message.as_deref().is_some_and(|m| {
+        let lower = m.to_ascii_lowercase();
+        lower.contains("account_on_hold")
+            || lower.contains("account is on hold")
+            || lower.contains("account on hold")
+            || lower.contains("account has been placed on hold")
+    })
+}
+
 pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
     if origin.channel.platform() != Platform::Claude {
         return origin.observation(vec![]);
@@ -42,6 +59,7 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
             Some(400 | 401 | 403),
             Some("oauth_revoked" | "invalid_grant" | "oauth_invalid_grant" | "token_revoked"),
         ) => Some(CredentialRevoked),
+        (_, Some(400 | 401 | 403), _) if is_account_on_hold(http) => Some(AccountBanned),
         (_, Some(401 | 403), _)
             if http.wording_only_ban || http.error_code.as_deref() == Some("ban_suspected") =>
         {
@@ -50,7 +68,7 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
         (
             _,
             Some(400 | 401 | 403),
-            Some("account_banned" | "organization_disabled" | "permanent_ban"),
+            Some("account_banned" | "organization_disabled" | "permanent_ban" | "account_on_hold"),
         ) => Some(AccountBanned),
         (
             _,
@@ -76,7 +94,11 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
                 && http.error_code.as_deref().is_some_and(|c| {
                     matches!(
                         c.to_ascii_lowercase().as_str(),
-                        "upstream_403" | "permission_denied" | "permission_error"
+                        "upstream_403"
+                            | "permission_denied"
+                            | "permission_error"
+                            | "forbidden"
+                            | "access_denied"
                     )
                 });
             is_non_edge_403.then(|| {

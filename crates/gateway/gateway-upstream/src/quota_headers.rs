@@ -1310,6 +1310,8 @@ pub(crate) fn is_structured_permanent_ban_code(text_lower: &str) -> bool {
         || text_lower.contains("deactivated_workspace")
         || text_lower.contains("tos_violation")
         || text_lower.contains("account_suspended")
+        || text_lower.contains("account_on_hold")
+        || text_lower.contains("account is on hold")
         || text_lower.contains("account_tos_disabled")
         || text_lower.contains("gemini_account_suspended")
         || text_lower.contains("gemini_account_ineligible")
@@ -1320,6 +1322,8 @@ fn auth_dead_classification_reason(raw: &str, text_lower: &str) -> CompactString
     if text_lower.contains("deactivated_workspace") || text_lower.contains("workspace_deactivated")
     {
         CompactString::const_new("deactivated_workspace")
+    } else if text_lower.contains("account_on_hold") || text_lower.contains("account is on hold") {
+        CompactString::const_new("account_on_hold")
     } else if text_lower.contains("token_invalidated") {
         CompactString::const_new("token_invalidated")
     } else if is_openai_unauthorized_detail(raw) {

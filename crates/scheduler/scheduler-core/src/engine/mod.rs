@@ -20,6 +20,8 @@ mod risk_ops;
 mod sticky;
 mod topology;
 
+pub use risk_ops::{SubnetCascadeConfig, SubnetCascadeOutcome};
+
 use self::topology::TopologyOverlayState;
 use crate::account_cap::AccountConcurrency;
 use crate::affinity::{MachineStick, SessionStick};
@@ -314,6 +316,8 @@ pub struct SchedulerEngine {
     session_escape_cooldowns: DashMap<ScopedSessionKey, u64>,
     /// Per-node 10m sliding-window tracker for protective cooldown on 2+ real upstream refusals.
     refusal_cooldowns: Mutex<crate::risk_guards::NodeRefusalCooldownTracker>,
+    /// Per-`/24` 24h sliding-window tracker for same-subnet Claude A-class ban cascades.
+    subnet_cascade_tracker: Mutex<crate::risk_guards::SubnetCascadeTracker>,
     daily_ledger: DailySessionLedger,
     /// Live per-account in-flight counters behind `codex.quota.account_max_concurrency`.
     account_caps: AccountConcurrency,
@@ -374,6 +378,7 @@ impl SchedulerEngine {
             quality: QualityStats::new(),
             session_escape_cooldowns: DashMap::new(),
             refusal_cooldowns: Mutex::new(crate::risk_guards::NodeRefusalCooldownTracker::default()),
+            subnet_cascade_tracker: Mutex::new(crate::risk_guards::SubnetCascadeTracker::default()),
             daily_ledger: DailySessionLedger::new(),
             account_caps: AccountConcurrency::default(),
             health_tracker: CredentialHealthTracker::new(),
