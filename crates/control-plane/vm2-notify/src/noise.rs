@@ -83,6 +83,8 @@ pub struct Sig(pub Value);
 
 pub struct Batch {
     pub events: Vec<Value>,
+    /// The incident rows before this message, to put back when it reaches no channel.
+    pub prior: Vec<Option<Value>>,
     pub merged_count: usize,
     pub severity: String,
 }
@@ -111,12 +113,20 @@ fn obj_with(base: Option<&Value>, extra: Value) -> Value {
     Value::Object(m)
 }
 
+/// An incident is over once its signal has been gone this long. A value that crosses its threshold
+/// back and forth, or one bad reading, stays one incident: no "recovered", no second alert.
+pub const RECOVERY_HOLD_MS: f64 = 30.0 * 60_000.0;
+
+/// Written on incidents these rules have seen. An older row whose signal no longer exists was
+/// closed by the upgrade, not by a recovery.
+const RULES: u64 = 2;
+
 fn meta_with(existing: Option<&Value>, title: &str, supports: bool) -> Value {
     obj_with(
         existing
             .and_then(|e| e.get("meta"))
             .filter(|m| truthy(Some(m))),
-        json!({ "title": title, "supports_recovery": supports }),
+        json!({ "title": title, "supports_recovery": supports, "rules": RULES, "clear_since": null }),
     )
 }
 
@@ -140,6 +150,7 @@ impl NoiseEngine<'_> {
         cfg: &Value,
         now: f64,
         unavailable_event_types: &[&str],
+        open: &[String],
     ) -> Evaluation {
         let now_iso = iso(now);
         let empty = json!({});
@@ -160,7 +171,7 @@ impl NoiseEngine<'_> {
         let allow_p0 = prop(anti.get("quiet_hours"), "allow_p0") != Some(&Value::Bool(false));
         let mut decisions = Vec::new();
         let mut ready: Vec<(Value, Option<Value>)> = Vec::new();
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: Vec<String> = open.to_vec();
         for raw in signals {
             if !truthy(raw.get("fingerprint")) {
                 continue;
@@ -216,7 +227,23 @@ impl NoiseEngine<'_> {
                 continue;
             }
             seen.push(fp.clone());
-            let existing = self.store.get_incident_state(&fp).await;
+            let account = raw.get("account").filter(|a| truthy(Some(a)));
+            let existing = self
+                .store
+                .get_incident_state(&fp)
+                .await
+                // Another account in the same slot is another incident.
+                .filter(|e| match (account, e.pointer("/meta/account")) {
+                    (Some(a), Some(b)) => !truthy(Some(b)) || a == b,
+                    _ => true,
+                })
+                .map(|e| {
+                    let mut meta = meta_with(Some(&e), &title, supports);
+                    if let Some(a) = account {
+                        meta["account"] = a.clone();
+                    }
+                    obj_with(Some(&e), json!({ "meta": meta }))
+                });
             let ex_state = existing
                 .as_ref()
                 .and_then(|e| e.get("state"))
@@ -287,6 +314,34 @@ impl NoiseEngine<'_> {
                     _ => false,
                 };
                 let escalated = sev_esc || val_esc;
+                // Getting worse is confirmed like a new incident; an incident that stayed milder
+                // for the hold time can get worse again.
+                let mark = |k: &str| ex.pointer(&format!("/meta/{k}")).and_then(Value::as_f64);
+                let rise = escalated.then(|| mark("rise_since").unwrap_or(now));
+                let milder = sev_rank(sig.get("severity")) < sev_rank(ex.get("severity"));
+                let calm = milder.then(|| mark("calm_since").unwrap_or(now));
+                let calmed = calm.is_some_and(|t| now - t >= RECOVERY_HOLD_MS);
+                let mut ex = ex.clone();
+                ex["meta"]["rise_since"] = rise.map_or(Value::Null, num);
+                ex["meta"]["calm_since"] = calm.filter(|_| !calmed).map_or(Value::Null, num);
+                if calmed {
+                    ex["severity"] = sig["severity"].clone();
+                }
+                let ex = &ex;
+                if rise.is_some_and(|t| now - t < debounce * 1000.0) {
+                    self.store
+                        .upsert_incident_state(&obj_with(
+                            Some(ex),
+                            json!({ "last_seen_at": now_iso }),
+                        ))
+                        .await;
+                    self.record(
+                        &mut decisions,
+                        base_entry("suppressed_debounce", "恶化复核中".into()),
+                    )
+                    .await;
+                    continue;
+                }
                 let last_sent = if truthy(ex.get("last_sent_at")) {
                     date_parse(&to_js_string(ex.get("last_sent_at")))
                 } else {
@@ -350,9 +405,13 @@ impl NoiseEngine<'_> {
                     .filter(|v| truthy(Some(v)))
                     .cloned()
                     .unwrap_or_else(|| json!(now_iso));
+                // What was sent keeps its severity, so that getting worse is still sent afterwards.
+                let sent_severity = ex
+                    .filter(|e| num0(e.get("sent_count")) > 0.0)
+                    .map_or(&sig["severity"], |e| &e["severity"]);
                 self.store
                     .upsert_incident_state(&json!({
-                        "fingerprint": fp, "event_type": sig["event_type"], "severity": sig["severity"],
+                        "fingerprint": fp, "event_type": sig["event_type"], "severity": sent_severity,
                         "platform": sig["platform"], "state": "firing", "first_seen_at": first,
                         "last_seen_at": now_iso,
                         "last_sent_at": ex.and_then(|e| e.get("last_sent_at")).filter(|v| truthy(Some(v))).cloned().unwrap_or(Value::Null),
@@ -377,6 +436,8 @@ impl NoiseEngine<'_> {
                 .await;
                 continue;
             }
+            let mut sig = sig;
+            sig["account"] = account.cloned().unwrap_or(Value::Null);
             ready.push((sig, existing));
         }
         let mut batches = Vec::new();
@@ -394,6 +455,7 @@ impl NoiseEngine<'_> {
                 let n = events.len();
                 batches.push(Batch {
                     events: events.clone(),
+                    prior: ready.iter().map(|(_, e)| e.clone()).collect(),
                     merged_count: n,
                     severity: highest.into(),
                 });
@@ -410,9 +472,10 @@ impl NoiseEngine<'_> {
                     .await;
                 }
             } else {
-                for (sig, _) in &ready {
+                for (sig, existing) in &ready {
                     batches.push(Batch {
                         events: vec![sig.clone()],
+                        prior: vec![existing.clone()],
                         merged_count: 1,
                         severity: sig["severity"].as_str().unwrap_or("p1").into(),
                     });
@@ -426,13 +489,23 @@ impl NoiseEngine<'_> {
                     .cloned()
                     .unwrap_or_else(|| json!(now_iso));
                 let sent = num0(ex.and_then(|e| e.get("sent_count")));
+                let mut meta = meta_with(
+                    ex,
+                    sig["title"].as_str().unwrap_or(""),
+                    sig["supports_recovery"] == json!(true),
+                );
+                if truthy(sig.get("account")) {
+                    meta["account"] = sig["account"].clone();
+                }
+                meta["rise_since"] = Value::Null;
+                meta["calm_since"] = Value::Null;
                 self.store
                     .upsert_incident_state(&json!({
                         "fingerprint": sig["fingerprint"], "event_type": sig["event_type"], "severity": sig["severity"],
                         "platform": sig["platform"], "state": "firing", "first_seen_at": first,
                         "last_seen_at": now_iso, "last_sent_at": now_iso, "last_sent_value": sig["value"],
                         "sent_count": num(sent + 1.0), "resolved_at": null,
-                        "meta": meta_with(ex, sig["title"].as_str().unwrap_or(""), sig["supports_recovery"] == json!(true)),
+                        "meta": meta,
                     }))
                     .await;
             }
@@ -450,6 +523,21 @@ impl NoiseEngine<'_> {
             let et = st.get("event_type").and_then(Value::as_str).unwrap_or("");
             if seen.contains(&fp) || unavailable_event_types.contains(&et) {
                 continue;
+            }
+            let current = st.pointer("/meta/rules").is_some();
+            let mut cleared = now;
+            if state == "firing" && current {
+                match st.pointer("/meta/clear_since").and_then(Value::as_f64) {
+                    Some(t) if now - t >= RECOVERY_HOLD_MS => cleared = t,
+                    Some(_) => continue,
+                    None => {
+                        let meta = obj_with(st.get("meta"), json!({ "clear_since": num(now) }));
+                        self.store
+                            .upsert_incident_state(&obj_with(Some(&st), json!({ "meta": meta })))
+                            .await;
+                        continue;
+                    }
+                }
             }
             self.store
                 .upsert_incident_state(&obj_with(
@@ -477,12 +565,12 @@ impl NoiseEngine<'_> {
                 }
                 continue;
             }
-            if st.pointer("/meta/supports_recovery") == Some(&Value::Bool(false)) {
+            if !current || st.pointer("/meta/supports_recovery") == Some(&Value::Bool(false)) {
                 continue;
             }
             let first = date_parse(&to_js_string_or_empty(st.get("first_seen_at")));
             let dur = if first.is_finite() {
-                (now - first).max(0.0)
+                (cleared - first).max(0.0)
             } else {
                 0.0
             };
@@ -496,6 +584,58 @@ impl NoiseEngine<'_> {
             recoveries,
             decisions,
         }
+    }
+
+    /// The message reached no channel: the next check sends it again.
+    pub async fn undo_sent(&self, batch: &Batch) {
+        for (sig, prior) in batch.events.iter().zip(&batch.prior) {
+            let Some(row) = self
+                .get_state(sig["fingerprint"].as_str().unwrap_or(""))
+                .await
+            else {
+                continue;
+            };
+            let old = |k: &str| prior.as_ref().and_then(|p| p.get(k)).cloned();
+            self.store
+                .upsert_incident_state(&obj_with(
+                    Some(&row),
+                    json!({
+                        "severity": old("severity").unwrap_or_else(|| row["severity"].clone()),
+                        "last_sent_at": old("last_sent_at"),
+                        "last_sent_value": old("last_sent_value"),
+                        "sent_count": old("sent_count").unwrap_or(json!(0)),
+                    }),
+                ))
+                .await;
+        }
+    }
+
+    /// Keep an incident open without a message: the account was already reported, or it was dead
+    /// long before anyone watched it.
+    pub async fn adopt(&self, sig: &Value, row: Option<&Value>, now: f64) {
+        let held = row.is_some_and(|r| {
+            r["state"] == "firing"
+                && num0(r.get("sent_count")) > 0.0
+                && r.pointer("/meta/rules").is_some()
+                && r.pointer("/meta/clear_since").is_none_or(Value::is_null)
+        });
+        if held {
+            return;
+        }
+        let now_iso = iso(now);
+        let mut meta = meta_with(row, sig["title"].as_str().unwrap_or(""), false);
+        meta["account"] = sig["account"].clone();
+        let old = |k: &str| row.and_then(|r| r.get(k)).cloned();
+        self.store
+            .upsert_incident_state(&json!({
+                "fingerprint": sig["fingerprint"], "event_type": sig["event_type"], "severity": sig["severity"],
+                "platform": sig["platform"], "state": "firing",
+                "first_seen_at": old("first_seen_at").unwrap_or_else(|| json!(now_iso)), "last_seen_at": now_iso,
+                "last_sent_at": old("last_sent_at"), "last_sent_value": old("last_sent_value"),
+                "sent_count": num(num0(row.and_then(|r| r.get("sent_count"))).max(1.0)),
+                "resolved_at": null, "meta": meta,
+            }))
+            .await;
     }
 
     /// `recordDeliveryOutcome({...})`.
