@@ -2,12 +2,11 @@
 //!
 //! Protocol: HTTP/1.1 over a Unix socket, `POST /<op>`, JSON body, JSON answer of at most
 //! 16 MiB (high-density deployments with 120+ Gemini environments easily exceed 1.3 MiB on `/list`);
-//! errors are `{code?, message?, stage?}` with a status. `infer` is the one streaming
-//! operation (SSE back, 64 MiB request cap).
+//! errors are `{code?, message?, stage?}` with a status.
 //!
 //! Two Node clients speak it and both are ported:
-//! - [`HostFlavor::Panel`]: `hostRequest`/`hostStreamRequest` in routes.mjs:604/1972 — what the
-//!   panel, the scheduler and every background job use in production.
+//! - [`HostFlavor::Panel`]: `hostRequest` in routes.mjs:604 — what the panel, the scheduler
+//!   and every background job use in production.
 //! - [`HostFlavor::Standalone`]: `callGeminiHostOp` in host-client.mjs:116 (the dead-slot
 //!   reaper's fallback). Same request bytes, different error mapping.
 //!
@@ -16,9 +15,7 @@
 
 use super::error::{CancelToken, GeminiError};
 use super::host_tables::{is_auth_stage, is_auth_stage_code, is_host_error};
-use super::http1::{self, BodyError, ExchangeError};
-use super::stream::{StreamBody, sleep_until_opt};
-use bytes::Bytes;
+use super::http1::{self, BodyError};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -27,23 +24,16 @@ use vm2_catalog::gemini_policy::js;
 
 pub const DEFAULT_GEMINI_HOST_SOCKET: &str = "/run/vm2api-gemini/control.sock";
 pub const MAX_HOST_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-/// `MAX_INFER_BODY` (gemini-host.py:2032).
-pub const MAX_INFER_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_CONNECT_RETRY_DELAYS_MS: [u64; 4] = [150, 350, 700, 1000];
-pub const DEFAULT_INFER_TIMEOUT_MS: u64 = 300_000;
 /// How long a broken write still waits for an answer the host sent before closing.
 pub const EARLY_RESPONSE_GRACE: Duration = Duration::from_secs(2);
-/// A request this large whose write the peer cut off is treated as a size rejection
-/// (gemini #3820) instead of a retryable transport failure.
-pub const LARGE_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 
 const FAILURE: &str = "gemini_host_unavailable";
 const PROTOCOL_ERROR: &str = "gemini_host_protocol_error";
 
 macro_rules! host_ops {
     ($($variant:ident => $name:literal),* $(,)?) => {
-        /// The operations `gemini-host.py` accepts on control.sock (do_POST allow-list).
-        /// `infer` is separate: [`HostClient::infer_stream`].
+        /// The operations the control plane sends to `gemini-host.py` on control.sock.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum HostOp { $($variant),* }
 
@@ -67,15 +57,12 @@ host_ops! {
     Get => "get",
     CredentialJson => "credential-json",
     Create => "create",
-    Authorize => "authorize",
     AuthorizeRt => "authorize-rt",
-    Complete => "complete",
     Refresh => "refresh",
     TokenRefresh => "token-refresh",
     Disable => "disable",
     Enable => "enable",
     Delete => "delete",
-    Logout => "logout",
     TerminalStart => "terminal-start",
     TerminalIo => "terminal-io",
     TerminalStop => "terminal-stop",
@@ -94,10 +81,6 @@ host_ops! {
     ConcurrencySet => "concurrency-set",
     Models => "models",
     UsageProbe => "usage-probe",
-    TestChat => "test-chat",
-    TestChatStatus => "test-chat-status",
-    TestChatCancel => "test-chat-cancel",
-    InferCancel => "infer-cancel",
     InferTarget => "infer-target",
     Warm => "warm",
     ApplyPolicy => "apply-policy",
@@ -118,8 +101,7 @@ impl HostOp {
             | HostOp::AuthorizeRt
             | HostOp::ProxyBind
             | HostOp::FingerprintReset
-            | HostOp::TelemetrySet
-            | HostOp::TestChat => 131_072,
+            | HostOp::TelemetrySet => 131_072,
             HostOp::LicenseActivate => 16_384,
             _ => 8_192,
         }
@@ -176,42 +158,6 @@ pub struct HostCallOptions {
     pub timeout_ms: Option<f64>,
     /// Overrides the client's pre-connect retry schedule for this call.
     pub connect_retry_delays_ms: Option<Vec<u64>>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct InferStreamOptions {
-    pub cancel: Option<CancelToken>,
-    pub timeout_ms: Option<u64>,
-    pub connect_retry_delays_ms: Option<Vec<u64>>,
-}
-
-/// The `/infer` answer: any status, headers, and the body still streaming.
-#[derive(Debug)]
-pub struct HostStreamResponse {
-    pub status: u16,
-    pub headers: Vec<(String, String)>,
-    pub body: StreamBody,
-}
-
-impl HostStreamResponse {
-    pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    }
-
-    /// `content-type` media type, lowercased (`split(';')[0].trim().toLowerCase()`).
-    pub fn media_type(&self) -> String {
-        js::trim(
-            self.header("content-type")
-                .unwrap_or("")
-                .split(';')
-                .next()
-                .unwrap_or(""),
-        )
-        .to_lowercase()
-    }
 }
 
 /// `hostConnectRetryDelaysMs` (host-client.mjs:27): `KIN_GEMINI_HOST_CONNECT_RETRY_MS`.
@@ -495,86 +441,6 @@ impl HostClient {
         }
     }
 
-    /// `POST /infer`, streaming (routes.mjs:1972 `hostStreamRequest`). Resolves on the
-    /// response head with any status; the deadline keeps running into the body.
-    pub async fn infer_stream(
-        &self,
-        payload: &Value,
-        opts: &InferStreamOptions,
-    ) -> Result<HostStreamResponse, GeminiError> {
-        if self.check_platform && !platform_supported() {
-            return Err(GeminiError::coded("gemini_host_unsupported_platform", 503));
-        }
-        if !self.socket_path.is_absolute() {
-            return Err(GeminiError::coded("gemini_host_invalid_socket", 503));
-        }
-        let body = js::stringify(payload);
-        if body.len() > MAX_INFER_BODY_BYTES {
-            // The host answers 413 `{}` from the Content-Length alone (gemini-host.py:13949).
-            return Ok(HostStreamResponse {
-                status: 413,
-                headers: vec![("Content-Type".into(), "application/json".into())],
-                body: StreamBody::buffered(Bytes::from_static(b"{}")),
-            });
-        }
-        let timeout_ms = opts.timeout_ms.unwrap_or(DEFAULT_INFER_TIMEOUT_MS);
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-        let head = request_head("infer", body.len());
-        let delays = opts
-            .connect_retry_delays_ms
-            .clone()
-            .unwrap_or_else(|| self.retry_delays_ms.clone());
-        let cancel = opts.cancel.clone();
-        let attempt_cancel = cancel.clone();
-        let head_ref: &[u8] = &head;
-        let body_ref: &[u8] = body.as_bytes();
-        with_connect_retry(&delays, cancel.as_ref(), deadline, move || {
-            let cancel = attempt_cancel.clone();
-            async move {
-                self.infer_attempt(head_ref, body_ref, cancel, deadline)
-                    .await
-            }
-        })
-        .await
-    }
-
-    async fn infer_attempt(
-        &self,
-        head: &[u8],
-        body: &[u8],
-        cancel: Option<CancelToken>,
-        deadline: Instant,
-    ) -> Result<HostStreamResponse, GeminiError> {
-        if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
-            return Err(GeminiError::abort());
-        }
-        let work = async {
-            let stream = http1::connect(&self.socket_path)
-                .await
-                .map_err(stream_socket_error)?;
-            match http1::exchange(stream, head, body, EARLY_RESPONSE_GRACE).await {
-                Ok(resp) => Ok(resp),
-                Err(ExchangeError::Write(w))
-                    if w.total >= LARGE_REQUEST_BYTES && w.written < w.total =>
-                {
-                    Err(interrupted_large_request(w.written, w.total, "Gemini host"))
-                }
-                Err(e) => Err(stream_socket_error(e.code())),
-            }
-        };
-        let resp = tokio::select! {
-            biased;
-            _ = super::error::cancelled(cancel.as_ref()) => return Err(GeminiError::abort()),
-            _ = tokio::time::sleep_until(deadline) => return Err(GeminiError::coded("gemini_inference_timeout", 504)),
-            r = work => r?,
-        };
-        Ok(HostStreamResponse {
-            status: resp.head.status,
-            headers: resp.head.headers,
-            body: StreamBody::socket(resp.body, Some(deadline), cancel),
-        })
-    }
-
     /// `createGeminiHostClient().refreshAccount`.
     pub async fn refresh_account(
         &self,
@@ -624,48 +490,6 @@ pub fn request_head(op: &str, content_length: usize) -> Vec<u8> {
     )
 }
 
-/// `hostStreamRequest` socket-error mapping (routes.mjs:2001-2012): the panel table.
-fn stream_socket_error(code: &'static str) -> GeminiError {
-    let mapped = match code {
-        "ENOENT" => "gemini_host_socket_missing",
-        "ECONNREFUSED" => "gemini_host_socket_refused",
-        "EACCES" | "EPERM" => "gemini_host_socket_denied",
-        "ABORT_ERR" => "gemini_host_timeout",
-        _ => FAILURE,
-    };
-    let mut err = GeminiError::coded(mapped, 503);
-    if matches!(code, "ENOENT" | "ECONNREFUSED") {
-        err.raw_socket_code = Some(code);
-    }
-    err
-}
-
-/// gemini #3820: a multi-MiB request whose upload the peer cut off without answering. Node
-/// reported a retryable `503 gemini_host_unavailable` and clients resent the same request
-/// forever; this is a request-size problem, so answer 413 and never retry or fail over.
-pub(crate) fn interrupted_large_request(written: usize, total: usize, peer: &str) -> GeminiError {
-    let mut err = GeminiError::with_message(
-        "gemini_invalid_request",
-        413,
-        &format!(
-            "{peer} closed the connection after accepting {written} of {total} request bytes; the request is too large for the Gemini worker (requests over {} MiB are rejected outright). Shrink or drop inline images/files and retry.",
-            MAX_INFER_BODY_BYTES / (1024 * 1024)
-        ),
-    );
-    err.upstream_status = Some(413);
-    err.worker_code = Some("request_size".into());
-    err.retryable = Some(false);
-    err.failoverable = Some(false);
-    err.trip_circuit = Some(false);
-    err.local_error = true;
-    let mut details = Map::new();
-    details.insert("reason".into(), Value::from("request_size"));
-    details.insert("actual".into(), Value::from(total as u64));
-    details.insert("accepted".into(), Value::from(written as u64));
-    err.details = Some(Value::Object(details));
-    err
-}
-
 /// routes.mjs:637-667 — answer mapping of the production (panel) client.
 pub fn map_panel_response(op: &str, status: u16, data: &Value) -> Result<(), GeminiError> {
     let terminal = op.starts_with("terminal-");
@@ -683,12 +507,7 @@ pub fn map_panel_response(op: &str, status: u16, data: &Value) -> Result<(), Gem
     let has_code = js::truthy_opt(code);
     if status == 503 && !has_code {
         if let Some(stage) = known_stage {
-            let code = if op == "authorize" {
-                "gemini_authorization_unavailable"
-            } else {
-                "gemini_egress_setup_failed"
-            };
-            let mut err = GeminiError::coded(code, 503);
+            let mut err = GeminiError::coded("gemini_egress_setup_failed", 503);
             err.stage = Some(stage.to_owned());
             return Err(err);
         }
@@ -756,12 +575,7 @@ pub fn map_standalone_response(op: &str, status: u16, data: &Value) -> Result<()
     }
     if status == 503 {
         if let Some(stage) = stage {
-            let code = if op == "authorize" {
-                "gemini_authorization_unavailable"
-            } else {
-                "gemini_egress_setup_failed"
-            };
-            let mut err = GeminiError::coded(code, 503);
+            let mut err = GeminiError::coded("gemini_egress_setup_failed", 503);
             err.stage = Some(stage.to_owned());
             return Err(err);
         }
@@ -807,7 +621,7 @@ where
                     tokio::select! {
                         biased;
                         _ = super::error::cancelled(cancel) => return Err(GeminiError::abort()),
-                        _ = sleep_until_opt(Some(deadline)), if deadline < wake => return Err(err),
+                        _ = tokio::time::sleep_until(deadline), if deadline < wake => return Err(err),
                         _ = tokio::time::sleep_until(wake) => {}
                     }
                 }

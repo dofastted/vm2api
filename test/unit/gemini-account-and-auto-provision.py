@@ -1688,11 +1688,11 @@ def test_credential_json_export_and_in_place_rt_reauthorization():
             assert re_exported["credential"]["token"]["refresh_token"] == "1//06NewReauthRefreshToken999"
             assert re_exported["credential"]["email"] == "new@example.test"
 
-            # 6. Missing credential after logout returns 404 gemini_credential_not_found
-            host._request("logout", {"id": env_id})
+            # 6. A profile that no longer holds a credential returns 404 gemini_credential_not_found
+            shutil.rmtree(host.directory / env_id / host.environments[env_id]["profile"])
             try:
                 host._request("credential-json", {"id": env_id})
-                raise AssertionError("expected Failure 404 after logout")
+                raise AssertionError("expected Failure 404 without a credential")
             except host_mod.Failure as err:
                 assert err.status == 404 and err.code == "gemini_credential_not_found"
 
