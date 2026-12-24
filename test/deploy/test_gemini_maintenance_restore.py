@@ -116,7 +116,8 @@ class RestoreEgressTests(unittest.TestCase):
             self.assertEqual(self.host_state(fixture)[0], new)
             # The rollback backup keeps no copy of the replaced program.
             self.assertTrue((daemon.backup / "good.json").is_file())
-            self.assertFalse((daemon.backup / "before/runtime/bin/kin-egress").exists())
+            for name in ("runtime/bin/kin-egress", "egress-previous", "egress.json"):
+                self.assertFalse((daemon.backup / "before" / name).exists(), name)
             fixture.redeemed(newer)
             fixture.job("rollback")
         self.assertEqual(self.host_state(fixture)[0], new)
@@ -133,7 +134,10 @@ class RestoreEgressTests(unittest.TestCase):
         before = self.host_state(fixture)
         self.crash_after_apply(fixture, bundle)
         self.assertEqual(self.host_state(fixture)[0], RUST)
-        fixture.daemon(bundle).finish_transaction()
+        daemon = fixture.daemon(bundle)
+        # Older daemons pin-check this path while restoring and would never finish.
+        self.assertFalse((daemon.transaction / "before/runtime/bin/kin-egress").exists())
+        daemon.finish_transaction()
         self.assertEqual(self.host_state(fixture), before)
         self.assertFalse(fixture.pending.exists())
 
@@ -141,20 +145,20 @@ class RestoreEgressTests(unittest.TestCase):
         fixture, bundle = self.installed(GO, RUST)
         self.crash_after_apply(fixture, bundle)
         daemon = fixture.daemon(bundle)
-        saved = daemon.transaction / "before/runtime/bin/kin-egress"
+        saved = daemon.transaction / "before/egress-previous"
         saved.write_bytes(b"X" * len(GO))
         with self.assertRaises(ValueError):
             daemon.finish_transaction()
         self.assertEqual(self.host_state(fixture)[0], RUST)
         self.assertTrue(fixture.pending.is_file())
 
-    def test_transaction_without_a_backup_record_still_restores(self):
-        # A daemon from before this record left only the copy, which matched its pin.
+    def test_unchanged_pin_keeps_the_copy_older_daemons_expect(self):
         fixture, bundle = self.installed(RUST, RUST)
         before = self.host_state(fixture)
         self.crash_after_apply(fixture, bundle)
         daemon = fixture.daemon(bundle)
-        (daemon.transaction / "before/egress.json").unlink(missing_ok=True)
+        self.assertTrue((daemon.transaction / "before/runtime/bin/kin-egress").is_file())
+        self.assertFalse((daemon.transaction / "before/egress.json").exists())
         daemon.finish_transaction()
         self.assertEqual(self.host_state(fixture), before)
 
