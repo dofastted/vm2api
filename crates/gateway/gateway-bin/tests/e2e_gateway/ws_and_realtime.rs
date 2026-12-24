@@ -1573,7 +1573,43 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     assert_eq!(failures(), [1, 1], "after a kernel without file uploads");
     advertise_caps.store(true, Ordering::SeqCst);
     codex_client.invalidate_capability_cache();
-    apply_cfg(6, 1, 100);
+
+    // C5) A video created from a conversation goes to the account that conversation runs on, even
+    //     when another one is preferred by now. Without a known thread the preferred one is used.
+    apply_cfg(6, 100, 1);
+    let mut talk = turn(json!({"type": "input_text", "text": "Look at my clip."}));
+    talk["tools"] = json!([{"type": "function", "name": "get_metadata",
+        "parameters": {"type": "object", "properties": {}}}]);
+    let (st, _, reply) = resp_json_and_status(
+        app.clone()
+            .oneshot(
+                Request::post("/v1/responses")
+                    .header("x-api-key", a)
+                    .header("session-id", "conversation-1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(talk.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{reply}");
+    assert_eq!(
+        responses_accounts.lock().unwrap().last().unwrap(),
+        "vm-codex-a"
+    );
+    apply_cfg(7, 1, 100);
+    for (thread, account) in [
+        ("conversation-1", "vm-codex-a"),
+        ("conversation-2", "vm-codex-b"),
+    ] {
+        let mut body = create("clip.mp4");
+        body["codex_thread_id"] = json!(thread);
+        let (st, reply) = video(a, "files", body).await;
+        assert_eq!(st, 200, "{reply}");
+        assert_eq!(video_ops.lock().unwrap().last().unwrap().1, account);
+    }
 
     // D) Security Premise 2: Realtime call create + plain GET 426 + cross-tenant sideband/hangup
     //    rejection + real TCP WebSocket bidirectional relay + 410 & hangup cleanup!

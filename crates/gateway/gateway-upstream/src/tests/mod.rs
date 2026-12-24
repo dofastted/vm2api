@@ -511,6 +511,11 @@ fn rebootstrap_replay_does_not_lift_a_dataplane_auth_dead_lock() {
 }
 
 #[test]
+fn stale_attempt_401_does_not_lock_while_current_attempt_401_does() {
+    dataplane_telemetry::stale_attempt_401_does_not_lock_while_current_attempt_401_does();
+}
+
+#[test]
 fn google_403_auth_dead_and_permanent_ban_bodies_lock_dataplane_and_classify_correctly() {
     dataplane_telemetry::google_403_auth_dead_and_permanent_ban_bodies_lock_dataplane_and_classify_correctly();
 }

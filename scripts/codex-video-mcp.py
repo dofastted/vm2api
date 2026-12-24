@@ -302,6 +302,7 @@ class Gateway:
         self.serial = 0
         self.cache = OrderedDict()
         self.alive = lambda message: None
+        self.session = None
 
     async def post(self, route, payload):
         async with connect(headers=self.headers) as client:
@@ -394,15 +395,16 @@ class Gateway:
                     raise VideoError('未授权上传。')
             extension = requested.suffix[1:].lower()
             await validate(handle, extension)
-            created = await self.post(
-                'files',
-                {
-                    'file_name': 'clip.' + extension,
-                    'file_size': size,
-                    'use_case': 'codex',
-                    'codex_model': self.model,
-                },
-            )
+            request = {
+                'file_name': 'clip.' + extension,
+                'file_size': size,
+                'use_case': 'codex',
+                'codex_model': self.model,
+            }
+            if self.session:
+                # The gateway prefers the account this conversation already runs on.
+                request['codex_thread_id'] = self.session
+            created = await self.post('files', request)
             file_id = created['file_id']
             if not re.fullmatch(FILE_ID, file_id) or identity != fingerprint(os.fstat(handle.fileno())):
                 raise VideoError('文件已改变或创建响应无效。')
@@ -448,6 +450,8 @@ async def main():
         nonlocal gateway
         context = server.request_context
         token = context.meta.progressToken if context.meta else None
+        extra = (context.meta.model_extra if context.meta else None) or {}
+        session = extra.get('sessionId') or extra.get('threadId')
         status = '正在处理视频'
 
         async def heartbeat():
@@ -474,6 +478,7 @@ async def main():
                     with (home / 'config.toml').open('rb') as config:
                         gateway = Gateway(tomllib.load(config))
                 gateway.alive = alive
+                gateway.session = session if isinstance(session, str) else None
                 if name == 'video_view':
                     if 'end' in arguments and not 0 < arguments['end'] - arguments.get('start', 0) <= 10800:
                         raise VideoError('时间窗须大于 0 且不超过 10800 秒。')

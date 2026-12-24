@@ -7,9 +7,10 @@ use crate::craggemini_client::CragGeminiClient;
 use crate::google_ai_plan::GoogleAiPlanClient;
 use crate::pricing::PriceCatalog;
 use crate::quota_headers::{
-    AnthropicQuotaPersistEvent, CodexRuntimePersistEvent, apply_upstream_response_telemetry,
-    extract_anthropic_quota_persist_event, extract_codex_runtime_persist_event,
-    parse_retry_after_sec, to_scheduler_quota_headers_with_context,
+    AnthropicQuotaPersistEvent, CodexRuntimePersistEvent,
+    apply_upstream_attempt_response_telemetry, extract_anthropic_quota_persist_event,
+    extract_codex_runtime_persist_event, parse_retry_after_sec,
+    to_scheduler_quota_headers_with_context,
 };
 use bytes::Bytes;
 use compact_str::CompactString;
@@ -787,8 +788,14 @@ impl FailoverRunner {
         let sink = Arc::clone(&cell);
         let tap = AnthropicResponseHeadersTap::new(Box::new(move |headers: &HeaderMap| {
             let now_ms = engine.now_ms();
-            let _ =
-                apply_upstream_response_telemetry(&engine, node_key.clone(), status, headers, None);
+            let _ = apply_upstream_attempt_response_telemetry(
+                &engine,
+                node_key.clone(),
+                status,
+                headers,
+                None,
+                request_started_at_ms,
+            );
             if let Some(hook) = hook.as_ref()
                 && let Some(ev) = extract_anthropic_quota_persist_event(
                     &vm_id,

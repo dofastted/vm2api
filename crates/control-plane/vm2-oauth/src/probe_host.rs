@@ -18,6 +18,17 @@ fn claude_mut(vm: &mut Value) -> &mut serde_json::Map<String, Value> {
     vm["claude"].as_object_mut().expect("claude object")
 }
 
+/// The plan of the saved official profile, when that profile is of the bound account and organization.
+pub fn verified_plan(vm: &Value) -> Option<&'static str> {
+    let claude = &vm["claude"];
+    let saved = &claude["subscription_profile"];
+    ["account_uuid", "org_uuid"]
+        .iter()
+        .all(|key| truthy(claude.get(*key)) && saved.get(*key) == claude.get(*key))
+        .then(|| normalize_subscription_type(saved.get("subscription_type")))
+        .flatten()
+}
+
 /// `persistVmSubscription(project, id, profile, { accountUuid, orgUuid })` on the record →
 /// `(matched, changed)`.
 pub fn subscription_update(
@@ -58,39 +69,24 @@ fn subscription_update_inner(
     {
         return (true, false);
     }
+    let verified = verified_plan(vm).is_some();
     let c = claude_mut(vm);
-    let cur_a = c
-        .get("account_uuid")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let cur_o = c.get("org_uuid").and_then(Value::as_str).map(str::to_owned);
-    let cur = |k: &str| {
-        if k == "account_uuid" {
-            cur_a.clone()
-        } else {
-            cur_o.clone()
-        }
-    };
-    if let Some(a) = account_uuid.filter(|s| !s.is_empty()) {
-        if cur("account_uuid").as_deref() != Some(a) {
-            return (false, false);
-        }
-    }
-    if let Some(o) = org_uuid.filter(|s| !s.is_empty()) {
-        if cur("org_uuid").as_deref() != Some(o) {
-            return (false, false);
-        }
-    }
-    if let (Some(n), Some(cur_a)) = (
-        &id.account_uuid,
-        cur("account_uuid").filter(|s| !s.is_empty()),
-    ) {
-        if *n != cur_a {
+    for (key, expected, incoming) in [
+        ("account_uuid", account_uuid, id.account_uuid.as_deref()),
+        ("org_uuid", org_uuid, id.org_uuid.as_deref()),
+    ] {
+        let current = c
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty());
+        if expected.is_some_and(|id| !id.is_empty() && Some(id) != current)
+            || current.zip(incoming).is_some_and(|(old, new)| old != new)
+        {
             return (false, false);
         }
     }
     let mut changed = false;
-    if let Some(t) = id.subscription_type {
+    if !verified && let Some(t) = id.subscription_type {
         c.insert("subscription_type".into(), json!(t));
         c.insert(
             "rate_limit_tier".into(),
@@ -123,41 +119,109 @@ fn subscription_update_inner(
 }
 
 /// `persistVmSubscriptionProfile(project, id, profile)` on the record → the saved profile.
-pub fn subscription_profile_update(vm: &mut Value, profile: &Value) -> Option<Value> {
-    let a = profile
-        .get("account_uuid")
-        .filter(|v| truthy(Some(v)))?
-        .clone();
-    let o = profile.get("org_uuid").filter(|v| truthy(Some(v)))?.clone();
+pub fn subscription_profile_update(
+    vm: &mut Value,
+    profile: &Value,
+    verified_usage: bool,
+) -> Option<Value> {
+    let identity = |key: &str| {
+        profile
+            .get(key)?
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+    };
+    let account = identity("account_uuid")?;
+    let organization = identity("org_uuid")?;
     let observed = profile
         .get("observed_at")?
         .as_f64()
-        .filter(|f| f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_991.0)?;
+        .filter(|f| f.fract() == 0.0 && *f > 0.0 && *f <= 9_007_199_254_740_991.0)?;
     let sub = normalize_subscription_type(profile.get("subscription_type"))?;
-    let c = vm.get("claude");
-    if js::get(c, "account_uuid") != Some(&a) || js::get(c, "org_uuid") != Some(&o) {
+    let bound =
+        |record: &Value| record["account_uuid"] == account && record["org_uuid"] == organization;
+    if !bound(&vm["claude"]) {
         return None;
     }
-    let prev = js::get(c, "subscription_profile");
-    if js::get(prev, "account_uuid") == Some(&a)
-        && js::get(prev, "org_uuid") == Some(&o)
-        && js::get(prev, "observed_at")
-            .and_then(Value::as_f64)
-            .is_some_and(|p| p >= observed)
+    let prev = &vm["claude"]["subscription_profile"];
+    if vm["claude"]["refreshed_at"]
+        .as_str()
+        .and_then(js::date_parse)
+        .is_some_and(|at| at > observed as i64)
+        || bound(prev)
+            && prev["observed_at"]
+                .as_f64()
+                .is_some_and(|at| at >= observed)
     {
         return None;
     }
     let saved = json!({
-        "account_uuid": a,
-        "org_uuid": o,
+        "account_uuid": account,
+        "org_uuid": organization,
         "subscription_type": sub,
         "rate_limit_tier": profile.get("rate_limit_tier").cloned().unwrap_or(Value::Null),
         "seat_tier": profile.get("seat_tier").cloned().unwrap_or(Value::Null),
         "observed_at": js::num(observed),
     });
-    claude_mut(vm).insert("subscription_profile".into(), saved.clone());
+    let claude = claude_mut(vm);
+    claude.insert(
+        "subscription_type".into(),
+        saved["subscription_type"].clone(),
+    );
+    claude.insert("rate_limit_tier".into(), saved["rate_limit_tier"].clone());
+    if matches!(sub, "max" | "pro") {
+        claude.insert("account_tier".into(), json!(sub));
+        claude.insert("account_tier_source".into(), json!("profile"));
+    }
+    claude.insert("subscription_profile".into(), saved.clone());
+    if verified_usage {
+        recover_organization(vm, observed as i64);
+    }
     stamp(vm);
     Some(saved)
+}
+
+fn recover_organization(vm: &mut Value, observed: i64) {
+    if (vm["unschedulable"].is_null() && vm["auto_stop"].is_null())
+        || vm["status"] != "running"
+        || !crate::monitor::has_credential_presence(vm.get("claude"))
+        || ["refresh_error", "revoked_at"]
+            .iter()
+            .any(|key| truthy(vm.get(*key)) || truthy(vm["claude"].get(*key)))
+    {
+        return;
+    }
+    let older = |at: &Value| {
+        at.as_str()
+            .and_then(js::date_parse)
+            .is_some_and(|ms| ms < observed)
+    };
+    let park = &vm["unschedulable"];
+    if !park.is_null() && (park["reason"] != "organization_disabled" || !older(&park["at"])) {
+        return;
+    }
+    if park["detail"]["account_id"]
+        .as_str()
+        .is_some_and(|id| vm["claude"]["account_uuid"] != id)
+    {
+        return;
+    }
+    let stop = &vm["auto_stop"];
+    if !stop.is_null() {
+        let at = match stop["state"].as_str() {
+            Some("completed") => &stop["stopped_at"],
+            Some("pending") => &stop["detected_at"],
+            _ => return,
+        };
+        if stop["reason"] != "organization_disabled" || !older(at) {
+            return;
+        }
+    }
+    if !park.is_null() {
+        crate::revocation::apply_clear_unschedulable(vm, "recover_ok", observed);
+    }
+    if let Some(record) = vm.as_object_mut() {
+        record.shift_remove("auto_stop");
+    }
 }
 
 /// `persistAccountTier(project, id, tier, { source })` on the record (with `ensureSlotSubscriptionType`
@@ -165,6 +229,10 @@ pub fn subscription_profile_update(vm: &mut Value, profile: &Value) -> Option<Va
 pub fn account_tier_update(vm: &mut Value, tier: &str, source: &str, home: &Path) -> bool {
     let key = tier.to_lowercase();
     if key != "pro" && key != "max" {
+        return false;
+    }
+    // A profile read before the saved one, or one without its organization, does not outrank it.
+    if source == "profile" && verified_plan(vm).is_some_and(|plan| plan != key) {
         return false;
     }
     let c = vm.get("claude").cloned().unwrap_or(json!({}));

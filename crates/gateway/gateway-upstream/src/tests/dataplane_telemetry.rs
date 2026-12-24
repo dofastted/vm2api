@@ -737,3 +737,48 @@ pub(super) fn classify_upstream_403_edge_keywords_and_empty_body_do_not_mark_aut
     );
     assert!(real_auth.auth_dead);
 }
+
+/// A 401 from an attempt that began before the slot's latest OAuth rotation reports the access
+/// token that rotation replaced (#4740): the node must stay schedulable. The same 401 from an
+/// attempt that began at the rotation carries the current credential and still locks.
+pub(super) fn stale_attempt_401_does_not_lock_while_current_attempt_401_does() {
+    let engine = sample_engine_with_claude_vm();
+    engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+    let key = CompactString::const_new("claude_vm:vm1");
+    let body = Some(
+        r#"{"error":{"type":"authentication_error","message":"OAuth access token has been revoked."}}"#,
+    );
+    let rotated_at_ms = engine.now_ms();
+
+    engine.update_telemetry_from(
+        TelemetrySource::ControlPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::ControlPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: key.clone(),
+                credential_rotated_at_ms: Some(rotated_at_ms),
+                ..Default::default()
+            }],
+        },
+    );
+
+    apply_upstream_attempt_response_telemetry(
+        &engine,
+        key.clone(),
+        StatusCode::UNAUTHORIZED,
+        &HeaderMap::new(),
+        body,
+        rotated_at_ms - 1,
+    );
+    assert_eq!(vm1_state(&engine), (true, None));
+
+    apply_upstream_attempt_response_telemetry(
+        &engine,
+        key.clone(),
+        StatusCode::UNAUTHORIZED,
+        &HeaderMap::new(),
+        body,
+        rotated_at_ms,
+    );
+    assert_eq!(vm1_state(&engine), (false, Some("auth_dead".to_owned())));
+}

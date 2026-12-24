@@ -1194,6 +1194,7 @@ impl ControlPlaneRuntime {
                 notify: Arc::clone(&notify_backend),
                 started: std::time::Instant::now(),
                 data_dir: cfg.data_dir.to_string_lossy().into_owned(),
+                cpu: parking_lot::Mutex::new(None),
             }),
             Some(Arc::new(PgAudit {
                 repo: vm2_store.notify_audit(),
