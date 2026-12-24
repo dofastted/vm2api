@@ -3003,11 +3003,11 @@ control_container() {
 refresh_slot_services() {
   # The control-plane image carries the fresh slot payload. The running server
   # (the only process holding cluster links) syncs kernel/cli-node into local
-  # slots, moves node slots onto a rebuilt slot image, then restarts
-  # kin-worker/kin-egress everywhere.
-  # A stale kin-egress can keep the old binary and its listen port after this
-  # refresh. Leaving that as a warning reports the upgrade done while the old
-  # exit is still serving traffic.
+  # slots, moves node slots onto a rebuilt slot image, then rebuilds this host's
+  # exit helpers that run an older program (Go, or an earlier Rust build), one at a
+  # time (each drops its connections once). A helper already current is not touched.
+  # A failed switch fails the refresh: reporting the upgrade done would hide an
+  # exit that no longer forwards.
   local -a OPS
   local container
   container="$(control_container)"
@@ -3015,7 +3015,7 @@ refresh_slot_services() {
     err "控制面缺少槽刷新脚本，不能确认槽内二进制已换到当前版本"
     exit 1
   elif ! docker exec "$container" "${OPS[@]}"; then
-    err "槽内二进制刷新失败，见上方逐槽报告；失败的槽可能仍在跑旧的 cli-node / kin-egress"
+    err "槽内二进制刷新失败，见上方逐槽报告；失败的槽可能仍在跑旧的 cli-node，出口代理见报告中的 egress_refresh"
     exit 1
   fi
 }
