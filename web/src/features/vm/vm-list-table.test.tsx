@@ -1870,6 +1870,7 @@ describe('VM table first-column resize and Gemini presentation', () => {
     )
     expect(apiKey).toContain('API Key')
     expect(apiKey).toContain('>按量计费<')
+    expect(apiKey).toContain('已停用，请改用 API 渠道')
     expect(apiKey).not.toContain('遥测')
     expect(apiKey).not.toContain('不适用')
 
