@@ -484,14 +484,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unreadable_new_program_rebuilds_nothing() {
+    async fn an_unreadable_new_program_rebuilds_nothing_and_fails_only_a_go_install() {
         let fake = Fake {
-            old: vec!["px"],
+            old: vec!["rust"],
             no_program: true,
             ..Fake::default()
         };
 
-        let report = refresh_helpers(&fake, &["px".to_owned()]).await;
+        let report = refresh_helpers(&fake, &["rust".to_owned()]).await;
+
+        assert_eq!(items(&report), [("rust", "rust", "unknown")], "{report}");
+        assert_eq!(report["ok"], true, "{report}");
+
+        let report = refresh_helpers(&fake, &["go".to_owned()]).await;
 
         assert!(fake.rebuilt.lock().is_empty(), "{report}");
         assert_eq!(report["ok"], false, "{report}");
