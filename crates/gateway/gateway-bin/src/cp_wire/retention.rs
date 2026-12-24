@@ -1473,6 +1473,27 @@ mod tests {
         fx.cleanup(r#"{"evidence":{"max_total_mb":64}}"#).await;
         fx.expect(&["held_snapshot", "big_older"], false).await;
         fx.expect(&["old_pinned", "big_newer", "fresh"], true).await;
+
+        // Pinned after it was listed: the row delete refuses, so the file is not touched.
+        fx.add("raced", "refusal", 40, json!({})).await;
+        let repo = fx.store.evidence_files();
+        let listed = repo.get("raced").await.unwrap().unwrap();
+        let _ = repo
+            .pin_one("raced", &fx.iso(-30), None, &fx.iso(0))
+            .await
+            .unwrap();
+        let root = fx.dir.join("evidence");
+        let mut pass = EvidencePass {
+            store: &fx.store,
+            root: &root,
+            now_iso: fx.iso(0),
+            batch: 1,
+            kept: HashSet::new(),
+            changed: None,
+            report: EvidenceReport::default(),
+        };
+        assert!(!pass.remove(&listed).await.unwrap());
+        fx.expect(&["raced"], true).await;
         fx.drop_schema().await;
     }
 
