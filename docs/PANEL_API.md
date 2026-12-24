@@ -429,7 +429,7 @@ Claude 号池的 `failover.max_accounts_per_request` 由 Web「设置 → Anthro
 
 `compatibility.crag_fold_history_system`（缺省开，写 `false` 关闭）：CRAG print 前把历史里的 `role: "system"` 消息改成 `<system-reminder>` 文本，并入前一条 user 消息（前一条是 assistant 时并入下一条 user，放在 tool_result 之后）；带图片等非文本内容的、找不到 user 可并的保持原样。Claude Code 几乎每轮都追加一条这类消息，不折叠时 CRAG `--resume` 重放出的请求每轮只命中 tools + system，整段对话按 1h 重写。
 
-`compatibility.cli_node_preserve_zero_role_system`（布尔，默认未设置）：0注入模式下是否保留经 `cli-node` 发送的第三方 `messages[].role="system"`；未设置时仅在目标内核声明 `zero_role_system_passthrough_v1` 能力后透传，否则默认折叠并记录 `hop_meta.cli_zero_role_system="folded"`（`true` 强制保留 / `false` 强制回退折叠）。
+`compatibility.cli_node_preserve_zero_role_system`（布尔）：已无作用。折叠第三方 `messages[].role="system"` 的逻辑只在带 Node 的版本（v2.0.253 及更早）里；现在的网关原样保留 `role=system`，不读这个键，只校验类型并保存，回滚到旧版时仍按旧版语义生效。
 
 `compatibility.cc_entrypoint`（`cli` / `sdk-cli`，缺省 `cli`）：OAuth 请求的 Node 协议清洗与 worker envelope 每次读取当前配置，UA 入口覆盖槽位身份中旧的 `sdk-cli` / `cli`，版本仍由槽位身份 / 代码 pin 提供。网关生成的 billing 使用同一入口，调用方已有 billing 不改写；Setup Token / API Key 的 inference-only UA 不变。保存同时投影到 Claude 槽的 `kernel.json.cc_entrypoint`，由支持该字段的 cli-node 在下次请求生成最终 UA；不需要为此次 Node 修复重建 CLI。
 
@@ -718,6 +718,7 @@ Claude 槽测试走官方 CC 入站（`/v1/messages`）。GPT/Codex 槽测试走
 | PUT | `/proxies/:id` 改 host/port/账密 |
 | POST | `/proxies/:id/enable` · `/disable` · `/bind` · `/unbind` · `/reveal` · `/geo` · `/anthropic-probe` |
 | DELETE | `/proxies/:id` |
+| POST | `/proxies/replace-go`：把仍跑 Go `kin-egress` 的出口代理逐个换成当前程序（仅管理员；`fleet-services` 升级后调用）。每个换前换后各经该出口发一次 DNS 查询；`data.items[].result` 为 `replaced` / `failed` / `not_attempted` / `not_forwarding` / `unknown` / `kept_go`，只有 `failed` 使 `data.ok=false`。已是 Rust 或没在运行的不列出 |
 
 恢复期间协议口 503。每个槽位必须绑定 SOCKS5。`PUT /proxies/config` 的 `disconnect_on_error`（默认 false）：运行时 SOCKS 错误立刻停该槽调度、回写失败并重建 worker；其它健康槽仍可 failover。
 

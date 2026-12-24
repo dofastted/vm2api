@@ -1339,10 +1339,11 @@ impl ControlPlaneRuntime {
         let egress = Arc::clone(&self.slots.egress_runner);
         tokio::spawn(async move {
             let report = egress.replace_go_helpers().await;
-            if report["ok"] != true {
-                warn!(report = %report, "[egress] switching Go exit helpers failed");
-            } else if report["items"].as_array().is_some_and(|i| !i.is_empty()) {
-                info!(report = %report, "[egress] switched Go exit helpers");
+            // `bg-deploy.sh` waits for this message and copies the line into its deploy log.
+            if report["ok"] == true {
+                info!(report = %report, "[egress] go exit helper switch finished");
+            } else {
+                warn!(report = %report, "[egress] go exit helper switch finished with a failure");
             }
         });
     }

@@ -153,15 +153,7 @@ services:
       KIN_KERNEL_BIN: /opt/vm2api/bin/kin-kernel
       KIN_EGRESS_BIN: ${KIN_EGRESS_BIN:-}
       KIN_EGRESS_ENGINE: ${KIN_EGRESS_ENGINE:-rust}
-      # 下列开关留空 = 默认纯 Rust 零 Node 单进程（kin-gateway 不拉起 Node 子进程）。
-      # 改 .env 后重建容器。KIN_CONTROL_PLANE=node、任一 KIN_ROUTE_OWNER_<GROUP>=node（含 INFERENCE，经 env_file 传入）
-      # 或缩窄 Rust 推理平台都会让托管 Node 接管整个控制面及 other。启动时会告警一次并列出触发项和被覆盖的设置。
-      # Node 控制面下，插件、风控聚合日志、实时用量日志、电脑规格、机器、电脑数据库、Gemini 接入验证进度和重试、
-      # 修改风控动态规则、手动封禁设备和会话、密钥范围预览的面板接口返回 404。设备和会话仍可解封。
-      # Google AI Plan 面板由 Rust 数据面优先处理。纯 Node 或网关缺少 Rust 数据面时，仅 /status 返回 supported=false，其余管理接口返回 404。
-      # 若 Claude 推理仍由 Rust 处理，面板上的 Claude 配额只随探测更新，建议开启定时配额探测。
-      # 恢复全 Rust 时，移除所有指向 Node 的路由和控制面设置，清空下方 MODE 和 PLATFORMS 后重建容器。
-      # 推理仍按平台分派。KIN_LEGACY_NODE=1 / KIN_GATEWAY_ENABLED=0 回退纯 Node legacy。
+      # 只为带 Node 的旧版（回滚到 v2.0.253 及更早）保留；当前版本检测到要求走 Node 的值会拒绝启动。
       KIN_GATEWAY_ENABLED: ${KIN_GATEWAY_ENABLED:-}
       KIN_LEGACY_NODE: ${KIN_LEGACY_NODE:-}
       KIN_RUST_DATAPLANE_MODE: ${KIN_RUST_DATAPLANE_MODE:-}

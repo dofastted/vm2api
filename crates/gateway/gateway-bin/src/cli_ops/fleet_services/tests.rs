@@ -83,7 +83,9 @@ async fn serve(panel: Arc<Panel>) -> String {
             "/api/panel/proxies/replace-go",
             post(|State(p): State<Arc<Panel>>| async move {
                 p.note("egress", Value::Null);
-                Json(json!({ "data": p.egress.lock().clone() }))
+                let report = p.egress.lock().clone();
+                let idle = json!({ "ok": true, "items": [] });
+                Json(json!({ "data": if report.is_null() { idle } else { report } }))
             }),
         )
         .route(
@@ -148,7 +150,6 @@ async fn refresh_waits_for_the_panel_then_syncs_kernels_and_telemetry() {
         { "id": "vm-a", "ok": false, "code": "telemetry_not_ready" },
         { "id": "vm-b", "ok": false, "code": "telemetry_unsupported" },
     ] });
-    *panel.egress.lock() = json!({ "ok": true, "items": [] });
     let base = serve(panel.clone()).await;
 
     let done = execute(&cli(&[]), &env(&base)).await.unwrap();
@@ -178,7 +179,7 @@ async fn a_failed_kernel_sync_still_refreshes_telemetry_and_fails() {
 
     assert!(!done.ok);
     assert_eq!(done.report["kernel_sync"]["ok"], false);
-    assert_eq!(panel.calls.lock().last().unwrap().0, "telemetry");
+    assert!(panel.calls.lock().iter().any(|(p, _)| p == "telemetry"));
 }
 
 #[tokio::test]

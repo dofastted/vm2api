@@ -56,11 +56,15 @@ compose)
     ;;
   esac
   ;;
-exec) echo 001_init.sql ;;
+exec)
+  if [[ "$*" == *"go exit helper switch"* ]]; then echo yes; else echo 001_init.sql; fi
+  ;;
 logs) exec cat "$S/logs-\${!#}" 2>/dev/null ;; # exec: like the real CLI, a closed pipe kills this process
+wait) ;;
 kill)
   sig=\${1#--signal=}
   name=$2
+  [[ $sig != HUP ]] || echo '{"msg":"[egress] go exit helper switch finished","report":{"ok":true}}' >>"$S/logs-$name"
   if [[ $sig == USR1 && $STUB_USR1 == jobs-stopped ]]; then
     # Started the handover, then stuck in the final flush: no handover-released within the window.
     echo '{"event":"handover-jobs-stopped"}' >>"$S/logs-$name"
@@ -189,4 +193,19 @@ test('bg-deploy.sh restarts the old leader when it stopped its jobs but did not 
       assert.match(log, /FAILED: blue did not react to SIGUSR1; removing green, blue keeps serving/)
     }
   }
+})
+
+test('bg-deploy.sh records the new colour switching the Go exit helpers', (t) => {
+  const { state, project, env } = bgDeployStubs(t)
+  fs.writeFileSync(path.join(project, 'bluegreen', 'active'), 'green\n')
+  fs.writeFileSync(path.join(state, 'running', 'vm2api-green'), '')
+  // --finish also talks to the haproxy admin socket.
+  fs.writeFileSync(path.join(env.PATH.split(':')[0], 'socat'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  env.BG_HAPROXY_STATE = path.join(state, 'server-state')
+  const res = spawnSync('bash', [BG_DEPLOY, '--finish', 'blue', 'green'], { env, encoding: 'utf8', timeout: 60_000 })
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(
+    fs.readFileSync(path.join(project, 'bluegreen', 'deploy.log'), 'utf8'),
+    /go exit helper switch finished.*"ok":true/,
+  )
 })

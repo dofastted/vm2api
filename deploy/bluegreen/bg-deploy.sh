@@ -174,13 +174,21 @@ node_preflight() { # node_preflight <color>
 
 # 6 旧实例退出后收尾（部署时在后台以 --finish 重新调用本脚本）
 finish() { # finish <old> <new>
-  local old=$1 new=$2
+  local old=$1 new=$2 switched='go exit helper switch finished'
   docker wait "$(cname "$old")" >/dev/null 2>&1 || true
   dc "$old" down --timeout 5 >/dev/null 2>&1 || true
   hap_set "$old" maint
   hap_save
   docker kill --signal=HUP "$(cname "$new")" >/dev/null
   log "$old exited; $new exclusive pass started"
+  # 新实例此时把仍跑 Go 的出口代理逐个换成当前程序，结果记进部署日志。没有这一步的旧镜像不等。
+  [[ $(docker exec "$(cname "$new")" sh -c "grep -qaF '$switched' /opt/vm2api/image-bin/kin-gateway && echo yes" 2>/dev/null) == yes ]] || return 0
+  # 查整份日志：新容器是本次部署起的，而且旧实例一走它就可能已经换完（handover-peer-gone 早于这里）。
+  if wait_log "$(cname "$new")" 1970-01-01T00:00:00 "$switched" 300; then
+    log "$(docker logs "$(cname "$new")" 2>&1 | grep -F "$switched" | tail -1)"
+  else
+    log "egress helper switch has not reported after 300s; see docker logs $(cname "$new")"
+  fi
 }
 
 # 4–5 切流量并让旧实例开始排空。haproxy 切不过去时不动旧实例（它还在接流量），留给 --cutover 续做。
