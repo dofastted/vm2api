@@ -113,7 +113,6 @@ pub(crate) async fn audio_transcriptions_route_through_gemini_with_auth_scope_bi
             GatewayHttpState::new(
                 Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
                 DataplaneMode::Anthropic,
-                "127.0.0.1:1",
                 Some(dataplane.clone()),
             )
             .with_dataplane_platforms(platforms),

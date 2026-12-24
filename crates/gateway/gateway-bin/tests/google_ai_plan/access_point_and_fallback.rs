@@ -143,24 +143,19 @@ pub(crate) async fn standalone_access_point_panel_api_and_dual_transport_auto_fa
     };
 
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let state = GatewayHttpState::new(
-        handover,
-        DataplaneMode::Anthropic,
-        "127.0.0.1:1",
-        Some(dataplane),
-    )
-    .with_dataplane_platforms(DataplanePlatforms {
-        anthropic: true,
-        codex: true,
-        gemini: true,
-        api: true,
-    })
-    .with_runtime_meta(GatewayRuntimeMeta {
-        project_root: Some(dir.clone()),
-        data_dir: Some(data_dir.clone()),
-        base_url: Some("https://gw.example.test".to_owned()),
-        rewrite_enabled: false,
-    });
+    let state = GatewayHttpState::new(handover, DataplaneMode::Anthropic, Some(dataplane))
+        .with_dataplane_platforms(DataplanePlatforms {
+            anthropic: true,
+            codex: true,
+            gemini: true,
+            api: true,
+        })
+        .with_runtime_meta(GatewayRuntimeMeta {
+            project_root: Some(dir.clone()),
+            data_dir: Some(data_dir.clone()),
+            base_url: Some("https://gw.example.test".to_owned()),
+            rewrite_enabled: false,
+        });
     let app = build_gateway_router(state);
 
     // 1. Standalone model catalog respects API key `allowed_models`

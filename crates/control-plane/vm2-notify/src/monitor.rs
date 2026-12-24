@@ -56,6 +56,20 @@ pub fn public_snapshot(s: &Value) -> Value {
     s
 }
 
+fn class_state(c: &VmClass) -> &'static str {
+    if c.is_off {
+        "off"
+    } else if c.is_valid {
+        "valid"
+    } else if c.is_limited {
+        "limited"
+    } else if c.is_fault {
+        "fault"
+    } else {
+        "invalid"
+    }
+}
+
 /// `collectOperationalSnapshot({ baseSnapshot, ... })` once its reads are done.
 pub fn build_operational_snapshot(
     base: Option<&Value>,
@@ -107,7 +121,11 @@ pub fn build_operational_snapshot(
                 row["revoked"] = r.clone();
             }
             row["invalid"] = item["invalid"].clone();
-            row["status"] = json!(if rev { "已吊销" } else { "已失效" });
+            row["status"] = if truthy(item.get("label")) {
+                item["label"].clone()
+            } else {
+                json!(if rev { "已吊销" } else { "已失效" })
+            };
             row["issue_at"] = item["issue_at"].clone();
             issue.push(row);
         }
@@ -124,17 +142,12 @@ pub fn build_operational_snapshot(
         .flatten()
         .map(|x| to_js_string(Some(x)).trim().to_owned())
         .filter(|s| !s.is_empty());
-        let state = if c.is_valid {
-            "valid"
-        } else if c.is_limited {
-            "limited"
-        } else {
-            "invalid"
-        };
+        let state = class_state(&c);
         push_meta(
             vm.get("id"),
             json!({ "platform": c.platform, "plan": c.plan, "email": email, "state": state,
-                    "revoked": c.is_revoked, "invalid": c.is_invalid && !c.is_revoked, "issue_at": c.issue_at }),
+                    "revoked": c.is_revoked, "invalid": c.is_invalid && !c.is_revoked, "issue_at": c.issue_at,
+                    "label": c.label }),
             &mut classified,
             &mut issue,
         );
@@ -150,22 +163,11 @@ pub fn build_operational_snapshot(
             .flatten()
             .map(|x| to_js_string(Some(x)).trim().to_owned())
             .filter(|s| !s.is_empty());
-        let issue_at = if c.is_invalid || c.is_revoked {
-            resolve_account_issue_at(&e.env)
-        } else {
-            None
-        };
-        let state = if c.is_valid {
-            "valid"
-        } else if c.is_limited {
-            "limited"
-        } else {
-            "invalid"
-        };
+        let state = class_state(&c);
         push_meta(
             e.env.get("id"),
             json!({ "platform": "google", "plan": plan, "email": email, "state": state,
-                    "invalid": c.is_invalid, "issue_at": issue_at }),
+                    "invalid": c.is_invalid, "issue_at": c.issue_at, "label": c.label }),
             &mut classified,
             &mut issue,
         );
@@ -213,7 +215,8 @@ pub fn build_operational_snapshot(
                 .map(|x| to_js_string(Some(x)))
                 .unwrap_or_else(|| "默认池".into());
             let avail = resolved.iter().filter(|a| a["state"] == "valid").count();
-            json!({ "name": name, "count": resolved.len(), "available": avail, "accounts": resolved })
+            let limited = resolved.iter().filter(|a| a["state"] == "limited").count();
+            json!({ "name": name, "count": resolved.len(), "available": avail, "limited": limited, "accounts": resolved })
         })
         .filter(|p| p["count"].as_u64().unwrap_or(0) > 0)
         .collect();
@@ -598,7 +601,7 @@ impl Monitor {
                 } else {
                     map_del(&mut st.pending_cred, &keys[1]);
                 }
-                if truthy(ev.get("account_down")) && !t(row, "usable") {
+                if truthy(ev.get("account_down")) && !t(row, "usable") && !t(row, "off") {
                     kinds.push("account_down");
                 } else {
                     map_del(&mut st.pending_cred, &keys[2]);
@@ -1053,7 +1056,10 @@ impl Monitor {
                     }
                     for (p, accs) in by {
                         let label = platform_display_label(p);
+                        let banned = accs.iter().filter(|a| truthy(a.get("banned"))).count();
                         let kind = match et {
+                            "revoked" if banned == accs.len() => "账号封禁",
+                            "revoked" if banned > 0 => "账号封禁/凭证吊销",
                             "revoked" => "凭证吊销",
                             "invalid" => "凭证失效",
                             _ => "账号不可用",

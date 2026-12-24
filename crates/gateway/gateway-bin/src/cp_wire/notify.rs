@@ -396,8 +396,8 @@ fn pool_flags(pool: &Value) -> Vec<String> {
         ("限额", "limited"),
         ("告警", "warned"),
         ("无凭证", "no_token"),
-        ("吊销", "revoked"),
-        ("今日吊销", "today_revoked"),
+        ("封禁/吊销", "revoked"),
+        ("今日封禁/吊销", "today_revoked"),
         ("失效", "invalid"),
         ("今日失效", "today_invalid"),
     ]
@@ -897,7 +897,17 @@ pub fn vm_connectivity(vms: &[Value]) -> Vec<Value> {
     vms.iter()
         .map(|vm| {
             let status = js_str(vm.get("status").unwrap_or(&Value::Null)).to_lowercase();
-            let ignored = vm.get("schedule_off") == Some(&Value::Bool(true))
+            // The reaper stops a slot on purpose some time after its credential died; that death
+            // was already reported, and the slot is not an outage.
+            let reaped = status == "stopped"
+                && matches!(
+                    vm.pointer("/auto_stop/state").and_then(Value::as_str),
+                    // The slot stops a moment before the record says "completed".
+                    Some("pending" | "completed")
+                )
+                && is_truthy(vm.pointer("/unschedulable/reason"));
+            let ignored = reaped
+                || vm.get("schedule_off") == Some(&Value::Bool(true))
                 || vm.pointer("/schedule_hold/reason").and_then(Value::as_str) == Some("maintenance")
                 || status == "disabled";
             let reason = if !ignored && ["stopped", "dead", "error"].contains(&status.as_str()) {
@@ -921,6 +931,25 @@ pub fn vm_connectivity(vms: &[Value]) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+#[test]
+fn a_reaped_slot_is_not_an_outage_but_a_crashed_one_is() {
+    let reaped = json!({
+        "id": "vm-1", "status": "stopped", "auto_stop": { "state": "completed" },
+        "unschedulable": { "reason": "oauth_revoked" },
+    });
+    let mut crashed = reaped.clone();
+    crashed["status"] = json!("dead");
+    let mut stopped = reaped.clone();
+    stopped["unschedulable"] = Value::Null;
+    let out = vm_connectivity(&[reaped, crashed, stopped]);
+    assert_eq!(
+        (&out[0]["monitored"], &out[0]["online"]),
+        (&json!(false), &Value::Null)
+    );
+    assert_eq!(out[1]["reason"], "runtime_dead");
+    assert_eq!(out[2]["reason"], "runtime_stopped");
 }
 
 // ------------------------------------------------------------------------------ host stats
@@ -1023,6 +1052,8 @@ pub struct ProcessPorts {
     pub crag_cache: parking_lot::Mutex<Option<(f64, Vec<Value>)>>,
     pub notify: Arc<ProcessNotify>,
     pub started: std::time::Instant,
+    /// The mounted data directory: its filesystem is the host disk the report shows.
+    pub data_dir: String,
 }
 
 fn qualify(pred: &str) -> String {
@@ -1392,7 +1423,8 @@ impl Ports for ProcessPorts {
             rpm: json!({ "total": vm2_core::jscompat_local::json::num(total), "by_platform": rb }),
             gemini_envs: self.gemini_envs(),
             host: Some(host_stats(self.started)),
-            local_disk: None,
+            local_disk: vm2_cluster::local_status::system_statfs(&self.data_dir)
+                .map(|st| vm2_cluster::local_status::local_disk(Some(st))),
             local_disks: None,
             cluster: None,
             api_keys: keys,

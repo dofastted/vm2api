@@ -123,9 +123,8 @@ pub(crate) async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_c
         scheduler_cap_file: data_dir.join("run").join("scheduler.cap.json"),
         scheduler_token_file: data_dir.join("run").join("scheduler.token"),
         internal_token: token.clone(),
-        manage_node: false,
         // These tests push their own snapshots. The minimal schema cannot feed the Rust topology controller.
-        topology_owner: gateway_bin::TopologyOwner::Node,
+        external_topology: true,
         ..Default::default()
     };
 
@@ -217,7 +216,6 @@ pub(crate) async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_c
     let state = GatewayHttpState::new(
         handover,
         DataplaneMode::Anthropic,
-        "127.0.0.1:1",
         Some(wired.dataplane.clone()),
     );
     let app = build_gateway_router(state);
@@ -728,8 +726,7 @@ pub(crate) async fn anthropic_dataplane_enforces_inbound_gates_quota_and_streami
         database_url: Some(pg.url.clone()),
         pg_pool_max: 4,
         dataplane_mode: DataplaneMode::Anthropic,
-        manage_node: false,
-        topology_owner: gateway_bin::TopologyOwner::Node,
+        external_topology: true,
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_key, &format!("http://{up_addr}")).await;
@@ -769,7 +766,6 @@ pub(crate) async fn anthropic_dataplane_enforces_inbound_gates_quota_and_streami
     let state = GatewayHttpState::new(
         Arc::clone(&handover),
         DataplaneMode::Anthropic,
-        "127.0.0.1:1",
         Some(wired.dataplane.clone()),
     );
     let app = build_gateway_router(state);
@@ -1052,8 +1048,7 @@ pub(crate) async fn wave4_usd_quota_sync_flush_pool_whitelist_allowed_models_and
         database_url: Some(pg.url.clone()),
         pg_pool_max: 4,
         dataplane_mode: DataplaneMode::Anthropic,
-        manage_node: false,
-        topology_owner: gateway_bin::TopologyOwner::Node,
+        external_topology: true,
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_key, &format!("http://{up_addr}")).await;
@@ -1143,7 +1138,6 @@ pub(crate) async fn wave4_usd_quota_sync_flush_pool_whitelist_allowed_models_and
     let state = GatewayHttpState::new(
         Arc::clone(&handover),
         DataplaneMode::Anthropic,
-        "127.0.0.1:1",
         Some(wired.dataplane.clone()),
     );
     let app = build_gateway_router(state);
@@ -1469,8 +1463,7 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
         pg_pool_max: 4,
         dataplane_mode: DataplaneMode::All,
         dataplane_platforms: DataplanePlatforms::all(),
-        manage_node: false,
-        topology_owner: gateway_bin::TopologyOwner::Node,
+        external_topology: true,
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_key, &format!("http://{ant_addr}")).await;
@@ -1663,7 +1656,6 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
     let state = GatewayHttpState::new(
         Arc::clone(&handover),
         DataplaneMode::All,
-        "127.0.0.1:1",
         Some(wired.dataplane.clone()),
     )
     .with_dataplane_platforms(DataplanePlatforms::all());

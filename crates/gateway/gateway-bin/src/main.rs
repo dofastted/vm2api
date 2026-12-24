@@ -48,18 +48,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_target(false)
         .init();
 
-    let mut cfg = GatewayConfig::from_env()?;
-    // Refuse to start on an owner request the code cannot honour (e.g. KIN_CONTROL_PLANE=rust while
-    // control-plane routes are still Node-only), before any port is bound or child spawned.
+    let cfg = GatewayConfig::from_env()?;
+    // Refuse to start on a mistyped ownership setting or a route Rust cannot serve, before any
+    // port is bound.
     let route_ownership = Arc::new(RouteOwnership::from_env().map_err(std::io::Error::other)?);
-    // Zero-Node invariant: without a hosted Node child nothing else can own the scheduler topology.
-    // Must run before `WiredGatewayRuntime` opens (it reads `topology_owner`).
-    if cfg.enforce_zero_node_topology(route_ownership.needs_node()) {
-        warn!(
-            "KIN_SCHEDULER_TOPOLOGY_OWNER=node ignored: no route needs the hosted Node child \
-             (zero-Node mode), so the scheduler topology owner is forced to rust"
-        );
-    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(cfg.worker_threads)
@@ -142,7 +134,6 @@ async fn run_gateway(
         &cfg,
         Arc::clone(&engine),
         Some(Arc::clone(&handover)),
-        route_ownership.any_rust_mounted(),
     )
     .await
     {
@@ -150,7 +141,7 @@ async fn run_gateway(
         Err(e) if cfg.dataplane_mode == DataplaneMode::Off => {
             warn!(
                 error = %e,
-                "gateway-store unavailable in mode=off; continuing with pure reverse proxy"
+                "gateway-store unavailable in mode=off; continuing without the dataplane"
             );
             None
         }
@@ -209,26 +200,21 @@ async fn run_gateway(
     .await
     .map_err(std::io::Error::other)?;
 
-    // 3b. Mount in-process Rust control plane ONLY when at least one control-plane or `other`
-    //     route group is assigned to `rust` (`KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_*`).
-    let control_plane = if route_ownership.any_rust_mounted() {
-        if let Some(w) = wired.as_ref() {
-            Some(
-                ControlPlaneRuntime::start(
-                    &cfg,
-                    Arc::clone(&engine),
-                    w,
-                    Arc::clone(&handover),
-                    Arc::clone(&route_ownership),
-                    Arc::clone(&restoring_flag),
-                )
-                .await,
+    // 3b. Mount the in-process control plane.
+    let control_plane = if let Some(w) = wired.as_ref() {
+        Some(
+            ControlPlaneRuntime::start(
+                &cfg,
+                Arc::clone(&engine),
+                w,
+                Arc::clone(&handover),
+                Arc::clone(&route_ownership),
+                Arc::clone(&restoring_flag),
             )
-        } else {
-            warn!("control-plane route group assigned to rust but gateway-store is unavailable");
-            None
-        }
+            .await,
+        )
     } else {
+        warn!("gateway-store is unavailable; the control plane is not mounted");
         None
     };
 
@@ -250,25 +236,20 @@ async fn run_gateway(
     }
 
     // 4. Bind external `:8787` (`PORT`) HTTP/WS gateway listener.
-    let node_addr = format!("{}:{}", cfg.node_host, cfg.node_port);
-    let mut http_state = GatewayHttpState::new(
-        Arc::clone(&handover),
-        cfg.dataplane_mode,
-        node_addr,
-        dataplane,
-    )
-    .with_dataplane_platforms(cfg.dataplane_platforms)
-    .with_rate_limiter(GatewayRateLimiter::new(
-        cfg.rate_capacity,
-        cfg.rate_refill_per_sec,
-        cfg.rate_capacity_explicit,
-    ))
-    .with_max_body_bytes(cfg.max_body_bytes)
-    .with_internal_stats(cfg.internal_token.clone(), stats_collector)
-    .with_spec_reload(cfg.internal_token.clone(), spec_reload)
-    .with_restoring(restoring_flag)
-    .with_runtime_meta(runtime_meta)
-    .with_route_ownership(Arc::clone(&route_ownership));
+    let mut http_state =
+        GatewayHttpState::new(Arc::clone(&handover), cfg.dataplane_mode, dataplane)
+            .with_dataplane_platforms(cfg.dataplane_platforms)
+            .with_rate_limiter(GatewayRateLimiter::new(
+                cfg.rate_capacity,
+                cfg.rate_refill_per_sec,
+                cfg.rate_capacity_explicit,
+            ))
+            .with_max_body_bytes(cfg.max_body_bytes)
+            .with_internal_stats(cfg.internal_token.clone(), stats_collector)
+            .with_spec_reload(cfg.internal_token.clone(), spec_reload)
+            .with_restoring(restoring_flag)
+            .with_runtime_meta(runtime_meta)
+            .with_route_ownership(Arc::clone(&route_ownership));
     if let Some(cp) = control_plane.as_ref() {
         http_state = http_state.with_control_plane(Arc::clone(cp));
     }
@@ -278,9 +259,7 @@ async fn run_gateway(
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!(
         listen = %addr,
-        node_port = cfg.node_port,
         dataplane_mode = cfg.dataplane_mode.as_str(),
-        topology_owner = cfg.topology_owner.as_str(),
         lease_ttl_ms = cfg.scheduler_lease_ttl_ms,
         config_barrier_timeout_ms = cfg.scheduler_config_barrier_timeout_ms,
         reap_interval_ms = cfg.scheduler_reap_interval_ms,

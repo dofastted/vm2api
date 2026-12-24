@@ -135,8 +135,7 @@ pub(crate) async fn mode_all_parity_master_panel_auth_rate_limit_count_tokens_re
         pg_pool_max: 4,
         dataplane_mode: DataplaneMode::All,
         dataplane_platforms: DataplanePlatforms::all(),
-        manage_node: false,
-        topology_owner: gateway_bin::TopologyOwner::Node,
+        external_topology: true,
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_managed_key, &format!("http://{ant_addr}")).await;
@@ -251,14 +250,9 @@ pub(crate) async fn mode_all_parity_master_panel_auth_rate_limit_count_tokens_re
 
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
     // Explicit rate cap = 2, slow refill -> caps Panel & explicit Master Key, while managed key follows panel limits.
-    let state = GatewayHttpState::new(
-        Arc::clone(&handover),
-        DataplaneMode::All,
-        "127.0.0.1:1",
-        Some(dp),
-    )
-    .with_dataplane_platforms(DataplanePlatforms::all())
-    .with_rate_limiter(GatewayRateLimiter::new(2.0, 0.001, true));
+    let state = GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::All, Some(dp))
+        .with_dataplane_platforms(DataplanePlatforms::all())
+        .with_rate_limiter(GatewayRateLimiter::new(2.0, 0.001, true));
     let app = build_gateway_router(state);
 
     // 1) `/v1/messages/count_tokens` MUST return 404 when `routing.compatibility.count_tokens` is `false`!
@@ -460,7 +454,6 @@ pub(crate) async fn migrated_cluster_node_without_a_live_link_is_offline() {
         data_dir: tmp.path.join("data"),
         routing_file: tmp.path.join("routing.json"),
         database_url: Some(pg.url.clone()),
-        manage_node: false,
         ..Default::default()
     };
     apply_migrations(
@@ -567,7 +560,6 @@ pub(crate) async fn closure_1_2_direct_link_db_hydration_and_cache_invalidation_
         database_url: Some(pg.url.clone()),
         pg_pool_max: 4,
         dataplane_mode: DataplaneMode::Anthropic,
-        manage_node: false,
         ..Default::default()
     };
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
@@ -694,8 +686,7 @@ pub(crate) async fn closure_1_3_three_layer_pricing_override_and_multiplatform_e
         database_url: Some(pg.url.clone()),
         pg_pool_max: 4,
         dataplane_mode: DataplaneMode::Anthropic,
-        manage_node: false,
-        topology_owner: gateway_bin::TopologyOwner::Node,
+        external_topology: true,
         ..Default::default()
     };
 
@@ -842,7 +833,6 @@ pub(crate) async fn closure_1_3_three_layer_pricing_override_and_multiplatform_e
     let state = GatewayHttpState::new(
         handover,
         DataplaneMode::Anthropic,
-        "127.0.0.1:1",
         Some(wired.dataplane.clone()),
     )
     .with_dataplane_platforms(DataplanePlatforms::all());
@@ -990,7 +980,6 @@ pub(crate) async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hyd
         database_url: Some(pg.url.clone()),
         pg_pool_max: 4,
         dataplane_mode: DataplaneMode::Anthropic,
-        manage_node: false,
         ..Default::default()
     };
 
@@ -1400,17 +1389,6 @@ pub(crate) async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fall
     )
     .unwrap();
 
-    // Mock Node fallback server for `DataplaneMode::Off` check
-    let node_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let node_addr = node_listener.local_addr().unwrap();
-    let node_task = tokio::spawn(async move {
-        let app = Router::new().route(
-            "/v1/agent/sessions",
-            post(|| async move { Json(json!({ "fallback": "node_agent_sessions" })) }),
-        );
-        let _ = axum::serve(node_listener, app).await;
-    });
-
     let raw_key = "sk-e2e-agent-1-5";
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
     let cfg = GatewayConfig {
@@ -1421,9 +1399,8 @@ pub(crate) async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fall
         database_url: Some(pg.url.clone()),
         pg_pool_max: 4,
         dataplane_mode: DataplaneMode::Anthropic,
-        manage_node: false,
         // The test hand-feeds the topology via `engine.bootstrap` below (legacy Node owner path).
-        topology_owner: gateway_bin::TopologyOwner::Node,
+        external_topology: true,
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_key, "http://127.0.0.1:1").await;
@@ -1507,7 +1484,6 @@ pub(crate) async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fall
     let state = GatewayHttpState::new(
         Arc::clone(&handover),
         DataplaneMode::Anthropic,
-        node_addr.to_string(),
         Some(dp.clone()),
     )
     .with_dataplane_platforms(DataplanePlatforms::all());
@@ -1725,13 +1701,8 @@ pub(crate) async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fall
     fs::write(&cfg.routing_file, "{}").unwrap();
     wired.store.runtime_view.reload_routing_now();
 
-    // 3. `DataplaneMode::Off` falls back cleanly to hosted Node
-    let off_state = GatewayHttpState::new(
-        handover,
-        DataplaneMode::Off,
-        node_addr.to_string(),
-        Some(dp),
-    );
+    // 3. `DataplaneMode::Off` does not serve agent sessions: 404
+    let off_state = GatewayHttpState::new(handover, DataplaneMode::Off, Some(dp));
     let off_resp = build_gateway_router(off_state)
         .oneshot(
             Request::builder()
@@ -1743,14 +1714,13 @@ pub(crate) async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fall
         )
         .await
         .unwrap();
-    assert_eq!(off_resp.status(), StatusCode::OK);
+    assert_eq!(off_resp.status(), StatusCode::NOT_FOUND);
     let off_json: Value =
         serde_json::from_slice(&off_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(off_json["fallback"], "node_agent_sessions");
+    assert_eq!(off_json["error"]["code"], "not_found");
 
     wired.stop_background_jobs();
     uds_task.abort();
-    node_task.abort();
     drop(wired);
     pg.cleanup().await;
 }
@@ -1830,8 +1800,7 @@ pub(crate) async fn closure_1_6_sideband_observability_evidence_and_atomic_windo
         database_url: Some(pg.url.clone()),
         pg_pool_max: 4,
         dataplane_mode: DataplaneMode::Anthropic,
-        manage_node: false,
-        topology_owner: gateway_bin::TopologyOwner::Node,
+        external_topology: true,
         ..Default::default()
     };
 
@@ -1986,7 +1955,6 @@ pub(crate) async fn closure_1_6_sideband_observability_evidence_and_atomic_windo
     let state = GatewayHttpState::new(
         handover,
         DataplaneMode::Anthropic,
-        "127.0.0.1:1",
         Some(wired.dataplane.clone()),
     )
     .with_dataplane_platforms(DataplanePlatforms::all());
@@ -2215,8 +2183,7 @@ pub(crate) async fn legacy_scope_admin_key_managed_proxy_vm_opus_and_503_observa
         pg_pool_max: 4,
         dataplane_mode: DataplaneMode::All,
         dataplane_platforms: DataplanePlatforms::all(),
-        manage_node: false,
-        topology_owner: gateway_bin::TopologyOwner::Node,
+        external_topology: true,
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_admin_key, "http://127.0.0.1:1").await;
@@ -2379,13 +2346,8 @@ pub(crate) async fn legacy_scope_admin_key_managed_proxy_vm_opus_and_503_observa
     sync_runtime_vm_telemetry(wired.store.runtime_view.as_ref(), &engine);
 
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let state = GatewayHttpState::new(
-        handover,
-        DataplaneMode::All,
-        "127.0.0.1:1",
-        Some(wired.dataplane.clone()),
-    )
-    .with_dataplane_platforms(DataplanePlatforms::all());
+    let state = GatewayHttpState::new(handover, DataplaneMode::All, Some(wired.dataplane.clone()))
+        .with_dataplane_platforms(DataplanePlatforms::all());
     let app = build_gateway_router(state);
 
     // Phase A: `POST /v1/messages?beta=true` (`Go-http-client/2.0`, `claude-opus-5-5`)
@@ -2609,8 +2571,7 @@ pub(crate) async fn multi_tier_key_acl_parity_blocks_pool_hijack_cross_family_re
         database_url: Some(pg.url.clone()),
         pg_pool_max: 4,
         dataplane_mode: DataplaneMode::All,
-        manage_node: false,
-        topology_owner: gateway_bin::TopologyOwner::Node,
+        external_topology: true,
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_api_key, &format!("http://{api_addr}")).await;
@@ -2850,7 +2811,6 @@ pub(crate) async fn multi_tier_key_acl_parity_blocks_pool_hijack_cross_family_re
     let state = GatewayHttpState::new(
         Arc::clone(&handover),
         DataplaneMode::All,
-        "127.0.0.1:1",
         Some(wired.dataplane.clone()),
     );
     let app = build_gateway_router(state);
@@ -3045,8 +3005,7 @@ pub(crate) async fn e2e_daily_session_hydration_flush_and_sub_key_cooldown_persi
         database_url: Some(pg.url.clone()),
         pg_pool_max: 4,
         dataplane_mode: DataplaneMode::All,
-        manage_node: false,
-        topology_owner: gateway_bin::TopologyOwner::Node,
+        external_topology: true,
         ..Default::default()
     };
     let raw_key = "sk-e2e-p1-hydration";
@@ -3340,13 +3299,8 @@ pub(crate) async fn e2e_daily_session_hydration_flush_and_sub_key_cooldown_persi
         ..Default::default()
     });
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let state = GatewayHttpState::new(
-        handover,
-        DataplaneMode::All,
-        "127.0.0.1:1",
-        Some(wired2.dataplane.clone()),
-    )
-    .with_dataplane_platforms(DataplanePlatforms::all());
+    let state = GatewayHttpState::new(handover, DataplaneMode::All, Some(wired2.dataplane.clone()))
+        .with_dataplane_platforms(DataplanePlatforms::all());
     let app = build_gateway_router(state);
 
     let resp = app
