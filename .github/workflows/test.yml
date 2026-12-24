@@ -101,6 +101,18 @@ jobs:
               - 'scripts/fetch-payload.mjs'
               - 'scripts/lib/crag-package.mjs'
               - 'test/deploy/**'
+              # Files outside deploy/ that test/deploy loads or asserts on.
+              - 'scripts/gemini*'
+              - 'scripts/fetch-default-gemini.py'
+              - 'scripts/panel-upgrade.sh'
+              - 'test/unit/gemini-host-onboarding.py'
+              - 'docker-compose*.yml'
+              - '.env.example'
+              - 'docs/DEPLOY.md'
+              - 'crates/control-plane/vm2-panel/src/auth.rs'
+              - 'crates/control-plane/vm2-panel/src/handlers/onboarding.rs'
+              - 'crates/gateway/gateway-bin/src/cli_ops/mod.rs'
+              - 'crates/gateway/gateway-bin/src/cli_ops/update_crag.rs'
               - '.github/workflows/test.yml'
             web_tests:
               - added|modified: 'web/src/**/*.test.ts'
@@ -137,12 +149,12 @@ jobs:
         run: |
           node scripts/fetch-payload.mjs
           node scripts/fetch-payload.mjs --check
-      - name: native CLI & PG installer unit tests
+      - name: deploy unit tests
         if: needs.changes.outputs.packaging == 'true'
         run: |
-          python3 -m unittest discover -s test/deploy -p test_native_cli.py -v
-          python3 -m unittest discover -s test/deploy -p test_install_pg.py -v
-          python3 -m unittest discover -s test/deploy -p test_install_schedule.py -v
+          python3 -B -m unittest discover -s test/deploy -v
+          # The Gemini profile checks need a root-owned profile and skip otherwise.
+          sudo python3 -B -m unittest discover -s test/deploy -p test_gemini_unified_token.py -v
       - name: Codex local video MCP
         if: needs.changes.outputs.local_video == 'true'
         run: pipx run uv run --no-project --python 3.13 --with-requirements scripts/codex-video-mcp.py python -m unittest discover -s test -p test_codex_video_mcp.py -v

@@ -56,10 +56,6 @@ export function isHostRuntimeVm(
   return vmRuntimeTypeOf(vm) === 'host'
 }
 
-export function isHostCodexVm(vm?: Vm | null): boolean {
-  return Boolean(vm && isCodexVm(vm) && isHostRuntimeVm(vm))
-}
-
 export function isLegacyContainerCodexVm(vm?: Vm | null): boolean {
   return Boolean(vm && isCodexVm(vm) && !isHostRuntimeVm(vm))
 }
@@ -105,16 +101,6 @@ export function kindFromModel(
   }
   if (isGptCatalogId(String(model || ''), proto)) return 'codex'
   return 'claude'
-}
-
-/** Account line on rack cards: credential presence is independent of the email. */
-export function slotCredentialLabel(
-  vm?: Pick<Vm, 'email' | 'has_token' | 'has_refresh'>,
-  compact = false
-): string {
-  const email = String(vm?.email || '').trim()
-  if (email) return compact ? email.split('@')[0] : email
-  return vm?.has_token || vm?.has_refresh ? '已导入账号 · 邮箱未知' : '空槽'
 }
 
 export function slotAccountLabel(
@@ -295,28 +281,6 @@ export function compareSlotOrder(a: Vm, b: Vm): number {
   })
 }
 
-/**
- * 槽位邮箱脱敏展示（兼容导出，列表面请优先使用完整邮箱 + CSS truncate）。
- */
-export function formatSlotEmail(
-  email: string,
-  prefixLen = 5,
-  domainLen = 5
-): string {
-  const value = String(email || '').trim()
-  if (!value) return ''
-  const at = value.lastIndexOf('@')
-  if (at <= 0 || at === value.length - 1) return clipLabel(value)
-  const localChars = Array.from(value.slice(0, at))
-  const domainChars = Array.from(value.slice(at + 1))
-  const localShown =
-    localChars.length > prefixLen
-      ? `${localChars.slice(0, prefixLen).join('')}...`
-      : localChars.join('')
-  const domainShown = domainChars.slice(0, domainLen).join('')
-  return `${localShown}@${domainShown}`
-}
-
 /** 读取任意槽位（Claude / Codex / Gemini）探测到的原始邮箱（全来源 SSOT）。 */
 export function slotRawEmail(
   vm?: Pick<
@@ -422,41 +386,6 @@ export function slotListName(vm: Vm): string {
 export function slotListTip(vm: Vm): string {
   const parts = [slotCodeOf(vm), slotRawEmail(vm), slotCustomName(vm), vm.id]
   return Array.from(new Set(parts.filter(Boolean))).join(' · ')
-}
-
-/** 卡片 / 表格用：本地段优先，域名过长只留尾标。完整地址走 title。 */
-export function compactEmail(email: string, max = 22): string {
-  const value = String(email || '').trim()
-  if (!value || value.length <= max) return value
-  const at = value.lastIndexOf('@')
-  if (at <= 0) return `${value.slice(0, Math.max(1, max - 1))}…`
-  const local = value.slice(0, at)
-  const domain = value.slice(at + 1)
-  const keepDomain = domain.length <= 12 ? domain : domainTail(domain, 12)
-  if (local.length + 1 + keepDomain.length <= max) {
-    return `${local}@${keepDomain}`
-  }
-  const localKeep = Math.max(3, max - keepDomain.length - 2)
-  return `${local.slice(0, localKeep)}…@${keepDomain}`
-}
-
-/** 左侧名称：固定字符数，超出用省略号。完整原文放 title。 */
-export const SLOT_LABEL_MAX = 10
-
-export function clipLabel(value: string, max = SLOT_LABEL_MAX): string {
-  const text = String(value || '')
-  const chars = Array.from(text)
-  if (chars.length <= max) return text
-  return `${chars.slice(0, max).join('')}…`
-}
-
-function domainTail(domain: string, max: number): string {
-  const labels = domain.split('.')
-  if (labels.length >= 2) {
-    const tail = labels.slice(-2).join('.')
-    if (tail.length <= max) return tail
-  }
-  return `${domain.slice(0, Math.max(1, max - 1))}…`
 }
 
 export function isGptCatalogId(id: string, family?: string) {

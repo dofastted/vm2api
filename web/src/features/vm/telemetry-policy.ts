@@ -1,6 +1,6 @@
 /**
  * The only telemetry read. Matches `isTelemetryEnabled` in
- * `src/lib/protocol/seed-policy.mjs`: on iff `telemetry_disabled === false`.
+ * `vm2-panel/src/handlers/slots/process_status.rs`: on iff `telemetry_disabled === false`.
  * `seed_policy.disable_nonessential_traffic` and `do_not_track` are legacy
  * `kin-seed.json` mirrors (actual `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`
  * in `settings.json` is governed by `routing.telemetry.disable_nonessential_traffic`).

@@ -9,10 +9,10 @@ Linux amd64 的 vm2api 支持使用运营者自行保管的本地签名载荷准
 3. Google OAuth、常驻推理和交互终端还需要 `ip`、`nft`、`setpriv`、支持非特权用户命名空间的 `bwrap`、vm2api 自带的 `kin-egress`、IPv4 转发和绑定的 SOCKS5 代理；交互终端（及回退 TUI 启动路径）还需 `openvt`（kbd）和可分配的 Linux 虚拟控制台。常驻 OAuth 推理采用 CRAGGemini 进程池模式（按环境 `max_concurrency` 分配独立 PTY 槽位并共享同一隔离网络命名空间租约），不再每回合抢占宿主虚拟控制台；预留服务配置中的 UID/GID 区间与 `198.18.252.0/27`，不要为此开放直连或调整全局转发策略。
 4. 安装器不覆盖已有载荷（包括旧 `rc.1`），也不覆盖 `/etc/vm2api` 的手工信任设置。本地载荷使用 `prepare-gemini --gemini-payload-source DIR`，并在 `/etc/vm2api/gemini-ed25519.pub` 配置该载荷的受信公钥；已有手工兑换校验配置仍适用。载荷源目录及其父路径须由 root 所有且不可由非 root 写入，不可放在 `/tmp`。
 5. `--no-start` 跳过服务及准备。Gemini 失败不阻断控制面安装或升级。「设置 → Google → 宿主」集中显示宿主状态、诊断、安装/修复、推理环境恢复、CLI/CRAGGemini 兼容版本更新与回滚；操作由独立 root 维护服务执行。缺少维护组件时，页面会提示先在宿主初始化，不能以网页按钮绕过权限。自定义安装目录可用 `sudo bash /path/to/vm2api/deploy/install.sh prepare-gemini --dir /path/to/vm2api`。安装目录只由宿主管理员选择，不从维护 API 接收。详见 [维护与版本管理](gemini-maintenance.md)。独立 Node 网关须具备 `vm2api` 组权限；Docker 部署使用更新后的两个 socket 目录挂载。
-6. 第 2 步的授权码在发行机对已签名、已解包的载荷签发：
+6. 第 2 步的授权码在发行机对已签名、已解包的载荷签发。签发脚本不在主线，在 `legacy-node` 分支的 `legacy/scripts/issue-gemini-release-code.mjs`：
 
    ```sh
-   node scripts/issue-gemini-release-code.mjs --source /path/to/signed-payload \
+   node legacy/scripts/issue-gemini-release-code.mjs --source /path/to/signed-payload \
      --public-key /path/to/trusted-public-key --release-dir /path/to/private-release-records
    ```
 
@@ -22,7 +22,7 @@ Linux amd64 的 vm2api 支持使用运营者自行保管的本地签名载荷准
 
 - **签名载荷与验签公钥（仅本地载荷）**：通过 `--gemini-payload-source DIR` 提供本地签名产物及其验签公钥。发行公钥的大小和 SHA-256 摘要仍随 [`deploy/payload.json`](../deploy/payload.json) 的 `geminiPublicKeyPin` 提供，用于本地载荷的信任校验；该键不包含下载 tag、资产列表或 URL。
 - **宿主报 `payload_state: not_configured` / `gemini_public_key_missing`**：确认已提供本地签名载荷及匹配的验签公钥，再使用 `prepare-gemini --gemini-payload-source DIR` 准备宿主；重新执行不再自动获取载荷或公钥。
-- **授权凭证（需单独获取并在面板兑换）**：本地载荷的验签不代替授权；激活推理所需的宿主订阅兑换码 `CRAGR1.…`（或兼容旧版清单的 `CGG1-…`）需通过官方 CRAG 订阅或维护者渠道单独获取，并在面板「订阅 CRAG」或「导入 → Gemini」兑换激活。上方第 6 步的 `issue-gemini-release-code.mjs` 仅适用于自建发行方私下签发自管载荷。
+- **授权凭证（需单独获取并在面板兑换）**：本地载荷的验签不代替授权；激活推理所需的宿主订阅兑换码 `CRAGR1.…`（或兼容旧版清单的 `CGG1-…`）需通过官方 CRAG 订阅或维护者渠道单独获取，并在面板「订阅 CRAG」或「导入 → Gemini」兑换激活。上方第 6 步的签发脚本仅适用于自建发行方私下签发自管载荷。
 
 ## 导入与验收边界
 
@@ -92,7 +92,7 @@ Antigravity 每个环境同一时间只允许一个活跃回合。使用共享 R
 | 入口与额度 | Gemini 会话使用独立入口，不与 Claude、Codex 或 API 直连混合调度。额度按共享组展示 5 小时和每周窗口，逐模型读数单列。 |
 | 协议适配   | 请求先归一化再派发到官方 `agy` 的原生桥，只接受桥明确支持的字段与能力。                                              |
 
-公开网关通过 `/infer-target` 协商内核 `/internal/health` 公布的 `capabilities` 与 `protocol_capabilities`：当目标 CRAGGemini 内核声明支持 `anthropic` / `gemini` 内部线协议与 `provider_result_v2` 时，网关直接通过 `X-Craggemini-Wire-Protocol` 零转换透传原生 Anthropic `/v1/messages` 请求或无损透传 `/v1beta` 请求（附带 `X-Craggemini-Provider-Result: 1`，消费并在向客户端输出前严格剥离 `event: kin_provider_result` / `x-kin-provider-result` 终态元数据），并使用按租户、分组池与 API 密钥作用域隔离的确定性会话 ID（`cs_<sha256>`，故障切号/409 恢复派生 `:r<epoch>` 与 `X-Craggemini-Session-Reset: 1`）；对未声明新能力的旧内核，自动经协议转换层 [`gemini-convert.mjs`](../src/lib/protocol/gemini-convert.mjs) 兼容回退（含旧内核斜杠转义保护），再由宿主 [`gemini-host.py`](../scripts/gemini-host.py) 校验并组装 `{ request_id, stream: true, body }` 发往常驻 CRAGGemini 池的 `kernel.sock`（`/internal/v1/messages`），由对应槽位的 `agy` 实例经 `LD_PRELOAD` 原生桥执行（早期单轮纯文本辅助模块 [`native-turn.mjs`](../src/lib/gemini/native-turn.mjs) 仍保留最小信封回归契约）。不支持的字段明确拒绝，不静默丢弃；宿主与调度器不把首个 HTTP 200 或空/纯思考回合当作成功。
+公开网关通过 `/infer-target` 协商内核 `/internal/health` 公布的 `capabilities` 与 `protocol_capabilities`：当目标 CRAGGemini 内核声明支持 `anthropic` / `gemini` 内部线协议与 `provider_result_v2` 时，网关直接通过 `X-Craggemini-Wire-Protocol` 零转换透传原生 Anthropic `/v1/messages` 请求或无损透传 `/v1beta` 请求（附带 `X-Craggemini-Provider-Result: 1`，消费并在向客户端输出前严格剥离 `event: kin_provider_result` / `x-kin-provider-result` 终态元数据），并使用按租户、分组池与 API 密钥作用域隔离的确定性会话 ID（`cs_<sha256>`，故障切号/409 恢复派生 `:r<epoch>` 与 `X-Craggemini-Session-Reset: 1`）；对未声明新能力的旧内核，由网关做协议转换兼容回退（含旧内核斜杠转义保护），再由宿主 [`gemini-host.py`](../scripts/gemini-host.py) 校验并组装 `{ request_id, stream: true, body }` 发往常驻 CRAGGemini 池的 `kernel.sock`（`/internal/v1/messages`），由对应槽位的 `agy` 实例经 `LD_PRELOAD` 原生桥执行。不支持的字段明确拒绝，不静默丢弃；宿主与调度器不把首个 HTTP 200 或空/纯思考回合当作成功。
 
 宿主解析 Gemini SSE 时同时接受顶层 `candidates`／`usageMetadata` 和 Code Assist 的 `response` 包装；无有效结束帧仍按失败处理。Unix socket 回归覆盖包装帧的文本、结束原因与用量。CRAGGemini 独立 worker 的真实 OAuth 验证不等于 vm2api 验收：还需将含 Code Assist 捕获修复的签名载荷接入 vm2api，再从网关端发起真实 OAuth 回合。
 

@@ -6,7 +6,6 @@ import {
   CardGridSkeleton,
   ChartSkeleton,
   TableSkeleton,
-  TableToolbarSkeleton,
 } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
 
@@ -42,12 +41,7 @@ describe('page-skeletons primitives (§4.2)', () => {
     expect(bodyOnly.match(/data-chart-xtick/g)).toHaveLength(5)
   })
 
-  it('renders table, toolbar, and card grid skeletons with matching counts', () => {
-    const toolbarHtml = renderToStaticMarkup(
-      <TableToolbarSkeleton buttons={3} />
-    )
-    expect(toolbarHtml.match(/data-slot="skeleton"/g)).toHaveLength(3)
-
+  it('renders table and card grid skeletons with matching counts', () => {
     const tableHtml = renderToStaticMarkup(
       <TableSkeleton rows={5} columns={4} />
     )

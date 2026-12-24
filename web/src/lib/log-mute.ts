@@ -2,7 +2,7 @@ import type { ErrorOwner } from '@/types/panel-logs'
 
 const LS_LOG_MUTE = 'kin_log_muted_classes'
 
-/** 后端 `ERROR_CLASSES` 的完整镜像（`error-class.mjs`）。label 是后端权威中文，改动需同步。 */
+/** 后端 `ERROR_CLASSES` 的完整镜像（`crates/control-plane/vm2-core/src/errors/class.rs`）。label 是后端权威中文，改动需同步。 */
 export const ERROR_CLASS_META: Record<
   string,
   { label: string; owner: ErrorOwner }
@@ -27,20 +27,6 @@ export const ERROR_CLASS_IDS = Object.keys(ERROR_CLASS_META)
 
 /** 后端 `DEFAULT_MUTED_ERROR_CLASSES`：字段缺失时的回落值。 */
 export const DEFAULT_MUTED_CLASSES = ['auth']
-
-/**
- * SQL 层只能真正排除 `auth`（`error-class.mjs` 的 `excludeErrorClassSql`）——
- * `error_class` 是读出后派生的，不是 DB 列。屏蔽其余类时后端只在内存删当页行，
- * 导致 `total` 偏大、每页条数不足。UI 需为此标注计数近似。
- */
-export function isExactlyMutable(id: string): boolean {
-  return id === 'auth'
-}
-
-/** 当前屏蔽集里是否含 SQL 层排除不掉的类 → 计数需标注「近似」。 */
-export function hasApproximateCount(muted: string[]): boolean {
-  return muted.some((id) => !isExactlyMutable(id))
-}
 
 function normalize(raw: unknown): string[] {
   const list = Array.isArray(raw) ? raw : String(raw ?? '').split(',')
