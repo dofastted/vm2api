@@ -258,6 +258,13 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
     const codexSeats = snap.codex_seats
     if (!codexSeats) return vm
     const live = codexSeats[vm.id]
+    const weekly = live?.restrict_reasons?.includes('quota_7d_exhausted')
+    const recovered =
+      weekly === false && vm.restrict_reasons?.includes('quota_7d_exhausted')
+    const until =
+      weekly || recovered
+        ? (live?.restriction_until_ms ?? null)
+        : vm.restriction_until
     const nextInflight = live?.inflight ?? 0
     const nextQueue = live?.queue_depth ?? 0
     const nextRank = live?.schedule_rank ?? null
@@ -309,6 +316,7 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
       vm.schedule_rank === nextRank &&
       vm.schedule_rank_reason === nextRankReason &&
       vm.session_active === nextSessionActive &&
+      vm.restriction_until === until &&
       vm.session_max === nextSessionMax &&
       vm.online_sessions === live?.online_sessions &&
       vm.held_sessions === live?.held_sessions &&
@@ -332,6 +340,18 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
       schedule_rank: nextRank,
       schedule_rank_reason: nextRankReason,
       session_active: nextSessionActive,
+      restriction_until: until,
+      // A seat frame can lift the gate before the cached list refreshes its quota verdict.
+      ...(recovered && vm.restriction_reason === 'quota_7d_exhausted'
+        ? {
+            restriction_reason: null,
+            restriction_text: null,
+            restriction_scope: null,
+            ...(vm.availability?.reason === 'quota_7d_header'
+              ? { availability: { key: 'ok' as const, usable: true } }
+              : {}),
+          }
+        : {}),
       session_max: nextSessionMax,
       online_sessions: live?.online_sessions,
       held_sessions: live?.held_sessions,
