@@ -270,7 +270,7 @@ pub(super) fn responses_encoders_use_codex_keepalive_event_only_for_codex_user_a
 
 pub(super) fn committed_stream_log_distinguishes_timeouts_from_other_truncation() {
     use crate::error::UpstreamTransportKind::{IdleTimeout, StreamReset, Timeout};
-    use crate::unified::billing_and_logging::is_committed_stream_policy_refusal;
+    use crate::unified::billing_and_logging::classify_committed_stream_policy_refusal;
     for (kind, code) in [
         (Some(Timeout), None),
         (Some(IdleTimeout), None),
@@ -317,7 +317,19 @@ pub(super) fn committed_stream_log_distinguishes_timeouts_from_other_truncation(
         retryable: false,
         is_context_length_exceeded: false,
     };
-    assert!(is_committed_stream_policy_refusal(Some(&policy_err)));
+    assert!(classify_committed_stream_policy_refusal(Some(&policy_err)).is_some());
+
+    let re_err = gateway_ir::CanonicalStreamError {
+        code: "invalid_request_error".into(),
+        message: "reverse engineering or duplicating model outputs is prohibited".to_owned(),
+        status: 200,
+        retryable: false,
+        is_context_length_exceeded: false,
+    };
+    assert_eq!(
+        classify_committed_stream_policy_refusal(Some(&re_err)).map(|v| v.reason),
+        Some("upstream:reasoning_extraction".to_owned())
+    );
 
     let overload_err = gateway_ir::CanonicalStreamError {
         code: "overloaded_error".into(),
@@ -326,8 +338,8 @@ pub(super) fn committed_stream_log_distinguishes_timeouts_from_other_truncation(
         retryable: true,
         is_context_length_exceeded: false,
     };
-    assert!(!is_committed_stream_policy_refusal(Some(&overload_err)));
-    assert!(!is_committed_stream_policy_refusal(None));
+    assert!(classify_committed_stream_policy_refusal(Some(&overload_err)).is_none());
+    assert!(classify_committed_stream_policy_refusal(None).is_none());
 }
 
 pub(super) fn streaming_encode_entry_emits_text_tail_before_tool_use_block() {

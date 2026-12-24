@@ -4,7 +4,7 @@
 //! closures. Preserves exact move/Drop ordering, lease heartbeats, client-disconnect cancellation,
 //! refusal memory, continuation persistence, and usage/billing accounting.
 
-use super::billing_and_logging::is_committed_stream_policy_refusal;
+use super::billing_and_logging::classify_committed_stream_policy_refusal;
 use super::{
     AnyUpstreamDecoder, Arc, AttemptDiagnostics, AttemptIdMap, BTreeMap, BTreeSet, Bytes,
     CancelledUsageBilling, ClientOutputLimiter, ClientStreamEncoder, CodexReceipt,
@@ -1822,8 +1822,8 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     drop(stream_gemini_lineage_lease);
 
     let stream_error_code = stream_error.as_ref().map(|error| error.code.clone());
-    let mid_stream_policy_refusal = is_committed_stream_policy_refusal(stream_error.as_ref());
-    let effective_refusal = saw_refusal || mid_stream_policy_refusal;
+    let mid_stream_policy_verdict = classify_committed_stream_policy_refusal(stream_error.as_ref());
+    let effective_refusal = saw_refusal || mid_stream_policy_verdict.is_some();
     if let Some(risk_platform) = risk_platform.filter(|_| effective_refusal) {
         let (http_status, err_code_opt, err_msg, stop_marker_opt) = if saw_refusal {
             let refusal_marker = if decoder
@@ -1860,7 +1860,11 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             .ok()
             .flatten();
         {
-            let allow_device_ban = stop_marker_opt != Some("refusal:reasoning_extraction")
+            let is_reasoning_extraction = stop_marker_opt == Some("refusal:reasoning_extraction")
+                || mid_stream_policy_verdict
+                    .as_ref()
+                    .is_some_and(|v| v.reason == "upstream:reasoning_extraction");
+            let allow_device_ban = !is_reasoning_extraction
                 || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
             let refusal_body = inbound_json.as_deref().unwrap_or(&Value::Null);
             let refusal_hdrs = flatten_headers_lowercase(&ctx_clone.headers);
@@ -1884,7 +1888,12 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
 
     if truncated || saw_error_event {
         let exit_id = lease_guard.exit_id().map(str::to_owned);
-        let failure = if is_committed_gemini_stream_channel(target_channel) {
+        let failure = if is_committed_gemini_stream_channel(target_channel)
+            && !(effective_refusal
+                && stream_error
+                    .as_ref()
+                    .is_none_or(|e| e.code.as_str() == "truncated_stream"))
+        {
             classify_committed_gemini_stream_failure(
                 stream_error,
                 decoder.gemini_last_error_json(),

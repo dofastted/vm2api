@@ -259,12 +259,12 @@ pub(super) struct UnifiedUsageLogMeta {
     pub(super) codex_degradation: Option<crate::codex_degraded::CodexDegradedObservation>,
 }
 
-/// Check whether a mid-stream SSE error event carries an explicit upstream content/usage policy
+/// Classify whether a mid-stream SSE error event carries an explicit upstream content/usage policy
 /// refusal, regardless of whether the decoder assigned HTTP status 0/200/400.
-pub(super) fn is_committed_stream_policy_refusal(err: Option<&CanonicalStreamError>) -> bool {
-    let Some(err) = err else {
-        return false;
-    };
+pub(super) fn classify_committed_stream_policy_refusal(
+    err: Option<&CanonicalStreamError>,
+) -> Option<gateway_risk::pre_dispatch::Upstream400Verdict> {
+    let err = err?;
     let effective_status = if matches!(err.status, 400 | 403 | 422) {
         err.status
     } else {
@@ -276,7 +276,7 @@ pub(super) fn is_committed_stream_policy_refusal(err: Option<&CanonicalStreamErr
         err.message.as_str(),
         None,
     )
-    .is_some_and(|verdict| verdict.is_policy_refusal)
+    .filter(|verdict| verdict.is_policy_refusal)
 }
 
 pub(super) fn committed_stream_log_outcome(
