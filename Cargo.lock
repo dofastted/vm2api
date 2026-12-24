@@ -1226,13 +1226,11 @@ name = "gateway-ir"
 version = "0.1.0"
 dependencies = [
  "aho-corasick",
- "bytes",
  "compact_str",
  "parking_lot",
  "regex",
  "serde",
  "serde_json",
- "smallvec",
  "thiserror",
 ]
 
@@ -1240,19 +1238,16 @@ dependencies = [
 name = "gateway-platform"
 version = "0.1.0"
 dependencies = [
- "aho-corasick",
  "bytes",
  "compact_str",
  "dashmap",
  "gateway-ir",
  "gateway-proto",
  "http",
- "parking_lot",
  "regex",
  "serde",
  "serde_json",
  "thiserror",
- "tracing",
  "url",
  "uuid",
 ]
@@ -1297,7 +1292,6 @@ dependencies = [
  "gateway-store",
  "hex",
  "hkdf 0.12.4",
- "hmac 0.12.1",
  "http",
  "parking_lot",
  "rayon",
@@ -1331,17 +1325,14 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
- "tracing",
 ]
 
 [[package]]
 name = "gateway-store"
 version = "0.1.0"
 dependencies = [
- "aes-gcm 0.10.3",
  "arc-swap",
  "async-trait",
- "base64 0.22.1",
  "chrono",
  "compact_str",
  "dashmap",
@@ -1353,7 +1344,6 @@ dependencies = [
  "parking_lot",
  "redis",
  "rustls",
- "rustls-pki-types",
  "scheduler-proto",
  "serde",
  "serde_json",
@@ -1383,7 +1373,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "tracing",
  "vm2-jscompat",
  "zhconv",
 ]

@@ -60,11 +60,9 @@ impl SharedCodexKernelPaths {
 
 #[derive(Clone, Debug)]
 pub struct PerSlotCodexKernelPaths {
-    pub vm_dir: PathBuf,
     pub run_dir: PathBuf,
     pub sock_path: PathBuf,
     pub cfg_path: PathBuf,
-    pub limit_path: PathBuf,
     pub bin_marker_path: PathBuf,
     pub token_path: PathBuf,
     pub cred_path: PathBuf,
@@ -79,13 +77,11 @@ impl PerSlotCodexKernelPaths {
         Self {
             sock_path: run_dir.join("codex-kernel.sock"),
             cfg_path: run_dir.join("codex-kernel.json"),
-            limit_path: run_dir.join("codex-kernel.limit"),
             bin_marker_path: run_dir.join("codex-kernel.bin"),
             token_path: run_dir.join("internal.token"),
             cred_path: vm_dir.join("codex-credentials.json"),
             installation_id_path: run_dir.join("codex-installation-id"),
             log_path: run_dir.join("codex-kernel.log"),
-            vm_dir,
             run_dir,
         }
     }

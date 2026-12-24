@@ -28,7 +28,7 @@ use std::sync::Arc;
 use vm2_core::EnvMap;
 use vm2_core::role::RoleCell;
 use vm2_panel::handlers::proxies::{
-    EgressRunner, NodeList, PgProxyPersistence, ProxyNet, ProxyService, SharedSlots,
+    EgressRunner, NodeList, PgProxyPersistence, ProxyService, SharedSlots,
 };
 use vm2_slot::docker_engine::{Engine, UnixConnector};
 use vm2_slot::exit_control::{BootKind, ControlError, ExitAudit, SlotRecords};
@@ -694,32 +694,6 @@ impl HostEgress {
                 && ss::apply_clear_unschedulable(vm, by, now).is_ok()
         })
         .await;
-    }
-}
-
-/// The pre-PROBE answer of the proxy network routes.
-pub struct UnwiredProxyNet;
-
-fn unwired_net() -> Value {
-    json!({ "ok": false, "error": "proxy_probe_unwired" })
-}
-
-#[async_trait::async_trait]
-impl ProxyNet for UnwiredProxyNet {
-    async fn probe(&self, _svc: &ProxyService, _id: &str) -> Value {
-        unwired_net()
-    }
-    async fn probe_all(&self, _svc: &ProxyService) -> Value {
-        unwired_net()
-    }
-    async fn anthropic(&self, _svc: &ProxyService, _id: &str) -> Value {
-        unwired_net()
-    }
-    async fn geo(&self, _svc: &ProxyService, _id: &str, _force: bool) -> Value {
-        unwired_net()
-    }
-    async fn geo_all(&self, _svc: &ProxyService, _only_enabled: bool, _force: bool) -> Value {
-        unwired_net()
     }
 }
 

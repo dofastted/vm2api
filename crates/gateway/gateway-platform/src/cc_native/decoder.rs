@@ -60,9 +60,6 @@ pub struct ClaudeUpstreamEventDecoder {
     saw_error: bool,
 }
 
-/// Backward-compatible alias preserving the Phase 0 stub identifier.
-pub type CcUpstreamEventDecoder = ClaudeUpstreamEventDecoder;
-
 impl ClaudeUpstreamEventDecoder {
     pub fn set_cc_identity(
         &mut self,

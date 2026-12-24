@@ -1492,12 +1492,6 @@ impl ControlPlaneRuntime {
         );
     }
 
-    pub async fn begin_handover_demote(&self, timeout: Duration) {
-        let _ = self.stop_leader_jobs_for_handover();
-        let _ = self.wait_must_finish_jobs(timeout).await;
-        self.finish_handover_demote().await;
-    }
-
     pub async fn promote_to_leader(&self) -> Result<(), String> {
         self.role.set_overlap(true);
         self.role.set_role(Vm2Role::Leader);

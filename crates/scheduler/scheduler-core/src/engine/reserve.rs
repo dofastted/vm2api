@@ -154,10 +154,6 @@ fn available_capacity(node: &BackendNodeConfig, rt: &NodeRuntimeState) -> (u32, 
 }
 
 impl SchedulerEngine {
-    pub fn has_execution_board(&self) -> bool {
-        self.execution.get().is_some()
-    }
-
     /// Install once during gateway startup, before accepting any requests.
     pub fn install_execution_board(
         &self,

@@ -60,10 +60,7 @@ pub use placement::validate_re2_safe_pattern;
 pub use post::register_gemini_wire_tool_names;
 
 #[cfg(test)]
-use placement::{
-    compute_pool_operator_directive_mask, is_attached_system_prompt_envelope,
-    resolve_effective_placement,
-};
+use placement::{is_attached_system_prompt_envelope, resolve_effective_placement};
 #[cfg(test)]
 use waf_v2::{clean_tool_output_billing_leaks, is_technical_cursor_term};
 
@@ -174,46 +171,6 @@ impl GeminiWafPreSanitizer {
     ) -> Result<(), SanitizeError> {
         let cfg = self.resolve_effective_config(draft);
         placement::apply_step_b_with_config(draft, ctx, &cfg)
-    }
-
-    /// Step B.2 (C5): Standalone entry point for custom `replacement-rules` (kept for direct unit tests).
-    pub fn apply_replacement_rules(
-        &self,
-        draft: &mut AttemptDraft,
-        _ctx: &SlotContext,
-    ) -> Result<(), SanitizeError> {
-        let cfg = self.resolve_effective_config(draft);
-        let compiled = placement::compile_replacement_rules(&cfg.replacement_rules)?;
-        let op_mask = placement::compute_pool_operator_directive_mask(draft);
-        placement::apply_compiled_rules_to_directives(draft, &compiled, &op_mask)?;
-        placement::apply_compiled_rules_to_body_and_tools(draft, &compiled)
-    }
-
-    /// Step C (C5): Strip ANSI escapes & illegal `Cc` control chars, and promote validated
-    /// `>= 8192B` `data:image/*;base64,...` inline URLs in `User` text items to `FlatBlock::Media`.
-    pub fn apply_transport_hygiene_and_data_urls(
-        &self,
-        draft: &mut AttemptDraft,
-        min_b64_len: usize,
-    ) {
-        self.apply_transport_hygiene_and_data_urls_with_mode(
-            draft,
-            min_b64_len,
-            DataUrlMode::Attach,
-        );
-    }
-
-    fn apply_transport_hygiene_and_data_urls_with_mode(
-        &self,
-        draft: &mut AttemptDraft,
-        min_b64_len: usize,
-        data_url_mode: DataUrlMode,
-    ) {
-        transport::apply_transport_hygiene_and_data_urls_with_mode(
-            draft,
-            min_b64_len,
-            data_url_mode,
-        );
     }
 
     /// Step D (C5): Three-track WAF 429 v2 sanitization over `Leading` + `Anchored` + `Content` + `Tools`.

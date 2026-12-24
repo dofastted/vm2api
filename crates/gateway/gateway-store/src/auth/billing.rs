@@ -120,16 +120,6 @@ impl GatewayAuthStore {
         self.local_dirty_queue.len().max(self.pending_overlay.len())
     }
 
-    /// Spawn a background tokio task that periodically flushes dirty billing deltas.
-    pub fn spawn_billing_flusher(
-        self: &Arc<Self>,
-        interval: Duration,
-        batch_size: usize,
-    ) -> tokio::task::JoinHandle<()> {
-        let (_tx, rx) = tokio::sync::watch::channel(false);
-        self.spawn_billing_flusher_with_shutdown(interval, batch_size, rx)
-    }
-
     /// Spawn a background billing flusher task that exits cleanly when `shutdown` becomes `true`.
     pub fn spawn_billing_flusher_with_shutdown(
         self: &Arc<Self>,
@@ -684,19 +674,6 @@ impl GatewayAuthStore {
             .map(|(k, g)| (k.clone(), Some(g.clone())))
             .collect();
         self.reclaim_redis_inflight_items(&items, 0).await
-    }
-
-    /// Compatibility helper: pop and immediately ACK dirty billing deltas.
-    /// Production write-behind flusher uses [`claim_dirty_billing_entries`] + post-commit [`ack_claimed_billing_entries`].
-    pub async fn pop_dirty_billing_entries(
-        &self,
-        batch_size: usize,
-    ) -> (Vec<AccumulatedBillingDelta>, usize) {
-        let batch = self.claim_dirty_billing_entries(batch_size).await;
-        if !batch.redis_claims.is_empty() {
-            let _ = self.ack_claimed_billing_entries(&batch.redis_claims).await;
-        }
-        (batch.entries, batch.reclaimed)
     }
 
     pub(super) fn retire_local_overlay_ops_locked(
