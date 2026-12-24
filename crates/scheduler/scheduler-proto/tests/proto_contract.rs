@@ -822,6 +822,7 @@ fn three_pool_two_state_and_strategy_contract_serde() {
         (RestrictReason::KernelBusy, r#""kernel_busy""#),
         (RestrictReason::RateLimited429, r#""rate_limited_429""#),
         (RestrictReason::QuotaGateReached, r#""quota_gate_reached""#),
+        (RestrictReason::Quota7dExhausted, r#""quota_7d_exhausted""#),
         (
             RestrictReason::NewSessionsBlocked,
             r#""new_sessions_blocked""#,
