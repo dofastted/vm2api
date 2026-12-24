@@ -260,6 +260,11 @@ async fn legitimate_verdict_lifts_a_session_only_ban() {
 }
 
 #[tokio::test]
+async fn legitimate_verdict_lifts_a_reasoning_extraction_ban() {
+    e2e_gateway::refusal_guard_release::legitimate_verdict_lifts_a_reasoning_extraction_ban().await;
+}
+
+#[tokio::test]
 async fn a_repeated_refusal_within_the_dedup_window_stays() {
     e2e_gateway::refusal_guard_release::a_repeated_refusal_within_the_dedup_window_stays().await;
 }

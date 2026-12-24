@@ -674,6 +674,66 @@ pub(crate) async fn legitimate_verdicts_lift_interleaved_writes() {
     h.pg.cleanup().await;
 }
 
+/// One reasoning-extraction refusal already bans the device; a legitimate verdict lifts it.
+pub(crate) async fn legitimate_verdict_lifts_a_reasoning_extraction_ban() {
+    let Some(h) = Harness::open("banextract", "legitimate", 0.95).await else {
+        return;
+    };
+    let gate = h.gate();
+    let inbound = request(REFUSED);
+    let marker = Some("refusal:reasoning_extraction");
+    gate.record_upstream_400_refusal_or_session_ban(
+        &principal("author"),
+        "req-refused",
+        200,
+        None,
+        "",
+        marker,
+    )
+    .await
+    .expect("record ban");
+    let headers = device_headers("author");
+    gate.remember_upstream_refusal_body(&UpstreamRefusalRememberInput {
+        inbound_json: &inbound,
+        headers: &headers,
+        request_id: "req-refused",
+        http_status: 200,
+        error_code: None,
+        error_message: "",
+        stop_reason: marker,
+        device_trusted: true,
+        is_auto_mode_classifier: false,
+        platform: "claude",
+    })
+    .await
+    .expect("remember refusal");
+    h.wait_until_asked().await;
+    h.jev_off().await;
+    let kinds: Vec<String> = ban_rows(&h.pg.pool)
+        .await
+        .into_iter()
+        .map(|row| row.kind)
+        .collect();
+    assert_eq!(kinds, ["device", "session"]);
+    assert!(
+        blocked_on(&gate, &request(OTHER), "new-key", "author")
+            .await
+            .is_some(),
+        "the device is banned after one refusal"
+    );
+
+    h.answer();
+    assert_goes_through(&gate, &inbound, "author").await;
+    assert_goes_through(&gate, &request(OTHER), "author").await;
+    assert_eq!(
+        blocked_on(&gate, &request(OTHER), "new-key", "author").await,
+        None
+    );
+    assert_eq!(ban_rows(&h.pg.pool).await, vec![]);
+    assert_eq!(cooldown_rows(&h.pg.pool).await, vec![]);
+    h.pg.cleanup().await;
+}
+
 /// A key whose device id is not trusted is banned by session alone.
 pub(crate) async fn legitimate_verdict_lifts_a_session_only_ban() {
     let Some(h) = Harness::open("bansession", "legitimate", 0.95).await else {
