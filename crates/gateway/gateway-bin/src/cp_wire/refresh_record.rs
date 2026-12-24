@@ -113,41 +113,6 @@ pub fn pool_ipv6_enabled(svc: Option<&ProxyService>) -> bool {
     }
 }
 
-/// [`pool_ipv6_enabled`] for a hot path (the in-hop refresh of a request): an uncontended read
-/// refreshes the last value; while another task holds the pool, the last value read is used (the
-/// first read ever waits like [`pool_ipv6_enabled`]).
-pub struct Ipv6Flag {
-    svc: std::sync::Weak<ProxyService>,
-    /// 0 = never read, 1 = off, 2 = on.
-    last: std::sync::atomic::AtomicU8,
-}
-
-impl Ipv6Flag {
-    pub fn new(svc: &std::sync::Arc<ProxyService>) -> Self {
-        Self {
-            svc: std::sync::Arc::downgrade(svc),
-            last: std::sync::atomic::AtomicU8::new(0),
-        }
-    }
-
-    pub fn get(&self) -> bool {
-        use std::sync::atomic::Ordering;
-        let Some(svc) = self.svc.upgrade() else {
-            return false;
-        };
-        let on = match svc.ctl.try_lock() {
-            Ok(ctl) => ctl.pool.config.get("ipv6_enabled") == Some(&JsValue::Bool(true)),
-            Err(_) => match self.last.load(Ordering::Relaxed) {
-                1 => return false,
-                2 => return true,
-                _ => pool_ipv6_enabled(Some(&svc)),
-            },
-        };
-        self.last.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-        on
-    }
-}
-
 /// `normalizeDeadSlotReapConfig(routingConfig.dead_slot_reap)`.
 pub fn dead_slot_reap(routing: &Value) -> vm2_oauth::revocation::DeadSlotReapConfig {
     vm2_oauth::revocation::normalize_dead_slot_reap_config(routing.get("dead_slot_reap"))

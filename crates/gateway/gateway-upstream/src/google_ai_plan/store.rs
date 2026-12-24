@@ -317,16 +317,6 @@ impl GoogleAiPlanStore {
         self.host_proxy_cache.clear();
     }
 
-    /// Clears cached `gemini-host` `proxy_id` entries for one account or all accounts.
-    pub fn invalidate_host_proxy_cache(&self, env_id: Option<&str>) {
-        match env_id {
-            Some(id) => {
-                self.host_proxy_cache.remove(id);
-            }
-            None => self.host_proxy_cache.clear(),
-        }
-    }
-
     fn fleet_store(&self) -> Option<Arc<dyn FleetSnapshotStore>> {
         self.fleet_store.read().clone()
     }

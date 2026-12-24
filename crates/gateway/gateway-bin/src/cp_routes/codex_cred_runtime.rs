@@ -1,4 +1,4 @@
-//! Codex OAuth credential runtime (`SlotCredRuntime`), slot PATCH runtime (`SlotPatchRuntime`),
+//! Codex OAuth credential runtime (`SlotCredRuntime`),
 //! and persistent GPT model policy cache (`GptPolicyCache`) wired into the in-process Rust
 //! control plane.
 //!
@@ -36,15 +36,13 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
 use uuid::Uuid;
-use vm2_catalog::PolicyStore;
-use vm2_hostports::stores::{AfoBackendModeStore, ApplyOpts, SupplierTagStore};
+use vm2_hostports::stores::SupplierTagStore;
 use vm2_oauth::lifecycle::TrackerCall;
 use vm2_oauth::worker::EgressView;
 use vm2_panel::handlers::slots::credw::port::{
     CodexCredError, Grant, HelperError, ProfileEnsured, ProxyRefusal, ServiceOutcome,
     SlotCredRuntime,
 };
-use vm2_panel::handlers::slots::patch::SlotPatchRuntime;
 use vm2_panel::handlers::slots::summary::{
     normalize_openai_quota_policy, summarize_vm_with_routing,
 };
@@ -2897,128 +2895,6 @@ impl GatewaySlotCredRuntime {
             m.insert("refreshed".into(), json!(true));
         }
         Ok(out)
-    }
-}
-
-// ============================================================================
-// GatewaySlotPatchRuntime (`impl SlotPatchRuntime`)
-// ============================================================================
-
-pub struct GatewaySlotPatchRuntime {
-    pub routing: Arc<RoutingRuntime>,
-    pub policy_store: Arc<PolicyStore>,
-    pub gpt_policy: Arc<GptPolicyCache>,
-    pub afo: Arc<AfoBackendModeStore>,
-    pub supplier_tags: Arc<SupplierTagStore>,
-    pub gateway_store: Arc<gateway_store::GatewayStore>,
-    pub resync_wake: Option<Arc<Notify>>,
-}
-
-impl GatewaySlotPatchRuntime {
-    fn trigger_resync(&self, reason: &str) {
-        if let Some(ref wake) = self.resync_wake {
-            wake.notify_one();
-        }
-        let store = Arc::clone(&self.gateway_store);
-        let reason_s = reason.to_owned();
-        tokio::spawn(async move {
-            let prefixes = vm2_store::cache::topology_prefixes(&["vms", "scheduler_pools"]);
-            let _ = store
-                .cache
-                .invalidate_prefixes_async(&prefixes, Some(&reason_s))
-                .await;
-            store
-                .cache
-                .publish_invalidation(&prefixes, Some(&store.db))
-                .await;
-        });
-    }
-}
-
-#[async_trait]
-impl SlotPatchRuntime for GatewaySlotPatchRuntime {
-    fn routing(&self) -> Value {
-        (*self.routing.current()).clone()
-    }
-
-    fn account_limits_changed(&self, _vm: &Value) {
-        self.trigger_resync("slot_limits_changed");
-    }
-
-    fn resolve_model(&self, model: &str) -> Option<String> {
-        let needle = model.trim().to_ascii_lowercase();
-        if needle.is_empty() {
-            return None;
-        }
-        for id in self.policy_store.claude_catalog_ids() {
-            if id.eq_ignore_ascii_case(&needle) {
-                return Some(id);
-            }
-        }
-        for id in self.policy_store.gemini_catalog_ids() {
-            if id.eq_ignore_ascii_case(&needle) {
-                return Some(id);
-            }
-        }
-        self.gpt_policy
-            .catalog_ids()
-            .into_iter()
-            .find(|id| id.eq_ignore_ascii_case(&needle))
-    }
-
-    async fn sync_auth_scheme(&self, _vm: &Value, _scheme: &str) -> Result<(), String> {
-        Ok(())
-    }
-
-    async fn project_kernel_config(&self, _vm: &Value) -> bool {
-        false
-    }
-
-    async fn push_live_timezone(&self, _vm: &Value) {}
-
-    async fn timezone_from_exit(
-        &self,
-        _vm_id: &str,
-        _persist: bool,
-    ) -> Result<(String, bool), String> {
-        Err("proxy_timezone_unknown".to_owned())
-    }
-
-    async fn raise_memory(&self, _vm: &Value, _memory: &Value) -> Value {
-        json!({
-            "ok": false,
-            "code": "memory_raise_unavailable",
-            "message": "memory raise not configured",
-        })
-    }
-
-    fn proxy_row(&self, _proxy_id: &str) -> Option<Value> {
-        None
-    }
-
-    async fn rebind_exit(&self, _vm_id: &str, _proxy_id: Option<&str>) -> Result<(), String> {
-        Err("exit_rebind_unavailable".to_owned())
-    }
-
-    fn user_exists(&self, _id: &str) -> bool {
-        true
-    }
-
-    fn afo_config(&self) -> Value {
-        self.afo.get_config()
-    }
-
-    fn apply_supplier(&self, vm_id: &str, body: &Value, owner: Option<&str>) {
-        let opts = ApplyOpts {
-            fallback_owner: owner,
-            afo_mode: false,
-            default_source: None,
-        };
-        let _ = self.supplier_tags.apply_from_body("vm", vm_id, body, &opts);
-    }
-
-    fn scheduler_changed(&self) {
-        self.trigger_resync("slot_patch_scheduler_changed");
     }
 }
 

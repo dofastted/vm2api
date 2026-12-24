@@ -133,7 +133,6 @@ struct SessionTransport {
 enum TransportState {
     WebSocket { failures: u32 },
     Cooldown { since: Instant, duration: Duration },
-    Http,
 }
 
 impl SessionTransport {
@@ -206,12 +205,6 @@ impl CodexSessionTransportRecovery {
             }
             true
         })
-    }
-
-    pub fn disable_websocket(&self, key: &str) {
-        self.update_at(key, Instant::now(), |session| {
-            session.state = TransportState::Http;
-        });
     }
 
     pub fn websocket_succeeded(&self, key: &str) {

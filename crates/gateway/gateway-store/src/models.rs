@@ -1015,26 +1015,6 @@ impl VmRuntimeRecord {
                 || s.eq_ignore_ascii_case("unsupported")
         })
     }
-
-    /// Collect all model keys actively denied or cooling at `now_ms`.
-    pub fn denied_models_at(&self, now_ms: u64) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for (model, &until) in &self.model_denied_until {
-            if until > now_ms && !out.iter().any(|m| m.eq_ignore_ascii_case(model)) {
-                out.push(model.clone());
-            }
-        }
-        for (model, st) in &self.model_states {
-            let active = st.cooldown_until_ms.is_some_and(|u| u > now_ms)
-                || st.status.eq_ignore_ascii_case("denied")
-                || st.status.eq_ignore_ascii_case("model_denied")
-                || st.status.eq_ignore_ascii_case("unsupported");
-            if active && !out.iter().any(|m| m.eq_ignore_ascii_case(model)) {
-                out.push(model.clone());
-            }
-        }
-        out
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1073,26 +1053,6 @@ pub struct ApiEndpointRecord {
     /// Full alias -> ordered list of upstream target model names (`api_endpoint_models`).
     #[serde(default)]
     pub model_aliases: BTreeMap<String, Vec<String>>,
-}
-
-impl ApiEndpointRecord {
-    /// Returns `api_key_entries` if populated, or synthesizes a legacy single-key entry from
-    /// `api_key`/`proxy_url` for backward-compatible callers and tests.
-    pub fn effective_key_entries(&self) -> Vec<ApiEndpointKeyRecord> {
-        if !self.api_key_entries.is_empty() {
-            return self.api_key_entries.clone();
-        }
-        if self.api_key.is_empty() {
-            return Vec::new();
-        }
-        vec![ApiEndpointKeyRecord {
-            id: CompactString::const_new("legacy"),
-            api_key: self.api_key.clone(),
-            proxy_url: self.proxy_url.clone(),
-            disabled: false,
-            cooldown_until_ms: None,
-        }]
-    }
 }
 
 /// Resolve a credential-free egress exit identity for shared-IP `poison_tracker`.

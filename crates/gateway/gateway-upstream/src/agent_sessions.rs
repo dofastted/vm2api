@@ -323,16 +323,6 @@ pub fn rewrite_public_agent_session_in_place(value: &mut Value, public_session_i
     }
 }
 
-/// Functional wrapper returning a rewritten `serde_json::Value` with `public_session_id`.
-pub fn rewrite_public_agent_session_response(
-    value: &serde_json::Value,
-    public_session_id: &str,
-) -> serde_json::Value {
-    let mut cloned = value.clone();
-    rewrite_public_agent_session_in_place(&mut cloned, public_session_id);
-    cloned
-}
-
 #[derive(Clone, Debug)]
 pub struct AgentSessionDispatchRequest {
     pub request_id: CompactString,
@@ -474,19 +464,7 @@ impl AgentSessionClient {
             .await
     }
 
-    /// Dispatch `POST /internal/v1/agent/sessions` with an explicit optional `ClusterDirectLinkConfig`.
-    pub async fn dispatch_with_direct_link(
-        &self,
-        vm: &VmRuntimeRecord,
-        req: AgentSessionDispatchRequest,
-        direct_link: Option<&ClusterDirectLinkConfig>,
-    ) -> Result<AgentSessionDispatchResult, GatewayError> {
-        self.dispatch_with_direct_link_classified(vm, req, direct_link)
-            .await
-            .map_err(|e| e.error)
-    }
-
-    /// Classified variant of [`Self::dispatch_with_direct_link`], marking pre-send vs post-send
+    /// Direct-link dispatch that marks pre-send vs post-send
     /// dispatch failures so callers never replay an already-submitted Agent Session turn onto a
     /// different slot.
     pub async fn dispatch_with_direct_link_classified(

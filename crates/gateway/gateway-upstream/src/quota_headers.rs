@@ -30,12 +30,6 @@ impl CodexCreditsHeaders {
         self.unlimited || self.has_credits
     }
 
-    pub fn is_spendable_at(&self, now_ms: u64) -> bool {
-        self.is_spendable()
-            && self.fetched_at_ms > 0
-            && now_ms.saturating_sub(self.fetched_at_ms) <= scheduler_proto::CODEX_CREDITS_TTL_MS
-    }
-
     pub fn expires_at_ms(&self) -> Option<u64> {
         if self.is_spendable() && self.fetched_at_ms > 0 {
             Some(

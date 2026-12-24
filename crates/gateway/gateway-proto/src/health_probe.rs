@@ -360,15 +360,6 @@ impl HealthProbeConfig {
             match_cfg,
         }
     }
-
-    pub fn is_platform_enabled(&self, platform: &str) -> bool {
-        match platform {
-            "anthropic" => self.anthropic_enabled,
-            "openai" => self.openai_enabled,
-            "google" => self.google_enabled,
-            _ => false,
-        }
-    }
 }
 
 pub fn is_health_real_bypass(headers: &HeaderMap) -> bool {

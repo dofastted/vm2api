@@ -259,17 +259,6 @@ pub struct HostInputs<'a> {
     pub tags_on_change: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-/// Read `routing.json` (`resolveSlotRouting`): the file wins, the boot snapshot is the fallback.
-pub fn file_routing(path: PathBuf, fallback: Value) -> RoutingFn {
-    Arc::new(move || {
-        std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .filter(Value::is_object)
-            .unwrap_or_else(|| fallback.clone())
-    })
-}
-
 /// `saveRoutingConfig(doc)`: `JSON.stringify(doc, null, 2) + "\n"`, tmp + rename.
 pub fn write_routing(path: &Path, doc: &Value) -> Result<(), String> {
     let text = vm2_slot::jscompat_local::json::stringify_pretty(&from_serde(doc));

@@ -467,15 +467,6 @@ impl AnyUpstreamDecoder {
         matches!(self, Self::Gemini(_))
     }
 
-    pub fn vendor_wire_protocol(&self) -> gateway_ir::WireProtocol {
-        match self {
-            Self::Anthropic(_) => gateway_ir::WireProtocol::Anthropic,
-            Self::Responses(_) => gateway_ir::WireProtocol::OpenAiResponses,
-            Self::OpenAiChat(_) => gateway_ir::WireProtocol::OpenAiChat,
-            Self::Gemini(_) | Self::GoogleInteractions(_) => gateway_ir::WireProtocol::Gemini,
-        }
-    }
-
     // Keep the provider echo separate from the request tier used for pricing.
     pub fn responses_tier(&self) -> Option<CompactString> {
         match self {

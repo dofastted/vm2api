@@ -1228,11 +1228,6 @@ impl GatewayLogSink {
             .any(|entry| entry.should_emit.as_ref().is_none_or(|gate| gate(kind)))
     }
 
-    /// Number of Redis Pub/Sub commit hint batches dropped due to channel backpressure.
-    pub fn redis_hint_dropped_count(&self) -> usize {
-        self.counters.redis_hint_dropped.load(Ordering::Relaxed)
-    }
-
     fn emit_committed_batch(&self, ids: Vec<String>, row_ids: Vec<String>) {
         if ids.is_empty() && row_ids.is_empty() {
             return;
@@ -2081,13 +2076,6 @@ impl GatewayLogSink {
             errors: self.counters.errors.load(Ordering::Relaxed),
             inflight: self.inflight.len(),
         }
-    }
-
-    pub fn inflight_snapshot(&self) -> Vec<InflightMeta> {
-        self.inflight
-            .iter()
-            .map(|e| e.value().meta.clone())
-            .collect()
     }
 
     pub fn panel_inflight(&self) -> Vec<serde_json::Value> {
