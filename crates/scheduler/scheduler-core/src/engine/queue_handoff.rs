@@ -375,7 +375,9 @@ impl SchedulerEngine {
             else {
                 continue;
             };
-            if !rt.fast.has_room_fast(node.capacity.sticky_overflow) {
+            if !rt.fast.has_room_fast(node.capacity.sticky_overflow)
+                || rt.fast.is_fast_blocked_at(now)
+            {
                 continue;
             }
             let (cls, metrics) = admission::classify_node(
@@ -495,6 +497,9 @@ impl SchedulerEngine {
         queue: &crate::pool_queue::PoolAdmissionQueue,
     ) -> usize {
         let now = self.now_ms();
+        if rt.fast.is_fast_blocked_at(now) {
+            return 0;
+        }
         let mut skipped: Vec<AdmissionTicket> = Vec::new();
         let mut handed_off = 0usize;
 

@@ -2553,6 +2553,103 @@ pub(super) async fn gemini_model_capacity_exhausted_fails_over_without_ban_and_s
     );
     assert!(gate2.bans.lock().unwrap().is_empty());
 
+    // Missing finishReason at EOF maps to different pre-commit codes in the two collectors.
+    let truncated_hits = Arc::new(AtomicUsize::new(0));
+    let count = truncated_hits.clone();
+    let (truncated_url, truncated_server) = spawn_qa_mock_server(move |req| {
+        let count = count.clone();
+        async move {
+            if req.uri().path().ends_with("/cancel") {
+                return http::Response::new(http_body_util::Full::new(Bytes::from_static(
+                    br#"{"cancelled":true}"#,
+                )));
+            }
+            if req.uri().path().ends_with("/messages") {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+            http::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(http_body_util::Full::new(Bytes::new()))
+                .unwrap()
+        }
+    })
+    .await;
+    for method in ["streamGenerateContent", "generateContent"] {
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        let mut config = eng2.config_snapshot().raw.clone();
+        for node in &config.nodes {
+            config
+                .gemini_turn_bindings
+                .insert(node.node_key.clone(), Default::default());
+        }
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: "truncated".into(),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: config,
+            ..Default::default()
+        });
+        for node in engine.live_snapshot().nodes {
+            engine.observe_health(scheduler_proto::HealthObserveRequest {
+                node_key: node.node_key,
+                source: "model_test".into(),
+                http_status: Some(200),
+                ..Default::default()
+            });
+        }
+        let fleet = Arc::new(VmFleetStore {
+            routing: fleet2.routing.clone(),
+            vms: vec![
+                make_vm("genv-a", &truncated_url),
+                make_vm("genv-b", &truncated_url),
+                make_vm("genv-c", &url_c),
+            ],
+        });
+        let runner = FailoverRunner::new(
+            engine,
+            Arc::new(QaTestAuthStore),
+            fleet.clone(),
+            Arc::new(QaTestLogSink),
+            gate2.clone(),
+            Arc::new(crate::crag_uds::CragUdsClient::new(
+                "/virtual".into(),
+                fleet,
+                Arc::new(StubLicense),
+            )),
+            Arc::new(crate::api_direct::ApiDirectClient::default()),
+        );
+        let path = format!("/v1beta/models/gemini-2.5-pro:{method}");
+        let result = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: method.into(),
+                endpoint_kind: InboundEndpointKind::Gemini {
+                    path_and_query: path.clone(),
+                },
+                method: "POST".to_owned(),
+                path,
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from_static(
+                    br#"{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}"#,
+                ),
+                api_key: ApiKeyAuthRecord {
+                    id: "ak-truncated".into(),
+                    status: "active".into(),
+                    ..Default::default()
+                },
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(hits_c.load(Ordering::SeqCst), 0, "{method}");
+        assert_eq!(truncated_hits.swap(0, Ordering::SeqCst), 2, "{method}");
+        assert!(
+            matches!(result, UnifiedExecutionOutcome::Immediate(resp) if resp.status == StatusCode::BAD_GATEWAY)
+        );
+    }
+    truncated_server.abort();
+
     srv_a.abort();
     srv_b.abort();
     srv_c.abort();
@@ -3572,6 +3669,56 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                 "forged inbound gateway_policy must not reach the kernel"
             );
         }
+    }
+
+    // Only five seconds remain after a real first-byte timeout. No second attempt is viable.
+    {
+        *slot_a_mode.lock().unwrap() = SlotAMode::FirstByteTimeout504;
+        hits.lock().unwrap().clear();
+        let mut bindings = BTreeMap::new();
+        bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+        bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
+        let (runner, engine, _, _, attempts) = build_runner(bindings, true);
+        let ctx = make_gem_req("fb-budget", "sess-fb-budget", false);
+        let started = Instant::now() - Duration::from_secs(20);
+        let mut cancel = ClientCancelDropGuard::new(
+            engine.clone(),
+            runner.log_sink().clone(),
+            None,
+            &ctx,
+            started,
+        );
+        let out = Box::pin(runner.execute_unified_inner(
+            ctx.into(),
+            started,
+            None,
+            Some(Instant::now() + Duration::from_secs(5)),
+            None,
+            None,
+            None,
+            false,
+            cancel.state_mut(),
+        ))
+        .await
+        .unwrap();
+        cancel.disarm();
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("expected the original timeout");
+        };
+        assert_eq!(engine.node_inflight("gemini_env:genv-a"), 0);
+        assert_eq!(engine.node_inflight("gemini_env:genv-b"), 0);
+        let paths = hits.lock().unwrap().clone();
+        assert_eq!(
+            paths.iter().filter(|p| p.ends_with("/messages")).count(),
+            1,
+            "{paths:?}"
+        );
+        let rows = attempts.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].error_code.as_deref(), Some("first_byte_timeout"));
+        assert_eq!(rows[0].action.as_deref(), Some("stop"));
+        assert!(engine.gemini_recheck_model("gemini_env:genv-b").is_none());
+        assert_eq!(resp.status, StatusCode::GATEWAY_TIMEOUT);
     }
 
     // 2c) Single account: the client gets the real cause, `504 first_byte_timeout`, not a

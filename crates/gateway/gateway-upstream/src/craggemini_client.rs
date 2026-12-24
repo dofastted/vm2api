@@ -746,6 +746,19 @@ impl CragGeminiClient {
                     .as_ref()
                     .is_ok_and(|response| matches!(response.status.as_u16(), 408 | 502 | 504))
             {
+                // Legacy account IDs can be email addresses. Transport errors may include URLs.
+                let env_hash =
+                    extract_target_env_id(vm, &outbound.endpoint_path, &outbound.headers)
+                        .as_deref()
+                        .map(digest);
+                tracing::warn!(
+                    target: "gemini_submission_uncertain",
+                    request_id = %request_id,
+                    env_hash = ?env_hash,
+                    upstream_status = result.as_ref().ok().map(|resp| resp.status.as_u16()),
+                    transport_error = result.is_err(),
+                    "craggemini submission uncertain; aborting turn for failover"
+                );
                 if let Some(guard) = turn.take() {
                     guard.abort_for_failover().await;
                 }

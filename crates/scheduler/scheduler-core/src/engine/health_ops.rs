@@ -172,6 +172,7 @@ impl SchedulerEngine {
             .health_tracker
             .observe_request(&req, &snap.raw, &self.delta_ring, now);
         let host = self.uses_gemini_model_test(&req.node_key);
+        let mut recovered = false;
         // `accepted` counts state transitions. A repeated 200 in the same
         // millisecond is still a completed test of this credential generation.
         if host
@@ -179,7 +180,34 @@ impl SchedulerEngine {
             && req.source == "model_test"
             && let Some(rt) = self.nodes.get(&req.node_key)
         {
-            rt.inner.lock().gemini_recheck = None;
+            let mut st = rt.inner.lock();
+            st.gemini_recheck = None;
+            if req.http_status == Some(200)
+                && (resp.accepted > 0 || req.observed_at_ms.is_none())
+                && let Some(model) = req.raw_json.as_ref().and_then(|raw| raw["model"].as_str())
+                && !model.is_empty()
+            {
+                // Only the tested model and its reported bucket have fresh evidence.
+                let group = req
+                    .quota_scope_id
+                    .as_deref()
+                    .filter(|_| req.quota_scope_kind.as_deref() == Some("quota_group"));
+                for scope in crate::admission::applicable_cooldown_scopes(&model.into(), group) {
+                    if st.model_cooldowns.remove(&scope).is_some() {
+                        self.delta_ring.record_penalty_delete(
+                            scheduler_proto::PenaltyDeleteKeyDto {
+                                codex_grant: req.codex_grant.clone(),
+                                node_key: req.node_key.clone(),
+                                model_scope: scope,
+                            },
+                        );
+                        recovered = true;
+                    }
+                }
+                if recovered {
+                    st.sync_fast(&rt.fast);
+                }
+            }
         }
         if (resp.mode == CredentialHealthMode::Enforce || host) && resp.accepted > 0 {
             if let Some(v) = self.health_tracker.verdict_for(req.node_key.as_str(), now) {
@@ -187,6 +215,10 @@ impl SchedulerEngine {
                     self.apply_health_verdict_to_node(req.node_key.as_str(), &v);
                 }
             }
+        }
+        drop(_guard);
+        if recovered {
+            self.try_handoff_for_node(&req.node_key);
         }
         resp
     }
@@ -255,6 +287,24 @@ impl SchedulerEngine {
         now: u64,
     ) -> FailureVerdict {
         if self.health_tracker.uses_gemini_model_test(&lease.node_key) {
+            // Order penalty writes with model-test recovery for this credential.
+            let _guard = self.health_tracker.lock_codex(&lease.node_key);
+            let eff_class = health::infer_error_class(failure);
+            if matches!(
+                eff_class,
+                ErrorClass::QuotaExhausted | ErrorClass::RateLimit429 | ErrorClass::Overloaded529
+            ) {
+                health::apply_gemini_host_scoped_cooldown(
+                    lease,
+                    failure,
+                    eff_class,
+                    Some(snap),
+                    &self.nodes,
+                    &self.delta_ring,
+                    &self.events,
+                    now,
+                );
+            }
             if failure.http_status != 400 && !lease.is_ephemeral_probe {
                 if let Some(rt) = self.nodes.get(&lease.node_key) {
                     let mut st = rt.inner.lock();

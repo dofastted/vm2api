@@ -191,7 +191,42 @@ impl SchedulerEngine {
             now,
         )
         .map_or(0, |cd| cd.until_ms);
-        let until = st.node_cooldown_until_ms.max(model_until);
+        let group_keys = admission::applicable_gemini_group_keys(model_group, quota_group);
+        let group_until = group_keys
+            .iter()
+            .filter_map(|&gk| st.model_group_cooldowns.get(gk))
+            .map(|mc| mc.until_ms)
+            .max()
+            .unwrap_or(0);
+        let gemini_health_until = st
+            .gemini_health
+            .as_ref()
+            .map(|health| {
+                health
+                    .groups
+                    .iter()
+                    .filter(|f| match &f.scope {
+                        credential_health::Scope::QuotaGroup(group) => {
+                            group_keys.contains(&group.as_str())
+                        }
+                        credential_health::Scope::Model(m) => model == m,
+                        credential_health::Scope::Account => false,
+                    })
+                    .filter_map(|f| match f.recovery {
+                        credential_health::Recovery::Probe { next_probe_at_ms } => {
+                            Some(next_probe_at_ms)
+                        }
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        let until = st
+            .node_cooldown_until_ms
+            .max(model_until)
+            .max(group_until)
+            .max(gemini_health_until);
         (until > now).then_some(until)
     }
 

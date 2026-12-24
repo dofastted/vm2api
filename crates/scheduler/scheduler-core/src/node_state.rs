@@ -244,6 +244,16 @@ impl AtomicNodeFast {
             && u32::from(in_f) + u32::from(ext) < u32::from(eff_max).saturating_add(overflow)
     }
 
+    /// Lock-free O(1) check: `true` when authoritative fast-path state (`FLAG_COLD_INSPECT` clear)
+    /// indicates this node is hard-unavailable or currently in a node-level cooldown.
+    #[inline]
+    pub fn is_fast_blocked_at(&self, now_ms: u64) -> bool {
+        let (_, _, _, flags) = self.load_packed();
+        (flags & FLAG_COLD_INSPECT) == 0
+            && ((flags & HARD_UNAVAIL_FLAGS) != 0
+                || self.node_cooldown_until_ms.load(Ordering::Acquire) > now_ms)
+    }
+
     #[inline]
     pub fn live_quota_reset_7d_at_ms(&self) -> Option<u64> {
         let ms = self.quota_reset_7d_at_ms.load(Ordering::Acquire);
