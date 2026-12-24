@@ -424,7 +424,7 @@ function ConnectionDetails({
         <span className='text-[10px] transition-transform group-open:rotate-90'>
           ▸
         </span>
-        连接详情
+        <span className='max-md:shrink-0'>连接详情</span>
         {summary ? (
           <span className='truncate text-muted-foreground/80'>· {summary}</span>
         ) : loading ? (
