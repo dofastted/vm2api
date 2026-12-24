@@ -1373,6 +1373,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
  "vm2-jscompat",
  "zhconv",
 ]
