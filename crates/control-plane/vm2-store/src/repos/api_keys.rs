@@ -497,60 +497,6 @@ fn advisory_pool_ref(r: &ApiKeyRecord) -> Option<String> {
     }
 }
 
-const RECORD_USAGE_SQL: &str = "
-  UPDATE api_keys SET
-    requests = COALESCE(requests, 0) + $1,
-    quota_requests_used = COALESCE(quota_requests_used, 0) + $2,
-    tokens_in = COALESCE(tokens_in, 0) + $3,
-    tokens_out = COALESCE(tokens_out, 0) + $4,
-    cache_read_tokens = COALESCE(cache_read_tokens, 0) + $5,
-    cache_creation_tokens = COALESCE(cache_creation_tokens, 0) + $6,
-    quota_used = COALESCE(quota_used, 0) + $7,
-    usage_5h = CASE
-      WHEN window_5h_start IS NULL OR window_5h_start = ''
-        OR (EXTRACT(EPOCH FROM (($8::text)::timestamptz - NULLIF(window_5h_start, '')::timestamptz)) * 1000) >= 18000000
-      THEN $7
-      ELSE COALESCE(usage_5h, 0) + $7
-    END,
-    window_5h_start = CASE
-      WHEN window_5h_start IS NULL OR window_5h_start = ''
-        OR (EXTRACT(EPOCH FROM (($8::text)::timestamptz - NULLIF(window_5h_start, '')::timestamptz)) * 1000) >= 18000000
-      THEN $8::text
-      ELSE window_5h_start
-    END,
-    usage_1d = CASE
-      WHEN window_1d_start IS NULL OR window_1d_start = ''
-        OR (EXTRACT(EPOCH FROM (($8::text)::timestamptz - NULLIF(window_1d_start, '')::timestamptz)) * 1000) >= 86400000
-      THEN $7
-      ELSE COALESCE(usage_1d, 0) + $7
-    END,
-    window_1d_start = CASE
-      WHEN window_1d_start IS NULL OR window_1d_start = ''
-        OR (EXTRACT(EPOCH FROM (($8::text)::timestamptz - NULLIF(window_1d_start, '')::timestamptz)) * 1000) >= 86400000
-      THEN $8::text
-      ELSE window_1d_start
-    END,
-    usage_7d = CASE
-      WHEN window_7d_start IS NULL OR window_7d_start = ''
-        OR (EXTRACT(EPOCH FROM (($8::text)::timestamptz - NULLIF(window_7d_start, '')::timestamptz)) * 1000) >= 604800000
-      THEN $7
-      ELSE COALESCE(usage_7d, 0) + $7
-    END,
-    window_7d_start = CASE
-      WHEN window_7d_start IS NULL OR window_7d_start = ''
-        OR (EXTRACT(EPOCH FROM (($8::text)::timestamptz - NULLIF(window_7d_start, '')::timestamptz)) * 1000) >= 604800000
-      THEN $8::text
-      ELSE window_7d_start
-    END,
-    last_used_at = CASE
-      WHEN last_used_at IS NULL OR $8::text > last_used_at THEN $8::text
-      ELSE last_used_at
-    END,
-    updated_at = $8::text
-  WHERE id = $9 AND deleted_at IS NULL
-  RETURNING *
-";
-
 const APPLY_USAGE_BATCH_SQL: &str = "
       UPDATE api_keys AS k
       SET
@@ -1489,53 +1435,6 @@ impl ApiKeysRepo {
         )
         .await?
         .get::<_, i32>(0) as i64)
-    }
-
-    /// `recordUsageAsync`: one atomic UPDATE (window roll-over computed in SQL).
-    pub async fn record_usage(&self, id: &str, d: &UsageDelta) -> Result<Option<ApiKeyRecord>> {
-        let now = self.store.now_iso();
-        let c = self.store.db().write().await?;
-        let row = c
-            .query_opt(
-                RECORD_USAGE_SQL,
-                &[
-                    &round_i64(d.requests),
-                    &round_i64(d.quota_requests_used),
-                    &round_i64(d.tokens_in),
-                    &round_i64(d.tokens_out),
-                    &round_i64(d.cache_read_tokens),
-                    &round_i64(d.cache_creation_tokens),
-                    &finite_or_zero(d.cost),
-                    &now,
-                    &id,
-                ],
-            )
-            .await?;
-        // Routine usage (`api_keys:usage`) deliberately leaves auth caches alone.
-        row.as_ref().map(ApiKeyRecord::from_row).transpose()
-    }
-
-    /// `markQuotaExhausted`: only `active` → `quota_exhausted`.
-    pub async fn mark_quota_exhausted(&self, id: &str) -> Result<Option<ApiKeyRecord>> {
-        let now = self.store.now_iso();
-        let c = self.store.db().write().await?;
-        let row = c
-            .query_opt(
-                "UPDATE api_keys SET status = 'quota_exhausted', updated_at = $1::text \
-                 WHERE id = $2 AND status = 'active' AND deleted_at IS NULL RETURNING *",
-                &[&now, &id],
-            )
-            .await?;
-        drop(c);
-        match row {
-            Some(r) => {
-                self.store
-                    .cache()
-                    .invalidate(Invalidation::prefixes([crate::cache::APIKEY_PREFIX]));
-                Ok(Some(ApiKeyRecord::from_row(&r)?))
-            }
-            None => self.get_by_id(id).await,
-        }
     }
 
     /// After a usage write-back (`flushPendingUsage`, `admin/api-keys.mjs:1965`): keys whose quota

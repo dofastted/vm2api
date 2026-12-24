@@ -53,60 +53,6 @@ where
 
 // ------------------------------------------------------------------ billing
 
-/// API-key usage write-back (Node's BillingCache dirty set without Redis): request handlers add
-/// deltas, the flusher writes them with one `UPDATE … FROM UNNEST` per batch and refreshes the
-/// auth cache from the returned rows. Never drops usage (failed batches are restored).
-#[derive(Clone)]
-pub struct BillingFlusher {
-    store: Store,
-    acc: Arc<KeyUsageAccumulator>,
-}
-
-impl BillingFlusher {
-    pub fn new(store: Store) -> Self {
-        Self {
-            store,
-            acc: Arc::new(KeyUsageAccumulator::default()),
-        }
-    }
-
-    pub fn record(&self, key_id: &str, delta: &UsageDelta) {
-        self.acc.add(key_id, delta);
-    }
-
-    pub fn pending(&self) -> usize {
-        self.acc.len()
-    }
-
-    /// Per-key usage not yet in the database (queued + being written): Node's `_pendingUsage`,
-    /// which `_overlayDbRecord` adds to a key row read from the database.
-    pub fn pending_usage(&self) -> HashMap<String, UsageDelta> {
-        self.acc.pending()
-    }
-
-    /// Drain everything queued (batches of 200). Returns rows written.
-    pub async fn flush(&self) -> Result<usize> {
-        let repo = self.store.api_keys();
-        let mut total = 0;
-        while !self.acc.is_empty() {
-            total += self.acc.flush(&repo, USAGE_FLUSH_BATCH_SIZE).await?;
-        }
-        Ok(total)
-    }
-
-    pub fn spawn(&self, every: Duration) -> (JoinHandle<()>, watch::Sender<bool>) {
-        let me = self.clone();
-        spawn_loop(every, move || {
-            let me = me.clone();
-            async move {
-                if let Err(e) = me.flush().await {
-                    tracing::warn!("billing flush failed: {e}");
-                }
-            }
-        })
-    }
-}
-
 // ------------------------------------------------------------------ quota
 
 #[derive(Default)]

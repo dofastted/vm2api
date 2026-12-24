@@ -1,9 +1,8 @@
-//! The texts Node ships inside jev-intercept.mjs / policy-shadow-hajimi.mjs: the builtin question
+//! The texts Node ships inside jev-intercept.mjs: the builtin question
 //! bank (`POLICY_QUESTION_BANK`, :235), the default safety sentence (`SAFETY_INSTRUCTION`, :173), the
 //! legacy wordings that are upgraded in place (`LEGACY_SAFETY_INSTRUCTIONS` :199,
 //! `LEGACY_BUILTIN_INSTRUCTIONS` :208), the tool-evidence question (:1371), the window notice
-//! (:1409), the legacy hard-rule upgrades (`LEGACY_BUILTIN_RULE_SOURCES` :179) and the Hajimi
-//! system prompt (policy-shadow-hajimi.mjs:30).
+//! (:1409) and the legacy hard-rule upgrades (`LEGACY_BUILTIN_RULE_SOURCES` :179).
 //!
 //! None of these texts is compiled into this crate: they are loaded at runtime with
 //! [`JevBuiltins::from_value`] from a JSON file the deployment provides (the export script is
@@ -49,8 +48,6 @@ pub struct JevBuiltins {
     pub hard_rules: Vec<HardRule>,
     /// `LEGACY_BUILTIN_RULE_SOURCES`: saved source → `{ category, source }` it upgrades to.
     pub legacy_rule_sources: Vec<(JsString, HardRule)>,
-    /// policy-shadow-hajimi.mjs `SYSTEM_PROMPT` (lines joined with `\n`).
-    pub hajimi_system_prompt: JsString,
     /// `process.env.VM2_POLICY_MODE` (read once at startup; Node reads it on every normalization).
     pub policy_mode_env: Option<JsString>,
 }
@@ -77,7 +74,6 @@ impl JevBuiltins {
     ///   "safety_instruction": "…", "tool_evidence_instruction": "…", "window_notice": "…\n",
     ///   "legacy_instructions": { "<id>": ["…"] },
     ///   "legacy_rule_sources": [["<old source>", { "category", "source" }]],
-    ///   "hajimi_system_prompt": "…",
     ///   "source_instruction": "…", "hard_rules": [{ "category", "source" }] }
     /// ```
     ///
@@ -144,10 +140,6 @@ impl JevBuiltins {
             source_instruction,
             hard_rules,
             legacy_rule_sources,
-            hajimi_system_prompt: v
-                .get_str("hajimi_system_prompt")
-                .map(<[u16]>::to_vec)
-                .unwrap_or_default(),
             policy_mode_env: None,
         })
     }
@@ -170,7 +162,6 @@ impl JevBuiltins {
             source_instruction: w(POLICY_SOURCE_INSTRUCTION),
             hard_rules: builtin_hard_rules(),
             legacy_rule_sources: Vec::new(),
-            hajimi_system_prompt: Vec::new(),
             policy_mode_env: std::env::var("VM2_POLICY_MODE").ok().map(|s| w(&s)),
         }
     }
@@ -223,7 +214,7 @@ impl JevBuiltins {
     }
 
     /// Why this set is not the bank exported from the Node source (empty = looks real): too few
-    /// questions / hard rules, no Hajimi prompt, vm2d's built-in fallback sentence, or the `SYN-`
+    /// questions / hard rules, vm2d's built-in fallback sentence, or the `SYN-`
     /// marker of the golden / stand-in sets. A deployment check (vm2d refuses to start on a
     /// non-empty answer unless `VM2D_JEV_ALLOW_SYNTHETIC=1`; the release stage runs the same rules
     /// in scheduler/release/vm2rust_remote.py `JEV_CHECK_PY`). Never returns any text of the set.
@@ -235,14 +226,7 @@ impl JevBuiltins {
         if self.hard_rules.len() < MIN_REAL_HARD_RULES {
             out.push("too_few_hard_rules");
         }
-        if self.hajimi_system_prompt.is_empty() {
-            out.push("no_hajimi_prompt");
-        }
-        let mut texts = vec![
-            &self.safety_instruction,
-            &self.tool_evidence_instruction,
-            &self.hajimi_system_prompt,
-        ];
+        let mut texts = vec![&self.safety_instruction, &self.tool_evidence_instruction];
         texts.extend(self.questions.iter().map(|q| &q.instructions));
         if texts.iter().any(|t| **t == w(FALLBACK_SAFETY_SENTENCE)) {
             out.push("fallback_sentence");

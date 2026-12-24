@@ -14,7 +14,6 @@
 
 pub mod bridge;
 pub mod capacity;
-pub mod catalog;
 pub mod common;
 pub mod guards;
 pub mod health;
