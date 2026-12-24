@@ -663,6 +663,41 @@ async fn a_queued_failure_never_lands_on_a_rebound_slot_or_a_new_credential() {
 }
 
 #[tokio::test]
+async fn a_cached_failure_of_the_replaced_credential_is_read_again() {
+    let mut vm = restarted_claude();
+    vm["claude"]["has_refresh"] = json!(false);
+    vm["claude"]["refreshed_at"] = json!(js::iso_from_ms(NOW - 50));
+    for (status, message) in [
+        (403, ORG_DENIED),
+        (401, "OAuth access token has been revoked."),
+    ] {
+        let host = FakeHost::with(std::slice::from_ref(&vm));
+        let cache = cache();
+        cache
+            .load(
+                "acct-cl",
+                || async {
+                    Fetched {
+                        result: json!({
+                            "ok": false, "usage_status": status, "usage_error": message
+                        }),
+                        meta: Some(FetchMeta {
+                            started_at: Some(NOW - 100),
+                            reset_generations: None,
+                        }),
+                    }
+                },
+                false,
+                true,
+            )
+            .await;
+        let result = build_probe_one(&host, &FakePorts, &cache, "vm-cl", false, true).await;
+        assert_eq!(result["data"]["ok"], true, "{status} {result}");
+        assert!(host.vm("vm-cl").unwrap()["unschedulable"].is_null());
+    }
+}
+
+#[tokio::test]
 async fn identity_completed_during_the_read_is_the_same_account() {
     for entry in ENTRIES {
         for (field, value) in [("account_uuid", "acct-cl"), ("org_uuid", "org-cl")] {

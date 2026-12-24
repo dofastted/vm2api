@@ -729,9 +729,17 @@ pub async fn build_probe_one(
         cache.clear(Some(&account_id));
         run_probe(true, host.exec(fresh_vm))
     };
+    // A cached or joined failure can belong to the credential this one replaced.
+    let replaced = fetched
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.started_at)
+        .zip(s(js::get(claude, "refreshed_at")).and_then(|at| js::date_parse(&at)))
+        .is_some_and(|(read, refreshed)| read < refreshed);
     if !skip_hop
-        && usage_credential_failure(&fetched.result)
-        && pre.as_ref().is_some_and(|b| did_rotate(host, id, b))
+        && (replaced && host.org_disabled(&fetched.result)
+            || usage_credential_failure(&fetched.result)
+                && (replaced || pre.as_ref().is_some_and(|b| did_rotate(host, id, b))))
     {
         read_with = host.vm(id).unwrap_or_else(|| vm.clone());
         fetched = reprobe(&read_with).await;
