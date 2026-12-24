@@ -509,16 +509,20 @@ pub fn classify_vm_for_platform(v: &Value, day_start_ms: f64) -> VmClass {
 /// The host list supplies identity. Eligibility comes from the same live node as the panel.
 pub fn classify_gemini_env(env: &Value, live: &Value) -> VmClass {
     let health = &live["health_verdict"]["gemini"];
-    let reauth = health["status"] == "reauth_required";
-    let available = health.is_object()
+    // Retired API key environments are off on purpose, never an account to recover.
+    let retired = env["auth_method"] == "api_key";
+    let reauth = !retired && health["status"] == "reauth_required";
+    let available = !retired
+        && health.is_object()
         && live["schedulable"] == true
         && live["availability_state"] == "available";
     let auth = env
         .get("auth_state")
         .or_else(|| env.pointer("/account/auth_state"));
-    let off = !reauth
-        && (auth.and_then(Value::as_str) == Some("disabled")
-            || str_list_has(live.get("unavailable_reasons"), "disabled"));
+    let off = retired
+        || !reauth
+            && (auth.and_then(Value::as_str) == Some("disabled")
+                || str_list_has(live.get("unavailable_reasons"), "disabled"));
     // A missing snapshot or initialization must never produce a credential failure alert.
     let limited = !reauth
         && !off
@@ -565,6 +569,11 @@ fn gemini_notifications_follow_live_admission_over_host_metadata() {
     node["availability_state"] = json!("available");
     node["schedulable"] = json!(true);
     assert!(classify_gemini_env(&json!({"healthy":false, "quota_exhausted":true}), &node).is_valid);
+    // A retired API key environment is off, never an account to recover.
+    node["health_verdict"]["gemini"]["status"] = json!("reauth_required");
+    let retired = classify_gemini_env(&json!({"auth_method":"api_key"}), &node);
+    assert!(retired.is_off);
+    assert!(!retired.is_valid && !retired.is_limited && !retired.is_invalid);
 }
 
 fn empty_platform_counts() -> Map<String, Value> {

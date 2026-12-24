@@ -314,21 +314,22 @@ export function geminiHostBlocker(
   return null
 }
 
+const API_KEY_RETIRED_LABEL = '已停用，请改用 API 渠道'
+
 export function geminiAuthorizationLabel(environment: Authorization): string {
-  const apiKey = environment.auth_method === 'api_key'
+  if (environment.auth_method === 'api_key') return API_KEY_RETIRED_LABEL
   switch (environment.auth_state) {
     case 'disabled':
       return '已停用'
     case 'reauth_required':
-      return apiKey ? '需要重新配置 API Key' : '需要重新授权'
+      return '需要重新授权'
     case 'authorizing':
-      return apiKey ? '等待配置 API Key' : '等待 Google 授权'
+      return '等待 Google 授权'
     case 'authorized':
-      if (apiKey) return '已配置 API Key'
       if (environment.oauth_imported) return '已导入 OAuth 凭证'
       return '已完成官方 Google 授权'
     default:
-      return apiKey ? '未配置 API Key' : '未授权'
+      return '未授权'
   }
 }
 
@@ -1554,7 +1555,9 @@ export function geminiAccountStatus(
   const restrictReason =
     environment.restriction?.text ?? reasonLabel(health?.reason)
   const runtimeFault = reasonLabel(health?.runtime_fault)
+  const retired = environment.auth_method === 'api_key'
   const blocker =
+    (retired ? API_KEY_RETIRED_LABEL : null) ??
     runtimeFault ??
     reasonLabel(environment.unschedulable_reason) ??
     reasonLabel(health?.reason) ??
@@ -1562,7 +1565,9 @@ export function geminiAccountStatus(
     null
   const inference = inferenceTone(environment)
   let tone: StatusTone = authorization
-  if (environment.operator_disabled) {
+  if (retired) {
+    tone = { key: 'off', cls: 'off', text: API_KEY_RETIRED_LABEL }
+  } else if (environment.operator_disabled) {
     tone = { key: 'off', cls: 'off', text: '调度关' }
   } else if (health?.status === 'reauth_required') {
     tone = { key: 'reauth_required', cls: 'bad', text: '需重新登录' }
