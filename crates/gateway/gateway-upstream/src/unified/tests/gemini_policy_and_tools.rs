@@ -2423,7 +2423,7 @@ pub(super) async fn gemini_model_capacity_exhausted_fails_over_without_ban_and_s
 
     // Case 2: genv-a + genv-b return 429 MODEL_CAPACITY_EXHAUSTED (no fallback pool):
     // must stop after 2 nodes without probing genv-c and return the generic pool 429
-    // (`pool_rate_limited` + Retry-After, dev `client_canonical` wording).
+    // (`pool_overloaded` + Retry-After, `client_canonical` wording).
     hits_a.store(0, Ordering::SeqCst);
     hits_b.store(0, Ordering::SeqCst);
     hits_c.store(0, Ordering::SeqCst);
@@ -2535,12 +2535,12 @@ pub(super) async fn gemini_model_capacity_exhausted_fails_over_without_ban_and_s
         .await
         .unwrap();
     let UnifiedExecutionOutcome::Immediate(resp2) = out2 else {
-        panic!("expected Immediate 429 pool_rate_limited after 2 MODEL_CAPACITY_EXHAUSTED nodes");
+        panic!("expected Immediate 429 pool_overloaded after 2 MODEL_CAPACITY_EXHAUSTED nodes");
     };
     assert_eq!(resp2.status, StatusCode::TOO_MANY_REQUESTS);
     assert!(resp2.headers.contains_key(http::header::RETRY_AFTER));
     assert!(
-        String::from_utf8_lossy(&resp2.body).contains(CLIENT_POOL_RATE_LIMITED_MESSAGE),
+        String::from_utf8_lossy(&resp2.body).contains(CLIENT_POOL_BUSY_MESSAGE),
         "unexpected Gemini pool 429 body: {}",
         String::from_utf8_lossy(&resp2.body)
     );

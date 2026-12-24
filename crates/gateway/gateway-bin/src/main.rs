@@ -61,6 +61,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(cfg.worker_threads)
+        // Large prompt scans can make a single poll expensive. Check the
+        // I/O driver between small groups of polls even with a busy run queue.
+        .event_interval(2)
+        // An I/O wakeup from outside this worker must not queue behind a
+        // long local chain of synchronous prompt scans.
+        .global_queue_interval(3)
         .thread_stack_size(8 * 1024 * 1024)
         .thread_name("kin-gw-worker")
         .build()?;

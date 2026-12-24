@@ -31,7 +31,7 @@ def report(folder):
     out, run, start, _, sends, _ = capture(folder)
     with (out / f"{run}.jsonl").open() as f:
         mode = json.loads(next(f))["mode"]
-    offset, width = {"windows": (12000, 6000), "sustain": (300000, 60000)}[mode]
+    offset, width = {"steady": (12000, 60000), "minutes": (12000, 60000), "windows": (12000, 6000), "sustain": (300000, 60000)}[mode]
     table = unique(rows(out / "joined.csv"))
     actual = {s["id"]: s["t"] for s in sends}
     if len(actual) != len(sends) or len(table) != len(sends) or {r["id"] for r in table.values()} != actual.keys():
@@ -47,7 +47,7 @@ def report(folder):
                         if "pg_checkout" in stamps[rid]:
                             raise ValueError("duplicate PG checkout")
                         stamps[rid]["pg_checkout"] = datetime.fromisoformat(line.split()[0])
-    groups = [[] for _ in range(10)]
+    groups = [[] for _ in range(6 if mode == "steady" else 3 if mode == "minutes" else 10)]
     for rid, row in table.items():
         sent = actual[row["id"]]
         if float(row["sent"]) != sent:
@@ -56,7 +56,7 @@ def report(folder):
             groups[int((sent - start - offset) // width)].append(split(stamps[rid]))
     for index, group in enumerate(groups, 1):
         result = {"window": index, "sent": len(group)}
-        if len(group) != 500:
+        if len(group) != (5000 if mode in ("minutes", "steady") else 500):
             raise ValueError(f"incomplete window {index}")
         for label in (*LABELS, "total"):
             _, p95, p99, _ = quantiles(r[label] for r in group)

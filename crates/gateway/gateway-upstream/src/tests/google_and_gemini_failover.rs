@@ -1606,12 +1606,12 @@ pub(super) async fn gemini_non_ban_429_http_and_sse_failover_without_session_ban
                 "{name}: must never write 10m ban on a non-failoverable 429"
             );
             let UnifiedExecutionOutcome::Immediate(resp) = out else {
-                panic!("{name}: expected Immediate 429 pool_rate_limited");
+                panic!("{name}: expected Immediate 429 pool_overloaded");
             };
             assert_eq!(resp.status, StatusCode::TOO_MANY_REQUESTS, "{name}");
             assert!(
                 String::from_utf8_lossy(&resp.body)
-                    .contains(crate::unified::CLIENT_POOL_RATE_LIMITED_MESSAGE),
+                    .contains(crate::unified::CLIENT_POOL_BUSY_MESSAGE),
                 "{name}"
             );
             assert_eq!(

@@ -1,9 +1,15 @@
 //! Redis admission leases follow the lifetime of the response, including quiet streams.
 //! These keys never authorize an outbound execution or reserve PG quota.
-use super::GatewayCache;
 use super::concurrency_rpm::release_redis_slot;
+use super::{GatewayCache, admission::cached_command};
 use redis::aio::ConnectionManager;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::runtime::Handle;
 
 // Scores are last-confirmed Redis seconds. Check every scope before changing any.
@@ -35,6 +41,20 @@ for i = 1,#KEYS-1 do
 end
 return 1
 "#;
+
+static RENEW_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| redis::Script::new(RENEW));
+static RELEASE_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| redis::Script::new(RELEASE));
+
+static RENEW_WARM: AtomicBool = AtomicBool::new(false);
+static RELEASE_WARM: AtomicBool = AtomicBool::new(false);
+
+fn lease_cmd(cached: bool, script: &redis::Script, source: &str, keys: usize) -> redis::Cmd {
+    let mut cmd = redis::Cmd::with_capacity(10, if cached { 256 } else { source.len() + 256 });
+    cmd.arg(if cached { "EVALSHA" } else { "EVAL" })
+        .arg(if cached { script.get_hash() } else { source })
+        .arg(keys);
+    cmd
+}
 
 pub(super) const COUNT: &str = r#"
 local now = tonumber(redis.call('TIME')[1])
@@ -87,12 +107,13 @@ impl<const N: usize> SlotLease<N> {
             return;
         };
         let cache = self.cache.clone();
-        let mut cmd = redis::cmd("EVAL");
-        cmd.arg(RENEW)
-            .arg(N)
-            .arg(&self.keys[..])
-            .arg(&self.token)
-            .arg(ttl);
+        let keys = self.keys.clone();
+        let token = self.token.clone();
+        let build = move |cached| {
+            let mut cmd = lease_cmd(cached, &RENEW_SCRIPT, RENEW, N);
+            cmd.arg(&keys[..]).arg(&token).arg(ttl);
+            cmd
+        };
         // No self-reference: dropping the permit always stops the timer. One timer
         // per live permit, not per frame. Sleep after each reply to avoid catch-up bursts.
         self.heartbeat = Some(self.runtime.spawn(async move {
@@ -100,7 +121,9 @@ impl<const N: usize> SlotLease<N> {
             let mut delay = period;
             loop {
                 tokio::time::sleep(delay).await;
-                let status: Option<i32> = cache.state_redis_op(cmd.query_async(&mut conn)).await;
+                let status: Option<i32> = cache.state_redis_op(
+                    cached_command(&mut conn, &build, &mut false, &RENEW_WARM)
+                ).await;
                 match status {
                     Some(1) => {
                         tracing::debug!(target:"gateway_dispatch::lease", scopes=N, "renewed");
@@ -129,20 +152,37 @@ impl<const N: usize> Drop for SlotLease<N> {
         let Some(conn) = self.conn.take() else {
             return;
         };
-        let mut cmd = redis::cmd("EVAL");
-        cmd.arg(RELEASE)
-            .arg(N + 1)
-            .arg(&self.keys[..])
-            .arg(&self.active)
-            .arg(&self.token)
-            .arg(&self.scopes[..]);
+        let keys = self.keys.each_mut().map(std::mem::take);
+        let scopes = self.scopes.each_mut().map(std::mem::take);
+        let active = std::mem::take(&mut self.active);
+        let token = std::mem::take(&mut self.token);
+        // Same digest as admission, so an unconfirmed grant can be matched to
+        // its release. Never log the token itself.
+        let lease_digest =
+            tracing::enabled!(target:"gateway_dispatch::lease_release", tracing::Level::DEBUG)
+                .then(|| crate::crypto::sha256_hex(token.as_bytes()));
+        let build = move |cached| {
+            let mut cmd = lease_cmd(cached, &RELEASE_SCRIPT, RELEASE, N + 1);
+            cmd.arg(&keys[..]).arg(&active).arg(&token).arg(&scopes[..]);
+            cmd
+        };
         let cache = self.cache.clone();
         // Capture the original runtime since response disposal may occur off-thread.
         self.runtime.spawn(async move {
+            let replied = AtomicBool::new(false);
             release_redis_slot(&cache, || async {
-                cmd.query_async(&mut conn.clone()).await
+                let reply: redis::RedisResult<i32> =
+                    cached_command(&mut conn.clone(), &build, &mut false, &RELEASE_WARM).await;
+                if matches!(reply, Ok(1)) {
+                    replied.store(true, Ordering::Relaxed);
+                }
+                reply
             })
             .await;
+            if let Some(lease_digest) = lease_digest {
+                let confirmed = replied.load(Ordering::Relaxed);
+                tracing::debug!(target:"gateway_dispatch::lease_release", %lease_digest, scopes=N, confirmed);
+            }
         });
     }
 }

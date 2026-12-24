@@ -2462,7 +2462,7 @@ pub(crate) async fn legacy_scope_admin_key_managed_proxy_vm_opus_and_503_observa
         )
         .await
         .unwrap();
-    assert_eq!(err_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err_resp.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(err_resp.headers()["x-request-id"], "req_mp_503_obs");
     let ingress = err_resp.headers()["x-kin-ingress-id"]
         .to_str()
@@ -2472,7 +2472,8 @@ pub(crate) async fn legacy_scope_admin_key_managed_proxy_vm_opus_and_503_observa
     assert!(err_resp.headers().contains_key(header::RETRY_AFTER));
     let err_body_bytes = err_resp.into_body().collect().await.unwrap().to_bytes();
     let err_json: Value = serde_json::from_slice(&err_body_bytes).unwrap();
-    assert_eq!(err_json["error"]["code"], "pool_exhausted");
+    assert_eq!(err_json["error"]["code"], "pool_overloaded");
+    assert_eq!(err_json["error"]["message"], "号池负载过高，稍后再试");
 
     // `GatewayLogSink` (single writer for `live:recent`) must have enqueued the 503 rejection entry!
     let live_recent_after_503 = wired.store.logs.live_recent_enqueued_count();
@@ -2942,7 +2943,7 @@ pub(crate) async fn multi_tier_key_acl_parity_blocks_pool_hijack_cross_family_re
         )
         .await
         .unwrap();
-    assert_eq!(resp_gem_res_msg.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resp_gem_res_msg.status(), StatusCode::TOO_MANY_REQUESTS);
 
     let resp_gem_res_agent = app
         .oneshot(

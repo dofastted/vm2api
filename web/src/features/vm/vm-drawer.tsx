@@ -694,7 +694,9 @@ function GeminiSection({ vm, now }: { vm: Vm; now: number }) {
             : '尚未拉取模型'}
         </Item>
         <Item label='认证方式'>
-          {env.auth_method === 'api_key' ? 'API Key，按量计费' : 'OAuth'}
+          {env.auth_method === 'api_key'
+            ? 'API Key（已停用，请改用 API 渠道）'
+            : 'OAuth'}
         </Item>
         <Item label='最近测试'>
           {status.inference.text}

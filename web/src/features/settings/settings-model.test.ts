@@ -662,6 +662,33 @@ describe('settings input', () => {
     ).toEqual({ ok: true, value: null })
   })
 
+  it('saves evidence retention inside the ranges cleanup accepts', () => {
+    const cases = [
+      ['evidence.refusal_retain_days', '天', 1, 365],
+      ['evidence.snapshot_retain_days', '天', 1, 30],
+      ['evidence.max_total_mb', 'MiB', 64, 1048576],
+    ] as const
+    for (const [path, unit, min, max] of cases) {
+      expect(num('system', path).unit).toBe(unit)
+      expect(parse('system', path, String(min)).ok).toBe(true)
+      expect(parse('system', path, String(max)).ok).toBe(true)
+      expect(parse('system', path, String(min - 1)).ok).toBe(false)
+      expect(parse('system', path, String(max + 1)).ok).toBe(false)
+      expect(parse('system', path, '').ok).toBe(false)
+    }
+    const docs = docsOf({
+      evidence: {
+        refusal_retain_days: 30,
+        snapshot_retain_days: 7,
+        max_total_mb: 10240,
+      },
+    })
+    const draft = edit(docs, 'system', { 'evidence.max_total_mb': 2048 })
+    expect(buildRequests(docs, draft, 'system').routing).toEqual({
+      evidence: { max_total_mb: 2048 },
+    })
+  })
+
   it('compares linked settings with the current value of the other one', () => {
     const docs = docsOf({
       quota: {
