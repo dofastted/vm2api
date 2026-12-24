@@ -36,7 +36,20 @@ Codex 本地视频 MCP 上传大文件时会持续报进度，断线能自动重
 
 ## 升级说明
 
-从 v2.0.256 升级没有数据库变更，不用改配置，也不用重跑 `prepare-gemini` 或更新内核。升级会重启控制面，正在进行的对话可能中断，建议空闲时做。
+从 v2.0.256 升级没有数据库变更，不用改配置，也不用更新内核。升级会重启控制面，正在进行的对话可能中断，建议空闲时做。
+
+- **有 Google 账号的**：宿主组件的版本号要跟着升，否则设置页会提示「宿主组件需要更新」，并拒绝安装或修复 CRAGGemini。
+  - 用下面的命令升级，会一起更新宿主组件：
+
+    ```bash
+    curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade
+    ```
+
+  - 用面板升级或蓝绿切换的，升完再补跑一次下面的命令。它会重启 Gemini 宿主，建议空闲时做。`/opt/vm2api` 换成实际的部署目录。
+
+    ```bash
+    curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- prepare-gemini --dir /opt/vm2api
+    ```
 
 - **用 Codex 视频 MCP 的**：脚本在用户自己的电脑上运行，升级服务器不会更新它。每位用户要做三步：
   1. 重新下载脚本，覆盖原来的文件。下面是文档里的默认位置，放在别处的请改路径：
@@ -50,8 +63,8 @@ Codex 本地视频 MCP 上传大文件时会持续报进度，断线能自动重
 - **集群节点上有 CRAG KVM 虚拟机的**：不想上报遥测的，升级前先在面板里关掉。
   - 普通 9p 虚拟机：运行中的内核是 6.0.27 或更新的，升级时就会按面板设置开启；更旧的要重启虚拟机后才会开启。
   - 使用自定义 erofs 镜像的虚拟机：每次重启后会回到关闭。
-- **从 v2.0.255 或更早的版本升级**：先看 [v2.0.256 的升级说明](https://github.com/dofastted/vm2api/releases/tag/v2.0.256)，有 Google 账号的机器还要更新宿主脚本。
-- **回退**：把 `.env` 里的 `VM2API_IMAGE_TAG` 改回 `v2.0.256` 再重建容器，数据库不用动。
+- **从 v2.0.255 或更早的版本升级**：先看 [v2.0.256 的升级说明](https://github.com/dofastted/vm2api/releases/tag/v2.0.256)。
+- **回退**：把 `.env` 里的 `VM2API_IMAGE_TAG` 改回 `v2.0.256` 再重建容器，数据库和 Google 宿主组件都不用动。
 
 **还没有实测的**
 
