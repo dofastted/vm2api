@@ -27,7 +27,7 @@ import {
 import type { VmListState } from './vm-rack-model'
 
 /** 抽屉打开后要停在哪一段。 */
-export type SlotSection = 'load'
+export type SlotSection = 'load' | 'actions'
 export type OpenSlot = (vm: Vm, section?: SlotSection) => void
 
 /** 状态标记：颜色之外再用形状区分，旁边必须有文字。 */
