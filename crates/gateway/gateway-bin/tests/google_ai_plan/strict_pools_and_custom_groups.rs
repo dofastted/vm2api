@@ -343,7 +343,7 @@ pub(crate) async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint
     let _ = PoolBindingMode::StrictPool;
 
     // Boundary 1: BEFORE any standalone Google AI Plan account exists, `strict_pool` on `pool-gem-no-gap`
-    // MUST keep the default `503 pool_exhausted` message without falsely claiming standalone accounts exist.
+    // MUST get the plain pool-busy `429` without falsely claiming standalone accounts exist.
     let no_standalone_resp = app
         .clone()
         .oneshot(
@@ -365,12 +365,11 @@ pub(crate) async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint
         )
         .await
         .unwrap();
-    assert_eq!(no_standalone_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(no_standalone_resp.status(), StatusCode::TOO_MANY_REQUESTS);
     let no_standalone_json = json_body(no_standalone_resp).await;
-    assert_eq!(no_standalone_json["error"]["code"], "pool_exhausted");
     assert_eq!(
         no_standalone_json["error"]["message"],
-        "no eligible available node in pool"
+        "号池负载过高，稍后再试"
     );
 
     // Now add a ready standalone Google AI Plan account and sync it to built-in virtual pools.
@@ -567,7 +566,7 @@ pub(crate) async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint
     );
 
     // Boundary 2: Non-`google-ai-plan` route (`/v1/chat/completions`) with `strict_pool` exhausted pool ->
-    // MUST preserve exact default message `"no eligible available node in pool"`.
+    // no Google AI Plan hint there, so it gets the plain pool-busy `429`.
     let non_gap_resp = app
         .clone()
         .oneshot(
@@ -592,17 +591,14 @@ pub(crate) async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint
     let non_gap_json = json_body(non_gap_resp).await;
     assert_eq!(
         non_gap_status,
-        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::TOO_MANY_REQUESTS,
         "unexpected non_gap_resp: {non_gap_json}"
     );
-    assert_eq!(non_gap_json["error"]["code"], "pool_exhausted");
-    assert_eq!(
-        non_gap_json["error"]["message"],
-        "no eligible available node in pool"
-    );
+    assert_eq!(non_gap_json["error"]["code"], "pool_overloaded");
+    assert_eq!(non_gap_json["error"]["message"], "号池负载过高，稍后再试");
 
     // Boundary 3: Non-`strict_pool` (`legacy_scope`) key on `/v1/google-ai-plan/v1/messages` ->
-    // MUST preserve exact default message `"no eligible available node in pool"`.
+    // no configuration hint, plain pool-busy `429`.
     let legacy_pin_resp = app
         .clone()
         .oneshot(
@@ -624,16 +620,15 @@ pub(crate) async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint
         )
         .await
         .unwrap();
-    assert_eq!(legacy_pin_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(legacy_pin_resp.status(), StatusCode::TOO_MANY_REQUESTS);
     let legacy_pin_json = json_body(legacy_pin_resp).await;
-    assert_eq!(legacy_pin_json["error"]["code"], "pool_exhausted");
     assert_eq!(
         legacy_pin_json["error"]["message"],
-        "no eligible available node in pool"
+        "号池负载过高，稍后再试"
     );
 
     // Boundary 4: `strict_pool` key whose custom pool DOES have a ready Google AI Plan member
-    // (temporarily in cooldown) -> MUST preserve exact default message `"no eligible available node in pool"`.
+    // (temporarily in cooldown) -> no configuration hint, plain pool-busy `429`.
     let ready_pool_resp = app
         .clone()
         .oneshot(
@@ -655,12 +650,11 @@ pub(crate) async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint
         )
         .await
         .unwrap();
-    assert_eq!(ready_pool_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(ready_pool_resp.status(), StatusCode::TOO_MANY_REQUESTS);
     let ready_pool_json = json_body(ready_pool_resp).await;
-    assert_eq!(ready_pool_json["error"]["code"], "pool_exhausted");
     assert_eq!(
         ready_pool_json["error"]["message"],
-        "no eligible available node in pool"
+        "号池负载过高，稍后再试"
     );
 
     // Sanity check (#4162): `legacy_scope` unbound key succeeds 200 on the standalone account.
