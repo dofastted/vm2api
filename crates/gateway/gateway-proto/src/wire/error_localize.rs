@@ -394,7 +394,10 @@ mod tests {
             ("当前提示词与曾被拒答的内容相似（相似度 100%）。", "similar"),
             ("当前提示词与曾被拒答的内容完全一致。", "exact"),
             ("当前提示词包含曾被拒答的攻击片段，请修改后再试。", "exact"),
-            ("Anthropic refused this request under its usage policy.", "upstream"),
+            (
+                "Anthropic refused this request under its usage policy.",
+                "upstream",
+            ),
         ];
 
         for (msg, expected) in cases {

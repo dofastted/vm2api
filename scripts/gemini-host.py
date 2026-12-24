@@ -9052,10 +9052,12 @@ class Host:
             self._save_lock = lock
         return lock
 
+    def _next_save_seq_locked(self):
+        self._save_seq = getattr(self, "_save_seq", 0) + 1
+        return self._save_seq
+
     def _snapshot_for_save_locked(self):
-        seq = getattr(self, "_save_seq", 0) + 1
-        self._save_seq = seq
-        return seq, copy.deepcopy(self.environments)
+        return self._next_save_seq_locked(), copy.deepcopy(self.environments)
 
     def _flush_saved_state(self, seq, snapshot):
         with self._save_sync_state():
@@ -9064,13 +9066,12 @@ class Host:
             private_json(self.state_file, snapshot)
             self._flushed_save_seq = seq
 
-    def save(self):
-        seq = getattr(self, "_save_seq", 0) + 1
-        self._save_seq = seq
-        with self._save_sync_state():
-            private_json(self.state_file, self.environments)
-            if seq > getattr(self, "_flushed_save_seq", 0):
-                self._flushed_save_seq = seq
+    def save(self, environments=None):
+        # Synchronous writers hold host.lock and share the refresh write order.
+        self._flush_saved_state(
+            self._next_save_seq_locked(),
+            self.environments if environments is None else environments,
+        )
 
     def network(self, action, network, lock):
         argv = ["bash", str(ROOT / "scripts/gemini-host-egress.sh"), action, *network]
@@ -10834,7 +10835,7 @@ class Host:
             updated
         ):
             updated = {**updated, "business_evidence_generation": secrets.token_hex(16)}
-        private_json(self.state_file, {**self.environments, env["id"]: updated})
+        self.save({**self.environments, env["id"]: updated})
         self.last_inference.pop(env["id"], None)
         # Keep the object identity used by live workers. Admission must see
         # either version, never the empty mapping between these two operations.
@@ -11905,6 +11906,9 @@ class Host:
                         stop(identifier)
                     except (OSError, subprocess.SubprocessError):
                         failed = True
+            # Daemon request threads may exit between snapshot and fsync.
+            if seq := getattr(self, "_save_seq", 0):
+                self._flush_saved_state(seq, self.environments)
         if failed:
             raise RuntimeError("Gemini child cleanup failed")
 
@@ -11990,14 +11994,14 @@ class Host:
         with self.lock:
             self._cleanup_locked()
 
-    def _cleanup_locked(self, steps=None, deadline=None):
+    def _cleanup_locked(self, steps=None, deadline=None, *, probe_live=True):
         if steps is None:
-            steps = self._cleanup_steps_locked()
+            steps = self._cleanup_steps_locked(probe_live)
         for _ in steps:
             if deadline is not None and time.monotonic() >= deadline:
                 return steps
 
-    def _cleanup_steps_locked(self):
+    def _cleanup_steps_locked(self, probe_live):
         def timed(stage, fn, *args, **kwargs):
             started = time.monotonic()
             try:
@@ -12020,7 +12024,7 @@ class Host:
                 if any(self.active_infers.get(key) for key in session.members):
                     continue
                 if session.is_alive():
-                    if now_mono - last_probe < NATIVE_HEALTH_POLL_INTERVAL:
+                    if not probe_live or now_mono - last_probe < NATIVE_HEALTH_POLL_INTERVAL:
                         continue
                     status = timed("shard_health", session.health, timeout=0.5)
                     if (isinstance(status, dict) and status.get("ready") is True
@@ -12043,7 +12047,7 @@ class Host:
                     self._record_warm_failure_locked(identifier)
                 self._schedule_warm_locked(identifier)
                 continue
-            if now_mono - last_probe >= NATIVE_HEALTH_POLL_INTERVAL:
+            if probe_live and now_mono - last_probe >= NATIVE_HEALTH_POLL_INTERVAL:
                 status = timed("session_health", session.health, timeout=0.5)
                 if (
                     isinstance(status, dict)
@@ -16308,8 +16312,9 @@ def main():
                         try:
                             log_slow_cleanup("lock_wait", now_mono)
                             if acquired:
+                                # Over-budget health probes belong to the next unlocked slice.
                                 cleanup_steps = host._cleanup_locked(
-                                    cleanup_steps, now_mono + 0.25
+                                    cleanup_steps, now_mono + 0.25, probe_live=False
                                 )
                         finally:
                             if acquired:

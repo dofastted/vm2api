@@ -274,10 +274,16 @@ mod tests {
             }
         });
         let verify_view = environment_view(&env, &opts).unwrap();
-        assert_eq!(verify_view["google_account_status"], "verification_required");
+        assert_eq!(
+            verify_view["google_account_status"],
+            "verification_required"
+        );
         assert_eq!(verify_view["status"], "verification_required");
         assert_eq!(verify_view["unschedulable_reason"], "verification_required");
-        assert_eq!(verify_view["unavailable_reasons"], json!(["verification_required"]));
+        assert_eq!(
+            verify_view["unavailable_reasons"],
+            json!(["verification_required"])
+        );
     }
 
     #[test]

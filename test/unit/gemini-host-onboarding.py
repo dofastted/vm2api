@@ -1365,6 +1365,53 @@ def test_usage_timeout_persists_rotation_before_home_cleanup():
         host.close()
 
 
+def test_late_refresh_cannot_undo_another_environment_update():
+    with tempfile.TemporaryDirectory() as tmp, patch.object(host_mod, "check_root_owned"):
+        host = make_host(Path(tmp), {
+            ENV_ID: env_record(ENV_ID, 0), LEGACY_ID: env_record(LEGACY_ID, 1),
+        })
+        with host.lock:
+            host.environments[ENV_ID]["account"] = {"state": "ok"}
+            pending = host._snapshot_for_save_locked()
+            other = host.environments[LEGACY_ID]
+            host.save_environment(other, dict(other, max_concurrency=7))
+        host._flush_saved_state(*pending)
+        assert json.loads(host.state_file.read_bytes()) == host.environments
+        host.close()
+
+
+def test_close_drains_pending_refresh_once():
+    with tempfile.TemporaryDirectory() as tmp, patch.object(host_mod, "check_root_owned"):
+        host = make_host(Path(tmp), {ENV_ID: env_record(ENV_ID, 0)})
+        with host.lock:
+            host.environments[ENV_ID]["account"] = {"state": "ok"}
+            pending = host._snapshot_for_save_locked()
+        with patch.object(host_mod, "private_json", wraps=host_mod.private_json) as write:
+            host.close()
+            assert json.loads(host.state_file.read_bytes()) == host.environments
+            host._flush_saved_state(*pending)
+            write.assert_called_once()
+
+
+def test_over_budget_health_probes_wait_for_next_unlocked_slice():
+    with tempfile.TemporaryDirectory() as tmp, patch.object(host_mod, "check_root_owned"):
+        host = make_host(Path(tmp), {})
+        session = Mock(_last_health_at=0.0)
+        shard = Mock(_last_health_at=0.0, members=[])
+        host.native_sessions[ENV_ID] = session
+        host.daemon_shards[0] = shard
+        host._probe_due_workers_unlocked(deadline=0)
+        with host.lock:
+            host._cleanup_locked(probe_live=False)
+        for worker in (session, shard):
+            worker.health.assert_not_called()
+            worker.is_severely_unhealthy.return_value = False
+        host._probe_due_workers_unlocked()
+        for worker in (session, shard):
+            worker.health.assert_called_once()
+        host.close()
+
+
 def test_probe_due_workers_unlocked_does_not_hold_host_lock():
     with tempfile.TemporaryDirectory() as tmp, patch.object(host_mod, "check_root_owned"):
         host = make_host(Path(tmp), {ENV_ID: env_record(ENV_ID, 0)})
@@ -1480,6 +1527,9 @@ if __name__ == "__main__":
     test_admission_during_environment_save()
     test_cleanup_resumes_oldest_first_and_rechecks_sessions()
     test_admission_during_slow_cleanup()
+    test_late_refresh_cannot_undo_another_environment_update()
+    test_close_drains_pending_refresh_once()
+    test_over_budget_health_probes_wait_for_next_unlocked_slice()
     test_probe_due_workers_unlocked_does_not_hold_host_lock()
     test_list_builds_views_outside_host_lock()
     test_refresh_account_flushes_save_outside_host_lock()
