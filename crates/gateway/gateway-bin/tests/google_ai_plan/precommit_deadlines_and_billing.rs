@@ -8,8 +8,8 @@ use axum::http::{Method, Request, StatusCode, header};
 use bytes::Bytes;
 use compact_str::CompactString;
 use gateway_bin::{
-    DataplaneMode, DataplanePlatforms, GatewayDataPlane, GatewayHttpState, GatewayRole,
-    GatewayRuntimeMeta, HandoverCoordinator, build_gateway_router,
+    DATAPLANE_NODE_TYPES, GatewayDataPlane, GatewayHttpState, GatewayRole, GatewayRuntimeMeta,
+    HandoverCoordinator, build_gateway_router,
 };
 use gateway_risk::NoopPreDispatchGate;
 use gateway_store::{ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit, StoreError};
@@ -202,7 +202,7 @@ pub(crate) async fn native_gap_interactions_enforces_precommit_deadline_on_non_s
     let auth_store = TestAuthStore::new();
     let log_sink = Arc::new(TestLogSink::default());
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
     engine.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep-gap-dl"),
         role: Role::Leader,
@@ -319,10 +319,8 @@ pub(crate) async fn native_gap_interactions_enforces_precommit_deadline_on_non_s
     let app = build_gateway_router(
         GatewayHttpState::new(
             Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-            DataplaneMode::Anthropic,
             Some(dp),
         )
-        .with_dataplane_platforms(DataplanePlatforms::all())
         .with_runtime_meta(GatewayRuntimeMeta {
             project_root: Some(dir.clone()),
             data_dir: Some(data_dir),
@@ -802,14 +800,14 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
     };
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
     let app = build_gateway_router(
-        GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::Anthropic, Some(dp))
-            .with_dataplane_platforms(DataplanePlatforms::all())
-            .with_runtime_meta(GatewayRuntimeMeta {
+        GatewayHttpState::new(Arc::clone(&handover), Some(dp)).with_runtime_meta(
+            GatewayRuntimeMeta {
                 project_root: Some(dir.clone()),
                 data_dir: Some(data_dir),
                 base_url: Some("https://gw.example.test".to_owned()),
                 rewrite_enabled: false,
-            }),
+            },
+        ),
     );
 
     // Subcase A: Concurrency permit (max_concurrency=1) is released BEFORE bounded billing wait ends,
@@ -1304,16 +1302,14 @@ pub(crate) async fn native_gap_pre_commit_deadline_bounds_slow_auth_and_slow_con
         observability: None,
     };
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let app = build_gateway_router(
-        GatewayHttpState::new(handover, DataplaneMode::Anthropic, Some(dp))
-            .with_dataplane_platforms(DataplanePlatforms::all())
-            .with_runtime_meta(GatewayRuntimeMeta {
-                project_root: Some(dir.clone()),
-                data_dir: Some(data_dir),
-                base_url: Some("https://gw.example.test".to_owned()),
-                rewrite_enabled: false,
-            }),
-    );
+    let app = build_gateway_router(GatewayHttpState::new(handover, Some(dp)).with_runtime_meta(
+        GatewayRuntimeMeta {
+            project_root: Some(dir.clone()),
+            data_dir: Some(data_dir),
+            base_url: Some("https://gw.example.test".to_owned()),
+            rewrite_enabled: false,
+        },
+    ));
 
     let send_req = || {
         Request::builder()
