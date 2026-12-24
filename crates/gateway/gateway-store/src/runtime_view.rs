@@ -2000,9 +2000,14 @@ async fn load_api_endpoints_pg(
     } else {
         "0"
     };
+    let mc_sel = if ep_cols.contains("max_concurrency") {
+        "max_concurrency"
+    } else {
+        "NULL::integer"
+    };
     let ep_sql = format!(
         "SELECT id, base_url, COALESCE(protocol, 'anthropic'), headers_json, body_policy,
-                COALESCE(disabled, 0), {prefix_sel}, {dc_sel}
+                COALESCE(disabled, 0), {prefix_sel}, {dc_sel}, {mc_sel}
          FROM api_endpoints
          ORDER BY priority DESC, created_at, id"
     );
@@ -2081,6 +2086,7 @@ async fn load_api_endpoints_pg(
         let disabled: i32 = r.get(5);
         let prefix: Option<String> = r.get(6);
         let disable_cooling: i32 = r.get(7);
+        let max_concurrency: Option<i32> = r.get(8);
         let headers: BTreeMap<String, String> = headers_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
@@ -2108,6 +2114,7 @@ async fn load_api_endpoints_pg(
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
             model_aliases,
+            max_concurrency: max_concurrency.and_then(|n| u32::try_from(n).ok()),
         });
     }
     Ok(out)

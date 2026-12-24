@@ -1,0 +1,5 @@
+version,next,cycles,gap_s,pre_ack_s,post_ack_to_intent_s,after_intent_s,intent_ack_overlap_s,after_marker_or_missing_s,had_pg_start,failed_checkouts
+p1-p-7810,fresh,2266,96.969,47.107,28.31,21.552,6.261,15.291,1355,0
+p1-q-7840,fresh,366,122.503,24.554,17.4,80.548,5.305,75.244,366,116
+p1-r-7870,fresh,294,147.594,13.927,18.921,114.747,6.609,108.137,294,141
+p1-r-7870,continued,49,19.142,2.316,1.83,14.996,0.912,14.084,49,0

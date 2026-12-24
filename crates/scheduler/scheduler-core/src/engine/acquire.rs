@@ -1173,6 +1173,7 @@ impl SchedulerEngine {
             false,
             false,
             true,
+            &mut false,
             dry_run,
             Some(&mut explain),
             now,
@@ -2565,10 +2566,22 @@ impl SchedulerEngine {
                     {
                         ranked[tier_start..=tier_start + pos].rotate_right(1);
                     }
-                    let tier_slice = &ranked[tier_start..tier_end];
+                    let tier_first = tier_start;
                     tier_start = tier_end;
 
                     for allow_lru_evict in [false, true] {
+                        // Only after all free peers have had their chance. An
+                        // earlier deferred peer must not displace a live grant
+                        // merely because it precedes its owner in this tier.
+                        if allow_lru_evict
+                            && let Some(node) = probe_budget.carried_node()
+                            && let Some(pos) = ranked[tier_first..tier_end]
+                                .iter()
+                                .position(|c| !c.is_probe_one && c.node_key == *node)
+                        {
+                            ranked[tier_first..=tier_first + pos].rotate_right(1);
+                        }
+                        let tier_slice = &ranked[tier_first..tier_end];
                         for (offset, cand) in tier_slice.iter().enumerate() {
                             // Only the ranked pass knows whether there is a
                             // later compatible candidate to try in this pool.
@@ -2698,37 +2711,34 @@ impl SchedulerEngine {
                                 .min(cur_pool.recovery_wait_ms)
                         })
                         .unwrap_or(0);
-                    let wait_ms = if has_seat_waitable {
-                        cur_pool.queue_wait_ms.max(rec_wait_ms)
-                    } else {
-                        rec_wait_ms
-                    };
-                    if wait_ms > 0 {
-                        for m in &cur_pool.members {
-                            if m.enabled {
-                                self.schedule_node_wakeup_if_needed(&m.node_key, now);
-                            }
+                    // No admitted candidate could be reserved: wait the configured queue
+                    // time whatever the reason was.
+                    for m in &cur_pool.members {
+                        if m.enabled {
+                            self.schedule_node_wakeup_if_needed(&m.node_key, now);
                         }
-                        waitable_pools.push(WaitablePoolPlan {
-                            pool: cur_pool.clone(),
-                            s_key,
-                            continuing_node,
-                            own_continuing_node,
-                            preserve_machine_home,
-                            machine_home_key: machine_home_node_key,
-                            borrow_session_pin,
-                            wait_ms,
-                            queue_kind: if has_seat_waitable {
-                                QueueKind::Capacity
-                            } else {
-                                QueueKind::Recovery
-                            },
-                        });
                     }
+                    waitable_pools.push(WaitablePoolPlan {
+                        pool: cur_pool.clone(),
+                        s_key,
+                        continuing_node,
+                        own_continuing_node,
+                        preserve_machine_home,
+                        machine_home_key: machine_home_node_key,
+                        borrow_session_pin,
+                        wait_ms: cur_pool.queue_wait_ms.max(rec_wait_ms),
+                        queue_kind: if has_seat_waitable {
+                            QueueKind::Capacity
+                        } else {
+                            QueueKind::Recovery
+                        },
+                    });
                 }
             } else if !dry_run && !req.no_queue && cur_pool.queue_wait_ms > 0 {
-                // `admitted` is empty (e.g. all nodes in short 429/529/quota cooldown <= recovery_wait_ms)!
-                // Check if either `pool_earliest_until` OR clearing `transient_tried_nodes` yields a recovery window.
+                // `admitted` is empty. Wait if a member can come back (cooldown, quota window,
+                // daily limit) or clearing `transient_tried_nodes` yields a seat. Static
+                // exclusions (model, key scope, disabled, request too large) carry no
+                // recovery time and are rejected right away.
                 let mut eff_earliest = pool_earliest_until;
                 let mut seat_waitable_after_reset = false;
                 if eff_earliest.is_none() && !req.transient_tried_nodes.is_empty() {
@@ -2773,7 +2783,7 @@ impl SchedulerEngine {
                             .min(cur_pool.recovery_wait_ms)
                     })
                     .unwrap_or(0);
-                if rec_wait_ms > 0 {
+                if eff_earliest.is_some_and(|u| u > now) {
                     for m in &cur_pool.members {
                         if m.enabled {
                             self.schedule_node_wakeup_if_needed(&m.node_key, now);
@@ -2788,7 +2798,7 @@ impl SchedulerEngine {
                             || session_gate_overflow_node.is_some(),
                         machine_home_key: None,
                         borrow_session_pin: session_gate_overflow_node.is_some(),
-                        wait_ms: rec_wait_ms,
+                        wait_ms: cur_pool.queue_wait_ms.max(rec_wait_ms),
                         queue_kind: if seat_waitable_after_reset {
                             QueueKind::Capacity
                         } else {

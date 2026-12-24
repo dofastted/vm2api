@@ -123,6 +123,9 @@ pub struct NodeTelemetryUpdate {
     pub active_hours_ok: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_util_5h_pct: Option<f32>,
+    /// The zero used for admission represents a retired window, not an observed 0%.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub codex_5h_absent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_util_7d_pct: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

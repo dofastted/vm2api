@@ -1578,6 +1578,17 @@ const SYSTEM: readonly SettingPage[] = [
         ]),
         N('保留', 'logging.retain_days', '天', 1, 90),
       ]),
+      G(
+        '证据文件',
+        [
+          N('拒绝和认证事件保留', 'evidence.refusal_retain_days', '天', 1, 365),
+          N('会话快照保留', 'evidence.snapshot_retain_days', '天', 1, 30, {
+            hint: '发生过拒绝的会话，快照按上一项的天数保留。',
+          }),
+          N('总量上限', 'evidence.max_total_mb', 'MiB', 64, 1048576),
+        ],
+        '超过天数或总量后，从最旧的开始删；已固定的不删。'
+      ),
     ],
     more: [
       G('完整内容', [

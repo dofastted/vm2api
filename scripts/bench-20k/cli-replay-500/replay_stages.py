@@ -12,6 +12,7 @@ from verify import capture, rows
 def timings(out, table):
     http = {}
     ingress = {}
+    checkout = {}
     wait = defaultdict(int)
     for path in (out / "gw").glob("gw-*.log"):
         with path.open() as trace:
@@ -19,11 +20,17 @@ def timings(out, table):
                 if "gateway_dispatch::" not in line:
                     continue
                 stage = line.split("gateway_dispatch::", 1)[1].split(":", 1)[0]
-                if stage not in ("http", "admission", "handoff"):
+                if stage not in ("http", "admission", "handoff", "pg_connected"):
                     continue
                 fields = dict(re.findall(r"(\w+)=([^ ]+)", line.strip()))
                 rid = fields["request_id"]
-                if stage == "admission":
+                if stage == "pg_connected":
+                    # Shared receipts have no independent checkout or poll.
+                    if "wait_us" in fields:
+                        if rid in checkout or rid not in table:
+                            raise ValueError("unexpected PG checkout")
+                        checkout[rid] = fields
+                elif stage == "admission":
                     wait[rid] += int(fields["wait_us"])
                 elif stage == "http" and rid not in http:
                     http[rid] = fields
@@ -33,7 +40,28 @@ def timings(out, table):
                     raise ValueError(f"duplicate {stage} in replay")
     if not table or not (table.keys() == http.keys() == ingress.keys() == wait.keys()):
         raise ValueError("incomplete ingress, admission or dispatch evidence")
-    return http, ingress, wait
+    return http, ingress, wait, checkout
+
+
+def ingress_breakdown(ids, http, ingress, checkout):
+    # Historical captures have only the complete ingress clock. Do not
+    # estimate router arrival from client wall time or add auth twice.
+    times = {}
+    route = [int(http[i]["route_to_http_us"]) for i in ids if "route_to_http_us" in http[i]]
+    if route:
+        if len(route) != len(ids) or any(
+            not 0 <= int(http[i]["credentials_us"]) <= elapsed <= ingress[i]
+            for i, elapsed in zip(ids, route)
+        ):
+            raise ValueError("incomplete or reversed router timing")
+        times["router_to_http"] = quantiles(v / 1000 for v in route)
+        times["after_http_to_handoff"] = quantiles(
+            (ingress[i] - elapsed) / 1000 for i, elapsed in zip(ids, route))
+    writers = [checkout[i] for i in ids if i in checkout]
+    if writers:
+        for part in ("wait", "runnable", "poll"):
+            times["pg_checkout_" + part] = quantiles(int(w[part + "_us"]) / 1000 for w in writers)
+    return times
 
 
 def report(folder):
@@ -43,7 +71,7 @@ def report(folder):
     table = unique(rows(out / "joined.csv"))
     if Counter(r["id"] for r in table.values()) != Counter(s["id"] for s in sends):
         raise ValueError("send/ledger mismatch")
-    http, ingress, wait = timings(out, table)
+    http, ingress, wait, checkout = timings(out, table)
     events = ("sent", "entered", "handoff", "upstream", "first_byte", "first_text",
               "complete", "success", "failure", "settled")
 
@@ -62,6 +90,7 @@ def report(folder):
             "lookup": quantiles(int(http[i]["lookup_us"]) / 1000 for i in ids),
             "admission_wait": quantiles(wait[i] / 1000 for i in ids),
             "sender_late": quantiles(float(r["late_ms"]) for r in cohort),
+            **ingress_breakdown(ids, http, ingress, checkout),
         }
         for a, b in (("sent", "entered"), ("entered", "pg_start"), ("pg_start", "pg_end"),
                      ("pg_end", "matched"), ("matched", "handoff"), ("handoff", "upstream"),
@@ -75,6 +104,7 @@ def report(folder):
             "final_ok": sum(r["ok"] == "1" and not r["flags"] and bool(r["first_text"]) for r in cohort),
             "final_settled": sum(bool(r["settled"]) for r in cohort),
             "queued": sum(int(r["was_queued"]) for r in cohort),
+            "measured_pg_checkouts": sum(i in checkout for i in ids),
             "credential_counts": dict(Counter(
                 f"{http[i]['presented']}->{http[i]['lookups']}" if "lookups" in http[i] else "unknown"
                 for i in ids)),
@@ -85,6 +115,13 @@ def report(folder):
 
     if mode == "burst":
         return {"ramp": window(0, 12000), "burst": window(12000, 18000)}
+    if mode == "steady":
+        return {"ramp": window(0, 12000), "formal": window(12000, 372000),
+                "original": window(12000, 192000), "steady": window(192000, 372000),
+                "windows": [window(lo, lo + 60000) for lo in range(12000, 372000, 60000)]}
+    if mode == "minutes":
+        return {"ramp": window(0, 12000), "formal": window(12000, 192000),
+                "windows": [window(lo, lo + 60000) for lo in range(12000, 192000, 60000)]}
     if mode == "windows":
         return {"ramp": window(0, 12000), "formal": window(12000, 72000),
                 "windows": [window(lo, lo + 6000) for lo in range(12000, 72000, 6000)]}

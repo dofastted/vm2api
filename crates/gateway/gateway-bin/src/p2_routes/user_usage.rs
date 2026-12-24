@@ -807,6 +807,9 @@ pub async fn handle_user_usage(
     }
 
     if let Some(sched_err) = last_err {
+        if let Some(sec) = gateway_upstream::schedule_busy_retry_after(&sched_err) {
+            return crate::proxy::pool_busy_response(WireProtocol::OpenAiResponses, sec);
+        }
         return localized_error_response(
             WireProtocol::OpenAiResponses,
             sched_err.http_status_code(),

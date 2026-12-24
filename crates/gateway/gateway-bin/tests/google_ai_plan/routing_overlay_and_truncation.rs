@@ -881,7 +881,7 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
         )
         .await
         .unwrap();
-    assert_eq!(hydro_cooled.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(hydro_cooled.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
         interactions_hits.load(Ordering::SeqCst),
         hits_after_hydro_429,
