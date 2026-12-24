@@ -99,6 +99,8 @@ def test_refresh_account_probes_without_lock_and_applies_under_lock():
         probing = threading.Event()
         release_probe = threading.Event()
         save_steps = []
+        initial_seq = host._save_seq
+        real_next_seq = host._next_save_seq_locked
         real_snapshot = host._snapshot_for_save_locked
         real_write = impl.private_json
 
@@ -107,6 +109,10 @@ def test_refresh_account_probes_without_lock_and_applies_under_lock():
             probing.set()
             assert release_probe.wait(timeout=5.0)
             return {"state": "ok", "checked_at": "2030-01-02T00:00:00+00:00"}
+
+        def checked_next_seq():
+            save_steps.append(("sequence", host.lock._is_owned()))
+            return real_next_seq()
 
         def checked_snapshot():
             save_steps.append(("snapshot", host.lock._is_owned()))
@@ -121,6 +127,7 @@ def test_refresh_account_probes_without_lock_and_applies_under_lock():
         with (
             patch.object(impl, "read_account", side_effect=slow_read_account),
             patch.object(host, "_profile_token_state", return_value=(False, False)),
+            patch.object(host, "_next_save_seq_locked", side_effect=checked_next_seq),
             patch.object(host, "_snapshot_for_save_locked", side_effect=checked_snapshot),
             patch.object(impl, "private_json", side_effect=checked_write),
         ):
@@ -133,9 +140,11 @@ def test_refresh_account_probes_without_lock_and_applies_under_lock():
             worker.join(timeout=3.0)
             assert not worker.is_alive()
 
-        assert save_steps == [("snapshot", True), ("write", False)]
-        assert json.loads(host.state_file.read_bytes())[ENV_ID] == env
-        assert env["account"]["checked_at"] == "2030-01-02T00:00:00+00:00"
+        assert save_steps == [("snapshot", True), ("sequence", True), ("write", False)]
+        assert host._flushed_save_seq == host._save_seq == initial_seq + 1
+        stored = json.loads(host.state_file.read_bytes())[ENV_ID]
+        assert stored == env
+        assert stored["account"]["checked_at"] == "2030-01-02T00:00:00+00:00"
         assert env["auth_state"] == "authorized"
 
 
@@ -153,11 +162,13 @@ def test_refresh_account_skips_apply_when_environment_was_removed_during_probe()
             patch.object(impl, "read_account", side_effect=read_then_delete),
             patch.object(host, "_profile_token_state", return_value=(False, False)),
             patch.object(host, "_snapshot_for_save_locked") as snapshot,
+            patch.object(host, "_next_save_seq_locked") as next_seq,
             patch.object(impl, "private_json") as write,
         ):
             host.refresh_account(env, PROXY, auto_pull_models=False)
 
         snapshot.assert_not_called()
+        next_seq.assert_not_called()
         write.assert_not_called()
         assert env["auth_state"] == "authorized"
         assert ENV_ID not in host.environments
