@@ -10,8 +10,8 @@ use axum::{
     routing::post,
 };
 use gateway_bin::{
-    DataplaneMode, GatewayConfig, GatewayHttpState, GatewayRole, HandoverCoordinator,
-    WiredGatewayRuntime, build_gateway_router,
+    GatewayConfig, GatewayHttpState, GatewayRole, HandoverCoordinator, WiredGatewayRuntime,
+    build_gateway_router,
 };
 use gateway_store::DbBackend;
 use scheduler_core::{EngineOptions, SchedulerEngine};
@@ -80,7 +80,6 @@ async fn wired_app(
         redis_state_url: env::var("VM2API_TEST_REDIS_STATE_URL").ok(),
         redis_key_prefix: prefix,
         pg_pool_max: 4,
-        dataplane_mode: DataplaneMode::Anthropic,
         external_topology: true,
         ..Default::default()
     };
@@ -101,7 +100,6 @@ async fn wired_app(
     }
     let app = build_gateway_router(GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-        DataplaneMode::Anthropic,
         Some(wired.dataplane.clone()),
     ));
     (app, wired, engine)

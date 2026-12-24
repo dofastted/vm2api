@@ -310,6 +310,17 @@ pub struct NodeTelemetryUpdate {
     /// exempting admin diagnostics/probes and image requests regardless of key mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openai_degraded_restricted: Option<bool>,
+    /// Epoch ms of the slot's latest OAuth credential rotation. The control plane keeps it
+    /// current from `vm.claude.refreshed_at`; the data plane compares it with an attempt's
+    /// start time to tell a stale-token 401 from a genuinely rejected credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_rotated_at_ms: Option<u64>,
+    /// Epoch ms at which the upstream attempt behind this update began. The data plane stamps
+    /// it on an `auth_dead` observation: a 401 from an attempt that began before the slot's
+    /// latest rotation reports the access token that rotation replaced, not the credential
+    /// now in use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_started_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

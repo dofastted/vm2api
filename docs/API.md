@@ -92,34 +92,9 @@ OpenAI 模型页的 Fast 开关只对已同步、已启用且目录明确声明 
 
 #### 在 Codex 启用本地视频 MCP
 
-macOS / Linux 安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)，沿用欢迎页 Codex 配置的 `model`、`[model_providers.vm2api]`、`base_url`（HTTPS 或本机回环 `/v1`）和 `env_key = "VM2API_KEY"`。从已有 `VM2API_KEY` 环境变量的终端启动 Codex。用客户端 Key，勿填管理密钥。
+安装、使用、版本要求和常见问题见 [Codex 本地视频 MCP](codex-video-mcp.md)。
 
-1. 下载[单文件脚本](../scripts/codex-video-mcp.py)并记下绝对路径。已签出仓库时直接使用仓库里的脚本。发布后可运行 `curl -fLsS https://raw.githubusercontent.com/dofastted/vm2api/main/scripts/codex-video-mcp.py -o ~/.codex/codex-video-mcp.py`。
-2. 在 `$CODEX_HOME/config.toml`（默认 `~/.codex/config.toml`）追加下列配置，替换两个绝对路径。重启 Codex，首次启动由 uv 安装依赖。桌面应用找不到 `uv` 时，将 `command` 改成 `command -v uv` 输出的绝对路径。
-
-```toml
-[mcp_servers.vm2api_video]
-command = "uv"
-args = ["run", "--no-project", "--script", "/绝对路径/codex-video-mcp.py", "/绝对路径/视频目录"]
-env_vars = ["VM2API_KEY", "CODEX_HOME"]
-omit_tools_from = ["deferred", "code_mode"]
-startup_timeout_sec = 120
-tool_timeout_sec = 1800
-```
-
-3. 拖入 MP4 / WebM 或粘贴它的绝对路径，输入「分析第 4 到 6 秒的画面和声音」，核对授权提示中的路径。追问「第 8 秒呢」会沿用 `source_ref`。移除时执行 `codex mcp remove vm2api_video`，重启 Codex 并删除自行下载的脚本。
-
-已安装的用户在原 `[mcp_servers.vm2api_video]` 下补上 `omit_tools_from` 这一行并重启即可，避免重复注册。它仅对这个服务关闭延迟发现和 Code Mode 入口，让 Codex 在普通首轮、续聊、工具回传和视频追问的每次对话请求中直接携带 `get_metadata` 和 `video_view` 的说明及参数。普通聊天只声明工具，上传仍需选定文件并获得授权。
-
-此设置适用于能在本机运行该 stdio 服务且支持直接声明的 Codex。CLI 0.179.0 和内置同版 CLI 的桌面端将两个函数放在 Responses 的 `input` 中，位于 `additional_tools` 下的 `mcp__vm2api_video` 命名空间。宿主会规范化 JSON Schema，MCP 仍校验完整约束。旧版、仅支持 Code Mode、禁用本地工具的宿主及桌面端独立后台请求可能省略这些声明。
-
-目录授权要求宿主支持 MCP 表单确认，每个新文件单独确认。也可把末项换成一个已选定视频的绝对路径，预授权该文件。请使用真实路径，避开符号链接、硬链接。仅接受可解码、有视频轨且不超过 512 MiB 的普通文件。宿主只显示文件名时，请粘贴绝对路径。非交互 `codex exec` 可能拒绝工具审批，请在交互式 Codex 中确认。
-
-`get_metadata(path)` 返回官方元数据与原始 `source_ref`。已有当前 Key 可访问的 `sediment://file_…` 附件可直接调用 `video_view`，只查元数据时传 `modalities=[]`。保留首个文本块中的 `next_cursor` 和窗口参数逐页读取，音频可能在后续页才出现。模型和客户端都需支持 MCP 图片、音频块。桌面版 Astra 实测可接收 PNG 与 WAV。
-
-上传和等待期间，MCP 对连接开启 TCP keepalive，并每 5 秒向 Codex 发一次进度通知（Codex 0.179.0 只写入日志，界面不显示）。上传断线或遇到官方 5xx 时从头重传，最多 4 次。只要字节还在传就不限总时长，连续 300 秒没有进展才放弃。Codex 自己的 `tool_timeout_sec` 不随进度延长，已安装的用户请把它从 320 改为 1800，再更新脚本，否则大文件仍会被 Codex 提前中止。
-
-原片由本机直传 OpenAI 签名存储。网关经手创建与确认信息、官方工具结果以及模型请求中的抽帧和音频。MCP 仅在进程内缓存最近 16 份元数据，最长 24 小时。宿主可保存对话、路径及工具结果。撤销 Key 或移除 MCP 后，上游副本仍按官方策略留存，当前接口未提供删除操作。
+原片由本机直传 OpenAI 签名存储。网关经手创建与确认信息、官方工具结果以及模型请求中的抽帧和音频。撤销 Key 或移除 MCP 后，上游副本仍按官方策略留存，当前接口未提供删除操作。
 
 #### 网关请求
 
@@ -638,6 +613,8 @@ VM / 节点下线通知由「设置 → 系统 → 通知」的 `notify.events.v
 同一次下线只通知一次，不同 VM 不共享告警冷却；发送失败在后续检查中仅重试失败通道，VM 恢复、删除、进入人工停调或维护状态后取消待发告警。投递状态保存在内存中；控制面重启后重新建立基线，已失联的节点和内核终止故障会重新告警，原已停止的 VM 不补发。此事件独立于按凭证可用性判断的 `account_down`；额度冷却、人工停调、维护及未知运行状态不直接触发下线通知；凭证失效后被自动停机的 VM 也不触发，失效本身已单独通知。
 
 账号数量和账号告警与「虚拟机」页使用同一份调度器实时健康结果：封禁、吊销、需人工处理分别写明；疑似封禁（复核中）、代理异常和故障冷却计为「故障」，不发凭证告警；会话或并发占满仍算有效；人工关闭和无凭证的槽位计为「已关闭」。「今日新增异常」按问题开始时间判断，不按最近一次探测或刷新时间。
+
+同一账号的同一种状态只通知一次：吊销、封禁、失效经两次检查确认后各发一条，之后状态抖动、控制面重启或升级都不再重发；重新授权恢复满 30 分钟后再次失效才算新状态。账号池偏低与账号池为空算同一件事，变空时升级为紧急再发一条；池内账号数少于「最低可用数」时，以实际启用的账号数为阈值。告警条件消失满 30 分钟才发「已恢复」。订阅和 API Key 到期只在进入预警期、剩 3 天和已到期时各发一条，有效期短于预警天数的密钥不提醒。错误率不计调用方自身的错误请求；账号池告警期间，因没有可用账号而失败的请求也不再另报。开启「一切正常时不发汇总」时不发定期汇总，因为异常都已单独通知；想定期收到汇总请关闭它。
 
 内部 `/internal/health` 暴露 `healthy`、`unhealthy_reason`、`recovering`、`closed_slots`、`cli_restarts`、`ready_slots`、`cli_pid`。`ready_slots=0` 且 CLI 存活是忙，`recovering=true` 是内核自身恢复；二者都不是容器重启理由。旧字段 `wedged_slots` 已移除。
 
