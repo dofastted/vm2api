@@ -650,6 +650,9 @@ pub struct RememberRefusalOutcome {
     pub upstream_refusal: bool,
     /// The device cooldown this refusal started (`null` otherwise).
     pub disposition: Option<Disposition>,
+    /// The `refusal_guards` key this call wrote, so a later false-positive verdict removes the
+    /// same row (`None` when nothing was written).
+    pub guard_fingerprint: Option<String>,
 }
 
 /// Default provisional TTL (2h) for heuristic upstream `stop_reason="refusal"` hits so a single
@@ -665,6 +668,7 @@ pub async fn remember_refusal(
     let none = RememberRefusalOutcome {
         upstream_refusal: content_refusal,
         disposition: None,
+        guard_fingerprint: None,
     };
     if !input.refusal_enabled {
         return none;
@@ -724,13 +728,18 @@ pub async fn remember_refusal(
             chunk_signatures: None,
         })
         .await;
-    if remembered.is_err() || !content_refusal || !input.device_block_enabled {
+    if remembered.is_err() {
         return none;
     }
+    let disposition = if content_refusal && input.device_block_enabled {
+        cool_upstream_refusal_device(writer, &req.device_id(), Some(fingerprint.clone())).await
+    } else {
+        None
+    };
     RememberRefusalOutcome {
         upstream_refusal: content_refusal,
-        disposition: cool_upstream_refusal_device(writer, &req.device_id(), Some(fingerprint))
-            .await,
+        disposition,
+        guard_fingerprint: Some(fingerprint),
     }
 }
 

@@ -221,3 +221,13 @@ async fn ws_responses_cancel_forwards_upstream_terminal_usage_and_bills() {
     e2e_gateway::ws_and_realtime::ws_responses_cancel_forwards_upstream_terminal_usage_and_bills()
         .await;
 }
+#[tokio::test]
+async fn legitimate_adjudication_removes_the_written_refusal_guard() {
+    e2e_gateway::refusal_guard_release::legitimate_adjudication_removes_the_written_refusal_guard()
+        .await;
+}
+#[tokio::test]
+async fn legitimate_adjudication_removes_the_guard_when_body_differs_from_inbound() {
+    e2e_gateway::refusal_guard_release::legitimate_adjudication_removes_the_guard_when_body_differs_from_inbound()
+        .await;
+}

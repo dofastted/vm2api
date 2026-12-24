@@ -50,7 +50,7 @@ use vm2_review::jev::alert::FailureWatch;
 use vm2_review::jev::builtins::JevBuiltins;
 use vm2_review::jev::client::{AbortSignal, ClientOptions, JevClient, SystemClock};
 use vm2_review::jev::http::{JudgeTransport, ReqwestTransport};
-use vm2_risk::gate::{RememberRefusal, RequestView, remember_refusal};
+use vm2_risk::gate::{RememberRefusal, RememberRefusalOutcome, RequestView, remember_refusal};
 use vm2_risk::index::{LoadRetry, RiskIndex, load_at_start};
 use vm2_risk::policy::{
     REFUSAL_DEVICE_BLOCK_SETTING, REFUSAL_GUARD_SETTING, REFUSAL_SESSION_BLOCK_SETTING,
@@ -282,12 +282,6 @@ pub(crate) fn is_low_signal_inbound(inbound: Option<&JsonValue>, fallback_text: 
 /// Scope platform of a selected account.
 pub fn account_platform(account: Option<&JsonValue>) -> &'static str {
     vm2_review::jev::scope::scope_platform_of(account.map(to_js).as_ref())
-}
-
-/// Compute the exact `refusal_guards` fingerprint used by `vm2-risk::gate::remember_refusal`.
-pub(crate) fn compute_refusal_guard_fingerprint(inbound_json: &JsonValue) -> String {
-    let inbound_js = to_js(inbound_json);
-    vm2_review::refusal::refusal_fingerprint(None, Some(&inbound_js))
 }
 
 fn to_js(v: &JsonValue) -> JsValue {
@@ -1402,7 +1396,7 @@ impl Vm2RiskEngine {
     pub async fn remember_upstream_refusal(
         &self,
         input: &UpstreamRefusalRememberInput<'_>,
-    ) -> Option<String> {
+    ) -> Option<RememberRefusalOutcome> {
         if input.is_auto_mode_classifier {
             return None;
         }
@@ -1443,7 +1437,7 @@ impl Vm2RiskEngine {
             },
         )
         .await;
-        outcome.disposition.and_then(|d| d.expires_at)
+        Some(outcome)
     }
 
     /// Tier-1 `refusal_guard` check (`active_cooldown_block` + `RiskIndex` device bans + exact

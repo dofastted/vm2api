@@ -1271,7 +1271,11 @@ impl UnifiedPreDispatchGate {
         }
     }
 
-    fn maybe_submit_auto_backfill(&self, input: &UpstreamRefusalRememberInput<'_>) {
+    fn maybe_submit_auto_backfill(
+        &self,
+        input: &UpstreamRefusalRememberInput<'_>,
+        guard_fingerprint: Option<String>,
+    ) {
         if input.is_auto_mode_classifier {
             return;
         }
@@ -1327,9 +1331,6 @@ impl UnifiedPreDispatchGate {
             input.error_message.to_owned()
         };
 
-        let guard_fingerprint = Some(crate::vm2_engine::compute_refusal_guard_fingerprint(
-            input.inbound_json,
-        ));
         let now_ms = Utc::now().timestamp_millis().max(0) as u64;
         self.auto_backfill.submit_learn_event(RefusalLearnEvent {
             request_id: input.request_id.to_owned(),
@@ -3981,11 +3982,17 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         if input.is_auto_mode_classifier {
             return Ok(None);
         }
-        self.maybe_submit_auto_backfill(input);
-        let Some(vm2) = self.vm2_engine.as_ref() else {
-            return Ok(None);
+        // Write first: the learner may delete the guard as a false positive, which needs the
+        // written key and must not run ahead of the write.
+        let outcome = match self.vm2_engine.as_ref() {
+            Some(vm2) => vm2.remember_upstream_refusal(input).await,
+            None => None,
         };
-        Ok(vm2.remember_upstream_refusal(input).await)
+        let (guard_fingerprint, disposition) = outcome
+            .map(|o| (o.guard_fingerprint, o.disposition))
+            .unwrap_or_default();
+        self.maybe_submit_auto_backfill(input, guard_fingerprint);
+        Ok(disposition.and_then(|d| d.expires_at))
     }
 
     fn gemini_429_block_enabled(&self) -> bool {
