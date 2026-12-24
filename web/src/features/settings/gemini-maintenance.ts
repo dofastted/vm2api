@@ -147,7 +147,7 @@ const MAINTENANCE_ERROR_LABELS: Record<string, string> = {
   gemini_maintenance_google_not_tested:
     '本地自检不含 Google 账号资格与真实推理，请在下方手动试聊验证',
   gemini_oauth_tools_missing:
-    '宿主机缺少必需运行工具（node/ip/nft/setpriv/bwrap/curl/openvt 等）',
+    '宿主机缺少必需运行工具（ip/nft/setpriv/bwrap/curl/openvt 等）',
   gemini_release_redemption_required: '当前签名版本需要完成 CRAG 兑换激活',
   gemini_maintenance_downgrade_blocked:
     '目标版本低于当前已安装版本，不会自动降级；如需退回上一版请使用回滚',

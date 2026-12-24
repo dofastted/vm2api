@@ -1,5 +1,6 @@
 import { createElement } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { readFileSync } from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { AboutPane } from './about-pane'
@@ -77,6 +78,17 @@ describe('release check display', () => {
     const html = renderStatus({})
     expect(html).toContain('kin-worker / kin-egress')
     expect(html).not.toContain('Go 遥测')
+  })
+
+  it('keeps the slot rebuild dialogs free of the retired Go telemetry wording', () => {
+    for (const file of [
+      '../fleet/fleet-dialogs.tsx',
+      '../vm/detail-page.tsx',
+      '../vm/vm-slot-dialogs.tsx',
+    ]) {
+      const source = readFileSync(new URL(file, import.meta.url), 'utf8')
+      expect(source, file).not.toMatch(/Go\s+遥测/)
+    }
   })
 
   it('uses kernel sync copy instead of legacy wrap-cli wording while noting the compatible API route', () => {

@@ -89,6 +89,12 @@ it.skipIf(process.platform === 'win32')(
   }
 )
 
+it('lists only the tools the Python host actually requires', () => {
+  const label = geminiMaintenanceCodeLabel('gemini_oauth_tools_missing')
+  expect(label).toContain('bwrap')
+  expect(label).not.toMatch(/\bnode\b/)
+})
+
 describe('maintenanceQueryOptions', () => {
   it('returns the unavailable/bootstrap status as data', async () => {
     const status = {

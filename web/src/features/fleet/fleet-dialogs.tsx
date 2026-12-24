@@ -131,8 +131,8 @@ export function FleetDialogs({
           </DialogHeader>
           <p className='text-sm text-muted-foreground'>
             重装当前内核：本地槽换挂载的 kernel / cli-node
-            并重启进程；集群槽用同一份 kernel、cli-node 和 Go
-            遥测重建镜像，再换容器。凭证和指纹保留。
+            并重启进程；集群槽用同一份 kernel 和 cli-node
+            重建镜像，再换容器。凭证和指纹保留。
           </p>
           <DialogFooter>
             <Button
@@ -168,8 +168,7 @@ export function FleetDialogs({
           <DialogHeader>
             <DialogTitle>重装当前内核</DialogTitle>
             <DialogDescription>
-              本地槽和集群槽都换成当前 kernel、cli-node 与 Go 遥测。Codex
-              槽不参与。
+              本地槽和集群槽都换成当前 kernel 与 cli-node。Codex 槽不参与。
             </DialogDescription>
           </DialogHeader>
           <ChoiceTiles
