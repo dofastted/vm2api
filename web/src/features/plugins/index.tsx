@@ -285,7 +285,7 @@ function SlotIdentity({ slot }: { slot: PluginSlotState }) {
       <Link
         to='/vm/$id'
         params={{ id: slot.vm_id }}
-        className='rounded-xs font-mono text-xs font-medium text-primary outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring'
+        className='m-tap rounded-xs font-mono text-xs font-medium text-primary outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring max-md:-my-2.5'
       >
         {slot.vm_id}
         {slot.vm_name && slot.vm_name !== slot.vm_id
@@ -1435,7 +1435,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                 </div>
               ) : (
                 <div className='overflow-x-auto'>
-                  <Table>
+                  <Table className='m-cards'>
                     <TableHeader>
                       <TableRow>
                         <TableHead>时间</TableHead>
@@ -1454,35 +1454,52 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                       {plugin.runs.map((run: PluginRunRecord) => (
                         <TableRow key={run.id}>
                           <TableCell
+                            data-m='head'
                             className='text-xs whitespace-nowrap'
                             title={fmtExpiresAt(run.finished_at)}
                           >
                             {fmtAgo(run.finished_at)}
                           </TableCell>
-                          <TableCell>
+                          <TableCell data-m='end'>
                             <Badge variant='outline' className='text-[11px]'>
                               {triggerLabel(run.trigger_kind)}
                             </Badge>
                           </TableCell>
-                          <TableCell className='font-mono text-xs'>
+                          <TableCell
+                            data-m='full'
+                            data-label='目标'
+                            className='font-mono text-xs'
+                          >
                             {run.vm_id ||
                               (run.trigger_kind === 'scheduled'
                                 ? '降级/受限/未探测槽位'
                                 : '全部运行中 OpenAI 槽')}
                           </TableCell>
-                          <TableCell className='font-mono text-xs tabular-nums'>
+                          <TableCell
+                            data-label='总计'
+                            className='font-mono text-xs tabular-nums'
+                          >
                             {run.total}
                           </TableCell>
-                          <TableCell className='font-mono text-xs text-[color:var(--status-ok)] tabular-nums'>
+                          <TableCell
+                            data-label='正常'
+                            className='font-mono text-xs text-[color:var(--status-ok)] tabular-nums'
+                          >
                             {run.normal_count}
                           </TableCell>
-                          <TableCell className='font-mono text-xs text-[color:var(--status-bad)] tabular-nums'>
+                          <TableCell
+                            data-label='降级'
+                            className='font-mono text-xs text-[color:var(--status-bad)] tabular-nums'
+                          >
                             {run.degraded_count}
                           </TableCell>
-                          <TableCell className='font-mono text-xs text-[color:var(--status-warn)] tabular-nums'>
+                          <TableCell
+                            data-label='瞬时错误'
+                            className='font-mono text-xs text-[color:var(--status-warn)] tabular-nums'
+                          >
                             {run.error_count}
                           </TableCell>
-                          <TableCell className='text-xs'>
+                          <TableCell data-label='探测详情' className='text-xs'>
                             {run.summary?.probes?.length ? (
                               <details>
                                 <summary className='cursor-pointer'>
@@ -1503,10 +1520,17 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                               '—'
                             )}
                           </TableCell>
-                          <TableCell className='font-mono text-xs tabular-nums'>
+                          <TableCell
+                            data-label='切代理'
+                            className='font-mono text-xs tabular-nums'
+                          >
                             {run.switched_count}
                           </TableCell>
-                          <TableCell className='max-w-[280px] truncate font-mono text-xs text-muted-foreground'>
+                          <TableCell
+                            data-m='full'
+                            data-label='切换详情'
+                            className='max-w-[280px] truncate font-mono text-xs text-muted-foreground max-md:max-w-none'
+                          >
                             {run.summary?.switched?.length
                               ? run.summary.switched
                                   .map(
