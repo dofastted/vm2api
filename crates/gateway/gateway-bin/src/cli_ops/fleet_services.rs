@@ -334,7 +334,9 @@ fn egress_outcome(mut done: Done, egress: Value) -> Done {
             Some("not_attempted") => {
                 format!("exit helper {id} still runs Go: not attempted after the failure")
             }
-            Some("kept_go") => format!("exit helper {id} still runs Go: KIN_EGRESS_ENGINE=go"),
+            Some("kept_go") => format!(
+                "exit helper {id} still runs Go: KIN_EGRESS_ENGINE / KIN_EGRESS_BIN select the Go program"
+            ),
             _ => format!("exit helper {id} left as it is: {why}"),
         });
     }
