@@ -1,7 +1,4 @@
 {
-  "pool": {
-    "reset_priority": false
-  },
   "quota": {
     "safety_ratio": 0.95,
     "weekly_safety_ratio": 0.95
@@ -26,9 +23,6 @@
       "weekly_safety_ratio": 0.95
     }
   },
-  "failover": {
-    "max_account_switches": 3
-  },
   "gemini": {
     "pool": {
       "circuit_failure_threshold": 3,
@@ -36,6 +30,26 @@
     },
     "shm": {
       "response_mb": 64
+    }
+  },
+  "vendors": {
+    "anthropic": {
+      "scheduler": {
+        "reset_priority": false,
+        "max_account_switches": 3
+      }
+    },
+    "openai": {
+      "scheduler": {
+        "reset_priority": false,
+        "max_account_switches": 3
+      }
+    },
+    "google": {
+      "scheduler": {
+        "reset_priority": false,
+        "max_account_switches": 3
+      }
     }
   }
 }

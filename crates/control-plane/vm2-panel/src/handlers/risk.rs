@@ -3577,6 +3577,7 @@ fn fold_intercept_rows(rows: &[Value]) -> Map<String, Value> {
             "jev" => "Jev 模型放行".into(),
             "regex" => "正则未命中".into(),
             "fail-open" => "模型故障放行".into(),
+            "user-empty" => "无用户输入豁免".into(),
             "classifier" => "内置分类器豁免".into(),
             "unchecked" => "未检查".into(),
             "platform" => "OpenAI 平台未接入".into(),

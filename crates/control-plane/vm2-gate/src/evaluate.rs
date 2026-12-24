@@ -987,6 +987,8 @@ pub fn after_judge(
     }
     let by = if reason_is("safe") || reason_is("replay") {
         "jev"
+    } else if reason_is("user_empty") {
+        "user-empty"
     } else if reason_is("skip") {
         if step.scanned { "regex" } else { "unchecked" }
     } else {
@@ -1097,5 +1099,26 @@ mod tests {
         assert!(rev_dec.is_pass());
         let r_margin = rev_dec.jev_margin.expect("margin present on reverse pass");
         assert!((r_margin - 0.08).abs() < 1e-9, "got {r_margin}");
+    }
+
+    #[test]
+    fn after_judge_maps_user_empty_without_fail_open_mislabeling() {
+        let (cfg, req, ectx, step) = test_step(0.5, true);
+
+        let empty_dec = after_judge(&cfg, &req, &ectx, &step, Verdict::pass("user_empty"));
+        assert!(empty_dec.is_pass());
+        let empty_json = vm2_jscompat::string::lossy(empty_dec.intercept.as_deref().unwrap());
+        assert_eq!(
+            empty_json,
+            r#"{"kind":"pass","by":"user-empty","keyword":"","rule":""}"#
+        );
+
+        let unavail_dec = after_judge(&cfg, &req, &ectx, &step, Verdict::unavailable(true, &[]));
+        assert!(unavail_dec.is_pass());
+        let unavail_json = vm2_jscompat::string::lossy(unavail_dec.intercept.as_deref().unwrap());
+        assert_eq!(
+            unavail_json,
+            r#"{"kind":"pass","by":"fail-open","keyword":"","rule":""}"#
+        );
     }
 }
