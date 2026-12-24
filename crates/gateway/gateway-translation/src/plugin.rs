@@ -302,7 +302,7 @@ impl Plugin {
         // closed rather than leaking any text.
         let secret = if stored.enabled {
             let secret = self.resolve(&stored.config)?;
-            if !public.mode.is_local() && secret.is_none() {
+            if public.needs_provider() && secret.is_none() {
                 return Err(TranslationError::new("translation_key_missing").into());
             }
             secret

@@ -113,6 +113,11 @@ export type ClaudeTranslationStats = {
   p95_ms: number
 }
 
+export type ClaudeTranslationRules = Record<
+  string,
+  ClaudeTranslationMode | 'off'
+>
+
 export type ClaudeTranslationConfig = {
   enabled: boolean
   /** `zh-en` and `en-zh` call DeepSeek; `s2t` and `t2s` are converted locally. */
@@ -124,6 +129,14 @@ export type ClaudeTranslationConfig = {
   api_base: string
   /** Wire protocol of the endpoint: `openai` (`/chat/completions`) or `anthropic` (`/v1/messages`). */
   protocol: 'openai' | 'anthropic'
+  /** What selects the direction: `mode` for everything, or one kind of rule. */
+  rule_scope: 'global' | 'api_key' | 'account'
+  /** Without a rule of its own a request takes `mode`, or is not translated. */
+  rule_fallback: 'global' | 'off'
+  /** By internal key ID, never by credential. */
+  api_key_rules: ClaudeTranslationRules
+  /** By slot ID: one slot holds one Claude account. */
+  account_rules: ClaudeTranslationRules
   timeout_ms: number
   adaptive_prompt: boolean
   split_prompt: boolean

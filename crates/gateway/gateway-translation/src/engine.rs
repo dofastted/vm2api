@@ -243,6 +243,10 @@ pub struct Request<'a> {
     pub received_at_ms: Option<f64>,
     /// Only the Anthropic protocol carries typed `AskUserQuestion` answers.
     pub answers: bool,
+    /// Opaque internal ID of the inbound API key. Never the presented credential.
+    pub api_key_id: Option<&'a str>,
+    /// ID of the slot, and so of the Claude account, that serves the attempt.
+    pub account_id: Option<&'a str>,
     /// The slot's data boundary, set when its native redaction is on: answers `true` when
     /// `text` carries content the deployment's redactor would mask. What it rejects is not
     /// sent to the provider — the failure policy then decides between forwarding the
@@ -377,13 +381,15 @@ impl Engine {
         req: Request<'_>,
     ) -> Result<Outcome, Failure> {
         let settings = self.settings();
-        let config = settings.config.clone();
-        if !config.enabled {
+        let mut config = settings.config.clone();
+        let mode = config.mode_for(req.api_key_id, req.account_id);
+        let (true, Some(mode)) = (config.enabled, mode) else {
             return Ok(Outcome {
                 meta: None,
                 changed: false,
             });
-        }
+        };
+        config.mode = mode;
         // Stale settings (a promotion whose re-read failed): the provider is off-limits, but
         // the last-known failure policy still governs the request — `forward` lets the
         // original text through to Claude, `reject` answers 503 (review 4.1). A turn that
@@ -836,6 +842,39 @@ mod tests {
         engine.stats()[field]
             .as_u64()
             .unwrap_or_else(|| panic!("stat {field}"))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_rule_of_the_serving_account_picks_the_direction() {
+        use crate::config::{RuleAction, RuleFallback, RuleScope};
+        let config = TranslationConfig {
+            enabled: true,
+            rule_scope: RuleScope::Account,
+            rule_fallback: RuleFallback::Off,
+            account_rules: [
+                ("tw".to_owned(), RuleAction::Translate(Mode::S2t)),
+                ("us".to_owned(), RuleAction::Translate(Mode::ZhEn)),
+            ]
+            .into(),
+            on_failure: OnFailure::Reject,
+            ..TranslationConfig::default()
+        };
+        let s = service(config, Some("mock"), vec![Step::Ok("Continue")]);
+        for (account, text, calls) in [
+            (None, "继续", 0),
+            (Some("other"), "继续", 0),
+            (Some("tw"), "繼續", 0),
+            (Some("us"), "Continue", 1),
+        ] {
+            let mut items = msg("继续");
+            let req = Request {
+                account_id: account,
+                ..Request::default()
+            };
+            s.engine.translate(&mut items, req).await.unwrap();
+            assert_eq!(last_text(&items), text, "{account:?}");
+            assert_eq!(s.mock.calls().len(), calls, "{account:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
