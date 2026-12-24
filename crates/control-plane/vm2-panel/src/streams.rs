@@ -141,8 +141,8 @@ impl SchedulerEventHub {
     }
 }
 
-/// What Node forwards when the scheduler reports a lagging subscriber (scheduler-daemon router.rs:528
-/// emits `event: snapshot_required`, which the panel proxy re-sanitizes without a cursor).
+/// What Node forwards when the scheduler reports a lagging subscriber (the scheduler
+/// emitted `event: snapshot_required`, which the panel proxy re-sanitizes without a cursor).
 pub fn scheduler_lag_frame(now: i64) -> SseFrame {
     let data = json!({
         "cursor": null, "epoch": null, "seq": null, "ts": now, "ts_ms": now,

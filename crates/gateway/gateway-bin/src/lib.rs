@@ -1,4 +1,3 @@
-pub mod cache_bridge;
 pub mod cli_ops;
 pub mod cluster_ready;
 pub mod codex_cooldown_revalidation;
@@ -19,12 +18,10 @@ mod native_redaction;
 pub mod p2_routes;
 pub mod proxy;
 pub mod route_manifest;
-pub mod scheduler_host;
 pub mod scheduler_runtime;
 pub mod telemetry;
 pub mod wiring;
 
-pub use cache_bridge::*;
 pub use codex_cooldown_revalidation::*;
 pub use codex_supervisor::*;
 pub use config::*;
@@ -35,7 +32,6 @@ pub use handover::*;
 pub use p2_routes::*;
 pub use proxy::*;
 pub use route_manifest::{OwnerConfig, RouteClass, RouteManifest, RouteOwnership};
-pub use scheduler_host::*;
 pub use scheduler_runtime::*;
 pub use telemetry::*;
 pub use wiring::*;
@@ -48,16 +44,13 @@ mod tests {
     use bytes::Bytes;
     use compact_str::CompactString;
     use futures_util::stream;
-    use gateway_store::{ApiKeyAuthRecord, CacheInvalidator};
+    use gateway_store::ApiKeyAuthRecord;
     use http_body_util::BodyExt;
     use hyper_util::rt::TokioIo;
     use scheduler_core::{EngineOptions, SchedulerEngine};
-    use scheduler_daemon::router::CacheInvalidationSink;
     use serde_json::{Value, json};
 
-    /// The gateway adds four internal endpoints to the scheduler's (Node reaches two of them over the
-    /// scheduler socket); contracts/scheduler-ipc.json is the shared list. The scheduler's own 18 are
-    /// proven against its real router in scheduler-daemon/tests/ipc_contract.rs.
+    /// contracts/scheduler-ipc.json lists the internal endpoints served on the TCP port.
     #[test]
     fn gateway_internal_endpoints_match_the_ipc_manifest() {
         use std::collections::BTreeSet;
@@ -67,30 +60,22 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .filter(|e| {
-                e["served_on"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|s| s == "scheduler_uds_embedded" || s == "gateway_http")
-            })
             .map(|e| e["path"].as_str().unwrap().to_owned())
             .collect();
         let mut found = BTreeSet::new();
-        for src in [include_str!("scheduler_host.rs"), include_str!("proxy.rs")] {
-            let production = src.split("\n#[cfg(test)]").next().unwrap();
-            for line in production.lines() {
-                let t = line.trim_start();
-                if t.starts_with("//") {
-                    continue;
-                }
-                let mut rest = t;
-                while let Some(i) = rest.find("\"/internal/v1/") {
-                    let tail = &rest[i + 1..];
-                    let end = tail.find('"').unwrap();
-                    found.insert(tail[..end].to_owned());
-                    rest = &tail[end..];
-                }
+        let src = include_str!("proxy.rs");
+        let production = src.split("\n#[cfg(test)]").next().unwrap();
+        for line in production.lines() {
+            let t = line.trim_start();
+            if t.starts_with("//") {
+                continue;
+            }
+            let mut rest = t;
+            while let Some(i) = rest.find("\"/internal/v1/") {
+                let tail = &rest[i + 1..];
+                let end = tail.find('"').unwrap();
+                found.insert(tail[..end].to_owned());
+                rest = &tail[end..];
             }
         }
         assert_eq!(
@@ -100,18 +85,8 @@ mod tests {
     }
     use std::convert::Infallible;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tower::ServiceExt;
-
-    struct CountingInvalidator(AtomicUsize);
-
-    impl CacheInvalidator for CountingInvalidator {
-        fn invalidate_prefixes(&self, prefixes: &[String], _reason: Option<&str>) -> usize {
-            self.0.fetch_add(prefixes.len(), Ordering::SeqCst);
-            prefixes.len()
-        }
-    }
 
     #[test]
     fn dataplane_mode_defaults_to_off_safely() {
@@ -171,15 +146,6 @@ mod tests {
             HandoverCoordinator::format_event("handover-released", true),
             r#"{"event":"handover-released","ok":true}"#
         );
-    }
-
-    #[test]
-    fn store_cache_bridge_forwards_to_invalidator() {
-        let inv = Arc::new(CountingInvalidator(AtomicUsize::new(0)));
-        let sink = StoreCacheInvalidationSink::new(inv.clone());
-        let prefixes = vec!["apikey:".to_owned(), "entity:".to_owned()];
-        assert_eq!(sink.invalidate_prefixes(&prefixes, Some("restore")), 2);
-        assert_eq!(inv.0.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -271,69 +237,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn embedded_scheduler_uds_serves_health_and_cache_invalidate() {
-        let tmp = std::env::temp_dir().join(format!(
-            "kin-gw-uds-test-{}-{}",
-            std::process::id(),
-            CompactString::const_new("a")
-        ));
-        let sock = tmp.join("scheduler.sock");
-        let token_file = tmp.join("scheduler.token");
-        let cap_file = tmp.join("scheduler.cap.json");
-        let token = "tok_gw_embedded_123".to_owned();
-
-        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-        let inv = Arc::new(CountingInvalidator(AtomicUsize::new(0)));
-        let sink: Arc<dyn CacheInvalidationSink> =
-            Arc::new(StoreCacheInvalidationSink::new(inv.clone()));
-
-        let host = start_embedded_scheduler_uds(
-            Arc::clone(&engine),
-            sock.clone(),
-            Some(token_file.clone()),
-            Some(cap_file.clone()),
-            token.clone(),
-            Some(sink),
-            5_000,
-        )
-        .await
-        .expect("embedded scheduler UDS should start");
-
-        assert!(token_file.exists());
-        assert!(cap_file.exists());
-
-        // Send POST /internal/v1/cache/invalidate over real UnixStream
-        let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .unwrap();
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let req = http::Request::builder()
-            .method(Method::POST)
-            .uri("/internal/v1/cache/invalidate")
-            .header("host", "localhost")
-            .header("x-kin-internal-token", &token)
-            .header("content-type", "application/json")
-            .body(Body::from(
-                r#"{"prefixes":["apikey:","risk:"],"reason":"test"}"#,
-            ))
-            .unwrap();
-        let resp = sender.send_request(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body: Value =
-            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-        assert_eq!(body["ok"], true);
-        assert_eq!(body["invalidated"], 2);
-        assert_eq!(inv.0.load(Ordering::SeqCst), 2);
-
-        host.shutdown().await;
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -492,67 +395,6 @@ mod tests {
         assert_eq!(body["billing_pending"], 0);
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn embedded_scheduler_uds_serves_gateway_stats_with_token() {
-        let tmp =
-            std::env::temp_dir().join(format!("kin-gw-uds-stats-test-{}", std::process::id()));
-        let sock = tmp.join("scheduler.sock");
-        let token = "tok_uds_stats_456".to_owned();
-
-        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-        let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-        let collector = GatewayStatsCollector {
-            engine: Arc::clone(&engine),
-            handover: Arc::clone(&handover),
-            store: None,
-            dataplane_mode: DataplaneMode::Anthropic,
-            worker_threads: 4,
-            background_tasks: Arc::new(vec!["billing_flusher"]),
-        };
-
-        let host = start_embedded_scheduler_uds_with_stats(
-            Arc::clone(&engine),
-            sock.clone(),
-            None,
-            None,
-            token.clone(),
-            None,
-            Some(collector),
-            5_000,
-        )
-        .await
-        .expect("embedded scheduler UDS with stats should start");
-
-        let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .unwrap();
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-
-        let req = http::Request::builder()
-            .method(Method::GET)
-            .uri("/internal/v1/gateway/stats")
-            .header("host", "localhost")
-            .header("x-kin-internal-token", &token)
-            .body(Body::empty())
-            .unwrap();
-        let resp = sender.send_request(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body: Value =
-            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-        assert_eq!(body["ok"], true);
-        assert_eq!(body["worker_threads"], 4);
-        assert_eq!(body["active_leases"], 0);
-        assert_eq!(body["inflight_streams"], 0);
-        assert_eq!(body["db_driver"], "postgres");
-
-        host.shutdown().await;
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
     #[tokio::test]
     async fn wired_runtime_spawns_and_stops_background_tasks_cleanly() {
         let tmp = std::env::temp_dir().join(format!("kin-gw-wired-rt-test-{}", std::process::id()));
@@ -677,7 +519,6 @@ mod tests {
         std::fs::create_dir_all(&data_dir).unwrap();
         let override_path = data_dir.join("claude-code-spec.override.json");
         let crag_sock = tmp.join("crag-slot.sock");
-        let sched_sock = tmp.join("scheduler.sock");
 
         // Start mock CRAG UDS listener enforcing `x-kin-internal-token` on `POST /internal/v1/spec/reload`.
         let crag_listener = UnixListener::bind(&crag_sock).unwrap();
@@ -805,7 +646,7 @@ mod tests {
         let token = "gw_reload_secret_999".to_owned();
         let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
         let http_state = GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::Off, None)
-            .with_spec_reload(token.clone(), coord.clone());
+            .with_spec_reload(token.clone(), coord);
         let app = build_gateway_router(http_state);
 
         // 1. Unauthorized POST -> 401
@@ -888,53 +729,34 @@ mod tests {
         assert_eq!(ok_json["crag_slots"]["reloaded"], 1);
         assert_eq!(registry.spec().spec_revision, "2026-12-06.88");
 
-        // 5. Embedded scheduler UDS also exposes POST /internal/v1/spec/reload with token guard.
-        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-        let sched_host = start_embedded_scheduler_uds_with_services(
-            engine,
-            sched_sock.clone(),
-            None,
-            None,
-            token.clone(),
-            None,
-            None,
-            Some(coord),
-            5_000,
-        )
-        .await
-        .expect("embedded scheduler UDS with spec reload should start");
-
+        // 5. A second reload picks up the new override file.
         raw_spec["spec_revision"] = json!("2026-12-06.99");
         std::fs::write(
             &override_path,
             serde_json::to_string_pretty(&raw_spec).unwrap(),
         )
         .unwrap();
-
-        let stream = tokio::net::UnixStream::connect(&sched_sock).await.unwrap();
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        let second_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/internal/v1/spec/reload")
+                    .header("x-kin-internal-token", &token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
             .await
             .unwrap();
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let uds_req = http::Request::builder()
-            .method(Method::POST)
-            .uri("/internal/v1/spec/reload")
-            .header("host", "localhost")
-            .header("x-kin-internal-token", &token)
-            .header("content-type", "application/json")
-            .body(Body::from("{}"))
-            .unwrap();
-        let uds_resp = sender.send_request(uds_req).await.unwrap();
-        assert_eq!(uds_resp.status(), StatusCode::OK);
-        let uds_json: Value =
-            serde_json::from_slice(&uds_resp.into_body().collect().await.unwrap().to_bytes())
+        assert_eq!(second_resp.status(), StatusCode::OK);
+        let second_json: Value =
+            serde_json::from_slice(&second_resp.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
-        assert_eq!(uds_json["ok"], true);
-        assert_eq!(uds_json["reloaded"], true);
-        assert_eq!(uds_json["spec_revision"], "2026-12-06.99");
-        assert_eq!(uds_json["crag_slots"]["reloaded"], 1);
+        assert_eq!(second_json["ok"], true);
+        assert_eq!(second_json["reloaded"], true);
+        assert_eq!(second_json["spec_revision"], "2026-12-06.99");
+        assert_eq!(second_json["crag_slots"]["reloaded"], 1);
 
         // 6. Slot revision/sha256 mismatch AND empty revision/sha256 MUST fail closed (`ok: false, reloaded: false`)!
         for bad_mode in [1u8, 2u8] {
@@ -1014,7 +836,6 @@ mod tests {
             );
         }
 
-        sched_host.shutdown().await;
         crag_task.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }

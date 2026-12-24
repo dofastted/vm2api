@@ -25,7 +25,7 @@ pub fn spawn_lease_reaper(
 }
 
 #[cfg(unix)]
-pub(crate) fn set_mode_0600(path: &Path) -> Result<(), String> {
+fn set_mode_0600(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     let perms = fs::Permissions::from_mode(0o600);
     fs::set_permissions(path, perms)
@@ -50,4 +50,111 @@ pub fn write_secret_file(path: &Path, content: &str) -> Result<(), String> {
         let _ = fs::remove_file(&tmp);
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use scheduler_core::EngineOptions;
+    use scheduler_proto::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn secret_file_is_written_owner_only_and_replaced() {
+        let dir = std::env::temp_dir().join(format!("kin-gw-secret-{}", std::process::id()));
+        let file = dir.join("run").join("scheduler.token");
+        write_secret_file(&file, "first").unwrap();
+        write_secret_file(&file, "second").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "second");
+        let mode = fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lease_reaper_reclaims_an_expired_lease() {
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions {
+            lease_ttl_ms: 120,
+            ..Default::default()
+        }));
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: "ep1".into(),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: "claude_vm:vm1".into(),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: "vm1".into(),
+                    provider: Provider::Anthropic,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 8,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 1,
+                        max_sessions: 1,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
+                }],
+                pools: vec![PoolConfig {
+                    id: "pool_main".into(),
+                    members: vec![PoolMemberConfig {
+                        node_key: "claude_vm:vm1".into(),
+                        node_type: NodeType::ClaudeVm,
+                        node_id: "vm1".into(),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        // Acquire and never release.
+        engine
+            .acquire(AcquireRequest {
+                request_id: "leak1".into(),
+                attempt_no: 1,
+                controller_epoch: "ep1".into(),
+                min_config_version: 1,
+                origin_pool_id: "pool_main".into(),
+                model: "claude-sonnet-4".into(),
+                session_id: "s_leak".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(engine.health().active_leases, 1);
+
+        let reaper = spawn_lease_reaper(Arc::clone(&engine), 250);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while engine.health().active_leases > 0 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the reaper should reclaim the expired lease");
+        reaper.abort();
+    }
 }
