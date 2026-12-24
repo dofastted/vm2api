@@ -29,6 +29,7 @@ fn make_endpoint(
         disable_cooling: false,
         prefix: prefix.map(str::to_owned),
         model_aliases,
+        max_concurrency: None,
     })
 }
 

@@ -1167,6 +1167,7 @@ impl SchedulerEngine {
             false,
             false,
             true,
+            &mut false,
             dry_run,
             Some(&mut explain),
             now,
@@ -2559,10 +2560,22 @@ impl SchedulerEngine {
                     {
                         ranked[tier_start..=tier_start + pos].rotate_right(1);
                     }
-                    let tier_slice = &ranked[tier_start..tier_end];
+                    let tier_first = tier_start;
                     tier_start = tier_end;
 
                     for allow_lru_evict in [false, true] {
+                        // Only after all free peers have had their chance. An
+                        // earlier deferred peer must not displace a live grant
+                        // merely because it precedes its owner in this tier.
+                        if allow_lru_evict
+                            && let Some(node) = probe_budget.carried_node()
+                            && let Some(pos) = ranked[tier_first..tier_end]
+                                .iter()
+                                .position(|c| !c.is_probe_one && c.node_key == *node)
+                        {
+                            ranked[tier_first..=tier_first + pos].rotate_right(1);
+                        }
+                        let tier_slice = &ranked[tier_first..tier_end];
                         for (offset, cand) in tier_slice.iter().enumerate() {
                             // Only the ranked pass knows whether there is a
                             // later compatible candidate to try in this pool.

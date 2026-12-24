@@ -1053,6 +1053,9 @@ pub struct ApiEndpointRecord {
     /// Full alias -> ordered list of upstream target model names (`api_endpoint_models`).
     #[serde(default)]
     pub model_aliases: BTreeMap<String, Vec<String>>,
+    /// Concurrent request and online session cap; `None` = the default.
+    #[serde(default)]
+    pub max_concurrency: Option<u32>,
 }
 
 /// Resolve a credential-free egress exit identity for shared-IP `poison_tracker`.

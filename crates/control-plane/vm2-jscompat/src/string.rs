@@ -352,25 +352,28 @@ pub fn sha256_hex(s: &[u16]) -> String {
 
 /// `s.replace(/\s+/g, ' ')`.
 pub fn collapse_space(s: &[u16]) -> JsString {
+    // Most words are separated by one ordinary space. Copy across those
+    // boundaries, splitting only when JS would actually rewrite the run.
     let mut out = Vec::with_capacity(s.len());
-    let n = s.len();
+    let mut start = 0;
     let mut i = 0;
-    while i < n {
-        // Copy the run up to the next whitespace unit in one go.
-        let run = s[i..]
-            .iter()
-            .position(|&c| is_js_space(u32::from(c)))
-            .unwrap_or(n - i);
-        out.extend_from_slice(&s[i..i + run]);
-        i += run;
-        if i >= n {
-            break;
+    while i < s.len() {
+        let unit = s[i];
+        if !is_js_space(u32::from(unit))
+            || (unit == 0x20 && (i + 1 == s.len() || !is_js_space(u32::from(s[i + 1]))))
+        {
+            i += 1;
+            continue;
         }
+        out.extend_from_slice(&s[start..i]);
         out.push(0x20);
-        while i < n && is_js_space(u32::from(s[i])) {
+        i += 1;
+        while i < s.len() && is_js_space(u32::from(s[i])) {
             i += 1;
         }
+        start = i;
     }
+    out.extend_from_slice(&s[start..]);
     out
 }
 
@@ -384,4 +387,20 @@ pub fn dedupe(list: Vec<JsString>) -> Vec<JsString> {
         }
     }
     out
+}
+
+#[test]
+fn collapse_space_preserves_utf16_and_js_whitespace_semantics() {
+    for unit in 0..=u16::MAX {
+        let sample = [32, 32, 65, 32, unit, 32, 66, 0xd800, 9, unit, 10, 32];
+        let mut expected = Vec::new();
+        for c in sample {
+            if !is_js_space(c.into()) {
+                expected.push(c);
+            } else if expected.last() != Some(&32) {
+                expected.push(32);
+            }
+        }
+        assert_eq!(collapse_space(&sample), expected);
+    }
 }

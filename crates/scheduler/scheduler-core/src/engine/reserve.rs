@@ -116,6 +116,10 @@ impl Drop for ReplanPermit {
 }
 
 impl SelectionProbeBudget {
+    pub(super) fn carried_node(&self) -> Option<&scheduler_proto::NodeKey> {
+        self.carried.as_ref().map(|held| &held.node)
+    }
+
     pub(super) async fn release_carried(
         &mut self,
     ) -> Result<(), crate::execution::ExecutionUnavailable> {
@@ -474,6 +478,7 @@ impl SchedulerEngine {
                 prompt_mask_override: None,
                 member_order: cand.member_order,
             });
+        let mut deferred_idle = false;
         let slot = self.try_reserve_slot(
             snap,
             pool,
@@ -489,6 +494,7 @@ impl SchedulerEngine {
             cand.continuing_own_session,
             cand.is_probe_one,
             allow_lru_evict,
+            &mut deferred_idle,
             dry_run,
             Some(&mut *explain),
             if self.execution.get().is_some() {
@@ -515,6 +521,20 @@ impl SchedulerEngine {
                 retry_after_sec: Some(1),
                 explain: Box::new(explain.clone()),
             });
+        }
+        // During the Redis round trip another turn can leave an idle sticky
+        // seat. Keep this unbound permit through the same tier's free scan.
+        // The eviction pass must still revalidate the node and all live gates.
+        // Switching candidates requires an acknowledged release as usual.
+        if deferred_idle && let Authorization::Shared(permit, capacity) = auth {
+            tracing::debug!(target:"gateway_execution::carry_idle", request_id = %req.request_id, node = %cand.node_key);
+            budget.carried = Some(ReplanPermit {
+                node: cand.node_key.clone(),
+                generation: snap.node_generation(&cand.node_key),
+                capacity,
+                permit: Some(permit),
+            });
+            return Ok(None);
         }
         let slot = self.bind_execution(auth, slot).await.map_err(|_| {
             budget.clear_blocked();
@@ -545,6 +565,7 @@ impl SchedulerEngine {
         continuing_own_session: bool,
         is_probe_one: bool,
         allow_lru_evict: bool,
+        deferred_idle: &mut bool,
         dry_run: bool,
         explain: Option<&mut DecisionExplain>,
         now: u64,
@@ -802,7 +823,11 @@ impl SchedulerEngine {
                     }
                     let has_own_seat = merging_idle || st.has_seat_for(root, now);
                     if !has_own_seat && st.occupied_seat_count_at(now) >= max_sessions {
-                        if !allow_lru_evict || !st.has_evictable_idle_held_seat(now) {
+                        if !st.has_evictable_idle_held_seat(now) {
+                            return None;
+                        }
+                        if !allow_lru_evict {
+                            *deferred_idle = true;
                             return None;
                         }
                         need_evict = true;

@@ -227,6 +227,16 @@ impl ParsedInbound {
         self.dom().as_deref()
     }
 
+    /// Only reuse a DOM for the exact byte slice it came from. Attempts
+    /// with rewritten payloads must estimate their own request budget.
+    pub fn cached_json_for(&self, raw: &[u8]) -> Option<&Value> {
+        let (source, dom) = self.dom_cache.get()?;
+        if !std::ptr::eq(source.as_ref(), raw) {
+            return None;
+        }
+        dom.as_deref()
+    }
+
     /// Cached official CC CCH verification verdict (when applicable).
     pub fn cch_verified(&self) -> Option<bool> {
         *self.cch_verified.get_or_init(|| {
@@ -298,7 +308,7 @@ impl ParsedInbound {
             | InboundEndpointKind::OpenAiResponsesCompact
             | InboundEndpointKind::OpenAiResponsesWs
             | InboundEndpointKind::OpenAiResponsesInputTokens => {
-                openai_responses::parse_responses_dom(body.as_ref().clone(), headers)?
+                openai_responses::parse_cached_responses(body, headers)?
             }
         };
         if self.endpoint_kind.is_count_tokens() {
@@ -536,6 +546,34 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn cached_large_context_keeps_escaped_text_and_mcp_rewrites() {
+        use InboundEndpointKind::*;
+        let headers = HeaderMap::new();
+        let long = "原始 text ".repeat(12000);
+        for (kind, payload) in [
+            (
+                OpenAiChatCompletions,
+                json!({"model":"gpt-5","messages":[{"content":long,"role":"user"},{"content":"s\n\"quoted\"","role":"assistant"},{"content":[long,"final\n😀"],"role":"user"}]}),
+            ),
+            (
+                OpenAiResponsesHttp,
+                json!({"model":"gpt-5","input":[{"role":"user","content":long}],"extra_body":{"temperature":0.5}}),
+            ),
+            (
+                OpenAiResponsesHttp,
+                json!({"model":"gpt-5","input":[{"type":"additional_tools","tools":[]},{"type":"additional_tools","tools":[]},{"role":"user","content":long}]}),
+            ),
+        ] {
+            let bytes = Bytes::from(serde_json::to_vec(&payload).unwrap());
+            let raw = parse_inbound(&kind, &bytes, &headers).unwrap();
+            let parsed = ParsedInbound::from_raw(kind, bytes, &headers).unwrap();
+            assert_eq!(parsed.raw_json(), Some(&payload));
+            assert_eq!(parsed.parse_owned(&headers).unwrap(), raw);
+            assert_eq!(parsed.raw_json(), Some(&payload));
+        }
+    }
+
+    #[test]
     fn cached_dom_matches_wire_and_preserves_unexpanded_payload() {
         use InboundEndpointKind::*;
         let headers = HeaderMap::new();
@@ -587,7 +625,18 @@ mod tests {
         let headers = HeaderMap::new();
         let parsed =
             ParsedInbound::from_raw(InboundEndpointKind::AnthropicMessages, raw, &headers).unwrap();
+        assert!(parsed.cached_json_for(&parsed.raw_body).is_none());
         let dom1 = parsed.raw_json_arc().unwrap();
+        assert!(std::ptr::eq(
+            parsed.cached_json_for(&parsed.raw_body).unwrap(),
+            dom1.as_ref()
+        ));
+        assert!(parsed.cached_json_for(&parsed.raw_body[1..]).is_none());
+        assert!(
+            parsed
+                .cached_json_for(&parsed.raw_body[..parsed.raw_body.len() - 1])
+                .is_none()
+        );
         let dom2 = parsed.raw_json_arc().unwrap();
         assert!(
             Arc::ptr_eq(&dom1, &dom2),
