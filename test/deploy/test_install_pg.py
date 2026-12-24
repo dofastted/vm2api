@@ -1745,6 +1745,8 @@ cmd_upgrade""",
                 res = self.boot(**env)
                 self.assertEqual(res.returncode, 78, res.stdout + res.stderr)
                 self.assertNotIn("reached", res.stdout)
+                # An install an older release already moved to PostgreSQL needs to know the way out.
+                self.assertEqual("remove KIN_DB_PATH" in res.stderr, "KIN_DB_PATH" in env)
 
     def test_entrypoint_boots_migrated_and_stale_settings(self):
         (self.root / "data" / "custom.db").write_text("sqlite", encoding="utf-8")
