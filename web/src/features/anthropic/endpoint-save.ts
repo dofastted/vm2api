@@ -27,6 +27,15 @@ export function asBodyPolicy(value: unknown): BodyPolicy {
   return value === 'persona' ? 'persona' : 'caller'
 }
 
+export const DEFAULT_MAX_CONCURRENCY = '20'
+export const MAX_CONCURRENCY_ERR = '并发上限必须是 1 到 1024 的整数'
+
+export function parseMaxConcurrency(raw: string): number | null {
+  const text = raw.trim()
+  const n = Number(text)
+  return /^\d+$/.test(text) && n >= 1 && n <= 1024 ? n : null
+}
+
 export function endpointBodyPolicyRequest(
   storedId: string,
   bodyPolicy: BodyPolicy
@@ -145,6 +154,7 @@ export type StoredSnapshot = {
   protocol?: ApiProtocol
   riskReviewEnabled?: boolean
   bodyPolicy?: BodyPolicy
+  maxConcurrency?: string
   baseUrl: string
   authScheme: AuthScheme
   proxyId: string
@@ -155,6 +165,8 @@ export type EndpointDraft = {
   protocol?: ApiProtocol
   riskReviewEnabled?: boolean
   bodyPolicy?: BodyPolicy
+  /** 输入框原文，保存时才转成数字。 */
+  maxConcurrency?: string
   fetchedModels?: string[]
   savedModels?: string[]
   keyEntries?: StoredApiKeyEntry[]
@@ -173,6 +185,7 @@ type StoredItem = {
   protocol?: ApiProtocol
   risk_review_enabled?: boolean
   body_policy?: string
+  max_concurrency?: number
   base_url?: string
   auth_scheme?: string
   headers?: Record<string, string>
@@ -202,6 +215,7 @@ export function draftFromStored(item: StoredItem): EndpointDraft {
     protocol,
     riskReviewEnabled: item.risk_review_enabled === true,
     bodyPolicy: asBodyPolicy(item.body_policy),
+    maxConcurrency: String(item.max_concurrency ?? DEFAULT_MAX_CONCURRENCY),
     baseUrl: item.base_url || API_DEFAULTS[protocol].baseUrl,
     authScheme,
     proxyId: key?.proxy_id || DIRECT,
@@ -280,6 +294,10 @@ export function endpointSaveRequest(
   const baseUrl = item.baseUrl.trim() || API_DEFAULTS[protocol].baseUrl
   const apiKey = item.apiKey.trim()
   const proxyId = item.proxyId === DIRECT ? '' : item.proxyId
+  const maxConcurrency = parseMaxConcurrency(
+    item.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY
+  )
+  if (maxConcurrency == null) throw new Error(MAX_CONCURRENCY_ERR)
   if (!item.storedId) {
     const names = item.fetchedModels?.length
       ? item.fetchedModels
@@ -303,6 +321,7 @@ export function endpointSaveRequest(
         base_url: baseUrl,
         auth_scheme: item.authScheme,
         proxy_id: proxyId,
+        max_concurrency: maxConcurrency,
         key_id: item.keyId || '',
         api_key: apiKey,
         models: names.map((name) => ({ name, alias: name })),
@@ -325,6 +344,11 @@ export function endpointSaveRequest(
     (!was || asBodyPolicy(item.bodyPolicy) !== asBodyPolicy(was.bodyPolicy))
   )
     body.body_policy = asBodyPolicy(item.bodyPolicy)
+  if (
+    item.maxConcurrency !== undefined &&
+    String(maxConcurrency) !== was?.maxConcurrency
+  )
+    body.max_concurrency = maxConcurrency
   if (!was || item.proxyId !== was.proxyId) body.proxy_id = proxyId
   if (!was || item.authScheme !== was.authScheme)
     body.auth_scheme = item.authScheme
