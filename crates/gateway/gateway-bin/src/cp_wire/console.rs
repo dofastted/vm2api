@@ -603,9 +603,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refresh_updates_fable_plan_and_keeps_last_profile_on_read_failure() {
-        use vm2_oauth::refresh::{EnsureOptions, RefreshCoordinator, SlotRef};
-        use vm2_oauth::worker::{EgressView, NoPublish, WorkerExecutor};
+    async fn refresh_publisher_mirrors_plan_changes_and_preserves_verified_profile() {
+        use vm2_oauth::refresh::SlotRef;
+        use vm2_oauth::worker::{EgressView, NoPublish, RefreshPublisher};
         use vm2_sched_helpers::panel::slots::quota::fable_plan_eligible;
 
         let root = temp_root("refresh-plan");
@@ -630,21 +630,9 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let mut worker = WorkerExecutor::new(&root);
-        worker.bin = root.join("worker");
-        fs::write(
-            &worker.bin,
-            r#"#!/bin/sh
-cd "$(dirname "$0")" || exit 1
-echo "$2" >> calls
-cat "$2.json"
-"#,
-        )
-        .unwrap();
-        fs::set_permissions(&worker.bin, fs::Permissions::from_mode(0o700)).unwrap();
         let syncs = Arc::new(AtomicUsize::new(0));
         let count = syncs.clone();
-        worker.publisher = Arc::new(MirroringRefreshPublisher {
+        let publisher = MirroringRefreshPublisher {
             vm_store: Arc::new(vm2_slot::vm_file::VmStore::new(
                 root.to_string_lossy(),
                 Arc::new(vm2_slot::util::SystemClock),
@@ -659,40 +647,30 @@ cat "$2.json"
             on_resync: Arc::new(move |_| {
                 count.fetch_add(1, Ordering::Relaxed);
             }),
-        });
-        let coordinator = RefreshCoordinator::new(&root, Arc::new(worker));
-        let opts = EnsureOptions {
-            force: true,
-            ..Default::default()
         };
-        fs::write(
-            root.join("refresh.json"),
-            r#"{"ok":true,"status":200,"body":{"refreshed":true}}"#,
-        )
-        .unwrap();
-        fs::write(root.join("profile.json"), json!({"ok":true,"status":200,"body":{
-            "account":{"uuid":"a"},"organization":{"uuid":"o","organization_type":"claude_team","seat_tier":"team_premium"}
-        }}).to_string()).unwrap();
         let read = || serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
+        let mirror = || publisher.after_refresh(&slot.vm_id, slot.home_dir.parent().unwrap(), true);
         assert!(!fable_plan_eligible(&read()));
-        assert!(coordinator.ensure(&slot, &opts).await.ok());
+        mirror().await.unwrap();
+        let observed_at = vm2_oauth::js::now_ms();
+        let profile = vm2_oauth::usage_probe::oauth_subscription_from_profile(
+            &json!({"account":{"uuid":"a"},"organization":{"uuid":"o",
+                "organization_type":"claude_team","seat_tier":"team_premium"}}),
+            observed_at,
+        );
+        publisher.publish_subscription(&slot.vm_id, &profile);
         assert!(fable_plan_eligible(&read()));
-        fs::write(root.join("profile.json"), r#"{"ok":false,"status":503}"#).unwrap();
-        assert!(coordinator.ensure(&slot, &opts).await.ok());
+        mirror().await.unwrap();
         assert_eq!(read()["claude"]["subscription_type"], "team");
         assert!(fable_plan_eligible(&read()));
-        fs::write(
-            root.join("refresh.json"),
-            r#"{"ok":true,"status":200,"body":{"refreshed":true,"subscription_type":"pro"}}"#,
-        )
-        .unwrap();
-        assert!(coordinator.ensure(&slot, &opts).await.ok());
+        mirror().await.unwrap();
+        publisher.publish_subscription(
+            &slot.vm_id,
+            &json!({"subscription_type":"pro",
+            "account_uuid":"a", "org_uuid":"o", "observed_at":observed_at + 1}),
+        );
         assert!(!fable_plan_eligible(&read()));
         assert_eq!(syncs.load(Ordering::Relaxed), 2);
-        assert_eq!(
-            fs::read_to_string(root.join("calls")).unwrap(),
-            "refresh\nprofile\nrefresh\nprofile\nrefresh\n"
-        );
         fs::remove_dir_all(root).unwrap();
     }
 

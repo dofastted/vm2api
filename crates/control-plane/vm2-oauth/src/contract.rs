@@ -1,5 +1,4 @@
-//! Public OAuth protocol constants (oauth/oauth-contract.mjs, oauth-auth-url.mjs). Deliberately no token
-//! endpoint here: vm2d never builds a request to it (the Go helpers own that URL).
+//! Public OAuth protocol constants shared by login and credential refresh.
 
 pub const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 pub const REDIRECT_URI: &str = "https://platform.claude.com/oauth/code/callback";
