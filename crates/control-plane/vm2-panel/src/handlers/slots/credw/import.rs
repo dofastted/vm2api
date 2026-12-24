@@ -34,6 +34,12 @@ fn first_str(body: &Value, keys: &[&str]) -> String {
         .unwrap_or_default()
 }
 
+fn explicit_load_source(body: &Value) -> Option<String> {
+    let raw = first_str(body, &["load_source", "source"]);
+    let s: String = trim(&raw).chars().take(64).collect();
+    (!s.is_empty()).then_some(s)
+}
+
 fn or_null(body: &Value, k: &str) -> Value {
     body.get(k)
         .filter(|v| truthy(Some(v)))
@@ -493,6 +499,11 @@ pub async fn import(
             m.insert("auth_scheme".into(), s.clone());
         }
     }
+    if let Some(src) = explicit_load_source(&body) {
+        if let Some(m) = oauth.as_object_mut() {
+            m.insert("source".into(), json!(src));
+        }
+    }
     if truthy(oauth.get("access_token"))
         && !wants_api_key
         && (!from_vm || (!truthy(oauth.get("email")) && !proxy_url.is_empty()))
@@ -605,6 +616,27 @@ mod tests {
         assert_eq!(
             derive_codex_credential_key("vm-1", None, None, &json!({})),
             "openai:slot:vm-1"
+        );
+    }
+
+    #[test]
+    fn explicit_load_source_prefers_load_source_then_source_and_trims() {
+        assert_eq!(
+            explicit_load_source(&json!({"load_source": " afo-second-link ", "source": "other"})),
+            Some("afo-second-link".into())
+        );
+        assert_eq!(
+            explicit_load_source(&json!({"source": "afo-second-token"})),
+            Some("afo-second-token".into())
+        );
+        assert_eq!(explicit_load_source(&json!({"source": "   "})), None);
+        assert_eq!(explicit_load_source(&json!({})), None);
+        let long = "x".repeat(80);
+        assert_eq!(
+            explicit_load_source(&json!({"load_source": long}))
+                .unwrap()
+                .len(),
+            64
         );
     }
 
