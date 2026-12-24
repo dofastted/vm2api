@@ -60,6 +60,133 @@ class CragOsSyncFailureTests(unittest.TestCase):
         self.assertIn("rc=1", res.stdout)
 
 
+class BlueGreenKitUpgradeTests(unittest.TestCase):
+    """An image install gets the blue/green scripts of the release it moves to; operator config stays."""
+
+    KIT = ("bg-deploy.sh", "compose.bluegreen.yml", "migration-guard.mjs")
+    OPERATOR = {
+        "bluegreen/active": "blue\n",
+        "bluegreen/bg.env": "BG_HOST=10.0.0.1\n",
+        "bluegreen/override.yml": "services: {}\n",
+    }
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="vm2api bluegreen ")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name) / "installed"
+        self.old = {
+            "VERSION": "2.0.261\n",
+            "docker-compose.yml": "services:\n  vm2api: {}\n",
+            ".env": "VM2API_IMAGE_TAG=v2.0.261\nVM2API_DB_DRIVER=postgres\n",
+            **self.OPERATOR,
+            **{f"deploy/bluegreen/{name}": f"old {name}\n" for name in self.KIT},
+            "deploy/bluegreen/haproxy.cfg.example": "bind :9999 # edited by the operator\n",
+        }
+        for name, content in self.old.items():
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / name).write_text(content, encoding="utf-8")
+        (self.root / "deploy/bluegreen/bg-deploy.sh").chmod(0o755)
+
+    def upgrade(self, target: str = "v2.0.262", body: str = "cmd_upgrade") -> subprocess.CompletedProcess:
+        return run_defs(
+            f"""
+INSTALL_DIR="{self.root}"
+TARGET_VERSION={target}
+need_root() {{ :; }}
+require_cmds() {{ :; }}
+resolve_host_arch() {{ HOST_ARCH=amd64; }}
+print_banner() {{ :; }}
+print_login_banner() {{ :; }}
+release_notes() {{ :; }}
+print_changelog_slice() {{ :; }}
+prepare_arm64_host() {{ :; }}
+prepare_crag_host() {{ :; }}
+prepare_docker_crag_apparmor() {{ :; }}
+prepare_gemini_host() {{ :; }}
+run_upgrade_vm_maintain() {{ :; }}
+compose() {{ echo FORBIDDEN_COMPOSE; return 99; }}
+SYNC_WRAP=0
+fetch_file() {{ printf '%s %s\\n' "$1" "$2" > "$3.new" && mv -f "$3.new" "$3"; }}
+{body}
+"""
+        )
+
+    def read(self, name: str) -> str:
+        return (self.root / name).read_text(encoding="utf-8")
+
+    def test_upgrade_and_rollback_install_the_scripts_of_the_target_release(self):
+        previous = self.old
+        for target in ("v2.0.262", "v2.0.253"):
+            with self.subTest(target=target):
+                res = self.upgrade(target)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                for name in self.KIT:
+                    path = f"deploy/bluegreen/{name}"
+                    self.assertEqual(self.read(path), f"{target} {path}\n")
+                    self.assertEqual(self.read(f"{path}.bak"), previous[path])
+                self.assertTrue(os.access(self.root / "deploy/bluegreen/bg-deploy.sh", os.X_OK))
+                previous = {f"deploy/bluegreen/{n}": self.read(f"deploy/bluegreen/{n}") for n in self.KIT}
+
+    def test_a_release_without_the_full_kit_leaves_the_scripts_alone(self):
+        res = self.upgrade("v1.4.200", body="start_stack() { :; }\ncmd_upgrade")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        for name in self.KIT:
+            path = f"deploy/bluegreen/{name}"
+            self.assertEqual(self.read(path), self.old[path])
+
+    def test_operator_configuration_is_not_overwritten(self):
+        res = self.upgrade()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        for name, content in self.OPERATOR.items():
+            self.assertEqual(self.read(name), content, name)
+        example = "deploy/bluegreen/haproxy.cfg.example"
+        self.assertEqual(self.read(example), self.old[example])
+
+    def test_either_the_script_directory_or_an_active_color_selects_the_kit(self):
+        example = "deploy/bluegreen/haproxy.cfg.example"
+        with self.subTest("scripts downloaded, never switched"):
+            shutil.rmtree(self.root / "bluegreen")
+            res = self.upgrade(body="start_stack() { :; }\ncmd_upgrade")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertTrue(self.read("deploy/bluegreen/bg-deploy.sh").startswith("v2.0.262 "))
+        with self.subTest("active color, scripts missing"):
+            shutil.rmtree(self.root / "deploy")
+            (self.root / "bluegreen").mkdir()
+            (self.root / "bluegreen/active").write_text("blue\n", encoding="utf-8")
+            res = self.upgrade()
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            for name in self.KIT:
+                self.assertEqual(self.read(f"deploy/bluegreen/{name}"), f"v2.0.262 deploy/bluegreen/{name}\n")
+            self.assertEqual(self.read(example), f"v2.0.262 {example}\n")
+            self.assertTrue(os.access(self.root / "deploy/bluegreen/bg-deploy.sh", os.X_OK))
+
+    def test_an_aborted_upgrade_puts_the_old_scripts_back(self):
+        failures = {
+            "host preparation": "prepare_crag_host() { return 1; }\ncmd_upgrade",
+            # The overlay must match the script, so a failed download cannot leave a mixed pair.
+            "download": """fetch_file() {
+  [ "$2" != deploy/bluegreen/compose.bluegreen.yml ] || exit 1
+  printf '%s %s\\n' "$1" "$2" > "$3.new" && mv -f "$3.new" "$3"
+}
+cmd_upgrade""",
+        }
+        for label, body in failures.items():
+            with self.subTest(label):
+                res = self.upgrade(body=body)
+                self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                for name, content in self.old.items():
+                    self.assertEqual(self.read(name), content, name)
+                self.assertEqual(list((self.root / "deploy/bluegreen").glob("*.bak")), [])
+                self.assertTrue(os.access(self.root / "deploy/bluegreen/bg-deploy.sh", os.X_OK))
+
+    def test_single_container_installs_get_no_blue_green_files(self):
+        shutil.rmtree(self.root / "deploy")
+        shutil.rmtree(self.root / "bluegreen")
+        res = self.upgrade(body="start_stack() { :; }\ncmd_upgrade")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse((self.root / "deploy/bluegreen").exists())
+
+
 class InstallPgEnvAndComposeTests(unittest.TestCase):
     def test_env_set_preserves_query_ampersands_and_special_chars(self):
         with tempfile.TemporaryDirectory() as tmp:
