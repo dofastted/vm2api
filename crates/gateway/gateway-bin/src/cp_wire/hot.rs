@@ -67,7 +67,16 @@ pub struct ProcessRoutingHooks {
     pub deps: OnceLock<HotDeps>,
     pub monitors: OnceLock<Arc<LateMonitors>>,
     pub usage_plane: OnceLock<Arc<Usage>>,
-    last_reset_priority: parking_lot::Mutex<Option<bool>>,
+    last_reset_priority: parking_lot::Mutex<Option<[bool; 3]>>,
+}
+
+/// `reset_priority` of each vendor; only an explicit `false` turns it off.
+fn reset_priority_flags(routing: &Value) -> [bool; 3] {
+    use vm2_core::routing::vendors;
+    vendors::NAMES.map(|name| {
+        vendors::scheduler(routing, name).and_then(|s| s.get("reset_priority"))
+            != Some(&Value::Bool(false))
+    })
 }
 
 impl ProcessRoutingHooks {
@@ -271,7 +280,7 @@ impl RoutingHooks for ProcessRoutingHooks {
     }
 
     fn scheduler_reload(&self, routing: &Value, _pool_scheduler_config: &Value) {
-        let next_rp = routing.pointer("/pool/reset_priority") != Some(&Value::Bool(false));
+        let next_rp = reset_priority_flags(routing);
         let rp_changed = {
             let mut prev = self.last_reset_priority.lock();
             let changed = prev.is_some_and(|old| old != next_rp);
@@ -288,7 +297,7 @@ impl RoutingHooks for ProcessRoutingHooks {
                 .engine
                 .arm_cold_node_canaries(self.engine.now_ms(), 0, 0);
             tracing::info!(
-                reset_priority = next_rp,
+                reset_priority = ?next_rp,
                 canary_armed = armed,
                 "reset_priority changed; armed cold-node canary wakeups"
             );
@@ -1415,6 +1424,32 @@ mod tier_skip_tests {
         assert!(
             world.saved.lock().unwrap().is_empty(),
             "accounts linked to an unpatched VM must stay skipped without tier overwrite"
+        );
+    }
+}
+
+#[cfg(test)]
+mod reset_priority_tests {
+    use super::*;
+
+    #[test]
+    fn any_vendor_switch_changes_the_flags() {
+        let with = |vendor: &str| {
+            let mut doc = json!({ "vendors": {
+                "anthropic": { "scheduler": {} },
+                "openai": { "scheduler": {} },
+                "google": { "scheduler": {} },
+            }});
+            doc["vendors"][vendor]["scheduler"]["reset_priority"] = json!(false);
+            reset_priority_flags(&doc)
+        };
+        assert_eq!(reset_priority_flags(&json!({ "vendors": {} })), [true; 3]);
+        assert_eq!(with("anthropic"), [false, true, true]);
+        assert_eq!(with("openai"), [true, false, true]);
+        assert_eq!(with("google"), [true, true, false]);
+        assert_eq!(
+            reset_priority_flags(&json!({ "pool": { "reset_priority": false } })),
+            [false; 3]
         );
     }
 }
