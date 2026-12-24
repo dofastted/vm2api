@@ -1616,6 +1616,7 @@ fn panel_deps(
         .ok()
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty());
+    deps.install_dir = Some(project_root.to_path_buf());
     deps
 }
 

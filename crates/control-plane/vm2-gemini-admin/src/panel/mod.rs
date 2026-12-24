@@ -131,6 +131,9 @@ pub struct GeminiPanelDeps {
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
     /// `DEFAULT_CONTROL_PLANE_VERSION` of the maintenance view.
     pub control_plane_version: Option<String>,
+    /// The deployment's install directory as this process sees it, to tell whether a Google host
+    /// was ever installed while the maintenance service cannot be reached.
+    pub install_dir: Option<std::path::PathBuf>,
     /// `geminiSlotPrefs` (one store shared with the scheduler and the background jobs).
     pub prefs: Arc<crate::prefs::SlotPrefs>,
     /// `inventorySwrMs`: `None` = Node's default (2 s against the real host).
@@ -181,6 +184,7 @@ impl GeminiPanelDeps {
             geo: None,
             routing: Arc::new(|| Value::Object(serde_json::Map::new())),
             control_plane_version: None,
+            install_dir: None,
             inventory_swr_ms: None,
             clock,
         }
@@ -452,7 +456,7 @@ impl GeminiPanel {
         let jobs = req.method == "POST" && req.path == "/api/panel/gemini/maintenance/jobs";
         let body = jobs.then(|| req.read_body(2048).map_err(|e| e.inner));
         let maint = self.deps.maintenance.clone();
-        let answer = crate::gemini_host::maintenance::handle(
+        let mut answer = crate::gemini_host::maintenance::handle(
             &req.method,
             &req.path,
             body,
@@ -463,6 +467,9 @@ impl GeminiPanel {
             },
         )
         .await;
+        if let Some(dir) = &self.deps.install_dir {
+            crate::gemini_host::maintenance::note_host_installed(&mut answer.body, dir);
+        }
         PanelAnswer::json(answer.status, answer.body)
     }
 
