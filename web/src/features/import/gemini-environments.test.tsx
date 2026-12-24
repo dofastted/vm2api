@@ -39,7 +39,6 @@ import {
   ensureGeminiOAuthImport,
   fetchGeminiCredentialJson,
   GEMINI_AUTH_POLL_MS,
-  GEMINI_LARGE_POOL_POLL_MS,
   GEMINI_NORMAL_POLL_MS,
   geminiInventoryRefetchInterval,
   geminiProxyAddress,
@@ -2085,7 +2084,7 @@ test('unifies geminiProxyOptions onto panel/proxies cache key and avoids 1.5s po
         },
       }),
     })
-  ).toBe(GEMINI_LARGE_POOL_POLL_MS)
+  ).toBe(GEMINI_NORMAL_POLL_MS)
 
   // <=50 accounts with running inference stays at normal 5s polling (not 1.5s)
   expect(

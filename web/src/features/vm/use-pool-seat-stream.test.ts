@@ -19,7 +19,7 @@ import {
   mergeSeatVm,
   parseSseFrames,
   patchDashboardVms,
-  patchGeminiInventorySeats,
+  updateGeminiSeats,
   patchVmList,
   isLiveSeatQueryKey,
 } from './use-pool-seat-stream'
@@ -408,7 +408,7 @@ it('merges Rust two-state live fields (availability_state / restricted / restric
   expect(same).toBe(next)
 })
 
-it('recovers the Google inventory after a host timeout while seats arrive every second', async () => {
+it('recovers after a timeout and keeps polling Google while seats change every second', async () => {
   const server = environmentManager.isServer()
   environmentManager.setIsServer(() => false)
   vi.useFakeTimers()
@@ -430,19 +430,19 @@ it('recovers the Google inventory after a host timeout while seats arrive every 
   try {
     await vi.advanceTimersByTimeAsync(0)
     expect(observer.getCurrentResult().data?.available).toBe(false)
-    for (let i = 1; i <= 5; i++) {
+    for (let i = 1; i <= 10; i++) {
       await vi.advanceTimersByTimeAsync(1000)
-      client.setQueryData<GeminiInventory>(options.queryKey, (prev) =>
-        patchGeminiInventorySeats(prev, {
-          seats: {},
-          gemini_seats: {},
-          global_queue_depth: 0,
-          queue_max: 50,
-          ts: i,
-        })
-      )
+      updateGeminiSeats(client, {
+        seats: {},
+        gemini_seats: {
+          'gemini-1': { seats_used: i % 2, seats_max: 4, queue_depth: 0 },
+        },
+        global_queue_depth: 0,
+        queue_max: 50,
+        ts: i,
+      })
+      expect(load).toHaveBeenCalledTimes(1 + Math.floor(i / 5))
     }
-    expect(load).toHaveBeenCalledTimes(2)
     expect(observer.getCurrentResult().data?.environments[0]?.id).toBe(
       'gemini-1'
     )

@@ -1,5 +1,5 @@
 import { useEffect } from 'react'
-import { useQueryClient } from '@tanstack/react-query'
+import { useQueryClient, type QueryClient } from '@tanstack/react-query'
 import type { MainPoolKind, MainPoolLiveSummary } from '@/types/panel-pools'
 import type {
   PoolProxySnapshot,
@@ -232,6 +232,19 @@ export function patchGeminiInventorySeats(
     return next
   })
   return changed ? { ...prev, environments } : undefined
+}
+
+export function updateGeminiSeats(
+  client: QueryClient,
+  queue: PoolSeatSnapshot
+) {
+  // 席位帧只更新实时字段，不能把整份账号清单标为刚刚加载。
+  const updatedAt = client.getQueryState(GEMINI_INVENTORY_KEY)?.dataUpdatedAt
+  client.setQueryData<GeminiInventory>(
+    GEMINI_INVENTORY_KEY,
+    (prev) => patchGeminiInventorySeats(prev, queue),
+    { updatedAt }
+  )
 }
 
 /**
@@ -597,9 +610,7 @@ export function usePoolSeatStream(enabled = true) {
         }
       )
       if (queue?.gemini_seats) {
-        qc.setQueryData<GeminiInventory>(GEMINI_INVENTORY_KEY, (prev) =>
-          patchGeminiInventorySeats(prev, queue)
-        )
+        updateGeminiSeats(qc, queue)
       }
     }
 
