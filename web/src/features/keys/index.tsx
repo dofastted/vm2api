@@ -1,4 +1,4 @@
-import { lazy, Suspense, useRef, useState } from 'react'
+import { lazy, Suspense, useRef, useState, type ComponentType } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { VIEW_TITLES } from '@/config/nav'
 import type { ApiKeyItem } from '@/types/panel-keys'
@@ -94,8 +94,8 @@ type Editor = {
   name: string
 }
 
-type ScopeFilter = 'any' | 'all' | 'scoped' | 'image' | 'legacy'
-const SCOPE_FILTERS: [ScopeFilter, string][] = [
+export type ScopeFilter = 'any' | 'all' | 'scoped' | 'image' | 'legacy'
+export const SCOPE_FILTERS: [ScopeFilter, string][] = [
   ['any', '所有范围'],
   ['all', '全部可用'],
   ['scoped', '指定范围'],
@@ -121,7 +121,41 @@ async function payload(
   return JSON.stringify(keyPayload(draft, { isAdmin, initial }))
 }
 
-export function KeysPage() {
+/** 一把密钥能做的操作。表格行和手机面板用的是同一份。 */
+export type KeyActions = {
+  busy: boolean
+  copying: boolean
+  rotating: boolean
+  onView: () => void
+  onCopy: () => void
+  onRotate: (trigger: HTMLElement | null) => void
+  onEdit: () => void
+  onStats: (trigger: HTMLElement | null) => void
+  onToggle: (trigger: HTMLElement | null) => void
+  onReset: (trigger: HTMLElement | null) => void
+  onDelete: (trigger: HTMLElement | null) => void
+}
+
+export type KeysView = {
+  loading: boolean
+  error: Error | null
+  onRetry: () => void
+  isAdmin: boolean
+  /** 还没筛选时有几把。 */
+  total: number
+  shown: ApiKeyItem[]
+  search: string
+  onSearch: (search: string) => void
+  filter: ScopeFilter
+  onFilter: (filter: ScopeFilter) => void
+  onCreate: (image?: boolean) => void
+  actionsFor: (item: ApiKeyItem) => KeyActions
+}
+
+/** `view` 换掉整页的排版，数据、操作和弹窗不变。 */
+export function KeysPage({
+  view: View,
+}: { view?: ComponentType<KeysView> } = {}) {
   const qc = useQueryClient()
   const q = useQuery(apiKeysQueryOptions())
   const me = useQuery(meQueryOptions())
@@ -368,133 +402,36 @@ export function KeysPage() {
     set(id)
   }
 
-  return (
-    <PageHeader
-      title={VIEW_TITLES.keys}
-      description='发给客户端的 sk-vm- 密钥。请求走这张密钥，不要把主控密钥写进环境变量。'
-      extra={
-        <>
-          {isAdmin ? (
-            <Button
-              variant='outline'
-              onClick={() => openEditor({ image: true })}
-            >
-              <RowIcon d={ICON.image} className='size-4' />
-              创建生图密钥
-            </Button>
-          ) : null}
-          <Button onClick={() => openEditor()}>
-            <Plus aria-hidden='true' />
-            创建密钥
-          </Button>
-        </>
+  const actionsFor = (k: ApiKeyItem): KeyActions => ({
+    busy: busyIds.has(k.id),
+    copying: copyIds.has(k.id),
+    rotating: rotate.isPending && rotate.variables === k.id,
+    onView: () => void openPlain(k, false),
+    onCopy: () => void openPlain(k, true),
+    onRotate: (el) => askConfirm(setRotateId, k.id, el),
+    onEdit: () => openEditor({ item: k }),
+    onStats: (el) => {
+      statsReturnFocusRef.current = { el, closing: false }
+      setStatsId(k.id)
+    },
+    onToggle: (el) => {
+      if (k.status !== 'disabled') {
+        askConfirm(setDisableId, k.id, el)
+        return
       }
-    >
-      <QueryGate
-        loading={q.isLoading}
-        error={q.error}
-        onRetry={() => void q.refetch()}
-        skeleton={<TableSkeleton rows={8} columns={6} />}
-      >
-        {keys.length === 0 ? (
-          <EmptyState
-            reason='还没有密钥。客户端用密钥调用本项目的模型，填个名称就能创建。'
-            actionLabel='创建密钥'
-            onAction={() => openEditor()}
-          />
-        ) : (
-          <>
-            <div className='mb-3 flex gap-2'>
-              <Input
-                type='search'
-                aria-label='搜索密钥'
-                placeholder='搜索名称'
-                className='min-w-0 flex-1 sm:max-w-70'
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-              />
-              <Select
-                value={filter}
-                onValueChange={(v) => setFilter(v as ScopeFilter)}
-              >
-                <SelectTrigger aria-label='按可用范围筛选' className='w-32'>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {SCOPE_FILTERS.map(([value, label]) => (
-                    <SelectItem key={value} value={value}>
-                      {label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            {shown.length === 0 ? (
-              <EmptyState
-                reason='没有符合条件的密钥。'
-                actionLabel='清除筛选条件'
-                onAction={() => {
-                  setSearch('')
-                  setFilter('any')
-                }}
-              />
-            ) : (
-              <div className='md:overflow-hidden md:rounded-xl md:border md:bg-card'>
-                <Table aria-label='API 密钥列表' className='max-md:block'>
-                  <TableHeader className='max-md:hidden'>
-                    <TableRow>
-                      <TableHead className='ps-3'>名称</TableHead>
-                      <TableHead>能用什么</TableHead>
-                      <TableHead>状态</TableHead>
-                      <TableHead>额度</TableHead>
-                      <TableHead>有效期</TableHead>
-                      <TableHead className='text-right'>
-                        <span className='sr-only'>操作</span>
-                      </TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody className='max-md:block max-md:space-y-2.5'>
-                    {shown.map((k) => (
-                      <KeyRow
-                        key={k.id}
-                        item={k}
-                        isAdmin={isAdmin}
-                        busy={busyIds.has(k.id)}
-                        copying={copyIds.has(k.id)}
-                        rotating={rotate.isPending && rotate.variables === k.id}
-                        onView={() => void openPlain(k, false)}
-                        onCopy={() => void openPlain(k, true)}
-                        onRotate={(el) => askConfirm(setRotateId, k.id, el)}
-                        onEdit={() => {
-                          openEditor({ item: k })
-                        }}
-                        onStats={(el) => {
-                          statsReturnFocusRef.current = { el, closing: false }
-                          setStatsId(k.id)
-                        }}
-                        onToggle={(el) => {
-                          if (k.status !== 'disabled') {
-                            askConfirm(setDisableId, k.id, el)
-                            return
-                          }
-                          setRowFlag(setBusyIds, k.id, true)
-                          toggle.mutate({
-                            id: k.id,
-                            enable: true,
-                            version: k.image_config_version,
-                          })
-                        }}
-                        onReset={(el) => askConfirm(setResetId, k.id, el)}
-                        onDelete={(el) => askConfirm(setDelId, k.id, el)}
-                      />
-                    ))}
-                  </TableBody>
-                </Table>
-              </div>
-            )}
-          </>
-        )}
-      </QueryGate>
+      setRowFlag(setBusyIds, k.id, true)
+      toggle.mutate({
+        id: k.id,
+        enable: true,
+        version: k.image_config_version,
+      })
+    },
+    onReset: (el) => askConfirm(setResetId, k.id, el),
+    onDelete: (el) => askConfirm(setDelId, k.id, el),
+  })
+
+  const dialogs = (
+    <>
       {editor ? (
         <Suspense
           fallback={
@@ -655,6 +592,133 @@ export function KeysPage() {
           }
         }}
       />
+    </>
+  )
+
+  if (View) {
+    return (
+      <>
+        <View
+          loading={q.isLoading}
+          error={q.error}
+          onRetry={() => void q.refetch()}
+          isAdmin={isAdmin}
+          total={keys.length}
+          shown={shown}
+          search={search}
+          onSearch={setSearch}
+          filter={filter}
+          onFilter={setFilter}
+          onCreate={(image = false) => openEditor({ image })}
+          actionsFor={actionsFor}
+        />
+        {dialogs}
+      </>
+    )
+  }
+
+  return (
+    <PageHeader
+      title={VIEW_TITLES.keys}
+      description='发给客户端的 sk-vm- 密钥。请求走这张密钥，不要把主控密钥写进环境变量。'
+      extra={
+        <>
+          {isAdmin ? (
+            <Button
+              variant='outline'
+              onClick={() => openEditor({ image: true })}
+            >
+              <RowIcon d={ICON.image} className='size-4' />
+              创建生图密钥
+            </Button>
+          ) : null}
+          <Button onClick={() => openEditor()}>
+            <Plus aria-hidden='true' />
+            创建密钥
+          </Button>
+        </>
+      }
+    >
+      <QueryGate
+        loading={q.isLoading}
+        error={q.error}
+        onRetry={() => void q.refetch()}
+        skeleton={<TableSkeleton rows={8} columns={6} />}
+      >
+        {keys.length === 0 ? (
+          <EmptyState
+            reason='还没有密钥。客户端用密钥调用本项目的模型，填个名称就能创建。'
+            actionLabel='创建密钥'
+            onAction={() => openEditor()}
+          />
+        ) : (
+          <>
+            <div className='mb-3 flex gap-2'>
+              <Input
+                type='search'
+                aria-label='搜索密钥'
+                placeholder='搜索名称'
+                className='min-w-0 flex-1 sm:max-w-70'
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+              />
+              <Select
+                value={filter}
+                onValueChange={(v) => setFilter(v as ScopeFilter)}
+              >
+                <SelectTrigger aria-label='按可用范围筛选' className='w-32'>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {SCOPE_FILTERS.map(([value, label]) => (
+                    <SelectItem key={value} value={value}>
+                      {label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            {shown.length === 0 ? (
+              <EmptyState
+                reason='没有符合条件的密钥。'
+                actionLabel='清除筛选条件'
+                onAction={() => {
+                  setSearch('')
+                  setFilter('any')
+                }}
+              />
+            ) : (
+              <div className='md:overflow-hidden md:rounded-xl md:border md:bg-card'>
+                <Table aria-label='API 密钥列表' className='max-md:block'>
+                  <TableHeader className='max-md:hidden'>
+                    <TableRow>
+                      <TableHead className='ps-3'>名称</TableHead>
+                      <TableHead>能用什么</TableHead>
+                      <TableHead>状态</TableHead>
+                      <TableHead>额度</TableHead>
+                      <TableHead>有效期</TableHead>
+                      <TableHead className='text-right'>
+                        <span className='sr-only'>操作</span>
+                      </TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody className='max-md:block max-md:space-y-2.5'>
+                    {shown.map((k) => (
+                      <KeyRow
+                        key={k.id}
+                        item={k}
+                        isAdmin={isAdmin}
+                        {...actionsFor(k)}
+                      />
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+            )}
+          </>
+        )}
+      </QueryGate>
+      {dialogs}
     </PageHeader>
   )
 }
@@ -685,21 +749,7 @@ function KeyRow({
   onToggle,
   onReset,
   onDelete,
-}: {
-  item: ApiKeyItem
-  isAdmin: boolean
-  busy: boolean
-  copying: boolean
-  rotating: boolean
-  onView: () => void
-  onCopy: () => void
-  onRotate: (trigger: HTMLElement | null) => void
-  onEdit: () => void
-  onStats: (trigger: HTMLElement | null) => void
-  onToggle: (trigger: HTMLElement | null) => void
-  onReset: (trigger: HTMLElement | null) => void
-  onDelete: (trigger: HTMLElement | null) => void
-}) {
+}: { item: ApiKeyItem; isAdmin: boolean } & KeyActions) {
   const moreRef = useRef<HTMLButtonElement>(null)
   const active = item.status !== 'disabled'
   const expiry = keyExpiryText(item)
@@ -895,7 +945,13 @@ function KeyRow({
 const TAG =
   'inline-flex min-h-6 max-w-full items-center gap-1 rounded-md border px-2 text-xs font-medium'
 
-function ScopeTags({ item, isAdmin }: { item: ApiKeyItem; isAdmin: boolean }) {
+export function ScopeTags({
+  item,
+  isAdmin,
+}: {
+  item: ApiKeyItem
+  isAdmin: boolean
+}) {
   const view = keyScopeView(item, isAdmin)
   if (view.kind === 'unknown')
     return (

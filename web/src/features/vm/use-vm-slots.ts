@@ -1,0 +1,199 @@
+import { useMemo, useRef } from 'react'
+import { useQuery } from '@tanstack/react-query'
+import type { PoolBriefRef } from '@/types/panel-pools'
+import type { Vm, VmProxySnap } from '@/types/panel-vm'
+import { useNow } from '@/hooks/use-now'
+import { capabilitiesFor } from '@/features/auth/capabilities'
+import { meQueryOptions } from '@/features/auth/queries'
+import type { GeminiEnvironment } from '@/features/import/gemini-environments'
+import {
+  geminiInventoryOptions,
+  geminiPayloadIssue,
+} from '@/features/import/gemini-operations'
+import { buildNodePoolsIndex } from '@/features/pools/node-pool-badges'
+import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
+import { proxiesQueryOptions } from '@/features/proxies/queries'
+import {
+  buildProxyMap,
+  geminiSlot,
+  geminiSlotExpiryEpoch,
+  hasGeminiPendingExpiry,
+} from '@/features/vm/gemini-slot'
+import { vmsListQueryOptions } from '@/features/vm/queries'
+import { usePoolSeatStream } from '@/features/vm/use-pool-seat-stream'
+
+/** 只要台数、不看细节时隔多久刷新一次。 */
+const BACKGROUND_POLL_MS = 60_000
+
+/**
+ * 当前账号的全部槽位：虚拟机列表，管理员再接上 Gemini 环境和所在分组池。列表页、
+ * 待办页和底部导航的数量都从这里取，几处的台数才对得上。
+ *
+ * `live` 为 false 时只要台数：放慢轮询，不连占位推送，也不取代理和分组池。
+ */
+export function useVmSlots({ live = true }: { live?: boolean } = {}) {
+  const me = useQuery(meQueryOptions())
+  const vmsQ = useQuery(vmsListQueryOptions(live ? 5000 : BACKGROUND_POLL_MS))
+  const isAdmin = me.data?.role === 'admin'
+  // 与布局的 PanelCapabilitiesProvider 同源（同一份 `/me`）。
+  const readOnly = me.data != null && capabilitiesFor(me.data).readOnly
+  const gemini = useQuery({
+    ...geminiInventoryOptions(),
+    enabled: isAdmin,
+  })
+  const proxies = useQuery({
+    ...proxiesQueryOptions(),
+    enabled: isAdmin && live,
+  })
+  const schedulerPools = useQuery({
+    ...schedulerPoolsQueryOptions(),
+    enabled: isAdmin && live,
+    retry: false,
+  })
+  usePoolSeatStream(live)
+  // `stampVmBilling` 写入了今日/5h/7d/累计计费字段但未单独回传 `today_output_tokens`，
+  // 直接由 `today_tokens` 扣除输入与缓存反推，免去每 5s 冗余轮询 `/api/panel/usage`。
+  const vms: Vm[] = useMemo(
+    () =>
+      (vmsQ.data?.items || []).map((vm) => {
+        if (vm.today_output_tokens != null || vm.today_tokens == null) return vm
+        const derivedOut = Math.max(
+          0,
+          Number(vm.today_tokens) -
+            Number(vm.today_input_tokens || 0) -
+            Number(vm.today_cache_read_tokens || 0) -
+            Number(vm.today_cache_creation_tokens || 0)
+        )
+        return { ...vm, today_output_tokens: derivedOut }
+      }),
+    [vmsQ.data?.items]
+  )
+  const geminiInventory = isAdmin ? gemini.data : undefined
+  const geminiNeedsMaintenance =
+    gemini.isError ||
+    (geminiInventory &&
+      (!geminiInventory.available ||
+        !!geminiPayloadIssue(geminiInventory) ||
+        !!geminiInventory.oauth_runtime_issue))
+  const proxyById = useMemo(
+    () => buildProxyMap(proxies.data?.proxies),
+    [proxies.data?.proxies]
+  )
+  const poolsByNode = useMemo(
+    () => buildNodePoolsIndex(isAdmin ? schedulerPools.data : undefined),
+    [isAdmin, schedulerPools.data]
+  )
+  const geminiHostKey = geminiInventory
+    ? `${geminiInventory.available ? 1 : 0}|${geminiInventory.payload_issue ?? ''}|${geminiInventory.payload_state ?? ''}|${geminiInventory.release_activated ?? ''}|${geminiInventory.oauth_runtime_issue ?? ''}`
+    : ''
+  const geminiHasPendingExpiry = useMemo(
+    () =>
+      Boolean(
+        geminiInventory?.available &&
+        hasGeminiPendingExpiry(geminiInventory.environments)
+      ),
+    [geminiInventory]
+  )
+  const geminiClockNow = useNow(60_000, geminiHasPendingExpiry)
+  const geminiSlotCacheRef = useRef<
+    Map<
+      string,
+      {
+        env: GeminiEnvironment
+        proxy: VmProxySnap | undefined
+        hostKey: string
+        expiryEpoch: number
+        slot: Vm
+      }
+    >
+  >(new Map())
+  const rawSlots = useMemo(() => {
+    if (!geminiInventory?.available) {
+      geminiSlotCacheRef.current.clear()
+      return vms
+    }
+    const prevCache = geminiSlotCacheRef.current
+    const nextCache = new Map<
+      string,
+      {
+        env: GeminiEnvironment
+        proxy: VmProxySnap | undefined
+        hostKey: string
+        expiryEpoch: number
+        slot: Vm
+      }
+    >()
+    const geminiSlots = geminiInventory.environments.map((environment) => {
+      const proxy = proxyById.get(environment.proxy_id)
+      const expiryEpoch = geminiSlotExpiryEpoch(environment, geminiClockNow)
+      const cached = prevCache.get(environment.id)
+      if (
+        cached &&
+        cached.env === environment &&
+        cached.proxy === proxy &&
+        cached.hostKey === geminiHostKey &&
+        cached.expiryEpoch === expiryEpoch
+      ) {
+        nextCache.set(environment.id, cached)
+        return cached.slot
+      }
+      const slot = geminiSlot(
+        environment,
+        geminiInventory,
+        proxyById,
+        geminiClockNow
+      )
+      nextCache.set(environment.id, {
+        env: environment,
+        proxy,
+        hostKey: geminiHostKey,
+        expiryEpoch,
+        slot,
+      })
+      return slot
+    })
+    geminiSlotCacheRef.current = nextCache
+    return [...vms, ...geminiSlots]
+  }, [vms, geminiInventory, proxyById, geminiHostKey, geminiClockNow])
+  const slotPoolsCacheRef = useRef<
+    Map<string, { raw: Vm; pools: PoolBriefRef[] | undefined; out: Vm }>
+  >(new Map())
+  const slots = useMemo(() => {
+    if (!poolsByNode.size) {
+      slotPoolsCacheRef.current.clear()
+      return rawSlots
+    }
+    const prevCache = slotPoolsCacheRef.current
+    const nextCache = new Map<
+      string,
+      { raw: Vm; pools: PoolBriefRef[] | undefined; out: Vm }
+    >()
+    const next = rawSlots.map((slot) => {
+      const pools = poolsByNode.get(slot.id)
+      const cached = prevCache.get(slot.id)
+      if (cached && cached.raw === slot && cached.pools === pools) {
+        nextCache.set(slot.id, cached)
+        return cached.out
+      }
+      const out = pools?.length ? { ...slot, pools } : slot
+      nextCache.set(slot.id, { raw: slot, pools, out })
+      return out
+    })
+    slotPoolsCacheRef.current = nextCache
+    return next
+  }, [rawSlots, poolsByNode])
+  return {
+    me,
+    vmsQ,
+    gemini,
+    geminiInventory,
+    geminiNeedsMaintenance,
+    isAdmin,
+    readOnly,
+    /** 不含 Gemini 环境。 */
+    vms,
+    slots,
+    /** 两份清单都有了结果，可以恢复滚动位置、校验筛选。 */
+    loaded: vmsQ.data !== undefined && (!isAdmin || gemini.isFetched),
+  }
+}

@@ -18,7 +18,11 @@ function RootComponent() {
     <>
       <NavigationProgress />
       <Outlet />
-      <Toaster duration={4000} />
+      <Toaster
+        duration={4000}
+        offset={{ bottom: 'calc(24px + var(--mobile-nav-h))' }}
+        mobileOffset={{ bottom: 'calc(16px + var(--mobile-nav-h))' }}
+      />
     </>
   )
 }

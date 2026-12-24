@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ComponentProps,
 } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
@@ -38,6 +39,7 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { PageHeader } from '@/components/page-header'
+import { TableSkeleton } from '@/components/page-skeletons'
 import { usePanelCapabilities } from '@/features/auth/capabilities'
 import { meQueryOptions } from '@/features/auth/queries'
 import { routingQueryOptions } from '@/features/settings/queries'
@@ -61,7 +63,10 @@ import {
   type InputModality,
 } from './log-detail/focus-restore'
 import type { DetailState } from './log-detail/log-detail-dialog'
-import { LogsAppearancePopover } from './logs-appearance-popover'
+import {
+  LogsAppearanceControls,
+  LogsAppearancePopover,
+} from './logs-appearance-popover'
 import {
   DEFAULT_LOGS_APPEARANCE,
   getLogsRowHeights,
@@ -106,6 +111,12 @@ const ExportDialog = lazy(() =>
 const LogsFullscreen = lazy(() =>
   import('./logs-fullscreen').then((m) => ({
     default: m.LogsFullscreen,
+  }))
+)
+
+const MobileLogs = lazy(() =>
+  import('@/features/mobile/logs-page').then((m) => ({
+    default: m.MobileLogs,
   }))
 )
 
@@ -596,6 +607,176 @@ export function LogsPage() {
     .filter(Boolean)
     .join(' · ')
 
+  const sessions = (
+    <ActiveSessionsList
+      maxHeight='200px'
+      autoRefreshEnabled={!isFullscreen && isAutoRefresh}
+      onSelectSession={handleSelectSession}
+    />
+  )
+  const errors =
+    stats.isError && !stats.data ? (
+      <div
+        role='alert'
+        data-slot='log-stats-error'
+        className='flex flex-wrap items-center gap-2 text-sm text-destructive'
+      >
+        <span>错误统计加载失败</span>
+        <Button
+          type='button'
+          size='sm'
+          variant='outline'
+          onClick={() => void stats.refetch()}
+        >
+          重试
+        </Button>
+      </div>
+    ) : errorCollection ? (
+      <ErrorCollectionPanel
+        collection={errorCollection}
+        muted={muted}
+        activeClass={errorClass}
+        onToggleMute={handleToggleMute}
+        onSelectClass={handleSelectErrorClass}
+        onSelectVm={isAdmin ? handleSelectVm : undefined}
+      />
+    ) : null
+  const renderTable = (
+    extra?: Pick<
+      ComponentProps<typeof VirtualizedLogsTable>,
+      'card' | 'inFlightOnly' | 'bodyClassName'
+    >
+  ) => (
+    <VirtualizedLogsTable
+      filters={apiFilters}
+      autoRefreshEnabled={!isFullscreen && isAutoRefresh}
+      hiddenColumns={hiddenColumns}
+      columnWidths={columnWidths}
+      onColumnWidthChange={handleColumnWidthChange}
+      onResetColumnWidth={handleResetColumnWidth}
+      appearance={appearance}
+      onOpenDetail={openDetail}
+      liveStatus={isAutoRefresh ? live.status : undefined}
+      liveActive={live.liveActive}
+      livePollingFallback={isAutoRefresh ? live.pollingFallback : undefined}
+      livePendingCount={live.pendingCount}
+      liveScrolledPastHalfRow={live.scrolledPastHalfRow}
+      livePaginationError={live.paginationError}
+      onLiveFlush={live.flush}
+      onRetryLogs={live.retryLogs}
+      onScrollElementChange={setMainScrollEl}
+      onSnapshotReadyChange={setMainSnapshotReady}
+      onFetchingChange={setMainFetching}
+      liveAnimationBus={liveAnimationBus}
+      onClearFilters={handleClearFilters}
+      {...extra}
+    />
+  )
+  const dialogs = (
+    <>
+      {detailOpened ? (
+        <Suspense fallback={LAZY_FALLBACK}>
+          <LogDetailDialog state={detail} onClose={() => setDetail(null)} />
+        </Suspense>
+      ) : null}
+      {exportOpened && canExport ? (
+        <Suspense fallback={LAZY_FALLBACK}>
+          <ExportDialog
+            open={exportOpen}
+            onOpenChange={setExportOpen}
+            currentSummary={currentSummary}
+            currentErrorClass={errorClass}
+            onExport={handleExport}
+          />
+        </Suspense>
+      ) : null}
+      {fullscreenOpened ? (
+        <Suspense fallback={LAZY_FALLBACK}>
+          <LogsFullscreen
+            open={isFullscreen}
+            returnFocusRef={fullscreenTriggerRef}
+            title={VIEW_TITLES.logs}
+            filters={apiFilters}
+            columnWidths={columnWidths}
+            onColumnWidthChange={handleColumnWidthChange}
+            onResetColumnWidth={handleResetColumnWidth}
+            hasCustomWidths={hasCustomWidths}
+            onResetAllColumnWidths={handleResetAllColumnWidths}
+            appearance={appearance}
+            onAppearanceChange={handleAppearanceChange}
+            onOpenDetail={openDetail}
+            onExit={exitFullscreen}
+            liveStatus={live.status}
+            liveBursting={live.bursting}
+            livePauseReason={live.pauseReason}
+            liveActive={live.liveActive}
+            livePollingFallback={live.pollingFallback}
+            livePendingCount={live.pendingCount}
+            liveScrolledPastHalfRow={live.scrolledPastHalfRow}
+            livePaginationError={live.paginationError}
+            onLiveFlush={live.flush}
+            onRetryLogs={live.retryLogs}
+            onToggleLivePause={toggleLivePause}
+            onScrollElementChange={setFullscreenScrollEl}
+            onSnapshotReadyChange={setFullscreenSnapshotReady}
+            onFetchingChange={setFullscreenFetching}
+            liveAnimationBus={liveAnimationBus}
+          />
+        </Suspense>
+      ) : null}
+    </>
+  )
+
+  if (isMobile) {
+    return (
+      <Suspense fallback={<TableSkeleton rows={8} columns={1} />}>
+        <MobileLogs
+          filters={filters}
+          filterCount={filterCount}
+          isAdmin={isAdmin}
+          updating={isAutoRefresh}
+          onUpdatingChange={setIsAutoRefresh}
+          liveBadge={
+            isAutoRefresh ? (
+              <LiveStatusBadge
+                status={live.status}
+                bursting={live.bursting}
+                pendingCount={live.pendingCount}
+                pauseReason={live.pauseReason}
+                onTogglePause={toggleLivePause}
+              />
+            ) : null
+          }
+          menuRef={fullscreenTriggerRef}
+          appearance={appearance}
+          sessions={sessions}
+          errors={errors}
+          stats={
+            filterCount > 0 ? (
+              <UsageLogsStatsPanel filters={apiFilters} />
+            ) : null
+          }
+          appearanceControls={
+            <LogsAppearanceControls
+              appearance={appearance}
+              onAppearanceChange={handleAppearanceChange}
+              hasCustomWidths={hasCustomWidths}
+              onResetWidths={handleResetAllColumnWidths}
+            />
+          }
+          renderTable={renderTable}
+          onApply={applyFilters}
+          onReset={handleClearFilters}
+          onOpenDetail={openDetail}
+          onExport={canExport ? () => setExportOpen(true) : undefined}
+          onFullscreen={() => void enterFullscreen()}
+          onRefresh={() => void handleRefresh()}
+        />
+        {dialogs}
+      </Suspense>
+    )
+  }
+
   return (
     <PageHeader
       title={VIEW_TITLES.logs}
@@ -603,37 +784,8 @@ export function LogsPage() {
       fluid
     >
       <div className='space-y-2.5 sm:space-y-3'>
-        <ActiveSessionsList
-          maxHeight='200px'
-          autoRefreshEnabled={!isFullscreen && isAutoRefresh}
-          onSelectSession={handleSelectSession}
-        />
-        {stats.isError && !stats.data ? (
-          <div
-            role='alert'
-            data-slot='log-stats-error'
-            className='flex flex-wrap items-center gap-2 text-sm text-destructive'
-          >
-            <span>错误统计加载失败</span>
-            <Button
-              type='button'
-              size='sm'
-              variant='outline'
-              onClick={() => void stats.refetch()}
-            >
-              重试
-            </Button>
-          </div>
-        ) : errorCollection ? (
-          <ErrorCollectionPanel
-            collection={errorCollection}
-            muted={muted}
-            activeClass={errorClass}
-            onToggleMute={handleToggleMute}
-            onSelectClass={handleSelectErrorClass}
-            onSelectVm={isAdmin ? handleSelectVm : undefined}
-          />
-        ) : null}
+        {sessions}
+        {errors}
         {filterCount > 0 ? <UsageLogsStatsPanel filters={apiFilters} /> : null}
         <Collapsible open={isFilterOpen} onOpenChange={handleFilterOpenChange}>
           <div className='flex flex-wrap items-center justify-between gap-2 sm:gap-3'>
@@ -741,83 +893,10 @@ export function LogsPage() {
           </CollapsibleContent>
         </Collapsible>
         <div className='overflow-hidden rounded-lg border border-border/60'>
-          <VirtualizedLogsTable
-            filters={apiFilters}
-            autoRefreshEnabled={!isFullscreen && isAutoRefresh}
-            hiddenColumns={hiddenColumns}
-            columnWidths={columnWidths}
-            onColumnWidthChange={handleColumnWidthChange}
-            onResetColumnWidth={handleResetColumnWidth}
-            appearance={appearance}
-            onOpenDetail={openDetail}
-            liveStatus={isAutoRefresh ? live.status : undefined}
-            liveActive={live.liveActive}
-            livePollingFallback={
-              isAutoRefresh ? live.pollingFallback : undefined
-            }
-            livePendingCount={live.pendingCount}
-            liveScrolledPastHalfRow={live.scrolledPastHalfRow}
-            livePaginationError={live.paginationError}
-            onLiveFlush={live.flush}
-            onRetryLogs={live.retryLogs}
-            onScrollElementChange={setMainScrollEl}
-            onSnapshotReadyChange={setMainSnapshotReady}
-            onFetchingChange={setMainFetching}
-            liveAnimationBus={liveAnimationBus}
-            onClearFilters={handleClearFilters}
-          />
+          {renderTable()}
         </div>
       </div>
-      {detailOpened ? (
-        <Suspense fallback={LAZY_FALLBACK}>
-          <LogDetailDialog state={detail} onClose={() => setDetail(null)} />
-        </Suspense>
-      ) : null}
-      {exportOpened && canExport ? (
-        <Suspense fallback={LAZY_FALLBACK}>
-          <ExportDialog
-            open={exportOpen}
-            onOpenChange={setExportOpen}
-            currentSummary={currentSummary}
-            currentErrorClass={errorClass}
-            onExport={handleExport}
-          />
-        </Suspense>
-      ) : null}
-      {fullscreenOpened ? (
-        <Suspense fallback={LAZY_FALLBACK}>
-          <LogsFullscreen
-            open={isFullscreen}
-            returnFocusRef={fullscreenTriggerRef}
-            title={VIEW_TITLES.logs}
-            filters={apiFilters}
-            columnWidths={columnWidths}
-            onColumnWidthChange={handleColumnWidthChange}
-            onResetColumnWidth={handleResetColumnWidth}
-            hasCustomWidths={hasCustomWidths}
-            onResetAllColumnWidths={handleResetAllColumnWidths}
-            appearance={appearance}
-            onAppearanceChange={handleAppearanceChange}
-            onOpenDetail={openDetail}
-            onExit={exitFullscreen}
-            liveStatus={live.status}
-            liveBursting={live.bursting}
-            livePauseReason={live.pauseReason}
-            liveActive={live.liveActive}
-            livePollingFallback={live.pollingFallback}
-            livePendingCount={live.pendingCount}
-            liveScrolledPastHalfRow={live.scrolledPastHalfRow}
-            livePaginationError={live.paginationError}
-            onLiveFlush={live.flush}
-            onRetryLogs={live.retryLogs}
-            onToggleLivePause={toggleLivePause}
-            onScrollElementChange={setFullscreenScrollEl}
-            onSnapshotReadyChange={setFullscreenSnapshotReady}
-            onFetchingChange={setFullscreenFetching}
-            liveAnimationBus={liveAnimationBus}
-          />
-        </Suspense>
-      ) : null}
+      {dialogs}
     </PageHeader>
   )
 }
