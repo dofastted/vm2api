@@ -14,16 +14,15 @@ use std::time::Duration;
 // Never grant a unit from Redis, including during failover or a circuit break.
 const FULL_HINT_MS: u64 = 250;
 
-// One transaction can own the PG key row and one can be ready to take
-// over. Extra contenders should not borrow connections needed for auth,
-// settlement or unrelated keys. The lanes never grant or reject quota.
+// Bound contention before borrowing a PG connection. Lanes are process-local
+// scheduling hints only. PG decides admission and deduplicates settlements.
 #[derive(Default)]
-pub(super) struct ReservationLanes(
+pub(super) struct KeyLanes<const WIDTH: usize>(
     parking_lot::Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>>,
 );
 
-impl ReservationLanes {
-    fn lane(&self, key: &str) -> Option<Arc<tokio::sync::Semaphore>> {
+impl<const WIDTH: usize> KeyLanes<WIDTH> {
+    pub(super) fn lane(&self, key: &str) -> Option<Arc<tokio::sync::Semaphore>> {
         let mut lanes = self.0.lock();
         if let Some(active) = lanes.get(key).and_then(std::sync::Weak::upgrade) {
             return Some(active);
@@ -34,7 +33,7 @@ impl ReservationLanes {
                 return None;
             }
         }
-        let lane = Arc::new(tokio::sync::Semaphore::new(2));
+        let lane = Arc::new(tokio::sync::Semaphore::new(WIDTH));
         lanes.insert(key.to_owned(), Arc::downgrade(&lane));
         Some(lane)
     }
@@ -159,10 +158,23 @@ impl GatewayAuthStore {
         .map_err(|_| db_error("request commit confirmation timed out"))?
     }
 
+    // Exercise recovery of prepared rows left by older gateways.
+    #[cfg(test)]
     pub(super) async fn prepare_request(
         &self,
         key_id: &str,
         request_id: &str,
+        hint_clear: bool,
+    ) -> Result<Option<(Self, deadpool_postgres::Client)>, StoreError> {
+        self.reserve_request(key_id, request_id, None, hint_clear)
+            .await
+    }
+
+    pub(super) async fn reserve_request(
+        &self,
+        key_id: &str,
+        request_id: &str,
+        scheduler_id: Option<&str>,
         hint_clear: bool,
     ) -> Result<Option<(Self, deadpool_postgres::Client)>, StoreError> {
         tracing::debug!(target: "gateway_dispatch::quota_start", %request_id);
@@ -186,12 +198,23 @@ impl GatewayAuthStore {
         // Bound detached admission work by pool capacity. A cancelled pool wait
         // must never turn into a future admission.
         tracing::debug!(target: "gateway_dispatch::pg_start", %request_id);
-        let turn = match self.reservation_lanes.lane(key_id) {
+        // A stale snapshot can only change pool contention. The PG lock mode
+        // and the budget check below always use the current database row.
+        let unlimited = self
+            .key_snapshots
+            .get(key_id)
+            .is_some_and(|k| k.effective_quota_requests() == 0);
+        let lane = if unlimited {
+            None
+        } else {
+            self.reservation_lanes.lane(key_id)
+        };
+        let turn = match lane {
             Some(lane) => {
                 match tokio::time::timeout(Duration::from_secs(2), lane.acquire_owned()).await {
                     Ok(ticket) => Some(ticket.map_err(db_error)?),
                     // A stalled local writer must not prevent independent PG
-                    // recovery. Keep the normal row lock and both commit fences.
+                    // recovery. Keep the normal row lock and commit fence.
                     Err(_) => {
                         tracing::warn!(%request_id, "local quota wait exceeded lock budget, using PG arbitration");
                         None
@@ -208,7 +231,8 @@ impl GatewayAuthStore {
         let request = request_id.to_owned();
         // If ingress disconnects during COMMIT, drop the detached result only
         // after PG has resolved the transaction. Release cannot overtake it.
-        let result = tokio::spawn(scoped.reserve_pg(db, key, request, marker, turn))
+        let scheduler = scheduler_id.map(str::to_owned);
+        let result = tokio::spawn(scoped.reserve_pg(db, key, request, scheduler, marker, turn))
             .await
             .map_err(db_error)?;
         tracing::debug!(target: "gateway_dispatch::pg_end", %request_id);
@@ -220,8 +244,9 @@ impl GatewayAuthStore {
         mut db: deadpool_postgres::Client,
         key: String,
         request: String,
+        scheduler_id: Option<String>,
         marker: String,
-        turn: Option<tokio::sync::OwnedSemaphorePermit>,
+        mut turn: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<Option<(Self, deadpool_postgres::Client)>, StoreError> {
         let op = format!("req:{}", uuid::Uuid::new_v4().simple());
         let tx = db.transaction().await.map_err(db_error)?;
@@ -233,13 +258,23 @@ impl GatewayAuthStore {
         );
         // Prepare BOTH statements before submitting either query. A hit on
         // the insert statement cache must never overtake a cold lock query.
+        // FOR SHARE permits concurrent unlimited holds, but fences the UPDATE
+        // that enables a limit until guard_request_budget can see those holds.
+        // Serialize only finite keys after reading the locked row. Trying to
+        // upgrade SHARE to UPDATE could deadlock during a concurrent limit edit.
         let lock = tx.prepare_cached(
-            "SELECT 1 FROM api_keys k WHERE id=$1 AND deleted_at IS NULL
-              AND COALESCE(to_jsonb(k)->>'key_mode','standard')='standard' FOR UPDATE",
+            "SELECT limited, CASE WHEN limited THEN
+                 pg_advisory_xact_lock(hashtext('request_quota_holds'), hashtext($1)) END
+             FROM (SELECT COALESCE(quota_requests,0)>0 AS limited FROM api_keys k
+                   WHERE id=$1 AND deleted_at IS NULL
+                     AND COALESCE(to_jsonb(k)->>'key_mode','standard')='standard' FOR SHARE) locked",
         );
         let insert = tx.prepare_cached(
-            "INSERT INTO request_quota_holds(op_id,api_key_id,request_id,owner_id,prepare_until)
-             SELECT $1,k.id,$3,$4,clock_timestamp()+interval '30 seconds'
+            "INSERT INTO request_quota_holds(op_id,api_key_id,request_id,owner_id,prepare_until,
+                                             scheduler_request_id,dispatch_intent_at)
+             SELECT $1,k.id,$3,$4,
+                    CASE WHEN $5::text IS NULL THEN clock_timestamp()+interval '30 seconds' END,
+                    $5,CASE WHEN $5 IS NOT NULL THEN clock_timestamp() END
                FROM api_keys k WHERE k.id=$2 AND k.deleted_at IS NULL
                 AND COALESCE(k.status,'active')='active'
                 AND (COALESCE(k.quota_requests,0)<=0 OR
@@ -249,15 +284,19 @@ impl GatewayAuthStore {
         let (_, lock, insert) = tokio::try_join!(biased; setup, lock, insert).map_err(db_error)?;
         tracing::debug!(target: "gateway_dispatch::pg_prepared", request_id = %request);
         // One connection, two READ COMMITTED snapshots. Polling in this order
-        // pipelines the count behind FOR UPDATE without holding the row across
+        // pipelines the count behind the locks without holding the row across
         // a client wakeup. A single CTE would miss a waiting writer's new hold.
         let locked = async {
             let row = tx.query_opt(&lock, &[&key]).await?;
+            if row.as_ref().is_some_and(|r| !r.get::<_, bool>(0)) {
+                // Cold snapshots must not hold a local lane across fsync.
+                drop(turn.take());
+            }
             tracing::debug!(target: "gateway_dispatch::pg_locked", request_id = %request);
             Ok(row.is_some())
         };
         let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] =
-            &[&op, &key, &request, &self.instance_id];
+            &[&op, &key, &request, &self.instance_id, &scheduler_id];
         let (found, written) =
             tokio::try_join!(biased; locked, tx.execute(&insert, params)).map_err(db_error)?;
         if !found {
@@ -285,13 +324,11 @@ impl GatewayAuthStore {
                 return Err(db_error(err));
             }
             drop(db);
-            db = self.confirm_request_commit(None).await?;
+            db = self.confirm_request_commit(scheduler_id.as_deref()).await?;
             tracing::warn!(request_id = %request, "confirmed reservation after lost commit response");
         }
         tracing::debug!(target: "gateway_dispatch::pg_committed", request_id = %request);
         if admitted {
-            // Return the checkout with the committed hold. The caller must still
-            // be alive to arm it. Redis and scheduler waits never hold this client.
             return Ok(Some((self, db)));
         }
         drop(db);
@@ -312,8 +349,8 @@ impl GatewayAuthStore {
         Ok(None)
     }
 
-    // No scheduler may see this handle until this compare-and-set commits.
-    // The competing reaper can only win before that boundary.
+    // Legacy two-stage protocol used by the expiry and commit-receipt tests.
+    #[cfg(test)]
     pub(super) async fn arm_request_impl(
         &self,
         mut db: deadpool_postgres::Client,

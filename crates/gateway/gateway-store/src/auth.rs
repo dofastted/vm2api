@@ -208,7 +208,8 @@ pub struct GatewayAuthStore {
     key_snapshots: Arc<DashMap<String, ApiKeyAuthRecord>>,
     pending_reads: Arc<PendingReads<ApiKeyAuthRecord>>,
     pending_snapshots: Arc<PendingReads<ReconciledRead>>,
-    reservation_lanes: Arc<request_quota::ReservationLanes>,
+    reservation_lanes: Arc<request_quota::KeyLanes<2>>,
+    settlement_lanes: Arc<request_quota::KeyLanes<1>>,
     /// Unflushed per-op local billing delta overlay per `key_id -> op_id` (for instant read-your-writes).
     pending_overlay: Arc<DashMap<String, BTreeMap<String, StagedOverlayOp>>>,
     /// Keys that have at least one local overlay op already handed off to Redis (`key_id -> Option<key_hash>`).
@@ -267,6 +268,7 @@ impl GatewayAuthStore {
             pending_reads: Arc::default(),
             pending_snapshots: Arc::default(),
             reservation_lanes: Arc::default(),
+            settlement_lanes: Arc::default(),
             pending_overlay: Arc::new(DashMap::new()),
             handed_off_keys: Arc::new(DashMap::new()),
             local_dirty_queue: Arc::new(DashMap::new()),
@@ -372,6 +374,7 @@ impl GatewayAuthStore {
             pending_reads: Arc::clone(&self.pending_reads),
             pending_snapshots: Arc::clone(&self.pending_snapshots),
             reservation_lanes: Arc::clone(&self.reservation_lanes),
+            settlement_lanes: Arc::clone(&self.settlement_lanes),
             pending_overlay: Arc::clone(&self.pending_overlay),
             handed_off_keys: Arc::clone(&self.handed_off_keys),
             local_dirty_queue: Arc::clone(&self.local_dirty_queue),
@@ -687,10 +690,13 @@ impl AuthStore for GatewayAuthStore {
         scheduler_id: &str,
         hint_clear: bool,
     ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
-        let Some((store, db)) = self.prepare_request(key_id, request_id, hint_clear).await? else {
+        let Some((store, db)) = self
+            .reserve_request(key_id, request_id, Some(scheduler_id), hint_clear)
+            .await?
+        else {
             return Ok(None);
         };
-        store.arm_request_impl(db, scheduler_id).await?;
+        drop(db);
         tracing::debug!(target: "gateway_dispatch::dispatch_armed", %request_id);
         Ok(Some(Arc::new(store)))
     }

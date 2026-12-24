@@ -747,6 +747,91 @@ async fn parallel_last_unit_refund_late_replay_and_exactly_one_charge() {
 }
 
 #[tokio::test]
+async fn unlimited_key_admits_100_during_slow_commits() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let db = pg.pool.get().await.unwrap();
+    // A deferred trigger stalls COMMIT while the transaction still holds its
+    // locks. Serial admission needs at least 6s, seven pool slots need ~0.9s.
+    db.batch_execute(
+        "ALTER TABLE api_keys ADD COLUMN owner_id text, ADD COLUMN permission_tier text,
+         ADD COLUMN default_pool_id text, ADD COLUMN pool_binding_mode text,
+         ADD COLUMN allowed_endpoints text, ADD COLUMN allowed_gemini_envs text;
+         UPDATE api_keys SET quota_requests=0 WHERE id='k';
+         CREATE FUNCTION slow_hold_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN PERFORM pg_sleep(0.06); RETURN NULL; END $$;
+         CREATE CONSTRAINT TRIGGER slow_hold AFTER INSERT ON request_quota_holds
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION slow_hold_commit()",
+    )
+    .await
+    .unwrap();
+
+    let mut tasks = tokio::task::JoinSet::new();
+    let start = Arc::new(tokio::sync::Barrier::new(100));
+    for i in 0..100 {
+        let auth = auth.clone();
+        let start = start.clone();
+        tasks.spawn(async move {
+            let id = i.to_string();
+            start.wait().await;
+            auth.reserve_for_dispatch("k", &id, &id, true)
+                .await
+                .unwrap()
+                .unwrap()
+        });
+    }
+    let started = Instant::now();
+    let holds = tokio::time::timeout(Duration::from_secs(4), tasks.join_all())
+        .await
+        .expect("unlimited reservations serialized across slow commits");
+    let admission_time = started.elapsed();
+    let row = db
+        .query_one(
+            "SELECT count(DISTINCT request_id) FROM request_quota_holds WHERE api_key_id='k'
+             AND prepare_until IS NULL AND dispatch_intent_at IS NOT NULL
+             AND scheduler_request_id=request_id",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i64>(0), 100);
+
+    let mut charges = tokio::task::JoinSet::new();
+    for hold in holds {
+        charges.spawn(async move {
+            hold.record_billing_delta(BillingDelta {
+                api_key_id: "k".into(),
+                requests: 1,
+                tokens_in: 7,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        });
+    }
+    charges.join_all().await;
+    let row = db
+        .query_one(
+            "SELECT quota_requests_used, tokens_in, (SELECT count(*) FROM request_quota_holds),
+                (SELECT count(*) FROM billing_applied_ops),
+                (SELECT count(DISTINCT xmin::text) FROM billing_applied_ops)
+             FROM api_keys WHERE id='k'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i64>(0), 100);
+    assert_eq!(row.get::<_, i64>(1), 700);
+    assert_eq!(row.get::<_, i64>(2), 0);
+    assert_eq!(row.get::<_, i64>(3), 100);
+    let batches = row.get::<_, i64>(4);
+    eprintln!("100 admissions in {admission_time:?}, {batches} billing batches");
+    assert!(batches < 100);
+    drop(db);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
 async fn hot_key_waiters_leave_pool_room_and_cancel_without_charging() {
     let Some(pg) = fixture().await else { return };
     let a = store(&pg);

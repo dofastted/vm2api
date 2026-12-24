@@ -1175,7 +1175,30 @@ impl GatewayAuthStore {
         let store = self.clone_handle();
         let key_owned = key_id.to_string();
         let iso_owned = now_iso_str.to_string();
+        let request_op = self.request_hold.as_ref().map(|hold| hold.op_id.clone());
         let jh = tokio::spawn(async move {
+            // Only one local request flush per key needs to claim the queue.
+            // Arrivals during its two durable commits form the next batch.
+            let _turn = if let Some(op) = request_op
+                && let Some(lane) = store.settlement_lanes.lane(&key_owned)
+            {
+                let turn = lane
+                    .acquire_owned()
+                    .await
+                    .map_err(|e| StoreError::Database(format!("request settlement lane: {e}")))?;
+                if !store
+                    .pending_overlay
+                    .get(&key_owned)
+                    .is_some_and(|ops| ops.contains_key(&op))
+                {
+                    // A prior batch committed this op and retired its overlay.
+                    return Ok(None);
+                }
+                tokio::task::yield_now().await;
+                Some(turn)
+            } else {
+                None
+            };
             store
                 .flush_single_key_immediately_inner(&key_owned, now_ms, &iso_owned)
                 .await
