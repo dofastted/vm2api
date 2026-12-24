@@ -3805,6 +3805,9 @@ refresh_piped_rollback_script() {
   [ -z "${BASH_SOURCE[0]:-}" ] || [ ! -f "${BASH_SOURCE[0]}" ] || return 0
   # A source checkout tracks this file: a changed copy stops rollback from checking out the old commit.
   [ "$(install_mode)" = image ] && [ -f "$script" ] || return 0
+  # v2.0.0-v2.0.145 never recorded the source database identity. Their own rollback works; the
+  # current one would refuse those backups, and db-rollback cannot pass --sqlite.
+  grep -q 'sqlite-source-id' "$script" 2>/dev/null || return 0
   rm -f "$next" 2>/dev/null || true
   # The last check is the dispatch near the end of the file, so a cut-off copy cannot pass.
   if fetch_file main deploy/replace-db-to-pg.sh "$next" 1 2>/dev/null &&

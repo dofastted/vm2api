@@ -957,16 +957,17 @@ ensure_migrate_script
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertEqual(res.stdout, f"{script}\n")
 
-    OLD_ROLLBACK_SCRIPT = "verify_pg_migrator_ready() { :; }\nselect_rollback_backup() { :; }\n"
+    # v2.0.146 onwards: records the source database identity that the current rollback verifies.
+    OLD_ROLLBACK_SCRIPT = "verify_pg_migrator_ready() { :; }\nselect_rollback_backup() { :; }\n# sqlite-source-id\n"
     NEW_ROLLBACK_SCRIPT = "#!/usr/bin/env bash\nselect_rollback_backup() { :; }  # main\nif false; then\n  do_rollback\nfi\n"
 
-    def run_piped(self, command: str, fetch: str, source: bool = False):
+    def run_piped(self, command: str, fetch: str, source: bool = False, installed: str = OLD_ROLLBACK_SCRIPT):
         """curl | bash: the installer has no file of its own, only the one it finds on the host."""
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         script = Path(temp.name) / "deploy" / "replace-db-to-pg.sh"
         script.parent.mkdir()
-        script.write_text(self.OLD_ROLLBACK_SCRIPT, encoding="utf-8")
+        script.write_text(installed, encoding="utf-8")
         if source:
             (Path(temp.name) / ".git").mkdir()
         res = run_defs(
@@ -1013,6 +1014,18 @@ fetch_file() {{ {fetch}; }}
                 res, script, content = self.run_piped(command, fetch, source)
                 self.assertFalse((script.parents[1] / "fetch.log").exists())
                 self.assertEqual(content, self.OLD_ROLLBACK_SCRIPT)
+
+    def test_scripts_that_never_recorded_the_source_identity_stay(self):
+        # v2.0.0-v2.0.145 roll back without it; the current script would refuse their backups.
+        installed = "verify_pg_migrator_ready() { :; }\ndo_rollback() { :; }\n"
+        fetch = 'echo "$1 $2" >> "$INSTALL_DIR/fetch.log"; printf %s "$NEW" > "$3"'
+        res, script, content = self.run_piped("ensure_migrate_script rollback", fetch, installed=installed)
+        self.assertEqual(content, installed)
+        self.assertFalse((script.parents[1] / "fetch.log").exists())
+
+    def test_the_repository_script_passes_the_download_checks(self):
+        res, _, content = self.run_piped("ensure_migrate_script rollback", f'cp "{REPLACE_PG}" "$3"')
+        self.assertEqual(content, REPLACE_PG.read_text(encoding="utf-8"), res.stderr)
 
     def test_db_status_from_a_local_installer_leaves_the_installed_script_alone(self):
         with tempfile.TemporaryDirectory() as tmp:
