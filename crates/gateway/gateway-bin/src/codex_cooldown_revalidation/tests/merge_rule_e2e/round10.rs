@@ -578,7 +578,8 @@ async fn obs_probe_switch() {
         &usage,
         None,
         CLOCK_T0 as i64,
-        &old
+        &old,
+        &Default::default()
     ));
     assert!(!engine.clear_codex_quota_penalty(NODE_KEY, &old, until));
     assert_eq!(live_node(&engine).node_cooldown_until_ms, until);

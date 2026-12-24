@@ -721,9 +721,10 @@ pub fn backfill_codex_runtime_extra(
     let [five_role, week_role] = runtime_window_roles(&merged_extra, present);
     // Resolve against the original reset/window clock before introducing the
     // SQL clock. A relative offset alone cannot supersede an absolute column.
-    let has_boundary = |reset| {
-        matches!(fields.get(reset).map(|field| &field.value),
-            Some(FieldValue::Window(w)) if !w.absolute_reset().is_null())
+    let has_boundary = |reset| match fields.get(reset).map(|field| &field.value) {
+        Some(FieldValue::Cleared5h) => true,
+        Some(FieldValue::Window(w)) => !w.absolute_reset().is_null(),
+        _ => false,
     };
     #[allow(clippy::too_many_arguments)]
     let backfill_window = |extra: &mut Map<String, Value>,
@@ -1894,6 +1895,12 @@ pub fn codex_telemetry_update(
         if stamps.iter().chain(&resets).any(Option::is_some) {
             m.insert("codex_window_sampled_at_ms".into(), json!(stamps));
             m.insert("codex_reset_sampled_at_ms".into(), json!(resets));
+            if matches!(
+                picked.get(QuotaField::Reset5h).map(|s| &s.value),
+                Some(FieldValue::Cleared5h)
+            ) {
+                m.insert("quota_reset_5h_at_ms".into(), Value::Null);
+            }
             for (field, boundary, used, reset) in [
                 (
                     QuotaField::Window5h,
@@ -1910,6 +1917,10 @@ pub fn codex_telemetry_update(
             ] {
                 *used = match picked.get(field).map(|s| &s.value) {
                     Some(FieldValue::Window(w)) => w.used_percent,
+                    Some(FieldValue::Cleared5h) => {
+                        m.insert("codex_5h_absent".into(), json!(true));
+                        Some(0.0)
+                    }
                     _ => None,
                 };
                 *reset = match picked.get(boundary).map(|s| &s.value) {
