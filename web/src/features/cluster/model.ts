@@ -27,7 +27,7 @@ export const LINK_SLOW_MS = 800
 const MiB = 1024 ** 2
 export const GiB = 1024 ** 3
 /**
- * KVM 槽在虚拟机内存之外实际多用的（qemu 进程本身）。容器上限给了 512M（`vm-runtime.mjs` 的
+ * KVM 槽在虚拟机内存之外实际多用的（qemu 进程本身）。容器上限给了 512M（`vm2-slot/src/spec.rs` 的
  * KVM_MEMORY_OVERHEAD_MIB），但那只是上限。这里按观测到的典型开销估算为 150M；
  * 「还能放」仅是容量估算，并非资源预留或创建保证。
  */

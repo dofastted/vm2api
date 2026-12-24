@@ -68,7 +68,7 @@ import {
 import { UserVmDirectory } from '@/features/users/user-vm-directory'
 import { userVmPageOf, type UsersSearch } from '@/features/users/user-vm-search'
 
-// Mirrors assertPassword() in src/lib/admin/panel-users.mjs.
+// Mirrors assert_password() in vm2-panel/src/handlers/users.rs.
 const PASSWORD_MIN = 8
 const PASSWORD_MAX = 128
 const USERNAME_PATTERN_SRC = '[A-Za-z][A-Za-z0-9._\\-]{1,31}'

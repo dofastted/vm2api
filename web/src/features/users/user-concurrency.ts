@@ -1,6 +1,6 @@
 import type { PanelUser } from '@/types/panel-users'
 
-// Mirrors assertConcurrency() in src/lib/admin/panel-users.mjs; new users default to 5, 0 = no cap.
+// Mirrors assert_concurrency() in vm2-panel/src/handlers/users.rs; new users default to 5, 0 = no cap.
 export const CONCURRENCY_MIN = 0
 export const CONCURRENCY_MAX = 1000
 export const CONCURRENCY_DEFAULT = 5
