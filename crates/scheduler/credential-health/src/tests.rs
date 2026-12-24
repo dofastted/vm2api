@@ -809,29 +809,40 @@ fn gemini_only_model_tests_admit_and_deadlines_never_auto_release() {
             action: UserAction::Reauth
         }
     );
-    // Regression: OAuth refresh HTTP 401 returning `oauth_reauth_required` / `gemini_auth_failed`
-    // during model_test must transition to `reauth_required` instead of spinning in 60s Overloaded.
-    for payload in [
+    // Regression: OAuth refresh HTTP 401 returning `oauth_reauth_required` during model_test
+    // must transition to `reauth_required` instead of spinning in 60s Overloaded.
+    let reauth = step(
+        valid.clone(),
+        test,
+        4,
         json!({"http_status":401,"error_code":"gemini_auth_failed","upstream_reason":"oauth_reauth_required","model":"gemini-4-neon"}),
-        json!({"http_status":401,"error_code":"gemini_oauth_required","model":"gemini-4-neon"}),
-        json!({"http_status":401,"error_code":"gemini_auth_failed","model":"gemini-4-neon"}),
-    ] {
-        let reauth = step(valid.clone(), test, 4, payload);
-        let v = verdict(&reauth, 4);
-        assert_eq!(
-            v.credential,
-            CredentialState::NeedsUserAction {
-                action: UserAction::Reauth
-            }
+    );
+    let v = verdict(&reauth, 4);
+    assert_eq!(
+        v.credential,
+        CredentialState::NeedsUserAction {
+            action: UserAction::Reauth
+        }
+    );
+    let g = v.gemini.expect("gemini projection");
+    assert_eq!(g.status, "reauth_required");
+    assert_eq!(g.next_probe_at_ms, None);
+    let restored = hydrate_from_persisted(channel, &export_long_lived_slots(&reauth, 5), 5);
+    assert_eq!(
+        verdict(&restored, 5).gemini.unwrap().status,
+        "reauth_required"
+    );
+    // These codes label any 401, so on their own they keep the 60s retry.
+    for code in ["gemini_oauth_required", "gemini_auth_failed"] {
+        let held = step(
+            valid.clone(),
+            test,
+            4,
+            json!({"http_status":401,"error_code":code,"model":"gemini-4-neon"}),
         );
-        let g = v.gemini.expect("gemini projection");
-        assert_eq!(g.status, "reauth_required");
-        assert_eq!(g.next_probe_at_ms, None);
-        let restored = hydrate_from_persisted(channel, &export_long_lived_slots(&reauth, 5), 5);
-        assert_eq!(
-            verdict(&restored, 5).gemini.unwrap().status,
-            "reauth_required"
-        );
+        let g = verdict(&held, 4).gemini.expect("gemini projection");
+        assert_eq!(g.status, "restricted", "{code}");
+        assert_eq!(g.next_probe_at_ms, Some(60_004), "{code}");
     }
     let refresh_reauth = step(
         valid,

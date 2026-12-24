@@ -127,16 +127,13 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
 
 // Auth failure markers emitted when OAuth refresh or credential verification
 // definitively failed and operator re-authorization is required (excluding
-// transient local `oauth_refresh_failed` errors).
+// transient local `oauth_refresh_failed` errors). `gemini_oauth_required` and
+// `gemini_auth_failed` label any 401, including an expired access token.
 fn revoked_auth_cause(code: &str) -> Option<&'static str> {
     if code.eq_ignore_ascii_case("invalid_grant") || code == "oauth_revoked" {
         Some("invalid_grant")
     } else if code == "oauth_reauth_required" {
         Some("oauth_reauth_required")
-    } else if code == "gemini_oauth_required" {
-        Some("gemini_oauth_required")
-    } else if code == "gemini_auth_failed" {
-        Some("gemini_auth_failed")
     } else if code == "host_reauth_required" {
         Some("host_reauth_required")
     } else {
