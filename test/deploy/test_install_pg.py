@@ -1514,6 +1514,59 @@ class RollbackSafetyTests(unittest.TestCase):
         Path(str(self.database) + "-wal").write_bytes(b"new wal")
         self.assert_untouched(self.run_script())
 
+    def empty_wal_cases(self):
+        """Fresh identity backups, one per case, so no WAL leaks from the previous one."""
+        backup = self.backup(identity=True)
+        wal = Path(str(self.database) + "-wal")
+        saved = backup / "kin.db-wal"
+
+        def reset():
+            for path in (wal, saved):
+                path.unlink(missing_ok=True)
+            (self.root / "events").unlink(missing_ok=True)
+            self.env.write_text("VM2API_DB_DRIVER=postgres\nVM2API_IMAGE_TAG=v2.0.16\n")
+
+        return wal, saved, reset
+
+    def test_empty_wal_counts_as_no_wal_on_either_side(self):
+        # A read-only open of a WAL-mode database leaves a 0-byte -wal that the backup lacks.
+        wal, saved, reset = self.empty_wal_cases()
+        for label, side in (("live only", (wal,)), ("backup only", (saved,)), ("both", (wal, saved))):
+            with self.subTest(label):
+                reset()
+                for path in side:
+                    path.write_bytes(b"")
+                result = self.run_script()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual((self.root / "events").read_text().splitlines(), ["stop", "start"])
+                self.assertTrue(all(path.is_file() for path in side), "rollback must not delete a WAL")
+
+    def test_wal_with_content_or_a_symlink_still_keeps_pg_running(self):
+        wal, saved, reset = self.empty_wal_cases()
+        empty = self.root / "empty"
+        empty.write_bytes(b"")
+        cases = {
+            "live symlink to an empty file": lambda: wal.symlink_to(empty),
+            "backup symlink to an empty file": lambda: saved.symlink_to(empty),
+            "backup has content, live is empty": lambda: (saved.write_bytes(b"frames"), wal.write_bytes(b"")),
+            "backup has content, live is gone": lambda: saved.write_bytes(b"frames"),
+            "live has content, backup is empty": lambda: (wal.write_bytes(b"frames"), saved.write_bytes(b"")),
+            "both have different content": lambda: (wal.write_bytes(b"new"), saved.write_bytes(b"old")),
+        }
+        for label, arrange in cases.items():
+            with self.subTest(label):
+                reset()
+                arrange()
+                self.assert_untouched(self.run_script())
+
+    def test_failed_migration_recovers_although_the_migrator_left_an_empty_wal(self):
+        backup = self.backup(identity=True)
+        Path(str(self.database) + "-wal").write_bytes(b"")
+        result = self.run_failed_migration(backup, "false")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.root / "events").read_text().splitlines(), ["stop", "start"], result.stderr)
+        self.assertIn("VM2API_DB_DRIVER=sqlite", self.env.read_text())
+
     def test_replaced_database_with_identical_content_is_rejected(self):
         backup = self.backup(identity=True)
         self.database.rename(self.database.with_suffix(".old"))
