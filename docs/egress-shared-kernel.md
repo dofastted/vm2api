@@ -1,6 +1,6 @@
 # 共享出口的内核参数
 
-折叠出口网络（一个节点一个网桥、一个出口 helper）把瓶颈从 Docker 地址池移走之后，下一批限制来自内核。**默认出口引擎为静态编译的 Rust `bin/kin-proxy`**（`scheduler/crates/proxy-{core,daemon}`），同时镜像保留 Go `bin/kin-egress`（`worker/` 目录，底层基础设施模块）供一键秒回滚。本文给出引擎选择与需要抬高的内核参数、**计算依据**和按节点规模的推荐值。
+折叠出口网络（一个节点一个网桥、一个出口 helper）把瓶颈从 Docker 地址池移走之后，下一批限制来自内核。**默认出口引擎为静态编译的 Rust `bin/kin-proxy`**（`crates/proxy/proxy-{core,daemon}`），同时镜像保留 Go `bin/kin-egress`（`worker/` 目录，底层基础设施模块）供一键秒回滚。本文给出引擎选择与需要抬高的内核参数、**计算依据**和按节点规模的推荐值。
 
 ## 出口代理引擎选择与一键回滚
 

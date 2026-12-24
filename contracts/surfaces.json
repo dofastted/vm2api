@@ -42,7 +42,6 @@
    "scripts/build-custom-debian13-os.sh",
    "scripts/docker-entrypoint.sh",
    "scripts/node-shim.sh",
-   "scripts/docker-host-net.sh",
    "scripts/gemini-host-egress.sh",
    "scripts/panel-upgrade.sh"
   ],

@@ -318,8 +318,6 @@ export async function syncGeminiEnvironment(
   await client.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
 }
 
-export type GeminiTelemetryOverride = boolean | null
-
 export type GeminiEnvironmentMutationResponse =
   | GeminiEnvironment
   | {
@@ -355,25 +353,6 @@ export function unwrapGeminiEnvironment(
     return payload as GeminiEnvironment
   }
   return null
-}
-
-export function patchGeminiEnvironmentTelemetry(
-  id: string,
-  telemetry_enabled: GeminiTelemetryOverride
-) {
-  return api<GeminiEnvironmentMutationResponse>(geminiResource(id), {
-    method: 'PATCH',
-    body: JSON.stringify({ telemetry_enabled }),
-  })
-}
-
-export function resetGeminiEnvironmentFingerprint(id: string) {
-  return api<GeminiEnvironmentMutationResponse>(
-    `${geminiResource(id)}/fingerprint/reset`,
-    {
-      method: 'POST',
-    }
-  )
 }
 
 export function probeGeminiEnvironmentUsage(id: string) {

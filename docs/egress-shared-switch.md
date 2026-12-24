@@ -2,6 +2,8 @@
 
 本文是操作手册，按实际节点数据写。设计与权衡见 PR #1351，内核参数见 [egress-shared-kernel.md](egress-shared-kernel.md)。
 
+> **主线没有本文用到的脚本。** `egress-maintenance.mjs` 和 `egress-switch-mode.mjs` 只在 `legacy-node` 分支（v2.0.253 及更早版本带有）。Rust 控制面没有等价的切换命令或面板入口：已经是 `shared` 的槽位只检查网络是否存在（`vm2-hostports/src/egress.rs`），集群节点上的共享模式直接拒绝（`vm2-cluster/src/node_boot.rs`）。本文按旧版本保留，**不要在当前版本上照着操作**。
+
 **前提**：共享模式默认关闭。合并、发版、部署之后不会有任何 VM 自动切过去——每台都要显式切。
 
 ## 先判断这台机器该不该切
