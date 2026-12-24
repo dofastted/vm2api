@@ -686,7 +686,13 @@ pub(super) async fn authenticate_and_gate_quota_inner(
                 }
                 let auth_store = Arc::clone(&dp.auth_store);
                 let key_id = api_key.id.clone();
-                let ordinary = ingress.map(|id| (api_key.clone(), id.to_owned()));
+                let ordinary = ingress.map(|id| {
+                    // A lost Redis reply can leave the original permit in use. Apply the
+                    // watermark before issuing it, keeping the authenticated record intact.
+                    let mut key = api_key.clone();
+                    key.max_concurrency = effective_key_concurrency(dp, &api_key, proto);
+                    (key, id.to_owned())
+                });
                 let submitted = Instant::now();
                 // Drive Redis in the ingress task. Only cancellation needs a
                 // separate drain task, so success has no spawn/join queue.
@@ -842,11 +848,11 @@ fn concurrency_refusal(proto: WireProtocol, err: &StoreError) -> Option<Response
     Some(resp)
 }
 
-pub(crate) async fn acquire_key_and_user_conc_or_429(
+fn effective_key_concurrency(
     dp: &GatewayDataPlane,
     api_key: &ApiKeyAuthRecord,
     proto: WireProtocol,
-) -> Result<ConcurrencyPermit, Response> {
+) -> Option<u32> {
     let base_max: u32 = api_key.max_concurrency.unwrap_or(0);
     let effective_max: u32 = if proto == WireProtocol::Anthropic {
         let mut pool_ids: Vec<String> = api_key
@@ -880,7 +886,17 @@ pub(crate) async fn acquire_key_and_user_conc_or_429(
             effective_max,
             "dynamic watermark concurrency cap applied"
         );
+        return Some(effective_max);
     }
+    api_key.max_concurrency
+}
+
+pub(crate) async fn acquire_key_and_user_conc_or_429(
+    dp: &GatewayDataPlane,
+    api_key: &ApiKeyAuthRecord,
+    proto: WireProtocol,
+) -> Result<ConcurrencyPermit, Response> {
+    let effective_max = effective_key_concurrency(dp, api_key, proto).unwrap_or(0);
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(3_000);
     loop {
         match dp
