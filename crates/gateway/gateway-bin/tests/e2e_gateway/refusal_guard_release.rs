@@ -329,6 +329,9 @@ fn learn_event(
     }
 }
 
+/// Covers the content memory only (prompt guard and chunk). The identity block the dataplane
+/// records before any verdict (`record_upstream_400_refusal_or_session_ban`) still holds the
+/// author's session or device until it expires, and no verdict lifts it.
 pub(crate) async fn legitimate_verdict_lets_every_caller_send_the_prompt_again() {
     let Some(h) = Harness::open("guardrelease", "legitimate", 0.95).await else {
         return;
