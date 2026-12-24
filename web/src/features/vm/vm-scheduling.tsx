@@ -51,6 +51,7 @@ import {
   withCurrent,
 } from '@/features/vm/scheduling-steps'
 import { useVmPerms } from '@/features/vm/vm-perms'
+import { VmPoolMembershipEditor } from '@/features/vm/vm-pool-membership'
 import {
   DAY_LABELS,
   DAY_PRESET_DAYS,
@@ -465,14 +466,20 @@ export function VmSchedulingBlock({
               mode={vm.schedule_level_mode === 'manual' ? 'manual' : 'auto'}
             />
           </div>
-          <NodePoolBadges pools={vm.pools} maxVisible={3} />
+          <div className='flex flex-wrap items-center gap-2'>
+            <NodePoolBadges pools={vm.pools} maxVisible={3} />
+            <VmPoolMembershipEditor vm={vm} permsAdmin={canEdit} />
+          </div>
         </div>
-      ) : vm.pools?.length ? (
+      ) : (
         <div className='flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2 text-[11px]'>
           <span className='text-muted-foreground'>所属分组池</span>
-          <NodePoolBadges pools={vm.pools} maxVisible={3} />
+          <div className='flex flex-wrap items-center gap-2'>
+            <NodePoolBadges pools={vm.pools} maxVisible={3} />
+            <VmPoolMembershipEditor vm={vm} permsAdmin={canEdit} />
+          </div>
         </div>
-      ) : null}
+      )}
     </div>
   )
 }
