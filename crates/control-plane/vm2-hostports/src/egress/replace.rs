@@ -215,12 +215,17 @@ mod tests {
         rust: Vec<&'static str>,
         broken_before: Vec<&'static str>,
         broken_after: Vec<&'static str>,
+        no_program: bool,
         rebuilt: Mutex<Vec<String>>,
     }
 
     impl Helpers for Fake {
         fn wanted_is_go(&self) -> Result<bool, String> {
-            Ok(false)
+            if self.no_program {
+                Err("cannot read the program".to_owned())
+            } else {
+                Ok(false)
+            }
         }
         fn running_is_go<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<Option<bool>, String>> {
             Box::pin(async move {
@@ -280,6 +285,19 @@ mod tests {
                 ("later", "not_attempted"),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn an_install_without_go_helpers_does_not_need_the_new_program() {
+        let fake = Fake {
+            rust: vec!["rust"],
+            no_program: true,
+            ..Fake::default()
+        };
+
+        let report = replace_go_helpers(&fake, &["rust".to_owned()]).await;
+
+        assert_eq!(report["ok"], true, "{report}");
     }
 
     #[test]
