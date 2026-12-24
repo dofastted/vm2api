@@ -66,6 +66,9 @@ impl GeminiPanel {
             return Ok(fail_code(404, "not_found"));
         }
         let body = req.read_body(64 * 1024)?;
+        if oi::requests_api_key(&body, true) {
+            return Ok(crate::error::host_fail("gemini_api_key_retired"));
+        }
         if oi::has_import_input(&body) {
             return self.reauthorize_rt(req, id, &body).await;
         }

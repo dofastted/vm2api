@@ -2922,10 +2922,7 @@ impl P6Runtime {
             )
             || local(px.map(from_serde).as_ref())
         {
-            if vm2_hostports::host::node_id(vm).is_some() {
-                return Err("proxy_unavailable".into());
-            }
-            return Ok(String::new());
+            return super::refresh_record::local_egress_url(vm).map_err(str::to_owned);
         }
         if let Some(a) = &allocated {
             let url = vm2_slot::exit_control::with_auth(a)
@@ -4245,13 +4242,18 @@ impl SlotCredRuntime for P6Runtime {
             .filter(|s| !s.is_empty());
         match self.resolve_import_proxy(vm, over) {
             Ok(u) => Ok(u),
-            Err(_) if self.crs_mock && body.get("require_proxy") == Some(&Value::Bool(false)) => {
+            Err(reason)
+                if reason != "node_egress_unavailable"
+                    && self.crs_mock
+                    && body.get("require_proxy") == Some(&Value::Bool(false)) =>
+            {
                 Ok(String::new())
             }
             Err(reason) => Err(ProxyRefusal {
                 status: 400,
                 message: match reason.as_str() {
                     "ipv6_disabled" => "IPv6 已关闭，请在设置 → SOCKS5 开启 IPv6 代理出口",
+                    "node_egress_unavailable" => "节点 SOCKS5 出口不可用，请检查节点连接",
                     "proxy_unavailable" => "虚拟机 SOCKS5 不可用，请先更换或探测代理再转换凭证",
                     _ => "虚拟机未绑定 SOCKS5，请先分配代理再转换凭证",
                 }
@@ -4278,11 +4280,9 @@ impl SlotCredRuntime for P6Runtime {
             return EgressView::Blocked(r.to_owned());
         }
         if vm2_slot::naming::is_local_egress_proxy(pj.as_ref()) {
-            return EgressView::Local(if vm2_hostports::host::node_id(vm).is_some() {
-                Err("node exit forwarder is not wired".into())
-            } else {
-                Ok(String::new())
-            });
+            return EgressView::Local(
+                super::refresh_record::local_egress_url(vm).map_err(str::to_owned),
+            );
         }
         match vm2_slot::socks::bound_proxy_url(pj.as_ref(), ipv6) {
             Ok(u) if !u.is_empty() => EgressView::Bound(u),

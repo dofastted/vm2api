@@ -843,22 +843,21 @@ async fn redeem_org_leased(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::PermissionsExt as _;
 
-    /// The state file sits in the shared `data` directory, which other users have to read.
+    /// `data/` is shared: the Gemini host's unprivileged sandbox must be able to pass through it.
     #[test]
-    fn write_state_leaves_the_parent_directory_mode_alone() {
-        let root = std::env::temp_dir().join(format!("vm2-reset-state-{}", std::process::id()));
-        let dir = root.join("data");
+    fn write_state_keeps_the_shared_data_dir_mode() {
+        let dir = std::env::temp_dir().join(format!("vm2-reset-state-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let file = dir.join("state.json");
+        let file = dir.join("claude-reset-state.json");
 
         write_state(&file, &json!({ "operations": {}, "fences": {} })).unwrap();
 
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         let got = (mode(&dir), mode(&file));
-        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(got, (0o755, 0o600));
     }
 }

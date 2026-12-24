@@ -1,13 +1,4 @@
 import type { PersonaPreset } from '@/types/panel-routing'
-import type { RawBlock } from '@/lib/persona-template'
-
-const VARIABLES: Record<string, string> = {
-  main_prompt_303: 'official_prompt',
-  harness_303: 'official_harness',
-  guidance_303: 'official_guidance',
-  env_303: 'environment',
-  env_instructions_303: 'env_instructions',
-}
 
 export const PREVIEW_MODEL_OPTIONS: readonly {
   id: string
@@ -27,13 +18,13 @@ export const PREVIEW_MODEL_OPTIONS: readonly {
   { id: 'claude-haiku-4-5', shape: 'full', tag: '4.x Full' },
 ]
 
-export const ANTHROPIC_MODE_META: Record<
+const ANTHROPIC_MODE_META: Record<
   PersonaPreset,
   { label: string; summary: string }
 > = {
   official: {
     label: '官方提示词',
-    summary: '身份 + 行为指引，核心提示词与环境按需开启',
+    summary: '身份句，核心提示词、行为指引与环境默认关闭',
   },
   official_full: {
     label: '完整官方提示词',
@@ -45,7 +36,7 @@ export const ANTHROPIC_MODE_META: Record<
   },
   custom: {
     label: '自定义',
-    summary: '自由编排提示词块与变量模板',
+    summary: '只发送调用方自己的 system，不带官方提示词',
   },
 }
 
@@ -74,12 +65,8 @@ const LABELS: Record<string, [string, string]> = {
   ],
   harness: ['核心提示词', '工作方式、工具使用与执行规则'],
   guidance: ['行为指引', '交互规范与记忆指引'],
-  dynamic_boundary: ['动态边界', '内部静态与动态分段标记，不出站'],
   caller_system: ['调用方提示词', '追加请求中的 system 内容'],
   env: ['运行环境', '工作目录、平台与终端信息'],
-  env_official: ['运行环境', '工作目录、平台、终端与时区'],
-  env_extra: ['模型附加句', '当前模型的补充说明'],
-  env_instructions: ['长环境说明', '工具、Agent、MCP 与 Skills 环境指引'],
   env_timezone: ['槽位时区', '附加槽位时区行（Timezone）'],
   env_locale: ['槽位语言', '附加槽位语言行（Language）'],
 }
@@ -100,41 +87,11 @@ export type PromptLayerCategory =
 export function promptBlockCategory(id: string): PromptLayerCategory {
   if (id === 'billing') return 'billing'
   if (id === 'identity') return 'identity'
-  if (id === 'harness' || id === 'agent_standing') return 'core'
+  if (id === 'harness') return 'core'
   if (id === 'guidance') return 'guidance'
   if (/^env(_|$)/.test(id)) return 'environment'
   if (id === 'caller_system') return 'caller'
   return 'custom'
-}
-
-export function sanitizeTemplateVarNote(note: string): string {
-  return note
-    .replace(/2\.1\.303\s*/g, '')
-    .replace(/\bcli-node\b/gi, '网关')
-    .replace(/\bcli-hop\b/gi, '网关')
-    .replace(/\bcrag\b/gi, '')
-    .replace(/\s{2,}/g, ' ')
-    .trim()
-}
-
-// Display aliases never reach the gateway; saved templates keep its canonical variables.
-export function promptDisplayText(text: string): string {
-  return text.replace(/\{\{\s*([a-z0-9_]+)\s*\}\}/gi, (match, name: string) =>
-    Object.prototype.hasOwnProperty.call(VARIABLES, name.toLowerCase())
-      ? `{{${VARIABLES[name.toLowerCase()]}}}`
-      : match
-  )
-}
-
-export function promptSourceText(text: string): string {
-  const sources = Object.fromEntries(
-    Object.entries(VARIABLES).map(([source, display]) => [display, source])
-  )
-  return text.replace(/\{\{\s*([a-z0-9_]+)\s*\}\}/gi, (match, name: string) =>
-    Object.prototype.hasOwnProperty.call(sources, name.toLowerCase())
-      ? `{{${sources[name.toLowerCase()]}}}`
-      : match
-  )
 }
 
 export type SplitPreviewBlock =
@@ -226,39 +183,4 @@ export function handleRovingKeyDown<T>(
     event.currentTarget.parentElement?.querySelectorAll<HTMLElement>(selector)
   siblings?.[nextIdx]?.focus()
   return true
-}
-
-function displayNote(note: string): string {
-  return sanitizeTemplateVarNote(note)
-}
-
-export function promptEditorBlocks(blocks: RawBlock[]): RawBlock[] {
-  return blocks.map((block) => ({
-    ...block,
-    ...(typeof block.note === 'string'
-      ? { note: displayNote(block.note) }
-      : {}),
-    text: promptDisplayText(String(block.text ?? '')),
-  }))
-}
-
-export function promptSourceBlocks(
-  blocks: RawBlock[],
-  original: RawBlock[]
-): RawBlock[] {
-  return blocks.map((block, index) => {
-    const previous =
-      block.id == null
-        ? original[index]
-        : original.find((item) => item.id === block.id)
-    // Presentation-only notes must not turn an unchanged preset into a saved override.
-    const restoreNote =
-      typeof previous?.note === 'string' &&
-      block.note === displayNote(previous.note)
-    return {
-      ...block,
-      ...(restoreNote ? { note: previous.note } : {}),
-      text: promptSourceText(String(block.text ?? '')),
-    }
-  })
 }

@@ -886,7 +886,13 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     let sanitized_onboarding = crate::onboarding::sanitized(value.get("onboarding"));
     let merged_account = account_view(value.get("account")).unwrap_or(Value::Null);
     let live_node = &o.live_node;
-    let health = &live_node["health_verdict"]["gemini"];
+    // Retired: the environment stays viewable, but live verdicts about it mean nothing.
+    let retired = value.get("auth_method").and_then(Value::as_str) == Some("api_key");
+    let health = if retired {
+        &Value::Null
+    } else {
+        &live_node["health_verdict"]["gemini"]
+    };
     let effective_validation = safe_google_validation_url(health.get("action_url"));
     let effective_appeal = safe_google_appeal_url(health.get("action_url"));
     let resolved_email = gemini_email_of(value).or_else(|| {
@@ -985,9 +991,10 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
         f(pref, "schedulable") == Some(&Value::Bool(false)) || auth_state == "disabled";
     let google_status = health["status"].as_str().unwrap_or("initializing");
     let available = !operator_off
+        && !retired
         && live_node["schedulable"] == true
         && live_node["availability_state"] != "unavailable";
-    let env_status = if operator_off {
+    let env_status = if operator_off || retired {
         "disabled"
     } else if available {
         "ready"
@@ -1009,7 +1016,10 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     {
         restrict.push("quota_gate_reached".to_owned());
     }
-    let restricted = !restrict.is_empty() || live_node["restricted"] == true;
+    if retired {
+        restrict.clear();
+    }
+    let restricted = !retired && (!restrict.is_empty() || live_node["restricted"] == true);
     let restriction_until = health["next_probe_at_ms"].clone();
     let schedule_state = if operator_off {
         "off"
@@ -1018,8 +1028,9 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     } else {
         "unschedulable"
     };
-    let reason = health["reason"]
-        .as_str()
+    let reason = retired
+        .then_some("api_key_retired")
+        .or_else(|| health["reason"].as_str())
         .or_else(|| health["runtime_fault"].as_str())
         .or_else(|| live_node["unschedulable_reason"].as_str())
         .unwrap_or(if operator_off {
@@ -1227,7 +1238,7 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     if truthy(&o.circuit) {
         m.insert("circuit".into(), o.circuit.clone());
     }
-    if let Some(hv) = f(live_node, "health_verdict").filter(|v| truthy(v)) {
+    if let Some(hv) = f(live_node, "health_verdict").filter(|v| truthy(v) && !retired) {
         m.insert("health_verdict".into(), hv.clone());
     }
     if let Some(hm) = f(live_node, "health_mode").filter(|v| truthy(v)) {

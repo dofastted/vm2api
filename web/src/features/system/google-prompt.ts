@@ -68,18 +68,9 @@ export type CragGeminiSystemPromptRule = {
 }
 
 export const CRAGGEMINI_SYSTEM_PROMPT_MAX = 32_768
-export const CRAGGEMINI_INBOUND_SYSTEM_MODES = [
-  'default',
-  'strict_pure',
-  'keyword_replace',
-] as const
-export const CRAGGEMINI_SYSTEM_PLACEMENTS = [
-  'contents',
-  'system_prompt_append',
-] as const
 /**
  * SSOT mirror of `routing.compatibility.craggemini_system_prompt_tag`
- * (`src/lib/gemini/inbound-system-policy.mjs`, Rust `gateway-sanitize::gemini_waf`): the XML tag
+ * (Rust `gateway-sanitize::gemini_waf`): the XML tag
  * wrapping caller system directives relocated into `contents[]`.
  */
 export const CRAGGEMINI_SYSTEM_PROMPT_TAG_DEFAULT = 'system_prompt'
@@ -112,7 +103,7 @@ export const CRAGGEMINI_SYSTEM_PROMPT_TAG_RESERVED = [
 
 /**
  * SSOT mirror of `routing.compatibility.craggemini_custom_agent_profile`
- * (`src/lib/gemini/inbound-system-policy.mjs`, Rust `gateway-sanitize::gemini_waf`,
+ * (Rust `gateway-sanitize::gemini_waf`,
  * `test/fixtures/gemini-custom-agent-profile-golden.json`): the custom agent name used in
  * zero-inject mode (`craggemini_persona_preset = zero`).
  */

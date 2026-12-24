@@ -993,7 +993,7 @@ fetch_file() {
 IMAGE_UPGRADE_FILES="VERSION CHANGELOG.md .env .env.example
   docker-compose.yml docker-compose.yml.bak docker-compose.local.yml docker-compose.local.yml.upstream
   deploy/install.sh deploy/install-pg.sh deploy/replace-db-to-pg.sh deploy/payload.json deploy/prepare-arm64.py
-  config/claude-code-spec.json scripts/fetch-payload.mjs
+  config/claude-code-spec.json
   scripts/migrate-sqlite-to-pg.mjs legacy/scripts/migrate-sqlite-to-pg.mjs"
 
 image_upgrade_begin() {
@@ -1086,7 +1086,6 @@ fetch_release_files() {
   fi
   fetch_file "$tag" deploy/payload.json "${INSTALL_DIR}/deploy/payload.json" 1
   fetch_file "$tag" config/claude-code-spec.json "${INSTALL_DIR}/config/claude-code-spec.json" 1
-  fetch_file "$tag" scripts/fetch-payload.mjs "${INSTALL_DIR}/scripts/fetch-payload.mjs" 1
   chmod +x "${INSTALL_DIR}/deploy/install.sh" "${INSTALL_DIR}/deploy/install-pg.sh" "${INSTALL_DIR}/deploy/replace-db-to-pg.sh" 2>/dev/null || true
   if [ "$HOST_ARCH" = arm64 ]; then
     fetch_file "$tag" deploy/prepare-arm64.py "${INSTALL_DIR}/deploy/prepare-arm64.py" 1
@@ -3047,51 +3046,51 @@ refresh_kvm_runner_images() {
   done
 }
 
+# crag-os-sync without a running control plane: a throwaway container of the same service.
+# stdin is closed because `compose run` would read it, and under `curl | bash` that is this script.
+compose_run_crag_os() {
+  local -a opts=(run --rm --no-deps -T)
+  [ -z "${VM2API_PAYLOAD_BASE_URL:-}" ] || opts+=(-e "VM2API_PAYLOAD_BASE_URL=${VM2API_PAYLOAD_BASE_URL}")
+  (cd "${INSTALL_DIR}" && compose "${opts[@]}" --entrypoint "$1" "$SERVICE_NAME" "${@:2}" </dev/null)
+}
+
 sync_crag_debian13_os() {
   [ -n "$HOST_ARCH" ] || resolve_host_arch
   if [ "$HOST_ARCH" != amd64 ]; then
     warn "crag-debian13 OS 资产当前仅支持 amd64，已跳过 ${HOST_ARCH}"
     return 0
   fi
-  local -a docker_exec=(docker exec)
+  local -a runner=(docker exec)
   if [ -n "${VM2API_PAYLOAD_BASE_URL:-}" ]; then
-    docker_exec+=(-e "VM2API_PAYLOAD_BASE_URL=${VM2API_PAYLOAD_BASE_URL}")
+    runner+=(-e "VM2API_PAYLOAD_BASE_URL=${VM2API_PAYLOAD_BASE_URL}")
   fi
-  docker_exec+=("$SERVICE_NAME")
+  runner+=("$SERVICE_NAME")
+  local -a cli=("$GATEWAY_CLI" crag-os-sync --dest=/opt/vm2api --manifest=/opt/vm2api/deploy/payload.json --if-pinned)
   local -a sync=()
   if command -v docker >/dev/null 2>&1 &&
     [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ]; then
     if gateway_has_ops_cli "$SERVICE_NAME"; then
-      sync=("$GATEWAY_CLI" crag-os-sync --dest=/opt/vm2api --manifest=/opt/vm2api/deploy/payload.json --if-pinned)
+      sync=("${cli[@]}")
     elif docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/fetch-payload.mjs >/dev/null 2>&1; then
       sync=(node /opt/vm2api/scripts/fetch-payload.mjs
         --dest /opt/vm2api --manifest /opt/vm2api/deploy/payload.json --crag-debian13 --if-pinned)
     fi
   fi
-  if [ "${#sync[@]}" -gt 0 ]; then
-    if "${docker_exec[@]}" "${sync[@]}" --check >/dev/null 2>&1; then
-      ok "crag-debian13 OS 资产已就绪"
-      return 0
-    fi
-    info "下载并校验 crag-debian13 KVM OS 资产（share/os/crag-debian13）"
-    "${docker_exec[@]}" "${sync[@]}"
-    return $?
+  if [ "${#sync[@]}" -eq 0 ] && [ -f "${INSTALL_DIR}/docker-compose.yml" ] &&
+    (cd "${INSTALL_DIR}" && compose run --rm --no-deps -T --entrypoint sh "$SERVICE_NAME" -c "$GATEWAY_CLI_PROBE" </dev/null) >/dev/null 2>&1; then
+    runner=(compose_run_crag_os)
+    sync=("${cli[@]}")
   fi
-  if [ -f "${INSTALL_DIR}/scripts/fetch-payload.mjs" ] &&
-    [ -f "${INSTALL_DIR}/deploy/payload.json" ] &&
-    gemini_node_supported; then
-    if node "${INSTALL_DIR}/scripts/fetch-payload.mjs" \
-      --dest "${INSTALL_DIR}" --manifest "${INSTALL_DIR}/deploy/payload.json" --check --crag-debian13 --if-pinned >/dev/null 2>&1; then
-      ok "crag-debian13 OS 资产已就绪"
-      return 0
-    fi
-    info "下载并校验 crag-debian13 KVM OS 资产（share/os/crag-debian13）"
-    node "${INSTALL_DIR}/scripts/fetch-payload.mjs" \
-      --dest "${INSTALL_DIR}" --manifest "${INSTALL_DIR}/deploy/payload.json" --crag-debian13 --if-pinned
-    return $?
+  if [ "${#sync[@]}" -eq 0 ]; then
+    err "控制面容器 ${SERVICE_NAME} 未运行，且无法用控制面镜像执行 crag-os-sync（镜像过旧或 docker compose run 失败）。请启动控制面后重试"
+    return 1
   fi
-  err "控制面容器 ${SERVICE_NAME} 未运行（且本机缺少 Node 18.3+ 或 scripts/fetch-payload.mjs），无法同步 crag-debian13 OS 资产"
-  return 1
+  if "${runner[@]}" "${sync[@]}" --check >/dev/null 2>&1; then
+    ok "crag-debian13 OS 资产已就绪"
+    return 0
+  fi
+  info "下载并校验 crag-debian13 KVM OS 资产（share/os/crag-debian13）"
+  "${runner[@]}" "${sync[@]}"
 }
 
 cmd_sync_crag_os() {
@@ -3177,19 +3176,16 @@ cmd_update_crag() {
     err "crag-update 需要更新槽内运行二进制，不能与 --no-start 一起使用"
     return 1
   fi
-  if [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ]; then
-    local -a OPS
-    if ! ops_argv "$SERVICE_NAME" update-crag; then
-      err "控制面容器 ${SERVICE_NAME} 中没有 update-crag，请先升级控制面版本"
-      return 1
-    fi
-    docker exec "$SERVICE_NAME" "${OPS[@]}" /opt/vm2api "$CRAG_TARGET_VERSION" || return $?
-    sync_crag_protocol_spec
-    return
+  if [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" != true ]; then
+    err "控制面容器 ${SERVICE_NAME} 未运行，crag-update 无法离线执行。请启动控制面后重试"
+    return 1
   fi
-  local host_update_script="${INSTALL_DIR}/legacy/scripts/update-crag.mjs"
-  [ -f "$host_update_script" ] || host_update_script="${INSTALL_DIR}/scripts/update-crag.mjs"
-  node "$host_update_script" "$INSTALL_DIR" "$CRAG_TARGET_VERSION" || return $?
+  local -a OPS
+  if ! ops_argv "$SERVICE_NAME" update-crag; then
+    err "控制面容器 ${SERVICE_NAME} 中没有 update-crag，请先升级控制面版本"
+    return 1
+  fi
+  docker exec "$SERVICE_NAME" "${OPS[@]}" /opt/vm2api "$CRAG_TARGET_VERSION" || return $?
   sync_crag_protocol_spec
 }
 
@@ -3311,18 +3307,7 @@ cmd_vm_maintain() {
     return "$rc"
   fi
 
-  local host_maintain_script=""
-  if [ -f "${INSTALL_DIR}/legacy/scripts/vm-maintain.mjs" ]; then
-    host_maintain_script="${INSTALL_DIR}/legacy/scripts/vm-maintain.mjs"
-  elif [ -f "${INSTALL_DIR}/scripts/vm-maintain.mjs" ]; then
-    host_maintain_script="${INSTALL_DIR}/scripts/vm-maintain.mjs"
-  fi
-  if [ -n "$host_maintain_script" ] && command -v node >/dev/null 2>&1; then
-    node "$host_maintain_script" "${INSTALL_DIR}" "${args[@]}" || rc=$?
-    return "$rc"
-  fi
-
-  err "无法离线执行 vm-maintain：控制面镜像和 ${INSTALL_DIR} 里都没有可用的工具"
+  err "无法离线执行 vm-maintain：控制面镜像里没有可用的工具（镜像过旧或 docker compose run 失败）"
   return 1
 }
 

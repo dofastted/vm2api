@@ -84,14 +84,24 @@ describe('Gemini account presentation', () => {
     const apiKey: Environment = { ...candidate, auth_method: 'api_key' }
     expect(geminiAuthorizationLabel(imported)).toBe('已导入 OAuth 凭证')
     expect(geminiAuthorizationLabel(candidate)).toBe('已完成官方 Google 授权')
-    expect(geminiAuthorizationLabel(apiKey)).toBe('已配置 API Key')
+    expect(geminiAuthorizationLabel(apiKey)).toBe('已停用，请改用 API 渠道')
+    expect(
+      geminiAccountStatus({
+        ...apiKey,
+        operator_disabled: true,
+        unschedulable_reason: 'api_key_retired',
+      })
+    ).toMatchObject({
+      blocker: '已停用，请改用 API 渠道',
+      tone: { cls: 'off', text: '已停用，请改用 API 渠道' },
+    })
     expect(geminiAccountStatus(imported)).toMatchObject({
       blocker: 'oauth_imported',
       group: 'unavailable',
       modelsLabel: '已发现 1 个模型',
     })
     expect(vmCredDead(slot(imported))).toBe(false)
-    for (const environment of [candidate, apiKey]) {
+    for (const environment of [candidate]) {
       expect(geminiAccountStatus(environment)).toMatchObject({
         blocker: null,
         group: 'available',
@@ -230,12 +240,11 @@ describe('Gemini account presentation', () => {
   it('does not mistake a failed host request for an invalidated credential', () => {
     const failed = slot({
       ...candidate,
-      auth_method: 'api_key',
       last_inference: evidence('failed', 'gemini_api_key_invalid'),
     })
     expect(credentialStatus(failed)).toMatchObject({
       cls: 'none',
-      text: '已配置 API Key',
+      text: '已完成官方 Google 授权',
     })
     expect(accountStatus(failed)).toMatchObject({
       cls: 'ok',

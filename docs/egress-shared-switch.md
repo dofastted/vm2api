@@ -2,6 +2,8 @@
 
 本文是操作手册，按实际节点数据写。设计与权衡见 PR #1351，内核参数见 [egress-shared-kernel.md](egress-shared-kernel.md)。
 
+> **主线没有本文用到的脚本。** `egress-maintenance.mjs` 和 `egress-switch-mode.mjs` 只在 `legacy-node` 分支（v2.0.253 及更早版本带有）。Rust 控制面没有等价的切换命令或面板入口：已经是 `shared` 的槽位只检查网络是否存在（`vm2-hostports/src/egress.rs`），集群节点上的共享模式直接拒绝（`vm2-cluster/src/node_boot.rs`）。本文按旧版本保留，**不要在当前版本上照着操作**。
+
 **前提**：共享模式默认关闭。合并、发版、部署之后不会有任何 VM 自动切过去——每台都要显式切。
 
 ## 先判断这台机器该不该切
@@ -113,4 +115,4 @@ node scripts/egress-switch-mode.mjs to-per-vm --vm=vm-01 --root=/opt/vm2api --ap
 - **节点侧与控制面侧的串行化共用控制面进程内的锁**。控制面是任何节点的唯一写入方，所以这是成立的；但这也意味着**两个控制面同时管同一个节点**会绕过它。本项目的部署形态是单控制面，若将来不是，这里需要改成节点上的锁。
 - **一个代理服务多台 VM 时**，路由表是多条指向同一上游 URL——功能正常，但要据此重新算收益：瓶颈是网络数而非 VM 数。
 - **共享模式按路由独立 `domain_forward` 与 `dns_empty_types`**：默认 Rust 引擎 `bin/kin-proxy` 已支持按路由（`routes[].domain_forward`、`routes[].dns_empty_types`）独立配置且在共享同一 `exit_id` 时严格隔离（`dns_empty_types` 在查缓存前判定，`domain_forward` 保留多域名同 IP `ambiguous_domain` fail-closed 拒绝）。若通过 `KIN_EGRESS_ENGINE=go` 回滚到 Go `bin/kin-egress`，控制面会自动恢复旧版互斥与 `dns_empty_types` 交集守卫（需要 `domain_forward` 的 VM 留在 `per-vm`）。
-- **引擎切换与回滚**：默认使用 `bin/kin-proxy`；设置 `KIN_EGRESS_ENGINE=go` 可秒回滚至 `bin/kin-egress`；显式 `KIN_EGRESS_BIN` 始终优先；`KIN_PROXY_INTERNAL_PROBE=1` 才启用 Rust 内置主动探活（默认 `false` 防双倍探活）。详情见 [egress-shared-kernel.md](egress-shared-kernel.md)。
+- **引擎切换与回滚**：默认使用 `bin/kin-proxy`；设置 `KIN_EGRESS_ENGINE=go` 可秒回滚至 `bin/kin-egress`；显式 `KIN_EGRESS_BIN` 优先（指向旧默认位置 `kin-egress` 且未设 `KIN_EGRESS_ENGINE=go` 时除外，按未设置处理）；`KIN_PROXY_INTERNAL_PROBE=1` 才启用 Rust 内置主动探活（默认 `false` 防双倍探活）。详情见 [egress-shared-kernel.md](egress-shared-kernel.md)。

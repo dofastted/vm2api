@@ -3,8 +3,8 @@
  *
  * 形状对齐 claude-code-hub 的 `UsageLogRow` / `UsageLogSummary`，字段口径按
  * vm2api 的 `usage_logs` + JOIN（users / api_keys / vms / accounts /
- * request_attempts）落地。后端：`src/lib/db/repos/usage-logs-view.mjs`，
- * 路由：`src/lib/admin/panel-routes.mjs` 的 `/api/panel/usage-logs*`。
+ * request_attempts）落地。后端：`vm2-panel/src/logview.rs`，
+ * 路由：`vm2-panel` 的 `/api/panel/usage-logs*`。
  *
  * 响应是 camelCase；查询串沿用面板既有的 snake_case（见 `UsageLogFilters`
  * 每个字段注释里的参数名）。`/request-logs` 那条 offset + snake_case 链路

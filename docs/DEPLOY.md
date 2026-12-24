@@ -28,7 +28,7 @@ VM2API_DB_SECRET='再一串'
 | `kin-<槽>` | 每个**已启动**的槽 1 个 |
 | 没有 | 未启动的槽；同机其它项目的独立数据库 |
 
-> **PostgreSQL 一键安装与存量 SQLite 无缝迁移**：支持使用 `curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install-pg.sh | sudo bash` 自动补装缺失的 Docker / `postgresql-client` / Node(`pg`,`ioredis`) 依赖并完成全新部署或存量无缝迁移；普通 `upgrade` 与面板更新均会自动保留未迁移的 `data/kin.db`（不会误启空 PG 或抢占已有 5432/6379 端口），详情见 [PostgreSQL 迁移指南](POSTGRES_MIGRATION.md)。
+> **PostgreSQL 一键安装**：`curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install-pg.sh | sudo bash` 会补装缺失的 Docker / `postgresql-client` 依赖并完成全新部署。**新版不能直接从 SQLite 迁移**：还在用 SQLite 的部署要先升到 v2.0.251 完成迁移，再升到最新版，步骤见 [PostgreSQL 迁移指南](POSTGRES_MIGRATION.md) 和 [UPGRADE_NO_NODE.md](UPGRADE_NO_NODE.md)。
 
 不是一个父容器里多个子进程。
 
@@ -40,7 +40,7 @@ KVM 的 `kin-guest-exec` 前台命令由调用方控制执行时限，包含官�
 
 出现 `native stdin: Broken pipe` 时同时检查容器 OOM 事件与 CLI 子进程，不能只看 Rust PID 1 是否存活。CLI 退出或输出管道关闭后，内核必须清零 `cli_pid` / `ready_slots`、终止在途请求并拒绝新任务，由宿主 watchdog 恢复槽；不重放已发送的推理请求。
 
-CRAG V2 的资产、工作区和设备授权目录分别使用 Linux 私有 run 映射下的 `/run/kin/crag-native-assets`、`/run/kin/work`、`/run/kin/crag-license`；配置重写不能改回 DrvFS 家目录。目录归槽 UID 所有、权限 `0700`，设备文件/注册码为 `0600`。本机 Docker 创建 CRAG V2 容器时加载 `src/lib/vm/crag-v2-seccomp.json` 的默认拒绝策略，仅增加 `unshare(0x10020000)` 和 `mount` 标志 `0x44000` / `0x1000` / `0x1021` 所需例外；继续非 root、cap-drop ALL、no-new-privileges，不允许额外网络命名空间。创建/启动流程仅对缺少该策略的旧容器按需保留数据重建，已有精确策略的容器复用；单纯 Docker restart 不会更改 seccomp。不要用 privileged、cap-add SYS_ADMIN 或 seccomp=unconfined 替代。可用 `docker exec <槽容器> unshare --user --map-root-user --mount -- /home/kincli/.kin/crag-v2/claude-code-2.1.321/claude --version` 做无模型流量探针；仅看内核 PID 1 或空闲健康状态不足以证明 CLI 能启动。
+CRAG V2 的资产、工作区和设备授权目录分别使用 Linux 私有 run 映射下的 `/run/kin/crag-native-assets`、`/run/kin/work`、`/run/kin/crag-license`；配置重写不能改回 DrvFS 家目录。目录归槽 UID 所有、权限 `0700`，设备文件/注册码为 `0600`。本机 Docker 创建 CRAG V2 容器时加载 `crates/control-plane/vm2-slot/data/slotdrv/crag-v2-seccomp.json` 的默认拒绝策略，仅增加 `unshare(0x10020000)` 和 `mount` 标志 `0x44000` / `0x1000` / `0x1021` 所需例外；继续非 root、cap-drop ALL、no-new-privileges，不允许额外网络命名空间。创建/启动流程仅对缺少该策略的旧容器按需保留数据重建，已有精确策略的容器复用；单纯 Docker restart 不会更改 seccomp。不要用 privileged、cap-add SYS_ADMIN 或 seccomp=unconfined 替代。可用 `docker exec <槽容器> unshare --user --map-root-user --mount -- /home/kincli/.kin/crag-v2/claude-code-2.1.321/claude --version` 做无模型流量探针；仅看内核 PID 1 或空闲健康状态不足以证明 CLI 能启动。
 
 挂 `docker.sock`，`network_mode: host`。安装目录不再限定 `/opt/vm2api`：控制面自省 `docker inspect vm2api` 的 Mounts，把槽的 `-v` 源换算成宿主路径；也可用 `VM2API_HOST_ROOT` 显式指定。
 
@@ -66,7 +66,7 @@ sudo bash /opt/vm2api/deploy/install.sh crag-update
 docker exec vm2api /opt/vm2api/image-bin/kin-gateway update-crag /opt/vm2api --latest
 ```
 
-需要包含 `scripts/seed-crag.mjs`、`scripts/update-crag.mjs` 的消费端源码/镜像；只下载一个新版 shell 到旧镜像不足以补齐 Node 更新器。支持已有 Docker 控制面和主机 Node 部署；读取进程环境或 `.env` 的 `VM2API_API_KEY` / `KIN_API_KEY`。无 `.env` 的主机 systemd 部署可由 root 从既有 `vm2api.service` 进程环境读取 key/port，不复制或打印完整环境；也可用进程环境 `PORT` 指定本地控制面端口。普通 amd64 `install` / `upgrade` 即使没有 CRAG 缓存也执行获取；`--no-start` / `--no-sync-wrap` 跳过，显式 `crag-update --no-start` 报错。当前 CRAG 发行包仅支持 amd64，ARM64 一键安装明确提示并跳过 CRAG 获取，不影响原有安装路径。缺少有效出厂包时，拉取只信任随官方 vm2api 交付的 `deploy/payload.json` 固定公钥摘要；未携带此摘要的部署仍需可信出厂包。
+`update-crag` 和 `seed-crag` 是 `kin-gateway` 的子命令，控制面镜像里自带；只下载一个新版 shell 到旧镜像不足以补齐它们，要先升级控制面。子命令从进程环境或部署目录的 `.env` 读取 `VM2API_API_KEY` / `KIN_API_KEY` 和 `PORT`。普通 amd64 `install` / `upgrade` 即使没有 CRAG 缓存也执行获取；`--no-start` / `--no-sync-wrap` 跳过，显式 `crag-update --no-start` 报错。当前 CRAG 发行包仅支持 amd64，ARM64 一键安装明确提示并跳过 CRAG 获取，不影响原有安装路径。缺少有效出厂包时，拉取只信任随官方 vm2api 交付的 `deploy/payload.json` 固定公钥摘要；未携带此摘要的部署仍需可信出厂包。
 
 更新器先下载并验证签名包，再把指定版本交给运行中的控制面安装。控制面使用各槽的实际部署位置，逐槽暂停调度、排空在途请求，并确认运行槽的 `active_requests`、`queued`、`continuations` 均为 0 后才重启，不需要全局暂停。本机槽确认安装文件与运行中的 memfd 都已是目标版本时，不会再次安装；集群槽由控制面在节点安装并报告结果，不使用本机容器或文件校验远端状态。
 
@@ -123,13 +123,13 @@ docker compose up -d
 curl -sS --noproxy '*' http://127.0.0.1:8787/health
 ```
 
-`bin/` 与 `share/wrap-cli` 由镜像入口写入挂载目录，`src/config` 缺文件时用镜像内默认值补齐。
+`bin/` 与 `share/wrap-cli` 由镜像入口写入挂载目录，`config/`（以及旧部署遗留的 `src/config/`）缺文件时用镜像内默认值补齐。
 
 同一安装目录只能运行一个控制面，不要让宿主机 `vm2api.service` 和 Compose 控制面共用其 `data/` 同时运行。即使 HTTP 端口不同，槽位出口仍使用同一组监听端口。Linux 源码直跑需要 `flock`（`util-linux`，官方镜像已包含）；重复启动会报 `vm2api_control_plane_already_running`，不会接管已有出口。首次从未使用该锁的旧版本迁移时，先停旧控制面再启动新的；不要靠换 HTTP 端口做并行切换。
 
-Docker 入口在覆盖共享二进制前加锁，并把同一把锁交给 Node。`KIN_AUTO_SYNC_WRAP=1` 时，共享内核文件有变化才会在该 Node 实例开始监听后同步槽位，不向其他控制面发送 HTTP 请求。
+Docker 入口在覆盖共享二进制前加锁，控制面网关在整个进程生命周期持有同一把锁。`KIN_AUTO_SYNC_WRAP=1` 时，共享内核文件有变化才会在该实例开始监听后同步槽位，不向其他控制面发送 HTTP 请求。
 
-KVM / Docker 槽位将宿主 `data/run/slot-guest-bin/`（仅含 `kin-worker`、`kin-kernel` 两个文件，**不会**挂载整个 `bin/`）只读挂进容器，避免单文件 bind mount 在升级替换二进制后仍粘旧 inode，也避免把 `kin-egress`、`kin-api-kernel` 等其它 helper 暴露进槽位 PATH。此后升级 worker/kernel **不必重建槽位**；若容器仍是旧版单文件挂载创建的，须 **重建该槽位容器一次** 才能切换到 staging 目录挂载。
+KVM / Docker 槽位将宿主 `data/run/slot-guest-bin/`（仅含 `kin-worker`、`kin-kernel` 两个文件，**不会**挂载整个 `bin/`）只读挂进容器，避免单文件 bind mount 在升级替换二进制后仍粘旧 inode，也避免把 `kin-egress` 等其它 helper 暴露进槽位 PATH。此后升级 worker/kernel **不必重建槽位**；若容器仍是旧版单文件挂载创建的，须 **重建该槽位容器一次** 才能切换到 staging 目录挂载。
 槽位系统镜像优先 `docker pull ghcr.io/dofastted/kin-os-*`，拉不到时在建槽阶段用仓内 Dockerfile 兜底构建（启动不阻塞）。
 
 **新建槽位的闭源依赖**：`kin-computer` 只分发编译后二进制，不公开源码。它由 `deploy/payload.json` 固定大小与 SHA256，随 Release 和控制面镜像交付；镜像入口自动安装到 `bin/kin-computer`，无需额外挂载私有源码目录。源码直接运行前执行 `npm run fetch:payload`；默认读取仓库的 `bin/kin-computer`，也可用 `KIN_COMPUTER_BIN` 指定绝对路径。二进制为 linux amd64，按 Ubuntu 22.04 / GLIBC 2.35 构建，Debian 12 与 Ubuntu 24.04 可向上兼容；ARM64 控制面通过 QEMU 运行。Docker 与 KVM 槽默认生成 Linux PC 计算机（真实 DMI 档案），不依赖 Bash 或 Python 3；手动 `--os macos` 生成 macOS 人设时才需要两者（控制面镜像已安装）。缺失时面板建槽返回 HTTP 400 `computer_service_missing`，生成失败返回 `computer_create_failed`。已有容器启动不会重新发布身份或改写主机名。
@@ -146,7 +146,7 @@ cd /opt/vm2api && cp .env.example .env && chmod 600 .env
 docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 ```
 
-一键脚本对应 `--from-source`；目录里有 `.git` 时 `upgrade` 自动走源码分支。仓库只有源码：镜像构建内编控制台与 Go helper，并按 `deploy/payload.json` 从 payload Release 下载、校验 kernel / CLI / kin-computer，构建机要能访问 GitHub。镜像入口再把它们写进挂载的 `bin/` 与 `share/`。
+一键脚本对应 `--from-source`；目录里有 `.git` 时 `upgrade` 自动走源码分支。仓库只有源码：镜像构建内编控制台与 Rust 控制面，并按 `deploy/payload.json` 从 payload Release 下载、校验 kernel / CLI / kin-computer，构建机要能访问 GitHub。镜像入口再把它们写进挂载的 `bin/` 与 `share/`。
 
 2026-10-11 起仓库历史已重写以移除构建产物，所有 tag 的提交号都变了。旧的源码安装用新版 `deploy/install.sh upgrade`（脚本已改为 `git fetch --force --tags`），不要用旧面板的一键更新做这次迁移。
 
@@ -229,10 +229,10 @@ docker exec kin-<槽> curl -sS -o /dev/null -w '%{http_code}\n' --max-time 10 ht
 
 ## 反代
 
-Node 听 `:8787`。HTTPS 放在 nginx。
+控制面网关 `kin-gateway` 听 `:8787`。HTTPS 放在 nginx。
 
 ```nginx
-# 集群、槽位和 Gemini 终端是 WebSocket：必须透传 Upgrade，并直连 Node。
+# 集群、槽位和 Gemini 终端是 WebSocket：必须透传 Upgrade。
 location ~ ^/api/panel/((cluster/nodes|vms)/[^/]+/shell|gemini/environments/[^/]+/terminal/ws)$ {
   proxy_pass http://127.0.0.1:8787;
   proxy_http_version 1.1;
@@ -243,7 +243,7 @@ location ~ ^/api/panel/((cluster/nodes|vms)/[^/]+/shell|gemini/environments/[^/]
   proxy_read_timeout 3600s;
 }
 
-# Responses WebSocket 与 HTTP 共用路径，也必须直连 Node 并保留 Upgrade。
+# Responses WebSocket 与 HTTP 共用路径，也必须保留 Upgrade。
 location ~ ^/(v1/)?responses$ {
   proxy_pass http://127.0.0.1:8787;
   proxy_http_version 1.1;
@@ -266,13 +266,11 @@ location / {
 }
 ```
 
-`Connection ""` 会剥掉 Upgrade，终端或 Responses WS 握手拿不到 101。网关前门（如 `kin-gateway`）在 `:8787`、托管 Node 在 `:8788` 时，上述两个 WebSocket location 必须 `proxy_pass` 到托管 Node；若自定义反代拆分了 API 路由而非统一 `location /`，还需将 `/v1beta/` 一并转发到网关，避免 Google Gemini SDK 请求落到静态页返回 405/HTML。终端症状和核对命令见 [nginx-shell.md](nginx-shell.md)。
+`Connection ""` 会剥掉 Upgrade，终端或 Responses WS 握手拿不到 101。自定义反代如果拆分了 API 路由而非统一 `location /`，还要把 `/v1beta/` 一并转发到网关，避免 Google Gemini SDK 请求落到静态页返回 405/HTML。终端症状和核对命令见 [nginx-shell.md](nginx-shell.md)。
 
-## 本机 Node（备选）
+## 不用 Docker 跑控制面
 
-`npm run fetch:payload` 拉 `bin/kin-{kernel,codex-kernel,oauth-auth,computer,worker,egress,slot-gate}` 与 `share/`（其中 `kin-worker`/`kin-egress`/`kin-slot-gate` 为长期保留的 Go 基础设施；控制面容器构建传 `--skip-os` 跳过 `share/os/crag-debian13`，本机或 KVM 宿主机如需 Debian 13 客体基础资产请勿传 `--skip-os` 或单跑 `--crag-debian13`）；从源码编译控制面组件：`npm run build:scheduler`（Rust 1.86.0，`bin/kin-scheduler`，或以 `KIN_SCHEDULER_BIN` 指定路径；按需 `npm run build:gateway`），以及过渡期 Go 辅助 `bin/kin-api-kernel`、`bin/kin-redact`（默认关闭；早期 Legacy `protofront` 已移除）；再执行 `npm ci`、`pnpm -C web install --frozen-lockfile && npm run build:web`，以及占位 `vms/active.json`。systemd 单元名通常为 `vm2api.service`（执行 `node src/server.mjs` 并引用同目录 `.env`）。Node 旧调度残余、协议转换/整流链、旧风控前置及本地缓存业务代码已归为 Legacy，计划在 `1.5.15`（`v1.5.150` 系列）版本之后全面下线。细节见 [BUILD.md](BUILD.md)。
-
-> **注意**：`kin-scheduler` 仅随 Docker 控制面镜像预编译，不随 `deploy/payload.json` 或 GitHub Release 附件分发。本机 Node / systemd 部署若缺少可执行 `bin/kin-scheduler`，控制面虽能启动（`/health` 返回 `200`），但所有推理数据面将按 fail-closed 统一返回 `503`（`scheduler_unavailable`）。
+受支持的部署方式是 Docker 镜像（一键脚本或 Compose）。控制面不需要 Node；`kin-gateway` 单进程包含调度器。要在宿主机直接运行，需要自己编出 `bin/kin-gateway`、`bin/kin-proxy` 和 `web/dist`，再用 `npm run fetch:payload` 拉取 `bin/kin-*` 与 `share/`（其中 `kin-worker`/`kin-egress`/`kin-slot-gate` 为仍在使用的 Go 组件），见 [BUILD.md](BUILD.md)。仓库不提供这种方式的 systemd 单元文件。
 
 ## 不停服升级（蓝绿）
 
@@ -282,7 +280,7 @@ location / {
 
 ## 一键安装 / 更新
 
-`deploy/install.sh` 默认拉 ghcr 预构建镜像，不在目标机编译，只下载 `docker-compose.yml`、`.env.example`、`VERSION`、`CHANGELOG.md`、`deploy/install.sh`（ARM64 另加 `deploy/prepare-arm64.py`）。`--from-source` 在目标机按 `Dockerfile` 多阶段构建：编 `web/dist`、Go helper 与 Rust `kin-scheduler`，按 `deploy/payload.json` 下载 payload。不碰已有非空 `.env` 字段、`vms/`、`data/`，不 `docker rm` 槽。
+`deploy/install.sh` 默认拉 ghcr 预构建镜像，不在目标机编译，只下载 `docker-compose.yml`、`.env.example`、`VERSION`、`CHANGELOG.md`、`deploy/install.sh`（ARM64 另加 `deploy/prepare-arm64.py`）。`--from-source` 在目标机按 `Dockerfile` 多阶段构建：编 `web/dist` 与 Rust 控制面，按 `deploy/payload.json` 下载 payload。不碰已有非空 `.env` 字段、`vms/`、`data/`，不 `docker rm` 槽。
 
 ### 两类安装错误
 

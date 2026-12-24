@@ -127,7 +127,7 @@
 
 ## AFO 后端模式与供应商归属（可选）
 
-当 `vm2api` 作为外部控制面（如 AFO）的执行后端运行时，可通过环境变量或运行时接口启用 `afo` 模式（默认 `standalone`，零数据库迁移，配置与标签通过 `SettingsRepo` 持久化，SQLite 与 PostgreSQL 行为一致）。
+当 `vm2api` 作为外部控制面（如 AFO）的执行后端运行时，可通过环境变量或运行时接口启用 `afo` 模式（默认 `standalone`，零数据库迁移，配置与标签持久化在 PostgreSQL）。
 
 ### 模式配置与端点
 
@@ -142,14 +142,14 @@
   - `VM2API_AFO_ALLOW_PLATFORM_PROXY_FALLBACK`：`1`/`0`，是否允许外部归属创建在无专属代理时回落平台代理池（`afo` 模式默认 `1`）
   - `VM2API_AFO_AUTO_BIND_CRAG_SUBSCRIPTION`：`1`/`0`，是否在委托创建 Anthropic CRAG 槽位时自动绑定订阅席位（`afo` 模式默认 `1`）
   - `VM2API_AFO_ALLOW_EXTERNAL_OWNER_IDS`：`1`/`0`，是否允许写入外部租户 `owner_user_id`（`afo` 模式默认 `1`）
-  - `VM2API_AFO_GEMINI_MOCK`：`1`/`0`，是否开启实验性 Gemini Mock 模式（默认 `0`，仅在 `afo` 模式下生效）
+  - `VM2API_AFO_GEMINI_MOCK`：`1`/`0`，Gemini Mock 开关（默认 `0`，仅在 `afo` 模式下生效）。该模式没有移植到 Rust，不要开启，见下文。
 
 ### Anthropic `crag-debian13` KVM 默认与 `AF_VSOCK` 沙箱
 
 - 在 `afo` 模式下调用 `POST /api/integration/v1/vms` 或 `POST /api/integration/v1/vms/import` 且未显式指定 `kernel` / `runtime_type` 时：
   - 默认选用 `crag-debian13` 与 `dataplane=crag`，并在 `auto_bind_crag_subscription=true` 时自动绑定可用 CRAG 席位。
   - `default_anthropic_runtime=auto` 仅在目标为本机（无 `node_id`）、本地存在 `share/os/crag-debian13` EROFS/内核/initrd 资产且宿主机 `/dev/kvm` 探活成功时自动选择 `kvm`（不要求控制面容器内安装 `qemu-system-x86_64`，QEMU 运行于同级 `kin-kvm` 容器中）；否则自动回落 `docker`。
-- 启用 `vhost-vsock` 的本地 `kin-kvm` 容器会自动附加最小权限 seccomp 策略（`src/lib/vm/kvm-vsock-seccomp.json`，基于 Docker 默认策略仅增量放行 `socket(AF_VSOCK=40)`），并在宿主机启用 AppArmor 时附加 `apparmor=unconfined`、存在 `/dev/vsock` 时按需透传设备；缺少该安全策略的既有 vsock KVM 容器在下次启动或重载时自动重建。
+- 启用 `vhost-vsock` 的本地 `kin-kvm` 容器会自动附加最小权限 seccomp 策略（`crates/control-plane/vm2-slot/data/slotdrv/kvm-vsock-seccomp.json`，基于 Docker 默认策略仅增量放行 `socket(AF_VSOCK=40)`），并在宿主机启用 AppArmor 时附加 `apparmor=unconfined`、存在 `/dev/vsock` 时按需透传设备；缺少该安全策略的既有 vsock KVM 容器在下次启动或重载时自动重建。
 
 ### 供应商归属标记（Supplier Tags）
 
@@ -160,8 +160,9 @@
   - 传入 `{"supplier": null}` 清除归属标记；删除对应 VM 或 Gemini 环境时自动清理其归属记录。
 - 筛选与聚合：`GET /api/integration/v1/vms?supplier_id=<id>`、`GET /api/integration/v1/gemini/environments?supplier_id=<id>` 及 `GET /api/integration/v1/suppliers`（面板侧对应 `GET /api/panel/suppliers`）。
 
-### 实验性 Gemini Mock 模式（默认关闭）
+### Gemini Mock 模式（未移植到 Rust，不要开启）
 
-- 当宿主机未部署 CRAGGemini 运行时且显式开启 `VM2API_BACKEND_MODE=afo` 与 `VM2API_AFO_GEMINI_MOCK=1`（或通过 `/afo/mode` 开启 `gemini_mock: true`）时：
-  - `/api/integration/v1/gemini/environments*` 与 `/api/panel/gemini/environments*` 提供完整的创建、导入、授权、探活、更新、打标与删除模拟生命周期，不触碰真实宿主 Gemini 守护进程。
-  - 所有 Mock 环境响应固定携带 `"mock": true, "experimental": true`，管理台列表与详情明确标识「实验性 / Mock」。
+- Node 版的 Gemini Mock 模式没有移植到 Rust。开关仍可读写（`VM2API_BACKEND_MODE=afo` 加 `VM2API_AFO_GEMINI_MOCK=1`，或通过 `/afo/mode` 设置 `gemini_mock: true`），开启后：
+  - Gemini 模型的 HTTP 推理请求与 `/v1beta/models` 返回 404 `not_found`（`failover.queue_keepalive_delay_ms` 设得很小时，流式请求可能改为 SSE 内的 502 错误）；Responses WebSocket 返回错误帧 502 `upstream_unavailable`。图片接口和 Google AI Plan 直连入口不受影响。
+  - `/api/integration/v1/gemini/environments*` 与 `/api/panel/gemini/environments*` 不做模拟，照常操作真实宿主 Gemini 守护进程。
+  - `/api/panel/afo/usage` 的 Gemini 环境列表改读旧 Mock 数据（设置项 `afo_mock_gemini_envs`），Rust 不写入它。

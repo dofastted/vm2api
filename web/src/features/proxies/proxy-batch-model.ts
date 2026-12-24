@@ -25,7 +25,7 @@ export type ProxyBatchPermissions = {
 }
 
 /**
- * 对齐后端 panel-acl.mjs：代理池管理接口（测通 / 测 Anthropic / 测地理 / 启停 / 删除）
+ * 对齐后端 `vm2-panel/src/acl.rs`：代理池管理接口（测通 / 测 Anthropic / 测地理 / 启停 / 删除）
  * 仅对 admin 开放；super / user 均无代理接口写权限。测 Anthropic 与测通同属 `probe`，不另设权限键。
  */
 export function proxyBatchPermissions(
@@ -46,7 +46,7 @@ export function canUseProxyBatch(
 
 /**
  * 探测失败或因连续失败自动下线的代理（不含策略屏蔽与运维手动禁用）。
- * 对齐 proxy-pool.mjs：手动禁用会把 status 设为 dead 且清空 last_error，
+ * 对齐 `proxy-core` 的 `manual_disable`：手动禁用会把 status 设为 dead 且清空 last_error，
  * 连续探测失败下线则会保留 last_error。
  */
 export function isProxyFailedOrDead(proxy: VmProxySnap): boolean {

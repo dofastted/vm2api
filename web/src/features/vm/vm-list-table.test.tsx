@@ -925,7 +925,7 @@ describe('VM account column kernel label', () => {
       name: 'Pending Gemini',
       proxy_id: 'px-011f7746',
       auth_state: 'authorized',
-      auth_method: 'api_key',
+      auth_method: 'oauth',
       runtime_ready: false,
       billing_ready: false,
       kernel_version: '0.3.0',
@@ -982,7 +982,6 @@ describe('VM account column kernel label', () => {
 
     const table = html(<Table vms={vms} />)
     expect(table.match(/role="switch"/g)).toHaveLength(vms.length)
-    expect(table).toContain('按量计费')
     expect(table).not.toContain('无效凭证')
 
     const drawer = (vm: Vm) => textOf(html(<Drawer vm={vm} />))
@@ -992,7 +991,7 @@ describe('VM account column kernel label', () => {
     expect(drawer(failed)).toContain('最近连通测试失败')
     expect(drawer(failed)).toContain('Google 403：地区不受支持或账号受限')
     for (const vm of vms) {
-      expect(drawer(vm)).toContain('已配置 API Key')
+      expect(drawer(vm)).toContain('已完成官方 Google 授权')
       expect(drawer(vm)).toContain('已发现 1 个模型')
     }
     expect(drawer(verified)).toContain('gemini-2.5-pro')
@@ -1897,6 +1896,7 @@ describe('VM table first-column resize and Gemini presentation', () => {
     )
     expect(apiKey).toContain('API Key')
     expect(apiKey).toContain('>按量计费<')
+    expect(apiKey).toContain('已停用，请改用 API 渠道')
     expect(apiKey).not.toContain('遥测')
     expect(apiKey).not.toContain('不适用')
 
