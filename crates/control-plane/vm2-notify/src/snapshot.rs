@@ -241,8 +241,14 @@ pub fn summarize_pool_overview_text(pool: &Value) -> String {
             })
             .count() as f64,
     };
+    let limited = num0(pool.get("limited"));
+    let suffix = if limited > 0.0 {
+        format!(" · 受限 {}", number_to_string(limited))
+    } else {
+        String::new()
+    };
     format!(
-        "{}/{} 可用",
+        "{}/{} 可用{suffix}",
         number_to_string(available),
         number_to_string(total)
     )
@@ -330,6 +336,26 @@ pub struct VmClass {
     pub is_reauth_recoverable: bool,
     pub fallback_today_revoked: bool,
     pub issue_at: Option<String>,
+    /// What is wrong, as shown to the operator (`None` = derive it from the flags).
+    pub label: Option<String>,
+    /// Switched off, paused or empty: counted apart from failures.
+    pub is_off: bool,
+    /// Not serving although the credential is not known to be bad.
+    pub is_fault: bool,
+}
+
+fn platform_of(v: &Value) -> &'static str {
+    if truthy(v.get("platform")) {
+        normalize_provider_key(v.get("platform"))
+    } else {
+        normalize_vm_kind(v).0
+    }
+}
+
+fn plan_of(v: &Value, platform: &str) -> Option<String> {
+    let mut m = v.as_object().cloned().unwrap_or_default();
+    m.insert("platform".into(), json!(platform));
+    resolve_account_plan_label(&Value::Object(m))
 }
 
 fn blob_of(parts: &[Js<'_>]) -> String {
@@ -354,6 +380,28 @@ fn len_of(v: Js<'_>) -> f64 {
 }
 
 pub fn classify_vm_for_platform(v: &Value, day_start_ms: f64) -> VmClass {
+    if let Some(h) = crate::health::slot_health(v) {
+        use crate::health::SlotState::*;
+        let platform = platform_of(v);
+        let started = date_parse(h.since.as_deref().unwrap_or(""));
+        return VmClass {
+            platform,
+            plan: plan_of(v, platform),
+            has_token: truthy(v.get("has_token")),
+            is_valid: h.state == Valid,
+            is_limited: h.state == Limited,
+            is_invalid: h.revoked() || h.state == Invalid,
+            is_revoked: h.revoked(),
+            is_recoverable: matches!(h.state, Limited | Invalid | Fault),
+            is_auto_cooldown: h.state == Limited,
+            is_reauth_recoverable: h.state == Invalid,
+            fallback_today_revoked: h.revoked() && started >= day_start_ms,
+            is_off: h.state == Off,
+            is_fault: h.state == Fault,
+            issue_at: h.since,
+            label: h.label,
+        };
+    }
     let empty = json!({});
     let av = v
         .get("availability")
@@ -440,18 +488,10 @@ pub fn classify_vm_for_platform(v: &Value, day_start_ms: f64) -> VmClass {
     let probed_ms = date_parse(&probed);
     let fallback_today_revoked = truthy(v.get("today_revoked"))
         || (is_revoked && probed_ms.is_finite() && probed_ms >= day_start_ms);
-    let plat_raw = if truthy(v.get("platform")) {
-        v.get("platform").cloned()
-    } else {
-        Some(Value::String(normalize_vm_kind(v).0.into()))
-    };
-    let platform = normalize_provider_key(plat_raw.as_ref());
-    let mut with_p = v.as_object().cloned().unwrap_or_default();
-    with_p.insert("platform".into(), json!(platform));
-    let plan = resolve_account_plan_label(&Value::Object(with_p));
+    let platform = platform_of(v);
     VmClass {
         platform,
-        plan,
+        plan: plan_of(v, platform),
         has_token,
         is_valid,
         is_limited,
@@ -462,6 +502,7 @@ pub fn classify_vm_for_platform(v: &Value, day_start_ms: f64) -> VmClass {
         is_reauth_recoverable: is_recoverable && !is_limited,
         fallback_today_revoked,
         issue_at,
+        ..Default::default()
     }
 }
 
@@ -472,22 +513,34 @@ pub fn classify_gemini_env(env: &Value, live: &Value) -> VmClass {
     let available = health.is_object()
         && live["schedulable"] == true
         && live["availability_state"] == "available";
-    // The digest has three buckets. A missing snapshot, initialization or an
-    // operator stop must never produce a credential failure alert.
-    let limited = !reauth && (!available || live["restricted"] == true);
-    let auto = limited && health["next_probe_at_ms"].is_number();
     let auth = env
         .get("auth_state")
         .or_else(|| env.pointer("/account/auth_state"));
+    let off = !reauth
+        && (auth.and_then(Value::as_str) == Some("disabled")
+            || str_list_has(live.get("unavailable_reasons"), "disabled"));
+    // A missing snapshot or initialization must never produce a credential failure alert.
+    let limited = !reauth
+        && !off
+        && (!available
+            || (live["restricted"] == true
+                && !crate::health::only_busy(live.get("restrict_reasons"))));
+    let auto = limited && health["next_probe_at_ms"].is_number();
     VmClass {
         platform: "google",
         has_token: !matches!(auth.and_then(Value::as_str), Some("none" | "unauthorized")),
-        is_valid: available && !limited && !reauth,
+        is_valid: available && !limited && !reauth && !off,
         is_limited: limited,
         is_invalid: reauth,
         is_recoverable: auto || reauth,
         is_auto_cooldown: auto,
         is_reauth_recoverable: reauth,
+        is_off: off,
+        issue_at: reauth
+            .then(|| crate::health::credential_since(&live["health_verdict"]))
+            .flatten(),
+        label: reauth
+            .then(|| crate::health::gemini_reauth_label(&live["health_verdict"]).to_owned()),
         ..Default::default()
     }
 }
@@ -527,6 +580,13 @@ fn empty_platform_counts() -> Map<String, Value> {
         "no_token",
         "auto_cooldown",
         "reauth_recoverable",
+        "fault",
+        "inactive",
+        "enabled",
+        // Two-state totals the notify panel prefers: restricted accounts are still available.
+        "available",
+        "restricted",
+        "unavailable",
     ] {
         m.insert(k.into(), json!(0));
     }
@@ -545,12 +605,21 @@ fn add_class(bucket: &mut Map<String, Value>, c: &VmClass) {
     } else {
         bump(bucket, "no_token");
     }
-    if c.is_valid {
+    if c.has_token && !c.is_off {
+        bump(bucket, "enabled");
+    }
+    if c.is_off {
+        bump(bucket, "inactive");
+    } else if c.is_valid {
         bump(bucket, "valid");
+        bump(bucket, "available");
     } else if c.is_limited {
         bump(bucket, "limited");
+        bump(bucket, "available");
+        bump(bucket, "restricted");
     } else {
-        bump(bucket, "invalid");
+        bump(bucket, if c.is_fault { "fault" } else { "invalid" });
+        bump(bucket, "unavailable");
     }
     if c.is_recoverable {
         bump(bucket, "recoverable");
@@ -602,8 +671,10 @@ pub fn classify_platform_accounts(
         for (p, bucket) in out.iter_mut() {
             if let Some(v) = nn(tr.get(*p)) {
                 let n = to_number(Some(v));
-                let n = if n.is_nan() || n == 0.0 { 0.0 } else { n };
-                bucket.insert("today_revoked".into(), num(n.max(0.0)));
+                // The table also covers deleted slots, but gets a row only when a credential is
+                // replaced or removed: an account that died today and is still bound is not in it.
+                let live = num0(bucket.get("today_revoked"));
+                bucket.insert("today_revoked".into(), num(if n > live { n } else { live }));
             }
         }
     }
@@ -1251,7 +1322,13 @@ pub fn detect_operational_signals(snap: &Value, cfg: &Value, now: f64) -> Vec<Va
             continue;
         };
         let g = |k: &str| to_number(info.get(k));
-        if g("with_token") <= 0.0 {
+        // Accounts an operator switched off do not make a pool "empty".
+        let enabled = if info.get("enabled").is_some() {
+            g("enabled")
+        } else {
+            g("with_token")
+        };
+        if enabled <= 0.0 {
             continue;
         }
         // `info.valid === 0` (strict: a string "0" is not 0).
@@ -1268,13 +1345,23 @@ pub fn detect_operational_signals(snap: &Value, cfg: &Value, now: f64) -> Vec<Va
                 "event_type": "platform_pool_empty",
                 "severity": "p0",
                 "platform": p,
-                "title": format!("{} 账号池无可用账号", platform_display_label(p)),
+                "title": if g("limited") > 0.0 {
+                    format!("{} 账号全部受限或不可用", platform_display_label(p))
+                } else {
+                    format!("{} 账号池无可用账号", platform_display_label(p))
+                },
                 "value": info.get("with_token"),
                 "debounce_sec": 30,
                 "cooldown_sec": num(cooldown_floor(cfg)),
                 "repeat_on_cooldown": false,
                 "issue_accounts": issue,
-                "details": [format!("有效账号 0 / 受限 {} / 无效 {} / 可恢复 {}", js_s(info.get("limited")), js_s(info.get("invalid")), js_s(info.get("recoverable")))],
+                "details": [format!(
+                    "有效账号 0 / 受限 {} / 无效 {}{} / 可恢复 {}",
+                    js_s(info.get("limited")),
+                    js_s(info.get("invalid")),
+                    if num0(info.get("fault")) > 0.0 { format!(" / 故障 {}", js_s(info.get("fault"))) } else { String::new() },
+                    js_s(info.get("recoverable")),
+                )],
             }));
             // `value: info.with_token` is undefined (dropped by JSON) when absent.
             if info.get("with_token").is_none() {
