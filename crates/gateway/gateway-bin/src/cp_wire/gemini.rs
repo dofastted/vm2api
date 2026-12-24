@@ -1616,6 +1616,7 @@ fn panel_deps(
         .ok()
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty());
+    deps.install_dir = Some(project_root.to_path_buf());
     deps
 }
 
@@ -3376,5 +3377,77 @@ mod tests {
         .await;
         assert_eq!(status, axum::http::StatusCode::CONFLICT, "{body}");
         assert_eq!(*maint.0.lock(), vec![MaintenanceOp::Status]);
+    }
+
+    // Only an unreachable maintenance service leaves "no Google host" and "host down" alike; the
+    // install directory the panel already sees (`share/` is mounted) tells them apart.
+    #[tokio::test]
+    async fn unreachable_maintenance_says_whether_a_google_host_was_installed() {
+        use vm2_gemini_admin::gemini_host::maintenance::MaintenanceOp;
+        struct Unreachable(&'static str);
+        #[async_trait]
+        impl MaintenanceApi for Unreachable {
+            async fn call(&self, _op: MaintenanceOp, _body: Value) -> Result<Value, GeminiError> {
+                Err(GeminiError::coded(self.0, 503))
+            }
+        }
+        async fn status(root: &Path, code: &'static str) -> Value {
+            let host = Arc::new(FakeGeminiHost {
+                env: None,
+                credential: None,
+                fail_create: false,
+                created_payloads: parking_lot::Mutex::new(Vec::new()),
+            });
+            let panel = Arc::new(GeminiPanel::new(panel_deps(
+                host,
+                Arc::new(Unreachable(code)) as Arc<dyn MaintenanceApi>,
+                root,
+            )));
+            let path = "/api/panel/gemini/maintenance";
+            let (status, body) = resp_json(
+                vm2_gemini_admin::axum_routes::dispatch_buffered(
+                    &panel,
+                    &panel_meta("GET", path),
+                    Some(&admin_auth()),
+                    "GET",
+                    path,
+                    Vec::new(),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+            body["data"].clone()
+        }
+        let root =
+            std::env::temp_dir().join(format!("vm2-gemini-host-presence-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let unavailable = "gemini_maintenance_unavailable";
+
+        // Never installed: the directory is plainly absent.
+        assert_eq!(status(&root, unavailable).await["host_installed"], false);
+
+        std::fs::create_dir_all(root.join("share/gemini")).unwrap();
+        let installed = status(&root, unavailable).await;
+        assert_eq!(installed["host_installed"], true, "{installed}");
+        assert_eq!(installed["code"], unavailable);
+        assert_eq!(installed["bootstrap_required"], true);
+        assert!(installed.get("install_dir").is_none(), "{installed}");
+
+        // Any other read error is "cannot tell", never "not installed".
+        std::fs::remove_dir_all(root.join("share")).unwrap();
+        std::fs::write(root.join("share"), "not a directory").unwrap();
+        let unreadable = status(&root, unavailable).await;
+        assert_eq!(
+            unreadable.get("host_installed"),
+            Some(&Value::Null),
+            "{unreadable}"
+        );
+
+        // Other failures keep their old shape.
+        let timeout = status(&root, "gemini_maintenance_timeout").await;
+        assert!(timeout.get("host_installed").is_none(), "{timeout}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
