@@ -426,6 +426,57 @@ compose() {
         self.assertIn(f'"{subcommand}" =>', dispatch)
 
 
+class ControlContainerTests(unittest.TestCase):
+    """Blue/green (`vm2api-<color>`) or VM2API_CONTAINER_NAME: no container is called `vm2api`."""
+
+    mock = r'''
+need_root() { :; }
+resolve_host_arch() { HOST_ARCH=amd64; }
+refresh_kvm_runner_images() { :; }
+docker() {
+  local cmd="$1"; shift
+  case "$cmd" in
+    inspect)
+      [ "${@: -1}" = "$TARGET" ] || return 1
+      echo true ;;
+    exec)
+      while [ "$1" = -e ]; do shift 2; done
+      [ "$1" = "$TARGET" ] || { echo "No such container: $1" >&2; return 1; }
+      [ "$2" != sh ] || return 0
+      printf '%s\n' "$*" >> "$TRACE"
+      [ "$2" != cat ] || printf '{"claude_version":"9.9.9"}\n' ;;
+  esac
+}
+'''
+
+    def test_every_control_plane_exec_targets_the_running_container(self):
+        green = {"bluegreen/active": "green\n", "bluegreen/container": "vm2api-green\n"}
+        custom = {".env": "VM2API_CONTAINER_NAME=vm2api-main\n"}
+        for target, files in (("vm2api-green", green), ("vm2api-main", custom)):
+            cli = f"{target} /opt/vm2api/image-bin/kin-gateway"
+            for function, expected in (
+                ("cmd_update_crag", f"{cli} update-crag /opt/vm2api "),
+                ("refresh_slot_services", f"{cli} fleet-services"),
+                ("cmd_fleet_reconcile", f"{cli} fleet-services /opt/vm2api --reconcile"),
+                ("sync_crag_protocol_spec", f"{target} cat /opt/vm2api/image-config/claude-code-spec.json"),
+            ):
+                with self.subTest(target=target, function=function), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    for name, text in files.items():
+                        (root / name).parent.mkdir(exist_ok=True)
+                        (root / name).write_text(text)
+                    trace = root / "trace"
+                    result = run_installer(
+                        f'INSTALL_DIR="$TEST_ROOT"; HOST_ARCH=amd64; {function}',
+                        mock=self.mock,
+                        extra_env={"TEST_ROOT": tmp, "TRACE": str(trace), "TARGET": target,
+                                   "BG_STATE_DIR": "", "VM2API_CONTAINER_NAME": ""},
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    calls = trace.read_text().splitlines()
+                    self.assertTrue(any(c.startswith(expected) for c in calls), calls)
+
+
 class StoppedControlPlaneTests(unittest.TestCase):
     """No host Node: with the control plane stopped, only the image can do the work."""
 
