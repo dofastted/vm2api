@@ -237,7 +237,7 @@ export function TrafficOps({
             aria-label='模型家族统计表'
             className='overflow-x-auto focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none focus-visible:ring-inset'
           >
-            <table className='w-full min-w-[420px] caption-bottom text-xs'>
+            <table className='w-full min-w-[420px] caption-bottom text-xs max-md:min-w-0'>
               <caption className='sr-only'>
                 近 1 小时各模型家族请求、错误与延迟统计
               </caption>
@@ -245,31 +245,31 @@ export function TrafficOps({
                 <tr className='h-8 border-b bg-muted/30 text-[11px] font-medium text-muted-foreground/80'>
                   <th
                     scope='col'
-                    className='px-4 text-left font-medium whitespace-nowrap'
+                    className='px-4 text-left font-medium whitespace-nowrap max-md:px-1.5 max-md:first:ps-4 max-md:last:pe-4'
                   >
                     模型家族
                   </th>
                   <th
                     scope='col'
-                    className='px-4 text-right font-medium whitespace-nowrap'
+                    className='px-4 text-right font-medium whitespace-nowrap max-md:px-1.5 max-md:first:ps-4 max-md:last:pe-4'
                   >
                     请求
                   </th>
                   <th
                     scope='col'
-                    className='px-4 text-right font-medium whitespace-nowrap'
+                    className='px-4 text-right font-medium whitespace-nowrap max-md:px-1.5 max-md:first:ps-4 max-md:last:pe-4'
                   >
                     错误
                   </th>
                   <th
                     scope='col'
-                    className='px-4 text-right font-medium whitespace-nowrap'
+                    className='px-4 text-right font-medium whitespace-nowrap max-md:px-1.5 max-md:first:ps-4 max-md:last:pe-4'
                   >
                     首字 avg
                   </th>
                   <th
                     scope='col'
-                    className='px-4 text-right font-medium whitespace-nowrap'
+                    className='px-4 text-right font-medium whitespace-nowrap max-md:px-1.5 max-md:first:ps-4 max-md:last:pe-4'
                   >
                     耗时 avg
                   </th>
@@ -280,25 +280,25 @@ export function TrafficOps({
                   <tr key={m.model} className='h-9 border-t'>
                     <th
                       scope='row'
-                      className='px-4 text-left font-mono font-normal whitespace-nowrap'
+                      className='px-4 text-left font-mono font-normal whitespace-nowrap max-md:px-1.5 max-md:first:ps-4 max-md:last:pe-4'
                     >
                       {m.model}
                     </th>
-                    <td className='px-4 text-right whitespace-nowrap tabular-nums'>
+                    <td className='px-4 text-right whitespace-nowrap tabular-nums max-md:px-1.5 max-md:first:ps-4 max-md:last:pe-4'>
                       {fmtNum(m.requests)}
                     </td>
                     <td
-                      className='px-4 text-right whitespace-nowrap tabular-nums'
+                      className='px-4 text-right whitespace-nowrap tabular-nums max-md:px-1.5 max-md:first:ps-4 max-md:last:pe-4'
                       style={
                         m.errors ? { color: 'var(--status-bad)' } : undefined
                       }
                     >
                       {fmtNum(m.errors)}
                     </td>
-                    <td className='px-4 text-right whitespace-nowrap tabular-nums'>
+                    <td className='px-4 text-right whitespace-nowrap tabular-nums max-md:px-1.5 max-md:first:ps-4 max-md:last:pe-4'>
                       {fmtMs(m.avg_first_token_ms)}
                     </td>
-                    <td className='px-4 text-right whitespace-nowrap tabular-nums'>
+                    <td className='px-4 text-right whitespace-nowrap tabular-nums max-md:px-1.5 max-md:first:ps-4 max-md:last:pe-4'>
                       {fmtMs(m.avg_duration_ms)}
                     </td>
                   </tr>

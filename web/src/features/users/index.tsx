@@ -224,7 +224,7 @@ export function UsersPage({
             skeleton={<TableSkeleton rows={8} columns={8} />}
           >
             <div className='rounded-md border'>
-              <Table aria-label='用户列表'>
+              <Table aria-label='用户列表' className='m-cards'>
                 <TableHeader>
                   <TableRow>
                     <TableHead>用户名</TableHead>
@@ -252,7 +252,7 @@ export function UsersPage({
                     const isSelf = u.username === me?.user
                     return (
                       <TableRow key={u.id}>
-                        <TableCell className='font-medium'>
+                        <TableCell data-m='head' className='font-medium'>
                           {u.username}
                           {isSelf ? (
                             <span className='ms-2 text-xs text-muted-foreground'>
@@ -260,7 +260,7 @@ export function UsersPage({
                             </span>
                           ) : null}
                         </TableCell>
-                        <TableCell>
+                        <TableCell data-m='end'>
                           <Badge
                             variant={
                               u.role === 'admin' ? 'default' : 'secondary'
@@ -269,14 +269,14 @@ export function UsersPage({
                             {roleLabel(u.role)}
                           </Badge>
                         </TableCell>
-                        <TableCell>
+                        <TableCell data-label='状态'>
                           {u.enabled === false ? (
                             <Badge variant='outline'>已停用</Badge>
                           ) : (
                             <Badge variant='secondary'>启用</Badge>
                           )}
                         </TableCell>
-                        <TableCell>
+                        <TableCell data-label='两步验证'>
                           {u.two_factor ? (
                             <Badge variant='secondary'>已开启</Badge>
                           ) : (
@@ -285,19 +285,29 @@ export function UsersPage({
                             </span>
                           )}
                         </TableCell>
-                        <TableCell className='tabular-nums'>
+                        <TableCell
+                          data-label='自建配额'
+                          className='tabular-nums'
+                        >
                           {u.vm_create_quota ?? 0}
                         </TableCell>
-                        <TableCell className='tabular-nums'>
+                        <TableCell
+                          data-label='并发上限'
+                          className='tabular-nums'
+                        >
                           {concurrencyLabel(u)}
                         </TableCell>
                         <TableCell
+                          data-label='最近登录'
                           className='text-muted-foreground'
                           title={u.last_login_at || ''}
                         >
                           {fmtAgo(u.last_login_at) || '从未'}
                         </TableCell>
-                        <TableCell className='text-end whitespace-nowrap'>
+                        <TableCell
+                          data-m='full'
+                          className='text-end whitespace-nowrap'
+                        >
                           <div className='inline-flex items-center justify-end gap-1'>
                             <Button
                               size='sm'

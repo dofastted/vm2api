@@ -9,6 +9,8 @@ import { guardPanelRoute } from '@/features/auth/route-guard'
 import { LogsAppearanceControls } from '@/features/logs/logs-appearance-popover'
 import { DEFAULT_LOGS_APPEARANCE } from '@/features/logs/logs-display-prefs'
 import { parseTreePrefs } from '@/features/vm/vm-tree-model'
+import { CardMore } from './card-more'
+import { JumpBar } from './jump-bar'
 import {
   MOBILE_VM_DEFAULTS,
   parseMobileVmPrefs,
@@ -17,6 +19,9 @@ import {
 } from './mobile-prefs'
 import { activeTab, badgeText, mobileTabs } from './mobile-tabs'
 import { todoLists } from './todo-model'
+
+const viewport = vi.hoisted(() => ({ mobile: false }))
+vi.mock('@/hooks/use-mobile', () => ({ useIsMobile: () => viewport.mobile }))
 
 const tabs = (role: string | null, views: string[] | null) =>
   mobileTabs(role == null ? null : { role, views }).map((tab) => tab.to)
@@ -210,5 +215,45 @@ describe('phone landing page', () => {
   it('quietly leaves 待办 when the account cannot see 虚拟机', async () => {
     expect(await open(['overview', 'logs'], '/todo')).toBe('/overview')
     expect(warn).not.toHaveBeenCalled()
+  })
+})
+
+describe('phone-only parts on shared pages', () => {
+  const render = () =>
+    renderToStaticMarkup(
+      <>
+        <JumpBar
+          items={[
+            { id: 'jump-a', label: '前段' },
+            { id: 'jump-b', label: '后段' },
+          ]}
+        />
+        <table>
+          <tbody>
+            <tr>
+              <td>值</td>
+              <CardMore label='第一行' />
+            </tr>
+          </tbody>
+        </table>
+      </>
+    )
+  afterEach(() => {
+    viewport.mobile = false
+  })
+
+  it('adds no column and no jump bar on the desktop', () => {
+    const html = render()
+    expect(html.match(/<td/g)).toHaveLength(1)
+    expect(html).not.toContain('<nav')
+  })
+
+  it('offers both on a phone, naming the row it opens', () => {
+    viewport.mobile = true
+    const html = render()
+    expect(html.match(/<td/g)).toHaveLength(2)
+    expect(html).toContain('aria-expanded="false"')
+    expect(html).toContain('第一行')
+    expect(html).toContain('后段')
   })
 })
