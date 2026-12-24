@@ -29,7 +29,7 @@ KVM 和远程 amd64 节点仍需各自的 amd64 载荷。
 
 无后缀附件保持 linux amd64。标准内核、OAuth 和控制面造机服务 `kin-computer` 使用
 amd64/QEMU。本机 Docker CRAG 使用包内的 ARM64 Claude Code，wrap 使用 ARM64 overlay。
-控制面 Go 基础设施（`kin-worker`、`kin-egress`）与过渡辅助（`kin-api-kernel`、`kin-redact`）也有原生 ARM64 版本，详见文末 Native CLI 小节。
+Go `kin-worker`、`kin-egress` 与 Rust `kin-proxy`、`kin-gateway` 也有原生 ARM64 版本。本机槽默认用 `kin-proxy`；控制面下发给 amd64 集群节点的代理是 `cluster-bin-amd64/kin-egress`（Go），只有在该目录放了 `kin-proxy-linux-amd64`（改名为 `kin-proxy`）且没有 `KIN_CLUSTER_EGRESS_BIN` 覆盖时才换成 Rust。`docker-compose.arm64.yml` 目前写死了 `KIN_CLUSTER_EGRESS_BIN` 指向 Go 版。
 
 版本参数可带架构后缀：`v1.2.3`、`v1.2.3-arm64`、`v1.2.3-aarch64` 都解析为
 版本 `v1.2.3`；后缀只用于核对，与宿主架构不一致时一键脚本和面板都会拒绝。
@@ -40,8 +40,8 @@ amd64/QEMU。本机 Docker CRAG 使用包内的 ARM64 Claude Code，wrap 使用 
 
 ## 支持范围与已验证情况
 
-控制镜像中的 Node.js 22、Python、iptables、Docker 27 CLI，以及静态 Go
-worker 和 egress 二进制均为 ARM64。本机 Docker CRAG 显式使用 `linux/arm64`。
+控制镜像中的 Python、iptables、Docker 27 CLI、Rust 二进制，以及静态 Go
+worker 和 egress 二进制均为 ARM64。镜像不含 Node.js。本机 Docker CRAG 显式使用 `linux/arm64`。
 构建从固定的 Ubuntu 24.04 amd64 stage 只提取 x86 payload 实际加载的 9 个库
 （glibc 2.39 的 `ld-linux-x86-64.so.2`、`libc`、`libm`、`libdl`、`libpthread`、`librt`，
 以及 `libgcc_s`、`libstdc++`、`libz`），约 6M，取代原先整个 48M 的
@@ -210,11 +210,11 @@ override 的默认本地镜像是 `vm2api-arm64-control:local`，可通过
 ```sh
 docker compose ps
 docker compose logs --tail=100 vm2api
-docker compose exec vm2api node -p process.arch
+docker compose exec vm2api uname -m
 python3 deploy/prepare-arm64.py --check
 ```
 
-Node.js 应返回 `arm64`。随后在本地浏览器打开 `http://127.0.0.1:8787`，
+`uname -m` 应返回 `aarch64`。随后在本地浏览器打开 `http://127.0.0.1:8787`，
 登录并检查账户、slot 和实际请求。使用自定义端口时替换地址中的端口。
 容器启动或架构检查成功，不能代替真实模型请求验证。
 
@@ -228,8 +228,7 @@ checkout 中进行；有本地修改时先审查并保留这些修改。
 ```sh
 git pull --ff-only
 docker compose build vm2api
-# 若仍在 SQLite（.local/arm64/data/kin.db），先执行迁移再拉起 PG18 + Redis 8：
-# sudo bash deploy/replace-db-to-pg.sh --dir "$PWD"
+# 还在用 SQLite（.local/arm64/data/kin.db）的，先升到 v2.0.251 完成迁移，见 docs/POSTGRES_MIGRATION.md
 docker compose up -d postgres redis vm2api
 ```
 
@@ -251,7 +250,7 @@ QEMU 准备失败时先阅读脚本错误，再运行 `--check` 核对恢复后�
 
 ## Native CLI for local ARM64 Docker slots
 
-The ARM control image now builds a native CLI overlay (`kin-api-kernel`, `kin-redact` transitional Go helpers, and Rust `kin-scheduler` / `kin-gateway` are also compiled natively for ARM64, alongside retained `worker/` Go infrastructure `kin-worker`/`kin-egress`; legacy `kin-proto-front` has been removed, and `deploy/Dockerfile.arm64-control` fetches payloads with `--skip-os`). The Rust kernel (`kin-kernel`, `kin-codex-kernel` `0.4.10`) and OAuth/computer payloads remain amd64/QEMU (`cc-node` is retired in v1.5); only the long-lived inference CLI runs on native ARM64 Bun. This avoids a reproducible `native stdin write blocked for 10s` failure while sending large frames to the emulated CLI.
+The ARM control image now builds a native CLI overlay. The Rust binaries (`kin-gateway`, `kin-proxy`, `kin-scheduler`) and the Go `kin-worker`/`kin-egress` are compiled natively for ARM64, and `deploy/Dockerfile.arm64-control` fetches payloads with `--skip-os`. The slot kernels (`kin-kernel`, `kin-codex-kernel`) and OAuth/computer payloads remain amd64/QEMU; only the long-lived inference CLI runs on native ARM64 Bun. This avoids a reproducible `native stdin write blocked for 10s` failure while sending large frames to the emulated CLI.
 
 `deploy/arm64-cli.json` pins the existing CLI, its embedded JavaScript, Bun
 and the unpacking tool by SHA-256. `deploy/build-native-cli.py` extracts only

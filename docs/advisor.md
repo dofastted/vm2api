@@ -1,6 +1,6 @@
 # advisor 工具
 
-对齐 `src/lib/protocol/crag-whitelist.mjs`、`src/lib/protocol/claude-code-betas.mjs`、`src/lib/protocol/kernel-request.mjs`。日期 2026-11-26。
+实现见 `crates/gateway/gateway-platform/src/cc_native/headers.rs`（beta 声明与历史块识别）和 `crates/gateway/gateway-platform/src/cc_native/messages.rs`（内联工具操作）。
 
 Anthropic 的服务端工具 `advisor_20260301`：用一个不弱于 executor 的顾问模型，在生成中途给出策略建议。executor 是请求顶层的 `model`，顾问是工具定义里的 `model`。
 
@@ -19,37 +19,28 @@ Claude Code（2.1.x，`/advisor`、`--advisor`）发出的工具定义就是这�
 - 一条 `{"role": "system"}` 消息，正文以 `# Advisor Tool` 开头的使用指令结尾；
 - 一个 `tool_addition` 块引用它：`{"type": "tool_addition", "tool": {"type": "tool_reference", "name": "advisor"}, "cache_control": {...}}`。
 
-注意这里的 `tool_reference` 用 **`name`**，而顶层 `tool_reference` 内容块用的是 `tool_name`。`crag-whitelist.mjs` 用两套键集区分（`INLINE_TOOL_KEYS_BY_TYPE` 与 `BLOCK_KEYS_BY_TYPE`），改任一侧都不要混。
+注意这里的 `tool_reference` 用 **`name`**，而顶层 `tool_reference` 内容块用的是 `tool_name`。改任一侧都不要混。
 
 上游还接受三个可选字段：`max_uses`（本请求最多咨询几次，超出时结果块的 `content` 变成 `max_uses_exceeded` 错误对象）、`max_tokens`（单次咨询顾问自身输出的上限，thinking + text，触顶时结果块带 `stop_reason: "max_tokens"`）、`caching`（顾问自己那份 prompt 的缓存断点，形状同 `cache_control`，`ttl` 取 `5m` / `1h`）。
 
-## 网关的校验与清洗
+## 网关的处理
 
-`crag-whitelist.mjs:513-525` 对 advisor 工具的契约字段 **fail-closed**，不满足就 400 `invalid native advisor tool definition`：
-
-- `name` 必须正好是 `advisor`；
-- `model` 必须是非空字符串。
-
-上游契约里 advisor **不能带 `input_schema`**；如果调用方或中间网关误带了 `input_schema`，面板侧（`crag-whitelist.mjs` 与 `kernel-request.mjs`）以及 CRAG 侧（`crag-standalone` PR `#31`）会统一将其剥离而非拒绝整轮请求。通过之后按 `ADVISOR_TOOL_KEYS`（`:115-124`）重建，只保留 `type` / `name` / `model` / `max_uses` / `max_tokens` / `caching` / `defer_loading` / `cache_control`。
-
-`kernel-request.mjs:62` 把 `advisor_20260301` 和 `custom` 一起跳过 provider 工具名校验 —— advisor 不参与「托管工具必须用官方名字」那套检查。
-
-响应侧，`advisor_tool_result` 在 `PROVIDER_HISTORY_BLOCK_TYPES` 里放行，所以历史回传不会被剥。
+上游契约里 advisor 工具的 `name` 必须是 `advisor`、`model` 必须是非空字符串，且**不能带 `input_schema`**。`advisor_tool_result` 历史块原样回传。
 
 ## beta 声明：两条路径来源不同
 
 上游用 `advisor-tool-2026-03-01` 门控这个工具。**两条推理路径各自声明，不要以为只有一处。**
 
-**cli-node（kin-kernel）**：控制面每跳重建协议 beta（`outbound-attempt.mjs` / `go-worker-client.mjs`），调用方的入站 token 不透传，由 `withRequestProtocolBetas` 从 body 重新推导并写入 `body.betas` 交给槽内 `kin-kernel` → `cli-node` 合并进最终出站头。两个触发条件（`claude-code-betas.mjs`）：
+**cli-node（kin-kernel）**：网关按本次请求重新推导 `anthropic-beta`（`cc_native/headers.rs`）。两个触发条件：
 
 - `tools` 里有 `type` 以 `advisor_` 开头的工具（如 `advisor_20260301`）；
 - 历史里有任何 `advisor_tool_result` 块或 `server_tool_use`（`name === 'advisor'`）块。
 
-第二条是必需的：后续轮次允许把工具从 `tools` 移除，但历史里重放的结果块**只在该 beta 仍被声明时才被接受**。该扫描放在 `output_config` 的 `continue` 之前，否则只能看到带 turn controls 的消息。
+第二条是必需的：后续轮次允许把工具从 `tools` 移除，但历史里重放的结果块**只在该 beta 仍被声明时才被接受**。
 
 **CRAG**：槽内运行时自己声明（crag-standalone 的 `runtime/tui-request-options.mjs`，按 `body.tools` 含 advisor 类型或历史含 `advisor_tool_result` / `server_tool_use` name=advisor 来 `appendBeta`）。所以网关这份声明在 CRAG 路径上冗余但无害（`appendBeta` 去重）。
 
-另外 `defer_loading` 会让 `withRequestProtocolBetas` 同时声明 `advanced-tool-use-2025-11-20`。beta 推导跑在**清洗后**的 body 上（`go-worker-client.mjs` 的 `main` 源自 `prepareCragRequest` 的输出），所以白名单丢掉字段会连带丢掉 beta —— 这是同一个因果，改键集时一起考虑。
+`advanced-tool-use-2025-11-20` 在常规 beta 列表里；请求既没有 `tools`、内联工具操作也用不到它时去掉（`cc_native.rs`）。
 
 ## 响应形状
 
