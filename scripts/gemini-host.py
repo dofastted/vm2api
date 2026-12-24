@@ -528,6 +528,7 @@ DEFAULT_RUNTIME_POLICY = {
     "max_concurrency_per_account": DEFAULT_ENV_CONCURRENCY,
     "max_sessions_per_account": DEFAULT_MAX_SESSIONS,
     "min_warm_slots": 1,
+    "verbosity": "high",
     "session_idle_ttl_secs": NATIVE_SESSION_TTL,
     "max_queue": 32,
     "queue_timeout_ms": 10000,
@@ -688,6 +689,11 @@ def normalize_runtime_policy(raw=None, base=None):
             merged["min_warm_slots"],
         ),
     )
+    raw_verbosity = pool.get("verbosity", raw.get("verbosity"))
+    if isinstance(raw_verbosity, str):
+        norm_verbosity = raw_verbosity.strip().lower()
+        if norm_verbosity in ("low", "medium", "high"):
+            merged["verbosity"] = norm_verbosity
     raw_ttl = pool.get("session_idle_ttl_secs", raw.get("session_idle_ttl_secs"))
     if raw_ttl == 0 and type(raw_ttl) is int:
         merged["session_idle_ttl_secs"] = 0
@@ -5635,6 +5641,8 @@ class NativeAgy(Agy):
         self.native_token = secrets.token_hex(32)
         license_dir = self.host.ensure_env_license_dir(self.environment)
         native_module_impl = native_module()
+        pol = normalize_runtime_policy(getattr(self.host, "runtime_policy", None))
+        cli_settings = {**NATIVE_CLI_SETTINGS, "verbosity": pol["verbosity"]}
         agy_args = [
             "--dangerously-skip-permissions",
             "--add-dir",
@@ -5642,11 +5650,10 @@ class NativeAgy(Agy):
             "--model",
             self.model,
             "--settings",
-            json.dumps(NATIVE_CLI_SETTINGS, separators=(",", ":")),
+            json.dumps(cli_settings, separators=(",", ":")),
             "--log-file",
             "/tmp/craggemini/" + native_module_impl.ELIGIBILITY_LOG_FILE,
         ]
-        pol = normalize_runtime_policy(getattr(self.host, "runtime_policy", None))
         caps = _host_payload_capabilities(getattr(self, "host", None))
         kernel_cfg = {
             "run_dir": "/tmp/craggemini",
@@ -6277,7 +6284,8 @@ class CragDaemonShard:
         return str(self.native_dir / "kernel.sock")
 
     @staticmethod
-    def _agy_args_for(model):
+    def _agy_args_for(model, verbosity="high"):
+        cli_settings = {**NATIVE_CLI_SETTINGS, "verbosity": verbosity}
         return [
             "--dangerously-skip-permissions",
             "--add-dir",
@@ -6285,7 +6293,7 @@ class CragDaemonShard:
             "--model",
             model,
             "--settings",
-            json.dumps(NATIVE_CLI_SETTINGS, separators=(",", ":")),
+            json.dumps(cli_settings, separators=(",", ":")),
         ]
 
     def _stage_account_files(self, env, auth):
@@ -6321,7 +6329,14 @@ class CragDaemonShard:
             _atomic_write_bytes_in_dir_fd(
                 cli_fd,
                 "settings.json",
-                json.dumps(NATIVE_CLI_SETTINGS).encode("utf-8"),
+                json.dumps(
+                    {
+                        **NATIVE_CLI_SETTINGS,
+                        "verbosity": normalize_runtime_policy(getattr(self, "policy", None))[
+                            "verbosity"
+                        ],
+                    }
+                ).encode("utf-8"),
                 mode=0o600,
                 uid=self.uid,
             )
@@ -6525,7 +6540,7 @@ class CragDaemonShard:
             "min_warm_slots": min_warm,
             "session_idle_ttl_secs": pol["session_idle_ttl_secs"],
             "model": model,
-            "agy_args": self._agy_args_for(model),
+            "agy_args": self._agy_args_for(model, pol["verbosity"]),
             "oauth_proxy_required": True,
             "enabled": True,
             **extract_account_rules_fields(env, pol),
