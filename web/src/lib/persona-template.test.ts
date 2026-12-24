@@ -15,7 +15,6 @@ import {
   isPresetGuidanceEnabled,
   isPresetHarnessEnabled,
   normalizePersonaPreset,
-  overlayDisabledByPersona,
   personaHideEnabled,
   personaInjectFromPreset,
   personaPresetFromCompat,
@@ -25,11 +24,9 @@ import {
   previewModelSentence,
   previewSystemBlocks,
   selectedPreviewBlocks,
-  setPersonaHide,
   setPresetFlag,
   setTemplateBlock,
   templateOrFollowPreset,
-  templateSlotState,
   validatePersonaTemplate,
 } from './persona-template'
 
@@ -44,8 +41,6 @@ describe('persona template contract', () => {
     expect(normalizePersonaPreset('official_303')).toBe('official_full')
     expect(normalizePersonaPreset('303')).toBe('official_full')
     expect(normalizePersonaPreset('official-303')).toBe('official_full')
-    expect(overlayDisabledByPersona('zero')).toBe(true)
-    expect(overlayDisabledByPersona('official')).toBe(false)
     expect(presetSeed(DEFAULT_PERSONA_TEMPLATES, 'custom')).toEqual(
       DEFAULT_PERSONA_TEMPLATES.official
     )
@@ -422,34 +417,6 @@ describe('Mode 1/2/3 defaults, toggles, and system preview', () => {
     })
   })
 
-  it('reports whether a template can switch standing / env', () => {
-    const full = DEFAULT_PERSONA_TEMPLATES.official_full
-    expect(templateSlotState(full, 'agent_standing')).toBe('switch')
-    expect(templateSlotState(full, 'env')).toBe('switch')
-    expect(templateSlotState(DEFAULT_PERSONA_TEMPLATES.official, 'env')).toBe(
-      'switch'
-    )
-    expect(templateSlotState(DEFAULT_PERSONA_TEMPLATES.zero, 'env')).toBe(
-      'absent'
-    )
-    expect(templateSlotState([], 'env')).toBe('absent')
-    expect(
-      templateSlotState(
-        [{ type: 'text', text: '{{env_timezone_only}}' }],
-        'env'
-      )
-    ).toBe('switch')
-    expect(
-      templateSlotState([{ type: 'text', text: '{{timezone}}' }], 'env')
-    ).toBe('switch')
-    expect(
-      templateSlotState(
-        [{ type: 'text', text: '# Environment\n - Timezone: UTC' }],
-        'env'
-      )
-    ).toBe('absent')
-  })
-
   it('keeps the model sentence off until both env and model_env_extra_presets are enabled', () => {
     const edited = {
       model_env_extra: {
@@ -606,11 +573,6 @@ describe('Mode 1/2/3 defaults, toggles, and system preview', () => {
         'official',
         official
       )
-    ).toBe(false)
-    const off = setPersonaHide({}, 'zero', false, zero, {})
-    expect(off.persona_hide_presets).toEqual({ zero: false })
-    expect(
-      'persona_hide_presets' in setPersonaHide(off, 'zero', true, zero, {})
     ).toBe(false)
   })
 })

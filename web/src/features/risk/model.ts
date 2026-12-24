@@ -219,17 +219,6 @@ const REFUSAL_MATCH: Record<string, string> = {
   refusal_session: '封禁会话',
 }
 
-const STAGE_TO_VIA: Record<string, string> = {
-  distill: 'distill-detect',
-  'hard-regex': 'hard-regex',
-  refusal: 'refusal-guard',
-  jev: 'jev',
-}
-
-export function stageViaFilter(stage: string): string | undefined {
-  return STAGE_TO_VIA[stage]
-}
-
 /** The part of the stored block message that says why: `nsfw: 关键词`. */
 export function evidenceOf(row: UsageLogRow): string {
   const kind = feedKindOf(row)
@@ -427,18 +416,6 @@ export function formatBanStatusBadge(
     label: `封禁中 ${fmtCountdown(leftMs)}`,
     tone: 'warn',
   }
-}
-
-export function formatDeviceBanSummary(
-  ban: AggregatedDeviceBanState | null | undefined,
-  nowMs = Date.now()
-): string {
-  const badge = formatBanStatusBadge(ban, nowMs)
-  if (!ban || !badge.active) return '未封禁'
-  const parts = [badge.label]
-  if (ban.tier_label) parts.push(ban.tier_label)
-  if (ban.violations > 0) parts.push(`${ban.violations} 次违规`)
-  return parts.join(' · ')
 }
 
 export function countActiveBans(
