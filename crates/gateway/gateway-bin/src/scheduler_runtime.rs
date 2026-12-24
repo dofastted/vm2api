@@ -24,7 +24,30 @@ pub fn spawn_lease_reaper(
     })
 }
 
-pub fn remove_stale_scheduler_files(_run_dir: &Path, _color: Option<&str>) {}
+/// Drop the socket and capability file an older image's scheduler left in `run_dir`, for this
+/// colour and the colourless name only. A socket that still accepts belongs to a running
+/// controller, so it stays. `scheduler*.token` is still in use.
+#[cfg(unix)]
+pub fn remove_stale_scheduler_files(run_dir: &Path, color: Option<&str>) {
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    let own = color.filter(|c| matches!(*c, "blue" | "green"));
+    let stems =
+        std::iter::once("scheduler".to_owned()).chain(own.map(|c| format!("scheduler-{c}")));
+    for stem in stems {
+        let sock = run_dir.join(format!("{stem}.sock"));
+        match std::os::unix::net::UnixStream::connect(&sock) {
+            Err(e) if matches!(e.kind(), ConnectionRefused | NotFound) => {}
+            _ => continue,
+        }
+        for file in [sock, run_dir.join(format!("{stem}.cap.json"))] {
+            if let Err(e) = fs::remove_file(&file)
+                && e.kind() != NotFound
+            {
+                warn!(error = %e, file = %file.display(), "failed to remove stale scheduler file");
+            }
+        }
+    }
+}
 
 #[cfg(unix)]
 fn set_mode_0600(path: &Path) -> Result<(), String> {
