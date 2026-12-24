@@ -1914,3 +1914,82 @@ pub(super) async fn gemini_control_plane_shared_quota_and_reset_7d_applies_until
     assert_eq!(n_soon3.quota_reset_7d_at_ms, Some(reset_dp));
     assert_eq!(n_soon3.weight_tier, 1);
 }
+
+pub(super) async fn gemini_host_quota_exhausted_cools_immediately_persists_and_populates_attempt_cooldown_until()
+{
+    let mut config = gemini_health_pool(&["a", "b"]).config_snapshot().raw.clone();
+    config.credential_health.gemini = CredentialHealthMode::Enforce;
+    for id in ["a", "b"] {
+        config
+            .gemini_turn_bindings
+            .insert(format!("gemini_env:{id}").into(), GeminiTurnBinding::default());
+    }
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: "gem-quota-cd".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: config,
+        ..Default::default()
+    });
+    for id in ["a", "b"] {
+        eng.observe_health(HealthObserveRequest {
+            node_key: format!("gemini_env:{id}").into(),
+            source: "model_test".into(),
+            http_status: Some(200),
+            raw_json: Some(serde_json::json!({"model": "gemini-4-carbon"})),
+            ..Default::default()
+        });
+    }
+    let before_ms = eng.now_ms();
+
+    let mut req = gemini_health_req("r1");
+    req.model = "gemini-4-carbon".into();
+    req.quota_group = Some("carbon".into());
+    let first = eng.acquire(req).await.unwrap();
+    let cooled_key = first.selected_node.node_key.clone();
+
+    let release = eng.release(ReleaseRequest {
+        lease_id: first.lease_id.clone(),
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(ErrorClass::QuotaExhausted),
+        error_signature: Some("account_quota_exhausted".into()),
+        error_message: Some("Individual quota reached".into()),
+        retry_after_sec: Some(3_600),
+        ..Default::default()
+    });
+    assert!(release.ok);
+
+    let cd = eng
+        .attempt_cooldown_until(&cooled_key, "gemini-4-carbon", None, Some("carbon"))
+        .expect("attempt_cooldown_until must be populated immediately");
+    assert!(
+        cd >= before_ms + 3_595_000 && cd <= before_ms + 3_660_000,
+        "expected ~3600s cooldown, got delta={}ms",
+        cd.saturating_sub(before_ms)
+    );
+
+    let mut req2 = gemini_health_req("r2");
+    req2.model = "gemini-4-carbon".into();
+    req2.quota_group = Some("carbon".into());
+    let second = eng.acquire(req2).await.unwrap();
+    assert_ne!(second.selected_node.node_key, cooled_key);
+
+    assert!(
+        eng.attempt_cooldown_until(&cooled_key, "gemini-4-neon", None, Some("neon"))
+            .is_none()
+    );
+
+    let drained = eng.drain_persistence(DrainRequest::default()).unwrap();
+    assert!(
+        drained.penalty_upserts.iter().any(|p| {
+            p.node_key == cooled_key
+                && p.model_scope.as_str() == "group:carbon"
+                && p.reason.as_str() == "quota_exhausted"
+                && p.cooldown_until_ms == cd
+        }),
+        "expected persisted penalty_upsert for group:carbon, got {:?}",
+        drained.penalty_upserts
+    );
+}
