@@ -72,7 +72,7 @@
 
 **official / official_full 模板**统一采用 2.1.303 OAuth 抓包中的 harness + guidance；顶层 `system` 只装提示词与调用方 `caller_system`。Environment 放入 `messages[].role=system`，不打缓存点，不混入顶层提示词。身份和 billing 入口跟随 `cc_entrypoint`。所有档位均使用 2.1.303，不再提供单独的 `official_303` 选项；旧值读写时归一为 `official_full`，旧开关和模板迁移到完整版，已有明确的完整版配置优先。
 
-**official_full 环境扩展**额外提供抓包中的工具 / agent / MCP / skills 长说明（`{{env_instructions_303}}`），默认不加载，可按档开启。抓包样本仅为文字，不会创建对应工具能力，启用前须按实际客户端修改。个人目录、实时日期与剩余 token 不固化到该长说明。模型附加句也写入环境区域。时区和语言通过 `{{env_timezone}}` / `{{env_locale}}` 独立按需加载，默认关闭。
+**official_full 环境扩展**额外提供抓包中的工具 / agent / MCP / skills 长说明（`{{env_instructions_303}}`），默认不加载，可按档开启。抓包样本仅为文字，不会创建对应工具能力，启用前须按实际客户端修改。个人目录、实时日期与剩余 token 不固化到该长说明。模型附加句也写入环境区域。时区和语言独立控制，缺省值见下文「按档开关」。
 
 **自定义模板不进请求**：`compatibility.persona_templates` 在控制台可编辑、可预览、可保存，但网关不把任何一档的模板正文（含 `role: "system"` 元数据块）拼进出站请求。四档的实际出站内容见下文「统一系统提示词」。读取它的只有两处：0注入从 `persona_templates.zero` 的 billing 块解析计费字段；`official` / `official_full` 档存了非空模板时，入站的固定官方判定返回否。
 

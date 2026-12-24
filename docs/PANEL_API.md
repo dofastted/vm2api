@@ -448,7 +448,7 @@ Claude 号池的 `failover.max_accounts_per_request` 由 Web「设置 → Anthro
 
 `persona_env_presets[当前档]=false` 时网关向内核下发 `sections.environment.enabled=false`，缺省时 `official_full` 开、`official` 关。CRAG / SHM 槽的 `official` / `official_full` / `custom` 档上，调用方 Environment 里的时区 / 语言行仍会被剥掉。
 
-所有提示词档统一为 2.1.303；`official_303` 不再是可选档，兼容读写时归一到 `official_full`。`persona_templates` 目前只用于控制台编辑与预览（块可带 `role: "system"` 元数据）；模板正文不进入出站请求。完整版新增 `env_instructions_303` 长环境说明宏；按档开关 `persona_env_instructions_presets`、`persona_timezone_presets`、`persona_locale_presets` 均默认关闭，分别加载长说明、时区、语言。环境总开关关闭时，这些选项及模型附加句均不生成；已有调用方环境不删除。预览区明确区分两个注入区域，并不等同于最终 CLI wire 抓包。
+所有提示词档统一为 2.1.303；`official_303` 不再是可选档，兼容读写时归一到 `official_full`。`persona_templates` 目前只用于控制台编辑与预览（块可带 `role: "system"` 元数据）；模板正文不进入出站请求。完整版新增 `env_instructions_303` 长环境说明宏；按档开关 `persona_env_instructions_presets`、`persona_timezone_presets`、`persona_locale_presets` 分别加载长说明、时区、语言：长说明缺省关闭；时区和语言在 CRAG / SHM 槽的 `official` / `official_full` 档上缺省按开处理（环境总开关开启时），控制台开关缺省显示为关。环境总开关关闭时，这些选项及模型附加句均不生成；已有调用方环境不删除。预览区明确区分两个注入区域，并不等同于最终 CLI wire 抓包。
 
 ### Anthropic 前置厂牌与开源模型清洗（`anthropic.brand_sanitizer`）
 
