@@ -1007,15 +1007,6 @@
 }
 
 /* 单台面板：正文沿用电脑版抽屉，控件放大到能点准 */
-.m-vm .lead button[data-row-stop] {
-  position: relative;
-}
-.m-vm .lead button[data-row-stop]::after {
-  z-index: 1;
-  position: absolute;
-  inset: -14px -4px;
-  content: '';
-}
 .m-vm .ve-body {
   padding: 0 20px 20px;
 }
@@ -1367,6 +1358,145 @@
 }
 
 /* 横屏太矮，筛选跟着内容滚走，把地方让给机器 */
+/* ---------- 弹窗、菜单里的触控目标 ---------- */
+/* 弹窗渲染在 body 下，不在 .m-page 里，所以按 role 匹配，全站共用这一处。
+   这一段放在 components 层：只兜底到 44px，组件自己写了更高的照旧。 */
+@layer components {
+  @media (max-width: 767px) {
+    :is(
+      [role='dialog'],
+      [role='alertdialog'],
+      [role='menu'],
+      [role='listbox']
+    ) {
+      :is(
+        button,
+        summary,
+        select,
+        textarea,
+        [role^='menuitem'],
+        [role='option']
+      ),
+      input:not([type='checkbox'], [type='radio']),
+      a[data-slot='button'],
+      label:has(
+        input:is([type='checkbox'], [type='radio']),
+        [data-slot='checkbox'],
+        [data-slot='radio-group-item']
+      ) {
+        min-height: 44px;
+      }
+      button {
+        min-width: 44px;
+      }
+      summary {
+        align-content: center;
+      }
+      /* 小方块、开关、标签和文字链接看上去不变，可点范围在下面另外撑开 */
+      :is(
+        [data-slot='switch'],
+        [data-slot='checkbox'],
+        [data-slot='radio-group-item'],
+        [data-row-stop],
+        .cursor-help,
+        [class*='underline-offset'],
+        a.font-mono
+      ) {
+        position: relative;
+        min-width: 0;
+        min-height: 0;
+      }
+      /* 右上角的关闭：图标留在原处，按钮向四周长到 44px */
+      > button.absolute {
+        display: grid;
+        place-items: center;
+        margin: -14px;
+      }
+      [data-slot='tabs-list'] {
+        min-height: 52px;
+      }
+      [data-slot='command-input-wrapper'] {
+        min-height: 48px;
+      }
+    }
+    /* 按钮变高后，矮屏上也要能滚到底部的按钮 */
+    [role='alertdialog'] {
+      max-height: calc(100dvh - 16px);
+      overflow-y: auto;
+    }
+    [data-slot='popover-content'] {
+      max-height: var(--radix-popover-content-available-height);
+      overflow-y: auto;
+    }
+    /* 长的编号、选项不能把弹窗和下拉撑出屏幕 */
+    :is([data-slot='dialog-content'], [role='alertdialog']) {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    [data-slot='select-content'] {
+      max-width: calc(100vw - 20px);
+    }
+  }
+}
+/* 这几条要盖过组件自带的工具类，不放进 layer。 */
+@media (max-width: 767px) {
+  :is([role='dialog'], [role='alertdialog']) {
+    /* 按钮本身够大了，原来向外多伸的可点范围会压到旁边的按钮 */
+    button[class*='after:-inset']::after {
+      inset: 0;
+    }
+    :is(
+      [data-slot='switch'],
+      [data-slot='checkbox'],
+      [data-slot='radio-group-item'],
+      [data-row-stop],
+      .cursor-help,
+      [class*='underline-offset'],
+      a.font-mono,
+      [data-logs-row] [data-slot='popover-trigger']
+    )::after {
+      position: absolute;
+      inset: 50% auto auto 50%;
+      width: max(100%, 44px);
+      height: max(100%, 44px);
+      translate: -50% -50%;
+      content: '';
+    }
+    [data-row-stop]::after {
+      z-index: 1;
+    }
+    /* 按钮贴着弹窗边，焦点框画在里面才不会被切掉 */
+    > button.absolute:focus {
+      outline: 2px solid var(--ring);
+      outline-offset: -10px;
+      box-shadow: none;
+    }
+    /* 全屏日志里只有悬停说明的标签，点它等于点这一行 */
+    [data-logs-row] .cursor-help {
+      pointer-events: none;
+    }
+    /* 「几次」按钮的可点范围比字高，外面几层只裁横向 */
+    [data-logs-row] div:has([data-slot='popover-trigger']) {
+      overflow: clip visible;
+    }
+    /* 七列各 44px，320 宽正好放下 */
+    [data-slot='calendar'] {
+      --cell-size: 44px;
+      padding: clamp(0px, (100vw - 320px) / 2, 12px);
+    }
+  }
+  /* 弹窗一打开就可能带出提示气泡，不能挡住下面的按钮；里面有链接的除外。
+     Radix 在弹窗里给气泡写了行内样式，所以要 !important。 */
+  [data-slot='tooltip-content']:not(:has(a, button)) {
+    &,
+    & * {
+      pointer-events: none !important;
+    }
+  }
+  [data-slot='popover-content']:has([data-slot='calendar']) {
+    max-width: none;
+  }
+}
+
 @media (max-height: 500px) {
   .m-stick {
     position: static;

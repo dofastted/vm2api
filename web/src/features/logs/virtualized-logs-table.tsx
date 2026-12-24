@@ -917,7 +917,8 @@ const MobileLogRow = memo(function MobileLogRow({
           ) : null}
         </div>
         {hidden('provider') ? null : (
-          <div className='relative z-10 max-w-[42%] shrink-0 overflow-hidden'>
+          // 单个编号只有悬停说明，点它要落到整行上；重试多次的按钮照常能点。
+          <div className='pointer-events-none relative z-10 max-w-[42%] shrink-0 overflow-hidden **:data-[slot=popover-trigger]:pointer-events-auto'>
             <ProviderCell
               row={row}
               onChainItemClick={(chainIndex, event, popoverTriggerEl) =>

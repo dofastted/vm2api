@@ -107,7 +107,7 @@ function SectionTitle({
   return (
     <div
       className={cn(
-        'mb-2 flex items-center gap-2 text-sm font-semibold text-muted-foreground',
+        'mb-2 flex items-center gap-2 text-sm font-semibold text-muted-foreground max-md:mb-3',
         className
       )}
     >

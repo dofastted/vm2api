@@ -99,7 +99,7 @@ function MetricCard({
       >
         <Icon className={cn('h-4 w-4', iconClass)} aria-hidden='true' />
       </div>
-      <div className='min-w-0 flex-1 overflow-hidden'>
+      <div className='min-w-0 flex-1 overflow-hidden max-md:overflow-x-clip max-md:overflow-y-visible'>
         <div className='flex items-center gap-1'>
           <span className='truncate text-xs text-muted-foreground'>
             {label}
