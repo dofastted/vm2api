@@ -26,7 +26,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, oneshot};
 use tracing::info;
 
-/// 64 MiB cap matches `scheduler-daemon` (supports 5k+ full route reloads over local UDS).
+/// 64 MiB cap (supports 5k+ full route reloads over local UDS).
 const INTERNAL_BODY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone)]
