@@ -16,6 +16,7 @@ import {
   type ChangelogEntry,
   type ReleaseStatus,
 } from '@/features/settings/queries'
+import { GeminiHostUpgradeNotice } from './gemini-host-upgrade-notice'
 
 const DEFAULT_UPGRADE_COMMAND =
   'curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade'
@@ -216,6 +217,11 @@ export function AboutPane() {
                 ) : null}
               </AlertDescription>
             </Alert>
+          ) : null}
+          {!updateRunning &&
+          (data?.upgrade?.state === 'succeeded' ||
+            data?.upgrade?.state === 'failed') ? (
+            <GeminiHostUpgradeNotice />
           ) : null}
           {data?.needs_wrap_cli_sync ? (
             <Alert>
