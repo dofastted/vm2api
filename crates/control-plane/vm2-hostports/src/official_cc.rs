@@ -1181,8 +1181,13 @@ pub(crate) fn official_cc_exec_user(vm: &Value, env: &SlotEnv) -> String {
     resolve_official_cc_exec_user(vm, env, uid, gid)
 }
 
-/// `buildOfficialCcResidentLaunch(...)` (`official-cc-bootstrap.mjs:399`).
-fn build_official_cc_resident_argv(project_root: &Path, vm: &Value, env: &SlotEnv) -> Vec<String> {
+/// `buildOfficialCcResidentLaunch(...)` (`official-cc-bootstrap.mjs:399`): the helper's arguments,
+/// [`RESIDENT_SUBCOMMAND`] then those of `docker`.
+pub(crate) fn build_official_cc_resident_argv(
+    project_root: &Path,
+    vm: &Value,
+    env: &SlotEnv,
+) -> Vec<String> {
     let vm_id = vm.get("id").and_then(Value::as_str).unwrap_or("");
     let (uid, gid) = official_cc_uid_gid(vm_id, env);
     let js_vm = from_serde(vm);
@@ -1201,7 +1206,8 @@ fn build_official_cc_resident_argv(project_root: &Path, vm: &Value, env: &SlotEn
     .bin;
     let tz = vm_timezone(vm);
     let locale = vm_locale(vm);
-    slot_exec_argv(
+    let mut args = vec![RESIDENT_SUBCOMMAND.to_owned()];
+    args.extend(slot_exec_argv(
         &js_vm,
         &wrap_official_cc_no_core_cmd(std::slice::from_ref(&bin)),
         &SlotExecOpts {
@@ -1212,7 +1218,8 @@ fn build_official_cc_resident_argv(project_root: &Path, vm: &Value, env: &SlotEn
             tty: true,
             detach: false,
         },
-    )
+    ));
+    args
 }
 
 /// `startOfficialCcResidentProcess(...)` (`official-cc-bootstrap.mjs:457`).
@@ -1234,7 +1241,6 @@ pub fn start_official_cc_resident_process(
     // `/proc/self/exe` stays this build even after the file under `bin/` has been replaced.
     let mut cmd = std::process::Command::new("/proc/self/exe");
     std::os::unix::process::CommandExt::arg0(&mut cmd, "kin-gateway")
-        .arg(RESIDENT_SUBCOMMAND)
         .args(&argv)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

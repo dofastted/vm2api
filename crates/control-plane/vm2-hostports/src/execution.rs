@@ -30,7 +30,6 @@ use vm2_slot::json_bridge::{from_serde, to_serde};
 use vm2_slot::lifecycle::kernel_switch::{
     KernelRestart, KernelSwitchRuntime, LayoutFailure, ReleaseOutcome,
 };
-use vm2_slot::naming::container_name;
 
 fn obj(v: &Value) -> JsObject {
     match from_serde(v) {
@@ -1175,27 +1174,27 @@ pub fn format_memory_limit(n: f64) -> Option<String> {
     })
 }
 
-/// A recorded pid can belong to another process after a restart, so match the helper script and
-/// the slot it was started for. An unreadable `/proc` entry counts as not ours.
-fn is_slot_helper(pid: libc::pid_t, script: &str, container: &str) -> bool {
-    let any_field = |file: &str, matches: &dyn Fn(&[u8]) -> bool| {
-        std::fs::read(format!("/proc/{pid}/{file}"))
-            .is_ok_and(|raw| raw.split(|b| *b == 0).any(matches))
-    };
-    let slot = format!("KIN_CONTAINER={container}");
-    any_field("cmdline", &|arg| arg.ends_with(script.as_bytes()))
-        && any_field("environ", &|var| var == slot.as_bytes())
+/// A recorded pid can belong to another process after a restart, so require the resident
+/// subcommand and this slot's container as whole arguments. An unreadable `/proc` entry counts as
+/// not ours.
+fn is_slot_helper(pid: libc::pid_t, container: &str) -> bool {
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let has = |want: &str| cmdline.split(|b| *b == 0).any(|arg| arg == want.as_bytes());
+    !container.is_empty() && has(crate::official_cc::RESIDENT_SUBCOMMAND) && has(container)
 }
 
 /// `stopHostPidFile(pidFile)`: TERM the recorded pid when it is still this slot's helper, remove
 /// the file.
-fn stop_host_pid_file(p: &std::path::Path, script: &str, container: &str) {
+fn stop_host_pid_file(p: &std::path::Path, vm: &Value) {
     let pid = std::fs::read_to_string(p)
         .ok()
         .and_then(|t| t.trim().parse::<f64>().ok())
         .filter(|n| n.is_finite() && *n > 1.0 && n.fract() == 0.0 && *n <= f64::from(i32::MAX));
     if let Some(pid) = pid.map(|n| n as libc::pid_t)
-        && is_slot_helper(pid, script, container)
+        && is_slot_helper(
+            pid,
+            &vm2_slot::slot_exec::slot_exec_container(&from_serde(vm)),
+        )
     {
         // SAFETY: TERM to the helper pid verified above (Node `process.kill`).
         unsafe { libc::kill(pid, libc::SIGTERM) };
@@ -1336,8 +1335,7 @@ impl vm2_slot::official_cc::OfficialCcExec for HostOfficialCc {
                         .join(&id)
                         .join("run")
                         .join(format!("official-cc-{name}.pid")),
-                    &format!("official-cc-{name}.py"),
-                    &container_name(&id),
+                    &v,
                 );
             }
             // `stopOfficialCcLeftovers(vmId)` — Node passes only the id here (`{ id }`).
@@ -1742,16 +1740,18 @@ impl KernelExecution for HostKernelExecution {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::stop_host_pid_file;
+    use crate::official_cc::build_official_cc_resident_argv;
+    use serde_json::{Value, json};
     use std::io::Read as _;
     use std::os::unix::process::ExitStatusExt as _;
     use std::process::{Child, Command, Stdio};
 
-    /// A process blocked on stdin whose argv[0] slot and environment are chosen by the caller.
-    /// Returns once it has printed, so `/proc` already describes the new program.
-    fn process(argv0: &str, container: &str) -> Child {
+    /// A process blocked on stdin that carries `args` on its command line. Returns once it has
+    /// printed, so `/proc` already describes the new program.
+    fn process(args: &[String]) -> Child {
         let mut child = Command::new("sh")
-            .args(["-c", "echo; read line", argv0])
-            .env("KIN_CONTAINER", container)
+            .args(["-c", "echo; read line", "kin-gateway"])
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -1771,26 +1771,33 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kin-pidfile-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("official-cc-resident.pid");
-        let script = "official-cc-resident.py";
-        let stop = |child: &Child| {
+        let env = vm2_slot::env::SlotEnv::default();
+        let launch = |vm: &Value| build_official_cc_resident_argv(&dir, vm, &env);
+        let terminated = |args: &[String], vm: &Value| {
+            let mut child = process(args);
             std::fs::write(&file, child.id().to_string()).unwrap();
-            stop_host_pid_file(&file, script, "kin-a");
+            stop_host_pid_file(&file, vm);
             assert!(!file.exists());
+            // Ours is SIGKILL; a TERM from the call above comes first and is what gets reported.
+            child.kill().unwrap();
+            child.wait().unwrap().signal() == Some(libc::SIGTERM)
         };
 
-        for (argv0, container) in [("unrelated", "kin-a"), (script, "kin-b")] {
-            let mut other = process(argv0, container);
-            stop(&other);
-            // SIGKILL reports 9; a TERM from the call above would have won and reported 15.
-            other.kill().unwrap();
-            let signal = other.wait().unwrap().signal();
-            assert_eq!(signal, Some(libc::SIGKILL), "{argv0} {container}");
+        let one = json!({ "id": "vm-1" });
+        let ten = json!({ "id": "vm-10" });
+        assert!(!terminated(&["unrelated".to_owned()], &one));
+        // Names the container without being the helper: the `docker exec` the helper runs.
+        assert!(!terminated(&launch(&one)[1..], &one));
+        assert!(!terminated(&launch(&ten), &one));
+        assert!(!terminated(&launch(&one), &ten));
+        for vm in [
+            one,
+            ten,
+            json!({ "id": "vm-1", "runtime": { "type": "kvm" } }),
+            json!({ "id": "vm-1", "runtime": { "container": "custom-slot" } }),
+        ] {
+            assert!(terminated(&launch(&vm), &vm), "{vm}");
         }
-
-        let mut own = process(script, "kin-a");
-        stop(&own);
-        own.kill().unwrap();
-        assert_eq!(own.wait().unwrap().signal(), Some(libc::SIGTERM));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
