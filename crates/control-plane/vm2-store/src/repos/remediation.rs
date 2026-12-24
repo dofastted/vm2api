@@ -133,6 +133,18 @@ impl OutboxRow {
     }
 }
 
+#[derive(Clone, Debug, Copy, PartialEq, Eq, Default)]
+pub struct ClaudeRemediationOutcome {
+    pub account_changed: bool,
+    pub vm_changed: bool,
+}
+
+impl ClaudeRemediationOutcome {
+    pub fn any_changed(self) -> bool {
+        self.account_changed || self.vm_changed
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ClaudeHealthCandidate {
     pub account_id: String,
@@ -140,6 +152,7 @@ pub struct ClaudeHealthCandidate {
     pub email: Option<String>,
     pub status: String,
     pub schedulable: bool,
+    pub vm_schedulable: bool,
     pub vm_origin: Option<String>,
     pub pool_name: String,
     pub health_node_id: String,
@@ -427,7 +440,8 @@ impl RemediationRepo {
         Ok(())
     }
 
-    /// Query active/schedulable Claude accounts that have Class-A or Class-B terminal health states.
+    /// Query active/schedulable Claude accounts (or linked VMs that are still schedulable)
+    /// that have Class-A or Class-B terminal health states.
     pub async fn list_claude_terminal_candidates(&self) -> Result<Vec<ClaudeHealthCandidate>> {
         let c = self.store.db().hot().await?;
         let rows = c
@@ -438,6 +452,7 @@ impl RemediationRepo {
                         a.email,
                         a.status,
                         a.schedulable,
+                        COALESCE(v.schedulable, 0) AS vm_schedulable,
                         v.origin AS vm_origin,
                         COALESCE((
                             SELECT sp.name
@@ -462,9 +477,9 @@ impl RemediationRepo {
                    AND COALESCE(a.platform, 'claude') IN ('claude', 'anthropic')
                    AND h.code = ANY($1)
                    AND (
-                       (h.code = ANY($2) AND (a.status != 'disabled' OR a.schedulable != 0))
+                       (h.code = ANY($2) AND (a.status != 'disabled' OR a.schedulable != 0 OR COALESCE(v.schedulable, 0) != 0))
                        OR
-                       (h.code = ANY($3) AND a.schedulable != 0)
+                       (h.code = ANY($3) AND (a.schedulable != 0 OR COALESCE(v.schedulable, 0) != 0))
                    )
                  ORDER BY a.id,
                           CASE WHEN h.code IN ('account_banned', 'credential_revoked') THEN 0 ELSE 1 END,
@@ -480,6 +495,7 @@ impl RemediationRepo {
                 email: r.get("email"),
                 status: r.get("status"),
                 schedulable: r.get::<_, i32>("schedulable") != 0,
+                vm_schedulable: r.get::<_, i32>("vm_schedulable") != 0,
                 vm_origin: r.get("vm_origin"),
                 pool_name: r.get("pool_name"),
                 health_node_id: r.get("health_node_id"),
@@ -531,16 +547,18 @@ impl RemediationRepo {
             .collect())
     }
 
-    /// Reconcile a Claude `accounts` row for Class A (`status='disabled', schedulable=0`)
-    /// or Class B (`schedulable=0`, preserving credentials and status).
+    /// Reconcile a Claude `accounts` row (and its linked `vms` row, if any) for
+    /// Class A (`status='disabled', schedulable=0`, `vms.schedulable=0`)
+    /// or Class B (`schedulable=0`, `vms.schedulable=0`, preserving credentials and status).
     pub async fn apply_claude_account_remediation(
         &self,
         account_id: &str,
+        vm_id: Option<&str>,
         severity_class: &str,
-    ) -> Result<Committed<bool>> {
+    ) -> Result<Committed<ClaudeRemediationOutcome>> {
         let c = self.store.db().write().await?;
         let now = self.store.now_iso();
-        let n = if severity_class == "A" {
+        let acc_rows = if severity_class == "A" {
             c.execute(
                 "UPDATE accounts
                  SET status = 'disabled', schedulable = 0, updated_at = $2
@@ -557,22 +575,75 @@ impl RemediationRepo {
             )
             .await?
         };
-        Ok(committed_if(n > 0, n > 0, &["accounts"]))
+        let vm_rows = if let Some(vid) = vm_id.map(str::trim).filter(|v| !v.is_empty()) {
+            c.execute(
+                "UPDATE vms
+                 SET schedulable = 0, updated_at = $2
+                 WHERE id = $1 AND schedulable != 0",
+                &[&vid, &now],
+            )
+            .await?
+        } else {
+            0
+        };
+        let outcome = ClaudeRemediationOutcome {
+            account_changed: acc_rows > 0,
+            vm_changed: vm_rows > 0,
+        };
+        let tables: &[&str] = if outcome.vm_changed {
+            &["accounts", "vms"]
+        } else {
+            &["accounts"]
+        };
+        Ok(committed_if(outcome, outcome.any_changed(), tables))
     }
 
-    /// Re-enable a Claude account (`status='active', schedulable=1`) by `id` or `vm_id`.
-    pub async fn recover_claude_account(&self, node_id: &str) -> Result<Committed<bool>> {
+    /// Re-enable a Claude account (`status='active', schedulable=1`) and its linked VM
+    /// (`vms.schedulable=1`) by `id` or `vm_id`.
+    pub async fn recover_claude_account(
+        &self,
+        node_id: &str,
+    ) -> Result<Committed<ClaudeRemediationOutcome>> {
         let c = self.store.db().write().await?;
         let now = self.store.now_iso();
-        let n = c
+        let acc_rows = c
             .execute(
                 "UPDATE accounts
                  SET status = 'active', schedulable = 1, updated_at = $2
                  WHERE (id = $1 OR vm_id = $1) AND deleted_at IS NULL",
                 &[&node_id, &now],
             )
+            .await?
+        ;
+        let vm_rows = c
+            .execute(
+                "UPDATE vms
+                 SET schedulable = 1, updated_at = $2
+                 WHERE (
+                     id = $1
+                     OR id IN (
+                         SELECT vm_id
+                         FROM accounts
+                         WHERE id = $1
+                           AND vm_id IS NOT NULL
+                           AND vm_id != ''
+                           AND deleted_at IS NULL
+                     )
+                 )
+                   AND schedulable = 0",
+                &[&node_id, &now],
+            )
             .await?;
-        Ok(committed_if(n > 0, n > 0, &["accounts"]))
+        let outcome = ClaudeRemediationOutcome {
+            account_changed: acc_rows > 0,
+            vm_changed: vm_rows > 0,
+        };
+        let tables: &[&str] = if outcome.vm_changed {
+            &["accounts", "vms"]
+        } else {
+            &["accounts"]
+        };
+        Ok(committed_if(outcome, outcome.any_changed(), tables))
     }
 
     /// Delete `scheduler_credential_health_states` rows for a node upon recovery.
@@ -790,6 +861,21 @@ mod tests {
         assert_eq!(classify_severity("account_ineligible"), Some("B"));
         assert_eq!(classify_severity("rate_limited"), None);
         assert_eq!(classify_severity("unknown"), None);
+    }
+
+    #[test]
+    fn claude_remediation_outcome_tracks_account_and_vm_changes() {
+        assert!(!ClaudeRemediationOutcome::default().any_changed());
+        assert!(ClaudeRemediationOutcome {
+            account_changed: true,
+            vm_changed: false,
+        }
+        .any_changed());
+        assert!(ClaudeRemediationOutcome {
+            account_changed: false,
+            vm_changed: true,
+        }
+        .any_changed());
     }
 
     #[test]

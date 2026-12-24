@@ -101,6 +101,29 @@ pub fn mask_email(raw: &str) -> String {
     format!("{prefix}***@{domain}")
 }
 
+/// Returns true when a supplier tag entry represents a platform-owned pool/group
+/// (e.g. `supplier_id = "platform-self"` / `"platform-zero"` / `"__platform__"`)
+/// rather than an external third-party supplier.
+pub fn is_platform_owned_tag(supplier_id: Option<&str>, supplier_name: Option<&str>) -> bool {
+    if let Some(sid) = supplier_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = sid.to_ascii_lowercase();
+        if lower == "__platform__"
+            || lower == "platform"
+            || lower.starts_with("platform-")
+            || lower.starts_with("platform_")
+        {
+            return true;
+        }
+        return false;
+    }
+    if let Some(sname) = supplier_name.map(str::trim).filter(|s| !s.is_empty()) {
+        if sname.starts_with("平台自有") {
+            return true;
+        }
+    }
+    false
+}
+
 /// Resolve account ownership from `vms.origin` and `settings['afo_supplier_tags']`.
 pub fn resolve_ownership(
     platform: &str,
@@ -142,8 +165,14 @@ pub fn resolve_ownership(
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
                 if sid.is_some() || sname.is_some() {
+                    let ownership_type = if is_platform_owned_tag(sid.as_deref(), sname.as_deref())
+                    {
+                        "owned"
+                    } else {
+                        "supplier"
+                    };
                     return OwnershipInfo {
-                        ownership_type: "supplier".into(),
+                        ownership_type: ownership_type.into(),
                         supplier_id: sid,
                         supplier_name: sname,
                     };
@@ -498,14 +527,17 @@ impl RemediationRuntime {
             let committed = self
                 .store
                 .remediation()
-                .apply_claude_account_remediation(&cand.account_id, sev)
+                .apply_claude_account_remediation(&cand.account_id, cand.vm_id.as_deref(), sev)
                 .await
                 .map_err(|e| format!("apply_claude_account_remediation: {e}"))?;
-            let changed = *committed.value();
-            if changed {
+            let outcome = *committed.value();
+            if outcome.any_changed() {
                 committed.publish(self.store.cache().as_ref());
                 mutated_topology = true;
-            } else if self
+            }
+            // Avoid duplicate remediation actions/alerts when we only reconciled a lagging
+            // `vms.schedulable` flag for a node that already has an open action of this class.
+            if self
                 .store
                 .remediation()
                 .has_open_action_for_node("account", &cand.account_id, sev)
@@ -514,11 +546,14 @@ impl RemediationRuntime {
             {
                 continue;
             }
-            let actions_taken: Vec<String> = if sev == "A" {
+            let mut actions_taken: Vec<String> = if sev == "A" {
                 vec!["status=disabled".into(), "schedulable=0".into()]
             } else {
                 vec!["schedulable=0".into()]
             };
+            if outcome.vm_changed {
+                actions_taken.push("vm_schedulable=0".into());
+            }
             let email_masked = mask_email(cand.email.as_deref().unwrap_or(""));
             let ownership = resolve_ownership(
                 "claude",
@@ -1242,7 +1277,8 @@ impl RemediationRecoveryHook for RemediationRuntime {
                 .recover_claude_account(&canonical_node_id)
                 .await
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
-            reenabled = *committed.value();
+            let outcome = *committed.value();
+            reenabled = outcome.any_changed();
             committed.publish(self.store.cache().as_ref());
 
             // Clear `scheduler_credential_health_states` for all related Claude ids across both node_types.
@@ -1296,7 +1332,15 @@ impl RemediationRecoveryHook for RemediationRuntime {
                 }
             }
             resolved_actions = total_resolved;
-            actions_taken = vec!["status=active".into(), "schedulable=1".into()];
+            actions_taken = if outcome.vm_changed {
+                vec![
+                    "status=active".into(),
+                    "schedulable=1".into(),
+                    "vm_schedulable=1".into(),
+                ]
+            } else {
+                vec!["status=active".into(), "schedulable=1".into()]
+            };
 
             let wm = self
                 .store
@@ -1493,6 +1537,31 @@ mod tests {
         assert_eq!(own4.ownership_type, "owned");
         assert_eq!(own4.supplier_id, None);
         assert_eq!(own4.supplier_name, None);
+
+        // Platform-owned tag prefixes must resolve as `owned` while retaining tag labels.
+        let platform_tags = json!({
+            "vm:cf-self": { "supplier_id": "platform-self", "supplier_name": "平台自有" },
+            "vm:cf-zero": { "supplier_id": "platform-zero", "supplier_name": "平台自有-零注入" },
+            "vm:cf-dunder": { "supplier_id": "__platform__", "supplier_name": "Platform" },
+            "vm:cf-name-only": { "supplier_name": "平台自有-测试" }
+        });
+        let p_self = resolve_ownership("claude", "acc-5", Some("cf-self"), Some("platform"), &platform_tags);
+        assert_eq!(p_self.ownership_type, "owned");
+        assert_eq!(p_self.supplier_id.as_deref(), Some("platform-self"));
+        assert_eq!(p_self.supplier_name.as_deref(), Some("平台自有"));
+
+        let p_zero = resolve_ownership("claude", "acc-6", Some("cf-zero"), Some("platform"), &platform_tags);
+        assert_eq!(p_zero.ownership_type, "owned");
+        assert_eq!(p_zero.supplier_id.as_deref(), Some("platform-zero"));
+        assert_eq!(p_zero.supplier_name.as_deref(), Some("平台自有-零注入"));
+
+        let p_dunder = resolve_ownership("claude", "acc-7", Some("cf-dunder"), None, &platform_tags);
+        assert_eq!(p_dunder.ownership_type, "owned");
+        assert_eq!(p_dunder.supplier_id.as_deref(), Some("__platform__"));
+
+        let p_name = resolve_ownership("claude", "acc-8", Some("cf-name-only"), None, &platform_tags);
+        assert_eq!(p_name.ownership_type, "owned");
+        assert_eq!(p_name.supplier_name.as_deref(), Some("平台自有-测试"));
     }
 
     #[test]
