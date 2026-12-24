@@ -285,7 +285,8 @@ describe('parseGeminiAccountImportData & parseGeminiAccountImportText', () => {
     expect(result.format).toBe('sub2api')
     expect(result.skippedNonGemini).toBe(1)
     expect(result.skippedInvalid).toBe(0)
-    expect(result.accounts).toHaveLength(4)
+    expect(result.skippedApiKey).toBe(1)
+    expect(result.accounts).toHaveLength(3)
     expect(result.accounts[0]).toMatchObject({
       kind: 'oauth',
       hasRefreshToken: true,
@@ -318,12 +319,19 @@ describe('parseGeminiAccountImportData & parseGeminiAccountImportText', () => {
         refresh_token: '1//06sub-rt-only',
       },
     })
-    expect(result.accounts[3]).toMatchObject({
-      kind: 'api_key',
+  })
+
+  test.each([
+    {
       platform: 'gemini',
-      suggestedName: 'gem-key',
-      api_key: 'AIzaSyA12345678901234567890abcdef',
-    })
+      type: 'apikey',
+      credentials: { api_key: 'AIzaSyA12345678901234567890abcdef' },
+    },
+    { platform: 'gemini', api_key: 'AIzaSyA12345678901234567890abcdef' },
+  ])('refuses a file that only holds a Gemini API key', (doc) => {
+    expect(() => parseGeminiAccountImportData(doc)).toThrow(
+      'Gemini API Key 环境已下线，请改用 API 渠道'
+    )
   })
 
   test('parses sub2api single account JSON and API-enveloped export', () => {

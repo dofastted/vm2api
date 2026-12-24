@@ -51,8 +51,6 @@ static LEGACY_AUTO_VM_ID: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("legacy auto id")
 });
-static GEMINI_API_KEY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^AIza[0-9A-Za-z_-]{16,128}$").expect("api key"));
 static SAFE_SYSFILE_BASENAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9._-]+$").expect("sysfile name"));
 
@@ -906,6 +904,13 @@ fn parse_environment(raw: Option<&Value>) -> Result<Option<Value>, PkgError> {
     Ok((!out.is_empty()).then_some(Value::Object(out)))
 }
 
+fn api_key_retired<T>() -> Result<T, PkgError> {
+    fail(
+        "gemini_api_key_retired",
+        "Gemini API Key 环境已下线，请改用 API 渠道（协议选 Gemini）",
+    )
+}
+
 /// `parseGeminiCredential(raw, expectedMethod, accountMeta)`.
 fn parse_credential(
     raw: Option<&Value>,
@@ -935,32 +940,17 @@ fn parse_credential(
         }))
     };
     let method = clean_text(method_src.as_ref(), 16).to_lowercase();
-    if method != "oauth" && method != "api_key" {
-        return fail(
-            "invalid_package",
-            "Gemini auth_method 必须是 oauth 或 api_key",
-        );
+    if method == "api_key" {
+        return api_key_retired();
+    }
+    if method != "oauth" {
+        return fail("invalid_package", "Gemini auth_method 必须是 oauth");
     }
     if !expected.is_empty() && method != expected {
         return fail(
             "credential_kind_mismatch",
             "Gemini 凭证类型与 vm.auth_method 不一致",
         );
-    }
-    if method == "api_key" {
-        let key = r
-            .get("api_key")
-            .and_then(Value::as_str)
-            .map(|s| trim(s).to_owned())
-            .unwrap_or_default();
-        if !GEMINI_API_KEY.is_match(&key) {
-            return fail("gemini_invalid_api_key", "请提供有效格式的 Gemini API Key");
-        }
-        let mut m = Map::new();
-        m.insert("platform".into(), Value::from("gemini"));
-        m.insert("auth_method".into(), Value::from("api_key"));
-        m.insert("api_key".into(), Value::from(key));
-        return Ok(Some(Value::Object(m)));
     }
     let data = plain(r.get("data"))
         .or_else(|| plain(r.get("credential")))
@@ -1070,8 +1060,11 @@ pub fn parse_gemini_package(
     .cloned()
     .unwrap_or_else(|| Value::from("oauth"));
     let method = clean_text(Some(&method_src), 16).to_lowercase();
-    if method != "oauth" && method != "api_key" {
-        return fail("invalid_package", "vm.auth_method 必须是 oauth 或 api_key");
+    if method == "api_key" {
+        return api_key_retired();
+    }
+    if method != "oauth" {
+        return fail("invalid_package", "vm.auth_method 必须是 oauth");
     }
     let mut max_conc = Value::Null;
     if let Some(v) = vm.get("max_concurrency").filter(|v| !v.is_null()) {

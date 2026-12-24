@@ -961,6 +961,9 @@ impl GeminiPanel {
                 .and_then(|m| m.normalize_effort(&raw_effort))
         };
         let raw = self.deps.host.call("get", id_payload(id)).await?;
+        if raw.get("auth_method").and_then(Value::as_str) == Some("api_key") {
+            return Err(PanelError::host("gemini_api_key_retired", 400));
+        }
         let bare = crate::envview::EnvViewInput {
             id: Some(id),
             ..crate::envview::EnvViewInput::bare(
