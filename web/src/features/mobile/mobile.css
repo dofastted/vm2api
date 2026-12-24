@@ -1020,6 +1020,7 @@
   padding: 0 20px 20px;
 }
 .m-vm .ve-body > .lead {
+  padding-top: 8px;
   padding-bottom: 10px;
   border-bottom: 1px solid var(--hairline);
 }

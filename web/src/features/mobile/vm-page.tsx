@@ -115,6 +115,8 @@ export function MobileVmPage({ platform }: { platform?: VmPlatform }) {
     () => filterVms(scoped, q, filter, kind),
     [scoped, q, filter, kind]
   )
+  // Google 清单独立加载，先到就先显示；和电脑版一致。
+  const showGoogleFirst = kind === 'all' && list.some((vm) => vm.gemini)
   const rows = useMemo(
     () => (board ? [] : groupSlots(list, pin).flatMap((group) => group.vms)),
     [board, list, pin]
@@ -273,8 +275,14 @@ export function MobileVmPage({ platform }: { platform?: VmPlatform }) {
         </button>
       </HeaderActions>
       <QueryGate
-        loading={vmsQ.isLoading}
-        error={vmsQ.error}
+        loading={
+          kind === 'gemini'
+            ? gemini.isLoading
+            : vmsQ.isLoading && !showGoogleFirst
+        }
+        error={kind === 'gemini' || showGoogleFirst ? null : vmsQ.error}
+        staleError={showGoogleFirst ? vmsQ.error : null}
+        isPlaceholderData={showGoogleFirst && vmsQ.isLoading}
         onRetry={() => void vmsQ.refetch()}
         skeleton={<VmListSkeleton />}
       >
