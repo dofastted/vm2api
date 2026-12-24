@@ -208,7 +208,7 @@ async fn scenario(topology: u8) {
     cmd.args(["--ignored", "--exact", TEST, "--nocapture"])
         .env(PEER, port(&server).to_string())
         .env(PREFIX, &prefix)
-        .env("TEST_PG_URL", &pg.url);
+        .env("VM2API_TEST_PG_URL", &pg.url);
     for (k, v) in [
         ("VM2API_TEST_REDIS_URL", &primary),
         ("VM2API_TEST_REDIS_STATE_URL", &state),

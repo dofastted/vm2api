@@ -1048,14 +1048,7 @@ mod phase3_risk_pg_tests {
     use vm2_panel::store::{PgSessions, PgSettings, PgUsers};
     use vm2_panel::{Env as PanelEnv, PanelConfig, PanelStateBuilder};
 
-    fn test_pg_url() -> Option<String> {
-        ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        })
-    }
+    use gateway_store::test_pg_url;
 
     async fn call_panel(
         app: &axum::Router,

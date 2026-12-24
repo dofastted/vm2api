@@ -380,10 +380,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("kin-gw-wired-rt-test-{}", std::process::id()));
         let data_dir = tmp.join("data");
         let _ = std::fs::create_dir_all(&data_dir);
-        let db_url = std::env::var("TEST_PG_URL")
-            .or_else(|_| std::env::var("VM2API_TEST_PG_URL"))
-            .ok()
-            .filter(|v| !v.trim().is_empty())
+        let db_url = gateway_store::test_pg_url()
             .unwrap_or_else(|| "postgresql://vm2api:test@127.0.0.1:1/vm2api".to_owned());
         let cfg = GatewayConfig {
             project_root: tmp.clone(),
