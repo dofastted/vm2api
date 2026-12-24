@@ -4104,6 +4104,12 @@ pub(crate) mod tests {
         assert!(egress.proxy_required);
         assert!(rt.require_slot_proxy(&vm, &json!({})).unwrap() == egress.proxy_url);
         assert!(rt.egress_view(&vm) == slot.egress);
+        let spec = rt
+            .codex_supervisor
+            .build_shared_account_spec(&vm, &json!({}))
+            .unwrap();
+        assert_eq!(spec["proxy_required"], true);
+        assert!(spec["proxy_url"] == egress.proxy_url);
 
         // The endpoint is directly reachable, but SSH rejects this CONNECT. The single
         // success response must still be available for the subsequent node-routed POST.
