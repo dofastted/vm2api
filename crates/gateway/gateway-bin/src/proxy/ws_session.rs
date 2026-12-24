@@ -1061,37 +1061,44 @@ async fn run_responses_ws_session(
                                 .iter()
                                 .all(|e| e.reason == scheduler_proto::ExcludeReason::ModelUnsupported)
                 );
-                let is_queue_full = matches!(
-                    &sched_err,
-                    scheduler_proto::ScheduleError::PoolQueueFull { .. }
-                );
-                let (status, err_type, code_str) = if is_model_unsupported {
-                    (404u16, "invalid_request_error", "model_not_found")
-                } else if is_queue_full {
-                    (429u16, "overloaded_error", "pool_capacity_exhausted")
-                } else {
-                    let st = sched_err.http_status_code();
-                    let ty = match st {
-                        429 => "rate_limit_error",
-                        403 => "permission_error",
-                        400 | 422 => "invalid_request_error",
-                        _ => "api_error",
-                    };
-                    (st, ty, sched_err.code().as_str())
-                };
-                let details = sched_err
-                    .retry_after_sec()
-                    .or_else(|| is_queue_full.then_some(1))
-                    .map(|sec| json!({ "retry_after_sec": sec }));
-                let err_frame = ws_error_frame(
-                    status,
-                    err_type,
-                    code_str,
-                    sched_err.to_string(),
-                    None,
-                    details,
-                    None,
-                );
+                let err_frame =
+                    if let Some(sec) = gateway_upstream::schedule_busy_retry_after(&sched_err) {
+                        ws_error_frame(
+                            429,
+                            "rate_limit_error",
+                            "pool_overloaded",
+                            gateway_upstream::CLIENT_POOL_BUSY_MESSAGE.to_owned(),
+                            None,
+                            Some(json!({ "retry_after_sec": sec })),
+                            None,
+                        )
+                    } else {
+                        let (status, err_type, code_str) = if is_model_unsupported {
+                            (404u16, "invalid_request_error", "model_not_found")
+                        } else {
+                            let st = sched_err.http_status_code();
+                            let ty = match st {
+                                429 => "rate_limit_error",
+                                403 => "permission_error",
+                                400 | 422 => "invalid_request_error",
+                                _ => "api_error",
+                            };
+                            (st, ty, sched_err.code().as_str())
+                        };
+                        let details = sched_err
+                            .retry_after_sec()
+                            .map(|sec| json!({ "retry_after_sec": sec }));
+                        ws_error_frame(
+                            status,
+                            err_type,
+                            code_str,
+                            sched_err.to_string(),
+                            None,
+                            details,
+                            None,
+                        )
+                    }
+                    .to_string();
                 if socket
                     .send(WsMessage::Text(err_frame.into()))
                     .await
