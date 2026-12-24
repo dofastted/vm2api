@@ -315,6 +315,15 @@ resolve_sqlite_path() {
   echo "$(resolve_host_data_dir)/kin.db"
 }
 
+resolve_host_pg_module() {
+  local rel="$1"
+  if [ -f "${INSTALL_DIR}/legacy/node/src/lib/db/pg/${rel}" ]; then
+    printf '%s\n' "${INSTALL_DIR}/legacy/node/src/lib/db/pg/${rel}"
+  else
+    printf '%s\n' "${INSTALL_DIR}/src/lib/db/pg/${rel}"
+  fi
+}
+
 stop_control_plane() {
   local mode="$1" bg_active="$2"
   if [ "$mode" = "systemd" ]; then
@@ -570,6 +579,19 @@ show_status() {
   echo "部署模式:   ${mode}${bg_active:+ (bluegreen:${bg_active})}"
   echo "DB 驱动:    ${driver:-auto}"
   echo "SQLite 文件: ${sqlite_file} ($([ -f "$sqlite_file" ] && ls -lh "$sqlite_file" | awk '{print $5}' || echo '不存在'))"
+  echo "宿主依赖:   psql=$(command -v psql >/dev/null 2>&1 && echo ok || echo missing) pg_dump=$(command -v pg_dump >/dev/null 2>&1 && echo ok || echo missing) docker=$(command -v docker >/dev/null 2>&1 && echo ok || echo missing) node=$(command -v node >/dev/null 2>&1 && node -v || echo missing)"
+  local status_sync status_pool
+  status_sync="$(resolve_host_pg_module pg-sync-db.mjs)"
+  status_pool="$(resolve_host_pg_module pg-pool.mjs)"
+  if [ -f "$status_sync" ]; then
+    if grep -q 'PG_SYNC_PROTOCOL_ERROR' "$status_sync" 2>/dev/null; then
+      echo "PG 同步桥:  safe (已含 #1905 RPC 关联与虚假唤醒修复)"
+    else
+      echo "PG 同步桥:  UNSAFE (缺少 #1905 修复，请立即升级控制面至 >= v1.4.227)"
+    fi
+  elif [ -f "$status_pool" ]; then
+    echo "PG 驱动:    native-async (纯异步 PG18 运行时)"
+  fi
   if [ -f "$SYSTEMD_DROPIN_FILE" ]; then
     echo "Systemd PG: ${SYSTEMD_DROPIN_FILE} (已启用${SYSTEMD_PG_ENV_FILE:+, env=${SYSTEMD_PG_ENV_FILE}})"
   fi
