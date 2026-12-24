@@ -179,6 +179,7 @@ export function VmSchedulingBlock({
     : vm.quota_policy
   const quotaOverride = vm.quota_override || {}
   const level = Number(vm.schedule_level)
+  const hasLevel = Number.isInteger(level) && level >= 1 && level <= 10
   const canEdit = useVmPerms().admin
   const qc = useQueryClient()
 
@@ -457,29 +458,25 @@ export function VmSchedulingBlock({
               )
             })}
       </div>
-      {Number.isInteger(level) && level >= 1 && level <= 10 ? (
+      {hasLevel || vm.pools?.length || canEdit ? (
         <div className='flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2 text-[11px]'>
-          <div className='flex flex-wrap items-center gap-1.5'>
-            <span className='text-muted-foreground'>权重模式</span>
-            <WeightTierBadge
-              tier={level}
-              mode={vm.schedule_level_mode === 'manual' ? 'manual' : 'auto'}
-            />
-          </div>
+          {hasLevel ? (
+            <div className='flex flex-wrap items-center gap-1.5'>
+              <span className='text-muted-foreground'>权重模式</span>
+              <WeightTierBadge
+                tier={level}
+                mode={vm.schedule_level_mode === 'manual' ? 'manual' : 'auto'}
+              />
+            </div>
+          ) : (
+            <span className='text-muted-foreground'>所属分组池</span>
+          )}
           <div className='flex flex-wrap items-center gap-2'>
             <NodePoolBadges pools={vm.pools} maxVisible={3} />
-            <VmPoolMembershipEditor vm={vm} permsAdmin={canEdit} />
+            {canEdit ? <VmPoolMembershipEditor key={vm.id} vm={vm} /> : null}
           </div>
         </div>
-      ) : (
-        <div className='flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2 text-[11px]'>
-          <span className='text-muted-foreground'>所属分组池</span>
-          <div className='flex flex-wrap items-center gap-2'>
-            <NodePoolBadges pools={vm.pools} maxVisible={3} />
-            <VmPoolMembershipEditor vm={vm} permsAdmin={canEdit} />
-          </div>
-        </div>
-      )}
+      ) : null}
     </div>
   )
 }

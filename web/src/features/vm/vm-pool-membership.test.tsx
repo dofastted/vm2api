@@ -1,69 +1,18 @@
-import { createElement } from 'react'
-import type { ReactNode } from 'react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { SchedulerPool, SchedulerPoolMember } from '@/types/panel-pools'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import {
-  buildMembershipMap,
-  VmPoolMembershipEditor,
-} from './vm-pool-membership'
+import { api } from '@/lib/api'
+import { membershipRows, saveMemberships } from './vm-pool-changes'
+import { VmSchedulingBlock } from './vm-scheduling'
 
-const mocks = vi.hoisted(() => ({
-  poolsData: [] as SchedulerPool[],
-  queryEnabled: undefined as unknown,
-  lastMutation: null as {
-    mutationFn: (changes: unknown) => Promise<unknown>
-  } | null,
+vi.mock('@/lib/api', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/api')>()),
+  api: vi.fn(),
 }))
-
-vi.mock('@tanstack/react-query', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@tanstack/react-query')>()
-  return {
-    ...actual,
-    useQueryClient: () => ({
-      invalidateQueries: vi.fn().mockResolvedValue(undefined),
-    }),
-    useMutation: (options: {
-      mutationFn: (changes: unknown) => Promise<unknown>
-    }) => {
-      mocks.lastMutation = options
-      return { isPending: false, mutate: vi.fn() }
-    },
-    useQuery: (options: { enabled?: boolean }) => {
-      mocks.queryEnabled = options?.enabled
-      return {
-        data: mocks.poolsData,
-        isLoading: false,
-        isError: false,
-        error: null,
-      }
-    },
-  } as never
-})
-
-vi.mock('sonner', () => ({
-  toast: { success: vi.fn(), error: vi.fn() },
-}))
-
-vi.mock('@/features/pools/api', () => ({
-  replacePoolMembers: vi.fn(),
-}))
-
-// Dialog 在 vitest 环境里依赖 pointer 事件，直接摊平渲染（只验证内容）。
-vi.mock('@/components/ui/dialog', () => ({
-  Dialog: ({ open, children }: { open: boolean; children: ReactNode }) =>
-    open ? createElement('div', null, children) : null,
-  DialogContent: ({ children }: { children: ReactNode }) =>
-    createElement('div', null, children),
-  DialogHeader: ({ children }: { children: ReactNode }) =>
-    createElement('div', null, children),
-  DialogTitle: ({ children }: { children: ReactNode }) =>
-    createElement('div', null, children),
-  DialogDescription: ({ children }: { children: ReactNode }) =>
-    createElement('div', null, children),
-  DialogFooter: ({ children }: { children: ReactNode }) =>
-    createElement('div', null, children),
-}))
+const request = vi.mocked(api)
+const vm = { id: 'vm-01', platform: 'openai' } as const
+const warn = vi.fn()
 
 function member(
   nodeType: string,
@@ -123,55 +72,148 @@ function pool(id: string, over: Partial<SchedulerPool> = {}): SchedulerPool {
 }
 
 beforeEach(() => {
-  mocks.poolsData = []
+  request.mockReset()
+  warn.mockReset()
 })
 
-describe('buildMembershipMap', () => {
-  it('indexes enabled memberships only, keyed by pool id', () => {
-    const pools = [
-      pool('p1', { members: [member('codex_vm', 'vm-01')] }),
+describe('分组池归属', () => {
+  it('管理员在空池和已有等级时均有一个入口，租户不可编辑', () => {
+    for (const role of ['admin', 'tenant']) {
+      const client = new QueryClient()
+      client.setQueryData(['panel', 'me'], { role })
+      for (const schedule_level of [undefined, 5]) {
+        const html = renderToStaticMarkup(
+          <QueryClientProvider client={client}>
+            <VmSchedulingBlock vm={{ ...vm, schedule_level }} />
+          </QueryClientProvider>
+        )
+        expect(html.match(/分配分组池/g) ?? []).toHaveLength(
+          role === 'admin' ? 1 : 0
+        )
+      }
+    }
+  })
+  it('冷启动和后台刷新不把未操作的成员算作移出，按节点类型和池范围过滤', () => {
+    const edits = new Map<string, boolean>()
+    expect(membershipRows(vm, [], edits)).toEqual([])
+    const all = [
+      pool('p1', { members: [member('codex_vm', vm.id)] }),
       pool('p2', {
-        members: [member('codex_vm', 'vm-01', { enabled: false })],
+        provider_scope: 'mixed',
+        members: [member('claude_vm', vm.id)],
       }),
-      pool('p3', { members: [member('claude_vm', 'vm-01')] }),
-      pool('p4', { members: [member('codex_vm', 'vm-02')] }),
+      pool('p3', { provider_scope: 'anthropic' }),
+      pool('p4', { enabled: false }),
     ]
-    const map = buildMembershipMap(pools, 'codex_vm', 'vm-01')
-    expect(map.size).toBe(1)
-    expect(map.has('p1')).toBe(true)
+    const state = () =>
+      membershipRows(vm, all, edits).map((r) => [
+        r.pool.id,
+        r.checked,
+        r.changed,
+      ])
+    expect(state()).toEqual([
+      ['p1', true, false],
+      ['p2', false, false],
+    ])
+    edits.set('p2', true)
+    all.push(pool('p5', { members: [member('codex_vm', vm.id)] }))
+    expect(state()).toEqual([
+      ['p1', true, false],
+      ['p2', true, true],
+      ['p5', true, false],
+    ])
   })
-
-  it('returns empty map for undefined pools', () => {
-    expect(buildMembershipMap(undefined, 'codex_vm', 'vm-01').size).toBe(0)
-  })
-})
-
-describe('VmPoolMembershipEditor', () => {
-  it('renders nothing for non-admin', () => {
-    const html = renderToStaticMarkup(
-      createElement(VmPoolMembershipEditor, {
-        vm: { id: 'vm-01' },
-        permsAdmin: false,
+  it('使用新成员表，原地启用备用成员并保留权重、顺序、遮罩和他人的新增成员', async () => {
+    const p = pool('p1')
+    const old = member('codex_vm', vm.id, {
+      enabled: false,
+      member_role: 'standby',
+      member_order: 7,
+      weight_tier_override: 3,
+      sub_weight_override: 90,
+      prompt_mask_override: 'on',
+    })
+    const other = member('codex_vm', 'vm-02', { prompt_mask_override: null })
+    const expected = [{ ...old, enabled: true }, other]
+    request
+      .mockResolvedValueOnce({ pool: { ...p, members: [old, other] } })
+      .mockResolvedValueOnce({
+        pool: { ...p, members: expected },
+        warnings: [{ message: '跨池提醒' }],
       })
-    )
-    expect(html).toBe('')
+    await saveMemberships(vm, [{ pool: p, checked: true }], warn)
+    expect(request.mock.calls[0][0]).toBe('/api/panel/pools/p1?refresh=1')
+    expect(request.mock.calls[1]).toEqual([
+      '/api/panel/pools/p1/members',
+      { method: 'PUT', body: expect.any(String) },
+    ])
+    expect(JSON.parse(String(request.mock.calls[1][1]?.body))).toEqual({
+      members: expected,
+    })
+    expect(warn).toHaveBeenCalledWith('跨池提醒')
   })
-
-  it('lists only pools whose provider scope accepts the node type', () => {
-    mocks.poolsData = [
-      pool('gpt-work', { provider_scope: 'openai' }),
-      pool('ch50', { provider_scope: 'anthropic' }),
-      pool('anything', { provider_scope: 'mixed' }),
-      pool('disabled-pool', { enabled: false, provider_scope: 'openai' }),
-    ]
-    renderToStaticMarkup(
-      createElement(VmPoolMembershipEditor, {
-        vm: { id: 'vm-01' },
-        permsAdmin: true,
+  it('只移出匹配的节点，重试跳过已生效的写入', async () => {
+    const p = pool('p1', { provider_scope: 'mixed' })
+    const other = member('claude_vm', vm.id, { prompt_mask_override: null })
+    const after = { pool: { ...p, members: [other] } }
+    request
+      .mockResolvedValueOnce({
+        pool: { ...p, members: [other, member('codex_vm', vm.id)] },
       })
-    )
-    // codex_vm 只能进 openai/mixed 池；停用池不列。
-    // （列表渲染在打开态，组件未打开时只出按钮；这里验证 query 数据被消费）
-    expect(mocks.queryEnabled).toBe(false)
+      .mockResolvedValueOnce(after)
+      .mockResolvedValueOnce(after)
+    for (let i = 0; i < 2; i++)
+      await saveMemberships(vm, [{ pool: p, checked: false }], warn)
+    expect(request).toHaveBeenCalledTimes(3)
+    expect(JSON.parse(String(request.mock.calls[1][1]?.body))).toEqual({
+      members: [other],
+    })
+  })
+  it('先加入再移出；中途失败明确报告成功数并停止后续写入', async () => {
+    const p = pool('new')
+    request
+      .mockResolvedValueOnce({ pool: p })
+      .mockResolvedValueOnce({
+        pool: { ...p, members: [member('codex_vm', vm.id)] },
+      })
+      .mockRejectedValueOnce(new Error('读取失败'))
+    await expect(
+      saveMemberships(
+        vm,
+        [
+          { pool: pool('old'), checked: false },
+          { pool: p, checked: true },
+          { pool: pool('last'), checked: false },
+        ],
+        warn
+      )
+    ).rejects.toThrow('已保存 1 个池；「old」：读取失败')
+    expect(request).toHaveBeenCalledTimes(3)
+    expect(request.mock.calls[1][0]).toBe('/api/panel/pools/new/members')
+    expect(
+      JSON.parse(String(request.mock.calls[1][1]?.body)).members
+    ).toMatchObject([{ node_id: vm.id, node_type: 'codex_vm', enabled: true }])
+  })
+  it.each([
+    { members: undefined },
+    { total_members: 1 },
+    { enabled: false },
+    { provider_scope: 'anthropic' },
+  ] as Partial<SchedulerPool>[])(
+    '不回写不完整或已不可用的分组池 %o',
+    async (overrides) => {
+      request.mockResolvedValueOnce({ pool: pool('p', overrides) })
+      await expect(
+        saveMemberships(vm, [{ pool: pool('p'), checked: true }], warn)
+      ).rejects.toThrow('请刷新')
+      expect(request).toHaveBeenCalledTimes(1)
+    }
+  )
+  it('响应仍是旧成员表时不报告成功', async () => {
+    const p = pool('p')
+    request.mockResolvedValue({ pool: p })
+    await expect(
+      saveMemberships(vm, [{ pool: p, checked: true }], warn)
+    ).rejects.toThrow('未能确认')
   })
 })
