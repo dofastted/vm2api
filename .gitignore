@@ -2,8 +2,14 @@
 config/test.key
 config/gateway-v2.json
 config/gateway-v2.public.json
+src/config/test.key
+src/config/gateway-v2.json
+src/config/gateway-v2.public.json
+src/captures/
+src/data/
 /data/
 vms/
+hypervisor/*.env
 **/*.key
 **/node_modules/
 **/.credentials.json
@@ -67,6 +73,7 @@ patches/*
 /pnpm-lock.yaml
 /pnpm-workspace.yaml
 /web/pnpm-workspace.yaml
+/src/lib/oauth/auth.js
 /docs/auto-mode
 /docs/jev.md
 /docs/AFO_INTEGRATION.md
