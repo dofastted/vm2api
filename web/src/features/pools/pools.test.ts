@@ -35,7 +35,6 @@ import {
   POOL_LOCKED_DEFAULTS,
   POOL_MODEL_TOKEN_ANTHROPIC_LEGACY,
   POOL_MODEL_TOKEN_ANTHROPIC_NEW,
-  poolAllowsModel,
   poolModelsSummaryLabel,
   poolToDraft,
   resolveGlobalStickyPoolDefaults,
@@ -798,13 +797,6 @@ describe('related page regressions (/system, /keys, /settings)', () => {
       tier: 'new' | 'legacy' | null
     }>) {
       expect(classifyAnthropicModelTier(tc.model)).toBe(tc.tier)
-    }
-    for (const mc of golden.match_cases as Array<{
-      allowlist: string[]
-      model: string
-      allowed: boolean
-    }>) {
-      expect(poolAllowsModel(mc.allowlist, mc.model)).toBe(mc.allowed)
     }
 
     expect(detectPoolModelPreset([])).toBe('all')

@@ -97,8 +97,6 @@ export type ModelEntry = {
   expose_fast?: boolean
 }
 
-export type PolicyModel = ModelEntry
-
 export type ImageToolModel = {
   id: string
   display_name: string

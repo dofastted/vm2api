@@ -59,7 +59,6 @@
 - [M3 调度对照](scheduler-m3-parity.md) — JS 调度规则向 Rust `kin-scheduler` 迁移对照
 - [CRAG 面板历史复用](performance/crag-panel-history-reuse.md) — 入站优化过程、CPU 对照、长会话回放和缓存边界
 - [干净度基准评测](benchmarks/README.md) — 公开纯净度测试套件与评测报告
-- [ISSUE_BACKLOG.md](ISSUE_BACKLOG.md) — open issue 复核后暂不修复的清单（2026-10-28）
 - 配置示例：[.env.example](../.env.example) · [gemini-host.service.example](../deploy/gemini-host.service.example) · [gemini-maintenance.service.example](../deploy/gemini-maintenance.service.example)
 
 总览：[README](../README.md)。版本：[CHANGELOG.md](../CHANGELOG.md)

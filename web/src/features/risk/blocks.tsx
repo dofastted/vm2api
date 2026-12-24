@@ -27,9 +27,6 @@ import { ConfirmDialog } from '@/components/confirm-dialog'
 export const COARSE_TARGET_CLASS =
   'relative pointer-coarse:after:content-[""] pointer-coarse:after:absolute pointer-coarse:after:left-1/2 pointer-coarse:after:top-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
 
-export const RISK_TAB_TRIGGER_CLASS =
-  'flex-none gap-1.5 border border-transparent px-2.5 py-1.5 text-xs data-[state=active]:border-select-border data-[state=active]:bg-select-surface data-[state=active]:shadow-none dark:data-[state=active]:border-select-border dark:data-[state=active]:bg-select-surface'
-
 export function linesOf(text: string) {
   return text
     .split('\n')

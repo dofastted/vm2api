@@ -347,15 +347,6 @@ export function vmConfigFieldErrors(raw: unknown): VmConfigFieldErrors {
   return errors
 }
 
-export function validateVmConfigPatch(
-  patch: unknown
-): { ok: true } | { ok: false; error: string; field?: VmConfigField } {
-  const errors = vmConfigFieldErrors(patch)
-  const field = (Object.keys(errors) as VmConfigField[])[0]
-  if (!field) return { ok: true }
-  return { ok: false, error: errors[field] || '配置不合法', field }
-}
-
 export type CreateMachinePayload = {
   runtime_type: RuntimeType
   machine?: { memory: string; vcpus?: number; disk_gb?: number }

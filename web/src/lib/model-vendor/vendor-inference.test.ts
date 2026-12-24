@@ -1,11 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import {
   inferVendorFromModelName,
-  isHostPrefix,
   keywordScan,
   stripRegionPrefix,
   UNKNOWN_VENDOR,
-  vendorDisplayName,
   vendorOfPrefix,
 } from './vendor-inference'
 
@@ -144,21 +142,5 @@ describe('vendorOfPrefix', () => {
 describe('keywordScan', () => {
   it('applies first-match ordering (deepseek before qwen)', () => {
     expect(keywordScan('deepseek-r1-distill-qwen-32b')).toBe('deepseek')
-  })
-})
-
-describe('isHostPrefix', () => {
-  it('recognizes hosting orgs', () => {
-    expect(isHostPrefix('openrouter')).toBe(true)
-    expect(isHostPrefix('HF')).toBe(true)
-    expect(isHostPrefix('anthropic')).toBe(false)
-  })
-})
-
-describe('vendorDisplayName', () => {
-  it('resolves known display names and falls back to slug', () => {
-    expect(vendorDisplayName('bfl')).toBe('Black Forest Labs')
-    expect(vendorDisplayName('anthropic')).toBe('Anthropic')
-    expect(vendorDisplayName('unregistered-vendor')).toBe('unregistered-vendor')
   })
 })
