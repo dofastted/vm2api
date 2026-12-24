@@ -180,7 +180,7 @@ function triggerLabel(kind: string): string {
     case 'scheduled':
       return '定时'
     case 'manual':
-      return '手动全量'
+      return '手动批量'
     case 'single':
       return '单槽探测'
     default:
@@ -508,6 +508,12 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
     onSuccess: (res) => {
       invalidateAll()
       const r = res.run
+      if (r.total === 0) {
+        toast.info(
+          '没有需要检测的账号：运行中的账号都正常且未受限。正常账号可单独测试'
+        )
+        return
+      }
       toast.success(
         `探测完成：共 ${r.total}，正常 ${r.normal_count}，降级 ${r.degraded_count}，错误 ${r.error_count}${r.switched_count > 0 ? `，切代理 ${r.switched_count}` : ''}`
       )
@@ -667,10 +673,10 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
               onClick={() => runMutation.mutate(undefined)}
               disabled={isBusy}
               loading={probingVmId === '__all__'}
-              title='手动全量：测试所有运行中的 OpenAI 槽位（含正常槽位）'
+              title='测试降级、受限和未探测的运行中槽位；正常槽位请单独测试'
             >
               <Play className='size-3.5' />
-              手动全量测试
+              手动批量测试
             </Button>
             <Button size='sm' variant='outline' onClick={invalidateAll}>
               <RefreshCw className='size-3.5' />
@@ -698,7 +704,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                   定时检测间隔
                 </h3>
                 <p className='text-xs text-muted-foreground'>
-                  定时只检测降级、受限和未探测的账号；正常账号请手动测试。
+                  定时和批量检测只测降级、受限和未探测的账号；正常账号请单独测试。
                 </p>
               </div>
               <dl className='flex flex-wrap gap-x-4 gap-y-1 text-xs'>
@@ -1148,8 +1154,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
               <fieldset className='space-y-3'>
                 <legend className='text-sm font-medium'>定时检测</legend>
                 <p className='text-xs text-muted-foreground'>
-                  音频探针：向槽位发送 0.1s 静音 WAV + Reply
-                  OK。定时轮次只打降级、受限和未探测的运行中槽位，测到正常即退出定时。
+                  音频探针：向槽位发送一段念数字的语音，回复的数字听对才算通过。定时和手动检测只打降级、受限和未探测的运行中槽位，测到正常即退出。
                 </p>
                 <div className='grid gap-4 sm:grid-cols-2 lg:grid-cols-3'>
                   <div className='space-y-1.5'>
@@ -1203,7 +1208,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                       普通主动探测也加测
                     </Label>
                     <p className='text-xs text-muted-foreground'>
-                      默认关闭。开启后，正常和未探测账号每次音频通过都会多发一次文本请求。
+                      默认关闭。开启后，未探测账号和单独测试的正常账号，音频通过后会多发一次文本请求。
                     </p>
                   </div>
                   <Switch
@@ -1425,7 +1430,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
             <CardHeader className='pb-3'>
               <CardTitle className='text-sm'>最近运行记录</CardTitle>
               <CardDescription>
-                保留最近 168 次运行记录（定时、手动全量及单槽探测）。
+                保留最近 168 次运行记录（定时、手动批量及单槽探测）。
               </CardDescription>
             </CardHeader>
             <CardContent className='p-0'>
@@ -1465,10 +1470,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                             </Badge>
                           </TableCell>
                           <TableCell className='font-mono text-xs'>
-                            {run.vm_id ||
-                              (run.trigger_kind === 'scheduled'
-                                ? '降级/受限/未探测槽位'
-                                : '全部运行中 OpenAI 槽')}
+                            {run.vm_id || '批量槽位'}
                           </TableCell>
                           <TableCell className='font-mono text-xs tabular-nums'>
                             {run.total}
