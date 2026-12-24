@@ -298,15 +298,17 @@ impl TranslationConfig {
 
     /// Whether any request can take a direction that needs the provider, and so a key.
     pub fn needs_provider(&self) -> bool {
+        let needs_cloud =
+            |mode: Mode| !mode.is_local() || (self.translate_replies && self.english_fallback);
         let rules = match self.rule_scope {
-            RuleScope::Global => return !self.mode.is_local(),
+            RuleScope::Global => return needs_cloud(self.mode),
             RuleScope::ApiKey => &self.api_key_rules,
             RuleScope::Account => &self.account_rules,
         };
-        (self.rule_fallback == RuleFallback::Global && !self.mode.is_local())
+        (self.rule_fallback == RuleFallback::Global && needs_cloud(self.mode))
             || rules
                 .values()
-                .any(|rule| matches!(rule, RuleAction::Translate(mode) if !mode.is_local()))
+                .any(|rule| matches!(rule, RuleAction::Translate(mode) if needs_cloud(*mode)))
     }
 
     /// The lenient load of `createTranslation`: a stored object never fails to load. Only a literal

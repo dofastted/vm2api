@@ -386,6 +386,8 @@ mod tests {
             PromptTranslationScope {
                 claude_slot: true,
                 anthropic_inbound: true,
+                api_key_id: Some("key-1"),
+                account_id: Some("slot-1"),
             },
             budget(),
             None,

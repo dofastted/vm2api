@@ -62,8 +62,12 @@ function modesInUse(c: RuleSettings): ClaudeTranslationMode[] {
   return c.rule_fallback === 'global' ? [c.mode, ...modes] : modes
 }
 
-const needsProvider = (c: RuleSettings) =>
-  modesInUse(c).some((mode) => !isLocal(mode))
+const needsProvider = (
+  c: RuleSettings & Pick<Draft, 'translate_replies' | 'english_fallback'>
+) =>
+  modesInUse(c).some(
+    (mode) => !isLocal(mode) || (c.translate_replies && c.english_fallback)
+  )
 
 /** `[field, label, min, max]`; a price takes any value, the others whole numbers. */
 const numberFields = [
@@ -837,48 +841,48 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
               </>
             )}
 
-                {draft.mode !== 'en-zh' ? (
-                  <div className='space-y-2'>
-                    <div className='flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5'>
-                      <div className='space-y-0.5'>
-                        <Label htmlFor='claude-translation-replies'>
-                          回复翻译（双语转录）
-                        </Label>
-                        <p className='text-xs text-muted-foreground'>
-                          Claude 的英文回复附一段可校验的中文；英文原文不动，客户端存的还是英文，下一轮请求自动剥段还原纯英文
-                        </p>
-                      </div>
-                      <Switch
-                        id='claude-translation-replies'
-                        checked={draft.translate_replies}
-                        onCheckedChange={(translate_replies) =>
-                          setDraft((d) => ({ ...d, translate_replies }))
-                        }
-                      />
+            {zhEn || modesInUse(draft).some(isLocal) ? (
+              <div className='space-y-2'>
+                <div className='flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5'>
+                  <div className='space-y-0.5'>
+                    <Label htmlFor='claude-translation-replies'>
+                      回复翻译（双语转录）
+                    </Label>
+                    <p className='text-xs text-muted-foreground'>
+                      Claude
+                      的英文回复附一段可校验的中文；英文原文不动，客户端存的还是英文，下一轮请求自动剥段还原纯英文
+                    </p>
+                  </div>
+                  <Switch
+                    id='claude-translation-replies'
+                    checked={draft.translate_replies}
+                    onCheckedChange={(translate_replies) =>
+                      setDraft((d) => ({ ...d, translate_replies }))
+                    }
+                  />
+                </div>
+                {modesInUse(draft).some(isLocal) ? (
+                  <div className='flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5'>
+                    <div className='space-y-0.5'>
+                      <Label htmlFor='claude-translation-english-fallback'>
+                        简繁模式先译英文
+                      </Label>
+                      <p className='text-xs text-muted-foreground'>
+                        简繁转换前先把英文回复翻成简体中文
+                      </p>
                     </div>
-                    {draft.mode !== 'zh-en' ? (
-                      <div className='flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5'>
-                        <div className='space-y-0.5'>
-                          <Label htmlFor='claude-translation-english-fallback'>
-                            简繁模式先译英文
-                          </Label>
-                          <p className='text-xs text-muted-foreground'>
-                            简繁转换前先把英文回复翻成简体中文
-                          </p>
-                        </div>
-                        <Switch
-                          id='claude-translation-english-fallback'
-                          disabled={!draft.translate_replies}
-                          checked={draft.english_fallback}
-                          onCheckedChange={(english_fallback) =>
-                            setDraft((d) => ({ ...d, english_fallback }))
-                          }
-                        />
-                      </div>
-                    ) : null}
+                    <Switch
+                      id='claude-translation-english-fallback'
+                      disabled={!draft.translate_replies}
+                      checked={draft.english_fallback}
+                      onCheckedChange={(english_fallback) =>
+                        setDraft((d) => ({ ...d, english_fallback }))
+                      }
+                    />
                   </div>
                 ) : null}
-
+              </div>
+            ) : null}
 
             <div className='space-y-1.5 border-t pt-4'>
               <Label htmlFor='claude-translation-text'>测试文本</Label>

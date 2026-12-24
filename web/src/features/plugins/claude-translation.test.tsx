@@ -291,3 +291,29 @@ it('offers the reply-translation switch only for the bilingual and script modes'
   const enZh = render(plugin({ enabled: true, config: { mode: 'en-zh' } }))
   expect(enZh).not.toContain('回复翻译（双语转录）')
 })
+
+it('按实际账号和 Key 方向显示回复选项，而不是只看全局方向', () => {
+  const account = render(
+    plugin({
+      config: {
+        mode: 'en-zh',
+        rule_scope: 'account',
+        rule_fallback: 'off',
+        account_rules: { a: 's2t' },
+      },
+    })
+  )
+  expect(account).toContain('回复翻译（双语转录）')
+  expect(account).toContain('简繁模式先译英文')
+  const key = render(
+    plugin({
+      config: {
+        mode: 'zh-en',
+        rule_scope: 'api_key',
+        rule_fallback: 'off',
+        api_key_rules: { k: 'off' },
+      },
+    })
+  )
+  expect(key).not.toContain('回复翻译（双语转录）')
+})

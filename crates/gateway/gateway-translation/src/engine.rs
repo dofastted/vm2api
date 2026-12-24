@@ -493,10 +493,10 @@ async fn translate_reply_one(
         .await?;
         // #4058's `convert`: an `en-zh` reply (also the `english_fallback` path) gets the
         // script conversion the settings ask for on top of the translation.
-        if handle.english_fallback {
+        if handle.mode.is_local() && handle.english_fallback {
             string::w(&script::convert_script(
                 &string::lossy(&translated),
-                if config.mode == Mode::T2s {
+                if handle.mode == Mode::S2t {
                     Script::Hant
                 } else {
                     Script::Hans
@@ -692,11 +692,27 @@ impl Engine {
             });
         };
         config.mode = mode;
+        // 在还原历史之前保留用户实际输入，避免工具轮和重试丢失原语言。
+        let echo_before = (config.translate_replies && mode == Mode::ZhEn).then(|| items.to_vec());
+        // 先去掉展示段，确保历史缓存用原始助理回复定位，不把译文当上下文。
+        let mut projected = false;
+        if let Some((next, segments, _)) = crate::annotation::project(items)
+            && next.len() == items.len()
+        {
+            self.stats.projected.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(segments, "[plugin:claude-translation] projected transcript");
+            for (item, rewritten) in items.iter_mut().zip(next) {
+                if item.role == gateway_ir::FlatRole::Assistant || mode == Mode::ZhEn {
+                    projected |= item.block != rewritten.block;
+                    item.block = rewritten.block;
+                }
+            }
+        }
         // History first: the turns this gateway translated go out again as they were sent. The
         // current turn may be among them (a client retry, or a side request of the same turn).
         let slots = memory::slots(items, mode);
         let done = self.memory.recall(items, &slots).await;
-        let mut recalled = !done.is_empty();
+        let mut recalled = projected || !done.is_empty();
         let turn = last_run(items).map_or(0, |run| run.start);
         self.stats
             .recalled
@@ -763,28 +779,6 @@ impl Engine {
         }
         // Before the turn is rewritten: the address is that of the text as typed.
         self.memory.mark(items, &slots, mode, turn).await;
-        // `echoText(before, after)` compares the trailing user turn before and after the
-        // rewrite; keep the pre-translation snapshot here (projection may have rewritten
-        // history, and the echo is about the *prompt* translation, not the projection).
-        let echo_before: Vec<FlatItem> = items.to_vec();
-        // `project(body)`: the zh-en transcript is bilingual — strip the display segments from
-        // history turns and put the echoed English back into the user turns it replaced, so
-        // Claude reads only the language it worked in. The `Arc` makes the snapshot cheap to
-        // compare for unchanged histories.
-        if config.mode == Mode::ZhEn
-            && let Some((next, segments, _prompts)) = crate::annotation::project(items)
-        {
-            self.stats.projected.fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(segments, "[plugin:claude-translation] projected transcript");
-            // Projection rewrites blocks in place (an echo block keeps its place as an
-            // empty text item), so the item count never changes; a mismatch would mean a
-            // bug, and dropping the projection there is still the safe side.
-            if next.len() == items.len() {
-                for (item, rewritten) in items.iter_mut().zip(next) {
-                    item.block = rewritten.block;
-                }
-            }
-        }
         let run = async {
             if cancel.is_cancelled() {
                 return Err(cancelled());
@@ -891,10 +885,7 @@ impl Engine {
             Ok(true)
         };
         let start = now_ms();
-        // #4058's `replyTranslator(c, meta)`: bound to this request, only when the settings
-        // promise reply translation. The handle freezes the settings snapshot, so a change
-        // while Claude generates cannot switch an in-flight response's direction.
-        let outcome = match run.await {
+        let mut outcome = match run.await {
             Ok(changed) => {
                 if changed {
                     self.account(&config, &meta, start);
@@ -930,8 +921,6 @@ impl Engine {
                     return Ok(Outcome {
                         meta: Some(meta),
                         changed: recalled,
-                        // Claude reads the original language; skip reply translation so a
-                        // degraded provider cannot also stall the response stream.
                         reply: None,
                     });
                 }
@@ -944,35 +933,29 @@ impl Engine {
                 })
             }
         };
-        // #4058's `replyTranslator(c, meta)`: bound to this request, only when the settings
-        // promise reply translation and the rewrite actually happened. The handle freezes
-        // the settings snapshot, so a change while Claude generates cannot switch an
-        // in-flight response's direction. `echoText(before, after)` keys the echo block to
-        // the slots the prompt translation changed.
-        let mut outcome = outcome;
-        // #4058's `translate`: a skip (a tool-loop turn, or an already-English prompt) still
-        // keeps the reply side when the last human prompt was foreign — the human keeps
-        // reading Chinese through the tool loop. A skipped English prompt is a client-side
-        // translator at work: no reply translation for it.
-        let human_foreign =
-            config.mode == Mode::ZhEn && crate::annotation::last_prompt_foreign(&echo_before);
-        let keep_on_skip = |outcome: &Outcome| {
-            outcome.changed
-                || (human_foreign
-                    && matches!(
-                        outcome.meta.as_ref().map(|meta| meta.status),
-                        Some("no_input") | Some("tool_result") | Some("unchanged")
-                    ))
-        };
+        // 只看本轮是否翻译或命中缓存；仅历史被改写不能为英文新问题开启回复翻译。
+        let human_foreign = echo_before
+            .as_deref()
+            .is_some_and(crate::annotation::last_prompt_foreign);
         if config.translate_replies
+            && mode != Mode::EnZh
             && let Ok(outcome) = outcome.as_mut()
-            && keep_on_skip(outcome)
+            && (outcome
+                .meta
+                .as_ref()
+                .is_some_and(|m| m.status == "translated")
+                || done.iter().any(|&index| index >= turn)
+                || (human_foreign
+                    && outcome.meta.as_ref().is_some_and(|m| {
+                        matches!(
+                            m.status,
+                            "no_input" | "tool_result" | "unchanged" | "english"
+                        )
+                    })))
         {
-            let echo = if config.mode == Mode::ZhEn {
-                string::lossy(&crate::annotation::echo_text(&echo_before, items))
-            } else {
-                String::new()
-            };
+            let echo = echo_before.as_deref().map_or_else(String::new, |before| {
+                string::lossy(&crate::annotation::echo_text(before, items))
+            });
             // The slot's data boundary the request was judged through, in its owned form:
             // the reply direction honours it too, and the handle outlives this call.
             let redaction = req.reply_filter.clone();
@@ -980,7 +963,7 @@ impl Engine {
                 transport: Arc::clone(&self.transport),
                 validator: self.validator,
                 settings: Arc::clone(&settings),
-                mode: config.mode.reverse(),
+                mode: mode.reverse(),
                 english_fallback: config.english_fallback,
                 echo,
                 remaining: AtomicUsize::new(8),
@@ -1042,6 +1025,7 @@ impl Engine {
                         Current::Prompt(prepared) => prepared,
                     };
                     let how = Convert {
+                        reply: false,
                         key: None,
                         budget: None,
                         split: false,
@@ -1468,6 +1452,71 @@ mod tests {
                 (text_at(&items, 0), last_text(&items)),
                 ("Continue", current)
             );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reply_distinguishes_a_retried_prompt_from_recalled_history() {
+        let s = service(
+            TranslationConfig {
+                translate_replies: true,
+                ..enabled()
+            },
+            Some("mock"),
+            vec![Step::Ok("Continue")],
+        );
+        for _ in 0..2 {
+            let mut items = talk(&["继续"]);
+            let result = run(&s.engine, &mut items).await.unwrap();
+            assert_eq!(last_text(&items), "Continue");
+            assert!(!result.reply.unwrap().echo().is_empty());
+        }
+        let mut items = talk(&["继续", "Done.", "One more."]);
+        let result = run(&s.engine, &mut items).await.unwrap();
+        assert_eq!(text_at(&items, 0), "Continue");
+        assert!(result.changed && result.reply.is_none());
+        assert_eq!(s.mock.calls().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reply_uses_the_selected_direction_even_after_a_settings_change() {
+        use crate::config::{RuleAction, RuleScope};
+        for scope in [RuleScope::Account, RuleScope::ApiKey] {
+            let rules = [
+                ("tw".to_owned(), RuleAction::Translate(Mode::T2s)),
+                ("skip".to_owned(), RuleAction::Off),
+            ];
+            let cfg = TranslationConfig {
+                mode: Mode::ZhEn,
+                rule_scope: scope,
+                account_rules: rules.clone().into(),
+                api_key_rules: rules.into(),
+                translate_replies: true,
+                english_fallback: true,
+                ..enabled()
+            };
+            let s = service(cfg, Some("mock"), vec![Step::Ok("检查日志")]);
+            let mut items = talk(&["檢查日誌"]);
+            let req = |id| Request {
+                account_id: (scope == RuleScope::Account).then_some(id),
+                api_key_id: (scope == RuleScope::ApiKey).then_some(id),
+                ..Request::default()
+            };
+            let off = s.engine.translate(&mut items, req("skip")).await.unwrap();
+            assert!(!off.changed && off.reply.is_none());
+            let result = s.engine.translate(&mut items, req("tw")).await.unwrap();
+            assert_eq!(last_text(&items), "检查日志");
+            let reply = result.reply.unwrap();
+            s.engine.configure(enabled(), None);
+            assert_eq!(reply.mode, Mode::S2t);
+            assert_eq!(
+                reply
+                    .translate("Check logs", &Cancel::new())
+                    .await
+                    .as_deref(),
+                Some("檢查日誌")
+            );
+            assert_eq!(s.mock.calls().len(), 1);
         }
     }
 
