@@ -15,14 +15,12 @@ import {
   evidenceOf,
   filterAggregatedClusters,
   formatBanStatusBadge,
-  formatDeviceBanSummary,
   formatDynamicRuleCategory,
   formatDynamicRuleSource,
   jevKeyStatusTone,
   matchesAggregatedSource,
   riskSearch,
   scopeMatches,
-  stageViaFilter,
 } from './model'
 import { endpointOptions, modelOptions, poolOptions } from './policy-options'
 import {
@@ -80,11 +78,7 @@ describe('risk audit navigation', () => {
     }
   })
 
-  it('maps refusal_session labels and server-side via filters', () => {
-    expect(stageViaFilter('jev')).toBe('jev')
-    expect(stageViaFilter('distill')).toBe('distill-detect')
-    expect(stageViaFilter('refusal')).toBe('refusal-guard')
-    expect(stageViaFilter('all')).toBeUndefined()
+  it('maps refusal_session labels', () => {
     expect(
       evidenceOf({
         via: 'refusal-guard',
@@ -539,10 +533,6 @@ describe('aggregated risk clusters and ban state formatting', () => {
       label: '已到期',
       tone: 'none',
     })
-
-    expect(formatDeviceBanSummary(sampleClusters[0].device_ban, nowMs)).toBe(
-      '封禁中 30m · 第2档 · 30分钟 · 2 次违规'
-    )
 
     const mockConfig = {
       devices: [

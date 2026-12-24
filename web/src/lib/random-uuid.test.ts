@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { isRfc4122Uuid, randomUUID } from './random-uuid'
+import { randomUUID } from './random-uuid'
+
+const RFC4122_V4 =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 
 describe('randomUUID', () => {
   afterEach(() => {
@@ -24,7 +27,7 @@ describe('randomUUID', () => {
     vi.stubGlobal('crypto', { getRandomValues: fill })
     const id = randomUUID()
     expect(fill).toHaveBeenCalled()
-    expect(isRfc4122Uuid(id)).toBe(true)
+    expect(id).toMatch(RFC4122_V4)
     expect(id[14]).toBe('4')
     expect('89ab').toContain(id[19]!.toLowerCase())
   })
@@ -32,6 +35,6 @@ describe('randomUUID', () => {
   it('still returns a UUID when neither randomUUID nor getRandomValues exist', () => {
     vi.stubGlobal('crypto', undefined)
     const id = randomUUID()
-    expect(isRfc4122Uuid(id)).toBe(true)
+    expect(id).toMatch(RFC4122_V4)
   })
 })

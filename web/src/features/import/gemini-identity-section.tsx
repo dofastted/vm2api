@@ -1,8 +1,4 @@
-import type {
-  GeminiComputerGeo,
-  GeminiEnvironment,
-} from './gemini-environments'
-import { type GeminiTelemetryOverride } from './gemini-operations'
+import type { GeminiComputerGeo } from './gemini-environments'
 
 export type GeoSourceBadge = {
   kind: 'measured' | 'fallback' | 'explicit'
@@ -75,28 +71,4 @@ export function shortFingerprintValue(
   if (!raw) return '—'
   if (raw.length <= head + tail + 1) return raw
   return `${raw.slice(0, head)}…${raw.slice(-tail)}`
-}
-
-export function resolveTelemetryOverride(
-  value?: boolean | null
-): GeminiTelemetryOverride {
-  if (value === true) return true
-  if (value === false) return false
-  return null
-}
-
-export function resolveEffectiveTelemetry(
-  environment: Pick<
-    GeminiEnvironment,
-    'telemetry_enabled' | 'effective_telemetry_enabled'
-  >,
-  globalEnabled = true
-): boolean {
-  if (typeof environment.effective_telemetry_enabled === 'boolean') {
-    return environment.effective_telemetry_enabled
-  }
-  if (typeof environment.telemetry_enabled === 'boolean') {
-    return environment.telemetry_enabled
-  }
-  return globalEnabled
 }

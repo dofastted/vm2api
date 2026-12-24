@@ -486,15 +486,6 @@ export function personaPresetFromCompat(
   return DEFAULT_PERSONA_PRESET
 }
 
-/**
- * `zero` 强制关 overlay（gateway `applyTemplatePersona` 的
- * `const overlayBlocks = zero ? [] : resolveOverlayTemplate(...)`）。
- * 与 overlay_preset 取什么值无关。
- */
-export function overlayDisabledByPersona(preset: PersonaPreset): boolean {
-  return preset === 'zero'
-}
-
 /** routing.compatibility.persona_hides。null = 跟模板 hide 字段。 */
 export function parsePersonaHides(value: unknown): boolean | null {
   if (value === true || value === false) return value
@@ -525,36 +516,6 @@ export function personaHideEnabled(
   if (legacy != null) return legacy
   // Mirrors gateway personaHidesUsageFromRoutingFile: zero masks by preset, not by block hide flags.
   return key === 'zero' || blocks.some((block) => block.hide === true)
-}
-
-/** 写 `persona_hide_presets[preset]`；回到模板默认且服务端没存过时去掉，避免无意义的 dirty。 */
-export function setPersonaHide(
-  compat: Record<string, unknown>,
-  preset: PersonaPreset,
-  on: boolean,
-  blocks: readonly RawBlock[],
-  server: Record<string, unknown> | undefined
-): Record<string, unknown> {
-  const raw = compat.persona_hide_presets
-  const map: Record<string, unknown> =
-    raw && typeof raw === 'object' && !Array.isArray(raw) ? { ...raw } : {}
-  const serverMap = server?.persona_hide_presets as
-    Record<string, unknown> | undefined
-  const fallback = personaHideEnabled(
-    { persona_hides: compat.persona_hides },
-    preset,
-    blocks
-  )
-  if (on === fallback && typeof serverMap?.[preset] !== 'boolean')
-    delete map[preset]
-  else map[preset] = on
-  const next = { ...compat }
-  const serverHas =
-    !!server &&
-    Object.prototype.hasOwnProperty.call(server, 'persona_hide_presets')
-  if (!serverHas && !Object.keys(map).length) delete next.persona_hide_presets
-  else next.persona_hide_presets = map
-  return next
 }
 
 /** 三档写回对应 inject。custom 才保留未知旧值，避免把完整官方提示词折成 rewrite。 */
@@ -833,27 +794,6 @@ const PERSONA_ENV_VARS: readonly string[] = [
   'timezone',
   'locale',
 ]
-
-/**
- * 某档模板对注入位的引用：`switch` = 模板写了开关变量，面板能开关；
- * `builtin` = 模板里另有固定写法，总是开；
- * `absent` = 模板没有这一位。
- */
-export function templateSlotState(
-  blocks: readonly RawBlock[],
-  switchVar: string,
-  builtinVars: string[] = []
-): 'switch' | 'builtin' | 'absent' {
-  const used = new Set(
-    blocks.flatMap((block) => extractTemplateVars(block.text))
-  )
-  if (used.has(switchVar)) return 'switch'
-  if (switchVar === 'env' && PERSONA_ENV_VARS.some((name) => used.has(name))) {
-    return 'switch'
-  }
-  if (builtinVars.some((name) => used.has(name))) return 'builtin'
-  return 'absent'
-}
 
 /** 核心提示词（harness）是否开启：Mode 1 (official) 默认关，Mode 2 (official_full) 默认开，zero 恒关。 */
 export function isPresetHarnessEnabled(

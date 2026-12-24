@@ -27,26 +27,6 @@ export function isLeftoverUsageRow(row: UsageAccountRow, vm: Vm): boolean {
   return id === String(vm.id || '') && id !== uuid && !row.email
 }
 
-/**
- * A usage row whose account_id equals its own vm_id and has no email — a
- * slot with no real credential bound, not an actual account. Distinct from
- * `isLeftoverUsageRow` (which needs a `Vm` to compare against); this one
- * only needs the row itself, for list-wide filtering. Mirrors index.html's
- * `isLeftoverUsageAccount(a)`. Spend on that key is a live GPT/slot row.
- */
-export function isLeftoverUsageAccount(row: UsageAccountRow): boolean {
-  const id = String(row.account_id || '')
-  const vmId = String(row.vm_id || '')
-  if (!id || id !== vmId || row.email) return false
-  return (
-    num(row.total_cost) === 0 &&
-    num(row.today_cost) === 0 &&
-    num(row.requests) === 0 &&
-    num(row.window_5h_cost) === 0 &&
-    num(row.window_7d_cost) === 0
-  )
-}
-
 function mergeUsageAccountRows(rows: UsageAccountRow[]): UsageAccountRow {
   if (rows.length === 1) return rows[0]
   const out: UsageAccountRow = { ...rows[0] }

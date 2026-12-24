@@ -147,31 +147,6 @@ export function CardGridSkeleton({
   )
 }
 
-/** 表格工具栏占位：右对齐的实际按钮数 × h-9（§4.2 ①）。 */
-export function TableToolbarSkeleton({
-  buttons = 2,
-  buttonWidths,
-  className,
-}: {
-  buttons?: number
-  buttonWidths?: string[]
-  className?: string
-}) {
-  const widths =
-    buttonWidths && buttonWidths.length > 0
-      ? buttonWidths
-      : Array.from({ length: buttons }, () => 'w-24')
-  return (
-    <div
-      className={cn('flex flex-wrap items-center justify-end gap-2', className)}
-    >
-      {widths.map((width, index) => (
-        <Skeleton key={`toolbar-btn-${index}`} className={cn('h-9', width)} />
-      ))}
-    </div>
-  )
-}
-
 /**
  * 图表骨架（§4.2 ③）：指标 tab 条 + 4 条等距横向网格线 + X 轴刻度。
  * 在卡片内部已有真实 tab 条时传 `showTabs={false}`。
