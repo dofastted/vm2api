@@ -104,7 +104,7 @@ args = ["run", "--no-project", "--script", "/绝对路径/codex-video-mcp.py", "
 env_vars = ["VM2API_KEY", "CODEX_HOME"]
 omit_tools_from = ["deferred", "code_mode"]
 startup_timeout_sec = 120
-tool_timeout_sec = 320
+tool_timeout_sec = 1800
 ```
 
 3. 拖入 MP4 / WebM 或粘贴它的绝对路径，输入「分析第 4 到 6 秒的画面和声音」，核对授权提示中的路径。追问「第 8 秒呢」会沿用 `source_ref`。移除时执行 `codex mcp remove vm2api_video`，重启 Codex 并删除自行下载的脚本。
@@ -116,6 +116,8 @@ tool_timeout_sec = 320
 目录授权要求宿主支持 MCP 表单确认，每个新文件单独确认。也可把末项换成一个已选定视频的绝对路径，预授权该文件。请使用真实路径，避开符号链接、硬链接。仅接受可解码、有视频轨且不超过 512 MiB 的普通文件。宿主只显示文件名时，请粘贴绝对路径。非交互 `codex exec` 可能拒绝工具审批，请在交互式 Codex 中确认。
 
 `get_metadata(path)` 返回官方元数据与原始 `source_ref`。已有当前 Key 可访问的 `sediment://file_…` 附件可直接调用 `video_view`，只查元数据时传 `modalities=[]`。保留首个文本块中的 `next_cursor` 和窗口参数逐页读取，音频可能在后续页才出现。模型和客户端都需支持 MCP 图片、音频块。桌面版 Astra 实测可接收 PNG 与 WAV。
+
+上传和等待期间，MCP 对连接开启 TCP keepalive，并每 5 秒向 Codex 发一次进度通知（Codex 0.179.0 只写入日志，界面不显示）。上传断线或遇到官方 5xx 时从头重传，最多 4 次。只要字节还在传就不限总时长，连续 300 秒没有进展才放弃。Codex 自己的 `tool_timeout_sec` 不随进度延长，已安装的用户请把它从 320 改为 1800，再更新脚本，否则大文件仍会被 Codex 提前中止。
 
 原片由本机直传 OpenAI 签名存储。网关经手创建与确认信息、官方工具结果以及模型请求中的抽帧和音频。MCP 仅在进程内缓存最近 16 份元数据，最长 24 小时。宿主可保存对话、路径及工具结果。撤销 Key 或移除 MCP 后，上游副本仍按官方策略留存，当前接口未提供删除操作。
 
