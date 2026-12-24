@@ -11,25 +11,6 @@ import { Skeleton } from '@/components/ui/skeleton'
  * 各页应传入与自身结构近似的骨架。
  */
 
-export function LoadingState({
-  label = '加载中',
-  className,
-}: {
-  label?: string
-  className?: string
-}) {
-  return (
-    <div
-      role='status'
-      aria-live='polite'
-      aria-busy='true'
-      className={cn('text-xs text-muted-foreground', className)}
-    >
-      {label}
-    </div>
-  )
-}
-
 export function PageHeaderSkeleton({
   titleWidth = 'w-48',
   descriptionWidth = 'w-72',
@@ -161,22 +142,6 @@ export function CardGridSkeleton({
           <Skeleton className='h-8 w-20' />
           <Skeleton className='h-3 w-16' />
         </div>
-      ))}
-    </div>
-  )
-}
-
-export function ListSkeleton({
-  rows = 5,
-  className,
-}: {
-  rows?: number
-  className?: string
-}) {
-  return (
-    <div className={cn('space-y-2', className)}>
-      {Array.from({ length: rows }).map((_, index) => (
-        <Skeleton key={`list-row-${index}`} className='h-5 w-full' />
       ))}
     </div>
   )

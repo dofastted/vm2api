@@ -81,21 +81,6 @@ export type DebugResponseCapture = {
   truncated: boolean
 }
 
-/** `GET /request-logs` normal 模式响应。debug 模式不返回 total/limit/offset。 */
-export type RequestLogsResponse = {
-  mode?: 'normal' | 'debug'
-  items?: RequestLogItem[]
-  /**
-   * 无 error_class 时是筛选后全表 COUNT(*)，分页可信；
-   * 有 error_class 时只是「最近 scan 行内命中数」，会低估。
-   */
-  total?: number
-  /** 钳制**前**的回声值，判断实际条数请用 items.length。 */
-  limit?: number
-  offset?: number
-  config?: { muted_error_classes?: string[]; mode?: string }
-}
-
 export type ErrorOwner = 'client' | 'provider' | 'platform'
 
 export type ErrorClassBucket = {

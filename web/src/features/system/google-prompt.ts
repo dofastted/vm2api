@@ -68,15 +68,6 @@ export type CragGeminiSystemPromptRule = {
 }
 
 export const CRAGGEMINI_SYSTEM_PROMPT_MAX = 32_768
-export const CRAGGEMINI_INBOUND_SYSTEM_MODES = [
-  'default',
-  'strict_pure',
-  'keyword_replace',
-] as const
-export const CRAGGEMINI_SYSTEM_PLACEMENTS = [
-  'contents',
-  'system_prompt_append',
-] as const
 /**
  * SSOT mirror of `routing.compatibility.craggemini_system_prompt_tag`
  * (`src/lib/gemini/inbound-system-policy.mjs`, Rust `gateway-sanitize::gemini_waf`): the XML tag
