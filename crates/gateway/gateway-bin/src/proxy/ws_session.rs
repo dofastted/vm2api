@@ -26,8 +26,8 @@ use gateway_proto::wire::InboundParser;
 use gateway_proto::wire::openai_responses::{OpenAiResponsesWireParser, render_ws_warmup_events};
 use gateway_store::{ApiKeyAuthRecord, QuotaCheckVerdict, check_api_key_quota};
 use gateway_upstream::{
-    EnabledTargetPlatforms, GatewayError, InboundEndpointKind, PreviousResponseStore,
-    ResponseMetadata, UnifiedExecutionOutcome, UnifiedRequestContext,
+    GatewayError, InboundEndpointKind, PreviousResponseStore, ResponseMetadata,
+    UnifiedExecutionOutcome, UnifiedRequestContext,
 };
 use serde_json::json;
 use std::collections::VecDeque;
@@ -847,7 +847,6 @@ async fn run_responses_ws_session(
             api_key: live_key,
             client_ip: client_ip.clone(),
             device_id: device_id.clone(),
-            enabled_platforms: EnabledTargetPlatforms::all(),
         };
 
         let mut exec_fut = Box::pin(

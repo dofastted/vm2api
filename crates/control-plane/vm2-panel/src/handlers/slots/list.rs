@@ -296,12 +296,34 @@ pub fn build_vm_list(
         let summary = super::summary::summarize_vm_with_routing(raw, now, Some(&inputs.routing));
         enrich_vm(&summary, inputs, role_s, now)
     };
-    // Each slot's view is independent: project large lists on a few scoped threads (order kept).
+    // Pre-build shared lookup indices once before fan-out so scoped workers probe O(1) maps
+    // instead of racing on OnceLock initialization or scanning proxies/accounts per slot.
+    if let Some(accs) = inputs
+        .account_snapshot
+        .as_ref()
+        .and_then(|s| s.get("accounts"))
+        .and_then(Value::as_array)
+    {
+        let _ = inputs
+            .account_index
+            .get_or_init(|| super::view::AccountIndex::new(accs));
+    }
+    if let Some(proxies) = inputs
+        .proxy_pool
+        .as_ref()
+        .and_then(|s| s.get("proxies"))
+        .and_then(Value::as_array)
+    {
+        let _ = inputs
+            .proxy_index
+            .get_or_init(|| super::view::ProxyIndex::new(proxies));
+    }
+    // Each slot's view is independent: project medium/large lists on scoped threads (order kept).
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
         .clamp(1, 8);
-    let mut items: Vec<Value> = if listed.len() >= 64 && workers > 1 {
+    let mut items: Vec<Value> = if listed.len() >= 16 && workers > 1 {
         let chunk = listed.len().div_ceil(workers);
         std::thread::scope(|scope| {
             let handles: Vec<_> = listed

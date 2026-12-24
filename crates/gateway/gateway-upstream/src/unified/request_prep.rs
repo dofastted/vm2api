@@ -215,54 +215,6 @@ pub(super) fn draft_has_video(draft: &AttemptDraft) -> bool {
     })
 }
 
-/// Enabled target platform mask passed from `gateway-bin` (`KIN_RUST_DATAPLANE_PLATFORMS`).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct EnabledTargetPlatforms {
-    pub anthropic: bool,
-    pub codex: bool,
-    pub gemini: bool,
-    pub api: bool,
-}
-
-impl EnabledTargetPlatforms {
-    pub const fn all() -> Self {
-        Self {
-            anthropic: true,
-            codex: true,
-            gemini: true,
-            api: true,
-        }
-    }
-
-    pub fn allows_family_or_api(&self, family: ModelFamily, has_api_candidate: bool) -> bool {
-        let oauth_ok = match family {
-            ModelFamily::Claude => self.anthropic,
-            ModelFamily::Openai => self.codex,
-            ModelFamily::Gemini => self.gemini,
-            ModelFamily::Other => self.anthropic || self.codex || self.gemini || self.api,
-        };
-        oauth_ok || (has_api_candidate && self.api)
-    }
-
-    /// Evaluates whether the concrete target channel is enabled in `KIN_RUST_DATAPLANE_PLATFORMS`.
-    /// Enabling `anthropic` automatically covers `ApiDirect(Anthropic)`, `codex` covers
-    /// `ApiDirect(OpenAiChat | OpenAiResponses)`, `gemini` covers `ApiDirect(Gemini)`, and
-    /// `api` explicitly covers all three `ApiDirect` protocols.
-    pub fn allows_target_channel(&self, channel: TargetChannel) -> bool {
-        match channel {
-            TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm => self.anthropic,
-            TargetChannel::CodexOAuth => self.codex,
-            TargetChannel::GeminiCrag => self.gemini,
-            TargetChannel::GoogleAiPlan => true,
-            TargetChannel::ApiDirect(WireProtocol::Anthropic) => self.api || self.anthropic,
-            TargetChannel::ApiDirect(WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses) => {
-                self.api || self.codex
-            }
-            TargetChannel::ApiDirect(WireProtocol::Gemini) => self.api || self.gemini,
-        }
-    }
-}
-
 /// Explicit request-level override for Gemini transport selection (standalone access point
 /// `/v1/google-ai-plan/*` or optional `x-vm2api-gemini-transport` header).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -311,7 +263,6 @@ pub struct UnifiedRequestContext {
     pub api_key: ApiKeyAuthRecord,
     pub client_ip: Option<CompactString>,
     pub device_id: Option<CompactString>,
-    pub enabled_platforms: EnabledTargetPlatforms,
 }
 
 impl UnifiedRequestContext {
@@ -328,7 +279,7 @@ impl UnifiedRequestContext {
 /// Outcome of `FailoverRunner::execute_unified`.
 #[derive(Debug)]
 pub enum UnifiedExecutionOutcome {
-    /// Target platform is disabled in `KIN_RUST_DATAPLANE_PLATFORMS`; caller should proxy to Node.
+    /// An extension handed this request to another node (`KeyScopeOverlay::delegate_to_node`).
     FallbackToNode,
     /// Immediate HTTP JSON response (e.g. non-streaming completion, count_tokens, or localized error).
     Immediate(RenderedClientResponse),
