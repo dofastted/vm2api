@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { PluginDetail, PluginSlotState } from '@/types/panel-plugins'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it, vi } from 'vitest'
+import { beforeAll, describe, expect, it, vi } from 'vitest'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { PluginsPage } from './index'
 
@@ -9,7 +9,8 @@ vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children?: React.ReactNode }) => <a>{children}</a>,
 }))
 
-// Server rendering has no click events. Mount the configuration tab for the form assertions.
+// Server rendering has no click events. Mount the tab under assertion.
+const mounted = vi.hoisted(() => ({ tabs: ['config'] }))
 vi.mock('@/components/ui/tabs', async (load) => {
   const tabs = await load<typeof import('@/components/ui/tabs')>()
   return {
@@ -17,7 +18,7 @@ vi.mock('@/components/ui/tabs', async (load) => {
     TabsContent: (props: React.ComponentProps<typeof tabs.TabsContent>) => (
       <tabs.TabsContent
         {...props}
-        forceMount={props.value === 'config' || undefined}
+        forceMount={mounted.tabs.includes(props.value) || undefined}
       />
     ),
   }
@@ -332,5 +333,44 @@ describe('/plugins openai-degraded panel (UI review round 2)', () => {
     expect(html).toMatch(
       /<button[^>]*>(?:<span[^>]*>)?重试(?:<\/span>)?<\/button>/
     )
+  })
+})
+
+describe('/plugins openai-degraded probe audio', () => {
+  beforeAll(() => {
+    mounted.tabs = ['audio']
+  })
+  const item = (html: string, kind: string) => {
+    const card = html
+      .split('data-audio=')
+      .find((p) => p.startsWith(`"${kind}"`))
+    return card!.match(/<button[^>]*role="radio"[^>]*>/)![0]
+  }
+
+  it('selects digits when nothing was saved and keeps custom unavailable until uploaded', () => {
+    const html = renderPage()
+    expect(item(html, 'digits')).toContain('aria-checked="true"')
+    expect(item(html, 'minimal')).toContain('aria-checked="false"')
+    expect(item(html, 'custom')).toContain('disabled=""')
+    expect(html).toContain('静音，无需试听')
+  })
+
+  it('marks the saved clip and offers the uploaded one', () => {
+    const html = renderPage({
+      ...detail,
+      config: { ...cfg, probe_audio: 'custom' },
+      custom_audio: {
+        filename: 'mine.wav',
+        bytes: 32_044,
+        duration_ms: 1_000,
+        answer: '苹果',
+        prompt: '',
+        updated_at: '2026-01-01T00:00:00.000Z',
+      },
+    })
+    expect(item(html, 'custom')).toContain('aria-checked="true"')
+    expect(item(html, 'custom')).not.toContain('disabled=""')
+    expect(html).toContain('mine.wav · 1.0 秒')
+    expect(html).toContain('试听自定义音频')
   })
 })

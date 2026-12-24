@@ -65,6 +65,7 @@ import {
   degradationKey,
 } from '@/features/vm/openai-degradation-state'
 import { ClaudeTranslationPanel } from './claude-translation'
+import { ProbeAudioPanel } from './probe-audio'
 import {
   pluginDetailQueryOptions,
   pluginsListQueryOptions,
@@ -908,6 +909,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
             槽位探测状态 ({plugin.slots.length})
           </TabsTrigger>
           <TabsTrigger value='config'>插件配置</TabsTrigger>
+          <TabsTrigger value='audio'>检测音频</TabsTrigger>
           <TabsTrigger value='runs'>
             运行历史 ({plugin.runs.length})
           </TabsTrigger>
@@ -1154,7 +1156,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
               <fieldset className='space-y-3'>
                 <legend className='text-sm font-medium'>定时检测</legend>
                 <p className='text-xs text-muted-foreground'>
-                  音频探针：向槽位发送一段念数字的语音，回复的数字听对才算通过。定时和手动检测只打降级、受限和未探测的运行中槽位，测到正常即退出。
+                  音频探针：向槽位发送「检测音频」页签里选中的音频。定时和手动检测只打降级、受限和未探测的运行中槽位，测到正常即退出。
                 </p>
                 <div className='grid gap-4 sm:grid-cols-2 lg:grid-cols-3'>
                   <div className='space-y-1.5'>
@@ -1423,6 +1425,10 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
               </div>
             </CardContent>
           </Card>
+        </TabsContent>
+
+        <TabsContent value='audio'>
+          <ProbeAudioPanel plugin={plugin} />
         </TabsContent>
 
         <TabsContent value='runs'>

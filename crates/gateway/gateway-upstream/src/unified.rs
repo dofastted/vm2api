@@ -273,9 +273,6 @@ use billing_and_logging::{
     observe_stream_events_for_log, record_usage_and_billing_standalone, target_channel_auth_method,
     target_channel_via,
 };
-#[cfg(test)]
-pub(crate) use failure_and_retry::CLIENT_POOL_RATE_LIMITED_MESSAGE;
-pub use failure_and_retry::summarize_schedule_error;
 use failure_and_retry::{
     ATTEMPT_ERROR_DETAIL_MAX_BYTES, AttemptCooldownScope, AttemptDiagnostics,
     Gemini429StopLossLogCtx, LastAttemptLogSnapshot, MAX_ERROR_SNIPPET_BYTES,
@@ -291,10 +288,14 @@ use failure_and_retry::{
     resolve_unified_pre_commit_failure, scheduler_attempt_timings, scheduler_wait_ms,
     selection_notes, should_repair_thinking_signature, truncate_utf8, with_no_retry_header,
 };
+pub use failure_and_retry::{
+    CLIENT_POOL_BUSY_MESSAGE, pool_busy_canonical, schedule_busy_retry_after,
+    summarize_schedule_error,
+};
 #[cfg(test)]
 use failure_and_retry::{
-    CLIENT_POOL_UNAVAILABLE_MESSAGE, emit_unified_pre_commit_attempt,
-    is_invalid_thinking_signature_400, resolve_unified_pre_commit_failure_inner,
+    emit_unified_pre_commit_attempt, is_invalid_thinking_signature_400,
+    resolve_unified_pre_commit_failure_inner,
 };
 use lifecycle::{
     ActiveLeaseHeartbeatGuard, CancelledUsageBilling, ClientCancelDropGuard, ClientCancelDropState,

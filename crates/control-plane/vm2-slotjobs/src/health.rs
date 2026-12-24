@@ -249,7 +249,7 @@ pub fn active_jobs(h: Option<&Value>) -> f64 {
         .sum()
 }
 
-/// `current?.unhealthy_reason || current?.error || 'kernel process down'`.
+/// The kernel answered, so a missing explanation is not evidence that it exited.
 pub fn unhealthy_reason(h: Option<&Value>) -> String {
     for k in ["unhealthy_reason", "error"] {
         let v = get(h, k);
@@ -257,5 +257,11 @@ pub fn unhealthy_reason(h: Option<&Value>) -> String {
             return js_string(v);
         }
     }
-    "kernel process down".into()
+    if is_false(get(h, "healthy")) {
+        return "kernel reported unhealthy (healthy=false)".into();
+    }
+    if process_up(h) {
+        return "kernel has closed slots and no ready slots".into();
+    }
+    "invalid kernel health response".into()
 }
