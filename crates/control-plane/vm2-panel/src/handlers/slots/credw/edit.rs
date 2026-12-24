@@ -189,18 +189,41 @@ pub async fn put_credential(
     let oauth = parse_credential_edit(&body, cx.now());
     let has = |k: &str| oauth.as_ref().is_some_and(|o| truthy(o.get(k)));
     let usable = has("access_token") || has("refresh_token") || has("api_key");
-    let Some(oauth) = oauth.filter(|_| usable) else {
+    let Some(mut oauth) = oauth.filter(|_| usable) else {
         return err(
             400,
             "credential_required",
             "账号 JSON 需要 access_token、refresh_token 或 api_key",
         );
     };
-    let source = oauth
-        .get("source")
-        .filter(|v| truthy(Some(v)))
-        .map(|v| string_or_empty(Some(v)))
+    let explicit_source = ["load_source", "source"]
+        .into_iter()
+        .find_map(|k| {
+            body.get(k)
+                .filter(|v| truthy(Some(v)))
+                .map(|v| {
+                    string_or_empty(Some(v))
+                        .trim()
+                        .chars()
+                        .take(64)
+                        .collect::<String>()
+                })
+        })
+        .filter(|s| !s.is_empty());
+    let source = explicit_source
+        .clone()
+        .or_else(|| {
+            oauth
+                .get("source")
+                .filter(|v| truthy(Some(v)))
+                .map(|v| string_or_empty(Some(v)))
+        })
         .unwrap_or_else(|| "sub2api-account-export".into());
+    if explicit_source.is_some() {
+        if let Some(m) = oauth.as_object_mut() {
+            m.insert("source".into(), json!(source));
+        }
+    }
     let committed = commit_imported_oauth(
         &cx,
         &mut existing,
