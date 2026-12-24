@@ -41,6 +41,17 @@ COPY scripts/fetch-payload.mjs scripts/fetch-payload.mjs
 COPY scripts/lib/crag-package.mjs scripts/lib/crag-package.mjs
 RUN node scripts/fetch-payload.mjs --dest /payload --skip-os --crag-arch all
 
+# Only the amd64 control image ships this patched wrap CLI. Keep the fetched
+# release intact for manifest verification and the independent ARM64 build.
+FROM --platform=linux/amd64 node:24-bookworm AS wrap-reader
+WORKDIR /build
+ADD --checksum=sha256:402162aad30af47e60dbd767fb2e64ca394ace9727ba1f40283641f1d1b91657 https://github.com/upx/upx/releases/download/v5.2.1/upx-5.2.1-amd64_linux.tar.xz upx.tar.xz
+RUN tar -xJf upx.tar.xz --strip-components=1 upx-5.2.1-amd64_linux/upx
+COPY deploy/patch-wrap-reader.mjs deploy/read-ndjson.js ./
+COPY --from=payload /payload/share/wrap-cli/ /wrap/
+RUN ./upx -d /wrap/cli-node && node patch-wrap-reader.mjs /wrap/cli-node \
+    && ./upx -5 /wrap/cli-node && ./upx -t /wrap/cli-node
+
 FROM ${RUNTIME_IMAGE}
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates iptables iproute2 python3 postgresql-client tzdata \
@@ -61,7 +72,7 @@ COPY --from=payload /payload/bin/ /opt/vm2api/image-bin/
 COPY --from=scheduler /out/kin-gateway /opt/vm2api/image-bin/kin-gateway
 COPY --from=scheduler /out/kin-proxy /opt/vm2api/image-bin/kin-proxy
 COPY share/wrap-cli /opt/vm2api/image-wrap-cli
-COPY --from=payload /payload/share/wrap-cli/ /opt/vm2api/image-wrap-cli/
+COPY --from=wrap-reader /wrap/ /opt/vm2api/image-wrap-cli/
 COPY --from=payload /payload/share/crag/ /opt/vm2api/image-crag/
 # No Node.js here. The shim maps the `node ...` calls of upgrade scripts already on operators'
 # hosts to kin-gateway; they `test -f` a helper before running it, so empty helpers stay too.

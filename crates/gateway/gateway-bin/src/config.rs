@@ -15,11 +15,11 @@ pub const MIN_WORKER_THREADS: usize = 1;
 pub const MAX_WORKER_THREADS: usize = 256;
 pub const DEFAULT_MAX_BODY_CEILING_BYTES: usize = 128 * 1024 * 1024;
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
-/// `KIN_SCHEDULER_LEASE_TTL_MS` default (same as `scheduler-daemon`).
+/// `KIN_SCHEDULER_LEASE_TTL_MS` default.
 pub const DEFAULT_SCHEDULER_LEASE_TTL_MS: u64 = 120_000;
 /// `KIN_SCHEDULER_CONFIG_BARRIER_TIMEOUT_MS` default (`EngineOptions::default()`).
 pub const DEFAULT_SCHEDULER_CONFIG_BARRIER_TIMEOUT_MS: u64 = 2_000;
-/// `KIN_SCHEDULER_REAP_INTERVAL_MS` default (same as `scheduler-daemon`).
+/// `KIN_SCHEDULER_REAP_INTERVAL_MS` default.
 pub const DEFAULT_SCHEDULER_REAP_INTERVAL_MS: u64 = 5_000;
 
 /// A positive integer env var, else `default` (unset, empty, `0` or garbage).
@@ -63,8 +63,6 @@ pub struct GatewayConfig {
     pub data_dir: PathBuf,
     pub listen_host: String,
     pub listen_port: u16,
-    pub scheduler_socket: PathBuf,
-    pub scheduler_cap_file: PathBuf,
     pub scheduler_token_file: PathBuf,
     pub internal_token: String,
     pub db_driver: DbBackend,
@@ -108,8 +106,6 @@ impl Default for GatewayConfig {
             data_dir,
             listen_host: "0.0.0.0".to_owned(),
             listen_port: 8787,
-            scheduler_socket: run_dir.join("scheduler.sock"),
-            scheduler_cap_file: run_dir.join("scheduler.cap.json"),
             scheduler_token_file: run_dir.join("scheduler.token"),
             internal_token: generate_ephemeral_token(),
             db_driver: DbBackend::Postgres,
@@ -176,17 +172,6 @@ impl GatewayConfig {
             .and_then(|v| v.parse::<u16>().ok())
             .unwrap_or(8787);
 
-        let scheduler_socket = std::env::var("KIN_SCHEDULER_SOCK")
-            .or_else(|_| std::env::var("KIN_SCHEDULER_SOCKET"))
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| run_dir.join("scheduler.sock"));
-        let scheduler_cap_file = std::env::var("KIN_SCHEDULER_CAP_FILE")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| run_dir.join("scheduler.cap.json"));
         let scheduler_token_file = std::env::var("KIN_SCHEDULER_TOKEN_FILE")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -260,8 +245,6 @@ impl GatewayConfig {
             data_dir,
             listen_host,
             listen_port,
-            scheduler_socket,
-            scheduler_cap_file,
             scheduler_token_file,
             internal_token,
             db_driver,
