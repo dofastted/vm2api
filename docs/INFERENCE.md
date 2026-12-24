@@ -196,7 +196,7 @@ ABI 2 共享模式下的关键运行契约：
 | `crates/gateway/gateway-platform` | 原生与 API 直连载荷填充及上游事件解码（`CcNativeBuilder`、`CodexOAuthBuilder`、`GeminiNativeBuilder` 与物理隔离的三类 `ApiDirectBuilder`） |
 | `crates/gateway/gateway-upstream` & `gateway-bin` | 有界 `zstd`/`gzip`/`deflate`/`br` 入站解压、风控前置（含实时 JEV 降级号池）、远端图片 SSRF 防护物化、UDS/HTTP 执行器与蓝绿平滑移交 |
 
-两个环境变量控制哪些平台走统一数据面。两者都不设置时默认 `all`，新装和升级后的部署不需要配置。
+所有平台都走统一数据面，没有开关。下面两个旧环境变量只在启动和升级预检时读取，用来拦下仍要求走 Node 的配置；新装和升级后的部署不需要设置。
 
 | 环境变量 | 说明 |
 |---|---|

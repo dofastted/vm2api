@@ -96,6 +96,11 @@ impl ClaudeUpstreamEventDecoder {
         self.last_message_id.as_deref()
     }
 
+    /// `stop_reason: refusal` was received but its `message_stop` has not arrived yet.
+    pub fn has_pending_refusal(&self) -> bool {
+        matches!(self.pending_stop, Some((FlatStopReason::Refusal, _)))
+    }
+
     pub fn stop_details_category(&self) -> Option<&str> {
         self.last_stop_details_category.as_deref()
     }

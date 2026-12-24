@@ -28,7 +28,7 @@
 //! Strictly **excludes** `scheduler-persistence-drain`, `scheduler-topology-tick`,
 //! `scheduler-lease-heartbeat`, and `scheduler-lease-reaper` — those are owned authoritatively by
 //! `gateway-bin/src/wiring.rs` (`scheduler_persistence_flusher`, `rust_topology_syncer`) and
-//! `scheduler-daemon`.
+//! `gateway-bin/src/scheduler_runtime.rs`.
 
 use crate::cp_wire::gemini::GeminiPlane;
 use crate::cp_wire::host::HostPlane;
@@ -880,7 +880,7 @@ pub struct JobRegisterInputs<'a> {
 }
 
 /// Register the complete control-plane background job suite (excluding scheduler drain/topology/upkeep
-/// loops already owned by `wiring.rs` and `scheduler-daemon`). Returns the S9 registrations.
+/// loops already owned by `wiring.rs` and `scheduler_runtime.rs`). Returns the S9 registrations.
 pub fn register(
     runner: &Arc<JobRunner>,
     i: JobRegisterInputs<'_>,

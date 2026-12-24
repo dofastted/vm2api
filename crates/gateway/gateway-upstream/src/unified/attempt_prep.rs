@@ -863,7 +863,7 @@ impl FailoverRunner {
         materialize_images_cfg: bool,
         deadline: Instant,
         eff_deadline_ms: u64,
-        claude_slot: bool,
+        translation_scope: crate::prompt_translation::PromptTranslationScope<'_>,
         native_redactor: &NativeRedactor,
         redaction_enabled: bool,
     ) -> Result<Arc<NormalizedFlatRequest>, Step2NormalizeAbort> {
@@ -888,11 +888,7 @@ impl FailoverRunner {
         crate::prompt_translation::translate_prompt(
             self.prompt_translator(),
             &mut parsed,
-            crate::prompt_translation::PromptTranslationScope {
-                claude_slot,
-                anthropic_inbound: parsed_inbound.endpoint_kind.wire_protocol()
-                    == WireProtocol::Anthropic,
-            },
+            translation_scope,
             crate::prompt_translation::PromptTranslationBudget {
                 deadline,
                 total_ms: eff_deadline_ms,

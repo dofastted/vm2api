@@ -20,6 +20,7 @@ mod codex_files;
 mod listeners;
 mod redis_slot;
 mod state;
+mod translations;
 mod turn_lease;
 pub use listeners::{
     RedisUsageLogsEvent, spawn_pg_notify_listener, spawn_redis_invalidation_subscriber,
