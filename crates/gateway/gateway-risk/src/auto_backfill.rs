@@ -921,7 +921,7 @@ pub struct DynamicRuleBlockHit {
 // Serialize removals with the original writes. An immediate T+0 match can trip
 // before the worker has persisted the refusal that populated the index.
 enum BackfillJob {
-    Learn(Box<RefusalLearnEvent>),
+    Learn(Box<RefusalLearnEvent>, bool),
     TripChunk(String),
 }
 
@@ -972,7 +972,7 @@ impl AutoBackfillEngine {
                         break;
                     };
                     match job {
-                        BackfillJob::Learn(ev) => eng.process_learn_event_async(*ev).await,
+                        BackfillJob::Learn(ev, chunk_is_new) => eng.learn(*ev, chunk_is_new).await,
                         BackfillJob::TripChunk(sha) => {
                             if let Err(error) = eng.store.trip_chunk_guard(&sha).await {
                                 tracing::warn!(%error, "failed to persist refusal chunk circuit breaker");
@@ -1074,7 +1074,13 @@ impl AutoBackfillEngine {
     /// - T+0: synchronously updates in-memory `ChunkGuardIndex` for indexable attack slices;
     /// - Enqueues `RefusalLearnEvent` via bounded `try_send` (`256`, 0 ms) for async persistence &
     ///   Stage 3A/3B rule synthesis.
-    pub fn submit_learn_event(&self, mut event: RefusalLearnEvent) {
+    pub fn submit_learn_event(&self, event: RefusalLearnEvent) {
+        self.submit_refusal(event, false);
+    }
+
+    /// `chunk_is_new`: no refusal held this event's chunk row before it, so a false-positive
+    /// verdict may take the chunk back.
+    pub(crate) fn submit_refusal(&self, mut event: RefusalLearnEvent, chunk_is_new: bool) {
         // Stage 2 T+0 synchronous chunk index update for immediate next-request Tier-1 coverage
         let new_entries = event.chunk_entries();
         if new_entries.is_empty() {
@@ -1096,7 +1102,10 @@ impl AutoBackfillEngine {
             }
         }
         self.chunk_index.store(Arc::new(next));
-        if let Err(error) = self.learn_tx.try_send(BackfillJob::Learn(Box::new(event))) {
+        if let Err(error) = self
+            .learn_tx
+            .try_send(BackfillJob::Learn(Box::new(event), chunk_is_new))
+        {
             tracing::warn!(%error, "failed to queue refusal learning");
         }
     }
@@ -1204,6 +1213,35 @@ impl AutoBackfillEngine {
     /// Background async worker for Stage 2 DB persistence + Stage 3A cross-principal mining +
     /// Stage 3B deduplicated JEV synthesis + Stage 4 promotion.
     pub async fn process_learn_event_async(&self, ev: RefusalLearnEvent) {
+        self.learn(ev, false).await;
+    }
+
+    /// Take back the chunk this refusal wrote: its row, then its turn in the live index. A row
+    /// that a later refusal has written again stays.
+    async fn release_chunk(&self, ev: &RefusalLearnEvent) {
+        match self
+            .store
+            .remove_chunk_guard(&ev.fingerprint, &ev.request_id)
+            .await
+        {
+            Ok(true) => {
+                let _breaker = self.chunk_breaker.lock();
+                let mut next = (**self.chunk_index.load()).clone();
+                for entry in ev.chunk_entries() {
+                    next.remove_turn(&entry.platform, &entry.turn_sha256);
+                }
+                self.chunk_index.store(Arc::new(next));
+            }
+            Ok(false) => {}
+            Err(error) => tracing::warn!(
+                %error,
+                request_id = %ev.request_id,
+                "[auto_backfill] failed to remove refusal chunk after legitimate adjudication"
+            ),
+        }
+    }
+
+    async fn learn(&self, ev: RefusalLearnEvent, chunk_is_new: bool) {
         // 1. Persist chunk signatures for indexable slices (remember_chunk_guard)
         let chunk_entries = ev.chunk_entries();
         if !chunk_entries.is_empty() {
@@ -1339,6 +1377,9 @@ impl AutoBackfillEngine {
                         },
                         None => false,
                     };
+                    if chunk_is_new {
+                        self.release_chunk(&ev).await;
+                    }
                     tracing::info!(
                         request_id = %ev.request_id,
                         model = %ev.model,

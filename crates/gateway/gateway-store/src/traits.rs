@@ -382,6 +382,21 @@ pub trait RiskDataStore: Send + Sync {
         Ok(false)
     }
 
+    /// Whether an unexpired `refusal_guards` row exists under `fingerprint`. A store that cannot
+    /// tell answers yes, so that nothing of someone else's gets deleted.
+    async fn has_live_guard(&self, _fingerprint: &str) -> Result<bool, StoreError> {
+        Ok(true)
+    }
+
+    /// Delete the chunk row `request_id` wrote, unless a later refusal has written it again.
+    async fn remove_chunk_guard(
+        &self,
+        _fingerprint: &str,
+        _request_id: &str,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn remember_chunk_guard(
         &self,

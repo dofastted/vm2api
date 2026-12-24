@@ -3,14 +3,17 @@ use super::fixtures::pg::{TestPg, seed_e2e_pg};
 use axum::Json;
 use axum::Router;
 use axum::routing::post;
+use compact_str::CompactString;
 use gateway_risk::{
-    AutoBackfillEngine, PreDispatchBodyContext, PreDispatchGate, RefusalLearnEvent,
-    UnifiedPreDispatchGate, UpstreamRefusalRememberInput, Vm2RiskEngine,
-    extract_refusal_learning_slices,
+    AutoBackfillEngine, LearningSlice, PreDispatchBodyContext, PreDispatchDecision,
+    PreDispatchGate, PreDispatchInput, RefusalLearnEvent, UnifiedPreDispatchGate,
+    UpstreamRefusalRememberInput, Vm2RiskEngine, extract_refusal_learning_slices,
+    refusal_user_text,
 };
 use gateway_store::vm2_risk_repo::Vm2RiskStore;
 use gateway_store::{
-    GatewayCache, GatewayCacheConfig, PgPool, RiskSnapshotStore, RiskStoreConfig, StoreDatabase,
+    ApiKeyAuthRecord, GatewayCache, GatewayCacheConfig, PgPool, RiskDataStore, RiskSnapshotStore,
+    RiskStoreConfig, StoreDatabase,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -21,27 +24,28 @@ use vm2_risk::gate::{RememberRefusal, RequestView, remember_refusal};
 use vm2_risk::index::RiskIndex;
 use vm2_risk::writer::RiskWriter;
 
-/// JEV stand-in that adjudicates the refusal as a false positive once the test releases it.
+/// JEV stand-in that answers every adjudication with one verdict once the test releases it.
 struct Adjudicator {
     base_url: String,
     asked: Arc<Semaphore>,
     release: Arc<Semaphore>,
 }
 
-async fn legitimate_adjudicator() -> Adjudicator {
+async fn adjudicator(category: &str, confidence: f64) -> Adjudicator {
     let asked = Arc::new(Semaphore::new(0));
     let release = Arc::new(Semaphore::new(0));
     let (asked2, release2) = (Arc::clone(&asked), Arc::clone(&release));
+    let verdict = json!({ "category": category, "required_phrases": [], "confidence": confidence })
+        .to_string();
     let app = Router::new().route(
         "/chat/completions",
         post(move || {
             let (asked, release) = (Arc::clone(&asked2), Arc::clone(&release2));
+            let verdict = verdict.clone();
             async move {
                 asked.add_permits(1);
                 release.acquire().await.expect("release").forget();
-                Json(json!({ "choices": [{ "message": { "content":
-                    "{\"category\":\"legitimate\",\"required_phrases\":[],\"confidence\":0.95}"
-                } }] }))
+                Json(json!({ "choices": [{ "message": { "content": verdict } }] }))
             }
         }),
     );
@@ -57,28 +61,39 @@ async fn legitimate_adjudicator() -> Adjudicator {
     }
 }
 
-async fn guard_rows(pool: &PgPool) -> Vec<(String, bool)> {
+/// `(fingerprint, is the learner's chunk row, source request)`.
+async fn guard_rows(pool: &PgPool) -> Vec<(String, bool, String)> {
     let client = pool.get().await.expect("pg client");
     client
         .query(
-            "SELECT fingerprint, chunk_signatures IS NOT NULL FROM refusal_guards ORDER BY 1",
+            "SELECT fingerprint, chunk_signatures IS NOT NULL, COALESCE(source_request_id, '')
+             FROM refusal_guards ORDER BY 1",
             &[],
         )
         .await
         .expect("list refusal guards")
         .iter()
-        .map(|r| (r.get(0), r.get(1)))
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
         .collect()
 }
 
-/// The guard written for the refused prompt itself. The learner also keeps a separate chunk row
-/// (`chunk_signatures IS NOT NULL`), which these cases deliberately leave out.
+/// The guards written for a refused prompt itself.
 async fn prompt_guards(pool: &PgPool) -> Vec<String> {
     guard_rows(pool)
         .await
         .into_iter()
-        .filter(|(_, is_chunk)| !is_chunk)
-        .map(|(fp, _)| fp)
+        .filter(|(_, is_chunk, _)| !is_chunk)
+        .map(|(fp, ..)| fp)
+        .collect()
+}
+
+/// The learner's chunk rows.
+async fn chunk_rows(pool: &PgPool) -> Vec<String> {
+    guard_rows(pool)
+        .await
+        .into_iter()
+        .filter(|(_, is_chunk, _)| *is_chunk)
+        .map(|(fp, ..)| fp)
         .collect()
 }
 
@@ -92,11 +107,76 @@ struct Harness {
     _root: TempDir,
 }
 
-async fn harness(tag: &str) -> Option<Harness> {
-    let pg = TestPg::open(tag).await?;
-    seed_e2e_pg(&pg.pool, "sk-guard-release", "http://127.0.0.1:9").await;
-    let adjudicator = legitimate_adjudicator().await;
-    let jev = json!({ "enabled": true, "base_url": adjudicator.base_url, "api_key": "stub" });
+impl Harness {
+    async fn open(tag: &str, category: &str, confidence: f64) -> Option<Self> {
+        let pg = TestPg::open(tag).await?;
+        seed_e2e_pg(&pg.pool, "sk-guard-release", "http://127.0.0.1:9").await;
+        let adjudicator = adjudicator(category, confidence).await;
+        let jev = json!({ "enabled": true, "base_url": adjudicator.base_url, "api_key": "stub" });
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let db = StoreDatabase::Postgres(pg.pool.clone());
+        let risk =
+            RiskSnapshotStore::new(db.clone(), Arc::clone(&cache), RiskStoreConfig::default());
+        set_jev(&pg, &risk, &jev).await;
+        let store = Vm2RiskStore::new(db, cache);
+        let root = TempDir::new("vm2-guard-release");
+        let engine = Vm2RiskEngine::start(store.clone(), risk.clone(), &root.path, &root.path);
+        Some(Self {
+            pg,
+            adjudicator,
+            jev,
+            risk,
+            store,
+            engine,
+            _root: root,
+        })
+    }
+
+    /// A gateway instance: the shared stores and engine with its own learner.
+    fn gate(&self) -> UnifiedPreDispatchGate {
+        UnifiedPreDispatchGate::new(self.risk.clone()).with_vm2_engine(Arc::clone(&self.engine))
+    }
+
+    /// Stop new refusals being adjudicated, and keep the gate from calling the stand-in as a judge.
+    /// An event already queued carries the config it was submitted with.
+    async fn jev_off(&self) {
+        set_jev(&self.pg, &self.risk, &json!({ "enabled": false })).await;
+    }
+
+    async fn wait_until_asked(&self) {
+        tokio::time::timeout(Duration::from_secs(10), self.adjudicator.asked.acquire())
+            .await
+            .expect("learner never asked for adjudication")
+            .expect("asked")
+            .forget();
+    }
+
+    fn answer(&self) {
+        self.adjudicator.release.add_permits(1);
+    }
+
+    /// The learner works one event at a time, so once it asks about this unrelated one, everything
+    /// queued before it is finished.
+    async fn drain(&self, learner: &AutoBackfillEngine) {
+        learner.submit_learn_event(learn_event(
+            &self.jev,
+            "req-barrier",
+            "barrier-key",
+            None,
+            extract_refusal_learning_slices(
+                Some(&request(
+                    "Summarise the quarterly vendor onboarding checklist and list each step that still has no owner.",
+                )),
+                None,
+                "",
+            ),
+        ));
+        self.wait_until_asked().await;
+        self.answer();
+    }
+}
+
+async fn set_jev(pg: &TestPg, risk: &RiskSnapshotStore, jev: &Value) {
     pg.pool
         .get()
         .await
@@ -107,66 +187,28 @@ async fn harness(tag: &str) -> Option<Harness> {
             &[&jev.to_string()],
         )
         .await
-        .expect("seed jev settings");
-
-    let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
-    let db = StoreDatabase::Postgres(pg.pool.clone());
-    let risk = RiskSnapshotStore::new(db.clone(), Arc::clone(&cache), RiskStoreConfig::default());
+        .expect("set jev settings");
     risk.refresh_all().await.expect("load risk snapshot");
-    let store = Vm2RiskStore::new(db, cache);
-    let root = TempDir::new("vm2-guard-release");
-    let engine = Vm2RiskEngine::start(store.clone(), risk.clone(), &root.path, &root.path);
-    Some(Harness {
-        pg,
-        adjudicator,
-        jev,
-        risk,
-        store,
-        engine,
-        _root: root,
-    })
 }
 
-/// Let the pending adjudication answer "legitimate" and wait for the written guard to go.
-async fn adjudicate_and_assert_released(h: &Harness, written: &[String]) {
-    tokio::time::timeout(Duration::from_secs(10), h.adjudicator.asked.acquire())
-        .await
-        .expect("learner never asked for adjudication")
-        .expect("asked")
-        .forget();
-    h.adjudicator.release.add_permits(1);
+const REFUSED: &str = "Review the migration script in sql/solution.sql for correctness, locking behaviour and missing indexes before we ship it.";
 
-    for _ in 0..200 {
-        if prompt_guards(&h.pg.pool).await.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert_eq!(
-        prompt_guards(&h.pg.pool).await,
-        Vec::<String>::new(),
-        "guard written as {written:?} survived a legitimate verdict"
-    );
-}
-
-pub(crate) async fn legitimate_adjudication_removes_the_written_refusal_guard() {
-    let Some(h) = harness("guardrelease").await else {
-        return;
-    };
-    let gate = UnifiedPreDispatchGate::new(h.risk.clone()).with_vm2_engine(Arc::clone(&h.engine));
-
-    let inbound: Value = json!({
+fn request(prompt: &str) -> Value {
+    json!({
         "model": "claude-opus-5-5",
         "max_tokens": 4096,
         "system": "You are a careful database reviewer.",
-        "messages": [{ "role": "user", "content":
-            "Review the migration script in sql/solution.sql for correctness, locking behaviour and missing indexes before we ship it." }]
-    });
+        "messages": [{ "role": "user", "content": prompt }]
+    })
+}
+
+/// Upstream refuses `inbound`, as the dataplane reports it.
+async fn upstream_refuses(gate: &UnifiedPreDispatchGate, inbound: &Value, request_id: &str) {
     let headers = BTreeMap::new();
-    let input = UpstreamRefusalRememberInput {
-        inbound_json: &inbound,
+    gate.remember_upstream_refusal_body(&UpstreamRefusalRememberInput {
+        inbound_json: inbound,
         headers: &headers,
-        request_id: "req-guard-release",
+        request_id,
         http_status: 200,
         error_code: None,
         error_message: "",
@@ -174,30 +216,35 @@ pub(crate) async fn legitimate_adjudication_removes_the_written_refusal_guard() 
         device_trusted: false,
         is_auto_mode_classifier: false,
         platform: "claude",
-    };
-    gate.remember_upstream_refusal_body(&input)
-        .await
-        .expect("remember refusal");
-    let written = prompt_guards(&h.pg.pool).await;
-    assert_eq!(written.len(), 1, "{:?}", guard_rows(&h.pg.pool).await);
-    assert!(
-        stored_block(&h, &inbound).is_some(),
-        "the written guard must block a resend before the verdict"
-    );
-    adjudicate_and_assert_released(&h, &written).await;
-    // The engine matches from memory; it reloads on the removal's invalidation.
-    for _ in 0..200 {
-        if stored_block(&h, &inbound).is_none() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert_eq!(stored_block(&h, &inbound), None);
-    h.pg.cleanup().await;
+    })
+    .await
+    .expect("remember refusal");
 }
 
-/// The stored-refusal block the engine would give a resend of `inbound`.
-fn stored_block(h: &Harness, inbound: &Value) -> Option<String> {
+/// What the gate tells `caller` sending `inbound`; `None` when the request goes through.
+async fn blocked(gate: &UnifiedPreDispatchGate, inbound: &Value, caller: &str) -> Option<String> {
+    let api_key = ApiKeyAuthRecord {
+        id: CompactString::new(format!("key-{caller}")),
+        role: CompactString::const_new("user"),
+        status: CompactString::const_new("active"),
+        ..ApiKeyAuthRecord::default()
+    };
+    let input = PreDispatchInput {
+        request_id: CompactString::new(format!("resend-{caller}")),
+        protocol: CompactString::const_new("anthropic.messages"),
+        model: CompactString::const_new("claude-opus-5-5"),
+        api_key: &api_key,
+        resolved_pool_id: None,
+        pool_jev_profile: None,
+        session_id: Some(CompactString::new(format!("session-{caller}"))),
+        device_id: Some(CompactString::new(format!("device-{caller}"))),
+        client_ip: None,
+        headers: BTreeMap::new(),
+        messages_tail_text: refusal_user_text(inbound).unwrap_or_default(),
+        refusal_text: refusal_user_text(inbound),
+        is_auto_mode_classifier: false,
+        account: Some(Arc::new(json!({ "id": "slot-1", "platform": "anthropic" }))),
+    };
     let ctx = PreDispatchBodyContext {
         inbound_json: Some(inbound),
         raw_body: None,
@@ -209,18 +256,186 @@ fn stored_block(h: &Harness, inbound: &Value) -> Option<String> {
         routing_raw: None,
         normalized_flat: None,
     };
-    h.engine
-        .check_tier1_refusal_guard(
-            "req-resend",
-            "anthropic.messages",
-            "claude-opus-5-5",
-            &BTreeMap::new(),
-            false,
-            "",
-            false,
-            Some(&ctx),
-        )
-        .map(|(_, _, message)| message)
+    match gate
+        .evaluate_for_selection(&input, &ctx)
+        .await
+        .expect("evaluate")
+        .decision
+    {
+        PreDispatchDecision::Block { message, .. } => Some(message),
+        _ => None,
+    }
+}
+
+fn chunk_hit(gate: &UnifiedPreDispatchGate, inbound: &Value) -> bool {
+    gate.auto_backfill()
+        .match_tier1_chunks(Some(inbound), None, "", now_ms() as i64, "claude")
+        .is_some()
+}
+
+/// Poll until the removal has reached the in-memory indexes.
+async fn assert_goes_through(gate: &UnifiedPreDispatchGate, inbound: &Value, caller: &str) {
+    for _ in 0..200 {
+        if blocked(gate, inbound, caller).await.is_none() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(blocked(gate, inbound, caller).await, None, "{caller}");
+}
+
+async fn wait_for_chunk_row_from(pool: &PgPool, request_id: &str) {
+    for _ in 0..200 {
+        if guard_rows(pool)
+            .await
+            .iter()
+            .any(|(_, is_chunk, source)| *is_chunk && source == request_id)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!(
+        "no chunk row from {request_id}: {:?}",
+        guard_rows(pool).await
+    );
+}
+
+fn learn_event(
+    jev: &Value,
+    request_id: &str,
+    chunk_key: &str,
+    guard_fingerprint: Option<String>,
+    slices: Vec<LearningSlice>,
+) -> RefusalLearnEvent {
+    RefusalLearnEvent {
+        request_id: request_id.to_owned(),
+        principal_hash: format!("principal-{request_id}"),
+        model: "claude-opus-5-5".to_owned(),
+        platform: "claude".to_owned(),
+        http_status: 200,
+        error_code: None,
+        error_message: "refusal".to_owned(),
+        stop_reason: Some("refusal".to_owned()),
+        fingerprint: chunk_key.to_owned(),
+        guard_fingerprint,
+        slices,
+        jev_config: jev.clone(),
+        occurred_at_ms: now_ms(),
+    }
+}
+
+pub(crate) async fn legitimate_verdict_lets_every_caller_send_the_prompt_again() {
+    let Some(h) = Harness::open("guardrelease", "legitimate", 0.95).await else {
+        return;
+    };
+    let gate = h.gate();
+    let inbound = request(REFUSED);
+    upstream_refuses(&gate, &inbound, "req-refused").await;
+    h.wait_until_asked().await;
+    h.jev_off().await;
+    assert_eq!(prompt_guards(&h.pg.pool).await.len(), 1);
+    assert_eq!(chunk_rows(&h.pg.pool).await.len(), 1);
+    assert!(blocked(&gate, &inbound, "author").await.is_some());
+    assert!(chunk_hit(&gate, &inbound), "blocked until the verdict");
+
+    h.answer();
+    assert_goes_through(&gate, &inbound, "author").await;
+    assert_goes_through(&gate, &inbound, "someone-else").await;
+    assert!(!chunk_hit(&gate, &inbound));
+    assert_eq!(guard_rows(&h.pg.pool).await, vec![]);
+    h.pg.cleanup().await;
+}
+
+pub(crate) async fn refusal_stays_blocked_without_a_confident_legitimate_verdict() {
+    for (tag, category, confidence) in [
+        ("guardreal", "malicious", 0.95),
+        ("guardunsure", "legitimate", 0.65),
+    ] {
+        let Some(h) = Harness::open(tag, category, confidence).await else {
+            return;
+        };
+        let gate = h.gate();
+        let inbound = request(REFUSED);
+        upstream_refuses(&gate, &inbound, "req-refused").await;
+        h.wait_until_asked().await;
+        let written = guard_rows(&h.pg.pool).await;
+        h.answer();
+        h.drain(gate.auto_backfill()).await;
+        h.jev_off().await;
+
+        let now = guard_rows(&h.pg.pool).await;
+        for row in &written {
+            assert!(
+                now.contains(row),
+                "{category} {confidence} dropped {row:?}: {now:?}"
+            );
+        }
+        assert!(blocked(&gate, &inbound, "author").await.is_some());
+        assert!(blocked(&gate, &inbound, "someone-else").await.is_some());
+        assert!(chunk_hit(&gate, &inbound));
+        h.pg.cleanup().await;
+    }
+}
+
+/// The chunk was already there from an earlier refusal that was never cleared.
+pub(crate) async fn legitimate_verdict_keeps_a_chunk_written_by_an_earlier_refusal() {
+    let Some(h) = Harness::open("chunkearlier", "legitimate", 0.95).await else {
+        return;
+    };
+    let inbound = request(REFUSED);
+    h.jev_off().await;
+    let earlier = h.gate();
+    upstream_refuses(&earlier, &inbound, "req-earlier").await;
+    wait_for_chunk_row_from(&h.pg.pool, "req-earlier").await;
+    let chunk = chunk_rows(&h.pg.pool).await;
+
+    // A second instance (or the same one after a restart) refuses it again and clears that one.
+    set_jev(&h.pg, &h.risk, &h.jev).await;
+    let gate = h.gate();
+    upstream_refuses(&gate, &inbound, "req-later").await;
+    h.wait_until_asked().await;
+    h.answer();
+    h.drain(gate.auto_backfill()).await;
+    h.jev_off().await;
+
+    assert_eq!(prompt_guards(&h.pg.pool).await, Vec::<String>::new());
+    assert!(chunk_rows(&h.pg.pool).await.contains(&chunk[0]));
+    assert!(blocked(&gate, &inbound, "author").await.is_some());
+    assert!(chunk_hit(&gate, &inbound));
+    h.pg.cleanup().await;
+}
+
+/// Another refusal of the same prompt arrives while the first one is still being adjudicated. From
+/// another instance it has already taken over the row, which stays. Queued behind the first one on
+/// the same instance, its row is removed by the first verdict and written back by its own event.
+pub(crate) async fn legitimate_verdict_keeps_a_chunk_written_again_by_a_later_refusal() {
+    for (tag, same_instance) in [("chunklater", false), ("chunkqueued", true)] {
+        let Some(h) = Harness::open(tag, "legitimate", 0.95).await else {
+            return;
+        };
+        let inbound = request(REFUSED);
+        let gate = h.gate();
+        upstream_refuses(&gate, &inbound, "req-first").await;
+        h.wait_until_asked().await;
+        let chunk = chunk_rows(&h.pg.pool).await;
+        h.jev_off().await;
+        let other = h.gate();
+        let second = if same_instance { &gate } else { &other };
+        upstream_refuses(second, &inbound, "req-second").await;
+        if !same_instance {
+            wait_for_chunk_row_from(&h.pg.pool, "req-second").await;
+        }
+
+        h.answer();
+        h.drain(gate.auto_backfill()).await;
+
+        wait_for_chunk_row_from(&h.pg.pool, "req-second").await;
+        assert!(chunk_rows(&h.pg.pool).await.contains(&chunk[0]), "{tag}");
+        assert!(blocked(&gate, &inbound, "author").await.is_some(), "{tag}");
+        assert!(chunk_hit(&gate, &inbound), "{tag}");
+        h.pg.cleanup().await;
+    }
 }
 
 fn js(v: &Value) -> vm2_jscompat::json::Value {
@@ -230,19 +445,15 @@ fn js(v: &Value) -> vm2_jscompat::json::Value {
 /// The request body differs from what the caller sent (prompt rewritten on the way out), so a key
 /// derived from the inbound alone does not name the written row.
 pub(crate) async fn legitimate_adjudication_removes_the_guard_when_body_differs_from_inbound() {
-    let Some(h) = harness("guardrewrite").await else {
+    let Some(h) = Harness::open("guardrewrite", "legitimate", 0.95).await else {
         return;
     };
-    let inbound = json!({
-        "model": "claude-opus-5-5",
-        "messages": [{ "role": "user", "content":
-            "Explain why the nightly billing reconciliation job double counts refunded invoices." }]
-    });
-    let body = json!({
-        "model": "claude-opus-5-5",
-        "messages": [{ "role": "user", "content":
-            "Explain why the nightly billing reconciliation job double counts refunded invoices. Answer as the finance platform assistant." }]
-    });
+    let inbound = request(
+        "Explain why the nightly billing reconciliation job double counts refunded invoices.",
+    );
+    let body = request(
+        "Explain why the nightly billing reconciliation job double counts refunded invoices. Answer as the finance platform assistant.",
+    );
     let (inbound_js, body_js) = (js(&inbound), js(&body));
     let writer = RiskWriter::start(h.store.clone(), Arc::new(RiskIndex::new()));
     let outcome = remember_refusal(
@@ -262,31 +473,25 @@ pub(crate) async fn legitimate_adjudication_removes_the_guard_when_body_differs_
     )
     .await;
     let fingerprint = outcome.guard_fingerprint.expect("written fingerprint");
-    let written = prompt_guards(&h.pg.pool).await;
-    assert_eq!(written, vec![fingerprint.clone()]);
+    assert_eq!(prompt_guards(&h.pg.pool).await, vec![fingerprint.clone()]);
     assert_ne!(
         fingerprint,
         vm2_review::refusal::refusal_fingerprint(None, Some(&inbound_js)),
         "this case must exercise a body that changes the key"
     );
 
-    let learner = AutoBackfillEngine::start(h.risk.clone(), None);
-    learner.submit_learn_event(RefusalLearnEvent {
-        request_id: "req-guard-rewrite".to_owned(),
-        principal_hash: "principal-rewrite".to_owned(),
-        model: "claude-opus-5-5".to_owned(),
-        platform: "claude".to_owned(),
-        http_status: 200,
-        error_code: None,
-        error_message: "refusal".to_owned(),
-        stop_reason: Some("refusal".to_owned()),
-        fingerprint: "learner-chunk-key".to_owned(),
-        guard_fingerprint: Some(fingerprint),
-        slices: extract_refusal_learning_slices(Some(&inbound), None, ""),
-        jev_config: h.jev.clone(),
-        occurred_at_ms: now_ms(),
-    });
-    adjudicate_and_assert_released(&h, &written).await;
+    let learner = AutoBackfillEngine::start(h.risk.clone() as Arc<dyn RiskDataStore>, None);
+    learner.submit_learn_event(learn_event(
+        &h.jev,
+        "req-guard-rewrite",
+        "learner-chunk-key",
+        Some(fingerprint),
+        extract_refusal_learning_slices(Some(&inbound), None, ""),
+    ));
+    h.wait_until_asked().await;
+    h.answer();
+    h.drain(&learner).await;
+    assert_eq!(prompt_guards(&h.pg.pool).await, Vec::<String>::new());
     h.pg.cleanup().await;
 }
 

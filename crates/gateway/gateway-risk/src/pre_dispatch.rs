@@ -692,6 +692,20 @@ fn engine_refusal_kind(decision: &vm2_gate::decision::Decision) -> Option<&'stat
     }
 }
 
+/// The row key of the learner's chunk for a refused request.
+fn learn_fingerprint(
+    inbound: &serde_json::Value,
+    slices: &[crate::auto_backfill::LearningSlice],
+) -> String {
+    let model = inbound.get("model").and_then(|v| v.as_str()).unwrap_or("");
+    refusal_user_text(inbound)
+        .map(|u| prompt_fingerprint(model, &u))
+        .unwrap_or_else(|| {
+            let first = slices.first().map(|s| s.text.as_str()).unwrap_or("");
+            normalized_turn_sha256(first)
+        })
+}
+
 fn pass_intercept_json(by: &str) -> String {
     format!(r#"{{"kind":"pass","by":"{by}","keyword":"","rule":""}}"#)
 }
@@ -1291,6 +1305,7 @@ impl UnifiedPreDispatchGate {
         &self,
         input: &UpstreamRefusalRememberInput<'_>,
         guard_fingerprint: Option<String>,
+        chunk_is_new: bool,
     ) {
         if input.is_auto_mode_classifier {
             return;
@@ -1324,12 +1339,7 @@ impl UnifiedPreDispatchGate {
             .get("model")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let fingerprint = refusal_user_text(input.inbound_json)
-            .map(|u| prompt_fingerprint(model, &u))
-            .unwrap_or_else(|| {
-                let first = slices.first().map(|s| s.text.as_str()).unwrap_or("");
-                normalized_turn_sha256(first)
-            });
+        let fingerprint = learn_fingerprint(input.inbound_json, &slices);
 
         let p_seed = input
             .headers
@@ -1348,7 +1358,7 @@ impl UnifiedPreDispatchGate {
         };
 
         let now_ms = Utc::now().timestamp_millis().max(0) as u64;
-        self.auto_backfill.submit_learn_event(RefusalLearnEvent {
+        let event = RefusalLearnEvent {
             request_id: input.request_id.to_owned(),
             principal_hash,
             model: model.to_owned(),
@@ -1362,7 +1372,19 @@ impl UnifiedPreDispatchGate {
             slices,
             jev_config: snapshot.jev_config.clone(),
             occurred_at_ms: now_ms,
-        });
+        };
+        self.auto_backfill.submit_refusal(event, chunk_is_new);
+    }
+
+    /// Asked before this refusal writes anything. When the store cannot tell, the chunk counts
+    /// as someone else's and is kept.
+    async fn chunk_is_new(&self, inbound: &serde_json::Value) -> bool {
+        let slices = extract_refusal_learning_slices(Some(inbound), None, "");
+        if slices.is_empty() {
+            return false;
+        }
+        let key = learn_fingerprint(inbound, &slices);
+        matches!(self.store.has_live_guard(&key).await, Ok(false))
     }
 
     pub fn clear_ban_cache(&self) {
@@ -4033,6 +4055,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         if input.is_auto_mode_classifier {
             return Ok(None);
         }
+        let chunk_is_new = self.chunk_is_new(input.inbound_json).await;
         // Write first: the learner may delete the guard as a false positive, which needs the
         // written key and must not run ahead of the write.
         let outcome = match self.vm2_engine.as_ref() {
@@ -4042,7 +4065,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         let (guard_fingerprint, disposition) = outcome
             .map(|o| (o.guard_fingerprint, o.disposition))
             .unwrap_or_default();
-        self.maybe_submit_auto_backfill(input, guard_fingerprint);
+        self.maybe_submit_auto_backfill(input, guard_fingerprint, chunk_is_new);
         Ok(disposition.and_then(|d| d.expires_at))
     }
 

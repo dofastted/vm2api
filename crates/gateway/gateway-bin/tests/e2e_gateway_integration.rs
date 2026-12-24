@@ -222,8 +222,24 @@ async fn ws_responses_cancel_forwards_upstream_terminal_usage_and_bills() {
         .await;
 }
 #[tokio::test]
-async fn legitimate_adjudication_removes_the_written_refusal_guard() {
-    e2e_gateway::refusal_guard_release::legitimate_adjudication_removes_the_written_refusal_guard()
+async fn legitimate_verdict_lets_every_caller_send_the_prompt_again() {
+    e2e_gateway::refusal_guard_release::legitimate_verdict_lets_every_caller_send_the_prompt_again(
+    )
+    .await;
+}
+#[tokio::test]
+async fn refusal_stays_blocked_without_a_confident_legitimate_verdict() {
+    e2e_gateway::refusal_guard_release::refusal_stays_blocked_without_a_confident_legitimate_verdict()
+        .await;
+}
+#[tokio::test]
+async fn legitimate_verdict_keeps_a_chunk_written_by_an_earlier_refusal() {
+    e2e_gateway::refusal_guard_release::legitimate_verdict_keeps_a_chunk_written_by_an_earlier_refusal()
+        .await;
+}
+#[tokio::test]
+async fn legitimate_verdict_keeps_a_chunk_written_again_by_a_later_refusal() {
+    e2e_gateway::refusal_guard_release::legitimate_verdict_keeps_a_chunk_written_again_by_a_later_refusal()
         .await;
 }
 #[tokio::test]
