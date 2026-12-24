@@ -620,8 +620,8 @@ mod tests {
     fn resolve_prompt_policy_precedence_and_provider_exempt() {
         use compact_str::CompactString;
         use scheduler_proto::{
-            BackendNodeConfig, NodeCapacityConfig, NodeType, PoolMemberConfig, PromptMaskMode,
-            PromptPolicySource, Provider, WeightTierMode,
+            BackendNodeConfig, MemberRole, NodeCapacityConfig, NodeType, PoolMemberConfig,
+            PromptMaskMode, PromptPolicySource, Provider, WeightTierMode,
         };
 
         let mut raw = ConfigSnapshot::default();

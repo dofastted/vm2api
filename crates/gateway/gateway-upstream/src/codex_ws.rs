@@ -133,7 +133,6 @@ struct SessionTransport {
 enum TransportState {
     WebSocket { failures: u32 },
     Cooldown { since: Instant, duration: Duration },
-    Http,
 }
 
 impl SessionTransport {

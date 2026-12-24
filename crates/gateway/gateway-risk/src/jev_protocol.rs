@@ -332,11 +332,6 @@ impl VerdictCache {
             },
         );
     }
-
-    fn clear(&mut self) {
-        self.map.clear();
-        self.order.clear();
-    }
 }
 
 #[derive(Clone, Debug)]
