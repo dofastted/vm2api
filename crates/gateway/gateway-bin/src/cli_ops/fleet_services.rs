@@ -346,7 +346,7 @@ fn egress_outcome(mut done: Done, egress: Value) -> Done {
         });
     }
     done.ok &= egress["ok"] == true;
-    done.report["egress_switch"] = egress;
+    done.report["egress_refresh"] = egress;
     done
 }
 
@@ -431,7 +431,7 @@ async fn execute(cli: &Cli, env: &SlotEnv) -> Result<Done, String> {
     // A lost answer must not lose the reports above.
     let egress = post(
         &gateway,
-        "/api/panel/proxies/replace-go",
+        "/api/panel/proxies/refresh-helpers",
         &json!({}),
         timeout,
     )

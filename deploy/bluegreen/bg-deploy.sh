@@ -174,7 +174,7 @@ node_preflight() { # node_preflight <color>
 
 # 6 旧实例退出后收尾（部署时在后台以 --finish 重新调用本脚本）
 finish() { # finish <old> <new>
-  local old=$1 new=$2 switched='go exit helper switch finished'
+  local old=$1 new=$2 switched='exit helper refresh finished'
   docker wait "$(cname "$old")" >/dev/null 2>&1 || true
   dc "$old" down --timeout 5 >/dev/null 2>&1 || true
   hap_set "$old" maint

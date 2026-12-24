@@ -80,7 +80,7 @@ async fn serve(panel: Arc<Panel>) -> String {
             ),
         )
         .route(
-            "/api/panel/proxies/replace-go",
+            "/api/panel/proxies/refresh-helpers",
             post(|State(p): State<Arc<Panel>>| async move {
                 p.note("egress", Value::Null);
                 let report = p.egress.lock().clone();

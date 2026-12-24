@@ -718,7 +718,7 @@ Claude 槽测试走官方 CC 入站（`/v1/messages`）。GPT/Codex 槽测试走
 | PUT | `/proxies/:id` 改 host/port/账密 |
 | POST | `/proxies/:id/enable` · `/disable` · `/bind` · `/unbind` · `/reveal` · `/geo` · `/anthropic-probe` |
 | DELETE | `/proxies/:id` |
-| POST | `/proxies/replace-go`：把仍跑 Go `kin-egress` 的出口代理逐个换成当前程序（仅管理员；`fleet-services` 升级后调用）。换前经该出口发一次 DNS 查询；重建用代理当时的配置；换后在 30 秒内重试，任一次有应答即通过；`data.items[].result` 为 `replaced` / `skipped`（检查期间被删除、停用或禁用，未重建） / `failed` / `not_attempted` / `not_forwarding` / `unknown` / `kept_go`，`failed` 另带 `running`（`go` / `rust` / `none` / `unknown`）说明现在跑的是什么；只有 `failed` 使 `data.ok=false`。已是 Rust 或没在运行的不列出 |
+| POST | `/proxies/refresh-helpers`：把仍跑 Go `kin-egress` 的出口代理逐个换成当前程序（仅管理员；`fleet-services` 升级后调用）。换前经该出口发一次 DNS 查询；重建用代理当时的配置；换后在 30 秒内重试，任一次有应答即通过；`data.items[].result` 为 `replaced` / `skipped`（检查期间被删除、停用或禁用，未重建） / `failed` / `not_attempted` / `not_forwarding` / `unknown` / `kept_go`，`failed` 另带 `running`（`go` / `rust` / `none` / `unknown`）说明现在跑的是什么；只有 `failed` 使 `data.ok=false`。已是 Rust 或没在运行的不列出 |
 
 恢复期间协议口 503。每个槽位必须绑定 SOCKS5。`PUT /proxies/config` 的 `disconnect_on_error`（默认 false）：运行时 SOCKS 错误立刻停该槽调度、回写失败并重建 worker；其它健康槽仍可 failover。
 

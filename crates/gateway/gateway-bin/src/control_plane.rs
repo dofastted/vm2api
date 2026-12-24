@@ -1313,7 +1313,7 @@ impl ControlPlaneRuntime {
             // A blue/green install has no post-upgrade `fleet-services` run; a colour that
             // boots as leader (`bg-deploy.sh --restart`) switches its helpers here.
             if rt.handover.bluegreen_enabled() {
-                rt.spawn_go_egress_switch();
+                rt.spawn_egress_refresh();
             }
         }
 
@@ -1321,15 +1321,15 @@ impl ControlPlaneRuntime {
     }
 
     /// Not an activation task: a demotion must not abort a rebuild halfway.
-    fn spawn_go_egress_switch(&self) {
+    fn spawn_egress_refresh(&self) {
         let egress = Arc::clone(&self.slots.egress_runner);
         tokio::spawn(async move {
-            let report = egress.replace_go_helpers().await;
+            let report = egress.refresh_helpers().await;
             // `bg-deploy.sh` waits for this message and copies the line into its deploy log.
             if report["ok"] == true {
-                info!(report = %report, "[egress] go exit helper switch finished");
+                info!(report = %report, "[egress] exit helper refresh finished");
             } else {
-                warn!(report = %report, "[egress] go exit helper switch finished with a failure");
+                warn!(report = %report, "[egress] exit helper refresh finished with a failure");
             }
         });
     }
@@ -1587,7 +1587,7 @@ impl ControlPlaneRuntime {
         let done = self.role.mark_exclusive().await;
         self.cluster.run_deferred_gates().await;
         // The old colour has exited: nothing else is using or rebuilding the exit helpers.
-        self.spawn_go_egress_switch();
+        self.spawn_egress_refresh();
         done
     }
 

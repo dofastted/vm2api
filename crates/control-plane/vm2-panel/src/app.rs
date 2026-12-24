@@ -195,7 +195,7 @@ const VM_COLLECTION: &[&str] = &[
     "fleet-update",
     "reconcile-fingerprints",
 ];
-const PROXY_COLLECTION: &[&str] = &["import", "config", "probe", "replace-go"];
+const PROXY_COLLECTION: &[&str] = &["import", "config", "probe", "refresh-helpers"];
 const RESERVED_VM_IDS: &[&str] = &["active", "create", "create-options", "import", "package"];
 
 /// `isValidVmId(id)` (vm-file.mjs:26-34).

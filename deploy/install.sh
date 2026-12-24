@@ -3015,7 +3015,7 @@ refresh_slot_services() {
     err "控制面缺少槽刷新脚本，不能确认槽内二进制已换到当前版本"
     exit 1
   elif ! docker exec "$container" "${OPS[@]}"; then
-    err "槽内二进制刷新失败，见上方逐槽报告；失败的槽可能仍在跑旧的 cli-node，出口代理见报告中的 egress_switch"
+    err "槽内二进制刷新失败，见上方逐槽报告；失败的槽可能仍在跑旧的 cli-node，出口代理见报告中的 egress_refresh"
     exit 1
   fi
 }

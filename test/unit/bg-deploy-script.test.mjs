@@ -57,14 +57,14 @@ compose)
   esac
   ;;
 exec)
-  if [[ "$*" == *"go exit helper switch"* ]]; then echo yes; else echo 001_init.sql; fi
+  if [[ "$*" == *"exit helper refresh"* ]]; then echo yes; else echo 001_init.sql; fi
   ;;
 logs) exec cat "$S/logs-\${!#}" 2>/dev/null ;; # exec: like the real CLI, a closed pipe kills this process
 wait) ;;
 kill)
   sig=\${1#--signal=}
   name=$2
-  [[ $sig != HUP ]] || echo '{"msg":"[egress] go exit helper switch finished","report":{"ok":true}}' >>"$S/logs-$name"
+  [[ $sig != HUP ]] || echo '{"msg":"[egress] exit helper refresh finished","report":{"ok":true}}' >>"$S/logs-$name"
   if [[ $sig == USR1 && $STUB_USR1 == jobs-stopped ]]; then
     # Started the handover, then stuck in the final flush: no handover-released within the window.
     echo '{"event":"handover-jobs-stopped"}' >>"$S/logs-$name"
@@ -206,6 +206,6 @@ test('bg-deploy.sh records the new colour switching the Go exit helpers', (t) =>
   assert.equal(res.status, 0, res.stderr)
   assert.match(
     fs.readFileSync(path.join(project, 'bluegreen', 'deploy.log'), 'utf8'),
-    /go exit helper switch finished.*"ok":true/,
+    /exit helper refresh finished.*"ok":true/,
   )
 })

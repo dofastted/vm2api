@@ -1797,7 +1797,7 @@
   },
   {
    "method": "POST",
-   "path": "/api/panel/proxies/replace-go",
+   "path": "/api/panel/proxies/refresh-helpers",
    "aliases": [],
    "group": "panel",
    "node_impl": "rust-only (crates/control-plane/vm2-panel/src/handlers/proxies.rs)",

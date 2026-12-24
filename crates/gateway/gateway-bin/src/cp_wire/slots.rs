@@ -524,7 +524,7 @@ impl EgressRunner for HostEgress {
         };
         exec.ensure_proxy(&proxy, cfg.as_ref()).await.map(|_| ())
     }
-    async fn replace_go_helpers(&self) -> Value {
+    async fn refresh_helpers(&self) -> Value {
         if self.mock {
             return json!({ "ok": true, "items": [] });
         }
@@ -550,7 +550,7 @@ impl EgressRunner for HostEgress {
             exec: exec.as_ref(),
             current: &|id| Box::pin(self.row_and_config(id)),
         };
-        vm2_hostports::egress::replace::replace_go_helpers(&helpers, &ids).await
+        vm2_hostports::egress::replace::refresh_helpers(&helpers, &ids).await
     }
     async fn stop(&self, proxy_id: &str) {
         if let Some(exec) = self.exec.get() {
@@ -1820,7 +1820,7 @@ mod tests {
         });
         let _ = runner.exec.set(exec.clone());
         let _ = runner.proxies.set(Arc::downgrade(&proxies));
-        let report = runner.replace_go_helpers().await;
+        let report = runner.refresh_helpers().await;
         let rebuilt = exec.rebuilt.lock().clone();
         (report, rebuilt)
     }

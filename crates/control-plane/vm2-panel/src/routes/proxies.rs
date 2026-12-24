@@ -21,6 +21,6 @@ pub const ROUTES: &[RouteSpec] = &[
     post("/api/panel/proxies/import").done(),
     post("/api/panel/proxies/local").done(),
     post("/api/panel/proxies/probe").done(),
-    post("/api/panel/proxies/replace-go").done(),
+    post("/api/panel/proxies/refresh-helpers").done(),
     post("/api/panel/vms/:id/allocate-proxy").done(),
 ];

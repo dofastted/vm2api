@@ -109,7 +109,7 @@ pub trait Helpers: Send + Sync {
 /// `unknown` (could not tell what is running, left alone), `kept_go` (the configured engine is
 /// Go). Exits that already run Rust or run nothing are not listed. Only a failed switch makes
 /// `ok` false: an exit that was broken beforehand must not fail every upgrade.
-pub async fn replace_go_helpers(helpers: &dyn Helpers, ids: &[String]) -> Value {
+pub async fn refresh_helpers(helpers: &dyn Helpers, ids: &[String]) -> Value {
     // An upgrade's refresh and a blue/green takeover must not walk the exits side by side.
     static LANE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _lane = LANE.lock().await;
@@ -314,7 +314,7 @@ mod tests {
         };
         let ids = ["rust", "dead", "good", "bad", "later"].map(str::to_owned);
 
-        let report = replace_go_helpers(&fake, &ids).await;
+        let report = refresh_helpers(&fake, &ids).await;
 
         assert_eq!(*fake.rebuilt.lock(), ["good", "bad"]);
         assert_eq!(report["ok"], false);
@@ -347,7 +347,7 @@ mod tests {
             ..Fake::default()
         };
 
-        let report = replace_go_helpers(&fake, &["px".to_owned()]).await;
+        let report = refresh_helpers(&fake, &["px".to_owned()]).await;
 
         assert_eq!(report["ok"], true, "{report}");
         assert_eq!(report["items"][0]["result"], "replaced", "{report}");
@@ -361,7 +361,7 @@ mod tests {
             ..Fake::default()
         };
 
-        let report = replace_go_helpers(&fake, &["rust".to_owned()]).await;
+        let report = refresh_helpers(&fake, &["rust".to_owned()]).await;
 
         assert_eq!(report["ok"], true, "{report}");
     }
