@@ -1413,6 +1413,12 @@ def test_probe_due_workers_unlocked_does_not_hold_host_lock():
             release.set()
             worker.join(3)
         assert lock_held_during_probe == [False], lock_held_during_probe
+        # The background loop's locked slice leaves a due worker to the next unlocked pass.
+        host.native_sessions[ENV_ID]._last_health_at = 0.0
+        entered.clear()
+        with host.lock, patch.object(host, "ensure_payload"):
+            host._cleanup_locked(probe=False)
+        assert not entered.is_set(), "a locked cleanup slice ran a health probe"
         host.close()
 
 
