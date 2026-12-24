@@ -837,8 +837,17 @@ impl SchedulerEngine {
                     .credential_health
                     .mode_for_node_type(lease.node_type);
                 let _guard = self.health_tracker.lock_codex(&lease.node_key);
-                if mode != CredentialHealthMode::Off
-                    && !self.uses_gemini_model_test(&lease.node_key)
+                if self.uses_gemini_model_test(&lease.node_key) {
+                    // Reset consecutive non-edge 403 strike counter on GeminiHost without
+                    // validating an untested account.
+                    let _ = self.health_tracker.observe_inference_success(
+                        lease.node_type,
+                        &lease.node_key,
+                        &snap.raw,
+                        &self.delta_ring,
+                        now,
+                    );
+                } else if mode != CredentialHealthMode::Off
                     && self
                         .health_tracker
                         .accepts(&lease.node_key, &lease.codex_grant)
@@ -888,7 +897,10 @@ impl SchedulerEngine {
                 .is_some_and(|f| self.is_stale_rotation_credential_rejection(&lease, f, now));
             let node_fault = outcome == ReleaseOutcome::Error
                 && !stale_rotation_401
-                && failure.is_some_and(|f| !health::is_request_scoped_failure(lease.node_type, f));
+                && failure.is_some_and(|f| {
+                    !health::is_request_scoped_failure(lease.node_type, f)
+                        && !health::is_c_class_soft_backoff_failure(lease.node_type, f)
+                });
             if node_fault
                 && !lease.committed
                 && !lease.strict_session_overflow
@@ -906,11 +918,14 @@ impl SchedulerEngine {
                     let failure_snap = self.config.load();
                     let verdict =
                         self.apply_failure_with_health(&lease, f, failure_snap.as_ref(), now);
+                    let is_c_class_soft =
+                        health::is_c_class_soft_backoff_failure(lease.node_type, f);
                     // R7: only failures attributed to the node count against its quality
-                    // (request faults and cross-node poison requests do not).
+                    // (request faults, C-class soft backoff, and cross-node poison requests do not).
                     if matches!(verdict, FailureVerdict::Recorded)
                         && !stale_rotation_401
                         && !health::is_request_scoped_failure(lease.node_type, f)
+                        && !is_c_class_soft
                     {
                         self.record_quality(&lease.node_key, false, ttft_ms);
                     }

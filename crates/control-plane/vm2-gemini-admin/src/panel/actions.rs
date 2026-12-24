@@ -924,7 +924,7 @@ impl GeminiPanel {
         next.or_else(|| candidates.first()).copied().cloned()
     }
 
-    pub(crate) async fn retest(
+    pub async fn retest(
         &self,
         id: &str,
         requested: Option<&str>,

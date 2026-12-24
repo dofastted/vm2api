@@ -701,12 +701,16 @@ impl SchedulerEngine {
                 let _guard = self.health_tracker.lock_codex(&node.node_key);
                 let rt = self.get_or_ensure_node_state(&node.node_key);
                 let binding = indexed.raw.gemini_turn_bindings.get(&node.node_key);
-                let verdict = self
+                let (verdict, generation_changed) = self
                     .health_tracker
                     .bind_gemini(&node.node_key, binding, now);
                 let mut st = rt.inner.lock();
-                if st.gemini_health.is_some() != verdict.is_some() {
+                if generation_changed || st.gemini_health.is_some() != verdict.is_some() {
                     st.gemini_recheck = None;
+                    st.permanent_unschedulable = false;
+                    st.permanent_reason = None;
+                    st.c_class_backoff_step = 0;
+                    st.first_byte_timeout_streak = 0;
                     if st.dataplane_locked_unschedulable {
                         st.dataplane_locked_unschedulable = false;
                         st.unschedulable_reason = None;

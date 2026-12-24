@@ -22,6 +22,7 @@ pub mod pricing;
 pub mod proxies;
 pub mod proxy_view;
 pub mod release;
+pub mod remediation;
 pub mod request_logs;
 pub mod risk;
 pub mod scheduler_pools;
@@ -100,5 +101,6 @@ pub fn registry() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     out.extend(slots::handlers());
     out.extend(computer_specs::handlers());
     out.extend(plugins::handlers());
+    out.extend(remediation::handlers());
     out
 }

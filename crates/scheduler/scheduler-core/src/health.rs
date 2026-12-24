@@ -34,16 +34,17 @@ const ANTI_AVALANCHE_LONG_RETRY_AFTER_SEC: u64 = 30;
 const ANTI_AVALANCHE_SOFT_SINK_BREAK_THRESHOLD: u32 = 3;
 /// Upper bound for the bounded anti-avalanche break. Kept below the default pool
 /// `recovery_wait_ms` (30s) so Pass 2 waits the break out instead of returning `pool_exhausted`.
-const ANTI_AVALANCHE_BREAK_MS: u64 = 15_000;
+pub(crate) const ANTI_AVALANCHE_BREAK_MS: u64 = 15_000;
 
 const MODEL_COOLDOWN_LADDER_MS: &[u64] = &[15_000, 30_000, 60_000, 120_000, 300_000];
 const RATE_LIMIT_429_LADDER_MS: &[u64] = &[8_000, 15_000, 30_000, 60_000];
 const NODE_COOLDOWN_LADDER_MS: &[u64] = &[30_000, 60_000, 120_000, 300_000, 600_000];
+pub const C_CLASS_BACKOFF_LADDER_MS: &[u64] = &[15_000, 30_000, 120_000, 600_000];
 
 /// Returns `true` when `lease.node_key` has no other currently dispatchable same-type peer in
 /// `lease.resolved_pool_id`. Locks peer states one at a time and MUST be called without holding
 /// `lease.node_key`'s `NodeMutable` lock.
-fn is_last_dispatchable_node_in_pool(
+pub(crate) fn is_last_dispatchable_node_in_pool(
     lease: &ActiveLease,
     snap: Option<&IndexedSnapshot>,
     nodes: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
@@ -561,6 +562,24 @@ pub fn apply_failure(
     let Some(node_rt) = nodes.get(&lease.node_key) else {
         return FailureVerdict::Recorded;
     };
+
+    // 1b2. C-class transient soft backoff (`first_byte_timeout` starting at 2nd consecutive hit;
+    //      `gemini_admission_unavailable`, `gemini_submission_uncertain`,
+    //      `gemini_environment_warming` from 1st hit) using `[15s, 30s, 120s, 600s]`.
+    //      Resets on success, never bans the account, never unbinds sticky sessions.
+    if is_c_class_soft_backoff_failure(lease.node_type, failure) {
+        let is_last_dispatchable =
+            !lease.is_probe_one && is_last_dispatchable_node_in_pool(lease, snap, nodes, now_ms);
+        apply_c_class_stepped_backoff(
+            lease,
+            failure,
+            &node_rt,
+            events,
+            now_ms,
+            is_last_dispatchable,
+        );
+        return FailureVerdict::Recorded;
+    }
 
     if gemini_environment_conflict(lease.node_type, failure) {
         // A stale host snapshot can advertise a removed or onboarding environment.
@@ -1751,14 +1770,121 @@ pub fn infer_error_class(f: &FailureReport) -> ErrorClass {
 pub const FIRST_BYTE_TIMEOUT_SIGNATURE: &str = "first_byte_timeout";
 
 /// A first-byte timeout means the turn was slow to start (deep thinking, long prefill, a large
-/// context), not that the account is broken: it never bans the node, never enters the node or
-/// model cooldown ladder and keeps sticky bindings. The gateway still cancels the turn and moves
-/// this request to another account. Other timeouts keep their staged escalation.
+/// context), not that the account is broken: it never bans the node and keeps sticky bindings,
+/// but consecutive hits apply the C-class stepped cooldown `[15s, 30s, 120s, 600s]` starting from
+/// the 2nd consecutive hit (reset on healthy recovery).
 pub fn is_first_byte_timeout(f: &FailureReport) -> bool {
     infer_error_class(f) == ErrorClass::Timeout
         && f.error_signature
             .as_deref()
             .is_some_and(|sig| sig.eq_ignore_ascii_case(FIRST_BYTE_TIMEOUT_SIGNATURE))
+}
+
+pub fn is_gemini_admission_unavailable(f: &FailureReport) -> bool {
+    f.error_signature
+        .as_deref()
+        .is_some_and(|sig| sig.eq_ignore_ascii_case("gemini_admission_unavailable"))
+}
+
+pub fn is_gemini_submission_uncertain(f: &FailureReport) -> bool {
+    f.error_signature
+        .as_deref()
+        .is_some_and(|sig| sig.eq_ignore_ascii_case("gemini_submission_uncertain"))
+}
+
+pub fn is_gemini_environment_warming(f: &FailureReport) -> bool {
+    f.error_signature
+        .as_deref()
+        .is_some_and(|sig| sig.eq_ignore_ascii_case("gemini_environment_warming"))
+}
+
+/// C-class transient failures that use the unified stepped backoff ladder `[15s, 30s, 120s, 600s]`
+/// without banning the account or unbinding sticky sessions.
+pub fn is_c_class_soft_backoff_failure(_node_type: NodeType, f: &FailureReport) -> bool {
+    is_first_byte_timeout(f)
+        || is_gemini_admission_unavailable(f)
+        || is_gemini_submission_uncertain(f)
+        || is_gemini_environment_warming(f)
+}
+
+/// Apply unified C-class stepped backoff `[15s, 30s, 120s, 600s]` to `node_rt`.
+/// Does not ban the node, does not set `permanent_unschedulable`, does not increment
+/// `consecutive_failures` or sink, and resets on healthy recovery.
+pub fn apply_c_class_stepped_backoff(
+    lease: &ActiveLease,
+    failure: &FailureReport,
+    node_rt: &NodeRuntimeState,
+    events: &EventRingBuffer,
+    now_ms: u64,
+    is_last_dispatchable_in_pool: bool,
+) -> Option<u64> {
+    let is_fb = is_first_byte_timeout(failure);
+    let reason = if is_fb {
+        CompactString::const_new(FIRST_BYTE_TIMEOUT_SIGNATURE)
+    } else if let Some(sig) = failure
+        .error_signature
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        CompactString::from(sig)
+    } else {
+        CompactString::from(format!("http_{}", failure.http_status))
+    };
+
+    let dur_ms = {
+        let mut st = node_rt.inner.lock();
+        if lease.node_type == NodeType::CodexVm
+            && st
+                .codex_grant
+                .as_ref()
+                .is_some_and(|g| g != &lease.codex_grant)
+        {
+            return None;
+        }
+        let raw_dur_ms = if is_fb {
+            if !lease.is_probe_one {
+                st.first_byte_timeout_streak = st.first_byte_timeout_streak.saturating_add(1);
+            }
+            if st.first_byte_timeout_streak < 2 {
+                return None;
+            }
+            let idx = ((st.first_byte_timeout_streak - 2) as usize)
+                .min(C_CLASS_BACKOFF_LADDER_MS.len() - 1);
+            C_CLASS_BACKOFF_LADDER_MS[idx]
+        } else {
+            let step = if lease.is_probe_one {
+                st.c_class_backoff_step
+            } else {
+                let s = st.c_class_backoff_step;
+                st.c_class_backoff_step =
+                    (st.c_class_backoff_step + 1).min(C_CLASS_BACKOFF_LADDER_MS.len() as u32 - 1);
+                s
+            };
+            C_CLASS_BACKOFF_LADDER_MS[(step as usize).min(C_CLASS_BACKOFF_LADDER_MS.len() - 1)]
+        };
+        let dur_ms = if is_last_dispatchable_in_pool {
+            raw_dur_ms.min(ANTI_AVALANCHE_BREAK_MS)
+        } else {
+            raw_dur_ms
+        };
+        let target_until = now_ms.saturating_add(dur_ms);
+        if st.node_cooldown_until_ms <= now_ms || target_until >= st.node_cooldown_until_ms {
+            st.node_cooldown_until_ms = target_until;
+            st.node_cooldown_reason = Some(reason.clone());
+        }
+        st.sync_fast(&node_rt.fast);
+        dur_ms
+    };
+
+    events.emit(
+        SchedulerEventKind::NodeCooldown,
+        Some(lease.resolved_pool_id.clone()),
+        Some(lease.node_key.clone()),
+        Some(lease.request_id.clone()),
+        Some(format!("c_class_backoff dur_ms={dur_ms} reason={reason}")),
+    );
+    Some(dur_ms)
 }
 
 /// Apply model/quota-group scoped cooldown for `GeminiHost` `QuotaExhausted` / `RateLimit429` /
@@ -1950,7 +2076,10 @@ pub fn is_request_scoped_failure(node_type: NodeType, f: &FailureReport) -> bool
     if node_type == NodeType::CodexVm && is_account_model_unsupported_failure(f) {
         return false;
     }
-    is_request_fault(infer_error_class(f), f.http_status) || is_first_byte_timeout(f)
+    if is_c_class_soft_backoff_failure(node_type, f) {
+        return false;
+    }
+    is_request_fault(infer_error_class(f), f.http_status)
 }
 
 /// Request-side faults and kernel queue saturation are not node faults:
@@ -2044,6 +2173,8 @@ pub fn record_healthy_recovery(
         st.sink_expires_at_ms = 0;
         st.consecutive_failures = 0;
         st.anti_avalanche_soft_sinks = 0;
+        st.c_class_backoff_step = 0;
+        st.first_byte_timeout_streak = 0;
         if !st.schedulable
             && st.unschedulable_reason.as_deref() == Some("no_ready_api_key")
             && st.temp_unschedulable_reason.as_deref() == Some("all_api_keys_cooling")
@@ -2195,6 +2326,8 @@ pub fn unrest_node(
                     st.node_cooldown_until_ms = 0;
                     st.node_cooldown_reason = None;
                     st.node_cooldown_step = 0;
+                    st.c_class_backoff_step = 0;
+                    st.first_byte_timeout_streak = 0;
                     st.permanent_unschedulable = false;
                     st.permanent_reason = None;
                     // Only the plugin's persisted recovery can lift openai_degraded.

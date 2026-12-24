@@ -51,6 +51,76 @@ fn obj(entries: Vec<(&str, Value)>) -> Value {
     Value::Object(m)
 }
 
+/// Whether a live node's `health_verdict` indicates a quarantined terminal/user-action state
+/// (`AccountBanned` / `CredentialRevoked` / `NeedsUserAction` / `reauth_required`).
+pub fn is_quarantined_health_verdict(verdict: &Value) -> bool {
+    if !verdict.is_object() {
+        return false;
+    }
+    if verdict.get("quarantined") == Some(&Value::Bool(true)) {
+        return true;
+    }
+    if verdict
+        .get("gemini")
+        .and_then(|g| g.get("status"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| {
+            matches!(
+                s,
+                "reauth_required"
+                    | "account_banned"
+                    | "verification_required"
+                    | "location_unsupported"
+                    | "account_ineligible"
+                    | "client_unsupported"
+            )
+        })
+    {
+        return true;
+    }
+    if let Some(cred) = verdict.get("credential") {
+        if let Some(s) = cred.as_str() {
+            if matches!(
+                s,
+                "banned"
+                    | "revoked"
+                    | "needs_user_action"
+                    | "AccountBanned"
+                    | "CredentialRevoked"
+                    | "NeedsUserAction"
+            ) {
+                return true;
+            }
+        } else if let Some(obj) = cred.as_object() {
+            if obj.contains_key("needs_user_action") || obj.contains_key("NeedsUserAction") {
+                return true;
+            }
+        }
+    }
+    if let Some(findings) = verdict.get("findings").and_then(Value::as_array) {
+        for f in findings {
+            if let Some(code) = f.get("code").and_then(Value::as_str) {
+                if matches!(
+                    code,
+                    "account_banned"
+                        | "credential_revoked"
+                        | "needs_user_action"
+                        | "verify_account"
+                        | "reauth"
+                        | "location_unsupported"
+                        | "account_ineligible"
+                        | "AccountBanned"
+                        | "CredentialRevoked"
+                        | "NeedsUserAction"
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// The pieces of the panel world the background tasks share with the panel.
 #[derive(Clone)]
 pub struct Background {
@@ -128,6 +198,12 @@ impl Background {
         if self.pool().is_none() {
             return report(0, 0, 0);
         }
+        let ids: Vec<_> = envs
+            .iter()
+            .filter_map(|e| e.get("id").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        let runtime = self.scheduler().environment_restrictions(&ids);
+        let prefs = self.prefs().snapshot();
         for env in envs {
             let id = env
                 .get("id")
@@ -137,6 +213,16 @@ impl Background {
                 skipped += 1;
                 continue;
             };
+            let verdict = runtime
+                .get(id)
+                .map_or(&Value::Null, |v| &v["liveNode"]["health_verdict"]);
+            if prefs.resolved(id)["schedulable"] == false
+                || env.get("auth_state").and_then(Value::as_str) == Some("disabled")
+                || is_quarantined_health_verdict(verdict)
+            {
+                skipped += 1;
+                continue;
+            }
             if env.get("auth_method").and_then(Value::as_str) == Some("api_key")
                 || env.get("oauth_imported") == Some(&Value::Bool(true))
                 || env.get("auth_state").and_then(Value::as_str) != Some("authorized")
@@ -287,13 +373,15 @@ impl Background {
                 && env["credential_state"]["has_access"] == false
                 && env["credential_state"]["has_refresh"] == true
                 && env["onboarding"]["current_step"] != "token_exchange";
-            let Some(id) = id.filter(|id| {
+            let verdict = id
+                .and_then(|id| runtime.get(id))
+                .map_or(&Value::Null, |v| &v["liveNode"]["health_verdict"]);
+            let Some(id) = id.filter(|_| {
                 env["auth_method"] != "api_key"
+                    && auth != Some("disabled")
                     && (auth == Some("authorized")
                         || (auth == Some("reauth_required") && refresh_only))
-                    && !runtime.get(*id).is_some_and(|v| {
-                        v["liveNode"]["health_verdict"]["gemini"]["status"] == "reauth_required"
-                    })
+                    && !is_quarantined_health_verdict(verdict)
             }) else {
                 skipped += 1;
                 continue;
@@ -379,6 +467,12 @@ impl Background {
                 }
                 continue;
             }
+            let pref = self.prefs().resolved(id);
+            let blocked = pref.get("schedulable") == Some(&Value::Bool(false));
+            if blocked || is_quarantined_health_verdict(verdict) {
+                skipped += 1;
+                continue;
+            }
             let Ok((url, egress)) = self.target(env, owner.as_deref()) else {
                 skipped += 1;
                 continue;
@@ -446,6 +540,14 @@ impl Background {
         after: &Value,
         refresh_only: bool,
     ) {
+        if before["auth_state"] == "disabled" || after["auth_state"] == "disabled" {
+            return;
+        }
+        let runtime = self.scheduler().environment_restriction(id);
+        let verdict = &runtime["liveNode"]["health_verdict"];
+        if is_quarantined_health_verdict(verdict) {
+            return;
+        }
         let changed = after["credential_generation"].is_string()
             && after["credential_generation"] != before["credential_generation"];
         if changed || refresh_only {
@@ -461,17 +563,8 @@ impl Background {
         let recovered =
             before["auth_state"] == "reauth_required" && after["auth_state"] == "authorized";
         if !changed && !recovered {
-            let runtime = self.scheduler().environment_restriction(id);
-            let health = &runtime["liveNode"]["health_verdict"]["gemini"];
-            // A successful usage probe can renew an authorized host despite a
-            // stale reauth verdict. Only the ensuing model test can admit it.
-            if health["status"] == "reauth_required" {
-                if after["auth_state"] != "authorized"
-                    || after["error_code"] == "gemini_account_ineligible"
-                {
-                    return;
-                }
-            } else if !health["next_probe_at_ms"].is_null() {
+            let health = &verdict["gemini"];
+            if !health["next_probe_at_ms"].is_null() {
                 return;
             }
         }
@@ -514,18 +607,22 @@ impl Background {
                 continue;
             };
             if env["auth_method"] == "api_key"
+                || env["auth_state"] == "disabled"
                 || env["oauth_imported"] == true
                 || self.panel.onboarding.is_running(id)
                 || prefs.resolved(id)["schedulable"] == false
             {
                 continue;
             }
-            let health = runtime
+            let verdict = runtime
                 .get(id)
-                .map_or(&Value::Null, |v| &v["liveNode"]["health_verdict"]["gemini"]);
-            if health["status"] == "reauth_required" {
+                .map_or(&Value::Null, |v| &v["liveNode"]["health_verdict"]);
+            if is_quarantined_health_verdict(verdict)
+                && verdict["gemini"]["status"] != "ban_suspected"
+            {
                 continue;
             }
+            let health = &verdict["gemini"];
             if env["auth_state"] != "authorized" {
                 // A markerless refresh-only profile still has an agy recovery path.
                 // Only a bound host has a Gemini verdict to reconcile.
@@ -610,6 +707,7 @@ impl Background {
                 continue;
             }
             let account_probe = (health["status"] == "restricted" && !initial_limit)
+                || health["status"] == "ban_suspected"
                 || !health["runtime_fault"].is_null();
             if account_probe && !due {
                 continue;
@@ -971,5 +1069,34 @@ impl Background {
     /// `geminiScheduler.listEnvironments().length` (0 when the scheduler knows none).
     fn scheduler_env_count(&self) -> usize {
         self.scheduler().known_environment_count()
+    }
+}
+
+#[cfg(test)]
+mod quarantine_tests {
+    use super::is_quarantined_health_verdict;
+    use serde_json::json;
+
+    #[test]
+    fn detects_quarantined_verdicts() {
+        assert!(!is_quarantined_health_verdict(&json!(null)));
+        assert!(!is_quarantined_health_verdict(&json!({
+            "quarantined": false,
+            "credential": "valid",
+            "gemini": { "status": "ok" }
+        })));
+        assert!(is_quarantined_health_verdict(&json!({ "quarantined": true })));
+        assert!(is_quarantined_health_verdict(&json!({ "credential": "banned" })));
+        assert!(is_quarantined_health_verdict(&json!({ "credential": "revoked" })));
+        assert!(is_quarantined_health_verdict(&json!({ "credential": "needs_user_action" })));
+        assert!(is_quarantined_health_verdict(&json!({
+            "credential": { "needs_user_action": { "action": "verify_account" } }
+        })));
+        assert!(is_quarantined_health_verdict(&json!({
+            "findings": [{ "code": "account_banned" }]
+        })));
+        assert!(is_quarantined_health_verdict(&json!({
+            "gemini": { "status": "reauth_required" }
+        })));
     }
 }
