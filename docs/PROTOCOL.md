@@ -65,7 +65,7 @@
 |----|----|------|
 | `persona_preset` | `official_full` | 使用独立的完整官方模板；`official` 保留原有官方提示词 |
 | `overlay_preset` | `off` | 只保存和校验，网关出站不读取 |
-| `persona_park` | `false` | 只影响控制台对 `overlay_preset` 的显示，网关出站不读取 |
+| `persona_park` | `false` | 控制台和网关都不读取 |
 | `cache_ttl` | `1h` | 非透传请求缺失 TTL 与平台新增 marker 的缺省 TTL；`x-kin-cache-ttl` 参与首次会话选择。调用方显式 `1h`、`5m`、`1h → 5m` 保留；官方透传保留调用方缺失 TTL |
 
 **第三方零缓存信号（#4129）**：`cache_ttl` 只决定 TTL，不算调用方的缓存意图。第三方 Anthropic `/v1/messages`（非官方 Claude Code、非 `count_tokens`）若没有 `x-kin-cache-ttl` 请求头，`tools` / `system` / `messages` / 内容块 / 顶层都没有任何 `cache_control`，且目标 CRAG 槽位在能力里声明了 `request_cache_ttl_none`，网关向 CRAG 发送 `cache_ttl: "none"`（`preserve_cache_breakpoints: true`），自身也不再补滚动断点和固定 system 断点，最终上游 POST 不含任何缓存断点。未声明该能力的旧 CRAG 槽位、带任意调用方 marker 或 TTL 请求头的请求、官方 Claude Code 流量都保持原行为。`"none"` 不能通过请求头或 `compatibility.cache_ttl` 选择。
