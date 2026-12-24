@@ -802,6 +802,32 @@ describe('VM account column kernel label', () => {
     expect(drawer).toContain('px-011f7746')
   })
 
+  it('shows a disabled Gemini slot without a proxy as unbound', () => {
+    const vm = geminiSlot({
+      ...unavailableGemini,
+      id: 'gemini-unbound',
+      name: 'Gemini unbound',
+      auth_state: 'disabled',
+      schedule_state: 'off',
+      operator_disabled: true,
+      auth_method: 'oauth',
+      runtime_ready: false,
+      billing_ready: false,
+      kernel_version: null,
+      created_at: null,
+      updated_at: null,
+      models: [],
+      account: null,
+      proxy_id: null,
+      proxy_ready: false,
+    })
+    expect(vm.proxy).toBeUndefined()
+    expect(vm.proxy_configured).toBe(false)
+    const exit = cellOf(html(<Table vms={[vm]} />), 'exit', vm.id)
+    expect(exit).toContain('未绑定')
+    expect(exit).not.toContain('直连')
+  })
+
   it('renders a Gemini slot proxy with the same chip as a normal slot', () => {
     const pool = [
       {
