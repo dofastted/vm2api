@@ -1796,6 +1796,17 @@
    "owner_target": "rust"
   },
   {
+   "method": "POST",
+   "path": "/api/panel/proxies/refresh-helpers",
+   "aliases": [],
+   "group": "panel",
+   "node_impl": "rust-only (crates/control-plane/vm2-panel/src/handlers/proxies.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
    "method": "GET",
    "path": "/api/panel/proxies/config",
    "aliases": [],

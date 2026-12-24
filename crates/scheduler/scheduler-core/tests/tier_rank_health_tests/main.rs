@@ -551,8 +551,8 @@ async fn transient_ban_in_switch_enters_recovery_wait_on_single_node_pool() {
 }
 
 #[tokio::test]
-async fn transient_ban_recovery_window_respects_longer_node_cooldown() {
-    transient_ban_and_half_open::transient_ban_recovery_window_respects_longer_node_cooldown()
+async fn cooldown_beyond_recovery_window_waits_the_configured_queue_time() {
+    transient_ban_and_half_open::cooldown_beyond_recovery_window_waits_the_configured_queue_time()
         .await;
 }
 
