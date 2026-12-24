@@ -12,6 +12,63 @@
 > ```
 >
 > 直接升级会在停止控制面之前被拦下，原服务和 `.env` 不变。迁移器、依赖检查和迁移参数都在 v2.0.251 里，见[该版本的迁移指南](https://github.com/dofastted/vm2api/blob/v2.0.251/docs/POSTGRES_MIGRATION.md)。
+### 在 `.env` 里设过 `KIN_DB_PATH` 的，先看这里
+
+绝大多数安装没有这一行，直接执行上面两步即可。先查一下：
+
+```bash
+grep '^KIN_DB_PATH=' /opt/vm2api/.env    # 换成实际部署目录
+```
+
+v2.0.251 的迁移脚本只在找到的库路径与宿主上的 `<部署目录>/data/kin.db` 一字不差时能迁移。`KIN_DB_PATH` 是容器里的路径，容器的 `/opt/vm2api/data/` 就是宿主的 `<部署目录>/data/`。
+
+| 情况 | 直接执行第 1 步会看到什么 | 处理 |
+| --- | --- | --- |
+| 没有这一行；或部署目录是 `/opt/vm2api` 且值是 `/opt/vm2api/data/kin.db` | 正常迁移 | 不用处理 |
+| 值指向 `data/kin.db`，但部署目录不是 `/opt/vm2api` | 停服前中止：`找不到源 SQLite 文件: /opt/vm2api/data/kin.db`，服务不受影响 | 做法一 |
+| 值指向 `data/` 下别的文件名，部署目录是 `/opt/vm2api` | **会先停服**，报 `unable to open database file`，然后自动恢复旧版本 | 做法二 |
+| 值指向 `data/` 下别的文件名，部署目录不是 `/opt/vm2api` | 停服前中止：`找不到源 SQLite 文件: …`，服务不受影响 | 做法二 |
+| 值指向 `data/` 之外 | 未验证 | 不要套用下面的命令 |
+
+ARM64 源码安装（数据在 `.local/arm64/data/`）也未验证，不要套用下面的命令。
+
+**做法一：库本来就是 `data/kin.db`，删掉多余的设置。** 值不是指向 `data/kin.db` 时，这段命令什么都不改：
+
+```bash
+sudo bash -eu <<'EOF'
+cd /opt/vm2api                # 换成实际部署目录
+grep -qxE 'KIN_DB_PATH=(/opt/vm2api/|\./)?data/kin\.db' .env
+test -f data/kin.db
+cp -p .env .env.before-kin-db-path
+sed -i '/^KIN_DB_PATH=/d' .env
+docker compose up -d --no-deps vm2api </dev/null
+EOF
+```
+
+**做法二：停服，把库改名为 `data/kin.db`。** 已经有 `data/kin.db` 时命令会停下，不会覆盖。改名前的库会另存一份在 `data/before-rename-<时间>/`：
+
+```bash
+sudo bash -eu <<'EOF'
+cd /opt/vm2api                # 换成实际部署目录
+name=custom.db                # 换成 KIN_DB_PATH 里的文件名（文件必须直接在 data/ 下）
+test -f "data/$name"
+test ! -L "data/$name"
+for f in data/kin.db data/kin.db-wal data/kin.db-shm; do
+  if [ -e "$f" ] || [ -L "$f" ]; then echo "$f 已存在，停下" >&2; exit 1; fi
+done
+docker compose stop vm2api </dev/null
+backup="data/before-rename-$(date +%Y%m%d%H%M%S)"
+mkdir -m 700 "$backup"
+for s in "" -wal -shm; do [ ! -e "data/$name$s" ] || cp -p "data/$name$s" "$backup/"; done
+for s in "" -wal -shm; do [ ! -e "data/$name$s" ] || mv "data/$name$s" "data/kin.db$s"; done
+cp -p .env .env.before-rename
+sed -i '/^KIN_DB_PATH=/d' .env
+docker compose up -d --no-deps vm2api </dev/null
+EOF
+```
+
+两种做法执行完，**先打开面板确认账号、密钥和槽位都在，再执行第 1 步**。数据不对时不要继续：改名前的库在备份目录里，原 `.env` 是 `.env.before-rename`（做法一是 `.env.before-kin-db-path`）。
+
 默认 Rust 网关支持进程内缓存、可选 Redis 和跨进程失效，具体读写路径及降级限制见[存储归属与 legacy 分割](rust-pg-redis/storage-and-legacy.md)。
 
 ---
@@ -93,7 +150,7 @@ sudo bash /opt/vm2api/deploy/install.sh db-rollback
 回滚检查要求：
 
 - 最新一次迁移目录中的 SQLite、配置和元数据备份完整。存在 `snapshot-incomplete` 时中止，不自动改用更早的备份。
-- 原 SQLite 文件仍在记录的路径，设备号/inode 未变，数据库与 WAL 内容均与快照一致。缺失、被替换或发生新写入时中止，不创建空库，也不覆盖现有数据库。数据库和 `.env` 路径经过软链时也中止，避免 Git 检出改变其指向。SHM 是可重建索引，不比较其内容。
+- 原 SQLite 文件仍在记录的路径，设备号/inode 未变，数据库与 WAL 内容均与快照一致（0 字节的 WAL 视为没有）。缺失、被替换或发生新写入时中止，不创建空库，也不覆盖现有数据库。数据库和 `.env` 路径经过软链时也中止，避免 Git 检出改变其指向。SHM 是可重建索引，不比较其内容。
 - 旧版本生成的备份没有原库路径/身份记录，必须先核实服务使用的实际宿主机数据库路径，再显式指定 `--sqlite /actual/path/kin.db`；脚本仍会比较数据库和 WAL。该参数只用于核实原文件，不会修改容器挂载或 systemd 配置。
 - Git 安装仅使用保留本地改动的检出；覆盖已暂存/未暂存修改、未跟踪文件或数据库/环境文件的检出将中止。
 
@@ -104,6 +161,28 @@ sudo bash /opt/vm2api/deploy/replace-db-to-pg.sh --rollback --sqlite /actual/pat
 ```
 
 停服前检查不通过时，当前控制面与配置保持不变。停服失败时不切换配置；停服后再次检查失败时，控制面保持停止，需人工核实备份和当前状态后恢复。迁移曾执行离线 schema 追平（存在 `pre-catchup/`）时，追平后的数据库不一定兼容原运行时，脚本拒绝自动回退；应由管理员核实 `pre-catchup/` 原始快照和对应运行时后恢复。不要删除完整性标记或移走最新备份来绕过检查。
+
+### 回滚报“原 SQLite 或 WAL 与备份不一致”
+
+迁移时以只读方式打开过原库，原库旁可能留下一个 **0 字节** 的 `kin.db-wal`。较新的脚本把它当作没有；v2.0.251 的脚本会因此拒绝回滚。停在 v2.0.251 的机器用的就是那一版脚本，用 curl 执行 `db-rollback` 也不会换掉它。
+
+报错末尾给出了备份目录。下面的命令只在 `-wal` 是 0 字节的普通文件时，把它和 `-shm` 改名挪开，再重新回滚：
+
+```bash
+sudo bash -eu <<'EOF'
+cd /opt/vm2api                # 换成实际部署目录
+backup=data/backups/pre-pg-migration-XXXXXXXXTXXXXXXZ   # 换成报错里的备份目录
+db="$(cat "$backup/sqlite-source-path")"
+test -f "$db-wal"
+test ! -L "$db-wal"
+if [ -s "$db-wal" ]; then echo "$db-wal 有内容，里面是还没写回库文件的数据，不要动它" >&2; exit 1; fi
+mv "$db-wal" "$db-wal.empty"
+[ ! -e "$db-shm" ] || mv "$db-shm" "$db-shm.old"
+bash deploy/replace-db-to-pg.sh --dir "$PWD" --rollback </dev/null
+EOF
+```
+
+`-wal` 有内容时不要删除或移走它。那说明原库在迁移后被写过，需要人工核对后再决定。
 
 ---
 
