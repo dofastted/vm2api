@@ -4,8 +4,9 @@ use axum::Json;
 use axum::Router;
 use axum::routing::post;
 use gateway_risk::{
-    AutoBackfillEngine, PreDispatchGate, RefusalLearnEvent, UnifiedPreDispatchGate,
-    UpstreamRefusalRememberInput, Vm2RiskEngine, extract_refusal_learning_slices,
+    AutoBackfillEngine, PreDispatchBodyContext, PreDispatchGate, RefusalLearnEvent,
+    UnifiedPreDispatchGate, UpstreamRefusalRememberInput, Vm2RiskEngine,
+    extract_refusal_learning_slices,
 };
 use gateway_store::vm2_risk_repo::Vm2RiskStore;
 use gateway_store::{
@@ -179,8 +180,47 @@ pub(crate) async fn legitimate_adjudication_removes_the_written_refusal_guard() 
         .expect("remember refusal");
     let written = prompt_guards(&h.pg.pool).await;
     assert_eq!(written.len(), 1, "{:?}", guard_rows(&h.pg.pool).await);
+    assert!(
+        stored_block(&h, &inbound).is_some(),
+        "the written guard must block a resend before the verdict"
+    );
     adjudicate_and_assert_released(&h, &written).await;
+    // The engine matches from memory; it reloads on the removal's invalidation.
+    for _ in 0..200 {
+        if stored_block(&h, &inbound).is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(stored_block(&h, &inbound), None);
     h.pg.cleanup().await;
+}
+
+/// The stored-refusal block the engine would give a resend of `inbound`.
+fn stored_block(h: &Harness, inbound: &Value) -> Option<String> {
+    let ctx = PreDispatchBodyContext {
+        inbound_json: Some(inbound),
+        raw_body: None,
+        method: "POST",
+        path: "/v1/messages",
+        official_client: false,
+        zero_inject: false,
+        panel_diagnostics: false,
+        routing_raw: None,
+        normalized_flat: None,
+    };
+    h.engine
+        .check_tier1_refusal_guard(
+            "req-resend",
+            "anthropic.messages",
+            "claude-opus-5-5",
+            &BTreeMap::new(),
+            false,
+            "",
+            false,
+            Some(&ctx),
+        )
+        .map(|(_, _, message)| message)
 }
 
 fn js(v: &Value) -> vm2_jscompat::json::Value {
