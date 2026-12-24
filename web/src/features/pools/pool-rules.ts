@@ -1191,47 +1191,6 @@ export function classifyAnthropicModelTier(
   return 'legacy'
 }
 
-export function poolAllowsModel(
-  allowedModels: readonly string[] | null | undefined,
-  model: string
-): boolean {
-  const list = normalizePoolAllowedModelsList(allowedModels)
-  if (list.length === 0) return true
-  const target = String(model ?? '').trim()
-  if (!target) return false
-  const mCanon = canonicalizePoolModelId(target)
-  const mId = parseClaudeModelIdentity(mCanon)
-  for (const entry of list) {
-    const lower = entry.toLowerCase()
-    if (lower === '*') return true
-    if (lower === POOL_MODEL_TOKEN_ANTHROPIC_NEW) {
-      if (classifyAnthropicModelTier(target) === 'new') return true
-      continue
-    }
-    if (lower === POOL_MODEL_TOKEN_ANTHROPIC_LEGACY) {
-      if (classifyAnthropicModelTier(target) === 'legacy') return true
-      continue
-    }
-    const eCanon = canonicalizePoolModelId(entry)
-    if (!eCanon || !mCanon) continue
-    if (eCanon === mCanon) return true
-    const eId = parseClaudeModelIdentity(eCanon)
-    if (
-      mId &&
-      eId &&
-      (mId.family !== eId.family ||
-        mId.major !== eId.major ||
-        mId.minor !== eId.minor)
-    ) {
-      continue
-    }
-    if (mCanon.startsWith(`${eCanon}-`) || eCanon.startsWith(`${mCanon}-`)) {
-      return true
-    }
-  }
-  return false
-}
-
 export function detectPoolModelPreset(
   allowedModels: readonly string[] | null | undefined
 ): PoolModelPreset {

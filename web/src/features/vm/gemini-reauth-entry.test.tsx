@@ -141,7 +141,7 @@ describe('Gemini regular reauth direct entries on VM list views', () => {
     expect(harness.openDetail).not.toHaveBeenCalled()
   })
 
-  it('routes 去授权 to openReauth for vacant OAuth Gemini slots and openDetail for API Key slots', () => {
+  it('routes 去授权 to openReauth for vacant OAuth Gemini slots and openDetail for retired API Key slots', () => {
     const oauthVm = makeGeminiVm({
       auth_state: 'unverified',
       auth_method: 'oauth',
@@ -155,7 +155,7 @@ describe('Gemini regular reauth direct entries on VM list views', () => {
       auth_state: 'unverified',
       auth_method: 'api_key',
     })
-    expect(clickRowAction(apiKeyVm)).toBe('配置密钥')
+    expect(clickRowAction(apiKeyVm)).toBe('管理环境')
     expect(harness.openDetail).toHaveBeenCalledWith(apiKeyVm)
     expect(harness.openReauth).not.toHaveBeenCalled()
   })

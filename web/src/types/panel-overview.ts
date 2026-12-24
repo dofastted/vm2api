@@ -2,7 +2,7 @@ import type { HostMemoryPressure } from './panel-cluster'
 import type { ErrorCollection } from './panel-logs'
 import type { QuotaTierPolicy, Vm } from './panel-vm'
 
-/** `dashboard.host`。宿主进程资源，来自 `panel-api.mjs` 的 `hostStats()`。 */
+/** `dashboard.host`。宿主进程资源，来自后端的 `host_stats`。 */
 export type HostStats = {
   cpu_count?: number
   load1?: number

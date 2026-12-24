@@ -174,6 +174,9 @@ impl HostApi for FakeHost {
                 })
             }
             "get" => Ok(self.env.lock().clone()),
+            "create" => Err(PanelError::host("gemini_environment_conflict", 409)),
+            "delete" => Ok(json!({})),
+            "credential-json" => Ok(json!({"auth_method":"api_key","api_key":RETIRED_KEY})),
             "terminal-start" => Ok(json!({"ok": true})),
             "terminal-stop" => Ok(json!({})),
             "terminal-io" => {
@@ -1473,4 +1476,162 @@ async fn workspace_team_skips_usage_probe_and_grant_revoked_skips_periodic_check
     assert_eq!(rep["skipped"], json!(1));
     assert_eq!(rep["checked"], json!(0));
     assert_eq!(host.calls.lock().as_slice(), ["list"]);
+}
+
+// ------------------------------------------------------------------ retired API key environments
+
+const RETIRED_KEY: &str = "AIzaSyA12345678901234567890abcdef";
+
+async fn panel_call(
+    p: &Arc<GeminiPanel>,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (u16, Value) {
+    let mut req = PanelRequest::new(method, path);
+    if let Some(body) = body {
+        req = req.with_body(body.to_string());
+    }
+    let ans = p.handle(&req).await.expect("gemini route");
+    (ans.status, ans.body.unwrap_or(Value::Null))
+}
+
+fn assert_retired(answer: &(u16, Value)) {
+    assert_eq!(answer.0, 400, "{}", answer.1);
+    assert_eq!(answer.1["error"]["code"], "gemini_api_key_retired");
+}
+
+#[tokio::test]
+async fn api_key_is_refused_by_every_entry_before_the_host_changes() {
+    let host = FakeHost::new(base_env("authorized"));
+    let p = panel(host.clone(), Arc::new(Sched::default()));
+    let envs = "/api/panel/gemini/environments";
+    let import = format!("{envs}/{ENV}/import");
+    let authorization = format!("{envs}/{ENV}/authorization");
+    let sub2api_key =
+        json!({"platform":"gemini","type":"apikey","credentials":{"api_key":RETIRED_KEY}});
+    let package = |vm: Value, credential: Value| json!({"type":"vm2api-vm-package","version":2,"vm":vm,"credential":credential});
+    for (method, path, body) in [
+        (
+            "POST",
+            envs,
+            json!({"name":"g","proxy_id":"px-1","auth_method":"api_key","api_key":RETIRED_KEY}),
+        ),
+        (
+            "POST",
+            envs,
+            json!({"name":"g","proxy_id":"px-1","api_key":RETIRED_KEY}),
+        ),
+        (
+            "POST",
+            envs,
+            json!({"name":"g","proxy_id":"px-1","raw_json":sub2api_key.to_string()}),
+        ),
+        (
+            "POST",
+            import.as_str(),
+            json!({"auth_method":"api_key","api_key":RETIRED_KEY}),
+        ),
+        (
+            "POST",
+            import.as_str(),
+            json!({"raw_json":sub2api_key.to_string()}),
+        ),
+        (
+            "PUT",
+            authorization.as_str(),
+            json!({"raw_json":sub2api_key.to_string()}),
+        ),
+        (
+            "POST",
+            "/api/panel/gemini/package",
+            package(
+                json!({"name":"g","platform":"gemini","auth_method":"api_key"}),
+                json!({"platform":"gemini","auth_method":"api_key","api_key":RETIRED_KEY}),
+            ),
+        ),
+        (
+            "POST",
+            "/api/panel/gemini/package",
+            package(
+                json!({"name":"g","platform":"gemini"}),
+                json!({"api_key":RETIRED_KEY}),
+            ),
+        ),
+    ] {
+        let answer = panel_call(&p, method, path, Some(body.clone())).await;
+        assert_eq!(answer.0, 400, "{path} {body} -> {}", answer.1);
+        assert_eq!(
+            answer.1["error"]["code"], "gemini_api_key_retired",
+            "{path} {body}"
+        );
+    }
+    assert!(host.ops().is_empty(), "host was touched: {:?}", host.ops());
+}
+
+#[tokio::test]
+async fn mixed_account_file_imports_only_the_oauth_account() {
+    let host = FakeHost::new(base_env("authorized"));
+    let p = panel(host.clone(), Arc::new(Sched::default()));
+    let file = json!({"accounts":[
+        {"platform":"gemini","type":"apikey","credentials":{"api_key":RETIRED_KEY}},
+        {"platform":"gemini","type":"oauth","credentials":{"refresh_token":"1//0mixed-oauth-refresh-token"}},
+    ]});
+    let (_, body) = panel_call(
+        &p,
+        "POST",
+        "/api/panel/gemini/environments",
+        Some(json!({"name":"g","proxy_id":"px-1","raw_json":file.to_string()})),
+    )
+    .await;
+    let created = host.payload_of("create");
+    assert_eq!(created.len(), 1, "{body}");
+    assert!(
+        created[0]["oauth_account"]
+            .to_string()
+            .contains("1//0mixed-oauth-refresh-token")
+    );
+    assert!(!created[0].to_string().contains(RETIRED_KEY));
+}
+
+#[tokio::test]
+async fn existing_api_key_environment_is_listed_exported_and_deleted_but_never_runs() {
+    let mut env = base_env("authorized");
+    env["auth_method"] = json!("api_key");
+    env["models"] = json!(["gemini-3-flash"]);
+    env["models_discovered"] = json!(true);
+    let host = FakeHost::new(env);
+    let sched = Arc::new(Sched::default());
+    // A leftover healthy verdict must not make the retired environment available.
+    *sched.passed.lock() = true;
+    let p = panel(host.clone(), sched);
+    let base = format!("/api/panel/gemini/environments/{ENV}");
+
+    let (status, body) = panel_call(&p, "GET", "/api/panel/gemini", None).await;
+    assert_eq!(status, 200, "{body}");
+    let view = &body["data"]["environments"][0];
+    assert_eq!(view["auth_method"], "api_key");
+    assert_eq!(view["schedulable"], false);
+    assert_eq!(view["availability_state"], "unavailable");
+    assert_eq!(view["unschedulable_reason"], "api_key_retired");
+
+    for (suffix, body) in [
+        ("schedulable", json!({"schedulable":true})),
+        ("test-chat", json!({"model":"gemini-3-flash","prompt":"hi"})),
+    ] {
+        let answer = panel_call(&p, "POST", &format!("{base}/{suffix}"), Some(body)).await;
+        assert_retired(&answer);
+    }
+
+    let (status, body) = panel_call(&p, "GET", &format!("{base}/package"), None).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.to_string().contains(RETIRED_KEY),
+        "export keeps the key"
+    );
+    assert!(host.payload_of("delete").is_empty());
+
+    let (status, body) = panel_call(&p, "DELETE", &base, None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(host.payload_of("delete"), [json!({"id":ENV})]);
 }

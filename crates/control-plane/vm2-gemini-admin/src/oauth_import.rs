@@ -630,6 +630,40 @@ pub fn normalize_import(input: &Value, account_index: Option<usize>) -> Option<V
     normalize_import_list(input).into_iter().nth(idx)
 }
 
+/// Whether a create / re-credential body asks for a Gemini API key, which is retired: an
+/// explicit key or method, or an account document whose only Gemini accounts are API keys.
+pub fn requests_api_key(body: &Value, fallback_to_body: bool) -> bool {
+    if body.get("auth_method").and_then(Value::as_str) == Some("api_key")
+        || !crate::jsv::nullish(body.get("api_key"))
+    {
+        return true;
+    }
+    let Some(mut doc) = extract_import_candidate(body, fallback_to_body) else {
+        return false;
+    };
+    if let Some(parsed) = doc.as_str().and_then(|s| serde_json::from_str(s).ok()) {
+        doc = parsed;
+    }
+    has_api_key_account(&doc) && normalize_import_list(&doc).is_empty()
+}
+
+fn has_api_key_account(node: &Value) -> bool {
+    match node {
+        Value::Object(m) => {
+            let platform = tag(m.get("platform"));
+            (platform.is_empty() || GEMINI_PLATFORMS.contains(&platform.as_str()))
+                && !NON_GEMINI_PROVIDERS.contains(&tag(m.get("type")).as_str())
+                && (["api_key", "apiKey"].iter().any(|k| {
+                    m.get(*k)
+                        .and_then(Value::as_str)
+                        .is_some_and(|v| !trim(v).is_empty())
+                }) || m.values().any(has_api_key_account))
+        }
+        Value::Array(items) => items.iter().any(has_api_key_account),
+        _ => false,
+    }
+}
+
 /// `accountIndex` of a body (`body.oauth_account_index`, default 0): `Number.isSafeInteger &&
 /// >= 0`.
 pub fn account_index_of(v: Option<&Value>) -> Option<usize> {
