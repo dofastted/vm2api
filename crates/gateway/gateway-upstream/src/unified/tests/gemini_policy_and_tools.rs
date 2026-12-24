@@ -2408,7 +2408,6 @@ pub(super) async fn gemini_model_capacity_exhausted_fails_over_without_ban_and_s
             },
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -2530,7 +2529,6 @@ pub(super) async fn gemini_model_capacity_exhausted_fails_over_without_ban_and_s
             },
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -3271,7 +3269,6 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
 
@@ -4020,7 +4017,6 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         };
         let out = runner.execute_unified(compact_req).await.unwrap();
         let UnifiedExecutionOutcome::Immediate(ir) = out else {
@@ -4371,7 +4367,6 @@ pub(super) async fn gemini_429_stop_loss_stalled_risk_store_respects_pre_commit_
                 },
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             },
             None,
             None,
@@ -4697,7 +4692,6 @@ pub(super) async fn unified_hermes_litellm_tools_bridge_to_mcp_ext_and_restore_a
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -4746,7 +4740,6 @@ pub(super) async fn unified_hermes_litellm_tools_bridge_to_mcp_ext_and_restore_a
             api_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -5243,7 +5236,6 @@ pub(super) async fn gemini_429_stop_loss_and_passthrough_log_flavour_details_405
             },
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
 

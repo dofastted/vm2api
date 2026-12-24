@@ -17,8 +17,7 @@ use gateway_ir::{CanonicalStreamError, WireProtocol};
 use gateway_proto::wire::error_localize::write_error_as;
 use gateway_store::ApiKeyAuthRecord;
 use gateway_upstream::{
-    EnabledTargetPlatforms, GatewayError, InboundEndpointKind, UnifiedExecutionOutcome,
-    UnifiedRequestContext,
+    GatewayError, InboundEndpointKind, UnifiedExecutionOutcome, UnifiedRequestContext,
 };
 use http_body_util::BodyExt;
 use scheduler_proto::PoolBindingMode;
@@ -528,7 +527,6 @@ async fn handle_unified_http_inner(
         api_key,
         client_ip: extract_client_ip(&parts.headers),
         device_id: extract_device_id(&parts.headers, None),
-        enabled_platforms: EnabledTargetPlatforms::all(),
     });
     let routing_snap = match ingress.routing_vendor(dp.fleet_store.as_ref()) {
         Some(vendor) => dp.fleet_store.routing_for_vendor(routing_snap, vendor),

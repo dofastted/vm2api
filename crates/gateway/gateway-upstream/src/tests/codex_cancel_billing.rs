@@ -311,7 +311,6 @@ fn responses_sse_request(request_id: &str) -> UnifiedRequestContext {
         },
         client_ip: Some(CompactString::const_new("127.0.0.1")),
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     }
 }
 

@@ -4,8 +4,7 @@
 //! `Gemini`) across all 4 target node types (`ClaudeVm`, `CodexVm`, `GeminiEnv`, `ApiEndpoint`):
 //!
 //! 1. **Step 1**: `InboundParser::extract_facts` (zero full-history allocation, bounded 8KB tail)
-//!    -> Fail-Closed model/pool routing -> Platform cutover check (`FallbackToNode` when target
-//!    platform is not enabled in `KIN_RUST_DATAPLANE_PLATFORMS`) -> `PreDispatchGate` (with live
+//!    -> Fail-Closed model/pool routing -> `PreDispatchGate` (with live
 //!    `RemoteHttpJevClassifier`, zero slot hold) -> Token-counting endpoints short-circuit.
 //! 2. **Step 2 & Failover Loop**: `SchedulerEngine::acquire` / `switch` with RAII `LeaseGuard` ->
 //!    post-acquire `SlotContext` assembly (C1 `slot_switched` / `fixed_official` / `redaction` /
@@ -309,8 +308,8 @@ pub use lifecycle::{
 };
 pub use pre_dispatch::selected_scope_account;
 pub use request_prep::{
-    EnabledTargetPlatforms, GeminiTransportOverride, UnifiedExecutionOutcome,
-    UnifiedRequestContext, apply_persona_hide_to_flat_usage, build_gemini_waf_config_from_routing,
+    GeminiTransportOverride, UnifiedExecutionOutcome, UnifiedRequestContext,
+    apply_persona_hide_to_flat_usage, build_gemini_waf_config_from_routing,
     build_redactor_from_routing, classify_model_family_and_virtual_pool,
     classify_model_family_for_request, extract_pinned_vm_id, is_count_tokens_enabled,
     is_panel_diagnostics_request, native_interactions_mask_enabled, request_vendor,
@@ -1248,12 +1247,6 @@ impl FailoverRunner {
                     )
                 };
             let mut target_channel = initial_target_channel;
-            // If the selected target channel belongs to a platform not enabled in
-            // `KIN_RUST_DATAPLANE_PLATFORMS` on the initial attempt, release lease and fall back to Node!
-            if attempt_idx == 1 && !ctx.enabled_platforms.allows_target_channel(target_channel) {
-                drop(active_lease);
-                return Ok(UnifiedExecutionOutcome::FallbackToNode);
-            }
             if ctx.endpoint_kind == InboundEndpointKind::OpenAiResponsesCompact
                 && target_channel != TargetChannel::GeminiCrag
             {

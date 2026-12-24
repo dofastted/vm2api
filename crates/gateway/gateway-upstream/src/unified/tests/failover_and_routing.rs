@@ -405,7 +405,6 @@ pub(super) async fn execute_unified_non_2xx_429_retry_after_triggers_timed_coold
         },
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
 
     // 1) Non-switched single-node 429 (`max_account_switches = 0`): must release lease with
@@ -721,7 +720,6 @@ pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_429_
         },
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
 
     // Prime session stick onto `api_endpoint:anth-home` (first turn committed 200 OK).
@@ -1108,7 +1106,6 @@ pub(super) async fn execute_unified_kernel_no_capacity_switches_without_ban_and_
         },
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
     let banned = |id: &str| {
         let (until_ms, _, _) = engine.transient_ban_snapshot(&format!("api_endpoint:{id}"));
@@ -2207,7 +2204,6 @@ pub(super) async fn switch_queue_dispatch_only_after_full_sanitize() {
         api_key: api_key.clone(),
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
     let drain = |out: UnifiedExecutionOutcome| async move {
         match out {
@@ -2492,7 +2488,6 @@ pub(super) async fn anthropic_advisor_result_unprocessable_400_self_heals_on_sam
             },
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -2937,7 +2932,6 @@ pub(super) async fn execute_unified_replaces_blockable_400_client_copy_with_1m_b
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
 
@@ -3231,7 +3225,6 @@ pub(super) async fn upstream_refusal_stalled_risk_store_retains_inflight_token_a
                 },
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             },
             None,
             None,
@@ -3505,7 +3498,6 @@ pub(super) async fn upstream_400_copy_distinguishes_unblocked_from_timed_out_ris
             },
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
 

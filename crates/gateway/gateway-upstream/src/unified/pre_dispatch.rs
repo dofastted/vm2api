@@ -428,20 +428,6 @@ impl FailoverRunner {
             origin_pool_id = first.pool_id.clone();
         }
 
-        // Step 1c: Platform cutover gate — smoothly fall back to hosted Node `:8788` if target
-        // platform is not enabled in `KIN_RUST_DATAPLANE_PLATFORMS` (evaluated BEFORE inbound
-        // policy gates so disabled platforms transparently delegate to Node).
-        // Standalone Google AI Plan access point is strictly Rust-native and never falls back to Node.
-        if gemini_transport_override != Some(GeminiTransportOverride::GoogleAiPlanOnly)
-            && !ctx
-                .enabled_platforms
-                .allows_family_or_api(model_family, ctx.enabled_platforms.api)
-        {
-            return Ok(PreDispatchIngressOutcome::ShortCircuit(
-                UnifiedExecutionOutcome::FallbackToNode,
-            ));
-        }
-
         // Step 1c0: `/v1/responses/compact` & `/responses/compact` are strictly Gemini-only.
         // Reject non-Gemini models (`claude-*`, `gpt-*`, etc.) even on `group_type == "gemini"` keys.
         if ctx.endpoint_kind == InboundEndpointKind::OpenAiResponsesCompact
