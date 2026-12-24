@@ -3,15 +3,11 @@ import { readFileSync } from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import {
-  DEFAULT_PERSONA_TEMPLATES,
   setPresetFlag,
-  setTemplateBlock,
+  setPresetSection,
+  type SystemPreviewBlock,
 } from '@/lib/persona-template'
 import { dashboardQueryOptions } from '@/features/overview/queries'
-import {
-  PersonaTemplateEditor,
-  VarsHint,
-} from '@/features/settings/persona-editors'
 import { routingQueryOptions } from '@/features/settings/queries'
 import { CragGeminiPanel } from './craggemini-panel'
 import { SystemPromptPage } from './index'
@@ -144,7 +140,6 @@ describe('SystemPromptPage brand labels', () => {
           compat={{ persona_preset: 'official' }}
           server={{ persona_preset: 'official' }}
           onChange={() => {}}
-          onProblemsChange={() => {}}
         />
       </QueryClientProvider>
     )
@@ -167,7 +162,6 @@ describe('SystemPromptPage brand labels', () => {
           }}
           server={{ persona_preset: 'official' }}
           onChange={() => {}}
-          onProblemsChange={() => {}}
         />
       </QueryClientProvider>
     )
@@ -379,13 +373,9 @@ describe('SystemPreview showcase & Mode 1 live preview updates', () => {
   it('hides raw JSON by default in non-zero modes while exposing the opt-in loader button', () => {
     const qc = createSeededClient()
     for (const preset of ['official', 'official_full', 'custom'] as const) {
-      const blocks =
-        preset === 'custom'
-          ? DEFAULT_PERSONA_TEMPLATES.official
-          : DEFAULT_PERSONA_TEMPLATES[preset]
       const html = renderToStaticMarkup(
         <QueryClientProvider client={qc}>
-          <SystemPreview preset={preset} blocks={blocks} compat={{}} />
+          <SystemPreview preset={preset} compat={{}} />
         </QueryClientProvider>
       )
       expect(html).toContain('加载 JSON 原始内容')
@@ -398,11 +388,7 @@ describe('SystemPreview showcase & Mode 1 live preview updates', () => {
     const qc = createSeededClient()
     const html = renderToStaticMarkup(
       <QueryClientProvider client={qc}>
-        <SystemPreview
-          preset='zero'
-          blocks={DEFAULT_PERSONA_TEMPLATES.zero}
-          compat={{}}
-        />
+        <SystemPreview preset='zero' compat={{}} />
       </QueryClientProvider>
     )
     expect(html).toContain('data-testid="zero-inject-callout"')
@@ -427,48 +413,19 @@ describe('SystemPreview showcase & Mode 1 live preview updates', () => {
     const qc = createSeededClient()
     const defaultHtml = renderToStaticMarkup(
       <QueryClientProvider client={qc}>
-        <SystemPreview
-          preset='official'
-          blocks={DEFAULT_PERSONA_TEMPLATES.official}
-          compat={{}}
-        />
+        <SystemPreview preset='official' compat={{}} />
       </QueryClientProvider>
     )
     expect(defaultHtml).toContain('计费归因')
     expect(defaultHtml).toContain('身份')
     expect(defaultHtml).not.toContain('OFFICIAL_HARNESS_CONTENT')
-    expect(defaultHtml).toContain('OFFICIAL_GUIDANCE_CONTENT')
+    expect(defaultHtml).not.toContain('OFFICIAL_GUIDANCE_CONTENT')
     expect(defaultHtml).not.toContain('# Environment')
 
-    const guidanceOffHtml = renderToStaticMarkup(
-      <QueryClientProvider client={qc}>
-        <SystemPreview
-          preset='official'
-          blocks={DEFAULT_PERSONA_TEMPLATES.official}
-          compat={{ persona_guidance_presets: { official: false } }}
-        />
-      </QueryClientProvider>
-    )
-    expect(guidanceOffHtml).not.toContain('OFFICIAL_GUIDANCE_CONTENT')
-
     let compat: Record<string, unknown> = {}
-    compat = setTemplateBlock(compat, 'official', 'harness', true, {})
-    compat = setTemplateBlock(compat, 'official', 'guidance', true, {})
-    compat = setPresetFlag(
-      compat,
-      'persona_guidance_presets',
-      'official',
-      true,
-      {}
-    )
+    compat = setPresetSection(compat, 'official', 'harness', true, {})
+    compat = setPresetSection(compat, 'official', 'guidance', true, {})
     compat = setPresetFlag(compat, 'persona_env_presets', 'official', true, {})
-    compat = setPresetFlag(
-      compat,
-      'persona_timezone_presets',
-      'official',
-      true,
-      {}
-    )
     compat = setPresetFlag(
       compat,
       'persona_env_instructions_presets',
@@ -479,11 +436,7 @@ describe('SystemPreview showcase & Mode 1 live preview updates', () => {
 
     const toggledHtml = renderToStaticMarkup(
       <QueryClientProvider client={qc}>
-        <SystemPreview
-          preset='official'
-          blocks={DEFAULT_PERSONA_TEMPLATES.official}
-          compat={compat}
-        />
+        <SystemPreview preset='official' compat={compat} />
       </QueryClientProvider>
     )
     expect(toggledHtml).toContain('OFFICIAL_HARNESS_CONTENT')
@@ -494,35 +447,16 @@ describe('SystemPreview showcase & Mode 1 live preview updates', () => {
   })
 
   it('builds structured Anthropic raw JSON payload cleanly when requested', () => {
+    const block = (
+      id: string,
+      text: string,
+      region: SystemPreviewBlock['region'] = 'system',
+      scope = ''
+    ) => ({ id, text, ttl: '', scope, region })
     const payload = buildAnthropicRawJsonPayload('official_full', [
-      {
-        id: 'identity',
-        text: 'You are Claude Code.',
-        hide: false,
-        ttl: '',
-        scope: '',
-        placeholder: false,
-        region: 'system',
-      },
-      {
-        id: 'harness',
-        text: 'Core rules',
-        hide: false,
-        ttl: '',
-        scope: 'global',
-        placeholder: false,
-        region: 'system',
-      },
-      {
-        id: 'env',
-        text: '# Environment',
-        hide: false,
-        ttl: '',
-        scope: '',
-        role: 'system',
-        placeholder: false,
-        region: 'messages · role=system',
-      },
+      block('identity', 'You are Claude Code.'),
+      block('harness', 'Core rules', 'system', 'global'),
+      block('env', '# Environment', 'messages · role=system'),
     ])
     expect(payload).toEqual({
       provider: 'anthropic',
@@ -546,18 +480,13 @@ describe('SystemPreview showcase & Mode 1 live preview updates', () => {
     const qc = createSeededClient()
     const offHtml = renderToStaticMarkup(
       <QueryClientProvider client={qc}>
-        <SystemPreview
-          preset='official_full'
-          blocks={DEFAULT_PERSONA_TEMPLATES.official_full}
-          compat={{ agent_standing_presets: { official_full: true } }}
-        />
+        <SystemPreview preset='official_full' compat={{}} />
       </QueryClientProvider>
     )
     expect(offHtml).not.toContain('注入块回包遮蔽且不计 usage 与计费')
-    expect(offHtml).not.toContain('常驻约束回包遮蔽且不计 usage 与计费')
 
     const onCompat = setPresetFlag(
-      { agent_standing_presets: { official_full: true } },
+      {},
       'usage_passthrough_presets',
       'official_full',
       true,
@@ -565,11 +494,7 @@ describe('SystemPreview showcase & Mode 1 live preview updates', () => {
     )
     const onHtml = renderToStaticMarkup(
       <QueryClientProvider client={qc}>
-        <SystemPreview
-          preset='official_full'
-          blocks={DEFAULT_PERSONA_TEMPLATES.official_full}
-          compat={onCompat}
-        />
+        <SystemPreview preset='official_full' compat={onCompat} />
       </QueryClientProvider>
     )
     expect(onHtml).toContain('注入块回包遮蔽且不计 usage 与计费')
@@ -582,7 +507,6 @@ describe('SystemPreview showcase & Mode 1 live preview updates', () => {
       <QueryClientProvider client={qc}>
         <SystemPreview
           preset='zero'
-          blocks={DEFAULT_PERSONA_TEMPLATES.zero}
           compat={setPresetFlag(
             {},
             'usage_passthrough_presets',
@@ -638,11 +562,7 @@ describe('SystemPreview showcase & Mode 1 live preview updates', () => {
     // Model selector visible even when env & model_env_extra_presets are OFF
     const leanDefaultHtml = renderToStaticMarkup(
       <QueryClientProvider client={qc}>
-        <SystemPreview
-          preset='official'
-          blocks={DEFAULT_PERSONA_TEMPLATES.official}
-          compat={{}}
-        />
+        <SystemPreview preset='official' compat={{}} />
       </QueryClientProvider>
     )
     expect(leanDefaultHtml).toContain('aria-label="预览用模型"')
@@ -654,7 +574,6 @@ describe('SystemPreview showcase & Mode 1 live preview updates', () => {
       <QueryClientProvider client={qc}>
         <SystemPreview
           preset='official_full'
-          blocks={DEFAULT_PERSONA_TEMPLATES.official_full}
           compat={{ model_env_extra_presets: { official_full: true } }}
         />
       </QueryClientProvider>
@@ -668,7 +587,6 @@ describe('SystemPreview showcase & Mode 1 live preview updates', () => {
       <QueryClientProvider client={qc}>
         <SystemPreview
           preset='official_full'
-          blocks={DEFAULT_PERSONA_TEMPLATES.official_full}
           compat={{}}
           previewModel='claude-opus-4-6'
         />
@@ -677,7 +595,7 @@ describe('SystemPreview showcase & Mode 1 live preview updates', () => {
     expect(full4xHtml).toContain('2.1.321 · Full 4.x')
     expect(full4xHtml).toContain('完整官方提示词 (4.x)')
     expect(full4xHtml).toContain('FULL_4X_OFFICIAL_PROMPT_BODY')
-    expect(full4xHtml).not.toContain('零宽占位')
+    expect(full4xHtml).not.toContain('>行为指引<')
   })
 })
 
@@ -700,7 +618,6 @@ describe('SystemPromptPage tab panels', () => {
           compat={{ persona_preset: 'official' }}
           server={undefined}
           onChange={() => {}}
-          onProblemsChange={() => {}}
         />
       </QueryClientProvider>
     )
@@ -708,30 +625,5 @@ describe('SystemPromptPage tab panels', () => {
     expect(workspaceHtml).toContain('id="system-mode-panel-official_full"')
     expect(workspaceHtml).toContain('id="system-mode-panel-zero"')
     expect(workspaceHtml).toContain('id="system-mode-panel-custom"')
-  })
-})
-
-describe('prompt template editor', () => {
-  it('renders VarsHint as a definition list and binds block switches to labels', () => {
-    const varsHtml = renderToStaticMarkup(
-      <VarsHint vars={[['billing', '账单占位']]} />
-    )
-    expect(varsHtml).toContain('<dl')
-    expect(varsHtml).toContain('{{billing}}')
-    expect(varsHtml).toContain('账单占位')
-    expect(varsHtml).not.toContain('title="账单占位"')
-
-    const editorHtml = renderToStaticMarkup(
-      <PersonaTemplateEditor
-        text='[{"id":"b1","type":"text","text":"hi"}]'
-        blocks={[{ id: 'b1', type: 'text', text: 'hi' }]}
-        hasErrors={false}
-        onTextChange={() => {}}
-        onBlocksChange={() => {}}
-      />
-    )
-    expect(editorHtml).toContain('border-destructive/45')
-    expect(editorHtml).toMatch(/<label[^>]*for="[^"]+-hide"[^>]*>遮罩<\/label>/)
-    expect(editorHtml).toMatch(/<label[^>]*for="[^"]+-drop"[^>]*>空丢<\/label>/)
   })
 })
