@@ -36,10 +36,43 @@ pub fn is_context_length_exceeded_message(msg: &str) -> bool {
     CONTEXT_OVERFLOW_MARKERS.iter().any(|m| lower.contains(m))
 }
 
+/// Infers the structured `details.blocked_by` classification (`device` / `session` /
+/// `similar` / `exact` / `upstream`) for a `refusal_guard` error message, matching legacy
+/// `vm2-core::errors::make_refusal_guard_error`.
+pub fn infer_refusal_guard_blocked_by(message: &str) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    if message.contains("设备") || lower.contains("device") {
+        "device"
+    } else if message.contains("会话") || lower.contains("session") {
+        "session"
+    } else if message.contains("相似") || lower.contains("similar") {
+        "similar"
+    } else if message.contains("完全一致")
+        || message.contains("攻击片段")
+        || lower.contains("exact")
+        || lower.contains("chunk")
+    {
+        "exact"
+    } else {
+        "upstream"
+    }
+}
+
 /// Renders a [`CanonicalStreamError`] into the inbound client's native error envelope.
 pub fn write_error_as(
     inbound_proto: WireProtocol,
     err: &CanonicalStreamError,
+) -> RenderedClientResponse {
+    write_error_as_with_details(inbound_proto, err, None)
+}
+
+/// Renders a [`CanonicalStreamError`] with optional structured `error.details`.
+/// For `refusal_guard` errors without explicit details, attaches
+/// `{"blocked_by": "<device|session|similar|exact|upstream>", "retryable": false}`.
+pub fn write_error_as_with_details(
+    inbound_proto: WireProtocol,
+    err: &CanonicalStreamError,
+    explicit_details: Option<&serde_json::Value>,
 ) -> RenderedClientResponse {
     let is_ctx = err.is_context_length_exceeded || is_context_length_exceeded_message(&err.message);
     let raw_status = if is_ctx {
@@ -50,7 +83,7 @@ pub fn write_error_as(
 
     let code_lower = err.code.to_ascii_lowercase();
 
-    let body_val = match inbound_proto {
+    let mut body_val = match inbound_proto {
         WireProtocol::Anthropic => {
             let err_type = if is_ctx
                 || raw_status == StatusCode::BAD_REQUEST
@@ -228,6 +261,20 @@ pub fn write_error_as(
         }
     };
 
+    let resolved_details = explicit_details.cloned().or_else(|| {
+        (code_lower == "refusal_guard").then(|| {
+            json!({
+                "blocked_by": infer_refusal_guard_blocked_by(&err.message),
+                "retryable": false,
+            })
+        })
+    });
+    if let Some(details) = resolved_details {
+        if let Some(err_obj) = body_val.get_mut("error").and_then(|v| v.as_object_mut()) {
+            err_obj.insert("details".to_owned(), details);
+        }
+    }
+
     let bytes = Bytes::from(serde_json::to_vec(&body_val).unwrap_or_default());
     RenderedClientResponse::json(raw_status, bytes)
 }
@@ -317,5 +364,53 @@ mod tests {
             assert_eq!(st_oai, StatusCode::BAD_REQUEST);
             assert_eq!(v_oai["error"]["code"], "context_length_exceeded");
         }
+    }
+
+    #[test]
+    fn refusal_guard_emits_structured_details_blocked_by_across_protocols() {
+        let cases = [
+            (
+                "Request blocked by the refusal guard. 该设备此前已被封禁（upstream:api_error_refusal）。",
+                "device",
+            ),
+            ("此会话已封禁，请开启新会话。", "session"),
+            ("当前提示词与曾被拒答的内容相似（相似度 100%）。", "similar"),
+            ("当前提示词与曾被拒答的内容完全一致。", "exact"),
+            ("当前提示词包含曾被拒答的攻击片段，请修改后再试。", "exact"),
+            ("Anthropic refused this request under its usage policy.", "upstream"),
+        ];
+
+        for (msg, expected) in cases {
+            let err = make_err(400, "refusal_guard", msg);
+            for proto in [
+                WireProtocol::Anthropic,
+                WireProtocol::OpenAiChat,
+                WireProtocol::OpenAiResponses,
+                WireProtocol::Gemini,
+            ] {
+                let (st, v) = parse_body(write_error_as(proto, &err));
+                assert_eq!(st, StatusCode::BAD_REQUEST);
+                assert_eq!(
+                    v["error"]["details"]["blocked_by"], expected,
+                    "proto={proto:?} msg={msg}"
+                );
+                assert_eq!(v["error"]["details"]["retryable"], false);
+            }
+        }
+
+        // Non-refusal errors do not get synthetic details
+        let other = make_err(400, "invalid_request_error", "bad param");
+        let (_, v_other) = parse_body(write_error_as(WireProtocol::Anthropic, &other));
+        assert!(v_other["error"].get("details").is_none());
+
+        // Explicit details override works
+        let err = make_err(400, "refusal_guard", "generic message");
+        let explicit = json!({ "blocked_by": "device", "retryable": false });
+        let (_, v_exp) = parse_body(write_error_as_with_details(
+            WireProtocol::Anthropic,
+            &err,
+            Some(&explicit),
+        ));
+        assert_eq!(v_exp["error"]["details"]["blocked_by"], "device");
     }
 }
