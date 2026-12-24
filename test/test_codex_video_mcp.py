@@ -99,8 +99,14 @@ class VideoTests(unittest.IsolatedAsyncioTestCase):
         )
         prompts = []
 
+        beats = []
+
+        async def progress(value, total, message):
+            beats.append((value, message))
+
         async def decline(context, params) -> ElicitResult:
             prompts.append(params.message)
+            await asyncio.sleep(video.HEARTBEAT + 0.5)
             return ElicitResult(action='decline')
 
         async with (
@@ -124,7 +130,10 @@ class VideoTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(missing.isError)
             assert missing.content[0].type == 'text'
             self.assertIn('绝对路径', missing.content[0].text)
-            refused = await client.call_tool('get_metadata', {'path': str(self.clip)})
+            refused = await client.call_tool(
+                'get_metadata', {'path': str(self.clip)}, progress_callback=progress
+            )
+            self.assertEqual(beats, [(1, '正在处理视频')])
             self.assertTrue(refused.isError)
             assert refused.content[0].type == 'text'
             self.assertIn('未授权', refused.content[0].text)
@@ -170,6 +179,47 @@ class VideoTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('authorization', request.headers)
             self.assertNotIn('cookie', request.headers)
             self.assertEqual(request.headers['x-ms-version'], '2024-01-01')
+
+    async def test_dropped_uploads_and_gateway_connections_are_resent(self):
+        outcomes = [httpx.WriteError('dropped'), 503, httpx.ReadTimeout('quiet'), 201]
+        bodies, messages = [], []
+
+        def put(request):
+            bodies.append(request.content)
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return httpx.Response(outcome)
+
+        created = {'upload_url': 'https://files.oaiusercontent.com/v?sig=x'}
+        identity = video.fingerprint(self.clip.stat())
+        with (
+            self.clip.open('rb') as file,
+            patch.object(httpx.AsyncClient, '_transport_for_url', return_value=httpx.MockTransport(put)),
+            patch.object(asyncio, 'sleep', new_callable=AsyncMock),
+        ):
+            await video.upload(created, file, 'mp4', identity, messages.append)
+            self.assertEqual(bodies, [self.clip.read_bytes()] * 4)
+            self.assertEqual(messages.count('上传中断，正在重传'), 3)
+            outcomes[:] = [403]
+            with self.assertRaisesRegex(video.VideoError, '403'):
+                await video.upload(created, file, 'mp4', identity)
+        self.assertEqual(len(bodies), 5)
+
+        replies = [httpx.RemoteProtocolError('dropped'), httpx.Response(503), httpx.Response(200, json={})]
+
+        def respond(request):
+            reply = replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        with (
+            patch.object(httpx.AsyncClient, '_transport_for_url', return_value=httpx.MockTransport(respond)),
+            patch.object(asyncio, 'sleep', new_callable=AsyncMock),
+        ):
+            self.assertEqual(await self.gateway.post('files', {}), {})
+        self.assertEqual(replies, [])
 
     async def test_existing_reference_is_checked_by_gateway_without_local_upload(self):
         calls = []

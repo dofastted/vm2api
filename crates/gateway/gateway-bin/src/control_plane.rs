@@ -875,6 +875,8 @@ impl ControlPlaneRuntime {
             .await,
         );
         gemini_plane.panel.set_model_test_leader(is_leader);
+        #[cfg(unix)]
+        wired.attach_gemini_panel(&gemini_plane);
         ports
             .gemini
             .get_or_init(|| Arc::downgrade(&gemini_plane.host));

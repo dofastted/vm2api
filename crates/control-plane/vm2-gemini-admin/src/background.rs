@@ -679,7 +679,8 @@ pub struct PanelProbeBackend {
 impl ProbeBackend for PanelProbeBackend {
     fn publish_usage(&self) {
         self.bg.scheduler().invalidate_catalog_cache();
-        self.bg.panel.invalidate_inventory_cache(None);
+        // Probe results are part of the raw row fingerprint.
+        self.bg.panel.invalidate_inventory(true);
     }
 
     fn policy(&self) -> ProbePolicy {
