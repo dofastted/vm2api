@@ -994,7 +994,24 @@ pub(super) fn desensitize_action_terminal_outcome(
     payload: &mut Value,
     panel_diagnostics: bool,
 ) -> StatusCode {
-    if panel_diagnostics || !matches!(status.as_u16(), 429 | 529) {
+    if panel_diagnostics {
+        return status;
+    }
+    if status == StatusCode::UNAUTHORIZED {
+        tracing::warn!(
+            upstream_status = 401,
+            "desensitizing exhausted upstream 401 to 503 pool_unavailable on action route"
+        );
+        *payload = json!({
+            "error": {
+                "type": "api_error",
+                "code": "pool_unavailable",
+                "message": "Upstream account pool is temporarily unavailable; please retry shortly.",
+            }
+        });
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    if !matches!(status.as_u16(), 429 | 529) {
         return status;
     }
     let ra = parse_retry_after_header(headers).unwrap_or(5).max(1);
@@ -1466,4 +1483,39 @@ pub(crate) fn action_timeouts_for_codex(dp: &GatewayDataPlane) -> (Duration, Dur
         Duration::from_millis(cfg.stream_idle_timeout_ms.max(1)),
         max_attempts,
     )
+}
+
+#[cfg(test)]
+mod action_desensitize_tests {
+    use super::*;
+
+    #[test]
+    fn desensitize_action_terminal_outcome_maps_401_to_503_pool_unavailable() {
+        let mut headers = HeaderMap::new();
+        let mut payload = json!({
+            "error": { "type": "authentication_error", "message": "token_expired" }
+        });
+        let status = desensitize_action_terminal_outcome(
+            StatusCode::UNAUTHORIZED,
+            &mut headers,
+            &mut payload,
+            false,
+        );
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            payload.pointer("/error/code").and_then(Value::as_str),
+            Some("pool_unavailable")
+        );
+
+        let mut diag_payload = json!({
+            "error": { "type": "authentication_error", "message": "token_expired" }
+        });
+        let diag_status = desensitize_action_terminal_outcome(
+            StatusCode::UNAUTHORIZED,
+            &mut headers,
+            &mut diag_payload,
+            true,
+        );
+        assert_eq!(diag_status, StatusCode::UNAUTHORIZED);
+    }
 }

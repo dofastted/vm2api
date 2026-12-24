@@ -344,7 +344,10 @@ impl SchedulerEngine {
         }
 
         before_publish();
-        // Clear node Sink, consecutive failures, and expired/probed cooldown state on confirmed success.
+        // Record first-byte commit on the node without resetting `consecutive_failures`,
+        // `node_cooldown_step`, `sink_seq`, or `last_success_at_ms`; full healthy recovery is
+        // deferred until `release(ReleaseOutcome::Ok)` so half-dead nodes that emit a first byte
+        // and then drop mid-stream cannot stay stuck at step 0 forever.
         let mut cleared_cooldown = false;
         if let Some(rt) = self.nodes.get(&lease_snapshot.node_key) {
             cleared_cooldown = health::record_healthy_recovery(
@@ -354,7 +357,7 @@ impl SchedulerEngine {
                 lease_snapshot.quota_group.as_deref(),
                 lease_snapshot.is_probe_one,
                 Some(&lease_snapshot.lease_id),
-                Some(&lease_snapshot.lease_id),
+                None,
                 &rt,
                 &self.delta_ring,
                 now,
@@ -362,9 +365,6 @@ impl SchedulerEngine {
         }
         if cleared_cooldown {
             self.try_handoff_for_node(&lease_snapshot.node_key);
-        }
-        if lease_snapshot.is_probe_one {
-            self.clear_pool_probe_timestamp(&lease_snapshot.resolved_pool_id);
         }
         health::mark_provider_healthy(&self.provider_last_healthy, lease_snapshot.provider, now);
 

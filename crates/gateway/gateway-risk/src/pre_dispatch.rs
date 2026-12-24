@@ -1344,12 +1344,13 @@ impl UnifiedPreDispatchGate {
         let fingerprint = learn_fingerprint(input.inbound_json, &slices);
 
         let p_seed = input
-            .headers
-            .get("x-api-key")
-            .or_else(|| input.headers.get("authorization"))
-            .or_else(|| input.headers.get("x-kin-machine-id"))
-            .or_else(|| input.headers.get("user-agent"))
-            .map(String::as_str)
+            .principal_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| input.headers.get("x-api-key").map(String::as_str))
+            .or_else(|| input.headers.get("authorization").map(String::as_str))
+            .or_else(|| input.headers.get("x-kin-machine-id").map(String::as_str))
+            .or_else(|| input.headers.get("user-agent").map(String::as_str))
             .unwrap_or(input.request_id);
         let principal_hash = principal_hash_hex(p_seed);
 
@@ -1359,10 +1360,25 @@ impl UnifiedPreDispatchGate {
             input.error_message.to_owned()
         };
 
+        let learn_session_id = input
+            .headers
+            .get("x-session-id")
+            .or_else(|| input.headers.get("x-claude-code-session-id"))
+            .or_else(|| input.headers.get("session_id"))
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let learn_device_id = input
+            .headers
+            .get("x-kin-machine-id")
+            .or_else(|| input.headers.get("x-device-id"))
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         let now_ms = Utc::now().timestamp_millis().max(0) as u64;
         let event = RefusalLearnEvent {
             request_id: input.request_id.to_owned(),
             principal_hash,
+            session_id: learn_session_id,
+            device_id: learn_device_id,
             model: model.to_owned(),
             platform: input.platform.to_owned(),
             http_status: input.http_status,
@@ -3140,7 +3156,7 @@ impl UnifiedPreDispatchGate {
                 *refusal_kind_out = Some("session");
                 return Ok(PreDispatchDecision::Block {
                     http_status: 400,
-                    code: CompactString::const_new("refusal_guard"),
+                    code: CompactString::const_new("gemini_429_stop_loss"),
                     message: gemini_429_block_message(copy_policy.session_block_minutes),
                 });
             }
@@ -3261,9 +3277,18 @@ impl UnifiedPreDispatchGate {
                     } else {
                         "device"
                     });
+                    let block_code = if is_gemini_429_reason(&ban.reason) {
+                        CompactString::const_new("gemini_429_stop_loss")
+                    } else if ban.scope == "session"
+                        && ban.reason.starts_with(UPSTREAM_400_SESSION_REASON)
+                    {
+                        CompactString::const_new("client_protocol_400_guard")
+                    } else {
+                        CompactString::const_new("refusal_guard")
+                    };
                     return Ok(PreDispatchDecision::Block {
                         http_status: status,
-                        code: CompactString::const_new("refusal_guard"),
+                        code: block_code,
                         message: msg,
                     });
                 }

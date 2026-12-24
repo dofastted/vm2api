@@ -63,6 +63,34 @@ pub fn jev_penalty_enabled() -> bool {
     std::env::var("KIN_JEV_PENALTY").is_ok_and(|v| v == "1")
 }
 
+/// Configurable rollout switch for strict multi-turn-safe MinHash signature extraction
+/// (`vm2_review::refusal::refusal_prompt_signature_strict`).
+/// Checks `policy.risk_audit.refusal_minhash_strict` when `policy` is provided, falling back to
+/// `KIN_REFUSAL_MINHASH_STRICT=1|true`.
+pub fn refusal_minhash_strict_enabled(policy: Option<&RefusalPolicy>) -> bool {
+    if let Some(p) = policy {
+        if let Some(Value::Bool(b)) = p.risk_audit.get("refusal_minhash_strict") {
+            return *b;
+        }
+    }
+    std::env::var("KIN_REFUSAL_MINHASH_STRICT")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Compute the MinHash prompt signature, using [`crate::fingerprint::refusal_prompt_signature_strict`]
+/// when `strict` is enabled to prevent multi-turn Agent MinHash degradation false positives.
+pub fn compute_refusal_prompt_signature(
+    inbound: &Value,
+    body: Option<&Value>,
+    strict: bool,
+) -> Option<String> {
+    if strict {
+        crate::fingerprint::refusal_prompt_signature_strict(inbound, body)
+    } else {
+        refusal_prompt_signature(inbound, body)
+    }
+}
+
 /// `sha256Hex(str)`: `''` for an empty string.
 pub fn sha256_hex(text: &str) -> String {
     if text.is_empty() {
@@ -728,7 +756,11 @@ pub async fn remember_refusal(
             error_message: js::truthy(error_message).then(|| rs(&js::string(error_message))),
             preview: Some(refusal_preview(req.body(), Some(req.inbound))).filter(|p| !p.is_empty()),
             expires_at,
-            signature: refusal_prompt_signature(req.inbound, req.body),
+            signature: compute_refusal_prompt_signature(
+                req.inbound,
+                req.body,
+                refusal_minhash_strict_enabled(None),
+            ),
             chunk_signatures: None,
         })
         .await;

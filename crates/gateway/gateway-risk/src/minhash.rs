@@ -542,6 +542,12 @@ pub struct ChunkGuardEntry {
     pub error_message: Option<String>,
     #[serde(default)]
     pub expires_at_ms: Option<i64>,
+    /// Principal hash(es) that triggered this chunk guard:
+    /// - Empty: legacy/persisted global entry (matches any principal).
+    /// - 1 principal: T+0 single-principal isolation (no cross-user blast radius).
+    /// - >= 2 distinct principals: promoted to cross-principal global enforcement.
+    #[serde(default)]
+    pub principal_hashes: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -558,6 +564,16 @@ impl ChunkGuardEntry {
             turn_sha256: self.turn_sha256.clone(),
             match_kind,
         }
+    }
+
+    pub fn applies_to_principal(&self, principal_hash: Option<&str>) -> bool {
+        let Some(ph) = principal_hash.map(str::trim).filter(|s| !s.is_empty()) else {
+            return true;
+        };
+        if self.principal_hashes.is_empty() || self.principal_hashes.len() >= 2 {
+            return true;
+        }
+        self.principal_hashes.iter().any(|p| p == ph)
     }
 }
 
@@ -625,7 +641,7 @@ impl ChunkGuardIndex {
         idx
     }
 
-    pub fn push_entry(&mut self, entry: ChunkGuardEntry) {
+    pub fn push_entry(&mut self, mut entry: ChunkGuardEntry) {
         // Older gateways can still write system and history signatures during a rolling upgrade.
         if entry.kind != "latest_user" || is_policy_block_memory(entry.error_message.as_deref()) {
             return;
@@ -638,7 +654,40 @@ impl ChunkGuardIndex {
             if let (Some(old), Some(new)) = (existing.expires_at_ms, entry.expires_at_ms) {
                 existing.expires_at_ms = Some(old.max(new));
             }
+            if entry.principal_hashes.is_empty() {
+                existing.principal_hashes.clear();
+            } else if !existing.principal_hashes.is_empty() {
+                for ph in entry.principal_hashes {
+                    if !ph.is_empty() && !existing.principal_hashes.contains(&ph) {
+                        existing.principal_hashes.push(ph);
+                    }
+                }
+            }
             return;
+        }
+        for c in &entry.chunks {
+            if let Some(&prev_pos) = self
+                .by_chunk_hash
+                .get(&platform_key(&entry.platform, &c.chunk_hash))
+            {
+                if let Some(prev) = self.entries.get_mut(prev_pos) {
+                    if prev.principal_hashes.is_empty() || entry.principal_hashes.is_empty() {
+                        prev.principal_hashes.clear();
+                        entry.principal_hashes.clear();
+                    } else {
+                        for ph in &entry.principal_hashes {
+                            if !ph.is_empty() && !prev.principal_hashes.contains(ph) {
+                                prev.principal_hashes.push(ph.clone());
+                            }
+                        }
+                        for ph in &prev.principal_hashes {
+                            if !ph.is_empty() && !entry.principal_hashes.contains(ph) {
+                                entry.principal_hashes.push(ph.clone());
+                            }
+                        }
+                    }
+                }
+            }
         }
         if self.entries.len() >= CHUNK_GUARD_MAX_ENTRIES {
             self.entries.pop_front();
@@ -704,6 +753,16 @@ impl ChunkGuardIndex {
         slices: &[&str],
         now_ms: i64,
     ) -> Option<ChunkGuardMatch> {
+        self.match_slices_for_principal(platform, slices, now_ms, None)
+    }
+
+    pub fn match_slices_for_principal(
+        &self,
+        platform: &str,
+        slices: &[&str],
+        now_ms: i64,
+        principal_hash: Option<&str>,
+    ) -> Option<ChunkGuardMatch> {
         if platform.is_empty() || self.entries.is_empty() || slices.is_empty() {
             return None;
         }
@@ -715,7 +774,9 @@ impl ChunkGuardIndex {
             let sha = normalized_turn_sha256(&norm);
             if let Some(&pos) = self.by_turn_sha.get(&platform_key(platform, &sha)) {
                 if let Some(entry) = self.entries.get(pos) {
-                    if entry.expires_at_ms.is_none_or(|e| e > now_ms) {
+                    if entry.expires_at_ms.is_none_or(|e| e > now_ms)
+                        && entry.applies_to_principal(principal_hash)
+                    {
                         return Some(entry.matched("chunk_turn_sha256"));
                     }
                 }
@@ -727,6 +788,7 @@ impl ChunkGuardIndex {
                 for entry in &self.entries {
                     if entry.platform != platform
                         || entry.expires_at_ms.is_some_and(|e| e <= now_ms)
+                        || !entry.applies_to_principal(principal_hash)
                     {
                         continue;
                     }
@@ -751,7 +813,9 @@ impl ChunkGuardIndex {
                         .get(&platform_key(platform, &qc.chunk_hash))
                     {
                         if let Some(entry) = self.entries.get(pos) {
-                            if entry.expires_at_ms.is_none_or(|e| e > now_ms) {
+                            if entry.expires_at_ms.is_none_or(|e| e > now_ms)
+                                && entry.applies_to_principal(principal_hash)
+                            {
                                 return Some(entry.matched("chunk_window_sha256"));
                             }
                         }
@@ -759,6 +823,7 @@ impl ChunkGuardIndex {
                     for entry in &self.entries {
                         if entry.platform != platform
                             || entry.expires_at_ms.is_some_and(|e| e <= now_ms)
+                            || !entry.applies_to_principal(principal_hash)
                         {
                             continue;
                         }

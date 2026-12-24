@@ -2473,25 +2473,30 @@ impl FailoverRunner {
                             }
                             let err_msg = e.to_string();
                             let err_lower = err_msg.to_ascii_lowercase();
-                            let (code, error_class) = if err_lower.contains("runtime_queue_full")
+                            let (code, error_class, status) = if err_lower
+                                .contains("runtime_queue_full")
                                 || err_lower.contains("slot_busy")
                                 || err_lower.contains("runtime_queue_timeout")
                             {
                                 (
                                     CompactString::const_new("runtime_queue_full"),
                                     ErrorClass::KernelBusy,
+                                    503,
                                 )
-                            } else if err_lower.contains("timed out")
+                            } else if e.is_timeout()
+                                || err_lower.contains("timed out")
                                 || err_lower.contains("timeout")
                             {
                                 (
                                     CompactString::const_new("upstream_timeout"),
                                     ErrorClass::Timeout,
+                                    504,
                                 )
                             } else {
                                 (
                                     CompactString::const_new("upstream_transport_error"),
                                     ErrorClass::Transport,
+                                    502,
                                 )
                             };
                             let pending = PendingAttemptFailure {
@@ -2499,7 +2504,7 @@ impl FailoverRunner {
                                 canonical: CanonicalStreamError {
                                     code,
                                     message: err_msg,
-                                    status: 502,
+                                    status,
                                     retryable: true,
                                     is_context_length_exceeded: false,
                                 },
@@ -3657,6 +3662,10 @@ impl FailoverRunner {
                                     None,
                                     ctx.api_key.trusts_inbound_device_id() && allow_device_ban,
                                     risk_platform,
+                                    gateway_store::canonical_principal_id(
+                                        &RiskPrincipal::for_api_key(&ctx.api_key, None, None, None),
+                                    )
+                                    .to_string(),
                                     deadline,
                                     inflight_token.clone(),
                                 )
@@ -3694,7 +3703,13 @@ impl FailoverRunner {
                                             session_blocked,
                                             device_blocked,
                                         );
-                                    canonical.code = CompactString::const_new("refusal_guard");
+                                    canonical.code = CompactString::const_new(
+                                        if verdict.is_policy_refusal {
+                                            "refusal_guard"
+                                        } else {
+                                            "client_protocol_400_guard"
+                                        },
+                                    );
                                     canonical.message = gateway_risk::refusal_copy_for_protocol(
                                         client_msg,
                                         inbound_proto.as_str(),
@@ -4808,6 +4823,8 @@ impl FailoverRunner {
                                                 ErrorClass::RateLimit429
                                                 | ErrorClass::QuotaExhausted => 429,
                                                 ErrorClass::Overloaded529 => 529,
+                                                ErrorClass::Timeout => 504,
+                                                ErrorClass::KernelBusy => 503,
                                                 _ => 502,
                                             },
                                         });
@@ -4957,17 +4974,23 @@ impl FailoverRunner {
 
                         if let Some(stream_err) = pre_commit_err {
                             cancel_state.reset_attempt_observed_billing();
+                            let error_class = stream_err.kind.as_error_class();
+                            let status = match error_class {
+                                ErrorClass::Timeout => 504,
+                                ErrorClass::KernelBusy => 503,
+                                _ => 502,
+                            };
                             let canonical = CanonicalStreamError {
                                 code: CompactString::from(stream_err.kind.code()),
                                 message: stream_err.message,
-                                status: 502,
+                                status,
                                 retryable: true,
                                 is_context_length_exceeded: false,
                             };
                             let pending = PendingAttemptFailure {
                                 scheduler_signature: None,
                                 canonical,
-                                error_class: stream_err.kind.as_error_class(),
+                                error_class,
                                 retry_after_sec: None,
                                 quota_headers: quota_hdrs.clone(),
                                 cooldown_scope: None,

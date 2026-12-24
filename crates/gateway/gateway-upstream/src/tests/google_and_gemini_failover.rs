@@ -639,9 +639,12 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
         assert_eq!(r1.request_id, "req_gem_429_1");
         assert_eq!(r1.status, Some(400));
         assert_eq!(r1.upstream_status, Some(429));
-        assert_eq!(r1.error_code.as_deref(), Some("refusal_guard"));
+        assert_eq!(r1.error_code.as_deref(), Some("gemini_429_stop_loss"));
         assert_eq!(r1.error_message.as_deref(), Some(GEMINI_429_BLOCK_MESSAGE));
-        assert_eq!(r1.final_state.as_deref(), Some("refusal_session"));
+        assert_eq!(
+            r1.final_state.as_deref(),
+            Some("gemini_429_stop_loss_session")
+        );
         assert_eq!(r1.attempt_count, Some(2));
         assert_eq!(r1.via.as_deref(), Some("craggemini"));
         assert_eq!(r1.group_id, Some(9));
@@ -660,10 +663,13 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
         assert_eq!(r2.request_id, "req_gem_429_2");
         assert_eq!(r2.status, Some(400));
         assert_eq!(r2.upstream_status, None);
-        assert_eq!(r2.error_code.as_deref(), Some("refusal_guard"));
+        assert_eq!(r2.error_code.as_deref(), Some("gemini_429_stop_loss"));
         assert_eq!(r2.error_message.as_deref(), Some(GEMINI_429_BLOCK_MESSAGE));
-        assert_eq!(r2.final_state.as_deref(), Some("refusal_session"));
-        assert_eq!(r2.via.as_deref(), Some("refusal-guard"));
+        assert_eq!(
+            r2.final_state.as_deref(),
+            Some("gemini_429_stop_loss_session")
+        );
+        assert_eq!(r2.via.as_deref(), Some("gemini-429-stop-loss"));
         assert_eq!(r2.attempt_count, Some(0));
         assert_eq!(r2.group_id, Some(9));
 
@@ -671,8 +677,11 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
         assert_eq!(r3.request_id, "req_gem_shared_1");
         assert_eq!(r3.status, Some(400));
         assert_eq!(r3.upstream_status, Some(429));
-        assert_eq!(r3.error_code.as_deref(), Some("refusal_guard"));
-        assert_eq!(r3.final_state.as_deref(), Some("refusal_session"));
+        assert_eq!(r3.error_code.as_deref(), Some("gemini_429_stop_loss"));
+        assert_eq!(
+            r3.final_state.as_deref(),
+            Some("gemini_429_stop_loss_session")
+        );
 
         assert_eq!(usage_rows.last().unwrap().request_id, "req_claude_shared_2");
         assert_eq!(usage_rows.last().unwrap().stream, Some(0));
@@ -1660,12 +1669,12 @@ pub(super) async fn gemini_non_ban_429_http_and_sse_failover_without_session_ban
             assert_eq!(usage_rows[0].upstream_status, Some(429), "{name}");
             assert_eq!(
                 usage_rows[0].error_code.as_deref(),
-                Some("refusal_guard"),
+                Some("gemini_429_stop_loss"),
                 "{name}"
             );
             assert_eq!(
                 usage_rows[0].final_state.as_deref(),
-                Some("refusal_session"),
+                Some("gemini_429_stop_loss_session"),
                 "{name}"
             );
             assert_eq!(

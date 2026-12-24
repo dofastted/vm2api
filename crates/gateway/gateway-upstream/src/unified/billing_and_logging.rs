@@ -1384,6 +1384,19 @@ impl FailoverRunner {
                 };
                 ("refusal-guard", state, Some("refusal"))
             }
+            "client_protocol_400_guard" => (
+                "client-protocol-guard",
+                "client_protocol_400_guard",
+                None,
+            ),
+            "gemini_429_stop_loss" => {
+                let state = if is_session_block_refusal_message(err_message) {
+                    "gemini_429_stop_loss_session"
+                } else {
+                    "gemini_429_stop_loss"
+                };
+                ("gemini-429-stop-loss", state, None)
+            }
             "foreign_session_rejected" => ("foreign-session", "foreign_session_rejected", None),
             "session_verification_unavailable" => {
                 ("foreign-session", "session_verification_unavailable", None)
@@ -1570,6 +1583,7 @@ impl FailoverRunner {
         stop_reason: Option<&'static str>,
         device_trusted: bool,
         platform: &'static str,
+        principal_id: String,
         deadline: Instant,
         inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) {
@@ -1590,6 +1604,7 @@ impl FailoverRunner {
                     device_trusted,
                     is_auto_mode_classifier: false,
                     platform,
+                    principal_id: (!principal_id.is_empty()).then_some(principal_id.as_str()),
                 })
                 .await;
             return;
@@ -1609,6 +1624,7 @@ impl FailoverRunner {
                     device_trusted,
                     is_auto_mode_classifier: false,
                     platform,
+                    principal_id: (!principal_id.is_empty()).then_some(principal_id.as_str()),
                 })
                 .await;
         });
@@ -1686,7 +1702,7 @@ impl FailoverRunner {
 
         let gemini_block_msg = self.pre_dispatch().gemini_429_client_message();
         let err = CanonicalStreamError {
-            code: CompactString::const_new("refusal_guard"),
+            code: CompactString::const_new("gemini_429_stop_loss"),
             message: gemini_block_msg.clone(),
             status: 400,
             retryable: false,
@@ -1698,9 +1714,9 @@ impl FailoverRunner {
             let now_ms = self.engine().now_ms();
             let upstream_status_i32 = i32::from(if http_status == 0 { 429 } else { http_status });
             let final_state = if ban_written {
-                "refusal_session"
+                "gemini_429_stop_loss_session"
             } else {
-                "refusal_guard"
+                "gemini_429_stop_loss"
             };
             let upstream_reason = if is_res_exhausted {
                 GEMINI_429_REFUSAL_REASON
@@ -1786,8 +1802,8 @@ impl FailoverRunner {
                 via: Some(target_channel_via(log_ctx.target_channel).to_owned()),
                 upstream_type: upstream_type.clone(),
                 final_state: Some(final_state.to_owned()),
-                stop_reason: Some("refusal".to_owned()),
-                error_code: Some("refusal_guard".to_owned()),
+                stop_reason: None,
+                error_code: Some("gemini_429_stop_loss".to_owned()),
                 error_message: Some(gemini_block_msg),
                 error_details: details_json.clone(),
                 session_id: session_id_for_log(log_ctx.facts.session_key.as_deref()),
@@ -1818,7 +1834,7 @@ impl FailoverRunner {
                 wait_ms: scheduler_wait_ms(log_ctx.queue_wait_ms, log_ctx.scheduling_ms),
                 queue_wait_ms: log_ctx.queue_wait_ms,
                 scheduling_ms: log_ctx.scheduling_ms,
-                error_code: Some("refusal_guard".to_owned()),
+                error_code: Some("gemini_429_stop_loss".to_owned()),
                 upstream_type,
                 error_details_json: details_json,
                 ..log_ctx.diagnostics.row()

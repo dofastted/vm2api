@@ -24,7 +24,9 @@ use vm2_review::jev::verdict::Verdict;
 use vm2_review::prepare::{
     PrepareOptions, PreparedText, prepare_intercept_text, prepare_policy_document,
 };
-use vm2_review::refusal::{refusal_fingerprint, refusal_preview, refusal_prompt_signature};
+use vm2_review::refusal::{
+    refusal_fingerprint, refusal_preview, refusal_prompt_signature, refusal_prompt_signature_strict,
+};
 use vm2_review::sensitive::capture::scan_capture_request;
 use vm2_review::sensitive::population::{
     PopulationScan, ScanSource, population_block_message, population_egress_scan,
@@ -601,7 +603,12 @@ pub fn prepare(
             d.category = Some(lossy(&hard.category));
             d.device_id = Some(device_id);
             d.fingerprint = Some(fingerprint());
-            d.signature = Some(refusal_prompt_signature(inbound, body));
+            let strict_minhash = vm2_risk::gate::refusal_minhash_strict_enabled(Some(&cfg.policy));
+            d.signature = Some(if strict_minhash {
+                refusal_prompt_signature_strict(inbound, body)
+            } else {
+                refusal_prompt_signature(inbound, body)
+            });
             d.model = Some(model_or_empty(req));
             d.preview = Some(refusal_preview(body, inbound));
             d.ban_device = Some(!ectx.enforce_mode);
@@ -711,7 +718,11 @@ pub fn prepare(
         scanned,
         device_id,
         fingerprint: fingerprint(),
-        signature: refusal_prompt_signature(inbound, body),
+        signature: if vm2_risk::gate::refusal_minhash_strict_enabled(Some(&cfg.policy)) {
+            refusal_prompt_signature_strict(inbound, body)
+        } else {
+            refusal_prompt_signature(inbound, body)
+        },
         model: model_or_empty(req),
         preview: refusal_preview(body, inbound),
     }))

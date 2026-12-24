@@ -26,8 +26,15 @@ pub const POISON_WINDOW_TTL_MS: u64 = 120_000;
 pub const PROVIDER_HEALTHY_RECENT_MS: u64 = 300_000;
 pub const LONG_COOLDOWN_PERSIST_THRESHOLD_MS: u64 = 60_000;
 pub const PRE_COMMIT_TIMEOUT_NODE_ESCALATION_THRESHOLD: u32 = 3;
+/// Consecutive `ErrorClass::AuthError` hits (without an intervening confirmed 200) after which
+/// the node is immediately locked out of the DataPlane pool (`schedulable = false`) instead of
+/// cycling 30s~600s temporary cooldowns indefinitely.
+pub const CONSECUTIVE_AUTH_ERROR_LOCK_THRESHOLD: u32 = 3;
 pub const PRE_COMMIT_TIMEOUT_MODEL_COOLDOWN_MS: u64 = 10_000;
 pub const TRANSIENT_SINK_RECOVERY_WINDOW_MS: u64 = 300_000;
+/// Lightweight expiring sink backoff (10s) for `KernelBusy` (`runtime_queue_full` / `slot_busy`)
+/// so congested VMs stop absorbing fresh traffic without triggering bans or unbinding stickies.
+pub const KERNEL_BUSY_LIGHT_BACKOFF_MS: u64 = 10_000;
 const ANTI_AVALANCHE_LONG_RETRY_AFTER_SEC: u64 = 30;
 /// Consecutive anti-avalanche soft sinks (429/529 downgraded to sink-only because the node was
 /// the last dispatchable one in its pool) after which the next one takes a bounded break.
@@ -177,6 +184,7 @@ pub struct PoisonNodeSnapshot {
     pub prev_node_cooldown_reason: Option<CompactString>,
     pub prev_node_cooldown_step: u32,
     pub prev_consecutive_failures: u32,
+    pub prev_consecutive_auth_failures: u32,
     pub prev_sink_seq: u64,
     pub prev_sink_is_rate_limit: bool,
     pub prev_sink_expires_at_ms: u64,
@@ -549,6 +557,38 @@ pub fn apply_failure(
         *until = (*until).max(now_ms.saturating_add(CODEX_AUDIO_UNSUPPORTED_TTL_MS));
         return FailureVerdict::Recorded;
     }
+    if effective_class == ErrorClass::KernelBusy
+        && !gemini_environment_conflict(lease.node_type, failure)
+    {
+        if let Some(node_rt) = nodes.get(&lease.node_key) {
+            let mut st = node_rt.inner.lock();
+            if lease.node_type == NodeType::CodexVm
+                && st
+                    .codex_grant
+                    .as_ref()
+                    .is_some_and(|g| g != &lease.codex_grant)
+            {
+                return FailureVerdict::Recorded;
+            }
+            let seq = sink_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            st.sink_seq = seq;
+            if !st.sink_is_rate_limit {
+                st.sink_expires_at_ms = st
+                    .sink_expires_at_ms
+                    .max(now_ms.saturating_add(KERNEL_BUSY_LIGHT_BACKOFF_MS));
+            }
+            st.sync_fast(&node_rt.fast);
+            drop(st);
+            events.emit(
+                SchedulerEventKind::NodeSunk,
+                Some(lease.resolved_pool_id.clone()),
+                Some(lease.node_key.clone()),
+                Some(lease.request_id.clone()),
+                Some("kernel_busy_backoff".to_owned()),
+            );
+        }
+        return FailureVerdict::Recorded;
+    }
     if is_request_scoped_failure(lease.node_type, failure) {
         return FailureVerdict::Recorded;
     }
@@ -735,6 +775,7 @@ pub fn apply_failure(
                 prev_node_cooldown_reason: st.node_cooldown_reason.clone(),
                 prev_node_cooldown_step: st.node_cooldown_step,
                 prev_consecutive_failures: st.consecutive_failures,
+                prev_consecutive_auth_failures: st.consecutive_auth_failures,
                 prev_sink_seq: st.sink_seq,
                 prev_sink_is_rate_limit: st.sink_is_rate_limit,
                 prev_sink_expires_at_ms: st.sink_expires_at_ms,
@@ -1282,56 +1323,81 @@ pub fn apply_failure(
                 }
             }
             ErrorClass::AuthError => {
-                let reason = CompactString::const_new("auth_error");
-                // Start at the first durable step, advancing the stored cursor as
-                // well as the duration so consecutive denials reach 300s and 600s.
-                let durable = gemini_durable_auth_penalty(lease.node_type, failure);
-                let mut step = st.node_cooldown_step as usize;
-                if durable {
-                    step = step.max(
-                        NODE_COOLDOWN_LADDER_MS
-                            .partition_point(|&ms| ms <= LONG_COOLDOWN_PERSIST_THRESHOLD_MS),
+                st.consecutive_auth_failures = st.consecutive_auth_failures.saturating_add(1);
+                if st.consecutive_auth_failures >= CONSECUTIVE_AUTH_ERROR_LOCK_THRESHOLD {
+                    st.schedulable = false;
+                    st.dataplane_locked_unschedulable = true;
+                    st.unschedulable_reason = Some(CompactString::const_new("auth_dead"));
+                    st.credential_lock_generation =
+                        st.credential_lock_generation.wrapping_add(1);
+                    tracing::warn!(
+                        node_key = %lease.node_key,
+                        node_type = ?lease.node_type,
+                        pool_id = %lease.resolved_pool_id,
+                        request_id = %lease.request_id,
+                        http_status = failure.http_status,
+                        error_signature = ?failure.error_signature,
+                        consecutive_auth_failures = st.consecutive_auth_failures,
+                        reason = "auth_dead",
+                        "locking node out of dataplane pool after consecutive auth errors without 200 recovery"
                     );
-                }
-                step = step.min(NODE_COOLDOWN_LADDER_MS.len() - 1);
-                if !lease.is_probe_one {
-                    st.node_cooldown_step =
-                        (step + 1).min(NODE_COOLDOWN_LADDER_MS.len() - 1) as u32;
-                }
-                let ladder_ms = NODE_COOLDOWN_LADDER_MS[step];
-                let dur_ms = failure
-                    .quota_headers
-                    .as_ref()
-                    .and_then(effective_rate_limit_reset_ms)
-                    .map(|reset| reset.saturating_sub(now_ms).max(1_000))
-                    .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)))
-                    .unwrap_or(ladder_ms);
-                let dur_ms = if durable {
-                    dur_ms.max(ladder_ms)
+                    emit_cooldown_detail = Some(format!(
+                        "dataplane_auth_lock consecutive_auth_failures={} reason=auth_dead",
+                        st.consecutive_auth_failures
+                    ));
                 } else {
-                    dur_ms
-                };
-                let target_until = now_ms.saturating_add(dur_ms);
-                if st.node_cooldown_until_ms <= now_ms || target_until >= st.node_cooldown_until_ms
-                {
-                    st.node_cooldown_until_ms = target_until;
-                    st.node_cooldown_reason = Some(reason.clone());
-                }
-                emit_cooldown_detail = Some(format!("node dur_ms={dur_ms} reason={reason}"));
-                if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
-                    pre_snap.persisted_node_penalty = true;
-                    penalty_to_persist = Some(NodePenaltyDto {
-                        codex_grant: lease.codex_grant.clone(),
-                        node_key: lease.node_key.clone(),
-                        node_type: lease.node_type,
-                        node_id: lease.node_id.clone(),
-                        model_scope: CompactString::const_new("*"),
-                        reason,
-                        cooldown_until_ms: st.node_cooldown_until_ms,
-                        ladder_step: st.node_cooldown_step,
-                        permanent: false,
-                        updated_at_ms: now_ms,
-                    });
+                    let reason = CompactString::const_new("auth_error");
+                    // Start at the first durable step, advancing the stored cursor as
+                    // well as the duration so consecutive denials reach 300s and 600s.
+                    let durable = gemini_durable_auth_penalty(lease.node_type, failure);
+                    let mut step = st.node_cooldown_step as usize;
+                    if durable {
+                        step = step.max(
+                            NODE_COOLDOWN_LADDER_MS
+                                .partition_point(|&ms| ms <= LONG_COOLDOWN_PERSIST_THRESHOLD_MS),
+                        );
+                    }
+                    step = step.min(NODE_COOLDOWN_LADDER_MS.len() - 1);
+                    if !lease.is_probe_one {
+                        st.node_cooldown_step =
+                            (step + 1).min(NODE_COOLDOWN_LADDER_MS.len() - 1) as u32;
+                    }
+                    let ladder_ms = NODE_COOLDOWN_LADDER_MS[step];
+                    let dur_ms = failure
+                        .quota_headers
+                        .as_ref()
+                        .and_then(effective_rate_limit_reset_ms)
+                        .map(|reset| reset.saturating_sub(now_ms).max(1_000))
+                        .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)))
+                        .unwrap_or(ladder_ms);
+                    let dur_ms = if durable {
+                        dur_ms.max(ladder_ms)
+                    } else {
+                        dur_ms
+                    };
+                    let target_until = now_ms.saturating_add(dur_ms);
+                    if st.node_cooldown_until_ms <= now_ms
+                        || target_until >= st.node_cooldown_until_ms
+                    {
+                        st.node_cooldown_until_ms = target_until;
+                        st.node_cooldown_reason = Some(reason.clone());
+                    }
+                    emit_cooldown_detail = Some(format!("node dur_ms={dur_ms} reason={reason}"));
+                    if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
+                        pre_snap.persisted_node_penalty = true;
+                        penalty_to_persist = Some(NodePenaltyDto {
+                            codex_grant: lease.codex_grant.clone(),
+                            node_key: lease.node_key.clone(),
+                            node_type: lease.node_type,
+                            node_id: lease.node_id.clone(),
+                            model_scope: CompactString::const_new("*"),
+                            reason,
+                            cooldown_until_ms: st.node_cooldown_until_ms,
+                            ladder_step: st.node_cooldown_step,
+                            permanent: false,
+                            updated_at_ms: now_ms,
+                        });
+                    }
                 }
             }
             ErrorClass::Timeout => {
@@ -1618,6 +1684,7 @@ pub fn apply_failure(
                     st.node_cooldown_reason = h.prev_node_cooldown_reason.clone();
                     st.node_cooldown_step = h.prev_node_cooldown_step;
                     st.consecutive_failures = h.prev_consecutive_failures;
+                    st.consecutive_auth_failures = h.prev_consecutive_auth_failures;
                     st.sink_seq = h.prev_sink_seq;
                     st.sink_is_rate_limit = h.prev_sink_is_rate_limit;
                     st.sink_expires_at_ms = h.prev_sink_expires_at_ms;
@@ -2143,6 +2210,7 @@ pub fn record_healthy_recovery(
     let mut cleared_active_cooldown = false;
     let scopes = applicable_cooldown_scopes(model, quota_group);
     let owner;
+    let is_commit_only = committed_lease_id.is_some();
     {
         let mut st = node_rt.inner.lock();
         if let Some(lid) = committed_lease_id {
@@ -2159,6 +2227,14 @@ pub fn record_healthy_recovery(
             }
             None => grant.clone(),
         };
+        if is_commit_only {
+            // First-byte commit only marks the lease as committed; defer resetting
+            // `consecutive_failures`, `node_cooldown_step`, `sink_seq`, `last_success_at_ms`,
+            // and cooldowns until `release(ReleaseOutcome::Ok)` so half-dead nodes that drop
+            // mid-stream can still climb the cooldown ladder and cannot fake recent 200s.
+            st.sync_fast(&node_rt.fast);
+            return false;
+        }
         // Q1 = B: the half-open probe succeeded -> the transient ban is released.
         if st.last_success_at_ms < now_ms {
             st.last_success_at_ms = now_ms;
@@ -2172,6 +2248,7 @@ pub fn record_healthy_recovery(
         st.sink_is_rate_limit = false;
         st.sink_expires_at_ms = 0;
         st.consecutive_failures = 0;
+        st.consecutive_auth_failures = 0;
         st.anti_avalanche_soft_sinks = 0;
         st.c_class_backoff_step = 0;
         st.first_byte_timeout_streak = 0;
@@ -2343,6 +2420,7 @@ pub fn unrest_node(
                         st.clear_credential_lock();
                     }
                     st.consecutive_failures = 0;
+                    st.consecutive_auth_failures = 0;
                     st.anti_avalanche_soft_sinks = 0;
                     st.probe_in_flight = false;
                     st.last_probe_at_ms = 0;
@@ -2478,12 +2556,198 @@ mod tests {
             assert_eq!(state.node_cooldown_until_ms, 0);
             assert!(state.model_cooldowns.is_empty());
             assert_eq!(state.consecutive_failures, 0);
-            assert_eq!(state.sink_seq, 0);
+            assert!(state.sink_seq > 0, "kernel busy must apply lightweight sink");
+            assert!(!state.sink_is_rate_limit);
+            assert_eq!(
+                state.sink_expires_at_ms,
+                now_ms + KERNEL_BUSY_LIGHT_BACKOFF_MS
+            );
+            assert!(!state.permanent_unschedulable);
             assert!(
                 poison_tracker.is_empty(),
                 "kernel busy entered the poison window"
             );
         }
+    }
+
+    #[test]
+    fn commit_does_not_reset_cooldown_ladder_until_release_success() {
+        let rt = NodeRuntimeState::default();
+        let delta_ring = DirtyDeltaRing::new();
+        let node_key = CompactString::const_new("claude_vm:half_dead");
+        let model = CompactString::const_new("claude-sonnet-4-6");
+        let lid = CompactString::const_new("ls_half_dead_1");
+
+        {
+            let mut st = rt.inner.lock();
+            st.live_leases.insert(lid.clone());
+            st.consecutive_failures = 2;
+            st.node_cooldown_step = 2;
+            st.sink_seq = 9;
+            st.consecutive_auth_failures = 2;
+        }
+
+        let cleared = record_healthy_recovery(
+            &Default::default(),
+            &node_key,
+            &model,
+            None,
+            false,
+            Some(&lid),
+            None,
+            &rt,
+            &delta_ring,
+            5_000,
+        );
+        assert!(!cleared);
+        {
+            let st = rt.inner.lock();
+            assert!(st.committed_leases.contains(&lid));
+            assert_eq!(st.consecutive_failures, 2);
+            assert_eq!(st.node_cooldown_step, 2);
+            assert_eq!(st.sink_seq, 9);
+            assert_eq!(st.consecutive_auth_failures, 2);
+        }
+
+        let _ = record_healthy_recovery(
+            &Default::default(),
+            &node_key,
+            &model,
+            None,
+            false,
+            None,
+            Some(&lid),
+            &rt,
+            &delta_ring,
+            6_000,
+        );
+        {
+            let st = rt.inner.lock();
+            assert_eq!(st.consecutive_failures, 0);
+            assert_eq!(st.node_cooldown_step, 0);
+            assert_eq!(st.sink_seq, 0);
+            assert_eq!(st.consecutive_auth_failures, 0);
+        }
+    }
+
+    #[test]
+    fn three_consecutive_auth_errors_lock_node_out_of_dataplane_pool() {
+        let node_key = CompactString::const_new("codex_vm:auth_loop_1");
+        let lease = ActiveLease {
+            lifecycle: Default::default(),
+            unverified_parent: false,
+            codex_grant: Default::default(),
+            image_scope: None,
+            lease_id: CompactString::const_new("lease_auth_1"),
+            request_id: CompactString::const_new("req_auth_1"),
+            attempt_no: 1,
+            controller_epoch: CompactString::const_new("ep1"),
+            origin_pool_id: CompactString::const_new("p1"),
+            resolved_pool_id: CompactString::const_new("p1"),
+            model: CompactString::const_new("gpt-5.4"),
+            model_group: None,
+            input_audio: false,
+            model_family: ModelFamily::Openai,
+            settings_family: ModelFamily::Openai,
+            quota_group: None,
+            provider: Provider::Openai,
+            node_key: node_key.clone(),
+            node_type: NodeType::CodexVm,
+            node_id: CompactString::const_new("auth_loop_1"),
+            session_key: ScopedSessionKey::new("p1", ModelFamily::Openai, "s1"),
+            raw_session_id: None,
+            session_id_source: None,
+            ancestors: None,
+            parent_session_key: None,
+            machine_id: None,
+            daily_account_key: None,
+            account_key: None,
+            is_ephemeral_probe: false,
+            is_probe_one: false,
+            stood_in: false,
+            preserve_machine_home: false,
+            keep_session_pin: false,
+            prior_node_key: None,
+            prior_generation: 0,
+            parent_node_key: None,
+            reset_generation: 0,
+            target_generation: 0,
+            committed: false,
+            strict_session_overflow: false,
+            gate_hold: None,
+            created_at_ms: 1_000,
+            expires_at_ms: 10_000,
+        };
+        let nodes = DashMap::new();
+        let node = Arc::new(NodeRuntimeState::default());
+        nodes.insert(node_key.clone(), Arc::clone(&node));
+        let poison_tracker = DashMap::new();
+        let provider_last_healthy = DashMap::new();
+        let sink_counter = AtomicU64::new(0);
+        let delta_ring = DirtyDeltaRing::new();
+        let events = EventRingBuffer::new("ep1");
+        let auth_failure = FailureReport {
+            http_status: 401,
+            error_class: ErrorClass::AuthError,
+            error_signature: Some("oauth_refresh_required".to_owned()),
+            ..Default::default()
+        };
+
+        for step in 1..=2u32 {
+            apply_failure(
+                &lease,
+                &auth_failure,
+                None,
+                &nodes,
+                &poison_tracker,
+                &provider_last_healthy,
+                &sink_counter,
+                &delta_ring,
+                &events,
+                10_000 + u64::from(step) * 100_000,
+            );
+            let st = node.inner.lock();
+            assert_eq!(st.consecutive_auth_failures, step);
+            assert!(st.schedulable);
+            assert!(!st.dataplane_locked_unschedulable);
+        }
+
+        let _ = record_healthy_recovery(
+            &Default::default(),
+            &node_key,
+            &lease.model,
+            None,
+            false,
+            None,
+            Some(&lease.lease_id),
+            &node,
+            &delta_ring,
+            300_000,
+        );
+        assert_eq!(node.inner.lock().consecutive_auth_failures, 0);
+
+        for step in 1..=CONSECUTIVE_AUTH_ERROR_LOCK_THRESHOLD {
+            apply_failure(
+                &lease,
+                &auth_failure,
+                None,
+                &nodes,
+                &poison_tracker,
+                &provider_last_healthy,
+                &sink_counter,
+                &delta_ring,
+                &events,
+                400_000 + u64::from(step) * 100_000,
+            );
+        }
+        let st = node.inner.lock();
+        assert!(!st.schedulable);
+        assert!(st.dataplane_locked_unschedulable);
+        assert_eq!(st.unschedulable_reason.as_deref(), Some("auth_dead"));
+        assert_eq!(
+            st.consecutive_auth_failures,
+            CONSECUTIVE_AUTH_ERROR_LOCK_THRESHOLD
+        );
     }
 
     #[test]

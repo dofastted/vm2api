@@ -223,6 +223,7 @@ async fn upstream_refuses(gate: &UnifiedPreDispatchGate, inbound: &Value, reques
         device_trusted: false,
         is_auto_mode_classifier: false,
         platform: "claude",
+        principal_id: None,
     })
     .await
     .expect("remember refusal");
@@ -333,6 +334,8 @@ fn learn_event(
     RefusalLearnEvent {
         request_id: request_id.to_owned(),
         principal_hash: format!("principal-{request_id}"),
+        session_id: None,
+        device_id: None,
         model: "claude-opus-5-5".to_owned(),
         platform: "claude".to_owned(),
         http_status: 200,
@@ -390,6 +393,7 @@ async fn cool_device(gate: &UnifiedPreDispatchGate, inbound: &Value, request_id:
         device_trusted: true,
         is_auto_mode_classifier: false,
         platform: "claude",
+        principal_id: None,
     })
     .await
     .expect("remember refusal");
@@ -712,6 +716,7 @@ pub(crate) async fn legitimate_verdict_lifts_a_reasoning_extraction_ban() {
         device_trusted: true,
         is_auto_mode_classifier: false,
         platform: "claude",
+        principal_id: None,
     })
     .await
     .expect("remember refusal");

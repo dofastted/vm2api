@@ -1254,6 +1254,70 @@ impl RiskDataStore for RiskSnapshotStore {
         Ok(n > 0)
     }
 
+    async fn remove_refusal_session_block(&self, session_id: &str) -> Result<bool, StoreError> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return Ok(false);
+        }
+        let StoreDatabase::Postgres(pool) = &self.db;
+        let client = pool
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let n = client
+            .execute(
+                "DELETE FROM refusal_session_blocks WHERE session_id = $1",
+                &[&sid],
+            )
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        drop(client);
+        if n > 0 {
+            let prefixes = vec!["risk:bans:session:".to_string()];
+            let _ = self
+                .cache
+                .invalidate_prefixes_async(&prefixes, Some("legitimate_unban"))
+                .await;
+            self.cache
+                .publish_invalidation(&prefixes, Some(&self.db))
+                .await;
+            self.notify_guards_changed().await;
+        }
+        Ok(n > 0)
+    }
+
+    async fn remove_policy_device_cooldown(&self, device_id: &str) -> Result<bool, StoreError> {
+        let did = device_id.trim();
+        if did.is_empty() {
+            return Ok(false);
+        }
+        let StoreDatabase::Postgres(pool) = &self.db;
+        let client = pool
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let n = client
+            .execute(
+                "DELETE FROM policy_device_cooldowns WHERE device_id = $1",
+                &[&did],
+            )
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        drop(client);
+        if n > 0 {
+            let prefixes = vec!["risk:bans:device:".to_string()];
+            let _ = self
+                .cache
+                .invalidate_prefixes_async(&prefixes, Some("legitimate_unban"))
+                .await;
+            self.cache
+                .publish_invalidation(&prefixes, Some(&self.db))
+                .await;
+            self.notify_guards_changed().await;
+        }
+        Ok(n > 0)
+    }
+
     async fn trip_chunk_guard(&self, turn_sha256: &str) -> Result<(), StoreError> {
         let StoreDatabase::Postgres(pool) = &self.db;
         let client = pool

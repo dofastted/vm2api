@@ -2217,7 +2217,11 @@ fn render_risk_block(
     );
     if matches!(
         code.as_str(),
-        "refusal_guard" | "duplicate_request_blocked" | "upstream_400_replay"
+        "refusal_guard"
+            | "client_protocol_400_guard"
+            | "gemini_429_stop_loss"
+            | "duplicate_request_blocked"
+            | "upstream_400_replay"
     ) {
         rendered = with_no_retry_header(rendered);
         rendered.headers.insert(

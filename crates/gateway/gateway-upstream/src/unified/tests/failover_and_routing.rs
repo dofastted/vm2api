@@ -2953,7 +2953,7 @@ pub(super) async fn execute_unified_replaces_blockable_400_client_copy_with_1m_b
     };
     assert_eq!(imm1.status.as_u16(), 400);
     let body1 = String::from_utf8_lossy(&imm1.body);
-    assert!(body1.contains("refusal_guard"), "got: {body1}");
+    assert!(body1.contains("client_protocol_400_guard"), "got: {body1}");
     assert!(body1.contains("工具调用历史配对损坏"), "got: {body1}");
     assert!(
         !body1.contains("toolu_01abc"),

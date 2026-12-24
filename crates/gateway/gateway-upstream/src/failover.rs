@@ -627,12 +627,20 @@ impl FailoverRunner {
             body_snippet,
             crate::quota_headers::ResponseSample::Codex(now_ms, grant),
         );
-        if result.is_some_and(|batch| batch.updated == 0)
-            || !engine
-                .config_snapshot()
-                .codex_grant(&node_key)
-                .is_some_and(|g| g.resolve(vm_id, grant).is_some())
-        {
+        let batch_zero = result.is_some_and(|batch| batch.updated == 0);
+        let grant_mismatch = !engine
+            .config_snapshot()
+            .codex_grant(&node_key)
+            .is_some_and(|g| g.resolve(vm_id, grant).is_some());
+        if batch_zero || grant_mismatch {
+            tracing::warn!(
+                node_key = %node_key,
+                vm_id = %vm_id,
+                http_status = status.as_u16(),
+                batch_updated_zero = batch_zero,
+                codex_grant_mismatch = grant_mismatch,
+                "dropping codex response telemetry due to codex_grant mismatch or zero updated batch"
+            );
             return None;
         }
         if let Some(hook) = hook

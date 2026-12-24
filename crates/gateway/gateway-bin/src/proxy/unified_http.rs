@@ -894,18 +894,43 @@ fn unified_error_canonical(
             },
             None,
         ),
+        other => (gateway_error_to_canonical(other), None),
+    }
+}
+
+/// Pure status/code mapping for non-scheduler `GatewayError` variants so timeouts return 504,
+/// store/queue saturation returns 503, and genuine upstream transport errors remain 502.
+pub(crate) fn gateway_error_to_canonical(err: GatewayError) -> CanonicalStreamError {
+    match err {
+        GatewayError::UpstreamTimeout(msg) => {
+            warn!(error = %msg, "unified dataplane upstream timeout");
+            CanonicalStreamError {
+                code: CompactString::const_new("gateway_timeout"),
+                message: msg,
+                status: 504,
+                retryable: true,
+                is_context_length_exceeded: false,
+            }
+        }
+        GatewayError::Store(store_err) => {
+            warn!(error = %store_err, "unified dataplane store unavailable");
+            CanonicalStreamError {
+                code: CompactString::const_new("service_unavailable"),
+                message: store_err.to_string(),
+                status: 503,
+                retryable: true,
+                is_context_length_exceeded: false,
+            }
+        }
         e => {
             warn!(error = %e, "unified dataplane execution error");
-            (
-                CanonicalStreamError {
-                    code: CompactString::const_new("upstream_error"),
-                    message: e.to_string(),
-                    status: 502,
-                    retryable: true,
-                    is_context_length_exceeded: false,
-                },
-                None,
-            )
+            CanonicalStreamError {
+                code: CompactString::const_new("upstream_error"),
+                message: e.to_string(),
+                status: 502,
+                retryable: true,
+                is_context_length_exceeded: false,
+            }
         }
     }
 }
@@ -1132,4 +1157,32 @@ fn committed_sse_response<A: Send + 'static, B: Send + 'static>(
         .header(header::CACHE_CONTROL, "no-cache")
         .body(Body::from_stream(body_stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[cfg(test)]
+mod error_mapping_tests {
+    use super::gateway_error_to_canonical;
+    use gateway_upstream::GatewayError;
+
+    #[test]
+    fn gateway_error_to_canonical_splits_504_503_502() {
+        let timeout_err =
+            gateway_error_to_canonical(GatewayError::UpstreamTimeout("first-byte timeout".into()));
+        assert_eq!(timeout_err.status, 504);
+        assert_eq!(timeout_err.code.as_str(), "gateway_timeout");
+        assert!(timeout_err.retryable);
+
+        let store_err = gateway_error_to_canonical(GatewayError::Store(
+            gateway_store::StoreError::Database("pool saturated".into()),
+        ));
+        assert_eq!(store_err.status, 503);
+        assert_eq!(store_err.code.as_str(), "service_unavailable");
+        assert!(store_err.retryable);
+
+        let transport_err =
+            gateway_error_to_canonical(GatewayError::Upstream("connection reset".into()));
+        assert_eq!(transport_err.status, 502);
+        assert_eq!(transport_err.code.as_str(), "upstream_error");
+        assert!(transport_err.retryable);
+    }
 }

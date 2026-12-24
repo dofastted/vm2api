@@ -479,7 +479,7 @@ async fn selected_api_key_bypass_skips_existing_upstream_400_session_ban() {
     assert!(matches!(
         gate.evaluate(&base_input(&other_key, "ordinary prompt")).await.unwrap(),
         PreDispatchDecision::Block { http_status: 400, ref code, .. }
-        if code == "refusal_guard"
+        if code == "client_protocol_400_guard"
     ));
     assert_eq!(jev_calls.load(Ordering::SeqCst), 0);
 }
@@ -849,7 +849,7 @@ async fn stage3_gemini_429_session_ban_only_blocks_gemini_and_ag_models() {
             matches!(
                 gate.evaluate(&gem_in).await.unwrap(),
                 PreDispatchDecision::Block { http_status: 400, ref code, ref message }
-                if code == "refusal_guard" && message == GEMINI_429_BLOCK_MESSAGE
+                if code == "gemini_429_stop_loss" && message == GEMINI_429_BLOCK_MESSAGE
             ),
             "expected Gemini-scoped 429 block for {gem_model}"
         );
@@ -1067,7 +1067,7 @@ async fn stateless_gemini_fingerprint_session_and_recorded_429_ban_isolate_googl
     assert!(matches!(
         gate.evaluate(&stateless_gem_in).await.unwrap(),
         PreDispatchDecision::Block { http_status: 400, ref code, ref message }
-        if code == "refusal_guard" && message == GEMINI_429_BLOCK_MESSAGE
+        if code == "gemini_429_stop_loss" && message == GEMINI_429_BLOCK_MESSAGE
     ));
 
     // Same device & key calling Claude MUST pass unimpeded!
@@ -3354,6 +3354,12 @@ async fn option_a_upstream_policy_refusal_backfills_tier1_chunks_and_skips_forma
                 stop_reason: None,
                 device_trusted: true,
                 is_auto_mode_classifier: false,
+                principal_id: Some(
+                    gateway_store::canonical_principal_id(&RiskPrincipal::for_api_key(
+                        &key, None, None, None,
+                    ))
+                    .as_str(),
+                ),
             })
             .await
             .unwrap();
@@ -3394,6 +3400,12 @@ async fn option_a_upstream_policy_refusal_backfills_tier1_chunks_and_skips_forma
             stop_reason: None,
             device_trusted: true,
             is_auto_mode_classifier: false,
+            principal_id: Some(
+                gateway_store::canonical_principal_id(&RiskPrincipal::for_api_key(
+                    &key, None, None, None,
+                ))
+                .as_str(),
+            ),
         })
         .await
         .unwrap();
@@ -3435,6 +3447,12 @@ async fn option_a_upstream_policy_refusal_backfills_tier1_chunks_and_skips_forma
             stop_reason: None,
             device_trusted: true,
             is_auto_mode_classifier: false,
+            principal_id: Some(
+                gateway_store::canonical_principal_id(&RiskPrincipal::for_api_key(
+                    &key, None, None, None,
+                ))
+                .as_str(),
+            ),
         })
         .await
         .unwrap();
@@ -3500,6 +3518,12 @@ async fn option_a_upstream_policy_refusal_backfills_tier1_chunks_and_skips_forma
             stop_reason: None,
             device_trusted: true,
             is_auto_mode_classifier: false,
+            principal_id: Some(
+                gateway_store::canonical_principal_id(&RiskPrincipal::for_api_key(
+                    &key, None, None, None,
+                ))
+                .as_str(),
+            ),
         })
         .await
         .unwrap();
@@ -4066,7 +4090,13 @@ async fn refusal_blocks_report_the_kind_they_matched() {
     gate.auto_backfill()
         .submit_learn_event(crate::auto_backfill::RefusalLearnEvent {
             request_id: "req-chunk".to_owned(),
-            principal_hash: "principal-chunk".to_owned(),
+            principal_hash: crate::auto_backfill::principal_hash_hex(
+                &gateway_store::canonical_principal_id(&RiskPrincipal::for_api_key(
+                    &key, None, None, None,
+                )),
+            ),
+            session_id: None,
+            device_id: None,
             model: "claude-sonnet-4-6".to_owned(),
             platform: "claude".to_owned(),
             http_status: 400,
@@ -4086,4 +4116,88 @@ async fn refusal_blocks_report_the_kind_they_matched() {
         });
     let (message, kind) = refusal_kind_of(&gate, &base_input(&key, attack)).await;
     assert_eq!(kind, Some("chunk"), "{message}");
+}
+
+#[tokio::test]
+async fn structural_400_and_gemini_429_use_distinct_error_codes_from_policy_refusal() {
+    let key = base_api_key();
+
+    // 1. Structural upstream 400 session ban -> client_protocol_400_guard (NOT refusal_guard)
+    let store_400 = Arc::new(MockRiskStore {
+        ban: Some(BanRecord {
+            scope: CompactString::const_new("session"),
+            key: CompactString::const_new("sess-400"),
+            reason: "upstream_400:tool_pair_broken".to_owned(),
+            http_status: 400,
+            expires_at_ms: None,
+        }),
+        ..MockRiskStore::new(RefusalPolicySnapshot::default())
+    });
+    let gate_400 = UnifiedPreDispatchGate::new(store_400);
+    let dec_400 = gate_400
+        .evaluate(&base_input(&key, "hello"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            dec_400,
+            PreDispatchDecision::Block { http_status: 400, ref code, .. }
+            if code == "client_protocol_400_guard"
+        ),
+        "structural upstream 400 ban must use client_protocol_400_guard, got {dec_400:?}"
+    );
+
+    // 2. Gemini 429 stop-loss session ban -> gemini_429_stop_loss (NOT refusal_guard)
+    let mut gem_snap = RefusalPolicySnapshot::default();
+    gem_snap.settings.insert(
+        "refusal_gemini_429_block_enabled".to_owned(),
+        serde_json::json!(true),
+    );
+    let store_gem = Arc::new(MockRiskStore {
+        ban: Some(BanRecord {
+            scope: CompactString::const_new("session"),
+            key: CompactString::const_new("sess-gem"),
+            reason: GEMINI_429_SESSION_REASON.to_owned(),
+            http_status: 400,
+            expires_at_ms: None,
+        }),
+        ..MockRiskStore::new(gem_snap)
+    });
+    let gate_gem = UnifiedPreDispatchGate::new(store_gem);
+    let mut gem_in = base_input(&key, "hello");
+    gem_in.model = CompactString::const_new("gemini-3-pro");
+    let dec_gem = gate_gem.evaluate(&gem_in).await.unwrap();
+    assert!(
+        matches!(
+            dec_gem,
+            PreDispatchDecision::Block { http_status: 400, ref code, .. }
+            if code == "gemini_429_stop_loss"
+        ),
+        "Gemini 429 stop-loss ban must use gemini_429_stop_loss, got {dec_gem:?}"
+    );
+
+    // 3. Genuine policy refusal session ban -> refusal_guard
+    let store_refusal = Arc::new(MockRiskStore {
+        ban: Some(BanRecord {
+            scope: CompactString::const_new("session"),
+            key: CompactString::const_new("sess-refusal"),
+            reason: "upstream_refusal".to_owned(),
+            http_status: 400,
+            expires_at_ms: None,
+        }),
+        ..MockRiskStore::new(RefusalPolicySnapshot::default())
+    });
+    let gate_refusal = UnifiedPreDispatchGate::new(store_refusal);
+    let dec_refusal = gate_refusal
+        .evaluate(&base_input(&key, "hello"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            dec_refusal,
+            PreDispatchDecision::Block { http_status: 400, ref code, .. }
+            if code == "refusal_guard"
+        ),
+        "genuine content policy refusal ban must keep refusal_guard, got {dec_refusal:?}"
+    );
 }
