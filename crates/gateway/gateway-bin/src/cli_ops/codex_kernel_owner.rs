@@ -21,10 +21,12 @@ const LISTENING_FLAGS: &str = "00010000";
 
 pub fn run(args: &[String]) -> i32 {
     let outcome = match args {
-        [socket, config, term_ms, kill_ms] => match (term_ms.parse(), kill_ms.parse()) {
-            (Ok(term_ms), Ok(kill_ms)) => stop_owner(socket, config, term_ms, kill_ms),
-            _ => Err(io::ErrorKind::InvalidInput.into()),
-        },
+        [socket, config, term_ms, kill_ms] => {
+            match (term_ms.parse::<i64>(), kill_ms.parse::<i64>()) {
+                (Ok(term_ms), Ok(kill_ms)) => stop_owner(socket, config, term_ms, kill_ms),
+                _ => Err(io::ErrorKind::InvalidInput.into()),
+            }
+        }
         _ => Err(io::ErrorKind::InvalidInput.into()),
     };
     let reason = match outcome {
