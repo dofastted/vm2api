@@ -225,6 +225,55 @@ pub(crate) fn is_low_signal_text(text: &str) -> bool {
     vm2_review::refusal::is_low_signal_text(&vm2_jscompat::string::w(text))
 }
 
+/// Identify Claude Code non-human background prompts directly on a `serde_json::Value` body.
+/// Fast-rejects requests whose last user message cannot match before delegating to
+/// [`vm2_review::refusal::client_background_template_of`] for full attachment and regex checks.
+pub fn client_background_template_of_json(inbound: &JsonValue) -> Option<&'static str> {
+    let last = inbound.get("messages")?.as_array()?.last()?;
+    if last.get("role").and_then(JsonValue::as_str) != Some("user") {
+        return None;
+    }
+    let mut total = 0usize;
+    let mut candidate = false;
+    let check_prefix = |s: &str| {
+        let trimmed = s.trim_start();
+        trimmed.len() >= 18
+            && (trimmed
+                .get(..17)
+                .is_some_and(|h| h.eq_ignore_ascii_case("[suggestion mode:"))
+                || trimmed
+                    .get(..25)
+                    .is_some_and(|h| h.eq_ignore_ascii_case("describe your most recent"))
+                || trimmed
+                    .get(..21)
+                    .is_some_and(|h| h.eq_ignore_ascii_case("the user stepped away")))
+    };
+    match last.get("content") {
+        Some(JsonValue::String(s)) => {
+            total = s.len();
+            candidate = check_prefix(s);
+        }
+        Some(JsonValue::Array(blocks)) => {
+            for b in blocks {
+                if b.get("type").and_then(JsonValue::as_str) == Some("text")
+                    && let Some(s) = b.get("text").and_then(JsonValue::as_str)
+                {
+                    total = total.saturating_add(s.len());
+                    if !candidate && check_prefix(s) {
+                        candidate = true;
+                    }
+                }
+            }
+        }
+        _ => return None,
+    }
+    if !candidate || total == 0 || total > vm2_review::refusal::CLIENT_BACKGROUND_MAX_CHARS * 4 {
+        return None;
+    }
+    let js = to_js(inbound);
+    vm2_review::refusal::client_background_template_of(Some(&js), None)
+}
+
 // The JS guard inspects the last *distinct* ask. For plain text conversations
 // prove it is unique before skipping the full UTF-16 projection. Attachment,
 // mixed and ambiguous payloads still go through the original guard.

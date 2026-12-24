@@ -60,6 +60,133 @@ class CragOsSyncFailureTests(unittest.TestCase):
         self.assertIn("rc=1", res.stdout)
 
 
+class BlueGreenKitUpgradeTests(unittest.TestCase):
+    """An image install gets the blue/green scripts of the release it moves to; operator config stays."""
+
+    KIT = ("bg-deploy.sh", "compose.bluegreen.yml", "migration-guard.mjs")
+    OPERATOR = {
+        "bluegreen/active": "blue\n",
+        "bluegreen/bg.env": "BG_HOST=10.0.0.1\n",
+        "bluegreen/override.yml": "services: {}\n",
+    }
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="vm2api bluegreen ")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name) / "installed"
+        self.old = {
+            "VERSION": "2.0.261\n",
+            "docker-compose.yml": "services:\n  vm2api: {}\n",
+            ".env": "VM2API_IMAGE_TAG=v2.0.261\nVM2API_DB_DRIVER=postgres\n",
+            **self.OPERATOR,
+            **{f"deploy/bluegreen/{name}": f"old {name}\n" for name in self.KIT},
+            "deploy/bluegreen/haproxy.cfg.example": "bind :9999 # edited by the operator\n",
+        }
+        for name, content in self.old.items():
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / name).write_text(content, encoding="utf-8")
+        (self.root / "deploy/bluegreen/bg-deploy.sh").chmod(0o755)
+
+    def upgrade(self, target: str = "v2.0.262", body: str = "cmd_upgrade") -> subprocess.CompletedProcess:
+        return run_defs(
+            f"""
+INSTALL_DIR="{self.root}"
+TARGET_VERSION={target}
+need_root() {{ :; }}
+require_cmds() {{ :; }}
+resolve_host_arch() {{ HOST_ARCH=amd64; }}
+print_banner() {{ :; }}
+print_login_banner() {{ :; }}
+release_notes() {{ :; }}
+print_changelog_slice() {{ :; }}
+prepare_arm64_host() {{ :; }}
+prepare_crag_host() {{ :; }}
+prepare_docker_crag_apparmor() {{ :; }}
+prepare_gemini_host() {{ :; }}
+run_upgrade_vm_maintain() {{ :; }}
+compose() {{ echo FORBIDDEN_COMPOSE; return 99; }}
+SYNC_WRAP=0
+fetch_file() {{ printf '%s %s\\n' "$1" "$2" > "$3.new" && mv -f "$3.new" "$3"; }}
+{body}
+"""
+        )
+
+    def read(self, name: str) -> str:
+        return (self.root / name).read_text(encoding="utf-8")
+
+    def test_upgrade_and_rollback_install_the_scripts_of_the_target_release(self):
+        previous = self.old
+        for target in ("v2.0.262", "v2.0.253"):
+            with self.subTest(target=target):
+                res = self.upgrade(target)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                for name in self.KIT:
+                    path = f"deploy/bluegreen/{name}"
+                    self.assertEqual(self.read(path), f"{target} {path}\n")
+                    self.assertEqual(self.read(f"{path}.bak"), previous[path])
+                self.assertTrue(os.access(self.root / "deploy/bluegreen/bg-deploy.sh", os.X_OK))
+                previous = {f"deploy/bluegreen/{n}": self.read(f"deploy/bluegreen/{n}") for n in self.KIT}
+
+    def test_a_release_without_the_full_kit_leaves_the_scripts_alone(self):
+        res = self.upgrade("v1.4.200", body="start_stack() { :; }\ncmd_upgrade")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        for name in self.KIT:
+            path = f"deploy/bluegreen/{name}"
+            self.assertEqual(self.read(path), self.old[path])
+
+    def test_operator_configuration_is_not_overwritten(self):
+        res = self.upgrade()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        for name, content in self.OPERATOR.items():
+            self.assertEqual(self.read(name), content, name)
+        example = "deploy/bluegreen/haproxy.cfg.example"
+        self.assertEqual(self.read(example), self.old[example])
+
+    def test_either_the_script_directory_or_an_active_color_selects_the_kit(self):
+        example = "deploy/bluegreen/haproxy.cfg.example"
+        with self.subTest("scripts downloaded, never switched"):
+            shutil.rmtree(self.root / "bluegreen")
+            res = self.upgrade(body="start_stack() { :; }\ncmd_upgrade")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertTrue(self.read("deploy/bluegreen/bg-deploy.sh").startswith("v2.0.262 "))
+        with self.subTest("active color, scripts missing"):
+            shutil.rmtree(self.root / "deploy")
+            (self.root / "bluegreen").mkdir()
+            (self.root / "bluegreen/active").write_text("blue\n", encoding="utf-8")
+            res = self.upgrade()
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            for name in self.KIT:
+                self.assertEqual(self.read(f"deploy/bluegreen/{name}"), f"v2.0.262 deploy/bluegreen/{name}\n")
+            self.assertEqual(self.read(example), f"v2.0.262 {example}\n")
+            self.assertTrue(os.access(self.root / "deploy/bluegreen/bg-deploy.sh", os.X_OK))
+
+    def test_an_aborted_upgrade_puts_the_old_scripts_back(self):
+        failures = {
+            "host preparation": "prepare_crag_host() { return 1; }\ncmd_upgrade",
+            # The overlay must match the script, so a failed download cannot leave a mixed pair.
+            "download": """fetch_file() {
+  [ "$2" != deploy/bluegreen/compose.bluegreen.yml ] || exit 1
+  printf '%s %s\\n' "$1" "$2" > "$3.new" && mv -f "$3.new" "$3"
+}
+cmd_upgrade""",
+        }
+        for label, body in failures.items():
+            with self.subTest(label):
+                res = self.upgrade(body=body)
+                self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                for name, content in self.old.items():
+                    self.assertEqual(self.read(name), content, name)
+                self.assertEqual(list((self.root / "deploy/bluegreen").glob("*.bak")), [])
+                self.assertTrue(os.access(self.root / "deploy/bluegreen/bg-deploy.sh", os.X_OK))
+
+    def test_single_container_installs_get_no_blue_green_files(self):
+        shutil.rmtree(self.root / "deploy")
+        shutil.rmtree(self.root / "bluegreen")
+        res = self.upgrade(body="start_stack() { :; }\ncmd_upgrade")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse((self.root / "deploy/bluegreen").exists())
+
+
 class InstallPgEnvAndComposeTests(unittest.TestCase):
     def test_env_set_preserves_query_ampersands_and_special_chars(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1340,6 +1467,67 @@ class RollbackSafetyTests(unittest.TestCase):
         shutil.copyfile(backup / "kin.db", self.database)
         Path(str(self.database) + "-wal").write_bytes(b"new wal")
         self.assert_untouched(self.run_script())
+
+    def empty_wal_cases(self):
+        """Fresh identity backups, one per case, so no WAL leaks from the previous one."""
+        backup = self.backup(identity=True)
+        wal = Path(str(self.database) + "-wal")
+        saved = backup / "kin.db-wal"
+
+        def reset():
+            for path in (wal, saved):
+                path.unlink(missing_ok=True)
+            (self.root / "events").unlink(missing_ok=True)
+            self.env.write_text("VM2API_DB_DRIVER=postgres\nVM2API_IMAGE_TAG=v2.0.16\n")
+
+        return wal, saved, reset
+
+    def test_empty_wal_counts_as_no_wal_on_either_side(self):
+        # A read-only open of a WAL-mode database leaves a 0-byte -wal that the backup lacks.
+        wal, saved, reset = self.empty_wal_cases()
+        for label, side in (("live only", (wal,)), ("backup only", (saved,)), ("both", (wal, saved))):
+            with self.subTest(label):
+                reset()
+                for path in side:
+                    path.write_bytes(b"")
+                result = self.run_script()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual((self.root / "events").read_text().splitlines(), ["stop", "start"])
+                self.assertTrue(all(path.is_file() for path in side), "rollback must not delete a WAL")
+
+    def test_wal_with_content_or_a_symlink_still_keeps_pg_running(self):
+        wal, saved, reset = self.empty_wal_cases()
+        empty = self.root / "empty"
+        empty.write_bytes(b"")
+        cases = {
+            "live symlink to an empty file": lambda: wal.symlink_to(empty),
+            "backup symlink to an empty file": lambda: saved.symlink_to(empty),
+            "backup has content, live is empty": lambda: (saved.write_bytes(b"frames"), wal.write_bytes(b"")),
+            "backup has content, live is gone": lambda: saved.write_bytes(b"frames"),
+            "live has content, backup is empty": lambda: (wal.write_bytes(b"frames"), saved.write_bytes(b"")),
+            "both have different content": lambda: (wal.write_bytes(b"new"), saved.write_bytes(b"old")),
+            "live is a pipe": lambda: os.mkfifo(wal),
+        }
+        for label, arrange in cases.items():
+            with self.subTest(label):
+                reset()
+                arrange()
+                self.assert_untouched(self.run_script())
+        with self.subTest("checkpointed writes: empty WAL, changed database"):
+            reset()
+            with closing(sqlite3.connect(self.database)) as db:
+                db.execute("INSERT INTO accounts VALUES ('new')")
+                db.commit()
+            wal.write_bytes(b"")
+            self.assert_untouched(self.run_script())
+
+    def test_failed_migration_recovers_although_the_migrator_left_an_empty_wal(self):
+        backup = self.backup(identity=True)
+        Path(str(self.database) + "-wal").write_bytes(b"")
+        result = self.run_failed_migration(backup, "false")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.root / "events").read_text().splitlines(), ["stop", "start"], result.stderr)
+        self.assertIn("VM2API_DB_DRIVER=sqlite", self.env.read_text())
 
     def test_replaced_database_with_identical_content_is_rejected(self):
         backup = self.backup(identity=True)

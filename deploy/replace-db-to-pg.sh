@@ -454,8 +454,14 @@ verify_rollback_sqlite() {
   cmp -s -n 16 -- "$actual" <(printf 'SQLite format 3\000') || {
     err "原数据库不是有效的 SQLite 文件，未切库"; return 1;
   }
-  # SHM is a rebuildable index; DB and WAL contain the durable data.
+  # SHM is a rebuildable index; DB and WAL contain the durable data. A 0-byte WAL holds no frames,
+  # and a read-only open of the database leaves one behind, so it counts as no WAL.
   for suffix in '' -wal; do
+    if [ -n "$suffix" ] &&
+      [ ! -L "$actual$suffix" ] && { [ -f "$actual$suffix" ] || [ ! -e "$actual$suffix" ]; } && [ ! -s "$actual$suffix" ] &&
+      [ ! -L "$saved/kin.db$suffix" ] && { [ -f "$saved/kin.db$suffix" ] || [ ! -e "$saved/kin.db$suffix" ]; } && [ ! -s "$saved/kin.db$suffix" ]; then
+      continue
+    fi
     if [ -e "$actual$suffix" ] || [ -L "$actual$suffix" ] || [ -e "$saved/kin.db$suffix" ] || [ -L "$saved/kin.db$suffix" ]; then
       [ -f "$actual$suffix" ] && [ ! -L "$actual$suffix" ] &&
         [ -f "$saved/kin.db$suffix" ] && [ ! -L "$saved/kin.db$suffix" ] &&
