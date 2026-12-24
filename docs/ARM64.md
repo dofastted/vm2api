@@ -29,7 +29,7 @@ KVM 和远程 amd64 节点仍需各自的 amd64 载荷。
 
 无后缀附件保持 linux amd64。标准内核、OAuth 和控制面造机服务 `kin-computer` 使用
 amd64/QEMU。本机 Docker CRAG 使用包内的 ARM64 Claude Code，wrap 使用 ARM64 overlay。
-Go `kin-worker`、`kin-egress` 与 Rust `kin-proxy`、`kin-gateway` 也有原生 ARM64 版本。本机槽默认用 `kin-proxy`；控制面下发给 amd64 集群节点的代理是 `cluster-bin-amd64/kin-egress`（Go），只有在该目录放了 `kin-proxy-linux-amd64`（改名为 `kin-proxy`）且没有 `KIN_CLUSTER_EGRESS_BIN` 覆盖时才换成 Rust。`docker-compose.arm64.yml` 目前写死了 `KIN_CLUSTER_EGRESS_BIN` 指向 Go 版。
+Go `kin-worker`、`kin-egress` 与 Rust `kin-proxy`、`kin-gateway` 也有原生 ARM64 版本。本机槽用 `kin-proxy`；下发给 amd64 集群节点的是镜像里的 `cluster-bin-amd64/kin-proxy`（来自安装包的 amd64 版本）。节点二进制不是 linux amd64 时拒绝推送（`slot_payload_invalid`）。旧 compose 里指向 `cluster-bin-amd64/kin-egress` 的 `KIN_CLUSTER_EGRESS_BIN` 按未设置处理。
 
 版本参数可带架构后缀：`v1.2.3`、`v1.2.3-arm64`、`v1.2.3-aarch64` 都解析为
 版本 `v1.2.3`；后缀只用于核对，与宿主架构不一致时一键脚本和面板都会拒绝。

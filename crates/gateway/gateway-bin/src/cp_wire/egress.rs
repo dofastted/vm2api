@@ -15,67 +15,73 @@ use vm2_slot::docker_engine::{Engine, UnixConnector};
 use vm2_slot::json_bridge::from_serde;
 
 /// `resolveEgressBin({ projectRoot, cluster })` (egress.mjs:91): explicit env first, then the
-/// first existing candidate (`cluster-bin-amd64/`, `<project>/bin`, `/opt/vm2api/bin`,
-/// `/opt/kin-gateway/bin`). Engine `go` = kin-egress, else kin-proxy. Returns (bin, is_go).
+/// first existing `kin-proxy` (`cluster-bin-amd64/`, `<project>/bin`, `/opt/vm2api/bin`,
+/// `/opt/kin-gateway/bin`). Returns (bin, is_go).
 ///
-/// Compose files up to v2.0.64 pin `KIN_EGRESS_BIN` to the default `kin-egress`, and a panel
-/// upgrade never rewrites them: unless the engine is `go`, such a value counts as unset.
+/// `is_go` is always false: `KIN_EGRESS_ENGINE=go` no longer selects anything, and a custom Go
+/// program is given the Rust config too (it ignores the fields it does not know). The value and
+/// the branches that read it go away with the Go program.
+///
+/// A panel upgrade never rewrites compose files or `.env`, and they may still pin
+/// `KIN_EGRESS_BIN` / `KIN_CLUSTER_EGRESS_BIN` to a default `kin-egress`: such a value counts
+/// as unset.
 pub fn resolve_egress_bin(env: &EnvMap, project_root: &Path, cluster: bool) -> (PathBuf, bool) {
     let get = |k: &str| env.get(k).map(str::trim).filter(|v| !v.is_empty());
-    let engine_go = matches!(get("KIN_EGRESS_ENGINE"), Some("go"));
-    // `isRustEgressBin` (egress.mjs:64): the file name decides, the engine setting only when it
-    // names neither.
-    let is_go = |bin: &str| {
-        let base = Path::new(bin)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
-        if base.starts_with("kin-proxy") {
-            false
-        } else if base.starts_with("kin-egress") {
-            true
-        } else {
-            engine_go
-        }
-    };
-    if cluster {
-        if let Some(b) = get("KIN_CLUSTER_EGRESS_BIN") {
-            return (PathBuf::from(b), is_go(b));
-        }
+    if get("KIN_EGRESS_ENGINE") == Some("go") {
+        static RETIRED: Once = Once::new();
+        RETIRED.call_once(|| {
+            tracing::warn!(
+                "[egress] KIN_EGRESS_ENGINE=go no longer has any effect; exit helpers run kin-proxy"
+            );
+        });
     }
     let default_bin_dirs = [
         project_root.join("bin"),
         PathBuf::from(concat!("/opt", "/vm2api/bin")),
         PathBuf::from(concat!("/opt", "/kin-gateway/bin")),
     ];
-    if let Some(b) = get("KIN_EGRESS_BIN") {
-        let old_default = default_bin_dirs
+    let cluster_bin_dirs = [
+        project_root.join("cluster-bin-amd64"),
+        PathBuf::from(concat!("/opt", "/vm2api/cluster-bin-amd64")),
+    ];
+    let old_default = |b: &str| {
+        default_bin_dirs
             .iter()
-            .any(|dir| Path::new(b) == dir.join("kin-egress"));
-        if engine_go || !old_default {
-            return (PathBuf::from(b), is_go(b));
+            .chain(&cluster_bin_dirs)
+            .any(|dir| Path::new(b) == dir.join("kin-egress"))
+    };
+    let custom = |key: &str| {
+        let b = get(key)?;
+        if !old_default(b) {
+            return Some(PathBuf::from(b));
         }
         static IGNORED: Once = Once::new();
         IGNORED.call_once(|| {
             tracing::warn!(
+                key,
                 path = b,
-                "[egress] KIN_EGRESS_BIN is the old default kin-egress; using kin-proxy \
-                 (set KIN_EGRESS_ENGINE=go to keep the Go helper)"
+                "[egress] the path is an old default kin-egress; using kin-proxy"
             );
         });
+        None
+    };
+    if cluster && let Some(bin) = custom("KIN_CLUSTER_EGRESS_BIN") {
+        return (bin, false);
     }
-    let name = if engine_go { "kin-egress" } else { "kin-proxy" };
+    if let Some(bin) = custom("KIN_EGRESS_BIN") {
+        return (bin, false);
+    }
     let mut candidates = Vec::new();
     if cluster {
-        candidates.push(project_root.join("cluster-bin-amd64").join(name));
+        candidates.push(project_root.join("cluster-bin-amd64/kin-proxy"));
     }
-    candidates.extend(default_bin_dirs.iter().map(|dir| dir.join(name)));
+    candidates.extend(default_bin_dirs.iter().map(|dir| dir.join("kin-proxy")));
     let bin = candidates
         .iter()
         .find(|p| p.exists())
         .cloned()
         .unwrap_or_else(|| candidates[0].clone());
-    (bin, engine_go)
+    (bin, false)
 }
 
 /// The start path's exit (see module docs).
