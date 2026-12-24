@@ -385,6 +385,8 @@ pub struct NodeMutable {
     pub codex_seed_pending: bool,
     pub host_memory_pressure: bool,
     pub new_sessions_blocked: bool,
+    /// Epoch ms of the slot's latest OAuth credential rotation, as last reported by telemetry.
+    pub credential_rotated_at_ms: Option<u64>,
     /// OpenAI Codex degraded-model restriction set by the `openai-degraded` plugin.
     pub openai_degraded_restricted: bool,
     pub daily_sessions_used: u32,
@@ -558,6 +560,7 @@ impl Default for NodeMutable {
             codex_seed_pending: false,
             host_memory_pressure: false,
             new_sessions_blocked: false,
+            credential_rotated_at_ms: None,
             openai_degraded_restricted: false,
             daily_sessions_used: 0,
             proxy_ready: true,
@@ -1227,6 +1230,13 @@ impl NodeMutable {
                 became_freer = true;
             }
             self.host_memory_pressure = v;
+        }
+        // The rotation time is a control-plane fact about the slot's credential file; the data
+        // plane never reports it.
+        if source != TelemetrySource::DataPlane
+            && let Some(v) = upd.credential_rotated_at_ms
+        {
+            self.credential_rotated_at_ms = Some(v);
         }
         if !control_plane_only {
             if let Some(v) = upd.new_sessions_blocked {

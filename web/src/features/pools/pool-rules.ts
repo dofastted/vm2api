@@ -9,6 +9,8 @@ import type {
   SchedulerExplainResponse,
   SchedulerPool,
   SchedulerPoolDraft,
+  SchedulerPoolMember,
+  SchedulerPoolMemberInput,
   SessionOverflowPolicy,
   SystemPromptMode,
   SystemPromptPreset,
@@ -202,6 +204,21 @@ export function normalizePromptMaskOverride(
   if (s === 'off') return 'off'
   if (s === 'inherit') return 'inherit'
   return null
+}
+
+export function toMemberInputs(
+  members: SchedulerPoolMember[]
+): SchedulerPoolMemberInput[] {
+  return members.map((m, index) => ({
+    node_type: m.node_type,
+    node_id: m.node_id,
+    enabled: m.enabled !== false,
+    member_role: m.member_role === 'standby' ? 'standby' : 'active',
+    weight_tier_override: m.weight_tier_override ?? null,
+    sub_weight_override: m.sub_weight_override ?? null,
+    prompt_mask_override: normalizePromptMaskOverride(m.prompt_mask_override),
+    member_order: Number.isFinite(m.member_order) ? m.member_order : index,
+  }))
 }
 
 export const NODE_TYPE_LABELS: Record<PoolNodeType, string> = {

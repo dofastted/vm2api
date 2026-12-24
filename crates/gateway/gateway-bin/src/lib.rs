@@ -1,4 +1,3 @@
-pub mod cache_bridge;
 pub mod cli_ops;
 pub mod cluster_ready;
 pub mod codex_cooldown_revalidation;
@@ -19,11 +18,10 @@ mod native_redaction;
 pub mod p2_routes;
 pub mod proxy;
 pub mod route_manifest;
-pub mod scheduler_host;
+pub mod scheduler_runtime;
 pub mod telemetry;
 pub mod wiring;
 
-pub use cache_bridge::*;
 pub use codex_cooldown_revalidation::*;
 pub use codex_supervisor::*;
 pub use config::*;
@@ -34,7 +32,7 @@ pub use handover::*;
 pub use p2_routes::*;
 pub use proxy::*;
 pub use route_manifest::{OwnerConfig, RouteClass, RouteManifest, RouteOwnership};
-pub use scheduler_host::*;
+pub use scheduler_runtime::*;
 pub use telemetry::*;
 pub use wiring::*;
 
@@ -46,16 +44,13 @@ mod tests {
     use bytes::Bytes;
     use compact_str::CompactString;
     use futures_util::stream;
-    use gateway_store::{ApiKeyAuthRecord, CacheInvalidator};
+    use gateway_store::ApiKeyAuthRecord;
     use http_body_util::BodyExt;
     use hyper_util::rt::TokioIo;
     use scheduler_core::{EngineOptions, SchedulerEngine};
-    use scheduler_daemon::router::CacheInvalidationSink;
     use serde_json::{Value, json};
 
-    /// The gateway adds four internal endpoints to the scheduler's (Node reaches two of them over the
-    /// scheduler socket); contracts/scheduler-ipc.json is the shared list. The scheduler's own 18 are
-    /// proven against its real router in scheduler-daemon/tests/ipc_contract.rs.
+    /// contracts/scheduler-ipc.json lists the internal endpoints served on the TCP port.
     #[test]
     fn gateway_internal_endpoints_match_the_ipc_manifest() {
         use std::collections::BTreeSet;
@@ -65,30 +60,22 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .filter(|e| {
-                e["served_on"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|s| s == "scheduler_uds_embedded" || s == "gateway_http")
-            })
             .map(|e| e["path"].as_str().unwrap().to_owned())
             .collect();
         let mut found = BTreeSet::new();
-        for src in [include_str!("scheduler_host.rs"), include_str!("proxy.rs")] {
-            let production = src.split("\n#[cfg(test)]").next().unwrap();
-            for line in production.lines() {
-                let t = line.trim_start();
-                if t.starts_with("//") {
-                    continue;
-                }
-                let mut rest = t;
-                while let Some(i) = rest.find("\"/internal/v1/") {
-                    let tail = &rest[i + 1..];
-                    let end = tail.find('"').unwrap();
-                    found.insert(tail[..end].to_owned());
-                    rest = &tail[end..];
-                }
+        let src = include_str!("proxy.rs");
+        let production = src.split("\n#[cfg(test)]").next().unwrap();
+        for line in production.lines() {
+            let t = line.trim_start();
+            if t.starts_with("//") {
+                continue;
+            }
+            let mut rest = t;
+            while let Some(i) = rest.find("\"/internal/v1/") {
+                let tail = &rest[i + 1..];
+                let end = tail.find('"').unwrap();
+                found.insert(tail[..end].to_owned());
+                rest = &tail[end..];
             }
         }
         assert_eq!(
@@ -98,32 +85,9 @@ mod tests {
     }
     use std::convert::Infallible;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
     use tower::ServiceExt;
-
-    struct CountingInvalidator(AtomicUsize);
-
-    impl CacheInvalidator for CountingInvalidator {
-        fn invalidate_prefixes(&self, prefixes: &[String], _reason: Option<&str>) -> usize {
-            self.0.fetch_add(prefixes.len(), Ordering::SeqCst);
-            prefixes.len()
-        }
-    }
-
-    #[test]
-    fn dataplane_mode_defaults_to_off_safely() {
-        assert_eq!(DataplaneMode::parse_env(None), DataplaneMode::Off);
-        assert_eq!(
-            DataplaneMode::parse_env(Some("unknown")),
-            DataplaneMode::Off
-        );
-        assert_eq!(DataplaneMode::parse_env(Some("shadow")), DataplaneMode::Off);
-        assert_eq!(
-            DataplaneMode::parse_env(Some("ANTHROPIC")),
-            DataplaneMode::Anthropic
-        );
-    }
 
     #[test]
     fn telemetry_paths_match_node_parity() {
@@ -171,19 +135,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn store_cache_bridge_forwards_to_invalidator() {
-        let inv = Arc::new(CountingInvalidator(AtomicUsize::new(0)));
-        let sink = StoreCacheInvalidationSink::new(inv.clone());
-        let prefixes = vec!["apikey:".to_owned(), "entity:".to_owned()];
-        assert_eq!(sink.invalidate_prefixes(&prefixes, Some("restore")), 2);
-        assert_eq!(inv.0.load(Ordering::SeqCst), 2);
-    }
-
     #[tokio::test]
     async fn gateway_healthz_telemetry_and_unanswered_routes_work_end_to_end() {
         let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-        let state = GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::Off, None);
+        let state = GatewayHttpState::new(Arc::clone(&handover), None);
         let app = build_gateway_router(state);
 
         // 1. /healthz leader + HEAD
@@ -220,27 +175,21 @@ mod tests {
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(body["metrics_logging_enabled"], true);
 
-        // 3. A panel route no Rust handler answers, and a `mode=off` message, are both 404
-        for request in [
-            Request::builder()
-                .uri("/api/panel/ping")
-                .body(Body::empty())
-                .unwrap(),
-            Request::builder()
-                .method(Method::POST)
-                .uri("/v1/messages")
-                .header("x-api-key", "sk-test-123")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"model":"claude-sonnet-4-6","stream":true}"#))
-                .unwrap(),
-        ] {
-            let resp = app.clone().oneshot(request).await.unwrap();
-            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-            let body: Value =
-                serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
-                    .unwrap();
-            assert_eq!(body["error"]["code"], "not_found");
-        }
+        // 3. A panel route no Rust handler answers is a 404
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/panel/ping")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["error"]["code"], "not_found");
 
         // 5. Standby mode returns role=standby on /healthz and 429/503 on traffic
         handover.set_role(GatewayRole::Standby);
@@ -269,69 +218,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn embedded_scheduler_uds_serves_health_and_cache_invalidate() {
-        let tmp = std::env::temp_dir().join(format!(
-            "kin-gw-uds-test-{}-{}",
-            std::process::id(),
-            CompactString::const_new("a")
-        ));
-        let sock = tmp.join("scheduler.sock");
-        let token_file = tmp.join("scheduler.token");
-        let cap_file = tmp.join("scheduler.cap.json");
-        let token = "tok_gw_embedded_123".to_owned();
-
-        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-        let inv = Arc::new(CountingInvalidator(AtomicUsize::new(0)));
-        let sink: Arc<dyn CacheInvalidationSink> =
-            Arc::new(StoreCacheInvalidationSink::new(inv.clone()));
-
-        let host = start_embedded_scheduler_uds(
-            Arc::clone(&engine),
-            sock.clone(),
-            Some(token_file.clone()),
-            Some(cap_file.clone()),
-            token.clone(),
-            Some(sink),
-            5_000,
-        )
-        .await
-        .expect("embedded scheduler UDS should start");
-
-        assert!(token_file.exists());
-        assert!(cap_file.exists());
-
-        // Send POST /internal/v1/cache/invalidate over real UnixStream
-        let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .unwrap();
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let req = http::Request::builder()
-            .method(Method::POST)
-            .uri("/internal/v1/cache/invalidate")
-            .header("host", "localhost")
-            .header("x-kin-internal-token", &token)
-            .header("content-type", "application/json")
-            .body(Body::from(
-                r#"{"prefixes":["apikey:","risk:"],"reason":"test"}"#,
-            ))
-            .unwrap();
-        let resp = sender.send_request(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body: Value =
-            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-        assert_eq!(body["ok"], true);
-        assert_eq!(body["invalidated"], 2);
-        assert_eq!(inv.0.load(Ordering::SeqCst), 2);
-
-        host.shutdown().await;
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -426,11 +312,10 @@ mod tests {
             engine: Arc::clone(&engine),
             handover: Arc::clone(&handover),
             store: None,
-            dataplane_mode: DataplaneMode::Anthropic,
             worker_threads: 8,
             background_tasks: Arc::new(vec!["billing_flusher", "pg_notify_listener"]),
         };
-        let state = GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::Anthropic, None)
+        let state = GatewayHttpState::new(Arc::clone(&handover), None)
             .with_internal_stats("tok_stats_secret", collector);
         let app = build_gateway_router(state);
 
@@ -480,7 +365,7 @@ mod tests {
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(body["ok"], true);
         assert_eq!(body["role"], "standby");
-        assert_eq!(body["dataplane_mode"], "anthropic");
+        assert_eq!(body["dataplane_mode"], "all");
         assert_eq!(body["worker_threads"], 8);
         assert_eq!(body["inflight_streams"], 1);
         assert_eq!(body["active_leases"], 0);
@@ -488,67 +373,6 @@ mod tests {
         assert_eq!(body["redis_connected"], false);
         assert_eq!(body["log_queue_depth"], 0);
         assert_eq!(body["billing_pending"], 0);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn embedded_scheduler_uds_serves_gateway_stats_with_token() {
-        let tmp =
-            std::env::temp_dir().join(format!("kin-gw-uds-stats-test-{}", std::process::id()));
-        let sock = tmp.join("scheduler.sock");
-        let token = "tok_uds_stats_456".to_owned();
-
-        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-        let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-        let collector = GatewayStatsCollector {
-            engine: Arc::clone(&engine),
-            handover: Arc::clone(&handover),
-            store: None,
-            dataplane_mode: DataplaneMode::Anthropic,
-            worker_threads: 4,
-            background_tasks: Arc::new(vec!["billing_flusher"]),
-        };
-
-        let host = start_embedded_scheduler_uds_with_stats(
-            Arc::clone(&engine),
-            sock.clone(),
-            None,
-            None,
-            token.clone(),
-            None,
-            Some(collector),
-            5_000,
-        )
-        .await
-        .expect("embedded scheduler UDS with stats should start");
-
-        let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .unwrap();
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-
-        let req = http::Request::builder()
-            .method(Method::GET)
-            .uri("/internal/v1/gateway/stats")
-            .header("host", "localhost")
-            .header("x-kin-internal-token", &token)
-            .body(Body::empty())
-            .unwrap();
-        let resp = sender.send_request(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body: Value =
-            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-        assert_eq!(body["ok"], true);
-        assert_eq!(body["worker_threads"], 4);
-        assert_eq!(body["active_leases"], 0);
-        assert_eq!(body["inflight_streams"], 0);
-        assert_eq!(body["db_driver"], "postgres");
-
-        host.shutdown().await;
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]
@@ -590,7 +414,6 @@ mod tests {
             engine: Arc::clone(&engine),
             handover,
             store: Some(Arc::clone(&runtime.store)),
-            dataplane_mode: DataplaneMode::Anthropic,
             worker_threads: cfg.worker_threads,
             background_tasks: Arc::new(names),
         };
@@ -675,7 +498,6 @@ mod tests {
         std::fs::create_dir_all(&data_dir).unwrap();
         let override_path = data_dir.join("claude-code-spec.override.json");
         let crag_sock = tmp.join("crag-slot.sock");
-        let sched_sock = tmp.join("scheduler.sock");
 
         // Start mock CRAG UDS listener enforcing `x-kin-internal-token` on `POST /internal/v1/spec/reload`.
         let crag_listener = UnixListener::bind(&crag_sock).unwrap();
@@ -802,8 +624,8 @@ mod tests {
 
         let token = "gw_reload_secret_999".to_owned();
         let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-        let http_state = GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::Off, None)
-            .with_spec_reload(token.clone(), coord.clone());
+        let http_state = GatewayHttpState::new(Arc::clone(&handover), None)
+            .with_spec_reload(token.clone(), coord);
         let app = build_gateway_router(http_state);
 
         // 1. Unauthorized POST -> 401
@@ -886,53 +708,34 @@ mod tests {
         assert_eq!(ok_json["crag_slots"]["reloaded"], 1);
         assert_eq!(registry.spec().spec_revision, "2026-12-06.88");
 
-        // 5. Embedded scheduler UDS also exposes POST /internal/v1/spec/reload with token guard.
-        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-        let sched_host = start_embedded_scheduler_uds_with_services(
-            engine,
-            sched_sock.clone(),
-            None,
-            None,
-            token.clone(),
-            None,
-            None,
-            Some(coord),
-            5_000,
-        )
-        .await
-        .expect("embedded scheduler UDS with spec reload should start");
-
+        // 5. A second reload picks up the new override file.
         raw_spec["spec_revision"] = json!("2026-12-06.99");
         std::fs::write(
             &override_path,
             serde_json::to_string_pretty(&raw_spec).unwrap(),
         )
         .unwrap();
-
-        let stream = tokio::net::UnixStream::connect(&sched_sock).await.unwrap();
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        let second_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/internal/v1/spec/reload")
+                    .header("x-kin-internal-token", &token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
             .await
             .unwrap();
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let uds_req = http::Request::builder()
-            .method(Method::POST)
-            .uri("/internal/v1/spec/reload")
-            .header("host", "localhost")
-            .header("x-kin-internal-token", &token)
-            .header("content-type", "application/json")
-            .body(Body::from("{}"))
-            .unwrap();
-        let uds_resp = sender.send_request(uds_req).await.unwrap();
-        assert_eq!(uds_resp.status(), StatusCode::OK);
-        let uds_json: Value =
-            serde_json::from_slice(&uds_resp.into_body().collect().await.unwrap().to_bytes())
+        assert_eq!(second_resp.status(), StatusCode::OK);
+        let second_json: Value =
+            serde_json::from_slice(&second_resp.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
-        assert_eq!(uds_json["ok"], true);
-        assert_eq!(uds_json["reloaded"], true);
-        assert_eq!(uds_json["spec_revision"], "2026-12-06.99");
-        assert_eq!(uds_json["crag_slots"]["reloaded"], 1);
+        assert_eq!(second_json["ok"], true);
+        assert_eq!(second_json["reloaded"], true);
+        assert_eq!(second_json["spec_revision"], "2026-12-06.99");
+        assert_eq!(second_json["crag_slots"]["reloaded"], 1);
 
         // 6. Slot revision/sha256 mismatch AND empty revision/sha256 MUST fail closed (`ok: false, reloaded: false`)!
         for bad_mode in [1u8, 2u8] {
@@ -1012,7 +815,6 @@ mod tests {
             );
         }
 
-        sched_host.shutdown().await;
         crag_task.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -1068,10 +870,25 @@ mod tests {
         );
     }
 
+    /// Stands in for an extension that hands requests to another node: the source of
+    /// `FallbackToNode`.
+    struct DelegateToNode(Arc<std::sync::atomic::AtomicBool>);
+
+    impl gateway_store::KeyScopeOverlay for DelegateToNode {
+        fn delegate_to_node(&self, _: scheduler_proto::ModelFamily) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    fn install_delegation(runtime: &WiredGatewayRuntime) -> Arc<std::sync::atomic::AtomicBool> {
+        let delegate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let overlay = Arc::new(DelegateToNode(Arc::clone(&delegate)));
+        assert!(runtime.store.runtime_view.overlay.set(overlay).is_ok());
+        delegate
+    }
+
     #[tokio::test]
-    async fn readonly_models_usage_count_tokens_and_unified_disabled_platform_preserve_rpm_budget()
-    {
-        use crate::config::DataplanePlatforms;
+    async fn readonly_models_usage_count_tokens_and_unified_fallback_preserve_rpm_budget() {
         use async_trait::async_trait;
         use gateway_store::{
             ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit, RpmCheckResult,
@@ -1208,25 +1025,8 @@ mod tests {
         dp.auth_store = Arc::clone(&auth_store);
 
         let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-        let app = build_gateway_router(
-            GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::All, Some(dp.clone()))
-                .with_dataplane_platforms(DataplanePlatforms {
-                    anthropic: true,
-                    codex: true,
-                    gemini: false,
-                    api: false,
-                }),
-        );
-        let app_codex_off = build_gateway_router(
-            GatewayHttpState::new(handover, DataplaneMode::All, Some(dp)).with_dataplane_platforms(
-                DataplanePlatforms {
-                    anthropic: true,
-                    codex: false,
-                    gemini: true,
-                    api: false,
-                },
-            ),
-        );
+        let app = build_gateway_router(GatewayHttpState::new(handover, Some(dp)));
+        let delegate = install_delegation(&runtime);
 
         // 1. Repeated read-only & count_tokens calls must consume 0 RPM on an `rpm=1` key.
         for _ in 0..2 {
@@ -1288,7 +1088,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            // `gemini=false` answers 404, or returns 200 when enabled; either way 0 RPM burned.
+            // No VMs here, so the status may vary; either way 0 RPM burned.
             assert_ne!(r_gem_ct.status(), StatusCode::TOO_MANY_REQUESTS);
 
             let r_ct_default = app
@@ -1346,9 +1146,10 @@ mod tests {
         .unwrap();
         assert_eq!(mm_json["error"]["code"], "key_group_mismatch");
 
-        // 2b. Unified HTTP `FallbackToNode` (`codex-auto-review` -> `gpt-6-luna` inside
-        //     `execute_unified` with `codex=false`) must roll back RPM before answering 404.
-        let r_fb = app_codex_off
+        // 2b. Unified HTTP `FallbackToNode` must roll back RPM before answering 404.
+        delegate.store(true, Ordering::SeqCst);
+        let r_fb = app
+            .clone()
             .oneshot(
                 http::Request::builder()
                     .method(Method::POST)
@@ -1366,6 +1167,7 @@ mod tests {
         let fb_json: Value =
             serde_json::from_slice(&r_fb.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(fb_json["error"]["code"], "not_found");
+        delegate.store(false, Ordering::SeqCst);
         let now_ms = crate::proxy::current_time_ms();
         assert_eq!(auth_store.peek_rpm_count("ak_rpm1_all", now_ms).await, 0);
 
@@ -1415,7 +1217,6 @@ mod tests {
 
     #[tokio::test]
     async fn gateway_echoes_x_request_id_generates_uuid_v4_fallback_and_stamps_error_request_id() {
-        use crate::config::DataplanePlatforms;
         use async_trait::async_trait;
         use gateway_store::{
             ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit, RpmCheckResult,
@@ -1545,19 +1346,10 @@ mod tests {
             inner: Arc::clone(&runtime.dataplane.auth_store),
             keys,
         });
-        let app = build_gateway_router(
-            GatewayHttpState::new(
-                Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-                DataplaneMode::All,
-                Some(dp.clone()),
-            )
-            .with_dataplane_platforms(DataplanePlatforms {
-                anthropic: true,
-                codex: true,
-                gemini: true,
-                api: true,
-            }),
-        );
+        let app = build_gateway_router(GatewayHttpState::new(
+            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+            Some(dp.clone()),
+        ));
 
         // 1. Missing `x-request-id` on Anthropic 401 -> canonical lowercase UUID v4 in header & `error.request_id`.
         let r_unauth = app
@@ -1746,89 +1538,17 @@ mod tests {
 
         // 6. The fallback 404 stays unstamped: Rust adds neither an `x-request-id` header nor an
         //    `error.request_id` to it.
-        let not_found = json!({ "error": {
-            "type": "not_found_error",
-            "code": "not_found",
-            "message": "Route not found",
-        } });
-        let app_fallback = build_gateway_router(
-            GatewayHttpState::new(
-                Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-                DataplaneMode::All,
-                Some(dp.clone()),
-            )
-            .with_dataplane_platforms(DataplanePlatforms {
-                anthropic: true,
-                codex: false,
-                gemini: false,
-                api: false,
-            }),
-        );
-        for (uri, key, body) in [
-            // Gemini wire endpoint with no enabled platform: pre-body fast fallback.
-            (
-                "/v1beta/models/gemini-2.5-pro:generateContent",
-                "sk-reqid-ok",
-                r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
-            ),
-            // Model family disabled: pre-auth fallback.
-            (
-                "/v1/chat/completions",
-                "sk-reqid-ok",
-                r#"{"model":"gemini-2.5-pro","messages":[{"role":"user","content":"hi"}]}"#,
-            ),
-            // `FallbackToNode` returned by the failover runner after auth.
-            (
-                "/v1/messages",
-                "sk-reqid-gem",
-                r#"{"model":"anti-claude-sonnet-4-6","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
-            ),
-        ] {
-            let resp = app_fallback
-                .clone()
-                .oneshot(
-                    http::Request::builder()
-                        .method(Method::POST)
-                        .uri(uri)
-                        .header("x-api-key", key)
-                        .header("content-type", "application/json")
-                        .body(Body::from(body))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
-            assert!(resp.headers().get("x-request-id").is_none(), "{uri}");
-            let json: Value =
-                serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
-                    .unwrap();
-            assert_eq!(json, not_found, "{uri}");
-        }
-
-        // `/v1/images/*` only reaches the handler when codex or gemini is on; with Gemini off, a
-        // Gemini image model is a 404 from inside `handle_images_inner`.
-        let app_images = build_gateway_router(
-            GatewayHttpState::new(
-                Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-                DataplaneMode::All,
-                Some(dp.clone()),
-            )
-            .with_dataplane_platforms(DataplanePlatforms {
-                anthropic: false,
-                codex: true,
-                gemini: false,
-                api: false,
-            }),
-        );
-        let resp = app_images
+        install_delegation(&runtime).store(true, Ordering::SeqCst);
+        let resp = app
+            .clone()
             .oneshot(
                 http::Request::builder()
                     .method(Method::POST)
-                    .uri("/v1/images/generations")
+                    .uri("/v1/messages")
                     .header("x-api-key", "sk-reqid-ok")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        r#"{"model":"gemini-3.1-flash-image","prompt":"x"}"#,
+                        r#"{"model":"claude-sonnet-4-6","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
                     ))
                     .unwrap(),
             )
@@ -1838,7 +1558,14 @@ mod tests {
         assert!(resp.headers().get("x-request-id").is_none());
         let json: Value =
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-        assert_eq!(json, not_found);
+        assert_eq!(
+            json,
+            json!({ "error": {
+                "type": "not_found_error",
+                "code": "not_found",
+                "message": "Route not found",
+            } })
+        );
 
         runtime
             .stop_background_jobs_graceful(Duration::from_secs(2))

@@ -1,5 +1,4 @@
-use crate::cache_bridge::StoreCacheInvalidationSink;
-use crate::config::{DataplaneMode, DataplanePlatforms, GatewayConfig};
+use crate::config::{DATAPLANE_MODE, GatewayConfig};
 #[cfg(test)]
 use crate::cp_routes::vm_codex::write_codex_accounts;
 use crate::cp_routes::vm_codex::{
@@ -38,7 +37,6 @@ use gateway_upstream::{
 use parking_lot::Mutex;
 use scheduler_core::SchedulerEngine;
 use scheduler_core::snapshot::IndexedSnapshot;
-use scheduler_daemon::router::CacheInvalidationSink;
 use scheduler_proto::{
     ConfigSnapshot, ConfigSyncRequest, NodeTelemetryUpdate, NodeType, PoolConfig, Role,
     TelemetryBatchRequest, TelemetrySource,
@@ -92,13 +90,12 @@ pub struct GatewayStatsResponse {
     pub background_tasks: Vec<&'static str>,
 }
 
-/// Lock-free / O(1) stats collector shared by the HTTP gateway and embedded scheduler UDS.
+/// Lock-free / O(1) stats collector served by the HTTP gateway.
 #[derive(Clone)]
 pub struct GatewayStatsCollector {
     pub engine: Arc<SchedulerEngine>,
     pub handover: Arc<HandoverCoordinator>,
     pub store: Option<Arc<GatewayStore>>,
-    pub dataplane_mode: DataplaneMode,
     pub worker_threads: usize,
     pub background_tasks: Arc<Vec<&'static str>>,
 }
@@ -122,7 +119,7 @@ impl GatewayStatsCollector {
         };
         GatewayStatsResponse {
             ok: !self.handover.is_shutting_down(),
-            dataplane_mode: self.dataplane_mode.as_str(),
+            dataplane_mode: DATAPLANE_MODE,
             role,
             worker_threads: self.worker_threads,
             inflight_streams: self.handover.in_flight_count(),
@@ -166,8 +163,7 @@ pub struct CragSlotReloadSummary {
     pub failed: Vec<CragSlotReloadFailure>,
 }
 
-/// JSON response payload served by `POST /internal/v1/spec/reload` on both the HTTP gateway
-/// and the embedded scheduler UDS socket.
+/// JSON response payload served by `POST /internal/v1/spec/reload`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SpecReloadApiResponse {
     pub ok: bool,
@@ -1706,7 +1702,6 @@ struct RustTopologyInner {
     project_root: PathBuf,
     data_dir: PathBuf,
     run_root: String,
-    dataplane_platforms: DataplanePlatforms,
     slot_env: SlotEnv,
     manifest_fs: ManifestFsHandle,
     engine: Arc<SchedulerEngine>,
@@ -1730,7 +1725,6 @@ impl RustTopologyController {
     fn new(
         project_root: PathBuf,
         data_dir: PathBuf,
-        dataplane_platforms: DataplanePlatforms,
         engine: Arc<SchedulerEngine>,
         store: Arc<GatewayStore>,
         google_ai_plan_store: Option<Arc<GoogleAiPlanStore>>,
@@ -1738,7 +1732,6 @@ impl RustTopologyController {
         Self::with_data_port(
             project_root,
             data_dir,
-            dataplane_platforms,
             engine,
             Arc::new(StoreTopologyDataPort { store }),
             None,
@@ -1751,7 +1744,6 @@ impl RustTopologyController {
     fn with_data_port(
         project_root: PathBuf,
         data_dir: PathBuf,
-        dataplane_platforms: DataplanePlatforms,
         engine: Arc<SchedulerEngine>,
         data_port: Arc<dyn TopologyDataPort>,
         fallback_dialer: Option<Arc<ClusterDirectDialer>>,
@@ -1771,7 +1763,6 @@ impl RustTopologyController {
                 project_root,
                 data_dir,
                 run_root,
-                dataplane_platforms,
                 slot_env,
                 manifest_fs: ManifestFsHandle(Arc::new(StdManifestFs)),
                 engine,
@@ -2185,7 +2176,7 @@ impl RustTopologyController {
     fn push_telemetry(&self, gathered: &GatheredTopology, diff: bool) -> Option<usize> {
         self.publish_scope_accounts(gathered);
         let now_u64 = gathered.input.now_ms as u64;
-        if diff && self.inner.dataplane_platforms.codex {
+        if diff {
             let current = self.inner.engine.config_snapshot();
             seed_newly_configured_codex_slots(
                 &self.inner.engine,
@@ -2199,7 +2190,7 @@ impl RustTopologyController {
         }
         let pool_cfg = PoolCfg::from_routing(&gathered.input.routing);
         let live_ctx = LiveCtx {
-            omit_dynamic_quota: self.inner.dataplane_platforms.anthropic,
+            omit_dynamic_quota: true,
             // Rust Gemini data plane does not yet natively poll/report CRAGGemini `/health`
             // `runtime_max_concurrency`, `kernel_busy`, and `model_group_quotas`.
             omit_gemini_dynamic: gathered.gemini_retry.is_some(),
@@ -2310,7 +2301,7 @@ impl RustTopologyController {
             ipv6_enabled: gathered.ipv6_enabled,
             proxy_pool: proxy_view.as_ref(),
             ctx: &live_ctx,
-            omit_codex_dynamic: self.inner.dataplane_platforms.codex,
+            omit_codex_dynamic: true,
             slot_live: &slot_live,
             gemini_external: &gemini_external,
         };
@@ -2460,7 +2451,7 @@ impl RustTopologyController {
             // Quota is omitted from regular telemetry. Seed only newly configured or
             // account-switched Codex slots so a failed initial sync, a later import,
             // or an account switch recovers persisted quota readings.
-            if self.inner.dataplane_platforms.codex {
+            {
                 let current = self.inner.engine.config_snapshot();
                 seed_newly_configured_codex_slots(
                     &self.inner.engine,
@@ -3736,7 +3727,6 @@ impl CodexPerSlotRefresher {
 /// supervising every background task via a unified `tokio::sync::watch` cancellation channel.
 pub struct WiredGatewayRuntime {
     pub store: Arc<GatewayStore>,
-    pub cache_sink: Arc<dyn CacheInvalidationSink>,
     pub dataplane: GatewayDataPlane,
     pub spec_registry: Arc<SpecRegistry>,
     pub spec_reload: SpecReloadCoordinator,
@@ -3822,7 +3812,6 @@ impl WiredGatewayRuntime {
             let controller = RustTopologyController::new(
                 cfg.project_root.clone(),
                 cfg.data_dir.clone(),
-                cfg.dataplane_platforms,
                 Arc::clone(&engine),
                 Arc::clone(&store),
                 google_ai_plan_store.clone(),
@@ -3846,8 +3835,6 @@ impl WiredGatewayRuntime {
             None
         };
 
-        let cache_sink: Arc<dyn CacheInvalidationSink> =
-            Arc::new(StoreCacheInvalidationSink::new(store.cache.clone()));
         let jev_classifier = Arc::new(RemoteHttpJevClassifier::new(ReqwestJevTransport::new()));
         let vm2_risk_engine = Vm2RiskEngine::start(
             store.vm2_risk.clone(),
@@ -3944,6 +3931,9 @@ impl WiredGatewayRuntime {
         > = Arc::new(OnceLock::new());
         // Off until the panel settings say otherwise; the control plane loads them later.
         let translation = crate::cp_wire::plugins::new_translation_engine();
+        translation.attach_store(Arc::new(crate::cp_wire::plugins::GatewaySentStore(
+            Arc::clone(&store.cache),
+        )));
 
         let mut failover_builder = FailoverRunner::new(
             Arc::clone(&engine),
@@ -4494,7 +4484,6 @@ impl WiredGatewayRuntime {
 
         Ok(Self {
             store,
-            cache_sink,
             dataplane,
             spec_registry,
             spec_reload,
@@ -5295,7 +5284,6 @@ mod tests {
             engine: Arc::clone(&engine),
             handover: Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
             store: None,
-            dataplane_mode: DataplaneMode::All,
             worker_threads: 1,
             background_tasks: Arc::new(Vec::new()),
         };
@@ -6441,7 +6429,6 @@ mod tests {
         let ctrl = RustTopologyController::with_data_port(
             tmp.to_path_buf(),
             tmp.join("data"),
-            DataplanePlatforms::default(),
             Arc::clone(&engine),
             port,
             Some(Arc::new(ClusterDirectDialer::new())),
@@ -7395,28 +7382,25 @@ mod tests {
             serde_json::to_vec(&serde_json::json!({
                 "id": "vm-daily",
                 "name": "vm-daily",
-                "platform": "claude",
+                "platform": "codex",
                 "status": "running",
                 "enabled": true,
                 "proxy_cli_enabled": true,
                 "proxy": { "id": "px-1", "url": "socks5://127.0.0.1:1080", "enabled": true },
-                "claude": { "account_uuid": "acct-daily-1" }
+                "codex": {}
             }))
             .unwrap(),
         )
         .unwrap();
 
         let mut initial_daily = HashMap::new();
-        initial_daily.insert("acct-daily-1".to_owned(), 2u32);
+        initial_daily.insert("codex_vm:vm-daily".to_owned(), 2u32);
         let mut st = MockTopologyState::healthy_with(Vec::new(), Vec::new(), None);
+        // Codex: Claude's daily count is owned by the Rust dataplane, so only the Codex
+        // telemetry carries the PG reading.
         st.routing_raw = serde_json::json!({
-            "quota": {
-                "daily_session_gate": {
-                    "enabled": true,
-                    "reset_timezone": "UTC",
-                    "tier_limits": { "default": 2, "pro": 2, "max_5x": 2, "max_20x": 2 }
-                }
-            }
+            "quota": { "daily_session_gate": { "enabled": true, "reset_timezone": "UTC" } },
+            "codex": { "quota": { "daily_session_limit": 2 } }
         });
         st.daily_used_res = Ok(initial_daily);
         let port = Arc::new(MockTopologyPort {
@@ -7428,7 +7412,7 @@ mod tests {
             eng.live_snapshot()
                 .nodes
                 .into_iter()
-                .find(|n| n.node_key.as_str() == "claude_vm:vm-daily")
+                .find(|n| n.node_key.as_str() == "codex_vm:vm-daily")
                 .map(|n| {
                     n.restrict_reasons
                         .contains(&scheduler_proto::RestrictReason::NewSessionsBlocked)
@@ -7470,7 +7454,7 @@ mod tests {
 
         // 3. Recovery with updated usage (`1 < limit 2`) clears dirty via config retry and applies cleanly.
         let mut recovered_daily = HashMap::new();
-        recovered_daily.insert("acct-daily-1".to_owned(), 1u32);
+        recovered_daily.insert("codex_vm:vm-daily".to_owned(), 1u32);
         port.state.lock().daily_used_res = Ok(recovered_daily);
         tokio::time::sleep(Duration::from_millis(30)).await;
         ctrl.tick().await;
@@ -7821,8 +7805,7 @@ mod tests {
             let ctrl = RustTopologyController::with_data_port(
                 tmp.clone(),
                 tmp.join("data"),
-                DataplanePlatforms::default(),
-                Arc::clone(&engine),
+                    Arc::clone(&engine),
                 port,
                 Some(Arc::new(ClusterDirectDialer::new())),
                 None,

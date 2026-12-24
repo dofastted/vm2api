@@ -2,7 +2,6 @@ use super::auth_quota::authenticate_and_gate_quota_inner;
 use super::{
     GatewayDataPlane, GatewayHttpState, acquire_key_and_user_conc_or_429, answer_unhandled,
     extract_api_key_token_with_uri, extract_client_ip, extract_device_id, rollback_rpm_bounded,
-    to_enabled_target_platforms,
 };
 use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
 use crate::handover::InflightGuard;
@@ -18,7 +17,8 @@ use gateway_ir::{CanonicalStreamError, WireProtocol};
 use gateway_proto::wire::error_localize::write_error_as;
 use gateway_store::ApiKeyAuthRecord;
 use gateway_upstream::{
-    GatewayError, InboundEndpointKind, UnifiedExecutionOutcome, UnifiedRequestContext,
+    EnabledTargetPlatforms, GatewayError, InboundEndpointKind, UnifiedExecutionOutcome,
+    UnifiedRequestContext,
 };
 use http_body_util::BodyExt;
 use scheduler_proto::PoolBindingMode;
@@ -307,29 +307,6 @@ async fn handle_unified_http_inner(
         req.headers(),
     );
 
-    // Fast pre-body check: if a Gemini wire endpoint arrives and none of `gemini`, `api`, or the
-    // URL model's target family (`#70 B2`, e.g. `/v1beta/models/claude-sonnet-4-6:generateContent`)
-    // is enabled in `KIN_RUST_DATAPLANE_PLATFORMS`, answer 404 right away.
-    // Standalone / explicitly Google AI Plan requests never take this path.
-    if !is_explicit_gap {
-        if let InboundEndpointKind::Gemini { ref path_and_query } = endpoint_kind {
-            let (parser, _, _) =
-                gateway_proto::wire::gemini::parse_gemini_endpoint_path(path_and_query);
-            let url_model = parser.default_model.unwrap_or_default();
-            let enabled = to_enabled_target_platforms(state.dataplane_platforms);
-            let can_handle = state.dataplane_platforms.gemini
-                || state.dataplane_platforms.api
-                || gateway_upstream::classify_model_family_and_virtual_pool(
-                    &endpoint_kind,
-                    &url_model,
-                )
-                .is_some_and(|(fam, _)| enabled.allows_family_or_api(fam, enabled.api));
-            if !can_handle {
-                return mark_unstamped(answer_unhandled(state, req, inflight).await);
-            }
-        }
-    }
-
     let Some(dp) = state.dataplane.as_ref() else {
         return localized_error_response(
             proto,
@@ -490,27 +467,6 @@ async fn handle_unified_http_inner(
         };
 
     tracing::debug!(target: "gateway_dispatch::decoded", request_id = %req_id);
-    // Quick pre-auth platform check so disabled platforms get the fallback 404
-    // even before API-key/inbound-gate evaluation on non-owned families.
-    if !is_explicit_gap && !state.dataplane_platforms.all_enabled() {
-        let model_probe = gateway_proto::convert::extract_inbound_facts(
-            &endpoint_kind,
-            &plain_bytes,
-            &parts.headers,
-        )
-        .map(|f| f.requested_model)
-        .unwrap_or_default();
-        if let Some((fam, _)) =
-            gateway_upstream::classify_model_family_and_virtual_pool(&endpoint_kind, &model_probe)
-        {
-            let enabled = to_enabled_target_platforms(state.dataplane_platforms);
-            if !enabled.allows_family_or_api(fam, enabled.api) {
-                let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
-                return mark_unstamped(answer_unhandled(state, rebuilt, inflight).await);
-            }
-        }
-    }
-
     tracing::debug!(target: "gateway_dispatch::auth_start", request_id = %req_id);
     let consume_rpm = !endpoint_kind.is_count_tokens();
     let (api_key, rpm_reservation, ingress_permit) = match authenticate_and_gate_quota_inner(
@@ -555,7 +511,7 @@ async fn handle_unified_http_inner(
         api_key,
         client_ip: extract_client_ip(&parts.headers),
         device_id: extract_device_id(&parts.headers, None),
-        enabled_platforms: to_enabled_target_platforms(state.dataplane_platforms),
+        enabled_platforms: EnabledTargetPlatforms::all(),
     });
     let routing_snap = match ingress.routing_vendor(dp.fleet_store.as_ref()) {
         Some(vendor) => dp.fleet_store.routing_for_vendor(routing_snap, vendor),

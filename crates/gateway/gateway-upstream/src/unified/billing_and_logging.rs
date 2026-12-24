@@ -251,6 +251,7 @@ pub(super) struct UnifiedUsageLogMeta {
     pub(super) generation_ms: Option<i64>,
     pub(super) final_state: &'static str,
     pub(super) error_code: Option<String>,
+    pub(super) error_message: Option<String>,
     pub(super) upstream_service_tier: Option<String>,
     pub(super) log_cfg: ResolvedRequestLog,
     pub(super) outbound_capture: Option<DebugOutboundCapture>,
@@ -589,6 +590,7 @@ pub(super) async fn record_usage_and_billing_impl(
                 upstream_type: None,
                 final_state: Some(final_state.to_owned()),
                 error_code: meta.error_code,
+                error_message: meta.error_message,
                 error_details: meta
                     .codex_degradation
                     .as_ref()
