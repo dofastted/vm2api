@@ -1157,6 +1157,34 @@ pub fn quota(body: &Value, current_quota: Js<'_>) -> VResult {
     Ok(())
 }
 
+/// The `routing.evidence` keys the panel may write, with the ranges of
+/// `EvidenceStore::normalize_evidence_config`.
+pub const EVIDENCE_RETENTION: [(&str, f64, f64); 3] = [
+    ("refusal_retain_days", 1.0, 365.0),
+    ("snapshot_retain_days", 1.0, 30.0),
+    ("max_total_mb", 64.0, 1_048_576.0),
+];
+
+/// Rejects instead of clamping: cleanup skips the whole run on a value it would have to change.
+pub fn evidence(body: &Value) -> VResult {
+    let code = "invalid_evidence_config";
+    let Some(patch) = plain_object(Some(body)).and_then(|b| b.get("evidence")) else {
+        return Ok(());
+    };
+    let Some(e) = plain_object(Some(patch)) else {
+        return Err(bad(code, "evidence 必须是对象"));
+    };
+    for (key, min, max) in EVIDENCE_RETENTION {
+        if e.contains_key(key) && !matches!(int_of(e.get(key)), Some(n) if n >= min && n <= max) {
+            return Err(bad(
+                code,
+                format!("evidence.{key} 必须是 {min}–{max} 的整数"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// request-log.mjs:150 `validateLoggingRoutingPatch`.
 pub fn logging(body: &Value, current_logging: Js<'_>) -> VResult {
     let code = "invalid_logging_config";
