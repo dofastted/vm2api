@@ -5559,7 +5559,10 @@ fn official_cc_prompt_and_stop_hook_evaluator_auxiliary() {
     let first_msg = "Check whether the assistant answered hello.";
     let fp3 = compute_fingerprint_from_text_utf16(first_msg, "2.1.358");
 
-    let build_hook_body = |entrypoint: &str, identity: &str, hook_prompt: &str, tools: serde_json::Value| {
+    let build_hook_body = |entrypoint: &str,
+                           identity: &str,
+                           hook_prompt: &str,
+                           tools: serde_json::Value| {
         json!({
             "model": "claude-haiku-5-5",
             "system": [
@@ -5618,7 +5621,9 @@ fn official_cc_prompt_and_stop_hook_evaluator_auxiliary() {
         let mut headers = build_headers_with_ua(ua, session, false);
         headers.insert(
             "anthropic-beta",
-            HeaderValue::from_static("interleaved-thinking-2025-05-14,structured-outputs-2025-12-15"),
+            HeaderValue::from_static(
+                "interleaved-thinking-2025-05-14,structured-outputs-2025-12-15",
+            ),
         );
         let body = build_hook_body(entrypoint, identity, prompt, json!([]));
         let req = parse_anthropic_inbound(body.to_string().into()).unwrap();
@@ -5626,14 +5631,22 @@ fn official_cc_prompt_and_stop_hook_evaluator_auxiliary() {
         match outcome {
             InboundGateOutcome::Allowed { verdict, .. } => {
                 assert_eq!(verdict.tier, OfficialCcTier::OfficialAuxiliary, "{name}");
-                assert!(verdict.official && verdict.auxiliary && verdict.allow_passthrough, "{name}");
+                assert!(
+                    verdict.official && verdict.auxiliary && verdict.allow_passthrough,
+                    "{name}"
+                );
                 assert!(!verdict.has_foreign_system, "{name}");
             }
             other => panic!("{name}: expected Allowed/OfficialAuxiliary, got {other:?}"),
         }
         assert!(is_official_auxiliary_request(&body, None), "{name}");
         assert!(
-            !is_fixed_official_mode(&routing_fixed, &FixedOfficialContext::default(), Some(&body), None),
+            !is_fixed_official_mode(
+                &routing_fixed,
+                &FixedOfficialContext::default(),
+                Some(&body),
+                None
+            ),
             "{name} must not have coding prompt injected"
         );
     }
@@ -5661,7 +5674,9 @@ fn official_cc_prompt_and_stop_hook_evaluator_auxiliary() {
         let mut h = build_headers_with_ua("claude-cli/2.1.358 (external, cli)", session, false);
         h.insert(
             "anthropic-beta",
-            HeaderValue::from_static("interleaved-thinking-2025-05-14,structured-outputs-2025-12-15"),
+            HeaderValue::from_static(
+                "interleaved-thinking-2025-05-14,structured-outputs-2025-12-15",
+            ),
         );
         h
     };
