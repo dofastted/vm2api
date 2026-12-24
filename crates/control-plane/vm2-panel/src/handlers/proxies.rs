@@ -888,14 +888,39 @@ async fn import(
     };
     extra.set("ownerUserId", from_serde(&owner));
     let vms = facts_vms(&c.deps).await;
+    let pools = c
+        .deps
+        .store
+        .scheduler_pools()
+        .list()
+        .await
+        .unwrap_or_default();
     let nodes = c.svc.nodes.nodes();
     let actor = actor_of(&auth);
     let mut ctl = c.svc.write_pool().await;
     let bind_target = (!bind_vm_id.is_empty()).then_some(bind_vm_id.as_str());
-    let (result, bound) = match ctl.import(&text, &extra, bind_target, &actor) {
+    let (result, mut bound) = match ctl.import(&text, &extra, None, &actor) {
         Ok(v) => v,
         Err(e) => return pool_error_response(&e),
     };
+    if let Some(target_vm) = bind_target {
+        if let Some(first_row) = result.added.first().cloned() {
+            let pid = first_row
+                .get("id")
+                .map(JsValue::to_js_string)
+                .unwrap_or_default();
+            let (_, peer_entries, forbid_dc) = proxy_risk_context_for_vm(&pools, &ctl, target_vm);
+            if let Err(resp) =
+                check_proxy_row_against_risk(&pid, &first_row, target_vm, &peer_entries, forbid_dc)
+            {
+                let _ = c.svc.save(&ctl).await;
+                return *resp;
+            }
+            if let Ok(out) = ctl.explicit_bind(&pid, target_vm, &actor) {
+                bound = Some(out);
+            }
+        }
+    }
     let items: Vec<Value> = result
         .added
         .iter()
@@ -1354,6 +1379,123 @@ async fn set_enabled(state: PanelState, meta: RequestMeta, on: bool) -> Response
     json(StatusCode::OK, &ok(proxy))
 }
 
+/// `(pool_id, pool_name, peer_vm_id, peer_proxy_id, peer_subnet)`
+type PeerEntry = (String, String, String, Option<String>, String);
+
+/// Collect same-pool `/24` peer subnets and zero-inject status for `vm_id` without holding any
+/// async lock across DB I/O (`pools` must be loaded before locking `ctl`).
+fn proxy_risk_context_for_vm(
+    pools: &[vm2_store::repos::scheduler_pools::SchedulerPool],
+    ctl: &ExitController<SharedSlots>,
+    vm_id: &str,
+) -> (std::collections::HashSet<String>, Vec<PeerEntry>, bool) {
+    let mut forbidden = std::collections::HashSet::new();
+    let mut peer_entries = Vec::new();
+    let mut forbid_dc = ctl.slots.get(vm_id).is_some_and(|vm| {
+        vm.get("persona_preset")
+            .and_then(JsValue::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("zero"))
+    });
+    let mut vm_proxy_map: HashMap<String, (Option<String>, String)> = HashMap::new();
+    for row in &ctl.pool.pool.rows {
+        let pid = row.get("id").map(JsValue::to_js_string);
+        let rv = obj_to_serde(row);
+        let Some(subnet) = vm2_slot::proxy_risk::proxy_slash24(&Value::Object(rv)) else {
+            continue;
+        };
+        for bound_vm in vm2_slot::exit::bound_vm_ids_of(row) {
+            vm_proxy_map.insert(bound_vm, (pid.clone(), subnet.clone()));
+        }
+    }
+    for pool in pools {
+        if !pool.enabled {
+            continue;
+        }
+        let has_vm = pool
+            .members
+            .iter()
+            .any(|m| m.enabled && m.node_type == "claude_vm" && m.node_id == vm_id);
+        if !has_vm {
+            continue;
+        }
+        if pool.system_prompt_mode.eq_ignore_ascii_case("zero_inject") {
+            forbid_dc = true;
+        }
+        for m in &pool.members {
+            if !m.enabled || m.node_type != "claude_vm" || m.node_id == vm_id {
+                continue;
+            }
+            if let Some((peer_pid, peer_sub)) = vm_proxy_map.get(&m.node_id) {
+                forbidden.insert(peer_sub.clone());
+                peer_entries.push((
+                    pool.id.clone(),
+                    pool.name.clone(),
+                    m.node_id.clone(),
+                    peer_pid.clone(),
+                    peer_sub.clone(),
+                ));
+            }
+        }
+    }
+    (forbidden, peer_entries, forbid_dc)
+}
+
+fn check_proxy_row_against_risk(
+    proxy_id: &str,
+    row: &JsObject,
+    vm_id: &str,
+    peer_entries: &[(String, String, String, Option<String>, String)],
+    forbid_dc: bool,
+) -> Result<(), Box<Response>> {
+    let rv = Value::Object(obj_to_serde(row));
+    if forbid_dc {
+        let (tier, matched) = vm2_slot::proxy_risk::classify_proxy_value(&rv);
+        if tier == vm2_slot::proxy_risk::ProxyIspTier::DatacenterHighRisk {
+            let isp = matched.unwrap_or("datacenter");
+            return Err(Box::new(json(
+                StatusCode::CONFLICT,
+                &json!({
+                    "ok": false,
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "proxy_datacenter_isp_forbidden",
+                        "message": format!("零注入池/zero 人设账号禁止绑定高危机房代理（识别为 {isp}），请优先选择原生家宽 ISP 代理。"),
+                        "details": { "proxy_id": proxy_id, "vm_id": vm_id, "matched_isp": isp }
+                    }
+                }),
+            )));
+        }
+    }
+    if let Some(target_subnet) = vm2_slot::proxy_risk::proxy_slash24(&rv) {
+        if let Some((pool_id, pool_name, peer_vm_id, peer_proxy_id, _)) = peer_entries
+            .iter()
+            .find(|(_, _, _, _, sub)| sub == &target_subnet)
+        {
+            return Err(Box::new(json(
+                StatusCode::CONFLICT,
+                &json!({
+                    "ok": false,
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "proxy_subnet_conflict",
+                        "message": format!("同池 /24 子网互斥：号池「{pool_name}」内已有活跃账号 {peer_vm_id} 占用 {target_subnet}，禁止重复绑定以免连坐封号。"),
+                        "details": {
+                            "pool_id": pool_id,
+                            "pool_name": pool_name,
+                            "subnet": target_subnet,
+                            "vm_id": vm_id,
+                            "peer_vm_id": peer_vm_id,
+                            "proxy_id": proxy_id,
+                            "peer_proxy_id": peer_proxy_id,
+                        }
+                    }
+                }),
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// `POST /api/panel/proxies/:id/bind { vm_id }` — explicit operator rebind (audited).
 async fn bind(
     State(state): State<PanelState>,
@@ -1382,9 +1524,24 @@ async fn bind(
         }
     };
     let vms = facts_vms(&c.deps).await;
+    let pools = c
+        .deps
+        .store
+        .scheduler_pools()
+        .list()
+        .await
+        .unwrap_or_default();
     let nodes = c.svc.nodes.nodes();
     let actor = actor_of(&auth);
     let mut ctl = c.svc.write_pool().await;
+    if let Some(target_row) = row_by_id(&ctl, &id).cloned() {
+        let (_, peer_entries, forbid_dc) = proxy_risk_context_for_vm(&pools, &ctl, &vm_id);
+        if let Err(resp) =
+            check_proxy_row_against_risk(&id, &target_row, &vm_id, &peer_entries, forbid_dc)
+        {
+            return *resp;
+        }
+    }
     let limit = super::proxy_view::clamp_bind_limit(ctl.pool.config.get("bind_limit"), 5.0);
     let out = match ctl.explicit_bind(&id, &vm_id, &actor) {
         Ok(o) => o,
@@ -1582,10 +1739,19 @@ async fn allocate(
         .then(String::new)
         .unwrap_or(vm_id);
     let vms = facts_vms(&c.deps).await;
+    let pools = c
+        .deps
+        .store
+        .scheduler_pools()
+        .list()
+        .await
+        .unwrap_or_default();
     let nodes = c.svc.nodes.nodes();
     let actor = actor_of(&auth);
     let mut ctl = c.svc.write_pool().await;
-    let out = match ctl.explicit_allocate(&vm_id, &actor) {
+    let (forbidden_subnets, _, forbid_dc) = proxy_risk_context_for_vm(&pools, &ctl, &vm_id);
+    let out = match ctl.explicit_allocate_with_filter(&vm_id, &actor, &forbidden_subnets, forbid_dc)
+    {
         Ok(o) => o,
         Err(ControlError::VmNotFound) | Err(ControlError::Pool(_)) => {
             return json(

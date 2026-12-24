@@ -310,13 +310,18 @@ pub fn render_report_message(
             .filter(|x| truthy(Some(x)))
             .unwrap_or(&empty);
         lines.push(format!(
-            "• <b>{}</b>: <code>{}</code> / <code>{}</code> / <code>{}</code> / <code>{}</code> / <code>{}</code>",
+            "• <b>{}</b>: <code>{}</code> / <code>{}</code> / <code>{}</code> / <code>{}</code> / <code>{}</code>{}",
             plat_label(k),
             fmt_int(p.get("valid")),
             fmt_int(p.get("limited")),
             fmt_int(p.get("invalid")),
             fmt_int(p.get("today_revoked")),
-            fmt_int(p.get("recoverable"))
+            fmt_int(p.get("recoverable")),
+            [("故障", "fault"), ("已关闭", "inactive")]
+                .into_iter()
+                .filter(|(_, k)| num0(p.get(k)) > 0.0)
+                .map(|(label, k)| format!(" · {label} {}", fmt_int(p.get(k))))
+                .collect::<String>()
         ));
     }
     let pool_lines = pool_overview_lines(snap.get("pools_summary"));

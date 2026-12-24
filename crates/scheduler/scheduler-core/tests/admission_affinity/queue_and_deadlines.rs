@@ -415,6 +415,8 @@ pub(crate) async fn handoff_pool_orders_waiters_by_tier_band_role_reset_and_enfo
                 queue_max: 8,
                 queue_wait_ms: 3_000,
                 recovery_wait_ms: 3_000,
+                // Both waiters belong in the pool queue, not in the busy wait of one node.
+                session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
                 members: vec![member_cfg("claude_vm:age1", NodeType::ClaudeVm, "age1", 1)],
                 ..Default::default()
             }],

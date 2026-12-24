@@ -102,6 +102,7 @@ pub mod package_import;
 pub mod pg_mirror;
 pub mod protocols;
 pub mod proxy_pool;
+pub mod proxy_risk;
 pub mod recreate;
 pub mod runfiles;
 pub mod runner_image;

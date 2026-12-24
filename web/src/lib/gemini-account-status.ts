@@ -1009,7 +1009,7 @@ const INFERENCE_ERROR_ACTIONS: Readonly<Record<string, string>> = {
   gemini_location_unsupported:
     '处理方式：Google 返回 403 拒绝 Antigravity，可能因出口地区不受支持（UNSUPPORTED_REGION），也可能因账号已停用；资格查询或模型列表有时仍显示正常，请以实际对话测试为准。若为地区限制，请在「代理」页更换支持地区（如美国住宅）的代理后刷新或重测；若账号已停用，请提交申诉或更换账号。',
   gemini_client_unsupported:
-    '处理方式：Google 拒绝当前 Antigravity 客户端版本或指纹标识（403 UNSUPPORTED_CLIENT），并非账号订阅失效；请先前往「设置 → Gemini 维护」更新 CRAGGemini 与官方 CLI 基准，再刷新账号或重新测试。',
+    '处理方式：Google 拒绝当前 Antigravity 客户端版本或指纹标识（403 UNSUPPORTED_CLIENT），并非账号订阅失效；请先前往「设置 › Google › 宿主」更新 CRAGGemini 与官方 CLI 基准，再刷新账号或重新测试。',
   gemini_account_ineligible:
     '处理方式：Google 判定该账号不符合 Antigravity 资格或可能已被停用（403）；资格查询不一定及时反映停用状态，请以实际对话测试确认。若上游提示 TOS_VIOLATION，请在 Google 侧提交申诉或更换账号。',
   gemini_account_suspended:
@@ -1049,9 +1049,9 @@ const INFERENCE_ERROR_ACTIONS: Readonly<Record<string, string>> = {
     '处理方式：连通性测试通道仅支持文本对话验证，请改用纯文本提示词重试。',
   gemini_inference_failed: '请查看测试模型返回的错误原因。',
   gemini_native_worker_unavailable:
-    '处理方式：CRAGGemini 常驻内核正在预热或异常退出，请稍候重试，或前往「设置 → Gemini 维护」检查载荷与宿主服务。',
+    '处理方式：CRAGGemini 常驻内核正在预热或异常退出，请稍候重试，或前往「设置 › Google › 宿主」检查载荷与宿主服务。',
   gemini_native_config_invalid:
-    '处理方式：CRAGGemini 拒绝了当前运行配置（版本或字段不兼容），请前往「设置 → Gemini 维护」对齐宿主脚本与签名载荷版本后重试。',
+    '处理方式：CRAGGemini 拒绝了当前运行配置（版本或字段不兼容），请前往「设置 › Google › 宿主」对齐宿主脚本与签名载荷版本后重试。',
   gemini_native_tty_unavailable:
     '处理方式：宿主机可用虚拟终端资源不足，请检查并重启宿主机 vm2api-gemini 服务。',
   gemini_native_bridge_timeout:
@@ -1059,9 +1059,9 @@ const INFERENCE_ERROR_ACTIONS: Readonly<Record<string, string>> = {
   gemini_authorization_unavailable:
     '处理方式：宿主服务在线但未能拉起授权进程，请检查宿主机日志与绑定代理的出口连通性。',
   gemini_sandbox_apparmor_restricted:
-    '处理方式：宿主机 AppArmor 限制了非特权 user namespace，请前往「设置 → Gemini 维护」执行「修复安装」或在宿主机运行 prepare-gemini。',
+    '处理方式：宿主机 AppArmor 限制了非特权 user namespace，请前往「设置 › Google › 宿主」执行「修复安装」或在宿主机运行 prepare-gemini。',
   gemini_sandbox_unavailable:
-    '处理方式：宿主机非特权沙箱（bwrap）不可用，请前往「设置 → Gemini 维护」诊断宿主并检查 bubblewrap 与服务日志。',
+    '处理方式：宿主机非特权沙箱（bwrap）不可用，请前往「设置 › Google › 宿主」诊断宿主并检查 bubblewrap 与服务日志。',
   gemini_host_resource_exhausted:
     '处理方式：宿主机文件描述符耗尽（EMFILE/ENFILE），请重启 vm2api-gemini 服务并检查 Unix 控制连接池是否泄漏。',
   license_required:
@@ -1071,7 +1071,7 @@ const INFERENCE_ERROR_ACTIONS: Readonly<Record<string, string>> = {
   license_not_yet_valid:
     '处理方式：请核对宿主机系统时间与 CRAGGemini 许可生效时间。',
   license_invalid:
-    '处理方式：请确认 CRAGGemini 宿主订阅已激活且未处于同步中，然后在「账号」页点击「重新绑定 CRAG 授权名额」，或前往「设置 → Gemini 维护」检查载荷与宿主订阅目录。',
+    '处理方式：请确认 CRAGGemini 宿主订阅已激活且未处于同步中，然后在「账号」页点击「重新绑定 CRAG 授权名额」，或前往「设置 › Google › 宿主」检查载荷与宿主订阅目录。',
   license_binding_mismatch:
     '处理方式：许可与当前环境设备或宿主机名单不一致，请在「账号」页点击「重新绑定 CRAG 授权名额」。',
   license_payload_key_mismatch:
@@ -1120,7 +1120,7 @@ export function geminiInferenceErrorAction(
   )
     return INFERENCE_ERROR_ACTIONS[code]
   return isGeminiHostIssue(code)
-    ? '处理方式：请前往「设置 → Gemini 维护」检查宿主机服务、签名载荷与日志。'
+    ? '处理方式：请前往「设置 › Google › 宿主」检查宿主机服务、签名载荷与日志。'
     : null
 }
 
@@ -1433,7 +1433,7 @@ export function geminiEligibilityNotice(
     action: validationUrl
       ? '请使用对应 Google 账号打开验证链接，完成后立即复测。'
       : reason === 'UNSUPPORTED_CLIENT'
-        ? '请在设置 → Gemini 维护中更新内核并复测。'
+        ? '请在设置 › Google › 宿主中更新内核并复测。'
         : '可立即复测。',
     detail: retry,
     validationUrl,

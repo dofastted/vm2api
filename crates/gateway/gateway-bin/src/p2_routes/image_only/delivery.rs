@@ -64,7 +64,7 @@ fn clean_label(value: &str) -> String {
     label
 }
 
-fn log_content_type(headers: &HeaderMap) -> &str {
+pub(in crate::p2_routes) fn media_type(headers: &HeaderMap) -> &str {
     // Parameters can contain arbitrary strings (e.g. multipart boundaries).
     let mime = headers
         .get(header::CONTENT_TYPE)
@@ -137,7 +137,7 @@ impl From<&'static str> for Rejection {
     }
 }
 
-fn check_envelope(v: &Value, model: &str, allow_codex_label: bool) -> Result<(), &'static str> {
+fn check_result(v: &Value) -> Result<(), &'static str> {
     if v["type"].as_str().is_some_and(failure) {
         return Err("failure_event");
     }
@@ -159,6 +159,11 @@ fn check_envelope(v: &Value, model: &str, allow_codex_label: bool) -> Result<(),
     {
         return Err("invalid_envelope");
     }
+    Ok(())
+}
+
+fn check_envelope(v: &Value, model: &str, allow_codex_label: bool) -> Result<(), &'static str> {
+    check_result(v)?;
     if let Some(reported) = v.get("model") {
         let name = reported.as_str().ok_or("invalid_model_type")?;
         if allow_codex_label && name == "gpt-image-2-codex" {
@@ -271,6 +276,72 @@ pub(super) fn validate_json(payload: &mut Value, model: &str, n: u32) -> Result<
     }
     payload["data"] = Value::Array(rows);
     Ok(())
+}
+
+pub(in crate::p2_routes) fn has_completed_images(payload: &Value) -> bool {
+    check_result(payload).is_ok()
+        && payload["data"].as_array().is_some_and(|rows| {
+            !rows.is_empty()
+                && rows
+                    .iter()
+                    .all(|row| check_result(row).is_ok() && product(row).is_some())
+        })
+}
+
+pub(in crate::p2_routes) fn render_json_stream(
+    mut payload: Value,
+    kind: &str,
+) -> Result<(Vec<u8>, Vec<usize>), Response> {
+    let name = if kind == "edits" {
+        "image_edit.completed"
+    } else {
+        "image_generation.completed"
+    };
+    let prefix = format!("event: {name}\ndata: ");
+    let Value::Array(rows) = payload["data"].take() else {
+        return Err(broken());
+    };
+    let count = rows.len();
+    // Deduplication can shift a row onto an explicit index already in use.
+    let reserved: Vec<_> = rows
+        .iter()
+        .filter_map(|row| row.get("output_index").or_else(|| row.get("index")))
+        .filter_map(Value::as_u64)
+        .collect();
+    let mut available = (0..count as u64).filter(|i| !reserved.contains(i));
+    let mut output = Vec::new();
+    let mut boundaries = Vec::with_capacity(count);
+    for (index, mut row) in rows.into_iter().enumerate() {
+        let event = row.as_object_mut().ok_or_else(broken)?;
+        event.insert("type".into(), name.into());
+        if !event.contains_key("index")
+            && !event.contains_key("output_index")
+            && !event.contains_key("id")
+        {
+            event.insert(
+                "output_index".into(),
+                available.next().ok_or_else(broken)?.into(),
+            );
+        }
+        if let Some(created) = payload.get("created") {
+            event.entry("created_at").or_insert_with(|| created.clone());
+        }
+        for field in ["size", "quality", "background", "output_format"] {
+            if let Some(value) = payload.get(field) {
+                event.entry(field).or_insert_with(|| value.clone());
+            }
+        }
+        // The JSON envelope reports usage for the whole request.
+        event.remove("usage");
+        if index + 1 == count && !payload["usage"].is_null() {
+            event.insert("usage".into(), payload["usage"].take());
+        }
+        output.extend_from_slice(prefix.as_bytes());
+        serde_json::to_writer(&mut output, event).map_err(|_| broken())?;
+        output.extend_from_slice(b"\n\n");
+        boundaries.push(output.len());
+    }
+    Ok((output, boundaries))
 }
 
 #[derive(Default)]
@@ -391,7 +462,7 @@ impl EventReader {
     pub(super) fn new(body: CodexBodyStream, headers: &HeaderMap) -> Self {
         Self {
             decoder: Utf8SseFrameDecoder::new(MAX_ACTION_RESPONSE_BYTES),
-            content_type: log_content_type(headers).to_owned(),
+            content_type: media_type(headers).to_owned(),
             events: ImageEvents::default(),
             remaining: MAX_ACTION_RESPONSE_BYTES,
             body,
@@ -546,7 +617,7 @@ mod tests {
             header::CONTENT_TYPE,
             HeaderValue::from_static("text/event-stream; charset=utf-8"),
         );
-        assert_eq!(log_content_type(&headers), "text/event-stream");
+        assert_eq!(media_type(&headers), "text/event-stream");
         let mut events = ImageEvents::default();
         let model = "gpt-image-2";
         for frame in [
@@ -647,6 +718,33 @@ mod tests {
             validate_json(&mut payload, model, 1).unwrap_err().reason,
             "invalid_product"
         );
+    }
+
+    #[test]
+    fn json_edits_end_each_image_at_a_frame_boundary_and_report_usage_once() {
+        let usage = json!({"total_tokens": 110});
+        let payload = json!({
+            "data": [
+                {"url":"https://files.oaiusercontent.com/1.png", "revised_prompt":"图", "index":1},
+                {"url":"https://files.oaiusercontent.com/2.png"}
+            ],
+            "usage": usage
+        });
+        let (bytes, ends) = render_json_stream(payload, "edits").unwrap();
+        assert_eq!(ends.len(), 2);
+        assert_eq!(ends[1], bytes.len());
+        let (first, second) = bytes.split_at(ends[0]);
+        let mut events = ImageEvents::default();
+        for frame in [first, second] {
+            assert!(frame.starts_with(b"event: image_edit.completed\n"));
+            assert!(frame.ends_with(b"\n\n"));
+        }
+        events.push(first, "gpt-image-2", 2).unwrap();
+        assert!(events.usage.is_none());
+        events.push(second, "gpt-image-2", 2).unwrap();
+        assert_eq!(events.slots.len(), 2);
+        assert_eq!(events.boundaries, ends);
+        assert_eq!(events.usage, Some(usage));
     }
 
     #[test]

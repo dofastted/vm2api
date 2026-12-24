@@ -405,13 +405,8 @@ pub async fn handle_openai_completions_http(
     let chat_body = completions_body_to_chat_body(obj);
     let chat_bytes = serde_json::to_vec(&chat_body).unwrap_or_default();
 
-    let new_uri = match parts.uri.query() {
-        Some(q) if !q.is_empty() => format!("/v1/chat/completions?{q}"),
-        _ => "/v1/chat/completions".to_owned(),
-    };
-    if let Ok(parsed_uri) = new_uri.parse::<Uri>() {
-        parts.uri = parsed_uri;
-    }
+    // Keep the authenticated request path so protocol policy can distinguish
+    // legacy Completions while the wire parser consumes the converted Chat body.
     parts.headers.remove(header::CONTENT_LENGTH);
     parts.headers.insert(
         header::CONTENT_TYPE,
@@ -1342,7 +1337,9 @@ async fn handle_audio_transcriptions_inner(
         Err(resp) => return resp,
     };
 
-    let routing = dp.fleet_store.routing();
+    let routing = dp
+        .fleet_store
+        .routing_for_vendor(dp.fleet_store.routing(), "openai");
     let eff_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
     let deadline_ms =
         gateway_upstream::effective_pre_commit_deadline_ms(eff_cfg.total_retry_deadline_ms, false)
@@ -1904,7 +1901,9 @@ async fn handle_codex_files_upload_inner(
             "Codex files upload requires the Codex dataplane platform enabled",
         );
     }
-    let routing = dp.fleet_store.routing();
+    let routing = dp
+        .fleet_store
+        .routing_for_vendor(dp.fleet_store.routing(), "openai");
     if routing
         .raw
         .get("codex")
@@ -2332,7 +2331,9 @@ async fn handle_codex_realtime_create_inner(
             "Codex realtime requires the Codex dataplane platform enabled",
         );
     }
-    let routing = dp.fleet_store.routing();
+    let routing = dp
+        .fleet_store
+        .routing_for_vendor(dp.fleet_store.routing(), "openai");
     if routing
         .raw
         .get("codex")

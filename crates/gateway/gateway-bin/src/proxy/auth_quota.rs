@@ -822,13 +822,47 @@ pub(crate) async fn acquire_key_and_user_conc_or_429(
     api_key: &ApiKeyAuthRecord,
     proto: WireProtocol,
 ) -> Result<ConcurrencyPermit, Response> {
+    let base_max: u32 = api_key.max_concurrency.unwrap_or(0);
+    let effective_max: u32 = if proto == WireProtocol::Anthropic {
+        let mut pool_ids: Vec<String> = api_key
+            .allowed_pool_ids
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
+        if let Some(def_pid) = api_key.default_bound_pool_id() {
+            let def_s = def_pid.to_string();
+            if !def_s.is_empty() && !pool_ids.iter().any(|p| p == &def_s) {
+                pool_ids.push(def_s);
+            }
+        }
+        dp.engine
+            .dynamic_key_concurrency_cap(
+                &pool_ids,
+                i64::from(base_max),
+                None,
+                None,
+                current_time_ms(),
+            )
+            .map(|c| c.clamp(1, u32::MAX as i64) as u32)
+            .unwrap_or(base_max)
+    } else {
+        base_max
+    };
+    if effective_max != base_max {
+        warn!(
+            api_key_id = %api_key.id,
+            base_max,
+            effective_max,
+            "dynamic watermark concurrency cap applied"
+        );
+    }
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(3_000);
     loop {
         match dp
             .auth_store
             .acquire_key_and_user_concurrency(
                 api_key.id.as_str(),
-                api_key.max_concurrency.unwrap_or(0),
+                effective_max,
                 api_key.owner_id.as_deref(),
                 api_key.effective_owner_max_concurrency(),
             )

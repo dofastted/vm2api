@@ -404,6 +404,17 @@ pub(crate) async fn seed_e2e_pg(pool: &PgPool, raw_api_key: &str, upstream_base_
                 alias_key TEXT PRIMARY KEY,
                 device_key TEXT NOT NULL REFERENCES refusal_device_blocks(device_id) ON DELETE CASCADE
             );
+            CREATE TABLE IF NOT EXISTS policy_device_cooldowns (
+                device_id TEXT PRIMARY KEY,
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                cooldown_expires_at TEXT NOT NULL,
+                hit_count BIGINT NOT NULL DEFAULT 0,
+                strike_count BIGINT NOT NULL DEFAULT 0,
+                distinct_fingerprints TEXT NOT NULL DEFAULT '[]',
+                last_category TEXT,
+                last_reason TEXT
+            );
             CREATE TABLE IF NOT EXISTS refusal_session_blocks (
                 session_id TEXT PRIMARY KEY,
                 first_seen_at TEXT NOT NULL,

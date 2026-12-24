@@ -308,8 +308,28 @@ impl PendingAttemptFailure {
         }
     }
 
+    pub(super) fn from_craggemini_image_error(
+        channel: TargetChannel,
+        error: &CanonicalStreamError,
+        raw: Option<&str>,
+        quota_headers: Option<QuotaHeaders>,
+    ) -> Option<Self> {
+        if channel != TargetChannel::GeminiCrag {
+            return None;
+        }
+        let class = crate::quota_headers::craggemini_image_error(error.status, raw)?;
+        let mut canonical = error.clone();
+        canonical.code = class.reason.clone();
+        canonical.is_context_length_exceeded = false;
+        Some(Self::from_gemini_classification(
+            canonical,
+            quota_headers,
+            class,
+        ))
+    }
+
     pub(super) fn from_gemini_canonical(
-        mut canonical: CanonicalStreamError,
+        canonical: CanonicalStreamError,
         quota_headers: Option<QuotaHeaders>,
         error_json: Option<&str>,
     ) -> Self {
@@ -329,6 +349,14 @@ impl PendingAttemptFailure {
                 error_json,
             ),
         };
+        Self::from_gemini_classification(canonical, quota_headers, class)
+    }
+
+    fn from_gemini_classification(
+        mut canonical: CanonicalStreamError,
+        quota_headers: Option<QuotaHeaders>,
+        class: crate::quota_headers::UpstreamHttpClassification,
+    ) -> Self {
         if class.error_class == ErrorClass::ContextTooLong {
             canonical.is_context_length_exceeded = true;
         }
@@ -528,6 +556,15 @@ pub(super) fn push_pre_commit_auth_dead_telemetry(
         .auth_dead_reason
         .clone()
         .unwrap_or_else(|| CompactString::const_new("auth_dead"));
+    let timing = engine.classify_node_auth_dead(node_key.as_str(), engine.now_ms());
+    tracing::warn!(
+        target: "auth_dead_guard",
+        node_key = %node_key,
+        reason = %reason,
+        idle_since_last_200_sec = ?timing.idle_since_last_200_sec,
+        ban_discovery_kind = timing.discovery_kind.as_str(),
+        "auth_dead observed"
+    );
     engine.update_telemetry_from(
         TelemetrySource::DataPlane,
         TelemetryBatchRequest {
@@ -1513,6 +1550,16 @@ pub(super) fn render_pending_terminal_response(
     panel_diagnostics: bool,
     is_pinned_diagnostic: bool,
 ) -> RenderedClientResponse {
+    // Only the kernel classifier sets this signature. The model may be
+    // discussing context limits or policy in its reply.
+    if pending.scheduler_signature.as_deref()
+        == Some(crate::quota_headers::IMAGE_GENERATION_BLOCKED)
+    {
+        return with_no_retry_header(gateway_proto::wire::error_localize::write_error_verbatim(
+            inbound_proto,
+            &pending.canonical,
+        ));
+    }
     // Pinned admin diagnostics see the upstream error verbatim (dev `client_canonical_for`).
     if is_pinned_diagnostic {
         let mut rendered = write_error_as(inbound_proto, &pending.canonical);
@@ -1737,6 +1784,7 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
         }
         let can_same_account = pending.retry_same_account
             && *home_same_account_retries < eff_cfg.max_same_account_retries
+            && eff_cfg.same_account_retry_max_hop_ms > 0
             && hop_ms <= eff_cfg.same_account_retry_max_hop_ms
             && total_hops < max_attempts
             && now < deadline;
@@ -1801,6 +1849,7 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
         && pending.retry_same_account
         && !is_zero_execution_slot_busy(pending.error_class, Some(pending.canonical.code.as_str()))
         && *home_same_account_retries < eff_cfg.max_same_account_retries.min(2)
+        && eff_cfg.same_account_retry_max_hop_ms > 0
         && hop_ms <= eff_cfg.same_account_retry_max_hop_ms
         && total_hops < max_attempts
         && now < deadline;

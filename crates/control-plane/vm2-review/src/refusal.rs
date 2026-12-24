@@ -583,7 +583,87 @@ pub fn signature_similarity(left: Option<&[u32]>, right: Option<&[u32]>) -> f64 
     l.iter().zip(r).filter(|(a, b)| a == b).count() as f64 / l.len() as f64
 }
 
+/// Returns true for multi-turn tool-loop agent conversations where `refusal_strict_document`
+/// would collapse to a single pure-user turn (typically turn 1) because all subsequent turns are
+/// `tool_use` / `tool_result` / `thinking` / non-`user` blocks. Generating a MinHash signature in
+/// that case degenerates to turn-1 matching (always 100% on retries, and cross-session collisions
+/// when prompts share a long template prefix).
+pub fn is_degenerate_multiturn_agent(inbound: Option<&Value>, body: Option<&Value>) -> bool {
+    let target = inbound_or_body(inbound, body);
+    let messages = arr_at(target, "messages");
+    if messages.len() < 6 {
+        return false;
+    }
+    let has_tool_activity = messages.iter().any(|m| {
+        m.get_array("content")
+            .is_some_and(|parts| parts.iter().any(is_tool_payload))
+    });
+    if !has_tool_activity {
+        return false;
+    }
+    refusal_ask_turns(inbound, body).len() <= 1
+}
+
+/// Safe opt-in wrapper for `refusal_prompt_signature` that skips MinHash on degenerate multi-turn
+/// tool-loop agents. Do NOT enable globally until callers stop looping on HTTP 400
+/// (`x-should-retry: false`), otherwise retries with minor tail drift bypass `refusal_similar`.
+pub fn refusal_prompt_signature_strict(
+    inbound: Option<&Value>,
+    body: Option<&Value>,
+) -> Option<String> {
+    if is_degenerate_multiturn_agent(inbound, body) {
+        return None;
+    }
+    refusal_prompt_signature(inbound, body)
+}
+
 /// refusal-guard.mjs:1055 `refusalPromptSignature(inbound, body)`.
 pub fn refusal_prompt_signature(inbound: Option<&Value>, body: Option<&Value>) -> Option<String> {
     encode_signature(refusal_signature(&refusal_strict_document(inbound, body)).as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vm2_jscompat::json::parse as parse_json;
+
+    #[test]
+    fn multiturn_tool_agent_skips_degenerate_minhash_signature() {
+        let long_intro = "This is the formal code-review phase. ".repeat(30);
+        let raw = format!(
+            r#"{{
+                "model": "claude-opus-5-5",
+                "messages": [
+                    {{"role": "user", "content": "{long_intro}"}},
+                    {{"role": "assistant", "content": [{{"type": "tool_use", "id": "t1", "name": "read", "input": {{}}}}]}},
+                    {{"role": "user", "content": [{{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}}]}},
+                    {{"role": "assistant", "content": [{{"type": "tool_use", "id": "t2", "name": "grep", "input": {{}}}}]}},
+                    {{"role": "user", "content": [{{"type": "tool_result", "tool_use_id": "t2", "content": "ok"}}]}},
+                    {{"role": "system", "content": "<total_tokens>1000</total_tokens>"}}
+                ]
+            }}"#
+        );
+        let body = parse_json(&raw).expect("valid json");
+        assert!(is_degenerate_multiturn_agent(Some(&body), None));
+        assert!(refusal_prompt_signature_strict(Some(&body), None).is_none());
+        // Default path stays active until client 400 retry loops are eliminated.
+        assert!(refusal_prompt_signature(Some(&body), None).is_some());
+    }
+
+    #[test]
+    fn single_turn_long_prompt_still_generates_minhash_signature() {
+        let long_prompt =
+            "Explain how database write-ahead logging recovers after a crash. ".repeat(20);
+        let raw = format!(
+            r#"{{
+                "model": "claude-sonnet-4-6",
+                "messages": [
+                    {{"role": "user", "content": "{long_prompt}"}}
+                ]
+            }}"#
+        );
+        let body = parse_json(&raw).expect("valid json");
+        assert!(!is_degenerate_multiturn_agent(Some(&body), None));
+        assert!(refusal_prompt_signature_strict(Some(&body), None).is_some());
+    }
 }

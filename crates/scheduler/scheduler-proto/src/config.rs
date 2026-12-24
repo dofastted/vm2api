@@ -104,6 +104,10 @@ fn default_session_ttl_seconds() -> u64 {
     86_400 // 24 hours
 }
 
+pub fn default_session_busy_wait_ms() -> u64 {
+    5_000 // 5s safe wait before spilling across accounts
+}
+
 fn default_unbound_idle_first_window_seconds() -> u64 {
     300 // 5 minutes
 }
@@ -723,10 +727,10 @@ pub struct PoolConfig {
     pub session_sticky_enabled: bool,
     #[serde(default = "default_session_ttl_seconds")]
     pub session_ttl_seconds: u64,
-    /// Locked D2 default: 0ms (spill immediately, no waiting).
-    #[serde(default)]
+    /// Safe default: 5000ms wait before spilling to another account.
+    #[serde(default = "default_session_busy_wait_ms")]
     pub session_busy_wait_ms: u64,
-    /// Locked D2 default: SpillImmediately.
+    /// Safe default: WaitThenSpill (avoids instant cross-pool session diffusion).
     #[serde(default)]
     pub session_overflow_policy: SessionOverflowPolicy,
     /// Claude VM history admission. An absent override inherits routing.pool.
@@ -811,8 +815,8 @@ impl Default for PoolConfig {
             machine_ttl_seconds: default_machine_ttl_seconds(),
             session_sticky_enabled: true,
             session_ttl_seconds: default_session_ttl_seconds(),
-            session_busy_wait_ms: 0,
-            session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
+            session_busy_wait_ms: default_session_busy_wait_ms(),
+            session_overflow_policy: SessionOverflowPolicy::WaitThenSpill,
             reject_foreign_session: None,
             unbound_idle_first_window_seconds: default_unbound_idle_first_window_seconds(),
             system_prompt_mode: default_pool_prompt_mode(),
@@ -860,6 +864,9 @@ pub struct NodeCapacityConfig {
     pub max_subagents_per_session: Option<u32>,
     #[serde(default)]
     pub max_rpm: Option<u32>,
+    /// Requests that sessions returning to this node may run above its limits.
+    #[serde(default)]
+    pub sticky_overflow: u32,
 }
 
 impl Default for NodeCapacityConfig {
@@ -870,6 +877,7 @@ impl Default for NodeCapacityConfig {
             max_primary_sessions: None,
             max_subagents_per_session: None,
             max_rpm: None,
+            sticky_overflow: 0,
         }
     }
 }

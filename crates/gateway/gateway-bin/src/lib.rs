@@ -15,7 +15,7 @@ pub mod foreign_load;
 pub mod google_ai_plan_routes;
 pub mod handover;
 pub mod image_transport;
-pub mod node_supervisor;
+mod native_redaction;
 pub mod p2_routes;
 pub mod proxy;
 pub mod route_manifest;
@@ -31,7 +31,6 @@ pub use control_plane::*;
 pub use decompress::*;
 pub use google_ai_plan_routes::*;
 pub use handover::*;
-pub use node_supervisor::*;
 pub use p2_routes::*;
 pub use proxy::*;
 pub use route_manifest::{OwnerConfig, RouteClass, RouteManifest, RouteOwnership};
@@ -44,8 +43,6 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
-    use axum::routing::{get, post};
-    use axum::{Json, Router};
     use bytes::Bytes;
     use compact_str::CompactString;
     use futures_util::stream;
@@ -100,12 +97,9 @@ mod tests {
         );
     }
     use std::convert::Infallible;
-    use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
     use tower::ServiceExt;
 
     struct CountingInvalidator(AtomicUsize);
@@ -187,53 +181,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gateway_healthz_telemetry_and_streaming_http_proxy_work_end_to_end() {
-        // Start a mock hosted Node HTTP/SSE backend
-        let mock_node = Router::new()
-            .route(
-                "/api/panel/ping",
-                get(|| async { Json(json!({ "from": "node", "ok": true })) }),
-            )
-            .route(
-                "/v1/messages",
-                post(|headers: HeaderMap, body: Bytes| async move {
-                    let key = headers
-                        .get("x-api-key")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_owned();
-                    let echoed = String::from_utf8_lossy(&body).into_owned();
-                    let chunks = vec![
-                        Ok::<Bytes, Infallible>(Bytes::from(format!(
-                            "event: ping\ndata: {{\"key\":\"{key}\"}}\n\n"
-                        ))),
-                        Ok::<Bytes, Infallible>(Bytes::from(format!(
-                            "event: echo\ndata: {echoed}\n\n"
-                        ))),
-                    ];
-                    (
-                        StatusCode::OK,
-                        [(
-                            header::CONTENT_TYPE,
-                            HeaderValue::from_static("text/event-stream"),
-                        )],
-                        Body::from_stream(stream::iter(chunks)),
-                    )
-                }),
-            );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let node_addr = listener.local_addr().unwrap();
-        let server_task = tokio::spawn(async move {
-            let _ = axum::serve(listener, mock_node).await;
-        });
-
+    async fn gateway_healthz_telemetry_and_unanswered_routes_work_end_to_end() {
         let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-        let state = GatewayHttpState::new(
-            Arc::clone(&handover),
-            DataplaneMode::Off,
-            node_addr.to_string(),
-            None,
-        );
+        let state = GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::Off, None);
         let app = build_gateway_router(state);
 
         // 1. /healthz leader + HEAD
@@ -253,7 +203,7 @@ mod tests {
         assert_eq!(body["ok"], true);
         assert!(body.get("role").is_none());
 
-        // 2. Telemetry path short-circuit (never hits mock Node)
+        // 2. Telemetry path short-circuit
         let resp = app
             .clone()
             .oneshot(
@@ -270,49 +220,27 @@ mod tests {
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(body["metrics_logging_enabled"], true);
 
-        // 3. Unmatched panel route proxies transparently to Node
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/panel/ping")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body: Value =
-            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-        assert_eq!(body["from"], "node");
-
-        // 4. mode=off POST /v1/messages streams SSE back transparently
-        let raw_payload = r#"{"model":"claude-sonnet-4-6","stream":true}"#;
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/v1/messages")
-                    .header("x-api-key", "sk-test-123")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(raw_payload))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let sse_text = String::from_utf8(
-            resp.into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes()
-                .to_vec(),
-        )
-        .unwrap();
-        assert!(sse_text.contains("sk-test-123"));
-        assert!(sse_text.contains(raw_payload));
+        // 3. A panel route no Rust handler answers, and a `mode=off` message, are both 404
+        for request in [
+            Request::builder()
+                .uri("/api/panel/ping")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/messages")
+                .header("x-api-key", "sk-test-123")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"claude-sonnet-4-6","stream":true}"#))
+                .unwrap(),
+        ] {
+            let resp = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+            let body: Value =
+                serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(body["error"]["code"], "not_found");
+        }
 
         // 5. Standby mode returns role=standby on /healthz and 429/503 on traffic
         handover.set_role(GatewayRole::Standby);
@@ -341,102 +269,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
-
-        server_task.abort();
-    }
-
-    #[tokio::test]
-    async fn gateway_websocket_upgrade_proxy_tunnels_bidirectionally() {
-        // Minimal raw TCP mock WebSocket upgrade echo server
-        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let ws_addr = ws_listener.local_addr().unwrap();
-        let ws_task = tokio::spawn(async move {
-            if let Ok((mut sock, _)) = ws_listener.accept().await {
-                let mut req_buf = [0u8; 1024];
-                let _ = sock.read(&mut req_buf).await;
-                let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy==\r\n\r\n";
-                let _ = sock.write_all(resp.as_bytes()).await;
-                let mut frame = [0u8; 64];
-                if let Ok(n) = sock.read(&mut frame).await {
-                    let _ = sock.write_all(&frame[..n]).await;
-                }
-            }
-        });
-
-        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let gw_addr = gw_listener.local_addr().unwrap();
-        let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-        let state = GatewayHttpState::new(handover, DataplaneMode::Off, ws_addr.to_string(), None);
-        let app = build_gateway_router(state);
-        let gw_task = tokio::spawn(async move {
-            let _ = axum::serve(gw_listener, app).await;
-        });
-
-        let mut client = tokio::net::TcpStream::connect(gw_addr).await.unwrap();
-        let handshake = "GET /api/panel/ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
-        client.write_all(handshake.as_bytes()).await.unwrap();
-
-        let mut resp_buf = vec![0u8; 512];
-        let n = client.read(&mut resp_buf).await.unwrap();
-        let resp_str = String::from_utf8_lossy(&resp_buf[..n]);
-        assert!(resp_str.starts_with("HTTP/1.1 101"), "got: {resp_str}");
-
-        client.write_all(b"ping-ws-tunnel").await.unwrap();
-        let mut echo = [0u8; 14];
-        client.read_exact(&mut echo).await.unwrap();
-        assert_eq!(&echo, b"ping-ws-tunnel");
-
-        gw_task.abort();
-        ws_task.abort();
-    }
-
-    #[tokio::test]
-    async fn gateway_http_proxy_preserves_client_host_header() {
-        let seen_host = Arc::new(tokio::sync::Mutex::new(None::<String>));
-        let seen_host_clone = Arc::clone(&seen_host);
-        let upstream_app = axum::Router::new().fallback(move |req: axum::extract::Request| {
-            let seen = Arc::clone(&seen_host_clone);
-            async move {
-                let host = req
-                    .headers()
-                    .get(http::header::HOST)
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_owned);
-                *seen.lock().await = host;
-                (StatusCode::OK, "ok")
-            }
-        });
-        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let up_addr = up_listener.local_addr().unwrap();
-        let up_task = tokio::spawn(async move {
-            let _ = axum::serve(up_listener, upstream_app).await;
-        });
-
-        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let gw_addr = gw_listener.local_addr().unwrap();
-        let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-        let state = GatewayHttpState::new(handover, DataplaneMode::Off, up_addr.to_string(), None);
-        let app = build_gateway_router(state);
-        let gw_task = tokio::spawn(async move {
-            let _ = axum::serve(gw_listener, app).await;
-        });
-
-        let mut client = tokio::net::TcpStream::connect(gw_addr).await.unwrap();
-        let raw_req = "POST /api/panel/crag-subscription/redeem HTTP/1.1\r\nHost: panel.example.com:8787\r\nOrigin: http://panel.example.com:8787\r\nSec-Fetch-Site: same-origin\r\nContent-Length: 2\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}";
-        client.write_all(raw_req.as_bytes()).await.unwrap();
-
-        let mut resp_buf = Vec::new();
-        client.read_to_end(&mut resp_buf).await.unwrap();
-        let resp_str = String::from_utf8_lossy(&resp_buf);
-        assert!(resp_str.starts_with("HTTP/1.1 200"), "got: {resp_str}");
-        assert_eq!(
-            seen_host.lock().await.as_deref(),
-            Some("panel.example.com:8787"),
-            "proxied panel requests must preserve client Host header for sameOriginPost checks"
-        );
-
-        gw_task.abort();
-        up_task.abort();
     }
 
     #[cfg(unix)]
@@ -586,33 +418,6 @@ mod tests {
         assert_eq!(resolve_worker_threads_from_raw(None, 0), MIN_WORKER_THREADS);
     }
 
-    #[test]
-    fn path_override_blank_or_absent_falls_back_to_the_default() {
-        let default = || PathBuf::from("/opt/vm2api/legacy/node/src/server.mjs");
-        assert_eq!(
-            resolve_path_override_from_raw(None, default),
-            PathBuf::from("/opt/vm2api/legacy/node/src/server.mjs")
-        );
-        assert_eq!(
-            resolve_path_override_from_raw(Some(""), default),
-            PathBuf::from("/opt/vm2api/legacy/node/src/server.mjs")
-        );
-        assert_eq!(
-            resolve_path_override_from_raw(Some("   "), default),
-            PathBuf::from("/opt/vm2api/legacy/node/src/server.mjs")
-        );
-    }
-
-    #[test]
-    fn path_override_non_blank_wins_verbatim_and_skips_the_default() {
-        let unused =
-            || -> PathBuf { panic!("default must not be evaluated when an override is set") };
-        assert_eq!(
-            resolve_path_override_from_raw(Some("/srv/node/server.mjs"), unused),
-            PathBuf::from("/srv/node/server.mjs")
-        );
-    }
-
     #[tokio::test]
     async fn internal_gateway_stats_enforces_token_and_reports_runtime_fields() {
         let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
@@ -625,13 +430,8 @@ mod tests {
             worker_threads: 8,
             background_tasks: Arc::new(vec!["billing_flusher", "pg_notify_listener"]),
         };
-        let state = GatewayHttpState::new(
-            Arc::clone(&handover),
-            DataplaneMode::Anthropic,
-            "127.0.0.1:8788",
-            None,
-        )
-        .with_internal_stats("tok_stats_secret", collector);
+        let state = GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::Anthropic, None)
+            .with_internal_stats("tok_stats_secret", collector);
         let app = build_gateway_router(state);
 
         // Missing token -> 401
@@ -1000,22 +800,10 @@ mod tests {
         )
         .with_sync_global(false);
 
-        // Verify `resolve_effective_crag_spec_path` propagates file-backed path.
-        let cfg = GatewayConfig::default();
-        assert_eq!(
-            resolve_effective_crag_spec_path(&cfg, Some(&registry)),
-            Some(override_path.clone())
-        );
-
         let token = "gw_reload_secret_999".to_owned();
         let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-        let http_state = GatewayHttpState::new(
-            Arc::clone(&handover),
-            DataplaneMode::Off,
-            "127.0.0.1:8788",
-            None,
-        )
-        .with_spec_reload(token.clone(), coord.clone());
+        let http_state = GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::Off, None)
+            .with_spec_reload(token.clone(), coord.clone());
         let app = build_gateway_router(http_state);
 
         // 1. Unauthorized POST -> 401
@@ -1281,11 +1069,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn readonly_models_usage_count_tokens_and_unified_node_fallback_preserve_rpm_budget() {
+    async fn readonly_models_usage_count_tokens_and_unified_disabled_platform_preserve_rpm_budget()
+    {
         use crate::config::DataplanePlatforms;
         use async_trait::async_trait;
-        use axum::Router;
-        use axum::routing::post;
         use gateway_store::{
             ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit, RpmCheckResult,
             RpmReservation, StoreError,
@@ -1420,53 +1207,25 @@ mod tests {
         let mut dp = runtime.dataplane.clone();
         dp.auth_store = Arc::clone(&auth_store);
 
-        // Mock hosted Node server verifying RPM is 0 when `FallbackToNode` hands off the request.
-        let auth_for_node = Arc::clone(&auth_store);
-        let node_app = Router::new().route(
-            "/v1/chat/completions",
-            post(move || {
-                let auth = Arc::clone(&auth_for_node);
-                async move {
-                    let now_ms = crate::proxy::current_time_ms();
-                    let rpm_seen = auth.peek_rpm_count("ak_rpm1_all", now_ms).await;
-                    axum::Json(json!({ "via": "node-chat-fallback", "rpm_seen": rpm_seen }))
-                }
-            }),
-        );
-        let node_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let node_addr = node_listener.local_addr().unwrap();
-        let node_srv = tokio::spawn(async move {
-            let _ = axum::serve(node_listener, node_app).await;
-        });
-
         let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
         let app = build_gateway_router(
-            GatewayHttpState::new(
-                Arc::clone(&handover),
-                DataplaneMode::All,
-                node_addr.to_string(),
-                Some(dp.clone()),
-            )
-            .with_dataplane_platforms(DataplanePlatforms {
-                anthropic: true,
-                codex: true,
-                gemini: false,
-                api: false,
-            }),
+            GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::All, Some(dp.clone()))
+                .with_dataplane_platforms(DataplanePlatforms {
+                    anthropic: true,
+                    codex: true,
+                    gemini: false,
+                    api: false,
+                }),
         );
         let app_codex_off = build_gateway_router(
-            GatewayHttpState::new(
-                handover,
-                DataplaneMode::All,
-                node_addr.to_string(),
-                Some(dp),
-            )
-            .with_dataplane_platforms(DataplanePlatforms {
-                anthropic: true,
-                codex: false,
-                gemini: true,
-                api: false,
-            }),
+            GatewayHttpState::new(handover, DataplaneMode::All, Some(dp)).with_dataplane_platforms(
+                DataplanePlatforms {
+                    anthropic: true,
+                    codex: false,
+                    gemini: true,
+                    api: false,
+                },
+            ),
         );
 
         // 1. Repeated read-only & count_tokens calls must consume 0 RPM on an `rpm=1` key.
@@ -1529,7 +1288,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            // `gemini=false` falls back to Node, or returns 200 when enabled; either way 0 RPM burned.
+            // `gemini=false` answers 404, or returns 200 when enabled; either way 0 RPM burned.
             assert_ne!(r_gem_ct.status(), StatusCode::TOO_MANY_REQUESTS);
 
             let r_ct_default = app
@@ -1588,7 +1347,7 @@ mod tests {
         assert_eq!(mm_json["error"]["code"], "key_group_mismatch");
 
         // 2b. Unified HTTP `FallbackToNode` (`codex-auto-review` -> `gpt-6-luna` inside
-        //     `execute_unified` with `codex=false`) must roll back RPM before proxying to Node.
+        //     `execute_unified` with `codex=false`) must roll back RPM before answering 404.
         let r_fb = app_codex_off
             .oneshot(
                 http::Request::builder()
@@ -1603,11 +1362,12 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(r_fb.status(), StatusCode::OK);
+        assert_eq!(r_fb.status(), StatusCode::NOT_FOUND);
         let fb_json: Value =
             serde_json::from_slice(&r_fb.into_body().collect().await.unwrap().to_bytes()).unwrap();
-        assert_eq!(fb_json["via"], "node-chat-fallback");
-        assert_eq!(fb_json["rpm_seen"], 0);
+        assert_eq!(fb_json["error"]["code"], "not_found");
+        let now_ms = crate::proxy::current_time_ms();
+        assert_eq!(auth_store.peek_rpm_count("ak_rpm1_all", now_ms).await, 0);
 
         // 3. Once the `rpm=1` slot is actually consumed, read-only & count_tokens routes enforce
         //    `429 api_key_rate_limit` + `Retry-After` (matching Node `canAcceptAsync`).
@@ -1647,7 +1407,6 @@ mod tests {
             assert_eq!(body["error"]["code"], "api_key_rate_limit");
         }
 
-        node_srv.abort();
         runtime
             .stop_background_jobs_graceful(Duration::from_secs(2))
             .await;
@@ -1790,7 +1549,6 @@ mod tests {
             GatewayHttpState::new(
                 Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
                 DataplaneMode::All,
-                "127.0.0.1:9",
                 Some(dp.clone()),
             )
             .with_dataplane_platforms(DataplanePlatforms {
@@ -1986,26 +1744,17 @@ mod tests {
             assert_eq!(json["error"]["request_id"], "rid-entry-point", "{uri}");
         }
 
-        // 6. Responses streamed back from hosted Node stay exactly as Node produced them: Node owns
-        //    its response ids, so Rust adds neither a header nor an `error.request_id` of its own.
-        //    (This Node answers without `x-request-id`, which is what tells "untouched" apart from
-        //    "stamped with a Rust id".)
-        let node_app = Router::new().fallback(|| async {
-            (
-                StatusCode::BAD_REQUEST,
-                axum::Json(json!({ "error": { "type": "node_error", "message": "from node" } })),
-            )
-        });
-        let node_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let node_addr = node_listener.local_addr().unwrap();
-        let node_srv = tokio::spawn(async move {
-            let _ = axum::serve(node_listener, node_app).await;
-        });
+        // 6. The fallback 404 stays unstamped: Rust adds neither an `x-request-id` header nor an
+        //    `error.request_id` to it.
+        let not_found = json!({ "error": {
+            "type": "not_found_error",
+            "code": "not_found",
+            "message": "Route not found",
+        } });
         let app_fallback = build_gateway_router(
             GatewayHttpState::new(
                 Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
                 DataplaneMode::All,
-                node_addr.to_string(),
                 Some(dp.clone()),
             )
             .with_dataplane_platforms(DataplanePlatforms {
@@ -2048,25 +1797,20 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
             assert!(resp.headers().get("x-request-id").is_none(), "{uri}");
             let json: Value =
                 serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
                     .unwrap();
-            assert_eq!(
-                json,
-                json!({ "error": { "type": "node_error", "message": "from node" } }),
-                "{uri}"
-            );
+            assert_eq!(json, not_found, "{uri}");
         }
 
         // `/v1/images/*` only reaches the handler when codex or gemini is on; with Gemini off, a
-        // Gemini image model falls back to Node from inside `handle_images_inner`.
+        // Gemini image model is a 404 from inside `handle_images_inner`.
         let app_images = build_gateway_router(
             GatewayHttpState::new(
                 Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
                 DataplaneMode::All,
-                node_addr.to_string(),
                 Some(dp.clone()),
             )
             .with_dataplane_platforms(DataplanePlatforms {
@@ -2090,15 +1834,11 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         assert!(resp.headers().get("x-request-id").is_none());
         let json: Value =
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-        assert_eq!(
-            json,
-            json!({ "error": { "type": "node_error", "message": "from node" } })
-        );
-        node_srv.abort();
+        assert_eq!(json, not_found);
 
         runtime
             .stop_background_jobs_graceful(Duration::from_secs(2))
@@ -2136,7 +1876,7 @@ mod tests {
 
     #[tokio::test]
     async fn stamp_dataplane_response_buffers_only_small_sized_json_errors() {
-        use crate::proxy::{mark_node_proxied, stamp_dataplane_response};
+        use crate::proxy::{mark_unstamped, stamp_dataplane_response};
         use axum::response::Response;
         use gateway_ir::WireProtocol;
         use std::pin::Pin;
@@ -2284,8 +2024,8 @@ mod tests {
         assert_eq!(rid(&r), Some("rid-8"));
         assert!(r.headers().get("content-length").is_none());
 
-        // Responses proxied from hosted Node are left untouched.
-        let r = stamp_dataplane_response(mark_node_proxied(sized(500, &ok)), proto, "rid-9").await;
+        // Fallback answers are left untouched.
+        let r = stamp_dataplane_response(mark_unstamped(sized(500, &ok)), proto, "rid-9").await;
         assert_eq!(rid(&r), None);
         assert_eq!(body_json(r).await, ok);
     }

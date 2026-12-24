@@ -31,7 +31,7 @@ export function SeatCells({
   return (
     <div
       role='img'
-      aria-label={`会话占位 ${u}/${cap}`}
+      aria-label={`会话占位 ${Math.max(0, Number(used) || 0)}/${cap}`}
       className={cn('flex flex-wrap gap-[3px]', className)}
     >
       {Array.from({ length: cap }, (_, i) => {

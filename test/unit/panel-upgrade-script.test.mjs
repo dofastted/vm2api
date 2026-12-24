@@ -21,12 +21,17 @@ const recorded = [...args, '--compose-file-env', process.env.COMPOSE_FILE || '']
 if (process.env.DOCKER_DEFAULT_PLATFORM) {
   recorded.push('--docker-default-platform', process.env.DOCKER_DEFAULT_PLATFORM)
 }
+if (args[0] === 'compose' && args.includes('run')) {
+  recorded.push('--run-tag', process.env.VM2API_IMAGE_TAG || '')
+}
 if (args[0] === 'compose' && args.includes('pull')) {
   recorded.push('--pull-tag', process.env.VM2API_IMAGE_TAG || '')
 }
 fs.appendFileSync(process.env.TEST_LOG, JSON.stringify(recorded) + '\n')
 if (args[0] === 'compose') {
   if (args.includes('pull') && process.env.FAIL_PULL === '1') process.exit(1)
+  // The old-Node-settings check in the target image: 78 is kin-gateway's refusal.
+  if (args.includes('run')) process.exit(Number(process.env.PREFLIGHT_EXIT || 0))
   if (args.includes('build') && process.env.STAGE_DURING_BUILD === '1') {
     fs.writeFileSync('docker-compose.build.yml', 'old compose\n')
     const r = spawnSync('git', ['add', 'docker-compose.build.yml'])
@@ -47,6 +52,20 @@ if (args[0] === 'compose') {
   const interactive = args[1] === '-i'
   const fullCmd = args.slice(interactive ? 3 : 2)
   const cmd = args.slice(interactive ? 4 : 3)
+  // FAKE_GATEWAY_CLI says which images carry the kin-gateway subcommands: the one being
+  // replaced ('before'), its replacement ('after'), 'both', or neither.
+  const upgraded = fs.readFileSync(process.env.BOOT_VERSION, 'utf8') === 'v1.2.7'
+  const hasCli = [upgraded ? 'after' : 'before', 'both'].includes(process.env.FAKE_GATEWAY_CLI)
+  if (fullCmd[0] === 'sh' && String(fullCmd[2]).includes('grep -qaF')) process.exit(hasCli ? 0 : 1)
+  if (fullCmd[0] === '/opt/vm2api/image-bin/kin-gateway') {
+    if (!hasCli) process.exit(99)
+    const [, sub, mode] = fullCmd
+    if (sub === 'upgrade-probe' && mode === 'snapshot') console.log('["vm-01"]')
+    if (sub === 'crag-os-sync' && fullCmd.includes('--check')) process.exit(process.env.CRAG_OS_UP_TO_DATE === '1' ? 0 : 1)
+    if (sub === 'update-crag' && process.env.FAIL_UPDATE_CRAG === '1') process.exit(1)
+    if (sub === 'vm-maintain' && process.env.FAIL_VM_MAINTAIN === '1') process.exit(1)
+    process.exit(0)
+  }
   if (fullCmd[0] === 'test' && fullCmd[1] === '-f' && String(fullCmd[2]).includes('update-crag.mjs')) {
     process.exit(process.env.HAS_UPDATE_CRAG === '1' ? 0 : 1)
   }
@@ -56,11 +75,15 @@ if (args[0] === 'compose') {
   if (fullCmd[0] === 'test' && fullCmd[1] === '-f' && String(fullCmd[2]).includes('vm-maintain.mjs')) {
     process.exit(process.env.HAS_VM_MAINTAIN === '1' ? 0 : 1)
   }
-  if (fullCmd[0] === 'node' && String(fullCmd.at(-1)).endsWith('/deploy/install.sh')) {
-    fs.appendFileSync(process.env.TEST_LOG, JSON.stringify(['installer-url', fullCmd.at(-1)]) + '\n')
-    if (process.env.FAIL_INSTALLER === '1') process.exit(1)
-    process.stdout.write('#!/usr/bin/env bash\n# installer ' + fullCmd.at(-1) + '\n')
-    process.exit(0)
+  // Run the real Python snippets; the installer download is pointed at the fixture server.
+  if (fullCmd[0] === 'python3') {
+    const argv = fullCmd.slice(1)
+    if (String(argv.at(-1)).endsWith('/deploy/install.sh')) {
+      fs.appendFileSync(process.env.TEST_LOG, JSON.stringify(['installer-url', argv.at(-1)]) + '\n')
+      argv[argv.length - 1] = 'http://127.0.0.1:' + process.env.PORT + '/installer?url=' + encodeURIComponent(argv.at(-1))
+    }
+    const r = spawnSync('python3', argv, { stdio: 'inherit' })
+    process.exit(r.status ?? 1)
   }
   if (fullCmd[0] === 'node' && String(fullCmd[1]).includes('update-crag.mjs')) {
     process.exit(process.env.FAIL_UPDATE_CRAG === '1' ? 1 : 0)
@@ -101,6 +124,9 @@ async function runUpgrade({
     res.setHeader('Content-Type', 'application/json')
     if (req.url === '/health') {
       res.end('{"status":"ok"}')
+    } else if (req.url.startsWith('/installer?')) {
+      if (env.FAIL_INSTALLER === '1') return res.writeHead(404).end('missing')
+      res.end('#!/usr/bin/env bash\n# installer ' + new URL(req.url, 'http://fixture').searchParams.get('url') + '\n')
     } else if (req.url === '/api/panel/version' && req.headers.authorization === 'Bearer test-key') {
       res.end(JSON.stringify({ ok: true, data: { current_tag: fs.readFileSync(bootVersion, 'utf8') } }))
     } else if (req.url === '/api/panel/vms' && req.headers.authorization === 'Bearer test-key') {
@@ -314,6 +340,26 @@ test('source upgrade builds the backend, preserves overrides, recreates it, and 
   assert.match(result.stdout, /restarted and verified at v1\.2\.7/)
   assert.match(result.env, /VM2API_ADMIN_PASSWORD=keep-me/)
   assert.equal(result.routing, 'operator config\n', 'release checkout must preserve live routing config')
+})
+
+test('old Node settings stop an upgrade before the control plane or .env changes', async () => {
+  for (const source of [false, true]) {
+    const result = await runUpgrade({ source, env: { PREFLIGHT_EXIT: '78' } })
+    assert.equal(result.code, 78, `source=${source}: ${result.stderr}`)
+    assert.ok(result.calls.some((args) => args.includes('run')))
+    assert.ok(!result.calls.some((args) => args.includes('up')))
+    assert.match(result.env, /VM2API_IMAGE_TAG=v1\.2\.6\n/)
+    assert.equal(result.version, '1.2.6\n')
+    if (source) assert.equal(result.head, 'production')
+  }
+})
+
+test('the Node check runs in the target image and its own failure does not block', async () => {
+  const result = await runUpgrade({ source: false, env: { PREFLIGHT_EXIT: '1' } })
+  assert.equal(result.code, 0, result.stderr)
+  const run = result.calls.find((args) => args.includes('run'))
+  assert.equal(run[run.indexOf('--run-tag') + 1], 'v1.2.7')
+  assert.ok(result.calls.some((args) => args.includes('up')))
 })
 
 test('failed backend build never replaces the running control plane', async () => {
@@ -809,4 +855,46 @@ test('panel-upgrade.sh checks and syncs crag-debian13 OS assets on amd64 when mi
   assert.equal(arm64Run.code, 0, arm64Run.stderr)
   const arm64Calls = arm64Run.calls.filter((args) => args.some((part) => String(part).includes('fetch-payload.mjs')))
   assert.equal(arm64Calls.length, 0)
+})
+
+const CLI = '/opt/vm2api/image-bin/kin-gateway'
+const cliCalls = (result) =>
+  result.calls.filter((args) => args[0] === 'exec' && args[2] === CLI).map((args) => args.slice(3, args.indexOf('--compose-file-env')))
+const mjsCalls = (result) =>
+  result.calls.filter((args) => args[0] === 'exec' && args[2] === 'node' && String(args[3]).endsWith('.mjs'))
+
+const ALL_HELPERS = { HAS_UPDATE_CRAG: '1', HAS_FETCH_PAYLOAD: '1', HAS_VM_MAINTAIN: '1' }
+
+test('upgrading to an image with the subcommands probes the old one with Node and the new one with kin-gateway', async () => {
+  const result = await runUpgrade({ source: false, env: { ...ALL_HELPERS, FAKE_GATEWAY_CLI: 'after' } })
+  assert.equal(result.code, 0, result.stderr)
+  assert.ok(result.calls.some((args) => args[2] === 'node' && args.includes('snapshot')))
+  assert.deepEqual(cliCalls(result), [
+    ['upgrade-probe', 'verify', 'v1.2.7', '["vm-01"]'],
+    ['crag-os-sync', '--dest=/opt/vm2api', '--manifest=/opt/vm2api/deploy/payload.json', '--if-pinned', '--check'],
+    ['crag-os-sync', '--dest=/opt/vm2api', '--manifest=/opt/vm2api/deploy/payload.json', '--if-pinned'],
+    ['update-crag', '/opt/vm2api'],
+    ['fleet-services'],
+    ['vm-maintain', '/opt/vm2api', '--apply', '--components=inventory,config,disk,runtime,circuit'],
+  ])
+  assert.deepEqual(mjsCalls(result), [])
+})
+
+test('an up-to-date image is snapshotted through kin-gateway, and its failures keep their meaning', async () => {
+  const result = await runUpgrade({
+    source: false,
+    env: { FAKE_GATEWAY_CLI: 'both', CRAG_OS_UP_TO_DATE: '1', FAIL_UPDATE_CRAG: '1', FAIL_VM_MAINTAIN: '1' },
+  })
+  assert.deepEqual(cliCalls(result)[0], ['upgrade-probe', 'snapshot', 'v1.2.7'])
+  assert.equal(result.code, 1)
+  assert.match(result.stderr, /WARNING: CRAG\/Claude Code slot sync reported an error/)
+  assert.match(result.stderr, /VM maintenance\/disk remediation failed/)
+})
+
+test('downgrading to an image without the subcommands verifies it with Node again', async () => {
+  const result = await runUpgrade({ source: false, env: { ...ALL_HELPERS, FAKE_GATEWAY_CLI: 'before' } })
+  assert.equal(result.code, 0, result.stderr)
+  assert.deepEqual(cliCalls(result), [['upgrade-probe', 'snapshot', 'v1.2.7']])
+  assert.ok(result.calls.some((args) => args[2] === 'node' && args.includes('verify') && args.includes('["vm-01"]')))
+  assert.equal(mjsCalls(result).filter((args) => args.includes('/opt/vm2api/legacy/scripts/fleet-services.mjs')).length, 1)
 })

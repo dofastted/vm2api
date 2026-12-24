@@ -128,18 +128,19 @@ pnpm -C web build
 ## 验证
 
 ```bash
-npm run test:ci           # 后端 13 套核心单测
-npm test                  # 后端全量单测 + npm run test:go（worker）
-pnpm -C web test:ci       # 前端 9 套核心单测
+npm run test:repo         # test/unit：脚本、契约、镜像与 Python 宿主
+npm run test:contracts    # 契约与归属门禁
+npm run test:rust         # Rust 工作区单测
+npm run test:go           # worker/
+pnpm -C web test:ci       # 前端核心单测
 npm run test:web          # 前端全量单测（要先 pnpm -C web install）
-node --check src/server.mjs
 ```
 
-CI（[`.github/workflows/test.yml`](../.github/workflows/test.yml)）在 `dev` push 与向 `dev`/`main` 的 PR 上运行，也可手动触发，包含 `changes`、`ci` 及按需 `arm64-native-cli` 三个 job：Node 格式与语法、`worker/` / `api-kernel/` / `redact/` 的 gofmt 与测试、Rust `scheduler/` 的 fmt / clippy / test、Node 核心集（13 套）/ 全量单测、web 核心集（9 套）/ 全量单测与构建、以及按改动或 `full=true` 触发的 payload 校验。CI 不做真链路 e2e 或历史升级回归。PR 的 run 会先合入 base 分支的最新提交（GitHub 的 `refs/pull/<n>/merge` 停在 PR 最后一次 push 时的 base，重跑也沿用），所以重跑即对着当前目标分支；`dev` 的 `ci` 由红转绿时，`.github/workflows/pr-rerun.yml` 自动重跑最近一次 `ci` 失败的 open PR（非草稿、无冲突），也可手动触发。
+CI（[`.github/workflows/test.yml`](../.github/workflows/test.yml)）在 `dev` push 与向 `dev`/`main` 的 PR 上运行，也可手动触发。它按改动目录选择任务：脚本语法检查、契约门禁和 `test/unit/`；`worker/` 的 gofmt 与测试；Rust 的 fmt / clippy / test 和 `kin-gateway` 路由归属探测；前端测试、类型检查与构建；打包相关改动才校验 payload。CI 不做真链路 e2e 或历史升级回归。PR 的 run 会先合入 base 分支的最新提交（GitHub 的 `refs/pull/<n>/merge` 停在 PR 最后一次 push 时的 base，重跑也沿用），所以重跑即对着当前目标分支；`dev` 的 `ci` 由红转绿时，`.github/workflows/pr-rerun.yml` 自动重跑最近一次 `ci` 失败的 open PR（非草稿、无冲突），也可手动触发。
 
 ## 升级一台已部署的机
 
-生产环境推荐使用 `deploy/install.sh upgrade`（同时覆盖控制面、Gemini 宿主、CRAG 默认更新 `update-crag.mjs` 与 `wrap-cli` 同步）或面板一键更新（`scripts/panel-upgrade.sh` 重建控制面后调用无参 `scripts/fleet-services.mjs` 同步 `wrap-cli` 与 telemetry 并运行 `scripts/vm-maintain.mjs`；升级 CRAG 请通过面板 `/wrap` 或 `deploy/install.sh crag-update`）。详细步骤与注意事项见 [DEPLOY.md](DEPLOY.md)。
+生产环境推荐使用 `deploy/install.sh upgrade`（同时覆盖控制面、Gemini 宿主、CRAG 默认更新 `kin-gateway update-crag` 与 `wrap-cli` 同步）或面板一键更新（`scripts/panel-upgrade.sh` 重建控制面后调用无参 `kin-gateway fleet-services` 同步 `wrap-cli` 与 telemetry 并运行 `kin-gateway vm-maintain`；升级 CRAG 请通过面板 `/wrap` 或 `deploy/install.sh crag-update`）。详细步骤与注意事项见 [DEPLOY.md](DEPLOY.md)。
 
 **Compose（通用）**
 

@@ -50,7 +50,7 @@ use vm2_review::jev::alert::FailureWatch;
 use vm2_review::jev::builtins::JevBuiltins;
 use vm2_review::jev::client::{AbortSignal, ClientOptions, JevClient, SystemClock};
 use vm2_review::jev::http::{JudgeTransport, ReqwestTransport};
-use vm2_risk::gate::{RememberRefusal, RequestView, remember_refusal};
+use vm2_risk::gate::{RememberRefusal, RememberRefusalOutcome, RequestView, remember_refusal};
 use vm2_risk::index::{LoadRetry, RiskIndex, load_at_start};
 use vm2_risk::policy::{
     REFUSAL_DEVICE_BLOCK_SETTING, REFUSAL_GUARD_SETTING, REFUSAL_SESSION_BLOCK_SETTING,
@@ -162,6 +162,22 @@ pub struct ClaudeAdmissionCheck<'a> {
     pub is_count_tokens: bool,
     pub panel_diagnostics: bool,
     pub request_id: &'a str,
+}
+
+/// Reuse admission's billing/UA, persona, tool and task checks for scheduler routing.
+pub fn is_agent_progress_label_query(
+    headers: &HeaderMap,
+    body: &JsonValue,
+    verified: bool,
+) -> bool {
+    use vm2_admission::classify::{classify_allowed_claude_client, official_side_query};
+    let headers = NodeHeaders::from_header_map(headers);
+    // With client policy off, admission short-circuits and the legacy verifier
+    // may miss a beta-less label. Recheck locally; never promote client origin.
+    official_side_query(&headers, body) == "agent_progress_label"
+        && (verified
+            || classify_allowed_claude_client(&headers, body, false)
+                == Some(ClientClass::ClaudeCode))
 }
 
 /// Outcome of inbound Claude client admission (`vm2-admission`).
@@ -1380,7 +1396,7 @@ impl Vm2RiskEngine {
     pub async fn remember_upstream_refusal(
         &self,
         input: &UpstreamRefusalRememberInput<'_>,
-    ) -> Option<String> {
+    ) -> Option<RememberRefusalOutcome> {
         if input.is_auto_mode_classifier {
             return None;
         }
@@ -1421,7 +1437,7 @@ impl Vm2RiskEngine {
             },
         )
         .await;
-        outcome.disposition.and_then(|d| d.expires_at)
+        Some(outcome)
     }
 
     /// Tier-1 `refusal_guard` check (`active_cooldown_block` + `RiskIndex` device bans + exact

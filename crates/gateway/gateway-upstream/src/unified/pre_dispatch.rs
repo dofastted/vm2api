@@ -107,6 +107,13 @@ impl FailoverRunner {
         }
 
         let routing_snap = self.fleet_store().routing();
+        let vendor = super::request_vendor(
+            &ctx.endpoint_kind,
+            &facts.requested_model,
+            &ctx.api_key,
+            self.fleet_store().as_ref(),
+        );
+        let routing_snap = self.fleet_store().routing_for_vendor(routing_snap, vendor);
         let hp_cfg = HealthProbeConfig::from_routing_json(&routing_snap.raw);
         let log_cfg = resolve_request_log(&routing_snap, &ctx.headers);
         cancel_state.log_cfg = log_cfg;
@@ -207,6 +214,23 @@ impl FailoverRunner {
             }
         };
 
+        let model_family =
+            super::request_prep::bound_api_family(&ctx.api_key, self.fleet_store().as_ref())
+                .unwrap_or(model_family);
+        if ctx.endpoint_kind == InboundEndpointKind::OpenAiResponsesWs
+            && routing_snap.raw.pointer("/websocket/enabled") == Some(&Value::Bool(false))
+        {
+            let err = CanonicalStreamError {
+                code: "websocket_disabled".into(),
+                message: "Responses WebSocket is disabled for this provider".into(),
+                status: 403,
+                retryable: false,
+                is_context_length_exceeded: false,
+            };
+            return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
+            ));
+        }
         let prefer_virtual_api_pool = has_virtual_api_pool
             && (key_cat == "api"
                 || (key_cat == "all"
@@ -629,10 +653,14 @@ impl FailoverRunner {
             ));
         }
 
-        // Step 1c1d: When global `health_probe.cache_default` is enabled, short-circuit probes
+        // A disabled legacy converter must reject even a probe-shaped prompt.
+        let conversion_disabled = crate::routing_gates::is_codex_completion(ctx, model_family)
+            && routing_snap.raw["codex"]["convert"]["completions_to_codex"] == false;
+        // Step 1c1d: When the target vendor enables cached probes, short-circuit them
         // BEFORE client/protocol routing gates (`codex`, `gemini`, `client_blocked`, `claude_code_only`)
         // while preserving API key authz (`group_type`, `allowed_models`) and official-CC exclusions.
         if !panel_diagnostics
+            && !conversion_disabled
             && previous_metadata.is_none()
             && hp_cfg.cache_default.enabled
             && hp_cfg.intercept_unofficial
@@ -687,13 +715,11 @@ impl FailoverRunner {
         // `codex-restriction.mjs:11-44`, `gemini/routes.mjs:7054`).
         // Standalone Google AI Plan access point works even when CRAGGemini (`routing.gemini.enabled`) is off.
         if gemini_transport_override != Some(GeminiTransportOverride::GoogleAiPlanOnly) {
-            if let Err(err) = crate::routing_gates::evaluate_platform_routing_gates(
+            if let Err(err) = crate::routing_gates::request_gate(
+                ctx,
                 model_family,
-                &ctx.endpoint_kind,
                 origin_pool_id.as_str(),
                 panel_diagnostics,
-                &ctx.headers,
-                &ctx.raw_body,
                 &routing_snap.raw,
             ) {
                 return Ok(PreDispatchIngressOutcome::ShortCircuit(
@@ -1601,7 +1627,8 @@ impl FailoverRunner {
             message,
         }) = self.pre_dispatch().evaluate_admission(&pre_input)
         {
-            let rendered = render_risk_block(inbound_proto, http_status, &code, &message);
+            // Admission only rejects models and clients, never a stored refusal.
+            let rendered = render_risk_block(inbound_proto, http_status, &code, &message, None);
             self.record_pre_dispatch_block_log(
                 ctx,
                 facts,
@@ -1726,13 +1753,45 @@ impl FailoverRunner {
                 http_status,
                 code,
                 message,
-            } => SelectedAccountVerdict::Block {
-                rendered: render_risk_block(inbound_proto, http_status, &code, &message),
-                code,
-                message,
-                intercept: outcome.intercept,
-                labels: outcome.block_labels,
-            },
+            } => {
+                if code.as_str() == "refusal_guard" {
+                    let kind = outcome.refusal_kind.unwrap_or("unknown");
+                    let loop_key = pre_input
+                        .session_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            (!pre_input.api_key.id.is_empty())
+                                .then_some(pre_input.api_key.id.as_str())
+                        });
+                    if let Some(key) = loop_key {
+                        let now_ms = chrono::Utc::now().timestamp_millis();
+                        if let Some(hits) = record_refusal_loop_hit(key, now_ms) {
+                            tracing::warn!(
+                                target: "vm2api::risk",
+                                loop_key = %key,
+                                api_key_id = %pre_input.api_key.id,
+                                refusal_kind = kind,
+                                hits_in_10m = hits,
+                                "client retry loop amplifying refusal_guard 400; treat x-should-retry=false / x-vm2-retryable=false as non-retryable"
+                            );
+                        }
+                    }
+                }
+                SelectedAccountVerdict::Block {
+                    rendered: render_risk_block(
+                        inbound_proto,
+                        http_status,
+                        &code,
+                        &message,
+                        outcome.refusal_kind,
+                    ),
+                    code,
+                    message,
+                    intercept: outcome.intercept,
+                    labels: outcome.block_labels,
+                }
+            }
         })
     }
 
@@ -2105,6 +2164,7 @@ fn render_risk_block(
     http_status: u16,
     code: &CompactString,
     message: &str,
+    refusal_kind: Option<&'static str>,
 ) -> RenderedClientResponse {
     let mut rendered = write_error_as(
         proto,
@@ -2121,6 +2181,18 @@ fn render_risk_block(
         "refusal_guard" | "duplicate_request_blocked" | "upstream_400_replay"
     ) {
         rendered = with_no_retry_header(rendered);
+        rendered.headers.insert(
+            http::header::HeaderName::from_static("x-vm2-retryable"),
+            http::HeaderValue::from_static("false"),
+        );
+    }
+    if code.as_str() == "refusal_guard"
+        && let Some(kind) = refusal_kind
+    {
+        rendered.headers.insert(
+            http::header::HeaderName::from_static("x-vm2-refusal-kind"),
+            http::HeaderValue::from_static(kind),
+        );
     }
     if http_status == 429 {
         let retry_after = extract_429_retry_after_secs(code, message);
@@ -2217,6 +2289,44 @@ pub(super) struct UnifiedLoopPolicy<'a> {
     pub(super) turn_session: Option<String>,
 }
 
+const REFUSAL_LOOP_WINDOW_MS: i64 = 10 * 60 * 1000;
+const REFUSAL_LOOP_WARN_THRESHOLD: u32 = 10;
+const REFUSAL_LOOP_WARN_EVERY: u32 = 50;
+const REFUSAL_LOOP_MAX_ENTRIES: usize = 4096;
+
+static REFUSAL_LOOP_TRACKER: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, (i64, u32)>>,
+> = std::sync::OnceLock::new();
+
+/// Records a `refusal_guard` 400 hit for `key` in a 10-minute window.
+/// Returns `Some(hits)` when an operator loop-amplification warning should be emitted
+/// (at 10 hits, and every 50 hits thereafter).
+pub(super) fn record_refusal_loop_hit(key: &str, now_ms: i64) -> Option<u32> {
+    let mutex = REFUSAL_LOOP_TRACKER
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut map = mutex.lock().ok()?;
+    if map.len() >= REFUSAL_LOOP_MAX_ENTRIES {
+        map.retain(|_, (start_ms, _)| now_ms.saturating_sub(*start_ms) < REFUSAL_LOOP_WINDOW_MS);
+        if map.len() >= REFUSAL_LOOP_MAX_ENTRIES {
+            map.clear();
+        }
+    }
+    let entry = map.entry(key.to_owned()).or_insert((now_ms, 0));
+    if now_ms.saturating_sub(entry.0) >= REFUSAL_LOOP_WINDOW_MS {
+        entry.0 = now_ms;
+        entry.1 = 1;
+        return None;
+    }
+    entry.1 = entry.1.saturating_add(1);
+    if entry.1 == REFUSAL_LOOP_WARN_THRESHOLD
+        || (entry.1 > REFUSAL_LOOP_WARN_THRESHOLD && entry.1 % REFUSAL_LOOP_WARN_EVERY == 0)
+    {
+        Some(entry.1)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2259,5 +2369,59 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("false")
         );
+    }
+
+    /// Every wording of a stored-match kind, including the standalone ones: the header carries the
+    /// kind the gate matched and never one guessed from the text.
+    #[test]
+    fn refusal_kind_header_follows_the_match_not_the_wording() {
+        use serde_json::json;
+        use vm2_risk::copy::{RefusalMatch, refusal_guard_error};
+
+        let row =
+            |v: serde_json::Value| vm2_jscompat::json::parse(&v.to_string()).expect("row json");
+        let cases = [
+            ("exact", None, None),
+            ("similar", Some(0.97), None),
+            ("session", None, None),
+            ("session", None, Some(json!({ "reason": "jev:abuse" }))),
+            ("device", None, None),
+            (
+                "device",
+                None,
+                Some(json!({ "subject_kind": "session", "reason": "jev:abuse" })),
+            ),
+            ("cooldown", None, None),
+        ];
+        for (kind, score, fields) in cases {
+            let hit = RefusalMatch {
+                kind: kind.into(),
+                device_id: "dev-1".into(),
+                fingerprint: None,
+                score,
+                row: fields.map(row),
+            };
+            let error = refusal_guard_error(None, &hit);
+            let message = error.message();
+            let rendered = render_risk_block(
+                WireProtocol::Anthropic,
+                error.status,
+                &CompactString::const_new("refusal_guard"),
+                &message,
+                Some(kind),
+            );
+            assert_eq!(rendered.headers["x-vm2-refusal-kind"], kind, "{message}");
+        }
+    }
+
+    #[test]
+    fn record_refusal_loop_hit_warns_at_threshold() {
+        let key = "test-loop-session-p2";
+        let base = 1_700_000_000_000i64;
+        for i in 1..10 {
+            assert_eq!(record_refusal_loop_hit(key, base + i * 1000), None);
+        }
+        assert_eq!(record_refusal_loop_hit(key, base + 10_000), Some(10));
+        assert_eq!(record_refusal_loop_hit(key, base + 11_000), None);
     }
 }

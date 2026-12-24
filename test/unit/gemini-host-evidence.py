@@ -1177,3 +1177,96 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
         assert pull_mock.call_count == 0
         assert read_mock.call_count == 1
         assert host.environments[OAUTH]["account"]["error_kind"] == "grant_revoked"
+
+        # 6c. CragDaemonShard.sync_account_token returns False on OSError instead of raising.
+        bad_shard = impl.CragDaemonShard.__new__(impl.CragDaemonShard)
+        bad_shard._lock = impl.threading.RLock()
+        bad_shard.members = {OAUTH}
+        bad_shard.accounts_root = Path(temporary) / "missing-accounts-root"
+        bad_shard.uid = impl.os.geteuid()
+        with patch.object(
+            impl, "_open_or_create_dir_fd", side_effect=OSError("permission denied")
+        ):
+            assert bad_shard.sync_account_token(host.environments[OAUTH], b"{}") is False
+
+        # 6d. _sync_live_runtime_token_status reports (synced_any, all_ok), checks directory inode
+        #     equivalence for mounted profiles, and recycles idle workers when requested.
+        profile_root = host.directory / OAUTH / host.environments[OAUTH]["profile"]
+        profile_alias = Path(temporary) / "profile-alias-link"
+        if not profile_alias.exists():
+            profile_alias.symlink_to(profile_root)
+        lifecycle_calls = []
+        fake_shard = SimpleNamespace(
+            sync_account_token=Mock(return_value=True),
+            account_lifecycle=lambda env_id, action: lifecycle_calls.append(
+                ("shard", env_id, action)
+            ),
+        )
+        fake_session = SimpleNamespace(
+            profile=profile_alias,
+            directory=None,
+            home=None,
+            account_lifecycle=lambda env_id, action: lifecycle_calls.append(
+                ("session", env_id, action)
+            ),
+        )
+        host._account_shard_map = {OAUTH: "shard-1"}
+        host.daemon_shards = {"shard-1": fake_shard}
+        host.native_sessions = {OAUTH: fake_session}
+        with patch.object(impl, "profile_secrets", return_value=(("tok",), b"{}")):
+            assert host._sync_live_runtime_token_status(
+                host.environments[OAUTH], recycle=True
+            ) == (True, True)
+        assert ("shard", OAUTH, "recycle") in lifecycle_calls
+        assert ("session", OAUTH, "recycle") in lifecycle_calls
+
+        lifecycle_calls.clear()
+        fake_shard.sync_account_token.return_value = False
+        with patch.object(impl, "profile_secrets", return_value=(("tok",), b"{}")):
+            assert host._sync_live_runtime_token_status(
+                host.environments[OAUTH], recycle=True
+            ) == (True, False)
+        assert lifecycle_calls == []
+
+        # 6e. token_refresh_request forwards recycle=(force and recycle) and reports runtime_synced.
+        host._account_shard_map = {}
+        host.daemon_shards = {}
+        host.native_sessions = {}
+        host.environments[OAUTH]["auth_state"] = "authorized"
+        sync_calls = []
+
+        def fake_sync_status(env_arg, *, recycle=False):
+            sync_calls.append((env_arg["id"], recycle))
+            return True, False
+
+        with (
+            patch.object(
+                host,
+                "pull_models",
+                return_value={"token_refreshed": True, "id": OAUTH},
+            ),
+            patch.object(host, "_sync_live_runtime_token_status", side_effect=fake_sync_status),
+            patch.object(impl, "verify_proxy_sha256"),
+            patch.object(impl, "proxy_config"),
+        ):
+            resp_non_force = host.token_refresh_request(
+                {
+                    "id": OAUTH,
+                    "proxy_id": host.environments[OAUTH]["proxy_id"],
+                    "proxy_url": PROXY,
+                    "force": False,
+                    "recycle": True,
+                }
+            )
+            resp_force = host.token_refresh_request(
+                {
+                    "id": OAUTH,
+                    "proxy_id": host.environments[OAUTH]["proxy_id"],
+                    "proxy_url": PROXY,
+                    "force": True,
+                    "recycle": True,
+                }
+            )
+        assert resp_non_force["runtime_synced"] is False
+        assert resp_force["runtime_synced"] is False
+        assert sync_calls == [(OAUTH, False), (OAUTH, True)]

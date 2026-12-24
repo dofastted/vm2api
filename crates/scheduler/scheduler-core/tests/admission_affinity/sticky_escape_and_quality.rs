@@ -347,7 +347,7 @@ pub(crate) async fn sticky_escape_on_error_rate() {
 }
 
 /// Decision 3 (Q4 = B): a full L1 node is NOT a sticky escape. With escape enabled and a free
-/// same-tier node available, the default `SpillImmediately` policy still borrows a stand-in
+/// same-tier node available, the `SpillImmediately` policy still borrows a stand-in
 /// without waiting and without the slot-switch buffer, keeps L1 and L2 on the home node, and the
 /// session goes back home once the home node is free. The explain reports `SessionSpillBusy`, not
 /// `sticky_escape`.
@@ -358,11 +358,8 @@ pub(crate) async fn sticky_escape_concurrency_full() {
     );
     // Large enough that a buffered switch would be unmistakable in the elapsed time.
     pool.slot_switch_enqueue_buffer_ms = 500;
+    pool.session_overflow_policy = SessionOverflowPolicy::SpillImmediately;
     assert!(pool.sticky_escape_enabled);
-    assert_eq!(
-        pool.session_overflow_policy,
-        SessionOverflowPolicy::SpillImmediately
-    );
     let eng = boot_escape_engine(
         vec![pool],
         vec![

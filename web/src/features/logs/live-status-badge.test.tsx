@@ -42,6 +42,26 @@ describe('LiveStatusBadge', () => {
     )
     expect(html).toContain('已暂停')
     expect(html).not.toContain('条待插入')
+    expect(html).toContain('点击恢复实时插入')
+    expect(html).not.toContain('data-pause-reason=')
+  })
+
+  it('renders specific tooltip copy and data-pause-reason for every pauseReason', () => {
+    const cases = [
+      ['manual', '已手动暂停，点击恢复实时插入'],
+      ['multi-page', '已加载多页历史，点击回到顶部并恢复实时插入'],
+      ['scrolled', '已向下滚动浏览，点击回到顶部并恢复实时插入'],
+      ['detail', '正在查看日志详情，关闭后自动恢复'],
+      ['selection', '已选中日志文本，取消选中或点击恢复实时插入'],
+      ['focus', '键盘聚焦在日志表中，移出焦点或点击恢复实时插入'],
+    ] as const
+    for (const [reason, copy] of cases) {
+      const html = renderToStaticMarkup(
+        <LiveStatusBadge status='paused' pauseReason={reason} />
+      )
+      expect(html).toContain(`data-pause-reason="${reason}"`)
+      expect(html).toContain(copy)
+    }
   })
 
   it('appends the high-frequency suffix when live and bursting', () => {

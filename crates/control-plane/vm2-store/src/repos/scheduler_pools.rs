@@ -23,7 +23,8 @@ use tokio_postgres::types::ToSql;
 
 pub const DEFAULT_PROVIDER_SCOPE: &str = "mixed";
 pub const DEFAULT_INTRA_TIER_STRATEGY: &str = "inherit";
-pub const DEFAULT_SESSION_OVERFLOW_POLICY: &str = "spill_immediately";
+pub const DEFAULT_SESSION_BUSY_WAIT_MS: i64 = 5_000;
+pub const DEFAULT_SESSION_OVERFLOW_POLICY: &str = "wait_then_spill";
 pub const DEFAULT_SYSTEM_PROMPT_PRESET: &str = "official_full";
 pub const DEFAULT_CLIENT_SYSTEM_POLICY: &str = "prepend_pool";
 pub const DEFAULT_JEV_PROFILE: &str = "inherit_global";
@@ -740,6 +741,20 @@ impl SchedulerPoolsRepo {
 
     // ------------------------------------------------------------------ pools
 
+    /// An inherited value on a mixed pool has no single owner after migration.
+    /// A conditional update keeps explicit edits, including concurrent ones.
+    pub async fn freeze_mixed_defaults(&self, defaults: &Value) -> Result<u64> {
+        let Some(strategy) = defaults["strategy"].as_str() else {
+            return Ok(0);
+        };
+        let c = self.store.db().write().await?;
+        let count = c.execute("UPDATE scheduler_pools SET
+            intra_tier_strategy=$1, config_version=config_version+1, updated_at=$2
+            WHERE provider_scope IN ('mixed','api') AND COALESCE(lower(trim(intra_tier_strategy)), '') IN ('', 'inherit')",
+            &[&strategy, &self.store.now_iso()]).await?;
+        Ok(count)
+    }
+
     /// `listSchedulerPoolsPgAsync` / `list()`.
     pub async fn list(&self) -> Result<Vec<SchedulerPool>> {
         let c = self.store.db().heavy().await?;
@@ -868,7 +883,10 @@ impl SchedulerPoolsRepo {
             Box::new(to_i32(num("machine_ttl_seconds", 604800.0))?),
             Box::new(flag("session_sticky_enabled", true)),
             Box::new(to_i32(num("session_ttl_seconds", 86400.0))?),
-            Box::new(to_i32(num("session_busy_wait_ms", 0.0))?),
+            Box::new(to_i32(num(
+                "session_busy_wait_ms",
+                DEFAULT_SESSION_BUSY_WAIT_MS as f64,
+            ))?),
             Box::new(s(
                 "session_overflow_policy",
                 DEFAULT_SESSION_OVERFLOW_POLICY,

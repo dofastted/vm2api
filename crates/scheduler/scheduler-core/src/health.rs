@@ -1906,6 +1906,9 @@ pub fn record_healthy_recovery(
             None => grant.clone(),
         };
         // Q1 = B: the half-open probe succeeded -> the transient ban is released.
+        if st.last_success_at_ms < now_ms {
+            st.last_success_at_ms = now_ms;
+        }
         if let Some(lid) = success_lease_id {
             if st.release_transient_ban_on_probe_success(lid) {
                 cleared_active_cooldown = true;
@@ -2150,6 +2153,7 @@ mod tests {
             model_group: None,
             input_audio: false,
             model_family: ModelFamily::Claude,
+            settings_family: ModelFamily::Claude,
             quota_group: None,
             provider: Provider::Anthropic,
             node_key: node_key.clone(),
@@ -2281,6 +2285,7 @@ mod tests {
             model_group: None,
             input_audio: false,
             model_family: ModelFamily::Openai,
+            settings_family: ModelFamily::Openai,
             quota_group: None,
             provider: Provider::Openai,
             node_key: node_key.clone(),
@@ -2515,6 +2520,7 @@ mod tests {
             model_group: None,
             input_audio: false,
             model_family: ModelFamily::Claude,
+            settings_family: ModelFamily::Claude,
             quota_group: None,
             session_key: ScopedSessionKey::new("pool_1", ModelFamily::Claude, "sess_1"),
             raw_session_id: None,
@@ -2732,6 +2738,7 @@ mod tests {
             model_group: None,
             input_audio: false,
             model_family: ModelFamily::Gemini,
+            settings_family: ModelFamily::Gemini,
             quota_group: Some(CompactString::const_new("pro")),
             provider: Provider::Google,
             node_key: nk.clone(),
@@ -2874,6 +2881,7 @@ mod tests {
             model_group: Some(CompactString::const_new("carbon_group")),
             input_audio: false,
             model_family: ModelFamily::Gemini,
+            settings_family: ModelFamily::Gemini,
             quota_group: Some(CompactString::const_new("pro")),
             provider: Provider::Google,
             node_key: node_key.clone(),
@@ -3046,6 +3054,7 @@ mod tests {
             model_group: None,
             input_audio: false,
             model_family: ModelFamily::Claude,
+            settings_family: ModelFamily::Claude,
             quota_group: None,
             provider: Provider::Anthropic,
             node_key: node_key.clone(),
@@ -3332,5 +3341,35 @@ mod tests {
         ));
         assert!(node.inner.lock().schedulable);
         assert_eq!(node.inner.lock().unschedulable_reason, None);
+    }
+
+    #[test]
+    fn infer_error_class_503_keeps_generic_non_gemini_messages_as_server_5xx() {
+        let gem_sig = infer_error_class(&FailureReport {
+            http_status: 503,
+            error_class: ErrorClass::Unknown,
+            error_signature: Some("gemini_upstream_unavailable".to_owned()),
+            error_message: Some("upstream unavailable".to_owned()),
+            ..Default::default()
+        });
+        assert_eq!(gem_sig, ErrorClass::Overloaded529);
+
+        for msg in [
+            "Service temporarily unavailable",
+            "This service is experiencing high demand",
+        ] {
+            let generic = infer_error_class(&FailureReport {
+                http_status: 503,
+                error_class: ErrorClass::Unknown,
+                error_signature: None,
+                error_message: Some(msg.to_owned()),
+                ..Default::default()
+            });
+            assert_eq!(
+                generic,
+                ErrorClass::Server5xx,
+                "non-Gemini 503 message {msg:?} must stay Server5xx"
+            );
+        }
     }
 }

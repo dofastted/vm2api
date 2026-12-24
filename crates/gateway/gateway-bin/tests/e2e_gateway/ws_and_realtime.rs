@@ -48,7 +48,6 @@ pub(crate) async fn responses_ws_echoes_close_after_warmup_without_postgres() {
         // The runtime needs a pool config, but local auth and warmup need no database.
         database_url: Some("postgresql://test@127.0.0.1:1/test?sslmode=disable".to_owned()),
         pg_connect_timeout_ms: 500,
-        manage_node: false,
         ..Default::default()
     };
     fs::create_dir_all(&cfg.data_dir).unwrap();
@@ -68,7 +67,6 @@ pub(crate) async fn responses_ws_echoes_close_after_warmup_without_postgres() {
     let state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
         DataplaneMode::All,
-        "127.0.0.1:1",
         Some(dp),
     );
     let (gw_task, tcp, _) = tokio::time::timeout(
@@ -171,25 +169,6 @@ pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallb
         }
     });
 
-    // 3. Mock hosted Node `:8788` verifying smooth fallback when a platform is disabled
-    let node_fallback_hits = Arc::new(AtomicUsize::new(0));
-    let nf_hits_srv = Arc::clone(&node_fallback_hits);
-    let mock_node = Router::new().fallback(move |req: Request<Body>| {
-        let hits = Arc::clone(&nf_hits_srv);
-        async move {
-            hits.fetch_add(1, Ordering::SeqCst);
-            Json(json!({
-                "fallback": "hosted_node",
-                "path": req.uri().path(),
-            }))
-        }
-    });
-    let node_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let node_addr = node_listener.local_addr().unwrap();
-    let node_task = tokio::spawn(async move {
-        let _ = axum::serve(node_listener, mock_node).await;
-    });
-
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
     engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
 
@@ -203,7 +182,7 @@ pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallb
         pg_pool_max: 4,
         dataplane_mode: DataplaneMode::All,
         dataplane_platforms: DataplanePlatforms::all(),
-        manage_node: false,
+        external_topology: true,
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_key, "http://127.0.0.1:1").await;
@@ -310,12 +289,15 @@ pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallb
     let ws_state = GatewayHttpState::new(
         Arc::clone(&handover),
         DataplaneMode::All,
-        node_addr.to_string(),
         Some(wired.dataplane.clone()),
     )
     .with_dataplane_platforms(DataplanePlatforms::all());
-    let (gw_task, mut tcp, warmup_resp_id) =
-        open_warmed_responses_ws(ws_state.clone(), raw_key).await;
+    let (gw_task, mut tcp, warmup_resp_id) = tokio::time::timeout(
+        Duration::from_secs(5),
+        open_warmed_responses_ws(ws_state.clone(), raw_key),
+    )
+    .await
+    .expect("timed out waiting for Responses warmup");
     assert_eq!(
         codex_turn_bodies.lock().unwrap().len(),
         0,
@@ -334,12 +316,19 @@ pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallb
     .to_string();
     rfc6455_write_masked_text(&mut tcp, &turn2_msg).await;
 
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut saw_delta = false;
     let mut saw_completed = false;
     while !saw_completed {
-        let frame_txt = rfc6455_read_server_text(&mut tcp).await;
+        let frame_txt = tokio::time::timeout_at(deadline, rfc6455_read_server_text(&mut tcp))
+            .await
+            .expect("timed out waiting for WS continuation");
         assert!(!frame_txt.contains("[DONE]"));
         let v: Value = serde_json::from_str(&frame_txt).unwrap();
+        assert!(
+            !matches!(v["type"].as_str(), Some("error" | "response.failed")),
+            "WS continuation failed: {v}"
+        );
         if v["type"] == "response.output_text.delta" && v["delta"] == "WS Turn 2 OK" {
             saw_delta = true;
         }
@@ -399,12 +388,11 @@ pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallb
         "JEV-blocked request must never reach upstream slot"
     );
 
-    // C) Smooth per-platform fallback (`KIN_RUST_DATAPLANE_PLATFORMS=anthropic`) proxies Codex & Gemini to Node!
+    // C) Smooth per-platform fallback (`KIN_RUST_DATAPLANE_PLATFORMS=anthropic`) answers Codex & Gemini with 404
     let anthropic_only = DataplanePlatforms::parse_env(Some("anthropic"), DataplaneMode::Off);
     let partial_state = GatewayHttpState::new(
         Arc::clone(&handover),
         DataplaneMode::Anthropic,
-        node_addr.to_string(),
         Some(wired.dataplane.clone()),
     )
     .with_dataplane_platforms(anthropic_only);
@@ -429,19 +417,17 @@ pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallb
             )
             .await
             .unwrap();
-        assert_eq!(fb_resp.status(), StatusCode::OK);
+        assert_eq!(fb_resp.status(), StatusCode::NOT_FOUND);
         let fb_json: Value =
             serde_json::from_slice(&fb_resp.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
-        assert_eq!(fb_json["fallback"], "hosted_node");
+        assert_eq!(fb_json["error"]["code"], "not_found");
     }
-    assert_eq!(node_fallback_hits.load(Ordering::SeqCst), 2);
 
     wired.stop_background_jobs();
     gw_task.abort();
     codex_task.abort();
     jev_task.abort();
-    node_task.abort();
     drop(wired);
     pg.cleanup().await;
 }
@@ -1065,7 +1051,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         GatewayHttpState::new(
             Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
             DataplaneMode::All,
-            "127.0.0.1:1",
             Some(dp),
         )
         .with_dataplane_platforms(DataplanePlatforms::all()),
@@ -1967,7 +1952,6 @@ pub(crate) async fn responses_ws_contract_binary_1003_queue_32_interrupt_and_rep
         routing_file: routing_path,
         database_url: Some("postgresql://test@127.0.0.1:1/test?sslmode=disable".to_owned()),
         pg_connect_timeout_ms: 500,
-        manage_node: false,
         ..Default::default()
     };
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
@@ -2040,7 +2024,6 @@ pub(crate) async fn responses_ws_contract_binary_1003_queue_32_interrupt_and_rep
     let ws_state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
         DataplaneMode::All,
-        "127.0.0.1:1",
         Some(dp),
     )
     .with_dataplane_platforms(DataplanePlatforms::all());
@@ -2561,7 +2544,6 @@ pub(crate) async fn ws_responses_cancel_forwards_upstream_terminal_usage_and_bil
     let ws_state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
         DataplaneMode::All,
-        "127.0.0.1:1",
         Some(dp),
     )
     .with_dataplane_platforms(DataplanePlatforms::all());

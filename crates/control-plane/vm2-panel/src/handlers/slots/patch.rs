@@ -673,6 +673,50 @@ async fn run_patch(
     } else {
         None
     };
+    if let Some(ref p) = policy_patch_obj {
+        let target_is_zero = p
+            .get("persona_preset")
+            .and_then(JsValue::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("zero"));
+        if target_is_zero {
+            let confirmed = b.get("confirm_legacy_persona_switch") == Some(&Value::Bool(true));
+            let prev_persona = vm2_slot::kernel_config::resolve_slot_persona_preset(
+                &from_serde(&cur),
+                &from_serde(&routing),
+            );
+            let created_at_ms = vm2_slot::proxy_risk::parse_timestamp_ms(cur.get("created_at"));
+            let now_ms = vm2_jscompat::time::now_millis() as i64;
+            if let Some(check) = vm2_slot::proxy_risk::check_legacy_persona_zero_switch(
+                id,
+                created_at_ms,
+                now_ms,
+                prev_persona,
+                true,
+                confirmed,
+            ) {
+                if check.blocked {
+                    return fail(
+                        StatusCode::CONFLICT,
+                        json!({
+                            "ok": false,
+                            "error": {
+                                "type": "invalid_request_error",
+                                "code": "legacy_persona_switch_blocked",
+                                "message": check.message,
+                                "details": {
+                                    "vm_id": check.vm_id,
+                                    "age_days": check.age_days,
+                                    "previous_persona": check.previous_persona,
+                                    "target_persona": check.target_persona,
+                                    "confirm_field": "confirm_legacy_persona_switch"
+                                }
+                            }
+                        }),
+                    );
+                }
+            }
+        }
+    }
     let mut timezone_sync: Option<Map<String, Value>> = None;
     if has_tz {
         match valid_timezone(b.get("timezone")) {
@@ -766,7 +810,8 @@ async fn run_patch(
             ops.account_limits(&obj_value(&record), true, false);
         }
         if let Some(runtime) = rt {
-            if has_slots {
+            // The Codex kernel enforces the account's request limit itself.
+            if has_slots || (has_conc && is_codex) {
                 runtime.project_kernel_config(&obj_value(&record)).await;
             }
             runtime.scheduler_changed();
@@ -1235,8 +1280,10 @@ pub(crate) fn resolve_inherit(routing: &Value, vm: &Value) -> (f64, f64) {
         let p = super::summary::normalize_openai_quota_policy(path_v(routing, &["codex", "quota"]));
         return (
             number(
-                vm2_core::routing::capacity::table(routing)
-                    [vm2_core::routing::capacity::openai_key(vm)]
+                vm2_core::routing::capacity::row(
+                    routing,
+                    vm2_core::routing::capacity::openai_key(vm),
+                )
                 .get("max_concurrency"),
             ),
             number(p.get("max_rpm")).max(0.0),
@@ -1253,8 +1300,10 @@ pub(crate) fn resolve_inherit(routing: &Value, vm: &Value) -> (f64, f64) {
     let p = super::quota::resolve_tier_policy(routing.get("tiers"), tier);
     (
         number(
-            vm2_core::routing::capacity::table(routing)
-                [vm2_core::routing::capacity::claude_key(vm, None)]
+            vm2_core::routing::capacity::row(
+                routing,
+                vm2_core::routing::capacity::claude_key(vm, None),
+            )
             .get("max_concurrency"),
         ),
         number(p.get("max_rpm")),

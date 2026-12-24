@@ -281,6 +281,32 @@ pub async fn refusal_guard_snapshot(d: &P5Deps) -> vm2_store::Result<Value> {
     let dynamic_rules = load_dynamic_rules_json(d).await?;
     out.insert("dynamic_rules_count".into(), json!(dynamic_rules.len()));
     out.insert("dynamic_rules".into(), Value::Array(dynamic_rules));
+    let mut config_warnings: Vec<Value> = Vec::new();
+    let sim_enabled = out.get("similarity_enabled").and_then(Value::as_bool) != Some(false);
+    if !sim_enabled {
+        config_warnings.push(json!({
+            "code": "refusal_similarity_disabled",
+            "severity": "critical",
+            "message": "高危：refusal_similarity_enabled 已关闭，相似违规拒答将无法被本地拦截，账号可能反复命中上游风控。"
+        }));
+    }
+    let hard_rules_on = out
+        .get("risk_audit")
+        .and_then(|v| v.get("hard_rules_enabled"))
+        .and_then(Value::as_bool)
+        != Some(false);
+    if !hard_rules_on {
+        config_warnings.push(json!({
+            "code": "hard_rules_disabled",
+            "severity": "critical",
+            "message": "高危：risk_audit_policy.hard_rules_enabled 已关闭，蒸馏/违规硬规则拦截未生效。"
+        }));
+    }
+    out.insert(
+        "risk_guard_degraded".into(),
+        json!(!config_warnings.is_empty()),
+    );
+    out.insert("config_warnings".into(), Value::Array(config_warnings));
     Ok(Value::Object(out))
 }
 

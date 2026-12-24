@@ -38,7 +38,7 @@ use tower::ServiceExt;
 
 pub(crate) async fn native_gap_interactions_enforces_precommit_deadline_on_non_streaming_drip_without_cutting_committed_stream()
  {
-    use futures_util::stream;
+    use futures_util::{StreamExt, stream};
     use http_body_util::StreamBody;
     use hyper::body::Frame;
 
@@ -95,6 +95,21 @@ pub(crate) async fn native_gap_interactions_enforces_precommit_deadline_on_non_s
                                     .status(StatusCode::SERVICE_UNAVAILABLE)
                                     .header("content-type", "application/json")
                                     .body(BodyExt::boxed(StreamBody::new(drip_err)))
+                                    .unwrap(),
+                            );
+                        }
+                        if body_s.contains("silent-stream-test") {
+                            let silent = stream::once(async {
+                                Ok::<_, Infallible>(Frame::data(Bytes::from_static(
+                                    b"data: {\"event_type\":\"interaction.start\"}\n\n",
+                                )))
+                            })
+                            .chain(stream::pending());
+                            return Ok::<_, Infallible>(
+                                hyper::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "text/event-stream")
+                                    .body(BodyExt::boxed(StreamBody::new(silent)))
                                     .unwrap(),
                             );
                         }
@@ -305,7 +320,6 @@ pub(crate) async fn native_gap_interactions_enforces_precommit_deadline_on_non_s
         GatewayHttpState::new(
             Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
             DataplaneMode::Anthropic,
-            "127.0.0.1:1",
             Some(dp),
         )
         .with_dataplane_platforms(DataplanePlatforms::all())
@@ -397,6 +411,7 @@ pub(crate) async fn native_gap_interactions_enforces_precommit_deadline_on_non_s
         credential_replaced: false,
     });
     let st_resp = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
@@ -421,6 +436,35 @@ pub(crate) async fn native_gap_interactions_enforces_precommit_deadline_on_non_s
     assert!(st_text.contains("interaction.completed"), "got: {st_text}");
     assert_eq!(stream_hits.load(Ordering::SeqCst), 1);
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(engine.health().active_leases, 0);
+
+    // 4) A client that leaves while the upstream is silent frees the lease at once,
+    //    long before the 2 s idle timeout.
+    let gone = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/google-ai-plan/v1beta/interactions:createPerUserQuota")
+                .header("authorization", "Bearer sk-user-all")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gemini-4-hydrogen",
+                        "stream": true,
+                        "input": [{ "type": "user_input", "content": [{ "type": "text", "text": "silent-stream-test" }] }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gone.status(), StatusCode::OK);
+    let mut body = gone.into_body();
+    body.frame().await.unwrap().unwrap();
+    assert_eq!(engine.health().active_leases, 1);
+    drop(body);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert_eq!(engine.health().active_leases, 0);
 
     mock_srv.abort();
@@ -758,19 +802,14 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
     };
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
     let app = build_gateway_router(
-        GatewayHttpState::new(
-            Arc::clone(&handover),
-            DataplaneMode::Anthropic,
-            "127.0.0.1:1",
-            Some(dp),
-        )
-        .with_dataplane_platforms(DataplanePlatforms::all())
-        .with_runtime_meta(GatewayRuntimeMeta {
-            project_root: Some(dir.clone()),
-            data_dir: Some(data_dir),
-            base_url: Some("https://gw.example.test".to_owned()),
-            rewrite_enabled: false,
-        }),
+        GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::Anthropic, Some(dp))
+            .with_dataplane_platforms(DataplanePlatforms::all())
+            .with_runtime_meta(GatewayRuntimeMeta {
+                project_root: Some(dir.clone()),
+                data_dir: Some(data_dir),
+                base_url: Some("https://gw.example.test".to_owned()),
+                rewrite_enabled: false,
+            }),
     );
 
     // Subcase A: Concurrency permit (max_concurrency=1) is released BEFORE bounded billing wait ends,
@@ -1266,7 +1305,7 @@ pub(crate) async fn native_gap_pre_commit_deadline_bounds_slow_auth_and_slow_con
     };
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
     let app = build_gateway_router(
-        GatewayHttpState::new(handover, DataplaneMode::Anthropic, "127.0.0.1:1", Some(dp))
+        GatewayHttpState::new(handover, DataplaneMode::Anthropic, Some(dp))
             .with_dataplane_platforms(DataplanePlatforms::all())
             .with_runtime_meta(GatewayRuntimeMeta {
                 project_root: Some(dir.clone()),

@@ -1,0 +1,367 @@
+use super::SchedulerEngine;
+use crate::risk_guards::{
+    AuthDeadTiming, COLD_NODE_CANARY_DURATION_MS, COLD_NODE_IDLE_THRESHOLD_MS,
+    DEFAULT_MIN_ACTIVE_NODES_THRESHOLD, DEFAULT_SAFE_CONCURRENCY_PER_ACCOUNT,
+    classify_auth_dead_idle, compute_dynamic_key_concurrency_cap,
+};
+use compact_str::CompactString;
+use scheduler_proto::{NodeKey, NodeType, SchedulerEventKind};
+use std::collections::HashSet;
+
+impl SchedulerEngine {
+    /// Record a confirmed real upstream refusal on `node_key`.
+    /// When >= 2 refusals land within 10 minutes, automatically applies a 20~30 min
+    /// protective cooldown (`refusal_protective_cooldown`) and emits `NodeCooldown`.
+    pub fn record_node_upstream_refusal(&self, node_key: &str, now_ms: u64) -> Option<u64> {
+        let triggered = self
+            .refusal_cooldowns
+            .lock()
+            .record_refusal(node_key, now_ms)?;
+        let (until_ms, cooldown_ms, hit_count) = triggered;
+        if let Some(rt) = self.nodes.get(node_key) {
+            let mut st = rt.inner.lock();
+            if st.node_cooldown_until_ms < until_ms {
+                st.node_cooldown_until_ms = until_ms;
+                st.node_cooldown_reason =
+                    Some(CompactString::const_new("refusal_protective_cooldown"));
+                st.sync_fast(&rt.fast);
+            }
+        }
+        self.events.emit(
+            SchedulerEventKind::NodeCooldown,
+            None,
+            Some(NodeKey::from(node_key)),
+            None,
+            Some(format!(
+                "refusal_protective_cooldown hits={hit_count} duration_sec={} until_ms={until_ms}",
+                cooldown_ms / 1_000
+            )),
+        );
+        Some(until_ms)
+    }
+
+    /// Compute `idle_since_last_200_sec` and `discovery_kind` for an `auth_dead` observation.
+    pub fn classify_node_auth_dead(&self, node_key: &str, now_ms: u64) -> AuthDeadTiming {
+        let last_ok = self
+            .nodes
+            .get(node_key)
+            .map(|rt| {
+                rt.fast
+                    .last_success_at_ms
+                    .load(std::sync::atomic::Ordering::Acquire)
+            })
+            .unwrap_or(0);
+        classify_auth_dead_idle(last_ok, now_ms)
+    }
+
+    /// Seed a node's last HTTP 200 timestamp (e.g. from persisted DB state on bootstrap).
+    pub fn seed_node_last_success_ms(&self, node_key: &str, last_success_at_ms: u64) {
+        if last_success_at_ms == 0 {
+            return;
+        }
+        if let Some(rt) = self.nodes.get(node_key) {
+            let mut st = rt.inner.lock();
+            if st.last_success_at_ms < last_success_at_ms {
+                st.last_success_at_ms = last_success_at_ms;
+                st.sync_fast(&rt.fast);
+            }
+        }
+    }
+
+    /// Arm canary wakeup (`concurrency = 1` for `canary_duration_ms`, default 3 min) on every
+    /// Anthropic node that has been idle longer than `idle_threshold_ms` (default 2 h).
+    /// Call after gateway restart/bootstrap or whenever `reset_priority` changes.
+    pub fn arm_cold_node_canaries(
+        &self,
+        now_ms: u64,
+        idle_threshold_ms: u64,
+        canary_duration_ms: u64,
+    ) -> usize {
+        let threshold = if idle_threshold_ms == 0 {
+            COLD_NODE_IDLE_THRESHOLD_MS
+        } else {
+            idle_threshold_ms
+        };
+        let duration = if canary_duration_ms == 0 {
+            COLD_NODE_CANARY_DURATION_MS
+        } else {
+            canary_duration_ms
+        };
+        let snap = self.config.load();
+        let mut armed = 0usize;
+        for node_cfg in &snap.raw.nodes {
+            if node_cfg.node_type != NodeType::ClaudeVm {
+                continue;
+            }
+            if let Some(rt) = self.nodes.get(&node_cfg.node_key) {
+                let mut st = rt.inner.lock();
+                let idle_too_long = st.last_success_at_ms > 0
+                    && now_ms.saturating_sub(st.last_success_at_ms) > threshold;
+                if idle_too_long && st.schedulable && !st.permanent_unschedulable {
+                    let until = now_ms.saturating_add(duration);
+                    if st.canary_until_ms < until {
+                        st.canary_until_ms = until;
+                        st.sync_fast(&rt.fast);
+                        armed += 1;
+                    }
+                }
+            }
+        }
+        armed
+    }
+
+    /// Pause scheduling on surviving peer nodes (e.g. same `/24` subnet cascade protection).
+    /// Returns the list of node keys actually paused.
+    pub fn pause_nodes_for_subnet_cascade(
+        &self,
+        peer_node_keys: &[String],
+        reason: &str,
+        cooldown_until_ms: u64,
+    ) -> Vec<String> {
+        let mut paused = Vec::new();
+        for nk in peer_node_keys {
+            if let Some(rt) = self.nodes.get(nk.as_str()) {
+                let mut st = rt.inner.lock();
+                if st.schedulable && !st.permanent_unschedulable {
+                    if st.node_cooldown_until_ms < cooldown_until_ms {
+                        st.node_cooldown_until_ms = cooldown_until_ms;
+                        st.node_cooldown_reason = Some(CompactString::from(reason));
+                        st.sync_fast(&rt.fast);
+                        paused.push(nk.clone());
+                    }
+                }
+            }
+        }
+        paused
+    }
+
+    /// Dynamic watermark key concurrency cap across the Anthropic (`claude_vm`) nodes visible
+    /// to `pool_ids` (or all configured `claude_vm` nodes when `pool_ids` is empty).
+    pub fn dynamic_key_concurrency_cap(
+        &self,
+        pool_ids: &[String],
+        base_max: i64,
+        safe_per_account: Option<usize>,
+        min_active_threshold: Option<usize>,
+        now_ms: u64,
+    ) -> Option<i64> {
+        let snap = self.config.load();
+        let mut seen: HashSet<CompactString> = HashSet::new();
+        let mut total_members = 0usize;
+        let mut active_nodes = 0usize;
+        let mut total_inflight = 0usize;
+
+        let mut visit = |node_key: &str, node_type: NodeType| {
+            if node_type != NodeType::ClaudeVm || !seen.insert(CompactString::from(node_key)) {
+                return;
+            }
+            total_members += 1;
+            if let Some(rt) = self.nodes.get(node_key) {
+                let st = rt.inner.lock();
+                let is_active = st.effective_schedulable()
+                    && st.proxy_ready
+                    && st.effective_crag_license_ok()
+                    && !st.permanent_unschedulable
+                    && !st.has_transient_ban()
+                    && st.node_cooldown_until_ms <= now_ms;
+                if is_active {
+                    active_nodes += 1;
+                }
+                total_inflight = total_inflight.saturating_add(st.effective_in_flight() as usize);
+            }
+        };
+
+        if pool_ids.is_empty() {
+            for cfg in &snap.raw.nodes {
+                visit(cfg.node_key.as_str(), cfg.node_type);
+            }
+        } else {
+            for pid in pool_ids {
+                if let Some(pool) = snap
+                    .raw
+                    .pools
+                    .iter()
+                    .find(|p| p.id.as_str() == pid.as_str())
+                {
+                    for m in &pool.members {
+                        if m.enabled {
+                            visit(m.node_key.as_str(), m.node_type);
+                        }
+                    }
+                }
+            }
+        }
+
+        compute_dynamic_key_concurrency_cap(
+            base_max,
+            total_members,
+            active_nodes,
+            total_inflight,
+            safe_per_account.unwrap_or(DEFAULT_SAFE_CONCURRENCY_PER_ACCOUNT),
+            min_active_threshold.unwrap_or(DEFAULT_MIN_ACTIVE_NODES_THRESHOLD),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::{Clock, ManualClock};
+    use crate::engine::EngineOptions;
+    use crate::risk_guards::{
+        AuthDeadDiscoveryKind, COLD_NODE_CANARY_DURATION_MS, COLD_NODE_IDLE_THRESHOLD_MS,
+    };
+    use scheduler_proto::{
+        BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+        PoolMemberConfig, Provider, Role, WeightTierMode,
+    };
+    use std::sync::Arc;
+
+    fn make_engine_with_claude_nodes(ids: &[&str], now_ms: u64) -> SchedulerEngine {
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(now_ms));
+        let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock);
+        let mut nodes = Vec::new();
+        let mut members = Vec::new();
+        for (idx, &id) in ids.iter().enumerate() {
+            let nk = NodeKey::from(format!("claude_vm:{id}"));
+            nodes.push(BackendNodeConfig {
+                node_key: nk.clone(),
+                node_type: NodeType::ClaudeVm,
+                node_id: CompactString::from(id),
+                provider: Provider::Anthropic,
+                protocol: None,
+                owner_id: None,
+                plan_tier: None,
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 1,
+                auto_weight_tier: None,
+                sub_weight: 100,
+                supported_models: Vec::new(),
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 4,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: Vec::new(),
+                active_hours_window: None,
+                account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
+            });
+            members.push(PoolMemberConfig {
+                node_key: nk,
+                node_type: NodeType::ClaudeVm,
+                node_id: CompactString::from(id),
+                enabled: true,
+                member_role: MemberRole::default(),
+                weight_tier_override: None,
+                sub_weight_override: None,
+                prompt_mask_override: None,
+                member_order: idx as i32,
+            });
+        }
+        let pool = scheduler_proto::PoolConfig {
+            id: CompactString::const_new("pool_zero"),
+            members,
+            ..Default::default()
+        };
+        engine.bootstrap(BootstrapRequest {
+            role: Role::Leader,
+            controller_epoch: CompactString::const_new("ep-1"),
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                pools: vec![pool],
+                nodes,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        engine
+    }
+
+    #[test]
+    fn refusal_cooldown_canary_auth_dead_watermark_and_subnet_pause_work() {
+        let now = 10_000_000_000_u64;
+        let engine = make_engine_with_claude_nodes(&["vm1", "vm2", "vm3"], now);
+
+        // 1) Refusal protective cooldown: 2 hits in 10m -> 20m cooldown.
+        assert!(
+            engine
+                .record_node_upstream_refusal("claude_vm:vm1", now)
+                .is_none()
+        );
+        let until = engine
+            .record_node_upstream_refusal("claude_vm:vm1", now + 30_000)
+            .expect("second refusal must trigger protective cooldown");
+        assert_eq!(until, now + 30_000 + 20 * 60 * 1_000);
+        {
+            let rt = engine.nodes.get("claude_vm:vm1").unwrap();
+            let st = rt.inner.lock();
+            assert_eq!(st.node_cooldown_until_ms, until);
+            assert_eq!(
+                st.node_cooldown_reason.as_deref(),
+                Some("refusal_protective_cooldown")
+            );
+        }
+
+        // 2) Auth-dead discovery timing classification.
+        engine.seed_node_last_success_ms("claude_vm:vm2", now - 30_000);
+        let rt_dead = engine.classify_node_auth_dead("claude_vm:vm2", now);
+        assert_eq!(rt_dead.discovery_kind, AuthDeadDiscoveryKind::Realtime);
+        assert_eq!(rt_dead.idle_since_last_200_sec, Some(30));
+
+        engine.seed_node_last_success_ms("claude_vm:vm3", 1);
+        let delayed_dead = engine.classify_node_auth_dead("claude_vm:vm3", now);
+        assert_eq!(
+            delayed_dead.discovery_kind,
+            AuthDeadDiscoveryKind::DelayedDiscovery
+        );
+
+        // 3) Cold-node canary wakeup caps concurrency to 1 for 3 minutes when idle > 2h.
+        // Force vm3's last_success_at_ms to >2h ago, then arm canaries.
+        {
+            let rt = engine.nodes.get("claude_vm:vm3").unwrap();
+            let mut st = rt.inner.lock();
+            st.last_success_at_ms = now - COLD_NODE_IDLE_THRESHOLD_MS - 60_000;
+            st.sync_fast(&rt.fast);
+        }
+        let armed = engine.arm_cold_node_canaries(now, 0, 0);
+        assert_eq!(armed, 1);
+        {
+            let rt = engine.nodes.get("claude_vm:vm3").unwrap();
+            let st = rt.inner.lock();
+            let cap = NodeCapacityConfig {
+                max_concurrency: 4,
+                ..Default::default()
+            };
+            assert_eq!(st.effective_max_concurrency_at(&cap, now + 1_000), 1);
+            assert_eq!(
+                st.effective_max_concurrency_at(&cap, now + COLD_NODE_CANARY_DURATION_MS + 1),
+                4
+            );
+        }
+
+        // 4) Dynamic watermark shrinks high-concurrency key (vm1 is in cooldown, 2 active < 4 threshold).
+        let shrunk = engine.dynamic_key_concurrency_cap(
+            &["pool_zero".to_owned()],
+            128,
+            Some(3),
+            Some(4),
+            now,
+        );
+        assert_eq!(shrunk, Some(6));
+
+        // 5) Same-/24 cascade protection pauses surviving peers.
+        let paused = engine.pause_nodes_for_subnet_cascade(
+            &["claude_vm:vm2".to_owned()],
+            "subnet_cascade_risk",
+            now + 600_000,
+        );
+        assert_eq!(paused, vec!["claude_vm:vm2".to_owned()]);
+    }
+}

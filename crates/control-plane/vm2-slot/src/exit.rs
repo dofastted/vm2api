@@ -409,6 +409,26 @@ impl ProxyPool {
         owner_user_id: Option<&str>,
         allow_platform_fallback: bool,
     ) -> Option<JsObject> {
+        let empty = std::collections::HashSet::new();
+        self.allocate_for_vm_with_filter(
+            vm_id,
+            owner_user_id,
+            allow_platform_fallback,
+            &empty,
+            false,
+        )
+    }
+
+    /// Like `allocate_for_vm`, additionally rejecting any exit whose IPv4 `/24` is in
+    /// `forbidden_subnets` and (when `forbid_datacenter` is true) any high-risk datacenter ISP.
+    pub fn allocate_for_vm_with_filter(
+        &mut self,
+        vm_id: &str,
+        owner_user_id: Option<&str>,
+        allow_platform_fallback: bool,
+        forbidden_subnets: &std::collections::HashSet<String>,
+        forbid_datacenter: bool,
+    ) -> Option<JsObject> {
         if vm_id.is_empty() {
             return None;
         }
@@ -435,7 +455,40 @@ impl ProxyPool {
             let n = local_egress_node_id(&local_target);
             self.ensure_local_for_node(n.as_deref());
         }
+        let isp_tier = |p: &JsObject| {
+            crate::proxy_risk::classify_proxy_isp_tier(
+                p.get("geo_isp").and_then(JsValue::as_str),
+                p.get("geo_asn")
+                    .or_else(|| p.get("asn"))
+                    .and_then(JsValue::as_str),
+                p.get("label").and_then(JsValue::as_str),
+                p.get("host").and_then(JsValue::as_str),
+            )
+            .0
+        };
+        let row_subnet = |p: &JsObject| {
+            p.get("geo_ip")
+                .and_then(JsValue::as_str)
+                .and_then(crate::proxy_risk::ipv4_slash24)
+                .or_else(|| {
+                    p.get("host")
+                        .and_then(JsValue::as_str)
+                        .and_then(crate::proxy_risk::ipv4_slash24)
+                })
+        };
         let eligible = |p: &JsObject| {
+            if forbid_datacenter
+                && isp_tier(p) == crate::proxy_risk::ProxyIspTier::DatacenterHighRisk
+            {
+                return false;
+            }
+            if !forbidden_subnets.is_empty() {
+                if let Some(sub) = row_subnet(p) {
+                    if forbidden_subnets.contains(&sub) {
+                        return false;
+                    }
+                }
+            }
             if self
                 .eligibility
                 .as_ref()
@@ -454,6 +507,18 @@ impl ProxyPool {
             }
             if self.blocked(p).is_some() {
                 return false;
+            }
+            if forbid_datacenter
+                && isp_tier(p) == crate::proxy_risk::ProxyIspTier::DatacenterHighRisk
+            {
+                return false;
+            }
+            if !forbidden_subnets.is_empty() {
+                if let Some(sub) = row_subnet(p) {
+                    if forbidden_subnets.contains(&sub) {
+                        return false;
+                    }
+                }
             }
             (bound_vm_ids_of(p).len() as f64) < limit
         };
@@ -477,10 +542,60 @@ impl ProxyPool {
         candidates.sort_by(|a, b| {
             score(a)
                 .cmp(&score(b))
+                .then(isp_tier(a).alloc_rank().cmp(&isp_tier(b).alloc_rank()))
                 .then(bound_vm_ids_of(a).len().cmp(&bound_vm_ids_of(b).len()))
         });
         let pick = str_or_empty(candidates.first()?.get("id"));
         self.bind(&pick, vm_id, false).ok()
+    }
+}
+
+#[cfg(test)]
+mod risk_alloc_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn mk_proxy(id: &str, host: &str, isp: &str) -> JsObject {
+        let mut o = JsObject::new();
+        o.set("id", id);
+        o.set("host", host);
+        o.set("port", 1080.0);
+        o.set("enabled", true);
+        o.set("status", "ok");
+        o.set("geo_ip", host);
+        o.set("geo_isp", isp);
+        o
+    }
+
+    #[test]
+    fn allocate_prefers_residential_and_respects_subnet_and_dc_filters() {
+        let mut pool = ProxyPool::new(
+            vec![
+                mk_proxy("px-dc", "192.0.2.218", "Cogent Communications"),
+                mk_proxy("px-unk", "203.0.113.10", "Regional Fiber"),
+                mk_proxy("px-res", "198.18.0.30", "AT&T Enterprises, LLC"),
+            ],
+            PoolConfig::default(),
+        );
+
+        // Residential ISP is chosen first even when listed last.
+        let p = pool.allocate_for_vm("vm-a", None, false).unwrap();
+        assert_eq!(str_or_empty(p.get("id")), "px-res");
+
+        // Excluding residential's /24 and forbidding datacenter picks unknown over Cogent DC.
+        let mut forbidden = HashSet::new();
+        forbidden.insert("198.18.0.0/24".to_owned());
+        let p2 = pool
+            .allocate_for_vm_with_filter("vm-b", None, false, &forbidden, true)
+            .unwrap();
+        assert_eq!(str_or_empty(p2.get("id")), "px-unk");
+
+        // Excluding both residential & unknown /24 while forbidding DC yields None (rejects Cogent).
+        forbidden.insert("203.0.113.0/24".to_owned());
+        assert!(
+            pool.allocate_for_vm_with_filter("vm-c", None, false, &forbidden, true)
+                .is_none()
+        );
     }
 }
 

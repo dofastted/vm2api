@@ -204,8 +204,11 @@ const POOL_ADMISSION_KEYS: &[&str] = &[
 /// (covering `pool.reset_priority`, virtual pool strategies/sticky/idle-first settings, and
 /// inherited DB pool strategies).
 pub fn pool_routing_changed(last: &crate::BuildOutput, input: &TopologyInput) -> bool {
-    let pool_routing = prop(Some(&input.routing), "pool");
-    let reset_priority = prop(pool_routing, "reset_priority") == Some(&Value::Bool(true));
+    let pool_routing = input
+        .routing
+        .pointer("/vendors/anthropic/scheduler")
+        .or_else(|| prop(Some(&input.routing), "pool"));
+    let reset_priority = prop(pool_routing, "reset_priority") != Some(&Value::Bool(false));
     let expected_reset_prefix = if reset_priority { "1|" } else { "0|" };
     if !last.auto_tier_signature.is_empty()
         && !last.auto_tier_signature.starts_with(expected_reset_prefix)

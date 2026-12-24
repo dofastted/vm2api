@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import tempfile
+import threading
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import SimpleNamespace
@@ -235,6 +236,103 @@ with tempfile.TemporaryDirectory(prefix="gemini-shards-") as temporary:
         host._request("concurrency-set", {"id": ids[0], "max_concurrency": None, "max_sessions": None})
         assert host.view(env0)["max_concurrency"] == 4 and host.view(env0)["max_sessions"] == 4
         host._request("apply-policy", {"policy": {"capacity_defaults": impl.CAPACITY_DEFAULTS}, "apply_capacity": False})
+
+        # The list reports the limit each kernel has accepted, not the one it should have.
+        reported = lambda: {
+            e["id"]: e["runtime_max_concurrency"] for e in host.request("list", {})["environments"]
+        }[ids[0]]
+        wanted = lambda: impl.kernel_concurrency(env0, host.runtime_policy)
+        assert reported() == wanted() == 3, "a kernel that is not running starts with this"
+        kernel = Mock(status=500)
+        kernel.worker_json_request.side_effect = lambda *a, **k: (kernel.status, {})
+        shard = Mock(members={ids[0]: {"max_concurrency": 2}})
+        session = Mock(max_concurrency=2)
+        for runs in (
+            (host.daemon_shards, "shard-0", shard),
+            (host.native_sessions, ids[0], session),
+        ):
+            workers, key, worker = runs
+            workers[key] = worker
+            if worker is shard:
+                host._account_shard_map[ids[0]] = key
+            with patch.object(impl, "native_module", return_value=kernel):
+                kernel.status = 500
+                assert host._scale_capacity(ids[0], 3) is False
+                assert reported() == 2 != wanted(), "a refused change keeps the old limit"
+                assert not kernel.worker_status.called, "listing asks no kernel"
+                kernel.status = 200
+                assert host._scale_capacity(ids[0], 3) is True
+                assert reported() == 3
+            worker.is_alive.return_value = False
+            assert reported() == wanted()
+            del workers[key]
+            host._account_shard_map.pop(ids[0], None)
+
+        # Accounts sharing one kernel take a saved limit with their next request.
+        proxy_opts = impl.normalize_egress_options(None)
+        def member(env):
+            return {
+                "proxy_id": env["proxy_id"],
+                "proxy_hash": hashlib.sha256(PROXY.encode()).digest(),
+                "egress_key": impl.egress_fingerprint(PROXY, proxy_opts),
+                "egress_options": proxy_opts,
+                "max_concurrency": impl.kernel_concurrency(env, host.runtime_policy),
+                "model": "gemini-3-pro",
+                "identity_sig": impl.env_identity_signature(env),
+            }
+        def capacity(limit, extra):
+            row = {"max_concurrency": limit, "max_sessions": limit, "sticky_overflow": extra}
+            return {**impl.CAPACITY_DEFAULTS, "gemini_starter": row}
+        def save(table, apply):
+            body = {"policy": {"capacity_defaults": table}, "apply_capacity": apply}
+            return host._request("apply-policy", body)
+        shard = object.__new__(impl.CragDaemonShard)
+        shard.host, shard.policy, shard.native_token = host, host.runtime_policy, "t"
+        shard.native_dir = directory
+        shard.is_alive = lambda: True
+        shard.is_severely_unhealthy = lambda: False
+        shard._stage_account_files = Mock()
+        shard.members = {ids[0]: member(env0)}
+        host.daemon_shards["shard-0"] = shard
+        host._account_shard_map[ids[0]] = "shard-0"
+        scaled = []
+        def answer(_socket, _token, _method, path, body, timeout=None):
+            assert path == f"/internal/v1/accounts/{ids[0]}/scale"
+            scaled.append(body["max_concurrency"])
+            return 200, {}
+        kernel = Mock()
+        kernel.worker_json_request.side_effect = answer
+        def turn():
+            shard._lock = threading.RLock()
+            shard.sync_account(env0, PROXY, (("tok",), b"{}"), model="gemini-3-pro")
+            # Saving must not wait for this lock: entering a plain object raises.
+            shard._lock = object()
+        with patch.object(impl, "native_module", return_value=kernel):
+            turn()
+            assert (reported(), scaled) == (3, [])
+            save(capacity(6, 1), False)
+            assert (reported(), scaled) == (3, []), "saving asks no kernel"
+            turn()
+            assert (reported(), scaled) == (7, [7])
+            save(capacity(2, 1), False)
+            turn()
+            scaled.clear()
+            assert save(capacity(6, 1), True)["capacity_failed"] == 0
+            assert (reported(), scaled) == (7, [7])
+            turn()
+            assert (reported(), scaled) == (7, [7]), "a request keeps the applied limit"
+            # An account with its own limit is skipped, but takes the new extra number.
+            host._request("concurrency-set", {"id": ids[0], "max_concurrency": 4})
+            assert reported() == 5
+            scaled.clear()
+            assert save(capacity(6, 3), True)["capacity_skipped"] == 1
+            assert (reported(), scaled) == (5, [])
+            turn()
+            assert (reported(), scaled) == (7, [7])
+        del host.daemon_shards["shard-0"]
+        host._account_shard_map.pop(ids[0], None)
+        host._request("concurrency-set", {"id": ids[0], "max_concurrency": None, "max_sessions": None})
+        save(impl.CAPACITY_DEFAULTS, False)
 
         # An active request below the concurrency cap leaves room for another request.
         host.active_infers[ids[0]] = {"req-live-1": {"cancel_event": Mock()}}
@@ -941,6 +1039,7 @@ with tempfile.TemporaryDirectory(prefix="gemini-cap-gate-4paths-") as cap_tmp:
         patch.object(impl, "read_root_file", side_effect=lambda p, limit: Path(p).read_bytes()),
         patch.object(impl.os, "chown"),
         patch.object(impl, "resolve_bwrap_argv0", return_value="/usr/bin/bwrap"),
+        patch.object(impl, "_run_bounded_probe", return_value=(0, b"")),
     ):
         cap_host = impl.Host.__new__(impl.Host)
         cap_host.directory = cap_root
@@ -1460,7 +1559,8 @@ with tempfile.TemporaryDirectory() as td_id:
     fake_agy.proxy_hash = b"0" * 32
     fake_agy.egress_options = {}
     fake_agy.launch_cli = lambda argv, _size: captured_bwrap_argv.extend(argv)
-    fake_agy.start(PROXY, (80, 24))
+    with patch.object(impl, "_run_bounded_probe", return_value=(0, b"")):
+        fake_agy.start(PROXY, (80, 24))
 
     ro_binds = {}
     idx = 0
@@ -1953,7 +2053,7 @@ with tempfile.TemporaryDirectory(prefix="cg-pg18-") as pg_tmp:
             sh_pg.accounts_root = sh_pg.directory / "accounts"
             sh_pg.members = {}
             sh_pg._stage_account_files = lambda *_a, **_kw: None
-            with patch.object(
+            with patch.object(impl, "_run_bounded_probe", return_value=(0, b"")), patch.object(
                 impl.subprocess,
                 "Popen",
                 side_effect=lambda argv, **_kw: (

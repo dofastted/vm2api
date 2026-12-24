@@ -244,6 +244,59 @@ pub(crate) async fn spawn_controllable_google_server(
                             .push((path.clone(), ua, body_json.clone()));
                         hits.fetch_add(1, Ordering::SeqCst);
 
+                        if let Some(text) = body_json["input"]
+                            .as_str()
+                            .and_then(|v| v.strip_prefix("fail:"))
+                        {
+                            let error = serde_json::json!({
+                                "event_type":"error", "error":{"message":text}
+                            });
+                            return Ok(axum::http::Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "text/event-stream")
+                                .body(Full::new(Bytes::from(format!("data: {error}\n\n"))))
+                                .unwrap());
+                        }
+                        if let Some(text) = body_json["input"]
+                            .as_str()
+                            .and_then(|v| v.strip_prefix("echo:"))
+                        {
+                            let system = body_json["system_instruction"].as_str().unwrap();
+                            if text == "native-private" {
+                                let expected = serde_json::json!({
+                                    "model":"gemini-4-carbon", "stream":true,
+                                    "input":"echo:native-private", "store":false,
+                                    "system_instruction":"SYN_PLAN_INJECTED_123"
+                                });
+                                assert_eq!(body_bytes, serde_json::to_vec(&expected).unwrap());
+                            }
+                            let (first, second) = text.split_at(5);
+                            let mut frames = String::new();
+                            for part in [first, second] {
+                                let delta = serde_json::json!({"type":"text","text":part});
+                                frames.push_str(&format!(
+                                    "data: {{\"event_type\":\"step.delta\",\"index\":0,\r\ndata: \"delta\":{delta}}}\r\n\r\n"
+                                ));
+                            }
+                            let echo_system = serde_json::json!({
+                                "event_type":"step.delta", "index":1,
+                                "delta":{"type":"text","text":system}
+                            });
+                            frames.push_str(&format!("data: {echo_system}\n\n"));
+                            let completed = serde_json::json!({
+                                "event_type":"interaction.completed", "interaction":{
+                                    "id":"inter_echo", "status":"completed", "error":null,
+                                    "outputs":[{"text":text},{"text":system}],
+                                    "usage":{"total_input_tokens":1,"total_output_tokens":1}
+                                }
+                            });
+                            frames.push_str(&format!("data: {completed}\n\ndata: [DONE]\n\n"));
+                            return Ok(axum::http::Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "text/event-stream")
+                                .body(Full::new(Bytes::from(frames)))
+                                .unwrap());
+                        }
                         let current_mode = mode_ref.lock().unwrap().clone();
                         match current_mode {
                             MockInteractionsMode::QuotaPerDayExhausted => {

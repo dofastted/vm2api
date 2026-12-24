@@ -31,6 +31,9 @@ pub struct SessionStick {
     /// Stand-in node remembered across turns while `keep_pin_on_model_gate`
     /// keeps the session's home pin untouched.
     pub stand_in_node: Option<NodeKey>,
+    /// The last turn succeeded and no turn has started or failed since. For the
+    /// pool's idle window such a session can still be verified as a parent.
+    pub(crate) idle: bool,
 }
 
 impl SessionStick {
@@ -38,6 +41,28 @@ impl SessionStick {
     // stamp, leaving idle start, expiry and the configured window on wall time.
     pub(crate) fn advance_activity(&mut self, now: u64) {
         self.last_seen_ms = now.max(self.last_seen_ms.saturating_add(1));
+    }
+
+    pub(crate) fn from_dto(dto: &StickyBindingDto) -> Self {
+        Self {
+            publisher: Default::default(),
+            is_primary: true,
+            raw_session_id: None,
+            root_session_id: None,
+            model_gate_hint: None,
+            pinned_node: dto.node_key.clone(),
+            node_type: dto.node_type,
+            node_id: dto.node_id.clone(),
+            machine_id: dto.machine_id.clone(),
+            stood_in: dto.stood_in,
+            bound_at_ms: dto.bound_at_ms,
+            last_seen_ms: dto.last_seen_ms,
+            expires_at_ms: dto.expires_at_ms,
+            hits: dto.hits,
+            generation: dto.generation.max(1),
+            stand_in_node: None,
+            idle: false,
+        }
     }
 
     pub fn to_dto(&self, key: &ScopedSessionKey) -> StickyBindingDto {

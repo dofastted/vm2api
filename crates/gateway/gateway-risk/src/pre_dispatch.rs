@@ -46,7 +46,7 @@ const BAN_CACHE_POSITIVE_TTL_MS: i64 = 10_000;
 const BAN_CACHE_NEGATIVE_TTL_MS: i64 = 3_000;
 const BAN_CACHE_MAX_ITEMS: usize = 4_096;
 const REASONING_EXTRACTION_WINDOW_MS: u64 = 3_600_000;
-const DEFAULT_REASONING_EXTRACTION_DEVICE_SESSIONS_THRESHOLD: usize = 3;
+const DEFAULT_REASONING_EXTRACTION_DEVICE_SESSIONS_THRESHOLD: usize = 1;
 const MIN_REASONING_EXTRACTION_DEVICE_SESSIONS_THRESHOLD: usize = 1;
 const MAX_REASONING_EXTRACTION_DEVICE_SESSIONS_THRESHOLD: usize = 20;
 const REASONING_EXTRACTION_MAX_DEVICES: usize = 4_096;
@@ -675,6 +675,35 @@ pub struct PreDispatchSelectionOutcome {
     pub intercept: Option<String>,
     /// Labels of a block the fused engine already labelled for the request log.
     pub block_labels: Option<BlockLabels>,
+    /// What a `refusal_guard` block matched (`x-vm2-refusal-kind`): `device`, `exact`,
+    /// `similar`, `session`, `cooldown` or `chunk`.
+    pub refusal_kind: Option<&'static str>,
+}
+
+/// The stored-match kind of a fused-engine refusal block.
+fn engine_refusal_kind(decision: &vm2_gate::decision::Decision) -> Option<&'static str> {
+    match decision.kind.as_deref()? {
+        "device" => Some("device"),
+        "exact" => Some("exact"),
+        "similar" => Some("similar"),
+        "session" => Some("session"),
+        "cooldown" | "policy_cooldown" => Some("cooldown"),
+        _ => None,
+    }
+}
+
+/// The row key of the learner's chunk for a refused request.
+fn learn_fingerprint(
+    inbound: &serde_json::Value,
+    slices: &[crate::auto_backfill::LearningSlice],
+) -> String {
+    let model = inbound.get("model").and_then(|v| v.as_str()).unwrap_or("");
+    refusal_user_text(inbound)
+        .map(|u| prompt_fingerprint(model, &u))
+        .unwrap_or_else(|| {
+            let first = slices.first().map(|s| s.text.as_str()).unwrap_or("");
+            normalized_turn_sha256(first)
+        })
 }
 
 fn pass_intercept_json(by: &str) -> String {
@@ -770,6 +799,7 @@ pub trait PreDispatchGate: Send + Sync {
             decision: self.evaluate_with_context(input, Some(context)).await?,
             intercept: None,
             block_labels: None,
+            refusal_kind: None,
         })
     }
 
@@ -1271,7 +1301,15 @@ impl UnifiedPreDispatchGate {
         }
     }
 
-    fn maybe_submit_auto_backfill(&self, input: &UpstreamRefusalRememberInput<'_>) {
+    fn maybe_submit_auto_backfill(
+        &self,
+        input: &UpstreamRefusalRememberInput<'_>,
+        guard_fingerprint: Option<String>,
+        cooldown: Option<
+            gateway_store::vm2_risk_repo::policy_device_cooldowns::UpstreamMarkerReceipt,
+        >,
+        chunk_is_new: bool,
+    ) {
         if input.is_auto_mode_classifier {
             return;
         }
@@ -1304,12 +1342,7 @@ impl UnifiedPreDispatchGate {
             .get("model")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let fingerprint = refusal_user_text(input.inbound_json)
-            .map(|u| prompt_fingerprint(model, &u))
-            .unwrap_or_else(|| {
-                let first = slices.first().map(|s| s.text.as_str()).unwrap_or("");
-                normalized_turn_sha256(first)
-            });
+        let fingerprint = learn_fingerprint(input.inbound_json, &slices);
 
         let p_seed = input
             .headers
@@ -1328,7 +1361,7 @@ impl UnifiedPreDispatchGate {
         };
 
         let now_ms = Utc::now().timestamp_millis().max(0) as u64;
-        self.auto_backfill.submit_learn_event(RefusalLearnEvent {
+        let event = RefusalLearnEvent {
             request_id: input.request_id.to_owned(),
             principal_hash,
             model: model.to_owned(),
@@ -1338,10 +1371,24 @@ impl UnifiedPreDispatchGate {
             error_message: err_msg,
             stop_reason: input.stop_reason.map(str::to_owned),
             fingerprint,
+            guard_fingerprint,
+            cooldown,
             slices,
             jev_config: snapshot.jev_config.clone(),
             occurred_at_ms: now_ms,
-        });
+        };
+        self.auto_backfill.submit_refusal(event, chunk_is_new);
+    }
+
+    /// Asked before this refusal writes anything. When the store cannot tell, the chunk counts
+    /// as someone else's and is kept.
+    async fn chunk_is_new(&self, inbound: &serde_json::Value) -> bool {
+        let slices = extract_refusal_learning_slices(Some(inbound), None, "");
+        if slices.is_empty() {
+            return false;
+        }
+        let key = learn_fingerprint(inbound, &slices);
+        matches!(self.store.has_live_guard(&key).await, Ok(false))
     }
 
     pub fn clear_ban_cache(&self) {
@@ -2992,6 +3039,7 @@ impl UnifiedPreDispatchGate {
         labels_out: &mut Option<BlockLabels>,
         intercept_out: &mut Option<String>,
         out_concurrency_guard: &mut Option<PreflightConcurrencyGuard>,
+        refusal_kind_out: &mut Option<&'static str>,
     ) -> Result<PreDispatchDecision, RiskError> {
         tracing::debug!(target: "gateway_dispatch::risk_start", request_id = %input.request_id);
         let refusal_guard_message = match input.protocol.as_str() {
@@ -3090,6 +3138,7 @@ impl UnifiedPreDispatchGate {
 
         if is_gemini_scope && session_block_enabled && gemini_429_block_enabled {
             if let Some(_gem_ban) = self.lookup_gemini_429_session_ban(&principal, now_ms) {
+                *refusal_kind_out = Some("session");
                 return Ok(PreDispatchDecision::Block {
                     http_status: 400,
                     code: CompactString::const_new("refusal_guard"),
@@ -3208,6 +3257,11 @@ impl UnifiedPreDispatchGate {
                             ban.reason
                         )
                     };
+                    *refusal_kind_out = Some(if ban.scope == "session" {
+                        "session"
+                    } else {
+                        "device"
+                    });
                     return Ok(PreDispatchDecision::Block {
                         http_status: status,
                         code: CompactString::const_new("refusal_guard"),
@@ -3236,6 +3290,7 @@ impl UnifiedPreDispatchGate {
                 review,
             ) {
                 let (http_status, code, message) = Vm2RiskEngine::extract_block_parts(&decision);
+                *refusal_kind_out = engine_refusal_kind(&decision);
                 return Ok(PreDispatchDecision::Block {
                     http_status,
                     code,
@@ -3273,6 +3328,10 @@ impl UnifiedPreDispatchGate {
                 .map_err(|e| RiskError::Internal(format!("refusal guard join error: {e}")))?;
 
                 if let Some(matched) = guard_match {
+                    *refusal_kind_out = Some(match matched {
+                        RefusalGuardMatch::Exact { .. } => "exact",
+                        RefusalGuardMatch::Similar { .. } => "similar",
+                    });
                     let message = match matched {
                         RefusalGuardMatch::Exact { .. } => {
                             format!("{refusal_guard_message} 当前提示词与曾被拒答的内容完全一致。")
@@ -3307,6 +3366,7 @@ impl UnifiedPreDispatchGate {
                 &principal_hash,
                 account_platform,
             ) {
+                *refusal_kind_out = Some("chunk");
                 return Ok(PreDispatchDecision::Block {
                     http_status: 400,
                     code: CompactString::const_new("refusal_guard"),
@@ -3567,6 +3627,7 @@ impl UnifiedPreDispatchGate {
                 let (dec, intercept) =
                     resolve_vm2_gate_decision(&outcome.decision, JevProfile::Enforce, risk_audit);
                 *intercept_out = intercept;
+                *refusal_kind_out = engine_refusal_kind(&outcome.decision);
                 *labels_out = Some((
                     outcome.decision.via.clone(),
                     outcome.decision.final_state.clone(),
@@ -3584,6 +3645,7 @@ impl UnifiedPreDispatchGate {
             let (dec, intercept) =
                 resolve_vm2_gate_decision(&outcome.decision, jev_profile, risk_audit);
             *intercept_out = intercept;
+            *refusal_kind_out = engine_refusal_kind(&outcome.decision);
             *out_concurrency_guard = local_conc_guard;
             return Ok(dec);
         }
@@ -3795,8 +3857,15 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         input: &PreDispatchInput<'_>,
     ) -> Result<PreDispatchDecision, RiskError> {
         let mut conc_guard = None;
-        self.evaluate_inner(input, None, &mut None, &mut None, &mut conc_guard)
-            .await
+        self.evaluate_inner(
+            input,
+            None,
+            &mut None,
+            &mut None,
+            &mut conc_guard,
+            &mut None,
+        )
+        .await
     }
 
     fn has_vm2_engine(&self) -> bool {
@@ -3847,8 +3916,15 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         context: Option<&PreDispatchBodyContext<'_>>,
     ) -> Result<PreDispatchDecision, RiskError> {
         let mut conc_guard = None;
-        self.evaluate_inner(input, context, &mut None, &mut None, &mut conc_guard)
-            .await
+        self.evaluate_inner(
+            input,
+            context,
+            &mut None,
+            &mut None,
+            &mut conc_guard,
+            &mut None,
+        )
+        .await
     }
 
     async fn evaluate_for_selection(
@@ -3859,6 +3935,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         let mut labels = None;
         let mut intercept = None;
         let mut conc_guard = None;
+        let mut refusal_kind = None;
         let decision = self
             .evaluate_inner(
                 input,
@@ -3866,12 +3943,14 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
                 &mut labels,
                 &mut intercept,
                 &mut conc_guard,
+                &mut refusal_kind,
             )
             .await?;
         Ok(PreDispatchSelectionOutcome {
             decision,
             intercept,
             block_labels: labels,
+            refusal_kind,
         })
     }
 
@@ -3889,6 +3968,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         let mut labels = None;
         let mut intercept = None;
         let mut conc_guard = None;
+        let mut refusal_kind = None;
         let decision = self
             .evaluate_inner(
                 input,
@@ -3896,6 +3976,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
                 &mut labels,
                 &mut intercept,
                 &mut conc_guard,
+                &mut refusal_kind,
             )
             .await?;
         Ok((
@@ -3903,6 +3984,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
                 decision,
                 intercept,
                 block_labels: labels,
+                refusal_kind,
             },
             conc_guard,
         ))
@@ -3977,11 +4059,18 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         if input.is_auto_mode_classifier {
             return Ok(None);
         }
-        self.maybe_submit_auto_backfill(input);
-        let Some(vm2) = self.vm2_engine.as_ref() else {
-            return Ok(None);
+        let chunk_is_new = self.chunk_is_new(input.inbound_json).await;
+        // Write first: the learner may delete the guard as a false positive, which needs the
+        // written key and must not run ahead of the write.
+        let outcome = match self.vm2_engine.as_ref() {
+            Some(vm2) => vm2.remember_upstream_refusal(input).await,
+            None => None,
         };
-        Ok(vm2.remember_upstream_refusal(input).await)
+        let (guard_fingerprint, disposition, cooldown) = outcome
+            .map(|o| (o.guard_fingerprint, o.disposition, o.cooldown))
+            .unwrap_or_default();
+        self.maybe_submit_auto_backfill(input, guard_fingerprint, cooldown, chunk_is_new);
+        Ok(disposition.and_then(|d| d.expires_at))
     }
 
     fn gemini_429_block_enabled(&self) -> bool {

@@ -535,6 +535,8 @@ async fn seed_minimal_pg(pool: &PgPool, raw_api_key: &str, quota_usd: f64) {
             include_str!("../../../../migrations/047_codex_penalty_grant.sql"),
             include_str!("../../../../migrations/048_codex_health_grant.sql"),
             include_str!("../../../../migrations/055_codex_drain_order.sql"),
+            include_str!("../../../../migrations/057_request_quota_holds.sql"),
+            include_str!("../../../../migrations/063_request_recovery.sql"),
         ))
         .await
         .unwrap();
@@ -620,7 +622,7 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_native_c
         pg_pool_max: 4,
         dataplane_mode: DataplaneMode::All,
         dataplane_platforms: DataplanePlatforms::all(),
-        manage_node: false,
+        external_topology: true,
         ..Default::default()
     };
     // Seed key with tight $0.01 quota so Turn 1 ($0.10+) pushes it over quota!
@@ -693,7 +695,6 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_native_c
     let ws_state = GatewayHttpState::new(
         Arc::clone(&handover),
         DataplaneMode::All,
-        "127.0.0.1:1",
         Some(wired.dataplane.clone()),
     )
     .with_dataplane_platforms(DataplanePlatforms::all());

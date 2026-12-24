@@ -4,8 +4,7 @@
 //! inside `kin-gateway` behind `RouteOwnership` and blue-green `HandoverCoordinator`.
 //!
 //! Architectural invariants:
-//! - Instantiated **only** when `route_ownership.any_rust_mounted()` is `true` (default
-//!   deployments keep 0 control-plane overhead and 100% unchanged behavior).
+//! - Instantiated whenever `gateway-store` is available.
 //! - Shares the **single `Arc<SchedulerEngine>`**, the **single `GatewayStore` PostgreSQL pool**
 //!   via `vm2_store::Store::from_gateway(&wired.store)`, the **single `PriceCatalog`**, the
 //!   **single `SpecRegistry`**, and the **single `Vm2RiskEngine`** (`RiskWriter` + `RiskIndex`).
@@ -413,11 +412,9 @@ impl ControlPlaneRuntime {
         // Internal dataplane-only Axum router for in-process loopback (Claude test-chat,
         // count-tokens, health-probe, and Gemini test-chat). Keeps `control_plane: None` to
         // eliminate any circular `Arc` reference while executing the full Rust dataplane stack.
-        let node_addr = format!("{}:{}", cfg.node_host, cfg.node_port);
         let loopback_state = GatewayHttpState::new(
             Arc::clone(&handover),
             cfg.dataplane_mode,
-            node_addr,
             Some(wired.dataplane.clone()),
         )
         .with_dataplane_platforms(cfg.dataplane_platforms)
@@ -528,9 +525,25 @@ impl ControlPlaneRuntime {
         //    kernel persona/idle reload, tier concurrency/RPM/session-slots, monitors, usage
         //    probe, Codex cooldown revalidation, retention, and Gemini apply-policy).
         let routing_path = cfg.routing_file.clone();
-        let mut routing_doc =
-            vm2_core::routing::load_routing_config(&routing_path).unwrap_or_else(|_| json!({}));
+        let mut routing_doc = vm2_panel::routing::config::load_vendor_routing(&routing_path)
+            .unwrap_or_else(|err| {
+                tracing::error!(error=%err,"failed to load vendor routing");
+                wired.store.runtime_view.routing().raw.clone()
+            });
+        wired.store.runtime_view.refresh_files_now();
+        if is_leader
+            && let Err(err) = vm2_store
+                .scheduler_pools()
+                .freeze_mixed_defaults(&routing_doc["mixed_pool_defaults"])
+                .await
+        {
+            tracing::warn!(error=%err,"mixed pools still use the recorded migration defaults");
+        }
         apply_boot_routing_defaults(&mut routing_doc);
+        wired
+            .dataplane
+            .failover
+            .configure_tool_history(&routing_doc);
         let cooldown_revalidator = Arc::new(CodexCooldownRevalidator::new(Some(&routing_doc)));
         let notify_backend = ProcessNotify::new(&env_map);
         let notify_svc = Arc::new(
@@ -853,6 +866,8 @@ impl ControlPlaneRuntime {
             .await,
         );
         gemini_plane.panel.set_model_test_leader(is_leader);
+        #[cfg(unix)]
+        wired.attach_gemini_panel(&gemini_plane);
         ports
             .gemini
             .get_or_init(|| Arc::downgrade(&gemini_plane.host));
@@ -961,8 +976,7 @@ impl ControlPlaneRuntime {
             // A process can verify local route ownership, but only the operator can
             // attest that legacy ingress has been drained across the entire fleet.
             image_keys: (env_map.get("KIN_IMAGE_KEY_FLEET_VERSION") == Some("1")
-                && !route_ownership.needs_node()
-                && cfg.topology_owner == crate::config::TopologyOwner::Rust
+                && !cfg.external_topology
                 && cfg.dataplane_platforms.codex
                 && cfg.dataplane_platforms.gemini)
                 .then(|| wired.dataplane.clone()),
@@ -1036,6 +1050,38 @@ impl ControlPlaneRuntime {
             .await,
         );
         let _ = p6_runtime.test_chat.set(monitors.shared.clone());
+        let health = Arc::downgrade(&monitors.health);
+        let _ = wired.dataplane.failover.live_probe.set(Arc::new(
+            move |headers, body, protocol, official, model| {
+                let Some(monitor) = health.upgrade() else {
+                    return Ok(None);
+                };
+                let decision = monitor.decide_protocol(headers, body, official, protocol, model);
+                if decision.action == "fail" {
+                    return Err(());
+                }
+                if decision.source != Some("snapshot") {
+                    return Ok(None);
+                }
+                let Some(snapshot) = decision.snapshot else {
+                    return Ok(None);
+                };
+                let Some(text) = snapshot["text"].as_str().filter(|s| !s.is_empty()) else {
+                    return Ok(None);
+                };
+                Ok(Some(gateway_proto::health_probe::HealthProbeDecision {
+                    platform: vm2_monitors::health_probe::health_platform(model),
+                    model: model.to_owned(),
+                    reply_text: text.to_owned(),
+                    input_tokens: snapshot["usage"]["input_tokens"]
+                        .as_u64()
+                        .unwrap_or_default(),
+                    output_tokens: snapshot["usage"]["output_tokens"]
+                        .as_u64()
+                        .unwrap_or_default(),
+                }))
+            },
+        ));
         let _ = p6_runtime.monitors.set(Arc::clone(&late_monitors));
         late_monitors.attach(Arc::new(PanelMonitors {
             monitors: Arc::clone(&monitors),
@@ -1045,6 +1091,7 @@ impl ControlPlaneRuntime {
         }));
         let _ = routing_hooks.monitors.set(Arc::clone(&late_monitors));
         let _ = routing_hooks.deps.set(HotDeps {
+            failover: Arc::downgrade(&wired.dataplane.failover),
             slots: Arc::clone(&slot_plane),
             host: Arc::clone(&host_plane),
             p6r: Arc::clone(&p6_runtime),
@@ -1163,6 +1210,7 @@ impl ControlPlaneRuntime {
                 crag_cache: parking_lot::Mutex::new(None),
                 notify: Arc::clone(&notify_backend),
                 started: std::time::Instant::now(),
+                data_dir: cfg.data_dir.to_string_lossy().into_owned(),
             }),
             Some(Arc::new(PgAudit {
                 repo: vm2_store.notify_audit(),
