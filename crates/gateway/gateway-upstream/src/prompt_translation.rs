@@ -58,11 +58,24 @@ pub enum PromptTranslation {
         /// Feeds one text block; returns the appended segment (see the trait below).
         translator: Arc<dyn ReplyInjection>,
     },
+    /// 工具回合无需改写请求，但最终答复仍需翻译。不能因此重跑 `after_parse()`。
+    ReplyOnly { translator: Arc<dyn ReplyInjection> },
     /// The plugin is configured to fail closed: the request must not be forwarded.
     Rejected {
         code: &'static str,
         reason: &'static str,
     },
+}
+
+impl PromptTranslation {
+    pub(crate) fn into_reply(self) -> Option<Arc<dyn ReplyInjection>> {
+        match self {
+            Self::ChangedWithReply { translator } | Self::ReplyOnly { translator } => {
+                Some(translator)
+            }
+            Self::Untouched | Self::Changed | Self::Rejected { .. } => None,
+        }
+    }
 }
 
 impl std::fmt::Debug for PromptTranslation {
@@ -71,6 +84,7 @@ impl std::fmt::Debug for PromptTranslation {
             Self::Untouched => f.write_str("Untouched"),
             Self::Changed => f.write_str("Changed"),
             Self::ChangedWithReply { .. } => f.write_str("ChangedWithReply"),
+            Self::ReplyOnly { .. } => f.write_str("ReplyOnly"),
             Self::Rejected { code, reason } => f
                 .debug_struct("Rejected")
                 .field("code", code)
@@ -89,7 +103,10 @@ impl PartialEq for PromptTranslation {
             (
                 Self::ChangedWithReply { translator: a },
                 Self::ChangedWithReply { translator: b },
-            ) => Arc::ptr_eq(a, b),
+            )
+            | (Self::ReplyOnly { translator: a }, Self::ReplyOnly { translator: b }) => {
+                Arc::ptr_eq(a, b)
+            }
             (Self::Rejected { code: a, .. }, Self::Rejected { code: b, .. }) => a == b,
             _ => false,
         }
@@ -334,6 +351,50 @@ mod tests {
         .unwrap();
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert_eq!(text_of(&req.items[2]), "继续");
+    }
+
+    #[tokio::test]
+    async fn reply_only_forwards_the_same_handle_without_reparsing() {
+        struct Reply;
+
+        #[async_trait]
+        impl ReplyInjection for Reply {
+            fn echo(&self) -> String {
+                panic!("准备请求时不应读取回显")
+            }
+
+            async fn suffix(&self, _: &str, _: bool) -> String {
+                panic!("准备请求时不应翻译回复")
+            }
+        }
+
+        let reply: Arc<dyn ReplyInjection> = Arc::new(Reply);
+        let plugin: Arc<dyn PromptTranslator> = Arc::new(Recorder {
+            enabled: true,
+            outcome: PromptTranslation::ReplyOnly {
+                translator: Arc::clone(&reply),
+            },
+            calls: Arc::default(),
+        });
+        let mut req = request();
+        // 仅用作重跑探针：after_parse() 会清除消息块上的 global 标记。
+        req.items[0].cache_scope = Some("global".into());
+        let original = req.clone();
+        let outcome = translate_prompt(
+            Some(&plugin),
+            &mut req,
+            PromptTranslationScope {
+                claude_slot: true,
+                anthropic_inbound: true,
+            },
+            budget(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(req, original);
+        assert!(Arc::ptr_eq(&outcome.into_reply().unwrap(), &reply));
     }
 
     #[tokio::test]

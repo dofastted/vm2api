@@ -92,6 +92,29 @@ struct OpenText {
     frozen: bool,
 }
 
+/// 仅供客户端展示。原事件始终由调用者持有，不能从展开后的数组位置猜来源。
+pub(crate) enum ReplyDisplay {
+    Echo(String),
+    Suffix { index: u32, text: String },
+}
+
+impl ReplyDisplay {
+    /// 原事件可能先排出上一块被恢复器、遮罩或限额器暂存的英文尾字。
+    pub(crate) fn follows(&self, event: &FlatStreamEvent) -> bool {
+        matches!((self, event), (
+            Self::Suffix { index, .. },
+            FlatStreamEvent::TextDelta { index: previous, .. }
+        ) if index == previous)
+    }
+
+    pub(crate) fn into_parts(self) -> (u32, String) {
+        match self {
+            Self::Echo(text) => (ECHO_INDEX, text),
+            Self::Suffix { index, text } => (index, text),
+        }
+    }
+}
+
 /// Streaming state machine over [`FlatStreamEvent`]s (`createAppendStream`). Deltas pass
 /// through; the Chinese segment of each text block rides one final delta just before the
 /// block ends (the next event on another index, `Stop`, `Error`, or stream end); the echo
@@ -106,7 +129,7 @@ pub(crate) struct ReplyStream {
     /// Asked once per stream; the client's cancellation is the gateway's to observe.
     cancelled: std::sync::atomic::AtomicBool,
     /// The echo is still to be injected ahead of the first block-opening event.
-    pending_echo: bool,
+    pending_echo: Option<String>,
     open: Option<OpenText>,
     /// Indexes that carried a signature or citations before their text: a citation can
     /// arrive ahead of the deltas, so the block freezes the moment it opens.
@@ -115,11 +138,11 @@ pub(crate) struct ReplyStream {
 
 impl ReplyStream {
     pub(crate) fn new(reply: Arc<dyn ReplyInjection>) -> Self {
-        let pending_echo = !reply.echo().is_empty();
+        let echo = reply.echo();
         Self {
             reply,
             cancelled: std::sync::atomic::AtomicBool::new(false),
-            pending_echo,
+            pending_echo: (!echo.is_empty()).then_some(echo),
             open: None,
             frozen: std::collections::HashSet::new(),
         }
@@ -135,118 +158,79 @@ impl ReplyStream {
         self.cancelled.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Feed one event; returns the events to emit in its place. The English passes through
-    /// unchanged; the Chinese segment of a text block is emitted just before the block ends.
-    pub(crate) async fn push(&mut self, event: FlatStreamEvent) -> Vec<FlatStreamEvent> {
-        let mut out = Vec::with_capacity(3);
-        if self.pending_echo {
-            let opens_block = match &event {
-                FlatStreamEvent::TextDelta { text, .. } => !text.is_empty(),
-                FlatStreamEvent::ThinkingStart { .. }
-                | FlatStreamEvent::ToolCallStart { .. }
-                | FlatStreamEvent::TextCitation { .. }
-                | FlatStreamEvent::SealedThinking { .. }
-                | FlatStreamEvent::SearchResult { .. }
-                | FlatStreamEvent::MediaOutput { .. } => true,
-                _ => false,
-            };
-            if opens_block {
-                self.pending_echo = false;
-                let echo = self.reply.echo();
-                if !echo.is_empty() {
-                    out.push(FlatStreamEvent::TextDelta {
-                        index: ECHO_INDEX,
-                        text: echo,
-                        phase: None,
-                    });
-                }
-            }
-        }
+    /// 只借用上游原文，避免把本地还原的路径和脱敏值交给翻译服务。
+    /// 首块前插回显；有非空正文待译时，首块必然已经打开，两者不会同时出现。
+    pub(crate) async fn push(&mut self, event: &FlatStreamEvent) -> Option<ReplyDisplay> {
+        let opens_block = match event {
+            FlatStreamEvent::TextDelta { text, .. } => !text.is_empty(),
+            FlatStreamEvent::ThinkingStart { .. }
+            | FlatStreamEvent::ToolCallStart { .. }
+            | FlatStreamEvent::TextCitation { .. }
+            | FlatStreamEvent::SealedThinking { .. }
+            | FlatStreamEvent::SearchResult { .. }
+            | FlatStreamEvent::MediaOutput { .. } => true,
+            _ => false,
+        };
+        let echo = if opens_block {
+            self.pending_echo.take().map(ReplyDisplay::Echo)
+        } else {
+            None
+        };
         match event {
-            FlatStreamEvent::TextDelta { index, text, phase } => {
-                match &mut self.open {
-                    Some(open) if open.index == index && !open.frozen => {
-                        open.text.push_str(&text);
-                    }
-                    Some(open) if open.index != index => {
-                        let frozen = self.frozen.contains(&index);
-                        let closed = std::mem::replace(
-                            open,
-                            OpenText {
-                                index,
-                                text: text.clone(),
-                                frozen,
-                            },
-                        );
-                        push_tail(&mut out, &*self.reply, &closed, self.is_cancelled()).await;
-                    }
-                    Some(open) => {
-                        // Frozen (a signature or citations arrived): pass through.
-                        open.text.push_str(&text);
-                    }
-                    None => {
-                        self.open = Some(OpenText {
-                            index,
-                            text: text.clone(),
-                            frozen: self.frozen.contains(&index),
-                        });
-                    }
+            FlatStreamEvent::TextDelta { index, text, .. } => {
+                let tail = if self.open.as_ref().is_some_and(|open| open.index != *index) {
+                    self.flush().await
+                } else {
+                    None
+                };
+                let open = self.open.get_or_insert_with(|| OpenText {
+                    index: *index,
+                    text: String::new(),
+                    frozen: self.frozen.contains(index),
+                });
+                if !open.frozen {
+                    open.text.push_str(text);
                 }
-                out.push(FlatStreamEvent::TextDelta { index, text, phase });
+                return echo.or(tail);
             }
-            FlatStreamEvent::TextSignature { index, signature } => {
-                self.frozen.insert(index);
-                if let Some(open) = &mut self.open {
-                    if open.index == index {
-                        open.frozen = true;
-                    }
+            FlatStreamEvent::TextSignature { index, .. }
+            | FlatStreamEvent::TextCitation { index, .. } => {
+                self.frozen.insert(*index);
+                if let Some(open) = &mut self.open
+                    && open.index == *index
+                {
+                    open.frozen = true;
                 }
-                out.push(FlatStreamEvent::TextSignature { index, signature });
-            }
-            FlatStreamEvent::TextCitation { index, citation } => {
-                self.frozen.insert(index);
-                if let Some(open) = &mut self.open {
-                    if open.index == index {
-                        open.frozen = true;
-                    }
-                }
-                out.push(FlatStreamEvent::TextCitation { index, citation });
             }
             FlatStreamEvent::ToolCallStart { .. }
             | FlatStreamEvent::ThinkingStart { .. }
             | FlatStreamEvent::SealedThinking { .. }
             | FlatStreamEvent::SearchResult { .. }
             | FlatStreamEvent::MediaOutput { .. }
-            | FlatStreamEvent::Stop { .. } => {
-                if let Some(open) = self.open.take() {
-                    push_tail(&mut out, &*self.reply, &open, self.is_cancelled()).await;
-                }
-                out.push(event);
-            }
-            FlatStreamEvent::Error(_) => {
-                // The answer failed; a segment of a broken reply is meaningless. Drop the
-                // open block and let the error through untouched.
-                let _ = self.open.take();
-                out.push(event);
-            }
+            | FlatStreamEvent::Stop { .. } => return echo.or(self.flush().await),
+            FlatStreamEvent::Error(_) => self.open = None,
             FlatStreamEvent::KeepAlive
             | FlatStreamEvent::Usage(_)
             | FlatStreamEvent::MessageStart { .. }
             | FlatStreamEvent::ThinkingDelta { .. }
             | FlatStreamEvent::ThinkingSignature { .. }
             | FlatStreamEvent::ToolCallArgsDelta { .. }
-            | FlatStreamEvent::ToolCallEnd { .. } => out.push(event),
+            | FlatStreamEvent::ToolCallEnd { .. } => {}
         }
-        out
+        echo
     }
 
-    /// Stream end: the last open text block gets its segment here.
-    pub(crate) async fn flush(&mut self) -> Vec<FlatStreamEvent> {
-        let mut out = Vec::new();
-        if let Some(open) = self.open.take() {
-            push_tail(&mut out, &*self.reply, &open, self.is_cancelled()).await;
+    /// 正常闭块或无显式 Stop 的 EOF，至多追加一次译文。
+    pub(crate) async fn flush(&mut self) -> Option<ReplyDisplay> {
+        let open = self.open.take()?;
+        if open.frozen {
+            return None;
         }
-        out
+        let text = suffix(&*self.reply, &open.text, self.is_cancelled()).await;
+        (!text.is_empty()).then_some(ReplyDisplay::Suffix {
+            index: open.index,
+            text,
+        })
     }
 }
 
@@ -254,24 +238,3 @@ impl ReplyStream {
 /// client encoder (which hands out client indexes in first-seen order) opens it first and
 /// shifts every real block by one — #4058's `shift = 1`.
 const ECHO_INDEX: u32 = u32::MAX;
-
-/// Close one open text block: its Chinese segment rides one final delta ahead of whatever
-/// ends the block.
-async fn push_tail(
-    out: &mut Vec<FlatStreamEvent>,
-    reply: &dyn ReplyInjection,
-    open: &OpenText,
-    cancelled: bool,
-) {
-    if open.frozen {
-        return;
-    }
-    let tail = suffix(reply, &open.text, cancelled).await;
-    if !tail.is_empty() {
-        out.push(FlatStreamEvent::TextDelta {
-            index: open.index,
-            text: tail,
-            phase: None,
-        });
-    }
-}

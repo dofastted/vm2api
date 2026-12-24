@@ -15,6 +15,7 @@ use super::{
 
 use crate::anthropic_rate_limits::AnthropicResponseHeadersTap;
 use crate::codex_rate_limits::CodexRateLimitTap;
+use crate::reply_injection::{ReplyDisplay, ReplyStream};
 
 pub(super) const MAX_UPSTREAM_JSON_BYTES: usize = 32 * 1024 * 1024;
 
@@ -440,13 +441,38 @@ impl GenericStreamMaskState {
     }
 }
 
+/// 展示段是完整文本，独立还原、遮罩；不触碰原流的跨帧缓冲或任何记录状态。
+fn encode_display(
+    display: ReplyDisplay,
+    id_map: &AttemptIdMap,
+    mask_cfg: Option<&PersonaResponseMaskConfig>,
+    encoder: &mut dyn ClientStreamEncoder,
+    out: &mut BytesMut,
+) {
+    let (index, mut text) = display.into_parts();
+    if let std::borrow::Cow::Owned(restored) = id_map.restore_mapped_text_cow(&text) {
+        text = restored;
+    }
+    if let Some(cfg) = mask_cfg {
+        text = super::mask_persona_response_text(&text, cfg).0;
+    }
+    let _ = encoder.encode(
+        FlatStreamEvent::TextDelta {
+            index,
+            text,
+            phase: None,
+        },
+        out,
+    );
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Events update the active stream's encoding, restoration, masking, limiter, and observation state"
 )]
 pub(super) async fn encode_stream_events(
     raw_events: Vec<FlatStreamEvent>,
-    reply_stream: Option<&mut crate::reply_injection::ReplyStream>,
+    mut reply_stream: Option<&mut ReplyStream>,
     restorer: &mut SseRedactionRestorer,
     limiter: &mut Option<ClientOutputLimiter>,
     encoder: &mut dyn ClientStreamEncoder,
@@ -459,38 +485,14 @@ pub(super) async fn encode_stream_events(
     mask_state: &mut GenericStreamMaskState,
 ) -> BytesMut {
     let mut out_bytes = BytesMut::new();
-    // The response side of `claude-translation` expands each upstream event into a slice
-    // whose first item is the original and whose rest are the plugin's own (the Chinese
-    // segment of a closing text block, the echo block). Everything the gateway records —
-    // usage facts, stop/error observations, the collected response for session stores — and
-    // the output limiter see the original only, exactly as before the plugin: the appended
-    // Chinese is display copy for the human, never part of the recorded answer, and it must
-    // not eat into the client's output limit. The client encoder sees the whole slice.
-    // `None` keeps the prior single path untouched.
-    let expanded: Vec<Vec<FlatStreamEvent>> = match reply_stream {
-        Some(stream) => {
-            let mut expanded = Vec::with_capacity(raw_events.len());
-            for event in raw_events {
-                if limiter
-                    .as_ref()
-                    .is_some_and(ClientOutputLimiter::is_triggered)
-                {
-                    break;
-                }
-                expanded.push(stream.push(event).await);
-            }
-            expanded
-        }
-        None => raw_events.into_iter().map(|ev| vec![ev]).collect(),
-    };
-    let mut emit_one = |event: FlatStreamEvent| {
-        if let FlatStreamEvent::Usage(ref event_usage) = event {
+    let mut record = |event: &FlatStreamEvent| {
+        if let FlatStreamEvent::Usage(event_usage) = event {
             usage.merge_from(event_usage);
         }
         if matches!(event, FlatStreamEvent::Error(_)) {
             *saw_error_event = true;
         }
-        if let FlatStreamEvent::Stop { ref reason, .. } = event {
+        if let FlatStreamEvent::Stop { reason, .. } = event {
             if *reason == FlatStopReason::Refusal {
                 *saw_refusal = true;
             }
@@ -501,55 +503,62 @@ pub(super) async fn encode_stream_events(
         if let Some(collector) = collector.as_mut() {
             collector.push(event.clone());
         }
-        let _ = encoder.encode(event, &mut out_bytes);
     };
 
-    for events in expanded {
+    for mut event in raw_events {
         if limiter
             .as_ref()
             .is_some_and(ClientOutputLimiter::is_triggered)
         {
             break;
         }
-        // The restoration and masking pipelines are stateful: every original runs them
-        // exactly once, together with the plugin's own events so their text keeps the same
-        // mappings. The first (original) masked result then feeds the limiter and the
-        // recording path; the whole masked slice feeds the encoder.
-        let mut masked_slice: Vec<Vec<FlatStreamEvent>> = Vec::with_capacity(events.len());
-        for mut event in events {
-            let mut pre_flushed = Vec::new();
-            restorer.restore_stream_event(&mut event, id_map, &mut pre_flushed);
-            let mut masked = Vec::new();
-            for flushed in pre_flushed {
-                mask_state.process_event(flushed, &mut masked);
-            }
-            mask_state.process_event(event, &mut masked);
-            masked_slice.push(masked);
+        // 逐条取展示段，限额触发后不再预译同批剩余事件。
+        let mut display = match reply_stream.as_deref_mut() {
+            Some(stream) => stream.push(&event).await,
+            None => None,
+        };
+        let mut pre_flushed = Vec::new();
+        restorer.restore_stream_event(&mut event, id_map, &mut pre_flushed);
+        let mut masked = Vec::new();
+        for flushed in pre_flushed {
+            mask_state.process_event(flushed, &mut masked);
         }
-        // The original's masked result: usage, stop facts and the limiter, as before.
-        if let Some(original_masked) = masked_slice.first() {
-            if let Some(lim) = limiter.as_mut() {
-                let mut filtered = Vec::new();
-                for ev in original_masked {
-                    lim.push_event(ev.clone(), &mut filtered);
-                }
-                for ev in filtered {
-                    emit_one(ev);
-                }
-                if lim.is_triggered() {
-                    break;
-                }
-            } else {
-                for ev in original_masked {
-                    emit_one(ev.clone());
-                }
-            }
-        }
-        // The encoder sees the whole slice; only the original went through the limiter.
-        for masked in masked_slice.iter().skip(1) {
+        mask_state.process_event(event, &mut masked);
+        let ready = if let Some(lim) = limiter.as_mut() {
+            let mut filtered = Vec::new();
             for ev in masked {
-                emit_one(ev.clone());
+                lim.push_event(ev, &mut filtered);
             }
+            // 限额可能截掉待译原文的一部分，不能把完整译文补回去。
+            if lim.is_triggered() && matches!(display, Some(ReplyDisplay::Suffix { .. })) {
+                display = None;
+            }
+            filtered
+        } else {
+            masked
+        };
+        // 先排出上一块尚未发完的英文，再发译文，最后才允许新块或 Stop 关闭它。
+        for ev in ready {
+            if let Some(extra) = display.take_if(|extra| !extra.follows(&ev)) {
+                encode_display(
+                    extra,
+                    id_map,
+                    mask_state.mask_cfg.as_ref(),
+                    encoder,
+                    &mut out_bytes,
+                );
+            }
+            record(&ev);
+            let _ = encoder.encode(ev, &mut out_bytes);
+        }
+        if let Some(extra) = display {
+            encode_display(
+                extra,
+                id_map,
+                mask_state.mask_cfg.as_ref(),
+                encoder,
+                &mut out_bytes,
+            );
         }
     }
     out_bytes
@@ -562,9 +571,7 @@ pub(super) async fn encode_stream_events(
 pub(super) async fn flush_stream_tail(
     tx: &mpsc::Sender<Bytes>,
     tail_events: Vec<FlatStreamEvent>,
-    // The `claude-translation` tail (the last block's Chinese segment): display copy the
-    // encoder emits but the limiter, usage and the collected response never see.
-    reply_tail: Vec<FlatStreamEvent>,
+    mut reply_stream: Option<&mut ReplyStream>,
     restorer: &mut SseRedactionRestorer,
     limiter: &mut Option<ClientOutputLimiter>,
     encoder: &mut dyn ClientStreamEncoder,
@@ -583,11 +590,10 @@ pub(super) async fn flush_stream_tail(
             .as_ref()
             .is_some_and(ClientOutputLimiter::is_triggered)
     {
-        // The upstream tail runs the plain path (no plugin expansion); the reply tail is
-        // display copy: encode-only, never limited or recorded.
+        // 解码器可能在 EOF 才吐出正文、工具或 Stop，仍由同一状态机按序闭块。
         let tail_bytes = encode_stream_events(
             tail_events,
-            None,
+            reply_stream.as_deref_mut(),
             restorer,
             limiter,
             encoder,
@@ -600,26 +606,6 @@ pub(super) async fn flush_stream_tail(
             mask_state,
         )
         .await;
-        let reply_bytes = if reply_tail.is_empty() {
-            BytesMut::new()
-        } else {
-            encode_stream_events(
-                reply_tail,
-                None,
-                restorer,
-                &mut None,
-                encoder,
-                &mut FlatUsage::default(),
-                &mut None,
-                &mut false,
-                &mut false,
-                &mut None,
-                id_map,
-                mask_state,
-            )
-            .await
-        };
-        let tail_bytes: BytesMut = tail_bytes.iter().copied().chain(reply_bytes).collect();
         if !tail_bytes.is_empty() {
             let frozen = tail_bytes.freeze();
             if let Some(tap) = debug_resp_tap.as_deref_mut() {
@@ -651,32 +637,47 @@ pub(super) async fn flush_stream_tail(
         } else {
             final_masked
         };
-        if !final_remaining.is_empty() {
-            let mut remaining_bytes = BytesMut::new();
-            for event in final_remaining {
-                if let FlatStreamEvent::Usage(ref event_usage) = event {
-                    usage.merge_from(event_usage);
-                }
-                if let FlatStreamEvent::Stop { ref reason, .. } = event {
-                    if *reason == FlatStopReason::Refusal {
-                        *saw_refusal = true;
-                    }
-                    if let Some(sr) = flat_stop_reason_to_log(reason) {
-                        *observed_stop_reason = Some(sr);
-                    }
-                }
-                if let Some(collector) = collector.as_mut() {
-                    collector.push(event.clone());
-                }
-                let _ = encoder.encode(event, &mut remaining_bytes);
+        let mut remaining_bytes = BytesMut::new();
+        for event in final_remaining {
+            if let FlatStreamEvent::Usage(ref event_usage) = event {
+                usage.merge_from(event_usage);
             }
-            if !remaining_bytes.is_empty() {
-                let frozen = remaining_bytes.freeze();
-                if let Some(tap) = debug_resp_tap.as_deref_mut() {
-                    tap.push_bytes(&frozen);
+            if let FlatStreamEvent::Stop { ref reason, .. } = event {
+                if *reason == FlatStopReason::Refusal {
+                    *saw_refusal = true;
                 }
-                tx.send(frozen).await?;
+                if let Some(sr) = flat_stop_reason_to_log(reason) {
+                    *observed_stop_reason = Some(sr);
+                }
             }
+            if let Some(collector) = collector.as_mut() {
+                collector.push(event.clone());
+            }
+            let _ = encoder.encode(event, &mut remaining_bytes);
+        }
+        // 没有 Stop 时，最后一段译文要等所有真实尾字发完，且必须在 finish 前发出。
+        if !truncated
+            && !*saw_error_event
+            && !limiter
+                .as_ref()
+                .is_some_and(ClientOutputLimiter::is_triggered)
+            && let Some(stream) = reply_stream
+            && let Some(extra) = stream.flush().await
+        {
+            encode_display(
+                extra,
+                id_map,
+                mask_state.mask_cfg.as_ref(),
+                encoder,
+                &mut remaining_bytes,
+            );
+        }
+        if !remaining_bytes.is_empty() {
+            let frozen = remaining_bytes.freeze();
+            if let Some(tap) = debug_resp_tap.as_deref_mut() {
+                tap.push_bytes(&frozen);
+            }
+            tx.send(frozen).await?;
         }
     }
 

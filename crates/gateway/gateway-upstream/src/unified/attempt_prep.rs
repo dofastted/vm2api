@@ -902,13 +902,8 @@ impl FailoverRunner {
         )
         .await
         .map_err(Step2NormalizeAbort::Translation)?;
-        // The response side of the plugin rides the outcome: the stream task and the
-        // non-streaming finaliser ask it to append each block's Chinese segment.
-        if let crate::prompt_translation::PromptTranslation::ChangedWithReply { translator } =
-            outcome
-        {
-            *reply_injection = Some(translator);
-        }
+        // 无论本轮请求是否改写，流式与非流式响应都沿用引擎给出的句柄。
+        *reply_injection = outcome.into_reply();
         if parsed.facts.has_remote_images && materialize_images_cfg {
             let mat_rem = deadline.saturating_duration_since(Instant::now());
             if mat_rem.is_zero() {

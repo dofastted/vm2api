@@ -765,11 +765,13 @@ impl PromptTranslator for GatewayPromptTranslator {
                     status = outcome.meta.as_ref().map(|meta| meta.status),
                     "[plugin:claude-translation] prompt"
                 );
-                if outcome.changed
-                    && let Some(reply) = outcome.reply
-                {
-                    PromptTranslation::ChangedWithReply {
-                        translator: std::sync::Arc::new(GatewayReplyInjection(reply)),
+                // 工具回合可能只需翻译最终答复，是否保留句柄由引擎决定。
+                if let Some(reply) = outcome.reply {
+                    let translator = Arc::new(GatewayReplyInjection(reply));
+                    if outcome.changed {
+                        PromptTranslation::ChangedWithReply { translator }
+                    } else {
+                        PromptTranslation::ReplyOnly { translator }
                     }
                 } else if outcome.changed {
                     PromptTranslation::Changed
@@ -1243,6 +1245,66 @@ mod translation_tests {
                 reason: "translation_timeout",
             }
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tool_result_keeps_only_the_reply_when_reply_translation_is_enabled() {
+        use gateway_ir::{CacheTtl, FlatBlock, FlatItem};
+
+        let original = [
+            FlatItem::user_text(0, "查一下结果"),
+            FlatItem {
+                block: FlatBlock::ToolCall {
+                    call_id: "q".into(),
+                    name: "lookup".into(),
+                    args_json: "{}".into(),
+                    signature: None,
+                },
+                ..FlatItem::assistant_text(1, "")
+            },
+            FlatItem {
+                block: FlatBlock::ToolResult {
+                    call_id: "q".into(),
+                    tool_name: None,
+                    output_text: "done".into(),
+                    attachments: Vec::new(),
+                    is_error: false,
+                    loaded_tools: Vec::new(),
+                },
+                cache_ttl: Some(CacheTtl::FiveMin),
+                ..FlatItem::user_text(2, "")
+            },
+        ];
+        let scope = PromptTranslationScope {
+            claude_slot: true,
+            anthropic_inbound: true,
+        };
+        let budget = PromptTranslationBudget {
+            deadline: Instant::now() + Duration::from_secs(5),
+            total_ms: 5_000,
+        };
+        for translate_replies in [true, false] {
+            let config = TranslationConfig {
+                enabled: true,
+                translate_replies,
+                ..TranslationConfig::default()
+            };
+            let plugin = stalled(config, "fixture-key");
+            let mut items = original.clone();
+            let outcome = plugin
+                .translate(&mut items, scope, budget, None, None)
+                .await;
+            assert_eq!(plugin.0.stats()["tool_result"], 1);
+            assert_eq!(items, original);
+            if translate_replies {
+                let PromptTranslation::ReplyOnly { translator } = outcome else {
+                    panic!("工具回合应保留回复翻译句柄");
+                };
+                assert!(translator.echo().is_empty());
+            } else {
+                assert_eq!(outcome, PromptTranslation::Untouched);
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

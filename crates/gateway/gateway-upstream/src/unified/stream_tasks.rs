@@ -1691,7 +1691,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         if flush_stream_tail(
             &tx,
             Vec::new(),
-            Vec::new(),
+            None,
             &mut restorer,
             &mut client_output_limiter,
             encoder.as_mut(),
@@ -1775,16 +1775,18 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 col.set_usage_iterations(Some(owned));
             }
         }
-        // The reply side's last open block: its Chinese segment rides ahead of the tail,
-        // as display copy the limiter and the collected response never see.
-        let reply_tail = match reply_stream.as_mut() {
-            Some(stream) => stream.flush().await,
-            None => Vec::new(),
-        };
+        // 末帧可能是唯一的正文或错误；在等待翻译前按上游原始事件记时、归因。
+        observe_stream_events_for_log(
+            &tail_evs,
+            started_at,
+            &mut first_token_ms,
+            &mut observed_stop_reason,
+            &mut stream_error,
+        );
         if flush_stream_tail(
             &tx,
             tail_evs,
-            reply_tail,
+            reply_stream.as_mut(),
             &mut restorer,
             &mut client_output_limiter,
             encoder.as_mut(),
