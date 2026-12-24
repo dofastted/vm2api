@@ -191,10 +191,16 @@ describe('seat snapshot merge', () => {
   })
 
   it('updates the effective Codex denominator even when only the limit changes', () => {
-    const vm: Vm = { id: 'c', platform: 'openai', sessions: { active: 1, max: 0 } }
+    const vm: Vm = {
+      id: 'c',
+      platform: 'openai',
+      sessions: { active: 1, max: 0 },
+    }
     const frame = (max: number): PoolSeatSnapshot => ({
       ...snap({}),
-      codex_seats: { c: { seats_used: 1, seats_max: max, inflight: 1, queue_depth: 0 } },
+      codex_seats: {
+        c: { seats_used: 1, seats_max: max, inflight: 1, queue_depth: 0 },
+      },
     })
     const full = mergeSeatVm(vm, frame(1))
     expect(vmSessionOccupancy(full)).toMatchObject({ max: 1, isFull: true })
