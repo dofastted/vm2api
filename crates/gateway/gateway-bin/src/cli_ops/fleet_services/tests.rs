@@ -17,6 +17,7 @@ struct Panel {
     /// The kernel sync reports a failed slot, which the server answers with 400.
     sync_fails: std::sync::atomic::AtomicBool,
     calls: Mutex<Vec<(String, Value)>>,
+    egress: Mutex<Value>,
 }
 
 impl Panel {
@@ -77,6 +78,13 @@ async fn serve(panel: Arc<Panel>) -> String {
                     Json(json!({ "data": p.telemetry.lock().clone() }))
                 },
             ),
+        )
+        .route(
+            "/api/panel/proxies/replace-go",
+            post(|State(p): State<Arc<Panel>>| async move {
+                p.note("egress", Value::Null);
+                Json(json!({ "data": p.egress.lock().clone() }))
+            }),
         )
         .route(
             "/api/panel/fleet/reconcile",
@@ -140,6 +148,7 @@ async fn refresh_waits_for_the_panel_then_syncs_kernels_and_telemetry() {
         { "id": "vm-a", "ok": false, "code": "telemetry_not_ready" },
         { "id": "vm-b", "ok": false, "code": "telemetry_unsupported" },
     ] });
+    *panel.egress.lock() = json!({ "ok": true, "items": [] });
     let base = serve(panel.clone()).await;
 
     let done = execute(&cli(&[]), &env(&base)).await.unwrap();
@@ -149,7 +158,8 @@ async fn refresh_waits_for_the_panel_then_syncs_kernels_and_telemetry() {
     assert_eq!(done.report["kernel_sync"]["ok_count"], 1);
     let calls = panel.calls.lock();
     let paths: Vec<&str> = calls.iter().map(|(p, _)| p.as_str()).collect();
-    assert_eq!(paths, ["vms", "nodes", "sync", "telemetry"]);
+    // A helper that is still the Go program only changes when something rebuilds it.
+    assert_eq!(paths, ["vms", "nodes", "sync", "telemetry", "egress"]);
     assert_eq!(calls[2].1, json!({ "restart": true }));
     assert_eq!(
         calls[3].1,
@@ -179,6 +189,28 @@ async fn a_slot_level_telemetry_failure_fails_the_refresh() {
     let base = serve(panel).await;
 
     assert!(!execute(&cli(&[]), &env(&base)).await.unwrap().ok);
+}
+
+#[tokio::test]
+async fn an_egress_helper_that_fails_to_switch_fails_the_refresh_by_name() {
+    let panel = Arc::new(Panel::default());
+    *panel.telemetry.lock() = json!({ "items": [] });
+    *panel.egress.lock() = json!({ "ok": false, "items": [
+        { "proxy_id": "px-1", "result": "replaced", "ms": 900 },
+        { "proxy_id": "px-2", "result": "failed", "error": "no answer" },
+        { "proxy_id": "px-3", "result": "not_attempted" },
+    ] });
+    let base = serve(panel).await;
+
+    let done = execute(&cli(&[]), &env(&base)).await.unwrap();
+
+    assert!(!done.ok);
+    let text = done.warnings.join("\n");
+    assert!(
+        text.contains("px-2") && text.contains("no answer"),
+        "{text}"
+    );
+    assert!(text.contains("px-3"), "{text}");
 }
 
 #[tokio::test]
