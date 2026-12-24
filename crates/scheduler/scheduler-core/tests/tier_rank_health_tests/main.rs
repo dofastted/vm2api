@@ -752,3 +752,8 @@ async fn gemini_host_observe_health_200_recovers_while_fleet_breaker_tripped() {
     gemini_pool_and_quota::gemini_host_observe_health_200_recovers_while_fleet_breaker_tripped()
         .await;
 }
+
+#[tokio::test]
+async fn hot_added_node_seeds_swrr_to_peer_median_and_rotates_evenly_despite_occupied_seats() {
+    ranking_and_swrr::hot_added_node_seeds_swrr_to_peer_median_and_rotates_evenly_despite_occupied_seats().await;
+}

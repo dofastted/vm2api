@@ -110,6 +110,40 @@ impl SchedulerEngine {
         armed
     }
 
+    /// Arm canary wakeup (`concurrency = 1` for `canary_duration_ms`, default 3 min) on newly
+    /// hot-added Anthropic (`claude_vm`) nodes that have never completed a request
+    /// (`last_success_at_ms == 0`), protecting fresh accounts from an initial concurrency burst.
+    pub fn arm_new_claude_node_canaries(
+        &self,
+        new_node_keys: &[NodeKey],
+        now_ms: u64,
+        canary_duration_ms: u64,
+    ) -> usize {
+        if new_node_keys.is_empty() {
+            return 0;
+        }
+        let duration = if canary_duration_ms == 0 {
+            COLD_NODE_CANARY_DURATION_MS
+        } else {
+            canary_duration_ms
+        };
+        let until = now_ms.saturating_add(duration);
+        let mut armed = 0usize;
+        for nk in new_node_keys {
+            if let Some(rt) = self.nodes.get(nk) {
+                let mut st = rt.inner.lock();
+                if st.last_success_at_ms == 0 && st.schedulable && !st.permanent_unschedulable {
+                    if st.canary_until_ms < until {
+                        st.canary_until_ms = until;
+                        st.sync_fast(&rt.fast);
+                        armed += 1;
+                    }
+                }
+            }
+        }
+        armed
+    }
+
     /// Pause scheduling on surviving peer nodes (e.g. same `/24` subnet cascade protection).
     /// Returns the list of node keys actually paused.
     pub fn pause_nodes_for_subnet_cascade(
@@ -363,5 +397,75 @@ mod tests {
             now + 600_000,
         );
         assert_eq!(paused, vec!["claude_vm:vm2".to_owned()]);
+    }
+
+    #[test]
+    fn hot_added_claude_node_via_sync_config_arms_canary_concurrency_one() {
+        let now = 20_000_000_000_u64;
+        let engine = make_engine_with_claude_nodes(&["vm1", "vm2"], now);
+        let cap = NodeCapacityConfig {
+            max_concurrency: 4,
+            ..Default::default()
+        };
+
+        // Initial bootstrap nodes should keep full concurrency when not idle-cold.
+        for id in ["vm1", "vm2"] {
+            let rt = engine
+                .nodes
+                .get(format!("claude_vm:{id}").as_str())
+                .unwrap();
+            let st = rt.inner.lock();
+            assert_eq!(st.effective_max_concurrency_at(&cap, now + 1_000), 4);
+        }
+
+        // Hot-add fresh Claude node `vm3` via sync_config.
+        let cur = engine.config.load();
+        let mut nodes = cur.raw.nodes.clone();
+        let mut pools = cur.raw.pools.clone();
+        let mut vm3 = nodes[0].clone();
+        vm3.node_key = NodeKey::from("claude_vm:vm3");
+        vm3.node_id = CompactString::const_new("vm3");
+        nodes.push(vm3);
+        pools[0].members.push(PoolMemberConfig {
+            node_key: NodeKey::from("claude_vm:vm3"),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::const_new("vm3"),
+            enabled: true,
+            member_role: MemberRole::default(),
+            weight_tier_override: None,
+            sub_weight_override: None,
+            prompt_mask_override: None,
+            member_order: 2,
+        });
+        let resp = engine.sync_config(scheduler_proto::ConfigSyncRequest {
+            config_version: 2,
+            config_snapshot: ConfigSnapshot {
+                config_version: 2,
+                pools,
+                nodes,
+                ..Default::default()
+            },
+        });
+        assert!(resp.applied);
+
+        // Freshly hot-added `vm3` is capped to concurrency=1 during the canary window, then
+        // recovers to 4; existing nodes remain unaffected.
+        {
+            let rt = engine.nodes.get("claude_vm:vm3").unwrap();
+            let st = rt.inner.lock();
+            assert_eq!(st.effective_max_concurrency_at(&cap, now + 1_000), 1);
+            assert_eq!(
+                st.effective_max_concurrency_at(&cap, now + COLD_NODE_CANARY_DURATION_MS + 1),
+                4
+            );
+        }
+        for id in ["vm1", "vm2"] {
+            let rt = engine
+                .nodes
+                .get(format!("claude_vm:{id}").as_str())
+                .unwrap();
+            let st = rt.inner.lock();
+            assert_eq!(st.effective_max_concurrency_at(&cap, now + 1_000), 4);
+        }
     }
 }

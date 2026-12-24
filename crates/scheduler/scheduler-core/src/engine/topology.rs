@@ -963,7 +963,13 @@ impl SchedulerEngine {
             let _ = self.get_or_ensure_node_state(&node.node_key);
         }
 
-        let (merged_nodes, evict_nodes, bypass_crag_license_nodes, cred_health_policy) = {
+        let (
+            merged_nodes,
+            evict_nodes,
+            bypass_crag_license_nodes,
+            cred_health_policy,
+            hot_added_claude_nodes,
+        ) = {
             let mut topo = self.topology_overlay.lock();
             let cur = self.config.load();
             let cur_ver = cur.config_version();
@@ -978,6 +984,22 @@ impl SchedulerEngine {
             req.config_snapshot.config_version = req.config_version;
             topo.base_snapshot = req.config_snapshot;
             let merged = topo.build_merged();
+            let had_existing_nodes = !cur.raw.nodes.is_empty();
+            let hot_added_claude_nodes: Vec<NodeKey> = if had_existing_nodes {
+                merged
+                    .snapshot
+                    .nodes
+                    .iter()
+                    .filter(|n| {
+                        n.node_type == NodeType::ClaudeVm
+                            && n.enabled
+                            && cur.get_node(&n.node_key).is_none()
+                    })
+                    .map(|n| n.node_key.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let node_meta: Vec<(NodeKey, NodeType, u32, Provider)> = merged
                 .snapshot
                 .nodes
@@ -1004,7 +1026,13 @@ impl SchedulerEngine {
             self.bootstrapped.store(true, Ordering::Release);
             self.control_plane_bootstrapped
                 .store(true, Ordering::Release);
-            (node_meta, evict_nodes, bypass_set, cred_health_policy)
+            (
+                node_meta,
+                evict_nodes,
+                bypass_set,
+                cred_health_policy,
+                hot_added_claude_nodes,
+            )
         };
 
         let mut health_locked_evict_nodes: SmallVec<[NodeKey; 4]> = SmallVec::new();
@@ -1024,6 +1052,7 @@ impl SchedulerEngine {
                 .entry(provider)
                 .or_insert_with(|| AtomicU64::new(now));
         }
+        let _ = self.arm_new_claude_node_canaries(&hot_added_claude_nodes, now, 0);
         let bypass_evict_nodes = self.sync_overlay_runtime_flags(&bypass_crag_license_nodes);
         for nk in &bypass_evict_nodes {
             if !evict_nodes.contains(nk) {
