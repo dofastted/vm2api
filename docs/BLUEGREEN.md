@@ -31,7 +31,7 @@ deploy/bluegreen/bg-deploy.sh --restart  # 普通重启当前颜色：带需要�
 | 5 激活 | 新实例收到 `SIGUSR2`：拿锁、跑后台任务。重叠期间会破坏旧实例在途请求的维护先推迟（重建出口容器/远端 gate、重启槽内核、备份） |
 | 6 切流量 | haproxy 新 `ready`、旧 `drain`（不断已有连接） |
 | 7 排空 | 旧实例收到 `SIGTERM`，在后台跑完剩下的流后退出；正在跑的备份会被中止 |
-| 8 收尾 | 旧容器退出后，后台 watcher 删掉它、把 haproxy 里的旧 server 设为 `maint`，给新实例 `SIGHUP`；新实例同步共享二进制、补做推迟的维护（`handover-exclusive`）。watcher 没跑完（被杀、宿主重启）时，新实例发现旧实例走了也会自己收尾（`handover-peer-gone`） |
+| 8 收尾 | 旧容器退出后，后台 watcher 删掉它、把 haproxy 里的旧 server 设为 `maint`，给新实例 `SIGHUP`；新实例同步共享二进制、补做推迟的维护（`handover-exclusive`），再把仍跑旧程序（Go，或旧版 Rust）的出口代理逐个换成当前程序（每个断一次连接，程序没变的不动），结果记进 `bluegreen/deploy.log`。watcher 没跑完（被杀、宿主重启）时，新实例发现旧实例走了也会自己收尾（`handover-peer-gone`） |
 
 重叠期间的保证：
 

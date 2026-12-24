@@ -17,6 +17,7 @@ struct Panel {
     /// The kernel sync reports a failed slot, which the server answers with 400.
     sync_fails: std::sync::atomic::AtomicBool,
     calls: Mutex<Vec<(String, Value)>>,
+    egress: Mutex<Value>,
 }
 
 impl Panel {
@@ -77,6 +78,15 @@ async fn serve(panel: Arc<Panel>) -> String {
                     Json(json!({ "data": p.telemetry.lock().clone() }))
                 },
             ),
+        )
+        .route(
+            "/api/panel/proxies/refresh-helpers",
+            post(|State(p): State<Arc<Panel>>| async move {
+                p.note("egress", Value::Null);
+                let report = p.egress.lock().clone();
+                let idle = json!({ "ok": true, "items": [] });
+                Json(json!({ "data": if report.is_null() { idle } else { report } }))
+            }),
         )
         .route(
             "/api/panel/fleet/reconcile",
@@ -149,7 +159,8 @@ async fn refresh_waits_for_the_panel_then_syncs_kernels_and_telemetry() {
     assert_eq!(done.report["kernel_sync"]["ok_count"], 1);
     let calls = panel.calls.lock();
     let paths: Vec<&str> = calls.iter().map(|(p, _)| p.as_str()).collect();
-    assert_eq!(paths, ["vms", "nodes", "sync", "telemetry"]);
+    // A helper that is still the Go program only changes when something rebuilds it.
+    assert_eq!(paths, ["vms", "nodes", "sync", "telemetry", "egress"]);
     assert_eq!(calls[2].1, json!({ "restart": true }));
     assert_eq!(
         calls[3].1,
@@ -168,7 +179,7 @@ async fn a_failed_kernel_sync_still_refreshes_telemetry_and_fails() {
 
     assert!(!done.ok);
     assert_eq!(done.report["kernel_sync"]["ok"], false);
-    assert_eq!(panel.calls.lock().last().unwrap().0, "telemetry");
+    assert!(panel.calls.lock().iter().any(|(p, _)| p == "telemetry"));
 }
 
 #[tokio::test]
@@ -179,6 +190,42 @@ async fn a_slot_level_telemetry_failure_fails_the_refresh() {
     let base = serve(panel).await;
 
     assert!(!execute(&cli(&[]), &env(&base)).await.unwrap().ok);
+}
+
+#[tokio::test]
+async fn an_egress_helper_that_fails_to_switch_fails_the_refresh_by_name() {
+    let panel = Arc::new(Panel::default());
+    *panel.telemetry.lock() = json!({ "items": [] });
+    *panel.egress.lock() = json!({ "ok": false, "items": [
+        { "proxy_id": "px-1", "result": "replaced", "ms": 900 },
+        { "proxy_id": "px-2", "result": "failed", "error": "no answer" },
+        { "proxy_id": "px-3", "result": "not_attempted" },
+    ] });
+    let base = serve(panel).await;
+
+    let done = execute(&cli(&[]), &env(&base)).await.unwrap();
+
+    assert!(!done.ok);
+    let text = done.warnings.join("\n");
+    assert!(
+        text.contains("px-2") && text.contains("no answer"),
+        "{text}"
+    );
+    assert!(text.contains("px-3"), "{text}");
+}
+
+#[tokio::test]
+async fn a_lost_egress_answer_keeps_the_slot_reports() {
+    let panel = Arc::new(Panel::default());
+    *panel.telemetry.lock() = json!({ "items": [] });
+    // Not an object: the client cannot read it as a report.
+    *panel.egress.lock() = json!("gone");
+    let base = serve(panel).await;
+
+    let done = execute(&cli(&[]), &env(&base)).await.unwrap();
+
+    assert!(!done.ok);
+    assert_eq!(done.report["kernel_sync"]["ok_count"], 1);
 }
 
 #[tokio::test]
