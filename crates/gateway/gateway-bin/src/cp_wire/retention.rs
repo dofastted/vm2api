@@ -1232,6 +1232,32 @@ mod tests {
         );
     }
 
+    /// The next cleanup run reads the file the panel saved.
+    #[tokio::test]
+    async fn evidence_limits_follow_a_panel_save() {
+        use vm2_panel::routing::{NoRoutingHooks, RoutingRuntime};
+        let file =
+            std::env::temp_dir().join(format!("vm2-evidence-save-{}.json", std::process::id()));
+        let panel =
+            RoutingRuntime::new(file.clone(), json!({}), std::sync::Arc::new(NoRoutingHooks));
+        panel
+            .put(json!({ "evidence": {
+                "refusal_retain_days": 3, "snapshot_retain_days": 2, "max_total_mb": 128
+            } }))
+            .await
+            .unwrap();
+        let written: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(
+            evidence_limits(&written),
+            Ok(EvidenceLimits {
+                refusal_retain_days: 3,
+                snapshot_retain_days: 2,
+                max_total_bytes: 128 * 1024 * 1024,
+            })
+        );
+    }
+
     #[test]
     fn evidence_limits_default_when_unset_and_reject_invalid_values() {
         let defaults = EvidenceLimits {
