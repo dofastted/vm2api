@@ -28,7 +28,7 @@ use vm2_slot::env::SlotEnv;
 use vm2_slot::jscompat_local::json::{JsValue, js_trim};
 use vm2_slot::json_bridge::{from_serde, to_serde};
 use vm2_slot::kind::{ModeOpts, is_custom_kvm_mode, is_kvm_runtime, slot_home, slot_user};
-use vm2_slot::naming::{container_name, slot_paths};
+use vm2_slot::naming::slot_paths;
 use vm2_slot::official_cc::{infer_tier, read_official_identity};
 use vm2_slot::slot_exec::{SlotExecOpts, slot_exec_argv};
 
