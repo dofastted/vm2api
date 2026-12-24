@@ -143,7 +143,7 @@ sudo bash /opt/vm2api/deploy/replace-db-to-pg.sh --rollback
 curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- db-rollback
 ```
 
-部署目录不是 `/opt/vm2api` 时加 `--dir /实际目录`。镜像安装用这种方式执行时，会先把 `deploy/replace-db-to-pg.sh` 换成 `main` 上的版本；下载不到就用机器上已有的脚本，并打印一行说明。直接运行部署目录里的脚本（`install.sh db-rollback`、`install-pg.sh --rollback`、`replace-db-to-pg.sh --rollback`）用的是已装的版本。源码安装始终用检出里的脚本。
+部署目录不是 `/opt/vm2api` 时加 `--dir /实际目录`。镜像安装用这种方式执行、且已装的脚本是 v2.0.146 或之后的版本时，会先把 `deploy/replace-db-to-pg.sh` 换成 `main` 上的版本；下载不到就用机器上已有的脚本，并打印一行说明。更早版本装下的脚本保持原样：它们写的备份没有原库身份记录，当前脚本不接受。直接运行部署目录里的脚本（`install.sh db-rollback`、`install-pg.sh --rollback`、`replace-db-to-pg.sh --rollback`）用的是已装的版本。源码安装始终用检出里的脚本。
 
 回滚检查要求：
 
