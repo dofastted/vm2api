@@ -89,7 +89,7 @@ function MiniStat({
         <div
           className={cn(
             'mt-0.5 text-[11.5px] text-muted-foreground/90',
-            wrapHint ? 'break-words' : 'truncate'
+            wrapHint ? 'break-words' : 'break-words md:truncate'
           )}
         >
           {hint}

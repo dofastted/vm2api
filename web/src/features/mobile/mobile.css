@@ -1498,6 +1498,283 @@
   }
 }
 
+/* ---------- 「更多」里的页面 ---------- */
+/* 五个主入口（.m-page）自己管尺寸，这里只兜底其余页面。
+   组件上的小字号、矮按钮是工具类写的，所以不放进 layer。 */
+@media (max-width: 767px) {
+  /* 字号和对比度连弹窗一起管，弹窗挂在 main 外面 */
+  :is(main:not(.m-page), [role='dialog']:not(.m-sheet), [role='alertdialog']) {
+    --text-tertiary: var(--muted-foreground);
+    /* fieldset 默认不肯比内容窄，长选项会把整张表单撑出屏幕 */
+    fieldset {
+      min-width: 0;
+    }
+    [data-slot='select-trigger'] {
+      max-width: 100%;
+      [data-slot='select-value'] {
+        min-width: 0;
+      }
+    }
+    :is(
+      .text-\[9px\],
+      .text-\[10px\],
+      .text-\[10\.5px\],
+      .text-\[11px\],
+      .text-\[11\.5px\],
+      .field-host
+    ) {
+      font-size: 12px;
+    }
+    /* 次要文字靠颜色区分就够了，再叠透明度就看不清 */
+    :is(
+      .text-muted-foreground\/90,
+      .text-muted-foreground\/80,
+      .text-muted-foreground\/75,
+      .text-muted-foreground\/70,
+      .text-muted-foreground\/60,
+      .text-muted-foreground\/50
+    ) {
+      color: var(--muted-foreground);
+    }
+    /* 状态色里偏亮的几档在白底上不到 4.5:1，换成状态轴的文字色 */
+    :is(
+      .text-emerald-500,
+      .text-emerald-600,
+      .text-green-500,
+      .text-green-600
+    ):not(svg) {
+      color: var(--status-ok);
+    }
+    :is(.text-rose-500, .text-red-500):not(svg) {
+      color: var(--status-bad);
+    }
+    :is(.text-amber-500, .text-amber-600):not(svg) {
+      color: var(--status-caution);
+    }
+    :is(.text-orange-500, .text-orange-600):not(svg) {
+      color: var(--status-warn);
+    }
+    :is(
+      .opacity-60,
+      .opacity-65,
+      .opacity-70,
+      .opacity-75,
+      .opacity-80,
+      .opacity-85
+    ):not(svg, .animate-ping) {
+      opacity: 1;
+    }
+  }
+  /* 保存条浮在页面上，滚到底时给最后一段内容让出位置 */
+  main:has([data-slot='save-bar']) {
+    padding-bottom: calc(5.75rem + var(--bottom-inset));
+  }
+  /* 这两个类在页面、面板和弹窗里都要生效，面板和弹窗挂在 main 外面 */
+  :is(main, [role='dialog'], [role='alertdialog']) {
+    /* 单独放着的文字链接，句子里的不加 */
+    .m-tap {
+      position: relative;
+      z-index: 1;
+      display: inline-flex;
+      align-items: center;
+      min-width: 44px;
+      min-height: 44px;
+    }
+    /* 小徽章样子不变，上下留白算进可点范围，折行后也不会互相压住 */
+    .m-hit {
+      position: relative;
+      justify-content: center;
+      min-width: 44px;
+      margin-block: 14px;
+      &::after {
+        position: absolute;
+        inset: 50% 0 auto;
+        height: 44px;
+        translate: 0 -50%;
+        content: '';
+      }
+    }
+  }
+  main:not(.m-page) {
+    :is(button, a[data-slot='button'], select, summary, [role='tab']),
+    input:not([type='checkbox'], [type='radio'], [type='range']) {
+      min-height: 44px;
+    }
+    /* 只管独立的按钮：分段、页签靠内容撑宽，写死最小宽度字会挤出来 */
+    [data-slot='button']:not(.flex-1),
+    button:is(.size-6, .size-7, .size-8, .size-9) {
+      min-width: 44px;
+    }
+    summary {
+      align-content: center;
+    }
+    label:has(
+      input:is([type='checkbox'], [type='radio']),
+      [data-slot='checkbox'],
+      [data-slot='radio-group-item']
+    ) {
+      min-height: 44px;
+    }
+    [data-slot='tabs-list'] {
+      height: auto;
+      min-height: 50px;
+    }
+    /* 开关、勾选框和文字按钮样子不变，只撑开可点范围 */
+    :is(
+      [data-slot='switch'],
+      [data-slot='checkbox'],
+      [data-slot='radio-group-item'],
+      button[class*='underline-offset']
+    ) {
+      position: relative;
+      min-width: 0;
+      min-height: 0;
+      overflow: visible;
+      &::after {
+        position: absolute;
+        inset: 50% auto auto 50%;
+        width: max(100%, 44px);
+        height: max(100%, 44px);
+        translate: -50% -50%;
+        content: '';
+      }
+    }
+    button[class*='after:-inset']::after {
+      inset: 0;
+    }
+  }
+}
+
+/* 长页面的分段条 */
+.m-jump {
+  position: sticky;
+  top: var(--app-header-height);
+  z-index: 30;
+  display: flex;
+  gap: 4px;
+  margin: 0 -12px 12px;
+  padding: 4px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--background);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.m-jump button {
+  flex: none;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 12px;
+  border-radius: 10px;
+  background: var(--muted);
+  font-size: 14px;
+  white-space: nowrap;
+}
+@media (max-width: 767px) {
+  .m-jump ~ * [id^='jump-'],
+  .m-jump ~ [id^='jump-'] {
+    scroll-margin-top: calc(var(--app-header-height) + 64px);
+  }
+}
+
+/* 表格在手机上改成一行一张卡片：格子标 `data-label` 写列名，
+   `data-m` 定位置（head 名称、end 右上角、half 半行、full 整行、more 点开才看）。 */
+@media (max-width: 767px) {
+  .m-cards {
+    display: block;
+    min-width: 0;
+    :is(tbody, [role='rowgroup']) {
+      display: block;
+    }
+    /* 列名看不见但仍能读出来 */
+    :is(thead, [role='rowgroup']:has([role='columnheader'])) {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+    :is(tbody tr, [role='row']:has(> [role='cell'])) {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 10px 12px;
+      align-items: start;
+      height: auto;
+      padding: 12px 16px;
+    }
+    :is(tbody td, tbody th, [role='cell']) {
+      display: block;
+      grid-column: span 2;
+      width: auto;
+      min-width: 0;
+      max-width: none;
+      height: auto;
+      padding: 0;
+      text-align: start;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      &[data-label]::before {
+        display: block;
+        margin-bottom: 2px;
+        color: var(--muted-foreground);
+        font: 400 12px/1.4 var(--font-sans, inherit);
+        content: attr(data-label);
+      }
+      /* 电脑版一格放不下就截断，手机上换行看全 */
+      &[data-label] :is(.truncate, .whitespace-nowrap),
+      &[data-label].truncate {
+        overflow: visible;
+        white-space: normal;
+      }
+      &[data-m='head'] {
+        order: -2;
+        grid-column: span 4;
+      }
+      &[data-m='end'] {
+        order: -1;
+        justify-self: end;
+        text-align: end;
+      }
+      &[data-half] {
+        grid-column: span 3;
+      }
+      &:is([data-m='full'], [data-full], [colspan]) {
+        order: 1;
+        grid-column: 1 / -1;
+      }
+      &[data-m='more'] {
+        order: 2;
+      }
+      &[data-m='toggle'] {
+        order: 3;
+        grid-column: 1 / -1;
+        margin: -6px 0 -12px;
+      }
+    }
+    :is(tr, [role='row']):has(> [data-m='toggle'] [aria-expanded='false'])
+      > [data-m='more'] {
+      display: none;
+    }
+    [data-m='toggle'] button {
+      position: relative;
+      z-index: 1;
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      width: 100%;
+      color: var(--muted-foreground);
+      font-size: 13px;
+      svg {
+        width: 14px;
+        height: 14px;
+        transition: rotate 0.15s;
+      }
+      &[aria-expanded='true'] svg {
+        rotate: 180deg;
+      }
+    }
+  }
+}
+
 @media (max-height: 500px) {
   .m-stick {
     position: static;
