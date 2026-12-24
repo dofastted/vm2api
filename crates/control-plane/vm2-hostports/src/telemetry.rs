@@ -37,12 +37,13 @@ use vm2_kernelops::health::{KernelExec, kernel_paths};
 use vm2_panel::handlers::slots::detail::{
     crag_telemetry_status, named_kernel, to_public_kernel_health,
 };
-use vm2_panel::handlers::slots::process_status::{APPLY_SCOPES, TELEMETRY_STAYS_OFF};
+use vm2_panel::handlers::slots::process_status::{APPLY_SCOPES, telemetry_held_off};
 use vm2_panel::routing::TelemetryChange;
 use vm2_slot::env::SlotEnv;
 use vm2_slot::identity::projection::{PresetOpts, sync_slot_identity_timezone_and_preset};
 use vm2_slot::jscompat_local::json::{JsObject, JsValue, js_trim};
 use vm2_slot::json_bridge::{from_serde, to_serde};
+use vm2_slot::kernel_config::GuestIdentity;
 use vm2_slot::kind::{
     ModeOpts, VmKind, is_codex_vm, is_custom_kvm_mode, is_kvm_runtime, normalize_vm_kind,
     runtime_kind,
@@ -1404,23 +1405,24 @@ pub fn sync_native_telemetry_config(
     }
 }
 
-/// What a running CRAG kernel is sent once the slot's settings are published. A slot boot
-/// holds off (`ExecDeps::telemetry_stays_off`) is only ever told to turn telemetry off.
+/// What a running CRAG kernel is sent once the slot's settings are published. An on that
+/// `telemetry_held_off` refuses is not sent; the saved setting stands.
 async fn apply_live_crag_policy(
     project_root: &Path,
     record: &Value,
     enabled: bool,
-    stays_off: bool,
+    slot: GuestIdentity,
+    health: Option<&Value>,
     timeout_ms: u64,
     apply_fn: Option<&TelemetryApplyFn>,
 ) -> Value {
-    if enabled && stays_off {
+    if enabled && let Some(reason) = telemetry_held_off(slot, health) {
         return json!({
             "ok": true,
             "applied": false,
             "enabled": false,
             "code": "telemetry_held_off",
-            "error": TELEMETRY_STAYS_OFF,
+            "error": reason,
         });
     }
     verify_crag_telemetry_policy(project_root, record, enabled, timeout_ms, apply_fn).await
@@ -1984,7 +1986,8 @@ pub async fn apply_native_telemetry(
                 &deps.project_root,
                 &record,
                 enabled,
-                deps.telemetry_stays_off(&record, routing),
+                deps.guest_identity(&record, routing),
+                health.as_ref(),
                 timeout_ms,
                 hooks.apply_fn.as_ref(),
             )
@@ -2417,25 +2420,37 @@ mod stage3_telemetry_tests {
 
     #[tokio::test]
     async fn running_crag_kernel_accepts_the_published_telemetry_policy() {
-        for (stays_off, enabled) in [(false, true), (false, false), (true, true), (true, false)] {
-            let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let kernel = strict_kernel(sent.clone());
-            let res = apply_live_crag_policy(
-                Path::new("/tmp"),
-                &json!({ "id": "vm-strict-1" }),
-                enabled,
-                stays_off,
-                2000,
-                Some(&kernel),
-            )
-            .await;
-            assert_eq!(res["ok"], true, "{res}");
-            if stays_off && enabled {
-                assert_eq!(res["applied"], false, "{res}");
-                assert!(sent.lock().unwrap().is_empty());
-            } else {
-                assert_eq!(res["applied"], true, "{res}");
-                assert_eq!(*sent.lock().unwrap(), vec![json!({ "enabled": enabled })]);
+        let current = json!({ "ok": true, "crag_native_tui_telemetry_v1": true });
+        let old = json!({ "ok": true });
+        for slot in [
+            GuestIdentity::NotUsed,
+            GuestIdentity::PushedKernel,
+            GuestIdentity::SharedStoreKernel,
+        ] {
+            for health in [Some(&current), Some(&old), None] {
+                for enabled in [true, false] {
+                    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+                    let kernel = strict_kernel(sent.clone());
+                    let res = apply_live_crag_policy(
+                        Path::new("/tmp"),
+                        &json!({ "id": "vm-strict-1" }),
+                        enabled,
+                        slot,
+                        health,
+                        2000,
+                        Some(&kernel),
+                    )
+                    .await;
+                    assert_eq!(res["ok"], true, "{res}");
+                    // Only a guest-identity slot on an old or unread kernel is not turned on.
+                    if enabled && slot != GuestIdentity::NotUsed && health != Some(&current) {
+                        assert_eq!(res["applied"], false, "{res}");
+                        assert!(sent.lock().unwrap().is_empty());
+                    } else {
+                        assert_eq!(res["applied"], true, "{res}");
+                        assert_eq!(*sent.lock().unwrap(), vec![json!({ "enabled": enabled })]);
+                    }
+                }
             }
         }
     }

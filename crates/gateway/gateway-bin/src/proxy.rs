@@ -4,7 +4,6 @@ use crate::handover::{GatewayRole, HandoverCoordinator};
 use crate::route_manifest::RouteOwnership;
 use crate::telemetry::{is_telemetry_path, telemetry_intercept_response};
 use crate::wiring::{GatewayStatsCollector, SpecReloadCoordinator};
-use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
@@ -16,9 +15,6 @@ use gateway_upstream::{
     AgentSessionClient, ClusterDirectDialer, EnabledTargetPlatforms, FailoverRunner,
     InboundEndpointKind, PriceCatalog,
 };
-use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
 use scheduler_core::SchedulerEngine;
 use serde_json::json;
 use std::path::PathBuf;
@@ -28,9 +24,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod agent_sessions;
 mod agent_sessions_billing;
 mod auth_quota;
+mod fallback;
 mod image_key;
 mod internal_meta;
-mod node_proxy;
 mod unified_http;
 mod ws_codec;
 mod ws_session;
@@ -43,6 +39,8 @@ pub(crate) use auth_quota::{
     extract_api_key_token_with_uri, extract_client_ip, extract_device_id,
     flatten_headers_lowercase, is_model_allowed_by_key, rollback_rpm_bounded,
 };
+pub(crate) use fallback::{answer_unhandled, is_agent_sessions_request};
+use fallback::{answer_unhandled_websocket, is_websocket_upgrade};
 pub(crate) use image_key::{
     KeyOperation, authorize_key_operation, contains_forbidden, image_forbidden,
 };
@@ -52,12 +50,10 @@ use internal_meta::{
     handle_internal_gateway_stats, handle_internal_spec_reload, handle_leader_health,
     handle_v1_meta, reject_overloaded, restore_in_progress_429_response,
 };
-pub(crate) use node_proxy::{is_agent_sessions_request, proxy_http_streaming};
-use node_proxy::{is_websocket_upgrade, proxy_websocket_upgrade};
 pub use unified_http::resolve_request_id;
 pub(crate) use unified_http::{
     IngressIdentity, body_read_error_response, handle_unified_http, localized_error_response,
-    mark_node_proxied, rendered_to_axum_response, stamp_dataplane_response,
+    mark_unstamped, rendered_to_axum_response, stamp_dataplane_response,
 };
 use ws_session::handle_responses_websocket;
 
@@ -127,9 +123,6 @@ pub struct GatewayHttpState {
     pub handover: Arc<HandoverCoordinator>,
     pub dataplane_mode: DataplaneMode,
     pub dataplane_platforms: DataplanePlatforms,
-    /// Loopback host:port of the hosted Node control-plane child (e.g. `"127.0.0.1:8788"`).
-    pub node_addr: Arc<String>,
-    pub http_client: Client<HttpConnector, Body>,
     pub dataplane: Option<GatewayDataPlane>,
     pub internal_token: Option<Arc<String>>,
     pub stats: Option<GatewayStatsCollector>,
@@ -139,10 +132,9 @@ pub struct GatewayHttpState {
     pub max_body_bytes: usize,
     pub restoring: Arc<AtomicBool>,
     pub runtime_meta: Arc<GatewayRuntimeMeta>,
-    /// Route ownership manifest: classifies every request forwarded to Node (observe only).
+    /// Route ownership manifest: classifies every request that reaches the fallback (observe only).
     pub route_ownership: Arc<RouteOwnership>,
-    /// Optional in-process Rust control plane (mounted only when at least one control-plane
-    /// route group is assigned to `rust` via `KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_*`).
+    /// Optional in-process Rust control plane.
     pub control_plane: Option<Arc<ControlPlaneRuntime>>,
 }
 
@@ -150,14 +142,8 @@ impl GatewayHttpState {
     pub fn new(
         handover: Arc<HandoverCoordinator>,
         dataplane_mode: DataplaneMode,
-        node_addr: impl Into<String>,
         dataplane: Option<GatewayDataPlane>,
     ) -> Self {
-        let mut connector = HttpConnector::new();
-        connector.set_nodelay(true);
-        let http_client = Client::builder(TokioExecutor::new())
-            .pool_max_idle_per_host(128)
-            .build(connector);
         let restoring_env = std::env::var("KIN_GATEWAY_RESTORING")
             .ok()
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
@@ -165,8 +151,6 @@ impl GatewayHttpState {
             handover,
             dataplane_mode,
             dataplane_platforms: DataplanePlatforms::from_mode(dataplane_mode),
-            node_addr: Arc::new(node_addr.into()),
-            http_client,
             dataplane,
             internal_token: None,
             stats: None,
@@ -316,7 +300,7 @@ async fn handle_gateway_request(
         return handle_internal_gateway_stats(&state, req.headers());
     }
 
-    // 1b'. Internal route-ownership counters (token-protected): what was forwarded to Node and
+    // 1b'. Internal route-ownership counters (token-protected): what no handler answered and
     //      whether the route manifest knows it.
     if method == Method::GET && path == "/internal/v1/gateway/routes" {
         return handle_internal_gateway_routes(&state, req.headers());
@@ -359,7 +343,7 @@ async fn handle_gateway_request(
     }
 
     // 1e. CORS preflight `OPTIONS *` (`src/server.mjs:2759`, before Standby/Draining guards)
-    if method == Method::OPTIONS && state.route_ownership.other_owned_by_rust() {
+    if method == Method::OPTIONS {
         return crate::cp_routes::other_routes::handle_options_preflight(
             req.headers(),
             state.runtime_meta.base_url.as_deref(),
@@ -443,7 +427,7 @@ async fn handle_gateway_request(
     if method == Method::GET && path == "/health" {
         return handle_leader_health(&state);
     }
-    if method == Method::GET && path == "/" && state.route_ownership.other_owned_by_rust() {
+    if method == Method::GET && path == "/" {
         return handle_leader_health(&state);
     }
     if method == Method::GET && path == "/v1/meta" {
@@ -451,8 +435,8 @@ async fn handle_gateway_request(
     }
 
     // 4. WebSocket Upgrade: native Rust `/v1/responses` when Codex/API dataplane is enabled,
-    //    native Rust control-plane terminal/desktop/shell WS when its route group is `rust`,
-    //    otherwise transparent tunnel to hosted Node.
+    //    native Rust control-plane terminal/desktop/shell WS,
+    //    otherwise a 404.
     if is_websocket_upgrade(req.headers()) {
         if (path == "/v1/responses" || path == "/responses")
             && state.dataplane.is_some()
@@ -477,7 +461,7 @@ async fn handle_gateway_request(
                 return cp.dispatch_ws(req).await;
             }
         }
-        return proxy_websocket_upgrade(&state, req, inflight).await;
+        return answer_unhandled_websocket(&state, req, inflight).await;
     }
 
     // 4b. Plain HTTP GET on `/v1/responses` | `/responses` (`src/server.mjs:3046`) or
@@ -513,9 +497,7 @@ async fn handle_gateway_request(
     //      `web/dist`) dispatched strictly according to `RouteOwnership`
     //      (`KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_<GROUP>`).
     if let Some(cp) = state.control_plane.as_ref() {
-        if (path == "/api/integration" || path.starts_with("/api/integration/"))
-            && state.route_ownership.owner_of("integration") == crate::route_manifest::Owner::Rust
-        {
+        if path == "/api/integration" || path.starts_with("/api/integration/") {
             let _inflight = inflight;
             return cp.dispatch_integration(req).await;
         }
@@ -618,7 +600,7 @@ async fn handle_gateway_request(
                             o.delegate_to_node(scheduler_proto::ModelFamily::Gemini)
                         })
                     {
-                        return proxy_http_streaming(&state, req, inflight).await;
+                        return answer_unhandled(&state, req, inflight).await;
                     }
                     let resp = crate::p2_routes::handle_models_route(
                         &state,
@@ -636,17 +618,17 @@ async fn handle_gateway_request(
     }
 
     // 5b. CRAG V5.1 `POST /v1/agent/sessions` (native Rust multisession streaming when Anthropic
-    //     dataplane is enabled; falls back to hosted Node `:8788` otherwise).
+    //     dataplane is enabled; 404 otherwise).
     //     Uses WHATWG URL path normalization matching Node so dot-segments cannot bypass Rust.
     if is_agent_sessions {
         if state.dataplane_platforms.anthropic && state.dataplane.is_some() {
             return handle_agent_sessions_http(&state, req, inflight).await;
         }
-        return proxy_http_streaming(&state, req, inflight).await;
+        return answer_unhandled(&state, req, inflight).await;
     }
 
     // 5c. P2 Native Action Routes:
-    //     - `POST /v1/alpha/search` | `/alpha/search` (Codex search; falls back to Node when codex=false)
+    //     - `POST /v1/alpha/search` | `/alpha/search` (Codex search; 404 when codex=false)
     //     - `POST /v1/images/generations` | `/images/generations` & `edits` (Gemini & Codex images)
     if method == Method::POST && (path == "/v1/alpha/search" || path == "/alpha/search") {
         if state.dataplane_platforms.codex {
@@ -654,7 +636,7 @@ async fn handle_gateway_request(
                 return crate::p2_routes::handle_alpha_search(&state, dp, req, inflight).await;
             }
         }
-        return proxy_http_streaming(&state, req, inflight).await;
+        return answer_unhandled(&state, req, inflight).await;
     }
     if method == Method::POST {
         if let Some(kind) = match path.as_str() {
@@ -667,7 +649,7 @@ async fn handle_gateway_request(
                     return crate::p2_routes::handle_images(&state, dp, kind, req, inflight).await;
                 }
             }
-            return proxy_http_streaming(&state, req, inflight).await;
+            return answer_unhandled(&state, req, inflight).await;
         }
     }
 
@@ -754,8 +736,8 @@ async fn handle_gateway_request(
     }
 
     // 7. Catch-all `GET /**` 404 when `other` is owned by Rust (after static disk lookup and
-    //    every API/panel/inference route had its turn), otherwise transparently stream-proxy to
-    //    hosted Node `127.0.0.1:8788` (a JSON 404 in zero-Node mode, see `proxy_http_streaming`).
+    //    every API/panel/inference route had its turn), otherwise the JSON 404 of
+    //    `answer_unhandled`.
     if state
         .route_ownership
         .should_serve_catchall_in_rust(method.as_str(), &path)
@@ -767,7 +749,7 @@ async fn handle_gateway_request(
         );
     }
 
-    proxy_http_streaming(&state, req, inflight).await
+    answer_unhandled(&state, req, inflight).await
 }
 
 fn classify_inbound_http_route(method: &Method, uri: &Uri) -> Option<InboundEndpointKind> {

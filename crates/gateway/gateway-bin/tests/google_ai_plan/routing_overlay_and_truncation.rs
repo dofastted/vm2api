@@ -159,7 +159,6 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
     let state = GatewayHttpState::new(
         Arc::clone(&handover),
         DataplaneMode::Anthropic,
-        "127.0.0.1:1",
         Some(dataplane.clone()),
     )
     .with_dataplane_platforms(DataplanePlatforms {
@@ -690,7 +689,6 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
     let off_state = GatewayHttpState::new(
         Arc::clone(&handover),
         DataplaneMode::Anthropic,
-        "127.0.0.1:1",
         Some(dataplane.clone()),
     )
     .with_dataplane_platforms(DataplanePlatforms::off())

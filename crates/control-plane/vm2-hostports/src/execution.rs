@@ -179,9 +179,12 @@ impl ExecDeps {
         f(&ctx)
     }
 
-    /// Whether boot leaves this slot's telemetry off whatever its `seed_policy` says
-    /// (`KernelPlan::keeps_guest_identity`).
-    pub fn telemetry_stays_off(&self, vm: &Value, routing: &Value) -> bool {
+    /// Whose identity this slot's telemetry would report (`KernelPlan::guest_identity`).
+    pub fn guest_identity(
+        &self,
+        vm: &Value,
+        routing: &Value,
+    ) -> vm2_slot::kernel_config::GuestIdentity {
         let js = from_serde(vm);
         let opts = vm2_slot::kernel_config::KernelOpts {
             routing: Some(from_serde(routing)),
@@ -189,7 +192,7 @@ impl ExecDeps {
         };
         self.with_kernel_ctx(vm, |ctx| {
             vm2_slot::kernel_config::plan_kernel_config(ctx, &js, &js, &JsObject::new(), "", &opts)
-                .keeps_guest_identity
+                .guest_identity
         })
     }
 

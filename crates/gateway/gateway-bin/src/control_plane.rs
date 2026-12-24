@@ -4,8 +4,7 @@
 //! inside `kin-gateway` behind `RouteOwnership` and blue-green `HandoverCoordinator`.
 //!
 //! Architectural invariants:
-//! - Instantiated **only** when `route_ownership.any_rust_mounted()` is `true` (default
-//!   deployments keep 0 control-plane overhead and 100% unchanged behavior).
+//! - Instantiated whenever `gateway-store` is available.
 //! - Shares the **single `Arc<SchedulerEngine>`**, the **single `GatewayStore` PostgreSQL pool**
 //!   via `vm2_store::Store::from_gateway(&wired.store)`, the **single `PriceCatalog`**, the
 //!   **single `SpecRegistry`**, and the **single `Vm2RiskEngine`** (`RiskWriter` + `RiskIndex`).
@@ -413,11 +412,9 @@ impl ControlPlaneRuntime {
         // Internal dataplane-only Axum router for in-process loopback (Claude test-chat,
         // count-tokens, health-probe, and Gemini test-chat). Keeps `control_plane: None` to
         // eliminate any circular `Arc` reference while executing the full Rust dataplane stack.
-        let node_addr = format!("{}:{}", cfg.node_host, cfg.node_port);
         let loopback_state = GatewayHttpState::new(
             Arc::clone(&handover),
             cfg.dataplane_mode,
-            node_addr,
             Some(wired.dataplane.clone()),
         )
         .with_dataplane_platforms(cfg.dataplane_platforms)
@@ -878,6 +875,8 @@ impl ControlPlaneRuntime {
             .await,
         );
         gemini_plane.panel.set_model_test_leader(is_leader);
+        #[cfg(unix)]
+        wired.attach_gemini_panel(&gemini_plane);
         ports
             .gemini
             .get_or_init(|| Arc::downgrade(&gemini_plane.host));
@@ -969,8 +968,7 @@ impl ControlPlaneRuntime {
             // A process can verify local route ownership, but only the operator can
             // attest that legacy ingress has been drained across the entire fleet.
             image_keys: (env_map.get("KIN_IMAGE_KEY_FLEET_VERSION") == Some("1")
-                && !route_ownership.needs_node()
-                && cfg.topology_owner == crate::config::TopologyOwner::Rust
+                && !cfg.external_topology
                 && cfg.dataplane_platforms.codex
                 && cfg.dataplane_platforms.gemini)
                 .then(|| wired.dataplane.clone()),
@@ -1204,6 +1202,7 @@ impl ControlPlaneRuntime {
                 crag_cache: parking_lot::Mutex::new(None),
                 notify: Arc::clone(&notify_backend),
                 started: std::time::Instant::now(),
+                data_dir: cfg.data_dir.to_string_lossy().into_owned(),
             }),
             Some(Arc::new(PgAudit {
                 repo: vm2_store.notify_audit(),

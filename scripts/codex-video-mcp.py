@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import socket
 import stat
 import sys
 import time
@@ -22,6 +23,15 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 
 LIMIT = 512 * 1024 * 1024
+HEARTBEAT = 5
+# A call may run as long as bytes keep moving, and fails after this long without progress.
+STALL = 300
+# Probe idle sockets so NATs and proxies keep them while the server is still working.
+KEEPALIVE = [
+    (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
+    (socket.IPPROTO_TCP, getattr(socket, 'TCP_KEEPIDLE', None) or socket.TCP_KEEPALIVE, 15),
+    (socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 15),
+]
 FILE_ID = r'file[-_][A-Za-z0-9_.-]{1,251}'
 SOURCE = 'sediment://' + FILE_ID
 PROVIDE_PATH = '请拖入视频或粘贴已授权、可读的 MP4/WebM 绝对路径。宿主未提供路径时请向用户索取，勿自行搜索。'
@@ -200,7 +210,17 @@ async def validate(file, extension):
     file.seek(0)
 
 
-async def upload(created, file, extension, identity):
+def connect(**options):
+    # The kernel allows a video tool 90 seconds, so reads must outlast it.
+    return httpx.AsyncClient(
+        trust_env=False,
+        timeout=httpx.Timeout(60, read=120),
+        transport=httpx.AsyncHTTPTransport(trust_env=False, socket_options=KEEPALIVE),
+        **options,
+    )
+
+
+async def upload(created, file, extension, identity, alive=lambda message: None):
     size = identity[2]
     url = httpx.URL(created['upload_url'])
     if (
@@ -236,13 +256,25 @@ async def upload(created, file, extension, identity):
                 raise VideoError('上传时文件发生变化。')
             remaining -= len(data)
             yield data
+            alive(f'已上传 {(size - remaining) / 2**20:.1f} / {size / 2**20:.1f} MiB')
 
-    async with (
-        httpx.AsyncClient(trust_env=False, timeout=60) as storage,
-        storage.stream('PUT', url, content=chunks(), headers=headers) as response,
-    ):
-        if not response.is_success:
-            raise VideoError(f'官方直传失败 (HTTP {response.status_code})。')
+    # Put Blob replaces the whole object, so resending it after a dropped connection is safe.
+    for attempt in range(4):
+        file.seek(0)
+        try:
+            async with (
+                connect() as storage,
+                storage.stream('PUT', url, content=chunks(), headers=headers) as response,
+            ):
+                if response.is_success:
+                    return
+                if response.status_code not in (408, 429, 500, 502, 503, 504) or attempt == 3:
+                    raise VideoError(f'官方直传失败 (HTTP {response.status_code})。')
+        except httpx.TransportError as exc:
+            if attempt == 3:
+                raise VideoError('上传连接多次中断，请检查网络后重试。') from exc
+        alive('上传中断，正在重传')
+        await asyncio.sleep(2**attempt)
 
 
 class Gateway:
@@ -269,27 +301,34 @@ class Gateway:
         self.ready = False
         self.serial = 0
         self.cache = OrderedDict()
+        self.alive = lambda message: None
 
     async def post(self, route, payload):
-        async with httpx.AsyncClient(trust_env=False, timeout=60, headers=self.headers) as client:
+        async with connect(headers=self.headers) as client:
             for attempt in range(4):
-                async with client.stream('POST', self.base + route, json=payload) as response:
-                    if response.status_code == 404:
-                        raise VideoError(
-                            '原 Key 下的引用不可用或已过期。请用户提供当前可用的引用或重新选择文件。'
-                        )
-                    if response.status_code == 503 and route != 'files' and attempt < 3:
+                delay = ''
+                try:
+                    async with client.stream('POST', self.base + route, json=payload) as response:
+                        if response.status_code == 404:
+                            raise VideoError(
+                                '原 Key 下的引用不可用或已过期。请用户提供当前可用的引用或重新选择文件。'
+                            )
+                        # A repeated create at worst leaves an empty upload slot that expires unused.
+                        if response.status_code != 503 or attempt == 3:
+                            if not response.is_success:
+                                raise VideoError(f'视频网关请求失败 (HTTP {response.status_code})。')
+                            data = bytearray()
+                            async for chunk in response.aiter_bytes():
+                                data.extend(chunk)
+                                if len(data) > 65 * 1024 * 1024:
+                                    raise VideoError('视频结果过大，请缩短窗口或降低分辨率。')
+                            return json.loads(data)
                         delay = response.headers.get('retry-after', '')
-                        await asyncio.sleep(min(int(delay), 30) if delay.isdigit() else 2 ** (attempt + 1))
-                        continue
-                    if not response.is_success:
-                        raise VideoError(f'视频网关请求失败 (HTTP {response.status_code})。')
-                    data = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        data.extend(chunk)
-                        if len(data) > 65 * 1024 * 1024:
-                            raise VideoError('视频结果过大，请缩短窗口或降低分辨率。')
-                    return json.loads(data)
+                except (httpx.NetworkError, httpx.RemoteProtocolError, httpx.ConnectTimeout) as exc:
+                    if attempt == 3:
+                        raise VideoError('视频网关连接多次中断，请检查网络后重试。') from exc
+                self.alive('视频网关暂时不可用，正在重试')
+                await asyncio.sleep(min(int(delay), 30) if delay.isdigit() else 2 ** (attempt + 1))
 
     async def rpc(self, method, params):
         self.serial += 1
@@ -367,7 +406,8 @@ class Gateway:
             file_id = created['file_id']
             if not re.fullmatch(FILE_ID, file_id) or identity != fingerprint(os.fstat(handle.fileno())):
                 raise VideoError('文件已改变或创建响应无效。')
-            await upload(created, handle, extension, identity)
+            await upload(created, handle, extension, identity, self.alive)
+            self.alive('上传完成，等待官方确认')
             if identity != fingerprint(os.fstat(handle.fileno())):
                 raise VideoError('上传时文件发生变化。')
         for attempt in range(5):
@@ -406,12 +446,34 @@ async def main():
     @server.call_tool()
     async def call(name, arguments):
         nonlocal gateway
+        context = server.request_context
+        token = context.meta.progressToken if context.meta else None
+        status = '正在处理视频'
+
+        async def heartbeat():
+            beat = 0
+            while True:
+                await asyncio.sleep(HEARTBEAT)
+                beat += 1
+                await context.session.send_progress_notification(
+                    token, beat, message=status, related_request_id=str(context.request_id)
+                )
+
+        beating = asyncio.create_task(heartbeat()) if token is not None else None
         try:
-            async with asyncio.timeout(300), lock:
+            # Waiting behind another upload must not use up this call's time.
+            async with lock, asyncio.timeout(STALL) as deadline:
+
+                def alive(message):
+                    nonlocal status
+                    status = message
+                    deadline.reschedule(asyncio.get_running_loop().time() + STALL)
+
                 if gateway is None:
                     home = Path(os.environ.get('CODEX_HOME', Path.home() / '.codex'))
                     with (home / 'config.toml').open('rb') as config:
                         gateway = Gateway(tomllib.load(config))
+                gateway.alive = alive
                 if name == 'video_view':
                     if 'end' in arguments and not 0 < arguments['end'] - arguments.get('start', 0) <= 10800:
                         raise VideoError('时间窗须大于 0 且不超过 10800 秒。')
@@ -428,6 +490,9 @@ async def main():
         except Exception as exc:
             # The SDK serializes uncaught exceptions, including URLs and validation inputs.
             raise VideoError('视频请求失败，请检查文件权限、网络和网关响应。') from exc
+        finally:
+            if beating:
+                beating.cancel()
         return types.CallToolResult(isError=True, content=[types.TextContent(type='text', text=message)])
 
     async with stdio_server() as (reader, writer):

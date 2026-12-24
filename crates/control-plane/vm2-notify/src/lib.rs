@@ -5,6 +5,7 @@
 //! Everything that touches the process (slot views, SQL, host stats, channel senders, clocks) is
 //! behind the traits in [`monitor`]; vm2d wires the production ports (`wire::notify`).
 
+pub mod health;
 pub mod js;
 pub mod monitor;
 pub mod noise;

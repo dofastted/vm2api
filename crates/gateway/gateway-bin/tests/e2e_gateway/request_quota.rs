@@ -81,8 +81,7 @@ async fn wired_app(
         redis_key_prefix: prefix,
         pg_pool_max: 4,
         dataplane_mode: DataplaneMode::Anthropic,
-        manage_node: false,
-        topology_owner: gateway_bin::TopologyOwner::Node,
+        external_topology: true,
         ..Default::default()
     };
     let wired = WiredGatewayRuntime::open(&cfg, engine.clone())
@@ -103,7 +102,6 @@ async fn wired_app(
     let app = build_gateway_router(GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
         DataplaneMode::Anthropic,
-        "127.0.0.1:1",
         Some(wired.dataplane.clone()),
     ));
     (app, wired, engine)

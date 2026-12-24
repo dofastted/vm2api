@@ -332,19 +332,14 @@ pub(crate) async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint
     };
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
     let app = build_gateway_router(
-        GatewayHttpState::new(
-            handover,
-            DataplaneMode::Anthropic,
-            "127.0.0.1:1",
-            Some(dataplane),
-        )
-        .with_dataplane_platforms(DataplanePlatforms::all())
-        .with_runtime_meta(GatewayRuntimeMeta {
-            project_root: Some(dir.clone()),
-            data_dir: Some(data_dir),
-            base_url: Some("https://gw.example.test".to_owned()),
-            rewrite_enabled: false,
-        }),
+        GatewayHttpState::new(handover, DataplaneMode::Anthropic, Some(dataplane))
+            .with_dataplane_platforms(DataplanePlatforms::all())
+            .with_runtime_meta(GatewayRuntimeMeta {
+                project_root: Some(dir.clone()),
+                data_dir: Some(data_dir),
+                base_url: Some("https://gw.example.test".to_owned()),
+                rewrite_enabled: false,
+            }),
     );
 
     let _ = PoolBindingMode::StrictPool;
