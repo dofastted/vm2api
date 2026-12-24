@@ -221,24 +221,22 @@ impl Shared {
         model: &str,
         session_id: &str,
         timeout_ms: u64,
-        question: Option<&str>,
+        prompt: &str,
+        audio: Option<&Value>,
     ) -> Value {
         let timeout_val = json!(timeout_ms);
-        let audio = question
-            .is_none()
-            .then(vm2_monitors::openai_degraded::audio_probe_content_block);
         let extra_hdrs = [("x-session-id", session_id), ("session-id", session_id)];
         self.test_chat(
             vm_id,
             TestArgs {
                 model,
-                prompt: question.unwrap_or(vm2_monitors::openai_degraded::PROBE_PROMPT),
+                prompt,
                 max_tokens: None,
                 reasoning_effort: Some(vm2_monitors::openai_degraded::PROBE_REASONING_EFFORT),
                 timeout_ms: Some(&timeout_val),
                 extra: &extra_hdrs,
                 require_codex_terminal: true,
-                extra_input_content: audio.as_ref().map(std::slice::from_ref),
+                extra_input_content: audio.map(std::slice::from_ref),
                 skip_model_policy_check: true,
             },
         )
