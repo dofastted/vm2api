@@ -3302,23 +3302,29 @@ async fn pool_patch(
             )?);
         }
         let ctx = build_live_ctx(&d, &p7.store, now).await?;
+        // PATCH 带 members 时整表替换，冲突和风控都必须检查即将保存的名单。
+        let member_list = body
+            .get("members")
+            .map(|raw| normalize_member_list(Some(raw), &ctx.vm_by_id, &ctx.ep_by_id))
+            .transpose()?;
         let confirm_legacy = body.get("confirm_legacy_persona_switch") == Some(&Value::Bool(true));
-        if changed("exclusive_members")
+        if member_list.is_some()
+            || changed("exclusive_members")
             || changed("system_prompt_mode")
             || changed("provider_scope")
             || changed("enabled")
             || changed("session_overflow_policy")
         {
+            let members = member_list
+                .as_ref()
+                .or_else(|| existing.get("members").and_then(Value::as_array))
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             let mut target = next_v.clone();
             target["id"] = json!(id);
-            let members = existing
-                .get("members")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
             warnings.extend(evaluate_member_conflicts(
                 &target,
-                &members,
+                members,
                 &all,
                 &ctx.vm_by_id,
                 &ctx.routing,
@@ -3327,7 +3333,7 @@ async fn pool_patch(
                 evaluate_pool_risk_guards(
                     &p7.store,
                     &target,
-                    &members,
+                    members,
                     &ctx.vm_by_id,
                     &ctx.routing,
                     now,
@@ -3346,6 +3352,24 @@ async fn pool_patch(
                 message: "分组池不存在".into(),
                 conflicting_pools: None,
             })?;
+        let mut updated = updated;
+        if let Some(list) = member_list {
+            let maps: Vec<Map<String, Value>> =
+                list.iter().filter_map(|m| m.as_object().cloned()).collect();
+            match repo.set_members(&id, &maps).await {
+                Ok(c) => {
+                    if let Some(p) = c.publish(p7.store.cache().as_ref()) {
+                        updated = p;
+                    }
+                }
+                Err(e) => {
+                    // set_members 失败回滚池配置（同 Node 版 update(id, existing)）。
+                    let rollback = existing.as_object().cloned().unwrap_or_default();
+                    let _ = repo.update(&id, &rollback).await;
+                    return Err(e.into());
+                }
+            }
+        }
         // Keep the legacy vm_pools row in sync (errors ignored, like Node).
         if let Ok(c) = p7.store.db().write().await {
             let _ = c

@@ -621,15 +621,6 @@ fn sample_has_spendable_credits(sample: &QuotaSample, now_ms: i64) -> bool {
     now_ms.saturating_sub(fetched_at_ms) <= ttl_ms
 }
 
-/// Evaluate a cooldown sample, including the fresh spendable credits early-clear.
-pub fn evaluate_quota_cooldown_sample(
-    sample: &QuotaSample,
-    penalty_since_ms: Option<i64>,
-) -> QuotaCooldownDecision {
-    let now_ms = sample.updated_at_ms.unwrap_or_else(CpRoutesState::now_ms);
-    evaluate_quota_cooldown_sample_at(sample, penalty_since_ms, now_ms)
-}
-
 /// Clock-injectable variant of [`evaluate_quota_cooldown_sample`] for TTL-aware credits checks.
 pub fn evaluate_quota_cooldown_sample_at(
     sample: &QuotaSample,
@@ -2190,14 +2181,9 @@ mod tests {
         let newer = persisted_codex_vm("vm-test", now - 60_000, 88.0, 41.0);
         let dir = vms_dir_with("promotion-reseed", &newer);
         let store = unreachable_scheduler_store();
-        let dataplane = crate::config::DataplanePlatforms {
-            codex: true,
-            ..crate::config::DataplanePlatforms::off()
-        };
 
         crate::control_plane::reseed_scheduler_quota_on_promotion(
             &engine,
-            dataplane,
             &crate::cp_wire::p6r::AccountQuotaBook::new(None),
             &store,
             dir.to_str().unwrap(),

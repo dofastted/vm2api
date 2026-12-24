@@ -615,18 +615,6 @@ impl GeminiNativeBuilder {
             },
         }
     }
-
-    pub fn with_acp_overflow_policy(max_bytes: usize, policy: AcpPromptOverflowPolicy) -> Self {
-        Self {
-            config: GeminiNativeBuilderConfig {
-                max_acp_prompt_text_bytes: max_bytes,
-                admin_max_acp_prompt_text_bytes: None,
-                max_oom_text_bytes: DEFAULT_MAX_ACP_OOM_TEXT_BYTES.max(max_bytes),
-                prompt_overflow_policy: policy,
-                default_google_search: false,
-            },
-        }
-    }
 }
 
 impl PlatformBuilder for GeminiNativeBuilder {
@@ -1768,13 +1756,6 @@ pub(crate) fn normalize_gemini_model_and_effort(raw: &str) -> (String, Option<St
     }
     let normalized = canonicalize_gemini_helium_model(s).unwrap_or_else(|| s.to_owned());
     (normalized, implied_effort)
-}
-
-pub fn gemini_wire_func_name(raw: &str) -> String {
-    gemini_wire_func_name_with_limit(
-        raw,
-        gateway_proto::wire::gemini::MAX_CRAG_GEMINI_WIRE_TOOL_NAME_LEN,
-    )
 }
 
 fn gemini_wire_func_name_with_limit(raw: &str, max_len: usize) -> String {

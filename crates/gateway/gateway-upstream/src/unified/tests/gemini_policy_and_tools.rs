@@ -2646,7 +2646,7 @@ pub(super) fn http_200_sse_gemini_business_verification_does_not_lock_node() {
             "verification_required",
         ),
     ] {
-        apply_upstream_response_telemetry(
+        crate::quota_headers::apply_upstream_response_telemetry(
             &eng,
             "gemini_env:g_sse".into(),
             StatusCode::FORBIDDEN,
@@ -2681,7 +2681,7 @@ pub(super) fn http_200_sse_gemini_business_verification_does_not_lock_node() {
     );
     assert_eq!(pending.error_class, ErrorClass::AuthError);
 
-    push_pre_commit_auth_dead_telemetry(&eng, &NodeKey::from("gemini_env:g_sse"), &pending);
+    push_pre_commit_auth_dead_telemetry(&eng, &NodeKey::from("gemini_env:g_sse"), &pending, None);
 
     // Neither business errors nor metadata own Gemini health.
     eng.update_telemetry_from(
@@ -5752,7 +5752,7 @@ pub(super) async fn gemini_client_terms_rejections_stop_the_account_without_a_ba
 
     let reject = |lease: scheduler_proto::AcquireResponse, pending: &PendingAttemptFailure| {
         // Passive telemetry runs before the release report, as on the live path.
-        apply_upstream_response_telemetry(
+        crate::quota_headers::apply_upstream_response_telemetry(
             &engine,
             terms_key.clone(),
             StatusCode::FORBIDDEN,

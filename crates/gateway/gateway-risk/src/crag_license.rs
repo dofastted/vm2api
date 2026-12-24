@@ -38,8 +38,6 @@ pub const CRAG_DEFAULT_PAYLOAD_KEY_ID: &str =
 
 /// Host fingerprint domain & default mount path matching `src/lib/vm/crag-subscription.mjs`.
 pub const CRAG_HOST_FINGERPRINT_DOMAIN: &str = "crag-host-v1:";
-pub const CRAG_HOST_ID_MOUNT: &str = "/run/crag-host-machine-id";
-
 pub const MAX_CRAG_HOST_ENTITLEMENT_BYTES: usize = 1536 * 1024;
 const MAX_SUBSCRIPTION_TOKEN_BYTES: usize = 8192;
 const MAX_HOST_ROSTER_ENTRIES: usize = 10_000;

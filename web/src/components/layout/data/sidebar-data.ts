@@ -24,6 +24,7 @@ import {
   ShieldAlert,
   Sparkles,
 } from 'lucide-react'
+import { isMobileViewport } from '@/lib/mobile-viewport'
 import type { NavGroup, SidebarData } from '../types'
 
 // 监控组对应 claude-code-hub 的 仪表盘 / 使用记录：
@@ -125,10 +126,16 @@ export function visibleNavGroups(
   return navGroupsFor(normalizeMeViews(me.role, me.views))
 }
 
-/** Landing page for a role: 总览, else 虚拟机, else its first sidebar page. */
-export function homePathFor(views?: readonly string[] | null): string {
-  const preferred = ['/overview', '/vm'].find((path) =>
-    canOpenPath(views, path)
+/**
+ * Landing page for a role: 总览, else 虚拟机, else its first sidebar page.
+ * On a phone 待办 comes first.
+ */
+export function homePathFor(
+  views?: readonly string[] | null,
+  mobile = isMobileViewport()
+): string {
+  const preferred = [...(mobile ? ['/todo'] : []), '/overview', '/vm'].find(
+    (path) => canOpenPath(views, path)
   )
   if (preferred) return preferred
   const first = navGroupsFor(views)[0]?.items[0]?.url

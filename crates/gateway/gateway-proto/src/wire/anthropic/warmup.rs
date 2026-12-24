@@ -21,13 +21,6 @@ impl WarmupInterceptKind {
             Self::Warmup => 2,
         }
     }
-
-    pub fn mock_stop_reason(self) -> &'static str {
-        match self {
-            Self::HaikuPing => "max_tokens",
-            Self::Suggestion | Self::Warmup => "end_turn",
-        }
-    }
 }
 
 pub fn generate_warmup_message_id() -> String {

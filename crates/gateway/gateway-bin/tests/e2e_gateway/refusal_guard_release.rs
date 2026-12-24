@@ -550,6 +550,24 @@ pub(crate) async fn legitimate_verdict_restores_the_earlier_penalties() {
     h.pg.cleanup().await;
 }
 
+/// A panel override updates the existing ban without changing its source request or strikes.
+async fn override_with_manual_ban(pool: &PgPool, kind: &str, reason: &str) {
+    let updated = pool
+        .get()
+        .await
+        .expect("pg client")
+        .execute(
+            "UPDATE refusal_device_blocks SET reason = $2,
+                last_seen_at = to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),
+                expires_at = to_char((now() + interval '600 minutes') AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')
+             WHERE subject_kind = $1 AND source_request_id = 'req-refused'",
+            &[&kind, &reason],
+        )
+        .await
+        .expect("manual ban");
+    assert_eq!(updated, 1, "expected one {kind} ban to override");
+}
+
 /// A manual ban made meanwhile keeps the refusal's request id, and still is not the refusal's.
 pub(crate) async fn legitimate_verdict_keeps_a_manual_ban() {
     let Some(h) = Harness::open("banmanual", "legitimate", 0.95).await else {
@@ -559,15 +577,8 @@ pub(crate) async fn legitimate_verdict_keeps_a_manual_ban() {
     refuse_author(&gate, &request(REFUSED), "req-refused").await;
     h.wait_until_asked().await;
     h.jev_off().await;
-    let who = principal("author");
-    h.risk
-        .manual_ban_device(&who, "device-author", Some(600), None, None)
-        .await
-        .expect("manual device ban");
-    h.risk
-        .manual_ban_session(&who, "session-author", Some(600), None, None)
-        .await
-        .expect("manual session ban");
+    override_with_manual_ban(&h.pg.pool, "device", "manual_ban").await;
+    override_with_manual_ban(&h.pg.pool, "session", "manual_session_ban").await;
     let manual = ban_rows(&h.pg.pool).await;
     assert!(
         manual
@@ -602,10 +613,7 @@ pub(crate) async fn legitimate_verdict_keeps_a_manual_ban_made_mid_write() {
         })
         .await
         .expect("violation");
-    h.risk
-        .manual_ban_session(&who, "session-author", Some(600), None, None)
-        .await
-        .expect("manual session ban");
+    override_with_manual_ban(&h.pg.pool, "session", "manual_session_ban").await;
     h.risk
         .record_session_ban(
             &who,

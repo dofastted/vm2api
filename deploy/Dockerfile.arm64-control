@@ -35,14 +35,13 @@ COPY config/codex-kernel-updates.json ./config/codex-kernel-updates.json
 # Note: Debian bookworm on arm64 does not ship x86_64-linux-musl-gcc for cross-compiling `ring`;
 # cluster-bin-amd64 keeps static Go kin-egress as fallback unless the kin-proxy-linux-amd64
 # release asset is staged at /opt/vm2api/cluster-bin-amd64/kin-proxy.
-RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-scheduler --bin kin-gateway \
+RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-gateway \
     && CC_aarch64_unknown_linux_musl=musl-gcc \
        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
        RUSTFLAGS="-C target-feature=+crt-static" \
        RUSTUP_TOOLCHAIN="${RUST_VERSION}" \
        cargo build --release --locked --target aarch64-unknown-linux-musl --bin kin-proxy \
     && mkdir -p /out \
-    && cp target/release/kin-scheduler /out/kin-scheduler \
     && cp target/release/kin-gateway /out/kin-gateway \
     && cp target/aarch64-unknown-linux-musl/release/kin-proxy /out/kin-proxy
 
@@ -115,7 +114,6 @@ RUN mkdir -p /usr/lib64 \
 COPY deploy/check-x86-deps.py ./deploy/check-x86-deps.py
 # The standard entrypoint refreshes bind-mounted helpers from image-bin on boot.
 COPY --from=helpers /out/kin-egress /out/kin-worker /opt/vm2api/image-bin/
-COPY --from=scheduler /out/kin-scheduler /opt/vm2api/image-bin/kin-scheduler
 COPY --from=scheduler /out/kin-gateway /opt/vm2api/image-bin/kin-gateway
 COPY --from=scheduler /out/kin-proxy /opt/vm2api/image-bin/kin-proxy
 # No Node.js here. The shim maps the `node ...` calls of upgrade scripts already on operators'
@@ -142,7 +140,6 @@ ENV HOST=127.0.0.1 \
     KIN_CODEX_KERNEL_BIN=/opt/vm2api/bin/kin-codex-kernel \
     KIN_OAUTH_AUTH_BIN=/opt/vm2api/bin/kin-oauth-auth \
     KIN_COMPUTER_BIN=/opt/vm2api/bin/kin-computer \
-    KIN_SCHEDULER_BIN=/opt/vm2api/bin/kin-scheduler \
     KIN_GATEWAY_BIN=/opt/vm2api/bin/kin-gateway \
     KIN_CLUSTER_WORKER_BIN=/opt/vm2api/cluster-bin-amd64/kin-worker \
     KIN_CLUSTER_GATE_BIN=/opt/vm2api/cluster-bin-amd64/kin-slot-gate \

@@ -401,11 +401,6 @@ impl ClusterDirectDialer {
         }
     }
 
-    pub fn remove_link(&self, node_id: &str) {
-        self.links.remove(node_id);
-        self.backoff_until_ms.remove(node_id);
-    }
-
     pub fn replace_links(&self, items: impl IntoIterator<Item = ClusterDirectLinkConfig>) {
         let mut keep = HashSet::new();
         for cfg in items {

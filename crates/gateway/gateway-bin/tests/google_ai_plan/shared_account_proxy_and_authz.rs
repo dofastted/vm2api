@@ -8,8 +8,8 @@ use axum::body::Body;
 use axum::http::{HeaderValue, Method, Request, StatusCode, header};
 use compact_str::CompactString;
 use gateway_bin::{
-    DataplaneMode, DataplanePlatforms, GatewayDataPlane, GatewayHttpState, GatewayRole,
-    GatewayRuntimeMeta, HandoverCoordinator, build_gateway_router,
+    GatewayDataPlane, GatewayHttpState, GatewayRole, GatewayRuntimeMeta, HandoverCoordinator,
+    build_gateway_router,
 };
 use gateway_platform::google_interactions::GoogleAiPlanTransportMode;
 use gateway_risk::NoopPreDispatchGate;
@@ -476,14 +476,8 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
         observability: None,
     };
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let state = GatewayHttpState::new(handover, DataplaneMode::Anthropic, Some(dataplane))
-        .with_dataplane_platforms(DataplanePlatforms {
-            anthropic: true,
-            codex: true,
-            gemini: true,
-            api: true,
-        })
-        .with_runtime_meta(GatewayRuntimeMeta {
+    let state =
+        GatewayHttpState::new(handover, Some(dataplane)).with_runtime_meta(GatewayRuntimeMeta {
             project_root: Some(dir.clone()),
             data_dir: Some(data_dir.clone()),
             base_url: Some("https://gw.example.test".to_owned()),

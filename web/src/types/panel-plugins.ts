@@ -103,6 +103,8 @@ export type ClaudeTranslationStats = {
   tool_result: number
   english: number
   unchanged: number
+  /** Blocks of earlier requests sent again in their translation. */
+  recalled: number
   input_tokens: number
   output_tokens: number
   /** Estimate from `input_price` / `output_price`; `0` while they are unset. */
@@ -112,6 +114,11 @@ export type ClaudeTranslationStats = {
   average_ms: number
   p95_ms: number
 }
+
+export type ClaudeTranslationRules = Record<
+  string,
+  ClaudeTranslationMode | 'off'
+>
 
 export type ClaudeTranslationConfig = {
   enabled: boolean
@@ -124,6 +131,14 @@ export type ClaudeTranslationConfig = {
   api_base: string
   /** Wire protocol of the endpoint: `openai` (`/chat/completions`) or `anthropic` (`/v1/messages`). */
   protocol: 'openai' | 'anthropic'
+  /** What selects the direction: `mode` for everything, or one kind of rule. */
+  rule_scope: 'global' | 'api_key' | 'account'
+  /** Without a rule of its own a request takes `mode`, or is not translated. */
+  rule_fallback: 'global' | 'off'
+  /** By internal key ID, never by credential. */
+  api_key_rules: ClaudeTranslationRules
+  /** By slot ID: one slot holds one Claude account. */
+  account_rules: ClaudeTranslationRules
   timeout_ms: number
   adaptive_prompt: boolean
   split_prompt: boolean

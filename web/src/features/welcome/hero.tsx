@@ -1,4 +1,5 @@
 import { Link } from '@tanstack/react-router'
+import { consoleEntry } from '@/config/nav'
 import CherryStudioColor from '@lobehub/icons/es/CherryStudio/components/Color'
 import ClaudeCodeColor from '@lobehub/icons/es/ClaudeCode/components/Color'
 import CodexColor from '@lobehub/icons/es/Codex/components/Color'
@@ -78,7 +79,7 @@ export function WelcomeHero({
                 asChild
                 className='group h-11 rounded-lg px-5 text-sm font-medium'
               >
-                <Link to='/overview'>
+                <Link to={consoleEntry()}>
                   进入控制台
                   <ArrowRight
                     aria-hidden

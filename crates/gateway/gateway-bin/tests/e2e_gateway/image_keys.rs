@@ -5,7 +5,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, request::Builder};
 use gateway_bin::{
-    DataplaneMode, GatewayConfig, GatewayHttpState, GatewayRole, HandoverCoordinator,
+    DATAPLANE_NODE_TYPES, GatewayConfig, GatewayHttpState, GatewayRole, HandoverCoordinator,
     WiredGatewayRuntime, build_gateway_router,
 };
 use gateway_store::{
@@ -315,7 +315,6 @@ async fn image_runtime(pg: &TestPg, tmp: &TempDir) -> WiredGatewayRuntime {
         pg_pool_max: 4,
         redis_url: std::env::var("TEST_REDIS_URL").ok(),
         redis_key_prefix: format!("{}:", pg.schema),
-        dataplane_mode: DataplaneMode::Anthropic,
         external_topology: true,
         ..Default::default()
     };
@@ -729,7 +728,7 @@ fn wire_image_clients(wired: &mut WiredGatewayRuntime, tmp: &TempDir) {
     wired
         .dataplane
         .engine
-        .set_dataplane_owned_node_types(&gateway_bin::DataplanePlatforms::all().owned_node_types());
+        .set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
 }
 
 async fn panel_request(app: &Router, req: Builder, body: Value) -> (u16, Value) {
@@ -797,14 +796,10 @@ async fn standard_image_stream_bills_json_only_when_an_image_is_delivered() {
     wire_image_clients(&mut wired, &tmp);
     let engine = &wired.dataplane.engine;
     virtual_topology(engine);
-    let app = build_gateway_router(
-        GatewayHttpState::new(
-            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-            DataplaneMode::All,
-            Some(wired.dataplane.clone()),
-        )
-        .with_dataplane_platforms(gateway_bin::DataplanePlatforms::all()),
-    );
+    let app = build_gateway_router(GatewayHttpState::new(
+        Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+        Some(wired.dataplane.clone()),
+    ));
 
     let mut baseline = None;
     for (kind, stream, prompt) in [
@@ -1042,7 +1037,6 @@ async fn panel_issue_and_call(
     wire_image_clients(wired, tmp);
     let state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-        DataplaneMode::All,
         Some(wired.dataplane.clone()),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1629,7 +1623,6 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
     image_topology(&wired.dataplane.engine, true);
     let state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-        DataplaneMode::All,
         Some(wired.dataplane.clone()),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2005,7 +1998,6 @@ async fn image_key_router_matrix_stops_before_rpm_leases_and_fallback() {
     // Disabled Codex and Google would ordinarily delegate requests to Node.
     let state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-        DataplaneMode::Anthropic,
         Some(wired.dataplane.clone()),
     );
     let ownership = state.route_ownership.clone();

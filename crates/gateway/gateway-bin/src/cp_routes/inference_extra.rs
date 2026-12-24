@@ -1315,13 +1315,6 @@ async fn handle_audio_transcriptions_inner(
             "Rust unified dataplane is not initialized",
         );
     };
-    if !state.dataplane_platforms.gemini && !state.dataplane_platforms.api {
-        return transcription_error(
-            503,
-            "transcription_backend_disabled",
-            "Audio transcription needs the Gemini or API dataplane platform enabled",
-        );
-    }
 
     // Reject unauthenticated callers before buffering and base64-encoding the upload.
     let api_key = match authenticate_and_peek_quota(
@@ -1893,14 +1886,6 @@ async fn handle_codex_files_upload_inner(
             "Rust unified dataplane is not initialized",
         );
     };
-    if !state.dataplane_platforms.codex {
-        return localized_error_response(
-            WireProtocol::OpenAiResponses,
-            503,
-            "codex_files_disabled",
-            "Codex files upload requires the Codex dataplane platform enabled",
-        );
-    }
     let routing = dp
         .fleet_store
         .routing_for_vendor(dp.fleet_store.routing(), "openai");
@@ -2323,14 +2308,6 @@ async fn handle_codex_realtime_create_inner(
             "Rust unified dataplane is not initialized",
         );
     };
-    if !state.dataplane_platforms.codex {
-        return localized_error_response(
-            WireProtocol::OpenAiResponses,
-            503,
-            "codex_realtime_disabled",
-            "Codex realtime requires the Codex dataplane platform enabled",
-        );
-    }
     let routing = dp
         .fleet_store
         .routing_for_vendor(dp.fleet_store.routing(), "openai");
@@ -2764,14 +2741,6 @@ pub(crate) async fn handle_codex_realtime_sideband_ws(
             "Rust unified dataplane is not initialized",
         );
     };
-    if !state.dataplane_platforms.codex {
-        return localized_error_response(
-            WireProtocol::OpenAiResponses,
-            503,
-            "codex_realtime_disabled",
-            "Codex realtime requires the Codex dataplane platform enabled",
-        );
-    }
 
     let query = req.uri().query().map(str::to_owned);
     let (call_id, default_style) = match path_kind {
@@ -2996,14 +2965,6 @@ async fn handle_codex_realtime_hangup_inner(
             "Rust unified dataplane is not initialized",
         );
     };
-    if !state.dataplane_platforms.codex {
-        return localized_error_response(
-            WireProtocol::OpenAiResponses,
-            503,
-            "codex_realtime_disabled",
-            "Codex realtime requires the Codex dataplane platform enabled",
-        );
-    }
     if !is_valid_realtime_call_id(&call_id) {
         return localized_error_response(
             WireProtocol::OpenAiResponses,

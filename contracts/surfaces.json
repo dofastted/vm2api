@@ -111,14 +111,12 @@
     "scheduler_pool_members",
     "scheduler_pools",
     "scheduler_sticky_bindings",
-    "vm_daily_session_creations",
-    "vm_daily_session_reservations"
+    "vm_daily_session_creations"
    ],
    "rust_crates": [
     "scheduler-proto",
     "scheduler-core",
     "credential-health",
-    "scheduler-daemon",
     "gateway-store",
     "gateway-bin",
     "vm2-sched-helpers",
@@ -148,7 +146,8 @@
     "auth",
     "welcome",
     "overview",
-    "account"
+    "account",
+    "mobile"
    ]
   },
   {
@@ -337,8 +336,7 @@
     "billing_shop"
    ],
    "tables": [
-    "crag_shop_orders",
-    "redeem_codes"
+    "crag_shop_orders"
    ],
    "rust_crates": [
     "vm2-crag"

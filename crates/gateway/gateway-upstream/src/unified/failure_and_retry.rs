@@ -548,6 +548,7 @@ pub(super) fn push_pre_commit_auth_dead_telemetry(
     engine: &SchedulerEngine,
     node_key: &NodeKey,
     pending: &PendingAttemptFailure,
+    attempt_started_at_ms: Option<u64>,
 ) {
     if !pending.auth_dead || engine.uses_gemini_model_test(node_key) {
         return;
@@ -573,6 +574,7 @@ pub(super) fn push_pre_commit_auth_dead_telemetry(
                 node_key: node_key.clone(),
                 schedulable: Some(false),
                 unschedulable_reason: Some(Some(reason)),
+                attempt_started_at_ms,
                 ..Default::default()
             }],
         },
@@ -1248,7 +1250,7 @@ pub(super) fn has_untried_backup_candidate(
     };
     let mut visited_pools: HashSet<PoolId> = HashSet::new();
     let mut next_pool_id: Option<PoolId> = if acquired.explain.order.is_empty() {
-        // L1 sticky hits / queue wakes skip `rank_candidates`, so inspect the resolved pool itself.
+        // L1 sticky hits / queue wakes skip `rank_candidates_with_context`, so inspect the resolved pool itself.
         Some(acquired.resolved_pool_id.clone())
     } else {
         // `explain.order` already covered `resolved_pool_id`; check fallback pools only.

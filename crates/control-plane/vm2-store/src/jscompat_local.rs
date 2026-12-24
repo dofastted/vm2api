@@ -156,12 +156,6 @@ pub fn to_number_opt(v: Option<&Value>) -> f64 {
     }
 }
 
-/// `Number(x) || 0`.
-pub fn number_or_zero(v: Option<&Value>) -> f64 {
-    let n = to_number_opt(v);
-    if n.is_nan() || n == 0.0 { 0.0 } else { n }
-}
-
 /// ECMAScript `Number::toString(10)`.
 pub fn number_to_string(x: f64) -> String {
     if x.is_nan() {
@@ -293,15 +287,6 @@ pub fn utf16_prefix(s: &str, max: usize) -> Cow<'_, str> {
         units += w;
     }
     Cow::Borrowed(s)
-}
-
-/// `str.replace(/\0/g, '')` / `sanitizePgParams`.
-pub fn strip_nul(s: &str) -> Cow<'_, str> {
-    if s.contains('\0') {
-        Cow::Owned(s.replace('\0', ""))
-    } else {
-        Cow::Borrowed(s)
-    }
 }
 
 /// JS UTF-16 code-unit comparison (`a < b` on strings; also default `Array.prototype.sort`).

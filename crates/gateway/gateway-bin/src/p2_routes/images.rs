@@ -19,9 +19,8 @@ use super::{
 };
 use crate::handover::InflightGuard;
 use crate::proxy::{
-    GatewayDataPlane, GatewayHttpState, answer_unhandled, authenticate_and_gate_quota_bounded,
-    extract_api_key_token_with_uri, is_model_allowed_by_key, localized_error_response,
-    rollback_rpm_bounded,
+    GatewayDataPlane, GatewayHttpState, authenticate_and_gate_quota_bounded,
+    is_model_allowed_by_key, localized_error_response, rollback_rpm_bounded,
 };
 use axum::Json;
 use axum::body::Body;
@@ -323,58 +322,6 @@ async fn handle_images_inner(
             Err(resp) => return resp,
         }
     };
-
-    let raw_model = body
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_owned();
-    let is_gemini_image_model = !raw_model.is_empty() && is_gemini_routed_image_model(&raw_model);
-
-    // A disabled images backend platform (`KIN_RUST_DATAPLANE_PLATFORMS`) is answered by the fallback 404
-    // BEFORE `authenticate_and_check_quota` / `check_and_incr_rpm`, so it burns no RPM.
-    if !state.dataplane_platforms.gemini || !state.dataplane_platforms.codex {
-        let mut is_gemini_image_key_peek = false;
-        if raw_model.is_empty() {
-            if let Some(raw_tok) = extract_api_key_token_with_uri(&parts.headers, Some(&parts.uri))
-            {
-                match tokio::time::timeout_at(
-                    action_deadline,
-                    dp.auth_store.authenticate_api_key(&raw_tok),
-                )
-                .await
-                {
-                    Ok(Ok(Some(rec))) => {
-                        if !crate::proxy::authorize_key_operation(
-                            &rec,
-                            crate::proxy::KeyOperation::Other,
-                        ) {
-                            return crate::proxy::image_forbidden();
-                        }
-                        is_gemini_image_key_peek =
-                            !rec.is_master_session() && rec.effective_group_type() == "gemini";
-                    }
-                    Ok(_) => {}
-                    Err(_) => {
-                        return localized_error_response(
-                            WireProtocol::OpenAiResponses,
-                            504,
-                            "gateway_timeout",
-                            format!("Images pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
-                        );
-                    }
-                }
-            }
-        }
-        let wants_gemini_images = is_gemini_image_key_peek || is_gemini_image_model;
-        if (wants_gemini_images && !state.dataplane_platforms.gemini)
-            || (!wants_gemini_images && !state.dataplane_platforms.codex)
-        {
-            let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
-            return crate::proxy::mark_unstamped(answer_unhandled(state, rebuilt, inflight).await);
-        }
-    }
 
     let (api_key, rpm_reservation) = match authenticate_and_gate_quota_bounded(
         dp,
