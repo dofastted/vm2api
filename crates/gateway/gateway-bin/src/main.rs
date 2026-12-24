@@ -1,11 +1,11 @@
-#[cfg(unix)]
-use gateway_bin::start_embedded_scheduler_uds_with_all_services;
 use gateway_bin::{
     ControlPlaneRuntime, DATAPLANE_MODE, DATAPLANE_NODE_TYPES, GatewayConfig, GatewayHttpState,
     GatewayRateLimiter, GatewayRole, GatewayRuntimeMeta, GatewayStatsCollector,
     HandoverCoordinator, MUST_FINISH_WAIT, RouteOwnership, SpecReloadCoordinator,
     WiredGatewayRuntime, build_gateway_router, cluster_ready, events,
 };
+#[cfg(unix)]
+use gateway_bin::{spawn_lease_reaper, write_secret_file};
 use gateway_proto::{SpecRegistry, global_spec_registry};
 use scheduler_core::SchedulerEngine;
 use std::net::SocketAddr;
@@ -55,6 +55,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(cfg.worker_threads)
+        // Large prompt scans can make a single poll expensive. Check the
+        // I/O driver between small groups of polls even with a busy run queue.
+        .event_interval(2)
+        // An I/O wakeup from outside this worker must not queue behind a
+        // long local chain of synchronous prompt scans.
+        .global_queue_interval(3)
         .thread_stack_size(8 * 1024 * 1024)
         .thread_name("kin-gw-worker")
         .build()?;
@@ -138,7 +144,6 @@ async fn run_gateway(
         Err(e) => return Err(e.into()),
     };
 
-    let cache_sink = wired.as_ref().map(|w| Arc::clone(&w.cache_sink));
     let dataplane = wired.as_ref().map(|w| w.dataplane.clone());
     let log_sink = wired.as_ref().map(|w| Arc::clone(&w.dataplane.log_sink));
     let billing_auth = wired.as_ref().map(|w| Arc::clone(&w.store.auth));
@@ -172,22 +177,13 @@ async fn run_gateway(
     #[cfg(unix)]
     let mut sigusr2 = signal(SignalKind::user_defined2())?;
 
-    // 2. Start in-process `scheduler-daemon` UDS server before the HTTP listener binds.
+    // 2. Publish the internal token and start the lease reaper before the HTTP listener binds.
     #[cfg(unix)]
-    let scheduler_host = start_embedded_scheduler_uds_with_all_services(
-        Arc::clone(&engine),
-        cfg.scheduler_socket.clone(),
-        Some(cfg.scheduler_token_file.clone()),
-        Some(cfg.scheduler_cap_file.clone()),
-        cfg.internal_token.clone(),
-        cache_sink,
-        Some(stats_collector.clone()),
-        Some(spec_reload.clone()),
-        Some(Arc::clone(&restoring_flag)),
-        cfg.scheduler_reap_interval_ms,
-    )
-    .await
-    .map_err(std::io::Error::other)?;
+    let lease_reaper = {
+        write_secret_file(&cfg.scheduler_token_file, &cfg.internal_token)
+            .map_err(std::io::Error::other)?;
+        spawn_lease_reaper(Arc::clone(&engine), cfg.scheduler_reap_interval_ms)
+    };
 
     // 3b. Mount the in-process control plane.
     let control_plane = if let Some(w) = wired.as_ref() {
@@ -498,7 +494,7 @@ async fn run_gateway(
                 }
             }
         }
-        scheduler_host.shutdown().await;
+        lease_reaper.abort();
     }
 
     #[cfg(not(unix))]

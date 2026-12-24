@@ -12,14 +12,12 @@ use axum::routing::post;
 use bytes::Bytes;
 use compact_str::CompactString;
 use futures_util::stream;
-#[cfg(unix)]
-use gateway_bin::start_embedded_scheduler_uds;
 use gateway_bin::{
     DATAPLANE_NODE_TYPES, GatewayConfig, GatewayHttpState, GatewayRole, HandoverCoordinator,
     WiredGatewayRuntime, build_gateway_router,
 };
 use gateway_store::{
-    AuthStore, CacheInvalidator, DbBackend, LogSink, hmac_sha256_hex, resolve_api_key_hash_secret,
+    CacheInvalidator, DbBackend, LogSink, hmac_sha256_hex, resolve_api_key_hash_secret,
 };
 use http_body_util::BodyExt;
 use hyper_util::rt::TokioIo;
@@ -109,7 +107,6 @@ pub(crate) async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_c
 
     // 2. Open fully wired Phase 1 runtime & seed PostgreSQL
     let raw_key = "sk-e2e-live-key-001";
-    let sock_path = data_dir.join("run").join("scheduler.sock");
     let token = "tok_e2e_secret".to_owned();
     let cfg = GatewayConfig {
         project_root: tmp.path.clone(),
@@ -118,8 +115,6 @@ pub(crate) async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_c
         db_driver: DbBackend::Postgres,
         database_url: Some(pg.url.clone()),
         pg_pool_max: 4,
-        scheduler_socket: sock_path.clone(),
-        scheduler_cap_file: data_dir.join("run").join("scheduler.cap.json"),
         scheduler_token_file: data_dir.join("run").join("scheduler.token"),
         internal_token: token.clone(),
         // These tests push their own snapshots. The minimal schema cannot feed the Rust topology controller.
@@ -139,7 +134,7 @@ pub(crate) async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_c
         .expect("refresh api endpoints");
     wired.store.risk.refresh_all().await.expect("refresh risk");
 
-    // 3. Bootstrap SchedulerEngine with `api_endpoint:ep1` and mount UDS scheduler host
+    // 3. Bootstrap SchedulerEngine with `api_endpoint:ep1`
     engine.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep-e2e"),
         role: Role::Leader,
@@ -197,18 +192,6 @@ pub(crate) async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_c
         sticky_reset_watermarks: vec![],
         ..Default::default()
     });
-
-    let uds_host = start_embedded_scheduler_uds(
-        Arc::clone(&engine),
-        sock_path.clone(),
-        Some(cfg.scheduler_token_file.clone()),
-        Some(cfg.scheduler_cap_file.clone()),
-        token.clone(),
-        Some(Arc::clone(&wired.cache_sink)),
-        5_000,
-    )
-    .await
-    .expect("start UDS scheduler");
 
     // 4. Dispatch real `POST /v1/messages` through `gateway-bin`
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
@@ -335,46 +318,6 @@ pub(crate) async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_c
         "api_keys.quota_used must reflect non-zero USD spend, got {key_quota_used}"
     );
 
-    // 7. Verify UDS `POST /internal/v1/cache/invalidate` clears L1 cache
-    let uds_stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(uds_stream))
-        .await
-        .unwrap();
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    let inv_req = http::Request::builder()
-        .method(Method::POST)
-        .uri("/internal/v1/cache/invalidate")
-        .header("host", "localhost")
-        .header("x-kin-internal-token", &token)
-        .header("content-type", "application/json")
-        .body(Body::from(r#"{"prefixes":["apikey:"],"reason":"e2e"}"#))
-        .unwrap();
-    // Billing flushes can invalidate auth entries and the L1 TTL can expire while
-    // the database assertions run. Seed a fresh entry immediately before the UDS call.
-    wired
-        .store
-        .cache
-        .invalidate_prefixes(&["apikey:".into()], Some("e2e_setup"));
-    wired
-        .store
-        .auth
-        .authenticate_api_key(raw_key)
-        .await
-        .unwrap()
-        .expect("seeded test API key should authenticate");
-    let inv_resp = sender.send_request(inv_req).await.unwrap();
-    assert_eq!(inv_resp.status(), StatusCode::OK);
-    let inv_json: Value =
-        serde_json::from_slice(&inv_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(inv_json["ok"], true);
-    assert!(
-        inv_json["invalidated"].as_u64().unwrap_or(0) >= 1,
-        "expected cached apikey entry invalidated, got {inv_json}"
-    );
-
-    uds_host.shutdown().await;
     up_task.abort();
     drop(wired);
     pg.cleanup().await;
@@ -498,7 +441,6 @@ pub(crate) async fn real_kin_gateway_binary_uds_and_bluegreen_signals() {
     let gw_port = probe.local_addr().unwrap().port();
     drop(probe);
 
-    let sock_path = data_dir.join("run").join("scheduler.sock");
     let token = "tok_real_bin_123";
 
     let master = uuid::Uuid::new_v4().to_string();
@@ -510,7 +452,6 @@ pub(crate) async fn real_kin_gateway_binary_uds_and_bluegreen_signals() {
         .env("KIN_PROJECT_ROOT", &tmp.path)
         .env("KIN_DATA_DIR", &data_dir)
         .env("VM2API_DATABASE_URL", &pg.url)
-        .env("KIN_SCHEDULER_SOCK", &sock_path)
         .env("KIN_SCHEDULER_TOKEN", token)
         .env("KIN_STANDBY", "1")
         .env("KIN_SHUTDOWN_DRAIN_TIMEOUT_MS", "2000")
@@ -600,28 +541,9 @@ pub(crate) async fn real_kin_gateway_binary_uds_and_bluegreen_signals() {
         .unwrap();
     assert_eq!(t_resp["metrics_logging_enabled"], true);
 
-    // UDS `/internal/v1/cache/invalidate` works
-    let uds = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(uds))
-        .await
-        .unwrap();
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    let u_resp = sender
-        .send_request(
-            http::Request::builder()
-                .method(Method::POST)
-                .uri("/internal/v1/cache/invalidate")
-                .header("host", "localhost")
-                .header("x-kin-internal-token", token)
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"prefixes":["apikey:"]}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(u_resp.status(), StatusCode::OK);
+    // The internal token is published for local tools.
+    let token_file = data_dir.join("run").join("scheduler.token");
+    assert_eq!(std::fs::read_to_string(token_file).unwrap(), token);
 
     // Send SIGUSR1 -> handover-jobs-stopped + handover-released + role=draining
     unsafe {

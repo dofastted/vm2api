@@ -20,6 +20,7 @@ mod codex_files;
 mod listeners;
 mod redis_slot;
 mod state;
+mod translations;
 mod turn_lease;
 pub use listeners::{
     RedisUsageLogsEvent, spawn_pg_notify_listener, spawn_redis_invalidation_subscriber,
@@ -31,6 +32,42 @@ use state::{
     PendingKeyInvalidationSet,
 };
 pub use turn_lease::TurnLeaseOp;
+
+/// Race a single write with positive, nonce-specific evidence. The caller's
+/// timeout surrounds both futures. A miss never authorizes a second write.
+pub async fn confirm_redis_write<T>(
+    budget: Duration,
+    write: impl Future<Output = redis::RedisResult<T>>,
+    check: impl Future<Output = redis::RedisResult<Option<T>>>,
+) -> redis::RedisResult<(T, bool)> {
+    let mut write = std::pin::pin!(write);
+    let mut check = std::pin::pin!(check);
+    let first = tokio::select! {
+        biased;
+        result = &mut write => Some(result),
+        _ = tokio::time::sleep(budget / 2) => None,
+    };
+    let result = match first {
+        Some(result) => result,
+        None => tokio::select! {
+            biased;
+            result = &mut write => result,
+            proof = &mut check => {
+                return match proof {
+                    Ok(Some(v)) => Ok((v, true)),
+                    _ => write.await.map(|v| (v, false)),
+                };
+            }
+        },
+    };
+    match result {
+        Ok(value) => Ok((value, false)),
+        Err(error) => match check.await {
+            Ok(Some(value)) => Ok((value, true)),
+            _ => Err(error),
+        },
+    }
+}
 
 /// One sequenced entry persisted in `{key_prefix}usage_logs:journal` for provable cross-instance
 /// continuity and gap detection.

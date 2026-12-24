@@ -13,11 +13,15 @@ use gateway_ir::{CanonicalStreamError, FlatItem, NormalizedFlatRequest};
 
 /// Which traffic the plugin is asked about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PromptTranslationScope {
+pub struct PromptTranslationScope<'a> {
     /// The request is bound for a managed Claude Code slot: the only upstream the plugin serves.
     pub claude_slot: bool,
     /// Only the Anthropic protocol carries typed `AskUserQuestion` answers.
     pub anthropic_inbound: bool,
+    /// Opaque internal ID of the inbound API key. Never the presented credential.
+    pub api_key_id: Option<&'a str>,
+    /// ID of the slot, and so of the Claude account, that serves the attempt.
+    pub account_id: Option<&'a str>,
 }
 
 /// The gateway's time for the request being translated.
@@ -53,23 +57,36 @@ pub enum PromptTranslation {
 pub trait PromptTranslator: Send + Sync {
     /// Whether requests are translated at all. Answered from a snapshot; nothing is locked.
     fn enabled(&self) -> bool;
+    /// The direction `scope` is translated in, `None` for no translation. A failover onto an
+    /// account with another direction has to start over from the original request.
+    fn direction(&self, scope: PromptTranslationScope<'_>) -> Option<&'static str>;
     /// Rewrite the current user turn of `items` in place. History, tool calls, tool results and
     /// read-only assets are the plugin's to leave alone. `redaction` is the slot's data
     /// boundary: text it rejects may not leave to the provider.
     async fn translate(
         &self,
         items: &mut [FlatItem],
-        scope: PromptTranslationScope,
+        scope: PromptTranslationScope<'_>,
         budget: PromptTranslationBudget,
         redaction: RedactionFilter<'_>,
     ) -> PromptTranslation;
+}
+
+/// The direction in force for an attempt, `None` when the request goes out as typed.
+pub(crate) fn prompt_direction(
+    translator: Option<&Arc<dyn PromptTranslator>>,
+    scope: PromptTranslationScope<'_>,
+) -> Option<&'static str> {
+    translator
+        .filter(|_| scope.claude_slot)
+        .and_then(|translator| translator.direction(scope))
 }
 
 /// Step 2b: let the plugin rewrite the current user turn of an already normalised request.
 pub(crate) async fn translate_prompt(
     translator: Option<&Arc<dyn PromptTranslator>>,
     parsed: &mut NormalizedFlatRequest,
-    scope: PromptTranslationScope,
+    scope: PromptTranslationScope<'_>,
     budget: PromptTranslationBudget,
     redaction: RedactionFilter<'_>,
 ) -> Result<(), CanonicalStreamError> {
@@ -116,10 +133,17 @@ mod tests {
             self.enabled
         }
 
+        fn direction(&self, scope: PromptTranslationScope<'_>) -> Option<&'static str> {
+            match scope.account_id {
+                Some("tw") => Some("s2t"),
+                _ => self.enabled.then_some("zh-en"),
+            }
+        }
+
         async fn translate(
             &self,
             items: &mut [FlatItem],
-            _scope: PromptTranslationScope,
+            _scope: PromptTranslationScope<'_>,
             _budget: PromptTranslationBudget,
             redaction: RedactionFilter<'_>,
         ) -> PromptTranslation {
@@ -176,6 +200,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_direction_follows_the_account_and_only_claude_slots_have_one() {
+        let translator: Arc<dyn PromptTranslator> = Arc::new(Recorder {
+            enabled: true,
+            outcome: PromptTranslation::Untouched,
+            calls: Arc::default(),
+        });
+        let scope = |claude_slot, account_id| PromptTranslationScope {
+            claude_slot,
+            anthropic_inbound: true,
+            api_key_id: None,
+            account_id: Some(account_id),
+        };
+        let direction = |scope| prompt_direction(Some(&translator), scope);
+        assert_eq!(direction(scope(true, "tw")), Some("s2t"));
+        assert_eq!(direction(scope(true, "us")), Some("zh-en"));
+        assert_eq!(direction(scope(false, "tw")), None);
+        assert_eq!(prompt_direction(None, scope(true, "tw")), None);
+    }
+
     #[tokio::test]
     async fn nothing_is_called_for_other_upstreams_or_while_the_plugin_is_off() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -188,6 +232,8 @@ mod tests {
         let claude = PromptTranslationScope {
             claude_slot: true,
             anthropic_inbound: true,
+            api_key_id: Some("key-1"),
+            account_id: Some("slot-1"),
         };
         // No plugin attached.
         translate_prompt(None, &mut req, claude, budget(), None)
@@ -209,6 +255,8 @@ mod tests {
             PromptTranslationScope {
                 claude_slot: false,
                 anthropic_inbound: false,
+                api_key_id: Some("key-1"),
+                account_id: Some("slot-1"),
             },
             budget(),
             None,
@@ -232,6 +280,8 @@ mod tests {
         let claude = PromptTranslationScope {
             claude_slot: true,
             anthropic_inbound: true,
+            api_key_id: Some("key-1"),
+            account_id: Some("slot-1"),
         };
         let mut req = request();
         translate_prompt(
@@ -286,6 +336,8 @@ mod tests {
         let claude = PromptTranslationScope {
             claude_slot: true,
             anthropic_inbound: true,
+            api_key_id: Some("key-1"),
+            account_id: Some("slot-1"),
         };
         let mut req = request();
         // The slot's redactor would mask something in the outbound text: nothing leaves, the

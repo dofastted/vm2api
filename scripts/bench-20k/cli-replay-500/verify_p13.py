@@ -64,6 +64,7 @@ def report(folder, baseline):
             and not slots.get(k + "_expired") and not slots[k + "_remaining"]
             and 0 < slots[k + "_max_gap_s"] < 300 for k in ("key", "user")
         ) and not slots["renewals_per_permit"].get(0),
+        "board_first": slots.get("exact_bindings") == n and slots.get("returned_before_board_free") == 0,
         "empty_scopes": (out / "admission-final.txt").read_text().split() == ["0", "0", "0"],
         "pg_before_handoff": all(float(r["reserved"]) <= float(r["handoff"]) for r in joined.values()),
         "both_gateways": Counter(r["port"] for r in joined.values()) == {"13970": 3750, "13971": 3750},

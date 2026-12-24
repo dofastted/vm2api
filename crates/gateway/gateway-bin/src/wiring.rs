@@ -1,4 +1,3 @@
-use crate::cache_bridge::StoreCacheInvalidationSink;
 use crate::config::{DATAPLANE_MODE, GatewayConfig};
 #[cfg(test)]
 use crate::cp_routes::vm_codex::write_codex_accounts;
@@ -38,7 +37,6 @@ use gateway_upstream::{
 use parking_lot::Mutex;
 use scheduler_core::SchedulerEngine;
 use scheduler_core::snapshot::IndexedSnapshot;
-use scheduler_daemon::router::CacheInvalidationSink;
 use scheduler_proto::{
     ConfigSnapshot, ConfigSyncRequest, NodeTelemetryUpdate, NodeType, PoolConfig, Role,
     TelemetryBatchRequest, TelemetrySource,
@@ -92,7 +90,7 @@ pub struct GatewayStatsResponse {
     pub background_tasks: Vec<&'static str>,
 }
 
-/// Lock-free / O(1) stats collector shared by the HTTP gateway and embedded scheduler UDS.
+/// Lock-free / O(1) stats collector served by the HTTP gateway.
 #[derive(Clone)]
 pub struct GatewayStatsCollector {
     pub engine: Arc<SchedulerEngine>,
@@ -165,8 +163,7 @@ pub struct CragSlotReloadSummary {
     pub failed: Vec<CragSlotReloadFailure>,
 }
 
-/// JSON response payload served by `POST /internal/v1/spec/reload` on both the HTTP gateway
-/// and the embedded scheduler UDS socket.
+/// JSON response payload served by `POST /internal/v1/spec/reload`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SpecReloadApiResponse {
     pub ok: bool,
@@ -3730,7 +3727,6 @@ impl CodexPerSlotRefresher {
 /// supervising every background task via a unified `tokio::sync::watch` cancellation channel.
 pub struct WiredGatewayRuntime {
     pub store: Arc<GatewayStore>,
-    pub cache_sink: Arc<dyn CacheInvalidationSink>,
     pub dataplane: GatewayDataPlane,
     pub spec_registry: Arc<SpecRegistry>,
     pub spec_reload: SpecReloadCoordinator,
@@ -3839,8 +3835,6 @@ impl WiredGatewayRuntime {
             None
         };
 
-        let cache_sink: Arc<dyn CacheInvalidationSink> =
-            Arc::new(StoreCacheInvalidationSink::new(store.cache.clone()));
         let jev_classifier = Arc::new(RemoteHttpJevClassifier::new(ReqwestJevTransport::new()));
         let vm2_risk_engine = Vm2RiskEngine::start(
             store.vm2_risk.clone(),
@@ -3937,6 +3931,9 @@ impl WiredGatewayRuntime {
         > = Arc::new(OnceLock::new());
         // Off until the panel settings say otherwise; the control plane loads them later.
         let translation = crate::cp_wire::plugins::new_translation_engine();
+        translation.attach_store(Arc::new(crate::cp_wire::plugins::GatewaySentStore(
+            Arc::clone(&store.cache),
+        )));
 
         let mut failover_builder = FailoverRunner::new(
             Arc::clone(&engine),
@@ -4487,7 +4484,6 @@ impl WiredGatewayRuntime {
 
         Ok(Self {
             store,
-            cache_sink,
             dataplane,
             spec_registry,
             spec_reload,
