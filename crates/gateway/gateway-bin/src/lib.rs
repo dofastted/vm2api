@@ -85,6 +85,7 @@ mod tests {
     }
     use std::convert::Infallible;
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
     use tower::ServiceExt;
 
