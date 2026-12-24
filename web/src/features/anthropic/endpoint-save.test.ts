@@ -444,6 +444,42 @@ describe('anthropic console endpoint save', () => {
     ).not.toHaveProperty('body_policy')
   })
 
+  it('loads the concurrency cap, always creates with it, and patches only a changed value', () => {
+    expect(draftFromStored({ id: 'plain' }).maxConcurrency).toBe('20')
+    for (const protocol of ['anthropic', 'openai', 'gemini'] as const) {
+      const row = draftFromStored({ id: 'cap', protocol, max_concurrency: 7 })
+      expect(row.maxConcurrency).toBe('7')
+      expect(endpointSaveRequest(row, 'm').body).not.toHaveProperty(
+        'max_concurrency'
+      )
+      expect(
+        endpointSaveRequest({ ...row, maxConcurrency: ' 200 ' }, 'm').body
+      ).toMatchObject({ max_concurrency: 200 })
+      const { maxConcurrency: _unset, ...unset } = row
+      expect(
+        endpointSaveRequest({ ...unset, storedId: undefined }, 'm').body
+      ).toMatchObject({ max_concurrency: 20 })
+      expect(
+        endpointSaveRequest({ ...row, storedId: undefined }, 'm').body
+      ).toMatchObject({ max_concurrency: 7 })
+    }
+  })
+
+  it('refuses to save a concurrency cap outside 1 to 1024', () => {
+    for (const ok of ['1', '1024']) {
+      expect(
+        endpointSaveRequest({ ...stored, maxConcurrency: ok }, 'm').body
+      ).toMatchObject({ max_concurrency: Number(ok) })
+    }
+    for (const bad of ['', '0', '-1', '1025', '2.5', '1e2', 'abc']) {
+      for (const storedId of ['ep_1', undefined]) {
+        expect(() =>
+          endpointSaveRequest({ ...stored, storedId, maxConcurrency: bad }, 'm')
+        ).toThrow('并发上限')
+      }
+    }
+  })
+
   it('does not enroll OpenAI endpoints in the Anthropic risk toggle', () => {
     const row = draftFromStored({
       id: 'oai',
@@ -589,6 +625,83 @@ describe('API channel deletion', () => {
       apiKey: '',
     })
     expect(endpointDeleteRequest(remaining[1])).toBeNull()
+  })
+})
+
+describe('AnthropicConsolePage concurrency cap', () => {
+  it('shows the stored cap, flags a bad value, and keeps the saved value after PATCH', async () => {
+    const saved = {
+      id: 'ep_cap',
+      protocol: 'openai' as const,
+      base_url: 'https://cap.example',
+      auth_scheme: 'authorization_bearer' as const,
+      api_key_entries: [{ id: 'ek_cap', api_key: '' }],
+    }
+    const bodies: unknown[] = []
+    consoleMock.apiHandler = (_path, init) => {
+      if (init?.method !== 'PATCH') return Promise.resolve({})
+      const body = JSON.parse(String(init.body))
+      bodies.push(body)
+      return Promise.resolve({
+        item: { ...saved, max_concurrency: body.max_concurrency },
+      })
+    }
+    consoleMock.enabled = true
+    consoleMock.values = []
+    try {
+      const qc = new QueryClient()
+      qc.setQueryData(apiEndpointsQueryOptions().queryKey, {
+        items: [{ ...saved, max_concurrency: 7 }],
+      })
+      const render = () => {
+        consoleMock.cursor = 0
+        consoleMock.effects = []
+        consoleMock.inputs = []
+        consoleMock.buttons = []
+        return renderToStaticMarkup(
+          createElement(
+            QueryClientProvider,
+            { client: qc },
+            createElement(AnthropicConsolePage)
+          )
+        )
+      }
+      const cap = () =>
+        consoleMock.inputs.find((i) => i['aria-label'] === '并发上限 1')
+      const click = (match: (b: Record<string, unknown>) => boolean) =>
+        (
+          consoleMock.buttons.find(match)?.onClick as (() => void) | undefined
+        )?.()
+      const save = () => click((b) => b['aria-label'] === '保存渠道 1')
+
+      render()
+      expect(cap()?.value).toBe('20')
+      click((b) => nodeText(b.children) === 'openai')
+      expect(render()).toContain('同时进行的请求和会话数')
+      expect(cap()?.value).toBe('7')
+
+      cap()?.onChange?.({ target: { value: '0' } } as never)
+      render()
+      expect(cap()?.['aria-invalid']).toBe(true)
+      cap()?.onChange?.({ target: { value: '64' } } as never)
+      render()
+      expect(cap()?.['aria-invalid']).toBe(false)
+
+      save()
+      await new Promise((r) => setTimeout(r, 10))
+      render()
+      expect(cap()?.value).toBe('64')
+      save()
+      await new Promise((r) => setTimeout(r, 10))
+      expect(bodies).toEqual([
+        { key_id: 'ek_cap', max_concurrency: 64 },
+        { key_id: 'ek_cap' },
+      ])
+    } finally {
+      consoleMock.apiHandler = undefined
+      consoleMock.enabled = false
+      consoleMock.values = []
+    }
   })
 })
 
