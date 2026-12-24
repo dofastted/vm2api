@@ -510,6 +510,10 @@ impl AnyUpstreamDecoder {
         }
     }
 
+    pub fn has_pending_refusal(&self) -> bool {
+        matches!(self, Self::Anthropic(d) if d.has_pending_refusal())
+    }
+
     pub fn stop_details_category(&self) -> Option<CompactString> {
         match self {
             Self::Anthropic(d) => d.stop_details_category().map(CompactString::from),

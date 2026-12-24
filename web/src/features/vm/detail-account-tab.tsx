@@ -31,6 +31,7 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { StatusMark } from '@/components/status-mark'
+import { SlotTranslationNotice } from '@/features/plugins/slot-translation-notice'
 import { AllowedModelsCard } from '@/features/vm/allowed-models-card'
 import { AuthSchemeEditor } from '@/features/vm/auth-scheme-editor'
 import { CodexCredentialPanel } from '@/features/vm/codex-credential-panel'
@@ -131,6 +132,7 @@ export function VmAccountTab(props: VmAccountTabProps) {
               <CardTitle className='text-sm'>导入凭证</CardTitle>
             </CardHeader>
             <CardContent className='pt-0'>
+              {perms.admin && !gpt ? <SlotTranslationNotice vmId={id} /> : null}
               {blocked ? (
                 <div className='min-w-0 space-y-3'>
                   <p className='text-sm text-muted-foreground'>

@@ -678,6 +678,20 @@ pub fn new_translation_engine() -> Arc<Engine> {
     Arc::new(Engine::new(transport, validator))
 }
 
+/// What the plugin sent, in the gateway's cache Redis.
+pub struct GatewaySentStore(pub Arc<gateway_store::GatewayCache>);
+
+#[async_trait::async_trait]
+impl gateway_translation::memory::SentStore for GatewaySentStore {
+    async fn get(&self, keys: &[String]) -> Vec<Option<String>> {
+        self.0.sent_translations(keys).await
+    }
+
+    async fn put(&self, entries: &[(String, String)]) {
+        self.0.put_sent_translations(entries).await;
+    }
+}
+
 /// The `claude-translation` engine as Step 2 of the data plane sees it.
 pub struct GatewayPromptTranslator(pub Arc<Engine>);
 
@@ -687,10 +701,20 @@ impl PromptTranslator for GatewayPromptTranslator {
         self.0.enabled()
     }
 
+    fn direction(&self, scope: PromptTranslationScope<'_>) -> Option<&'static str> {
+        let settings = self.0.settings();
+        let config = &settings.config;
+        config
+            .enabled
+            .then(|| config.mode_for(scope.api_key_id, scope.account_id))
+            .flatten()
+            .map(|mode| mode.as_str())
+    }
+
     async fn translate(
         &self,
         items: &mut [gateway_ir::FlatItem],
-        scope: PromptTranslationScope,
+        scope: PromptTranslationScope<'_>,
         budget: PromptTranslationBudget,
         redaction: RedactionFilter<'_>,
     ) -> PromptTranslation {
@@ -716,6 +740,8 @@ impl PromptTranslator for GatewayPromptTranslator {
                     deadline_ms: Some(now + left_ms),
                     received_at_ms: Some(now + left_ms - budget.total_ms as f64),
                     answers: scope.anthropic_inbound,
+                    api_key_id: scope.api_key_id,
+                    account_id: scope.account_id,
                     outbound_filter,
                 },
             )
@@ -1205,6 +1231,8 @@ mod translation_tests {
         let scope = PromptTranslationScope {
             claude_slot: true,
             anthropic_inbound: true,
+            api_key_id: Some("key-1"),
+            account_id: Some("slot-1"),
         };
         let budget = PromptTranslationBudget {
             deadline: Instant::now() + Duration::from_millis(300),
@@ -1251,6 +1279,8 @@ mod translation_tests {
         let scope = PromptTranslationScope {
             claude_slot: true,
             anthropic_inbound: false,
+            api_key_id: Some("key-1"),
+            account_id: Some("slot-1"),
         };
         let budget = PromptTranslationBudget {
             deadline: Instant::now() + Duration::from_secs(5),

@@ -1,11 +1,11 @@
-#[cfg(unix)]
-use gateway_bin::start_embedded_scheduler_uds_with_all_services;
 use gateway_bin::{
-    ControlPlaneRuntime, DataplaneMode, GatewayConfig, GatewayHttpState, GatewayRateLimiter,
-    GatewayRole, GatewayRuntimeMeta, GatewayStatsCollector, HandoverCoordinator, MUST_FINISH_WAIT,
-    RouteOwnership, SpecReloadCoordinator, WiredGatewayRuntime, build_gateway_router,
-    cluster_ready, events,
+    ControlPlaneRuntime, DATAPLANE_MODE, DATAPLANE_NODE_TYPES, GatewayConfig, GatewayHttpState,
+    GatewayRateLimiter, GatewayRole, GatewayRuntimeMeta, GatewayStatsCollector,
+    HandoverCoordinator, MUST_FINISH_WAIT, RouteOwnership, SpecReloadCoordinator,
+    WiredGatewayRuntime, build_gateway_router, cluster_ready, events,
 };
+#[cfg(unix)]
+use gateway_bin::{spawn_lease_reaper, write_secret_file};
 use gateway_proto::{SpecRegistry, global_spec_registry};
 use scheduler_core::SchedulerEngine;
 use std::net::SocketAddr;
@@ -95,10 +95,7 @@ async fn run_gateway(
     if cfg.standby_start {
         engine.set_role(scheduler_proto::Role::Standby);
     }
-    let owned_node_types = cfg.dataplane_platforms.owned_node_types();
-    if !owned_node_types.is_empty() {
-        engine.set_dataplane_owned_node_types(&owned_node_types);
-    }
+    engine.set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
 
     let initial_role = if cfg.standby_start {
         GatewayRole::Standby
@@ -138,17 +135,9 @@ async fn run_gateway(
     .await
     {
         Ok(rt) => Some(rt),
-        Err(e) if cfg.dataplane_mode == DataplaneMode::Off => {
-            warn!(
-                error = %e,
-                "gateway-store unavailable in mode=off; continuing without the dataplane"
-            );
-            None
-        }
         Err(e) => return Err(e.into()),
     };
 
-    let cache_sink = wired.as_ref().map(|w| Arc::clone(&w.cache_sink));
     let dataplane = wired.as_ref().map(|w| w.dataplane.clone());
     let log_sink = wired.as_ref().map(|w| Arc::clone(&w.dataplane.log_sink));
     let billing_auth = wired.as_ref().map(|w| Arc::clone(&w.store.auth));
@@ -171,7 +160,6 @@ async fn run_gateway(
         engine: Arc::clone(&engine),
         handover: Arc::clone(&handover),
         store: wired.as_ref().map(|w| Arc::clone(&w.store)),
-        dataplane_mode: cfg.dataplane_mode,
         worker_threads: cfg.worker_threads,
         background_tasks: Arc::new(bg_tasks.clone()),
     };
@@ -183,22 +171,13 @@ async fn run_gateway(
     #[cfg(unix)]
     let mut sigusr2 = signal(SignalKind::user_defined2())?;
 
-    // 2. Start in-process `scheduler-daemon` UDS server before the HTTP listener binds.
+    // 2. Publish the internal token and start the lease reaper before the HTTP listener binds.
     #[cfg(unix)]
-    let scheduler_host = start_embedded_scheduler_uds_with_all_services(
-        Arc::clone(&engine),
-        cfg.scheduler_socket.clone(),
-        Some(cfg.scheduler_token_file.clone()),
-        Some(cfg.scheduler_cap_file.clone()),
-        cfg.internal_token.clone(),
-        cache_sink,
-        Some(stats_collector.clone()),
-        Some(spec_reload.clone()),
-        Some(Arc::clone(&restoring_flag)),
-        cfg.scheduler_reap_interval_ms,
-    )
-    .await
-    .map_err(std::io::Error::other)?;
+    let lease_reaper = {
+        write_secret_file(&cfg.scheduler_token_file, &cfg.internal_token)
+            .map_err(std::io::Error::other)?;
+        spawn_lease_reaper(Arc::clone(&engine), cfg.scheduler_reap_interval_ms)
+    };
 
     // 3b. Mount the in-process control plane.
     let control_plane = if let Some(w) = wired.as_ref() {
@@ -236,20 +215,18 @@ async fn run_gateway(
     }
 
     // 4. Bind external `:8787` (`PORT`) HTTP/WS gateway listener.
-    let mut http_state =
-        GatewayHttpState::new(Arc::clone(&handover), cfg.dataplane_mode, dataplane)
-            .with_dataplane_platforms(cfg.dataplane_platforms)
-            .with_rate_limiter(GatewayRateLimiter::new(
-                cfg.rate_capacity,
-                cfg.rate_refill_per_sec,
-                cfg.rate_capacity_explicit,
-            ))
-            .with_max_body_bytes(cfg.max_body_bytes)
-            .with_internal_stats(cfg.internal_token.clone(), stats_collector)
-            .with_spec_reload(cfg.internal_token.clone(), spec_reload)
-            .with_restoring(restoring_flag)
-            .with_runtime_meta(runtime_meta)
-            .with_route_ownership(Arc::clone(&route_ownership));
+    let mut http_state = GatewayHttpState::new(Arc::clone(&handover), dataplane)
+        .with_rate_limiter(GatewayRateLimiter::new(
+            cfg.rate_capacity,
+            cfg.rate_refill_per_sec,
+            cfg.rate_capacity_explicit,
+        ))
+        .with_max_body_bytes(cfg.max_body_bytes)
+        .with_internal_stats(cfg.internal_token.clone(), stats_collector)
+        .with_spec_reload(cfg.internal_token.clone(), spec_reload)
+        .with_restoring(restoring_flag)
+        .with_runtime_meta(runtime_meta)
+        .with_route_ownership(Arc::clone(&route_ownership));
     if let Some(cp) = control_plane.as_ref() {
         http_state = http_state.with_control_plane(Arc::clone(cp));
     }
@@ -259,7 +236,7 @@ async fn run_gateway(
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!(
         listen = %addr,
-        dataplane_mode = cfg.dataplane_mode.as_str(),
+        dataplane_mode = DATAPLANE_MODE,
         lease_ttl_ms = cfg.scheduler_lease_ttl_ms,
         config_barrier_timeout_ms = cfg.scheduler_config_barrier_timeout_ms,
         reap_interval_ms = cfg.scheduler_reap_interval_ms,
@@ -511,7 +488,7 @@ async fn run_gateway(
                 }
             }
         }
-        scheduler_host.shutdown().await;
+        lease_reaper.abort();
     }
 
     #[cfg(not(unix))]

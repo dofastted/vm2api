@@ -714,7 +714,10 @@ impl SchedulerEngine {
 
         // 4-in-1 atomic sticky unbind (L1 session + held_seats + L2 machine) + watermark bump on node faults.
         let eff_class = health::infer_error_class(&req.failure);
-        let node_fault = !health::is_request_scoped_failure(old_lease.node_type, &req.failure);
+        let node_fault = !health::is_request_scoped_failure(old_lease.node_type, &req.failure)
+            // A 401 from a lease that began before the slot's latest OAuth rotation reports the
+            // token that rotation replaced (#4740), so it is not a fault of this node.
+            && !self.is_stale_rotation_credential_rejection(&old_lease, &req.failure, now);
         if node_fault {
             // R7: the failed attempt counts against the old node's quality EWMA.
             self.record_quality(&old_lease.node_key, false, None);

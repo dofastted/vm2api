@@ -180,10 +180,6 @@ async fn promote(engine: &SchedulerEngine, vm: &Value, row: Option<&Value>) {
     let dir = vms_dir_with("round8-promotion", vm);
     crate::control_plane::reseed_scheduler_quota_on_promotion(
         engine,
-        crate::config::DataplanePlatforms {
-            codex: true,
-            ..crate::config::DataplanePlatforms::off()
-        },
         &crate::cp_wire::p6r::AccountQuotaBook::new(None),
         &store,
         dir.to_str().unwrap(),
