@@ -1,5 +1,6 @@
 const fs=require('node:fs'),http=require('node:http')
-const { schedule, templates } = require('./replay-plan.cjs')
+const { performance } = require('node:perf_hooks')
+const { schedule, templates, delayUntil } = require('./replay-plan.cjs')
 const out = require('node:path').join(__dirname, '../out/')
 const group='joint',base=13970
 const profiles=['claude','codex','agy','omp','pi']
@@ -44,10 +45,13 @@ function decode(raw){
  return text
 }
 const build=templates(fixture)
-function fire(i,due){
+// Recheck at the send point after body assembly and filesystem checks.
+function fire(i,due,monoDue){
  const {id,profile,sid,path,h,body,bytes,turn,stream}=build(i)
- const port=Number(base)+(i%2),start=Date.now()
- log({ev:'send',i,port,profile,id,sid,turn,stream,bytes:bytes,due,late:start-due})
+ const port=Number(base)+(i%2)
+ const start=Date.now(),mono=performance.now()
+ if(delayUntil(due,monoDue,start,mono)>0)return null
+ log({ev:'send',t:start,mono,monoDue,i,port,profile,id,sid,turn,stream,bytes:bytes,due,late:start-due})
  return new Promise(resolve=>{
    let first,token,header,status,ingress,raw='',finished=false
    const finish=(err)=>{

@@ -1,6 +1,14 @@
 # 连续 500 RPM 的隔离回放
 
+## P1-Q 持久化和执行位核对
+
+使用含 `pg_wait_io_wal` 的 PG 18 模板时，`stage_replay.py` 在临时副本内接入 `replay_io.py`。创建全新的隔离环境前，将启动模板字节交给 `replay_io.instrument_setup(raw)`，保留 PG 同步写入及 Redis AOF always，并开启 WAL I/O 计时和 Redis 1 ms 事件采集。实验室脚本和容器名称不匹配时应停止并核对版本。老模板缺少 WAL 字段时仅更新执行位审计。
+
+`python3 -B replay_io.py joint/out/host.jsonl` 计算相邻采样的写入及同步耗时增量，单位微秒。缺样、计数回退或计时关闭的区间不可当作零。Redis LATENCY LATEST 只提供每类事件最近一条及历史峰值，按服务端秒去重，不能据此计算单请求刷盘分位数。AOF 审计要求每次盘从空到非空都有带容量的首条 HSET，此后允许复用容量，DEL 后重新核验。保留完整 AOF 和原始 `host.jsonl`。
+
 ## P1 连续调度出站窗口
+
+完整分钟使用 `stage_replay.py` 的 `--minutes` 选项，与 `--windows` 互斥。在 Q 模板的 12 秒 100 条预热后，每 12 ms 发送一条，连续三个完整分钟，共 15,100 条，持位 2 秒。用 `verify_p15.py joint --baseline reference --require-window` 和 `pg_windows.py joint` 分别核对闭环、逐分钟交接与借池分段。保留正式窗口之后的所有返回和 PG 结算。严格退出码要求同批同窗，单独用 `every_window_at_rate` 判定各自然测试窗口实际交接与收包是否都达到 5,000。第一分钟只接在低速预热之后，须明确列出窗末积压。
 
 在下文的 Q 模板准备命令追加 `--windows`，校验原模板后生成模式为 `windows`、发送 5100 条的新副本。该命令只调整回放计划与校验工具，网关、迁移和观测补丁仍需来自同一测试版本。保留前 100 条 12 秒预热，随后连续 60 秒按 12 ms 间隔发送，期间不排空。每个 6 秒窗口 500 条，模拟上游持位 2 秒。用 `python3 -B verify_p15.py joint --require-window` 核对。不得将短持位结果代替长流验收。
 
@@ -126,3 +134,9 @@ python3 -Bu scripts/bench-20k/cli-replay-500/mirror.py send "$SOURCE/out" --seco
 在完成采集并按上面步骤核对执行位和 PG 后，运行 `python3 -B scripts/bench-20k/cli-replay-500/admission_report.py "$ALIGN"`。仅适用于本轮 `lab11joint` 独立前缀、`lab1` 合成用户与密钥、两个网关都打开 `gateway_dispatch=debug` 的数据。要求 `out/joined.csv`、网关日志及完整的 `out/full.aof` 或 `out/held.aof`。
 
 按入站 ID 汇总任务启动、结果取回、客户端轮询、挂起到唤醒、唤醒到再次轮询。数组依次为 p50、p95、p99、最大值，单位微秒。`round_trips` 只统计合并准入决策。`out/commands-start.log` 和 `out/commands-end.log` 为状态 Redis 的 `INFO commandstats` 快照，`server_all_scripts` 是两次采样间全实例 EVAL 和 EVALSHA 统计差，覆盖准入、归还及其他业务，不分摊到单请求。AOF 中的 RPM、密钥和用户并发许可单独核对过期与显式释放，执行位授权仍须使用 `verify_match.py` 与 `flow_windows.py` 检查。
+
+## P1 连续满速预热和固定稳态窗口
+
+短持位模板可用 `stage_replay.py --steady`。原 `--minutes` 计划保持不变。新计划开头 100 条低速请求后连续六个整分钟，每 12 ms 一条，合计 30,100 条。第 1–3 分钟作为原严格对照并为稳态预热，第 4–6 分钟单列。原样保留每条请求的截止时间和所有时间戳。
+
+运行 `verify_p15.py "$CAPTURE/joint" --require-window` 后分别检查 `closure_ok`、`original` 和 `steady`。只有闭环成功且对应区间的 `every_window_at_rate` 为真才能判定该区间连续吞吐达标。每分钟核对交接及实收两套积压守恒，跨窗流入只计当窗事件。严格同批同窗还要求 `every_cohort_in_window`。统计中 `returned_before_board_free` 包含密钥、用户任一并发令牌比执行位先归还，缺少令牌摘要的旧记录不能通过本轮释放顺序校验。

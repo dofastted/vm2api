@@ -187,7 +187,9 @@ impl<'de> Visitor<'de> for SingleChatMsgFactsSeed<'_> {
     {
         self.0.pending_trailing_assistant_tail = None;
         let mut role = String::new();
-        let mut msg_texts: Vec<String> = Vec::new();
+        // Role can follow content. Borrow plain JSON strings until this
+        // message is classified, owning only strings unescaped by serde.
+        let mut msg_texts: Vec<std::borrow::Cow<'de, str>> = Vec::new();
         let mut has_explicit_reasoning = false;
 
         while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
@@ -228,9 +230,9 @@ impl<'de> Visitor<'de> for SingleChatMsgFactsSeed<'_> {
                 let visible = if !has_explicit_reasoning {
                     split_leading_think_outside_fences(&t)
                         .map(|(_, rest)| rest)
-                        .unwrap_or(t.as_str())
+                        .unwrap_or(t.as_ref())
                 } else {
-                    t.as_str()
+                    t.as_ref()
                 };
                 if !visible.is_empty() {
                     push_bounded_tail(&mut assistant_tail, visible);
@@ -261,12 +263,12 @@ impl<'de> Visitor<'de> for SingleChatMsgFactsSeed<'_> {
     }
 }
 
-struct ChatContentFactsSeed<'a> {
+struct ChatContentFactsSeed<'a, 'de> {
     facts: &'a mut ChatStreamingFacts,
-    texts: &'a mut Vec<String>,
+    texts: &'a mut Vec<std::borrow::Cow<'de, str>>,
 }
 
-impl<'de> de::DeserializeSeed<'de> for ChatContentFactsSeed<'_> {
+impl<'de> de::DeserializeSeed<'de> for ChatContentFactsSeed<'_, 'de> {
     type Value = ();
 
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
@@ -277,7 +279,7 @@ impl<'de> de::DeserializeSeed<'de> for ChatContentFactsSeed<'_> {
     }
 }
 
-impl<'de> Visitor<'de> for ChatContentFactsSeed<'_> {
+impl<'de> Visitor<'de> for ChatContentFactsSeed<'_, 'de> {
     type Value = ();
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -292,16 +294,23 @@ impl<'de> Visitor<'de> for ChatContentFactsSeed<'_> {
         Ok(())
     }
 
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<(), E> {
+        if !v.is_empty() {
+            self.texts.push(v.into());
+        }
+        Ok(())
+    }
+
     fn visit_str<E: de::Error>(self, v: &str) -> Result<(), E> {
         if !v.is_empty() {
-            self.texts.push(v.to_owned());
+            self.texts.push(v.to_owned().into());
         }
         Ok(())
     }
 
     fn visit_string<E: de::Error>(self, v: String) -> Result<(), E> {
         if !v.is_empty() {
-            self.texts.push(v);
+            self.texts.push(v.into());
         }
         Ok(())
     }
@@ -326,12 +335,12 @@ impl<'de> Visitor<'de> for ChatContentFactsSeed<'_> {
     }
 }
 
-struct ChatPartFactsSeed<'a> {
+struct ChatPartFactsSeed<'a, 'de> {
     facts: &'a mut ChatStreamingFacts,
-    texts: &'a mut Vec<String>,
+    texts: &'a mut Vec<std::borrow::Cow<'de, str>>,
 }
 
-impl<'de> de::DeserializeSeed<'de> for ChatPartFactsSeed<'_> {
+impl<'de> de::DeserializeSeed<'de> for ChatPartFactsSeed<'_, 'de> {
     type Value = ();
 
     fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
@@ -342,16 +351,23 @@ impl<'de> de::DeserializeSeed<'de> for ChatPartFactsSeed<'_> {
     }
 }
 
-impl<'de> Visitor<'de> for ChatPartFactsSeed<'_> {
+impl<'de> Visitor<'de> for ChatPartFactsSeed<'_, 'de> {
     type Value = ();
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a Chat content part")
     }
 
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<(), E> {
+        if !v.is_empty() {
+            self.texts.push(v.into());
+        }
+        Ok(())
+    }
+
     fn visit_str<E: de::Error>(self, v: &str) -> Result<(), E> {
         if !v.is_empty() {
-            self.texts.push(v.to_owned());
+            self.texts.push(v.to_owned().into());
         }
         Ok(())
     }
@@ -394,7 +410,7 @@ impl<'de> Visitor<'de> for ChatPartFactsSeed<'_> {
         match ptype.as_str() {
             "text" | "refusal" | "" => {
                 if let Some(t) = text_val {
-                    self.texts.push(t);
+                    self.texts.push(t.into());
                 }
             }
             "image_url" | "input_image" => {
