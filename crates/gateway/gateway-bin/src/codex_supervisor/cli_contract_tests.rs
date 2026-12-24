@@ -760,6 +760,35 @@ fn test_credential(token: &str) -> Map<String, Value> {
     .unwrap()
 }
 
+#[tokio::test]
+async fn offline_node_local_egress_rejects_shared_start_and_credential_import() {
+    let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+    let root = short_test_root("offline");
+    let bin = root.0.join("bin").join(CODEX_KERNEL_BIN);
+    write_strict_mock_kernel(&bin, &root.0.join("argv.log"));
+    let mut supervisor = CodexKernelSupervisor::new(root.0.clone());
+    supervisor.mode = CodexKernelMode::Shared;
+    supervisor.bin_override = Some(bin);
+    let vm = json!({"id":"vm-offline", "node_id":"offline", "proxy":{"id":"px-local-offline"}});
+    let routing = json!({});
+    let start =
+        crate::cp_wire::slotexec::ensure_codex_via_supervisor(&supervisor, &vm, &routing).await;
+    let import = supervisor
+        .push_shared_credential(&vm, &routing, &test_credential(&Uuid::new_v4().to_string()))
+        .await;
+    let registered = supervisor.live_shared_generation("vm-offline").await;
+    supervisor.stop_shared_codex_kernel().await;
+
+    assert_eq!(start["ok"], false);
+    assert_eq!(start["code"], "node_egress_unavailable");
+    assert_eq!(start["error"], "节点 SOCKS5 出口不可用，请检查节点连接");
+    let error = import.unwrap_err();
+    assert_eq!(error.code, "node_egress_unavailable");
+    assert_eq!(error.message, "节点 SOCKS5 出口不可用，请检查节点连接");
+    assert!(registered.is_none());
+    assert!(!supervisor.per_slot_paths("vm-offline").cred_path.exists());
+}
+
 /// Package import (`writeCodexPackageCredential`): shared mode hands the credential to the
 /// kernel, which writes the file; per-slot mode leaves the write to the commit.
 #[tokio::test]
@@ -1330,6 +1359,12 @@ fn build_shared_account_spec_normalizes_socks5_proxy_urls_and_local_egress() {
 
     let cases = [
         (
+            "vm-node-external",
+            json!({"id":"vm-node-external", "node_id":"offline", "proxy":{"url":"socks5://127.0.0.1:1080"}}),
+            "socks5h://127.0.0.1:1080",
+            true,
+        ),
+        (
             "vm-socks5-url",
             json!({
                 "id": "vm-socks5-url",
@@ -1374,7 +1409,7 @@ fn build_shared_account_spec_normalizes_socks5_proxy_urls_and_local_egress() {
     ];
 
     for (_name, vm, expected_url, expected_required) in cases {
-        let spec = supervisor.build_shared_account_spec(&vm, &routing);
+        let spec = supervisor.build_shared_account_spec(&vm, &routing).unwrap();
         assert_eq!(
             spec.get("proxy_url").and_then(Value::as_str),
             Some(expected_url),
@@ -1397,7 +1432,9 @@ fn build_shared_account_spec_does_not_disable_invalid_bound_proxy() {
         "id": "vm-invalid-bound-proxy",
         "proxy": { "id": "px-invalid", "url": raw_url }
     });
-    let spec = supervisor.build_shared_account_spec(&vm, &json!({}));
+    let spec = supervisor
+        .build_shared_account_spec(&vm, &json!({}))
+        .unwrap();
     assert_eq!(spec["proxy_required"], true);
     assert_eq!(spec["proxy_url"], raw_url);
 }
@@ -1959,7 +1996,7 @@ async fn shared_spec_and_per_slot_config_resolve_client_environment_from_compute
     let routing = json!({});
 
     // Shared AccountEnv picks up installation_id + telemetry_runtime from computer-profile.json.
-    let spec = supervisor.build_shared_account_spec(&vm, &routing);
+    let spec = supervisor.build_shared_account_spec(&vm, &routing).unwrap();
     assert_eq!(spec["device_id"], install_id);
     assert_eq!(
         spec["telemetry_runtime"],
