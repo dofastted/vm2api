@@ -1144,10 +1144,11 @@
   padding-block: 0;
   color: var(--muted-foreground);
 }
-.m-logbox button[class*='rounded'] {
+/* 悬浮按钮（.fixed）要留在视口定位，可点范围用 Button 自带的 44px。 */
+.m-logbox button[class*='rounded']:not(.fixed) {
   position: relative;
 }
-.m-logbox button[class*='rounded']::after {
+.m-logbox button[class*='rounded']:not(.fixed)::after {
   position: absolute;
   inset: -12px -8px;
   content: '';

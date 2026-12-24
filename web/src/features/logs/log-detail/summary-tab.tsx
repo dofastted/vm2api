@@ -714,7 +714,7 @@ export function SummaryTab({
                 <Link
                   to='/logs'
                   search={{ sessionId: row.sessionId }}
-                  className='min-w-0 font-mono text-xs break-all underline-offset-2 hover:underline sm:truncate'
+                  className='min-w-0 font-mono text-xs break-all underline-offset-2 hover:underline md:truncate'
                 >
                   {row.sessionId}
                 </Link>
@@ -728,7 +728,7 @@ export function SummaryTab({
                 <Link
                   to='/logs'
                   search={{ sessionId: row.clientSessionId }}
-                  className='min-w-0 font-mono text-xs break-all text-muted-foreground underline-offset-2 hover:underline sm:truncate'
+                  className='min-w-0 font-mono text-xs break-all text-muted-foreground underline-offset-2 hover:underline md:truncate'
                 >
                   {row.clientSessionId}
                 </Link>
