@@ -140,12 +140,10 @@ sudo bash /opt/vm2api/deploy/replace-db-to-pg.sh --rollback
 若切换后需要回退，以下命令会先核实最新迁移备份和原 SQLite，再还原切换前 `.env` / systemd 配置并使用 `--no-deps` 重启控制面。PostgreSQL 数据保留不删；切换后写入 PostgreSQL 的新数据不会同步回 SQLite。
 
 ```bash
-sudo bash /opt/vm2api/deploy/install-pg.sh --rollback
-# 或
-sudo bash /opt/vm2api/deploy/replace-db-to-pg.sh --rollback
-# 或
-sudo bash /opt/vm2api/deploy/install.sh db-rollback
+curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- db-rollback
 ```
+
+部署目录不是 `/opt/vm2api` 时加 `--dir /实际目录`。镜像安装用这种方式执行时，会先把 `deploy/replace-db-to-pg.sh` 换成 `main` 上的版本；下载不到就用机器上已有的脚本，并打印一行说明。直接运行部署目录里的脚本（`install.sh db-rollback`、`install-pg.sh --rollback`、`replace-db-to-pg.sh --rollback`）用的是已装的版本。源码安装始终用检出里的脚本。
 
 回滚检查要求：
 
@@ -164,9 +162,9 @@ sudo bash /opt/vm2api/deploy/replace-db-to-pg.sh --rollback --sqlite /actual/pat
 
 ### 回滚报“原 SQLite 或 WAL 与备份不一致”
 
-迁移时以只读方式打开过原库，原库旁可能留下一个 **0 字节** 的 `kin.db-wal`。较新的脚本把它当作没有；v2.0.251 的脚本会因此拒绝回滚。停在 v2.0.251 的机器用的就是那一版脚本，用 curl 执行 `db-rollback` 也不会换掉它。
+迁移时以只读方式打开过原库，原库旁可能留下一个 **0 字节** 的 `kin.db-wal`。当前的脚本把它当作没有；v2.0.251 到 v2.0.263 装下的脚本会因此拒绝回滚。镜像安装先按上面的 `curl … db-rollback` 执行，它会换成能处理的脚本。
 
-报错末尾给出了备份目录。下面的命令只在 `-wal` 是 0 字节的普通文件时，把它和 `-shm` 改名挪开，再重新回滚：
+只有下载不到新脚本（断网，或源码安装停在旧版本）时才需要手动处理。报错末尾给出了备份目录。下面的命令只在 `-wal` 是 0 字节的普通文件时，把它和 `-shm` 改名挪开，再重新回滚：
 
 ```bash
 sudo bash -eu <<'EOF'
