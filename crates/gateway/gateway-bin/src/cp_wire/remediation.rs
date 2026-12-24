@@ -839,6 +839,12 @@ impl RemediationRuntime {
         if !cfg.enabled || cfg.url.trim().is_empty() {
             return Ok(());
         }
+        if cfg.secret.trim().is_empty() {
+            warn!(
+                "[afo-outbox] webhook enabled with empty secret; pausing dispatch to avoid 401 dead-lettering"
+            );
+            return Ok(());
+        }
         let rows = self
             .store
             .remediation()
