@@ -7,10 +7,13 @@
 //! - Monotonically advances `settings.usage_logs_pruned_through`;
 //! - Prunes expired `request_log_debug` (by age and `maxMb` cap), `request_attempts`, orphaned
 //!   `refusal_evidence_logs`, and legacy `<data>/request-logs/YYYY-MM-DD*` files;
+//! - Removes expired / over-budget evidence files and their `evidence_files` rows
+//!   (`routing.evidence`, the settings the panel shows);
 //! - Registers Leader-gated `request-log-retention` job (15 s tick, 10 min interval).
 
-use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use serde_json::{Map, Value, json};
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
 
 const DEFAULT_RETAIN_DAYS: f64 = 7.0;
 const DEFAULT_DEBUG_RETAIN_DAYS: f64 = 3.0;
@@ -805,6 +808,241 @@ pub fn cleanup_legacy_files(days: f64, dir: &Path, now_ms: f64) {
     }
 }
 
+// --------------------------------------------------------------------------- evidence files
+
+/// Rows per query; a pass stops after `EVIDENCE_MAX_BATCHES` queries per phase and the next run
+/// continues, so the first backlog does not monopolize the database.
+const EVIDENCE_BATCH: usize = 500;
+const EVIDENCE_MAX_BATCHES: usize = 20;
+
+/// The `routing.evidence` values cleanup acts on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EvidenceLimits {
+    pub refusal_retain_days: i64,
+    pub snapshot_retain_days: i64,
+    pub max_total_bytes: i64,
+}
+
+/// Read the limits of a routing document with the panel's own normalizer, so both use the same
+/// defaults and ranges (none of them means "unlimited"). An absent block or key takes the default;
+/// a value the panel would have to clamp or replace is rejected (`Err(key)`), because deleting by
+/// a number the operator did not write cannot be undone.
+pub fn evidence_limits(routing: &Value) -> Result<EvidenceLimits, &'static str> {
+    let block = match routing.get("evidence") {
+        None => json!({}),
+        Some(v @ Value::Object(_)) => v.clone(),
+        Some(_) => return Err("evidence"),
+    };
+    let panel = vm2_panel::p5::EvidenceStore::normalize_evidence_config(&block, None);
+    let read = |key: &'static str| {
+        let used = panel[key].as_i64().ok_or(key)?;
+        let as_written = match block.get(key) {
+            None => true,
+            Some(v @ (Value::Number(_) | Value::String(_))) => {
+                let n = vm2_core::jscompat_local::value::to_number(Some(v));
+                n.is_finite() && n.trunc() == used as f64
+            }
+            Some(_) => false,
+        };
+        if as_written { Ok(used) } else { Err(key) }
+    };
+    Ok(EvidenceLimits {
+        refusal_retain_days: read("refusal_retain_days")?,
+        snapshot_retain_days: read("snapshot_retain_days")?,
+        max_total_bytes: read("max_total_mb")? * 1024 * 1024,
+    })
+}
+
+/// The file a row points to: `Ok(None)` when it is already gone, `Err` when the stored path must
+/// not be touched (outside `root`, or a symlink).
+fn evidence_target(root: &Path, stored: &str) -> std::io::Result<Option<PathBuf>> {
+    use std::io::{Error, ErrorKind};
+    let refuse = |why: &str| Error::new(ErrorKind::InvalidInput, why.to_owned());
+    let rel = Path::new(stored);
+    if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+        return Err(refuse("path escapes the evidence directory"));
+    }
+    let gone = |e: Error| {
+        if e.kind() == ErrorKind::NotFound {
+            Ok(None)
+        } else {
+            Err(e)
+        }
+    };
+    let target = root.join(rel);
+    let meta = match std::fs::symlink_metadata(&target) {
+        Ok(m) => m,
+        Err(e) => return gone(e),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(refuse("path is a symlink"));
+    }
+    // A symlinked directory below the root must not lead outside it.
+    let parent = target.parent().unwrap_or(root);
+    if !std::fs::canonicalize(parent)?.starts_with(std::fs::canonicalize(root)?) {
+        return Err(refuse("path escapes the evidence directory"));
+    }
+    Ok(Some(target))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EvidenceReport {
+    pub expired: u64,
+    pub over_budget: u64,
+    pub failed: u64,
+}
+
+struct EvidencePass<'a> {
+    store: &'a vm2_store::Store,
+    root: &'a Path,
+    now_iso: String,
+    batch: usize,
+    /// Rows this pass could not remove; they stay oldest, so queries have to look past them.
+    kept: HashSet<String>,
+    /// Cache invalidation of the rows changed since the last publish (one per batch, not per row).
+    changed: Option<vm2_core::Invalidation>,
+    report: EvidenceReport,
+}
+
+impl EvidencePass<'_> {
+    fn limit(&self) -> Option<i64> {
+        Some((self.batch + self.kept.len()) as i64)
+    }
+
+    /// Delete the row, then its file; returns whether both are gone. The row goes first because
+    /// `delete_if_unpinned` is atomic against a concurrent pin, so a pinned row never loses its
+    /// file. If the file cannot be removed the row is put back.
+    async fn remove(&mut self, row: &Map<String, Value>) -> vm2_store::error::Result<bool> {
+        let text = |k: &str| row.get(k).and_then(Value::as_str).unwrap_or_default();
+        let id = text("evidence_id");
+        let target = match evidence_target(self.root, text("path")) {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!(evidence_id = id, error = %e, "[evidence] file kept, row kept");
+                self.kept.insert(id.to_owned());
+                self.report.failed += 1;
+                return Ok(false);
+            }
+        };
+        let repo = self.store.evidence_files();
+        let deleted = repo.delete_if_unpinned(id, &self.now_iso).await?;
+        let (deleted, invalidation) = deleted.into_parts();
+        if deleted == 0 {
+            // Pinned or removed since it was listed.
+            self.kept.insert(id.to_owned());
+            return Ok(false);
+        }
+        self.changed = Some(invalidation);
+        match target.map(std::fs::remove_file) {
+            Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!(evidence_id = id, error = %e, "[evidence] file delete failed, row kept");
+                self.kept.insert(id.to_owned());
+                self.report.failed += 1;
+                // Same invalidation as the delete, published with the batch.
+                let _ = repo.insert(row).await?;
+                Ok(false)
+            }
+            _ => Ok(true),
+        }
+    }
+
+    fn publish(&mut self) {
+        if let Some(invalidation) = self.changed.take() {
+            vm2_core::InvalidationSink::publish(self.store.cache().as_ref(), &invalidation);
+        }
+    }
+}
+
+/// Remove expired unpinned evidence, then the oldest unpinned evidence while the total is over the
+/// byte budget (`EvidenceStore.cleanupAsync`). Pinned rows are never removed.
+async fn run_evidence_cleanup(
+    store: &vm2_store::Store,
+    root: &Path,
+    limits: &EvidenceLimits,
+    now_ms: f64,
+    batch: usize,
+    max_batches: usize,
+) -> vm2_store::error::Result<EvidenceReport> {
+    let iso = |ms: f64| vm2_jscompat::time::iso_millis(ms).unwrap_or_default();
+    let cutoff = |days: i64| iso(now_ms - days as f64 * 86_400_000.0);
+    let mut pass = EvidencePass {
+        store,
+        root,
+        now_iso: iso(now_ms),
+        batch,
+        kept: HashSet::new(),
+        changed: None,
+        report: EvidenceReport::default(),
+    };
+    let repo = store.evidence_files();
+
+    let mut drained = false;
+    for _ in 0..max_batches {
+        let rows = repo
+            .list_expired(
+                &cutoff(limits.refusal_retain_days),
+                &cutoff(limits.snapshot_retain_days),
+                &pass.now_iso,
+                pass.limit(),
+            )
+            .await?;
+        let mut tried = false;
+        for row in &rows {
+            if row_is_kept(&pass.kept, row) {
+                continue;
+            }
+            tried = true;
+            if pass.remove(row).await? {
+                pass.report.expired += 1;
+            }
+        }
+        pass.publish();
+        if !tried {
+            drained = true;
+            break;
+        }
+    }
+    // Expired rows go first: with some still waiting, "oldest" could pick unexpired ones.
+    if !drained {
+        return Ok(pass.report);
+    }
+
+    let mut total = repo.total_bytes().await?;
+    for _ in 0..max_batches {
+        if total <= limits.max_total_bytes {
+            break;
+        }
+        let rows = repo
+            .list_unpinned_oldest(&pass.now_iso, pass.limit())
+            .await?;
+        let mut tried = false;
+        for row in &rows {
+            if total <= limits.max_total_bytes {
+                break;
+            }
+            if row_is_kept(&pass.kept, row) {
+                continue;
+            }
+            tried = true;
+            if pass.remove(row).await? {
+                total -= row.get("bytes").and_then(Value::as_i64).unwrap_or(0);
+                pass.report.over_budget += 1;
+            }
+        }
+        pass.publish();
+        if !tried {
+            break;
+        }
+    }
+    Ok(pass.report)
+}
+
+fn row_is_kept(kept: &HashSet<String>, row: &Map<String, Value>) -> bool {
+    row.get("evidence_id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| kept.contains(id))
+}
+
 pub type OnCleaned = std::sync::Arc<dyn Fn(&Value) + Send + Sync>;
 
 /// Process-wide request-log retention state and cleanup runner.
@@ -812,15 +1050,24 @@ pub struct Retention {
     cfg: parking_lot::RwLock<RetentionConfig>,
     store: vm2_store::Store,
     root: PathBuf,
+    evidence_root: PathBuf,
+    routing_file: PathBuf,
     pub on_cleaned: parking_lot::RwLock<Option<OnCleaned>>,
 }
 
 impl Retention {
-    pub fn new(env: &vm2_core::EnvMap, store: vm2_store::Store, data_dir: &Path) -> Self {
+    pub fn new(
+        env: &vm2_core::EnvMap,
+        store: vm2_store::Store,
+        data_dir: &Path,
+        routing_file: PathBuf,
+    ) -> Self {
         Self {
             cfg: parking_lot::RwLock::new(RetentionConfig::from_env(env)),
             store,
             root: data_dir.join("request-logs"),
+            evidence_root: data_dir.join("evidence"),
+            routing_file,
             on_cleaned: parking_lot::RwLock::new(None),
         }
     }
@@ -833,7 +1080,56 @@ impl Retention {
         self.cfg.write().apply(v);
     }
 
+    /// One evidence pass with the settings currently on disk. Skipped as a whole when they cannot
+    /// be read or are invalid.
+    async fn cleanup_evidence(&self) {
+        let doc = std::fs::read(&self.routing_file)
+            .map_err(|e| e.to_string())
+            .and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string()));
+        let doc = match doc {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!(error = %e, "[evidence] cleanup skipped: routing settings unreadable");
+                return;
+            }
+        };
+        let limits = match evidence_limits(&doc) {
+            Ok(l) => l,
+            Err(key) => {
+                tracing::warn!(key, "[evidence] cleanup skipped: invalid evidence setting");
+                return;
+            }
+        };
+        match run_evidence_cleanup(
+            &self.store,
+            &self.evidence_root,
+            &limits,
+            vm2_jscompat::time::now_millis(),
+            EVIDENCE_BATCH,
+            EVIDENCE_MAX_BATCHES,
+        )
+        .await
+        {
+            Ok(r) if r != EvidenceReport::default() => tracing::info!(
+                expired = r.expired,
+                over_budget = r.over_budget,
+                failed = r.failed,
+                "[evidence] retention cleanup"
+            ),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "[evidence] retention cleanup failed"),
+        }
+    }
+
     pub async fn cleanup(&self) -> Option<Value> {
+        let out = self.cleanup_request_logs().await;
+        // After the request-log pass, which records the evidence references of active bans (Node
+        // order); a failure there does not skip this.
+        self.cleanup_evidence().await;
+        out
+    }
+
+    async fn cleanup_request_logs(&self) -> Option<Value> {
         let cfg = self.config();
         let now = vm2_jscompat::time::now_millis();
         let opts = CleanupOptions::resolve(&cfg, now);
@@ -934,5 +1230,353 @@ mod tests {
             ),
             Ok(("2026-12-07T06:00:00.000Z".to_owned(), true))
         );
+    }
+
+    #[test]
+    fn evidence_limits_default_when_unset_and_reject_invalid_values() {
+        let defaults = EvidenceLimits {
+            refusal_retain_days: 30,
+            snapshot_retain_days: 7,
+            max_total_bytes: 10_240 * 1024 * 1024,
+        };
+        assert_eq!(evidence_limits(&json!({})), Ok(defaults));
+        assert_eq!(evidence_limits(&json!({ "evidence": {} })), Ok(defaults));
+        assert_eq!(
+            evidence_limits(&json!({ "evidence": {
+                "refusal_retain_days": 90, "snapshot_retain_days": "3", "max_total_mb": 64
+            } })),
+            Ok(EvidenceLimits {
+                refusal_retain_days: 90,
+                snapshot_retain_days: 3,
+                max_total_bytes: 64 * 1024 * 1024,
+            })
+        );
+        for bad in [
+            json!(0),
+            json!(-1),
+            json!(null),
+            json!(true),
+            json!("x"),
+            json!(31),
+        ] {
+            assert_eq!(
+                evidence_limits(&json!({ "evidence": { "snapshot_retain_days": bad } })),
+                Err("snapshot_retain_days"),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            evidence_limits(&json!({ "evidence": { "max_total_mb": 0 } })),
+            Err("max_total_mb")
+        );
+        assert_eq!(
+            evidence_limits(&json!({ "evidence": false })),
+            Err("evidence")
+        );
+    }
+
+    /// Each path breaks exactly one rule of `evidence_target`.
+    #[test]
+    fn evidence_target_refuses_each_unsafe_path() {
+        let dir = std::env::temp_dir().join(format!("evidence_target_{}", std::process::id()));
+        let root = dir.join("evidence");
+        std::fs::create_dir_all(root.join("day")).unwrap();
+        std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+        std::fs::write(root.join("day/a"), b"x").unwrap();
+        std::fs::write(dir.join("elsewhere/a"), b"x").unwrap();
+        std::os::unix::fs::symlink(root.join("day/a"), root.join("day/link")).unwrap();
+        std::os::unix::fs::symlink(dir.join("elsewhere"), root.join("linked")).unwrap();
+
+        let absolute = root.join("day/a").to_string_lossy().into_owned();
+        for bad in ["", "day/../day/a", &absolute, "day/link", "linked/a"] {
+            assert!(evidence_target(&root, bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            evidence_target(&root, "day/a").unwrap(),
+            Some(root.join("day/a"))
+        );
+        assert_eq!(evidence_target(&root, "day/gone").unwrap(), None);
+        assert_eq!(evidence_target(&root, "gone/gone").unwrap(), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    struct EvidenceFixture {
+        store: vm2_store::Store,
+        dir: PathBuf,
+        now_ms: f64,
+    }
+
+    impl EvidenceFixture {
+        /// A migrated throwaway schema and data directory; `None` without a test database.
+        async fn new(label: &str) -> Option<Self> {
+            let base = ["VM2API_TEST_PG_URL", "TEST_PG_URL"]
+                .iter()
+                .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()));
+            let Some(base) = base else {
+                eprintln!("skip: VM2API_TEST_PG_URL not set");
+                return None;
+            };
+            let now_ms = vm2_jscompat::time::now_millis();
+            let schema = format!("evidence_{label}_{}_{}", std::process::id(), now_ms as u64);
+            gateway_store::build_pg_pool(&base, 1)
+                .expect("admin pool")
+                .get()
+                .await
+                .expect("admin conn")
+                .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+                .await
+                .expect("create schema");
+            let sep = if base.contains('?') { '&' } else { '?' };
+            let url = format!("{base}{sep}options=-csearch_path%3D{schema}");
+            vm2_store::migrations::apply_migrations(
+                &gateway_store::StoreConfig {
+                    database_url: Some(url.clone()),
+                    ..Default::default()
+                },
+                &vm2_store::migrations::MigrateOptions {
+                    source: vm2_store::migrations::MigrationSource::Embedded,
+                    lock_scope: vm2_store::migrations::LockScope::Schema,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("migrate test schema");
+            let store = vm2_store::Store::new(
+                vm2_store::pool::Db::from_pool(
+                    gateway_store::build_pg_pool(&url, 4).expect("schema pool"),
+                ),
+                std::sync::Arc::new(vm2_store::time::SystemClock),
+                vm2_store::config::CacheConfig {
+                    disabled: true,
+                    ..vm2_store::config::CacheConfig::from_env()
+                },
+                vm2_store::secure::SecretBox::new(None),
+            );
+            let dir = std::env::temp_dir().join(&schema);
+            std::fs::create_dir_all(dir.join("evidence/day")).unwrap();
+            Some(Self { store, dir, now_ms })
+        }
+
+        async fn drop_schema(&self) {
+            let schema = self.dir.file_name().unwrap().to_string_lossy();
+            let c = self.store.db().write().await.unwrap();
+            c.batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
+                .await
+                .unwrap();
+        }
+
+        fn file(&self, id: &str) -> PathBuf {
+            self.dir.join(format!("evidence/day/{id}.json.gz"))
+        }
+
+        fn iso(&self, days_ago: i64) -> String {
+            vm2_jscompat::time::iso_millis(self.now_ms - days_ago as f64 * 86_400_000.0).unwrap()
+        }
+
+        /// Insert a row and, at the default path, its file. `extra` overrides columns.
+        async fn add(&self, id: &str, kind: &str, days_ago: i64, extra: Value) {
+            let mut row = json!({
+                "evidence_id": id, "kind": kind, "request_id": id, "sha256": "0",
+                "path": format!("day/{id}.json.gz"), "bytes": 1, "raw_bytes": 1,
+                "hold": false, "created_at": self.iso(days_ago),
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                row[k] = v.clone();
+            }
+            if row["path"] == json!(format!("day/{id}.json.gz")) && !self.file(id).is_dir() {
+                std::fs::write(self.file(id), b"x").unwrap();
+            }
+            let _ = self
+                .store
+                .evidence_files()
+                .insert(row.as_object().unwrap())
+                .await
+                .unwrap();
+        }
+
+        async fn has_row(&self, id: &str) -> bool {
+            self.store.evidence_files().get(id).await.unwrap().is_some()
+        }
+
+        async fn expect(&self, ids: &[&str], present: bool) {
+            for &id in ids {
+                assert_eq!(self.has_row(id).await, present, "{id} row");
+                assert_eq!(self.file(id).exists(), present, "{id} file");
+            }
+        }
+
+        /// One run of the registered job's body with `routing` as the settings file.
+        async fn cleanup(&self, routing: &str) {
+            let file = self.dir.join("routing.json");
+            std::fs::write(&file, routing).unwrap();
+            Retention::new(
+                &vm2_core::EnvMap::default(),
+                self.store.clone(),
+                &self.dir,
+                file,
+            )
+            .cleanup()
+            .await;
+        }
+    }
+
+    impl Drop for EvidenceFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn pg_cleanup_removes_expired_and_over_budget_evidence_but_never_pinned() {
+        let Some(fx) = EvidenceFixture::new("cleanup").await else {
+            return;
+        };
+        const MB: i64 = 1024 * 1024;
+        let pinned = json!({ "pinned_until": fx.iso(-30) });
+        fx.add("old_refusal", "refusal", 31, json!({})).await;
+        fx.add("old_snapshot", "session_snapshot", 8, json!({}))
+            .await;
+        fx.add(
+            "held_snapshot",
+            "session_snapshot",
+            8,
+            json!({ "hold": true }),
+        )
+        .await;
+        fx.add("old_pinned", "refusal", 90, pinned.clone()).await;
+        // 40 MB rows against a 64 MB budget: only the older one has to go.
+        fx.add("big_older", "refusal", 3, json!({ "bytes": 40 * MB }))
+            .await;
+        fx.add("big_newer", "refusal", 2, json!({ "bytes": 40 * MB }))
+            .await;
+        fx.add("fresh", "session_snapshot", 1, json!({})).await;
+
+        // Unusable settings delete nothing.
+        for routing in ["not json", r#"{"evidence":{"refusal_retain_days":0}}"#] {
+            fx.cleanup(routing).await;
+            assert!(fx.has_row("old_refusal").await && fx.file("old_refusal").exists());
+        }
+
+        // No `evidence` block: panel defaults. A held snapshot lives as long as a refusal.
+        fx.cleanup("{}").await;
+        fx.expect(&["old_refusal", "old_snapshot"], false).await;
+        let kept = [
+            "held_snapshot",
+            "old_pinned",
+            "big_older",
+            "big_newer",
+            "fresh",
+        ];
+        fx.expect(&kept, true).await;
+
+        // Over budget: oldest unpinned first (held snapshots included) until the total fits.
+        fx.cleanup(r#"{"evidence":{"max_total_mb":64}}"#).await;
+        fx.expect(&["held_snapshot", "big_older"], false).await;
+        fx.expect(&["old_pinned", "big_newer", "fresh"], true).await;
+
+        // Pinned after it was listed: the row delete refuses, so the file is not touched.
+        fx.add("raced", "refusal", 40, json!({})).await;
+        let repo = fx.store.evidence_files();
+        let listed = repo.get("raced").await.unwrap().unwrap();
+        let _ = repo
+            .pin_one("raced", &fx.iso(-30), None, &fx.iso(0))
+            .await
+            .unwrap();
+        let root = fx.dir.join("evidence");
+        let mut pass = EvidencePass {
+            store: &fx.store,
+            root: &root,
+            now_iso: fx.iso(0),
+            batch: 1,
+            kept: HashSet::new(),
+            changed: None,
+            report: EvidenceReport::default(),
+        };
+        assert!(!pass.remove(&listed).await.unwrap());
+        fx.expect(&["raced"], true).await;
+        fx.drop_schema().await;
+    }
+
+    #[tokio::test]
+    async fn pg_evidence_cleanup_batches_past_rows_it_has_to_keep() {
+        let Some(fx) = EvidenceFixture::new("paths").await else {
+            return;
+        };
+        let outside = fx.dir.join("outside.json.gz");
+        std::fs::write(&outside, b"x").unwrap();
+        let elsewhere = fx.dir.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("secret"), b"x").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, fx.dir.join("evidence/linked")).unwrap();
+        std::fs::create_dir_all(fx.file("stuck").join("child")).unwrap();
+
+        // The undeletable rows are the oldest, so they lead every query.
+        fx.add(
+            "escape",
+            "refusal",
+            99,
+            json!({ "path": "../outside.json.gz" }),
+        )
+        .await;
+        fx.add("linked", "refusal", 98, json!({ "path": "linked/secret" }))
+            .await;
+        fx.add(
+            "stuck",
+            "refusal",
+            97,
+            json!({ "path": "day/stuck.json.gz" }),
+        )
+        .await;
+        fx.add(
+            "missing",
+            "refusal",
+            40,
+            json!({ "path": "gone/missing.json.gz" }),
+        )
+        .await;
+        for id in ["a", "b", "c"] {
+            fx.add(id, "refusal", 40, json!({})).await;
+        }
+
+        let limits = evidence_limits(&json!({})).unwrap();
+        let run = || async {
+            run_evidence_cleanup(
+                &fx.store,
+                &fx.dir.join("evidence"),
+                &limits,
+                fx.now_ms,
+                2,
+                10,
+            )
+            .await
+            .unwrap()
+        };
+        // Expired rows still waiting after the batch limit: the budget phase must not start.
+        let zero = EvidenceLimits {
+            max_total_bytes: 0,
+            ..limits
+        };
+        let root = fx.dir.join("evidence");
+        let first = run_evidence_cleanup(&fx.store, &root, &zero, fx.now_ms, 2, 1)
+            .await
+            .unwrap();
+        assert_eq!((first.expired, first.over_budget, first.failed), (0, 0, 2));
+
+        assert_eq!(
+            run().await,
+            EvidenceReport {
+                expired: 4,
+                over_budget: 0,
+                failed: 3
+            }
+        );
+        for id in ["missing", "a", "b", "c"] {
+            assert!(!fx.has_row(id).await, "{id} row");
+        }
+        for id in ["escape", "linked", "stuck"] {
+            assert!(fx.has_row(id).await, "{id} row");
+        }
+        assert!(outside.exists() && elsewhere.join("secret").exists());
+        fx.drop_schema().await;
     }
 }
