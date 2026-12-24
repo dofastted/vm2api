@@ -589,11 +589,7 @@ impl ProxyIndex {
     }
 }
 
-fn find_proxy_linear<'a>(
-    proxies: &'a [Value],
-    vid: &str,
-    id: Option<&Value>,
-) -> Option<&'a Value> {
+fn find_proxy_linear<'a>(proxies: &'a [Value], vid: &str, id: Option<&Value>) -> Option<&'a Value> {
     proxies
         .iter()
         .find(|p| !vid.is_empty() && bound_vm_ids(p).contains(&vid.to_owned()))
