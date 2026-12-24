@@ -1565,6 +1565,10 @@
       opacity: 1;
     }
   }
+  /* 保存条浮在页面上，滚到底时给最后一段内容让出位置 */
+  main:has([data-slot='save-bar']) {
+    padding-bottom: calc(5.75rem + var(--bottom-inset));
+  }
   main:not(.m-page) {
     :is(button, a[data-slot='button'], select, summary, [role='tab']),
     input:not([type='checkbox'], [type='radio'], [type='range']) {
@@ -1598,8 +1602,9 @@
       height: auto;
       min-height: 50px;
     }
-    /* 开关、勾选框和文字按钮样子不变，只撑开可点范围 */
+    /* 开关、勾选框、文字按钮和小徽章样子不变，只撑开可点范围 */
     :is(
+      .m-hit,
       [data-slot='switch'],
       [data-slot='checkbox'],
       [data-slot='radio-group-item'],

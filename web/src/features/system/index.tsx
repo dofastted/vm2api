@@ -195,7 +195,7 @@ export function SystemPromptPage() {
         />
       }
     >
-      <div className={cn('space-y-5', dirty && 'pb-16')}>
+      <div className={cn('space-y-5', dirty && 'md:pb-16')}>
         <div className='flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl bg-muted/45 px-3.5 py-2 text-xs text-muted-foreground'>
           <Info className='size-3.5 shrink-0 text-primary' aria-hidden />
           {brand === 'anthropic' ? (

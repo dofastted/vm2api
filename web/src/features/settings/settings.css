@@ -1114,6 +1114,15 @@
   .set-num {
     height: 46px;
   }
+  /* 停在底部导航上面，不然没滚到底时按钮会被挡住 */
+  .set-savebar-wrap {
+    bottom: var(--bottom-inset);
+  }
+  .set-savebar .set-link {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
   [data-off] :is(.set-control, .set-scroll) {
     opacity: 0.85;
   }
