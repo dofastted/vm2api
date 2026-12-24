@@ -1552,12 +1552,20 @@ class RollbackSafetyTests(unittest.TestCase):
             "backup has content, live is gone": lambda: saved.write_bytes(b"frames"),
             "live has content, backup is empty": lambda: (wal.write_bytes(b"frames"), saved.write_bytes(b"")),
             "both have different content": lambda: (wal.write_bytes(b"new"), saved.write_bytes(b"old")),
+            "live is a pipe": lambda: os.mkfifo(wal),
         }
         for label, arrange in cases.items():
             with self.subTest(label):
                 reset()
                 arrange()
                 self.assert_untouched(self.run_script())
+        with self.subTest("checkpointed writes: empty WAL, changed database"):
+            reset()
+            with closing(sqlite3.connect(self.database)) as db:
+                db.execute("INSERT INTO accounts VALUES ('new')")
+                db.commit()
+            wal.write_bytes(b"")
+            self.assert_untouched(self.run_script())
 
     def test_failed_migration_recovers_although_the_migrator_left_an_empty_wal(self):
         backup = self.backup(identity=True)
