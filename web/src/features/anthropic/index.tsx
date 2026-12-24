@@ -58,6 +58,8 @@ import {
 import {
   type AuthScheme,
   API_DEFAULTS,
+  DEFAULT_MAX_CONCURRENCY,
+  MAX_CONCURRENCY_ERR,
   type ApiProtocol,
   type BodyPolicy,
   DIRECT,
@@ -70,6 +72,7 @@ import {
   removeEndpointRow,
   endpointModelRequest,
   endpointSaveRequest,
+  parseMaxConcurrency,
   patchCachedApiEndpoint,
 } from './endpoint-save'
 
@@ -146,6 +149,7 @@ function freshEndpoint(protocol: ApiProtocol = 'anthropic'): EndpointDraft {
     protocol,
     riskReviewEnabled: false,
     bodyPolicy: 'caller',
+    maxConcurrency: DEFAULT_MAX_CONCURRENCY,
     ...API_DEFAULTS[protocol],
     apiKey: '',
     proxyId: DIRECT,
@@ -384,6 +388,9 @@ export function AnthropicConsolePage() {
         const savedBodyPolicy = asBodyPolicy(
           saved.body_policy ?? item.bodyPolicy
         )
+        const savedMaxConcurrency = String(
+          saved.max_concurrency ?? item.maxConcurrency
+        )
         mapRow(item.id, (row) => ({
           ...row,
           storedId: saved.id,
@@ -392,11 +399,13 @@ export function AnthropicConsolePage() {
           apiKey: '',
           fetchedModels: undefined,
           bodyPolicy: savedBodyPolicy,
+          maxConcurrency: savedMaxConcurrency,
           savedModels: (saved.models || []).map((m) => m.alias || m.name),
           stored: {
             protocol: item.protocol,
             riskReviewEnabled: item.riskReviewEnabled === true,
             bodyPolicy: savedBodyPolicy,
+            maxConcurrency: savedMaxConcurrency,
             baseUrl: item.baseUrl.trim() || defaultUrl,
             authScheme: item.authScheme,
             headers: row.stored?.headers,
@@ -642,6 +651,8 @@ export function AnthropicConsolePage() {
                   cooldowns.length > 0 ||
                   protocol === 'anthropic' ||
                   Boolean(result)
+                const capText = item.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY
+                const capInvalid = parseMaxConcurrency(capText) == null
                 return (
                   <div key={item.id} role='rowgroup' className='px-2 py-2'>
                     <div
@@ -869,6 +880,45 @@ export function AnthropicConsolePage() {
                             </DropdownMenuItem>
                           </DropdownMenuContent>
                         </DropdownMenu>
+                      </div>
+                    </div>
+                    <div role='row'>
+                      <div
+                        role='cell'
+                        aria-colspan={5}
+                        className='mt-3 flex items-start gap-3 px-1 pb-1'
+                      >
+                        <Input
+                          id={`cap-${item.id}`}
+                          inputMode='numeric'
+                          value={capText}
+                          disabled={rowSaving || rowFetching}
+                          onChange={(event) =>
+                            patchEndpoint(item.id, {
+                              maxConcurrency: event.target.value,
+                            })
+                          }
+                          aria-label={`并发上限 ${index + 1}`}
+                          aria-invalid={capInvalid}
+                          aria-describedby={`cap-help-${item.id}`}
+                          className='w-20 shrink-0'
+                        />
+                        <div className='grid gap-1 text-sm'>
+                          <label htmlFor={`cap-${item.id}`}>并发上限</label>
+                          <p
+                            id={`cap-help-${item.id}`}
+                            className={cn(
+                              'text-xs',
+                              capInvalid
+                                ? 'text-destructive'
+                                : 'text-muted-foreground'
+                            )}
+                          >
+                            {capInvalid
+                              ? MAX_CONCURRENCY_ERR
+                              : '此渠道同时进行的请求和会话数，默认 20，修改后需保存。'}
+                          </p>
+                        </div>
                       </div>
                     </div>
                     {hasExtraContent ? (

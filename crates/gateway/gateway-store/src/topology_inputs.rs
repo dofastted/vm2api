@@ -428,6 +428,7 @@ impl SchedulerPersistenceStore {
                     "base_url": raw(row, "base_url"),
                     "disable_cooling": js_bool_num(row, "disable_cooling"),
                     "priority": js_number(row, "priority").as_f64().filter(|x| x.is_finite() && *x != 0.0).map_or(json!(0), |x| json!(x)),
+                    "max_concurrency": raw(row, "max_concurrency"),
                     "kind": match row.get("kind") { Some(Value::String(s)) if !s.is_empty() => json!(s), _ => json!("custom") },
                     "protocol": match row.get("protocol") { Some(Value::String(s)) if !s.is_empty() => json!(s), _ => json!("anthropic") },
                     "owner_user_id": owner.map_or(Value::Null, Value::String),

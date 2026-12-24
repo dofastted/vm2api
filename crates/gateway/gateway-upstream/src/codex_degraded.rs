@@ -700,6 +700,23 @@ pub fn is_openai_degraded_audio_probe(headers: &HeaderMap, session_key: Option<&
         || session_key.is_some_and(|s| s.trim().starts_with("audio-probe-"))
 }
 
+/// The probe may carry an administrator's uploaded clip: its bytes never go into request logs or
+/// evidence captures.
+pub(crate) fn redact_probe_audio(body: &Value) -> Value {
+    match body {
+        Value::String(s) if s.starts_with("data:audio/") => {
+            Value::String(format!("…[audio {} bytes]", s.len()))
+        }
+        Value::Array(items) => Value::Array(items.iter().map(redact_probe_audio).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), redact_probe_audio(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
