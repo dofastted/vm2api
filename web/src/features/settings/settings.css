@@ -1109,3 +1109,15 @@
     transition: none;
   }
 }
+/* 数字框的边框占 2px，框高 46px 里面的输入框才够 44px */
+@media (max-width: 767px) {
+  .set-num {
+    height: 46px;
+  }
+  [data-off] :is(.set-control, .set-scroll) {
+    opacity: 0.85;
+  }
+  [data-off] .set-summary {
+    color: var(--foreground);
+  }
+}
