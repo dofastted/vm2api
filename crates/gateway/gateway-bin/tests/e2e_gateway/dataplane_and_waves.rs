@@ -17,7 +17,7 @@ use gateway_bin::{
     WiredGatewayRuntime, build_gateway_router,
 };
 use gateway_store::{
-    AuthStore, CacheInvalidator, DbBackend, LogSink, hmac_sha256_hex, resolve_api_key_hash_secret,
+    CacheInvalidator, DbBackend, LogSink, hmac_sha256_hex, resolve_api_key_hash_secret,
 };
 use http_body_util::BodyExt;
 use hyper_util::rt::TokioIo;
