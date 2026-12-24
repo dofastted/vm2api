@@ -1,0 +1,8 @@
+[Unit]
+Description=Enforce persistent vm2api routing overrides (/opt/vm2api/data/routing.override.json)
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/opt/vm2api/config/routing-override.env
+ExecStart=/usr/bin/python3 /opt/vm2api/bin/ensure-routing-overrides.py

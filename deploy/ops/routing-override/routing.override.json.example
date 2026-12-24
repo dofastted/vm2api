@@ -1,0 +1,41 @@
+{
+  "pool": {
+    "reset_priority": false
+  },
+  "quota": {
+    "safety_ratio": 0.95,
+    "weekly_safety_ratio": 0.95
+  },
+  "tiers": {
+    "default": {
+      "limit_5h": 0.95,
+      "limit_7d": 0.95,
+      "safety_ratio": 0.95,
+      "weekly_safety_ratio": 0.95
+    },
+    "pro": {
+      "limit_5h": 0.95,
+      "limit_7d": 0.95,
+      "safety_ratio": 0.95,
+      "weekly_safety_ratio": 0.95
+    },
+    "max": {
+      "limit_5h": 0.95,
+      "limit_7d": 0.95,
+      "safety_ratio": 0.95,
+      "weekly_safety_ratio": 0.95
+    }
+  },
+  "failover": {
+    "max_account_switches": 3
+  },
+  "gemini": {
+    "pool": {
+      "circuit_failure_threshold": 3,
+      "circuit_open_ms": 60000
+    },
+    "shm": {
+      "response_mb": 64
+    }
+  }
+}
