@@ -1468,7 +1468,7 @@ with tempfile.TemporaryDirectory() as td_id:
     h_u.payload_version = "0.6.0"
     h_u.runtime_policy = impl.DEFAULT_RUNTIME_POLICY
     h_u._schedule_warm_locked = lambda *_a, **_kw: None
-    h_u.save = lambda: None
+    h_u.save = lambda environments=None: None
 
     # Imported profile gets strict 36B installation_id pre-written (no trailing newline)
     prof_id = h_u._write_imported_profile(
