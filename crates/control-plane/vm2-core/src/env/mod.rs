@@ -1,66 +1,8 @@
 //! Environment: a frozen snapshot of the process env (read once at boot, injectable in tests) and the
-//! JS idioms Node uses to read it. Names and defaults come from [`table::ENV_TABLE`]; new variables
-//! that only vm2d reads carry the `VM2D_` prefix ([`VM2D_TABLE`]).
-
-pub mod table;
+//! JS idioms Node uses to read it.
 
 use crate::jscompat_local::number::string_to_number;
 use std::collections::HashMap;
-
-pub use table::{ENV_TABLE, EnvSpec};
-
-/// Variables introduced by vm2d (architecture §2.2, §9). Never read by Node.
-pub static VM2D_TABLE: &[EnvSpec] = &[
-    EnvSpec {
-        name: "VM2D_DP_THREADS",
-        group: "vm2d",
-        default_hint: Some("8"),
-        purpose: "数据面 tokio 线程数",
-        node_ref: "",
-    },
-    EnvSpec {
-        name: "VM2D_CP_THREADS",
-        group: "vm2d",
-        default_hint: Some("4"),
-        purpose: "控制面 tokio 线程数",
-        node_ref: "",
-    },
-    EnvSpec {
-        name: "VM2D_REVIEW_THREADS",
-        group: "vm2d",
-        default_hint: Some("4"),
-        purpose: "审核/大 JSON CPU 池线程数",
-        node_ref: "",
-    },
-    EnvSpec {
-        name: "VM2D_SRC_ROOT",
-        group: "vm2d",
-        default_hint: Some("<project>/src"),
-        purpose: "Node 的 ROOT（src/）位置：config/、captures、data 默认值相对它",
-        node_ref: "",
-    },
-    EnvSpec {
-        name: "VM2D_ENTRYPOINT_BIN",
-        group: "vm2d",
-        default_hint: Some("'/usr/local/bin/vm2api-entrypoint'"),
-        purpose: "SIGHUP 独占补做时跑 `<bin> sync`",
-        node_ref: "src/server.mjs:3289",
-    },
-    EnvSpec {
-        name: "VM2D_JOB_STAGGER_MAX_MS",
-        group: "vm2d",
-        default_hint: Some("10000"),
-        purpose: "后台任务首跳错峰上限",
-        node_ref: "",
-    },
-    EnvSpec {
-        name: "VM2D_METRICS_TOKEN_REQUIRED",
-        group: "vm2d",
-        default_hint: Some("''"),
-        purpose: "=1 时 /internal/metrics 本机访问也要 master key",
-        node_ref: "",
-    },
-];
 
 /// Frozen environment snapshot.
 #[derive(Debug, Clone, Default)]
@@ -142,12 +84,4 @@ impl EnvMap {
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
         self.vars.iter().map(|(k, v)| (k.as_str(), v.as_str()))
     }
-}
-
-/// Table entry by name (Node or vm2d variable).
-pub fn spec(name: &str) -> Option<&'static EnvSpec> {
-    ENV_TABLE
-        .iter()
-        .chain(VM2D_TABLE.iter())
-        .find(|s| s.name == name)
 }

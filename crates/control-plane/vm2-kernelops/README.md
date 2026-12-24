@@ -47,7 +47,7 @@ Departures from Node: `DIFFERENCES.md` (S6c-1..8).
    `release_stopped_binding` = `HostSubscription::release_stopped_binding`, watchdog = the S9
    watchdog holds, `kernel_health` = `health::rust_kernel_health(.., 3000 ms)`).
 5. **Resume**: vm2-slotjobs' `KernelInstallResumePort::resume` →
-   `lifecycle.resume_pending_kernel_installs(..)` decides; for every `Resume { operation_id }`
+   `kernel_op::resume_decision` decides; for every `Resume { operation_id }`
    call `Installer::install(ops, InstallReq { targets: [{ id, kernel, expected_tag?,
    payload_tag?, update_existing? }], resume_id: Some(operation_id), .. })` (Node's
    `resumePendingKernelInstalls` re-enters `installKernelTargets`).
