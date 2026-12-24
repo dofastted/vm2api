@@ -14001,7 +14001,7 @@ class Host:
         with self.lock:
             # These operations can stop a worker before changing auth_state. Writers
             # are serialized here, so only the affected environment needs a fence.
-            if operation not in ("logout", "delete", "disable", "authorize-rt", "onboarding-reset", "license-clear", "proxy-bind"):
+            if operation not in ("delete", "disable", "authorize-rt", "onboarding-reset", "license-clear", "proxy-bind"):
                 return self._locked_request(operation, body)
             with self._get_admission_lock():
                 self._admission_change = body.get("id")
@@ -14603,14 +14603,14 @@ class Host:
         if not isinstance(identifier, str) or identifier not in self.environments:
             raise Failure(404)
         env = self.environments[identifier]
-        if operation in ("logout", "delete", "disable", "license-clear", "authorize-rt", "proxy-bind") and (
+        if operation in ("delete", "disable", "license-clear", "authorize-rt", "proxy-bind") and (
             identifier in self._onboarding_active()
         ):
             raise Failure(409, "gemini_operation_busy")
         # The account helper may rotate a token directly in the profile. Fence
         # same-slot profile changes until it exits, without stalling other slots.
         if identifier in getattr(self, "_account_refreshing", ()) and operation in (
-            "logout", "delete", "disable", "authorize-rt", "onboarding-reset",
+            "delete", "disable", "authorize-rt", "onboarding-reset",
             "fingerprint-reset", "terminal-start", "models",
         ):
             raise Failure(409, "gemini_operation_busy")
@@ -14692,30 +14692,6 @@ class Host:
             return self.terminal_request(operation, env, body)
         if operation in ("onboarding-get", "onboarding-reset"):
             return self.onboarding_request(operation, body)
-        if operation == "logout":
-            if env.get("auth_method", "oauth") != "oauth":
-                raise Failure(409)
-            self.cancel_infer(identifier)
-            self.stop_run(identifier)
-            self.stop_native_session(identifier)
-            self._remove_account_from_shard(identifier)
-            self._clear_runtime_proxy(identifier)
-            self.stop_terminal(identifier)
-            self.recover_network(self.directory / identifier, env["slot"])
-            if env.get("profile"):
-                profile = self.directory / identifier / env.pop("profile")
-                try:
-                    shutil.rmtree(profile)
-                except FileNotFoundError:
-                    pass
-            self._clear_token_refresh_backoff_locked(identifier)
-            env.pop("account", None)
-            env.pop("call_models", None)
-            if env["auth_state"] != "disabled":
-                env["auth_state"] = "reauth_required"
-            self.touch_environment(env)
-            self.save()
-            return {}
         if operation in ("delete", "disable"):
             self.cancel_infer(identifier)
             self.stop_run(identifier)
@@ -15889,7 +15865,6 @@ class ControlHandler(BaseHTTPRequestHandler):
                 "disable",
                 "enable",
                 "delete",
-                "logout",
                 "terminal-start",
                 "terminal-io",
                 "terminal-stop",
