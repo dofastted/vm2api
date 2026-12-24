@@ -268,7 +268,7 @@ export function PoolModelSelector({
             <Badge
               key={id}
               variant='secondary'
-              className='h-6 gap-1 overflow-visible py-0 ps-2 pe-0.5 font-mono text-[11px]'
+              className='h-6 gap-1 overflow-visible py-0 ps-2 pe-0.5 font-mono text-[11px] max-md:h-11 max-md:ps-3'
             >
               {id}
               {!disabled ? (

@@ -13,6 +13,7 @@ import { Button } from '@/components/ui/button'
 import { ChoiceTiles, Segmented } from '@/components/choice-tiles'
 import { PlatformChip } from '@/components/platform-chip'
 import { StatusMark } from '@/components/status-mark'
+import { JumpBar } from '@/features/mobile/jump-bar'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { proxyLabel } from '@/features/proxies/proxy-sort'
 import { routingQueryOptions } from '@/features/settings/queries'
@@ -175,7 +176,7 @@ function Stepper({
             className={cn(
               'relative z-10 inline-flex size-5 shrink-0 items-center justify-center rounded-full border text-[11px] font-semibold tabular-nums transition-colors duration-150',
               active &&
-                'border-select-solid bg-select-solid text-select-solid-fg',
+                'border-select-solid bg-select-solid text-select-solid-fg max-md:border-select-fg max-md:bg-select-fg',
               done && 'border-select-border bg-background text-select-fg',
               !active && !done && 'bg-background text-muted-foreground'
             )}
@@ -276,7 +277,8 @@ function Step({
           aria-hidden='true'
           className={cn(
             'inline-flex size-5 shrink-0 items-center justify-center rounded-full border text-[11px] font-semibold tabular-nums',
-            cur && 'border-select-solid bg-select-solid text-select-solid-fg',
+            cur &&
+              'border-select-solid bg-select-solid text-select-solid-fg max-md:border-select-fg max-md:bg-select-fg',
             done && !cur && 'border-select-border text-select-fg',
             !cur && !done && 'text-muted-foreground'
           )}
@@ -595,7 +597,23 @@ export function OnboardFlow() {
                 ]}
               />
               {source === 'new' ? (
-                <CreateVmForm draft={draft} variant='flow' />
+                <>
+                  <JumpBar
+                    items={[
+                      { id: 'jump-slot-platform', label: '平台' },
+                      ...(draft.platform === 'anthropic' ||
+                      draft.runtimeType !== 'host'
+                        ? [
+                            { id: 'jump-slot-os', label: '系统' },
+                            { id: 'jump-slot-size', label: '规格' },
+                          ]
+                        : []),
+                      { id: 'jump-slot-env', label: '环境' },
+                      { id: 'jump-slot-name', label: '名称和创建' },
+                    ]}
+                  />
+                  <CreateVmForm draft={draft} variant='flow' />
+                </>
               ) : empty.length ? (
                 <ChoiceTiles
                   label='待导入的空槽'

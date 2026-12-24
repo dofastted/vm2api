@@ -16,6 +16,7 @@ import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { StatusMark } from '@/components/status-mark'
+import { JumpBar } from '@/features/mobile/jump-bar'
 import { SaveBar } from '@/features/settings/save-bar'
 import { AccountScopeSettings } from './account-scope'
 import { Fold, Group, Panel, ToggleItem, ToggleList } from './blocks'
@@ -103,24 +104,37 @@ export function RiskPolicyView({
 
   return (
     <div className='space-y-6'>
-      <Tier1Section
-        focusSection={focusSection}
-        onTier1PolicyDirty={setTier1PolicyDirty}
-        onCopyDirty={setCopyDirty}
+      <JumpBar
+        items={[
+          { id: 'jump-tier1', label: 'Tier 1' },
+          { id: 'jump-tier2', label: 'Tier 2' },
+          { id: 'jump-tier3', label: 'Tier 3' },
+        ]}
       />
-      <Tier2Section
-        focusSection={focusSection}
-        focusRule={focusRule}
-        onTier2CoreDirty={setTier2CoreDirty}
-        onScopeDirty={setScopeDirty}
-        onDistillDirty={setDistillDirty}
-        onRegexDirty={setRegexDirty}
-      />
-      <Tier3Section
-        onTier3CoreDirty={setTier3CoreDirty}
-        onRoutingDirty={setRoutingDirty}
-        onJevAdvancedDirty={setJevAdvancedDirty}
-      />
+      <div id='jump-tier1'>
+        <Tier1Section
+          focusSection={focusSection}
+          onTier1PolicyDirty={setTier1PolicyDirty}
+          onCopyDirty={setCopyDirty}
+        />
+      </div>
+      <div id='jump-tier2'>
+        <Tier2Section
+          focusSection={focusSection}
+          focusRule={focusRule}
+          onTier2CoreDirty={setTier2CoreDirty}
+          onScopeDirty={setScopeDirty}
+          onDistillDirty={setDistillDirty}
+          onRegexDirty={setRegexDirty}
+        />
+      </div>
+      <div id='jump-tier3'>
+        <Tier3Section
+          onTier3CoreDirty={setTier3CoreDirty}
+          onRoutingDirty={setRoutingDirty}
+          onJevAdvancedDirty={setJevAdvancedDirty}
+        />
+      </div>
     </div>
   )
 }

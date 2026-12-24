@@ -65,13 +65,13 @@ export function ErrorCollectionSummary({
                   key={c.id}
                   to='/logs'
                   search={{ error_class: c.id, kind: 'error' }}
-                  className='inline-flex items-center gap-2 rounded-full border px-2.5 py-1 text-xs transition-opacity hover:opacity-80'
+                  className='inline-flex items-center gap-2 rounded-full border px-2.5 py-1 text-xs transition-opacity hover:opacity-80 max-md:min-h-11 max-md:px-4'
                   style={toneStyle(c.id)}
                   title={`只看${c.label}`}
                 >
                   <b className='font-semibold'>{c.label}</b>
                   <span className='tabular-nums'>{fmtNum(c.count)}</span>
-                  <em className='text-[10px] not-italic opacity-70'>
+                  <em className='text-[10px] not-italic opacity-70 max-md:opacity-100'>
                     {c.owner === 'provider'
                       ? '上游'
                       : c.owner === 'client'

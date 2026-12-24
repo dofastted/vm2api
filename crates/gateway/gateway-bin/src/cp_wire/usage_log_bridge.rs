@@ -699,12 +699,7 @@ mod tests {
     #[tokio::test]
     async fn p1_2_record_live_recent_then_enqueue_usage_without_pg_commit_must_not_emit_fake_terminal()
      {
-        let Some(pg_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(pg_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };
@@ -869,12 +864,7 @@ mod tests {
 
     #[tokio::test]
     async fn p1_3_redis_seq_reset_and_catchup_past_last_seq_triggers_snapshot_required() {
-        let Some(pg_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(pg_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };
@@ -1088,10 +1078,7 @@ mod tests {
     #[tokio::test]
     async fn r3_p1_1_failed_last_batch_publish_retries_gap_without_new_traffic() {
         use gateway_store::LogSink;
-        let Some(pg_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"]
-            .iter()
-            .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
-        else {
+        let Some(pg_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };

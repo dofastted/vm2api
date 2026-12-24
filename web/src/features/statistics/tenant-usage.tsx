@@ -141,7 +141,7 @@ export function TenantUsage({ tz }: { tz: string }) {
                   COARSE_TAP,
                   'min-h-6 cursor-pointer rounded px-2 py-1 text-xs font-medium',
                   history === item.id
-                    ? 'bg-primary/10 text-primary'
+                    ? 'bg-primary/10 text-primary max-md:text-foreground'
                     : 'text-muted-foreground hover:text-foreground'
                 )}
               >

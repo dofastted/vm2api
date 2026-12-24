@@ -657,37 +657,6 @@ pub(super) fn wave3_gemini_cross_pool_routing_and_nano_banana_2() {
     }
 }
 
-pub(super) fn wave3_enabled_platforms_api_direct_symmetry() {
-    use gateway_ir::{TargetChannel, WireProtocol};
-
-    // `PLATFORMS=anthropic,gemini` (without explicit `,api`) MUST automatically own
-    // `ApiDirect(Anthropic)` and `ApiDirect(Gemini)` while delegating `CodexOAuth` & `ApiDirect(OpenAi*)`!
-    let p = EnabledTargetPlatforms {
-        anthropic: true,
-        codex: false,
-        gemini: true,
-        api: false,
-    };
-    assert!(p.allows_target_channel(TargetChannel::CcNativeCrag));
-    assert!(p.allows_target_channel(TargetChannel::GeminiCrag));
-    assert!(p.allows_target_channel(TargetChannel::ApiDirect(WireProtocol::Anthropic)));
-    assert!(p.allows_target_channel(TargetChannel::ApiDirect(WireProtocol::Gemini)));
-    assert!(!p.allows_target_channel(TargetChannel::CodexOAuth));
-    assert!(!p.allows_target_channel(TargetChannel::ApiDirect(WireProtocol::OpenAiChat)));
-    assert!(!p.allows_target_channel(TargetChannel::ApiDirect(WireProtocol::OpenAiResponses)));
-
-    let api_only = EnabledTargetPlatforms {
-        anthropic: false,
-        codex: false,
-        gemini: false,
-        api: true,
-    };
-    assert!(!api_only.allows_target_channel(TargetChannel::CcNativeCrag));
-    assert!(api_only.allows_target_channel(TargetChannel::ApiDirect(WireProtocol::Anthropic)));
-    assert!(api_only.allows_target_channel(TargetChannel::ApiDirect(WireProtocol::OpenAiChat)));
-    assert!(api_only.allows_target_channel(TargetChannel::ApiDirect(WireProtocol::Gemini)));
-}
-
 pub(super) async fn unified_enforces_pool_header_acl_group_type_resource_pins_and_api_category_isolation()
  {
     use http::{HeaderMap, HeaderValue, StatusCode};
@@ -934,7 +903,6 @@ pub(super) async fn unified_enforces_pool_header_acl_group_type_resource_pins_an
             api_key: api_only_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -962,7 +930,6 @@ pub(super) async fn unified_enforces_pool_header_acl_group_type_resource_pins_an
             api_key: master_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -994,7 +961,6 @@ pub(super) async fn unified_enforces_pool_header_acl_group_type_resource_pins_an
             api_key: openai_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1024,7 +990,6 @@ pub(super) async fn unified_enforces_pool_header_acl_group_type_resource_pins_an
             api_key: openai_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1058,7 +1023,6 @@ pub(super) async fn unified_enforces_pool_header_acl_group_type_resource_pins_an
             api_key: openai_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1096,7 +1060,6 @@ pub(super) async fn unified_enforces_pool_header_acl_group_type_resource_pins_an
             api_key: vm_only_resource,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await;
     let Err(GatewayError::Schedule(scheduler_proto::ScheduleError::PoolExhausted {
@@ -1208,7 +1171,6 @@ pub(super) async fn unified_enforces_pool_header_acl_group_type_resource_pins_an
         api_key: key,
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
     scoped.tier_policy.as_mut().unwrap()["default_pool_id"] = json!("pool_vip");
     let result = runner
@@ -1517,7 +1479,6 @@ pub(super) async fn execute_unified_wires_exit_id_to_suppress_shared_proxy_poiso
                 },
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await;
 
@@ -2090,7 +2051,6 @@ pub(super) async fn unified_cross_platform_group_type_and_strict_pool_isolation_
         api_key,
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
 
     // 1. PH24 exact repro: `group_type="gemini"` calling `/v1/responses` (`gpt-6.3-astra`),

@@ -28,6 +28,7 @@ import {
 } from '@/components/ui/table'
 import { EmptyState } from '@/components/empty-state'
 import { QueryGate } from '@/components/query-gate'
+import { CardMore } from '@/features/mobile/card-more'
 import {
   fmtBaseRates,
   fmtImageRates,
@@ -112,9 +113,18 @@ export function DiffMark({ entry }: { entry: PricingEntry }) {
   )
 }
 
-function RateCell({ value }: { value: number | null | undefined }) {
+function RateCell({
+  label,
+  value,
+}: {
+  label: string
+  value: number | null | undefined
+}) {
   return (
-    <TableCell className='text-end font-mono text-xs tabular-nums'>
+    <TableCell
+      data-label={label}
+      className='text-end font-mono text-xs tabular-nums'
+    >
       {fmtPerM(value)}
     </TableCell>
   )
@@ -166,7 +176,7 @@ function CatalogTable({
       {visible.length === 0 ? (
         <EmptyState reason='没有符合筛选的模型。' />
       ) : (
-        <Table density='compact'>
+        <Table density='compact' className='m-cards'>
           <caption className='sr-only'>{title} 模型计价表</caption>
           <TableHeader>
             <TableRow>
@@ -235,7 +245,7 @@ function CatalogTable({
               const price = row.effective
               return (
                 <TableRow key={`${row.platform}/${row.id}`}>
-                  <TableCell className='font-mono text-xs'>
+                  <TableCell data-m='head' className='font-mono text-xs'>
                     {row.id}
                     {price?.image && (
                       <div className='mt-1 text-muted-foreground'>
@@ -245,45 +255,77 @@ function CatalogTable({
                       </div>
                     )}
                   </TableCell>
-                  <TableCell className='max-w-[10rem] truncate'>
+                  <TableCell
+                    data-m='more'
+                    data-label='名称'
+                    data-full
+                    className='max-w-[10rem] truncate'
+                  >
                     {row.name || '—'}
                   </TableCell>
                   {openai ? (
                     <>
-                      <RateCell value={price?.input} />
-                      <RateCell value={price?.cache_read} />
-                      <RateCell value={price?.output} />
-                      <RateCell value={price?.cache_5m} />
-                      <TableCell className='text-xs'>
+                      <RateCell label='input' value={price?.input} />
+                      <RateCell
+                        label='cached input'
+                        value={price?.cache_read}
+                      />
+                      <RateCell label='output' value={price?.output} />
+                      <RateCell label='cache write' value={price?.cache_5m} />
+                      <TableCell
+                        data-m='more'
+                        data-label='长上下文'
+                        data-full
+                        className='text-xs'
+                      >
                         {tiersSummary(price)}
                       </TableCell>
-                      <TableCell className='font-mono text-xs'>
+                      <TableCell
+                        data-m='more'
+                        data-label='服务档位'
+                        className='font-mono text-xs'
+                      >
                         {openaiServiceModes(price).join(' / ') || '—'}
                       </TableCell>
-                      <TableCell className='font-mono text-xs tabular-nums'>
+                      <TableCell
+                        data-m='more'
+                        data-label='图像 token'
+                        data-full
+                        className='font-mono text-xs tabular-nums'
+                      >
                         {fmtImageRates(price)}
                       </TableCell>
                     </>
                   ) : google ? (
                     <>
-                      <RateCell value={price?.input} />
-                      <RateCell value={price?.output} />
-                      <RateCell value={price?.cache_read} />
-                      <TableCell className='text-xs'>
+                      <RateCell label='input' value={price?.input} />
+                      <RateCell label='output' value={price?.output} />
+                      <RateCell label='cache read' value={price?.cache_read} />
+                      <TableCell
+                        data-m='more'
+                        data-label='长上下文'
+                        data-full
+                        className='text-xs'
+                      >
                         {tiersSummary(price)}
                       </TableCell>
                     </>
                   ) : (
                     <>
-                      <RateCell value={price?.input} />
-                      <RateCell value={price?.output} />
-                      <RateCell value={price?.cache_read} />
-                      <RateCell value={price?.cache_5m} />
-                      <RateCell value={price?.cache_1h} />
-                      <TableCell className='text-xs'>
+                      <RateCell label='input' value={price?.input} />
+                      <RateCell label='output' value={price?.output} />
+                      <RateCell label='cache read' value={price?.cache_read} />
+                      <RateCell label='5m write' value={price?.cache_5m} />
+                      <RateCell label='1h write' value={price?.cache_1h} />
+                      <TableCell
+                        data-m='more'
+                        data-label='档位'
+                        data-full
+                        className='text-xs'
+                      >
                         {tiersSummary(price)}
                       </TableCell>
-                      <TableCell>
+                      <TableCell data-m='more' data-label='modes' data-full>
                         <div className='flex flex-wrap gap-1'>
                           {modeKeys(price).map((mode) => (
                             <Badge
@@ -308,7 +350,7 @@ function CatalogTable({
                       </TableCell>
                     </>
                   )}
-                  <TableCell>
+                  <TableCell data-m='end'>
                     <div className='flex flex-wrap items-center gap-1'>
                       <Badge variant={priceSourceVariant(row.source)}>
                         {priceSourceLabel(row.source)}
@@ -316,7 +358,7 @@ function CatalogTable({
                       <DiffMark entry={row} />
                     </div>
                   </TableCell>
-                  <TableCell>
+                  <TableCell data-m='more' data-full>
                     <Button
                       type='button'
                       size='sm'
@@ -340,6 +382,7 @@ function CatalogTable({
                       覆盖
                     </Button>
                   </TableCell>
+                  <CardMore label={row.id} />
                 </TableRow>
               )
             })}

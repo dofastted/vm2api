@@ -943,7 +943,7 @@ export function AnthropicConsolePage() {
                           ) : null}
                           {protocol === 'anthropic' ? (
                             <>
-                              <div className='mt-3 flex items-start gap-3 px-1 pb-1'>
+                              <div className='mt-3 flex items-start gap-3 px-1 pb-1 max-md:mt-4'>
                                 <Switch
                                   id={`risk-review-${item.id}`}
                                   aria-describedby={`risk-review-help-${item.id}`}
