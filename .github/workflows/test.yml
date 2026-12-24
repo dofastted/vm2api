@@ -39,6 +39,7 @@ jobs:
       go_worker: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.go_worker == 'true' }}
       web: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.web == 'true' }}
       packaging: ${{ inputs.full || steps.filter.outputs.packaging == 'true' }}
+      wrap_reader: ${{ inputs.full || steps.filter.outputs.wrap_reader == 'true' }}
       web_tests: ${{ steps.filter.outputs.web_tests_files || '[]' }}
       web_src: ${{ steps.filter.outputs.web_src_files || '[]' }}
     steps:
@@ -114,6 +115,13 @@ jobs:
               - 'crates/gateway/gateway-bin/src/cli_ops/mod.rs'
               - 'crates/gateway/gateway-bin/src/cli_ops/update_crag.rs'
               - '.github/workflows/test.yml'
+            # The backend job builds this stage, so every path here must also match backend.
+            wrap_reader:
+              - 'deploy/payload.json'
+              - 'Dockerfile'
+              - 'deploy/patch-wrap-reader.mjs'
+              - 'deploy/read-ndjson.js'
+              - '.github/workflows/test.yml'
             web_tests:
               - added|modified: 'web/src/**/*.test.ts'
               - added|modified: 'web/src/**/*.test.tsx'
@@ -137,6 +145,11 @@ jobs:
         run: |
           git fetch --no-tags origin "$BASE_REF"
           git -c user.name=ci -c user.email=ci@localhost merge --no-edit FETCH_HEAD
+      # The patch pins the upstream reader's hash, so a new CLI payload can break the
+      # release image. Runs before the payload download, which would bloat the context.
+      - name: wrap CLI reader patch
+        if: needs.changes.outputs.wrap_reader == 'true'
+        run: docker build --progress=plain --target wrap-reader .
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
