@@ -153,7 +153,8 @@ services:
       KIN_KERNEL_BIN: /opt/vm2api/bin/kin-kernel
       KIN_EGRESS_BIN: ${KIN_EGRESS_BIN:-}
       KIN_EGRESS_ENGINE: ${KIN_EGRESS_ENGINE:-rust}
-      # 只为带 Node 的旧版（回滚到 v2.0.253 及更早）保留；当前版本检测到要求走 Node 的值会拒绝启动。
+      # 下面 KIN_GATEWAY_ENABLED、KIN_LEGACY_NODE、KIN_RUST_DATAPLANE_*、KIN_SCHEDULER_TOPOLOGY_OWNER、KIN_CONTROL_PLANE
+      # 只为带 Node 的旧版（回滚到 v2.0.253 及更早）保留；当前版本检测到它们要求走 Node 会拒绝启动。
       KIN_GATEWAY_ENABLED: ${KIN_GATEWAY_ENABLED:-}
       KIN_LEGACY_NODE: ${KIN_LEGACY_NODE:-}
       KIN_RUST_DATAPLANE_MODE: ${KIN_RUST_DATAPLANE_MODE:-}
