@@ -374,8 +374,8 @@ export function previewSystemBlocks(
   }
 
   const version = vars.cli_version?.trim() || '2.1.321'
-  const entrypoint = compat.cc_entrypoint === 'sdk-cli' ? 'sdk-cli' : 'cli'
-  const billing = `x-anthropic-billing-header: cc_version=${version}; cc_entrypoint=${entrypoint}; cch=00000;`
+  // 网关在内核槽上固定发 cli，不看 compatibility.cc_entrypoint。
+  const billing = `x-anthropic-billing-header: cc_version=${version}; cc_entrypoint=cli; cch=00000;`
   push('billing', billing)
 
   if (!isOfficialPreset(key)) {

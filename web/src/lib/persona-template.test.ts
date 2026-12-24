@@ -81,6 +81,12 @@ describe('outbound preview', () => {
     ])
   })
 
+  it('always shows the cli entrypoint the gateway sends', () => {
+    expect(preview({ cc_entrypoint: 'sdk-cli' }, 'official')[0].text).toContain(
+      'cc_entrypoint=cli;'
+    )
+  })
+
   it('zero and custom carry only billing and the caller system, whatever is stored', () => {
     const stored = {
       persona_block_presets: { zero: { harness: true } },
