@@ -25,6 +25,7 @@ use crate::jscompat_local::{
 };
 use crate::pool::Db;
 use crate::time::SharedClock;
+use crate::uuid::new_uuid;
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -1253,24 +1254,6 @@ struct Inner {
 #[derive(Clone)]
 pub struct LogWriter {
     inner: Arc<Inner>,
-}
-
-pub(crate) fn new_uuid() -> String {
-    use aes_gcm::aead::OsRng;
-    use aes_gcm::aead::rand_core::RngCore;
-    let mut b = [0u8; 16];
-    OsRng.fill_bytes(&mut b);
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    let h = hex::encode(b);
-    format!(
-        "{}-{}-{}-{}-{}",
-        &h[0..8],
-        &h[8..12],
-        &h[12..16],
-        &h[16..20],
-        &h[20..32]
-    )
 }
 
 impl LogWriter {

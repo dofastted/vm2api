@@ -41,6 +41,7 @@ pub mod sql_split;
 pub mod time;
 pub mod usage_health;
 pub mod usage_logs_view;
+mod uuid;
 
 pub use error::{Result, StoreError};
 

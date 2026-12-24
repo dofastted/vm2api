@@ -557,7 +557,7 @@ impl LifecycleEvent {
             },
         };
         Some(LifecycleEvent {
-            event_id: clean(pick(m, "event_id")).unwrap_or_else(crate::log_writer::new_uuid),
+            event_id: clean(pick(m, "event_id")).unwrap_or_else(crate::uuid::new_uuid),
             idempotency_key: clean(pick(m, "idempotency_key")),
             lifecycle_id: clean(pick(m, "lifecycle_id")),
             credential_key: clean(pick(m, "credential_key")),
