@@ -355,24 +355,6 @@ pub(super) fn handle_leader_health(state: &GatewayHttpState) -> Response {
         .and_then(|s| serde_json::to_value(s.snapshot()).ok())
         .unwrap_or_else(|| json!({}));
 
-    let api_kernel_bin = state
-        .runtime_meta
-        .project_root
-        .as_ref()
-        .is_some_and(|r| r.join("bin").join("kin-api-kernel").exists());
-    let api_kernel_socket = state
-        .runtime_meta
-        .data_dir
-        .as_ref()
-        .is_some_and(|d| d.join("run").join("api-kernel.sock").exists());
-    let endpoints_count = state.dataplane.as_ref().map_or(0, |dp| {
-        dp.fleet_store
-            .list_api_endpoints()
-            .iter()
-            .filter(|ep| ep.enabled)
-            .count()
-    });
-
     (
         StatusCode::OK,
         Json(json!({
@@ -396,11 +378,6 @@ pub(super) fn handle_leader_health(state: &GatewayHttpState) -> Response {
                     "cache_default_enabled": hp.cache_default.enabled,
                 })
             }),
-            "api_kernel": {
-                "bin": api_kernel_bin,
-                "socket": api_kernel_socket,
-                "endpoints": endpoints_count,
-            },
         })),
     )
         .into_response()
