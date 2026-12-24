@@ -15,8 +15,8 @@ use axum::routing::post;
 use bytes::Bytes;
 use compact_str::CompactString;
 use gateway_bin::{
-    DataplaneMode, DataplanePlatforms, GatewayConfig, GatewayHttpState, GatewayRole,
-    HandoverCoordinator, WiredGatewayRuntime, build_gateway_router,
+    DATAPLANE_NODE_TYPES, GatewayConfig, GatewayHttpState, GatewayRole, HandoverCoordinator,
+    WiredGatewayRuntime, build_gateway_router,
 };
 use gateway_store::{AuthStore, CacheInvalidator, DbBackend, FleetSnapshotStore, LogSink};
 use http_body_util::BodyExt;
@@ -66,7 +66,6 @@ pub(crate) async fn responses_ws_echoes_close_after_warmup_without_postgres() {
     );
     let state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-        DataplaneMode::All,
         Some(dp),
     );
     let (gw_task, tcp, _) = tokio::time::timeout(
@@ -82,8 +81,6 @@ pub(crate) async fn responses_ws_echoes_close_after_warmup_without_postgres() {
 #[cfg(unix)]
 pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallback_and_live_jev_e2e()
  {
-    use gateway_bin::DataplanePlatforms;
-
     let Some(pg) = TestPg::open("wave3_ws_jev").await else {
         return;
     };
@@ -170,7 +167,7 @@ pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallb
     });
 
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
 
     let raw_key = "sk-wave3-ws-key";
     let cfg = GatewayConfig {
@@ -180,8 +177,6 @@ pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallb
         db_driver: DbBackend::Postgres,
         database_url: Some(pg.url.clone()),
         pg_pool_max: 4,
-        dataplane_mode: DataplaneMode::All,
-        dataplane_platforms: DataplanePlatforms::all(),
         external_topology: true,
         ..Default::default()
     };
@@ -286,12 +281,7 @@ pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallb
 
     // A) Real TCP WebSocket `GET /v1/responses`: Turn 1 warmup (`generate: false`) -> Turn 2 continuation!
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let ws_state = GatewayHttpState::new(
-        Arc::clone(&handover),
-        DataplaneMode::All,
-        Some(wired.dataplane.clone()),
-    )
-    .with_dataplane_platforms(DataplanePlatforms::all());
+    let ws_state = GatewayHttpState::new(Arc::clone(&handover), Some(wired.dataplane.clone()));
     let (gw_task, mut tcp, warmup_resp_id) = tokio::time::timeout(
         Duration::from_secs(5),
         open_warmed_responses_ws(ws_state.clone(), raw_key),
@@ -387,42 +377,6 @@ pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallb
         2,
         "JEV-blocked request must never reach upstream slot"
     );
-
-    // C) Smooth per-platform fallback (`KIN_RUST_DATAPLANE_PLATFORMS=anthropic`) answers Codex & Gemini with 404
-    let anthropic_only = DataplanePlatforms::parse_env(Some("anthropic"), DataplaneMode::Off);
-    let partial_state = GatewayHttpState::new(
-        Arc::clone(&handover),
-        DataplaneMode::Anthropic,
-        Some(wired.dataplane.clone()),
-    )
-    .with_dataplane_platforms(anthropic_only);
-    let partial_app = build_gateway_router(partial_state);
-
-    for (uri, payload) in [
-        ("/v1/responses", r#"{"model":"gpt-5.4","input":"hi"}"#),
-        (
-            "/v1beta/models/gemini-2.5-pro:generateContent",
-            r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
-        ),
-    ] {
-        let fb_resp = partial_app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri(uri)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(payload))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(fb_resp.status(), StatusCode::NOT_FOUND);
-        let fb_json: Value =
-            serde_json::from_slice(&fb_resp.into_body().collect().await.unwrap().to_bytes())
-                .unwrap();
-        assert_eq!(fb_json["error"]["code"], "not_found");
-    }
 
     wired.stop_background_jobs();
     gw_task.abort();
@@ -934,7 +888,7 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     let fleet: Arc<dyn FleetSnapshotStore> = slots.clone();
 
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
     // Give vm-codex-a higher weight initially so upload lands on vm-codex-a, then swap weights to
     // prove follow-up `/v1/responses` with `file_id` STILL pins back to vm-codex-a!
     let apply_cfg = |ver: u64, tier_a: u16, tier_b: u16| {
@@ -1047,14 +1001,10 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         direct_dialer: Arc::new(ClusterDirectDialer::default()),
         observability: None,
     };
-    let app = build_gateway_router(
-        GatewayHttpState::new(
-            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-            DataplaneMode::All,
-            Some(dp),
-        )
-        .with_dataplane_platforms(DataplanePlatforms::all()),
-    );
+    let app = build_gateway_router(GatewayHttpState::new(
+        Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+        Some(dp),
+    ));
 
     // A) Pre-body auth & key scope guards
     let unauth_files = app
@@ -1623,7 +1573,43 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     assert_eq!(failures(), [1, 1], "after a kernel without file uploads");
     advertise_caps.store(true, Ordering::SeqCst);
     codex_client.invalidate_capability_cache();
-    apply_cfg(6, 1, 100);
+
+    // C5) A video created from a conversation goes to the account that conversation runs on, even
+    //     when another one is preferred by now. Without a known thread the preferred one is used.
+    apply_cfg(6, 100, 1);
+    let mut talk = turn(json!({"type": "input_text", "text": "Look at my clip."}));
+    talk["tools"] = json!([{"type": "function", "name": "get_metadata",
+        "parameters": {"type": "object", "properties": {}}}]);
+    let (st, _, reply) = resp_json_and_status(
+        app.clone()
+            .oneshot(
+                Request::post("/v1/responses")
+                    .header("x-api-key", a)
+                    .header("session-id", "conversation-1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(talk.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{reply}");
+    assert_eq!(
+        responses_accounts.lock().unwrap().last().unwrap(),
+        "vm-codex-a"
+    );
+    apply_cfg(7, 1, 100);
+    for (thread, account) in [
+        ("conversation-1", "vm-codex-a"),
+        ("conversation-2", "vm-codex-b"),
+    ] {
+        let mut body = create("clip.mp4");
+        body["codex_thread_id"] = json!(thread);
+        let (st, reply) = video(a, "files", body).await;
+        assert_eq!(st, 200, "{reply}");
+        assert_eq!(video_ops.lock().unwrap().last().unwrap().1, account);
+    }
 
     // D) Security Premise 2: Realtime call create + plain GET 426 + cross-tenant sideband/hangup
     //    rejection + real TCP WebSocket bidirectional relay + 410 & hangup cleanup!
@@ -1845,7 +1831,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
 pub(crate) async fn responses_ws_contract_binary_1003_queue_32_interrupt_and_replay_without_postgres()
  {
     use axum::routing::post;
-    use gateway_bin::DataplanePlatforms;
     use gateway_store::{AuthStoreConfig, GatewayAuthStore};
     use hyper_util::rt::TokioIo;
     use std::sync::Mutex;
@@ -1955,7 +1940,7 @@ pub(crate) async fn responses_ws_contract_binary_1003_queue_32_interrupt_and_rep
         ..Default::default()
     };
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
     engine.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep-ws-contract"),
         role: Role::Leader,
@@ -2023,10 +2008,8 @@ pub(crate) async fn responses_ws_contract_binary_1003_queue_32_interrupt_and_rep
     );
     let ws_state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-        DataplaneMode::All,
         Some(dp),
-    )
-    .with_dataplane_platforms(DataplanePlatforms::all());
+    );
 
     // 1. Binary frame -> Close Code 1003
     {
@@ -2419,7 +2402,7 @@ pub(crate) async fn ws_responses_cancel_forwards_upstream_terminal_usage_and_bil
     });
 
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
     engine.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep-ws-cancel-billing"),
         role: Role::Leader,
@@ -2543,10 +2526,8 @@ pub(crate) async fn ws_responses_cancel_forwards_upstream_terminal_usage_and_bil
     };
     let ws_state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-        DataplaneMode::All,
         Some(dp),
-    )
-    .with_dataplane_platforms(DataplanePlatforms::all());
+    );
 
     let (gw_task, mut tcp) = open_raw_responses_ws(ws_state.clone(), &raw_key).await;
 

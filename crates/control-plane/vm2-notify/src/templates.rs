@@ -564,19 +564,13 @@ pub fn render_incident_message(events: &[Value], cfg: &Value, base_url: &str) ->
             lines.push(String::new());
         }
     }
-    let cd = {
-        let c = cfg.get("cooldown_sec");
-        let v = if truthy(c) { to_number(c) } else { 300.0 };
-        round(v / 60.0).max(1.0)
-    };
     let esc = {
         let c = cfg.pointer("/anti_noise/escalation_multiplier");
         if truthy(c) { to_number(c) } else { 1.5 }
     };
     lines.push(String::new());
     lines.push(format!(
-        "<i>指纹已去重 · 冷却期 {}m（恶化 ≥{}× 或升 P0 将升级重推）</i>",
-        number_to_string(cd),
+        "<i>同一状态只通知一次；恶化 ≥{}× 或级别升高时才会再发</i>",
         number_to_string(esc)
     ));
     let link = build_dashboard_link(cfg, base_url);
