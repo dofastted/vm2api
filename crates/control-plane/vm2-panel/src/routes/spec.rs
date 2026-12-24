@@ -2,7 +2,6 @@
 //!
 //! Every `/api/panel/*` and `/admin/*` endpoint that the Rust panel keeps (inventory/panel-api.json,
 //! `scope: keep`, 388 entries) is listed once in its group module as `get("/path/:id")` & co.
-//! `tools/frontend_coverage.mjs` parses these `get("...").flag(),` entries.
 //!
 //! Flags document cross-cutting behavior the handler must honor:
 //! * `.done()`        — a Rust handler is registered (otherwise the endpoint answers 501);

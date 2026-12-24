@@ -14,9 +14,13 @@ services:
       KIN_SHUTDOWN_DRAIN_TIMEOUT_MS: "${BG_DRAIN_MS:-3600000}"
       KIN_STANDBY: "1"
       KIN_STANDBY_ACTIVE_FILE: /opt/vm2api/data/run/bg-active-${BG_COLOR}
-      # 两个控制面各起自己的 kin-scheduler；standby 还没同步 bin/，直接用镜像里的，且按颜色隔离 UDS / token / cap 文件
+      # 按颜色隔离调度器的 token 文件。KIN_SCHEDULER_SOCK、KIN_SCHEDULER_CAP_FILE 当前版本不读，
+      # 只给回滚到仍在 Unix socket 上监听的旧镜像用，避免两个颜色抢同一个路径。
+      # KIN_API_KERNEL_BIN、KIN_SCHEDULER_BIN 只给回滚到带 Node 的旧镜像用：旧镜像的 standby 不同步 bin/，
+      # 而当前版本已从 bin/ 删掉这两个文件，所以要指向旧镜像自己带的那份。
       KIN_SCHEDULER_SOCK: /opt/vm2api/data/run/scheduler-${BG_COLOR}.sock
       KIN_SCHEDULER_TOKEN_FILE: /opt/vm2api/data/run/scheduler-${BG_COLOR}.token
       KIN_SCHEDULER_CAP_FILE: /opt/vm2api/data/run/scheduler-${BG_COLOR}.cap.json
       KIN_SCHEDULER_BIN: /opt/vm2api/image-bin/kin-scheduler
+      KIN_API_KERNEL_BIN: /opt/vm2api/image-bin/kin-api-kernel
       KIN_GATEWAY_BIN: /opt/vm2api/image-bin/kin-gateway

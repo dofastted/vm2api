@@ -116,7 +116,7 @@ explicit budget for callers outside the review.
 
 `jev::builtins::JevBuiltins` (jev-intercept.mjs:105-276 `HARD_POLICY_RULES`, `SAFETY_INSTRUCTION`,
 `LEGACY_*`, `POLICY_QUESTION_BANK`, :1371 tool-evidence question, :1409 window notice;
-policy-document.mjs `POLICY_SOURCE_INSTRUCTION`; policy-shadow-hajimi.mjs `SYSTEM_PROMPT`):
+policy-document.mjs `POLICY_SOURCE_INSTRUCTION`):
 
 | | Node | Rust |
 |---|---|---|
@@ -164,15 +164,6 @@ Retirement keeps Node's process-wide `retiredJevKeys` semantics exactly, includi
 targets no longer configured stay retired until a key save lists them again (`rearmJevKeys`
 only clears ids still configured). There is no time-based or success-based recovery (user
 12-10: not approved).
-
-## D9 — Hajimi shadow runner (R4, `jev::hajimi`; off on live)
-
-Request body, result objects, sampling and the jsonl line are Node's (golden `jev_hajimi`). The
-runner is a counter pair instead of Node's promise queue: at most `max_concurrency` judge calls
-run and `max_queue` wait, a job beyond that is dropped with a `shadow_busy` line exactly like
-Node; a waiting job polls every 20 ms for a free slot instead of being woken by a finishing one,
-so queued work may start up to 20 ms later. Hajimi is off in production (intercept-gate.mjs:1025;
-only refusal-evidence.mjs replays still call `judgeWithHajimi` when `hajimi.json` enables it).
 
 ## No other deviations
 

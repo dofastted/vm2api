@@ -1535,14 +1535,6 @@ impl SchedulerPersistenceStore {
         }
     }
 
-    /// Resolve an enabled, non-dead proxy's URL by its `proxies.id`.
-    pub async fn load_proxy_url_by_id(&self, proxy_id: &str) -> Result<Option<String>, StoreError> {
-        match self.resolve_proxy_by_id(proxy_id).await? {
-            ProxyIdLookup::Url(url) => Ok(Some(url)),
-            ProxyIdLookup::LocalDirect | ProxyIdLookup::Unavailable => Ok(None),
-        }
-    }
-
     /// Resolve `(proxy_id, proxy_url)` for an account bound in `proxies.bound_vm_id`.
     pub async fn load_proxy_for_bound_targets(
         &self,

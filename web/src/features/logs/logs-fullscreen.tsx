@@ -199,7 +199,9 @@ function LogsFullscreenBody({
                       appearance={appearance}
                       onAppearanceChange={onAppearanceChange}
                       hasCustomWidths={hasCustomWidths}
-                      onResetWidths={() => onResetAllColumnWidths?.()}
+                      onResetWidths={
+                        isMobile ? undefined : () => onResetAllColumnWidths?.()
+                      }
                     />
                   </>
                 ) : null}

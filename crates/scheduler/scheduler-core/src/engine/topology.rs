@@ -12,8 +12,8 @@ use compact_str::CompactString;
 use scheduler_proto::{
     BackendNodeConfig, BootstrapRequest, BootstrapResponse, ConfigSnapshot, ConfigSyncRequest,
     ConfigSyncResponse, CredentialHealthMode, LeaseId, MemberRole, NodeKey, NodePenaltyDto,
-    NodeType, PoolConfig, PoolId, PoolMemberConfig, Provider, ReleaseOutcome, ScheduleError,
-    SchedulerEventKind, ScopedMachineKey, ScopedSessionKey, StickyBindingDto,
+    NodeTelemetryUpdate, NodeType, PoolConfig, PoolId, PoolMemberConfig, Provider, ReleaseOutcome,
+    ScheduleError, SchedulerEventKind, ScopedMachineKey, ScopedSessionKey, StickyBindingDto,
     StickyResetWatermarkDto, StickyScopeKind, TelemetryBatchRequest, TelemetryBatchResponse,
     TelemetrySource,
 };
@@ -1115,6 +1115,37 @@ impl SchedulerEngine {
         self.apply_telemetry_batch(source, req, now, TelemetryIngress::Codex(grant))
     }
 
+    /// Whether `upd` is a data-plane `auth_dead` lock for a Claude slot whose attempt began
+    /// before the slot's latest OAuth rotation. Such a 401 reports the access token that
+    /// rotation replaced, not the credential now in use (#4740), so it must not install the
+    /// hard lock. The exemption only withholds a new lock; it never lifts one. Each 401 is
+    /// judged by its own attempt's start time, so an attempt on the current credential still
+    /// locks the node even while a stale attempt is in flight. A rotation time in the future
+    /// is not trusted.
+    fn is_stale_auth_dead_observation(
+        &self,
+        upd: &NodeTelemetryUpdate,
+        source: TelemetrySource,
+        now: u64,
+    ) -> bool {
+        if source != TelemetrySource::DataPlane
+            || upd.schedulable != Some(false)
+            || upd.unschedulable_reason.as_ref().and_then(|r| r.as_deref()) != Some("auth_dead")
+            || !upd.node_key.starts_with("claude_vm:")
+        {
+            return false;
+        }
+        let Some(started_at_ms) = upd.attempt_started_at_ms else {
+            return false;
+        };
+        // Never hold the `nodes` shard lock while taking `NodeMutable`.
+        let Some(rt) = self.nodes.get(&upd.node_key).map(|rt| Arc::clone(&rt)) else {
+            return false;
+        };
+        let rotated_at_ms = rt.inner.lock().credential_rotated_at_ms;
+        rotated_at_ms.is_some_and(|rotated| started_at_ms < rotated && rotated <= now)
+    }
+
     fn apply_telemetry_batch(
         &self,
         source: TelemetrySource,
@@ -1174,6 +1205,18 @@ impl SchedulerEngine {
                     }
                 }
                 upd
+            };
+
+            let stale_auth_dead;
+            let effective_upd = if self.is_stale_auth_dead_observation(upd, source, now) {
+                // Drop only the lock fields: quota readings in the same update still apply.
+                let mut clone = upd.clone();
+                clone.schedulable = None;
+                clone.unschedulable_reason = None;
+                stale_auth_dead = clone;
+                &stale_auth_dead
+            } else {
+                effective_upd
             };
 
             let rt = self.get_or_ensure_node_state(&upd.node_key);

@@ -258,17 +258,6 @@ pub fn effective_pre_commit_deadline_ms(configured_ms: u64, panel_diagnostics: b
 /// Head-room on top of the first-byte budget for scheduling, sanitizing and the kernel grace.
 pub(super) const KEEPALIVE_PRE_COMMIT_MARGIN_MS: u64 = 10_000;
 
-/// Gemini first-byte budget for this request: `routing.gemini.pool.first_byte_timeout_ms`
-/// (Google AI Plan header timeout when larger), scaled up for long inputs.
-pub fn gemini_first_byte_budget_ms(
-    eff_cfg: &FailoverConfig,
-    routing_raw: &Value,
-    raw_body: &[u8],
-) -> u64 {
-    let tokens = crate::gemini_timeout_scope::estimate_input_tokens_from_raw(raw_body);
-    gemini_budget(eff_cfg, routing_raw, tokens)
-}
-
 fn gemini_budget(eff_cfg: &FailoverConfig, routing_raw: &Value, tokens: u64) -> u64 {
     let (fb, _) = eff_cfg.resolve_gemini_timeouts_ms(routing_raw);
     let fb = crate::gemini_timeout_scope::adaptive_first_byte_timeout_ms(fb, tokens);

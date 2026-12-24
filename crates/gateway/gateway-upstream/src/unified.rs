@@ -156,7 +156,7 @@ use crate::pricing::{
     UnifiedPricingInput, advisor_usage_from_iterations_json, should_force_sync_flush_for_request,
 };
 use crate::quota_headers::{
-    IMAGE_GENERATION_BLOCKED, apply_upstream_response_telemetry,
+    IMAGE_GENERATION_BLOCKED, apply_upstream_attempt_response_telemetry,
     classify_gemini_canonical_error_with_raw, classify_gemini_provider_response,
     classify_gemini_upstream_response, classify_upstream_http_response, is_codex_token_expired_401,
     parse_retry_after_sec, should_failover_header_or_body, to_scheduler_quota_headers,
@@ -304,8 +304,7 @@ use lifecycle::{
 pub(crate) use lifecycle::{KeepaliveTarget, StreamKeepalive};
 pub use lifecycle::{
     PreCommitKeepalivePlan, UnifiedIngress, effective_pre_commit_deadline_ms,
-    encode_pre_commit_stream_error, gemini_first_byte_budget_ms, keepalive_pre_commit_deadline_ms,
-    plan_pre_commit_keepalive,
+    encode_pre_commit_stream_error, keepalive_pre_commit_deadline_ms, plan_pre_commit_keepalive,
 };
 pub use pre_dispatch::selected_scope_account;
 pub use request_prep::{
@@ -821,6 +820,7 @@ impl FailoverRunner {
         let sched_model_owned = sched_model;
         let mut sched_model = sched_model_owned.as_ref();
         let mut shared_flat_opt: Option<Arc<NormalizedFlatRequest>> = None;
+        let mut shared_flat_direction: Option<&'static str> = None;
         let can_switch_next = |distinct_count: usize| -> bool {
             pinned_node_key.is_none()
                 && codex_slot_pin.is_none()
@@ -1626,6 +1626,25 @@ impl FailoverRunner {
 
             // Step 2: Parse & normalize once into `Arc<NormalizedFlatRequest>` (+ C4 async image materialization).
             tracing::debug!(target: "gateway_dispatch::slot_ready", request_id = %ctx.request_id);
+            let translation_scope = crate::prompt_translation::PromptTranslationScope {
+                claude_slot: matches!(
+                    target_channel,
+                    TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+                ),
+                anthropic_inbound: inbound_proto == WireProtocol::Anthropic,
+                api_key_id: (!ctx.api_key.id.is_empty()).then_some(ctx.api_key.id.as_str()),
+                account_id: Some(node.node_id.as_str()),
+            };
+            // A failover may land on an account with another translation direction: the text
+            // written for the previous account must not reach it.
+            let direction = crate::prompt_translation::prompt_direction(
+                self.prompt_translator(),
+                translation_scope,
+            );
+            if direction != shared_flat_direction {
+                shared_flat_opt = None;
+                shared_flat_direction = direction;
+            }
             if shared_flat_opt.is_none() {
                 match self
                     .normalize_and_materialize_request(
@@ -1635,10 +1654,7 @@ impl FailoverRunner {
                         materialize_images_cfg,
                         deadline,
                         eff_deadline_ms,
-                        matches!(
-                            target_channel,
-                            TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
-                        ),
+                        translation_scope,
                         &native_redactor,
                         redaction_enabled,
                     )
@@ -2877,12 +2893,13 @@ impl FailoverRunner {
                             Some(&err_text),
                         )
                     } else {
-                        let _ = apply_upstream_response_telemetry(
+                        let _ = apply_upstream_attempt_response_telemetry(
                             self.engine(),
                             node.node_key.clone(),
                             up_status,
                             &up_headers,
                             diagnostic_body,
+                            hop_started_ms,
                         );
                         None
                     };
@@ -3838,12 +3855,13 @@ impl FailoverRunner {
                         None,
                     )
                 } else {
-                    let _ = apply_upstream_response_telemetry(
+                    let _ = apply_upstream_attempt_response_telemetry(
                         self.engine(),
                         node.node_key.clone(),
                         up_status,
                         &up_headers,
                         None,
+                        hop_started_ms,
                     );
                     None
                 };
@@ -4062,6 +4080,7 @@ impl FailoverRunner {
                                     self.engine(),
                                     &node.node_key,
                                     &pending,
+                                    Some(hop_started_ms),
                                 );
                                 let attempt_log = make_attempt_log(
                                     &diagnostics,
@@ -4449,6 +4468,7 @@ impl FailoverRunner {
                                 self.engine(),
                                 &node.node_key,
                                 &pending,
+                                Some(hop_started_ms),
                             );
                             let mut attempt_log = make_attempt_log(
                                 &diagnostics,
@@ -4823,6 +4843,7 @@ impl FailoverRunner {
                                 self.engine(),
                                 &node.node_key,
                                 &pending,
+                                Some(hop_started_ms),
                             );
                             let attempt_log = make_attempt_log(
                                 &diagnostics,
@@ -5399,6 +5420,7 @@ impl FailoverRunner {
                                 self.engine(),
                                 &node.node_key,
                                 &pending,
+                                Some(hop_started_ms),
                             );
                             let mut attempt_log = make_attempt_log(
                                 &diagnostics,

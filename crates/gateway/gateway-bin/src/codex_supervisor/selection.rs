@@ -4,8 +4,6 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-pub const CODEX_KERNEL_PLATFORM: &str = "linux";
-pub const CODEX_KERNEL_ARCH: &str = "x64";
 pub const CODEX_KERNEL_BIN: &str = "kin-codex-kernel";
 
 /// True when `value` is a 64-char lowercase hex SHA-256 digest (`isCodexDigest`).

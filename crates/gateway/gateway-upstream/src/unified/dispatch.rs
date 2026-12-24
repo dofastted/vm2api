@@ -1,4 +1,4 @@
-//! Upstream attempt dispatch (`dispatch_built_attempt`, API-direct HTTP, UDS/WS/CRAGGemini transport execution).
+//! Upstream attempt dispatch (API-direct HTTP, UDS/WS/CRAGGemini transport execution).
 
 use super::{
     AnthropicApiDirectBuilder, AnyUpstreamDecoder, ApiEndpointRecord, Arc, AttemptDraft, BTreeMap,
@@ -28,53 +28,6 @@ use super::{
 };
 
 impl FailoverRunner {
-    #[allow(clippy::too_many_arguments, dead_code)]
-    pub(super) async fn dispatch_built_attempt(
-        &self,
-        ctx: &UnifiedRequestContext,
-        inbound: &ParsedInbound,
-        draft: &AttemptDraft,
-        slot_ctx: &SlotContext,
-        vm_rec: Option<&gateway_store::VmRuntimeRecord>,
-        ep_rec: Option<&ApiEndpointRecord>,
-        eff_cfg: &FailoverConfig,
-        routing_raw: &Value,
-    ) -> Result<
-        (
-            StatusCode,
-            HeaderMap,
-            UnifiedRawStream,
-            AnyUpstreamDecoder,
-            DispatchedAttemptMeta,
-        ),
-        GatewayError,
-    > {
-        self.dispatch_built_attempt_with_sub_key(
-            &mut None,
-            ctx,
-            inbound,
-            draft,
-            slot_ctx,
-            vm_rec,
-            None,
-            ep_rec,
-            None,
-            eff_cfg,
-            routing_raw,
-            None,
-            false,
-            0,
-            false,
-            None,
-            &ResolvedPromptPolicy::default(),
-            None,
-            None,
-            None,
-            None,
-        )
-        .await
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn dispatch_api_direct_http(
         &self,

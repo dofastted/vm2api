@@ -213,15 +213,6 @@ pub fn parse_pg_connection(
     })
 }
 
-/// Parse a PostgreSQL URL into a `tokio_postgres::Config` hardened with connect timeout,
-/// TCP keepalive, and `application_name`.
-pub fn configure_pg_client_config(
-    database_url: &str,
-    opts: &PgPoolOptions,
-) -> Result<tokio_postgres::Config, StoreError> {
-    Ok(parse_pg_connection(database_url, opts)?.pg_config)
-}
-
 #[derive(Debug)]
 struct RequireEncryptedVerifier {
     supported: WebPkiSupportedAlgorithms,
@@ -621,10 +612,6 @@ impl StoreDatabase {
     pub fn pg_pool_status(&self) -> Option<(usize, usize)> {
         let st = self.pool().status();
         Some((st.size, st.available))
-    }
-
-    pub fn as_postgres(&self) -> Option<&PgPool> {
-        Some(self.pool())
     }
 }
 

@@ -1,3 +1,4 @@
+import { isMobileViewport } from '@/lib/mobile-viewport'
 import { storedUser } from '@/lib/session'
 
 /** 路由和详情页都要用，单独成文件，免得把整张列表带进它们的首屏。 */
@@ -32,7 +33,9 @@ export function rememberListPlatform(platform: VmPlatform | undefined) {
   }
 }
 
+/** 手机版的平台存在它自己的偏好里，这里不给值。 */
 export function readListPlatform(): VmPlatform | undefined {
+  if (isMobileViewport()) return undefined
   try {
     const key = platformKey()
     return parsePlatform(

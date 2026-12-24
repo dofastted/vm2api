@@ -84,9 +84,6 @@ pub struct ResponsesUpstreamEventDecoder {
     open_tool_slot: Option<usize>,
 }
 
-/// Backwards-compatible alias for [`ResponsesUpstreamEventDecoder`].
-pub type CodexUpstreamEventDecoder = ResponsesUpstreamEventDecoder;
-
 impl ResponsesUpstreamEventDecoder {
     pub fn new() -> Self {
         Self::default()

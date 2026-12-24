@@ -23,7 +23,8 @@ use crate::cluster_direct::{
     GateDialError, GateSocketKind,
 };
 use crate::crag_uds::{
-    CragUdsClient, HEADER_INTERNAL_TOKEN, HEADER_KIN_INTERNAL_TOKEN, HEADER_TENANT_ID,
+    CragUdsClient, HEADER_INTERNAL_TOKEN, HEADER_KIN_INTERNAL_TOKEN, HEADER_MAX_REQUEST_BYTES,
+    HEADER_TENANT_ID,
 };
 use crate::error::{GatewayError, UpstreamStreamError, UpstreamTransportKind};
 use bytes::Bytes;
@@ -322,16 +323,6 @@ pub fn rewrite_public_agent_session_in_place(value: &mut Value, public_session_i
     }
 }
 
-/// Functional wrapper returning a rewritten `serde_json::Value` with `public_session_id`.
-pub fn rewrite_public_agent_session_response(
-    value: &serde_json::Value,
-    public_session_id: &str,
-) -> serde_json::Value {
-    let mut cloned = value.clone();
-    rewrite_public_agent_session_in_place(&mut cloned, public_session_id);
-    cloned
-}
-
 #[derive(Clone, Debug)]
 pub struct AgentSessionDispatchRequest {
     pub request_id: CompactString,
@@ -473,19 +464,7 @@ impl AgentSessionClient {
             .await
     }
 
-    /// Dispatch `POST /internal/v1/agent/sessions` with an explicit optional `ClusterDirectLinkConfig`.
-    pub async fn dispatch_with_direct_link(
-        &self,
-        vm: &VmRuntimeRecord,
-        req: AgentSessionDispatchRequest,
-        direct_link: Option<&ClusterDirectLinkConfig>,
-    ) -> Result<AgentSessionDispatchResult, GatewayError> {
-        self.dispatch_with_direct_link_classified(vm, req, direct_link)
-            .await
-            .map_err(|e| e.error)
-    }
-
-    /// Classified variant of [`Self::dispatch_with_direct_link`], marking pre-send vs post-send
+    /// Direct-link dispatch that marks pre-send vs post-send
     /// dispatch failures so callers never replay an already-submitted Agent Session turn onto a
     /// different slot.
     pub async fn dispatch_with_direct_link_classified(
@@ -576,6 +555,9 @@ impl AgentSessionClient {
             .header(HOST, "localhost")
             .header(CONTENT_TYPE, "application/json")
             .header(CONTENT_LENGTH, payload_vec.len());
+        if req.max_request_bytes > 0 {
+            builder = builder.header(HEADER_MAX_REQUEST_BYTES, req.max_request_bytes);
+        }
 
         if let Ok(sid_hv) = HeaderValue::from_str(&kernel_sid) {
             builder = builder.header(

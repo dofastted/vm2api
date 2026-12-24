@@ -18,7 +18,8 @@ export interface LogsAppearancePopoverProps {
   appearance: LogsAppearancePrefs
   onAppearanceChange: (next: LogsAppearancePrefs) => void
   hasCustomWidths: boolean
-  onResetWidths: () => void
+  /** 不传就不显示「列宽」：手机上没有列，不能让人误清电脑版的设置。 */
+  onResetWidths?: () => void
   className?: string
   inline?: boolean
 }
@@ -172,27 +173,31 @@ export function LogsAppearanceControls({
         </div>
       </div>
 
-      <Separator />
+      {onResetWidths ? (
+        <>
+          <Separator />
 
-      <div className='flex items-center justify-between gap-2'>
-        <div className='min-w-0 space-y-0.5'>
-          <div className='text-xs font-medium text-foreground'>列宽</div>
-          <p className='text-[11px] leading-snug text-muted-foreground'>
-            拖动表头分隔线调宽，双击复原
-          </p>
-        </div>
-        <Button
-          type='button'
-          variant='outline'
-          size='sm'
-          disabled={!hasCustomWidths}
-          onClick={onResetWidths}
-          className='h-7 shrink-0 gap-1 px-2 text-xs'
-        >
-          <RotateCcw className='h-3 w-3' />
-          重置列宽
-        </Button>
-      </div>
+          <div className='flex items-center justify-between gap-2'>
+            <div className='min-w-0 space-y-0.5'>
+              <div className='text-xs font-medium text-foreground'>列宽</div>
+              <p className='text-[11px] leading-snug text-muted-foreground'>
+                拖动表头分隔线调宽，双击复原
+              </p>
+            </div>
+            <Button
+              type='button'
+              variant='outline'
+              size='sm'
+              disabled={!hasCustomWidths}
+              onClick={onResetWidths}
+              className='h-7 shrink-0 gap-1 px-2 text-xs'
+            >
+              <RotateCcw className='h-3 w-3' />
+              重置列宽
+            </Button>
+          </div>
+        </>
+      ) : null}
     </div>
   )
 }

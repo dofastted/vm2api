@@ -8,7 +8,7 @@ import type { TreeMove } from './vm-tree-model'
 
 /** 移动超过这么多像素才算拖动，否则还是点击。 */
 const THRESHOLD = 6
-/** 离屏幕上下边这么近时自动滚动。 */
+/** 离屏幕上下边这么近时自动滚动。手机上下都有固定栏，要传大一些。 */
 const EDGE = 72
 /** 这些控件上按下不开始拖动。 */
 const CONTROLS =
@@ -21,7 +21,7 @@ type Drop = Pick<TreeMove, 'to' | 'side'>
  * 触屏只认拖动柄，其余地方留给滚动。可拖的元素标 `data-drag-kind`、`data-drag-id`、
  * `data-drag-group`，只能落在同类同组的元素上。
  */
-export function useTreeDrag(onMove: (move: TreeMove) => void) {
+export function useTreeDrag(onMove: (move: TreeMove) => void, edge = EDGE) {
   const [drag, setDrag] = useState<{
     kind: TreeMove['kind']
     from: string
@@ -69,7 +69,7 @@ export function useTreeDrag(onMove: (move: TreeMove) => void) {
       setDrag({ kind, from, drop })
     }
     const scroll = () => {
-      const step = at.y < EDGE ? -12 : at.y > window.innerHeight - EDGE ? 12 : 0
+      const step = at.y < edge ? -12 : at.y > window.innerHeight - edge ? 12 : 0
       if (step) {
         window.scrollBy(0, step)
         locate()

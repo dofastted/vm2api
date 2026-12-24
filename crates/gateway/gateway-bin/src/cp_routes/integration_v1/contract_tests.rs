@@ -1369,12 +1369,14 @@ async fn settlement_between_snapshot_and_edit_preserves_usage_without_conflict()
     pool.get().await.unwrap().batch_execute("INSERT INTO api_keys(id,name,key,key_hash,status,updated_at) VALUES ('k','before','hmac:fixture','fixture','active','2020-01-01T00:00:00.000Z')").await.unwrap();
     let original = store.api_keys().get_by_id("k").await.unwrap().unwrap();
     let edit = store.with_key_edit_snapshot(original.clone(), vec![]);
-    let settled = store
-        .api_keys()
-        .record_usage("k", &Default::default())
+    // A settlement between the snapshot and the edit: usage counters and `updated_at` move.
+    pool.get()
         .await
         .unwrap()
+        .batch_execute("UPDATE api_keys SET requests = COALESCE(requests, 0) + 1, quota_requests_used = COALESCE(quota_requests_used, 0) + 1, updated_at = '2020-01-02T00:00:00.000Z' WHERE id = 'k'")
+        .await
         .unwrap();
+    let settled = store.api_keys().get_by_id("k").await.unwrap().unwrap();
     assert_ne!(settled.updated_at, original.updated_at);
     let mut renamed = original.clone();
     renamed.name = Some("after".into());

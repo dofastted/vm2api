@@ -199,7 +199,9 @@ async function verifyCragArchives(manifest, files, source) {
       if (!SHA256_RE.test(auth?.issuer_public_key_id) || !SHA256_RE.test(auth?.payload_key_id))
         throw new Error('Missing CRAG issuer or payload key pin')
       const options = {
-        arch, expectedIssuerPublicKeyId: auth.issuer_public_key_id, expectedPayloadKeyId: auth.payload_key_id,
+        arch,
+        expectedIssuerPublicKeyId: auth.issuer_public_key_id,
+        expectedPayloadKeyId: auth.payload_key_id,
       }
       const result = verifyCragV2Tree(stage, options)
       if (!result.ok) throw new Error(`${archive}: ${result.code}`)
@@ -231,8 +233,13 @@ async function pinArmCrag(manifest, dir) {
   const prefix = 'crag-v2-arm64-'
   const version = manifest.crag_release?.match(/-crag-(6\.\d+\.\d+)$/)?.[1]
   if (!version) throw new Error('Set crag_release to the matching CRAG 6.x release first')
-  const checksums = new Map(fs.readFileSync(path.join(dir, 'SHA256SUMS-arm64'), 'utf8').trim().split('\n')
-    .map((line) => line.split('  ').reverse()))
+  const checksums = new Map(
+    fs
+      .readFileSync(path.join(dir, 'SHA256SUMS-arm64'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => line.split('  ').reverse()),
+  )
   const tree = 'share/crag/kernels/v2/arm64/'
   const archive = 'crag-v2-licensed-arm64.tar.gz'
   function pin(asset, target) {
@@ -243,20 +250,37 @@ async function pinArmCrag(manifest, dir) {
   }
   const metadata = pin(`${prefix}v${version}-manifest.json`, `${tree}manifest.json`)
   const pkg = JSON.parse(fs.readFileSync(path.join(dir, metadata.asset), 'utf8'))
-  if (pkg.family !== 'crag' || pkg.version !== 'v2' || pkg.kernel_generation !== 6 ||
-      pkg.arch !== 'arm64' || pkg.target !== 'aarch64-unknown-linux-gnu' || pkg.elf?.machine !== 183 ||
-      pkg.software_version !== version || pkg.runtime !== 'native' || pkg.encrypted !== true ||
-      pkg.officialClaude?.elf?.machine !== 183 || !pkg.officialClaude.bundled ||
-      !/^\d+\.\d+\.\d+$/.test(pkg.officialClaude.version) ||
-      pkg.officialClaude.path !== `claude-code-${pkg.officialClaude.version}/claude` ||
-      pkg.officialClaude.sha256 !== pkg.sha256[pkg.officialClaude.path] ||
-      pkg.payload.ciphertext_sha256 !== pkg.sha256['crag-v2.payload.enc'] ||
-      pkg.authorization.public_key_id !== manifest.crag_authorization.issuer_public_key_id ||
-      pkg.payload.key_id !== manifest.crag_authorization.payload_key_id) {
+  if (
+    pkg.family !== 'crag' ||
+    pkg.version !== 'v2' ||
+    pkg.kernel_generation !== 6 ||
+    pkg.arch !== 'arm64' ||
+    pkg.target !== 'aarch64-unknown-linux-gnu' ||
+    pkg.elf?.machine !== 183 ||
+    pkg.software_version !== version ||
+    pkg.runtime !== 'native' ||
+    pkg.encrypted !== true ||
+    pkg.officialClaude?.elf?.machine !== 183 ||
+    !pkg.officialClaude.bundled ||
+    !/^\d+\.\d+\.\d+$/.test(pkg.officialClaude.version) ||
+    pkg.officialClaude.path !== `claude-code-${pkg.officialClaude.version}/claude` ||
+    pkg.officialClaude.sha256 !== pkg.sha256[pkg.officialClaude.path] ||
+    pkg.payload.ciphertext_sha256 !== pkg.sha256['crag-v2.payload.enc'] ||
+    pkg.authorization.public_key_id !== manifest.crag_authorization.issuer_public_key_id ||
+    pkg.payload.key_id !== manifest.crag_authorization.payload_key_id
+  ) {
     throw new Error('CRAG ARM64 manifest does not match the Linux release or issuer')
   }
-  const members = ['crag-v2', 'crag-v2.payload.enc', 'LICENSES.txt', 'crag-license-public.pem',
-    'kernel.json.example', 'unpack-note.md', pkg.officialClaude.path, `claude-code-${pkg.officialClaude.version}/LICENSE.md`]
+  const members = [
+    'crag-v2',
+    'crag-v2.payload.enc',
+    'LICENSES.txt',
+    'crag-license-public.pem',
+    'kernel.json.example',
+    'unpack-note.md',
+    pkg.officialClaude.path,
+    `claude-code-${pkg.officialClaude.version}/LICENSE.md`,
+  ]
   if (Object.keys(pkg.sha256).length !== members.length) throw new Error('Unexpected CRAG package members')
   const pins = members.map((member) => {
     const revision = ['crag-v2', 'crag-v2.payload.enc'].includes(member) ? `v${version}-` : ''
@@ -274,7 +298,9 @@ async function pinArmCrag(manifest, dir) {
 // syscall so readers always see a complete generation, even during upgrades.
 function publishTree(stage, target) {
   if (!fs.existsSync(target)) return fs.renameSync(stage, target)
-  execFileSync('python3', ['-c', `
+  execFileSync('python3', [
+    '-c',
+    `
 import ctypes, os, sys
 lib = ctypes.CDLL(None, use_errno=True)
 a, b = map(os.fsencode, sys.argv[1:])
@@ -282,7 +308,10 @@ rc = lib.renamex_np(a, b, 2) if sys.platform == 'darwin' else lib.renameat2(-100
 if rc:
     err = ctypes.get_errno()
     raise OSError(err, os.strerror(err))
-`, stage, target])
+`,
+    stage,
+    target,
+  ])
 }
 
 function siblingStage(target) {
@@ -296,11 +325,15 @@ function siblingStage(target) {
 // In those roots the replaceable units are individual factory trees and assets.
 function publishPayload(stage, dest, changed, onlyOs, trees) {
   const exists = fs.existsSync(dest)
-  const inPlace = dest === root || fs.existsSync(path.join(dest, '.git')) || fs.existsSync(path.join(dest, 'deploy/payload.json'))
+  const inPlace =
+    dest === root || fs.existsSync(path.join(dest, '.git')) || fs.existsSync(path.join(dest, 'deploy/payload.json'))
   if (exists && !onlyOs && !inPlace) {
     // Preserve other component payloads in a dedicated destination on a partial refresh.
     fs.cpSync(dest, stage, {
-      recursive: true, force: false, verbatimSymlinks: true, mode: fs.constants.COPYFILE_FICLONE,
+      recursive: true,
+      force: false,
+      verbatimSymlinks: true,
+      mode: fs.constants.COPYFILE_FICLONE,
       filter: (file) => {
         const rel = path.relative(dest, file)
         if (trees.has(rel)) return false
@@ -353,7 +386,8 @@ function cragFiles(files, arch, optional) {
   if (!['amd64', 'arm64', 'all'].includes(arch)) throw new Error(`Unsupported CRAG architecture: ${arch}`)
   if (arch === 'all') return files
   const selected = files.filter((file) => {
-    const target = /^share\/crag\/kernels\/v2\/(amd64|arm64)\//.exec(file.path)?.[1] ||
+    const target =
+      /^share\/crag\/kernels\/v2\/(amd64|arm64)\//.exec(file.path)?.[1] ||
       /^dist\/crag-v2-licensed-(amd64|arm64)\.tar\.gz$/.exec(file.path)?.[1]
     return !target || target === arch
   })
@@ -461,19 +495,26 @@ export async function runFetchPayload(argv = process.argv.slice(2), { fetchImpl 
     throw new Error('crag_debian13_release is not pinned in payload manifest')
   }
   const arch = opts['crag-arch'] || (process.platform === 'linux' && process.arch === 'arm64' ? 'arm64' : 'amd64')
-  const coreFiles = cragFiles(manifest.files || [], onlyCragDebian13 || opts.pin ? 'all' : arch, opts['if-pinned']).map((file) => ({
-    ...file,
-    release:
-      file.path.startsWith('share/crag/') || /^dist\/crag-v2-licensed-(amd64|arm64)\.tar\.gz$/.test(file.path)
-        ? manifest.crag_release || manifest.release
-        : manifest.release,
-    mode: 0o755,
-  }))
+  const coreFiles = cragFiles(manifest.files || [], onlyCragDebian13 || opts.pin ? 'all' : arch, opts['if-pinned']).map(
+    (file) => ({
+      ...file,
+      release:
+        file.path.startsWith('share/crag/') || /^dist\/crag-v2-licensed-(amd64|arm64)\.tar\.gz$/.test(file.path)
+          ? manifest.crag_release || manifest.release
+          : manifest.release,
+      mode: 0o755,
+    }),
+  )
   const targetFiles = onlyCragDebian13 ? osFiles : [...coreFiles, ...osFiles]
   const paths = new Set()
   for (const file of targetFiles) {
-    if (!file.path || normalizeSafeRelDir(file.path) !== file.path || paths.has(file.path) ||
-        !/^[a-zA-Z0-9_.+-]+$/.test(file.asset) || ['.', '..'].includes(file.asset))
+    if (
+      !file.path ||
+      normalizeSafeRelDir(file.path) !== file.path ||
+      paths.has(file.path) ||
+      !/^[a-zA-Z0-9_.+-]+$/.test(file.asset) ||
+      ['.', '..'].includes(file.asset)
+    )
       throw new Error(`Invalid or duplicate payload entry: ${file.path}`)
     paths.add(file.path)
   }

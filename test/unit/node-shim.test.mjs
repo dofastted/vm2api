@@ -25,26 +25,39 @@ function run(args, env = {}) {
 }
 
 const url = 'https://raw.githubusercontent.com/dofastted/vm2api/v2.0.254/deploy/install.sh'
-const payload = [
-  '--dest',
-  '/opt/vm2api',
-  '--manifest',
-  '/opt/vm2api/deploy/payload.json',
-]
+const payload = ['--dest', '/opt/vm2api', '--manifest', '/opt/vm2api/deploy/payload.json']
 const synced = ['crag-os-sync', '--dest=/opt/vm2api', '--manifest=/opt/vm2api/deploy/payload.json']
 const components = '--components=inventory,config,disk,runtime,circuit'
 
 const forwarded = [
-  [['--input-type=module', '-e', 'js', 'snapshot', 'v2.0.254'], ['upgrade-probe', 'snapshot', 'v2.0.254']],
-  [['--input-type=module', '-e', 'js', 'verify', 'v2.0.254', '["vm-01"]'], ['upgrade-probe', 'verify', 'v2.0.254', '["vm-01"]']],
-  [['-e', 'js', url], ['fetch-installer', url]],
+  [
+    ['--input-type=module', '-e', 'js', 'snapshot', 'v2.0.254'],
+    ['upgrade-probe', 'snapshot', 'v2.0.254'],
+  ],
+  [
+    ['--input-type=module', '-e', 'js', 'verify', 'v2.0.254', '["vm-01"]'],
+    ['upgrade-probe', 'verify', 'v2.0.254', '["vm-01"]'],
+  ],
+  [
+    ['-e', 'js', url],
+    ['fetch-installer', url],
+  ],
   [
     ['/opt/vm2api/scripts/fetch-payload.mjs', ...payload, '--check', '--crag-debian13', '--if-pinned'],
     [...synced, '--check', '--if-pinned'],
   ],
-  [['/opt/vm2api/scripts/fetch-payload.mjs', ...payload, '--crag-debian13', '--if-pinned'], [...synced, '--if-pinned']],
-  [['/opt/vm2api/scripts/update-crag.mjs', '/opt/vm2api'], ['update-crag', '/opt/vm2api']],
-  [['/opt/vm2api/legacy/scripts/update-crag.mjs', '/opt/vm2api', ''], ['update-crag', '/opt/vm2api', '']],
+  [
+    ['/opt/vm2api/scripts/fetch-payload.mjs', ...payload, '--crag-debian13', '--if-pinned'],
+    [...synced, '--if-pinned'],
+  ],
+  [
+    ['/opt/vm2api/scripts/update-crag.mjs', '/opt/vm2api'],
+    ['update-crag', '/opt/vm2api'],
+  ],
+  [
+    ['/opt/vm2api/legacy/scripts/update-crag.mjs', '/opt/vm2api', ''],
+    ['update-crag', '/opt/vm2api', ''],
+  ],
   [['/opt/vm2api/scripts/fleet-services.mjs'], ['fleet-services']],
   [
     ['/opt/vm2api/scripts/fleet-services.mjs', '/opt/vm2api', '--reconcile', '--dry-run'],
@@ -92,10 +105,17 @@ test('node shim never pretends to succeed on a call it does not know', () => {
 
 test('both runtime images install the shim, the placeholder helpers and no Node', () => {
   for (const rel of ['Dockerfile', 'deploy/Dockerfile.arm64-control']) {
-    const runtime = fs.readFileSync(path.join(root, rel), 'utf8').split(/^FROM /m).at(-1)
+    const runtime = fs
+      .readFileSync(path.join(root, rel), 'utf8')
+      .split(/^FROM /m)
+      .at(-1)
     assert.match(runtime, /^(--platform=\S+ )?\$\{RUNTIME_IMAGE\}/, rel)
     assert.match(runtime, /COPY scripts\/node-shim\.sh \/usr\/local\/bin\/node/, rel)
-    assert.match(runtime, /for helper in fetch-payload update-crag fleet-services vm-maintain; do : > "scripts\/\$helper\.mjs"/, rel)
+    assert.match(
+      runtime,
+      /for helper in fetch-payload update-crag fleet-services vm-maintain; do : > "scripts\/\$helper\.mjs"/,
+      rel,
+    )
     assert.match(runtime, /: > \/opt\/vm2api\/image-bin\/node-free/, rel)
     assert.doesNotMatch(runtime, /\bnpm\b|COPY legacy\/|NODE_ENV/, rel)
   }

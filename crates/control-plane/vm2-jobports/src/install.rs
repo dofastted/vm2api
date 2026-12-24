@@ -9,10 +9,6 @@
 //!   update_existing? }], resumeId: pending.id })` — vm2-kernelops' [`Installer::install`] (S6c, the
 //!   journal owner), with the execution layer I2 built (`HostInstallOps`);
 //! * failed items are logged like Node (`[kernel-install] <id> recovery failed (<code>)`).
-//!
-//! vm2-slot also has `SlotLifecycle::resume_pending_kernel_installs` over its own small installer
-//! trait (S6); it journals around the installer itself, so it is not used with the S6c installer
-//! (which journals too). Only its decision function is reused here.
 
 use std::sync::Arc;
 

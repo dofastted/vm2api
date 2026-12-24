@@ -3,7 +3,7 @@
 //!
 //! | job | Node | work behind the port |
 //! |---|---|---|
-//! | kernel-install-resume | server.mjs:3514-3540 (15 s, `resuming` flag) | vm2-slot `SlotLifecycle::resume_pending_kernel_installs` |
+//! | kernel-install-resume | server.mjs:3514-3540 (15 s, `resuming` flag) | vm2-slot `resume_decision` + vm2-kernelops `Installer::install` |
 //! | restart-policy-sync | server.mjs:3408 → vm-runtime.mjs:727 `syncLocalSlotRestartPolicies` (one-shot) | Engine API `docker update --restart no` |
 //! | pool-maintenance | pool-scheduler.mjs:960-980 / `maintain()` :1360 (max(1 s, `worker_health_ttl_ms` 5 s)) | kernel health cache (dataplane D3) |
 //! | warmup-monitor | pool/warmup-monitor.mjs (`warmup.interval_sec` 600 s, default off) | usage-log counts + `applyWarmupAction` (P4/D4) |

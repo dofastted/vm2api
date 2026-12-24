@@ -1015,26 +1015,6 @@ impl VmRuntimeRecord {
                 || s.eq_ignore_ascii_case("unsupported")
         })
     }
-
-    /// Collect all model keys actively denied or cooling at `now_ms`.
-    pub fn denied_models_at(&self, now_ms: u64) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for (model, &until) in &self.model_denied_until {
-            if until > now_ms && !out.iter().any(|m| m.eq_ignore_ascii_case(model)) {
-                out.push(model.clone());
-            }
-        }
-        for (model, st) in &self.model_states {
-            let active = st.cooldown_until_ms.is_some_and(|u| u > now_ms)
-                || st.status.eq_ignore_ascii_case("denied")
-                || st.status.eq_ignore_ascii_case("model_denied")
-                || st.status.eq_ignore_ascii_case("unsupported");
-            if active && !out.iter().any(|m| m.eq_ignore_ascii_case(model)) {
-                out.push(model.clone());
-            }
-        }
-        out
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1073,26 +1053,6 @@ pub struct ApiEndpointRecord {
     /// Full alias -> ordered list of upstream target model names (`api_endpoint_models`).
     #[serde(default)]
     pub model_aliases: BTreeMap<String, Vec<String>>,
-}
-
-impl ApiEndpointRecord {
-    /// Returns `api_key_entries` if populated, or synthesizes a legacy single-key entry from
-    /// `api_key`/`proxy_url` for backward-compatible callers and tests.
-    pub fn effective_key_entries(&self) -> Vec<ApiEndpointKeyRecord> {
-        if !self.api_key_entries.is_empty() {
-            return self.api_key_entries.clone();
-        }
-        if self.api_key.is_empty() {
-            return Vec::new();
-        }
-        vec![ApiEndpointKeyRecord {
-            id: CompactString::const_new("legacy"),
-            api_key: self.api_key.clone(),
-            proxy_url: self.proxy_url.clone(),
-            disabled: false,
-            cooldown_until_ms: None,
-        }]
-    }
 }
 
 /// Resolve a credential-free egress exit identity for shared-IP `poison_tracker`.
@@ -1145,6 +1105,16 @@ pub struct RoutingSnapshot {
     pub version: u64,
     pub loaded_at_ms: u64,
     pub raw: serde_json::Value,
+}
+
+impl RoutingSnapshot {
+    /// Ingress has bounded the caller's body. The authenticated hop also carries the
+    /// gateway's serialized envelope, which can push an exact-limit body over the limit.
+    /// Omit an unset policy so standalone kernels retain their own defaults.
+    pub fn kernel_request_limit(&self, envelope_bytes: usize) -> Option<usize> {
+        let bytes = vm2_core::config::max_request_bytes(Some(&self.raw), 0.0) as usize;
+        (bytes > 0).then_some(bytes.max(envelope_bytes))
+    }
 }
 
 /// `usage_logs` row, including the immutable image settlement when present.
@@ -1559,6 +1529,18 @@ pub struct KeyRecentRequestsPage {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn kernel_request_limit_allows_framing_for_an_exact_limit_request() {
+        let mut routing = RoutingSnapshot::default();
+        assert_eq!(routing.kernel_request_limit(1024), None);
+        for mib in [128usize, 8] {
+            routing.raw = json!({"failover":{"max_request_mib":mib}});
+            let bytes = mib << 20;
+            assert_eq!(routing.kernel_request_limit(1024), Some(bytes));
+            assert_eq!(routing.kernel_request_limit(bytes + 500), Some(bytes + 500));
+        }
+    }
 
     #[test]
     fn device_id_trust_defaults_to_trusted_and_relay_key_drops_device() {
