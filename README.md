@@ -220,7 +220,7 @@ docker compose pull && docker compose up -d
 - **服务健康探活**：`GET http://<您的IP>:8787/health`（升级排空期间可能返回 503 `shutting_down`）
 - **Anthropic 协议调用**：`POST http://<您的IP>:8787/v1/messages`
 - **OpenAI 兼容协议**：`POST http://<您的IP>:8787/v1/chat/completions`
-- **[Codex 本地视频 MCP](docs/API.md#在-codex-启用本地视频-mcp)**：拖入 MP4 / WebM 或粘贴路径，原片从本机直传 OpenAI，按时间段提取画面和声音。
+- **[Codex 本地视频 MCP](docs/codex-video-mcp.md)**：拖入 MP4 / WebM 或粘贴路径，原片从本机直传 OpenAI，按时间段提取画面和声音。
 
 生产环境升级与面板一键更新见 [docs/DEPLOY.md](docs/DEPLOY.md) 或 `curl …/deploy/install.sh | sudo bash -s -- upgrade`。
 
