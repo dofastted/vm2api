@@ -359,6 +359,112 @@ pub fn compare_quantities(before: &[u16], after: &[u16]) -> QuantityComparison {
     }
 }
 
+/// The digit runs of `text`, thousands separators removed.
+fn literals(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if !chars[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len()
+            && (chars[i].is_ascii_digit()
+                || (matches!(chars[i], '.' | ',')
+                    && chars.get(i + 1).is_some_and(char::is_ascii_digit)))
+        {
+            i += 1;
+        }
+        let run: String = chars[start..i].iter().collect();
+        let groups: Vec<&str> = run.split(',').collect();
+        let grouped = groups.len() > 1
+            && !run.contains('.')
+            && (1..=3).contains(&groups[0].len())
+            && groups[1..].iter().all(|group| group.len() == 3);
+        out.push(if grouped { groups.concat() } else { run });
+    }
+    out
+}
+
+/// The numbers `text` spells in Han characters, as digits.
+fn spelled(text: &str) -> Vec<String> {
+    let digit = |c: char| match c {
+        '〇' => Some(0),
+        '两' => Some(2),
+        _ => HAN.chars().position(|h| h == c).map(|d| d as u64),
+    };
+    let unit = |c: char| match c {
+        '十' => Some(10),
+        '百' => Some(100),
+        '千' => Some(1_000),
+        '万' => Some(10_000),
+        '亿' => Some(100_000_000),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    for run in text.split(|c| digit(c).is_none() && unit(c).is_none()) {
+        if run.is_empty() || run.chars().count() > 20 {
+            continue;
+        }
+        if run.chars().all(|c| digit(c).is_some()) {
+            // A year or a code read digit by digit, or separate numbers side by side.
+            let digits: Vec<String> = run
+                .chars()
+                .filter_map(digit)
+                .map(|d| d.to_string())
+                .collect();
+            if digits.len() > 1 {
+                out.push(digits.concat());
+            }
+            out.extend(digits);
+            continue;
+        }
+        let (mut total, mut section, mut pending) = (0u64, 0u64, None);
+        for c in run.chars() {
+            if let Some(d) = digit(c) {
+                pending = Some(d);
+            } else if let Some(u) = unit(c) {
+                if u >= 10_000 {
+                    let left = section + pending.take().unwrap_or(0);
+                    total = (total + left.max(1)).saturating_mul(u);
+                    section = 0;
+                } else {
+                    section += pending.take().unwrap_or(1).max(1) * u;
+                }
+            }
+        }
+        out.push(
+            total
+                .saturating_add(section + pending.unwrap_or(0))
+                .to_string(),
+        );
+    }
+    out
+}
+
+/// Whether every digit run of `after` comes from `before`: the literals of `before` in their
+/// order, and beyond them only numbers `before` spells in Han characters, each used once.
+pub fn digits_accounted_for(before: &[u16], after: &[u16]) -> bool {
+    let (before, after) = (
+        vm2_jscompat::string::lossy(before),
+        vm2_jscompat::string::lossy(after),
+    );
+    let mut words = spelled(&before);
+    let mut expected = literals(&before).into_iter().peekable();
+    for number in literals(&after) {
+        if expected.next_if_eq(&number).is_some() {
+            continue;
+        }
+        let Some(at) = words.iter().position(|word| *word == number) else {
+            return false;
+        };
+        words.swap_remove(at);
+    }
+    expected.next().is_none()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

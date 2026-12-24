@@ -264,16 +264,15 @@ pub(crate) struct MirroringRefreshPublisher {
 #[async_trait::async_trait]
 impl vm2_oauth::worker::RefreshPublisher for MirroringRefreshPublisher {
     fn publish_subscription(&self, vm_id: &str, profile: &Value) {
-        use vm2_oauth::probe_host::{subscription_profile_update, subscription_update};
+        use vm2_oauth::probe_host::subscription_profile_update;
         use vm2_slot::vm_file::Patch;
 
         let mut changed = false;
         let result = self.vm_store.patch(vm_id, |vm| {
             let mut record = vm2_slot::json_bridge::to_serde(&JsValue::Object(vm.clone()));
-            let Some(saved) = subscription_profile_update(&mut record, profile) else {
+            if subscription_profile_update(&mut record, profile, false).is_none() {
                 return Patch::Skip;
-            };
-            subscription_update(&mut record, &saved, None, None);
+            }
             let JsValue::Object(next) = vm2_slot::json_bridge::from_serde(&record) else {
                 return Patch::Skip;
             };

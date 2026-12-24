@@ -1183,7 +1183,6 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "scheduler-core",
- "scheduler-daemon",
  "scheduler-proto",
  "serde",
  "serde_json",
@@ -1373,6 +1372,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
  "vm2-jscompat",
  "zhconv",
 ]
@@ -3195,28 +3195,6 @@ dependencies = [
  "sha2 0.10.9",
  "smallvec",
  "tokio",
- "tracing",
-]
-
-[[package]]
-name = "scheduler-daemon"
-version = "0.1.0"
-dependencies = [
- "axum",
- "bytes",
- "compact_str",
- "futures-util",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "scheduler-core",
- "scheduler-proto",
- "serde",
- "serde_json",
- "subtle",
- "tokio",
- "tower",
  "tracing",
 ]
 

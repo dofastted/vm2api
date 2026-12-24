@@ -6,6 +6,8 @@ import {
 } from '@/types/panel-plugins'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, it } from 'vitest'
+import { apiKeysQueryOptions } from '@/features/keys/queries'
+import { vmsListQueryOptions } from '@/features/vm/queries'
 import { ClaudeTranslationPanel } from './claude-translation'
 
 const defaults: ClaudeTranslationConfig = {
@@ -15,6 +17,10 @@ const defaults: ClaudeTranslationConfig = {
   model: 'deepseek-flash',
   api_base: '',
   protocol: 'openai',
+  rule_scope: 'global',
+  rule_fallback: 'global',
+  api_key_rules: {},
+  account_rules: {},
   timeout_ms: 8000,
   adaptive_prompt: false,
   split_prompt: false,
@@ -37,6 +43,7 @@ const noTraffic: ClaudeTranslationStats = {
   tool_result: 0,
   english: 0,
   unchanged: 0,
+  recalled: 0,
   input_tokens: 0,
   output_tokens: 0,
   cost: 0,
@@ -56,7 +63,7 @@ function plugin(patch: {
     id: 'claude-translation',
     name: 'Claude 语言转换',
     description: '翻译发往 Claude 槽位的本轮用户输入',
-    version: '1.0.0',
+    version: '1.2.0',
     category: 'translation',
     builtin: true,
     enabled,
@@ -72,6 +79,26 @@ function plugin(patch: {
 
 function render(subject: ClaudeTranslationPlugin) {
   const client = new QueryClient()
+  client.setQueryData(apiKeysQueryOptions().queryKey, {
+    keys: [
+      {
+        id: 'key-one',
+        name: 'Deploy key',
+        key: 'raw-secret-that-must-not-render',
+        key_prefix: 'sk-vm-example',
+        key_suffix: '9876',
+      },
+    ],
+  })
+  client.setQueryData(vmsListQueryOptions().queryKey, {
+    items: [
+      { id: 'vm-tw', name: 'Taiwan' },
+      { id: 'vm-codex', name: 'Codex slot', platform: 'openai' },
+    ],
+    pool_queue: undefined,
+    main_pools: undefined,
+    viewer_usage: null,
+  })
   const html = renderToStaticMarkup(
     <QueryClientProvider client={client}>
       <ClaudeTranslationPanel plugin={subject} />
@@ -140,6 +167,44 @@ it('stays off with an environment key, and the form is ready before the switch',
   expect(html).toContain('环境变量 DEEPSEEK_API_KEY')
   expect(html).toContain('留空保留现有密钥')
   expect(html).not.toContain('已加密保存')
+})
+
+it('sets a direction per Claude account and keeps rules of removed ones', () => {
+  const html = render(
+    plugin({
+      enabled: true,
+      config: {
+        rule_scope: 'account',
+        rule_fallback: 'off',
+        account_rules: { 'vm-tw': 's2t', 'vm-gone': 'off' },
+      },
+    })
+  )
+  expect(html).toContain('Taiwan')
+  expect(html).toContain('vm-gone')
+  expect(html).toContain('已删除或不可见')
+  expect(html).not.toContain('Codex slot')
+  expect(html).not.toContain('Deploy key')
+  // Only a script conversion is in use: no provider settings.
+  expect(html).toContain('无需密钥')
+  expect(html).not.toContain('DeepSeek 模型')
+})
+
+it('sets a direction per key, masked, with the provider a rule needs', () => {
+  const html = render(
+    plugin({
+      config: {
+        mode: 's2t',
+        rule_scope: 'api_key',
+        api_key_rules: { 'key-one': 'zh-en' },
+      },
+    })
+  )
+  expect(html).toContain('sk-vm-example…9876')
+  expect(html).not.toContain('raw-secret-that-must-not-render')
+  expect(html).not.toContain('Taiwan')
+  expect(html).toContain('DeepSeek 模型')
+  expect(html).toContain('翻译时间窗上限')
 })
 
 it('offers four directions and a local test without cloud controls', () => {

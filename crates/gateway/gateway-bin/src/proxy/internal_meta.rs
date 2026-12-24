@@ -6,10 +6,11 @@ use axum::http::StatusCode;
 use axum::http::header::{self, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use gateway_proto::is_count_tokens_enabled;
-use scheduler_daemon::auth::{INTERNAL_TOKEN_HEADER, constant_time_token_eq};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+
+const INTERNAL_TOKEN_HEADER: &str = "x-kin-internal-token";
 
 pub(super) fn handle_healthz(state: &GatewayHttpState, is_head: bool) -> Response {
     let payload = state.handover.health_payload();
@@ -35,7 +36,7 @@ pub(crate) fn is_internal_token_authorized(
         .map(str::trim);
     match (state.internal_token.as_deref(), provided) {
         (Some(expected), Some(actual)) if !expected.is_empty() && !actual.is_empty() => {
-            constant_time_token_eq(expected, actual)
+            gateway_store::constant_time_eq(expected, actual)
         }
         _ => false,
     }

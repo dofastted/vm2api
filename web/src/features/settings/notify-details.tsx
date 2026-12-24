@@ -262,7 +262,9 @@ const RULES: readonly SettingGroup[] = [
         validTimezone(text) === text ? null : '请填时区名，例如 Asia/Shanghai',
     }),
     N('定期汇总间隔', n('digest_sec'), '秒', 300, 86400),
-    S('一切正常时不发汇总', n('anti_noise.skip_healthy_digest')),
+    S('一切正常时不发汇总', n('anti_noise.skip_healthy_digest'), {
+      hint: '打开后不发定期汇总，异常仍会单独通知；想定期收到汇总就关掉。',
+    }),
     N(
       '恶化到几倍再通知一次',
       n('anti_noise.escalation_multiplier'),

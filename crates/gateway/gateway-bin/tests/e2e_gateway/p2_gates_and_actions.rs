@@ -10,8 +10,8 @@ use bytes::Bytes;
 use compact_str::CompactString;
 use futures_util::stream;
 use gateway_bin::{
-    DataplaneMode, DataplanePlatforms, GatewayConfig, GatewayHttpState, GatewayRole,
-    HandoverCoordinator, WiredGatewayRuntime, build_gateway_router,
+    DATAPLANE_NODE_TYPES, GatewayConfig, GatewayHttpState, GatewayRole, HandoverCoordinator,
+    WiredGatewayRuntime, build_gateway_router,
 };
 use gateway_store::{
     AuthStore, CacheInvalidator, DbBackend, FleetSnapshotStore, LogSink, hmac_sha256_hex,
@@ -34,7 +34,7 @@ use tokio::net::TcpListener;
 use tower::ServiceExt;
 
 pub(crate) async fn p2_key_gates_guards_and_warmup_intercept_e2e() {
-    use gateway_bin::{DataplanePlatforms, GatewayRuntimeMeta};
+    use gateway_bin::GatewayRuntimeMeta;
 
     let tmp = TempDir::new("p2-gates");
     let data_dir = tmp.path.join("data");
@@ -145,15 +145,13 @@ pub(crate) async fn p2_key_gates_guards_and_warmup_intercept_e2e() {
         return;
     };
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
     let cfg = GatewayConfig {
         project_root: tmp.path.clone(),
         data_dir: data_dir.clone(),
         routing_file: config_dir.join("routing.json"),
         db_driver: DbBackend::Postgres,
         database_url: Some(pg.url.clone()),
-        dataplane_mode: DataplaneMode::All,
-        dataplane_platforms: DataplanePlatforms::all(),
         ..Default::default()
     };
     let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
@@ -344,18 +342,14 @@ pub(crate) async fn p2_key_gates_guards_and_warmup_intercept_e2e() {
     });
 
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let state = GatewayHttpState::new(
-        Arc::clone(&handover),
-        DataplaneMode::All,
-        Some(wired.dataplane.clone()),
-    )
-    .with_internal_token("p2-internal-secret")
-    .with_runtime_meta(GatewayRuntimeMeta {
-        project_root: Some(tmp.path.clone()),
-        data_dir: Some(data_dir.clone()),
-        base_url: Some("https://gw.example.com".to_owned()),
-        rewrite_enabled: true,
-    });
+    let state = GatewayHttpState::new(Arc::clone(&handover), Some(wired.dataplane.clone()))
+        .with_internal_token("p2-internal-secret")
+        .with_runtime_meta(GatewayRuntimeMeta {
+            project_root: Some(tmp.path.clone()),
+            data_dir: Some(data_dir.clone()),
+            base_url: Some("https://gw.example.com".to_owned()),
+            rewrite_enabled: true,
+        });
     let app = build_gateway_router(state);
 
     // 1) `GET /health` Leader 200 & Standby 429; `GET /v1/meta`; `GET /v1/responses` -> 426
@@ -683,8 +677,6 @@ pub(crate) async fn p2_key_gates_guards_and_warmup_intercept_e2e() {
 }
 
 pub(crate) async fn p2_public_models_usage_self_quota_and_me_usage_e2e() {
-    use gateway_bin::DataplanePlatforms;
-
     let Some(pg) = TestPg::open("p2_readonly").await else {
         return;
     };
@@ -700,15 +692,13 @@ pub(crate) async fn p2_public_models_usage_self_quota_and_me_usage_e2e() {
     .unwrap();
 
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
     let cfg = GatewayConfig {
         project_root: tmp.path.clone(),
         data_dir: data_dir.clone(),
         routing_file: config_dir.join("routing.json"),
         db_driver: DbBackend::Postgres,
         database_url: Some(pg.url.clone()),
-        dataplane_mode: DataplaneMode::All,
-        dataplane_platforms: DataplanePlatforms::all(),
         ..Default::default()
     };
     let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
@@ -852,7 +842,7 @@ pub(crate) async fn p2_public_models_usage_self_quota_and_me_usage_e2e() {
             ..Default::default()
         },
     );
-    let state = GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::All, Some(dp));
+    let state = GatewayHttpState::new(Arc::clone(&handover), Some(dp));
     let app = build_gateway_router(state);
 
     // 1) Models endpoints (`/v1/models`, `/v1beta/models`, single-model, filtering, 404)
@@ -1110,8 +1100,6 @@ pub(crate) async fn p2_public_models_usage_self_quota_and_me_usage_e2e() {
 
 #[cfg(unix)]
 pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
-    use gateway_bin::DataplanePlatforms;
-
     let tmp = TempDir::new("p2-actions");
     let data_dir = tmp.path.join("data");
     let run_dir = data_dir.join("run");
@@ -1233,15 +1221,13 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
         return;
     };
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
     let cfg = GatewayConfig {
         project_root: tmp.path.clone(),
         data_dir: data_dir.clone(),
         routing_file: config_dir.join("routing.json"),
         db_driver: DbBackend::Postgres,
         database_url: Some(pg.url.clone()),
-        dataplane_mode: DataplaneMode::All,
-        dataplane_platforms: DataplanePlatforms::all(),
         ..Default::default()
     };
     let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
@@ -1489,38 +1475,8 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
     });
 
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let app_fallback = build_gateway_router(
-        GatewayHttpState::new(
-            Arc::clone(&handover),
-            DataplaneMode::All,
-            Some(wired.dataplane.clone()),
-        )
-        .with_dataplane_platforms(DataplanePlatforms {
-            anthropic: true,
-            codex: false,
-            gemini: true,
-            api: true,
-        }),
-    );
-    let (st_fb, _, v_fb) = resp_json_and_status(
-        app_fallback
-            .oneshot(
-                Request::post("/v1/alpha/search")
-                    .header("x-api-key", raw_all)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"model":"gpt-5.4","query":"hi"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st_fb, StatusCode::NOT_FOUND);
-    assert_eq!(v_fb["error"]["code"], "not_found");
-
     let app = build_gateway_router(GatewayHttpState::new(
         Arc::clone(&handover),
-        DataplaneMode::All,
         Some(wired.dataplane.clone()),
     ));
 
@@ -1747,25 +1703,15 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
         );
     }
 
-    // E) Mixed-platform fallback (`gemini=false, codex=true`) on `/v1/images/generations` must answer 404
-    // BEFORE `check_and_incr_rpm`, so an `rpm=1` key still has its full 1 RPM slot for Rust Codex afterward.
-    let app_gem_off = build_gateway_router(
-        GatewayHttpState::new(
-            Arc::clone(&handover),
-            DataplaneMode::All,
-            Some(wired.dataplane.clone()),
-        )
-        .with_dataplane_platforms(DataplanePlatforms {
-            anthropic: true,
-            codex: true,
-            gemini: false,
-            api: true,
-        }),
-    );
+    // E) An `rpm=1` key: read-only routes leave the slot for the image request.
+    let app_rpm = build_gateway_router(GatewayHttpState::new(
+        Arc::clone(&handover),
+        Some(wired.dataplane.clone()),
+    ));
     // Read-only `/v1/models` and `/v1/usage` must peek RPM without burning `raw_rpm1`'s 1/min slot.
     for uri in ["/v1/models", "/v1/usage?platform=openai"] {
         let (st_ro, _, _) = resp_json_and_status(
-            app_gem_off
+            app_rpm
                 .clone()
                 .oneshot(
                     Request::get(uri)
@@ -1779,32 +1725,16 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
         .await;
         assert_eq!(st_ro, StatusCode::OK, "read-only {uri} must not burn RPM");
     }
-    let (st_gem_fb, _, v_gem_fb) = resp_json_and_status(
-        app_gem_off
+    let (st_rpm1_ok, _, _) = resp_json_and_status(
+        app_rpm
             .clone()
             .oneshot(
                 Request::post("/v1/images/generations")
                     .header("x-api-key", raw_rpm1)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        r#"{"model":"gemini-3.1-flash-image","prompt":"fallback"}"#,
+                        r#"{"model":"gpt-image-2","prompt":"after-reads"}"#,
                     ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st_gem_fb, StatusCode::NOT_FOUND);
-    assert_eq!(v_gem_fb["error"]["code"], "not_found");
-    let (st_rpm1_ok, _, _) = resp_json_and_status(
-        app_gem_off
-            .clone()
-            .oneshot(
-                Request::post("/v1/images/generations")
-                    .header("x-api-key", raw_rpm1)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"model":"gpt-image-2","prompt":"after-fb"}"#))
                     .unwrap(),
             )
             .await
@@ -1813,7 +1743,7 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
     .await;
     assert_eq!(st_rpm1_ok, StatusCode::OK);
     let (st_rpm1_hit, _, v_rpm1_hit) = resp_json_and_status(
-        app_gem_off
+        app_rpm
             .clone()
             .oneshot(
                 Request::post("/v1/images/generations")
@@ -1829,7 +1759,7 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
     assert_eq!(st_rpm1_hit, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(v_rpm1_hit["error"]["code"], "api_key_rate_limit");
     let (st_ro_capped, _, v_ro_capped) = resp_json_and_status(
-        app_gem_off
+        app_rpm
             .oneshot(
                 Request::get("/v1/models")
                     .header("x-api-key", raw_rpm1)
@@ -2087,7 +2017,7 @@ pub(crate) async fn p2_codex_slow_env_generation_enforces_action_deadline_withou
         extra_delay: Duration::from_millis(800),
     });
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
     engine.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep-p2-dl"),
         role: Role::Leader,
@@ -2178,14 +2108,10 @@ pub(crate) async fn p2_codex_slow_env_generation_enforces_action_deadline_withou
         direct_dialer: Arc::new(ClusterDirectDialer::default()),
         observability: None,
     };
-    let app = build_gateway_router(
-        GatewayHttpState::new(
-            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-            DataplaneMode::All,
-            Some(dp),
-        )
-        .with_dataplane_platforms(DataplanePlatforms::all()),
-    );
+    let app = build_gateway_router(GatewayHttpState::new(
+        Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+        Some(dp),
+    ));
 
     let t0 = std::time::Instant::now();
     let (status, _, body) = resp_json_and_status(
@@ -2450,7 +2376,7 @@ pub(crate) async fn p2_codex_and_gemini_actions_respect_max_account_switches_zer
         },
     });
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
     engine.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep-p2-zero"),
         role: Role::Leader,
@@ -2680,14 +2606,10 @@ pub(crate) async fn p2_codex_and_gemini_actions_respect_max_account_switches_zer
         direct_dialer: Arc::new(ClusterDirectDialer::default()),
         observability: None,
     };
-    let app = build_gateway_router(
-        GatewayHttpState::new(
-            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-            DataplaneMode::All,
-            Some(dp),
-        )
-        .with_dataplane_platforms(DataplanePlatforms::all()),
-    );
+    let app = build_gateway_router(GatewayHttpState::new(
+        Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+        Some(dp),
+    ));
 
     // 1) Codex Search with max_account_switches=0 -> hits only cvm-1, NEVER cvm-2
     let (st_search, _, _) = resp_json_and_status(
@@ -3026,7 +2948,7 @@ pub(crate) async fn p2_codex_and_gemini_actions_enforce_inner_timeout_and_drippi
         },
     });
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
     engine.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep-p2-inner-to"),
         role: Role::Leader,
@@ -3174,14 +3096,10 @@ pub(crate) async fn p2_codex_and_gemini_actions_enforce_inner_timeout_and_drippi
         direct_dialer: Arc::new(ClusterDirectDialer::default()),
         observability: None,
     };
-    let app = build_gateway_router(
-        GatewayHttpState::new(
-            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-            DataplaneMode::All,
-            Some(dp),
-        )
-        .with_dataplane_platforms(DataplanePlatforms::all()),
-    );
+    let app = build_gateway_router(GatewayHttpState::new(
+        Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+        Some(dp),
+    ));
 
     // (a) Tight first_byte_timeout_ms=80 inside larger action_deadline=600ms -> inner transport
     // timeout must map to HTTP 504 (ErrorClass::Timeout), NOT 502!
@@ -3660,7 +3578,7 @@ pub(crate) async fn p2_alpha_search_slow_billing_releases_permit_tracks_inflight
     });
 
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
     engine.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep-action-slow"),
         role: Role::Leader,
@@ -3752,10 +3670,7 @@ pub(crate) async fn p2_alpha_search_slow_billing_releases_permit_tracks_inflight
         observability: None,
     };
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let app = build_gateway_router(
-        GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::All, Some(dp))
-            .with_dataplane_platforms(DataplanePlatforms::all()),
-    );
+    let app = build_gateway_router(GatewayHttpState::new(Arc::clone(&handover), Some(dp)));
 
     for (key, status) in [
         ("sk-ak_held", StatusCode::TOO_MANY_REQUESTS),

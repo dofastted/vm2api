@@ -3,6 +3,8 @@
 //! Ported from upstream PR #4058 `translate.mjs` (`defaults`, `patchConfig`, and the lenient load in
 //! `createTranslation`).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vm2_jscompat::regexp::Re;
@@ -115,6 +117,52 @@ pub enum Protocol {
     Anthropic,
 }
 
+/// What selects the direction of a request. One dimension is in force at a time, so a key rule
+/// and an account rule can never disagree about the same request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleScope {
+    /// Every request takes `mode`.
+    #[default]
+    Global,
+    /// `api_key_rules`, by the internal ID of the inbound API key.
+    ApiKey,
+    /// `account_rules`, by the ID of the slot that serves the attempt.
+    Account,
+}
+
+/// The outcome of one rule: a direction, or no translation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RuleAction {
+    #[serde(rename = "off")]
+    Off,
+    #[serde(untagged)]
+    Translate(Mode),
+}
+
+/// What a request without a rule of its own gets while a rule scope is in force.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleFallback {
+    /// The global `mode`.
+    #[default]
+    Global,
+    /// No translation.
+    Off,
+}
+
+/// Rules by opaque internal ID. Credentials are never used as an ID.
+pub type Rules = BTreeMap<String, RuleAction>;
+
+const MAX_RULES: usize = 10_000;
+
+fn parse_rules(value: &Value) -> Option<Rules> {
+    let rules = Rules::deserialize(value).ok()?;
+    let id_ok =
+        |id: &String| (1..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_graphic());
+    (rules.len() <= MAX_RULES && rules.keys().all(id_ok)).then_some(rules)
+}
+
 impl Protocol {
     pub const ALL: [Protocol; 2] = [Protocol::Openai, Protocol::Anthropic];
 
@@ -161,6 +209,14 @@ pub struct TranslationConfig {
     /// Wire protocol of the endpoint: `openai` (default, `/chat/completions`) or
     /// `anthropic` (`/v1/messages`). Only meaningful together with a non-empty `api_base`.
     pub protocol: Protocol,
+    #[serde(default)]
+    pub rule_scope: RuleScope,
+    #[serde(default)]
+    pub rule_fallback: RuleFallback,
+    #[serde(default)]
+    pub api_key_rules: Rules,
+    #[serde(default)]
+    pub account_rules: Rules,
     /// Fixed per-attempt timeout (`adaptive_prompt` off, and previews). Capped below the
     /// gateway's 55 s silent-window for non-streaming requests: a translation attempt must not
     /// outlive the slot it is stalling.
@@ -190,6 +246,10 @@ impl Default for TranslationConfig {
             model: "deepseek-flash".to_owned(),
             api_base: String::new(),
             protocol: Protocol::Openai,
+            rule_scope: RuleScope::Global,
+            rule_fallback: RuleFallback::Global,
+            api_key_rules: Rules::new(),
+            account_rules: Rules::new(),
             timeout_ms: 8_000,
             adaptive_prompt: false,
             split_prompt: false,
@@ -204,6 +264,33 @@ impl Default for TranslationConfig {
 }
 
 impl TranslationConfig {
+    /// The direction of a request, `None` when it is not to be translated.
+    pub fn mode_for(&self, api_key_id: Option<&str>, account_id: Option<&str>) -> Option<Mode> {
+        let (rules, id) = match self.rule_scope {
+            RuleScope::Global => return Some(self.mode),
+            RuleScope::ApiKey => (&self.api_key_rules, api_key_id),
+            RuleScope::Account => (&self.account_rules, account_id),
+        };
+        match (id.and_then(|id| rules.get(id)), self.rule_fallback) {
+            (Some(RuleAction::Translate(mode)), _) => Some(*mode),
+            (Some(RuleAction::Off), _) | (None, RuleFallback::Off) => None,
+            (None, RuleFallback::Global) => Some(self.mode),
+        }
+    }
+
+    /// Whether any request can take a direction that needs the provider, and so a key.
+    pub fn needs_provider(&self) -> bool {
+        let rules = match self.rule_scope {
+            RuleScope::Global => return !self.mode.is_local(),
+            RuleScope::ApiKey => &self.api_key_rules,
+            RuleScope::Account => &self.account_rules,
+        };
+        (self.rule_fallback == RuleFallback::Global && !self.mode.is_local())
+            || rules
+                .values()
+                .any(|rule| matches!(rule, RuleAction::Translate(mode) if !mode.is_local()))
+    }
+
     /// The lenient load of `createTranslation`: a stored object never fails to load. Only a literal
     /// `enabled: true` opts in; an unknown mode disables the plugin; every other field keeps its
     /// stored value only when it has the right shape and falls back to the default otherwise.
@@ -244,6 +331,11 @@ impl TranslationConfig {
         }
         if let Some(protocol) = text(obj, "protocol").and_then(|s| s.parse::<Protocol>().ok()) {
             cfg.protocol = protocol;
+        }
+        // Unreadable rules disable the plugin: guessing could send text to the provider that a
+        // rule was meant to keep away from it.
+        if patch_rules(&mut cfg, obj).is_err() {
+            cfg.enabled = false;
         }
         cfg.timeout_ms = integer(obj, "timeout_ms", 500, MAX_ATTEMPT_MS).unwrap_or(cfg.timeout_ms);
         cfg.prompt_window_ms =
@@ -311,6 +403,25 @@ const BOOL_FIELDS: [BoolField; 2] = [
     ("split_prompt", |c| &mut c.split_prompt),
 ];
 
+fn patch_rules(
+    cfg: &mut TranslationConfig,
+    obj: &serde_json::Map<String, Value>,
+) -> Result<(), TranslationError> {
+    if let Some(v) = obj.get("rule_scope") {
+        cfg.rule_scope = RuleScope::deserialize(v).map_err(|_| bad_config())?;
+    }
+    if let Some(v) = obj.get("rule_fallback") {
+        cfg.rule_fallback = RuleFallback::deserialize(v).map_err(|_| bad_config())?;
+    }
+    if let Some(v) = obj.get("api_key_rules") {
+        cfg.api_key_rules = parse_rules(v).ok_or_else(bad_config)?;
+    }
+    if let Some(v) = obj.get("account_rules") {
+        cfg.account_rules = parse_rules(v).ok_or_else(bad_config)?;
+    }
+    Ok(())
+}
+
 /// `patchConfig(previous, patch)`: apply the fields present in `patch` to `previous` and validate
 /// the whole result. Whether the key is encrypted is the caller's decision (a preview patch is
 /// never persisted).
@@ -354,6 +465,7 @@ pub fn apply_patch(previous: &StoredConfig, patch: &Value) -> Result<Patched, Tr
             .and_then(|s| s.parse::<Protocol>().ok())
             .ok_or_else(bad_config)?;
     }
+    patch_rules(cfg, obj)?;
     if let Some(v) = obj.get("model") {
         // The model name is judged against the resulting base: custom endpoints serve any name,
         // the built-in endpoint stays DeepSeek-only.
@@ -432,6 +544,60 @@ pub fn apply_patch(previous: &StoredConfig, patch: &Value) -> Result<Patched, Tr
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn one_rule_scope_at_a_time_picks_the_direction() {
+        let rules = json!({
+            "mode": "zh-en",
+            "api_key_rules": {"key-a": "en-zh", "key-b": "off"},
+            "account_rules": {"tw": "s2t", "us": "zh-en"},
+        });
+        let mut cfg = apply_patch(&StoredConfig::default(), &rules)
+            .unwrap()
+            .stored
+            .public;
+        assert_eq!(cfg.mode_for(Some("key-b"), Some("tw")), Some(Mode::ZhEn));
+        cfg.rule_scope = RuleScope::ApiKey;
+        assert_eq!(cfg.mode_for(Some("key-a"), Some("tw")), Some(Mode::EnZh));
+        assert_eq!(cfg.mode_for(Some("key-b"), Some("tw")), None);
+        assert_eq!(cfg.mode_for(None, Some("tw")), Some(Mode::ZhEn));
+        cfg.rule_scope = RuleScope::Account;
+        assert_eq!(cfg.mode_for(Some("key-b"), Some("tw")), Some(Mode::S2t));
+        assert_eq!(cfg.mode_for(Some("key-b"), Some("us")), Some(Mode::ZhEn));
+        cfg.rule_fallback = RuleFallback::Off;
+        assert_eq!(cfg.mode_for(Some("key-a"), Some("other")), None);
+        assert!(cfg.needs_provider());
+        cfg.account_rules.remove("us");
+        assert!(!cfg.needs_provider());
+        let stored = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(stored["account_rules"], json!({"tw": "s2t"}));
+        assert_eq!(TranslationConfig::from_stored(Some(&stored)), cfg);
+    }
+
+    #[test]
+    fn bad_rules_are_refused_and_disable_a_stored_config() {
+        for bad in [
+            json!({"rule_scope": "both"}),
+            json!({"rule_fallback": 1}),
+            json!({"api_key_rules": ["key-a"]}),
+            json!({"account_rules": {"tw": "typo"}}),
+            json!({"account_rules": {"": "s2t"}}),
+        ] {
+            assert_eq!(
+                apply_patch(&StoredConfig::default(), &bad).unwrap_err(),
+                bad_config()
+            );
+            let mut stored = bad.clone();
+            stored["enabled"] = json!(true);
+            stored["mode"] = json!("zh-en");
+            assert!(!TranslationConfig::from_stored(Some(&stored)).enabled);
+        }
+        let legacy = TranslationConfig::from_stored(Some(&json!({
+            "enabled": true, "mode": "zh-en"
+        })));
+        assert!(legacy.enabled);
+        assert_eq!(legacy.mode_for(None, None), Some(Mode::ZhEn));
+    }
 
     #[test]
     fn a_custom_base_accepts_any_model_name_and_the_builtin_keeps_deepseek_only() {
