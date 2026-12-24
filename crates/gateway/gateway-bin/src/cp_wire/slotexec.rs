@@ -371,7 +371,7 @@ impl crate::cp_wire::inference::InferenceHost for HostInference<'_> {
     }
 }
 
-async fn ensure_codex_via_supervisor(
+pub(crate) async fn ensure_codex_via_supervisor(
     sup: &crate::codex_supervisor::CodexKernelSupervisor,
     vm: &Value,
     routing: &Value,
@@ -389,6 +389,12 @@ async fn ensure_codex_via_supervisor(
                 "pid": handle.pid,
                 "abi_version": handle.abi_version,
             }
+        }),
+        Err(err) if err == "node_egress_unavailable" => json!({
+            "ok": false,
+            "code": err,
+            "error": crate::codex_supervisor::NODE_EGRESS_MESSAGE,
+            "engine": "codex",
         }),
         Err(err) => json!({
             "ok": false,

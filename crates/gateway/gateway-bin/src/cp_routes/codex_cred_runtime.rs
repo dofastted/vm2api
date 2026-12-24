@@ -19,6 +19,7 @@ use super::vm_codex::{
 };
 use super::vm_codex::{record_grant, refresh_grant};
 use crate::codex_supervisor::{CodexKernelMode, CodexKernelSupervisor};
+use crate::cp_wire::refresh_record::local_egress_url;
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -1202,6 +1203,7 @@ impl GatewaySlotCredRuntime {
 
     async fn exchange_codex_refresh_token(
         &self,
+        vm: &Value,
         refresh_token: &str,
         proxy_url: Option<&str>,
     ) -> Result<ParsedCodexTokens, CodexRefreshFailure> {
@@ -1243,12 +1245,25 @@ impl GatewaySlotCredRuntime {
             .form(&form)
             .send()
             .await
-            .map_err(|e| CodexRefreshFailure {
-                status: 502,
-                code: "refresh_failed",
-                message: format!("GPT OAuth 刷新失败: {e}"),
-                description: None,
-                revoked: false,
+            .map_err(|e| {
+                let (code, message) = if e.is_connect()
+                    && is_local_egress_proxy(vm.get("proxy"))
+                    && vm2_hostports::host::node_id(vm).is_some()
+                {
+                    (
+                        "node_egress_unavailable",
+                        "节点 SOCKS5 出口连接失败".to_owned(),
+                    )
+                } else {
+                    ("refresh_failed", format!("GPT OAuth 刷新失败: {e}"))
+                };
+                CodexRefreshFailure {
+                    status: 502,
+                    code,
+                    message,
+                    description: None,
+                    revoked: false,
+                }
             })?;
         let status = resp.status().as_u16();
         let raw_text = resp.text().await.unwrap_or_default();
@@ -2160,10 +2175,11 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
         {
             return Ok(raw.to_owned());
         }
-        if is_local_egress_proxy(vm.get("proxy")) {
-            return Ok(String::new());
-        }
-        if let Some(url) = host_proxy_url_for_vm(vm) {
+        if let Some(url) = credential_proxy(vm).map_err(|e| ProxyRefusal {
+            status: e.status,
+            message: e.message,
+            reason: Some(e.code),
+        })? {
             return Ok(url);
         }
         Err(ProxyRefusal {
@@ -2598,7 +2614,7 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
         let effective_px = if !proxy_url.trim().is_empty() {
             Some(proxy_url.trim().to_owned())
         } else {
-            host_proxy_url_for_vm(vm)
+            credential_proxy(vm)?
         };
         let routing_cur = self.routing.current();
         let ua = codex_user_agent_override(&routing_cur);
@@ -2696,7 +2712,6 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
         }
         let mut tokens = parse_codex_import_tokens(body)?;
         if tokens.access_token.is_empty() && !tokens.refresh_token.is_empty() {
-            let direct = is_local_egress_proxy(vm.get("proxy"));
             let effective_px = if !proxy_url.trim().is_empty() {
                 Some(proxy_url.trim().to_owned())
             } else if let Some(raw) = body
@@ -2707,12 +2722,10 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
                 .filter(|s| !s.is_empty())
             {
                 Some(raw.to_owned())
-            } else if direct {
-                None
             } else {
-                host_proxy_url_for_vm(vm)
+                credential_proxy(vm)?
             };
-            if effective_px.is_none() && !direct {
+            if effective_px.is_none() {
                 return Err(CodexCredError::new(
                     400,
                     "proxy_required",
@@ -2720,7 +2733,7 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
                 ));
             }
             let exchanged = self
-                .exchange_codex_refresh_token(&tokens.refresh_token, effective_px.as_deref())
+                .exchange_codex_refresh_token(vm, &tokens.refresh_token, effective_px.as_deref())
                 .await
                 .map_err(|fail| {
                     CodexCredError::new(
@@ -2839,19 +2852,17 @@ impl GatewaySlotCredRuntime {
             ));
         }
 
-        let proxy_url = host_proxy_url_for_vm(vm);
-        let direct = is_local_egress_proxy(vm.get("proxy"));
-        if proxy_url.is_none() && !direct {
+        let Some(proxy_url) = credential_proxy(vm)? else {
             return Err(CodexCredError::new(
                 400,
                 "proxy_required",
                 "GPT 槽未绑定 SOCKS5",
             ));
-        }
+        };
 
         let account = refresh_grant(vm);
         let tokens = match self
-            .exchange_codex_refresh_token(&refresh_tok, proxy_url.as_deref())
+            .exchange_codex_refresh_token(vm, &refresh_tok, Some(&proxy_url))
             .await
         {
             Ok(t) => t,
@@ -2887,9 +2898,18 @@ impl GatewaySlotCredRuntime {
     }
 }
 
+fn credential_proxy(vm: &Value) -> Result<Option<String>, CodexCredError> {
+    if is_local_egress_proxy(vm.get("proxy")) {
+        return local_egress_url(vm).map(Some).map_err(|code| {
+            CodexCredError::new(503, code, "节点 SOCKS5 出口不可用，请检查节点连接")
+        });
+    }
+    Ok(host_proxy_url_for_vm(vm))
+}
+
 pub(crate) fn egress_view_for_vm(vm: &Value) -> EgressView {
     if is_local_egress_proxy(vm.get("proxy")) {
-        return EgressView::Local(Ok(String::new()));
+        return EgressView::Local(local_egress_url(vm).map_err(str::to_owned));
     }
     match host_proxy_url_for_vm(vm) {
         Some(url) => EgressView::Bound(url),
@@ -3883,6 +3903,142 @@ pub(crate) mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn node_local_refresh_uses_the_slots_ssh_channel() {
+        use vm2_cluster::error::SshError;
+        use vm2_cluster::manager::{ClusterManager, ManagerConfig, NoHooks};
+        use vm2_cluster::ssh::session::{BoxFut, BoxIo, ExecChannel, SshSession};
+        use vm2_cluster::ssh::sftp::Sftp;
+
+        struct Node(std::net::SocketAddr);
+        impl SshSession for Node {
+            fn conn_id(&self) -> u64 {
+                1
+            }
+            fn exec(&self, _: &str) -> BoxFut<'_, Result<ExecChannel, SshError>> {
+                unreachable!()
+            }
+            fn streamlocal(&self, _: &str) -> BoxFut<'_, Result<BoxIo, SshError>> {
+                unreachable!()
+            }
+            fn sftp(&self) -> BoxFut<'_, Result<Arc<dyn Sftp>, SshError>> {
+                unreachable!()
+            }
+            fn is_closed(&self) -> bool {
+                false
+            }
+            fn closed(&self) -> BoxFut<'_, ()> {
+                Box::pin(std::future::pending())
+            }
+            fn close(&self) {}
+            fn direct_tcpip(&self, host: &str, port: u16) -> BoxFut<'_, Result<BoxIo, SshError>> {
+                if host == "127.0.0.1" {
+                    return Box::pin(async { Err(SshError::new("channel refused")) });
+                }
+                assert_eq!((host, port), ("oauth.invalid", 80));
+                Box::pin(async move {
+                    Ok(Box::new(tokio::net::TcpStream::connect(self.0).await.unwrap()) as BoxIo)
+                })
+            }
+        }
+
+        let (dir, rt, _) = build_test_runtime(json!({})).await;
+        let (url, server) = spawn_mock_oauth_server(vec![(
+            200,
+            json!({
+                "access_token": make_jwt(&json!({"exp": 4_102_444_800i64})), "expires_in": 3600
+            }),
+        )])
+        .await;
+        let addr = url::Url::parse(&url)
+            .unwrap()
+            .socket_addrs(|| None)
+            .unwrap()[0];
+        let cluster = ClusterManager::new(
+            vm2_cluster::repo::MemoryRepo::new(),
+            ManagerConfig {
+                socket_dir: dir.clone(),
+                public_ip: String::new(),
+            },
+            Arc::new(NoHooks),
+        );
+        cluster.install_test_link("east", Arc::new(Node(addr)), Arc::default());
+        let _egress = crate::cp_wire::refresh_record::NodeEgress::start(&cluster, None)
+            .await
+            .unwrap();
+        let id = "vm-node-ssh";
+        let vm = json!({
+            "id": id, "node_id": "east", "proxy": {"id": "px-local-east"},
+            "codex": {"refresh_token": Uuid::new_v4().to_string()}
+        });
+        seed_codex_vm(&rt, id, vm.clone());
+        let slot = crate::cp_wire::refresh_record::refresh_slot_ref(&dir, id, &vm);
+        let egress = vm2_oauth::worker::resolve_panel_oauth_egress(&slot.egress).unwrap();
+        assert_eq!(egress.egress_mode, "socks");
+        assert!(egress.proxy_required);
+        assert!(rt.require_slot_proxy(&vm, &json!({})).unwrap() == egress.proxy_url);
+        assert!(rt.egress_view(&vm) == slot.egress);
+        let spec = rt
+            .codex_supervisor
+            .build_shared_account_spec(&vm, &json!({}))
+            .unwrap();
+        assert_eq!(spec["proxy_required"], true);
+        assert!(spec["proxy_url"] == egress.proxy_url);
+
+        // The endpoint is directly reachable, but SSH rejects this CONNECT. The single
+        // success response must still be available for the subsequent node-routed POST.
+        rt.set_token_url_override(url);
+        let error = rt.refresh_per_slot(id, &vm).await.unwrap_err();
+        assert_eq!(error.code, "node_egress_unavailable");
+        rt.set_token_url_override("http://oauth.invalid/oauth/token");
+        let result = rt.refresh_per_slot(id, &vm).await.unwrap();
+        assert_eq!(result["refreshed"], true);
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn node_local_refresh_never_falls_back_to_the_controller() {
+        let (dir, rt, _) = build_test_runtime(json!({})).await;
+        let (token_url, server) = spawn_mock_oauth_server(vec![(401, json!({}))]).await;
+        rt.set_token_url_override(token_url);
+        let id = "vm-node-refresh";
+        let mut vm = json!({
+            "id": id, "node_id": "offline", "proxy": {"id": "px-local-offline"},
+            "codex": {"refresh_token": Uuid::new_v4().to_string()}
+        });
+        seed_codex_vm(&rt, id, vm.clone());
+        let error = rt.refresh_per_slot(id, &vm).await.unwrap_err();
+        assert_eq!(error.code, "node_egress_unavailable");
+        let slot = crate::cp_wire::refresh_record::refresh_slot_ref(&dir, id, &vm);
+        assert!(vm2_oauth::worker::resolve_panel_oauth_egress(&slot.egress).is_err());
+        assert!(matches!(rt.egress_view(&vm), EgressView::Local(Err(_))));
+        assert!(
+            rt.codex_supervisor
+                .refresh_shared_account(&vm, &json!({}))
+                .await
+                .is_err_and(|err| err.code == "node_egress_unavailable")
+        );
+
+        // Only the controller-local slot may consume the mock endpoint's single response.
+        vm["node_id"] = Value::Null;
+        vm["proxy"]["id"] = json!("px-local");
+        seed_codex_vm(&rt, id, vm.clone());
+        assert_eq!(
+            rt.refresh_per_slot(id, &vm).await.unwrap_err().code,
+            "refresh_rejected"
+        );
+        assert_eq!(rt.egress_view(&vm), EgressView::Local(Ok(String::new())));
+        vm["node_id"] = json!("offline");
+        vm["proxy"] = json!({"url":"socks5://127.0.0.1:1080"});
+        assert_eq!(
+            rt.egress_view(&vm),
+            EgressView::Bound("socks5h://127.0.0.1:1080".into())
+        );
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

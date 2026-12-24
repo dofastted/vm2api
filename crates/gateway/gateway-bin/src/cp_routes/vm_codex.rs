@@ -150,6 +150,14 @@ pub fn is_local_egress_proxy(proxy: Option<&Value>) -> bool {
     scheme == "local" || host == "local"
 }
 
+pub(crate) fn node_credential_proxy(vm: &Value) -> Result<Option<String>, &'static str> {
+    if !is_local_egress_proxy(vm.get("proxy")) {
+        return Ok(None);
+    }
+    let url = crate::cp_wire::refresh_record::local_egress_url(vm)?;
+    Ok((!url.is_empty()).then_some(url))
+}
+
 fn format_https_proxy(
     host: &str,
     port: &JsValue,
@@ -784,10 +792,11 @@ async fn refresh_codex_slot_tokens_per_slot(
     } else {
         refresh_token
     };
+    let node_proxy = node_credential_proxy(&current.vm).map_err(|code| (code.to_owned(), 503))?;
     let outcome = refresh_codex_access_token_at(
         refresher.token_url(),
         effective_refresh,
-        proxy_url,
+        node_proxy.as_deref().or(proxy_url),
         user_agent,
     )
     .await?;

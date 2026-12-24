@@ -62,6 +62,7 @@ pub struct SlotPlane {
     pub proxies: Arc<ProxyService>,
     pub lifecycle: Arc<SlotLifecycle>,
     pub cluster: Arc<vm2_cluster::manager::ClusterManager>,
+    _node_egress: Option<Arc<super::refresh_record::NodeEgress>>,
     /// The one node-image job table (also answers node edit's `build_running`).
     pub images: Arc<vm2_cluster::node_images::SlotImageJobs>,
     /// `manager.localStatus` for the cluster routes.
@@ -1270,6 +1271,18 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
     let _ = runtime.refresh.set(refresh.clone());
     let _ = i.lifecycle_flusher;
     let _ = node_hooks.lifecycle.set(lifecycle.clone());
+    let node_egress = match super::refresh_record::NodeEgress::start(
+        &cluster,
+        env.get("KIN_NODE_EGRESS_SOCKS_MAX_CONNECTIONS"),
+    )
+    .await
+    {
+        Ok(egress) => Some(egress),
+        Err(e) => {
+            tracing::warn!(error = %e, "[slots] node credential SOCKS unavailable");
+            None
+        }
+    };
     Ok(SlotPlane {
         project_root,
         vm_store,
@@ -1279,6 +1292,7 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         proxies,
         lifecycle,
         cluster,
+        _node_egress: node_egress,
         images,
         local_status,
         allow_tcg,
