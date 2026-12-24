@@ -1,10 +1,6 @@
 import type { PersonaPreset } from '@/types/panel-routing'
 import type { SystemPreviewBlock } from '@/lib/persona-template'
 
-export type RenderedPreviewBlock = SystemPreviewBlock & {
-  region: 'system' | 'messages · role=system' | 'messages · 首条 user'
-}
-
 /** 0注入模式禁用 JSON 原始内容加载与展示。 */
 export function canShowRawJson(mode: string): boolean {
   return mode !== 'zero'
@@ -21,7 +17,7 @@ export function resolveRawJsonOpen(
 /** 仅在用户显式点击「加载 JSON 原始内容」时惰性构造出站 JSON 预览。 */
 export function buildAnthropicRawJsonPayload(
   preset: PersonaPreset,
-  rendered: readonly RenderedPreviewBlock[]
+  rendered: readonly SystemPreviewBlock[]
 ) {
   const system = rendered
     .filter((block) => block.region === 'system')
