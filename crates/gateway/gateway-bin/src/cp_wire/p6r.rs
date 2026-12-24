@@ -2460,7 +2460,11 @@ impl P6Runtime {
 
         let sub_profile = stats.get("subscription_profile").filter(|v| v.is_object());
         let saved_subscription = match sub_profile {
-            Some(p) => probe_host.persist_subscription_profile(vm_id, p).await,
+            Some(p) => {
+                probe_host
+                    .persist_subscription_profile(vm_id, p, false)
+                    .await
+            }
             None => None,
         };
 
@@ -2478,7 +2482,9 @@ impl P6Runtime {
                 });
                 if has_both {
                     if let Some(p) = sub_profile {
-                        let _ = probe_host.persist_subscription_profile(vm_id, p).await;
+                        let _ = probe_host
+                            .persist_subscription_profile(vm_id, p, false)
+                            .await;
                     }
                 }
             }

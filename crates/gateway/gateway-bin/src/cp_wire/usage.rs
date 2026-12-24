@@ -460,7 +460,7 @@ impl ProbeHostImpl {
         exec.exec
             .run(id, move || async move {
                 let mut out = None;
-                let _ = lc.deps.store.patch(&id2, |r| {
+                let written = lc.deps.store.patch(&id2, |r| {
                     let mut v = vm2_slot::json_bridge::to_serde(
                         &vm2_slot::jscompat_local::json::JsValue::Object(r.clone()),
                     );
@@ -475,6 +475,10 @@ impl ProbeHostImpl {
                     out = Some(v);
                     vm2_slot::vm_file::Patch::Mutated
                 });
+                if written.is_err() {
+                    tracing::warn!(vm = %id2, "could not persist usage probe state");
+                    return None;
+                }
                 out
             })
             .await
@@ -754,19 +758,33 @@ impl ProbeHost for ProbeHostImpl {
         }
     }
 
-    async fn persist_subscription_profile(&self, id: &str, profile: &Value) -> Option<Value> {
+    async fn persist_subscription_profile(
+        &self,
+        id: &str,
+        profile: &Value,
+        verified_usage: bool,
+    ) -> Option<Value> {
         let p = profile.clone();
         let saved = Arc::new(parking_lot::Mutex::new(None));
         let s2 = saved.clone();
         self.patch_record(id, move |vm| {
-            let Some(next) = vm2_oauth::probe_host::subscription_profile_update(vm, &p) else {
+            let changed = vm["claude"]["subscription_type"] != p["subscription_type"]
+                || vm["claude"]["rate_limit_tier"] != p["rate_limit_tier"];
+            let parked = !vm["unschedulable"].is_null();
+            let Some(next) =
+                vm2_oauth::probe_host::subscription_profile_update(vm, &p, verified_usage)
+            else {
                 return false;
             };
-            *s2.lock() = Some(next);
+            *s2.lock() = Some((next, changed || (parked && vm["unschedulable"].is_null())));
             true
         })
-        .await;
-        saved.lock().take()
+        .await?;
+        let (next, resync) = saved.lock().take()?;
+        if resync {
+            (self.rt.on_resync)("oauth_subscription");
+        }
+        Some(next)
     }
 
     async fn persist_subscription(

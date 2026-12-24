@@ -11,7 +11,8 @@ const NOW: i64 = 1_800_000_000_000;
 
 #[derive(Default)]
 struct FakeHost {
-    vms: HashMap<String, Value>,
+    vms: Mutex<HashMap<String, Value>>,
+    account: Mutex<Option<Value>>,
     codex_quota: Mutex<Option<Value>>,
     codex_calls: AtomicUsize,
     refresh_calls: AtomicUsize,
@@ -22,10 +23,11 @@ struct FakeHost {
 impl FakeHost {
     fn with(vms: &[Value]) -> Self {
         Self {
-            vms: vms
-                .iter()
-                .map(|v| (v["id"].as_str().unwrap().to_owned(), v.clone()))
-                .collect(),
+            vms: Mutex::new(
+                vms.iter()
+                    .map(|v| (v["id"].as_str().unwrap().to_owned(), v.clone()))
+                    .collect(),
+            ),
             ..Default::default()
         }
     }
@@ -34,10 +36,13 @@ impl FakeHost {
 #[async_trait]
 impl ProbeHost for FakeHost {
     fn vm(&self, id: &str) -> Option<Value> {
-        self.vms.get(id).cloned()
+        self.vms.lock().get(id).cloned()
     }
     fn account(&self, _id: &str) -> Option<Value> {
-        Some(json!({ "unified": {} }))
+        self.account
+            .lock()
+            .clone()
+            .or_else(|| Some(json!({ "unified": {} })))
     }
     fn ensure_account(&self, _: &str, _: &str, _: Option<&str>, _: Option<&Value>, _: &Value) {
         if self.panic_on_ensure.load(Ordering::SeqCst) {
@@ -61,7 +66,9 @@ impl ProbeHost for FakeHost {
         None
     }
     fn set_account_tier(&self, _: &str, _: &str, _: &str) {}
-    fn save_account(&self, _: &Value) {}
+    fn save_account(&self, row: &Value) {
+        *self.account.lock() = Some(row.clone());
+    }
     fn quota_config(&self) -> Value {
         json!({})
     }
@@ -85,17 +92,30 @@ impl ProbeHost for FakeHost {
     async fn mark_refresh_error(&self, _: &str, _: Value) {
         panic!("unexpected credential park")
     }
-    async fn persist_subscription_profile(&self, _: &str, _: &Value) -> Option<Value> {
-        None
+    async fn persist_subscription_profile(
+        &self,
+        id: &str,
+        profile: &Value,
+        verified_usage: bool,
+    ) -> Option<Value> {
+        crate::probe_host::subscription_profile_update(
+            self.vms.lock().get_mut(id)?,
+            profile,
+            verified_usage,
+        )
     }
     async fn persist_subscription(
         &self,
-        _: &str,
-        _: &Value,
-        _: Option<&str>,
-        _: Option<&str>,
+        id: &str,
+        profile: &Value,
+        account_uuid: Option<&str>,
+        org_uuid: Option<&str>,
     ) -> Option<Value> {
-        None
+        let mut vms = self.vms.lock();
+        let vm = vms.get_mut(id)?;
+        let (matched, _) =
+            crate::probe_host::subscription_update(vm, profile, account_uuid, org_uuid);
+        matched.then(|| vm.clone())
     }
     async fn persist_account_tier(&self, _: &str, _: &str, _: &str) {}
     fn sync_slot_metadata(&self, _: &str, _: &str) {}
@@ -161,7 +181,13 @@ impl UsagePorts for FakePorts {
             "via": "go-worker",
         })
     }
-    async fn slot_oauth(&self, _: &ProbeExec, _: &str, _: u64) -> Value {
+    async fn slot_oauth(&self, exec: &ProbeExec, op: &str, _: u64) -> Value {
+        if op == "profile" && exec.vm["claude"]["org_uuid"].is_string() {
+            return json!({"ok":true,"status":200,"body":{
+                "account":{"uuid":"acct-cl","has_claude_max":true},
+                "organization":{"uuid":"org-cl","rate_limit_tier":"default_claude_max_5x"}
+            }});
+        }
         json!({ "ok": false, "status": 0, "body": { "error": { "code": "unavailable" } } })
     }
     fn fable_hop_available(&self, _: &ProbeExec) -> bool {
@@ -191,6 +217,207 @@ fn claude_vm() -> Value {
         "credential_mode": "oauth",
         "claude": { "has_access": true, "has_refresh": true, "account_uuid": "acct-cl" },
     })
+}
+
+fn restarted_claude() -> Value {
+    let mut vm = claude_vm();
+    vm["status"] = json!("running");
+    vm["schedulable"] = json!(true);
+    vm["claude"]["org_uuid"] = json!("org-cl");
+    vm["claude"]["subscription_type"] = json!("free");
+    vm["claude"]["rate_limit_tier"] = json!("default_claude_ai");
+    vm["auto_stop"] = json!({
+        "state":"completed", "reason":"organization_disabled",
+        "detected_at": js::iso_from_ms(NOW-3_700_000), "due_at": js::iso_from_ms(NOW-100_000),
+        "stopped_at": js::iso_from_ms(NOW-90_000)
+    });
+    vm
+}
+
+#[tokio::test]
+async fn active_usage_reconciles_the_verified_plan_and_completed_stop() {
+    let vm = restarted_claude();
+    let host = Arc::new(FakeHost::with(std::slice::from_ref(&vm)));
+    let result = Arc::new(ActiveUsageQuery::default())
+        .query(
+            host.clone(),
+            Arc::new(FakePorts),
+            cache(),
+            "/p",
+            Some(&vm),
+            false,
+        )
+        .await;
+    assert_eq!(result["status"], 200);
+    let saved = host.vm("vm-cl").unwrap();
+    assert_eq!(
+        saved["claude"]["subscription_profile"]["subscription_type"],
+        "max"
+    );
+    assert_eq!(saved["claude"]["subscription_type"], "max");
+    assert_eq!(saved["claude"]["rate_limit_tier"], "default_claude_max_5x");
+    assert_eq!(saved["claude"]["account_tier"], "max");
+    assert!(saved.get("auto_stop").is_none());
+    assert_eq!(
+        host.account("acct-cl").unwrap()["unified"]["last_probe_check"]["ok"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn a_different_organization_cannot_restore_or_reclassify_the_slot() {
+    let mut vm = restarted_claude();
+    vm["claude"]["org_uuid"] = json!("other-org");
+    let host = Arc::new(FakeHost::with(std::slice::from_ref(&vm)));
+    let result = build_probe_one(&*host, &FakePorts, &cache(), "vm-cl", true, true).await;
+    assert_eq!(result["status"], 409);
+    let active = Arc::new(ActiveUsageQuery::default())
+        .query(
+            host.clone(),
+            Arc::new(FakePorts),
+            cache(),
+            "/p",
+            Some(&vm),
+            false,
+        )
+        .await;
+    assert_eq!(active["status"], 409);
+    assert_eq!(host.vm("vm-cl").unwrap(), vm);
+}
+
+#[tokio::test]
+async fn recovery_requires_a_fresh_complete_reading_for_the_same_organization() {
+    let vm = restarted_claude();
+    let result = probe_account(
+        &FakePorts,
+        &FakeHost::default().exec(&vm),
+        false,
+        None,
+        None,
+    )
+    .await;
+    for (field, value) in [
+        ("/usage_status", json!(403)),
+        ("/ok", json!(false)),
+        ("/limits_present", json!(false)),
+        ("/rate_limited", json!(true)),
+        ("/usage_scope_missing", json!(true)),
+        ("/source", json!(PASSIVE_HEADER_SOURCE)),
+        (
+            "/subscription_profile/account_uuid",
+            json!("another-account"),
+        ),
+        ("/subscription_profile/org_uuid", json!("another-org")),
+        ("/subscription_profile/observed_at", json!(NOW - 1)),
+        ("/subscription_profile/observed_at", json!(NOW + 1)),
+    ] {
+        let mut reading = result.clone();
+        *reading.pointer_mut(field).unwrap() = value;
+        let host = FakeHost::with(std::slice::from_ref(&vm));
+        persist_probe_profile(&host, &vm, "vm-cl", &reading, NOW).await;
+        let saved = host.vm("vm-cl").unwrap();
+        assert_eq!(saved["auto_stop"], vm["auto_stop"], "{field}");
+        if field.ends_with("uuid") {
+            assert_eq!(saved, vm, "{field}");
+        }
+    }
+}
+
+#[test]
+fn subscription_reconciliation_preserves_newer_failures_and_unrelated_state() {
+    use crate::probe_host::{subscription_profile_update, subscription_update};
+    let profile = json!({
+        "account_uuid":"acct-cl", "org_uuid":"org-cl", "observed_at": NOW,
+        "subscription_type":"max", "rate_limit_tier":"default_claude_max_5x"
+    });
+    for (field, value) in [
+        ("status", json!("stopped")),
+        ("revoked_at", json!(js::iso_from_ms(NOW - 500))),
+        (
+            "unschedulable",
+            json!({"reason":"organization_disabled", "at":js::iso_from_ms(NOW)}),
+        ),
+        (
+            "unschedulable",
+            json!({"reason":"oauth_revoked", "at":js::iso_from_ms(NOW-1)}),
+        ),
+        (
+            "auto_stop",
+            json!({"reason":"oauth_revoked","state":"completed","stopped_at":js::iso_from_ms(NOW-1)}),
+        ),
+        (
+            "auto_stop",
+            json!({"reason":"organization_disabled","state":"completed","stopped_at":js::iso_from_ms(NOW+1)}),
+        ),
+    ] {
+        let mut vm = restarted_claude();
+        vm[field] = value;
+        let original = vm.clone();
+        subscription_profile_update(&mut vm, &profile, true).unwrap();
+        for key in ["status", "revoked_at", "unschedulable", "auto_stop"] {
+            assert_eq!(vm[key], original[key], "{field}: {key}");
+        }
+    }
+    let mut vm = restarted_claude();
+    subscription_profile_update(&mut vm, &profile, false).unwrap();
+    assert_eq!(vm["auto_stop"]["state"], "completed");
+    let mut stale = profile.clone();
+    stale["observed_at"] = json!(NOW - 1);
+    stale["subscription_type"] = json!("free");
+    stale["rate_limit_tier"] = json!("default_claude_ai");
+    assert!(subscription_profile_update(&mut vm, &stale, true).is_none());
+    subscription_update(&mut vm, &stale, None, None);
+    assert_eq!(vm["claude"]["subscription_type"], "max");
+    assert_eq!(vm["auto_stop"]["state"], "completed");
+    vm["claude"]["refreshed_at"] = json!(js::iso_from_ms(NOW + 100));
+    let mut late = profile;
+    late["observed_at"] = json!(NOW + 50);
+    assert!(subscription_profile_update(&mut vm, &late, true).is_none());
+    assert_eq!(vm["auto_stop"]["state"], "completed");
+}
+
+#[test]
+fn monitor_rechecks_restarted_organization_without_bypassing_backoff() {
+    use crate::usage_monitor::{is_usage_probe_due, is_usage_probe_target};
+    let mut vm = restarted_claude();
+    vm["proxy"] = json!({"id":"px-local"});
+    vm["unschedulable"] =
+        json!({"reason":"organization_disabled", "at":js::iso_from_ms(NOW-99_000)});
+    let mut account = json!({"last_probe":{"at":js::iso_from_ms(NOW-100_000)},"unified":{}});
+    let due = |account: &Value| is_usage_probe_due(account, NOW as f64, None, false, Some(&vm));
+    assert!(is_usage_probe_target(&vm, false));
+    assert_eq!(due(&account), (true, "organization_recheck"));
+    account["unified"]["usage_rate_limited_until"] = json!(js::iso_from_ms(NOW + 30_000));
+    assert_eq!(due(&account), (false, "usage_backoff"));
+    vm["status"] = json!("stopped");
+    assert!(!is_usage_probe_target(&vm, false));
+    vm["status"] = json!("running");
+    vm["auto_stop"]["state"] = json!("pending");
+    assert!(!is_usage_probe_target(&vm, false));
+}
+
+#[tokio::test]
+async fn renewed_organization_clears_only_its_own_park_on_live_probe() {
+    let mut vm = restarted_claude();
+    vm["schedulable"] = json!(false);
+    vm["unschedulable"] =
+        json!({"reason":"organization_disabled","at":js::iso_from_ms(NOW-3_700_000)});
+    for (manual, hold) in [(true, false), (false, false), (false, true)] {
+        vm["schedule_off"] = json!(manual);
+        if hold {
+            vm["schedule_hold"] = json!({"reason":"maintenance"});
+        }
+        let host = FakeHost::with(std::slice::from_ref(&vm));
+        let result = build_probe_one(&host, &FakePorts, &cache(), "vm-cl", true, true).await;
+        assert_eq!(result["data"]["ok"], true);
+        let saved = host.vm("vm-cl").unwrap();
+        assert!(saved.get("auto_stop").is_none());
+        assert!(saved.get("unschedulable").is_none());
+        assert_eq!(saved["status"], "running");
+        assert_eq!(saved["schedulable"], !manual && !hold);
+        assert_eq!(saved["schedule_off"], manual);
+        assert_eq!(saved["schedule_hold"], vm["schedule_hold"]);
+    }
 }
 
 #[tokio::test]

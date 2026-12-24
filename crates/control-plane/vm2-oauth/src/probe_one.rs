@@ -77,7 +77,12 @@ pub trait ProbeHost: Send + Sync {
     async fn force_refresh(&self, vm: &Value) -> Value;
     async fn mark_refresh_error(&self, id: &str, result: Value);
     /// `persistVmSubscriptionProfile(project, id, profile)` → saved.
-    async fn persist_subscription_profile(&self, id: &str, profile: &Value) -> Option<Value>;
+    async fn persist_subscription_profile(
+        &self,
+        id: &str,
+        profile: &Value,
+        verified_usage: bool,
+    ) -> Option<Value>;
     /// `persistVmSubscription(project, id, profile, { accountUuid, orgUuid })` → the updated record.
     async fn persist_subscription(
         &self,
@@ -238,6 +243,49 @@ fn is_setup_token_mode(m: &str) -> bool {
 /// `vmHasClaudeCredential(vm)` = `hasCredentialPresence(vm.claude)`.
 fn has_claude_credential(vm: &Value) -> bool {
     crate::monitor::has_credential_presence(vm.get("claude"))
+}
+
+fn same_probe_binding(host: &dyn ProbeHost, id: &str, original: &Value, result: &Value) -> bool {
+    let Some(current) = host.vm(id) else {
+        return false;
+    };
+    if current["created_at"] != original["created_at"] || host.is_codex_vm(&current) {
+        return false;
+    }
+    ["account_uuid", "org_uuid"].iter().all(|key| {
+        let stored = &current["claude"][*key];
+        let reported = &result["subscription_profile"][*key];
+        stored == &original["claude"][*key]
+            && (!truthy(Some(stored)) || !truthy(Some(reported)) || stored == reported)
+    })
+}
+
+async fn persist_probe_profile(
+    host: &dyn ProbeHost,
+    vm: &Value,
+    id: &str,
+    result: &Value,
+    started: i64,
+) -> Option<Value> {
+    let profile = result
+        .get("subscription_profile")
+        .filter(|value| value.is_object())?;
+    let observed = profile["observed_at"].as_i64()?;
+    if observed > host.now_ms() {
+        return None;
+    }
+    let verified_usage = observed >= started
+        && result["source"] == "official-cc-usage"
+        && result["ok"] == true
+        && result["usage_status"].as_f64() == Some(200.0)
+        && result["limits_present"] == true
+        && !is_official_usage_rate_limited(result)
+        && !truthy(result.get("usage_scope_missing"))
+        && ["account_uuid", "org_uuid"]
+            .iter()
+            .all(|key| profile[*key] == vm["claude"][*key]);
+    host.persist_subscription_profile(id, profile, verified_usage)
+        .await
 }
 
 /// Access rejection can race credential rotation, even when the message says revoked.
@@ -502,7 +550,8 @@ pub async fn build_probe_one(
             quota_view.insert(k.clone(), v.clone());
         }
     }
-    let now = host.now_ms() as f64;
+    let started = host.now_ms();
+    let now = started as f64;
     let include_fable = should_probe_fable(
         &fable_in,
         &Value::Object(quota_view),
@@ -615,6 +664,14 @@ pub async fn build_probe_one(
         }
     }
     let result = fetched.result.clone();
+    if !skip_hop && !same_probe_binding(host, id, &vm, &result) {
+        return fail(
+            409,
+            "conflict_error",
+            "account_changed",
+            "账号或组织已变更，请重新探测",
+        );
+    }
     let org_disabled = host.org_disabled(&result);
     if org_disabled {
         let msg = js::or(&[
@@ -681,11 +738,7 @@ pub async fn build_probe_one(
         .get("subscription_profile")
         .cloned()
         .unwrap_or(Value::Null);
-    let saved_sub = if subscription.is_null() {
-        None
-    } else {
-        host.persist_subscription_profile(id, &subscription).await
-    };
+    let saved_sub = persist_probe_profile(host, &vm, id, &result, started).await;
     let binding = truthy(js::get(Some(&subscription), "account_uuid"))
         && truthy(js::get(Some(&subscription), "org_uuid"));
     let can_persist = !binding || saved_sub.is_some();
@@ -713,7 +766,8 @@ pub async fn build_probe_one(
             && truthy(js::get(uc, "org_uuid"))
             && !subscription.is_null()
         {
-            host.persist_subscription_profile(id, &subscription).await;
+            host.persist_subscription_profile(id, &subscription, false)
+                .await;
         }
         let discovered = s(js::get(uc, "email")).or_else(|| s(result.get("email")));
         let resolved = s(js::get(uc, "account_uuid"))
@@ -794,9 +848,11 @@ pub async fn build_probe_one(
     let mut persisted: Option<String> = None;
     if let Some(p) = &profile {
         let t = js::str_or_empty(p.get("account_tier"));
-        host.set_account_tier(&account_id, &t, "profile");
-        host.persist_account_tier(id, &t, "profile").await;
-        persisted = Some(t);
+        if can_persist {
+            host.set_account_tier(&account_id, &t, "profile");
+            host.persist_account_tier(id, &t, "profile").await;
+            persisted = Some(t);
+        }
     } else if complete && (result_tier == "pro" || result_tier == "max") {
         let t = host.guard_usage_tier(&result_tier, rate_limit_tier.as_deref());
         host.set_account_tier(&account_id, &t, "usage");
@@ -816,7 +872,7 @@ pub async fn build_probe_one(
         let cur = host.vm(id).unwrap_or_else(|| vm.clone());
         synced = host.sync_tier_concurrency(&cur, id, t);
     }
-    let vm_view = if refreshable || org_disabled || synced {
+    let vm_view = if refreshable || org_disabled || synced || saved_sub.is_some() {
         host.vm(id).unwrap_or_else(|| vm.clone())
     } else {
         vm.clone()
@@ -917,8 +973,23 @@ pub async fn build_probe_one(
         "usage_scope_missing": result.get("usage_scope_missing") == Some(&Value::Bool(true)),
         "credential_scope_required": or_null(result.get("credential_scope_required")),
     });
-    // Display metadata separate from the authoritative probe (`last_probe_check`).
-    if let Some(mut checked) = host.account(&account_id) {
+    save_probe_check(host, &account_id, &data);
+    json!({ "ok": true, "data": data })
+}
+
+fn save_probe_check(host: &dyn ProbeHost, account_id: &str, data: &Value) {
+    if let Some(mut checked) = host.account(account_id) {
+        if let Some(previous) = checked
+            .pointer("/unified/last_probe_check/at")
+            .and_then(Value::as_str)
+            .and_then(js::date_parse)
+            && data["probed_at"]
+                .as_str()
+                .and_then(js::date_parse)
+                .is_none_or(|at| at < previous)
+        {
+            return;
+        }
         if !checked.get("unified").is_some_and(Value::is_object) {
             checked["unified"] = json!({});
         }
@@ -940,7 +1011,6 @@ pub async fn build_probe_one(
         });
         host.save_account(&checked);
     }
-    json!({ "ok": true, "data": data })
 }
 
 /// `buildProbeAll({ hop, force })`: one `buildProbeOne` per slot in list order.
@@ -1131,9 +1201,10 @@ async fn run_active(
     let started = host.now_ms();
     let gens = host.reset_generations(account_id);
     let result = crate::usage_probe::probe_vm_usage(ports, &exec, false, 30_000, None).await;
-    if let Some(p) = result.get("subscription_profile").filter(|p| !p.is_null()) {
-        host.persist_subscription_profile(id, p).await;
+    if !same_probe_binding(host, id, vm, &result) {
+        return answer(409, "account_changed", "账号或组织已变更，请重新查询");
     }
+    let saved = persist_probe_profile(host, vm, id, &result, started).await;
     if is_official_usage_rate_limited(&result) {
         host.ingest_active(account_id, &result, started, &gens, false, false);
         return answer(429, "usage_rate_limited", "官方额度查询限流，请稍后重试");
@@ -1160,6 +1231,9 @@ async fn run_active(
             "can_force_reconcile": false, "settle_remaining_ms": 0,
         })
     });
+    if saved.is_some() {
+        save_probe_check(host, account_id, &result);
+    }
     cache.clear(Some(account_id));
     let mut data = Map::new();
     data.insert("vm_id".into(), json!(id));
