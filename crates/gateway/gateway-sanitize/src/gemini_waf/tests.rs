@@ -1,3 +1,4 @@
+use super::placement::compute_pool_operator_directive_mask;
 use super::*;
 use gateway_ir::{
     ClientOrigin, DirectiveRole, FlatToolDef, NormalizedFlatRequest, RoutingFacts, TargetChannel,

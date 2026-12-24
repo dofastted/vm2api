@@ -1333,23 +1333,6 @@ fn has_codex_responses_lite_header(
     .is_some_and(|v| v.eq_ignore_ascii_case("true"))
 }
 
-pub fn build_codex_kernel_headers_for_slot(
-    inbound_headers: &HeaderMap,
-    extra_fields: &BTreeMap<String, Value>,
-    payload: &CodexOAuthPayload,
-    session: &CodexKernelSession,
-    slot_ctx: Option<&SlotContext>,
-) -> BTreeMap<String, String> {
-    build_codex_kernel_headers_for_slot_with_proto(
-        inbound_headers,
-        extra_fields,
-        payload,
-        session,
-        slot_ctx,
-        WireProtocol::OpenAiResponses,
-    )
-}
-
 pub fn build_codex_kernel_headers_for_slot_with_proto(
     inbound_headers: &HeaderMap,
     extra_fields: &BTreeMap<String, Value>,

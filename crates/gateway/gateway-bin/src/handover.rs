@@ -1127,16 +1127,6 @@ impl HandoverCoordinator {
     /// Post-drain shutdown finalizer called after in-flight streams and background jobs have stopped:
     /// stop `LoadWriter` (removing `handover-load.json`) & `LoadReader` -> drain Billing -> drain
     /// `LogSink` (including Redis `live:inflight`) -> flush observability -> durably persist `DirtyDeltaRing` -> release `FD=9` flock.
-    pub async fn finalize_sigterm(
-        &self,
-        log_sink: Option<&Arc<dyn LogSink>>,
-        billing_auth: Option<&Arc<GatewayAuthStore>>,
-        engine: Option<&Arc<SchedulerEngine>>,
-    ) {
-        self.finalize_sigterm_with_persistence(log_sink, billing_auth, engine, None, None)
-            .await;
-    }
-
     pub async fn finalize_sigterm_with_persistence(
         &self,
         log_sink: Option<&Arc<dyn LogSink>>,

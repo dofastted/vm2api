@@ -7,7 +7,7 @@ use crate::crypto_util::{
 use parking_lot::Mutex;
 use regex::Regex;
 use serde_json::{Map, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::Write as _;
 use std::sync::LazyLock;
 
@@ -38,16 +38,6 @@ static FALLBACK_TOOLU_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub const USE_BLOCK_TYPES: &[&str] = &["tool_use", "server_tool_use", "mcp_tool_use"];
-pub const RESULT_BLOCK_TYPES: &[&str] = &[
-    "tool_result",
-    "mcp_tool_result",
-    "web_search_tool_result",
-    "code_execution_tool_result",
-    "bash_code_execution_tool_result",
-    "text_editor_code_execution_tool_result",
-    "advisor_tool_result",
-];
-
 #[inline]
 fn base62_digit(b: u8) -> Option<u8> {
     match b {
@@ -393,13 +383,6 @@ fn parse_fallback_tool_id(raw_id: &str) -> Option<FallbackParsed<'_>> {
     })
 }
 
-pub fn is_permutable_tool_id(raw_id: &str) -> bool {
-    if raw_id.is_empty() || raw_id.len() > 160 {
-        return false;
-    }
-    STANDARD_TOOLU_RE.is_match(raw_id) || parse_fallback_tool_id(raw_id).is_some()
-}
-
 fn transform_tool_use_id(key: &[u8; 32], raw_id: &str, encrypt: bool) -> String {
     if raw_id.is_empty() {
         return String::new();
@@ -649,46 +632,6 @@ pub fn rewrite_safeguard_tool_ids_in_place(
         .and_then(Value::as_array_mut)
     {
         changed |= rewrite_safeguard_results_in_place(results, key, encrypt);
-    }
-    changed
-}
-
-fn rewrite_content_blocks_in_place(blocks: &mut [Value], key: &[u8; 32], encrypt: bool) -> bool {
-    let mut changed = false;
-    for block in blocks.iter_mut() {
-        let Some(obj) = block.as_object_mut() else {
-            continue;
-        };
-        let ty = obj.get("type").and_then(Value::as_str).unwrap_or("");
-        if ty == "thinking" || ty == "redacted_thinking" {
-            continue;
-        }
-        if is_tool_use_block_type(ty) {
-            if let Some(id) = obj.get("id").and_then(Value::as_str) {
-                let mapped = transform_tool_use_id(key, id, encrypt);
-                if mapped != id {
-                    obj.insert("id".to_owned(), Value::String(mapped));
-                    changed = true;
-                }
-            }
-        }
-        if let Some(tuid) = obj.get("tool_use_id").and_then(Value::as_str) {
-            let mapped = transform_tool_use_id(key, tuid, encrypt);
-            if mapped != tuid {
-                obj.insert("tool_use_id".to_owned(), Value::String(mapped));
-                changed = true;
-            }
-        }
-        if let Some(puid) = obj.get("parent_tool_use_id").and_then(Value::as_str) {
-            let mapped = transform_tool_use_id(key, puid, encrypt);
-            if mapped != puid {
-                obj.insert("parent_tool_use_id".to_owned(), Value::String(mapped));
-                changed = true;
-            }
-        }
-        if let Some(nested) = obj.get_mut("content").and_then(Value::as_array_mut) {
-            changed |= rewrite_content_blocks_in_place(nested, key, encrypt);
-        }
     }
     changed
 }

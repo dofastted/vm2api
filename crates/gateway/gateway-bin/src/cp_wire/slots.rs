@@ -28,7 +28,7 @@ use std::sync::Arc;
 use vm2_core::EnvMap;
 use vm2_core::role::RoleCell;
 use vm2_panel::handlers::proxies::{
-    EgressRunner, NodeList, PgProxyPersistence, ProxyNet, ProxyService, SharedSlots,
+    EgressRunner, NodeList, PgProxyPersistence, ProxyService, SharedSlots,
 };
 use vm2_slot::docker_engine::{Engine, UnixConnector};
 use vm2_slot::exit_control::{BootKind, ControlError, ExitAudit, SlotRecords};
@@ -694,10 +694,6 @@ impl HostEgress {
         })
         .await;
     }
-}
-
-fn unwired_net() -> Value {
-    json!({ "ok": false, "error": "proxy_probe_unwired" })
 }
 
 /// Cluster nodes for the proxy views, from the manager's repository snapshot.

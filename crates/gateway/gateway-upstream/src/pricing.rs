@@ -4,7 +4,7 @@
 
 use crate::error::parse_rfc3339_ms;
 use arc_swap::ArcSwap;
-use gateway_proto::{CacheTtl, TokenUsage};
+use gateway_proto::CacheTtl;
 use gateway_store::{ApiKeyAuthRecord, WindowQuotaState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};

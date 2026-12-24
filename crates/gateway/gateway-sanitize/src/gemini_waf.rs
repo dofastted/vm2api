@@ -60,10 +60,7 @@ pub use placement::validate_re2_safe_pattern;
 pub use post::register_gemini_wire_tool_names;
 
 #[cfg(test)]
-use placement::{
-    compute_pool_operator_directive_mask, is_attached_system_prompt_envelope,
-    resolve_effective_placement,
-};
+use placement::{is_attached_system_prompt_envelope, resolve_effective_placement};
 #[cfg(test)]
 use waf_v2::{clean_tool_output_billing_leaks, is_technical_cursor_term};
 

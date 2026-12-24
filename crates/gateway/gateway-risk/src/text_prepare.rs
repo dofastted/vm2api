@@ -22,8 +22,6 @@ const MAX_RUN: usize = 64 * 1024;
 const MAX_DECODED: usize = 64 * 1024;
 const MAX_SEGMENTS: usize = 8;
 const MAX_PASSES: usize = 3;
-const STATE_OMIT_MARKER: &str = "\n...[omitted]...\n";
-
 /// Normalize text matching `src/lib/core/distill-detect.mjs` (`normalizeText`):
 /// lowercase, collapse whitespace runs to a single space, collapse `\<space>` to `\`, and trim.
 pub fn normalize_text(input: &str) -> String {

@@ -18,10 +18,9 @@ use crate::google_ai_plan::store::{GoogleAiPlanStore, normalize_proxy_url};
 use bytes::Bytes;
 use dashmap::DashMap;
 use gateway_platform::google_interactions::{
-    ClassifiedGoogleInteractionsError, GoogleAiPlanConfig, GoogleAiPlanModelSpec,
-    GoogleInteractionsPayload, GoogleInteractionsUpstreamEventDecoder,
-    clamp_google_ai_plan_thinking_level, classify_google_interactions_error,
-    resolve_google_ai_plan_model, rewrite_native_interactions_request,
+    ClassifiedGoogleInteractionsError, GoogleAiPlanConfig, GoogleInteractionsPayload,
+    GoogleInteractionsUpstreamEventDecoder, clamp_google_ai_plan_thinking_level,
+    classify_google_interactions_error, resolve_google_ai_plan_model,
 };
 use gateway_platform::{OutboundRequest, UpstreamEventDecoder};
 use gateway_store::FleetSnapshotStore;
@@ -172,28 +171,6 @@ impl GoogleAiPlanClient {
             proxy_override,
             first_byte_timeout,
             stream_idle_timeout,
-        )
-        .await
-    }
-
-    /// Dispatches an already-validated and rewritten native Google Interactions JSON payload
-    /// without parsing or rewriting the request body a second time.
-    pub async fn dispatch_prewritten_native_interactions(
-        &self,
-        env_id: &str,
-        model_id: &str,
-        rewritten_body: Bytes,
-        config_override: Option<&GoogleAiPlanConfig>,
-        proxy_override: Option<&str>,
-    ) -> Result<GoogleInteractionsHttpResponse, GatewayError> {
-        self.dispatch_prewritten_native_interactions_with_timeouts(
-            env_id,
-            model_id,
-            rewritten_body,
-            config_override,
-            proxy_override,
-            None,
-            None,
         )
         .await
     }

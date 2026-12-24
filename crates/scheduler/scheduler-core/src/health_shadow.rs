@@ -15,7 +15,7 @@ use credential_health::{
     Axis, Channel, CredentialState, Evidence, HealthState, Observation, PersistedHealthSlot,
     Platform, ReasonCode, Schedulability, Scope, Signal, Source, Verdict, apply,
     can_accept_control_plane_enable, clear_recoverable, export_long_lived_slots,
-    hydrate_from_persisted, manual_unban, reset_for_new_credential, verdict,
+    hydrate_from_persisted, reset_for_new_credential, verdict,
 };
 use dashmap::DashMap;
 use parking_lot::Mutex;

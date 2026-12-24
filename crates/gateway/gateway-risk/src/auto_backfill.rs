@@ -756,10 +756,6 @@ impl CompiledDynamicRules {
         self.rules.iter().filter(|r| r.status == "active").count()
     }
 
-    pub fn shadow_count(&self) -> usize {
-        self.rules.iter().filter(|r| r.status == "shadow").count()
-    }
-
     /// Single-pass `O(N)` scan verifying `AllOf` phrase co-occurrence per rule.
     pub fn scan(&self, text: &str) -> DynamicRuleScanResult {
         let Some(ref ac) = self.ac else {

@@ -1,4 +1,4 @@
-//! Persona-mask audit and `/v1/messages/count_tokens` net gateway overhead estimation.
+//! Persona-mask audit.
 
 use super::{
     CC_2_1_337_SYSTEM_1_SDK, CC_2_1_337_SYSTEM_2_HARNESS, CC_CLI_IDENTITY, CC_NATIVE_VERSION,
@@ -7,8 +7,7 @@ use super::{
 };
 use gateway_ir::{AttemptDraft, DirectiveOrigin, SlotContext};
 use gateway_proto::{
-    PersonaHideConfig, PersonaResponseMaskConfig, estimate_calibrated_text_tokens,
-    estimate_injected_prompt_tokens, extract_injected_parked_reminders,
+    PersonaHideConfig, PersonaResponseMaskConfig, extract_injected_parked_reminders,
 };
 use serde_json::Value;
 use std::collections::HashSet;

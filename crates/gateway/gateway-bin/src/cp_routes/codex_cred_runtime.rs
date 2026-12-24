@@ -1,4 +1,4 @@
-//! Codex OAuth credential runtime (`SlotCredRuntime`), slot PATCH runtime (`SlotPatchRuntime`),
+//! Codex OAuth credential runtime (`SlotCredRuntime`),
 //! and persistent GPT model policy cache (`GptPolicyCache`) wired into the in-process Rust
 //! control plane.
 //!
@@ -35,15 +35,13 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
 use uuid::Uuid;
-use vm2_catalog::PolicyStore;
-use vm2_hostports::stores::{AfoBackendModeStore, ApplyOpts, SupplierTagStore};
+use vm2_hostports::stores::SupplierTagStore;
 use vm2_oauth::lifecycle::TrackerCall;
 use vm2_oauth::worker::EgressView;
 use vm2_panel::handlers::slots::credw::port::{
     CodexCredError, Grant, HelperError, ProfileEnsured, ProxyRefusal, ServiceOutcome,
     SlotCredRuntime,
 };
-use vm2_panel::handlers::slots::patch::SlotPatchRuntime;
 use vm2_panel::handlers::slots::summary::{
     normalize_openai_quota_policy, summarize_vm_with_routing,
 };

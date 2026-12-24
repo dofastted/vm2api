@@ -26,7 +26,7 @@
 use crate::crypto_util::{hex_encode_lower, sha256};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
 pub const SANITIZER_DIGEST_ALGO: &str = "sha256_hex16_strip_cache_control";
