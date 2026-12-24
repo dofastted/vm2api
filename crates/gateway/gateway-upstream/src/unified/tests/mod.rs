@@ -7,6 +7,7 @@ mod gemini_policy_and_tools;
 mod session_identity_and_codex;
 mod streaming_and_tail;
 mod support;
+mod thinking_signature_repair;
 
 #[test]
 fn draft_has_video_detects_video_from_every_inbound_wire_shape() {
