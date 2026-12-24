@@ -2206,12 +2206,7 @@ mod tests {
     /// PG18 dataset: every value must agree. Needs `VM2API_TEST_PG_URL` (skips otherwise).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pg_split_hours_rewrite_matches_raw_scan() {
-        let Some(url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };
