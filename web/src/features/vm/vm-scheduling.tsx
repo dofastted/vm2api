@@ -51,6 +51,7 @@ import {
   withCurrent,
 } from '@/features/vm/scheduling-steps'
 import { useVmPerms } from '@/features/vm/vm-perms'
+import { VmPoolMembershipEditor } from '@/features/vm/vm-pool-membership'
 import {
   DAY_LABELS,
   DAY_PRESET_DAYS,
@@ -178,6 +179,7 @@ export function VmSchedulingBlock({
     : vm.quota_policy
   const quotaOverride = vm.quota_override || {}
   const level = Number(vm.schedule_level)
+  const hasLevel = Number.isInteger(level) && level >= 1 && level <= 10
   const canEdit = useVmPerms().admin
   const qc = useQueryClient()
 
@@ -456,21 +458,23 @@ export function VmSchedulingBlock({
               )
             })}
       </div>
-      {Number.isInteger(level) && level >= 1 && level <= 10 ? (
+      {hasLevel || vm.pools?.length || canEdit ? (
         <div className='flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2 text-[11px]'>
-          <div className='flex flex-wrap items-center gap-1.5'>
-            <span className='text-muted-foreground'>权重模式</span>
-            <WeightTierBadge
-              tier={level}
-              mode={vm.schedule_level_mode === 'manual' ? 'manual' : 'auto'}
-            />
+          {hasLevel ? (
+            <div className='flex flex-wrap items-center gap-1.5'>
+              <span className='text-muted-foreground'>权重模式</span>
+              <WeightTierBadge
+                tier={level}
+                mode={vm.schedule_level_mode === 'manual' ? 'manual' : 'auto'}
+              />
+            </div>
+          ) : (
+            <span className='text-muted-foreground'>所属分组池</span>
+          )}
+          <div className='flex flex-wrap items-center gap-2'>
+            <NodePoolBadges pools={vm.pools} maxVisible={3} />
+            {canEdit ? <VmPoolMembershipEditor key={vm.id} vm={vm} /> : null}
           </div>
-          <NodePoolBadges pools={vm.pools} maxVisible={3} />
-        </div>
-      ) : vm.pools?.length ? (
-        <div className='flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2 text-[11px]'>
-          <span className='text-muted-foreground'>所属分组池</span>
-          <NodePoolBadges pools={vm.pools} maxVisible={3} />
         </div>
       ) : null}
     </div>
@@ -963,7 +967,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                           })
                         }
                         className={cn(
-                          'h-7 min-w-8 cursor-pointer rounded-md border px-2 text-xs transition-colors duration-150 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50',
+                          'h-7 min-w-8 cursor-pointer rounded-md border px-2 text-xs transition-colors duration-150 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 max-md:min-w-11',
                           on
                             ? 'border-primary bg-primary text-primary-foreground'
                             : 'border-border bg-background text-muted-foreground hover:border-primary/50 hover:text-foreground'

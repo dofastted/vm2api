@@ -25,7 +25,6 @@ JavaScript semantics (UTF-16 strings, V8 RegExp, `JSON.stringify`, `Number#toStr
 | JEV errors (R4) | intercept-gate.mjs:742-776, :935-962; jev-intercept.mjs:1055 | `jev::errors::{policy_block_error, unavailable_block_error, unavailable_primary, judge_busy_error, review_incomplete_error}` |
 | usage / alerts (R4) | jev-usage.mjs, repos/jev-usage-repo.mjs, jev-failure-alert.mjs | `jev::usage::{normalize_jev_usage, JevUsageSink, MemoryUsageSink, UsageRecorder}`, `jev::usage_pg::{PgUsageSink, record_event, prune}` (Node's SQL), `jev::alert::{FailureWatch, FailureNotifier}` |
 | strike / rollout (R4) | policy-strike.mjs, intercept-gate.mjs:94, policy-rollout.mjs | `jev::strike::{policy_strike_identity, request_strike_identity, resolve_policy_mode, local_cooldown, UPSTREAM_REFUSAL_COOLDOWN_MS}` |
-| Hajimi shadow (R4, off) | policy-shadow-hajimi.mjs | `jev::hajimi::{HajimiShadow, judge_with_hajimi, normalize_hajimi_config, hajimi_sample_kind, …}` (D7) |
 
 | S9 bounded active review | policy-bounded-review.mjs:6 (64000) | `document::{bounded_active_review, ActiveReview, ACTIVE_REVIEW_MAX_CHARS}` |
 | incremental / replay windows | policy-incremental.mjs | `incremental::{normalize_incremental_config, customer_system_text, customer_instructions, policy_pieces, shadow_pieces, piece_units, build_review_windows, reviewed_keys, judge_overrides, window_result, judge_windows, summarize_review, conversation_key, sampled, IncrementalMemory, finish_conversation, incremental_report, blocked_units, clip_text, strip_harness_sentences}` |
@@ -162,4 +161,4 @@ health, D4 malformed classifier schemas, D5 regex step budget) and what is delib
 ported.
 
 See `DIFFERENCES.md` for the intended deviations (D1 OpenAI shapes, D2 verdict cache, D3 key health,
-D4 runtime builtins, D5 transport, D6 shared-call usage rows, D7 Hajimi runner).
+D4 runtime builtins, D5 transport, D6 shared-call usage rows).

@@ -444,7 +444,7 @@ function InstanceCell({ vm }: { vm: Vm }) {
 
 function ExitCell({ vm }: { vm: Vm }) {
   const { perms } = useVmActions()
-  const egress = vm.gemini?.computer_profile?.egress
+  const egress = vm.gemini?.proxy_id ? vm.gemini.computer_profile?.egress : null
   const geo = egress?.geo ?? null
   const chip = formatGeminiGeoChip(geo)
   const source = classifyGeoSource(geo?.source)

@@ -1740,7 +1740,7 @@ pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) 
     let final_only = is_codex
         && i.require_codex_terminal
         && i.extra_headers.iter().any(|(k, v)| {
-            *k == "x-session-id" && v.starts_with(crate::openai_degraded::QUESTION_SESSION_PREFIX)
+            *k == "x-session-id" && v.starts_with(crate::openai_degraded::PROBE_SESSION_PREFIX)
         });
     let consumed = match transport.send(&req).await {
         Ok(reply) => {

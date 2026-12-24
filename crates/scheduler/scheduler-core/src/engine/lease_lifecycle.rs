@@ -881,7 +881,13 @@ impl SchedulerEngine {
                 }
             }
         } else {
+            // A 401 from a lease that began before the slot's latest OAuth rotation reports the
+            // token that rotation replaced (#4740). It is not a node fault: neither the sticky
+            // pins nor the node's quality may react to it.
+            let stale_rotation_401 = failure
+                .is_some_and(|f| self.is_stale_rotation_credential_rejection(&lease, f, now));
             let node_fault = outcome == ReleaseOutcome::Error
+                && !stale_rotation_401
                 && failure.is_some_and(|f| !health::is_request_scoped_failure(lease.node_type, f));
             if node_fault
                 && !lease.committed
@@ -903,6 +909,7 @@ impl SchedulerEngine {
                     // R7: only failures attributed to the node count against its quality
                     // (request faults and cross-node poison requests do not).
                     if matches!(verdict, FailureVerdict::Recorded)
+                        && !stale_rotation_401
                         && !health::is_request_scoped_failure(lease.node_type, f)
                     {
                         self.record_quality(&lease.node_key, false, ttft_ms);

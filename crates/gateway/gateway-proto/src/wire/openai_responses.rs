@@ -2685,10 +2685,6 @@ impl OpenAiResponsesStreamEncoder {
         self
     }
 
-    pub fn is_websocket_mode(&self) -> bool {
-        self.ws_bare_json
-    }
-
     /// Encodes a single [`FlatStreamEvent`] into individual bare JSON strings ready to transmit
     /// one-by-one as WebSocket text frames.
     pub fn encode_ws_frames(&mut self, ev: FlatStreamEvent) -> Result<Vec<String>, WireError> {

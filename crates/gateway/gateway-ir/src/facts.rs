@@ -136,12 +136,6 @@ impl RoutingFacts {
     pub fn set_system_preview_truncated(&mut self, raw: &str) {
         self.system_preview = truncate_utf8_head(raw, MAX_SYSTEM_PREVIEW_BYTES).to_owned();
     }
-
-    /// Builder-style helper for setting bounded `system_preview`.
-    pub fn with_system_preview(mut self, raw: &str) -> Self {
-        self.set_system_preview_truncated(raw);
-        self
-    }
 }
 
 /// Truncate `s` to at most `max_bytes` from the **end** without splitting a UTF-8 codepoint.

@@ -23,7 +23,7 @@ use crate::codex_supervisor::{
     CodexKernelSupervisor, recycle_and_recover_codex_kernels, spawn_startup_shared_reconcile,
     startup_per_slot_recovery,
 };
-use crate::config::{DataplanePlatforms, GatewayConfig};
+use crate::config::GatewayConfig;
 use crate::cp_routes::CpRoutesState;
 use crate::cp_routes::codex_cred_runtime::{GatewaySlotCredRuntime, GptPolicyCache};
 use crate::cp_routes::integration_v1::IntegrationRuntime;
@@ -324,22 +324,17 @@ pub(crate) async fn seed_scheduler_codex_quota_when_topology_ready(
 }
 
 /// Blue-green promotion: re-enter the persisted quota readings the old leader left behind into
-/// this node's scheduler gate (#4016) for every platform the Rust dataplane owns. `book` must
+/// this node's scheduler gate (#4016) for Claude and Codex. `book` must
 /// already be re-hydrated from PG. Readings this node sampled later itself are kept (the
 /// scheduler drops an official reading older than its passive sample).
 pub(crate) async fn reseed_scheduler_quota_on_promotion(
     engine: &SchedulerEngine,
-    dataplane: DataplanePlatforms,
     book: &AccountQuotaBook,
     store: &gateway_store::SchedulerPersistenceStore,
     vms_dir: &str,
 ) {
-    if dataplane.anthropic {
-        seed_scheduler_quota(engine, book);
-    }
-    if dataplane.codex {
-        let _ = seed_scheduler_codex_quota(engine, store, vms_dir).await;
-    }
+    seed_scheduler_quota(engine, book);
+    let _ = seed_scheduler_codex_quota(engine, store, vms_dir).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -363,7 +358,6 @@ pub struct ControlPlaneRuntime {
     account_quota_book: Arc<AccountQuotaBook>,
     scheduler_store: Arc<gateway_store::SchedulerPersistenceStore>,
     engine: Arc<SchedulerEngine>,
-    dataplane: DataplanePlatforms,
     lifecycle_flusher: LifecycleFlusher,
     cluster: Arc<ClusterManager>,
     credentials: Arc<HostCredentialsService>,
@@ -412,16 +406,12 @@ impl ControlPlaneRuntime {
         // Internal dataplane-only Axum router for in-process loopback (Claude test-chat,
         // count-tokens, health-probe, and Gemini test-chat). Keeps `control_plane: None` to
         // eliminate any circular `Arc` reference while executing the full Rust dataplane stack.
-        let loopback_state = GatewayHttpState::new(
-            Arc::clone(&handover),
-            cfg.dataplane_mode,
-            Some(wired.dataplane.clone()),
-        )
-        .with_dataplane_platforms(cfg.dataplane_platforms)
-        .with_max_body_bytes(cfg.max_body_bytes)
-        .with_restoring(Arc::clone(&restoring))
-        .with_runtime_meta(runtime_meta)
-        .with_route_ownership(Arc::clone(&route_ownership));
+        let loopback_state =
+            GatewayHttpState::new(Arc::clone(&handover), Some(wired.dataplane.clone()))
+                .with_max_body_bytes(cfg.max_body_bytes)
+                .with_restoring(Arc::clone(&restoring))
+                .with_runtime_meta(runtime_meta)
+                .with_route_ownership(Arc::clone(&route_ownership));
         let loopback_router = build_gateway_router(loopback_state);
 
         // 1. Single shared PG pool via `vm2_store::Store::from_gateway(&wired.store)`.
@@ -575,7 +565,12 @@ impl ControlPlaneRuntime {
             Arc::new(move || (*routing_for_live.current()).clone());
 
         // 4b. Request-log retention & lifetime account usage archive (`cp_wire::retention`).
-        let retention = Arc::new(Retention::new(&env_map, vm2_store.clone(), &cfg.data_dir));
+        let retention = Arc::new(Retention::new(
+            &env_map,
+            vm2_store.clone(),
+            &cfg.data_dir,
+            cfg.routing_file.clone(),
+        ));
         retention.set_config(&RetentionConfig::logging_patch(routing_doc.get("logging")));
         {
             let runtime = Arc::clone(&wired.store.runtime_view);
@@ -787,13 +782,11 @@ impl ControlPlaneRuntime {
                 crate::cp_wire::quota_feed::ingest_passive(&rt, &ev);
             }));
         }
-        if cfg.dataplane_platforms.anthropic {
-            seed_scheduler_quota(&engine, &account_quota_book);
-        }
+        seed_scheduler_quota(&engine, &account_quota_book);
         // The Rust topology owner seeds Codex nodes as they become configured (including
         // retries, late imports, and account switches). Keep the deferred startup seed when
         // running without the in-process Rust topology controller.
-        if cfg.dataplane_platforms.codex && wired.topology_resync_wake().is_none() {
+        if wired.topology_resync_wake().is_none() {
             let seed = seed_scheduler_codex_quota_when_topology_ready(
                 Arc::clone(&engine),
                 Arc::clone(&wired.store.scheduler_store),
@@ -968,9 +961,7 @@ impl ControlPlaneRuntime {
             // A process can verify local route ownership, but only the operator can
             // attest that legacy ingress has been drained across the entire fleet.
             image_keys: (env_map.get("KIN_IMAGE_KEY_FLEET_VERSION") == Some("1")
-                && !cfg.external_topology
-                && cfg.dataplane_platforms.codex
-                && cfg.dataplane_platforms.gemini)
+                && !cfg.external_topology)
                 .then(|| wired.dataplane.clone()),
             env: &env_map,
             project_root: cfg.project_root.clone(),
@@ -1203,6 +1194,7 @@ impl ControlPlaneRuntime {
                 notify: Arc::clone(&notify_backend),
                 started: std::time::Instant::now(),
                 data_dir: cfg.data_dir.to_string_lossy().into_owned(),
+                cpu: parking_lot::Mutex::new(None),
             }),
             Some(Arc::new(PgAudit {
                 repo: vm2_store.notify_audit(),
@@ -1295,7 +1287,6 @@ impl ControlPlaneRuntime {
             account_quota_book,
             scheduler_store: Arc::clone(&wired.store.scheduler_store),
             engine: Arc::clone(&engine),
-            dataplane: cfg.dataplane_platforms,
             lifecycle_flusher,
             cluster,
             credentials,
@@ -1487,12 +1478,6 @@ impl ControlPlaneRuntime {
         );
     }
 
-    pub async fn begin_handover_demote(&self, timeout: Duration) {
-        let _ = self.stop_leader_jobs_for_handover();
-        let _ = self.wait_must_finish_jobs(timeout).await;
-        self.finish_handover_demote().await;
-    }
-
     pub async fn promote_to_leader(&self) -> Result<(), String> {
         self.role.set_overlap(true);
         self.role.set_role(Vm2Role::Leader);
@@ -1509,7 +1494,6 @@ impl ControlPlaneRuntime {
         hydrate_account_book(&self.vm2_store, &self.account_quota_book).await;
         reseed_scheduler_quota_on_promotion(
             &self.engine,
-            self.dataplane,
             &self.account_quota_book,
             &self.scheduler_store,
             &self.vm_store.vms_dir(),

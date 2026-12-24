@@ -514,10 +514,6 @@ impl AttemptIdMap {
         self.ac_cache.get_mut().git_shas = None;
     }
 
-    pub fn to_slot_git_sha<'a>(&'a self, client_sha: &'a str) -> &'a str {
-        self.git_shas.to_upstream(client_sha)
-    }
-
     pub fn to_client_git_sha<'a>(&'a self, slot_sha: &'a str) -> &'a str {
         self.git_shas.to_client(slot_sha)
     }
@@ -647,18 +643,6 @@ impl AttemptIdMap {
             .max()
             .unwrap_or(0);
         max_vp.max(max_sha)
-    }
-
-    /// True if `tail` is a non-empty strict prefix of any recorded slot `git_sha` or `virtual_path`.
-    pub fn is_incomplete_slot_token_prefix(&self, tail: &str) -> bool {
-        if tail.is_empty() {
-            return false;
-        }
-        self.git_shas
-            .upstream_to_client
-            .keys()
-            .any(|k| k.len() > tail.len() && k.starts_with(tail))
-            || self.is_incomplete_virtual_path_prefix(tail)
     }
 
     // --- Fail-Closed Redaction Placeholder Mappings ---
@@ -1352,11 +1336,6 @@ impl AttemptDraft {
         self.semantics_override
             .as_ref()
             .unwrap_or(&self.base.semantics)
-    }
-
-    pub fn semantics_mut(&mut self) -> &mut ProtocolSemantics {
-        self.semantics_override
-            .get_or_insert_with(|| self.base.semantics)
     }
 
     pub fn passthrough(&self) -> &PlatformPassthrough {

@@ -1,16 +1,38 @@
+import { lazy, Suspense } from 'react'
 import { createFileRoute, getRouteApi } from '@tanstack/react-router'
+import { useIsMobile } from '@/hooks/use-mobile'
 import { meQueryOptions } from '@/features/auth/queries'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { VmListPage } from '@/features/vm/list-page'
+import { VmListSkeleton } from '@/features/vm/list-skeleton'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 import { parsePlatform, type VmPlatform } from '@/features/vm/vm-platform'
 
 // 组件里直接用 Route 会让路由文件单独成块，每个页面都要多下载一次。
 const vmRoute = getRouteApi('/_authenticated/vm/')
 
+const MobileVmPage = lazy(() =>
+  import('@/features/mobile/vm-page').then((m) => ({
+    default: m.MobileVmPage,
+  }))
+)
+
 function VmListRoute() {
   const { platform } = vmRoute.useSearch()
   const navigate = vmRoute.useNavigate()
+  if (useIsMobile()) {
+    return (
+      <Suspense
+        fallback={
+          <div className='p-4'>
+            <VmListSkeleton />
+          </div>
+        }
+      >
+        <MobileVmPage platform={platform} />
+      </Suspense>
+    )
+  }
   return (
     <VmListPage
       platform={platform}

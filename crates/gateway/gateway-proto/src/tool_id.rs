@@ -7,7 +7,7 @@ use crate::crypto_util::{
 use parking_lot::Mutex;
 use regex::Regex;
 use serde_json::{Map, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::Write as _;
 use std::sync::LazyLock;
 
@@ -38,16 +38,6 @@ static FALLBACK_TOOLU_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub const USE_BLOCK_TYPES: &[&str] = &["tool_use", "server_tool_use", "mcp_tool_use"];
-pub const RESULT_BLOCK_TYPES: &[&str] = &[
-    "tool_result",
-    "mcp_tool_result",
-    "web_search_tool_result",
-    "code_execution_tool_result",
-    "bash_code_execution_tool_result",
-    "text_editor_code_execution_tool_result",
-    "advisor_tool_result",
-];
-
 #[inline]
 fn base62_digit(b: u8) -> Option<u8> {
     match b {
@@ -160,23 +150,6 @@ pub fn map_long_or_invalid_tool_name(
         used.insert(candidate.clone());
     }
     candidate
-}
-
-pub fn derive_account_tool_id_key(account_key: &str, pepper: Option<&str>) -> Option<[u8; 32]> {
-    let acct = account_key.trim();
-    if acct.is_empty() {
-        return None;
-    }
-    let secret = pepper
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("kin-tool-id-default-pepper-v1");
-    let info = format!("acct:{acct}");
-    Some(hkdf_sha256_32(
-        secret.as_bytes(),
-        b"kin-tool-id-seed-hkdf-v1",
-        info.as_bytes(),
-    ))
 }
 
 /// Derive a 64-char hex seed string for a slot (matches `resolveSlotToolIdSeed`).
@@ -410,13 +383,6 @@ fn parse_fallback_tool_id(raw_id: &str) -> Option<FallbackParsed<'_>> {
     })
 }
 
-pub fn is_permutable_tool_id(raw_id: &str) -> bool {
-    if raw_id.is_empty() || raw_id.len() > 160 {
-        return false;
-    }
-    STANDARD_TOOLU_RE.is_match(raw_id) || parse_fallback_tool_id(raw_id).is_some()
-}
-
 fn transform_tool_use_id(key: &[u8; 32], raw_id: &str, encrypt: bool) -> String {
     if raw_id.is_empty() {
         return String::new();
@@ -564,10 +530,6 @@ pub fn is_tool_use_block_type(block_type: &str) -> bool {
     USE_BLOCK_TYPES.contains(&block_type)
 }
 
-pub fn is_result_block_type(block_type: &str) -> bool {
-    RESULT_BLOCK_TYPES.contains(&block_type)
-}
-
 fn rewrite_id_array_in_place(arr: &mut [Value], key: &[u8; 32], encrypt: bool) -> bool {
     let mut changed = false;
     for item in arr.iter_mut() {
@@ -671,77 +633,6 @@ pub fn rewrite_safeguard_tool_ids_in_place(
     {
         changed |= rewrite_safeguard_results_in_place(results, key, encrypt);
     }
-    changed
-}
-
-fn rewrite_content_blocks_in_place(blocks: &mut [Value], key: &[u8; 32], encrypt: bool) -> bool {
-    let mut changed = false;
-    for block in blocks.iter_mut() {
-        let Some(obj) = block.as_object_mut() else {
-            continue;
-        };
-        let ty = obj.get("type").and_then(Value::as_str).unwrap_or("");
-        if ty == "thinking" || ty == "redacted_thinking" {
-            continue;
-        }
-        if is_tool_use_block_type(ty) {
-            if let Some(id) = obj.get("id").and_then(Value::as_str) {
-                let mapped = transform_tool_use_id(key, id, encrypt);
-                if mapped != id {
-                    obj.insert("id".to_owned(), Value::String(mapped));
-                    changed = true;
-                }
-            }
-        }
-        if let Some(tuid) = obj.get("tool_use_id").and_then(Value::as_str) {
-            let mapped = transform_tool_use_id(key, tuid, encrypt);
-            if mapped != tuid {
-                obj.insert("tool_use_id".to_owned(), Value::String(mapped));
-                changed = true;
-            }
-        }
-        if let Some(puid) = obj.get("parent_tool_use_id").and_then(Value::as_str) {
-            let mapped = transform_tool_use_id(key, puid, encrypt);
-            if mapped != puid {
-                obj.insert("parent_tool_use_id".to_owned(), Value::String(mapped));
-                changed = true;
-            }
-        }
-        if let Some(nested) = obj.get_mut("content").and_then(Value::as_array_mut) {
-            changed |= rewrite_content_blocks_in_place(nested, key, encrypt);
-        }
-    }
-    changed
-}
-
-/// Mutate an Anthropic request body in-place to map all tool IDs into `seed`'s Feistel space.
-/// Never touches `thinking` or `redacted_thinking` blocks.
-pub fn rewrite_request_tool_ids_in_place(body: &mut Value, seed: &str) -> bool {
-    let Some(key) = seed_to_key(seed) else {
-        return false;
-    };
-    let Some(obj) = body.as_object_mut() else {
-        return false;
-    };
-    let mut changed = false;
-    if let Some(messages) = obj.get_mut("messages").and_then(Value::as_array_mut) {
-        for msg in messages.iter_mut() {
-            let Some(mobj) = msg.as_object_mut() else {
-                continue;
-            };
-            if let Some(puid) = mobj.get("parent_tool_use_id").and_then(Value::as_str) {
-                let mapped = transform_tool_use_id(&key, puid, true);
-                if mapped != puid {
-                    mobj.insert("parent_tool_use_id".to_owned(), Value::String(mapped));
-                    changed = true;
-                }
-            }
-            if let Some(blocks) = mobj.get_mut("content").and_then(Value::as_array_mut) {
-                changed |= rewrite_content_blocks_in_place(blocks, &key, true);
-            }
-        }
-    }
-    changed |= rewrite_safeguard_tool_ids_in_place(obj, &key, true);
     changed
 }
 
@@ -875,58 +766,4 @@ fn restore_blocks_slice(
         }
     }
     changed
-}
-
-/// Bounded LRU tracker recording which upstream account minted each public `toolu_*` ID.
-#[derive(Debug)]
-pub struct ToolIdOwnerTracker {
-    max_entries: usize,
-    owners: HashMap<String, String>,
-    order: VecDeque<String>,
-}
-
-impl Default for ToolIdOwnerTracker {
-    fn default() -> Self {
-        Self::new(8192)
-    }
-}
-
-impl ToolIdOwnerTracker {
-    pub fn new(max_entries: usize) -> Self {
-        Self {
-            max_entries: max_entries.max(1),
-            owners: HashMap::new(),
-            order: VecDeque::new(),
-        }
-    }
-
-    pub fn record_id(&mut self, id: &str, account_id: &str) {
-        if id.is_empty() || account_id.is_empty() || !is_permutable_tool_id(id) {
-            return;
-        }
-        if self.owners.contains_key(id) {
-            self.order.retain(|k| k != id);
-        }
-        self.owners.insert(id.to_owned(), account_id.to_owned());
-        self.order.push_back(id.to_owned());
-        while self.owners.len() > self.max_entries {
-            if let Some(oldest) = self.order.pop_front() {
-                self.owners.remove(&oldest);
-            } else {
-                break;
-            }
-        }
-    }
-
-    pub fn owner_of(&self, id: &str) -> Option<&str> {
-        self.owners.get(id).map(String::as_str)
-    }
-
-    pub fn len(&self) -> usize {
-        self.owners.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.owners.is_empty()
-    }
 }

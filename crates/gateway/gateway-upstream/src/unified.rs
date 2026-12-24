@@ -156,7 +156,7 @@ use crate::pricing::{
     UnifiedPricingInput, advisor_usage_from_iterations_json, should_force_sync_flush_for_request,
 };
 use crate::quota_headers::{
-    IMAGE_GENERATION_BLOCKED, apply_upstream_response_telemetry,
+    IMAGE_GENERATION_BLOCKED, apply_upstream_attempt_response_telemetry,
     classify_gemini_canonical_error_with_raw, classify_gemini_provider_response,
     classify_gemini_upstream_response, classify_upstream_http_response, is_codex_token_expired_401,
     parse_retry_after_sec, should_failover_header_or_body, to_scheduler_quota_headers,
@@ -304,8 +304,7 @@ use lifecycle::{
 pub(crate) use lifecycle::{KeepaliveTarget, StreamKeepalive};
 pub use lifecycle::{
     PreCommitKeepalivePlan, UnifiedIngress, effective_pre_commit_deadline_ms,
-    encode_pre_commit_stream_error, gemini_first_byte_budget_ms, keepalive_pre_commit_deadline_ms,
-    plan_pre_commit_keepalive,
+    encode_pre_commit_stream_error, keepalive_pre_commit_deadline_ms, plan_pre_commit_keepalive,
 };
 pub use pre_dispatch::selected_scope_account;
 pub use request_prep::{
@@ -2894,12 +2893,13 @@ impl FailoverRunner {
                             Some(&err_text),
                         )
                     } else {
-                        let _ = apply_upstream_response_telemetry(
+                        let _ = apply_upstream_attempt_response_telemetry(
                             self.engine(),
                             node.node_key.clone(),
                             up_status,
                             &up_headers,
                             diagnostic_body,
+                            hop_started_ms,
                         );
                         None
                     };
@@ -3835,12 +3835,13 @@ impl FailoverRunner {
                         None,
                     )
                 } else {
-                    let _ = apply_upstream_response_telemetry(
+                    let _ = apply_upstream_attempt_response_telemetry(
                         self.engine(),
                         node.node_key.clone(),
                         up_status,
                         &up_headers,
                         None,
+                        hop_started_ms,
                     );
                     None
                 };
@@ -4059,6 +4060,7 @@ impl FailoverRunner {
                                     self.engine(),
                                     &node.node_key,
                                     &pending,
+                                    Some(hop_started_ms),
                                 );
                                 let attempt_log = make_attempt_log(
                                     &diagnostics,
@@ -4446,6 +4448,7 @@ impl FailoverRunner {
                                 self.engine(),
                                 &node.node_key,
                                 &pending,
+                                Some(hop_started_ms),
                             );
                             let mut attempt_log = make_attempt_log(
                                 &diagnostics,
@@ -4820,6 +4823,7 @@ impl FailoverRunner {
                                 self.engine(),
                                 &node.node_key,
                                 &pending,
+                                Some(hop_started_ms),
                             );
                             let attempt_log = make_attempt_log(
                                 &diagnostics,
@@ -5396,6 +5400,7 @@ impl FailoverRunner {
                                 self.engine(),
                                 &node.node_key,
                                 &pending,
+                                Some(hop_started_ms),
                             );
                             let mut attempt_log = make_attempt_log(
                                 &diagnostics,

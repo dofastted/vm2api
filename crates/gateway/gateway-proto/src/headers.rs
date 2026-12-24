@@ -29,13 +29,6 @@ fn is_valid_header_name(name: &str) -> bool {
     !name.is_empty() && HeaderName::from_bytes(name.as_bytes()).is_ok()
 }
 
-/// Returns true if `lower_name` is an allowlisted official Anthropic/upstream
-/// response header according to the live `ClaudeCodeSpec` and NOT a reserved gateway header.
-pub fn is_allowed_upstream_response_header(lower_name: &str) -> bool {
-    let spec = current_spec();
-    is_allowed_upstream_response_header_with_spec(lower_name, &spec)
-}
-
 /// Returns true if `lower_name` is an allowlisted upstream response header under `spec`
 /// and NOT a reserved gateway header.
 pub fn is_allowed_upstream_response_header_with_spec(
@@ -84,12 +77,6 @@ pub fn is_allowed_inbound_forward_header(
             .any(|prefix| key.starts_with(prefix.as_str()))
 }
 
-/// Convenience wrapper for `is_allowed_inbound_forward_header` using the live process spec.
-pub fn is_allowed_inbound_forward_header_live(lower_name: &str, verified_official: bool) -> bool {
-    let spec = current_spec();
-    is_allowed_inbound_forward_header(lower_name, verified_official, &spec)
-}
-
 /// Filter inbound caller HTTP headers per `spec.wire_defaults.headers`
 /// (`inbound_forward_exact` and `inbound_forward_prefixes`), stripping spoofed
 /// `x-claude-1p-*` headers when `verified_official == false` and rejecting CR/LF values.
@@ -120,28 +107,6 @@ pub fn filter_inbound_forward_headers(
             is_safe_header_value(&joined).then_some((k, joined))
         })
         .collect()
-}
-
-/// Filter a flattened `BTreeMap<String, String>` of inbound headers (e.g. for `crag_uds.rs`),
-/// stripping spoofed `x-claude-1p-*` headers when `verified_official == false`.
-pub fn filter_inbound_forward_headers_flat(
-    headers: &BTreeMap<String, String>,
-    verified_official: bool,
-    spec: &ClaudeCodeSpec,
-) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for (raw_key, raw_val) in headers {
-        let key = raw_key.trim().to_ascii_lowercase();
-        if !is_allowed_inbound_forward_header(&key, verified_official, spec) {
-            continue;
-        }
-        let trimmed = raw_val.trim();
-        if !is_safe_header_value(trimmed) {
-            continue;
-        }
-        out.insert(key, trimmed.to_owned());
-    }
-    out
 }
 
 /// Return static default headers defined in `spec.wire_defaults.static_headers`
@@ -193,13 +158,6 @@ pub fn order_headers_by_wire_order(
     }
 
     out
-}
-
-/// Extract allowlisted official Anthropic/upstream HTTP response headers from a
-/// `HeaderMap` without ever overwriting gateway headers or allowing CR/LF injection.
-pub fn extract_official_response_headers(upstream: &HeaderMap) -> BTreeMap<String, String> {
-    let spec = current_spec();
-    extract_official_response_headers_with_spec(upstream, &spec)
 }
 
 /// Extract allowlisted official upstream response headers using an explicit `ClaudeCodeSpec`.
