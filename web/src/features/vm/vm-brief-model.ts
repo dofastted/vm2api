@@ -300,7 +300,11 @@ function stateReason(vm: Vm, now: number): string {
   }
   if (state === 'unavailable') {
     if (vm.gemini) {
-      if (vm.gemini.auth_state === 'disabled') return '已停用'
+      if (
+        vm.gemini.auth_state === 'disabled' &&
+        vm.gemini.auth_method !== 'api_key'
+      )
+        return '已停用'
       if (vmManuallyOff(vm)) return '已手动暂停调度'
       const status = geminiAccountStatus(vm.gemini, vm.unschedulable_text)
       const health = vm.gemini.account_health
@@ -355,12 +359,12 @@ export function slotAction(vm: Vm): SlotAction {
   }
   const env = vm.gemini
   if (env) {
-    const byKey = env.auth_method === 'api_key'
+    if (env.auth_method === 'api_key') {
+      return { kind: 'detail', label: '管理环境' }
+    }
     if (env.auth_state === 'disabled') return { kind: 'enable', label: '启用' }
     if (env.account_health?.status === 'reauth_required') {
-      return byKey
-        ? { kind: 'detail', label: '配置密钥' }
-        : { kind: 'reauth', label: '重新授权' }
+      return { kind: 'reauth', label: '重新授权' }
     }
     if (vmManuallyOff(vm)) return { kind: 'switch' }
     const badge = geminiGoogleAccountBadge(env)
@@ -369,11 +373,7 @@ export function slotAction(vm: Vm): SlotAction {
     }
     if (env.account_health?.status === 'restricted')
       return { kind: 'recover', label: '立即复测' }
-    if (!vm.has_token) {
-      return byKey
-        ? { kind: 'detail', label: '配置密钥' }
-        : { kind: 'reauth', label: '去授权' }
-    }
+    if (!vm.has_token) return { kind: 'reauth', label: '去授权' }
     return {
       kind: 'detail',
       label:
