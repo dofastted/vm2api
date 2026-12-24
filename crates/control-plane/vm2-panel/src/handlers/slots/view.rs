@@ -1781,10 +1781,27 @@ pub fn enrich_vm_with(
         q.get("last_probe").filter(|x| truthy(Some(x)))
     };
     let empty_obj = json!({});
+    let live_codex_reasons = at(live_node, "restrict_reasons")
+        .and_then(Value::as_array)
+        .filter(|_| is_codex);
+    let week_spent =
+        live_codex_reasons.is_some_and(|reasons| reasons.iter().any(|r| r == "quota_7d_exhausted"));
     let codex_eval_q = if is_codex {
+        // Only the scheduler knows whether fresh credits still cover a spent plan.
+        // Keep the actual meter reading for display when the gate has already lifted.
+        let weekly = match live_codex_reasons {
+            Some(_) if week_spent => json!(1.0),
+            Some(_) if number(Some(&u7)) >= 1.0 => Value::Null,
+            _ => u7.clone(),
+        };
+        let reset = live_reset_7d_ms
+            .map(num)
+            .or_else(|| coalesce(&[v.get("reset_7d"), at(codex_q, "reset_7d")]).cloned());
         json!({
             "utilization_5h": u5.clone(),
-            "utilization_7d": u7.clone(),
+            "utilization_7d": weekly,
+            "reset_7d": reset,
+            "status_7d": week_spent.then_some("rejected"),
         })
     } else {
         Value::Null
@@ -2059,8 +2076,11 @@ pub fn enrich_vm_with(
     let kernel_ready_slots = at(live_node, "kernel_ready_slots").and_then(Value::as_u64);
     let only_new_kernel_sessions =
         kernel_ready_slots == Some(0) && at(live_node, "kernel_busy") == Some(&Value::Bool(false));
-    let eff_restriction_until = match triad.get("restriction_until") {
-        Some(x) if !x.is_null() => x.clone(),
+    // The earliest retry of a concurrent short cooldown cannot restore a spent week.
+    let weekly_reset = live_reset_7d_ms.filter(|ms| week_spent && *ms > now);
+    let eff_restriction_until = match (weekly_reset, triad.get("restriction_until")) {
+        (Some(reset), _) => num(reset),
+        (_, Some(x)) if !x.is_null() => x.clone(),
         _ => {
             let n = number_or0(at(live_node, "restriction_until_ms"));
             if n > now { num(n) } else { Value::Null }
@@ -2760,6 +2780,7 @@ pub fn enrich_vm_with(
         Some("daily_session_limit" | "hourly_session_limit")
     );
     let restriction_text = match rr0.as_ref().and_then(Value::as_str) {
+        Some(_) if week_spent => json!("7 天额度已用尽"),
         Some("new_sessions_blocked") if triad_names_session_gate => triad_text(),
         Some(live_reason) => json!(restriction_text_for(live_reason)),
         None => triad_text(),
@@ -2771,7 +2792,9 @@ pub fn enrich_vm_with(
     .set("unavailable_text", or_null(&[two.get("unavailable_text")]))
     .set(
         "restriction_reason",
-        if kernel_limited {
+        if week_spent {
+            json!("quota_7d_exhausted")
+        } else if kernel_limited {
             or_null(&[rr0.as_ref(), triad.get("restriction_reason")])
         } else {
             or_null(&[triad.get("restriction_reason"), rr0.as_ref()])
@@ -2792,9 +2815,10 @@ pub fn enrich_vm_with(
         // A resident session can still reuse its own process in the latter case.
         "restriction_scope",
         {
-            if reasons
-                .iter()
-                .any(|r| r == "concurrency_full" || r == "rpm_full")
+            if week_spent
+                || reasons
+                    .iter()
+                    .any(|r| r == "concurrency_full" || r == "rpm_full")
                 || (kernel_limited && !only_new_kernel_sessions)
                 || triad.get("restriction_scope").and_then(Value::as_str) == Some("slot")
             {
@@ -3384,6 +3408,42 @@ mod codex_computer_profile_tests {
         let out_off = enrich_vm(&codex, &i, "admin", now);
         assert_eq!(out_off["schedule_level"], json!(1));
         assert_eq!(out_off["schedule_level_mode"], json!("auto"));
+    }
+
+    #[test]
+    fn codex_spent_week_uses_live_gate_and_reset_even_without_a_5h_window() {
+        let now = 1_800_000_000_000.0;
+        let reset = now + 86_400_000.0;
+        let vm = json!({
+            "id": "vm-c9", "platform": "openai", "codex": {}, "has_refresh": true,
+            "utilization_7d": 1.0, "reset_7d": reset,
+        });
+        let mut i = ListInputs::default();
+        i.live_nodes.insert(
+            "codex_vm:vm-c9".into(),
+            json!({
+                "availability_state": "available", "restricted": true,
+                "restrict_reasons": ["quota_gate_reached", "quota_7d_exhausted"],
+                "quota_util_7d_pct": 100, "quota_reset_7d_at_ms": reset,
+                "restriction_until_ms": now + 30_000.0,
+            }),
+        );
+        let out = enrich_vm(&vm, &i, "admin", now);
+        assert_eq!(out["availability"]["accept"], false);
+        assert_eq!(out["restriction_text"], "7 天额度已用尽");
+        assert_eq!(out["restriction_until"].as_f64(), Some(reset));
+
+        // A fresh credit balance can lift the live gate while stored utilization is still 100%.
+        i.live_nodes.insert(
+            "codex_vm:vm-c9".into(),
+            json!({
+                "availability_state": "available", "restricted": false, "restrict_reasons": [],
+                "quota_util_7d_pct": 100, "quota_reset_7d_at_ms": reset,
+            }),
+        );
+        let recovered = enrich_vm(&vm, &i, "admin", now);
+        assert_eq!(recovered["restricted"], false);
+        assert_eq!(recovered["availability"]["accept"], true);
     }
 
     #[test]

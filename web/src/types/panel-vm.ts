@@ -1152,6 +1152,7 @@ export type ViewerUsage = {
 
 /** 单台 VM 的实时会话占位；缺席的 VM 表示空闲（全 0）。 */
 export type PoolSeatLive = {
+  restriction_until_ms?: number
   online_sessions?: number
   held_sessions?: number
   seats_used: number

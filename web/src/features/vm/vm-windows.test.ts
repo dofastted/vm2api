@@ -77,6 +77,33 @@ const off = (over: Partial<Vm> = {}) =>
   })
 
 describe('状态口径', () => {
+  it('OpenAI 周额度耗尽时，健康凭证仍显示受限和恢复时间', () => {
+    const now = Date.now()
+    const slot = vm({
+      platform: 'openai',
+      utilization_5h: null,
+      utilization_7d: 1,
+      availability_state: 'available',
+      restricted: true,
+      restrict_reasons: ['quota_gate_reached', 'quota_7d_exhausted'],
+      restriction_until: now + 3_600_000,
+      health_mode: 'enforce',
+      health_verdict: {
+        credential: { kind: 'valid' },
+        capacity: [{ kind: 'ok' }],
+        path: { kind: 'ok' },
+        schedulability: { kind: 'eligible' },
+        findings: [],
+      },
+    })
+    expect(vmListState(slot)).toBe('restricted')
+    expect(needsAttention(slot)).toBe(true)
+    expect(slotReason(slot, now)).toMatch(/^7 天额度已用尽 · .+后恢复$/)
+    expect(
+      vmListState({ ...slot, restricted: false, restrict_reasons: [] })
+    ).toBe('normal')
+  })
+
   const restricted = vm({
     id: 'res',
     availability_state: 'available',
