@@ -649,7 +649,7 @@ export function verifyCragV2Tree(
     const payload = manifest.payload
     const pem = fs.readFileSync(path.join(dir, 'crag-license-public.pem'), 'utf8')
     if (!/^-----BEGIN PUBLIC KEY-----\s+[A-Za-z0-9+/=\r\n]+-----END PUBLIC KEY-----\s*$/.test(pem))
-      throw new Error('public key')
+      throw new Error('public_key')
     const pub = crypto.createPublicKey(pem)
     const raw = pub.export({ format: 'der', type: 'spki' }).subarray(-32)
     if (
@@ -700,7 +700,7 @@ export function verifyCragV2Tree(
         decodeLicenseBytes(payload.signature, 64),
       )
     )
-      throw new Error('signature')
+      throw new Error('payload_signature')
     const official = manifest.officialClaude
     if (official && typeof official === 'object') {
       if (official.bundled !== undefined && official.bundled !== true && !unbundledOfficial) {
@@ -782,6 +782,9 @@ export function verifyCragV2Tree(
         const expectedSha = manifest.sha256[claude.path]
         const signedBundle = v6 || targetArch === 'arm64' || official.bundled === true
         if (signedBundle || official.sha256 !== undefined || official.signature !== undefined) {
+          if (signedBundle && official.sha256 === undefined && official.signature === undefined) {
+            throw new Error('official_claude_unsigned')
+          }
           if (
             typeof official.sha256 !== 'string' ||
             !/^[a-f0-9]{64}$/.test(official.sha256) ||
@@ -811,8 +814,14 @@ export function verifyCragV2Tree(
         }
       }
     }
-  } catch {
-    return { ok: false, code: 'crag_v2_manifest_invalid', error: 'CRAG v2 encrypted package authorization is invalid' }
+  } catch (err) {
+    const reason = typeof err?.message === 'string' && err.message ? err.message : 'authorization_invalid'
+    return {
+      ok: false,
+      code: 'crag_v2_manifest_invalid',
+      reason,
+      error: 'CRAG v2 encrypted package authorization is invalid',
+    }
   }
   return {
     ok: true,
@@ -1776,7 +1785,7 @@ function shouldSyncSharedStoreCrag(vm, storeRoot, runtimeOptions = {}) {
   return Boolean(runtimeOptions.sharedStoreHostDir || fs.existsSync(storeRoot))
 }
 
-function cragV2WouldChange(src, destDir, select = true, arch = cragV2Arch(), verifyOpts = {}) {
+export function cragV2WouldChange(src, destDir, select = true, arch = cragV2Arch(), verifyOpts = {}) {
   const destRoot = path.join(destDir, CRAG_V2_DIR)
   if (!filesEqual(path.join(src, 'manifest.json'), path.join(destRoot, 'manifest.json'))) return true
   if (verifyCragV2Tree(destRoot, { arch, allowPreviousClaude: true, ...verifyOpts }).ok !== true) return true
@@ -1983,6 +1992,124 @@ export function installedCragV2Root(projectRoot, vm) {
   if (!projectRoot || !isValidVmId(vm?.id) || vm.node_id) return undefined
   const installed = path.join(wrapCliHomeDir(projectRoot, vm.id), CRAG_V2_DIR)
   return fs.lstatSync(installed, { throwIfNoEntry: false }) ? installed : undefined
+}
+
+function hasInstalledCragKernelWrapper(projectRoot, vm) {
+  if (!projectRoot || !isValidVmId(vm?.id) || vm?.node_id) return false
+  try {
+    const wrapper = path.join(wrapCliHomeDir(projectRoot, vm.id), WRAP_KERNEL_WRAPPER)
+    const stat = fs.lstatSync(wrapper)
+    return (
+      stat.isFile() && Boolean(stat.mode & 0o111) && fs.readFileSync(wrapper, 'utf8') === cragV2KernelWrapperScript()
+    )
+  } catch {
+    return false
+  }
+}
+
+/** True when a local slot uses CRAG as its active inference engine (not merely as a staged auth CLI). */
+export function isCragInferenceSlot(projectRoot, vm, { routing = {} } = {}) {
+  if (resolveKernelDataplane(vm, routing) === 'crag') return true
+  if (vm?.kernel_installation?.kernel === 'crag') return true
+  if (vm?.runtime?.runtime_variant === 'crag-v2') return true
+  return hasInstalledCragKernelWrapper(projectRoot, vm)
+}
+
+/**
+ * Inspect a local non-CRAG slot's staged `.kin/crag-v2` official CLI tree without modifying disk.
+ * Reports staleness or invalidation separately from `kernel_changed` so wrap kernels do not restart.
+ */
+export function inspectStagedAuthCragV2(projectRoot, vm, runtimeOptions = {}) {
+  if (!projectRoot || !isValidVmId(vm?.id) || clusterDockerSlot(vm)) {
+    return { present: false, auth_cli_status: 'absent', auth_cli_changed: false }
+  }
+  const installed = installedCragV2Root(projectRoot, vm)
+  if (!installed) {
+    return { present: false, auth_cli_status: 'absent', auth_cli_changed: false }
+  }
+  const slotArch = cragSlotArch(projectRoot, vm, runtimeOptions)
+  const verified = verifyCragV2Tree(installed, { arch: slotArch, allowPreviousClaude: true })
+  let src = ''
+  try {
+    src = cragV2PackageRoot(projectRoot, slotArch)
+  } catch {
+    src = ''
+  }
+  if (!verified.ok) {
+    return {
+      present: true,
+      auth_cli_status: 'invalid',
+      auth_cli_changed: true,
+      auth_cli_code: verified.code,
+      ...(verified.reason ? { auth_cli_reason: verified.reason } : {}),
+    }
+  }
+  const destDir = wrapCliHomeDir(projectRoot, vm.id)
+  if (src && cragV2WouldChange(src, destDir, false, slotArch)) {
+    return { present: true, auth_cli_status: 'outdated', auth_cli_changed: true }
+  }
+  return { present: true, auth_cli_status: 'ok', auth_cli_changed: false }
+}
+
+/**
+ * Ensure a local slot's staged `.kin/crag-v2` official Claude CLI tree is valid and current.
+ * - For CRAG inference slots, an existing tree is verified fail-closed and never silently overwritten.
+ * - For wrap/cc slots, an invalid (e.g. legacy unsigned 3.1.3) or outdated tree self-heals from the
+ *   control plane's verified package with `select: false`, leaving `kin-kernel` and `kernel.json` untouched.
+ */
+export function ensureStagedAuthCragV2(
+  projectRoot,
+  vm,
+  { uid = null, gid = null, routing = {}, ...runtimeOptions } = {},
+) {
+  const slotArch = cragSlotArch(projectRoot, vm, runtimeOptions)
+  const installed = installedCragV2Root(projectRoot, vm)
+  const hasManifest = Boolean(installed && fs.existsSync(path.join(installed, 'manifest.json')))
+  const cragInference = isCragInferenceSlot(projectRoot, vm, { routing })
+
+  if (hasManifest) {
+    const verified = verifyCragV2Tree(installed, { arch: slotArch, allowPreviousClaude: true })
+    if (cragInference) {
+      return verified.ok ? { ok: true, changed: false, healed: false, verified } : verified
+    }
+    let src = ''
+    try {
+      src = cragV2PackageRoot(projectRoot, slotArch)
+    } catch (error) {
+      if (verified.ok) return { ok: true, changed: false, healed: false, verified }
+      return {
+        ok: false,
+        code: error.code || verified.code,
+        ...(verified.reason ? { reason: verified.reason } : {}),
+        error: error.message || verified.error,
+      }
+    }
+    const destDir = wrapCliHomeDir(projectRoot, vm.id)
+    if (!verified.ok) {
+      if (!src) return verified
+      const staged = materializeCragV2(projectRoot, vm, { uid, gid, select: false, ...runtimeOptions })
+      if (!staged.ok) return staged
+      const rechecked = verifyCragV2Tree(installed, { arch: slotArch, allowPreviousClaude: true })
+      if (!rechecked.ok) return rechecked
+      return { ok: true, changed: true, healed: true, verified: rechecked }
+    }
+    if (src && cragV2WouldChange(src, destDir, false, slotArch)) {
+      const staged = materializeCragV2(projectRoot, vm, { uid, gid, select: false, ...runtimeOptions })
+      if (!staged.ok) return staged
+      const rechecked = verifyCragV2Tree(installed, { arch: slotArch, allowPreviousClaude: true })
+      if (!rechecked.ok) return rechecked
+      return { ok: true, changed: staged.changed === true, healed: false, verified: rechecked }
+    }
+    return { ok: true, changed: false, healed: false, verified }
+  }
+
+  const staged = materializeCragV2(projectRoot, vm, { uid, gid, select: false, ...runtimeOptions })
+  if (!staged.ok) return staged
+  const nextInstalled = installedCragV2Root(projectRoot, vm)
+  if (!nextInstalled) return { ok: true, changed: staged.changed === true, healed: false }
+  const rechecked = verifyCragV2Tree(nextInstalled, { arch: slotArch, allowPreviousClaude: true })
+  if (!rechecked.ok) return rechecked
+  return { ok: true, changed: staged.changed === true, healed: false, verified: rechecked }
 }
 
 function isFile(p) {
@@ -2308,6 +2435,21 @@ export function materializeWrapCli(
     const crag = materializeCragV2(projectRoot, vm, { uid, gid, select: false, ...runtimeOptions })
     if (!crag.ok) return crag
   }
+  let authCliChanged = false
+  if (!isKvmRuntime(vm) && !isCodexVm(vm) && !clusterDockerSlot(vm) && installedCragV2Root(projectRoot, vm)) {
+    const slotArch = cragSlotArch(projectRoot, vm, runtimeOptions)
+    let cragSrc = ''
+    try {
+      cragSrc = cragV2PackageRoot(projectRoot, slotArch)
+    } catch (error) {
+      return { ok: false, code: error.code, error: error.message }
+    }
+    if (cragSrc) {
+      const crag = materializeCragV2(projectRoot, vm, { uid, gid, select: false, ...runtimeOptions })
+      if (!crag.ok) return crag
+      authCliChanged = crag.changed === true
+    }
+  }
   const dest = wrapCliHomeDir(projectRoot, vm.id)
   fs.mkdirSync(dest, { recursive: true })
   const kernelChanged = installKernelPayload(src, dest, projectRoot)
@@ -2332,6 +2474,7 @@ export function materializeWrapCli(
     src,
     changed,
     kernel_changed: changed,
+    auth_cli_changed: authCliChanged,
     glibc_shim: isDir(path.join(dest, WRAP_GLIBC_DIR)),
     wrapper: isFile(path.join(dest, WRAP_KERNEL_WRAPPER)),
     kernel_bin: isFile(path.join(dest, WRAP_KERNEL_BIN)),
@@ -2687,7 +2830,16 @@ export function inspectKernelChanges(projectRoot, vms, { routing, nativeCliOptio
     }
     const kernelChanged =
       payloadWouldChange(sample.dir, destDir, projectRoot, native) || Boolean(vm?.kernel_restart_pending)
-    items.push({ id: vm.id, dataplane, ok: true, kernel_changed: kernelChanged })
+    const authCli = inspectStagedAuthCragV2(projectRoot, vm, runtimeOptions)
+    items.push({
+      id: vm.id,
+      dataplane,
+      ok: true,
+      kernel_changed: kernelChanged,
+      auth_cli_status: authCli.auth_cli_status,
+      auth_cli_changed: authCli.auth_cli_changed,
+      ...(authCli.auth_cli_reason ? { auth_cli_reason: authCli.auth_cli_reason } : {}),
+    })
   }
   const failed = items.filter((item) => !item.ok)
   const changed = items.filter((item) => item.kernel_changed === true)

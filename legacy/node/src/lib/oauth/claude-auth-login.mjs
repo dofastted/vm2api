@@ -2,16 +2,18 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { inspectContainer } from '../vm/vm-runtime.mjs'
 import { execCapture, inspectContainerOrNull } from '../cluster/docker-remote.mjs'
+import { pushCragSlot } from '../cluster/remote-slot-files.mjs'
 import { isCustomOsSlot, resolveHostSharedStoreDir, validateReadOnlyNoFollowPath } from '../vm/custom-os-runtime.mjs'
 import { resolveActiveCragClaude } from '../vm/slot-engine.mjs'
 import { slotExecCmd, slotExecContainer } from '../vm/slot-exec.mjs'
 import { slotHost } from '../vm/slot-host.mjs'
+import { withVmLock } from '../vm/vm-file.mjs'
 import { flattenOauthIdentity } from './oauth-identity.mjs'
 import {
   cragSlotArch,
   cragV2PackageRoot,
+  ensureStagedAuthCragV2,
   installedCragV2Root,
-  materializeCragV2,
   resolveSharedStoreCragCurrentDir,
   verifyCragV2Tree,
 } from '../vm/wrap-cli-runtime.mjs'
@@ -21,8 +23,8 @@ export const AUTH_LOGIN_FLAVOR = 'claude_code'
 
 const SHARED_CURRENT_TARGET_RE = /^versions\/(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)\/claude$/
 
-function fail(code, message) {
-  return Object.assign(new Error(message), { code })
+function fail(code, message, reason = '') {
+  return Object.assign(new Error(message), { code, ...(reason ? { reason } : {}) })
 }
 
 function usesCustomOsSharedStore(vm, opts = null) {
@@ -163,23 +165,14 @@ export function stageBundledAuthClaude(projectRoot, vm, opts = null) {
     verifySharedStoreAuthClaude(projectRoot, vm, opts)
     return
   }
-  const slotArch = cragSlotArch(projectRoot, vm)
-  const installed = installedCragV2Root(projectRoot, vm)
-  if (installed && fs.existsSync(path.join(installed, 'manifest.json'))) {
-    const verified = verifyCragV2Tree(installed, { arch: slotArch, allowPreviousClaude: true })
-    if (!verified.ok) throw fail(verified.code, verified.error)
-    return
-  }
-  // Older login sessions copied only Claude into this directory. Complete that
-  // tree even when the executable exists, so license reads can verify it.
-  const staged = materializeCragV2(projectRoot, vm, { select: false })
-  if (!staged.ok) throw fail(staged.code, staged.error)
+  const staged = ensureStagedAuthCragV2(projectRoot, vm, opts && typeof opts === 'object' ? opts : {})
+  if (!staged.ok) throw fail(staged.code, staged.error, staged.reason)
 }
 
 export async function assertAuthLoginReady(
   projectRoot,
   vm,
-  { inspect = inspectContainer, cliExists = null, ...storeOpts } = {},
+  { inspect = inspectContainer, cliExists = null, pushRemoteCrag = pushCragSlot, ...storeOpts } = {},
 ) {
   const host = slotHost(vm)
   const container = slotExecContainer(vm)
@@ -192,14 +185,34 @@ export async function assertAuthLoginReady(
   }
   if (!running) throw fail('container_not_ready', '虚拟机尚未运行，请先启动再打开终端')
 
-  stageBundledAuthClaude(projectRoot, vm, storeOpts)
+  const lockKey = projectRoot && vm?.id ? path.join(projectRoot, 'vms', `${vm.id}.json`) : null
+  if (lockKey) {
+    await withVmLock(lockKey, () => stageBundledAuthClaude(projectRoot, vm, storeOpts))
+  } else {
+    stageBundledAuthClaude(projectRoot, vm, storeOpts)
+  }
   const bin = resolveAuthLoginClaude(vm, { ...storeOpts, projectRoot })
-  const { Cmd, User } = slotExecCmd(vm, ['sh', '-c', 'test -f "$1" && test -x "$1"', 'auth-cli', bin], {
-    user: host.execUser(vm),
-  })
-  const present = cliExists
-    ? await cliExists(bin, vm)
-    : (await execCapture(host.dockerApi(), container, Cmd, { user: User, timeoutMs: 30_000 })).exitCode === 0
+  const checkPresent = async () => {
+    const { Cmd, User } = slotExecCmd(vm, ['sh', '-c', 'test -f "$1" && test -x "$1"', 'auth-cli', bin], {
+      user: host.execUser(vm),
+    })
+    return cliExists
+      ? await cliExists(bin, vm)
+      : (await execCapture(host.dockerApi(), container, Cmd, { user: User, timeoutMs: 30_000 })).exitCode === 0
+  }
+  let present = await checkPresent()
+  if (!present && host.bakedKernel && !host.native && projectRoot && typeof pushRemoteCrag === 'function') {
+    const refreshRemote = async () => {
+      if (await checkPresent()) return true
+      try {
+        await pushRemoteCrag(vm, projectRoot, null, { required: false })
+      } catch {
+        // Keep fail-closed behavior below if the node is unreachable or push fails.
+      }
+      return await checkPresent()
+    }
+    present = lockKey ? await withVmLock(lockKey, refreshRemote) : await refreshRemote()
+  }
   if (!present) throw fail('claude_cli_missing', 'CRAG 包内原生 Claude Code 不存在或不可执行，请先同步客户端')
   return bin
 }
