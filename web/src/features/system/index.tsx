@@ -54,7 +54,6 @@ export function SystemPromptPage() {
   const routing = useQuery(routingQueryOptions())
   const qc = useQueryClient()
   const [draft, setDraft] = useState<Record<string, unknown>>({})
-  const [personaProblems, setPersonaProblems] = useState<string[]>([])
   const [discardKey, setDiscardKey] = useState(0)
   const [brand, setBrand] = useState<SystemPromptBrand>('anthropic')
   const prevServerRef = useRef<Record<string, unknown> | undefined>(undefined)
@@ -159,16 +158,11 @@ export function SystemPromptPage() {
   const googleProblem = cragGeminiPromptProblem(
     draft.compatibility as Record<string, unknown> | undefined
   )
-  const problems = [
-    ...personaProblems,
-    ...(googleProblem ? [googleProblem] : []),
-  ]
-  const blocked = problems.length > 0
+  const blocked = Boolean(googleProblem)
 
   const discard = () => {
     pendingSaveRef.current = null
     setDraft(routing.data ?? {})
-    setPersonaProblems([])
     setDiscardKey((k) => k + 1)
   }
 
@@ -178,7 +172,7 @@ export function SystemPromptPage() {
       e.preventDefault()
       if (!dirty || save.isPending) return
       if (blocked) {
-        toast.error(problems[0])
+        toast.error(googleProblem)
         return
       }
       save.mutate()
@@ -252,7 +246,6 @@ export function SystemPromptPage() {
               onChange={(next) =>
                 setDraft((prev) => ({ ...prev, compatibility: next }))
               }
-              onProblemsChange={setPersonaProblems}
             />
           </div>
           <div
@@ -280,7 +273,7 @@ export function SystemPromptPage() {
       </div>
       {dirty ? (
         <SaveBar
-          blockedReason={blocked ? problems[0] : undefined}
+          blockedReason={googleProblem || undefined}
           saving={save.isPending}
           onSave={() => save.mutate()}
           onDiscard={discard}

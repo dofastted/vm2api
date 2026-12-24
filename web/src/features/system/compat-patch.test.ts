@@ -1,7 +1,10 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { setPresetFlag } from '@/lib/persona-template'
-import type { Compat } from '@/features/settings/persona-drafts'
+import {
+  isPresetSectionEnabled,
+  presetFlagEnabled,
+  setPresetFlag,
+} from '@/lib/persona-template'
 import {
   compatibilityPatch,
   mergeRoutingDraftFromServer,
@@ -12,6 +15,8 @@ import {
   cragGeminiSystemPlacementFromCompat,
   setCragGeminiPersona,
 } from './google-prompt'
+
+type Compat = Record<string, unknown>
 
 describe('system prompt save body', () => {
   it('resends an explicit Google preset after undo during an in-flight legacy save', () => {
@@ -581,5 +586,62 @@ describe('system prompt save body', () => {
       craggemini_system_prompt_tag: 'server_updated_tag',
       craggemini_system_prompt: 'Unsaved local draft',
     })
+  })
+})
+
+describe('prompt page shows what the gateway does', () => {
+  const stored = {
+    persona_preset: 'official_full',
+    persona_inject: 'official_full',
+    persona_templates: {
+      official: [{ id: 'identity', type: 'text', text: 'OLD_TEMPLATE' }],
+      zero: [{ id: 'billing', type: 'text', text: '{{billing_semi}} p=<x>' }],
+    },
+    agent_standing: 'OLD_STANDING',
+    agent_standing_presets: { official_full: true },
+    agent_standing_hide_presets: { official_full: false },
+    persona_hide_presets: { zero: false },
+    persona_hides: true,
+    overlay_preset: 'official',
+    overlay_templates: {},
+    persona_standing: 'x',
+    persona_park: false,
+    zero_billing_key: 'p',
+    zero_billing_format: 'bare',
+    zero_billing_value: 'v',
+    model_env_extra: { 'claude-sonnet-5-5': 'OLD_SENTENCE' },
+    persona_timezone_presets: { custom: true },
+    persona_env_instructions_presets: { official_full: true },
+    model_env_extra_presets: { official_full: true },
+  }
+
+  it('toggling one switch changes that one value and saves nothing else', () => {
+    const draft = setPresetFlag(
+      structuredClone(stored),
+      'persona_timezone_presets',
+      'official_full',
+      false,
+      stored
+    )
+    expect(draft).toEqual({
+      ...stored,
+      persona_timezone_presets: { custom: true, official_full: false },
+    })
+    expect(compatibilityPatch(draft, stored).compatibility).toEqual({
+      persona_timezone_presets: { custom: true, official_full: false },
+      persona_preset: 'official_full',
+      persona_inject: 'official_full',
+    })
+  })
+
+  it('uses the gateway defaults for timezone, locale and guidance', () => {
+    for (const preset of ['official', 'official_full'] as const) {
+      expect(presetFlagEnabled({}, 'persona_timezone_presets', preset)).toBe(
+        true
+      )
+      expect(presetFlagEnabled({}, 'persona_locale_presets', preset)).toBe(true)
+    }
+    expect(isPresetSectionEnabled({}, 'official', 'guidance')).toBe(false)
+    expect(isPresetSectionEnabled({}, 'official_full', 'guidance')).toBe(true)
   })
 })
