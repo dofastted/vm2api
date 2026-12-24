@@ -4062,12 +4062,7 @@ mod phase3_risk_panel_tests {
 
     #[tokio::test]
     async fn pg_dynamic_rules_and_usage_logs_row_deserialization() {
-        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };
@@ -4211,12 +4206,7 @@ mod phase3_risk_panel_tests {
         use std::time::Duration;
         use tower::ServiceExt as _;
 
-        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };

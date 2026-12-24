@@ -1575,12 +1575,7 @@ mod tests {
 
     impl RiskTestPg {
         async fn open() -> Option<Self> {
-            let base_url = ["TEST_PG_URL", "VM2API_TEST_PG_URL"].iter().find_map(|k| {
-                std::env::var(k)
-                    .ok()
-                    .map(|v| v.trim().to_string())
-                    .filter(|v| !v.is_empty())
-            })?;
+            let base_url = crate::test_pg_url()?;
             static NEXT_SCHEMA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
             let seq = NEXT_SCHEMA.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let schema = format!(

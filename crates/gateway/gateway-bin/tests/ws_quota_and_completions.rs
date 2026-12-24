@@ -123,14 +123,7 @@ async fn rfc6455_read_server_text(stream: &mut TcpStream) -> String {
     }
 }
 
-fn test_pg_url() -> Option<String> {
-    ["TEST_PG_URL", "VM2API_TEST_PG_URL"].iter().find_map(|k| {
-        std::env::var(k)
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-    })
-}
+use gateway_store::test_pg_url;
 
 struct TestPg {
     base_url: String,

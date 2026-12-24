@@ -13,14 +13,7 @@ pub(crate) const SCHEDULER_HEALTH_SCHEMA: &str = concat!(
     include_str!("../../../../../../migrations/055_codex_drain_order.sql"),
 );
 
-fn test_pg_url() -> Option<String> {
-    ["TEST_PG_URL", "VM2API_TEST_PG_URL"].iter().find_map(|k| {
-        std::env::var(k)
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-    })
-}
+use gateway_store::test_pg_url;
 
 pub(crate) struct TestPg {
     base_url: String,

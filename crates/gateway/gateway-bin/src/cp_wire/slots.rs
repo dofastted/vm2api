@@ -1381,8 +1381,7 @@ mod tests {
     #[tokio::test]
     async fn pg_mirror_delete_and_retry_clear_slot_state_before_id_reuse() {
         use vm2_slot::lifecycle::VmPgMirror;
-        let Ok(url) = std::env::var("TEST_PG_URL").or_else(|_| std::env::var("VM2API_TEST_PG_URL"))
-        else {
+        let Some(url) = gateway_store::test_pg_url() else {
             return;
         };
         let schema = format!("mirror_{}", uuid::Uuid::new_v4().simple());
