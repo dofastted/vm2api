@@ -663,10 +663,15 @@ mod tests {
         assert_eq!(read()["claude"]["subscription_type"], "team");
         assert!(fable_plan_eligible(&read()));
         mirror().await.unwrap();
+        let refreshed_at =
+            vm2_oauth::js::date_parse(read()["claude"]["refreshed_at"].as_str().unwrap()).unwrap();
+        let pro_observed_at = vm2_oauth::js::now_ms()
+            .max(refreshed_at)
+            .max(observed_at + 1);
         publisher.publish_subscription(
             &slot.vm_id,
             &json!({"subscription_type":"pro",
-            "account_uuid":"a", "org_uuid":"o", "observed_at":observed_at + 1}),
+            "account_uuid":"a", "org_uuid":"o", "observed_at":pro_observed_at}),
         );
         assert!(!fable_plan_eligible(&read()));
         assert_eq!(syncs.load(Ordering::Relaxed), 2);
