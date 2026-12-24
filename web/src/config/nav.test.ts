@@ -5,6 +5,7 @@ import {
   canOpenPath,
   canonicalPath,
   canonicalViewId,
+  consoleEntry,
   hasPanelView,
   normalizeMeViews,
   viewForPath,
@@ -167,9 +168,11 @@ describe('pages each role can open', () => {
       '/crag-subscription',
       '/lifecycles',
       '/logs',
+      '/more',
       '/overview',
       '/specs',
       '/statistics',
+      '/todo',
       '/vm',
       '/vm/$id',
     ])
@@ -184,9 +187,11 @@ describe('pages each role can open', () => {
       '/keys',
       '/lifecycles',
       '/logs',
+      '/more',
       '/proxies',
       '/specs',
       '/statistics',
+      '/todo',
       '/vm',
       '/vm/$id',
     ])
@@ -206,8 +211,21 @@ describe('pages each role can open', () => {
 
   it('treats a missing view list as unrestricted and an empty one as none', () => {
     expect(openPages(null)).toEqual(PAGE_PATHS)
-    expect(openPages([])).toEqual(['/', '/account'])
+    expect(openPages([])).toEqual(['/', '/account', '/more'])
     expect(hasPanelView(['/keys'], 'keys')).toBe(true)
+  })
+})
+
+describe('mobile pages', () => {
+  it('ties 待办 to the vm view and leaves 更多 open to every account', () => {
+    expect(viewForPath('/todo')).toBe('vm')
+    expect(viewForPath('/more')).toBeNull()
+    expect(canOpenPath(['keys', 'logs'], '/todo')).toBe(false)
+  })
+
+  it('enters the console on 待办 on a phone and on 总览 elsewhere', () => {
+    expect(consoleEntry(true)).toBe('/todo')
+    expect(consoleEntry(false)).toBe('/overview')
   })
 })
 

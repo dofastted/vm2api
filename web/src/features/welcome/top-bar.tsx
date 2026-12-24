@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Link } from '@tanstack/react-router'
+import { consoleEntry } from '@/config/nav'
 import { DOCS_URL, REPO_URL } from '@/config/repo'
 import { ArrowRight, ArrowUpRight, Menu } from 'lucide-react'
 import { IconGithub } from '@/assets/brand-icons'
@@ -157,7 +158,7 @@ export function WelcomeTopBar({
                   size='sm'
                   className='group h-8 rounded-lg px-3.5 text-xs font-medium'
                 >
-                  <Link to='/overview'>
+                  <Link to={consoleEntry()}>
                     进入控制台
                     <ArrowRight
                       aria-hidden

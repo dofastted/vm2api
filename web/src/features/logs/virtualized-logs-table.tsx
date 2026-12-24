@@ -90,7 +90,7 @@ const CostTooltipContent = lazy(() =>
   import('./cost-tooltip').then((m) => ({ default: m.CostTooltipContent }))
 )
 
-function imageAmount(row: UsageLogRow) {
+export function imageAmount(row: UsageLogRow) {
   const amount = row.costBreakdown?.imageBilling?.actual_usd
   return amount == null ? '未扣费' : formatCurrency(amount, 8)
 }
@@ -305,7 +305,10 @@ function CostBadges({ row }: { row: UsageLogRow }) {
   return null
 }
 
-function rowInlineError(row: UsageLogRow, inFlight: boolean): string | null {
+export function rowInlineError(
+  row: UsageLogRow,
+  inFlight: boolean
+): string | null {
   if (inFlight) return null
   const isErr =
     (row.statusCode != null && row.statusCode >= 400) ||
@@ -914,7 +917,8 @@ const MobileLogRow = memo(function MobileLogRow({
           ) : null}
         </div>
         {hidden('provider') ? null : (
-          <div className='relative z-10 max-w-[42%] shrink-0 overflow-hidden'>
+          // 单个编号只有悬停说明，点它要落到整行上；重试多次的按钮照常能点。
+          <div className='pointer-events-none relative z-10 max-w-[42%] shrink-0 overflow-hidden **:data-[slot=popover-trigger]:pointer-events-auto'>
             <ProviderCell
               row={row}
               onChainItemClick={(chainIndex, event, popoverTriggerEl) =>
@@ -988,6 +992,12 @@ export type LiveAnimationBus = {
 
 const LIVE_ANNOUNCEMENT_THROTTLE_MS = 5000
 
+/** 换掉手机上的默认卡片行；高度按行给，展开的那行可以更高。 */
+export type LogCard = {
+  height: (row: UsageLogRow) => number
+  render: (row: UsageLogRow, timeMode: 'relative' | 'absolute') => ReactNode
+}
+
 /**
  * 键集游标的无限虚拟列表（hub `VirtualizedLogsTable`）。
  * 轮询只在列表停在顶部附近时进行：往下翻时重拉所有已加载页既慢又会打乱阅读。
@@ -1018,6 +1028,8 @@ export function VirtualizedLogsTable({
   onFetchingChange,
   liveAnimationBus,
   onClearFilters,
+  card,
+  inFlightOnly = false,
 }: {
   filters: UsageLogFilters
   autoRefreshEnabled: boolean
@@ -1047,6 +1059,9 @@ export function VirtualizedLogsTable({
   onFetchingChange?: (fetching: boolean) => void
   liveAnimationBus?: LiveAnimationBus
   onClearFilters?: () => void
+  card?: LogCard
+  /** 只看进行中。后端没有这个条件；进行中的请求都并在第一页，不用往后翻。 */
+  inFlightOnly?: boolean
 }) {
   const isMobile = useIsMobile()
   const rowHeights = getLogsRowHeights(appearance.fontSize)
@@ -1109,13 +1124,14 @@ export function VirtualizedLogsTable({
   const {
     data,
     fetchNextPage,
-    hasNextPage,
+    hasNextPage: morePages,
     isFetching,
     isFetchNextPageError,
     isFetchingNextPage,
     isPlaceholderData,
     refetch,
   } = query
+  const hasNextPage = morePages && !inFlightOnly
   const snapshotReady = Boolean(data && !isPlaceholderData)
   const fetchingAny = Boolean(
     isFetching ||
@@ -1129,10 +1145,10 @@ export function VirtualizedLogsTable({
   useEffect(() => {
     onFetchingChange?.(fetchingAny)
   }, [fetchingAny, onFetchingChange])
-  const allLogs = useMemo(
-    () => dedupeUsageLogs(data?.pages.flatMap((page) => page.logs) ?? []),
-    [data]
-  )
+  const allLogs = useMemo(() => {
+    const rows = dedupeUsageLogs(data?.pages.flatMap((page) => page.logs) ?? [])
+    return inFlightOnly ? rows.filter(isInFlightLog) : rows
+  }, [data, inFlightOnly])
   const isForwardPaginationError = useMemo(() => {
     if (livePaginationError) return true
     if (!query.error) return false
@@ -1213,7 +1229,10 @@ export function VirtualizedLogsTable({
     hasNextPage: canAutoFetch && !lastPageEmpty,
     isFetchingNextPage,
     fetchNextPage,
-    estimateSize: () => rowHeight,
+    estimateSize: (index) => {
+      const row = card && allLogs[index]
+      return row ? card.height(row) : rowHeight
+    },
     overscan: 10,
     loadMoreThreshold: 5,
     scrollTopThreshold: SCROLL_TOP_THRESHOLD,
@@ -1252,7 +1271,7 @@ export function VirtualizedLogsTable({
       cancelAnimationFrame(frame)
       if (rootEl) delete rootEl.dataset.remeasuring
     }
-  }, [isMobile, rowHeight, clearLiveShifting])
+  }, [isMobile, rowHeight, card, clearLiveShifting])
 
   // 实时新行/终态转换动效通过 DOM 属性直接写入，不走 React state，避免整表重渲。
   useEffect(() => {
@@ -1665,7 +1684,9 @@ export function VirtualizedLogsTable({
             'opacity-60 transition-opacity duration-150 motion-reduce:transition-none'
         )}
       >
-        {hasActiveFilters ? (
+        {inFlightOnly ? (
+          <span>现在没有进行中的请求</span>
+        ) : hasActiveFilters ? (
           <>
             <span>没有符合当前筛选条件的日志</span>
             {onClearFilters ? (
@@ -2143,7 +2164,9 @@ export function VirtualizedLogsTable({
                         data-logs-row-inner=''
                         className='flex h-full w-full items-center'
                       >
-                        {isMobile ? (
+                        {card ? (
+                          card.render(row, timeMode)
+                        ) : isMobile ? (
                           <MobileLogRow
                             row={row}
                             hidden={isHidden}
@@ -2179,7 +2202,7 @@ export function VirtualizedLogsTable({
           className={cn(
             'fixed z-50 shadow-lg active:scale-[0.98] motion-reduce:active:scale-100',
             isMobile
-              ? 'inset-x-4 bottom-[max(1rem,env(safe-area-inset-bottom))]'
+              ? 'inset-x-4 bottom-[calc(1rem+var(--bottom-inset))]'
               : 'right-4 bottom-[max(1rem,env(safe-area-inset-bottom))] sm:right-8 sm:bottom-8'
           )}
           onClick={onLiveFlush}
@@ -2195,7 +2218,7 @@ export function VirtualizedLogsTable({
           className={cn(
             'fixed z-50 shadow-lg active:scale-[0.98] motion-reduce:active:scale-100',
             isMobile
-              ? 'inset-x-4 bottom-[max(1rem,env(safe-area-inset-bottom))]'
+              ? 'inset-x-4 bottom-[calc(1rem+var(--bottom-inset))]'
               : 'right-4 bottom-[max(1rem,env(safe-area-inset-bottom))] sm:right-8 sm:bottom-8'
           )}
           onClick={scrollToTop}

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useSearch } from '@tanstack/react-router'
+import { consoleEntry } from '@/config/nav'
 import { DOCS_URL } from '@/config/repo'
 import { Eye, EyeOff, LogIn, ShieldCheck } from 'lucide-react'
 import { toast } from 'sonner'
@@ -76,7 +77,7 @@ export function LoginPage() {
       await navigate({ to: '/welcome', search: { setup: true } })
       return
     }
-    await navigate({ to: '/overview' })
+    await navigate({ to: consoleEntry() })
   }
 
   async function onSubmit(event: React.FormEvent) {
