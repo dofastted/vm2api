@@ -1,10 +1,10 @@
 # API 用法
 
-协议口默认本机 `:8787`（生产可用 nginx 反代）。本文只写 **现在代码里的客户端契约**（对外 `/v1` 接口契约保持稳定；内部 Node Legacy 调度残余/协议整流/旧风控/本地缓存业务层计划在 `1.5.15` / `v1.5.150` 系列后下线，详见 [技术路线](技术路线.md#5-和实现目录的对应)）。面板口见 [PANEL_API.md](PANEL_API.md)。出站行为见 [PROTOCOL.md](PROTOCOL.md)。
+协议口默认本机 `:8787`（生产可用 nginx 反代）。本文只写 **现在代码里的客户端契约**（对外 `/v1` 接口由 Rust 网关 `kin-gateway` 提供，实现目录见 [技术路线](技术路线.md#5-和实现目录的对应)）。面板口见 [PANEL_API.md](PANEL_API.md)。出站行为见 [PROTOCOL.md](PROTOCOL.md)。
 
 ```mermaid
 flowchart LR
-  C[客户端] -->|Bearer / x-api-key| N[Node /v1]
+  C[客户端] -->|Bearer / x-api-key| N[kin-gateway /v1]
   N -->|cli-hop| K[Rust kernel / Claude Code]
   K -->|SOCKS5 或本地出口| A[Console API]
   A -->|SSE| K
@@ -69,7 +69,7 @@ OpenAI 模型页的 Fast 开关只对已同步、已启用且目录明确声明 
 - **文件校验**：以容器魔数判定类型（WAV、MP3/MPEG 帧、AAC ADTS、M4A/MP4 `ftyp`、Ogg/Opus、FLAC、WebM/Matroska、AIFF），扩展名与 `Content-Type` 只做白名单检查；改了扩展名的非音频内容返回 400 `invalid_audio_file`，不产生上游请求。文件上限 25 MiB，且不超过当前入站体积上限换算成 base64 后可容纳的大小（默认 32 MiB 入站上限下约 24 MiB），超限返回 413 `file_too_large`。
 - **结果过滤**：丢弃 `thought` 分片；无正文返回 502 `transcription_empty`；不足 320 字符且含“请提供音频”类话术的回复视为模型未读到音频，返回 502 `transcription_refused`。
 - **时间轴**：Gemini 不返回分段时间。`verbose_json` / `srt` / `vtt` 只给一个从 0 开始的分段；WAV、FLAC 由文件头算出精确时长作为结束时间，其他容器 `duration` / `end` 为 `null`，字幕结束时间写 `99:59:59`。
-- **不可用时**：Gemini 与 API 数据面平台都关闭时返回 503 `transcription_backend_disabled`，不回落 Node。
+- **不可用时**：Gemini 与 API 数据面平台都关闭时返回 503 `transcription_backend_disabled`。
 - **通道限制**：当前 CRAGGemini 只接受图片 `inlineData`，选到 CRAGGemini 槽位的转录会收到上游 400；Google AI Plan 与 Gemini API Key 直连通道可正常处理音频。
 
 ### Codex 文件上传 `/v1/files`
@@ -174,7 +174,7 @@ tool_timeout_sec = 320
 | `content-type: application/json` | 必填 |
 | `x-session-id` / `x-conversation-id` / `x-claude-code-session-id` | sticky 键（见 `routing.sticky`） |
 | 交付模式 `verified` | 缓冲到 `message_stop` 再回放 |
-| 缓存 TTL `1h` | Node 新增点的缺省值；`x-kin-cache-ttl: 5m` 参与首次会话选择，不覆盖 native 透传 caller / 模板显式 TTL |
+| 缓存 TTL `1h` | 网关新增点的缺省值；`x-kin-cache-ttl: 5m` 参与首次会话选择，不覆盖 native 透传 caller / 模板显式 TTL |
 | 调试开关 | 单请求日志模式 |
 | 钉槽（仅 master） | 虚拟机测试 loopback |
 | `X-Request-ID` | 原样回写响应头 |
@@ -243,7 +243,7 @@ curl -sS http://127.0.0.1:8787/v1/chat/completions \
   }'
 ```
 
-转换（`convert.mjs`）：
+转换：
 
 | OpenAI | 上游 Messages |
 |--------|----------------|
@@ -613,7 +613,7 @@ Claude Code Usage Policy `API Error`（含内核报成 400 的）不换号、不
 | `kernel_unavailable` | 503 | CLI 正在恢复或恢复预算耗尽；换到可用 VM |
 | `upstream_timeout` | 504 | 上游或 job 静默超时 |
 
-上游 400/404、401/403、429、5xx 分别保留 `upstream_invalid_request`、`upstream_auth_error`、`upstream_rate_limit`、`upstream_error`（过载为 `upstream_overloaded` / 529）。一次 native job 只发一次上游请求；CLI 不做隐藏重试、换模型或流式转非流式，重放预算由 Node 统一计数。
+上游 400/404、401/403、429、5xx 分别保留 `upstream_invalid_request`、`upstream_auth_error`、`upstream_rate_limit`、`upstream_error`（过载为 `upstream_overloaded` / 529）。一次 native job 只发一次上游请求；CLI 不做隐藏重试、换模型或流式转非流式，重放预算由网关统一计数。
 
 客户端取消经内部鉴权的 `POST /internal/v1/cancel {"request_id":"单次 hop ID"}` 传到 CLI。每次执行使用不同 ID；提前到达的取消也阻止后续提交。HTTP 断开是第二条兜底路径。取消不会触发重试、账号处罚或重启；CLI 任务真正结束并返回匹配 `cancel_ack` 前，内核不复用该 slot。取消一个任务不阻塞其他 slot 或探活。
 
@@ -622,12 +622,12 @@ Claude Code Usage Policy `API Error`（含内核报成 400 的）不换号、不
 1. Cancel ack 超过 30 秒：只关闭该 slot，最多重发 3 次取消，间隔 30 / 60 / 120 秒；匹配的迟到 ack 恢复该 slot。
 2. 共享 CLI 60 秒无输出且有在途任务、job 超时或出现关闭 slot：用 `ping` / `pong` 探测，最多 3 次，间隔 10 秒。正常长请求可回答 pong，不按请求总时长判死。
 3. 探活失败、进程退出、stdin 断管 / 写入超过 10 秒、全部 slot 关闭或至少半数关闭且无在途任务：内核只重启 CLI 子进程，10 分钟内最多 3 次，等待 10 / 30 / 60 秒。
-4. 内核不可达或 CLI 恢复已耗尽：Node watchdog 才重启容器，1 小时内最多 3 次，每次先等待 1 / 5 / 15 分钟。
+4. 内核不可达或 CLI 恢复已耗尽：控制面 watchdog 才重启容器，1 小时内最多 3 次，每次先等待 1 / 5 / 15 分钟。
 5. 容器恢复仍失败：停止自动重启，排除该 VM（粘性与诊断 pin 都不能绕过），经配置的通知渠道告警。观察到内核恢复健康后解除故障；运行中的 `cli-node` / CRAG（及历史遗留 `cc-node`）保留原有不重启例外。
 
 VM / 节点下线通知由「设置 → 系统 → 通知」的 `notify.events.vm_down` 控制，默认开启，并遵循通知总开关及各通道开关。通知监控按 `notify.interval_sec`（默认 60 秒）读取调度器使用的节点 SSH 连通状态、watchdog 终止故障及 VM 运行状态；节点失联、内核恢复预算耗尽，或运行中的 VM 变为 stopped/dead/error 时，经已配置的 Telegram、企业微信群机器人、飞书群自定义机器人、钉钉群自定义机器人及邮件通道发送 VM ID、节点 ID 和原因。它不额外发起模型推理探测。
 
-「设置 → 系统 → 通知 → 渠道、事件与报告 → OpenAI 单个账号频繁出错」默认关闭。开启总通知及 `notify.events.account_upstream_error_burst` 后，Rust 网关和 Node 的 Codex 文本转发路径都按账号记录已确认发送至上游并返回过载的尝试；每次检查最近 `notify.thresholds.account_error_window_min` 分钟（默认 5，范围 1–60），次数达到 `notify.thresholds.account_error_threshold`（默认 5，范围 1–10000）即发告警。通知同时显示过载尝试数与涉及的请求数。例如，同一请求在 A 上过载 5 次、切到 B 后成功，只计入 A 的 5 次过载、1 个请求。流式响应在 HTTP 200 之后明确报过载也计入；不统计只有状态码、发送状态未知、额度不足、本地冷却、客户端取消或仅有临时令牌身份的请求。记录从启用后开始，不需要 debug 日志。关闭请求日志时只保留告警所需的最小尝试记录，不记录原始账号或响应正文。
+「设置 → 系统 → 通知 → 渠道、事件与报告 → OpenAI 单个账号频繁出错」默认关闭。开启总通知及 `notify.events.account_upstream_error_burst` 后，Codex 文本转发路径按账号记录已确认发送至上游并返回过载的尝试；每次检查最近 `notify.thresholds.account_error_window_min` 分钟（默认 5，范围 1–60），次数达到 `notify.thresholds.account_error_threshold`（默认 5，范围 1–10000）即发告警。通知同时显示过载尝试数与涉及的请求数。例如，同一请求在 A 上过载 5 次、切到 B 后成功，只计入 A 的 5 次过载、1 个请求。流式响应在 HTTP 200 之后明确报过载也计入；不统计只有状态码、发送状态未知、额度不足、本地冷却、客户端取消或仅有临时令牌身份的请求。记录从启用后开始，不需要 debug 日志。关闭请求日志时只保留告警所需的最小尝试记录，不记录原始账号或响应正文。
 
 同站点按归属和上游账号归并，同一账号换槽不会把一次事故拆开，槽位换绑新账号也不会继承旧计数。持续达标只通知一次，使用既有通知通道和免打扰策略；窗口降到阈值以下后可再次触发，不发送恢复通知，也不改变调度。
 
@@ -688,7 +688,7 @@ stateDiagram-v2
 - Claude 号池重试预算：每个 VM 每请求最多 3 次实际执行；准入竞争失败不算一次执行。Web 设置的 `failover.max_accounts_per_request` 严格限制单请求账号总数（含首号，`1–16`，默认 `4`），`max_account_switches` 严格限制切号次数；达到任一上限就不再尝试新账号，返回最后一次错误。`max_total_attempts` 限制同号重试，整个请求仍受 `total_retry_deadline_ms` 限制。上游 400 `refusal_guard` 直接终止，不修复重试、不切号。
 - 流空闲上限：上游流连续无事件超过 `failover.stream_idle_timeout_ms`（默认 180 秒，面板「设置 → 对应厂牌 → 调度 → 详细设置 → 超时与保活」可调，30 秒–60 分钟）即判超时。网关、槽内 kernel 的流空闲上限和 job 看门狗（kernel 读的是不带前缀的环境变量 `JOB_IDLE_SECS`，由 kernel 启动脚本从 `kernel.json` 读取并导出；`KIN_JOB_IDLE_SECS` 不生效）共用这个值。保存后立即热写入各槽 `kernel.json`；job 看门狗只在 kernel 启动时读取，所以值变化后各运行中的 Claude 槽会在没有任务时自动重启 kernel（有任务则等它结束，另每 15 秒复查一次）。不带 `eager_input_streaming` 时，上游会把大工具入参（如长 `Write` 内容）整段缓冲，期间可能静默数分钟。未配置时用环境变量 `KIN_STREAM_IDLE_TIMEOUT`。
 - 排队保活（仅 Claude `stream: true`）：选席、同会话串行、失败重试都发生在上游尝试开始之前，这段时间原先不下发任何字节。Cloudflare 约 100 秒收不到响应会回 524。`failover.queue_keepalive_delay_ms`（默认 60 秒，上限 90 秒，也可用 `KIN_QUEUE_KEEPALIVE_DELAY`）过后开始写 SSE `event: ping`，间隔与 `stream_keepalive_ms` 相同，并一直持续到首个内容事件。延迟之内失败仍是 HTTP 429/529/503。一旦写出 ping，状态码不能再改，后续失败改为 SSE `event: error`（例如 `overloaded_error`）。同会话排队另有号池级 `session_queue_timeout_ms`（号池中心配置，默认 60 秒），超时按 529 `overloaded_error` 返回，不会和仍在跑的上一轮并发。Codex / OpenAI 路径不变。
-- 流内保活帧：流开始后上游静默时定期下发保活（Node 使用 `failover.stream_keepalive_ms`，Rust 数据面沿用 15 秒间隔）。OpenAI 协议默认是 SSE 注释 `: keepalive`；Responses 协议上的 Codex（User-Agent 以 originator 开头，如 `codex_cli_rs/`、`codex-tui/`、`codex_exec/`、`codex_vscode/`、`codex_chatgpt_desktop/`、`Codex Desktop/`）改为收到不带 `response` 负载的 `response.in_progress` 事件：HTTP SSE 使用 `event:` / `data:` 帧，WebSocket 使用 JSON 事件；Rust 编码器沿用同一事件序号递增，并在终止后停止保活。Codex 的 `stream_idle_timeout_ms`（默认 300 秒）只认 SSE 事件，注释不会重置它：上游长时间静默（例如模型一次生成很大的工具参数）时，即使注释保活一直在发，Codex 也会判定空闲、断开并整轮重试。Codex 解析并忽略 `response.in_progress`，只用它重置空闲计时。
+- 流内保活帧：流开始后上游静默时定期下发保活（间隔 15 秒）。OpenAI 协议默认是 SSE 注释 `: keepalive`；Responses 协议上的 Codex（User-Agent 以 originator 开头，如 `codex_cli_rs/`、`codex-tui/`、`codex_exec/`、`codex_vscode/`、`codex_chatgpt_desktop/`、`Codex Desktop/`）改为收到不带 `response` 负载的 `response.in_progress` 事件：HTTP SSE 使用 `event:` / `data:` 帧，WebSocket 使用 JSON 事件；Rust 编码器沿用同一事件序号递增，并在终止后停止保活。Codex 的 `stream_idle_timeout_ms`（默认 300 秒）只认 SSE 事件，注释不会重置它：上游长时间静默（例如模型一次生成很大的工具参数）时，即使注释保活一直在发，Codex 也会判定空闲、断开并整轮重试。Codex 解析并忽略 `response.in_progress`，只用它重置空闲计时。
 - 工具参数流式下发：`failover.eager_tool_streaming`（默认开，面板「设置 → Anthropic → 调度 → 详细设置 → 连接」开关；显式 `false` 关闭）。开启后给所有自定义工具加 `eager_input_streaming: true`（服务端工具不动），上游边生成边下发大参数，不再长时间静默。这与官方 Claude Code 开启细粒度工具流式时的形态一致：官方只在直连官方 base URL 且服务端开关 `tengu_fgts` 打开，或设置 `CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING=1` 时给全部工具加这个字段，所以经中转的客户端默认不带。客户端自己带了这个布尔值时以客户端为准。参数在 `max_tokens` 截断时可能是不完整的 JSON。OpenAI chat/responses 入口的 function 工具在转成 Anthropic 后同样加这个字段。
 - 默认情况下, 带显式 `parent_session_id` / `root_session_id` 的子请求按父会话亲和选 VM, 每个子会话单独占席.
 - 家族模式下, 带 `x-claude-code-agent-id` 的请求沿用派生子会话 ID 时的根. 优先读 `metadata.user_id.session_id`, 其次是会话头 (如 `x-session-id`) 和请求体会话键 (如 `conversation_id`). 其他请求可用 `metadata.root_session_id` 或 `x-kin-root-session` 显式声明根. 仅有 `parent_session_id` 或 `x-kin-parent-session` 的请求按普通主会话占席. Agent summary 带 agent-id 时按同一顺序读根, 否则取 metadata 中的会话 ID. 已验证的摘要计入 m, 保留独立执行身份和空 `stickyKey`.

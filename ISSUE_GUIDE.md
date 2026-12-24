@@ -152,7 +152,7 @@ VM 创建、导入、启动、重置失败时提供：
 
 如果你读过代码，欢迎附上：
 
-- 可疑位置的 permalink（GitHub 文件页按 `y` 得到带 commit 的固定链接），例如 `src/lib/vm/provisioning.mjs#L120-L140`
+- 可疑位置的 permalink（GitHub 文件页按 `y` 得到带 commit 的固定链接），例如 `crates/control-plane/vm2-slot/src/recreate.rs#L120-L140`
 - 你认为的原因与依据，或已验证有效的最小改动
 - 想直接修复的话，先在 Issue 里说明思路，再提 PR 并关联本 Issue
 
