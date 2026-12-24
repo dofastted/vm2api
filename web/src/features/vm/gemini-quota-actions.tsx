@@ -46,7 +46,7 @@ export function GeminiQuotaActions({ vm }: { vm: Vm }) {
     },
     onError: (error: Error) => toast.error(error.message),
   })
-  if (!env) return null
+  if (!env || env.auth_method === 'api_key') return null
   const canUsage =
     env.auth_method === 'oauth' &&
     env.auth_state === 'authorized' &&

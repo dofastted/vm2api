@@ -594,6 +594,7 @@ impl CatalogSyncs for GatewayCatalogSyncs {
                     let before = discovered.len();
                     for env in &envs {
                         if env.get("auth_state").and_then(Value::as_str) != Some("authorized")
+                            || env.get("auth_method").and_then(Value::as_str) == Some("api_key")
                             || env.get("oauth_imported") == Some(&Value::Bool(true))
                         {
                             continue;
