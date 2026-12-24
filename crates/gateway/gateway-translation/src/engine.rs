@@ -14,7 +14,11 @@ use crate::budget::{Budget, BudgetPolicy, Piece, plan_pieces, prompt_budget};
 use crate::cancel::{Cancel, now_ms};
 use crate::config::{Mode, OnFailure, StoredConfig, TranslationConfig, apply_patch};
 use crate::error::TranslationError;
-use crate::prompt::{Current, Numbers, Options, Prepared, Restored, Skip, Validator, prepare};
+use crate::memory::{self, Memory, SentStore, Slot};
+use crate::prompt::{
+    Current, Numbers, Options, Prepared, Restored, Skip, Validator, last_run, prepare,
+    prepare_except,
+};
 use crate::provider::{self, Call, Transport};
 use crate::script::{self, Script};
 
@@ -165,6 +169,8 @@ struct Stats {
     tool_result: AtomicU64,
     english: AtomicU64,
     unchanged: AtomicU64,
+    /// Blocks of earlier requests sent again in their translation.
+    recalled: AtomicU64,
     failed: AtomicU64,
     degraded: AtomicU64,
     retries: AtomicU64,
@@ -219,6 +225,7 @@ impl Stats {
             "tool_result": self.tool_result.load(Ordering::Relaxed),
             "english": self.english.load(Ordering::Relaxed),
             "unchanged": self.unchanged.load(Ordering::Relaxed),
+            "recalled": self.recalled.load(Ordering::Relaxed),
             "failed": self.failed.load(Ordering::Relaxed),
             "degraded": self.degraded.load(Ordering::Relaxed),
             "retries": self.retries.load(Ordering::Relaxed),
@@ -307,6 +314,7 @@ pub struct Engine {
     /// How strictly every translation checks numbers (`VM2API_TRANSLATION_VALIDATOR`).
     validator: Validator,
     stats: Stats,
+    memory: Memory,
 }
 
 impl Engine {
@@ -316,7 +324,13 @@ impl Engine {
             settings: RwLock::new(Arc::new(Settings::default())),
             validator,
             stats: Stats::default(),
+            memory: Memory::default(),
         }
+    }
+
+    /// Keep what was sent beyond this process.
+    pub fn attach_store(&self, store: Arc<dyn SentStore>) {
+        self.memory.attach(store);
     }
 
     /// Load or change the configuration; takes effect for the next request. Clears any
@@ -390,6 +404,14 @@ impl Engine {
             });
         };
         config.mode = mode;
+        // History first: the turns this gateway translated go out again as they were sent. The
+        // current turn may be among them (a client retry, or a side request of the same turn).
+        let slots = memory::slots(items, mode);
+        let done = self.memory.recall(items, &slots).await;
+        let recalled = !done.is_empty();
+        self.stats
+            .recalled
+            .fetch_add(done.len() as u64, Ordering::Relaxed);
         // Stale settings (a promotion whose re-read failed): the provider is off-limits, but
         // the last-known failure policy still governs the request — `forward` lets the
         // original text through to Claude, `reject` answers 503 (review 4.1). A turn that
@@ -397,7 +419,7 @@ impl Engine {
         if settings.stale {
             if config.on_failure == OnFailure::Forward
                 || matches!(
-                    prepare(
+                    prepare_except(
                         items,
                         &Options {
                             mode: config.mode,
@@ -405,13 +427,14 @@ impl Engine {
                             split: false,
                             redaction: None,
                         },
+                        &done,
                     ),
                     Ok(Current::Skip(_))
                 )
             {
                 return Ok(Outcome {
                     meta: None,
-                    changed: false,
+                    changed: recalled,
                 });
             }
             return Err(Failure {
@@ -432,7 +455,7 @@ impl Engine {
             if cancel.is_cancelled() {
                 return Err(cancelled());
             }
-            let prepared = match prepare(
+            let prepared = match prepare_except(
                 items,
                 &Options {
                     mode: config.mode,
@@ -445,6 +468,7 @@ impl Engine {
                         .then_some(req.outbound_filter)
                         .flatten(),
                 },
+                &done,
             )? {
                 Current::Skip(skip) => {
                     meta.status = skip.as_str();
@@ -514,7 +538,22 @@ impl Engine {
             if matches!(meta.validator, Validator::Shadow | Validator::V2) {
                 meta.numbers = Some(numbers);
             }
+            // What is about to change, to be recorded as sent.
+            let turn = last_run(items).map_or(0, |run| run.start);
+            let before: Vec<(&Slot, String)> = slots
+                .iter()
+                .filter(|slot| slot.item >= turn && !done.contains(&slot.item))
+                .filter_map(|slot| Some((slot, memory::body(&items[slot.item])?.to_owned())))
+                .collect();
             restored.apply(items);
+            let sent = before
+                .into_iter()
+                .filter_map(|(slot, before)| {
+                    let now = memory::body(&items[slot.item])?;
+                    (now != before).then(|| (slot.key.clone(), now.to_owned()))
+                })
+                .collect();
+            self.memory.remember(sent).await;
             Ok(true)
         };
         let start = now_ms();
@@ -528,7 +567,7 @@ impl Engine {
                 }
                 Ok(Outcome {
                     meta: Some(meta),
-                    changed,
+                    changed: changed || recalled,
                 })
             }
             Err(error) => {
@@ -543,11 +582,16 @@ impl Engine {
                 if config.on_failure == OnFailure::Forward && !error.is_closed() {
                     // Claude reads the original language, so the prompt goes out as typed.
                     meta.status = "degraded";
+                    tracing::warn!(
+                        code = error.code,
+                        reason = error.reason,
+                        "[plugin:claude-translation] turn sent as typed"
+                    );
                     self.stats.degraded.fetch_add(1, Ordering::Relaxed);
                     self.account(&config, &meta, start);
                     return Ok(Outcome {
                         meta: Some(meta),
-                        changed: false,
+                        changed: recalled,
                     });
                 }
                 meta.status = "failed";
@@ -842,6 +886,97 @@ mod tests {
         engine.stats()[field]
             .as_u64()
             .unwrap_or_else(|| panic!("stat {field}"))
+    }
+
+    #[derive(Default)]
+    struct Shared(Mutex<std::collections::HashMap<String, String>>);
+
+    #[async_trait::async_trait]
+    impl SentStore for Shared {
+        async fn get(&self, keys: &[String]) -> Vec<Option<String>> {
+            let map = self.0.lock();
+            keys.iter().map(|key| map.get(key).cloned()).collect()
+        }
+        async fn put(&self, entries: &[(String, String)]) {
+            self.0.lock().extend(entries.iter().cloned());
+        }
+    }
+
+    fn talk(turns: &[&str]) -> Vec<FlatItem> {
+        let turn = |(i, text): (usize, &&str)| match i % 2 {
+            0 => FlatItem::user_text(i as u32, *text),
+            _ => FlatItem::assistant_text(i as u32, *text),
+        };
+        turns.iter().enumerate().map(turn).collect()
+    }
+
+    fn text_at(items: &[FlatItem], i: usize) -> &str {
+        last_text(&items[..=i])
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_translated_turn_stays_translated_as_history_even_after_a_restart() {
+        let shared = Arc::new(Shared::default());
+        let first = service(enabled(), Some("mock"), vec![Step::Ok("Check the logs")]);
+        first.engine.attach_store(shared.clone());
+        let mut items = talk(&["检查日志"]);
+        assert!(run(&first.engine, &mut items).await.unwrap().changed);
+
+        // The same turn again: no second provider call, the same bytes.
+        let mut items = talk(&["检查日志"]);
+        assert!(run(&first.engine, &mut items).await.unwrap().changed);
+        assert_eq!(last_text(&items), "Check the logs");
+        assert_eq!(first.mock.calls().len(), 1);
+
+        // Another process, one turn later.
+        let second = service(enabled(), Some("mock"), vec![Step::Ok("Restart it")]);
+        second.engine.attach_store(shared);
+        let mut items = talk(&["检查日志", "Done.", "重启"]);
+        assert!(run(&second.engine, &mut items).await.unwrap().changed);
+        assert_eq!(text_at(&items, 0), "Check the logs");
+        assert_eq!(text_at(&items, 1), "Done.");
+        assert_eq!(text_at(&items, 2), "Restart it");
+        assert_eq!(second.mock.calls().len(), 1);
+        assert_eq!(stat(&second.engine, "recalled"), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_sent_as_typed_stays_as_typed() {
+        // The first turn degrades; an equal prompt later in the conversation is translated.
+        let steps = vec![Step::Ok("继续"), Step::Ok("Continue"), Step::Ok("Stop")];
+        let s = service(enabled(), Some("mock"), steps);
+        let mut items = talk(&["继续"]);
+        assert!(!run(&s.engine, &mut items).await.unwrap().changed);
+        let mut items = talk(&["继续", "One.", "继续"]);
+        run(&s.engine, &mut items).await.unwrap();
+        assert_eq!(
+            (text_at(&items, 0), text_at(&items, 2)),
+            ("继续", "Continue")
+        );
+        let mut items = talk(&["继续", "One.", "继续", "Two.", "停"]);
+        run(&s.engine, &mut items).await.unwrap();
+        assert_eq!(
+            (text_at(&items, 0), text_at(&items, 2)),
+            ("继续", "Continue")
+        );
+        assert_eq!(last_text(&items), "Stop");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn history_is_restored_when_the_current_turn_needs_nothing_or_degrades() {
+        let steps = vec![Step::Ok("Continue"), Step::Ok("继续")];
+        let s = service(enabled(), Some("mock"), steps);
+        run(&s.engine, &mut talk(&["继续"])).await.unwrap();
+        for (current, status) in [("go on", "english"), ("停", "degraded")] {
+            let mut items = talk(&["继续", "One.", current]);
+            let out = run(&s.engine, &mut items).await.unwrap();
+            assert!(out.changed);
+            assert_eq!(out.meta.unwrap().status, status);
+            assert_eq!(
+                (text_at(&items, 0), last_text(&items)),
+                ("Continue", current)
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1216,11 +1351,12 @@ mod tests {
         let mut items = msg("继续");
         s.engine.translate(&mut items, expired()).await.unwrap();
         assert_eq!(last_text(&items), "Continue");
-        let mut items = msg("继续");
+        // Another prompt: the first one would be answered from what was sent before.
+        let mut items = msg("停止");
         let out = s.engine.translate(&mut items, expired()).await.unwrap();
         assert_eq!(
             (out.meta.as_ref().unwrap().status, last_text(&items)),
-            ("degraded", "继续")
+            ("degraded", "停止")
         );
     }
 

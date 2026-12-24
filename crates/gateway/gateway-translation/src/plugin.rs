@@ -16,7 +16,7 @@ use crate::engine::{Engine, Secret};
 use crate::error::TranslationError;
 
 pub const PLUGIN_NAME: &str = "Claude 语言转换";
-pub const PLUGIN_VERSION: &str = "1.0.0";
+pub const PLUGIN_VERSION: &str = "1.1.0";
 pub const PLUGIN_CATEGORY: &str = "translation";
 pub const PLUGIN_DESCRIPTION: &str = "翻译发往 Claude 槽位的本轮用户输入（中文→英文、英文→简体，或简繁互转）；历史、代码与字面量原样保留。默认关闭，超时或质量异常时保留原文。";
 

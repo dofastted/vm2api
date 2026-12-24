@@ -667,6 +667,20 @@ pub fn new_translation_engine() -> Arc<Engine> {
     Arc::new(Engine::new(transport, validator))
 }
 
+/// What the plugin sent, in the gateway's state Redis.
+pub struct GatewaySentStore(pub Arc<gateway_store::GatewayCache>);
+
+#[async_trait::async_trait]
+impl gateway_translation::memory::SentStore for GatewaySentStore {
+    async fn get(&self, keys: &[String]) -> Vec<Option<String>> {
+        self.0.sent_translations(keys).await
+    }
+
+    async fn put(&self, entries: &[(String, String)]) {
+        self.0.put_sent_translations(entries).await;
+    }
+}
+
 /// The `claude-translation` engine as Step 2 of the data plane sees it.
 pub struct GatewayPromptTranslator(pub Arc<Engine>);
 

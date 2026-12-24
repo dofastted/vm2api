@@ -103,6 +103,8 @@ export type ClaudeTranslationStats = {
   tool_result: number
   english: number
   unchanged: number
+  /** Blocks of earlier requests sent again in their translation. */
+  recalled: number
   input_tokens: number
   output_tokens: number
   /** Estimate from `input_price` / `output_price`; `0` while they are unset. */
