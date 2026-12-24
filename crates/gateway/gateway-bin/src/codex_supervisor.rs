@@ -1247,11 +1247,28 @@ impl CodexKernelSupervisor {
             .unwrap_or("")
             .trim()
             .to_owned();
+        let node_vm = crate::cp_routes::vm_codex::node_credential_proxy(vm)
+            .map_err(|code| {
+                CodexKernelOpError::new(503, code, "节点 SOCKS5 出口不可用，请检查节点连接")
+            })?
+            .map(|url| {
+                let mut account = vm.clone();
+                account["proxy"] = json!({ "url": url });
+                account
+            });
+        let vm = node_vm.as_ref().unwrap_or(vm);
         let handle = self
             .ensure_shared_codex_kernel()
             .await
             .map_err(|e| CodexKernelOpError::new(503, "codex_kernel_unavailable", e))?;
-        let mut env_generation = self.registered_generation(vm, routing).await?;
+        // A live registration may predate the control plane's current loopback listener.
+        let mut env_generation = if node_vm.is_some() {
+            self.upsert_shared_codex_account(vm, routing)
+                .await
+                .map_err(|e| CodexKernelOpError::new(502, "codex_account_upsert_failed", e))?
+        } else {
+            self.registered_generation(vm, routing).await?
+        };
         let path = format!(
             "/internal/v1/accounts/{}/ops/refresh",
             encode_path_segment(&vm_id)
@@ -1279,7 +1296,11 @@ impl CodexKernelSupervisor {
                 });
             }
             let err = CodexKernelOpError::from_resp(&resp, "refresh_failed");
-            if attempt == 0 && resp.status == 409 && err.code == "account_generation_mismatch" {
+            if node_vm.is_none()
+                && attempt == 0
+                && resp.status == 409
+                && err.code == "account_generation_mismatch"
+            {
                 if let Some(g) = self.live_shared_generation(&vm_id).await {
                     env_generation = g;
                     continue;

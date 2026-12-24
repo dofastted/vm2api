@@ -3511,18 +3511,15 @@ impl CodexPerSlotRefresher {
                 self.project_root.to_string_lossy().into_owned(),
                 Arc::new(vm2_slot::util::SystemClock),
             );
-            let Ok(Some(record)) = store.read(vm_id) else {
-                return false;
-            };
-            let actual = crate::cp_routes::vm_codex::record_grant(&record);
-            actual == grant
+            let record = store.read(vm_id).ok()??;
+            (crate::cp_routes::vm_codex::record_grant(&record) == grant).then_some(record)
         };
         let stale = || CodexAccessRefreshOutcome::Skipped {
             reason: CompactString::const_new("account_changed"),
         };
-        if !current() {
+        let Some(record) = current() else {
             return stale();
-        }
+        };
 
         let accounts = read_codex_accounts(&self.project_root, vm_id);
         let (disk_access, refresh_token) = Self::first_account_tokens(&accounts);
@@ -3550,19 +3547,33 @@ impl CodexPerSlotRefresher {
             };
         }
 
-        let proxy_url = self.runtime_view.get_vm(vm_id).and_then(|vm| {
-            let mut proxy_obj = Map::new();
-            if let Some(ref id) = vm.proxy_id {
-                proxy_obj.insert("id".into(), Value::String(id.to_string()));
+        // The scheduler snapshot can be absent and does not carry the slot's node binding.
+        let vm = vm2_slot::json_bridge::to_serde(&vm2_slot::jscompat_local::json::JsValue::Object(
+            record,
+        ));
+        let node_proxy = match crate::cp_routes::vm_codex::node_credential_proxy(&vm) {
+            Ok(url) => url,
+            Err(reason) => {
+                return CodexAccessRefreshOutcome::Skipped {
+                    reason: CompactString::const_new(reason),
+                };
             }
-            if let Some(ref url) = vm.proxy_url {
-                proxy_obj.insert("url".into(), Value::String(url.clone()));
-            }
-            if proxy_obj.is_empty() {
-                None
-            } else {
-                host_proxy_url_for_vm(&serde_json::json!({ "proxy": Value::Object(proxy_obj) }))
-            }
+        };
+        let proxy_url = node_proxy.or_else(|| {
+            self.runtime_view.get_vm(vm_id).and_then(|vm| {
+                let mut proxy_obj = Map::new();
+                if let Some(ref id) = vm.proxy_id {
+                    proxy_obj.insert("id".into(), Value::String(id.to_string()));
+                }
+                if let Some(ref url) = vm.proxy_url {
+                    proxy_obj.insert("url".into(), Value::String(url.clone()));
+                }
+                if proxy_obj.is_empty() {
+                    None
+                } else {
+                    host_proxy_url_for_vm(&serde_json::json!({ "proxy": Value::Object(proxy_obj) }))
+                }
+            })
         });
         let user_agent = codex_user_agent_override(&self.runtime_view.routing().raw)
             .unwrap_or_else(|| CODEX_DEFAULT_USER_AGENT.to_owned());
@@ -3624,7 +3635,7 @@ impl CodexPerSlotRefresher {
         let raw_text = resp.text().await.unwrap_or_default();
         let payload: Value = serde_json::from_str(&raw_text).unwrap_or(Value::Null);
 
-        if !current() {
+        if current().is_none() {
             return stale();
         }
         if let Some(reason) = Self::is_grant_dead_oauth_error(status, &payload, &raw_text) {
@@ -5829,6 +5840,23 @@ mod tests {
             CodexPerSlotRefresher::new(tmp_dir.clone(), Arc::new(EmptyFleet), None)
                 .with_token_url(format!("http://{addr}/oauth/token")),
         );
+
+        // A missing runtime snapshot must not turn a node's local exit into a direct POST.
+        write_codex_accounts(&tmp_dir, "vm-node", &initial).unwrap();
+        std::fs::write(
+            tmp_dir.join("vms/vm-node.json"),
+            serde_json::json!({
+                "id": "vm-node", "platform": "openai", "node_id": "offline",
+                "proxy": {"id": "px-local-offline"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(matches!(
+            refresher.refresh_per_slot("vm-node").await,
+            CodexAccessRefreshOutcome::Skipped { reason } if reason == "node_egress_unavailable"
+        ));
+        assert_eq!(oauth_hits.load(Ordering::SeqCst), 0);
 
         let (r1, r2, r3, r4) = tokio::join!(
             refresher.refresh_per_slot("vm-sf"),
