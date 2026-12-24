@@ -1502,8 +1502,19 @@
 /* 五个主入口（.m-page）自己管尺寸，这里只兜底其余页面。
    组件上的小字号、矮按钮是工具类写的，所以不放进 layer。 */
 @media (max-width: 767px) {
-  main:not(.m-page) {
+  /* 字号和对比度连弹窗一起管，弹窗挂在 main 外面 */
+  :is(main:not(.m-page), [role='dialog']:not(.m-sheet), [role='alertdialog']) {
     --text-tertiary: var(--muted-foreground);
+    /* fieldset 默认不肯比内容窄，长选项会把整张表单撑出屏幕 */
+    fieldset {
+      min-width: 0;
+    }
+    [data-slot='select-trigger'] {
+      max-width: 100%;
+      [data-slot='select-value'] {
+        min-width: 0;
+      }
+    }
     :is(
       .text-\[9px\],
       .text-\[10px\],
@@ -1553,6 +1564,8 @@
     ):not(svg, .animate-ping) {
       opacity: 1;
     }
+  }
+  main:not(.m-page) {
     :is(button, a[data-slot='button'], select, summary, [role='tab']),
     input:not([type='checkbox'], [type='radio'], [type='range']) {
       min-height: 44px;
@@ -1570,6 +1583,15 @@
       [data-slot='checkbox'],
       [data-slot='radio-group-item']
     ) {
+      min-height: 44px;
+    }
+    /* 单独放着的文字链接，句子里的不加 */
+    .m-tap {
+      position: relative;
+      z-index: 1;
+      display: inline-flex;
+      align-items: center;
+      min-width: 44px;
       min-height: 44px;
     }
     [data-slot='tabs-list'] {
@@ -1683,9 +1705,11 @@
         white-space: normal;
       }
       &[data-m='head'] {
+        order: -2;
         grid-column: span 4;
       }
       &[data-m='end'] {
+        order: -1;
         justify-self: end;
         text-align: end;
       }
@@ -1693,9 +1717,14 @@
         grid-column: span 3;
       }
       &:is([data-m='full'], [data-full], [colspan]) {
+        order: 1;
         grid-column: 1 / -1;
       }
+      &[data-m='more'] {
+        order: 2;
+      }
       &[data-m='toggle'] {
+        order: 3;
         grid-column: 1 / -1;
         margin: -6px 0 -12px;
       }
