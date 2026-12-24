@@ -376,7 +376,6 @@ fn sample_unified_ctx(req_id: &str, raw_body: Bytes, headers: HeaderMap) -> Unif
         api_key: sample_api_key(),
         client_ip: Some(CompactString::const_new("127.0.0.1")),
         device_id: Some(CompactString::const_new("dev-1")),
-        enabled_platforms: EnabledTargetPlatforms::all(),
     }
 }
 
@@ -637,11 +636,6 @@ async fn c4_remote_image_materialization_validates_png_dimensions_and_rewrites_t
 #[test]
 fn wave3_gemini_cross_pool_routing_and_nano_banana_2() {
     routing_and_policy::wave3_gemini_cross_pool_routing_and_nano_banana_2();
-}
-
-#[test]
-fn wave3_enabled_platforms_api_direct_symmetry() {
-    routing_and_policy::wave3_enabled_platforms_api_direct_symmetry();
 }
 
 #[tokio::test]

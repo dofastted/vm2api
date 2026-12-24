@@ -1069,7 +1069,7 @@ mod tests {
     use vm2_store::jscompat_local::json_stringify;
 
     async fn with_price_store(test: impl AsyncFnOnce(&PanelPrices)) {
-        let base = std::env::var("TEST_PG_URL").unwrap();
+        let base = gateway_store::test_pg_url().unwrap();
         let schema = format!(
             "prices_{}_{}",
             std::process::id(),
@@ -1109,7 +1109,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires TEST_PG_URL"]
+    #[ignore = "requires VM2API_TEST_PG_URL"]
     async fn price_pg_rejects_invalid_override_keys_but_allows_legacy_deletion() {
         with_price_store(async |panel| {
             let price = json!({"input": 1, "output": 2, "cache_read": 0.1});
@@ -1141,7 +1141,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires TEST_PG_URL"]
+    #[ignore = "requires VM2API_TEST_PG_URL"]
     async fn price_pg_failed_override_keeps_committed_snapshot() {
         with_price_store(async |panel| {
             let price = json!({"input": 1, "output": 2, "cache_read": 0.1});
@@ -1178,7 +1178,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires TEST_PG_URL"]
+    #[ignore = "requires VM2API_TEST_PG_URL"]
     async fn price_pg_failed_models_dev_keeps_committed_snapshot() {
         with_price_store(async |panel| {
             let apply = models_dev_apply(
@@ -1224,7 +1224,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires TEST_PG_URL"]
+    #[ignore = "requires VM2API_TEST_PG_URL"]
     async fn price_pg_unavailable_blocking_bridge_cannot_publish() {
         with_price_store(async |panel| {
             let price = json!({"input": 1, "output": 2, "cache_read": 0.1});
@@ -1235,7 +1235,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires TEST_PG_URL"]
+    #[ignore = "requires VM2API_TEST_PG_URL"]
     async fn price_pg_concurrent_updates_preserve_both_layers() {
         with_price_store(async |panel| {
             let apply = models_dev_apply(

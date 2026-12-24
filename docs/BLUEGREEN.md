@@ -87,6 +87,8 @@ deploy/bluegreen/bg-deploy.sh --bootstrap
 
 站点自己的额外挂载、环境（补丁、调试开关）放 `bluegreen/override.yml`，存在就叠在最后。`bluegreen/` 下的 `active`、`container`、`deploy.log` 由脚本维护。
 
+`deploy/bluegreen/` 里的脚本和 overlay 跟版本走：镜像部署执行 `install.sh upgrade` 时换成目标版本的（原文件备份为 `.bak`），不要在里面写站点设置。已有的 `haproxy.cfg.example` 不覆盖。
+
 ## 失败与恢复
 
 | 情况 | 脚本做什么 | 你要做什么 |

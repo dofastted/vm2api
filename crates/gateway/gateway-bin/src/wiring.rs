@@ -5159,12 +5159,7 @@ mod tests {
         };
 
         let mut pg_schema_cleanup: Option<(String, String)> = None;
-        let sched_store = if let Some(base_pg) = std::env::var("VM2API_TEST_PG_URL")
-            .ok()
-            .or_else(|| std::env::var("TEST_PG_URL").ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        {
+        let sched_store = if let Some(base_pg) = gateway_store::test_pg_url() {
             let schema = format!(
                 "t_wire_topo_{}_{}",
                 std::process::id(),
@@ -7576,14 +7571,9 @@ mod tests {
 
     #[tokio::test]
     async fn real_pg18_topology_load_pg_all_12_queries_succeed_and_sync() {
-        let Some(base_url) = ["TEST_PG_URL", "VM2API_TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!(
-                "skipping real_pg18_topology_load_pg_all_12_queries_succeed_and_sync: TEST_PG_URL / VM2API_TEST_PG_URL unset"
+                "skipping real_pg18_topology_load_pg_all_12_queries_succeed_and_sync: VM2API_TEST_PG_URL unset"
             );
             return;
         };
