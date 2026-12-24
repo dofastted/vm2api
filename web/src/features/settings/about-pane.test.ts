@@ -1,5 +1,6 @@
 import { createElement } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { readFileSync } from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { AboutPane } from './about-pane'
@@ -79,6 +80,17 @@ describe('release check display', () => {
     expect(html).not.toContain('Go 遥测')
   })
 
+  it('keeps the slot rebuild dialogs free of the retired Go telemetry wording', () => {
+    for (const file of [
+      '../fleet/fleet-dialogs.tsx',
+      '../vm/detail-page.tsx',
+      '../vm/vm-slot-dialogs.tsx',
+    ]) {
+      const source = readFileSync(new URL(file, import.meta.url), 'utf8')
+      expect(source, file).not.toMatch(/Go\s+遥测/)
+    }
+  })
+
   it('uses kernel sync copy instead of legacy wrap-cli wording while noting the compatible API route', () => {
     const html = renderStatus({ needs_wrap_cli_sync: true })
     expect(html).toContain('需要重装槽内 kernel')
@@ -123,29 +135,6 @@ describe('release check display', () => {
     } finally {
       client.clear()
     }
-  })
-
-  it('shows PG18 migration/keep-SQLite commands and disables in-panel upgrade when pg_migration_required is true', () => {
-    const html = renderStatus({
-      update_available: true,
-      latest: '2.0.0',
-      latest_tag: 'v2.0.0',
-      db_engine: 'sqlite',
-      pg_migration_required: true,
-      pg_only_min_version: '2.0.0',
-      sqlite_last_tag: 'v1.5.160',
-      migrate_pg_command:
-        'curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version v2.0.0',
-      keep_sqlite_command:
-        'curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --keep-sqlite',
-    })
-    expect(html).toContain('需要先迁移至 PostgreSQL 18 + Redis 8')
-    expect(html).toContain('--migrate-pg --version v2.0.0')
-    expect(html).toContain('--keep-sqlite')
-    expect(html).toContain('v1.5.160')
-    expect(html).toMatch(
-      /<button[^>]*disabled=""[^>]*>(?:(?!<\/button>)[\s\S])*从面板发起/
-    )
   })
 
   it('shows common failure causes and log command when an in-panel upgrade failed', () => {

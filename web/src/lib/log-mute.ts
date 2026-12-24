@@ -2,7 +2,7 @@ import type { ErrorOwner } from '@/types/panel-logs'
 
 const LS_LOG_MUTE = 'kin_log_muted_classes'
 
-/** 后端 `ERROR_CLASSES` 的完整镜像（`error-class.mjs`）。label 是后端权威中文，改动需同步。 */
+/** 后端 `ERROR_CLASSES` 的完整镜像（`crates/control-plane/vm2-core/src/errors/class.rs`）。label 是后端权威中文，改动需同步。 */
 export const ERROR_CLASS_META: Record<
   string,
   { label: string; owner: ErrorOwner }

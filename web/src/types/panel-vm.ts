@@ -366,7 +366,7 @@ export type VmCircuit = {
 /** 槽位执行形态。Codex 宿主机首选 `host`，旧槽缺省按 `docker` 展示。 */
 export type RuntimeType = 'host' | 'docker' | 'kvm'
 
-/** 统一物理机特征档案地理信息（复用 `unified-identity.mjs` 脱敏结构）。 */
+/** 统一物理机特征档案地理信息（后端脱敏结构，见 `vm2-slot/src/identity/unified.rs`）。 */
 export type VmComputerGeo = {
   country?: string | null
   iso3166?: string | null
@@ -755,7 +755,7 @@ export type Vm = {
   auth_scheme?: string
   availability?: {
     /**
-     * 后端 `availability.mjs` 实际产出 8 种：
+     * 后端 `handlers/slots/availability.rs` 实际产出 8 种：
      * `none` / `bad` / `off` / `quota` / `cool` / `drain` / `rest` / `ok`。
      * `rest`：`policy.active_hours` 工作时段外，休息中不接单。
      * `drain`：5h/7d 进入闸线前 `critical_band` 到闸线 + `gate_overshoot` 之间，
@@ -1090,10 +1090,7 @@ export type Vm = {
   sticky_overflow?: number
   sticky_overflow_usable?: number
   sticky_overflow_limit?:
-    | 'kernel_capacity'
-    | 'kernel_not_reloaded'
-    | 'kernel_pressure'
-    | null
+    'kernel_capacity' | 'kernel_not_reloaded' | 'kernel_pressure' | null
   seats_used?: number | null
   /** 会话占位上限（VM 覆盖 → 套餐默认值）。 */
   seats_max?: number | null

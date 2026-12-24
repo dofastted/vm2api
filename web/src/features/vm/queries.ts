@@ -79,7 +79,7 @@ export type CragHostStatus = {
   /** 本机的设备标识，面板展示用。授权协议里走的仍是它派生出的 64 位 host id；
    * 这个 UUID 是同一标识的可读形式，供运维复制、报障时引用。
    *
-   * 缺失表示这台机器的原始标识来源已不在（见 crag-subscription.mjs 的
+   * 缺失表示这台机器的原始标识来源已不在（见 `vm2-crag/src/subscription` 的
    * `storedUuid`），此时不编一个出来 —— 编出来的 UUID 推不回本机 host id。 */
   device_uuid?: string
   /** 标识取自哪里：已保存的绑定、环境覆盖、网卡、挂载或 machine-id。
@@ -113,7 +113,7 @@ export type CragHostStatus = {
    * no `code_id`.
    *
    * Only present when it reconciles with the signed aggregate (see
-   * `quotaGrants` in crag-subscription.mjs), and absent once the subscription
+   * `quotaGrants` in `vm2-crag/src/subscription/rights.rs`), and absent once the subscription
    * has lapsed. Note `expires_at` on the subscription is where the *soonest*
    * window ends, i.e. when the entitlement is re-signed -- not when access
    * stops: the remaining windows stay valid, the seat total just drops. */
