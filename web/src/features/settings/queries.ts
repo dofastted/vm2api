@@ -231,7 +231,7 @@ export function runHealthProbe(
   })
 }
 
-/** `GET /api/panel/outbound-profile` → `src/lib/admin/outbound-profile.mjs`. */
+/** `GET /api/panel/outbound-profile` → `vm2-panel/src/handlers/proxies.rs`. */
 export type OutboundProfile = {
   preset: string
   cli_version: string

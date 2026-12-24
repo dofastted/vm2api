@@ -1,5 +1,5 @@
 /**
- * 时区工具。与 gateway `src/lib/core/timezone.mjs` 同一套判定：
+ * 时区工具。与后端同一套判定：
  * 只接受 `Intl` 能解析的具名 IANA 时区，拒绝 `+09:00` 这类偏移量
  * —— 容器 `TZ` 和 persona `# Environment` 都只认具名时区。
  */
