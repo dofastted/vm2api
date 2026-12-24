@@ -951,48 +951,60 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> EgressExec<D, H, P> {
         replace::dns_forwards(&listen, &name, replace::FORWARD_TIMEOUT).await
     }
 
-    /// Whether the program a new helper would start from is Go (see [`replace`]).
-    pub fn wanted_is_go(&self) -> Result<bool, String> {
-        replace::file_is_go(&self.bin)
+    /// The program a new helper would start from (see [`replace`]).
+    pub fn wanted_program(&self) -> Result<replace::Program, String> {
+        std::fs::read(&self.bin)
+            .map(|b| replace::Program::of(&b))
             .map_err(|e| format!("cannot read {}: {e}", self.bin.display()))
     }
 
-    /// Whether the helper running for the exit is the Go program: `None` = none is running.
-    /// Read from the running process itself, so a replaced file on disk does not mislead it.
-    pub async fn running_is_go(&self, proxy_id: &str) -> Result<Option<bool>, String> {
+    /// The program the exit's helper is running, `None` = none is running. Read from the running
+    /// process, not the file on disk or the container label: Docker restarts a helper onto
+    /// whatever file is there by then, while the label keeps naming the old one.
+    pub async fn running_program(
+        &self,
+        proxy_id: &str,
+    ) -> Result<Option<replace::Program>, String> {
         match self.helper_status(proxy_id).await {
             HelperStatus::Down => Ok(None),
             HelperStatus::Pending => Err("helper state unavailable".to_owned()),
-            HelperStatus::Process(pid) => {
-                replace::file_is_go(Path::new(&format!("/proc/{pid}/exe")))
-                    .map(Some)
-                    .map_err(|e| format!("cannot read the program of pid {pid}: {e}"))
-            }
+            HelperStatus::Process(pid) => std::fs::read(format!("/proc/{pid}/exe"))
+                .map(|b| Some(replace::Program::of(&b)))
+                .map_err(|e| format!("cannot read the program of pid {pid}: {e}")),
             HelperStatus::Container => {
                 let name = vm2_slot::naming::egress_container_name(proxy_id);
-                // Marker from `$1` so the shell's own arguments are not what grep reads.
+                // Hashed inside the container: exec output is capped far below a program's size.
                 let req = ExecRequest {
-                    cmd: [
-                        "sh",
-                        "-c",
-                        "grep -qaF \"$1\" /proc/1/exe",
-                        "sh",
-                        "Go buildinf:",
-                    ]
-                    .map(str::to_owned)
-                    .to_vec(),
+                    cmd: ["sh", "-c", replace::PROBE, "sh", replace::GO_MARKER]
+                        .map(str::to_owned)
+                        .to_vec(),
                     ..ExecRequest::default()
                 };
                 let out = DockerApi::exec(&self.docker, &name, &req)
                     .await
                     .map_err(|e| format!("docker exec {name}: {e}"))?;
-                match out.exit_code {
-                    0 => Ok(Some(true)),
-                    1 => Ok(Some(false)),
-                    code => Err(format!("docker exec {name}: exit {code}")),
-                }
+                replace::Program::from_probe(&String::from_utf8_lossy(&out.stdout))
+                    .filter(|_| out.exit_code == 0)
+                    .map(Some)
+                    .ok_or_else(|| {
+                        format!(
+                            "docker exec {name}: cannot read the program ({})",
+                            out.exit_code
+                        )
+                    })
             }
         }
+    }
+
+    /// Restart the exit's helper container, so that it runs the program now on disk.
+    pub async fn restart_helper(&self, proxy_id: &str) -> Result<(), String> {
+        let name = vm2_slot::naming::egress_container_name(proxy_id);
+        DockerApi::stop(&self.docker, &name, 5)
+            .await
+            .map_err(|e| format!("docker stop {name}: {e}"))?;
+        DockerApi::start(&self.docker, &name)
+            .await
+            .map_err(|e| format!("docker start {name}: {e}"))
     }
 
     /// `persistedEgressRoutes(projectRoot, sharedEgressId(nodeId)).length` (egress.mjs:2694): the
@@ -1169,10 +1181,15 @@ pub trait VmEgress: Send + Sync {
     ) -> BoxFut<'a, Value>;
     /// [`EgressExec::shared_routes`].
     fn shared_routes(&self, node_id: &str) -> usize;
-    /// [`EgressExec::wanted_is_go`].
-    fn wanted_is_go(&self) -> Result<bool, String>;
-    /// [`EgressExec::running_is_go`].
-    fn running_is_go<'a>(&'a self, proxy_id: &'a str) -> BoxFut<'a, Result<Option<bool>, String>>;
+    /// [`EgressExec::wanted_program`].
+    fn wanted_program(&self) -> Result<replace::Program, String>;
+    /// [`EgressExec::running_program`].
+    fn running_program<'a>(
+        &'a self,
+        proxy_id: &'a str,
+    ) -> BoxFut<'a, Result<Option<replace::Program>, String>>;
+    /// [`EgressExec::restart_helper`].
+    fn restart_helper<'a>(&'a self, proxy_id: &'a str) -> BoxFut<'a, Result<(), String>>;
     /// [`EgressExec::forwards`].
     fn forwards<'a>(&'a self, proxy_id: &'a str) -> BoxFut<'a, Result<(), String>>;
     fn helper_status<'a>(&'a self, proxy_id: &'a str) -> BoxFut<'a, HelperStatus>;
@@ -1256,11 +1273,17 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> VmEgress for EgressExec<D, H, P>
     fn shared_routes(&self, node_id: &str) -> usize {
         EgressExec::shared_routes(self, node_id)
     }
-    fn wanted_is_go(&self) -> Result<bool, String> {
-        EgressExec::wanted_is_go(self)
+    fn wanted_program(&self) -> Result<replace::Program, String> {
+        EgressExec::wanted_program(self)
     }
-    fn running_is_go<'a>(&'a self, proxy_id: &'a str) -> BoxFut<'a, Result<Option<bool>, String>> {
-        Box::pin(EgressExec::running_is_go(self, proxy_id))
+    fn running_program<'a>(
+        &'a self,
+        proxy_id: &'a str,
+    ) -> BoxFut<'a, Result<Option<replace::Program>, String>> {
+        Box::pin(EgressExec::running_program(self, proxy_id))
+    }
+    fn restart_helper<'a>(&'a self, proxy_id: &'a str) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(EgressExec::restart_helper(self, proxy_id))
     }
     fn forwards<'a>(&'a self, proxy_id: &'a str) -> BoxFut<'a, Result<(), String>> {
         Box::pin(EgressExec::forwards(self, proxy_id))

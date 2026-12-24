@@ -8,16 +8,19 @@
 use super::VmEgress;
 use crate::BoxFut;
 use serde_json::{Value, json};
-use std::io::{self, BufReader, Read};
-use std::path::Path;
+use std::io;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use vm2_slot::egress::config::translate_proxy_row_metadata;
+use vm2_slot::egress::helper::egress_fingerprint;
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 
 /// Present in every Go executable (`runtime/debug` build info), in no Rust one. The file name
 /// says nothing: the Rust program may ship as `kin-egress`.
-const GO_MARKER: &[u8] = b"Go buildinf:";
+pub const GO_MARKER: &str = "Go buildinf:";
+
+/// Run inside a helper container with [`GO_MARKER`] as `$1`; [`Program::from_probe`] reads it.
+pub const PROBE: &str = "sha256sum /proc/1/exe || exit 3; grep -qaF \"$1\" /proc/1/exe; echo $?";
 
 /// How long the check before the switch, and all checks after it together, may take. The helper
 /// gives each DNS upstream 4 s before trying the next, so this covers a working exit whose first
@@ -26,26 +29,40 @@ pub const FORWARD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Pause between the checks after a switch.
 const RETRY_PAUSE: Duration = Duration::from_secs(1);
 
-pub fn reader_is_go(reader: impl Read) -> io::Result<bool> {
-    let mut reader = BufReader::new(reader);
-    let mut window = Vec::new();
-    let mut chunk = [0u8; 64 * 1024];
-    loop {
-        let n = reader.read(&mut chunk)?;
-        if n == 0 {
-            return Ok(false);
-        }
-        window.extend_from_slice(&chunk[..n]);
-        if window.windows(GO_MARKER.len()).any(|w| w == GO_MARKER) {
-            return Ok(true);
-        }
-        let keep = window.len().min(GO_MARKER.len() - 1);
-        window.drain(..window.len() - keep);
-    }
+/// What an exit program is, read from its bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Program {
+    pub go: bool,
+    /// [`egress_fingerprint`] of the bytes.
+    pub fingerprint: String,
 }
 
-pub fn file_is_go(path: &Path) -> io::Result<bool> {
-    reader_is_go(std::fs::File::open(path)?)
+impl Program {
+    pub fn of(bytes: &[u8]) -> Self {
+        let marker = GO_MARKER.as_bytes();
+        Self {
+            go: bytes.windows(marker.len()).any(|w| w == marker),
+            fingerprint: egress_fingerprint(bytes),
+        }
+    }
+
+    /// The answer of [`PROBE`]: the `sha256sum` line, then grep's exit code for the marker.
+    pub fn from_probe(out: &str) -> Option<Self> {
+        let mut lines = out.lines();
+        let sum = lines.next()?.split_whitespace().next()?;
+        if sum.len() != 64 || !sum.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let go = match lines.next()?.trim() {
+            "0" => true,
+            "1" => false,
+            _ => return None,
+        };
+        Some(Self {
+            go,
+            fingerprint: sum[..16].to_owned(),
+        })
+    }
 }
 
 /// One `A` query over TCP to the helper's DNS listener. The helper resolves it through the
@@ -92,10 +109,12 @@ pub async fn dns_forwards(listen_dns: &str, name: &str, limit: Duration) -> Resu
 
 /// The host operations of the pass (the running executor in production).
 pub trait Helpers: Send + Sync {
-    /// Whether the program new helpers start from is Go.
-    fn wanted_is_go(&self) -> Result<bool, String>;
-    /// The running helper of the exit: `None` = not running, `Some(true)` = Go.
-    fn running_is_go<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<Option<bool>, String>>;
+    /// The program new helpers start from.
+    fn wanted(&self) -> Result<Program, String>;
+    /// The program the exit's helper is running, `None` = not running.
+    fn running<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<Option<Program>, String>>;
+    /// Why the exit must not be rebuilt now: deleted, disabled or blocked.
+    fn unavailable<'a>(&'a self, id: &'a str) -> BoxFut<'a, Option<&'static str>>;
     fn forwards<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<(), String>>;
     /// Rebuild from the settings the exit has now; `Some(why)` = left alone on purpose.
     fn rebuild<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<Option<String>, String>>;
@@ -114,26 +133,29 @@ pub async fn refresh_helpers(helpers: &dyn Helpers, ids: &[String]) -> Value {
     static LANE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _lane = LANE.lock().await;
     // Read only once a Go helper turns up: an install without one needs no egress program.
-    let mut wanted_go = None;
+    let mut wanted = None;
     let mut items = Vec::new();
     let mut ok = true;
     for id in ids {
         let left = |result: &str, error: String| json!({ "proxy_id": id, "result": result, "error": error });
-        match helpers.running_is_go(id).await {
-            Ok(Some(true)) => {}
+        match helpers.running(id).await {
+            Ok(Some(program)) if program.go => {}
             Ok(_) => continue,
             Err(error) => {
                 items.push(left("unknown", error));
                 continue;
             }
         }
-        if wanted_go.is_none() {
-            match helpers.wanted_is_go() {
-                Ok(v) => wanted_go = Some(v),
+        if wanted.is_none() {
+            match helpers.wanted() {
+                Ok(v) => wanted = Some(v),
                 Err(error) => return json!({ "ok": false, "error": error, "items": items }),
             }
         }
-        if wanted_go == Some(true) {
+        let Some(wanted) = wanted.as_ref() else {
+            continue;
+        };
+        if wanted.go {
             items.push(json!({ "proxy_id": id, "result": "kept_go" }));
             continue;
         }
@@ -146,7 +168,7 @@ pub async fn refresh_helpers(helpers: &dyn Helpers, ids: &[String]) -> Value {
             continue;
         }
         let started = Instant::now();
-        match switch(helpers, id).await {
+        match switch(helpers, id, wanted).await {
             Ok(None) => items.push(json!({
                 "proxy_id": id,
                 "result": "replaced",
@@ -155,9 +177,9 @@ pub async fn refresh_helpers(helpers: &dyn Helpers, ids: &[String]) -> Value {
             Ok(Some(why)) => items.push(left("skipped", why)),
             Err(error) => {
                 ok = false;
-                let running = match helpers.running_is_go(id).await {
-                    Ok(Some(true)) => "go",
-                    Ok(Some(false)) => "rust",
+                let running = match helpers.running(id).await {
+                    Ok(Some(p)) if p.go => "go",
+                    Ok(Some(_)) => "rust",
                     Ok(None) => "none",
                     Err(_) => "unknown",
                 };
@@ -170,11 +192,15 @@ pub async fn refresh_helpers(helpers: &dyn Helpers, ids: &[String]) -> Value {
     json!({ "ok": ok, "items": items })
 }
 
-async fn switch(helpers: &dyn Helpers, id: &str) -> Result<Option<String>, String> {
+async fn switch(
+    helpers: &dyn Helpers,
+    id: &str,
+    wanted: &Program,
+) -> Result<Option<String>, String> {
     if let Some(why) = helpers.rebuild(id).await? {
         return Ok(Some(why));
     }
-    if helpers.running_is_go(id).await? != Some(false) {
+    if helpers.running(id).await?.as_ref() != Some(wanted) {
         return Err("the rebuilt helper is not running the new program".to_owned());
     }
     // A single SERVFAIL right after a start must not fail the whole upgrade.
@@ -195,7 +221,7 @@ async fn switch(helpers: &dyn Helpers, id: &str) -> Result<Option<String>, Strin
 
 /// The exit's settings as the pool holds them now: `(row, pool_config)`, `None` = deleted.
 pub type CurrentRow<'a> =
-    dyn Fn(&'a str) -> BoxFut<'a, (Option<JsObject>, Option<JsObject>)> + Send + Sync + 'a;
+    dyn Fn(String) -> BoxFut<'a, (Option<JsObject>, Option<JsObject>)> + Send + Sync + 'a;
 
 /// [`Helpers`] over the exit executor. Every check and rebuild reads the row afresh: an operator
 /// may change the address or credentials, or disable the proxy, while a check is waiting.
@@ -221,15 +247,21 @@ fn unavailable(row: Option<&JsObject>, config: Option<&JsObject>) -> Option<&'st
 }
 
 impl<'a> Helpers for ExitHelpers<'a> {
-    fn wanted_is_go(&self) -> Result<bool, String> {
-        self.exec.wanted_is_go()
+    fn wanted(&self) -> Result<Program, String> {
+        self.exec.wanted_program()
     }
-    fn running_is_go<'b>(&'b self, id: &'b str) -> BoxFut<'b, Result<Option<bool>, String>> {
-        self.exec.running_is_go(id)
+    fn running<'b>(&'b self, id: &'b str) -> BoxFut<'b, Result<Option<Program>, String>> {
+        self.exec.running_program(id)
+    }
+    fn unavailable<'b>(&'b self, id: &'b str) -> BoxFut<'b, Option<&'static str>> {
+        Box::pin(async move {
+            let (row, config) = (self.current)(id.to_owned()).await;
+            unavailable(row.as_ref(), config.as_ref())
+        })
     }
     fn forwards<'b>(&'b self, id: &'b str) -> BoxFut<'b, Result<(), String>> {
         Box::pin(async move {
-            let (row, config) = (self.current)(id).await;
+            let (row, config) = (self.current)(id.to_owned()).await;
             if let Some(why) = unavailable(row.as_ref(), config.as_ref()) {
                 return Err(why.to_owned());
             }
@@ -238,7 +270,7 @@ impl<'a> Helpers for ExitHelpers<'a> {
     }
     fn rebuild<'b>(&'b self, id: &'b str) -> BoxFut<'b, Result<Option<String>, String>> {
         Box::pin(async move {
-            let (row, config) = (self.current)(id).await;
+            let (row, config) = (self.current)(id.to_owned()).await;
             if let Some(why) = unavailable(row.as_ref(), config.as_ref()) {
                 return Ok(Some(why.to_owned()));
             }
@@ -254,9 +286,22 @@ mod tests {
     use super::*;
     use parking_lot::Mutex;
 
+    fn program(go: bool, fingerprint: &str) -> Program {
+        Program {
+            go,
+            fingerprint: fingerprint.to_owned(),
+        }
+    }
+
+    /// Exits not named in `rust`, `old` or `down` run Go.
     #[derive(Default)]
     struct Fake {
+        /// Run the program new helpers start from.
         rust: Vec<&'static str>,
+        /// Run an earlier Rust program.
+        old: Vec<&'static str>,
+        down: Vec<&'static str>,
+        off: Vec<&'static str>,
         broken_before: Vec<&'static str>,
         broken_after: Vec<&'static str>,
         no_program: bool,
@@ -267,18 +312,31 @@ mod tests {
     }
 
     impl Helpers for Fake {
-        fn wanted_is_go(&self) -> Result<bool, String> {
+        fn wanted(&self) -> Result<Program, String> {
             if self.no_program {
                 Err("cannot read the program".to_owned())
             } else {
-                Ok(false)
+                Ok(program(false, "new"))
             }
         }
-        fn running_is_go<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<Option<bool>, String>> {
+        fn running<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<Option<Program>, String>> {
             Box::pin(async move {
+                let has = |set: &[&str]| set.iter().any(|r| *r == id);
                 let rebuilt = self.rebuilt.lock().iter().any(|r| r == id);
-                Ok(Some(!rebuilt && !self.rust.iter().any(|r| *r == id)))
+                Ok(if has(&self.down) {
+                    None
+                } else if rebuilt || has(&self.rust) {
+                    Some(program(false, "new"))
+                } else if has(&self.old) {
+                    Some(program(false, "old"))
+                } else {
+                    Some(program(true, "go"))
+                })
             })
+        }
+        fn unavailable<'a>(&'a self, id: &'a str) -> BoxFut<'a, Option<&'static str>> {
+            let off = self.off.iter().any(|r| *r == id);
+            Box::pin(async move { off.then_some("proxy is disabled") })
         }
         fn forwards<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<(), String>> {
             Box::pin(async move {
@@ -367,10 +425,21 @@ mod tests {
     }
 
     #[test]
-    fn the_go_marker_is_found_across_read_boundaries() {
-        let mut body = vec![0u8; 64 * 1024 - 4];
-        body.extend_from_slice(GO_MARKER);
-        assert!(reader_is_go(body.as_slice()).unwrap());
-        assert!(!reader_is_go(&b"kin-egress built by rustc"[..]).unwrap());
+    fn a_program_is_read_the_same_from_bytes_and_from_the_container_probe() {
+        let bytes = b"\x7fELF Go buildinf: rest";
+        let program = Program::of(bytes);
+        assert!(program.go);
+        assert!(!Program::of(b"kin-egress built by rustc").go);
+        let sum = format!("{}{}", program.fingerprint, "0".repeat(48));
+        assert_eq!(
+            Program::from_probe(&format!("{sum}  /proc/1/exe\n0\n")),
+            Some(program)
+        );
+        // grep could not read the program: that is not a Rust helper.
+        assert_eq!(
+            Program::from_probe(&format!("{sum}  /proc/1/exe\n2\n")),
+            None
+        );
+        assert_eq!(Program::from_probe(""), None);
     }
 }

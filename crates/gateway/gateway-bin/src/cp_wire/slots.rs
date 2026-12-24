@@ -548,7 +548,7 @@ impl EgressRunner for HostEgress {
         };
         let helpers = vm2_hostports::egress::replace::ExitHelpers {
             exec: exec.as_ref(),
-            current: &|id| Box::pin(self.row_and_config(id)),
+            current: &|id: String| Box::pin(async move { self.row_and_config(&id).await }),
         };
         vm2_hostports::egress::replace::refresh_helpers(&helpers, &ids).await
     }
@@ -1662,25 +1662,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    use vm2_hostports::egress::replace::Program;
     use vm2_panel::handlers::proxies::{ProxyNet, ProxyPersistence};
+
+    const GO: &[u8] = b"Go buildinf:";
 
     /// Exit executor during whose first forwarding check an operator changes the proxy.
     struct EditingExec {
         proxies: Arc<ProxyService>,
         disable: bool,
+        /// `ensure_proxy` keeps the container, as when its label already names the new program.
+        reused: bool,
+        running: parking_lot::Mutex<Program>,
         rebuilt: parking_lot::Mutex<Vec<String>>,
     }
 
     impl vm2_hostports::egress::VmEgress for EditingExec {
-        fn wanted_is_go(&self) -> Result<bool, String> {
-            Ok(false)
+        fn wanted_program(&self) -> Result<Program, String> {
+            Ok(Program::of(b"new"))
         }
-        fn running_is_go<'a>(
+        fn running_program<'a>(
             &'a self,
             _id: &'a str,
-        ) -> vm2_hostports::BoxFut<'a, Result<Option<bool>, String>> {
-            let go = self.rebuilt.lock().is_empty();
-            Box::pin(async move { Ok(Some(go)) })
+        ) -> vm2_hostports::BoxFut<'a, Result<Option<Program>, String>> {
+            let running = self.running.lock().clone();
+            Box::pin(async move { Ok(Some(running)) })
+        }
+        fn restart_helper<'a>(
+            &'a self,
+            _id: &'a str,
+        ) -> vm2_hostports::BoxFut<'a, Result<(), String>> {
+            *self.running.lock() = Program::of(b"new");
+            Box::pin(async { Ok(()) })
         }
         fn forwards<'a>(&'a self, id: &'a str) -> vm2_hostports::BoxFut<'a, Result<(), String>> {
             Box::pin(async move {
@@ -1703,6 +1716,9 @@ mod tests {
         ) -> vm2_hostports::BoxFut<'a, Result<Value, String>> {
             let host = proxy.get("host").map(JsValue::to_js_string);
             self.rebuilt.lock().push(host.unwrap_or_default());
+            if !self.reused {
+                *self.running.lock() = Program::of(b"new");
+            }
             Box::pin(async { Ok(json!({ "ok": true })) })
         }
         fn ensure_for_vm<'a>(
@@ -1795,7 +1811,11 @@ mod tests {
         }
     }
 
-    async fn switch_while_editing(disable: bool) -> (Value, Vec<String>) {
+    async fn switch_while_editing(
+        disable: bool,
+        running: &[u8],
+        reused: bool,
+    ) -> (Value, Vec<String>) {
         let row = JsObject::new()
             .with("id", "px-1")
             .with("host", "10.0.0.1")
@@ -1816,6 +1836,8 @@ mod tests {
         let exec = Arc::new(EditingExec {
             proxies: proxies.clone(),
             disable,
+            reused,
+            running: parking_lot::Mutex::new(Program::of(running)),
             rebuilt: parking_lot::Mutex::default(),
         });
         let _ = runner.exec.set(exec.clone());
@@ -1827,10 +1849,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_proxy_changed_during_the_check_is_rebuilt_from_its_current_row() {
-        let (report, rebuilt) = switch_while_editing(false).await;
+        let (report, rebuilt) = switch_while_editing(false, GO, false).await;
         assert_eq!(rebuilt, ["10.0.0.2"], "{report}");
 
-        let (report, rebuilt) = switch_while_editing(true).await;
+        let (report, rebuilt) = switch_while_editing(true, GO, false).await;
         assert!(rebuilt.is_empty(), "{report}");
         assert_eq!(report["ok"], true, "{report}");
         assert_eq!(report["items"][0]["result"], "skipped", "{report}");
