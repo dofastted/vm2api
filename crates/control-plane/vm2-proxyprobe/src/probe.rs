@@ -46,6 +46,10 @@ use crate::tls::Trust;
 pub const LATENCY_SAMPLES: usize = 3;
 pub const PROBE_REMOTE_STAGGER_MS: u64 = 400;
 pub const ANTHROPIC_AUTO_MAX_AGE_MS: i64 = 30 * 60_000;
+/// Maximum age of cached exit geo metadata before automatic background refresh (6 hours).
+pub const GEO_AUTO_REFRESH_MAX_AGE_MS: i64 = 6 * 3_600_000;
+/// Cap how many stale proxies are geo-refreshed per `ProbeLoop::tick()` to avoid hammering geo APIs.
+pub const GEO_AUTO_REFRESH_MAX_PER_TICK: usize = 20;
 pub const GEO_SAVE_BATCH_SIZE: usize = 50;
 const LATENCY_KIND_HTTPS: &str = "https_ttfb";
 const LATENCY_KIND_DIRECT: &str = "direct";
@@ -181,6 +185,16 @@ pub struct Advisory {
     pub consecutive_failures: i64,
 }
 
+/// Recorded exit IP drift event observed during periodic or explicit geo detection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IpDriftRecord {
+    pub proxy_id: String,
+    pub prev_geo_ip: String,
+    pub current_geo_ip: String,
+    pub drifted_at: String,
+    pub bound_vm_ids: Vec<String>,
+}
+
 /// Runtime state the Node pool keeps in memory (never saved).
 #[derive(Default)]
 pub struct ProbeState {
@@ -188,8 +202,11 @@ pub struct ProbeState {
     pub control_advisory: HashMap<String, Advisory>,
     /// `_exitGeo` (`node:<id>` → geo).
     pub exit_geo: HashMap<String, Value>,
+    /// Latest detected exit IP drift per proxy row.
+    pub ip_drifts: HashMap<String, IpDriftRecord>,
     pub probing: bool,
     pub anthropic_sweeping: bool,
+    pub geo_sweeping: bool,
 }
 
 /// Everything the loop needs.
@@ -1367,10 +1384,98 @@ impl ProbeLoop {
         json!({ "ok": true, "probed": probed })
     }
 
-    /// `startScheduler` tick: health first, then the informational Anthropic refresh.
+    /// `startScheduler` tick: health first, then informational Anthropic refresh, then low-frequency
+    /// stale geo refresh for enabled healthy proxies to detect exit IP drift and collisions.
     pub async fn tick(&self) {
         let _ = self.probe_all(true).await;
         let _ = self.probe_anthropic_stale(ANTHROPIC_AUTO_MAX_AGE_MS).await;
+        let _ = self
+            .refresh_stale_geo(GEO_AUTO_REFRESH_MAX_AGE_MS, GEO_AUTO_REFRESH_MAX_PER_TICK)
+            .await;
+    }
+
+    /// Low-frequency background geo refresh for enabled, healthy (`status == "ok"`) proxies whose
+    /// `geo_checked_at` is missing or older than `max_age_ms`. Bounded by `max_per_tick`.
+    pub async fn refresh_stale_geo(&self, max_age_ms: i64, max_per_tick: usize) -> Value {
+        if max_per_tick == 0 {
+            return json!({ "ok": true, "refreshed": 0, "drifted": 0 });
+        }
+        {
+            let mut st = self.state.lock();
+            if st.geo_sweeping {
+                return json!({ "ok": false, "error": "geo_refresh_in_progress" });
+            }
+            st.geo_sweeping = true;
+        }
+        struct Reset<'a>(&'a ProbeLoop);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.state.lock().geo_sweeping = false;
+            }
+        }
+        let _reset = Reset(self);
+
+        let now = self.now();
+        let mut candidates: Vec<(i64, String)> = {
+            let ctl = self.svc.ctl.lock().await;
+            let v6 = ctl.pool.config.get("ipv6_enabled") == Some(&JsValue::Bool(true));
+            ctl.pool
+                .rows()
+                .iter()
+                .filter_map(|row| {
+                    if !row.get("enabled").is_some_and(JsValue::truthy) {
+                        return None;
+                    }
+                    if str_or_empty(row.get("status")) != "ok" {
+                        return None;
+                    }
+                    if proxy_blocked_reason(Some(&JsValue::Object(row.clone())), v6).is_some() {
+                        return None;
+                    }
+                    let checked_ms = row
+                        .get("geo_checked_at")
+                        .and_then(JsValue::as_str)
+                        .and_then(parse_iso_ms);
+                    let stale = match checked_ms {
+                        None => true,
+                        Some(ts) => now.saturating_sub(ts) >= max_age_ms,
+                    };
+                    if !stale {
+                        return None;
+                    }
+                    let id = str_or_empty(row.get("id"));
+                    (!id.is_empty()).then_some((checked_ms.unwrap_or(i64::MIN), id))
+                })
+                .collect()
+        };
+        // Prioritize never-checked / oldest proxies first.
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        candidates.truncate(max_per_tick);
+
+        let mut refreshed = 0usize;
+        let mut drifted = 0usize;
+        let mut dirty = 0usize;
+        for (idx, (_, id)) in candidates.into_iter().enumerate() {
+            if idx > 0 && !self.deps.stagger.is_zero() {
+                tokio::time::sleep(self.deps.stagger).await;
+            }
+            let (r, mutated) = self.detect_geo(&id, true, false).await;
+            refreshed += 1;
+            if r.get("ip_drifted") == Some(&Value::Bool(true)) {
+                drifted += 1;
+            }
+            if mutated {
+                dirty += 1;
+                if dirty >= GEO_SAVE_BATCH_SIZE {
+                    dirty = 0;
+                    self.save().await;
+                }
+            }
+        }
+        if dirty > 0 {
+            self.save().await;
+        }
+        json!({ "ok": true, "refreshed": refreshed, "drifted": drifted })
     }
 
     // ------------------------------------------------------------------ geo
@@ -1392,10 +1497,18 @@ impl ProbeLoop {
                 false,
             );
         }
+        let now_ms = self.now();
+        let is_fresh = |key: &str| {
+            s.row
+                .get(key)
+                .and_then(JsValue::as_str)
+                .and_then(parse_iso_ms)
+                .is_some_and(|t| now_ms.saturating_sub(t) < GEO_AUTO_REFRESH_MAX_AGE_MS)
+        };
         let v4_cached = !force
-            && s.row.get("geo_checked_at").is_some_and(JsValue::truthy)
+            && is_fresh("geo_checked_at")
             && s.row.get("geo_ip").is_some_and(JsValue::truthy);
-        let v6_cached = !force && s.row.get("geo_v6_checked_at").is_some_and(JsValue::truthy);
+        let v6_cached = !force && is_fresh("geo_v6_checked_at");
         if v4_cached && v6_cached {
             return (
                 json!({ "ok": true, "cached": true, "with_proxy": true,
@@ -1447,6 +1560,17 @@ impl ProbeLoop {
             self.deps.geo.v6(&url, timeout).await
         };
         let now6 = self.iso_now();
+        let old_ip = s
+            .row
+            .get("geo_ip")
+            .and_then(JsValue::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+        let mut drift_event: Option<IpDriftRecord> = None;
+        let mut collision_peers: Vec<(String, Vec<String>)> = Vec::new();
+        let mut new_ip_observed: Option<String> = None;
+        let mut bound_vms_observed: Vec<String> = Vec::new();
         let row_after = {
             let mut ctl = self.svc.ctl.lock().await;
             let idx = ctl
@@ -1457,14 +1581,61 @@ impl ProbeLoop {
                 .position(|r| str_or_empty(r.get("id")) == id);
             match idx {
                 Some(i) if ctl.pool.row_identity(id) == Some(s.identity) => {
-                    let p = &mut ctl.pool.pool.rows[i];
-                    if !v4_cached {
-                        apply_geo(p, &v4, "geo_", "geo_lookup_failed", &now);
+                    let row_snapshot = {
+                        let p = &mut ctl.pool.pool.rows[i];
+                        if !v4_cached {
+                            apply_geo(p, &v4, "geo_", "geo_lookup_failed", &now);
+                            if v4.get("ok") == Some(&Value::Bool(true)) {
+                                let new_ip = p
+                                    .get("geo_ip")
+                                    .and_then(JsValue::as_str)
+                                    .map(str::trim)
+                                    .filter(|v| !v.is_empty())
+                                    .map(str::to_owned);
+                                let bound_vms = bound_vm_ids_of(p);
+                                bound_vms_observed = bound_vms.clone();
+                                if let (Some(old), Some(cur)) = (&old_ip, &new_ip) {
+                                    if old != cur {
+                                        p.set("prev_geo_ip", old.as_str());
+                                        p.set("geo_ip_drifted_at", now.as_str());
+                                        drift_event = Some(IpDriftRecord {
+                                            proxy_id: id.to_owned(),
+                                            prev_geo_ip: old.clone(),
+                                            current_geo_ip: cur.clone(),
+                                            drifted_at: now.clone(),
+                                            bound_vm_ids: bound_vms,
+                                        });
+                                    }
+                                }
+                                new_ip_observed = new_ip;
+                            }
+                        }
+                        if !v6_cached {
+                            apply_geo(p, &v6, "geo_v6_", "geo_ipv6_lookup_failed", &now6);
+                        }
+                        p.clone()
+                    };
+                    if let Some(ref cur_ip) = new_ip_observed {
+                        for other in &ctl.pool.pool.rows {
+                            let other_id = str_or_empty(other.get("id"));
+                            if other_id == id || !other.get("enabled").is_some_and(JsValue::truthy)
+                            {
+                                continue;
+                            }
+                            let other_vms = bound_vm_ids_of(other);
+                            if other_vms.is_empty() {
+                                continue;
+                            }
+                            let other_ip = other
+                                .get("geo_ip")
+                                .and_then(JsValue::as_str)
+                                .map(str::trim);
+                            if other_ip == Some(cur_ip.as_str()) {
+                                collision_peers.push((other_id, other_vms));
+                            }
+                        }
                     }
-                    if !v6_cached {
-                        apply_geo(p, &v6, "geo_v6_", "geo_ipv6_lookup_failed", &now6);
-                    }
-                    p.clone()
+                    row_snapshot
                 }
                 _ => {
                     // The row object was replaced mid-lookup: Node writes into the old object,
@@ -1480,6 +1651,26 @@ impl ProbeLoop {
                 }
             }
         };
+        let ip_drifted = drift_event.is_some();
+        if let Some(drift) = drift_event {
+            (self.deps.warn)(&format!(
+                "[proxy-geo-drift] proxy_id={} old_ip={} new_ip={} drifted_at={} bound_vm_ids={:?}",
+                drift.proxy_id,
+                drift.prev_geo_ip,
+                drift.current_geo_ip,
+                drift.drifted_at,
+                drift.bound_vm_ids
+            ));
+            self.state.lock().ip_drifts.insert(id.to_owned(), drift);
+        }
+        if !collision_peers.is_empty() {
+            if let Some(ref cur_ip) = new_ip_observed {
+                (self.deps.warn)(&format!(
+                    "[proxy-geo-collision] HIGH_RISK proxy_id={} exit_ip={} bound_vm_ids={:?} colliding_active_proxies={:?}",
+                    id, cur_ip, bound_vms_observed, collision_peers
+                ));
+            }
+        }
         if save {
             self.save().await;
         }
@@ -1496,10 +1687,17 @@ impl ProbeLoop {
                 true,
             );
         }
-        (
-            json!({ "ok": true, "cached": v4_cached && v6_cached, "with_proxy": true, "geo": geo, "geo_v6": geo6 }),
-            true,
-        )
+        let mut resp = json!({
+            "ok": true,
+            "cached": v4_cached && v6_cached,
+            "with_proxy": true,
+            "geo": geo,
+            "geo_v6": geo6
+        });
+        if ip_drifted {
+            resp["ip_drifted"] = json!(true);
+        }
+        (resp, true)
     }
 
     /// `detectGeoAll({ onlyEnabled, force })`.
@@ -1744,4 +1942,262 @@ async fn futures_catch<F: std::future::Future<Output = Value>>(
         }
     }
     CatchUnwind(f).await
+}
+
+#[cfg(test)]
+mod geo_drift_tests {
+    use super::*;
+    use crate::nodeio::NodeError;
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use vm2_panel::handlers::proxies::{
+        EgressRunner, NodeList, ProxyNet, ProxyPersistence, SharedSlots,
+    };
+    use vm2_slot::exit_control::MemSlots;
+    use vm2_slot::json_bridge::obj_from_serde;
+    use vm2_slot::proxy_pool::Pool;
+
+    struct NoopPersist;
+    #[async_trait]
+    impl ProxyPersistence for NoopPersist {
+        async fn save(&self, _rows: &[JsObject], _config: &JsObject) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct NoopEgress;
+    #[async_trait]
+    impl EgressRunner for NoopEgress {
+        fn live(&self) -> bool {
+            false
+        }
+        async fn ensure(&self, _proxy_id: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn stop(&self, _proxy_id: &str) {}
+        async fn reload_slot(&self, _vm_id: &str, _hold_tag: &str) -> Value {
+            json!({ "ok": true })
+        }
+        async fn follows(&self, _vm_id: &str, _proxy_id: &str) -> Value {
+            json!({ "ok": true })
+        }
+        async fn slots_still_on(&self, _network: &str) -> Vec<String> {
+            Vec::new()
+        }
+        async fn reload_shared(&self, _dns_primary: &Value) -> Option<Value> {
+            None
+        }
+        async fn sync_ipv6(&self) -> Vec<Value> {
+            Vec::new()
+        }
+    }
+
+    struct NoopNet;
+    #[async_trait]
+    impl ProxyNet for NoopNet {
+        async fn probe(&self, _svc: &ProxyService, _id: &str) -> Value {
+            json!({ "ok": true })
+        }
+        async fn probe_all(&self, _svc: &ProxyService) -> Value {
+            json!({ "ok": true })
+        }
+        async fn anthropic(&self, _svc: &ProxyService, _id: &str) -> Value {
+            json!({ "ok": true })
+        }
+        async fn geo(&self, _svc: &ProxyService, _id: &str, _force: bool) -> Value {
+            json!({ "ok": true })
+        }
+        async fn geo_all(&self, _svc: &ProxyService, _only_enabled: bool, _force: bool) -> Value {
+            json!({ "ok": true })
+        }
+    }
+
+    struct NoopNodes;
+    impl NodeList for NoopNodes {
+        fn nodes(&self) -> Vec<Value> {
+            Vec::new()
+        }
+    }
+
+    struct FailDialer;
+    #[async_trait]
+    impl Dialer for FailDialer {
+        async fn connect(
+            &self,
+            _host: &str,
+            _port: u16,
+        ) -> Result<(tokio::net::TcpStream, std::net::SocketAddr), NodeError> {
+            Err(NodeError::new("ECONNREFUSED", "unused in geo drift test"))
+        }
+    }
+
+    struct DummyLatency;
+    #[async_trait]
+    impl LatencyProbe for DummyLatency {
+        async fn measure(&self, _url: &str, _target: &str, _timeout: Option<u64>) -> Measured {
+            Measured::err("unused")
+        }
+    }
+
+    struct ScriptedGeo {
+        by_host: HashMap<String, String>,
+        calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl GeoLookup for ScriptedGeo {
+        async fn v4(&self, proxy_url: &str, _timeout_ms: Option<f64>) -> Value {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let ip = self
+                .by_host
+                .iter()
+                .find(|(needle, _)| proxy_url.contains(needle.as_str()))
+                .map(|(_, ip)| ip.clone())
+                .unwrap_or_else(|| "198.51.100.1".to_owned());
+            json!({
+                "ok": true,
+                "geo": {
+                    "ip": ip,
+                    "country": "United States",
+                    "country_code": "US",
+                    "region": "CA",
+                    "city": "San Jose",
+                    "isp": "AT&T Enterprises, LLC",
+                    "timezone": "America/Los_Angeles"
+                }
+            })
+        }
+        async fn v6(&self, _proxy_url: &str, _timeout_ms: Option<f64>) -> Value {
+            json!({ "ok": false, "error": "no_v6" })
+        }
+    }
+
+    fn js_obj(v: Value) -> JsObject {
+        obj_from_serde(v.as_object().unwrap())
+    }
+
+    #[tokio::test]
+    async fn refresh_stale_geo_caps_per_tick_records_drift_and_warns_on_collision() {
+        let now_ms = Arc::new(AtomicI64::new(1_800_000_000_000_i64));
+        let stale_iso = iso_from_ms(now_ms.load(Ordering::SeqCst) - GEO_AUTO_REFRESH_MAX_AGE_MS - 60_000);
+        let fresh_iso = iso_from_ms(now_ms.load(Ordering::SeqCst) - 60_000);
+
+        let rows = vec![
+            // Stale, enabled, ok -> will drift from 198.18.0.10 -> 203.0.113.50 (which collides with px-active!).
+            js_obj(json!({
+                "id": "px-drift",
+                "host": "10.0.0.1",
+                "port": 1080,
+                "enabled": true,
+                "status": "ok",
+                "geo_ip": "198.18.0.10",
+                "geo_checked_at": stale_iso,
+                "bound_vm_ids": ["vm-1"]
+            })),
+            // Fresh active bound proxy already on 203.0.113.50 (should NOT be refreshed, should trigger collision).
+            js_obj(json!({
+                "id": "px-active",
+                "host": "10.0.0.2",
+                "port": 1080,
+                "enabled": true,
+                "status": "ok",
+                "geo_ip": "203.0.113.50",
+                "geo_checked_at": fresh_iso,
+                "bound_vm_ids": ["vm-2"]
+            })),
+            // Stale but unhealthy (status=fail) -> must be skipped.
+            js_obj(json!({
+                "id": "px-fail",
+                "host": "10.0.0.3",
+                "port": 1080,
+                "enabled": true,
+                "status": "fail",
+                "geo_ip": "198.18.0.30",
+                "geo_checked_at": stale_iso
+            })),
+            // Second stale healthy proxy -> deferred when max_per_tick = 1.
+            js_obj(json!({
+                "id": "px-stale-2",
+                "host": "10.0.0.4",
+                "port": 1080,
+                "enabled": true,
+                "status": "ok",
+                "geo_ip": "198.18.0.40",
+                "geo_checked_at": stale_iso
+            })),
+        ];
+
+        let svc = Arc::new(ProxyService::new(
+            Pool::load(&rows, None, 0),
+            SharedSlots::new(Box::new(MemSlots::default()), Arc::new(|| 0)),
+            Arc::new(NoopPersist),
+            Arc::new(NoopEgress),
+            Arc::new(NoopNet),
+            Arc::new(NoopNodes),
+        ));
+
+        let mut by_host = HashMap::new();
+        by_host.insert("10.0.0.1".to_owned(), "203.0.113.50".to_owned());
+        by_host.insert("10.0.0.4".to_owned(), "198.18.0.40".to_owned());
+        let geo = Arc::new(ScriptedGeo {
+            by_host,
+            calls: AtomicUsize::new(0),
+        });
+        let warnings: Arc<parking_lot::Mutex<Vec<String>>> = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let warnings_sink = Arc::clone(&warnings);
+        let clock_ref = Arc::clone(&now_ms);
+
+        let lp = ProbeLoop::new(
+            Arc::clone(&svc),
+            ProbeDeps {
+                dialer: Arc::new(FailDialer),
+                trust: Trust::system(),
+                latency: Arc::new(DummyLatency),
+                geo: geo.clone(),
+                egress: Arc::new(NoEgress),
+                nodes: Arc::new(NoNodes),
+                vm_site: Arc::new(|_| Some(None)),
+                uses_host_egress: Arc::new(|_, _| false),
+                anthropic_target: Target::default(),
+                dns_id: Arc::new(|| 1),
+                now: Arc::new(move || clock_ref.load(Ordering::SeqCst)),
+                stagger: Duration::ZERO,
+                on_change: Arc::new(|| {}),
+                warn: Arc::new(move |msg| warnings_sink.lock().push(msg.to_owned())),
+                on_cascade: Arc::new(|_| {}),
+            },
+        );
+
+        // Fresh proxy hits cache on non-forced detect_geo.
+        let (cached_res, _) = lp.detect_geo("px-active", false, false).await;
+        assert_eq!(cached_res["ok"], json!(true));
+        assert_eq!(geo.calls.load(Ordering::SeqCst), 0);
+
+        // Refresh with cap=1 processes only the first stale healthy proxy (`px-drift`).
+        let sweep = lp.refresh_stale_geo(GEO_AUTO_REFRESH_MAX_AGE_MS, 1).await;
+        assert_eq!(sweep["refreshed"], json!(1));
+        assert_eq!(sweep["drifted"], json!(1));
+        assert_eq!(geo.calls.load(Ordering::SeqCst), 1);
+
+        // Verify drift metadata persisted on row + state and both drift & collision warnings fired.
+        {
+            let ctl = svc.ctl.lock().await;
+            let row = ctl.pool.pool.row("px-drift").unwrap();
+            assert_eq!(row.get("geo_ip"), Some(&JsValue::from("203.0.113.50")));
+            assert_eq!(row.get("prev_geo_ip"), Some(&JsValue::from("198.18.0.10")));
+            assert!(row.get("geo_ip_drifted_at").is_some_and(JsValue::truthy));
+        }
+        let drift_rec = lp.state.lock().ip_drifts.get("px-drift").cloned().unwrap();
+        assert_eq!(drift_rec.prev_geo_ip, "198.18.0.10");
+        assert_eq!(drift_rec.current_geo_ip, "203.0.113.50");
+        assert_eq!(drift_rec.bound_vm_ids, vec!["vm-1".to_owned()]);
+
+        let logs = warnings.lock().clone();
+        assert!(
+            logs.iter().any(|m| m.contains("[proxy-geo-drift]") && m.contains("198.18.0.10") && m.contains("203.0.113.50")),
+            "expected drift warning, got: {logs:?}"
+        );
+        assert!(
+            logs.iter().any(|m| m.contains("[proxy-geo-collision]") && m.contains("px-active") && m.contains("203.0.113.50")),
+            "expected collision warning, got: {logs:?}"
+        );
+    }
 }
