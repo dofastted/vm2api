@@ -1876,7 +1876,7 @@ mod pre_first_frame_failure_exits {
     const COMPLETED: &[u8] =
         sse_chunk!(r#"{"type":"response.completed","response":{"status":"completed"}}"#);
     const UNSUPPORTED_FILE: &[u8] = sse_chunk!(
-        r#"{"type":"response.failed","response":{"status":"failed","error":{"message":"The file type you uploaded is not supported. Supported extensions: pdf"}}}"#
+        r#"{"type":"response.failed","sequence_number":0,"response":{"id":"resp_file","object":"response","status":"failed","error":{"code":"unsupported_file","message":"The file type you uploaded is not supported. Supported extensions: art, bat, ..."}}}"#
     );
 
     #[tokio::test]
@@ -1884,7 +1884,7 @@ mod pre_first_frame_failure_exits {
         const TEXT: &[u8] =
             sse_chunk!(r#"{"type":"response.output_text.delta","delta":"partial"}"#);
         const SERVER: &[u8] = sse_chunk!(
-            r#"{"type":"response.failed","response":{"error":{"code":"server_error","message":"The file type you uploaded is not supported. Supported extensions: pdf"}}}"#
+            r#"{"type":"response.failed","response":{"error":{"code":"server_error","message":"The file type you uploaded is not supported. Supported extensions: art, bat, ..."}}}"#
         );
         const INVALID: &[u8] = sse_chunk!(
             r#"{"type":"response.failed","response":{"error":{"type":"invalid_request_error","code":"bad_field","message":"Bad input"}}}"#
@@ -1894,14 +1894,13 @@ mod pre_first_frame_failure_exits {
         const CODE: &[u8] = sse_chunk!(
             r#"{"type":"response.failed","response":{"error":{"code":"invalid_value","message":"Bad file"}}}"#
         );
-        for (failure, streaming, message) in [
-            // Same text as the message-only case. Explicit server faults take priority.
-            (SERVER, true, "Supported extensions: pdf"),
-            (INVALID, true, "Bad input"),
-            (CODE, true, "Bad file"),
-            (STATUS, true, "Invalid content"),
-            (UNSUPPORTED_FILE, true, "Supported extensions: pdf"),
-            (UNSUPPORTED_FILE, false, "Supported extensions: pdf"),
+        for (failure, message) in [
+            // Same text, different upstream codes. Only the server fault should ban the slot.
+            (SERVER, "Supported extensions: art, bat"),
+            (UNSUPPORTED_FILE, "Supported extensions: art, bat"),
+            (INVALID, "Bad input"),
+            (CODE, "Bad file"),
+            (STATUS, "Invalid content"),
         ] {
             let (addr, server) = spawn_chunked_upstream(
                 StatusCode::OK,
@@ -1913,7 +1912,7 @@ mod pre_first_frame_failure_exits {
             fleet.add_codex_vm("cvm-1", "acct-test", addr);
             let sink = Arc::new(RecordingLogSink::default());
             let (engine, runner) = build_runner_with_log_sink(Arc::new(fleet), sink.clone());
-            let mut request = codex_request(streaming);
+            let mut request = codex_request(true);
             if failure == CODE {
                 request.endpoint_kind = InboundEndpointKind::OpenAiResponsesWs;
                 request.raw_body = Bytes::from_static(
@@ -1922,11 +1921,10 @@ mod pre_first_frame_failure_exits {
             }
             let (status, body) = run_codex_request(&runner, request).await;
             server.abort();
-            if streaming {
-                assert_eq!(status, StatusCode::OK);
-                assert!(body.contains("response.failed"), "{body}");
-            } else {
-                assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.contains("response.failed"), "{body}");
+            if failure == UNSUPPORTED_FILE {
+                assert!(body.contains(r#""code":"unsupported_file""#), "{body}");
             }
             assert!(body.contains(message), "{body}");
             assert_eq!(sink.attempts.lock().unwrap().len(), 1);
@@ -2044,6 +2042,13 @@ mod pre_first_frame_failure_exits {
     async fn run_codex_with_backup<const N: usize>(
         chunks: [&'static [u8]; N],
     ) -> (StatusCode, String, Vec<RequestAttemptRow>) {
+        run_codex_with_backup_mode(chunks, true).await
+    }
+
+    async fn run_codex_with_backup_mode<const N: usize>(
+        chunks: [&'static [u8]; N],
+        streaming: bool,
+    ) -> (StatusCode, String, Vec<RequestAttemptRow>) {
         // Separate HTTP body frames exercise the read boundary without timing sleeps.
         let headers = vec![("content-type", "text/event-stream")];
         let (first, first_server) =
@@ -2096,7 +2101,7 @@ mod pre_first_frame_failure_exits {
         });
         assert!(sync.applied);
 
-        let (status, body) = run_codex_request(&runner, codex_request(true)).await;
+        let (status, body) = run_codex_request(&runner, codex_request(streaming)).await;
         first_server.abort();
         second_server.abort();
         assert_eq!(engine.health().active_leases, 0);
@@ -2516,11 +2521,7 @@ mod pre_first_frame_failure_exits {
         assert_eq!(rows[0].downstream_committed, Some(0));
         assert_eq!(rows[0].action.as_deref(), Some("stop"));
 
-        let (status, body, rows) = run_codex_with_backup([CREATED, UNSUPPORTED_FILE]).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert!(body.contains("Supported extensions: pdf"), "{body}");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].action.as_deref(), Some("stop"));
+        assert_file_error_stops_before_backup(true).await;
 
         let (status, body, rows) = run_codex_with_backup([CREATED, COMPLETED]).await;
         assert_eq!(status, StatusCode::OK);
@@ -2530,6 +2531,25 @@ mod pre_first_frame_failure_exits {
             body.contains("resp_first") && body.contains("response.completed"),
             "{body}"
         );
+    }
+
+    #[tokio::test]
+    async fn codex_response_non_stream_file_error_stops_before_backup() {
+        assert_file_error_stops_before_backup(false).await;
+    }
+
+    async fn assert_file_error_stops_before_backup(streaming: bool) {
+        let (status, body, rows) = run_codex_with_backup_mode([UNSUPPORTED_FILE], streaming).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["error"]["code"], "unsupported_file");
+        assert_eq!(
+            body["error"]["message"],
+            "The file type you uploaded is not supported. Supported extensions: art, bat, ..."
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].error_code.as_deref(), Some("unsupported_file"));
+        assert_eq!(rows[0].action.as_deref(), Some("stop"));
     }
 
     #[tokio::test]

@@ -1559,7 +1559,7 @@ fn extract_responses_stream_error(val: &Value, codex_oauth: bool) -> CanonicalSt
         "permission_denied" | "permission_error" | "permission" => 403,
         "rate_limit_exceeded" | "rate_limit" => 429,
         _ if !codex_oauth => 502,
-        _ => codex_stream_error_status(val, raw_code, err_type, invalid_request, &message),
+        _ => codex_stream_error_status(val, raw_code, err_type, invalid_request),
     };
     let retryable = matches!(status, 429 | 502 | 503 | 504) && !is_ctx;
 
@@ -1572,13 +1572,7 @@ fn extract_responses_stream_error(val: &Value, codex_oauth: bool) -> CanonicalSt
     }
 }
 
-fn codex_stream_error_status(
-    frame: &Value,
-    code: &str,
-    kind: &str,
-    invalid_request: bool,
-    message: &str,
-) -> u16 {
+fn codex_stream_error_status(frame: &Value, code: &str, kind: &str, invalid_request: bool) -> u16 {
     // Explicit upstream faults take precedence over a generic 400 or invalid_request_error.
     if [code, kind].into_iter().any(|field| {
         matches!(
@@ -1615,21 +1609,27 @@ fn codex_stream_error_status(
         Some(_) => return 502,
         None => {}
     }
+    // Keep request-specific terminal codes distinct from account, quota and capacity
+    // errors in Codex's parse_terminal_provider_error. Upload errors carry unsupported_file.
     if invalid_request
         || matches!(
             code,
-            "invalid_request_error" | "invalid_value" | "invalid_image" | "image_too_large"
+            "invalid_request_error"
+                | "invalid_value"
+                | "invalid_image"
+                | "image_too_large"
+                | "unsupported_file"
+                | "invalid_prompt"
+                | "content_policy_violation"
+                | "invalid_access_program"
+                | "unsupported_access_program"
+                | "audio_too_large"
+                | "audio_too_short"
+                | "invalid_audio"
+                | "invalid_audio_data"
+                | "invalid_audio_format"
+                | "missing_audio_sample_rate"
         )
-    {
-        return 400;
-    }
-    // A message-only frame gives no other evidence. Generic "not supported" errors
-    // can describe the account's model access, so require the upload diagnostic.
-    if code == "upstream_error"
-        && kind.is_empty()
-        && message
-            .trim_start()
-            .starts_with("The file type you uploaded is not supported.")
     {
         return 400;
     }
