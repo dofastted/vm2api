@@ -298,7 +298,14 @@ async fn handle_unified_http_inner(
             .get::<super::CredentialTiming>()
             .copied()
             .unwrap_or_default();
+        // This event runs after credential policy. Keep the router clock
+        // separate so delayed auth isn't counted as socket backlog.
+        let route_to_http_us = req
+            .extensions()
+            .get::<super::IngressStart>()
+            .map(|start| start.0.elapsed().as_micros() as u64);
         tracing::debug!(target: "gateway_dispatch::http", request_id = %req_id,
+            route_to_http_us,
             credentials_us = timing.checked_us, lookup_us = timing.lookup_us,
             presented = timing.presented, lookups = timing.lookups);
     }
@@ -573,7 +580,16 @@ async fn handle_unified_http_inner(
         )
         .await
         {
-            Ok(Ok(permit)) => permit,
+            Ok(Ok(permit)) => {
+                // This permit has its own token. An earlier combined admission
+                // was refused, voided or never sent. Record which one is live.
+                if tracing::enabled!(target: "gateway_dispatch::permit_fallback", tracing::Level::DEBUG)
+                {
+                    let lease_digest = gateway_store::sha256_hex(permit.slot_token.as_bytes());
+                    tracing::debug!(target: "gateway_dispatch::permit_fallback", request_id = %req_id, %lease_digest);
+                }
+                permit
+            }
             Ok(Err(resp)) => {
                 if let Some(reservation) = rpm_reservation {
                     rollback_rpm_bounded(
@@ -682,6 +698,9 @@ async fn handle_unified_http_inner(
             )
             .await
     };
+    // Scope the execution future itself so the keepalive task also passes
+    // admission ownership to its board grants, even on an early disconnect.
+    let (conc_permit, exec) = crate::execution::with_admission(conc_permit, exec);
     let result = match keepalive_plan {
         None => exec.await,
         Some(plan) => {

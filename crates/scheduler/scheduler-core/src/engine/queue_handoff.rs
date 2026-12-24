@@ -564,6 +564,7 @@ impl SchedulerEngine {
                 continuing_own_session,
                 false,
                 true,
+                &mut false,
                 false,
                 None,
                 now,
