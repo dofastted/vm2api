@@ -4146,12 +4146,11 @@ async fn sole_exit_dns_traffic_is_rate_limited_and_cache_hits_keep_the_retry_slo
     assert_eq!(proxy.hits(), after_first);
 
     // A cached answer does not reach the upstream, so it must not spend the retry slot.
-    let dns_hits = Arc::new(AtomicUsize::new(0));
     let dns_srv = spawn_mock_dns_tcp(
         Ipv4Addr::new(198, 51, 100, 46),
         120,
         Duration::ZERO,
-        Arc::clone(&dns_hits),
+        Arc::new(AtomicUsize::new(0)),
     )
     .await;
     let socks = spawn_mock_socks5(None, Arc::new(AtomicUsize::new(0)), None, None).await;
@@ -4175,7 +4174,13 @@ async fn sole_exit_dns_traffic_is_rate_limited_and_cache_hits_keep_the_retry_slo
     engine.record_exit_failure(&exit, FailureKind::Transport, "2");
     clock.advance(Duration::from_secs(1));
     engine.resolve_dns(&q, None).await.unwrap();
-    assert_eq!(dns_hits.load(Ordering::Relaxed), 1, "served from cache");
+    // Engine metrics, not the mock's hit count: a port another test just closed can be handed
+    // to this mock, and that test's queries then land here.
+    assert_eq!(
+        engine.metrics.dns_cache_hits.load(Ordering::Relaxed),
+        1,
+        "served from cache"
+    );
 
     // The retry slot is still free; a successful uncached query restores the exit.
     let mut padded = build_dns_query(0x1112, &[("example.org.", DNS_TYPE_A)], false, true);
@@ -4188,12 +4193,11 @@ async fn sole_exit_dns_traffic_is_rate_limited_and_cache_hits_keep_the_retry_slo
 #[tokio::test]
 async fn sole_exit_is_restored_by_a_successful_stale_dns_refresh() {
     // A stale cache hit takes the retry slot, so its background refresh must report back.
-    let dns_hits = Arc::new(AtomicUsize::new(0));
     let dns_srv = spawn_mock_dns_tcp(
         Ipv4Addr::new(198, 51, 100, 47),
         1,
         Duration::ZERO,
-        Arc::clone(&dns_hits),
+        Arc::new(AtomicUsize::new(0)),
     )
     .await;
     let socks = spawn_mock_socks5(None, Arc::new(AtomicUsize::new(0)), None, None).await;
@@ -4227,7 +4231,11 @@ async fn sole_exit_is_restored_by_a_successful_stale_dns_refresh() {
     })
     .await
     .expect("successful refresh must restore the sole exit");
-    assert_eq!(dns_hits.load(Ordering::Relaxed), 2);
+    // Engine metrics for the same reason as in the cache-hit test above.
+    assert_eq!(
+        engine.metrics.dns_cache_stale_hits.load(Ordering::Relaxed),
+        1
+    );
 }
 
 #[tokio::test]
