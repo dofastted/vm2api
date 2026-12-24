@@ -173,19 +173,6 @@ impl GeminiWafPreSanitizer {
         placement::apply_step_b_with_config(draft, ctx, &cfg)
     }
 
-    fn apply_transport_hygiene_and_data_urls_with_mode(
-        &self,
-        draft: &mut AttemptDraft,
-        min_b64_len: usize,
-        data_url_mode: DataUrlMode,
-    ) {
-        transport::apply_transport_hygiene_and_data_urls_with_mode(
-            draft,
-            min_b64_len,
-            data_url_mode,
-        );
-    }
-
     /// Step D (C5): Three-track WAF 429 v2 sanitization over `Leading` + `Anchored` + `Content` + `Tools`.
     pub fn apply_waf_v2_three_tracks(&self, draft: &mut AttemptDraft, ctx: &SlotContext) {
         let cfg = self.resolve_effective_config(draft);
