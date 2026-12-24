@@ -667,7 +667,7 @@ pub fn new_translation_engine() -> Arc<Engine> {
     Arc::new(Engine::new(transport, validator))
 }
 
-/// What the plugin sent, in the gateway's state Redis.
+/// What the plugin sent, in the gateway's cache Redis.
 pub struct GatewaySentStore(pub Arc<gateway_store::GatewayCache>);
 
 #[async_trait::async_trait]
