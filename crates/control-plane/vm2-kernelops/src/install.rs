@@ -7,7 +7,7 @@
 //! Every target runs as one job on the slot's serial queue (vm2-slot `SlotExecutor`, Node's
 //! `withVmLock`). Record writes go through `SlotLifecycle::patch_record` (vm.json + PG
 //! write-through); the journal `kernel_operation` uses vm2-slot's [`kernel_op`] functions (the same
-//! journal `resume_pending_kernel_installs` reads). The execution layer (stop, start, layout,
+//! journal `resume_decision` reads). The execution layer (stop, start, layout,
 //! seed, kernel config, health, rollback, catalogue, license, subscription) is [`InstallOps`].
 //!
 //! Hard rules kept here:
@@ -1828,7 +1828,7 @@ fn check_pin(target: &Value, entry: &Value, stopped: bool) -> Option<Value> {
 }
 
 /// The journal written before the switch (kernel-install.mjs:587-605): vm2-slot's
-/// `begin_journal` (the same journal `resume_pending_kernel_installs` reads), after Node's
+/// `begin_journal` (the same journal `resume_decision` reads), after Node's
 /// `migrateScheduleRecord`.
 fn begin_journal_node(
     record: &mut JsObject,

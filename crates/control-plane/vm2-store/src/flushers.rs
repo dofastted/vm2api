@@ -14,7 +14,6 @@
 use crate::Store;
 use crate::error::Result;
 use crate::repos::accounts::{ALLOC_TRIM_EVERY, AllocationInput, WindowUpdate};
-use crate::repos::api_keys::{KeyUsageAccumulator, USAGE_FLUSH_BATCH_SIZE, UsageDelta};
 use crate::repos::credential_lifecycles::{Lifecycle, LifecycleDelta, LifecycleEvent};
 use crate::repos::jev_usage::{JevTotals, JevUsageEvent};
 use crate::time::shanghai_usage_day;
@@ -49,8 +48,6 @@ where
     });
     (h, tx)
 }
-
-// ------------------------------------------------------------------ billing
 
 // ------------------------------------------------------------------ quota
 
