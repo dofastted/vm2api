@@ -1568,6 +1568,9 @@ describe('Gemini VM page full UI alignment', () => {
       expect(view).not.toMatch(/剩余 \d+%/)
       expect(view).not.toContain('class="ve-tr"')
     }
+    expect(html(<Drawer vm={apiKeySlot} />)).toContain(
+      'API Key（已停用，请改用 API 渠道）'
+    )
   })
 
   it('renders Gemini scheduling switch, priority badge, restriction, paused, and owner states', () => {
