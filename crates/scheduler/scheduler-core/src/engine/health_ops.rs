@@ -255,6 +255,24 @@ impl SchedulerEngine {
         now: u64,
     ) -> FailureVerdict {
         if self.health_tracker.uses_gemini_model_test(&lease.node_key) {
+            let eff_class = health::infer_error_class(failure);
+            if matches!(
+                eff_class,
+                ErrorClass::QuotaExhausted
+                    | ErrorClass::RateLimit429
+                    | ErrorClass::Overloaded529
+            ) {
+                health::apply_gemini_host_scoped_cooldown(
+                    lease,
+                    failure,
+                    eff_class,
+                    Some(snap),
+                    &self.nodes,
+                    &self.delta_ring,
+                    &self.events,
+                    now,
+                );
+            }
             if failure.http_status != 400 && !lease.is_ephemeral_probe {
                 if let Some(rt) = self.nodes.get(&lease.node_key) {
                     let mut st = rt.inner.lock();

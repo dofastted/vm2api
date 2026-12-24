@@ -344,6 +344,12 @@ async fn gemini_health_queue_wakes_and_measures_both_modes() {
 }
 
 #[tokio::test]
+async fn gemini_host_quota_exhausted_cools_immediately_persists_and_populates_attempt_cooldown_until()
+{
+    gemini_pool_and_quota::gemini_host_quota_exhausted_cools_immediately_persists_and_populates_attempt_cooldown_until().await;
+}
+
+#[tokio::test]
 async fn gemini_transient_rate_limit_429_allows_probe_one_and_recovers_group_cooldown() {
     gemini_pool_and_quota::gemini_transient_rate_limit_429_allows_probe_one_and_recovers_group_cooldown().await;
 }
