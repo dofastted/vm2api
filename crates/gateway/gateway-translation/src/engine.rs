@@ -306,6 +306,10 @@ fn cancelled() -> TranslationError {
     TranslationError::new("translation_cancelled")
 }
 
+/// Time for the history of a conversation that moved to this account.
+const CARRY_OVER_MS: f64 = 30_000.0;
+const CARRY_OVER_PARALLEL: usize = 8;
+
 /// One translation service per gateway. Shared by the data plane and the panel; the panel swaps
 /// [`Settings`] and the data plane reads them.
 pub struct Engine {
@@ -408,7 +412,8 @@ impl Engine {
         // current turn may be among them (a client retry, or a side request of the same turn).
         let slots = memory::slots(items, mode);
         let done = self.memory.recall(items, &slots).await;
-        let recalled = !done.is_empty();
+        let mut recalled = !done.is_empty();
+        let turn = last_run(items).map_or(0, |run| run.start);
         self.stats
             .recalled
             .fetch_add(done.len() as u64, Ordering::Relaxed);
@@ -451,6 +456,28 @@ impl Engine {
         let adaptive = config.mode == Mode::ZhEn && config.adaptive_prompt;
         let split = adaptive && config.split_prompt;
         let mut meta = Meta::new(&config, config.mode, self.validator_for(config.mode));
+        let moved = self.memory.sent_elsewhere(&slots, mode, &done, turn).await;
+        if !moved.is_empty() {
+            match self
+                .carry_over(items, &moved, &settings, &config, &req, &cancel)
+                .await
+            {
+                Ok(()) => recalled = true,
+                Err(error) => {
+                    meta.code = Some(error.code);
+                    meta.reason = Some(error.reason);
+                    meta.status = "failed";
+                    *self.stats.errors.lock().entry(error.code).or_default() += 1;
+                    self.stats.failed.fetch_add(1, Ordering::Relaxed);
+                    return Err(Failure {
+                        error,
+                        meta: Box::new(meta),
+                    });
+                }
+            }
+        }
+        // Before the turn is rewritten: the address is that of the text as typed.
+        self.memory.mark(items, &slots, mode, turn).await;
         let run = async {
             if cancel.is_cancelled() {
                 return Err(cancelled());
@@ -539,7 +566,6 @@ impl Engine {
                 meta.numbers = Some(numbers);
             }
             // What is about to change, to be recorded as sent.
-            let turn = last_run(items).map_or(0, |run| run.start);
             let before: Vec<(&Slot, String)> = slots
                 .iter()
                 .filter(|slot| slot.item >= turn && !done.contains(&slot.item))
@@ -603,6 +629,109 @@ impl Engine {
                 })
             }
         }
+    }
+
+    /// Translate the turns an account with another direction was sent, once: from the next request
+    /// on they are recalled. A turn that cannot be translated is recorded as typed, or the prompt
+    /// cache would be rebuilt from it on every request that tries again.
+    async fn carry_over(
+        &self,
+        items: &mut [FlatItem],
+        moved: &[&Slot],
+        settings: &Settings,
+        config: &TranslationConfig,
+        req: &Request<'_>,
+        cancel: &Cancel,
+    ) -> Result<(), TranslationError> {
+        let mode = config.mode;
+        let began = now_ms();
+        let mut until = began + CARRY_OVER_MS;
+        if let Some(deadline) = req.deadline_ms {
+            until = until.min(deadline - config.reply_reserve_ms as f64);
+        }
+        let meta = Meta::new(config, mode, self.validator_for(mode));
+        let source: &[FlatItem] = items;
+        let one = |slot: &Slot| {
+            let item = slot.item;
+            let meta = &meta;
+            async move {
+                // The run the block stands in, as if it were the current turn, without its other
+                // blocks.
+                let role = source[item].role;
+                let start = source[..item]
+                    .iter()
+                    .rposition(|other| other.role != role)
+                    .map_or(0, |i| i + 1);
+                let end = source[item..]
+                    .iter()
+                    .position(|other| other.role != role)
+                    .map_or(source.len(), |i| item + i);
+                let others: Vec<usize> = (start..end).filter(|&i| i != item).collect();
+                let translate = async {
+                    let prepared = match prepare_except(
+                        &source[..end],
+                        &Options {
+                            mode,
+                            answers: req.answers,
+                            split: false,
+                            redaction: (!mode.is_local()).then_some(req.outbound_filter).flatten(),
+                        },
+                        &others,
+                    )? {
+                        Current::Skip(_) => return Ok(None),
+                        Current::Prompt(prepared) => prepared,
+                    };
+                    let how = Convert {
+                        key: None,
+                        budget: None,
+                        split: false,
+                        script: Script::Hans,
+                    };
+                    self.convert(prepared, settings, mode, meta, how, cancel)
+                        .await
+                        .map(|(restored, _)| Some(restored))
+                };
+                let left = ((until - now_ms()) / 1000.0).max(0.0);
+                tokio::time::timeout(std::time::Duration::from_secs_f64(left), translate)
+                    .await
+                    .unwrap_or_else(|_| Err(TranslationError::new("translation_timeout")))
+            }
+        };
+        let mut results = Vec::with_capacity(moved.len());
+        for batch in moved.chunks(CARRY_OVER_PARALLEL) {
+            results
+                .extend(futures_util::future::join_all(batch.iter().map(|slot| one(slot))).await);
+        }
+        let failed = results.iter().filter(|result| result.is_err()).count();
+        let mut sent = Vec::with_capacity(moved.len());
+        let mut refused = None;
+        for (slot, result) in moved.iter().zip(results) {
+            match result {
+                Ok(Some(restored)) => restored.apply(items),
+                Ok(None) => {}
+                Err(error) => {
+                    if cancel.is_cancelled() {
+                        return Err(cancelled());
+                    }
+                    if config.on_failure == OnFailure::Reject || error.is_closed() {
+                        refused.get_or_insert(error);
+                        continue;
+                    }
+                }
+            }
+            if let Some(text) = memory::body(&items[slot.item]) {
+                sent.push((slot.key.clone(), text.to_owned()));
+            }
+        }
+        self.account(config, &meta, began);
+        self.memory.remember(sent).await;
+        tracing::info!(
+            blocks = moved.len(),
+            failed,
+            direction = mode.as_str(),
+            "[plugin:claude-translation] history of another account translated"
+        );
+        refused.map_or(Ok(()), Err)
     }
 
     /// `validator === 'legacy' || local(mode) ? 'legacy' : selected && mode === 'zh-en' ? 'v2' : 'shadow'`
@@ -977,6 +1106,85 @@ mod tests {
                 ("Continue", current)
             );
         }
+    }
+
+    fn two_accounts(on_failure: OnFailure) -> TranslationConfig {
+        use crate::config::{RuleAction, RuleScope};
+        TranslationConfig {
+            rule_scope: RuleScope::Account,
+            account_rules: [
+                ("tw".to_owned(), RuleAction::Translate(Mode::S2t)),
+                ("us".to_owned(), RuleAction::Translate(Mode::ZhEn)),
+            ]
+            .into(),
+            on_failure,
+            max_retries: 0,
+            ..enabled()
+        }
+    }
+
+    async fn on(s: &Service, account: &str, turns: &[&str]) -> Result<Vec<String>, Failure> {
+        let mut items = talk(turns);
+        let req = Request {
+            account_id: Some(account),
+            ..Request::default()
+        };
+        s.engine.translate(&mut items, req).await?;
+        Ok((0..items.len())
+            .map(|i| text_at(&items, i).to_owned())
+            .collect())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_conversation_that_moves_to_another_account_is_translated_once() {
+        let steps = vec![Step::Ok("Hello"), Step::Ok("Check logs"), Step::Ok("Stop")];
+        let s = service(two_accounts(OnFailure::Forward), Some("mock"), steps);
+        // `你好` is the same in both scripts, and still has to be translated later.
+        assert_eq!(on(&s, "tw", &["你好"]).await.unwrap(), ["你好"]);
+        let two = ["你好", "One.", "检查日志"];
+        assert_eq!(on(&s, "tw", &two).await.unwrap()[2], "檢查日誌");
+        assert_eq!(s.mock.calls().len(), 0);
+
+        let three = ["你好", "One.", "检查日志", "Two.", "停止"];
+        let english = ["Hello", "One.", "Check logs", "Two.", "Stop"];
+        assert_eq!(on(&s, "us", &three).await.unwrap(), english);
+        assert_eq!(on(&s, "us", &three).await.unwrap(), english);
+        assert_eq!(s.mock.calls().len(), 3);
+        // And back: the first account gets its own text again.
+        let back = on(&s, "tw", &three).await.unwrap();
+        assert_eq!((&*back[2], &*back[4]), ("檢查日誌", "停止"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn moved_history_that_fails_stays_as_typed_or_rejects() {
+        for (policy, calls) in [(OnFailure::Forward, 2), (OnFailure::Reject, 1)] {
+            let steps = vec![Step::Ok("继续"), Step::Ok("Stop"), Step::Ok("Go")];
+            let s = service(two_accounts(policy), Some("mock"), steps);
+            on(&s, "tw", &["继续"]).await.unwrap();
+            let out = on(&s, "us", &["继续", "One.", "停止"]).await;
+            assert_eq!(s.mock.calls().len(), calls);
+            if policy == OnFailure::Reject {
+                assert_eq!(out.unwrap_err().error.code, "translation_invalid");
+                continue;
+            }
+            assert_eq!(out.unwrap(), ["继续", "One.", "Stop"]);
+            // Not tried again: the prompt cache now holds it as typed.
+            let next = ["继续", "One.", "停止", "Two.", "开始"];
+            let sent = on(&s, "us", &next).await.unwrap();
+            assert_eq!(sent, ["继续", "One.", "Stop", "Two.", "Go"]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn history_this_gateway_never_sent_is_left_alone() {
+        let s = service(
+            two_accounts(OnFailure::Forward),
+            Some("mock"),
+            vec![Step::Ok("Stop")],
+        );
+        let sent = on(&s, "us", &["继续", "One.", "停止"]).await.unwrap();
+        assert_eq!(sent, ["继续", "One.", "Stop"]);
+        assert_eq!(s.mock.calls().len(), 1);
     }
 
     #[tokio::test(start_paused = true)]

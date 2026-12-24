@@ -94,6 +94,42 @@ impl Memory {
         restored
     }
 
+    /// The blocks before `turn` that have no record in `mode` and were sent under another one:
+    /// the conversation came from an account with another rule, whose prompt cache is of no use
+    /// here. Any other block without a record was sent as typed, and has to stay that way.
+    pub async fn sent_elsewhere<'a>(
+        &self,
+        slots: &'a [Slot],
+        mode: Mode,
+        done: &[usize],
+        turn: usize,
+    ) -> Vec<&'a Slot> {
+        let open: Vec<&Slot> = slots
+            .iter()
+            .filter(|slot| slot.item < turn && !done.contains(&slot.item))
+            .collect();
+        let keys: Vec<String> = open.iter().map(|slot| slot.origin.clone()).collect();
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        open.into_iter()
+            .zip(self.get(&keys).await)
+            .filter(|(_, origin)| origin.as_deref().is_some_and(|o| o != mode.as_str()))
+            .map(|(slot, _)| slot)
+            .collect()
+    }
+
+    /// Record under which direction the prompts of the current turn go out.
+    pub async fn mark(&self, items: &[FlatItem], slots: &[Slot], mode: Mode, turn: usize) {
+        let entries = slots
+            .iter()
+            .filter(|slot| slot.item >= turn)
+            .filter(|slot| matches!(items[slot.item].block, FlatBlock::Text { .. }))
+            .map(|slot| (slot.origin.clone(), mode.as_str().to_owned()))
+            .collect();
+        self.remember(entries).await;
+    }
+
     pub async fn remember(&self, entries: Vec<(String, String)>) {
         if entries.is_empty() {
             return;
@@ -109,6 +145,12 @@ impl Memory {
 pub struct Slot {
     pub item: usize,
     pub key: String,
+    /// Address of the direction the block was first sent under, translated or not.
+    origin: String,
+}
+
+fn key(kind: &str, place: &str, text: &str) -> String {
+    string::sha256_hex(&string::w(&format!("{kind}\0{place}\0{text}")))
 }
 
 /// The text of a block the plugin may rewrite: a prompt, or a typed answer inside a tool result.
@@ -169,9 +211,11 @@ pub fn slots(items: &[FlatItem], mode: Mode) -> Vec<Slot> {
             .filter(|other| body(other) == Some(text))
             .count();
         let digest = digest.get_or_insert_with(|| string::sha256_hex(&string::w(&before)));
+        let place = format!("{digest}\0{nth}");
         out.push(Slot {
             item: i,
-            key: string::sha256_hex(&string::w(&format!("{mode}\0{digest}\0{nth}\0{text}"))),
+            key: key(mode.as_str(), &place, text),
+            origin: key("origin", &place, text),
         });
     }
     out

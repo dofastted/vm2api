@@ -63,7 +63,7 @@ function plugin(patch: {
     id: 'claude-translation',
     name: 'Claude 语言转换',
     description: '翻译发往 Claude 槽位的本轮用户输入',
-    version: '1.1.0',
+    version: '1.2.0',
     category: 'translation',
     builtin: true,
     enabled,
