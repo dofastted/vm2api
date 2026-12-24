@@ -189,13 +189,6 @@ pub(super) async fn check_credentials(
         )
     };
     let Some(dp) = state.dataplane.as_ref() else {
-        // Pure proxy deployments still accept upstream keys. Image-only keys are
-        // server-issued in the managed sk-vm- namespace, never custom credentials.
-        if state.dataplane_mode == crate::config::DataplaneMode::Off
-            && !tokens.iter().any(|token| token.starts_with("sk-vm-"))
-        {
-            return Ok(None);
-        }
         return Err(unavailable());
     };
     let selected = extract_api_key_token_with_uri(headers, Some(uri));

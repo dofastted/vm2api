@@ -112,20 +112,6 @@ mod tests {
     }
 
     #[test]
-    fn dataplane_mode_defaults_to_off_safely() {
-        assert_eq!(DataplaneMode::parse_env(None), DataplaneMode::Off);
-        assert_eq!(
-            DataplaneMode::parse_env(Some("unknown")),
-            DataplaneMode::Off
-        );
-        assert_eq!(DataplaneMode::parse_env(Some("shadow")), DataplaneMode::Off);
-        assert_eq!(
-            DataplaneMode::parse_env(Some("ANTHROPIC")),
-            DataplaneMode::Anthropic
-        );
-    }
-
-    #[test]
     fn telemetry_paths_match_node_parity() {
         assert!(is_telemetry_path("/api/event_logging/batch"));
         assert!(is_telemetry_path("/api/eval/sdk-123"));
@@ -183,7 +169,7 @@ mod tests {
     #[tokio::test]
     async fn gateway_healthz_telemetry_and_unanswered_routes_work_end_to_end() {
         let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-        let state = GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::Off, None);
+        let state = GatewayHttpState::new(Arc::clone(&handover), None);
         let app = build_gateway_router(state);
 
         // 1. /healthz leader + HEAD
@@ -220,27 +206,21 @@ mod tests {
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(body["metrics_logging_enabled"], true);
 
-        // 3. A panel route no Rust handler answers, and a `mode=off` message, are both 404
-        for request in [
-            Request::builder()
-                .uri("/api/panel/ping")
-                .body(Body::empty())
-                .unwrap(),
-            Request::builder()
-                .method(Method::POST)
-                .uri("/v1/messages")
-                .header("x-api-key", "sk-test-123")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"model":"claude-sonnet-4-6","stream":true}"#))
-                .unwrap(),
-        ] {
-            let resp = app.clone().oneshot(request).await.unwrap();
-            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-            let body: Value =
-                serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
-                    .unwrap();
-            assert_eq!(body["error"]["code"], "not_found");
-        }
+        // 3. A panel route no Rust handler answers is a 404
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/panel/ping")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["error"]["code"], "not_found");
 
         // 5. Standby mode returns role=standby on /healthz and 429/503 on traffic
         handover.set_role(GatewayRole::Standby);
@@ -426,11 +406,10 @@ mod tests {
             engine: Arc::clone(&engine),
             handover: Arc::clone(&handover),
             store: None,
-            dataplane_mode: DataplaneMode::Anthropic,
             worker_threads: 8,
             background_tasks: Arc::new(vec!["billing_flusher", "pg_notify_listener"]),
         };
-        let state = GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::Anthropic, None)
+        let state = GatewayHttpState::new(Arc::clone(&handover), None)
             .with_internal_stats("tok_stats_secret", collector);
         let app = build_gateway_router(state);
 
@@ -480,7 +459,7 @@ mod tests {
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(body["ok"], true);
         assert_eq!(body["role"], "standby");
-        assert_eq!(body["dataplane_mode"], "anthropic");
+        assert_eq!(body["dataplane_mode"], "all");
         assert_eq!(body["worker_threads"], 8);
         assert_eq!(body["inflight_streams"], 1);
         assert_eq!(body["active_leases"], 0);
@@ -504,7 +483,6 @@ mod tests {
             engine: Arc::clone(&engine),
             handover: Arc::clone(&handover),
             store: None,
-            dataplane_mode: DataplaneMode::Anthropic,
             worker_threads: 4,
             background_tasks: Arc::new(vec!["billing_flusher"]),
         };
@@ -590,7 +568,6 @@ mod tests {
             engine: Arc::clone(&engine),
             handover,
             store: Some(Arc::clone(&runtime.store)),
-            dataplane_mode: DataplaneMode::Anthropic,
             worker_threads: cfg.worker_threads,
             background_tasks: Arc::new(names),
         };
@@ -802,7 +779,7 @@ mod tests {
 
         let token = "gw_reload_secret_999".to_owned();
         let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-        let http_state = GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::Off, None)
+        let http_state = GatewayHttpState::new(Arc::clone(&handover), None)
             .with_spec_reload(token.clone(), coord.clone());
         let app = build_gateway_router(http_state);
 
@@ -1068,10 +1045,25 @@ mod tests {
         );
     }
 
+    /// Stands in for an extension that hands requests to another node: the source of
+    /// `FallbackToNode`.
+    struct DelegateToNode(Arc<std::sync::atomic::AtomicBool>);
+
+    impl gateway_store::KeyScopeOverlay for DelegateToNode {
+        fn delegate_to_node(&self, _: scheduler_proto::ModelFamily) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    fn install_delegation(runtime: &WiredGatewayRuntime) -> Arc<std::sync::atomic::AtomicBool> {
+        let delegate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let overlay = Arc::new(DelegateToNode(Arc::clone(&delegate)));
+        assert!(runtime.store.runtime_view.overlay.set(overlay).is_ok());
+        delegate
+    }
+
     #[tokio::test]
-    async fn readonly_models_usage_count_tokens_and_unified_disabled_platform_preserve_rpm_budget()
-    {
-        use crate::config::DataplanePlatforms;
+    async fn readonly_models_usage_count_tokens_and_unified_fallback_preserve_rpm_budget() {
         use async_trait::async_trait;
         use gateway_store::{
             ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit, RpmCheckResult,
@@ -1208,25 +1200,8 @@ mod tests {
         dp.auth_store = Arc::clone(&auth_store);
 
         let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-        let app = build_gateway_router(
-            GatewayHttpState::new(Arc::clone(&handover), DataplaneMode::All, Some(dp.clone()))
-                .with_dataplane_platforms(DataplanePlatforms {
-                    anthropic: true,
-                    codex: true,
-                    gemini: false,
-                    api: false,
-                }),
-        );
-        let app_codex_off = build_gateway_router(
-            GatewayHttpState::new(handover, DataplaneMode::All, Some(dp)).with_dataplane_platforms(
-                DataplanePlatforms {
-                    anthropic: true,
-                    codex: false,
-                    gemini: true,
-                    api: false,
-                },
-            ),
-        );
+        let app = build_gateway_router(GatewayHttpState::new(handover, Some(dp)));
+        let delegate = install_delegation(&runtime);
 
         // 1. Repeated read-only & count_tokens calls must consume 0 RPM on an `rpm=1` key.
         for _ in 0..2 {
@@ -1288,7 +1263,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            // `gemini=false` answers 404, or returns 200 when enabled; either way 0 RPM burned.
+            // No VMs here, so the status may vary; either way 0 RPM burned.
             assert_ne!(r_gem_ct.status(), StatusCode::TOO_MANY_REQUESTS);
 
             let r_ct_default = app
@@ -1346,9 +1321,10 @@ mod tests {
         .unwrap();
         assert_eq!(mm_json["error"]["code"], "key_group_mismatch");
 
-        // 2b. Unified HTTP `FallbackToNode` (`codex-auto-review` -> `gpt-6-luna` inside
-        //     `execute_unified` with `codex=false`) must roll back RPM before answering 404.
-        let r_fb = app_codex_off
+        // 2b. Unified HTTP `FallbackToNode` must roll back RPM before answering 404.
+        delegate.store(true, Ordering::SeqCst);
+        let r_fb = app
+            .clone()
             .oneshot(
                 http::Request::builder()
                     .method(Method::POST)
@@ -1366,6 +1342,7 @@ mod tests {
         let fb_json: Value =
             serde_json::from_slice(&r_fb.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(fb_json["error"]["code"], "not_found");
+        delegate.store(false, Ordering::SeqCst);
         let now_ms = crate::proxy::current_time_ms();
         assert_eq!(auth_store.peek_rpm_count("ak_rpm1_all", now_ms).await, 0);
 
@@ -1415,7 +1392,6 @@ mod tests {
 
     #[tokio::test]
     async fn gateway_echoes_x_request_id_generates_uuid_v4_fallback_and_stamps_error_request_id() {
-        use crate::config::DataplanePlatforms;
         use async_trait::async_trait;
         use gateway_store::{
             ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit, RpmCheckResult,
@@ -1545,19 +1521,10 @@ mod tests {
             inner: Arc::clone(&runtime.dataplane.auth_store),
             keys,
         });
-        let app = build_gateway_router(
-            GatewayHttpState::new(
-                Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-                DataplaneMode::All,
-                Some(dp.clone()),
-            )
-            .with_dataplane_platforms(DataplanePlatforms {
-                anthropic: true,
-                codex: true,
-                gemini: true,
-                api: true,
-            }),
-        );
+        let app = build_gateway_router(GatewayHttpState::new(
+            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+            Some(dp.clone()),
+        ));
 
         // 1. Missing `x-request-id` on Anthropic 401 -> canonical lowercase UUID v4 in header & `error.request_id`.
         let r_unauth = app
@@ -1746,89 +1713,17 @@ mod tests {
 
         // 6. The fallback 404 stays unstamped: Rust adds neither an `x-request-id` header nor an
         //    `error.request_id` to it.
-        let not_found = json!({ "error": {
-            "type": "not_found_error",
-            "code": "not_found",
-            "message": "Route not found",
-        } });
-        let app_fallback = build_gateway_router(
-            GatewayHttpState::new(
-                Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-                DataplaneMode::All,
-                Some(dp.clone()),
-            )
-            .with_dataplane_platforms(DataplanePlatforms {
-                anthropic: true,
-                codex: false,
-                gemini: false,
-                api: false,
-            }),
-        );
-        for (uri, key, body) in [
-            // Gemini wire endpoint with no enabled platform: pre-body fast fallback.
-            (
-                "/v1beta/models/gemini-2.5-pro:generateContent",
-                "sk-reqid-ok",
-                r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
-            ),
-            // Model family disabled: pre-auth fallback.
-            (
-                "/v1/chat/completions",
-                "sk-reqid-ok",
-                r#"{"model":"gemini-2.5-pro","messages":[{"role":"user","content":"hi"}]}"#,
-            ),
-            // `FallbackToNode` returned by the failover runner after auth.
-            (
-                "/v1/messages",
-                "sk-reqid-gem",
-                r#"{"model":"anti-claude-sonnet-4-6","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
-            ),
-        ] {
-            let resp = app_fallback
-                .clone()
-                .oneshot(
-                    http::Request::builder()
-                        .method(Method::POST)
-                        .uri(uri)
-                        .header("x-api-key", key)
-                        .header("content-type", "application/json")
-                        .body(Body::from(body))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
-            assert!(resp.headers().get("x-request-id").is_none(), "{uri}");
-            let json: Value =
-                serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
-                    .unwrap();
-            assert_eq!(json, not_found, "{uri}");
-        }
-
-        // `/v1/images/*` only reaches the handler when codex or gemini is on; with Gemini off, a
-        // Gemini image model is a 404 from inside `handle_images_inner`.
-        let app_images = build_gateway_router(
-            GatewayHttpState::new(
-                Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-                DataplaneMode::All,
-                Some(dp.clone()),
-            )
-            .with_dataplane_platforms(DataplanePlatforms {
-                anthropic: false,
-                codex: true,
-                gemini: false,
-                api: false,
-            }),
-        );
-        let resp = app_images
+        install_delegation(&runtime).store(true, Ordering::SeqCst);
+        let resp = app
+            .clone()
             .oneshot(
                 http::Request::builder()
                     .method(Method::POST)
-                    .uri("/v1/images/generations")
+                    .uri("/v1/messages")
                     .header("x-api-key", "sk-reqid-ok")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        r#"{"model":"gemini-3.1-flash-image","prompt":"x"}"#,
+                        r#"{"model":"claude-sonnet-4-6","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
                     ))
                     .unwrap(),
             )
@@ -1838,7 +1733,14 @@ mod tests {
         assert!(resp.headers().get("x-request-id").is_none());
         let json: Value =
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-        assert_eq!(json, not_found);
+        assert_eq!(
+            json,
+            json!({ "error": {
+                "type": "not_found_error",
+                "code": "not_found",
+                "message": "Route not found",
+            } })
+        );
 
         runtime
             .stop_background_jobs_graceful(Duration::from_secs(2))
