@@ -1175,19 +1175,30 @@ pub fn format_memory_limit(n: f64) -> Option<String> {
     })
 }
 
-/// `stopHostPidFile(pidFile)`: TERM the recorded pid when alive, remove the file.
-fn stop_host_pid_file(p: &std::path::Path, _script: &str, _container: &str) {
+/// A recorded pid can belong to another process after a restart, so match the helper script and
+/// the slot it was started for. An unreadable `/proc` entry counts as not ours.
+fn is_slot_helper(pid: libc::pid_t, script: &str, container: &str) -> bool {
+    let any_field = |file: &str, matches: &dyn Fn(&[u8]) -> bool| {
+        std::fs::read(format!("/proc/{pid}/{file}"))
+            .is_ok_and(|raw| raw.split(|b| *b == 0).any(matches))
+    };
+    let slot = format!("KIN_CONTAINER={container}");
+    any_field("cmdline", &|arg| arg.ends_with(script.as_bytes()))
+        && any_field("environ", &|var| var == slot.as_bytes())
+}
+
+/// `stopHostPidFile(pidFile)`: TERM the recorded pid when it is still this slot's helper, remove
+/// the file.
+fn stop_host_pid_file(p: &std::path::Path, script: &str, container: &str) {
     let pid = std::fs::read_to_string(p)
         .ok()
         .and_then(|t| t.trim().parse::<f64>().ok())
         .filter(|n| n.is_finite() && *n > 1.0 && n.fract() == 0.0 && *n <= f64::from(i32::MAX));
-    if let Some(pid) = pid {
-        // SAFETY: signal 0 then TERM to the recorded helper pid (Node `process.kill`).
-        unsafe {
-            if libc::kill(pid as libc::pid_t, 0) == 0 {
-                libc::kill(pid as libc::pid_t, libc::SIGTERM);
-            }
-        }
+    if let Some(pid) = pid.map(|n| n as libc::pid_t)
+        && is_slot_helper(pid, script, container)
+    {
+        // SAFETY: TERM to the helper pid verified above (Node `process.kill`).
+        unsafe { libc::kill(pid, libc::SIGTERM) };
     }
     let _ = std::fs::remove_file(p);
 }
