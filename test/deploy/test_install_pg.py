@@ -957,6 +957,72 @@ ensure_migrate_script
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertEqual(res.stdout, f"{script}\n")
 
+    OLD_ROLLBACK_SCRIPT = "verify_pg_migrator_ready() { :; }\nselect_rollback_backup() { :; }\n"
+    NEW_ROLLBACK_SCRIPT = "#!/usr/bin/env bash\nselect_rollback_backup() { :; }  # main\n"
+
+    def run_piped(self, command: str, fetch: str, source: bool = False):
+        """curl | bash: the installer has no file of its own, only the one it finds on the host."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        script = Path(temp.name) / "deploy" / "replace-db-to-pg.sh"
+        script.parent.mkdir()
+        script.write_text(self.OLD_ROLLBACK_SCRIPT, encoding="utf-8")
+        if source:
+            (Path(temp.name) / ".git").mkdir()
+        res = run_defs(
+            f"""
+INSTALL_DIR="{temp.name}"
+fetch_file() {{ {fetch}; }}
+{command}
+""",
+            {"NEW": self.NEW_ROLLBACK_SCRIPT},
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(sorted(p.name for p in script.parent.iterdir()), ["replace-db-to-pg.sh"])
+        return res, script, script.read_text(encoding="utf-8")
+
+    def test_piped_rollback_and_status_replace_an_installed_script_with_mains(self):
+        # The installer silences the download, so the call is recorded in a file.
+        fetch = 'echo "$1 $2" >> "$INSTALL_DIR/fetch.log"; printf %s "$NEW" > "$3"'
+        for purpose in ("rollback", "status"):
+            with self.subTest(purpose=purpose):
+                res, script, content = self.run_piped(f"ensure_migrate_script {purpose}", fetch)
+                self.assertEqual(res.stdout, f"{script}\n")
+                self.assertEqual((script.parents[1] / "fetch.log").read_text(), "main deploy/replace-db-to-pg.sh\n")
+                self.assertEqual(content, self.NEW_ROLLBACK_SCRIPT)
+                self.assertTrue(os.access(script, os.X_OK))
+
+    def test_piped_rollback_keeps_the_installed_script_when_the_download_is_unusable(self):
+        cases = {
+            "offline, partial file left behind": 'printf half > "$3.new"; return 0',
+            "truncated script": 'printf "select_rollback_backup() {" > "$3"',
+            "not the rollback script": 'printf "<html>rate limited</html>\\n" > "$3"',
+            "empty": ': > "$3"',
+        }
+        for label, fetch in cases.items():
+            with self.subTest(label):
+                res, script, content = self.run_piped("ensure_migrate_script rollback", fetch)
+                self.assertEqual(res.stdout, f"{script}\n")
+                self.assertEqual(content, self.OLD_ROLLBACK_SCRIPT)
+                self.assertIn("改用本机已有的脚本", res.stderr)
+
+    def test_piped_migration_and_source_checkouts_do_not_refresh_the_script(self):
+        fetch = 'echo "$1 $2" >> "$INSTALL_DIR/fetch.log"; printf %s "$NEW" > "$3"'
+        for label, command, source in (("migration", "ensure_migrate_script", False),
+                                       ("source checkout", "ensure_migrate_script rollback", True)):
+            with self.subTest(label):
+                res, script, content = self.run_piped(command, fetch, source)
+                self.assertFalse((script.parents[1] / "fetch.log").exists())
+                self.assertEqual(content, self.OLD_ROLLBACK_SCRIPT)
+
+    def test_db_status_and_rollback_run_the_refreshed_script(self):
+        refreshed = 'echo "select_rollback_backup() { :; }; echo ran-new \\$*" > "$3"'
+        for command, flag in (("cmd_db_status", "--status"), ("cmd_db_rollback", "--rollback")):
+            with self.subTest(command):
+                res, _, _ = self.run_piped(f"need_root() {{ :; }}\n{command}", refreshed)
+                self.assertIn("ran-new --dir", res.stdout)
+                self.assertIn(flag, res.stdout)
+
     def test_the_current_script_is_never_taken_for_a_migrator(self):
         # ensure_migrate_script keeps an installed script for an old target only when it has this marker.
         self.assertNotIn("verify_pg_migrator_ready", REPLACE_PG.read_text(encoding="utf-8"))

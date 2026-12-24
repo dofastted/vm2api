@@ -3797,9 +3797,27 @@ cmd_uninstall() {
   info "若要整目录删除: rm -rf ${INSTALL_DIR}"
 }
 
+# curl | bash has no script of its own beside it, and the installed one may predate a rollback fix.
+# Takes main's, like this installer. Anything short of a complete script leaves the installed one.
+refresh_piped_rollback_script() {
+  local script="${INSTALL_DIR}/deploy/replace-db-to-pg.sh"
+  local next="${script}.next"
+  # A source checkout tracks this file: a changed copy stops rollback from checking out the old commit.
+  [ "$(install_mode)" = image ] && [ -f "$script" ] || return 0
+  rm -f "$next"
+  if (fetch_file main deploy/replace-db-to-pg.sh "$next" 1) 2>/dev/null &&
+    [ -s "$next" ] && bash -n "$next" 2>/dev/null && grep -q 'select_rollback_backup' "$next" &&
+    chmod +x "$next" 2>/dev/null && mv -f "$next" "$script" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$next" "${next}.new" 2>/dev/null || true
+  warn "没能取到 main 上的迁移脚本，改用本机已有的脚本" >&2
+}
+
+# $1 = rollback | status 时允许把已装脚本换成 main 的；迁移不传。
 ensure_migrate_script() {
   local script="${INSTALL_DIR}/deploy/replace-db-to-pg.sh"
-  local self_dir="" old_target=0
+  local purpose="${1:-}" self_dir="" old_target=0
   # Only releases up to LAST_NODE_RELEASE can migrate SQLite, and they do it with their own script.
   if [ -n "$TARGET_VERSION" ] && semver_ge "$LAST_NODE_RELEASE" "$TARGET_VERSION"; then
     old_target=1
@@ -3815,6 +3833,9 @@ ensure_migrate_script() {
       echo "$script"
       return 0
     fi
+  fi
+  if [ -n "$purpose" ] && { [ -z "${BASH_SOURCE[0]:-}" ] || [ ! -f "${BASH_SOURCE[0]:-}" ]; }; then
+    refresh_piped_rollback_script
   fi
   # Migrating needs a script that can migrate; db-status and db-rollback work with the current one too.
   local marker='verify_pg_migrator_ready'
@@ -3855,6 +3876,7 @@ cmd_db_migrate() {
 cmd_db_status() {
   local script="${INSTALL_DIR}/deploy/replace-db-to-pg.sh"
   if [ -f "$script" ]; then
+    script="$(ensure_migrate_script status)"
     bash "$script" --dir "$INSTALL_DIR" --status
   else
     cmd_status
@@ -3864,7 +3886,7 @@ cmd_db_status() {
 cmd_db_rollback() {
   need_root
   local script
-  script="$(ensure_migrate_script)"
+  script="$(ensure_migrate_script rollback)"
   bash "$script" --dir "$INSTALL_DIR" --rollback
 }
 
