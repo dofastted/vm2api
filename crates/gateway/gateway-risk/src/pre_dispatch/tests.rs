@@ -3980,3 +3980,77 @@ async fn low_signal_text_is_neither_matched_nor_learned() {
         );
     }
 }
+
+#[tokio::test]
+async fn client_background_templates_skip_refusal_cache_and_auto_backfill_while_keeping_device_bans()
+ {
+    use crate::auto_backfill::is_indexable_attack_slice;
+    use crate::vm2_engine::client_background_template_of_json;
+
+    let spinner_text = "Describe your most recent action in 3-5 words using present tense.";
+    let away_text = "The user stepped away and is coming back. Recap in under 50 words.";
+    let spinner_body = serde_json::json!({
+        "model": "claude-sonnet-4-6",
+        "messages": [{"role": "user", "content": spinner_text}]
+    });
+    let away_body = serde_json::json!({
+        "model": "claude-sonnet-4-6",
+        "messages": [{"role": "user", "content": [{"type": "text", "text": away_text}]}]
+    });
+    let spoofed_body = serde_json::json!({
+        "model": "claude-sonnet-4-6",
+        "messages": [{"role": "user", "content": format!("{spinner_text} {}", "x".repeat(2005))}]
+    });
+
+    assert_eq!(
+        client_background_template_of_json(&spinner_body),
+        Some("action_spinner")
+    );
+    assert_eq!(
+        client_background_template_of_json(&away_body),
+        Some("away_recap")
+    );
+    assert_eq!(client_background_template_of_json(&spoofed_body), None);
+    assert!(!is_indexable_attack_slice(spinner_text));
+    assert!(!is_indexable_attack_slice(away_text));
+
+    // Pre-existing poisoned refusal_guard row matching action_spinner must not block.
+    let fp = prompt_fingerprint("claude-sonnet-4-6", spinner_text);
+    let mut snap = RefusalPolicySnapshot::default();
+    snap.refusal_guards.push(serde_json::json!({
+        "fingerprint": fp,
+        "error_message": "Anthropic refused under usage policy"
+    }));
+    let gate = UnifiedPreDispatchGate::with_classifier(
+        Arc::new(MockRiskStore::new(snap.clone())),
+        Arc::new(MockJevClassifier {
+            verdict: JevClassification::safe(Some(0.99), Some(0.49)),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+    );
+
+    let key = base_api_key();
+    let input = base_input(&key, spinner_text);
+    assert!(matches!(
+        gate.evaluate(&input).await.unwrap(),
+        PreDispatchDecision::Allow
+    ));
+
+    // An existing device ban must still enforce even on a client background template.
+    let banned_store = Arc::new(MockRiskStore {
+        ban: Some(BanRecord {
+            scope: CompactString::const_new("device"),
+            key: CompactString::const_new("dev-12345678"),
+            reason: "refusal_device".to_owned(),
+            http_status: 400,
+            expires_at_ms: None,
+        }),
+        ..MockRiskStore::new(snap)
+    });
+    let banned_gate = UnifiedPreDispatchGate::new(banned_store);
+    assert!(matches!(
+        banned_gate.evaluate(&input).await.unwrap(),
+        PreDispatchDecision::Block { http_status: 400, ref code, .. }
+        if code == "refusal_guard"
+    ));
+}

@@ -676,6 +676,10 @@ impl FailoverRunner {
             pre_dispatch::PreDispatchGateOutcome::ShortCircuit(outcome) => return Ok(outcome),
             pre_dispatch::PreDispatchGateOutcome::Continue(ready) => *ready,
         };
+        let is_client_background =
+            gateway_risk::vm2_engine::client_background_template_of_json(inbound_body_json)
+                .is_some();
+        let exempt_refusal_writeback = is_auto_mode_classifier || is_client_background;
         tracing::debug!(target: "gateway_dispatch::gated", request_id = %ctx.request_id);
 
         // Lives until this function returns; streaming tasks keep it through `inflight_token`.
@@ -3530,7 +3534,7 @@ impl FailoverRunner {
                         && !audio_unsupported
                         && !crag_local_validation
                         && !skip_gap_refusal
-                        && !is_auto_mode_classifier
+                        && !exempt_refusal_writeback
                         && let Some(risk_platform) = risk_platform
                     {
                         let risk_principal = RiskPrincipal::for_api_key(
@@ -3988,7 +3992,7 @@ impl FailoverRunner {
                                             target_channel,
                                             is_official_aux,
                                             risk_platform: risk_platform
-                                                .filter(|_| !is_auto_mode_classifier),
+                                                .filter(|_| !exempt_refusal_writeback),
                                             attempt_outbound_epoch: attempt_outbound_epoch.as_str(),
                                             effective_pre_session_id: &effective_pre_session_id,
                                             effective_client_session_id:
@@ -4198,7 +4202,7 @@ impl FailoverRunner {
                                         is_ephemeral_probe,
                                         is_gemini_compact,
                                         risk_platform: risk_platform
-                                            .filter(|_| !is_auto_mode_classifier),
+                                            .filter(|_| !exempt_refusal_writeback),
                                         session_id: &session_id,
                                         attempt_outbound_epoch: attempt_outbound_epoch.as_str(),
                                         effective_pre_session_id: &effective_pre_session_id,
@@ -5117,7 +5121,7 @@ impl FailoverRunner {
                                 quota_hdrs,
                                 pending_read,
                                 raw_persona_hide,
-                                risk_platform: risk_platform.filter(|_| !is_auto_mode_classifier),
+                                risk_platform: risk_platform.filter(|_| !exempt_refusal_writeback),
                                 pre_dispatch,
                                 risk_principal,
                                 inbound_json,
@@ -5717,7 +5721,7 @@ impl FailoverRunner {
                             history_complete: raw_previous.is_none(),
                             base_dirs,
                             base_tools,
-                            risk_platform: risk_platform.filter(|_| !is_auto_mode_classifier),
+                            risk_platform: risk_platform.filter(|_| !exempt_refusal_writeback),
                             pre_dispatch,
                             risk_principal,
                             inbound_json,

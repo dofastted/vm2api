@@ -1272,7 +1272,9 @@ impl UnifiedPreDispatchGate {
     }
 
     fn maybe_submit_auto_backfill(&self, input: &UpstreamRefusalRememberInput<'_>) {
-        if input.is_auto_mode_classifier {
+        if input.is_auto_mode_classifier
+            || crate::vm2_engine::client_background_template_of_json(input.inbound_json).is_some()
+        {
             return;
         }
         let snapshot = self.store.refusal_policy_snapshot();
@@ -3298,7 +3300,10 @@ impl UnifiedPreDispatchGate {
         // principal, and the fused engine repeats its own Tier 1 checks during run_gate.
         let account_platform = crate::vm2_engine::account_platform(input.account.as_deref());
         let principal_hash = principal_hash_hex(&gateway_store::canonical_principal_id(&principal));
-        if refusal_enabled && !input.is_auto_mode_classifier {
+        let is_client_background = body_ctx
+            .and_then(|c| c.inbound_json)
+            .is_some_and(|b| crate::vm2_engine::client_background_template_of_json(b).is_some());
+        if refusal_enabled && !input.is_auto_mode_classifier && !is_client_background {
             if let Some(chunk_match) = self.auto_backfill.evaluate_tier1_chunks(
                 body_ctx.and_then(|c| c.inbound_json),
                 body_ctx.and_then(|c| c.normalized_flat),
