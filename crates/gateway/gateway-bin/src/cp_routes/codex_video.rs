@@ -174,13 +174,6 @@ async fn handle_inner(
             "Rust unified dataplane is not initialized",
         )
     })?;
-    if !state.dataplane_platforms.codex {
-        return Err(reject(
-            503,
-            "codex_files_disabled",
-            "Codex video requires the Codex dataplane platform enabled",
-        ));
-    }
     let routing = dp
         .fleet_store
         .routing_for_vendor(dp.fleet_store.routing(), "openai");

@@ -7,8 +7,8 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use compact_str::CompactString;
 use gateway_bin::{
-    DataplaneMode, DataplanePlatforms, GatewayDataPlane, GatewayHttpState, GatewayRole,
-    GatewayRuntimeMeta, HandoverCoordinator, build_gateway_router,
+    GatewayDataPlane, GatewayHttpState, GatewayRole, GatewayRuntimeMeta, HandoverCoordinator,
+    build_gateway_router,
 };
 use gateway_risk::NoopPreDispatchGate;
 use gateway_store::ApiKeyAuthRecord;
@@ -332,14 +332,12 @@ pub(crate) async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint
     };
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
     let app = build_gateway_router(
-        GatewayHttpState::new(handover, DataplaneMode::Anthropic, Some(dataplane))
-            .with_dataplane_platforms(DataplanePlatforms::all())
-            .with_runtime_meta(GatewayRuntimeMeta {
-                project_root: Some(dir.clone()),
-                data_dir: Some(data_dir),
-                base_url: Some("https://gw.example.test".to_owned()),
-                rewrite_enabled: false,
-            }),
+        GatewayHttpState::new(handover, Some(dataplane)).with_runtime_meta(GatewayRuntimeMeta {
+            project_root: Some(dir.clone()),
+            data_dir: Some(data_dir),
+            base_url: Some("https://gw.example.test".to_owned()),
+            rewrite_enabled: false,
+        }),
     );
 
     let _ = PoolBindingMode::StrictPool;
