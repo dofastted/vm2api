@@ -2682,9 +2682,7 @@ class Maintenance:
             egress = relative == "bin/kin-egress"
             mode = 0o755 if egress else 0o644
             if egress:
-                if self.egress_matches(current):
-                    mode = stat.S_IMODE(require_root(current, stat.S_ISREG).st_mode)
-                    copy_file(current, previous / relative, mode, pin=self.egress_pin)
+                self.save_egress(current)
                 self.prepare_egress(target / relative, current)
                 continue
             if exists(current):
@@ -2712,6 +2710,19 @@ class Maintenance:
                     else self.bundle / relative
                 )
             copy_file(source, target / relative, mode)
+
+    def save_egress(self, current):
+        """Keep the running egress for this transaction's restore, even off-pin."""
+        try:
+            info = require_root(current, stat.S_ISREG)
+        except (OSError, ValueError):
+            return
+        if not 0 < info.st_size <= MAX_MEMBER:
+            return
+        saved = self.transaction / "before/runtime/bin/kin-egress"
+        copy_file(current, saved, stat.S_IMODE(info.st_mode))
+        pin = {"size": saved.stat().st_size, "sha256": file_sha256(saved)}
+        atomic_file(self.transaction / "before/egress.json", json.dumps(pin).encode())
 
     def egress_matches(self, path):
         try:
@@ -3133,7 +3144,12 @@ class Maintenance:
             source = tree / "runtime" / relative
             if exists(source):
                 mode = stat.S_IMODE(require_root(source, stat.S_ISREG).st_mode)
-                pin = self.egress_pin if relative == "bin/kin-egress" else None
+                pin = None
+                if relative == "bin/kin-egress":
+                    # Only the replaced program has a record, admitting those exact
+                    # bytes. Anything else must still match the release pin.
+                    saved = read_optional(tree / "egress.json", 4096)
+                    pin = self.egress_pin if saved is None else parse_json(saved)
                 copy_file(source, target, mode, pin=pin)
             elif exists(target):
                 require_root(target, stat.S_ISREG)
@@ -3187,6 +3203,11 @@ class Maintenance:
                 if exists(after):
                     shutil.rmtree(after)
                     fsync_dir(self.transaction)
+                # The replaced egress was saved for restoring this job only.
+                saved = self.transaction / "before/runtime/bin/kin-egress"
+                if exists(saved):
+                    saved.unlink()
+                    fsync_dir(saved.parent)
                 if exists(self.backup):
                     exchange(self.transaction, self.backup)
                 else:
