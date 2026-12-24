@@ -1088,7 +1088,7 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     };
     let reason = retired
         .then_some("api_key_retired")
-        .or_else(|| match (cred_kind, cred_action) {
+        .or(match (cred_kind, cred_action) {
             (Some("banned"), _) => Some("permanent_ban"),
             (Some("needs_user_action"), Some("verify_account")) => Some("verification_required"),
             (Some("needs_user_action"), Some("change_location")) => Some("location_unsupported"),
