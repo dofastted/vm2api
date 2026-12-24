@@ -18,7 +18,6 @@ parking_lot.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 tracing.workspace = true
-vm2-core.workspace = true
 vm2-jobs.workspace = true
 vm2-oauth.workspace = true
 vm2-slot.workspace = true

@@ -811,26 +811,8 @@ impl ClaudeCodeSpec {
         self.provider_tool_name_set.contains(name.trim())
     }
 
-    pub fn is_unrepresentable_top_level_field(&self, key: &str) -> bool {
-        self.top_level_fields.reject_unrepresentable.contains(key)
-    }
-
-    pub fn is_allowed_top_level_field(&self, key: &str, allow_crag_internal: bool) -> bool {
-        self.top_level_fields.core.contains(key)
-            || self.top_level_fields.conditional.contains_key(key)
-            || (allow_crag_internal && self.top_level_fields.crag_internal.contains(key))
-    }
-
-    pub fn is_silent_strip_top_level_field(&self, key: &str) -> bool {
-        self.top_level_fields.silent_strip.contains(key)
-    }
-
     pub fn default_native_tools_mode(&self) -> &str {
         &self.tools.native_tools_mode_default
-    }
-
-    pub fn passthrough_verified_direct_tools(&self) -> bool {
-        self.tools.official_tool_rewrite_policy == "passthrough_verified_direct"
     }
 }
 
@@ -1154,22 +1136,6 @@ impl SpecRegistry {
         outcome
     }
 
-    /// Configure/update `project_root` on an existing registry (e.g. `global_spec_registry()`)
-    /// and immediately reload across the 3 tiers.
-    pub fn set_project_root_and_reload(&self, project_root: PathBuf) -> SpecReloadOutcome {
-        {
-            let mut cfg = self
-                .config
-                .write()
-                .expect("spec registry config lock poisoned");
-            cfg.project_root = Some(project_root);
-            cfg.explicit_override_path = None;
-            cfg.explicit_cloud_path = None;
-            cfg.read_env = true;
-        }
-        self.reload()
-    }
-
     /// Atomically store a pre-built `LoadedClaudeCodeSpec` (useful for tests or controlled swaps).
     pub fn store_loaded(&self, loaded: LoadedClaudeCodeSpec) {
         *self
@@ -1203,9 +1169,4 @@ pub fn global_spec_registry() -> &'static Arc<SpecRegistry> {
 /// Lock-free read of the currently active process-wide `ClaudeCodeSpec`.
 pub fn current_spec() -> Arc<ClaudeCodeSpec> {
     global_spec_registry().spec()
-}
-
-/// Lock-free read of the currently active process-wide `LoadedClaudeCodeSpec`.
-pub fn current_loaded_spec() -> Arc<LoadedClaudeCodeSpec> {
-    global_spec_registry().current()
 }

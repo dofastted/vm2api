@@ -155,11 +155,15 @@ sync_shared() {
   ensure_bin kin-egress
   ensure_bin kin-slot-gate
   ensure_bin kin-worker
-  ensure_bin kin-scheduler
   ensure_bin kin-gateway
   ensure_bin kin-codex-kernel
   ensure_bin kin-oauth-auth
   ensure_bin kin-computer
+  # Helpers that earlier releases copied here and nothing runs any more. An explicit list, never a
+  # pattern. A rollback copies them back from its own image-bin.
+  for retired in kin-api-kernel kin-redact kin-scheduler; do
+    rm -f "$ROOT/bin/$retired" "$ROOT/bin/$retired.new"
+  done
   KERNEL="${KIN_KERNEL_BIN:-$ROOT/bin/kin-kernel}"
   if [ ! -x "$KERNEL" ]; then
     echo "vm2api: $KERNEL missing or not executable after image-bin copy. Rebuild with docker compose build, or put linux amd64 Release files in $ROOT/bin." >&2

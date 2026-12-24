@@ -585,10 +585,6 @@ impl SseStreamProcessor {
         self.outbound_headers.as_ref()
     }
 
-    pub fn keepalive_state(&self) -> &KeepaliveState {
-        &self.keepalive
-    }
-
     pub fn is_committed(&self) -> bool {
         self.outcome.committed
     }
@@ -609,16 +605,6 @@ impl SseStreamProcessor {
     /// Number of downstream SSE chunks actually delivered through `tx`.
     pub fn downstream_chunks_sent(&self) -> u64 {
         self.downstream_chunks_sent
-    }
-
-    /// Mark that the upstream stream timed out before finishing (disables `max_tokens` closure).
-    pub fn mark_timed_out(&mut self) {
-        self.config.timed_out = true;
-    }
-
-    /// Observe an `x-kin-provider-result` HTTP response header before/during streaming.
-    pub fn observe_provider_result_header(&mut self, header_value: &str) {
-        self.handoff.observe_header_value(header_value);
     }
 
     /// Emit a keepalive chunk directly through the bounded channel if not in-frame and not done.

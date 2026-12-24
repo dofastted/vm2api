@@ -504,18 +504,6 @@ pub enum SealedBlob {
     },
 }
 
-impl SealedBlob {
-    pub fn vendor_proto(&self) -> VendorProto {
-        match self {
-            Self::AnthropicRedactedThinking { .. } => VendorProto::Anthropic,
-            Self::ResponsesEncryptedContent { .. } | Self::ResponsesCallbackItemAdded { .. } => {
-                VendorProto::OpenAiResponses
-            }
-            Self::Opaque { proto, .. } => *proto,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaKind {
@@ -872,11 +860,6 @@ pub fn is_pure_pasted_content_block(text: &str) -> bool {
     PASTED_CONTENT_PAIR_RE
         .find(trimmed)
         .is_some_and(|m| m.start() == 0 && m.end() == trimmed.len())
-}
-
-/// Checks if `text` contains one or more `<pasted_content id="xxxx">` spans.
-pub fn contains_pasted_content_span(text: &str) -> bool {
-    text.contains("<pasted_content") && PASTED_CONTENT_PAIR_RE.is_match(text)
 }
 
 /// Single linear conversation element in [`NormalizedFlatRequest::items`].

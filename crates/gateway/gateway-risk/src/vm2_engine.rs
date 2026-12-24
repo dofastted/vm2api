@@ -1440,31 +1440,6 @@ impl Vm2RiskEngine {
         outcome.disposition.and_then(|d| d.expires_at)
     }
 
-    /// Tier-1 `refusal_guard` check (`active_cooldown_block` + `RiskIndex` device bans + exact
-    /// & MinHash stored refusal guards). Must execute BEFORE Tier-2 hard rules.
-    #[allow(clippy::too_many_arguments)]
-    pub fn check_tier1_refusal_guard_decision(
-        &self,
-        request_id: &str,
-        protocol: &str,
-        model: &str,
-        headers: &BTreeMap<String, String>,
-        device_trusted: bool,
-        fallback_tail_text: &str,
-        is_auto_mode_classifier: bool,
-        body_ctx: Option<&PreDispatchBodyContext<'_>>,
-    ) -> Option<Decision> {
-        let review = PreparedReview::new(
-            protocol,
-            model,
-            headers,
-            device_trusted,
-            fallback_tail_text,
-            body_ctx,
-        );
-        self.check_prepared_refusal(request_id, is_auto_mode_classifier, &review)
-    }
-
     pub(crate) fn check_prepared_refusal(
         &self,
         request_id: &str,
@@ -1536,32 +1511,6 @@ impl Vm2RiskEngine {
         }
 
         None
-    }
-
-    /// Tier-1 `refusal_guard` block check returning `(http_status, code, message)`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn check_tier1_refusal_guard(
-        &self,
-        request_id: &str,
-        protocol: &str,
-        model: &str,
-        headers: &BTreeMap<String, String>,
-        device_trusted: bool,
-        fallback_tail_text: &str,
-        is_auto_mode_classifier: bool,
-        body_ctx: Option<&PreDispatchBodyContext<'_>>,
-    ) -> Option<(u16, CompactString, String)> {
-        self.check_tier1_refusal_guard_decision(
-            request_id,
-            protocol,
-            model,
-            headers,
-            device_trusted,
-            fallback_tail_text,
-            is_auto_mode_classifier,
-            body_ctx,
-        )
-        .map(|d| Self::extract_block_parts(&d))
     }
 
     /// Run `vm2-gate::Gate::run` (S0–S10, V8 regex step budget → 529 `policy_judge_busy`,

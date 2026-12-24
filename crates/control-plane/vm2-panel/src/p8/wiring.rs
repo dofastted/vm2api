@@ -566,7 +566,7 @@ impl crate::p8::SlotLicenses for FsSlotLicenses {
 // ------------------------------------------------------------------------- kernel operations
 
 /// The installer / cache / fleet side of the kernel routes that stays with vm2-slot (S6/S6b):
-/// `installKernelTargets` (journalled, resumable: `SlotLifecycle::execute_kernel_install`),
+/// `installKernelTargets` (journalled and resumable),
 /// the cache pull, the binary writers, `syncInstalledKernels` (`SlotLifecycle::
 /// sync_installed_kernels` over `FleetOps`), the dataplane switch, wrap-cli repair and the
 /// official-CC execution layer. vm2d implements it; every result is Node's object.

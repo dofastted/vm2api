@@ -208,9 +208,15 @@ function parseArgs(argv) {
   // The runner resets SQL statistics, so never infer this mode from the environment.
   if (args.pgLoopbackPort) {
     const interfaces = Object.values(networkInterfaces()).flat()
-    if (args.pgLoopbackPort > 65535 || argv.includes('--pg-container') ||
-        !argv.includes('--pg-db') || !args.pgAppUser || args.pgAppUser === args.pgUser ||
-        new URL(args.baseUrl).hostname !== '127.0.0.1' || interfaces.some((n) => !n.internal)) {
+    if (
+      args.pgLoopbackPort > 65535 ||
+      argv.includes('--pg-container') ||
+      !argv.includes('--pg-db') ||
+      !args.pgAppUser ||
+      args.pgAppUser === args.pgUser ||
+      new URL(args.baseUrl).hostname !== '127.0.0.1' ||
+      interfaces.some((n) => !n.internal)
+    ) {
       throw new Error('--pg-loopback-port requires an isolated loopback network, explicit DB and dedicated app role')
     }
   }

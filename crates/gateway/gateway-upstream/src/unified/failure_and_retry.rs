@@ -1239,7 +1239,7 @@ pub(super) fn has_untried_backup_candidate(
     };
     let mut visited_pools: HashSet<PoolId> = HashSet::new();
     let mut next_pool_id: Option<PoolId> = if acquired.explain.order.is_empty() {
-        // L1 sticky hits / queue wakes skip `rank_candidates`, so inspect the resolved pool itself.
+        // L1 sticky hits / queue wakes skip `rank_candidates_with_context`, so inspect the resolved pool itself.
         Some(acquired.resolved_pool_id.clone())
     } else {
         // `explain.order` already covered `resolved_pool_id`; check fallback pools only.

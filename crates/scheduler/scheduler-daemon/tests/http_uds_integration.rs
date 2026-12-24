@@ -156,56 +156,6 @@ async fn send_router(
     (status, json)
 }
 
-#[test]
-fn daemon_config_parses_single_and_double_dash_flags() {
-    let args: Vec<String> = vec![
-        "-socket",
-        "/tmp/sched.sock",
-        "--token",
-        "abc123",
-        "--cap-file=/tmp/sched.cap",
-        "--lease-ttl-ms",
-        "90000",
-        "-reap-interval-ms",
-        "2000",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
-    let cfg = DaemonConfig::parse_from(&args).unwrap();
-    assert_eq!(
-        cfg.socket_path.unwrap().to_str().unwrap(),
-        "/tmp/sched.sock"
-    );
-    assert_eq!(cfg.token, "abc123");
-    assert_eq!(cfg.cap_file.unwrap().to_str().unwrap(), "/tmp/sched.cap");
-    assert_eq!(cfg.lease_ttl_ms, 90_000);
-    assert_eq!(cfg.reap_interval_ms, 2_000);
-}
-
-#[test]
-fn daemon_config_reads_token_file_and_rejects_missing_token() {
-    let tmp = std::env::temp_dir().join(format!("kin-tok-{}.txt", std::process::id()));
-    std::fs::write(&tmp, "secret_file_token\n").unwrap();
-    let args = vec![
-        "--listen".to_owned(),
-        "127.0.0.1:0".to_owned(),
-        "--token-file".to_owned(),
-        tmp.display().to_string(),
-    ];
-    let cfg = DaemonConfig::parse_from(&args).unwrap();
-    assert_eq!(cfg.token, "secret_file_token");
-    let _ = std::fs::remove_file(&tmp);
-
-    // Without token & without env token -> error (unless env set)
-    if std::env::var("KIN_SCHEDULER_TOKEN").is_err()
-        && std::env::var("KIN_SCHEDULER_TOKEN_FILE").is_err()
-    {
-        let err = DaemonConfig::parse_from(&["--listen".to_owned(), "127.0.0.1:0".to_owned()]);
-        assert!(err.is_err());
-    }
-}
-
 #[tokio::test]
 async fn auth_middleware_rejects_missing_wrong_and_wrong_length_tokens() {
     let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));

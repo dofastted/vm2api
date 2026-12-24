@@ -198,8 +198,6 @@ default) and set:
   DashboardFacts` (P6's slot list item view, host stats, gateway counters, proxy pool snapshot).
 - Apply `FileInterceptRules::current` wherever intercept rules are applied (not yet in the data plane).
 
-Frontend contract check: `node scheduler/crates/vm2-panel/tools/frontend_coverage.mjs web/src [--json]`.
-
 ## Production implementations (S6c)
 
 `KernelHealth`, `KernelInstaller`, `RemoteGrant` and vm2-crag's `SubscriptionHost` are implemented in `crates/vm2-kernelops` (see its README for the vm2d assembly). vm2-panel itself is unchanged by S6c.
@@ -213,12 +211,6 @@ Frontend contract check: `node scheduler/crates/vm2-panel/tools/frontend_coverag
 - `tests/p9_routes_golden.rs` (`gen/p9.mjs`) — Node's `readBody` (48 bodies, V8 text byte for byte),
   `json()` / 304 `vary` + CORS + encoding headers through the gate, `/me` + fixed 410 routes, and the
   `/api/integration/*` refusal path without integration settings.
-- `tests/p9_schema.rs` — the console's response types (`web/src`, every `api<T>(path)` call site,
-  inventory `response_type` as fallback; `tools/ts_schema.mjs` → `tests/golden/p9_frontend_schemas.json`)
-  against every recorded 2xx body of the record/replay goldens (= the Rust bodies, which the replay
-  tests assert equal). Mismatch groups must be listed in `EXPLAINED` with the reason; new or stale
-  groups fail. Regenerate the schemas after a frontend change:
-  `node scheduler/crates/vm2-panel/tools/ts_schema.mjs web/src scheduler/crates/vm2-panel/tests/golden/inventory.json scheduler/crates/vm2-panel/tests/golden/p9_frontend_schemas.json`.
 
 ```
 VM2_NODE_MODULES=<.cache/vm2-merge-201201/node_modules> TZ=UTC \

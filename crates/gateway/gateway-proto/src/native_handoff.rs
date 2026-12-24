@@ -9,7 +9,6 @@ use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
-pub const RESULT_HEADER: &str = "x-kin-provider-result";
 pub const MAX_METADATA_BYTES: usize = 32 * 1024;
 pub const MAX_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 
@@ -518,14 +517,6 @@ impl NativeHandoffState {
             .as_ref()
             .map(token_usage_from_value)
             .unwrap_or_default()
-    }
-
-    pub fn authoritative_model(&self) -> Option<CompactString> {
-        self.provider_result()
-            .and_then(|pr| pr.get("model"))
-            .and_then(Value::as_str)
-            .map(CompactString::from)
-            .or_else(|| self.observed_model.clone())
     }
 
     pub fn authoritative_stop_reason(&self) -> Option<CompactString> {

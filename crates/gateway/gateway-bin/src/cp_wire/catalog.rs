@@ -139,14 +139,6 @@ pub fn attach(models: &Arc<PolicyStore>, host: &Arc<crate::cp_wire::host::HostPl
     });
 }
 
-/// The live `getModelPolicy().models` for every kernel.json write (`vm2_hostports::ExecDeps`).
-pub fn kernel_models(models: &Arc<PolicyStore>) -> vm2_hostports::execution::ModelPolicyModels {
-    let m = Arc::downgrade(models);
-    vm2_hostports::execution::ModelPolicyModels(Some(Arc::new(move || {
-        m.upgrade()?.claude_doc().get("models").cloned()
-    })))
-}
-
 /// `syncClaudeKernelConfigs(projectRoot, routing)`.
 pub type KernelSync = Arc<dyn Fn() + Send + Sync>;
 

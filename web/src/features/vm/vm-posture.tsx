@@ -30,7 +30,11 @@ import { matchesKind, type VmKindFilter } from './vm-table'
 import { VendorIcon } from './vm-vendor-icon'
 
 const STATES = Object.keys(VM_STATES) as VmListState[]
-const POOLS = { claude: 'anthropic', gpt: 'openai', gemini: 'google' } as const
+export const POOLS = {
+  claude: 'anthropic',
+  gpt: 'openai',
+  gemini: 'google',
+} as const
 const PLATFORM_COLOR: Record<VmPlatform, string> = {
   claude: 'var(--brand-anthropic)',
   gpt: 'var(--chart-1)',

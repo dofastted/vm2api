@@ -45,10 +45,9 @@ use self::config::{
 #[cfg(test)]
 use self::config::{local_egress_proxy_url_from, looks_like_uuid};
 pub use self::selection::{
-    CODEX_KERNEL_ARCH, CODEX_KERNEL_BIN, CODEX_KERNEL_PLATFORM, CodexKernelSelectionState,
-    bundled_codex_kernel_path, codex_kernel_bin_path, codex_maintenance_dir,
-    codex_maintenance_supported, codex_selection_path, installed_codex_path, is_codex_digest,
-    selected_codex_kernel_state, write_codex_selection,
+    CODEX_KERNEL_BIN, CodexKernelSelectionState, bundled_codex_kernel_path, codex_kernel_bin_path,
+    codex_maintenance_dir, codex_maintenance_supported, codex_selection_path, installed_codex_path,
+    is_codex_digest, selected_codex_kernel_state, write_codex_selection,
 };
 
 // ============================================================================
@@ -852,12 +851,6 @@ impl CodexKernelSupervisor {
             return Some(CodexKernelMode::Shared);
         }
         None
-    }
-
-    /// True when this supervisor tracks either a live per-slot child or a shared registration for
-    /// `vm_id`.
-    pub fn is_slot_tracked(&self, vm_id: &str) -> bool {
-        self.slot_owner(vm_id).is_some()
     }
 
     /// Diagnosis probe (#4550): which kernel actually serves `vm_id`, and its health. In shared

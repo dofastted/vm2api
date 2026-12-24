@@ -92,7 +92,7 @@ pub mod policy_incremental {
             "g",
         ),
     ];
-    pub const INCREMENTAL_DEFAULTS: &str = "{\"enabled\":false,\"sample_rate\":1,\"max_concurrency\":2,\"max_queue\":10,\"window_chars\":0,\"sync_windows\":4,\"max_windows\":12,\"retain_days\":14,\"conversations\":200,\"pieces_per_conversation\":4000,\"ttl_hours\":12,\"replay_refusals\":true,\"replay_hajimi\":true,\"replay_max_windows\":60}";
+    pub const INCREMENTAL_DEFAULTS: &str = "{\"enabled\":false,\"sample_rate\":1,\"max_concurrency\":2,\"max_queue\":10,\"window_chars\":0,\"sync_windows\":4,\"max_windows\":12,\"retain_days\":14,\"conversations\":200,\"pieces_per_conversation\":4000,\"ttl_hours\":12,\"replay_refusals\":true,\"replay_max_windows\":60}";
 }
 
 /// lib/protocol/policy-bounded-review.mjs

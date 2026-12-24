@@ -182,11 +182,6 @@
     "rust"
    ]
   },
-  "redeem_codes": {
-   "writers": [
-    "rust"
-   ]
-  },
   "refusal_device_blocks": {
    "writers": [
     "rust"
@@ -328,11 +323,6 @@
    ]
   },
   "vm_daily_session_creations": {
-   "writers": [
-    "rust"
-   ]
-  },
-  "vm_daily_session_reservations": {
    "writers": [
     "rust"
    ]

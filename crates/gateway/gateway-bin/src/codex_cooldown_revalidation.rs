@@ -621,15 +621,6 @@ fn sample_has_spendable_credits(sample: &QuotaSample, now_ms: i64) -> bool {
     now_ms.saturating_sub(fetched_at_ms) <= ttl_ms
 }
 
-/// Evaluate a cooldown sample, including the fresh spendable credits early-clear.
-pub fn evaluate_quota_cooldown_sample(
-    sample: &QuotaSample,
-    penalty_since_ms: Option<i64>,
-) -> QuotaCooldownDecision {
-    let now_ms = sample.updated_at_ms.unwrap_or_else(CpRoutesState::now_ms);
-    evaluate_quota_cooldown_sample_at(sample, penalty_since_ms, now_ms)
-}
-
 /// Clock-injectable variant of [`evaluate_quota_cooldown_sample`] for TTL-aware credits checks.
 pub fn evaluate_quota_cooldown_sample_at(
     sample: &QuotaSample,

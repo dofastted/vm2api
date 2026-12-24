@@ -550,22 +550,6 @@ async fn write_catalog_sync_entry(
     next
 }
 
-async fn read_catalog_sync(cp: &CpRoutesState) -> Value {
-    cp.vm2_store
-        .settings()
-        .get(CATALOG_SYNC_SETTINGS_KEY)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| {
-            json!({
-                "claude": { "status": "idle" },
-                "codex": { "status": "idle" },
-                "gemini": { "status": "idle" },
-            })
-        })
-}
-
 /// `POST /api/panel/model-policy/sync-codex`
 async fn sync_codex(
     Extension(cp): Extension<Arc<CpRoutesState>>,
@@ -1325,10 +1309,6 @@ pub async fn build_gateway_model_catalog(cp: &CpRoutesState) -> Value {
             .map(Vec::as_slice),
         &mapping_keys,
     )
-}
-
-pub async fn read_catalog_sync_public(cp: &CpRoutesState) -> Value {
-    read_catalog_sync(cp).await
 }
 
 #[cfg(test)]

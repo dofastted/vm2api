@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { LS_TOKEN } from '@/lib/session'
-import { KeysPage } from './index'
+import { KeysPage, type KeysView } from './index'
 import { apiKeysQueryOptions } from './queries'
 
 const keysLoadingState = vi.hoisted(() => ({
@@ -337,5 +337,37 @@ describe('keys dialogs VM loading placeholders (P2④, slow VM request)', () => 
     )
     expect(loadedHtml).toContain('Friendly Slot A')
     expect(loadedHtml).not.toContain('data-slot="skeleton"')
+  })
+})
+
+describe('keys page with another view', () => {
+  it('hands the same list and row operations to the view, dialogs included', () => {
+    keysLoadingState.role = 'admin'
+    let seen: KeysView | null = null
+    const View = (props: KeysView) => {
+      seen = props
+      return <p>phone</p>
+    }
+    keysLoadingState.hooks = { values: [], cursor: 0 }
+    const render = () => {
+      keysLoadingState.hooks!.cursor = 0
+      return renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          <KeysPage view={View} />
+        </QueryClientProvider>
+      )
+    }
+    expect(render()).toContain('phone')
+    const view = seen as unknown as KeysView
+    expect(view.isAdmin).toBe(true)
+    expect(view.shown.map((item) => item.name)).toEqual(['Tenant Key'])
+    // 停用要先确认，不能直接发请求。
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    view.actionsFor(view.shown[0]).onToggle(null)
+    render()
+    expect(keysLoadingState.hooks.values).toContain('k1')
+    expect(fetchMock).not.toHaveBeenCalled()
+    vi.unstubAllGlobals()
   })
 })

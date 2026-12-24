@@ -1,6 +1,7 @@
 import { CORE_ROLES, extensionForRole, extensions } from '@/extensions/registry'
 import type { WebExtension } from '@/extensions/types'
 import type { FileRoutesById } from '@/routeTree.gen'
+import { isMobileViewport } from '@/lib/mobile-viewport'
 
 export type ViewId =
   | 'overview'
@@ -80,6 +81,9 @@ export const ROUTE_VIEWS = {
   '/': null,
   // 账号安全（两步验证）对任何已登录账号开放，不受角色视图限制。
   '/account': null,
+  // 手机版的「待办」和「更多」。待办的数据全部来自虚拟机列表，权限跟着它走。
+  '/todo': 'vm',
+  '/more': null,
   '/overview': 'overview',
   '/statistics': 'statistics',
   '/logs': 'logs',
@@ -119,6 +123,13 @@ export function canonicalPath(path: string): string {
     .replace(/\/{2,}/g, '/')
   const trimmed = bare.replace(/\/+$/, '')
   return trimmed.startsWith('/') ? trimmed || '/' : `/${trimmed}`
+}
+
+/** 进控制台先到哪一页：手机是待办，电脑是总览。没有权限时由路由守卫改去能看的页面。 */
+export function consoleEntry(
+  mobile = isMobileViewport()
+): '/todo' | '/overview' {
+  return mobile ? '/todo' : '/overview'
 }
 
 /** `undefined` = not a console page (left to the not-found route). */
