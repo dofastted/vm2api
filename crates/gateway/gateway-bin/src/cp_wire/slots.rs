@@ -1665,4 +1665,178 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    use vm2_panel::handlers::proxies::{ProxyNet, ProxyPersistence};
+
+    /// Exit executor during whose first forwarding check an operator changes the proxy.
+    struct EditingExec {
+        proxies: Arc<ProxyService>,
+        disable: bool,
+        rebuilt: parking_lot::Mutex<Vec<String>>,
+    }
+
+    impl vm2_hostports::egress::VmEgress for EditingExec {
+        fn wanted_is_go(&self) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn running_is_go<'a>(
+            &'a self,
+            _id: &'a str,
+        ) -> vm2_hostports::BoxFut<'a, Result<Option<bool>, String>> {
+            let go = self.rebuilt.lock().is_empty();
+            Box::pin(async move { Ok(Some(go)) })
+        }
+        fn forwards<'a>(&'a self, id: &'a str) -> vm2_hostports::BoxFut<'a, Result<(), String>> {
+            Box::pin(async move {
+                if self.rebuilt.lock().is_empty() {
+                    let mut ctl = self.proxies.ctl.lock().await;
+                    if self.disable {
+                        ctl.pool.set_enabled(id, false).unwrap();
+                    } else {
+                        let patch = JsObject::new().with("host", "10.0.0.2");
+                        ctl.pool.update(id, &patch).unwrap();
+                    }
+                }
+                Ok(())
+            })
+        }
+        fn ensure_proxy<'a>(
+            &'a self,
+            proxy: &'a JsValue,
+            _cfg: Option<&'a JsObject>,
+        ) -> vm2_hostports::BoxFut<'a, Result<Value, String>> {
+            let host = proxy.get("host").map(JsValue::to_js_string);
+            self.rebuilt.lock().push(host.unwrap_or_default());
+            Box::pin(async { Ok(json!({ "ok": true })) })
+        }
+        fn ensure_for_vm<'a>(
+            &'a self,
+            _vm: &'a Value,
+            _cfg: Option<&'a JsObject>,
+        ) -> vm2_hostports::BoxFut<'a, Value> {
+            unreachable!()
+        }
+        fn stop_proxy<'a>(
+            &'a self,
+            _id: &'a str,
+            _cfg: Option<&'a JsObject>,
+        ) -> vm2_hostports::BoxFut<'a, ()> {
+            unreachable!()
+        }
+        fn network<'a>(
+            &'a self,
+            _name: &'a str,
+        ) -> vm2_hostports::BoxFut<'a, Result<Option<vm2_slot::egress::NetworkView>, String>>
+        {
+            unreachable!()
+        }
+        fn container_follows<'a>(
+            &'a self,
+            _vm: &'a str,
+            _proxy: &'a str,
+        ) -> vm2_hostports::BoxFut<'a, Value> {
+            unreachable!()
+        }
+        fn set_proxy_egress_enabled<'a>(
+            &'a self,
+            _proxy: &'a JsValue,
+            _on: bool,
+            _cfg: Option<&'a JsObject>,
+        ) -> vm2_hostports::BoxFut<'a, Value> {
+            unreachable!()
+        }
+        fn shared_routes(&self, _node: &str) -> usize {
+            unreachable!()
+        }
+        fn helper_status<'a>(
+            &'a self,
+            _id: &'a str,
+        ) -> vm2_hostports::BoxFut<'a, vm2_hostports::egress::HelperStatus> {
+            unreachable!()
+        }
+        fn repair_proxy<'a>(
+            &'a self,
+            _proxy: &'a JsValue,
+            _should_start: &'a (dyn Fn() -> bool + Send + Sync),
+            _cfg: Option<&'a JsObject>,
+        ) -> vm2_hostports::BoxFut<'a, Result<Value, String>> {
+            unreachable!()
+        }
+    }
+
+    struct NoPersistence;
+    #[async_trait::async_trait]
+    impl ProxyPersistence for NoPersistence {
+        async fn save(&self, _rows: &[JsObject], _config: &JsObject) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct NoNet;
+    #[async_trait::async_trait]
+    impl ProxyNet for NoNet {
+        async fn probe(&self, _svc: &ProxyService, _id: &str) -> Value {
+            unreachable!()
+        }
+        async fn probe_all(&self, _svc: &ProxyService) -> Value {
+            unreachable!()
+        }
+        async fn anthropic(&self, _svc: &ProxyService, _id: &str) -> Value {
+            unreachable!()
+        }
+        async fn geo(&self, _svc: &ProxyService, _id: &str, _force: bool) -> Value {
+            unreachable!()
+        }
+        async fn geo_all(&self, _svc: &ProxyService, _enabled: bool, _force: bool) -> Value {
+            unreachable!()
+        }
+    }
+
+    struct NoClusterNodes;
+    impl NodeList for NoClusterNodes {
+        fn nodes(&self) -> Vec<Value> {
+            Vec::new()
+        }
+    }
+
+    async fn switch_while_editing(disable: bool) -> (Value, Vec<String>) {
+        let row = JsObject::new()
+            .with("id", "px-1")
+            .with("host", "10.0.0.1")
+            .with("port", 1080.0)
+            .with("enabled", true);
+        let runner = Arc::new(HostEgress::default());
+        let proxies = Arc::new(ProxyService::new(
+            ProxyPool::load(&[row], None, 1_700_000_000_000),
+            SharedSlots::new(
+                Box::new(vm2_slot::exit_control::MemSlots::default()),
+                Arc::new(|| 1_700_000_000_000),
+            ),
+            Arc::new(NoPersistence),
+            runner.clone(),
+            Arc::new(NoNet),
+            Arc::new(NoClusterNodes),
+        ));
+        let exec = Arc::new(EditingExec {
+            proxies: proxies.clone(),
+            disable,
+            rebuilt: parking_lot::Mutex::default(),
+        });
+        let _ = runner.exec.set(exec.clone());
+        let _ = runner.proxies.set(Arc::downgrade(&proxies));
+        let report = runner.replace_go_helpers().await;
+        let rebuilt = exec.rebuilt.lock().clone();
+        (report, rebuilt)
+    }
+
+    #[tokio::test]
+    async fn a_proxy_changed_during_the_check_is_rebuilt_from_its_current_row() {
+        let (report, rebuilt) = switch_while_editing(false).await;
+        assert_eq!(rebuilt, ["10.0.0.2"], "{report}");
+
+        let (report, rebuilt) = switch_while_editing(true).await;
+        assert!(rebuilt.is_empty(), "{report}");
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["items"][0]["result"], "skipped", "{report}");
+    }
 }
