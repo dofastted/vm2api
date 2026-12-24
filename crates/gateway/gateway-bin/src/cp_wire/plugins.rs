@@ -1347,7 +1347,7 @@ mod translation_tests {
 #[cfg(test)]
 mod translation_store_tests {
     //! The plugin row against a real PostgreSQL: the repository, the column cipher and a reload.
-    //! Like the other database-backed tests this needs `TEST_PG_URL` / `VM2API_TEST_PG_URL`, and
+    //! Like the other database-backed tests this needs `VM2API_TEST_PG_URL`, and
     //! returns at once without one.
 
     use super::*;
@@ -1419,11 +1419,7 @@ mod translation_store_tests {
 
     /// A throwaway schema holding the plugin tables.
     async fn pg_pool() -> Option<(String, deadpool_postgres::Pool)> {
-        let base_url = ["TEST_PG_URL", "VM2API_TEST_PG_URL"]
-            .iter()
-            .find_map(|k| std::env::var(k).ok())
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())?;
+        let base_url = gateway_store::test_pg_url()?;
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_micros() % 1_000_000)

@@ -1253,8 +1253,8 @@ mod health_probe_update_tests {
         use compact_str::CompactString;
         use gateway_store::{ApiEndpointRecord, ApiKeyAuthRecord, FleetSnapshotStore};
         use gateway_upstream::{
-            ApiDirectClient, CragUdsClient, EnabledTargetPlatforms, FailoverRunner,
-            InboundEndpointKind, UnifiedExecutionOutcome, UnifiedRequestContext,
+            ApiDirectClient, CragUdsClient, FailoverRunner, InboundEndpointKind,
+            UnifiedExecutionOutcome, UnifiedRequestContext,
         };
         use http::{HeaderMap, StatusCode};
         use http_body_util::BodyExt;
@@ -1559,7 +1559,6 @@ mod health_probe_update_tests {
                     api_key: api_key.clone(),
                     client_ip: None,
                     device_id: None,
-                    enabled_platforms: EnabledTargetPlatforms::all(),
                 })
                 .await
                 .unwrap();
@@ -1652,7 +1651,6 @@ mod health_probe_update_tests {
                     api_key: api_key.clone(),
                     client_ip: None,
                     device_id: None,
-                    enabled_platforms: EnabledTargetPlatforms::all(),
                 })
                 .await
                 .unwrap();

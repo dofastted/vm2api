@@ -60,6 +60,133 @@ class CragOsSyncFailureTests(unittest.TestCase):
         self.assertIn("rc=1", res.stdout)
 
 
+class BlueGreenKitUpgradeTests(unittest.TestCase):
+    """An image install gets the blue/green scripts of the release it moves to; operator config stays."""
+
+    KIT = ("bg-deploy.sh", "compose.bluegreen.yml", "migration-guard.mjs")
+    OPERATOR = {
+        "bluegreen/active": "blue\n",
+        "bluegreen/bg.env": "BG_HOST=10.0.0.1\n",
+        "bluegreen/override.yml": "services: {}\n",
+    }
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="vm2api bluegreen ")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name) / "installed"
+        self.old = {
+            "VERSION": "2.0.261\n",
+            "docker-compose.yml": "services:\n  vm2api: {}\n",
+            ".env": "VM2API_IMAGE_TAG=v2.0.261\nVM2API_DB_DRIVER=postgres\n",
+            **self.OPERATOR,
+            **{f"deploy/bluegreen/{name}": f"old {name}\n" for name in self.KIT},
+            "deploy/bluegreen/haproxy.cfg.example": "bind :9999 # edited by the operator\n",
+        }
+        for name, content in self.old.items():
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / name).write_text(content, encoding="utf-8")
+        (self.root / "deploy/bluegreen/bg-deploy.sh").chmod(0o755)
+
+    def upgrade(self, target: str = "v2.0.262", body: str = "cmd_upgrade") -> subprocess.CompletedProcess:
+        return run_defs(
+            f"""
+INSTALL_DIR="{self.root}"
+TARGET_VERSION={target}
+need_root() {{ :; }}
+require_cmds() {{ :; }}
+resolve_host_arch() {{ HOST_ARCH=amd64; }}
+print_banner() {{ :; }}
+print_login_banner() {{ :; }}
+release_notes() {{ :; }}
+print_changelog_slice() {{ :; }}
+prepare_arm64_host() {{ :; }}
+prepare_crag_host() {{ :; }}
+prepare_docker_crag_apparmor() {{ :; }}
+prepare_gemini_host() {{ :; }}
+run_upgrade_vm_maintain() {{ :; }}
+compose() {{ echo FORBIDDEN_COMPOSE; return 99; }}
+SYNC_WRAP=0
+fetch_file() {{ printf '%s %s\\n' "$1" "$2" > "$3.new" && mv -f "$3.new" "$3"; }}
+{body}
+"""
+        )
+
+    def read(self, name: str) -> str:
+        return (self.root / name).read_text(encoding="utf-8")
+
+    def test_upgrade_and_rollback_install_the_scripts_of_the_target_release(self):
+        previous = self.old
+        for target in ("v2.0.262", "v2.0.253"):
+            with self.subTest(target=target):
+                res = self.upgrade(target)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                for name in self.KIT:
+                    path = f"deploy/bluegreen/{name}"
+                    self.assertEqual(self.read(path), f"{target} {path}\n")
+                    self.assertEqual(self.read(f"{path}.bak"), previous[path])
+                self.assertTrue(os.access(self.root / "deploy/bluegreen/bg-deploy.sh", os.X_OK))
+                previous = {f"deploy/bluegreen/{n}": self.read(f"deploy/bluegreen/{n}") for n in self.KIT}
+
+    def test_a_release_without_the_full_kit_leaves_the_scripts_alone(self):
+        res = self.upgrade("v1.4.200", body="start_stack() { :; }\ncmd_upgrade")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        for name in self.KIT:
+            path = f"deploy/bluegreen/{name}"
+            self.assertEqual(self.read(path), self.old[path])
+
+    def test_operator_configuration_is_not_overwritten(self):
+        res = self.upgrade()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        for name, content in self.OPERATOR.items():
+            self.assertEqual(self.read(name), content, name)
+        example = "deploy/bluegreen/haproxy.cfg.example"
+        self.assertEqual(self.read(example), self.old[example])
+
+    def test_either_the_script_directory_or_an_active_color_selects_the_kit(self):
+        example = "deploy/bluegreen/haproxy.cfg.example"
+        with self.subTest("scripts downloaded, never switched"):
+            shutil.rmtree(self.root / "bluegreen")
+            res = self.upgrade(body="start_stack() { :; }\ncmd_upgrade")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertTrue(self.read("deploy/bluegreen/bg-deploy.sh").startswith("v2.0.262 "))
+        with self.subTest("active color, scripts missing"):
+            shutil.rmtree(self.root / "deploy")
+            (self.root / "bluegreen").mkdir()
+            (self.root / "bluegreen/active").write_text("blue\n", encoding="utf-8")
+            res = self.upgrade()
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            for name in self.KIT:
+                self.assertEqual(self.read(f"deploy/bluegreen/{name}"), f"v2.0.262 deploy/bluegreen/{name}\n")
+            self.assertEqual(self.read(example), f"v2.0.262 {example}\n")
+            self.assertTrue(os.access(self.root / "deploy/bluegreen/bg-deploy.sh", os.X_OK))
+
+    def test_an_aborted_upgrade_puts_the_old_scripts_back(self):
+        failures = {
+            "host preparation": "prepare_crag_host() { return 1; }\ncmd_upgrade",
+            # The overlay must match the script, so a failed download cannot leave a mixed pair.
+            "download": """fetch_file() {
+  [ "$2" != deploy/bluegreen/compose.bluegreen.yml ] || exit 1
+  printf '%s %s\\n' "$1" "$2" > "$3.new" && mv -f "$3.new" "$3"
+}
+cmd_upgrade""",
+        }
+        for label, body in failures.items():
+            with self.subTest(label):
+                res = self.upgrade(body=body)
+                self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                for name, content in self.old.items():
+                    self.assertEqual(self.read(name), content, name)
+                self.assertEqual(list((self.root / "deploy/bluegreen").glob("*.bak")), [])
+                self.assertTrue(os.access(self.root / "deploy/bluegreen/bg-deploy.sh", os.X_OK))
+
+    def test_single_container_installs_get_no_blue_green_files(self):
+        shutil.rmtree(self.root / "deploy")
+        shutil.rmtree(self.root / "bluegreen")
+        res = self.upgrade(body="start_stack() { :; }\ncmd_upgrade")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse((self.root / "deploy/bluegreen").exists())
+
+
 class InstallPgEnvAndComposeTests(unittest.TestCase):
     def test_env_set_preserves_query_ampersands_and_special_chars(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -284,6 +411,141 @@ start_stack
         self.assertIn("redis-state:", vm2api_depends)
         self.assertIn("  redis-state:\n    platform: linux/arm64", arm64_text)
         self.assertIn("VM2API_REDIS_STATE_DATA_DIR", local_text)
+
+
+ENTRYPOINT_TEXT = (REPO_ROOT / "scripts" / "docker-entrypoint.sh").read_text(encoding="utf-8")
+
+
+class CustomSqlitePathGuardTests(unittest.TestCase):
+    """Installs whose SQLite file is not data/kin.db must not be pointed at an empty PostgreSQL."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name) / "app"
+        (self.root / "data").mkdir(parents=True)
+
+    def install(self, env_text: str, body: str) -> subprocess.CompletedProcess:
+        (self.root / ".env").write_text(env_text, encoding="utf-8")
+        return run_defs(f'INSTALL_DIR="{self.root}"\nHOST_ARCH=amd64\nis_interactive() {{ return 1; }}\n{body}\n')
+
+    def test_upgrade_refuses_a_custom_kin_db_path_before_changing_anything(self):
+        (self.root / "data" / "custom.db").write_text("sqlite", encoding="utf-8")
+        for path in ("/opt/vm2api/data/custom.db", "./data/custom.db", str(self.root / "data" / "custom.db")):
+            for driver in ("", "VM2API_DB_DRIVER=sqlite\n"):
+                with self.subTest(path=path, driver=driver):
+                    env_text = f"KIN_DB_PATH={path}\n{driver}"
+                    res = self.install(env_text, "resolve_sqlite_upgrade_choice v2.0.254 image\necho REACHED")
+                    out = res.stdout + res.stderr
+                    self.assertNotEqual(res.returncode, 0, out)
+                    self.assertNotIn("REACHED", out)
+                    self.assertIn("data/custom.db", out)
+                    self.assertIn("KIN_DB_PATH", out)
+                    self.assertEqual((self.root / ".env").read_text(encoding="utf-8"), env_text)
+
+    def test_env_keeps_sqlite_for_a_custom_kin_db_path(self):
+        (self.root / "data" / "custom.db").write_text("sqlite", encoding="utf-8")
+        for migrate in ("", "AUTO_MIGRATE=1\n"):
+            with self.subTest(migrate=migrate):
+                res = self.install("KIN_DB_PATH=/opt/vm2api/data/custom.db\n", f"{migrate}ensure_env image")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                env_text = (self.root / ".env").read_text(encoding="utf-8")
+                self.assertIn("VM2API_DB_DRIVER=sqlite", env_text)
+                self.assertNotIn("DATABASE_URL=", env_text)
+
+    def test_arm64_maps_the_container_path_to_its_data_directory(self):
+        data = self.root / ".local" / "arm64" / "data"
+        data.mkdir(parents=True)
+        (data / "custom.db").write_text("sqlite", encoding="utf-8")
+        res = self.install(
+            "KIN_DB_PATH=/opt/vm2api/data/custom.db\nCOMPOSE_FILE=docker-compose.yml:docker-compose.arm64.yml\n",
+            "has_unmigrated_sqlite image && echo FOUND",
+        )
+        self.assertIn("FOUND", res.stdout, res.stderr)
+
+    def test_migrated_and_stale_settings_still_upgrade(self):
+        (self.root / "data" / "custom.db").write_text("sqlite", encoding="utf-8")
+        for env_text in (
+            # What replace-db-to-pg.sh leaves behind: it keeps the SQLite file and KIN_DB_PATH.
+            "KIN_DB_PATH=/opt/vm2api/data/custom.db\nVM2API_DB_DRIVER=postgres\nDATABASE_URL=postgresql://u:p@127.0.0.1:5432/v\n",
+            "KIN_DB_PATH=/opt/vm2api/data/custom.db\nVM2API_DB_DRIVER=postgres\n",
+            "KIN_DB_PATH=/opt/vm2api/data/absent.db\n",
+        ):
+            with self.subTest(env_text=env_text):
+                res = self.install(env_text, "resolve_sqlite_upgrade_choice v2.0.254 image\necho REACHED")
+                self.assertIn("REACHED", res.stdout, res.stderr)
+
+    def test_explicit_sqlite_with_a_kin_db_path_the_host_cannot_see_is_refused(self):
+        env_text = "KIN_DB_PATH=/var/lib/elsewhere/kin.db\nVM2API_DB_DRIVER=sqlite\n"
+        res = self.install(env_text, "resolve_sqlite_upgrade_choice v2.0.254 image\necho REACHED")
+        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn("REACHED", res.stdout)
+
+    def test_migrate_pg_migrates_before_boot_for_a_custom_kin_db_path(self):
+        (self.root / "data" / "custom.db").write_text("sqlite", encoding="utf-8")
+        (self.root / "docker-compose.yml").write_text("services:\n  vm2api: {}\n", encoding="utf-8")
+        res = self.install(
+            "KIN_DB_PATH=/opt/vm2api/data/custom.db\n",
+            """AUTO_MIGRATE=1
+SYNC_WRAP=0
+TARGET_VERSION=v2.0.251
+need_root() { :; }
+require_cmds() { :; }
+resolve_host_arch() { HOST_ARCH=amd64; }
+fetch_release_files() { :; }
+prepare_arch_env() { :; }
+prepare_arm64_host() { :; }
+compose() { :; }
+start_stack() { echo FORBIDDEN_START_STACK; return 99; }
+image_upgrade_begin() { :; }
+cmd_db_migrate() { echo "MIGRATE driver=$(env_get VM2API_DB_DRIVER)"; }
+prepare_gemini_host() { :; }
+run_upgrade_vm_maintain() { :; }
+cmd_upgrade""",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("MIGRATE driver=sqlite", res.stdout)
+        self.assertNotIn("FORBIDDEN_START_STACK", res.stdout)
+
+    def boot(self, **env: str) -> subprocess.CompletedProcess:
+        """Run the entrypoint's SQLite guard the way a container from the current compose file sees it."""
+        helper_start = ENTRYPOINT_TEXT.index("env_get_file() {")
+        helper = ENTRYPOINT_TEXT[helper_start : ENTRYPOINT_TEXT.index("env_upsert_if_empty() {")]
+        start = ENTRYPOINT_TEXT.index('ENV_DB_DRIVER="$(env_get_file')
+        guard = ENTRYPOINT_TEXT[start : ENTRYPOINT_TEXT.index("# Wait briefly for PostgreSQL", start)]
+        script = f'set -eu\nROOT="{self.root}"\nENVF="$ROOT/.env"\n{helper}{guard}echo reached\n'
+        base = {"PATH": os.environ["PATH"], "VM2API_DB_DRIVER": "postgres", "DATABASE_URL": ""}
+        base["KIN_DATA_DIR"] = str(self.root / "data")
+        return subprocess.run(["sh", "-c", script], env={**base, **env}, capture_output=True, text=True, timeout=10)
+
+    def test_entrypoint_refuses_sqlite_outside_the_default_path(self):
+        custom_dir = self.root / "store" / "db"
+        custom_dir.mkdir(parents=True)
+        (custom_dir / "kin.db").write_text("sqlite", encoding="utf-8")
+        (self.root / "data" / "custom.db").write_text("sqlite", encoding="utf-8")
+        for env in (
+            {"KIN_DB_PATH": str(self.root / "data" / "custom.db")},
+            {"KIN_DB_PATH": "./data/custom.db"},
+            # Only a docker-compose.override.yml can move KIN_DATA_DIR; .env cannot.
+            {"KIN_DATA_DIR": str(custom_dir)},
+        ):
+            with self.subTest(env=env):
+                res = self.boot(**env)
+                self.assertEqual(res.returncode, 78, res.stdout + res.stderr)
+                self.assertNotIn("reached", res.stdout)
+                # An install an older release already moved to PostgreSQL needs to know the way out.
+                self.assertEqual("remove KIN_DB_PATH" in res.stderr, "KIN_DB_PATH" in env)
+
+    def test_entrypoint_boots_migrated_and_stale_settings(self):
+        (self.root / "data" / "custom.db").write_text("sqlite", encoding="utf-8")
+        for env in (
+            {"KIN_DB_PATH": str(self.root / "data" / "custom.db"), "DATABASE_URL": "postgresql://u:p@127.0.0.1/v"},
+            {"KIN_DB_PATH": str(self.root / "data" / "absent.db")},
+        ):
+            with self.subTest(env=env):
+                res = self.boot(**env)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("reached", res.stdout)
 
 
 class SourceUpgradeStateTests(unittest.TestCase):

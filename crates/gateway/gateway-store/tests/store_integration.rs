@@ -42,9 +42,7 @@ fn test_env_url(keys: &[&str]) -> Option<String> {
     })
 }
 
-fn test_pg_url() -> Option<String> {
-    test_env_url(&["TEST_PG_URL", "VM2API_TEST_PG_URL"])
-}
+use gateway_store::test_pg_url;
 
 fn test_redis_url() -> Option<String> {
     test_env_url(&["TEST_REDIS_URL", "VM2API_TEST_REDIS_URL"])
@@ -1866,7 +1864,7 @@ async fn circuit_breaker_fail_open_remote_invalidation_and_health_stats() {
 }
 
 /// Optional live PG18 + Redis 8 end-to-end hardening test.
-/// Activated when both `TEST_PG_URL` and `TEST_REDIS_URL` are exported in the environment.
+/// Activated when both `VM2API_TEST_PG_URL` and `TEST_REDIS_URL` are exported in the environment.
 #[tokio::test]
 async fn live_pg18_and_redis8_hardening_integration() {
     let (Some(pg_url), Some(redis_url)) = (test_pg_url(), test_redis_url()) else {
@@ -2518,7 +2516,7 @@ async fn live_pg18_and_redis8_hardening_integration() {
 }
 
 /// Live dual-Redis isolation (`REDIS_STATE_URL` vs `REDIS_URL`) + single-Redis fallback parity test.
-/// Activated when `TEST_PG_URL`, `TEST_REDIS_URL`, and `TEST_REDIS_STATE_URL` are exported.
+/// Activated when `VM2API_TEST_PG_URL`, `TEST_REDIS_URL`, and `TEST_REDIS_STATE_URL` are exported.
 #[tokio::test]
 async fn live_dual_redis_isolation_and_single_redis_fallback_integration() {
     let (Some(pg), Some(cache_url), Some(state_url)) = (

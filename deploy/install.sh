@@ -126,11 +126,42 @@ resolve_host_data_dir() {
   echo "${INSTALL_DIR}/data"
 }
 
+# The SQLite file on the host: the one .env's KIN_DB_PATH names, else data/kin.db. KIN_DB_PATH reaches
+# the container through env_file and is a path inside it (old releases ran in /opt/vm2api). KIN_DATA_DIR
+# in .env does not reach the container, because every release's compose file sets it.
+resolve_host_sqlite_file() {
+  local data_dir path
+  data_dir="$(resolve_host_data_dir "${1:-}")"
+  path="$(env_get KIN_DB_PATH)"
+  case "$path" in
+    "") ;;
+    /opt/vm2api/*) path="${data_dir%/data}/${path#/opt/vm2api/}" ;;
+    /*) ;;
+    *) path="${data_dir%/data}/${path#./}" ;;
+  esac
+  if [ -n "$path" ] && [ -f "$path" ]; then
+    echo "$path"
+  else
+    echo "${data_dir}/kin.db"
+  fi
+}
+
+# For messages: the file found on the host and the KIN_DB_PATH that names it.
+sqlite_db_label() {
+  local db custom
+  db="$(resolve_host_sqlite_file "${1:-}")"
+  custom="$(env_get KIN_DB_PATH)"
+  [ -f "$db" ] || db=""
+  echo "${db}${custom:+${db:+，}KIN_DB_PATH=${custom}}"
+}
+
 has_unmigrated_sqlite() {
-  local mode="${1:-}" data_dir driver
-  data_dir="$(resolve_host_data_dir "$mode")"
-  [ -f "${data_dir}/kin.db" ] || return 1
+  local mode="${1:-}" driver
   driver="$(env_get VM2API_DB_DRIVER)"
+  if [ ! -f "$(resolve_host_sqlite_file "$mode")" ]; then
+    # Still configured for SQLite, at a KIN_DB_PATH the host cannot see.
+    { [ "$driver" = sqlite ] || [ "$driver" = sqlite3 ]; } && [ -n "$(env_get KIN_DB_PATH)" ] || return 1
+  fi
   if [ "$driver" = "postgres" ]; then
     return 1
   fi
@@ -763,7 +794,7 @@ ensure_env() {
   env_set_if_empty VM2API_REDIS_STATE_PORT "6380" || true
 
   host_data_dir="$(resolve_host_data_dir "$mode")"
-  sqlite_db="${host_data_dir}/kin.db"
+  sqlite_db="$(resolve_host_sqlite_file "$mode")"
 
   # Apply explicit PostgreSQL / Redis CLI overrides when provided.
   # When upgrading an existing unmigrated SQLite install with --auto-migrate/--migrate-pg, defer writing
@@ -991,7 +1022,11 @@ IMAGE_UPGRADE_FILES="VERSION CHANGELOG.md .env .env.example
   docker-compose.yml docker-compose.yml.bak docker-compose.local.yml docker-compose.local.yml.upstream
   deploy/install.sh deploy/install-pg.sh deploy/replace-db-to-pg.sh deploy/payload.json deploy/prepare-arm64.py
   config/claude-code-spec.json
-  scripts/migrate-sqlite-to-pg.mjs legacy/scripts/migrate-sqlite-to-pg.mjs"
+  scripts/migrate-sqlite-to-pg.mjs legacy/scripts/migrate-sqlite-to-pg.mjs
+  deploy/bluegreen/bg-deploy.sh deploy/bluegreen/bg-deploy.sh.bak
+  deploy/bluegreen/compose.bluegreen.yml deploy/bluegreen/compose.bluegreen.yml.bak
+  deploy/bluegreen/migration-guard.mjs deploy/bluegreen/migration-guard.mjs.bak
+  deploy/bluegreen/haproxy.cfg.example"
 
 image_upgrade_begin() {
   local f
@@ -1043,6 +1078,29 @@ image_upgrade_commit() {
   IMAGE_UPGRADE_SNAPSHOT=""
 }
 
+# Blue/green scripts belong to the release: the overlay has to match the image bg-deploy.sh
+# starts. Operator settings live in bluegreen/ and /etc/haproxy and are never written here.
+fetch_bluegreen_kit() {
+  local tag="$1" dir="${INSTALL_DIR}/deploy/bluegreen" name file
+  [ -d "$dir" ] || [ -f "${INSTALL_DIR}/bluegreen/active" ] || return 0
+  # Older releases ship only part of the kit or none of it; leave what is there.
+  semver_ge "$tag" v1.4.203 || return 0
+  mkdir -p "$dir"
+  for name in bg-deploy.sh compose.bluegreen.yml migration-guard.mjs; do
+    file="${dir}/${name}"
+    fetch_file "$tag" "deploy/bluegreen/${name}" "${file}.upstream"
+    if [ -f "$file" ] && ! cmp -s "$file" "${file}.upstream"; then
+      cp -p "$file" "${file}.bak"
+      warn "deploy/bluegreen/${name} 已换成 ${tag} 的版本（原文件备份为 ${name}.bak）"
+    fi
+    mv -f "${file}.upstream" "$file"
+    [ "$name" != bg-deploy.sh ] || chmod +x "$file"
+  done
+  # A template the operator may have edited in place: only supply it when missing.
+  [ -f "${dir}/haproxy.cfg.example" ] ||
+    fetch_file "$tag" deploy/bluegreen/haproxy.cfg.example "${dir}/haproxy.cfg.example"
+}
+
 # 镜像安装：只落部署文件，不 clone 仓库，不在本机构建。
 fetch_release_files() {
   local tag="$1"
@@ -1091,6 +1149,7 @@ fetch_release_files() {
       exit 1
     fi
   fi
+  fetch_bluegreen_kit "$tag"
   mkdir -p "${INSTALL_DIR}/vms" "${INSTALL_DIR}/data" "${INSTALL_DIR}/bin" \
     "${INSTALL_DIR}/share" "${INSTALL_DIR}/store" "${INSTALL_DIR}/config"
 }
@@ -3456,7 +3515,7 @@ resolve_sqlite_upgrade_choice() {
     existing_pin="$(env_get VM2API_LEGACY_SQLITE_PIN)"
     if is_interactive; then
       echo ""
-      warn "检测到当前实例仍在使用 SQLite（$(resolve_host_data_dir "$mode")/kin.db），目标版本 ${target_tag} 仅支持 PostgreSQL 18 + Redis 8。"
+      warn "检测到当前实例仍在使用 SQLite（$(sqlite_db_label "$mode")），目标版本 ${target_tag} 仅支持 PostgreSQL 18 + Redis 8。"
       echo "请选择本次更新方式："
       if [ "$bridge" = 1 ]; then
         echo "  [1] 迁移到 PostgreSQL 18 + Redis 8（推荐；先升到 ${SQLITE_MIGRATE_TAG} 完成迁移，再升到 ${target_tag}，这里只给出命令）"
@@ -3494,7 +3553,7 @@ resolve_sqlite_upgrade_choice() {
       sqlite_migrate_steps
       return 0
     else
-      err "检测到未迁移的 SQLite 数据库（$(resolve_host_data_dir "$mode")/kin.db），而目标版本 ${target_tag} 仅支持 PostgreSQL 18 + Redis 8。"
+      err "检测到未迁移的 SQLite 数据库（$(sqlite_db_label "$mode")），而目标版本 ${target_tag} 仅支持 PostgreSQL 18 + Redis 8。"
       err "当前为非交互模式，已安全中止（未做任何改动）。请明确选择其一："
       info "  1) 迁移至 PG18 + Redis 8 并升级到 ${target_tag}（两步）:"
       sqlite_migrate_steps

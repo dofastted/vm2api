@@ -1995,15 +1995,10 @@ mod stream_tests {
     /// Real PG18 end-to-end parity test: `GatewayLogSink` commits `usage_logs` + `request_attempts`
     /// -> `UsageLogStreamHub` hydrates in batch -> SSE `event: log` row MUST match
     /// `GET /api/panel/usage-logs` `data.logs[0]` field-for-field, including late attempts!
-    /// Needs `VM2API_TEST_PG_URL` or `TEST_PG_URL` (skips when unset).
+    /// Needs `VM2API_TEST_PG_URL` (skips when unset).
     #[tokio::test]
     async fn usage_logs_stream_pg_row_matches_list_json_field_for_field() {
-        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };
@@ -2338,12 +2333,7 @@ mod stream_tests {
 
     #[tokio::test]
     async fn p0_pg_key_transfer_and_deletion_block_replay_inflight_and_live() {
-        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };
@@ -2988,12 +2978,7 @@ mod stream_tests {
 
     #[tokio::test]
     async fn p1_2_non_recent_only_recheck_exhaustion_resets_instead_of_fake_terminal() {
-        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };
@@ -3140,12 +3125,7 @@ mod stream_tests {
 
     #[tokio::test]
     async fn p1_5_pg_inflight_whose_terminal_is_muted_or_filtered_emits_log_remove() {
-        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };
@@ -3468,12 +3448,7 @@ mod stream_tests {
 
     #[tokio::test]
     async fn p2_1_pg_filter_parity_2xx_error_code_and_like_wildcards() {
-        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };
@@ -3630,12 +3605,7 @@ mod stream_tests {
 
     #[tokio::test]
     async fn p2_5_pg_empty_request_id_uses_row_id_locator_and_delivers_sse() {
-        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };
@@ -3748,12 +3718,7 @@ mod stream_tests {
 
     #[tokio::test]
     async fn p1_5_pg_evicted_inflight_start_frame_still_emits_log_remove_on_resume() {
-        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };
@@ -3998,12 +3963,7 @@ mod stream_tests {
 
     #[tokio::test]
     async fn p2_4_key_name_replay_reprojects_renamed_and_deleted_key_matching_list() {
-        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };
@@ -4213,12 +4173,7 @@ mod stream_tests {
 
     #[tokio::test]
     async fn p2_1_live_inflight_list_and_sse_parity_on_q_wildcard() {
-        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };
@@ -4301,12 +4256,7 @@ mod stream_tests {
 
     #[tokio::test]
     async fn r3_p0_deleted_at_empty_and_whitespace_must_not_leak_on_replay() {
-        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };
@@ -4934,12 +4884,7 @@ mod stream_tests {
 
     #[tokio::test]
     async fn r3_4686_sse_inflight_and_replay_match_list_dual_side_session_filter() {
-        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };
@@ -5255,12 +5200,7 @@ mod stream_tests {
 
     #[tokio::test]
     async fn r4_p1_sse_session_alias_cap_degrades_with_snapshot_required_without_leak_or_drop() {
-        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };
@@ -5761,12 +5701,7 @@ mod stream_tests {
 
     #[tokio::test]
     async fn r5_p1_persistent_session_alias_overflow_degrades_to_503_and_recovers_to_live() {
-        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };
@@ -6013,12 +5948,7 @@ mod stream_tests {
 
     #[tokio::test]
     async fn r5_p2_dirty_whitespace_aliases_do_not_truncate_valid_aliases_before_limit() {
-        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };
@@ -6510,7 +6440,7 @@ mod tests {
 
     #[tokio::test]
     async fn session_filter_joins_gateway_and_history_only_for_the_same_user() {
-        let Ok(url) = std::env::var("VM2API_TEST_PG_URL") else {
+        let Some(url) = gateway_store::test_pg_url() else {
             return;
         };
         let admin = gateway_store::build_pg_pool(&url, 1).unwrap();

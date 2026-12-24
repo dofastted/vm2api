@@ -75,7 +75,7 @@ mod tests {
 
     #[tokio::test]
     async fn lifecycle_tenant_scope_pg() {
-        let Ok(url) = std::env::var("VM2API_TEST_PG_URL") else {
+        let Some(url) = gateway_store::test_pg_url() else {
             return;
         };
         // One connection, temporary tables only. No writes to the test database's schema.
