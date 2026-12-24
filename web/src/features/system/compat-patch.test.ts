@@ -611,6 +611,8 @@ describe('prompt page shows what the gateway does', () => {
     zero_billing_value: 'v',
     model_env_extra: { 'claude-sonnet-5-5': 'OLD_SENTENCE' },
     persona_timezone_presets: { custom: true },
+    persona_env_instructions_presets: { official_full: true },
+    model_env_extra_presets: { official_full: true },
   }
 
   it('toggling one switch changes that one value and saves nothing else', () => {

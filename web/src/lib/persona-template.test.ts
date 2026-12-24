@@ -111,14 +111,28 @@ describe('outbound preview', () => {
         agent_standing_presets: { official_full: true },
         model_env_extra: { 'claude-sonnet-5-5': 'OLD_SENTENCE' },
         model_env_extra_presets: { official_full: true },
+        persona_env_instructions_presets: { official_full: true },
       },
       'official_full'
     )
       .map((block) => block.text)
       .join('\n')
     expect(text).not.toContain('OLD_')
-    expect(text).toContain('MODEL SENTENCE')
+    expect(text).not.toContain('MODEL SENTENCE')
+    expect(text).not.toContain('INSTRUCTIONS')
     expect(text).toContain(CLI_IDENTITY)
+  })
+
+  it('still counts the two hidden keys when deciding whether the environment is sent', () => {
+    const compat = {
+      persona_block_presets: { official_full: { env: false } },
+      model_env_extra_presets: { official_full: true },
+    }
+    expect(isPresetEnvSent(compat, 'official_full')).toBe(true)
+    expect(ids(compat, 'official_full')).toEqual(
+      expect.arrayContaining(['env', 'env_timezone', 'env_locale'])
+    )
+    expect(ids(compat, 'official_full')).not.toContain('env_extra')
   })
 
   it('sends the whole environment when the runtime switch is off but a sub switch is on', () => {

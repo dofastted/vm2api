@@ -426,13 +426,7 @@ describe('SystemPreview showcase & Mode 1 live preview updates', () => {
     compat = setPresetSection(compat, 'official', 'harness', true, {})
     compat = setPresetSection(compat, 'official', 'guidance', true, {})
     compat = setPresetFlag(compat, 'persona_env_presets', 'official', true, {})
-    compat = setPresetFlag(
-      compat,
-      'persona_env_instructions_presets',
-      'official',
-      true,
-      {}
-    )
+    compat.persona_env_instructions_presets = { official: true }
 
     const toggledHtml = renderToStaticMarkup(
       <QueryClientProvider client={qc}>
@@ -442,7 +436,7 @@ describe('SystemPreview showcase & Mode 1 live preview updates', () => {
     expect(toggledHtml).toContain('OFFICIAL_HARNESS_CONTENT')
     expect(toggledHtml).toContain('OFFICIAL_GUIDANCE_CONTENT')
     expect(toggledHtml).toContain('# Environment')
-    expect(toggledHtml).toContain('LONG_ENV_INSTRUCTIONS')
+    expect(toggledHtml).not.toContain('LONG_ENV_INSTRUCTIONS')
     expect(toggledHtml).toContain('Timezone: UTC')
   })
 
@@ -520,7 +514,7 @@ describe('SystemPreview showcase & Mode 1 live preview updates', () => {
     expect(zeroOnHtml).toContain('注入块回包遮蔽且不计 usage 与计费')
   })
 
-  it('always exposes the 2.1.321 model selector in non-zero modes, renders Full 4.x without a placeholder guidance block, and falls back to official model_sentence when model_env_extra switch is enabled', () => {
+  it('always exposes the 2.1.321 model selector in non-zero modes, renders Full 4.x without a placeholder guidance block, and never renders the model sentence', () => {
     const qc = createSeededClient()
     qc.setQueryData(
       personaPreviewVarsQueryOptions('UTC', 'claude-sonnet-5-5').queryKey,
@@ -559,7 +553,7 @@ describe('SystemPreview showcase & Mode 1 live preview updates', () => {
       }
     )
 
-    // Model selector visible even when env & model_env_extra_presets are OFF
+    // Model selector visible even when env is OFF
     const leanDefaultHtml = renderToStaticMarkup(
       <QueryClientProvider client={qc}>
         <SystemPreview preset='official' compat={{}} />
@@ -569,7 +563,7 @@ describe('SystemPreview showcase & Mode 1 live preview updates', () => {
     expect(leanDefaultHtml).toContain('2.1.321 · Lean')
     expect(leanDefaultHtml).not.toContain('You are powered by the model named')
 
-    // Turning ON model_env_extra_presets displays the official model_sentence fallback immediately
+    // A stored model_env_extra_presets adds no text: the kernel ignores it
     const withModelSentenceHtml = renderToStaticMarkup(
       <QueryClientProvider client={qc}>
         <SystemPreview
@@ -578,8 +572,8 @@ describe('SystemPreview showcase & Mode 1 live preview updates', () => {
         />
       </QueryClientProvider>
     )
-    expect(withModelSentenceHtml).toContain(
-      'You are powered by the model named Sonnet 5.5.'
+    expect(withModelSentenceHtml).not.toContain(
+      'You are powered by the model named'
     )
 
     // Previewing a 4.x Full model renders 完整官方提示词 (4.x) and drops empty guidance without 零宽占位

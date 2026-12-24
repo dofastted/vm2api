@@ -190,7 +190,10 @@ function isOfficialPreset(preset: PersonaPreset): boolean {
   return preset === 'official' || preset === 'official_full'
 }
 
-/** 环境段里的子开关。任何一个显式打开，环境段就会发送。 */
+/**
+ * 环境段里的子开关。任何一个显式打开，环境段就会发送。
+ * 长环境说明和模型附加句当前内核不使用、页面不显示，但网关判断是否发送时仍会看。
+ */
 const ENV_SUB_FIELDS = [
   'persona_env_instructions_presets',
   'persona_timezone_presets',
@@ -393,10 +396,6 @@ export function previewSystemBlocks(
     const on = (field: PresetFlagField) => presetFlagEnabled(compat, field, key)
     const region = 'messages · role=system'
     push('env', vars.env_303, region)
-    if (on('model_env_extra_presets'))
-      push('env_extra', vars.model_sentence, region)
-    if (on('persona_env_instructions_presets'))
-      push('env_instructions', vars.env_instructions_303, region)
     if (on('persona_timezone_presets'))
       push('env_timezone', ` - Timezone: ${timezone}`, region)
     if (on('persona_locale_presets'))

@@ -43,7 +43,6 @@ describe('prompt fields', () => {
     ]) {
       expect(full).toMatch(checked(label, true))
     }
-    expect(full).toMatch(checked('加载模型附加句', false))
     expect(full).not.toContain('详情')
     expect(full).not.toContain('<textarea')
   })
@@ -56,16 +55,55 @@ describe('prompt fields', () => {
     expect(custom).not.toContain('role="switch"')
   })
 
-  it('shows the long environment switch only when there is text or it is on', () => {
-    const empty = { env_instructions_303: '' }
-    expect(render('official_full', {}, empty)).not.toContain('加载长环境说明')
-    expect(
-      render(
-        'official_full',
-        { persona_env_instructions_presets: { official_full: true } },
-        empty
-      )
-    ).toContain('加载长环境说明')
+  it('has no switch for the two keys the kernel ignores, even when stored on', () => {
+    const html = render(
+      'official_full',
+      {
+        persona_env_instructions_presets: { official_full: true },
+        model_env_extra_presets: { official_full: true },
+      },
+      { env_instructions_303: 'LONG' }
+    )
+    expect(html).not.toContain('长环境说明')
+    expect(html).not.toContain('模型附加句')
+  })
+
+  it('says how to stop the environment when the runtime switch is off', () => {
+    const runtimeOff = {
+      persona_block_presets: { official_full: { env: false } },
+    }
+    const master = '要停止发送请关闭「环境注入」总开关'
+    const subItems = '下面还有打开的子项，整个环境段照常发送'
+
+    for (const field of [
+      'persona_env_instructions_presets',
+      'model_env_extra_presets',
+    ]) {
+      const html = render('official_full', {
+        ...runtimeOff,
+        [field]: { official_full: true },
+      })
+      expect(html).toContain(master)
+      expect(html).not.toContain(subItems)
+    }
+    for (const field of [
+      'persona_timezone_presets',
+      'persona_locale_presets',
+    ]) {
+      const html = render('official_full', {
+        ...runtimeOff,
+        [field]: { official_full: true },
+      })
+      expect(html).toContain(subItems)
+      expect(html).not.toContain(master)
+    }
+    // Turning the timezone off would not stop it while a hidden key is on.
+    const both = render('official_full', {
+      ...runtimeOff,
+      persona_timezone_presets: { official_full: true },
+      model_env_extra_presets: { official_full: true },
+    })
+    expect(both).toContain(master)
   })
 
   it('writes the key behind the toggled switch', () => {
@@ -83,18 +121,18 @@ describe('prompt fields', () => {
           : []
       )
     type Row = { row?: { id: string; onChange: (on: boolean) => void } }
-    const toggle = (id: string) =>
+    const toggle = (id: string, on = true) =>
       rows(tree)
         .find((el) => el.props.row?.id === id)!
-        .props.row!.onChange(true)
+        .props.row!.onChange(on)
 
     toggle('harness')
     expect(onCompatChange).toHaveBeenLastCalledWith({
       persona_block_presets: { official: { harness: true } },
     })
-    toggle('env_extra')
+    toggle('env_timezone', false)
     expect(onCompatChange).toHaveBeenLastCalledWith({
-      model_env_extra_presets: { official: true },
+      persona_timezone_presets: { official: false },
     })
   })
 })

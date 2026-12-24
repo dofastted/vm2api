@@ -72,7 +72,7 @@
 
 **official / official_full 模板**统一采用 2.1.303 OAuth 抓包中的 harness + guidance；顶层 `system` 只装提示词与调用方 `caller_system`。Environment 放入 `messages[].role=system`，不打缓存点，不混入顶层提示词。身份和 billing 入口跟随 `cc_entrypoint`。所有档位均使用 2.1.303，不再提供单独的 `official_303` 选项；旧值读写时归一为 `official_full`，旧开关和模板迁移到完整版，已有明确的完整版配置优先。
 
-**official_full 环境扩展**额外提供抓包中的工具 / agent / MCP / skills 长说明（`{{env_instructions_303}}`），默认不加载，可按档开启。抓包样本仅为文字，不会创建对应工具能力，启用前须按实际客户端修改。个人目录、实时日期与剩余 token 不固化到该长说明。模型附加句也写入环境区域。时区和语言独立控制，缺省值见下文「按档开关」。
+**环境扩展**：长环境说明与模型附加句两个按档键网关仍会下发，但当前 CRAG 内核不使用，控制台不显示。时区和语言独立控制，缺省值见下文「按档开关」。
 
 **自定义模板不进请求**：`compatibility.persona_templates` 仍可通过 `PUT /api/panel/routing` 保存（控制台不提供编辑和预览入口，已存的值原样保留），但网关不把任何一档的模板正文（含 `role: "system"` 元数据块）拼进出站请求。四档的实际出站内容见下文「统一系统提示词」。读取它的只有两处：0注入从 `persona_templates.zero` 的 billing 块解析计费字段；`official` / `official_full` 档存了非空模板时，入站的固定官方判定返回否。
 
@@ -82,7 +82,7 @@
 - `agent_standing_presets` / `agent_standing_hide_presets` / `persona_hide_presets`：只保存和校验，网关不读取，不影响出站内容，也不影响 usage 扣除。是否遮罩和扣除依次看：官方 Claude Code 与直通请求不遮罩；调度池成员 / 调度池设置；虚拟机设置；下面的 `usage_passthrough_presets`。
 - `persona_env_presets`：Environment 总开关。缺 map/key 时 `official_full` 视为开，`official` 视为关。关闭后内核收到 `sections.environment.enabled=false`；调用方环境的处理见下文。
 - `persona_harness_presets` / `persona_guidance_presets`（或 `persona_block_presets[档].harness` / `.guidance`，后者优先）：核心提示词与行为指引。缺省 `official_full` 开、`official` 关。调度池显式设为 `official` 时用该档缺省值，不看这些开关。
-- `persona_env_instructions_presets` / `model_env_extra_presets`：完整版长环境说明、模型附加句，缺 map/key 视为关。
+- `persona_env_instructions_presets` / `model_env_extra_presets`：长环境说明、模型附加句，缺 map/key 视为关。网关会下发，但当前 CRAG 内核不使用，控制台不显示；已存的值原样保留。网关判断环境段是否发送时仍看这两个键：任一为真，即使 Environment 段开关关着也照常发送，需关 `persona_env_presets` 才停。
 - `persona_timezone_presets` / `persona_locale_presets`：槽位时区 / locale。CRAG / SHM 的 `official` / `official_full` 档上，缺 map/key 视为开（环境段会发送时），控制台开关按同样的缺省值显示。`persona_env_presets=false` 同时停用这两项。
 - `usage_passthrough_presets`：面板开关「打开隐藏system提示词回传,同时扣除计费」。缺 map/key 默认关闭，此时无动作：不遮罩回包里的系统提示词，对外 `usage` 与计费也包含网关注入的 token。开启后遮罩回包中泄露的注入系统提示词，并从对外 `usage`、用户计费与 `usage_logs` 扣除系统注入 token（调用方自带的 system 保持原样，原始 usage 仍留在 `request_attempts` 供对账），适合经 NewAPI 等下游面向客户计费。按档及槽位生效档分别设置。
 

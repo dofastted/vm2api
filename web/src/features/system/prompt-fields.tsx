@@ -18,8 +18,6 @@ import { ZeroInjectNotice } from './zero-inject-warning'
 type Compat = Record<string, unknown>
 
 const ENV_FLAGS: [string, PresetFlagField][] = [
-  ['env_extra', 'model_env_extra_presets'],
-  ['env_instructions', 'persona_env_instructions_presets'],
   ['env_timezone', 'persona_timezone_presets'],
   ['env_locale', 'persona_locale_presets'],
 ]
@@ -128,28 +126,24 @@ export function PromptFields({
   })
 
   const runtimeOn = isPresetSectionEnabled(compat, preset, 'env')
+  // 这两个键页面不显示，但存着打开时环境段照常发送，关子项停不下来。
+  const hiddenOn =
+    presetFlagEnabled(compat, 'persona_env_instructions_presets', preset) ||
+    presetFlagEnabled(compat, 'model_env_extra_presets', preset)
+  const keptOn = hiddenOn
+    ? '页面不显示的旧设置仍开着，要停止发送请关闭「环境注入」总开关'
+    : '下面还有打开的子项，整个环境段照常发送'
   const environment: Row[] = [
     {
       id: 'env',
       on: runtimeOn,
       sent: envSent,
       disabled: !envOn,
-      effect:
-        !runtimeOn && envSent
-          ? '下面还有打开的子项，整个环境段照常发送'
-          : effect('env', envSent),
+      effect: !runtimeOn && envSent ? keptOn : effect('env', envSent),
       onChange: section('env'),
     },
     ...ENV_FLAGS.flatMap(([id, field]): Row[] => {
       const on = presetFlagEnabled(compat, field, preset)
-      // 2.1.321 起长环境说明没有官方文本，只在已经打开时显示，方便关掉。
-      if (
-        id === 'env_instructions' &&
-        previewVars !== undefined &&
-        !previewVars.env_instructions_303?.trim() &&
-        !on
-      )
-        return []
       const sent = envSent && on
       return [
         {

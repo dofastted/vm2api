@@ -67,8 +67,6 @@ const LABELS: Record<string, [string, string]> = {
   guidance: ['行为指引', '交互规范与记忆指引'],
   caller_system: ['调用方提示词', '追加请求中的 system 内容'],
   env: ['运行环境', '工作目录、平台与终端信息'],
-  env_extra: ['模型附加句', '当前模型的补充说明'],
-  env_instructions: ['长环境说明', '工具、Agent、MCP 与 Skills 环境指引'],
   env_timezone: ['槽位时区', '附加槽位时区行（Timezone）'],
   env_locale: ['槽位语言', '附加槽位语言行（Language）'],
 }
