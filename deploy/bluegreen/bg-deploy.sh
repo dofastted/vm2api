@@ -187,7 +187,7 @@ finish() { # finish <old> <new>
   if wait_log "$(cname "$new")" 1970-01-01T00:00:00 "$switched" 300; then
     log "$(docker logs "$(cname "$new")" 2>&1 | grep -F "$switched" | tail -1)"
   else
-    log "egress helper switch has not reported after 300s; see docker logs $(cname "$new")"
+    log "exit helper refresh has not reported after 300s; see docker logs $(cname "$new")"
   fi
 }
 

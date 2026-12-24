@@ -142,7 +142,7 @@ pub trait EgressRunner: Send + Sync {
     fn live(&self) -> bool;
     /// `ensureProxyEgress(proxy)`; `Err(error)` on failure.
     async fn ensure(&self, proxy_id: &str) -> Result<(), String>;
-    /// Rebuild the helpers still running the Go program, one at a time (vm2-hostports
+    /// Rebuild the helpers that run an older program, one at a time (vm2-hostports
     /// `egress::replace`); its report.
     async fn refresh_helpers(&self) -> Value {
         json!({ "ok": true, "items": [] })
@@ -978,7 +978,7 @@ async fn probe_all(State(state): State<PanelState>) -> Response {
     json(StatusCode::OK, &ok(r))
 }
 
-/// `POST /api/panel/proxies/refresh-helpers`: switch the exit helpers that still run the Go program
+/// `POST /api/panel/proxies/refresh-helpers`: rebuild the exit helpers that run an older program
 /// (`fleet-services` calls it after an upgrade).
 async fn refresh(State(state): State<PanelState>) -> Response {
     let c = match ctx(&state) {

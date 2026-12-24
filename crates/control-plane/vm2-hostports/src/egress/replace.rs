@@ -1,9 +1,11 @@
-//! Post-upgrade switch of exit helpers that still run the Go program.
+//! Post-upgrade refresh of exit helpers that run an older program: the Go one, or an earlier
+//! build of the Rust one.
 //!
-//! A helper outlives the control plane, so an upgrade alone leaves the old Go process serving
-//! until something rebuilds it. One exit at a time: check it carries traffic now, rebuild it
+//! A helper outlives the control plane, so an upgrade alone leaves the old process serving until
+//! something rebuilds it. One exit at a time: check whether it carries traffic now, rebuild it
 //! from its current settings, wait until it carries traffic again, and only then go on. A
-//! failure stops the pass so the remaining exits keep the helper they have.
+//! failure stops the pass so the remaining exits keep the helper they have. A helper that already
+//! runs the current program is not touched.
 
 use super::VmEgress;
 use crate::BoxFut;
@@ -118,34 +120,37 @@ pub trait Helpers: Send + Sync {
     fn forwards<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<(), String>>;
     /// Rebuild from the settings the exit has now; `Some(why)` = left alone on purpose.
     fn rebuild<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<Option<String>, String>>;
+    /// Restart the helper as it is, onto the program now on disk.
+    fn restart<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<(), String>>;
 }
 
-/// `{ ok, items: [{ proxy_id, result, ms?, running?, error? }] }`. Results:
-/// `replaced` (`ms` = from the rebuild to the first forwarded query), `skipped` (deleted or
-/// disabled while it was being checked, not rebuilt), `failed`, `not_attempted`
-/// (after a failure; `failed` also says what is `running` now: `go`, `rust`, `none` or
-/// `unknown`), `not_forwarding` (already broken before the switch, left alone),
-/// `unknown` (could not tell what is running, left alone), `kept_go` (the configured engine is
-/// Go). Exits that already run Rust or run nothing are not listed. Only a failed switch makes
-/// `ok` false: an exit that was broken beforehand must not fail every upgrade.
+/// `{ ok, items: [{ proxy_id, result, was?, ms?, forwarding?, running?, error? }] }`. `was` is
+/// what ran before: `go`, or `rust` for an earlier Rust build. Results:
+/// `replaced` (`ms` = from the rebuild to the first forwarded query; `forwarding: false` = an
+/// earlier Rust helper that did not forward before and still does not), `skipped` (deleted,
+/// disabled or blocked, not rebuilt), `failed` (also says what is `running` now: `current`, `go`,
+/// `rust`, `none` or `unknown`), `not_attempted` (after a failure), `not_forwarding` (a Go helper
+/// that was already broken, left alone), `unknown` (could not tell what is running, left alone),
+/// `kept_go` (the configured engine is Go). Exits that run the current program or nothing are not
+/// listed. Only a failed switch makes `ok` false: an exit that was broken beforehand must not fail
+/// every upgrade.
 pub async fn refresh_helpers(helpers: &dyn Helpers, ids: &[String]) -> Value {
     // An upgrade's refresh and a blue/green takeover must not walk the exits side by side.
     static LANE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _lane = LANE.lock().await;
-    // Read only once a Go helper turns up: an install without one needs no egress program.
+    // Read only once a running helper turns up: an install without one needs no egress program.
     let mut wanted = None;
     let mut items = Vec::new();
     let mut ok = true;
     for id in ids {
-        let left = |result: &str, error: String| json!({ "proxy_id": id, "result": result, "error": error });
-        match helpers.running(id).await {
-            Ok(Some(program)) if program.go => {}
-            Ok(_) => continue,
+        let running = match helpers.running(id).await {
+            Ok(Some(program)) => program,
+            Ok(None) => continue,
             Err(error) => {
-                items.push(left("unknown", error));
+                items.push(json!({ "proxy_id": id, "result": "unknown", "error": error }));
                 continue;
             }
-        }
+        };
         if wanted.is_none() {
             match helpers.wanted() {
                 Ok(v) => wanted = Some(v),
@@ -155,36 +160,60 @@ pub async fn refresh_helpers(helpers: &dyn Helpers, ids: &[String]) -> Value {
         let Some(wanted) = wanted.as_ref() else {
             continue;
         };
+        let was = if running.go { "go" } else { "rust" };
+        let item = |result: &str| json!({ "proxy_id": id, "result": result, "was": was });
+        let because = |result: &str, error: String| {
+            let mut item = item(result);
+            item["error"] = json!(error);
+            item
+        };
         if wanted.go {
-            items.push(json!({ "proxy_id": id, "result": "kept_go" }));
+            if running.go {
+                items.push(item("kept_go"));
+            }
+            continue;
+        }
+        if running == *wanted {
+            continue;
+        }
+        if let Some(why) = helpers.unavailable(id).await {
+            items.push(because("skipped", why.to_owned()));
             continue;
         }
         if !ok {
-            items.push(json!({ "proxy_id": id, "result": "not_attempted" }));
+            items.push(item("not_attempted"));
             continue;
         }
-        if let Err(error) = helpers.forwards(id).await {
-            items.push(left("not_forwarding", error));
+        let before = helpers.forwards(id).await;
+        // An earlier Rust helper is rebuilt even when broken: it can stay stuck after a 407.
+        if let (true, Err(error)) = (running.go, &before) {
+            items.push(because("not_forwarding", error.clone()));
             continue;
         }
         let started = Instant::now();
         match switch(helpers, id, wanted).await {
-            Ok(None) => items.push(json!({
-                "proxy_id": id,
-                "result": "replaced",
-                "ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            })),
-            Ok(Some(why)) => items.push(left("skipped", why)),
-            Err(error) => {
+            Ok(Switch::Forwards) => {
+                let mut item = item("replaced");
+                item["ms"] =
+                    json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+                items.push(item);
+            }
+            Ok(Switch::Silent(error)) if before.is_err() => {
+                let mut item = because("replaced", error);
+                item["forwarding"] = json!(false);
+                items.push(item);
+            }
+            Ok(Switch::LeftAlone(why)) => items.push(because("skipped", why)),
+            Ok(Switch::Silent(error)) | Err(error) => {
                 ok = false;
-                let running = match helpers.running(id).await {
+                let mut item = because("failed", error);
+                item["running"] = json!(match helpers.running(id).await {
+                    Ok(Some(p)) if p == *wanted => "current",
                     Ok(Some(p)) if p.go => "go",
                     Ok(Some(_)) => "rust",
                     Ok(None) => "none",
                     Err(_) => "unknown",
-                };
-                let mut item = left("failed", error);
-                item["running"] = json!(running);
+                });
                 items.push(item);
             }
         }
@@ -192,28 +221,37 @@ pub async fn refresh_helpers(helpers: &dyn Helpers, ids: &[String]) -> Value {
     json!({ "ok": ok, "items": items })
 }
 
-async fn switch(
-    helpers: &dyn Helpers,
-    id: &str,
-    wanted: &Program,
-) -> Result<Option<String>, String> {
+/// How a rebuild ended; `Err` = the new program is not running.
+enum Switch {
+    Forwards,
+    /// The new program runs but no check got an answer.
+    Silent(String),
+    LeftAlone(String),
+}
+
+async fn switch(helpers: &dyn Helpers, id: &str, wanted: &Program) -> Result<Switch, String> {
     if let Some(why) = helpers.rebuild(id).await? {
-        return Ok(Some(why));
+        return Ok(Switch::LeftAlone(why));
     }
     if helpers.running(id).await?.as_ref() != Some(wanted) {
-        return Err("the rebuilt helper is not running the new program".to_owned());
+        // The rebuild keeps a container whose label already names the new program, although
+        // Docker may have restarted it onto an older file since it was created.
+        helpers.restart(id).await?;
+        if helpers.running(id).await?.as_ref() != Some(wanted) {
+            return Err("the rebuilt helper is not running the new program".to_owned());
+        }
     }
     // A single SERVFAIL right after a start must not fail the whole upgrade.
     let deadline = tokio::time::Instant::now() + FORWARD_TIMEOUT;
     let mut last = "no answer".to_owned();
     loop {
         match tokio::time::timeout_at(deadline, helpers.forwards(id)).await {
-            Ok(Ok(())) => return Ok(None),
+            Ok(Ok(())) => return Ok(Switch::Forwards),
             Ok(Err(e)) => last = e,
-            Err(_) => return Err(last),
+            Err(_) => return Ok(Switch::Silent(last)),
         }
         if tokio::time::Instant::now() + RETRY_PAUSE >= deadline {
-            return Err(last);
+            return Ok(Switch::Silent(last));
         }
         tokio::time::sleep(RETRY_PAUSE).await;
     }
@@ -278,6 +316,9 @@ impl<'a> Helpers for ExitHelpers<'a> {
             self.exec.ensure_proxy(&row, config.as_ref()).await?;
             Ok(None)
         })
+    }
+    fn restart<'b>(&'b self, id: &'b str) -> BoxFut<'b, Result<(), String>> {
+        self.exec.restart_helper(id)
     }
 }
 
@@ -359,6 +400,9 @@ mod tests {
         fn rebuild<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<Option<String>, String>> {
             self.rebuilt.lock().push(id.to_owned());
             Box::pin(async { Ok(None) })
+        }
+        fn restart<'a>(&'a self, _id: &'a str) -> BoxFut<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
         }
     }
 

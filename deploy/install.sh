@@ -3004,8 +3004,8 @@ refresh_slot_services() {
   # The control-plane image carries the fresh slot payload. The running server
   # (the only process holding cluster links) syncs kernel/cli-node into local
   # slots, moves node slots onto a rebuilt slot image, then rebuilds this host's
-  # exit helpers that still run the Go kin-egress, one at a time (each drops its
-  # connections once). A helper that already runs Rust is not touched.
+  # exit helpers that run an older program (Go, or an earlier Rust build), one at a
+  # time (each drops its connections once). A helper already current is not touched.
   # A failed switch fails the refresh: reporting the upgrade done would hide an
   # exit that no longer forwards.
   local -a OPS

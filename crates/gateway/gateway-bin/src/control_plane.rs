@@ -1311,7 +1311,7 @@ impl ControlPlaneRuntime {
         if is_leader {
             rt.spawn_leader_activation_tasks(true);
             // A blue/green install has no post-upgrade `fleet-services` run; a colour that
-            // boots as leader (`bg-deploy.sh --restart`) switches its helpers here.
+            // boots as leader (`bg-deploy.sh --restart`) refreshes its helpers here.
             if rt.handover.bluegreen_enabled() {
                 rt.spawn_egress_refresh();
             }

@@ -7,7 +7,7 @@
 //! 2. wrap-cli sync: local slots take the new kernel / cli-node files, node slots move onto a
 //!    content-hashed image with the same payload
 //! 3. telemetry: publish the saved VM-native policy and await its acknowledgment
-//! 4. exit helpers still running the Go program are rebuilt one at a time
+//! 4. exit helpers running an older program are rebuilt one at a time
 //!
 //! `--reconcile` asks for the fleet reconcile instead of 2 to 4.
 
@@ -318,27 +318,37 @@ fn refresh_outcome(mut report: Value, kernels: Value) -> Done {
     }
 }
 
-/// Adds the exit-helper switch to the refresh: every helper left on Go is named, and a failed
+/// Adds the exit-helper refresh: every helper left on an older program is named, and a failed
 /// switch fails the upgrade.
 fn egress_outcome(mut done: Done, egress: Value) -> Done {
     if let Some(error) = egress["error"].as_str() {
         done.warnings
-            .push(format!("exit helper switch did not complete: {error}"));
+            .push(format!("exit helper refresh did not complete: {error}"));
     }
     for item in egress["items"].as_array().into_iter().flatten() {
         let id = item["proxy_id"].as_str().unwrap_or("-");
         let why = item["error"].as_str().unwrap_or("");
+        let old = match item["was"].as_str() {
+            Some("go") => "Go",
+            Some("rust") => "older Rust",
+            _ => "unidentified",
+        };
         done.warnings.push(match item["result"].as_str() {
+            Some("replaced") if item["forwarding"] == false => format!(
+                "exit helper {id} now runs the new program but did not forward before or after: {why}"
+            ),
             Some("replaced") => continue,
             Some("failed") => format!(
-                "exit helper {id} FAILED the switch from Go (now running: {}): {why}; check this \
-                 proxy, restarting its kin-cp-egress container clears a stuck helper",
+                "exit helper {id} FAILED the switch from the {old} program (now running: {}): {why}; \
+                 check this proxy, restarting its kin-cp-egress container clears a stuck helper",
                 item["running"].as_str().unwrap_or("unknown")
             ),
-            Some("not_attempted") => {
-                format!("exit helper {id} still runs Go: not attempted after the failure")
+            Some("not_attempted") => format!(
+                "exit helper {id} still runs the {old} program: not attempted after the failure"
+            ),
+            Some("skipped") => {
+                format!("exit helper {id} still runs the {old} program: not rebuilt, {why}")
             }
-            Some("skipped") => format!("exit helper {id} still runs Go: not rebuilt, {why}"),
             Some("kept_go") => format!(
                 "exit helper {id} still runs Go: KIN_EGRESS_ENGINE / KIN_EGRESS_BIN select the Go program"
             ),
