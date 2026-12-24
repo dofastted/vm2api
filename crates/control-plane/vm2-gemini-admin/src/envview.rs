@@ -52,6 +52,37 @@ mod tests {
     }
 
     #[test]
+    fn unbound_disabled_environment_still_checks_host_and_expected_ids() {
+        let mut opts = EnvViewInput::bare(&ViewDefaults, &ViewDefaults, 0);
+        opts.live_node = json!({
+            "schedulable": true,
+            "health_verdict": {"gemini": {"status": "reauth_required"}}
+        });
+        let mut env = json!({"id":"env-01", "auth_state":"disabled", "proxy_id":null});
+        let view = environment_view(&env, &opts).unwrap();
+        assert_eq!(view["auth_state"], "disabled");
+        assert_eq!(view["schedulable"], false);
+        assert_eq!(view["proxy_ready"], false);
+        for invalid in [
+            json!({"id":"env-01", "auth_state":"authorized", "proxy_id":null}),
+            json!({"id":"env-01", "auth_state":"authorized"}),
+            json!({"id":"bad id", "auth_state":"disabled", "proxy_id":null}),
+            json!({"id":"env-01", "auth_state":"unknown", "proxy_id":"px-1"}),
+            json!({"id":"env-01", "auth_state":"disabled", "proxy_id":"bad id"}),
+            json!({"id":"env-01", "auth_state":"disabled", "proxy_id":false}),
+        ] {
+            assert_eq!(
+                environment_view(&invalid, &opts),
+                Err(PanelError::protocol())
+            );
+        }
+        opts.proxy_id = Some("px-1");
+        assert_eq!(environment_view(&env, &opts), Err(PanelError::protocol()));
+        env["proxy_id"] = json!("px-2");
+        assert_eq!(environment_view(&env, &opts), Err(PanelError::protocol()));
+    }
+
+    #[test]
     fn lifetime_usage_prefers_current_lifecycle_then_archive_then_retained_logs() {
         let env = json!({"id": "env-01", "proxy_id": "proxy-01", "auth_state": "authorized"});
         let archive = [
@@ -759,24 +790,27 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
         .get("id")
         .and_then(Value::as_str)
         .filter(|s| valid_id(s));
-    let proxy_id = value
-        .get("proxy_id")
-        .and_then(Value::as_str)
-        .filter(|s| valid_id(s));
     let auth_state = value
         .get("auth_state")
         .and_then(Value::as_str)
         .filter(|s| STATES.contains(s));
-    let (Some(id), Some(proxy_id), Some(auth_state)) = (id, proxy_id, auth_state) else {
+    let (Some(id), Some(auth_state)) = (id, auth_state) else {
         return Err(PanelError::protocol());
     };
-    if o.id.is_some_and(|want| want != id) || o.proxy_id.is_some_and(|want| want != proxy_id) {
+    // A disabled environment can outlive its proxy binding.
+    let proxy_id = match value.get("proxy_id") {
+        Some(Value::String(s)) if valid_id(s) => Some(s.as_str()),
+        None | Some(Value::Null) if auth_state == "disabled" => None,
+        _ => return Err(PanelError::protocol()),
+    };
+    if o.id.is_some_and(|want| want != id) || o.proxy_id.is_some_and(|want| Some(want) != proxy_id)
+    {
         return Err(PanelError::protocol());
     }
     let owner = normalize_owner_id(o.owner_user_id.as_deref());
     let completion = o.scheduler.filter(|s| s.has_completion_evidence());
-    let proxy_url = match o.proxy_pool {
-        Some(pool) if o.with_proxy_ready || completion.is_some() => {
+    let proxy_url = match (o.proxy_pool, proxy_id) {
+        (Some(pool), Some(proxy_id)) if o.with_proxy_ready || completion.is_some() => {
             inventory_proxy_url(Some(pool), proxy_id, owner.as_deref())
         }
         _ => None,
@@ -1026,7 +1060,7 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
             sub_source.map_or(Value::Null, Value::from),
         );
     }
-    if o.with_proxy_ready && o.proxy_pool.is_some() {
+    if proxy_id.is_none() || (o.with_proxy_ready && o.proxy_pool.is_some()) {
         put(&mut m, "proxy_ready", proxy_url.is_some());
     }
     let name = f(pref, "display_name")
@@ -1040,7 +1074,7 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     put(
         &mut m,
         "auth_state",
-        if google_status == "reauth_required" {
+        if auth_state != "disabled" && google_status == "reauth_required" {
             "reauth_required"
         } else {
             auth_state
