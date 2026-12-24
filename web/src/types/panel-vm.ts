@@ -1345,34 +1345,6 @@ export type VmSeedSettings = {
   [key: string]: unknown
 }
 
-/**
- * `GET /api/panel/vms/:id/oauth/setup-token-session`
- *
- * 永远 200，用 `active` 区分有无会话 —— **没有 404 分支**，
- * 连 vm 是否存在都不校验。`active: false` 不是错误，只是「当前没有进行中的会话」。
- */
-export type SetupTokenSession = {
-  active?: boolean
-  vm_id?: string
-  session_id?: string
-  auth_url?: string
-  /** 毫秒 epoch，TTL 30 分钟。同一响应里没有秒级字段，不要 `* 1000`。 */
-  expires_at?: number
-  /**
-   * 恒为 `'claude_setup_token'`。
-   * ⚠️ **不可原样回传给 `generate-auth-url`** —— 那边的 `normalizeOauthFlavor`
-   * 不认这个值，会静默降级成 CAI PKCE 流程且不报错。回传要用 `'setup_token'`。
-   */
-  flavor?: string
-  source?: string
-  /** `code_fed` / `token_ready` / `error` + PTY 侧的中间态，后端不做枚举校验。 */
-  status?: string
-  /** 非 null 但 `active` 仍为 true 是合法状态：会话活着但上次喂码失败，可重试。 */
-  error?: string | null
-  /** 硬编码字面量 `true`，不携带信息 —— 不要拿它做分支判断。 */
-  retryable?: boolean
-}
-
 export type OfficialCcStatus = {
   status?: string
   step?: string
@@ -1400,14 +1372,6 @@ export type OfficialCcStatus = {
 
 export type DailySessionTierKey =
   'default' | 'pro' | 'max_5x' | 'max_20x' | 'team' | 'enterprise'
-
-export type DailySessionGateConfig = {
-  enabled: boolean
-  reset_timezone: string
-  tier_limits: Record<DailySessionTierKey, number>
-  /** New sessions per rolling 60 minutes per tier (0 = unlimited). */
-  hourly_tier_limits: Record<DailySessionTierKey, number>
-}
 
 export type VmDailySessionsView = {
   enabled: boolean
@@ -1484,8 +1448,6 @@ export type OpenAIQuotaPolicy = {
   max_rpm: number
   max_sessions: number
 }
-
-export type QuotaTierKey = 'default' | 'pro' | 'max'
 
 export type QuotaTierPolicy = {
   max_concurrency?: number

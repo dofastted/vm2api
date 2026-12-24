@@ -1,11 +1,9 @@
 import type { ProviderChainItem, UsageLogRow } from '@/types/panel-usage-logs'
 import { describe, expect, it } from 'vitest'
-import { ERROR_CLASS_TONE, errorClassTone } from '@/lib/log-tone'
+import { ERROR_CLASS_TONE } from '@/lib/log-tone'
 import {
-  queueWaitMs,
   chainTimings,
   cacheCostSplit,
-  cacheReadTokenClass,
   cacheReadTokenStyle,
   cacheReadTokenTier,
   cacheWriteSplit,
@@ -51,6 +49,10 @@ import {
   usageLogFiltersQuery,
   validateLogsSearch,
 } from './search'
+
+function queueWaitMs(chain: ProviderChainItem[]) {
+  return chainTimings(chain).queueWaitMs
+}
 
 function attempt(over: Partial<ProviderChainItem>): ProviderChainItem {
   return {
@@ -703,16 +705,6 @@ describe('in-flight log helpers and stable row key', () => {
 
   it('maps gateway_protocol error class to caution tone instead of bad fallback', () => {
     expect(ERROR_CLASS_TONE.gateway_protocol).toBe('caution')
-    expect(
-      errorClassTone({
-        error_class: 'gateway_protocol',
-        error_label: '协议不兼容',
-      })
-    ).toMatchObject({
-      key: 'gateway_protocol',
-      cls: 'caution',
-      label: '协议不兼容',
-    })
   })
 
   it('prefers vmCode in log display helpers, strips double gemini prefix, and classifies provider dots', () => {
@@ -899,7 +891,6 @@ describe('progressive cache-read token color scale', () => {
       const style = cacheReadTokenStyle(tokens)
       expect(style.tier).toBe(expectedTier)
       expect(style.label).toBe(expectedLabel)
-      expect(cacheReadTokenClass(tokens)).toBe(style.className)
     }
   )
 
@@ -920,12 +911,16 @@ describe('progressive cache-read token color scale', () => {
     for (const style of styles.slice(2)) {
       expect(style.className).toContain('dark:text-')
     }
-    expect(cacheReadTokenClass(400_000)).toContain('text-amber-600')
-    expect(cacheReadTokenClass(500_000)).toContain('text-orange-600')
-    expect(cacheReadTokenClass(750_000)).toContain('text-rose-600')
-    expect(cacheReadTokenClass(1_000_000)).toContain('bg-fuchsia-100/75')
-    expect(cacheReadTokenClass(2_000_000)).toContain('bg-purple-100/85')
-    expect(cacheReadTokenClass(2_000_000)).toContain('ring-1')
+    expect(cacheReadTokenStyle(400_000).className).toContain('text-amber-600')
+    expect(cacheReadTokenStyle(500_000).className).toContain('text-orange-600')
+    expect(cacheReadTokenStyle(750_000).className).toContain('text-rose-600')
+    expect(cacheReadTokenStyle(1_000_000).className).toContain(
+      'bg-fuchsia-100/75'
+    )
+    expect(cacheReadTokenStyle(2_000_000).className).toContain(
+      'bg-purple-100/85'
+    )
+    expect(cacheReadTokenStyle(2_000_000).className).toContain('ring-1')
   })
 })
 

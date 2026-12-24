@@ -3,7 +3,6 @@ import { describe, expect, it } from 'vitest'
 import {
   credentialLifecycleTooltip,
   formatLifecycleDuration,
-  isLeftoverUsageAccount,
   isLeftoverUsageRow,
   sumVmLifetimeUsage,
   usageAccountForVm,
@@ -93,7 +92,6 @@ describe('GPT vm-id usage rows are live when the slot has no uuid', () => {
 
   it('does not treat a GPT vm-id row as leftover', () => {
     expect(isLeftoverUsageRow(row, vm)).toBe(false)
-    expect(isLeftoverUsageAccount(row)).toBe(false)
   })
 
   it('joins the row so the VM page can show spend', () => {

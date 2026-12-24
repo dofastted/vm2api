@@ -436,11 +436,3 @@ export function applyLiveLogBatchWithMeta<TPageParam = UsageLogCursor | null>(
     ...(needsSnapshotReset ? { needsSnapshotReset: true } : {}),
   }
 }
-
-export function applyLiveLogBatch<TPageParam = UsageLogCursor | null>(
-  prev: InfiniteData<UsageLogsBatchResult, TPageParam> | undefined,
-  incoming: readonly UsageLogRow[],
-  options?: LiveMergeOptions
-): InfiniteData<UsageLogsBatchResult, TPageParam> | undefined {
-  return applyLiveLogBatchWithMeta(prev, incoming, options).data
-}
