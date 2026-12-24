@@ -27,6 +27,7 @@ pub const DEFAULT_CRAG_CANCEL_PATH: &str = "/internal/v1/cancel";
 pub const DEFAULT_CRAG_SPEC_RELOAD_PATH: &str = "/internal/v1/spec/reload";
 pub const DEFAULT_NATIVE_TOOLS_MODE: &str = "caller";
 pub const HEADER_KIN_INTERNAL_TOKEN: &str = "x-kin-internal-token";
+pub(crate) const HEADER_MAX_REQUEST_BYTES: &str = "x-kin-max-request-bytes";
 pub const HEADER_INTERNAL_TOKEN: &str = "x-internal-token";
 pub const HEADER_GATEWAY_REQUEST_ID: &str = "x-gateway-request-id";
 pub const HEADER_TENANT_ID: &str = "x-tenant-id";
@@ -1364,6 +1365,14 @@ impl CragUdsClient {
         if req.stream {
             http_req_builder = http_req_builder.header(TE, "trailers");
         }
+        // The kernel needs the live limit before reading the JSON policy envelope.
+        if let Some(limit) = self
+            .fleet_store
+            .routing()
+            .kernel_request_limit(payload.len())
+        {
+            http_req_builder = http_req_builder.header(HEADER_MAX_REQUEST_BYTES, limit);
+        }
         if let Some(gw_id) = req.gateway_request_id.as_deref().filter(|s| !s.is_empty()) {
             if let Ok(val) = HeaderValue::from_str(gw_id) {
                 http_req_builder = http_req_builder
@@ -1925,7 +1934,10 @@ mod tests {
         struct DummyFleet(Arc<str>);
         impl FleetSnapshotStore for DummyFleet {
             fn routing(&self) -> Arc<RoutingSnapshot> {
-                Arc::new(RoutingSnapshot::default())
+                Arc::new(RoutingSnapshot {
+                    raw: serde_json::json!({"failover":{"max_request_mib":128}}),
+                    ..Default::default()
+                })
             }
             fn get_vm(&self, _vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
                 None
@@ -1991,7 +2003,8 @@ mod tests {
                     hits.fetch_add(1, Ordering::SeqCst);
                     let _ = tls.write_all(b"OK\n").await;
                     let _ = tls.flush().await;
-                    let svc = service_fn(|_req: Request<Incoming>| async move {
+                    let svc = service_fn(|req: Request<Incoming>| async move {
+                        assert_eq!(req.headers()[HEADER_MAX_REQUEST_BYTES], "134217728");
                         Ok::<_, Infallible>(
                             Response::builder()
                                 .status(StatusCode::OK)
