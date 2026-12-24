@@ -15,6 +15,8 @@ const HISTORY: usize = 3;
 pub const BAN_SUSPECT_QUARANTINE_MS: u64 = 300_000;
 pub const BAN_SUSPECT_CONFIRM_WINDOW_MS: u64 = 1_800_000;
 pub const LONG_LIVED_CAPACITY_THRESHOLD_MS: u64 = 60_000;
+pub const CONSECUTIVE_403_STRIKE_THRESHOLD: u8 = 3;
+pub const CONSECUTIVE_403_STRIKE_WINDOW_MS: u64 = 600_000;
 
 #[derive(Clone, Copy)]
 enum Effect {
@@ -125,6 +127,7 @@ fn strike_progress(entry: &Entry) -> Option<StrikeProgress> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HealthState {
     last_test: Option<GeminiModelTest>,
+    auth_403_strikes: Vec<u64>,
     channel: Channel,
     entries: BTreeMap<(Axis, Scope), Entry>,
     operator_pause: Option<OperatorPause>,
@@ -135,6 +138,7 @@ impl HealthState {
         Self {
             channel,
             last_test: None,
+            auth_403_strikes: Vec::new(),
             entries: BTreeMap::new(),
             operator_pause: None,
         }
@@ -142,6 +146,21 @@ impl HealthState {
 
     pub fn channel(&self) -> Channel {
         self.channel
+    }
+
+    pub fn reset_403_strikes(&mut self, observed_at_ms: u64) {
+        self.auth_403_strikes.retain(|&ts| ts > observed_at_ms);
+    }
+
+    pub fn requires_403_reauth(&self) -> bool {
+        self.entries
+            .get(&(Axis::Credential, Scope::Account))
+            .is_some_and(|entry| {
+                entry.current.code == Reauth
+                    && entry.current.source == Source::Inference
+                    && entry.http_status == Some(403)
+                    && entry.message.as_deref() == Some("upstream_403")
+            })
     }
 
     pub fn operator_pause(&self) -> Option<OperatorPause> {
@@ -243,6 +262,12 @@ fn can_replace(
     }
 }
 
+fn auth_403_strike(signal: &Signal) -> bool {
+    signal.code == AuthRejected
+        && signal.http_status == Some(403)
+        && signal.strike_threshold == Some(CONSECUTIVE_403_STRIKE_THRESHOLD)
+}
+
 pub fn apply(mut state: HealthState, observation: Observation, now_ms: u64) -> Transition {
     let mut events = Vec::new();
     if state.channel != observation.channel
@@ -257,6 +282,7 @@ pub fn apply(mut state: HealthState, observation: Observation, now_ms: u64) -> T
     let source = observation.source;
     if state.channel == Channel::GeminiHost
         && source != Source::ModelTest
+        && source != Source::Inference
         && !(source == Source::Refresh
             && observation
                 .signals
@@ -275,6 +301,19 @@ pub fn apply(mut state: HealthState, observation: Observation, now_ms: u64) -> T
         return Transition { state, events };
     }
     for signal in observation.signals {
+        // A repeated model-test 200 in the same millisecond is still a success.
+        if source == Source::ModelTest && signal.code == CredentialValidated {
+            state.reset_403_strikes(observed_at_ms);
+        }
+        if state.channel == Channel::GeminiHost && source == Source::Inference {
+            // A business success resets the streak but cannot validate a host credential.
+            if signal.code == InferenceSucceeded {
+                state.reset_403_strikes(observed_at_ms);
+            }
+            if !auth_403_strike(&signal) {
+                continue;
+            }
+        }
         // A local binding check can only clear the missing binding it retried.
         if state.channel == Channel::GeminiHost
             && source == Source::Refresh
@@ -315,6 +354,7 @@ pub fn apply(mut state: HealthState, observation: Observation, now_ms: u64) -> T
             continue;
         }
         if signal.code == InferenceSucceeded {
+            state.reset_403_strikes(observed_at_ms);
             accept(
                 &mut state,
                 Signal::account(PathRestored),
@@ -410,7 +450,14 @@ pub fn reset_for_new_credential(
 /// Explicit operator unban clearing `AccountBanned` or `BanSuspected` (ordinary inference/refresh cannot).
 pub fn manual_unban(mut state: HealthState, observed_at_ms: u64, now_ms: u64) -> Transition {
     let mut events = Vec::new();
-    if state.channel == Channel::GeminiHost || observed_at_ms > now_ms || now_ms > MAX_WIRE_MS {
+    if observed_at_ms > now_ms || now_ms > MAX_WIRE_MS {
+        return Transition { state, events };
+    }
+    state.reset_403_strikes(observed_at_ms);
+    if state.requires_403_reauth() {
+        return clear_recoverable(state, true, observed_at_ms, now_ms);
+    }
+    if state.channel == Channel::GeminiHost {
         return Transition { state, events };
     }
     let key = (Axis::Credential, Scope::Account);
@@ -468,18 +515,45 @@ pub fn clear_recoverable(
     now_ms: u64,
 ) -> Transition {
     let mut events = Vec::new();
-    if state.channel == Channel::GeminiHost || observed_at_ms > now_ms || now_ms > MAX_WIRE_MS {
+    if observed_at_ms > now_ms || now_ms > MAX_WIRE_MS {
+        return Transition { state, events };
+    }
+    state.reset_403_strikes(observed_at_ms);
+    let key = (Axis::Credential, Scope::Account);
+    if state.channel == Channel::GeminiHost {
+        if state.requires_403_reauth()
+            && state
+                .entries
+                .get(&key)
+                .is_some_and(|e| e.current.observed_at_ms <= observed_at_ms)
+            && let Some(held) = state.entries.remove(&key)
+        {
+            // Preserve the last pinned validation even if a quota-group probe came later.
+            if let Some(test) = held
+                .history
+                .iter()
+                .rev()
+                .find(|e| e.source == Source::ModelTest && e.code == CredentialValidated)
+            {
+                accept(
+                    &mut state,
+                    Signal::account(CredentialValidated),
+                    Source::ModelTest,
+                    test.observed_at_ms,
+                    &mut events,
+                );
+            }
+        }
         return Transition { state, events };
     }
     state
         .entries
         .retain(|(axis, _), _| *axis != Axis::Capacity && *axis != Axis::Path);
-    let key = (Axis::Credential, Scope::Account);
     if let Some(held) = state.entries.get(&key) {
         let should_clear = match held.current.code {
             AuthRejected | BanSuspected => true,
             Reauth
-                if state.channel == Channel::GeminiNative
+                if (state.channel == Channel::GeminiNative || state.requires_403_reauth())
                     && held.current.source == Source::Inference =>
             {
                 true
@@ -527,11 +601,42 @@ pub fn can_accept_control_plane_enable(state: &HealthState, now_ms: u64) -> bool
 
 fn accept(
     state: &mut HealthState,
-    signal: Signal,
+    mut signal: Signal,
     source: Source,
     observed_at_ms: u64,
     events: &mut Vec<Accepted>,
 ) {
+    let permission_denial = source == Source::Inference
+        && state.channel.platform() != Platform::Codex
+        && auth_403_strike(&signal);
+    if permission_denial {
+        if state
+            .entries
+            .get(&(Axis::Credential, Scope::Account))
+            .is_some_and(|held| {
+                held.current.observed_at_ms > observed_at_ms
+                    || matches!(
+                        effect(held.current.code),
+                        Some(
+                            Effect::Action(_)
+                                | Effect::Banned
+                                | Effect::Revoked
+                                | Effect::SuspectedBan
+                        )
+                    )
+            })
+        {
+            return;
+        }
+        let cutoff = observed_at_ms.saturating_sub(CONSECUTIVE_403_STRIKE_WINDOW_MS);
+        state.auth_403_strikes.retain(|&ts| ts >= cutoff);
+        state.auth_403_strikes.push(observed_at_ms);
+        if state.auth_403_strikes.len() < usize::from(CONSECUTIVE_403_STRIKE_THRESHOLD) {
+            return;
+        }
+        signal.code = Reauth;
+        signal.message = Some("upstream_403".into());
+    }
     let Some(effect) = effect(signal.code) else {
         return;
     };
@@ -550,7 +655,8 @@ fn accept(
         observed_at_ms,
     };
     // An in-flight success may clear a passive latch, never an explicit rejection.
-    if state.channel == Channel::GeminiNative
+    if (state.channel == Channel::GeminiNative || state.requires_403_reauth())
+        && source != Source::ModelTest
         && matches!(signal.code, InferenceSucceeded | CredentialValidated)
         && state.entries.get(&key).is_some_and(|entry| {
             entry.current.code == Reauth && entry.current.source == Source::Inference
@@ -558,14 +664,18 @@ fn accept(
     {
         return;
     }
-    if state
-        .entries
-        .get(&key)
-        .is_some_and(|entry| !can_replace(entry, evidence, effect, strike_based))
+    if !permission_denial
+        && state
+            .entries
+            .get(&key)
+            .is_some_and(|entry| !can_replace(entry, evidence, effect, strike_based))
     {
         return;
     }
 
+    if matches!(signal.code, CredentialValidated | CredentialReplaced) {
+        state.reset_403_strikes(observed_at_ms);
+    }
     let cleaned_message = sanitize_message(signal.message);
     if source == Source::ModelTest
         && let (Some(model), Some(http_status)) = (signal.model, signal.http_status)
@@ -787,9 +897,15 @@ fn accept(
     entry.http_status = signal.http_status;
     entry.message = cleaned_message;
     entry.action_url = signal.action_url;
-    entry.strike_timestamps_ms.clear();
-    entry.strike_threshold = 0;
-    entry.strike_window_ms = 0;
+    if permission_denial {
+        entry.strike_timestamps_ms = std::mem::take(&mut state.auth_403_strikes);
+        entry.strike_threshold = CONSECUTIVE_403_STRIKE_THRESHOLD;
+        entry.strike_window_ms = CONSECUTIVE_403_STRIKE_WINDOW_MS;
+    } else {
+        entry.strike_timestamps_ms.clear();
+        entry.strike_threshold = 0;
+        entry.strike_window_ms = 0;
+    }
     push_history(&mut entry.history, evidence);
     events.push(Accepted {
         axis,
@@ -874,6 +990,10 @@ pub fn hydrate_from_persisted(
         }
         if channel == Channel::GeminiHost {
             if slot.source != Source::ModelTest
+                && !(slot.source == Source::Inference
+                    && slot.code == Reauth
+                    && slot.http_status == Some(403)
+                    && slot.message.as_deref() == Some("upstream_403"))
                 && !(slot.source == Source::Refresh
                     && slot.code == Reauth
                     && matches!(

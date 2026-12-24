@@ -647,6 +647,12 @@ impl CredentialHealthTracker {
         outcome
     }
 
+    pub(crate) fn reset_host_403_strikes(&self, key: &NodeKey, now: u64) {
+        if let Some(mut state) = self.states.get_mut(key) {
+            state.reset_403_strikes(now);
+        }
+    }
+
     pub fn observe_inference_success(
         &self,
         node_type: NodeType,
@@ -960,14 +966,20 @@ impl CredentialHealthTracker {
             });
         let tr = apply(prev, observation, now_ms);
         let accepted = tr.events.len().max(usize::from(confirmed));
-        let entered_quarantine = tr.events.iter().any(|ev| {
-            matches!(
-                ev.evidence.code,
-                ReasonCode::AccountBanned
-                    | ReasonCode::CredentialRevoked
-                    | ReasonCode::BanSuspected
-            )
-        });
+        let permission_lock = tr.state.requires_403_reauth()
+            && tr
+                .events
+                .iter()
+                .any(|ev| ev.evidence.code == ReasonCode::Reauth);
+        let entered_quarantine = permission_lock
+            || tr.events.iter().any(|ev| {
+                matches!(
+                    ev.evidence.code,
+                    ReasonCode::AccountBanned
+                        | ReasonCode::CredentialRevoked
+                        | ReasonCode::BanSuspected
+                )
+            });
         let total_nodes = cfg
             .nodes
             .iter()
@@ -978,13 +990,22 @@ impl CredentialHealthTracker {
             let mut b = self.breaker.lock();
             if entered_quarantine {
                 b.record_incident(platform, node_key.as_str(), now_ms, total_nodes)
+                    || permission_lock
+                        && cfg.pools.iter().filter(|p| p.enabled).any(|p| {
+                            let members = p
+                                .members
+                                .iter()
+                                .filter(|m| m.enabled && m.node_type == node_type)
+                                .map(|m| m.node_key.as_str());
+                            b.protect_pool(platform, node_key.as_str(), members, now_ms)
+                        })
             } else {
                 b.is_tripped(platform)
             }
         };
         let mode = cfg.credential_health.mode_for_node_type(node_type);
-        if channel != Channel::GeminiHost
-            && mode == CredentialHealthMode::Enforce
+        if (channel == Channel::GeminiHost && permission_lock
+            || channel != Channel::GeminiHost && mode == CredentialHealthMode::Enforce)
             && entered_quarantine
             && breaker_tripped
         {
@@ -1238,7 +1259,9 @@ fn slot_to_dto(
         observed_at_ms: slot.observed_at_ms,
         until_ms: slot.until_ms,
         confirm_deadline_ms: slot.confirm_deadline_ms,
-        history_json: if node_type == NodeType::GeminiEnv {
+        history_json: if node_type == NodeType::GeminiEnv
+            || (slot.code == ReasonCode::Reauth && slot.http_status == Some(403))
+        {
             serde_json::json!({"credential_generation":generation,"last_test":slot.last_test,"history":slot.history,"message":slot.message,"action_url":slot.action_url,"http_status":slot.http_status}).to_string()
         } else {
             serde_json::to_string(&slot.history).unwrap_or_else(|_| "[]".to_owned())
@@ -1581,6 +1604,58 @@ mod tests {
             },
         );
         assert!(engine.live_snapshot().nodes[0].schedulable);
+    }
+
+    #[tokio::test]
+    async fn claude_permission_403_requires_reauth_after_restart_until_unrest() {
+        let clock = Arc::new(ManualClock::new(10_000));
+        let boot = || {
+            setup_engine(
+                clock.clone(),
+                CredentialHealthPolicy::default(),
+                vec![test_node("vm1", NodeType::ClaudeVm, Provider::Anthropic)],
+            )
+        };
+        let engine = boot();
+        for i in 0..3 {
+            assert!(engine.live_snapshot().nodes[0].schedulable);
+            let acq = engine
+                .acquire(acq_req(&format!("denied-{i}")))
+                .await
+                .unwrap();
+            engine.release(ReleaseRequest {
+                lease_id: acq.lease_id,
+                outcome: ReleaseOutcome::Error,
+                http_status: Some(403),
+                error_class: Some(ErrorClass::AuthError),
+                error_signature: Some("permission_error".into()),
+                error_message: Some("Forbidden".into()),
+                ..Default::default()
+            });
+            clock.advance_ms(90_000);
+        }
+        assert!(!engine.live_snapshot().nodes[0].schedulable);
+        let batch = engine.drain_persistence(DrainRequest::default()).unwrap();
+        let restored = boot();
+        restored.hydrate_credential_health_states(&batch.credential_health_upserts);
+        assert_eq!(
+            restored.live_snapshot().nodes[0]
+                .unschedulable_reason
+                .as_deref(),
+            Some("reauth_required")
+        );
+        restored.unrest(UnrestRequest {
+            node_key: "claude_vm:vm1".into(),
+            ..Default::default()
+        });
+        assert!(restored.live_snapshot().nodes[0].schedulable);
+        assert!(
+            !restored
+                .drain_persistence(DrainRequest::default())
+                .unwrap()
+                .credential_health_deletes
+                .is_empty()
+        );
     }
 
     #[tokio::test]

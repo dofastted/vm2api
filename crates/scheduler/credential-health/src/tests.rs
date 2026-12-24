@@ -974,3 +974,287 @@ fn clear_recoverable_clears_transient_and_keeps_ban_unless_requested() {
         CredentialState::Valid
     );
 }
+
+#[test]
+fn consecutive_non_edge_upstream_403_escalates_on_third_hit_and_resets_on_success() {
+    // Test Claude, GeminiNative, and GeminiHost
+    for channel in [
+        Channel::ClaudeNode,
+        Channel::GeminiNative,
+        Channel::GeminiHost,
+    ] {
+        let mut st = if channel == Channel::GeminiHost {
+            apply(
+                HealthState::new(channel),
+                gemini::observe(
+                    Origin {
+                        channel,
+                        source: Source::ModelTest,
+                        observed_at_ms: 100,
+                    },
+                    &serde_json::from_value(json!({"http_status": 200, "model": "gemini-2.5-pro"}))
+                        .unwrap(),
+                ),
+                100,
+            )
+            .state
+        } else {
+            HealthState::new(channel)
+        };
+
+        let obs_403 = |at: u64, edge: bool, code: &str| {
+            let origin = Origin {
+                channel,
+                source: Source::Inference,
+                observed_at_ms: at,
+            };
+            let http = adapters::HttpEvidence {
+                http_status: Some(403),
+                error_code: Some(code.into()),
+                html_or_edge_403: edge,
+                ..Default::default()
+            };
+            match channel.platform() {
+                Platform::Claude => claude::observe(
+                    origin,
+                    &claude::Evidence {
+                        http,
+                        quota_headers: vec![],
+                    },
+                ),
+                Platform::Gemini => gemini::observe(
+                    origin,
+                    &gemini::Evidence {
+                        http,
+                        model: None,
+                        eligibility: None,
+                        upstream_reason: None,
+                        validation_url: None,
+                        appeal_url: None,
+                    },
+                ),
+                Platform::Codex => unreachable!(),
+            }
+        };
+
+        let obs_ok = |at: u64| Observation {
+            channel,
+            source: Source::Inference,
+            observed_at_ms: at,
+            signals: vec![Signal::account(InferenceSucceeded)],
+        };
+
+        // Edge 403 must never count toward 403 strikes
+        for i in 0..4u64 {
+            let at = 1_000 + i * 1_000;
+            st = apply(st, obs_403(at, true, "upstream_403"), at).state;
+            assert!(
+                !verdict(&st, at).quarantined,
+                "channel={channel:?} edge={i}"
+            );
+        }
+
+        // 2 consecutive non-edge 403 hits -> NOT quarantined
+        st = apply(st, obs_403(10_000, false, "upstream_403"), 10_000).state;
+        assert!(
+            !verdict(&st, 10_000).quarantined,
+            "channel={channel:?} hit 1"
+        );
+        st = apply(st, obs_403(20_000, false, "permission_denied"), 20_000).state;
+        assert!(
+            !verdict(&st, 20_000).quarantined,
+            "channel={channel:?} hit 2"
+        );
+
+        // InferenceSucceeded resets the counter
+        st = apply(st, obs_ok(25_000), 25_000).state;
+        assert!(!verdict(&st, 25_000).quarantined);
+
+        // Next 2 hits after reset -> still NOT quarantined
+        st = apply(st, obs_403(30_000, false, "upstream_403"), 30_000).state;
+        st = apply(st, obs_403(40_000, false, "upstream_403"), 40_000).state;
+        assert!(
+            !verdict(&st, 40_000).quarantined,
+            "channel={channel:?} post-reset hit 2"
+        );
+
+        // 3rd hit OUTSIDE 10-minute window (from hit 1 at 30_000) prunes hit 1 -> still 2 hits, no quarantine
+        let outside = 30_000 + CONSECUTIVE_403_STRIKE_WINDOW_MS + 1;
+        st = apply(st, obs_403(outside, false, "upstream_403"), outside).state;
+        assert!(
+            !verdict(&st, outside).quarantined,
+            "channel={channel:?} pruned hit outside 10m"
+        );
+
+        // 3rd hit WITHIN 10-minute window -> escalates to NeedsUserAction (Reauth), quarantined & persisted!
+        let escalate_at = outside + 1_000;
+        st = apply(st, obs_403(escalate_at, false, "upstream_403"), escalate_at).state;
+        let v = verdict(&st, escalate_at);
+        assert!(
+            v.quarantined,
+            "channel={channel:?} must quarantine on 3rd hit"
+        );
+        assert_eq!(
+            v.credential,
+            CredentialState::NeedsUserAction {
+                action: UserAction::Reauth
+            }
+        );
+        let slots = export_long_lived_slots(&st, escalate_at);
+        assert!(
+            slots.iter().any(|s| s.code == Reauth),
+            "channel={channel:?} escalated Reauth must be persisted"
+        );
+    }
+}
+
+#[test]
+fn upstream_403_empty_never_triggers_three_strike_reauth() {
+    for channel in [
+        Channel::ClaudeNode,
+        Channel::GeminiNative,
+        Channel::GeminiHost,
+    ] {
+        let mut st = if channel == Channel::GeminiHost {
+            apply(
+                HealthState::new(channel),
+                gemini::observe(
+                    Origin {
+                        channel,
+                        source: Source::ModelTest,
+                        observed_at_ms: 100,
+                    },
+                    &serde_json::from_value(json!({"http_status": 200, "model": "gemini-2.5-pro"}))
+                        .unwrap(),
+                ),
+                100,
+            )
+            .state
+        } else {
+            HealthState::new(channel)
+        };
+
+        for i in 0..5u64 {
+            let at = 1_000 + i * 1_000;
+            let origin = Origin {
+                channel,
+                source: Source::Inference,
+                observed_at_ms: at,
+            };
+            let http = adapters::HttpEvidence {
+                http_status: Some(403),
+                error_code: Some("upstream_403_empty".into()),
+                ..Default::default()
+            };
+            let obs = match channel.platform() {
+                Platform::Claude => claude::observe(
+                    origin,
+                    &claude::Evidence {
+                        http,
+                        quota_headers: vec![],
+                    },
+                ),
+                Platform::Gemini => gemini::observe(
+                    origin,
+                    &gemini::Evidence {
+                        http,
+                        model: None,
+                        eligibility: None,
+                        upstream_reason: None,
+                        validation_url: None,
+                        appeal_url: None,
+                    },
+                ),
+                Platform::Codex => unreachable!(),
+            };
+            st = apply(st, obs, at).state;
+            assert!(
+                !verdict(&st, at).quarantined,
+                "channel={channel:?} upstream_403_empty hit {i} must never quarantine"
+            );
+        }
+    }
+}
+
+#[test]
+fn auth_403_strikes_preserved_across_capacity_and_path_signals() {
+    for channel in [Channel::ClaudeNode, Channel::GeminiNative] {
+        let mut st = HealthState::new(channel);
+        let obs_403 = |at: u64| {
+            let origin = Origin {
+                channel,
+                source: Source::Inference,
+                observed_at_ms: at,
+            };
+            let http = adapters::HttpEvidence {
+                http_status: Some(403),
+                error_code: Some("upstream_403".into()),
+                ..Default::default()
+            };
+            match channel.platform() {
+                Platform::Claude => claude::observe(
+                    origin,
+                    &claude::Evidence {
+                        http,
+                        quota_headers: vec![],
+                    },
+                ),
+                Platform::Gemini => gemini::observe(
+                    origin,
+                    &gemini::Evidence {
+                        http,
+                        model: None,
+                        eligibility: None,
+                        upstream_reason: None,
+                        validation_url: None,
+                        appeal_url: None,
+                    },
+                ),
+                Platform::Codex => unreachable!(),
+            }
+        };
+
+        // 2 non-edge 403 strikes
+        st = apply(st, obs_403(1_000), 1_000).state;
+        st = apply(st, obs_403(2_000), 2_000).state;
+        assert!(!verdict(&st, 2_000).quarantined);
+
+        // Interleaved Axis::Capacity (429, 529) and Axis::Path (Timeout, Transport) must NOT clear strikes
+        for (idx, sig) in [
+            Signal::scoped(RateLimited, Scope::Account, Some(5_000)),
+            Signal::scoped(Overloaded, Scope::Account, Some(6_000)),
+            Signal::account(Timeout),
+            Signal::account(Transport),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = 3_000 + idx as u64 * 100;
+            st = apply(
+                st,
+                Observation {
+                    channel,
+                    source: Source::Inference,
+                    observed_at_ms: at,
+                    signals: vec![sig],
+                },
+                at,
+            )
+            .state;
+        }
+
+        // 3rd non-edge 403 must still escalate to Reauth!
+        st = apply(st, obs_403(4_000), 4_000).state;
+        let v = verdict(&st, 4_000);
+        assert!(
+            v.quarantined,
+            "channel={channel:?} 3rd 403 after 429/529/timeout must still escalate"
+        );
+        assert_eq!(
+            v.credential,
+            CredentialState::NeedsUserAction {
+                action: UserAction::Reauth
+            }
+        );
+    }
+}

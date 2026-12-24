@@ -13,6 +13,7 @@ use crate::node_state::{
 };
 use crate::snapshot::IndexedSnapshot;
 use compact_str::CompactString;
+pub use credential_health::adapters::is_permission_code;
 use dashmap::DashMap;
 use scheduler_proto::{
     ErrorClass, FailureReport, LeaseId, NodeKey, NodePenaltyDto, NodeType, PenaltyDeleteKeyDto,
@@ -1936,6 +1937,20 @@ fn is_account_model_unsupported_failure(f: &FailureReport) -> bool {
             .any(is_account_model_unsupported_text)
 }
 
+pub(crate) fn is_permission_403(node_type: NodeType, f: &FailureReport) -> bool {
+    f.http_status == 403
+        && !f.html_or_edge_403
+        && !f.wording_only_ban
+        && matches!(node_type, NodeType::ClaudeVm | NodeType::GeminiEnv)
+        && matches!(
+            infer_error_class(f),
+            ErrorClass::Client4xx | ErrorClass::AuthError
+        )
+        && (f.error_signature.as_deref().is_some_and(is_permission_code)
+            || node_type == NodeType::GeminiEnv
+                && f.upstream_reason.as_deref().is_some_and(is_permission_code))
+}
+
 /// Failures attributed to the request instead of the node (see [`is_request_fault`] and
 /// [`is_first_byte_timeout`]).
 ///
@@ -1944,6 +1959,18 @@ fn is_account_model_unsupported_failure(f: &FailureReport) -> bool {
 /// node/model-scoped and [`apply_failure`] cools that model on that node. The wording is
 /// Codex-specific, so it is only honoured for `NodeType::CodexVm`.
 pub fn is_request_scoped_failure(node_type: NodeType, f: &FailureReport) -> bool {
+    if is_permission_403(node_type, f)
+        && [
+            f.error_message.as_deref(),
+            f.upstream_reason.as_deref(),
+            f.error_signature.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(credential_health::adapters::request_scoped_403)
+    {
+        return true;
+    }
     if gemini_environment_conflict(node_type, f) {
         return false;
     }

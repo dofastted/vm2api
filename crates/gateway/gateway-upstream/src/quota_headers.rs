@@ -1056,6 +1056,19 @@ pub(crate) fn is_proxy_edge_403(text_lower: &str) -> bool {
     is_edge_challenge(text_lower) || text_lower.contains("proxy") || text_lower.contains("captcha")
 }
 
+/// Keep a structured permission code when the public classifier uses a broader
+/// error label. The scheduler counts it exactly once, on lease release.
+pub(crate) fn permission_403_code(body: &str) -> Option<CompactString> {
+    let value = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let root = value.get(0).unwrap_or(&value);
+    let error = root.get("error").unwrap_or(root);
+    let code = error["code"]
+        .as_str()
+        .or_else(|| error["status"].as_str())
+        .or_else(|| error["type"].as_str())?;
+    scheduler_core::health::is_permission_code(code).then(|| code.to_ascii_lowercase().into())
+}
+
 fn is_edge_challenge(text_lower: &str) -> bool {
     text_lower.contains("<html")
         || text_lower.contains("<!doctype")
@@ -2830,6 +2843,15 @@ pub(crate) fn apply_response_at(
     });
     if suppress_wording_ban_lock || engine.uses_gemini_model_test(&node_key) {
         auth_dead_reason = None;
+    } else if status == StatusCode::FORBIDDEN
+        && node_key.starts_with("claude_vm:")
+        && mode == scheduler_proto::CredentialHealthMode::Enforce
+        && body_snippet.and_then(permission_403_code).is_some()
+    {
+        let class = classify_upstream_http_response(status, headers, body_snippet, now_ms);
+        if class.reason == "auth_dead" && class.error_class == ErrorClass::AuthError {
+            auth_dead_reason = None;
+        }
     } else if status == StatusCode::FORBIDDEN && node_key.starts_with("gemini_env:") {
         // Passive telemetry precedes the release report. Use the same specific
         // evidence here so that the first observation cannot install a reauth lock.
@@ -3304,6 +3326,32 @@ mod tests {
             0,
         );
         assert!(!generic_409.retryable);
+    }
+
+    #[test]
+    fn permission_403_keeps_wire_evidence_and_skips_passive_claude_lock() {
+        let engine = SchedulerEngine::new(scheduler_core::EngineOptions::default());
+        let body = r#"{"error":{"type":"permission_error","message":"Forbidden"}}"#;
+        assert_eq!(
+            permission_403_code(body).as_deref(),
+            Some("permission_error")
+        );
+        assert_eq!(
+            permission_403_code(r#"[{"error":{"code":403,"status":"PERMISSION_DENIED"}}]"#)
+                .as_deref(),
+            Some("permission_denied")
+        );
+        assert!(permission_403_code("<html>permission_error</html>").is_none());
+        assert!(
+            apply_upstream_response_telemetry(
+                &engine,
+                "claude_vm:a".into(),
+                StatusCode::FORBIDDEN,
+                &HeaderMap::new(),
+                Some(body)
+            )
+            .is_none()
+        );
     }
 
     #[test]

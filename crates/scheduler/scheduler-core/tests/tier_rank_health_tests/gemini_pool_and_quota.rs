@@ -567,6 +567,139 @@ fn model_result(engine: &SchedulerEngine, status: u16, reason: &str) {
     });
 }
 
+async fn permission_denial(eng: &SchedulerEngine, id: &str, class: ErrorClass, message: &str) {
+    let mut req = gemini_health_req(id);
+    req.no_queue = true;
+    let lease = eng.acquire(req).await.unwrap();
+    eng.release(ReleaseRequest {
+        lease_id: lease.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(403),
+        error_class: Some(class),
+        error_signature: Some("permission_denied".into()),
+        error_message: Some(message.into()),
+        ..Default::default()
+    });
+}
+
+#[tokio::test]
+async fn request_scoped_403_never_counts_as_an_account_strike() {
+    let eng = gemini_host();
+    model_result(&eng, 200, "");
+    for (id, class, message) in [
+        (
+            "model",
+            ErrorClass::AuthError,
+            "Your account is not allowed to use this model.",
+        ),
+        (
+            "param",
+            ErrorClass::Client4xx,
+            "Parameter max_tokens is not allowed",
+        ),
+        ("protocol", ErrorClass::RequestProtocol, "Forbidden"),
+        ("policy", ErrorClass::Refusal, "Forbidden"),
+    ] {
+        permission_denial(&eng, id, class, message).await;
+    }
+    for id in ["first", "second"] {
+        permission_denial(&eng, id, ErrorClass::AuthError, "Forbidden").await;
+    }
+    assert!(eng.live_snapshot().nodes[0].schedulable);
+}
+
+#[tokio::test]
+async fn gemini_host_third_403_survives_restart_and_recovers_on_retest() {
+    let eng = gemini_host();
+    model_result(&eng, 200, "");
+    permission_denial(&eng, "before", ErrorClass::AuthError, "Forbidden").await;
+    let ok = eng.acquire(gemini_health_req("success")).await.unwrap();
+    eng.commit(CommitRequest {
+        lease_id: ok.lease_id.clone(),
+    });
+    release_ok(&eng, &ok.lease_id);
+    for id in ["first", "second", "third"] {
+        assert!(eng.live_snapshot().nodes[0].schedulable);
+        permission_denial(&eng, id, ErrorClass::Client4xx, "Forbidden").await;
+    }
+    let live = eng.live_snapshot();
+    assert!(!live.nodes[0].schedulable);
+    assert_eq!(
+        live.nodes[0].unschedulable_reason.as_deref(),
+        Some("reauth_required")
+    );
+    let batch = eng.drain_persistence(DrainRequest::default()).unwrap();
+    let restored = gemini_host();
+    restored.hydrate_credential_health_states(&batch.credential_health_upserts);
+    assert!(!restored.live_snapshot().nodes[0].schedulable);
+    let mut blocked = gemini_health_req("blocked");
+    blocked.no_queue = true;
+    assert!(restored.acquire(blocked).await.is_err());
+    model_result(&restored, 200, "");
+    let next = restored
+        .acquire(gemini_health_req("recovered"))
+        .await
+        .unwrap();
+    release_ok(&restored, &next.lease_id);
+    eng.unrest(UnrestRequest {
+        node_key: "gemini_env:a".into(),
+        clear_ban: true,
+        ..Default::default()
+    });
+    assert!(eng.live_snapshot().nodes[0].schedulable);
+}
+
+#[tokio::test]
+async fn gemini_host_fleet_breaker_limits_403_quarantine() {
+    for ids in [&["a", "b"][..], &["a", "b", "c", "d", "e", "f", "g"]] {
+        let mut config = gemini_health_pool(ids).config_snapshot().raw.clone();
+        for node in &config.nodes {
+            config
+                .gemini_turn_bindings
+                .insert(node.node_key.clone(), GeminiTurnBinding::default());
+        }
+        let engine = SchedulerEngine::new(EngineOptions::default());
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: "model-test".into(),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: config,
+            ..Default::default()
+        });
+        for id in ids {
+            let key = format!("gemini_env:{id}");
+            engine.observe_health(HealthObserveRequest {
+                node_key: key.clone().into(),
+                source: "model_test".into(),
+                http_status: Some(200),
+                raw_json: Some(serde_json::json!({"model":"gemini-2.5-pro"})),
+                ..Default::default()
+            });
+            for _ in 0..3 {
+                engine.observe_health(HealthObserveRequest {
+                    node_key: key.clone().into(),
+                    source: "inference".into(),
+                    http_status: Some(403),
+                    upstream_reason: Some("PERMISSION_DENIED".into()),
+                    ..Default::default()
+                });
+            }
+        }
+        let live = engine.live_snapshot();
+        assert_eq!(
+            live.nodes.iter().filter(|n| !n.schedulable).count(),
+            5.min(ids.len() - 1)
+        );
+        assert!(
+            engine
+                .health_shadow_report()
+                .platforms
+                .iter()
+                .any(|p| p.breaker_tripped)
+        );
+    }
+}
+
 #[tokio::test]
 async fn gemini_host_successful_model_test_recovers_only_its_quota_group() {
     let eng = gemini_host();

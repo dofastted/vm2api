@@ -3773,6 +3773,23 @@ impl FailoverRunner {
                     let pending = PendingAttemptFailure {
                         scheduler_signature: if image_blocked {
                             Some(class.reason.clone())
+                        } else if up_status == StatusCode::FORBIDDEN
+                            && matches!(
+                                target_channel,
+                                TargetChannel::CcNativeCrag
+                                    | TargetChannel::CcNativeShm
+                                    | TargetChannel::GoogleAiPlan
+                            )
+                            && class.error_class == ErrorClass::AuthError
+                            && matches!(
+                                class.reason.as_str(),
+                                "auth_dead" | "google_ai_plan_ineligible"
+                            )
+                            && !crate::quota_headers::is_proxy_edge_403(
+                                &err_text.to_ascii_lowercase(),
+                            )
+                        {
+                            crate::quota_headers::permission_403_code(&err_text)
                         } else if audio_unsupported {
                             Some(CODEX_AUDIO_UNSUPPORTED_SIGNATURE.into())
                         } else {
