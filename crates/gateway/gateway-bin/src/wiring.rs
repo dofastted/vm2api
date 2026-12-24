@@ -897,6 +897,7 @@ enum GeminiRefresh {
 #[derive(Clone, Debug, Default)]
 struct GeminiHostCache {
     refresh: GeminiRefresh,
+    deferred_post_mutation: u32,
     inventory: GeminiHostInventory,
     // Only remember whether this host served environments. Socket removal
     // still revokes every grant, and an authoritative empty list clears this.
@@ -1920,12 +1921,21 @@ impl RustTopologyController {
                 None => (cache.cached_view(), cache.pending_retry()),
             };
             if cache.refresh == GeminiRefresh::Requested {
-                // A newer mutation raced both reads. Its wake will fetch a coherent pair.
-                return Err(PgGatherError {
-                    failed_query: "gemini_host_list",
-                    error: "waiting for post-mutation inventory".into(),
-                    now_u64,
-                });
+                // A newer mutation raced both reads. Defer once for a coherent pair, then
+                // publish the valid fetched view while keeping Requested set so the follow-up
+                // wake still reconciles — prevents continuous mutations from starving callers
+                // with 503 snapshot_unavailable.
+                if resolved.0.is_none() || cache.deferred_post_mutation < 1 {
+                    cache.deferred_post_mutation = cache.deferred_post_mutation.saturating_add(1);
+                    return Err(PgGatherError {
+                        failed_query: "gemini_host_list",
+                        error: "waiting for post-mutation inventory".into(),
+                        now_u64,
+                    });
+                }
+                cache.deferred_post_mutation = 0;
+            } else {
+                cache.deferred_post_mutation = 0;
             }
             let unavailable =
                 resolved.0.is_none() && (resolved.1.is_some() || cache.had_environments);
