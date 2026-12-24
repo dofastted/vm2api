@@ -1416,7 +1416,9 @@ pub(super) fn desensitized_capacity_exhausted_response(
     if panel_diagnostics {
         return write_error_as(inbound_proto, fallback_canonical);
     }
-    let retry_sec = retry_after_sec.unwrap_or(5).max(1);
+    let retry_sec = retry_after_sec
+        .unwrap_or(5)
+        .clamp(1, BUSY_RETRY_AFTER_MAX_SEC);
     let mut rendered = write_error_as(inbound_proto, &pool_busy_canonical());
     if let Ok(val) = HeaderValue::from_str(&retry_sec.to_string()) {
         rendered.headers.insert(http::header::RETRY_AFTER, val);
@@ -1616,7 +1618,10 @@ pub(super) fn render_pending_terminal_response(
     // #3755: exhausted 429 / quota answers carry Retry-After so clients back off instead of
     // hammering a cooling pool.
     if pool_busy && !rendered.headers.contains_key(http::header::RETRY_AFTER) {
-        let retry_sec = pending.retry_after_sec.unwrap_or(5).max(1);
+        let retry_sec = pending
+            .retry_after_sec
+            .unwrap_or(5)
+            .clamp(1, BUSY_RETRY_AFTER_MAX_SEC);
         if let Ok(val) = HeaderValue::from_str(&retry_sec.to_string()) {
             rendered.headers.insert(http::header::RETRY_AFTER, val);
         }

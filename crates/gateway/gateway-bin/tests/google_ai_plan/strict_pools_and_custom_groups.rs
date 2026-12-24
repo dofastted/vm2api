@@ -588,6 +588,12 @@ pub(crate) async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint
         .await
         .unwrap();
     let non_gap_status = non_gap_resp.status();
+    let retry_after: u64 = non_gap_resp.headers()[header::RETRY_AFTER]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=60).contains(&retry_after), "{retry_after}");
     let non_gap_json = json_body(non_gap_resp).await;
     assert_eq!(
         non_gap_status,
@@ -596,6 +602,11 @@ pub(crate) async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint
     );
     assert_eq!(non_gap_json["error"]["code"], "pool_overloaded");
     assert_eq!(non_gap_json["error"]["message"], "号池负载过高，稍后再试");
+    let leaked = non_gap_json.to_string();
+    assert!(
+        !leaked.contains("gemini_env:") && !leaked.contains("no eligible"),
+        "{leaked}"
+    );
 
     // Boundary 3: Non-`strict_pool` (`legacy_scope`) key on `/v1/google-ai-plan/v1/messages` ->
     // no configuration hint, plain pool-busy `429`.
