@@ -107,10 +107,8 @@ pub async fn replace_go_helpers(helpers: &dyn Helpers, ids: &[String]) -> Value 
     // An upgrade's refresh and a blue/green takeover must not walk the exits side by side.
     static LANE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _lane = LANE.lock().await;
-    let wanted_go = match helpers.wanted_is_go() {
-        Ok(v) => v,
-        Err(error) => return json!({ "ok": false, "error": error, "items": [] }),
-    };
+    // Read only once a Go helper turns up: an install without one needs no egress program.
+    let mut wanted_go = None;
     let mut items = Vec::new();
     let mut ok = true;
     for id in ids {
@@ -123,7 +121,13 @@ pub async fn replace_go_helpers(helpers: &dyn Helpers, ids: &[String]) -> Value 
                 continue;
             }
         }
-        if wanted_go {
+        if wanted_go.is_none() {
+            match helpers.wanted_is_go() {
+                Ok(v) => wanted_go = Some(v),
+                Err(error) => return json!({ "ok": false, "error": error, "items": items }),
+            }
+        }
+        if wanted_go == Some(true) {
             items.push(json!({ "proxy_id": id, "result": "kept_go" }));
             continue;
         }
