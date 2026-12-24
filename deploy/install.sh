@@ -3757,13 +3757,16 @@ ensure_migrate_script() {
       return 0
     fi
   fi
-  if [ -f "$script" ] && grep -q 'verify_pg_migrator_ready' "$script" 2>/dev/null; then
+  # Migrating needs a script that can migrate; db-status and db-rollback work with the current one too.
+  local marker='verify_pg_migrator_ready'
+  [ "$old_target" = 1 ] || marker='verify_pg_migrator_ready|select_rollback_backup'
+  if [ -f "$script" ] && grep -qE "$marker" "$script" 2>/dev/null; then
     echo "$script"
     return 0
   fi
   local ref="${TARGET_VERSION:-main}"
   mkdir -p "${INSTALL_DIR}/deploy"
-  info "未检测到最新版迁移脚本，正在自动获取 ${ref}/deploy/replace-db-to-pg.sh ..."
+  info "未检测到可用的迁移脚本，正在自动获取 ${ref}/deploy/replace-db-to-pg.sh ..." >&2
   fetch_file "$ref" deploy/replace-db-to-pg.sh "$script" 0
   chmod +x "$script" 2>/dev/null || true
   echo "$script"

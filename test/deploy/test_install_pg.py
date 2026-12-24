@@ -1196,6 +1196,9 @@ ensure_migrate_script
             res = subprocess.run(
                 ["bash", str(local / "harness.sh")], capture_output=True, text=True, timeout=15
             )
+            if res.returncode == 0:
+                # The caller runs whatever this prints.
+                self.assertEqual(res.stdout, f"{script}\n")
             return (
                 res,
                 script.read_text(encoding="utf-8") if script.exists() else "",
@@ -1218,6 +1221,17 @@ ensure_migrate_script
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertEqual(fetched, "v2.0.251 deploy/replace-db-to-pg.sh\n")
                 self.assertEqual(script, "# fetched v2.0.251\n")
+
+    def test_piped_installer_reuses_an_installed_script_that_can_roll_back(self):
+        # curl | bash has no file of its own, so db-rollback must not need the network.
+        for installed in ("select_rollback_backup() { :; }\n", "verify_pg_migrator_ready() { :; }\n"):
+            with self.subTest(installed=installed), tempfile.TemporaryDirectory() as tmp:
+                script = Path(tmp) / "deploy" / "replace-db-to-pg.sh"
+                script.parent.mkdir()
+                script.write_text(installed, encoding="utf-8")
+                res = run_defs(f'INSTALL_DIR="{tmp}"\nfetch_file() {{ echo FETCHED >&2; return 1; }}\nensure_migrate_script\n')
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(res.stdout, f"{script}\n")
 
     def test_current_and_unversioned_runs_take_the_script_beside_the_installer(self):
         for target in ("", "v2.0.254"):
