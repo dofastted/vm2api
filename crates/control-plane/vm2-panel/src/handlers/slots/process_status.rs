@@ -44,8 +44,10 @@ pub fn telemetry_held_off(slot: GuestIdentity, health: Option<&Value>) -> Option
     }
 }
 
-/// A custom-erofs node guest boots with telemetry off even when its kernel is current.
-const SHARED_STORE_BOOTED_OFF: &str = "虚拟机重启后遥测回到关闭；解锁后点一次「写入配置」即可开启";
+/// A guest-identity slot with a current kernel that is still off: a custom-erofs guest boots
+/// off, and a kernel-only restart pushes the node the `kernel.json` already on disk.
+const GUEST_KERNEL_BOOTED_OFF: &str =
+    "虚拟机内核重启后遥测仍为关闭；解锁后点一次「写入配置」即可开启";
 
 /// `scope` values of an apply answer (CRAG 6.0.44 answers `native_tui`).
 pub const APPLY_SCOPES: [&str; 5] = [
@@ -392,8 +394,8 @@ pub async fn read_slot_process_status(
             json!(reason)
         } else if desired && opted_out {
             json!("Claude Code 槽内设置或 OS 特征阻止开启遥测")
-        } else if slot == GuestIdentity::SharedStoreKernel {
-            json!(SHARED_STORE_BOOTED_OFF)
+        } else if slot != GuestIdentity::NotUsed {
+            json!(GUEST_KERNEL_BOOTED_OFF)
         } else if Some(&Value::Bool(desired)) != runtime.get("enabled") {
             json!("槽内设置与运行中的 CRAG 策略不一致；需排空并重启 CRAG 内核")
         } else {
@@ -569,21 +571,15 @@ mod tests {
 
     #[tokio::test]
     async fn status_page_advises_a_current_guest_kernel_that_booted_off() {
-        let (out, sent) =
-            guest_identity_status(GuestIdentity::SharedStoreKernel, true, true, true).await;
-        assert_eq!(out["telemetry"]["error"], SHARED_STORE_BOOTED_OFF, "{out}");
-        assert!(sent.is_empty(), "{sent:?}");
-
-        // A 9p guest boots with it on, so a restart is still the fix there.
-        let (out, _) = guest_identity_status(GuestIdentity::PushedKernel, true, true, true).await;
-        let error = out["telemetry"]["error"].as_str().unwrap_or_default();
-        assert!(error.contains("需排空并重启 CRAG 内核"), "{out}");
-
-        // Without a runtime status the page applies on to a current kernel.
         for slot in [
             GuestIdentity::PushedKernel,
             GuestIdentity::SharedStoreKernel,
         ] {
+            let (out, sent) = guest_identity_status(slot, true, true, true).await;
+            assert_eq!(out["telemetry"]["error"], GUEST_KERNEL_BOOTED_OFF, "{out}");
+            assert!(sent.is_empty(), "{sent:?}");
+
+            // Without a runtime status the page applies on to a current kernel.
             let (out, sent) = guest_identity_status(slot, true, false, true).await;
             assert_eq!(out["telemetry"]["error"], Value::Null, "{out}");
             assert_eq!(sent, vec![json!({ "enabled": true })]);
