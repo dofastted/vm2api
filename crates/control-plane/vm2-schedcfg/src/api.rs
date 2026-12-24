@@ -4,18 +4,24 @@
 //! `api_endpoint_keys` + `api_endpoint_models`:
 //!
 //! `{ id, name, disabled, prefix, kind, protocol, priority, owner_user_id,
-//!    api_key_entries: [{ id, disabled, cooldown_until, cooldown_until_ms }],
+//!    max_concurrency, api_key_entries: [{ id, disabled, cooldown_until, cooldown_until_ms }],
 //!    models: [{ name, alias }] }`
 //!
 //! `cooldown_until_ms` is `Date.parse(cooldown_until)` done by the caller (this crate does no
-//! date parsing); `NaN` / absent = no cooldown. PG has no `weight` / `max_concurrency` /
-//! `max_rpm` columns: Node reads them off `ep` anyway (→ the defaults 10 / 20 / null), and so
-//! does this port, so a future column lands without code changes.
+//! date parsing); `NaN` / absent = no cooldown. `max_concurrency` (migration 066) caps both
+//! requests and online sessions; null = the default. PG has no `weight` / `max_rpm` columns:
+//! Node reads them off `ep` anyway (→ the defaults 10 / null), and so does this port, so a
+//! future column lands without code changes.
 
 use crate::claude::{SlotOut, format_node_key};
 use crate::js::{Js, clamp_int, n, opt_num, optional_positive_int, prop, to_js_string, truthy};
 use serde_json::{Map, Value, json};
 use vm2_core::jscompat_local::string::js_trim;
+
+/// A channel's request and session cap when none is configured (also the column default).
+pub const DEFAULT_MAX_CONCURRENCY: u32 = 20;
+/// Highest configurable cap.
+pub const MAX_MAX_CONCURRENCY: u32 = 1024;
 
 fn trim_or_empty(v: Js<'_>) -> String {
     if truthy(v) {
@@ -113,7 +119,12 @@ pub fn build_api_endpoint_node(ep: &Value, i: usize) -> Option<SlotOut> {
         return None;
     }
     let node_key = format_node_key("api_endpoint", &node_id);
-    let max_conc = clamp_int(prop(e, "max_concurrency"), 1.0, 1024.0, 20.0);
+    let max_conc = clamp_int(
+        prop(e, "max_concurrency"),
+        1.0,
+        f64::from(MAX_MAX_CONCURRENCY),
+        f64::from(DEFAULT_MAX_CONCURRENCY),
+    );
     let weight_tier = clamp_int(prop(e, "priority"), 1.0, 10.0, 5.0);
     let sub_weight = clamp_int(prop(e, "weight"), 1.0, 1000.0, 10.0);
     let enabled = !truthy(prop(e, "disabled"));

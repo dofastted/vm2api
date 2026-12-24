@@ -38,6 +38,8 @@ export type ApiEndpoint = {
   base_url?: string
   prefix?: string
   priority?: number
+  /** 同时进行的请求数上限，也是在线会话数上限（1–1024，默认 20）。 */
+  max_concurrency?: number
   disabled?: boolean
   disable_cooling?: boolean
   kind?: 'claude' | 'openai' | 'gemini' | 'custom'

@@ -11,10 +11,10 @@ function plan(mode) {
       hold: i => i % 500 < 5 ? 300000 : i % 500 < 10 ? 240000 : 180000,
     };
   }
-  if (mode === "burst" || mode === "windows") {
+  if (mode === "burst" || mode === "windows" || mode === "minutes" || mode === "steady") {
     // One ramp only. Never pause to drain between adjacent six-second windows.
     return {
-      count: mode === "windows" ? 5100 : 600,
+      count: mode === "steady" ? 30100 : mode === "minutes" ? 15100 : mode === "windows" ? 5100 : 600,
       id: i => i, offset: i => i < 100 ? i * 120 : 12000 + (i - 100) * 12,
       hold: () => 2000,
     };
@@ -56,7 +56,8 @@ async function schedule(mode, fire, stopped, log) {
   const start = performance.now() + 500;
   const t0 = Date.now() + 500;
   const active = new Set();
-  log({ ev: "start", group: "joint", t0, mode, planned: spec.count });
+  log({ ev: "start", group: "joint", t0, monoStart: start, mode, planned: spec.count });
+  let changed = 0;
   for (let i = 0; i < spec.count; i++) {
     const offset = spec.offset(i);
     let delay;
@@ -72,7 +73,19 @@ async function schedule(mode, fire, stopped, log) {
       log({ ev: "safety-stop", i, outstanding: active.size });
       break;
     }
-    const pending = fire(spec.id(i), t0 + offset);
+    const pending = fire(spec.id(i), t0 + offset, start + offset);
+    if (pending === null) {
+      // No request has been issued. A wall clock step between the deadline
+      // check and body assembly must never create a fabricated timestamp.
+      log({ ev: "clock-recheck", i, mono: performance.now(), due: t0 + offset });
+      if (++changed > 8) {
+        log({ ev: "safety-stop", i, reason: "unstable send clock" });
+        break;
+      }
+      i--;
+      continue;
+    }
+    changed = 0;
     active.add(pending);
     pending.then(() => active.delete(pending));
   }

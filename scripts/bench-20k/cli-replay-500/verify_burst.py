@@ -16,9 +16,9 @@ def check(folder):
     out, run, start, events, sends, _ = capture(folder)
     with (out / f"{run}.jsonl").open() as stream:
         mode = json.loads(next(stream))["mode"]
-    if mode not in ("burst", "windows"):
+    if mode not in ("burst", "windows", "minutes", "steady"):
         raise ValueError("expected short holds")
-    expected = 5100 if mode == "windows" else 600
+    expected = {"steady": 30100, "minutes": 15100, "windows": 5100, "burst": 600}[mode]
     summary = audit(folder, None, burst=True, require_monotonic=True)
     table = unique(rows(out / "joined.csv"))
     grants = unique(rows(out / "grants.csv"))
@@ -50,6 +50,7 @@ def check(folder):
         "owners": owners["max_per_request"] == 1 and not owners["requests_with_overlap"],
         "handoff": ingress.keys() == waits.keys() == stamps.keys() == table.keys()
                    and all(float(x["reserved"]) <= float(x["handoff"]) for x in table.values()),
+        "board_first": slots.get("exact_bindings") == expected and slots.get("returned_before_board_free") == 0,
         "admission": admission["all"]["status"] == {1: len(sends)} and not warnings
                      and slots["INCR"] == len(sends) and slots["same_tokens"]
                      and (out / "admission-final.txt").read_text().split() == ["0"]*3

@@ -2,7 +2,7 @@ use super::lua::{
     accumulate_key_usage_script, ack_key_usage_script, claim_key_usage_script,
     encode_redis_op_payload, parse_redis_hash_ops, reclaim_key_usage_script,
 };
-use super::pg::{AppliedBillingBatch, commit_billing_ops_pg, refresh_api_keys_pg};
+use super::pg::{AppliedBillingBatch, BillingCheckout, commit_billing_ops_pg, refresh_api_keys_pg};
 use super::quota::is_record_quota_capped;
 use super::{
     APIKEY_AUTH_PREFIX, APIKEY_DOMAIN_PREFIX, AccumulatedBillingDelta, BILLING_DELTA_HASH_PREFIX,
@@ -103,6 +103,7 @@ fn restore_local_dirty_ops_to_map(
 pub(super) struct StagedOverlayOp {
     pub(super) delta: AccumulatedBillingDelta,
     pub(super) handed_off: bool,
+    flushed: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 impl GatewayAuthStore {
@@ -822,10 +823,33 @@ impl GatewayAuthStore {
         now_iso_str: &str,
         strong_commit: bool,
     ) -> Result<Vec<String>, StoreError> {
+        self.commit_billing_with_checkout(ops, now_iso_str, strong_commit, None)
+            .await
+    }
+
+    async fn commit_billing_with_checkout(
+        &self,
+        ops: &[(String, AccumulatedBillingDelta)],
+        now_iso_str: &str,
+        strong_commit: bool,
+        checkout: Option<&mut BillingCheckout>,
+    ) -> Result<Vec<String>, StoreError> {
         if ops.is_empty() {
             return Ok(Vec::new());
         }
-        match &self.db {
+        // Snapshot exact local waiters before PG. Pubsub can retire the
+        // overlay before the committing task gets scheduled again.
+        let receipts: Vec<_> = ops
+            .iter()
+            .filter_map(|(op, d)| {
+                self.pending_overlay
+                    .get(&d.key_id)?
+                    .get(op)?
+                    .flushed
+                    .clone()
+            })
+            .collect();
+        let committed = match &self.db {
             StoreDatabase::Postgres(pool) => {
                 commit_billing_ops_pg(
                     pool,
@@ -833,10 +857,17 @@ impl GatewayAuthStore {
                     now_iso_str,
                     strong_commit,
                     &self.billing_ops_table_ready,
+                    checkout,
                 )
                 .await
             }
+        }?;
+        // Reserved operations always use synchronous_commit, including
+        // background flushes. No notification on rollback or unknown COMMIT.
+        for receipt in receipts {
+            receipt.send_replace(true);
         }
+        Ok(committed)
     }
 
     async fn refresh_api_keys_by_ids(&self, key_ids: &[String]) -> AppliedBillingBatch {
@@ -858,12 +889,38 @@ impl GatewayAuthStore {
         now_ms: u64,
         _invalidate_all_committed: bool,
     ) -> AppliedBillingBatch {
-        let _cache_guard = self.post_commit_cache_lock.lock().await;
+        self.apply_after_commit(committed_key_ids, committed_ops, now_ms, None)
+            .await
+    }
+
+    pub(super) async fn apply_after_commit(
+        &self,
+        committed_key_ids: &[String],
+        committed_ops: &[(String, AccumulatedBillingDelta)],
+        now_ms: u64,
+        mut checkout: Option<BillingCheckout>,
+    ) -> AppliedBillingBatch {
+        // The lock owner may itself need the pool. Never wait for it while
+        // holding a client, or enough settlements could starve that owner.
+        let _cache_guard = match self.post_commit_cache_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                if let Some(checkout) = checkout.take() {
+                    checkout.release();
+                }
+                self.post_commit_cache_lock.lock().await
+            }
+        };
         // Bump read sequence BEFORE touching L1/L2 so any concurrent `authenticate_api_key`
         // straddling commit->cache->retire discards stale baselines and never backfills L1/L2.
         self.auth_read_seq.fetch_add(1, Ordering::AcqRel);
 
-        let applied = self.refresh_api_keys_by_ids(committed_key_ids).await;
+        // The read stays under the lock: an older row must never overwrite a
+        // newer snapshot. The client is handed on before any Redis round trip.
+        let applied = match checkout {
+            Some(checkout) => checkout.refresh(self.db.pool(), committed_key_ids).await,
+            None => self.refresh_api_keys_by_ids(committed_key_ids).await,
+        };
         let mut invalidated_cache_keys = Vec::new();
         let mut bypass_l2_keys = Vec::new();
         let mut need_prefix_fallback = false;
@@ -1172,12 +1229,18 @@ impl GatewayAuthStore {
         now_ms: u64,
         now_iso_str: &str,
     ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+        // clone_handle deliberately drops the request hold. Pass only the
+        // completion signal for this exact staged operation to the task.
+        let flushed = self
+            .request_hold
+            .as_ref()
+            .map(|h| (h.op_id.clone(), h.flushed.subscribe()));
         let store = self.clone_handle();
         let key_owned = key_id.to_string();
         let iso_owned = now_iso_str.to_string();
         let jh = tokio::spawn(async move {
             store
-                .flush_single_key_immediately_inner(&key_owned, now_ms, &iso_owned)
+                .flush_single_key_immediately_inner(&key_owned, now_ms, &iso_owned, flushed)
                 .await
         });
         jh.await
@@ -1189,10 +1252,56 @@ impl GatewayAuthStore {
         key_id: &str,
         now_ms: u64,
         now_iso_str: &str,
+        mut flushed: Option<(String, tokio::sync::watch::Receiver<bool>)>,
     ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
         let _inflight_guard =
             InFlightFlushGuard::acquire(&self.in_flight_flushes, &self.flush_notify);
 
+        // Serialize same-key synchronous flushers before taking any ops or
+        // borrowing PG. Arrivals behind one commit share the next journal.
+        let lane = self.reservation_lanes.lane(key_id);
+        let wait_started = std::time::Instant::now();
+        let settlement = if let Some(lane) = &lane {
+            if let Some((_, signal)) = &mut flushed {
+                tokio::select! {
+                    biased;
+                    done = signal.wait_for(|v| *v) => {
+                        done.map_err(|_| StoreError::Database("settlement receipt closed".into()))?;
+                        tracing::debug!(target:"gateway_dispatch::settlement_joined", wait_us=wait_started.elapsed().as_micros() as u64);
+                        return Ok(None);
+                    }
+                    lock = lane.settlement.lock() => Some(lock),
+                }
+            } else {
+                Some(lane.settlement.lock().await)
+            }
+        } else {
+            None
+        };
+        let wait_us = wait_started.elapsed().as_micros() as u64;
+        // A prior writer may already have flushed our op. Do not claim a
+        // newer batch on its behalf. An empty queue alone proves nothing.
+        if flushed.as_ref().is_some_and(|(_, signal)| *signal.borrow()) {
+            tracing::debug!(target:"gateway_dispatch::settlement_joined",wait_us);
+            return Ok(None);
+        }
+        // Keep the journal open while the sole reserved-key flusher waits for PG.
+        // Other completions can join this commit without a timer. A background
+        // flush can win during checkout; only its exact receipt cancels the wait.
+        // Never hold a PG client while claiming a legacy Redis journal.
+        let mut checkout = if let Some((_, signal)) = &mut flushed {
+            tokio::select! {
+                biased;
+                done = signal.wait_for(|v| *v) => {
+                    done.map_err(|_| StoreError::Database("settlement receipt closed".into()))?;
+                    tracing::debug!(target:"gateway_dispatch::settlement_joined", wait_us=wait_started.elapsed().as_micros() as u64);
+                    return Ok(None);
+                }
+                result = BillingCheckout::get(self.db.pool(), lane.clone()) => Some(result?),
+            }
+        } else {
+            None
+        };
         // Claim local ops FIRST under restore guard, then Redis ops, so any abort/panic/DB failure
         // restores local ops losslessly and duplicate op_ids deduplicate cleanly at PG commit.
         let mut local_ops: Vec<(String, AccumulatedBillingDelta)> = Vec::new();
@@ -1205,7 +1314,14 @@ impl GatewayAuthStore {
         }
         let mut restore_guard =
             LocalOpsRestoreGuard::arm(&self.local_dirty_queue, &self.dirty_seq, local_ops);
-        let redis_claim = self.claim_single_key_ops_from_redis(key_id, now_ms).await;
+        // Reserved local ops already have a PG journal owner. A background
+        // drain may have claimed this exact op. Keep its original payload
+        // and id for PG arbitration instead of accepting an empty claim.
+        let redis_claim = if flushed.is_none() {
+            self.claim_single_key_ops_from_redis(key_id, now_ms).await
+        } else {
+            None
+        };
 
         let mut all_ops: Vec<(String, AccumulatedBillingDelta)> = Vec::new();
         if let Some((ref rops, _)) = redis_claim {
@@ -1214,15 +1330,26 @@ impl GatewayAuthStore {
         if let Some(ref locals) = restore_guard.ops {
             all_ops.extend(locals.iter().cloned());
         }
+        if let Some((op, signal)) = &flushed
+            && !*signal.borrow()
+            && !all_ops.iter().any(|(id, _)| id == op)
+            && let Some(delta) = self
+                .pending_overlay
+                .get(key_id)
+                .and_then(|m| m.get(op).map(|r| r.delta.clone()))
+        {
+            all_ops.push((op.clone(), delta));
+        }
         if all_ops.is_empty() {
             restore_guard.disarm();
             return Ok(None);
         }
 
         self.mark_ops_in_flight_for_commit(&all_ops);
+        tracing::debug!(target:"gateway_dispatch::settlement_batch",wait_us,size=all_ops.len());
         // Cap-hit / `force_sync_flush` enforces strong durability (`SET LOCAL synchronous_commit = on`).
         let committed_key_ids = match self
-            .commit_billing_ops_to_db(&all_ops, now_iso_str, true)
+            .commit_billing_with_checkout(&all_ops, now_iso_str, true, checkout.as_mut())
             .await
         {
             Ok(ids) => ids,
@@ -1237,6 +1364,10 @@ impl GatewayAuthStore {
             }
         };
 
+        // Bound pressure on the serialized post-commit cache refresh too.
+        // A reserved settlement keeps its client for the key refresh only. It
+        // has no Redis claim, so no Redis wait holds that client. A failed
+        // commit above restores the journal without any completion signal.
         restore_guard.disarm();
         if let Some((_, lease_gen)) = redis_claim {
             let _ = self
@@ -1251,8 +1382,9 @@ impl GatewayAuthStore {
         affected_set.insert(key_id.to_string());
         let target_ids: Vec<String> = affected_set.into_iter().collect();
         let applied = self
-            .apply_cache_and_retire_after_commit(&target_ids, &all_ops, now_ms, true)
+            .apply_after_commit(&target_ids, &all_ops, now_ms, checkout)
             .await;
+        drop(settlement);
 
         if let Some(rec) = applied.refreshed.into_iter().next() {
             let merged = self.apply_overlay_to_record(rec, now_ms);
@@ -1293,6 +1425,7 @@ impl GatewayAuthStore {
                 StagedOverlayOp {
                     delta: acc.clone(),
                     handed_off: false,
+                    flushed: self.request_hold.as_ref().map(|h| h.flushed.clone()),
                 },
             );
         // Synchronously enqueue into the in-process queue before HTTP response returns so
@@ -1325,6 +1458,14 @@ impl GatewayAuthStore {
         };
         let now_iso_str = ms_to_iso(now_ms);
 
+        // A reserved request always journals synchronously. A cold snapshot
+        // cannot change this decision and would compete for the same pool.
+        if self.request_hold.is_some() {
+            self.flush_single_key_immediately(&delta.api_key_id, now_ms, &now_iso_str)
+                .await?;
+            return Ok(());
+        }
+
         // Inspect latest snapshot (or load DB baseline + apply pending_overlay) to detect cap hits.
         // `stage_billing_overlay` already updated `pending_overlay`, `local_dirty_queue`, and
         // `key_snapshots` (if present), so never merge/enqueue `delta` a second time.
@@ -1345,8 +1486,7 @@ impl GatewayAuthStore {
             },
         };
 
-        let mut hit_cap =
-            self.request_hold.is_some() || delta.force_sync_flush || !self.write_behind_enabled;
+        let mut hit_cap = delta.force_sync_flush || !self.write_behind_enabled;
         if let Some(rec) = effective_rec {
             if is_record_quota_capped(&rec, now_ms) {
                 hit_cap = true;
