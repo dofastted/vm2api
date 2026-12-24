@@ -921,8 +921,48 @@ fn build_user_only_jev_document(
     vm2_review::document::jev_user_only_document(Some(inbound_js), Some(inbound_js))
 }
 
+// Share the existing review pool. Acquire before copying any body and keep
+// the permit inside the job so cancellation can't accumulate orphan copies.
+pub(crate) struct DuplicateCpu {
+    cpu: Arc<dyn CpuRunner>,
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl DuplicateCpu {
+    pub(crate) fn new(cpu: Arc<dyn CpuRunner>) -> Self {
+        Self {
+            cpu,
+            slots: Arc::new(tokio::sync::Semaphore::new(2)),
+        }
+    }
+
+    pub(crate) async fn digest(&self, body: &JsonValue, fallback: &str) -> Option<String> {
+        use crate::traffic_guard::duplicate_digest;
+        let Ok(slot) = self.slots.clone().try_acquire_owned() else {
+            return duplicate_digest(Some(body), fallback);
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let owned = body.clone();
+        let text = fallback.to_owned();
+        self.cpu.run(Box::new(move || {
+            let _slot = slot;
+            if !tx.is_closed() {
+                let _ = tx.send(duplicate_digest(Some(&owned), &text));
+            }
+        }));
+        match rx.await {
+            Ok(result) => result,
+            Err(_) => {
+                tracing::warn!("review worker dropped duplicate digest; recomputing inline");
+                duplicate_digest(Some(body), fallback)
+            }
+        }
+    }
+}
+
 /// Process-wide `vm2` risk/review/admission runtime embedded inside `UnifiedPreDispatchGate`.
 pub struct Vm2RiskEngine {
+    pub(crate) duplicate_cpu: DuplicateCpu,
     store: Vm2RiskStore,
     snapshot_store: Arc<dyn RiskDataStore>,
     index: Arc<RiskIndex>,
@@ -1021,11 +1061,12 @@ impl Vm2RiskEngine {
         let gate = Arc::new(Gate::new(
             judge,
             Arc::new(RiskBackend::new((*writer).clone())),
-            cpu,
+            cpu.clone(),
             jev_penalty,
         ));
 
         let engine = Arc::new(Self {
+            duplicate_cpu: DuplicateCpu::new(cpu),
             store: store.clone(),
             snapshot_store,
             index,

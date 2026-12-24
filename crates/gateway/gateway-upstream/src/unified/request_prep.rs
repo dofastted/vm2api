@@ -987,6 +987,9 @@ pub(crate) fn resolve_gemini_model_group(
 }
 
 pub(super) fn estimate_str_tokens_cjk_aware(s: &str) -> u64 {
+    if s.is_ascii() {
+        return (s.len() as u64).div_ceil(3);
+    }
     let mut cjk = 0u64;
     let mut non_cjk_bytes = 0u64;
     for ch in s.chars() {
@@ -1002,6 +1005,19 @@ pub(super) fn estimate_str_tokens_cjk_aware(s: &str) -> u64 {
         }
     }
     cjk + non_cjk_bytes.div_ceil(3)
+}
+
+#[test]
+fn large_prompt_estimate_preserves_rounding_and_mixed_text() {
+    for n in [0, 1, 2, 3, 399_999, 400_000, 400_001] {
+        let mut text = "a".repeat(n);
+        assert_eq!(estimate_str_tokens_cjk_aware(&text), (n as u64).div_ceil(3));
+        text.push_str("中あ한🦀");
+        assert_eq!(
+            estimate_str_tokens_cjk_aware(&text),
+            3 + (n as u64 + 4).div_ceil(3)
+        );
+    }
 }
 
 pub(super) fn estimate_value_tokens(v: &Value) -> u64 {
