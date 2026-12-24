@@ -15,9 +15,9 @@ use super::config::{
     EgressConfigInput, egress_config_body, egress_config_for, proxy_dns_empty_types,
 };
 use super::helper::{
-    ContainerSpecInput, ProcessAction, ProcessFacts, egress_artifact_id, egress_bin_fingerprint,
-    egress_cmdline_matches, egress_container_healthy, egress_container_spec,
-    persisted_egress_ports, process_action, resolve_egress_ports,
+    ContainerSpecInput, ProcessAction, ProcessFacts, allocated_egress_ports, egress_artifact_id,
+    egress_bin_fingerprint, egress_cmdline_matches, egress_container_healthy,
+    egress_container_spec, persisted_egress_ports, process_action, resolve_egress_ports,
 };
 use super::iptables::{IptablesPlan, PlanInput, apply_iptables, iptables_plan, remove_iptables};
 use super::subnet::{
@@ -725,8 +725,22 @@ impl<'a, D: EgressDocker, H: HostNet, P: HostProcs> Egress<'a, D, H, P> {
             return Ok(false);
         }
         let net = self.inspect_egress_network(proxy_id).await;
-        let ports = persisted_egress_ports(self.project_root, proxy_id)
-            .unwrap_or_else(|| ports_for_proxy(proxy_id));
+        let persisted = persisted_egress_ports(self.project_root, proxy_id);
+        let (ports, skip_input_port_rules) = match persisted {
+            Some(p) => (p, false),
+            None => {
+                let fallback = ports_for_proxy(proxy_id);
+                let used = allocated_egress_ports(self.project_root, proxy_id);
+                let collides = used.contains(&fallback.tcp) || used.contains(&fallback.dns);
+                if collides {
+                    eprintln!(
+                        "[egress] stop_proxy_egress({proxy_id}): persisted egress.json missing and fallback ports ({}/{}) collide with another active proxy; skipping port-specific INPUT rule deletions",
+                        fallback.tcp, fallback.dns
+                    );
+                }
+                (fallback, collides)
+            }
+        };
         let subnet = subnet
             .filter(|s| !s.is_empty())
             .map(str::to_string)
@@ -736,13 +750,18 @@ impl<'a, D: EgressDocker, H: HostNet, P: HostProcs> Egress<'a, D, H, P> {
                     .filter(|s| !s.is_empty())
             })
             .unwrap_or_else(|| "0.0.0.0/0".to_string());
-        let plan: IptablesPlan = iptables_plan(&PlanInput {
+        let mut plan: IptablesPlan = iptables_plan(&PlanInput {
             chain: &chain_name(proxy_id),
             bridge: &bridge_name(proxy_id),
             subnet: &subnet,
             tcp_port: ports.tcp,
             dns_port: ports.dns,
         });
+        if skip_input_port_rules {
+            // Only remove bridge/chain-scoped NAT & FORWARD rules; never delete port-keyed
+            // INPUT rules using collided fallback ports.
+            plan.del.retain(|args| !args.iter().any(|a| a == "INPUT"));
+        }
         remove_iptables(&plan, self.host).await;
         let _ = self.stop_egress_process(proxy_id).await;
         if let Some(n) = net {
@@ -862,4 +881,211 @@ fn write_atomic(path: &str, body: &str) -> Result<(), String> {
     let tmp = format!("{path}.{}.{hex}.tmp", std::process::id());
     write_0600(&tmp, body)?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod stop_proxy_egress_tests {
+    use super::*;
+    use crate::docker_api::{
+        ContainerDetails, DockerApi, DockerError, ExecOutput, ExecRequest, MemoryDocker,
+        NetworkInfo, UpdateRequest,
+    };
+    use crate::spec::ContainerSpec;
+    use crate::egress::{CmdOut, ContainerRow, EgressContainerState};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct DummyDocker(MemoryDocker);
+
+    impl DockerApi for DummyDocker {
+        async fn inspect(&self, name: &str) -> Result<ContainerDetails, DockerError> {
+            self.0.inspect(name).await
+        }
+        async fn create(&self, spec: &ContainerSpec) -> Result<String, DockerError> {
+            self.0.create(spec).await
+        }
+        async fn start(&self, name: &str) -> Result<(), DockerError> {
+            self.0.start(name).await
+        }
+        async fn stop(&self, name: &str, timeout_secs: u32) -> Result<(), DockerError> {
+            self.0.stop(name, timeout_secs).await
+        }
+        async fn remove(&self, name: &str, force: bool) -> Result<(), DockerError> {
+            self.0.remove(name, force).await
+        }
+        async fn exec(&self, name: &str, req: &ExecRequest) -> Result<ExecOutput, DockerError> {
+            self.0.exec(name, req).await
+        }
+        async fn update(&self, id: &str, req: &UpdateRequest) -> Result<(), DockerError> {
+            self.0.update(id, req).await
+        }
+        async fn image_id(&self, reference: &str) -> Result<Option<String>, DockerError> {
+            self.0.image_id(reference).await
+        }
+        async fn networks(&self) -> Result<Vec<NetworkInfo>, DockerError> {
+            self.0.networks().await
+        }
+    }
+
+    impl EgressDocker for DummyDocker {
+        async fn network_inspect(&self, _name: &str) -> Result<Option<NetworkView>, DockerError> {
+            Ok(None)
+        }
+        async fn network_subnets(&self) -> Result<Vec<String>, DockerError> {
+            Ok(Vec::new())
+        }
+        async fn network_names(&self) -> Result<Vec<String>, DockerError> {
+            Ok(Vec::new())
+        }
+        async fn network_create(&self, _req: &NetworkCreate) -> Result<bool, DockerError> {
+            Ok(true)
+        }
+        async fn network_remove(&self, _name: &str) -> Result<(), DockerError> {
+            Ok(())
+        }
+        async fn network_connect(
+            &self,
+            _network: &str,
+            _container: &str,
+        ) -> Result<(), DockerError> {
+            Ok(())
+        }
+        async fn egress_container(
+            &self,
+            _name: &str,
+        ) -> Result<Option<EgressContainerState>, DockerError> {
+            Ok(None)
+        }
+        async fn run_egress_container(&self, _argv: &[String]) -> Result<(), DockerError> {
+            Ok(())
+        }
+        async fn kill(&self, _name: &str, _signal: &str) -> Result<(), DockerError> {
+            Ok(())
+        }
+        async fn container_image(&self, _name: &str) -> Result<Option<String>, DockerError> {
+            Ok(None)
+        }
+        async fn container_rows(&self) -> Result<Vec<ContainerRow>, DockerError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingHostNet {
+        calls: Mutex<Vec<Vec<String>>>,
+    }
+    impl HostNet for RecordingHostNet {
+        async fn iptables(&self, args: &[String]) -> CmdOut {
+            self.calls.lock().unwrap().push(args.to_vec());
+            CmdOut {
+                ok: true,
+                stdout: String::new(),
+                stderr: String::new(),
+            }
+        }
+        async fn ip(&self, _args: &[String]) -> CmdOut {
+            CmdOut {
+                ok: true,
+                stdout: String::new(),
+                stderr: String::new(),
+            }
+        }
+    }
+
+    struct DummyProcs;
+    impl HostProcs for DummyProcs {
+        fn alive(&self, _pid: u32) -> bool {
+            false
+        }
+        fn cmdline(&self, _pid: u32) -> String {
+            String::new()
+        }
+        fn exe(&self, _pid: u32) -> String {
+            String::new()
+        }
+        fn egress_pids(&self) -> Vec<u32> {
+            Vec::new()
+        }
+        fn listener_pid(&self, _port: u32) -> u32 {
+            0
+        }
+        fn listening(&self, _host: &str, _port: u32, _owner: u32) -> Option<bool> {
+            Some(false)
+        }
+        fn signal(&self, _pid: u32, _sig: &str) -> bool {
+            true
+        }
+        fn spawn_helper(&self, _bin: &str, _cfg: &str) -> Result<u32, String> {
+            Ok(1)
+        }
+    }
+
+    #[tokio::test]
+    async fn skips_input_port_deletions_when_persisted_ports_missing_and_fallback_collides() {
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-egress-stop-collision-{}",
+            crate::util::random_hex(6).unwrap()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let root = tmp.to_string_lossy().to_string();
+
+        let target_id = "px-target";
+        let other_id = "px-other";
+        let fallback = ports_for_proxy(target_id);
+
+        // Simulate `px-other` holding the exact fallback TCP/DNS port pair of `px-target`,
+        // while `px-target` has no persisted `egress.json`.
+        let other_dir = egress_run_dir(&root, other_id);
+        std::fs::create_dir_all(&other_dir).unwrap();
+        std::fs::write(
+            jspath::join(&[&other_dir, "egress.json"]),
+            format!(
+                r#"{{"listen_tcp":"172.24.0.1:{}","listen_dns":"172.24.0.1:{}"}}"#,
+                fallback.tcp, fallback.dns
+            ),
+        )
+        .unwrap();
+
+        let docker = DummyDocker::default();
+        let host = RecordingHostNet::default();
+        let procs = DummyProcs;
+        let egress = Egress {
+            docker: &docker,
+            host: &host,
+            procs: &procs,
+            project_root: &root,
+            pool_config: None,
+            runtime: Runtime::Process,
+            bin: "/bin/true",
+            engine_go: true,
+            internal_probe_env: false,
+            host_root: &root,
+            platform: "",
+            self_container: "vm2api",
+            poll: Duration::ZERO,
+        };
+
+        assert!(egress.stop_proxy_egress(target_id, None).await.unwrap());
+        let calls = host.calls.lock().unwrap().clone();
+        assert!(
+            !calls.is_empty(),
+            "chain/PREROUTING/FORWARD cleanup should still run"
+        );
+        assert!(
+            calls.iter().all(|args| !args.iter().any(|a| a == "INPUT")),
+            "INPUT port deletions must be skipped when fallback ports collide: {calls:?}"
+        );
+
+        // Remove the colliding proxy's config -> fallback no longer collides, INPUT rules deleted.
+        std::fs::remove_dir_all(&other_dir).unwrap();
+        host.calls.lock().unwrap().clear();
+        assert!(egress.stop_proxy_egress(target_id, None).await.unwrap());
+        let calls2 = host.calls.lock().unwrap().clone();
+        assert!(
+            calls2.iter().any(|args| args.iter().any(|a| a == "INPUT")),
+            "INPUT port deletions should run when no collision exists: {calls2:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
