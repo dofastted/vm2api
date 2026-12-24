@@ -71,7 +71,6 @@ pub(crate) struct StoreInner {
     pub secret: SecretBox,
     pub guards: Arc<repos::refusal_guards::GuardSnapshotCell>,
     pub jev_next_prune_at: std::sync::atomic::AtomicI64,
-    pub panel_sessions_last_prune_at: std::sync::atomic::AtomicI64,
     pub direct_links: repos::cluster_nodes::DirectLinksCache,
     pub thinking_owners: repos::thinking_owners::OwnerCaches,
 }
@@ -129,7 +128,6 @@ impl Store {
                 secret,
                 guards,
                 jev_next_prune_at: std::sync::atomic::AtomicI64::new(0),
-                panel_sessions_last_prune_at: std::sync::atomic::AtomicI64::new(i64::MIN / 2),
                 direct_links: Default::default(),
                 thinking_owners: Default::default(),
             }),

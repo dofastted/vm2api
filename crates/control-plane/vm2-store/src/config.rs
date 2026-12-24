@@ -155,12 +155,6 @@ impl CacheConfig {
     }
 }
 
-/// Log writer knobs read from env by Node (`VM2API_LOG_SYNC_COMMIT`, `VM2API_PG_LOG_MAX_DEBUG_BYTES`).
-pub fn log_sync_commit_from_env(env: &dyn Env) -> bool {
-    let raw = env.get("VM2API_LOG_SYNC_COMMIT").unwrap_or_default();
-    matches!(js_trim(&raw).to_lowercase().as_str(), "on" | "true" | "1")
-}
-
 /// `resolveLockTimeoutMs()` (`src/lib/db/pg/migrations-runner.mjs`):
 /// `VM2API_PG_MIGRATION_LOCK_TIMEOUT_MS`, default 3000, `0` disables `lock_timeout`.
 pub fn migration_lock_timeout_ms(env: &dyn Env) -> i64 {
