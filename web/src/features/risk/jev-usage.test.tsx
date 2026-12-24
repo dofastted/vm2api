@@ -8,7 +8,6 @@ import { usageMoney } from './jev-usage-format'
 import { jevKeyStatusTone } from './model'
 import { ModelSettings } from './model-settings'
 import { SessionBlockCopySettings } from './session-block-copy-settings'
-import { RiskStatus } from './status-panel'
 
 const riskHarness = vi.hoisted(() => ({
   blockerStatus: 'idle' as 'idle' | 'blocked',
@@ -86,12 +85,6 @@ vi.mock('@/components/ui/alert-dialog', () => ({
   ),
 }))
 
-const passReasonState = {
-  isLoading: false,
-  isError: false,
-  data: undefined as unknown,
-}
-
 const refusalGuardsState = {
   isLoading: false,
   isError: false,
@@ -111,38 +104,17 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
   return {
     ...actual,
     useQuery: (options: { queryKey?: unknown[] }) =>
-      options.queryKey?.[1] === 'protocol-entry'
-        ? passReasonState
-        : options.queryKey?.[1] === 'refusal-guards'
-          ? refusalGuardsState
-          : options.queryKey?.[1] === 'jev-intercept'
-            ? jevInterceptState
-            : {
-                data: { items: [], rows: [], more: false },
-                isLoading: false,
-                isError: false,
-              },
+      options.queryKey?.[1] === 'refusal-guards'
+        ? refusalGuardsState
+        : options.queryKey?.[1] === 'jev-intercept'
+          ? jevInterceptState
+          : {
+              data: { items: [], rows: [], more: false },
+              isLoading: false,
+              isError: false,
+            },
   }
 })
-
-function renderStatus() {
-  const client = new QueryClient({
-    defaultOptions: { queries: { retry: false, gcTime: Infinity } },
-  })
-  try {
-    return renderToStaticMarkup(
-      <QueryClientProvider client={client}>
-        <RiskStatus
-          onOpen={() => {}}
-          onOpenSource={() => {}}
-          onLocateRule={() => {}}
-        />
-      </QueryClientProvider>
-    )
-  } finally {
-    client.clear()
-  }
-}
 
 const counts = {
   requests: 1,
@@ -309,32 +281,6 @@ describe('JEV usage display', () => {
     } finally {
       client.clear()
     }
-  })
-})
-
-describe('risk pass reason states', () => {
-  it('keeps loading and failure distinct from a confirmed empty reason list', () => {
-    passReasonState.isLoading = true
-    passReasonState.isError = false
-    passReasonState.data = undefined
-    const loading = renderStatus()
-    expect(loading).toMatch(/读取中|加载中/)
-    expect(loading).not.toMatch(/暂无放行原因/)
-    expect(loading).not.toMatch(/放行原因.*失败/)
-
-    passReasonState.isLoading = false
-    passReasonState.isError = true
-    const failed = renderStatus()
-    expect(failed).toMatch(/放行原因.*失败/)
-    expect(failed).not.toMatch(/暂无放行原因/)
-
-    passReasonState.isError = false
-    passReasonState.data = { passes: [] }
-    const empty = renderStatus()
-    expect(empty).toMatch(/暂无放行原因/)
-    expect(empty).not.toMatch(/放行原因.*失败/)
-    expect(empty).not.toBe(loading)
-    expect(empty).not.toBe(failed)
   })
 })
 

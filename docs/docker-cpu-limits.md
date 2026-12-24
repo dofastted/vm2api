@@ -86,7 +86,10 @@ remote-model compute were not measured.
 
 ## Checks
 
-`node --test test/unit/docker-slot-cpu.test.mjs` covers strict validation,
-legacy defaults, local/cluster argument parity, Claude/GPT and KVM exclusion.
+Validation lives in `crates/control-plane/vm2-slot/src/capacity.rs`
+(`slot_docker_cpus`); the Docker arguments are built in
+`crates/control-plane/vm2-slot/src/spec.rs` (local) and
+`crates/control-plane/vm2-cluster/src/node_spec.rs` (cluster). No Rust test
+covers these rules yet.
 An operator can inspect `HostConfig.NanoCpus` and, on cgroup v2, `cpu.max` inside
 a separately authorized disposable container. Do not load-test serving slots.

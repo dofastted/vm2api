@@ -7,10 +7,15 @@ import type {
 import { describe, expect, it } from 'vitest'
 import {
   MAX_LIVE_ROWS,
-  applyLiveLogBatch,
   applyLiveLogBatchWithMeta,
   removeInFlightLogRows,
 } from './live-merge'
+
+function applyLiveLogBatch(
+  ...args: Parameters<typeof applyLiveLogBatchWithMeta>
+) {
+  return applyLiveLogBatchWithMeta(...args).data
+}
 
 function makeRow(overrides: Partial<UsageLogRow> = {}): UsageLogRow {
   return {

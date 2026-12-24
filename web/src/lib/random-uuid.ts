@@ -1,6 +1,3 @@
-const RFC4122_UUID_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-
 /** RFC4122 UUID v4; works when `crypto.randomUUID` is missing (e.g. HTTP admin UI). */
 export function randomUUID(): string {
   const c = globalThis.crypto
@@ -19,8 +16,4 @@ export function randomUUID(): string {
   bytes[8] = (bytes[8]! & 0x3f) | 0x80
   const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
-}
-
-export function isRfc4122Uuid(value: string): boolean {
-  return RFC4122_UUID_RE.test(value)
 }

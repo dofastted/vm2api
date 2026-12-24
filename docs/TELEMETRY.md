@@ -213,7 +213,7 @@ Bootstrap status uses `telemetry_published`, `telemetry_applied`, and
 obsolete Go-only inventory command is removed; alignment uses the native
 publication action rather than broad process kills or automatic enablement.
 
-A rollout requires matching Node, Go OAuth worker, Rust and cli-node payloads.
+A rollout requires matching control plane, Go OAuth worker, Rust kernel and cli-node payloads.
 The worker must emit actual OAuth-attempt notifications. Old native
 binaries without the capability fail readiness explicitly; there is no shim or
 Go restart fallback. Source/build verification is not payload publication or

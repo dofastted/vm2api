@@ -16,7 +16,7 @@ import unittest
 REPO = Path(__file__).resolve().parents[2]
 INSTALLER = REPO / "deploy" / "install.sh"
 ENTRYPOINT = REPO / "scripts" / "docker-entrypoint.sh"
-ENV_EXAMPLES = (REPO / ".env.example", REPO / "docs" / "deploy" / "env.example")
+ENV_EXAMPLES = (REPO / ".env.example",)
 
 LEAKED_DEFAULT = "123456"
 INSTALLER_DEFS, INSTALLER_DISPATCH, _ = INSTALLER.read_text().partition('\nCOMMAND="install"\n')
