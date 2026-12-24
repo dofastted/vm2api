@@ -259,16 +259,39 @@ pub(super) struct UnifiedUsageLogMeta {
     pub(super) codex_degradation: Option<crate::codex_degraded::CodexDegradedObservation>,
 }
 
+/// Check whether a mid-stream SSE error event carries an explicit upstream content/usage policy
+/// refusal, regardless of whether the decoder assigned HTTP status 0/200/400.
+pub(super) fn is_committed_stream_policy_refusal(err: Option<&CanonicalStreamError>) -> bool {
+    let Some(err) = err else {
+        return false;
+    };
+    let effective_status = if matches!(err.status, 400 | 403 | 422) {
+        err.status
+    } else {
+        400
+    };
+    gateway_risk::pre_dispatch::classify_upstream_400_error(
+        effective_status,
+        Some(err.code.as_str()),
+        err.message.as_str(),
+        None,
+    )
+    .is_some_and(|verdict| verdict.is_policy_refusal)
+}
+
 pub(super) fn committed_stream_log_outcome(
     incomplete: bool,
     transport_error: Option<crate::error::UpstreamTransportKind>,
     event_code: Option<&str>,
+    refusal: bool,
 ) -> (&'static str, Option<String>) {
     use crate::error::UpstreamTransportKind::{IdleTimeout, Timeout};
     if !incomplete {
         return ("verified", None);
     }
-    let code = if matches!(transport_error, Some(Timeout | IdleTimeout))
+    let code = if refusal {
+        "refusal_guard"
+    } else if matches!(transport_error, Some(Timeout | IdleTimeout))
         || event_code == Some("stream_timeout")
     {
         "stream_timeout"

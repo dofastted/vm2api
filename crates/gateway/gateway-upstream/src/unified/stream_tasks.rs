@@ -4,6 +4,7 @@
 //! closures. Preserves exact move/Drop ordering, lease heartbeats, client-disconnect cancellation,
 //! refusal memory, continuation persistence, and usage/billing accounting.
 
+use super::billing_and_logging::is_committed_stream_policy_refusal;
 use super::{
     AnyUpstreamDecoder, Arc, AttemptDiagnostics, AttemptIdMap, BTreeMap, BTreeSet, Bytes,
     CancelledUsageBilling, ClientOutputLimiter, ClientStreamEncoder, CodexReceipt,
@@ -473,11 +474,23 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
 
     if truncated || stream_err_class.is_some() {
         let exit_id = lease_guard.exit_id().map(str::to_owned);
+        let (http_status, error_class) = match stream_err_class {
+            Some(cls) => (
+                if cls == ErrorClass::Client4xx {
+                    400
+                } else {
+                    502
+                },
+                cls,
+            ),
+            None if saw_refusal => (400, ErrorClass::Client4xx),
+            None => (502, ErrorClass::Server5xx),
+        };
         let _ = lease_guard.release_failure(
             ReleaseOutcome::Error,
             FailureReport {
-                http_status: 502,
-                error_class: stream_err_class.unwrap_or(ErrorClass::Server5xx),
+                http_status,
+                error_class,
                 error_message: raw_finish_error_message,
                 quota_headers: quota_hdrs,
                 exit_id,
@@ -547,7 +560,13 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         "verified"
     };
     let error_code = if truncated || stream_err_class.is_some() {
-        Some("upstream_stream_error".to_owned())
+        if saw_refusal {
+            Some("refusal_guard".to_owned())
+        } else if stream_err_class == Some(ErrorClass::Timeout) {
+            Some("stream_timeout".to_owned())
+        } else {
+            Some("upstream_stream_error".to_owned())
+        }
     } else {
         None
     };
@@ -1802,34 +1821,46 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     }
     drop(stream_gemini_lineage_lease);
 
-    if let Some(risk_platform) = risk_platform.filter(|_| saw_refusal) {
-        let refusal_marker = if decoder
-            .stop_details_category()
-            .as_deref()
-            .is_some_and(|c| c.eq_ignore_ascii_case("reasoning_extraction"))
-            || extra_billing
-                .stop_details_category
+    let stream_error_code = stream_error.as_ref().map(|error| error.code.clone());
+    let mid_stream_policy_refusal = is_committed_stream_policy_refusal(stream_error.as_ref());
+    let effective_refusal = saw_refusal || mid_stream_policy_refusal;
+    if let Some(risk_platform) = risk_platform.filter(|_| effective_refusal) {
+        let (http_status, err_code_opt, err_msg, stop_marker_opt) = if saw_refusal {
+            let refusal_marker = if decoder
+                .stop_details_category()
                 .as_deref()
                 .is_some_and(|c| c.eq_ignore_ascii_case("reasoning_extraction"))
-        {
-            "refusal:reasoning_extraction"
+                || extra_billing
+                    .stop_details_category
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("reasoning_extraction"))
+            {
+                "refusal:reasoning_extraction"
+            } else {
+                "refusal"
+            };
+            (200u16, None, "", Some(refusal_marker))
         } else {
-            "refusal"
+            let msg = stream_error
+                .as_ref()
+                .map(|e| e.message.as_str())
+                .unwrap_or("");
+            (400u16, stream_error_code.as_deref(), msg, None)
         };
         let recorded_ban = pre_dispatch
             .record_upstream_400_refusal_or_session_ban(
                 &risk_principal,
                 ctx_clone.request_id.as_str(),
-                200,
-                None,
-                "",
-                Some(refusal_marker),
+                http_status,
+                err_code_opt,
+                err_msg,
+                stop_marker_opt,
             )
             .await
             .ok()
             .flatten();
         {
-            let allow_device_ban = refusal_marker != "refusal:reasoning_extraction"
+            let allow_device_ban = stop_marker_opt != Some("refusal:reasoning_extraction")
                 || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
             let refusal_body = inbound_json.as_deref().unwrap_or(&Value::Null);
             let refusal_hdrs = flatten_headers_lowercase(&ctx_clone.headers);
@@ -1838,10 +1869,10 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                     inbound_json: refusal_body,
                     headers: &refusal_hdrs,
                     request_id: ctx_clone.request_id.as_str(),
-                    http_status: 200,
-                    error_code: None,
-                    error_message: "",
-                    stop_reason: Some(refusal_marker),
+                    http_status,
+                    error_code: err_code_opt,
+                    error_message: err_msg,
+                    stop_reason: stop_marker_opt,
                     device_trusted: ctx_clone.api_key.trusts_inbound_device_id()
                         && allow_device_ban,
                     is_auto_mode_classifier: false,
@@ -1851,7 +1882,6 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         }
     }
 
-    let stream_error_code = stream_error.as_ref().map(|error| error.code.clone());
     if truncated || saw_error_event {
         let exit_id = lease_guard.exit_id().map(str::to_owned);
         let failure = if is_committed_gemini_stream_channel(target_channel) {
@@ -1871,6 +1901,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 ),
                 transport_error,
                 stream_error_code.as_deref(),
+                effective_refusal,
             );
             report.quota_headers = quota_hdrs;
             report.exit_id = exit_id;
@@ -1917,6 +1948,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         truncated || saw_error_event,
         transport_error,
         stream_error_code.as_deref(),
+        effective_refusal,
     );
     let gemini_log_action = if truncated || saw_error_event {
         if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
@@ -2096,7 +2128,7 @@ fn classify_committed_gemini_stream_failure(
             .to_failure_report(exit_id)
         }
         _ => {
-            let mut report = decoded_stream_failure(true, transport, None);
+            let mut report = decoded_stream_failure(true, transport, None, false);
             report.quota_headers = quota_headers;
             report.exit_id = exit_id;
             report
@@ -2110,7 +2142,15 @@ fn decoded_stream_failure(
     codex: bool,
     transport: Option<crate::error::UpstreamTransportKind>,
     event_code: Option<&str>,
+    refusal: bool,
 ) -> FailureReport {
+    if refusal {
+        return FailureReport {
+            http_status: 400,
+            error_class: ErrorClass::Client4xx,
+            ..FailureReport::default()
+        };
+    }
     if codex {
         // Preserve explicit upstream errors even if the socket subsequently resets.
         let class = match event_code {
@@ -2147,6 +2187,15 @@ fn decoded_stream_failure(
 #[cfg(test)]
 mod decoded_failure_tests {
     use super::*;
+
+    #[test]
+    fn mid_stream_refusal_reports_client_4xx_instead_of_502() {
+        for codex in [false, true] {
+            let report = decoded_stream_failure(codex, None, Some("refusal_guard"), true);
+            assert_eq!(report.http_status, 400);
+            assert_eq!(report.error_class, ErrorClass::Client4xx);
+        }
+    }
     use crate::error::UpstreamTransportKind::{IdleTimeout, StreamReset};
     #[test]
     fn only_codex_clients_on_managed_responses_streams_opt_in() {
@@ -2198,23 +2247,23 @@ mod decoded_failure_tests {
             (Some(StreamReset), None),
             (None, Some("upstream_stream_error")),
         ] {
-            let report = decoded_stream_failure(true, kind, code);
+            let report = decoded_stream_failure(true, kind, code, false);
             assert_eq!(report.error_class, ErrorClass::Transport);
             assert_eq!(report.retry_after_sec, Some(0));
             assert_eq!(report.http_status, 200);
         }
         assert_eq!(
-            decoded_stream_failure(true, None, None).error_class,
+            decoded_stream_failure(true, None, None, false).error_class,
             ErrorClass::RequestProtocol
         );
         for (kind, code) in [(Some(IdleTimeout), None), (None, Some("stream_timeout"))] {
             assert_eq!(
-                decoded_stream_failure(true, kind, code).error_class,
+                decoded_stream_failure(true, kind, code, false).error_class,
                 ErrorClass::Timeout
             );
         }
         for code in ["server_is_overloaded", "overloaded_error"] {
-            let report = decoded_stream_failure(true, None, Some(code));
+            let report = decoded_stream_failure(true, None, Some(code), false);
             assert_eq!(report.error_class, ErrorClass::Overloaded529);
             assert_eq!(report.http_status, 503);
             assert_eq!(report.retry_after_sec, Some(0));
@@ -2228,11 +2277,14 @@ mod decoded_failure_tests {
             "authentication_error",
             "unknown",
         ] {
-            let report = decoded_stream_failure(true, Some(StreamReset), Some(code));
+            let report = decoded_stream_failure(true, Some(StreamReset), Some(code), false);
             assert_eq!(report.error_class, ErrorClass::Server5xx);
             assert_eq!(report.retry_after_sec, None);
         }
-        assert_eq!(decoded_stream_failure(false, None, None).http_status, 502);
+        assert_eq!(
+            decoded_stream_failure(false, None, None, false).http_status,
+            502
+        );
     }
 
     #[test]

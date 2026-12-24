@@ -270,13 +270,14 @@ pub(super) fn responses_encoders_use_codex_keepalive_event_only_for_codex_user_a
 
 pub(super) fn committed_stream_log_distinguishes_timeouts_from_other_truncation() {
     use crate::error::UpstreamTransportKind::{IdleTimeout, StreamReset, Timeout};
+    use crate::unified::billing_and_logging::is_committed_stream_policy_refusal;
     for (kind, code) in [
         (Some(Timeout), None),
         (Some(IdleTimeout), None),
         (None, Some("stream_timeout")),
     ] {
         assert_eq!(
-            committed_stream_log_outcome(true, kind, code),
+            committed_stream_log_outcome(true, kind, code, false),
             ("incomplete", Some("stream_timeout".to_owned()))
         );
     }
@@ -286,14 +287,47 @@ pub(super) fn committed_stream_log_distinguishes_timeouts_from_other_truncation(
         (None, Some("generic_failure")),
     ] {
         assert_eq!(
-            committed_stream_log_outcome(true, kind, code),
+            committed_stream_log_outcome(true, kind, code, false),
             ("incomplete", Some("upstream_stream_error".to_owned()))
         );
     }
+    for (kind, code) in [
+        (Some(StreamReset), None),
+        (None, Some("invalid_request_error")),
+        (Some(Timeout), Some("refusal_guard")),
+    ] {
+        assert_eq!(
+            committed_stream_log_outcome(true, kind, code, true),
+            ("incomplete", Some("refusal_guard".to_owned()))
+        );
+    }
     assert_eq!(
-        committed_stream_log_outcome(false, None, None),
+        committed_stream_log_outcome(false, None, None, false),
         ("verified", None)
     );
+    assert_eq!(
+        committed_stream_log_outcome(false, None, None, true),
+        ("verified", None)
+    );
+
+    let policy_err = gateway_ir::CanonicalStreamError {
+        code: "invalid_request_error".into(),
+        message: "Output blocked by content filtering policy".to_owned(),
+        status: 200,
+        retryable: false,
+        is_context_length_exceeded: false,
+    };
+    assert!(is_committed_stream_policy_refusal(Some(&policy_err)));
+
+    let overload_err = gateway_ir::CanonicalStreamError {
+        code: "overloaded_error".into(),
+        message: "Overloaded".to_owned(),
+        status: 529,
+        retryable: true,
+        is_context_length_exceeded: false,
+    };
+    assert!(!is_committed_stream_policy_refusal(Some(&overload_err)));
+    assert!(!is_committed_stream_policy_refusal(None));
 }
 
 pub(super) fn streaming_encode_entry_emits_text_tail_before_tool_use_block() {
