@@ -230,6 +230,9 @@ mod tests {
         broken_before: Vec<&'static str>,
         broken_after: Vec<&'static str>,
         no_program: bool,
+        /// Its first check after the rebuild fails.
+        flaky_after: Vec<&'static str>,
+        failed_once: Mutex<Vec<String>>,
         rebuilt: Mutex<Vec<String>>,
     }
 
@@ -252,7 +255,13 @@ mod tests {
                 let after = self.rebuilt.lock().iter().any(|r| r == id);
                 let broken = self.broken_before.iter().any(|r| *r == id)
                     || (after && self.broken_after.iter().any(|r| *r == id));
-                if broken {
+                let flaked = after && self.flaky_after.iter().any(|r| *r == id) && {
+                    let mut seen = self.failed_once.lock();
+                    let first = !seen.iter().any(|r| r == id);
+                    seen.push(id.to_owned());
+                    first
+                };
+                if broken || flaked {
                     Err("no answer".to_owned())
                 } else {
                     Ok(())
@@ -299,6 +308,19 @@ mod tests {
                 ("later", "not_attempted"),
             ]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_failed_check_after_the_rebuild_is_retried() {
+        let fake = Fake {
+            flaky_after: vec!["px"],
+            ..Fake::default()
+        };
+
+        let report = replace_go_helpers(&fake, &["px".to_owned()]).await;
+
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["items"][0]["result"], "replaced", "{report}");
     }
 
     #[tokio::test]
