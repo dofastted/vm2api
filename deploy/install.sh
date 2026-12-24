@@ -3740,8 +3740,12 @@ cmd_uninstall() {
 
 ensure_migrate_script() {
   local script="${INSTALL_DIR}/deploy/replace-db-to-pg.sh"
-  local self_dir=""
-  if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+  local self_dir="" old_target=0
+  # Only releases up to LAST_NODE_RELEASE can migrate SQLite, and they do it with their own script.
+  if [ -n "$TARGET_VERSION" ] && semver_ge "$LAST_NODE_RELEASE" "$TARGET_VERSION"; then
+    old_target=1
+  fi
+  if [ "$old_target" = 0 ] && [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
     self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     if [ -f "${self_dir}/replace-db-to-pg.sh" ]; then
       if [ "${self_dir}/replace-db-to-pg.sh" != "$script" ]; then
