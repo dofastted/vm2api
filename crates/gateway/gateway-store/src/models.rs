@@ -1147,6 +1147,16 @@ pub struct RoutingSnapshot {
     pub raw: serde_json::Value,
 }
 
+impl RoutingSnapshot {
+    /// Ingress has bounded the caller's body. The authenticated hop also carries the
+    /// gateway's serialized envelope, which can push an exact-limit body over the limit.
+    /// Omit an unset policy so standalone kernels retain their own defaults.
+    pub fn kernel_request_limit(&self, envelope_bytes: usize) -> Option<usize> {
+        let bytes = vm2_core::config::max_request_bytes(Some(&self.raw), 0.0) as usize;
+        (bytes > 0).then_some(bytes.max(envelope_bytes))
+    }
+}
+
 /// `usage_logs` row, including the immutable image settlement when present.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct UsageLogRow {
@@ -1559,6 +1569,18 @@ pub struct KeyRecentRequestsPage {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn kernel_request_limit_allows_framing_for_an_exact_limit_request() {
+        let mut routing = RoutingSnapshot::default();
+        assert_eq!(routing.kernel_request_limit(1024), None);
+        for mib in [128usize, 8] {
+            routing.raw = json!({"failover":{"max_request_mib":mib}});
+            let bytes = mib << 20;
+            assert_eq!(routing.kernel_request_limit(1024), Some(bytes));
+            assert_eq!(routing.kernel_request_limit(bytes + 500), Some(bytes + 500));
+        }
+    }
 
     #[test]
     fn device_id_trust_defaults_to_trusted_and_relay_key_drops_device() {
