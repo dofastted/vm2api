@@ -22,6 +22,10 @@ test('Dockerfiles, entrypoint, and release workflow package static musl kin-prox
   assert.match(arm64, /COPY --from=helpers \/out\/kin-egress /)
   assert.doesNotMatch(arm64, /KIN_EGRESS_BIN=\/opt\/vm2api\/bin\/kin-egress/)
   assert.doesNotMatch(arm64, /KIN_CLUSTER_EGRESS_BIN=\/opt\/vm2api\/cluster-bin-amd64\/kin-egress/)
+  // Node slots are linux/amd64 whatever the control plane runs on, in both install modes.
+  const armCompose = fs.readFileSync(path.join(repoRoot, 'docker-compose.arm64.yml'), 'utf8')
+  assert.match(arm64, /COPY --from=payload \/payload\/bin\/kin-egress \/opt\/vm2api\/cluster-bin-amd64\/kin-proxy/)
+  assert.doesNotMatch(armCompose, /KIN_CLUSTER_EGRESS_BIN/)
   assert.match(entry, /ensure_bin kin-proxy/)
   assert.match(entry, /ensure_bin kin-egress/)
   assert.match(release, /kin-proxy-linux-amd64/)
