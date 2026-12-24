@@ -1211,7 +1211,11 @@ pub fn emit_sideband_observability(
                 error_code: row.error_code.clone(),
                 error_class: error_class.map(str::to_owned),
                 summary_json,
-                inbound_body_json: body.clone(),
+                inbound_body_json: if session_key.is_some_and(|s| s.starts_with("audio-probe-")) {
+                    crate::codex_degraded::redact_probe_audio(body)
+                } else {
+                    body.clone()
+                },
                 created_at: row.created_at.clone(),
             });
         }

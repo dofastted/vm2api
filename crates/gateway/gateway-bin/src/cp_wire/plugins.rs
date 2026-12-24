@@ -22,8 +22,8 @@ use gateway_upstream::prompt_translation::{
 use serde_json::{Value, json};
 use vm2_jobs::{JobOutcome, JobRunner, JobSpec, job};
 use vm2_monitors::openai_degraded::{
-    OpenAiDegradedMonitor, OpenAiDegradedWorld, OpenAiSlotInfo, PLUGIN_ID, PluginRunError,
-    ProxyCandidate,
+    CUSTOM_AUDIO_ID, OpenAiDegradedMonitor, OpenAiDegradedWorld, OpenAiSlotInfo, PLUGIN_ID,
+    PluginRunError, ProxyCandidate,
 };
 use vm2_panel::handlers::plugins::{PluginApiError, PluginRuntime, plugins_list_payload};
 use vm2_panel::handlers::slots::cache::ListCache;
@@ -281,12 +281,23 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
         model: &'a str,
         session_id: &'a str,
         timeout_ms: u64,
-        question: Option<&'a str>,
+        prompt: &'a str,
+        audio: Option<&'a Value>,
     ) -> BoxFut<'a, Value> {
         Box::pin(async move {
             self.monitors_shared
-                .probe_codex_degradation(vm_id, model, session_id, timeout_ms, question)
+                .probe_codex_degradation(vm_id, model, session_id, timeout_ms, prompt, audio)
                 .await
+        })
+    }
+
+    fn load_custom_audio(&self) -> BoxFut<'_, Result<Option<PluginRecord>, String>> {
+        Box::pin(async move {
+            self.store
+                .plugins()
+                .get_plugin(CUSTOM_AUDIO_ID)
+                .await
+                .map_err(|e| e.to_string())
         })
     }
 
@@ -951,6 +962,33 @@ impl PluginRuntime for GatewayPlugins {
             .await
             .map_err(map_err)
     }
+
+    async fn get_plugin_audio(&self, id: &str, kind: &str) -> Result<Value, PluginApiError> {
+        if id != PLUGIN_ID {
+            return Err(unknown_plugin(id));
+        }
+        self.openai_degraded.audio_clip(kind).await.map_err(map_err)
+    }
+
+    async fn put_plugin_audio(&self, id: &str, body: &Value) -> Result<Value, PluginApiError> {
+        if id != PLUGIN_ID {
+            return Err(unknown_plugin(id));
+        }
+        self.openai_degraded
+            .put_custom_audio(body)
+            .await
+            .map_err(map_err)
+    }
+
+    async fn delete_plugin_audio(&self, id: &str) -> Result<Value, PluginApiError> {
+        if id != PLUGIN_ID {
+            return Err(unknown_plugin(id));
+        }
+        self.openai_degraded
+            .delete_custom_audio()
+            .await
+            .map_err(map_err)
+    }
 }
 
 /// Late-bound plugin runtime holder attached to `PanelState` before monitors are constructed.
@@ -1011,6 +1049,27 @@ impl PluginRuntime for LatePlugins {
         self.get()
             .ok_or_else(plugins_not_ready)?
             .recover_plugin_slot(id, body)
+            .await
+    }
+
+    async fn get_plugin_audio(&self, id: &str, kind: &str) -> Result<Value, PluginApiError> {
+        self.get()
+            .ok_or_else(plugins_not_ready)?
+            .get_plugin_audio(id, kind)
+            .await
+    }
+
+    async fn put_plugin_audio(&self, id: &str, body: &Value) -> Result<Value, PluginApiError> {
+        self.get()
+            .ok_or_else(plugins_not_ready)?
+            .put_plugin_audio(id, body)
+            .await
+    }
+
+    async fn delete_plugin_audio(&self, id: &str) -> Result<Value, PluginApiError> {
+        self.get()
+            .ok_or_else(plugins_not_ready)?
+            .delete_plugin_audio(id)
             .await
     }
 }

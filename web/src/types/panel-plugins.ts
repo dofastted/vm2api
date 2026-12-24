@@ -21,6 +21,18 @@ export type ProbeQuestion = {
   answer: string
 }
 
+export type ProbeAudioKind = 'minimal' | 'digits' | 'custom'
+
+/** The uploaded clip without its audio. */
+export type CustomProbeAudio = {
+  filename: string
+  bytes: number
+  duration_ms: number
+  answer: string
+  prompt: string
+  updated_at: string
+}
+
 export type OpenAiDegradedConfig = {
   interval_sec: number
   model: string
@@ -31,6 +43,8 @@ export type OpenAiDegradedConfig = {
   restrict_on_degraded: boolean
   test_question_on_normal?: boolean
   custom_question?: ProbeQuestion | null
+  /** Unset on rows saved before the choice existed, which means `digits`. */
+  probe_audio?: ProbeAudioKind
   timeout_ms: number
   concurrency: number
 }
@@ -223,6 +237,7 @@ export type PluginDetail<
   Config = OpenAiDegradedConfig,
   Stats = PluginStats,
 > = PluginSummary<Config, Stats> & {
+  custom_audio?: CustomProbeAudio | null
   slots: PluginSlotState[]
   runs: PluginRunRecord[]
 }
