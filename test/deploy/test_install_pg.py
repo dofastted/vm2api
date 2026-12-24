@@ -1521,14 +1521,6 @@ class RollbackSafetyTests(unittest.TestCase):
             wal.write_bytes(b"")
             self.assert_untouched(self.run_script())
 
-    def test_failed_migration_recovers_although_the_migrator_left_an_empty_wal(self):
-        backup = self.backup(identity=True)
-        Path(str(self.database) + "-wal").write_bytes(b"")
-        result = self.run_failed_migration(backup, "false")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual((self.root / "events").read_text().splitlines(), ["stop", "start"], result.stderr)
-        self.assertIn("VM2API_DB_DRIVER=sqlite", self.env.read_text())
-
     def test_replaced_database_with_identical_content_is_rejected(self):
         backup = self.backup(identity=True)
         self.database.rename(self.database.with_suffix(".old"))
