@@ -26,6 +26,7 @@ import {
   type ClusterMachine,
 } from '@/features/cluster/model'
 import type { SshPanelTab } from '@/features/cluster/ssh-panel'
+import { CardMore } from '@/features/mobile/card-more'
 import { ActiveVmBadge } from '@/features/vm/active-vm-badge'
 import { TierBadge } from '@/features/vm/tier-badge'
 
@@ -234,7 +235,7 @@ function SlotTable({
       className='overflow-x-auto [contain:inline-size] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
     >
       <div
-        className={cn('grid min-w-[900px] gap-x-3', SLOT_GRID)}
+        className={cn('m-cards grid min-w-[900px] gap-x-3', SLOT_GRID)}
         role='table'
         aria-label={`${m.name} 槽位`}
       >
@@ -285,11 +286,15 @@ function SlotTable({
                 role='row'
                 className='col-span-full grid h-[38px] grid-cols-subgrid items-center border-b border-border/40 px-4 text-[13px] last:border-b-0 hover:bg-muted/40'
               >
-                <div role='cell' className='flex min-w-0 items-center gap-1.5'>
+                <div
+                  role='cell'
+                  data-m='head'
+                  className='flex min-w-0 items-center gap-1.5'
+                >
                   <Link
                     to='/vm/$id'
                     params={{ id: vm.id }}
-                    className='truncate font-semibold hover:underline'
+                    className='truncate font-semibold hover:underline max-md:-my-2.5 max-md:block max-md:py-3.5'
                     title={
                       vm.email
                         ? `${vm.name || vm.id} · ${vm.email}`
@@ -300,14 +305,20 @@ function SlotTable({
                   </Link>
                   <ActiveVmBadge vm={vm} />
                 </div>
-                <div role='cell'>
+                <div role='cell' data-m='end'>
                   <TierBadge vm={vm} />
                 </div>
-                <div role='cell' className='field-metric font-semibold'>
+                <div
+                  role='cell'
+                  data-m='more'
+                  data-label='内存'
+                  className='field-metric font-semibold'
+                >
                   {memText(vm)}
                 </div>
                 <div
                   role='cell'
+                  data-label='账号池'
                   className={cn('truncate', !pool && 'text-muted-foreground')}
                   title={pool || undefined}
                 >
@@ -322,16 +333,21 @@ function SlotTable({
                 </div>
                 <div
                   role='cell'
+                  data-m='more'
+                  data-half
+                  data-label='出口'
                   className='truncate text-muted-foreground'
                   title={proxy}
                 >
                   {proxy}
                 </div>
-                <div role='cell' className='min-w-0 truncate'>
+                <div role='cell' data-label='状态' className='min-w-0 truncate'>
                   <StatusMark tone={slotStatusTone(vm)} />
                 </div>
                 <div
                   role='cell'
+                  data-m='more'
+                  data-label='在途'
                   className={cn(
                     'field-metric text-right',
                     !inflight && 'text-muted-foreground'
@@ -341,6 +357,7 @@ function SlotTable({
                 </div>
                 <div
                   role='cell'
+                  data-label='今日花费'
                   className={cn(
                     'field-metric text-right',
                     !today && 'text-muted-foreground'
@@ -348,7 +365,7 @@ function SlotTable({
                 >
                   {fmtUsd(today, 2)}
                 </div>
-                <div role='cell' className='text-right'>
+                <div role='cell' data-m='more' data-half className='text-right'>
                   {canManage ? (
                     migrateDisabled ? (
                       <DisabledTooltip tip={migrateHint}>
@@ -378,6 +395,7 @@ function SlotTable({
                     '—'
                   )}
                 </div>
+                <CardMore as='div' label={vmLabel} />
               </div>
             )
           })}
