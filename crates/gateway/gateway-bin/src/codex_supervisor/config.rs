@@ -60,11 +60,9 @@ impl SharedCodexKernelPaths {
 
 #[derive(Clone, Debug)]
 pub struct PerSlotCodexKernelPaths {
-    pub vm_dir: PathBuf,
     pub run_dir: PathBuf,
     pub sock_path: PathBuf,
     pub cfg_path: PathBuf,
-    pub limit_path: PathBuf,
     pub bin_marker_path: PathBuf,
     pub token_path: PathBuf,
     pub cred_path: PathBuf,
@@ -79,13 +77,11 @@ impl PerSlotCodexKernelPaths {
         Self {
             sock_path: run_dir.join("codex-kernel.sock"),
             cfg_path: run_dir.join("codex-kernel.json"),
-            limit_path: run_dir.join("codex-kernel.limit"),
             bin_marker_path: run_dir.join("codex-kernel.bin"),
             token_path: run_dir.join("internal.token"),
             cred_path: vm_dir.join("codex-credentials.json"),
             installation_id_path: run_dir.join("codex-installation-id"),
             log_path: run_dir.join("codex-kernel.log"),
-            vm_dir,
             run_dir,
         }
     }
@@ -246,16 +242,22 @@ pub(super) fn codex_upstream_transport(routing: &Value) -> &'static str {
         .filter(|v| v.is_object())
         .unwrap_or(routing);
     let ws_off = root
-        .get("websocket")
-        .and_then(|w| w.get("enabled"))
+        .pointer("/vendors/openai/scheduler/websocket_enabled")
         .and_then(Value::as_bool)
-        == Some(false);
-    let codex_ws_off = root
-        .get("codex")
-        .and_then(|c| c.get("websocket"))
-        .and_then(|w| w.get("enabled"))
-        .and_then(Value::as_bool)
-        == Some(false);
+        .map(|v| !v)
+        .unwrap_or_else(|| {
+            root.get("websocket")
+                .and_then(|w| w.get("enabled"))
+                .and_then(Value::as_bool)
+                == Some(false)
+        });
+    let codex_ws_off = root.get("vendors").is_none()
+        && root
+            .get("codex")
+            .and_then(|c| c.get("websocket"))
+            .and_then(|w| w.get("enabled"))
+            .and_then(Value::as_bool)
+            == Some(false);
     let explicit_http = root
         .get("codex")
         .and_then(|c| c.get("upstream_transport"))

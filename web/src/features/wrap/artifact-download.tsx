@@ -40,14 +40,6 @@ export const CRAG_ASSETS = [
   'manifest.json',
 ] as const
 
-export const CRAGGEMINI_ASSETS = [
-  'craggemini',
-  'craggemini.payload.enc',
-  'libagy_bridge.so',
-  'crag-license-public.pem',
-  'manifest.json',
-] as const
-
 type Access = {
   crag_asset?: string
   products: Record<
@@ -606,7 +598,7 @@ export function ArtifactDownload({
                 </strong>
                 （服务{snapshot?.service?.active ? '运行中' : '未启动'}）
                 {isDowngrade
-                  ? '；所选版本低于当前已安装版本，如需退回请前往「设置 → Gemini 维护」执行回滚。'
+                  ? '；所选版本低于当前已安装版本，如需退回请前往「设置 › Google › 宿主」执行回滚。'
                   : '。'}
               </span>
             </p>

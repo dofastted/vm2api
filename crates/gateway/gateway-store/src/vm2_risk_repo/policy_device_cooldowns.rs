@@ -125,6 +125,125 @@ pub struct ViolationOutcome {
 pub struct UpstreamOutcome {
     pub started: bool,
     pub record: Option<CooldownRecord>,
+    #[serde(skip)]
+    pub receipt: Option<UpstreamMarkerReceipt>,
+}
+
+/// One upstream marker as [`PolicyDeviceCooldownsRepo::start_upstream_cooldown`] wrote it, with
+/// the row before and after, so that a false positive can be taken back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UpstreamMarkerReceipt {
+    device_id: String,
+    fingerprint: String,
+    marked_at_ms: i64,
+    prior: Option<CooldownRecord>,
+    written: CooldownRecord,
+}
+
+impl UpstreamMarkerReceipt {
+    fn marks(&self, entry: &Value) -> bool {
+        entry.get("upstream") == Some(&Value::Bool(true))
+            && entry.get("fp").and_then(Value::as_str) == Some(self.fingerprint.as_str())
+    }
+
+    fn is_own_marker(&self, entry: &Value) -> bool {
+        self.marks(entry) && entry.get("ts").and_then(Value::as_i64) == Some(self.marked_at_ms)
+    }
+
+    /// The row without this marker after others have written to it; `None` when nothing is left.
+    fn taken_out_of(&self, current: &CooldownRecord) -> Option<CooldownRecord> {
+        let mut entries: Vec<Value> = current
+            .entries()
+            .iter()
+            .filter(|e| !self.is_own_marker(e))
+            .cloned()
+            .collect();
+        let replaced = self.prior.iter().flat_map(|p| p.entries());
+        entries.extend(replaced.filter(|e| self.marks(e)).cloned());
+        if entries.is_empty() {
+            return None;
+        }
+        let mut row = current.clone();
+        // Someone who extended the cooldown since set their own end. Otherwise it is ours to
+        // work out again from the remaining markers, unless local strikes may have set it.
+        let strikes_cooled = |r: &CooldownRecord| r.strike_count >= DISTINCT_FINGERPRINTS_THRESHOLD;
+        if current.cooldown_expires_at == self.written.cooldown_expires_at
+            && !strikes_cooled(current)
+            && !self.prior.as_ref().is_some_and(strikes_cooled)
+        {
+            row.cooldown_expires_at = entries
+                .iter()
+                .filter(|e| e.get("upstream") == Some(&Value::Bool(true)))
+                .filter_map(|e| e.get("ts").and_then(Value::as_i64))
+                .map(|ts| iso_from_ms(ts + UPSTREAM_REFUSAL_COOLDOWN_MS))
+                .max()
+                .unwrap_or_else(|| EPOCH_ISO.to_string());
+        }
+        row.distinct_fingerprints = Value::Array(entries);
+        Some(row)
+    }
+}
+
+/// `hit_count` and `last_seen_at` move whenever a cooling device is turned away, so they are not
+/// part of what a write said.
+fn same_penalty(a: &CooldownRecord, b: &CooldownRecord) -> bool {
+    a.first_seen_at == b.first_seen_at
+        && a.cooldown_expires_at == b.cooldown_expires_at
+        && a.strike_count == b.strike_count
+        && a.distinct_fingerprints == b.distinct_fingerprints
+        && a.last_category == b.last_category
+        && a.last_reason == b.last_reason
+}
+
+/// Take `receipt`'s marker back. Restores the earlier row when nothing else has been written since.
+pub(crate) async fn retract_upstream_marker(
+    conn: &mut deadpool_postgres::Client,
+    receipt: &UpstreamMarkerReceipt,
+) -> Vm2Result<bool> {
+    let id = receipt.device_id.as_str();
+    let tx = conn.transaction().await.map_err(map_pg_err)?;
+    tx.execute(LOCK_SQL, &[&id]).await.map_err(map_pg_err)?;
+    let Some(current) = get_raw(&tx, id).await? else {
+        return Ok(false);
+    };
+    // A later refusal of the same prompt writes its own marker over this one; that one stays.
+    if !current.entries().iter().any(|e| receipt.is_own_marker(e)) {
+        return Ok(false);
+    }
+    let restored = if same_penalty(&current, &receipt.written) {
+        receipt.prior.clone()
+    } else {
+        receipt.taken_out_of(&current)
+    };
+    match restored {
+        None => {
+            tx.execute(
+                "DELETE FROM policy_device_cooldowns WHERE device_id = $1",
+                &[&id],
+            )
+            .await
+        }
+        Some(row) => {
+            let fingerprints = json_stringify(&row.distinct_fingerprints);
+            tx.execute(
+                "UPDATE policy_device_cooldowns SET cooldown_expires_at = $2, strike_count = $3,
+                    distinct_fingerprints = $4, last_category = $5, last_reason = $6
+                 WHERE device_id = $1",
+                &[
+                    &id,
+                    &row.cooldown_expires_at,
+                    &row.strike_count,
+                    &fingerprints,
+                    &row.last_category,
+                    &row.last_reason,
+                ],
+            )
+            .await
+        }
+    }
+    .map_err(map_pg_err)?;
+    tx.commit().await.map_err(map_pg_err)?;
+    Ok(true)
 }
 
 fn normalize_entry(item: &Value, now_ms: i64) -> Option<Map<String, Value>> {
@@ -506,7 +625,7 @@ impl PolicyDeviceCooldownsRepo {
             !(is_upstream(e) && e.get("fp").and_then(Value::as_str) == Some(marker_fp.as_str()))
         });
         let mut marker = Map::new();
-        marker.insert("fp".into(), Value::String(marker_fp));
+        marker.insert("fp".into(), Value::String(marker_fp.clone()));
         marker.insert("ts".into(), Value::from(now_ms));
         marker.insert("upstream".into(), Value::Bool(true));
         entries.push(marker);
@@ -548,9 +667,17 @@ impl PolicyDeviceCooldownsRepo {
         .map_err(map_pg_err)?;
         let raw = get_raw(&tx, id).await?;
         tx.commit().await.map_err(map_pg_err)?;
+        let receipt = raw.clone().map(|written| UpstreamMarkerReceipt {
+            device_id: id.to_string(),
+            fingerprint: marker_fp,
+            marked_at_ms: now_ms,
+            prior: rec,
+            written,
+        });
         Ok(Some(UpstreamOutcome {
             started: !running,
             record: active_only(raw.clone(), &now_iso).or(raw),
+            receipt,
         }))
     }
 

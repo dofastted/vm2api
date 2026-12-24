@@ -15,7 +15,6 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import * as apiModule from '@/lib/api'
 import { keyScopePreviewQueryOptions } from '@/features/keys/queries'
-import { StickyPane } from '@/features/settings/sticky-pane'
 import * as poolsApiModule from './api'
 import { PoolKeysTab } from './keys-tab'
 import {
@@ -36,7 +35,6 @@ import {
   POOL_LOCKED_DEFAULTS,
   POOL_MODEL_TOKEN_ANTHROPIC_LEGACY,
   POOL_MODEL_TOKEN_ANTHROPIC_NEW,
-  poolAllowsModel,
   poolModelsSummaryLabel,
   poolToDraft,
   resolveGlobalStickyPoolDefaults,
@@ -245,9 +243,9 @@ describe('v4 locked defaults & provider prompt lock', () => {
   it('enforces all v4 locked default values on new pool drafts', () => {
     expect(POOL_LOCKED_DEFAULTS.exclusive_members).toBe(false)
     expect(POOL_LOCKED_DEFAULTS.session_overflow_policy).toBe(
-      'wait_then_spill'
+      'spill_immediately'
     )
-    expect(POOL_LOCKED_DEFAULTS.session_busy_wait_ms).toBe(5000)
+    expect(POOL_LOCKED_DEFAULTS.session_busy_wait_ms).toBe(0)
     expect(POOL_LOCKED_DEFAULTS.machine_ttl_seconds).toBe(604800)
     expect(POOL_LOCKED_DEFAULTS.session_ttl_seconds).toBe(86400)
     expect(POOL_LOCKED_DEFAULTS.session_queue_max).toBe(16)
@@ -258,8 +256,8 @@ describe('v4 locked defaults & provider prompt lock', () => {
     const draft = createDefaultPoolDraft()
     expect(draft.intra_tier_strategy).toBe('inherit')
     expect(draft.exclusive_members).toBe(false)
-    expect(draft.session_overflow_policy).toBe('wait_then_spill')
-    expect(draft.session_busy_wait_ms).toBe(5000)
+    expect(draft.session_overflow_policy).toBe('spill_immediately')
+    expect(draft.session_busy_wait_ms).toBe(0)
     expect(draft.machine_ttl_seconds).toBe(604800)
     expect(draft.session_ttl_seconds).toBe(86400)
     expect(draft.session_queue_max).toBe(16)
@@ -784,27 +782,6 @@ describe('related page regressions (/system, /keys, /settings)', () => {
     expect(source).toContain("to='/pools'")
   })
 
-  it('/settings StickyPane splits device TTL (7d) and session TTL (24h) without D3/D4 violations', () => {
-    const source = readFileSync(
-      new URL('../settings/sticky-pane.tsx', import.meta.url),
-      'utf8'
-    )
-    expect(source).not.toContain('KIN_SCHEDULER_MODE')
-    expect(source).not.toContain('fallback_node')
-    expect(source).not.toContain('X-VM2API-Session-Id')
-
-    const html = renderToStaticMarkup(
-      createElement(StickyPane, {
-        value: { enabled: true },
-        onChange: () => {},
-      })
-    )
-    expect(html).toContain('默认设备粘性 TTL')
-    expect(html).toContain('7 天')
-    expect(html).toContain('默认会话粘性 TTL')
-    expect(html).toContain('24 小时')
-  })
-
   it('matches shared golden model allowlist fixture and presets', () => {
     const golden = JSON.parse(
       readFileSync(
@@ -820,13 +797,6 @@ describe('related page regressions (/system, /keys, /settings)', () => {
       tier: 'new' | 'legacy' | null
     }>) {
       expect(classifyAnthropicModelTier(tc.model)).toBe(tc.tier)
-    }
-    for (const mc of golden.match_cases as Array<{
-      allowlist: string[]
-      model: string
-      allowed: boolean
-    }>) {
-      expect(poolAllowsModel(mc.allowlist, mc.model)).toBe(mc.allowed)
     }
 
     expect(detectPoolModelPreset([])).toBe('all')
@@ -1234,7 +1204,7 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
     )
     expect(inheritHtml).toContain('id="pool-intra-strategy"')
     expect(inheritHtml).toContain('id="pool-idle-first-window"')
-    expect(inheritHtml).toContain('所有策略')
+    expect(inheritHtml).toContain('空闲会话不占执行位')
 
     const cacheFirstHtml = renderToStaticMarkup(
       createElement(

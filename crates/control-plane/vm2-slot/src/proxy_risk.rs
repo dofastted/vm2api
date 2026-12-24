@@ -11,13 +11,16 @@ use serde_json::Value;
 pub const LEGACY_ACCOUNT_MIN_AGE_DAYS: i64 = 3;
 pub const LEGACY_ACCOUNT_MIN_AGE_MS: i64 = LEGACY_ACCOUNT_MIN_AGE_DAYS * 86_400_000;
 
-/// High-risk datacenter / transit ISP substrings observed in the 2026-12-23/24 ban wave
+/// High-risk datacenter / transit ISP substrings
 /// (`geo_isp`, `geo_v6_isp`, `label`, `host`). Matched case-insensitively.
 const HIGH_RISK_DC_ISP_PATTERNS: &[(&str, &str)] = &[
     ("cogent", "Cogent Communications"),
     ("dmit", "DMIT Cloud Services"),
     ("zenlayer", "Zenlayer"),
-    ("global communication network", "Global Communication Network"),
+    (
+        "global communication network",
+        "Global Communication Network",
+    ),
     ("oxylabs", "Oxylabs DC"),
     ("dc.oxylabs.io", "Oxylabs DC"),
     ("code200gtt", "CODE200GTT / Oxylabs DC"),
@@ -97,7 +100,7 @@ impl ProxyIspTier {
     }
 }
 
-/// Extract the IPv4 `/24` CIDR prefix (e.g. `63.162.26.217` -> `63.162.26.0/24`).
+/// Extract the IPv4 `/24` CIDR prefix (e.g. `192.0.2.217` -> `192.0.2.0/24`).
 /// Returns `None` for hostnames, IPv6, empty strings, or invalid IPv4 addresses.
 pub fn ipv4_slash24(raw: &str) -> Option<String> {
     let s = raw.trim();
@@ -394,8 +397,7 @@ pub fn parse_timestamp_ms(val: Option<&Value>) -> Option<i64> {
     if s.is_empty() {
         return None;
     }
-    crate::lifecycle::parse_iso_ms(s)
-        .or_else(|| s.parse::<i64>().ok().filter(|&n| n > 0))
+    crate::lifecycle::parse_iso_ms(s).or_else(|| s.parse::<i64>().ok().filter(|&n| n > 0))
 }
 
 #[cfg(test)]
@@ -405,17 +407,11 @@ mod tests {
 
     #[test]
     fn ipv4_slash24_extracts_valid_prefix_only() {
+        assert_eq!(ipv4_slash24("192.0.2.217").as_deref(), Some("192.0.2.0/24"));
+        assert_eq!(ipv4_slash24("192.0.2.218").as_deref(), Some("192.0.2.0/24"));
         assert_eq!(
-            ipv4_slash24("63.162.26.217").as_deref(),
-            Some("63.162.26.0/24")
-        );
-        assert_eq!(
-            ipv4_slash24("63.162.26.218").as_deref(),
-            Some("63.162.26.0/24")
-        );
-        assert_eq!(
-            ipv4_slash24("192.139.57.132").as_deref(),
-            Some("192.139.57.0/24")
+            ipv4_slash24("198.51.100.132").as_deref(),
+            Some("198.51.100.0/24")
         );
         assert_eq!(ipv4_slash24("dc.oxylabs.io"), None);
         assert_eq!(ipv4_slash24("2001:db8::1"), None);
@@ -425,8 +421,18 @@ mod tests {
     #[test]
     fn classifies_high_risk_datacenter_vs_residential_isps() {
         for (isp, label, host, expected) in [
-            (Some("Cogent Communications"), None, None, "Cogent Communications"),
-            (Some("DMIT Cloud Services"), None, None, "DMIT Cloud Services"),
+            (
+                Some("Cogent Communications"),
+                None,
+                None,
+                "Cogent Communications",
+            ),
+            (
+                Some("DMIT Cloud Services"),
+                None,
+                None,
+                "DMIT Cloud Services",
+            ),
             (Some("Zenlayer Inc"), None, None, "Zenlayer"),
             (
                 Some("Global Communication Network"),
@@ -434,7 +440,12 @@ mod tests {
                 None,
                 "Global Communication Network",
             ),
-            (Some("CODE200GTT"), None, Some("dc.oxylabs.io"), "CODE200GTT / Oxylabs DC"),
+            (
+                Some("CODE200GTT"),
+                None,
+                Some("dc.oxylabs.io"),
+                "CODE200GTT / Oxylabs DC",
+            ),
             (Some("PCCW Global"), None, None, "PCCW Global"),
         ] {
             let (tier, matched) = classify_proxy_isp_tier(isp, None, label, host);
@@ -452,7 +463,8 @@ mod tests {
 
         assert!(
             ProxyIspTier::Residential.alloc_rank() < ProxyIspTier::Unknown.alloc_rank()
-                && ProxyIspTier::Unknown.alloc_rank() < ProxyIspTier::DatacenterHighRisk.alloc_rank()
+                && ProxyIspTier::Unknown.alloc_rank()
+                    < ProxyIspTier::DatacenterHighRisk.alloc_rank()
         );
     }
 
@@ -460,75 +472,76 @@ mod tests {
     fn detects_same_pool_subnet_conflicts_and_audits_pool() {
         let peers = vec![
             (
-                "cf-3e57".to_owned(),
-                Some("px-217".to_owned()),
-                "63.162.26.0/24".to_owned(),
+                "cf-0001".to_owned(),
+                Some("px-a1".to_owned()),
+                "192.0.2.0/24".to_owned(),
             ),
             (
                 "cf-other".to_owned(),
                 Some("px-att".to_owned()),
-                "99.10.20.0/24".to_owned(),
+                "198.18.0.0/24".to_owned(),
             ),
         ];
         let conflicts = find_same_pool_subnet_conflicts(
             "pool_zero",
             "零注入池",
-            "cf-2ce6",
-            "63.162.26.0/24",
-            Some("px-218"),
+            "cf-0002",
+            "192.0.2.0/24",
+            Some("px-a2"),
             &peers,
         );
         assert_eq!(conflicts.len(), 1);
-        assert_eq!(conflicts[0].peer_vm_id, "cf-3e57");
-        assert_eq!(conflicts[0].subnet, "63.162.26.0/24");
+        assert_eq!(conflicts[0].peer_vm_id, "cf-0001");
+        assert_eq!(conflicts[0].subnet, "192.0.2.0/24");
 
         // Self-binding the same VM does not conflict with itself.
         let self_check = find_same_pool_subnet_conflicts(
             "pool_zero",
             "零注入池",
-            "cf-3e57",
-            "63.162.26.0/24",
-            Some("px-217"),
+            "cf-0001",
+            "192.0.2.0/24",
+            Some("px-a1"),
             &peers,
         );
         assert!(self_check.is_empty());
 
         let mut map = HashMap::new();
         map.insert(
-            "cf-a4a9".to_owned(),
-            (Some("px-162".to_owned()), "192.139.57.0/24".to_owned()),
+            "cf-0003".to_owned(),
+            (Some("px-b1".to_owned()), "198.51.100.0/24".to_owned()),
         );
         map.insert(
-            "cf-eee4".to_owned(),
-            (Some("px-132".to_owned()), "192.139.57.0/24".to_owned()),
+            "cf-0004".to_owned(),
+            (Some("px-b2".to_owned()), "198.51.100.0/24".to_owned()),
         );
         let audit = audit_pool_member_subnets(
             "pool_zero",
             "零注入池",
             &map,
-            &["cf-a4a9".to_owned(), "cf-eee4".to_owned()],
+            &["cf-0003".to_owned(), "cf-0004".to_owned()],
         );
         assert_eq!(audit.len(), 1);
-        assert_eq!(audit[0].subnet, "192.139.57.0/24");
+        assert_eq!(audit[0].subnet, "198.51.100.0/24");
     }
 
     #[test]
     fn builds_subnet_cascade_alert_for_surviving_peers() {
         let peers = vec![
-            ("cf-3e57".to_owned(), "63.162.26.0/24".to_owned()),
-            ("cf-2ce6".to_owned(), "63.162.26.0/24".to_owned()),
-            ("cf-safe".to_owned(), "99.10.20.0/24".to_owned()),
+            ("cf-0001".to_owned(), "192.0.2.0/24".to_owned()),
+            ("cf-0002".to_owned(), "192.0.2.0/24".to_owned()),
+            ("cf-safe".to_owned(), "198.18.0.0/24".to_owned()),
         ];
-        let alert = build_subnet_cascade_alert("cf-3e57", Some("px-217"), "63.162.26.0/24", &peers, true)
-            .expect("should emit cascade alert");
+        let alert =
+            build_subnet_cascade_alert("cf-0001", Some("px-a1"), "192.0.2.0/24", &peers, true)
+                .expect("should emit cascade alert");
         assert_eq!(alert.event_type, "subnet_cascade_risk");
         assert_eq!(alert.severity, "critical");
-        assert_eq!(alert.affected_vm_ids, vec!["cf-2ce6".to_owned()]);
+        assert_eq!(alert.affected_vm_ids, vec!["cf-0002".to_owned()]);
         assert!(alert.auto_paused);
         assert!(alert.mark_pending_rebind);
 
         assert!(
-            build_subnet_cascade_alert("cf-safe", None, "99.10.20.0/24", &peers, false).is_none()
+            build_subnet_cascade_alert("cf-safe", None, "198.18.0.0/24", &peers, false).is_none()
         );
     }
 

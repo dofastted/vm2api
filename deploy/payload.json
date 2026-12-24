@@ -1,7 +1,7 @@
 {
   "repo": "dofastted/vm2api",
   "release": "payload-2026.12.22-codex-kernel-0.5.25",
-  "crag_release": "payload-2026.12.22-crag-6.0.43",
+  "crag_release": "payload-2026.12.24-crag-6.0.45",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
     "dest_dir": "share/os/crag-debian13",
@@ -160,15 +160,15 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2",
-      "asset": "crag-v2-amd64-v6.0.43-crag-v2",
-      "size": 840208,
-      "sha256": "3656349f7b71fe1f7a6be7878adc14db917d7b2c187e45dfd28e00f6b19e11dd"
+      "asset": "crag-v2-amd64-v6.0.45-crag-v2",
+      "size": 824336,
+      "sha256": "7df89259ed22ad468de192c20e80cd79f72187e2588e3d11f5da7ca691fdb107"
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2.payload.enc",
-      "asset": "crag-v2-amd64-v6.0.43-crag-v2.payload.enc",
-      "size": 11091636,
-      "sha256": "1042b801e039cfd62ddca6d93a248e4578e288970804b1181d87ed76e971553a"
+      "asset": "crag-v2-amd64-v6.0.45-crag-v2.payload.enc",
+      "size": 11442812,
+      "sha256": "a5f40c71bc7ccce04cacc35844c97430a37f38d5fcaf9a627bd9ed083a760762"
     },
     {
       "path": "share/crag/kernels/v2/amd64/kernel.json.example",
@@ -178,9 +178,9 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/manifest.json",
-      "asset": "crag-v2-amd64-v6.0.43-manifest.json",
-      "size": 4164,
-      "sha256": "c4f58f7d31d3a4b41675022f402e8faea1b2dbe240176502cc7817b5a2fd3a0d"
+      "asset": "crag-v2-amd64-v6.0.45-manifest.json",
+      "size": 4161,
+      "sha256": "49a34263b3169a135dedd9e4a36286575b702d48c680c7559a37238712873719"
     },
     {
       "path": "share/crag/kernels/v2/amd64/unpack-note.md",
@@ -191,8 +191,8 @@
     {
       "path": "dist/crag-v2-licensed-amd64.tar.gz",
       "asset": "crag-v2-licensed-amd64.tar.gz",
-      "size": 174866490,
-      "sha256": "f661834307f91a7548ee21fbcbcd5ecd369790c9e4b4aa06aacdf473774ee92a"
+      "size": 175210361,
+      "sha256": "7cfff92b8ba30c40774d8b34c38da5d7f42afbd85d3e0f0d43ef1f5fe7b75a1c"
     }
   ]
 }

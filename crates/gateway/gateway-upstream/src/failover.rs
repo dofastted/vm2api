@@ -7,9 +7,10 @@ use crate::craggemini_client::CragGeminiClient;
 use crate::google_ai_plan::GoogleAiPlanClient;
 use crate::pricing::PriceCatalog;
 use crate::quota_headers::{
-    AnthropicQuotaPersistEvent, CodexRuntimePersistEvent, apply_upstream_response_telemetry,
-    extract_anthropic_quota_persist_event, extract_codex_runtime_persist_event,
-    parse_retry_after_sec, to_scheduler_quota_headers_with_context,
+    AnthropicQuotaPersistEvent, CodexRuntimePersistEvent,
+    apply_upstream_attempt_response_telemetry, extract_anthropic_quota_persist_event,
+    extract_codex_runtime_persist_event, parse_retry_after_sec,
+    to_scheduler_quota_headers_with_context,
 };
 use bytes::Bytes;
 use compact_str::CompactString;
@@ -142,6 +143,15 @@ fn json_positive_u64(v: &serde_json::Value) -> Option<u64> {
 }
 
 impl FailoverConfig {
+    /// Before reading the model only the ingress ceiling is known. The selected
+    /// vendor's deadline includes time already spent reading and authenticating.
+    pub fn before_classification(&self, routing: &serde_json::Value) -> Self {
+        if routing.get("vendors").is_some() {
+            self.clone()
+        } else {
+            self.resolve_with_routing(routing)
+        }
+    }
     #[inline]
     pub fn effective_account_cap(&self) -> usize {
         self.max_accounts_per_request
@@ -185,7 +195,7 @@ impl FailoverConfig {
         }
         if let Some(n) = fo
             .get("same_account_retry_max_hop_ms")
-            .and_then(json_positive_u64)
+            .and_then(json_nonneg_u64)
         {
             out.same_account_retry_max_hop_ms = n;
         }
@@ -328,7 +338,19 @@ pub type CodexPerSlotRefreshHook = Arc<
         + Sync,
 >;
 
+pub type LiveProbe = dyn Fn(
+        &HeaderMap,
+        &serde_json::Value,
+        gateway_proto::health_probe::HealthProbeProtocol,
+        Option<bool>,
+        &str,
+    ) -> Result<Option<gateway_proto::health_probe::HealthProbeDecision>, ()>
+    + Send
+    + Sync;
+
 pub struct FailoverRunner {
+    pub(crate) tool_history: Arc<parking_lot::Mutex<crate::tool_history::History>>,
+    pub live_probe: std::sync::OnceLock<Arc<LiveProbe>>,
     engine: Arc<SchedulerEngine>,
     auth_store: Arc<dyn AuthStore>,
     fleet_store: Arc<dyn FleetSnapshotStore>,
@@ -362,6 +384,9 @@ pub struct FailoverRunner {
 }
 
 impl FailoverRunner {
+    pub fn configure_tool_history(&self, routing: &serde_json::Value) {
+        self.tool_history.lock().configure(routing);
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         engine: Arc<SchedulerEngine>,
@@ -411,6 +436,8 @@ impl FailoverRunner {
             Arc::clone(&api_direct_client),
         ));
         Self {
+            live_probe: std::sync::OnceLock::new(),
+            tool_history: Arc::default(),
             engine,
             auth_store,
             fleet_store,
@@ -761,8 +788,14 @@ impl FailoverRunner {
         let sink = Arc::clone(&cell);
         let tap = AnthropicResponseHeadersTap::new(Box::new(move |headers: &HeaderMap| {
             let now_ms = engine.now_ms();
-            let _ =
-                apply_upstream_response_telemetry(&engine, node_key.clone(), status, headers, None);
+            let _ = apply_upstream_attempt_response_telemetry(
+                &engine,
+                node_key.clone(),
+                status,
+                headers,
+                None,
+                request_started_at_ms,
+            );
             if let Some(hook) = hook.as_ref()
                 && let Some(ev) = extract_anthropic_quota_persist_event(
                     &vm_id,

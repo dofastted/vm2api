@@ -652,7 +652,8 @@ mod tests {
 
     #[test]
     fn single_turn_long_prompt_still_generates_minhash_signature() {
-        let long_prompt = "Explain how database write-ahead logging recovers after a crash. ".repeat(20);
+        let long_prompt =
+            "Explain how database write-ahead logging recovers after a crash. ".repeat(20);
         let raw = format!(
             r#"{{
                 "model": "claude-sonnet-4-6",

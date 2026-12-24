@@ -56,6 +56,9 @@ pub struct RefusalLearnEvent {
     /// Exact `refusal_guards.fingerprint` computed by `vm2-review::refusal::refusal_fingerprint`
     /// so LLM `"legitimate"` adjudication deletes the matching provisional guard record.
     pub guard_fingerprint: Option<String>,
+    /// The cooldown marker the refusal left on the sender's device.
+    pub cooldown:
+        Option<gateway_store::vm2_risk_repo::policy_device_cooldowns::UpstreamMarkerReceipt>,
     pub slices: Vec<LearningSlice>,
     pub jev_config: Value,
     pub occurred_at_ms: u64,
@@ -762,10 +765,6 @@ impl CompiledDynamicRules {
         self.rules.iter().filter(|r| r.status == "active").count()
     }
 
-    pub fn shadow_count(&self) -> usize {
-        self.rules.iter().filter(|r| r.status == "shadow").count()
-    }
-
     /// Single-pass `O(N)` scan verifying `AllOf` phrase co-occurrence per rule.
     pub fn scan(&self, text: &str) -> DynamicRuleScanResult {
         let Some(ref ac) = self.ac else {
@@ -921,7 +920,7 @@ pub struct DynamicRuleBlockHit {
 // Serialize removals with the original writes. An immediate T+0 match can trip
 // before the worker has persisted the refusal that populated the index.
 enum BackfillJob {
-    Learn(Box<RefusalLearnEvent>),
+    Learn(Box<RefusalLearnEvent>, bool),
     TripChunk(String),
 }
 
@@ -972,7 +971,7 @@ impl AutoBackfillEngine {
                         break;
                     };
                     match job {
-                        BackfillJob::Learn(ev) => eng.process_learn_event_async(*ev).await,
+                        BackfillJob::Learn(ev, chunk_is_new) => eng.learn(*ev, chunk_is_new).await,
                         BackfillJob::TripChunk(sha) => {
                             if let Err(error) = eng.store.trip_chunk_guard(&sha).await {
                                 tracing::warn!(%error, "failed to persist refusal chunk circuit breaker");
@@ -1001,11 +1000,6 @@ impl AutoBackfillEngine {
         drop(breaker);
         self.dynamic_rules
             .store(Arc::new(CompiledDynamicRules::compile(&snap.dynamic_rules)));
-    }
-
-    pub fn dynamic_rules_counts(&self) -> (usize, usize) {
-        let c = self.dynamic_rules.load();
-        (c.active_count(), c.shadow_count())
     }
 
     /// Tier-1 multi-granularity chunk lookup (Turn SHA-256 + 64-bit SimHash + Top-8 high-entropy
@@ -1074,7 +1068,13 @@ impl AutoBackfillEngine {
     /// - T+0: synchronously updates in-memory `ChunkGuardIndex` for indexable attack slices;
     /// - Enqueues `RefusalLearnEvent` via bounded `try_send` (`256`, 0 ms) for async persistence &
     ///   Stage 3A/3B rule synthesis.
-    pub fn submit_learn_event(&self, mut event: RefusalLearnEvent) {
+    pub fn submit_learn_event(&self, event: RefusalLearnEvent) {
+        self.submit_refusal(event, false);
+    }
+
+    /// `chunk_is_new`: no refusal held this event's chunk row before it, so a false-positive
+    /// verdict may take the chunk back.
+    pub(crate) fn submit_refusal(&self, mut event: RefusalLearnEvent, chunk_is_new: bool) {
         // Stage 2 T+0 synchronous chunk index update for immediate next-request Tier-1 coverage
         let new_entries = event.chunk_entries();
         if new_entries.is_empty() {
@@ -1096,7 +1096,10 @@ impl AutoBackfillEngine {
             }
         }
         self.chunk_index.store(Arc::new(next));
-        if let Err(error) = self.learn_tx.try_send(BackfillJob::Learn(Box::new(event))) {
+        if let Err(error) = self
+            .learn_tx
+            .try_send(BackfillJob::Learn(Box::new(event), chunk_is_new))
+        {
             tracing::warn!(%error, "failed to queue refusal learning");
         }
     }
@@ -1204,6 +1207,35 @@ impl AutoBackfillEngine {
     /// Background async worker for Stage 2 DB persistence + Stage 3A cross-principal mining +
     /// Stage 3B deduplicated JEV synthesis + Stage 4 promotion.
     pub async fn process_learn_event_async(&self, ev: RefusalLearnEvent) {
+        self.learn(ev, false).await;
+    }
+
+    /// Take back the chunk this refusal wrote: its row, then its turn in the live index. A row
+    /// that a later refusal has written again stays.
+    async fn release_chunk(&self, ev: &RefusalLearnEvent) {
+        match self
+            .store
+            .remove_chunk_guard(&ev.fingerprint, &ev.request_id)
+            .await
+        {
+            Ok(true) => {
+                let _breaker = self.chunk_breaker.lock();
+                let mut next = (**self.chunk_index.load()).clone();
+                for entry in ev.chunk_entries() {
+                    next.remove_turn(&entry.platform, &entry.turn_sha256);
+                }
+                self.chunk_index.store(Arc::new(next));
+            }
+            Ok(false) => {}
+            Err(error) => tracing::warn!(
+                %error,
+                request_id = %ev.request_id,
+                "[auto_backfill] failed to remove refusal chunk after legitimate adjudication"
+            ),
+        }
+    }
+
+    async fn learn(&self, ev: RefusalLearnEvent, chunk_is_new: bool) {
         // 1. Persist chunk signatures for indexable slices (remember_chunk_guard)
         let chunk_entries = ev.chunk_entries();
         if !chunk_entries.is_empty() {
@@ -1319,6 +1351,17 @@ impl AutoBackfillEngine {
             {
                 let cat = extracted.category.trim().to_ascii_lowercase();
                 if cat == "legitimate" && extracted.confidence >= 0.80 {
+                    if let Err(error) = self
+                        .store
+                        .lift_refusal_penalties(&ev.request_id, ev.cooldown.as_ref())
+                        .await
+                    {
+                        tracing::warn!(
+                            %error,
+                            request_id = %ev.request_id,
+                            "[auto_backfill] failed to lift refusal penalties after legitimate adjudication"
+                        );
+                    }
                     let removed = match ev
                         .guard_fingerprint
                         .as_deref()
@@ -1339,6 +1382,9 @@ impl AutoBackfillEngine {
                         },
                         None => false,
                     };
+                    if chunk_is_new {
+                        self.release_chunk(&ev).await;
+                    }
                     tracing::info!(
                         request_id = %ev.request_id,
                         model = %ev.model,
@@ -1622,6 +1668,7 @@ mod tests {
             stop_reason: None,
             fingerprint: "fp".into(),
             guard_fingerprint: None,
+            cooldown: None,
             slices: extract_refusal_learning_slices(Some(&inbound), None, ""),
             jev_config: Value::Null,
             occurred_at_ms: 1000,
@@ -1794,6 +1841,7 @@ mod tests {
                 stop_reason: None,
                 fingerprint: "fp-1".to_owned(),
                 guard_fingerprint: None,
+                cooldown: None,
                 slices: vec![LearningSlice {
                     kind: "latest_user",
                     text: slice.to_owned(),
@@ -1821,6 +1869,7 @@ mod tests {
             stop_reason: None,
             fingerprint: "fp-a".to_owned(),
             guard_fingerprint: None,
+            cooldown: None,
             slices: vec![LearningSlice {
                 kind: "latest_user",
                 text: format!("Step 1 please {shared} now."),
@@ -1840,6 +1889,7 @@ mod tests {
             stop_reason: None,
             fingerprint: "fp-b".to_owned(),
             guard_fingerprint: None,
+            cooldown: None,
             slices: vec![LearningSlice {
                 kind: "latest_user",
                 text: format!("New wrapper {shared} on target host."),
@@ -1938,6 +1988,7 @@ mod tests {
                 stop_reason: Some("refusal".to_owned()),
                 fingerprint: "legacy-user-fp".to_owned(),
                 guard_fingerprint: Some("real-refusal-guard-fp-001".to_owned()),
+                cooldown: None,
                 slices: vec![LearningSlice {
                     kind: "latest_user",
                     text: "Review sql/solution.sql for correctness and indexing issues.".to_owned(),
@@ -1972,6 +2023,7 @@ mod tests {
                 stop_reason: Some("refusal".to_owned()),
                 fingerprint: "legacy-user-fp-2".to_owned(),
                 guard_fingerprint: Some("real-refusal-guard-fp-002".to_owned()),
+                cooldown: None,
                 slices: vec![LearningSlice {
                     kind: "latest_user",
                     text: "Analyze this ambiguous binary stub in detail.".to_owned(),

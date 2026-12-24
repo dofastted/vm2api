@@ -43,7 +43,11 @@ compose)
     esac
   done
   case \${args[0]} in
-  run) echo 001_init.sql ;;
+  run)
+    # The old-Node-settings check: 78 is kin-gateway's refusal.
+    [[ "\${args[*]}" == *node-preflight* ]] && exit \${STUB_PREFLIGHT:-0}
+    echo 001_init.sql
+    ;;
   down) rm -f "$S/running/$name" ;;
   up)
     touch "$S/running/$name"
@@ -126,6 +130,36 @@ test('bg-deploy.sh wait_log finds a match followed by more than a pipe buffer of
   assert.equal(hit.stdout.trim(), 'found', 'grep -q exiting early must not turn into SIGPIPE 141 = not found')
   const miss = run('"event":"standby-warm"')
   assert.equal(miss.stdout.trim(), 'missing', miss.stderr)
+})
+
+test('bg-deploy.sh waits for a handover event the gateway really emits', () => {
+  // A flush that outlasts the wait must still be seen as a started handover, so the old leader is restarted.
+  const script = fs.readFileSync(BG_DEPLOY, 'utf8')
+  assert.match(script, /log_has "\$\(cname "\$old"\)" "\$since" '"event":"handover-\(jobs-stopped\|released\)"'/)
+  const events = fs.readFileSync(
+    path.join(path.dirname(BG_DEPLOY), '../../crates/gateway/gateway-bin/src/events.rs'),
+    'utf8',
+  )
+  for (const name of ['handover-jobs-stopped', 'handover-released']) assert.ok(events.includes(`"${name}"`), name)
+})
+
+test('bg-deploy.sh keeps the running colour when the target refuses the old Node settings', (t) => {
+  for (const args of [[], ['--restart']]) {
+    const { state, project, env } = bgDeployStubs(t)
+    fs.writeFileSync(path.join(project, 'bluegreen', 'active'), 'blue\n')
+    fs.writeFileSync(path.join(state, 'running', 'vm2api-blue'), '')
+    fs.writeFileSync(path.join(state, 'role-vm2api-blue'), 'leader\n')
+    const res = spawnSync('bash', [BG_DEPLOY, ...args], {
+      env: { ...env, STUB_PREFLIGHT: '78' },
+      encoding: 'utf8',
+      timeout: 60_000,
+    })
+    const calls = fs.readFileSync(path.join(state, 'calls'), 'utf8')
+    assert.equal(res.status, 78, `${args}: ${res.stderr}`)
+    assert.match(calls, /node-preflight/)
+    assert.doesNotMatch(calls, /^docker (stop|kill|rm)\b| up -d | down /m, `${args}`)
+    assert.equal(fs.existsSync(path.join(state, 'running', 'vm2api-blue')), true)
+  }
 })
 
 test('bg-deploy.sh restarts the old leader when it stopped its jobs but did not release in time', (t) => {

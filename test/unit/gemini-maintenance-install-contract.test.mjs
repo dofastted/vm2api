@@ -428,14 +428,6 @@ test('prepare_gemini_maintenance and prepare_gemini_host fetch artifact-grant he
   const defs = script.split('\nCOMMAND="install"\n')[0]
   assert.ok(defs.length < script.length, 'installer COMMAND="install" marker must exist')
 
-  for (const rel of [
-    'scripts/fetch-default-gemini.py',
-    'scripts/fetch-artifact-grant.mjs',
-    'legacy/node/src/lib/gemini/artifact-grant.mjs',
-  ]) {
-    assert.ok(fs.existsSync(path.join(root, rel)), `${rel} must exist in repo`)
-  }
-
   const maintStart = script.indexOf('prepare_gemini_maintenance() (')
   const maintBlock = script.slice(maintStart, script.indexOf('\n)', maintStart))
   assert.match(maintBlock, /"\$\{GEMINI_DEFAULT_FETCH_FILES\[@\]\}"/)
@@ -527,26 +519,6 @@ prepare_gemini_host v1.5.146 image required
   const subIdx = fetchArgs.indexOf('--subscription-dir')
   assert.ok(subIdx >= 0, `expected --subscription-dir in ${JSON.stringify(fetchArgs)}`)
   assert.equal(fetchArgs[subIdx + 1], path.join(dest, 'data/crag-gemini-subscription'))
-
-  // Regression: host bundles that sync scripts/ + src/lib/gemini/ (without src/lib/admin/)
-  // must still resolve fetch-artifact-grant.mjs without ERR_MODULE_NOT_FOUND.
-  const bundleDir = path.join(dest, 'gemini-only-bundle')
-  fs.mkdirSync(path.join(bundleDir, 'scripts'), { recursive: true })
-  fs.mkdirSync(path.join(bundleDir, 'legacy/node/src/lib/gemini'), { recursive: true })
-  fs.copyFileSync(
-    path.join(root, 'scripts/fetch-artifact-grant.mjs'),
-    path.join(bundleDir, 'scripts/fetch-artifact-grant.mjs'),
-  )
-  fs.copyFileSync(
-    path.join(root, 'legacy/node/src/lib/gemini/artifact-grant.mjs'),
-    path.join(bundleDir, 'legacy/node/src/lib/gemini/artifact-grant.mjs'),
-  )
-  const helperRes = spawnSync(process.execPath, [path.join(bundleDir, 'scripts/fetch-artifact-grant.mjs')], {
-    encoding: 'utf8',
-    timeout: 10_000,
-  })
-  assert.equal(helperRes.status, 1, helperRes.stderr)
-  assert.equal(helperRes.stderr.trim(), 'artifact_request_invalid')
 
   // Regression: latest install.sh must remain backward-compatible with historical
   // v2.0.0..v2.0.141 / v1.5.146..v1.5.160 tags where fetch-artifact-grant.mjs still

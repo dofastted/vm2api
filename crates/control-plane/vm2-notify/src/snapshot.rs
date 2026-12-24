@@ -241,8 +241,14 @@ pub fn summarize_pool_overview_text(pool: &Value) -> String {
             })
             .count() as f64,
     };
+    let limited = num0(pool.get("limited"));
+    let suffix = if limited > 0.0 {
+        format!(" · 受限 {}", number_to_string(limited))
+    } else {
+        String::new()
+    };
     format!(
-        "{}/{} 可用",
+        "{}/{} 可用{suffix}",
         number_to_string(available),
         number_to_string(total)
     )
@@ -330,6 +336,26 @@ pub struct VmClass {
     pub is_reauth_recoverable: bool,
     pub fallback_today_revoked: bool,
     pub issue_at: Option<String>,
+    /// What is wrong, as shown to the operator (`None` = derive it from the flags).
+    pub label: Option<String>,
+    /// Switched off, paused or empty: counted apart from failures.
+    pub is_off: bool,
+    /// Not serving although the credential is not known to be bad.
+    pub is_fault: bool,
+}
+
+fn platform_of(v: &Value) -> &'static str {
+    if truthy(v.get("platform")) {
+        normalize_provider_key(v.get("platform"))
+    } else {
+        normalize_vm_kind(v).0
+    }
+}
+
+fn plan_of(v: &Value, platform: &str) -> Option<String> {
+    let mut m = v.as_object().cloned().unwrap_or_default();
+    m.insert("platform".into(), json!(platform));
+    resolve_account_plan_label(&Value::Object(m))
 }
 
 fn blob_of(parts: &[Js<'_>]) -> String {
@@ -354,6 +380,28 @@ fn len_of(v: Js<'_>) -> f64 {
 }
 
 pub fn classify_vm_for_platform(v: &Value, day_start_ms: f64) -> VmClass {
+    if let Some(h) = crate::health::slot_health(v) {
+        use crate::health::SlotState::*;
+        let platform = platform_of(v);
+        let started = date_parse(h.since.as_deref().unwrap_or(""));
+        return VmClass {
+            platform,
+            plan: plan_of(v, platform),
+            has_token: truthy(v.get("has_token")),
+            is_valid: h.state == Valid,
+            is_limited: h.state == Limited,
+            is_invalid: h.revoked() || h.state == Invalid,
+            is_revoked: h.revoked(),
+            is_recoverable: matches!(h.state, Limited | Invalid | Fault),
+            is_auto_cooldown: h.state == Limited,
+            is_reauth_recoverable: h.state == Invalid,
+            fallback_today_revoked: h.revoked() && started >= day_start_ms,
+            is_off: h.state == Off,
+            is_fault: h.state == Fault,
+            issue_at: h.since,
+            label: h.label,
+        };
+    }
     let empty = json!({});
     let av = v
         .get("availability")
@@ -440,18 +488,10 @@ pub fn classify_vm_for_platform(v: &Value, day_start_ms: f64) -> VmClass {
     let probed_ms = date_parse(&probed);
     let fallback_today_revoked = truthy(v.get("today_revoked"))
         || (is_revoked && probed_ms.is_finite() && probed_ms >= day_start_ms);
-    let plat_raw = if truthy(v.get("platform")) {
-        v.get("platform").cloned()
-    } else {
-        Some(Value::String(normalize_vm_kind(v).0.into()))
-    };
-    let platform = normalize_provider_key(plat_raw.as_ref());
-    let mut with_p = v.as_object().cloned().unwrap_or_default();
-    with_p.insert("platform".into(), json!(platform));
-    let plan = resolve_account_plan_label(&Value::Object(with_p));
+    let platform = platform_of(v);
     VmClass {
         platform,
-        plan,
+        plan: plan_of(v, platform),
         has_token,
         is_valid,
         is_limited,
@@ -462,32 +502,49 @@ pub fn classify_vm_for_platform(v: &Value, day_start_ms: f64) -> VmClass {
         is_reauth_recoverable: is_recoverable && !is_limited,
         fallback_today_revoked,
         issue_at,
+        ..Default::default()
     }
 }
 
 /// The host list supplies identity. Eligibility comes from the same live node as the panel.
 pub fn classify_gemini_env(env: &Value, live: &Value) -> VmClass {
     let health = &live["health_verdict"]["gemini"];
-    let reauth = health["status"] == "reauth_required";
-    let available = health.is_object()
+    // Retired API key environments are off on purpose, never an account to recover.
+    let retired = env["auth_method"] == "api_key";
+    let reauth = !retired && health["status"] == "reauth_required";
+    let available = !retired
+        && health.is_object()
         && live["schedulable"] == true
         && live["availability_state"] == "available";
-    // The digest has three buckets. A missing snapshot, initialization or an
-    // operator stop must never produce a credential failure alert.
-    let limited = !reauth && (!available || live["restricted"] == true);
-    let auto = limited && health["next_probe_at_ms"].is_number();
     let auth = env
         .get("auth_state")
         .or_else(|| env.pointer("/account/auth_state"));
+    let off = retired
+        || !reauth
+            && (auth.and_then(Value::as_str) == Some("disabled")
+                || str_list_has(live.get("unavailable_reasons"), "disabled"));
+    // A missing snapshot or initialization must never produce a credential failure alert.
+    let limited = !reauth
+        && !off
+        && (!available
+            || (live["restricted"] == true
+                && !crate::health::only_busy(live.get("restrict_reasons"))));
+    let auto = limited && health["next_probe_at_ms"].is_number();
     VmClass {
         platform: "google",
         has_token: !matches!(auth.and_then(Value::as_str), Some("none" | "unauthorized")),
-        is_valid: available && !limited && !reauth,
+        is_valid: available && !limited && !reauth && !off,
         is_limited: limited,
         is_invalid: reauth,
         is_recoverable: auto || reauth,
         is_auto_cooldown: auto,
         is_reauth_recoverable: reauth,
+        is_off: off,
+        issue_at: reauth
+            .then(|| crate::health::credential_since(&live["health_verdict"]))
+            .flatten(),
+        label: reauth
+            .then(|| crate::health::gemini_reauth_label(&live["health_verdict"]).to_owned()),
         ..Default::default()
     }
 }
@@ -512,6 +569,11 @@ fn gemini_notifications_follow_live_admission_over_host_metadata() {
     node["availability_state"] = json!("available");
     node["schedulable"] = json!(true);
     assert!(classify_gemini_env(&json!({"healthy":false, "quota_exhausted":true}), &node).is_valid);
+    // A retired API key environment is off, never an account to recover.
+    node["health_verdict"]["gemini"]["status"] = json!("reauth_required");
+    let retired = classify_gemini_env(&json!({"auth_method":"api_key"}), &node);
+    assert!(retired.is_off);
+    assert!(!retired.is_valid && !retired.is_limited && !retired.is_invalid);
 }
 
 fn empty_platform_counts() -> Map<String, Value> {
@@ -527,6 +589,13 @@ fn empty_platform_counts() -> Map<String, Value> {
         "no_token",
         "auto_cooldown",
         "reauth_recoverable",
+        "fault",
+        "inactive",
+        "enabled",
+        // Two-state totals the notify panel prefers: restricted accounts are still available.
+        "available",
+        "restricted",
+        "unavailable",
     ] {
         m.insert(k.into(), json!(0));
     }
@@ -545,12 +614,21 @@ fn add_class(bucket: &mut Map<String, Value>, c: &VmClass) {
     } else {
         bump(bucket, "no_token");
     }
-    if c.is_valid {
+    if c.has_token && !c.is_off {
+        bump(bucket, "enabled");
+    }
+    if c.is_off {
+        bump(bucket, "inactive");
+    } else if c.is_valid {
         bump(bucket, "valid");
+        bump(bucket, "available");
     } else if c.is_limited {
         bump(bucket, "limited");
+        bump(bucket, "available");
+        bump(bucket, "restricted");
     } else {
-        bump(bucket, "invalid");
+        bump(bucket, if c.is_fault { "fault" } else { "invalid" });
+        bump(bucket, "unavailable");
     }
     if c.is_recoverable {
         bump(bucket, "recoverable");
@@ -602,8 +680,10 @@ pub fn classify_platform_accounts(
         for (p, bucket) in out.iter_mut() {
             if let Some(v) = nn(tr.get(*p)) {
                 let n = to_number(Some(v));
-                let n = if n.is_nan() || n == 0.0 { 0.0 } else { n };
-                bucket.insert("today_revoked".into(), num(n.max(0.0)));
+                // The table also covers deleted slots, but gets a row only when a credential is
+                // replaced or removed: an account that died today and is still bound is not in it.
+                let live = num0(bucket.get("today_revoked"));
+                bucket.insert("today_revoked".into(), num(if n > live { n } else { live }));
             }
         }
     }
@@ -639,6 +719,9 @@ pub fn empty_period_stats(since: &str, label: &str) -> Value {
         "errors_by_platform": z,
         "sla_errors_total": 0,
         "sla_errors_by_platform": z,
+        "fault_errors_by_platform": z,
+        "pool_errors_by_platform": z,
+        "top_error_by_platform": {},
         "sla_pct": null,
         "status_429": 0,
         "status_529": 0,
@@ -658,6 +741,9 @@ pub fn reduce_period_stats(
     let mut reqs = [0.0f64; 3];
     let mut errs = [0.0f64; 3];
     let mut sla = [0.0f64; 3];
+    let mut fault = [0.0f64; 3];
+    let mut pool = [0.0f64; 3];
+    let mut top = Map::new();
     let (mut req_t, mut cost_t, mut err_t, mut sla_t) = (0.0, 0.0, 0.0, 0.0);
     let (mut s429, mut s529, mut s5xx) = (0.0, 0.0, 0.0);
     let (mut audit, mut down) = (0.0, 0.0);
@@ -676,6 +762,11 @@ pub fn reduce_period_stats(
         errs[i] += e;
         sla_t += s;
         sla[i] += s;
+        fault[i] += num0(row.get("fault_errors"));
+        pool[i] += num0(row.get("pool_errors"));
+        if truthy(row.get("top_error")) {
+            top.insert(p.into(), row["top_error"].clone());
+        }
         s429 += num0(row.get("status_429"));
         s529 += num0(row.get("status_529"));
         s5xx += num0(row.get("status_5xx"));
@@ -705,6 +796,9 @@ pub fn reduce_period_stats(
         "errors_by_platform": by(&errs, false),
         "sla_errors_total": num(sla_t),
         "sla_errors_by_platform": by(&sla, false),
+        "fault_errors_by_platform": by(&fault, false),
+        "pool_errors_by_platform": by(&pool, false),
+        "top_error_by_platform": top,
         "sla_pct": sla_pct,
         "status_429": num(s429),
         "status_529": num(s529),
@@ -1083,6 +1177,7 @@ pub fn collect_expiry_snapshot(
             "id": id,
             "name": first_truthy_str(&[k.get("name"), k.get("key_prefix")]).unwrap_or_else(|| id.clone()),
             "key_prefix": if truthy(k.get("key_prefix")) { json!(to_js_string(k.get("key_prefix"))) } else { Value::Null },
+            "created_at_ms": parse_expiry_timestamp_ms(k.get("created_at"), tz).map(num),
             "expires_at": match k.get("expires_at") { Some(Value::String(s)) => s.clone(), _ => iso(exp) },
             "expires_at_ms": num(exp),
         }));
@@ -1224,7 +1319,13 @@ fn cooldown_floor(cfg: &Value) -> f64 {
 }
 
 /// `detectOperationalSignals(snapshot, cfg, now)`.
-pub fn detect_operational_signals(snap: &Value, cfg: &Value, now: f64) -> Vec<Value> {
+/// `pool_open`: platforms whose pool alert was sent and is not over yet.
+pub fn detect_operational_signals(
+    snap: &Value,
+    cfg: &Value,
+    now: f64,
+    pool_open: &[&'static str],
+) -> Vec<Value> {
     let mut out = Vec::new();
     let empty = json!({});
     let ev = cfg
@@ -1246,16 +1347,26 @@ pub fn detect_operational_signals(snap: &Value, cfg: &Value, now: f64) -> Vec<Va
     } else {
         "Asia/Shanghai".into()
     };
+    let mut pool_alert: Vec<&str> = pool_open.to_vec();
     for p in PLATFORMS {
         let Some(info) = platforms.get(p).filter(|i| truthy(Some(i))) else {
             continue;
         };
         let g = |k: &str| to_number(info.get(k));
-        if g("with_token") <= 0.0 {
+        // Accounts an operator switched off do not make a pool "empty".
+        let enabled = if info.get("enabled").is_some() {
+            g("enabled")
+        } else {
+            g("with_token")
+        };
+        if enabled <= 0.0 {
             continue;
         }
+        // A pool with every account working is not low, however few accounts it has.
+        let min_available = min_available.min(enabled);
         // `info.valid === 0` (strict: a string "0" is not 0).
         let valid_zero = info.get("valid").and_then(Value::as_f64) == Some(0.0);
+        // One incident per pool: "low" is reported once, and once more (p0) when it empties.
         if on("pool_empty") && valid_zero {
             let issue: Vec<Value> = arr(snap.get("issue_accounts"))
                 .iter()
@@ -1263,52 +1374,39 @@ pub fn detect_operational_signals(snap: &Value, cfg: &Value, now: f64) -> Vec<Va
                 .take(8)
                 .cloned()
                 .collect();
+            pool_alert.push(p);
             out.push(json!({
-                "fingerprint": format!("pool_empty:{p}"),
+                "fingerprint": format!("pool_low:{p}"),
                 "event_type": "platform_pool_empty",
                 "severity": "p0",
                 "platform": p,
-                "title": format!("{} 账号池无可用账号", platform_display_label(p)),
-                "value": info.get("with_token"),
+                "title": if g("limited") > 0.0 {
+                    format!("{} 账号全部受限或不可用", platform_display_label(p))
+                } else {
+                    format!("{} 账号池无可用账号", platform_display_label(p))
+                },
                 "debounce_sec": 30,
                 "cooldown_sec": num(cooldown_floor(cfg)),
-                "repeat_on_cooldown": false,
                 "issue_accounts": issue,
-                "details": [format!("有效账号 0 / 受限 {} / 无效 {} / 可恢复 {}", js_s(info.get("limited")), js_s(info.get("invalid")), js_s(info.get("recoverable")))],
+                "details": [format!(
+                    "有效账号 0 / 受限 {} / 无效 {}{} / 可恢复 {}",
+                    js_s(info.get("limited")),
+                    js_s(info.get("invalid")),
+                    if num0(info.get("fault")) > 0.0 { format!(" / 故障 {}", js_s(info.get("fault"))) } else { String::new() },
+                    js_s(info.get("recoverable")),
+                )],
             }));
-            // `value: info.with_token` is undefined (dropped by JSON) when absent.
-            if info.get("with_token").is_none() {
-                if let Some(Value::Object(m)) = out.last_mut() {
-                    m.remove("value");
-                }
-            }
         } else if on("pool_low") && g("valid") < min_available {
+            pool_alert.push(p);
             out.push(json!({
                 "fingerprint": format!("pool_low:{p}"),
                 "event_type": "platform_pool_low",
                 "severity": "p1",
                 "platform": p,
                 "title": format!("{} 有效账号低于阈值", platform_display_label(p)),
-                "value": num(min_available - g("valid")),
                 "debounce_sec": num(num_or(cfg.pointer("/anti_noise/debounce_sec"), 120.0)),
                 "cooldown_sec": num(cooldown_floor(cfg)),
                 "details": [format!("当前有效 {}（阈值 {}），受限 {}，可恢复 {}", js_s(info.get("valid")), number_to_string(min_available), js_s(info.get("limited")), js_s(info.get("recoverable")))],
-            }));
-        }
-        if on("revoked") && g("today_revoked") >= 2.0 {
-            let day_key: String = day_start_iso_in_tz(now, &tz_cfg).chars().take(10).collect();
-            out.push(json!({
-                "fingerprint": format!("ban_burst:{p}:{day_key}"),
-                "event_type": "platform_ban_burst",
-                "severity": "p1",
-                "platform": p,
-                "title": format!("{} 今日封禁/吊销突增", p.to_uppercase()),
-                "value": info.get("today_revoked"),
-                "debounce_sec": 60,
-                "cooldown_sec": 3600,
-                "escalation_delta": 3,
-                "supports_recovery": false,
-                "details": [format!("今日累计封禁/吊销 {} 个唯一凭证，当前有效 {}", js_s(info.get("today_revoked")), js_s(info.get("valid")))],
             }));
         }
     }
@@ -1390,17 +1488,35 @@ pub fn detect_operational_signals(snap: &Value, cfg: &Value, now: f64) -> Vec<Va
         if on("platform_error_spike") {
             for p in PLATFORMS {
                 let reqs = num0(r5.get("requests_by_platform").and_then(|m| m.get(p)));
-                let e_raw = nn(prop(r5.get("sla_errors_by_platform"), p))
-                    .or_else(|| nn(prop(r5.get("errors_by_platform"), p)));
-                let errs = match e_raw {
-                    Some(v) => to_number(Some(v)),
-                    None => 0.0,
-                };
+                // Failures on our side or upstream, not requests the caller got wrong. When the
+                // pool alert already says there are too few accounts, those failures are not news.
+                let count = |k: &str| num0(prop(r5.get(k), p));
+                let mut errs = count("fault_errors_by_platform");
+                if pool_alert.contains(&p) {
+                    errs -= count("pool_errors_by_platform");
+                }
                 if reqs < err_min {
                     continue;
                 }
                 let rate = errs / reqs * 100.0;
                 if rate >= err_rate {
+                    let mut details = vec![format!(
+                        "近 5m 错误率 {}%（{}/{}，阈值 {}%）",
+                        to_fixed(rate, 1),
+                        number_to_string(errs),
+                        number_to_string(reqs),
+                        number_to_string(err_rate)
+                    )];
+                    let mostly_pool =
+                        !pool_alert.contains(&p) && count("pool_errors_by_platform") * 2.0 >= errs;
+                    let code = if mostly_pool {
+                        Some("pool_exhausted")
+                    } else {
+                        prop(r5.get("top_error_by_platform"), p).and_then(Value::as_str)
+                    };
+                    if let Some(code) = code.filter(|c| !c.is_empty()) {
+                        details.push(format!("主要原因：{}", error_label(code)));
+                    }
                     out.push(json!({
                         "fingerprint": format!("err_spike:{p}"),
                         "event_type": "platform_error_spike",
@@ -1410,7 +1526,7 @@ pub fn detect_operational_signals(snap: &Value, cfg: &Value, now: f64) -> Vec<Va
                         "value": num(fixed_num(rate, 1)),
                         "debounce_sec": 120,
                         "cooldown_sec": 1200,
-                        "details": [format!("近 5m 错误率 {}%（{}/{}，阈值 {}%）", to_fixed(rate, 1), number_to_string(errs), number_to_string(reqs), number_to_string(err_rate))],
+                        "details": details,
                     }));
                 }
             }
@@ -1516,7 +1632,7 @@ pub fn detect_operational_signals(snap: &Value, cfg: &Value, now: f64) -> Vec<Va
             };
             let fp_id = first_truthy_str(&[item.get("id")]).unwrap_or_else(|| label.clone());
             out.push(json!({
-                "fingerprint": format!("subscription_expiring:{plat}:{fp_id}"),
+                "fingerprint": format!("subscription_expiring:{plat}:{fp_id}{}", stage(w.is_expired)),
                 "event_type": "subscription_expiring",
                 "severity": sev,
                 "platform": plat,
@@ -1524,9 +1640,9 @@ pub fn detect_operational_signals(snap: &Value, cfg: &Value, now: f64) -> Vec<Va
                 "value": num(if w.is_expired { 0.0 } else { w.remaining_days }),
                 "debounce_sec": 0,
                 "cooldown_sec": 86400,
-                "repeat_on_cooldown": !w.is_expired,
+                "repeat_on_cooldown": false,
                 "stale_expired": w.is_stale,
-                "supports_recovery": true,
+                "supports_recovery": false,
                 "details": [format!("{} · {label} · {}", format_platform_display_label(Some(&json!(plat))), w.timing_text)],
             }));
         }
@@ -1541,6 +1657,14 @@ pub fn detect_operational_signals(snap: &Value, cfg: &Value, now: f64) -> Vec<Va
             };
             let w = describe_expiry_window(exp, now, tz, key_warn);
             if w.remaining_ms > key_warn * EXPIRY_DAY_MS {
+                continue;
+            }
+            // A key made for less than the warning period was never going to last.
+            let short_lived = item
+                .get("created_at_ms")
+                .and_then(Value::as_f64)
+                .is_some_and(|c| exp - c <= key_warn * EXPIRY_DAY_MS);
+            if short_lived {
                 continue;
             }
             let name =
@@ -1559,7 +1683,7 @@ pub fn detect_operational_signals(snap: &Value, cfg: &Value, now: f64) -> Vec<Va
             };
             let fp_id = first_truthy_str(&[item.get("id")]).unwrap_or_else(|| name.clone());
             out.push(json!({
-                "fingerprint": format!("api_key_expiring:{fp_id}"),
+                "fingerprint": format!("api_key_expiring:{fp_id}{}", stage(w.is_expired)),
                 "event_type": "api_key_expiring",
                 "severity": sev,
                 "platform": "system",
@@ -1567,9 +1691,9 @@ pub fn detect_operational_signals(snap: &Value, cfg: &Value, now: f64) -> Vec<Va
                 "value": num(if w.is_expired { 0.0 } else { w.remaining_days }),
                 "debounce_sec": 0,
                 "cooldown_sec": 86400,
-                "repeat_on_cooldown": !w.is_expired,
+                "repeat_on_cooldown": false,
                 "stale_expired": w.is_stale,
-                "supports_recovery": true,
+                "supports_recovery": false,
                 "details": [format!("密钥 {name}{prefix_part} · {}", w.timing_text)],
             }));
         }
@@ -1621,13 +1745,29 @@ pub fn detect_operational_signals(snap: &Value, cfg: &Value, now: f64) -> Vec<Va
                 "value": num(if w.is_expired { 0.0 } else { w.remaining_days }),
                 "debounce_sec": 0,
                 "cooldown_sec": 86400,
-                "repeat_on_cooldown": !w.is_expired,
+                "repeat_on_cooldown": false,
                 "supports_recovery": true,
                 "details": [format!("CRAG 授权 {label}{scope} · {}", w.timing_text)],
             }));
         }
     }
     out
+}
+
+/// "About to expire" and "expired" are two states, each reported once.
+fn stage(expired: bool) -> &'static str {
+    if expired { ":expired" } else { "" }
+}
+
+fn error_label(code: &str) -> &str {
+    match code {
+        "pool_exhausted" => "没有可用账号",
+        "node_busy" => "账号正忙",
+        "upstream_5xx" => "上游服务错误",
+        "upstream_stream_error" => "上游回复中途断开",
+        "upstream_timeout" => "上游超时",
+        _ => code,
+    }
 }
 
 /// `${x}` of a JS value (undefined → "undefined").

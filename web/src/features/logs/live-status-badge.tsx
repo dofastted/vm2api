@@ -6,12 +6,13 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
-import type { LiveLogsStatus } from './live-stream'
+import type { LiveLogsStatus, LivePauseReason } from './live-stream'
 
 export type LiveStatusBadgeProps = {
   status: LiveLogsStatus
   bursting?: boolean
   pendingCount?: number
+  pauseReason?: LivePauseReason | null
   /** 降级轮询时的真实轮询间隔（毫秒），默认 5000。 */
   pollIntervalMs?: number
   isMobile?: boolean
@@ -44,7 +45,8 @@ function formatStatusLabel(
 function formatStatusTooltip(
   status: LiveLogsStatus,
   bursting: boolean,
-  pollIntervalMs: number
+  pollIntervalMs: number,
+  pauseReason?: LivePauseReason | null
 ): string {
   if (status === 'live') {
     return bursting
@@ -55,7 +57,22 @@ function formatStatusTooltip(
     return '实时日志流重连中'
   }
   if (status === 'paused') {
-    return '点击恢复实时插入'
+    switch (pauseReason) {
+      case 'manual':
+        return '已手动暂停，点击恢复实时插入'
+      case 'multi-page':
+        return '已加载多页历史，点击回到顶部并恢复实时插入'
+      case 'scrolled':
+        return '已向下滚动浏览，点击回到顶部并恢复实时插入'
+      case 'detail':
+        return '正在查看日志详情，关闭后自动恢复'
+      case 'selection':
+        return '已选中日志文本，取消选中或点击恢复实时插入'
+      case 'focus':
+        return '键盘聚焦在日志表中，移出焦点或点击恢复实时插入'
+      default:
+        return '点击恢复实时插入'
+    }
   }
   return `实时流不可用，已自动回退为每 ${formatPollIntervalSeconds(pollIntervalMs)} 秒轮询`
 }
@@ -64,6 +81,7 @@ export function LiveStatusBadge({
   status,
   bursting = false,
   pendingCount = 0,
+  pauseReason = null,
   pollIntervalMs = 5000,
   isMobile = false,
   onTogglePause,
@@ -75,7 +93,12 @@ export function LiveStatusBadge({
     pendingCount,
     pollIntervalMs
   )
-  const tooltip = formatStatusTooltip(status, bursting, pollIntervalMs)
+  const tooltip = formatStatusTooltip(
+    status,
+    bursting,
+    pollIntervalMs,
+    pauseReason
+  )
 
   const handleClick = () => {
     if (!interactive) return
@@ -107,6 +130,9 @@ export function LiveStatusBadge({
             aria-label={label}
             data-live-status={status}
             data-live-bursting={bursting ? 'true' : undefined}
+            data-pause-reason={
+              status === 'paused' && pauseReason ? pauseReason : undefined
+            }
           >
             {status === 'live' ? (
               <span className='relative flex h-1.5 w-1.5 shrink-0'>

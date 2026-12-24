@@ -8,8 +8,8 @@ async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_cache_invali
 
 #[cfg(unix)]
 #[tokio::test]
-async fn real_kin_gateway_binary_mode_off_proxy_uds_and_bluegreen_signals() {
-    e2e_gateway::dataplane_and_waves::real_kin_gateway_binary_mode_off_proxy_uds_and_bluegreen_signals().await;
+async fn real_kin_gateway_binary_uds_and_bluegreen_signals() {
+    e2e_gateway::dataplane_and_waves::real_kin_gateway_binary_uds_and_bluegreen_signals().await;
 }
 
 #[cfg(unix)]
@@ -219,5 +219,88 @@ async fn gpt_image_model_policy_blocks_disabled_models_across_images_and_bridge(
 #[tokio::test]
 async fn ws_responses_cancel_forwards_upstream_terminal_usage_and_bills() {
     e2e_gateway::ws_and_realtime::ws_responses_cancel_forwards_upstream_terminal_usage_and_bills()
+        .await;
+}
+#[tokio::test]
+async fn legitimate_verdict_lets_every_caller_send_the_prompt_again() {
+    e2e_gateway::refusal_guard_release::legitimate_verdict_lets_every_caller_send_the_prompt_again(
+    )
+    .await;
+}
+#[tokio::test]
+async fn legitimate_verdict_lifts_the_identity_ban_and_cooldown() {
+    e2e_gateway::refusal_guard_release::legitimate_verdict_lifts_the_identity_ban_and_cooldown()
+        .await;
+}
+
+#[tokio::test]
+async fn legitimate_verdict_restores_the_earlier_penalties() {
+    e2e_gateway::refusal_guard_release::legitimate_verdict_restores_the_earlier_penalties().await;
+}
+
+#[tokio::test]
+async fn legitimate_verdict_keeps_a_manual_ban() {
+    e2e_gateway::refusal_guard_release::legitimate_verdict_keeps_a_manual_ban().await;
+}
+
+#[tokio::test]
+async fn legitimate_verdict_keeps_a_manual_ban_made_mid_write() {
+    e2e_gateway::refusal_guard_release::legitimate_verdict_keeps_a_manual_ban_made_mid_write()
+        .await;
+}
+
+#[tokio::test]
+async fn legitimate_verdicts_lift_interleaved_writes() {
+    e2e_gateway::refusal_guard_release::legitimate_verdicts_lift_interleaved_writes().await;
+}
+
+#[tokio::test]
+async fn legitimate_verdict_lifts_a_session_only_ban() {
+    e2e_gateway::refusal_guard_release::legitimate_verdict_lifts_a_session_only_ban().await;
+}
+
+#[tokio::test]
+async fn legitimate_verdict_lifts_a_reasoning_extraction_ban() {
+    e2e_gateway::refusal_guard_release::legitimate_verdict_lifts_a_reasoning_extraction_ban().await;
+}
+
+#[tokio::test]
+async fn a_repeated_refusal_within_the_dedup_window_stays() {
+    e2e_gateway::refusal_guard_release::a_repeated_refusal_within_the_dedup_window_stays().await;
+}
+
+#[tokio::test]
+async fn legitimate_verdict_keeps_a_later_refusal() {
+    e2e_gateway::refusal_guard_release::legitimate_verdict_keeps_a_later_refusal().await;
+}
+
+#[tokio::test]
+async fn two_legitimate_verdicts_leave_no_penalty() {
+    e2e_gateway::refusal_guard_release::two_legitimate_verdicts_leave_no_penalty().await;
+}
+
+#[tokio::test]
+async fn verdict_before_the_ban_write_still_lifts_it() {
+    e2e_gateway::refusal_guard_release::verdict_before_the_ban_write_still_lifts_it().await;
+}
+
+#[tokio::test]
+async fn refusal_stays_blocked_without_a_confident_legitimate_verdict() {
+    e2e_gateway::refusal_guard_release::refusal_stays_blocked_without_a_confident_legitimate_verdict()
+        .await;
+}
+#[tokio::test]
+async fn legitimate_verdict_keeps_a_chunk_written_by_an_earlier_refusal() {
+    e2e_gateway::refusal_guard_release::legitimate_verdict_keeps_a_chunk_written_by_an_earlier_refusal()
+        .await;
+}
+#[tokio::test]
+async fn legitimate_verdict_keeps_a_chunk_written_again_by_a_later_refusal() {
+    e2e_gateway::refusal_guard_release::legitimate_verdict_keeps_a_chunk_written_again_by_a_later_refusal()
+        .await;
+}
+#[tokio::test]
+async fn legitimate_adjudication_removes_the_guard_when_body_differs_from_inbound() {
+    e2e_gateway::refusal_guard_release::legitimate_adjudication_removes_the_guard_when_body_differs_from_inbound()
         .await;
 }

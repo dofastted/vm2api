@@ -1451,7 +1451,9 @@ pub(super) async fn record_action_billing_and_log(
 }
 
 pub(crate) fn action_timeouts_for_codex(dp: &GatewayDataPlane) -> (Duration, Duration, usize) {
-    let routing = dp.fleet_store.routing();
+    let routing = dp
+        .fleet_store
+        .routing_for_vendor(dp.fleet_store.routing(), "openai");
     let cfg = dp.failover.config().resolve_with_routing(&routing.raw);
     let max_attempts = cfg
         .max_account_switches

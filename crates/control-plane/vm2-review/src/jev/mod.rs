@@ -9,7 +9,6 @@ pub mod cache;
 pub mod client;
 pub mod config;
 pub mod errors;
-pub mod hajimi;
 pub mod health;
 pub mod http;
 pub mod scope;

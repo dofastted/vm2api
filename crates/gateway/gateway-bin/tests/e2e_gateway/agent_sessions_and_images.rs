@@ -9,8 +9,8 @@ use bytes::Bytes;
 use compact_str::CompactString;
 use futures_util::stream;
 use gateway_bin::{
-    DataplaneMode, DataplanePlatforms, GatewayConfig, GatewayHttpState, GatewayRole,
-    HandoverCoordinator, WiredGatewayRuntime, build_gateway_router,
+    DATAPLANE_NODE_TYPES, GatewayConfig, GatewayHttpState, GatewayRole, HandoverCoordinator,
+    WiredGatewayRuntime, build_gateway_router,
 };
 use gateway_store::{AuthStore, FleetSnapshotStore, LogSink};
 use http_body_util::BodyExt;
@@ -37,7 +37,7 @@ use tower::ServiceExt;
 pub(crate) async fn agent_session_never_blindly_replays_post_send_or_post_2xx_errors_and_switches_pre_send()
  {
     use async_trait::async_trait;
-    use gateway_bin::{DataplanePlatforms, GatewayDataPlane};
+    use gateway_bin::GatewayDataPlane;
     use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier, NoopPreDispatchGate};
     use gateway_store::{
         ApiEndpointRecord, ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit,
@@ -387,15 +387,10 @@ pub(crate) async fn agent_session_never_blindly_replays_post_send_or_post_2xx_er
             direct_dialer: Arc::new(ClusterDirectDialer::default()),
             observability: None,
         };
-        let app = build_gateway_router(
-            GatewayHttpState::new(
-                Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-                DataplaneMode::Anthropic,
-                "127.0.0.1:1",
-                Some(dp),
-            )
-            .with_dataplane_platforms(DataplanePlatforms::all()),
-        );
+        let app = build_gateway_router(GatewayHttpState::new(
+            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+            Some(dp),
+        ));
         let resp = app
             .oneshot(
                 Request::builder()
@@ -511,15 +506,10 @@ pub(crate) async fn agent_session_never_blindly_replays_post_send_or_post_2xx_er
             direct_dialer: Arc::new(ClusterDirectDialer::default()),
             observability: None,
         };
-        let app = build_gateway_router(
-            GatewayHttpState::new(
-                Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-                DataplaneMode::Anthropic,
-                "127.0.0.1:1",
-                Some(dp),
-            )
-            .with_dataplane_platforms(DataplanePlatforms::all()),
-        );
+        let app = build_gateway_router(GatewayHttpState::new(
+            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+            Some(dp),
+        ));
         let resp = app
             .oneshot(
                 Request::builder()
@@ -621,15 +611,10 @@ pub(crate) async fn agent_session_never_blindly_replays_post_send_or_post_2xx_er
             direct_dialer: Arc::new(ClusterDirectDialer::default()),
             observability: None,
         };
-        let app = build_gateway_router(
-            GatewayHttpState::new(
-                Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-                DataplaneMode::Anthropic,
-                "127.0.0.1:1",
-                Some(dp),
-            )
-            .with_dataplane_platforms(DataplanePlatforms::all()),
-        );
+        let app = build_gateway_router(GatewayHttpState::new(
+            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+            Some(dp),
+        ));
         let resp = app
             .oneshot(
                 Request::builder()
@@ -752,15 +737,10 @@ pub(crate) async fn agent_session_never_blindly_replays_post_send_or_post_2xx_er
             direct_dialer: Arc::new(ClusterDirectDialer::default()),
             observability: None,
         };
-        let app = build_gateway_router(
-            GatewayHttpState::new(
-                Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-                DataplaneMode::Anthropic,
-                "127.0.0.1:1",
-                Some(dp),
-            )
-            .with_dataplane_platforms(DataplanePlatforms::all()),
-        );
+        let app = build_gateway_router(GatewayHttpState::new(
+            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+            Some(dp),
+        ));
         let resp = app
             .oneshot(
                 Request::builder()
@@ -872,15 +852,10 @@ pub(crate) async fn agent_session_never_blindly_replays_post_send_or_post_2xx_er
             direct_dialer: Arc::new(ClusterDirectDialer::default()),
             observability: None,
         };
-        let app = build_gateway_router(
-            GatewayHttpState::new(
-                Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-                DataplaneMode::Anthropic,
-                "127.0.0.1:1",
-                Some(dp),
-            )
-            .with_dataplane_platforms(DataplanePlatforms::all()),
-        );
+        let app = build_gateway_router(GatewayHttpState::new(
+            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+            Some(dp),
+        ));
         let resp = app
             .oneshot(
                 Request::builder()
@@ -909,7 +884,7 @@ pub(crate) async fn agent_session_never_blindly_replays_post_send_or_post_2xx_er
 #[cfg(unix)]
 pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_max_switches_zero() {
     use async_trait::async_trait;
-    use gateway_bin::{DataplanePlatforms, GatewayDataPlane};
+    use gateway_bin::GatewayDataPlane;
     use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier, NoopPreDispatchGate};
     use gateway_store::{
         ApiEndpointRecord, ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit,
@@ -1336,11 +1311,8 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         };
         let mut http_state = GatewayHttpState::new(
             Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-            DataplaneMode::Anthropic,
-            "127.0.0.1:1",
             Some(dp),
         )
-        .with_dataplane_platforms(DataplanePlatforms::all())
         .with_restoring(restoring);
         if let Some(limit) = max_body_bytes {
             http_state = http_state.with_max_body_bytes(limit);
@@ -2292,7 +2264,7 @@ pub(crate) async fn e2e_gemini_images_failoverable_404_switches_account_and_non_
         },
     });
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
     engine.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep-gem-img-404"),
         role: Role::Leader,
@@ -2430,15 +2402,10 @@ pub(crate) async fn e2e_gemini_images_failoverable_404_switches_account_and_non_
         direct_dialer: Arc::new(ClusterDirectDialer::default()),
         observability: None,
     };
-    let app = build_gateway_router(
-        GatewayHttpState::new(
-            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-            DataplaneMode::All,
-            "127.0.0.1:1".to_owned(),
-            Some(dp),
-        )
-        .with_dataplane_platforms(DataplanePlatforms::all()),
-    );
+    let app = build_gateway_router(GatewayHttpState::new(
+        Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+        Some(dp),
+    ));
 
     // 1. Failoverable 404 on genv-1 must switch to genv-2 and return 200 OK
     let (st_ok, _, body_ok) = resp_json_and_status(
@@ -2492,7 +2459,6 @@ pub(crate) async fn e2e_gemini_images_failoverable_404_switches_account_and_non_
 pub(crate) async fn image_model_bridge_chat_and_responses_json_sse_and_quota_headers_without_postgres()
  {
     use axum::routing::post;
-    use gateway_bin::DataplanePlatforms;
     use gateway_store::{AuthStoreConfig, GatewayAuthStore};
     use hyper_util::rt::TokioIo;
     use std::sync::Mutex;
@@ -2563,11 +2529,10 @@ pub(crate) async fn image_model_bridge_chat_and_responses_json_sse_and_quota_hea
         routing_file: routing_path,
         database_url: Some("postgresql://test@127.0.0.1:1/test?sslmode=disable".to_owned()),
         pg_connect_timeout_ms: 500,
-        manage_node: false,
         ..Default::default()
     };
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
     engine.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep-img-bridge"),
         role: Role::Leader,
@@ -2635,11 +2600,8 @@ pub(crate) async fn image_model_bridge_chat_and_responses_json_sse_and_quota_hea
     );
     let state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-        DataplaneMode::All,
-        "127.0.0.1:1",
         Some(dp),
-    )
-    .with_dataplane_platforms(DataplanePlatforms::all());
+    );
     let app = build_gateway_router(state);
 
     // 1. Chat Completions non-streaming generation
@@ -2730,7 +2692,6 @@ pub(crate) async fn image_model_bridge_chat_and_responses_json_sse_and_quota_hea
 pub(crate) async fn gpt_image_model_policy_blocks_disabled_models_across_images_and_bridge() {
     use async_trait::async_trait;
     use axum::routing::post;
-    use gateway_bin::DataplanePlatforms;
     use gateway_store::{
         ApiKeyAuthRecord, AuthStore, AuthStoreConfig, BillingDelta, ConcurrencyPermit,
         GatewayAuthStore, StoreError,
@@ -2835,11 +2796,10 @@ pub(crate) async fn gpt_image_model_policy_blocks_disabled_models_across_images_
         routing_file: routing_path,
         database_url: Some("postgresql://test@127.0.0.1:1/test?sslmode=disable".to_owned()),
         pg_connect_timeout_ms: 500,
-        manage_node: false,
         ..Default::default()
     };
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
     engine.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep-gpt-img-policy"),
         role: Role::Leader,
@@ -2916,11 +2876,8 @@ pub(crate) async fn gpt_image_model_policy_blocks_disabled_models_across_images_
     });
     let state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-        DataplaneMode::All,
-        "127.0.0.1:1",
         Some(dp),
-    )
-    .with_dataplane_platforms(DataplanePlatforms::all());
+    );
     let app = build_gateway_router(state);
 
     // 1-5: Disabled `gpt-image-2` and its snapshot must return 400 `model_disabled` across

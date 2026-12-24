@@ -204,7 +204,7 @@ test('macOS host preparation binds the platform UUID and does not overwrite it o
   assert.equal(fs.readFileSync(file, 'utf8'), '1234567890abcdef1234567890abcdef\n')
 })
 
-test('install.sh syncs crag-debian13 OS assets on amd64 via running container or host node and skips when current (#2784)', async (t) => {
+test('install.sh syncs crag-debian13 OS assets on amd64 via the running container and skips when current (#2784)', async (t) => {
   const installer = fs.readFileSync(path.join(root, 'deploy/install.sh'), 'utf8')
   assert.match(installer, /update_default_crag\(\)[\s\S]*?sync_crag_debian13_os/)
 
@@ -341,10 +341,11 @@ test('install.sh syncs crag-debian13 OS assets on amd64 via running container or
   assert.equal(second.status, 0, second.stderr)
   assert.equal(httpHits, 5)
 
-  // 3. Upgrade changes pinned vmlinuz + host fallback when container is stopped -> re-fetches changed file only.
+  // 3. Upgrade changes pinned vmlinuz -> re-fetches the changed file only.
+  // The stopped-container path runs the image's kin-gateway (test/deploy/test_install_schedule.py).
   assetPayloads.vmlinuz = Buffer.from('vmlinuz-v2-upgraded-fixture')
   writeManifest('os-v2')
-  const upgraded = await runSync({ TEST_CONTAINER_RUNNING: '0' })
+  const upgraded = await runSync()
   assert.equal(upgraded.status, 0, upgraded.stderr)
   assert.equal(httpHits, 6)
   assert.deepEqual(fs.readFileSync(path.join(dest, 'share/os/crag-debian13/vmlinuz')), assetPayloads.vmlinuz)

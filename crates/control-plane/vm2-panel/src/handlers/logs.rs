@@ -2051,6 +2051,38 @@ mod stream_tests {
             vm2_store::secure::SecretBox::new(None),
         );
 
+        // `jsonb` rejects `\u0000` and lone surrogates that serde_json accepts; such a record
+        // must still surface its tool continuations.
+        let c = pool.get().await.expect("pg client");
+        for (id, noise) in [("plain", "x"), ("nul", r"x\u0000y")] {
+            let record = format!(
+                r#"{{"body":"{noise}","hop_meta":{{"tool_continuations":[{{"request_id":"{id}-next","tools":["bash"]}}]}}}}"#
+            );
+            c.execute(
+                "INSERT INTO request_log_debug (request_id, ts, record_json) VALUES ($1, 'now', $2)",
+                &[&id, &record],
+            )
+            .await
+            .expect("seed debug record");
+        }
+        let continuations = crate::logview::load_tool_continuations(
+            &store,
+            &[
+                json!({"request_id": "plain", "via": "craggemini"}),
+                json!({"request_id": "nul", "via": "craggemini"}),
+            ],
+        )
+        .await;
+        for id in ["plain", "nul"] {
+            assert_eq!(
+                continuations
+                    .get(id)
+                    .map(|list| list[0]["requestId"].clone()),
+                Some(json!(format!("{id}-next"))),
+                "tool continuations lost for {id}"
+            );
+        }
+
         // Seed entity names so `lookup_names` exercises user/key/vm/account hydration.
         let c = pool.get().await.expect("pg client");
         c.batch_execute(

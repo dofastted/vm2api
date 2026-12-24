@@ -1,14 +1,14 @@
-# 设置 → Gemini 维护：维护与版本管理
+# 设置 → Google → 宿主：维护与版本管理
 
 此入口仅对管理员开放。它把 Gemini 宿主维护与账号真实试聊分开，不把 socket 可达、载荷已安装、已授权或模型列表当成推理成功。
 
-导入、虚拟机列表与环境详情、终端、模型拉取/试聊、兑换过程遇到本地宿主或载荷故障时，可从提示中的「设置 → Gemini 维护：诊断与维护」跳转到同一维护区域。跳转只导航，不会自动安装、修复或发送对话。非管理员显示联系管理员的提示；账号授权、地区资格、代理、额度及兑换码错误仍沿用原处理入口，不会误导为需要重装。
+导入、虚拟机列表与环境详情、终端、模型拉取/试聊、兑换过程遇到本地宿主或载荷故障时，可从提示中的「设置 → Google → 宿主」跳转到同一维护区域。跳转只导航，不会自动安装、修复或发送对话。非管理员显示联系管理员的提示；账号授权、地区资格、代理、额度及兑换码错误仍沿用原处理入口，不会误导为需要重装。
 
 ## 首次启用
 
 升级到包含维护组件的 vm2api 版本后，安装器会准备独立的 `vm2api-gemini-maintenance.service`。已有部署可在宿主执行当前版本的 `sudo bash /opt/vm2api/deploy/install.sh prepare-gemini --dir /opt/vm2api --gemini-payload-source DIR`；请替换成实际已有安装目录。服务缺失时，非 root 的面板不能凭空取得 root 权限，页面会明确显示 bootstrap 前置条件和宿主命令，不会报告假安装任务。
 
-Docker 部署需使用更新后的 Compose 配置，将 `/run/vm2api-gemini-maintenance` 只读挂载到控制面；只读目录挂载仍允许连接其中的 Unix socket。独立 Node 服务需具备 `vm2api` 组权限。宿主无 systemd、平台非 Linux amd64 或发行包缺少维护组件时，按错误提示处理，不回退为任意 root 执行。
+Docker 部署需使用更新后的 Compose 配置，将 `/run/vm2api-gemini-maintenance` 只读挂载到控制面；只读目录挂载仍允许连接其中的 Unix socket。不用 Docker 直接运行的控制面进程需具备 `vm2api` 组权限。宿主无 systemd、平台非 Linux amd64 或发行包缺少维护组件时，按错误提示处理，不回退为任意 root 执行。
 
 维护 unit 使用 `RuntimeDirectoryPreserve=yes`，使 broker 停止、启动或重启时保留 `/run/vm2api-gemini-maintenance` 的目录 inode。Compose 挂载的是该目录而不是 socket 文件，因此不必为 broker 重启重新创建网关容器。不要改成仅在 restart 时保留目录。若旧配置已删除并重建目录、现有网关已挂在旧 inode 上，则需要重新绑定挂载（例如一次性重新创建网关容器）；只恢复 broker 无法修复已经陈旧的挂载。
 

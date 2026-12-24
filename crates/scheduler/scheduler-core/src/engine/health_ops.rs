@@ -385,14 +385,17 @@ impl SchedulerEngine {
                 );
             } else if matches!(
                 eff_class,
-                ErrorClass::RateLimit429 | ErrorClass::Overloaded529
+                ErrorClass::QuotaExhausted
+                    | ErrorClass::RateLimit429
+                    | ErrorClass::Overloaded529
             ) {
-                health::apply_gemini_host_model_rate_limit_cooldown(
+                health::apply_gemini_host_scoped_cooldown(
                     lease,
                     failure,
                     eff_class,
                     Some(snap),
                     &self.nodes,
+                    &self.delta_ring,
                     &self.events,
                     now,
                 );
@@ -407,9 +410,42 @@ impl SchedulerEngine {
             }
             return FailureVerdict::Recorded;
         }
+        if self.is_stale_rotation_credential_rejection(lease, failure, now) {
+            return FailureVerdict::Recorded;
+        }
         let verdict = self.apply_failure_with_health_inner(lease, failure, snap, now);
         self.track_transient_ban(&lease.node_key);
         verdict
+    }
+
+    /// A 401 from a Claude lease that was reserved before the slot's latest OAuth rotation may
+    /// report the access token that rotation replaced, not the credential now in use (#4740).
+    /// The scheduler must not ban the node for it. Each failure is judged by its own lease, so
+    /// a lease reserved at or after the rotation still bans the node while a stale one is in
+    /// flight. The lease is reserved no later than its upstream attempt starts, so this is the
+    /// coarse half of the check; the `auth_dead` telemetry path judges the attempt's own start
+    /// time and runs first.
+    pub(super) fn is_stale_rotation_credential_rejection(
+        &self,
+        lease: &ActiveLease,
+        failure: &FailureReport,
+        now: u64,
+    ) -> bool {
+        if lease.node_type != NodeType::ClaudeVm || failure.http_status != 401 {
+            return false;
+        }
+        if !matches!(
+            health::infer_error_class(failure),
+            ErrorClass::PermanentBan | ErrorClass::AuthError
+        ) {
+            return false;
+        }
+        // Never hold the `nodes` shard lock while taking `NodeMutable`.
+        let Some(rt) = self.nodes.get(&lease.node_key).map(|rt| Arc::clone(&rt)) else {
+            return false;
+        };
+        let rotated_at_ms = rt.inner.lock().credential_rotated_at_ms;
+        rotated_at_ms.is_some_and(|rotated| lease.created_at_ms < rotated && rotated <= now)
     }
 
     fn apply_failure_with_health_inner(
@@ -946,11 +982,6 @@ impl SchedulerEngine {
                 &self.delta_ring,
                 now,
             );
-            if clear_ban {
-                let _ = self
-                    .health_tracker
-                    .manual_unban_node(&req.node_key, &self.delta_ring, now);
-            }
             if self.health_tracker.uses_gemini_model_test(&req.node_key)
                 && let Some(v) = self.health_tracker.verdict_for(&req.node_key, now)
             {

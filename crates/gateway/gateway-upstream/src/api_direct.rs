@@ -214,19 +214,6 @@ impl ApiDirectClient {
         }
     }
 
-    pub fn with_pool_max_idle(connect_timeout: Duration, pool_max_idle_per_host: usize) -> Self {
-        Self {
-            clients: DashMap::new(),
-            connect_timeout,
-            pool_max_idle_per_host,
-            spec_registry: Arc::clone(global_spec_registry()),
-            sub_key_cursors: DashMap::new(),
-            sub_key_cooldowns: DashMap::new(),
-            model_cursors: DashMap::new(),
-            runtime_view: None,
-        }
-    }
-
     pub fn with_spec_registry(mut self, spec_registry: Arc<SpecRegistry>) -> Self {
         self.spec_registry = spec_registry;
         self
@@ -246,10 +233,6 @@ impl ApiDirectClient {
 
     pub fn sub_key_cooldown_until(&self, key_id: &str) -> Option<u64> {
         self.sub_key_cooldowns.get(key_id).map(|v| *v)
-    }
-
-    pub fn clear_sub_key_cooldown(&self, key_id: &str) {
-        self.sub_key_cooldowns.remove(key_id);
     }
 
     /// Return all ready sub-keys for `endpoint` at `now_ms`, excluding `excluded_key_ids`.
@@ -322,16 +305,6 @@ impl ApiDirectClient {
         !self
             .ready_sub_keys(endpoint, excluded_key_ids, now_ms)
             .is_empty()
-    }
-
-    pub fn count_ready_sub_keys(
-        &self,
-        endpoint: &ApiEndpointRecord,
-        excluded_key_ids: &HashSet<String>,
-        now_ms: u64,
-    ) -> usize {
-        self.ready_sub_keys(endpoint, excluded_key_ids, now_ms)
-            .len()
     }
 
     /// Cool down a sub-key on 401, non-refusal 403, or 429 (parity with `handle-protocol.mjs:3561-3576`),

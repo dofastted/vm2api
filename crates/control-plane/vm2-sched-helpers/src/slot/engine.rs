@@ -340,15 +340,14 @@ pub fn normalize_session_slots(value: Option<&JsValue>, fallback: Option<&JsValu
 pub fn resolve_session_slots(vm: &JsValue, routing: &JsValue) -> f64 {
     let raw = super::json_bridge::to_serde(vm);
     let key = vm2_core::routing::capacity::claude_key(&raw, None);
-    let defaults = get(get(routing.get("capacity_defaults"), key), "session_slots");
-    let standard = JsValue::Number(
-        vm2_core::routing::capacity::STANDARD[key]["session_slots"]
-            .as_f64()
-            .expect("standard sessions"),
-    );
+    let table = routing
+        .get("capacity_defaults")
+        .map(super::json_bridge::to_serde);
+    let row = vm2_core::routing::capacity::plan_row(table.as_ref(), key);
+    let defaults = super::json_bridge::from_serde(&row["session_slots"]);
     let slots =
         vm2_core::routing::capacity::claude_sessions(&raw).map(super::json_bridge::from_serde);
-    normalize_session_slots(slots.as_ref(), defaults.or(Some(&standard)))
+    normalize_session_slots(slots.as_ref(), Some(&defaults))
 }
 
 /// `isHeadlessBridgeSlot(vm, options)` (slot-capacity.mjs:128).

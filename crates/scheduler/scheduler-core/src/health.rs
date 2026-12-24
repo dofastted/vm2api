@@ -1887,36 +1887,57 @@ pub fn apply_c_class_stepped_backoff(
     Some(dur_ms)
 }
 
-/// Apply model/quota-group scoped cooldown for `GeminiHost` 429/529 failures so a rate limit
-/// on one model (e.g. `gemini-2.5-pro`) does not block sibling models (e.g. `gemini-2.5-flash`).
-pub fn apply_gemini_host_model_rate_limit_cooldown(
+/// Apply model/quota-group scoped cooldown for `GeminiHost` `QuotaExhausted` / `RateLimit429` /
+/// `Overloaded529` failures so an exhausted or rate-limited group stops repeat hits immediately
+/// without waiting for background `model_test` and without blocking sibling models/groups.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_gemini_host_scoped_cooldown(
     lease: &ActiveLease,
     failure: &FailureReport,
     effective_class: ErrorClass,
     snap: Option<&IndexedSnapshot>,
     nodes: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
+    delta_ring: &DirtyDeltaRing,
     events: &EventRingBuffer,
     now_ms: u64,
 ) -> Option<u64> {
     let node_rt = nodes.get(&lease.node_key)?;
-    let is_last_dispatchable =
-        !lease.is_probe_one && is_last_dispatchable_node_in_pool(lease, snap, nodes, now_ms);
+    let is_quota = effective_class == ErrorClass::QuotaExhausted;
+    let is_last_dispatchable = !is_quota
+        && !lease.is_probe_one
+        && is_last_dispatchable_node_in_pool(lease, snap, nodes, now_ms);
     let raw_scope = resolve_cooldown_scope(lease, failure, true);
     let scope = if raw_scope.as_str() == "*" {
         lease.model.clone()
     } else {
         raw_scope
     };
-    let reason = if effective_class == ErrorClass::Overloaded529 {
+    let reason = if is_quota {
+        CompactString::const_new("quota_exhausted")
+    } else if effective_class == ErrorClass::Overloaded529 {
         CompactString::const_new("overloaded_529")
     } else {
         CompactString::const_new("rate_limit_429")
     };
-    let retry_ms = failure
-        .retry_after_sec
-        .filter(|&s| s > 0)
-        .map(|s| s.saturating_mul(1000));
+    let header_reset_ms = failure
+        .quota_headers
+        .as_ref()
+        .and_then(effective_rate_limit_reset_ms)
+        .filter(|&r| r > now_ms)
+        .map(|r| r.saturating_sub(now_ms).max(1_000));
+    let retry_ms = header_reset_ms.or_else(|| {
+        failure
+            .retry_after_sec
+            .filter(|&s| s > 0)
+            .map(|s| s.saturating_mul(1000))
+    });
+    let ladder = if is_quota {
+        NODE_COOLDOWN_LADDER_MS
+    } else {
+        RATE_LIMIT_429_LADDER_MS
+    };
 
+    let mut penalty_to_persist: Option<NodePenaltyDto> = None;
     let dur_ms = {
         let mut st = node_rt.inner.lock();
         let entry = st
@@ -1930,8 +1951,7 @@ pub fn apply_gemini_host_model_rate_limit_cooldown(
         let raw_dur_ms = match retry_ms {
             Some(ms) => {
                 if !lease.is_probe_one {
-                    entry.ladder_step =
-                        (entry.ladder_step + 1).min(RATE_LIMIT_429_LADDER_MS.len() as u32 - 1);
+                    entry.ladder_step = (entry.ladder_step + 1).min(ladder.len() as u32 - 1);
                 }
                 ms
             }
@@ -1940,11 +1960,10 @@ pub fn apply_gemini_host_model_rate_limit_cooldown(
                     entry.ladder_step
                 } else {
                     let s = entry.ladder_step;
-                    entry.ladder_step =
-                        (entry.ladder_step + 1).min(RATE_LIMIT_429_LADDER_MS.len() as u32 - 1);
+                    entry.ladder_step = (entry.ladder_step + 1).min(ladder.len() as u32 - 1);
                     s
                 };
-                RATE_LIMIT_429_LADDER_MS[(step as usize).min(RATE_LIMIT_429_LADDER_MS.len() - 1)]
+                ladder[(step as usize).min(ladder.len() - 1)]
             }
         };
         let dur_ms = if is_last_dispatchable {
@@ -1953,13 +1972,35 @@ pub fn apply_gemini_host_model_rate_limit_cooldown(
             raw_dur_ms
         };
         let target_until = now_ms.saturating_add(dur_ms);
+        let keep_quota_reason =
+            !is_quota && entry.until_ms > now_ms && entry.reason.as_str() == "quota_exhausted";
         if entry.until_ms <= now_ms || target_until >= entry.until_ms {
             entry.until_ms = target_until;
-            entry.reason = reason.clone();
+            if !keep_quota_reason {
+                entry.reason = reason.clone();
+            }
+        }
+        if is_quota && dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
+            penalty_to_persist = Some(NodePenaltyDto {
+                codex_grant: lease.codex_grant.clone(),
+                node_key: lease.node_key.clone(),
+                node_type: lease.node_type,
+                node_id: lease.node_id.clone(),
+                model_scope: scope.clone(),
+                reason: entry.reason.clone(),
+                cooldown_until_ms: entry.until_ms,
+                ladder_step: entry.ladder_step,
+                permanent: false,
+                updated_at_ms: now_ms,
+            });
         }
         st.sync_fast(&node_rt.fast);
         dur_ms
     };
+
+    if let Some(p) = penalty_to_persist {
+        delta_ring.record_penalty_upsert(p);
+    }
 
     events.emit(
         SchedulerEventKind::NodeCooldown,
@@ -2370,6 +2411,7 @@ mod tests {
             model_group: None,
             input_audio: false,
             model_family: ModelFamily::Claude,
+            settings_family: ModelFamily::Claude,
             quota_group: None,
             provider: Provider::Anthropic,
             node_key: node_key.clone(),
@@ -2501,6 +2543,7 @@ mod tests {
             model_group: None,
             input_audio: false,
             model_family: ModelFamily::Openai,
+            settings_family: ModelFamily::Openai,
             quota_group: None,
             provider: Provider::Openai,
             node_key: node_key.clone(),
@@ -2735,6 +2778,7 @@ mod tests {
             model_group: None,
             input_audio: false,
             model_family: ModelFamily::Claude,
+            settings_family: ModelFamily::Claude,
             quota_group: None,
             session_key: ScopedSessionKey::new("pool_1", ModelFamily::Claude, "sess_1"),
             raw_session_id: None,
@@ -2952,6 +2996,7 @@ mod tests {
             model_group: None,
             input_audio: false,
             model_family: ModelFamily::Gemini,
+            settings_family: ModelFamily::Gemini,
             quota_group: Some(CompactString::const_new("pro")),
             provider: Provider::Google,
             node_key: nk.clone(),
@@ -3094,6 +3139,7 @@ mod tests {
             model_group: Some(CompactString::const_new("carbon_group")),
             input_audio: false,
             model_family: ModelFamily::Gemini,
+            settings_family: ModelFamily::Gemini,
             quota_group: Some(CompactString::const_new("pro")),
             provider: Provider::Google,
             node_key: node_key.clone(),
@@ -3266,6 +3312,7 @@ mod tests {
             model_group: None,
             input_audio: false,
             model_family: ModelFamily::Claude,
+            settings_family: ModelFamily::Claude,
             quota_group: None,
             provider: Provider::Anthropic,
             node_key: node_key.clone(),
@@ -3552,5 +3599,35 @@ mod tests {
         ));
         assert!(node.inner.lock().schedulable);
         assert_eq!(node.inner.lock().unschedulable_reason, None);
+    }
+
+    #[test]
+    fn infer_error_class_503_keeps_generic_non_gemini_messages_as_server_5xx() {
+        let gem_sig = infer_error_class(&FailureReport {
+            http_status: 503,
+            error_class: ErrorClass::Unknown,
+            error_signature: Some("gemini_upstream_unavailable".to_owned()),
+            error_message: Some("upstream unavailable".to_owned()),
+            ..Default::default()
+        });
+        assert_eq!(gem_sig, ErrorClass::Overloaded529);
+
+        for msg in [
+            "Service temporarily unavailable",
+            "This service is experiencing high demand",
+        ] {
+            let generic = infer_error_class(&FailureReport {
+                http_status: 503,
+                error_class: ErrorClass::Unknown,
+                error_signature: None,
+                error_message: Some(msg.to_owned()),
+                ..Default::default()
+            });
+            assert_eq!(
+                generic,
+                ErrorClass::Server5xx,
+                "non-Gemini 503 message {msg:?} must stay Server5xx"
+            );
+        }
     }
 }

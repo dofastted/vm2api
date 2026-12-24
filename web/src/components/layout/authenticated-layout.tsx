@@ -14,11 +14,17 @@ import { BackendModeBanner } from '@/features/afo/backend-mode-banner'
 type AuthenticatedLayoutProps = {
   children?: ReactNode
   headerActions?: ReactNode
+  /** 手机版的顶栏，传了就换掉电脑版那一条。 */
+  header?: ReactNode
+  /** 手机版的底部导航。 */
+  bottomNav?: ReactNode
 }
 
 export function AuthenticatedLayout({
   children,
   headerActions,
+  header,
+  bottomNav,
 }: AuthenticatedLayoutProps) {
   const defaultOpen = getCookie('sidebar_state') !== 'false'
   return (
@@ -41,10 +47,11 @@ export function AuthenticatedLayout({
               'md:peer-data-[variant=inset]:has-data-[layout=fixed]:h-[calc(100dvh-(var(--spacing)*4))]'
             )}
           >
-            <AppHeader actions={headerActions} />
+            {header ?? <AppHeader actions={headerActions} />}
             <BackendModeBanner />
             {children ?? <Outlet />}
           </SidebarInset>
+          {bottomNav}
           <StarHint />
         </SidebarProvider>
       </LayoutProvider>

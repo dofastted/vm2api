@@ -30,7 +30,9 @@ use gateway_upstream::{
     CODEX_CAP_VIDEO_FILES, CODEX_CAP_VIDEO_MCP, CodexFileLookupResult, CodexFileOwnership,
     CodexKernelFeatureError, CodexVideoFile, LeaseGuard, body_is_account_binding_changed,
 };
-use scheduler_proto::{ErrorClass, FailureReport, ModelFamily, NodeKey, ReleaseOutcome};
+use scheduler_proto::{
+    ErrorClass, ExcludeReason, FailureReport, ModelFamily, NodeKey, ReleaseOutcome, ScheduleError,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -174,14 +176,9 @@ async fn handle_inner(
             "Rust unified dataplane is not initialized",
         )
     })?;
-    if !state.dataplane_platforms.codex {
-        return Err(reject(
-            503,
-            "codex_files_disabled",
-            "Codex video requires the Codex dataplane platform enabled",
-        ));
-    }
-    let routing = dp.fleet_store.routing();
+    let routing = dp
+        .fleet_store
+        .routing_for_vendor(dp.fleet_store.routing(), "openai");
     if routing.raw["codex"]["enabled"] == false {
         return Err(reject(400, "codex_disabled", "Codex routing is disabled"));
     }
@@ -454,8 +451,19 @@ async fn dispatch(
             .await
         {
             Ok(acquired) => acquired,
-            // Prefer the upstream answer over "no more accounts".
-            Err(err) => return Err(last.unwrap_or_else(|| schedule_error_to_response(err))),
+            Err(err) => {
+                tracing::warn!(
+                    request_id = %req_id,
+                    op = operation.op,
+                    attempt,
+                    owner = operation.owner.map(|owner| owner.node_key.as_str()),
+                    error = %err,
+                    accounts = %refused_accounts(&err),
+                    "codex video got no account"
+                );
+                // Prefer the upstream answer over "no more accounts".
+                return Err(last.unwrap_or_else(|| schedule_error_to_response(err)));
+            }
         };
         let node = &acquired.selected_node;
         let guard = LeaseGuard::with_node(
@@ -527,6 +535,15 @@ async fn dispatch(
                 });
             }
             Ok(Ok((status, up_headers, body, _))) => {
+                // The upstream body may describe the account, so it stays out of the log too.
+                tracing::warn!(
+                    request_id = %req_id,
+                    op = operation.op,
+                    attempt,
+                    node = %node.node_key,
+                    status = status.as_u16(),
+                    "codex video rejected upstream"
+                );
                 // The slot was re-bound to another login, which does not hold this file.
                 if operation.owner.is_some()
                     && status == StatusCode::CONFLICT
@@ -560,14 +577,37 @@ async fn dispatch(
                 err @ (CodexKernelFeatureError::UnsupportedCapability { .. }
                 | CodexKernelFeatureError::InvalidRequest(_)),
             )) => {
+                tracing::warn!(
+                    request_id = %req_id,
+                    op = operation.op,
+                    attempt,
+                    node = %node.node_key,
+                    error = %err,
+                    "codex video not accepted by the kernel"
+                );
                 guard.release_aborted(Some("video_unsupported".into()));
                 return Err(map_codex_feature_error(err));
             }
             Ok(Err(err)) => {
+                tracing::warn!(
+                    request_id = %req_id,
+                    op = operation.op,
+                    attempt,
+                    node = %node.node_key,
+                    error = %err,
+                    "codex video kernel call failed"
+                );
                 guard.release_aborted(Some("video_transport_failed".into()));
                 last = Some(map_codex_feature_error(err));
             }
             Err(_) => {
+                tracing::warn!(
+                    request_id = %req_id,
+                    op = operation.op,
+                    attempt,
+                    node = %node.node_key,
+                    "codex video deadline exceeded"
+                );
                 guard.release_aborted(Some("video_deadline_exceeded".into()));
                 break;
             }
@@ -575,6 +615,37 @@ async fn dispatch(
         excluded.push(node.node_key.clone());
     }
     Err(last.unwrap_or_else(|| reject(504, "worker_timeout", "Codex video deadline exceeded")))
+}
+
+/// Why the accounts this operation could use were refused: full ones stay in `order`, the rest are
+/// in `excluded`. The nodes it ruled out itself (every other account, for an existing file) would
+/// bury the one that matters.
+fn refused_accounts(err: &ScheduleError) -> String {
+    let Some(explain) = err.explain() else {
+        return String::new();
+    };
+    let waited = explain.order.iter().map(|entry| {
+        format!(
+            "{}:in_flight={}/{},sessions={}/{},account={}/{}",
+            entry.node,
+            entry.in_flight,
+            entry.max_conc,
+            entry.active_sessions,
+            entry.max_sessions,
+            entry.account_in_flight,
+            entry.account_max_conc
+        )
+    });
+    let excluded = explain
+        .excluded
+        .iter()
+        .filter(|entry| entry.reason != ExcludeReason::ExplicitExclude)
+        .map(|entry| format!("{}:{:?}({})", entry.node, entry.reason, entry.detail));
+    waited
+        .chain(excluded)
+        .take(8)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Upstream error bodies may describe the account, so only the status and retry hint pass through.
@@ -602,6 +673,45 @@ fn upstream_rejection(status: StatusCode, headers: &HeaderMap) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scheduler_proto::{DecisionExplain, ExcludedEntry, OrderEntry};
+
+    #[test]
+    fn refused_accounts_name_the_full_and_the_cooled_but_not_the_ruled_out() {
+        let excluded = |node: &str, reason, detail: &str| ExcludedEntry {
+            pool_id: "p".into(),
+            node: node.into(),
+            reason,
+            detail: detail.into(),
+            transient_ban: None,
+        };
+        let err = ScheduleError::PoolExhausted {
+            retry_after_sec: None,
+            explain: Box::new(DecisionExplain {
+                order: vec![OrderEntry {
+                    node: "full".into(),
+                    tier: 1,
+                    sub_weight: 10,
+                    sub_bucket: 0,
+                    in_flight: 4,
+                    max_conc: 4,
+                    account_in_flight: 0,
+                    account_max_conc: 0,
+                    active_sessions: 3,
+                    max_sessions: 5,
+                    sunk: false,
+                }],
+                excluded: vec![
+                    excluded("other", ExcludeReason::ExplicitExclude, "ruled out"),
+                    excluded("cooled", ExcludeReason::NodeCooldown, "10s left"),
+                ],
+                ..Default::default()
+            }),
+        };
+        assert_eq!(
+            refused_accounts(&err),
+            "full:in_flight=4/4,sessions=3/5,account=0/0, cooled:NodeCooldown(10s left)"
+        );
+    }
 
     #[test]
     fn video_paths_accept_one_plain_file_segment() {

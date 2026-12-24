@@ -54,7 +54,7 @@ pub const MAX_CONTENT_ENCODING_LAYERS: usize = 4;
 /// Decompresses `raw` according to all `headers["content-encoding"]` values (if present and
 /// non-identity), enforcing `max_uncompressed_bytes` and `MAX_CONTENT_ENCODING_LAYERS`. When
 /// decompression occurs, strips `content-encoding` and updates `content-length` on `headers` so
-/// downstream handlers or Node fallback proxies see a self-consistent uncompressed HTTP request.
+/// downstream handlers see a self-consistent uncompressed HTTP request.
 pub fn decompress_request_body_if_encoded(
     headers: &mut HeaderMap,
     raw: Bytes,

@@ -15,7 +15,7 @@ use credential_health::{
     Axis, Channel, CredentialState, Evidence, HealthState, Observation, PersistedHealthSlot,
     Platform, ReasonCode, Schedulability, Scope, Signal, Source, Verdict, apply,
     can_accept_control_plane_enable, clear_recoverable, export_long_lived_slots,
-    hydrate_from_persisted, manual_unban, reset_for_new_credential, verdict,
+    hydrate_from_persisted, reset_for_new_credential, verdict,
 };
 use dashmap::DashMap;
 use parking_lot::Mutex;
@@ -314,10 +314,6 @@ impl CredentialHealthTracker {
         self.states
             .get(node_key)
             .is_none_or(|entry| can_accept_control_plane_enable(entry.value(), now_ms))
-    }
-
-    pub fn is_breaker_tripped(&self, platform: Platform) -> bool {
-        self.breaker.lock().is_tripped(platform)
     }
 
     pub fn reset_breaker(&self, raw_platform: &str, now_ms: u64) -> HealthBreakerResetResponse {
@@ -893,41 +889,6 @@ impl CredentialHealthTracker {
             .unwrap_or_else(|| HealthState::new(channel));
         let tr = clear_recoverable(prev.clone(), clear_ban, now_ms, now_ms);
         let changed = !tr.events.is_empty() || tr.state != prev;
-        if changed {
-            self.sync_persisted_slots(
-                node_type,
-                node_key,
-                node_id.as_str(),
-                &tr.state,
-                delta_ring,
-                now_ms,
-                true,
-                |_| true,
-            );
-            self.states.insert(node_key.clone(), tr.state);
-        }
-        changed
-    }
-
-    pub fn manual_unban_node(
-        &self,
-        node_key: &NodeKey,
-        delta_ring: &DirtyDeltaRing,
-        now_ms: u64,
-    ) -> bool {
-        let Some((node_type, node_id)) = Self::infer_node_type_and_id(node_key.as_str()) else {
-            return false;
-        };
-        let Some(channel) = self.node_channel(node_key, node_type, None) else {
-            return false;
-        };
-        let prev = self
-            .states
-            .get(node_key)
-            .map(|e| e.value().clone())
-            .unwrap_or_else(|| HealthState::new(channel));
-        let tr = manual_unban(prev, now_ms, now_ms);
-        let changed = !tr.events.is_empty();
         if changed {
             self.sync_persisted_slots(
                 node_type,

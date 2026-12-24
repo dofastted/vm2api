@@ -1149,8 +1149,7 @@ async fn evaluate_pool_risk_guards(
     let mut warnings = Vec::new();
     let pool_id = str_of(target, "id");
     let pool_name = str_of(target, "name");
-    let target_is_zero = str_of(target, "system_prompt_mode")
-        .eq_ignore_ascii_case("zero_inject");
+    let target_is_zero = str_of(target, "system_prompt_mode").eq_ignore_ascii_case("zero_inject");
 
     if target_is_zero
         && str_of(target, "session_overflow_policy").eq_ignore_ascii_case("spill_immediately")
@@ -1218,7 +1217,7 @@ async fn evaluate_pool_risk_guards(
             let (tier, matched_isp) = vm2_slot::proxy_risk::classify_proxy_value(&rv);
             let bound = vm2_slot::exit::parse_bound_vm_ids(
                 rv.get("bound_vm_id")
-                    .map(|v| vm2_slot::json_bridge::from_serde(v))
+                    .map(vm2_slot::json_bridge::from_serde)
                     .as_ref(),
             );
             for vm_id in bound {
@@ -1953,8 +1952,14 @@ pub fn enrich_member(member: &Value, ctx: &LiveCtx, live: &dyn PoolLive) -> Valu
         })
     };
     let si = slot_ident.as_ref();
-    let reset_priority =
-        at(Some(&ctx.routing), &["pool", "reset_priority"]) != Some(&Value::Bool(false));
+    let provider = match t.as_str() {
+        "codex_vm" => "openai",
+        "gemini_env" => "google",
+        _ => "anthropic",
+    };
+    let reset_priority = vm2_core::routing::vendors::scheduler(&ctx.routing, provider)
+        .and_then(|p| p.get("reset_priority"))
+        != Some(&Value::Bool(false));
     let mut out = member.as_object().cloned().unwrap_or_default();
     let mut put = |k: &str, v: Value| {
         out.insert(k.into(), v);
@@ -3197,8 +3202,7 @@ async fn pool_create(State(state): State<PanelState>, body: Body) -> Response {
         }
         let ctx = build_live_ctx(&d, &p7.store, now).await?;
         let mut members = None;
-        let confirm_legacy =
-            body.get("confirm_legacy_persona_switch") == Some(&Value::Bool(true));
+        let confirm_legacy = body.get("confirm_legacy_persona_switch") == Some(&Value::Bool(true));
         if body.as_object().is_some_and(|o| o.contains_key("members")) {
             let list = normalize_member_list(body.get("members"), &ctx.vm_by_id, &ctx.ep_by_id)?;
             let mut target = norm_v.clone();
@@ -3298,24 +3302,29 @@ async fn pool_patch(
             )?);
         }
         let ctx = build_live_ctx(&d, &p7.store, now).await?;
-        let confirm_legacy =
-            body.get("confirm_legacy_persona_switch") == Some(&Value::Bool(true));
-        if changed("exclusive_members")
+        // PATCH 带 members 时整表替换，冲突和风控都必须检查即将保存的名单。
+        let member_list = body
+            .get("members")
+            .map(|raw| normalize_member_list(Some(raw), &ctx.vm_by_id, &ctx.ep_by_id))
+            .transpose()?;
+        let confirm_legacy = body.get("confirm_legacy_persona_switch") == Some(&Value::Bool(true));
+        if member_list.is_some()
+            || changed("exclusive_members")
             || changed("system_prompt_mode")
             || changed("provider_scope")
             || changed("enabled")
             || changed("session_overflow_policy")
         {
+            let members = member_list
+                .as_ref()
+                .or_else(|| existing.get("members").and_then(Value::as_array))
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             let mut target = next_v.clone();
             target["id"] = json!(id);
-            let members = existing
-                .get("members")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
             warnings.extend(evaluate_member_conflicts(
                 &target,
-                &members,
+                members,
                 &all,
                 &ctx.vm_by_id,
                 &ctx.routing,
@@ -3324,7 +3333,7 @@ async fn pool_patch(
                 evaluate_pool_risk_guards(
                     &p7.store,
                     &target,
-                    &members,
+                    members,
                     &ctx.vm_by_id,
                     &ctx.routing,
                     now,
@@ -3343,6 +3352,24 @@ async fn pool_patch(
                 message: "分组池不存在".into(),
                 conflicting_pools: None,
             })?;
+        let mut updated = updated;
+        if let Some(list) = member_list {
+            let maps: Vec<Map<String, Value>> =
+                list.iter().filter_map(|m| m.as_object().cloned()).collect();
+            match repo.set_members(&id, &maps).await {
+                Ok(c) => {
+                    if let Some(p) = c.publish(p7.store.cache().as_ref()) {
+                        updated = p;
+                    }
+                }
+                Err(e) => {
+                    // set_members 失败回滚池配置（同 Node 版 update(id, existing)）。
+                    let rollback = existing.as_object().cloned().unwrap_or_default();
+                    let _ = repo.update(&id, &rollback).await;
+                    return Err(e.into());
+                }
+            }
+        }
         // Keep the legacy vm_pools row in sync (errors ignored, like Node).
         if let Ok(c) = p7.store.db().write().await {
             let _ = c
@@ -3400,8 +3427,7 @@ async fn pool_members(
         };
         let members = normalize_member_list(raw, &ctx.vm_by_id, &ctx.ep_by_id)?;
         let all = all_pools(&p7.store).await?;
-        let confirm_legacy =
-            body.get("confirm_legacy_persona_switch") == Some(&Value::Bool(true));
+        let confirm_legacy = body.get("confirm_legacy_persona_switch") == Some(&Value::Bool(true));
         let mut warnings =
             evaluate_member_conflicts(&existing, &members, &all, &ctx.vm_by_id, &ctx.routing)?;
         warnings.extend(

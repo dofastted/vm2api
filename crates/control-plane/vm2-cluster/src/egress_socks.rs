@@ -97,8 +97,13 @@ impl NodeEgressSocks {
         let sec = secret.clone();
         let task = tokio::spawn(async move {
             loop {
-                let Ok((sock, _)) = listener.accept().await else {
-                    break;
+                let sock = match listener.accept().await {
+                    Ok((sock, _)) => sock,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "egress socks accept failed; retrying");
+                        tokio::time::sleep(crate::relay::ACCEPT_RETRY).await;
+                        continue;
+                    }
                 };
                 if live.load(Ordering::Relaxed) >= max_connections {
                     drop(sock);

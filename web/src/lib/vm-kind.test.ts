@@ -7,17 +7,12 @@ import {
   isAutoSlotName,
   isCodexVm,
   isGptCatalogId,
-  isHostCodexVm,
   isHostRuntimeVm,
   isLegacyContainerCodexVm,
   kindFromModel,
   platformLabel,
-  compactEmail,
-  clipLabel,
-  formatSlotEmail,
   slotAccountLabel,
   slotCodeOf,
-  slotCredentialLabel,
   slotCustomName,
   slotDisplayTitle,
   slotNameLabel,
@@ -75,12 +70,10 @@ describe('vmKindOf', () => {
     }
     expect(vmRuntimeTypeOf(hostCodex)).toBe('host')
     expect(isHostRuntimeVm(hostCodex)).toBe(true)
-    expect(isHostCodexVm(hostCodex)).toBe(true)
     expect(isLegacyContainerCodexVm(hostCodex)).toBe(false)
     expect(slotRawEmail(hostCodex)).toBe('codex@openai.example')
 
     expect(vmRuntimeTypeOf(legacyCodex)).toBe('docker')
-    expect(isHostCodexVm(legacyCodex)).toBe(false)
     expect(isLegacyContainerCodexVm(legacyCodex)).toBe(true)
   })
 })
@@ -98,37 +91,6 @@ describe('kindFromModel / slotAccountLabel', () => {
     ).toBe('a@x.com')
     expect(slotAccountLabel(undefined, { vmId: 'vm-09' })).toBe('vm-09')
     expect(indexVms([{ id: 'vm-01' }]).get('vm-01')?.id).toBe('vm-01')
-  })
-
-  it('shortens long local parts and keeps a short domain', () => {
-    expect(compactEmail('a@x.com')).toBe('a@x.com')
-    expect(compactEmail('someone.with.a.very.long.name@gmail.com', 22)).toBe(
-      'someone.wit…@gmail.com'
-    )
-    expect(compactEmail('user@verylongcorporatedomain.example.com', 22)).toBe(
-      'user@example.com'
-    )
-    expect(compactEmail('no-at-but-extremely-long-label-here', 12)).toBe(
-      'no-at-but-e…'
-    )
-  })
-
-  it('clips left-side names to 10 characters', () => {
-    expect(clipLabel('vm-01')).toBe('vm-01')
-    expect(clipLabel('account@example.com')).toBe('account@ex…')
-    expect(clipLabel('十个字符刚好够用啊啊')).toBe('十个字符刚好够用啊啊')
-    expect(clipLabel('十个字符刚好够用啊啊多')).toBe('十个字符刚好够用啊啊…')
-  })
-
-  it('formats slot emails with 5-char prefix and 5-char domain after @', () => {
-    expect(formatSlotEmail('12345678@gmail21321.com')).toBe('12345...@gmail')
-    expect(formatSlotEmail('12346578@gamil21321.com')).toBe('12346...@gamil')
-    expect(formatSlotEmail('account@example.com')).toBe('accou...@examp')
-    expect(formatSlotEmail('alice@gmail.com')).toBe('alice@gmail')
-    expect(formatSlotEmail('a@example.com')).toBe('a@examp')
-    expect(formatSlotEmail('a@x.com')).toBe('a@x.com')
-    expect(formatSlotEmail('user@a.io')).toBe('user@a.io')
-    expect(formatSlotEmail('  ')).toBe('')
   })
 
   it('prefers email first, then custom name, then slot code, then id', () => {
@@ -364,36 +326,6 @@ describe('kindFromModel / slotAccountLabel', () => {
       'g-02',
       'g-10',
     ])
-  })
-})
-
-describe('slotCredentialLabel', () => {
-  it('shows full emails on blades and local parts on compact units', () => {
-    for (const platform of ['openai', 'anthropic']) {
-      const vm = {
-        id: 'vm-01',
-        platform,
-        email: 'user@example.com',
-        has_token: true,
-      }
-      expect(slotCredentialLabel(vm)).toBe('user@example.com')
-      expect(slotCredentialLabel(vm, true)).toBe('user')
-    }
-  })
-
-  it('distinguishes imported accounts without email from empty slots at both sizes', () => {
-    for (const compact of [false, true]) {
-      expect(slotCredentialLabel({ has_token: true }, compact)).toBe(
-        '已导入账号 · 邮箱未知'
-      )
-      expect(slotCredentialLabel({ has_refresh: true }, compact)).toBe(
-        '已导入账号 · 邮箱未知'
-      )
-      expect(slotCredentialLabel({ has_token: false }, compact)).toBe('空槽')
-      expect(
-        slotCredentialLabel({ email: '  ', has_token: true }, compact)
-      ).toBe('已导入账号 · 邮箱未知')
-    }
   })
 })
 

@@ -477,7 +477,8 @@ impl ProxyPool {
                 })
         };
         let eligible = |p: &JsObject| {
-            if forbid_datacenter && isp_tier(p) == crate::proxy_risk::ProxyIspTier::DatacenterHighRisk
+            if forbid_datacenter
+                && isp_tier(p) == crate::proxy_risk::ProxyIspTier::DatacenterHighRisk
             {
                 return false;
             }
@@ -507,7 +508,8 @@ impl ProxyPool {
             if self.blocked(p).is_some() {
                 return false;
             }
-            if forbid_datacenter && isp_tier(p) == crate::proxy_risk::ProxyIspTier::DatacenterHighRisk
+            if forbid_datacenter
+                && isp_tier(p) == crate::proxy_risk::ProxyIspTier::DatacenterHighRisk
             {
                 return false;
             }
@@ -569,9 +571,9 @@ mod risk_alloc_tests {
     fn allocate_prefers_residential_and_respects_subnet_and_dc_filters() {
         let mut pool = ProxyPool::new(
             vec![
-                mk_proxy("px-dc", "63.162.26.218", "Cogent Communications"),
-                mk_proxy("px-unk", "45.1.2.10", "Regional Fiber"),
-                mk_proxy("px-res", "99.10.20.30", "AT&T Enterprises, LLC"),
+                mk_proxy("px-dc", "192.0.2.218", "Cogent Communications"),
+                mk_proxy("px-unk", "203.0.113.10", "Regional Fiber"),
+                mk_proxy("px-res", "198.18.0.30", "AT&T Enterprises, LLC"),
             ],
             PoolConfig::default(),
         );
@@ -582,14 +584,14 @@ mod risk_alloc_tests {
 
         // Excluding residential's /24 and forbidding datacenter picks unknown over Cogent DC.
         let mut forbidden = HashSet::new();
-        forbidden.insert("99.10.20.0/24".to_owned());
+        forbidden.insert("198.18.0.0/24".to_owned());
         let p2 = pool
             .allocate_for_vm_with_filter("vm-b", None, false, &forbidden, true)
             .unwrap();
         assert_eq!(str_or_empty(p2.get("id")), "px-unk");
 
         // Excluding both residential & unknown /24 while forbidding DC yields None (rejects Cogent).
-        forbidden.insert("45.1.2.0/24".to_owned());
+        forbidden.insert("203.0.113.0/24".to_owned());
         assert!(
             pool.allocate_for_vm_with_filter("vm-c", None, false, &forbidden, true)
                 .is_none()

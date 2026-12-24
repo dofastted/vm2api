@@ -75,6 +75,23 @@ pub fn write_error_as_with_details(
     explicit_details: Option<&serde_json::Value>,
 ) -> RenderedClientResponse {
     let is_ctx = err.is_context_length_exceeded || is_context_length_exceeded_message(&err.message);
+    render_error(inbound_proto, err, is_ctx, explicit_details)
+}
+
+/// Preserve model-authored text even when it mentions a context limit.
+pub fn write_error_verbatim(
+    inbound_proto: WireProtocol,
+    err: &CanonicalStreamError,
+) -> RenderedClientResponse {
+    render_error(inbound_proto, err, false, None)
+}
+
+fn render_error(
+    inbound_proto: WireProtocol,
+    err: &CanonicalStreamError,
+    is_ctx: bool,
+    explicit_details: Option<&serde_json::Value>,
+) -> RenderedClientResponse {
     let raw_status = if is_ctx {
         StatusCode::BAD_REQUEST
     } else {

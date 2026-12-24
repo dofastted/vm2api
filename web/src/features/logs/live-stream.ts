@@ -7,6 +7,9 @@ import { usageLogsStreamQuery } from './queries'
 
 export type LiveLogsStatus = 'live' | 'reconnecting' | 'paused' | 'polling'
 
+export type LivePauseReason =
+  'manual' | 'multi-page' | 'scrolled' | 'detail' | 'selection' | 'focus'
+
 /** 心跳看门狗超时：契约 15s 心跳，40s 没收到任何字节主动中止并重连。 */
 export const STREAM_WATCHDOG_MS = 40_000
 

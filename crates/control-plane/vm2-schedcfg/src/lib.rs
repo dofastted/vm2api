@@ -35,7 +35,7 @@ pub mod pools;
 pub mod telemetry;
 pub mod tier;
 
-use crate::js::{is_integer_number, is_nullish, n, optional_positive_int, prop};
+use crate::js::{n, optional_positive_int, prop};
 use serde_json::{Map, Value, json};
 
 pub use scheduler_proto::ConfigSnapshot;
@@ -233,18 +233,19 @@ pub fn process_arch() -> &'static str {
 
 /// `buildConfigSnapshot({ configVersion, dbPools, riskAuditPolicy })` (scheduler-runtime.mjs:3024).
 pub fn build_config_snapshot(input: &TopologyInput) -> BuildOutput {
-    let routing = &input.routing;
+    let resolved = vm2_core::routing::vendors::project(&input.routing, "anthropic");
+    let routing = &resolved;
+    let vcfg = pools::VirtualCfg::from_routing(&input.routing);
     let r = Some(routing);
     let pool_routing = prop(r, "pool");
     let conc_routing = prop(r, "concurrency");
-    let reset_priority = prop(pool_routing, "reset_priority") == Some(&Value::Bool(true));
+    let reset_priority = prop(pool_routing, "reset_priority") != Some(&Value::Bool(false));
     let now = input.now_ms;
     let routing_js = vm2_sched_helpers::slot::json_bridge::from_serde(routing);
     let default_vm_rpm = optional_positive_int(prop(conc_routing, "default_max_rpm"));
     let default_primary = optional_positive_int(prop(pool_routing, "max_primary_sessions"));
-    let raw_subagents = prop(pool_routing, "max_subagents_per_session");
-    let default_subagents = (!is_nullish(raw_subagents) && is_integer_number(raw_subagents))
-        .then(|| crate::js::to_number(raw_subagents).max(0.0));
+    let codex = vcfg.scheduler("openai");
+    let google = vcfg.scheduler("google");
 
     let mut nodes: Vec<Value> = Vec::new();
     let mut auto_parts: Vec<String> = Vec::new();
@@ -265,7 +266,13 @@ pub fn build_config_snapshot(input: &TopologyInput) -> BuildOutput {
         reset_priority,
         default_vm_rpm,
         default_primary_sessions: default_primary,
-        default_subagents,
+        default_subagents: None,
+    };
+    let codex_ctx = claude::SlotCtx {
+        reset_priority: codex["reset_priority"] != false,
+        default_primary_sessions: optional_positive_int(codex.get("max_primary_sessions")),
+        default_subagents: codex["max_subagents_per_session"].as_f64(),
+        ..slot_ctx
     };
     let mut codex_grant_versions = Map::new();
     // One loop over `listVms` like Node (:3223): `member_order` is the index in the full list.
@@ -282,7 +289,7 @@ pub fn build_config_snapshot(input: &TopologyInput) -> BuildOutput {
                 .get(&claude::format_node_key("codex_vm", &id))
                 .copied();
             let runtime = input.codex_runtime.get(&id);
-            if let Some(out) = codex::build_codex_node(vm, runtime, i, acct, live_reset, &slot_ctx)
+            if let Some(out) = codex::build_codex_node(vm, runtime, i, acct, live_reset, &codex_ctx)
             {
                 if let Some(version) = codex::grant_version(vm) {
                     codex_grant_versions
@@ -313,10 +320,10 @@ pub fn build_config_snapshot(input: &TopologyInput) -> BuildOutput {
         prefs: &input.gemini_prefs,
         owners: input.gemini_owners.as_deref(),
         now,
-        reset_priority,
+        reset_priority: google["reset_priority"] != false,
         routing,
-        default_primary_sessions: default_primary,
-        default_subagents,
+        default_primary_sessions: optional_positive_int(google.get("max_primary_sessions")),
+        default_subagents: google["max_subagents_per_session"].as_f64(),
     };
     let gemini_allowlists = gemini_models::gemini_env_model_allowlists(&input.gemini_envs);
     let allowlist_of = |id: &str| -> Option<&[String]> {
@@ -354,7 +361,6 @@ pub fn build_config_snapshot(input: &TopologyInput) -> BuildOutput {
         }
     }
 
-    let vcfg = pools::VirtualCfg::from_routing(routing);
     let mut pools: Vec<Value> = input
         .db_pools
         .iter()

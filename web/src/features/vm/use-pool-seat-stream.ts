@@ -1,5 +1,5 @@
 import { useEffect } from 'react'
-import { useQueryClient } from '@tanstack/react-query'
+import { useQueryClient, type QueryClient } from '@tanstack/react-query'
 import type { MainPoolKind, MainPoolLiveSummary } from '@/types/panel-pools'
 import type {
   PoolProxySnapshot,
@@ -234,6 +234,19 @@ export function patchGeminiInventorySeats(
   return changed ? { ...prev, environments } : undefined
 }
 
+export function updateGeminiSeats(
+  client: QueryClient,
+  queue: PoolSeatSnapshot
+) {
+  // 席位帧只更新实时字段，不能把整份账号清单标为刚刚加载。
+  const updatedAt = client.getQueryState(GEMINI_INVENTORY_KEY)?.dataUpdatedAt
+  client.setQueryData<GeminiInventory>(
+    GEMINI_INVENTORY_KEY,
+    (prev) => patchGeminiInventorySeats(prev, queue),
+    { updatedAt }
+  )
+}
+
 /**
  * 会话占位快照覆盖实时字段：
  * - Codex 行只从 `snap.codex_seats` 合并 `inflight`/`queue_depth`/`schedule_rank`/`session_active` 与二态字段，不触碰 Claude `seats_*`；
@@ -245,6 +258,13 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
     const codexSeats = snap.codex_seats
     if (!codexSeats) return vm
     const live = codexSeats[vm.id]
+    const weekly = live?.restrict_reasons?.includes('quota_7d_exhausted')
+    const recovered =
+      weekly === false && vm.restrict_reasons?.includes('quota_7d_exhausted')
+    const until =
+      weekly || recovered
+        ? (live?.restriction_until_ms ?? null)
+        : vm.restriction_until
     const nextInflight = live?.inflight ?? 0
     const nextQueue = live?.queue_depth ?? 0
     const nextRank = live?.schedule_rank ?? null
@@ -296,6 +316,7 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
       vm.schedule_rank === nextRank &&
       vm.schedule_rank_reason === nextRankReason &&
       vm.session_active === nextSessionActive &&
+      vm.restriction_until === until &&
       vm.session_max === nextSessionMax &&
       vm.online_sessions === live?.online_sessions &&
       vm.held_sessions === live?.held_sessions &&
@@ -319,6 +340,18 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
       schedule_rank: nextRank,
       schedule_rank_reason: nextRankReason,
       session_active: nextSessionActive,
+      restriction_until: until,
+      // A seat frame can lift the gate before the cached list refreshes its quota verdict.
+      ...(recovered && vm.restriction_reason === 'quota_7d_exhausted'
+        ? {
+            restriction_reason: null,
+            restriction_text: null,
+            restriction_scope: null,
+            ...(vm.availability?.reason === 'quota_7d_header'
+              ? { availability: { key: 'ok' as const, usable: true } }
+              : {}),
+          }
+        : {}),
       session_max: nextSessionMax,
       online_sessions: live?.online_sessions,
       held_sessions: live?.held_sessions,
@@ -597,9 +630,7 @@ export function usePoolSeatStream(enabled = true) {
         }
       )
       if (queue?.gemini_seats) {
-        qc.setQueryData<GeminiInventory>(GEMINI_INVENTORY_KEY, (prev) =>
-          patchGeminiInventorySeats(prev, queue)
-        )
+        updateGeminiSeats(qc, queue)
       }
     }
 

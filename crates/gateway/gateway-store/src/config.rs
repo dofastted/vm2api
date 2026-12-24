@@ -2,7 +2,7 @@ use crate::error::StoreError;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-pub const SQLITE_REMOVED_ERROR: &str = "SQLite runtime was removed in v2.0.0; migrate to PostgreSQL 18 via `deploy/install.sh upgrade --migrate-pg` or stay pinned on SQLITE_LAST_TAG (`--keep-sqlite`).";
+pub const SQLITE_REMOVED_ERROR: &str = "SQLite runtime was removed in v2.0.0; migrate to PostgreSQL 18 via `deploy/install.sh upgrade --migrate-pg --version v2.0.251` then upgrade again, or stay pinned on SQLITE_LAST_TAG (`--keep-sqlite`).";
 
 pub const DEFAULT_PG_POOL_MAX: usize = 24;
 pub const MIN_PG_POOL_MAX: usize = 4;

@@ -22,9 +22,8 @@ impl SchedulerEngine {
             let mut st = rt.inner.lock();
             if st.node_cooldown_until_ms < until_ms {
                 st.node_cooldown_until_ms = until_ms;
-                st.node_cooldown_reason = Some(CompactString::const_new(
-                    "refusal_protective_cooldown",
-                ));
+                st.node_cooldown_reason =
+                    Some(CompactString::const_new("refusal_protective_cooldown"));
                 st.sync_fast(&rt.fast);
             }
         }
@@ -46,7 +45,11 @@ impl SchedulerEngine {
         let last_ok = self
             .nodes
             .get(node_key)
-            .map(|rt| rt.fast.last_success_at_ms.load(std::sync::atomic::Ordering::Acquire))
+            .map(|rt| {
+                rt.fast
+                    .last_success_at_ms
+                    .load(std::sync::atomic::Ordering::Acquire)
+            })
             .unwrap_or(0);
         classify_auth_dead_idle(last_ok, now_ms)
     }
@@ -174,7 +177,12 @@ impl SchedulerEngine {
             }
         } else {
             for pid in pool_ids {
-                if let Some(pool) = snap.raw.pools.iter().find(|p| p.id.as_str() == pid.as_str()) {
+                if let Some(pool) = snap
+                    .raw
+                    .pools
+                    .iter()
+                    .find(|p| p.id.as_str() == pid.as_str())
+                {
                     for m in &pool.members {
                         if m.enabled {
                             visit(m.node_key.as_str(), m.node_type);
@@ -282,7 +290,11 @@ mod tests {
         let engine = make_engine_with_claude_nodes(&["vm1", "vm2", "vm3"], now);
 
         // 1) Refusal protective cooldown: 2 hits in 10m -> 20m cooldown.
-        assert!(engine.record_node_upstream_refusal("claude_vm:vm1", now).is_none());
+        assert!(
+            engine
+                .record_node_upstream_refusal("claude_vm:vm1", now)
+                .is_none()
+        );
         let until = engine
             .record_node_upstream_refusal("claude_vm:vm1", now + 30_000)
             .expect("second refusal must trigger protective cooldown");

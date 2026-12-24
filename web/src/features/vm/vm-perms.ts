@@ -2,7 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import type { PanelRole } from '@/types/panel-auth'
 import { meQueryOptions } from '@/features/auth/queries'
 
-/** VM 页面按角色能做的事，对齐后端 src/lib/admin/panel-acl.mjs。 */
+/** VM 页面按角色能做的事，对齐后端 `vm2-panel/src/acl.rs`。 */
 export type VmPerms = {
   /** me 已返回、角色已知。 */
   known: boolean

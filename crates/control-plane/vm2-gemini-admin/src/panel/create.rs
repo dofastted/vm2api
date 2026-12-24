@@ -1,6 +1,6 @@
 //! `POST /api/panel/gemini/environments` (routes.mjs:4852-5096) and `POST
-//! /environments/:id/import` (:5487-5762): create an environment (OAuth start, imported OAuth
-//! credentials or an API key) and re-import credentials into a replacement environment.
+//! /environments/:id/import` (:5487-5762): create an environment (OAuth start or imported OAuth
+//! credentials) and re-import credentials into a replacement environment. API keys are refused.
 
 use super::GeminiPanel;
 use super::envs::ToEnvOpts;
@@ -13,13 +13,9 @@ use crate::jsv::{to_js_string, trim, truthy};
 use crate::oauth_import as oi;
 use crate::prefs::{parse_telemetry_enabled, resolve_effective_telemetry};
 use crate::request::PanelRequest;
-use regex::Regex;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock};
-
-static API_KEY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{20,256}$").expect("re"));
+use std::sync::Arc;
 
 fn telemetry_mode(v: Option<bool>) -> &'static str {
     match v {
@@ -329,6 +325,9 @@ impl GeminiPanel {
             None | Some(Value::Null) => "oauth".to_owned(),
             Some(v) => to_js_string(v),
         };
+        if oi::requests_api_key(&body, false) {
+            return Ok(crate::error::host_fail("gemini_api_key_retired"));
+        }
         let owner = body
             .get("owner_user_id")
             .filter(|v| truthy(v))
@@ -392,24 +391,9 @@ impl GeminiPanel {
         if name.is_empty()
             || crate::jsv::len16(name) > 80
             || !super::valid_id(proxy_id)
-            || !matches!(method, "oauth" | "api_key")
+            || method != "oauth"
         {
             return Ok(fail_code(400, "gemini_invalid_environment"));
-        }
-        let api_key = body
-            .get("api_key")
-            .and_then(Value::as_str)
-            .map(trim)
-            .unwrap_or("")
-            .to_owned();
-        if (method == "api_key" && !API_KEY.is_match(&api_key))
-            || (method == "oauth" && !crate::jsv::nullish(body.get("api_key")))
-        {
-            return Ok(fail(
-                400,
-                "gemini_invalid_api_key",
-                "请提供有效格式的 Gemini API Key",
-            ));
         }
         let max_conc = match body.get("max_concurrency") {
             None | Some(Value::Null) => None,
@@ -427,7 +411,7 @@ impl GeminiPanel {
         let normalized = imported.as_ref().and_then(|i| {
             oi::normalize_import(i, oi::account_index_of(body.get("oauth_account_index")))
         });
-        if has_import && (method != "oauth" || normalized.is_none()) {
+        if has_import && normalized.is_none() {
             return Ok(crate::error::host_fail("gemini_oauth_import_invalid"));
         }
         let mut telemetry: Option<bool> = None;
@@ -533,10 +517,6 @@ impl GeminiPanel {
         if let Some(mc) = max_conc {
             payload.insert("max_concurrency".into(), Value::from(mc));
         }
-        if method == "api_key" {
-            payload.insert("auth_method".into(), Value::from("api_key"));
-            payload.insert("api_key".into(), Value::from(api_key.as_str()));
-        }
         if let Some(n) = &normalized {
             payload.insert("oauth_account".into(), oi::format_for_host(n));
         }
@@ -610,8 +590,7 @@ impl GeminiPanel {
                     .map_err(super::patch::prefs_err)?;
             }
         }
-        if method == "oauth"
-            && let Some(sub) = self.deps.subscription.as_ref()
+        if let Some(sub) = self.deps.subscription.as_ref()
             && sub.ensure_environment_seat(&created_id, &created).await
         {
             created = self
@@ -620,9 +599,7 @@ impl GeminiPanel {
                 .call("get", obj([("id", Value::from(created_id.as_str()))]))
                 .await?;
         }
-        let source = if method == "api_key" {
-            "gemini_api_key"
-        } else if normalized.is_some() {
+        let source = if normalized.is_some() {
             "gemini_oauth_import"
         } else {
             "gemini_create"
@@ -668,40 +645,22 @@ impl GeminiPanel {
                 "Request body must be a JSON object",
             ));
         }
-        let method = match body.get("auth_method") {
-            Some(v) if !v.is_null() => to_js_string(v),
-            _ if body.get("api_key").is_some_and(truthy) => "api_key".to_owned(),
-            _ => "oauth".to_owned(),
-        };
-        if !matches!(method.as_str(), "oauth" | "api_key") {
+        if oi::requests_api_key(&body, true) {
+            return Ok(crate::error::host_fail("gemini_api_key_retired"));
+        }
+        if body
+            .get("auth_method")
+            .is_some_and(|v| !v.is_null() && to_js_string(v) != "oauth")
+        {
             return Ok(fail_code(400, "gemini_invalid_environment"));
         }
-        let api_key = body
-            .get("api_key")
-            .and_then(Value::as_str)
-            .map(trim)
-            .unwrap_or("")
-            .to_owned();
-        if (method == "api_key" && !API_KEY.is_match(&api_key))
-            || (method == "oauth" && !crate::jsv::nullish(body.get("api_key")))
-        {
-            return Ok(fail(
-                400,
-                "gemini_invalid_api_key",
-                "请提供有效格式的 Gemini API Key",
-            ));
-        }
-        let normalized = if method == "oauth" {
-            let imported = oi::extract_import_candidate(&body, true).unwrap_or(Value::Null);
-            match oi::normalize_import(
-                &imported,
-                oi::account_index_of(body.get("oauth_account_index")),
-            ) {
-                Some(n) => Some(n),
-                None => return Ok(crate::error::host_fail("gemini_oauth_import_invalid")),
-            }
-        } else {
-            None
+        let imported = oi::extract_import_candidate(&body, true).unwrap_or(Value::Null);
+        let normalized = match oi::normalize_import(
+            &imported,
+            oi::account_index_of(body.get("oauth_account_index")),
+        ) {
+            Some(n) => Some(n),
+            None => return Ok(crate::error::host_fail("gemini_oauth_import_invalid")),
         };
         let requested = body
             .get("proxy_id")
@@ -864,10 +823,6 @@ impl GeminiPanel {
                     existing["max_concurrency"].clone(),
                 );
             }
-            if method == "api_key" {
-                payload.insert("auth_method".into(), Value::from("api_key"));
-                payload.insert("api_key".into(), Value::from(api_key.as_str()));
-            }
             if let Some(n) = &normalized {
                 payload.insert("oauth_account".into(), oi::format_for_host(n));
             }
@@ -1015,8 +970,7 @@ impl GeminiPanel {
             self.deps.scheduler.credential_replaced(id).await;
         }
         let _ = self.deps.prefs.patch(&created_id, &carry);
-        if method == "oauth"
-            && let Some(sub) = self.deps.subscription.as_ref()
+        if let Some(sub) = self.deps.subscription.as_ref()
             && sub.ensure_environment_seat(&created_id, &created).await
         {
             created = self
@@ -1044,14 +998,7 @@ impl GeminiPanel {
                 "ownerUserId".into(),
                 prev_owner.clone().map_or(Value::Null, Value::from),
             );
-            opts.insert(
-                "loadSource".into(),
-                Value::from(if method == "api_key" {
-                    "gemini_api_key_reimport"
-                } else {
-                    "gemini_oauth_reimport"
-                }),
-            );
+            opts.insert("loadSource".into(), Value::from("gemini_oauth_reimport"));
             opts.insert("actor".into(), Value::from(actor.as_str()));
             self.deps
                 .slot_sync

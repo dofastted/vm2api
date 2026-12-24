@@ -1053,7 +1053,7 @@ pub(super) async fn gemini_explicit_star_quota_exhausted_cools_entire_node_acros
 // ---------------------------------------------------------------------------------------------
 // Gemini scheduler alignment with Anthropic SSOT:
 // - 20-concurrency capacity survives 5 concurrent transient 503/429 faults with 15+ free seats
-// - held_seats (300s) + idle_first dispersion + continuing_node_keys("gemini")
+// - idle_first dispersion (300s) + continuing_node_keys("gemini")
 // - 20-concurrency multi-round mixed workload (zero leaks, zero pool deadlock)
 // - ControlPlane dynamic telemetry passthrough until DataPlane natively reports
 // ---------------------------------------------------------------------------------------------
@@ -1371,7 +1371,7 @@ pub(super) async fn gemini_20_capacity_5_concurrent_transient_errors_never_lock_
     assert_eq!(err_qe.code(), ErrorCode::PoolExhausted);
 }
 
-pub(super) async fn gemini_held_seats_idle_first_dispersion_and_continuing_node_keys() {
+pub(super) async fn gemini_idle_first_dispersion_and_continuing_node_keys() {
     let mut g1 = node_cfg("gemini_env:g1", "g1", 8, 10, 5, 16);
     g1.node_type = NodeType::GeminiEnv;
     g1.provider = Provider::Google;
@@ -1406,7 +1406,7 @@ pub(super) async fn gemini_held_seats_idle_first_dispersion_and_continuing_node_
         r
     };
 
-    // 1. Session S1 acquires, commits, and completes turn 1 -> holds seat for 300s on first node.
+    // 1. Session S1 acquires, commits, and completes turn 1 on the first node.
     let s1_t1 = eng.acquire(gem_req("s1_t1", "sess_gem_1")).await.unwrap();
     let home_node = s1_t1.selected_node.node_key.clone();
     eng.commit(CommitRequest {
@@ -1417,30 +1417,23 @@ pub(super) async fn gemini_held_seats_idle_first_dispersion_and_continuing_node_
     let live = eng.live_snapshot();
     let home_live = live.nodes.iter().find(|n| n.node_key == home_node).unwrap();
     assert_eq!(
-        home_live.active_sessions, 1,
-        "committed Gemini turn with 300s idle window must retain 1 held_seat"
+        home_live.active_sessions, 0,
+        "an idle session takes no seat"
     );
-    assert!(
-        home_live
-            .sessions
-            .iter()
-            .any(|s| s.session_id == "sess_gem_1" && s.held_until_ms.is_some()),
-        "held_seat entry must carry held_until_ms for sess_gem_1, got {:?}",
-        home_live.sessions
-    );
+    assert!(home_live.sessions.is_empty(), "{:?}", home_live.sessions);
 
     // 2. Unbound new Session S2 arrives within 300s -> idle_first disperses to the OTHER idle node!
     let s2_t1 = eng.acquire(gem_req("s2_t1", "sess_gem_2")).await.unwrap();
     assert_ne!(
         s2_t1.selected_node.node_key, home_node,
-        "idle_first must disperse new Gemini session to idle account instead of piling onto held_seat home"
+        "idle_first must disperse new Gemini session to idle account instead of piling onto the recent home"
     );
     eng.commit(CommitRequest {
         lease_id: s2_t1.lease_id.clone(),
     });
     release_ok(&eng, &s2_t1.lease_id);
 
-    // 3. Session S1 turn 2 sticks back to its original home node via held seat / sticky binding.
+    // 3. Session S1 turn 2 sticks back to its original home node via its sticky binding.
     let mut s1_t2_req = gem_req("s1_t2", "sess_gem_1");
     s1_t2_req.continuing_node_keys =
         eng.continuing_node_keys_for_session("sess_gem_1", Some("gemini"));
@@ -1979,6 +1972,85 @@ pub(super) async fn gemini_control_plane_shared_quota_and_reset_7d_applies_until
     assert!((n_soon3.quota_util_7d_pct - 77.0).abs() < 0.01);
     assert_eq!(n_soon3.quota_reset_7d_at_ms, Some(reset_dp));
     assert_eq!(n_soon3.weight_tier, 1);
+}
+
+pub(super) async fn gemini_host_quota_exhausted_cools_immediately_persists_and_populates_attempt_cooldown_until()
+{
+    let mut config = gemini_health_pool(&["a", "b"]).config_snapshot().raw.clone();
+    config.credential_health.gemini = CredentialHealthMode::Enforce;
+    for id in ["a", "b"] {
+        config
+            .gemini_turn_bindings
+            .insert(format!("gemini_env:{id}").into(), GeminiTurnBinding::default());
+    }
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: "gem-quota-cd".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: config,
+        ..Default::default()
+    });
+    for id in ["a", "b"] {
+        eng.observe_health(HealthObserveRequest {
+            node_key: format!("gemini_env:{id}").into(),
+            source: "model_test".into(),
+            http_status: Some(200),
+            raw_json: Some(serde_json::json!({"model": "gemini-4-carbon"})),
+            ..Default::default()
+        });
+    }
+    let before_ms = eng.now_ms();
+
+    let mut req = gemini_health_req("r1");
+    req.model = "gemini-4-carbon".into();
+    req.quota_group = Some("carbon".into());
+    let first = eng.acquire(req).await.unwrap();
+    let cooled_key = first.selected_node.node_key.clone();
+
+    let release = eng.release(ReleaseRequest {
+        lease_id: first.lease_id.clone(),
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(ErrorClass::QuotaExhausted),
+        error_signature: Some("account_quota_exhausted".into()),
+        error_message: Some("Individual quota reached".into()),
+        retry_after_sec: Some(3_600),
+        ..Default::default()
+    });
+    assert!(release.ok);
+
+    let cd = eng
+        .attempt_cooldown_until(&cooled_key, "gemini-4-carbon", None, Some("carbon"))
+        .expect("attempt_cooldown_until must be populated immediately");
+    assert!(
+        cd >= before_ms + 3_595_000 && cd <= before_ms + 3_660_000,
+        "expected ~3600s cooldown, got delta={}ms",
+        cd.saturating_sub(before_ms)
+    );
+
+    let mut req2 = gemini_health_req("r2");
+    req2.model = "gemini-4-carbon".into();
+    req2.quota_group = Some("carbon".into());
+    let second = eng.acquire(req2).await.unwrap();
+    assert_ne!(second.selected_node.node_key, cooled_key);
+
+    assert!(
+        eng.attempt_cooldown_until(&cooled_key, "gemini-4-neon", None, Some("neon"))
+            .is_none()
+    );
+
+    let drained = eng.drain_persistence(DrainRequest::default()).unwrap();
+    assert!(
+        drained.penalty_upserts.iter().any(|p| {
+            p.node_key == cooled_key
+                && p.model_scope.as_str() == "group:carbon"
+                && p.reason.as_str() == "quota_exhausted"
+                && p.cooldown_until_ms == cd
+        }),
+        "expected persisted penalty_upsert for group:carbon, got {:?}",
+        drained.penalty_upserts
+    );
 }
 
 pub(super) async fn gemini_host_c_class_stepped_backoff_and_ab_quarantine_skips_recheck() {

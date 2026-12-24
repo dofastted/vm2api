@@ -7,8 +7,8 @@ use axum::routing::post;
 use bytes::Bytes;
 use compact_str::CompactString;
 use gateway_bin::{
-    DataplaneMode, DataplanePlatforms, GatewayConfig, GatewayHttpState, GatewayRole,
-    HandoverCoordinator, WiredGatewayRuntime, build_gateway_router,
+    DATAPLANE_NODE_TYPES, GatewayConfig, GatewayHttpState, GatewayRole, HandoverCoordinator,
+    WiredGatewayRuntime, build_gateway_router,
 };
 use gateway_store::{
     CacheInvalidator, DbBackend, PgPool, build_pg_pool, hmac_sha256_hex,
@@ -535,6 +535,8 @@ async fn seed_minimal_pg(pool: &PgPool, raw_api_key: &str, quota_usd: f64) {
             include_str!("../../../../migrations/047_codex_penalty_grant.sql"),
             include_str!("../../../../migrations/048_codex_health_grant.sql"),
             include_str!("../../../../migrations/055_codex_drain_order.sql"),
+            include_str!("../../../../migrations/057_request_quota_holds.sql"),
+            include_str!("../../../../migrations/063_request_recovery.sql"),
         ))
         .await
         .unwrap();
@@ -608,7 +610,7 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_native_c
     });
 
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
 
     let raw_key = "sk-ws-per-turn-quota";
     let cfg = GatewayConfig {
@@ -618,9 +620,7 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_native_c
         db_driver: DbBackend::Postgres,
         database_url: Some(pg.url.clone()),
         pg_pool_max: 4,
-        dataplane_mode: DataplaneMode::All,
-        dataplane_platforms: DataplanePlatforms::all(),
-        manage_node: false,
+        external_topology: true,
         ..Default::default()
     };
     // Seed key with tight $0.01 quota so Turn 1 ($0.10+) pushes it over quota!
@@ -690,13 +690,7 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_native_c
     });
 
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let ws_state = GatewayHttpState::new(
-        Arc::clone(&handover),
-        DataplaneMode::All,
-        "127.0.0.1:1",
-        Some(wired.dataplane.clone()),
-    )
-    .with_dataplane_platforms(DataplanePlatforms::all());
+    let ws_state = GatewayHttpState::new(Arc::clone(&handover), Some(wired.dataplane.clone()));
 
     let app = build_gateway_router(ws_state);
 

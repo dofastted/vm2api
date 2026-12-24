@@ -251,10 +251,47 @@ fn api_key_image_only_via_integration_requires_keys_write() {
     }
 }
 
-#[test]
-fn route_table_matches_contracts() {
+/// The AFO plugin as `extensions::install` registers it. Its pool connects on first use and route
+/// matching reads no data, so no database is needed.
+fn afo_extension() -> Arc<vm2_afo::Plugin> {
+    let pool = gateway_store::build_pg_pool("postgresql://unused@127.0.0.1:1/unused", 2)
+        .expect("lazy pool");
+    let store = Vm2Store::new(
+        vm2_store::pool::Db::from_pool(pool),
+        Arc::new(vm2_store::time::SystemClock),
+        vm2_store::config::CacheConfig {
+            disabled: true,
+            ..vm2_store::config::CacheConfig::from_env()
+        },
+        vm2_store::secure::SecretBox::new(None),
+    );
+    vm2_afo::Plugin::new(
+        store,
+        Arc::new(AfoBackendModeStore::new(
+            None,
+            Arc::new(|_| None),
+            Arc::new(now_ms),
+        )),
+        Arc::new(vm2_hostports::stores::SupplierTagStore::new(
+            None,
+            None,
+            Arc::new(now_ms),
+        )),
+        std::sync::Weak::new(),
+        Arc::new(vm2_afo::state::Context::new(
+            Arc::new(MemorySettings::default()),
+            None,
+        )),
+        |_, _| {},
+    )
+}
+
+#[tokio::test]
+async fn route_table_matches_contracts() {
+    let extension = afo_extension();
     let manifest = crate::route_manifest::RouteManifest::embedded();
     let mut seen = BTreeSet::new();
+    let mut from_extension = Vec::new();
     for route in manifest
         .entries()
         .iter()
@@ -268,8 +305,11 @@ fn route_table_matches_contracts() {
             .replace(":keyId", "key-1")
             .replace(":runId", "run-1");
         let method = HttpMethod::from_bytes(route.method.as_bytes()).unwrap();
-        let matched = match_integration_route(&method, &path)
+        let matched = match_route(&method, &path, Some(extension.as_ref()))
             .unwrap_or_else(|| panic!("missing {method} {path}"));
+        if match_integration_route(&method, &path).is_none() {
+            from_extension.push(format!("{method} {path}"));
+        }
         if path.contains("/pools") || path.ends_with("/cluster/nodes") {
             let MatchedRoute::Delegate {
                 panel_path, scopes, ..
@@ -292,7 +332,8 @@ fn route_table_matches_contracts() {
             );
         }
     }
-    assert_eq!(seen.len(), 81);
+    assert_eq!(from_extension, ["GET /api/integration/v1/afo/usage"]);
+    assert_eq!(seen.len(), 81 + from_extension.len());
     for (method, tail) in [
         (HttpMethod::POST, "cluster/nodes"),
         (HttpMethod::GET, "cluster/nodes/id"),
@@ -1328,12 +1369,14 @@ async fn settlement_between_snapshot_and_edit_preserves_usage_without_conflict()
     pool.get().await.unwrap().batch_execute("INSERT INTO api_keys(id,name,key,key_hash,status,updated_at) VALUES ('k','before','hmac:fixture','fixture','active','2020-01-01T00:00:00.000Z')").await.unwrap();
     let original = store.api_keys().get_by_id("k").await.unwrap().unwrap();
     let edit = store.with_key_edit_snapshot(original.clone(), vec![]);
-    let settled = store
-        .api_keys()
-        .record_usage("k", &Default::default())
+    // A settlement between the snapshot and the edit: usage counters and `updated_at` move.
+    pool.get()
         .await
         .unwrap()
+        .batch_execute("UPDATE api_keys SET requests = COALESCE(requests, 0) + 1, quota_requests_used = COALESCE(quota_requests_used, 0) + 1, updated_at = '2020-01-02T00:00:00.000Z' WHERE id = 'k'")
+        .await
         .unwrap();
+    let settled = store.api_keys().get_by_id("k").await.unwrap().unwrap();
     assert_ne!(settled.updated_at, original.updated_at);
     let mut renamed = original.clone();
     renamed.name = Some("after".into());

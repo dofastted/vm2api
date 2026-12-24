@@ -888,7 +888,13 @@ async fn import(
     };
     extra.set("ownerUserId", from_serde(&owner));
     let vms = facts_vms(&c.deps).await;
-    let pools = c.deps.store.scheduler_pools().list().await.unwrap_or_default();
+    let pools = c
+        .deps
+        .store
+        .scheduler_pools()
+        .list()
+        .await
+        .unwrap_or_default();
     let nodes = c.svc.nodes.nodes();
     let actor = actor_of(&auth);
     let mut ctl = c.svc.write_pool().await;
@@ -903,8 +909,7 @@ async fn import(
                 .get("id")
                 .map(JsValue::to_js_string)
                 .unwrap_or_default();
-            let (_, peer_entries, forbid_dc) =
-                proxy_risk_context_for_vm(&pools, &ctl, target_vm);
+            let (_, peer_entries, forbid_dc) = proxy_risk_context_for_vm(&pools, &ctl, target_vm);
             if let Err(resp) =
                 check_proxy_row_against_risk(&pid, &first_row, target_vm, &peer_entries, forbid_dc)
             {
@@ -1374,17 +1379,16 @@ async fn set_enabled(state: PanelState, meta: RequestMeta, on: bool) -> Response
     json(StatusCode::OK, &ok(proxy))
 }
 
+/// `(pool_id, pool_name, peer_vm_id, peer_proxy_id, peer_subnet)`
+type PeerEntry = (String, String, String, Option<String>, String);
+
 /// Collect same-pool `/24` peer subnets and zero-inject status for `vm_id` without holding any
 /// async lock across DB I/O (`pools` must be loaded before locking `ctl`).
 fn proxy_risk_context_for_vm(
     pools: &[vm2_store::repos::scheduler_pools::SchedulerPool],
     ctl: &ExitController<SharedSlots>,
     vm_id: &str,
-) -> (
-    std::collections::HashSet<String>,
-    Vec<(String, String, String, Option<String>, String)>, // (pool_id, pool_name, peer_vm_id, peer_proxy_id, peer_subnet)
-    bool,
-) {
+) -> (std::collections::HashSet<String>, Vec<PeerEntry>, bool) {
     let mut forbidden = std::collections::HashSet::new();
     let mut peer_entries = Vec::new();
     let mut forbid_dc = ctl.slots.get(vm_id).is_some_and(|vm| {
@@ -1520,13 +1524,18 @@ async fn bind(
         }
     };
     let vms = facts_vms(&c.deps).await;
-    let pools = c.deps.store.scheduler_pools().list().await.unwrap_or_default();
+    let pools = c
+        .deps
+        .store
+        .scheduler_pools()
+        .list()
+        .await
+        .unwrap_or_default();
     let nodes = c.svc.nodes.nodes();
     let actor = actor_of(&auth);
     let mut ctl = c.svc.write_pool().await;
     if let Some(target_row) = row_by_id(&ctl, &id).cloned() {
-        let (_, peer_entries, forbid_dc) =
-            proxy_risk_context_for_vm(&pools, &ctl, &vm_id);
+        let (_, peer_entries, forbid_dc) = proxy_risk_context_for_vm(&pools, &ctl, &vm_id);
         if let Err(resp) =
             check_proxy_row_against_risk(&id, &target_row, &vm_id, &peer_entries, forbid_dc)
         {
@@ -1730,13 +1739,19 @@ async fn allocate(
         .then(String::new)
         .unwrap_or(vm_id);
     let vms = facts_vms(&c.deps).await;
-    let pools = c.deps.store.scheduler_pools().list().await.unwrap_or_default();
+    let pools = c
+        .deps
+        .store
+        .scheduler_pools()
+        .list()
+        .await
+        .unwrap_or_default();
     let nodes = c.svc.nodes.nodes();
     let actor = actor_of(&auth);
     let mut ctl = c.svc.write_pool().await;
-    let (forbidden_subnets, _, forbid_dc) =
-        proxy_risk_context_for_vm(&pools, &ctl, &vm_id);
-    let out = match ctl.explicit_allocate_with_filter(&vm_id, &actor, &forbidden_subnets, forbid_dc) {
+    let (forbidden_subnets, _, forbid_dc) = proxy_risk_context_for_vm(&pools, &ctl, &vm_id);
+    let out = match ctl.explicit_allocate_with_filter(&vm_id, &actor, &forbidden_subnets, forbid_dc)
+    {
         Ok(o) => o,
         Err(ControlError::VmNotFound) | Err(ControlError::Pool(_)) => {
             return json(

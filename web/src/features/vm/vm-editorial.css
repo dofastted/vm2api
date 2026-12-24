@@ -34,8 +34,8 @@
   --status-bad-bg: #f7e4ea;
   --ve-hover: #f7f5f0;
   --ve-selected: #e9eef7;
-  --ve-bar: #4a4740;
   --ve-ok-soft: #8ccbc2;
+  --ve-use-fair: #3a74c4;
   color: var(--foreground);
   background: var(--background);
   font-variant-numeric: tabular-nums;
@@ -73,8 +73,8 @@
   --status-bad-bg: #3d1c28;
   --ve-hover: #23221e;
   --ve-selected: #232b38;
-  --ve-bar: #c9c4b7;
   --ve-ok-soft: #2f7468;
+  --ve-use-fair: #5f8fe8;
 }
 .vm-ed [data-slot='switch'][data-state='checked'] {
   background: var(--status-ok-solid);
@@ -627,13 +627,60 @@ button.ve-focus:hover {
   display: block;
   height: 100%;
   border-radius: 2px;
-  background: var(--ve-bar);
 }
-.ve-tr i[data-level='low'] {
+/* 按实际用量分四档：青绿充足，蓝过半，橙吃紧，莓红快用完 */
+i[data-use='rich'] {
+  background: var(--status-ok-solid);
+}
+i[data-use='fair'] {
+  background: var(--ve-use-fair);
+}
+i[data-use='low'] {
   background: var(--status-warn-solid);
 }
-.ve-tr i[data-level='out'] {
+i[data-use='out'] {
   background: var(--status-bad-solid);
+}
+/* 七日条：一天一格，竖线是窗口剩余时间 */
+.ve-tr[data-week] {
+  position: relative;
+}
+.ve-tr[data-week]::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: repeating-linear-gradient(
+    90deg,
+    transparent 0 calc(100% / 7 - 1px),
+    var(--ve-notch, var(--card)) calc(100% / 7 - 1px) calc(100% / 7)
+  );
+}
+.ve-wk {
+  position: relative;
+}
+.ve-wk em {
+  position: absolute;
+  inset-block: -2px;
+  width: 2px;
+  margin-inline-start: -1px;
+  border-radius: 1px;
+  background: var(--foreground);
+  box-shadow: 0 0 0 1px var(--ve-notch, var(--card));
+}
+.ve-kern {
+  flex: none;
+  padding: 0 5px;
+  border: 1px solid var(--input);
+  border-radius: 4px;
+  color: var(--muted-foreground);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+.ve-banner .ve-kern {
+  border-color: currentColor;
+  color: inherit;
 }
 b[data-level='low'] {
   color: var(--status-warn);
@@ -1072,6 +1119,18 @@ b[data-level='out'] {
   background: linear-gradient(to right, transparent, var(--cell));
   pointer-events: none;
 }
+/* 编号自成一列，表头和各行同宽 */
+.ve-dt .code {
+  flex: none;
+  min-width: 66px;
+  font-size: inherit;
+}
+.ve-dt .hd .code {
+  margin-inline-start: 19px;
+}
+.ve-dt .hd .code + button {
+  margin-inline-start: 25px;
+}
 .ve-dt .em {
   display: block;
   max-width: 100%;
@@ -1093,6 +1152,13 @@ b[data-level='out'] {
 }
 .ve-dt .num .sub {
   justify-content: flex-end;
+}
+/* 行高固定，倒计时和取消按钮收在一行里，触屏也不撑出去 */
+.ve-dt [data-auto-stop-state='pending'] {
+  padding-block: 0;
+}
+.ve-dt [data-auto-stop-state='pending'] button {
+  min-height: 24px;
 }
 .ve-dt small,
 .ve-extra small {

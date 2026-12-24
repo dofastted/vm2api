@@ -2,7 +2,7 @@ import type { Vm, VmCodexCredits } from '@/types/panel-vm'
 import { expiresAtToMs } from '@/lib/fable-status'
 import { fmtAgo } from '@/lib/format'
 
-/** Matches backend `CODEX_CREDITS_TTL_MS` in `src/lib/protocol/codex-usage.mjs`. */
+/** Matches backend `CODEX_CREDITS_TTL_MS` in `scheduler-proto/src/config.rs`. */
 export const CODEX_CREDITS_TTL_MS = 10 * 60_000
 
 export type OpenaiQuotaPayload = {

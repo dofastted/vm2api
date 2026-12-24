@@ -377,7 +377,8 @@ impl Background {
                 .and_then(|id| runtime.get(id))
                 .map_or(&Value::Null, |v| &v["liveNode"]["health_verdict"]);
             let Some(id) = id.filter(|_| {
-                auth != Some("disabled")
+                env["auth_method"] != "api_key"
+                    && auth != Some("disabled")
                     && (auth == Some("authorized")
                         || (auth == Some("reauth_required") && refresh_only))
                     && !is_quarantined_health_verdict(verdict)
@@ -605,7 +606,8 @@ impl Background {
             let Some(id) = env["id"].as_str().filter(|id| valid_id(id)) else {
                 continue;
             };
-            if env["auth_state"] == "disabled"
+            if env["auth_method"] == "api_key"
+                || env["auth_state"] == "disabled"
                 || env["oauth_imported"] == true
                 || self.panel.onboarding.is_running(id)
                 || prefs.resolved(id)["schedulable"] == false
@@ -778,7 +780,8 @@ pub struct PanelProbeBackend {
 impl ProbeBackend for PanelProbeBackend {
     fn publish_usage(&self) {
         self.bg.scheduler().invalidate_catalog_cache();
-        self.bg.panel.invalidate_inventory_cache(None);
+        // Probe results are part of the raw row fingerprint.
+        self.bg.panel.invalidate_inventory(true);
     }
 
     fn policy(&self) -> ProbePolicy {

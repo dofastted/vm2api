@@ -226,6 +226,19 @@
   }
 }
 
+/* 手机底部导航的高度（含安全区）。导航没挂上、正在输入或屏幕够宽时是 0。
+   贴着屏幕底边的东西都从 --bottom-inset 往上排，不自己写安全区。 */
+:root {
+  --mobile-nav-h: 0px;
+  --bottom-inset: env(safe-area-inset-bottom, 0px);
+}
+@media (max-width: 767px) {
+  :root[data-mobile-nav] {
+    --mobile-nav-h: calc(3.625rem + env(safe-area-inset-bottom, 0px));
+    --bottom-inset: var(--mobile-nav-h);
+  }
+}
+
 /* 切换 tab：内容轻微上浮进场。位移只有 6px——盯一天的工作面，
    动效要能被感知为「换了一页」，但不能大到打断视线。 */
 @keyframes settings-pane-in {
@@ -742,11 +755,11 @@
     --logs-border,
     color-mix(in oklch, var(--border) 60%, transparent)
   );
-  transition:
-    transform var(--motion-live-shift) var(--ease-out-expo),
-    background-color 150ms cubic-bezier(0.4, 0, 0.2, 1),
-    border-color 150ms cubic-bezier(0.4, 0, 0.2, 1),
-    color 150ms cubic-bezier(0.4, 0, 0.2, 1);
+  contain: layout style;
+}
+
+[data-logs-table][data-live-shifting='true'] [data-logs-row] {
+  transition: transform var(--motion-live-shift) var(--ease-out-expo);
 }
 
 [data-logs-table][data-remeasuring='true'] [data-logs-row],
@@ -789,7 +802,8 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  [data-logs-table] [data-logs-row] {
+  [data-logs-table] [data-logs-row],
+  [data-logs-table][data-live-shifting='true'] [data-logs-row] {
     transition: none;
   }
   [data-logs-table]

@@ -1,6 +1,6 @@
 # OAuth 凭证生命周期
 
-**面板是 OAuth 凭证的唯一权威真值源（Panel SSOT）**：活票只由控制面读写 `vms/<id>/cli-home/.claude/credentials.json`（含 `.refresh-attempt` 尝试日志），`vm.json` 与 SQLite 只存脱敏元数据。所有换票与 OAuth 探活（`refresh`、`usage`、`profile`、`models`、`count-tokens`、`reset-status`、`reset-redeem`）全部由**控制面本机的 `bin/kin-worker`** 经目标槽位绑定出口发出（保持 Go Chrome TLS 指纹与出口隔离），**不再通过 `docker exec` / `kin-guest-exec` 在槽内换票，也绝不从槽位反向拉取凭证**。
+**面板是 OAuth 凭证的唯一权威真值源（Panel SSOT）**：活票只由控制面读写 `vms/<id>/cli-home/.claude/credentials.json`（含 `.refresh-attempt` 尝试日志），`vm.json` 与 PostgreSQL 只存脱敏元数据。所有换票与 OAuth 探活（`refresh`、`usage`、`profile`、`models`、`count-tokens`、`reset-status`、`reset-redeem`）全部由**控制面本机的 `bin/kin-worker`** 经目标槽位绑定出口发出（保持 Go Chrome TLS 指纹与出口隔离），**不再通过 `docker exec` / `kin-guest-exec` 在槽内换票，也绝不从槽位反向拉取凭证**。
 
 槽位（本地 Docker、Custom-EROFS KVM、远端 SSH 节点、macOS 原生节点）只接收控制面的**单向只读投影**（本地 `0444`、远端 SFTP `0400`、KVM Guest `0440 root:<slot-gid>`，并配相对软链接 `.credentials.json -> credentials.json`），且 Go `kin-worker` 的非 `refresh` 子命令严格只读、禁止隐式轮换 RT。
 
@@ -44,7 +44,7 @@ commitImportedOauth → 仅完整 OAuth 运行模式排队官方 Claude Code 初
 
 ### 换票传输
 
-`kin-oauth-auth` 的 cookie 导入和粘贴授权码在换票之后走同一条后续，对齐 2026-11-19 原生登录（`login-20261119-024437`）。authorize 主机仍按 `runtime_mode` 分：cookie 打 `claude.ai`，setup-token 打 `platform.claude.com`。常量在 `oauth-contract.mjs`。
+`kin-oauth-auth` 的 cookie 导入和粘贴授权码在换票之后走同一条后续，对齐 2026-11-19 原生登录（`login-20261119-024437`）。authorize 主机仍按 `runtime_mode` 分：cookie 打 `claude.ai`，setup-token 打 `platform.claude.com`。常量在 `crates/control-plane/vm2-oauth/src/contract.rs`。
 
 | 跳 | 请求 |
 |---|---|
@@ -64,11 +64,11 @@ commitImportedOauth → 仅完整 OAuth 运行模式排队官方 Claude Code 初
 - 不保存响应 Cookie：整个流程只主动带 `Cookie: sessionKey`，`Set-Cookie` 一律不落盘。
 - profile / roles / eval / first-token / bootstrap 都是尽力而为：票据已经绑定该账号，不因为后续一跳失败丢掉一次换票。profile 和 bootstrap 都空时身份留空。
 - 出口仍是 fail closed：`proxy_url=""` 是本地出口（直连），`null` 是未绑定（`proxy_required`），不因为上游直连就放开。
-- **helper 自报能力**：`{"operation":"capabilities"}` 返回 `session-code-bridge`、`setup-token-short-lived`、`proxy-fallback-local`、`setup-token-hcaptcha-attestation`。e2e 按二进制声明选择断言，避免「行为改了但发行二进制还没换」时 CI 必然变红；策略本身放在入库的 `src/lib/oauth/profile-policy.mjs`，由单测直接覆盖。
+- **helper 自报能力**：`{"operation":"capabilities"}` 返回 `session-code-bridge`、`setup-token-short-lived`、`proxy-fallback-local`、`setup-token-hcaptcha-attestation`。e2e 按二进制声明选择断言，避免「行为改了但发行二进制还没换」时 CI 必然变红。
 - **代理无效时的去向可配**：`KIN_OAUTH_PROXY_FALLBACK=local` 时，浏览器段（organizations + authorize）在出口被拒/不可达后改用本地出口重试一次；其它取值（默认 `off`）直接把代理失败抛给面板。只重试不消耗授权码的阶段，token 那一步永不重放。
 - authorize 的来源头会按序回退：上游按调用方 `Origin` 做允许列表，来源不对时是 `403 permission_error: Origin not allowed`（与 sessionKey 失效无关）。`claude.com/cai/oauth/authorize` 已 307 到 `claude.ai/oauth/authorize`，官方 CLI 的 `CLAUDE_AI_ORIGIN` 也是 `https://claude.ai`，所以 `auth.js` 依次尝试「profile 参考来源 → 同一主机的另一来源 → 不带 Origin」；只有这条 Origin 拒绝才换下一组，其它 403 立即失败，全被拒时错误列出尝试过的来源（面板映射成 `origin_rejected`，502）。
 - token 端点两种边缘拒绝单独归类，不再和授权码问题混在一起：`429 rate_limit_error` → `token_exchange_rate_limited`（面板 429，提示等 1 分钟再交同一个码，别连点；持续出现说明该出口 IP 被限速）；`403 Request not allowed` → `token_exchange_forbidden`（面板 502，提示换出口，通常是地区不支持）。
-- authorize 可能要求 `client_attestation: {hcaptcha_token}`；公开登录页实际渲染 invisible hCaptcha，这不是 TLS/HTTP2 指纹问题。Setup Token 可在「设置 → 协议」配置 YesCaptcha 兼容 `base_url` 和 `client_key`：仅 HTTP 400 `missing_client_attestation` 触发 `HCaptchaTaskProxyless`，5 秒轮询、120 秒上限，以相同 state/PKCE 和返回 UA 重试同一变体一次。配置持久化为 `routing.oauth.captcha_solver`（`0600`），公开 GET/PUT 只返回 `client_key_set`，key 留空保留、显式清除才删除；未配置仍返回 `authorize_client_attestation` / 面板 `client_attestation_required`。普通 OAuth、正常 authorize 和其它错误不调用解码服务；授权链接由浏览器页面自己铸证明，不受影响。
+- authorize 可能要求 `client_attestation: {hcaptcha_token}`；公开登录页实际渲染 invisible hCaptcha，这不是 TLS/HTTP2 指纹问题。Setup Token 可在「设置 → Anthropic → 接入 → 详细设置 → 登录验证码」配置 YesCaptcha 兼容 `base_url` 和 `client_key`：仅 HTTP 400 `missing_client_attestation` 触发 `HCaptchaTaskProxyless`，5 秒轮询、120 秒上限，以相同 state/PKCE 和返回 UA 重试同一变体一次。配置持久化为 `routing.oauth.captcha_solver`（`0600`），公开 GET/PUT 只返回 `client_key_set`，key 留空保留、显式清除才删除；未配置仍返回 `authorize_client_attestation` / 面板 `client_attestation_required`。普通 OAuth、正常 authorize 和其它错误不调用解码服务；授权链接由浏览器页面自己铸证明，不受影响。
 
 Cookie authorize 的组织 UUID 同时出现在 `/v1/oauth/{uuid}/authorize` 路径和 JSON 的 `organization_uuid` 字段；只有路径 UUID 不够，上游会返回 400 `Invalid request format`。
 
@@ -149,7 +149,7 @@ SSH 扩展槽同样由控制面经绑定出口换票。拿到授权后，提交�
 
 ## 用量刻度
 
-- 面板探测走控制面本机 `bin/kin-worker oauth`（usage、models），经目标槽绑定出口发出，Node 不直连 Anthropic。Setup Token 运行模式如果凭证实际 scope 完整，可打官方 `/api/oauth/usage`；scope 只有 `user:inference` 的独立官方 Setup Token 会得到 scope 错误：
+- 面板探测走控制面本机 `bin/kin-worker oauth`（usage、models），经目标槽绑定出口发出，控制面不直连 Anthropic。Setup Token 运行模式如果凭证实际 scope 完整，可打官方 `/api/oauth/usage`；scope 只有 `user:inference` 的独立官方 Setup Token 会得到 scope 错误：
 
 - `five_hour` / `seven_day` utilization 0–100
 - 成功且完整的官方 `/usage`：有 5h、7d，且能确定 Fable 7d 是否存在；有 Fable 即 Max，没有即 Pro。失败、scope 不足、只有 5h 或 CLI 文本不完整都不改套餐
@@ -164,7 +164,7 @@ SSH 扩展槽同样由控制面经绑定出口换票。拿到授权后，提交�
 
 ## 管理 API
 
-- `POST /api/panel/vms/:id/oauth/refresh`：Node 只转发该槽 `Ensure`，自己不换票。成功 `{ ok, data: { refresh_owner, refresh_class, refreshed, credential: { has_access, has_refresh, needs_refresh, expires_at, ttl_seconds, generation } } }`，不回 token。`fatal` = 凭证被拒；`retryable` = 可稍后重试。
+- `POST /api/panel/vms/:id/oauth/refresh`：控制面只转发该槽 `Ensure`，自己不换票。成功 `{ ok, data: { refresh_owner, refresh_class, refreshed, credential: { has_access, has_refresh, needs_refresh, expires_at, ttl_seconds, generation } } }`，不回 token。`fatal` = 凭证被拒；`retryable` = 可稍后重试。
 - `POST /admin/vm/oauth/refresh`：同上，可用 `vm_id`。
 - `GET /api/panel/oauth`、`GET /admin/vm/oauth`：worker + 脱敏 credential 状态。
 - `GET/POST /api/panel/vms/:id/official-cc-bootstrap`：初装进度 / 手动再跑。

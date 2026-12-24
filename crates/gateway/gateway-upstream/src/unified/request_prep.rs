@@ -1,5 +1,7 @@
 //! Request preparation, scheduler identity, model/pool routing, prompt/cache policy, sanitizer prefix caching, and channel resolution.
 
+mod agent_summary;
+
 use super::{
     AnthropicSanitizerConfig, ApiEndpointRecord, ApiKeyAuthRecord, Arc, AttemptDraft, BTreeMap,
     BuildSegmentRecordInput, Bytes, CanonicalStreamError, ClientOrigin, ClientSystemPolicy,
@@ -96,6 +98,18 @@ pub(super) fn resolve_unified_scheduler_identity(
     // `SessionGate` FIFO serialization (matching Node `handle-protocol.mjs` / `sticky-router.mjs`)
     // so concurrent title/compaction/WebFetch/summary calls never time out behind a long main turn.
     let is_explicit_cache = resolved.session_id_source.as_deref() == Some("explicit_cache");
+    if ctx.endpoint_kind == InboundEndpointKind::AnthropicMessages
+        && !is_explicit_cache
+        && agent_summary::is_progress_label(
+            &ctx.headers,
+            inbound_body_json,
+            facts.client_origin.is_verified_official_cc(),
+        )
+    {
+        // A fresh ephemeral ID keeps the label out of the parent's FIFO and
+        // off its seat. Keep the verified parent ID to follow its account.
+        resolved.session_id_source = Some(CompactString::const_new("summary_fork"));
+    }
     let has_auxiliary_class_header = facts.client_origin.is_verified_official_cc()
         && ctx
             .headers
@@ -228,15 +242,6 @@ impl EnabledTargetPlatforms {
             ModelFamily::Other => self.anthropic || self.codex || self.gemini || self.api,
         };
         oauth_ok || (has_api_candidate && self.api)
-    }
-
-    pub fn allows_node_type(&self, nt: NodeType) -> bool {
-        match nt {
-            NodeType::ClaudeVm => self.anthropic,
-            NodeType::CodexVm => self.codex,
-            NodeType::GeminiEnv => self.gemini,
-            NodeType::ApiEndpoint => self.api,
-        }
     }
 
     /// Evaluates whether the concrete target channel is enabled in `KIN_RUST_DATAPLANE_PLATFORMS`.
@@ -1129,6 +1134,40 @@ pub fn classify_model_family_for_request(
     _routing_raw: &Value,
 ) -> Option<(ModelFamily, &'static str)> {
     classify_model_family_and_virtual_pool(endpoint_kind, model)
+}
+
+pub fn request_vendor(
+    endpoint: &InboundEndpointKind,
+    model: &str,
+    key: &ApiKeyAuthRecord,
+    fleet: &dyn FleetSnapshotStore,
+) -> &'static str {
+    let bound = bound_api_family(key, fleet);
+    let family = bound
+        .or_else(|| classify_model_family_and_virtual_pool(endpoint, model).map(|p| p.0))
+        .unwrap_or(ModelFamily::Other);
+    vendor_for_family(family, endpoint.wire_protocol())
+}
+
+pub(super) fn bound_api_family(
+    key: &ApiKeyAuthRecord,
+    fleet: &dyn FleetSnapshotStore,
+) -> Option<ModelFamily> {
+    if key.effective_category() != "api" {
+        return None;
+    }
+    let ids = key.constrained_endpoint_pins()?;
+    let [id] = ids.as_slice() else { return None };
+    let ep = fleet.get_api_endpoint(id.strip_prefix("api_endpoint:").unwrap_or(id))?;
+    api_endpoint_protocol_family(&ep.protocol)
+}
+
+pub(super) fn vendor_for_family(family: ModelFamily, protocol: WireProtocol) -> &'static str {
+    match effective_target_model_family(family, Some(protocol)) {
+        Some(ModelFamily::Gemini) => "google",
+        Some(ModelFamily::Openai) => "openai",
+        _ => "anthropic",
+    }
 }
 
 pub fn build_redactor_from_routing(routing: &Value) -> (bool, NativeRedactor) {

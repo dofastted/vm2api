@@ -9,6 +9,8 @@ import type {
   SchedulerExplainResponse,
   SchedulerPool,
   SchedulerPoolDraft,
+  SchedulerPoolMember,
+  SchedulerPoolMemberInput,
   SessionOverflowPolicy,
   SystemPromptMode,
   SystemPromptPreset,
@@ -33,8 +35,8 @@ export const POOL_LOCKED_DEFAULTS = {
   machine_ttl_seconds: 604800, // 7 天
   session_sticky_enabled: true,
   session_ttl_seconds: 86400, // 24 小时
-  session_overflow_policy: 'wait_then_spill' as SessionOverflowPolicy, // 护栏默认: 先短等再溢出，防横向扩散
-  session_busy_wait_ms: 5000, // 护栏默认: 5000ms
+  session_overflow_policy: 'spill_immediately' as SessionOverflowPolicy, // D2: 满了就换
+  session_busy_wait_ms: 0, // D2: 零干等
   unbound_idle_first_window_seconds: null as number | null,
   system_prompt_mode: 'inherit_global' as SystemPromptMode,
   system_prompt_preset: 'official_full' as SystemPromptPreset,
@@ -202,6 +204,21 @@ export function normalizePromptMaskOverride(
   if (s === 'off') return 'off'
   if (s === 'inherit') return 'inherit'
   return null
+}
+
+export function toMemberInputs(
+  members: SchedulerPoolMember[]
+): SchedulerPoolMemberInput[] {
+  return members.map((m, index) => ({
+    node_type: m.node_type,
+    node_id: m.node_id,
+    enabled: m.enabled !== false,
+    member_role: m.member_role === 'standby' ? 'standby' : 'active',
+    weight_tier_override: m.weight_tier_override ?? null,
+    sub_weight_override: m.sub_weight_override ?? null,
+    prompt_mask_override: normalizePromptMaskOverride(m.prompt_mask_override),
+    member_order: Number.isFinite(m.member_order) ? m.member_order : index,
+  }))
 }
 
 export const NODE_TYPE_LABELS: Record<PoolNodeType, string> = {
@@ -1189,47 +1206,6 @@ export function classifyAnthropicModelTier(
     return 'new'
   }
   return 'legacy'
-}
-
-export function poolAllowsModel(
-  allowedModels: readonly string[] | null | undefined,
-  model: string
-): boolean {
-  const list = normalizePoolAllowedModelsList(allowedModels)
-  if (list.length === 0) return true
-  const target = String(model ?? '').trim()
-  if (!target) return false
-  const mCanon = canonicalizePoolModelId(target)
-  const mId = parseClaudeModelIdentity(mCanon)
-  for (const entry of list) {
-    const lower = entry.toLowerCase()
-    if (lower === '*') return true
-    if (lower === POOL_MODEL_TOKEN_ANTHROPIC_NEW) {
-      if (classifyAnthropicModelTier(target) === 'new') return true
-      continue
-    }
-    if (lower === POOL_MODEL_TOKEN_ANTHROPIC_LEGACY) {
-      if (classifyAnthropicModelTier(target) === 'legacy') return true
-      continue
-    }
-    const eCanon = canonicalizePoolModelId(entry)
-    if (!eCanon || !mCanon) continue
-    if (eCanon === mCanon) return true
-    const eId = parseClaudeModelIdentity(eCanon)
-    if (
-      mId &&
-      eId &&
-      (mId.family !== eId.family ||
-        mId.major !== eId.major ||
-        mId.minor !== eId.minor)
-    ) {
-      continue
-    }
-    if (mCanon.startsWith(`${eCanon}-`) || eCanon.startsWith(`${mCanon}-`)) {
-      return true
-    }
-  }
-  return false
 }
 
 export function detectPoolModelPreset(

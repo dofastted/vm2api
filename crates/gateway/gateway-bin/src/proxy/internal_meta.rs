@@ -6,10 +6,11 @@ use axum::http::StatusCode;
 use axum::http::header::{self, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use gateway_proto::is_count_tokens_enabled;
-use scheduler_daemon::auth::{INTERNAL_TOKEN_HEADER, constant_time_token_eq};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+
+const INTERNAL_TOKEN_HEADER: &str = "x-kin-internal-token";
 
 pub(super) fn handle_healthz(state: &GatewayHttpState, is_head: bool) -> Response {
     let payload = state.handover.health_payload();
@@ -35,7 +36,7 @@ pub(crate) fn is_internal_token_authorized(
         .map(str::trim);
     match (state.internal_token.as_deref(), provided) {
         (Some(expected), Some(actual)) if !expected.is_empty() && !actual.is_empty() => {
-            constant_time_token_eq(expected, actual)
+            gateway_store::constant_time_eq(expected, actual)
         }
         _ => false,
     }
@@ -355,24 +356,6 @@ pub(super) fn handle_leader_health(state: &GatewayHttpState) -> Response {
         .and_then(|s| serde_json::to_value(s.snapshot()).ok())
         .unwrap_or_else(|| json!({}));
 
-    let api_kernel_bin = state
-        .runtime_meta
-        .project_root
-        .as_ref()
-        .is_some_and(|r| r.join("bin").join("kin-api-kernel").exists());
-    let api_kernel_socket = state
-        .runtime_meta
-        .data_dir
-        .as_ref()
-        .is_some_and(|d| d.join("run").join("api-kernel.sock").exists());
-    let endpoints_count = state.dataplane.as_ref().map_or(0, |dp| {
-        dp.fleet_store
-            .list_api_endpoints()
-            .iter()
-            .filter(|ep| ep.enabled)
-            .count()
-    });
-
     (
         StatusCode::OK,
         Json(json!({
@@ -396,11 +379,6 @@ pub(super) fn handle_leader_health(state: &GatewayHttpState) -> Response {
                     "cache_default_enabled": hp.cache_default.enabled,
                 })
             }),
-            "api_kernel": {
-                "bin": api_kernel_bin,
-                "socket": api_kernel_socket,
-                "endpoints": endpoints_count,
-            },
         })),
     )
         .into_response()

@@ -146,11 +146,12 @@ impl ExecDeps {
         self.clone()
     }
 
-    fn kernel_ctx_write_routing(
+    /// The host facts `kernel.json` of `vm` is planned with.
+    fn with_kernel_ctx<T>(
         &self,
         vm: &Value,
-        routing: JsValue,
-    ) -> Result<(String, String, bool), String> {
+        f: impl FnOnce(&vm2_slot::kernel_config::KernelCtx<'_>) -> T,
+    ) -> T {
         let root = self.project_root.to_string_lossy().to_string();
         let models = self.model_policy_models.get();
         let ctx = vm2_slot::kernel_config::KernelCtx {
@@ -175,25 +176,52 @@ impl ExecDeps {
             },
             privilege: vm2_slot::runfiles::Privilege::current(),
         };
+        f(&ctx)
+    }
+
+    /// Whose identity this slot's telemetry would report (`KernelPlan::guest_identity`).
+    pub fn guest_identity(
+        &self,
+        vm: &Value,
+        routing: &Value,
+    ) -> vm2_slot::kernel_config::GuestIdentity {
+        let js = from_serde(vm);
+        let opts = vm2_slot::kernel_config::KernelOpts {
+            routing: Some(from_serde(routing)),
+            ..Default::default()
+        };
+        self.with_kernel_ctx(vm, |ctx| {
+            vm2_slot::kernel_config::plan_kernel_config(ctx, &js, &js, &JsObject::new(), "", &opts)
+                .guest_identity
+        })
+    }
+
+    fn kernel_ctx_write_routing(
+        &self,
+        vm: &Value,
+        routing: JsValue,
+    ) -> Result<(String, String, bool), String> {
         let js = from_serde(vm);
         let owner = vm2_slot::owner::runtime_file_owner(&js, &self.env);
         let tz = vm
             .get("timezone")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        vm2_slot::kernel_config::write_kernel_config(
-            &ctx,
-            &js,
-            None,
-            &vm2_slot::kernel_config::KernelOpts {
-                timezone: tz,
-                routing: Some(routing),
-                publish: false,
-                ..Default::default()
-            },
-            owner,
-            &vm2_slot::util::SystemClock,
-        )
+        self.with_kernel_ctx(vm, |ctx| {
+            vm2_slot::kernel_config::write_kernel_config(
+                ctx,
+                &js,
+                None,
+                &vm2_slot::kernel_config::KernelOpts {
+                    timezone: tz,
+                    routing: Some(routing),
+                    publish: false,
+                    ..Default::default()
+                },
+                owner,
+                &vm2_slot::util::SystemClock,
+            )
+        })
         .map(|k| (k.config_path, k.run_dir, k.changed))
         .map_err(|e| e.to_string())
     }

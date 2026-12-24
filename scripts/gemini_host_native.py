@@ -1573,20 +1573,28 @@ def _map_worker_error(http_status, payload):
             default_failoverable=False,
         )
     if code in ("upstream_overloaded", "overloaded") or effective_status == 529:
+        upstream_reason = extracted["upstream_reason"] or (
+            extracted["grpc_status"] if extracted["grpc_status"] == "UNAVAILABLE" else None
+        )
         return _make_err(
             "gemini_upstream_unavailable",
             529,
             message or "Upstream overloaded. Please retry shortly.",
             retry_after_ms=extracted["retry_after_ms"],
+            upstream_reason=upstream_reason,
             default_retryable=True,
             default_failoverable=True,
         )
     if code == "upstream_unavailable" or effective_status == 503:
+        upstream_reason = extracted["upstream_reason"] or (
+            extracted["grpc_status"] if extracted["grpc_status"] == "UNAVAILABLE" else None
+        )
         return _make_err(
             "gemini_upstream_unavailable",
             503,
             message or "Gemini upstream service temporarily unavailable",
             retry_after_ms=extracted["retry_after_ms"],
+            upstream_reason=upstream_reason,
             default_retryable=True,
             default_failoverable=True,
         )

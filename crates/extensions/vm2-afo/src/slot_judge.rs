@@ -503,6 +503,37 @@ impl SlotJudge {
         }
     }
 
+    /// Persist `lifecycle` together with the `quarantined` restriction that keeps the slot out of
+    /// dispatch. A rejected restriction writes nothing: a lifecycle without it would report an
+    /// isolation that dispatch never sees.
+    fn commit_quarantine(
+        &self,
+        id: &str,
+        lifecycle: &JsValue,
+        note: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(), Value> {
+        let mut rejected = None;
+        self.patch_vm_checked(id, |rec| {
+            if let Err(e) = apply_unschedulable(rec, "quarantined", note.map(JsValue::from), now_ms)
+            {
+                rejected = Some(e);
+                return Patch::Skip;
+            }
+            rec.set("lifecycle", lifecycle.clone());
+            Patch::Mutated
+        })?;
+        match rejected {
+            None => Ok(()),
+            Some(e) => Err(json!({
+                "ok": false,
+                "status": 500,
+                "code": "quarantine_not_applied",
+                "error": format!("failed to restrict the quarantined slot: {e}"),
+            })),
+        }
+    }
+
     /// Read `settings['slot_lifecycle']` distinguishing genuinely absent (`Ok(None)` -> `{}`)
     /// from transient DB/settings read failures (`Err(_)`, `P1-7 / N4`).
     async fn lifecycle_config(&self) -> Result<Value, String> {
@@ -589,11 +620,7 @@ impl SlotJudge {
                 if is_retiring(&fresh) {
                     return Err(json!({ "ok": false, "status": 409, "code": "slot_retiring", "error": "slot is retiring" }));
                 }
-                self.patch_vm_checked(id, |rec| {
-                    rec.set("lifecycle", lc_js.clone());
-                    let _ = apply_unschedulable(rec, "quarantined", note.map(JsValue::from), now);
-                    Patch::Mutated
-                })?;
+                self.commit_quarantine(id, &lc_js, note, now)?;
                 Ok(())
             })
             .await;
@@ -690,11 +717,7 @@ impl SlotJudge {
                     "evidence": fresh.pointer("/lifecycle/evidence").cloned().unwrap_or_else(|| json!([])),
                 });
                 let lc_js = from_serde(&lc_val);
-                self.patch_vm_checked(id, |rec| {
-                    rec.set("lifecycle", lc_js.clone());
-                    let _ = apply_unschedulable(rec, "quarantined", eff_note.map(JsValue::from), now);
-                    Patch::Mutated
-                })?;
+                self.commit_quarantine(id, &lc_js, eff_note, now)?;
                 Ok((lc_val, eff_reason.to_owned(), eff_note.map(str::to_owned)))
             })
             .await;
@@ -2811,5 +2834,134 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Runtime whose probe always succeeds, so `restore` can release.
+    struct AliveRt;
+    #[async_trait]
+    impl SlotJudgeRuntime for AliveRt {
+        async fn live_nodes(&self) -> HashMap<String, Value> {
+            HashMap::new()
+        }
+        async fn unrest_node(&self, _vm_id: &str) {}
+        async fn probe_slot(&self, vm_id: &str) -> Value {
+            json!({ "ok": true, "slot_id": vm_id })
+        }
+        async fn refresh_slot(&self, vm_id: &str) -> Value {
+            json!({ "ok": true, "slot_id": vm_id })
+        }
+        async fn record_event(&self, _event: Value) {}
+    }
+
+    fn judge_with_slot(tag: &str, claude: Value) -> SlotJudge {
+        let tmp = std::env::temp_dir().join(format!("vm2-judge-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+        std::fs::write(
+            tmp.join("vms/vm-iso.json"),
+            serde_json::to_string(
+                &json!({ "id": "vm-iso", "status": "running", "claude": claude }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        SlotJudge::new(
+            crate::test_support::stub_lifecycle_for_test(&tmp),
+            Arc::new(vm2_panel::store::MemorySettings::default()),
+            Arc::new(AliveRt),
+            None,
+        )
+    }
+
+    fn stored_object(judge: &SlotJudge) -> vm2_slot::jscompat_local::json::JsObject {
+        match from_serde(&judge.read_vm("vm-iso").unwrap()) {
+            JsValue::Object(o) => o,
+            _ => panic!("vm record is not an object"),
+        }
+    }
+
+    fn view(o: &vm2_slot::jscompat_local::json::JsObject) -> Value {
+        to_serde(&JsValue::Object(o.clone()))
+    }
+
+    fn assert_dispatch_blocked(vm: &Value) {
+        assert_eq!(vm["schedulable"], json!(false), "{vm}");
+        assert_eq!(
+            vm.pointer("/unschedulable/reason"),
+            Some(&json!("quarantined")),
+            "{vm}"
+        );
+    }
+
+    #[tokio::test]
+    async fn quarantine_blocks_dispatch_until_released() {
+        use vm2_slot::schedule_state::{apply_clear_unschedulable, apply_schedule_off};
+        let judge = judge_with_slot(
+            "iso-manual",
+            json!({ "email": "iso@example.com", "authenticated": true }),
+        );
+
+        let q = judge.quarantine("vm-iso", "op", None).await;
+        assert_eq!(q["ok"], json!(true), "{q}");
+        assert_dispatch_blocked(&judge.read_vm("vm-iso").unwrap());
+
+        // Turning the schedule switch off and on again must not wash out the quarantine.
+        let mut rec = stored_object(&judge);
+        apply_schedule_off(&mut rec, true, None, 1_000, true);
+        apply_schedule_off(&mut rec, false, None, 2_000, true);
+        assert_dispatch_blocked(&view(&rec));
+
+        // Neither may a system or operator restriction clear.
+        for by in [
+            "operator",
+            "recover_ok",
+            "runtime_recovered",
+            "proxy_rebind",
+        ] {
+            let _ = apply_clear_unschedulable(&mut rec, by, 3_000);
+            assert_dispatch_blocked(&view(&rec));
+        }
+
+        let r = judge.restore("vm-iso", "op", false).await;
+        assert_eq!(r["ok"], json!(true), "{r}");
+        let vm = judge.read_vm("vm-iso").unwrap();
+        assert!(vm.get("unschedulable").is_none(), "{vm}");
+        assert_ne!(vm["schedulable"], json!(false), "{vm}");
+    }
+
+    #[tokio::test]
+    async fn auto_quarantine_blocks_dispatch() {
+        let judge = judge_with_slot(
+            "iso-auto",
+            json!({ "email": "iso@example.com", "refresh_error": "account_disabled" }),
+        );
+
+        let q = judge
+            .auto_quarantine_if_eligible("vm-iso", None, None, "account_disabled", None)
+            .await;
+        assert_eq!(q["ok"], json!(true), "{q}");
+        assert_dispatch_blocked(&judge.read_vm("vm-iso").unwrap());
+    }
+
+    #[tokio::test]
+    async fn operator_reimport_ends_quarantine() {
+        use vm2_slot::schedule_state::apply_clear_unschedulable;
+        let judge = judge_with_slot(
+            "iso-import",
+            json!({ "email": "iso@example.com", "authenticated": true }),
+        );
+        let q = judge.quarantine("vm-iso", "op", None).await;
+        assert_eq!(q["ok"], json!(true), "{q}");
+
+        let mut rec = stored_object(&judge);
+        apply_clear_unschedulable(&mut rec, "credential_import", 1_000).unwrap();
+        let vm = view(&rec);
+        assert_eq!(
+            vm.pointer("/lifecycle/state"),
+            Some(&json!("active")),
+            "{vm}"
+        );
+        assert!(vm.get("unschedulable").is_none(), "{vm}");
+        assert_ne!(vm["schedulable"], json!(false), "{vm}");
     }
 }

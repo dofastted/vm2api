@@ -741,6 +741,20 @@ impl SchedulerPoolsRepo {
 
     // ------------------------------------------------------------------ pools
 
+    /// An inherited value on a mixed pool has no single owner after migration.
+    /// A conditional update keeps explicit edits, including concurrent ones.
+    pub async fn freeze_mixed_defaults(&self, defaults: &Value) -> Result<u64> {
+        let Some(strategy) = defaults["strategy"].as_str() else {
+            return Ok(0);
+        };
+        let c = self.store.db().write().await?;
+        let count = c.execute("UPDATE scheduler_pools SET
+            intra_tier_strategy=$1, config_version=config_version+1, updated_at=$2
+            WHERE provider_scope IN ('mixed','api') AND COALESCE(lower(trim(intra_tier_strategy)), '') IN ('', 'inherit')",
+            &[&strategy, &self.store.now_iso()]).await?;
+        Ok(count)
+    }
+
     /// `listSchedulerPoolsPgAsync` / `list()`.
     pub async fn list(&self) -> Result<Vec<SchedulerPool>> {
         let c = self.store.db().heavy().await?;

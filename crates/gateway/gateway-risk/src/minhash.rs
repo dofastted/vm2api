@@ -658,6 +658,12 @@ impl ChunkGuardIndex {
         self.entries.push_back(entry);
     }
 
+    pub(crate) fn remove_turn(&mut self, platform: &str, turn_sha256: &str) {
+        self.entries
+            .retain(|e| e.platform != platform || e.turn_sha256 != turn_sha256);
+        self.rebuild_maps();
+    }
+
     /// Whether any platform still holds this turn. The circuit breaker counts turns, not platforms.
     pub(crate) fn contains_turn(&self, turn_sha256: &str) -> bool {
         self.entries.iter().any(|e| e.turn_sha256 == turn_sha256)

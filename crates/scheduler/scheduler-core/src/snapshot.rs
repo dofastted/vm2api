@@ -2,65 +2,25 @@ use crate::node_state::NodeRuntimeState;
 use compact_str::CompactString;
 use dashmap::DashMap;
 use scheduler_proto::{
-    ApiKeyScope, BackendNodeConfig, ConfigSnapshot, MainPoolKind, MemberRole, NodeKey,
-    PoolBindingMode, PoolConfig, PoolId, PoolRole, PromptMaskMode, PromptPolicySource,
-    ProviderScope, ResolvedPromptPolicy, ScheduleError, SystemPromptMode,
+    ApiKeyScope, BackendNodeConfig, ConfigSnapshot, NodeKey, PoolBindingMode, PoolConfig, PoolId,
+    PoolRole, PromptMaskMode, PromptPolicySource, ProviderScope, ResolvedPromptPolicy,
+    ScheduleError, SystemPromptMode,
 };
 use smallvec::SmallVec;
-use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-#[derive(Clone, Debug)]
-pub struct TierSlice {
-    pub role_ord: u8,
-    pub weight_tier: u16,
-    pub start: usize,
-    pub end: usize,
-}
-
-pub struct CompiledMember {
-    pub member_idx: usize,
-    pub node_idx: Option<usize>,
-    pub node_rt: Option<Arc<NodeRuntimeState>>,
-    pub effective_weight_tier: u16,
-    pub sub_weight: u32,
-    pub role_ord: u8,
-    pub member_order: i32,
-}
-
-impl std::fmt::Debug for CompiledMember {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CompiledMember")
-            .field("member_idx", &self.member_idx)
-            .field("node_idx", &self.node_idx)
-            .field("effective_weight_tier", &self.effective_weight_tier)
-            .field("sub_weight", &self.sub_weight)
-            .field("role_ord", &self.role_ord)
-            .field("member_order", &self.member_order)
-            .finish()
-    }
-}
-
-#[derive(Debug, Default)]
-pub struct PoolCompiledIndex {
-    pub pool_idx: usize,
-    pub main_pool: Option<MainPoolKind>,
-    pub members: Vec<CompiledMember>,
-    pub tier_slices: SmallVec<[TierSlice; 10]>,
-}
-
 /// Compiled read-optimized view of `ConfigSnapshot` stored inside `ArcSwap`.
-/// Pre-resolves `NodeRuntimeState` pointers, per-pool tier slices, and reverse `node_pools`
+/// Pre-resolves `NodeRuntimeState` pointers and reverse `node_pools`
 /// so the acquire & release hot paths never touch `DashMap::entry()`.
 #[derive(Debug, Default)]
 pub struct IndexedSnapshot {
+    vendor_pools: HashMap<PoolId, HashMap<scheduler_proto::ModelFamily, PoolConfig>>,
     pub raw: ConfigSnapshot,
     pools_by_id: HashMap<PoolId, usize>,
     nodes_by_key: HashMap<NodeKey, usize>,
     node_generations: Vec<u64>,
     node_rts: Vec<Option<Arc<NodeRuntimeState>>>,
-    pool_indices: Vec<PoolCompiledIndex>,
     node_pools: HashMap<NodeKey, SmallVec<[PoolId; 4]>>,
     trusted_downgrade_pools: HashSet<PoolId>,
     overlay_reenabled_nodes: HashSet<NodeKey>,
@@ -116,111 +76,115 @@ impl IndexedSnapshot {
             node_rts.push(rt);
         }
 
-        let mut pool_indices = Vec::with_capacity(raw.pools.len());
         let mut node_pools: HashMap<NodeKey, SmallVec<[PoolId; 4]>> =
             HashMap::with_capacity(raw.nodes.len());
-
-        for (pool_idx, pool) in raw.pools.iter().enumerate() {
-            let mut compiled_members = Vec::with_capacity(pool.members.len());
-            for (member_idx, member) in pool.members.iter().enumerate() {
+        for pool in &raw.pools {
+            for member in &pool.members {
                 if member.enabled {
                     let pools_list = node_pools.entry(member.node_key.clone()).or_default();
                     if !pools_list.contains(&pool.id) {
                         pools_list.push(pool.id.clone());
                     }
                 }
-                let node_idx = nodes_by_key.get(&member.node_key).copied();
-                let node_rt = node_idx
-                    .and_then(|ni| node_rts.get(ni).and_then(|o| o.clone()))
-                    .or_else(|| nodes_map.get(&member.node_key).map(|r| Arc::clone(&r)));
-                let (effective_weight_tier, sub_weight) =
-                    if let Some(node) = node_idx.and_then(|ni| raw.nodes.get(ni)) {
-                        (
-                            member
-                                .weight_tier_override
-                                .unwrap_or_else(|| node.effective_base_weight_tier())
-                                .clamp(1, 10),
-                            member
-                                .sub_weight_override
-                                .unwrap_or(node.sub_weight)
-                                .clamp(1, 1000),
-                        )
-                    } else {
-                        (
-                            member.weight_tier_override.unwrap_or(5).clamp(1, 10),
-                            member.sub_weight_override.unwrap_or(10).clamp(1, 1000),
-                        )
-                    };
-                let role_ord = match member.member_role {
-                    MemberRole::Active => 0,
-                    MemberRole::Standby => 1,
-                };
-                compiled_members.push(CompiledMember {
-                    member_idx,
-                    node_idx,
-                    node_rt,
-                    effective_weight_tier,
-                    sub_weight,
-                    role_ord,
-                    member_order: member.member_order,
-                });
             }
-
-            compiled_members.sort_by(|a, b| {
-                a.role_ord
-                    .cmp(&b.role_ord)
-                    .then_with(|| {
-                        Reverse(a.effective_weight_tier).cmp(&Reverse(b.effective_weight_tier))
-                    })
-                    .then_with(|| a.member_order.cmp(&b.member_order))
-                    .then_with(|| {
-                        let ka = &pool.members[a.member_idx].node_key;
-                        let kb = &pool.members[b.member_idx].node_key;
-                        ka.cmp(kb)
-                    })
-            });
-
-            let mut tier_slices = SmallVec::<[TierSlice; 10]>::new();
-            let mut idx = 0usize;
-            while idx < compiled_members.len() {
-                let role_ord = compiled_members[idx].role_ord;
-                let weight_tier = compiled_members[idx].effective_weight_tier;
-                let start = idx;
-                while idx < compiled_members.len()
-                    && compiled_members[idx].role_ord == role_ord
-                    && compiled_members[idx].effective_weight_tier == weight_tier
-                {
-                    idx += 1;
-                }
-                tier_slices.push(TierSlice {
-                    role_ord,
-                    weight_tier,
-                    start,
-                    end: idx,
-                });
-            }
-
-            pool_indices.push(PoolCompiledIndex {
-                pool_idx,
-                main_pool: pool.resolved_main_pool(),
-                members: compiled_members,
-                tier_slices,
-            });
         }
 
+        // Preserve identity, authorization, membership and prompt policy of the
+        // mixed pool. Only admission and scheduling depend on the request vendor.
+        use scheduler_proto::ModelFamily;
+        let mut vendor_pools = HashMap::new();
+        for mixed in raw
+            .pools
+            .iter()
+            .filter(|p| matches!(p.id.as_str(), "__virtual_api__" | "__virtual_all__"))
+        {
+            let mut variants = HashMap::new();
+            for (family, id) in [
+                (ModelFamily::Claude, "__virtual_claude__"),
+                (ModelFamily::Openai, "__virtual_codex__"),
+                (ModelFamily::Gemini, "__virtual_gemini__"),
+            ] {
+                let Some(policy) = raw.pools.iter().find(|p| p.id == id) else {
+                    continue;
+                };
+                variants.insert(
+                    family,
+                    PoolConfig {
+                        intra_tier_strategy: policy.intra_tier_strategy,
+                        session_queue_max: policy.session_queue_max,
+                        session_queue_timeout_ms: policy.session_queue_timeout_ms,
+                        queue_wait_ms: policy.queue_wait_ms,
+                        queue_max: policy.queue_max,
+                        sticky_escape_enabled: policy.sticky_escape_enabled,
+                        sticky_escape_ttft_ms: policy.sticky_escape_ttft_ms,
+                        sticky_escape_error_rate: policy.sticky_escape_error_rate,
+                        sticky_escape_cooldown_ms: policy.sticky_escape_cooldown_ms,
+                        machine_sticky_enabled: policy.machine_sticky_enabled,
+                        machine_ttl_seconds: policy.machine_ttl_seconds,
+                        session_sticky_enabled: policy.session_sticky_enabled,
+                        session_ttl_seconds: policy.session_ttl_seconds,
+                        session_busy_wait_ms: policy.session_busy_wait_ms,
+                        session_overflow_policy: policy.session_overflow_policy,
+                        ..mixed.clone()
+                    },
+                );
+            }
+            vendor_pools.insert(mixed.id.clone(), variants);
+        }
         Self {
+            vendor_pools,
             node_generations: vec![raw.config_version; raw.nodes.len()],
             raw,
             pools_by_id,
             nodes_by_key,
             node_rts,
-            pool_indices,
             node_pools,
             trusted_downgrade_pools,
             overlay_reenabled_nodes,
             overlay_added_models,
             overlay_bypass_crag_license,
         }
+    }
+
+    pub(crate) fn request_pool<'a>(
+        &'a self,
+        pool: &'a PoolConfig,
+        req: &scheduler_proto::AcquireRequest,
+    ) -> &'a PoolConfig {
+        self.vendor_pool(pool, Self::settings_family(req))
+    }
+
+    /// The vendor whose settings a request follows inside a mixed pool.
+    pub(crate) fn settings_family(
+        req: &scheduler_proto::AcquireRequest,
+    ) -> scheduler_proto::ModelFamily {
+        use scheduler_proto::ModelFamily;
+        match req.model_family {
+            ModelFamily::Other if req.protocol.starts_with("openai") => ModelFamily::Openai,
+            ModelFamily::Other if req.protocol.starts_with("google") => ModelFamily::Gemini,
+            ModelFamily::Other => ModelFamily::Claude,
+            family => family,
+        }
+    }
+
+    fn vendor_pool<'a>(
+        &'a self,
+        pool: &'a PoolConfig,
+        family: scheduler_proto::ModelFamily,
+    ) -> &'a PoolConfig {
+        self.vendor_pools
+            .get(&pool.id)
+            .and_then(|v| v.get(&family))
+            .unwrap_or(pool)
+    }
+
+    /// `get_pool` with the settings of `family` when the pool is mixed.
+    pub(crate) fn get_vendor_pool(
+        &self,
+        pool_id: &str,
+        family: scheduler_proto::ModelFamily,
+    ) -> Option<&PoolConfig> {
+        self.get_pool(pool_id).map(|p| self.vendor_pool(p, family))
     }
 
     #[inline]
@@ -252,12 +216,6 @@ impl IndexedSnapshot {
         self.pools_by_id
             .get(pool_id)
             .and_then(|&idx| self.raw.pools.get(idx))
-    }
-
-    pub fn get_pool_compiled(&self, pool_id: &str) -> Option<&PoolCompiledIndex> {
-        self.pools_by_id
-            .get(pool_id)
-            .and_then(|&idx| self.pool_indices.get(idx))
     }
 
     // A replan may skip several snapshots. A name that disappeared and
@@ -662,8 +620,8 @@ mod tests {
     fn resolve_prompt_policy_precedence_and_provider_exempt() {
         use compact_str::CompactString;
         use scheduler_proto::{
-            BackendNodeConfig, NodeCapacityConfig, NodeType, PoolMemberConfig, PromptMaskMode,
-            PromptPolicySource, Provider, WeightTierMode,
+            BackendNodeConfig, MemberRole, NodeCapacityConfig, NodeType, PoolMemberConfig,
+            PromptMaskMode, PromptPolicySource, Provider, WeightTierMode,
         };
 
         let mut raw = ConfigSnapshot::default();

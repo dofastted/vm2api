@@ -486,6 +486,7 @@ impl FailoverRunner {
                 generation_ms: None,
                 final_state: "verified",
                 error_code: None,
+                error_message: None,
                 upstream_service_tier: native.service_tier.as_deref().map(str::to_owned),
                 log_cfg,
                 outbound_capture: attempt_outbound_capture,
@@ -834,6 +835,7 @@ impl FailoverRunner {
                         generation_ms: None,
                         final_state: "verified",
                         error_code: None,
+                        error_message: None,
                         upstream_service_tier: decoder
                             .responses_tier()
                             .or(up_service_tier)

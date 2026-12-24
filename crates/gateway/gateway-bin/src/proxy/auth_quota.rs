@@ -58,10 +58,6 @@ impl GatewayRateLimiter {
             && self.refill_per_sec > 0.0
     }
 
-    pub fn bucket_count(&self) -> usize {
-        self.buckets.lock().map(|m| m.len()).unwrap_or(0)
-    }
-
     /// Consume 1 token for `bucket_key`; returns `Err(retry_after_sec)` when rate-limited.
     pub fn allow(&self, bucket_key: &str) -> Result<(), u64> {
         if !self.is_enabled() {
@@ -841,7 +837,7 @@ pub(crate) async fn acquire_key_and_user_conc_or_429(
                 i64::from(base_max),
                 None,
                 None,
-                current_time_ms() as u64,
+                current_time_ms(),
             )
             .map(|c| c.clamp(1, u32::MAX as i64) as u32)
             .unwrap_or(base_max)

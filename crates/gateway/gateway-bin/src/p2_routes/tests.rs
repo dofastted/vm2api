@@ -1724,8 +1724,6 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
     };
     let state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-        crate::config::DataplaneMode::All,
-        "127.0.0.1:1",
         Some(dp.clone()),
     );
 

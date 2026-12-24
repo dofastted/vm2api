@@ -10,7 +10,7 @@ use super::ws_codec::{
 use super::{
     GatewayDataPlane, GatewayHttpState, GatewayRateLimiter, authenticate_and_check_quota,
     current_time_ms, extract_api_key_token_with_uri, extract_client_ip, extract_device_id,
-    localized_error_response, resolve_request_id, to_enabled_target_platforms,
+    localized_error_response, resolve_request_id,
 };
 use crate::handover::InflightGuard;
 use axum::extract::FromRequestParts;
@@ -457,7 +457,6 @@ pub(super) async fn handle_responses_websocket(
 
     let headers = parts.headers;
     let path = parts.uri.path().to_owned();
-    let platforms = to_enabled_target_platforms(state.dataplane_platforms);
     let rate_limiter = state.rate_limiter.clone();
     let max_body_bytes = state.max_body_bytes;
     let ws_frame_limit = crate::config::resolve_inbound_body_limit_bytes(
@@ -476,7 +475,6 @@ pub(super) async fn handle_responses_websocket(
                 path,
                 raw_token,
                 rate_limiter,
-                platforms,
                 max_body_bytes,
                 inflight,
             )
@@ -495,7 +493,6 @@ async fn run_responses_ws_session(
     path: String,
     raw_token: String,
     rate_limiter: Option<GatewayRateLimiter>,
-    enabled_platforms: EnabledTargetPlatforms,
     max_body_bytes: usize,
     _inflight: InflightGuard,
 ) {
@@ -662,6 +659,31 @@ async fn run_responses_ws_session(
             .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
         let turn_session_fields = ws_frame_body_session_fields(&body_map);
         let turn_request_defaults = ws_extract_request_defaults(&body_map);
+        let vendor = gateway_upstream::request_vendor(
+            &InboundEndpointKind::OpenAiResponsesWs,
+            body_map
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default(),
+            &live_key,
+            dp.fleet_store.as_ref(),
+        );
+        let routing_snap = dp.fleet_store.routing_for_vendor(routing_snap, vendor);
+        if routing_snap.raw.pointer("/websocket/enabled") == Some(&serde_json::Value::Bool(false)) {
+            let frame = ws_error_frame(
+                403,
+                "permission_error",
+                "websocket_disabled",
+                "Responses WebSocket is disabled for this provider",
+                None,
+                None,
+                None,
+            );
+            if socket.send(WsMessage::Text(frame.into())).await.is_err() {
+                break;
+            }
+            continue;
+        }
         let normalized_bytes = match serde_json::to_vec(&serde_json::Value::Object(body_map)) {
             Ok(b) => b,
             Err(e) => {
@@ -825,7 +847,7 @@ async fn run_responses_ws_session(
             api_key: live_key,
             client_ip: client_ip.clone(),
             device_id: device_id.clone(),
-            enabled_platforms,
+            enabled_platforms: EnabledTargetPlatforms::all(),
         };
 
         let mut exec_fut = Box::pin(
@@ -893,7 +915,7 @@ async fn run_responses_ws_session(
                 let cancel_drain_ms = dp
                     .failover
                     .config()
-                    .resolve_with_routing(&dp.fleet_store.routing().raw)
+                    .resolve_with_routing(&routing_snap.raw)
                     .cancel_drain_timeout_ms;
                 loop {
                     tokio::select! {

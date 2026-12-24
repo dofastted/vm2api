@@ -50,7 +50,7 @@ use vm2_review::jev::alert::FailureWatch;
 use vm2_review::jev::builtins::JevBuiltins;
 use vm2_review::jev::client::{AbortSignal, ClientOptions, JevClient, SystemClock};
 use vm2_review::jev::http::{JudgeTransport, ReqwestTransport};
-use vm2_risk::gate::{RememberRefusal, RequestView, remember_refusal};
+use vm2_risk::gate::{RememberRefusal, RememberRefusalOutcome, RequestView, remember_refusal};
 use vm2_risk::index::{LoadRetry, RiskIndex, load_at_start};
 use vm2_risk::policy::{
     REFUSAL_DEVICE_BLOCK_SETTING, REFUSAL_GUARD_SETTING, REFUSAL_SESSION_BLOCK_SETTING,
@@ -164,6 +164,22 @@ pub struct ClaudeAdmissionCheck<'a> {
     pub request_id: &'a str,
 }
 
+/// Reuse admission's billing/UA, persona, tool and task checks for scheduler routing.
+pub fn is_agent_progress_label_query(
+    headers: &HeaderMap,
+    body: &JsonValue,
+    verified: bool,
+) -> bool {
+    use vm2_admission::classify::{classify_allowed_claude_client, official_side_query};
+    let headers = NodeHeaders::from_header_map(headers);
+    // With client policy off, admission short-circuits and the legacy verifier
+    // may miss a beta-less label. Recheck locally; never promote client origin.
+    official_side_query(&headers, body) == "agent_progress_label"
+        && (verified
+            || classify_allowed_claude_client(&headers, body, false)
+                == Some(ClientClass::ClaudeCode))
+}
+
 /// Outcome of inbound Claude client admission (`vm2-admission`).
 #[derive(Clone, Debug)]
 pub enum ClaudeAdmissionOutcome {
@@ -266,12 +282,6 @@ pub(crate) fn is_low_signal_inbound(inbound: Option<&JsonValue>, fallback_text: 
 /// Scope platform of a selected account.
 pub fn account_platform(account: Option<&JsonValue>) -> &'static str {
     vm2_review::jev::scope::scope_platform_of(account.map(to_js).as_ref())
-}
-
-/// Compute the exact `refusal_guards` fingerprint used by `vm2-risk::gate::remember_refusal`.
-pub(crate) fn compute_refusal_guard_fingerprint(inbound_json: &JsonValue) -> String {
-    let inbound_js = to_js(inbound_json);
-    vm2_review::refusal::refusal_fingerprint(None, Some(&inbound_js))
 }
 
 fn to_js(v: &JsonValue) -> JsValue {
@@ -1386,7 +1396,7 @@ impl Vm2RiskEngine {
     pub async fn remember_upstream_refusal(
         &self,
         input: &UpstreamRefusalRememberInput<'_>,
-    ) -> Option<String> {
+    ) -> Option<RememberRefusalOutcome> {
         if input.is_auto_mode_classifier {
             return None;
         }
@@ -1427,32 +1437,7 @@ impl Vm2RiskEngine {
             },
         )
         .await;
-        outcome.disposition.and_then(|d| d.expires_at)
-    }
-
-    /// Tier-1 `refusal_guard` check (`active_cooldown_block` + `RiskIndex` device bans + exact
-    /// & MinHash stored refusal guards). Must execute BEFORE Tier-2 hard rules.
-    #[allow(clippy::too_many_arguments)]
-    pub fn check_tier1_refusal_guard_decision(
-        &self,
-        request_id: &str,
-        protocol: &str,
-        model: &str,
-        headers: &BTreeMap<String, String>,
-        device_trusted: bool,
-        fallback_tail_text: &str,
-        is_auto_mode_classifier: bool,
-        body_ctx: Option<&PreDispatchBodyContext<'_>>,
-    ) -> Option<Decision> {
-        let review = PreparedReview::new(
-            protocol,
-            model,
-            headers,
-            device_trusted,
-            fallback_tail_text,
-            body_ctx,
-        );
-        self.check_prepared_refusal(request_id, is_auto_mode_classifier, &review)
+        Some(outcome)
     }
 
     pub(crate) fn check_prepared_refusal(
@@ -1526,32 +1511,6 @@ impl Vm2RiskEngine {
         }
 
         None
-    }
-
-    /// Tier-1 `refusal_guard` block check returning `(http_status, code, message)`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn check_tier1_refusal_guard(
-        &self,
-        request_id: &str,
-        protocol: &str,
-        model: &str,
-        headers: &BTreeMap<String, String>,
-        device_trusted: bool,
-        fallback_tail_text: &str,
-        is_auto_mode_classifier: bool,
-        body_ctx: Option<&PreDispatchBodyContext<'_>>,
-    ) -> Option<(u16, CompactString, String)> {
-        self.check_tier1_refusal_guard_decision(
-            request_id,
-            protocol,
-            model,
-            headers,
-            device_trusted,
-            fallback_tail_text,
-            is_auto_mode_classifier,
-            body_ctx,
-        )
-        .map(|d| Self::extract_block_parts(&d))
     }
 
     /// Run `vm2-gate::Gate::run` (S0–S10, V8 regex step budget → 529 `policy_judge_busy`,

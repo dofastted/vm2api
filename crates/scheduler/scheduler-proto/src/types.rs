@@ -218,6 +218,9 @@ pub enum RestrictReason {
     #[serde(rename = "upstream_overloaded")]
     UpstreamOverloaded,
     QuotaGateReached,
+    /// A spent Codex weekly window, distinct from a configured soft threshold.
+    #[serde(rename = "quota_7d_exhausted")]
+    Quota7dExhausted,
     NewSessionsBlocked,
     ActiveHoursRest,
     /// OpenAI Codex frontier slot was placed into scheduling restriction after repeated
@@ -239,6 +242,7 @@ impl RestrictReason {
             Self::RateLimited429 => "rate_limited_429",
             Self::UpstreamOverloaded => "upstream_overloaded",
             Self::QuotaGateReached => "quota_gate_reached",
+            Self::Quota7dExhausted => "quota_7d_exhausted",
             Self::NewSessionsBlocked => "new_sessions_blocked",
             Self::ActiveHoursRest => "active_hours_rest",
             Self::OpenaiDegraded => "openai_degraded",

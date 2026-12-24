@@ -238,8 +238,10 @@ pub enum ShmBlock {
 /// How the CRAG v2 block rebuilds `telemetry` (rust-kernel-supervisor.mjs:1734-1766).
 #[derive(Clone, Debug, PartialEq)]
 pub enum TelemetryIdentity {
-    /// Telemetry disabled by seed policy, or a baked KVM node kernel: untouched.
+    /// Telemetry disabled by seed policy, or a custom-erofs node guest: untouched.
     Untouched,
+    /// A KVM node guest without a profile: `enabled` only, the kernel probes the identity.
+    GuestOwn,
     /// 3-OS profile emitted: drop `dmi_dir`, `enabled: true`, identity from the profile.
     FromProfile(JsObject),
     /// Legacy workstation identity: `enabled`, `dmi_dir: /etc/kin-dmi`, six workstation fields.
@@ -425,6 +427,14 @@ pub fn build_kernel_config(i: &KernelConfigInput) -> JsObject {
         if has_telemetry {
             match &v2.telemetry_identity {
                 TelemetryIdentity::Untouched => {}
+                TelemetryIdentity::GuestOwn => {
+                    let mut t = match c.get("telemetry") {
+                        Some(JsValue::Object(t)) => t.clone(),
+                        _ => JsObject::new(),
+                    };
+                    t.set("enabled", true);
+                    c.set("telemetry", t);
+                }
                 TelemetryIdentity::FromProfile(identity) => {
                     let base = match c.get("telemetry") {
                         Some(JsValue::Object(t)) => t.clone(),

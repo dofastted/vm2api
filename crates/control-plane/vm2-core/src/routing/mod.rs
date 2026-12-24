@@ -7,6 +7,7 @@ pub mod capacity;
 pub mod normalize;
 mod regex_check;
 pub mod tz;
+pub mod vendors;
 
 use crate::jscompat_local::json::{parse, stringify_pretty};
 use serde_json::Value;

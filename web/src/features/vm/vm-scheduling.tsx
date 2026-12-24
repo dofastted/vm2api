@@ -51,6 +51,7 @@ import {
   withCurrent,
 } from '@/features/vm/scheduling-steps'
 import { useVmPerms } from '@/features/vm/vm-perms'
+import { VmPoolMembershipEditor } from '@/features/vm/vm-pool-membership'
 import {
   DAY_LABELS,
   DAY_PRESET_DAYS,
@@ -178,6 +179,7 @@ export function VmSchedulingBlock({
     : vm.quota_policy
   const quotaOverride = vm.quota_override || {}
   const level = Number(vm.schedule_level)
+  const hasLevel = Number.isInteger(level) && level >= 1 && level <= 10
   const canEdit = useVmPerms().admin
   const qc = useQueryClient()
 
@@ -456,21 +458,23 @@ export function VmSchedulingBlock({
               )
             })}
       </div>
-      {Number.isInteger(level) && level >= 1 && level <= 10 ? (
+      {hasLevel || vm.pools?.length || canEdit ? (
         <div className='flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2 text-[11px]'>
-          <div className='flex flex-wrap items-center gap-1.5'>
-            <span className='text-muted-foreground'>权重模式</span>
-            <WeightTierBadge
-              tier={level}
-              mode={vm.schedule_level_mode === 'manual' ? 'manual' : 'auto'}
-            />
+          {hasLevel ? (
+            <div className='flex flex-wrap items-center gap-1.5'>
+              <span className='text-muted-foreground'>权重模式</span>
+              <WeightTierBadge
+                tier={level}
+                mode={vm.schedule_level_mode === 'manual' ? 'manual' : 'auto'}
+              />
+            </div>
+          ) : (
+            <span className='text-muted-foreground'>所属分组池</span>
+          )}
+          <div className='flex flex-wrap items-center gap-2'>
+            <NodePoolBadges pools={vm.pools} maxVisible={3} />
+            {canEdit ? <VmPoolMembershipEditor key={vm.id} vm={vm} /> : null}
           </div>
-          <NodePoolBadges pools={vm.pools} maxVisible={3} />
-        </div>
-      ) : vm.pools?.length ? (
-        <div className='flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2 text-[11px]'>
-          <span className='text-muted-foreground'>所属分组池</span>
-          <NodePoolBadges pools={vm.pools} maxVisible={3} />
         </div>
       ) : null}
     </div>
@@ -631,7 +635,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
               {codex ? null : (
                 <KnobRow
                   label='会话占位上限'
-                  desc='控制每台 VM 的会话占位数。已成功对话在空闲窗口内保持粘性占座，新会话优先分配到有空闲会话占位的实例，全池满座时按最久未活动（LRU）挤出空闲占座；主会话与子代理共享一个会话占位。'
+                  desc='控制每台 VM 的会话占位数。只有正在执行的会话占位，结束后立即释放；老会话回到原实例时可以超过上限，超出个数按套餐默认值。主会话与子代理共享一个会话占位。'
                   inheritedText={String(inherited?.session_slots ?? '—')}
                   own={draft.seats.own}
                   onOwnChange={(own) =>
@@ -748,7 +752,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
               {codex ? (
                 <KnobRow
                   label='活跃对话窗口上限'
-                  desc='每个 OpenAI 账号同时保留的活跃对话窗口；0 表示不限。'
+                  desc='每个 OpenAI 账号同时保留的活跃对话窗口；0 表示不限。窗口满了只拦新会话，老会话回来可以超出，个数和执行位相同。'
                   inheritedText={
                     inherited ? String(inherited.max_sessions || '不限') : '—'
                   }
@@ -963,7 +967,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                           })
                         }
                         className={cn(
-                          'h-7 min-w-8 cursor-pointer rounded-md border px-2 text-xs transition-colors duration-150 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50',
+                          'h-7 min-w-8 cursor-pointer rounded-md border px-2 text-xs transition-colors duration-150 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 max-md:min-w-11',
                           on
                             ? 'border-primary bg-primary text-primary-foreground'
                             : 'border-border bg-background text-muted-foreground hover:border-primary/50 hover:text-foreground'

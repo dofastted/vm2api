@@ -22,6 +22,7 @@ pub mod pricing;
 pub mod prompt_translation;
 pub mod quota_headers;
 pub mod routing_gates;
+mod tool_history;
 pub mod unified;
 
 pub use agent_sessions::*;

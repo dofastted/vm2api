@@ -638,9 +638,11 @@ impl VmsRepo {
     }
 
     /// `removeAsync(id)` + `deleteVmRowsPg`: atomically removes the slot's `vms` row AND every
-    /// per-slot scheduler/runtime row (`vm_pool_members`, `account_runtime`, `sticky_sessions`,
-    /// `scheduler_node_penalties`, `scheduler_sticky_bindings`, `scheduler_pool_members`) and
-    /// bumps `scheduler_pools.config_version` for affected pools (2.0.214-slot-lifecycle/vm/vm-db-sync.mjs).
+    /// per-slot scheduler/runtime/plugin row (`vm_pool_members`, `account_runtime`,
+    /// `sticky_sessions`, `plugin_slot_states`, `scheduler_node_penalties`,
+    /// `scheduler_sticky_bindings`, `scheduler_pool_members`) and bumps
+    /// `scheduler_pools.config_version` for affected pools
+    /// (2.0.214-slot-lifecycle/vm/vm-db-sync.mjs).
     pub async fn remove(&self, id: &str) -> Result<Committed<bool>> {
         const SLOT_NODE_TYPES: &[&str] = &["claude_vm", "codex_vm"];
         const DELETE_VM_ROWS_SQL: &str = "WITH
@@ -648,6 +650,7 @@ impl VmsRepo {
   vm_pool_members_gone AS (DELETE FROM vm_pool_members WHERE vm_id = $1 RETURNING 1),
   account_runtime_gone AS (DELETE FROM account_runtime WHERE vm_id = $1 RETURNING 1),
   sticky_sessions_gone AS (DELETE FROM sticky_sessions WHERE vm_id = $1 RETURNING 1),
+  plugin_slot_states_gone AS (DELETE FROM plugin_slot_states WHERE vm_id = $1 RETURNING 1),
   scheduler_node_penalties_gone AS (
     DELETE FROM scheduler_node_penalties WHERE node_type = ANY($2::text[]) AND node_id = $1 RETURNING 1),
   scheduler_sticky_bindings_gone AS (
@@ -662,6 +665,7 @@ SELECT
   (SELECT count(*) FROM vm_pool_members_gone)::int AS vm_pool_members,
   (SELECT count(*) FROM account_runtime_gone)::int AS account_runtime,
   (SELECT count(*) FROM sticky_sessions_gone)::int AS sticky_sessions,
+  (SELECT count(*) FROM plugin_slot_states_gone)::int AS plugin_slot_states,
   (SELECT count(*) FROM scheduler_node_penalties_gone)::int AS scheduler_node_penalties,
   (SELECT count(*) FROM scheduler_sticky_bindings_gone)::int AS scheduler_sticky_bindings,
   (SELECT count(*) FROM scheduler_pool_members_gone)::int AS scheduler_pool_members,
@@ -678,6 +682,7 @@ SELECT
             "vm_pool_members",
             "account_runtime",
             "sticky_sessions",
+            "plugin_slot_states",
             "scheduler_node_penalties",
             "scheduler_sticky_bindings",
             "scheduler_pool_members",
@@ -691,8 +696,8 @@ SELECT
         Ok(committed_if(vms_n > 0, changed, &tables))
     }
 
-    /// Scan the exact 6 Node `D1_FIX_TABLES` (`vm_pool_members`, `account_runtime`,
-    /// `sticky_sessions`, `scheduler_node_penalties`, `scheduler_sticky_bindings`,
+    /// Scan per-slot child tables (`vm_pool_members`, `account_runtime`, `sticky_sessions`,
+    /// `plugin_slot_states`, `scheduler_node_penalties`, `scheduler_sticky_bindings`,
     /// `scheduler_pool_members`) for distinct `(table, slot_id, node_type)` entries so `D1`
     /// reconciliation can detect orphan child rows without ever touching `vms`, `accounts`, or
     /// `slot_identities`.
@@ -705,6 +710,8 @@ SELECT
                  SELECT 'account_runtime'::text, vm_id, NULL::text FROM account_runtime \
                  UNION \
                  SELECT 'sticky_sessions'::text, vm_id, NULL::text FROM sticky_sessions WHERE vm_id IS NOT NULL \
+                 UNION \
+                 SELECT 'plugin_slot_states'::text, vm_id, NULL::text FROM plugin_slot_states \
                  UNION \
                  SELECT 'scheduler_node_penalties'::text, node_id, node_type FROM scheduler_node_penalties WHERE node_type IN ('claude_vm', 'codex_vm') \
                  UNION \
@@ -726,9 +733,9 @@ SELECT
         Ok(out)
     }
 
-    /// Delete orphan child rows for `id` ONLY across the 6 Node `D1_FIX_TABLES`, atomically
-    /// guarded by `NOT EXISTS (SELECT 1 FROM vms WHERE id = $1)` so an `E1` row in `vms` (or any
-    /// row in `accounts`/`slot_identities`) is NEVER touched!
+    /// Delete orphan child rows for `id` across per-slot child tables, atomically guarded by
+    /// `NOT EXISTS (SELECT 1 FROM vms WHERE id = $1)` so an `E1` row in `vms` (or any row in
+    /// `accounts`/`slot_identities`) is NEVER touched!
     pub async fn remove_orphan_child_rows(&self, id: &str) -> Result<Committed<usize>> {
         const SLOT_NODE_TYPES: &[&str] = &["claude_vm", "codex_vm"];
         const SQL: &str = "WITH
@@ -736,6 +743,7 @@ SELECT
   vm_pool_members_gone AS (DELETE FROM vm_pool_members WHERE vm_id = $1 AND EXISTS (SELECT 1 FROM guard) RETURNING 1),
   account_runtime_gone AS (DELETE FROM account_runtime WHERE vm_id = $1 AND EXISTS (SELECT 1 FROM guard) RETURNING 1),
   sticky_sessions_gone AS (DELETE FROM sticky_sessions WHERE vm_id = $1 AND EXISTS (SELECT 1 FROM guard) RETURNING 1),
+  plugin_slot_states_gone AS (DELETE FROM plugin_slot_states WHERE vm_id = $1 AND EXISTS (SELECT 1 FROM guard) RETURNING 1),
   scheduler_node_penalties_gone AS (
     DELETE FROM scheduler_node_penalties WHERE node_type = ANY($2::text[]) AND node_id = $1 AND EXISTS (SELECT 1 FROM guard) RETURNING 1),
   scheduler_sticky_bindings_gone AS (
@@ -749,6 +757,7 @@ SELECT
   (SELECT count(*) FROM vm_pool_members_gone)::int AS vm_pool_members,
   (SELECT count(*) FROM account_runtime_gone)::int AS account_runtime,
   (SELECT count(*) FROM sticky_sessions_gone)::int AS sticky_sessions,
+  (SELECT count(*) FROM plugin_slot_states_gone)::int AS plugin_slot_states,
   (SELECT count(*) FROM scheduler_node_penalties_gone)::int AS scheduler_node_penalties,
   (SELECT count(*) FROM scheduler_sticky_bindings_gone)::int AS scheduler_sticky_bindings,
   (SELECT count(*) FROM scheduler_pool_members_gone)::int AS scheduler_pool_members,
@@ -762,6 +771,7 @@ SELECT
             "vm_pool_members",
             "account_runtime",
             "sticky_sessions",
+            "plugin_slot_states",
             "scheduler_node_penalties",
             "scheduler_sticky_bindings",
             "scheduler_pool_members",

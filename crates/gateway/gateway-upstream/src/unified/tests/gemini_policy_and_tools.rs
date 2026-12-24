@@ -2646,7 +2646,7 @@ pub(super) fn http_200_sse_gemini_business_verification_does_not_lock_node() {
             "verification_required",
         ),
     ] {
-        apply_upstream_response_telemetry(
+        crate::quota_headers::apply_upstream_response_telemetry(
             &eng,
             "gemini_env:g_sse".into(),
             StatusCode::FORBIDDEN,
@@ -2681,7 +2681,7 @@ pub(super) fn http_200_sse_gemini_business_verification_does_not_lock_node() {
     );
     assert_eq!(pending.error_class, ErrorClass::AuthError);
 
-    push_pre_commit_auth_dead_telemetry(&eng, &NodeKey::from("gemini_env:g_sse"), &pending);
+    push_pre_commit_auth_dead_telemetry(&eng, &NodeKey::from("gemini_env:g_sse"), &pending, None);
 
     // Neither business errors nor metadata own Gemini health.
     eng.update_telemetry_from(
@@ -3560,7 +3560,7 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                 json!(175_000),
                 "kernel first-byte = 180s pool default minus 5s grace: {policy}"
             );
-            assert_eq!(policy["queue_wait_ms"], json!(8_000));
+            assert_eq!(policy["queue_wait_ms"], json!(20_000));
             assert!(
                 policy["stream_idle_timeout_ms"].as_u64().unwrap() >= 100,
                 "{policy}"
@@ -5752,7 +5752,7 @@ pub(super) async fn gemini_client_terms_rejections_stop_the_account_without_a_ba
 
     let reject = |lease: scheduler_proto::AcquireResponse, pending: &PendingAttemptFailure| {
         // Passive telemetry runs before the release report, as on the live path.
-        apply_upstream_response_telemetry(
+        crate::quota_headers::apply_upstream_response_telemetry(
             &engine,
             terms_key.clone(),
             StatusCode::FORBIDDEN,
@@ -5765,7 +5765,7 @@ pub(super) async fn gemini_client_terms_rejections_stop_the_account_without_a_ba
             None,
         );
     };
-    let check = || {
+    let check_not_banned = || {
         let view = engine
             .live_snapshot()
             .nodes
@@ -5779,17 +5779,28 @@ pub(super) async fn gemini_client_terms_rejections_stop_the_account_without_a_ba
                 .unavailable_reasons
                 .contains(&UnavailableReason::BanSuspected)
         );
-        assert!(view.schedulable);
-        assert_eq!(view.unschedulable_reason, None);
-        assert!(engine.gemini_recheck_model(&terms_key).is_some());
+        view
     };
     reject(first, &sse);
-    check();
-    // A repeat past the 5-minute quarantine window, still inside the 30-minute confirm window.
+    // At the exact same ms as the authoritative `model_test` 200, inference cannot supersede
+    // `ModelTest` on equal timestamp, so it queues a recheck without marking a ban.
+    let first_view = check_not_banned();
+    assert!(first_view.schedulable, "{first_view:?}");
+    assert_eq!(first_view.unschedulable_reason, None);
+    assert!(engine.gemini_recheck_model(&terms_key).is_some());
+    // Once the clock advances past the prior `model_test` timestamp, deterministic
+    // `ClientUnsupported` on GeminiHost inference immediately quarantines the account as
+    // `client_unsupported` without a permanent ban or `ban_suspected`.
     clock.advance_ms(6 * 60_000);
     reject(second, &sse_text);
-    check();
-    assert!(engine.is_node_effectively_schedulable(&terms_key));
+    let second_view = check_not_banned();
+    assert!(!second_view.schedulable, "{second_view:?}");
+    assert_eq!(
+        second_view.unschedulable_reason.as_deref(),
+        Some("client_unsupported")
+    );
+    assert!(engine.gemini_recheck_model(&terms_key).is_none());
+    assert!(!engine.is_node_effectively_schedulable(&terms_key));
 }
 
 #[test]

@@ -1,19 +1,22 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { setPresetFlag } from '@/lib/persona-template'
-import { DEFAULT_ANTHROPIC_BRAND_CONFIG } from './anthropic-brand'
+import {
+  isPresetSectionEnabled,
+  presetFlagEnabled,
+  setPresetFlag,
+} from '@/lib/persona-template'
 import {
   compatibilityPatch,
   mergeRoutingDraftFromServer,
-  systemPromptSaveBody,
   systemPromptSaveToast,
 } from './compat-patch'
 import {
-  DEFAULT_GEMINI_WAF_CONFIG,
   cragGeminiPersonaFromCompat,
   cragGeminiSystemPlacementFromCompat,
   setCragGeminiPersona,
 } from './google-prompt'
+
+type Compat = Record<string, unknown>
 
 describe('system prompt save body', () => {
   it('resends an explicit Google preset after undo during an in-flight legacy save', () => {
@@ -34,8 +37,10 @@ describe('system prompt save body', () => {
         craggemini_persona_preset: 'official_full',
       })
       expect(
-        systemPromptSaveBody(merged, nextServer).compatibility
-          .craggemini_persona_preset
+        compatibilityPatch(
+          merged.compatibility as Compat,
+          nextServer.compatibility
+        ).compatibility.craggemini_persona_preset
       ).toBe('official_full')
     }
   })
@@ -462,126 +467,6 @@ describe('system prompt save body', () => {
     )
   })
 
-  it('includes gemini.waf_sanitizer in systemPromptSaveBody only when changed and never leaks sibling gemini fields or catalog', () => {
-    const server = {
-      compatibility: {
-        persona_preset: 'official_full',
-        craggemini_persona_preset: 'official_full',
-      },
-      gemini: {
-        pool: { strategy: 'round_robin' },
-        waf_sanitizer: { ...DEFAULT_GEMINI_WAF_CONFIG },
-      },
-      gemini_waf_catalog: { version: '1', tracks: [], rule_groups: [] },
-    }
-
-    // Unchanged WAF config -> omits gemini key completely
-    const unchanged = systemPromptSaveBody(structuredClone(server), server)
-    expect(Object.keys(unchanged)).toEqual(['compatibility'])
-    expect('gemini' in unchanged).toBe(false)
-
-    // Changed WAF switch + custom rule -> includes normalized gemini.waf_sanitizer only
-    // Legacy apply_to_google_direct: true is always normalized to false (Google direct is exempt)
-    const draft = structuredClone(server)
-    draft.gemini.waf_sanitizer = {
-      ...DEFAULT_GEMINI_WAF_CONFIG,
-      strip_ctf_policy: 'harness_only',
-      rewrite_codemode: false,
-      apply_to_google_direct: true,
-      custom_rules: [
-        {
-          id: 'waf-rule-1',
-          label: '清理伪头',
-          enabled: true,
-          scope: 'prompt',
-          pattern: 'x-custom-billing: *',
-          replacement: '',
-        },
-      ],
-    }
-    const changed = systemPromptSaveBody(draft, server)
-    expect(Object.keys(changed)).toEqual(['compatibility', 'gemini'])
-    expect(changed.gemini).toEqual({
-      waf_sanitizer: {
-        ...DEFAULT_GEMINI_WAF_CONFIG,
-        strip_ctf_policy: 'harness_only',
-        rewrite_codemode: false,
-        apply_to_google_direct: false,
-        custom_rules: [
-          {
-            id: 'waf-rule-1',
-            label: '清理伪头',
-            enabled: true,
-            scope: 'prompt',
-            pattern: 'x-custom-billing: *',
-            replacement: '',
-          },
-        ],
-      },
-    })
-    expect('pool' in (changed.gemini as Record<string, unknown>)).toBe(false)
-    expect('gemini_waf_catalog' in changed).toBe(false)
-  })
-
-  it('includes anthropic.brand_sanitizer in systemPromptSaveBody only when changed and never leaks sibling anthropic fields or catalog', () => {
-    const server = {
-      compatibility: {
-        persona_preset: 'official_full',
-      },
-      anthropic: {
-        extra_setting: 'keep-me',
-        brand_sanitizer: { ...DEFAULT_ANTHROPIC_BRAND_CONFIG },
-      },
-      anthropic_brand_catalog: { version: '1', tracks: [], rule_groups: [] },
-    }
-
-    // Unchanged brand_sanitizer -> omits anthropic key completely
-    const unchanged = systemPromptSaveBody(structuredClone(server), server)
-    expect(Object.keys(unchanged)).toEqual(['compatibility'])
-    expect('anthropic' in unchanged).toBe(false)
-
-    // Changed replacement_mode + toggle + custom rule -> includes normalized anthropic.brand_sanitizer only
-    const draft = structuredClone(server)
-    draft.anthropic.brand_sanitizer = {
-      ...DEFAULT_ANTHROPIC_BRAND_CONFIG,
-      replacement_mode: 'blank',
-      clean_open_source_models: false,
-      custom_rules: [
-        {
-          id: 'brand-rule-1',
-          label: '清理竞品',
-          enabled: true,
-          scope: 'prompt',
-          pattern: 'Powered by *',
-          replacement: 'Powered by Claude',
-        },
-      ],
-    }
-    const changed = systemPromptSaveBody(draft, server)
-    expect(Object.keys(changed)).toEqual(['compatibility', 'anthropic'])
-    expect(changed.anthropic).toEqual({
-      brand_sanitizer: {
-        ...DEFAULT_ANTHROPIC_BRAND_CONFIG,
-        replacement_mode: 'blank',
-        clean_open_source_models: false,
-        custom_rules: [
-          {
-            id: 'brand-rule-1',
-            label: '清理竞品',
-            enabled: true,
-            scope: 'prompt',
-            pattern: 'Powered by *',
-            replacement: 'Powered by Claude',
-          },
-        ],
-      },
-    })
-    expect(
-      'extra_setting' in (changed.anthropic as Record<string, unknown>)
-    ).toBe(false)
-    expect('anthropic_brand_catalog' in changed).toBe(false)
-  })
-
   it('links craggemini_persona_preset to zero when global persona_preset transitions to zero, without clobbering Google tab overrides', () => {
     // 1. Transitioning global persona_preset official_full -> zero without craggemini_persona_preset sets zero
     const linked = compatibilityPatch(
@@ -701,5 +586,62 @@ describe('system prompt save body', () => {
       craggemini_system_prompt_tag: 'server_updated_tag',
       craggemini_system_prompt: 'Unsaved local draft',
     })
+  })
+})
+
+describe('prompt page shows what the gateway does', () => {
+  const stored = {
+    persona_preset: 'official_full',
+    persona_inject: 'official_full',
+    persona_templates: {
+      official: [{ id: 'identity', type: 'text', text: 'OLD_TEMPLATE' }],
+      zero: [{ id: 'billing', type: 'text', text: '{{billing_semi}} p=<x>' }],
+    },
+    agent_standing: 'OLD_STANDING',
+    agent_standing_presets: { official_full: true },
+    agent_standing_hide_presets: { official_full: false },
+    persona_hide_presets: { zero: false },
+    persona_hides: true,
+    overlay_preset: 'official',
+    overlay_templates: {},
+    persona_standing: 'x',
+    persona_park: false,
+    zero_billing_key: 'p',
+    zero_billing_format: 'bare',
+    zero_billing_value: 'v',
+    model_env_extra: { 'claude-sonnet-5-5': 'OLD_SENTENCE' },
+    persona_timezone_presets: { custom: true },
+    persona_env_instructions_presets: { official_full: true },
+    model_env_extra_presets: { official_full: true },
+  }
+
+  it('toggling one switch changes that one value and saves nothing else', () => {
+    const draft = setPresetFlag(
+      structuredClone(stored),
+      'persona_timezone_presets',
+      'official_full',
+      false,
+      stored
+    )
+    expect(draft).toEqual({
+      ...stored,
+      persona_timezone_presets: { custom: true, official_full: false },
+    })
+    expect(compatibilityPatch(draft, stored).compatibility).toEqual({
+      persona_timezone_presets: { custom: true, official_full: false },
+      persona_preset: 'official_full',
+      persona_inject: 'official_full',
+    })
+  })
+
+  it('uses the gateway defaults for timezone, locale and guidance', () => {
+    for (const preset of ['official', 'official_full'] as const) {
+      expect(presetFlagEnabled({}, 'persona_timezone_presets', preset)).toBe(
+        true
+      )
+      expect(presetFlagEnabled({}, 'persona_locale_presets', preset)).toBe(true)
+    }
+    expect(isPresetSectionEnabled({}, 'official', 'guidance')).toBe(false)
+    expect(isPresetSectionEnabled({}, 'official_full', 'guidance')).toBe(true)
   })
 })

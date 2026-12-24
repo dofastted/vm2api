@@ -356,7 +356,8 @@ export function PoolFormTail({
           />
           <div className='space-y-1.5 sm:col-span-2'>
             <Label htmlFor='pool-form-idle-first-window'>
-              会话空闲保留窗口（秒，0–86400，所有策略生效，0 关闭）
+              会话空闲窗口（秒，0–86400，0
+              关闭）。空闲会话不占执行位；缓存优先策略下，新会话会先避开窗口内刚用过的账号
             </Label>
             <Input
               id='pool-form-idle-first-window'

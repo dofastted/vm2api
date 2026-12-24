@@ -7,7 +7,8 @@ import type {
   NotifyStatus,
 } from '@/types/panel-routing'
 import { api } from '@/lib/api'
-import type { RoutingSaveResult } from './routing-draft'
+import type { GoogleAiPlanStatusResponse } from './google-ai-plan-section'
+import type { RoutingReceipt } from './settings-model'
 
 export type ChangelogEntry = {
   version: string
@@ -34,12 +35,7 @@ export type ReleaseStatus = {
   changelog: ChangelogEntry[]
   needs_wrap_cli_sync: boolean
   db_engine?: string
-  pg_migration_required?: boolean
-  pg_only_min_version?: string
-  sqlite_last_tag?: string
   upgrade_command: string
-  migrate_pg_command?: string
-  keep_sqlite_command?: string
   check_command: string
   repo: string
   source_error?: string | null
@@ -69,7 +65,7 @@ export function routingQueryOptions() {
 }
 
 export function updatePanelRouting(body: Record<string, unknown>) {
-  return api<RoutingSaveResult>('/api/panel/routing', {
+  return api<RoutingReceipt>('/api/panel/routing', {
     method: 'PUT',
     body: JSON.stringify(body),
   })
@@ -235,7 +231,7 @@ export function runHealthProbe(
   })
 }
 
-/** `GET /api/panel/outbound-profile` → `src/lib/admin/outbound-profile.mjs`. */
+/** `GET /api/panel/outbound-profile` → `vm2-panel/src/handlers/proxies.rs`. */
 export type OutboundProfile = {
   preset: string
   cli_version: string
@@ -327,4 +323,26 @@ export function patchGeminiConfig(telemetry_enabled: boolean) {
     method: 'PATCH',
     body: JSON.stringify({ telemetry_enabled }),
   })
+}
+
+export const GOOGLE_AI_PLAN_STATUS_KEY = [
+  'panel',
+  'gemini',
+  'google-ai-plan',
+  'status',
+] as const
+
+export function googleAiPlanStatusQueryOptions() {
+  return {
+    queryKey: GOOGLE_AI_PLAN_STATUS_KEY,
+    queryFn: ({ signal }: { signal: AbortSignal }) =>
+      api<GoogleAiPlanStatusResponse>(
+        '/api/panel/gemini/google-ai-plan/status',
+        {
+          signal,
+        }
+      ),
+    retry: false,
+    staleTime: 10_000,
+  }
 }

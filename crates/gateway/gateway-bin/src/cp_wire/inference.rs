@@ -159,18 +159,24 @@ fn is_integer(x: f64) -> bool {
     x.is_finite() && x.fract() == 0.0
 }
 
-/// `kernelSlotsDiffer(configPath, health, expected)`.
-pub fn kernel_slots_differ(config: &JsValue, health: &Value, expected: f64) -> bool {
-    let live_v = match health.get("capacity") {
+/// The slot count of the running kernel.
+pub fn running_kernel_slots(health: &Value) -> Option<f64> {
+    let live = vm2_slotjobs::health::num(match health.get("capacity") {
         None | Some(Value::Null) => health.pointer("/memory/native_host/slots"),
         some => some,
-    };
-    let live = vm2_slotjobs::health::num(live_v);
-    if is_integer(live) && live > 0.0 && vm2_kernelops::health::process_up(health) {
-        return live != expected;
+    });
+    (is_integer(live) && live > 0.0 && vm2_kernelops::health::process_up(health)).then_some(live)
+}
+
+/// `kernelSlotsDiffer(configPath, health, expected)`. `own` leaves out the extra
+/// requests of returning sessions: a kernel started without them is not reloaded,
+/// the scheduler just sends it none until its next start.
+pub fn kernel_slots_differ(config: &JsValue, health: &Value, own: f64, expected: f64) -> bool {
+    if let Some(live) = running_kernel_slots(health) {
+        return live != own && live != expected;
     }
     let n = js_num(config.get("slots_per_worker"));
-    n.is_finite() && n != expected
+    n.is_finite() && n != own && n != expected
 }
 
 /// `syncKernelSlotCount(configPath, expected, requested)`: true when the file was rewritten.
@@ -251,7 +257,8 @@ fn kernel_vm(root: &Path, vm: &Value) -> Value {
         .unwrap_or_else(|| vm.clone())
 }
 
-/// `wrapSlotCount(currentVm, undefined, kernelCapacityOptions(exec, currentVm, health))`.
+/// `wrapSlotCount(currentVm, undefined, kernelCapacityOptions(exec, currentVm, health))`,
+/// without and with the extra requests of returning sessions.
 fn expected_slots(
     host: &dyn InferenceHost,
     root: &Path,
@@ -260,8 +267,23 @@ fn expected_slots(
     home: &Path,
     config: &JsValue,
     health: &Value,
-) -> f64 {
+) -> (f64, f64) {
     let js = from_serde(vm);
+    // Read the real routing file (same fallback as `kernel_config.rs` writing
+    // `kernel.json`): with an empty routing object a custom `routing.slot_capacity`
+    // would be ignored here while still shaping the written `slots_per_worker`,
+    // so `kernel_slots_differ` would keep flagging a mismatch that a reload can
+    // never fix.
+    let routing = routing_file(root, env).unwrap_or_else(JsValue::object);
+    let dp = config.get("dataplane").cloned().unwrap_or(JsValue::Null);
+    let dp_routing = if dp.truthy() {
+        JsValue::Object(jsjson::JsObject::new().with("inference", config.clone()))
+    } else {
+        JsValue::object()
+    };
+    let crag = config.get("runtime_variant").and_then(JsValue::as_str) == Some("crag-v2")
+        || dp.as_str() == Some("crag")
+        || vm2_slot::engine::resolve_kernel_dataplane(&js, &dp_routing) == Some("crag");
     let caps_health = health
         .get("capabilities")
         .filter(|c| truthy(Some(c)))
@@ -277,15 +299,6 @@ fn expected_slots(
             }
         }
         _ => {
-            let dp = config.get("dataplane").cloned().unwrap_or(JsValue::Null);
-            let routing = if dp.truthy() {
-                JsValue::Object(jsjson::JsObject::new().with("inference", config.clone()))
-            } else {
-                JsValue::object()
-            };
-            let crag = config.get("runtime_variant").and_then(JsValue::as_str) == Some("crag-v2")
-                || dp.as_str() == Some("crag")
-                || vm2_slot::engine::resolve_kernel_dataplane(&js, &routing) == Some("crag");
             manifest_caps = if crag {
                 vm2_slot::kernel_config::active_crag_manifest_for_slot(
                     &root.to_string_lossy(),
@@ -305,14 +318,7 @@ fn expected_slots(
             }
         }
     };
-    // Read the real routing file (same fallback as `kernel_config.rs` writing
-    // `kernel.json`): with an empty routing object a custom `routing.slot_capacity`
-    // would be ignored here while still shaping the written `slots_per_worker`,
-    // so `kernel_slots_differ` would keep flagging a mismatch that a reload can
-    // never fix.
-    let routing = routing_file(root, env).unwrap_or_else(JsValue::object);
-    let n = vm2_slot::capacity::effective_slot_count(&js, &routing, &opts, env);
-    vm2_slot::engine::KERNEL_NATIVE_SLOT_COUNT.min(1f64.max(n))
+    vm2_slot::capacity::kernel_slot_counts(&js, &routing, &opts, env, crag)
 }
 
 /// `readRoutingConfigFile(projectRoot)` (`KIN_ROUTING_FILE`, else `config/routing.json` with
@@ -379,10 +385,10 @@ async fn ensure_rust_kernel(
         && vm2_hostports::host::node_id(vm).is_none()
         && wrap_newer_than_kernel(&home, Some(&socket));
     let current = kernel_vm(root, vm);
-    let expected = expected_slots(host, root, env, &current, &home, &config, &existing);
+    let (own, expected) = expected_slots(host, root, env, &current, &home, &config, &existing);
     let slot_mismatch =
-        paths.config_path.is_some() && kernel_slots_differ(&config, &existing, expected);
-    let requested = if slot_mismatch
+        paths.config_path.is_some() && kernel_slots_differ(&config, &existing, own, expected);
+    let requested = if js_num(config.get("slots_per_worker")) != expected
         && config.get("runtime_variant").and_then(JsValue::as_str) == Some("crag-v2")
     {
         routing_file(root, env).map(|r| {
@@ -719,7 +725,10 @@ mod tests {
             &JsValue::object(),
             &json!({ "ok": true }),
         );
-        assert_eq!(expected, 8.0, "plan from the routing file must be honored");
+        assert_eq!(
+            expected.0, 8.0,
+            "plan from the routing file must be honored"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

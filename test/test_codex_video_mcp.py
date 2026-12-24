@@ -83,7 +83,7 @@ class VideoTests(unittest.IsolatedAsyncioTestCase):
             self.selection.open(str(self.clip))
 
     async def test_stdio_decline_and_missing_path(self):
-        docs = (SCRIPT.parents[1] / 'docs/API.md').read_text()
+        docs = (SCRIPT.parents[1] / 'docs/codex-video-mcp.md').read_text()
         start = docs.index('[mcp_servers.vm2api_video]\n')
         snippet = docs[start : docs.index('```', start)]
         config = tomllib.loads(snippet)['mcp_servers']['vm2api_video']
@@ -99,8 +99,14 @@ class VideoTests(unittest.IsolatedAsyncioTestCase):
         )
         prompts = []
 
+        beats = []
+
+        async def progress(value, total, message):
+            beats.append((value, message))
+
         async def decline(context, params) -> ElicitResult:
             prompts.append(params.message)
+            await asyncio.sleep(video.HEARTBEAT + 0.5)
             return ElicitResult(action='decline')
 
         async with (
@@ -124,12 +130,47 @@ class VideoTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(missing.isError)
             assert missing.content[0].type == 'text'
             self.assertIn('绝对路径', missing.content[0].text)
-            refused = await client.call_tool('get_metadata', {'path': str(self.clip)})
+            refused = await client.call_tool(
+                'get_metadata', {'path': str(self.clip)}, progress_callback=progress
+            )
+            self.assertEqual(beats, [(1, '正在处理视频')])
             self.assertTrue(refused.isError)
             assert refused.content[0].type == 'text'
             self.assertIn('未授权', refused.content[0].text)
             self.assertEqual(len(prompts), 1)
             self.assertIn(str(self.clip), prompts[0])
+
+    async def test_upload_follows_the_calling_codex_session(self):
+        created = []
+
+        async def serve(reader, writer):
+            head = (await reader.readuntil(b'\r\n\r\n')).decode().lower()
+            size = int(head.split('content-length:')[1].split('\r\n')[0])
+            created.append(json.loads(await reader.readexactly(size)))
+            writer.write(b'HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n')
+            await writer.drain()
+            writer.close()
+
+        gateway = await asyncio.start_server(serve, '127.0.0.1', 0)
+        self.addCleanup(gateway.close)
+        port = gateway.sockets[0].getsockname()[1]
+        (self.root / 'config.toml').write_text(
+            'model="gpt-6.3-astra"\n[model_providers.vm2api]\n'
+            f'base_url="http://127.0.0.1:{port}/v1"\nenv_key="VM2API_KEY"\n'
+        )
+        params = StdioServerParameters(
+            command=video.sys.executable,
+            args=[str(SCRIPT), str(self.clip)],
+            env={'CODEX_HOME': str(self.root), 'VM2API_KEY': 'secret-test-key'},
+        )
+        async with stdio_client(params) as pipes, ClientSession(*pipes) as client:
+            await client.initialize()
+            # A child thread shares the session of its root conversation.
+            for meta in ({'sessionId': 'root', 'threadId': 'child'}, {'threadId': 'only'}, None):
+                refused = await client.call_tool('get_metadata', {'path': str(self.clip)}, meta=meta)
+                self.assertTrue(refused.isError)
+        self.assertEqual([body.get('codex_thread_id') for body in created], ['root', 'only', None])
+        self.assertNotIn('codex_thread_id', created[2])
 
     async def test_real_webm_and_isolated_upload(self):
         webm = self.root / 'clip.webm'
@@ -170,6 +211,47 @@ class VideoTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('authorization', request.headers)
             self.assertNotIn('cookie', request.headers)
             self.assertEqual(request.headers['x-ms-version'], '2024-01-01')
+
+    async def test_dropped_uploads_and_gateway_connections_are_resent(self):
+        outcomes = [httpx.WriteError('dropped'), 503, httpx.ReadTimeout('quiet'), 201]
+        bodies, messages = [], []
+
+        def put(request):
+            bodies.append(request.content)
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return httpx.Response(outcome)
+
+        created = {'upload_url': 'https://files.oaiusercontent.com/v?sig=x'}
+        identity = video.fingerprint(self.clip.stat())
+        with (
+            self.clip.open('rb') as file,
+            patch.object(httpx.AsyncClient, '_transport_for_url', return_value=httpx.MockTransport(put)),
+            patch.object(asyncio, 'sleep', new_callable=AsyncMock),
+        ):
+            await video.upload(created, file, 'mp4', identity, messages.append)
+            self.assertEqual(bodies, [self.clip.read_bytes()] * 4)
+            self.assertEqual(messages.count('上传中断，正在重传'), 3)
+            outcomes[:] = [403]
+            with self.assertRaisesRegex(video.VideoError, '403'):
+                await video.upload(created, file, 'mp4', identity)
+        self.assertEqual(len(bodies), 5)
+
+        replies = [httpx.RemoteProtocolError('dropped'), httpx.Response(503), httpx.Response(200, json={})]
+
+        def respond(request):
+            reply = replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        with (
+            patch.object(httpx.AsyncClient, '_transport_for_url', return_value=httpx.MockTransport(respond)),
+            patch.object(asyncio, 'sleep', new_callable=AsyncMock),
+        ):
+            self.assertEqual(await self.gateway.post('files', {}), {})
+        self.assertEqual(replies, [])
 
     async def test_existing_reference_is_checked_by_gateway_without_local_upload(self):
         calls = []

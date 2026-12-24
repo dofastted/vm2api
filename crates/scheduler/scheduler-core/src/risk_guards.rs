@@ -245,9 +245,15 @@ mod tests {
     #[test]
     fn dynamic_watermark_shrinks_high_concurrency_keys_under_pressure() {
         // Healthy pool with plenty of nodes and low inflight -> no shrink.
-        assert_eq!(compute_dynamic_key_concurrency_cap(128, 10, 10, 5, 3, 4), None);
+        assert_eq!(
+            compute_dynamic_key_concurrency_cap(128, 10, 10, 5, 3, 4),
+            None
+        );
         // Empty pool (no members configured) -> no shrink (leave test/non-Claude paths alone).
-        assert_eq!(compute_dynamic_key_concurrency_cap(128, 0, 0, 0, 3, 4), None);
+        assert_eq!(
+            compute_dynamic_key_concurrency_cap(128, 0, 0, 0, 3, 4),
+            None
+        );
         // Low active count (2 < 4) -> shrinks key from 128 to 2 * 3 = 6.
         assert_eq!(
             compute_dynamic_key_concurrency_cap(128, 10, 2, 1, 3, 4),

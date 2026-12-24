@@ -6,10 +6,7 @@ use axum::routing::post;
 use bytes::Bytes;
 use compact_str::CompactString;
 use futures_util::stream;
-use gateway_bin::{
-    DataplaneMode, DataplanePlatforms, GatewayHttpState, GatewayRole, HandoverCoordinator,
-    build_gateway_router,
-};
+use gateway_bin::{GatewayHttpState, GatewayRole, HandoverCoordinator, build_gateway_router};
 use gateway_store::{AuthStore, FleetSnapshotStore, LogSink};
 use http_body_util::BodyExt;
 use scheduler_core::{EngineOptions, SchedulerEngine};
@@ -323,15 +320,7 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
         observability: None,
     };
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let app = build_gateway_router(
-        GatewayHttpState::new(
-            Arc::clone(&handover),
-            DataplaneMode::Anthropic,
-            "127.0.0.1:1",
-            Some(dp),
-        )
-        .with_dataplane_platforms(DataplanePlatforms::all()),
-    );
+    let app = build_gateway_router(GatewayHttpState::new(Arc::clone(&handover), Some(dp)));
 
     let msg_body = || {
         Bytes::from_static(
@@ -918,15 +907,7 @@ pub(crate) async fn unified_native_anthropic_nonstream_stalled_billing_stages_ov
         observability: None,
     };
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let app = build_gateway_router(
-        GatewayHttpState::new(
-            Arc::clone(&handover),
-            DataplaneMode::Anthropic,
-            "127.0.0.1:1",
-            Some(dp),
-        )
-        .with_dataplane_platforms(DataplanePlatforms::all()),
-    );
+    let app = build_gateway_router(GatewayHttpState::new(Arc::clone(&handover), Some(dp)));
 
     let req1 = Request::post("/v1/messages")
         .header("x-api-key", "sk-unified-capped")
@@ -1179,15 +1160,10 @@ pub(crate) async fn unified_unauth_and_non_master_pin_header_capped_at_55s_while
         direct_dialer: Arc::new(ClusterDirectDialer::default()),
         observability: None,
     };
-    let app = build_gateway_router(
-        GatewayHttpState::new(
-            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-            DataplaneMode::Anthropic,
-            "127.0.0.1:1",
-            Some(dp),
-        )
-        .with_dataplane_platforms(DataplanePlatforms::all()),
-    );
+    let app = build_gateway_router(GatewayHttpState::new(
+        Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+        Some(dp),
+    ));
 
     let msg_bytes = Bytes::from_static(
         br#"{"model":"claude-sonnet-4-6","stream":false,"max_tokens":32,"messages":[{"role":"user","content":"pin"}]}"#,
@@ -1588,15 +1564,7 @@ pub(crate) async fn unified_auth_rpm_timeout_rolls_back_late_commit_and_holds_ha
         observability: None,
     };
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let app = build_gateway_router(
-        GatewayHttpState::new(
-            Arc::clone(&handover),
-            DataplaneMode::Anthropic,
-            "127.0.0.1:1",
-            Some(dp),
-        )
-        .with_dataplane_platforms(DataplanePlatforms::all()),
-    );
+    let app = build_gateway_router(GatewayHttpState::new(Arc::clone(&handover), Some(dp)));
 
     let t0 = Instant::now();
     let resp = app
@@ -1844,15 +1812,7 @@ pub(crate) async fn unified_auth_rpm_handler_drop_rolls_back_late_commit_and_hol
         observability: None,
     };
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let app = build_gateway_router(
-        GatewayHttpState::new(
-            Arc::clone(&handover),
-            DataplaneMode::Anthropic,
-            "127.0.0.1:1",
-            Some(dp),
-        )
-        .with_dataplane_platforms(DataplanePlatforms::all()),
-    );
+    let app = build_gateway_router(GatewayHttpState::new(Arc::clone(&handover), Some(dp)));
 
     let mut req_fut = Box::pin(app.oneshot(
         Request::post("/v1/messages")
@@ -2179,15 +2139,10 @@ pub(crate) async fn unified_conc_timeout_mid_user_slot_does_not_leak_key_concurr
         direct_dialer: Arc::new(ClusterDirectDialer::default()),
         observability: None,
     };
-    let app = build_gateway_router(
-        GatewayHttpState::new(
-            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-            DataplaneMode::Anthropic,
-            "127.0.0.1:1",
-            Some(dp),
-        )
-        .with_dataplane_platforms(DataplanePlatforms::all()),
-    );
+    let app = build_gateway_router(GatewayHttpState::new(
+        Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+        Some(dp),
+    ));
 
     let req1 = Request::post("/v1/messages")
         .header("x-api-key", "sk-conc-cancel")
