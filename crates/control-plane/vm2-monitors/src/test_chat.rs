@@ -2597,7 +2597,8 @@ mod tests {
         };
 
         let sid = "audio-probe-vm-cx1-test-uuid";
-        let audio_blocks = vec![crate::openai_degraded::audio_probe_content_block()];
+        let audio_blocks =
+            vec![json!({"type": "input_audio", "audio_url": "data:audio/wav;base64,UklGRg=="})];
         let headers = [("x-session-id", sid), ("session-id", sid)];
         let timeout_val = json!(45_000);
 

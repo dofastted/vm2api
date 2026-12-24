@@ -256,6 +256,13 @@ impl RoutingRuntime {
         config::fill_effective_settings(data, effective, self.max_body_bytes);
         data["routing_version"] = json!(snapshot.as_ref().map(|s| s.version));
         data["vendors"] = loaded.cloned().unwrap_or(Value::Null);
+        // Only the retention keys, with defaults filled the way cleanup reads them.
+        let evidence = crate::p5::EvidenceStore::normalize_evidence_config(&doc["evidence"], None);
+        data["evidence"] = validate::EVIDENCE_RETENTION
+            .iter()
+            .map(|&(key, ..)| (key.to_owned(), evidence[key].clone()))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
         for name in vendors::NAMES {
             let policy = &data["vendors"][name]["redaction"];
             let enabled = policy["enabled"] == true;
@@ -479,6 +486,7 @@ impl RoutingRuntime {
             validate::anthropic(&body)?;
             validate::quota(&body, prop(Some(&cur), "quota"))?;
             validate::logging(&body, prop(Some(&cur), "logging"))?;
+            validate::evidence(&body)?;
             validate::redaction(&body)?;
             Ok(())
         })();
@@ -607,6 +615,7 @@ impl RoutingRuntime {
         validate::anthropic(body)?;
         validate::quota(body, prop(c, "quota"))?;
         validate::logging(body, prop(c, "logging"))?;
+        validate::evidence(body)?;
         if let Some(compat) = prop(b, "compatibility").filter(|v| truthy(Some(v))) {
             let p = validate::craggemini_inbound(compat);
             if !p.is_empty() {
@@ -951,6 +960,19 @@ impl RoutingRuntime {
                 "logging".into(),
                 Value::Object(config::normalize_logging_config(&Value::Object(m))),
             );
+        }
+        if let Some(patch) = prop(b, "evidence").and_then(|v| plain_object(Some(v))) {
+            let mut block = spread(draft.get("evidence"));
+            let mut changed = false;
+            for (key, ..) in validate::EVIDENCE_RETENTION {
+                if let Some(v) = patch.get(key) {
+                    set(&mut block, key, v.clone());
+                    changed = true;
+                }
+            }
+            if changed {
+                draft.insert("evidence".into(), Value::Object(block));
+            }
         }
         let touches_redaction = next_redaction.is_some();
         if let Some(r) = next_redaction {
@@ -1514,6 +1536,53 @@ mod tests {
             .await
             .unwrap();
         assert!(reloaded.view().await["data"]["logging"]["debug_body_chars"].is_null());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn evidence_retention_round_trips_and_rejects_values_cleanup_would_skip() {
+        let path = std::env::temp_dir().join(format!("vm2-evidence-{}.json", std::process::id()));
+        let rt = RoutingRuntime::new(
+            path.clone(),
+            json!({"evidence":{"pin_days":45}}),
+            Arc::new(NoRoutingHooks),
+        );
+        assert_eq!(
+            rt.view().await["data"]["evidence"],
+            json!({"refusal_retain_days":30,"snapshot_retain_days":7,"max_total_mb":10240})
+        );
+        let want = json!({"refusal_retain_days":90,"snapshot_retain_days":7,"max_total_mb":2048});
+        let saved = rt
+            .put(json!({"evidence":{"refusal_retain_days":90,"max_total_mb":2048,"enabled":false}}))
+            .await
+            .unwrap();
+        assert_eq!(saved["evidence"], want);
+        let reloaded = RoutingRuntime::load(path.clone(), Arc::new(NoRoutingHooks)).unwrap();
+        assert_eq!(reloaded.view().await["data"]["evidence"], want);
+        assert_eq!(
+            reloaded.current()["evidence"],
+            json!({"pin_days":45,"refusal_retain_days":90,"max_total_mb":2048})
+        );
+
+        let stored = std::fs::read(&path).unwrap();
+        for invalid in [
+            json!(false),
+            json!({"refusal_retain_days":0}),
+            json!({"refusal_retain_days":366}),
+            json!({"snapshot_retain_days":31}),
+            json!({"snapshot_retain_days":3.5}),
+            json!({"max_total_mb":63}),
+            json!({"max_total_mb":1_048_577}),
+            json!({"max_total_mb":"2048"}),
+        ] {
+            let err = reloaded
+                .put(json!({ "evidence": invalid }))
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, 400, "{invalid}");
+            assert_eq!(err.body["error"]["code"], "invalid_evidence_config");
+            assert_eq!(std::fs::read(&path).unwrap(), stored);
+        }
         std::fs::remove_file(path).unwrap();
     }
 

@@ -7,6 +7,7 @@ use axum::http::Uri;
 use axum::http::header::{self, HeaderValue};
 use axum::response::Response;
 use compact_str::CompactString;
+use futures_util::{FutureExt, future::BoxFuture};
 use gateway_ir::WireProtocol;
 use gateway_proto::StrictOfficialUserId;
 use gateway_store::{
@@ -386,12 +387,14 @@ pub(crate) async fn rollback_rpm_bounded(
 }
 
 type AdmissionResult = Result<(RpmCheckResult, Option<ConcurrencyPermit>), StoreError>;
+type AdmissionTask = BoxFuture<'static, std::thread::Result<(AdmissionResult, Instant)>>;
 
 struct PendingRpmChargeGuard {
     handover: Arc<HandoverCoordinator>,
     auth_store: Arc<dyn AuthStore>,
     key_id: CompactString,
-    task: Option<tokio::task::JoinHandle<(AdmissionResult, Instant)>>,
+    task: Option<AdmissionTask>,
+    runtime: tokio::runtime::Handle,
 }
 
 impl PendingRpmChargeGuard {
@@ -408,21 +411,19 @@ impl Drop for PendingRpmChargeGuard {
         let inflight = self.handover.track_request();
         let auth_store = Arc::clone(&self.auth_store);
         let key_id = self.key_id.clone();
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move {
-                let _inflight = inflight;
-                if let Ok((Ok((res, permit)), _)) = task.await {
-                    drop(permit);
-                    if let Some(reservation) = res.reservation_for_rollback() {
-                        auth_store
-                            .rollback_rpm_reservation(key_id.as_str(), reservation)
-                            .await;
-                    }
+        // Cancellation transfers the already-polled future, never a fresh
+        // admission. Keep the handover guard until rollback has finished.
+        self.runtime.spawn(async move {
+            let _inflight = inflight;
+            if let Ok((Ok((res, permit)), _)) = task.await {
+                drop(permit);
+                if let Some(reservation) = res.reservation_for_rollback() {
+                    auth_store
+                        .rollback_rpm_reservation(key_id.as_str(), reservation)
+                        .await;
                 }
-            });
-        } else {
-            drop(task);
-        }
+            }
+        });
     }
 }
 
@@ -687,7 +688,9 @@ pub(super) async fn authenticate_and_gate_quota_inner(
                 let key_id = api_key.id.clone();
                 let ordinary = ingress.map(|id| (api_key.clone(), id.to_owned()));
                 let submitted = Instant::now();
-                let rpm_task = tokio::spawn(async move {
+                // Drive Redis in the ingress task. Only cancellation needs a
+                // separate drain task, so success has no spawn/join queue.
+                let rpm_task = std::panic::AssertUnwindSafe(async move {
                     let result = if let Some((key, request_id)) = ordinary {
                         tracing::debug!(target:"gateway_dispatch::admission_task", %request_id,
                             spawn_us=submitted.elapsed().as_micros() as u64);
@@ -699,8 +702,11 @@ pub(super) async fn authenticate_and_gate_quota_inner(
                             .map(|rpm| (rpm, None))
                     };
                     (result, Instant::now())
-                });
+                })
+                .catch_unwind()
+                .boxed();
                 let mut rpm_guard = PendingRpmChargeGuard {
+                    runtime: tokio::runtime::Handle::current(),
                     handover: Arc::clone(handover),
                     auth_store: Arc::clone(&dp.auth_store),
                     key_id: api_key.id.clone(),
@@ -723,9 +729,9 @@ pub(super) async fn authenticate_and_gate_quota_inner(
                             rpm
                         })
                     }
-                    Ok(Err(join_err)) => {
+                    Ok(Err(_)) => {
                         rpm_guard.disarm();
-                        warn!(error = %join_err, "AuthStore RPM check task failed");
+                        warn!("AuthStore RPM check panicked");
                         return Err(localized_error_response(
                             proto,
                             503,
@@ -799,6 +805,10 @@ pub(super) async fn authenticate_and_gate_quota_inner(
                 return Err(resp);
             }
             Err(e) => {
+                // Unconfirmed admission already did its bounded slot wait.
+                if let Some(resp) = concurrency_refusal(proto, &e) {
+                    return Err(resp);
+                }
                 warn!(error = %e, "AuthStore RPM check error");
                 return Err(localized_error_response(
                     proto,
@@ -811,6 +821,25 @@ pub(super) async fn authenticate_and_gate_quota_inner(
     }
 
     Ok((api_key, rpm_reservation, ingress_permit))
+}
+
+/// The 429 for a full key or user scope. Any other store error is not a refusal.
+fn concurrency_refusal(proto: WireProtocol, err: &StoreError) -> Option<Response> {
+    let (code, message) = match err {
+        StoreError::ConcurrencyLimitExceeded { max, .. } => (
+            "concurrency_limit_exceeded",
+            format!("API key max concurrency ({max}) exceeded"),
+        ),
+        StoreError::UserConcurrencyLimitExceeded { max, .. } => (
+            "user_concurrency_limit",
+            format!("User max concurrency ({max}) exceeded"),
+        ),
+        _ => return None,
+    };
+    let mut resp = localized_error_response(proto, 429, code, message);
+    resp.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    Some(resp)
 }
 
 pub(crate) async fn acquire_key_and_user_conc_or_429(
@@ -831,37 +860,16 @@ pub(crate) async fn acquire_key_and_user_conc_or_429(
             .await
         {
             Ok(permit) => return Ok(permit),
-            Err(StoreError::ConcurrencyLimitExceeded { max, .. }) => {
-                if tokio::time::Instant::now() < deadline {
-                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                    continue;
-                }
-                let mut resp = localized_error_response(
-                    proto,
-                    429,
-                    "concurrency_limit_exceeded",
-                    format!("API key max concurrency ({max}) exceeded"),
-                );
-                resp.headers_mut()
-                    .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-                return Err(resp);
-            }
-            Err(StoreError::UserConcurrencyLimitExceeded { max, .. }) => {
-                if tokio::time::Instant::now() < deadline {
-                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                    continue;
-                }
-                let mut resp = localized_error_response(
-                    proto,
-                    429,
-                    "user_concurrency_limit",
-                    format!("User max concurrency ({max}) exceeded"),
-                );
-                resp.headers_mut()
-                    .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-                return Err(resp);
+            Err(
+                StoreError::ConcurrencyLimitExceeded { .. }
+                | StoreError::UserConcurrencyLimitExceeded { .. },
+            ) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
             Err(e) => {
+                if let Some(resp) = concurrency_refusal(proto, &e) {
+                    return Err(resp);
+                }
                 warn!(error = %e, "AuthStore concurrency check error");
                 return Err(localized_error_response(
                     proto,
@@ -889,4 +897,28 @@ pub(crate) fn is_model_allowed_by_key(allowed_models: &[CompactString], requeste
             false
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_full_scope_is_a_concurrency_refusal() {
+        let key = StoreError::ConcurrencyLimitExceeded {
+            key_id: "a".into(),
+            max: 1,
+        };
+        let user = StoreError::UserConcurrencyLimitExceeded {
+            user_id: "u".into(),
+            max: 1,
+        };
+        for full in [key, user] {
+            let resp = concurrency_refusal(WireProtocol::OpenAiChat, &full).unwrap();
+            assert_eq!(resp.status().as_u16(), 429);
+            assert_eq!(resp.headers()[header::RETRY_AFTER], "1");
+        }
+        let outage = StoreError::Redis("down".into());
+        assert!(concurrency_refusal(WireProtocol::OpenAiChat, &outage).is_none());
+    }
 }

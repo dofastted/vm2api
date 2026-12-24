@@ -2,6 +2,7 @@
 //! `request_log_debug` record assembly aligned with Node's
 //! `src/lib/admin/request-log.mjs` and `src/lib/core/security.mjs`.
 
+use crate::codex_degraded::{is_openai_degraded_audio_probe, redact_probe_audio};
 use gateway_proto::CapturedSseResponse;
 use gateway_store::{RequestDebugRow, RoutingSnapshot, UsageLogRow};
 use http::HeaderMap;
@@ -827,7 +828,11 @@ pub fn build_request_debug_row(
     let redacted_in_headers = redact_header_map(input.inbound_headers);
     record.insert("headers".to_owned(), Value::Object(redacted_in_headers));
 
-    if let Some(in_body) = input.inbound_body {
+    let is_probe = is_openai_degraded_audio_probe(input.inbound_headers, None);
+    let without_audio = |body: &Value| is_probe.then(|| redact_probe_audio(body));
+    let probe_inbound = input.inbound_body.and_then(&without_audio);
+
+    if let Some(in_body) = probe_inbound.as_ref().or(input.inbound_body) {
         record.insert("inbound_summary".to_owned(), summarize_body(in_body));
         record.insert(
             "request_body_snapshot".to_owned(),
@@ -909,6 +914,7 @@ pub fn build_request_debug_row(
             }
 
             if let Some(out_body) = outbound.body {
+                let out_body = without_audio(&out_body).unwrap_or(out_body);
                 let (clamped_out, truncated) =
                     clamp_debug_body(&out_body, input.log_cfg.max_debug_body_chars);
                 record.insert("outbound_body".to_owned(), clamped_out);
@@ -971,6 +977,40 @@ mod tests {
             loaded_at_ms: 0,
             raw,
         }
+    }
+
+    #[test]
+    fn audio_probe_clips_never_reach_the_request_log() {
+        let body = json!({"input": [{"content": [
+            {"type": "input_audio", "audio_url": "data:audio/wav;base64,UklGRsecretclip"}
+        ]}]});
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-session-id",
+            HeaderValue::from_static("audio-probe-vm-1-x"),
+        );
+        let log_cfg = resolve_request_log_with_env(
+            &routing_with_mode(Some("debug"), 1),
+            &headers,
+            None,
+            None,
+        );
+        let row = build_request_debug_row(
+            &UsageLogRow::default(),
+            DebugRecordInput {
+                log_cfg,
+                inbound_headers: &headers,
+                inbound_body: Some(&body),
+                outbound: Some(DebugOutboundCapture {
+                    body: Some(body.clone()),
+                    ..Default::default()
+                }),
+                response: None,
+                hop_meta: None,
+            },
+        );
+        assert!(row.record_json.contains("[audio "));
+        assert!(!row.record_json.contains("UklGR"), "{}", row.record_json);
     }
 
     #[test]

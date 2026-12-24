@@ -64,16 +64,98 @@ fn digest(value: &impl serde::Serialize) -> Option<DigestKey> {
     Some(hash.finalize().into())
 }
 
-fn prefix(body: &Value, messages: &[Value]) -> Option<DigestKey> {
-    digest(&(
-        body.get("tools"),
-        body.get("system"),
-        body.get("tool_choice"),
-        body.get("thinking"),
-        body.get("output_config"),
-        body.get("cache_control"),
-        messages,
-    ))
+// Plain, unescaped UTF-8 strings have exactly the same bytes in compact
+// JSON. Reject a whole block on any control, quote or backslash. The
+// high-bit mask keeps non-ASCII bytes from borrowing across lanes.
+fn plain_json_text(bytes: &[u8]) -> bool {
+    const ONE: u128 = u128::from_le_bytes([1; 16]);
+    const HIGH: u128 = ONE * 128;
+    let (words, tail) = bytes.as_chunks::<16>();
+    for word in words {
+        let v = u128::from_le_bytes(*word);
+        let low = v & !HIGH;
+        let below_space = !(low + ONE * 96);
+        let quote = !((low ^ (ONE * 34)) + ONE * 127);
+        let slash = !((low ^ (ONE * 92)) + ONE * 127);
+        if (below_space | quote | slash) & !v & HIGH != 0 {
+            return false;
+        }
+    }
+    !tail.iter().any(|b| matches!(*b, 0..=31 | 34 | 92))
+}
+
+fn hash_message(hash: &mut Sha256, value: &Value, depth: u8) -> Option<()> {
+    // Inspect only the shallow message/content/text layers. Delegate
+    // escaping, numbers and arbitrary nested tool payloads to serde_json.
+    match value {
+        Value::String(s) if s.len() >= 1024 && plain_json_text(s.as_bytes()) => {
+            hash.update(b"\"");
+            hash.update(s.as_bytes());
+            hash.update(b"\"");
+        }
+        Value::Object(map) if depth < 3 => {
+            hash.update(b"{");
+            for (i, (k, v)) in map.iter().enumerate() {
+                if i != 0 {
+                    hash.update(b",");
+                }
+                serde_json::to_writer(&mut *hash, k).ok()?;
+                hash.update(b":");
+                hash_message(hash, v, depth + 1)?;
+            }
+            hash.update(b"}");
+        }
+        Value::Array(items) if depth < 3 => {
+            hash.update(b"[");
+            for (i, v) in items.iter().enumerate() {
+                if i != 0 {
+                    hash.update(b",");
+                }
+                hash_message(hash, v, depth + 1)?;
+            }
+            hash.update(b"]");
+        }
+        _ => serde_json::to_writer(hash, value).ok()?,
+    }
+    Some(())
+}
+
+// Preserve the compact JSON tuple byte for byte. A growing conversation
+// needs two prefix proofs, but only one serialization of its shared history.
+fn prefixes(
+    body: &Value,
+    messages: &[Value],
+    prior: Option<usize>,
+) -> Option<(DigestKey, Option<DigestKey>)> {
+    let mut hash = Sha256::new();
+    hash.update(b"[");
+    for name in [
+        "tools",
+        "system",
+        "tool_choice",
+        "thinking",
+        "output_config",
+        "cache_control",
+    ] {
+        serde_json::to_writer(&mut hash, &body.get(name)).ok()?;
+        hash.update(b",");
+    }
+    hash.update(b"[");
+    let close = |mut state: Sha256| -> DigestKey {
+        state.update(b"]]");
+        state.finalize().into()
+    };
+    let mut previous = None;
+    for (i, message) in messages.iter().enumerate() {
+        if prior == Some(i) {
+            previous = Some(close(hash.clone()));
+        }
+        if i != 0 {
+            hash.update(b",");
+        }
+        hash_message(&mut hash, message, 0)?;
+    }
+    Some((close(hash), previous))
 }
 
 /// Mirrors `effective_api_direct_cache_ttl`'s request scan: a `ttl: "1h"`
@@ -128,8 +210,13 @@ impl QuotaTurn {
         }
         let scope = digest(scope)?;
         // Recount the prior final message: clients can move its cache marker.
-        let current = prefix(body, &messages[..count])?;
+        let prior = store
+            .get(&scope)
+            .and_then(|entry| entry.hit.map(|hit| hit.0));
+        let (current, previous) = prefixes(body, &messages[..count], prior)?;
         let ttl_ms = request_cache_ttl_ms(body, &messages[..count]);
+        // Re-read the watermark after hashing. A newer miss wins even if
+        // the entry observed before serialization was a verified hit.
         let read = store.get(&scope).and_then(|entry| {
             let (n, expected, mut read) = entry.hit?;
             if n > count || now_ms < entry.started_ms || now_ms >= read.expires_at_ms {
@@ -137,8 +224,10 @@ impl QuotaTurn {
             }
             let actual = if n == count {
                 current
+            } else if prior == Some(n) {
+                previous?
             } else {
-                prefix(body, &messages[..n])?
+                prefixes(body, &messages[..n], None)?.0
             };
             if expected != actual {
                 return None;
@@ -227,6 +316,48 @@ impl PendingRead {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn message_hash_preserves_serde_bytes_across_lanes_and_nested_tools() {
+        for i in 0..34 {
+            for b in 0..=255u8 {
+                let mut bytes = [b'a'; 36];
+                bytes[i] = b;
+                assert_eq!(plain_json_text(&bytes), !matches!(b, 0..=31 | 34 | 92));
+            }
+        }
+        for suffix in ["\t", "\n", "\\", "\"", "\0", "😀", "中文", "!"] {
+            let value = json!({"role":"user","content":[{"type":"text","text":format!("{}{suffix}", "ab中".repeat(1024))},{"tool":{"args":[1,null,true,1.25]}}]});
+            let mut hash = Sha256::new();
+            hash_message(&mut hash, &value, 0).unwrap();
+            assert_eq!(DigestKey::from(hash.finalize()), digest(&value).unwrap());
+        }
+    }
+
+    #[test]
+    fn growing_prefix_matches_independent_json_tuple_proofs() {
+        let body = json!({"system":["中文", "a\nb"], "tool_choice":null,
+            "tools":[{"name":"x"}], "messages":[{"content":"a".repeat(400_000)},
+                {"content":"[\\\"]"}, {"content":[{"id":"tool"}]}]});
+        let messages = body["messages"].as_array().unwrap();
+        let original = |n: usize| {
+            digest(&(
+                body.get("tools"),
+                body.get("system"),
+                body.get("tool_choice"),
+                body.get("thinking"),
+                body.get("output_config"),
+                body.get("cache_control"),
+                &messages[..n],
+            ))
+            .unwrap()
+        };
+        for n in 0..messages.len() {
+            let (current, earlier) = prefixes(&body, messages, Some(n)).unwrap();
+            assert_eq!(current, original(messages.len()));
+            assert_eq!(earlier, Some(original(n)));
+        }
+    }
 
     #[test]
     fn interrupted_turn_preserves_only_the_last_verified_prefix_until_expiry() {

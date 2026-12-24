@@ -14,6 +14,9 @@ const CONC_ACTIVE_INDEX_KEY: &str = "conc:active:scopes";
 const RPM_KEY_PREFIX: &str = "rpm:";
 const WIN_SEC: u64 = 60;
 const MAX_LOCAL_RPM_ENTRIES: usize = 16_384;
+// Same bounds as the gateway's wait in `acquire_key_and_user_conc_or_429`.
+const LOCAL_SLOT_WAIT: Duration = Duration::from_millis(3_000);
+const LOCAL_SLOT_POLL: Duration = Duration::from_millis(25);
 
 // Keep the first release independent of the retry budget, even during recovery.
 static SLOT_RELEASE_RETRIES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(512);
@@ -49,7 +52,7 @@ pub(super) async fn release_redis_slot<F: Future<Output = redis::RedisResult<i32
     }
 }
 
-struct ScopeSlotGuard(Option<Box<dyn FnOnce() + Send>>);
+pub(super) struct ScopeSlotGuard(Option<Box<dyn FnOnce() + Send>>);
 
 impl ScopeSlotGuard {
     fn new(cb: Box<dyn FnOnce() + Send>) -> Self {
@@ -159,6 +162,52 @@ impl GatewayAuthStore {
             }
         }
 
+        self.acquire_local_scope_slot(scope, token, max)
+    }
+
+    /// Hold every scope locally under the caller's token, or none of them.
+    /// Redis is never asked, so this cannot put another token there. A full
+    /// scope gets the same bounded wait as ordinary admission, then its index.
+    pub(super) async fn acquire_local_scopes(
+        &self,
+        scopes: &[String],
+        limits: [u32; 2],
+        token: &str,
+    ) -> Result<Vec<ScopeSlotGuard>, usize> {
+        let deadline = tokio::time::Instant::now() + LOCAL_SLOT_WAIT;
+        loop {
+            match self.try_local_scopes(scopes, limits, token) {
+                Err(_) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(LOCAL_SLOT_POLL).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    pub(super) fn try_local_scopes(
+        &self,
+        scopes: &[String],
+        limits: [u32; 2],
+        token: &str,
+    ) -> Result<Vec<ScopeSlotGuard>, usize> {
+        let mut held = Vec::with_capacity(scopes.len());
+        for (i, (scope, max)) in scopes.iter().zip(limits).enumerate() {
+            // An early return drops the scopes already held.
+            let release = self
+                .acquire_local_scope_slot(scope, token, max)
+                .map_err(|()| i)?;
+            held.push(ScopeSlotGuard::new(release));
+        }
+        Ok(held)
+    }
+
+    fn acquire_local_scope_slot(
+        &self,
+        scope: &str,
+        token: &str,
+        max: u32,
+    ) -> Result<Box<dyn FnOnce() + Send>, ()> {
         let now = Instant::now();
         let expires = now + Duration::from_secs(self.slot_ttl_sec);
         let mut entry = self.local_slots.entry(scope.to_string()).or_default();
@@ -310,7 +359,7 @@ impl GatewayAuthStore {
         rolled.is_some()
     }
 
-    fn rollback_local_rpm_bucket(&self, key_id: &str, bucket: u64) {
+    pub(super) fn rollback_local_rpm_bucket(&self, key_id: &str, bucket: u64) {
         let local_key = format!("key:{key_id}:{bucket}");
         if let Some(mut entry) = self.local_rpm.get_mut(&local_key) {
             entry.0 = entry.0.saturating_sub(1);
