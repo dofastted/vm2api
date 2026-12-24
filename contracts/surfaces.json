@@ -25,7 +25,6 @@
    "vm2-store"
   ],
   "retained_python_runtime": [
-   "scripts/codex-kernel-owner.py",
    "scripts/fetch-default-gemini.py",
    "scripts/gemini-host.py",
    "scripts/gemini-maintenance.py",
