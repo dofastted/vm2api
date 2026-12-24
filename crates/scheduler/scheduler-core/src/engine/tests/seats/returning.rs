@@ -1,5 +1,6 @@
 use super::*;
 use scheduler_proto::AcquireResponse;
+use std::time::{Duration, Instant};
 
 /// Every vendor. OpenAI also with a conversation window as large as the limit, and with
 /// one that fills while this many more requests could still run.
@@ -467,4 +468,44 @@ async fn a_full_conversation_window_lets_returning_sessions_in_and_new_ones_out(
     let lease = start(&engine, ask("later", "later")).await;
     assert_eq!(lease.selected_node.node_id, "A");
     assert_eq!(running(&engine), [8, 1]);
+}
+
+#[tokio::test]
+async fn a_waking_node_runs_one_request_even_for_returning_sessions() {
+    let now = 1_800_000_000_000;
+    let clock = Arc::new(crate::ManualClock::new(now));
+    let engine = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        clock.clone(),
+    ));
+    let kind = NodeType::ClaudeVm;
+    let mut cfg = accounts(kind, 4, 1);
+    cfg.config_snapshot.pools[0].queue_wait_ms = 5_000;
+    cfg.config_snapshot.nodes.remove(1);
+    cfg.config_snapshot.pools[0].members.remove(1);
+    boot(&engine, cfg);
+    turn(&engine, ask(kind, "old", "seed"), ReleaseOutcome::Ok).await;
+
+    // Idle long enough to be woken with one request at a time.
+    clock.advance_ms(crate::risk_guards::COLD_NODE_IDLE_THRESHOLD_MS + 1);
+    assert_eq!(engine.arm_cold_node_canaries(clock.current_ms(), 0, 0), 1);
+    let limit = || engine.live_snapshot().nodes[0].effective_max_concurrency;
+    assert_eq!(limit(), 1);
+    let probe = start(&engine, ask(kind, "new", "probe")).await;
+    assert!(engine.acquire(ask(kind, "old", "back")).await.is_err());
+    // A request that may queue waits for the probe instead of failing.
+    let waiter = tokio::spawn({
+        let engine = engine.clone();
+        let mut req = ask(kind, "next", "queued");
+        req.no_queue = false;
+        async move { engine.acquire(req).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!waiter.is_finished());
+    finish(&engine, &probe, ReleaseOutcome::Aborted);
+    let queued = waiter.await.unwrap().unwrap();
+    finish(&engine, &queued, ReleaseOutcome::Aborted);
+
+    clock.advance_ms(crate::risk_guards::COLD_NODE_CANARY_DURATION_MS);
+    assert_eq!(limit(), 4);
 }

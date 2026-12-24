@@ -836,6 +836,8 @@ impl NodeMutable {
             || self.quota_7d_fallback_expires_at_ms.is_some()
             || self.quota_fable_7d_fallback_expires_at_ms.is_some()
             || self.openai_degraded_restricted
+            // The canary limit depends on the clock, which the packed word cannot hold.
+            || self.canary_until_ms != 0
         {
             f |= FLAG_COLD_INSPECT;
         }
@@ -1708,6 +1710,19 @@ impl NodeMutable {
             })
     }
 
+    /// A waking node runs one request at a time, returning sessions included.
+    pub fn usable_overflow_at(
+        &self,
+        node: &scheduler_proto::BackendNodeConfig,
+        now_ms: u64,
+    ) -> u32 {
+        if self.canary_until_ms > now_ms {
+            0
+        } else {
+            self.usable_overflow(node)
+        }
+    }
+
     /// Why `usable_overflow` is below the configured number.
     pub fn overflow_limit(
         &self,
@@ -1899,7 +1914,7 @@ impl NodeMutable {
     ) -> NodeMetricsSnapshot {
         NodeMetricsSnapshot {
             in_flight: self.effective_in_flight(),
-            max_concurrency: self.effective_max_concurrency(cap),
+            max_concurrency: self.effective_max_concurrency_at(cap, now_ms),
             account_in_flight: 0,
             account_max_concurrency: 0,
             active_sessions: self.online_root_count(),
