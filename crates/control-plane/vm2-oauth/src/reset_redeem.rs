@@ -420,7 +420,6 @@ fn read_state(file: &Path) -> Option<Value> {
 fn write_state(file: &Path, state: &Value) -> std::io::Result<()> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
-        let _ = std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700));
     }
     let text = js::stringify_pretty(state);
     crate::credfile::atomic_write(file, format!("{text}\n").as_bytes(), 0o600)
@@ -839,4 +838,27 @@ async fn redeem_org_leased(
         }
     }
     with_ok(public_outcome(&claimed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// The state file sits in the shared `data` directory, which other users have to read.
+    #[test]
+    fn write_state_leaves_the_parent_directory_mode_alone() {
+        let root = std::env::temp_dir().join(format!("vm2-reset-state-{}", std::process::id()));
+        let dir = root.join("data");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let file = dir.join("state.json");
+
+        write_state(&file, &json!({ "operations": {}, "fences": {} })).unwrap();
+
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let got = (mode(&dir), mode(&file));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(got, (0o755, 0o600));
+    }
 }
