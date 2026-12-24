@@ -215,6 +215,20 @@ async fn an_egress_helper_that_fails_to_switch_fails_the_refresh_by_name() {
 }
 
 #[tokio::test]
+async fn a_lost_egress_answer_keeps_the_slot_reports() {
+    let panel = Arc::new(Panel::default());
+    *panel.telemetry.lock() = json!({ "items": [] });
+    // Not an object: the client cannot read it as a report.
+    *panel.egress.lock() = json!("gone");
+    let base = serve(panel).await;
+
+    let done = execute(&cli(&[]), &env(&base)).await.unwrap();
+
+    assert!(!done.ok);
+    assert_eq!(done.report["kernel_sync"]["ok_count"], 1);
+}
+
+#[tokio::test]
 async fn a_reconcile_preview_skips_node_links_and_reports_deferred_slots() {
     let panel = Arc::new(Panel::default());
     let base = serve(panel.clone()).await;
