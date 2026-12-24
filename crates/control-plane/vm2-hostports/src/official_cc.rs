@@ -1173,6 +1173,14 @@ pub async fn collect_official_cc_account(
 /// Hidden `kin-gateway` subcommand that keeps the slot CLI attached to a terminal.
 pub const RESIDENT_SUBCOMMAND: &str = "official-cc-resident";
 
+/// The in-slot user official CC runs as (also the only user that can signal its processes
+/// in a Docker slot: the container drops every capability).
+pub(crate) fn official_cc_exec_user(vm: &Value, env: &SlotEnv) -> String {
+    let vm_id = vm.get("id").and_then(Value::as_str).unwrap_or("");
+    let (uid, gid) = official_cc_uid_gid(vm_id, env);
+    resolve_official_cc_exec_user(vm, env, uid, gid)
+}
+
 /// `buildOfficialCcResidentLaunch(...)` (`official-cc-bootstrap.mjs:399`).
 fn build_official_cc_resident_argv(project_root: &Path, vm: &Value, env: &SlotEnv) -> Vec<String> {
     let vm_id = vm.get("id").and_then(Value::as_str).unwrap_or("");
