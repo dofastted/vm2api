@@ -3931,6 +3931,9 @@ impl WiredGatewayRuntime {
         > = Arc::new(OnceLock::new());
         // Off until the panel settings say otherwise; the control plane loads them later.
         let translation = crate::cp_wire::plugins::new_translation_engine();
+        translation.attach_store(Arc::new(crate::cp_wire::plugins::GatewaySentStore(
+            Arc::clone(&store.cache),
+        )));
 
         let mut failover_builder = FailoverRunner::new(
             Arc::clone(&engine),

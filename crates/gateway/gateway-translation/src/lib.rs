@@ -13,6 +13,8 @@
 //! | `deepseek.mjs` | [`provider`] | OpenAI-compatible translation backend |
 //! | `translate.mjs` | [`engine`], [`plugin`] | request state machine, statistics, failure policy, settings |
 //!
+//! [`memory`] has no counterpart there: it keeps a translated turn translated once it is history.
+//!
 //! Text is handled as UTF-16 code units with JavaScript semantics ([`vm2_jscompat`]), exactly like
 //! the Node implementation, so the ported regular expressions keep their behaviour.
 
@@ -21,6 +23,7 @@ pub mod cancel;
 pub mod config;
 pub mod engine;
 pub mod error;
+pub mod memory;
 pub mod plugin;
 pub mod prompt;
 pub mod protect;
