@@ -296,7 +296,7 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   slot_seq?: number | null
   email?: string | null
   name: string
-  proxy_id: string
+  proxy_id: string | null
   telemetry_enabled?: boolean | null
   effective_telemetry_enabled?: boolean
   computer_profile?: GeminiComputerProfile | null
@@ -1056,8 +1056,12 @@ function EnvironmentData({
       <div>
         <dt className='text-muted-foreground'>绑定代理</dt>
         <dd>
-          {proxy ? geminiProxyOptionLabel(proxy) : environment.proxy_id}
-          {environment.proxy_ready === false ? ' · 不可用' : null}
+          {proxy
+            ? geminiProxyOptionLabel(proxy)
+            : (environment.proxy_id ?? '未绑定')}
+          {environment.proxy_id && environment.proxy_ready === false
+            ? ' · 不可用'
+            : null}
         </dd>
       </div>
       <div>
@@ -3043,7 +3047,7 @@ export function GeminiEnvironments({
                   <dd>
                     {boundProxy
                       ? geminiProxyOptionLabel(boundProxy)
-                      : environment.proxy_id}
+                      : (environment.proxy_id ?? '未绑定')}
                   </dd>
                 </div>
               </dl>

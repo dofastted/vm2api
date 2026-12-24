@@ -454,6 +454,16 @@ mod gemini_env_tests {
     }
 
     #[test]
+    fn authorized_environment_without_proxy_fails_proxy_admission() {
+        let mut unbound = env("gemini-unbound", None);
+        unbound["proxy_id"] = Value::Null;
+        let projected = project(&[unbound]);
+        assert_eq!(projected[0]["enabled"], true);
+        let telemetry = crate::telemetry::gemini_update(&projected[0], None).unwrap();
+        assert_eq!(telemetry["proxy_ready"], false);
+    }
+
+    #[test]
     fn legacy_authorized_environment_without_onboarding_stays_schedulable() {
         let mut unverified = env("gemini-unverified", None);
         unverified["auth_state"] = json!("unverified");
