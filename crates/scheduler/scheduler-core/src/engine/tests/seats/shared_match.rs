@@ -385,6 +385,70 @@ async fn replacement_in_flight_remains_visible_when_idle_seats_expire() {
 }
 
 #[tokio::test]
+async fn earlier_idle_peer_cannot_displace_a_grant_on_the_eviction_pass() {
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let mut cfg = two_vms(true, true);
+    cfg.config_snapshot.pools[0].intra_tier_strategy = scheduler_proto::IntraTierStrategy::Fill;
+    cfg.config_snapshot.pools[0].members[1].member_order = 2;
+    for node in &mut cfg.config_snapshot.nodes {
+        node.capacity.max_sessions = 1;
+        node.capacity.max_primary_sessions = Some(1);
+    }
+    let second = cfg.config_snapshot.nodes[1].node_key.clone();
+    engine.bootstrap(cfg);
+    let first = turn(&engine, codex_request("old", None), ReleaseOutcome::Ok).await;
+    assert_ne!(first, second);
+    let weak = Arc::downgrade(&engine);
+    let target = second.clone();
+    let board = Arc::new(TestBoard {
+        one_slot: true,
+        on_first: Some(Box::new(move || {
+            let engine = weak.upgrade().unwrap();
+            let rt = engine.get_or_ensure_node_state(&target);
+            let key = ScopedSessionKey::for_api_key("p", ModelFamily::Openai, "A", "raced");
+            let mut state = rt.inner.lock();
+            state.upsert_held_seat(key, true, engine.now_ms(), 60_000);
+            state.sync_fast(&rt.fast);
+        })),
+        ..Default::default()
+    });
+    engine.install_execution_board(board.clone()).unwrap();
+    let winner = turn(&engine, codex_request("fresh", None), ReleaseOutcome::Ok).await;
+    assert_eq!(winner, second);
+    assert_eq!(board.grants.load(Ordering::Relaxed), 1);
+    assert_eq!(board.releases.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn idle_seat_appearing_during_claim_reuses_the_free_pass_permit() {
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let mut cfg = two_vms(false, true);
+    cfg.config_snapshot.pools[0].members.truncate(1);
+    cfg.config_snapshot.nodes[0].capacity.max_sessions = 1;
+    cfg.config_snapshot.nodes[0].capacity.max_primary_sessions = Some(1);
+    let node = cfg.config_snapshot.nodes[0].node_key.clone();
+    engine.bootstrap(cfg);
+    let weak = Arc::downgrade(&engine);
+    let board = Arc::new(TestBoard {
+        one_slot: true,
+        on_first: Some(Box::new(move || {
+            let engine = weak.upgrade().unwrap();
+            let rt = engine.get_or_ensure_node_state(&node);
+            let old = ScopedSessionKey::for_api_key("p", ModelFamily::Claude, "A", "old");
+            let now = engine.now_ms();
+            let mut state = rt.inner.lock();
+            state.upsert_held_seat(old, true, now, 60_000);
+            state.sync_fast(&rt.fast);
+        })),
+        ..Default::default()
+    });
+    engine.install_execution_board(board.clone()).unwrap();
+    turn(&engine, request("A", "next", None), ReleaseOutcome::Ok).await;
+    assert_eq!(board.grants.load(Ordering::Relaxed), 1);
+    assert_eq!(board.releases.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
 async fn idle_seat_needs_only_one_grant_for_replacement() {
     for primary_only in [false, true] {
         let engine = SchedulerEngine::new(EngineOptions::default());

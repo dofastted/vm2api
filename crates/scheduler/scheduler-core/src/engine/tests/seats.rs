@@ -1478,6 +1478,7 @@ async fn verified_child_consumes_its_old_root_only_on_successful_reservation() {
                 true,
                 false,
                 false,
+                &mut false,
                 false,
                 None,
                 engine.now_ms(),
