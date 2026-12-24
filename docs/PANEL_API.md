@@ -872,6 +872,7 @@ KVM 虚拟机：
 - **自动关机配置（`routing.dead_slot_reap`）**：默认 `{ "enabled": true, "delay_sec": 3600, "scan_interval_sec": 30 }`，可通过 `PUT /routing` 热更新。仅确认官方账号终态死亡原因触发倒计时：Anthropic（`oauth_revoked`、`oauth_invalid_grant`、`organization_disabled`、`oauth_no_refresh`）、Codex（`oauth_revoked`、`organization_disabled`）、Google/Gemini（`reauth_required`、`account_suspended`、`account_tos_disabled`、`permanent_ban`）；`account_verification`、`VALIDATION_REQUIRED`、`location_unsupported`、429/额度耗尽、502 及瞬时错误不触发。Gemini 到期走 `disable` 保留环境且不释放订阅席位。
 - **列表/详情透出 `auto_stop`**：`GET /vms`、`GET /vms/:id` 与 Gemini 环境视图均返回 `auto_stop`：
   `{ state: "pending" | "completed" | "cancelled", reason, detected_at, due_at, remaining_sec, stopped_at, cancelled_at, attempts, last_error } | null`。
+- **Claude 组织恢复**：槽位运行中，`POST /vms/:id/probe` 或 `POST /vms/:id/usage/query` 在故障之后取得同一账号、同一组织的新官方订阅资料和完整额度读数时，清除对应的 `organization_disabled` 不可调度原因和自动关机标记，保留历史事件。已重新开机的槽位在启用定时额度探测时也会复核。不会自动开机、打开手动关闭的调度、解除维护暂停或清除独立的封禁。查询期间账号或组织变更返回 `409 account_changed`。
 
 ## 管理口（master）
 

@@ -211,6 +211,36 @@ describe('seat snapshot merge', () => {
     expect(vmSessionOccupancy(mergeSeatVm(expanded, frame(0)))?.max).toBeNull()
   })
 
+  it('updates and clears the weekly limit before the next Codex list poll', () => {
+    const vm: Vm = { id: 'vm-1', platform: 'openai', has_token: true }
+    const frame = (until?: number) => ({
+      ...snap({}),
+      codex_seats: {
+        'vm-1': {
+          seats_used: 0,
+          seats_max: 1,
+          queue_depth: 0,
+          restricted: !!until,
+          restrict_reasons: until ? ['quota_7d_exhausted'] : [],
+          restriction_until_ms: until,
+        },
+      },
+    })
+    const reset = Date.now() + 86_400_000
+    const spent = mergeSeatVm(vm, frame(reset))
+    expect(spent.restriction_until).toBe(reset)
+    const recovered = mergeSeatVm(
+      {
+        ...spent,
+        availability: { key: 'quota', reason: 'quota_7d_header', usable: true },
+        restriction_reason: 'quota_7d_exhausted',
+      },
+      frame()
+    )
+    expect(recovered.restriction_until).toBeNull()
+    expect(recovered.availability?.key).not.toBe('quota')
+  })
+
   it('merges Codex inflight and session_active from snap.codex_seats without clobbering seats_*', () => {
     const codexVm = {
       id: 'vm-c1',

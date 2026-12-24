@@ -1007,12 +1007,35 @@ fn round1(x: f64) -> f64 {
     vm2_store::jscompat_local::math_round(x * 10.0) / 10.0
 }
 
-/// `hostStats()` (panel-api.mjs) from the local `/proc`: load-based CPU %, memory, process RSS and
+/// `(busy, total)` CPU time since boot from the first line of `/proc/stat`.
+fn cpu_times(stat: &str) -> Option<(f64, f64)> {
+    let t: Vec<f64> = stat
+        .lines()
+        .next()?
+        .strip_prefix("cpu ")?
+        .split_whitespace()
+        .take(8)
+        .map(|v| v.parse().unwrap_or(0.0))
+        .collect();
+    let total: f64 = t.iter().sum();
+    // idle + iowait
+    Some((total - t.get(3)? - t.get(4)?, total))
+}
+
+fn cpu_pct_between(a: (f64, f64), b: (f64, f64)) -> f64 {
+    let total = b.1 - a.1;
+    if total <= 0.0 {
+        return 0.0;
+    }
+    round1(((b.0 - a.0) / total * 100.0).clamp(0.0, 100.0))
+}
+
+/// `hostStats()` (panel-api.mjs) from the local `/proc`: measured CPU %, memory, process RSS and
 /// uptimes. `heap_*` are the process RSS (no JS heap); `memory_pressure` is null.
-pub fn host_stats(started: std::time::Instant) -> Value {
+pub fn host_stats(started: std::time::Instant, cpu_pct: f64) -> Value {
     let n = vm2_notify::js::num;
     let [l1, l5, l15] = loadavg();
-    let (cpus, cpu_pct) = super::p10live::host_cpu_stats(l1);
+    let (cpus, _) = super::p10live::host_cpu_stats(l1);
     let (total, avail) = meminfo().unwrap_or((0.0, 0.0));
     let used = (total - avail).max(0.0);
     let pct = if total > 0.0 {
@@ -1054,6 +1077,8 @@ pub struct ProcessPorts {
     pub started: std::time::Instant,
     /// The mounted data directory: its filesystem is the host disk the report shows.
     pub data_dir: String,
+    /// CPU times at the previous check.
+    pub cpu: parking_lot::Mutex<Option<(f64, f64)>>,
 }
 
 fn qualify(pred: &str) -> String {
@@ -1067,6 +1092,20 @@ fn qualify(pred: &str) -> String {
 type SqlParam<'a> = &'a (dyn deadpool_postgres::tokio_postgres::types::ToSql + Sync);
 
 impl ProcessPorts {
+    /// CPU use since the previous check. Load average counts waiting tasks too, so it reads 100%
+    /// on a host that is half idle.
+    async fn cpu_pct(&self) -> f64 {
+        let read = || read_proc("/proc/stat").and_then(|t| cpu_times(&t));
+        let mut from = *self.cpu.lock();
+        if from.is_none() {
+            from = read();
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        let to = read();
+        *self.cpu.lock() = to;
+        from.zip(to).map_or(0.0, |(a, b)| cpu_pct_between(a, b))
+    }
+
     /// Rows as JSON objects (bigint / float8 / text columns); `Err` = pool or query failure.
     async fn query_rows(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<Vec<Value>, String> {
         let c = self.store.db().heavy().await.map_err(|e| e.to_string())?;
@@ -1140,6 +1179,10 @@ impl ProcessPorts {
     async fn period(&self, since: &str, label: &str, a400: bool) -> Value {
         let err = qualify(&vm2_store::usage_logs_view::error_pred());
         let sla = qualify(&vm2_store::usage_health::sla_error_pred());
+        // Failures on our side or upstream; other 4xx are requests the caller got wrong.
+        let fault =
+            format!("({sla} AND (u.status < 400 OR u.status >= 500 OR u.status IN (401, 403)))");
+        let pool = "COALESCE(u.error_code, '') IN ('pool_exhausted', 'quota_unavailable')";
         let sql = format!(
             "SELECT CASE WHEN si.provider = 'anthropic' THEN 'anthropic' WHEN si.provider = 'openai' THEN 'openai' \
              WHEN si.provider = 'gemini' THEN 'google' \
@@ -1153,6 +1196,9 @@ impl ProcessPorts {
              COUNT(*)::bigint AS requests, SUM(COALESCE(u.total_cost, 0))::float8 AS total_cost, \
              SUM(CASE WHEN {err} THEN 1 ELSE 0 END)::bigint AS errors, \
              SUM(CASE WHEN {sla} THEN 1 ELSE 0 END)::bigint AS sla_errors, \
+             COUNT(*) FILTER (WHERE {fault})::bigint AS fault_errors, \
+             COUNT(*) FILTER (WHERE {fault} AND {pool})::bigint AS pool_errors, \
+             MODE() WITHIN GROUP (ORDER BY u.error_code) FILTER (WHERE {fault} AND NOT {pool}) AS top_error, \
              SUM(CASE WHEN u.status = 429 THEN 1 ELSE 0 END)::bigint AS status_429, \
              SUM(CASE WHEN u.status = 529 THEN 1 ELSE 0 END)::bigint AS status_529, \
              SUM(CASE WHEN u.status >= 500 THEN 1 ELSE 0 END)::bigint AS status_5xx, \
@@ -1422,7 +1468,7 @@ impl Ports for ProcessPorts {
             },
             rpm: json!({ "total": vm2_core::jscompat_local::json::num(total), "by_platform": rb }),
             gemini_envs: self.gemini_envs(),
-            host: Some(host_stats(self.started)),
+            host: Some(host_stats(self.started, self.cpu_pct().await)),
             local_disk: vm2_cluster::local_status::system_statfs(&self.data_dir)
                 .map(|st| vm2_cluster::local_status::local_disk(Some(st))),
             local_disks: None,
@@ -1538,5 +1584,20 @@ impl crate::cp_wire::smtp::Transport for TestSmtp {
         _h: &str,
     ) -> Result<Box<dyn crate::cp_wire::smtp::Stream>, String> {
         Ok(s)
+    }
+}
+
+#[cfg(test)]
+mod cpu_tests {
+    use super::{cpu_pct_between, cpu_times};
+
+    #[test]
+    fn cpu_use_is_measured_between_two_readings() {
+        let a = cpu_times("cpu  100 0 50 800 50 0 0 0 0 0\ncpu0 1 2 3 4\n").unwrap();
+        let b = cpu_times("cpu  300 0 150 1400 150 0 0 0 0 0\n").unwrap();
+        // 300 of 1000 ticks were busy; iowait is idle time.
+        assert_eq!(cpu_pct_between(a, b), 30.0);
+        assert_eq!(cpu_pct_between(b, b), 0.0);
+        assert!(cpu_times("intr 1 2").is_none());
     }
 }

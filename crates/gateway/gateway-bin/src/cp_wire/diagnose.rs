@@ -7,10 +7,12 @@
 //! (:375); `first_failure` = the first `error`.
 
 use crate::cp_wire::host::HostPlane;
-use crate::cp_wire::slots::SlotPlane;
+use crate::cp_wire::probe::HelperCheck;
+use crate::cp_wire::slots::{HostEgress, SlotPlane};
 use serde_json::{Map, Value, json};
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
+use vm2_proxyprobe::probe::EgressHelper as _;
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::{from_serde, to_serde};
 
@@ -444,6 +446,16 @@ pub fn egress_check(vm: &Value, f: &Facts, ipv6_enabled: bool) -> Value {
         );
     }
     let reason = f.egress.get("reason").filter(|r| truthy(Some(r)));
+    if truthy(f.egress.get("pending")) {
+        return check(
+            "egress",
+            LABEL,
+            "warn",
+            Some("egress_unverified"),
+            format!("暂时无法确认本机出口桥 {} 的状态（{pid}）", f.egress_bin),
+            None,
+        );
+    }
     let why = if reason.and_then(Value::as_str) == Some("not_listening") {
         "进程在但未监听"
     } else {
@@ -982,45 +994,28 @@ pub fn diagnose(vm: &Value, f: &Facts, ipv6_enabled: bool) -> Value {
     })
 }
 
-fn proc_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    // SAFETY: kill(pid, 0) only probes process existence.
-    if unsafe { libc::kill(pid as i32, 0) } == 0 {
-        return true;
-    }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-fn check_local_egress_helper(project_root: &str, proxy: &Value, ipv6_enabled: bool) -> Value {
-    let pv = from_serde(proxy);
-    if let Some(b) = vm2_slot::socks::proxy_blocked_reason(Some(&pv), ipv6_enabled) {
-        return json!({ "ok": false, "reason": b });
-    }
-    let id = proxy.get("id").and_then(Value::as_str).unwrap_or("");
-    if id.is_empty() {
+/// The same judgement the proxy probe makes: the helper is a container or a process as the
+/// executor runs it, and it must be listening.
+async fn check_local_egress_helper(
+    runner: Arc<HostEgress>,
+    project_root: &str,
+    proxy: &Value,
+    ipv6_enabled: bool,
+) -> Value {
+    let JsValue::Object(row) = from_serde(proxy) else {
         return json!({ "ok": false, "reason": "not_running" });
+    };
+    let check = HelperCheck {
+        project_root: project_root.to_owned(),
+        ipv6: Arc::new(move || ipv6_enabled),
+        runner,
+    };
+    let out = check.check(&row).await;
+    if out.ok {
+        json!({ "ok": true })
+    } else {
+        json!({ "ok": false, "pending": out.pending, "reason": out.reason })
     }
-    let dir = vm2_slot::naming::egress_run_dir(project_root, id);
-    let pid: u32 = std::fs::read_to_string(format!("{dir}/egress.pid"))
-        .ok()
-        .and_then(|t| t.trim().parse().ok())
-        .unwrap_or(0);
-    let cfg = format!("{dir}/egress.json");
-    let exe = std::fs::read_link(format!("{}/{pid}/exe", concat!("/", "proc")))
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let cmdline = std::fs::read_to_string(format!("{}/{pid}/cmdline", concat!("/", "proc")))
-        .map(|t| t.trim().to_owned())
-        .unwrap_or_default();
-    let owned = proc_alive(pid)
-        && !exe.ends_with(" (deleted)")
-        && vm2_slot::egress::helper::egress_cmdline_matches(&cmdline, &cfg);
-    if !owned {
-        return json!({ "ok": false, "reason": "not_running" });
-    }
-    json!({ "ok": true })
 }
 
 /// The Codex kernel fact for [`kernel_check`]: health of the kernel actually serving the slot
@@ -1205,8 +1200,13 @@ pub async fn diagnose_slot(
             });
             f.egress = json!({ "ok": subnet.is_some() });
         } else if proxy.is_object() {
-            f.egress =
-                check_local_egress_helper(&slots.project_root.to_string_lossy(), &proxy, ipv6);
+            f.egress = check_local_egress_helper(
+                slots.egress_runner.clone(),
+                &slots.project_root.to_string_lossy(),
+                &proxy,
+                ipv6,
+            )
+            .await;
         }
         let name = vm2_slot::slot_exec::slot_exec_container(&js_vm);
         match slots.engine.inspect_container(&name).await {
@@ -1416,6 +1416,49 @@ mod tests {
             let message = c["message"].as_str().unwrap();
             assert!(message.contains("出口桥 kin-proxy "), "{message}");
         }
+    }
+
+    /// Compose runs each exit's helper in its own container and writes no `egress.pid`.
+    #[tokio::test]
+    async fn helper_container_without_pid_file_is_reported_running() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tmp = std::env::temp_dir().join(format!("diagnose-egress-{}", std::process::id()));
+        let root = tmp.to_string_lossy().into_owned();
+        let dir = vm2_slot::naming::egress_run_dir(&root, "px-example");
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listen = format!(r#"{{"listen_tcp":"{}"}}"#, listener.local_addr().unwrap());
+        std::fs::write(format!("{dir}/egress.json"), listen).unwrap();
+
+        let sock = tmp.join("docker.sock");
+        let docker = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = docker.accept().await {
+                let mut request = [0; 2048];
+                assert!(stream.read(&mut request).await.unwrap() > 0);
+                let body = r#"{"State":{"Running":true,"Restarting":false,"Pid":99}}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let env = vm2_core::EnvMap::from_pairs([("VM2API_CONTAINER_NAME", "vm2api")]);
+        let engine = Arc::new(vm2_slot::docker_engine::Engine::unix(&sock, ""));
+        let runner = Arc::new(HostEgress::default());
+        assert!(
+            runner
+                .exec
+                .set(crate::cp_wire::egress::host_executor(&env, &tmp, engine))
+                .is_ok()
+        );
+
+        let proxy = json!({ "id": "px-example", "url": "socks5://203.0.113.7:1080" });
+        let egress = check_local_egress_helper(runner, &root, &proxy, false).await;
+        assert_eq!(egress, json!({ "ok": true }));
+        std::fs::remove_dir_all(tmp).unwrap();
     }
 
     /// The full document: a per-slot fallback is not the first failure (#4550 repro).

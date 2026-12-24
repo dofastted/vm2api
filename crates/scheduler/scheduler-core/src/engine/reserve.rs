@@ -673,6 +673,13 @@ impl SchedulerEngine {
                 req.model_group.as_deref(),
                 req.quota_group.as_deref(),
             );
+            // A pinned model test spends the same weekly quota as a regular turn.
+            if is_admin_pin
+                && admission::codex_week_spent(node, st.effective_quota_7d_pct(now))
+                && !admission::codex_has_spendable_credits(node, Some(&st), now)
+            {
+                return None;
+            }
             if !is_admin_pin {
                 if is_probe_one {
                     let strict_no_probe = node.node_type == NodeType::GeminiEnv

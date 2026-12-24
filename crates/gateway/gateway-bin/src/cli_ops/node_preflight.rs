@@ -6,8 +6,6 @@
 #[cfg(test)]
 mod tests;
 
-use crate::config::resolve_dataplane;
-
 const USAGE: &str = "\
 Usage: kin-gateway node-preflight [--startup]
 
@@ -20,6 +18,23 @@ pub const BLOCKED: i32 = 78;
 
 /// The last release that ships Node, for the way back printed at startup.
 pub const LAST_NODE_RELEASE: &str = "v2.0.253";
+
+/// Whether `KIN_RUST_DATAPLANE_PLATFORMS` / `KIN_RUST_DATAPLANE_MODE` still put every platform on
+/// Rust. A platform list wins over the mode; with neither set the default is every platform.
+fn every_platform_on_rust(mode: Option<&str>, platforms: Option<&str>) -> bool {
+    let word = |v: Option<&str>| v.unwrap_or("").trim().to_ascii_lowercase();
+    let platforms = word(platforms);
+    if platforms.is_empty() {
+        return matches!(word(mode).as_str(), "" | "all" | "*");
+    }
+    let listed: Vec<&str> = platforms.split(',').map(str::trim).collect();
+    let has = |names: &[&str]| listed.iter().any(|name| names.contains(name));
+    has(&["all", "*"])
+        || (has(&["anthropic", "claude", "cc"])
+            && has(&["codex", "openai"])
+            && has(&["gemini", "google"])
+            && has(&["api", "api_direct", "direct"]))
+}
 
 /// The settings that ask for Node, as `NAME=value`. Values that mean the Rust default pass.
 pub fn node_settings<I: IntoIterator<Item = (String, String)>>(vars: I) -> Vec<String> {
@@ -46,10 +61,7 @@ pub fn node_settings<I: IntoIterator<Item = (String, String)>>(vars: I) -> Vec<S
         }
     }
     // A platform left out of the Rust dataplane is served by Node.
-    if !resolve_dataplane(mode.as_deref(), platforms.as_deref())
-        .1
-        .all_enabled()
-    {
+    if !every_platform_on_rust(mode.as_deref(), platforms.as_deref()) {
         let explicit = platforms.filter(|p| !p.trim().is_empty());
         match (explicit, mode) {
             (Some(p), _) => found.push(format!("KIN_RUST_DATAPLANE_PLATFORMS={}", p.trim())),
