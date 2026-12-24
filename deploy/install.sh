@@ -2157,7 +2157,7 @@ PY
       case "$egress_rc" in
         0) ;;
         10) egress_prev="${host_egress}.prev" ;;
-        3) warn "${INSTALL_DIR}/bin/kin-egress 与 ${tag} 的钉住值不符；保留 Gemini 宿主现有的出口程序" ;;
+        3) warn "${INSTALL_DIR}/bin/kin-egress 与 ${tag} 的钉住值不符；保留 Gemini 宿主现有的出口程序；控制面换到新版本（蓝绿为 bg-deploy 接管）后请再执行 prepare-gemini" ;;
         *) err "无法更新 Gemini 宿主出口程序 ${host_egress}"; return 1 ;;
       esac
     fi
