@@ -33,7 +33,6 @@
    "scripts/gemini_host_apparmor.py",
    "scripts/gemini_host_inference.py",
    "scripts/gemini_host_native.py",
-   "scripts/official-cc-resident.py",
    "scripts/codex-video-mcp.py"
   ],
   "retained_shell_and_ops": [
