@@ -282,10 +282,7 @@ pub async fn refusal_guard_snapshot(d: &P5Deps) -> vm2_store::Result<Value> {
     out.insert("dynamic_rules_count".into(), json!(dynamic_rules.len()));
     out.insert("dynamic_rules".into(), Value::Array(dynamic_rules));
     let mut config_warnings: Vec<Value> = Vec::new();
-    let sim_enabled = out
-        .get("similarity_enabled")
-        .and_then(Value::as_bool)
-        != Some(false);
+    let sim_enabled = out.get("similarity_enabled").and_then(Value::as_bool) != Some(false);
     if !sim_enabled {
         config_warnings.push(json!({
             "code": "refusal_similarity_disabled",

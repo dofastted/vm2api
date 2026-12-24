@@ -3591,9 +3591,8 @@ impl FailoverRunner {
                         ) {
                             if verdict.is_policy_refusal {
                                 if !is_auto_mode_classifier {
-                                    if let Some(until_ms) = self
-                                        .engine()
-                                        .record_node_upstream_refusal(
+                                    if let Some(until_ms) =
+                                        self.engine().record_node_upstream_refusal(
                                             node.node_key.as_str(),
                                             self.engine().now_ms(),
                                         )

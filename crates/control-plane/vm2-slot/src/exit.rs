@@ -477,7 +477,8 @@ impl ProxyPool {
                 })
         };
         let eligible = |p: &JsObject| {
-            if forbid_datacenter && isp_tier(p) == crate::proxy_risk::ProxyIspTier::DatacenterHighRisk
+            if forbid_datacenter
+                && isp_tier(p) == crate::proxy_risk::ProxyIspTier::DatacenterHighRisk
             {
                 return false;
             }
@@ -507,7 +508,8 @@ impl ProxyPool {
             if self.blocked(p).is_some() {
                 return false;
             }
-            if forbid_datacenter && isp_tier(p) == crate::proxy_risk::ProxyIspTier::DatacenterHighRisk
+            if forbid_datacenter
+                && isp_tier(p) == crate::proxy_risk::ProxyIspTier::DatacenterHighRisk
             {
                 return false;
             }

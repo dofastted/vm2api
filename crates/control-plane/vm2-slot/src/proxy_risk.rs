@@ -17,7 +17,10 @@ const HIGH_RISK_DC_ISP_PATTERNS: &[(&str, &str)] = &[
     ("cogent", "Cogent Communications"),
     ("dmit", "DMIT Cloud Services"),
     ("zenlayer", "Zenlayer"),
-    ("global communication network", "Global Communication Network"),
+    (
+        "global communication network",
+        "Global Communication Network",
+    ),
     ("oxylabs", "Oxylabs DC"),
     ("dc.oxylabs.io", "Oxylabs DC"),
     ("code200gtt", "CODE200GTT / Oxylabs DC"),
@@ -394,8 +397,7 @@ pub fn parse_timestamp_ms(val: Option<&Value>) -> Option<i64> {
     if s.is_empty() {
         return None;
     }
-    crate::lifecycle::parse_iso_ms(s)
-        .or_else(|| s.parse::<i64>().ok().filter(|&n| n > 0))
+    crate::lifecycle::parse_iso_ms(s).or_else(|| s.parse::<i64>().ok().filter(|&n| n > 0))
 }
 
 #[cfg(test)]
@@ -405,14 +407,8 @@ mod tests {
 
     #[test]
     fn ipv4_slash24_extracts_valid_prefix_only() {
-        assert_eq!(
-            ipv4_slash24("192.0.2.217").as_deref(),
-            Some("192.0.2.0/24")
-        );
-        assert_eq!(
-            ipv4_slash24("192.0.2.218").as_deref(),
-            Some("192.0.2.0/24")
-        );
+        assert_eq!(ipv4_slash24("192.0.2.217").as_deref(), Some("192.0.2.0/24"));
+        assert_eq!(ipv4_slash24("192.0.2.218").as_deref(), Some("192.0.2.0/24"));
         assert_eq!(
             ipv4_slash24("198.51.100.132").as_deref(),
             Some("198.51.100.0/24")
@@ -425,8 +421,18 @@ mod tests {
     #[test]
     fn classifies_high_risk_datacenter_vs_residential_isps() {
         for (isp, label, host, expected) in [
-            (Some("Cogent Communications"), None, None, "Cogent Communications"),
-            (Some("DMIT Cloud Services"), None, None, "DMIT Cloud Services"),
+            (
+                Some("Cogent Communications"),
+                None,
+                None,
+                "Cogent Communications",
+            ),
+            (
+                Some("DMIT Cloud Services"),
+                None,
+                None,
+                "DMIT Cloud Services",
+            ),
             (Some("Zenlayer Inc"), None, None, "Zenlayer"),
             (
                 Some("Global Communication Network"),
@@ -434,7 +440,12 @@ mod tests {
                 None,
                 "Global Communication Network",
             ),
-            (Some("CODE200GTT"), None, Some("dc.oxylabs.io"), "CODE200GTT / Oxylabs DC"),
+            (
+                Some("CODE200GTT"),
+                None,
+                Some("dc.oxylabs.io"),
+                "CODE200GTT / Oxylabs DC",
+            ),
             (Some("PCCW Global"), None, None, "PCCW Global"),
         ] {
             let (tier, matched) = classify_proxy_isp_tier(isp, None, label, host);
@@ -452,7 +463,8 @@ mod tests {
 
         assert!(
             ProxyIspTier::Residential.alloc_rank() < ProxyIspTier::Unknown.alloc_rank()
-                && ProxyIspTier::Unknown.alloc_rank() < ProxyIspTier::DatacenterHighRisk.alloc_rank()
+                && ProxyIspTier::Unknown.alloc_rank()
+                    < ProxyIspTier::DatacenterHighRisk.alloc_rank()
         );
     }
 
@@ -519,8 +531,9 @@ mod tests {
             ("cf-0002".to_owned(), "192.0.2.0/24".to_owned()),
             ("cf-safe".to_owned(), "198.18.0.0/24".to_owned()),
         ];
-        let alert = build_subnet_cascade_alert("cf-0001", Some("px-a1"), "192.0.2.0/24", &peers, true)
-            .expect("should emit cascade alert");
+        let alert =
+            build_subnet_cascade_alert("cf-0001", Some("px-a1"), "192.0.2.0/24", &peers, true)
+                .expect("should emit cascade alert");
         assert_eq!(alert.event_type, "subnet_cascade_risk");
         assert_eq!(alert.severity, "critical");
         assert_eq!(alert.affected_vm_ids, vec!["cf-0002".to_owned()]);

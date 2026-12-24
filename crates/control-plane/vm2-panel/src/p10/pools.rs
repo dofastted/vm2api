@@ -1149,8 +1149,7 @@ async fn evaluate_pool_risk_guards(
     let mut warnings = Vec::new();
     let pool_id = str_of(target, "id");
     let pool_name = str_of(target, "name");
-    let target_is_zero = str_of(target, "system_prompt_mode")
-        .eq_ignore_ascii_case("zero_inject");
+    let target_is_zero = str_of(target, "system_prompt_mode").eq_ignore_ascii_case("zero_inject");
 
     if target_is_zero
         && str_of(target, "session_overflow_policy").eq_ignore_ascii_case("spill_immediately")
@@ -3203,8 +3202,7 @@ async fn pool_create(State(state): State<PanelState>, body: Body) -> Response {
         }
         let ctx = build_live_ctx(&d, &p7.store, now).await?;
         let mut members = None;
-        let confirm_legacy =
-            body.get("confirm_legacy_persona_switch") == Some(&Value::Bool(true));
+        let confirm_legacy = body.get("confirm_legacy_persona_switch") == Some(&Value::Bool(true));
         if body.as_object().is_some_and(|o| o.contains_key("members")) {
             let list = normalize_member_list(body.get("members"), &ctx.vm_by_id, &ctx.ep_by_id)?;
             let mut target = norm_v.clone();
@@ -3304,8 +3302,7 @@ async fn pool_patch(
             )?);
         }
         let ctx = build_live_ctx(&d, &p7.store, now).await?;
-        let confirm_legacy =
-            body.get("confirm_legacy_persona_switch") == Some(&Value::Bool(true));
+        let confirm_legacy = body.get("confirm_legacy_persona_switch") == Some(&Value::Bool(true));
         if changed("exclusive_members")
             || changed("system_prompt_mode")
             || changed("provider_scope")
@@ -3406,8 +3403,7 @@ async fn pool_members(
         };
         let members = normalize_member_list(raw, &ctx.vm_by_id, &ctx.ep_by_id)?;
         let all = all_pools(&p7.store).await?;
-        let confirm_legacy =
-            body.get("confirm_legacy_persona_switch") == Some(&Value::Bool(true));
+        let confirm_legacy = body.get("confirm_legacy_persona_switch") == Some(&Value::Bool(true));
         let mut warnings =
             evaluate_member_conflicts(&existing, &members, &all, &ctx.vm_by_id, &ctx.routing)?;
         warnings.extend(
