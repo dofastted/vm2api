@@ -880,7 +880,7 @@ export function PoolMembersTab({
                           }
                         >
                           <SelectTrigger
-                            className='h-8 w-24 text-xs'
+                            className='h-8 w-24 text-xs max-md:w-32'
                             aria-label={`成员角色：${rowLabel}`}
                           >
                             <SelectValue />
@@ -1110,7 +1110,7 @@ function AddMembersDialog({
               aria-pressed={typeFilter === key}
               onClick={() => setTypeFilter(key)}
               className={cn(
-                'relative min-h-6 cursor-pointer rounded-md border px-2.5 py-1 text-xs font-medium transition-colors pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2',
+                'relative min-h-6 cursor-pointer rounded-md border px-2.5 py-1 text-xs font-medium transition-colors max-md:min-h-11 pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2',
                 typeFilter === key
                   ? 'border-primary bg-primary text-primary-foreground'
                   : 'border-border bg-background text-muted-foreground hover:text-foreground'
@@ -1211,7 +1211,7 @@ function AddMembersDialog({
                         </Badge>
                       ) : null}
                     </div>
-                    <div className='font-mono text-[11px] text-muted-foreground'>
+                    <div className='font-mono text-[11px] text-muted-foreground max-md:wrap-anywhere'>
                       {node.node_key}
                       {node.email ? ` · ${node.email}` : ''}
                     </div>
