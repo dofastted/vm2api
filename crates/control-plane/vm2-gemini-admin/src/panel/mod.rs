@@ -358,8 +358,13 @@ impl GeminiPanel {
         let _ = self.inventory_observer.set(observer);
     }
 
-    pub fn invalidate_inventory_cache(&self, _env_id: Option<&str>) {
-        self.inv.lock().invalidate();
+    pub fn invalidate_inventory_cache(&self, env_id: Option<&str>) {
+        // Global edits can change model policy, which isn't in the per-row fingerprint.
+        self.invalidate_inventory(env_id.is_some());
+    }
+
+    pub(crate) fn invalidate_inventory(&self, reuse_rows: bool) {
+        self.inv.lock().invalidate(reuse_rows);
         if let Some(observer) = self.inventory_observer.get() {
             observer();
         }
@@ -395,7 +400,7 @@ impl GeminiPanel {
             }
             return out;
         }
-        let id = resource.map(|(id, _)| id).unwrap_or_default();
+        let (id, sub) = resource.unwrap_or_default();
         let lock = self
             .env_locks
             .lock()
@@ -406,6 +411,13 @@ impl GeminiPanel {
             let _guard = lock.lock().await;
             let out = self.handle_unlocked(req).await;
             self.invalidate_inventory_cache(Some(&id));
+            if out.as_ref().is_some_and(|answer| answer.status == 200) {
+                match (req.method.as_str(), sub.as_deref()) {
+                    ("DELETE", None) => self.last_good.revoke(&id, true),
+                    ("POST", Some("/disable")) => self.last_good.revoke(&id, false),
+                    _ => {}
+                }
+            }
             out
         };
         let mut locks = self.env_locks.lock();
