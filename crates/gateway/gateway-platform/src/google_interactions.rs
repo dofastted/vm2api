@@ -1466,21 +1466,6 @@ fn normalize_interactions_tool_schema(schema: &Value) -> Value {
 // Direct `pi` / Native Google Interactions Pass-through + Rewrite Helper
 // ============================================================================
 
-/// Validates and rewrites a native `pi` / Google Interactions API JSON payload for
-/// `POST /v1/google-ai-plan/v1beta/interactions:createPerUserQuota` (and aliases):
-/// - Validates model against the 4-model catalog (normalizing aliases).
-/// - Enforces `store: false`, strips forbidden sampling params (`temperature`, `top_p`, `top_k`).
-/// - Applies `config.system_prompt_mode` / `system_prompt_text` rewrite.
-/// - Clamps `generation_config.thinking_level` to the model's supported range.
-/// - Enforces 100 MiB body limit and 3,600 inline image limit.
-pub fn rewrite_native_interactions_request(
-    raw_body: &[u8],
-    config: &GoogleAiPlanConfig,
-) -> Result<(Vec<u8>, &'static GoogleAiPlanModelSpec, bool), String> {
-    let request = prepare_native_interactions_request(raw_body, config)?;
-    Ok((request.body, request.spec, request.stream))
-}
-
 pub struct NativeInteractionsRequest {
     pub body: Vec<u8>,
     pub spec: &'static GoogleAiPlanModelSpec,
@@ -1488,6 +1473,13 @@ pub struct NativeInteractionsRequest {
     pub caller_system: Option<String>,
 }
 
+/// Validates and rewrites a native `pi` / Google Interactions API JSON payload for
+/// `POST /v1/google-ai-plan/v1beta/interactions:createPerUserQuota` (and aliases):
+/// - Validates model against the 4-model catalog (normalizing aliases).
+/// - Enforces `store: false`, strips forbidden sampling params (`temperature`, `top_p`, `top_k`).
+/// - Applies `config.system_prompt_mode` / `system_prompt_text` rewrite.
+/// - Clamps `generation_config.thinking_level` to the model's supported range.
+/// - Enforces 100 MiB body limit and 3,600 inline image limit.
 pub fn prepare_native_interactions_request(
     raw_body: &[u8],
     config: &GoogleAiPlanConfig,
@@ -2978,12 +2970,12 @@ mod tests {
             },
             "input": [{ "type": "user_input", "content": [{ "type": "text", "text": "hi" }] }]
         });
-        let (encoded, spec, client_stream) =
-            rewrite_native_interactions_request(&serde_json::to_vec(&input).unwrap(), &cfg)
+        let request =
+            prepare_native_interactions_request(&serde_json::to_vec(&input).unwrap(), &cfg)
                 .unwrap();
-        assert_eq!(spec.id, "gemini-4-carbon");
-        assert!(!client_stream);
-        let out: Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(request.spec.id, "gemini-4-carbon");
+        assert!(!request.stream);
+        let out: Value = serde_json::from_slice(&request.body).unwrap();
         assert_eq!(out["model"], "gemini-4-carbon");
         assert_eq!(out["store"], false);
         assert_eq!(out["stream"], true);
