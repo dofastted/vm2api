@@ -3802,11 +3802,14 @@ cmd_uninstall() {
 refresh_piped_rollback_script() {
   local script="${INSTALL_DIR}/deploy/replace-db-to-pg.sh"
   local next="${script}.next"
+  [ -z "${BASH_SOURCE[0]:-}" ] || [ ! -f "${BASH_SOURCE[0]}" ] || return 0
   # A source checkout tracks this file: a changed copy stops rollback from checking out the old commit.
   [ "$(install_mode)" = image ] && [ -f "$script" ] || return 0
-  rm -f "$next"
-  if (fetch_file main deploy/replace-db-to-pg.sh "$next" 1) 2>/dev/null &&
+  rm -f "$next" 2>/dev/null || true
+  # The last check is the dispatch near the end of the file, so a cut-off copy cannot pass.
+  if fetch_file main deploy/replace-db-to-pg.sh "$next" 1 2>/dev/null &&
     [ -s "$next" ] && bash -n "$next" 2>/dev/null && grep -q 'select_rollback_backup' "$next" &&
+    grep -qx '  do_rollback' "$next" &&
     chmod +x "$next" 2>/dev/null && mv -f "$next" "$script" 2>/dev/null; then
     return 0
   fi
@@ -3814,7 +3817,7 @@ refresh_piped_rollback_script() {
   warn "没能取到 main 上的迁移脚本，改用本机已有的脚本" >&2
 }
 
-# $1 = rollback | status 时允许把已装脚本换成 main 的；迁移不传。
+# $1 = rollback 时，curl | bash 会先换掉已装的旧脚本；迁移不传。
 ensure_migrate_script() {
   local script="${INSTALL_DIR}/deploy/replace-db-to-pg.sh"
   local purpose="${1:-}" self_dir="" old_target=0
@@ -3834,9 +3837,7 @@ ensure_migrate_script() {
       return 0
     fi
   fi
-  if [ -n "$purpose" ] && { [ -z "${BASH_SOURCE[0]:-}" ] || [ ! -f "${BASH_SOURCE[0]:-}" ]; }; then
-    refresh_piped_rollback_script
-  fi
+  [ "$purpose" != rollback ] || refresh_piped_rollback_script
   # Migrating needs a script that can migrate; db-status and db-rollback work with the current one too.
   local marker='verify_pg_migrator_ready'
   [ "$old_target" = 1 ] || marker='verify_pg_migrator_ready|select_rollback_backup'
@@ -3876,7 +3877,7 @@ cmd_db_migrate() {
 cmd_db_status() {
   local script="${INSTALL_DIR}/deploy/replace-db-to-pg.sh"
   if [ -f "$script" ]; then
-    script="$(ensure_migrate_script status)"
+    refresh_piped_rollback_script
     bash "$script" --dir "$INSTALL_DIR" --status
   else
     cmd_status

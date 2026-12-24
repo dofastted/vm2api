@@ -958,7 +958,7 @@ ensure_migrate_script
                 self.assertEqual(res.stdout, f"{script}\n")
 
     OLD_ROLLBACK_SCRIPT = "verify_pg_migrator_ready() { :; }\nselect_rollback_backup() { :; }\n"
-    NEW_ROLLBACK_SCRIPT = "#!/usr/bin/env bash\nselect_rollback_backup() { :; }  # main\n"
+    NEW_ROLLBACK_SCRIPT = "#!/usr/bin/env bash\nselect_rollback_backup() { :; }  # main\nif false; then\n  do_rollback\nfi\n"
 
     def run_piped(self, command: str, fetch: str, source: bool = False):
         """curl | bash: the installer has no file of its own, only the one it finds on the host."""
@@ -981,16 +981,14 @@ fetch_file() {{ {fetch}; }}
         self.assertEqual(sorted(p.name for p in script.parent.iterdir()), ["replace-db-to-pg.sh"])
         return res, script, script.read_text(encoding="utf-8")
 
-    def test_piped_rollback_and_status_replace_an_installed_script_with_mains(self):
+    def test_piped_rollback_replaces_an_installed_script_with_mains(self):
         # The installer silences the download, so the call is recorded in a file.
         fetch = 'echo "$1 $2" >> "$INSTALL_DIR/fetch.log"; printf %s "$NEW" > "$3"'
-        for purpose in ("rollback", "status"):
-            with self.subTest(purpose=purpose):
-                res, script, content = self.run_piped(f"ensure_migrate_script {purpose}", fetch)
-                self.assertEqual(res.stdout, f"{script}\n")
-                self.assertEqual((script.parents[1] / "fetch.log").read_text(), "main deploy/replace-db-to-pg.sh\n")
-                self.assertEqual(content, self.NEW_ROLLBACK_SCRIPT)
-                self.assertTrue(os.access(script, os.X_OK))
+        res, script, content = self.run_piped("ensure_migrate_script rollback", fetch)
+        self.assertEqual(res.stdout, f"{script}\n")
+        self.assertEqual((script.parents[1] / "fetch.log").read_text(), "main deploy/replace-db-to-pg.sh\n")
+        self.assertEqual(content, self.NEW_ROLLBACK_SCRIPT)
+        self.assertTrue(os.access(script, os.X_OK))
 
     def test_piped_rollback_keeps_the_installed_script_when_the_download_is_unusable(self):
         cases = {
@@ -998,6 +996,7 @@ fetch_file() {{ {fetch}; }}
             "truncated script": 'printf "select_rollback_backup() {" > "$3"',
             "not the rollback script": 'printf "<html>rate limited</html>\\n" > "$3"',
             "empty": ': > "$3"',
+            "cut before the rollback dispatch": 'printf "select_rollback_backup() { :; }\\n" > "$3"',
         }
         for label, fetch in cases.items():
             with self.subTest(label):
@@ -1015,8 +1014,22 @@ fetch_file() {{ {fetch}; }}
                 self.assertFalse((script.parents[1] / "fetch.log").exists())
                 self.assertEqual(content, self.OLD_ROLLBACK_SCRIPT)
 
+    def test_db_status_from_a_local_installer_leaves_the_installed_script_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "app" / "deploy" / "replace-db-to-pg.sh"
+            local = Path(tmp) / "local" / "deploy"
+            script.parent.mkdir(parents=True)
+            local.mkdir(parents=True)
+            script.write_text("echo installed\n", encoding="utf-8")
+            (local / "replace-db-to-pg.sh").write_text("echo beside-the-installer\n", encoding="utf-8")
+            (local / "harness.sh").write_text(
+                DEFINITIONS + f'\nINSTALL_DIR="{Path(tmp) / "app"}"\ncmd_db_status\n', encoding="utf-8"
+            )
+            res = subprocess.run(["bash", str(local / "harness.sh")], capture_output=True, text=True, timeout=15)
+            self.assertEqual(res.stdout, "installed\n", res.stderr)
+
     def test_db_status_and_rollback_run_the_refreshed_script(self):
-        refreshed = 'echo "select_rollback_backup() { :; }; echo ran-new \\$*" > "$3"'
+        refreshed = 'printf "echo ran-new \\$*\\nif false; then\\n  select_rollback_backup\\n  do_rollback\\nfi\\n" > "$3"'
         for command, flag in (("cmd_db_status", "--status"), ("cmd_db_rollback", "--rollback")):
             with self.subTest(command):
                 res, _, _ = self.run_piped(f"need_root() {{ :; }}\n{command}", refreshed)
