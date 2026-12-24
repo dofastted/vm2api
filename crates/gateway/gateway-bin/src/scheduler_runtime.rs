@@ -139,6 +139,10 @@ mod tests {
                 controller_epoch: "ep1".into(),
                 min_config_version: 1,
                 origin_pool_id: "pool_main".into(),
+                api_key_scope: ApiKeyScope {
+                    allowed_pool_ids: vec!["pool_main".into()],
+                    ..Default::default()
+                },
                 model: "claude-sonnet-4".into(),
                 session_id: "s_leak".into(),
                 ..Default::default()
