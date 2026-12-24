@@ -6,7 +6,7 @@ use crate::cluster_direct::{
     ClusterDirectDialer, DirectSlotDialOutcome, GATE_DIAL_TIMEOUT_MS, GateDialError, GateSocketKind,
 };
 use crate::codex_uds::CodexBodyStream;
-use crate::crag_uds::{HEADER_INTERNAL_TOKEN, HEADER_KIN_INTERNAL_TOKEN};
+use crate::crag_uds::{HEADER_INTERNAL_TOKEN, HEADER_KIN_INTERNAL_TOKEN, HEADER_MAX_REQUEST_BYTES};
 use crate::error::{GatewayError, UpstreamStreamError, UpstreamTransportKind};
 use crate::gemini_turn::{CANCEL_LIMIT, GeminiBody, TurnPool, TurnTarget, blocked, digest};
 use bytes::Bytes;
@@ -950,6 +950,14 @@ impl CragGeminiClient {
 
         if let Some(base_url) = http_env_url {
             let mut hdrs = extra_headers.clone();
+            hdrs.remove(HEADER_MAX_REQUEST_BYTES);
+            if let Some(limit) = self
+                .fleet_store
+                .routing()
+                .kernel_request_limit(envelope_bytes.len())
+            {
+                hdrs.insert(HEADER_MAX_REQUEST_BYTES, HeaderValue::from(limit));
+            }
             if let Some(tok) = internal_token.as_deref() {
                 if let Ok(hv) = HeaderValue::from_str(tok.trim()) {
                     hdrs.insert(HEADER_KIN_INTERNAL_TOKEN, hv.clone());
@@ -1331,12 +1339,20 @@ impl CragGeminiClient {
             .header(CONNECTION, "close");
 
         let is_images_route = plan.endpoint_path.contains("/images/");
+        if let Some(limit) = self
+            .fleet_store
+            .routing()
+            .kernel_request_limit(envelope_bytes.len())
+        {
+            req_builder = req_builder.header(HEADER_MAX_REQUEST_BYTES, limit);
+        }
         let mut saw_account_id_hdr = false;
         for (k, v) in extra_headers {
             if k == HOST
                 || k == CONTENT_TYPE
                 || k == CONTENT_LENGTH
                 || k == CONNECTION
+                || k == HEADER_MAX_REQUEST_BYTES
                 || k == HEADER_KIN_INTERNAL_TOKEN
                 || k == HEADER_INTERNAL_TOKEN
             {
@@ -2619,7 +2635,10 @@ mod tests {
     struct DummyFleet;
     impl FleetSnapshotStore for DummyFleet {
         fn routing(&self) -> Arc<RoutingSnapshot> {
-            Arc::new(RoutingSnapshot::default())
+            Arc::new(RoutingSnapshot {
+                raw: serde_json::json!({"failover":{"max_request_mib":96}}),
+                ..Default::default()
+            })
         }
         fn get_vm(&self, _vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
             None
@@ -2763,6 +2782,7 @@ mod tests {
     #[derive(Clone, Debug)]
     struct CapturedUdsReq {
         path: String,
+        limits: Vec<HeaderValue>,
         body: serde_json::Value,
         token: Option<String>,
         account_id: Option<String>,
@@ -2806,9 +2826,16 @@ mod tests {
                                 .map(str::to_owned);
                             let content_type_count =
                                 req.headers().get_all(CONTENT_TYPE).iter().count();
+                            let limits = req
+                                .headers()
+                                .get_all(HEADER_MAX_REQUEST_BYTES)
+                                .iter()
+                                .cloned()
+                                .collect();
                             let raw = req.into_body().collect().await.unwrap().to_bytes();
                             cap_req.lock().push(CapturedUdsReq {
                                 path,
+                                limits,
                                 body: serde_json::from_slice(&raw).unwrap(),
                                 token,
                                 account_id,
@@ -3165,7 +3192,11 @@ mod tests {
         .with_host_socket(host_sock);
 
         // Live ph24 / claudeify path: `vm` is `None`, env ID is carried in `endpoint_path`.
-        let outbound = sample_gemini_outbound(&format!("/internal/v1/accounts/{env1}/messages"));
+        let mut outbound =
+            sample_gemini_outbound(&format!("/internal/v1/accounts/{env1}/messages"));
+        outbound
+            .headers
+            .insert(HEADER_MAX_REQUEST_BYTES, HeaderValue::from_static("1"));
         let mut resp = client
             .dispatch_gemini(
                 None,
@@ -3193,6 +3224,7 @@ mod tests {
         );
         assert_eq!(hits1[0].connection.as_deref(), Some("close"));
         assert_eq!(hits1[0].content_type_count, 1);
+        assert_eq!(hits1[0].limits, ["100663296"]);
 
         // Gemini Images dispatch with `vm = None` and `x-account-id` rewrites to pool-mode account route.
         let mut img_hdrs = HeaderMap::new();

@@ -23,7 +23,8 @@ use crate::cluster_direct::{
     GateDialError, GateSocketKind,
 };
 use crate::crag_uds::{
-    CragUdsClient, HEADER_INTERNAL_TOKEN, HEADER_KIN_INTERNAL_TOKEN, HEADER_TENANT_ID,
+    CragUdsClient, HEADER_INTERNAL_TOKEN, HEADER_KIN_INTERNAL_TOKEN, HEADER_MAX_REQUEST_BYTES,
+    HEADER_TENANT_ID,
 };
 use crate::error::{GatewayError, UpstreamStreamError, UpstreamTransportKind};
 use bytes::Bytes;
@@ -553,7 +554,19 @@ impl AgentSessionClient {
                 "serialize agent session outbound body: {e}"
             )))
         })?;
-        if req.max_request_bytes > 0 && payload_vec.len() > req.max_request_bytes {
+        // IDs injected above are not caller bytes. Only recheck the original body when
+        // the serialized envelope crosses the boundary.
+        if req.max_request_bytes > 0
+            && payload_vec.len() > req.max_request_bytes
+            && serde_json::to_vec(caller_obj)
+                .map_err(|err| {
+                    AgentSessionDispatchError::non_retryable(GatewayError::Upstream(format!(
+                        "measure agent session request: {err}"
+                    )))
+                })?
+                .len()
+                > req.max_request_bytes
+        {
             return Err(AgentSessionDispatchError::non_retryable(
                 GatewayError::Blocked {
                     http_status: 413,
@@ -576,6 +589,12 @@ impl AgentSessionClient {
             .header(HOST, "localhost")
             .header(CONTENT_TYPE, "application/json")
             .header(CONTENT_LENGTH, payload_vec.len());
+        if req.max_request_bytes > 0 {
+            builder = builder.header(
+                HEADER_MAX_REQUEST_BYTES,
+                req.max_request_bytes.max(payload_vec.len()),
+            );
+        }
 
         if let Ok(sid_hv) = HeaderValue::from_str(&kernel_sid) {
             builder = builder.header(
