@@ -1026,13 +1026,20 @@ async fn handle_native_interactions_inner(
                         }
                     }
                     let (summary, _) = summarize_schedule_error(&sched_err);
-                    let msg = strict_pool_google_ai_plan_exhausted_hint(
+                    let hint = strict_pool_google_ai_plan_exhausted_hint(
                         dp,
                         pool_binding_mode,
                         &sched_err,
-                    )
-                    .map(|hint| format!("{hint} ({summary})"))
-                    .unwrap_or(summary);
+                    );
+                    if hint.is_none()
+                        && let Some(sec) = gateway_upstream::schedule_busy_retry_after(&sched_err)
+                    {
+                        tracing::warn!(error_code = sched_err.code().as_str(), excluded_summary = %summary, "scheduler rejected request");
+                        return crate::proxy::pool_busy_response(WireProtocol::Gemini, sec);
+                    }
+                    let msg = hint
+                        .map(|hint| format!("{hint} ({summary})"))
+                        .unwrap_or(summary);
                     return localized_error_response(
                         WireProtocol::Gemini,
                         sched_err.http_status_code(),

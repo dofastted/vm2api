@@ -3856,6 +3856,7 @@ impl GeminiUpstreamEventDecoder {
                         | "gemini_pool_overloaded"
                         | "gemini_no_account"
                         | "pool_exhausted"
+                        | "pool_overloaded"
                         | "session_queue_timeout"
                 )
             });
