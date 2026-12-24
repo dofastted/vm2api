@@ -186,7 +186,7 @@ function GeminiProxyRow({
                 to='/import'
                 search={{ tab: 'gemini' }}
                 title={envName ? `${envName} · ${envId}` : envId}
-                className='inline-flex h-6 max-w-[220px] items-center gap-1.5 rounded-md border bg-background px-1.5 text-xs transition-colors hover:border-foreground/25'
+                className='inline-flex h-6 max-w-[220px] items-center gap-1.5 rounded-md border bg-background px-1.5 text-xs transition-colors hover:border-foreground/25 max-md:h-11'
               >
                 <span
                   aria-hidden='true'

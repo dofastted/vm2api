@@ -291,7 +291,9 @@ export function ProxyRow({
           role='cell'
           className={cn(
             'min-w-0 @3xl/plist:basis-auto',
-            selectable ? 'basis-[calc(100%-32px)]' : 'basis-full'
+            selectable
+              ? 'basis-[calc(100%-32px)] max-md:basis-[calc(100%-136px)]'
+              : 'basis-full max-md:basis-[calc(100%-104px)]'
           )}
         >
           <button
@@ -300,7 +302,7 @@ export function ProxyRow({
             aria-controls={open ? detailId : undefined}
             onClick={() => setOpen((v) => !v)}
             title={open ? '收起详情' : '展开详情'}
-            className='group/name flex w-full min-w-0 items-center gap-2 rounded-sm text-start focus-visible:outline-2 focus-visible:outline-ring'
+            className='group/name flex w-full min-w-0 items-center gap-2 rounded-sm text-start focus-visible:outline-2 focus-visible:outline-ring max-md:flex-wrap max-md:content-center max-md:gap-y-0.5'
           >
             <ChevronDown
               aria-hidden='true'
@@ -311,7 +313,7 @@ export function ProxyRow({
             />
             <span
               className={cn(
-                'min-w-0 shrink truncate text-[13px] font-medium group-hover/name:underline group-hover/name:underline-offset-2',
+                'min-w-0 shrink truncate text-[13px] font-medium group-hover/name:underline group-hover/name:underline-offset-2 max-md:max-w-[calc(100%-56px)] max-md:text-sm max-md:break-all max-md:whitespace-normal',
                 !proxy.label && !local && 'field-host'
               )}
             >
@@ -320,7 +322,7 @@ export function ProxyRow({
             {sub ? (
               <span
                 className={cn(
-                  'min-w-0 flex-1 truncate text-[11px] text-muted-foreground',
+                  'min-w-0 flex-1 truncate text-[11px] text-muted-foreground max-md:order-1 max-md:basis-full max-md:ps-[22px]',
                   !local && 'field-host'
                 )}
               >
@@ -351,23 +353,23 @@ export function ProxyRow({
           </button>
         </div>
 
-        <div role='cell' className='min-w-0'>
+        <div role='cell' className='min-w-0 max-md:order-2 max-md:ps-[22px]'>
           <GeoText proxy={proxy} local={local} />
         </div>
 
-        <div role='cell'>
+        <div role='cell' className='max-md:order-2'>
           <StatusMark tone={proxyStatusTone(proxy)} />
         </div>
 
-        <div role='cell'>
+        <div role='cell' className='max-md:order-2'>
           <Latency proxy={proxy} local={local} />
         </div>
 
-        <div role='cell'>
+        <div role='cell' className='max-md:order-2'>
           <AnthropicBadge proxy={proxy} pending={pending.anthropic === id} />
         </div>
 
-        <div role='cell'>
+        <div role='cell' className='max-md:order-2 max-md:ps-[22px]'>
           <div
             role='meter'
             aria-label='已绑槽位'
@@ -399,10 +401,11 @@ export function ProxyRow({
           </div>
         </div>
 
-        {/* 空间不够时在格内换行，避免链接被压成 0 宽或解绑覆盖 +N / 绑定按钮。 */}
+        {/* 空间不够时在格内换行，避免链接被压成 0 宽或解绑覆盖 +N / 绑定按钮。
+            手机上不铺槽位，绑了谁和绑定入口都在展开的详情里。 */}
         <div
           role='cell'
-          className='flex min-w-[180px] flex-1 flex-wrap items-center gap-1.5 @3xl/plist:min-w-0 pointer-coarse:gap-5 pointer-coarse:pe-2'
+          className='flex min-w-[180px] flex-1 flex-wrap items-center gap-1.5 max-md:hidden @3xl/plist:min-w-0 pointer-coarse:gap-5 pointer-coarse:pe-2'
         >
           {ids.slice(0, INLINE_CHIPS).map((vmId) => (
             <VmChip
@@ -449,7 +452,7 @@ export function ProxyRow({
 
         <div
           role='cell'
-          className='ms-auto flex shrink-0 items-center gap-0.5 @3xl/plist:ms-0 pointer-coarse:gap-4'
+          className='ms-auto flex shrink-0 items-center gap-0.5 max-md:order-1 max-md:gap-1 @3xl/plist:ms-0 md:pointer-coarse:gap-4'
         >
           {onProbe ? (
             <TooltipActionButton
@@ -763,7 +766,7 @@ export function ProxyDetail({
         </DetailField>
         <DetailField label='已绑槽位'>
           <div className='space-y-1.5 pointer-coarse:space-y-4'>
-            <div className='flex flex-wrap items-center gap-1.5 pointer-coarse:gap-5'>
+            <div className='flex flex-wrap items-center gap-1.5 max-md:gap-2 md:pointer-coarse:gap-5'>
               {ids.map(chip)}
               {!ids.length ? (
                 <span className='text-muted-foreground'>还没有绑定槽位</span>

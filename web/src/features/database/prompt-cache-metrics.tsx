@@ -11,6 +11,7 @@ import {
   YAxis,
 } from 'recharts'
 import { fmtNum } from '@/lib/format'
+import { useIsMobile } from '@/hooks/use-mobile'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { EmptyState } from '@/components/empty-state'
@@ -113,6 +114,7 @@ export function PromptCacheMetricsPanel({
   window: PromptCacheWindow
   onWindowChange: (window: PromptCacheWindow) => void
 }) {
+  const isMobile = useIsMobile()
   const [showTable, setShowTable] = useState(false)
   const input = Number(stats?.window?.input_tokens || 0)
   const read = Number(stats?.window?.cache_read_tokens || 0)
@@ -233,7 +235,12 @@ export function PromptCacheMetricsPanel({
                     <LineChart
                       accessibilityLayer={false}
                       data={points}
-                      margin={{ top: 4, right: 12, bottom: 0, left: -8 }}
+                      margin={{
+                        top: 4,
+                        right: 12,
+                        bottom: 0,
+                        left: isMobile ? 0 : -8,
+                      }}
                     >
                       <CartesianGrid
                         vertical={false}
@@ -247,7 +254,7 @@ export function PromptCacheMetricsPanel({
                         interval='preserveStartEnd'
                         minTickGap={24}
                         tick={{
-                          fontSize: 10.5,
+                          fontSize: isMobile ? 12 : 10.5,
                           fill: 'var(--muted-foreground)',
                         }}
                       />
@@ -258,7 +265,7 @@ export function PromptCacheMetricsPanel({
                         width={44}
                         tickFormatter={(value: number) => `${value}%`}
                         tick={{
-                          fontSize: 10.5,
+                          fontSize: isMobile ? 12 : 10.5,
                           fill: 'var(--muted-foreground)',
                         }}
                       />

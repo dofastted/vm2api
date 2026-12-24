@@ -1533,7 +1533,7 @@ export function ShopOrders({
           ) : null}
         </section>
         <div
-          className={`grid min-w-0 items-start gap-4 ${ordersSide ? ordersSideClass : ''}`}
+          className={`grid min-w-0 items-start gap-4 max-md:grid-cols-[minmax(0,1fr)] ${ordersSide ? ordersSideClass : ''}`}
         >
           <section
             aria-label={presentation?.orders_title ?? '历史订单'}
@@ -1545,7 +1545,7 @@ export function ShopOrders({
               <h2 className='text-sm font-semibold'>
                 {presentation?.orders_title ?? '历史订单'}
               </h2>
-              <div className='flex flex-wrap items-center gap-1'>
+              <div className='flex min-w-0 flex-wrap items-center gap-1'>
                 {isAdmin && !device ? (
                   <Button
                     size='sm'
@@ -2143,7 +2143,7 @@ export function ShopOrders({
             target='_blank'
             rel='noreferrer'
             title='Telegram 群 @vm2api'
-            className='inline-flex h-8 items-center gap-1.5 rounded-md border border-[#229ED9]/40 bg-[#229ED9]/10 px-2.5 text-sm font-medium text-[#229ED9] outline-hidden transition-colors hover:bg-[#229ED9]/18 focus-visible:ring-2 focus-visible:ring-ring'
+            className='m-tap inline-flex h-8 items-center gap-1.5 rounded-md border border-[#229ED9]/40 bg-[#229ED9]/10 px-2.5 text-sm font-medium text-[#229ED9] outline-hidden transition-colors hover:bg-[#229ED9]/18 focus-visible:ring-2 focus-visible:ring-ring max-md:h-11 max-md:text-foreground'
           >
             <IconTelegram aria-hidden className='size-4 shrink-0' />
             TG 群
