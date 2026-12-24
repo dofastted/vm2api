@@ -1857,4 +1857,11 @@ mod tests {
         assert_eq!(report["ok"], true, "{report}");
         assert_eq!(report["items"][0]["result"], "skipped", "{report}");
     }
+
+    #[tokio::test]
+    async fn a_container_kept_by_its_label_is_restarted_onto_the_current_program() {
+        let (report, _) = switch_while_editing(false, b"old", true).await;
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["items"][0]["result"], "replaced", "{report}");
+    }
 }

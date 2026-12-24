@@ -411,17 +411,123 @@ mod tests {
         assert_eq!(report["items"][0]["result"], "replaced", "{report}");
     }
 
+    fn items(report: &Value) -> Vec<(&str, &str, &str)> {
+        report["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                (
+                    i["proxy_id"].as_str().unwrap(),
+                    i["was"].as_str().unwrap_or("-"),
+                    i["result"].as_str().unwrap(),
+                )
+            })
+            .collect()
+    }
+
     #[tokio::test]
-    async fn an_install_without_go_helpers_does_not_need_the_new_program() {
+    async fn an_install_with_no_helper_running_does_not_need_the_new_program() {
         let fake = Fake {
-            rust: vec!["rust"],
+            down: vec!["px"],
             no_program: true,
             ..Fake::default()
         };
 
-        let report = refresh_helpers(&fake, &["rust".to_owned()]).await;
+        let report = refresh_helpers(&fake, &["px".to_owned()]).await;
 
         assert_eq!(report["ok"], true, "{report}");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_new_program_rebuilds_nothing() {
+        let fake = Fake {
+            old: vec!["px"],
+            no_program: true,
+            ..Fake::default()
+        };
+
+        let report = refresh_helpers(&fake, &["px".to_owned()]).await;
+
+        assert!(fake.rebuilt.lock().is_empty(), "{report}");
+        assert_eq!(report["ok"], false, "{report}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_rust_helper_running_another_program_is_rebuilt() {
+        let fake = Fake {
+            rust: vec!["current"],
+            old: vec!["stale"],
+            ..Fake::default()
+        };
+        let ids = ["current", "stale"].map(str::to_owned);
+
+        let report = refresh_helpers(&fake, &ids).await;
+
+        assert_eq!(*fake.rebuilt.lock(), ["stale"], "{report}");
+        assert_eq!(items(&report), [("stale", "rust", "replaced")]);
+        assert_eq!(report["ok"], true, "{report}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_old_rust_helper_that_never_forwarded_does_not_fail_or_stop_the_pass() {
+        let fake = Fake {
+            old: vec!["stuck", "next"],
+            broken_before: vec!["stuck"],
+            ..Fake::default()
+        };
+        let ids = ["stuck", "next"].map(str::to_owned);
+
+        let report = refresh_helpers(&fake, &ids).await;
+
+        assert_eq!(*fake.rebuilt.lock(), ["stuck", "next"], "{report}");
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["items"][0]["result"], "replaced", "{report}");
+        assert_eq!(report["items"][0]["forwarding"], false, "{report}");
+        assert_eq!(report["items"][1]["result"], "replaced", "{report}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_old_rust_helper_that_forwarded_must_forward_afterwards() {
+        let fake = Fake {
+            old: vec!["bad", "later"],
+            broken_after: vec!["bad"],
+            ..Fake::default()
+        };
+        let ids = ["bad", "later"].map(str::to_owned);
+
+        let report = refresh_helpers(&fake, &ids).await;
+
+        assert_eq!(*fake.rebuilt.lock(), ["bad"], "{report}");
+        assert_eq!(report["ok"], false, "{report}");
+        assert_eq!(
+            items(&report),
+            [
+                ("bad", "rust", "failed"),
+                ("later", "rust", "not_attempted")
+            ]
+        );
+        assert_eq!(report["items"][0]["running"], "current", "{report}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_disabled_exit_is_left_alone_whatever_it_runs() {
+        let fake = Fake {
+            old: vec!["old-off"],
+            off: vec!["old-off", "go-off"],
+            broken_before: vec!["old-off", "go-off"],
+            ..Fake::default()
+        };
+        let ids = ["old-off", "go-off"].map(str::to_owned);
+
+        let report = refresh_helpers(&fake, &ids).await;
+
+        assert!(fake.rebuilt.lock().is_empty(), "{report}");
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(
+            items(&report),
+            [("old-off", "rust", "skipped"), ("go-off", "go", "skipped")]
+        );
     }
 
     #[test]
