@@ -107,8 +107,6 @@ const MAINTENANCE_ERROR_LABELS: Record<string, string> = {
     '检测到上次未完成的维护事务，请执行「修复安装」或「恢复推理环境」',
   gemini_host_bundle_outdated:
     '宿主机 Gemini 维护与运行脚本版本落后于控制面，同步前不能安装、修复或更新 CRAGGemini；请到「设置 › Google › 宿主」复制宿主同步命令（更新 install.sh 后执行 prepare-gemini）',
-  gemini_maintenance_bundle_outdated:
-    '宿主机 Gemini 维护与运行脚本版本落后于控制面，请在宿主机执行单组件升级（prepare-gemini）',
   gemini_maintenance_lock_invalid:
     '维护锁文件属主或权限异常，请联系宿主机管理员修复',
   gemini_maintenance_journal_invalid: '维护事务日志损坏，请由宿主机管理员核查',
@@ -349,7 +347,6 @@ export function isGeminiHostBundleOutdated(
     snapshot.checks.some(
       (item) =>
         item.code === 'gemini_host_bundle_outdated' ||
-        item.code === 'gemini_maintenance_bundle_outdated' ||
         (item.id === 'host_bundle' && item.state !== 'pass')
     )
   ) {
