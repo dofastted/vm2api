@@ -73,7 +73,7 @@ export function NodePoolBadges({
             params={{ poolId: pool.id }}
             title={`所属分组池：${pool.name} · ${promptHint}${pool.enabled ? '' : '（已停用）'}`}
             className={cn(
-              'inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] leading-none font-medium transition-colors hover:border-primary/60 hover:text-primary',
+              'm-hit inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] leading-none font-medium transition-colors hover:border-primary/60 hover:text-primary',
               pool.enabled
                 ? 'border-border/80 bg-background/80 text-foreground'
                 : 'border-dashed border-border text-muted-foreground opacity-75',

@@ -245,7 +245,11 @@ export function QuotaAccounts() {
             </div>
             <span className='set-list-end'>
               {own ? '单独设置' : '用这里的设置'}
-              <Link to='/vm/$id' params={{ id: vm.id }} className='set-link'>
+              <Link
+                to='/vm/$id'
+                params={{ id: vm.id }}
+                className='set-link m-tap'
+              >
                 查看<span className='sr-only'> {vm.name || vm.id}</span>
               </Link>
             </span>
