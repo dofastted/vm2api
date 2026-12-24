@@ -371,7 +371,31 @@ fn pre_commit_sse_error_from_event(event: &Value) -> PreCommitSseError {
     }
 }
 
+fn is_policy_refusal_code(code_lower: &str) -> bool {
+    matches!(
+        code_lower,
+        "content_filter"
+            | "content_filter_refusal"
+            | "refusal"
+            | "content_policy"
+            | "cyber_policy"
+            | "moderation_blocked"
+            | "safety_violation"
+            | "usage_policy"
+    )
+}
+
+/// Whether an SSE error of this `type`/`code` may be a policy refusal at all. Account faults such
+/// as `authentication_error` can quote the usage policy too and must keep their own class.
+pub fn sse_error_type_allows_policy_refusal(error_type: &str) -> bool {
+    let ty = error_type.trim().to_ascii_lowercase();
+    ty.is_empty() || ty == "invalid_request_error" || is_policy_refusal_code(&ty)
+}
+
 fn is_sse_policy_refusal_error(error_type_lower: &str, msg: &str) -> bool {
+    if !sse_error_type_allows_policy_refusal(error_type_lower) {
+        return false;
+    }
     let lower = msg.to_ascii_lowercase();
     let combined = if error_type_lower.is_empty() {
         lower.clone()
@@ -388,17 +412,7 @@ fn is_sse_policy_refusal_error(error_type_lower: &str, msg: &str) -> bool {
     if is_third_party_client {
         return false;
     }
-    if matches!(
-        error_type_lower,
-        "content_filter"
-            | "content_filter_refusal"
-            | "refusal"
-            | "content_policy"
-            | "cyber_policy"
-            | "moderation_blocked"
-            | "safety_violation"
-            | "usage_policy"
-    ) {
+    if is_policy_refusal_code(error_type_lower) {
         return true;
     }
     combined.contains("unable to respond")

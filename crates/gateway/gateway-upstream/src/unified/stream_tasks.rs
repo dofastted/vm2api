@@ -198,6 +198,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
             )
         };
     let mut raw_finish_error_message: Option<String> = None;
+    let mut transport_timed_out = false;
     let (outcome, truncated_resp_cap) = if let Some(done_outcome) = pre_commit_verified_outcome {
         (Some(done_outcome), None)
     } else {
@@ -257,7 +258,8 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                             break;
                         }
                     }
-                    Ok(Some(Err(_))) => {
+                    Ok(Some(Err(err))) => {
+                        transport_timed_out = err.kind.as_error_class() == ErrorClass::Timeout;
                         truncated = true;
                         break;
                     }
@@ -422,11 +424,19 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
             telemetry.observed_service_tier.clone(),
         )
     };
-    let mid_stream_refusal = stream_err_class == Some(ErrorClass::Refusal)
-        || stream_err_message.as_deref().is_some_and(|msg| {
-            classify_upstream_400_error(400, stream_err_type.as_deref(), msg, None)
-                .is_some_and(|v| v.is_policy_refusal)
-        });
+    let mid_stream_verdict = stream_err_message
+        .as_deref()
+        .filter(|_| {
+            gateway_proto::sse_error_type_allows_policy_refusal(
+                stream_err_type.as_deref().unwrap_or(""),
+            )
+        })
+        .and_then(|msg| classify_upstream_400_error(400, stream_err_type.as_deref(), msg, None))
+        .filter(|v| v.is_policy_refusal);
+    let mid_stream_refusal =
+        stream_err_class == Some(ErrorClass::Refusal) || mid_stream_verdict.is_some();
+    // A refused stream cut off without an error frame is still a refusal, not an account fault.
+    let ended_as_refusal = mid_stream_refusal || (truncated && saw_refusal && !transport_timed_out);
     if !truncated
         && stream_err_class.is_none()
         && let Some(read) = pending_read
@@ -474,7 +484,11 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
             .ok()
             .flatten();
         {
-            let allow_device_ban = refusal_marker != "refusal:reasoning_extraction"
+            let is_reasoning_extraction = refusal_marker == "refusal:reasoning_extraction"
+                || mid_stream_verdict
+                    .as_ref()
+                    .is_some_and(|v| v.reason == "upstream:reasoning_extraction");
+            let allow_device_ban = !is_reasoning_extraction
                 || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
             let refusal_body = inbound_json.as_deref().unwrap_or(&Value::Null);
             let refusal_hdrs = flatten_headers_lowercase(&ctx_clone.headers);
@@ -498,7 +512,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
 
     if truncated || stream_err_class.is_some() {
         let exit_id = lease_guard.exit_id().map(str::to_owned);
-        let release_err_class = if mid_stream_refusal {
+        let release_err_class = if ended_as_refusal {
             ErrorClass::Refusal
         } else {
             stream_err_class.unwrap_or(ErrorClass::Server5xx)
@@ -510,7 +524,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                 ReleaseOutcome::Error
             },
             FailureReport {
-                http_status: if mid_stream_refusal { 400 } else { 502 },
+                http_status: if ended_as_refusal { 400 } else { 502 },
                 error_class: release_err_class,
                 error_message: stream_err_message
                     .clone()
@@ -578,14 +592,14 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         .map(str::to_owned)
         .or(telemetry.observed_stop_reason)
         .or_else(|| mid_stream_refusal.then(|| "refusal".to_owned()));
-    let final_state = if mid_stream_refusal {
+    let final_state = if ended_as_refusal {
         "refusal"
     } else if truncated || stream_err_class.is_some() {
         "incomplete"
     } else {
         "verified"
     };
-    let error_code = if mid_stream_refusal {
+    let error_code = if ended_as_refusal {
         stream_err_type.or_else(|| Some("refusal".to_owned()))
     } else if truncated || stream_err_class.is_some() {
         Some(
@@ -1856,10 +1870,27 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     }
     drop(stream_gemini_lineage_lease);
 
-    let mid_stream_refusal = stream_error.as_ref().is_some_and(|err| {
-        classify_upstream_400_error(400, Some(err.code.as_str()), &err.message, None)
-            .is_some_and(|v| v.is_policy_refusal)
-    });
+    let mid_stream_verdict = stream_error
+        .as_ref()
+        .filter(|err| {
+            // Decoders prefer `error.code` over `error.type`; an `invalid_request_error` type then
+            // only survives as status 400.
+            err.status == 400
+                || gateway_proto::sse_error_type_allows_policy_refusal(err.code.as_str())
+        })
+        .and_then(|err| {
+            classify_upstream_400_error(400, Some(err.code.as_str()), &err.message, None)
+        })
+        .filter(|v| v.is_policy_refusal);
+    let mid_stream_refusal = mid_stream_verdict.is_some();
+    // The Anthropic decoder holds `Stop` back until `message_stop`, which a truncated stream lacks.
+    saw_refusal |= truncated && decoder.has_pending_refusal();
+    // A refused stream cut off without an error frame is still a refusal, not an account fault.
+    let ended_as_refusal = mid_stream_refusal
+        || (truncated
+            && saw_refusal
+            && !saw_error_event
+            && transport_error.is_none_or(|k| k.as_error_class() != ErrorClass::Timeout));
     let stream_error_code = stream_error.as_ref().map(|error| error.code.clone());
     let stream_error_message = stream_error
         .as_ref()
@@ -1907,7 +1938,11 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             .ok()
             .flatten();
         {
-            let allow_device_ban = refusal_marker != "refusal:reasoning_extraction"
+            let is_reasoning_extraction = refusal_marker == "refusal:reasoning_extraction"
+                || mid_stream_verdict
+                    .as_ref()
+                    .is_some_and(|v| v.reason == "upstream:reasoning_extraction");
+            let allow_device_ban = !is_reasoning_extraction
                 || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
             let refusal_body = inbound_json.as_deref().unwrap_or(&Value::Null);
             let refusal_hdrs = flatten_headers_lowercase(&ctx_clone.headers);
@@ -1931,7 +1966,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
 
     if truncated || saw_error_event {
         let exit_id = lease_guard.exit_id().map(str::to_owned);
-        let failure = if mid_stream_refusal {
+        let failure = if ended_as_refusal {
             FailureReport {
                 http_status: 400,
                 error_class: ErrorClass::Refusal,
@@ -1999,7 +2034,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         .clone()
         .or(req_service_tier_conv);
     let total_ms = started_at.elapsed().as_millis() as i64;
-    let (final_state, error_code) = if mid_stream_refusal {
+    let (final_state, error_code) = if ended_as_refusal {
         (
             "refusal",
             stream_error_code
@@ -2015,7 +2050,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         )
     };
     let observed_stop_reason =
-        observed_stop_reason.or_else(|| mid_stream_refusal.then(|| "refusal".to_owned()));
+        observed_stop_reason.or_else(|| ended_as_refusal.then(|| "refusal".to_owned()));
     let gemini_log_action = if truncated || saw_error_event {
         if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
             clear_gemini_continuation_ids(
