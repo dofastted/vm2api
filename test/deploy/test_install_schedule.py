@@ -460,7 +460,7 @@ node() { printf 'node %s\n' "$*" >> "$TRACE"; }
             (root / "docker-compose.yml").write_text("services: {}\n")
             trace = root / "trace"
             result = run_installer(
-                f'INSTALL_DIR="$TEST_ROOT"; HOST_ARCH=amd64; {command}\n',
+                f'INSTALL_DIR="$TEST_ROOT"; HOST_ARCH=amd64; {command}\necho script-still-running\n',
                 mock=self.mock,
                 extra_env={"TEST_ROOT": tmp, "TRACE": str(trace), "HAS_CLI": "1", **env},
             )
@@ -471,6 +471,7 @@ node() { printf 'node %s\n' "$*" >> "$TRACE"; }
             "cmd_sync_crag_os", VM2API_PAYLOAD_BASE_URL="http://mirror.test"
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("script-still-running", result.stdout)
         sync = (
             "compose run --rm --no-deps -T -e VM2API_PAYLOAD_BASE_URL=http://mirror.test"
             " --entrypoint /opt/vm2api/image-bin/kin-gateway vm2api crag-os-sync"
