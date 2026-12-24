@@ -2756,8 +2756,35 @@ pub fn apply_upstream_response_telemetry(
     )
 }
 
+/// [`apply_upstream_response_telemetry`] for one upstream attempt that began at
+/// `attempt_started_at_ms`. The scheduler compares that start time with the slot's latest
+/// OAuth rotation to recognise an `auth_dead` observation that only reports the access token
+/// the rotation replaced (#4740).
+pub fn apply_upstream_attempt_response_telemetry(
+    engine: &SchedulerEngine,
+    node_key: NodeKey,
+    status: StatusCode,
+    headers: &HeaderMap,
+    body_snippet: Option<&str>,
+    attempt_started_at_ms: u64,
+) -> Option<TelemetryBatchResponse> {
+    if node_key.starts_with("codex_vm:") {
+        return None;
+    }
+    apply_response_at(
+        engine,
+        node_key,
+        status,
+        headers,
+        body_snippet,
+        ResponseSample::Attempt(attempt_started_at_ms),
+    )
+}
+
 pub(crate) enum ResponseSample<'a> {
     Other,
+    /// A Claude attempt that began at the carried epoch ms.
+    Attempt(u64),
     Codex(u64, &'a scheduler_proto::CodexGrant),
 }
 
@@ -2770,7 +2797,7 @@ pub(crate) fn apply_response_at(
     sample: ResponseSample<'_>,
 ) -> Option<TelemetryBatchResponse> {
     let now_ms = match sample {
-        ResponseSample::Other => engine.now_ms(),
+        ResponseSample::Other | ResponseSample::Attempt(_) => engine.now_ms(),
         ResponseSample::Codex(at, _) => at,
     };
     let signals = parse_passive_upstream_signals(status, headers, body_snippet, now_ms);
@@ -2864,6 +2891,12 @@ pub(crate) fn apply_response_at(
         node_key,
         schedulable: auth_dead_reason.as_ref().map(|_| false),
         unschedulable_reason: auth_dead_reason.map(Some),
+        // The scheduler reads this only on an `auth_dead` lock; the other updates carry it
+        // for uniformity and ignore it.
+        attempt_started_at_ms: match sample {
+            ResponseSample::Attempt(started_at_ms) => Some(started_at_ms),
+            ResponseSample::Other | ResponseSample::Codex(..) => None,
+        },
         quota_util_5h_pct: util_5h,
         quota_util_7d_pct: util_7d,
         quota_fable_util_7d_pct: util_fable_7d,
@@ -2894,7 +2927,9 @@ pub(crate) fn apply_response_at(
         nodes: vec![upd],
     };
     Some(match sample {
-        ResponseSample::Other => engine.update_telemetry_from(source, req),
+        ResponseSample::Other | ResponseSample::Attempt(_) => {
+            engine.update_telemetry_from(source, req)
+        }
         ResponseSample::Codex(at, grant) => engine.update_telemetry_from_at(source, req, at, grant),
     })
 }
