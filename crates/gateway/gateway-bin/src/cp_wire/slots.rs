@@ -524,6 +524,38 @@ impl EgressRunner for HostEgress {
         };
         exec.ensure_proxy(&proxy, cfg.as_ref()).await.map(|_| ())
     }
+    async fn replace_go_helpers(&self) -> Value {
+        if self.mock {
+            return json!({ "ok": true, "items": [] });
+        }
+        let (Some(exec), Some(svc)) = (
+            self.exec.get(),
+            self.proxies.get().and_then(std::sync::Weak::upgrade),
+        ) else {
+            return json!({ "ok": false, "error": SLOT_RUNTIME_UNWIRED, "items": [] });
+        };
+        let (rows, cfg) = {
+            let ctl = svc.ctl.lock().await;
+            let rows: Vec<(String, JsValue)> = ctl
+                .pool
+                .rows()
+                .iter()
+                .filter_map(|r| {
+                    let id = r.get("id")?.to_js_string();
+                    let row = JsValue::Object(r.clone());
+                    (!vm2_slot::naming::is_local_egress_proxy(Some(&row))).then_some((id, row))
+                })
+                .collect();
+            (rows, ctl.pool.config.clone())
+        };
+        let ids: Vec<String> = rows.iter().map(|(id, _)| id.clone()).collect();
+        let helpers = vm2_hostports::egress::replace::ExitHelpers {
+            exec: exec.as_ref(),
+            rows: &rows,
+            pool_config: Some(&cfg),
+        };
+        vm2_hostports::egress::replace::replace_go_helpers(&helpers, &ids).await
+    }
     async fn stop(&self, proxy_id: &str) {
         if let Some(exec) = self.exec.get() {
             let (_, cfg) = self.row_and_config(proxy_id).await;

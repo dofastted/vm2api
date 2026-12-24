@@ -50,6 +50,11 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
         (Method::Post, "/api/panel/proxies/import", post(import)),
         (Method::Post, "/api/panel/proxies/geo", post(geo_all)),
         (Method::Post, "/api/panel/proxies/probe", post(probe_all)),
+        (
+            Method::Post,
+            "/api/panel/proxies/replace-go",
+            post(replace_go),
+        ),
         (Method::Get, "/api/panel/proxies/config", get(get_config)),
         (Method::Put, "/api/panel/proxies/config", put(put_config)),
         (Method::Put, "/api/panel/proxies/:id", put(update)),
@@ -137,6 +142,11 @@ pub trait EgressRunner: Send + Sync {
     fn live(&self) -> bool;
     /// `ensureProxyEgress(proxy)`; `Err(error)` on failure.
     async fn ensure(&self, proxy_id: &str) -> Result<(), String>;
+    /// Rebuild the helpers still running the Go program, one at a time (vm2-hostports
+    /// `egress::replace`); its report.
+    async fn replace_go_helpers(&self) -> Value {
+        json!({ "ok": true, "items": [] })
+    }
     /// `stopProxyEgress(proxyId)`.
     async fn stop(&self, proxy_id: &str);
     /// For a running slot: `setScheduleHold(maintenance, { tag: hold_tag })` → `reloadSlotReady` →
@@ -966,6 +976,22 @@ async fn probe_all(State(state): State<PanelState>) -> Response {
     let r = c.svc.net.probe_all(&c.svc).await;
     state.pool_stream.notify_proxy_change();
     json(StatusCode::OK, &ok(r))
+}
+
+/// `POST /api/panel/proxies/replace-go`: switch the exit helpers that still run the Go program
+/// (`fleet-services` calls it after an upgrade).
+async fn replace_go(State(state): State<PanelState>) -> Response {
+    let c = match ctx(&state) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    let egress = Arc::clone(&c.svc.egress);
+    // Its own task: a caller that goes away must not cancel a half-done rebuild.
+    let report = tokio::spawn(async move { egress.replace_go_helpers().await })
+        .await
+        .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string(), "items": [] }));
+    state.pool_stream.notify_proxy_change();
+    json(StatusCode::OK, &ok(report))
 }
 
 /// `GET /api/panel/proxies/config`.

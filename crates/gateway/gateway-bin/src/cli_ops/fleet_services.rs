@@ -7,8 +7,9 @@
 //! 2. wrap-cli sync: local slots take the new kernel / cli-node files, node slots move onto a
 //!    content-hashed image with the same payload
 //! 3. telemetry: publish the saved VM-native policy and await its acknowledgment
+//! 4. exit helpers still running the Go program are rebuilt one at a time
 //!
-//! `--reconcile` asks for the fleet reconcile instead of 2 and 3.
+//! `--reconcile` asks for the fleet reconcile instead of 2 to 4.
 
 use std::time::Duration;
 
@@ -317,6 +318,31 @@ fn refresh_outcome(mut report: Value, kernels: Value) -> Done {
     }
 }
 
+/// Adds the exit-helper switch to the refresh: every helper left on Go is named, and a failed
+/// switch fails the upgrade.
+fn egress_outcome(mut done: Done, egress: Value) -> Done {
+    if let Some(error) = egress["error"].as_str() {
+        done.warnings
+            .push(format!("exit helpers were not switched from Go: {error}"));
+    }
+    for item in egress["items"].as_array().into_iter().flatten() {
+        let id = item["proxy_id"].as_str().unwrap_or("-");
+        let why = item["error"].as_str().unwrap_or("");
+        done.warnings.push(match item["result"].as_str() {
+            Some("replaced") => continue,
+            Some("failed") => format!("exit helper {id} FAILED to switch from Go: {why}"),
+            Some("not_attempted") => {
+                format!("exit helper {id} still runs Go: not attempted after the failure")
+            }
+            Some("kept_go") => format!("exit helper {id} still runs Go: KIN_EGRESS_ENGINE=go"),
+            _ => format!("exit helper {id} left as it is: {why}"),
+        });
+    }
+    done.ok &= egress["ok"] == true;
+    done.report["egress_switch"] = egress;
+    done
+}
+
 fn reconcile_outcome(report: Value) -> Done {
     let deferred: Vec<&Value> = report["items"]
         .as_array()
@@ -394,7 +420,18 @@ async fn execute(cli: &Cli, env: &SlotEnv) -> Result<Done, String> {
         timeout,
     )
     .await?;
-    Ok(refresh_outcome(report, kernel_summary(&kernels)))
+    // Last: the slots have their new files, and each switch cuts that exit's connections once.
+    let egress = post(
+        &gateway,
+        "/api/panel/proxies/replace-go",
+        &json!({}),
+        timeout,
+    )
+    .await?;
+    Ok(egress_outcome(
+        refresh_outcome(report, kernel_summary(&kernels)),
+        egress,
+    ))
 }
 
 pub fn run(args: &[String]) -> i32 {

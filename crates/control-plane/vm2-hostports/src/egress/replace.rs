@@ -1,0 +1,292 @@
+//! Post-upgrade switch of exit helpers that still run the Go program.
+//!
+//! A helper outlives the control plane, so an upgrade alone leaves the old Go process serving
+//! until something rebuilds it. One exit at a time: check it carries traffic now, rebuild it,
+//! check again, and only then go on. A failure stops the pass so the remaining exits keep the
+//! helper they have.
+
+use super::VmEgress;
+use crate::BoxFut;
+use serde_json::{Value, json};
+use std::io::{self, BufReader, Read};
+use std::path::Path;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use vm2_slot::egress::config::translate_proxy_row_metadata;
+use vm2_slot::jscompat_local::json::{JsObject, JsValue};
+
+/// Present in every Go executable (`runtime/debug` build info), in no Rust one. The file name
+/// says nothing: the Rust program may ship as `kin-egress`.
+const GO_MARKER: &[u8] = b"Go buildinf:";
+
+/// How long one forwarding check may take (the upstream resolver runs through the bound exit).
+pub const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub fn reader_is_go(reader: impl Read) -> io::Result<bool> {
+    let mut reader = BufReader::new(reader);
+    let mut window = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(false);
+        }
+        window.extend_from_slice(&chunk[..n]);
+        if window.windows(GO_MARKER.len()).any(|w| w == GO_MARKER) {
+            return Ok(true);
+        }
+        let keep = window.len().min(GO_MARKER.len() - 1);
+        window.drain(..window.len() - keep);
+    }
+}
+
+pub fn file_is_go(path: &Path) -> io::Result<bool> {
+    reader_is_go(std::fs::File::open(path)?)
+}
+
+/// One `A` query over TCP to the helper's DNS listener. The helper resolves it through the
+/// bound exit, so an answer proves the exit forwards, not only that the port is open. Sent once:
+/// repeated failures would push the Rust helper's breaker into its long cooldown.
+pub async fn dns_forwards(listen_dns: &str, name: &str, limit: Duration) -> Result<(), String> {
+    let mut query = vec![0x4b, 0x49, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in name.split('.') {
+        query.push(u8::try_from(label.len()).map_err(|_| "dns_name_too_long".to_owned())?);
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.extend_from_slice(&[0, 0, 1, 0, 1]);
+    let exchange = async {
+        // The DNS listener can come up just after the TCP one. A refused connection never
+        // reaches the helper, so waiting here costs nothing.
+        let mut stream = loop {
+            match tokio::net::TcpStream::connect(listen_dns).await {
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                other => break other?,
+            }
+        };
+        let len = u16::try_from(query.len()).unwrap_or(u16::MAX);
+        stream.write_all(&len.to_be_bytes()).await?;
+        stream.write_all(&query).await?;
+        let mut len = [0u8; 2];
+        stream.read_exact(&mut len).await?;
+        let mut reply = vec![0u8; usize::from(u16::from_be_bytes(len))];
+        stream.read_exact(&mut reply).await?;
+        io::Result::Ok(reply)
+    };
+    let reply = tokio::time::timeout(limit, exchange)
+        .await
+        .map_err(|_| format!("no DNS answer within {} s", limit.as_secs()))?
+        .map_err(|e| format!("DNS query to {listen_dns} failed: {e}"))?;
+    // NOERROR and NXDOMAIN both come from the upstream resolver; the helper answers SERVFAIL
+    // itself when it cannot reach one.
+    match reply.get(3).map(|b| b & 0x0f) {
+        Some(0 | 3) => Ok(()),
+        Some(code) => Err(format!("DNS answer rcode {code}")),
+        None => Err("short DNS answer".to_owned()),
+    }
+}
+
+/// The host operations of the pass (the running executor in production).
+pub trait Helpers: Send + Sync {
+    /// Whether the program new helpers start from is Go.
+    fn wanted_is_go(&self) -> Result<bool, String>;
+    /// The running helper of the exit: `None` = not running, `Some(true)` = Go.
+    fn running_is_go<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<Option<bool>, String>>;
+    fn forwards<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<(), String>>;
+    fn rebuild<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<(), String>>;
+}
+
+/// `{ ok, items: [{ proxy_id, result, ms?, error? }] }`. Results:
+/// `replaced` (`ms` = from the rebuild to the first forwarded query), `failed`, `not_attempted`
+/// (after a failure), `not_forwarding` (already broken before the switch, left alone),
+/// `unknown` (could not tell what is running, left alone), `kept_go` (the configured engine is
+/// Go). Exits that already run Rust or run nothing are not listed. Only a failed switch makes
+/// `ok` false: an exit that was broken beforehand must not fail every upgrade.
+pub async fn replace_go_helpers(helpers: &dyn Helpers, ids: &[String]) -> Value {
+    // An upgrade's refresh and a blue/green takeover must not walk the exits side by side.
+    static LANE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _lane = LANE.lock().await;
+    let wanted_go = match helpers.wanted_is_go() {
+        Ok(v) => v,
+        Err(error) => return json!({ "ok": false, "error": error, "items": [] }),
+    };
+    let mut items = Vec::new();
+    let mut ok = true;
+    for id in ids {
+        let left = |result: &str, error: String| json!({ "proxy_id": id, "result": result, "error": error });
+        match helpers.running_is_go(id).await {
+            Ok(Some(true)) => {}
+            Ok(_) => continue,
+            Err(error) => {
+                items.push(left("unknown", error));
+                continue;
+            }
+        }
+        if wanted_go {
+            items.push(json!({ "proxy_id": id, "result": "kept_go" }));
+            continue;
+        }
+        if !ok {
+            items.push(json!({ "proxy_id": id, "result": "not_attempted" }));
+            continue;
+        }
+        if let Err(error) = helpers.forwards(id).await {
+            items.push(left("not_forwarding", error));
+            continue;
+        }
+        let started = Instant::now();
+        match switch(helpers, id).await {
+            Ok(()) => items.push(json!({
+                "proxy_id": id,
+                "result": "replaced",
+                "ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            })),
+            Err(error) => {
+                ok = false;
+                items.push(left("failed", error));
+            }
+        }
+    }
+    json!({ "ok": ok, "items": items })
+}
+
+async fn switch(helpers: &dyn Helpers, id: &str) -> Result<(), String> {
+    helpers.rebuild(id).await?;
+    if helpers.running_is_go(id).await? != Some(false) {
+        return Err("the rebuilt helper is not running the new program".to_owned());
+    }
+    helpers.forwards(id).await
+}
+
+/// [`Helpers`] over the exit executor for the given pool rows.
+pub struct ExitHelpers<'a> {
+    pub exec: &'a dyn VmEgress,
+    pub rows: &'a [(String, JsValue)],
+    pub pool_config: Option<&'a JsObject>,
+}
+
+impl ExitHelpers<'_> {
+    fn row(&self, id: &str) -> Result<&JsValue, String> {
+        self.rows
+            .iter()
+            .find(|(row_id, _)| row_id == id)
+            .map(|(_, row)| row)
+            .ok_or_else(|| format!("proxy {id} not found"))
+    }
+}
+
+impl Helpers for ExitHelpers<'_> {
+    fn wanted_is_go(&self) -> Result<bool, String> {
+        self.exec.wanted_is_go()
+    }
+    fn running_is_go<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<Option<bool>, String>> {
+        self.exec.running_is_go(id)
+    }
+    fn forwards<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            let ipv6 =
+                self.pool_config.and_then(|c| c.get("ipv6_enabled")) == Some(&JsValue::Bool(true));
+            // The Rust helper refuses traffic for these, so a switch could not be checked.
+            let meta = translate_proxy_row_metadata(Some(self.row(id)?), Some(ipv6), "", "");
+            if meta.get("manually_disabled").is_some() || meta.get("policy_blocked").is_some() {
+                return Err("proxy is disabled or blocked".to_owned());
+            }
+            self.exec.forwards(id).await
+        })
+    }
+    fn rebuild<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.exec
+                .ensure_proxy(self.row(id)?, self.pool_config)
+                .await
+                .map(|_| ())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parking_lot::Mutex;
+
+    #[derive(Default)]
+    struct Fake {
+        rust: Vec<&'static str>,
+        broken_before: Vec<&'static str>,
+        broken_after: Vec<&'static str>,
+        rebuilt: Mutex<Vec<String>>,
+    }
+
+    impl Helpers for Fake {
+        fn wanted_is_go(&self) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn running_is_go<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<Option<bool>, String>> {
+            Box::pin(async move {
+                let rebuilt = self.rebuilt.lock().iter().any(|r| r == id);
+                Ok(Some(!rebuilt && !self.rust.iter().any(|r| *r == id)))
+            })
+        }
+        fn forwards<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<(), String>> {
+            Box::pin(async move {
+                let after = self.rebuilt.lock().iter().any(|r| r == id);
+                let broken = self.broken_before.iter().any(|r| *r == id)
+                    || (after && self.broken_after.iter().any(|r| *r == id));
+                if broken {
+                    Err("no answer".to_owned())
+                } else {
+                    Ok(())
+                }
+            })
+        }
+        fn rebuild<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<(), String>> {
+            self.rebuilt.lock().push(id.to_owned());
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn only_go_helpers_switch_and_the_first_broken_one_stops_the_pass() {
+        let fake = Fake {
+            rust: vec!["rust"],
+            broken_before: vec!["dead"],
+            broken_after: vec!["bad"],
+            ..Fake::default()
+        };
+        let ids = ["rust", "dead", "good", "bad", "later"].map(str::to_owned);
+
+        let report = replace_go_helpers(&fake, &ids).await;
+
+        assert_eq!(*fake.rebuilt.lock(), ["good", "bad"]);
+        assert_eq!(report["ok"], false);
+        let results: Vec<(&str, &str)> = report["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                (
+                    i["proxy_id"].as_str().unwrap(),
+                    i["result"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            results,
+            [
+                ("dead", "not_forwarding"),
+                ("good", "replaced"),
+                ("bad", "failed"),
+                ("later", "not_attempted"),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_go_marker_is_found_across_read_boundaries() {
+        let mut body = vec![0u8; 64 * 1024 - 4];
+        body.extend_from_slice(GO_MARKER);
+        assert!(reader_is_go(body.as_slice()).unwrap());
+        assert!(!reader_is_go(&b"kin-egress built by rustc"[..]).unwrap());
+    }
+}

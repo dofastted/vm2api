@@ -15,6 +15,8 @@
 //! Shared-mode slots (`runtime.egress_mode === 'shared'`, Node `ensureSharedEgressForVm`) are only
 //! checked (their network must exist) — no production slot runs shared egress (DIFFERENCES H-13).
 
+pub mod replace;
+
 use crate::BoxFut;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -929,6 +931,70 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> EgressExec<D, H, P> {
             .map_or(HelperStatus::Down, |(pid, _)| HelperStatus::Process(pid))
     }
 
+    /// One query through the exit's running helper ([`replace::dns_forwards`]).
+    pub async fn forwards(&self, proxy_id: &str) -> Result<(), String> {
+        let path = Path::new(&vm2_slot::naming::egress_run_dir(
+            &self.project_root,
+            proxy_id,
+        ))
+        .join("egress.json");
+        let listen = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| v["listen_dns"].as_str().map(str::to_owned))
+            .ok_or_else(|| format!("no listen_dns in {}", path.display()))?;
+        // A name no cache holds, so the answer has to come through the upstream.
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let name = format!("kin-{nonce:x}.example.com");
+        replace::dns_forwards(&listen, &name, replace::FORWARD_TIMEOUT).await
+    }
+
+    /// Whether the program a new helper would start from is Go (see [`replace`]).
+    pub fn wanted_is_go(&self) -> Result<bool, String> {
+        replace::file_is_go(&self.bin)
+            .map_err(|e| format!("cannot read {}: {e}", self.bin.display()))
+    }
+
+    /// Whether the helper running for the exit is the Go program: `None` = none is running.
+    /// Read from the running process itself, so a replaced file on disk does not mislead it.
+    pub async fn running_is_go(&self, proxy_id: &str) -> Result<Option<bool>, String> {
+        match self.helper_status(proxy_id).await {
+            HelperStatus::Down => Ok(None),
+            HelperStatus::Pending => Err("helper state unavailable".to_owned()),
+            HelperStatus::Process(pid) => {
+                replace::file_is_go(Path::new(&format!("/proc/{pid}/exe")))
+                    .map(Some)
+                    .map_err(|e| format!("cannot read the program of pid {pid}: {e}"))
+            }
+            HelperStatus::Container => {
+                let name = vm2_slot::naming::egress_container_name(proxy_id);
+                // Marker from `$1` so the shell's own arguments are not what grep reads.
+                let req = ExecRequest {
+                    cmd: [
+                        "sh",
+                        "-c",
+                        "grep -qaF \"$1\" /proc/1/exe",
+                        "sh",
+                        "Go buildinf:",
+                    ]
+                    .map(str::to_owned)
+                    .to_vec(),
+                    ..ExecRequest::default()
+                };
+                let out = DockerApi::exec(&self.docker, &name, &req)
+                    .await
+                    .map_err(|e| format!("docker exec {name}: {e}"))?;
+                match out.exit_code {
+                    0 => Ok(Some(true)),
+                    1 => Ok(Some(false)),
+                    code => Err(format!("docker exec {name}: exit {code}")),
+                }
+            }
+        }
+    }
+
     /// `persistedEgressRoutes(projectRoot, sharedEgressId(nodeId)).length` (egress.mjs:2694): the
     /// routes the node's shared helper is configured with (0 = no shared helper).
     pub fn shared_routes(&self, node_id: &str) -> usize {
@@ -1103,6 +1169,12 @@ pub trait VmEgress: Send + Sync {
     ) -> BoxFut<'a, Value>;
     /// [`EgressExec::shared_routes`].
     fn shared_routes(&self, node_id: &str) -> usize;
+    /// [`EgressExec::wanted_is_go`].
+    fn wanted_is_go(&self) -> Result<bool, String>;
+    /// [`EgressExec::running_is_go`].
+    fn running_is_go<'a>(&'a self, proxy_id: &'a str) -> BoxFut<'a, Result<Option<bool>, String>>;
+    /// [`EgressExec::forwards`].
+    fn forwards<'a>(&'a self, proxy_id: &'a str) -> BoxFut<'a, Result<(), String>>;
     fn helper_status<'a>(&'a self, proxy_id: &'a str) -> BoxFut<'a, HelperStatus>;
     /// Bridge recovery must not replace a helper on an inconclusive Docker inspect.
     fn helper_alive<'a>(&'a self, proxy_id: &'a str) -> BoxFut<'a, bool> {
@@ -1183,6 +1255,15 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> VmEgress for EgressExec<D, H, P>
     }
     fn shared_routes(&self, node_id: &str) -> usize {
         EgressExec::shared_routes(self, node_id)
+    }
+    fn wanted_is_go(&self) -> Result<bool, String> {
+        EgressExec::wanted_is_go(self)
+    }
+    fn running_is_go<'a>(&'a self, proxy_id: &'a str) -> BoxFut<'a, Result<Option<bool>, String>> {
+        Box::pin(EgressExec::running_is_go(self, proxy_id))
+    }
+    fn forwards<'a>(&'a self, proxy_id: &'a str) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(EgressExec::forwards(self, proxy_id))
     }
     fn helper_status<'a>(&'a self, proxy_id: &'a str) -> BoxFut<'a, HelperStatus> {
         Box::pin(EgressExec::helper_status(self, proxy_id))
