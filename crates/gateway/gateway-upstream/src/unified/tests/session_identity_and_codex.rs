@@ -4827,6 +4827,7 @@ fn openai_api_runner(base_url: &str, protocol: &str, routing: Value) -> Failover
         }],
         "pools": [{
             "id": "__virtual_api__", "queue_wait_ms": 5000,
+            "session_overflow_policy": "spill_immediately",
             "members": [{
                 "node_key": "api_endpoint:oai", "node_type": "api_endpoint", "node_id": "oai",
                 "enabled": true, "member_role": "active", "member_order": 1
