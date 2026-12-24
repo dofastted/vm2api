@@ -3341,6 +3341,7 @@ pub(crate) struct CodexPerSlotRefresher {
     token_url: String,
     locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
     recent_rotations: DashMap<String, (String, u64)>,
+    refresh_backoff: Arc<crate::cp_routes::codex_cred_runtime::CodexRefreshBackoff>,
 }
 
 impl CodexPerSlotRefresher {
@@ -3357,7 +3358,16 @@ impl CodexPerSlotRefresher {
             token_url: CODEX_OAUTH_TOKEN_URL.to_owned(),
             locks: DashMap::new(),
             recent_rotations: DashMap::new(),
+            refresh_backoff: Arc::new(
+                crate::cp_routes::codex_cred_runtime::CodexRefreshBackoff::default(),
+            ),
         }
+    }
+
+    pub(crate) fn refresh_backoff(
+        &self,
+    ) -> Arc<crate::cp_routes::codex_cred_runtime::CodexRefreshBackoff> {
+        Arc::clone(&self.refresh_backoff)
     }
 
     pub(crate) fn with_list_cache_invalidator(
@@ -3468,6 +3478,7 @@ impl CodexPerSlotRefresher {
         let vm_id = vm_id.trim();
         let access_token = access_token.trim();
         if !vm_id.is_empty() && !access_token.is_empty() {
+            self.refresh_backoff.clear(vm_id);
             self.recent_rotations
                 .insert(vm_id.to_owned(), (access_token.to_owned(), Self::now_ms()));
         }
@@ -3548,6 +3559,16 @@ impl CodexPerSlotRefresher {
             };
         }
 
+        if self
+            .refresh_backoff
+            .remaining_ms(vm_id, now_ms as i64)
+            .is_some()
+        {
+            return CodexAccessRefreshOutcome::Skipped {
+                reason: CompactString::const_new("refresh_backoff"),
+            };
+        }
+
         // The scheduler snapshot can be absent and does not carry the slot's node binding.
         let vm = vm2_slot::json_bridge::to_serde(&vm2_slot::jscompat_local::json::JsValue::Object(
             record,
@@ -3622,6 +3643,12 @@ impl CodexPerSlotRefresher {
             Ok(r) => r,
             Err(e) => {
                 warn!(vm_id = %vm_id, error = %e, "codex per-slot refresh request failed");
+                self.refresh_backoff.record_transient_failure(
+                    vm_id,
+                    0,
+                    None,
+                    Self::now_ms() as i64,
+                );
                 return CodexAccessRefreshOutcome::Skipped {
                     reason: CompactString::const_new(if e.is_timeout() {
                         "refresh_timeout"
@@ -3633,6 +3660,12 @@ impl CodexPerSlotRefresher {
         };
 
         let status = resp.status().as_u16();
+        let retry_after_ms = crate::cp_routes::codex_cred_runtime::parse_retry_after_ms(
+            resp.headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+            Self::now_ms() as i64,
+        );
         let raw_text = resp.text().await.unwrap_or_default();
         let payload: Value = serde_json::from_str(&raw_text).unwrap_or(Value::Null);
 
@@ -3640,6 +3673,7 @@ impl CodexPerSlotRefresher {
             return stale();
         }
         if let Some(reason) = Self::is_grant_dead_oauth_error(status, &payload, &raw_text) {
+            self.refresh_backoff.clear(vm_id);
             let observed_at_ms = Self::now_ms();
             if let Some(ref store) = self.vm2_store {
                 let store = store.clone();
@@ -3661,6 +3695,12 @@ impl CodexPerSlotRefresher {
         }
 
         if status >= 400 {
+            self.refresh_backoff.record_transient_failure(
+                vm_id,
+                status,
+                retry_after_ms,
+                Self::now_ms() as i64,
+            );
             return CodexAccessRefreshOutcome::Skipped {
                 reason: CompactString::from(format!("refresh_http_{status}")),
             };
