@@ -1092,7 +1092,7 @@ trait TopologyDataPort: Send + Sync {
     fn routing_applied(&self, _snapshot: Arc<gateway_store::RoutingSnapshot>) {}
     fn set_scope_accounts(&self, accounts: HashMap<String, Arc<Value>>);
     async fn load_pg(&self, day_key: &str) -> PgTopologyReads;
-    async fn fetch_gemini(&self, timeout: Duration) -> GeminiHostListFetch;
+    async fn fetch_gemini(&self, timeout: Duration, body: &mut Vec<u8>) -> GeminiHostListFetch;
 }
 
 struct StoreTopologyDataPort {
@@ -1169,8 +1169,15 @@ impl TopologyDataPort for StoreTopologyDataPort {
         }
     }
 
-    async fn fetch_gemini(&self, timeout: Duration) -> GeminiHostListFetch {
-        fetch_gemini_host_list_with_timeout(timeout).await
+    async fn fetch_gemini(&self, timeout: Duration, body: &mut Vec<u8>) -> GeminiHostListFetch {
+        #[cfg(unix)]
+        return fetch_gemini_host_list_into(&resolve_gemini_host_socket_path(), timeout, body)
+            .await;
+        #[cfg(not(unix))]
+        {
+            let _ = (timeout, body);
+            GeminiHostListFetch::SocketAbsent
+        }
     }
 }
 
@@ -1438,8 +1445,17 @@ fn resolve_gemini_host_socket_path() -> PathBuf {
     PathBuf::from(raw)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 async fn fetch_gemini_host_list_from(socket_path: &Path, timeout: Duration) -> GeminiHostListFetch {
+    fetch_gemini_host_list_into(socket_path, timeout, &mut Vec::new()).await
+}
+
+#[cfg(unix)]
+async fn fetch_gemini_host_list_into(
+    socket_path: &Path,
+    timeout: Duration,
+    body_bytes: &mut Vec<u8>,
+) -> GeminiHostListFetch {
     use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
     use hyper_util::rt::TokioIo;
@@ -1481,7 +1497,6 @@ async fn fetch_gemini_host_list_from(socket_path: &Path, timeout: Duration) -> G
             return GeminiHostListFetch::TransientError("http_status");
         }
 
-        let mut body_bytes = Vec::new();
         let mut body = resp.into_body();
         while let Some(frame_res) = body.frame().await {
             let frame = match frame_res {
@@ -1497,7 +1512,7 @@ async fn fetch_gemini_host_list_from(socket_path: &Path, timeout: Duration) -> G
         }
         drop(_conn_guard);
 
-        match parse_gemini_host_list(&body_bytes) {
+        match parse_gemini_host_list(body_bytes) {
             Ok(view) => GeminiHostListFetch::Loaded(view),
             Err(stage) => GeminiHostListFetch::TransientError(stage),
         }
@@ -1507,17 +1522,6 @@ async fn fetch_gemini_host_list_from(socket_path: &Path, timeout: Duration) -> G
         Ok(res) => res,
         Err(_) => GeminiHostListFetch::TransientError("timeout"),
     }
-}
-
-#[cfg(unix)]
-async fn fetch_gemini_host_list_with_timeout(timeout: Duration) -> GeminiHostListFetch {
-    let socket_path = resolve_gemini_host_socket_path();
-    fetch_gemini_host_list_from(&socket_path, timeout).await
-}
-
-#[cfg(not(unix))]
-async fn fetch_gemini_host_list_with_timeout(_timeout: Duration) -> GeminiHostListFetch {
-    GeminiHostListFetch::SocketAbsent
 }
 
 fn project_gemini_envs_from_host(
@@ -1713,6 +1717,7 @@ struct RustTopologyInner {
     version: AtomicU64,
     last: Mutex<Option<LastTopologyBuild>>,
     gemini_host: Mutex<GeminiHostCache>,
+    gemini_panel: OnceLock<std::sync::Weak<vm2_gemini_admin::GeminiPanel>>,
     auto_tier_checked_at: AtomicU64,
     config_retry: Mutex<ConfigRetryState>,
     config_retry_min_ms: u64,
@@ -1777,6 +1782,7 @@ impl RustTopologyController {
                 version: AtomicU64::new(initial_ver),
                 last: Mutex::new(None),
                 gemini_host: Mutex::new(GeminiHostCache::default()),
+                gemini_panel: OnceLock::new(),
                 auto_tier_checked_at: AtomicU64::new(0),
                 config_retry: Mutex::new(ConfigRetryState::default()),
                 config_retry_min_ms,
@@ -1847,7 +1853,23 @@ impl RustTopologyController {
         };
         let gemini_fetch_fut = async {
             if should_fetch_gemini {
-                Some(self.inner.data_port.fetch_gemini(gemini_timeout).await)
+                let started = std::time::Instant::now();
+                let mut body = Vec::new();
+                let result = self
+                    .inner
+                    .data_port
+                    .fetch_gemini(gemini_timeout, &mut body)
+                    .await;
+                if matches!(result, GeminiHostListFetch::Loaded(_))
+                    && let Some(panel) = self
+                        .inner
+                        .gemini_panel
+                        .get()
+                        .and_then(std::sync::Weak::upgrade)
+                {
+                    panel.observe_host_list(started, body);
+                }
+                Some(result)
             } else {
                 None
             }
@@ -4528,6 +4550,18 @@ impl WiredGatewayRuntime {
         })
     }
 
+    #[cfg(unix)]
+    pub(crate) fn attach_gemini_panel(&self, plane: &crate::cp_wire::gemini::GeminiPlane) {
+        if let Some(controller) = &self.rust_topology_controller
+            && plane.host_client.socket_path() == resolve_gemini_host_socket_path()
+        {
+            let _ = controller
+                .inner
+                .gemini_panel
+                .set(Arc::downgrade(&plane.panel));
+        }
+    }
+
     pub(crate) fn gemini_resync_callback(
         &self,
         wake: crate::cp_wire::slots::ResyncCallback,
@@ -6328,7 +6362,11 @@ mod tests {
             }
         }
 
-        async fn fetch_gemini(&self, timeout: Duration) -> GeminiHostListFetch {
+        async fn fetch_gemini(
+            &self,
+            timeout: Duration,
+            _body: &mut Vec<u8>,
+        ) -> GeminiHostListFetch {
             let (delay, out) = {
                 let mut st = self.state.lock();
                 st.gemini_fetch_count += 1;
