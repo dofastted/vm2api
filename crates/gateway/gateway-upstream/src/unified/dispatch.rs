@@ -261,7 +261,29 @@ impl FailoverRunner {
                 )
                 .into());
             }
-            (raw_fb_timeout_ms.min(rem_ms.max(1)), raw_idle_timeout_ms)
+            if slot_ctx.channel == TargetChannel::GeminiCrag
+                && crate::gemini_timeout_scope::gemini_remaining_budget_insufficient(
+                    raw_fb_timeout_ms,
+                    rem_ms,
+                )
+            {
+                return Err(UpstreamStreamError::new(
+                    crate::error::UpstreamTransportKind::Timeout,
+                    format!(
+                        "upstream pre-commit deadline insufficient for Gemini attempt (remaining_ms={rem_ms}, base_fb_ms={raw_fb_timeout_ms})"
+                    ),
+                )
+                .into());
+            }
+            let eff_fb_ms = if slot_ctx.channel == TargetChannel::GeminiCrag {
+                crate::gemini_timeout_scope::gemini_effective_attempt_fb_ms(
+                    raw_fb_timeout_ms,
+                    rem_ms,
+                )
+            } else {
+                raw_fb_timeout_ms.min(rem_ms.max(1))
+            };
+            (eff_fb_ms, raw_idle_timeout_ms)
         } else {
             (raw_fb_timeout_ms, raw_idle_timeout_ms)
         };

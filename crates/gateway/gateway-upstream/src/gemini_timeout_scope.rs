@@ -24,6 +24,44 @@ pub const GATEWAY_POLICY_MIN_MS: u64 = 100;
 /// The Rust UDS wait outlives the kernel's own first-byte deadline by this much, so the kernel
 /// answers `504 first_byte_timeout` and cancels its turn before the socket is dropped.
 pub const KERNEL_FIRST_BYTE_GRACE_MS: u64 = 5_000;
+/// Minimum viable remaining first-byte budget (excluding `KERNEL_FIRST_BYTE_GRACE_MS`) before
+/// launching a Gemini attempt when the configured base budget is at least that large. Prevents
+/// a 55s pre-commit cap from shrinking Attempt 2/3 down to `100ms` and amplifying fake
+/// `504 first_byte_timeout` errors onto healthy accounts.
+pub const MIN_RETRY_FIRST_BYTE_MS: u64 = 10_000;
+
+/// Safe fallback for `gateway_policy.queue_wait_ms` when `routing.gemini.pool.queue_timeout_ms`
+/// is unset or zero. Keeps hidden kernel queues bounded below the old `20_000ms` blackhole default.
+pub const DEFAULT_GEMINI_QUEUE_WAIT_MS: u64 = 8_000;
+/// Upper bound of a tight pre-commit deadline window (e.g. non-keepalive `55s`) where Attempt 1
+/// is capped to half of `rem_ms` so Attempt 2 still keeps a viable budget (`>= min_total`).
+pub const TIGHT_SPLIT_DEADLINE_MAX_MS: u64 = 60_000;
+
+/// Returns `true` when `rem_ms` is too small to run a meaningful Gemini turn given `raw_fb_ms`.
+/// Tight explicit timeouts (e.g. test configs with `raw_fb_ms < GRACE + MIN_RETRY`) are unaffected.
+pub fn gemini_remaining_budget_insufficient(raw_fb_ms: u64, rem_ms: u64) -> bool {
+    let min_total = KERNEL_FIRST_BYTE_GRACE_MS.saturating_add(MIN_RETRY_FIRST_BYTE_MS);
+    raw_fb_ms >= min_total && rem_ms < min_total
+}
+
+/// Computes the effective first-byte budget for a Gemini attempt under a pre-commit deadline.
+/// When a tight deadline (e.g. `55s`) still fits at least two viable attempts (`>= 30s`),
+/// Attempt 1 is capped at `rem_ms / 2` (rounded up) so a stalling node cannot burn `50s` and
+/// starve Attempt 2. Once `rem_ms < 2 * min_total` (or for long-context deadlines `> 60s`),
+/// the attempt receives `raw_fb_ms.min(rem_ms)`.
+pub fn gemini_effective_attempt_fb_ms(raw_fb_ms: u64, rem_ms: u64) -> u64 {
+    let capped = raw_fb_ms.min(rem_ms.max(1));
+    let min_total = KERNEL_FIRST_BYTE_GRACE_MS.saturating_add(MIN_RETRY_FIRST_BYTE_MS);
+    let two_attempt_min = min_total.saturating_mul(2);
+    if raw_fb_ms >= two_attempt_min
+        && rem_ms >= two_attempt_min
+        && rem_ms <= TIGHT_SPLIT_DEADLINE_MAX_MS
+    {
+        capped.min(rem_ms.div_ceil(2))
+    } else {
+        capped
+    }
+}
 
 const BYTES_PER_TOKEN: u64 = 4;
 const MAX_COUNTED_BYTES: u64 = 16 * 1024 * 1024;
@@ -161,7 +199,7 @@ pub fn build_gateway_policy(
     stream_idle_timeout_ms: u64,
 ) -> Value {
     json!({
-        "queue_wait_ms": clamp_policy_ms(pool_ms(routing, "queue_timeout_ms", 20_000)),
+        "queue_wait_ms": clamp_policy_ms(pool_ms(routing, "queue_timeout_ms", DEFAULT_GEMINI_QUEUE_WAIT_MS)),
         "first_byte_timeout_ms": clamp_policy_ms(first_byte_timeout_ms),
         "stream_idle_timeout_ms": clamp_policy_ms(stream_idle_timeout_ms),
     })
@@ -214,7 +252,33 @@ mod tests {
         let p = build_gateway_policy(&json!({}), 180_000, 180_000);
         assert_eq!(
             p,
-            json!({"queue_wait_ms": 20_000, "first_byte_timeout_ms": 180_000, "stream_idle_timeout_ms": 180_000})
+            json!({"queue_wait_ms": 8_000, "first_byte_timeout_ms": 180_000, "stream_idle_timeout_ms": 180_000})
         );
+    }
+
+    #[test]
+    fn effective_attempt_fb_splits_tight_55s_budget_without_capping_long_deadlines() {
+        // 55s pre-commit deadline with 90s base: Attempt 1 gets 27.5s (leaving 27.5s for Attempt 2).
+        assert_eq!(gemini_effective_attempt_fb_ms(90_000, 55_000), 27_500);
+        // Attempt 2 sees 27.5s (< 30s) and receives the entire remaining budget.
+        assert_eq!(gemini_effective_attempt_fb_ms(90_000, 27_500), 27_500);
+        // Long deadlines (> 60s) and tight explicit test timeouts are left untouched.
+        assert_eq!(gemini_effective_attempt_fb_ms(180_000, 120_000), 120_000);
+        assert_eq!(gemini_effective_attempt_fb_ms(20_000, 55_000), 20_000);
+        assert_eq!(gemini_effective_attempt_fb_ms(80, 80), 80);
+    }
+
+    #[test]
+    fn remaining_budget_guard_prevents_doomed_100ms_retry_without_affecting_tight_tests() {
+        // Production: 90s base budget, only 5.03s left after Attempt 1 timed out at 50s.
+        assert!(gemini_remaining_budget_insufficient(90_000, 5_030));
+        assert!(gemini_remaining_budget_insufficient(55_000, 14_999));
+        // Healthy remaining budget still proceeds.
+        assert!(!gemini_remaining_budget_insufficient(90_000, 15_000));
+        assert!(!gemini_remaining_budget_insufficient(90_000, 30_000));
+        // Tight explicit test timeouts are left untouched.
+        assert!(!gemini_remaining_budget_insufficient(80, 80));
+        assert!(!gemini_remaining_budget_insufficient(1, 1));
+        assert!(!gemini_remaining_budget_insufficient(5_000, 1_000));
     }
 }

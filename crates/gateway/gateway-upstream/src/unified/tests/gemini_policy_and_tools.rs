@@ -3560,7 +3560,7 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                 json!(175_000),
                 "kernel first-byte = 180s pool default minus 5s grace: {policy}"
             );
-            assert_eq!(policy["queue_wait_ms"], json!(20_000));
+            assert_eq!(policy["queue_wait_ms"], json!(8_000));
             assert!(
                 policy["stream_idle_timeout_ms"].as_u64().unwrap() >= 100,
                 "{policy}"
