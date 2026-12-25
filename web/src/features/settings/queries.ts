@@ -64,6 +64,14 @@ export function routingQueryOptions() {
   })
 }
 
+/** 显示账号上限和调度状态的查询，按前缀刷新。 */
+export const ACCOUNT_KEYS = [
+  ['panel', 'vms'],
+  ['panel', 'vm'],
+  ['panel', 'gemini-environments'],
+  ['panel', 'gemini-stats'],
+] as const
+
 export function updatePanelRouting(body: Record<string, unknown>) {
   return api<RoutingReceipt>('/api/panel/routing', {
     method: 'PUT',
