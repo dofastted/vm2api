@@ -269,6 +269,18 @@ pub fn websocket(body: &Value) -> VResult {
             "invalid_codex_analytics",
         )?;
     }
+    if codex.contains_key("media") {
+        let code = "invalid_codex_media";
+        let Some(media) = plain_object(codex.get("media")) else {
+            return Err(bad(code, "codex.media 必须是对象"));
+        };
+        for key in media.keys() {
+            if !vm2_core::routing::CodexMedia::KEYS.contains(&key.as_str()) {
+                return Err(bad(code, format!("codex.media.{key} 不受支持")));
+            }
+            v_bool(media, key, "codex.media", code)?;
+        }
+    }
     if let Some(p) = codex.get("pool") {
         let Some(pool) = plain_object(Some(p)) else {
             return Err(bad("invalid_codex_pool", "codex.pool 必须是对象"));
