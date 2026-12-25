@@ -2367,10 +2367,16 @@ pub(super) fn run_sanitizer_with_prefix_cache(
                     } else {
                         String::new()
                     };
-                    let signature_tag = if anthropic_cfg.preserve_thinking_signatures {
-                        ":keep-sig"
-                    } else {
-                        ":strip-sig"
+                    let signature_tag = match anthropic_cfg.thinking_signature_policy(slot_ctx) {
+                        gateway_sanitize::anthropic::ThinkingSignaturePolicy::PreserveAll => {
+                            ":keep-sig"
+                        }
+                        gateway_sanitize::anthropic::ThinkingSignaturePolicy::PreserveTargetAccountOnly => {
+                            ":own-sig"
+                        }
+                        gateway_sanitize::anthropic::ThinkingSignaturePolicy::StripAll => {
+                            ":strip-sig"
+                        }
                     };
                     format!(
                         "{key_scope}:{}:{}:{seed}{pur_tag}{rg_tag}{signature_tag}",

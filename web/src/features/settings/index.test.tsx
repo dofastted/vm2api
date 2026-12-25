@@ -408,6 +408,62 @@ describe('SettingsPage', () => {
     expect(render('google-probe')).not.toContain('没有可用账号时直接报错')
   })
 
+  it('renders and saves both Anthropic thinking signature controls and repair dependency', async () => {
+    const server = structuredClone(SERVER) as Record<string, unknown>
+    ;(
+      server.vendors as { anthropic: { scheduler: Record<string, unknown> } }
+    ).anthropic.scheduler.signature_repair = false
+    client.setQueryData(routingQueryOptions().queryKey, server)
+
+    const initial = render('anthropic-session')
+    expect(initial).toContain('入站请求思考签名')
+    expect(initial).toContain('切换槽位思考签名')
+    expect(initial).toContain('正常请求保留历史思考签名。')
+    expect(initial).toContain(
+      '切换槽位或换号时剥离历史思考签名，避免跨账号报错。'
+    )
+    expect(initial).not.toContain(
+      '先将「入站请求思考签名」或「切换槽位思考签名」设为不剥离。'
+    )
+
+    // 把入站请求改为「剥离」后，两项均为剥离，签名报错自动修复被锁定。
+    const stripButtons = (ui.clicks as Click[]).filter(
+      (item) => item.text === '剥离'
+    )
+    expect(stripButtons).toHaveLength(2)
+    stripButtons[0].run()
+    const bothStripped = render()
+    expect(bothStripped).toContain(
+      '先将「入站请求思考签名」或「切换槽位思考签名」设为不剥离。'
+    )
+
+    // 再把切换槽位改为「不剥离」，签名报错自动修复重新解锁。
+    const keepButtons = (ui.clicks as Click[]).filter(
+      (item) => item.text === '不剥离'
+    )
+    expect(keepButtons).toHaveLength(2)
+    keepButtons[1].run()
+    const switchKept = render()
+    expect(switchKept).not.toContain(
+      '先将「入站请求思考签名」或「切换槽位思考签名」设为不剥离。'
+    )
+    expect(switchKept).toContain('Anthropic · 改了 2 项')
+
+    const saved = await press('保存 Anthropic')
+    expect(bodies()).toEqual([
+      [
+        '/api/panel/routing',
+        {
+          compatibility: {
+            preserve_thinking_signatures: false,
+            preserve_thinking_signatures_on_switch: true,
+          },
+        },
+      ],
+    ])
+    expect(saved).toContain('Anthropic 已生效')
+  })
+
   it('saves settings with their own endpoint there', async () => {
     client.setQueryData(backupConfigQueryOptions().queryKey, {
       config: { enabled: false, interval_hours: 24, retention: 7 },
