@@ -453,7 +453,11 @@ function scheduler(v: VendorId): SettingPage {
         N('排队上限', p('queue_max'), '个', g ? 0 : 1, g ? 64 : 999),
         SEC('最长等待', p('queue_timeout_ms'), g ? 100 : 0, 600000),
       ]),
-      G('套餐容量', [CAPACITY_TABLE], '单独改过的账号保留自己的上限。'),
+      G(
+        '套餐容量',
+        [CAPACITY_TABLE],
+        `单独改过的账号保留自己的上限。${a ? '内核只开「会话位 + 老会话可超出」个槽，并发设得更高不会生效。' : ''}`
+      ),
       a &&
         G(
           '用量上限',

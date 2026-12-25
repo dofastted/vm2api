@@ -378,6 +378,53 @@ async fn raw_sse_malformed_first_frame_is_upstream_502() {
 }
 
 #[tokio::test]
+async fn converted_stream_logs_content_and_timeout_seen_only_at_eof() {
+    // 最后一帧故意不发空行，只有 EOF 才会解码。不开翻译也必须记录原事件。
+    for timeout in [false, true] {
+        let (url, chunks, server) = gated_endpoint(Bytes::from_static(MESSAGE_START)).await;
+        let (runner, _engine, _auth, logs) = raw_sse_runner(url, SseMode::Realtime, false);
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            runner.execute_unified(keepalive_request(true, true)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let UnifiedExecutionOutcome::Stream(response) = response else {
+            panic!("expected converted SSE");
+        };
+        // 拉开首字节和首个正文事件的时间，避免首字节兜底值也能通过。
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let tail = if timeout {
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"stream_timeout\",\"message\":\"timeout\"}}"
+        } else {
+            concat!(
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"tail-only\"}}"
+            )
+        };
+        chunks
+            .send(Bytes::from_static(tail.as_bytes()))
+            .await
+            .unwrap();
+        drop(chunks);
+        let body = tokio::time::timeout(Duration::from_secs(2), collect_rx_bytes(response.body_rx))
+            .await
+            .unwrap();
+        let rows = logs.usage.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        if timeout {
+            assert_eq!(row.error_code.as_deref(), Some("stream_timeout"));
+        } else {
+            assert!(String::from_utf8_lossy(&body).contains("tail-only"));
+            assert!(row.first_token_ms.unwrap() > row.first_byte_ms.unwrap());
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn raw_sse_finish_disconnect_logs_cancelled_and_bills_only_observed_usage() {
     let (url, chunks, server) = gated_endpoint(Bytes::from_static(MESSAGE_START)).await;
     let (runner, engine, auth, logs) = raw_sse_runner(url, SseMode::Realtime, false);
