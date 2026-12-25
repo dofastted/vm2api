@@ -2107,9 +2107,11 @@ mod tests {
         rt.put(json!({"vendors":{"anthropic":{"scheduler":{"strategy":"cache_first"}}}}))
             .await
             .unwrap();
-        rt.put(json!({"vendors":{"google":{"session":{"enabled":false,"session_ttl_seconds":900}}}}))
-            .await
-            .unwrap();
+        rt.put(
+            json!({"vendors":{"google":{"session":{"enabled":false,"session_ttl_seconds":900}}}}),
+        )
+        .await
+        .unwrap();
         let applies = hooks.applies.lock().unwrap();
         assert_eq!(applies.len(), 2);
         assert_eq!(applies[0]["pool"]["strategy"], "fill");

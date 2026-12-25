@@ -659,7 +659,9 @@ impl GoogleAiPlanConfig {
                     next.oauth_client_id.clear();
                 } else {
                     if trimmed.bytes().any(|b| b.is_ascii_control()) {
-                        return Err("oauth_client_id must not contain control characters".to_owned());
+                        return Err(
+                            "oauth_client_id must not contain control characters".to_owned()
+                        );
                     }
                     next.oauth_client_id = trimmed.to_owned();
                 }
@@ -728,9 +730,9 @@ impl GoogleAiPlanConfig {
             if v.is_null() {
                 next.header_timeout_ms = None;
             } else {
-                let n = v
-                    .as_u64()
-                    .ok_or_else(|| "header_timeout_ms must be a positive integer or null".to_owned())?;
+                let n = v.as_u64().ok_or_else(|| {
+                    "header_timeout_ms must be a positive integer or null".to_owned()
+                })?;
                 if !(MIN_HEADER_TIMEOUT_MS..=MAX_HEADER_TIMEOUT_MS).contains(&n) {
                     return Err(format!(
                         "header_timeout_ms must be between {MIN_HEADER_TIMEOUT_MS} and {MAX_HEADER_TIMEOUT_MS}"
@@ -2475,7 +2477,10 @@ mod tests {
             }
         });
         let cfg_vendor = GoogleAiPlanConfig::from_routing_json(&vendor_only);
-        assert_eq!(cfg_vendor.effective_header_timeout_ms(&vendor_only), 210_000);
+        assert_eq!(
+            cfg_vendor.effective_header_timeout_ms(&vendor_only),
+            210_000
+        );
         assert_eq!(
             cfg_vendor.effective_stream_idle_timeout_ms(&vendor_only),
             220_000
@@ -2502,7 +2507,9 @@ mod tests {
 
         // Clearing via null restores inheritance.
         let cleared = cfg_120s
-            .apply_validated_patch(&json!({"header_timeout_ms": null, "stream_idle_timeout_ms": null}))
+            .apply_validated_patch(
+                &json!({"header_timeout_ms": null, "stream_idle_timeout_ms": null}),
+            )
             .unwrap();
         assert_eq!(cleared.header_timeout_ms, None);
         assert_eq!(cleared.stream_idle_timeout_ms, None);

@@ -3276,8 +3276,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_proxy_url_blocks_ipv6_when_ipv6_egress_disabled() {
-        let dir =
-            std::env::temp_dir().join(format!("gap-ipv6-{}", uuid::Uuid::new_v4().simple()));
+        let dir = std::env::temp_dir().join(format!("gap-ipv6-{}", uuid::Uuid::new_v4().simple()));
         let store = GoogleAiPlanStore::new(dir.clone(), None).unwrap();
         let err = store
             .resolve_proxy_url("env-1", Some("socks5h://[2001:db8::1]:1080"))

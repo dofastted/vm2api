@@ -1083,8 +1083,9 @@ async fn handle_native_interactions_inner(
             req_deadline,
             tokio::time::Instant::now(),
         );
-        let eff_idle_timeout =
-            std::time::Duration::from_millis(cfg.effective_stream_idle_timeout_ms(&routing_snap.raw));
+        let eff_idle_timeout = std::time::Duration::from_millis(
+            cfg.effective_stream_idle_timeout_ms(&routing_snap.raw),
+        );
         let dispatched = match tokio::time::timeout_at(
             dispatch_deadline,
             gap_client.dispatch_prewritten_native_interactions_with_timeouts(
