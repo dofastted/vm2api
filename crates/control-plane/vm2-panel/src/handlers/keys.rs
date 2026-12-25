@@ -3931,6 +3931,71 @@ mod p0_keys_cache_tests {
             3
         );
 
+        // Removal must not deadlock with another holder of the key: an old gateway
+        // which upgrades NO KEY UPDATE in the 067 fence, or settlement which locks
+        // the hold and then the key.
+        for (id, setup, first, then) in [
+            (
+                "k-legacy",
+                "",
+                "SELECT 1 FROM api_keys WHERE id='k-legacy' FOR NO KEY UPDATE",
+                "INSERT INTO request_quota_holds(op_id,api_key_id,request_id)
+                 VALUES ('req:legacy','k-legacy','legacy')",
+            ),
+            (
+                "k-settle",
+                "INSERT INTO request_quota_holds(op_id,api_key_id,request_id)
+                 VALUES ('req:settle','k-settle','settle')",
+                "DELETE FROM request_quota_holds WHERE op_id='req:settle'",
+                "UPDATE api_keys SET quota_requests_used=1 WHERE id='k-settle'",
+            ),
+        ] {
+            db.execute(
+                "INSERT INTO api_keys (id, name, key, created_at, updated_at)
+                 VALUES ($1, $1, $1, $2, $2)",
+                &[&id, &now_iso],
+            )
+            .await
+            .unwrap();
+            db.batch_execute(setup).await.unwrap();
+            let gateway = admin.get().await.unwrap();
+            gateway
+                .batch_execute(&format!(r#"SET search_path TO "{schema}"; BEGIN; {first}"#))
+                .await
+                .unwrap();
+            let pid: i32 = gateway
+                .query_one("SELECT pg_backend_pid()", &[])
+                .await
+                .unwrap()
+                .get(0);
+            let remover = store.clone();
+            let delete = tokio::spawn(async move { remover.api_keys().remove(id).await });
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !db
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                         WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                        &[&pid],
+                    )
+                    .await
+                    .unwrap()
+                    .get::<_, bool>(0)
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("removal must wait for the holder");
+            let held = gateway.batch_execute(then).await;
+            gateway
+                .batch_execute("COMMIT; RESET search_path")
+                .await
+                .unwrap();
+            let removed = delete.await.unwrap();
+            assert!(held.is_ok(), "{id} holder: {held:?}");
+            assert!(matches!(removed, Ok(true)), "{id} removal: {removed:?}");
+        }
+
         // A logical restore puts unresolved requests back as they were. They are debt,
         // not new admissions: a key at or over its limit must not lose any of them.
         db.batch_execute(
