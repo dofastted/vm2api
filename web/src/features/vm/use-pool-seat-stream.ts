@@ -1,5 +1,10 @@
 import { useEffect } from 'react'
-import { useQueryClient, type QueryClient } from '@tanstack/react-query'
+import {
+  useQueryClient,
+  type Query,
+  type QueryClient,
+  type QueryFilters,
+} from '@tanstack/react-query'
 import type { MainPoolKind, MainPoolLiveSummary } from '@/types/panel-pools'
 import type {
   PoolProxySnapshot,
@@ -29,7 +34,12 @@ type QuotaDelta = Pick<
 export function mergeQuotaVm(vm: Vm, changes: Record<string, QuotaDelta>): Vm {
   if (!Object.prototype.hasOwnProperty.call(changes, vm.id)) return vm
   const { windows, ...quota } = changes[vm.id]
-  if (!windows) return { ...vm, ...quota }
+  if (!windows) {
+    const keys = Object.keys(quota) as (keyof typeof quota)[]
+    return keys.every((key) => vm[key] === quota[key])
+      ? vm
+      : { ...vm, ...quota }
+  }
   return {
     ...vm,
     ...quota,
@@ -46,6 +56,9 @@ export function mergeQuotaVm(vm: Vm, changes: Record<string, QuotaDelta>): Vm {
 }
 
 const RETRY_MS = 5000
+
+/** 列表和总览在服务端最多缓存这么久，读到的可能比推送旧。 */
+const SNAPSHOT_MAX_AGE_MS = 15_000
 
 export type SseFrame = { event: string; data: string; id?: string }
 
@@ -247,31 +260,45 @@ export function mergeGeminiEnvironmentSeat(
   }
 }
 
+/**
+ * 把推送合进缓存。没变化不写；有变化也只换数据，读取时间、失效标记和错误只由接口读取来改，
+ * 否则页面会把推送当成刚读过，不再重读。
+ */
+function patchCache<T>(
+  client: QueryClient,
+  filters: QueryFilters,
+  patch: (data: T) => T
+) {
+  for (const query of client.getQueryCache().findAll(filters)) {
+    const data = query.state.data as T | undefined
+    if (data === undefined) continue
+    const next = patch(data)
+    if (next !== data) query.setState({ data: next })
+  }
+}
+
 export function patchGeminiInventorySeats(
-  prev: GeminiInventory | undefined,
+  prev: GeminiInventory,
   queue: PoolSeatSnapshot
 ) {
-  // setQueryData 返回原对象仍会重置轮询计时器。跳过无效写入，避免席位推送一直推迟宿主超时后的重读。
-  if (!prev?.available || !Array.isArray(prev.environments)) return undefined
+  if (!prev.available || !Array.isArray(prev.environments)) return prev
   let changed = false
   const environments = prev.environments.map((env) => {
     const next = mergeGeminiEnvironmentSeat(env, queue)
     if (next !== env) changed = true
     return next
   })
-  return changed ? { ...prev, environments } : undefined
+  return changed ? { ...prev, environments } : prev
 }
 
 export function updateGeminiSeats(
   client: QueryClient,
   queue: PoolSeatSnapshot
 ) {
-  // 席位帧只更新实时字段，不能把整份账号清单标为刚刚加载。
-  const updatedAt = client.getQueryState(GEMINI_INVENTORY_KEY)?.dataUpdatedAt
-  client.setQueryData<GeminiInventory>(
-    GEMINI_INVENTORY_KEY,
-    (prev) => patchGeminiInventorySeats(prev, queue),
-    { updatedAt }
+  patchCache<GeminiInventory>(
+    client,
+    { queryKey: GEMINI_INVENTORY_KEY, exact: true },
+    (prev) => patchGeminiInventorySeats(prev, queue)
   )
 }
 
@@ -570,11 +597,10 @@ function sameMainPools(
  * 避免每 250ms–1s 的 SSE 心跳帧击穿 `React.memo` 触发整页重渲。
  */
 export function patchVmList(
-  prev: VmList | undefined,
+  prev: VmList,
   patch: (vm: Vm) => Vm,
   queue?: PoolSeatSnapshot
-): VmList | undefined {
-  if (!prev) return prev
+): VmList {
   let itemsChanged = false
   const nextItems = prev.items.map((item) => {
     const next = patch(item)
@@ -605,10 +631,10 @@ export function patchVmList(
 }
 
 export function patchDashboardVms(
-  prev: Dashboard | undefined,
+  prev: Dashboard,
   patch: (vm: Vm) => Vm
-): Dashboard | undefined {
-  if (!prev?.vms) return prev
+): Dashboard {
+  if (!prev.vms) return prev
   let changed = false
   const vms = prev.vms.map((item) => {
     const next = patch(item)
@@ -630,124 +656,98 @@ export function usePoolSeatStream(enabled = true) {
     const listKey = vmsListQueryOptions().queryKey
     const ctrl = new AbortController()
     let retry: number | undefined
-    let liveSnap: PoolSeatSnapshot | null = null
-    const pending = new Map<string, Record<string, QuotaDelta>>()
     let streamOpen = false
-    let applying = false
+    let liveSnap: PoolSeatSnapshot | undefined
+    // 推送过的额度和代理状态，带收到的时间。
+    const quotaSeen = new Map<string, { at: number; delta: QuotaDelta }>()
+    let proxySeen: { at: number; snap: PoolProxySnapshot } | undefined
+    const forget = () => {
+      quotaSeen.clear()
+      proxySeen = undefined
+    }
+    // 每个查询最近一次读取的发出时间。
+    const readAt = new Map<string, number>()
 
-    const patchVms = (patch: (vm: Vm) => Vm, queue?: PoolSeatSnapshot) => {
-      qc.setQueryData<VmList>(listKey, (prev) =>
-        patchVmList(prev, patch, queue)
+    /** 给了 `target` 就只改这一个查询。 */
+    const apply = (
+      {
+        seats,
+        quota,
+        proxy,
+      }: {
+        seats?: PoolSeatSnapshot
+        quota?: Record<string, QuotaDelta>
+        proxy?: PoolProxySnapshot
+      },
+      target?: Query
+    ) => {
+      const predicate = (query: Query) => !target || query === target
+      const patch = (vm: Vm) => {
+        let next = vm
+        if (quota) next = mergeQuotaVm(next, quota)
+        if (proxy) next = mergeProxyVm(next, proxy)
+        if (seats) next = mergeSeatVm(next, seats)
+        return next
+      }
+      patchCache<VmList>(
+        qc,
+        { queryKey: listKey, exact: true, predicate },
+        (prev) => patchVmList(prev, patch, seats)
       )
-      qc.setQueriesData<Dashboard>(
-        { queryKey: ['panel', 'dashboard'] },
+      patchCache<Dashboard>(
+        qc,
+        { queryKey: ['panel', 'dashboard'], predicate },
         (prev) => patchDashboardVms(prev, patch)
       )
       // 详情页 `['panel','vm',id]`；子查询（seed / credential …）键更长，跳过。
-      qc.setQueriesData<VmDetailPayload>(
+      patchCache<VmDetailPayload>(
+        qc,
         {
           queryKey: ['panel', 'vm'],
-          predicate: (query) => query.queryKey.length === 3,
+          predicate: (query) => query.queryKey.length === 3 && predicate(query),
         },
         (prev) => {
-          const vm = prev?.vm as Vm | undefined
-          if (!prev || !vm?.id) return prev
+          const vm = prev.vm
+          if (!vm?.id) return prev
           const next = patch(vm)
           if (next === vm) return prev
+          const delta = quota?.[vm.id]
           return {
             ...prev,
             vm: next,
             ...(prev.proxy && next.proxy !== vm.proxy
               ? { proxy: { ...prev.proxy, ...next.proxy } }
               : {}),
+            ...(prev.account && delta && !delta.windows
+              ? { account: { ...prev.account, ...delta } }
+              : {}),
           }
         }
       )
-      if (queue?.gemini_seats) {
-        updateGeminiSeats(qc, queue)
+      if (seats?.gemini_seats) {
+        updateGeminiSeats(qc, seats)
       }
     }
 
-    // Save deltas for in-flight polls only. Later polls may have newer data.
-    const applyQuota = (
-      changes: Record<string, QuotaDelta>,
-      target?: string
-    ) => {
-      applying = true
-      try {
-        for (const query of qc.getQueryCache().getAll()) {
-          const key = query.queryKey
-          if (
-            !isLiveSeatQueryKey(key) ||
-            key[1] === 'gemini-environments' ||
-            (target && query.queryHash !== target)
-          )
-            continue
-          if (!target && query.state.fetchStatus === 'fetching') {
-            pending.set(query.queryHash, {
-              ...pending.get(query.queryHash),
-              ...changes,
-            })
-          }
-          const merge = (vm: Vm) => mergeQuotaVm(vm, changes)
-          if (key[1] === 'vm') {
-            qc.setQueryData<VmDetailPayload>(key, (old) => {
-              if (!old?.vm) return old
-              const vm = merge(old.vm)
-              if (vm === old.vm) return old
-              const delta = changes[vm.id]
-              return {
-                ...old,
-                vm,
-                ...(old.account && !delta.windows
-                  ? { account: { ...old.account, ...delta } }
-                  : {}),
-              }
-            })
-          } else if (key[1] === 'dashboard') {
-            qc.setQueryData<Dashboard>(key, (old) =>
-              patchDashboardVms(old, merge)
-            )
-          } else if (key[1] === 'vms') {
-            qc.setQueryData<VmList>(key, (old) => patchVmList(old, merge))
-          }
-        }
-      } finally {
-        applying = false
-      }
-    }
-
-    const applyLiveSnap = () => {
-      if (!liveSnap || applying) return
-      applying = true
-      try {
-        const snap = liveSnap
-        patchVms((vm) => mergeSeatVm(vm, snap), snap)
-      } finally {
-        applying = false
-      }
-    }
-
-    // 列表 / 总览 / 详情的 refetch 整份替换缓存。连接还在时，用最近一帧会话占位盖回去，
-    // 否则请求进行中会被发出更早的轮询清成 0。setQueryData 自身的通知在 applying 里跳过。
+    // 列表 / 总览 / 详情的 refetch 整份替换缓存，内容却可能比推送旧：请求发出得更早，或者服务端
+    // 给的是缓存。连接还在时把推送过的盖回去。改账号或代理会清掉服务端缓存，之后读到的就是
+    // 新的，不能再用改之前的推送去盖。
     const unsubscribe = qc.getQueryCache().subscribe((event) => {
-      if (applying || !streamOpen) return
-      if (event.type !== 'updated' && event.type !== 'removed') return
-      if (!isLiveSeatQueryKey(event.query.queryKey)) return
-      const key = event.query.queryHash
-      if (
-        event.type === 'removed' ||
-        event.action.type === 'error' ||
-        event.action.type === 'fetch'
-      ) {
-        pending.delete(key)
-        return
+      if (event.type !== 'updated') return
+      const { query, action } = event
+      if (!isLiveSeatQueryKey(query.queryKey)) return
+      if (action.type === 'fetch') readAt.set(query.queryHash, Date.now())
+      if (action.type === 'invalidate') forget()
+      if (!streamOpen || action.type !== 'success' || action.manual) return
+      // 没记到发出时间的读取早于这次订阅，推送过的都比它新。
+      const oldest = (readAt.get(query.queryHash) ?? 0) - SNAPSHOT_MAX_AGE_MS
+      const quota: Record<string, QuotaDelta> = {}
+      for (const [id, { at, delta }] of quotaSeen) {
+        if (at > oldest) quota[id] = delta
       }
-      if (event.action.type !== 'success' || event.action.manual) return
-      const changes = pending.get(key)
-      pending.delete(key)
-      if (changes) applyQuota(changes, key)
-      applyLiveSnap()
+      const proxy =
+        proxySeen && proxySeen.at > oldest ? proxySeen.snap : undefined
+      apply({ seats: liveSnap, quota, proxy }, query)
     })
 
     const connect = async () => {
@@ -771,19 +771,23 @@ export function usePoolSeatStream(enabled = true) {
           buffer = parsed.rest
           for (const frame of parsed.frames) {
             try {
+              const at = Date.now()
               if (frame.event === 'seats') {
-                const snap = JSON.parse(frame.data) as PoolSeatSnapshot
-                liveSnap = snap
-                applyLiveSnap()
+                liveSnap = JSON.parse(frame.data) as PoolSeatSnapshot
+                apply({ seats: liveSnap })
               } else if (frame.event === 'quota') {
-                const changes = JSON.parse(frame.data) as Record<
+                const quota = JSON.parse(frame.data) as Record<
                   string,
                   QuotaDelta
                 >
-                applyQuota(changes)
+                for (const [id, delta] of Object.entries(quota)) {
+                  quotaSeen.set(id, { at, delta })
+                }
+                apply({ quota })
               } else if (frame.event === 'proxy') {
                 const snap = JSON.parse(frame.data) as PoolProxySnapshot
-                patchVms((vm) => mergeProxyVm(vm, snap))
+                proxySeen = { at, snap }
+                apply({ proxy: snap })
               }
             } catch {
               // 单帧损坏只丢这一帧，下一次变化会再推完整快照。
@@ -793,7 +797,8 @@ export function usePoolSeatStream(enabled = true) {
       } catch {
         // 网络中断或 abort：abort 由 finally 判定，不重连。
       } finally {
-        pending.clear()
+        forget()
+        liveSnap = undefined
         streamOpen = false
         if (!ctrl.signal.aborted && !fatal) {
           retry = window.setTimeout(() => void connect(), RETRY_MS)
@@ -805,7 +810,6 @@ export function usePoolSeatStream(enabled = true) {
     return () => {
       unsubscribe()
       streamOpen = false
-      liveSnap = null
       ctrl.abort()
       clearTimeout(retry)
     }

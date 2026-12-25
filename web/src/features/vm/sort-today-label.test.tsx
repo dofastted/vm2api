@@ -582,7 +582,19 @@ describe('VM today sort wording and query convergence', () => {
         (q) => JSON.stringify(q.queryKey) === JSON.stringify(key)
       )
 
-    expect(findQuery(['panel', 'vm', 'vm-01'])?.refetchInterval).toBe(4_000)
+    // 推送也会改详情缓存，间隔从上次读取算起。
+    const detailPoll = findQuery(['panel', 'vm', 'vm-01'])?.refetchInterval as (
+      query: unknown
+    ) => number | false
+    expect(
+      detailPoll({
+        state: {
+          fetchStatus: 'idle',
+          dataUpdatedAt: Date.now() + 1000,
+          errorUpdatedAt: 0,
+        },
+      })
+    ).toBe(4_000)
     expect(
       findQuery(vmSeedQueryOptions('vm-01').queryKey)?.refetchInterval
     ).toBe(4_000)
