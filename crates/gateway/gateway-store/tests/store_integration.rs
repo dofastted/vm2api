@@ -4362,6 +4362,34 @@ async fn load_topology_snapshot_from_pg_hydrates_pools_members_nodes_and_virtual
     assert_eq!(custom_idle.unbound_idle_first_window_seconds, 450);
     assert_eq!(dg_idle.unbound_idle_first_window_seconds, 0);
 
+    // 6. A pool of one vendor leaves a slow account by the vendor's settings, like the built-in
+    // pool of that vendor. A mixed pool keeps the defaults.
+    let mut routing = fleet.routing.clone();
+    vm2_core::routing::vendors::migrate(&mut routing).unwrap();
+    let session = &mut routing["vendors"]["anthropic"]["session"];
+    session["sticky_escape_enabled"] = false.into();
+    session["sticky_escape_ttft_ms"] = 1_000.into();
+    session["sticky_escape_error_rate"] = 0.1.into();
+    session["sticky_escape_cooldown_ms"] = 10_000.into();
+    let tuned = TestFleet {
+        vms: fleet.vms.clone(),
+        endpoints: Vec::new(),
+        routing,
+    };
+    let snap = store.load_topology_snapshot(&tuned).await.unwrap().unwrap();
+    let escape = |id: &str| {
+        let pool = snap.pools.iter().find(|p| p.id.as_str() == id).unwrap();
+        (
+            pool.sticky_escape_enabled,
+            pool.sticky_escape_ttft_ms,
+            pool.sticky_escape_error_rate,
+            pool.sticky_escape_cooldown_ms,
+        )
+    };
+    assert_eq!(escape("__virtual_claude__"), (false, 1_000, 0.1, 10_000));
+    assert_eq!(escape("pool_pg_custom"), (false, 1_000, 0.1, 10_000));
+    assert_eq!(escape("pool_pg_downgrade"), (true, 15_000, 0.5, 180_000));
+
     drop(store);
     pg.cleanup().await;
 }
