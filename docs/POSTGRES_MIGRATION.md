@@ -184,6 +184,28 @@ EOF
 
 `-wal` 有内容时不要删除或移走它。那说明原库在迁移后被写过，需要人工核对后再决定。
 
+### 回滚到 SQLite 之后，想再次迁移
+
+第 1 步不会清空 PostgreSQL。上次迁移的数据还在时直接重跑：已有的记录保留旧值（回滚期间在 SQLite 上的修改带不过去），没有账号分组关系时 `groups` 表会被 SQLite 的内容整表覆盖，最后校验失败、控制面停住。所以重跑第 1 步之前，先把旧库改名保留，再建一个同名空库。
+
+如果已经直接重跑、控制面停住了，先执行上面的 `curl … db-rollback` 恢复，再做下面的步骤。
+
+```bash
+sudo bash -eu <<'EOF'
+cd /opt/vm2api                # 换成实际部署目录
+if grep -qx 'VM2API_DB_DRIVER=postgres' .env; then echo "控制面还在用 PostgreSQL，先回滚到 SQLite" >&2; exit 1; fi
+docker start vm2api-postgres >/dev/null
+for i in $(seq 1 30); do docker exec vm2api-postgres sh -c 'pg_isready -q -h 127.0.0.1 -U "$POSTGRES_USER"' && break; sleep 2; done
+docker exec -i -e STAMP="$(date -u +%Y%m%d%H%M%S)" vm2api-postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d postgres -v db="$POSTGRES_DB" -v old="${POSTGRES_DB}_before_remigrate_$STAMP"' <<'SQL'
+ALTER DATABASE :"db" RENAME TO :"old";
+CREATE DATABASE :"db";
+\l
+SQL
+EOF
+```
+
+然后重新执行第 1 步。旧库 `vm2api_before_remigrate_<时间>` 留在同一个 PostgreSQL 里，上次切换后写入的数据在里面，不会自动合并到新库。以上只适用于本机容器里的 PostgreSQL。
+
 ---
 
 ## 5. 备份与恢复
