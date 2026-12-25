@@ -556,10 +556,11 @@ impl RemediationRepo {
         vm_id: Option<&str>,
         severity_class: &str,
     ) -> Result<Committed<ClaudeRemediationOutcome>> {
-        let c = self.store.db().write().await?;
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
         let now = self.store.now_iso();
         let acc_rows = if severity_class == "A" {
-            c.execute(
+            tx.execute(
                 "UPDATE accounts
                  SET status = 'disabled', schedulable = 0, updated_at = $2
                  WHERE id = $1 AND (status != 'disabled' OR schedulable != 0)",
@@ -567,7 +568,7 @@ impl RemediationRepo {
             )
             .await?
         } else {
-            c.execute(
+            tx.execute(
                 "UPDATE accounts
                  SET schedulable = 0, updated_at = $2
                  WHERE id = $1 AND schedulable != 0",
@@ -576,7 +577,7 @@ impl RemediationRepo {
             .await?
         };
         let vm_rows = if let Some(vid) = vm_id.map(str::trim).filter(|v| !v.is_empty()) {
-            c.execute(
+            tx.execute(
                 "UPDATE vms
                  SET schedulable = 0, updated_at = $2
                  WHERE id = $1 AND schedulable != 0",
@@ -586,6 +587,7 @@ impl RemediationRepo {
         } else {
             0
         };
+        tx.commit().await?;
         let outcome = ClaudeRemediationOutcome {
             account_changed: acc_rows > 0,
             vm_changed: vm_rows > 0,
@@ -604,18 +606,18 @@ impl RemediationRepo {
         &self,
         node_id: &str,
     ) -> Result<Committed<ClaudeRemediationOutcome>> {
-        let c = self.store.db().write().await?;
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
         let now = self.store.now_iso();
-        let acc_rows = c
+        let acc_rows = tx
             .execute(
                 "UPDATE accounts
                  SET status = 'active', schedulable = 1, updated_at = $2
                  WHERE (id = $1 OR vm_id = $1) AND deleted_at IS NULL",
                 &[&node_id, &now],
             )
-            .await?
-        ;
-        let vm_rows = c
+            .await?;
+        let vm_rows = tx
             .execute(
                 "UPDATE vms
                  SET schedulable = 1, updated_at = $2
@@ -634,6 +636,7 @@ impl RemediationRepo {
                 &[&node_id, &now],
             )
             .await?;
+        tx.commit().await?;
         let outcome = ClaudeRemediationOutcome {
             account_changed: acc_rows > 0,
             vm_changed: vm_rows > 0,

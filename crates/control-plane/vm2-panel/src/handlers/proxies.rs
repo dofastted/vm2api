@@ -1193,8 +1193,11 @@ async fn update(
     let actor = actor_of(&auth);
     let mut ctl = c.svc.write_pool().await;
     let mut risk_warnings: Vec<Value> = Vec::new();
-    if touches_endpoint {
-        if let Some(existing) = row_by_id(&ctl, &id).cloned() {
+    if let Some(existing) = row_by_id(&ctl, &id).cloned() {
+        if let Err(resp) = check_proxy_update_owner(&auth, &id, &existing, &ctl) {
+            return *resp;
+        }
+        if touches_endpoint {
             match check_proxy_update_against_risk(
                 &pools,
                 &ctl,
@@ -1681,6 +1684,57 @@ fn check_proxy_owner_match(
                 }
             }),
         )));
+    }
+    Ok(())
+}
+
+/// Enforce tenant isolation on `PUT /proxies/:id`:
+/// 1. A non-admin tenant user may only update proxies owned by themselves.
+/// 2. Every VM currently bound to the proxy must match the proxy's tenant owner.
+fn check_proxy_update_owner(
+    auth: &AuthContext,
+    proxy_id: &str,
+    existing: &JsObject,
+    ctl: &ExitController<SharedSlots>,
+) -> Result<(), Box<Response>> {
+    if auth.identity().role.as_str() == "user" {
+        let caller = auth
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let proxy_owner = non_empty_owner(existing);
+        if caller.is_none() || proxy_owner.as_deref() != caller {
+            return Err(Box::new(json(
+                StatusCode::FORBIDDEN,
+                &json!({
+                    "ok": false,
+                    "error": {
+                        "type": "permission_error",
+                        "code": "proxy_owner_mismatch",
+                        "message": "无权修改不属于当前租户的代理。",
+                        "details": {
+                            "proxy_id": proxy_id,
+                            "proxy_owner_user_id": proxy_owner,
+                        }
+                    }
+                }),
+            )));
+        }
+    }
+    let mut bound_vms = vm2_slot::exit::bound_vm_ids_of(existing);
+    for vm_id in ctl.slots.ids() {
+        if let Some(vm) = ctl.slots.get(&vm_id) {
+            if vm2_slot::exit::bound_proxy_id(&JsValue::Object(vm)).as_deref() == Some(proxy_id)
+                && !bound_vms.contains(&vm_id)
+            {
+                bound_vms.push(vm_id);
+            }
+        }
+    }
+    for vm_id in &bound_vms {
+        let vm_row = ctl.slots.get(vm_id);
+        check_proxy_owner_match(proxy_id, existing, vm_id, vm_row.as_ref())?;
     }
     Ok(())
 }

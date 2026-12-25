@@ -1366,13 +1366,10 @@ impl UnifiedPreDispatchGate {
             input.error_message.to_owned()
         };
 
-        let learn_session_id = input
-            .headers
-            .get("x-session-id")
-            .or_else(|| input.headers.get("x-claude-code-session-id"))
-            .or_else(|| input.headers.get("session_id"))
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
+        let learn_session_id = gateway_proto::session_identity::CALLER_SESSION_HEADER_KEYS
+            .iter()
+            .find_map(|name| header_ci(&input.headers, name))
+            .map(ToOwned::to_owned);
         let learn_device_id = input
             .headers
             .get("x-kin-machine-id")
@@ -1785,25 +1782,10 @@ fn header_ci<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'
 
 fn build_risk_principal(input: &PreDispatchInput<'_>) -> RiskPrincipal {
     let mut session_id = input.session_id.clone().or_else(|| {
-        [
-            "x-claude-code-session-id",
-            "x-litellm-session-id",
-            "x-session-id",
-            "session-id",
-            "session_id",
-            "x-conversation-id",
-            "conversation_id",
-            "x-session-affinity",
-            "x-opencode-session",
-            "x-opencode-session-id",
-            "x-thread-id",
-            "thread-id",
-            "x-chat-id",
-            "x-client-session-id",
-        ]
-        .iter()
-        .find_map(|name| header_ci(&input.headers, name))
-        .map(CompactString::new)
+        gateway_proto::session_identity::CALLER_SESSION_HEADER_KEYS
+            .iter()
+            .find_map(|name| header_ci(&input.headers, name))
+            .map(CompactString::new)
     });
     // Relay keys (`device_id_trust = 'untrusted'`) drop this in `RiskPrincipal::for_api_key`.
     let device_id = input.device_id.clone().or_else(|| {

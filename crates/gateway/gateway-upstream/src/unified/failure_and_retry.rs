@@ -636,7 +636,39 @@ pub(super) fn push_pre_commit_auth_dead_telemetry_with_hook(
     if node_key.as_str().starts_with("claude_vm:")
         && let Some(hook) = claude_auth_dead_hook
     {
-        hook(node_key, reason.as_str());
+        const HOOK_DEDUPE_TTL_MS: u64 = 15_000;
+        const HOOK_DEDUPE_MAX_ENTRIES: usize = 2_048;
+        static RECENT_HOOK_FIRES: std::sync::OnceLock<dashmap::DashMap<CompactString, u64>> =
+            std::sync::OnceLock::new();
+        let dedupe = RECENT_HOOK_FIRES.get_or_init(dashmap::DashMap::new);
+        let now_ms = engine.now_ms();
+        let should_fire = {
+            if dedupe.len() >= HOOK_DEDUPE_MAX_ENTRIES {
+                dedupe.retain(|_, ts| now_ms.saturating_sub(*ts) < HOOK_DEDUPE_TTL_MS);
+            }
+            let mut fire = true;
+            if let Some(prev) = dedupe.get(node_key.as_str()) {
+                if now_ms.saturating_sub(*prev) < HOOK_DEDUPE_TTL_MS {
+                    fire = false;
+                }
+            }
+            if fire {
+                dedupe.insert(CompactString::from(node_key.as_str()), now_ms);
+            }
+            fire
+        };
+        if should_fire {
+            let hook = std::sync::Arc::clone(hook);
+            let nk = node_key.clone();
+            let reason_owned = reason.to_string();
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    hook(&nk, &reason_owned);
+                });
+            } else {
+                hook(&nk, &reason_owned);
+            }
+        }
     }
 }
 

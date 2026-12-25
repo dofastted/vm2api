@@ -1129,6 +1129,7 @@ impl ControlPlaneRuntime {
                         return;
                     };
                     let copy = proxies.cached_copy();
+                    let snap = eng.config_snapshot();
                     let mut dead_proxy_id: Option<String> = None;
                     let mut dead_subnet: Option<String> = None;
                     let mut live_peers: Vec<(String, String)> = Vec::new();
@@ -1144,7 +1145,8 @@ impl ControlPlaneRuntime {
                             if vm_id == dead_vm_id {
                                 dead_proxy_id = pid.clone();
                                 dead_subnet = Some(subnet.clone());
-                            } else {
+                            } else if snap.get_node(&format!("claude_vm:{vm_id}")).is_some() {
+                                // Only track Claude slots as cascade peers; never pollute with Codex/Gemini slots.
                                 live_peers.push((vm_id, subnet.clone()));
                             }
                         }
@@ -1154,42 +1156,59 @@ impl ControlPlaneRuntime {
                     };
                     let now_ms = eng.now_ms();
                     let breaker_tripped = eng.is_claude_fleet_breaker_tripped();
-                    let Some(alert) = vm2_slot::proxy_risk::build_subnet_cascade_alert(
+                    let alert = vm2_slot::proxy_risk::build_subnet_cascade_alert(
                         dead_vm_id,
                         dead_proxy_id.as_deref(),
                         &subnet,
                         &live_peers,
                         !cascade_cfg.dry_run && !breaker_tripped,
-                    ) else {
-                        return;
-                    };
+                    );
                     let peer_node_keys: Vec<String> = alert
-                        .affected_vm_ids
-                        .iter()
-                        .map(|id| format!("claude_vm:{id}"))
-                        .collect();
+                        .as_ref()
+                        .map(|a| {
+                            a.affected_vm_ids
+                                .iter()
+                                .map(|id| format!("claude_vm:{id}"))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    // Always record the ban first even when there are currently 0 live peers so
+                    // 24h subnet ban counts are never lost.
                     let outcome = eng.handle_claude_subnet_cascade(
                         node_key.as_str(),
-                        &alert.subnet,
+                        &subnet,
                         &peer_node_keys,
                         now_ms,
                         &cascade_cfg,
                     );
-                    tracing::warn!(
-                        target: "subnet_cascade",
-                        event_type = alert.event_type,
-                        severity = alert.severity,
-                        reason,
-                        dead_vm_id = %alert.dead_vm_id,
-                        dead_proxy_id = ?alert.dead_proxy_id,
-                        subnet = %alert.subnet,
-                        affected_vm_ids = ?alert.affected_vm_ids,
-                        ban_count_24h = outcome.ban_count_24h,
-                        fleet_breaker_tripped = outcome.fleet_breaker_tripped,
-                        dry_run = outcome.dry_run,
-                        paused_node_keys = ?outcome.paused_node_keys,
-                        "evaluated Claude same-/24 subnet cascade"
-                    );
+                    if let Some(alert) = alert {
+                        tracing::warn!(
+                            target: "subnet_cascade",
+                            event_type = alert.event_type,
+                            severity = alert.severity,
+                            reason,
+                            dead_vm_id = %alert.dead_vm_id,
+                            dead_proxy_id = ?alert.dead_proxy_id,
+                            subnet = %alert.subnet,
+                            affected_vm_ids = ?alert.affected_vm_ids,
+                            ban_count_24h = outcome.ban_count_24h,
+                            fleet_breaker_tripped = outcome.fleet_breaker_tripped,
+                            dry_run = outcome.dry_run,
+                            paused_node_keys = ?outcome.paused_node_keys,
+                            "evaluated Claude same-/24 subnet cascade"
+                        );
+                    } else {
+                        tracing::info!(
+                            target: "subnet_cascade",
+                            reason,
+                            dead_vm_id,
+                            dead_proxy_id = ?dead_proxy_id,
+                            subnet = %subnet,
+                            ban_count_24h = outcome.ban_count_24h,
+                            fleet_breaker_tripped = outcome.fleet_breaker_tripped,
+                            "recorded Claude /24 ban with no surviving Claude peers"
+                        );
+                    }
                 }));
         }
         late_monitors.attach(Arc::new(PanelMonitors {

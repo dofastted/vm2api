@@ -1289,6 +1289,7 @@ dependencies = [
  "dashmap",
  "ed25519-dalek 2.2.0",
  "gateway-ir",
+ "gateway-proto",
  "gateway-store",
  "hex",
  "hkdf 0.12.4",

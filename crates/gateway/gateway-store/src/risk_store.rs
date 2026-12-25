@@ -379,18 +379,14 @@ impl RiskSnapshotStore {
 
         // 2. Direct permanent session block (`refusal_session_blocks`) and tenant-scoped
         //    / platform-scoped session block in `refusal_device_blocks` (`subject_kind='session'`).
+        //    Never match a raw unscoped `sess` key across tenants: tenant requests only match
+        //    their own hashed principal key or an explicit `"platform"` global key.
         if let Some(sess) = principal
             .session_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if let Some(entry) = self.session_bans.get(sess) {
-                let rec = entry.value();
-                if rec.expires_at_ms.map(|e| e > now_ms).unwrap_or(true) {
-                    return Some(rec.clone());
-                }
-            }
             for candidate in [
                 Some(canonical_p.as_str()),
                 (legacy_p != canonical_p.as_str()).then_some(legacy_p),
@@ -400,6 +396,12 @@ impl RiskSnapshotStore {
             .flatten()
             {
                 if let Some(skey) = risk_subject_key(candidate, "session", sess) {
+                    if let Some(entry) = self.session_bans.get(&skey) {
+                        let rec = entry.value();
+                        if rec.expires_at_ms.map(|e| e > now_ms).unwrap_or(true) {
+                            return Some(rec.clone());
+                        }
+                    }
                     if let Some(entry) = self.device_bans.get(&skey) {
                         let rec = entry.value();
                         if rec.expires_at_ms.map(|e| e > now_ms).unwrap_or(true) {
@@ -408,10 +410,12 @@ impl RiskSnapshotStore {
                     }
                 }
             }
-            if let Some(entry) = self.device_bans.get(sess) {
-                let rec = entry.value();
-                if rec.scope == "session" && rec.expires_at_ms.map(|e| e > now_ms).unwrap_or(true) {
-                    return Some(rec.clone());
+            if canonical_p.as_str() == "platform" {
+                if let Some(entry) = self.session_bans.get(sess) {
+                    let rec = entry.value();
+                    if rec.expires_at_ms.map(|e| e > now_ms).unwrap_or(true) {
+                        return Some(rec.clone());
+                    }
                 }
             }
         }
@@ -2517,5 +2521,102 @@ mod tests {
 
         store.close();
         pg.cleanup().await;
+    }
+
+    #[test]
+    fn multi_tenant_same_session_id_does_not_cross_contaminate() {
+        let pool = build_pg_pool("postgres://127.0.0.1:5432/unused", 1).expect("lazy pg pool");
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let store = RiskSnapshotStore::new(
+            StoreDatabase::Postgres(pool),
+            cache,
+            RiskStoreConfig {
+                refresh_interval: Duration::ZERO,
+                ..RiskStoreConfig::default()
+            },
+        );
+        let now_ms = current_time_ms();
+        let sess = "shared-session-123";
+
+        // 1. Raw unscoped session entries in either `session_bans` or `device_bans`
+        //    must NEVER match tenant-scoped principals.
+        store.session_bans.insert(
+            sess.to_string(),
+            BanRecord {
+                scope: CompactString::const_new("session"),
+                key: CompactString::from(sess),
+                reason: "legacy_unscoped_session".to_string(),
+                http_status: 400,
+                expires_at_ms: None,
+            },
+        );
+        store.device_bans.insert(
+            sess.to_string(),
+            BanRecord {
+                scope: CompactString::const_new("session"),
+                key: CompactString::from(sess),
+                reason: "legacy_raw_device_map_session".to_string(),
+                http_status: 400,
+                expires_at_ms: None,
+            },
+        );
+
+        let tenant_a = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("tenant-a")),
+            session_id: Some(CompactString::from(sess)),
+            ..Default::default()
+        };
+        let tenant_b = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("tenant-b")),
+            session_id: Some(CompactString::from(sess)),
+            ..Default::default()
+        };
+        assert!(
+            store.lookup_ban_in_memory(&tenant_a, now_ms).is_none(),
+            "raw unscoped session key must not match tenant A"
+        );
+        assert!(
+            store.lookup_ban_in_memory(&tenant_b, now_ms).is_none(),
+            "raw unscoped session key must not match tenant B"
+        );
+
+        // 2. Tenant-A scoped ban in `session_bans` matches only tenant A, never tenant B.
+        let key_a = risk_subject_key("user:tenant-a", "session", sess).unwrap();
+        store.session_bans.insert(
+            key_a.clone(),
+            BanRecord {
+                scope: CompactString::const_new("session"),
+                key: CompactString::from(key_a),
+                reason: "tenant_a_only".to_string(),
+                http_status: 400,
+                expires_at_ms: None,
+            },
+        );
+        let hit_a = store
+            .lookup_ban_in_memory(&tenant_a, now_ms)
+            .expect("tenant A must match its own scoped session ban");
+        assert_eq!(hit_a.reason, "tenant_a_only");
+        assert!(
+            store.lookup_ban_in_memory(&tenant_b, now_ms).is_none(),
+            "tenant A session ban must not bleed into tenant B with same session_id"
+        );
+
+        // 3. Explicit platform-global scoped ban matches all tenants.
+        let key_platform = risk_subject_key("platform", "session", sess).unwrap();
+        store.session_bans.insert(
+            key_platform.clone(),
+            BanRecord {
+                scope: CompactString::const_new("session"),
+                key: CompactString::from(key_platform),
+                reason: "platform_global_ban".to_string(),
+                http_status: 400,
+                expires_at_ms: None,
+            },
+        );
+        let hit_b = store
+            .lookup_ban_in_memory(&tenant_b, now_ms)
+            .expect("explicit platform-global session ban must match tenant B");
+        assert_eq!(hit_b.reason, "platform_global_ban");
+        store.close();
     }
 }

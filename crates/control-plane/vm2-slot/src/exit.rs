@@ -626,6 +626,19 @@ impl ProxyPool {
         if vm_id.is_empty() {
             return None;
         }
+        let owner = owner_user_id
+            .map(jsjson::js_trim)
+            .filter(|o| !o.is_empty())
+            .map(str::to_string);
+        let owner_compatible = |row: &JsObject| -> bool {
+            let row_owner = owner_of(row);
+            match (row_owner.as_deref(), owner.as_deref()) {
+                (Some(po), Some(vo)) => po == vo,
+                (Some(_), None) => false,
+                (None, Some(_)) => allow_platform_fallback,
+                (None, None) => true,
+            }
+        };
         if self
             .rows
             .iter()
@@ -634,17 +647,16 @@ impl ProxyPool {
             return None;
         }
         if let Some(existing) = self.rows.iter().find(|p| {
-            enabled(p) && self.blocked(p).is_none() && bound_vm_ids_of(p).iter().any(|v| v == vm_id)
+            enabled(p)
+                && self.blocked(p).is_none()
+                && owner_compatible(p)
+                && bound_vm_ids_of(p).iter().any(|v| v == vm_id)
         }) {
             return Some(existing.clone());
         }
         let effective_platform = platform
             .or_else(|| classify(vm_id))
             .or_else(|| (self.vm_platform_of)(vm_id));
-        let owner = owner_user_id
-            .map(jsjson::js_trim)
-            .filter(|o| !o.is_empty())
-            .map(str::to_string);
         let node = self.node_of(vm_id);
         let local_target = local_egress_id_for_node(node.as_deref().unwrap_or(""));
         if local_target != LOCAL_EGRESS_ID && self.row_index(LOCAL_EGRESS_ID).is_some() {
@@ -1245,5 +1257,55 @@ mod proxy_geo_tests {
         assert_eq!(ip.as_deref(), Some("5.6.7.8"));
         let named = obj(r#"{"id":"px-3","host":"proxy.example.com"}"#);
         assert_eq!(resolve_proxy_geo_and_ip(Some(&named), None), (None, None));
+    }
+
+    #[test]
+    fn allocate_for_vm_with_filter_and_platform_rejects_cross_tenant_existing_binding() {
+        let mut pool = ProxyPool::new(
+            vec![
+                obj(
+                    r#"{"id":"px-tenant-a","enabled":true,"status":"ok","host":"1.2.3.4","owner_user_id":"user-a","bound_vm_ids":["vm-b"]}"#,
+                ),
+                obj(
+                    r#"{"id":"px-tenant-b","enabled":true,"status":"ok","host":"5.6.7.8","owner_user_id":"user-b"}"#,
+                ),
+            ],
+            PoolConfig::default(),
+        );
+        let empty = std::collections::HashSet::new();
+        let allocated = pool
+            .allocate_for_vm_with_filter_and_platform(
+                "vm-b",
+                Some("user-b"),
+                false,
+                &empty,
+                false,
+                Some(BindPlatform::Claude),
+                |_| Some(BindPlatform::Claude),
+            )
+            .expect("should allocate tenant-b's own proxy rather than cross-tenant existing");
+        assert_eq!(str_or_empty(allocated.get("id")), "px-tenant-b");
+
+        // Platform VM (`owner = None`) must not reuse a tenant-owned proxy either.
+        let mut pool2 = ProxyPool::new(
+            vec![obj(
+                r#"{"id":"px-tenant-a","enabled":true,"status":"ok","host":"1.2.3.4","owner_user_id":"user-a","bound_vm_ids":["vm-plat"]}"#,
+            )],
+            PoolConfig::default(),
+        );
+        assert!(
+            pool2
+                .allocate_for_vm_with_filter_and_platform(
+                    "vm-plat",
+                    None,
+                    true,
+                    &empty,
+                    false,
+                    Some(BindPlatform::Claude),
+                    |_| Some(BindPlatform::Claude),
+                )
+                .is_none(),
+            "platform VM must not reuse tenant-owned proxy"
+        );
     }
 }

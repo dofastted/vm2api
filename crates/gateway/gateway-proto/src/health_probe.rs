@@ -187,11 +187,11 @@ impl Default for ProbeBlockConfig {
         Self {
             enabled: true,
             block_arithmetic: true,
-            block_tiny_max_tokens: true,
+            block_tiny_max_tokens: false,
             tiny_max_tokens_threshold: DEFAULT_TINY_MAX_TOKENS_THRESHOLD,
             tiny_max_prompt_chars: DEFAULT_TINY_MAX_PROMPT_CHARS,
             block_standard_probes: false,
-            skip_official: false,
+            skip_official: true,
             status_code: DEFAULT_PROBE_BLOCK_STATUS,
             message: DEFAULT_PROBE_BLOCK_MESSAGE.to_owned(),
         }
@@ -403,7 +403,7 @@ impl HealthProbeConfig {
         if let Some(b) = src.get("block").and_then(Value::as_object) {
             block.enabled = json_bool(b.get("enabled"), true);
             block.block_arithmetic = json_bool(b.get("block_arithmetic"), true);
-            block.block_tiny_max_tokens = json_bool(b.get("block_tiny_max_tokens"), true);
+            block.block_tiny_max_tokens = json_bool(b.get("block_tiny_max_tokens"), false);
             block.tiny_max_tokens_threshold = json_u64_clamped(
                 b.get("tiny_max_tokens_threshold"),
                 1,
@@ -417,7 +417,7 @@ impl HealthProbeConfig {
                 DEFAULT_TINY_MAX_PROMPT_CHARS as u64,
             ) as usize;
             block.block_standard_probes = json_bool(b.get("block_standard_probes"), false);
-            block.skip_official = json_bool(b.get("skip_official"), false);
+            block.skip_official = json_bool(b.get("skip_official"), true);
             block.status_code = json_u64_clamped(
                 b.get("status_code"),
                 400,
@@ -841,7 +841,15 @@ pub fn is_arithmetic_probe(text: &str) -> bool {
             .expect("valid pure arith regex")
     });
     if pure_re.is_match(&collapsed) {
-        return true;
+        // Avoid false positives on unspaced dates (`12-25`, `25/12/26`), ranges (`100-200`),
+        // fractions (`1/2`), scores (`1-1`), and hyphenated IDs/IPs (`192-168-1-1`):
+        // expressions containing only `-` or `/` must carry `=` or explicit spaces around the operator.
+        let has_plus_or_mul = collapsed.contains('+') || collapsed.contains('*');
+        let has_equals = collapsed.contains('=');
+        let has_spaced_sub_or_div = collapsed.contains(" - ") || collapsed.contains(" / ");
+        if has_plus_or_mul || has_equals || has_spaced_sub_or_div {
+            return true;
+        }
     }
 
     let en_re = EN_ARITH_RE.get_or_init(|| {
@@ -1080,7 +1088,7 @@ pub fn decide_probe_block_with_cfg(
     }
 
     if cfg.block.block_standard_probes
-        && is_health_shape(headers, body, cfg, protocol, official_traffic)
+        && is_health_shape_inner(headers, body, cfg, protocol, official_traffic, false)
     {
         return Some(make_decision(ProbeBlockReason::StandardProbe));
     }
@@ -1274,9 +1282,20 @@ pub fn is_health_shape(
     protocol: HealthProbeProtocol,
     official_traffic: Option<bool>,
 ) -> bool {
+    is_health_shape_inner(headers, body, cfg, protocol, official_traffic, true)
+}
+
+fn is_health_shape_inner(
+    headers: &HeaderMap,
+    body: &Value,
+    cfg: &HealthProbeConfig,
+    protocol: HealthProbeProtocol,
+    official_traffic: Option<bool>,
+    honor_real_bypass: bool,
+) -> bool {
     let body = unwrap_probe_envelope(body, protocol);
     let match_cfg = &cfg.match_cfg;
-    if is_health_real_bypass(headers) {
+    if honor_real_bypass && is_health_real_bypass(headers) {
         return false;
     }
     if match_cfg.sub2api_account_test
@@ -1828,7 +1847,32 @@ mod tests {
         assert_eq!(dec.status_code, 403);
         assert_eq!(dec.max_tokens, 4);
 
-        // 2. Arithmetic probe with custom system prompt + tiny max_tokens still blocked.
+        // 2. Verified official Claude Code traffic is exempted by default (`skip_official: true`),
+        //    while explicit `skip_official: false` blocks arithmetic probes even on official traffic.
+        assert!(
+            decide_probe_block(
+                &headers,
+                &json!({
+                    "model": "claude-opus-4-6",
+                    "max_tokens": 4,
+                    "system": "You are a helpful assistant.",
+                    "messages": [{"role": "user", "content": "1 + 1 = ?"}]
+                }),
+                &routing_default,
+                HealthProbeProtocol::AnthropicMessages,
+                Some(true),
+            )
+            .is_none(),
+            "official traffic should be exempted by default (skip_official: true)"
+        );
+        let routing_no_skip_official = json!({
+            "health_probe": {
+                "block": {
+                    "enabled": true,
+                    "skip_official": false
+                }
+            }
+        });
         let dec_sys = decide_probe_block(
             &headers,
             &json!({
@@ -1837,11 +1881,11 @@ mod tests {
                 "system": "You are a helpful assistant.",
                 "messages": [{"role": "user", "content": "1 + 1 = ?"}]
             }),
-            &routing_default,
+            &routing_no_skip_official,
             HealthProbeProtocol::AnthropicMessages,
             Some(true),
         )
-        .expect("1 + 1 = ? with max_tokens=4 must be blocked even with system & official flag");
+        .expect("1 + 1 = ? with max_tokens=4 must be blocked when skip_official=false");
         assert_eq!(dec_sys.reason, ProbeBlockReason::ArithmeticProbe);
 
         // 3. Chinese arithmetic probe on OpenAI Chat without max_tokens and no system.
@@ -1858,7 +1902,32 @@ mod tests {
         .expect("chinese arithmetic probe must be blocked");
         assert_eq!(dec_zh.reason, ProbeBlockReason::ArithmeticProbe);
 
-        // 4. Non-arithmetic short prompt with tiny max_tokens=4 is blocked by tiny_max_tokens rule.
+        // 4. Non-arithmetic short prompt with tiny max_tokens=4 is ALLOWED by default
+        //    (`block_tiny_max_tokens: false`) to avoid false positives on yes/no classifiers,
+        //    and blocked only when explicitly opted in.
+        assert!(
+            decide_probe_block(
+                &headers,
+                &json!({
+                    "model": "claude-sonnet-4-6",
+                    "max_tokens": 4,
+                    "messages": [{"role": "user", "content": "say hello"}]
+                }),
+                &routing_default,
+                HealthProbeProtocol::AnthropicMessages,
+                None,
+            )
+            .is_none(),
+            "tiny max_tokens=4 non-arithmetic prompt must be allowed by default"
+        );
+        let routing_tiny_on = json!({
+            "health_probe": {
+                "block": {
+                    "enabled": true,
+                    "block_tiny_max_tokens": true
+                }
+            }
+        });
         let dec_tiny = decide_probe_block(
             &headers,
             &json!({
@@ -1866,11 +1935,11 @@ mod tests {
                 "max_tokens": 4,
                 "messages": [{"role": "user", "content": "say hello"}]
             }),
-            &routing_default,
+            &routing_tiny_on,
             HealthProbeProtocol::AnthropicMessages,
             None,
         )
-        .expect("tiny max_tokens=4 short prompt must be blocked");
+        .expect("tiny max_tokens=4 short prompt must be blocked when block_tiny_max_tokens=true");
         assert_eq!(dec_tiny.reason, ProbeBlockReason::TinyMaxTokensProbe);
 
         // 5. Verified official Claude Code haiku ping (max_tokens=1) is exempted for warmup-intercept.
@@ -2036,5 +2105,89 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn arithmetic_probe_regex_excludes_dates_ranges_fractions_scores_and_ids() {
+        for benign in [
+            "12-25",
+            "25/12/26",
+            "100-200",
+            "1/2",
+            "1-1",
+            "192-168-1-1",
+            "1/2?",
+            "12-25?",
+        ] {
+            assert!(
+                !is_arithmetic_probe(benign),
+                "benign input `{benign}` must NOT be classified as an arithmetic probe"
+            );
+        }
+
+        for probe in [
+            "1+1",
+            "1+1=",
+            "2+2=?",
+            "3 * 4 =",
+            "2*3",
+            "1+1+1=",
+            "10 - 2",
+            "12 / 3",
+            "10-2=",
+            "12/3=",
+            "what is 1+1?",
+            "1+1等于几",
+        ] {
+            assert!(
+                is_arithmetic_probe(probe),
+                "arithmetic probe `{probe}` must be blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn block_standard_probes_ignores_health_real_bypass_header() {
+        let routing_strict = json!({
+            "health_probe": {
+                "cache_default": { "enabled": true },
+                "block": {
+                    "enabled": true,
+                    "block_standard_probes": true,
+                    "status_code": 403
+                }
+            }
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert(HEALTH_REAL_HEADER, HeaderValue::from_static("1"));
+        let body = json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "ping"}]
+        });
+
+        // Cache intercept still honors x-kin-health-real: 1
+        assert!(
+            decide_health_probe_intercept(
+                &headers,
+                &body,
+                &routing_strict,
+                HealthProbeProtocol::AnthropicMessages,
+                None,
+                None,
+            )
+            .is_none()
+        );
+
+        // Hard probe block MUST NOT be bypassed by x-kin-health-real: 1
+        let dec = decide_probe_block(
+            &headers,
+            &body,
+            &routing_strict,
+            HealthProbeProtocol::AnthropicMessages,
+            None,
+        )
+        .expect("x-kin-health-real: 1 must not bypass block_standard_probes");
+        assert_eq!(dec.reason, ProbeBlockReason::StandardProbe);
     }
 }

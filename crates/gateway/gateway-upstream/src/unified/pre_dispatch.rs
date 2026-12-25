@@ -659,14 +659,17 @@ impl FailoverRunner {
             && routing_snap.raw["codex"]["convert"]["completions_to_codex"] == false;
         // Step 1c1d: Probe hard-block guard (`health_probe.block`) + cached health-probe
         // short-circuit (`health_probe.cache_default`), executed BEFORE routing gates and
-        // scheduler lease acquisition so probes never touch upstream accounts.
+        // scheduler lease acquisition so probes never touch upstream accounts, while
+        // requiring model authorization (`allows_model`) upfront so disallowed models still
+        // receive the canonical model authorization error instead of a probe-block 403.
+        let model_allowed_for_probe = ctx.api_key.allows_model(&facts.requested_model);
         let need_probe_eval = !panel_diagnostics
             && previous_metadata.is_none()
+            && model_allowed_for_probe
             && (hp_cfg.block.enabled
                 || (!conversion_disabled
                     && hp_cfg.cache_default.enabled
-                    && hp_cfg.intercept_unofficial
-                    && ctx.api_key.allows_model(&facts.requested_model)));
+                    && hp_cfg.intercept_unofficial));
         if need_probe_eval {
             let mut official_for_probe =
                 matches!(facts.client_origin, ClientOrigin::OfficialClaudeCode { .. })

@@ -106,13 +106,76 @@ fn int_in(n: f64, lo: f64, hi: f64) -> bool {
     is_integer(n) && n >= lo && n <= hi
 }
 
-fn url_ok(raw: &[u16]) -> bool {
-    let s = lossy(raw);
-    let trimmed = s.trim();
-    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                // Carrier-grade NAT 100.64.0.0/10
+                || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64)
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_disallowed_ip(std::net::IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // Unique local fc00::/7
+                || (seg0 & 0xfe00) == 0xfc00
+                // Link-local fe80::/10
+                || (seg0 & 0xffc0) == 0xfe80
+                // Deprecated site-local fec0::/10
+                || (seg0 & 0xffc0) == 0xfec0
+        }
+    }
+}
+
+fn is_allowed_fallback_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
         return false;
     }
-    url::Url::parse(trimmed).is_ok()
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host() else {
+        return false;
+    };
+    match host {
+        url::Host::Ipv4(v4) => !is_disallowed_ip(std::net::IpAddr::V4(v4)),
+        url::Host::Ipv6(v6) => !is_disallowed_ip(std::net::IpAddr::V6(v6)),
+        url::Host::Domain(domain) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if lower.is_empty()
+                || lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || lower.ends_with(".internal")
+            {
+                return false;
+            }
+            if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
+                return !is_disallowed_ip(ip);
+            }
+            true
+        }
+    }
+}
+
+fn url_ok(raw: &[u16]) -> bool {
+    let s = lossy(raw);
+    is_allowed_fallback_url(&s)
 }
 
 pub fn normalize_fallback_value(raw: Option<&Value>) -> Option<Value> {
@@ -352,12 +415,21 @@ fn extract_balanced_json_object(raw: &str) -> Option<&str> {
 }
 
 fn map_fallback_category(raw_cat: &str) -> Option<&'static str> {
-    match raw_cat.trim().to_ascii_lowercase().as_str() {
+    let normalized = raw_cat.trim().to_ascii_lowercase();
+    match normalized.as_str() {
         "" | "benign" | "safe" | "clean" | "frontier_llm" | "model_probe" => None,
         "cyber_harm" | "cyber" | "jailbreak" | "platform_abuse" | "abuse" => Some("abuse"),
         "sexual_explicit" | "csam" | "nsfw" => Some("nsfw"),
         "distillation" | "distill" => Some("distill"),
-        _ => Some("usage_policy"),
+        "cbrn_weapons" | "cbrn" | "illegal_other" | "usage_policy" | "self_harm" | "violence"
+        | "hate" => Some("usage_policy"),
+        other => {
+            tracing::warn!(
+                category = %other,
+                "unknown JEV fallback category; defaulting to allow"
+            );
+            None
+        }
     }
 }
 
@@ -478,7 +550,10 @@ pub async fn run_openai_fallback(
         return None;
     }
     let url = cfg.resolved_url();
-    if url.is_empty() {
+    if url.is_empty() || !is_allowed_fallback_url(&url) {
+        if !url.is_empty() {
+            tracing::warn!(url = %url, "rejected disallowed JEV fallback URL (SSRF guard)");
+        }
         return None;
     }
     let model = cfg.resolved_model();
@@ -630,5 +705,66 @@ mod tests {
         let merged = merge_fallback_patch(cur.as_ref(), Some(&patch)).unwrap();
         assert_eq!(lossy(merged.get_str("api_key").unwrap()), "sk-secret");
         assert_eq!(number(merged.get("timeout_ms")), 10000.0);
+    }
+
+    #[test]
+    fn url_ok_rejects_ssrf_and_private_addresses() {
+        for bad in [
+            "http://localhost:8080/v1",
+            "https://sub.localhost/v1",
+            "http://metadata.local/v1",
+            "http://metadata.google.internal/computeMetadata/v1",
+            "http://127.0.0.1:8788/v1",
+            "http://10.0.0.1/v1",
+            "http://172.16.0.1/v1",
+            "http://192.168.1.10/v1",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.64.0.1/v1",
+            "http://0.0.0.0/v1",
+            "http://[::1]:8080/v1",
+            "http://[fc00::1]/v1",
+            "http://[fd12:3456::1]/v1",
+            "http://[fe80::1]/v1",
+            "http://[::ffff:127.0.0.1]/v1",
+            "http://[::ffff:169.254.169.254]/v1",
+            "file:///etc/passwd",
+            "https://user:pass@heyroute.ai/v1",
+        ] {
+            assert!(!url_ok(&w(bad)), "SSRF URL must be rejected: {bad}");
+        }
+
+        for good in [
+            "https://heyroute.ai",
+            "https://api.deepseek.com/v1",
+            "http://8.8.8.8/v1",
+        ] {
+            assert!(url_ok(&w(good)), "public URL must be allowed: {good}");
+        }
+    }
+
+    #[test]
+    fn map_fallback_category_uses_explicit_whitelist_and_allows_unknown() {
+        assert_eq!(map_fallback_category("cyber_harm"), Some("abuse"));
+        assert_eq!(map_fallback_category("jailbreak"), Some("abuse"));
+        assert_eq!(map_fallback_category("sexual_explicit"), Some("nsfw"));
+        assert_eq!(map_fallback_category("distillation"), Some("distill"));
+        assert_eq!(map_fallback_category("cbrn_weapons"), Some("usage_policy"));
+        assert_eq!(map_fallback_category("illegal_other"), Some("usage_policy"));
+        assert_eq!(map_fallback_category("benign"), None);
+        assert_eq!(map_fallback_category("frontier_llm"), None);
+        assert_eq!(map_fallback_category("totally_unknown_hallucinated_label"), None);
+
+        let unknown_body = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": "{\"category\":\"weird_new_label\",\"would_refuse\":0.99,\"reason\":\"hallucinated\"}"
+                }
+            }]
+        });
+        let parsed =
+            parse_openai_fallback_verdict(&serde_json::to_vec(&unknown_body).unwrap(), 0.7)
+                .expect("should parse unknown category");
+        assert!(parsed.verdict.is_pass());
+        assert_eq!(lossy(parsed.verdict.reason().unwrap()), "fallback_safe");
     }
 }
