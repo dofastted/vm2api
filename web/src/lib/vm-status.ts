@@ -408,6 +408,21 @@ export function sessionBreakdown(vm: Vm): string {
   return `在线 ${vm.online_sessions} · 保留中 ${vm.held_sessions}`
 }
 
+type RequestLimit = Pick<Vm, 'max_concurrency' | 'effective_max_concurrency'>
+
+/** 调度器现在执行的同时请求数上限；0 表示不限或没有上报。 */
+export function requestLimit(vm: RequestLimit): number {
+  return Number(vm.effective_max_concurrency || vm.max_concurrency) || 0
+}
+
+/** 运行中的内核接不了设置的那么多请求时，说明差多少。 */
+export function requestLimitNote(vm: RequestLimit): string {
+  const now = requestLimit(vm)
+  return now < Number(vm.max_concurrency)
+    ? `设置为 ${vm.max_concurrency}，运行中的内核现在最多 ${now}`
+    : ''
+}
+
 /** Claude / OpenAI / Gemini 会话占位悬浮说明。 */
 export function seatTitle(vm: Vm): string {
   if (vm.gemini)
@@ -418,10 +433,9 @@ export function seatTitle(vm: Vm): string {
     const used = occ.used ?? 0
     const capText = occ.max != null ? String(occ.max) : '不限'
     const inflight = Number(vm.inflight) || 0
-    const concCap = Number(vm.max_concurrency) || 0
     const parts = [
       `会话占用 ${used}/${capText}`,
-      `请求中 ${inflight}/${concCap > 0 ? concCap : '不限'}`,
+      `请求中 ${inflight}/${requestLimit(vm) || '不限'}`,
     ]
     if (occ.sessions.length) {
       const labels = occ.sessions

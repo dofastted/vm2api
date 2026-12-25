@@ -3,7 +3,12 @@ import {
   QueryClient,
   QueryObserver,
 } from '@tanstack/react-query'
-import type { PoolProxySnapshot, PoolSeatSnapshot, Vm } from '@/types/panel-vm'
+import type {
+  PoolProxySnapshot,
+  PoolSeatLive,
+  PoolSeatSnapshot,
+  Vm,
+} from '@/types/panel-vm'
 import { describe, expect, it, vi } from 'vitest'
 import { seatTitle, vmSessionOccupancy } from '@/lib/vm-status'
 import type {
@@ -209,6 +214,42 @@ describe('seat snapshot merge', () => {
     expect(expanded.session_max).toBe(2)
     expect(vmSessionOccupancy(expanded)?.isFull).toBe(false)
     expect(vmSessionOccupancy(mergeSeatVm(expanded, frame(0)))?.max).toBeNull()
+  })
+
+  it('follows the live request limit and why returning sessions get fewer extra ones', () => {
+    const short = {
+      effective_max_concurrency: 5,
+      sticky_overflow: 3,
+      sticky_overflow_usable: 0,
+      sticky_overflow_limit: 'kernel_not_reloaded' as const,
+    }
+    const full = {
+      effective_max_concurrency: 8,
+      sticky_overflow: 3,
+      sticky_overflow_usable: 3,
+    }
+    const seat = { seats_used: 0, seats_max: 2, queue_depth: 0 }
+    const seats = (live?: Partial<PoolSeatLive>): PoolSeatSnapshot['seats'] =>
+      live ? { 'vm-1': { ...seat, ...live } } : {}
+    const cases: [Vm, (live?: Partial<PoolSeatLive>) => PoolSeatSnapshot][] = [
+      [{ ...claude, max_concurrency: 8 }, (live) => snap(seats(live))],
+      [
+        { id: 'vm-1', platform: 'openai', max_concurrency: 8 },
+        (live) => ({ ...snap({}), codex_seats: seats(live) }),
+      ],
+    ]
+    for (const [vm, frame] of cases) {
+      const lowered = mergeSeatVm(vm, frame(short))
+      expect(lowered).toMatchObject({ ...short, max_concurrency: 8 })
+      expect(mergeSeatVm(lowered, frame(short))).toBe(lowered)
+      // 帧里没有这台、或旧网关的帧不带这些字段：上限不变。
+      expect(mergeSeatVm(lowered, frame())).toMatchObject(short)
+      expect(mergeSeatVm(lowered, frame({}))).toMatchObject(short)
+      // 内核换上新槽数后，帧里不再带原因。
+      const restored = mergeSeatVm(lowered, frame(full))
+      expect(restored).toMatchObject(full)
+      expect(restored.sticky_overflow_limit).toBeUndefined()
+    }
   })
 
   it('updates and clears the weekly limit before the next Codex list poll', () => {
@@ -519,6 +560,9 @@ it('merges live gemini_seats SSE updates onto GeminiEnvironment and preserves id
         availability_state: 'available',
         restricted: true,
         restrict_reasons: ['seats_full'],
+        sticky_overflow: 2,
+        sticky_overflow_usable: 0,
+        sticky_overflow_limit: 'kernel_not_reloaded',
       },
     },
     global_queue_depth: 0,
@@ -530,7 +574,22 @@ it('merges live gemini_seats SSE updates onto GeminiEnvironment and preserves id
   expect(updated.effective_max_concurrency).toBe(1)
   expect(updated.restricted).toBe(true)
   expect(updated.restrict_reasons).toEqual(['seats_full'])
+  expect(updated).toMatchObject({
+    max_concurrency: 20,
+    sticky_overflow: 2,
+    sticky_overflow_usable: 0,
+    sticky_overflow_limit: 'kernel_not_reloaded',
+  })
   expect(mergeGeminiEnvironmentSeat(updated, frame)).toBe(updated)
+
+  const { sticky_overflow_limit: _gone, ...seat } =
+    frame.gemini_seats!['gemini-001']
+  const reloaded = mergeGeminiEnvironmentSeat(updated, {
+    ...frame,
+    gemini_seats: { 'gemini-001': { ...seat, sticky_overflow_usable: 2 } },
+  })
+  expect(reloaded.sticky_overflow_usable).toBe(2)
+  expect(reloaded.sticky_overflow_limit).toBeUndefined()
 })
 
 it('propagates Codex session items, live rpm, and auto weight_tier (for Codex and Gemini) without overriding manual mode', () => {
@@ -645,6 +704,7 @@ it('zeros stale Gemini live counts when gemini_seats frame omits the environment
     billing_ready: true,
     kernel_version: '0.6.14',
     effective_max_concurrency: 4,
+    sticky_overflow_limit: 'kernel_capacity',
     schedule_level: 6,
     schedule_level_mode: 'auto',
     inflight: 3,
@@ -682,6 +742,7 @@ it('zeros stale Gemini live counts when gemini_seats frame omits the environment
   expect(cleared.rpm).toBe(0)
   expect(cleared.active_sessions).toBe(0)
   expect(cleared.effective_max_concurrency).toBe(4)
+  expect(cleared.sticky_overflow_limit).toBe('kernel_capacity')
   expect(cleared.schedule_level).toBe(6)
   // Second omitted frame preserves object identity.
   expect(mergeGeminiEnvironmentSeat(cleared, omittedFrame)).toBe(cleared)

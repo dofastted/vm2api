@@ -2936,6 +2936,10 @@ pub fn enrich_vm_with(
     .opt("session_active", is_codex.then(|| num(codex_active)))
     .opt("session_max", is_codex.then(|| num(codex_session_cap)))
     .set("kernel_ready_slots", json!(kernel_ready_slots))
+    .opt(
+        "effective_max_concurrency",
+        at(live_node, "effective_max_concurrency").cloned(),
+    )
     .opt("sticky_overflow", at(live_node, "sticky_overflow").cloned())
     .opt(
         "sticky_overflow_usable",
@@ -3460,6 +3464,7 @@ mod codex_computer_profile_tests {
                 "active_sessions": 2,
                 "recent_rpm": 19,
                 "online_sessions": 1, "held_sessions": 1,
+                "effective_max_concurrency": 2,
                 "max_subagents_per_session": 3,
                 "health_mode": "enforce",
                 "health_verdict": {
@@ -3494,6 +3499,7 @@ mod codex_computer_profile_tests {
         assert_eq!(out["warmup"], Value::Null);
         assert_eq!(out["rpm"], json!(19));
         assert_eq!(out["inflight"], json!(1));
+        assert_eq!(out["effective_max_concurrency"], json!(2));
         // The idle session is listed but takes no seat.
         assert_eq!(out["session_active"], json!(1));
         assert_eq!(out["sessions"]["active"], json!(1));

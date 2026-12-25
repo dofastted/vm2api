@@ -4,6 +4,7 @@ import type { MainPoolKind, MainPoolLiveSummary } from '@/types/panel-pools'
 import type {
   PoolProxySnapshot,
   PoolQueueSummary,
+  PoolSeatLive,
   PoolSeatSnapshot,
   Vm,
   VmDetailPayload,
@@ -91,6 +92,32 @@ const SEAT_FIELDS = [
   'schedule_rank_reason',
 ] as const
 
+const LIMIT_FIELDS = [
+  'effective_max_concurrency',
+  'sticky_overflow',
+  'sticky_overflow_usable',
+  'sticky_overflow_limit',
+] as const
+type LiveLimits = Pick<Vm, (typeof LIMIT_FIELDS)[number]>
+
+/**
+ * 帧里的执行位上限；帧里没有这台 VM 或没带这些字段时保留原值。
+ * 带了可超出个数却没有 `sticky_overflow_limit`，表示原因已经消失。
+ */
+function liveLimits(row: LiveLimits, live?: PoolSeatLive): LiveLimits {
+  const overflow = live?.sticky_overflow === undefined ? row : live
+  return {
+    effective_max_concurrency:
+      live?.effective_max_concurrency ?? row.effective_max_concurrency,
+    sticky_overflow: overflow.sticky_overflow,
+    sticky_overflow_usable: overflow.sticky_overflow_usable,
+    sticky_overflow_limit: overflow.sticky_overflow_limit,
+  }
+}
+
+const sameLimits = (a: LiveLimits, b: LiveLimits) =>
+  LIMIT_FIELDS.every((key) => a[key] === b[key])
+
 function sameSessions(a: Vm['seat_sessions'], b: Vm['seat_sessions']) {
   const left = a ?? []
   const right = b ?? []
@@ -136,12 +163,15 @@ export function mergeGeminiEnvironmentSeat(
   if (!geminiSeats) return env
   const live = geminiSeats[env.id]
   const nextInflight = live ? Number(live.inflight ?? live.seats_used) || 0 : 0
-  const nextEffectiveMax =
-    typeof live?.seats_max === 'number' &&
-    Number.isFinite(live.seats_max) &&
-    live.seats_max > 0
-      ? live.seats_max
-      : env.effective_max_concurrency
+  const nextLimits = {
+    ...liveLimits(env, live),
+    effective_max_concurrency:
+      typeof live?.seats_max === 'number' &&
+      Number.isFinite(live.seats_max) &&
+      live.seats_max > 0
+        ? live.seats_max
+        : env.effective_max_concurrency,
+  }
   const nextQueue =
     typeof live?.queue_depth === 'number' && Number.isFinite(live.queue_depth)
       ? live.queue_depth
@@ -182,7 +212,7 @@ export function mergeGeminiEnvironmentSeat(
     sameStringArray(env.unavailable_reasons, live.unavailable_reasons)
   if (
     env.inflight === nextInflight &&
-    env.effective_max_concurrency === nextEffectiveMax &&
+    sameLimits(env, nextLimits) &&
     env.queue_depth === nextQueue &&
     env.rpm === nextRpm &&
     env.active_sessions === nextActiveSessions &&
@@ -197,9 +227,7 @@ export function mergeGeminiEnvironmentSeat(
   return {
     ...env,
     inflight: nextInflight,
-    ...(nextEffectiveMax != null
-      ? { effective_max_concurrency: nextEffectiveMax }
-      : {}),
+    ...nextLimits,
     ...(nextQueue !== undefined ? { queue_depth: nextQueue } : {}),
     ...(nextRpm !== undefined ? { rpm: nextRpm } : {}),
     ...(nextActiveSessions !== undefined
@@ -250,7 +278,8 @@ export function updateGeminiSeats(
 /**
  * 会话占位快照覆盖实时字段：
  * - Codex 行只从 `snap.codex_seats` 合并 `inflight`/`queue_depth`/`schedule_rank`/`session_active` 与二态字段，不触碰 Claude `seats_*`；
- * - Claude 行（`seats_max` 非空）从 `snap.seats` 合并，缺席即清零计数。
+ * - Claude 行（`seats_max` 非空）从 `snap.seats` 合并，缺席即清零计数；
+ * - 两者都更新执行位上限，但不改设置值 `max_concurrency`，编辑表单以它为准。
  */
 export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
   if (vm.gemini) return vm
@@ -265,6 +294,7 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
       weekly || recovered
         ? (live?.restriction_until_ms ?? null)
         : vm.restriction_until
+    const nextLimits = liveLimits(vm, live)
     const nextInflight = live?.inflight ?? 0
     const nextQueue = live?.queue_depth ?? 0
     const nextRank = live?.schedule_rank ?? null
@@ -311,6 +341,7 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
           vm.sessions?.max === nextSessions.max &&
           sameSessions(vm.sessions?.items, nextSessions.items)
     if (
+      sameLimits(vm, nextLimits) &&
       vm.inflight === nextInflight &&
       vm.queue_depth === nextQueue &&
       vm.schedule_rank === nextRank &&
@@ -335,6 +366,7 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
     }
     return {
       ...vm,
+      ...nextLimits,
       inflight: nextInflight,
       queue_depth: nextQueue,
       schedule_rank: nextRank,
@@ -388,8 +420,9 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
     live.weight_tier <= 7
       ? live.weight_tier
       : vm.schedule_level
-  // 缺席的 VM 只清零计数；上限不在帧里，保留列表接口给的值。
+  // 缺席的 VM 只清零计数，上限保留列表接口给的值。
   const next = {
+    ...liveLimits(vm, live),
     seats_used: live?.seats_used ?? 0,
     online_sessions: live?.online_sessions,
     held_sessions: live?.held_sessions,
@@ -414,6 +447,7 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
   }
   if (
     SEAT_FIELDS.every((key) => vm[key] === next[key]) &&
+    sameLimits(vm, next) &&
     vm.rpm === nextRpm &&
     vm.schedule_level === nextAutoLevel &&
     sameSessions(vm.seat_sessions, next.seat_sessions) &&

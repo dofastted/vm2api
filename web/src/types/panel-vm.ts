@@ -1086,6 +1086,8 @@ export type Vm = {
   /** 预调度会话占位簿：正在占用槽位的 client session 数。对话结束即释放，粘性 TTL 不占槽（Codex 为 null）。 */
   online_sessions?: number
   held_sessions?: number
+  /** 调度器现在执行的同时请求数上限；内核放不下时低于 `max_concurrency`。 */
+  effective_max_concurrency?: number
   /** 老会话回原账号时可超出上限的个数：配置值、现在实际可用、少于配置时的原因。 */
   sticky_overflow?: number
   sticky_overflow_usable?: number
@@ -1151,7 +1153,13 @@ export type ViewerUsage = {
 }
 
 /** 单台 VM 的实时会话占位；缺席的 VM 表示空闲（全 0）。 */
-export type PoolSeatLive = {
+export type PoolSeatLive = Pick<
+  Vm,
+  | 'effective_max_concurrency'
+  | 'sticky_overflow'
+  | 'sticky_overflow_usable'
+  | 'sticky_overflow_limit'
+> & {
   restriction_until_ms?: number
   online_sessions?: number
   held_sessions?: number

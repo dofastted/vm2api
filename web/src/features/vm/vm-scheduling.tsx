@@ -13,6 +13,8 @@ import { fmtExpiresAt } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { isCodexVm } from '@/lib/vm-kind'
 import {
+  requestLimit,
+  requestLimitNote,
   seatTitle,
   sessionBreakdown,
   vmSessionOccupancy,
@@ -165,7 +167,7 @@ export function VmSchedulingBlock({
   const codex = isCodexVm(vm)
   const inherited = vm.scheduling_inherited
   const inf = conc?.inf ?? (Number(vm.inflight) || 0)
-  const concMax = conc?.max ?? Number(vm.max_concurrency ?? 0)
+  const concMax = conc?.max ?? requestLimit(vm)
   const rpmMax = rpm?.max ?? Number(vm.max_rpm ?? 0)
   const rpmNow = rpm?.n ?? (Number(vm.rpm) || 0)
   const occ = vmSessionOccupancy(vm)
@@ -286,11 +288,14 @@ export function VmSchedulingBlock({
           label='同时请求数'
           value={`${inf}/${concMax || '不限'}`}
           own={vm.concurrency_override}
-          title={
+          title={[
             vm.concurrency_override
               ? `已自定义，套餐默认值 ${inherited?.max_concurrency ?? '—'}`
-              : '跟随套餐默认值'
-          }
+              : '跟随套餐默认值',
+            requestLimitNote(vm),
+          ]
+            .filter(Boolean)
+            .join('；')}
         />
         <Tile
           label='每分钟请求数'
@@ -728,7 +733,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                 desc={
                   codex
                     ? '同时在飞的 OpenAI 请求数；执行满时按账号池等待或借执行，保留会话绑定。'
-                    : '同一时刻在飞的请求数；满了在本 VM 排队，不切号。'
+                    : '同时执行的请求数。满了以后，新会话去别的账号，老会话按「原账号忙时」的设置处理。内核只开「会话占位上限 + 老会话可超出」个槽，设得更高不会生效。'
                 }
                 inheritedText={
                   inherited ? String(inherited.max_concurrency || '不限') : '—'
@@ -786,7 +791,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
               ) : null}
               <KnobRow
                 label='每分钟请求数上限'
-                desc='每分钟请求数；满了排队等窗口，不切号。'
+                desc='每分钟请求数。满了以后，新会话去别的账号，老会话按「原账号忙时」的设置处理。'
                 inheritedText={
                   inherited ? String(inherited.max_rpm || '不限') : '—'
                 }
