@@ -32,7 +32,7 @@ export function zoneOf(vm: Vm): VmZone {
 }
 
 /**
- * Codex 账号被 openai-degraded 插件判为降智（未到阈值仍在接单）或受限（解除前即使探测已正常也算）。
+ * Codex 账号按插件确认的降级或受限状态分档，单次信号不参与分档。
  * 只影响列表分档，不改 `isRestrictedSchedule`：未受限的降智账号实际仍可调度。
  */
 export function openAiDegradedState(vm: Vm): 'restricted' | 'degraded' | null {

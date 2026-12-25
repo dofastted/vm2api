@@ -14,9 +14,10 @@
 //!   Passive observation keeps watching them on real traffic.
 //! - Recovery requires completed audio and a correct independent answer in the same round.
 //!   Ordinary probes only ask the question when configured. Never change `schedule_level`.
-//! - Unsupported-audio rejection, a misheard or dropped clip, or a wrong answer => `degraded`:
-//!   increment `consecutive_degraded`; when `consecutive_degraded >= degraded_threshold` (default 3) and `auto_switch_proxy` (default
-//!   true), switch the slot to another healthy non-local proxy (preferring untried / least-loaded),
+//! - Unsupported audio, a misheard or dropped clip, a wrong answer or a passive hit each count
+//!   as one signal. Only a streak reaching `degraded_threshold` (minimum and default 3) marks
+//!   the slot degraded. At threshold, probes with `auto_switch_proxy` enabled (default) switch
+//!   to another healthy non-local proxy (preferring untried / least-loaded),
 //!   reset `consecutive_degraded` to 0 and refresh OpenAI quota (`schedule_level` unchanged).
 //! - Everything else (other 400s, auth, quota, 429/502/503/504, `node_busy`, timeout, incomplete
 //!   SSE) proves nothing: never increment `consecutive_degraded` and never overwrite the last known
@@ -134,7 +135,7 @@ impl OpenAiDegradedConfig {
             cfg.model = m.to_owned();
         }
         if let Some(v) = obj.get("degraded_threshold").and_then(Value::as_u64) {
-            cfg.degraded_threshold = (v as u32).clamp(1, 20);
+            cfg.degraded_threshold = v.clamp(3, 20) as u32;
         }
         if let Some(v) = obj.get("max_busy_retries").and_then(Value::as_u64) {
             cfg.max_busy_retries = (v as u32).clamp(0, 10);
@@ -204,8 +205,8 @@ impl OpenAiDegradedConfig {
             let n = v
                 .as_u64()
                 .ok_or_else(|| "degraded_threshold must be an integer".to_owned())?;
-            if !(1..=20).contains(&n) {
-                return Err("degraded_threshold must be between 1 and 20".into());
+            if !(3..=20).contains(&n) {
+                return Err("degraded_threshold must be between 3 and 20".into());
             }
             next.degraded_threshold = n as u32;
         }
@@ -293,6 +294,17 @@ pub fn scheduled_eligible(vm_status: &str, st: Option<&PluginSlotStateRecord>) -
 
 fn needs_recovery(st: &PluginSlotStateRecord) -> bool {
     st.restricted || st.status == "degraded"
+}
+
+/// A single observation is evidence for this turn. Only a full streak changes the slot verdict.
+fn record_degraded_signal(st: &mut PluginSlotStateRecord, threshold: u32) -> bool {
+    st.last_probe_result = Some("degraded".to_owned());
+    st.consecutive_degraded = st.consecutive_degraded.saturating_add(1);
+    if st.consecutive_degraded < threshold as i32 {
+        return false;
+    }
+    st.status = "degraded".to_owned();
+    true
 }
 
 /// When the next scheduled round is due: `last_run_at + interval_sec`, never earlier than `now`
@@ -1177,7 +1189,7 @@ impl OpenAiDegradedMonitor {
     /// `cfg.passive_detect_enabled` (default `true`). When `consecutive_degraded` reaches
     /// `cfg.degraded_threshold` (default `3`) and `cfg.restrict_on_degraded` (default `true`),
     /// places the slot into `openai_degraded` scheduling restriction. A passive normal breaks
-    /// the streak but cannot certify recovery, even before the restriction threshold.
+    /// the streak but cannot certify recovery of a degraded or restricted slot.
     pub async fn record_passive_observation(
         &self,
         input: PassiveDegradationInput,
@@ -1228,13 +1240,9 @@ impl OpenAiDegradedMonitor {
 
         let mut restrict_changed_to_true = false;
         if input.degraded {
-            st_rec.status = "degraded".to_owned();
-            st_rec.consecutive_degraded = st_rec.consecutive_degraded.saturating_add(1);
-            st_rec.last_probe_result = Some("degraded".to_owned());
+            let reached_threshold = record_degraded_signal(&mut st_rec, cfg.degraded_threshold);
             st_rec.last_probe_detail = Some(input.detail);
-            if st_rec.consecutive_degraded as u32 >= cfg.degraded_threshold
-                && cfg.restrict_on_degraded
-            {
+            if reached_threshold && cfg.restrict_on_degraded {
                 st_rec.restricted = true;
                 if st_rec.restricted_at.is_none() {
                     st_rec.restricted_at = Some(ts.clone());
@@ -1244,7 +1252,7 @@ impl OpenAiDegradedMonitor {
                 if !was_restricted {
                     restrict_changed_to_true = true;
                 }
-            } else if !st_rec.restricted {
+            } else {
                 st_rec.last_action = Some(format!(
                     "PASSIVE_DEGRADED ({}/{})",
                     st_rec.consecutive_degraded, cfg.degraded_threshold
@@ -1624,13 +1632,10 @@ impl OpenAiDegradedMonitor {
                     ("normal", detail, action)
                 }
                 ProbeOutcome::Degraded { detail } => {
-                    st_rec.status = "degraded".to_owned();
-                    st_rec.consecutive_degraded = st_rec.consecutive_degraded.saturating_add(1);
-                    st_rec.last_probe_result = Some("degraded".to_owned());
+                    let reached_threshold =
+                        record_degraded_signal(&mut st_rec, cfg.degraded_threshold);
                     st_rec.last_error = None;
                     st_rec.last_error_at = None;
-                    let reached_threshold =
-                        st_rec.consecutive_degraded as u32 >= cfg.degraded_threshold;
                     let mut action = "-".to_owned();
                     if reached_threshold && cfg.auto_switch_proxy {
                         if let Some(nxt_id) = pick_next_proxy(
@@ -1772,6 +1777,7 @@ impl OpenAiDegradedMonitor {
             if refresh_quota {
                 let _ = self.world.refresh_openai_quota(&slot.id).await;
             }
+            // Run totals describe individual probe outcomes. Slot totals use the confirmed status.
             match result_label {
                 "normal" => normal_count += 1,
                 "degraded" => degraded_count += 1,
@@ -1936,9 +1942,14 @@ mod tests {
         assert!(
             OpenAiDegradedConfig::apply_patch(&def, &json!({ "model": "claude-opus" })).is_err()
         );
-        assert!(
-            OpenAiDegradedConfig::apply_patch(&def, &json!({ "degraded_threshold": 0 })).is_err()
-        );
+        for threshold in 0..3 {
+            let config = json!({ "degraded_threshold": threshold });
+            assert!(OpenAiDegradedConfig::apply_patch(&def, &config).is_err());
+            assert_eq!(
+                OpenAiDegradedConfig::from_stored(Some(&config)).degraded_threshold,
+                3
+            );
+        }
         // Stored configs and older panels may still carry the retired keys: read and patch both
         // tolerate them without effect.
         let legacy =
@@ -2499,11 +2510,16 @@ mod tests {
         // Run 3 & 4: Degraded streak 1 and 2 (below threshold 3 -> no proxy switch yet)
         let _ = mon.run_now(Some("vm-03")).await.unwrap();
         assert_eq!(world.st.lock().slot_states["vm-03"].consecutive_degraded, 1);
-        assert_eq!(world.st.lock().slot_states["vm-03"].status, "degraded");
+        assert_eq!(world.st.lock().slot_states["vm-03"].status, "normal");
         assert!(world.st.lock().switch_calls.is_empty());
 
+        // Below threshold, a regular probe only asks the question when explicitly configured.
+        mon.update(&json!({"config":{"test_question_on_normal":true}}))
+            .await
+            .unwrap();
         let _ = mon.run_now(Some("vm-03")).await.unwrap();
         assert_eq!(world.st.lock().slot_states["vm-03"].consecutive_degraded, 2);
+        assert_eq!(world.st.lock().slot_states["vm-03"].status, "normal");
         assert!(world.st.lock().switch_calls.is_empty());
 
         // Run 5: Degraded #3 -> auto switch proxy px-old -> px-new, reset streak=0, refresh quota,
@@ -2619,38 +2635,38 @@ mod tests {
         };
 
         // Passive detection works out of the box even while scheduled audio probe `enabled = false`.
-        // Degraded #1 and #2 stay unrestricted.
-        let s1 = mon
-            .record_passive_observation(mk_obs(true))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(s1.consecutive_degraded, 1);
-        assert!(!s1.restricted);
-        assert_eq!(s1.detection_source.as_deref(), Some("passive"));
-
-        let s2 = mon
-            .record_passive_observation(mk_obs(true))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(s2.consecutive_degraded, 2);
-        assert!(!s2.restricted);
-        assert!(world.st.lock().restrict_calls.is_empty());
-
-        // Normal observation before threshold resets streak to 0.
-        let s_ok = mon
-            .record_passive_observation(mk_obs(false))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(s_ok.status, "degraded");
-        assert_eq!(s_ok.consecutive_degraded, 0);
-        assert!(!s_ok.restricted);
+        for initial_status in ["unknown", "normal"] {
+            for count in 1..=2 {
+                let hit = mon
+                    .record_passive_observation(mk_obs(true))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(hit.consecutive_degraded, count);
+                assert_eq!(hit.status, initial_status);
+                assert_eq!(hit.detection_source.as_deref(), Some("passive"));
+                assert_eq!(hit.last_probe_result.as_deref(), Some("degraded"));
+                assert_eq!(
+                    scheduled_eligible("running", Some(&hit)),
+                    initial_status == "unknown"
+                );
+                assert!(!needs_recovery(&hit));
+            }
+            assert!(world.st.lock().restrict_calls.is_empty());
+            let ok = mon
+                .record_passive_observation(mk_obs(false))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(ok.status, "normal");
+            assert_eq!(ok.last_action.as_deref(), Some("PASSIVE_OK"));
+            assert_eq!(ok.consecutive_degraded, 0);
+            assert!(!ok.restricted);
+        }
 
         // 3 consecutive degraded observations -> transitions to restricted and notifies scheduler.
         for _ in 0..3 {
-            let _ = mon.record_passive_observation(mk_obs(true)).await.unwrap();
+            mon.record_passive_observation(mk_obs(true)).await.unwrap();
         }
         {
             let st = world.st.lock();
@@ -2961,7 +2977,7 @@ mod tests {
         let saved = mon
             .update(&json!({"config":{
                 "custom_question":question,"test_question_on_normal":true,
-                "model":"gpt-6.1-sol","timeout_ms":31000,"degraded_threshold":1,
+                "model":"gpt-6.1-sol","timeout_ms":31000,"degraded_threshold":3,
                 "auto_switch_proxy":false,
             }}))
             .await
@@ -2970,15 +2986,24 @@ mod tests {
         world.st.lock().probe_replies.insert(
             "vm".into(),
             VecDeque::from([
+                json!({"ok":true,"status":200,"text":"wrong"}),
+                json!({"ok":true,"status":200,"text":"wrong"}),
                 json!({"ok":true,"status":200,"text":"742"}),
                 json!({"ok":true,"status":200,"text":"北京市"}),
                 json!({"ok":true,"status":200,"text":"742"}),
                 json!({"ok":true,"status":200,"text":" 北京\n"}),
             ]),
         );
+        for count in 1..=2 {
+            let hit = mon.run_now(Some("vm")).await.unwrap();
+            assert_eq!(hit.results[0]["consecutive_degraded"], count);
+            assert_eq!(hit.results[0]["status"], "normal");
+            assert!(!world.st.lock().slot_states["vm"].restricted);
+        }
         let wrong = mon.run_now(Some("vm")).await.unwrap();
         assert_eq!(wrong.run.degraded_count, 1);
-        assert_eq!(wrong.results[0]["consecutive_degraded"], 1);
+        assert_eq!(wrong.results[0]["consecutive_degraded"], 3);
+        assert_eq!(wrong.results[0]["status"], "degraded");
         let detail = wrong.run.summary["probes"][0]["detail"].as_str().unwrap();
         assert!(
             detail.starts_with("音频通过 · 叮咚鸡答错 · 200/听写正确 · 数字音频 · 听到「742」"),
@@ -2992,7 +3017,7 @@ mod tests {
         assert_eq!(recovered.results[0]["action"], "AUTO_RECOVER");
         {
             let st = world.st.lock();
-            assert_eq!(st.seen_sessions.len(), 5);
+            assert_eq!(st.seen_sessions.len(), 7);
             assert!(
                 st.seen_sessions
                     .iter()
@@ -3222,7 +3247,7 @@ mod tests {
     #[tokio::test]
     async fn probe_degraded_reaching_threshold_restricts_like_passive() {
         let mut states = HashMap::new();
-        states.insert("vm-x".to_owned(), state("vm-x", "degraded", false, 2));
+        states.insert("vm-x".to_owned(), state("vm-x", "normal", false, 2));
         let world = FakeWorld::new(FakeWorldState {
             slots: vec![slot("vm-x", "running")],
             slot_states: states,
@@ -3243,6 +3268,7 @@ mod tests {
         let _ = mon.run_now(Some("vm-x")).await.unwrap();
         let st = world.st.lock();
         assert!(st.slot_states["vm-x"].restricted);
+        assert_eq!(st.slot_states["vm-x"].status, "degraded");
         assert_eq!(
             st.restrict_calls,
             vec![("vm-x".into(), true, Some("openai_degraded".into()))]

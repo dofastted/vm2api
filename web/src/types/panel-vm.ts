@@ -228,7 +228,7 @@ export type OpenAiDegradationState = {
   /** 下一轮定时检测是否会探测该槽位（normal 槽位仅手动测试）。 */
   scheduled_eligible?: boolean
   next_scheduled_probe_at?: string | null
-  /** 连续降智信号达到该次数后置入受限。 */
+  /** 连续降智信号达到该次数后判为降级，按配置限制调度。 */
   degraded_threshold?: number
   /** 受限期间生图专属密钥仍可调用该槽位。 */
   image_key_available?: boolean

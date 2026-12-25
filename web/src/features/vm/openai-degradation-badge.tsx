@@ -34,7 +34,8 @@ export function OpenAiDegradationBadge({
   const count = deg?.consecutive_degraded ?? 0
   const threshold = deg?.degraded_threshold
   const showCount =
-    threshold != null && (key === 'restricted' || key === 'degraded')
+    threshold != null &&
+    (count > 0 || key === 'restricted' || key === 'degraded')
   const restrictedCleared = key === 'restricted' && count === 0
 
   return (
