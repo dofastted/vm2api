@@ -54,7 +54,7 @@ jobs:
           filters: |
             local_video:
               - 'scripts/codex-video-mcp.py'
-              - 'test/test_codex_video_mcp.py'
+              - 'test/unit/test_codex_video_mcp.py'
             backend:
               - 'config/**'
               - 'migrations/**'
@@ -64,12 +64,14 @@ jobs:
               - 'test/unit/**'
               - 'test/fixtures/**'
               - 'scripts/**'
+              - 'tools/**'
               - 'deploy/**'
               - 'docker/**'
               - 'Dockerfile'
               - 'scripts/**/*.mjs'
+              - 'tools/**/*.mjs'
               - 'contracts/**'
-              - 'scripts/ci/**'
+              - 'tools/ci/**'
               - 'package.json'
               - 'package-lock.json'
               - 'pnpm-lock.yaml'
@@ -86,7 +88,7 @@ jobs:
               # vm2-crag tests the CRAG pin in this file against its catalogue.
               - 'deploy/payload.json'
               - 'contracts/**'
-              - 'scripts/ci/**'
+              - 'tools/ci/**'
               - '.github/workflows/test.yml'
             go_worker:
               - 'worker/**'
@@ -172,23 +174,16 @@ jobs:
           sudo python3 -B -m unittest discover -s test/deploy -p test_gemini_maintenance_restore.py -v
       - name: Codex local video MCP
         if: needs.changes.outputs.local_video == 'true'
-        run: pipx run uv run --no-project --python 3.13 --with-requirements scripts/codex-video-mcp.py python -m unittest discover -s test -p test_codex_video_mcp.py -v
+        run: pipx run uv run --no-project --python 3.13 --with-requirements scripts/codex-video-mcp.py python -m unittest discover -s test/unit -p test_codex_video_mcp.py -v
       - name: backend syntax
         if: needs.changes.outputs.backend == 'true'
-        run: find scripts -name '*.mjs' -print0 | xargs -0 -P4 -n1 node --check
-      - name: contract gates (vendored copies, data ownership, surface registry & freeze)
+        run: find scripts tools -name '*.mjs' -print0 | xargs -0 -P4 -n1 node --check
+      - name: contract gates (vendored copies, data ownership, surface registry)
         if: needs.changes.outputs.backend == 'true'
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: |
-          node scripts/ci/check-contracts.mjs
-          node scripts/ci/check-data-ownership.mjs
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            node scripts/ci/check-surfaces.mjs --diff FETCH_HEAD..HEAD
-          else
-            node scripts/ci/check-surfaces.mjs
-          fi
+          node tools/ci/check-contracts.mjs
+          node tools/ci/check-data-ownership.mjs
+          node tools/ci/check-surfaces.mjs
       - name: backend tests
         if: needs.changes.outputs.backend == 'true'
         # Scripts, contracts, images and the Python hosts.
@@ -293,10 +288,10 @@ jobs:
         env:
           GATEWAY_BIN: ${{ github.workspace }}/target/debug/kin-gateway
         run: |
-          node scripts/ci/check-contracts.mjs
-          node scripts/ci/check-data-ownership.mjs
-          node scripts/ci/check-surfaces.mjs
-          bash scripts/ci/route-ownership/ci.sh
+          node tools/ci/check-contracts.mjs
+          node tools/ci/check-data-ownership.mjs
+          node tools/ci/check-surfaces.mjs
+          bash tools/ci/route-ownership/ci.sh
 
   # Thin LTO and the debug test suite have independent build graphs. A cold
   # full run can exceed the job budget when the two run sequentially.

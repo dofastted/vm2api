@@ -1,6 +1,6 @@
 {
   "repo": "dofastted/vm2api",
-  "release": "payload-2026.12.25-kin-kernel-kin-proxy-v1",
+  "release": "payload-2026.12.25-kin-proxy-slot-gate-2.0.267",
   "crag_release": "payload-2026.12.25-crag-6.0.46",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
@@ -83,8 +83,8 @@
     {
       "path": "bin/kin-egress",
       "asset": "kin-egress",
-      "size": 6558568,
-      "sha256": "e7d7c601f021fc263bfc03afc867a1632f42ee9eb3e5a3ebdea9b975e424973a"
+      "size": 7005128,
+      "sha256": "8092dbaffc5b245cd2bab185e6d62c0a87521e19689370b36455c340367468ee"
     },
     {
       "path": "bin/kin-slot-gate",

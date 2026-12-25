@@ -4,8 +4,8 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { readContract } from '../../scripts/ci/check-contracts.mjs'
-import { checkFreeze, collectRegistryIssues, validateRegistry } from '../../scripts/ci/check-surfaces.mjs'
+import { readContract } from '../../tools/ci/check-contracts.mjs'
+import { collectRegistryIssues, validateRegistry } from '../../tools/ci/check-surfaces.mjs'
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 
@@ -50,9 +50,10 @@ test('validateRegistry catches unclassified script files, missing crates/feature
   const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'surfaces-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
 
-  writeFile(root, 'legacy/node/src/lib/alpha/a.mjs')
   writeFile(root, 'scripts/unclassified.mjs')
   writeFile(root, 'scripts/known.sh')
+  writeFile(root, 'tools/dev/unclassified.mjs')
+  writeFile(root, 'tools/ci/known.mjs')
   fs.mkdirSync(path.join(root, 'web/src/features/home'), { recursive: true })
   fs.mkdirSync(path.join(root, 'web/src/features/unclaimed'), { recursive: true })
   writeFile(root, 'crates/gateway/crate-a/Cargo.toml', '[package]\nname = "crate-a"\n')
@@ -67,31 +68,29 @@ test('validateRegistry catches unclassified script files, missing crates/feature
   })
   writeJson(root, 'contracts/data-ownership.json', {
     tables: {
-      tbl_a: { writers: ['node'] },
-      tbl_missing: { writers: ['node'] },
+      tbl_a: { writers: ['rust'] },
+      tbl_missing: { writers: ['rust'] },
     },
   })
   writeJson(root, 'contracts/surfaces.json', {
     shared_runtime: {
       retained_go: ['worker/'],
-      retained_shell_and_ops: ['scripts/known.sh'],
+      shared_schema_and_config: ['config-missing/'],
+      retained_shell_and_ops: ['scripts/known.sh', 'scripts/does-not-exist.sh'],
+      repo_tooling_and_ci: ['tools/ci/', 'scripts/known.sh'],
     },
     surfaces: [
       {
         id: 'S1',
-        state: 'node',
         route_groups: ['grp_a', 'grp_unknown'],
         tables: ['tbl_a', 'tbl_unknown'],
-        node_paths: ['legacy/node/src/lib/alpha/'],
         rust_crates: ['crate-a'],
         web_features: ['home', 'missing_feat'],
       },
       {
         id: 'S2',
-        state: 'bogus',
         route_groups: [],
         tables: [],
-        node_paths: ['legacy/node/src/lib/alpha/', 'legacy/node/src/lib/does-not-exist/'],
         rust_crates: [],
         web_features: [],
       },
@@ -102,14 +101,16 @@ test('validateRegistry catches unclassified script files, missing crates/feature
   assert.match(errors, /unknown route group "grp_unknown"/)
   assert.match(errors, /unknown table "tbl_unknown"/)
   assert.match(errors, /unknown web feature "missing_feat"/)
-  assert.match(errors, /invalid state "bogus"/)
-  assert.match(errors, /already owned by S1/)
-  assert.match(errors, /does not exist/)
+  assert.match(errors, /path rule "scripts\/known\.sh" already owned by shared_runtime\.retained_shell_and_ops/)
+  assert.match(errors, /shared_runtime\.retained_shell_and_ops: path "scripts\/does-not-exist\.sh" does not exist/)
+  assert.match(errors, /shared_runtime\.shared_schema_and_config: path "config-missing\/" does not exist/)
   assert.match(errors, /route group "grp_missing"/)
   assert.match(errors, /table "tbl_missing"/)
   assert.match(errors, /web feature "web\/src\/features\/unclaimed"/)
   assert.match(errors, /Rust crate "crates\/gateway\/crate-unclaimed"/)
   assert.match(errors, /unclassified scripts file: scripts\/unclassified\.mjs/)
+  assert.match(errors, /unclassified tools file: tools\/dev\/unclassified\.mjs/)
+  assert.doesNotMatch(errors, /tools\/ci\/known\.mjs/)
 })
 
 test('no script may load a SQLite driver', (t) => {
@@ -120,7 +121,7 @@ test('no script may load a SQLite driver', (t) => {
   writeJson(root, 'contracts/data-ownership.json', { tables: {} })
   writeJson(root, 'contracts/surfaces.json', {
     shared_runtime: { repo_tooling_and_ci: ['scripts/check.cjs'] },
-    surfaces: [{ id: 'S1', state: 'rust' }],
+    surfaces: [{ id: 'S1' }],
   })
   assert.deepEqual(validateRegistry(root), ['SQLite driver in a script: scripts/check.cjs'])
 })
@@ -129,24 +130,10 @@ test('unclassified files warn by default and only fail under strict; registry in
   const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'surfaces-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
 
-  writeFile(root, 'legacy/node/src/lib/alpha/a.mjs')
   writeFile(root, 'scripts/added-by-open-pr.sh')
   writeJson(root, 'contracts/routes.json', { routes: [{ method: 'GET', path: '/a', group: 'grp_a' }] })
-  writeJson(root, 'contracts/data-ownership.json', { tables: { tbl_a: { writers: ['node'] } } })
-  const doc = {
-    shared_runtime: {},
-    surfaces: [
-      {
-        id: 'S1',
-        state: 'node',
-        route_groups: ['grp_a'],
-        tables: ['tbl_a'],
-        node_paths: ['legacy/node/src/lib/alpha/'],
-        rust_crates: [],
-        web_features: [],
-      },
-    ],
-  }
+  writeJson(root, 'contracts/data-ownership.json', { tables: { tbl_a: { writers: ['rust'] } } })
+  const doc = { shared_runtime: {}, surfaces: [{ id: 'S1', route_groups: ['grp_a'], tables: ['tbl_a'] }] }
   writeJson(root, 'contracts/surfaces.json', doc)
 
   const issues = collectRegistryIssues(root)
@@ -156,28 +143,43 @@ test('unclassified files warn by default and only fail under strict; registry in
   assert.deepEqual(validateRegistry(root), issues.unclassified)
 
   // A genuine registry inconsistency is blocking even in the default (non-strict) mode.
-  doc.surfaces[0].node_paths.push('legacy/node/src/lib/missing/')
+  doc.shared_runtime.retained_go = ['worker-missing/']
   writeJson(root, 'contracts/surfaces.json', doc)
   const broken = validateRegistry(root, { strict: false })
   assert.equal(broken.length, 1)
-  assert.match(broken[0], /path "legacy\/node\/src\/lib\/missing\/" does not exist/)
+  assert.match(broken[0], /path "worker-missing\/" does not exist/)
+})
+
+test('an extension surface may keep state "rust" and empty node_paths, and nothing else', (t) => {
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'surfaces-ext-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  writeJson(root, 'contracts/routes.json', { routes: [{ method: 'GET', path: '/a', group: 'grp_a' }] })
+  writeJson(root, 'contracts/data-ownership.json', { tables: {} })
+  writeJson(root, 'contracts/surfaces.json', { surfaces: [{ id: 'S1', route_groups: ['grp_a'] }] })
+  const check = (extra) => {
+    writeJson(root, 'contracts/extensions/x.surfaces.json', { schema: 1, surfaces: [{ id: 'x', ...extra }] })
+    return validateRegistry(root)
+  }
+
+  assert.deepEqual(check({ state: 'rust', node_paths: [] }), [])
+  assert.deepEqual(check({}), [])
+  assert.deepEqual(check({ state: 'porting' }), ['x: invalid state "porting" (every surface is rust)'])
+  writeFile(root, 'src/a.mjs')
+  assert.deepEqual(check({ node_paths: ['src/a.mjs'] }), ['x: node_paths must be empty (there is no Node code to own)'])
 })
 
 test('the registry never claims a Rust crate that is not on disk: each rule has a counterexample that breaks only it', (t) => {
   const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'surfaces-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
 
-  writeFile(root, 'legacy/node/src/lib/alpha/a.mjs')
   writeFile(root, 'crates/gateway/real-a/Cargo.toml', '[package]\nname = "real-a"\n')
   writeFile(root, 'crates/control-plane/real-b/Cargo.toml', '[package]\nname = "real-b"\n')
   writeJson(root, 'contracts/routes.json', { routes: [{ method: 'GET', path: '/a', group: 'grp_a' }] })
-  writeJson(root, 'contracts/data-ownership.json', { tables: { tbl_a: { writers: ['node'] } } })
+  writeJson(root, 'contracts/data-ownership.json', { tables: { tbl_a: { writers: ['rust'] } } })
   const surface = (id, extra = {}) => ({
     id,
-    state: 'node',
     route_groups: id === 'S1' ? ['grp_a'] : [],
     tables: id === 'S1' ? ['tbl_a'] : [],
-    node_paths: id === 'S1' ? ['legacy/node/src/lib/alpha/'] : [],
     rust_crates: [],
     web_features: [],
     ...extra,
@@ -218,56 +220,4 @@ test('the registry never claims a Rust crate that is not on disk: each rule has 
   const infraErrors = check(infra)
   assert.equal(infraErrors.length, 1)
   assert.match(infraErrors[0], /rust_infra_crates: crate "ghost-infra" does not exist/)
-})
-
-test('checkFreeze resolves exact-file overrides before directory prefixes and enforces per-state labels', () => {
-  const shared_runtime = { node_shared_core: ['src/server.mjs'] }
-  const surfaces = [
-    { id: 'S-node', state: 'node', node_paths: ['src/lib/vm/proxy-pool.mjs', 'src/lib/admin/backup-service.mjs'] },
-    { id: 'S-porting', state: 'porting', node_paths: ['src/lib/vm/', 'src/lib/admin/crag-shop.mjs'] },
-    { id: 'S-rust', state: 'rust', node_paths: ['src/lib/gamma/'] },
-    { id: 'S-retired', state: 'retired', node_paths: ['src/lib/delta/'] },
-  ]
-
-  // Exact file in node-state surface overrides directory prefix in porting-state surface
-  assert.deepEqual(
-    checkFreeze({ surfaces, shared_runtime, changedFiles: ['src/lib/vm/proxy-pool.mjs', 'src/server.mjs'] }),
-    [],
-  )
-  // Another file in the porting directory IS blocked without dual-landing / p0-fix
-  assert.equal(checkFreeze({ surfaces, shared_runtime, changedFiles: ['src/lib/vm/slot-judge.mjs'] }).length, 1)
-  assert.equal(checkFreeze({ surfaces, shared_runtime, changedFiles: ['src/lib/admin/crag-shop.mjs'] }).length, 1)
-  assert.deepEqual(checkFreeze({ surfaces, shared_runtime, changedFiles: ['src/lib/admin/backup-service.mjs'] }), [])
-  assert.deepEqual(
-    checkFreeze({
-      surfaces,
-      shared_runtime,
-      changedFiles: ['src/lib/admin/crag-shop.mjs'],
-      labels: ['dual-landing'],
-    }),
-    [],
-  )
-  assert.deepEqual(
-    checkFreeze({ surfaces, shared_runtime, changedFiles: ['src/lib/vm/slot-judge.mjs'], labels: ['p0-fix'] }),
-    [],
-  )
-
-  // rust surface allows only p0-fix, not dual-landing
-  assert.equal(
-    checkFreeze({ surfaces, shared_runtime, changedFiles: ['src/lib/gamma/c.mjs'], labels: ['dual-landing'] }).length,
-    1,
-  )
-  assert.deepEqual(
-    checkFreeze({ surfaces, shared_runtime, changedFiles: ['src/lib/gamma/c.mjs'], labels: ['p0-fix'] }),
-    [],
-  )
-
-  // retired surface rejects even p0-fix
-  assert.equal(
-    checkFreeze({ surfaces, shared_runtime, changedFiles: ['src/lib/delta/d.mjs'], labels: ['p0-fix'] }).length,
-    1,
-  )
-
-  // A file no rule resolves (added by an open PR) is not frozen by any surface
-  assert.deepEqual(checkFreeze({ surfaces, shared_runtime, changedFiles: ['src/lib/epsilon/new.mjs'] }), [])
 })
