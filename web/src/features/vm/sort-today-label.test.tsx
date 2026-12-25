@@ -10,6 +10,8 @@ import {
 import { renderToReadableStream, renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, api } from '@/lib/api'
+import { TodoPage } from '@/features/mobile/todo-page'
+import { MobileVmPage } from '@/features/mobile/vm-page'
 import { useCreateExit } from './create-exit-field'
 import { VmDetailBody, VmDetailPage } from './detail-page'
 import { VmListEmptyState, VmListPage } from './list-page'
@@ -353,6 +355,42 @@ describe('VM today sort wording and query convergence', () => {
     expect(html).toMatch(
       /<button[^>]*>(?:<span[^>]*>)?重试(?:<\/span>)?<\/button>/
     )
+  })
+
+  it.each([
+    ['桌面列表', <VmListPage />],
+    ['手机列表', <MobileVmPage />],
+    ['手机待办', <TodoPage />],
+    ['详情', <VmDetailPage />],
+  ])('%s：后面一次读取失败时保留已有内容', (_, page) => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const vm = { id: 'vm-01', name: 'slot-01' }
+    client.setQueryData(['panel', 'me'], { role: 'admin' })
+    client.setQueryData(['panel', 'vms'], { items: [vm] })
+    client.setQueryData(['panel', 'vm', 'vm-01'], { vm })
+    const render = () =>
+      renderToStaticMarkup(
+        <QueryClientProvider client={client}>{page}</QueryClientProvider>
+      )
+    const loaded = render()
+    for (const queryKey of [
+      ['panel', 'vms'],
+      ['panel', 'vm', 'vm-01'],
+    ]) {
+      client
+        .getQueryCache()
+        .find({ queryKey })!
+        .setState({ status: 'error', error: new Error('upstream 502') })
+    }
+    const failed = render()
+    expect(failed).not.toContain('加载失败')
+    const notice = failed.match(
+      /<div data-slot="alert".*?<\/button><\/div><\/div>/
+    )
+    expect(notice?.[0]).toContain('数据可能已过期')
+    expect(failed.replace(notice![0], '')).toBe(loaded)
   })
 
   it('names the Shanghai-calendar sort as Beijing time and does not poll /usage for admin', () => {

@@ -471,7 +471,9 @@ export function VmDetailBody({
       <VmWriteGuard />
       <QueryGate
         loading={detail.isLoading && !listVm}
-        error={detail.error}
+        error={detail.data ? null : detail.error}
+        staleError={detail.data ? detail.error : null}
+        onRetry={() => void detail.refetch()}
         skeleton={<VmDetailSkeleton />}
       >
         <div className='mb-4 flex min-w-0 flex-wrap items-center gap-2'>
