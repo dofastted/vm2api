@@ -402,8 +402,8 @@ fn scrub_stderr_internal_ids(text: &str, public_session_id: &str) -> String {
 /// Recursively rewrite protocol `session_id` / `parent_session_id` fields across the entire
 /// response tree (top-level, `result` regardless of `type`, `events[*]`, and any nested objects
 /// or arrays) back to `public_session_id`, and scrub leaked internal UUIDs / kernel session IDs
-/// from `stderr` frames without mutating assistant message content
-/// (`rust-kernel-client.mjs:publicAgentSessionResponse`).
+/// from `stderr` frames without mutating assistant message content, `tool_use` `input` arguments,
+/// or `tool_result` outputs (`rust-kernel-client.mjs:publicAgentSessionResponse`).
 pub fn rewrite_public_agent_session_in_place(value: &mut Value, public_session_id: &str) {
     if public_session_id.is_empty() || !value.is_object() {
         return;
@@ -412,12 +412,20 @@ pub fn rewrite_public_agent_session_in_place(value: &mut Value, public_session_i
     while let Some((node, in_stderr)) = stack.pop() {
         match node {
             Value::Object(obj) => {
-                let obj_in_stderr = in_stderr
-                    || obj
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .is_some_and(|t| t.eq_ignore_ascii_case("stderr"));
+                let obj_type = obj.get("type").and_then(Value::as_str);
+                let is_tool_use =
+                    obj_type.is_some_and(|t| t == "tool_use" || t.ends_with("_tool_use"));
+                let is_tool_result =
+                    obj_type.is_some_and(|t| t == "tool_result" || t.ends_with("_tool_result"));
+                let obj_in_stderr = !is_tool_result
+                    && (in_stderr || obj_type.is_some_and(|t| t.eq_ignore_ascii_case("stderr")));
                 for (k, v) in obj.iter_mut() {
+                    if is_tool_use && k == "input" {
+                        continue;
+                    }
+                    if is_tool_result && matches!(k.as_str(), "content" | "stderr") {
+                        continue;
+                    }
                     if k == "session_id" {
                         if v.is_string() {
                             *v = Value::String(public_session_id.to_owned());
@@ -4048,5 +4056,101 @@ mod tests {
         );
         assert_eq!(chunks[1]["session_id"], "pub-stream-stderr");
         assert_eq!(chunks[1]["parent_session_id"], "pub-stream-stderr");
+    }
+
+    #[test]
+    fn rewrite_public_agent_session_preserves_tool_use_input_and_tool_result_outputs() {
+        let internal_cc_uuid = "87311fb0-7c0e-4c71-a363-d9107b731551";
+        let tool_user_uuid = "22222222-3333-4444-8555-666666666666";
+        let mut frame = serde_json::json!({
+            "session_id": internal_cc_uuid,
+            "events": [
+                {
+                    "type": "assistant",
+                    "session_id": internal_cc_uuid,
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "id": "toolu_1",
+                                "name": "lookup_db",
+                                "input": {
+                                    "session_id": "caller-db-session-42",
+                                    "parent_session_id": "caller-parent-7",
+                                    "stderr": format!("literal tool arg {tool_user_uuid}")
+                                }
+                            },
+                            {
+                                "type": "mcp_tool_use",
+                                "id": "toolu_2",
+                                "name": "remote_call",
+                                "input": {
+                                    "nested": { "session_id": "mcp-arg-session" }
+                                }
+                            }
+                        ]
+                    }
+                },
+                {
+                    "type": "user",
+                    "session_id": internal_cc_uuid,
+                    "message": {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "toolu_1",
+                                "stderr": format!("command stderr uuid {tool_user_uuid}"),
+                                "content": {
+                                    "session_id": "tool-output-session",
+                                    "stderr": format!("nested tool_result stderr {tool_user_uuid}")
+                                }
+                            }
+                        ]
+                    }
+                },
+                {
+                    "type": "stderr",
+                    "text": format!("runtime stderr leaked {internal_cc_uuid}")
+                }
+            ]
+        });
+
+        rewrite_public_agent_session_in_place(&mut frame, "pub-tool-safe");
+
+        // Enclosing protocol session_id and runtime stderr frame ARE rewritten/scrubbed.
+        assert_eq!(frame["session_id"], "pub-tool-safe");
+        assert_eq!(frame["events"][0]["session_id"], "pub-tool-safe");
+        assert_eq!(frame["events"][1]["session_id"], "pub-tool-safe");
+        assert_eq!(
+            frame["events"][2]["text"],
+            "runtime stderr leaked [redacted-uuid]"
+        );
+
+        // `tool_use` / `mcp_tool_use` `input` arguments are untouched.
+        let tool_input = &frame["events"][0]["message"]["content"][0]["input"];
+        assert_eq!(tool_input["session_id"], "caller-db-session-42");
+        assert_eq!(tool_input["parent_session_id"], "caller-parent-7");
+        assert_eq!(
+            tool_input["stderr"],
+            format!("literal tool arg {tool_user_uuid}")
+        );
+        assert_eq!(
+            frame["events"][0]["message"]["content"][1]["input"]["nested"]["session_id"],
+            "mcp-arg-session"
+        );
+
+        // `tool_result` `stderr` and `content` payloads are untouched.
+        let tool_res = &frame["events"][1]["message"]["content"][0];
+        assert_eq!(
+            tool_res["stderr"],
+            format!("command stderr uuid {tool_user_uuid}")
+        );
+        assert_eq!(tool_res["content"]["session_id"], "tool-output-session");
+        assert_eq!(
+            tool_res["content"]["stderr"],
+            format!("nested tool_result stderr {tool_user_uuid}")
+        );
     }
 }
