@@ -130,7 +130,7 @@ CRAG `2.8.16` 及更早版本没有该能力，旧槽保留 legacy 路径，不�
 
 ## 面板到槽的并发
 
-- `PoolScheduler` 只有一个权威实例。每次执行先原子取得许可；粘性绑定、会话占位和执行许可独立。见 [调度准入](performance/scheduler-admission.md)。
+- `PoolScheduler` 只有一个权威实例。每次执行先原子取得许可；粘性绑定、会话占位和执行许可独立。见 [调度准入](archive/performance/scheduler-admission.md)。
 - 槽内 Claude `kin-kernel` 的 Tokio 线程预算和生效边界见 [Docker CPU 限制](docker-cpu-limits.md)，与账号并发、CLI 子进程和上游模型计算分开。
 
 ## 不要和这两件事搞混
@@ -186,7 +186,7 @@ ABI 2 共享模式下的关键运行契约：
 
 ## Rust 统一平铺归一化网关（`kin-gateway`）
 
-`crates/` 工作区提供四协议入站到四类目标渠道的 Rust 统一平铺归一化数据面（协议细节见 [PROTOCOL.md](PROTOCOL.md)，调度准入见 [调度准入](performance/scheduler-admission.md)）：
+`crates/` 工作区提供四协议入站到四类目标渠道的 Rust 统一平铺归一化数据面（协议细节见 [PROTOCOL.md](PROTOCOL.md)，调度准入见 [调度准入](archive/performance/scheduler-admission.md)）：
 
 | Crate | 职责边界 |
 |---|---|
