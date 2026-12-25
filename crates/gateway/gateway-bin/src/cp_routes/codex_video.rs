@@ -25,6 +25,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use compact_str::CompactString;
 use gateway_ir::WireProtocol;
+use gateway_platform::codex_oauth::CodexKeyScope;
 use gateway_store::{ApiKeyAuthRecord, VmRuntimeRecord};
 use gateway_upstream::{
     CODEX_CAP_VIDEO_FILES, CODEX_CAP_VIDEO_MCP, CodexFileLookupResult, CodexFileOwnership,
@@ -280,6 +281,12 @@ async fn handle_inner(
                     return Err(unavailable());
                 }
                 file = Some(owned);
+            }
+            if let Some(scope) =
+                CodexKeyScope::from_routing(&dp.fleet_store.routing().raw, api_key.id.as_str())
+                && let Some(meta) = body.pointer_mut("/params/_meta")
+            {
+                scope.metadata(meta);
             }
             ("video_mcp", CODEX_CAP_VIDEO_MCP)
         }

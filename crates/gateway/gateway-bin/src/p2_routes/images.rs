@@ -31,6 +31,7 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use compact_str::CompactString;
 use gateway_ir::WireProtocol;
+use gateway_platform::codex_oauth::CodexKeyScope;
 use gateway_sanitize::redactor::NativeRedactor;
 use gateway_store::{ApiKeyAuthRecord, VmRuntimeRecord};
 use gateway_upstream::LeaseGuard;
@@ -1440,6 +1441,9 @@ async fn execute_images_authorized(
             Ok(v) => v,
             Err(resp) => return ImagesAuthorizedOutcome::DirectResponse(resp),
         };
+    if let Some(scope) = CodexKeyScope::from_routing(&routing.raw, api_key.id.as_str()) {
+        scope.body(&mut outbound);
+    }
     let op = if kind == "edits" {
         "images_edit"
     } else {

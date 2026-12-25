@@ -116,7 +116,8 @@ const OWN_PATHS: Record<VendorId, string[]> = {
   openai: words(`codex.quota.limit_5h codex.quota.limit_7d codex.quota.max_rpm
     codex.quota.max_sessions codex.quota.daily_session_limit
     codex.quota.daily_image_limit codex.quota.new_session_ratio codex.upstream_transport
-    codex.convert.completions_to_codex codex.convert.chat_to_codex
+    codex.session_isolation_by_key codex.convert.completions_to_codex
+    codex.convert.chat_to_codex
     codex.media.video codex.media.live codex.media.sound`),
   google: words(`gemini.shm gemini.pool.accounts_per_daemon
     gemini.pool.timeout_ms gemini.pool.usage_probe_account_ids
