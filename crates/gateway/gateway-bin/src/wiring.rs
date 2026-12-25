@@ -7928,11 +7928,24 @@ mod tests {
             });
             crate::cp_wire::p6r::recover_degraded_slot(&store, &record.vm_id, &update)
                 .await.map_err(|e| e.to_string())?;
+            let recovered_row = store
+                .plugins()
+                .get_slot_state(vm2_monitors::openai_degraded::PLUGIN_ID, &record.vm_id)
+                .await
+                .map_err(|e| e.to_string())?;
             if published.get() != Some(&("codex_vm:vm-codex-pg18".into(), false))
                 || gw.scheduler_store.load_topology_openai_degraded_restricted().await
                     .map_err(|e| e.to_string())? != Some(HashSet::new())
+                || !recovered_row.as_ref().is_some_and(|r| {
+                    r.status == "normal"
+                        && !r.restricted
+                        && r.consecutive_degraded == 0
+                        && r.detection_source.as_deref() == Some("manual_recover")
+                })
             {
-                return Err("VM cooldown clear must commit and push recovery immediately".into());
+                return Err(format!(
+                    "VM cooldown clear must commit normal state and push recovery immediately: {recovered_row:?}"
+                ));
             }
 
             // A pre-045 database cannot authorize recovery of previously restricted slots.

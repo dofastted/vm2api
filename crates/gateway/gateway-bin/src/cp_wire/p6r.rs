@@ -2981,7 +2981,13 @@ pub(crate) async fn recover_degraded_slot(
         Err(e) if matches!(e.sqlstate(), Some("42P01" | "42703")) => return Ok(false),
         Err(_) => return Err(http::StatusCode::INTERNAL_SERVER_ERROR),
     };
-    if !previous.restricted && previous.consecutive_degraded == 0 && previous.status != "degraded" {
+    let legacy_unknown_manual = previous.status == "unknown"
+        && previous.detection_source.as_deref() == Some("manual_recover");
+    if !previous.restricted
+        && previous.consecutive_degraded == 0
+        && previous.status != "degraded"
+        && !legacy_unknown_manual
+    {
         return Ok(false);
     }
     // The VM route already holds the slot lifecycle lock. Use the plugin's conditional
