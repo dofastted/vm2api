@@ -8,12 +8,13 @@ use super::{
     GatewayStreamResponse, Gemini429StopLossLogCtx, HEALTH_VIA_CACHE, HeaderMap, HeaderValue,
     ImageUsageInput, Instant, LastAttemptLogSnapshot, ParsedInbound, PendingAttemptFailure,
     PersonaHideConfig, PersonaResponseMaskConfig, PoolId, PriceCatalog, PricingChannelContext,
-    ProtoCacheTtl, RawAttemptTelemetry, RenderedClientResponse, RequestAttemptRow,
+    PROBE_BLOCK_VIA, ProtoCacheTtl, RawAttemptTelemetry, RenderedClientResponse, RequestAttemptRow,
     ResolvedRequestLog, RiskPrincipal, StatusCode, TargetChannel, UnifiedExecutionOutcome,
     UnifiedPricingInput, UnifiedRequestContext, UpstreamRefusalRememberInput, UsageLogRow, Value,
     WireProtocol, advisor_usage_from_iterations_json, api_key_kind_for_log,
     build_health_probe_target, build_request_debug_row, codex_overload, compute_model_mismatch,
-    decide_health_probe_intercept, emit_sideband_observability, enqueue_client_cancelled_usage_log,
+    decide_health_probe_intercept, decide_probe_block, emit_sideband_observability,
+    enqueue_client_cancelled_usage_log,
     extract_upstream_error_type, flat_stop_reason_to_log, group_id_for_log, inbound_body_has_tools,
     insert_gemini_429_flavour_details, is_gemini_resource_exhausted_429,
     is_session_block_refusal_message, mpsc, reasoning_effort_of_inbound,
@@ -825,6 +826,140 @@ impl FailoverRunner {
                 .record_billing_delta_with_stage(delta, staged)
                 .await;
         }
+    }
+
+    /// Hard-rejects disallowed probe requests (e.g. `1+1=` arithmetic probes, tiny `max_tokens`
+    /// single-turn probes, or optionally all standard probes) with HTTP 403 before acquiring any
+    /// scheduler lease or touching an upstream account.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_block_probe(
+        &self,
+        ctx: &UnifiedRequestContext,
+        inbound: &ParsedInbound,
+        facts: &gateway_ir::RoutingFacts,
+        log_cfg: ResolvedRequestLog,
+        effective_device_id: Option<&str>,
+        routing_raw: &Value,
+        official_traffic: Option<bool>,
+        started_at: Instant,
+    ) -> Option<UnifiedExecutionOutcome> {
+        let (hp_proto, _, _, _, _) =
+            build_health_probe_target(&ctx.endpoint_kind, &ctx.path, facts.stream)?;
+        let raw_json = inbound.raw_json()?;
+        let decision = decide_probe_block(
+            &ctx.headers,
+            raw_json,
+            routing_raw,
+            hp_proto,
+            official_traffic,
+        )?;
+        tracing::warn!(
+            request_id = %ctx.request_id,
+            api_key_id = %ctx.api_key.id,
+            reason = decision.reason.as_str(),
+            status = decision.status_code,
+            model = %facts.requested_model,
+            max_tokens = decision.max_tokens,
+            text_preview = %decision.text_preview,
+            "hard-blocked probe request before upstream dispatch"
+        );
+        let err = CanonicalStreamError {
+            code: CompactString::const_new("probe_blocked"),
+            message: decision.message.clone(),
+            status: decision.status_code,
+            retryable: false,
+            is_context_length_exceeded: false,
+        };
+        let rendered = with_no_retry_header(write_error_as(ctx.endpoint_kind.wire_protocol(), &err));
+        self.record_probe_block_usage_log(
+            ctx,
+            facts,
+            log_cfg,
+            effective_device_id,
+            &decision,
+            started_at,
+            raw_json,
+            &rendered,
+        );
+        Some(UnifiedExecutionOutcome::Immediate(rendered))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_probe_block_usage_log(
+        &self,
+        ctx: &UnifiedRequestContext,
+        facts: &gateway_ir::RoutingFacts,
+        log_cfg: ResolvedRequestLog,
+        effective_device_id: Option<&str>,
+        decision: &gateway_proto::health_probe::ProbeBlockDecision,
+        started_at: Instant,
+        inbound_json: &Value,
+        rendered: &RenderedClientResponse,
+    ) {
+        if log_cfg.is_off() {
+            return;
+        }
+        let now_ms = self.engine().now_ms();
+        let api_key_kind = api_key_kind_for_log(&ctx.api_key);
+        let usage_row = UsageLogRow {
+            id: uuid::Uuid::new_v4().to_string(),
+            request_id: ctx.request_id.to_string(),
+            created_at: crate::error::format_utc_rfc3339_ms(now_ms),
+            log_mode: Some(log_cfg.as_str().to_owned()),
+            method: Some(ctx.method.clone()),
+            path: Some(ctx.path.clone()),
+            protocol: Some(ctx.endpoint_kind.log_protocol().to_owned()),
+            model: (!facts.requested_model.is_empty()).then(|| facts.requested_model.clone()),
+            requested_model: (!facts.requested_model.is_empty())
+                .then(|| facts.requested_model.clone()),
+            stream: Some(i32::from(facts.stream)),
+            status: Some(i32::from(decision.status_code)),
+            upstream_status: None,
+            duration_ms: Some(started_at.elapsed().as_millis() as i64),
+            api_key_kind: Some(api_key_kind.to_owned()),
+            api_key_id: Some(ctx.api_key.id.to_string()),
+            user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
+            group_id: group_id_for_log(&ctx.api_key),
+            via: Some(PROBE_BLOCK_VIA.to_owned()),
+            upstream_type: None,
+            final_state: Some("probe_blocked".to_owned()),
+            error_code: Some(decision.reason.as_str().to_owned()),
+            error_message: Some(decision.message.clone()),
+            attempt_count: Some(0),
+            session_id: session_id_for_log(facts.session_key.as_deref()),
+            scheduler_session_id: session_id_for_log(facts.session_key.as_deref()),
+            inbound_device_id: session_id_for_log(effective_device_id),
+            ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
+            user_agent: ctx
+                .headers
+                .get(http::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned),
+            ..UsageLogRow::default()
+        };
+        if log_cfg.is_debug() {
+            let resp_cap = DebugResponseCapture::from_bytes(
+                rendered.status.as_u16(),
+                &rendered.headers,
+                &rendered.body,
+                log_cfg.max_debug_body_chars,
+            );
+            self.log_sink().enqueue_debug(build_request_debug_row(
+                &usage_row,
+                DebugRecordInput {
+                    log_cfg,
+                    inbound_headers: &ctx.headers,
+                    inbound_body: Some(inbound_json),
+                    outbound: None,
+                    response: Some(resp_cap),
+                    hop_meta: None,
+                },
+            ));
+        }
+        if let Some(obs) = self.observability() {
+            emit_sideband_observability(obs, &usage_row, now_ms, None);
+        }
+        self.log_sink().enqueue_usage(usage_row);
     }
 
     #[allow(clippy::too_many_arguments)]

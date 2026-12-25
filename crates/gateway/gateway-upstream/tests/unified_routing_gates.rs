@@ -735,6 +735,85 @@ async fn health_probe_cache_short_circuit_is_logged_as_health_cache_and_respects
 }
 
 #[tokio::test]
+async fn probe_block_hard_rejects_arithmetic_and_tiny_max_tokens_with_403_and_logs_audit() {
+    let fleet = Arc::new(LiveRoutingFleetStore::new(json!({
+        "logging": { "mode": "summary" }
+    })));
+    let sink = Arc::new(RecordingLogSink::default());
+    let (_engine, runner) = build_runner_with_log_sink(Arc::clone(&fleet), sink.clone());
+
+    // 1. `1+1=` with `max_tokens: 4` on Anthropic Messages -> HTTP 403 + x-vm2api-no-retry + audit log
+    let out = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-probe-block-1"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from_static(
+                br#"{"model":"claude-sonnet-4-6","max_tokens":4,"messages":[{"role":"user","content":"1+1="}]}"#,
+            ),
+            api_key: managed_all_key(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .expect("execute_unified");
+    let UnifiedExecutionOutcome::Immediate(resp) = out else {
+        panic!("expected immediate 403 probe block response");
+    };
+    assert_eq!(resp.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        resp.headers
+            .get("x-should-retry")
+            .and_then(|v| v.to_str().ok()),
+        Some("false")
+    );
+    let body_str = String::from_utf8_lossy(&resp.body);
+    assert!(
+        body_str.contains("Probe requests are not allowed"),
+        "unexpected error body: {body_str}"
+    );
+    {
+        let rows = sink.usage.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, Some(403));
+        assert_eq!(rows[0].via.as_deref(), Some("probe-block"));
+        assert_eq!(rows[0].final_state.as_deref(), Some("probe_blocked"));
+        assert_eq!(rows[0].error_code.as_deref(), Some("probe_arithmetic"));
+    }
+
+    // 2. Non-arithmetic short prompt with `max_tokens: 4` on OpenAI Chat -> HTTP 403 (`probe_tiny_max_tokens`)
+    let out_oai = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-probe-block-2"),
+            endpoint_kind: InboundEndpointKind::OpenAiChatCompletions,
+            method: "POST".to_owned(),
+            path: "/v1/chat/completions".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from_static(
+                br#"{"model":"claude-sonnet-4-6","max_tokens":4,"messages":[{"role":"user","content":"say ok"}]}"#,
+            ),
+            api_key: managed_all_key(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .expect("execute_unified");
+    let UnifiedExecutionOutcome::Immediate(resp_oai) = out_oai else {
+        panic!("expected immediate 403 tiny max_tokens probe block response");
+    };
+    assert_eq!(resp_oai.status, StatusCode::FORBIDDEN);
+    {
+        let rows = sink.usage.lock().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].error_code.as_deref(), Some("probe_tiny_max_tokens"));
+    }
+}
+
+#[tokio::test]
 async fn global_cache_default_serves_all_platforms_and_custom_models_before_gates_while_preserving_key_authz()
  {
     let fleet = Arc::new(LiveRoutingFleetStore::new(json!({
