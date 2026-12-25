@@ -11,7 +11,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
 
 # Pinned Debian Trixie 6.12 LTS package & artifact digests (fail-closed SSOT).
 KERNEL_PKG_VER="6.12.118-1"
@@ -137,7 +137,7 @@ if [ "$USE_DOCKER" = "1" ]; then
       build-essential bc bison flex libelf-dev libssl-dev openssl \
       cpio kmod xz-utils zstd gzip patch rsync \
       initramfs-tools initramfs-tools-core busybox-static python3
-    exec bash /work/scripts/build-custom-debian13-kernel.sh \
+    exec bash /work/tools/os-image/build-custom-debian13-kernel.sh \
       --no-docker \
       --out-dir /out \
       --jobs "'"${JOBS}"'" \

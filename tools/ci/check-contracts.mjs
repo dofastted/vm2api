@@ -3,7 +3,7 @@
  * Repo-level contract guard. Compares shared contract files against their byte-identical vendored
  * copies embedded by the Rust gateway. Exit 1 on any drift.
  *
- *   node scripts/ci/check-contracts.mjs
+ *   node tools/ci/check-contracts.mjs
  */
 import fs from 'node:fs'
 import path from 'node:path'

@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
  * Insert one active API key, whose hash the Rust gateway will accept, into the throwaway database of
- * scripts/ci/route-ownership. The gateway has already applied the migrations when it answers /health.
+ * tools/ci/route-ownership. The gateway has already applied the migrations when it answers /health.
  *
- *   DATABASE_URL=... PROBE_KEY=... PROBE_SECRET=... node scripts/ci/route-ownership/seed.mjs
+ *   DATABASE_URL=... PROBE_KEY=... PROBE_SECRET=... node tools/ci/route-ownership/seed.mjs
  *
  * PROBE_SECRET must be the VM2API_API_KEY_HASH_SECRET the gateway runs with (HMAC-SHA256 of the raw key).
  */

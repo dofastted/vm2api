@@ -3,8 +3,8 @@
 # so existing host containers (e.g. afo-postgres on 5432) are never touched.
 #
 # Usage:
-#   docker compose -p vm2api-bench -f scripts/bench-20k/docker-compose.bench.yml up -d --wait
-#   docker compose -p vm2api-bench -f scripts/bench-20k/docker-compose.bench.yml down -v
+#   docker compose -p vm2api-bench -f tools/bench/bench-20k/docker-compose.bench.yml up -d --wait
+#   docker compose -p vm2api-bench -f tools/bench/bench-20k/docker-compose.bench.yml down -v
 name: vm2api-bench
 
 services:

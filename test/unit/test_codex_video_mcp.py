@@ -1,4 +1,4 @@
-"""uv run --no-project --python 3.13 --with-requirements scripts/codex-video-mcp.py python -m unittest discover -s test -p test_codex_video_mcp.py"""
+"""uv run --no-project --python 3.13 --with-requirements scripts/codex-video-mcp.py python -m unittest discover -s test/unit -p test_codex_video_mcp.py"""
 
 import asyncio
 import importlib.util
@@ -16,7 +16,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.types import ElicitResult
 
-SCRIPT = Path(__file__).resolve().parents[1] / 'scripts/codex-video-mcp.py'
+SCRIPT = Path(__file__).resolve().parents[2] / 'scripts/codex-video-mcp.py'
 spec = importlib.util.spec_from_file_location('video', SCRIPT)
 assert spec and spec.loader
 video = importlib.util.module_from_spec(spec)

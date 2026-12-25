@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "doc": "File-level business surface & runtime classification. Every Rust crate under crates/<domain>/<crate>, every Go module, every script under scripts/, every web feature under web/src/features/, every route group in contracts/routes.json, and every written table in contracts/data-ownership.json is accounted for here. Exact file paths take precedence over directory prefixes; duplicate rules are forbidden. rust_crates lists only crates that exist under crates/; rust_planned_crates are target names that do not exist yet (the check fails if a planned crate appears on disk or a listed crate is missing). scripts/ci/check-surfaces.mjs enforces completeness.",
+ "doc": "File-level business surface & runtime classification. Every Rust crate under crates/<domain>/<crate>, every Go module, every script under scripts/ and tools/, every web feature under web/src/features/, every route group in contracts/routes.json, and every written table in contracts/data-ownership.json is accounted for here. Exact file paths take precedence over directory prefixes; duplicate rules are forbidden. rust_crates lists only crates that exist under crates/; rust_planned_crates are target names that do not exist yet (the check fails if a planned crate appears on disk or a listed crate is missing). tools/ci/check-surfaces.mjs enforces completeness.",
  "states": [
   "node",
   "porting",
@@ -36,29 +36,29 @@
    "scripts/codex-video-mcp.py"
   ],
   "retained_shell_and_ops": [
-   "scripts/build-custom-debian13-kernel.sh",
-   "scripts/build-custom-debian13-os.sh",
+   "tools/os-image/build-custom-debian13-kernel.sh",
+   "tools/os-image/build-custom-debian13-os.sh",
    "scripts/docker-entrypoint.sh",
    "scripts/node-shim.sh",
    "scripts/gemini-host-egress.sh",
    "scripts/panel-upgrade.sh"
   ],
   "repo_tooling_and_ci": [
-   "scripts/bench-20k/",
-   "scripts/check-gofmt.mjs",
-   "scripts/check-slot.sh",
-   "scripts/ci/",
+   "tools/bench/bench-20k/",
+   "tools/dev/check-gofmt.mjs",
+   "tools/test/check-slot.sh",
+   "tools/ci/",
    "scripts/fetch-payload.mjs",
    "scripts/lib/",
-   "scripts/perf/pg-redis-inheritance/",
-   "scripts/perf/replay-window/",
-   "scripts/run-isolated-tests.mjs",
-   "scripts/rust-cache-gc.sh",
-   "scripts/sync-agy-acp-spec.mjs",
-   "scripts/sync-claude-code-spec.mjs",
-   "scripts/test-budgets.mjs",
-   "scripts/verify-os-image-secrets.mjs",
-   "scripts/wt-gc.mjs"
+   "tools/bench/perf/pg-redis-inheritance/",
+   "tools/bench/perf/replay-window/",
+   "tools/test/run-isolated-tests.mjs",
+   "tools/dev/rust-cache-gc.sh",
+   "tools/spec/sync-agy-acp-spec.mjs",
+   "tools/spec/sync-claude-code-spec.mjs",
+   "tools/test/test-budgets.mjs",
+   "tools/os-image/verify-os-image-secrets.mjs",
+   "tools/dev/wt-gc.mjs"
   ]
  },
  "surfaces": [

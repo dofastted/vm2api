@@ -11,7 +11,7 @@
  * A budgets.json next to the test files replaces both defaults file by file, so a file
  * that turns twice as slow, or starts hanging, fails here instead of quietly stretching
  * every run: {"default": {"ms", "rssMb"}, "files": {"<name>.test.mjs": {"ms", "rssMb"}}}.
- * scripts/test-budgets.mjs writes it from the saved timings. Either environment variable,
+ * tools/test/test-budgets.mjs writes it from the saved timings. Either environment variable,
  * when set, still overrides every file.
  *   VM2API_TEST_CONCURRENCY         default auto (1 when CI is set); an integer pins it, and it
  *                                   overrides a suite's --concurrency=<n|auto> argument
@@ -84,7 +84,7 @@ const args = process.argv.slice(2).filter((arg) => !arg.startsWith('--concurrenc
 const dir = args[0]
 const suffix = args[1] || '.test.mjs'
 if (!dir) {
-  console.error('usage: node scripts/run-isolated-tests.mjs [--concurrency=<n|auto>] <dir> [suffix] [test-name ...]')
+  console.error('usage: node tools/test/run-isolated-tests.mjs [--concurrency=<n|auto>] <dir> [suffix] [test-name ...]')
   process.exit(2)
 }
 
@@ -107,7 +107,7 @@ if (!files.length) {
 }
 
 // A full run takes one of the machine-wide check slots shared with other checkouts and
-// repositories (scripts/check-slot.sh), and queues for it when they are all in use. A few
+// repositories (tools/test/check-slot.sh), and queues for it when they are all in use. A few
 // named files go straight through. CI owns its machine and never queues.
 const SLOT_MIN_FILES = 50
 if (
@@ -165,7 +165,7 @@ if (process.env.VM2API_CHECK_SLOT_PARENT_FD) {
   } catch {}
 }
 
-const repoRoot = path.resolve(import.meta.dirname, '..')
+const repoRoot = path.resolve(import.meta.dirname, '../..')
 // Saved durations are keyed by path from the repository root, however the directory was spelled.
 const timingKey = (file) => path.relative(repoRoot, path.resolve(file))
 const timeoutMs = positiveInt(process.env.VM2API_TEST_FILE_TIMEOUT_MS, 300_000)
@@ -665,7 +665,7 @@ const containers = strayContainers()
 removeTree(runRoot)
 
 // A killed file's figures say where it was stopped, not what it needs: marked, so
-// scripts/test-budgets.mjs never derives a budget from them.
+// tools/test/test-budgets.mjs never derives a budget from them.
 for (const { file, ms, cpuMs, peakMb, killed } of results) {
   timings[timingKey(file)] = killed ? { ms, cpuMs, peakMb, killed } : { ms, cpuMs, peakMb }
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # rust-cache-gc.sh — Rust 编译产物巡检与回收（在 WSL 跑）。默认只报告；--apply 才执行 `mbx gc`。
 # 不碰 ~/.rustup、~/.cargo/registry、Cargo.lock、源码；不删 mbx 缓存本体，只让 mbx 按预算自己回收。
-# 用法：bash scripts/rust-cache-gc.sh [--apply] [--root /mnt/x]
+# 用法：bash tools/dev/rust-cache-gc.sh [--apply] [--root /mnt/x]
 set -euo pipefail
 APPLY=0; ROOT=/mnt/x
 while [ $# -gt 0 ]; do

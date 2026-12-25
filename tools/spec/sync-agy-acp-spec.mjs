@@ -6,14 +6,14 @@
  *
  * Usage:
  *   # Validate vm2api spec schema & optional cross-repo SHA-256 parity (CI-safe):
- *   node scripts/sync-agy-acp-spec.mjs --check \
+ *   node tools/spec/sync-agy-acp-spec.mjs --check \
  *     [--kernel-spec /path/to/antigravity-cli-proxy/src/acp_spec.json]
  *
  *   # Sync vm2api spec -> CRAGGemini kernel spec:
- *   node scripts/sync-agy-acp-spec.mjs --sync-kernel /path/to/antigravity-cli-proxy/src/acp_spec.json
+ *   node tools/spec/sync-agy-acp-spec.mjs --sync-kernel /path/to/antigravity-cli-proxy/src/acp_spec.json
  *
  *   # Pull CRAGGemini kernel spec -> vm2api spec:
- *   node scripts/sync-agy-acp-spec.mjs --from-kernel /path/to/antigravity-cli-proxy/src/acp_spec.json
+ *   node tools/spec/sync-agy-acp-spec.mjs --from-kernel /path/to/antigravity-cli-proxy/src/acp_spec.json
  */
 
 import crypto from 'node:crypto'
@@ -23,7 +23,7 @@ import { fileURLToPath } from 'node:url'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
-const REPO_ROOT = path.resolve(__dirname, '..')
+const REPO_ROOT = path.resolve(__dirname, '../..')
 const DEFAULT_SPEC_PATH = path.join(REPO_ROOT, 'config', 'agy-acp-spec.json')
 
 const SCHEMA_VERSION = 1
@@ -237,7 +237,7 @@ function parseArgs(argv) {
       opts.fromKernelPath = argv[++i]
     } else if (arg === '-h' || arg === '--help') {
       console.log(
-        'Usage: node scripts/sync-agy-acp-spec.mjs [--check] [--spec <path>] [--kernel-spec <path>] [--sync-kernel <path>] [--from-kernel <path>]',
+        'Usage: node tools/spec/sync-agy-acp-spec.mjs [--check] [--spec <path>] [--kernel-spec <path>] [--sync-kernel <path>] [--from-kernel <path>]',
       )
       process.exit(0)
     } else {

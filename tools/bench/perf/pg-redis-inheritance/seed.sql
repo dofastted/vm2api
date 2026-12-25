@@ -2,7 +2,7 @@
 -- Fixed seed: 1219 (PostgreSQL setseed expects [-1, 1] -> 0.1219).
 -- Fixed time anchor: 2026-12-19T12:00:00.000Z.
 -- Usage:
---   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f scripts/perf/pg-redis-inheritance/seed.sql
+--   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f tools/bench/perf/pg-redis-inheritance/seed.sql
 
 BEGIN;
 

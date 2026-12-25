@@ -166,7 +166,7 @@ if [[ ${1:-} == --dual || ${1:-} == --dual-compare || ${1:-} == --dual-ingress |
       DISPATCH_MODE="$mode" DISPATCH_INTERVAL_MS="$ms" timeout 60s "$exe" --exact "$test_path::dual::two_gateways" --ignored --nocapture >"$file" 2>&1
       runs+=("$file")
     done
-    node scripts/bench-20k/dispatch-report.mjs "${runs[@]}" | tee "$out/dual$ms.csv"
+    node tools/bench/bench-20k/dispatch-report.mjs "${runs[@]}" | tee "$out/dual$ms.csv"
   done
   exit 0
 fi
@@ -184,7 +184,7 @@ if [[ ${1:-} != --faults-only ]]; then
       DISPATCH_MODE="$mode" timeout 60s "$bin" --exact "$test_path::dispatch_bench" --ignored --nocapture >"$file" 2>&1
       runs+=("$file")
     done
-    node scripts/bench-20k/dispatch-report.mjs "${runs[@]}" | tee "$out/$profile.csv"
+    node tools/bench/bench-20k/dispatch-report.mjs "${runs[@]}" | tee "$out/$profile.csv"
   done
 fi
 millis() { python3 -c 'import time; print(time.monotonic_ns()//1000000)'; }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 干什么：全机并发闸。拿到 N 个槽位之一再跑后面的命令，拿不到就排队，每 15 秒打印已等多久、谁占着。
-# 在哪跑：本机 Linux。scripts/run-isolated-tests.mjs 一次跑 50 个以上文件（全量单测）时用它包住自己。
+# 在哪跑：本机 Linux。tools/test/run-isolated-tests.mjs 一次跑 50 个以上文件（全量单测）时用它包住自己。
 #
 # 为什么要：同一台共享开发机上常有好几个工作树、好几个仓库同时跑全量检查。2026-12-09 几个仓库的全量
 # 测试和编译叠在一起，load 冲到 300 以上，内存和交换耗尽，桌面被 systemd-oomd 杀掉。
@@ -12,7 +12,7 @@
 # 环境变量：HEYROUTE_CHECK_SLOTS 槽位数（默认 2，0 = 不设闸）；HEYROUTE_CHECK_LOCK_DIR 槽位目录。
 # 没有 flock（macOS）或目录不可写时不设闸、照跑，并打印一行说明。
 #
-# 用法：bash scripts/check-slot.sh <label> <cmd> [args...]
+# 用法：bash tools/test/check-slot.sh <label> <cmd> [args...]
 
 set -euo pipefail
 

@@ -1,7 +1,7 @@
 /**
- * Write <dir>/budgets.json for scripts/run-isolated-tests.mjs from saved timings.
+ * Write <dir>/budgets.json for tools/test/run-isolated-tests.mjs from saved timings.
  *
- *   node scripts/test-budgets.mjs test/unit [timings.json]
+ *   node tools/test/test-budgets.mjs test/unit [timings.json]
  *
  * Timings default to node_modules/.cache/vm2api/test-timings.json, which every run of the
  * runner updates; take them from a full run on an otherwise quiet machine. A file gets its
@@ -21,10 +21,10 @@ import path from 'node:path'
 
 const DEFAULT = { ms: 120_000, rssMb: 1024 }
 const OLD_LIMIT_MS = 300_000
-const repoRoot = path.resolve(import.meta.dirname, '..')
+const repoRoot = path.resolve(import.meta.dirname, '../..')
 const dir = process.argv[2]
 if (!dir) {
-  console.error('usage: node scripts/test-budgets.mjs <dir> [timings.json]')
+  console.error('usage: node tools/test/test-budgets.mjs <dir> [timings.json]')
   process.exit(2)
 }
 const timingsFile = path.resolve(

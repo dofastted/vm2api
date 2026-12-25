@@ -8,11 +8,11 @@
 # Intended to run inside a debian:trixie-slim build container (or auto-delegated
 # into one via --docker-wrap). Uses mmdebstrap for reproducible builds, eliminates
 # glibc239/, bakes the Self-Probe-safe /etc/claude-code/managed-settings.json, and
-# runs scripts/verify-os-image-secrets.mjs as a mandatory fail-closed gate.
+# runs tools/os-image/verify-os-image-secrets.mjs as a mandatory fail-closed gate.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
 
 TARGET="both"
 OUT_DIR="${REPO_ROOT}/dist/custom-debian13-os"
@@ -36,7 +36,7 @@ GUEST_INIT_SRC="${REPO_ROOT}/docker/kin-kvm/guest/kin-guest-init"
 SLOT_AGENT_SRC="${REPO_ROOT}/docker/kin-kvm/guest/kin-slot-agent"
 KERNEL_RELAY_SRC="${REPO_ROOT}/docker/kin-kvm/guest/kin-kernel-relay.py"
 SSHD_CONFIG_SRC="${REPO_ROOT}/docker/kin-kvm/guest/sshd_config.kin"
-SECRET_SCANNER="${REPO_ROOT}/scripts/verify-os-image-secrets.mjs"
+SECRET_SCANNER="${REPO_ROOT}/tools/os-image/verify-os-image-secrets.mjs"
 
 usage() {
   cat <<'EOF'
@@ -196,7 +196,7 @@ if [ "$DOCKER_WRAP" = "1" ]; then
       set -euo pipefail
       apt-get update
       apt-get install -y --no-install-recommends mmdebstrap erofs-utils ca-certificates nodejs tar cpio zstd gzip xz-utils initramfs-tools-core
-      exec bash /work/scripts/build-custom-debian13-os.sh \
+      exec bash /work/tools/os-image/build-custom-debian13-os.sh \
         --target "'"${TARGET}"'" \
         --out-dir /out \
         --oci-tag "'"${OCI_TAG}"'" \

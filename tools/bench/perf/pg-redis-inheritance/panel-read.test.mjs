@@ -5,7 +5,7 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 function handler(path, name) {
-  const file = new URL('../../../crates/control-plane/' + path, import.meta.url)
+  const file = new URL('../../../../crates/control-plane/' + path, import.meta.url)
   const source = readFileSync(file, 'utf8')
   const offset = source.indexOf('async fn ' + name + '(')
   assert.ok(offset >= 0)

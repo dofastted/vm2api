@@ -6,12 +6,12 @@
  *
  * Usage:
  *   # Regenerate vm2api spec from a capture directory and sync byte-identical copy into crag-standalone:
- *   node scripts/sync-claude-code-spec.mjs \
+ *   node tools/spec/sync-claude-code-spec.mjs \
  *     --capture-dir D:\cc-artifacts-reverse\products\2.1.321 \
  *     --sync-crag X:\crag-standalone\src\v2\protocol_spec.json
  *
  *   # Validate spec schema & optional cross-repo SHA-256 parity (CI-safe, no capture dir required):
- *   node scripts/sync-claude-code-spec.mjs --check \
+ *   node tools/spec/sync-claude-code-spec.mjs --check \
  *     [--crag-spec X:\crag-standalone\src\v2\protocol_spec.json]
  */
 
@@ -22,7 +22,7 @@ import { fileURLToPath } from 'node:url'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
-const REPO_ROOT = path.resolve(__dirname, '..')
+const REPO_ROOT = path.resolve(__dirname, '../..')
 const DEFAULT_OUT_PATH = path.join(REPO_ROOT, 'config', 'claude-code-spec.json')
 
 const SCHEMA_VERSION = 1
@@ -545,7 +545,7 @@ function parseArgs(argv) {
     else if (arg.startsWith('--crag-spec=')) opts.cragSpec = path.resolve(arg.slice('--crag-spec='.length))
     else if (arg === '-h' || arg === '--help') {
       console.log(
-        'Usage: node scripts/sync-claude-code-spec.mjs [--capture-dir <dir>] [--out <file>] [--sync-crag <file>] [--check] [--crag-spec <file>]',
+        'Usage: node tools/spec/sync-claude-code-spec.mjs [--capture-dir <dir>] [--out <file>] [--sync-crag <file>] [--check] [--crag-spec <file>]',
       )
       process.exit(0)
     } else {

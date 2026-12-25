@@ -16,7 +16,7 @@
 | OMP + Pi | Chat | 200 | 606 | 20 / 100 | 160 / 800 |
 | 合计 | 四协议 | 500 | 1,515 | 80 / 400 | 400 / 2,000 |
 
-- [隔离种子](../../../scripts/bench-20k/cli-replay-500/seed.sql)把兼容账号增至 400 个。原 PG 用户和密钥并发设置均为 1,024，进程内主体并发为 512。考虑到 1,515 的计划峰值和两网关交替接收，改为 2,048、2,048 和每进程 1,024。这些阈值一起调整，没有单独证明每项的边际作用，也未寻找最小账号数。
+- [隔离种子](../../../tools/bench/bench-20k/cli-replay-500/seed.sql)把兼容账号增至 400 个。原 PG 用户和密钥并发设置均为 1,024，进程内主体并发为 512。考虑到 1,515 的计划峰值和两网关交替接收，改为 2,048、2,048 和每进程 1,024。这些阈值一起调整，没有单独证明每项的边际作用，也未寻找最小账号数。
 - 保留每账号 5 位、每网关队列 256、等待 310 秒、总尝试预算 360 秒、客户端 660 秒。不做上游重试、切换或客户端补发。风险规则保持开启，主体 1,200 RPM、密钥 20,000 RPM、PG 硬额度 100,000 次不变。路由文件与上轮逐字节一致。两个进程共用 Redis 执行位盘，`KIN_EXECUTION_MATCH=off`，没有启用 live、flex 或 last。
 - 同一份 Rust 开发构建 `gateway5`，SHA-256 以 `9e6190b65822` 开头。每端点 5 位依赖上轮隔离编译夹具 `config/capacity.patch`，普通 API 端点配置不能仅靠本次种子自动获得这一限制。未改生产 Rust 代码、配额预留或计费逻辑。账号均为同一台本地 CLI Replay 前的逻辑端点，不代表真实供应商可用的独立模型算力。
 
@@ -84,6 +84,6 @@
 ## 复核入口和限制
 
 - WSL 本地隔离实验位于 `~/build/vm2api-replay-1643/lab/scaleup`，同级 `sustain` 为原负载。只用已安装的镜像、二进制及标准库，容器共享回环地址，无外部路由。两个独立网关端口 13850 / 13851，全新 PG 库 `scaleup`、Redis 前缀 `lab11scaleup`，启用 PG 同步提交、fsync 和提交时间观测。状态 Redis 为 AOF always、noeviction。PG 和 Redis 分别验收，未假定跨库事务。
-- `bash scripts/window-run.sh` 通过原驱动执行 `node scaleup/scripts/run.cjs scaleup 13850 5000`，随后自然排空。`bash scripts/closeout.sh` 从客户端、网关、上游、PG、Redis AOF 生成关联结果。只读验收命令 `python3 -B scripts/verify.py . --baseline ../sustain`。将首参数换成 `../sustain` 可复核负对照，旧组被拒绝，独立检出 419 条 HTTP 200 后失败。详见[验收程序](../../../scripts/bench-20k/cli-replay-500/verify.py)及[使用说明](../../../scripts/bench-20k/cli-replay-500/README.md)。
+- `bash scripts/window-run.sh` 通过原驱动执行 `node scaleup/scripts/run.cjs scaleup 13850 5000`，随后自然排空。`bash scripts/closeout.sh` 从客户端、网关、上游、PG、Redis AOF 生成关联结果。只读验收命令 `python3 -B scripts/verify.py . --baseline ../sustain`。将首参数换成 `../sustain` 可复核负对照，旧组被拒绝，独立检出 419 条 HTTP 200 后失败。详见[验收程序](../../../tools/bench/bench-20k/cli-replay-500/verify.py)及[使用说明](../../../tools/bench/bench-20k/cli-replay-500/README.md)。
 - 每条是第 100 轮预填、199 条对话消息、约 40 万重复填充单位的独立合成 session。未精确分词，没有运行真实 CLI 或真实推理。上游本地 Echo 送出首个增量后保活，到 180、240 或 300 秒再送剩余正文和终帧。负载以短档为主，不能推断大多数请求需要 4–5 分钟、协议倾斜、网关失衡或多小时连续运行时也能达标。
 - 本轮只验证这一配置的连续完成和正常结算。未对同一个结算操作做故障重放，未注入断库、重启或丢失授权回复。过载下队满、保活后失败、PG 歧义预留等路径仍需独立处理。未测非流式或同会话并发。没有对外发布或调整实际用户配置。

@@ -19,7 +19,7 @@
  *   DATABASE_URL=postgres://<dedicated_app_user>:<pass>@127.0.0.1:<port>/<db>
  *
  * Usage:
- *   node scripts/perf/pg-redis-inheritance/run.mjs \
+ *   node tools/bench/perf/pg-redis-inheritance/run.mjs \
  *     --base-url http://127.0.0.1:13809 \
  *     --pg-container vm2api-perf-pg \
  *     --pg-db vm2api \

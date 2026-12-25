@@ -2,12 +2,12 @@
 /**
  * Business-surface registry check and migration freeze guard.
  *
- *   node scripts/ci/check-surfaces.mjs
- *   node scripts/ci/check-surfaces.mjs --changed-files a.mjs,b.mjs --labels dual-landing
- *   node scripts/ci/check-surfaces.mjs --diff origin/dev...HEAD
+ *   node tools/ci/check-surfaces.mjs
+ *   node tools/ci/check-surfaces.mjs --changed-files a.mjs,b.mjs --labels dual-landing
+ *   node tools/ci/check-surfaces.mjs --diff origin/dev...HEAD
  *
  * 1. Registry completeness (file-level):
- *    - Every file under scripts/ must resolve unambiguously to one script lifecycle bucket in
+ *    - Every file under scripts/ and tools/ must resolve unambiguously to one script lifecycle bucket in
  *      shared_runtime. No script may load a SQLite driver.
  *    - A file no rule resolves is a warning by default (in-flight PRs add files before they have an
  *      entry) and an error under `--strict`. Every other registry inconsistency is always an error.
@@ -37,6 +37,7 @@ export const VALID_STATES = new Set(['node', 'porting', 'rust-canary', 'rust', '
 
 const SRC_SHARED_BUCKETS = ['composition_roots', 'node_shared_core', 'shared_schema_and_config']
 const SCRIPT_BUCKETS = ['retained_python_runtime', 'retained_shell_and_ops', 'repo_tooling_and_ci']
+const SCRIPT_DIRS = ['scripts', 'tools']
 
 function readJson(filePath) {
   return JSON.parse(fs.readFileSync(filePath, 'utf8'))
@@ -156,7 +157,7 @@ function resolveScriptOwner(rawFile, doc) {
  * Split registry problems into two classes:
  *  - `errors`: the registry contradicts itself or the tree (missing paths, duplicate rules, unknown or
  *    unassigned route groups / tables / crates / web features). Always blocking.
- *  - `unclassified`: files under src/ or scripts/ that no rule resolves. Files added by in-flight PRs
+ *  - `unclassified`: files under scripts/ or tools/ that no rule resolves. Files added by in-flight PRs
  *    land here before they have a registry entry, so PR CI only warns; `--strict` turns them into errors.
  */
 export function collectRegistryIssues(root = REPO_ROOT) {
@@ -286,12 +287,12 @@ export function collectRegistryIssues(root = REPO_ROOT) {
     }
   }
 
-  // 4. Every file under scripts/ must resolve unambiguously
+  // 4. Every file under scripts/ and tools/ must resolve unambiguously
   const skipPyCache = (rel, entry) => entry.name === '__pycache__' || rel.endsWith('.pyc')
-  const scriptFiles = walkFiles(root, 'scripts', skipPyCache)
+  const scriptFiles = SCRIPT_DIRS.flatMap((dir) => walkFiles(root, dir, skipPyCache))
   for (const f of scriptFiles) {
     if (!resolveScriptOwner(f, doc)) {
-      unclassified.push(`unclassified scripts file: ${f}`)
+      unclassified.push(`unclassified ${f.split('/')[0]} file: ${f}`)
     }
   }
 
@@ -416,7 +417,7 @@ function main() {
   }
 
   const skipPyCache = (rel, entry) => entry.name === '__pycache__' || rel.endsWith('.pyc')
-  const scriptCount = walkFiles(REPO_ROOT, 'scripts', skipPyCache).length
+  const scriptCount = SCRIPT_DIRS.flatMap((dir) => walkFiles(REPO_ROOT, dir, skipPyCache)).length
   const counts = {}
   for (const s of doc.surfaces) counts[s.state] = (counts[s.state] || 0) + 1
   const summary = Object.entries(counts)

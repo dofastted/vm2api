@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "doc": "Which tables the Rust services write. scripts/ci/check-data-ownership.mjs compares this list with the code (INSERT INTO / UPDATE .. SET / DELETE FROM / TRUNCATE with a literal table name, non-test code only).",
+ "doc": "Which tables the Rust services write. tools/ci/check-data-ownership.mjs compares this list with the code (INSERT INTO / UPDATE .. SET / DELETE FROM / TRUNCATE with a literal table name, non-test code only).",
  "tables": {
   "account_allocations": {
    "writers": [

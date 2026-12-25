@@ -4,8 +4,8 @@
  * script compares it with what the code does: it fails when the code starts (or stops) writing a table
  * without the declaration changing.
  *
- *   node scripts/ci/check-data-ownership.mjs            check
- *   node scripts/ci/check-data-ownership.mjs --print    print the observed writers as JSON
+ *   node tools/ci/check-data-ownership.mjs            check
+ *   node tools/ci/check-data-ownership.mjs --print    print the observed writers as JSON
  *
  * Limits, by design: it reads source text, so it sees INSERT INTO / UPDATE .. SET / DELETE FROM / TRUNCATE
  * with a literal table name that exists in migrations/, and nothing assembled at run time, except

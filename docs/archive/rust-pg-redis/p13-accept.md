@@ -65,7 +65,7 @@
 
 ## 复核及结论
 
-原 [verify_match.py](../../../scripts/bench-20k/cli-replay-500/verify_match.py) 和 [verify_p13.py](../../../scripts/bench-20k/cli-replay-500/verify_p13.py) 均退出 1。原始 10 项已发请求检查通过。计划中断、批次不足、网关各 3,750 条和完整采集门槛未通过。`flow_windows.py` 按设计拒绝不足十分钟的数据。保留原 `strict.json`、`closure.json` 和控制器失败记录，不能用部分批次结果覆盖。
+原 [verify_match.py](../../../tools/bench/bench-20k/cli-replay-500/verify_match.py) 和 [verify_p13.py](../../../tools/bench/bench-20k/cli-replay-500/verify_p13.py) 均退出 1。原始 10 项已发请求检查通过。计划中断、批次不足、网关各 3,750 条和完整采集门槛未通过。`flow_windows.py` 按设计拒绝不足十分钟的数据。保留原 `strict.json`、`closure.json` 和控制器失败记录，不能用部分批次结果覆盖。
 
 `cli-replay-p13-accept-0917.tar.gz` 保存 74 个镜像文件、原始 AOF、PG 归档与对象目录、启动脚本、原校验及追加分析。原 `steady.json` 和 `issued-direct.json` 的计划终点仍为 09:41:22.517。停发时刻、时钟吞吐和排空须以 `issued.json` 的 `actual.stop_utc` 及 `final-windows.csv` 为准。初次补充分析遇到调度日志的 `Some("…")` 外层格式，保留 `direct.err`，`issued-table.py` 改用完整格式严格比对。直接计时分位与原校验逐分钟一致。
 

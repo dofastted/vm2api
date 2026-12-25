@@ -207,7 +207,7 @@
 
 PG 短事务先做硬预留，Redis 只管协调，没有跨库事务。授权使用 epoch 和 owner，epoch 丢失时拒绝并撤销未派发的 PG 预留。没有验证网关在授权后被强杀的孤儿回收、跨版本混跑、Redis 持久数据永久丢失、全链路事件重放、真实云推理或生产负载。超时不能作为可重派或自动退款的证据。
 
-复现使用[原脚本](../../../scripts/bench-20k/run-dispatch.sh)及[离线汇总](../../../scripts/bench-20k/dispatch-report.mjs)。以下为历史测试方式，需隔离实例、cli-replay、Docker、脚本依赖及冻结的测试二进制。不要把两种实验的输出混合汇总。
+复现使用[原脚本](../../../tools/bench/bench-20k/run-dispatch.sh)及[离线汇总](../../../tools/bench/bench-20k/dispatch-report.mjs)。以下为历史测试方式，需隔离实例、cli-replay、Docker、脚本依赖及冻结的测试二进制。不要把两种实验的输出混合汇总。
 
 ```sh
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2

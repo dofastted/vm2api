@@ -4,7 +4,7 @@ End-to-end reproducible benchmark harness for measuring `vm2api` control-plane o
 
 ## Components
 
-The separate Rust dispatch experiment runs with `CLI_REPLAY=/path/to/cli-replay bash scripts/bench-20k/run-dispatch.sh` from the repository root on Linux. It starts isolated PG and Redis containers, exercises a wired Rust gateway, and reuses the offline billing reconciliation below. Use `--faults-only` for the quota and process restart checks. The script prints its output directory and removes only the containers it created. It needs Docker, Cargo, Bash, GNU timeout, Python 3, Node and the project's JS dependencies.
+The separate Rust dispatch experiment runs with `CLI_REPLAY=/path/to/cli-replay bash tools/bench/bench-20k/run-dispatch.sh` from the repository root on Linux. It starts isolated PG and Redis containers, exercises a wired Rust gateway, and reuses the offline billing reconciliation below. Use `--faults-only` for the quota and process restart checks. The script prints its output directory and removes only the containers it created. It needs Docker, Cargo, Bash, GNU timeout, Python 3, Node and the project's JS dependencies.
 
 `dispatch-report.mjs` reports nearest-rank p50/p95/p99 in milliseconds. `handoff` precedes request construction, `wire` measures delivery to the test upstream, and `upstream_eof`, `text_sse` and `end_sse` measure separate response events. `offered_wire` includes generator backpressure. The default experiment uses a test-only board and event ledger. Both arms keep the real PG hard quota gate.
 
@@ -13,16 +13,16 @@ The separate Rust dispatch experiment runs with `CLI_REPLAY=/path/to/cli-replay 
 Run on an idle Linux host with `CLI_REPLAY` set as above.
 
 ```sh
-bash scripts/bench-20k/run-dispatch.sh --dual
-DISPATCH_BALANCED=1 bash scripts/bench-20k/run-dispatch.sh --dual
-bash scripts/bench-20k/run-dispatch.sh --dual-faults
+bash tools/bench/bench-20k/run-dispatch.sh --dual
+DISPATCH_BALANCED=1 bash tools/bench/bench-20k/run-dispatch.sh --dual
+bash tools/bench/bench-20k/run-dispatch.sh --dual-faults
 ```
 
 For an interleaved comparison with the previous shared scheduler, point `DISPATCH_BASELINE_BIN` to its separately built `e2e_gateway_integration` executable. Optional `DISPATCH_BIN` selects a prebuilt current executable. Both binaries must be Linux builds with the same profile and dual gateway fixture. Copy the executables out of Cargo's target tree before rebuilding. `DISPATCH_PROFILE` accepts `light` (100 ms), `pressure` (40 ms), or `both` (default).
 
 ```sh
-DISPATCH_PROFILE=pressure bash scripts/bench-20k/run-dispatch.sh --dual-compare
-DISPATCH_PROFILE=pressure DISPATCH_BALANCED=1 bash scripts/bench-20k/run-dispatch.sh --dual-compare
+DISPATCH_PROFILE=pressure bash tools/bench/bench-20k/run-dispatch.sh --dual-compare
+DISPATCH_PROFILE=pressure DISPATCH_BALANCED=1 bash tools/bench/bench-20k/run-dispatch.sh --dual-compare
 ```
 
 The three arms are static allocation (`split`), the previous shared binary (`previous`) and the current shared binary (`shared`). Each adjacent pair of shared variants alternates order across four replicates. Retain the filenames when rerunning the report because `-previous.out` identifies the previous executable.
@@ -53,7 +53,7 @@ The Phase 0 sweep that drove the Node server (`run-phase0.mjs`, `bootstrap-sut.m
 ### 1. Build 100K-Context Redacted Corpus
 
 ```bash
-python3 scripts/bench-20k/build-corpus.py \
+python3 tools/bench/bench-20k/build-corpus.py \
   --out-dir .local/bench-20k/corpus \
   --verify-redaction
 ```
@@ -61,13 +61,13 @@ python3 scripts/bench-20k/build-corpus.py \
 ### 2. Start Isolated PG 18 + Redis 8 Topology
 
 ```bash
-docker compose -p vm2api-bench -f scripts/bench-20k/docker-compose.bench.yml up -d
+docker compose -p vm2api-bench -f tools/bench/bench-20k/docker-compose.bench.yml up -d
 ```
 
 ### 3. Tear Down Bench Containers
 
 ```bash
-docker compose -p vm2api-bench -f scripts/bench-20k/docker-compose.bench.yml down -v
+docker compose -p vm2api-bench -f tools/bench/bench-20k/docker-compose.bench.yml down -v
 ```
 
 ## Standalone Tool Usage
@@ -75,7 +75,7 @@ docker compose -p vm2api-bench -f scripts/bench-20k/docker-compose.bench.yml dow
 ### Open-Loop Load Runner (`load-runner.mjs`)
 
 ```bash
-node scripts/bench-20k/load-runner.mjs \
+node tools/bench/bench-20k/load-runner.mjs \
   --session .local/bench-20k/session.json \
   --corpus .local/bench-20k/corpus/corpus-100k.jsonl \
   --target-rpm 6000 \
@@ -90,14 +90,14 @@ node scripts/bench-20k/load-runner.mjs \
 ### Telemetry Snapshot (`metrics-collector.mjs`)
 
 ```bash
-node scripts/bench-20k/metrics-collector.mjs --session .local/bench-20k/session.json --reset-probes
-node scripts/bench-20k/metrics-collector.mjs --session .local/bench-20k/session.json --out .local/bench-20k/snap.json
+node tools/bench/bench-20k/metrics-collector.mjs --session .local/bench-20k/session.json --reset-probes
+node tools/bench/bench-20k/metrics-collector.mjs --session .local/bench-20k/session.json --out .local/bench-20k/snap.json
 ```
 
 ### Closed-Loop Integrity Verifier (`verify-closed-loop.mjs`)
 
 ```bash
-node scripts/bench-20k/verify-closed-loop.mjs \
+node tools/bench/bench-20k/verify-closed-loop.mjs \
   --session .local/bench-20k/session.json \
   --expected-completed 2000 \
   --drain-timeout-ms 15000 \
@@ -109,6 +109,6 @@ Exits with code `0` when all assertions pass (`usage_logs` 0 loss, `api_keys` 0 
 ## Syntax & Format Check (Zero Docker Required)
 
 ```bash
-find scripts/bench-20k -name '*.mjs' -print0 | xargs -0 -n1 node --check
-npx biome check scripts/bench-20k/*.mjs
+find tools/bench/bench-20k -name '*.mjs' -print0 | xargs -0 -n1 node --check
+npx biome check tools/bench/bench-20k/*.mjs
 ```

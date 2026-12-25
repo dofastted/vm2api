@@ -46,7 +46,7 @@ SELECT to_regclass('codex_slot_revision') AS slot_revision,
 
 `cache_mode` 日志按配置生成。判断 Redis 是否真的生效还要看实例连接、分域命中和回源、超时、断路、失效延迟与恢复后的旧值读数。双实例故障演练应分别中断缓存与状态实例，另测同时不可用和恢复。
 
-[写入权检查器](../../../scripts/ci/check-data-ownership.mjs) 扫描静态表名和部分已知写入构造器，无法覆盖所有动态 SQL、宿主工具和外部服务。8 张只登记 Rust 的表为 `codex_drain_order`、`codex_slot_revision`、`image_billing_holds`、`plugin_runs`、`plugin_slot_states`、`plugins`、`policy_device_cooldowns` 和 `risk_dynamic_rules`。旧库迁移的 49 张表是独立口径，无法用 67 减 49 计算迁移缺失数。
+[写入权检查器](../../../tools/ci/check-data-ownership.mjs) 扫描静态表名和部分已知写入构造器，无法覆盖所有动态 SQL、宿主工具和外部服务。8 张只登记 Rust 的表为 `codex_drain_order`、`codex_slot_revision`、`image_billing_holds`、`plugin_runs`、`plugin_slot_states`、`plugins`、`policy_device_cooldowns` 和 `risk_dynamic_rules`。旧库迁移的 49 张表是独立口径，无法用 67 减 49 计算迁移缺失数。
 
 ## 分割记录（历史）
 
@@ -54,10 +54,10 @@ SELECT to_regclass('codex_slot_revision') AS slot_revision,
 
 | 对象 | 处理 | 验证和保留理由 |
 | --- | --- | --- |
-| SQLite 离线工具 | 将验收脚本从 `scripts/verify-pg-migration-e2e.mjs` 迁至 [legacy/scripts](https://github.com/dofastted/vm2api/blob/legacy-node/legacy/scripts/verify-pg-migration-e2e.mjs)。连同迁移器、造数器单列为 `sqlite_migration_scripts`，外部直接调用者需更新路径 | [检查器](../../../scripts/ci/check-surfaces.mjs) 拒绝在 `legacy/node/src`、`scripts` 和其余 `legacy/scripts` 的 JS 文件直接引入 SQLite 驱动。此检查只认字面量，测试夹具及部署脚本中的旧库保护仍保留 |
+| SQLite 离线工具 | 将验收脚本从 `scripts/verify-pg-migration-e2e.mjs` 迁至 [legacy/scripts](https://github.com/dofastted/vm2api/blob/legacy-node/legacy/scripts/verify-pg-migration-e2e.mjs)。连同迁移器、造数器单列为 `sqlite_migration_scripts`，外部直接调用者需更新路径 | [检查器](../../../tools/ci/check-surfaces.mjs) 拒绝在 `legacy/node/src`、`scripts` 和其余 `legacy/scripts` 的 JS 文件直接引入 SQLite 驱动。此检查只认字面量，测试夹具及部署脚本中的旧库保护仍保留 |
 | 死代码 | 删除 [出口检查](https://github.com/dofastted/vm2api/blob/legacy-node/scripts/verify-oauth-egress.mjs) 中不会到达的 SQLite 查询。驱动解析只会返回 postgres 或抛错。删除一直返回空值的 `getDbPath` 及指标调用中无人读取的参数 | [指标采集](https://github.com/dofastted/vm2api/blob/legacy-node/legacy/node/src/lib/db/database-metrics.mjs) 在 PG 上执行。保留显式拒绝 SQLite 和未迁移旧库的启动保护 |
 | 易误删的代码 | [sqlite-pool.mjs](https://github.com/dofastted/vm2api/blob/legacy-node/legacy/node/src/lib/db/sqlite-pool.mjs) 实际使用 PG 线程池，去掉单一引擎的冗余模式标志并修正停止函数名。保留冻结模块使用的旧文件名 | [SQL 适配器](https://github.com/dofastted/vm2api/blob/legacy-node/legacy/node/src/lib/db/pg/sql-compat.mjs) 把旧查询转换为 PG 语法，旧模块、回退及测试仍调用它。删除会破坏 PG 读取 |
-| Rust 构建 | [网关](../../../crates/gateway/gateway-bin/src/cp_routes/vm_codex.rs) 的随包清单及默认上游地址迁到 [config](../../../config/codex-kernel-updates.json)。新地址在 main 发布前返回 404 时使用内嵌清单。Node 留下迁移时的冻结副本 | 两种架构的构建阶段只复制独立清单。[检查器](../../../scripts/ci/check-contracts.mjs) 拒绝非测试 Rust 跨目录字面量 `include_str!`、`include_bytes!` 引用 `legacy/`。测试金样仍单独保留 |
+| Rust 构建 | [网关](../../../crates/gateway/gateway-bin/src/cp_routes/vm_codex.rs) 的随包清单及默认上游地址迁到 [config](../../../config/codex-kernel-updates.json)。新地址在 main 发布前返回 404 时使用内嵌清单。Node 留下迁移时的冻结副本 | 两种架构的构建阶段只复制独立清单。[检查器](../../../tools/ci/check-contracts.mjs) 拒绝非测试 Rust 跨目录字面量 `include_str!`、`include_bytes!` 引用 `legacy/`。测试金样仍单独保留 |
 | 槽位资源 | 两种镜像直接复制 [vm2-slot 自带的两个 seccomp 文件](../../../crates/control-plane/vm2-slot/data/slotdrv)，新布局优先用它们。旧布局下仍能找到原目录 | 两套 JSON 本轮逐字节相同。未改策略内容。运行中容器的历史布局兼容和实际创建仍需镜像测试 |
 
 [镜像构建上下文](../../../.dockerignore) 已排除 SQLite 造数和端到端验收工具。升级脚本仍能在镜像中找到离线迁移器。

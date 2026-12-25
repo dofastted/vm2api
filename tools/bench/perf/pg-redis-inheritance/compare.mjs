@@ -7,7 +7,7 @@
  * error regression.
  *
  * Usage:
- *   node scripts/perf/pg-redis-inheritance/compare.mjs [--allow-error-improvement] \
+ *   node tools/bench/perf/pg-redis-inheritance/compare.mjs [--allow-error-improvement] \
  *     <baseline-summary.json> <candidate-summary.json>
  */
 

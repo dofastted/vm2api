@@ -7,7 +7,7 @@
  * （WSL 里用 git.exe 处理 X:/ 登记，Windows 里用 wsl.exe git 处理 /mnt/x 登记）。
  * 脏树 / 未推送 / 目录缺失 / detached HEAD / 已隔离 / afo / 锁定 一律只报告，不处理。
  *
- * 用法：node scripts/wt-gc.mjs [--apply] [--delete-remote] [--include-closed]
+ * 用法：node tools/dev/wt-gc.mjs [--apply] [--delete-remote] [--include-closed]
  *        [--min-idle-hours N=6] [--distro Debian] [--jobs 6] [--json]
  * 推荐在 WSL 跑（WSL 侧 gh 已登录，能拿到 PR 状态）。
  */

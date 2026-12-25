@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url'
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 const PATCH_PATH = path.join(REPO_ROOT, 'patches', 'kernel-6.12', '0001-uts-prctl-write-once.patch')
-const BUILDER_PATH = path.join(REPO_ROOT, 'scripts', 'build-custom-debian13-kernel.sh')
+const BUILDER_PATH = path.join(REPO_ROOT, 'tools', 'os-image', 'build-custom-debian13-kernel.sh')
 const GUEST_INIT_PATH = path.join(REPO_ROOT, 'docker', 'kin-kvm', 'guest', 'kin-guest-init')
 
 const unixTest = process.platform === 'win32' ? test.skip : test

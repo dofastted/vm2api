@@ -8,7 +8,7 @@
 //! - [`RouteOwnership::validate`] refuses a manifest with routes Rust cannot serve.
 //!
 //! The embedded copy under `assets/` is byte-identical to `contracts/routes.json`
-//! (`scripts/ci/check-contracts.mjs` fails on drift).
+//! (`tools/ci/check-contracts.mjs` fails on drift).
 
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -468,7 +468,7 @@ impl RouteOwnership {
             .collect();
         json!({
             "manifest_routes": self.manifest.entries().len(),
-            // Constant; `scripts/ci/route-ownership/probe.py` reads it.
+            // Constant; `tools/ci/route-ownership/probe.py` reads it.
             "needs_node": false,
             "owners": groups,
             "forwarded": {
@@ -663,7 +663,7 @@ mod tests {
                 if pattern == "*" {
                     continue;
                 }
-                // The same substitution scripts/ci/route-ownership/probe.py makes.
+                // The same substitution tools/ci/route-ownership/probe.py makes.
                 let concrete: String = pattern
                     .replace("{model}", "gemini-2.5-pro")
                     .split('/')
