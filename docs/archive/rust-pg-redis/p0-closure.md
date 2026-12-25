@@ -29,7 +29,7 @@
 
 ## 一次验收，不在每个补丁后回放
 
-[窗口工具](../../scripts/perf/replay-window/README.md)新增 `--functional-pair --no-wait`。只看一次当时的资源和占用，冲突时退出 73。抢锁未成功也不重试。取得预留后仍按原守卫和 1490 秒上限执行原两组，已接纳的请求独立排空。该参数不适用于性能 A/B。
+[窗口工具](../../../scripts/perf/replay-window/README.md)新增 `--functional-pair --no-wait`。只看一次当时的资源和占用，冲突时退出 73。抢锁未成功也不重试。取得预留后仍按原守卫和 1490 秒上限执行原两组，已接纳的请求独立排空。该参数不适用于性能 A/B。
 
 WSL 于 2026-12-22 19:46:56 UTC 的一次只读采样见 `host-probe.log`。MemAvailable 4410 MiB，起测线 12950 MiB，交换空间剩余 0 MiB，内存 full PSI avg10 为 73.67，I/O full 为 31.98。有 4 个 rustc 进程，快照不能证明各自窗口内的 CPU 增量或来源。未占锁、停进程、启动回放或等待。两段均发送 0 条，不能报告成功率或性能变化。
 

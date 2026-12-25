@@ -11,7 +11,7 @@
 - [UPGRADE_NO_NODE.md](UPGRADE_NO_NODE.md) — 升级到不含 Node 的版本前要做的三件事
 - [BLUEGREEN.md](BLUEGREEN.md) — 单机不停服蓝绿部署（`bg-deploy.sh`）
 - [POSTGRES_MIGRATION.md](POSTGRES_MIGRATION.md) — PostgreSQL 18 + Redis 8 安装与多级缓存运维；存量 SQLite 要先升到 v2.0.251 迁移
-- [Rust、PostgreSQL 与 Redis 迁移跟踪](rust-pg-redis/README.md) — 读路径基准、写入归属、请求原子性与 legacy 退出条件
+- [Rust、PostgreSQL 与 Redis 迁移跟踪](archive/rust-pg-redis/README.md) — 读路径基准、写入归属、请求原子性与 legacy 退出条件
 - [技术路线.md](技术路线.md) — 产品主路线（Setup Token → Console API、原生 subagent、0 提示词注入）
 
 ## 协议、推理与安全
@@ -26,7 +26,7 @@
 - [TELEMETRY.md](TELEMETRY.md) — VM 原生遥测规范
 - [RISK.md](RISK.md) — 封控拦截（封禁 → 禁用工具 → 系统提示词改写 → 蒸馏 → 硬正则 → 拒答缓存 → JEV 决策模型 → 放行出站）
 - [advisor.md](advisor.md) — `advisor_20260301` 工具：调用方形状、白名单校验与结果块三态 union
-- [redaction/README.md](redaction/README.md) — 旧版 `kin-redact` 脱敏插件的设计记录；现行脱敏在网关内（`gateway-sanitize/src/redactor.rs`）
+- [archive/redaction/README.md](archive/redaction/README.md) — 旧版 `kin-redact` 脱敏插件的设计记录；现行脱敏在网关内（`gateway-sanitize/src/redactor.rs`）
 
 ## 槽位、CRAG 与排障
 
@@ -55,10 +55,14 @@
 - [DEVELOPMENT.md](DEVELOPMENT.md) — 分支（`dev` 开发 / `main` 发布）、工作树、验证、CI 触发与发版流程
 - [开发验证与 CI](../README.md#开发验证与-ci) — 日常 CI 的改动检测、后端与前端核心集、Rust 与 Go 检查
 - [FORMAT.md](FORMAT.md) — 仅格式化改动文件；手动全量 CI 使用同一套 Biome / gofmt / Prettier 配置（LF）
-- [M3 调度对照](scheduler-m3-parity.md) — JS 调度规则向 Rust 调度器迁移的历史对照
-- [CRAG 面板历史复用](performance/crag-panel-history-reuse.md) — 入站优化过程、CPU 对照、长会话回放和缓存边界
+- [M3 调度对照](archive/scheduler-m3-parity.md) — JS 调度规则向 Rust 调度器迁移的历史对照
+- [CRAG 面板历史复用](archive/performance/crag-panel-history-reuse.md) — 入站优化过程、CPU 对照、长会话回放和缓存边界
 - [干净度基准评测](benchmarks/README.md) — 公开纯净度测试套件与评测报告
 - 配置示例：[.env.example](../.env.example) · [gemini-host.service.example](../deploy/gemini-host.service.example) · [gemini-maintenance.service.example](../deploy/gemini-maintenance.service.example)
+
+## 历史归档
+
+历史设计、迁移过程记录和早期压测基线放在 [archive/](archive/)，只供追溯，不代表现行行为。
 
 总览：[README](../README.md)。版本：[CHANGELOG.md](../CHANGELOG.md)
 

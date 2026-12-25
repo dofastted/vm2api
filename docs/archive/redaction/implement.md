@@ -4,7 +4,7 @@
 
 ## 1. 约束和实施入口
 
-- 权威交付位于当前仓库 `docs/redaction/`，Node 清洗阶段、可开启/关闭关键元素脱敏、Web 控制面板属于一个完整任务；不把 native/API/Codex 或面板任一部分当作可选后续工作。
+- 权威交付位于当前仓库 `docs/archive/redaction/`，Node 清洗阶段、可开启/关闭关键元素脱敏、Web 控制面板属于一个完整任务；不把 native/API/Codex 或面板任一部分当作可选后续工作。
 - `task.py start` 只能在用户明确要求实施后执行。本轮没有启动。
 - 先复用参考规则/JSON 行为，再完成必要的状态隔离与流恢复改造；不要先做 UI 开关却仍允许未受保护路径外发。
 - 原始参考 ZIP 和其 manifest 不改。迁移源文件保留 MIT、来源 hash 和项目约定；不从 `.local-src-303`、旧 workspace 或不存在的 crates 路径取源码。

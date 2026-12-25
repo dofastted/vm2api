@@ -6,14 +6,14 @@
 
 WSL 可见 12 CPU、23,466 MiB 内存和 6,144 MiB 交换空间。16:34:09 起每 3 秒被动观察一次，共 120 次，仅 4 次未看到构建相关进程，可用内存最高 11,667 MiB。实际观察到默认 Cargo 锁 inode 1350967 和工作目录 `.git/verify-cargo` 锁 inode 2020720。后者绕过了仅覆盖默认缓存的旧方案。
 
-- [预留控制器](../../scripts/perf/replay-window/reserve_window.py)在无锁状态限时观察 600 秒。没有在途编译、Cargo、mbx 租约或等待者，并且可用内存至少 12,950 MiB 连续 30 秒后才申请 mbx 全部 12 槽。若有竞态，内层拒绝过期申请。正式占用按单调时钟计时，1,490 秒释放并给 25 分钟上限留出余量。保留原有每 5 秒连续 18 次的资源预检、发压前 12 GiB 门槛及运行中停发线。
-- [缓存锁](../../scripts/perf/replay-window/cache_guard.py)覆盖默认位置、观测期间同用户在 Cargo 文件描述符上实际打开的缓存以及起测前发现的独立校验目录。只对已有的普通锁文件做非阻塞排他申请。任一忙锁则释放本次已取得的全部文件锁，不持有部分锁等待。核对设备、inode、PID 和内核锁队列。
-- [监测接入](../../scripts/perf/replay-window/harness-guard.patch)保留半秒采样及进程父子关系。起测后发现未预留缓存、实际编译、锁丢失或采样间断时留存首个原因并停止本轮新增请求，已接纳请求自然完成。持续记录到排空。[离线判定](../../scripts/perf/replay-window/verify_reservation.py)要求锁集合、时限、起测及整个负载监测均合格，不能用业务结果抵消证据缺失。
+- [预留控制器](../../../scripts/perf/replay-window/reserve_window.py)在无锁状态限时观察 600 秒。没有在途编译、Cargo、mbx 租约或等待者，并且可用内存至少 12,950 MiB 连续 30 秒后才申请 mbx 全部 12 槽。若有竞态，内层拒绝过期申请。正式占用按单调时钟计时，1,490 秒释放并给 25 分钟上限留出余量。保留原有每 5 秒连续 18 次的资源预检、发压前 12 GiB 门槛及运行中停发线。
+- [缓存锁](../../../scripts/perf/replay-window/cache_guard.py)覆盖默认位置、观测期间同用户在 Cargo 文件描述符上实际打开的缓存以及起测前发现的独立校验目录。只对已有的普通锁文件做非阻塞排他申请。任一忙锁则释放本次已取得的全部文件锁，不持有部分锁等待。核对设备、inode、PID 和内核锁队列。
+- [监测接入](../../../scripts/perf/replay-window/harness-guard.patch)保留半秒采样及进程父子关系。起测后发现未预留缓存、实际编译、锁丢失或采样间断时留存首个原因并停止本轮新增请求，已接纳请求自然完成。持续记录到排空。[离线判定](../../../scripts/perf/replay-window/verify_reservation.py)要求锁集合、时限、起测及整个负载监测均合格，不能用业务结果抵消证据缺失。
 - 这是协作锁和干扰检测。当前账户没有独占宿主或划分 cgroup 的权限。后续新建的缓存、裸编译和其他命名空间内的工作无法预先全部阻止，短于采样间隔的事件可能漏采。没有改动其他任务的工具链、环境、优先级或调度配置。
 
 ## 资源采集与请求对账
 
-[资源聚合](../../scripts/bench-20k/cli-replay-500/resource_samples.py)逐字段取有效样本，保留真实零值，缺失值按空值输出。Redis 执行位采样成功后，PG、Redis INFO 仍可能超时。主机内存和 CPU 不再因某次 Docker 查询失败被一并丢弃。按指标保留缺失次数和错误类型。先从状态 Redis AOF 核对执行位，再生成窗口统计。由[采集器补丁](../../scripts/bench-20k/cli-replay-500/harness-resources.patch)接入原实验目录的脚本。汇总文件缺失会让完整验收失败，逐请求核对仍返回结果。没有放宽唯一终态、执行位和 PG 检查。
+[资源聚合](../../../scripts/bench-20k/cli-replay-500/resource_samples.py)逐字段取有效样本，保留真实零值，缺失值按空值输出。Redis 执行位采样成功后，PG、Redis INFO 仍可能超时。主机内存和 CPU 不再因某次 Docker 查询失败被一并丢弃。按指标保留缺失次数和错误类型。先从状态 Redis AOF 核对执行位，再生成窗口统计。由[采集器补丁](../../../scripts/bench-20k/cli-replay-500/harness-resources.patch)接入原实验目录的脚本。汇总文件缺失会让完整验收失败，逐请求核对仍返回结果。没有放宽唯一终态、执行位和 PG 检查。
 
 以下是离线读取上轮留存数据的结果，不能充当本轮新发压数据。
 
@@ -51,7 +51,7 @@ WSL 可见 12 CPU、23,466 MiB 内存和 6,144 MiB 交换空间。16:34:09 起�
 
 按授权在无构建、内存不足时分别复核旧组排空及进程身份。旧 B 的 4,414 条、旧 A 的 7,500 条均已返回并结算，PG 未结预留和 Redis 在用执行位为零。保留客户端、上游、网关日志和 PID 快照。16:41:12 可用 11,891 MiB 时仅重启 `p14clib1444`，其进程内续聊缓存失效。16:47:35 及 16:47:52 再次确认无活跃连接，可用分别为 11,359、11,462 MiB，向旧 B 和旧 A 各两个合成网关发送 SIGTERM，均已退出。两套旧 PG、Redis 均正常响应。新 A 的回放未重启，未停止其他任务。未改容量、资源保护线和业务代码。
 
-本机新证据目录 `cli-replay-p14-isolation-1632`，归档同名 `.tar.gz` 和独立 `.sha256`，与上轮 `cli-replay-p14-dual-1518` 并列。保留旧数据与中间失败输出。`snapshot-verified.log` 核对 1,211 项原构建输入。`A/dual.jsonl`、`A/before-lease.jsonl`、`A/passive.json`、`A/cpu-proof.json` 和 `end-check.log` 对应窗口判定。`drain-snapshots/`、`memory-actions.log` 和 `after-drain-pids.log` 对应内存操作。`A/stores.log` 为隔离回归。历史对账以 `final-check/` 及 `offline-A/checked.json`、`offline-B/checked.json`、`negative/checked.json` 为准，包含在模板生成后补入的汇总文件缺失处理和资源覆盖统计。复用时按[接入说明](../../scripts/perf/replay-window/README.md)同步工作树最新脚本到全新副本。
+本机新证据目录 `cli-replay-p14-isolation-1632`，归档同名 `.tar.gz` 和独立 `.sha256`，与上轮 `cli-replay-p14-dual-1518` 并列。保留旧数据与中间失败输出。`snapshot-verified.log` 核对 1,211 项原构建输入。`A/dual.jsonl`、`A/before-lease.jsonl`、`A/passive.json`、`A/cpu-proof.json` 和 `end-check.log` 对应窗口判定。`drain-snapshots/`、`memory-actions.log` 和 `after-drain-pids.log` 对应内存操作。`A/stores.log` 为隔离回归。历史对账以 `final-check/` 及 `offline-A/checked.json`、`offline-B/checked.json`、`negative/checked.json` 为准，包含在模板生成后补入的汇总文件缺失处理和资源覆盖统计。复用时按[接入说明](../../../scripts/perf/replay-window/README.md)同步工作树最新脚本到全新副本。
 
 以下命令在证据目录只读复核历史账本及本次宿主观测。旧 B 和缺采集负例预期返回 1，检查 JSON 内的 `original.issued_checks` 和 `original.load_checks`。不能将旧 A 的成功代替配对验收。
 

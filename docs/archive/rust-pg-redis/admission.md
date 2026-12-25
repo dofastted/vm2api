@@ -8,12 +8,12 @@
 
 | 步骤 | 现有实现 | 可证实的边界 |
 | --- | --- | --- |
-| 鉴权与配额 | [auth_quota.rs](../../crates/gateway/gateway-bin/src/proxy/auth_quota.rs) 读取密钥记录，[quota.rs](../../crates/gateway/gateway-store/src/auth/quota.rs) 检查状态、有效期、次数、金额和时间窗 | 记录可含尚未刷库的本地用量，但读取普通配额时没有同时在 PG 为本请求占一份额度 |
-| RPM 和并发 | [concurrency_rpm.rs](../../crates/gateway/gateway-store/src/auth/concurrency_rpm.rs) 使用 Redis 计数、许可和过期时间。[unified_http.rs](../../crates/gateway/gateway-bin/src/proxy/unified_http.rs) 获取并发许可失败或超时时补偿已扣的 RPM | Redis 超时或熔断后可能用 `local_slots`、`local_rpm`。两个实例各有自己的额度。补偿需要追溯原后端、原窗口和所有者 |
-| 调度 | [Engine](../../crates/scheduler/scheduler-core/src/engine/mod.rs) 按 `(RequestId, attempt)` 缓存租约，按 LeaseId 保存进行中状态。[租约生命周期](../../crates/scheduler/scheduler-core/src/engine/lease_lifecycle.rs) 能识别重复提交 | 只覆盖该引擎及其保留窗口。进程重启、蓝绿重叠、另一引擎重新分配均需要额外约束 |
-| 首次输出 | [LeaseGuard::commit](../../crates/gateway/gateway-upstream/src/lease_guard.rs) 返回结构化结果。租约缺失时可能 `ok=true`、`committed=false`、`lease_found=false` | [unified.rs](../../crates/gateway/gateway-upstream/src/unified.rs) 基线 3420、3611、4403、4849 行丢弃提交返回值。须区分还没输出、已发首字节、上游已发生费用三种情形 |
-| 计费 | [billing.rs](../../crates/gateway/gateway-store/src/auth/billing.rs) 将用量写入本地待处理集合，[pg.rs](../../crates/gateway/gateway-store/src/auth/pg.rs) 用 `billing_applied_ops.op_id` 和 `ON CONFLICT DO NOTHING` 筛出首次操作 | 同一个 op 重投可去重。普通计费的 op 由实例、时间和序列生成，重新构造的逻辑请求可能拿到另一个 ID。内存队列本身也不保证强杀后的持久性 |
-| 已有预留范例 | [image_only](../../crates/gateway/gateway-store/src/auth/images.rs) 在短事务中锁定密钥、重新检查策略及在途金额，写 `image_billing_holds`。结算和到期回收读取终态证据 | 生图有专用报价和证据逻辑。普通流式请求费用可能未知，不能直接复制超时免扣规则 |
+| 鉴权与配额 | [auth_quota.rs](../../../crates/gateway/gateway-bin/src/proxy/auth_quota.rs) 读取密钥记录，[quota.rs](../../../crates/gateway/gateway-store/src/auth/quota.rs) 检查状态、有效期、次数、金额和时间窗 | 记录可含尚未刷库的本地用量，但读取普通配额时没有同时在 PG 为本请求占一份额度 |
+| RPM 和并发 | [concurrency_rpm.rs](../../../crates/gateway/gateway-store/src/auth/concurrency_rpm.rs) 使用 Redis 计数、许可和过期时间。[unified_http.rs](../../../crates/gateway/gateway-bin/src/proxy/unified_http.rs) 获取并发许可失败或超时时补偿已扣的 RPM | Redis 超时或熔断后可能用 `local_slots`、`local_rpm`。两个实例各有自己的额度。补偿需要追溯原后端、原窗口和所有者 |
+| 调度 | [Engine](../../../crates/scheduler/scheduler-core/src/engine/mod.rs) 按 `(RequestId, attempt)` 缓存租约，按 LeaseId 保存进行中状态。[租约生命周期](../../../crates/scheduler/scheduler-core/src/engine/lease_lifecycle.rs) 能识别重复提交 | 只覆盖该引擎及其保留窗口。进程重启、蓝绿重叠、另一引擎重新分配均需要额外约束 |
+| 首次输出 | [LeaseGuard::commit](../../../crates/gateway/gateway-upstream/src/lease_guard.rs) 返回结构化结果。租约缺失时可能 `ok=true`、`committed=false`、`lease_found=false` | [unified.rs](../../../crates/gateway/gateway-upstream/src/unified.rs) 基线 3420、3611、4403、4849 行丢弃提交返回值。须区分还没输出、已发首字节、上游已发生费用三种情形 |
+| 计费 | [billing.rs](../../../crates/gateway/gateway-store/src/auth/billing.rs) 将用量写入本地待处理集合，[pg.rs](../../../crates/gateway/gateway-store/src/auth/pg.rs) 用 `billing_applied_ops.op_id` 和 `ON CONFLICT DO NOTHING` 筛出首次操作 | 同一个 op 重投可去重。普通计费的 op 由实例、时间和序列生成，重新构造的逻辑请求可能拿到另一个 ID。内存队列本身也不保证强杀后的持久性 |
+| 已有预留范例 | [image_only](../../../crates/gateway/gateway-store/src/auth/images.rs) 在短事务中锁定密钥、重新检查策略及在途金额，写 `image_billing_holds`。结算和到期回收读取终态证据 | 生图有专用报价和证据逻辑。普通流式请求费用可能未知，不能直接复制超时免扣规则 |
 
 ## 先做的三个反例
 

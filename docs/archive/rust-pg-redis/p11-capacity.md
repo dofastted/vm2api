@@ -16,7 +16,7 @@
 | OMP + Pi | Chat | 200 | 606 | 20 / 100 | 160 / 800 |
 | 合计 | 四协议 | 500 | 1,515 | 80 / 400 | 400 / 2,000 |
 
-- [隔离种子](../../scripts/bench-20k/cli-replay-500/seed.sql)把兼容账号增至 400 个。原 PG 用户和密钥并发设置均为 1,024，进程内主体并发为 512。考虑到 1,515 的计划峰值和两网关交替接收，改为 2,048、2,048 和每进程 1,024。这些阈值一起调整，没有单独证明每项的边际作用，也未寻找最小账号数。
+- [隔离种子](../../../scripts/bench-20k/cli-replay-500/seed.sql)把兼容账号增至 400 个。原 PG 用户和密钥并发设置均为 1,024，进程内主体并发为 512。考虑到 1,515 的计划峰值和两网关交替接收，改为 2,048、2,048 和每进程 1,024。这些阈值一起调整，没有单独证明每项的边际作用，也未寻找最小账号数。
 - 保留每账号 5 位、每网关队列 256、等待 310 秒、总尝试预算 360 秒、客户端 660 秒。不做上游重试、切换或客户端补发。风险规则保持开启，主体 1,200 RPM、密钥 20,000 RPM、PG 硬额度 100,000 次不变。路由文件与上轮逐字节一致。两个进程共用 Redis 执行位盘，`KIN_EXECUTION_MATCH=off`，没有启用 live、flex 或 last。
 - 同一份 Rust 开发构建 `gateway5`，SHA-256 以 `9e6190b65822` 开头。每端点 5 位依赖上轮隔离编译夹具 `config/capacity.patch`，普通 API 端点配置不能仅靠本次种子自动获得这一限制。未改生产 Rust 代码、配额预留或计费逻辑。账号均为同一台本地 CLI Replay 前的逻辑端点，不代表真实供应商可用的独立模型算力。
 
@@ -74,16 +74,16 @@
 ## 正确性与剩余问题
 
 - 5,000 个不同入站 ID、session、lease、已验证尝试、PG 预留与释放对、扣次操作和用量日志。26 项采集对账通过。上游开始、结束均为 5,000。没有漏发、重复出站、重复扣次或残留预留。4,999 条无容量排队直接出站，`syn_sustain_codex_4951` 占用了队列深度，PG 与 Rust 都记等待 3,970 ms。它在入站后 6,895.202 ms 出站，发送后 186,951 ms 完整返回。
-- [调度结束日志](../../crates/gateway/gateway-upstream/src/unified.rs#L961)把会话门控和池等待相加。Pi 1354 与 AGY 2122 分别记 3 和 2 ms，并无[取得容量队列深度](../../crates/scheduler/scheduler-core/src/engine/acquire.rs#L1186)的事件。本轮按明确的深度事件和请求编号核对入队，另按每条请求比对 PG 和 Rust 的组合等待。原始统计脚本留在 `scripts/initial`，旧组未改写。
+- [调度结束日志](../../../crates/gateway/gateway-upstream/src/unified.rs#L961)把会话门控和池等待相加。Pi 1354 与 AGY 2122 分别记 3 和 2 ms，并无[取得容量队列深度](../../../crates/scheduler/scheduler-core/src/engine/acquire.rs#L1186)的事件。本轮按明确的深度事件和请求编号核对入队，另按每条请求比对 PG 和 Rust 的组合等待。原始统计脚本留在 `scripts/initial`，旧组未改写。
 - 实测上游在执行峰值 1,527，PG 未决预留峰值 1,528。按 Redis AOF 重建总峰值 1,532，单账号最大 5。四池单独的 Redis 峰值为 Messages 307、Responses 308、Gemini 308 和 Chat 612，各自峰值不一定同时出现。双网关各自的客户端在途峰值 765。
 - AOF 记录 11,548 个唯一 owner 和等量释放，无剩余。Rust 记录 62 次忙、1 次唤醒，8,978 批释放。授权数比出站多 6,548 次，按账号比较授权量与执行量的诊断为 `false`。不能从总量断定每次额外授权的原因或否定瞬时重复占位。建议在授权、复核、放弃及释放处关联入站 ID、owner 与 lease，再针对浪费最集中的路径优化。仅增加容量没有消除多余竞争。
 - 独立小用例使用同一网关构建、同样的并发和路由，另建 `scaleup_quota` 库，额度只有 1 次。首次网关因测试目录不可写未启动，连接拒绝，0 条上游、0 次扣款。保留该记录，使用独立可写日志目录并确认两个网关启动后执行一次。第一条流已经送出正文且仍持位时，第二个网关收到另一条请求并返回 429 `api_key_quota_exhausted`。第一条正常结束。只出站、预留、释放、扣次各 1，PG 和 Redis 均无残留。
-- **拒绝审计未通过。** 第二条在 [PG 预留拒绝分支](../../crates/gateway/gateway-upstream/src/unified.rs#L651)直接返回。客户端和网关都有入站号 `762e9a3f-2639-464e-9f28-784c14696b14`。36 秒后按该编号查询 `usage_logs`、`request_log_debug`、`request_attempts`、`jev_usage_events` 和 `refusal_evidence_logs` 均为零。原检查因找不到拒绝行报错，后续只读核对 `quota/verified/check-outcomes.py` 同时报告额度通过、拒绝审计失败，整体返回 1。不能把没有扣次当作已经记录拒绝。后续需在拒绝分支持久化不计费的终态，不能产生上游尝试或扣次。此用例独立于主测 5,000 条。
+- **拒绝审计未通过。** 第二条在 [PG 预留拒绝分支](../../../crates/gateway/gateway-upstream/src/unified.rs#L651)直接返回。客户端和网关都有入站号 `762e9a3f-2639-464e-9f28-784c14696b14`。36 秒后按该编号查询 `usage_logs`、`request_log_debug`、`request_attempts`、`jev_usage_events` 和 `refusal_evidence_logs` 均为零。原检查因找不到拒绝行报错，后续只读核对 `quota/verified/check-outcomes.py` 同时报告额度通过、拒绝审计失败，整体返回 1。不能把没有扣次当作已经记录拒绝。后续需在拒绝分支持久化不计费的终态，不能产生上游尝试或扣次。此用例独立于主测 5,000 条。
 - 170 次宿主采样完整。发压期各分钟 CPU 37.4%–69.8%，I/O 等待 0.7%–15.2%，最低可用内存 3,645 MiB，网关 RSS 合计采样峰值 6,197 MiB，PG 连接最多 86。宿主记录到至多 5 个 rustc 进程和 1,054,883 页换出。未触发停发保护，不推断并发进程来自哪个会话。实验只做一次，宿主负载有波动，不作同资源性能提升或发布版上限判断。
 
 ## 复核入口和限制
 
 - WSL 本地隔离实验位于 `~/build/vm2api-replay-1643/lab/scaleup`，同级 `sustain` 为原负载。只用已安装的镜像、二进制及标准库，容器共享回环地址，无外部路由。两个独立网关端口 13850 / 13851，全新 PG 库 `scaleup`、Redis 前缀 `lab11scaleup`，启用 PG 同步提交、fsync 和提交时间观测。状态 Redis 为 AOF always、noeviction。PG 和 Redis 分别验收，未假定跨库事务。
-- `bash scripts/window-run.sh` 通过原驱动执行 `node scaleup/scripts/run.cjs scaleup 13850 5000`，随后自然排空。`bash scripts/closeout.sh` 从客户端、网关、上游、PG、Redis AOF 生成关联结果。只读验收命令 `python3 -B scripts/verify.py . --baseline ../sustain`。将首参数换成 `../sustain` 可复核负对照，旧组被拒绝，独立检出 419 条 HTTP 200 后失败。详见[验收程序](../../scripts/bench-20k/cli-replay-500/verify.py)及[使用说明](../../scripts/bench-20k/cli-replay-500/README.md)。
+- `bash scripts/window-run.sh` 通过原驱动执行 `node scaleup/scripts/run.cjs scaleup 13850 5000`，随后自然排空。`bash scripts/closeout.sh` 从客户端、网关、上游、PG、Redis AOF 生成关联结果。只读验收命令 `python3 -B scripts/verify.py . --baseline ../sustain`。将首参数换成 `../sustain` 可复核负对照，旧组被拒绝，独立检出 419 条 HTTP 200 后失败。详见[验收程序](../../../scripts/bench-20k/cli-replay-500/verify.py)及[使用说明](../../../scripts/bench-20k/cli-replay-500/README.md)。
 - 每条是第 100 轮预填、199 条对话消息、约 40 万重复填充单位的独立合成 session。未精确分词，没有运行真实 CLI 或真实推理。上游本地 Echo 送出首个增量后保活，到 180、240 或 300 秒再送剩余正文和终帧。负载以短档为主，不能推断大多数请求需要 4–5 分钟、协议倾斜、网关失衡或多小时连续运行时也能达标。
 - 本轮只验证这一配置的连续完成和正常结算。未对同一个结算操作做故障重放，未注入断库、重启或丢失授权回复。过载下队满、保活后失败、PG 歧义预留等路径仍需独立处理。未测非流式或同会话并发。没有对外发布或调整实际用户配置。

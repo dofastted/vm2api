@@ -9,7 +9,7 @@
 ## P0-10A　等位的实际顺序
 
 1. 普通限次请求在 PG 成功预留后进入 Rust 调度器。请求内部 ID、网关、执行端点、租约和 Redis owner 是不同维度。释放时按 owner 删除，不能用请求号代替执行位授权。
-2. [调度入口](../../crates/scheduler/scheduler-core/src/engine/acquire.rs)先订阅释放通知，再按现有候选、权重、会话与健康策略尝试。共享盘路径关闭第二套容量排队。[候选预留](../../crates/scheduler/scheduler-core/src/engine/reserve.rs)先检查本机余量，Redis 成功授权后再校验本地运行状态和会话，失败则返还授权。一个请求只能绑定一个执行位。
+2. [调度入口](../../../crates/scheduler/scheduler-core/src/engine/acquire.rs)先订阅释放通知，再按现有候选、权重、会话与健康策略尝试。共享盘路径关闭第二套容量排队。[候选预留](../../../crates/scheduler/scheduler-core/src/engine/reserve.rs)先检查本机余量，Redis 成功授权后再校验本地运行状态和会话，失败则返还授权。一个请求只能绑定一个执行位。
 3. 当前轮可尝试的候选均忙时，网关占用本地队列深度，向各兼容节点登记同一张本地票。单候选有以最老票号为锚的有限优先窗口。通知广播到独立网关，各进程自行决定是否重新规划。另一网关可能抢先取得授权。没有全局 FIFO，也没有唤醒就等同授权的保证。
 4. `first_wait` 和 `repeat_wait` 分别为首次休眠与再次进入等待的总时长。二者逐请求相加等于调度器实际等待的微秒值。`multi_wait` 只累计当轮有多个不同阻塞节点的等待，与前两者交叉。既有 `queue` 是毫秒截断值，保留以便比较旧表。
 5. `unrelated` 表示不涉及本轮候选的通知，`deferred` 表示节点相关但轮不到本地票或没有探测机会。两者都没有触发重新规划。`wakes` 是结束等待的次数，`requeues` 为第二次及以后的等位次数。`after_wake_busy` 为首次唤醒后 Redis 返回忙的总次数。`notice_age` 是最后一次有效唤醒时距最近同节点本机通知的间隔，可能包含本地转让，不能当作网络 RTT。
@@ -17,11 +17,11 @@
 
 ## P0-10B　满位信息在两端共享
 
-[Redis 执行位盘](../../crates/gateway/gateway-bin/src/execution.rs)增加显式 `KIN_EXECUTION_MATCH=live` 实验。默认 `off`。开启后最后一个可用位被占用时，授权 Lua 在同一条命令中发布该节点的容量与标识。网关在同一条订阅连接上按序处理满位与释放通知，收到满位后停止探测该节点，Rust 沿现有优先级继续尝试其他兼容节点。全部不适用才等释放。无额外的固定等待、轮询或并行抢占。
+[Redis 执行位盘](../../../crates/gateway/gateway-bin/src/execution.rs)增加显式 `KIN_EXECUTION_MATCH=live` 实验。默认 `off`。开启后最后一个可用位被占用时，授权 Lua 在同一条命令中发布该节点的容量与标识。网关在同一条订阅连接上按序处理满位与释放通知，收到满位后停止探测该节点，Rust 沿现有优先级继续尝试其他兼容节点。全部不适用才等释放。无额外的固定等待、轮询或并行抢占。
 
 - 只有 Redis 原授权脚本可以写 owner。满位提示只能抑制探测，释放只恢复探测机会。旧忙回复不能抹掉更新的释放。容量变化时重新向 Redis 核对，提示数量有上限。
 - 释放沿用原有按 epoch 与 owner 校验的批处理。满位和释放使用独立频道，旧网关仍只处理释放。断连清空实验提示，重新订阅后全量唤醒一次。Pub/Sub 非持久队列，信号可能迟到或中断。未获真实释放不能推断执行已结束。
-- [双网关测试](../../crates/gateway/gateway-bin/tests/e2e_gateway/dispatch/dual.rs)依次向 A、B 发送两个高位兼容的流，保持它们打开。确认 A 收到跨网关满位通知后发第三条，要求匹配低位、一次授权、零 Redis 忙回复、零唤醒。这个确定性试验隔离了通知送达后的行为。压力测试不等待通知到达。
+- [双网关测试](../../../crates/gateway/gateway-bin/tests/e2e_gateway/dispatch/dual.rs)依次向 A、B 发送两个高位兼容的流，保持它们打开。确认 A 收到跨网关满位通知后发第三条，要求匹配低位、一次授权、零 Redis 忙回复、零唤醒。这个确定性试验隔离了通知送达后的行为。压力测试不等待通知到达。
 
 
 ## 收窄实验　只在后面还有其他候选时避开满位节点
@@ -207,7 +207,7 @@
 
 PG 短事务先做硬预留，Redis 只管协调，没有跨库事务。授权使用 epoch 和 owner，epoch 丢失时拒绝并撤销未派发的 PG 预留。没有验证网关在授权后被强杀的孤儿回收、跨版本混跑、Redis 持久数据永久丢失、全链路事件重放、真实云推理或生产负载。超时不能作为可重派或自动退款的证据。
 
-复现使用[原脚本](../../scripts/bench-20k/run-dispatch.sh)及[离线汇总](../../scripts/bench-20k/dispatch-report.mjs)。以下为历史测试方式，需隔离实例、cli-replay、Docker、脚本依赖及冻结的测试二进制。不要把两种实验的输出混合汇总。
+复现使用[原脚本](../../../scripts/bench-20k/run-dispatch.sh)及[离线汇总](../../../scripts/bench-20k/dispatch-report.mjs)。以下为历史测试方式，需隔离实例、cli-replay、Docker、脚本依赖及冻结的测试二进制。不要把两种实验的输出混合汇总。
 
 ```sh
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2

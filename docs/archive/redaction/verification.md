@@ -33,7 +33,7 @@
 
 ## 4. 交付检查
 
-初版已检查 73 处源码文件/行号引用、12 个 Markdown 相对链接、11 个 implement/check manifest 条目，均存在且范围有效。后续修订了 Node 清洗和 Web 控制面板设计，权威资料位于当前仓库 `docs/redaction/`。文档检查不替代插件运行验收。
+初版已检查 73 处源码文件/行号引用、12 个 Markdown 相对链接、11 个 implement/check manifest 条目，均存在且范围有效。后续修订了 Node 清洗和 Web 控制面板设计，权威资料位于当前仓库 `docs/archive/redaction/`。文档检查不替代插件运行验收。
 
 原参考资料保持不变。`FILES.sha256` 仅包含六个设计文档，不包含自身。Trellis 本地任务只记录状态及文档链接。
 

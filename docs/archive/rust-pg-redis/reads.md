@@ -1,6 +1,6 @@
 # 数据读取的实测与待复核项
 
-[进度表](README.md) · [24 组数据 CSV](benchmark.csv) · [对比工具](../../scripts/perf/pg-redis-inheritance/compare.mjs)
+[进度表](README.md) · [24 组数据 CSV](benchmark.csv) · [对比工具](../../../scripts/perf/pg-redis-inheritance/compare.mjs)
 
 ## 哪些收益有数据支持
 
@@ -26,14 +26,14 @@
 
 ## 机制与证据
 
-- **鉴权**。[会话查询](../../crates/control-plane/vm2-panel/src/store.rs) 通过 `LEFT JOIN users` 合并会话和用户查询。[鉴权测试](../../crates/control-plane/vm2-panel/src/auth.rs) 同时检查禁用、角色变化、过期和撤销。减少这次往返不等于整条接口只有一条 SQL。
-- **密钥列表**。[处理器](../../crates/control-plane/vm2-panel/src/handlers/keys.rs) 使用 [SWR](../../crates/control-plane/vm2-panel/src/swr.rs)，5 秒内直接命中，15 秒硬上限内允许返回旧值并合并后台刷新。已有 20 并发只重建一次、写入或强刷后旧构建不能回写、用户隔离等测试。展示缓存不得用于授权放行。
-- **风险和日志**。[风险聚合](../../crates/control-plane/vm2-panel/src/handlers/risk.rs) 与 [日志视图](../../crates/control-plane/vm2-store/src/usage_logs_view.rs) 对应小池下嵌套借连接的问题。连接池等待、执行 SQL、组装行、序列化及压缩需单独计时。只按查询条数无法解释热读回退。
+- **鉴权**。[会话查询](../../../crates/control-plane/vm2-panel/src/store.rs) 通过 `LEFT JOIN users` 合并会话和用户查询。[鉴权测试](../../../crates/control-plane/vm2-panel/src/auth.rs) 同时检查禁用、角色变化、过期和撤销。减少这次往返不等于整条接口只有一条 SQL。
+- **密钥列表**。[处理器](../../../crates/control-plane/vm2-panel/src/handlers/keys.rs) 使用 [SWR](../../../crates/control-plane/vm2-panel/src/swr.rs)，5 秒内直接命中，15 秒硬上限内允许返回旧值并合并后台刷新。已有 20 并发只重建一次、写入或强刷后旧构建不能回写、用户隔离等测试。展示缓存不得用于授权放行。
+- **风险和日志**。[风险聚合](../../../crates/control-plane/vm2-panel/src/handlers/risk.rs) 与 [日志视图](../../../crates/control-plane/vm2-store/src/usage_logs_view.rs) 对应小池下嵌套借连接的问题。连接池等待、执行 SQL、组装行、序列化及压缩需单独计时。只按查询条数无法解释热读回退。
 - **SSE**。[#4671 的独立报告](https://github.com/dofastted/vm2api/pull/4671) 每档 1,800 个完成请求，订阅数 1、20、100 时，流批查 PG 分别 65、63、64 次，完成到投递 p95 分别 278、311、366 ms。该组没有发现逐订阅者放大的 PG 查询，仍需看进程 CPU、慢客户端和断线重放。本轮仅核对报告，没有重放该场景。
 
 ## 分支差异与仍在排队的读取
 
-基线 [p10live.rs](../../crates/gateway/gateway-bin/src/cp_wire/p10live.rs) 的 `pool_snapshot_async`、`proxy_snapshot_async` 先读槽位视图，再等待 `proxies.ctl` 并在持锁期间组装快照。[代理写路径](../../crates/control-plane/vm2-panel/src/handlers/proxies.rs) 有持锁保存的调用。基线 [集成列表](../../crates/gateway/gateway-bin/src/cp_routes/integration_v1.rs) 已区分 10 秒新鲜期和 120 秒旧值上限，并有写入世代检查，但多个未命中请求可以分别委派构建。读到 stale 标签也不意味着本次已发起异步刷新。
+基线 [p10live.rs](../../../crates/gateway/gateway-bin/src/cp_wire/p10live.rs) 的 `pool_snapshot_async`、`proxy_snapshot_async` 先读槽位视图，再等待 `proxies.ctl` 并在持锁期间组装快照。[代理写路径](../../../crates/control-plane/vm2-panel/src/handlers/proxies.rs) 有持锁保存的调用。基线 [集成列表](../../../crates/gateway/gateway-bin/src/cp_routes/integration_v1.rs) 已区分 10 秒新鲜期和 120 秒旧值上限，并有写入世代检查，但多个未命中请求可以分别委派构建。读到 stale 标签也不意味着本次已发起异步刷新。
 
 [#4645 的修复记录](https://github.com/dofastted/vm2api/commit/5be1bf0cc) 记载在 126 个环境下 Gemini 逐环境查代理的旧耗时从 71.7 秒升至 478.6 秒，VMS 单独的 pool 阶段曾耗时 1.1–17.8 秒。这是修复前的现场记录。`0284fff8c` 上有以下改动，尚不能计作 dev 成果。
 
@@ -45,7 +45,7 @@
 
 ## 下一轮实验
 
-1. 用 [seed.sql](../../scripts/perf/pg-redis-inheritance/seed.sql) 在独立测试库固定数据量。通过 [run.mjs](../../scripts/perf/pg-redis-inheritance/run.mjs) 记录版本、编译模式、连接池上限、并发、响应大小、命中状态、错误和 SQL 隔离结果。脚本会重置统计，不能指向共享实例。
+1. 用 [seed.sql](../../../scripts/perf/pg-redis-inheritance/seed.sql) 在独立测试库固定数据量。通过 [run.mjs](../../../scripts/perf/pg-redis-inheritance/run.mjs) 记录版本、编译模式、连接池上限、并发、响应大小、命中状态、错误和 SQL 隔离结果。脚本会重置统计，不能指向共享实例。
 2. 固定同一 Rust 提交，按 PG 加 L1、加单 Redis、加独立状态 Redis 三组重复同一批请求。分别采冷读、热读、过期重建、写后立即读与实例恢复。单独比较新旧 Rust 提交，避免把版本变化和 Redis 变化混在一起。
 3. 优先复测上表两项明显回退，交替运行至少三轮，扩大 24 和 48 次的小样本。保留 p50、p95、p99、错误率、连接池等待、每请求 SQL、锁等待、CPU 和旧值年龄。拟议门槛为零新错误，连续多轮 p95 回退超过 10% 先查原因。该门槛尚未纳入 CI。
 4. 另设 Gemini、VMS、代理写入及 SSE 并发场景。检验响应字段和权限、冷读合并次数以及故障恢复时间。缓存失效导致的跨账号旧值、已撤权仍放行均直接判失败。

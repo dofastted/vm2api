@@ -117,9 +117,9 @@
 
 | 项目 | 本轮核对结果 | 依据 |
 | --- | --- | --- |
-| Rust 路由 | 12 个业务域均登记为 Rust。571 条路由记录默认归 Rust，551 条标为已移植，20 条受推理模式控制 | [业务域](../../contracts/surfaces.json)、[路由清单](../../contracts/routes.json)。别名不另计，归属不能证明响应等价 |
+| Rust 路由 | 12 个业务域均登记为 Rust。571 条路由记录默认归 Rust，551 条标为已移植，20 条受推理模式控制 | [业务域](../../../contracts/surfaces.json)、[路由清单](../../../contracts/routes.json)。别名不另计，归属不能证明响应等价 |
 | 持久化 | 50 个 PG 迁移，版本 `001–049` 及 `055`。SQLite 只用于旧数据迁移和测试 | [存储与退出条件](storage-and-legacy.md) |
-| 写入权 | 67 张有静态写入记录的表全部有 Rust 写路径，其中 59 张仍有 Node 写路径，8 张仅 Rust 写 | [表归属](../../contracts/data-ownership.json)。同表存在两份代码不代表线上同时双写 |
+| 写入权 | 67 张有静态写入记录的表全部有 Rust 写路径，其中 59 张仍有 Node 写路径，8 张仅 Rust 写 | [表归属](../../../contracts/data-ownership.json)。同表存在两份代码不代表线上同时双写 |
 | 读路径 | 旧基准重算显示，小连接池下四组并发用例的错误由 51/64 降到 0/64。大池的两项 p95 明显升高 | [读路径与实测](reads.md)、[24 组原始指标对照](benchmark.csv) |
 | 入站与结算 | 网关限制、调度租约、PG 计费去重各有保障。普通请求尚缺跨进程的统一配额预留 | [原子性分析与验收](admission.md) |
 | Legacy | 本轮隔离离线 SQLite 脚本，移除不可达读库和无效参数，解除 Rust 编译对 Node 清单的依赖。镜像仍含回退运行时 | [分割清单](storage-and-legacy.md#本轮分割) |
@@ -143,7 +143,7 @@
 
 ## 业务域拆分
 
-表数取自 [surfaces.json](../../contracts/surfaces.json) 的 `tables` 和 [data-ownership.json](../../contracts/data-ownership.json) 的 `writers` 交集。`users` 同属 S1 和 S4，因此各行不能直接相加。旧写路径指表仍能从 Node 源码写入。
+表数取自 [surfaces.json](../../../contracts/surfaces.json) 的 `tables` 和 [data-ownership.json](../../../contracts/data-ownership.json) 的 `writers` 交集。`users` 同属 S1 和 S4，因此各行不能直接相加。旧写路径指表仍能从 Node 源码写入。
 
 | 域 | 关联表 / 有旧写路径 | 接下来核对的行为 |
 | --- | ---: | --- |

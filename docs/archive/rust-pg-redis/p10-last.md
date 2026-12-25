@@ -17,9 +17,9 @@ WSL UTC 2026-12-21 16:01:30 至 16:18:30，最多 17 分钟。一个假设，一
 
 ### 实现
 
-- [执行位盘](../../crates/gateway/gateway-bin/src/execution.rs)复用授权 Lua。仅在 last 下，新 owner 写入后恰好占满返回 2。Rust 仍按一次授权成功处理，将同版本的本机剩余探测机会归零。已经存在的同一 owner 重放沿用原成功回复。`retired` 记录取消的探测机会，不能等同于节省的 Redis 请求数。另一网关不会收到满位广播。
+- [执行位盘](../../../crates/gateway/gateway-bin/src/execution.rs)复用授权 Lua。仅在 last 下，新 owner 写入后恰好占满返回 2。Rust 仍按一次授权成功处理，将同版本的本机剩余探测机会归零。已经存在的同一 owner 重放沿用原成功回复。`retired` 记录取消的探测机会，不能等同于节省的 Redis 请求数。另一网关不会收到满位广播。
 - 如果授权回复之前已经发生释放、容量变化或订阅重置，旧版本不能抹掉新机会。等待者、优先级、选择备选、确认 PG 预留及账务都沿用原路径。此改动不能决定两台网关谁先抢到下一次释放。
-- [双网关闭环](../../crates/gateway/gateway-bin/tests/e2e_gateway/dispatch/dual.rs)加入 `last_grant_before_eof`、逐流记录和 off 对照。子网关和上游均为本机独立闭环。[跑测入口](../../scripts/bench-20k/run-dispatch.sh)支持 `DISPATCH_MATCH=last`。本次为保留环境，直接调用其底层测试和原离线报告器，未使用该脚本的退出清理逻辑。
+- [双网关闭环](../../../crates/gateway/gateway-bin/tests/e2e_gateway/dispatch/dual.rs)加入 `last_grant_before_eof`、逐流记录和 off 对照。子网关和上游均为本机独立闭环。[跑测入口](../../../scripts/bench-20k/run-dispatch.sh)支持 `DISPATCH_MATCH=last`。本次为保留环境，直接调用其底层测试和原离线报告器，未使用该脚本的退出清理逻辑。
 
 ### 结果与归因
 

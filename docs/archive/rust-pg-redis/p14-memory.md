@@ -83,6 +83,6 @@ mbx 12 槽和现存缓存锁没有丢失。初次发现新编译后，在 Cargo 
 ## 证据与后续条件
 
 - 本机归档 `cli-replay-p14-memory-1657` 及同名压缩包。`memory.jsonl`、`idle-container.log`、`memory-summary.log` 为内存来源。`A/lock-failure.log`、`A/release-preflight.log`、`A2/interrupt-proof.log`、`A2/isolation.json`、`released.log` 为两个预留段。`A2/live-receipt.json` 核对 74 个镜像文件。`A2/closure.json`、`A2/warm-final.json`、`A2/lease-300.csv`、`A2/lease-order.csv` 和 `A2/facts.log` 给出逐条核验。保留汇总脚本初次失败和补取首因标记前的核对错误，最终以 `warm-final.json` 为准。
-- 原完整采集程序拒绝不足 10 分钟的负载，`verify_reservation.py` 和 `verify_p13.py` 均返回 1。因预热提前结束，原 `audit.py` 写入空的正式长尾列表触发 `IndexError`。已修订[采集补丁](../../scripts/bench-20k/cli-replay-500/harness-resources.patch)。离线在独立副本验证，预热记录生成完整失败原因，正式吞吐和排空指标留空，退出 1；上轮完整 7,500 条样本退出 0，三个输出文件逐字节一致。见 `audit-fixture/check.log`。原始镜像不变。
+- 原完整采集程序拒绝不足 10 分钟的负载，`verify_reservation.py` 和 `verify_p13.py` 均返回 1。因预热提前结束，原 `audit.py` 写入空的正式长尾列表触发 `IndexError`。已修订[采集补丁](../../../scripts/bench-20k/cli-replay-500/harness-resources.patch)。离线在独立副本验证，预热记录生成完整失败原因，正式吞吐和排空指标留空，退出 1；上轮完整 7,500 条样本退出 0，三个输出文件逐字节一致。见 `audit-fixture/check.log`。原始镜像不变。
 - 在证据目录的 `A2` 内可离线运行 `PYTHONPATH=post python3.13 -B issued-proof.py` 检查已发部分。按发送批次核验不替代原完整门槛。
 - 本轮保留候选，停止配对判定。可比复测的前提是同一宿主所有构建入口在两段完整测量期间都遵守统一预留，尤其是创建独立 `CARGO_HOME` 的入口，或有实际无并发构建的时段。锁定更多已知 inode 仍无法阻止事后新出现的缓存。本轮没有改动其他构建入口或降低门槛。

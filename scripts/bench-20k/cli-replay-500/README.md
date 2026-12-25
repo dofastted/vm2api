@@ -30,7 +30,7 @@ python3 -B pg_windows.py "$COPY/joint" > "$COPY/pg.csv"
 
 `replay-plan.cjs` 为发送端和持位端提供同一份计划。`burst` 先用 12 秒发 100 条，再用 6 秒发 500 条，每条持位 2 秒，适合定位瞬时入口积压。`sustain` 按下文的原始混合时长和 120 ms 间隔发 7500 条。发送使用绝对截止时间，同时等单调时钟和墙钟到期，以免提前跨分钟。发送中触发停发标志、超过 2048 条未完成或时钟明显跳变时停止新请求，等待已发请求。发送端和模拟上游均拒绝带非回环接口的环境。
 
-以下命令在本目录运行。`CAPTURE` 指向[本轮归档](../../../docs/rust-pg-redis/p15-replay.md)解包后的根目录。`stage_replay.py` 为该版 WSL 功能实验准备全新副本，校验来源清单、脚本语法和计划条数，不启动服务。传入未占用的一个字母加四位数字的标签和已构建的网关文件名。模板依赖原实验挂载路径、镜像和二进制，不能直接指向生产或已有采集目录。
+以下命令在本目录运行。`CAPTURE` 指向[本轮归档](../../../docs/archive/rust-pg-redis/p15-replay.md)解包后的根目录。`stage_replay.py` 为该版 WSL 功能实验准备全新副本，校验来源清单、脚本语法和计划条数，不启动服务。传入未占用的一个字母加四位数字的标签和已构建的网关文件名。模板依赖原实验挂载路径、镜像和二进制，不能直接指向生产或已有采集目录。
 
 ```sh
 node --test replay-plan.test.cjs
@@ -51,7 +51,7 @@ python3 -B replay_stages.py "$CAPTURE/S/live/joint"
 
 ### 三头同密钥场景
 
-在[最终版采集](../../../docs/rust-pg-redis/p15-final.md)解包目录设置 `FINAL`。用 `python3 -B verify_p15.py "$FINAL/Y/live/joint"` 核对短测。长流传入该组的 `live/joint` 和 `--baseline` 指向同组的 `harness/reference`。脚本只读已有采集。
+在[最终版采集](../../../docs/archive/rust-pg-redis/p15-final.md)解包目录设置 `FINAL`。用 `python3 -B verify_p15.py "$FINAL/Y/live/joint"` 核对短测。长流传入该组的 `live/joint` 和 `--baseline` 指向同组的 `harness/reference`。脚本只读已有采集。
 
 退出码 0 表示原对账通过、所有请求按计划窗口实际发送、三处相同凭据仅查一次并最终返回和结算。验收出站速率还要单独看 `all_handed_off_in_window` 和 `handoff_backlog_at_end`。前者只判断本批请求是否都在窗口内交接。混合批次的窗口交接速率和本批从窗口起点到最后一次交接的速率分别列出。未发满或提前发送时不输出速率。PG 分段基于网关事件时间，不能作为服务端独占耗时。
 
@@ -75,7 +75,7 @@ python3 -B replay_stages.py "$CAPTURE/S/live/joint"
 python3 -B scripts/bench-20k/cli-replay-500/verify.py "$SCALEUP" --baseline "$SUSTAIN"
 ```
 
-读取 `out/` 下的客户端 JSONL、`joined.csv`、PG 的 `*-holds.csv`、`*-attempts.csv`、`*-ops.csv`、`*-totals.csv`、由 Redis AOF 解码的 `*-owners.csv` 和逐笔交叉验证生成的 `checks.json`。报告生成命令和原始采集脚本见[本轮记录](../../../docs/rust-pg-redis/p11-capacity.md)。输出 JSON，全部条件成立才退出 0。将第一个目录也设为 `$SUSTAIN` 可检查负例，预期退出 1。
+读取 `out/` 下的客户端 JSONL、`joined.csv`、PG 的 `*-holds.csv`、`*-attempts.csv`、`*-ops.csv`、`*-totals.csv`、由 Redis AOF 解码的 `*-owners.csv` 和逐笔交叉验证生成的 `checks.json`。报告生成命令和原始采集脚本见[本轮记录](../../../docs/archive/rust-pg-redis/p11-capacity.md)。输出 JSON，全部条件成立才退出 0。将第一个目录也设为 `$SUSTAIN` 可检查负例，预期退出 1。
 
 - 核对与原负载的计划时间、画像、网关交替、标记、session、轮次、流标志和请求体字节数。相同大小本身不能证明内容相同，仍需比较请求生成脚本。
 - 根据客户端记录的发送时间划分十个实际分钟。每批必须发出 500 条，500 条都要收到正文、回显标记和终帧，无传输或流内错误，有完整的网关、上游和 PG 证据。每条必须达到指定上游持位时长。
@@ -96,7 +96,7 @@ python3 -B scripts/bench-20k/cli-replay-500/verify_match.py "$ALIGN" --baseline 
 
 ## 预留前分段与授权重叠
 
-以下命令要求完整采集目录，先保留上面严格验收的退出码，再读取补充诊断。此次 WSL 采集文件部分缺失，已保存的服务端证据请使用[长流内存与预留前分析](../../../docs/rust-pg-redis/p11-flow.md)末尾的只读命令复核。
+以下命令要求完整采集目录，先保留上面严格验收的退出码，再读取补充诊断。此次 WSL 采集文件部分缺失，已保存的服务端证据请使用[长流内存与预留前分析](../../../docs/archive/rust-pg-redis/p11-flow.md)末尾的只读命令复核。
 
 ```sh
 python3 -B scripts/bench-20k/cli-replay-500/flow_windows.py "$FLOW"
@@ -119,7 +119,7 @@ python3 -Bu scripts/bench-20k/cli-replay-500/mirror.py send "$SOURCE/out" --seco
   python3 -B scripts/bench-20k/cli-replay-500/mirror.py receive "$NEW_COPY/out" > "$RECEIPT"
 ```
 
-普通文件每两秒追增量，每次接收写盘后同步。AOF 在关闭标记后传输。回执包含相对路径与 SHA-256，仍需用 `verify_match.py` 和 `flow_windows.py` 对账。这条管道没有替代数据库持久化，也不能恢复源端首次采集前已丢失的数据。详见[本轮实验记录](../../../docs/rust-pg-redis/p12-atomic.md)。
+普通文件每两秒追增量，每次接收写盘后同步。AOF 在关闭标记后传输。回执包含相对路径与 SHA-256，仍需用 `verify_match.py` 和 `flow_windows.py` 对账。这条管道没有替代数据库持久化，也不能恢复源端首次采集前已丢失的数据。详见[本轮实验记录](../../../docs/archive/rust-pg-redis/p12-atomic.md)。
 
 断线后保留原目录，确认原镜像接收端已退出。在同一采集源重新执行只读发送命令，接收端改用 `mirror.py receive "$NEW_COPY/out" --previous "$INTERRUPTED/out"`。将文件完整传到新目录后，工具校验源端回执和旧文件的每个已保存字节，任一缺失或前缀变化都拒绝出具回执。原发压控制器不重启。接收端要求 Python 3.11 及以上。
 
@@ -127,9 +127,9 @@ python3 -Bu scripts/bench-20k/cli-replay-500/mirror.py send "$SOURCE/out" --seco
 
 ## P0-13 入站准入
 
-从[单候选复验](../../../docs/rust-pg-redis/p13-close.md)起，完整的双网关采集还可以运行 `python3 -B scripts/bench-20k/cli-replay-500/verify_p13.py "$ALIGN" --baseline "$SCALEUP"`。要求两个网关端口为 13970、13971，终止时保存 `out/admission-final.txt` 三个计数，按密钥、用户和活跃范围排列。该命令包含原严格负载与单调持位校验，额外检查准入、归还、每分钟最终状态和两个新增埋点。数组按 p50 / p95 / p99 / 最大值排列，`ingress_ms` 从凭据校验前的 HTTP 单调起点到出站交接。旧采集缺少新埋点，不能据此补算完整入口时长。
+从[单候选复验](../../../docs/archive/rust-pg-redis/p13-close.md)起，完整的双网关采集还可以运行 `python3 -B scripts/bench-20k/cli-replay-500/verify_p13.py "$ALIGN" --baseline "$SCALEUP"`。要求两个网关端口为 13970、13971，终止时保存 `out/admission-final.txt` 三个计数，按密钥、用户和活跃范围排列。该命令包含原严格负载与单调持位校验，额外检查准入、归还、每分钟最终状态和两个新增埋点。数组按 p50 / p95 / p99 / 最大值排列，`ingress_ms` 从凭据校验前的 HTTP 单调起点到出站交接。旧采集缺少新埋点，不能据此补算完整入口时长。
 
-续租版按 Redis 写入顺序区分首次发放和续租。只有同一有效 token 在上次确认后不足 300 秒的 `ZADD XX` 才算续租，两范围的时间序列必须一致。检查 `slots` 下的 issued、released、remaining、expired、renewed 和 same_tokens。未出现过的过期计数可能省略。并发许可与 Redis 出站 owner 是两套生命周期，须另核对额外授权和同时占位。[本轮实测与严格校验结果](../../../docs/rust-pg-redis/p13-leases.md)包含两个口径。
+续租版按 Redis 写入顺序区分首次发放和续租。只有同一有效 token 在上次确认后不足 300 秒的 `ZADD XX` 才算续租，两范围的时间序列必须一致。检查 `slots` 下的 issued、released、remaining、expired、renewed 和 same_tokens。未出现过的过期计数可能省略。并发许可与 Redis 出站 owner 是两套生命周期，须另核对额外授权和同时占位。[本轮实测与严格校验结果](../../../docs/archive/rust-pg-redis/p13-leases.md)包含两个口径。
 
 在完成采集并按上面步骤核对执行位和 PG 后，运行 `python3 -B scripts/bench-20k/cli-replay-500/admission_report.py "$ALIGN"`。仅适用于本轮 `lab11joint` 独立前缀、`lab1` 合成用户与密钥、两个网关都打开 `gateway_dispatch=debug` 的数据。要求 `out/joined.csv`、网关日志及完整的 `out/full.aof` 或 `out/held.aof`。
 

@@ -4,7 +4,7 @@
 - 来源：ted t1481u（「自主设计基于 sub2api 的好功能追加和改写 rust；扩写更准确的路由调度；分别真实状态；还有队列系统」）；上一轮 ted t1480u（调度仍不满意）；对照文档 `/home/box/agent-data/shared/vm2api/docs/reviews/scheduler-design-vs-rust-2026-12-10.md`；仓库 `dofastted/vm2api` `origin/dev`=`96cc3b50c`（v2.0.165 + #3901 基线，相对上一轮对照 tip `bf1285d3c` 合入 #3898/#3899/#3901）；`Wei-Shaw/sub2api` HEAD `741c287`
 - 记录人：编排
 - 范围：**只做设计与共享文档**。未改仓库代码、未开/合 PR、未 tip-cut/tag/发版、未部署、未给其他 Bot 发消息。
-- 验证边界：本机 rustc=1.85.1，无 1.86 工具链；**未**跑 `cargo test -p scheduler-core`、**未**跑 `scripts/replay-scheduler.mjs`。证据来自当前 `origin/dev` 源码、`docs/scheduler-m3-parity.md`、开放 issue/PR 正文与 sub2api 源码。
+- 验证边界：本机 rustc=1.85.1，无 1.86 工具链；**未**跑 `cargo test -p scheduler-core`、**未**跑 `scripts/replay-scheduler.mjs`。证据来自当前 `origin/dev` 源码、`docs/archive/scheduler-m3-parity.md`、开放 issue/PR 正文与 sub2api 源码。
 
 ---
 
@@ -293,7 +293,7 @@ Rust 建议：
 - 非 `Strict`：持有者 `committed==true` 且存在替补槽 → 等待 `min(session_queue_timeout_ms, 15_000)`（PR 建议值）后 `stood_in` 溢出，保留原 L1/L2。
 - `Strict` / 无替补：保持 `SessionQueueTimeout`。
 
-### 5.3 错误码语义恢复（对照 `docs/scheduler-m3-parity.md` §2.3）
+### 5.3 错误码语义恢复（对照 `docs/archive/scheduler-m3-parity.md` §2.3）
 
 | 场景 | 目标语义 | 现状（文档自认） | 设计 |
 | --- | --- | --- | --- |

@@ -87,7 +87,7 @@
 
 - 400 条直接出站，1,896 条确实入队。1,477 条从队列成功出站，另有 419 条约等满 310 秒后失败。2,704 条因队满直接拒绝。全部 5,000 条在 Rust 及 PG 可核对，未发现无法解释的失联。
 - HTTP 200 共 2,296 条，只有 1,877 条成功。419 条流内失败全部来自 OMP 和 Pi，共享 Chat 的 100 个执行位。两者贡献 40% 的到达量，只拥有 25% 的总执行位。排空过程中曾同时观察到 Chat 占位 99/100、Responses 占位 19/100。空闲位能否重用受协议、模型和授权范围约束。
-- [Gemini 在调度前另建 UUID](../../crates/gateway/gateway-upstream/src/unified/pre_dispatch.rs#L1916)。原始日志 1,896 条入队，367 条不能直接按入口 UUID 关联。两网关分别有 185、182 条独立调度 ID，与该网关 Gemini 入口下 Rust 和 PG 均记录了正等待时长的请求数一致。窗口入队按原始时间统计。逐请求表保留等待值和证据类型，不伪造 367 条入队时间或 ID 映射。
+- [Gemini 在调度前另建 UUID](../../../crates/gateway/gateway-upstream/src/unified/pre_dispatch.rs#L1916)。原始日志 1,896 条入队，367 条不能直接按入口 UUID 关联。两网关分别有 185、182 条独立调度 ID，与该网关 Gemini 入口下 Rust 和 PG 均记录了正等待时长的请求数一致。窗口入队按原始时间统计。逐请求表保留等待值和证据类型，不伪造 367 条入队时间或 ID 映射。
 - 入口请求、预留操作均为 5,000 个唯一 ID。PG 5,000 条预留均已核销，成功 1,877 条对应 1,877 个不同的 Rust 租约、1,877 条上游请求、1,877 条 PG 尝试、1,877 个不同的扣次操作，额度计数为 1,877。未见重复出站、失败扣次、上游超位或残留。终态 PG 未决和 Redis 占位均为 0。
 
 ## 延迟分解
@@ -126,10 +126,10 @@
 
 ## 失败判定与证据边界
 
-- [调度等待](../../crates/scheduler/scheduler-core/src/engine/acquire.rs) 在没有可立即授权的兼容候选时尝试占用本进程的池队列深度。满队列返回 PoolQueueFull。容量等待达到截止时间而没有授权时，可能返回先前的 PoolExhausted。队列没有存入 Redis。PG hold 记录额度预留，无法据此恢复完整请求体。
-- [网关错误映射](../../crates/gateway/gateway-bin/src/proxy/unified_http.rs) 把队满转成外部 HTTP 503。本轮对应的 PG 日志是 429、`pool_queue_full`。首字节保活已经提交 HTTP 200 时，后续错误通过协议流内返回，不能再修改 HTTP 头。本轮这类请求没有有效正文，PG 状态和用量需与成功请求区分。
+- [调度等待](../../../crates/scheduler/scheduler-core/src/engine/acquire.rs) 在没有可立即授权的兼容候选时尝试占用本进程的池队列深度。满队列返回 PoolQueueFull。容量等待达到截止时间而没有授权时，可能返回先前的 PoolExhausted。队列没有存入 Redis。PG hold 记录额度预留，无法据此恢复完整请求体。
+- [网关错误映射](../../../crates/gateway/gateway-bin/src/proxy/unified_http.rs) 把队满转成外部 HTTP 503。本轮对应的 PG 日志是 429、`pool_queue_full`。首字节保活已经提交 HTTP 200 时，后续错误通过协议流内返回，不能再修改 HTTP 头。本轮这类请求没有有效正文，PG 状态和用量需与成功请求区分。
 - `syn_sustain_pi_719` 约 50.28 秒时收到保活字节，310.27 秒时以流内错误结束。`syn_sustain_pi_504` 约 50.27 秒时收到保活字节，301.64 秒时拿到正文，601.52 秒时完整返回。两个样本起初都是 HTTP 200，实际结局相反。未测生产推理首 token。
-- [容量授权后复核](../../crates/scheduler/scheduler-core/src/engine/reserve.rs) 可能在获得 Redis 授权后未形成 Rust lease 就释放。[共享盘](../../crates/gateway/gateway-bin/src/execution.rs) 则对释放节点发可用通知。这个组合可以解释反复竞争，现有观测无法将每个 Redis owner 逐条绑定到具体 request_id 或本地复核原因。只核对唯一 owner、逐账号容量、最终释放和实际出站，避免把成功授权次数当作业务执行次数。
+- [容量授权后复核](../../../crates/scheduler/scheduler-core/src/engine/reserve.rs) 可能在获得 Redis 授权后未形成 Rust lease 就释放。[共享盘](../../../crates/gateway/gateway-bin/src/execution.rs) 则对释放节点发可用通知。这个组合可以解释反复竞争，现有观测无法将每个 Redis owner 逐条绑定到具体 request_id 或本地复核原因。只核对唯一 owner、逐账号容量、最终释放和实际出站，避免把成功授权次数当作业务执行次数。
 
 ## 可复核性与限制
 

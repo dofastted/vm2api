@@ -29,11 +29,11 @@
 - 先运行新增测试，旧代码未识别 SQLite 离线边界，Rust 仍嵌入 Node 清单，两项失败。改动后两项均通过。另用临时 Rust 文件引用 `legacy/node`，即使两种 Dockerfile 都提供该文件，合同检查仍拒绝。
 - 临时复制 50 个 dev 迁移，`listPgMigrationFiles` 正常枚举。再加入 `0284fff8c` 的 `043_proxies_retired_for.sql`，在建连前报 `duplicate pg migration version prefix "043"`。未更改实际迁移文件或账本。
 - 两个 seccomp 文件分别与旧路径逐字节相同，新内嵌目录清单与迁移时的 Node 快照也相同。离线验收脚本在清空连接变量时按预期提示缺少 PG 地址并退出 2，确认移动后导入可解析。
-- 通过 [compare.mjs](../../scripts/perf/pg-redis-inheritance/compare.mjs) 复算历史 pool24 与 pool4。pool4 只允许基线错误降至零的差异。对 [CSV](benchmark.csv) 的 24 组、两侧各 5 项指标逐项回查原汇总，共 240 项一致。没有导出连接信息和数据库会话明细。
+- 通过 [compare.mjs](../../../scripts/perf/pg-redis-inheritance/compare.mjs) 复算历史 pool24 与 pool4。pool4 只允许基线错误降至零的差异。对 [CSV](benchmark.csv) 的 24 组、两侧各 5 项指标逐项回查原汇总，共 240 项一致。没有导出连接信息和数据库会话明细。
 
 ### 复跑入口
 
-在隔离环境提供 `VM2API_TEST_PG_URL`、`VM2API_TEST_REDIS_URL`、`VM2API_TEST_REDIS_STATE_URL`。仓库 [测试 Compose](../../docker-compose.test.yml) 仅提供 PG 和主 Redis，第三个变量需要另一个独立的测试 Redis 实例。不要把两个逻辑库当作两个实例。以下命令在仓库根执行。
+在隔离环境提供 `VM2API_TEST_PG_URL`、`VM2API_TEST_REDIS_URL`、`VM2API_TEST_REDIS_STATE_URL`。仓库 [测试 Compose](../../../docker-compose.test.yml) 仅提供 PG 和主 Redis，第三个变量需要另一个独立的测试 Redis 实例。不要把两个逻辑库当作两个实例。以下命令在仓库根执行。
 
 ```sh
 cargo check --locked -p gateway-bin --bin kin-gateway

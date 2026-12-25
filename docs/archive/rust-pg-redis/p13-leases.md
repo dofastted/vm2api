@@ -96,7 +96,7 @@
 
 压测版 `pending_new_roots` 只登记首轮新会话。允许替换的次轮已经在等 Redis 时，首轮可能误认为同一个本地会话位可用。新增 `replacement_in_flight_remains_visible_when_idle_seats_expire`，用手动时钟让两个候选的空闲会话在两次申请之间过期，固定先返回替换请求。原版两请求产生 3 次授权，断言失败。此时序复现了同类问题，原始日志未捕获首轮判断瞬间的空闲位到期时间，不能据此证明它是现场唯一成因。
 
-[调度器](../../crates/scheduler/scheduler-core/src/engine/reserve.rs)在两轮都登记新根会话的待定申请，只对首轮给出优先尝试其他节点的提示。次轮仍可回退，最终授权由 Redis 决定，本地仍执行实时校验，失败仍待归还确认。锁不跨越 Redis 等待。退出或取消按作用域释放提示。该改动没有新增执行位、修改淘汰策略、扩大队列或调整 PG。相同[回归用例](../../crates/scheduler/scheduler-core/src/engine/tests/seats/shared_match.rs)修后 2 次授权、2 次释放、分配不同节点。离线测试 `cargo test --offline --locked -p scheduler-core --lib` 125 通过，1 个既有独立性能实验忽略，`--test account_concurrency_cap_tests` 9 通过。源码与测试文件 SHA-256 均与已测试副本一致。保留两版实验目录和结果，未替换在跑的网关。
+[调度器](../../../crates/scheduler/scheduler-core/src/engine/reserve.rs)在两轮都登记新根会话的待定申请，只对首轮给出优先尝试其他节点的提示。次轮仍可回退，最终授权由 Redis 决定，本地仍执行实时校验，失败仍待归还确认。锁不跨越 Redis 等待。退出或取消按作用域释放提示。该改动没有新增执行位、修改淘汰策略、扩大队列或调整 PG。相同[回归用例](../../../crates/scheduler/scheduler-core/src/engine/tests/seats/shared_match.rs)修后 2 次授权、2 次释放、分配不同节点。离线测试 `cargo test --offline --locked -p scheduler-core --lib` 125 通过，1 个既有独立性能实验忽略，`--test account_concurrency_cap_tests` 9 通过。源码与测试文件 SHA-256 均与已测试副本一致。保留两版实验目录和结果，未替换在跑的网关。
 
 **下一步只需一次独立复验。** 先固定 CLI 历史配置和 AOF 策略，保留原容量及内存线，以相同 30 分钟起测上限和一次 5+10 分钟执行。稳定性不满足不发压，运行触发保护即停发并收齐已发请求。严格要求 7,500 个独立身份、各一次绑定授权和交接、零重叠、零提前失效与持位不足、10 批各 500/500、PG 预留与结算一一可核且无未决。任何一项失败即停止放行。优先补齐 PG 取连接、锁等待、WAL 同步和凭据查找的同窗数据。跨整段 TTL 的 Redis 故障、网关中途崩溃后的请求恢复、多网关故障切换与真实排队仍未在该长压中验证。
 

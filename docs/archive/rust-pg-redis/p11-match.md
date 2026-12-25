@@ -12,9 +12,9 @@
 
 ## 本轮实现
 
-1. [候选预检](../../crates/scheduler/scheduler-core/src/engine/reserve.rs)先看已用席位数，必要时在节点锁下复核当前会话、在线根和保留席位。共享盘普通请求在禁止淘汰的首轮跳过确实需要淘汰的候选，先找同优先级可用位。跳过不消耗 Redis 授权和不同节点的探测预算。同级第二轮仍可按原规则淘汰空闲席位，之后才走低优先级。锁不跨异步调用，最终以 Redis 授权及 Rust 实时复核为准。子会话、临时探测、试算保留原检查。
-2. [版本变化重排](../../crates/scheduler/scheduler-core/src/engine/acquire.rs)在共享授权未能绑定且快照已变时先归还授权，在同一会话门控、原截止时间内立即重读快照并按原权限重新解析一次。图像策略冲突不走该重试。没有加轮询或人为等待，没有把通知当授权。没有改变 PG 预留、释放、扣次去重或 Redis Lua 语义。
-3. [两个回归用例](../../crates/scheduler/scheduler-core/src/engine/tests/seats/shared_match.rs)在旧实现分别得到第 2 次请求累计 3 次授权、配置切换后 `PoolExhausted`，修复后均通过。调度库 122 过、1 忽略，账号并发、准入亲和和分层健康集成测试 9 + 76 + 118 过，合计 325 过。覆盖重复释放、相同请求与尝试复用、重复 commit 和 64 候选预算。未将本地租约幂等外推为数据库故障下恰好一次。
+1. [候选预检](../../../crates/scheduler/scheduler-core/src/engine/reserve.rs)先看已用席位数，必要时在节点锁下复核当前会话、在线根和保留席位。共享盘普通请求在禁止淘汰的首轮跳过确实需要淘汰的候选，先找同优先级可用位。跳过不消耗 Redis 授权和不同节点的探测预算。同级第二轮仍可按原规则淘汰空闲席位，之后才走低优先级。锁不跨异步调用，最终以 Redis 授权及 Rust 实时复核为准。子会话、临时探测、试算保留原检查。
+2. [版本变化重排](../../../crates/scheduler/scheduler-core/src/engine/acquire.rs)在共享授权未能绑定且快照已变时先归还授权，在同一会话门控、原截止时间内立即重读快照并按原权限重新解析一次。图像策略冲突不走该重试。没有加轮询或人为等待，没有把通知当授权。没有改变 PG 预留、释放、扣次去重或 Redis Lua 语义。
+3. [两个回归用例](../../../crates/scheduler/scheduler-core/src/engine/tests/seats/shared_match.rs)在旧实现分别得到第 2 次请求累计 3 次授权、配置切换后 `PoolExhausted`，修复后均通过。调度库 122 过、1 忽略，账号并发、准入亲和和分层健康集成测试 9 + 76 + 118 过，合计 325 过。覆盖重复释放、相同请求与尝试复用、重复 commit 和 64 候选预算。未将本地租约幂等外推为数据库故障下恰好一次。
 
 ## 直接对照
 
@@ -85,5 +85,5 @@ WSL 宿主每 5 秒采样。可用内存连续两次低于 3,500 MiB、单次低
 
 - WSL 主目录 `~/build/vm2api-match-1855`，归档源 `~/build/vm2api-replay-1643/lab/align`。`build/scheduler-only.patch` 仅含本轮五个 Rust 文件。测试版额外的授权插桩单独记录。`build/red.log`、`green.log`、`scheduler-lib.log`、`matching-integration.log` 为离线测试日志。`build/reference-wait.csv` 保留旧组等待区间证据。`alignred`、`alignfix` 为短测，`alignrun`、`alignwarm` 为长流。各 `out` 下保留客户端、上游、双网关、Redis AOF 和 PG 采集记录。证据归档共 330 份校验通过。
 - 使用已安装 Rust 1.98.0，`CARGO_NET_OFFLINE=true`。调度器验证命令为 `cargo test --offline --locked -p scheduler-core --lib` 和 `cargo test --offline --locked -p scheduler-core --test account_concurrency_cap_tests --test admission_affinity_tests --test tier_rank_health_tests`。压力脚本按 `bash scripts/warm-start.sh alignwarm`、`bash scripts/warm-official.sh`、`bash scripts/warm-finish.sh` 顺序执行。已有命名空间不得复跑写操作。
-- 只读复核命令见[验收脚本说明](../../scripts/bench-20k/cli-replay-500/README.md)。在归档的 `align` 下执行 `python3 -B scripts/verify_match.py alignwarm --baseline reference`，首轮替换为 `alignrun`。两者均为 9 项实际已发检查通过，4 项负载条件未通过，退出 1。原采集器把目标 7,500 也写入部分单项检查，缺样时保留这些失败，不误读为已经发生重复扣次。
+- 只读复核命令见[验收脚本说明](../../../scripts/bench-20k/cli-replay-500/README.md)。在归档的 `align` 下执行 `python3 -B scripts/verify_match.py alignwarm --baseline reference`，首轮替换为 `alignrun`。两者均为 9 项实际已发检查通过，4 项负载条件未通过，退出 1。原采集器把目标 7,500 也写入部分单项检查，缺样时保留这些失败，不误读为已经发生重复扣次。
 - 本轮到此停止性能判定。下一次先隔离回放服务的内存生命周期，确认保留旧现场后启动余量满足要求。保持端点、并发、路由、持位和安全阈值，运行一次 5 分钟预热、10 分钟正式、最长 660 秒排空。每分钟必须真实发送 500 条，单独看各分钟内完成量、在途趋势和最终 500/500。再按授权、归还、租约、PG 预留及唯一结算逐条验收。若安全停发、丢失、超售、错误终态或没有可比窗口，停止判定，不据此发布。
