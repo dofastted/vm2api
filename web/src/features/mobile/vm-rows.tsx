@@ -117,27 +117,31 @@ const Row = memo(function Row({
             </span>
           ) : null}
           <StateMark state={state} />
-          <span className='sr-only'>{VM_STATES[state].label}</span>
-          {code ? <b>{code}</b> : null}
-          <span className={code ? 'mail ve-ell' : 'mail own ve-ell'}>
-            {name}
-          </span>
-          <TierBadge vm={vm} />
+          <b className='ve-ell'>{code || name}</b>
           <PlatformMark vm={vm} />
-        </span>
-        <span className='l2'>
-          <span className='why' data-state={state}>
-            {reason ?? '正常'}
+          <span className='st' data-state={state}>
+            {VM_STATES[state].label}
           </span>
           <KernelTag vm={vm} />
         </span>
         <RowQuota vm={vm} now={now} />
+        <span className='l2'>
+          {reason ? (
+            <span className='why' data-state={state}>
+              {reason}
+            </span>
+          ) : null}
+          <span className='who'>
+            {code ? <span className='ve-ell'>{name}</span> : null}
+            <TierBadge vm={vm} />
+          </span>
+        </span>
       </button>
     </div>
   )
 })
 
-/** 手机上的虚拟机列表，一行一台。 */
+/** 手机上的虚拟机列表，一行一台：先是哪台、什么状态、还剩多少额度，原因和账号在下面。 */
 export function MobileVmRows({
   vms,
   showCode,
