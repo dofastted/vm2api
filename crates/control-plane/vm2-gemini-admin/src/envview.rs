@@ -476,6 +476,36 @@ mod tests {
                 }),
                 "gemini_proxy_unavailable",
             ),
+            (
+                "historical capacity/overloaded with last_test gemini_account_suspended",
+                json!({"id": "env-hist-susp", "auth_state": "disabled", "proxy_id": null, "models_discovered": false}),
+                json!({
+                    "schedulable": false,
+                    "health_verdict": {
+                        "gemini": {
+                            "status": "initializing",
+                            "reason": "model_test_pending",
+                            "last_test": { "model": "gemini-4-neon", "http_status": 403, "reason": "gemini_account_suspended" }
+                        }
+                    }
+                }),
+                "permanent_ban",
+            ),
+            (
+                "historical capacity/overloaded with last_test TOS_VIOLATION",
+                json!({"id": "env-hist-tos", "auth_state": "disabled", "proxy_id": null, "models_discovered": false}),
+                json!({
+                    "schedulable": false,
+                    "health_verdict": {
+                        "gemini": {
+                            "status": "initializing",
+                            "reason": "model_test_pending",
+                            "last_test": { "model": "gemini-helium", "http_status": 403, "reason": "TOS_VIOLATION" }
+                        }
+                    }
+                }),
+                "permanent_ban",
+            ),
         ];
 
         for (label, env, live_node, expected) in cases {
@@ -1109,9 +1139,15 @@ pub fn canonical_reason_priority(raw: &str) -> Option<(u8, String)> {
     }
     let lower = trimmed.to_ascii_lowercase();
     match lower.as_str() {
-        "permanent_ban" | "account_banned" | "tos_violation" | "banned" | "accountbanned" => {
-            Some((1, "permanent_ban".to_owned()))
-        }
+        "permanent_ban"
+        | "account_banned"
+        | "tos_violation"
+        | "banned"
+        | "accountbanned"
+        | "gemini_account_suspended"
+        | "account_suspended"
+        | "service_suspended"
+        | "upstream_service_suspended" => Some((1, "permanent_ban".to_owned())),
         "account_ineligible"
         | "gemini_account_ineligible"
         | "check_eligibility"
@@ -1217,6 +1253,19 @@ fn push_health_object_reasons(val: &Value, out: &mut Vec<String>) {
     }
     if let Some(gem) = obj.get("gemini") {
         push_health_object_reasons(gem, out);
+    }
+    if let Some(last_test) = obj.get("last_test").and_then(Value::as_object) {
+        let http_ok = last_test
+            .get("http_status")
+            .and_then(Value::as_i64)
+            .is_some_and(|s| (200..300).contains(&s));
+        if !http_ok {
+            for k in ["reason", "error_code", "code"] {
+                if let Some(s) = last_test.get(k).and_then(Value::as_str) {
+                    out.push(s.to_owned());
+                }
+            }
+        }
     }
     for k in [
         "reason_code",
