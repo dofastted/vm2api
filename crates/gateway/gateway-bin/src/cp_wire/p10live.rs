@@ -568,6 +568,7 @@ fn build_seat_entry(node: &Value, rank: Option<&SeatRank>, default_main_pool: &s
     for field in [
         "online_sessions",
         "held_sessions",
+        "effective_max_concurrency",
         "sticky_overflow",
         "sticky_overflow_usable",
         "sticky_overflow_limit",
@@ -1967,6 +1968,7 @@ mod codex_routing_summary_tests {
                     "active_sessions": 1,
                     "max_sessions": 4,
                     "max_concurrency": 8,
+                    "effective_max_concurrency": 7,
                     "max_subagents_per_session": 3,
                     "sessions": [
                         {
@@ -1987,6 +1989,7 @@ mod codex_routing_summary_tests {
         assert_eq!(p1["subagents_queued"], json!(2));
         assert_eq!(snap["seats"]["vm-1"]["online_sessions"], 1);
         assert_eq!(snap["seats"]["vm-1"]["held_sessions"], 0);
+        assert_eq!(snap["seats"]["vm-1"]["effective_max_concurrency"], 7);
         assert_eq!(p1["subagents_max"], json!(3));
     }
 }

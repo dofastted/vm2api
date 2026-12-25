@@ -719,6 +719,11 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
 
 pub(super) struct DecodedStreamTaskArgs {
     pub(super) history: Option<crate::tool_history::Pending>,
+    /// The response side of `claude-translation`, when the request promised a bilingual
+    /// transcript: each text block's Chinese segment rides a final delta before the block
+    /// ends. `None` keeps the stream untouched.
+    pub(super) reply_injection:
+        Option<std::sync::Arc<dyn crate::prompt_translation::ReplyInjection>>,
     pub(super) stream_inflight: Option<Arc<dyn std::any::Any + Send + Sync>>,
     pub(super) up_stream: UnifiedRawStream,
     pub(super) inflight_guard: UnifiedInflightGuard,
@@ -840,6 +845,7 @@ pub(super) struct CodexGracefulInterrupt {
 struct CodexCancelDrainCtx<'a> {
     up_stream: &'a mut Option<UnifiedRawStream>,
     codex_interrupt: &'a mut Option<CodexGracefulInterrupt>,
+    reply_stream: &'a mut Option<crate::reply_injection::ReplyStream>,
     request_id: &'a str,
     upstream_is_sse: bool,
     framer: &'a mut Utf8SseFrameDecoder,
@@ -1003,6 +1009,7 @@ async fn drain_codex_on_cancel(ctx: CodexCancelDrainCtx<'_>, mut forward_to_down
                 );
                 let out_bytes = encode_stream_events(
                     raw_evs,
+                    ctx.reply_stream.as_mut(),
                     ctx.restorer,
                     ctx.client_output_limiter,
                     ctx.encoder,
@@ -1014,7 +1021,8 @@ async fn drain_codex_on_cancel(ctx: CodexCancelDrainCtx<'_>, mut forward_to_down
                     ctx.id_map,
                     ctx.mask_state,
                     None,
-                );
+                )
+                .await;
                 if forward_to_downstream && !out_bytes.is_empty() {
                     let frozen = out_bytes.freeze();
                     if let Some(tap) = ctx.debug_resp_tap.as_mut() {
@@ -1060,6 +1068,7 @@ async fn drain_codex_on_cancel(ctx: CodexCancelDrainCtx<'_>, mut forward_to_down
                         );
                         let out_bytes = encode_stream_events(
                             tail_evs,
+                            ctx.reply_stream.as_mut(),
                             ctx.restorer,
                             ctx.client_output_limiter,
                             ctx.encoder,
@@ -1071,7 +1080,8 @@ async fn drain_codex_on_cancel(ctx: CodexCancelDrainCtx<'_>, mut forward_to_down
                             ctx.id_map,
                             ctx.mask_state,
                             None,
-                        );
+                        )
+                        .await;
                         if forward_to_downstream && !out_bytes.is_empty() {
                             let frozen = out_bytes.freeze();
                             if let Some(tap) = ctx.debug_resp_tap.as_mut() {
@@ -1101,6 +1111,7 @@ async fn drain_codex_on_cancel(ctx: CodexCancelDrainCtx<'_>, mut forward_to_down
 pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     let DecodedStreamTaskArgs {
         history,
+        reply_injection,
         stream_inflight,
         up_stream,
         inflight_guard,
@@ -1197,6 +1208,11 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         codex_degraded_cell,
     } = args;
     let _stream_inflight = stream_inflight;
+    // The bilingual transcript's response side: created once per stream, so the per-request
+    // attempt budget and the echo block live across the whole answer.
+    let mut reply_stream = reply_injection.map(|reply| {
+        crate::reply_injection::ReplyStream::new(reply, tx.clone(), client_cancel.clone())
+    });
     let mut stream_gemini_lineage_lease = stream_gemini_lineage_lease;
     let mut up_stream = Some(up_stream);
     let mut inflight_guard = inflight_guard;
@@ -1292,6 +1308,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     let mut deferred_stop: Option<FlatStreamEvent> = None;
     let first_bytes = encode_stream_events(
         initial_events,
+        reply_stream.as_mut(),
         &mut restorer,
         &mut client_output_limiter,
         encoder.as_mut(),
@@ -1303,7 +1320,8 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         &id_map,
         &mut mask_state,
         defer_gemini_terminal_stop.then_some(&mut deferred_stop),
-    );
+    )
+    .await;
     let mut limiter_triggered = client_output_limiter
         .as_ref()
         .is_some_and(ClientOutputLimiter::is_triggered);
@@ -1333,6 +1351,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                     CodexCancelDrainCtx {
                         up_stream: &mut up_stream,
                         codex_interrupt: &mut codex_graceful_interrupt,
+                        reply_stream: &mut reply_stream,
                         request_id: ctx_clone.request_id.as_str(),
                         upstream_is_sse,
                         framer: &mut framer,
@@ -1442,10 +1461,15 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         matches!(signal, DecodedReadSignal::ClientCancelled);
                     // The slot is free as soon as the client is gone. Only the final usage is still awaited.
                     let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
+                    // The human is gone: no more reply translation work on this stream.
+                    if let Some(stream) = reply_stream.as_ref() {
+                        stream.cancel();
+                    }
                     drain_codex_on_cancel(
                         CodexCancelDrainCtx {
                             up_stream: &mut up_stream,
                             codex_interrupt: &mut codex_graceful_interrupt,
+                            reply_stream: &mut reply_stream,
                             request_id: ctx_clone.request_id.as_str(),
                             upstream_is_sse,
                             framer: &mut framer,
@@ -1581,6 +1605,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                     }
                     let out_bytes = encode_stream_events(
                         raw_evs,
+                        reply_stream.as_mut(),
                         &mut restorer,
                         &mut client_output_limiter,
                         encoder.as_mut(),
@@ -1592,7 +1617,8 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         &id_map,
                         &mut mask_state,
                         defer_gemini_terminal_stop.then_some(&mut deferred_stop),
-                    );
+                    )
+                    .await;
                     limiter_triggered = client_output_limiter
                         .as_ref()
                         .is_some_and(ClientOutputLimiter::is_triggered);
@@ -1622,6 +1648,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                                     CodexCancelDrainCtx {
                                         up_stream: &mut up_stream,
                                         codex_interrupt: &mut codex_graceful_interrupt,
+                                        reply_stream: &mut reply_stream,
                                         request_id: ctx_clone.request_id.as_str(),
                                         upstream_is_sse,
                                         framer: &mut framer,
@@ -1716,6 +1743,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         if flush_stream_tail(
             &tx,
             Vec::new(),
+            None,
             &mut restorer,
             &mut client_output_limiter,
             encoder.as_mut(),
@@ -1818,6 +1846,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 col.set_usage_iterations(Some(owned));
             }
         }
+        // 末帧可能是唯一的正文或错误；在等待翻译前按上游原始事件记时、归因。
         observe_stream_events_for_log(
             &tail_evs,
             started_at,
@@ -1828,6 +1857,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         if flush_stream_tail(
             &tx,
             tail_evs,
+            reply_stream.as_mut(),
             &mut restorer,
             &mut client_output_limiter,
             encoder.as_mut(),

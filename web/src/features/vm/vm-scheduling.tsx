@@ -13,6 +13,9 @@ import { fmtExpiresAt } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { isCodexVm } from '@/lib/vm-kind'
 import {
+  requestLimit,
+  requestLimitNote,
+  seatStateLabel,
   seatTitle,
   sessionBreakdown,
   vmSessionOccupancy,
@@ -96,11 +99,7 @@ function SeatSessionList({ sessions }: { sessions: Vm['seat_sessions'] }) {
           #{Number(seat.index)}{' '}
           {shortSession(String(seat.session_id || '')) || '—'}
           <span className='ms-1 font-sans'>
-            {seat.state === 'active'
-              ? '在线'
-              : seat.state === 'held'
-                ? '保留中'
-                : '占用'}
+            {seatStateLabel(seat.state)}
             {Number(seat.inflight) > 1 ? ` ×${seat.inflight}` : ''}
             {!seat.parent_session_id &&
             (seat.subagents_max != null ||
@@ -165,7 +164,7 @@ export function VmSchedulingBlock({
   const codex = isCodexVm(vm)
   const inherited = vm.scheduling_inherited
   const inf = conc?.inf ?? (Number(vm.inflight) || 0)
-  const concMax = conc?.max ?? Number(vm.max_concurrency ?? 0)
+  const concMax = conc?.max ?? requestLimit(vm)
   const rpmMax = rpm?.max ?? Number(vm.max_rpm ?? 0)
   const rpmNow = rpm?.n ?? (Number(vm.rpm) || 0)
   const occ = vmSessionOccupancy(vm)
@@ -286,11 +285,14 @@ export function VmSchedulingBlock({
           label='同时请求数'
           value={`${inf}/${concMax || '不限'}`}
           own={vm.concurrency_override}
-          title={
+          title={[
             vm.concurrency_override
               ? `已自定义，套餐默认值 ${inherited?.max_concurrency ?? '—'}`
-              : '跟随套餐默认值'
-          }
+              : '跟随套餐默认值',
+            requestLimitNote(vm),
+          ]
+            .filter(Boolean)
+            .join('；')}
         />
         <Tile
           label='每分钟请求数'
@@ -533,6 +535,8 @@ function KnobRow({
 export function VmSchedulingEditor({ vm }: { vm: Vm }) {
   const qc = useQueryClient()
   const [open, setOpen] = useState(false)
+  // 打开时的设置。保存只提交相对它改过的项，开着期间别处的改动不会被写回旧值。
+  const [base, setBase] = useState(vm)
   const [draft, setDraft] = useState(() => draftOf(vm))
   const codex = isCodexVm(vm)
   const inherited = vm.scheduling_inherited
@@ -570,7 +574,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
       toast.error('至少保留一个工作日')
       return
     }
-    const body = patchOf(vm, draft)
+    const body = patchOf(base, draft)
     if (!Object.keys(body).length) {
       setOpen(false)
       return
@@ -611,6 +615,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
         size='sm'
         className='h-7 shrink-0 cursor-pointer gap-1 px-2.5 text-xs shadow-sm'
         onClick={() => {
+          setBase(vm)
           setDraft(draftOf(vm))
           setOpen(true)
         }}
@@ -728,7 +733,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                 desc={
                   codex
                     ? '同时在飞的 OpenAI 请求数；执行满时按账号池等待或借执行，保留会话绑定。'
-                    : '同一时刻在飞的请求数；满了在本 VM 排队，不切号。'
+                    : '同时执行的请求数。满了以后，新会话去别的账号，老会话按「原账号忙时」的设置处理。内核只开「会话占位上限 + 老会话可超出」个槽，设得更高不会生效。'
                 }
                 inheritedText={
                   inherited ? String(inherited.max_concurrency || '不限') : '—'
@@ -786,7 +791,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
               ) : null}
               <KnobRow
                 label='每分钟请求数上限'
-                desc='每分钟请求数；满了排队等窗口，不切号。'
+                desc='每分钟请求数。满了以后，新会话去别的账号，老会话按「原账号忙时」的设置处理。'
                 inheritedText={
                   inherited ? String(inherited.max_rpm || '不限') : '—'
                 }

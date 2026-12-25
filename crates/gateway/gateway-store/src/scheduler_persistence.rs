@@ -1878,7 +1878,17 @@ impl SchedulerPersistenceStore {
 
         let routing_snap = fleet.routing();
         let routing_strategies = resolve_routing_strategies(&routing_snap.raw);
-        let defaults = vm2_schedcfg::pools::VirtualCfg::from_routing(&routing_snap.raw);
+        // Use the same virtual pool policy during PG startup and control-plane refresh.
+        let virtual_pools = vm2_schedcfg::pools::VirtualCfg::from_routing(&routing_snap.raw)
+            .virtual_pools(vec![], vec![], vec![], vec![])
+            .into_iter()
+            .map(|value| {
+                serde_json::from_value(value).map_err(|e| {
+                    StoreError::Database(format!("invalid virtual pool settings: {e}"))
+                })
+            })
+            .collect::<Result<Vec<PoolConfig>, _>>()?;
+        let mixed_policy = PoolConfig::default();
 
         let mut pools: Vec<PoolConfig> = Vec::with_capacity(pool_rows.len() + 5);
         let mut pools_by_id: HashSet<String> = HashSet::with_capacity(pool_rows.len() + 5);
@@ -1938,6 +1948,11 @@ impl SchedulerPersistenceStore {
                 routing_strategies.idle_first_window_seconds,
             );
             let pool_id = PoolId::from(id.as_str());
+            // No column of its own: a pool of one vendor follows the vendor, a mixed one the defaults.
+            let vendor = virtual_pools
+                .iter()
+                .find(|p| p.main_pool.is_some() && p.main_pool == main_pool)
+                .unwrap_or(&mixed_policy);
             if enabled && pool_role == PoolRole::Downgrade {
                 trusted_downgrade_pool_ids.push(pool_id.clone());
             }
@@ -1977,10 +1992,10 @@ impl SchedulerPersistenceStore {
                     scheduler_proto::default_slot_switch_enqueue_buffer_ms(),
                 sticky_max_waiting: scheduler_proto::default_sticky_max_waiting(),
                 sticky_wait_timeout_ms: scheduler_proto::default_sticky_wait_timeout_ms(),
-                sticky_escape_enabled: scheduler_proto::default_sticky_escape_enabled(),
-                sticky_escape_ttft_ms: scheduler_proto::default_sticky_escape_ttft_ms(),
-                sticky_escape_error_rate: scheduler_proto::default_sticky_escape_error_rate(),
-                sticky_escape_cooldown_ms: scheduler_proto::default_sticky_escape_cooldown_ms(),
+                sticky_escape_enabled: vendor.sticky_escape_enabled,
+                sticky_escape_ttft_ms: vendor.sticky_escape_ttft_ms,
+                sticky_escape_error_rate: vendor.sticky_escape_error_rate,
+                sticky_escape_cooldown_ms: vendor.sticky_escape_cooldown_ms,
                 machine_sticky_enabled,
                 machine_ttl_seconds: raw_m_ttl.clamp(60, 2_592_000) as u64,
                 session_sticky_enabled,
@@ -2019,11 +2034,7 @@ impl SchedulerPersistenceStore {
             .cloned()
             .collect();
 
-        // Use the same virtual pool policy during PG startup and control-plane refresh.
-        let virtual_pools = defaults.virtual_pools(vec![], vec![], vec![], vec![]);
-        for value in virtual_pools {
-            let settings: PoolConfig = serde_json::from_value(value)
-                .map_err(|e| StoreError::Database(format!("invalid virtual pool settings: {e}")))?;
+        for settings in virtual_pools {
             let members = match settings.provider_scope {
                 ProviderScope::Anthropic => claude_members.clone(),
                 ProviderScope::Openai => codex_members.clone(),

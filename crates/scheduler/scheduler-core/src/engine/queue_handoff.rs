@@ -506,10 +506,7 @@ impl SchedulerEngine {
                 let mut inner = queue.inner.lock();
                 inner.pop_next_matching(now, |t| {
                     (free || t.own_continuing_node.as_ref() == Some(&node.node_key))
-                        && t.only_node
-                            .as_ref()
-                            .is_none_or(|only| *only == node.node_key)
-                        && admission::request_matches_static_node(pool, member, node, &t.req)
+                        && t.accepts(pool, member, node)
                 })
             };
 

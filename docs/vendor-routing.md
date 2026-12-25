@@ -4,7 +4,7 @@
 
 以下路径相对 `vendors.anthropic`、`vendors.openai`、`vendors.google`。A、O、G 分别表示这三家。`_ms` 单位毫秒，`_seconds` 单位秒，计数和时长为整数，开关为布尔。默认按安装模板，首次加载旧文件按实际值固化，含旧文件缺项时 Rust 的缺省值。厂牌已有专用的完整设置对象保留原路径，复用既有校验和宿主协议，避免两套可写副本。
 
-付费 API 按渠道出站协议选 A（Anthropic）、O（OpenAI Chat / Responses）或 G（Gemini）。混合默认池 Virtual Legacy API 和 Virtual Legacy All 在请求时按目标模型厂牌选择默认策略，绑定渠道以渠道厂牌为准。混合分组池保留迁移时的策略，单厂牌分组池继承所属厂牌。
+付费 API 按渠道出站协议选 A（Anthropic）、O（OpenAI Chat / Responses）或 G（Gemini）。混合默认池 Virtual Legacy API 和 Virtual Legacy All 在请求时按目标模型厂牌选择默认策略，绑定渠道以渠道厂牌为准。混合分组池保留迁移时的策略，单厂牌分组池继承所属厂牌。四个 `sticky_escape_*` 在分组池里没有单独设置：单厂牌池用所属厂牌的值，混合池用安装默认。
 
 `routing_version` 是网关运行时快照的整数版本。`vendors` 取自已加载快照，加载失败时 `applied=false`，返回上次已加载的值和版本，无法读取快照时两者为 null。`applied` 为布尔值。Google 宿主需要同步时检查 `gemini_sync.ok`，false 表示宿主未完全应用，此时 `applied=false`，`vendors` 仍表示网关值。`gemini_sync=null` 表示本次无需同步。
 

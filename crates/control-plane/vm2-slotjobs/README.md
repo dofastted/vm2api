@@ -40,7 +40,7 @@ Node 把这些循环全放在一个主线程上跑（`setInterval` + running 标
 | 端口（`world.rs` / 各模块） | 由谁实现 | 说明 |
 |---|---|---|
 | `SlotRecords` | vm2-slot 注册表 + `SlotExecutor` + `PgVmMirror` | `list()` 必须是内存快照（不要每次解析 vms/*.json）；`run_serial` = `exec.run`，排他作业中返回 false；`pending_deletes` = `PgVmMirror::pending_deletes()` |
-| `KernelPort` | 内核 socket 客户端（D3） | `health` 800 ms / 节点槽 8 s；`ensure` = `ensureRustKernel`；`slot_mismatch` 可改写 kernel.json |
+| `KernelPort` | 内核 socket 客户端（D3） | `health` 800 ms / 节点槽 8 s；`ensure` = `ensureRustKernel`；`slot_mismatch` 只比较，返回设置要的槽数；kernel.json 由 `ensure` / `restart` 写 |
 | `ContainerPort` / `CgroupPort` / `RestartPolicyPort` | vm2-slot `docker_engine`（本机）/ S10（节点） | `observe` 1.5 s 上限，任何失败都是 `Unknown`；`inspect` 守护进程不可达返回 Err |
 | `BootPort` | `SlotLifecycle::power_on(id, StartBy::Auto, false)`（Node 的 `powerOnSlot` 不加槽锁；建议经 `exec.run` 排队，免得和人工开关机并发） | 出口只经 `ExitPort::boot(BootKind::Revive)`：保持或拒绝（`proxy_unavailable`），绝不换绑 |
 | `reaper::StopPort` | `SlotRuntime::stop`（已在槽队列里，不能再提交 `SlotCmd::Stop`） | 停机失败不改 status |

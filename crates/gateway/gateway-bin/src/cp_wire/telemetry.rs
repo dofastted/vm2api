@@ -438,7 +438,7 @@ fn kernel_slots(vm: &Value, routing: &Value, health: &Value) -> Option<Value> {
         &vm2_slot::env::SlotEnv::from_process(),
         resolve_kernel_dataplane(&vm, &routing) == Some("crag"),
     );
-    let running = super::inference::running_kernel_slots(health).unwrap_or(planned);
+    let running = vm2_slotjobs::health::running_slots(Some(health)).unwrap_or(planned);
     Some(serde_json::json!({ "running": running as u32, "planned": planned as u32 }))
 }
 
@@ -456,13 +456,6 @@ impl vm2_slotjobs::misc::PoolHealthPort for PoolHealth {
             }
             let ttl = self.ttl();
             let dp = (self.data_path)(&v);
-            // `getWorkerHealth`: a fresh cached answer (same path, < ttl) is not re-probed.
-            let now = (self.now)();
-            if let Some(c) = self.cache.health.lock().get(&id) {
-                if c.data_path == dp && now - c.at_ms < ttl {
-                    return;
-                }
-            }
             let timeout = if dp == DataPath::Direct {
                 DIRECT_HEALTH_TIMEOUT_MS
             } else {
@@ -742,6 +735,36 @@ mod health_probe_update_tests {
     }
 
     #[test]
+    fn the_request_limit_is_what_the_kernel_reports_or_its_slots() {
+        let limit = |health: Value| {
+            health_probe_update("claude_vm:vm1", DataPath::Direct, &health)["runtime_max_concurrency"]
+                .clone()
+        };
+        // kin-kernel runs one request per slot and reports no limit of its own.
+        assert_eq!(
+            limit(json!({"ok":true,"ready_slots":2,"memory":{"native_host":{"slots":3}}})),
+            json!(3)
+        );
+        // CRAG lowers its own limit under memory pressure.
+        assert_eq!(
+            limit(
+                json!({"ok":true,"ready_slots":2,"runnable_capacity":3,"effective_max_builders":1})
+            ),
+            json!(1)
+        );
+        // CRAG before 6.0.3 has no such limit, only how many requests it can run now.
+        assert_eq!(
+            limit(json!({"ok":true,"ready_slots":2,"capacity":4,"runnable_capacity":3})),
+            json!(3)
+        );
+        // The CLI is restarting: its slots are not known.
+        assert_eq!(
+            limit(json!({"ok":true,"ready_slots":0,"memory":{"ready_slots":0}})),
+            Value::Null
+        );
+    }
+
+    #[test]
     fn pure_capacity_exhaustion_is_not_kernel_busy_but_is_reported_as_ready_slots() {
         // Full kernel: healthy, not recovering, cli process alive, zero free slots.
         let kept = json!({
@@ -961,6 +984,43 @@ mod health_probe_update_tests {
                 "{record}"
             );
         }
+    }
+
+    /// An answer arrives a little after the tick that asked for it, so at the next tick it is not
+    /// yet one whole interval old.
+    #[tokio::test]
+    async fn every_maintenance_tick_probes_the_kernel() {
+        use vm2_slotjobs::misc::PoolHealthPort;
+        let clock = Arc::new(Mutex::new(0.0_f64));
+        let probes = Arc::new(Mutex::new(Vec::new()));
+        let pool = PoolHealth {
+            cache: Arc::new(WorkerHealthCache::default()),
+            probe: {
+                let (clock, probes) = (Arc::clone(&clock), Arc::clone(&probes));
+                Arc::new(move |_vm: Value, _timeout: u64| {
+                    probes.lock().push(*clock.lock());
+                    *clock.lock() += 20.0;
+                    Box::pin(async { json!({"ok": true}) })
+                })
+            },
+            data_path: Arc::new(|_: &Value| DataPath::Local),
+            routing: Arc::new(|| json!({})),
+            now: {
+                let clock = Arc::clone(&clock);
+                Arc::new(move || *clock.lock())
+            },
+            on_answer: Arc::new(|_| {}),
+        };
+        let vm = match vm2_slot::json_bridge::from_serde(&json!({"id": "vm1"})) {
+            JsValue::Object(o) => o,
+            _ => unreachable!(),
+        };
+        let ticks = [0.0, 5_000.0, 10_000.0];
+        for tick in ticks {
+            *clock.lock() = tick;
+            pool.refresh(&vm).await;
+        }
+        assert_eq!(*probes.lock(), ticks);
     }
 
     /// vm2api#4806 re-review: the gate is the running worker's fresh answer only. A missed probe

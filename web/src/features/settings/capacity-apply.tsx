@@ -2,7 +2,11 @@ import { useEffect } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { routingQueryOptions, updatePanelRouting } from './queries'
+import {
+  ACCOUNT_KEYS,
+  routingQueryOptions,
+  updatePanelRouting,
+} from './queries'
 import { SCOPE_LABELS, type VendorId } from './registry'
 import {
   capacityTable,
@@ -77,13 +81,9 @@ export function CapacityApply({
     },
     onSettled: () =>
       Promise.all(
-        [
-          ['panel', 'vms'],
-          ['panel', 'vm'],
-          ['panel', 'gemini-environments'],
-          ['panel', 'gemini-stats'],
-          routingQueryOptions().queryKey,
-        ].map((queryKey) => qc.invalidateQueries({ queryKey }))
+        [...ACCOUNT_KEYS, routingQueryOptions().queryKey].map((queryKey) =>
+          qc.invalidateQueries({ queryKey })
+        )
       ),
   })
   const label = SCOPE_LABELS[vendor]

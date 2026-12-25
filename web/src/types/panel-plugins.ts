@@ -108,6 +108,16 @@ export type ClaudeTranslationMode = 'zh-en' | 'en-zh' | 's2t' | 't2s'
 export type ClaudeTranslationStats = {
   /** Current turns rewritten. */
   translated: number
+  /** Reply blocks translated back (the bilingual transcript's response side). */
+  replies?: number
+  /** Reply blocks passed through untranslated (failure, timeout or budget exhausted). */
+  reply_fallbacks?: number
+  /** Requests whose history carried verifiable segments and was projected. */
+  projected?: number
+  /** Token/cost counters of the reply side. */
+  reply_input_tokens?: number
+  reply_output_tokens?: number
+  reply_cost?: number
   /** Translation failed and the original text was sent on. */
   degraded: number
   /** Translation failed and the request was rejected (`on_failure: 'reject'`). */
@@ -156,6 +166,10 @@ export type ClaudeTranslationConfig = {
   timeout_ms: number
   adaptive_prompt: boolean
   split_prompt: boolean
+  /** Also translate Claude's replies back (the bilingual transcript's response side). */
+  translate_replies: boolean
+  /** With a script-only mode, first translate the English reply into Simplified Chinese. */
+  english_fallback: boolean
   prompt_window_ms: number
   reply_reserve_ms: number
   max_retries: number
