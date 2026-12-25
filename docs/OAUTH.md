@@ -48,7 +48,7 @@ commitImportedOauth → 仅完整 OAuth 运行模式排队官方 Claude Code 初
 
 | 跳 | 请求 |
 |---|---|
-| browser | 独立静态 Go `kin-oauth-auth`（`req` + `ImpersonateChrome` + 禁 CookieJar）：`GET /api/organizations` → `POST /v1/oauth/{org}/authorize`，返回 `code#state`。Setup Token 若缺少 attestation，可通过 `routing.oauth.captcha_solver` 调用 YesCaptcha 兼容服务并重试一次；普通 OAuth 和其它错误不解码。 |
+| browser | 独立静态 Go `kin-oauth-auth`（预编译载荷，源码不在本仓库；`req` + `ImpersonateChrome` + 禁 CookieJar）：`GET /api/organizations` → `POST /v1/oauth/{org}/authorize`，返回 `code#state`。Setup Token 若缺少 attestation，可通过 `routing.oauth.captcha_solver` 调用 YesCaptcha 兼容服务并重试一次；普通 OAuth 和其它错误不解码。 |
 | token | `POST /v1/oauth/token`，`axios/1.15.2`，只带 `content-type`。抓包 body 无 `expires_in`、无 Chrome 头；mint 仍可显式带一年期 |
 | 1 | `GET /api/oauth/profile`，UA `claude-code/2.1.321`，`cache-control: no-cache` |
 | 2 | `POST /api/eval/sdk-zAZezfDKGoZuXXKe`，`sdkCachePartition=served-to-bearer:<uuid>`，尚无套餐字段 |

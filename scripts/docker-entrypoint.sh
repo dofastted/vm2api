@@ -117,12 +117,12 @@ else:
 sync_crag_protocol_spec
 
 # ARM64 主机的 amd64 兼容组件依赖宿主 qemu-x86_64 binfmt handler。
-# 静态 amd64 kin-worker 无参数时以 2 退出；shell 返回 126/127 表示无法执行 x86 程序。
+# 静态 amd64 kin-proxy --version 正常以 0 退出；shell 返回 126/127 表示无法执行 x86 程序。
 # 只提示不阻塞：面板仍要能打开。
-X86_PROBE="${KIN_X86_PROBE_BIN:-/opt/vm2api/cluster-bin-amd64/kin-worker}"
+X86_PROBE="${KIN_X86_PROBE_BIN:-/opt/vm2api/cluster-bin-amd64/kin-proxy}"
 if [ "$(uname -m)" = aarch64 ] && [ -f "$X86_PROBE" ]; then
   probe_rc=0
-  "$X86_PROBE" >/dev/null 2>&1 || probe_rc=$?
+  "$X86_PROBE" --version >/dev/null 2>&1 || probe_rc=$?
   if [ "$probe_rc" -eq 126 ] || [ "$probe_rc" -eq 127 ]; then
     echo "vm2api: 宿主缺少 qemu-x86_64 binfmt handler，amd64 slot 将无法启动。" >&2
     echo "vm2api: 在宿主执行 python3 deploy/prepare-arm64.py（详见 docs/ARM64.md）。" >&2
@@ -153,8 +153,6 @@ sync_shared() {
   ensure_bin kin-kernel
   ensure_bin kin-proxy
   ensure_bin kin-egress
-  ensure_bin kin-slot-gate
-  ensure_bin kin-worker
   ensure_bin kin-gateway
   ensure_bin kin-codex-kernel
   ensure_bin kin-oauth-auth

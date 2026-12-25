@@ -199,18 +199,9 @@ impl BootHost for HostBoot {
             } else {
                 self.0.project_root.join("bin").join("kin-oauth-auth")
             };
-            let worker_env = self.0.env.trimmed("KIN_WORKER_BIN");
-            let worker_bin = if !worker_env.is_empty() {
-                PathBuf::from(worker_env)
-            } else {
-                self.0.project_root.join("bin").join("kin-worker")
-            };
             let _ = vm2_crag::shared_store::sync_shared_store_guest_bins(
                 store_dir,
-                &[
-                    ("kin-oauth-auth", oauth_bin.as_path()),
-                    ("kin-worker", worker_bin.as_path()),
-                ],
+                &[("kin-oauth-auth", oauth_bin.as_path())],
             );
         }
         Ok(())
