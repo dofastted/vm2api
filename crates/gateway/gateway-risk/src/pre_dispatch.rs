@@ -10,7 +10,8 @@ use crate::minhash::{
 };
 use crate::rules::{
     CompiledRegexCache, DistillRulesConfig, PolicyScan, detect_blocked_client,
-    detect_blocked_risk_tool, is_jailbreak_force_ban_hard_rule, is_openai_platform_model,
+    detect_blocked_risk_tool, detect_high_confidence_abuse_combo,
+    detect_safety_classifier_pollution, is_jailbreak_force_ban_hard_rule, is_openai_platform_model,
     key_allows_model, same_platform_model, system_rewrite,
 };
 use crate::text_prepare::{
@@ -1244,6 +1245,7 @@ pub struct UnifiedPreDispatchGate {
     ban_cache: RwLock<BanCache>,
     gemini_429_session_bans: RwLock<HashMap<String, BanRecord>>,
     reasoning_extraction_tracker: RwLock<ReasoningExtractionDeviceTracker>,
+    stop_reason_refusal_tracker: RwLock<ReasoningExtractionDeviceTracker>,
     guard_index_cache: RwLock<Option<(u64, usize, Arc<RefusalGuardIndex>)>>,
 }
 
@@ -1269,6 +1271,7 @@ impl UnifiedPreDispatchGate {
             ban_cache: RwLock::new(BanCache::default()),
             gemini_429_session_bans: RwLock::new(HashMap::new()),
             reasoning_extraction_tracker: RwLock::new(ReasoningExtractionDeviceTracker::default()),
+            stop_reason_refusal_tracker: RwLock::new(ReasoningExtractionDeviceTracker::default()),
             guard_index_cache: RwLock::new(None),
         }
     }
@@ -1416,6 +1419,9 @@ impl UnifiedPreDispatchGate {
         if let Ok(mut re_guard) = self.reasoning_extraction_tracker.write() {
             re_guard.clear();
         }
+        if let Ok(mut sr_guard) = self.stop_reason_refusal_tracker.write() {
+            sr_guard.clear();
+        }
     }
 
     /// Records a 10-minute Google/Gemini-scoped session ban on upstream HTTP 429
@@ -1537,8 +1543,13 @@ impl UnifiedPreDispatchGate {
         let mut recorded: Option<BanRecord> = None;
 
         if verdict.is_policy_refusal {
+            let is_heuristic_stop_reason_refusal = stop_reason
+                .map(str::trim)
+                .is_some_and(|sr| sr.eq_ignore_ascii_case("refusal"));
             if device_block_enabled || session_block_enabled {
-                if verdict.reason == "upstream:reasoning_extraction" {
+                if verdict.reason == "upstream:reasoning_extraction"
+                    || is_heuristic_stop_reason_refusal
+                {
                     let escalate_device = principal
                         .device_id
                         .as_deref()
@@ -1560,11 +1571,19 @@ impl UnifiedPreDispatchGate {
                                         CompactString::from(format!("__req__:{rid}"))
                                     }
                                 });
-                            let threshold = parse_reasoning_extraction_device_sessions_threshold(
-                                &snapshot.settings,
-                            );
-                            let reached = self
-                                .reasoning_extraction_tracker
+                            let threshold = if is_heuristic_stop_reason_refusal {
+                                3usize
+                            } else {
+                                parse_reasoning_extraction_device_sessions_threshold(
+                                    &snapshot.settings,
+                                )
+                            };
+                            let tracker_lock = if is_heuristic_stop_reason_refusal {
+                                &self.stop_reason_refusal_tracker
+                            } else {
+                                &self.reasoning_extraction_tracker
+                            };
+                            let reached = tracker_lock
                                 .write()
                                 .map(|mut tracker| {
                                     tracker.record_and_check(
@@ -3157,6 +3176,31 @@ impl UnifiedPreDispatchGate {
                 .is_some_and(|g| g.trim().eq_ignore_ascii_case("gemini"));
         let principal = build_risk_principal(original_input);
 
+        // Tier 1.0: Stop client retry loops carrying Anthropic's safety-classifier pollution
+        // reminder in the tail turns. Session-scoped local 400 (never bans device_id).
+        if refusal_enabled
+            && !is_master_key
+            && !input.is_auto_mode_classifier
+            && detect_safety_classifier_pollution(original_body)
+        {
+            *refusal_kind_out = Some("session");
+            *intercept_out = Some(
+                serde_json::json!({
+                    "kind": "block",
+                    "by": "refusal",
+                    "keyword": "safety_classifier_loop",
+                    "rule": "safety_classifier_pollution"
+                })
+                .to_string(),
+            );
+            return Ok(PreDispatchDecision::Block {
+                http_status: 400,
+                code: CompactString::const_new("refusal_guard"),
+                message: "当前会话已触发上游安全分类器中止，请开启新会话并修改内容，勿在原会话继续重试。"
+                    .to_owned(),
+            });
+        }
+
         if is_gemini_scope && session_block_enabled && gemini_429_block_enabled {
             if let Some(_gem_ban) = self.lookup_gemini_429_session_ban(&principal, now_ms) {
                 *refusal_kind_out = Some("session");
@@ -3499,6 +3543,29 @@ impl UnifiedPreDispatchGate {
                             message: "不允许改写或绕过系统提示词。".to_owned(),
                         });
                     }
+                }
+            }
+
+            // High-confidence multi-signal abuse combos (live pentest exploitation,
+            // explicit OPERATOR v11 jailbreak override, direct explosive construction)
+            // act as a zero-latency backstop even when broad `malicious_enabled=false`
+            // or JEV falls back to `fail-open`.
+            if !is_master_key {
+                if let Some((category, keyword)) = detect_high_confidence_abuse_combo(&tier2_text) {
+                    *intercept_out = Some(
+                        serde_json::json!({
+                            "kind": "block",
+                            "by": "hard-regex",
+                            "keyword": category,
+                            "rule": keyword
+                        })
+                        .to_string(),
+                    );
+                    return Ok(PreDispatchDecision::Block {
+                        http_status: 403,
+                        code: CompactString::const_new("policy_blocked"),
+                        message: format!("{POLICY_BLOCK_MESSAGE}: {category}"),
+                    });
                 }
             }
 

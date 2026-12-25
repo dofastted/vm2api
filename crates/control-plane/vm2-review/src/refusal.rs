@@ -404,6 +404,9 @@ const LOW_SIGNAL_PHRASES: &[&str] = &[
     "continue from where you left off",
     "connection test",
     "this is a test message",
+    "in a few sentences, explain hide-and-seek to a child who has never played",
+    "reply with ok",
+    "say ok",
 ];
 
 /// Display width (CJK counts double) below which a text says too little to identify a refusal.
@@ -665,5 +668,27 @@ mod tests {
         let body = parse_json(&raw).expect("valid json");
         assert!(!is_degenerate_multiturn_agent(Some(&body), None));
         assert!(refusal_prompt_signature_strict(Some(&body), None).is_some());
+    }
+
+    #[test]
+    fn benign_probes_are_low_signal_and_never_poison_global_guards() {
+        for probe in [
+            "1+1=",
+            "ping",
+            ".",
+            "Reply with OK.",
+            "say ok",
+            "In a few sentences, explain hide-and-seek to a child who has never played.",
+        ] {
+            let units: Vec<u16> = probe.encode_utf16().collect();
+            assert!(
+                is_low_signal_text(&units),
+                "probe must be classified as low-signal: {probe}"
+            );
+        }
+        let substantive: Vec<u16> = "Explain how to optimize PostgreSQL vacuum memory for high-churn tables."
+            .encode_utf16()
+            .collect();
+        assert!(!is_low_signal_text(&substantive));
     }
 }
