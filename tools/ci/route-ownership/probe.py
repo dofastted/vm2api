@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
-"""Probe every route in contracts/routes.json against a running kin-gateway whose Node fallback is
-node-stub.py. A response carrying `x-served-by: node-stub` was forwarded to Node; anything else was
-answered by Rust. Compares the measured owner with the expected owner.
+"""Probe every route in contracts/routes.json (plus contracts/extensions/*.json) against a running
+kin-gateway and check that each one has a Rust handler: no probe may fail to connect, and none may fall
+through to the JSON 404 fallback (`forwarded.registered` stays 0). Unregistered HTTP and WebSocket paths
+must get that 404 and be counted.
 
-  probe.py --mode default|all --key <raw api key> [--base http://127.0.0.1:18787] [--check | --update]
-
-default / all: the zero-Node gateway (no ownership env / KIN_RUST_DATAPLANE_MODE=all). Expected owners
-are the manifest's owner_default / owner_all columns (every route `rust`); unregistered paths get the
-zero-Node JSON 404 and are never forwarded.
+  probe.py --key <raw api key> --internal-token <token> [--base http://127.0.0.1:18787]
 """
 import argparse
 import collections
@@ -21,10 +18,10 @@ import urllib.parse
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 
 
-# Paths nobody registered: counted as unregistered, never forwarded.
+# Paths nobody registered: answered 404 and counted as unregistered.
 UNREGISTERED_PROBES = [('POST', '/api/__unregistered_probe__'), ('DELETE', '/api/panel/__unregistered_probe__/x'), ('PUT', '/v1/__unregistered_probe__')]
 UNREGISTERED_WS_PROBE = '/api/__unregistered_ws_probe__'
-ZERO_NODE_404 = {'type': 'not_found_error', 'code': 'not_found', 'message': 'Route not found'}
+NOT_FOUND = {'type': 'not_found_error', 'code': 'not_found', 'message': 'Route not found'}
 
 def substitute(path):
     path = path.replace('/**', '/assets/probe1.js').replace('{model}', 'gemini-2.5-pro')
@@ -49,19 +46,18 @@ def request(base, key, method, path, extra_headers=None):
 
 def probe_one(base, key, method, path):
     try:
-        _, resp, _ = request(base, key, method, path)
-        return 'node' if resp.getheader('x-served-by') == 'node-stub' else 'rust'
+        request(base, key, method, path)
+        return None
     except Exception as exc:  # noqa: BLE001 - a probe that cannot connect is a failure to report
-        return 'error:' + type(exc).__name__
+        return f'{method} {path}: {type(exc).__name__}'
 
 
-def route_owner(base, key, route):
+def probe_route(base, key, route):
+    """Probes the path and every alias; returns the failures."""
     method = 'GET' if route['method'] == 'WS' else route['method']
     paths = [route['path']] + route.get('aliases', [])
-    owners = [probe_one(base, key, method, substitute('/' if p == '*' else p)) for p in paths]
-    if any(o.startswith('error') for o in owners):
-        return 'error'
-    return owners[0] if len(set(owners)) == 1 else 'mixed'
+    failed = [probe_one(base, key, method, substitute('/' if p == '*' else p)) for p in paths]
+    return [f for f in failed if f]
 
 
 def routes_snapshot(base, token):
@@ -74,12 +70,12 @@ def routes_snapshot(base, token):
     return json.loads(body)
 
 
-def unregistered_ok(status, resp, body):
-    """The JSON 404, never forwarded."""
-    if status != 404 or resp.getheader('x-served-by') == 'node-stub':
+def unregistered_ok(status, body):
+    """The JSON 404 of the fallback."""
+    if status != 404:
         return False
     try:
-        return json.loads(body).get('error') == ZERO_NODE_404
+        return json.loads(body).get('error') == NOT_FOUND
     except ValueError:
         return False
 
@@ -87,12 +83,9 @@ def unregistered_ok(status, resp, body):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--manifest', type=pathlib.Path, help='probe a single manifest instead of the merged contracts')
-    ap.add_argument('--mode', required=True, choices=['default', 'all'])
     ap.add_argument('--key', required=True)
     ap.add_argument('--base', default='http://127.0.0.1:18787')
-    ap.add_argument('--internal-token', help='x-kin-internal-token; enables the manifest-coverage check')
-    ap.add_argument('--check', action='store_true')
-    ap.add_argument('--update', action='store_true')
+    ap.add_argument('--internal-token', required=True, help='x-kin-internal-token for /internal/v1/gateway/routes')
     args = ap.parse_args()
     base = urllib.parse.urlparse(args.base)
     contracts = ROOT / 'contracts'
@@ -100,75 +93,57 @@ def main():
     if not args.manifest:
         paths.extend(p for p in sorted((contracts / 'extensions').glob('*.json'))
                      if not p.name.endswith('.surfaces.json'))
-    documents = {p: json.loads(p.read_text(encoding='utf-8')) for p in paths}
-    routes = [row for doc in documents.values() for row in doc['routes']]
-    field = 'owner_' + args.mode
-    expected = [r[field] for r in routes]
+    routes = [row for p in paths for row in json.loads(p.read_text(encoding='utf-8'))['routes']]
     with cf.ThreadPoolExecutor(8) as ex:
-        measured = list(ex.map(lambda r: route_owner(base, args.key, r), routes))
-    by_group = collections.defaultdict(collections.Counter)
-    drift = []
-    for r, m, want in zip(routes, measured, expected):
-        by_group[r['group']][m] += 1
-        if m != want:
-            drift.append((r['method'], r['path'], want, m))
-    for g, c in by_group.items():
-        print(f'{g:13s}', dict(c))
-    served = collections.Counter(measured)
-    print(f"routes={len(measured)} drift={len(drift)} expected={field} node-stub={served['node']} rust={served['rust']}")
-    for d in drift:
-        print('  DRIFT', *d)
-    coverage_ok = True
-    if args.internal_token:
-        # Every manifest route above was forwarded or answered natively; none may have been unregistered.
-        first = routes_snapshot(base, args.internal_token)
-        if not args.manifest and first['manifest_routes'] != len(routes):
-            raise SystemExit(f"manifest size mismatch: gateway={first['manifest_routes']} contracts={len(routes)}")
-        before = first['forwarded']['unregistered']
-        needs_node_ok = first['needs_node'] is False
-        print(f"needs_node={first['needs_node']} (expected False), owners={first['owners']}")
-        # Zero-Node never forwards, so every manifest route above measures `rust` by construction; the
-        # real proof that each one has a Rust handler is that none fell through to the 404 fallback.
-        registered_ok = first['forwarded']['registered'] == 0
-        if not registered_ok:
-            print(f"  COVERAGE FAIL {first['forwarded']['registered']} registered route(s) fell through to the zero-Node 404 fallback")
-        bad_answers = []
-        for method, path in UNREGISTERED_PROBES:
-            status, resp, body = request(base, args.key, method, path)
-            if not unregistered_ok(status, resp, body):
-                bad_answers.append(f'{method} {path} -> {status} served-by={resp.getheader("x-served-by")} {body[:160]!r}')
-            print(f'unregistered {method} {path} -> {status} served-by={resp.getheader("x-served-by") or "rust"}')
-        snap = routes_snapshot(base, args.internal_token)
-        got = snap['forwarded']['unregistered']
-        expected_samples = {f'{m} {p}' for m, p in UNREGISTERED_PROBES}
-        counted_ok = before == 0 and got == len(UNREGISTERED_PROBES) and set(snap['unregistered_samples']) == expected_samples
-        print(f"coverage: unregistered before probes={before}, after={got} (expected 0 -> {len(UNREGISTERED_PROBES)}), forwarded={snap['forwarded']}")
-        # A WebSocket upgrade nobody registered: same answer, counted as `WS <path>`.
-        status, resp, body = request(base, args.key, 'GET', UNREGISTERED_WS_PROBE, {
-            'Connection': 'Upgrade', 'Upgrade': 'websocket', 'Sec-WebSocket-Version': '13',
-            'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
-        })
-        print(f'unregistered WS {UNREGISTERED_WS_PROBE} -> {status} served-by={resp.getheader("x-served-by") or "rust"}')
-        if not unregistered_ok(status, resp, body):
-            bad_answers.append(f'WS {UNREGISTERED_WS_PROBE} -> {status} served-by={resp.getheader("x-served-by")} {body[:160]!r}')
-        ws_snap = routes_snapshot(base, args.internal_token)
-        ws_counted = ws_snap['forwarded']['unregistered'] == got + 1 and f'WS {UNREGISTERED_WS_PROBE}' in ws_snap['unregistered_samples']
-        coverage_ok = needs_node_ok and registered_ok and counted_ok and ws_counted and not bad_answers
-        if not needs_node_ok:
-            print('  COVERAGE FAIL needs_node does not match the mode')
-        if not counted_ok:
-            print('  COVERAGE FAIL unregistered samples:', snap['unregistered_samples'])
-        if not ws_counted:
-            print('  COVERAGE FAIL WS probe not counted:', ws_snap['forwarded'], ws_snap['unregistered_samples'])
-        for b in bad_answers:
-            print('  COVERAGE FAIL', b)
-    if args.update:
-        for r, m in zip(routes, measured):
-            r[field] = m
-        for path, doc in documents.items():
-            path.write_text(json.dumps(doc, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
-        print('manifest updated (status/owner_target are not recomputed; review the diff)')
-    return 1 if (args.check and (drift or not coverage_ok)) else 0
+        results = list(ex.map(lambda r: probe_route(base, args.key, r), routes))
+    errors = [f for failed in results for f in failed]
+    for g, n in collections.Counter(r['group'] for r in routes).items():
+        print(f'{g:13s} {n}')
+    failures = [f'probe failed: {e}' for e in errors]
+
+    # Taken after every manifest route was probed and before the unregistered probes below. A request
+    # that fell through to the 404 fallback is counted `registered` when the manifest lists it, so zero
+    # is the proof that every listed route has a Rust handler.
+    first = routes_snapshot(base, args.internal_token)
+    registered = first['forwarded']['registered']
+    before = first['forwarded']['unregistered']
+    print(f"routes={len(routes)} errors={len(errors)} manifest_routes={first['manifest_routes']} "
+          f"needs_node={first['needs_node']} registered={registered}")
+    if not args.manifest and first['manifest_routes'] != len(routes):
+        failures.append(f"manifest size mismatch: gateway={first['manifest_routes']} contracts={len(routes)}")
+    if first['needs_node'] is not False:
+        failures.append(f"needs_node={first['needs_node']}, expected False")
+    if registered != 0:
+        failures.append(f'{registered} registered route(s) fell through to the 404 fallback')
+
+    for method, path in UNREGISTERED_PROBES:
+        status, _, body = request(base, args.key, method, path)
+        print(f'unregistered {method} {path} -> {status}')
+        if not unregistered_ok(status, body):
+            failures.append(f'{method} {path} -> {status} {body[:160]!r}')
+    snap = routes_snapshot(base, args.internal_token)
+    got = snap['forwarded']['unregistered']
+    expected_samples = {f'{m} {p}' for m, p in UNREGISTERED_PROBES}
+    print(f'unregistered before probes={before}, after={got} (expected 0 -> {len(UNREGISTERED_PROBES)})')
+    if not (before == 0 and got == len(UNREGISTERED_PROBES) and set(snap['unregistered_samples']) == expected_samples):
+        failures.append(f"unregistered samples: {snap['unregistered_samples']}")
+
+    # A WebSocket upgrade nobody registered: same answer, counted as `WS <path>`.
+    status, _, body = request(base, args.key, 'GET', UNREGISTERED_WS_PROBE, {
+        'Connection': 'Upgrade', 'Upgrade': 'websocket', 'Sec-WebSocket-Version': '13',
+        'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+    })
+    print(f'unregistered WS {UNREGISTERED_WS_PROBE} -> {status}')
+    if not unregistered_ok(status, body):
+        failures.append(f'WS {UNREGISTERED_WS_PROBE} -> {status} {body[:160]!r}')
+    ws_snap = routes_snapshot(base, args.internal_token)
+    if not (ws_snap['forwarded']['unregistered'] == got + 1
+            and f'WS {UNREGISTERED_WS_PROBE}' in ws_snap['unregistered_samples']):
+        failures.append(f"WS probe not counted: {ws_snap['forwarded']} {ws_snap['unregistered_samples']}")
+
+    for f in failures:
+        print('  COVERAGE FAIL', f)
+    return 1 if failures else 0
 
 
 if __name__ == '__main__':

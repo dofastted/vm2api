@@ -1,41 +1,33 @@
 #!/usr/bin/env node
 /**
- * Business-surface registry check and migration freeze guard.
+ * Business-surface registry check.
  *
- *   node tools/ci/check-surfaces.mjs
- *   node tools/ci/check-surfaces.mjs --changed-files a.mjs,b.mjs --labels dual-landing
- *   node tools/ci/check-surfaces.mjs --diff origin/dev...HEAD
+ *   node tools/ci/check-surfaces.mjs [--strict]
  *
- * 1. Registry completeness (file-level):
- *    - Every file under scripts/ and tools/ must resolve unambiguously to one script lifecycle bucket in
- *      shared_runtime. No script may load a SQLite driver.
- *    - A file no rule resolves is a warning by default (in-flight PRs add files before they have an
- *      entry) and an error under `--strict`. Every other registry inconsistency is always an error.
- *    - Every Rust crate under crates/<domain>/<crate> (containing Cargo.toml) must appear in a surface
- *      or rust_infra_crates with no duplicate crate names, and every crate a surface lists in rust_crates
- *      must exist there. Crates that are only planned go in rust_planned_crates, which must NOT exist yet
- *      (the registry never claims Rust code that is not there).
- *    - Every retained Go module (worker/) must exist and not be in node_paths.
- *    - Every route group in contracts/routes.json, every table in contracts/data-ownership.json,
- *      and every feature dir in web/src/features/ must be accounted for.
- *    - Exact file rules override parent directory prefixes; duplicate rules are forbidden.
- * 2. Freeze guard (when --changed-files or --diff is passed):
- *    - Resolves each changed file to its most-specific owner surface.
- *    - state == "node":                 Node changes allowed freely.
- *    - state == "porting":              Changes require label `dual-landing` or `p0-fix`.
- *    - state == "rust-canary" / "rust": Changes require label `p0-fix`.
- *    - state == "retired":              Changes are forbidden.
+ * Registry completeness (file-level):
+ *  - Every file under scripts/ and tools/ must resolve unambiguously to one script bucket in
+ *    shared_runtime. No script may load a SQLite driver.
+ *  - A file no rule resolves is a warning by default (in-flight PRs add files before they have an
+ *    entry) and an error under `--strict`. Every other registry inconsistency is always an error.
+ *  - Every Rust crate under crates/<domain>/<crate> (containing Cargo.toml) must appear in a surface
+ *    or rust_infra_crates with no duplicate crate names, and every crate a surface lists in rust_crates
+ *    must exist there. Crates that are only planned go in rust_planned_crates, which must NOT exist yet
+ *    (the registry never claims Rust code that is not there).
+ *  - Every retained Go module (worker/) must exist.
+ *  - Every route group in contracts/routes.json, every table in contracts/data-ownership.json,
+ *    and every feature dir in web/src/features/ must be accounted for.
+ *  - Exact file rules override parent directory prefixes; duplicate rules are forbidden.
+ *
+ * Every surface is Rust. Extension surfaces written for the former migration registry may still say
+ * `"state": "rust"` and `"node_paths": []`; any other value is an error.
  */
-import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { readContract } from './check-contracts.mjs'
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
-export const VALID_STATES = new Set(['node', 'porting', 'rust-canary', 'rust', 'retired'])
-
-const SRC_SHARED_BUCKETS = ['composition_roots', 'node_shared_core', 'shared_schema_and_config']
+const SHARED_PATH_BUCKETS = ['shared_schema_and_config', 'retained_go']
 const SCRIPT_BUCKETS = ['retained_python_runtime', 'retained_shell_and_ops', 'repo_tooling_and_ci']
 const SCRIPT_DIRS = ['scripts', 'tools']
 
@@ -109,36 +101,6 @@ function specificityScore(rule) {
   return rule.endsWith('/') ? rule.length : 1_000_000 + rule.length
 }
 
-/**
- * Resolve a repo-relative file path to its most-specific owner rule across surfaces and
- * shared_runtime src buckets. Returns `{ ownerType, ownerId, rule, surface? }` or `null`.
- */
-export function resolveSrcOwner(rawFile, doc) {
-  const file = normalizePath(rawFile)
-  let best = null
-
-  const consider = (ownerType, ownerId, rule, surface = null) => {
-    if (!ruleMatches(file, rule)) return
-    const score = specificityScore(rule)
-    if (!best || score > best.score) {
-      best = { ownerType, ownerId, rule, surface, score }
-    }
-  }
-
-  for (const surface of doc.surfaces || []) {
-    for (const rule of surface.node_paths || []) {
-      consider('surface', surface.id, rule, surface)
-    }
-  }
-  const shared = doc.shared_runtime || {}
-  for (const bucket of SRC_SHARED_BUCKETS) {
-    for (const rule of shared[bucket] || []) {
-      consider('shared', bucket, rule, null)
-    }
-  }
-  return best
-}
-
 function resolveScriptOwner(rawFile, doc) {
   const file = normalizePath(rawFile)
   const shared = doc.shared_runtime || {}
@@ -184,7 +146,7 @@ export function collectRegistryIssues(root = REPO_ROOT) {
   const actualWebFeatures = new Set(listDirs(path.join(root, 'web', 'src', 'features')))
   const actualRustCrates = discoverRustCrates(root, errors)
 
-  const registerRule = (rule, ownerLabel, requireExists = true) => {
+  const registerRule = (rule, ownerLabel) => {
     if (!rule || typeof rule !== 'string') {
       errors.push(`${ownerLabel}: invalid path rule`)
       return
@@ -194,7 +156,7 @@ export function collectRegistryIssues(root = REPO_ROOT) {
     } else {
       seenRules.set(rule, ownerLabel)
     }
-    if (requireExists && !fs.existsSync(path.join(root, rule))) {
+    if (!fs.existsSync(path.join(root, rule))) {
       errors.push(`${ownerLabel}: path "${rule}" does not exist`)
     }
   }
@@ -207,8 +169,11 @@ export function collectRegistryIssues(root = REPO_ROOT) {
     if (seenIds.has(surface.id)) errors.push(`duplicate surface id: ${surface.id}`)
     seenIds.add(surface.id)
 
-    if (!VALID_STATES.has(surface.state)) {
-      errors.push(`${surface.id}: invalid state "${surface.state}"`)
+    if (surface.state !== undefined && surface.state !== 'rust') {
+      errors.push(`${surface.id}: invalid state "${surface.state}" (every surface is rust)`)
+    }
+    if (surface.node_paths !== undefined && !(Array.isArray(surface.node_paths) && surface.node_paths.length === 0)) {
+      errors.push(`${surface.id}: node_paths must be empty (there is no Node code to own)`)
     }
 
     for (const g of surface.route_groups || []) {
@@ -219,10 +184,6 @@ export function collectRegistryIssues(root = REPO_ROOT) {
     for (const t of surface.tables || []) {
       if (!actualTables.has(t)) errors.push(`${surface.id}: unknown table "${t}" (not in data-ownership.json)`)
       declaredTables.add(t)
-    }
-
-    for (const np of surface.node_paths || []) {
-      registerRule(np, surface.id, surface.state !== 'retired')
     }
 
     for (const rc of surface.rust_crates || []) {
@@ -253,9 +214,9 @@ export function collectRegistryIssues(root = REPO_ROOT) {
   }
 
   const shared = doc.shared_runtime || {}
-  for (const bucket of [...SRC_SHARED_BUCKETS, ...SCRIPT_BUCKETS, 'retained_go']) {
+  for (const bucket of [...SHARED_PATH_BUCKETS, ...SCRIPT_BUCKETS]) {
     for (const rule of shared[bucket] || []) {
-      registerRule(rule, `shared_runtime.${bucket}`, true)
+      registerRule(rule, `shared_runtime.${bucket}`)
     }
   }
   for (const rc of shared.rust_infra_crates || []) {
@@ -314,71 +275,10 @@ export function validateRegistry(root = REPO_ROOT, { strict = true } = {}) {
   return strict ? [...errors, ...unclassified] : errors
 }
 
-export function checkFreeze({ surfaces, shared_runtime = {}, changedFiles, labels = [] }) {
-  const doc = { surfaces, shared_runtime }
-  const labelSet = new Set(labels.map((l) => String(l).trim().toLowerCase()).filter(Boolean))
-  const violations = []
-
-  for (const rawFile of changedFiles) {
-    const file = normalizePath(rawFile)
-    if (!file) continue
-    const resolved = resolveSrcOwner(file, doc)
-    if (!resolved || resolved.ownerType !== 'surface') continue
-    const surface = resolved.surface
-    if (surface.state === 'node') continue
-
-    if (surface.state === 'retired') {
-      violations.push(`${file} hits retired surface ${surface.id} (${resolved.rule}): Node path is retired`)
-    } else if (surface.state === 'porting') {
-      if (!labelSet.has('dual-landing') && !labelSet.has('p0-fix')) {
-        violations.push(
-          `${file} hits porting surface ${surface.id} (${resolved.rule}): add PR label "dual-landing" (with matching Rust work) or "p0-fix"`,
-        )
-      }
-    } else if (surface.state === 'rust-canary' || surface.state === 'rust') {
-      if (!labelSet.has('p0-fix')) {
-        violations.push(
-          `${file} hits ${surface.state} surface ${surface.id} (${resolved.rule}): only "p0-fix" changes are allowed on Node paths`,
-        )
-      }
-    }
-  }
-
-  return violations
-}
-
-function parseArgs(argv) {
-  const opts = { changedFiles: null, diffRange: null, labels: [], strict: false }
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i]
-    if (arg === '--strict') {
-      opts.strict = true
-    } else if (arg === '--changed-files' && argv[i + 1] !== undefined) {
-      opts.changedFiles = argv[++i]
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean)
-    } else if (arg === '--diff' && argv[i + 1] !== undefined) {
-      opts.diffRange = argv[++i]
-    } else if (arg === '--labels' && argv[i + 1] !== undefined) {
-      opts.labels = argv[++i]
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean)
-    }
-  }
-  if (opts.labels.length === 0 && process.env.PR_LABELS) {
-    opts.labels = process.env.PR_LABELS.split(',')
-      .map((s) => s.trim())
-      .filter(Boolean)
-  }
-  return opts
-}
-
 function main() {
-  const opts = parseArgs(process.argv.slice(2))
+  const strict = process.argv.includes('--strict')
   const { errors, unclassified } = collectRegistryIssues(REPO_ROOT)
-  if (opts.strict) errors.push(...unclassified)
+  if (strict) errors.push(...unclassified)
   if (errors.length > 0) {
     for (const e of errors) console.error(`[surfaces] ${e}`)
     process.exit(1)
@@ -391,41 +291,11 @@ function main() {
   }
 
   const doc = readContract(REPO_ROOT, 'surfaces')
-  let changedFiles = opts.changedFiles
-  if (changedFiles === null && opts.diffRange) {
-    const out = execFileSync('git', ['diff', '--name-only', opts.diffRange], {
-      cwd: REPO_ROOT,
-      encoding: 'utf8',
-    })
-    changedFiles = out
-      .split('\n')
-      .map((s) => s.trim())
-      .filter(Boolean)
-  }
-
-  if (changedFiles !== null) {
-    const violations = checkFreeze({
-      surfaces: doc.surfaces,
-      shared_runtime: doc.shared_runtime,
-      changedFiles,
-      labels: opts.labels,
-    })
-    if (violations.length > 0) {
-      for (const v of violations) console.error(`[surfaces:freeze] ${v}`)
-      process.exit(1)
-    }
-  }
-
   const skipPyCache = (rel, entry) => entry.name === '__pycache__' || rel.endsWith('.pyc')
   const scriptCount = SCRIPT_DIRS.flatMap((dir) => walkFiles(REPO_ROOT, dir, skipPyCache)).length
-  const counts = {}
-  for (const s of doc.surfaces) counts[s.state] = (counts[s.state] || 0) + 1
-  const summary = Object.entries(counts)
-    .map(([k, v]) => `${k}=${v}`)
-    .join(' ')
   const pending = unclassified.length > 0 ? `, ${unclassified.length} unclassified (warning)` : ''
   console.log(
-    `[surfaces] OK ${doc.surfaces.length} surfaces (${summary}), ${scriptCount - unclassified.length} scripts classified${pending}`,
+    `[surfaces] OK ${doc.surfaces.length} surfaces, ${scriptCount - unclassified.length} scripts classified${pending}`,
   )
 }
 

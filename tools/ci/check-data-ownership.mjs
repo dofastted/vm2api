@@ -35,8 +35,7 @@ const SIDE_WRITE_PATTERNS = {
 }
 
 export function tablesFromMigrations(root = REPO_ROOT) {
-  const rootDir = path.join(root, 'migrations')
-  const dir = fs.existsSync(rootDir) ? rootDir : path.join(root, 'src', 'lib', 'db', 'pg', 'pg-migrations')
+  const dir = path.join(root, 'migrations')
   const out = new Set()
   for (const file of fs.readdirSync(dir)) {
     if (!file.endsWith('.sql')) continue
