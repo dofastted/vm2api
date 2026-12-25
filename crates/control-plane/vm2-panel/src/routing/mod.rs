@@ -65,10 +65,6 @@ pub trait RoutingHooks: Send + Sync {
     fn quota_cooldown_revalidation(&self, _cfg: &Value) {}
     /// `getWarmup()?.setConfig(warmup)`.
     fn warmup(&self, _cfg: &Value) {}
-    /// `getCragZombieGuard()?.setConfig(crag_zombie_guard)`.
-    fn crag_zombie_guard(&self, _cfg: &Value) {}
-    /// `getDeadSlotReaper()?.setConfig(dead_slot_reap)`.
-    fn dead_slot_reap(&self, _cfg: &Value) {}
     /// `configureSlotCapacity(slot_capacity)`.
     fn slot_capacity(&self, _cfg: &Value) {}
     /// `stickyRouter.reloadConfig` + `accountQuota.reloadConfig` + `dailySessionGate.reloadConfig`
@@ -109,11 +105,6 @@ pub trait RoutingHooks: Send + Sync {
     }
     /// `notifySchedulerTelemetry()` after a successful save.
     fn scheduler_telemetry(&self) {}
-    /// `ensureRedaction(draft)` before the write (the kin-redact helper; `Err(code, message)`
-    /// rejects the save like Node's throw).
-    async fn ensure_redaction(&self, _redaction: &Value) -> Result<(), (String, String)> {
-        Ok(())
-    }
     fn routing_version(&self) -> Option<u64> {
         None
     }
@@ -618,6 +609,16 @@ impl RoutingRuntime {
                 ));
             }
         }
+        if plain_object(fo).is_some_and(|m| m.contains_key("max_request_mib")) {
+            let mib = prop(fo, "max_request_mib");
+            let ok = int_of(mib).is_some_and(|n| (8.0..=128.0).contains(&n));
+            if !ok {
+                return Err(validate::bad(
+                    "invalid_failover_max_request_mib",
+                    "请求体上限必须为 8–128 的整数 MiB",
+                ));
+            }
+        }
         validate::notify(body)?;
         validate::websocket(body)?;
         validate::gemini(body)?;
@@ -654,7 +655,7 @@ impl RoutingRuntime {
             Some(&vendors::project(&cur, "anthropic")),
             self.stream_idle_fallback_ms,
         );
-        let prev_bytes = vm2_core::config::max_request_bytes(c, 32.0 * 1024.0 * 1024.0);
+        let prev_bytes = vm2_core::config::inbound_body_limit(c, self.max_body_bytes);
         let prev_interval = telemetry_upload_interval(&cur);
         let prev_audit = telemetry_audit_retention_days(&cur);
         let prev_default_enabled = is_true(prop(prop(c, "telemetry"), "default_enabled"));
@@ -741,8 +742,10 @@ impl RoutingRuntime {
                 .filter(|v| truthy(Some(v)))
                 .cloned();
             let mut nc = merge2(prev_c.as_ref(), Some(cp));
-            if cpm.contains_key("claude_code_only") && !cpm.contains_key("claude_client_policy") {
-                nc.remove("claude_client_policy");
+            // Keep explicit `claude_client_policy` intact when a legacy caller only patches `claude_code_only`.
+            // Conversely, an explicit `claude_client_policy` update supersedes the legacy boolean key.
+            if let Some(pol) = cpm.get("claude_client_policy").and_then(Value::as_str) {
+                set(&mut nc, "claude_code_only", Value::Bool(pol != "off"));
             }
             if let Some(patch) = cpm.get("min_max_tokens") {
                 let limits = config::merge_min_max_tokens(
@@ -983,7 +986,6 @@ impl RoutingRuntime {
                 draft.insert("evidence".into(), Value::Object(block));
             }
         }
-        let touches_redaction = next_redaction.is_some();
         if let Some(r) = next_redaction {
             draft.insert("redaction".into(), r);
         }
@@ -1020,30 +1022,8 @@ impl RoutingRuntime {
             std::fs::create_dir_all(dir)
                 .map_err(|e| validate::bad("routing_persist_failed", e.to_string()))?;
         }
-        // Only the redaction helper can change before commit. Replaying other hooks on
-        // rejection would advance the routing version and override the startup log mode.
-        let write = async {
-            if touches_redaction {
-                self.hooks
-                    .ensure_redaction(&next["redaction"])
-                    .await
-                    .map_err(|(code, msg)| validate::bad(&code, msg))?;
-            }
-            config::persist_panel_routing(&self.path, &next)
-                .map_err(|e| validate::bad("routing_persist_failed", e.to_string()))
-        };
-        if let Err(err) = write.await {
-            if touches_redaction
-                && self
-                    .hooks
-                    .ensure_redaction(&cur["redaction"])
-                    .await
-                    .is_err()
-            {
-                tracing::warn!("failed to restore redaction after rejected routing save");
-            }
-            return Err(err);
-        }
+        config::persist_panel_routing(&self.path, &next)
+            .map_err(|e| validate::bad("routing_persist_failed", e.to_string()))?;
         *self.doc.write() = Arc::new(next.clone());
         Ok(self
             .hot_apply(
@@ -1100,14 +1080,6 @@ impl RoutingRuntime {
             h.warmup(&r["warmup"]);
             self.record("warmup", r["warmup"].clone());
         }
-        if present("crag_zombie_guard") {
-            h.crag_zombie_guard(&r["crag_zombie_guard"]);
-            self.record("crag_zombie_guard", r["crag_zombie_guard"].clone());
-        }
-        if present("dead_slot_reap") {
-            h.dead_slot_reap(&r["dead_slot_reap"]);
-            self.record("dead_slot_reap", r["dead_slot_reap"].clone());
-        }
         if present("notify") {
             if let Some(n) = &self.notify {
                 n.set_config(&r["notify"]);
@@ -1131,7 +1103,7 @@ impl RoutingRuntime {
             self.stream_idle_fallback_ms,
         ) != prev_idle;
         let bytes_changed =
-            vm2_core::config::max_request_bytes(rv, 32.0 * 1024.0 * 1024.0) != prev_bytes;
+            vm2_core::config::inbound_body_limit(rv, self.max_body_bytes) != prev_bytes;
         let audit_changed = telemetry_audit_retention_days(r) != prev_audit;
         let interval_changed = telemetry_upload_interval(r) != prev_interval;
         let compat_touches = plain_object(prop(b, "compatibility")).is_some_and(|m| {
@@ -1141,6 +1113,8 @@ impl RoutingRuntime {
                 "crag_persona_preset",
                 "cch_enabled",
                 "cc_entrypoint",
+                "thinking_display",
+                "auto_compact_window",
             ]
             .iter()
             .any(|k| m.contains_key(*k))

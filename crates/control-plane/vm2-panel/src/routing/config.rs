@@ -107,20 +107,22 @@ pub fn merge_tier_maps(prev: Js<'_>, next: Js<'_>) -> Value {
 pub fn sync_tier_defaults(r: &mut Obj) {
     let def = prop(prop(Some(&Value::Object(r.clone())), "tiers"), "default").cloned();
     let d = def.as_ref();
+    let cap_pro = vm2_core::routing::capacity::table(&Value::Object(r.clone()))["anthropic_pro"]
+        ["max_concurrency"]
+        .clone();
     let conc_v = r.get("concurrency").cloned();
     let mut conc = spread(conc_v.as_ref().filter(|v| truthy(Some(v))));
     let mc = prop(d, "max_concurrency");
-    set(
-        &mut conc,
-        "default_max_per_account",
-        num(to_number(Some(coalesce(mc, None).unwrap_or(&json!(2))))),
-    );
+    // `capacity_defaults` is the single source of truth for account concurrency.
+    if is_nullish(prop(conc_v.as_ref(), "default_max_per_account")) {
+        set(&mut conc, "default_max_per_account", cap_pro.clone());
+    }
     let key_conc = if !is_nullish(mc) {
         to_number(mc)
     } else if !is_nullish(prop(conc_v.as_ref(), "default_key_concurrency")) {
         to_number(prop(conc_v.as_ref(), "default_key_concurrency"))
     } else {
-        2.0
+        to_number(Some(&cap_pro))
     };
     set(&mut conc, "default_key_concurrency", num(key_conc));
     let rpm = prop(d, "max_rpm");
@@ -686,7 +688,6 @@ pub fn normalize_inference(raw: Js<'_>) -> Value {
     };
     json!({
         "engine": "rust",
-        "fallback_to_go": false,
         "strict": is_true(g("strict")),
         "eager_start": opt_bool(g("eager_start"), true),
         "health_ttl_ms": num(opt_ttl(g("health_ttl_ms"), 2000.0)),
@@ -985,9 +986,8 @@ pub(super) fn fill_effective_settings(data: &mut Value, routing: &Value, ceiling
     let compat = &mut data["compatibility"];
     compat["cc_entrypoint"] = json!(kernel_config::cc_entrypoint_from_routing(&kernel));
     let admission = vm2_admission::AdmissionRouting::from_routing(routing);
-    compat["claude_code_only"] = json!(
-        admission.restricts_clients() || gateway_proto::claude_code_only_from_routing(routing)
-    );
+    compat["claude_client_policy"] = json!(admission.policy.as_str());
+    compat["claude_code_only"] = json!(admission.restricts_clients());
     compat["detect_proxied_official_cc"] = json!(
         gateway_proto::detect_proxied_official_cc_from_routing(routing)
     );
@@ -1462,6 +1462,22 @@ fn validate_probe_patch(base: &Value, patch: &Value, path: &str) -> Result<(), S
             Value::Number(_) => value.as_f64().is_some_and(|n| {
                 n.fract() == 0.0
                     && match key.as_str() {
+                        "interval_sec" => {
+                            let min = if path.starts_with("health_probe.google") {
+                                60.0
+                            } else {
+                                30.0
+                            };
+                            (min..=86_400.0).contains(&n)
+                        }
+                        "cache_ttl_sec" => {
+                            let min = if path.starts_with("health_probe.google") {
+                                60.0
+                            } else {
+                                30.0
+                            };
+                            (min..=172_800.0).contains(&n)
+                        }
                         "max_tokens" if path.ends_with(".match") => (1.0..=4096.0).contains(&n),
                         "max_prompt_chars" => (1.0..=512.0).contains(&n),
                         "input_tokens" | "output_tokens" => (0.0..=100000.0).contains(&n),
