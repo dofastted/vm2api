@@ -1254,6 +1254,11 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     }
     let defer_gemini_terminal_stop =
         target_channel == TargetChannel::GeminiCrag && !is_gemini_compact;
+    // final_only 的整轮译文在收尾时才有，编码器一旦收到 Stop 就不再接受正文。
+    let defer_terminal_stop = defer_gemini_terminal_stop
+        || reply_stream
+            .as_ref()
+            .is_some_and(crate::reply_injection::ReplyStream::final_only);
     let mut deferred_stop: Option<FlatStreamEvent> = None;
     let first_bytes = encode_stream_events(
         initial_events,
@@ -1268,7 +1273,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         &mut observed_stop_reason,
         &id_map,
         &mut mask_state,
-        defer_gemini_terminal_stop.then_some(&mut deferred_stop),
+        defer_terminal_stop.then_some(&mut deferred_stop),
     )
     .await;
     let mut limiter_triggered = client_output_limiter
@@ -1565,7 +1570,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         &mut observed_stop_reason,
                         &id_map,
                         &mut mask_state,
-                        defer_gemini_terminal_stop.then_some(&mut deferred_stop),
+                        defer_terminal_stop.then_some(&mut deferred_stop),
                     )
                     .await;
                     limiter_triggered = client_output_limiter
@@ -1705,7 +1710,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             false,
             debug_resp_tap.as_mut(),
             &mut mask_state,
-            defer_gemini_terminal_stop.then_some(&mut deferred_stop),
+            defer_terminal_stop.then_some(&mut deferred_stop),
         )
         .await
         .is_err()
@@ -1819,7 +1824,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             truncated,
             debug_resp_tap.as_mut(),
             &mut mask_state,
-            defer_gemini_terminal_stop.then_some(&mut deferred_stop),
+            defer_terminal_stop.then_some(&mut deferred_stop),
         )
         .await
         .is_err()
@@ -1944,8 +1949,8 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         // Reserve downstream capacity BEFORE committing continuation or lineage state. While
         // waiting, `stream_gemini_lineage_lease` stays held and neither store exposes uncommitted
         // state; once reserved, commit + lease release + terminal send run without an `.await`.
-        // Other channels already sent their terminal frame while flushing the tail.
-        let terminal_frame = if defer_gemini_terminal_stop {
+        // Streams that did not defer `Stop` already sent their terminal frame while flushing the tail.
+        let terminal_frame = if defer_terminal_stop {
             prepare_stream_terminal_frame(deferred_stop.take(), encoder.as_mut())
         } else {
             None
@@ -1953,21 +1958,23 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         if let Some(frame) = terminal_frame {
             let Ok(permit) = tx.reserve().await else {
                 let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
-                clear_gemini_continuation_ids(
-                    &gemini_cont_store,
-                    decoder
-                        .gemini_provider_result_meta()
-                        .and_then(|m| m.conversation_id.as_deref()),
-                    effective_outbound_session.as_deref(),
-                    &stream_continuation_call_ids,
-                );
-                mark_gemini_stream_conv_conflicted(
-                    record_gemini_lineage,
-                    &gemini_lineage_store,
-                    &acct_id_str,
-                    stream_base_gemini_conv_id.as_deref(),
-                    effective_outbound_session.as_deref(),
-                );
+                if defer_gemini_terminal_stop {
+                    clear_gemini_continuation_ids(
+                        &gemini_cont_store,
+                        decoder
+                            .gemini_provider_result_meta()
+                            .and_then(|m| m.conversation_id.as_deref()),
+                        effective_outbound_session.as_deref(),
+                        &stream_continuation_call_ids,
+                    );
+                    mark_gemini_stream_conv_conflicted(
+                        record_gemini_lineage,
+                        &gemini_lineage_store,
+                        &acct_id_str,
+                        stream_base_gemini_conv_id.as_deref(),
+                        effective_outbound_session.as_deref(),
+                    );
+                }
                 stream_gemini_lineage_lease.take();
                 let cancel_up_tier = decoder
                     .upstream_service_tier()

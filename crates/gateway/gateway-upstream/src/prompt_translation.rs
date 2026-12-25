@@ -120,6 +120,11 @@ impl Eq for PromptTranslation {}
 /// the echo block; the gateway owns where in the answer the injection runs.
 #[async_trait]
 pub trait ReplyInjection: Send + Sync {
+    /// 默认延续逐块翻译；仅最终轮模式需等到确认正常结束。
+    fn final_only(&self) -> bool {
+        false
+    }
+
     /// The echo block to inject ahead of the first upstream block; empty when there is
     /// none. Asked once, before the stream starts.
     fn echo(&self) -> String;

@@ -703,6 +703,10 @@ pub struct GatewayReplyInjection(pub std::sync::Arc<gateway_translation::engine:
 
 #[async_trait::async_trait]
 impl gateway_upstream::prompt_translation::ReplyInjection for GatewayReplyInjection {
+    fn final_only(&self) -> bool {
+        self.0.final_only()
+    }
+
     fn echo(&self) -> String {
         self.0.echo().to_owned()
     }
@@ -1352,6 +1356,7 @@ mod translation_tests {
             let config = TranslationConfig {
                 enabled: true,
                 translate_replies,
+                final_only: true,
                 ..TranslationConfig::default()
             };
             let plugin = stalled(config, "fixture-key");
@@ -1365,6 +1370,7 @@ mod translation_tests {
                 let PromptTranslation::ReplyOnly { translator } = outcome else {
                     panic!("工具回合应保留回复翻译句柄");
                 };
+                assert!(translator.final_only());
                 assert!(translator.echo().is_empty());
             } else {
                 assert_eq!(outcome, PromptTranslation::Untouched);
