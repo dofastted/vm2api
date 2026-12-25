@@ -258,10 +258,6 @@ export function CragSubscriptionPage() {
   const isAdmin = me.data?.role === 'admin' && !me.isError
   const host = useHostStatus(isAdmin && !isGemini)
   const geminiHost = useGeminiHostStatus(isAdmin && isGemini)
-  const running = useQuery({
-    ...cragShopSlotsQueryOptions(),
-    enabled: isAdmin && !isGemini,
-  })
 
   if (!me.data || me.isError) {
     if (me.isError && isApiError(me.error) && me.error.status === 401) {
@@ -303,12 +299,6 @@ export function CragSubscriptionPage() {
 
   const cragHost = host.isError ? undefined : host.data
   const activeGeminiHost = geminiHost.isError ? undefined : geminiHost.data
-  const slotsData = running.isError ? undefined : running.data
-  const summary = !isAdmin
-    ? {}
-    : isGemini
-      ? geminiSlotsSummary(activeGeminiHost)
-      : cragSlotsSummary(cragHost, slotsData)
 
   const refreshGeminiArtifacts = () => {
     void qc.invalidateQueries({ queryKey: ARTIFACT_ACCESS_QUERY_KEY })
@@ -374,22 +364,29 @@ export function CragSubscriptionPage() {
             )
           : undefined
       }
-      slots={{
-        summary,
-        switchable: isGemini ? undefined : slotsData?.cli_node,
-        body: (ctx: ShopContext, focusSwitch) => (
-          <Suspense fallback={loadingFold}>
-            <CragSlotsPanel
-              product={product}
-              isAdmin={isAdmin}
-              host={isGemini ? undefined : cragHost}
-              geminiHost={isGemini ? activeGeminiHost : undefined}
-              running={summary.running}
-              ctx={ctx}
-              focusSwitch={focusSwitch}
-            />
-          </Suspense>
-        ),
+      slots={(running) => {
+        const summary = !isAdmin
+          ? {}
+          : isGemini
+            ? geminiSlotsSummary(activeGeminiHost)
+            : cragSlotsSummary(cragHost, running)
+        return {
+          summary,
+          switchable: running?.cli_node,
+          body: (ctx: ShopContext, focusSwitch) => (
+            <Suspense fallback={loadingFold}>
+              <CragSlotsPanel
+                product={product}
+                isAdmin={isAdmin}
+                host={isGemini ? undefined : cragHost}
+                geminiHost={isGemini ? activeGeminiHost : undefined}
+                running={summary.running}
+                ctx={ctx}
+                focusSwitch={focusSwitch}
+              />
+            </Suspense>
+          ),
+        }
       }}
       tools={
         isAdmin

@@ -164,7 +164,9 @@ export function OrderLive({
       ? 'todo'
       : missing
         ? 'warn'
-        : 'done'
+        : vmId || missing === 0
+          ? 'done'
+          : 'doing'
   return (
     <div role='status' aria-label='激活进度' className='grid gap-3'>
       <StoreSteps

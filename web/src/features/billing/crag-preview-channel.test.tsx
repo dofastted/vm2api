@@ -298,7 +298,7 @@ describe('preview parent channel', () => {
   })
 
   it('relays product switch messages', () => {
-    receive({ ...draft, product: 'craggemini' })
+    receive({ ...draft, caps: ['product-1'], product: 'craggemini' })
     const canvas = render()
     expect(canvas.props.product).toBe('craggemini')
     canvas.props.onSwitchProduct?.('crag-v2')
@@ -307,6 +307,18 @@ describe('preview parent channel', () => {
       origin
     )
   })
+
+  it.each([[undefined], [['layout-1', 'reorder-1']]])(
+    'never sends a product switch when the editor declares caps %j',
+    (caps) => {
+      receive({ ...draft, caps, product: 'craggemini' })
+      const canvas = render()
+      expect(canvas.props.product).toBe('craggemini')
+      parent.postMessage.mockClear()
+      canvas.props.onSwitchProduct?.('crag-v2')
+      expect(parent.postMessage).not.toHaveBeenCalled()
+    }
+  )
 
   it('applies an incoming layout draft instead of dropping the whole message', () => {
     receive({

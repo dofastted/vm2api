@@ -132,7 +132,11 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
     setQueryData: state.setQueryData,
     invalidateQueries: state.invalidateQueries,
   }),
-  useQuery: (options: { queryKey: readonly unknown[]; enabled?: boolean }) => {
+  useQuery: (options: {
+    queryKey: readonly unknown[]
+    enabled?: boolean
+    initialData?: unknown
+  }) => {
     state.enabled[options.queryKey.join('/')] = options.enabled !== false
     if (options.queryKey.includes('me'))
       return {
@@ -160,7 +164,7 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
         ...(options.enabled === false ? {} : state.slots),
       }
     return {
-      data: undefined,
+      data: options.initialData,
       isError: false,
       isFetching: false,
       refetch: vi.fn(),
@@ -1318,9 +1322,8 @@ describe('CRAG buyer presentation and activation wire', () => {
     expect(html).toContain('发布套餐')
     expect(html).toContain('支付宝付款')
     expect(html).toMatch(capacity(5))
-    expect(html).toMatch(/运行中 <b[^>]*>3<\/b> 个/)
     expect(html).toMatch(/空闲 <b[^>]*>1<\/b> 个/)
-    expect(html).toContain('2 个 cli-node 槽可切换')
+    expect(html).not.toContain('cli-node 槽可切换')
     expect(html).toContain('1 笔订单')
     for (const hidden of [
       'id="crag-order-history"',
@@ -1527,10 +1530,7 @@ describe('CRAG buyer presentation and activation wire', () => {
   it('fetches targets only as admin through the scoped wrapper query', async () => {
     render()
     expect(state.queries[0].enabled).toBe(true)
-    expect(state.enabled).toMatchObject({
-      'panel/crag-shop/slots': true,
-      'crag-host-subscription': true,
-    })
+    expect(state.enabled['crag-host-subscription']).toBe(true)
     expect(state.queries[0].queryKey).toContain('alice')
     const controller = new AbortController()
     await state.queries[0].queryFn({ signal: controller.signal })
@@ -1539,6 +1539,7 @@ describe('CRAG buyer presentation and activation wire', () => {
       { signal: controller.signal, cache: 'no-store' }
     )
     state.role = 'user'
+    state.values[FOLDS] = { slots: true }
     const buyer = render()
     expect(buyer).not.toContain('激活到 vm-a')
     expect(buyer).toContain('槽位数量由管理员查看')
@@ -1821,6 +1822,8 @@ describe('CRAG buyer presentation and activation wire', () => {
     const done = render()
     expect(done).toContain('额度已到账，后台会自动匹配在用的槽位')
     expect(done).toContain('额度已到本机')
+    // 没读过槽位列表就不知道有没有缺槽位，不能标成已完成。
+    expect(done).toMatch(/data-step="doing"(?:(?!<li).)*自动匹配在用的槽位/s)
     expect(done).not.toContain('这次仍没有成功')
     expect(state.buttons.some((b) => b.children === '重试同步')).toBe(false)
   })
@@ -1923,7 +1926,46 @@ describe('CRAG buyer presentation and activation wire', () => {
     ).toBe(false)
   })
 
+  it('requests the slots list only while its fold is open and uses host data otherwise', () => {
+    state.hostStatus = {
+      state: 'active',
+      ready: true,
+      slot_limit: 5,
+      available_seats: 4,
+    }
+    state.slots = {
+      data: {
+        available_seats: 1,
+        crag_matched: 3,
+        crag_missing: 0,
+        cli_node: 2,
+        slots: [],
+      },
+    }
+    const closed = render()
+    expect(state.enabled['panel/crag-shop/slots']).toBe(false)
+    expect(closed).toMatch(capacity(5))
+    expect(closed).toMatch(/空闲 <b[^>]*>4<\/b> 个/)
+    expect(closed).not.toContain('cli-node 槽可切换')
+
+    click('展开槽位与激活详情')
+    const open = render()
+    expect(state.enabled['panel/crag-shop/slots']).toBe(true)
+    expect(open).toMatch(/运行中 <b[^>]*>3<\/b> 个/)
+    expect(open).toMatch(/空闲 <b[^>]*>1<\/b> 个/)
+    expect(open).toContain('2 个 cli-node 槽可切换')
+
+    // 收起后停止轮询，也不再显示已经不更新的数字。
+    click('收起槽位与激活详情')
+    const again = render()
+    expect(state.enabled['panel/crag-shop/slots']).toBe(false)
+    expect(again).toMatch(/空闲 <b[^>]*>4<\/b> 个/)
+    expect(again).not.toContain('cli-node 槽可切换')
+  })
+
   it('falls back to the signed quota when the slots endpoint is missing on an older backend', () => {
+    render()
+    state.values[FOLDS] = { slots: true }
     state.hostStatus = {
       state: 'active',
       ready: true,
@@ -1941,6 +1983,8 @@ describe('CRAG buyer presentation and activation wire', () => {
   })
 
   it('says how many running CRAG slots are short of a slot', () => {
+    render()
+    state.values[FOLDS] = { slots: true }
     state.hostStatus = { state: 'active', ready: true, slot_limit: 2 }
     state.slots = {
       data: {

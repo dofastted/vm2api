@@ -307,8 +307,10 @@ export function CragPreviewPage() {
           base: message.seq ?? 0,
         })
       }}
-      onSwitchProduct={(product) =>
-        send({ type: 'crag-preview:product', product })
+      onSwitchProduct={
+        parentSupports(message, 'product-1')
+          ? (product) => send({ type: 'crag-preview:product', product })
+          : undefined
       }
     />
   )

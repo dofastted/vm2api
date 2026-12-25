@@ -51,6 +51,10 @@ import {
   type ShopOrder as Order,
 } from './crag-order-model'
 import {
+  cragShopSlotsQueryOptions,
+  type CragShopSlots,
+} from './crag-shop-slots'
+import {
   StoreFolds,
   StoreFrame,
   StoreOrders,
@@ -331,7 +335,7 @@ export function ShopOrders({
   onFulfilledActive,
   onApplyRenewal,
   alerts,
-  slots,
+  slots: slotsFor,
   tools,
   isAdmin,
   host,
@@ -345,7 +349,8 @@ export function ShopOrders({
   onApplyRenewal?: (orderId: string) => Promise<void>
   /** 只有异常时才出现，正常时返回 null。 */
   alerts?: (ctx: ShopContext) => ReactNode
-  slots?: ShopSlots
+  /** 折叠区收起时不读运行中的槽，参数为 undefined，摘要只用宿主数据。 */
+  slots?: (running?: CragShopSlots) => ShopSlots
   tools?: (ctx: ShopContext) => ReactNode
   isAdmin: boolean
   host?: CragHostStatus
@@ -443,6 +448,17 @@ export function ShopOrders({
     refetchInterval: catalogIntervalMs,
     refetchIntervalInBackground: false,
   })
+  const slotsOpen = folds.slots === true
+  const runningSlots = useQuery({
+    ...cragShopSlotsQueryOptions(),
+    enabled: isAdmin && !isGemini && slotsOpen,
+  })
+  // 收起后不再轮询，缓存里的旧数字也不用。
+  const slots = slotsFor?.(
+    isAdmin && !isGemini && slotsOpen && !runningSlots.isError
+      ? runningSlots.data
+      : undefined
+  )
   const eligibleTargets =
     isAdmin && !targets.isError ? (targets.data?.targets ?? []) : []
   const targetAvailable =
