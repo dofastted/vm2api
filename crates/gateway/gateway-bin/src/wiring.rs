@@ -3333,6 +3333,8 @@ async fn flush_codex_runtime_batch(
     }
 }
 
+const CODEX_PER_SLOT_MAX_CACHED_SLOTS: usize = 2_048;
+
 pub(crate) struct CodexPerSlotRefresher {
     project_root: PathBuf,
     runtime_view: Arc<dyn FleetSnapshotStore>,
@@ -3468,8 +3470,13 @@ impl CodexPerSlotRefresher {
     }
 
     pub(crate) fn slot_lock(&self, vm_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let key = vm_id.trim();
+        if !self.locks.contains_key(key) && self.locks.len() >= CODEX_PER_SLOT_MAX_CACHED_SLOTS {
+            // Only evict idle per-slot locks (no active holder or waiter outside the map).
+            self.locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
         self.locks
-            .entry(vm_id.trim().to_owned())
+            .entry(key.to_owned())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
@@ -3479,8 +3486,29 @@ impl CodexPerSlotRefresher {
         let access_token = access_token.trim();
         if !vm_id.is_empty() && !access_token.is_empty() {
             self.refresh_backoff.clear(vm_id);
+            let now = Self::now_ms();
+            if !self.recent_rotations.contains_key(vm_id)
+                && self.recent_rotations.len() >= CODEX_PER_SLOT_MAX_CACHED_SLOTS
+            {
+                self.prune_stale_rotations(now);
+            }
             self.recent_rotations
-                .insert(vm_id.to_owned(), (access_token.to_owned(), Self::now_ms()));
+                .insert(vm_id.to_owned(), (access_token.to_owned(), now));
+        }
+    }
+
+    fn prune_stale_rotations(&self, now_ms: u64) {
+        self.recent_rotations
+            .retain(|_, (_, ts)| now_ms.saturating_sub(*ts) <= CODEX_PER_SLOT_ROTATION_COALESCE_MS);
+        if self.recent_rotations.len() >= CODEX_PER_SLOT_MAX_CACHED_SLOTS {
+            if let Some(oldest_key) = self
+                .recent_rotations
+                .iter()
+                .min_by_key(|e| e.value().1)
+                .map(|e| e.key().clone())
+            {
+                self.recent_rotations.remove(&oldest_key);
+            }
         }
     }
 

@@ -53,6 +53,8 @@ pub const GEO_AUTO_REFRESH_MAX_PER_TICK: usize = 20;
 /// Total wall-clock / clock-source budget per background `refresh_stale_geo` sweep (90 seconds).
 pub const GEO_AUTO_REFRESH_BUDGET_MS: i64 = 90_000;
 pub const GEO_SAVE_BATCH_SIZE: usize = 50;
+/// Upper bound on in-memory `ip_drifts` entries to prevent unbounded growth across proxy churn.
+const MAX_IP_DRIFT_RECORDS: usize = 512;
 const LATENCY_KIND_HTTPS: &str = "https_ttfb";
 const LATENCY_KIND_DIRECT: &str = "direct";
 
@@ -1460,38 +1462,44 @@ impl ProbeLoop {
 
         let started_ms = self.now();
         let now = started_ms;
-        let mut candidates: Vec<(i64, String)> = {
+        let (live_ids, mut candidates): (std::collections::HashSet<String>, Vec<(i64, String)>) = {
             let ctl = self.svc.ctl.lock().await;
             let v6 = ctl.pool.config.get("ipv6_enabled") == Some(&JsValue::Bool(true));
-            ctl.pool
-                .rows()
-                .iter()
-                .filter_map(|row| {
-                    if !row.get("enabled").is_some_and(JsValue::truthy) {
-                        return None;
-                    }
-                    if str_or_empty(row.get("status")) != "ok" {
-                        return None;
-                    }
-                    if proxy_blocked_reason(Some(&JsValue::Object(row.clone())), v6).is_some() {
-                        return None;
-                    }
-                    let checked_ms = row
-                        .get("geo_checked_at")
-                        .and_then(JsValue::as_str)
-                        .and_then(parse_iso_ms);
-                    let stale = match checked_ms {
-                        None => true,
-                        Some(ts) => now.saturating_sub(ts) >= max_age_ms,
-                    };
-                    if !stale {
-                        return None;
-                    }
-                    let id = str_or_empty(row.get("id"));
-                    (!id.is_empty()).then_some((checked_ms.unwrap_or(i64::MIN), id))
-                })
-                .collect()
+            let mut ids = std::collections::HashSet::with_capacity(ctl.pool.rows().len());
+            let mut cand = Vec::new();
+            for row in ctl.pool.rows() {
+                let id = str_or_empty(row.get("id"));
+                if !id.is_empty() {
+                    ids.insert(id.clone());
+                }
+                if !row.get("enabled").is_some_and(JsValue::truthy) {
+                    continue;
+                }
+                if str_or_empty(row.get("status")) != "ok" {
+                    continue;
+                }
+                if proxy_blocked_reason(Some(&JsValue::Object(row.clone())), v6).is_some() {
+                    continue;
+                }
+                let checked_ms = row
+                    .get("geo_checked_at")
+                    .and_then(JsValue::as_str)
+                    .and_then(parse_iso_ms);
+                let stale = match checked_ms {
+                    None => true,
+                    Some(ts) => now.saturating_sub(ts) >= max_age_ms,
+                };
+                if stale && !id.is_empty() {
+                    cand.push((checked_ms.unwrap_or(i64::MIN), id));
+                }
+            }
+            (ids, cand)
         };
+        // Prune drift records for proxies that have been deleted from the pool.
+        {
+            let mut st = self.state.lock();
+            st.ip_drifts.retain(|k, _| live_ids.contains(k));
+        }
         // Prioritize never-checked / oldest proxies first.
         candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         candidates.truncate(max_per_tick);
@@ -1721,7 +1729,18 @@ impl ProbeLoop {
                 drift.drifted_at,
                 drift.bound_vm_ids
             ));
-            self.state.lock().ip_drifts.insert(id.to_owned(), drift);
+            let mut st = self.state.lock();
+            if !st.ip_drifts.contains_key(id) && st.ip_drifts.len() >= MAX_IP_DRIFT_RECORDS {
+                if let Some(oldest_key) = st
+                    .ip_drifts
+                    .iter()
+                    .min_by(|(_, a), (_, b)| a.drifted_at.cmp(&b.drifted_at))
+                    .map(|(k, _)| k.clone())
+                {
+                    st.ip_drifts.remove(&oldest_key);
+                }
+            }
+            st.ip_drifts.insert(id.to_owned(), drift);
         }
         if !collision_peers.is_empty() {
             if let Some(ref cur_ip) = new_ip_observed {

@@ -1135,8 +1135,11 @@ pub fn evaluate_member_conflicts(
 
 /// Enforce proxy `/24` exclusivity, zero-inject datacenter ISP restriction, and legacy
 /// `official_full` -> `zero_inject` account switch guard across active Claude VM members.
+///
+/// Prefers the in-memory `ProxyService::cached_copy()` snapshot when available to avoid
+/// full-table `proxies().load_all()` PG queries on every pool write.
 async fn evaluate_pool_risk_guards(
-    store: &vm2_store::Store,
+    p7: &crate::p7::P7Deps,
     target: &Value,
     members: &[Value],
     vm_by_id: &HashMap<String, Value>,
@@ -1207,7 +1210,27 @@ async fn evaluate_pool_risk_guards(
         }
     }
 
-    if let Ok(rows) = store.proxies().load_all().await {
+    let rows: Option<Vec<Map<String, Value>>> = if let Some(svc) = p7.proxies.as_deref() {
+        let snap = svc.cached_copy();
+        Some(
+            snap.rows
+                .iter()
+                .map(|p| {
+                    let mut m = vm2_slot::json_bridge::obj_to_serde(p);
+                    let ids = vm2_slot::exit::bound_vm_ids_of(p);
+                    m.insert(
+                        "bound_vm_id".into(),
+                        vm2_slot::exit::encode_bound_vm_ids(&ids)
+                            .map_or(Value::Null, Value::String),
+                    );
+                    m
+                })
+                .collect(),
+        )
+    } else {
+        p7.store.proxies().load_all().await.ok()
+    };
+    if let Some(rows) = rows {
         let enforce = crate::handlers::proxies::proxy_risk_enforce_enabled();
         warnings.extend(evaluate_pool_proxy_risk(
             &pool_id,
@@ -3299,7 +3322,7 @@ async fn pool_create(State(state): State<PanelState>, body: Body) -> Response {
             )?);
             warnings.extend(
                 evaluate_pool_risk_guards(
-                    &p7.store,
+                    &p7,
                     &target,
                     &list,
                     &ctx.vm_by_id,
@@ -3414,7 +3437,7 @@ async fn pool_patch(
             )?);
             warnings.extend(
                 evaluate_pool_risk_guards(
-                    &p7.store,
+                    &p7,
                     &target,
                     members,
                     &ctx.vm_by_id,
@@ -3515,7 +3538,7 @@ async fn pool_members(
             evaluate_member_conflicts(&existing, &members, &all, &ctx.vm_by_id, &ctx.routing)?;
         warnings.extend(
             evaluate_pool_risk_guards(
-                &p7.store,
+                &p7,
                 &existing,
                 &members,
                 &ctx.vm_by_id,
