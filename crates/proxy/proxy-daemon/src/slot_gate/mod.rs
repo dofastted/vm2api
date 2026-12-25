@@ -25,7 +25,7 @@ use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
@@ -36,6 +36,8 @@ const PREFACE_MAX: usize = 512;
 const PREFACE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_CONNS: usize = 512;
 const COPY_BUF: usize = 32 * 1024;
+/// How long a shutdown waits for clients to take their `close_notify`.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 const USAGE: &str = "Usage: kin-proxy slot-gate -config PATH";
 
 /// `gate.json`, written by the control plane. No `Debug`: it holds the token.
@@ -87,6 +89,7 @@ impl SlotGate {
         let gate = Arc::new(self);
         let slots = Arc::new(Semaphore::new(MAX_CONNS));
         let mut conns = JoinSet::new();
+        let (stop, stopped) = watch::channel(());
         tokio::pin!(shutdown);
         let result = loop {
             tokio::select! {
@@ -100,9 +103,10 @@ impl SlotGate {
                         };
                         tune(&tcp);
                         let gate = Arc::clone(&gate);
+                        let stopped = stopped.clone();
                         conns.spawn(async move {
                             let _slot = slot;
-                            gate.handle(tcp).await;
+                            gate.handle(tcp, stopped).await;
                         });
                     }
                     Err(e) if matches!(
@@ -114,15 +118,22 @@ impl SlotGate {
             }
         };
         drop(listener);
+        let _ = stop.send(());
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
+            while conns.join_next().await.is_some() {}
+        })
+        .await;
         conns.shutdown().await;
         result
     }
 
-    async fn handle(&self, tcp: TcpStream) {
+    async fn handle(&self, tcp: TcpStream, mut stopped: watch::Receiver<()>) {
         // The handshake and preface share one deadline; the splice has none.
-        let Ok(Some((client, mut target, early))) =
-            tokio::time::timeout(PREFACE_TIMEOUT, self.open(tcp)).await
-        else {
+        let opened = tokio::select! {
+            opened = tokio::time::timeout(PREFACE_TIMEOUT, self.open(tcp)) => opened,
+            _ = stopped.changed() => return,
+        };
+        let Ok(Some((client, mut target, early))) = opened else {
             return;
         };
         let mut client = LaxEof(client);
@@ -130,14 +141,18 @@ impl SlotGate {
             target.write_all(&early).await?;
             tokio::io::copy_bidirectional_with_sizes(&mut client, &mut target, COPY_BUF, COPY_BUF)
                 .await
-        }
-        .await;
-        if let Err(e) = spliced {
+        };
+        let failed = tokio::select! {
+            spliced = spliced => spliced.err(),
+            _ = stopped.changed() => None,
+        };
+        if let Some(e) = &failed {
             warn!(error = %e, "slotgate splice");
-            // Both sides close on an error: the slot first, then `close_notify`.
-            drop(target);
-            let _ = tokio::time::timeout(PREFACE_TIMEOUT, client.shutdown()).await;
         }
+        // Whatever ended it, the slot closes first; the client then gets
+        // `close_notify`, as from Go's `Close`.
+        drop(target);
+        let _ = tokio::time::timeout(PREFACE_TIMEOUT, client.shutdown()).await;
     }
 
     /// TLS handshake, preface and reply. Returns the pair to splice plus the bytes

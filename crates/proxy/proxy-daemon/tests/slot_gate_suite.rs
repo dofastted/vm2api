@@ -448,7 +448,8 @@ async fn serve_listener_drains_idle_and_half_closed_streams_on_cancel() {
         let got = timeout(WAIT, conn.read(&mut byte))
             .await
             .expect("stream left open");
-        assert!(!matches!(got, Ok(1)));
+        // `close_notify` first, as Go's `Close` sends it.
+        assert!(matches!(got, Ok(0)), "{got:?}");
     }
     assert!(
         TcpStream::connect(gate.addr).await.is_err(),
