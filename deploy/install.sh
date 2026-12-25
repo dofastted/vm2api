@@ -3564,6 +3564,46 @@ resolve_sqlite_upgrade_choice() {
   fi
 }
 
+# $@ = a psql command. t once a migration or a control plane has written here, f on a blank or bare schema.
+pg_target_used() {
+  local out
+  out="$("$@" -tAc "select to_regclass('settings') is not null")" || return 1
+  [ "$out" != f ] || { echo f; return 0; }
+  [ "$out" = t ] || { echo "$out"; return 0; }
+  "$@" -tAc "select exists(select 1 from settings) or exists(select 1 from users) or exists(select 1 from api_keys)"
+}
+
+# Step 1 does not empty PostgreSQL. Over a used database the released migrator overwrites groups,
+# then fails with the control plane already stopped. Check before anything changes.
+require_unused_pg_target() {
+  local name user db names used="" started=0
+  if [ -n "$DATABASE_URL_ARG" ]; then
+    used="$(PGCONNECT_TIMEOUT=10 pg_target_used psql -X -w -d "$DATABASE_URL_ARG" 2>/dev/null)" && [[ $used == [tf] ]] ||
+      { warn "查不了外部 PostgreSQL 里有没有旧数据，继续迁移；目标库非空时会在停服后失败"; return 0; }
+  else
+    name="$(env_get VM2API_PG_CONTAINER_NAME)"; name="${name:-vm2api-postgres}"
+    user="$(env_get POSTGRES_USER)"; user="${user:-vm2api}"
+    db="$(env_get POSTGRES_DB)"; db="${db:-vm2api}"
+    names="$(docker ps -a --format '{{.Names}}')" || { err "查不出有没有 PostgreSQL 容器，已中止（未做任何改动）"; exit 1; }
+    grep -qxF "$name" <<<"$names" || return 0
+    if [ "$(docker inspect -f '{{.State.Running}}' "$name")" != true ] && docker start "$name" >/dev/null; then
+      started=1
+    fi
+    for _ in $(seq 1 30); do
+      docker exec "$name" pg_isready -q -h 127.0.0.1 -U "$user" >/dev/null 2>&1 && break
+      sleep 2
+    done
+    used="$(pg_target_used docker exec "$name" psql -X -U "$user" -d "$db")" || used=""
+    [ "$started" = 0 ] || docker stop "$name" >/dev/null || warn "${name} 原本是停着的，请手动停掉"
+  fi
+  [ "$used" != f ] || return 0
+  [ "$used" = t ] || { err "查不出 ${name} 的数据库 ${db} 里有没有旧数据（原因见上），已中止（控制面未停，数据未改）"; exit 1; }
+  err "PostgreSQL 里已有上次迁移或使用过的数据，直接迁移会失败。已中止（控制面未停，数据未改）"
+  info "本机容器里的库：按「回滚到 SQLite 之后，想再次迁移」一节先改名保留旧库，再重跑本命令；外部数据库请换一个空库"
+  info "  https://github.com/${GITHUB_REPO}/blob/main/docs/POSTGRES_MIGRATION.md"
+  exit 1
+}
+
 cmd_upgrade() {
   need_root
   require_cmds
@@ -3581,6 +3621,10 @@ cmd_upgrade() {
 
   resolve_sqlite_upgrade_choice "$tag" "$mode"
   tag="$UPGRADE_RESOLVED_TAG"
+  # Both migration paths below: Migrate-Before-Boot, and migrate after a pre-2.0 upgrade.
+  if [ "$UPGRADE_SQLITE_ACTION" = "migrate_pg" ] && [ "$NO_START" = 0 ]; then
+    require_unused_pg_target
+  fi
 
   info "当前 ${current}  →  目标 ${tag}（linux/${HOST_ARCH}）"
   if [ "v${current}" = "$tag" ]; then
