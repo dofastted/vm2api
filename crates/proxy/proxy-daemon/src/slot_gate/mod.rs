@@ -219,13 +219,21 @@ fn is_vm_id(vm: &str) -> bool {
 /// connected through its `/proc` fd with no second path lookup.
 #[cfg(target_os = "linux")]
 async fn dial_slot_socket(path: &Path) -> io::Result<UnixStream> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::FileTypeExt;
 
-    let pinned = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
-        .open(path)?;
+    // Not `OpenOptions::custom_flags`: it masks `O_ACCMODE`, which on musl covers
+    // `O_PATH`, so the static node binary would silently drop the flag.
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `name` is NUL-terminated and outlives the call.
+    let fd = unsafe { libc::open(name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `open` just returned this fd and nothing else owns it.
+    let pinned = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
     if !pinned.metadata()?.file_type().is_socket() {
         return Err(io::Error::other("not a socket"));
     }

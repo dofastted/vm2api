@@ -639,6 +639,16 @@ async fn wildcard_listen_is_dual_stack_like_go() {
     }
 }
 
+/// Kills the gate when an assertion fails, so it cannot outlive the test.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// The binary as the node container runs it: config errors stay quiet about the
 /// token, and SIGTERM drops open streams and exits.
 #[tokio::test]
@@ -677,11 +687,13 @@ async fn subcommand_serves_logs_no_token_and_exits_on_sigterm() {
     });
     std::fs::write(&config, body.to_string()).unwrap();
     let log = root.0.join("gate.log");
-    let mut child = std::process::Command::new(bin)
-        .args(["slot-gate", &format!("-config={config_arg}")])
-        .stderr(std::fs::File::create(&log).unwrap())
-        .spawn()
-        .unwrap();
+    let mut child = KillOnDrop(
+        std::process::Command::new(bin)
+            .args(["slot-gate", &format!("-config={config_arg}")])
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     for _ in 0..100 {
         if TcpStream::connect(addr).await.is_ok() {
@@ -695,7 +707,7 @@ async fn subcommand_serves_logs_no_token_and_exits_on_sigterm() {
     assert_eq!(send(&root, addr, bad.as_bytes()).await.1, "ERR auth\n");
 
     let status = std::process::Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
+        .args(["-TERM", &child.0.id().to_string()])
         .status()
         .unwrap();
     assert!(status.success());
@@ -706,7 +718,7 @@ async fn subcommand_serves_logs_no_token_and_exits_on_sigterm() {
     assert!(!matches!(got, Ok(1)));
     let mut exit = None;
     for _ in 0..100 {
-        exit = child.try_wait().unwrap();
+        exit = child.0.try_wait().unwrap();
         if exit.is_some() {
             break;
         }
