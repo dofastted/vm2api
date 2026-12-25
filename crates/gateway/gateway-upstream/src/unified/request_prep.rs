@@ -1473,13 +1473,19 @@ pub(super) fn resolve_risk_session_id(
     }
     [
         "x-claude-code-session-id",
+        "x-litellm-session-id",
         "x-session-id",
-        "x-conversation-id",
-        "x-opencode-session",
-        "x-opencode-session-id",
         "session-id",
         "session_id",
+        "x-conversation-id",
+        "conversation_id",
+        "x-session-affinity",
+        "x-opencode-session",
+        "x-opencode-session-id",
+        "x-thread-id",
         "thread-id",
+        "x-chat-id",
+        "x-client-session-id",
     ]
     .iter()
     .find_map(|hdr| {

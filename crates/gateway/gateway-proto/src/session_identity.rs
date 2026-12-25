@@ -51,6 +51,7 @@ const GEMINI_CLI_USER_ID_HEADER: &str = "x-gemini-api-privileged-user-id";
 /// Ordered explicit caller session HTTP header keys (SSOT shared with Node `identity-rewrite.mjs`).
 pub const CALLER_SESSION_HEADER_KEYS: &[&str] = &[
     "x-claude-code-session-id",
+    "x-litellm-session-id",
     "x-session-id",
     "session-id",
     "session_id",
@@ -59,17 +60,23 @@ pub const CALLER_SESSION_HEADER_KEYS: &[&str] = &[
     "x-session-affinity",
     "x-opencode-session",
     "x-opencode-session-id",
+    "x-thread-id",
     "thread-id",
+    "x-chat-id",
+    "x-client-session-id",
 ];
 
 /// Ordered explicit caller session body/metadata keys (SSOT shared with Node `identity-rewrite.mjs`).
 pub const CALLER_SESSION_BODY_KEYS: &[&str] = &[
     "prompt_cache_key",
+    "litellm_session_id",
     "conversation_id",
     "conversationId",
     "conversation",
     "session_id",
+    "sessionId",
     "thread_id",
+    "threadId",
 ];
 
 /// Transient per-request trace/request headers that must NEVER act as a session_id.
@@ -4080,5 +4087,127 @@ mod tests {
         let key_b = static_system_prefix_affinity_key(&body_b);
         assert!(key_a.is_some());
         assert_eq!(key_a, key_b);
+    }
+
+    #[test]
+    fn caller_session_supports_litellm_and_multi_framework_headers_and_body_fields() {
+        let header_cases = [
+            ("x-litellm-session-id", "litellm-sess-1"),
+            ("x-thread-id", "langgraph-thread-2"),
+            ("x-chat-id", "openwebui-chat-3"),
+            ("x-client-session-id", "client-sess-4"),
+        ];
+        for (hdr_name, hdr_val) in header_cases {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                http::header::HeaderName::from_bytes(hdr_name.as_bytes()).unwrap(),
+                http::header::HeaderValue::from_str(hdr_val).unwrap(),
+            );
+            let body = json!({
+                "model": "gemini-4-carbon",
+                "contents": [{"role": "user", "parts": [{"text": "hello"}]}]
+            });
+            let resolved = resolve_scheduler_session_identity_with_model(
+                &SessionIdentityInput {
+                    request_id: "req-hdr",
+                    pool_id: "pool-a",
+                    api_key_id: "key-1",
+                    machine_id: None,
+                    explicit_metadata_session_id: "",
+                    explicit_parent_session_id: None,
+                    headers: &headers,
+                    body_json: &body,
+                },
+                Some("gemini-4-carbon"),
+            );
+            assert_eq!(
+                resolved.session_id_source.as_deref(),
+                Some("explicit"),
+                "header {hdr_name} should resolve as explicit"
+            );
+            assert_eq!(
+                resolved.audit_session_id.as_deref(),
+                Some(hdr_val),
+                "header {hdr_name} audit_session_id mismatch"
+            );
+            assert!(
+                !resolved.session_id.is_empty(),
+                "header {hdr_name} should produce a non-empty session_id"
+            );
+        }
+
+        let body_cases = [
+            (
+                "body-litellm-1",
+                json!({"litellm_session_id": "body-litellm-1", "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            (
+                "meta-litellm-2",
+                json!({"metadata": {"litellm_session_id": "meta-litellm-2"}, "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            (
+                "cmeta-litellm-3",
+                json!({"client_metadata": {"litellm_session_id": "cmeta-litellm-3"}, "contents": [{"role": "user", "parts": [{"text": "hi"}]}]}),
+            ),
+            (
+                "camel-sess-4",
+                json!({"sessionId": "camel-sess-4", "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            (
+                "camel-thread-5",
+                json!({"threadId": "camel-thread-5", "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+        ];
+        let empty_headers = HeaderMap::new();
+        for (expected, body) in body_cases {
+            let resolved = resolve_scheduler_session_identity_with_model(
+                &SessionIdentityInput {
+                    request_id: "req-body",
+                    pool_id: "pool-a",
+                    api_key_id: "key-1",
+                    machine_id: None,
+                    explicit_metadata_session_id: "",
+                    explicit_parent_session_id: None,
+                    headers: &empty_headers,
+                    body_json: &body,
+                },
+                Some("gpt-5"),
+            );
+            assert_eq!(
+                resolved.session_id_source.as_deref(),
+                Some("explicit"),
+                "body case {expected} should resolve as explicit"
+            );
+            assert_eq!(
+                resolved.audit_session_id.as_deref(),
+                Some(expected),
+                "body case {expected} audit_session_id mismatch"
+            );
+        }
+
+        // Ephemeral trace header alone must NOT become an explicit session.
+        let mut trace_only = HeaderMap::new();
+        trace_only.insert(
+            "x-request-id",
+            http::header::HeaderValue::from_static("req-trace-999"),
+        );
+        let body = json!({
+            "model": "gemini-4-carbon",
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}]
+        });
+        let resolved_trace = resolve_scheduler_session_identity_with_model(
+            &SessionIdentityInput {
+                request_id: "req-trace",
+                pool_id: "pool-a",
+                api_key_id: "key-1",
+                machine_id: None,
+                explicit_metadata_session_id: "",
+                explicit_parent_session_id: None,
+                headers: &trace_only,
+                body_json: &body,
+            },
+            Some("gemini-4-carbon"),
+        );
+        assert_ne!(resolved_trace.session_id_source.as_deref(), Some("explicit"));
     }
 }
