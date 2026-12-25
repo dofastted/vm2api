@@ -481,7 +481,7 @@ export function VmListPage({
         <div className='live'>
           {vmsQ.dataUpdatedAt ? <SyncNote at={vmsQ.dataUpdatedAt} /> : null}
           {poolQueue ? (
-            <span title='还没落到任何 VM、在等 VM 空出会话占位的 Claude 请求数 / 允许排队数量（上限按全部排队请求计，含各 VM 上的排队）'>
+            <span title='各账号池里排队的请求数 / 单个池的排队上限（各池不同时取最大的）。只能等某个账号的请求，看该账号的「排队」'>
               全局排队{' '}
               <b
                 className={cn(

@@ -1096,7 +1096,7 @@ export type Vm = {
   seats_max?: number | null
   /** 这台 VM 上实际占着槽位的 session。缺省表示旧快照没有逐席明细。 */
   seat_sessions?: SeatOccupant[] | null
-  /** 在该 VM 上排队的请求数（等会话占位、并发、冷却 / RPM）。 */
+  /** 只能等这台 VM 的请求数；别的 VM 也能接的只计入全局排队。 */
   queue_depth?: number | null
   /** Rust 调度器给出的实时候选排序名次（1 为下一席，null 表示未入池 / 不可用）。 */
   schedule_rank?: number | null
@@ -1120,7 +1120,7 @@ export type Vm = {
   [key: string]: unknown
 }
 
-/** 全局排队：还没落到任何 VM 的请求数与上限 `routing.pool.queue_max`。 */
+/** 全局排队：各账号池排队请求数之和，与各池排队上限里最大的一个。 */
 export type PoolQueueSummary = {
   global_queue_depth: number
   claude_queue_depth?: number
