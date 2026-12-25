@@ -293,6 +293,8 @@ pub(super) fn committed_stream_log_distinguishes_timeouts_from_other_truncation(
     );
 }
 
+mod final_only;
+
 struct BilingualReply;
 
 #[async_trait::async_trait]

@@ -290,6 +290,37 @@ fn slots(items: &[FlatItem], start: usize, end: usize, prev: (usize, usize)) -> 
 #[derive(Clone, Copy, Debug)]
 struct TypedAnswerRef {}
 
+/// Chat 可把整轮拼成一个字符串；分块客户端还需把独立末段与之前实际展示的正文一起校验。
+fn matches_whole_answer_tail(content: &[FlatItem], tail: &[u16]) -> bool {
+    let mut shown = JsString::new();
+    for prior in content {
+        if let FlatBlock::Text { text, .. } = &prior.block {
+            push_str(&mut shown, text);
+        }
+    }
+    let n = shown.len();
+    shown.extend_from_slice(tail);
+    let whole = strip(&shown);
+    // Responses 可把末块正文与译文合并在同一个字符串里：校验后只剥译文，正文前缀保留。
+    whole.found == 1
+        && whole.echoes.is_empty()
+        && whole.text.len() >= n
+        && whole.text[..n] == shown[..n]
+}
+
+/// 剥离后要保留的正文前缀长度（UTF-16 码元数）；`matches_whole_answer_tail` 为真时使用。
+fn whole_answer_keep(content: &[FlatItem], tail: &[u16]) -> usize {
+    let mut shown = JsString::new();
+    for prior in content {
+        if let FlatBlock::Text { text, .. } = &prior.block {
+            push_str(&mut shown, text);
+        }
+    }
+    let mut joined = shown.clone();
+    joined.extend_from_slice(tail);
+    strip(&joined).text.len() - shown.len()
+}
+
 /// `stripAssistant(message)`: remove verified segments from a text-block run. Returns the
 /// rewritten run and any echoed English. The IR has no string `content`; string and array
 /// forms share this path.
@@ -324,7 +355,26 @@ fn strip_assistant(
             found += 1;
             continue;
         }
-        let r = strip(&units);
+        let mut r = strip(&units);
+        if r.found == 0
+            && content.len() + 1 == end - start
+            && content
+                .last()
+                .is_some_and(|prior| matches!(&prior.block, FlatBlock::Text { .. }))
+            && text.contains("\n\n〔vm2api:zh:")
+            && matches_whole_answer_tail(&content, &units)
+        {
+            let keep = whole_answer_keep(&content, &units);
+            if units.len() < keep {
+                continue;
+            }
+            let rest: Vec<u16> = units[..keep].to_vec();
+            r = Stripped {
+                text: rest,
+                found: 1,
+                echoes: Vec::new(),
+            };
+        }
         if r.found == 0 || (!r.echoes.is_empty() && (!content.is_empty() || found > 0)) {
             content.push(item.clone());
             continue;
@@ -772,6 +822,38 @@ mod tests {
         let (next, ..) = project(&items).expect("every segment verifies");
         assert_eq!(text_of(&next[0]), "Hello");
         assert_eq!(text_of(&next[1]), "Checking.Done.");
+    }
+
+    #[test]
+    fn final_only_verifies_the_whole_answer_split_or_joined() {
+        let tail = string::lossy(&segment(
+            SegmentKind::Zh,
+            &w("答案"),
+            &w(&digest(&w("First.Second."))),
+        ));
+        for parts in [
+            vec!["First.".to_owned(), "Second.".to_owned(), tail.clone()],
+            vec![format!("First.Second.{tail}")],
+        ] {
+            let items: Vec<_> = parts
+                .into_iter()
+                .map(|s| FlatItem::assistant_text(1, s))
+                .collect();
+            let (next, count, _) = project(&items).unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(
+                next.iter().map(text_of).collect::<String>(),
+                "First.Second."
+            );
+        }
+        let altered = [
+            FlatItem::assistant_text(1, "Different."),
+            FlatItem::assistant_text(1, "Second."),
+            FlatItem::assistant_text(1, tail),
+        ];
+        let (unchanged, count, prompts) = project(&altered).unwrap();
+        assert_eq!((count, prompts), (0, 0));
+        assert_eq!(unchanged, altered);
     }
 
     #[test]
