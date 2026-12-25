@@ -91,9 +91,20 @@ fn seat_probe<'a>(
     SeatProbe::Probing(rt)
 }
 
+/// Who is asking: a waiting request also has a place in the shared line.
+pub(super) struct Claimant<'a> {
+    pub request_id: &'a str,
+    /// Zero without a line.
+    pub ticket: u64,
+    /// The line just reached this request at this node.
+    pub offered: bool,
+}
+
 pub(super) enum Authorization {
     Local,
     Busy,
+    /// Full by the local count, without asking the board.
+    LocalBusy,
     Shared(Box<dyn crate::execution::ExecutionPermit>, u32),
 }
 
@@ -216,9 +227,14 @@ impl SchedulerEngine {
         rt: &NodeRuntimeState,
         overflow: u32,
         dry_run: bool,
-        request_id: &str,
+        claimant: Claimant<'_>,
         carried: Option<ReplanPermit>,
     ) -> Result<Authorization, crate::execution::ExecutionUnavailable> {
+        let Claimant {
+            request_id,
+            ticket,
+            offered,
+        } = claimant;
         let Some(board) = self.execution.get().filter(|_| !dry_run) else {
             return Ok(Authorization::Local);
         };
@@ -245,11 +261,11 @@ impl SchedulerEngine {
         }
         let (local, cap) = available_capacity(node, rt);
         if local >= limit(cap) {
-            return Ok(Authorization::Busy);
+            return Ok(Authorization::LocalBusy);
         }
         Ok(
             match board
-                .claim_for_request(&node.node_key, cap, overflow, request_id)
+                .claim_waiting(&node.node_key, cap, overflow, request_id, ticket, offered)
                 .await?
             {
                 Some(permit) => Authorization::Shared(permit, limit(cap)),
@@ -405,10 +421,13 @@ impl SchedulerEngine {
             budget.deferred_seats += 1;
             return Ok(None);
         }
+        // A turn is worth one command, whatever the hints and the probe limit say.
+        let offered = !dry_run && budget.turns.contains(&cand.node_key);
         // Avoid contending on the shared hint map for every idle sticky seat
         // in the free pass. Recheck hints only when this candidate can proceed.
         if !dry_run
             && overflow == 0
+            && !offered
             && budget.has_alternative
             && budget
                 .carried
@@ -420,7 +439,7 @@ impl SchedulerEngine {
             if board.prefer_alternative(&cand.node_key, cap) {
                 tracing::debug!(target:"gateway_execution::redirect", node = %cand.node_key, request_id = %req.request_id);
                 tracing::debug!(target:"gateway_execution::suppressed", node = %cand.node_key, request_id = %req.request_id);
-                budget.block(&cand.node_key);
+                budget.block_full(&cand.node_key);
                 return Ok(None);
             }
         }
@@ -436,9 +455,15 @@ impl SchedulerEngine {
                 explain: Box::new(explain.clone()),
             });
         }
-        let admitted = budget.admit(&cand.node_key);
+        let admitted = offered || budget.admit(&cand.node_key);
         explain.probe_budget_used = budget.used() as u32;
         if !admitted {
+            if !dry_run
+                && !budget.unprobed.contains(&cand.node_key)
+                && self.execution.get().is_some_and(|b| b.shares_queue())
+            {
+                budget.unprobed.push(cand.node_key.clone());
+            }
             return Ok(None);
         }
         let auth = self
@@ -447,7 +472,11 @@ impl SchedulerEngine {
                 rt,
                 overflow,
                 dry_run,
-                &req.request_id,
+                Claimant {
+                    request_id: &req.request_id,
+                    ticket: budget.ticket,
+                    offered,
+                },
                 budget.carried.take(),
             )
             .await
@@ -459,9 +488,16 @@ impl SchedulerEngine {
                     explain: Box::new(explain.clone()),
                 }
             })?;
-        if matches!(auth, Authorization::Busy) {
-            budget.block(&cand.node_key);
-            return Ok(None);
+        match auth {
+            Authorization::Busy => {
+                budget.block_full(&cand.node_key);
+                return Ok(None);
+            }
+            Authorization::LocalBusy => {
+                budget.block_local(&cand.node_key);
+                return Ok(None);
+            }
+            Authorization::Local | Authorization::Shared(..) => {}
         }
         let member = pool
             .members

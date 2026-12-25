@@ -1219,9 +1219,18 @@ impl ApiKeysRepo {
             &[&id],
         )
         .await?;
-        // KEY SHARE blocks reserve_pg's FOR UPDATE but lets billing finish its
-        // counter update while holding a reservation. Use a fresh snapshot after
-        // the lock wait to include any reservation that just committed.
+        // Reservations take this fence before their own KEY SHARE. Without it one
+        // could commit between the DELETE below and FOR UPDATE, and the foreign
+        // key would then reject the whole removal.
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended('vm2api:request_budget:'||id,0))
+             FROM api_keys WHERE id=$1 AND key_mode='standard'",
+            &[&id],
+        )
+        .await?;
+        // KEY SHARE lets billing finish its counter update for a held request.
+        // Use a fresh snapshot after the fence to include any reservation that
+        // just committed.
         if tx
             .query_opt(
                 "SELECT 1 FROM api_keys WHERE id=$1 AND key_mode='standard' FOR KEY SHARE",

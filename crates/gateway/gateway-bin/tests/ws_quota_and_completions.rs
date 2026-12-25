@@ -530,6 +530,7 @@ async fn seed_minimal_pg(pool: &PgPool, raw_api_key: &str, quota_usd: f64) {
             include_str!("../../../../migrations/055_codex_drain_order.sql"),
             include_str!("../../../../migrations/057_request_quota_holds.sql"),
             include_str!("../../../../migrations/063_request_recovery.sql"),
+            include_str!("../../../../migrations/067_request_commit_order.sql"),
         ))
         .await
         .unwrap();

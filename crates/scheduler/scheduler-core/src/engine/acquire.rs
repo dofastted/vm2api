@@ -1141,13 +1141,27 @@ impl SchedulerEngine {
         let mut no_gate: Option<GateHoldGuard> = None;
 
         let auth = self
-            .authorize_candidate(node, &rt, 0, dry_run, &req.request_id, None)
+            .authorize_candidate(
+                node,
+                &rt,
+                0,
+                dry_run,
+                super::reserve::Claimant {
+                    request_id: &req.request_id,
+                    ticket: 0,
+                    offered: false,
+                },
+                None,
+            )
             .await
             .map_err(|_| ScheduleError::NodeBusy {
                 node_key: pin_key.to_owned(),
                 explain: Box::new(explain.clone()),
             })?;
-        if matches!(auth, super::reserve::Authorization::Busy) {
+        if matches!(
+            auth,
+            super::reserve::Authorization::Busy | super::reserve::Authorization::LocalBusy
+        ) {
             return Err(ScheduleError::NodeBusy {
                 node_key: pin_key.to_owned(),
                 explain: Box::new(explain),
@@ -1288,17 +1302,23 @@ impl SchedulerEngine {
             req
         };
         let mut depth = None;
-        let mut waiter = None;
+        let mut waiter: Option<Box<dyn crate::execution::ExecutionWait + '_>> = None;
+        let mut turns = Vec::new();
         let mut waited = Duration::ZERO;
         let mut queue_deadline = None;
         let mut refreshed = false;
         let mut spill_waited = false;
         let mut carried = None;
         loop {
+            if let Some(w) = waiter.as_mut() {
+                turns.append(&mut w.take_turns());
+            }
             let mut probes = SelectionProbeBudget {
                 carried: carried.take(),
                 spill_waited,
                 queue_on_snapshot_change: spill_waited && refreshed,
+                ticket: waiter.as_ref().map_or(0, |w| w.ticket()),
+                turns: std::mem::take(&mut turns),
                 ..Default::default()
             };
             let round = self.plan_round(
@@ -1355,6 +1375,8 @@ impl SchedulerEngine {
                 }
                 spill_waited = probes.spill_waited;
                 carried = probes.carried.take();
+                // The replan may still use them, and nobody offers them again soon.
+                turns = std::mem::take(&mut probes.turns);
                 tracing::debug!(target: "gateway_execution::replan", request_id = %req.request_id);
                 continue;
             }
@@ -1408,7 +1430,12 @@ impl SchedulerEngine {
                 waiter = board.and_then(|b| b.waiter());
             }
             if let Some(w) = waiter.as_mut() {
-                w.update(&probes.blocked);
+                // Joining the line checks the board again, so an unprobed node
+                // with a free unit is offered at once.
+                for key in std::mem::take(&mut probes.unprobed) {
+                    probes.block_full(&key);
+                }
+                w.update_full(&probes.blocked, &probes.full);
             }
             // Subscribe before probing. A release between the last failed
             // command and recv remains queued. Lag requires one fresh scan.
@@ -1783,7 +1810,7 @@ impl SchedulerEngine {
                                 && c.node_cfg.capacity.sticky_overflow > 0)
                             && c.metrics.idle_copy().has_free_slot()
                         {
-                            probe_budget.block(&c.node_key);
+                            probe_budget.block_local(&c.node_key);
                         }
                     }
                 }

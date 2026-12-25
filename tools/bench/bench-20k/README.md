@@ -18,6 +18,8 @@ DISPATCH_BALANCED=1 bash tools/bench/bench-20k/run-dispatch.sh --dual
 bash tools/bench/bench-20k/run-dispatch.sh --dual-faults
 ```
 
+`DISPATCH_MATCH` selects the matching mode for `--dual-match`: `live` (default), `flex`, `last` or `queue`. `queue` also runs the saturated-board case, which must hand released seats across gateways in line order.
+
 For an interleaved comparison with the previous shared scheduler, point `DISPATCH_BASELINE_BIN` to its separately built `e2e_gateway_integration` executable. Optional `DISPATCH_BIN` selects a prebuilt current executable. Both binaries must be Linux builds with the same profile and dual gateway fixture. Copy the executables out of Cargo's target tree before rebuilding. `DISPATCH_PROFILE` accepts `light` (100 ms), `pressure` (40 ms), or `both` (default).
 
 ```sh
